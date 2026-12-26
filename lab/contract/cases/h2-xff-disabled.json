@@ -1,0 +1,41 @@
+{
+  "id": "h2-xff-disabled",
+  "catalogue": "STD-H2",
+  "catches": "injects X-Forwarded-For when -x-forwarded-for is disabled",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/",
+            "headers": [
+              {
+                "name": "X-Forwarded-For",
+                "absent": true
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}

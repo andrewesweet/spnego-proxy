@@ -1905,7 +1905,7 @@
   "level": "CONTRACT",
   "statement": "Forwarding and response-error log events specify fields: TE/CL conflict resolved (direction, action, transfer_encoding, content_length), upstream response errors (error, error_type, client_addr, upstream_addr), forward failures and closes (error/from/to).",
   "stimulus": "Trigger a malformed upstream response (invalid Content-Length, bad header byte, unparseable HTTP) and a tunnel idle timeout/close; send TE+CL on a request.",
-  "expect": "Malformed Content-Length/malformed header log at ERROR with msg `invalid Content-Length in upstream response` or `malformed upstream response header` and fields error, error_type, client_addr, upstream_addr; unparseable logs Warn `unparseable upstream response` with error_type `http_protocol_error`; TE/CL conflict logs Warn with direction/action/transfer_encoding/content_length when the conflict is observed; idle tunnel logs Debug `tunnel closed after idle timeout` with from/to; forward error fields from/to.",
+  "expect": "Malformed Content-Length/malformed header log at ERROR with msg `invalid Content-Length in upstream response` or `malformed upstream response header` and fields error, error_type, client_addr, upstream_addr; a forbidden octet may be logged as unparseable instead, since which parser stage rejects it is not judged; unparseable logs Warn `unparseable upstream response` with error_type `http_protocol_error`; TE/CL conflict logs Warn with direction/action/transfer_encoding/content_length when the conflict is observed; idle tunnel logs Debug `tunnel closed after idle timeout` with from/to; forward error fields from/to.",
   "go_tests": [
    "TestE2_RFC9112_InvalidContentLengthInResponse",
    "TestConnectTunnelIdleTimeout"
