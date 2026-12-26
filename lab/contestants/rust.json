@@ -25,5 +25,139 @@
       "run": "cargo test --locked"
     }
   ],
-  "native": {}
+  "native": {
+    "FEAT-AUTH-2.native": {
+      "run": "cargo test --locked --test session -- --exact credential_auth_error_answers_502_with_fixed_body negotiation_auth_error_answers_502_with_fixed_body breaker_open_auth_error_answers_502_with_fixed_body other_auth_error_answers_502_with_fixed_body",
+      "expect": [
+        "test credential_auth_error_answers_502_with_fixed_body ... ok",
+        "test negotiation_auth_error_answers_502_with_fixed_body ... ok",
+        "test breaker_open_auth_error_answers_502_with_fixed_body ... ok",
+        "test other_auth_error_answers_502_with_fixed_body ... ok"
+      ]
+    },
+    "FEAT-AUTH-3.native": {
+      "run": "cargo test --locked --lib -- --exact auth::krb5::tests::a_service_name_may_be_written_with_an_at_sign",
+      "expect": [
+        "test auth::krb5::tests::a_service_name_may_be_written_with_an_at_sign ... ok"
+      ]
+    },
+    "FEAT-AUTH-5": {
+      "run": "cargo test --locked --test terminal -- --exact a_typed_password_is_prompted_for_and_not_shown",
+      "expect": [
+        "test a_typed_password_is_prompted_for_and_not_shown ... ok"
+      ]
+    },
+    "FEAT-AUTH-7.native": {
+      "run": "cargo test --locked --lib -- --exact auth::krb5::tests::only_a_refused_password_counts_as_a_rejection && cargo test --locked --test login -- --exact a_login_that_failed_for_another_reason_is_tried_again_with_the_same_password a_rejected_password_is_not_sent_again_until_the_password_file_changes",
+      "expect": [
+        "test auth::krb5::tests::only_a_refused_password_counts_as_a_rejection ... ok",
+        "test a_login_that_failed_for_another_reason_is_tried_again_with_the_same_password ... ok",
+        "test a_rejected_password_is_not_sent_again_until_the_password_file_changes ... ok"
+      ]
+    },
+    "FEAT-AUTH-9": {
+      "run": "cargo test --locked --test login -- --exact a_closed_source_makes_no_tokens_and_can_be_closed_again",
+      "expect": [
+        "test a_closed_source_makes_no_tokens_and_can_be_closed_again ... ok"
+      ]
+    },
+    "FEAT-BREAKER-3.native": {
+      "run": "cargo test --locked --test login -- --exact fifty_concurrent_requests_through_the_queue_stop_at_the_breaker_threshold when_the_source_has_recovered_every_caller_succeeds_one_at_a_time after_the_cooldown_exactly_one_probe_is_made_and_its_failure_reopens && cargo test --locked --release --features loom --test loom -- --exact a_burst_stops_at_the_threshold_and_everyone_gets_an_answer",
+      "expect": [
+        "test fifty_concurrent_requests_through_the_queue_stop_at_the_breaker_threshold ... ok",
+        "test when_the_source_has_recovered_every_caller_succeeds_one_at_a_time ... ok",
+        "test after_the_cooldown_exactly_one_probe_is_made_and_its_failure_reopens ... ok",
+        "test result: ok. 1 passed"
+      ]
+    },
+    "FEAT-BREAKER-4.native": {
+      "run": "cargo test --locked --test login -- --exact dropping_the_last_tokens_closes_the_source_once_and_join_returns_its_result a_close_error_from_the_source_reaches_worker_join",
+      "expect": [
+        "test dropping_the_last_tokens_closes_the_source_once_and_join_returns_its_result ... ok",
+        "test a_close_error_from_the_source_reaches_worker_join ... ok"
+      ]
+    },
+    "FEAT-NOPROXY-1.native": {
+      "run": "cargo test --locked --test addresses -- --exact bare_star_matches_every_host_and_keeps_its_own_spelling empty_noproxy_matches_nothing exact_names_match_only_the_same_host_ignoring_case invalid_patterns_are_treated_as_exact_host_names ip_and_cidr_patterns_match_addresses_only leading_dot_domain_matches_base_subdomains_and_not_lookalikes multiple_patterns_are_tried_and_whitespace_is_trimmed noproxy_matches_the_naive_grammar returned_pattern_keeps_the_operator_spelling star_dot_domain_matches_base_subdomains_and_not_lookalikes",
+      "expect": [
+        "test bare_star_matches_every_host_and_keeps_its_own_spelling ... ok",
+        "test empty_noproxy_matches_nothing ... ok",
+        "test exact_names_match_only_the_same_host_ignoring_case ... ok",
+        "test invalid_patterns_are_treated_as_exact_host_names ... ok",
+        "test ip_and_cidr_patterns_match_addresses_only ... ok",
+        "test leading_dot_domain_matches_base_subdomains_and_not_lookalikes ... ok",
+        "test multiple_patterns_are_tried_and_whitespace_is_trimmed ... ok",
+        "test noproxy_matches_the_naive_grammar ... ok",
+        "test returned_pattern_keeps_the_operator_spelling ... ok",
+        "test star_dot_domain_matches_base_subdomains_and_not_lookalikes ... ok"
+      ]
+    },
+    "FEAT-TUNNEL-1.native": {
+      "run": "cargo test --locked --test tunnel -- --exact without_a_timeout_a_silent_tunnel_stays_open a_silent_tunnel_closes_on_both_sides_when_the_timeout_ends bytes_in_one_direction_keep_the_whole_tunnel_open a_slow_but_steady_reader_gets_every_byte a_reader_that_stops_ends_both_directions a_stalled_reader_ends_the_tunnel_even_when_the_other_direction_is_busy",
+      "expect": [
+        "test without_a_timeout_a_silent_tunnel_stays_open ... ok",
+        "test a_silent_tunnel_closes_on_both_sides_when_the_timeout_ends ... ok",
+        "test bytes_in_one_direction_keep_the_whole_tunnel_open ... ok",
+        "test a_slow_but_steady_reader_gets_every_byte ... ok",
+        "test a_reader_that_stops_ends_both_directions ... ok",
+        "test a_stalled_reader_ends_the_tunnel_even_when_the_other_direction_is_busy ... ok"
+      ]
+    },
+    "FEAT-TUNNEL-2.native": {
+      "run": "cargo test --locked --test tunnel -- --exact after_one_side_ends_the_reply_still_arrives over_tls_the_end_of_one_side_is_a_close_notify a_tls_peer_that_stopped_reading_cannot_hold_the_tunnel_open",
+      "expect": [
+        "test after_one_side_ends_the_reply_still_arrives ... ok",
+        "test over_tls_the_end_of_one_side_is_a_close_notify ... ok",
+        "test a_tls_peer_that_stopped_reading_cannot_hold_the_tunnel_open ... ok"
+      ]
+    },
+    "FEAT-TUNNEL-3": {
+      "run": "cargo test --locked --test tunnel -- --exact a_mebibyte_takes_at_most_64_writes",
+      "expect": [
+        "test a_mebibyte_takes_at_most_64_writes ... ok"
+      ]
+    },
+    "FEAT-KEEPALIVE-6.native": {
+      "run": "cargo test --locked --test addresses -- --exact authority_endpoints_compare_equal_for_equivalent_spellings authority_endpoints_equal_iff_naive_keys_equal authority_keeps_the_clients_spelling_and_trimmed_boundaries malformed_authorities_are_refused && cargo test --locked --test session -- --exact second_direct_request_for_another_host_uses_a_new_connection_not_the_first second_direct_request_for_same_host_reuses_the_target_connection",
+      "expect": [
+        "test authority_endpoints_compare_equal_for_equivalent_spellings ... ok",
+        "test authority_endpoints_equal_iff_naive_keys_equal ... ok",
+        "test authority_keeps_the_clients_spelling_and_trimmed_boundaries ... ok",
+        "test malformed_authorities_are_refused ... ok",
+        "test second_direct_request_for_another_host_uses_a_new_connection_not_the_first ... ok",
+        "test second_direct_request_for_same_host_reuses_the_target_connection ... ok"
+      ]
+    },
+    "FEAT-ALLOWLIST-1.native": {
+      "run": "cargo test --locked --test addresses -- --exact allowlist_matches_the_naive_grammar empty_allowlist_allows_every_address invalid_allowlist_entries_are_refused ipv4_mapped_clients_and_entries_compare_as_ipv4 prefix_edges_zero_thirty_two_and_one_twenty_eight_work single_addresses_and_cidrs_match_only_their_members",
+      "expect": [
+        "test allowlist_matches_the_naive_grammar ... ok",
+        "test empty_allowlist_allows_every_address ... ok",
+        "test invalid_allowlist_entries_are_refused ... ok",
+        "test ipv4_mapped_clients_and_entries_compare_as_ipv4 ... ok",
+        "test prefix_edges_zero_thirty_two_and_one_twenty_eight_work ... ok",
+        "test single_addresses_and_cidrs_match_only_their_members ... ok"
+      ]
+    },
+    "FEAT-TLS-3.native": {
+      "run": "cargo test --locked --test tunnel -- --exact a_tls_record_slower_than_the_timeout_arrives_whole a_tls_connection_that_breaks_releases_the_client a_failed_write_releases_both_connections",
+      "expect": [
+        "test a_tls_record_slower_than_the_timeout_arrives_whole ... ok",
+        "test a_tls_connection_that_breaks_releases_the_client ... ok",
+        "test a_failed_write_releases_both_connections ... ok"
+      ]
+    },
+    "FEAT-ERRORS-4": {
+      "run": "cargo test --locked --test session -- --exact other_auth_error_answers_502_with_fixed_body",
+      "expect": [
+        "test other_auth_error_answers_502_with_fixed_body ... ok"
+      ]
+    },
+    "STD-N1": {
+      "run": "cargo test --locked --test forwarding -- --exact end_to_end_fields_are_neither_invented_nor_changed",
+      "expect": [
+        "test end_to_end_fields_are_neither_invented_nor_changed ... ok"
+      ]
+    }
+  }
 }

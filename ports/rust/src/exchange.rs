@@ -83,13 +83,13 @@ where
         } else {
             Coding::Identity
         };
-        let mut source = Source::new(&mut client_read, client.1);
-        if terms.expects_continue && framing != Framing::None {
+        let mut source = Source::heard_by(&mut client_read, client.1, &patience);
+        if terms.expects_continue && !matches!(framing, Framing::None | Framing::Length(0)) {
             // The server's turn: it may not keep the client waiting for longer than the limit.
             out.flush().await.map_err(CopyError::Write)?;
             patience.set(Progress::AwaitingContinue(Instant::now()));
             source.arrival().await.map_err(CopyError::Read)?;
-            patience.set(Progress::Sending);
+            patience.may_send();
         }
         copy_body(&mut source, framing, &mut out, coding).await
     };
@@ -97,6 +97,7 @@ where
         let mut source = Source::with_patience(&mut server_read, server.1, &patience);
         let head = final_head(&mut source, &mut client_write, &patience, terms).await?;
         answered.store(true, Ordering::Relaxed);
+        patience.answer_begins();
         relay_response(head, &mut source, &mut client_write, &patience, terms).await
     };
     tokio::pin!(send, answer);
@@ -111,7 +112,11 @@ where
                     // A server that stopped listening may still have answered, so keep reading.
                     Ok(()) => patience.set(Progress::Sent(Instant::now())),
                     Err(CopyError::Write(_)) => patience.set(Progress::Refused(Instant::now())),
-                    Err(CopyError::Malformed) if !answered.load(Ordering::Relaxed) => {
+                    // The answer has begun and does not depend on the rest of the request.
+                    Err(_) if answered.load(Ordering::Relaxed) => {
+                        patience.set(Progress::Refused(Instant::now()));
+                    }
+                    Err(CopyError::Malformed) => {
                         return Err(Failure::Answer(
                             ProxyError::BadRequest,
                             CopyError::Malformed.to_string(),
@@ -165,8 +170,8 @@ where
             }
             return Ok(head);
         }
-        if let Progress::AwaitingContinue(_) = patience.progress() {
-            patience.set(Progress::Sending); // Now it is the client's turn.
+        if head.status == 100 {
+            patience.may_send();
         }
         // RFC 9110 §15.2: an HTTP/1.0 client cannot parse an interim response.
         if terms.client == Version::Http11 {

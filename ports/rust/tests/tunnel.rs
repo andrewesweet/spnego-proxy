@@ -363,3 +363,14 @@ async fn a_tls_record_slower_than_the_timeout_arrives_whole() {
     assert!(start.elapsed() > IDLE * 10);
     assert!(!relay.is_finished());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_tls_connection_that_breaks_releases_the_client() {
+    let (mut client, server, relay) = tls_tunnel(1 << 16, |far| far).await;
+    drop(server.into_inner().0);
+    let _ = client.write_all(b"data").await;
+    let mut rest = Vec::new();
+    let _ = client.read_to_end(&mut rest).await;
+    assert_eq!(rest, b"");
+    assert!(matches!(relay.await.unwrap(), End::Failed(_)));
+}
