@@ -151,6 +151,10 @@ request gets a `400`, first or later on its connection. A connection that ends
 or times out between requests, or part-way through a later one, closes without
 an answer.
 
+An HTTP/1.1 request, `CONNECT` included, needs exactly one valid `Host` field.
+Without it the proxy answers `400` and forwards nothing (RFC 9112 §3.2).
+HTTP/1.0 requests may omit the field if the request target names the host.
+
 With `-noproxy`, a request for another host on the same client connection
 goes through the routing decision again: matching hosts are dialled directly,
 and other hosts use the upstream proxy. See the
