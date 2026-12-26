@@ -190,6 +190,9 @@ func runClientStep(conn net.Conn, br *bufio.Reader, st ClientStep, vars Vars, re
 			}
 			return nil
 		}
+		if st.Until != "" && st.Text == "" {
+			return nil // reading up to the marker is the whole assertion
+		}
 		want := vars.expand(st.Text)
 		if string(data) != want {
 			return fmt.Errorf("raw bytes: want %q, got %q", want, string(data))
