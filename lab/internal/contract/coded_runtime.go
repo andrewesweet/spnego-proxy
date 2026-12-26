@@ -269,6 +269,74 @@ func runTunnelIdleTimeout(ctx context.Context, cc *CaseContext) error {
 	return fmt.Errorf("timeout=0 tunnel closed: %v", rerr)
 }
 
+// runTunnelStalledReader checks that a side that stops reading ends the tunnel
+// even while it keeps sending a byte now and then. The target stalls first,
+// then the client.
+func runTunnelStalledReader(ctx context.Context, cc *CaseContext) error {
+	k, err := startFreshKDC(ctx)
+	if err != nil {
+		return err
+	}
+	defer k.Stop()
+	const limit = 10 * time.Second // with -idle-timeout 1s
+	trickle := func(c net.Conn) {
+		for {
+			if _, err := io.WriteString(c, "a"); err != nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	flood := func(c net.Conn) {
+		go func() { _, _ = io.Copy(io.Discard, c) }()
+		chunk := make([]byte, 32*1024)
+		for {
+			if _, err := c.Write(chunk); err != nil {
+				return
+			}
+		}
+	}
+	for _, side := range []struct {
+		name           string
+		target, client func(net.Conn)
+	}{{"target", trickle, flood}, {"client", flood, trickle}} {
+		targetDone := make(chan struct{})
+		addr, stopTarget, err := startRawTarget(func(c net.Conn) {
+			defer close(targetDone)
+			side.target(c)
+		})
+		if err != nil {
+			return err
+		}
+		p, conn, _, err := directTunnel(ctx, cc, k, addr, "1s")
+		if err != nil {
+			stopTarget()
+			return err
+		}
+		_ = conn.SetDeadline(time.Time{})
+		clientDone := make(chan struct{})
+		go func() { defer close(clientDone); side.client(conn) }()
+		late := time.After(limit)
+		for end, done := range map[string]chan struct{}{"target": targetDone, "client": clientDone} {
+			select {
+			case <-done:
+			case <-late:
+				err = fmt.Errorf("the %s stopped reading: connection to the %s still open after %s with -idle-timeout 1s", side.name, end, limit)
+			}
+			if err != nil {
+				break
+			}
+		}
+		_ = conn.Close()
+		_ = p.Stop()
+		stopTarget()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func runTunnelHalfClose(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -623,6 +691,7 @@ func runShutdownDrainTimeout(ctx context.Context, cc *CaseContext) error {
 }
 
 func init() {
+	registerCoded(CodedCase{ID: "tunnel-stalled-reader", Parallel: true, Catalogue: "FEAT-TUNNEL-1.wire", Catches: "keeps a tunnel open while one side reads nothing, because that side still sends", Run: runTunnelStalledReader})
 	registerCoded(CodedCase{ID: "tunnel-idle-timeout", Parallel: true, Catalogue: "FEAT-TUNNEL-1.wire", Catches: "closes active/one-way tunnel too early, keeps idle tunnel open, or fails timeout=0", Run: runTunnelIdleTimeout})
 	registerCoded(CodedCase{ID: "tunnel-half-close", Catalogue: "STD-D2.2", Catches: "full-closes on client EOF so reverse reply is lost", Run: runTunnelHalfClose})
 	registerCoded(CodedCase{ID: "tunnel-half-close-feature", Catalogue: "FEAT-TUNNEL-2.wire", Catches: "does not propagate half-close with timeout enabled/disabled", Run: runTunnelHalfClose})

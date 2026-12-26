@@ -1,0 +1,40 @@
+{
+  "id": "j1-http10-response-upstream",
+  "catalogue": "STD-J1",
+  "catches": "relays the HTTP/1.0 of an upstream's status line instead of sending its own version",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/j1"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/j1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "status_line": "HTTP/1.1 200 OK",
+        "body": "hello"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}
