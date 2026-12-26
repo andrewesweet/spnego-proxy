@@ -1,0 +1,85 @@
+{
+  "id": "noproxy-1-cidr-match-and-nonmatch",
+  "catalogue": "FEAT-NOPROXY-1.wire",
+  "catches": "CIDR noproxy pattern fails to route direct or nonmatch fails to go upstream",
+  "flags": [
+    "-noproxy",
+    "127.0.0.0/8"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/direct",
+            "headers": [
+              {
+                "name": "Via",
+                "value": "HTTP/1.1 {{pseudonym}}"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-Direct: yes\r\n\r\nD"
+        }
+      ]
+    }
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/up",
+            "headers": [
+              {
+                "name": "Proxy-Authorization",
+                "value": "Negotiate {{token}}"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nU"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/direct HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\nGET http://example.com/up HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "X-Direct",
+            "value": "yes"
+          },
+          {
+            "name": "Via",
+            "value_contains": "{{pseudonym}}"
+          }
+        ],
+        "body": "D"
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "U"
+      }
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "id": "c2-unrecognized-headers",
+  "catalogue": "STD-C2",
+  "catches": "drops or modifies unrecognized end-to-end headers",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/",
+            "headers": [
+              {
+                "name": "X-Exotic-Widget",
+                "value": "foo"
+              },
+              {
+                "name": "X-App-Request-Id",
+                "value": "id-1"
+              },
+              {
+                "name": "X-Trace-Context",
+                "value": "trace"
+              },
+              {
+                "name": "X-Custom-Vendor",
+                "value": "v"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Exotic-Widget: foo\r\nX-App-Request-Id: id-1\r\nX-Trace-Context: trace\r\nX-Custom-Vendor: v\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}

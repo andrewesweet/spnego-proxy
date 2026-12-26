@@ -1,0 +1,50 @@
+{
+  "id": "errors-8-malformed-request",
+  "catalogue": "FEAT-ERRORS-8",
+  "catches": "malformed first request does not return exact 400 http_request_error body",
+  "flags": [],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "GARBAGE\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 400,
+        "status_line": "HTTP/1.1 400 Bad Request",
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_request_error"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=utf-8"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          },
+          {
+            "name": "Content-Length",
+            "value": "181"
+          },
+          {
+            "name": "Via",
+            "absent": true
+          },
+          {
+            "name": "Date",
+            "absent": true
+          }
+        ],
+        "body": "spnego-proxy error: http_request_error\n\nThe proxy could not read or parse the HTTP request.\n\nSuggested action: Verify the client is sending a well-formed HTTP request to the proxy.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

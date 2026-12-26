@@ -1,0 +1,69 @@
+{
+  "id": "f1-expect-forwarded",
+  "catalogue": "STD-F1",
+  "catches": "drops Expect header or invents Expect when absent",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "POST",
+            "target": "http://example.com/upload",
+            "headers": [
+              {
+                "name": "Expect",
+                "value": "100-continue"
+              }
+            ],
+            "body": "hello"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/noexpect",
+            "headers": [
+              {
+                "name": "Expect",
+                "absent": true
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "POST http://example.com/upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\nhello"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://example.com/noexpect HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}

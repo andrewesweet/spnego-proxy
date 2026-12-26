@@ -1,0 +1,79 @@
+{
+  "id": "limits-4-steady-body",
+  "catalogue": "FEAT-LIMITS-4",
+  "catches": "limits the whole response instead of each wait",
+  "flags": [
+    "-response-timeout",
+    "300ms"
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+        },
+        {
+          "op": "wait",
+          "wait_ms": 150
+        },
+        {
+          "op": "send",
+          "text": "h"
+        },
+        {
+          "op": "wait",
+          "wait_ms": 150
+        },
+        {
+          "op": "send",
+          "text": "e"
+        },
+        {
+          "op": "wait",
+          "wait_ms": 150
+        },
+        {
+          "op": "send",
+          "text": "l"
+        },
+        {
+          "op": "wait",
+          "wait_ms": 150
+        },
+        {
+          "op": "send",
+          "text": "l"
+        },
+        {
+          "op": "wait",
+          "wait_ms": 150
+        },
+        {
+          "op": "send",
+          "text": "o"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "hello"
+      }
+    }
+  ]
+}

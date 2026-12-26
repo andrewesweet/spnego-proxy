@@ -1,0 +1,73 @@
+{
+  "id": "b1-request-hop-by-hop",
+  "catalogue": "STD-B1",
+  "catches": "forwards Connection-named or well-known hop-by-hop request headers",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/",
+            "headers": [
+              {
+                "name": "Connection",
+                "absent": true
+              },
+              {
+                "name": "X-Custom-Hop",
+                "absent": true
+              },
+              {
+                "name": "X-Legitimate",
+                "value": "keep-me"
+              },
+              {
+                "name": "Keep-Alive",
+                "absent": true
+              },
+              {
+                "name": "Proxy-Connection",
+                "absent": true
+              },
+              {
+                "name": "TE",
+                "absent": true
+              },
+              {
+                "name": "Trailer",
+                "absent": true
+              },
+              {
+                "name": "Upgrade",
+                "absent": true
+              },
+              {
+                "name": "Proxy-Authorization",
+                "value": "Negotiate {{token}}"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: X-Custom-Hop\r\nX-Custom-Hop: secret\r\nX-Legitimate: keep-me\r\nKeep-Alive: timeout=5\r\nProxy-Connection: keep-alive\r\nTE: trailers\r\nTrailer: X-Checksum\r\nUpgrade: websocket\r\nProxy-Authorization: Basic abc123\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}

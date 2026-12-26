@@ -1,0 +1,72 @@
+{
+  "id": "k4-2-different-host-reroute",
+  "catalogue": "STD-K4.2",
+  "catches": "sends second-host request over the first direct connection",
+  "flags": [
+    "-noproxy",
+    "127.0.0.1"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/a"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nA"
+        },
+        {
+          "op": "expect_closed"
+        }
+      ]
+    }
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/b",
+            "headers": [
+              {
+                "name": "Proxy-Authorization",
+                "value": "Negotiate {{token}}"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nB"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/a HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\nGET http://example.com/b HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "A"
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "B"
+      }
+    }
+  ]
+}

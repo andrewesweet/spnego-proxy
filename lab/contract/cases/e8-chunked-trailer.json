@@ -1,0 +1,36 @@
+{
+  "id": "e8-chunked-trailer",
+  "catalogue": "STD-E8",
+  "catches": "misframes chunked response with trailer or advertises trailer it drops",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/e7"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n5\r\nhello\r\n0\r\nX-Checksum: abc123\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/e7 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "hello"
+      }
+    }
+  ]
+}

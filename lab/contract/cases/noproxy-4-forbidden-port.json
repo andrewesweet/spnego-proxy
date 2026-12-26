@@ -1,0 +1,35 @@
+{
+  "id": "noproxy-4-forbidden-port",
+  "catalogue": "FEAT-NOPROXY-4",
+  "catches": "noproxy CONNECT to forbidden port is not rejected before dial",
+  "flags": [
+    "-noproxy",
+    "127.0.0.1",
+    "-connect-ports",
+    "443"
+  ],
+  "target": [],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "CONNECT 127.0.0.1:25 HTTP/1.1\r\nHost: 127.0.0.1:25\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 403,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_request_denied"
+          }
+        ],
+        "body": "spnego-proxy error: http_request_denied\n\nCONNECT to the requested port is not allowed.\n\nSuggested action: The proxy restricts CONNECT tunneling to specific ports. Contact the proxy administrator.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

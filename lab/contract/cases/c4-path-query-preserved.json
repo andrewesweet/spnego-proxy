@@ -1,0 +1,35 @@
+{
+  "id": "c4-path-query-preserved",
+  "catalogue": "STD-C4",
+  "catches": "rewrites path or query of absolute-form request target",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/path/to/resource?q=1&r=2%20"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/path/to/resource?q=1&r=2%20 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}

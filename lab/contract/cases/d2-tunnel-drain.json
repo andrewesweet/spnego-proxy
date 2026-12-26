@@ -1,0 +1,44 @@
+{
+  "id": "d2-tunnel-drain",
+  "catalogue": "STD-D2",
+  "catches": "loses buffered upstream tunnel data before EOF",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "CONNECT",
+            "target": "example.com:443"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        },
+        {
+          "op": "send",
+          "text": "TUNNEL-DATA-FROM-UPSTREAM-THAT-MUST-ARRIVE"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "connect": true
+      }
+    },
+    {
+      "op": "read_until_eof",
+      "text": "TUNNEL-DATA-FROM-UPSTREAM-THAT-MUST-ARRIVE"
+    }
+  ]
+}

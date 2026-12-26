@@ -1,0 +1,52 @@
+{
+  "id": "f2-3-early-final",
+  "catalogue": "STD-F2.3",
+  "catches": "early 417 is not relayed or connection is reused after withheld upload",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request_head",
+          "expect": {
+            "method": "POST",
+            "target": "http://example.com/upload",
+            "headers": [
+              {
+                "name": "Expect",
+                "value": "100-continue"
+              },
+              {
+                "name": "Content-Length",
+                "value": "5"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 417 Expectation Failed\r\nContent-Length: 6\r\n\r\ndenied"
+        },
+        {
+          "op": "expect_closed"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "POST http://example.com/upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 417,
+        "body": "denied"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

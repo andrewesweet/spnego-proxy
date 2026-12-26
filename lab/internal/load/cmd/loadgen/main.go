@@ -1,0 +1,115 @@
+// Command loadgen is the lab's separate-process open-loop load generator.
+// It writes one JSON event object per line (S5 phases) and a final result
+// object with type "result" to stdout. It never imports contestant code.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"runtime"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/load"
+)
+
+func main() {
+	var cfg load.Config
+	var gcPercent int
+	var gomaxprocs int
+	var outPath string
+	var mode string
+	var hold time.Duration
+	var duration time.Duration
+	var timeout time.Duration
+	var drain time.Duration
+	var lead time.Duration
+	var maxLateness time.Duration
+
+	flag.StringVar(&mode, "mode", "S1", "S1|S2|S4|S5")
+	flag.StringVar(&cfg.Target, "target", "", "proxy or upstream host:port")
+	flag.StringVar(&cfg.Host, "host", "any", "absolute-form Host authority for S1")
+	flag.StringVar(&cfg.ConnectHost, "connect-host", "echo:443", "CONNECT authority")
+	flag.Float64Var(&cfg.Rate, "rate", 0, "offered requests per second (S1, S2)")
+	flag.DurationVar(&duration, "duration", 0, "schedule duration (S1, S2)")
+	flag.IntVar(&cfg.Conns, "conns", 0, "persistent connection workers (S1)")
+	flag.IntVar(&cfg.Workers, "workers", 0, "fresh-connection workers (S2)")
+	flag.IntVar(&cfg.BodySize, "body", 0, "response body bytes (S1) or echo payload bytes (S2)")
+	flag.DurationVar(&timeout, "timeout", 5*time.Second, "per-operation timeout")
+	flag.DurationVar(&drain, "drain", 2*time.Second, "drain wait after the last scheduled arrival")
+	flag.DurationVar(&lead, "lead", 20*time.Millisecond, "setup lead before the first intended arrival")
+	flag.IntVar(&cfg.QueueCap, "queue", 64, "per-worker queued arrivals before counting missed")
+	flag.IntVar(&cfg.WarmupRequests, "warmup", 0, "S1 requests per persistent connection before the timed schedule")
+	flag.BoolVar(&cfg.DirectToken, "direct-token", false, "send a unique fake token on the first request of every new socket")
+	flag.Uint64Var(&cfg.Seed, "seed", 1, "deterministic payload/seed base")
+	flag.DurationVar(&maxLateness, "max-lateness", 0, "skip slots later than this (0 keeps them)")
+	flag.IntVar(&gcPercent, "gc", -1, "GOGC for the generator (-1 disables GC so pauses cannot reach p99)")
+	flag.IntVar(&gomaxprocs, "gomaxprocs", 4, "GOMAXPROCS for the generator")
+	flag.IntVar(&cfg.Tunnels, "tunnels", 0, "bulk tunnel count (S4)")
+	flag.Int64Var(&cfg.Bytes, "bytes", 0, "total payload bytes per direction (S4)")
+	flag.IntVar(&cfg.Chunk, "chunk", 0, "bulk chunk bytes (S4)")
+	flag.IntVar(&cfg.IdleTunnels, "idle", 0, "idle tunnel count (S5)")
+	flag.DurationVar(&hold, "hold", time.Second, "idle hold duration (S5)")
+	flag.IntVar(&cfg.ProbeSize, "probe", 0, "idle probe payload bytes (S5)")
+	flag.StringVar(&outPath, "out", "", "optional path to also write the result JSON")
+	flag.Parse()
+
+	cfg.Mode = load.Mode(mode)
+	cfg.Duration = duration
+	cfg.Timeout = timeout
+	cfg.Drain = drain
+	cfg.Lead = lead
+	cfg.MaxLateness = maxLateness
+	cfg.Hold = hold
+	cfg.SetGC = true
+	cfg.GCPercent = gcPercent
+	if gomaxprocs > 0 {
+		runtime.GOMAXPROCS(gomaxprocs)
+	}
+	if cfg.Target == "" {
+		fmt.Fprintln(os.Stderr, "loadgen: -target is required")
+		os.Exit(2)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var outMu sync.Mutex
+	enc := json.NewEncoder(os.Stdout)
+	cfg.Progress = func(ev load.Event) {
+		if ev.Type == "" {
+			ev.Type = "event"
+		}
+		outMu.Lock()
+		_ = enc.Encode(ev)
+		outMu.Unlock()
+		if ev.Phase == "measure_start" {
+			// Give the runner a window to snapshot proxy/upstream counters after
+			// warm-up and before the first timed arrival.
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+
+	res, err := load.Run(ctx, cfg)
+	if res != nil {
+		res.Type = "result"
+		outMu.Lock()
+		_ = enc.Encode(res)
+		outMu.Unlock()
+		if outPath != "" {
+			data, merr := json.MarshalIndent(res, "", "  ")
+			if merr == nil {
+				_ = os.WriteFile(outPath, append(data, '\n'), 0o644)
+			}
+		}
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "loadgen:", err)
+		os.Exit(1)
+	}
+}

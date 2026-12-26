@@ -1,0 +1,39 @@
+{
+  "id": "i1-http10-plain-closes",
+  "catalogue": "STD-I1",
+  "catches": "keeps plain HTTP/1.0 client connection open",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.0\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "OK"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

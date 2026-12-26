@@ -1,0 +1,61 @@
+{
+  "id": "b1-2-response-hop-by-hop",
+  "catalogue": "STD-B1.2",
+  "catches": "relays response Connection-named and well-known hop-by-hop headers",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nConnection: X-Hop\r\nX-Hop: secret\r\nKeep-Alive: timeout=5\r\nProxy-Connection: keep-alive\r\nUpgrade: websocket\r\nTE: trailers\r\nContent-Length: 0\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "Connection",
+            "absent": true
+          },
+          {
+            "name": "X-Hop",
+            "absent": true
+          },
+          {
+            "name": "Keep-Alive",
+            "absent": true
+          },
+          {
+            "name": "Proxy-Connection",
+            "absent": true
+          },
+          {
+            "name": "Upgrade",
+            "absent": true
+          },
+          {
+            "name": "TE",
+            "absent": true
+          }
+        ]
+      }
+    }
+  ]
+}

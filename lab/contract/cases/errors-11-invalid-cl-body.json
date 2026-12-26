@@ -1,0 +1,62 @@
+{
+  "id": "errors-11-invalid-cl-body",
+  "catalogue": "FEAT-ERRORS-11",
+  "catches": "invalid Content-Length error body/length wrong",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: not-a-number\r\n\r\nbody"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 502,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_protocol_error"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=utf-8"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          },
+          {
+            "name": "Content-Length",
+            "value": "262"
+          },
+          {
+            "name": "Via",
+            "absent": true
+          },
+          {
+            "name": "Date",
+            "absent": true
+          }
+        ],
+        "body": "spnego-proxy error: http_protocol_error\n\nThe upstream proxy sent a response with an invalid Content-Length header.\n\nSuggested action: This may indicate a misconfigured upstream proxy or an attempt at response splitting. Contact the upstream proxy administrator.\n"
+      }
+    }
+  ]
+}

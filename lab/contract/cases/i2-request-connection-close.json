@@ -1,0 +1,42 @@
+{
+  "id": "i2-request-connection-close",
+  "catalogue": "STD-I2",
+  "catches": "processes pipelined request after client Connection: close",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/first"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        },
+        {
+          "op": "expect_closed"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/first HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\nGET http://example.com/second HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "OK"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

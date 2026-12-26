@@ -1,0 +1,38 @@
+{
+  "id": "d3-connect-no-transfer-encoding",
+  "catalogue": "STD-D3",
+  "catches": "CONNECT 2xx response carries Transfer-Encoding/Content-Length/Connection or extra headers",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "CONNECT",
+            "target": "example.com:443"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 Connection Established\r\n\r\n"
+        },
+        {
+          "op": "wait",
+          "wait_ms": 250
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+    },
+    {
+      "op": "expect_raw",
+      "until": "\r\n\r\n",
+      "text": "HTTP/1.1 200 OK\r\nVia: HTTP/1.1 {{pseudonym}}\r\n\r\n"
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "id": "a2-loop-other-pseudonym-forwarded",
+  "catalogue": "STD-A2",
+  "catches": "false loop detection for a different Via pseudonym",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/",
+            "headers": [
+              {
+                "name": "Via",
+                "value": "1.1 other, HTTP/1.1 {{pseudonym}}"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 other\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}

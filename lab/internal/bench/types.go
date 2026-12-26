@@ -1,0 +1,193 @@
+// Package bench runs paired block benchmarks of spnego-proxy contestants.
+// It starts a fresh proxy process and port for every measurement, balances
+// contestant orders and the A/B CPU masks, checks upstream work against the
+// generator, and feeds valid block rows to internal/stats. A row whose
+// generator and upstream counts disagree is INVALID and never averaged.
+package bench
+
+import (
+	"github.com/andrewesweet/spnego-proxy/lab/internal/stats"
+	"time"
+)
+
+// Contestant is one runnable proxy binary. The command-line lab builds
+// binaries from lab/contestants/*.json; selftest supplies built scratch
+// binaries directly.
+type Contestant struct {
+	Name string
+	Bin  string
+	Env  map[string]string
+}
+
+// Options selects what a bench run measures.
+type Options struct {
+	Contestants []Contestant
+	Scenarios   []string
+	Budget      int // 1 or 2 vCPUs for the proxy
+	Blocks      int
+
+	Root         string // repository root; discovered when empty
+	WorkDir      string // results directory; default lab/results/<time>
+	LoadgenBin   string // built when empty
+	UpstreamdBin string // built when empty
+
+	// Optional overrides (selftest uses short values; official runs use the
+	// defaults below).
+	Quick            bool
+	CapacityDuration time.Duration
+	ConfirmDuration  time.Duration
+	FixedRunDuration time.Duration
+	S4Bytes          int64
+	S5Stages         []int
+	S5Hold           time.Duration
+	FixedRates       map[string]float64 // scenario -> absolute rate, skips capacity search
+	SkipCapacity     bool
+	Progress         func(string)
+}
+
+func (o *Options) defaults() {
+	if o.Budget != 1 && o.Budget != 2 {
+		o.Budget = 1
+	}
+	if o.Blocks <= 0 {
+		o.Blocks = 1
+	}
+	if len(o.Scenarios) == 0 {
+		o.Scenarios = []string{"S1", "S1max", "S1wrk", "S2", "S4", "S5", "S8"}
+	}
+	if o.CapacityDuration <= 0 {
+		if o.Quick {
+			o.CapacityDuration = 350 * time.Millisecond
+		} else {
+			o.CapacityDuration = time.Second
+		}
+	}
+	if o.ConfirmDuration <= 0 {
+		if o.Quick {
+			o.ConfirmDuration = 700 * time.Millisecond
+		} else {
+			o.ConfirmDuration = 30 * time.Second
+		}
+	}
+	if o.FixedRunDuration <= 0 {
+		if o.Quick {
+			o.FixedRunDuration = 600 * time.Millisecond
+		} else {
+			o.FixedRunDuration = 5 * time.Second
+		}
+	}
+	if o.S4Bytes <= 0 {
+		if o.Quick {
+			o.S4Bytes = 1 << 30
+		} else {
+			o.S4Bytes = 8 << 30
+		}
+	}
+	if len(o.S5Stages) == 0 {
+		if o.Quick {
+			o.S5Stages = []int{50, 100}
+		} else {
+			o.S5Stages = []int{100, 500, 1000}
+		}
+	}
+	if o.S5Hold <= 0 {
+		if o.Quick {
+			o.S5Hold = 200 * time.Millisecond
+		} else {
+			o.S5Hold = 600 * time.Millisecond
+		}
+	}
+	if o.Progress == nil {
+		o.Progress = func(string) {}
+	}
+}
+
+// ErrorsJSON is the row form of the generator error classes.
+type ErrorsJSON struct {
+	Connect   int64 `json:"connect"`
+	Status    int64 `json:"status"`
+	Timeout   int64 `json:"timeout"`
+	Reset     int64 `json:"reset"`
+	ShortBody int64 `json:"short_body"`
+	BadHash   int64 `json:"bad_hash"`
+	Total     int64 `json:"total"`
+}
+
+func errorsFromCounts(c, st, to, re, sh, bh int64) ErrorsJSON {
+	return ErrorsJSON{Connect: c, Status: st, Timeout: to, Reset: re, ShortBody: sh, BadHash: bh,
+		Total: c + st + to + re + sh + bh}
+}
+
+// Row is one measurement row, written as a JSON line to rows.jsonl.
+type Row struct {
+	Scenario        string             `json:"scenario"`
+	Block           int                `json:"block"`
+	Order           int                `json:"order"`
+	Contestant      string             `json:"contestant"`
+	Mask            string             `json:"mask"` // A or B
+	Budget          int                `json:"budget"`
+	Valid           bool               `json:"valid"`
+	InvalidReason   string             `json:"invalid_reason,omitempty"`
+	Discarded       bool               `json:"discarded"` // its block was disturbed and rerun
+	Attempt         int                `json:"attempt"`   // 0 for the block's first run
+	OtherCPUCores   float64            `json:"other_cpu_cores"`
+	Metrics         map[string]float64 `json:"metrics"`
+	Errors          ErrorsJSON         `json:"errors"`
+	Scheduled       int64              `json:"scheduled"`
+	Missed          int64              `json:"missed"`
+	Unfinished      int64              `json:"unfinished"`
+	UpstreamCount   int64              `json:"upstream_count"`
+	GeneratorCount  int64              `json:"generator_count"`
+	Violations      int64              `json:"violations"`
+	GenCPUShare     float64            `json:"generator_cpu_share"`
+	UpstreamShare   float64            `json:"upstream_cpu_share"`
+	ProxyCPUShare   float64            `json:"proxy_cpu_share"`
+	ProxyThreads    int                `json:"proxy_threads"`
+	GenThreads      int                `json:"generator_threads"`
+	UpstreamThreads int                `json:"upstream_threads"`
+	ProxyPeakBytes  int64              `json:"proxy_peak_bytes"`
+	ProxyPSSBytes   int64              `json:"proxy_pss_bytes"`
+	GeneratorCPU    float64            `json:"generator_cpu_seconds"`
+	ProxyCPU        float64            `json:"proxy_cpu_seconds"`
+	UpstreamCPU     float64            `json:"upstream_cpu_seconds"`
+	LabCPU          float64            `json:"lab_cpu_seconds"` // whole guest less outside processes
+	WallSeconds     float64            `json:"wall_seconds"`
+	Rate            float64            `json:"rate,omitempty"`
+	GitRevision     string             `json:"git_revision"`
+	ToolVersions    map[string]string  `json:"tool_versions"`
+	TimestampUnix   int64              `json:"timestamp_unix"`
+}
+
+// CapacityTrial is one capacity-search or confirmation attempt.
+type CapacityTrial struct {
+	Scenario      string  `json:"scenario"`
+	Contestant    string  `json:"contestant"`
+	Block         int     `json:"block"` // 0 for search/confirm
+	Rate          float64 `json:"rate"`
+	Pass          bool    `json:"pass"`
+	Reason        string  `json:"reason,omitempty"`
+	P99Ms         float64 `json:"p99_ms"`
+	P50Ms         float64 `json:"p50_ms"`
+	Success       int64   `json:"success"`
+	Scheduled     int64   `json:"scheduled"`
+	Errors        int64   `json:"errors"`
+	Missed        int64   `json:"missed"`
+	Unfinished    int64   `json:"unfinished"`
+	Duration      float64 `json:"duration_seconds"`
+	GenCPUShare   float64 `json:"generator_cpu_share"`
+	UpstreamShare float64 `json:"upstream_cpu_share"`
+	ProxyCPUShare float64 `json:"proxy_cpu_share"`
+	OtherCPUCores float64 `json:"other_cpu_cores"`
+	Discarded     bool    `json:"discarded"`
+}
+
+// Summary is the result of a bench run.
+type Summary struct {
+	Dir        string
+	Rows       []Row
+	Trials     []CapacityTrial
+	Comparison *stats.Comparison
+	Report     string // markdown path
+	RowsPath   string
+	Invalid    int
+}

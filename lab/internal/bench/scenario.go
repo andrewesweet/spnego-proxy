@@ -1,0 +1,704 @@
+package bench
+
+import (
+	"context"
+	"fmt"
+	"syscall"
+	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
+	"github.com/andrewesweet/spnego-proxy/lab/internal/load"
+)
+
+func (r *runner) initRow(scenario string, block, order int, c Contestant, budget int, mask string) Row {
+	return Row{
+		Scenario:      scenario,
+		Block:         block,
+		Order:         order,
+		Contestant:    c.Name,
+		Mask:          mask,
+		Budget:        budget,
+		Valid:         true,
+		Metrics:       map[string]float64{},
+		GitRevision:   r.revision,
+		ToolVersions:  copyMap(r.versions),
+		TimestampUnix: time.Now().Unix(),
+	}
+}
+
+func invalidate(row *Row, reason string) {
+	if reason == "" {
+		return
+	}
+	row.Valid = false
+	if row.InvalidReason == "" {
+		row.InvalidReason = reason
+	} else {
+		row.InvalidReason += "; " + reason
+	}
+}
+
+func (r *runner) fillMeasurement(row *Row, m *measurement) {
+	if m == nil {
+		invalidate(row, "no measurement")
+		return
+	}
+	proxyCPU := (m.after.CPU - m.before.CPU).Seconds()
+	if proxyCPU < 0 {
+		proxyCPU = 0
+	}
+	upCPU := m.upAfter.CPUSeconds - m.upBefore.CPUSeconds
+	if upCPU < 0 {
+		upCPU = 0
+	}
+	elapsed := m.wall
+	if elapsed <= 0 {
+		elapsed = m.elapsed.Seconds()
+	}
+	if elapsed <= 0 {
+		elapsed = 1e-9
+	}
+	viol := m.upAfter.Violations - m.upBefore.Violations
+	if viol < 0 {
+		viol = 0
+	}
+	row.ProxyCPU = proxyCPU
+	row.UpstreamCPU = upCPU
+	row.LabCPU = m.labCPU
+	row.WallSeconds = elapsed
+	row.Violations = viol
+	row.ProxyThreads = m.after.Threads
+	row.UpstreamThreads = m.upAfter.Threads
+	row.ProxyPeakBytes = m.after.CgroupPeak
+	row.ProxyPSSBytes = m.after.PSS
+	row.ProxyCPUShare = proxyCPU / elapsed / float64(row.Budget)
+	upCPUs := m.upAfter.CPUsAllowed
+	if upCPUs <= 0 {
+		upCPUs = 4
+	}
+	row.UpstreamShare = upCPU / elapsed / float64(upCPUs)
+	if m.gen != nil {
+		gen := m.gen
+		row.Errors = errsJSON(gen.Errors)
+		row.GeneratorCPU = gen.ProcessCPUSeconds
+		row.GenThreads = gen.Threads
+		genCPUs := gen.CPUsAllowed
+		if genCPUs <= 0 {
+			genCPUs = 4
+		}
+		row.GenCPUShare = gen.ProcessCPUSeconds / row.WallSeconds / float64(genCPUs)
+	}
+}
+
+// checkToken has MIT GSSAPI accept the newest token this row put on the wire.
+func (r *runner) checkToken(row *Row, tokens []string) {
+	if len(tokens) == 0 {
+		invalidate(row, "no token reached the upstream")
+		return
+	}
+	if _, err := env.VerifyToken(r.kdc, tokens[len(tokens)-1]); err != nil {
+		invalidate(row, "token rejected: "+err.Error())
+	}
+}
+
+// dropIfHelperLimited removes a throughput figure when the generator or the
+// upstream was too busy for it to be the proxy's.
+func dropIfHelperLimited(row *Row, metric string) {
+	if row.GenCPUShare >= helperLimit || row.UpstreamShare >= helperLimit {
+		delete(row.Metrics, metric)
+		row.Metrics["helper_limited"] = 1
+	}
+}
+
+const helperLimit = 0.70
+
+func validateGenerator(row *Row, gen *load.Result) {
+	if gen == nil {
+		invalidate(row, "missing generator result")
+		return
+	}
+	if gen.Errors.Total() != 0 {
+		invalidate(row, fmt.Sprintf("generator errors=%d", gen.Errors.Total()))
+	}
+	if gen.Missed != 0 {
+		invalidate(row, fmt.Sprintf("missed arrivals=%d", gen.Missed))
+	}
+	if gen.Unfinished != 0 {
+		invalidate(row, fmt.Sprintf("unfinished=%d", gen.Unfinished))
+	}
+	if gen.WarmupErrors != 0 {
+		invalidate(row, fmt.Sprintf("warm-up errors=%d", gen.WarmupErrors))
+	}
+}
+
+// runS1 offers a fixed rate, or with rate 0 lets every connection send its
+// next request as soon as the last one is answered.
+func (r *runner) runS1(ctx context.Context, c Contestant, budget int, mask string, rate float64, duration time.Duration, block, order int) Row {
+	name := "S1"
+	if rate == 0 {
+		name = "S1max"
+	}
+	row := r.initRow(name, block, order, c, budget, mask)
+	cfg := load.Config{
+		Mode:           load.ModeS1,
+		Rate:           rate,
+		Duration:       duration,
+		Conns:          64,
+		BodySize:       1024,
+		Timeout:        5 * time.Second,
+		Drain:          2 * time.Second,
+		Lead:           20 * time.Millisecond,
+		QueueCap:       64,
+		WarmupRequests: 1,
+		Seed:           1,
+		SetGC:          true,
+		GCPercent:      -1,
+	}
+	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20})
+	if m == nil || m.gen == nil {
+		if err != nil {
+			invalidate(&row, "measure: "+err.Error())
+		} else {
+			invalidate(&row, "measure: no result")
+		}
+		return row
+	}
+	row = func() Row { rr := row; r.fillMeasurement(&rr, m); return rr }()
+	if err != nil {
+		invalidate(&row, "loadgen: "+err.Error())
+	}
+	gen := m.gen
+	validateGenerator(&row, gen)
+	row.Scheduled = gen.Scheduled
+	row.Missed = gen.Missed
+	row.Unfinished = gen.Unfinished
+	upReq := m.upAfter.Requests - m.upBefore.Requests
+	upConn := m.upAfter.Connects - m.upBefore.Connects
+	row.UpstreamCount = upReq
+	row.GeneratorCount = gen.Success
+	if upReq != gen.Success {
+		invalidate(&row, fmt.Sprintf("upstream requests %d != generator success %d", upReq, gen.Success))
+	}
+	if upConn != 0 {
+		invalidate(&row, fmt.Sprintf("unexpected upstream CONNECTs %d", upConn))
+	}
+	if gen.Success != gen.Scheduled {
+		invalidate(&row, fmt.Sprintf("success %d != scheduled %d", gen.Success, gen.Scheduled))
+	}
+	if row.Violations != 0 {
+		invalidate(&row, fmt.Sprintf("upstream violations %d", row.Violations))
+	}
+	if gen.Success > 0 {
+		row.Metrics["cpu_per_1k"] = row.ProxyCPU / float64(gen.Success) * 1000
+		row.Metrics["lab_cpu_per_1k"] = row.LabCPU / float64(gen.Success) * 1000
+	}
+	if rate > 0 { // at saturation the figure includes the wait for a slot
+		row.Metrics["p50_ms"] = gen.Latency.P50Ms
+		row.Metrics["p99_ms"] = gen.Latency.P99Ms
+	}
+	row.Metrics["throughput_rps"] = gen.ThroughputRPS
+	if gen.ThroughputRPS <= 0 && gen.DurationSeconds > 0 {
+		row.Metrics["throughput_rps"] = float64(gen.Success) / gen.DurationSeconds
+	}
+	if rate == 0 {
+		dropIfHelperLimited(&row, "throughput_rps")
+	}
+	r.checkToken(&row, m.upAfter.Tokens)
+	return row
+}
+
+func (r *runner) runS2(ctx context.Context, c Contestant, budget int, mask string, rate float64, duration time.Duration, block, order int) Row {
+	row := r.initRow("S2", block, order, c, budget, mask)
+	cfg := load.Config{
+		Mode:        load.ModeS2,
+		ConnectHost: "echo:443",
+		Rate:        rate,
+		Duration:    duration,
+		Workers:     64,
+		BodySize:    64,
+		Timeout:     5 * time.Second,
+		Drain:       2 * time.Second,
+		Lead:        20 * time.Millisecond,
+		QueueCap:    64,
+		Seed:        1,
+		SetGC:       true,
+		GCPercent:   -1,
+	}
+	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20})
+	if m == nil || m.gen == nil {
+		if err != nil {
+			invalidate(&row, "measure: "+err.Error())
+		} else {
+			invalidate(&row, "measure: no result")
+		}
+		return row
+	}
+	rr := row
+	r.fillMeasurement(&rr, m)
+	row = rr
+	if err != nil {
+		invalidate(&row, "loadgen: "+err.Error())
+	}
+	gen := m.gen
+	validateGenerator(&row, gen)
+	row.Scheduled = gen.Scheduled
+	row.Missed = gen.Missed
+	row.Unfinished = gen.Unfinished
+	upReq := m.upAfter.Requests - m.upBefore.Requests
+	upConn := m.upAfter.Connects - m.upBefore.Connects
+	row.UpstreamCount = upReq
+	row.GeneratorCount = gen.Success
+	if upReq != gen.Success {
+		invalidate(&row, fmt.Sprintf("upstream requests %d != generator success %d", upReq, gen.Success))
+	}
+	if upConn != gen.Success {
+		invalidate(&row, fmt.Sprintf("upstream CONNECTs %d != generator success %d", upConn, gen.Success))
+	}
+	if gen.Success != gen.Scheduled {
+		invalidate(&row, fmt.Sprintf("success %d != scheduled %d", gen.Success, gen.Scheduled))
+	}
+	if row.Violations != 0 {
+		invalidate(&row, fmt.Sprintf("upstream violations %d", row.Violations))
+	}
+	if gen.Success > 0 {
+		row.Metrics["cpu_ms_per_tunnel"] = row.ProxyCPU / float64(gen.Success) * 1000
+		row.Metrics["lab_cpu_ms_per_tunnel"] = row.LabCPU / float64(gen.Success) * 1000
+	}
+	row.Metrics["p50_ms"] = gen.Latency.P50Ms
+	row.Metrics["p99_ms"] = gen.Latency.P99Ms
+	row.Metrics["throughput_rps"] = gen.ThroughputRPS
+	r.checkToken(&row, m.upAfter.Tokens)
+	return row
+}
+
+func (r *runner) runS4(ctx context.Context, c Contestant, budget int, mask string, block, order int) Row {
+	row := r.initRow("S4", block, order, c, budget, mask)
+	cfg := load.Config{
+		Mode:        load.ModeS4,
+		ConnectHost: "echo:443",
+		Tunnels:     16,
+		Bytes:       r.opts.S4Bytes,
+		Chunk:       64 * 1024,
+		Timeout:     10 * time.Second,
+		Drain:       2 * time.Second,
+		Lead:        20 * time.Millisecond,
+		Seed:        1,
+		SetGC:       true,
+		GCPercent:   -1,
+	}
+	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20})
+	if m == nil || m.gen == nil {
+		if err != nil {
+			invalidate(&row, "measure: "+err.Error())
+		} else {
+			invalidate(&row, "measure: no result")
+		}
+		return row
+	}
+	rr := row
+	r.fillMeasurement(&rr, m)
+	row = rr
+	if err != nil {
+		invalidate(&row, "loadgen: "+err.Error())
+	}
+	gen := m.gen
+	validateGenerator(&row, gen)
+	row.Scheduled = int64(cfg.Tunnels)
+	row.Missed = gen.Missed
+	row.Unfinished = gen.Unfinished
+	upReq := m.upAfter.Requests - m.upBefore.Requests
+	upConn := m.upAfter.Connects - m.upBefore.Connects
+	upIn := m.upAfter.BytesIn - m.upBefore.BytesIn
+	upOut := m.upAfter.BytesOut - m.upBefore.BytesOut
+	row.UpstreamCount = upReq
+	row.GeneratorCount = gen.Success
+	if gen.TunnelsOpened != int64(cfg.Tunnels) {
+		invalidate(&row, fmt.Sprintf("tunnels opened %d != %d", gen.TunnelsOpened, cfg.Tunnels))
+	}
+	if gen.Success != int64(cfg.Tunnels) {
+		invalidate(&row, fmt.Sprintf("completed tunnels %d != %d", gen.Success, cfg.Tunnels))
+	}
+	if gen.BytesSent != cfg.Bytes || gen.BytesReceived != cfg.Bytes {
+		invalidate(&row, fmt.Sprintf("bytes sent/recv %d/%d != target %d", gen.BytesSent, gen.BytesReceived, cfg.Bytes))
+	}
+	if upReq != int64(cfg.Tunnels) {
+		invalidate(&row, fmt.Sprintf("upstream requests %d != tunnels %d", upReq, cfg.Tunnels))
+	}
+	if upConn != int64(cfg.Tunnels) {
+		invalidate(&row, fmt.Sprintf("upstream CONNECTs %d != tunnels %d", upConn, cfg.Tunnels))
+	}
+	if upIn != gen.BytesSent || upOut != gen.BytesReceived {
+		invalidate(&row, fmt.Sprintf("upstream bytes in/out %d/%d != generator %d/%d", upIn, upOut, gen.BytesSent, gen.BytesReceived))
+	}
+	if row.Violations != 0 {
+		invalidate(&row, fmt.Sprintf("upstream violations %d", row.Violations))
+	}
+	if gen.BytesReceived > 0 {
+		// The echo sends every byte back, so the proxy relays both directions.
+		gib := float64(gen.BytesSent+gen.BytesReceived) / float64(1<<30)
+		row.Metrics["cpu_sec_per_gib"] = row.ProxyCPU / gib
+		row.Metrics["lab_cpu_sec_per_gib"] = row.LabCPU / gib
+		if row.WallSeconds > 0 {
+			row.Metrics["gib_per_s"] = gib / row.WallSeconds
+			dropIfHelperLimited(&row, "gib_per_s")
+		}
+	}
+	r.checkToken(&row, m.upAfter.Tokens)
+	return row
+}
+
+func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask string, block, order int) Row {
+	row := r.initRow("S5", block, order, c, budget, mask)
+	_, lim := limitsFor(budget, mask)
+	pctx := ctx
+	if len(c.Env) > 0 {
+		pctx = env.WithEnv(ctx, c.Env)
+	}
+	proxy, err := env.StartProxy(pctx, c.Bin, r.kdc, r.up.addr, lim, "-max-conns", "0")
+	if err != nil {
+		invalidate(&row, "start proxy: "+err.Error())
+		return row
+	}
+	defer func() { _ = proxy.Stop() }()
+	if err := warmupProxy(ctx, proxy.Addr, 20); err != nil {
+		invalidate(&row, "warm-up: "+err.Error())
+		return row
+	}
+	baseline, err := proxy.Usage()
+	if err != nil {
+		invalidate(&row, "baseline usage: "+err.Error())
+		return row
+	}
+	upBefore, err := r.up.snapshot(ctx)
+	if err != nil {
+		invalidate(&row, "upstream snapshot: "+err.Error())
+		return row
+	}
+
+	stages := append([]int(nil), r.opts.S5Stages...)
+	maxStage := 0
+	for _, n := range stages {
+		if n > maxStage {
+			maxStage = n
+		}
+	}
+	var (
+		holdUsage     env.Usage
+		holdCaptured  bool
+		totalOpened   int64
+		totalProbed   int64
+		totalMissed   int64
+		totalUnfin    int64
+		totalErrors   ErrorsJSON
+		genCPUSum     float64
+		genWallSum    float64
+		genThreadsMax int
+		maxLatencyP50 float64
+		maxLatencyP99 float64
+		errDetails    []string
+	)
+	start := time.Now()
+	for _, n := range stages {
+		if n <= 0 {
+			continue
+		}
+		cfg := load.Config{
+			Mode:        load.ModeS5,
+			Target:      proxy.Addr,
+			ConnectHost: "echo:443",
+			IdleTunnels: n,
+			Hold:        r.opts.S5Hold,
+			ProbeSize:   64,
+			Timeout:     5 * time.Second,
+			Drain:       1 * time.Second,
+			Seed:        1,
+			SetGC:       true,
+			GCPercent:   -1,
+		}
+		var stageUsage env.Usage
+		var stageCaptured bool
+		gen, gerr := r.runLoadgen(ctx, cfg, func(ev load.Event) {
+			if ev.Phase == "holding" && !stageCaptured {
+				if u, uerr := proxy.Usage(); uerr == nil {
+					stageUsage = u
+					stageCaptured = true
+				}
+			}
+		})
+		if gen == nil {
+			errDetails = append(errDetails, fmt.Sprintf("stage %d: %v", n, gerr))
+			continue
+		}
+		if gerr != nil {
+			errDetails = append(errDetails, fmt.Sprintf("stage %d loadgen: %v", n, gerr))
+		}
+		if !stageCaptured {
+			if u, uerr := proxy.Usage(); uerr == nil {
+				stageUsage = u
+			}
+		}
+		totalOpened += gen.TunnelsOpened
+		totalProbed += gen.TunnelsProbed
+		totalMissed += gen.Missed
+		totalUnfin += gen.Unfinished
+		totalErrors = addErrors(totalErrors, errsJSON(gen.Errors))
+		genCPUSum += gen.ProcessCPUSeconds
+		genWallSum += gen.WallSeconds
+		if gen.Threads > genThreadsMax {
+			genThreadsMax = gen.Threads
+		}
+		if gen.TunnelsOpened != int64(n) || gen.TunnelsProbed != int64(n) || gen.TunnelsProbeFailed != 0 || gen.Errors.Total() != 0 || gen.Unfinished != 0 {
+			errDetails = append(errDetails, fmt.Sprintf("stage %d: opened=%d probed=%d failed=%d errors=%d unfinished=%d",
+				n, gen.TunnelsOpened, gen.TunnelsProbed, gen.TunnelsProbeFailed, gen.Errors.Total(), gen.Unfinished))
+		}
+		if n == maxStage {
+			holdUsage = stageUsage
+			holdCaptured = true
+			maxLatencyP50 = gen.Latency.P50Ms
+			maxLatencyP99 = gen.Latency.P99Ms
+		}
+	}
+	elapsed := time.Since(start).Seconds()
+	after, uerr := proxy.Usage()
+	if uerr != nil {
+		invalidate(&row, "usage: "+uerr.Error())
+		return row
+	}
+	upAfter, err := r.up.snapshot(ctx)
+	if err != nil {
+		invalidate(&row, "upstream snapshot: "+err.Error())
+		return row
+	}
+	if len(errDetails) > 0 {
+		invalidate(&row, joinStrings(errDetails, "; "))
+	}
+	if !holdCaptured {
+		holdUsage = after
+	}
+	proxyCPU := (after.CPU - baseline.CPU).Seconds()
+	if proxyCPU < 0 {
+		proxyCPU = 0
+	}
+	upCPU := upAfter.CPUSeconds - upBefore.CPUSeconds
+	if upCPU < 0 {
+		upCPU = 0
+	}
+	viol := upAfter.Violations - upBefore.Violations
+	if viol < 0 {
+		viol = 0
+	}
+	row.Errors = totalErrors
+	row.Scheduled = totalOpened
+	row.Missed = totalMissed
+	row.Unfinished = totalUnfin
+	row.ProxyCPU = proxyCPU
+	row.UpstreamCPU = upCPU
+	row.WallSeconds = elapsed
+	row.GeneratorCPU = genCPUSum
+	row.ProxyCPUShare = proxyCPU / elapsed / float64(budget)
+	upCPUs := upAfter.CPUsAllowed
+	if upCPUs <= 0 {
+		upCPUs = 4
+	}
+	row.UpstreamShare = upCPU / elapsed / float64(upCPUs)
+	if genWallSum > 0 {
+		row.GenCPUShare = genCPUSum / genWallSum / 4
+	}
+	row.ProxyThreads = holdUsage.Threads
+	row.GenThreads = genThreadsMax
+	row.UpstreamThreads = upAfter.Threads
+	row.ProxyPSSBytes = holdUsage.PSS
+	row.ProxyPeakBytes = after.CgroupPeak
+	row.Violations = viol
+	upReq := upAfter.Requests - upBefore.Requests
+	upConn := upAfter.Connects - upBefore.Connects
+	upIn := upAfter.BytesIn - upBefore.BytesIn
+	upOut := upAfter.BytesOut - upBefore.BytesOut
+	row.UpstreamCount = upReq
+	row.GeneratorCount = totalOpened
+	if totalErrors.Total != 0 {
+		invalidate(&row, fmt.Sprintf("generator errors=%d", totalErrors.Total))
+	}
+	if totalMissed != 0 {
+		invalidate(&row, fmt.Sprintf("missed=%d", totalMissed))
+	}
+	if totalUnfin != 0 {
+		invalidate(&row, fmt.Sprintf("unfinished=%d", totalUnfin))
+	}
+	if totalOpened != totalProbed {
+		invalidate(&row, fmt.Sprintf("opened %d != probed %d", totalOpened, totalProbed))
+	}
+	if upReq != totalOpened {
+		invalidate(&row, fmt.Sprintf("upstream requests %d != opened %d", upReq, totalOpened))
+	}
+	if upConn != totalOpened {
+		invalidate(&row, fmt.Sprintf("upstream CONNECTs %d != opened %d", upConn, totalOpened))
+	}
+	wantProbeBytes := totalProbed * 64
+	if upIn != wantProbeBytes || upOut != wantProbeBytes {
+		invalidate(&row, fmt.Sprintf("upstream probe bytes in/out %d/%d != %d", upIn, upOut, wantProbeBytes))
+	}
+	if row.Violations != 0 {
+		invalidate(&row, fmt.Sprintf("upstream violations %d", row.Violations))
+	}
+	if maxStage > 0 {
+		row.Metrics["idle_pss_mib"] = float64(baseline.PSS) / (1 << 20)
+		row.Metrics["loaded_pss_mib"] = float64(holdUsage.PSS) / (1 << 20)
+		row.Metrics["loaded_cgroup_mib"] = float64(holdUsage.CgroupBytes) / (1 << 20)
+		row.Metrics["after_pss_mib"] = float64(after.PSS) / (1 << 20)
+		row.Metrics["pss_bytes_per_tunnel"] = float64(holdUsage.PSS-baseline.PSS) / float64(maxStage)
+		row.Metrics["cgroup_bytes_per_tunnel"] = float64(holdUsage.CgroupBytes-baseline.CgroupBytes) / float64(maxStage)
+		row.Metrics["threads"] = float64(holdUsage.Threads)
+		row.Metrics["probe_p50_ms"] = maxLatencyP50
+		row.Metrics["probe_p99_ms"] = maxLatencyP99
+	}
+	return row
+}
+
+// startupSamples is how many process starts one S8 row takes the median of.
+const startupSamples = 5
+
+func (r *runner) runS8(ctx context.Context, c Contestant, budget int, mask string, block, order int) Row {
+	row := r.initRow("S8", block, order, c, budget, mask)
+	upBefore, err := r.up.snapshot(ctx)
+	if err != nil {
+		invalidate(&row, "upstream snapshot: "+err.Error())
+		return row
+	}
+	_, lim := limitsFor(budget, mask)
+	pctx := ctx
+	if len(c.Env) > 0 {
+		pctx = env.WithEnv(ctx, c.Env)
+	}
+	start := time.Now()
+	starts := make([]float64, 0, startupSamples)
+	for range startupSamples {
+		took, err := env.TimeStartup(ctx, c.Bin, r.kdc, r.up.addr, lim.CPUs, c.Env)
+		if err != nil {
+			invalidate(&row, "startup: "+err.Error())
+			return row
+		}
+		starts = append(starts, took.Seconds()*1000)
+	}
+	p1, err := env.StartProxy(pctx, c.Bin, r.kdc, r.up.addr, lim)
+	if err != nil {
+		invalidate(&row, "start proxy: "+err.Error())
+		return row
+	}
+	status, gerr := singleGET(ctx, p1.Addr, "http://any/bytes/64?seed=s8start")
+	if gerr != nil || status != 200 {
+		invalidate(&row, fmt.Sprintf("first 200: status=%d err=%v", status, gerr))
+	}
+	p1Usage, _ := p1.Usage()
+	tSig := time.Now()
+	sigErr := p1.Signal(syscall.SIGTERM)
+	if sigErr != nil {
+		invalidate(&row, "SIGTERM idle: "+sigErr.Error())
+	}
+	code1, werr1 := p1.Wait(10 * time.Second)
+	idleMs := time.Since(tSig).Seconds() * 1000
+	if code1 != 0 || (werr1 != nil && code1 < 0) {
+		invalidate(&row, fmt.Sprintf("idle exit code=%d err=%v", code1, werr1))
+	}
+	_ = p1.Stop()
+
+	// Loaded shutdown: fresh process, 16 established keep-alive connections
+	// that have each completed a GET, then SIGTERM and time the exit.
+	p2, err := env.StartProxy(pctx, c.Bin, r.kdc, r.up.addr, lim)
+	if err != nil {
+		invalidate(&row, "start loaded proxy: "+err.Error())
+		return row
+	}
+	conns, kerr := keepAliveGETs(ctx, p2.Addr, 16)
+	if kerr != nil {
+		invalidate(&row, "loaded setup: "+kerr.Error())
+	}
+	p2Usage, _ := p2.Usage()
+	tSig = time.Now()
+	sigErr = p2.Signal(syscall.SIGTERM)
+	if sigErr != nil {
+		invalidate(&row, "SIGTERM loaded: "+sigErr.Error())
+	}
+	code2, werr2 := p2.Wait(10 * time.Second)
+	loadedMs := time.Since(tSig).Seconds() * 1000
+	totalElapsed := time.Since(start).Seconds()
+	if code2 != 0 || (werr2 != nil && code2 < 0) {
+		invalidate(&row, fmt.Sprintf("loaded exit code=%d err=%v", code2, werr2))
+	}
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+	_ = p2.Stop()
+	upAfter, err := r.up.snapshot(ctx)
+	if err != nil {
+		invalidate(&row, "upstream snapshot after: "+err.Error())
+		return row
+	}
+	upReq := upAfter.Requests - upBefore.Requests
+	viol := upAfter.Violations - upBefore.Violations
+	if viol < 0 {
+		viol = 0
+	}
+	row.Errors = errorsFromCounts(0, 0, 0, 0, 0, 0)
+	if gerr != nil || status != 200 {
+		row.Errors.Status++
+	}
+	if kerr != nil {
+		row.Errors.Connect++
+	}
+	row.Errors.Total = row.Errors.Connect + row.Errors.Status + row.Errors.Timeout + row.Errors.Reset + row.Errors.ShortBody + row.Errors.BadHash
+	const requests = startupSamples + 1 + 16 // timed starts, the idle GET, the loaded GETs
+	row.Scheduled = requests
+	row.UpstreamCount = upReq
+	row.GeneratorCount = requests
+	if upReq != requests {
+		invalidate(&row, fmt.Sprintf("upstream requests %d != generator count %d", upReq, requests))
+	}
+	if viol != 0 {
+		row.Violations = viol
+		invalidate(&row, fmt.Sprintf("upstream violations %d", viol))
+	}
+	row.UpstreamCPU = upAfter.CPUSeconds - upBefore.CPUSeconds
+	row.WallSeconds = totalElapsed
+	row.ProxyCPU = p2Usage.CPU.Seconds()
+	row.ProxyThreads = p2Usage.Threads
+	row.ProxyPeakBytes = p2Usage.CgroupPeak
+	row.ProxyPSSBytes = p2Usage.PSS
+	row.UpstreamThreads = upAfter.Threads
+	if p1Usage.Threads > row.ProxyThreads {
+		row.ProxyThreads = p1Usage.Threads
+	}
+	if totalElapsed > 0 {
+		row.ProxyCPUShare = row.ProxyCPU / totalElapsed / float64(budget)
+	}
+	upCPUs := upAfter.CPUsAllowed
+	if upCPUs <= 0 {
+		upCPUs = 4
+	}
+	if totalElapsed > 0 && row.UpstreamCPU > 0 {
+		row.UpstreamShare = row.UpstreamCPU / totalElapsed / float64(upCPUs)
+	}
+	row.Metrics["startup_ms"] = medianOf(starts)
+	row.Metrics["shutdown_idle_ms"] = idleMs
+	row.Metrics["shutdown_loaded_ms"] = loadedMs
+	return row
+}
+
+func addErrors(a, b ErrorsJSON) ErrorsJSON {
+	return ErrorsJSON{
+		Connect: a.Connect + b.Connect, Status: a.Status + b.Status, Timeout: a.Timeout + b.Timeout,
+		Reset: a.Reset + b.Reset, ShortBody: a.ShortBody + b.ShortBody, BadHash: a.BadHash + b.BadHash,
+		Total: a.Total + b.Total,
+	}
+}
+
+func joinStrings(s []string, sep string) string {
+	out := ""
+	for i, v := range s {
+		if i > 0 {
+			out += sep
+		}
+		out += v
+	}
+	return out
+}

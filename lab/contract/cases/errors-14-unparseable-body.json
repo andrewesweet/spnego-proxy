@@ -1,0 +1,65 @@
+{
+  "id": "errors-14-unparseable-body",
+  "catalogue": "FEAT-ERRORS-14",
+  "catches": "unparseable upstream response error body/length wrong",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/"
+          }
+        },
+        {
+          "op": "send",
+          "text": "THIS IS NOT HTTP\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 502,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_protocol_error"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=utf-8"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          },
+          {
+            "name": "Content-Length",
+            "value": "227"
+          },
+          {
+            "name": "Via",
+            "absent": true
+          },
+          {
+            "name": "Date",
+            "absent": true
+          }
+        ],
+        "body": "spnego-proxy error: http_protocol_error\n\nThe upstream proxy sent a response that could not be parsed as valid HTTP.\n\nSuggested action: This may indicate a misconfigured upstream proxy. Contact the upstream proxy administrator.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

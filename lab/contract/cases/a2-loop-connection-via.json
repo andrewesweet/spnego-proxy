@@ -1,0 +1,29 @@
+{
+  "id": "a2-loop-connection-via",
+  "catalogue": "STD-A2",
+  "catches": "Connection: Via strips Via before loop detection",
+  "flags": [],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 {{pseudonym}}\r\nConnection: Via\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 502,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=proxy_loop_detected"
+          }
+        ],
+        "body": "spnego-proxy error: proxy_loop_detected\n\nA routing loop was detected: the request has already passed through this proxy instance.\n\nSuggested action: Check the proxy chain configuration for circular routing. The Via header in the request contains this proxy's identity.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

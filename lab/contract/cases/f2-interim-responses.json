@@ -1,0 +1,136 @@
+{
+  "id": "f2-interim-responses",
+  "catalogue": "STD-F2",
+  "catches": "drops/reorders interim responses, adds interim body framing, or omits Via",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/upload"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 199 Custom\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n/upload"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/upload HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 100,
+        "headers": [
+          {
+            "name": "Via",
+            "value_contains": "{{pseudonym}}"
+          },
+          {
+            "name": "Content-Length",
+            "absent": true
+          },
+          {
+            "name": "Transfer-Encoding",
+            "absent": true
+          },
+          {
+            "name": "Trailer",
+            "absent": true
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 102,
+        "headers": [
+          {
+            "name": "Via",
+            "value_contains": "{{pseudonym}}"
+          },
+          {
+            "name": "Content-Length",
+            "absent": true
+          },
+          {
+            "name": "Transfer-Encoding",
+            "absent": true
+          },
+          {
+            "name": "Trailer",
+            "absent": true
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 103,
+        "headers": [
+          {
+            "name": "Via",
+            "value_contains": "{{pseudonym}}"
+          },
+          {
+            "name": "Link",
+            "value": "</style.css>; rel=preload"
+          },
+          {
+            "name": "Content-Length",
+            "absent": true
+          },
+          {
+            "name": "Transfer-Encoding",
+            "absent": true
+          },
+          {
+            "name": "Trailer",
+            "absent": true
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 199,
+        "headers": [
+          {
+            "name": "Via",
+            "value_contains": "{{pseudonym}}"
+          },
+          {
+            "name": "Content-Length",
+            "absent": true
+          },
+          {
+            "name": "Transfer-Encoding",
+            "absent": true
+          },
+          {
+            "name": "Trailer",
+            "absent": true
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "/upload"
+      }
+    }
+  ]
+}

@@ -1,0 +1,103 @@
+{
+  "id": "tunnel-4-fresh-connect-connection",
+  "catalogue": "FEAT-TUNNEL-4",
+  "catches": "CONNECT reuses keep-alive upstream connection or tunnels after closing loop incorrectly",
+  "flags": [
+    "-connect-ports",
+    "443"
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/a",
+            "headers": [
+              {
+                "name": "Via",
+                "value": "HTTP/1.1 {{pseudonym}}"
+              },
+              {
+                "name": "Proxy-Authorization",
+                "value": "Negotiate {{token}}"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        }
+      ]
+    },
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "CONNECT",
+            "target": "example.com:443",
+            "headers": [
+              {
+                "name": "Via",
+                "value": "HTTP/1.1 {{pseudonym}}"
+              },
+              {
+                "name": "Proxy-Authorization",
+                "value": "Negotiate {{token}}"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 Connection Established\r\n\r\n"
+        },
+        {
+          "op": "send",
+          "text": "TUNNEL"
+        },
+        {
+          "op": "wait",
+          "wait_ms": 200
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\n\r\nCONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "OK"
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "Via",
+            "value_contains": "{{pseudonym}}"
+          }
+        ],
+        "connect": true
+      }
+    },
+    {
+      "op": "read_exact",
+      "n": 6,
+      "text": "TUNNEL"
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

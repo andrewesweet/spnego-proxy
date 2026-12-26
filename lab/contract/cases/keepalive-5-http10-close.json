@@ -1,0 +1,39 @@
+{
+  "id": "keepalive-5-http10-close",
+  "catalogue": "FEAT-KEEPALIVE-5",
+  "catches": "keeps connection alive for HTTP/1.0 client or after Connection: close",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.0\r\nHost: example.com\r\nConnection: Keep-Alive\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "OK"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "id": "noproxy-4-portless-400",
+  "catalogue": "FEAT-NOPROXY-4",
+  "catches": "portless noproxy CONNECT defaults to 443 instead of 400 (ruling row)",
+  "flags": [
+    "-noproxy",
+    "127.0.0.1",
+    "-connect-ports",
+    "*"
+  ],
+  "target": [],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "CONNECT 127.0.0.1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 400
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

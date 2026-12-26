@@ -1,0 +1,42 @@
+{
+  "id": "c7-no-transform-binary",
+  "catalogue": "STD-C7",
+  "catches": "transforms or corrupts response body with Cache-Control: no-transform",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/c7"
+          }
+        },
+        {
+          "op": "send",
+          "base64": "SFRUUC8xLjEgMjAwIE9LDQpDYWNoZS1Db250cm9sOiBuby10cmFuc2Zvcm0NCkNvbnRlbnQtTGVuZ3RoOiAyOQ0KDQpleGFjdCBib2R5IGNvbnRlbnQ6IGJpbmFyef8AAQ=="
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/c7 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "Cache-Control",
+            "value": "no-transform"
+          }
+        ],
+        "body_base64": "ZXhhY3QgYm9keSBjb250ZW50OiBiaW5hcnn/AAE="
+      }
+    }
+  ]
+}

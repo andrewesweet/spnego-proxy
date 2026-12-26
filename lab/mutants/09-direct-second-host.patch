@@ -1,0 +1,17 @@
+# expected: STD-K4.2 FEAT-KEEPALIVE-6.wire FEAT-NOPROXY-1.wire FEAT-NOPROXY-3
+--- a/internal/proxy/direct.go
++++ b/internal/proxy/direct.go
+@@ -148,13 +148,6 @@
+ 		}
+ 		return nil, false
+ 	}
+-	// A direct TCP connection is bound to a single target host: a request
+-	// for another host is routed again on the connection that host is
+-	// dialled on, either a new direct one or the upstream proxy.
+-	if !sameHost(req.Host, boundHost, "80") {
+-		slog.Debug("noproxy direct connection is bound to another host, rerouting", "bound_host", boundHost, "request_host", req.Host, "client_addr", s.clientAddr)
+-		return req, true
+-	}
+ 	proceed, pe := s.validateRequest(req)
+ 	if !proceed {
+ 		if pe != nil {

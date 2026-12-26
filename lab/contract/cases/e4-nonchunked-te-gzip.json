@@ -1,0 +1,49 @@
+{
+  "id": "e4-nonchunked-te-gzip",
+  "catalogue": "STD-E4",
+  "catches": "forwards request with non-chunked Transfer-Encoding",
+  "flags": [],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "POST http://example.com/e3 HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: gzip\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 400,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_request_error"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=utf-8"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          },
+          {
+            "name": "Content-Length",
+            "value": "181"
+          },
+          {
+            "name": "Via",
+            "absent": true
+          },
+          {
+            "name": "Date",
+            "absent": true
+          }
+        ],
+        "body": "spnego-proxy error: http_request_error\n\nThe proxy could not read or parse the HTTP request.\n\nSuggested action: Verify the client is sending a well-formed HTTP request to the proxy.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

@@ -1,0 +1,115 @@
+{
+  "name": "go",
+  "dir": ".",
+  "build": {
+    "release": "CGO_ENABLED=0 GOAMD64=v3 go build -trimpath -ldflags '-s -w' -o \"$OUT\" .",
+    "dev": "CGO_ENABLED=0 go build -o \"$OUT\" ."
+  },
+  "env": {
+    "GOMAXPROCS": "$WORKERS"
+  },
+  "edit_file": "internal/proxy/noproxy.go",
+  "edit_from": "return cmp.Or(flagValue, os.Getenv(\"NO_PROXY\"), os.Getenv(\"no_proxy\"))",
+  "edit_to": "return cmp.Or(flagValue, os.Getenv(\"no_proxy\"), os.Getenv(\"NO_PROXY\"))",
+  "check": [
+    {
+      "name": "format",
+      "run": "out=$(gofmt -l *.go internal) && test -z \"$out\" || { echo \"$out\"; exit 1; }"
+    },
+    {
+      "name": "lint",
+      "run": "GOTOOLCHAIN=go1.26.0 $HOME/.cache/spnego-lab/bin/golangci-lint run"
+    },
+    {
+      "name": "test",
+      "run": "go test -race -count=1 ./..."
+    }
+  ],
+  "native": {
+    "FEAT-AUTH-2.native": {
+      "run": "go test -count=1 -v -run '^(TestA3_RFC9209_ProxyStatusOnProxyInternalError|TestGokrb5TokenProviderReadFailureLogsExcludeCredentialPath|TestGokrb5TokenProviderWrongPassword|TestGokrb5TokenProviderWrongRealm)$' . ./internal/proxy",
+      "expect": [
+        "--- PASS: TestA3_RFC9209_ProxyStatusOnProxyInternalError ",
+        "--- PASS: TestGokrb5TokenProviderReadFailureLogsExcludeCredentialPath ",
+        "--- PASS: TestGokrb5TokenProviderWrongPassword ",
+        "--- PASS: TestGokrb5TokenProviderWrongRealm "
+      ]
+    },
+    "FEAT-BREAKER-3.native": {
+      "run": "go test -count=1 -v -run '^(TestCircuitBreakerSerialisesConcurrentCallersWhileClosed|TestCircuitBreakerSerialisesConcurrentCallersWhileHalfOpen|TestGokrb5TokenProviderBurstStopsAtThreshold)$' . ./internal/proxy",
+      "expect": [
+        "--- PASS: TestCircuitBreakerSerialisesConcurrentCallersWhileClosed ",
+        "--- PASS: TestCircuitBreakerSerialisesConcurrentCallersWhileHalfOpen ",
+        "--- PASS: TestGokrb5TokenProviderBurstStopsAtThreshold "
+      ]
+    },
+    "FEAT-BREAKER-4.native": {
+      "run": "go test -count=1 -v -run '^(TestBuildProviderWrapsInCircuitBreaker|TestCircuitBreakerClosesDelegatesToInner)$' . ./internal/proxy",
+      "expect": [
+        "--- PASS: TestBuildProviderWrapsInCircuitBreaker ",
+        "--- PASS: TestCircuitBreakerClosesDelegatesToInner "
+      ]
+    },
+    "FEAT-NOPROXY-1.native": {
+      "run": "go test -count=1 -v -run '^(TestNoProxyMatcher_Empty|TestNoProxyMatcher_Hostname|TestNoProxyMatcher_Wildcard_StarDot|TestNoProxyMatcher_Wildcard_LeadingDot|TestNoProxyMatcher_IP|TestNoProxyMatcher_CIDR|TestNoProxyMatcher_MultiplePatterns|TestNoProxyMatcher_WhitespaceTrimming|TestNoProxyMatcher_ReturnedPatternMatchesOriginalInput|TestNoProxyMatcher_BareStarMatchesAll|FuzzNoProxyMatch)$' . ./internal/proxy",
+      "expect": [
+        "--- PASS: TestNoProxyMatcher_Empty ",
+        "--- PASS: TestNoProxyMatcher_Hostname ",
+        "--- PASS: TestNoProxyMatcher_Wildcard_StarDot ",
+        "--- PASS: TestNoProxyMatcher_Wildcard_LeadingDot ",
+        "--- PASS: TestNoProxyMatcher_IP ",
+        "--- PASS: TestNoProxyMatcher_CIDR ",
+        "--- PASS: TestNoProxyMatcher_MultiplePatterns ",
+        "--- PASS: TestNoProxyMatcher_WhitespaceTrimming ",
+        "--- PASS: TestNoProxyMatcher_ReturnedPatternMatchesOriginalInput ",
+        "--- PASS: TestNoProxyMatcher_BareStarMatchesAll ",
+        "--- PASS: FuzzNoProxyMatch "
+      ]
+    },
+    "FEAT-TUNNEL-1.native": {
+      "run": "go test -count=1 -v -run '^(TestConnectTunnelIdleTimeout|TestConnectTunnelIdleTimeoutResetOnData|TestConnectTunnelOneWayTransferOutlastsIdleTimeout|TestConnectTunnelOneWayDownloadOutlastsIdleTimeout|TestConnectTunnelStalledReaderCloses|TestForwardTunnelTransportProgressWithinTimeoutKeepsBothDirectionsOpen|TestForwardTunnelStalledReaderClosesBothDirections|TestTunnelClockKeepsLatestProgress|TestTunnelClockRevalidatesProgressDuringInactivitySampling|TestTunnelClockConcurrentProgressHasNonnegativeInactivity|TestTunnelClockElapsedOffsets|TestForwardTunnelTLSHalfCloseTimeoutClosesBothDirections|TestTunnelDisabledTimeoutPreservesOptimizedCopy)$' . ./internal/proxy",
+      "expect": [
+        "--- PASS: TestConnectTunnelIdleTimeout ",
+        "--- PASS: TestConnectTunnelIdleTimeoutResetOnData ",
+        "--- PASS: TestConnectTunnelOneWayTransferOutlastsIdleTimeout ",
+        "--- PASS: TestConnectTunnelOneWayDownloadOutlastsIdleTimeout ",
+        "--- PASS: TestConnectTunnelStalledReaderCloses ",
+        "--- PASS: TestForwardTunnelTransportProgressWithinTimeoutKeepsBothDirectionsOpen ",
+        "--- PASS: TestForwardTunnelStalledReaderClosesBothDirections ",
+        "--- PASS: TestTunnelClockKeepsLatestProgress ",
+        "--- PASS: TestTunnelClockRevalidatesProgressDuringInactivitySampling ",
+        "--- PASS: TestTunnelClockConcurrentProgressHasNonnegativeInactivity ",
+        "--- PASS: TestTunnelClockElapsedOffsets ",
+        "--- PASS: TestForwardTunnelTLSHalfCloseTimeoutClosesBothDirections ",
+        "--- PASS: TestTunnelDisabledTimeoutPreservesOptimizedCopy "
+      ]
+    },
+    "FEAT-TUNNEL-2.native": {
+      "run": "go test -count=1 -v -run '^(TestForwardTunnelEOFAllowsReverseReply|TestCloseWriteCalledOnForwardCompletion|TestForwardTunnelTLSHalfCloseTimeoutClosesBothDirections|TestTunnelTLSCloseWriteSendsAlertBeforeMarkingWriteClosed|TestTunnelTLSRecordProgressAfterHalfClose)$' . ./internal/proxy",
+      "expect": [
+        "--- PASS: TestForwardTunnelEOFAllowsReverseReply ",
+        "--- PASS: TestCloseWriteCalledOnForwardCompletion ",
+        "--- PASS: TestForwardTunnelTLSHalfCloseTimeoutClosesBothDirections ",
+        "--- PASS: TestTunnelTLSCloseWriteSendsAlertBeforeMarkingWriteClosed ",
+        "--- PASS: TestTunnelTLSRecordProgressAfterHalfClose "
+      ]
+    },
+    "FEAT-KEEPALIVE-6.native": {
+      "run": "go test -count=1 -v -run '^(TestHandleDirectHTTPReroutesSecondHost|TestSameHostCanonicalisation|FuzzSameHost)$' . ./internal/proxy",
+      "expect": [
+        "--- PASS: TestHandleDirectHTTPReroutesSecondHost ",
+        "--- PASS: TestSameHostCanonicalisation ",
+        "--- PASS: FuzzSameHost "
+      ]
+    },
+    "FEAT-ALLOWLIST-1.native": {
+      "run": "go test -count=1 -v -run '^(TestParseAllowedIPs|TestIPAllowed|TestIPAllowedEmptyList|FuzzIPAllowlistChain)$' . ./internal/proxy",
+      "expect": [
+        "--- PASS: TestParseAllowedIPs ",
+        "--- PASS: TestIPAllowed ",
+        "--- PASS: TestIPAllowedEmptyList ",
+        "--- PASS: FuzzIPAllowlistChain "
+      ]
+    }
+  }
+}

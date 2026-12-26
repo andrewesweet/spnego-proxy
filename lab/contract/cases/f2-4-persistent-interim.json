@@ -1,0 +1,66 @@
+{
+  "id": "f2-4-persistent-interim",
+  "catalogue": "STD-F2.4",
+  "catches": "interim responses misalign two pipelined requests on one connection",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/first"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n/first"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/second"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n/second"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/first HTTP/1.1\r\nHost: example.com\r\n\r\nGET http://example.com/second HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 100
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "/first"
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 100
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "/second"
+      }
+    }
+  ]
+}

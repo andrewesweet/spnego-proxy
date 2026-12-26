@@ -1,0 +1,66 @@
+{
+  "id": "keepalive-6-different-host-reroute",
+  "catalogue": "FEAT-KEEPALIVE-6.wire",
+  "catches": "second host request sent to first direct target",
+  "flags": [
+    "-noproxy",
+    "127.0.0.1"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/one"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1"
+        },
+        {
+          "op": "expect_closed"
+        }
+      ]
+    }
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/two"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n2"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/one HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\nGET http://example.com/two HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "1"
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "2"
+      }
+    }
+  ]
+}

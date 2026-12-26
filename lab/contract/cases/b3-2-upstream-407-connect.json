@@ -1,0 +1,61 @@
+{
+  "id": "b3-2-upstream-407-connect",
+  "catalogue": "STD-B3.2",
+  "catches": "relays an upstream 407 to the client, or hides why it failed",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request_head",
+          "expect": {
+            "method": "CONNECT",
+            "target": "example.com:443"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nContent-Length: 6\r\n\r\ndenied"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 502,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=proxy_internal_error; received-status=407"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=utf-8"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          },
+          {
+            "name": "Content-Length",
+            "value": "247"
+          },
+          {
+            "name": "Proxy-Authenticate",
+            "absent": true
+          }
+        ],
+        "body": "spnego-proxy error: proxy_internal_error\n\nThe upstream proxy rejected this proxy's Kerberos authentication.\n\nSuggested action: Check that this account may use the upstream proxy and that -spn names its Kerberos service. The upstream answered 407.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

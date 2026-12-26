@@ -1,0 +1,14 @@
+# expected: FEAT-SHUTDOWN-2
+--- a/internal/proxy/forward.go
++++ b/internal/proxy/forward.go
+@@ -309,9 +309,7 @@
+ func (s *ClientSession) beginShutdown() {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+-	if s.idle {
+-		_ = s.conn.Close()
+-	}
++	_ = s.conn.Close()
+ }
+ 
+ // readNextRequest reads the next request from the client connection under

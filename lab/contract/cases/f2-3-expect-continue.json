@@ -1,0 +1,71 @@
+{
+  "id": "f2-3-expect-continue",
+  "catalogue": "STD-F2.3",
+  "catches": "client waiting for 100 Continue is not served before body upload",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request_head",
+          "expect": {
+            "method": "POST",
+            "target": "http://example.com/upload",
+            "headers": [
+              {
+                "name": "Expect",
+                "value": "100-continue"
+              },
+              {
+                "name": "Content-Length",
+                "value": "5"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 100 Continue\r\n\r\n"
+        },
+        {
+          "op": "read_exact",
+          "n": 5,
+          "bytes": "hello"
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "POST http://example.com/upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 100,
+        "headers": [
+          {
+            "name": "Via",
+            "value_contains": "{{pseudonym}}"
+          }
+        ]
+      }
+    },
+    {
+      "op": "send",
+      "text": "hello"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "hello"
+      }
+    }
+  ]
+}

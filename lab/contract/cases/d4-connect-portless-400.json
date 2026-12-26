@@ -1,0 +1,25 @@
+{
+  "id": "d4-connect-portless-400",
+  "catalogue": "STD-D4",
+  "catches": "portless CONNECT treated as 443 and forwarded instead of 400",
+  "flags": [
+    "-connect-ports",
+    "443"
+  ],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "CONNECT example.com HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 400
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

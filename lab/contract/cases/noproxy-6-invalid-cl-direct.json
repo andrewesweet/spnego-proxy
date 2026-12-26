@@ -1,0 +1,45 @@
+{
+  "id": "noproxy-6-invalid-cl-direct",
+  "catalogue": "FEAT-NOPROXY-6",
+  "catches": "direct invalid Content-Length closes without 502 (ruling row)",
+  "flags": [
+    "-noproxy",
+    "*"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/bad"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nbody"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/bad HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 502,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_protocol_error"
+          }
+        ],
+        "body": "spnego-proxy error: http_protocol_error\n\nThe upstream proxy sent a response with an invalid Content-Length header.\n\nSuggested action: This may indicate a misconfigured upstream proxy or an attempt at response splitting. Contact the upstream proxy administrator.\n"
+      }
+    }
+  ]
+}

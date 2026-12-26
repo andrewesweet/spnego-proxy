@@ -1,0 +1,29 @@
+{
+  "id": "d5-connect-reject-closes",
+  "catalogue": "STD-D5",
+  "catches": "keeps connection open after CONNECT rejection or processes pipelined request",
+  "flags": [],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "CONNECT example.com:25 HTTP/1.1\r\nHost: example.com:25\r\n\r\nGET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 403,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_request_denied"
+          }
+        ],
+        "body": "spnego-proxy error: http_request_denied\n\nCONNECT to the requested port is not allowed.\n\nSuggested action: The proxy restricts CONNECT tunneling to specific ports. Contact the proxy administrator.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

@@ -1,0 +1,52 @@
+{
+  "id": "d4-connect-disallowed-port",
+  "catalogue": "STD-D4",
+  "catches": "allows CONNECT to port outside -connect-ports or returns wrong body",
+  "flags": [
+    "-connect-ports",
+    "443,8443"
+  ],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "CONNECT example.com:25 HTTP/1.1\r\nHost: example.com:25\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 403,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_request_denied"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=utf-8"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          },
+          {
+            "name": "Content-Length",
+            "value": "196"
+          },
+          {
+            "name": "Via",
+            "absent": true
+          },
+          {
+            "name": "Date",
+            "absent": true
+          }
+        ],
+        "body": "spnego-proxy error: http_request_denied\n\nCONNECT to the requested port is not allowed.\n\nSuggested action: The proxy restricts CONNECT tunneling to specific ports. Contact the proxy administrator.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

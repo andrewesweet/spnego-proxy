@@ -1,0 +1,43 @@
+{
+  "id": "d4-connect-allowed-port",
+  "catalogue": "STD-D4",
+  "catches": "rejects an allowed CONNECT port",
+  "flags": [
+    "-connect-ports",
+    "443,8443"
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "CONNECT",
+            "target": "example.com:443"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 Connection Established\r\n\r\n"
+        },
+        {
+          "op": "wait",
+          "wait_ms": 200
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "connect": true
+      }
+    }
+  ]
+}

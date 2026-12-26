@@ -1,0 +1,42 @@
+{
+  "id": "e2-2-valid-cl",
+  "catalogue": "STD-E2.2",
+  "catches": "drops or alters valid response body/Content-Length",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/e2"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/e2 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "Content-Length",
+            "value": "5"
+          }
+        ],
+        "body": "hello"
+      }
+    }
+  ]
+}

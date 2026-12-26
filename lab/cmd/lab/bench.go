@@ -1,0 +1,168 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/bench"
+	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
+)
+
+func init() {
+	register("bench", runBench)
+}
+
+func runBench(args []string) int {
+	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	contestants := fs.String("c", "go", "comma-separated contestant names")
+	scenarios := fs.String("scenarios", "S1,S1max,S1wrk,S2,S4,S5,S8", "comma-separated scenarios")
+	budget := fs.Int("budget", 1, "proxy vCPU budget (1 or 2)")
+	blocks := fs.Int("blocks", 1, "paired blocks")
+	quick := fs.Bool("quick", false, "short rehearsal durations")
+	rateS1 := fs.Float64("rate-s1", 0, "S1 requests per second; 0 finds half the slowest capacity")
+	rateS2 := fs.Float64("rate-s2", 0, "S2 tunnels per second; 0 finds half the slowest capacity")
+	rtt := fs.Duration("rtt", 0, "emulated round trip between every pair of processes, e.g. 500us for a LAN")
+	out := fs.String("out", "", "results directory (default lab/results/<time>)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "bench: unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	if *budget != 1 && *budget != 2 {
+		fmt.Fprintln(os.Stderr, "bench: -budget must be 1 or 2")
+		return 2
+	}
+	if *blocks < 1 {
+		fmt.Fprintln(os.Stderr, "bench: -blocks must be >= 1")
+		return 2
+	}
+	names := splitList(*contestants)
+	if len(names) == 0 {
+		fmt.Fprintln(os.Stderr, "bench: -c needs at least one contestant")
+		return 2
+	}
+	scens := splitList(*scenarios)
+	for _, sc := range scens {
+		if _, ok := map[string]bool{"S1": true, "S1max": true, "S1wrk": true, "S2": true, "S4": true, "S5": true, "S8": true}[sc]; !ok {
+			fmt.Fprintf(os.Stderr, "bench: unknown scenario %q\n", sc)
+			return 2
+		}
+	}
+
+	unlock, err := env.Lock()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bench:", err)
+		return 1
+	}
+	defer unlock()
+
+	if *rtt > 0 {
+		if err := addDelay(*rtt); err != nil {
+			fmt.Fprintln(os.Stderr, "bench:", err)
+			return 1
+		}
+	}
+
+	ctx := context.Background()
+	root, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bench:", err)
+		return 1
+	}
+	// bench.Run locates the root itself, but building contestants needs it.
+	root = findLabRoot(root)
+	if root == "" {
+		fmt.Fprintln(os.Stderr, "bench: cannot locate repository root")
+		return 1
+	}
+	binDir, err := os.MkdirTemp("", "opencode-lab-contestants-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bench:", err)
+		return 1
+	}
+	defer os.RemoveAll(binDir)
+	entries := make([]bench.Contestant, 0, len(names))
+	for _, name := range names {
+		c, err := env.LoadContestant(name)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bench:", err)
+			return 1
+		}
+		outBin := filepath.Join(binDir, name)
+		fmt.Fprintf(os.Stderr, "bench: building %s (release)\n", name)
+		if err := c.BuildTo(ctx, "release", outBin); err != nil {
+			fmt.Fprintln(os.Stderr, "bench:", err)
+			return 1
+		}
+		entries = append(entries, bench.Contestant{Name: c.Name, Bin: outBin, Env: c.Env})
+	}
+	opts := bench.Options{
+		Contestants: entries,
+		Scenarios:   scens,
+		Budget:      *budget,
+		Blocks:      *blocks,
+		Root:        root,
+		WorkDir:     *out,
+		Quick:       *quick,
+		FixedRates:  map[string]float64{"S1": *rateS1, "S2": *rateS2},
+		Progress: func(msg string) {
+			fmt.Fprintf(os.Stderr, "[%s] %s\n", time.Now().Format("15:04:05"), msg)
+		},
+	}
+	sum, err := bench.Run(ctx, opts)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bench:", err)
+		return 1
+	}
+	fmt.Printf("report: %s\n", sum.Report)
+	fmt.Printf("rows: %s (%d rows, %d invalid)\n", sum.RowsPath, len(sum.Rows), sum.Invalid)
+	if sum.Invalid > 0 {
+		fmt.Fprintln(os.Stderr, "bench: one or more rows were INVALID; see the report")
+		return 1
+	}
+	return 0
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func findLabRoot(start string) string {
+	dir, err := filepath.Abs(start)
+	if err != nil {
+		return ""
+	}
+	for i := 0; i < 12; i++ {
+		if st, err := os.Stat(filepath.Join(dir, "lab", "contestants")); err == nil && st.IsDir() {
+			return dir
+		}
+		if st, err := os.Stat(filepath.Join(dir, "contestants")); err == nil && st.IsDir() && filepath.Base(dir) == "lab" {
+			return filepath.Dir(dir)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ""
+}

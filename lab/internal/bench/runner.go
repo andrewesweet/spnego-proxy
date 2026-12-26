@@ -1,0 +1,608 @@
+package bench
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
+	"github.com/andrewesweet/spnego-proxy/lab/internal/load"
+)
+
+func findRoot() (string, error) {
+	if v := os.Getenv("LAB_ROOT"); v != "" {
+		return filepath.Abs(v)
+	}
+	starts := []string{}
+	if wd, err := os.Getwd(); err == nil {
+		starts = append(starts, wd)
+	}
+	if _, file, _, ok := runtime.Caller(0); ok {
+		starts = append(starts, filepath.Dir(file))
+	}
+	for _, start := range starts {
+		dir, err := filepath.Abs(start)
+		if err != nil {
+			continue
+		}
+		for i := 0; i < 12; i++ {
+			if st, err := os.Stat(filepath.Join(dir, "lab", "contestants")); err == nil && st.IsDir() {
+				return dir, nil
+			}
+			if _, err := os.Stat(filepath.Join(dir, "contestants")); err == nil {
+				if filepath.Base(dir) == "lab" {
+					return filepath.Dir(dir), nil
+				}
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	return "", errors.New("bench: cannot locate repository root containing lab/contestants")
+}
+
+// BuildHelpers builds loadgen and upstreamd into dir. The binaries are small
+// and use only the standard library.
+func BuildHelpers(ctx context.Context, root, dir string) (loadgen, upstreamd string, err error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", "", err
+	}
+	loadgen = filepath.Join(dir, "loadgen")
+	upstreamd = filepath.Join(dir, "upstreamd")
+	labDir := filepath.Join(root, "lab")
+	build := func(out, pkg string) error {
+		cmd := exec.CommandContext(ctx, "go", "build", "-o", out, pkg)
+		cmd.Dir = labDir
+		outBytes, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("build %s: %w: %s", pkg, err, strings.TrimSpace(string(outBytes)))
+		}
+		return nil
+	}
+	if err := build(loadgen, "./internal/load/cmd/loadgen"); err != nil {
+		return "", "", err
+	}
+	if err := build(upstreamd, "./internal/bench/cmd/upstreamd"); err != nil {
+		return "", "", err
+	}
+	return loadgen, upstreamd, nil
+}
+
+func commandVersion(ctx context.Context, root, name string, args ...string) string {
+	if name == "oha" {
+		if _, err := exec.LookPath("oha"); err != nil {
+			if home, err := os.UserHomeDir(); err == nil {
+				cand := filepath.Join(home, ".local", "bin", "oha")
+				if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+					name = cand
+				}
+			}
+		}
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, name, args...)
+	cmd.Dir = root
+	out, err := cmd.Output()
+	if err != nil {
+		return "absent"
+	}
+	line := strings.TrimSpace(strings.Split(string(out), "\n")[0])
+	if line == "" {
+		return "absent"
+	}
+	return line
+}
+
+func collectVersions(ctx context.Context, root string) (string, map[string]string) {
+	revision := "unknown"
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	if out, err := exec.CommandContext(cctx, "git", "-C", root, "rev-parse", "HEAD").Output(); err == nil {
+		revision = strings.TrimSpace(string(out))
+		if st, err := exec.CommandContext(cctx, "git", "-C", root, "status", "--porcelain").Output(); err == nil && len(bytes.TrimSpace(st)) > 0 {
+			revision += "+dirty"
+		}
+	}
+	cancel()
+	versions := map[string]string{
+		"go":     commandVersion(ctx, root, "go", "version"),
+		"rustc":  commandVersion(ctx, root, "rustc", "--version"),
+		"blood":  commandVersion(ctx, root, "blood", "version"),
+		"oha":    commandVersion(ctx, root, "oha", "--version"),
+		"kernel": commandVersion(ctx, root, "uname", "-sr"),
+		"git":    commandVersion(ctx, root, "git", "--version"),
+		"net":    cmp.Or(os.Getenv("LAB_NET"), "host"),
+	}
+	return revision, versions
+}
+
+func limitsFor(budget int, mask string) (string, env.Limits) {
+	cpus := "0"
+	if budget == 2 {
+		cpus = "0,2"
+	}
+	if mask == "B" {
+		if budget == 2 {
+			cpus = "1,3"
+		} else {
+			cpus = "2"
+		}
+	}
+	return cpus, env.Limits{CPUs: cpus, MemoryMax: "4G", TasksMax: 4096, Workers: budget}
+}
+
+type upstreamStats struct {
+	Addr        string            `json:"addr"`
+	Stats       upstreamStatsData `json:"stats"`
+	CPUSeconds  float64           `json:"cpu_seconds"`
+	Threads     int               `json:"threads"`
+	CPUsAllowed int               `json:"cpus_allowed"`
+}
+
+type upstreamStatsData struct {
+	Conns          int64            `json:"Conns"`
+	Requests       int64            `json:"Requests"`
+	Connects       int64            `json:"Connects"`
+	BytesIn        int64            `json:"BytesIn"`
+	BytesOut       int64            `json:"BytesOut"`
+	DistinctTokens int64            `json:"DistinctTokens"`
+	Violations     map[string]int64 `json:"Violations"`
+	TokenSample    []string         `json:"TokenSample"`
+}
+
+type upSnapshot struct {
+	Requests    int64
+	Conns       int64
+	Connects    int64
+	BytesIn     int64
+	BytesOut    int64
+	Violations  int64
+	CPUSeconds  float64
+	Threads     int
+	CPUsAllowed int
+	Tokens      []string // the newest first tokens seen
+}
+
+type upstreamProc struct {
+	addr   string
+	admin  string
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+	stderr *bytes.Buffer
+	client *http.Client
+	done   chan struct{}
+}
+
+func startUpstreamd(ctx context.Context, bin string) (*upstreamProc, error) {
+	pctx, cancel := context.WithCancel(ctx)
+	cmd := exec.CommandContext(pctx, "taskset", "-c", "4-7", bin, "-addr", "127.0.0.1:0", "-admin", "127.0.0.1:0")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return nil, err
+	}
+	u := &upstreamProc{cmd: cmd, cancel: cancel, stderr: &stderr, client: &http.Client{Timeout: 5 * time.Second}, done: make(chan struct{})}
+	lineCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		br := bufio.NewReader(stdout)
+		line, err := br.ReadString('\n')
+		if err != nil {
+			errCh <- err
+			return
+		}
+		lineCh <- line
+		_, _ = io.Copy(io.Discard, br)
+	}()
+	select {
+	case line := <-lineCh:
+		var startup struct {
+			Addr  string `json:"addr"`
+			Admin string `json:"admin"`
+		}
+		if err := json.Unmarshal([]byte(line), &startup); err != nil {
+			_ = u.stop()
+			return nil, fmt.Errorf("upstreamd startup: %w: %q", err, line)
+		}
+		u.addr, u.admin = startup.Addr, startup.Admin
+	case err := <-errCh:
+		_ = u.stop()
+		return nil, fmt.Errorf("upstreamd startup: %w: %s", err, strings.TrimSpace(stderr.String()))
+	case <-time.After(10 * time.Second):
+		_ = u.stop()
+		return nil, fmt.Errorf("upstreamd startup timeout: %s", strings.TrimSpace(stderr.String()))
+	case <-ctx.Done():
+		_ = u.stop()
+		return nil, ctx.Err()
+	}
+	go func() {
+		_ = cmd.Wait()
+		close(u.done)
+	}()
+	return u, nil
+}
+
+func (u *upstreamProc) stop() error {
+	if u == nil {
+		return nil
+	}
+	if u.cmd != nil && u.cmd.Process != nil {
+		_ = u.cmd.Process.Signal(os.Interrupt)
+	}
+	if u.cancel != nil {
+		u.cancel()
+	}
+	select {
+	case <-u.done:
+	case <-time.After(2 * time.Second):
+		if u.cmd != nil && u.cmd.Process != nil {
+			_ = u.cmd.Process.Kill()
+		}
+	}
+	return nil
+}
+
+func (u *upstreamProc) snapshot(ctx context.Context) (upSnapshot, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.admin+"/stats", nil)
+	if err != nil {
+		return upSnapshot{}, err
+	}
+	resp, err := u.client.Do(req)
+	if err != nil {
+		return upSnapshot{}, err
+	}
+	defer resp.Body.Close()
+	var body upstreamStats
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return upSnapshot{}, err
+	}
+	var viol int64
+	for _, n := range body.Stats.Violations {
+		viol += n
+	}
+	return upSnapshot{
+		Requests:    body.Stats.Requests,
+		Conns:       body.Stats.Conns,
+		Connects:    body.Stats.Connects,
+		BytesIn:     body.Stats.BytesIn,
+		BytesOut:    body.Stats.BytesOut,
+		Violations:  viol,
+		CPUSeconds:  body.CPUSeconds,
+		Threads:     body.Threads,
+		CPUsAllowed: body.CPUsAllowed,
+		Tokens:      body.Stats.TokenSample,
+	}, nil
+}
+
+type runner struct {
+	kdc          *env.KDC
+	up           *upstreamProc
+	loadgenBin   string
+	upstreamdBin string
+	wrkScript    string
+	root         string
+	revision     string
+	versions     map[string]string
+	opts         Options
+}
+
+func (r *runner) progressf(format string, args ...any) {
+	r.opts.Progress(fmt.Sprintf(format, args...))
+}
+
+func loadgenArgs(cfg load.Config) []string {
+	args := []string{
+		"-mode", string(cfg.Mode),
+		"-target", cfg.Target,
+		"-host", cfg.Host,
+		"-connect-host", cfg.ConnectHost,
+		"-rate", strconv.FormatFloat(cfg.Rate, 'f', -1, 64),
+		"-duration", cfg.Duration.String(),
+		"-conns", strconv.Itoa(cfg.Conns),
+		"-workers", strconv.Itoa(cfg.Workers),
+		"-body", strconv.Itoa(cfg.BodySize),
+		"-timeout", cfg.Timeout.String(),
+		"-drain", cfg.Drain.String(),
+		"-lead", cfg.Lead.String(),
+		"-queue", strconv.Itoa(cfg.QueueCap),
+		"-warmup", strconv.Itoa(cfg.WarmupRequests),
+		"-seed", strconv.FormatUint(cfg.Seed, 10),
+		"-gc", strconv.Itoa(cfg.GCPercent),
+		"-gomaxprocs", "4",
+		"-tunnels", strconv.Itoa(cfg.Tunnels),
+		"-bytes", strconv.FormatInt(cfg.Bytes, 10),
+		"-chunk", strconv.Itoa(cfg.Chunk),
+		"-idle", strconv.Itoa(cfg.IdleTunnels),
+		"-hold", cfg.Hold.String(),
+		"-probe", strconv.Itoa(cfg.ProbeSize),
+	}
+	if cfg.DirectToken {
+		args = append(args, "-direct-token")
+	}
+	return args
+}
+
+func (r *runner) runLoadgen(ctx context.Context, cfg load.Config, onEvent func(load.Event)) (*load.Result, error) {
+	maxDur := 65 * time.Second
+	if cfg.Duration > 0 && cfg.Duration < 60*time.Second {
+		maxDur = cfg.Duration + 20*time.Second
+	}
+	if cfg.Hold > 0 && cfg.Hold < 60*time.Second {
+		if cfg.Hold+20*time.Second > maxDur {
+			maxDur = cfg.Hold + 20*time.Second
+		}
+	}
+	if cfg.Bytes > 0 {
+		maxDur = 60 * time.Second
+	}
+	lctx, cancel := context.WithTimeout(ctx, maxDur)
+	defer cancel()
+	args := append([]string{"-c", "8-11", r.loadgenBin}, loadgenArgs(cfg)...)
+	cmd := exec.CommandContext(lctx, "taskset", args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start loadgen: %w", err)
+	}
+	var result *load.Result
+	dec := json.NewDecoder(bufio.NewReaderSize(stdout, 64*1024))
+	for {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return nil, fmt.Errorf("decode loadgen output: %w: stderr=%s", err, strings.TrimSpace(stderr.String()))
+		}
+		var head struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(raw, &head); err != nil {
+			continue
+		}
+		switch head.Type {
+		case "event":
+			var ev load.Event
+			if err := json.Unmarshal(raw, &ev); err == nil && onEvent != nil {
+				onEvent(ev)
+			}
+		case "result":
+			var res load.Result
+			if err := json.Unmarshal(raw, &res); err != nil {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				return nil, fmt.Errorf("decode loadgen result: %w", err)
+			}
+			result = &res
+		}
+	}
+	if err := cmd.Wait(); err != nil {
+		return result, fmt.Errorf("loadgen exited: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	if result == nil {
+		return nil, fmt.Errorf("loadgen produced no result: %s", strings.TrimSpace(stderr.String()))
+	}
+	return result, nil
+}
+
+// measure wraps one fresh-proxy generator run and returns the raw pieces.
+type measurement struct {
+	gen      *load.Result
+	proxy    *env.Proxy
+	before   env.Usage
+	after    env.Usage
+	upBefore upSnapshot
+	upAfter  upSnapshot
+	wall     float64
+	elapsed  time.Duration
+	labCPU   float64 // busy CPU of the whole guest less that of outside processes
+}
+
+type measureOpts struct {
+	cfg       load.Config
+	extraArgs []string
+	warmup    int
+	onEvent   func(load.Event, *env.Proxy)
+}
+
+func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask string, mo measureOpts) (*measurement, error) {
+	_, lim := limitsFor(budget, mask)
+	pctx := ctx
+	if len(c.Env) > 0 {
+		pctx = env.WithEnv(ctx, c.Env)
+	}
+	proxy, err := env.StartProxy(pctx, c.Bin, r.kdc, r.up.addr, lim, mo.extraArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = proxy.Stop() }()
+	if mo.warmup > 0 {
+		if err := warmupProxy(ctx, proxy.Addr, mo.warmup); err != nil {
+			return nil, fmt.Errorf("warm-up: %w", err)
+		}
+	}
+	before, err := proxy.Usage()
+	if err != nil {
+		return nil, err
+	}
+	upBefore, err := r.up.snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	guestBefore := sampleOtherCPU()
+	cfg := mo.cfg
+	cfg.Target = proxy.Addr
+	start := time.Now()
+	var midUsage env.Usage
+	var midUp upSnapshot
+	var midAt time.Time
+	haveMid := false
+	gen, err := r.runLoadgen(ctx, cfg, func(ev load.Event) {
+		if ev.Phase == "measure_start" && !haveMid {
+			if u, uerr := proxy.Usage(); uerr == nil {
+				if us, serr := r.up.snapshot(ctx); serr == nil {
+					midUsage = u
+					midUp = us
+					midAt = time.Now()
+					guestBefore = sampleOtherCPU()
+					haveMid = true
+				}
+			}
+		}
+		if mo.onEvent != nil {
+			mo.onEvent(ev, proxy)
+		}
+	})
+	elapsed := time.Since(start)
+	if err != nil && gen == nil {
+		return nil, err
+	}
+	guestAfter := sampleOtherCPU()
+	after, uerr := proxy.Usage()
+	if uerr != nil {
+		return nil, uerr
+	}
+	upAfter, err2 := r.up.snapshot(ctx)
+	if err2 != nil {
+		return nil, err2
+	}
+	if haveMid {
+		before = midUsage
+		upBefore = midUp
+	}
+	wall := elapsed.Seconds()
+	if gen != nil && gen.WallSeconds > 0 {
+		wall = gen.WallSeconds
+	}
+	if haveMid {
+		wall = time.Since(midAt).Seconds()
+	}
+	return &measurement{gen: gen, proxy: proxy, before: before, after: after, upBefore: upBefore, upAfter: upAfter, wall: wall, elapsed: elapsed, labCPU: labCPUSeconds(guestBefore, guestAfter)}, err
+}
+
+func warmupProxy(ctx context.Context, addr string, n int) error {
+	d := net.Dialer{Timeout: 5 * time.Second}
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	br := bufio.NewReader(conn)
+	for i := 0; i < n; i++ {
+		req := fmt.Sprintf("GET http://any/bytes/256?seed=warm%d HTTP/1.1\r\nHost: any\r\n\r\n", i)
+		if _, err := io.WriteString(conn, req); err != nil {
+			return err
+		}
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+		if err != nil {
+			return err
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 {
+			return fmt.Errorf("warm-up status %d", resp.StatusCode)
+		}
+	}
+	return nil
+}
+
+func singleGET(ctx context.Context, addr, target string) (int, error) {
+	d := net.Dialer{Timeout: 5 * time.Second}
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	if _, err := io.WriteString(conn, "GET "+target+" HTTP/1.1\r\nHost: any\r\n\r\n"); err != nil {
+		return 0, err
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode, nil
+}
+
+// keepAliveGETs opens n connections, performs one 256-byte GET on each, reads
+// the whole response, and returns the open connections.
+func keepAliveGETs(ctx context.Context, addr string, n int) ([]net.Conn, error) {
+	conns := make([]net.Conn, 0, n)
+	cleanup := func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}
+	d := net.Dialer{Timeout: 5 * time.Second}
+	for i := 0; i < n; i++ {
+		conn, err := d.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		conns = append(conns, conn)
+		_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+		bw := bufio.NewWriter(conn)
+		fmt.Fprintf(bw, "GET http://any/bytes/256?seed=loaded%d HTTP/1.1\r\nHost: any\r\n\r\n", i)
+		if err := bw.Flush(); err != nil {
+			cleanup()
+			return nil, err
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 {
+			cleanup()
+			return nil, fmt.Errorf("loaded GET status %d", resp.StatusCode)
+		}
+	}
+	return conns, nil
+}
+
+func copyMap(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func errsJSON(e load.Errors) ErrorsJSON {
+	return errorsFromCounts(e.Connect, e.Status, e.Timeout, e.Reset, e.ShortBody, e.BadHash)
+}

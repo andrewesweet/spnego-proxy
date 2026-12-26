@@ -1,0 +1,23 @@
+{
+  "id": "g1-max-forwards-options-zero-local",
+  "catalogue": "STD-G1",
+  "catches": "forwards OPTIONS with Max-Forwards: 0 instead of local 200",
+  "flags": [],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "OPTIONS http://example.com/ HTTP/1.1\r\nHost: example.com\r\nMax-Forwards: 0\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": ""
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

@@ -1,0 +1,63 @@
+{
+  "id": "limits-4-never-answers-get",
+  "catalogue": "FEAT-LIMITS-4",
+  "catches": "waits for ever for a silent upstream",
+  "flags": [
+    "-response-timeout",
+    "300ms"
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/"
+          }
+        },
+        {
+          "op": "expect_closed"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 504,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=connection_read_timeout"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=utf-8"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          },
+          {
+            "name": "Content-Length",
+            "value": "197"
+          },
+          {
+            "name": "Proxy-Authenticate",
+            "absent": true
+          }
+        ],
+        "body": "spnego-proxy error: connection_read_timeout\n\nThe proxy timed out waiting for a response.\n\nSuggested action: Retry the request. If the server is known to be slow to answer, raise -response-timeout.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

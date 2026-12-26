@@ -1,0 +1,47 @@
+{
+  "id": "forwarded-5-duplicate-lines",
+  "catalogue": "FEAT-FORWARDED-5",
+  "catches": "drops later duplicate Via/X-Forwarded-For lines (ruling row)",
+  "flags": [
+    "-x-forwarded-for"
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/",
+            "headers": [
+              {
+                "name": "Via",
+                "value": "1.1 a, 1.1 b, HTTP/1.1 {{pseudonym}}"
+              },
+              {
+                "name": "X-Forwarded-For",
+                "value": "10.0.0.1, 10.0.0.2, 127.0.0.1"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 a\r\nVia: 1.1 b\r\nX-Forwarded-For: 10.0.0.1\r\nX-Forwarded-For: 10.0.0.2\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}

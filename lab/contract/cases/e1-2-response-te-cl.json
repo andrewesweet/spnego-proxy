@@ -1,0 +1,46 @@
+{
+  "id": "e1-2-response-te-cl",
+  "catalogue": "STD-E1.2",
+  "catches": "relays Content-Length alongside Transfer-Encoding in response",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/e1"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/e1 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "Transfer-Encoding",
+            "value_contains": "chunked"
+          },
+          {
+            "name": "Content-Length",
+            "absent": true
+          }
+        ],
+        "body": "hello"
+      }
+    }
+  ]
+}

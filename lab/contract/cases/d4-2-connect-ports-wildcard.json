@@ -1,0 +1,43 @@
+{
+  "id": "d4-2-connect-ports-wildcard",
+  "catalogue": "STD-D4.2",
+  "catches": "wildcard -connect-ports does not allow arbitrary port",
+  "flags": [
+    "-connect-ports",
+    "*"
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "CONNECT",
+            "target": "example.com:25"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 Connection Established\r\n\r\n"
+        },
+        {
+          "op": "wait",
+          "wait_ms": 150
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "CONNECT example.com:25 HTTP/1.1\r\nHost: example.com:25\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "connect": true
+      }
+    }
+  ]
+}

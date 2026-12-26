@@ -1,0 +1,45 @@
+{
+  "id": "d2-tunnel-buffered-client-data",
+  "catalogue": "STD-D2",
+  "catches": "drops tunnel bytes buffered behind the CONNECT request",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "CONNECT",
+            "target": "example.com:443"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 Connection Established\r\n\r\n"
+        },
+        {
+          "op": "read_exact",
+          "n": 17,
+          "bytes": "CLIENT-EARLY-DATA"
+        },
+        {
+          "op": "wait",
+          "wait_ms": 150
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nCLIENT-EARLY-DATA"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "connect": true
+      }
+    }
+  ]
+}

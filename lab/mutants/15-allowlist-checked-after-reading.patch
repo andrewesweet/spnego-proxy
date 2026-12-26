@@ -1,0 +1,50 @@
+# expected: FEAT-ALLOWLIST-2
+--- a/internal/proxy/forward.go
++++ b/internal/proxy/forward.go
+@@ -4,7 +4,6 @@
+ 	"bufio"
+ 	"context"
+ 	"errors"
+-	"io"
+ 	"log/slog"
+ 	"net"
+ 	"net/http"
+@@ -162,22 +161,6 @@
+ 	}
+ 	clientAddr := conn.RemoteAddr().String()
+ 
+-	// Check IP allowlist before processing anything.
+-	if len(cfg.AllowedIPs) > 0 {
+-		clientHost := extractHost(clientAddr)
+-		if !ipAllowed(net.ParseIP(clientHost), cfg.AllowedIPs) {
+-			slog.Warn("client IP not in allowlist", "client_addr", clientAddr)
+-			writeHTTPError(conn, errClientDenied)
+-			// Drain any unread client data so the kernel can perform a
+-			// graceful FIN-based close rather than sending a TCP RST.
+-			// A RST would discard the server's send buffer, causing the
+-			// client to receive a truncated error response.
+-			_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+-			_, _ = io.Copy(io.Discard, conn)
+-			return
+-		}
+-	}
+-
+ 	slog.Debug("new client", "client_addr", clientAddr)
+ 	defer slog.Debug("stop processing request", "client_addr", clientAddr)
+ 
+@@ -229,6 +212,15 @@
+ 			}
+ 		}
+ 
++		if len(s.cfg.AllowedIPs) > 0 {
++			clientHost := extractHost(s.clientAddr)
++			if !ipAllowed(net.ParseIP(clientHost), s.cfg.AllowedIPs) {
++				slog.Warn("client IP not in allowlist", "client_addr", s.clientAddr)
++				writeHTTPError(s.conn, errClientDenied)
++				return
++			}
++		}
++
+ 		proceed, pe := s.validateRequest(req)
+ 		if !proceed {
+ 			if pe != nil {

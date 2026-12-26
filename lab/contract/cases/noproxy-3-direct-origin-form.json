@@ -1,0 +1,89 @@
+{
+  "id": "noproxy-3-direct-origin-form",
+  "catalogue": "FEAT-NOPROXY-3",
+  "catches": "noproxy bypass uses proxy-form request, omits Via, or still contacts upstream",
+  "flags": [
+    "-noproxy",
+    "127.0.0.1"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/some/path?q=1",
+            "headers": [
+              {
+                "name": "Via",
+                "value": "HTTP/1.1 {{pseudonym}}"
+              },
+              {
+                "name": "Proxy-Authorization",
+                "absent": true
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-Direct: yes\r\n\r\nD"
+        }
+      ]
+    }
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/up",
+            "headers": [
+              {
+                "name": "Proxy-Authorization",
+                "value": "Negotiate {{token}}"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nU"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/some/path?q=1 HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\nGET http://example.com/up HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "X-Direct",
+            "value": "yes"
+          },
+          {
+            "name": "Via",
+            "value_contains": "{{pseudonym}}"
+          }
+        ],
+        "body": "D"
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "U"
+      }
+    }
+  ]
+}

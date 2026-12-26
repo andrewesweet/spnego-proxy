@@ -1,0 +1,60 @@
+{
+  "id": "errors-16-mismatched-target",
+  "catalogue": "FEAT-ERRORS-16",
+  "catches": "pipelined CONNECT on direct HTTP connection not rejected with 400 body",
+  "flags": [
+    "-noproxy",
+    "*",
+    "-connect-ports",
+    "*"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/a"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        },
+        {
+          "op": "expect_closed"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/a HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\nCONNECT 127.0.0.1:{{target_port}} HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "OK"
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 400,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_request_denied"
+          }
+        ],
+        "body": "spnego-proxy error: http_request_denied\n\nPipelined request is incompatible with the existing direct connection.\n\nSuggested action: Open a new connection to the proxy and retry.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

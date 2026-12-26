@@ -1,0 +1,82 @@
+{
+  "id": "d1-connect-port-tunnel",
+  "catalogue": "STD-D1",
+  "catches": "CONNECT tunnel not established or response has forbidden framing headers",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "CONNECT",
+            "target": "example.com:443",
+            "headers": [
+              {
+                "name": "Via",
+                "value": "HTTP/1.1 {{pseudonym}}"
+              },
+              {
+                "name": "Proxy-Authorization",
+                "value": "Negotiate {{token}}"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 Connection Established\r\n\r\n"
+        },
+        {
+          "op": "send",
+          "text": "UPSTREAM"
+        },
+        {
+          "op": "read_exact",
+          "n": 4,
+          "bytes": "PING"
+        },
+        {
+          "op": "wait",
+          "wait_ms": 100
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nPING"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "Via",
+            "value_contains": "{{pseudonym}}"
+          },
+          {
+            "name": "Content-Length",
+            "absent": true
+          },
+          {
+            "name": "Transfer-Encoding",
+            "absent": true
+          },
+          {
+            "name": "Connection",
+            "absent": true
+          }
+        ],
+        "connect": true
+      }
+    },
+    {
+      "op": "read_exact",
+      "n": 8,
+      "text": "UPSTREAM"
+    }
+  ]
+}

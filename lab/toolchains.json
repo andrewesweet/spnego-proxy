@@ -1,0 +1,17 @@
+[
+  {
+    "name": "go",
+    "run": "go version",
+    "want": "go1.27.5 "
+  },
+  {
+    "name": "rust",
+    "run": "rustc --version",
+    "want": "rustc 1.101.0 "
+  },
+  {
+    "name": "blood",
+    "run": "blood --version",
+    "want": "blood 0.0.23 (#304e45c1"
+  }
+]

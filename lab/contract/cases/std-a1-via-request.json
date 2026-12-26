@@ -1,0 +1,54 @@
+{
+  "id": "a1-via-request",
+  "catalogue": "STD-A1",
+  "description": "Via appended on requests and all existing Via field lines preserved in order",
+  "catches": "drops existing Via values or appends the wrong protocol/pseudonym",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/one",
+            "headers": [
+              {"name": "Via", "value": "HTTP/1.1 {{pseudonym}}"}
+            ]
+          }
+        },
+        {"op": "send", "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"},
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/two",
+            "headers": [
+              {"name": "Via", "value": "1.1 other-proxy, HTTP/1.1 {{pseudonym}}"}
+            ]
+          }
+        },
+        {"op": "send", "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"},
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/three",
+            "headers": [
+              {"name": "Via", "value": "1.1 a, 1.1 b, HTTP/1.1 {{pseudonym}}"}
+            ]
+          }
+        },
+        {"op": "send", "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"}
+      ]
+    }
+  ],
+  "client": [
+    {"op": "send", "text": "GET http://example.com/one HTTP/1.1\r\nHost: example.com\r\n\r\n"},
+    {"op": "expect", "expect": {"status": 200}},
+    {"op": "send", "text": "GET http://example.com/two HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 other-proxy\r\n\r\n"},
+    {"op": "expect", "expect": {"status": 200}},
+    {"op": "send", "text": "GET http://example.com/three HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 a\r\nVia: 1.1 b\r\n\r\n"},
+    {"op": "expect", "expect": {"status": 200}}
+  ]
+}

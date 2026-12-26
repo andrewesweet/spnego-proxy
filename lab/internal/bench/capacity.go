@@ -1,0 +1,158 @@
+package bench
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"time"
+)
+
+func (r *runner) capacityTrial(ctx context.Context, scenario string, c Contestant, budget int, mask string, rate float64, duration time.Duration, block int) (CapacityTrial, Row) {
+	var row Row
+	before := sampleOtherCPU()
+	switch scenario {
+	case "S1":
+		row = r.runS1(ctx, c, budget, mask, rate, duration, block, 0)
+	case "S2":
+		row = r.runS2(ctx, c, budget, mask, rate, duration, block, 0)
+	default:
+		row = Row{Contestant: c.Name, Scenario: scenario}
+		invalidate(&row, "capacity search not defined for scenario")
+	}
+	row.OtherCPUCores = otherCores(before, sampleOtherCPU())
+	if row.OtherCPUCores > maxOtherCores {
+		row.Discarded = true
+	}
+	p99 := row.Metrics["p99_ms"]
+	pass := row.Valid && !row.Discarded && p99 > 0 && p99 < 10.0
+	reason := row.InvalidReason
+	if row.Valid && row.Discarded {
+		reason = fmt.Sprintf("discarded: other processes used %.2f cores (> 1.0)", row.OtherCPUCores)
+	} else if row.Valid && !pass {
+		reason = fmt.Sprintf("p99 %.3f ms >= 10 ms", p99)
+	}
+	tr := CapacityTrial{
+		Scenario:      scenario,
+		Contestant:    c.Name,
+		Block:         block,
+		Rate:          rate,
+		Pass:          pass,
+		Reason:        reason,
+		P99Ms:         p99,
+		P50Ms:         row.Metrics["p50_ms"],
+		Success:       row.GeneratorCount,
+		Scheduled:     row.Scheduled,
+		Errors:        row.Errors.Total,
+		Missed:        row.Missed,
+		Unfinished:    row.Unfinished,
+		Duration:      row.WallSeconds,
+		GenCPUShare:   row.GenCPUShare,
+		UpstreamShare: row.UpstreamShare,
+		ProxyCPUShare: row.ProxyCPUShare,
+		OtherCPUCores: row.OtherCPUCores,
+		Discarded:     row.Discarded,
+	}
+	return tr, row
+}
+
+func (r *runner) findCapacity(ctx context.Context, scenario string, c Contestant, budget int) (float64, []CapacityTrial, error) {
+	var trials []CapacityTrial
+	trial := func(rate float64, dur time.Duration, label string) (bool, Row) {
+		for attempt := 0; ; attempt++ {
+			tr, row := r.capacityTrial(ctx, scenario, c, budget, "A", rate, dur, 0)
+			trials = append(trials, tr)
+			r.progressf("capacity %s %s %s rate=%.0f p99=%.2fms pass=%v %s", scenario, c.Name, label, rate, tr.P99Ms, tr.Pass, tr.Reason)
+			// Interference says nothing about the proxy, so try again.
+			if !tr.Discarded || attempt == maxBlockReruns {
+				return tr.Pass, row
+			}
+		}
+	}
+
+	initial := 2000.0
+	if scenario == "S2" {
+		initial = 500.0
+	}
+	rate := initial
+	var lo, hi float64
+	// Find a passing rate.
+	for {
+		pass, row := trial(rate, r.opts.CapacityDuration, "seek")
+		if pass {
+			lo = rate
+			break
+		}
+		if row.InvalidReason != "" && rate <= 50 {
+			return 0, trials, fmt.Errorf("%s %s: no passing capacity trial: %s", scenario, c.Name, row.InvalidReason)
+		}
+		if rate <= 50 {
+			return 0, trials, fmt.Errorf("%s %s: no passing capacity trial at <= 50 req/s", scenario, c.Name)
+		}
+		rate /= 2
+	}
+	// Grow until a trial fails.
+	const maxRate = 64000.0
+	for lo < maxRate {
+		next := lo * 2
+		if next > maxRate {
+			next = maxRate
+		}
+		pass, _ := trial(next, r.opts.CapacityDuration, "grow")
+		if pass {
+			lo = next
+			if lo == maxRate {
+				break
+			}
+			continue
+		}
+		hi = next
+		break
+	}
+	if hi == 0 {
+		hi = lo * 1.5
+	}
+	// Geometric refine between the highest pass and lowest fail.
+	for i := 0; i < 6 && hi/lo > 1.04; i++ {
+		mid := math.Round(math.Sqrt(lo*hi)/10) * 10
+		if mid <= lo || mid >= hi {
+			break
+		}
+		pass, _ := trial(mid, r.opts.CapacityDuration, "refine")
+		if pass {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	// Confirm the candidate with a separate run at the confirmation duration.
+	// If a long confirmation fails, pre-confirm shorter runs stepping down
+	// find a stable lower candidate before paying another full confirmation.
+	candidate := lo
+	short := r.opts.ConfirmDuration
+	if short > 5*time.Second {
+		short = 5 * time.Second
+	}
+	for attempt := 0; attempt < 12; attempt++ {
+		pass, _ := trial(candidate, r.opts.ConfirmDuration, "confirm")
+		if pass {
+			return candidate, trials, nil
+		}
+		if short < r.opts.ConfirmDuration {
+			for step := 0; step < 6; step++ {
+				candidate = math.Floor(candidate*0.9/10) * 10
+				if candidate < 10 {
+					break
+				}
+				if ok, _ := trial(candidate, short, "preconfirm"); ok {
+					break
+				}
+			}
+		} else {
+			candidate = math.Floor(candidate*0.9/10) * 10
+		}
+		if candidate < 10 {
+			break
+		}
+	}
+	return 0, trials, fmt.Errorf("%s %s: capacity candidate did not confirm", scenario, c.Name)
+}

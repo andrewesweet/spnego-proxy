@@ -1,0 +1,79 @@
+{
+  "id": "a1-2-via-response",
+  "catalogue": "STD-A1.2",
+  "catches": "drops existing response Via field lines or omits Via on interim responses",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/one"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nVia: 1.1 a\r\nVia: 1.1 b\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/two"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 103 Early Hints\r\nLink: </x.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/one HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "Via",
+            "value": "1.1 a, 1.1 b, HTTP/1.1 {{pseudonym}}"
+          }
+        ]
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://example.com/two HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 103,
+        "headers": [
+          {
+            "name": "Via",
+            "value": "HTTP/1.1 {{pseudonym}}"
+          },
+          {
+            "name": "Link",
+            "value": "</x.css>; rel=preload"
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "OK"
+      }
+    }
+  ]
+}

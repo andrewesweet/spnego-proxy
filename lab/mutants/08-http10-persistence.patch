@@ -1,0 +1,13 @@
+# expected: STD-I1 FEAT-KEEPALIVE-5 FEAT-KEEPALIVE-7
+--- a/internal/proxy/forward.go
++++ b/internal/proxy/forward.go
+@@ -95,9 +95,6 @@
+ // req.Close / resp.Close flags cover the other cases (Connection: close
+ // on either side, HTTP/1.0 without keep-alive).
+ func connectionWillClose(req *http.Request, resp *http.Response) bool {
+-	if req.ProtoMajor == 1 && req.ProtoMinor == 0 {
+-		return true
+-	}
+ 	return req.Close || resp.Close
+ }
+ 

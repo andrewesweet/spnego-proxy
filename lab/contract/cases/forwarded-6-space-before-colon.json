@@ -1,0 +1,29 @@
+{
+  "id": "forwarded-6-space-before-colon",
+  "catalogue": "FEAT-FORWARDED-6",
+  "catches": "silently drops request header with space before colon instead of 400 (ruling row)",
+  "flags": [],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Test : v\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 400,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_request_error"
+          }
+        ],
+        "body": "spnego-proxy error: http_request_error\n\nThe proxy could not read or parse the HTTP request.\n\nSuggested action: Verify the client is sending a well-formed HTTP request to the proxy.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

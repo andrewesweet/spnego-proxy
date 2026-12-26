@@ -1,0 +1,22 @@
+{
+  "id": "d1-connect-portless-400",
+  "catalogue": "STD-D1",
+  "catches": "accepts portless CONNECT and defaults to 443 instead of 400",
+  "flags": [],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "CONNECT example.com HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 400
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

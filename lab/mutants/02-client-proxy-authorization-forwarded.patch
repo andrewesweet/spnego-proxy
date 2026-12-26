@@ -1,0 +1,12 @@
+# expected: STD-B2 FEAT-KEEPALIVE-2 STD-K4
+--- a/internal/proxy/headers.go
++++ b/internal/proxy/headers.go
+@@ -139,7 +139,7 @@
+ 	// the proxy injects its own SPNEGO token after this function returns.
+ 	for _, name := range []string{
+ 		headerConnection, headerKeepAlive, headerProxyConnection,
+-		headerTE, headerTrailer, headerUpgrade, headerProxyAuthorization,
++		headerTE, headerTrailer, headerUpgrade,
+ 	} {
+ 		header.Del(name)
+ 	}

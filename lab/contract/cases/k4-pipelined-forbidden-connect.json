@@ -1,0 +1,58 @@
+{
+  "id": "k4-pipelined-forbidden-connect",
+  "catalogue": "STD-K4",
+  "catches": "forwards forbidden CONNECT pipelined behind valid GET",
+  "flags": [
+    "-connect-ports",
+    "443"
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/a"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        },
+        {
+          "op": "expect_closed"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\n\r\nCONNECT internal-host:22 HTTP/1.1\r\nHost: internal-host:22\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "OK"
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 403,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_request_denied"
+          }
+        ],
+        "body": "spnego-proxy error: http_request_denied\n\nCONNECT to the requested port is not allowed.\n\nSuggested action: The proxy restricts CONNECT tunneling to specific ports. Contact the proxy administrator.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

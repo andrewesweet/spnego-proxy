@@ -1,0 +1,50 @@
+{
+  "id": "g1-2-options-local-exact",
+  "catalogue": "STD-G1.2",
+  "catches": "OPTIONS local response Allow/Connection/Content-Type/CL wrong or has Via",
+  "flags": [],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "OPTIONS http://example.com/ HTTP/1.1\r\nHost: example.com\r\nMax-Forwards: 0\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "status_line": "HTTP/1.1 200 OK",
+        "headers": [
+          {
+            "name": "Allow",
+            "value": "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=utf-8"
+          },
+          {
+            "name": "Content-Length",
+            "value": "0"
+          },
+          {
+            "name": "Via",
+            "absent": true
+          },
+          {
+            "name": "Proxy-Status",
+            "absent": true
+          }
+        ],
+        "body": ""
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

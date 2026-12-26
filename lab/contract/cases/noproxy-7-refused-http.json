@@ -1,0 +1,29 @@
+{
+  "id": "noproxy-7-refused-http",
+  "catalogue": "FEAT-NOPROXY-7",
+  "catches": "direct refused HTTP dial returns wrong status/body",
+  "flags": [
+    "-noproxy",
+    "*"
+  ],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:1/x HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 502,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=connection_refused"
+          }
+        ],
+        "body": "spnego-proxy error: connection_refused\n\nThe upstream proxy refused the connection.\n\nSuggested action: Verify the upstream proxy is running and listening on the configured address. Check firewall rules and network connectivity.\n"
+      }
+    }
+  ]
+}

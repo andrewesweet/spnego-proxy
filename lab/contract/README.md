@@ -1,0 +1,62 @@
+# Contract cases and runner
+
+`catalogue.json` is the corrected language-neutral catalogue (source of truth
+for `lab conform`). `CONTRADICTIONS.md` lists the contradictions found in the
+research catalogue and their resolutions. `FINDINGS.md` records Go results that
+are not explained by a ruling-table row.
+
+## Declarative cases (`cases/*.json`)
+
+One JSON object per case:
+
+- `id`, `catalogue`, `description`, `flags` (extra proxy flags), `env`
+  (environment overrides), `timeout_ms`, `parallel` (default true), `catches`
+  (required for P0 cases: which misbehaviour this case catches);
+- `upstream`: array of scripts, one per accepted connection to the `-proxy`
+  upstream. An empty array asserts zero upstream connections;
+- `target`: optional array of scripts for the direct `-noproxy` origin; empty
+  or absent means no direct target server is started;
+- `client`: ordered steps on one client TCP connection.
+
+Client steps: `send` (`text` or `base64`), `expect` (status, status_line,
+header assertions, exact body, trailers, `connect` for a 2xx CONNECT with no
+HTTP body), `expect_raw` (`until`/`n`/`eof` + exact `text`/`base64`),
+`read_exact`, `read_until_eof`, `half_close`, `close`, `wait`, `expect_closed`,
+`expect_no_data`.
+
+Scripted upstream/target steps: `read_request`, `read_request_head`,
+`read_exact`, `read_until`, `read_eof`, `send`, `wait`, `half_close`, `close`,
+`expect_no_data`, `expect_closed`. Request steps accept method/target/proto,
+ordered header assertions and exact body/trailers.
+
+Header assertions: `absent`, `present`, `value` (combined field value, standard
+comma joining), `values` (exact ordered field-line values), `count`,
+`value_contains`, `value_prefix`, `value_suffix`, `value_regex`. Header names
+are case-insensitive and header-name order/case across names is not judged.
+
+Placeholders: `{{pseudonym}}` (from the startup `listening` log line),
+`{{upstream_port}}`, `{{target_port}}`, `{{proxy_addr}}`, `{{proxy_port}}`, and
+`{{token}}` in expected header values (matches any base64 token).
+
+## Coded cases
+
+Temporal and process behaviour lives in `lab/internal/contract/coded_*.go` and
+is registered in `CodedCases`. Coded cases use the same black-box process
+interface through `lab/internal/env`; no contestant code is imported.
+
+## Running
+
+```sh
+cd lab
+go run ./cmd/lab conform -c go
+go run ./cmd/lab conform -c go -id STD-A1,STD-D2 -json report.json
+go run ./cmd/lab conform -c go -bin /path/to/binary
+```
+
+Each catalogue id gets one verdict line (`PASS`, `FAIL` with a readable diff,
+or `NOT-COVERED`). Exit status is 3 if a P0 wire id has no case, 1 if any P0
+wire id fails, and 0 otherwise. `LAB_NO_LOCK=1` skips the machine-wide flock
+for local development only.
+
+`slices.json` gives every required rule to one build slice, `a` to `e`. `-slice c` checks the rules
+of slices `a`, `b` and `c`, for both `conform` and `native`.

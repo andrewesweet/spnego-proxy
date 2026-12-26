@@ -1,0 +1,45 @@
+{
+  "id": "keepalive-7-http10-via",
+  "catalogue": "FEAT-KEEPALIVE-7",
+  "catches": "HTTP/1.0 client Via protocol wrong or connection not closed",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/",
+            "headers": [
+              {
+                "name": "Via",
+                "value": "HTTP/1.0 {{pseudonym}}"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.0\r\nHost: example.com\r\nConnection: Keep-Alive\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "OK"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

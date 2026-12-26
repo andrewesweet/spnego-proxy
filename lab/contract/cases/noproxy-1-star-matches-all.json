@@ -1,0 +1,40 @@
+{
+  "id": "noproxy-1-star-matches-all",
+  "catalogue": "FEAT-NOPROXY-1.wire",
+  "catches": "bare * noproxy does not match all hosts",
+  "flags": [
+    "-noproxy",
+    "*"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/any"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nD"
+        }
+      ]
+    }
+  ],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/any HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "D"
+      }
+    }
+  ]
+}

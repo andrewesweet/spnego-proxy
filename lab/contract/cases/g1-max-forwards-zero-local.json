@@ -1,0 +1,33 @@
+{
+  "id": "g1-max-forwards-zero-local",
+  "catalogue": "STD-G1",
+  "catches": "forwards TRACE/OPTIONS with Max-Forwards: 0 instead of answering locally",
+  "flags": [],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "TRACE http://example.com/ HTTP/1.1\r\nHost: example.com\r\nMax-Forwards: 0\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "Connection",
+            "value": "close"
+          },
+          {
+            "name": "Content-Length",
+            "value": "0"
+          }
+        ],
+        "body": ""
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

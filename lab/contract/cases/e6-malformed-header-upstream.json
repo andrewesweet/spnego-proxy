@@ -1,0 +1,49 @@
+{
+  "id": "e6-malformed-header-upstream",
+  "catalogue": "STD-E6",
+  "catches": "relays a control octet in a response header, or rejects it with the wrong status or token",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/e5"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nX-Evil: foo\u0007bar\r\nContent-Length: 0\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/e5 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 502,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_protocol_error"
+          },
+          {
+            "name": "Injected",
+            "absent": true
+          },
+          {
+            "name": "X-Evil",
+            "absent": true
+          }
+        ]
+      }
+    }
+  ]
+}

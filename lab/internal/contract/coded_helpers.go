@@ -1,0 +1,289 @@
+package contract
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
+)
+
+// mergeEnv combines base and override maps.
+func mergeEnv(base, extra map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
+}
+
+func (cc *CaseContext) startProxy(ctx context.Context, k *env.KDC, upstream string, extraEnv map[string]string, flags ...string) (*env.Proxy, error) {
+	return startProxyRetry(ctx, cc.Bin, k, upstream, mergeEnv(cc.BaseEnv, extraEnv), flags...)
+}
+
+func startProxyRetry(ctx context.Context, bin string, k *env.KDC, upstream string, envMap map[string]string, flags ...string) (*env.Proxy, error) {
+	var last error
+	for attempt := 0; attempt < 4; attempt++ {
+		pctx := ctx
+		if len(envMap) > 0 {
+			pctx = env.WithEnv(ctx, envMap)
+		}
+		setupMu.Lock()
+		p, err := env.StartProxy(pctx, bin, k, upstream, env.Limits{Workers: 2}, flags...)
+		setupMu.Unlock()
+		if err == nil {
+			return p, nil
+		}
+		last = err
+		if !strings.Contains(err.Error(), "address already in use") {
+			break
+		}
+		time.Sleep(time.Duration(50*(attempt+1)) * time.Millisecond)
+	}
+	return nil, last
+}
+
+// freeClosedAddr returns a loopback TCP address with nothing listening.
+func freeClosedAddr() (string, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr, nil
+}
+
+func freePort() (int, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	_ = l.Close()
+	return port, nil
+}
+
+func writePasswordTemp(dir, content string, mode os.FileMode) (string, error) {
+	path := filepath.Join(dir, "password-"+fmt.Sprint(time.Now().UnixNano()))
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func copyPasswordFile(k *env.KDC, content string, mode os.FileMode) (string, error) {
+	dir, err := os.MkdirTemp("", "lab-pw-")
+	if err != nil {
+		return "", err
+	}
+	return writePasswordTemp(dir, content, mode)
+}
+
+// RecordingUpstream accepts HTTP requests (including CONNECT as an ordinary
+// request, replying 200 with no tunnel) for coded cases that only need a
+// responsive upstream and request/token capture.
+type RecordingUpstream struct {
+	Addr string
+	ln   net.Listener
+	wg   sync.WaitGroup
+	mu   sync.Mutex
+	// OnRequest optionally returns raw response bytes; nil means 200 OK "OK".
+	OnRequest func(req *Message) []byte
+
+	connCount int
+	reqs      []*Message
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func StartRecordingUpstream() (*RecordingUpstream, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	u := &RecordingUpstream{Addr: ln.Addr().String(), ln: ln, closed: make(chan struct{})}
+	u.wg.Go(u.acceptLoop)
+	return u, nil
+}
+
+func (u *RecordingUpstream) acceptLoop() {
+	for {
+		conn, err := u.ln.Accept()
+		if err != nil {
+			return
+		}
+		u.mu.Lock()
+		u.connCount++
+		u.mu.Unlock()
+		u.wg.Go(func() {
+			defer conn.Close()
+			br := bufio.NewReader(conn)
+			for {
+				_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+				req, err := ReadRequest(br, false)
+				if err != nil {
+					return
+				}
+				u.mu.Lock()
+				u.reqs = append(u.reqs, req)
+				cb := u.OnRequest
+				u.mu.Unlock()
+				var raw []byte
+				if cb != nil {
+					raw = cb(req)
+				}
+				if raw == nil {
+					raw = []byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+				}
+				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				if _, err := conn.Write(raw); err != nil {
+					return
+				}
+			}
+		})
+	}
+}
+
+func (u *RecordingUpstream) Requests() []*Message {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	out := make([]*Message, len(u.reqs))
+	copy(out, u.reqs)
+	return out
+}
+
+func (u *RecordingUpstream) Connections() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.connCount
+}
+
+func (u *RecordingUpstream) Close() {
+	u.closeOnce.Do(func() {
+		close(u.closed)
+		_ = u.ln.Close()
+	})
+	done := make(chan struct{})
+	go func() { u.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+	}
+}
+
+// sendRawRequest dials proxyAddr, writes req, and reads one HTTP response.
+func sendRawRequest(proxyAddr, req string, connect bool) (*Message, error) {
+	conn, err := net.DialTimeout("tcp", proxyAddr, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.WriteString(conn, req); err != nil {
+		return nil, err
+	}
+	br := bufio.NewReader(conn)
+	m, err := ReadResponse(br, connect)
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// sendRawRequestRaw returns the raw bytes of one response until EOF, for
+// proxy error responses that close the connection.
+func sendRawRequestRaw(proxyAddr, req string, timeout time.Duration) ([]byte, error) {
+	conn, err := net.DialTimeout("tcp", proxyAddr, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	if _, err := io.WriteString(conn, req); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(conn)
+}
+
+func sendRequestAndRead(proxyAddr, req string) (*Message, error) {
+	return sendRawRequest(proxyAddr, req, strings.HasPrefix(req, "CONNECT "))
+}
+
+// runBinary runs the contestant binary with args and returns exit code,
+// stdout, stderr. It assumes the process exits on its own (CLI error cases).
+func runBinary(ctx context.Context, bin string, extraEnv map[string]string, args ...string) (int, string, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	envList := []string{}
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if _, override := extraEnv[name]; override {
+			continue
+		}
+		if name == "NO_PROXY" || name == "no_proxy" {
+			continue
+		}
+		envList = append(envList, kv)
+	}
+	for k, v := range extraEnv {
+		envList = append(envList, k+"="+v)
+	}
+	cmd.Env = envList
+	var out, errb bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+			err = nil
+		}
+	}
+	return code, out.String(), errb.String(), err
+}
+
+func headerValue(m *Message, name string) string {
+	return m.Joined(name)
+}
+
+func bodyString(m *Message) string { return string(m.Body) }
+
+// waitExit waits for a proxy process to exit with timeout and returns code.
+func waitExit(p *env.Proxy, timeout time.Duration) (int, error) {
+	code, err := p.Wait(timeout)
+	if err != nil {
+		return -1, err
+	}
+	return code, nil
+}
+
+// sendSignal sends sig to the proxy process.
+func sendSignal(p *env.Proxy, sig os.Signal) error {
+	return p.Signal(sig)
+}
+
+var sigTerm = syscall.SIGTERM

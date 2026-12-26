@@ -1,0 +1,83 @@
+# Lab: judges the Go, Rust and Blood versions of spnego-proxy
+
+Design and reasons: `docs/plans/port-comparison/lab-design.md`.
+
+```sh
+cd lab
+go run ./cmd/lab check    -c go            # the gate for every change: pinned toolchain, format, lint, tests
+go run ./cmd/lab conform  -c go            # contract check, exit 1 on a failed P0
+go run ./cmd/lab conform  -c rust -slice b # only the required rules due by build slice b
+go run ./cmd/lab native   -c go            # each language's own tests for rules not seen on the wire
+go run ./cmd/lab bench    -c go,rust,blood -scenarios S1,S1max,S2 -blocks 6
+go run ./cmd/lab build    -c go,rust,blood
+go run ./cmd/lab mutants                   # broken Go builds the contract must catch
+go run ./cmd/lab selftest [-quick]         # proves the measurements
+```
+
+Every command but `build` and `upstream` runs in a private network namespace, because this laptop's
+`127.0.0.1` crosses a Hyper-V adapter. Builds inside it cannot download anything: run
+`cargo fetch` or `blood pkg lock` first. `bench -rtt 500us` emulates a LAN inside the namespace. `LAB_NET=host` measures over the host's network instead,
+for comparison only. `LAB_NO_LOCK=1` lets conformance runs share the machine.
+
+`lab check -c go` wants the linter and the Go version that CI lints with, fetched once:
+
+```sh
+GOBIN=$HOME/.cache/spnego-lab/bin go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.9.0
+GOTOOLCHAIN=go1.26.0 go version
+```
+
+A contestant is one file, `contestants/<name>.json`. Every contestant accepts the flags of the
+Go binary. Contestants never import lab code, and the lab never imports theirs.
+
+## Package interfaces
+
+Standard library only, plus the C verifier built with gcc. Each package has one owner.
+
+```go
+// internal/env: KDC, processes, resource limits.
+type Contestant struct {
+	Name, Dir  string            // Dir is relative to the repository root
+	Build      map[string]string // "release", "dev": shell command run in Dir, $OUT is the binary
+	Env        map[string]string // added to the process environment
+	EditFile, EditFrom, EditTo string // the real one-line change for build timing
+	Check  []Step // named shell commands: format, lint, test
+	Native map[string]NativeCheck // catalogue id -> command, and the lines proving its tests ran
+}
+func LoadContestant(name string) (Contestant, error)
+func (c Contestant) BuildTo(ctx context.Context, profile, out string) error
+
+type KDC struct{ Dir, Realm, User, Password, PasswordFile, Krb5Conf, Keytab, SPN string }
+func StartKDC(ctx context.Context) (*KDC, error)
+func (k *KDC) ASReqs() (int, error)       // password exchanges seen so far, from the log
+func (k *KDC) TGSReqs() (int, error)
+func (k *KDC) SetPassword(p string) error // changes it in the KDC, not in PasswordFile
+func (k *KDC) Stop() error
+
+type Limits struct { CPUs string; MemoryMax string; TasksMax, Workers int } // CPUs "" = no pin
+type Proxy struct { Addr string; PID int /* plus unexported state */ }
+// StartProxy runs bin in its own cgroup scope on a free port with the login flags filled in,
+// NO_PROXY and no_proxy cleared, and waits until it accepts connections.
+func StartProxy(ctx context.Context, bin string, k *KDC, upstream string, l Limits, extra ...string) (*Proxy, error)
+func (p *Proxy) Stderr() []byte                  // everything logged so far
+func (p *Proxy) Usage() (Usage, error)           // whole process tree
+func (p *Proxy) Signal(os.Signal) error
+func (p *Proxy) Wait(time.Duration) (exitCode int, err error)
+func (p *Proxy) Stop() error                     // idempotent, kills the scope
+type Usage struct { CPU time.Duration; CgroupBytes, CgroupPeak, RSS, PSS int64; Threads, FDs int }
+
+func Lock() (unlock func(), err error)           // machine-wide flock, one lab run at a time
+func VerifyToken(k *KDC, b64 string) (principal string, err error) // MIT GSSAPI, not gokrb5
+
+// internal/upstream: the fake upstream proxy used under load.
+type Server struct{ Addr string /* plus unexported state */ }
+func Start(addr string) (*Server, error)         // also runnable as `lab upstream -addr`
+func (s *Server) Stats() Stats
+type Stats struct { Conns, Requests, Connects, BytesIn, BytesOut, DistinctTokens int64
+	Violations map[string]int64; TokenSample []string }
+// GET http://any/bytes/N?seed=S returns N bytes generated from S with their hash in
+// X-Body-SHA256. POST to /hash returns the hash of what arrived.
+// CONNECT echo:443, sink:443, source:443 select the tunnel behaviour.
+
+// internal/load: open-loop generator. internal/stats: block statistics.
+// internal/contract: catalogue and conformance cases. cmd/lab: the command line.
+```

@@ -1,0 +1,574 @@
+package load
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net"
+	"runtime"
+	"runtime/debug"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type s1Opts struct {
+	delay        time.Duration
+	busyDelay    bool
+	mode         string // "", status500, badhash, shortbody, reset, timeout
+	requireToken bool
+}
+
+type s1Server struct {
+	ln         net.Listener
+	opts       s1Opts
+	mu         sync.Mutex
+	tokens     map[string]bool
+	violations atomic.Int64
+	requests   atomic.Int64
+}
+
+func startS1Server(t *testing.T, opts s1Opts) *s1Server {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &s1Server{ln: ln, opts: opts, tokens: make(map[string]bool)}
+	go s.acceptLoop()
+	t.Cleanup(func() { _ = ln.Close() })
+	return s
+}
+
+func (s *s1Server) addr() string { return s.ln.Addr().String() }
+
+func (s *s1Server) tokenCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.tokens)
+}
+
+func (s *s1Server) acceptLoop() {
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+		go s.handle(conn)
+	}
+}
+
+func (s *s1Server) handle(conn net.Conn) {
+	defer conn.Close()
+	br := bufio.NewReaderSize(conn, 16*1024)
+	bw := bufio.NewWriterSize(conn, 16*1024)
+	tokenSeen := false
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return
+		}
+		auth := ""
+		for {
+			h, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if h == "\r\n" || h == "\n" {
+				break
+			}
+			lower := strings.ToLower(h)
+			if strings.HasPrefix(lower, "proxy-authorization:") {
+				if i := strings.IndexByte(h, ':'); i >= 0 {
+					auth = strings.TrimSpace(h[i+1:])
+				}
+			}
+		}
+		if s.opts.requireToken {
+			if !tokenSeen {
+				if auth == "" {
+					s.violations.Add(1)
+					_, _ = bw.WriteString("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+					_ = bw.Flush()
+					return
+				}
+				s.mu.Lock()
+				dup := s.tokens[auth]
+				if !dup {
+					s.tokens[auth] = true
+				}
+				s.mu.Unlock()
+				if dup {
+					s.violations.Add(1)
+					_, _ = bw.WriteString("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+					_ = bw.Flush()
+					return
+				}
+				tokenSeen = true
+			} else if auth != "" {
+				s.violations.Add(1)
+				_, _ = bw.WriteString("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+				_ = bw.Flush()
+				return
+			}
+		}
+		// Parse GET http://any/bytes/N?seed=S HTTP/1.1.
+		size := 1024
+		var seed uint64 = 1
+		if i := strings.Index(line, "/bytes/"); i >= 0 {
+			rest := line[i+len("/bytes/"):]
+			if q := strings.IndexByte(rest, '?'); q >= 0 {
+				size, _ = strconv.Atoi(rest[:q])
+				rest = rest[q+1:]
+			}
+			if sp := strings.IndexByte(rest, ' '); sp >= 0 {
+				rest = rest[:sp]
+			}
+			if strings.HasPrefix(rest, "seed=") {
+				seed, _ = strconv.ParseUint(rest[len("seed="):], 10, 64)
+			}
+		}
+		if size <= 0 {
+			size = 1
+		}
+		switch s.opts.mode {
+		case "reset":
+			return
+		case "timeout":
+			time.Sleep(300 * time.Millisecond)
+			return
+		}
+		if s.opts.delay > 0 {
+			if s.opts.busyDelay {
+				until := time.Now().Add(s.opts.delay)
+				for time.Now().Before(until) {
+				}
+			} else {
+				time.Sleep(s.opts.delay)
+			}
+		}
+		if s.opts.mode == "status500" {
+			_, _ = bw.WriteString("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+			if err := bw.Flush(); err != nil {
+				return
+			}
+			s.requests.Add(1)
+			continue
+		}
+		body := make([]byte, size)
+		fillBase(body, seed)
+		sum := sha256.Sum256(body)
+		hashHex := hex.EncodeToString(sum[:])
+		if s.opts.mode == "badhash" {
+			hashHex = strings.Repeat("0", 64)
+		}
+		writeLen := len(body)
+		if s.opts.mode == "shortbody" {
+			writeLen = len(body) / 2
+		}
+		fmt.Fprintf(bw, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nX-Body-SHA256: %s\r\n\r\n", size, hashHex)
+		_, _ = bw.Write(body[:writeLen])
+		if err := bw.Flush(); err != nil {
+			return
+		}
+		s.requests.Add(1)
+		if s.opts.mode == "shortbody" {
+			return
+		}
+	}
+}
+
+type echoOpts struct {
+	statusBad      bool
+	corrupt        bool
+	closeAfterOpen time.Duration
+}
+
+type echoServer struct {
+	ln   net.Listener
+	opts echoOpts
+}
+
+func startEchoServer(t *testing.T, opts echoOpts) *echoServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &echoServer{ln: ln, opts: opts}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go s.handle(conn)
+		}
+	}()
+	t.Cleanup(func() { _ = ln.Close() })
+	return s
+}
+
+func (s *echoServer) addr() string { return s.ln.Addr().String() }
+
+func (s *echoServer) handle(conn net.Conn) {
+	defer conn.Close()
+	br := bufio.NewReaderSize(conn, 64*1024)
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return
+	}
+	if !strings.HasPrefix(line, "CONNECT ") {
+		return
+	}
+	for {
+		h, err := br.ReadString('\n')
+		if err != nil {
+			return
+		}
+		if h == "\r\n" || h == "\n" {
+			break
+		}
+	}
+	if s.opts.statusBad {
+		_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+		return
+	}
+	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		return
+	}
+	if s.opts.closeAfterOpen > 0 {
+		time.AfterFunc(s.opts.closeAfterOpen, func() { _ = conn.Close() })
+	}
+	if s.opts.corrupt {
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := br.Read(buf)
+			if n > 0 {
+				buf[0] ^= 0xff
+				if werr := writeAll(conn, buf[:n]); werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+	_, _ = io.Copy(conn, br)
+}
+
+func baseConfig(mode Mode, target string) Config {
+	return Config{
+		Mode:      mode,
+		Target:    target,
+		Seed:      7,
+		Timeout:   2 * time.Second,
+		Drain:     500 * time.Millisecond,
+		Lead:      10 * time.Millisecond,
+		SetGC:     true,
+		GCPercent: -1,
+	}
+}
+
+func TestS1Success(t *testing.T) {
+	srv := startS1Server(t, s1Opts{})
+	cfg := baseConfig(ModeS1, srv.addr())
+	cfg.Rate = 2000
+	cfg.Duration = 300 * time.Millisecond
+	cfg.Conns = 16
+	cfg.BodySize = 1024
+	res, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Scheduled != 600 || res.Success != 600 || res.Errors.Total() != 0 || res.Missed != 0 || res.Unfinished != 0 {
+		t.Fatalf("S1 result: scheduled=%d started=%d success=%d errors=%+v missed=%d unfinished=%d latency=%+v",
+			res.Scheduled, res.Started, res.Success, res.Errors, res.Missed, res.Unfinished, res.Latency)
+	}
+	if res.Latency.Count != 600 || res.Latency.P50Ms <= 0 || res.Latency.P99Ms < res.Latency.P50Ms {
+		t.Errorf("latency summary = %+v", res.Latency)
+	}
+	if len(res.Workers) != 16 {
+		t.Fatalf("workers = %d, want 16", len(res.Workers))
+	}
+	var workerSuccess int64
+	for _, w := range res.Workers {
+		workerSuccess += w.Success
+	}
+	if workerSuccess != 600 {
+		t.Errorf("sum worker success = %d, want 600", workerSuccess)
+	}
+	threadCPU := 0.0
+	for _, th := range res.ThreadCPUs {
+		if th.ThreadID <= 0 || th.CPUSeconds <= 0 {
+			t.Errorf("bad thread CPU entry: %+v", th)
+		}
+		threadCPU += th.CPUSeconds
+	}
+	if len(res.ThreadCPUs) == 0 || threadCPU <= 0 || res.ProcessCPUSeconds <= 0 || res.SchedulerCPUSeconds <= 0 {
+		t.Errorf("CPU accounting missing: process=%g scheduler=%g threads=%+v", res.ProcessCPUSeconds, res.SchedulerCPUSeconds, res.ThreadCPUs)
+	}
+	if srv.requests.Load() != 600 {
+		t.Errorf("server saw %d requests, want 600", srv.requests.Load())
+	}
+}
+
+func TestS1DirectTokenOncePerSocket(t *testing.T) {
+	srv := startS1Server(t, s1Opts{requireToken: true})
+	cfg := baseConfig(ModeS1, srv.addr())
+	cfg.Rate = 1000
+	cfg.Duration = 200 * time.Millisecond
+	cfg.Conns = 8
+	cfg.DirectToken = true
+	res, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Success != 200 || res.Errors.Total() != 0 || srv.violations.Load() != 0 {
+		t.Fatalf("direct-token run: success=%d errors=%+v violations=%d", res.Success, res.Errors, srv.violations.Load())
+	}
+	if got := srv.tokenCount(); got != 8 {
+		t.Errorf("distinct tokens = %d, want one per persistent socket = 8", got)
+	}
+
+	// Without tokens the server rejects every request with status 500.
+	cfg.DirectToken = false
+	res, err = Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Success != 0 || res.Errors.Status != 200 || srv.violations.Load() == 0 {
+		t.Fatalf("missing-token run: success=%d errors=%+v violations=%d", res.Success, res.Errors, srv.violations.Load())
+	}
+}
+
+func TestErrorClasses(t *testing.T) {
+	// Closed listener gives connect errors.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	cases := []struct {
+		name     string
+		srvOpts  s1Opts
+		target   string
+		timeout  time.Duration
+		check    func(Errors) int64
+		rate     float64
+		duration time.Duration
+	}{
+		{"connect", s1Opts{}, closedAddr, 30 * time.Millisecond, func(e Errors) int64 { return e.Connect }, 20, 100 * time.Millisecond},
+		{"status", s1Opts{mode: "status500"}, "", 500 * time.Millisecond, func(e Errors) int64 { return e.Status }, 100, 100 * time.Millisecond},
+		{"reset", s1Opts{mode: "reset"}, "", 500 * time.Millisecond, func(e Errors) int64 { return e.Reset }, 100, 100 * time.Millisecond},
+		{"short_body", s1Opts{mode: "shortbody"}, "", 500 * time.Millisecond, func(e Errors) int64 { return e.ShortBody }, 100, 100 * time.Millisecond},
+		{"bad_hash", s1Opts{mode: "badhash"}, "", 500 * time.Millisecond, func(e Errors) int64 { return e.BadHash }, 100, 100 * time.Millisecond},
+		{"timeout", s1Opts{mode: "timeout"}, "", 60 * time.Millisecond, func(e Errors) int64 { return e.Timeout }, 20, 100 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			target := tc.target
+			if target == "" {
+				srv := startS1Server(t, tc.srvOpts)
+				target = srv.addr()
+			}
+			cfg := baseConfig(ModeS1, target)
+			cfg.Rate = tc.rate
+			cfg.Duration = tc.duration
+			cfg.Conns = 4
+			cfg.Timeout = tc.timeout
+			cfg.Drain = 400 * time.Millisecond
+			res, err := Run(context.Background(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Success != 0 {
+				t.Errorf("success = %d, want 0", res.Success)
+			}
+			want := res.Scheduled
+			if got := tc.check(res.Errors); got != want && tc.name != "timeout" {
+				t.Errorf("%s errors = %d (%+v), want %d", tc.name, got, res.Errors, want)
+			}
+			if tc.name == "timeout" && res.Errors.Timeout == 0 {
+				t.Errorf("timeout errors = 0 (%+v)", res.Errors)
+			}
+		})
+	}
+}
+
+func TestS2ConnectEcho(t *testing.T) {
+	srv := startEchoServer(t, echoOpts{})
+	cfg := baseConfig(ModeS2, srv.addr())
+	cfg.Rate = 500
+	cfg.Duration = 200 * time.Millisecond
+	cfg.Workers = 16
+	cfg.BodySize = 64
+	res, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Scheduled != 100 || res.Success != 100 || res.Errors.Total() != 0 || res.Missed != 0 || res.Unfinished != 0 {
+		t.Fatalf("S2: scheduled=%d success=%d errors=%+v missed=%d unfinished=%d", res.Scheduled, res.Success, res.Errors, res.Missed, res.Unfinished)
+	}
+	if res.Latency.Count != 100 || res.Latency.P50Ms <= 0 {
+		t.Errorf("S2 latency = %+v", res.Latency)
+	}
+
+	badStatus := startEchoServer(t, echoOpts{statusBad: true})
+	cfg = baseConfig(ModeS2, badStatus.addr())
+	cfg.Rate, cfg.Duration, cfg.Workers = 100, 100*time.Millisecond, 4
+	res, err = Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Success != 0 || res.Errors.Status != res.Scheduled {
+		t.Errorf("S2 bad CONNECT status: success=%d errors=%+v scheduled=%d", res.Success, res.Errors, res.Scheduled)
+	}
+
+	corrupt := startEchoServer(t, echoOpts{corrupt: true})
+	cfg = baseConfig(ModeS2, corrupt.addr())
+	cfg.Rate, cfg.Duration, cfg.Workers = 100, 100*time.Millisecond, 4
+	res, err = Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Success != 0 || res.Errors.BadHash != res.Scheduled {
+		t.Errorf("S2 corrupt echo: success=%d errors=%+v scheduled=%d", res.Success, res.Errors, res.Scheduled)
+	}
+}
+
+func TestS4BulkTunnels(t *testing.T) {
+	srv := startEchoServer(t, echoOpts{})
+	cfg := baseConfig(ModeS4, srv.addr())
+	cfg.Tunnels = 4
+	cfg.Bytes = 256 << 10
+	cfg.Chunk = 4096
+	res, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.TunnelsOpened != 4 || res.Success != 4 || res.Errors.Total() != 0 || res.Unfinished != 0 {
+		t.Fatalf("S4: opened=%d success=%d unfinished=%d errors=%+v", res.TunnelsOpened, res.Success, res.Unfinished, res.Errors)
+	}
+	if res.BytesSent != cfg.Bytes || res.BytesReceived != cfg.Bytes {
+		t.Errorf("bytes sent=%d recv=%d, want %d each", res.BytesSent, res.BytesReceived, cfg.Bytes)
+	}
+	if res.BytesPerSecond <= 0 || len(res.Workers) != 8 {
+		t.Errorf("S4 throughput=%g workers=%d", res.BytesPerSecond, len(res.Workers))
+	}
+
+	corrupt := startEchoServer(t, echoOpts{corrupt: true})
+	cfg = baseConfig(ModeS4, corrupt.addr())
+	cfg.Tunnels = 2
+	cfg.Bytes = 64 << 10
+	cfg.Chunk = 4096
+	cfg.Timeout = 300 * time.Millisecond
+	cfg.Drain = 500 * time.Millisecond
+	res, err = Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Success != 0 || res.Errors.Total() == 0 {
+		t.Errorf("S4 corrupt: success=%d errors=%+v", res.Success, res.Errors)
+	}
+}
+
+func TestS5IdleTunnelsProbed(t *testing.T) {
+	srv := startEchoServer(t, echoOpts{})
+	var phases []string
+	cfg := baseConfig(ModeS5, srv.addr())
+	cfg.IdleTunnels = 8
+	cfg.Hold = 60 * time.Millisecond
+	cfg.ProbeSize = 64
+	cfg.Progress = func(ev Event) { phases = append(phases, ev.Phase) }
+	res, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.TunnelsOpened != 8 || res.TunnelsProbed != 8 || res.TunnelsProbeFailed != 0 || res.Errors.Total() != 0 || res.Unfinished != 0 {
+		t.Fatalf("S5: opened=%d probed=%d failed=%d unfinished=%d errors=%+v", res.TunnelsOpened, res.TunnelsProbed, res.TunnelsProbeFailed, res.Unfinished, res.Errors)
+	}
+	if len(phases) < 4 || phases[0] != "opened" || phases[1] != "holding" || phases[len(phases)-1] != "probed" {
+		t.Errorf("phases = %v", phases)
+	}
+	if res.Latency.Count != 8 {
+		t.Errorf("probe latency count = %d, want 8", res.Latency.Count)
+	}
+
+	dropped := startEchoServer(t, echoOpts{closeAfterOpen: 20 * time.Millisecond})
+	cfg = baseConfig(ModeS5, dropped.addr())
+	cfg.IdleTunnels = 4
+	cfg.Hold = 100 * time.Millisecond
+	cfg.ProbeSize = 64
+	res, err = Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.TunnelsOpened != 4 || res.TunnelsProbed != 0 || res.TunnelsProbeFailed != 4 || res.Errors.Total() != 4 {
+		t.Errorf("S5 dropped: opened=%d probed=%d failed=%d errors=%+v", res.TunnelsOpened, res.TunnelsProbed, res.TunnelsProbeFailed, res.Errors)
+	}
+}
+
+func TestConstantDelayP99(t *testing.T) {
+	// A busy-wait constant delay avoids the WSL guest's sleepy-timer jitter
+	// (time.Sleep(10ms) wakes about 1 ms late and can spike much higher). At
+	// 100 req/s * 5 ms the server busy-wait costs 0.5 core, and the scheduler
+	// spins for 2 ms of each 10 ms slot (0.2 core), leaving the host room to
+	// run other agents without deciding the test. Other agents share this
+	// host, so a single run's p99 can contain an unrelated host stall; the
+	// proof takes the median p99 of three runs and separately confirms the
+	// generator collected no GC cycles.
+	const delay = 5 * time.Millisecond
+	srv := startS1Server(t, s1Opts{delay: delay, busyDelay: true})
+	oldGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(oldGC)
+	var p50s, p99s []float64
+	var gcDelta uint32
+	for trial := 0; trial < 3; trial++ {
+		cfg := baseConfig(ModeS1, srv.addr())
+		cfg.Rate = 100
+		cfg.Duration = 2 * time.Second
+		cfg.Conns = 16
+		cfg.BodySize = 1024
+		cfg.SetGC = true
+		cfg.GCPercent = -1
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		res, err := Run(context.Background(), cfg)
+		runtime.ReadMemStats(&after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Success != 200 || res.Errors.Total() != 0 || res.Missed != 0 || res.Unfinished != 0 {
+			t.Fatalf("constant-delay run: success=%d/%d errors=%+v missed=%d unfinished=%d", res.Success, res.Scheduled, res.Errors, res.Missed, res.Unfinished)
+		}
+		p50s = append(p50s, res.Latency.P50Ms)
+		p99s = append(p99s, res.Latency.P99Ms)
+		if after.NumGC > before.NumGC {
+			gcDelta += after.NumGC - before.NumGC
+		}
+		t.Logf("trial %d: p50=%.3f ms p99=%.3f ms max=%.3f ms gc=%d", trial, res.Latency.P50Ms, res.Latency.P99Ms, res.Latency.MaxMs, res.GCPercent)
+	}
+	sort.Float64s(p50s)
+	sort.Float64s(p99s)
+	medP50, medP99 := p50s[1], p99s[1]
+	if gcDelta != 0 {
+		t.Errorf("generator collected %d GC cycles with GC disabled", gcDelta)
+	}
+	if medP50 < 5.0 || medP50 > 8.0 {
+		t.Errorf("median p50 %.3f ms not within 3 ms of 5 ms constant delay", medP50)
+	}
+	if medP99 > 10.0 {
+		t.Errorf("median p99 %.3f ms > 10 ms (5 ms delay + 5 ms): generator scheduling or GC pauses leaked into the tail", medP99)
+	}
+}

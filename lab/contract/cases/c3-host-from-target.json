@@ -1,0 +1,41 @@
+{
+  "id": "c3-host-from-target",
+  "catalogue": "STD-C3",
+  "catches": "forwards client Host header instead of regenerating from absolute URI",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/c3",
+            "headers": [
+              {
+                "name": "Host",
+                "value": "example.com"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/c3 HTTP/1.1\r\nHost: other.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}

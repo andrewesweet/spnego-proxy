@@ -1,0 +1,423 @@
+package bench
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
+	"github.com/andrewesweet/spnego-proxy/lab/internal/stats"
+)
+
+// scenarioMetrics are the metrics a contestant can win. Rows carry more, such
+// as memory per tunnel (preallocation hides it), CPU for the whole guest, and
+// probe latency and shutdown time, which have too few samples for a claim; throughput at a fixed rate is a tie by construction.
+var scenarioMetrics = map[string][]string{
+	"S1":    {"cpu_per_1k", "p50_ms", "p99_ms"},
+	"S1max": {"throughput_rps"},
+	"S1wrk": {"throughput_rps"},
+	"S2":    {"cpu_ms_per_tunnel", "p50_ms", "p99_ms"},
+	"S4":    {"cpu_sec_per_gib", "gib_per_s"},
+	"S5":    {"idle_pss_mib", "loaded_pss_mib", "loaded_cgroup_mib"},
+	"S8":    {"startup_ms"},
+}
+
+// diagnosticMetrics are shown beside scenarioMetrics and never win.
+var diagnosticMetrics = map[string][]string{
+	"S1": {"lab_cpu_per_1k"},
+	"S2": {"lab_cpu_ms_per_tunnel"},
+	"S4": {"lab_cpu_sec_per_gib"},
+	"S5": {"after_pss_mib", "pss_bytes_per_tunnel", "cgroup_bytes_per_tunnel", "threads", "probe_p50_ms", "probe_p99_ms"},
+	"S8": {"shutdown_idle_ms", "shutdown_loaded_ms"},
+}
+
+// ClaimCount is how many metrics the scenarios can win between them.
+func ClaimCount(scenarios ...string) int {
+	n := 0
+	for _, sc := range scenarios {
+		n += len(scenarioMetrics[sc])
+	}
+	return n
+}
+
+func reportMetrics(scenario string) []string {
+	return slices.Concat(scenarioMetrics[scenario], diagnosticMetrics[scenario])
+}
+
+func higherBetterMetric(metric string) bool {
+	switch metric {
+	case "throughput_rps", "gib_per_s":
+		return true
+	default:
+		return false
+	}
+}
+
+func metricMargin(metric string) float64 {
+	if strings.Contains(metric, "p99") {
+		return 0.25
+	}
+	return 0.10
+}
+
+func permutations(names []string) [][]string {
+	var out [][]string
+	var rec func(cur, rest []string)
+	rec = func(cur, rest []string) {
+		if len(rest) == 0 {
+			cp := append([]string(nil), cur...)
+			out = append(out, cp)
+			return
+		}
+		for i := range rest {
+			nextRest := append(append([]string(nil), rest[:i]...), rest[i+1:]...)
+			rec(append(cur, rest[i]), nextRest)
+		}
+	}
+	rec(nil, append([]string(nil), names...))
+	if len(out) == 0 {
+		out = [][]string{{}}
+	}
+	return out
+}
+
+func writeJSONLine(f *os.File, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	_, err = f.Write(b)
+	return err
+}
+
+// Run executes the benchmark and writes rows.jsonl, capacity.jsonl and
+// report.md in Options.WorkDir. Callers hold env.Lock for the whole run.
+func Run(ctx context.Context, opts Options) (*Summary, error) {
+	opts.defaults()
+	if len(opts.Contestants) == 0 {
+		return nil, fmt.Errorf("bench: no contestants")
+	}
+	seenNames := map[string]bool{}
+	for _, c := range opts.Contestants {
+		if c.Name == "" || c.Bin == "" {
+			return nil, fmt.Errorf("bench: contestant missing name or binary")
+		}
+		if seenNames[c.Name] {
+			return nil, fmt.Errorf("bench: duplicate contestant %q", c.Name)
+		}
+		seenNames[c.Name] = true
+	}
+	root := opts.Root
+	if root == "" {
+		var err error
+		root, err = findRoot()
+		if err != nil {
+			return nil, err
+		}
+	}
+	cleanupBins := false
+	binDir := ""
+	if opts.LoadgenBin == "" || opts.UpstreamdBin == "" {
+		var err error
+		binDir, err = os.MkdirTemp("", "opencode-lab-bin-")
+		if err != nil {
+			return nil, err
+		}
+		cleanupBins = true
+		lg, ud, err := BuildHelpers(ctx, root, binDir)
+		if err != nil {
+			_ = os.RemoveAll(binDir)
+			return nil, err
+		}
+		if opts.LoadgenBin == "" {
+			opts.LoadgenBin = lg
+		}
+		if opts.UpstreamdBin == "" {
+			opts.UpstreamdBin = ud
+		}
+	}
+	if cleanupBins {
+		defer os.RemoveAll(binDir)
+	}
+	if opts.WorkDir == "" {
+		base := filepath.Join(root, "lab", "results")
+		stamp := time.Now().UTC().Format("20060102-150405")
+		dir := filepath.Join(base, stamp)
+		for i := 2; ; i++ {
+			if _, err := os.Stat(dir); os.IsNotExist(err) {
+				break
+			}
+			dir = filepath.Join(base, fmt.Sprintf("%s-%d", stamp, i))
+		}
+		opts.WorkDir = dir
+	}
+	if err := os.MkdirAll(opts.WorkDir, 0o755); err != nil {
+		return nil, err
+	}
+	rowsPath := filepath.Join(opts.WorkDir, "rows.jsonl")
+	capPath := filepath.Join(opts.WorkDir, "capacity.jsonl")
+	reportPath := filepath.Join(opts.WorkDir, "report.md")
+	rowsFile, err := os.Create(rowsPath)
+	if err != nil {
+		return nil, err
+	}
+	defer rowsFile.Close()
+	capFile, err := os.Create(capPath)
+	if err != nil {
+		return nil, err
+	}
+	defer capFile.Close()
+
+	wrkFile := filepath.Join(opts.WorkDir, "wrk.lua")
+	if err := os.WriteFile(wrkFile, []byte(wrkScript), 0o644); err != nil {
+		return nil, err
+	}
+
+	revision, versions := collectVersions(ctx, root)
+	r := &runner{
+		root:         root,
+		revision:     revision,
+		versions:     versions,
+		opts:         opts,
+		loadgenBin:   opts.LoadgenBin,
+		upstreamdBin: opts.UpstreamdBin,
+		wrkScript:    wrkFile,
+	}
+	up, err := startUpstreamd(ctx, opts.UpstreamdBin)
+	if err != nil {
+		return nil, err
+	}
+	r.up = up
+	defer func() { _ = up.stop() }()
+	kdc, err := env.StartKDC(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r.kdc = kdc
+	defer func() { _ = kdc.Stop() }()
+
+	rates := map[string]float64{}
+	capacities := map[string]map[string]float64{}
+	var allTrials []CapacityTrial
+	for _, sc := range opts.Scenarios {
+		if sc != "S1" && sc != "S2" {
+			continue
+		}
+		if opts.FixedRates != nil && opts.FixedRates[sc] > 0 {
+			rates[sc] = opts.FixedRates[sc]
+			continue
+		}
+		if opts.SkipCapacity {
+			return nil, fmt.Errorf("bench: %s needs a fixed rate or capacity search", sc)
+		}
+		caps := map[string]float64{}
+		slowest := math.Inf(1)
+		for _, c := range opts.Contestants {
+			rate, trials, err := r.findCapacity(ctx, sc, c, opts.Budget)
+			for _, tr := range trials {
+				_ = writeJSONLine(capFile, tr)
+				allTrials = append(allTrials, tr)
+			}
+			if err != nil {
+				return nil, err
+			}
+			caps[c.Name] = rate
+			if rate < slowest {
+				slowest = rate
+			}
+		}
+		capacities[sc] = caps
+		rates[sc] = 0.5 * slowest
+		r.progressf("fixed %s rate %.0f req/s (slowest capacity %.0f)", sc, rates[sc], slowest)
+	}
+
+	byName := map[string]Contestant{}
+	names := make([]string, 0, len(opts.Contestants))
+	for _, c := range opts.Contestants {
+		byName[c.Name] = c
+		names = append(names, c.Name)
+	}
+	orders := permutations(names)
+	var allRows []Row
+	invalid := 0
+	for si, sc := range opts.Scenarios {
+		for block := 0; block < opts.Blocks; block++ {
+			order := orders[(block+si)%len(orders)]
+			mask := "A"
+			if block%2 == 1 {
+				mask = "B"
+			}
+			for attempt := 0; ; attempt++ {
+				rows := make([]Row, 0, len(order))
+				disturbed := 0.0
+				for pos, name := range order {
+					row := r.runScenario(ctx, sc, byName[name], opts, mask, rates[sc], block, pos)
+					row.Attempt = attempt
+					disturbed = max(disturbed, row.OtherCPUCores)
+					rows = append(rows, row)
+				}
+				// Rerun the whole block, in its order, so that every pair is
+				// taken under the same conditions.
+				rerun := disturbed > maxOtherCores
+				for _, row := range rows {
+					row.Discarded = rerun
+					status := "valid"
+					if !row.Valid {
+						status = "INVALID: " + row.InvalidReason
+						if !rerun {
+							invalid++
+						}
+					}
+					if rerun {
+						status += fmt.Sprintf(" DISCARD block, other_cpu=%.2f", disturbed)
+					}
+					allRows = append(allRows, row)
+					if err := writeJSONLine(rowsFile, row); err != nil {
+						return nil, err
+					}
+					r.progressf("%s block=%d %s %s %s", sc, block, row.Contestant, status, rowSummary(row))
+				}
+				if !rerun || attempt == maxBlockReruns {
+					break
+				}
+			}
+		}
+	}
+	_ = rowsFile.Sync()
+	_ = capFile.Sync()
+
+	comparison := compareRows(allRows, opts, names)
+	md := renderReport(opts, root, revision, versions, rates, capacities, allTrials, allRows, comparison)
+	if err := os.WriteFile(reportPath, []byte(md), 0o644); err != nil {
+		return nil, err
+	}
+	return &Summary{
+		Dir:        opts.WorkDir,
+		Rows:       allRows,
+		Trials:     allTrials,
+		Comparison: comparison,
+		Report:     reportPath,
+		RowsPath:   rowsPath,
+		Invalid:    invalid,
+	}, nil
+}
+
+const (
+	maxOtherCores  = 1.0 // more than this from outside processes disturbs a run
+	maxBlockReruns = 5
+)
+
+func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts Options, mask string, rate float64, block, pos int) Row {
+	var row Row
+	before := sampleOtherCPU()
+	switch sc {
+	case "S1":
+		row = r.runS1(ctx, c, opts.Budget, mask, rate, opts.FixedRunDuration, block, pos)
+		row.Rate = rate
+	case "S1max":
+		row = r.runS1(ctx, c, opts.Budget, mask, 0, opts.FixedRunDuration, block, pos)
+	case "S1wrk":
+		row = r.runS1wrk(ctx, c, opts.Budget, mask, opts.FixedRunDuration, block, pos)
+	case "S2":
+		row = r.runS2(ctx, c, opts.Budget, mask, rate, opts.FixedRunDuration, block, pos)
+		row.Rate = rate
+	case "S4":
+		row = r.runS4(ctx, c, opts.Budget, mask, block, pos)
+	case "S5":
+		row = r.runS5(ctx, c, opts.Budget, mask, block, pos)
+	case "S8":
+		row = r.runS8(ctx, c, opts.Budget, mask, block, pos)
+	default:
+		row = r.initRow(sc, block, pos, c, opts.Budget, mask)
+		invalidate(&row, "unknown scenario")
+	}
+	row.OtherCPUCores = otherCores(before, sampleOtherCPU())
+	return row
+}
+
+func rowSummary(row Row) string {
+	parts := []string{}
+	for _, m := range scenarioMetrics[row.Scenario] {
+		if v, ok := row.Metrics[m]; ok {
+			parts = append(parts, fmt.Sprintf("%s=%.3g", m, v))
+		}
+	}
+	parts = append(parts, fmt.Sprintf("up=%d/gen=%d", row.UpstreamCount, row.GeneratorCount))
+	return strings.Join(parts, " ")
+}
+
+func compareRows(rows []Row, opts Options, names []string) *stats.Comparison {
+	var samples []stats.Sample
+	for _, row := range rows {
+		if !row.Valid || row.Discarded {
+			continue
+		}
+		metrics := map[string]float64{}
+		for _, metric := range scenarioMetrics[row.Scenario] {
+			v, ok := row.Metrics[metric]
+			if !ok || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+				continue
+			}
+			metrics[row.Scenario+"/"+metric] = v
+		}
+		if len(metrics) == 0 {
+			continue
+		}
+		samples = append(samples, stats.Sample{
+			Block:      strconv.Itoa(row.Block),
+			Contestant: row.Contestant,
+			Metrics:    metrics,
+		})
+	}
+	margins := map[string]float64{}
+	higher := map[string]bool{}
+	for sc, ms := range scenarioMetrics {
+		for _, m := range ms {
+			key := sc + "/" + m
+			margins[key] = metricMargin(m)
+			higher[key] = higherBetterMetric(m)
+		}
+	}
+	cmp, err := stats.Compare(samples, stats.Options{
+		Alpha:        0.05,
+		Resamples:    3000,
+		Seed:         1,
+		Margin:       0.10,
+		Margins:      margins,
+		HigherBetter: higher,
+		MinBlocks:    max(2, opts.Blocks), // a lost pair is never quietly dropped
+	})
+	if err != nil {
+		return &stats.Comparison{Options: stats.Options{Margin: 0.10}}
+	}
+	return cmp
+}
+
+// ScenarioDefaults returns the headline metric names for a scenario.
+func ScenarioDefaults(scenario string) []string {
+	return append([]string(nil), scenarioMetrics[scenario]...)
+}
+
+// SortRows returns a copy sorted by scenario, block and order.
+func SortRows(rows []Row) []Row {
+	out := append([]Row(nil), rows...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Scenario != out[j].Scenario {
+			return out[i].Scenario < out[j].Scenario
+		}
+		if out[i].Block != out[j].Block {
+			return out[i].Block < out[j].Block
+		}
+		return out[i].Order < out[j].Order
+	})
+	return out
+}

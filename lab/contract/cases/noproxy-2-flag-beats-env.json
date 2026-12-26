@@ -1,0 +1,42 @@
+{
+  "id": "noproxy-2-flag-beats-env",
+  "catalogue": "FEAT-NOPROXY-2",
+  "catches": "env NO_PROXY overrides explicit -noproxy flag",
+  "flags": [
+    "-noproxy",
+    "127.0.0.1"
+  ],
+  "env": {
+    "NO_PROXY": "example.com"
+  },
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/x"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nU"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "U"
+      }
+    }
+  ]
+}

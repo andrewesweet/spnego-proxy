@@ -1,0 +1,52 @@
+{
+  "id": "allowlist-2-denied",
+  "catalogue": "FEAT-ALLOWLIST-2",
+  "catches": "serves or forwards request from disallowed client, or wrong denial body/close",
+  "flags": [
+    "-allowed-ips",
+    "10.0.0.0/8"
+  ],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 403,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_request_denied"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=utf-8"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          },
+          {
+            "name": "Content-Length",
+            "value": "168"
+          },
+          {
+            "name": "Via",
+            "absent": true
+          },
+          {
+            "name": "Date",
+            "absent": true
+          }
+        ],
+        "body": "spnego-proxy error: http_request_denied\n\nClient IP is not in the allowlist.\n\nSuggested action: Contact the proxy administrator to add your IP to the -allowed-ips list.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

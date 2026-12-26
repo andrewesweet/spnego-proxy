@@ -1,0 +1,41 @@
+{
+  "id": "b3-proxy-authenticate-not-forwarded",
+  "catalogue": "STD-B3.wire",
+  "catches": "forwards upstream Proxy-Authenticate header to client",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nProxy-Authenticate: Negotiate\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "Proxy-Authenticate",
+            "absent": true
+          }
+        ]
+      }
+    }
+  ]
+}

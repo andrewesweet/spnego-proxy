@@ -1,0 +1,31 @@
+{
+  "id": "allowlist-2-denied-before-reading",
+  "catalogue": "FEAT-ALLOWLIST-2",
+  "catches": "reads or parses the request of a disallowed client before checking the allowlist",
+  "flags": [
+    "-allowed-ips",
+    "10.0.0.0/8"
+  ],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "BOGUS\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 403,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_request_denied"
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}
