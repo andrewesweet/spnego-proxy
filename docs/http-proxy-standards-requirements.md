@@ -489,6 +489,20 @@ Defined error types relevant to spnego-proxy:
 - **White-box integration test** (`TestE7_RFC9112_ChunkedResponseWithTrailerConsistent`): upstream emits a chunked response declaring `Trailer: X-Checksum` and supplies the trailer. Assert that whenever `Trailer` survives in the response headers, the corresponding trailer value is present in `resp.Trailer`.
 - **Traceability**: RFC 9112 §7.1.2.
 
+#### E10. Empty Line Before a Request
+
+> "In the interest of robustness, a server that is expecting to receive and parse a request-line SHOULD ignore at least one empty line (CRLF) received prior to the request-line."
+>
+> — RFC 9112, §2.2
+
+**Level**: SHOULD
+**Details**: The proxy ignores one empty line before a request, on a new connection and between two requests. A second one is a malformed request.
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestEmptyLineBeforeRequest` covers both routes; `TestEmptyLineOnlyConnection` covers a connection that sends nothing else.
+- **Traceability**: RFC 9112 §2.2.
+
 ---
 
 ### Group F: Expect / 100-Continue Handling
@@ -845,6 +859,7 @@ Per RFC 9113, §8.2.2: "intermediaries SHOULD also remove other connection-speci
 | E6 | Control octets in upstream response headers → 502 | MUST |
 | E7 | Chunk-extensions forwarded without misframing | MUST |
 | E8 | Chunked trailer consistency | MUST |
+| E10 | Ignore one empty line before a request | SHOULD |
 | F1 | Forward Expect: 100-continue | MUST |
 | F2 | [Interim responses](#f2-interim-responses) | MUST / MUST NOT |
 | G1 | Max-Forwards for TRACE/OPTIONS | MUST |
