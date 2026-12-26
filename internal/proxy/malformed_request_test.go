@@ -45,8 +45,7 @@ func TestMalformedLaterRequest(t *testing.T) {
 					addr, _, _ := startServeForTest(t, cfg, time.Second)
 					client := dialRawClient(t, addr)
 					writeProxyGet(t, client, server, "/second")
-					reader := bufio.NewReader(client)
-					resp, err := http.ReadResponse(reader, nil)
+					resp, err := http.ReadResponse(bufio.NewReader(client), nil)
 					if err != nil {
 						t.Fatalf("read first response: %v", err)
 					}
@@ -63,10 +62,7 @@ func TestMalformedLaterRequest(t *testing.T) {
 							t.Fatalf("half-close: %v", err)
 						}
 					}
-					raw, err := io.ReadAll(reader)
-					if err != nil {
-						t.Fatalf("read until close: %v", err)
-					}
+					raw := readAllUntilClose(t, client)
 					if tt.answered {
 						assertExactProxyError(t, raw, http.StatusBadRequest, "spnego-proxy; error=http_request_error", fmt.Sprint(len(errHTTPRequestError.body())), errHTTPRequestError.body())
 					} else if len(raw) != 0 {
