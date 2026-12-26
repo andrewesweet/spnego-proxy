@@ -227,6 +227,8 @@ func classifyResponseError(err error) (pe *proxyError, message string, level slo
 		return errUpstreamAuthRejected, "upstream proxy rejected authentication", slog.LevelError
 	case errors.Is(err, errResponseTimeout):
 		return errResponseWaitExpired, "timed out waiting for the upstream response", slog.LevelError
+	case isExpectedCloseError(err):
+		return errConnectionTerminated, "upstream connection lost before a response", slog.LevelWarn
 	default:
 		return errUnparseableResponse, "unparseable upstream response", slog.LevelWarn
 	}
