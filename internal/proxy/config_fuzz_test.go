@@ -10,8 +10,8 @@ import (
 
 // FuzzConnectPortChain mirrors the production CONNECT port-gate chain
 // (prepareForwardRequest): the client-controlled authority is split by
-// net.SplitHostPort, defaulting to "443" on error, and the port is checked
-// against the configured allow set.
+// connectTargetPort, which rejects a target without a valid port, and the port
+// is checked against the configured allow set.
 //
 // The oracle is the security-direction implication only — connectPortAllowed
 // does a pure byte-wise string compare, so a numeric/uint16
@@ -40,6 +40,18 @@ func FuzzConnectPortChain(f *testing.F) {
 		port, ok := connectTargetPort(authority)
 		if ok && !strings.HasSuffix(authority, ":"+port) {
 			t.Fatalf("target %q accepted with port %q, which it does not end in", authority, port)
+		}
+		if ok {
+			n := 0
+			for _, c := range []byte(port) {
+				if c < '0' || c > '9' || n > 65535 {
+					t.Fatalf("target %q accepted with port %q, which is not a port number", authority, port)
+				}
+				n = 10*n + int(c-'0')
+			}
+			if n < 1 || n > 65535 {
+				t.Fatalf("target %q accepted with port %d, out of range", authority, n)
+			}
 		}
 
 		accepted := ok && connectPortAllowed(port, allowed)

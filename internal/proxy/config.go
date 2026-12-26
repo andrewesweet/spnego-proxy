@@ -147,7 +147,7 @@ func connectPortAllowed(port string, allowedPorts []string) bool {
 // be rejected.
 func connectTargetPort(target string) (port string, ok bool) {
 	host, port, err := net.SplitHostPort(target)
-	if err != nil || host == "" || strings.ContainsAny(host, "@/") {
+	if err != nil || host == "" || strings.ContainsAny(host, "@/?#") {
 		return "", false
 	}
 	n, err := strconv.ParseUint(port, 10, 16)

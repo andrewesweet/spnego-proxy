@@ -147,8 +147,9 @@ func TestD4_ConnectPortRestriction(t *testing.T) {
 // both routes and whatever the port list says.
 func TestD1_ConnectTargetWithoutValidPortRejected(t *testing.T) {
 	for _, target := range []string{
-		"example.com", "example.com:", "example.com:0", "example.com:65536",
+		"example.com", "example.com:", "example.com:0", "example.com:65536", "example.com:https",
 		"[::1]", ":443", "user@example.com:443", "/path",
+		"example.com?q:443", "example.com#f:443",
 	} {
 		for _, path := range interimPaths {
 			t.Run(path.name+" "+target, func(t *testing.T) {
