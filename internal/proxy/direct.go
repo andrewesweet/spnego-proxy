@@ -115,7 +115,7 @@ func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
 	for iter := 0; ; iter++ {
 		if iter > 0 {
 			var reroute bool
-			req, reroute = s.nextDirectRequest(boundHost, target, iter)
+			req, reroute = s.nextDirectRequest(targetConn, upstreamReader, boundHost, target, iter)
 			if req == nil {
 				return nil, false
 			}
@@ -137,8 +137,9 @@ func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
 //
 // A request for a host other than the one this connection is bound to is
 // returned with reroute set: the caller closes this connection and routes the
-// request again, so the binding is never widened.
-func (s *ClientSession) nextDirectRequest(boundHost, target string, iter int) (req *http.Request, reroute bool) {
+// request again, so the binding is never widened. The same happens when the
+// connection is closed or not silent (checkReusable).
+func (s *ClientSession) nextDirectRequest(conn net.Conn, upstreamReader *bufio.Reader, boundHost, target string, iter int) (req *http.Request, reroute bool) {
 	req, rerr := s.readRequest()
 	if rerr != nil {
 		if errors.Is(rerr, errSessionShutdown) {
@@ -153,6 +154,10 @@ func (s *ClientSession) nextDirectRequest(boundHost, target string, iter int) (r
 	// dialled on, either a new direct one or the upstream proxy.
 	if !sameHost(req.Host, boundHost, "80") {
 		slog.Debug("noproxy direct connection is bound to another host, rerouting", "bound_host", boundHost, "request_host", req.Host, "client_addr", s.clientAddr)
+		return req, true
+	}
+	if err := checkReusable(conn, upstreamReader); err != nil {
+		logNotReusable(err, s.clientAddr, target)
 		return req, true
 	}
 	proceed, pe := s.validateRequest(req)
