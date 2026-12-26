@@ -100,7 +100,7 @@ written contract, never Go's behaviour. Rulings on the places where Go deviates:
   idle timeout, max-conns, keep-alive rebinding, TLS.
 - Imported vectors: aws/http-desync-guardian, httpwg/structured-field-tests.
 - Output per id: PASS, FAIL, NOT-COVERED. `lab conform` prints coverage against the catalogue.
-- Required to compete: priority P0, 92 `wire` and 8 `native` rules. It holds every MUST that applies to
+- Required to compete: priority P0, 96 `wire` and 8 `native` rules. It holds every MUST that applies to
   an HTTP/1.1 proxy, and the parts of our own specification that clients rely on.
 - Native rules state behaviour, not Go's way of getting it. `contestants/<name>.json` names a command
   for each and the lines that prove its tests ran; `lab native` runs them.
