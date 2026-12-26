@@ -65,6 +65,12 @@ func (c *responseConn) Read(b []byte) (int, error) {
 	}
 }
 
+// ReadFrom lets a request body reach the server as it arrives. net/http holds
+// it back in a 4 KB buffer when the connection has no ReadFrom.
+func (c *responseConn) ReadFrom(r io.Reader) (int64, error) {
+	return io.Copy(c.Conn, r)
+}
+
 // waitingSince returns when the wait for the server started, for a read that
 // began at start.
 func (c *responseConn) waitingSince(start time.Time) time.Time {
