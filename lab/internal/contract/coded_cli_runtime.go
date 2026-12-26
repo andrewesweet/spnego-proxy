@@ -110,7 +110,7 @@ func (b *lockedBuffer) String() string {
 }
 
 func startProxyDirect(ctx context.Context, cc *CaseContext, k *env.KDC, upstream string, envExtra map[string]string, flags ...string) (string, *lockedBuffer, func(), error) {
-	port, err := freePort()
+	port, err := env.FreePort()
 	if err != nil {
 		return "", nil, nil, err
 	}

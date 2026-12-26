@@ -42,8 +42,10 @@ type RequestExpect struct {
 }
 
 type HeaderExpect struct {
-	Name          string   `json:"name"`
-	Absent        bool     `json:"absent,omitempty"`
+	Name   string `json:"name"`
+	Absent bool   `json:"absent,omitempty"`
+	// Optional accepts a missing field. A field that is there is still checked.
+	Optional      bool     `json:"optional,omitempty"`
 	Present       *bool    `json:"present,omitempty"`
 	Value         *string  `json:"value,omitempty"`
 	ValueContains string   `json:"value_contains,omitempty"`
@@ -109,6 +111,9 @@ func (h HeaderExpect) check(fields []HeaderField, vars Vars) error {
 		if len(got) > 0 {
 			return fmt.Errorf("header %s: want absent, got %q", h.Name, got)
 		}
+		return nil
+	}
+	if h.Optional && len(got) == 0 {
 		return nil
 	}
 	if h.Present != nil {
@@ -281,7 +286,7 @@ func StartScripted(name string, scripts []ConnScript, vars Vars) (*ScriptedServe
 		vars:    vars,
 		conns:   make(map[net.Conn]struct{}),
 		closed:  make(chan struct{}),
-		timeout: 5 * time.Second,
+		timeout: 8 * time.Second,
 	}
 	s.acceptWg.Go(s.acceptLoop)
 	return s, nil

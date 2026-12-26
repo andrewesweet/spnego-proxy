@@ -116,7 +116,7 @@ func RunClientSteps(ctx context.Context, proxyAddr string, steps []ClientStep, v
 	}
 	defer conn.Close()
 	br := bufio.NewReader(conn)
-	stepTimeout := 5 * time.Second
+	stepTimeout := 6 * time.Second
 	if totalTimeout > 2*time.Second && totalTimeout/2 < stepTimeout {
 		stepTimeout = totalTimeout / 2
 	}
@@ -402,7 +402,7 @@ func ExecuteDeclarative(ctx context.Context, c CaseFile, k *env.KDC, bin string,
 
 	clientErr := RunClientSteps(ctx, proxy.Addr, c.Client, vars, timeout)
 	// Give scripted servers a short grace to finish after the client is done.
-	finishGrace := 5 * time.Second
+	finishGrace := 3 * time.Second
 	upErrs := upSrv.Finish(finishGrace)
 	var tgtErrs []string
 	if targetSrv != nil {

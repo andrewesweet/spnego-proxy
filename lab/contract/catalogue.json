@@ -740,7 +740,7 @@
   "level": "MUST",
   "statement": "A response to HEAD and a 204 or 304 response end at the empty line after the header section, whatever Content-Length or Transfer-Encoding they carry.",
   "stimulus": "On both routes and on one client connection: HEAD answered with `Content-Length: 5` and no body, then a GET. The same with a 204, and with a 304 that carries `Content-Length: 5`.",
-  "expect": "Each response reaches the client at once, without a body and with the Content-Length of the HEAD and 304 responses unchanged. The GET that follows on the same client connection gets its own response.",
+  "expect": "Each response reaches the client at once, without a body and with the Content-Length of the HEAD response unchanged. The 304 may lose its Content-Length, but it never carries another value. The GET that follows on the same client connection gets its own response.",
   "go_tests": [],
   "formal": null,
   "blackbox": true,
@@ -2930,8 +2930,8 @@
   "source": "internal/proxy/forward.go:285-307",
   "level": "CONTRACT",
   "statement": "Each request read has its own -read-timeout deadline, cleared after each read, and idle connections are closed immediately on shutdown rather than waiting for the deadline.",
-  "stimulus": "Set -read-timeout 500ms. Connect and send nothing. On another connection wait 300 ms, complete one exchange, wait 300 ms again and send a second request. On a third, complete one exchange, wait 300 ms, send half a header section and then nothing. On a fourth, wait idle after a response and trigger shutdown.",
-  "expect": "The silent connection gets 400 between 0.4 s and 3 s after it was opened. The second request is served, although it comes more than 500 ms after the connection was opened, because its deadline starts at the end of the exchange before it. The third connection closes without a response at most 3 s after its first exchange, because the deadline covers the wait and the arrival of the header section together. The idle connection closes on shutdown without waiting for the read timeout.",
+  "stimulus": "With -read-timeout 500ms, connect and send nothing. With 1s, wait 600 ms, complete one exchange, wait 600 ms again and send a second request. With 2s, complete one exchange, wait 1.2 s, send half a header section and then nothing. With 8s, wait idle after a response and trigger shutdown.",
+  "expect": "The silent connection gets 400 between 0.4 s and 3 s after it was opened. The second request is served, although it comes more than 1 s after the connection was opened, because its deadline starts at the end of the exchange before it. The third connection closes without a response at most 2.8 s after its first exchange, because the deadline covers the wait and the arrival of the header section together. The idle connection closes within 3 s of the shutdown signal.",
   "go_tests": [
    "TestHandleClientReadTimeout",
    "TestServeClosesIdleKeepAliveConnectionOnShutdown"

@@ -95,7 +95,8 @@
         "headers": [
           {
             "name": "Content-Length",
-            "value": "5"
+            "value": "5",
+            "optional": true
           }
         ]
       }

@@ -1,0 +1,13 @@
+# expected: FEAT-KEEPALIVE-4
+--- a/internal/proxy/forward.go
++++ b/internal/proxy/forward.go
+@@ -293,6 +293,9 @@ func (s *ClientSession) readRequest() (*http.Request, error) {
+ 	}
+ 	s.idle = true
+ 	s.mu.Unlock()
++	if _, err := s.reqReader.Peek(1); err == nil {
++		_ = s.conn.SetReadDeadline(time.Now().Add(s.cfg.ReadTimeout))
++	}
+ 	req, err := http.ReadRequest(s.reqReader)
+ 	s.mu.Lock()
+ 	s.idle = false

@@ -86,7 +86,7 @@ func spawnCapturedProxy(ctx context.Context, name string, args []string, extraEn
 }
 
 func startCapturedProxy(ctx context.Context, cc *CaseContext, k *env.KDC, upstream string, extraEnv map[string]string, flags ...string) (*capturedProxy, error) {
-	port, err := freePort()
+	port, err := env.FreePort()
 	if err != nil {
 		return nil, err
 	}
@@ -101,7 +101,7 @@ func startCapturedProxy(ctx context.Context, cc *CaseContext, k *env.KDC, upstre
 }
 
 func startLowFDProxy(ctx context.Context, cc *CaseContext, k *env.KDC, upstream string, limit int, flags ...string) (*capturedProxy, error) {
-	port, err := freePort()
+	port, err := env.FreePort()
 	if err != nil {
 		return nil, err
 	}

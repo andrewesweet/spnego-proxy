@@ -59,23 +59,11 @@ func startProxyRetry(ctx context.Context, bin string, k *env.KDC, upstream strin
 
 // freeClosedAddr returns a loopback TCP address with nothing listening.
 func freeClosedAddr() (string, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	port, err := env.FreePort()
 	if err != nil {
 		return "", err
 	}
-	addr := l.Addr().String()
-	_ = l.Close()
-	return addr, nil
-}
-
-func freePort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	_ = l.Close()
-	return port, nil
+	return fmt.Sprintf("127.0.0.1:%d", port), nil
 }
 
 func writePasswordTemp(dir, content string, mode os.FileMode) (string, error) {

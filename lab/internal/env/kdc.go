@@ -67,7 +67,7 @@ func StartKDCWithOptions(ctx context.Context, opts KDCOptions) (*KDC, error) {
 		}
 	}()
 
-	port, err := freePort()
+	port, err := FreePort()
 	if err != nil {
 		return nil, err
 	}
@@ -111,8 +111,8 @@ func StartKDCWithOptions(ctx context.Context, opts KDCOptions) (*KDC, error) {
   max_renewable_life = 7d 0h 0m 0s
   master_key_type = aes256-cts-hmac-sha1-96
   supported_enctypes = aes256-cts-hmac-sha1-96:normal
-  kdc_ports = %d
-  kdc_tcp_ports = %d
+  kdc_listen = 127.0.0.1:%d
+  kdc_tcp_listen = 127.0.0.1:%d
  }
 
 [logging]
@@ -370,13 +370,4 @@ func (k *KDC) Stop() error {
 		}
 	})
 	return k.stopErr
-}
-
-func freePort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
 }

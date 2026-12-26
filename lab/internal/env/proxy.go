@@ -199,7 +199,7 @@ func StartProxy(ctx context.Context, bin string, k *KDC, upstream string, l Limi
 	if k == nil {
 		return nil, errors.New("nil KDC")
 	}
-	port, err := freePort()
+	port, err := FreePort()
 	if err != nil {
 		return nil, err
 	}

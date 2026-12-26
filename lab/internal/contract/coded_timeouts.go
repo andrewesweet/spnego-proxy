@@ -857,7 +857,7 @@ func runKeepalive4SecondRoute(ctx context.Context, cc *CaseContext, k *env.KDC, 
 		return err
 	}
 	defer stop()
-	p, err := startRouteProxy(ctx, cc, k, direct, addr, "-read-timeout", "500ms")
+	p, err := startRouteProxy(ctx, cc, k, direct, addr, "-read-timeout", "1s")
 	if err != nil {
 		return err
 	}
@@ -871,10 +871,9 @@ func runKeepalive4SecondRoute(ctx context.Context, cc *CaseContext, k *env.KDC, 
 	if direct {
 		host = addr
 	}
-	// Corrected FEAT-KEEPALIVE-4: wait 300 ms, complete one exchange, wait
-	// 300 ms again and send a second request. Both waits are under the 500 ms
-	// deadline, and the second request starts a fresh read after the exchange.
-	time.Sleep(300 * time.Millisecond)
+	// Each wait is under the 1 s deadline, but both together are over it, so
+	// the second request is served only if its deadline starts afresh.
+	time.Sleep(600 * time.Millisecond)
 	reqOne := fmt.Sprintf("GET http://%s/one HTTP/1.1\r\nHost: %s\r\n\r\n", host, host)
 	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	if _, err := io.WriteString(conn, reqOne); err != nil {
@@ -889,7 +888,7 @@ func runKeepalive4SecondRoute(ctx context.Context, cc *CaseContext, k *env.KDC, 
 	if resp.StatusCode != 200 || string(resp.Body) != "one" {
 		return fmt.Errorf("%s second request: first response want 200 one, got %d %q", route, resp.StatusCode, string(resp.Body))
 	}
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(600 * time.Millisecond)
 	reqTwo := fmt.Sprintf("GET http://%s/two HTTP/1.1\r\nHost: %s\r\n\r\n", host, host)
 	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	if _, err := io.WriteString(conn, reqTwo); err != nil {
@@ -948,7 +947,7 @@ func runKeepalive4PartialRoute(ctx context.Context, cc *CaseContext, k *env.KDC,
 		return err
 	}
 	defer stop()
-	p, err := startRouteProxy(ctx, cc, k, direct, addr, "-read-timeout", "500ms")
+	p, err := startRouteProxy(ctx, cc, k, direct, addr, "-read-timeout", "2s")
 	if err != nil {
 		return err
 	}
@@ -977,12 +976,14 @@ func runKeepalive4PartialRoute(ctx context.Context, cc *CaseContext, k *env.KDC,
 		return fmt.Errorf("%s partial header: first response want 200 ok, got %d %q", route, resp.StatusCode, string(resp.Body))
 	}
 	t0 := time.Now()
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(1200 * time.Millisecond)
 	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	if _, err := io.WriteString(conn, fmt.Sprintf("GET http://%s/two HTTP/1.1\r\nHost: %s\r\n", host, host)); err != nil {
 		return fmt.Errorf("%s partial header: write half header: %w", route, err)
 	}
-	_ = conn.SetReadDeadline(t0.Add(3 * time.Second))
+	// One deadline of 2 s ends here at 2 s. A proxy that starts a new one when
+	// the header section begins to arrive would close at 3.2 s.
+	_ = conn.SetReadDeadline(t0.Add(2800 * time.Millisecond))
 	buf := make([]byte, 256)
 	n, rerr := br.Read(buf)
 	if n > 0 {
@@ -992,7 +993,7 @@ func runKeepalive4PartialRoute(ctx context.Context, cc *CaseContext, k *env.KDC,
 		return fmt.Errorf("%s partial header: read returned no data and no error", route)
 	}
 	if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
-		return fmt.Errorf("%s partial header: connection stayed open past 3s after first exchange", route)
+		return fmt.Errorf("%s partial header: connection still open 2.8s after the first exchange, the read timeout is 2s", route)
 	}
 	return nil
 }
@@ -1005,7 +1006,7 @@ func runKeepalive4ShutdownIdle(ctx context.Context, cc *CaseContext) error {
 	defer k.Stop()
 	addr, stop, err := startRawTarget(func(c net.Conn) {
 		defer c.Close()
-		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		_ = c.SetDeadline(time.Now().Add(12 * time.Second))
 		br := bufio.NewReader(c)
 		for {
 			if _, err := ReadRequest(br, false); err != nil {
@@ -1020,7 +1021,7 @@ func runKeepalive4ShutdownIdle(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer stop()
-	p, err := cc.startProxy(ctx, k, addr, nil, "-read-timeout", "500ms", "-drain-timeout", "5s")
+	p, err := cc.startProxy(ctx, k, addr, nil, "-read-timeout", "8s", "-drain-timeout", "10s")
 	if err != nil {
 		return err
 	}
@@ -1049,8 +1050,8 @@ func runKeepalive4ShutdownIdle(ctx context.Context, cc *CaseContext) error {
 	if err := p.Signal(syscall.SIGTERM); err != nil {
 		return err
 	}
-	// With a 500 ms read timeout, at-once means at most half that wait.
-	_ = conn.SetReadDeadline(t0.Add(250 * time.Millisecond))
+	// Well under the 8 s read timeout, and long enough for a busy machine.
+	_ = conn.SetReadDeadline(t0.Add(3 * time.Second))
 	one := make([]byte, 1)
 	n, rerr := br.Read(one)
 	elapsed := time.Since(t0)
@@ -1061,7 +1062,7 @@ func runKeepalive4ShutdownIdle(ctx context.Context, cc *CaseContext) error {
 		return errors.New("idle shutdown: read returned no data and no error")
 	}
 	if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
-		return fmt.Errorf("idle connection stayed open %s after shutdown, read timeout is 500ms", elapsed)
+		return fmt.Errorf("idle connection stayed open %s after shutdown, read timeout is 8s", elapsed)
 	}
 	return nil
 }
@@ -1092,10 +1093,10 @@ func init() {
 		Catches: "does not return 400 in the stated 0.4s..3s window for a 500ms read timeout",
 		Run:     runKeepalive4TimeoutWindow})
 	registerCoded(CodedCase{ID: "keepalive-4-second-request", Catalogue: "FEAT-KEEPALIVE-4", Parallel: true,
-		Catches: "does not give the second request on a keep-alive connection its own 500ms deadline",
+		Catches: "does not give the second request on a keep-alive connection its own deadline",
 		Run:     runKeepalive4SecondRequest})
 	registerCoded(CodedCase{ID: "keepalive-4-partial-header", Catalogue: "FEAT-KEEPALIVE-4", Parallel: true,
-		Catches: "does not close a keep-alive connection after a half header times out, or answers it",
+		Catches: "starts a second deadline when a half header section arrives, or answers it",
 		Run:     runKeepalive4PartialHeader})
 	registerCoded(CodedCase{ID: "keepalive-4-shutdown-idle", Catalogue: "FEAT-KEEPALIVE-4", Parallel: true,
 		Catches: "waits for the read timeout to close an idle connection on shutdown",

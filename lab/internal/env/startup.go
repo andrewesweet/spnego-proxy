@@ -31,7 +31,7 @@ func proxyArgs(bin, addr, upstream string, k *KDC) []string {
 // TimeStartup measures from starting the process to its first 200, Kerberos
 // login included. It skips the cgroup scope, whose set-up would be counted.
 func TimeStartup(ctx context.Context, bin string, k *KDC, upstream, cpus string, extraEnv map[string]string) (time.Duration, error) {
-	port, err := freePort()
+	port, err := FreePort()
 	if err != nil {
 		return 0, err
 	}
