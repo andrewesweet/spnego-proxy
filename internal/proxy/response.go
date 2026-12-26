@@ -129,17 +129,33 @@ func validateResponseContentLength(resp *http.Response) *proxyError {
 	return nil
 }
 
-// errContentLengthInvalid is a sentinel error returned by readUpstreamResponse
+// errContentLengthInvalid is a sentinel error returned by readForwardableResponse
 // when the response has an invalid Content-Length header, either
 // detected by Go's ReadResponse or by validateResponseContentLength.
 var errContentLengthInvalid = errors.New("invalid Content-Length in upstream response")
 
-// errMalformedResponse is a sentinel error returned by readUpstreamResponse
+// errMalformedResponse is a sentinel error returned by readForwardableResponse
 // when the response contains a malformed header field name or
 // forbidden control octet in a header value (RFC 9110 §5.5 / RFC 9112 §11.1).
 var errMalformedResponse = errors.New("malformed upstream response header")
 
-// readUpstreamResponse reads one HTTP response, from the upstream proxy or
+// errUpstreamRejectedAuth is a sentinel error returned by readUpstreamResponse
+// when the upstream proxy answers 407: it refused this proxy's credentials.
+var errUpstreamRejectedAuth = errors.New("upstream proxy answered 407 Proxy Authentication Required")
+
+// readUpstreamResponse reads one response from the upstream proxy with
+// readForwardableResponse. A 407 becomes errUpstreamRejectedAuth: it concerns
+// this proxy's own credentials (RFC 9110 §11.7.2), so the client could not act
+// on it.
+func readUpstreamResponse(upstreamReader *responseReader, req *http.Request, pseudonym string) (*http.Response, error) {
+	resp, err := readForwardableResponse(upstreamReader, req, pseudonym)
+	if err == nil && resp.StatusCode == http.StatusProxyAuthRequired {
+		return nil, errUpstreamRejectedAuth
+	}
+	return resp, err
+}
+
+// readForwardableResponse reads one HTTP response, from the upstream proxy or
 // from a direct target, and makes it fit to forward: it validates the
 // Content-Length and header bytes, resolves a Transfer-Encoding /
 // Content-Length conflict, removes hop-by-hop fields and adds Via.
@@ -153,7 +169,7 @@ var errMalformedResponse = errors.New("malformed upstream response header")
 // can send a 502. Other parse failures are returned unchanged for callers to
 // pass to classifyResponseError. The body of a rejected response is not closed,
 // because Close reads it to its end; the caller closes the connection.
-func readUpstreamResponse(upstreamReader *responseReader, req *http.Request, pseudonym string) (*http.Response, error) {
+func readForwardableResponse(upstreamReader *responseReader, req *http.Request, pseudonym string) (*http.Response, error) {
 	resp, err := upstreamReader.readResponse(req)
 	if err != nil {
 		// E2 (RFC 9112 §6.1): Go's ReadResponse rejects responses
@@ -329,7 +345,7 @@ func exchangeRequest(client, upstream net.Conn, req *http.Request, writeRequest 
 // request stream, so a following request on a reused connection is answered by
 // its own response.
 //
-// readOne returns one response from readUpstreamResponse: its header bytes
+// readOne returns one response from readForwardableResponse: its header bytes
 // must be validated, because an interim response is serialized by hand. The
 // returned clientWriteErr reports a failed write of an interim response to the
 // client; err reports any other failure. Both are nil on success.

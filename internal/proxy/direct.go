@@ -185,7 +185,7 @@ func (s *ClientSession) relayDirect(req *http.Request, targetConn net.Conn, upst
 		// Write request in origin form (not proxy form).
 		return req.Write(targetConn)
 	}, func() (*http.Response, error) {
-		return readUpstreamResponse(upstreamReader, req, s.cfg.Pseudonym)
+		return readForwardableResponse(upstreamReader, req, s.cfg.Pseudonym)
 	})
 	if requestErr != nil {
 		s.logDirectError("noproxy write request", requestErr, target)

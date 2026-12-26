@@ -150,11 +150,11 @@ Defined error types relevant to spnego-proxy:
 > — RFC 9110, §11.7.2 (implied by hop-by-hop semantics)
 
 **Level**: MUST NOT (implied)
-**Details**: If the upstream proxy returns `407 Proxy Authentication Required` with a `Proxy-Authenticate` header, spnego-proxy must consume this for its own SPNEGO negotiation and NOT forward the 407/Proxy-Authenticate to the downstream client. The client should not see the upstream's authentication challenges.
+**Details**: If the upstream proxy returns `407 Proxy Authentication Required` with a `Proxy-Authenticate` header, the upstream has rejected spnego-proxy's own credentials. The client cannot act on that, so it gets a `502` with `Proxy-Status: spnego-proxy; error=proxy_internal_error; received-status=407` and never the 407, its body or its `Proxy-Authenticate`. The request is not retried.
 
 **Testing strategy**:
 
-- **White-box integration test**: Configure a mock upstream that returns 407 with `Proxy-Authenticate: Negotiate`. Assert spnego-proxy handles this internally and does not forward the 407 to the client.
+- **White-box integration test**: Configure a mock upstream that returns 407 with `Proxy-Authenticate: Negotiate`. Assert the client gets the 502 and the upstream sees one request.
 - **Traceability**: RFC 9110 §11.7.2.
 
 ---
