@@ -288,9 +288,8 @@ func forwardTunnel(conn, peerConn net.Conn, reqReader, peerReader tunnelReader, 
 // It reads the upstream response before forwarding any client payload (D6),
 // relays the response to the client (D7), and returns the tunnel to run only
 // after a 2xx is confirmed. Without a tunnel the caller keeps proxyConn.
-func handleConnectTunnel(conn, proxyConn net.Conn, reqReader *headReader, req *http.Request, pseudonym, clientAddr string, idleTimeout, responseTimeout time.Duration) *tunnel {
-	server := newResponseConn(proxyConn, responseTimeout)
-	upstreamReader := newHeadReader(server)
+func handleConnectTunnel(conn net.Conn, server *responseConn, reqReader, upstreamReader *headReader, req *http.Request, pseudonym, clientAddr string, idleTimeout time.Duration) *tunnel {
+	proxyConn := server.Conn
 	resp, clientErr, err := readThroughInterim(conn, req, func() (*http.Response, error) { //nolint:bodyclose // S3: resp.Body is the raw tunnel stream; closing it would shut down the TCP connection we forward below.
 		return readUpstreamResponse(upstreamReader, req, pseudonym)
 	}, nil)
@@ -327,10 +326,14 @@ func handleConnectTunnel(conn, proxyConn net.Conn, reqReader *headReader, req *h
 		return nil
 	}
 
-	// From here on only -idle-timeout applies.
-	upstreamReader.src.conn = proxyConn
-	_ = proxyConn.SetReadDeadline(time.Time{})
-
 	slog.Debug("CONNECT tunnel established", "client_addr", clientAddr, "upstream_addr", proxyConn.RemoteAddr())
-	return newTunnel(conn, proxyConn, reqReader, upstreamReader, idleTimeout)
+	return newUpstreamTunnel(conn, server, reqReader, upstreamReader, idleTimeout)
+}
+
+// newUpstreamTunnel returns a tunnel over the connection of server, on which
+// from now on only the idle timeout applies.
+func newUpstreamTunnel(conn net.Conn, server *responseConn, reqReader, upstreamReader *headReader, idleTimeout time.Duration) *tunnel {
+	upstreamReader.src.conn = server.Conn
+	_ = server.Conn.SetReadDeadline(time.Time{})
+	return newTunnel(conn, server.Conn, reqReader, upstreamReader, idleTimeout)
 }

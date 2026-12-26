@@ -123,26 +123,31 @@ func appendFastRequest(dst, head []byte, pseudonym string) (out, host []byte, bo
 	}
 	method, target, _ := bytes.Cut(line, []byte(" "))
 	target, isHTTP11 := bytes.CutSuffix(target, []byte(" HTTP/1.1"))
-	mayHaveBody := false
+	mayHaveBody, isConnect := false, false
 	switch string(method) {
 	case http.MethodGet, http.MethodHead:
 	case http.MethodPost, http.MethodPut, http.MethodPatch:
 		mayHaveBody = true
+	case http.MethodConnect:
+		isConnect = true
 	default:
 		return dst, nil, 0, false
 	}
-	authority, hasScheme := bytes.CutPrefix(target, []byte("http://"))
-	slash := bytes.IndexByte(authority, '/')
-	if !isHTTP11 || !hasScheme || slash < 1 || !targetBytes.containsAll(authority[slash:]) {
-		return dst, nil, 0, false
+	authority := target
+	if !isConnect {
+		rest, hasScheme := bytes.CutPrefix(target, []byte("http://"))
+		slash := bytes.IndexByte(rest, '/')
+		if !hasScheme || slash < 1 || !targetBytes.containsAll(rest[slash:]) {
+			return dst, nil, 0, false
+		}
+		authority = rest[:slash]
 	}
-	authority = authority[:slash]
 	name, port, hasPort := bytes.Cut(authority, []byte(":"))
-	if len(name) == 0 || !hostBytes.containsAll(name) {
+	if !isHTTP11 || len(name) == 0 || !hostBytes.containsAll(name) || isConnect && !hasPort {
 		return dst, nil, 0, false
 	}
 	if hasPort {
-		if n, valid := parseLength(port); !valid || n > 65535 {
+		if n, valid := parseLength(port); !valid || n > 65535 || isConnect && n == 0 {
 			return dst, nil, 0, false
 		}
 	}
@@ -288,6 +293,30 @@ func appendFastResponse(dst, head []byte, pseudonym string) (out []byte, bodyLen
 		out = append(out, crlf...)
 	}
 	return out, bodyLen, true
+}
+
+// appendFastConnectReply appends the answer to the client for the upstream
+// proxy's answer to a CONNECT to dst. It reports false if the general path has
+// to handle the answer; dst is then unchanged.
+func appendFastConnectReply(dst, head []byte, pseudonym string) (out []byte, ok bool) {
+	line, rest, ok := nextLine(head)
+	if !ok || !bytes.HasPrefix(line, []byte("HTTP/1.1 200 ")) || !valueBytes.containsAll(line) {
+		return dst, false
+	}
+	for {
+		if line, rest, ok = nextLine(rest); !ok {
+			return dst, false
+		}
+		if len(line) == 0 {
+			out = append(dst, "HTTP/1.1 200 OK"+crlf...)
+			return append(appendVia(out, pseudonym), crlf...), true
+		}
+		name, _, ok := cutField(line)
+		if !ok || equalFold(name, "Via") || equalFold(name, "Trailer") || equalFold(name, "Content-Length") ||
+			equalFold(name, "Transfer-Encoding") {
+			return dst, false
+		}
+	}
 }
 
 // equalFold reports whether p is s in any case. s and p hold ASCII only.

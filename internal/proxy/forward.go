@@ -130,25 +130,35 @@ func connectionWillClose(req *http.Request, resp *http.Response) bool {
 // while tunnelViaUpstream keeps it method-local (fresh per CONNECT), so
 // the two must not alias.
 func (s *ClientSession) dialAndAuthUpstream(req *http.Request) net.Conn {
+	proxyConn, token := s.openUpstream(func() *http.Request { return req })
+	if proxyConn != nil {
+		req.Header.Set(headerProxyAuthorization, negotiateScheme+token)
+	}
+	return proxyConn
+}
+
+// openUpstream is dialAndAuthUpstream for a caller that puts the token into the
+// request itself. It calls request only to report a failure.
+func (s *ClientSession) openUpstream(request func() *http.Request) (net.Conn, string) {
 	token, terr := s.cfg.Provider.GetToken()
 	if terr != nil {
+		req := request()
 		pe := tokenErrorToProxyError(terr)
 		slog.Error("failed to get SPNEGO token", "error", terr, "error_type", pe.errorType, "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "method", req.Method, "host", req.Host)
 		writeHTTPError(s.conn, req, pe)
-		return nil
+		return nil, ""
 	}
-	req.Header.Set(headerProxyAuthorization, negotiateScheme+token)
 
 	proxyConn, derr := dialUpstream(s.cfg.Upstream, s.cfg.UpstreamTLS)
 	if derr != nil {
-		s.handleDialError(req, derr, s.cfg.Upstream, "")
-		return nil
+		s.handleDialError(request(), derr, s.cfg.Upstream, "")
+		return nil, ""
 	}
 	if s.cfg.KeepAlive > 0 {
 		enableKeepAlive(s.conn, s.cfg.KeepAlive)
 		enableKeepAlive(proxyConn, s.cfg.KeepAlive)
 	}
-	return proxyConn
+	return proxyConn, token
 }
 
 // handleClient handles a single client connection. cfg groups all
@@ -244,6 +254,10 @@ func (s *ClientSession) run() {
 		if req == nil {
 			var fast fastRequest
 			req = s.readNextRequest(iter, &fast)
+			if fast.isConnect {
+				s.openFastTunnel(fast)
+				return
+			}
 			if fast.out != nil {
 				if s.relayFast(fast) {
 					continue
@@ -329,7 +343,7 @@ func (s *ClientSession) readRequest(fast *fastRequest) (*http.Request, error) {
 	s.mu.Lock()
 	s.idle = false
 	s.mu.Unlock()
-	if err != nil || req != nil || fast.bodyLen > 0 {
+	if err != nil || req != nil || fast.bodyLen > 0 || fast.isConnect {
 		// The next wait sets the deadline again, so a plain request without a
 		// body can leave it.
 		_ = s.conn.SetReadDeadline(time.Time{})
@@ -418,11 +432,16 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 		return readUpstreamResponse(s.upstreamReader, req, s.cfg.Pseudonym)
 	})
 	if requestErr != nil {
-		slog.Error("failed to write request to proxy", "error", requestErr, "error_type", errConnectionTerminated.errorType, "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "method", req.Method, "host", req.Host)
-		writeHTTPError(s.conn, req, errConnectionTerminated)
+		s.rejectUnsent(req, requestErr)
 		return false
 	}
 	return s.finishReply(req, resp, clientErr, rerr)
+}
+
+// rejectUnsent logs and answers a request that the upstream proxy did not take.
+func (s *ClientSession) rejectUnsent(req *http.Request, err error) {
+	slog.Error("failed to write request to proxy", "error", err, "error_type", errConnectionTerminated.errorType, "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "method", req.Method, "host", req.Host)
+	writeHTTPError(s.conn, req, errConnectionTerminated)
 }
 
 // relayReply reads the response to req, which has been sent, and relays it. It
@@ -475,12 +494,12 @@ func (s *ClientSession) tunnelViaUpstream(req *http.Request) {
 
 	slog.Debug("proxy request", "method", req.Method, "uri", req.RequestURI, "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia))
 	if err := req.WriteProxy(proxyConn); err != nil {
-		slog.Error("failed to write request to proxy", "error", err, "error_type", errConnectionTerminated.errorType, "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "method", req.Method, "host", req.Host)
-		writeHTTPError(s.conn, req, errConnectionTerminated)
+		s.rejectUnsent(req, err)
 		return
 	}
 
-	s.tunnel = handleConnectTunnel(s.conn, proxyConn, s.reqReader, req, s.cfg.Pseudonym, s.clientAddr, s.cfg.IdleTimeout, s.cfg.ResponseTimeout)
+	server := newResponseConn(proxyConn, s.cfg.ResponseTimeout)
+	s.tunnel = handleConnectTunnel(s.conn, server, s.reqReader, newHeadReader(server), req, s.cfg.Pseudonym, s.clientAddr, s.cfg.IdleTimeout)
 }
 
 // writeResponse relays one response to the client. relayResponse reads the body

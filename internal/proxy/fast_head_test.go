@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -120,6 +121,31 @@ func checkFastResponse(t *testing.T, message string) (accepted bool) {
 	return true
 }
 
+// checkFastConnectReply fails if appendFastConnectReply accepts an answer that
+// the general path refuses or relays differently.
+func checkFastConnectReply(t *testing.T, message string) (accepted bool) {
+	t.Helper()
+	head := message[:headEnd([]byte(message))]
+	got, ok := appendFastConnectReply(nil, []byte(head), testPseudonym)
+	if !ok || head == "" {
+		return false
+	}
+	req := &http.Request{Method: http.MethodConnect, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1}
+	resp, err := readUpstreamResponse(newHeadReader(strings.NewReader(message)), req, testPseudonym)
+	if err != nil {
+		t.Fatalf("the general path refuses %q: %v", message, err)
+	}
+	client, conn := net.Pipe()
+	go func() {
+		_ = writeConnectOK(conn, resp)
+		_ = conn.Close()
+	}()
+	if want, _ := io.ReadAll(client); !bytes.Equal(got, want) {
+		t.Errorf("%q\n fast    %q\n general %q", message, got, want)
+	}
+	return true
+}
+
 var plainRequests = []string{
 	"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
 	"GET http://example.com:8080/a/b?q=1&r=a:b HTTP/1.1\r\nhost: other.example\r\nAccept: */*\r\naccept: text/html\r\nConnection: Keep-Alive\r\nProxy-Connection: keep-alive\r\nKeep-Alive: 5\r\nTE: gzip\r\nUpgrade: h2c\r\nProxy-Authorization: Basic x\r\n\r\n",
@@ -127,6 +153,8 @@ var plainRequests = []string{
 	"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia:\r\n\r\n",
 	"POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello",
 	"PUT http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
+	"CONNECT example.com:443 HTTP/1.1\r\nHost: a\r\n\r\n",
+	"CONNECT 10.0.0.1:8443 HTTP/1.1\r\nHost: 10.0.0.1:8443\r\nUser-Agent: t\r\nProxy-Connection: Keep-Alive\r\nProxy-Authorization: Basic x\r\nX: y\r\n\r\nhello",
 }
 
 var otherRequests = []string{
@@ -157,7 +185,35 @@ var otherRequests = []string{
 	"POST http://example.com/ HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
 	"POST http://example.com/ HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\nx",
 	"OPTIONS http://example.com/ HTTP/1.1\r\nHost: a\r\n\r\n",
-	"CONNECT example.com:443 HTTP/1.1\r\nHost: a\r\n\r\n",
+	"CONNECT example.com HTTP/1.1\r\nHost: a\r\n\r\n",
+	"CONNECT example.com: HTTP/1.1\r\nHost: a\r\n\r\n",
+	"CONNECT example.com:0 HTTP/1.1\r\nHost: a\r\n\r\n",
+	"CONNECT :443 HTTP/1.1\r\nHost: a\r\n\r\n",
+	"CONNECT [::1]:443 HTTP/1.1\r\nHost: a\r\n\r\n",
+	"CONNECT u@example.com:443 HTTP/1.1\r\nHost: a\r\n\r\n",
+	"CONNECT http://example.com:443/ HTTP/1.1\r\nHost: a\r\n\r\n",
+	"CONNECT example.com:443 HTTP/1.0\r\nHost: a\r\n\r\n",
+	"CONNECT example.com:443 HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx",
+	"CONNECT example.com:443 HTTP/1.1\r\nHost: a\r\nVia: 1.1 " + testPseudonym + "\r\n\r\n",
+}
+
+var plainConnectReplies = []string{
+	"HTTP/1.1 200 OK\r\n\r\n",
+	"HTTP/1.1 200 Connection established\r\nProxy-Agent: x\r\nDate: Sat, 26 Dec 2026 12:00:00 GMT\r\nConnection: close\r\n\r\nhello",
+}
+
+var otherConnectReplies = []string{
+	"HTTP/1.0 200 OK\r\n\r\n",
+	"HTTP/1.1 200\r\n\r\n",
+	"HTTP/1.1 204 No Content\r\n\r\n",
+	"HTTP/1.1 100 Continue\r\n\r\n",
+	"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n",
+	"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+	"HTTP/1.1 200 OK\r\nVia: 1.1 other\r\n\r\n",
+	"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n",
+	"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+	"HTTP/1.1 200 OK\r\nX : y\r\n\r\n",
+	"HTTP/1.1 200 OK\r\nX: a\x00\r\n\r\n",
 }
 
 var plainResponses = []string{
@@ -198,6 +254,8 @@ func TestFastHeadsMatchGeneralPath(t *testing.T) {
 		{otherRequests, checkFastRequest, false},
 		{plainResponses, checkFastResponse, true},
 		{otherResponses, checkFastResponse, false},
+		{plainConnectReplies, checkFastConnectReply, true},
+		{otherConnectReplies, checkFastConnectReply, false},
 	} {
 		for _, message := range tc.messages {
 			if got := tc.check(t, message); got != tc.want {
@@ -208,11 +266,12 @@ func TestFastHeadsMatchGeneralPath(t *testing.T) {
 }
 
 func FuzzFastHeadsMatchGeneralPath(f *testing.F) {
-	for _, message := range slices.Concat(plainRequests, otherRequests, plainResponses, otherResponses) {
+	for _, message := range slices.Concat(plainRequests, otherRequests, plainResponses, otherResponses, plainConnectReplies, otherConnectReplies) {
 		f.Add(message)
 	}
 	f.Fuzz(func(t *testing.T, message string) {
 		checkFastRequest(t, message)
 		checkFastResponse(t, message)
+		checkFastConnectReply(t, message)
 	})
 }
