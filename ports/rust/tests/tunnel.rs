@@ -1,0 +1,365 @@
+//! The relay behind a CONNECT, on a simulated clock and in-memory connections.
+
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::BytesMut;
+use rcgen::{CertifiedKey, generate_simple_self_signed};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use spnego_proxy::tunnel::{Activity, End, Prefixed, Side, Tracked, relay};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,
+};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+const IDLE: Duration = Duration::from_millis(100);
+const HOUR: Duration = Duration::from_hours(1);
+
+struct Tunnel {
+    client: DuplexStream,
+    server: DuplexStream,
+    relay: JoinHandle<End>,
+}
+
+/// Starts a relay between two connections that each hold `capacity` bytes in flight.
+fn tunnel(idle: Option<Duration>, capacity: usize) -> Tunnel {
+    let (client, client_inner) = duplex(capacity);
+    let (server, server_inner) = duplex(capacity);
+    let relay = tokio::spawn(async move {
+        let activity = Arc::new(Activity::new());
+        let client = Tracked::new(client_inner, Side::Client, Arc::clone(&activity));
+        let server = Tracked::new(server_inner, Side::Server, Arc::clone(&activity));
+        relay(client, server, &activity, idle).await
+    });
+    Tunnel {
+        client,
+        server,
+        relay,
+    }
+}
+
+async fn pass(
+    from: &mut (impl AsyncWrite + Unpin),
+    to: &mut (impl AsyncRead + Unpin),
+    data: &[u8],
+) {
+    from.write_all(data).await.expect("the tunnel takes data");
+    from.flush().await.expect("the tunnel takes data");
+    let mut got = vec![0; data.len()];
+    to.read_exact(&mut got).await.expect("the data arrives");
+    assert_eq!(got, data);
+}
+
+async fn assert_ended(stream: &mut (impl AsyncRead + Unpin)) {
+    let mut rest = Vec::new();
+    stream.read_to_end(&mut rest).await.expect("a clean end");
+    assert_eq!(rest, b"");
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_timeout_a_silent_tunnel_stays_open() {
+    let mut t = tunnel(None, 1024);
+    pass(&mut t.client, &mut t.server, b"before").await;
+    sleep(24 * HOUR).await;
+    pass(&mut t.client, &mut t.server, b"after").await;
+    pass(&mut t.server, &mut t.client, b"reply").await;
+    assert!(!t.relay.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_tunnel_closes_on_both_sides_when_the_timeout_ends() {
+    let mut t = tunnel(Some(IDLE), 1024);
+    let start = Instant::now();
+    assert_ended(&mut t.client).await;
+    assert_ended(&mut t.server).await;
+    assert!(start.elapsed() >= IDLE && start.elapsed() < IDLE + IDLE / 10);
+    assert!(matches!(t.relay.await.unwrap(), End::Idle));
+}
+
+#[tokio::test(start_paused = true)]
+async fn bytes_in_one_direction_keep_the_whole_tunnel_open() {
+    for upload in [true, false] {
+        let mut t = tunnel(Some(IDLE), 1024);
+        for _ in 0..20 {
+            sleep(IDLE * 9 / 10).await;
+            if upload {
+                pass(&mut t.client, &mut t.server, b"x").await;
+            } else {
+                pass(&mut t.server, &mut t.client, b"x").await;
+            }
+        }
+        sleep(IDLE * 11 / 10).await;
+        assert!(matches!(t.relay.await.unwrap(), End::Idle));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_but_steady_reader_gets_every_byte() {
+    let mut t = tunnel(Some(IDLE), 64);
+    let data: Vec<u8> = (0..4096_u32).map(|i| i.to_le_bytes()[0]).collect();
+    let sent = data.clone();
+    let sender = tokio::spawn(async move {
+        t.server
+            .write_all(&sent)
+            .await
+            .expect("the tunnel stays open");
+        t.server
+    });
+    let mut got = vec![0; data.len()];
+    for part in got.chunks_mut(64) {
+        sleep(IDLE / 2).await;
+        t.client.read_exact(part).await.expect("the data arrives");
+    }
+    assert_eq!(got, data);
+    sender.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_that_stops_ends_both_directions() {
+    let mut t = tunnel(Some(IDLE), 64);
+    // Nobody reads at the server's end, so this fills the tunnel and then waits.
+    let start = Instant::now();
+    let failed = t.client.write_all(&[7; 1 << 20]).await;
+    assert!(failed.is_err());
+    assert!(start.elapsed() < IDLE * 2);
+    assert!(matches!(t.relay.await.unwrap(), End::Idle));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_reader_ends_the_tunnel_even_when_the_other_direction_is_busy() {
+    let mut t = tunnel(Some(IDLE), 64);
+    let (mut client_read, mut client_write) = tokio::io::split(t.client);
+    let stuck = tokio::spawn(async move { client_write.write_all(&[7; 1 << 16]).await });
+    let start = Instant::now();
+    let mut byte = [0];
+    while t.server.write_all(b"x").await.is_ok() && client_read.read_exact(&mut byte).await.is_ok()
+    {
+        assert!(
+            start.elapsed() < IDLE * 3,
+            "the stalled direction went unnoticed"
+        );
+        sleep(IDLE / 10).await;
+    }
+    assert!(stuck.await.unwrap().is_err());
+    assert!(matches!(t.relay.await.unwrap(), End::Idle));
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_one_side_ends_the_reply_still_arrives() {
+    for idle in [None, Some(IDLE)] {
+        let mut t = tunnel(idle, 1024);
+        pass(&mut t.client, &mut t.server, b"question").await;
+        t.client.shutdown().await.unwrap();
+        assert_ended(&mut t.server).await;
+        sleep(IDLE / 2).await;
+        pass(&mut t.server, &mut t.client, b"answer").await;
+        t.server.shutdown().await.unwrap();
+        assert_ended(&mut t.client).await;
+        assert!(matches!(t.relay.await.unwrap(), End::Finished));
+    }
+}
+
+#[tokio::test]
+async fn bytes_read_ahead_come_first_and_only_once() {
+    let (mut far, near) = duplex(64);
+    let mut stream = Prefixed::new(BytesMut::from(&b"early "[..]), near);
+    far.write_all(b"late").await.unwrap();
+    far.shutdown().await.unwrap();
+    let mut got = String::new();
+    stream.read_to_string(&mut got).await.unwrap();
+    assert_eq!(got, "early late");
+}
+
+/// Counts completed writes, and fails all of them after `fail_after`.
+struct Probe<S> {
+    inner: S,
+    writes: Arc<AtomicUsize>,
+    fail_after: usize,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Probe<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Probe<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.writes.load(Ordering::Relaxed) >= self.fail_after {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let result = Pin::new(&mut self.inner).poll_write(cx, data);
+        if result.is_ready() {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// A tunnel whose server side goes through a [`Probe`].
+fn probed(
+    idle: Option<Duration>,
+    capacity: usize,
+    fail_after: usize,
+) -> (Tunnel, Arc<AtomicUsize>) {
+    let (client, client_inner) = duplex(capacity);
+    let (server, server_inner) = duplex(capacity);
+    let writes = Arc::new(AtomicUsize::new(0));
+    let probe = Probe {
+        inner: server_inner,
+        writes: Arc::clone(&writes),
+        fail_after,
+    };
+    let relay = tokio::spawn(async move {
+        let activity = Arc::new(Activity::new());
+        let client = Tracked::new(client_inner, Side::Client, Arc::clone(&activity));
+        let server = Tracked::new(probe, Side::Server, Arc::clone(&activity));
+        relay(client, server, &activity, idle).await
+    });
+    let tunnel = Tunnel {
+        client,
+        server,
+        relay,
+    };
+    (tunnel, writes)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_write_releases_both_connections() {
+    let (mut t, _) = probed(Some(IDLE), 1024, 0);
+    t.client.write_all(b"data").await.unwrap();
+    assert_ended(&mut t.client).await;
+    assert_ended(&mut t.server).await;
+    assert!(matches!(t.relay.await.unwrap(), End::Failed(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mebibyte_takes_at_most_64_writes() {
+    const SIZE: usize = 1 << 20;
+    for idle in [None, Some(IDLE)] {
+        let (mut t, writes) = probed(idle, SIZE, usize::MAX);
+        let data: Vec<u8> = (0..SIZE).map(|i| i.to_le_bytes()[0]).collect();
+        pass(&mut t.client, &mut t.server, &data).await;
+        let writes = writes.load(Ordering::Relaxed);
+        assert!(writes <= 64, "{writes} writes");
+    }
+}
+
+/// A tunnel to a TLS server, as with `-upstream-tls`. Bytes on the wire, in both directions, go
+/// through `wire`, which returns the server's end of it.
+async fn tls_tunnel(
+    capacity: usize,
+    wire: impl FnOnce(DuplexStream) -> DuplexStream,
+) -> (
+    DuplexStream,
+    tokio_rustls::server::TlsStream<DuplexStream>,
+    JoinHandle<End>,
+) {
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(["proxy.test".to_owned()]).unwrap();
+    let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_config = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.der().clone()).unwrap();
+    let client_config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+
+    let (client, client_inner) = duplex(capacity);
+    let (near, far) = duplex(capacity);
+    let activity = Arc::new(Activity::new());
+    let connect = TlsConnector::from(Arc::new(client_config)).connect(
+        ServerName::try_from("proxy.test").unwrap(),
+        Tracked::new(near, Side::Server, Arc::clone(&activity)),
+    );
+    let accept = TlsAcceptor::from(Arc::new(server_config)).accept(wire(far));
+    let (near, server) = tokio::join!(connect, accept);
+    let near = near.expect("the handshake works");
+    let relay = tokio::spawn(async move {
+        let client = Tracked::new(client_inner, Side::Client, Arc::clone(&activity));
+        relay(client, near, &activity, Some(IDLE)).await
+    });
+    (client, server.expect("the handshake works"), relay)
+}
+
+#[tokio::test(start_paused = true)]
+async fn over_tls_the_end_of_one_side_is_a_close_notify() {
+    let (mut client, mut server, relay) = tls_tunnel(1 << 16, |far| far).await;
+    pass(&mut client, &mut server, b"question").await;
+    client.shutdown().await.unwrap();
+    // Without a close_notify, rustls would report an unexpected end of file here.
+    assert_ended(&mut server).await;
+    pass(&mut server, &mut client, b"answer").await;
+    server.shutdown().await.unwrap();
+    assert_ended(&mut client).await;
+    assert!(matches!(relay.await.unwrap(), End::Finished));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tls_peer_that_stopped_reading_cannot_hold_the_tunnel_open() {
+    let (mut client, _server, relay) = tls_tunnel(4096, |far| far).await;
+    let start = Instant::now();
+    let _ = client.write_all(&[7; 1 << 16]).await;
+    let _ = client.shutdown().await;
+    assert!(matches!(relay.await.unwrap(), End::Idle));
+    assert!(start.elapsed() < IDLE * 2);
+}
+
+/// Passes 1 KiB at a time from the server, each a little before the idle timeout would end.
+fn slow_wire(far: DuplexStream) -> DuplexStream {
+    let (near, end) = duplex(1 << 16);
+    let (mut from_client, mut to_client) = tokio::io::split(far);
+    let (mut from_server, mut to_server) = tokio::io::split(near);
+    tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
+    tokio::spawn(async move {
+        let mut part = [0; 1024];
+        while let Ok(read @ 1..) = from_server.read(&mut part).await {
+            sleep(IDLE * 9 / 10).await;
+            if to_client.write_all(&part[..read]).await.is_err() {
+                return;
+            }
+        }
+    });
+    end
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tls_record_slower_than_the_timeout_arrives_whole() {
+    let (mut client, mut server, relay) = tls_tunnel(1 << 16, slow_wire).await;
+    let start = Instant::now();
+    // The largest record TLS allows.
+    pass(&mut server, &mut client, &[9; 16 * 1024]).await;
+    assert!(start.elapsed() > IDLE * 10);
+    assert!(!relay.is_finished());
+}

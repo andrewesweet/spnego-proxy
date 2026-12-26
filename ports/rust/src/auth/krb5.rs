@@ -61,6 +61,10 @@ mod ffi {
         auth_data: *mut *mut c_void,
     }
 
+    // Measured with the C compiler. libkrb5 writes the whole struct.
+    const _: () = assert!(size_of::<Creds>() == 120);
+    const _: () = assert!(std::mem::offset_of!(Creds, times) == 48);
+
     #[repr(C)]
     pub struct Buffer {
         pub length: usize,
