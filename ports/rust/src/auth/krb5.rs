@@ -1,9 +1,12 @@
-//! Kerberos logins and SPNEGO tokens through MIT `libkrb5` and `libgssapi_krb5`.
+//! Kerberos logins and SPNEGO tokens through MIT `libkrb5`.
 //!
 //! This is the only module that calls C. The tickets live in a `MEMORY:` cache, never in a file.
-//! The bindings are written by hand from `krb5.h`, `gssapi.h` and `gssapi_ext.h`.
+//! The bindings are written by hand from `krb5.h`.
+//!
+//! The first token of a GSSAPI exchange is an AP-REQ in a fixed wrapping, which this module writes
+//! itself. GSSAPI would read krb5.conf again and set up a whole context for every token.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 use std::ptr;
 use std::rc::Rc;
@@ -15,16 +18,14 @@ use super::password::{Login, LoginError, Tickets, refresh_deadline};
 
 /// Types and functions as the C headers declare them on 64-bit Linux.
 mod ffi {
-    use super::{c_char, c_int, c_void};
+    use super::{c_char, c_void};
 
     pub type Code = i32;
     pub type Context = *mut c_void;
     pub type Principal = *mut c_void;
     pub type Cache = *mut c_void;
     pub type InitCreds = *mut c_void;
-    pub type GssName = *mut c_void;
-    pub type GssCred = *mut c_void;
-    pub type GssContext = *mut c_void;
+    pub type AuthContext = *mut c_void;
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,16 +39,24 @@ mod ffi {
     /// `krb5_data`, and `krb5_keyblock` without its encryption type.
     #[repr(C)]
     pub struct Data {
-        magic: i32,
-        length: u32,
-        data: *mut c_char,
+        pub magic: i32,
+        pub length: u32,
+        pub data: *mut c_char,
+    }
+
+    impl Data {
+        pub const EMPTY: Self = Self {
+            magic: 0,
+            length: 0,
+            data: std::ptr::null_mut(),
+        };
     }
 
     #[repr(C)]
     pub struct Creds {
         magic: i32,
-        client: Principal,
-        server: Principal,
+        pub client: Principal,
+        pub server: Principal,
         key_magic: i32,
         key_type: i32,
         key_length: u32,
@@ -65,40 +74,13 @@ mod ffi {
     const _: () = assert!(size_of::<Creds>() == 120);
     const _: () = assert!(std::mem::offset_of!(Creds, times) == 48);
 
-    #[repr(C)]
-    pub struct Buffer {
-        pub length: usize,
-        pub value: *mut c_void,
-    }
-
-    #[repr(C)]
-    pub struct Oid {
-        pub length: u32,
-        pub elements: *const c_void,
-    }
-
-    #[repr(C)]
-    pub struct KeyValue {
-        pub key: *const c_char,
-        pub value: *const c_char,
-    }
-
-    #[repr(C)]
-    pub struct KeyValues {
-        pub count: u32,
-        pub elements: *const KeyValue,
-    }
-
     pub const PREAUTH_FAILED: Code = -1_765_328_360;
     /// No host name lookups: the name in the flag is the name of the service.
     pub const NT_UNKNOWN: i32 = 0;
-    pub const GSS_COMPLETE: u32 = 0;
-    pub const GSS_CONTINUE: u32 = 1;
-    pub const GSS_INITIATE: c_int = 1;
-    pub const GSS_INDEFINITE: u32 = u32::MAX;
-    pub const GSS_CONF_AND_INTEG: u32 = 16 | 32;
-    pub const GSS_STATUS_MAJOR: c_int = 1;
-    pub const GSS_STATUS_MECH: c_int = 2;
+    pub const AP_OPTS_USE_SUBKEY: i32 = 1;
+    pub const AUTH_CONTEXT_DO_SEQUENCE: i32 = 4;
+    /// The checksum type of GSSAPI, whose content is not a checksum but flags (RFC 4121 §4.1.1).
+    pub const GSS_CHECKSUM: i32 = 0x8003;
 
     unsafe extern "C" {
         pub fn krb5_init_context(context: *mut Context) -> Code;
@@ -113,8 +95,6 @@ mod ffi {
             kind: i32,
             out: *mut Principal,
         ) -> Code;
-        pub fn krb5_unparse_name(context: Context, name: Principal, out: *mut *mut c_char) -> Code;
-        pub fn krb5_free_unparsed_name(context: Context, name: *mut c_char);
         pub fn krb5_free_principal(context: Context, principal: Principal);
         pub fn krb5_init_creds_init(
             context: Context,
@@ -146,68 +126,48 @@ mod ffi {
         ) -> Code;
         pub fn krb5_cc_initialize(context: Context, cache: Cache, client: Principal) -> Code;
         pub fn krb5_cc_store_cred(context: Context, cache: Cache, creds: *mut Creds) -> Code;
-        pub fn krb5_cc_get_full_name(context: Context, cache: Cache, out: *mut *mut c_char)
-        -> Code;
-        pub fn krb5_free_string(context: Context, text: *mut c_char);
         pub fn krb5_cc_destroy(context: Context, cache: Cache) -> Code;
-
-        /// `gss_OID`, a pointer to the descriptor.
-        pub static GSS_KRB5_NT_PRINCIPAL_NAME: *const Oid;
-        pub fn gss_import_name(
-            minor: *mut u32,
-            name: *const Buffer,
-            kind: *const Oid,
-            out: *mut GssName,
-        ) -> u32;
-        pub fn gss_release_name(minor: *mut u32, name: *mut GssName) -> u32;
-        pub fn gss_acquire_cred_from(
-            minor: *mut u32,
-            name: GssName,
-            lifetime: u32,
-            mechanisms: *mut c_void,
-            usage: c_int,
-            store: *const KeyValues,
-            out: *mut GssCred,
-            actual_mechanisms: *mut *mut c_void,
-            lifetime_out: *mut u32,
-        ) -> u32;
-        pub fn gss_release_cred(minor: *mut u32, cred: *mut GssCred) -> u32;
-        pub fn gss_init_sec_context(
-            minor: *mut u32,
-            cred: GssCred,
-            context: *mut GssContext,
-            target: GssName,
-            mechanism: *const Oid,
-            flags: u32,
-            lifetime: u32,
-            bindings: *mut c_void,
-            input: *const Buffer,
-            actual_mechanism: *mut *const Oid,
-            output: *mut Buffer,
-            flags_out: *mut u32,
-            lifetime_out: *mut u32,
-        ) -> u32;
-        pub fn gss_delete_sec_context(
-            minor: *mut u32,
-            context: *mut GssContext,
-            output: *mut Buffer,
-        ) -> u32;
-        pub fn gss_release_buffer(minor: *mut u32, buffer: *mut Buffer) -> u32;
-        pub fn gss_display_status(
-            minor: *mut u32,
-            status: u32,
-            kind: c_int,
-            mechanism: *const Oid,
-            more: *mut u32,
-            out: *mut Buffer,
-        ) -> u32;
+        pub fn krb5_get_credentials(
+            context: Context,
+            options: i32,
+            cache: Cache,
+            wanted: *mut Creds,
+            out: *mut *mut Creds,
+        ) -> Code;
+        pub fn krb5_free_creds(context: Context, creds: *mut Creds);
+        pub fn krb5_auth_con_init(context: Context, out: *mut AuthContext) -> Code;
+        pub fn krb5_auth_con_free(context: Context, exchange: AuthContext) -> Code;
+        pub fn krb5_auth_con_setflags(context: Context, exchange: AuthContext, flags: i32) -> Code;
+        pub fn krb5_auth_con_set_req_cksumtype(
+            context: Context,
+            exchange: AuthContext,
+            kind: i32,
+        ) -> Code;
+        pub fn krb5_mk_req_extended(
+            context: Context,
+            exchange: *mut AuthContext,
+            options: i32,
+            checksum: *mut Data,
+            ticket: *mut Creds,
+            out: *mut Data,
+        ) -> Code;
+        pub fn krb5_free_data_contents(context: Context, data: *mut Data);
     }
 }
 
-/// 1.3.6.1.5.5.2 in DER.
-const SPNEGO: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x02];
+/// 1.3.6.1.5.5.2 (SPNEGO) and 1.2.840.113554.1.2.2 (Kerberos) in DER.
+const SPNEGO: &[u8] = &[0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02];
+const KERBEROS: &[u8] = &[
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02,
+];
 
-/// A libkrb5 context. Shared by everything made from it, and used on one thread only.
+/// What GSSAPI puts in place of a checksum: the length and value of the hash of the channel
+/// bindings, of which there are none, and the flags for confidentiality, integrity and transfer.
+const GSS_FLAGS: [u8; 24] = [
+    16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x30, 0x01, 0, 0,
+];
+
+/// A libkrb5 context. Shared by everything made from it, and used by one thread at a time.
 struct Context(ffi::Context);
 
 impl Context {
@@ -244,8 +204,8 @@ impl Context {
         Ok(Principal(raw, Rc::clone(self)))
     }
 
-    /// The full principal name of a service, with the realm krb5.conf gives its host.
-    fn service_name(self: &Rc<Self>, service: &CStr, host: &CStr) -> Result<CString, Error> {
+    /// The principal of a service, in the realm krb5.conf gives its host.
+    fn service(self: &Rc<Self>, service: &CStr, host: &CStr) -> Result<Principal, Error> {
         let mut raw = ptr::null_mut();
         // SAFETY: the context is live, both names are NUL-terminated and `raw` can hold the result.
         self.check(unsafe {
@@ -257,17 +217,7 @@ impl Context {
                 &raw mut raw,
             )
         })?;
-        let principal = Principal(raw, Rc::clone(self));
-        let mut text = ptr::null_mut();
-        // SAFETY: context and principal are live and `text` can hold the result.
-        self.check(unsafe { ffi::krb5_unparse_name(self.0, principal.0, &raw mut text) })?;
-        // SAFETY: `text` is the NUL-terminated string just returned. It is freed once, after
-        // being copied.
-        Ok(unsafe {
-            let name = CStr::from_ptr(text).to_owned();
-            ffi::krb5_free_unparsed_name(self.0, text);
-            name
-        })
+        Ok(Principal(raw, Rc::clone(self)))
     }
 }
 
@@ -348,18 +298,18 @@ impl Cache {
         Ok(cache)
     }
 
-    fn name(&self) -> Result<CString, Error> {
+    /// Finds a ticket for `service`, or asks the KDC for one.
+    fn ticket(&self, client: &Principal, service: &Principal) -> Result<Ticket, Error> {
+        // SAFETY: `Creds` is plain integers and pointers, for which zero is a valid value.
+        let mut wanted: ffi::Creds = unsafe { std::mem::zeroed() };
+        (wanted.client, wanted.server) = (client.0, service.0);
         let mut raw = ptr::null_mut();
-        // SAFETY: context and cache are live and `raw` can hold the result.
-        let code = unsafe { ffi::krb5_cc_get_full_name(self.1.0, self.0, &raw mut raw) };
-        self.1.check(code)?;
-        // SAFETY: `raw` is the NUL-terminated string just returned. It is freed once, after
-        // being copied.
-        Ok(unsafe {
-            let name = CStr::from_ptr(raw).to_owned();
-            ffi::krb5_free_string(self.1.0, raw);
-            name
-        })
+        // SAFETY: the context, the cache and both principals are live. The call copies `wanted`,
+        // which does not own the principals, and `raw` can hold the result.
+        self.1.check(unsafe {
+            ffi::krb5_get_credentials(self.1.0, 0, self.0, &raw mut wanted, &raw mut raw)
+        })?;
+        Ok(Ticket(raw, Rc::clone(&self.1)))
     }
 }
 
@@ -371,145 +321,120 @@ impl Drop for Cache {
     }
 }
 
-/// A GSSAPI name.
-struct Name(ffi::GssName);
+/// A service ticket with its session key.
+struct Ticket(*mut ffi::Creds, Rc<Context>);
 
-impl Name {
-    fn principal(name: &CStr) -> Result<Self, String> {
-        let buffer = ffi::Buffer {
-            length: name.count_bytes(),
-            value: name.as_ptr().cast_mut().cast(),
-        };
+impl Ticket {
+    fn expires(&self) -> SystemTime {
+        // SAFETY: the ticket is live and only this value refers to it.
+        timestamp(unsafe { (*self.0).times.end })
+    }
+
+    /// Makes a new AP-REQ, as GSSAPI would for an exchange without mutual authentication.
+    fn request(&self) -> Result<Request, Error> {
+        let context = &self.1;
         let mut raw = ptr::null_mut();
-        // SAFETY: `buffer` describes `name`, which GSSAPI copies and does not write to. The name
-        // type is a constant of the library.
-        gss(|minor| unsafe {
-            ffi::gss_import_name(
-                minor,
-                &raw const buffer,
-                ffi::GSS_KRB5_NT_PRINCIPAL_NAME,
-                &raw mut raw,
-            )
-        })?;
-        Ok(Self(raw))
-    }
-}
-
-impl Drop for Name {
-    fn drop(&mut self) {
-        // SAFETY: the name is live and released once.
-        unsafe { ffi::gss_release_name(&mut 0, &raw mut self.0) };
-    }
-}
-
-/// GSSAPI credentials that read one ticket cache.
-struct Cred(ffi::GssCred);
-
-impl Cred {
-    fn from_cache(name: &CStr) -> Result<Self, String> {
-        let element = ffi::KeyValue {
-            key: c"ccache".as_ptr(),
-            value: name.as_ptr(),
+        // SAFETY: the context is live and `raw` can hold the result.
+        context.check(unsafe { ffi::krb5_auth_con_init(context.0, &raw mut raw) })?;
+        let mut exchange = AuthContext(raw, Rc::clone(context));
+        let mut flags = GSS_FLAGS;
+        let mut checksum = ffi::Data {
+            magic: 0,
+            length: 24,
+            data: flags.as_mut_ptr().cast(),
         };
-        let store = ffi::KeyValues {
-            count: 1,
-            elements: &raw const element,
-        };
-        let mut raw = ptr::null_mut();
-        // SAFETY: `store` and the strings it points to outlive the call, which copies them. The
-        // null arguments ask for the defaults.
-        gss(|minor| unsafe {
-            ffi::gss_acquire_cred_from(
-                minor,
-                ptr::null_mut(),
-                ffi::GSS_INDEFINITE,
-                ptr::null_mut(),
-                ffi::GSS_INITIATE,
-                &raw const store,
-                &raw mut raw,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        })?;
-        Ok(Self(raw))
+        let mut out = Request(ffi::Data::EMPTY, Rc::clone(context));
+        // SAFETY: context, exchange and ticket are live, `checksum` describes `flags`, which the
+        // call only reads, and `out` can hold the result.
+        unsafe {
+            context.check(ffi::krb5_auth_con_setflags(
+                context.0,
+                exchange.0,
+                ffi::AUTH_CONTEXT_DO_SEQUENCE,
+            ))?;
+            context.check(ffi::krb5_auth_con_set_req_cksumtype(
+                context.0,
+                exchange.0,
+                ffi::GSS_CHECKSUM,
+            ))?;
+            context.check(ffi::krb5_mk_req_extended(
+                context.0,
+                &raw mut exchange.0,
+                ffi::AP_OPTS_USE_SUBKEY,
+                &raw mut checksum,
+                self.0,
+                &raw mut out.0,
+            ))?;
+        }
+        Ok(out)
     }
 }
 
-impl Drop for Cred {
+impl Drop for Ticket {
     fn drop(&mut self) {
-        // SAFETY: the credentials are live and released once.
-        unsafe { ffi::gss_release_cred(&mut 0, &raw mut self.0) };
+        // SAFETY: the ticket came from this context and is freed once.
+        unsafe { ffi::krb5_free_creds(self.1.0, self.0) };
     }
 }
 
-/// Memory that GSSAPI allocated.
-struct Output(ffi::Buffer);
+/// The state of one exchange with a service.
+struct AuthContext(ffi::AuthContext, Rc<Context>);
 
-impl Output {
-    fn new() -> Self {
-        Self(ffi::Buffer {
-            length: 0,
-            value: ptr::null_mut(),
-        })
+impl Drop for AuthContext {
+    fn drop(&mut self) {
+        // SAFETY: the state came from this context and is freed once.
+        unsafe { ffi::krb5_auth_con_free(self.1.0, self.0) };
     }
+}
 
+/// An AP-REQ that libkrb5 allocated.
+struct Request(ffi::Data, Rc<Context>);
+
+impl Request {
     fn bytes(&self) -> &[u8] {
-        if self.0.value.is_null() {
+        if self.0.data.is_null() {
             return &[];
         }
-        // SAFETY: GSSAPI set `value` to `length` bytes that live until they are released, which
-        // needs `self` to be dropped.
-        unsafe { std::slice::from_raw_parts(self.0.value.cast(), self.0.length) }
+        // SAFETY: libkrb5 set `data` to `length` bytes that live until they are freed, which needs
+        // `self` to be dropped.
+        unsafe { std::slice::from_raw_parts(self.0.data.cast(), self.0.length as usize) }
     }
 }
 
-impl Drop for Output {
+impl Drop for Request {
     fn drop(&mut self) {
-        // SAFETY: the buffer is empty or was filled by GSSAPI, and is released once.
-        unsafe { ffi::gss_release_buffer(&mut 0, &raw mut self.0) };
+        // SAFETY: the data is empty or came from libkrb5, and is freed once.
+        unsafe { ffi::krb5_free_data_contents(self.1.0, &raw mut self.0) };
     }
 }
 
-/// Runs a GSSAPI call, turning a failure into the library's text.
-fn gss(call: impl FnOnce(*mut u32) -> u32) -> Result<(), String> {
-    let mut minor = 0;
-    let major = call(&raw mut minor);
-    if matches!(major, ffi::GSS_COMPLETE | ffi::GSS_CONTINUE) {
-        return Ok(());
+/// One DER element, whose content is the concatenation of `parts`.
+fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let length: usize = parts.iter().map(|part| part.len()).sum();
+    let mut out = Vec::with_capacity(length + 6);
+    out.push(tag);
+    let bytes = length.to_be_bytes();
+    let digits = &bytes[bytes.iter().take_while(|&&b| b == 0).count()..];
+    if length >= 0x80 {
+        out.push(0x80 | u8::try_from(digits.len()).unwrap_or_default());
+        out.extend_from_slice(digits);
+    } else {
+        out.push(bytes[bytes.len() - 1]);
     }
-    let mut text = status_text(major, ffi::GSS_STATUS_MAJOR);
-    if minor != 0 {
-        text = format!("{text}: {}", status_text(minor, ffi::GSS_STATUS_MECH));
+    for part in parts {
+        out.extend_from_slice(part);
     }
-    Err(text)
+    out
 }
 
-fn status_text(status: u32, kind: c_int) -> String {
-    let mut parts = Vec::new();
-    let mut more = 0;
-    loop {
-        let mut out = Output::new();
-        // SAFETY: every pointer is to a live local, and a null mechanism means the default.
-        let major = unsafe {
-            ffi::gss_display_status(
-                &mut 0,
-                status,
-                kind,
-                ptr::null(),
-                &raw mut more,
-                &raw mut out.0,
-            )
-        };
-        if major != ffi::GSS_COMPLETE {
-            parts.push(format!("status {status:#x}"));
-            break;
-        }
-        parts.push(String::from_utf8_lossy(out.bytes()).into_owned());
-        if more == 0 {
-            break;
-        }
-    }
-    parts.join(", ")
+/// Wraps an AP-REQ in a Kerberos token (RFC 4121 §4.1) and that in a `NegTokenInit` that offers
+/// only Kerberos (RFC 4178 §4.2.1).
+fn first_token(request: &[u8]) -> Vec<u8> {
+    let kerberos = der(0x60, &[KERBEROS, &[0x01, 0x00], request]);
+    let offered = der(0xa0, &[&der(0x30, &[KERBEROS])]);
+    let token = der(0xa2, &[&der(0x04, &[&kerberos])]);
+    let init = der(0xa0, &[&der(0x30, &[&offered, &token])]);
+    der(0x60, &[SPNEGO, &init])
 }
 
 /// Logs one user in with a password.
@@ -598,15 +523,13 @@ impl Login for Kerberos {
         })?;
 
         let times = creds.0.times;
-        let cache = Cache::holding(&mut creds, &client)?;
-        let cred = Cred::from_cache(&cache.name()?).map_err(LoginError::Failed)?;
-        let service = context.service_name(&self.service, &self.host)?;
-        let target = Name::principal(&service).map_err(LoginError::Failed)?;
+        let refresh_at = refresh_deadline(timestamp(times.auth), timestamp(times.end));
         Ok(KerberosTickets {
-            cred,
-            target,
-            refresh_at: refresh_deadline(timestamp(times.auth), timestamp(times.end)),
-            _cache: cache,
+            cache: Cache::holding(&mut creds, &client)?,
+            service: context.service(&self.service, &self.host)?,
+            client,
+            ticket: None,
+            refresh_at,
         })
     }
 }
@@ -616,12 +539,14 @@ fn timestamp(seconds: i32) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(seconds.cast_unsigned().into())
 }
 
-/// The tickets of one login. Fields are dropped in order: the credentials before their cache.
+/// The tickets of one login.
 pub struct KerberosTickets {
-    cred: Cred,
-    target: Name,
+    cache: Cache,
+    client: Principal,
+    service: Principal,
+    /// The service ticket, once it has been needed.
+    ticket: Option<Ticket>,
     refresh_at: SystemTime,
-    _cache: Cache,
 }
 
 impl Tickets for KerberosTickets {
@@ -630,43 +555,18 @@ impl Tickets for KerberosTickets {
     }
 
     /// Makes the first token of a SPNEGO exchange. The service ticket is fetched the first time
-    /// and comes from the cache after that.
+    /// and used again until it expires.
     fn token(&mut self) -> Result<Vec<u8>, String> {
-        let mechanism = ffi::Oid {
-            length: 6,
-            elements: SPNEGO.as_ptr().cast(),
+        let valid = |ticket: &Ticket| SystemTime::now() < ticket.expires();
+        let ticket = match self.ticket.take().filter(valid) {
+            Some(ticket) => ticket,
+            None => self
+                .cache
+                .ticket(&self.client, &self.service)
+                .map_err(|e| e.message)?,
         };
-        let mut context = ptr::null_mut();
-        let mut output = Output::new();
-        // SAFETY: credentials, target and mechanism are live for the call. `context` starts null,
-        // which asks for a new exchange, and `output` is empty. Null arguments mean the defaults.
-        let result = gss(|minor| unsafe {
-            ffi::gss_init_sec_context(
-                minor,
-                self.cred.0,
-                &raw mut context,
-                self.target.0,
-                &raw const mechanism,
-                ffi::GSS_CONF_AND_INTEG,
-                0,
-                ptr::null_mut(),
-                ptr::null(),
-                ptr::null_mut(),
-                &raw mut output.0,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        });
-        if !context.is_null() {
-            // SAFETY: the context is live and deleted once. The server's answer is not checked,
-            // so nothing needs it after this.
-            unsafe { ffi::gss_delete_sec_context(&mut 0, &raw mut context, ptr::null_mut()) };
-        }
-        result?;
-        match output.bytes() {
-            [] => Err("GSSAPI returned an empty token".into()),
-            token => Ok(token.to_vec()),
-        }
+        let request = self.ticket.insert(ticket).request();
+        Ok(first_token(request.map_err(|e| e.message)?.bytes()))
     }
 }
 
@@ -705,5 +605,32 @@ mod tests {
             message: String::new(),
         });
         assert!(matches!(error, LoginError::Rejected(m) if m.contains("KDC_ERR_PREAUTH_FAILED")));
+    }
+    #[test]
+    fn the_wrapping_of_a_token_is_der_whatever_its_length() {
+        // Checked by hand against RFC 4178 §4.2.1.
+        let expected = [
+            &[0x60, 0x33][..],
+            SPNEGO,
+            &[0xa0, 0x29, 0x30, 0x27, 0xa0, 0x0d, 0x30, 0x0b],
+            KERBEROS,
+            &[0xa2, 0x16, 0x04, 0x14, 0x60, 0x12],
+            KERBEROS,
+            &[0x01, 0x00],
+            b"AP-RE",
+        ]
+        .concat();
+        assert_eq!(first_token(b"AP-RE"), expected);
+
+        for (length, header) in [
+            (0x7f, &[0x04, 0x7f][..]),
+            (0x80, &[0x04, 0x81, 0x80]),
+            (0xff, &[0x04, 0x81, 0xff]),
+            (0x100, &[0x04, 0x82, 0x01, 0x00]),
+            (0x1_0000, &[0x04, 0x83, 0x01, 0x00, 0x00]),
+        ] {
+            let element = der(0x04, &[&vec![7; length]]);
+            assert_eq!(element[..element.len() - length], *header);
+        }
     }
 }
