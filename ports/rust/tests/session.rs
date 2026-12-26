@@ -730,11 +730,15 @@ async fn an_answer_before_the_whole_body_ends_the_client_connection() {
     client.write_all(head.as_bytes()).await.expect("send head");
     // The body looks like requests, in case the proxy takes its rest for some.
     let part = "GET http://smuggled.test/ HTTP/1.1\r\nHost: smuggled.test\r\n\r\n".repeat(1000);
-    while client.write_all(part.as_bytes()).await.is_ok() {}
+    // Once only: to write until it fails would invite a reset, which can destroy the answer.
+    client.write_all(part.as_bytes()).await.expect("send part");
     let (answer, _) = client.read_to_eof().await;
     let answer = String::from_utf8_lossy(&answer);
-    let answers = answer.lines().filter(|line| line.starts_with("HTTP/1.1 "));
-    assert!(answers.count() <= 1, "{answer}");
+    let answers: Vec<_> = answer
+        .lines()
+        .filter(|line| line.starts_with("HTTP/1.1 "))
+        .collect();
+    assert_eq!(answers, ["HTTP/1.1 413 Too Large"], "{answer}");
 }
 
 #[tokio::test]

@@ -149,6 +149,17 @@ async fn hints_do_not_stand_in_for_the_continue_a_client_waits_for() {
     );
 }
 
+/// There is no body to wait for, so the connections are as good as after any other request.
+#[tokio::test(start_paused = true)]
+async fn an_empty_body_is_not_waited_for() {
+    let ((_client, near), (mut far, server)) = (duplex(4096), duplex(4096));
+    far.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    let result = post(0, true, near, server).await;
+    assert!(matches!(result, Ok(true)), "{result:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_client_that_breaks_off_its_upload_still_gets_the_whole_answer() {
     let ((mut client, near), (mut far, server)) = (duplex(4096), duplex(4096));

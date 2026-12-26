@@ -27,13 +27,12 @@ fn a_typed_password_is_prompted_for_and_not_shown() {
     let config =
         std::env::temp_dir().join(format!("spnego-proxy-prompt-{}.conf", std::process::id()));
     std::fs::write(&config, "[libdefaults]\n default_realm = A.TEST\n").expect("write krb5.conf");
-    let command = format!(
-        "exec {} -addr 127.0.0.1:0 -proxy 127.0.0.1:9 -user u -realm A.TEST -config {}",
-        env!("CARGO_BIN_EXE_spnego-proxy"),
-        config.display()
-    );
+    // `script` hands this to a shell, so the paths go through the environment.
+    let command = "exec \"$PROXY\" -addr 127.0.0.1:0 -proxy 127.0.0.1:9 -user u -realm A.TEST -config \"$KRB5\"";
     let mut terminal = Command::new("script")
-        .args(["-qec", &command, "/dev/null"])
+        .args(["-qec", command, "/dev/null"])
+        .env("PROXY", env!("CARGO_BIN_EXE_spnego-proxy"))
+        .env("KRB5", &config)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

@@ -84,7 +84,7 @@ where
             Coding::Identity
         };
         let mut source = Source::heard_by(&mut client_read, client.1, &patience);
-        if terms.expects_continue && framing != Framing::None {
+        if terms.expects_continue && !matches!(framing, Framing::None | Framing::Length(0)) {
             // The server's turn: it may not keep the client waiting for longer than the limit.
             out.flush().await.map_err(CopyError::Write)?;
             patience.set(Progress::AwaitingContinue(Instant::now()));
