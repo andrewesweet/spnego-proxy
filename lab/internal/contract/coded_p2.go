@@ -846,7 +846,13 @@ func runLog4(ctx context.Context, cc *CaseContext) error {
 		"HTTP/1.1 200 OK\r\nX-Evil: foo\x07bar\r\nContent-Length: 0\r\n\r\n",
 		testGET, 502)
 	if stderr != "" {
-		checkLog("malformed-header", []byte(stderr), "malformed upstream response header", "ERROR",
+		// Which parser stage rejects the octet is not judged (STD-E6), so
+		// either stage's event will do.
+		msg, level := "malformed upstream response header", "ERROR"
+		if strings.Contains(stderr, "unparseable upstream response") {
+			msg, level = "unparseable upstream response", "WARN"
+		}
+		checkLog("malformed-header", []byte(stderr), msg, level,
 			"error", "error_type", "client_addr", "upstream_addr")
 	}
 
@@ -1308,15 +1314,15 @@ func init() {
 		Run: func(ctx context.Context, cc *CaseContext) error { return runM3UDP(ctx, cc) }})
 	registerCoded(CodedCase{ID: "forwarded-2-unique-ids", Catalogue: "FEAT-FORWARDED-2", Catches: "Forwarded id malformed, not _ + 8 lowercase hex, or repeated across requests", Parallel: true, Run: runForwarded2IDs})
 	registerCoded(CodedCase{ID: "limits-2-read-timeout-streaming", Catalogue: "FEAT-LIMITS-2", Catches: "no read timeout, timeout during a body, buffered body, or an artificial small header cap", Run: runLimits2})
-	registerCoded(CodedCase{ID: "log-1-json-stderr", Catalogue: "FEAT-LOG-1", Catches: "human text on stderr, missing time/level/msg, DEBUG without -debug, or stdout noise", Run: runLog1})
-	registerCoded(CodedCase{ID: "log-2-startup-fields", Catalogue: "FEAT-LOG-2", Catches: "startup/listening/noproxy/insecure TLS log fields or max_conns presence wrong", Run: runLog2})
-	registerCoded(CodedCase{ID: "log-4-event-fields", Catalogue: "FEAT-LOG-4", Catches: "response error, TE/CL conflict, or tunnel idle log message/level/fields wrong", Run: runLog4})
-	registerCoded(CodedCase{ID: "log-5-breaker-states", Catalogue: "FEAT-LOG-5", Catches: "circuit breaker state change Warn log missing or wrong name/from/to", Run: runLog5})
-	registerCoded(CodedCase{ID: "log-7-shutdown-events", Catalogue: "FEAT-LOG-7", Catches: "shutdown/drain logs missing, wrong level, or out of order", Run: runLog7})
-	registerCoded(CodedCase{ID: "log-8-accept-errors", Catalogue: "FEAT-LOG-8", Catches: "accept error log fields or retry_in backoff wrong, or shutdown does not interrupt wait", Run: func(ctx context.Context, cc *CaseContext) error {
+	registerCoded(CodedCase{ID: "log-1-json-stderr", Parallel: true, Catalogue: "FEAT-LOG-1", Catches: "human text on stderr, missing time/level/msg, DEBUG without -debug, or stdout noise", Run: runLog1})
+	registerCoded(CodedCase{ID: "log-2-startup-fields", Parallel: true, Catalogue: "FEAT-LOG-2", Catches: "startup/listening/noproxy/insecure TLS log fields or max_conns presence wrong", Run: runLog2})
+	registerCoded(CodedCase{ID: "log-4-event-fields", Parallel: true, Catalogue: "FEAT-LOG-4", Catches: "response error, TE/CL conflict, or tunnel idle log message/level/fields wrong", Run: runLog4})
+	registerCoded(CodedCase{ID: "log-5-breaker-states", Parallel: true, Catalogue: "FEAT-LOG-5", Catches: "circuit breaker state change Warn log missing or wrong name/from/to", Run: runLog5})
+	registerCoded(CodedCase{ID: "log-7-shutdown-events", Parallel: true, Catalogue: "FEAT-LOG-7", Catches: "shutdown/drain logs missing, wrong level, or out of order", Run: runLog7})
+	registerCoded(CodedCase{ID: "log-8-accept-errors", Parallel: true, Catalogue: "FEAT-LOG-8", Catches: "accept error log fields or retry_in backoff wrong, or shutdown does not interrupt wait", Run: func(ctx context.Context, cc *CaseContext) error {
 		return runAcceptBackoff(ctx, cc, false)
 	}})
-	registerCoded(CodedCase{ID: "limits-3-accept-backoff", Catalogue: "FEAT-LIMITS-3", Catches: "accept backoff intervals wrong, no reset after success, or cancellation not interrupting wait", Run: func(ctx context.Context, cc *CaseContext) error {
+	registerCoded(CodedCase{ID: "limits-3-accept-backoff", Parallel: true, Catalogue: "FEAT-LIMITS-3", Catches: "accept backoff intervals wrong, no reset after success, or cancellation not interrupting wait", Run: func(ctx context.Context, cc *CaseContext) error {
 		return runAcceptBackoff(ctx, cc, true)
 	}})
 }
