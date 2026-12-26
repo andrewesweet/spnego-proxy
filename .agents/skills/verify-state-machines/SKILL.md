@@ -223,7 +223,7 @@ is abstract, except that the code's urgent close of idle connections happens
 before any deadline passes.
 
 Covers `internal/proxy/server.go` (`Serve`: the accept goroutine with its
-backoff, the `<-acceptDone` wait before `wg.Wait`, the drain timeout),
+session slots and backoff, the `<-acceptDone` wait before `wg.Wait`, the drain timeout),
 `internal/proxy/forward.go` (`handleClientCtx`, `readRequest`, which discards a
 request read after shutdown began, and `writeResponse`, which ends a busy
 connection after its response), and `main.go`'s signal handling.
@@ -232,6 +232,9 @@ connection after its response), and `main.go`'s signal handling.
   waiting. Holds in the code config.
 - `DrainSkipsIdle` — shutdown waits only for requests in flight, never for a
   read deadline on a connection sitting idle between requests.
+- `SessionsBounded` — no more than `-max-conns` sessions run at once.
+- `ShutdownNotHeldBySlots` — an accept loop waiting for a free session slot can
+  stop at shutdown although no session ends.
 
 Configs: `Serve.cfg` (the code; all rules hold), `ServeSabotageNoIdleClose.cfg`
 (deliberately broken: only the idle-connection close removed; shutdown still
@@ -239,7 +242,9 @@ stops admission, discards requests read after it began, and ends busy connection
 after their responses, which isolates the ecd1990 idle-close behaviour —
 `DrainSkipsIdle` must break),
 `ServeSabotageNoAcceptDone.cfg` (deliberately broken: the `<-acceptDone` wait
-removed, where `NoAddAfterWait` must break).
+removed, where `NoAddAfterWait` must break),
+`ServeSabotageSlotIgnoresShutdown.cfg` (deliberately broken: the wait for a
+session slot ignores shutdown, where `ShutdownNotHeldBySlots` must break).
 
 ### m5-direct-loop — `DirectLoop.tla`
 
@@ -376,8 +381,8 @@ For the current user-facing contract, see
   against the real proxy are not committed here.
 - **Parsing.** Request, response, host and `-noproxy` parsing is left to the
   fuzz targets (see `CONTRIBUTING.md`).
-- **The macOS GSS provider**, upstream TLS, the dial paths, the
-  `-max-conns` session slots and the Windows build.
+- **The macOS GSS provider**, upstream TLS, the dial paths and the
+  Windows build.
 - **The accept-error backoff**: the accept loop waits out an exponential
   backoff between failed accepts (server.go); m4 treats the loop's retry as
   one step and does not model the backoff timing.
