@@ -183,6 +183,7 @@ func (r *runner) runS1(ctx context.Context, c Contestant, budget int, mask strin
 	row.Scheduled = gen.Scheduled
 	row.Missed = gen.Missed
 	row.Unfinished = gen.Unfinished
+	row.StallsOver100ms = gen.StallsOver100ms
 	upReq := m.upAfter.Requests - m.upBefore.Requests
 	upConn := m.upAfter.Connects - m.upBefore.Connects
 	row.UpstreamCount = upReq
@@ -256,6 +257,7 @@ func (r *runner) runS2(ctx context.Context, c Contestant, budget int, mask strin
 	row.Scheduled = gen.Scheduled
 	row.Missed = gen.Missed
 	row.Unfinished = gen.Unfinished
+	row.StallsOver100ms = gen.StallsOver100ms
 	upReq := m.upAfter.Requests - m.upBefore.Requests
 	upConn := m.upAfter.Connects - m.upBefore.Connects
 	row.UpstreamCount = upReq
@@ -319,6 +321,7 @@ func (r *runner) runS4(ctx context.Context, c Contestant, budget int, mask strin
 	row.Scheduled = int64(cfg.Tunnels)
 	row.Missed = gen.Missed
 	row.Unfinished = gen.Unfinished
+	row.StallsOver100ms = gen.StallsOver100ms
 	upReq := m.upAfter.Requests - m.upBefore.Requests
 	upConn := m.upAfter.Connects - m.upBefore.Connects
 	upIn := m.upAfter.BytesIn - m.upBefore.BytesIn

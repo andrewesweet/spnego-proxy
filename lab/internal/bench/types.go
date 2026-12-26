@@ -167,6 +167,7 @@ type Row struct {
 	Scheduled           int64              `json:"scheduled"`
 	Missed              int64              `json:"missed"`
 	Unfinished          int64              `json:"unfinished"`
+	StallsOver100ms     int64              `json:"stalls_over_100ms"`
 	UpstreamCount       int64              `json:"upstream_count"`
 	GeneratorCount      int64              `json:"generator_count"`
 	Violations          int64              `json:"violations"`

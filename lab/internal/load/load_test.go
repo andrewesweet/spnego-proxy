@@ -189,6 +189,7 @@ type echoOpts struct {
 	statusBad      bool
 	corrupt        bool
 	closeAfterOpen time.Duration
+	echoDelay      time.Duration
 }
 
 type echoServer struct {
@@ -246,6 +247,9 @@ func (s *echoServer) handle(conn net.Conn) {
 	}
 	if s.opts.closeAfterOpen > 0 {
 		time.AfterFunc(s.opts.closeAfterOpen, func() { _ = conn.Close() })
+	}
+	if s.opts.echoDelay > 0 {
+		time.Sleep(s.opts.echoDelay)
 	}
 	if s.opts.corrupt {
 		buf := make([]byte, 32*1024)

@@ -80,6 +80,7 @@ type Config struct {
 	// Internal hooks used by S6 to start and stop its background readers.
 	preSchedule  func()
 	postSchedule func()
+	stalls       *stallTracker
 }
 
 // Event is a phase notification used by the runner (notably S5 memory

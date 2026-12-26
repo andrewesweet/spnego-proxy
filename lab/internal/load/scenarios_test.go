@@ -567,3 +567,65 @@ func TestS5burstOpensAllTunnelsAtOnce(t *testing.T) {
 		t.Fatalf("S5burst open latency = %+v last=%g", res.OpenLatency, res.LastOpenMs)
 	}
 }
+
+func TestS1StallCountsGapsNotSlowRequests(t *testing.T) {
+	srv := startSCServer(t, "", 120*time.Millisecond, false)
+	cfg := baseConfig(ModeS1, srv.addr())
+	cfg.Rate = 100
+	cfg.Duration = 600 * time.Millisecond
+	cfg.Conns = 4
+	cfg.BodySize = 1024
+	cfg.Timeout = 2 * time.Second
+	cfg.Drain = 500 * time.Millisecond
+	res, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Success < 8 {
+		t.Fatalf("success = %d, want enough completions", res.Success)
+	}
+	if res.StallsOver100ms <= 0 || res.StallsOver100ms >= res.Success {
+		t.Fatalf("stalls = %d with success = %d; want gap count above zero and below the slow request count",
+			res.StallsOver100ms, res.Success)
+	}
+}
+
+func TestS2StallCountsCompletionGaps(t *testing.T) {
+	srv := startEchoServer(t, echoOpts{echoDelay: 120 * time.Millisecond})
+	cfg := baseConfig(ModeS2, srv.addr())
+	cfg.Rate = 50
+	cfg.Duration = 500 * time.Millisecond
+	cfg.Workers = 4
+	cfg.BodySize = 64
+	cfg.Timeout = 2 * time.Second
+	cfg.Drain = 500 * time.Millisecond
+	res, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Success < 4 {
+		t.Fatalf("success = %d", res.Success)
+	}
+	if res.StallsOver100ms <= 0 || res.StallsOver100ms >= res.Success {
+		t.Fatalf("stalls = %d with success = %d", res.StallsOver100ms, res.Success)
+	}
+}
+
+func TestS4StallCountsByteGaps(t *testing.T) {
+	srv := startEchoServer(t, echoOpts{echoDelay: 150 * time.Millisecond})
+	cfg := baseConfig(ModeS4, srv.addr())
+	cfg.Tunnels = 2
+	cfg.Bytes = 64 << 10
+	cfg.Chunk = 8 << 10
+	cfg.Timeout = 2 * time.Second
+	res, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Success != 2 {
+		t.Fatalf("S4 success = %d, errors=%+v", res.Success, res.Errors)
+	}
+	if res.StallsOver100ms <= 0 {
+		t.Fatalf("S4 byte stall gaps = %d, want at least one", res.StallsOver100ms)
+	}
+}

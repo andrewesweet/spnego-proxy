@@ -49,6 +49,7 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   that failed twice; after a failed confirmation it steps down, then searches up again once a
   lower rate is confirmed. No untried rate is reported as a limit. `capacity.jsonl` keeps every
   error class beside totals.
+- S1 and S2 record gaps over 100 ms without a completed request, and S4 records gaps over 100 ms without any byte moved; every row carries `stalls_over_100ms`.
 - S7 steps open-loop S1 load through 0.5x, 1x, 1.5x and 2x the slowest contestant's S1
   capacity, then back to 0.5x. Arrivals use up to 512 connections; one that finds no free
   connection within 50 ms is counted as not_offered and dropped by the generator. Each step
