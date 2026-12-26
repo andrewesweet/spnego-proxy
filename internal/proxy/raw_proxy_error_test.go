@@ -59,7 +59,9 @@ func assertExactProxyError(t *testing.T, raw []byte, wantStatus int, wantProxySt
 	if got := header.Get(headerContentLength); got != wantContentLength {
 		t.Errorf("Content-Length = %q, want %q", got, wantContentLength)
 	}
-	assertHeaderAbsent(t, header, headerProxyAuthenticate)
+	if len(header) != 4 {
+		t.Errorf("header = %v, want only the four fields above", header)
+	}
 	if body != wantBody {
 		t.Errorf("body = %q, want %q", body, wantBody)
 	}

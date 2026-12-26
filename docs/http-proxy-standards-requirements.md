@@ -94,7 +94,7 @@ Defined error types relevant to spnego-proxy:
 | `connection_terminated` | Connection closed prematurely | 502 | §2.3.2.6 |
 | `dns_error` | DNS resolution failure | 502 | §2.3.2.9 |
 | `dns_timeout` | DNS resolution timed out | 504 | §2.3.2.10 |
-| `proxy_internal_error` | Internal proxy error | 500 | §2.3.2.12 |
+| `proxy_internal_error` | Internal proxy error | 500; 502 when authentication to the upstream fails (B3) | §2.3.2.12 |
 | `proxy_loop_detected` | Request loop detected | 502 | §2.3.2.8 |
 | `proxy_configuration_error` | Proxy misconfigured | 500 | §2.3.2.13 |
 | `http_request_error` | Malformed request | 400 | §2.3.2.16 |
