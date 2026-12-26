@@ -424,6 +424,10 @@ async fn a_server_that_breaks_the_rules_loses_its_connection() {
             ("CONNECT", "HTTP/1.1 101 Switching Protocols\r\n\r\n"),
             (
                 "GET",
+                "HTTP/1.0 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "GET",
                 "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n2\r\nok\r\n0\r\n\r\n",
             ),
         ] {
@@ -475,7 +479,8 @@ async fn a_transfer_encoding_in_http_10_ends_the_server_connection_even_without_
             .write_all(request.repeat(2).as_bytes())
             .await
             .expect("send");
-        let (all, _) = client.read_to_eof().await;
+        let (all, error) = client.read_to_eof().await;
+        assert!(error.is_none(), "{error:?}");
         let all = String::from_utf8_lossy(&all);
         assert!(all.starts_with(&format!("HTTP/1.1 {status}\r\n")), "{all}");
         assert!(all.contains("Connection: close\r\n"), "{all}");

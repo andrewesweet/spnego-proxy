@@ -179,6 +179,13 @@ where
             }
             return Ok(head);
         }
+        // RFC 9112 §6.1. Such a server connection must end, whatever the final response says.
+        if head.version == Version::Http10 && head.fields.contains("Transfer-Encoding") {
+            return Err(Failure::Answer(
+                ProxyError::UnparseableResponse,
+                "an HTTP/1.0 interim response has a Transfer-Encoding".into(),
+            ));
+        }
         if head.status == 100 {
             patience.may_send();
         }
