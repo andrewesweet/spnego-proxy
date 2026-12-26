@@ -1,19 +1,21 @@
 # expected: STD-E6 FEAT-ERRORS-12
 --- a/internal/proxy/response.go
 +++ b/internal/proxy/response.go
-@@ -2,6 +2,7 @@
+@@ -1,7 +1,9 @@
+ package proxy
  
  import (
- 	"bufio"
 +	"bytes"
  	"errors"
- 	"fmt"
- 	"io"
-@@ -153,7 +154,100 @@
- // On Content-Length errors it returns errContentLengthInvalid so the caller
++	"io"
+ 	"log/slog"
+ 	"net"
+ 	"net/http"
+@@ -167,7 +169,100 @@ func readUpstreamResponse(upstreamReader *headReader, req *http.Request, pseudon
  // can send a 502. Other parse failures are returned unchanged for callers to
- // pass to handleUpstreamResponseError.
-+func upstreamHeadHasForbiddenOctet(r *bufio.Reader) bool {
+ // pass to classifyResponseError. The body of a rejected response is not closed,
+ // because Close reads it to its end; the caller closes the connection.
++func upstreamHeadHasForbiddenOctet(r *headReader) bool {
 +	var head []byte
 +	for i := 1; i <= r.Size(); i++ {
 +		b, err := r.Peek(i)
@@ -48,7 +50,7 @@
 +
 +// readLenientUpstreamResponse parses a response head without rejecting
 +// forbidden control octets in header values, relaying them downstream.
-+func readLenientUpstreamResponse(r *bufio.Reader, req *http.Request, pseudonym string) (*http.Response, error) {
++func readLenientUpstreamResponse(r *headReader, req *http.Request, pseudonym string) (*http.Response, error) {
 +	line, err := r.ReadString('\n')
 +	if err != nil {
 +		return nil, err
@@ -103,10 +105,10 @@
 +	return resp, nil
 +}
 +
- func readUpstreamResponse(upstreamReader *bufio.Reader, req *http.Request, pseudonym string) (*http.Response, error) {
+ func readForwardableResponse(upstreamReader *headReader, req *http.Request, pseudonym string) (*http.Response, error) {
 +	if upstreamHeadHasForbiddenOctet(upstreamReader) {
 +		return readLenientUpstreamResponse(upstreamReader, req, pseudonym)
 +	}
- 	resp, err := http.ReadResponse(upstreamReader, req)
+ 	resp, err := upstreamReader.readResponse(req)
  	if err != nil {
  		// E2 (RFC 9112 §6.1): Go's ReadResponse rejects responses
