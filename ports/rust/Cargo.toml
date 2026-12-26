@@ -44,6 +44,10 @@ proptest = "1"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio = { version = "1.55", features = ["test-util"] }
 
+[profile.release]
+codegen-units = 1
+lto = "fat"
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
