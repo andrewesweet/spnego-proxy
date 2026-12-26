@@ -145,6 +145,8 @@ fn an_invalid_host_is_refused_whatever_the_target_says() {
     assert!(parse_request(&unused.into()).is_ok());
     let old = "GET http://a.test/ HTTP/1.0\r\n\r\n";
     assert!(parse_request(&old.into()).is_ok());
+    let tunnel = "CONNECT a.test:443 HTTP/1.0\r\n\r\n";
+    assert!(parse_request(&tunnel.into()).is_ok());
 }
 
 #[test]

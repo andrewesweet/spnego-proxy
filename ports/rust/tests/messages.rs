@@ -69,28 +69,51 @@ async fn a_request_without_one_valid_host_gets_400_and_goes_nowhere() {
         }
         assert_eq!(route.server.connection_count(), 0);
 
-        let mut client = Wire::connect(route.proxy.addr).await;
-        let old = format!("GET http://{host}/ HTTP/1.0\r\n\r\n");
-        client.write_all(old.as_bytes()).await.expect("send");
-        assert_eq!(read_response(&mut client).await.status(), 200);
+        // HTTP/1.0 has no such rule, but then the target must name the server.
+        for (target, status) in [(format!("http://{host}/"), 200), ("/".into(), 400)] {
+            let mut client = Wire::connect(route.proxy.addr).await;
+            let old = format!("GET {target} HTTP/1.0\r\n\r\n");
+            client.write_all(old.as_bytes()).await.expect("send");
+            assert_eq!(read_response(&mut client).await.status(), status);
+        }
         assert_eq!(route.server.request_count(), 1);
     }
 }
 
-/// STD-C8 again: the 400 is owed to any request, and not only to the first on a connection.
+/// FEAT-KEEPALIVE-3.
 #[tokio::test]
-async fn a_later_request_without_a_host_gets_its_400_too() {
-    let route = route(false, ok).await;
-    let mut client = Wire::connect(route.proxy.addr).await;
-    client
-        .write_all(
-            b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\nGET http://a.test/ HTTP/1.1\r\n\r\n",
-        )
-        .await
-        .expect("send");
-    assert_eq!(read_response(&mut client).await.status(), 200);
-    assert_eq!(read_response(&mut client).await.status(), 400);
-    assert_eq!(route.server.request_count(), 1);
+async fn a_later_request_gets_a_400_if_it_is_malformed_and_silence_if_it_never_arrives() {
+    let server = spawn_server(ok).await;
+    let (tokens, _) = ok_tokens("tok");
+    let mut config = config(server.addr, tokens);
+    config.read_timeout = Some(Duration::from_millis(200));
+    let proxy = RunningProxy::start(config).await;
+    for (later, answered) in [
+        ("NONSENSE\r\n\r\n", true),
+        ("GET http://a.test/ HTTP/1.1\r\n\r\n", true),
+        ("GET http://a.test/ HTTP/1.1\nHost: a.test\n\n", true),
+        (
+            "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab",
+            true,
+        ),
+        (
+            "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: gzip\r\n\r\nab",
+            true,
+        ),
+        ("GET http://a.test/ HTTP/1.1\r\nHo", false),
+        ("", false),
+    ] {
+        let mut client = Wire::connect(proxy.addr).await;
+        let requests = format!("GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n{later}");
+        client.write_all(requests.as_bytes()).await.expect("send");
+        assert_eq!(read_response(&mut client).await.status(), 200);
+        if answered {
+            assert_eq!(read_response(&mut client).await.status(), 400, "{later:?}");
+        }
+        let (rest, error) = client.read_to_eof().await;
+        assert!(rest.is_empty() && error.is_none(), "{later:?}: {error:?}");
+    }
+    assert_eq!(server.request_count(), 7, "only the first of each pair");
 }
 
 /// STD-C9.

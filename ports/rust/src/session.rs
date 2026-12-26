@@ -181,17 +181,25 @@ impl Session<'_> {
         let raw = match read {
             Ok(raw) => raw,
             Err(error) => {
-                let gone = match &error {
-                    ReadError::Closed => true,
-                    ReadError::Io(e) => e.kind() != io::ErrorKind::TimedOut,
-                    ReadError::CutShort | ReadError::BareLf => false,
+                // A request that did not arrive is worth an answer only if it is the first. After
+                // an answered request the client may just be done with the connection.
+                let (gone, malformed) = match &error {
+                    ReadError::Closed => (true, false),
+                    ReadError::Io(e) => (e.kind() != io::ErrorKind::TimedOut, false),
+                    ReadError::CutShort => (false, false),
+                    ReadError::BareLf => (false, true),
                 };
                 if gone {
                     log!(Debug, "client connection closed before request",
                         "error" => error.to_string(), "client_addr" => self.client_addr);
                     return Err(Next::Drop);
                 }
-                return Err(self.refuse_unreadable(&error.to_string()).await);
+                if self.answered_before && !malformed {
+                    log!(Debug, "keep-alive loop ended",
+                        "error" => error.to_string(), "client_addr" => self.client_addr);
+                    return Err(Next::Close);
+                }
+                return Err(self.refuse(&error.to_string()).await);
             }
         };
         let head = match parse_request(&raw) {
@@ -201,11 +209,7 @@ impl Session<'_> {
                     "error" => error.to_string(), "client_addr" => self.client_addr);
                 return Err(self.answer(ProxyError::BadRequest, true).await);
             }
-            // RFC 9112 §3.2 asks for a 400 to any such request, so also to a later one.
-            Err(error @ RequestError::Host) => {
-                return Err(self.refuse(&error.to_string()).await);
-            }
-            Err(error) => return Err(self.refuse_unreadable(&error.to_string()).await),
+            Err(error) => return Err(self.refuse(&error.to_string()).await),
         };
         match request_framing(&head) {
             Ok(framing) => Ok((head, framing)),
@@ -225,21 +229,12 @@ impl Session<'_> {
                         "transfer_encoding" => list("Transfer-Encoding"),
                         "content_length" => list("Content-Length"));
                 }
-                Err(self.refuse_unreadable(&error.to_string()).await)
+                Err(self.refuse(&error.to_string()).await)
             }
         }
     }
 
-    /// Answers a first request that makes no sense. After an answered request the connection just
-    /// ends, because an error could be taken for the answer to something else.
-    async fn refuse_unreadable(&mut self, error: &str) -> Next {
-        if self.answered_before {
-            log!(Debug, "keep-alive loop ended", "error" => error, "client_addr" => self.client_addr);
-            return Next::Close;
-        }
-        self.refuse(error).await
-    }
-
+    /// Answers a request that makes no sense, or a first one that did not arrive.
     async fn refuse(&mut self, error: &str) -> Next {
         log!(Error, "failed to read request",
             "error" => error,
