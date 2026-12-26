@@ -23,8 +23,10 @@ pub fn split_host_port(s: str) -> Option<HostPort> {
     let bracketed = s.starts_with("[")
     if bracketed && (colon < 2 || s.byte(colon - 1) != ']') { return .None }
     let host = if bracketed { s[1..colon - 1].clone() } else { s[0..colon].clone() }
+    let port = s[colon + 1..s.len()].clone()
+    if port.contains("[") || port.contains("]") { return .None }
     if host.contains("[") || host.contains("]") || (!bracketed && host.contains(":")) { return .None }
-    .Some(HostPort { host, port: s[colon + 1..s.len()].clone() })
+    .Some(HostPort { host, port })
 }
 
 /// The host of `host:port`, or the whole text when it has no port.

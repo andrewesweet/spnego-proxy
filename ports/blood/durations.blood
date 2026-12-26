@@ -29,7 +29,7 @@ pub fn parse_duration(s: str) -> i64 fails { std.Malformed } {
         if at < s.len() && s.byte(at) == '.' {
             at += 1
             while at < s.len() && is_digit(s.byte(at)) {
-                if scale < 1_000_000_000 {
+                if part <= 922_337_203_685_477_579 && scale < 10_000_000_000_000_000_000 {
                     part = part * 10 + (s.byte(at) - '0').to_u64()
                     scale *= 10
                 }
@@ -47,12 +47,17 @@ pub fn parse_duration(s: str) -> i64 fails { std.Malformed } {
         let limit: u64 = if negative { 9_223_372_036_854_775_808 } else { 9_223_372_036_854_775_807 }
         if whole > (limit - total) / unit { fail std.Malformed { at: from } }
         total += whole * unit
-        // The fraction is below one unit, so split it to stay inside 64 bits.
-        let extra = unit / scale * part + unit % scale * part / scale
+        let extra = (part.to_f64() * (unit.to_f64() / scale.to_f64())).to_u64()
         if extra > limit - total { fail std.Malformed { at: from } }
         total += extra
     }
-    if negative && total > 0 { -(total - 1).to_i64() - 1 } else { total.to_i64() }
+    signed(negative, total) catch { std.Overflow {} => fail std.Malformed { at } }
+}
+
+/// `n` with its sign, over the whole range of `i64`.
+fn signed(negative: bool, n: u64) -> i64 fails { std.Overflow } {
+    if n > (if negative { 9_223_372_036_854_775_808 } else { 9_223_372_036_854_775_807 }) { fail std.Overflow {} }
+    if negative && n > 0 { -(n - 1).to_i64() - 1 } else { n.to_i64() }
 }
 
 fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }

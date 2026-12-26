@@ -57,6 +57,22 @@ test "a complete response head above the limit is refused" {
     }
 }
 
+test "Early-Data passes through and is never added" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cases: Vec<(str, u64)> = [("Early-Data: 1\r\n", 2), ("", 1)]
+        for (field, count) in cases {
+            let cfg = test_config("")
+            let s = client_says("GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\n$field\r\n")
+            forward(mut s, cfg)
+            let _ = s.drive(cfg, false, 0)
+            let sent = drain(mut s.server)
+            assert sent.starts_with("GET http://a.example/ HTTP/1.1\r\n")
+            assert std.text.ascii_lower_str(sent).split("early-data: 1\r\n").len() == count
+            assert std.text.ascii_lower_str(sent).split("early-data").len() == count
+        }
+    }
+}
+
 test "CONNECT without a host or a port is a bad request" {
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
         for target in [":443", "[]:443", "a.example", "a.example:", "a.example:x"] {
