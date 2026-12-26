@@ -63,16 +63,22 @@ func (r *runner) capacityTrial(ctx context.Context, scenario string, c Contestan
 
 func (r *runner) findCapacity(ctx context.Context, scenario string, c Contestant, budget int) (float64, []CapacityTrial, error) {
 	var trials []CapacityTrial
+	var busy error // set when interference spoilt every attempt of a trial
 	trial := func(rate float64, dur time.Duration, label string) (bool, Row) {
-		for attempt := 0; ; attempt++ {
+		if busy != nil {
+			return false, Row{}
+		}
+		tr, row, err := undisturbed(func() (CapacityTrial, Row) {
 			tr, row := r.capacityTrial(ctx, scenario, c, budget, "A", rate, dur, 0)
 			trials = append(trials, tr)
 			r.progressf("capacity %s %s %s rate=%.0f p99=%.2fms pass=%v %s", scenario, c.Name, label, rate, tr.P99Ms, tr.Pass, tr.Reason)
-			// Interference says nothing about the proxy, so try again.
-			if !tr.Discarded || attempt == maxBlockReruns {
-				return tr.Pass, row
-			}
+			return tr, row
+		}, func(attempt int) error { return r.waitForCalm(ctx, attempt) })
+		if err != nil {
+			busy = fmt.Errorf("%s %s: capacity search at %.0f req/s: %w", scenario, c.Name, rate, err)
+			return false, row
 		}
+		return tr.Pass, row
 	}
 
 	initial := 2000.0
@@ -84,6 +90,9 @@ func (r *runner) findCapacity(ctx context.Context, scenario string, c Contestant
 	// Find a passing rate.
 	for {
 		pass, row := trial(rate, r.opts.CapacityDuration, "seek")
+		if busy != nil {
+			return 0, trials, busy
+		}
 		if pass {
 			lo = rate
 			break
@@ -104,6 +113,9 @@ func (r *runner) findCapacity(ctx context.Context, scenario string, c Contestant
 			next = maxRate
 		}
 		pass, _ := trial(next, r.opts.CapacityDuration, "grow")
+		if busy != nil {
+			return 0, trials, busy
+		}
 		if pass {
 			lo = next
 			if lo == maxRate {
@@ -124,6 +136,9 @@ func (r *runner) findCapacity(ctx context.Context, scenario string, c Contestant
 			break
 		}
 		pass, _ := trial(mid, r.opts.CapacityDuration, "refine")
+		if busy != nil {
+			return 0, trials, busy
+		}
 		if pass {
 			lo = mid
 		} else {
@@ -143,6 +158,9 @@ func (r *runner) findCapacity(ctx context.Context, scenario string, c Contestant
 		if pass {
 			return candidate, trials, nil
 		}
+		if busy != nil {
+			return 0, trials, busy
+		}
 		if short < r.opts.ConfirmDuration {
 			for step := 0; step < 6; step++ {
 				candidate = math.Floor(candidate*0.9/10) * 10
@@ -160,5 +178,41 @@ func (r *runner) findCapacity(ctx context.Context, scenario string, c Contestant
 			break
 		}
 	}
+	if busy != nil {
+		return 0, trials, busy
+	}
 	return 0, trials, fmt.Errorf("%s %s: capacity candidate did not confirm", scenario, c.Name)
+}
+
+// undisturbed repeats a trial until other work on the host leaves it alone.
+// Interference says nothing about the proxy, so when every attempt is disturbed
+// it returns an error. Reporting a failed trial would send the search to a lower
+// rate and understate the capacity.
+func undisturbed(run func() (CapacityTrial, Row), wait func(attempt int) error) (CapacityTrial, Row, error) {
+	for attempt := 0; ; attempt++ {
+		tr, row := run()
+		if !tr.Discarded {
+			return tr, row, nil
+		}
+		if attempt == maxBlockReruns {
+			return tr, row, fmt.Errorf("the host is too busy: %s", tr.Reason)
+		}
+		if err := wait(attempt); err != nil {
+			return tr, row, err
+		}
+	}
+}
+
+// waitForCalm pauses longer after each disturbed attempt, 75 s in all, so that
+// a short burst of other work does not use up every attempt.
+func (r *runner) waitForCalm(ctx context.Context, attempt int) error {
+	if r.opts.Quick {
+		return ctx.Err()
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Duration(attempt+1) * 5 * time.Second):
+		return nil
+	}
 }

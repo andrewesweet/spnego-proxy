@@ -370,6 +370,9 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 				if !rerun || attempt == maxBlockReruns {
 					break
 				}
+				if err := r.waitForCalm(ctx, attempt); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
