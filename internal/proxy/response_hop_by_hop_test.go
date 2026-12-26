@@ -3,32 +3,10 @@ package proxy
 import (
 	"bufio"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 )
-
-// sendThrough sends one request to a proxy in front of origin, on the upstream
-// route or the -noproxy direct route, and returns the client connection.
-func sendThrough(t *testing.T, origin, method string, direct bool) net.Conn {
-	t.Helper()
-	conn, err := net.Dial("tcp", startInterimProxy(t, origin, direct))
-	if err != nil {
-		t.Fatalf("dial proxy: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	raw := forwardRequest(direct, origin, method, "/", "HTTP/1.1", "")
-	if method == http.MethodConnect {
-		raw = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
-	}
-	if _, err := io.WriteString(conn, raw); err != nil {
-		t.Fatalf("write request: %v", err)
-	}
-	return conn
-}
 
 // TestB1_ResponseHopByHopRemoved verifies that hop-by-hop response fields stop
 // at the proxy (RFC 9110 §7.6.1) in final and interim responses on both

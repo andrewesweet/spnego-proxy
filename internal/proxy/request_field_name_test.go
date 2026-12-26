@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"bufio"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"testing"
@@ -40,4 +42,34 @@ func TestRequestFieldNameWithWhitespaceRejected(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestRequestFieldNameCheckKeepsConnection checks that a rejected request does
+// not come from the check itself: a second, well-formed request on a kept
+// connection is answered, and a malformed third one gets the 400.
+func TestRequestFieldNameCheckKeepsConnection(t *testing.T) {
+	addr, _ := keepAliveUpstream(t, 2, func(int, *http.Request) string {
+		return "HTTP/1.1 204 No Content\r\n\r\n"
+	})
+	proxyAddr, _, _ := startServeForTest(t, defaultTestConfig(addr, &stubTokenProvider{token: "test-token"}), time.Second)
+	client := dialRawClient(t, proxyAddr)
+	br := bufio.NewReader(client)
+	for range 2 {
+		writeProxyGet(t, client, "example.test", "/")
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		_ = resp.Body.Close()
+		assertStatusCode(t, resp, http.StatusNoContent)
+	}
+	if _, err := io.WriteString(client, "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\nX-Test : v\r\n\r\n"); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	_ = resp.Body.Close()
+	assertStatusCode(t, resp, http.StatusBadRequest)
 }
