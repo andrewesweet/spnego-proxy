@@ -82,6 +82,7 @@ func TestUnsolicitedBytesDoNotAnswerNextRequest(t *testing.T) {
 		for _, route := range []string{"upstream", "upstream TLS", "direct"} {
 			t.Run(server.name+"/"+route, func(t *testing.T) {
 				var conns atomic.Int64
+				sent := make(chan struct{}, 2)
 				srv := startRawTCPServer(t, func(conn net.Conn) {
 					conns.Add(1)
 					if route == "upstream TLS" {
@@ -95,6 +96,7 @@ func TestUnsolicitedBytesDoNotAnswerNextRequest(t *testing.T) {
 						}
 						if strings.HasSuffix(req.URL.Path, "/one") {
 							server.send(conn)
+							sent <- struct{}{}
 						} else {
 							_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond")
 						}
@@ -128,7 +130,12 @@ func TestUnsolicitedBytesDoNotAnswerNextRequest(t *testing.T) {
 					if string(body) != want {
 						t.Errorf("answer to %s = %q, want %q", path, body, want)
 					}
-					time.Sleep(60 * time.Millisecond) // let the extra bytes arrive
+					if path == "/one" {
+						// The write has returned; on a busy host the kernel may
+						// deliver it a little later.
+						<-sent
+						time.Sleep(100 * time.Millisecond)
+					}
 				}
 				if got := conns.Load(); got != 2 {
 					t.Errorf("server saw %d connections, want 2", got)
