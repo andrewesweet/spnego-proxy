@@ -1,0 +1,29 @@
+{
+  "name": "rust",
+  "dir": "ports/rust",
+  "build": {
+    "release": "RUSTFLAGS='-C target-cpu=x86-64-v3' cargo build --release --locked && cp target/release/spnego-proxy \"$OUT\"",
+    "dev": "cargo build --locked && cp target/debug/spnego-proxy \"$OUT\""
+  },
+  "env": {
+    "TOKIO_WORKER_THREADS": "$WORKERS"
+  },
+  "edit_file": "src/app.rs",
+  "edit_from": "from_env(\"NO_PROXY\").or_else(|| from_env(\"no_proxy\"))",
+  "edit_to": "from_env(\"no_proxy\").or_else(|| from_env(\"NO_PROXY\"))",
+  "check": [
+    {
+      "name": "format",
+      "run": "cargo fmt --check"
+    },
+    {
+      "name": "lint",
+      "run": "cargo clippy --locked --all-targets -- -D warnings"
+    },
+    {
+      "name": "test",
+      "run": "cargo test --locked"
+    }
+  ],
+  "native": {}
+}

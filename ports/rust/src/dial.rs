@@ -1,0 +1,282 @@
+//! Outgoing connections: plain or TLS to the upstream proxy, and plain to a direct target.
+
+use std::fs;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use bytes::BytesMut;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use socket2::{SockRef, TcpKeepalive};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+
+use crate::net::{Endpoint, host_of};
+use crate::tunnel::{Activity, Side, Tracked};
+
+type Tcp = Tracked<TcpStream>;
+
+/// A connection to the next server. The tracking sits below TLS, so that bytes on the wire count
+/// as activity even in the middle of a record.
+pub enum Stream {
+    Plain(Tcp),
+    Tls(Box<TlsStream<Tcp>>),
+}
+
+macro_rules! delegate {
+    ($self:ident.$method:ident($($arg:expr),*)) => {
+        match $self.get_mut() {
+            Stream::Plain(stream) => Pin::new(stream).$method($($arg),*),
+            Stream::Tls(stream) => Pin::new(stream).$method($($arg),*),
+        }
+    };
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        delegate!(self.poll_read(cx, buf))
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        delegate!(self.poll_write(cx, data))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        delegate!(self.poll_flush(cx))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        delegate!(self.poll_shutdown(cx))
+    }
+}
+
+/// A connection with the bytes read ahead from it.
+pub struct Conn {
+    pub stream: Stream,
+    pub buf: BytesMut,
+}
+
+impl Conn {
+    /// Keeps the connection only if it can take another request: still open, and nothing received
+    /// since the last response. Stray bytes would be taken for the answer to the next request.
+    pub fn if_quiet(mut self) -> Option<Self> {
+        let mut byte = [0];
+        let mut read = ReadBuf::new(&mut byte);
+        let mut cx = Context::from_waker(Waker::noop());
+        let quiet = self.buf.is_empty()
+            && Pin::new(&mut self.stream)
+                .poll_read(&mut cx, &mut read)
+                .is_pending();
+        quiet.then_some(self)
+    }
+
+    pub fn activity(&self) -> Arc<Activity> {
+        let tcp = match &self.stream {
+            Stream::Plain(tcp) => tcp,
+            Stream::Tls(tls) => tls.get_ref().0,
+        };
+        Arc::clone(tcp.activity())
+    }
+}
+
+/// Connects within the dial timeout.
+#[derive(Clone, Copy, Debug)]
+pub struct Dialer {
+    pub timeout: Option<Duration>,
+    pub keepalive: Option<Duration>,
+}
+
+impl Dialer {
+    pub async fn direct(&self, target: &Endpoint) -> io::Result<Conn> {
+        let host = target.host.to_string();
+        let stream = self
+            .within(self.connect(TcpStream::connect((host.as_str(), target.port))))
+            .await?;
+        Ok(Conn {
+            stream: Stream::Plain(stream),
+            buf: BytesMut::new(),
+        })
+    }
+
+    pub async fn upstream(&self, upstream: &Upstream) -> io::Result<Conn> {
+        let stream = self.within(async {
+            let tcp = self
+                .connect(TcpStream::connect(upstream.address.as_str()))
+                .await?;
+            Ok(match &upstream.tls {
+                None => Stream::Plain(tcp),
+                Some(tls) => {
+                    let connector = TlsConnector::from(Arc::clone(&tls.config));
+                    Stream::Tls(Box::new(connector.connect(tls.name.clone(), tcp).await?))
+                }
+            })
+        });
+        Ok(Conn {
+            stream: stream.await?,
+            buf: BytesMut::new(),
+        })
+    }
+
+    async fn connect(
+        &self,
+        connect: impl Future<Output = io::Result<TcpStream>>,
+    ) -> io::Result<Tcp> {
+        let stream = connect.await?;
+        self.tune(&stream);
+        Ok(Tracked::new(
+            stream,
+            Side::Server,
+            Arc::new(Activity::new()),
+        ))
+    }
+
+    async fn within<T>(&self, dial: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        match self.timeout {
+            None => dial.await,
+            Some(limit) => tokio::time::timeout(limit, dial)
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
+        }
+    }
+
+    /// Sets the options every socket of the proxy has. A socket that refuses them still works.
+    pub fn tune(&self, stream: &TcpStream) {
+        let _ = stream.set_nodelay(true);
+        if let Some(period) = self.keepalive {
+            // The kernel counts in whole seconds and refuses zero.
+            let period = period.max(Duration::from_secs(1));
+            let probes = TcpKeepalive::new().with_time(period).with_interval(period);
+            let _ = SockRef::from(stream).set_tcp_keepalive(&probes);
+        }
+    }
+}
+
+/// The upstream proxy: its address, and how to speak TLS to it.
+pub struct Upstream {
+    pub address: String,
+    pub tls: Option<Tls>,
+}
+
+pub struct Tls {
+    config: Arc<ClientConfig>,
+    name: ServerName<'static>,
+}
+
+impl Tls {
+    /// `ca_file` replaces the system's roots. `insecure` accepts any certificate.
+    pub fn new(address: &str, ca_file: &str, insecure: bool) -> Result<Self, String> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?;
+        // A bad CA file is an error even when nothing will be verified with it.
+        let roots = roots(ca_file)?;
+        let config = if insecure {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate(provider)))
+                .with_no_client_auth()
+        } else {
+            builder.with_root_certificates(roots).with_no_client_auth()
+        };
+        let host = host_of(address);
+        let name = ServerName::try_from(host.to_owned())
+            .map_err(|_| format!("{host:?} is not a valid TLS server name"))?;
+        Ok(Self {
+            config: Arc::new(config),
+            name,
+        })
+    }
+}
+
+fn roots(ca_file: &str) -> Result<RootCertStore, String> {
+    let mut roots = RootCertStore::empty();
+    if ca_file.is_empty() {
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        return Ok(roots);
+    }
+    let pem = fs::read(ca_file).map_err(|e| format!("failed to read upstream CA file: {e}"))?;
+    let certificates: Vec<_> = CertificateDer::pem_slice_iter(&pem).flatten().collect();
+    let (added, _) = roots.add_parsable_certificates(certificates);
+    if added == 0 {
+        return Err(format!(
+            "failed to parse upstream CA certificate from {ca_file}"
+        ));
+    }
+    Ok(roots)
+}
+
+/// Reads `ca_file` for its errors only, as the flag is checked even without TLS.
+pub fn check_ca_file(ca_file: &str) -> Result<(), String> {
+    if ca_file.is_empty() {
+        return Ok(());
+    }
+    roots(ca_file).map(drop)
+}
+
+/// Skips the check of who the server is, but not that it holds the key of its certificate.
+#[derive(Debug)]
+struct AcceptAnyCertificate(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AcceptAnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            certificate,
+            signature,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            certificate,
+            signature,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
