@@ -566,9 +566,10 @@ func runCachedTicketReuse(ctx context.Context, cc *CaseContext) error {
 // runCachedTicketRefresh checks the 5/6 lifetime refresh point: a request
 // before it reuses the TGT with no AS exchange, and one after it logs in once.
 func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
-	// 30 s is the shortest TGT lifetime all three proxies handle without
-	// extra AS exchanges; shorter lifetimes make MIT libkrb5 log in again.
-	const lifetime = 30 * time.Second
+	// MIT's GSS library tries to renew a ticket that has less than 30 s left
+	// when a credential is first used, and asks the KDC twice for nothing. The
+	// extra seconds keep a slow login clear of that limit.
+	const lifetime = 36 * time.Second
 	k, err := env.StartKDCWithOptions(ctx, env.KDCOptions{TicketLifetime: lifetime})
 	if err != nil {
 		return err
@@ -606,7 +607,7 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	if as1-baseAS != 2 {
-		return fmt.Errorf("first request: AS_REQ lines want +2 for one login, got +%d", as1-baseAS)
+		return fmt.Errorf("first request: AS_REQ lines want +2 for one login, got +%d; KDC log: %s", as1-baseAS, k.LogTail(10))
 	}
 	if tgs1, err := k.TGSReqs(); err != nil {
 		return err
@@ -616,8 +617,8 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 	// Before the 5/6 refresh point: no new AS exchange. Sample close to the
 	// deadline so a proxy that refreshes early (for example at half the
 	// lifetime) is caught. Kerberos times have one-second granularity, so
-	// 22 s after the first login is safely before the 25 s refresh point.
-	if err := sleepCtx(ctx, time.Until(tStart.Add(22*time.Second))); err != nil {
+	// 27 s after the first login is safely before the 30 s refresh point.
+	if err := sleepCtx(ctx, time.Until(tStart.Add(27*time.Second))); err != nil {
 		return err
 	}
 	m, err = sendRequestAndRead(p.Addr, testGET)
@@ -659,7 +660,7 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	if as3-as2 != 2 {
-		return fmt.Errorf("after refresh: AS_REQ delta want +2 for one new login, got +%d", as3-as2)
+		return fmt.Errorf("after refresh: AS_REQ delta want +2 for one new login, got +%d; KDC log: %s", as3-as2, k.LogTail(10))
 	}
 	return nil
 }
