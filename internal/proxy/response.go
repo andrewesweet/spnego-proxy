@@ -142,7 +142,8 @@ var errMalformedResponse = errors.New("malformed upstream response header")
 // readUpstreamResponse reads one HTTP response, from the upstream proxy or
 // from a direct target, and makes it fit to forward: it validates the
 // Content-Length and header bytes, resolves a Transfer-Encoding /
-// Content-Length conflict, removes hop-by-hop fields and adds Via.
+// Content-Length conflict, removes hop-by-hop fields and adds Via and a missing
+// Date.
 //
 // The response it returns may be a 1xx interim response: http.ReadResponse
 // does not read past one (only http.Transport does), so relay loops that must
@@ -212,7 +213,19 @@ func readUpstreamResponse(upstreamReader *headReader, req *http.Request, pseudon
 	// RFC 9110 §7.6.3: a forward proxy MUST add Via to responses.
 	injectVia(resp.Header, resp.Proto, pseudonym)
 
+	// RFC 9110 §6.6.1: a proxy adds the time of receipt to a response without
+	// Date.
+	if _, ok := resp.Header[headerDate]; !ok && !opensTunnel(req, resp) {
+		resp.Header.Set(headerDate, time.Now().UTC().Format(http.TimeFormat))
+	}
+
 	return resp, nil
+}
+
+// opensTunnel reports whether resp starts a tunnel. Such a response has no body,
+// and its framing fields mean nothing (RFC 9110 §9.3.6).
+func opensTunnel(req *http.Request, resp *http.Response) bool {
+	return req.Method == http.MethodConnect && resp.StatusCode/100 == 2
 }
 
 // isInterimResponse reports whether resp is a 1xx interim response that the

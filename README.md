@@ -194,7 +194,8 @@ field. This holds for the upstream proxy and for `-noproxy` targets, and
 nothing of the malformed response reaches the client.
 
 Whitespace between a response field name and its colon is removed, as
-RFC 9112 §5.1 requires of a proxy, and the response is forwarded.
+RFC 9112 §5.1 requires of a proxy, and the response is forwarded. A response
+without `Date` gets one with the time of receipt.
 
 ## Architecture
 

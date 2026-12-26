@@ -261,6 +261,20 @@ Defined error types relevant to spnego-proxy:
 - **White-box integration test**: Send a request with `Cache-Control: no-transform`. Assert the response body arrives at the client byte-for-byte identical to what the upstream sent.
 - **Traceability**: RFC 9110 §7.7.
 
+#### C10. Date on Responses Without One
+
+> "A recipient with a clock that receives a response message without a Date header field MUST record the time it was received and append a corresponding Date header field to the message's header section if it is cached or forwarded downstream."
+>
+> — RFC 9110, §6.6.1
+
+**Level**: MUST
+**Details**: The proxy adds the field to every response it forwards, interim responses included, and never changes a value the server sent. 2xx answers to CONNECT and the proxy's own errors get none.
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestDateAddedToResponse` covers both routes.
+- **Traceability**: RFC 9110 §6.6.1.
+
 ---
 
 ### Group D: CONNECT Tunnel Handling
@@ -844,6 +858,7 @@ Per RFC 9113, §8.2.2: "intermediaries SHOULD also remove other connection-speci
 | C5 | Pass through Authorization header unmodified | MUST NOT modify |
 | C6 | Remove whitespace between header name and colon | MUST |
 | C7 | No-transform content integrity | MUST NOT transform |
+| C10 | Add Date to a response without one | MUST |
 | D1 | CONNECT tunnel establishment | Already implemented |
 | D2 | CONNECT tunnel closure / data draining | Partially implemented |
 | D3 | No Transfer-Encoding in CONNECT 2xx | MUST NOT |
