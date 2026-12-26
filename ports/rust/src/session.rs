@@ -623,7 +623,7 @@ impl Session<'_> {
         head: &RequestHead,
     ) -> Next {
         // Only Via: a length would make some clients think that the tunnel is over already.
-        let mut answer = format!("{} {} OK\r\n", response.version.as_str(), response.status);
+        let mut answer = format!("HTTP/1.1 {} OK\r\n", response.status);
         for via in response.fields.get_all("Via") {
             answer.push_str("Via: ");
             answer.push_str(&String::from_utf8_lossy(via));

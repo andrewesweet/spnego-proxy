@@ -477,7 +477,7 @@ async fn a_transfer_encoding_in_http_10_ends_the_server_connection_even_without_
             .expect("send");
         let (all, _) = client.read_to_eof().await;
         let all = String::from_utf8_lossy(&all);
-        assert!(all.starts_with(&format!("HTTP/1.0 {status}\r\n")), "{all}");
+        assert!(all.starts_with(&format!("HTTP/1.1 {status}\r\n")), "{all}");
         assert!(all.contains("Connection: close\r\n"), "{all}");
         assert_eq!(route.server.request_count(), 1, "{method} {status}");
     }
@@ -518,5 +518,31 @@ async fn a_refused_head_request_gets_no_body() {
             assert!(error.is_none(), "{error:?}");
             assert_eq!(rest.len(), if has_body { length } else { 0 }, "{request}");
         }
+    }
+}
+
+/// STD-J1.
+#[tokio::test]
+async fn every_start_line_sent_on_has_the_version_of_this_proxy() {
+    for (direct, connect) in [(false, false), (true, false), (false, true)] {
+        let route = route(direct, |_| {
+            b"HTTP/1.0 200 Fine\r\nContent-Length: 0\r\n\r\n".to_vec()
+        })
+        .await;
+        let line = if connect {
+            "CONNECT a.test:443".to_owned()
+        } else {
+            format!("GET http://{}/", route.host)
+        };
+        let mut client = Wire::connect(route.proxy.addr).await;
+        let request = format!("{line} HTTP/1.0\r\n\r\n");
+        client.write_all(request.as_bytes()).await.expect("send");
+        let head = client.read_head_bytes().await.expect("a response head");
+        let head = common::parse_head(&head);
+        assert!(head.line.starts_with("HTTP/1.1 200 "), "{}", head.line);
+        assert!(head.header("Via").unwrap().starts_with("HTTP/1.0 "));
+        let received = &route.server.requests()[0];
+        assert!(received.line.ends_with(" HTTP/1.1"), "{}", received.line);
+        assert!(received.header("Via").unwrap().starts_with("HTTP/1.0 "));
     }
 }

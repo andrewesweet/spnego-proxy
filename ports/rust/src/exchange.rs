@@ -284,13 +284,8 @@ fn response_head(
     if close {
         head.fields.push("Connection", "close");
     }
-    let mut out = format!(
-        "{} {} {}\r\n",
-        head.version.as_str(),
-        head.status,
-        head.reason
-    )
-    .into_bytes();
+    // RFC 9112 §2.3: the version is this proxy's own. Via tells which one arrived.
+    let mut out = format!("HTTP/1.1 {} {}\r\n", head.status, head.reason).into_bytes();
     head.fields.write_to(&mut out);
     out.extend_from_slice(b"\r\n");
     out
