@@ -44,10 +44,9 @@ func TestRequestFieldNameWithWhitespaceRejected(t *testing.T) {
 	}
 }
 
-// TestRequestFieldNameCheckKeepsConnection checks that a rejected request does
-// not come from the check itself: a second, well-formed request on a kept
-// connection is answered, and a malformed third one gets the 400.
-func TestRequestFieldNameCheckKeepsConnection(t *testing.T) {
+// TestRequestFieldNameCheckOnKeptConnection checks that well-formed requests
+// pass, and that the check also covers a later request on the same connection.
+func TestRequestFieldNameCheckOnKeptConnection(t *testing.T) {
 	addr, _ := keepAliveUpstream(t, 2, func(int, *http.Request) string {
 		return "HTTP/1.1 204 No Content\r\n\r\n"
 	})
