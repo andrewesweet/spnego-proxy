@@ -96,6 +96,8 @@ ClientDials(i) ==
   /\ UNCHANGED <<ctxDone, listener, loop, cur, phase, served, wg, waitStarted, addAfterWait, waitedOnIdle>>
 
 \* slots.acquire takes a free slot. Every session in wg holds one.
+\* M is a positive -max-conns. With 0 there is no limit and nothing to wait for,
+\* which is the behaviour of M = K.
 LoopAcquires ==
   /\ Running
   /\ loop = "acquiring"
