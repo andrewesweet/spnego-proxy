@@ -36,9 +36,9 @@ informational, or addresses another role.
 | 9209, 9457 | Proposed Standard | `Proxy-Status`, problem details. Optional fields: a rule needs a product promise too. |
 | 9293 | Internet Standard | TCP. It replaces the TCP requirements of 1122, so do not quote 1122 for TCP. |
 | 1122 | Internet Standard | Only what is not about TCP |
-| 4120, 4178 | Proposed Standard | Kerberos, SPNEGO. Look for updates, such as 6113, before use. |
+| 4120, 4178 | Proposed Standard | Kerberos, SPNEGO. Thirteen RFCs update 4120. Those that change what a client sees are 6112, 6113 and 6806. Look there before use. |
 | 4559 | Informational | Negotiate over HTTP. §6 says that it "is not used for HTTP authentication to HTTP proxies". Its use with `Proxy-Authorization` is a convention, so a rule that rests on 4559 alone is never an RFC MUST. |
-| 3986, 8446 | Internet Standard, Proposed Standard | URI syntax, TLS 1.3 |
+| 3986, 8446 | Internet Standard, Proposed Standard | URI syntax, TLS 1.3. RFC 9846 replaces 8446, so quote 9846. |
 
 Look at the errata too: <https://www.rfc-editor.org/errata_search.php>.
 
@@ -56,6 +56,7 @@ Look at the errata too: <https://www.rfc-editor.org/errata_search.php>.
     **Rule:** Given ..., when ..., then .... Only what a client, a server or the KDC can see.
     **Freedom:** What an implementation may decide for itself. A test must accept all of it.
     **Broken by:** One concrete sequence of events that a wrong implementation would allow.
+    **Undecided:** The timings or views in which a test cannot tell right from wrong.
 
 `Level` is the level of the RFC's own keyword as it applies to this role. A rule from a
 hazard says MUST only when harm follows without it. Two readings that both survive go under
