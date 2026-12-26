@@ -31,6 +31,10 @@ import (
 type headReader struct {
 	*bufio.Reader
 	src pushbackReader
+
+	// method is the method of the last request, also when readRequest refused
+	// it, and empty if it had no valid request line.
+	method string
 }
 
 func newHeadReader(conn io.Reader) *headReader {
@@ -71,6 +75,7 @@ var errMalformedRequest = errors.New("malformed request")
 // the request itself is at fault.
 func (r *headReader) readRequest() (*http.Request, error) {
 	removed, headErr := r.prepareHead(false)
+	r.method = removed.method
 	req, err := http.ReadRequest(r.Reader) // meets headErr again
 	if err == nil {
 		err = checkHost(req, removed.host)
@@ -85,9 +90,10 @@ func (r *headReader) readRequest() (*http.Request, error) {
 	return req, nil
 }
 
-// removedFields holds the values of the fields that net/http may delete. host
-// is not put back: net/http keeps it in Request.Host.
+// removedFields holds the values of the fields that net/http may delete, and the
+// method of a request. host is not put back: net/http keeps it in Request.Host.
 type removedFields struct {
+	method                                            string
 	connection, contentLength, transferEncoding, host []string
 }
 
@@ -131,6 +137,10 @@ func (r *headReader) prepareHead(response bool) (removed removedFields, err erro
 			n == 0 && !isStartLine(line, response) || n > 0 && !isFieldLine {
 			break
 		}
+	}
+	if first, _, _ := bytes.Cut(head, []byte("\n")); !response && isStartLine(first, false) {
+		method, _, _ := bytes.Cut(first, []byte(" "))
+		removed.method = string(method)
 	}
 	for line := range bytes.SplitSeq(head, []byte("\n")) {
 		name, value, ok := bytes.Cut(line, []byte(":"))
