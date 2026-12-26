@@ -1,0 +1,213 @@
+# Lab design: judging three spnego-proxy implementations
+
+Status: version 4. Version 3 corrected the network path, the contention check and several metrics
+after the first self-tests. Version 4 follows a second review by GPT-6.3 Astra: every applicable MUST
+is required, native evidence is run and not only named, and tokens are checked per row. Evidence: `docs/research/port-comparison/`.
+
+## What the lab must decide
+
+1. Does an implementation meet the contract (RFCs and our own feature specifications)?
+2. Which implementation is better on a named metric, by how much, and is that real?
+3. What does each language's own tooling catch that the others miss?
+
+The lab treats each contestant as a process with the same command-line flags. It never
+links to contestant code. Contestant threads may not edit `lab/`.
+
+## Host and its limits
+
+Laptop, WSL2, i5-13420H, 12 vCPU shown as 6 SMT pairs. No hardware counters. The guest
+cannot tell P-cores from E-cores. Bravo cannot run Blood (Ivy Bridge has no AVX2; Blood
+needs x86-64-v3).
+
+**Network.** WSL's mirrored networking routes `127.0.0.1` through `loopback0`, a Hyper-V adapter.
+A bulk relay job took 8.3 s there and 2.6 s on a real loopback, splicing showed almost no gain,
+and receive work ran on vCPUs outside the pins without being charged to the proxy. Every lab
+command that sends proxy traffic therefore runs in its own user and network namespace
+(`lab/cmd/lab/isolate.go`). The namespace has no route out, so builds must work offline. It gives
+the same conformance verdicts as the host path. Research numbers taken before this change, in
+notes 02, 05 and 06, describe the adapter as much as the code.
+
+**Noise.** Three copies of one Go binary, 10 blocks: medians differ by up to 7 % on CPU per
+request, 3 % on saturated throughput and 15 % on p99, while single pairs differ by up to 27 % on
+CPU. Significance alone would give false winners, hence the margins below.
+
+**Emulated LAN.** `lab bench -rtt 500us` delays every packet on the private loopback by half of that,
+so client, proxy and upstream seem to sit on different machines. The delay timers run on the same
+vCPUs and cost CPU, so compare contestants within the profile and never across profiles.
+
+Budgets are counted in guest vCPUs. WSL does not promise that a vCPU stays on one physical
+core, so no result here is a statement about cores.
+
+| Budget | Proxy mask A | Proxy mask B | Upstream | Generator |
+|---|---|---|---|---|
+| 1 vCPU | 0 | 2 | 4-7 | 8-11 |
+| 2 vCPU | 0, 2 | 1, 3 | 4-7 | 8-11 |
+
+Half the blocks use mask A, half mask B. A 4-vCPU budget would make the generator and the
+proxy share vCPUs, so it is not measured. Official runs need mains power, a fixed Windows
+power mode, a warm-up run and no other agents working. Conclusions hold for this guest. A
+close result should be confirmed on homogeneous bare metal.
+Straight to the upstream, our generator reaches 536k req/s and oha 498k with 64 connections. The
+Go proxy saturates at about 18k on one vCPU, so neither helper limits it.
+
+Every contestant runs in its own cgroup scope with `AllowedCPUs`, `TasksMax=4096` and
+`MemoryMax`. A machine-wide `flock` allows one lab run at a time.
+
+## Topology
+
+generator -> proxy under test -> fake upstream proxy. A disposable MIT KDC issues real
+tickets. The shipped Linux binary cannot take the upstream route without a password login,
+so there is no mock-token mode: every run uses a real login.
+
+- Fake upstream (Go): absolute-form requests answered from memory with `/bytes/N`;
+  CONNECT answered 200 then echo, sink or source inside the process, no outbound dial.
+  It remembers state per socket, because the proxy authenticates once per connection: the
+  first request on a socket must carry a token never seen before, later requests on it must
+  carry none, and a CONNECT must arrive on a fresh socket. Counts connections, requests,
+  body bytes, distinct tokens and violations of those rules.
+- Bodies are unpredictable per request and hashed end to end.
+- The runner clears NO_PROXY and no_proxy, which this shell exports and the proxy reads.
+- Token validity is checked by an independent MIT GSSAPI verifier: in conformance runs, and on a
+  fresh token from every benchmark row.
+
+## Part 1: conformance
+
+Source of truth: `lab/contract/catalogue.json`, made from the research catalogue. Each entry
+has `gate`: `wire` (checked by the lab), `native` (needs internal access, so each language proves
+it with its own tests) or `open` (a product decision
+the operator has not made; reported, never scored). The expected result follows the RFC or our
+written contract, never Go's behaviour. Rulings on the places where Go deviates:
+
+| Subject | Contract | Go today |
+|---|---|---|
+| Via, Forwarded, X-Forwarded-For duplicates | every line kept, in order | keeps the first only |
+| Loop marker on any Via line | 502 | only the first line is read |
+| Response hop-by-hop fields | removed (RFC 9110 7.6.1) | relayed |
+| Space before colon, request | 400 (RFC 9112 5.1) | field dropped silently |
+| Space before colon, response | space removed, forwarded | 502 |
+| CONNECT without a port | 400 (RFC 9110 9.3.6) | port 443 assumed |
+| Request with both TE and CL | CL removed or 400, then connection closed | to be measured |
+| Malformed final response on the noproxy route | 502, as on the upstream route | closed, no 502 |
+| Absent User-Agent | stays absent (P2) | Go-http-client/1.1 added |
+| Forwarded: `for` and `proto` only | accepted; RFC 7239 does not require more | same |
+| Header order across names, header case | not judged; RFC 9110 5.3 allows either | sorted, recased |
+| Upstream 407 | 502 with a reason; RFC forbids a 407 without a challenge | relayed without it |
+| Upstream that never answers | 504 after `-response-timeout`, 5 min by default | waits for ever |
+
+- Declarative cases (JSON): client byte steps, scripted upstream byte steps, expected bytes
+  or header predicates on both sides. For framing, headers, errors, interim responses.
+- Coded cases (Go, keyed by catalogue id): breaker, lockout counts from the KDC log, drain,
+  idle timeout, max-conns, keep-alive rebinding, TLS.
+- Imported vectors: aws/http-desync-guardian, httpwg/structured-field-tests.
+- Output per id: PASS, FAIL, NOT-COVERED. `lab conform` prints coverage against the catalogue.
+- Required to compete: priority P0, 91 `wire` and 8 `native` rules. It holds every MUST that applies to
+  an HTTP/1.1 proxy, and the parts of our own specification that clients rely on.
+- Native rules state behaviour, not Go's way of getting it. `contestants/<name>.json` names a command
+  for each and the lines that prove its tests ran; `lab native` runs them.
+- `slices.json` gives each required rule to the build slice where its last dependency appears.
+
+Native-tool comparison: 12 defects, each breaking one catalogue rule, spread over parser, lifecycle,
+concurrency and resource limits. The orchestrator plants each one in every finished implementation.
+The frozen native suites run first, then a fresh agent investigates without knowing that anything
+is planted. Same time budget per language, several seeds, clean controls. Counted separately:
+stopped by the compiler, violated in a model, caught in running code, false alarms.
+
+## Part 2: performance
+
+| Id | Scenario | Headline metric |
+|---|---|---|
+| S1 | keep-alive GET, 1 KiB, 64 connections, fixed rate | CPU s per 1k req; p50; p99 |
+| S1max | the same, each connection sending as fast as it is answered | req/s |
+| S1wrk | S1max driven by a four-thread wrk | req/s |
+| S2 | new CONNECT + 64 B echo, open loop | setup-to-first-byte p50, p99; CPU per tunnel (whole stack, token included) |
+| S3 | 1 MiB bodies, 16 connections, each way | CPU s per GiB |
+| S4 | bulk tunnels, 16, bidirectional | CPU s per GiB relayed, both directions counted; GiB/s |
+| S5 | 0, 100, 500 idle tunnels, then 1,000 with -max-conns 0 | MiB in use when idle (PSS) and when loaded (PSS, cgroup); memory per tunnel, threads and probe latency reported only |
+| S6 | 64 slow readers beside S1 load | p99 of the fast clients |
+| S7 | overload: 0.5x to 2x capacity | error mix, p99, recovery time |
+| S8 | start to first 200, median of five starts, login included | ms; time from SIGTERM to exit reported only |
+| B1 | build: clean, no-op, one-line change, dev and release | s, peak MiB, binary bytes |
+
+- First version: S1, S1max, S1wrk, S2, S4, S5, S8 and B1. S3, S6 and S7 follow once it passes selftest.
+- Capacity: highest offered rate held with p99 < 10 ms, zero errors, no missed arrivals and no
+  unfinished requests. Found by step search, then confirmed by separate 30 s runs. It sets the
+  fixed rate and is reported; it is found once, so it has no interval and wins nothing. S1max does.
+  A capacity step disturbed by other processes is repeated. `-rate-s1` and `-rate-s2` freeze the
+  rates, so that every session of one race offers the same load.
+  Fixed-rate comparisons use one absolute rate for all: half the slowest capacity.
+- Generator: one small Go program, open loop, latency from the intended start, HDR-style
+  buckets, body bytes verified, errors by class. Requests carry the
+  ordinary client headers. Cross-checked against oha in closed loop, because at a fixed rate oha
+  releases requests in bunches on its 1 ms timer.
+- Client threads cost the proxy CPU: with four polling threads, wrk and oha make a proxy spend about
+  6 us more per request than with one, since each response wakes another vCPU. Our generator polls
+  like one thread. The cost is the same for every contestant but narrows ratios between fast ones,
+  so S1wrk repeats S1max that way in both races.
+- Kerberos: Go uses gokrb5, both ports use MIT libkrb5 with an in-memory ticket cache and the
+  same encryption types. Cold login, warm token and established forwarding are measured
+  separately. S2 is a result about the whole stack, not the language. If S2 decides anything,
+  a lab-only Go build on MIT libkrb5 is added to separate the two.
+
+### Equal conditions
+
+- CPU target x86-64-v3 for all: `GOAMD64=v3`, `-C target-cpu=x86-64-v3`, Blood's default.
+  Each language's plain default build is recorded beside it.
+- Worker threads equal the vCPU budget: `GOMAXPROCS`, tokio workers, Blood event loops.
+- Go's default GC at baseline. Tuning is allowed later under the same `MemoryMax`.
+- Release safety checks stay at each language's default. Blood traps overflow, Rust release
+  wraps; every overflow a client can trigger must be rejected in all three.
+- Scheduling, allocation, GC and code generation are language properties and stay in.
+
+## Statistics and claims
+
+- Fresh process and port for every run. A block runs each contestant once; all six orders
+  appear equally often. 24 blocks over at least two sessions for a claim, 6 for a quick look.
+- Paired log-ratios within a block, median, bootstrap over whole blocks, Holm correction over
+  every metric and every pair of contestants.
+- Margin: 10 %, and 25 % for p99. Interval wholly beyond the margin: a win. Wholly inside:
+  equivalent. Anything else: inconclusive. The margin is symmetric on the log scale, so the order in
+  which two contestants are named cannot change a verdict. The A/A/A pilot may raise the margin, never lower it.
+- Load on neighbouring vCPUs is not neutral: keeping four otherwise idle vCPUs busy raised the
+  proxy's CPU per request from about 50 to 75 us, and eight raised it to 93.
+- Discard rule, fixed in advance and blind to the result: other processes used more than 1.0
+  core. They are added up one by one. Subtracting our own processes from the machine total blamed
+  2.4 cores of our network traffic on others when the true figure was 0.34. One disturbed run repeats
+  its whole block, up to five times. Stalls over 100 ms are kept and reported on their own.
+- A throughput row is void when the generator or the upstream is 70 % busy or more, because then it
+  measures the helper.
+- Each result carries: errors, upstream count against generator count, generator CPU share,
+  proxy CPU share, CPU used by the whole guest (receive work can land outside the proxy), git revision, build command, tool versions.
+
+## Verifying the lab itself (`lab selftest`)
+
+1. A/A/A: the same Go binary as three contestants gives no win on any headline metric,
+   and every expected comparison is present with all its blocks.
+2. Known handicaps: Go builds that burn 25 % and 60 % extra CPU per request are detected, and the
+   estimates fall within 10 points. The burn is sized from the A/A/A baseline and a separate
+   timing of the loop, so the lab cannot confirm its own error.
+3. Conformance mutants: 16 patched Go builds, each breaking one rule, each caught by an expected
+   id and no unrelated one ([results](../../../lab/mutants/RESULTS.md)).
+4. Generator headroom: at the highest measured capacity the generator and upstream each use
+   under 70 % of their cores.
+5. Work happened: upstream counts equal generator counts, hashes match, tokens are distinct
+   and valid, no per-socket rule is broken.
+6. Agreement: S1max throughput and p50 within 10 % of a one-thread oha, whose only errors may be the
+   requests cut off at the deadline.
+
+## Competition rules
+
+- Baseline first: idiomatic code, documented default release build, every required rule passing. Tagged.
+- Then optimise freely. A change stays only if conformance still passes. No weaker
+  validation, no detection of the benchmark, no fewer log events at the default level.
+- `unsafe`, FFI and C lines are allowed, counted and reported.
+- Profile-guided builds may train only on the published scenarios. The orchestrator keeps
+  held-out variants (other body sizes, connection counts, header sets) for the final.
+- Threads' own numbers are practice. Only orchestrator runs on a quiet host count.
+- CPU and memory cover the whole process tree. No helper outside the budget.
+- S5 probes every idle tunnel at the end, and memory is read again after churn and load, so
+  dropped tunnels, deferred GC and leaks show.
+- Build timings copy only what git tracks or would track, use an isolated cache, downloaded
+  dependencies and a real one-line change, and include C shims. A different contestant goes first in
+  each repetition. PGO preparation time is listed separately.
+- Report: winner, value, interval and any regression per scenario. No combined score: it would
+  count capacity and CPU twice and hide a bad tail.
