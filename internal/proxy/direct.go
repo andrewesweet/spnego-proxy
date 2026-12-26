@@ -110,7 +110,7 @@ func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
 	}
 
 	boundHost := req.Host
-	upstreamReader := bufio.NewReader(targetConn)
+	upstreamReader := newResponseReader(targetConn)
 
 	for iter := 0; ; iter++ {
 		if iter > 0 {
@@ -178,16 +178,17 @@ func (s *ClientSession) nextDirectRequest(boundHost, target string, iter int) (r
 // reports whether both connections may be reused for a further request;
 // false means the connection must be closed, either because of an error or
 // because a side signalled close.
-func (s *ClientSession) relayDirect(req *http.Request, targetConn net.Conn, upstreamReader *bufio.Reader, target string, iter int) bool {
+func (s *ClientSession) relayDirect(req *http.Request, targetConn net.Conn, upstreamReader *responseReader, target string, iter int) bool {
 	slog.Debug("noproxy HTTP response forwarding start", "target", target, "client_addr", s.clientAddr, "iter", iter)
 	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, targetConn, req, func() error {
 		// Write request in origin form (not proxy form).
 		return req.Write(targetConn)
 	}, func() (*http.Response, error) {
-		resp, readErr := http.ReadResponse(upstreamReader, req)
+		resp, readErr := upstreamReader.readResponse(req)
 		if readErr != nil {
 			return nil, readErr
 		}
+		removeHopByHop(resp.Header)
 		injectVia(resp.Header, resp.Proto, s.cfg.Pseudonym)
 		return resp, nil
 	})
