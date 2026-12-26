@@ -518,6 +518,20 @@ Defined error types relevant to spnego-proxy:
 - **White-box integration test**: `TestResponseWithoutBodyEndsAtHead` sends each kind with and without framing fields on both routes and asserts that the next response on the client connection is read correctly.
 - **Traceability**: RFC 9112 §6.3.
 
+#### E10. Empty Line Before a Request
+
+> "In the interest of robustness, a server that is expecting to receive and parse a request-line SHOULD ignore at least one empty line (CRLF) received prior to the request-line."
+>
+> — RFC 9112, §2.2
+
+**Level**: SHOULD
+**Details**: The proxy ignores one empty line before a request, on a new connection and between two requests. A second one is a malformed request.
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestEmptyLineBeforeRequest` covers both routes; `TestEmptyLineOnlyConnection` covers a connection that sends nothing else.
+- **Traceability**: RFC 9112 §2.2.
+
 ---
 
 ### Group F: Expect / 100-Continue Handling
@@ -890,6 +904,7 @@ Per RFC 9113, §8.2.2: "intermediaries SHOULD also remove other connection-speci
 | E7 | Chunk-extensions forwarded without misframing | MUST |
 | E8 | Chunked trailer consistency | MUST |
 | E9 | Responses to HEAD, 204 and 304 end at the header section | MUST |
+| E10 | Ignore one empty line before a request | SHOULD |
 | F1 | Forward Expect: 100-continue | MUST |
 | F2 | [Interim responses](#f2-interim-responses) | MUST / MUST NOT |
 | G1 | Max-Forwards for TRACE/OPTIONS | MUST |

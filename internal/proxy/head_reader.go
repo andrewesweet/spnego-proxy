@@ -94,14 +94,18 @@ func (f removedFields) restore(header http.Header, transferEncoding []string) {
 // prepareHead reads the next message head, rejoins folded field lines
 // (RFC 9112 §5.2), in a response removes whitespace between a field name and
 // its colon, and puts the result back in front of the unread bytes, also after a
-// read error. The error is io.EOF only if no byte arrived. It stops at a line that
-// net/http will reject, so that a peer that sends no more gets its answer now.
+// read error. It drops one empty line before a request. The error is io.EOF only
+// if no other byte arrived. It stops at a line that net/http will reject, so that
+// a peer that sends no more gets its answer now.
 func (r *headReader) prepareHead(response bool) (removed removedFields, err error) {
 	var head []byte
 	lineStart := 0
 	for n := 0; ; n++ {
 		var line []byte
 		line, err = r.readLine()
+		if n == 0 && !response && err == nil && len(trimEOL(line)) == 0 {
+			line, err = r.readLine() // RFC 9112 §2.2: ignore one empty line
+		}
 		isFieldLine := true
 		if n > 1 && isFolded(line) {
 			head = append(trimEOL(head), ' ')
