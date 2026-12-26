@@ -1,0 +1,239 @@
+//! The byte relay behind a CONNECT, and its idle timeout.
+
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+
+use bytes::{Buf, BytesMut};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional_with_sizes};
+use tokio::time::{Instant, sleep_until};
+
+const COPY_BUFFER: usize = 16 * 1024;
+
+/// Which connection of the tunnel a stream is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Client = 0,
+    Server = 1,
+}
+
+/// When bytes last moved in a tunnel, and which writes are stuck.
+///
+/// Times are nanoseconds since `origin`. One task polls both directions, so the atomics only
+/// serve to share the values between the two streams.
+#[derive(Debug)]
+pub struct Activity {
+    origin: Instant,
+    last: AtomicU64,
+    /// When the oldest unfinished write to each side began, or [`NOT_STUCK`].
+    stuck: [AtomicU64; 2],
+}
+
+const NOT_STUCK: u64 = u64::MAX;
+
+impl Activity {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            last: AtomicU64::new(0),
+            stuck: [const { AtomicU64::new(NOT_STUCK) }; 2],
+        }
+    }
+
+    fn now(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(NOT_STUCK - 1)
+    }
+
+    pub fn touch(&self) {
+        self.last.store(self.now(), Ordering::Relaxed);
+    }
+
+    fn wrote<T>(&self, side: Side, result: &Poll<T>) {
+        let stuck = &self.stuck[side as usize];
+        if result.is_pending() {
+            if stuck.load(Ordering::Relaxed) == NOT_STUCK {
+                stuck.store(self.now(), Ordering::Relaxed);
+            }
+        } else {
+            stuck.store(NOT_STUCK, Ordering::Relaxed);
+        }
+    }
+
+    /// When the tunnel counts as idle if nothing changes: `idle` after the last byte moved, or
+    /// after a write got stuck, whatever the other direction does.
+    fn idle_at(&self, idle: Duration) -> Instant {
+        let since = self
+            .stuck
+            .iter()
+            .chain([&self.last])
+            .map(|time| time.load(Ordering::Relaxed))
+            .min()
+            .unwrap_or_default();
+        self.origin + Duration::from_nanos(since) + idle
+    }
+
+    /// Completes when the tunnel has been idle for `idle`.
+    async fn wait_until_idle(&self, idle: Duration) {
+        loop {
+            let deadline = self.idle_at(idle);
+            if deadline <= Instant::now() {
+                return;
+            }
+            sleep_until(deadline).await;
+        }
+    }
+}
+
+/// A stream that reports the bytes it moves to an [`Activity`].
+#[derive(Debug)]
+pub struct Tracked<S> {
+    inner: S,
+    side: Side,
+    activity: Arc<Activity>,
+}
+
+impl<S> Tracked<S> {
+    pub fn new(inner: S, side: Side, activity: Arc<Activity>) -> Self {
+        Self {
+            inner,
+            side,
+            activity,
+        }
+    }
+
+    pub fn activity(&self) -> &Arc<Activity> {
+        &self.activity
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Tracked<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let result = ready!(Pin::new(&mut self.inner).poll_read(cx, buf));
+        if buf.filled().len() > before {
+            self.activity.touch();
+        }
+        Poll::Ready(result)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Tracked<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write(cx, data);
+        self.activity.wrote(self.side, &result);
+        if matches!(result, Poll::Ready(Ok(1..))) {
+            self.activity.touch();
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// A stream with bytes that were read from it before the relay began.
+#[derive(Debug)]
+pub struct Prefixed<S> {
+    prefix: BytesMut,
+    inner: S,
+}
+
+impl<S> Prefixed<S> {
+    pub fn new(prefix: BytesMut, inner: S) -> Self {
+        Self { prefix, inner }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.prefix.is_empty() {
+            return Pin::new(&mut self.inner).poll_read(cx, buf);
+        }
+        let count = self.prefix.len().min(buf.remaining());
+        buf.put_slice(&self.prefix[..count]);
+        self.prefix.advance(count);
+        if self.prefix.is_empty() {
+            self.prefix = BytesMut::new(); // Gives the memory back for the life of the tunnel.
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Why a tunnel ended.
+#[derive(Debug)]
+pub enum End {
+    /// Both sides finished their streams.
+    Finished,
+    Idle,
+    Failed(io::Error),
+}
+
+/// Relays bytes both ways until both sides have finished, one fails, or the tunnel is idle.
+///
+/// When one side finishes, the other is told and the reverse direction goes on. In every other
+/// case the caller must drop both streams, which closes them.
+pub async fn relay<A, B>(
+    mut client: A,
+    mut server: B,
+    activity: &Activity,
+    idle: Option<Duration>,
+) -> End
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let copy = copy_bidirectional_with_sizes(&mut client, &mut server, COPY_BUFFER, COPY_BUFFER);
+    let result = match idle {
+        None => copy.await,
+        Some(idle) => {
+            activity.touch();
+            tokio::select! {
+                result = copy => result,
+                () = activity.wait_until_idle(idle) => return End::Idle,
+            }
+        }
+    };
+    match result {
+        Ok(_) => End::Finished,
+        Err(error) => End::Failed(error),
+    }
+}
