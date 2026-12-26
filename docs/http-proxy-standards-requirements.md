@@ -726,7 +726,7 @@ Syntax constraints:
 
 **Testing strategy**:
 
-- **White-box integration test**: `TestUnusableServerResponse` covers both routes.
+- **White-box integration test**: `TestHTTP10TransferEncodingRefused` covers both routes.
 - **Traceability**: RFC 9112 §6.1.
 
 ---
