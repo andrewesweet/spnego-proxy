@@ -1,0 +1,3109 @@
+[
+  {
+    "id": "STD-A1",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a77.6.3; internal/proxy/headers.go:87-89; internal/proxy/forward.go:356",
+    "level": "MUST",
+    "statement": "The proxy appends its own Via entry (`<received-protocol> <pseudonym>`) to every forwarded request and preserves existing entries.",
+    "stimulus": "Client sends `GET http://example.com/ HTTP/1.1` with no Via, then a second request with `Via: 1.1 other-proxy`, through the proxy started with pseudonym `<p>` (production pseudonym is `spnego-proxy-<8 lowercase hex>`).",
+    "expect": "Upstream request 1 has `Via: HTTP/1.1 <p>`; request 2 has `Via: 1.1 other-proxy, HTTP/1.1 <p>`.",
+    "go_tests": [
+      "TestA1_RFC9110_ViaAppendedOnForwardedRequest",
+      "TestA1_RFC9110_ViaPreservesExistingEntries",
+      "TestInjectVia_EmptyHeader",
+      "TestInjectVia_AppendsToExisting",
+      "TestGenerateViaPseudonym_HasPrefix",
+      "TestGenerateViaPseudonym_Unique"
+    ],
+    "formal": "m1",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": "appendHeaderValue uses Header.Get then Header.Set, so when the client sends Via on multiple header lines only the first line is preserved and later lines are dropped."
+  },
+  {
+    "id": "STD-A1.2",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a77.6.3; internal/proxy/response.go:209-210; internal/proxy/headers.go:98-108",
+    "level": "MUST",
+    "statement": "The proxy appends its Via entry to every forwarded response, including interim responses and CONNECT responses.",
+    "stimulus": "Upstream returns `HTTP/1.1 200 OK` with or without an existing `Via`; upstream returns a 103 interim response then 200; upstream accepts CONNECT with 200.",
+    "expect": "Each client-visible response contains `Via` containing `<p>`; an existing upstream Via is preserved and the proxy entry appended after `, `; interim and CONNECT responses also carry it.",
+    "go_tests": [
+      "TestA1_RFC9110_ViaAppendedOnResponse",
+      "TestHandleClientAppendsToExistingResponseVia",
+      "TestHandleClientAddsViaToConnectResponse",
+      "TestF2_InterimResponsesRelayedBeforeFinal",
+      "TestD6D7_ConnectInterimResponsesBeforeFinal",
+      "TestNoProxyCONNECTBypassEstablishesDirectTunnel",
+      "TestHopByHop_ViaHeaderStillInjected",
+      "TestForwardingHeadersDoNotAffectVia"
+    ],
+    "formal": "m1",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": "appendHeaderValue reads Header.Get and writes Header.Set, so if the upstream sends Via on multiple field lines only the first value survives when the proxy appends its entry."
+  },
+  {
+    "id": "STD-A2",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a77.6.3; internal/proxy/forward.go:35-38",
+    "level": "SHOULD",
+    "statement": "A request whose Via already identifies this proxy instance causes a local 502 `proxy_loop_detected` without forwarding or acquiring a token.",
+    "stimulus": "Client sends `GET http://example.com/ HTTP/1.1` with `Via: 1.1 <p>`; also with `Via: 1.1 <p>-extended`, with `Via: 1.1 other`, and with `Via: 1.1 <p>` plus `Connection: Via`.",
+    "expect": "Own pseudonym (matched as a substring of the first Via value) returns `HTTP/1.1 502 Bad Gateway`, `Proxy-Status: spnego-proxy; error=proxy_loop_detected`, exact loop body, and zero upstream requests/token calls; another pseudonym is forwarded and gets the proxy Via appended; `Connection: Via` does not bypass detection.",
+    "go_tests": [
+      "TestA2_RFC9110_LoopDetectionReturns502",
+      "TestA3_RFC9209_ProxyStatusOnLoopDetected",
+      "TestA2_RFC9110_DifferentPseudonymNotDetectedAsLoop",
+      "TestA2_RFC9110_SubstringPseudonymDetectedAsLoop",
+      "TestHopByHop_ConnectionViaCannotBypassLoopDetection"
+    ],
+    "formal": "m1",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": "Loop detection calls Header.Get on Via, which inspects only the first Via header line, so a pseudonym present only on a later Via line is not detected."
+  },
+  {
+    "id": "STD-A3",
+    "kind": "standard",
+    "source": "RFC 9209 \u00a72, \u00a72.3; internal/proxy/errors_proxy.go:147-165",
+    "level": "MAY",
+    "statement": "Every proxy-generated error response carries a structured `Proxy-Status` header `spnego-proxy; error=<token>` and the fixed plain-text error body.",
+    "stimulus": "Trigger a proxy-generated error (for example malformed request, loop, forbidden CONNECT port, refused upstream, token failure, timeout).",
+    "expect": "Response has `Proxy-Status: spnego-proxy; error=<token>` (RFC 8941 structured field), `Content-Type: text/plain; charset=utf-8`, `Connection: close`, exact `Content-Length`, and body `spnego-proxy error: <token>\\n\\n<message>\\n\\nSuggested action: <action>\\n`.",
+    "go_tests": [
+      "TestA3_RFC9209_ProxyStatusOnProxyInternalError",
+      "TestA3_RFC9209_ProxyStatusOnMalformedRequest",
+      "TestA3_RFC9209_ProxyStatusOnConnectionTerminated",
+      "TestA3_RFC9209_ProxyStatusOnLoopDetected",
+      "TestL2_RFC9110_GatewayTimeoutOnDialTimeout",
+      "TestL1_RFC9112_BadGatewayOnConnectionRefused",
+      "TestD4_ConnectPortRestriction",
+      "TestE5_RFC9110_ResponseHeaderControlOctetsRejected"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-B1",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a77.6.1; internal/proxy/headers.go:123-156",
+    "level": "MUST",
+    "statement": "Before forwarding a request, the proxy removes Connection and every header field named as a connection option, plus Keep-Alive, Proxy-Connection, TE, Trailer, Upgrade and Proxy-Authorization.",
+    "stimulus": "Client sends GET with `Connection: X-Custom-Hop`, `X-Custom-Hop: secret`, `X-Legitimate: keep-me`; also `Connection: X-Hop-A, X-Hop-B`; also each of `Keep-Alive: timeout=5`, `Proxy-Connection: keep-alive`, `TE: trailers`, `Trailer: X-Checksum`, `Upgrade: websocket`.",
+    "expect": "Upstream sees none of Connection, named headers, Keep-Alive, Proxy-Connection, TE, Trailer, Upgrade, or client Proxy-Authorization; end-to-end headers such as X-Legitimate are preserved.",
+    "go_tests": [
+      "TestB1_RFC9110_ConnectionHeaderAndNamedHeadersRemoved",
+      "TestB1_RFC9110_ConnectionHeaderMultipleValues",
+      "TestHopByHop_WellKnownHeadersStripped",
+      "TestSanitizeHopByHop_Unit",
+      "TestHopByHop_EndToEndHeadersPreserved"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-B1.2",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a77.6.1; internal/proxy/response.go:156-213",
+    "level": "MUST",
+    "statement": "Hop-by-hop headers named in an upstream response Connection header, and well-known hop-by-hop response headers, are removed before forwarding downstream.",
+    "stimulus": "Upstream returns `HTTP/1.1 200 OK` with `Connection: X-Hop`, `X-Hop: secret`, `Keep-Alive: timeout=5`, `Proxy-Connection: keep-alive`, `Upgrade: websocket`, `TE: trailers`, `Content-Length: 0`.",
+    "expect": "Client receives none of Connection, X-Hop, Keep-Alive, Proxy-Connection, Upgrade or TE; only Proxy-Authenticate is stripped by the current response path.",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": "sanitizeHopByHop runs only on requests; response hop-by-hop headers (Connection-named fields, Keep-Alive, Proxy-Connection, Upgrade, TE) are relayed to the client unchanged. Only Proxy-Authenticate and TE/CL conflict are handled on responses."
+  },
+  {
+    "id": "STD-B2",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a711.7.1; internal/proxy/headers.go:140-145; internal/proxy/forward.go:120",
+    "level": "MUST",
+    "statement": "A client-supplied Proxy-Authorization is consumed and never forwarded; the proxy injects its own `Proxy-Authorization: Negotiate <token>` on the authenticated hop.",
+    "stimulus": "Client sends `Proxy-Authorization: Basic abc123` on a plain request through the upstream proxy; also on a pipelined second request on an already-authenticated upstream connection.",
+    "expect": "First upstream request has `Proxy-Authorization: Negotiate <token>`, never the client's value; a later request on the same reused upstream connection has no Proxy-Authorization and the client's smuggled value is stripped.",
+    "go_tests": [
+      "TestB2_RFC9110_ClientProxyAuthorizationConsumed",
+      "TestHopByHop_ProxyAuthInjectedAfterSanitization",
+      "TestForwardingHeadersDoNotAffectProxyAuthorization",
+      "TestHandleClientKeepAliveForwardsSecondRequest",
+      "TestRFC4559_ConnectionBoundAuthSingleTokenAcquisition"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-B3",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a711.7.2; internal/proxy/response.go:204-207",
+    "level": "MUST",
+    "statement": "The proxy consumes an upstream 407/Proxy-Authenticate internally for its own SPNEGO negotiation and does not forward the 407 or Proxy-Authenticate to the client.",
+    "stimulus": "Upstream returns `HTTP/1.1 200 OK` with `Proxy-Authenticate: Negotiate`; also an upstream 407 with `Proxy-Authenticate: Negotiate` on a plain request or CONNECT.",
+    "expect": "Client response contains no Proxy-Authenticate header; a 407 status and body are currently forwarded as-is (only the header is stripped), and the proxy makes no internal retry/negotiation.",
+    "go_tests": [
+      "TestForwardingB3_ProxyAuthenticateNotForwardedToClient"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": "The proxy does not consume or answer an upstream 407 internally; it strips Proxy-Authenticate and relays the 407 status and body to the client, contrary to the requirements document's B3 description."
+  },
+  {
+    "id": "STD-C1",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a75.3; internal/proxy/headers.go:123-156",
+    "level": "MUST",
+    "statement": "Multiple field-line values with the same header name retain their relative order when the request is forwarded.",
+    "stimulus": "Client sends raw `GET http://example.com/c1 HTTP/1.1` with `X-Custom: alpha`, `X-Custom: beta`, `X-Custom: gamma` on three lines.",
+    "expect": "Upstream reads `X-Custom` values in order `alpha`, `beta`, `gamma`.",
+    "go_tests": [
+      "TestForwardingC1_SameNameHeaderOrderPreserved"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-C2",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a75.1; internal/proxy/headers.go:111-156",
+    "level": "MUST",
+    "statement": "Unrecognized header fields are forwarded unless named in Connection or otherwise hop-by-hop.",
+    "stimulus": "Client sends `X-Exotic-Widget: foo`, and separately `X-App-Request-Id`, `X-Trace-Context`, `X-Custom-Vendor`.",
+    "expect": "All unrecognized end-to-end headers arrive at upstream with their values unchanged.",
+    "go_tests": [
+      "TestForwardingC2_UnrecognizedHeadersForwarded",
+      "TestForwardingC2_MultipleUnrecognizedHeadersForwarded",
+      "TestHopByHop_EndToEndHeadersPreserved"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-C3",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a73.2.2; internal/proxy/forward.go:360",
+    "level": "MUST",
+    "statement": "For an absolute-form request-target, the forwarded Host is regenerated from the request-target URI and the received Host header is ignored.",
+    "stimulus": "Client sends `GET http://example.com/c3 HTTP/1.1` with `Host: other.com`.",
+    "expect": "Upstream receives `Host: example.com` (from the absolute URI), not `other.com`.",
+    "go_tests": [
+      "TestForwardingC3_HostRegeneratedFromRequestTarget"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-C4",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a73.2.2; internal/proxy/forward.go:360",
+    "level": "MUST",
+    "statement": "The proxy preserves the absolute-path and query of an absolute-form request-target without modification.",
+    "stimulus": "Client sends `GET http://example.com/path/to/resource?q=1&r=2%20 HTTP/1.1`.",
+    "expect": "Upstream sees path `/path/to/resource` and raw query `q=1&r=2%20`.",
+    "go_tests": [
+      "TestForwardingC4_PathAndQueryPreserved"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-C4.2",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a73.2.2; Go net/http Request.Write; internal/proxy/forward.go:360",
+    "level": "MUST",
+    "statement": "An absolute-form request-target with an empty path is forwarded with path `/`.",
+    "stimulus": "Client sends `GET http://example.com HTTP/1.1` (no `/`) and `GET http://example.com?id=1 HTTP/1.1`.",
+    "expect": "Upstream receives origin-form/proxy-form target with path `/` and query retained (`GET http://example.com/ HTTP/1.1`, `GET http://example.com/?id=1 HTTP/1.1`).",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-C5",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a711.7.2; internal/proxy/headers.go:123-156",
+    "level": "MUST",
+    "statement": "End-to-end Authorization header fields are passed through to upstream unmodified.",
+    "stimulus": "Client sends `Authorization: Bearer token123`, `Basic dXNlcjpwYXNz`, `NTLM TlRMTVNTUA`.",
+    "expect": "Upstream receives each Authorization value byte-for-byte unchanged.",
+    "go_tests": [
+      "TestForwardingC5_AuthorizationPassedThrough",
+      "TestForwardingC5_AuthorizationNotModifiedForDifferentSchemes"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-C6",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a75.2; internal/proxy/response.go:48-57, 185-192",
+    "level": "MUST",
+    "statement": "Whitespace between a response header field name and its colon is removed before forwarding downstream.",
+    "stimulus": "Upstream sends `HTTP/1.1 200 OK\\r\\nContent-Type : text/plain\\r\\nContent-Length: 0\\r\\n\\r\\n`.",
+    "expect": "Current Go code rejects the response: client receives 502 Bad Gateway with `Proxy-Status: spnego-proxy; error=http_protocol_error`; it does not normalize and forward `Content-Type: text/plain`.",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": "Go's ReadResponse keeps the trailing space in the header map key (for example `Content-Type `), validateResponseHeaderBytes rejects it as a non-tchar name, and the proxy returns 502 http_protocol_error instead of removing the whitespace and forwarding."
+  },
+  {
+    "id": "STD-C7",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a77.7; internal/proxy/forward.go:422-433",
+    "level": "MUST",
+    "statement": "The proxy does not transform a message body when Cache-Control: no-transform is present.",
+    "stimulus": "Upstream returns `Cache-Control: no-transform` and body `exact body content: binary\\xFF\\x00\\x01`.",
+    "expect": "Client receives Cache-Control: no-transform and body bytes identical to upstream.",
+    "go_tests": [
+      "TestForwardingC7_NoTransformBodyPreserved"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-D1",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a79.3.6; internal/proxy/forward.go:266-271, 394-412",
+    "level": "MUST",
+    "statement": "A CONNECT request establishes a tunnel to an authority-form request target (`host:port`); a target without an explicit port is invalid.",
+    "stimulus": "Client sends `CONNECT example.com:443 HTTP/1.1\\r\\nHost: example.com:443\\r\\n\\r\\n` through the proxy (upstream responds 200 then data); also `CONNECT example.com HTTP/1.1`.",
+    "expect": "For host:port the proxy dials a fresh upstream connection, forwards CONNECT with Via and SPNEGO auth, relays 200 as `HTTP/1.1 200 OK\\r\\nVia: ...\\r\\n\\r\\n`, then forwards bytes both ways opaquely; for a portless target it defaults to port 443 for the allowlist and forwards it rather than rejecting.",
+    "go_tests": [
+      "TestD4_ConnectPortRestriction",
+      "TestD6D7_ConnectInterimResponsesBeforeFinal",
+      "TestHandleClientAddsViaToConnectResponse",
+      "TestNoProxyCONNECTBypassEstablishesDirectTunnel"
+    ],
+    "formal": "m3",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": "A CONNECT target without an explicit port is accepted and defaults to port 443 (validateRequest and dialDirect default port), whereas RFC 9110 \u00a79.3.6 and the requirements document D1 note that the client must send a port."
+  },
+  {
+    "id": "STD-D2",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a79.3.6; internal/proxy/connect.go:188-224",
+    "level": "MUST",
+    "statement": "When one side of a tunnel closes, the proxy drains outstanding bytes to the other side before closing both connections.",
+    "stimulus": "Upstream accepts CONNECT, sends 200, writes `TUNNEL-DATA-FROM-UPSTREAM-THAT-MUST-ARRIVE`, then closes; also client sends CONNECT plus payload in one write.",
+    "expect": "Client receives the entire tunnel payload before EOF; bytes buffered behind the CONNECT request are forwarded after 200, not dropped.",
+    "go_tests": [
+      "TestD2_UpstreamBufferedDataDrainedOnClose",
+      "TestHandleClientForwardsBufferedData",
+      "TestCloseWriteCalledOnForwardCompletion"
+    ],
+    "formal": "m3",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-D2.2",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a79.3.6; internal/proxy/connect.go:180-224",
+    "level": "MUST",
+    "statement": "A normal half-close in one tunnel direction is propagated with CloseWrite so the reverse direction can finish sending its reply.",
+    "stimulus": "Client sends `request` through an established tunnel then half-closes its write side; upstream reads EOF, sends `reply`, and half-closes; the same is checked over upstream TLS.",
+    "expect": "Upstream receives `request` and EOF; client receives `reply` and EOF; proxy calls CloseWrite on the peer side after a clean EOF, not a full close.",
+    "go_tests": [
+      "TestForwardTunnelEOFAllowsReverseReply",
+      "TestCloseWriteCalledOnForwardCompletion",
+      "TestTunnelTLSRecordProgressAfterHalfClose"
+    ],
+    "formal": "m3",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-D3",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a76.1; internal/proxy/headers.go:91-109",
+    "level": "MUST",
+    "statement": "A proxy-generated 2xx response to CONNECT contains no Transfer-Encoding header.",
+    "stimulus": "Client sends CONNECT; upstream returns 200; direct `-noproxy` CONNECT also returns a local 200.",
+    "expect": "2xx CONNECT response is `HTTP/1.1 200 OK\\r\\nVia: ...\\r\\n\\r\\n` with no Transfer-Encoding, Content-Length or Connection headers.",
+    "go_tests": [
+      "TestD3_RFC9112_NoTransferEncodingInCONNECTResponse",
+      "TestD6D7_ConnectInterimResponsesBeforeFinal",
+      "TestNoProxyCONNECTBypassEstablishesDirectTunnel"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-D4",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a79.3.6; internal/proxy/forward.go:40-51; internal/proxy/config.go:137-141",
+    "level": "SHOULD",
+    "statement": "CONNECT is restricted to the configured port allowlist (default CLI `443`), rejecting unlisted ports with 403.",
+    "stimulus": "Proxy configured with `-connect-ports 443,8443`; client sends `CONNECT example.com:443`, `CONNECT example.com:25`, and `CONNECT example.com` (no port).",
+    "expect": "443 and portless (treated as 443) succeed to upstream CONNECT; port 25 returns 403 Forbidden with `Proxy-Status: spnego-proxy; error=http_request_denied` and the exact forbidden-port body, with zero upstream requests.",
+    "go_tests": [
+      "TestD4_ConnectPortRestriction",
+      "TestD5_ConnectionClosedAfterConnectRejection",
+      "TestHandleClientRejectsSmuggledRequest",
+      "FuzzConnectPortChain"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-D4.2",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a79.3.6; internal/proxy/config.go:139-141",
+    "level": "SHOULD",
+    "statement": "An empty configured port list and the wildcard `*` both allow CONNECT to every port.",
+    "stimulus": "Proxy configured with ConnectPorts empty (`-connect-ports \"\"` via CLI or empty slice in Config) or `*`; client sends CONNECT to ports 25, 443, 8080, 9999.",
+    "expect": "Every CONNECT passes the port gate and is forwarded/tunnelled; 200 returned when upstream accepts.",
+    "go_tests": [
+      "TestD4_EmptyPortListAllowsAll",
+      "TestConnectPortWildcard"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-D5",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a711.2; internal/proxy/forward.go:232-238",
+    "level": "MUST",
+    "statement": "When a CONNECT request is rejected, the proxy closes the underlying connection after the error response and processes no further requests on it.",
+    "stimulus": "Client sends CONNECT to a disallowed port, reads the 403 response, then attempts to read another byte; also pipelined CONNECT behind GET is rejected.",
+    "expect": "After the 403 response the client reads EOF/closed promptly; a pipelined second request after a rejected CONNECT is never processed; upstream receives no CONNECT.",
+    "go_tests": [
+      "TestD5_ConnectionClosedAfterConnectRejection",
+      "TestHandleClientRejectsSmuggledRequest"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-D6",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a711.2; internal/proxy/connect.go:226-270; internal/proxy/forward.go:394-412",
+    "level": "MUST",
+    "statement": "The proxy waits for the upstream 2xx response before forwarding any client tunnel payload.",
+    "stimulus": "Client sends `CONNECT example.com:443 ...` immediately followed in the same write by `TLS-CLIENT-HELLO-BYTES`; upstream delays 100 ms before answering 200.",
+    "expect": "Upstream receives no bytes beyond the CONNECT request during the delay; after 200, client payload is forwarded intact; if upstream rejects non-2xx, payload is never forwarded.",
+    "go_tests": [
+      "TestD6_ClientPayloadNotSentBeforeUpstream2xx",
+      "TestD6D7_ConnectInterimResponsesBeforeFinal",
+      "TestHandleClientForwardsBufferedData"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-D7",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a79.3.6; internal/proxy/connect.go:244-266; internal/proxy/direct.go:220-238",
+    "level": "MUST",
+    "statement": "The proxy never sends a 2xx CONNECT response unless an upstream or direct tunnel connection is established, and relays upstream non-2xx responses instead of synthesising 200.",
+    "stimulus": "Upstream returns 403 with body `CONNECT denied by upstream`; direct noproxy CONNECT dials a closed port; upstream delays 200 until connection established.",
+    "expect": "Client receives 403 with body `CONNECT denied by upstream` (and Via); direct dial failure gives 502 connection_refused or 504 connection_timeout and no 200; 200 arrives only after upstream/direct connection succeeds.",
+    "go_tests": [
+      "TestD7_UpstreamNon2xxRelayedToClient",
+      "TestD6D7_ConnectInterimResponsesBeforeFinal",
+      "TestD6_ClientPayloadNotSentBeforeUpstream2xx"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-E1",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a76.1; internal/proxy/headers.go:148-155",
+    "level": "MUST",
+    "statement": "When a request carries both Transfer-Encoding and Content-Length, Content-Length is removed before forwarding while chunked framing is preserved.",
+    "stimulus": "Client sends raw `GET http://example.com/e1 HTTP/1.1` with `Transfer-Encoding: chunked`, `Content-Length: 100`, body `0\\r\\n\\r\\n`.",
+    "expect": "Upstream receives one request with Transfer-Encoding chunked and no Content-Length; response 200 relayed; zero framing desync.",
+    "go_tests": [
+      "TestE1_RFC9112_TEAndCLConflictRemovesCL",
+      "TestSanitizeHopByHop_Unit"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-E1.2",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a76.1; internal/proxy/response.go:194-202",
+    "level": "MUST",
+    "statement": "When an upstream response carries both Transfer-Encoding and Content-Length, Content-Length is removed before relaying downstream.",
+    "stimulus": "Upstream sends `HTTP/1.1 200 OK` with `Transfer-Encoding: chunked`, `Content-Length: 5`, body `5\\r\\nhello\\r\\n0\\r\\n\\r\\n`.",
+    "expect": "Client receives 200 with Transfer-Encoding chunked and no Content-Length; body `hello` intact.",
+    "go_tests": [
+      "TestE1_RFC9112_ResponseTEAndCLConflictRemovesCL",
+      "FuzzUpstreamResponseFraming"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-E2",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a76.1; internal/proxy/response.go:106-131, 156-183",
+    "level": "MUST",
+    "statement": "An upstream response with an invalid or conflicting Content-Length and no valid framing is rejected with 502 Bad Gateway.",
+    "stimulus": "Upstream sends `HTTP/1.1 200 OK` with `Content-Length: not-a-number`, or `Content-Length: 5` and `Content-Length: 10`, or `Content-Length: 5, 6` (via upstream-proxy path).",
+    "expect": "Client receives 502 Bad Gateway with `Proxy-Status: spnego-proxy; error=http_protocol_error` and the exact invalid-Content-Length body; malformed response is not relayed.",
+    "go_tests": [
+      "TestE2_RFC9112_InvalidContentLengthInResponse",
+      "TestE2_RFC9112_MultipleDifferingCLInResponse",
+      "TestValidateResponseContentLength_Unit",
+      "FuzzContentLengthValues",
+      "FuzzUpstreamResponseFraming"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": "On the -noproxy direct path, relayDirect reads with http.ReadResponse only and does not run validateResponseContentLength; a final response with invalid Content-Length logs an error and closes the client connection with no 502 response, unlike the upstream-proxy path."
+  },
+  {
+    "id": "STD-E2.2",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a76.1; internal/proxy/response.go:106-131",
+    "level": "MUST",
+    "statement": "A valid upstream Content-Length is relayed with its body intact.",
+    "stimulus": "Upstream returns 200 with `Content-Length: 5` and body `hello`.",
+    "expect": "Client receives 200 and body exactly `hello`.",
+    "go_tests": [
+      "TestE2_RFC9112_ValidContentLengthInResponsePassesThrough"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-E3",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a75.2; Go net/textproto via internal/proxy/response.go:156-157",
+    "level": "MUST",
+    "statement": "An obs-fold in an upstream response header is either replaced with SP octets before forwarding or answered with 502.",
+    "stimulus": "Upstream sends `HTTP/1.1 200 OK\\r\\nX-Fold: a\\r\\n b\\r\\nContent-Length: 0\\r\\n\\r\\n`.",
+    "expect": "Current Go parser unfolds the continuation: client receives `X-Fold: a b` (single space) with status 200 and no CR/LF inside the value.",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-E4",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a76.1; net/http.ReadRequest via internal/proxy/forward.go:296",
+    "level": "MUST",
+    "statement": "A request whose Transfer-Encoding does not have a supported final chunked coding is rejected with 400 and never forwarded.",
+    "stimulus": "Client sends raw `POST http://example.com/e3 HTTP/1.1` with `Transfer-Encoding: gzip` or `Transfer-Encoding: chunked, gzip` or `Transfer-Encoding: gzip, chunked` and no body.",
+    "expect": "Client receives 400 Bad Request with `Proxy-Status: spnego-proxy; error=http_request_error`; upstream receives zero requests and connection closes.",
+    "go_tests": [
+      "TestE3_RFC9112_NonChunkedTransferEncoding_Request"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-E5",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a76.1; net/http.ReadRequest via internal/proxy/forward.go:296",
+    "level": "MUST",
+    "statement": "Request-side Content-Length anomalies (negative, plus-prefixed, hex, non-numeric, or differing duplicate values) are rejected before forwarding.",
+    "stimulus": "Client sends raw POST with `Content-Length: -1`, `+5`, `0x05`, `abc`, or two lines `Content-Length: 5` and `Content-Length: 7`.",
+    "expect": "Each returns 400 or 502 with an `http_*` Proxy-Status error (actual Go parser: 400 Bad Request `http_request_error`); upstream receives zero requests.",
+    "go_tests": [
+      "TestE4_RFC9112_RequestContentLengthAnomalies"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-E6",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a75.5, \u00a75.1; internal/proxy/response.go:27-101, 185-192",
+    "level": "MUST",
+    "statement": "Upstream response header field names must be tchar and values must contain no bare CR/LF/NUL or other ASCII control octet except HTAB; otherwise respond 502 http_protocol_error.",
+    "stimulus": "Upstream emits a 200 response with `X-Evil: foo\\rInjected: 1\\r\\n`, or `X-Evil: foo\\x00bar\\r\\n`, or `X-Evil: foo\\x07bar\\r\\n`; unit table also covers DEL, space/paren/colon in names, HTAB and obs-text values.",
+    "expect": "Client receives 502 Bad Gateway with `Proxy-Status: spnego-proxy; error=http_protocol_error` and the exact malformed-response-header body; injected header never reaches client; HTAB, obs-text UTF-8 and empty values are accepted.",
+    "go_tests": [
+      "TestE5_RFC9110_ResponseHeaderControlOctetsRejected",
+      "TestValidateResponseHeaderBytes_Unit",
+      "FuzzHeaderByteValidators",
+      "FuzzUpstreamResponseFraming"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": "Final responses on the -noproxy direct path are not passed through validateResponseHeaderBytes (only interim responses are), so a malformed final response there closes the connection without a 502 body; also Go's parser rejects bare CR/NUL before the validator on both paths."
+  },
+  {
+    "id": "STD-E7",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a77.1.1; internal/proxy/forward.go:360; Go chunked reader",
+    "level": "MUST",
+    "statement": "A chunked request body whose chunks carry chunk extensions is relayed without misframing; extensions may be dropped.",
+    "stimulus": "Client sends raw `POST http://example.com/e6 HTTP/1.1` with `Transfer-Encoding: chunked` and body `5;ext=foo\\r\\nhello\\r\\n0\\r\\n\\r\\n`.",
+    "expect": "Upstream receives one request with body exactly `hello` (re-framed chunked without extension) and 200 is returned.",
+    "go_tests": [
+      "TestE6_RFC9112_ChunkExtensionsForwardedSafely"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-E8",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a77.1.2; internal/proxy/headers.go:146; internal/proxy/response.go:156-213",
+    "level": "MUST",
+    "statement": "Trailer handling is consistent: an advertised response Trailer is delivered with the body (or Trailer and trailers are both stripped); request Trailer headers and trailers are stripped.",
+    "stimulus": "Upstream sends chunked 200 with `Trailer: X-Checksum`, body `hello`, then trailer `X-Checksum: abc123`; client sends a chunked POST with `Trailer: X-Checksum` and trailer.",
+    "expect": "Client receives 200, body `hello`, Trailer header and X-Checksum trailer intact (or neither); upstream receives no request Trailer header/trailer bytes.",
+    "go_tests": [
+      "TestE7_RFC9112_ChunkedResponseWithTrailerConsistent"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-F1",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a710.1.1; internal/proxy/forward.go:360; internal/proxy/response.go:258-274",
+    "level": "MUST",
+    "statement": "A client Expect header is forwarded to the upstream unchanged (case-insensitively matching 100-continue), and no Expect header is invented when absent.",
+    "stimulus": "Client sends `POST http://example.com/upload HTTP/1.1` with `Content-Length: 5` and `Expect: 100-continue` or `Expect: 100-Continue`; another request has no Expect.",
+    "expect": "Upstream receives the Expect header value case-preserved; requests without Expect have no Expect header at upstream.",
+    "go_tests": [
+      "TestF1_ExpectHeaderForwarded",
+      "TestF1_ExpectHeaderNotAddedWhenAbsent"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-F2",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a715.2; internal/proxy/response.go:215-253, 322-361",
+    "level": "MUST",
+    "statement": "Every 1xx response other than 101 is relayed in order to an HTTP/1.1 client with Via and without body framing, then the proxy keeps reading until the final response; 101 stops the interim loop.",
+    "stimulus": "Upstream sends `100 Continue`, `102 Processing`, `103 Early Hints` (Link header), `199 Custom`, then 200; tested on upstream and -noproxy routes for GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS; FuzzReadThroughInterim also sends 101 and bytes after final.",
+    "expect": "HTTP/1.1 client receives each interim status line as `HTTP/1.1 <status>` with Via containing pseudonym, Link preserved on 103, and no Content-Length, Transfer-Encoding or Trailer headers; then receives exactly one final response body; 101 is returned as final and unread bytes after final are preserved.",
+    "go_tests": [
+      "TestF2_InterimResponsesRelayedBeforeFinal",
+      "TestF2_InterimResponsesHaveNoBodyFraming",
+      "FuzzReadThroughInterim"
+    ],
+    "formal": "m1",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-F2.2",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a715.2; internal/proxy/response.go:224-240",
+    "level": "MUST",
+    "statement": "Interim 1xx responses are suppressed for HTTP/1.0 clients, while the final response still reaches them.",
+    "stimulus": "HTTP/1.0 client sends GET through upstream or -noproxy route; origin sends 103 Early Hints then 200 body `/page`; CONNECT HTTP/1.0 with 103 then 200/403 is also tested.",
+    "expect": "Client bytes contain no `Early Hints`/103 response, start with `HTTP/1.1 200 OK` (or final status) and contain the final body; CONNECT HTTP/1.0 also sees only final status and tunnel/rejection behavior.",
+    "go_tests": [
+      "TestF2_InterimResponsesDroppedForHTTP10Client",
+      "TestD6D7_ConnectInterimResponsesBeforeFinal"
+    ],
+    "formal": "m1",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-F2.3",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a710.1.1, \u00a715.2; internal/proxy/response.go:255-320",
+    "level": "MUST",
+    "statement": "When a client waits for 100 Continue before uploading, the proxy reads responses concurrently so 100 reaches the client before the body is sent; an early final response is relayed and the connection is not reused.",
+    "stimulus": "Client sends headers with `Expect: 100-continue` (fixed length, chunked, list `100-continue, 100-continue`, or repeated Expect lines) and withholds body; endpoint sends 100 then echoes 200; separate case endpoint sends 417 early before body.",
+    "expect": "Client receives 100 then sends body and receives 200 echo on both routes; in early-final case client receives 417 `denied` without uploading, connection closes, and any upload race marks connection non-reusable (`resp.Close=true`).",
+    "go_tests": [
+      "TestF2_ExpectContinueBeforeUpload",
+      "TestD3_ExpectRaceDoesNotReuseConnection"
+    ],
+    "formal": "m1",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-F2.4",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a715.2; internal/proxy/session.go:42; internal/proxy/forward.go:218-246",
+    "level": "MUST",
+    "statement": "On a persistent connection each request receives its own final response even when interim responses precede it, sequentially or pipelined.",
+    "stimulus": "Client sends `/first` then `/second` on one connection (sequential and pipelined) with and without an interim 100 before each final; upstream echoes path.",
+    "expect": "Client reads final body `/first` then final body `/second` in order with no leftover interim bytes.",
+    "go_tests": [
+      "TestF2_EachRequestGetsOwnFinalResponse",
+      "TestHandleClientKeepAliveAfterResponseWithBody"
+    ],
+    "formal": "m1",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-F2.5",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a715.2; internal/proxy/connect.go:230-242",
+    "level": "MUST",
+    "statement": "On CONNECT, interim responses (for example 103) are relayed to HTTP/1.1 clients but do not establish or reject the tunnel; the subsequent final response determines the outcome and payload preservation.",
+    "stimulus": "Client sends CONNECT + payload; upstream sends 103 then 200 + server payload, or 103 then 403 + `denied`, for HTTP/1.1 and HTTP/1.0 clients.",
+    "expect": "HTTP/1.1 client receives 103 with Via and Link, then final 200 (no CL/TE/Connection, tunnel bytes `SERVER-TUNNEL-DATA` + client payload) or 403 body `denied` then EOF; HTTP/1.0 client sees only final; payload never forwarded before final 2xx.",
+    "go_tests": [
+      "TestD6D7_ConnectInterimResponsesBeforeFinal"
+    ],
+    "formal": "m3",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-G1",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a77.6.2; internal/proxy/forward.go:53-89",
+    "level": "MUST",
+    "statement": "For TRACE and OPTIONS, Max-Forwards is decremented by one when positive, a zero value is answered locally with 200 and not forwarded, non-numeric values pass unchanged, absent is not added, and other methods keep the header unchanged.",
+    "stimulus": "Table of raw requests: TRACE MF=0, OPTIONS MF=0, TRACE MF=1, OPTIONS MF=3, GET MF=5, TRACE absent, TRACE `not-a-number` (and negative MF is treated like zero by code).",
+    "expect": "MF=0/negative local 200 with empty body and zero upstream requests; MF=1 forwards MF=0; MF=3 forwards MF=2; GET MF=5 forwards 5; absent remains absent; non-numeric forwards `not-a-number`.",
+    "go_tests": [
+      "TestG1_MaxForwards_Table"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-G1.2",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a77.6.2, \u00a79.3.7; internal/proxy/headers.go:169-185",
+    "level": "MUST",
+    "statement": "The local response to a terminal TRACE/OPTIONS Max-Forwards request is 200 with an empty body; OPTIONS advertises the exact Allow method set and both carry Connection: close and Content-Type text/plain; charset=utf-8.",
+    "stimulus": "Raw `OPTIONS http://example.com/ HTTP/1.1` with `Max-Forwards: 0`; raw TRACE with `Max-Forwards: 0`.",
+    "expect": "Exact bytes: `HTTP/1.1 200 OK\\r\\nAllow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT\\r\\nConnection: close\\r\\nContent-Type: text/plain; charset=utf-8\\r\\nContent-Length: 0\\r\\n\\r\\n` for OPTIONS; TRACE omits Allow and otherwise matches; no Via or Proxy-Status; connection closes.",
+    "go_tests": [
+      "TestG1_MaxForwards_Table"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-H1",
+    "kind": "standard",
+    "source": "RFC 7239 \u00a7\u00a74-6.3; internal/proxy/headers.go:26-32, 53-58",
+    "level": "MAY",
+    "statement": "When -forwarded is enabled, the proxy appends an RFC 7239 Forwarded entry with obfuscated for, by, host and proto parameters, preserving existing entries; otherwise it adds none.",
+    "stimulus": "Proxy default (disabled) and with `-forwarded`; client sends no Forwarded, then `Forwarded: for=192.0.2.60;proto=http;by=203.0.113.43`.",
+    "expect": "Disabled: no Forwarded header. Enabled: `Forwarded: for=_<8 lowercase hex>;proto=http` (new random ID per request); chained after existing value separated by `, `; no by or host parameters are emitted.",
+    "go_tests": [
+      "TestForwardedDisabledByDefault",
+      "TestForwardedHeaderAdded",
+      "TestForwardedChaining",
+      "TestForwardedObfuscatedFormat",
+      "TestGenerateObfuscatedIDUniqueness",
+      "TestBothForwardingHeadersEnabled"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": "The implementation emits only for and proto parameters; it does not emit the by or host parameters described in the requirements document's H1. Multiple client Forwarded header lines are collapsed to the first because appendHeaderValue uses Header.Get/Set."
+  },
+  {
+    "id": "STD-H2",
+    "kind": "standard",
+    "source": "X-Forwarded-For de facto; internal/proxy/headers.go:60-64",
+    "level": "MAY",
+    "statement": "When -x-forwarded-for is enabled, the proxy appends the client IP to X-Forwarded-For, preserving any existing value.",
+    "stimulus": "Proxy with `-x-forwarded-for`; client 127.0.0.1 sends no XFF, then `X-Forwarded-For: 10.0.0.1`.",
+    "expect": "Disabled: no XFF. Enabled: `X-Forwarded-For: 127.0.0.1`; with existing value `10.0.0.1, 127.0.0.1`.",
+    "go_tests": [
+      "TestXForwardedForDisabledByDefault",
+      "TestXForwardedForAdded",
+      "TestXForwardedForChaining"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": "Multiple existing X-Forwarded-For header lines are collapsed to the first because appendHeaderValue uses Header.Get then Header.Set."
+  },
+  {
+    "id": "STD-H3",
+    "kind": "standard",
+    "source": "X-Forwarded-Proto de facto; internal/proxy/headers.go:65-68",
+    "level": "MAY",
+    "statement": "When -x-forwarded-for is enabled (the single flag also enables X-Forwarded-Proto), X-Forwarded-Proto is set to `http` only if the header is absent; otherwise it is preserved.",
+    "stimulus": "Proxy with `-x-forwarded-for`; client sends no X-Forwarded-Proto, then `X-Forwarded-Proto: https`; proxy without the flag sends no header.",
+    "expect": "Absent with flag off; `http` when enabled and absent; existing `https` preserved unchanged.",
+    "go_tests": [
+      "TestXForwardedProtoAddedWithXFF",
+      "TestXForwardedProtoNotOverwritten",
+      "TestXForwardedProtoAbsentWhenDisabled"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-H4",
+    "kind": "standard",
+    "source": "X-Forwarded-Host de facto; internal/proxy/headers.go:69-72",
+    "level": "MAY",
+    "statement": "When -x-forwarded-for is enabled, X-Forwarded-Host is set to the request Host only if absent; otherwise it is preserved.",
+    "stimulus": "Proxy with `-x-forwarded-for`; client sends `GET http://example.com/test` with no X-Forwarded-Host, then `X-Forwarded-Host: original.example.com`.",
+    "expect": "Absent with flag off; `X-Forwarded-Host: example.com` when enabled (the request-target host, since ReadRequest sets req.Host from the absolute URI); existing value preserved unchanged.",
+    "go_tests": [
+      "TestXForwardedHostAddedWithXFF",
+      "TestXForwardedHostNotOverwritten",
+      "TestXForwardedHostAbsentWhenDisabled"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-I1",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a79.3; internal/proxy/forward.go:97-102",
+    "level": "MUST",
+    "statement": "The proxy never keeps a persistent connection with an HTTP/1.0 client, even when the client sends Connection: Keep-Alive.",
+    "stimulus": "Client sends `GET http://example.com/ HTTP/1.0` with and without `Connection: Keep-Alive`; 10 concurrent HTTP/1.0 clients send requests.",
+    "expect": "Each receives 200 then the proxy closes the connection (read returns EOF/closed); connectionWillClose returns true for HTTP/1.0 regardless of req.Close.",
+    "go_tests": [
+      "TestI1I2_ConnectionClosedAfterResponse",
+      "TestI1I2_ConcurrentConnectionsClosed"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-I2",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a79.6; internal/proxy/forward.go:97-102, 383",
+    "level": "MUST",
+    "statement": "Connection: close from the client or upstream response closes the client connection after the final response and prevents processing any pipelined further request.",
+    "stimulus": "Client sends `GET ... Connection: close` pipelined with a second GET; upstream returns `Connection: close` on the first response while a second GET is pipelined; HTTP/1.0 client also tested.",
+    "expect": "Client receives the first response then connection closes; upstream receives exactly one request when client requested close or when response signaled close; no second response is sent.",
+    "go_tests": [
+      "TestI2_RFC9112_RequestConnectionCloseTerminatesKeepAliveLoop",
+      "TestHandleClientConnectionCloseTerminatesLoop",
+      "TestI1I2_ConnectionClosedAfterResponse"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-J1",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a72.1; internal/proxy/errors_proxy.go:147-165; internal/proxy/headers.go:169-185",
+    "level": "MUST",
+    "statement": "Proxy-generated error and local responses advertise HTTP/1.1 in their status line.",
+    "stimulus": "Trigger upstream dial timeout (504), connection refused (502), malformed request (400), Max-Forwards local answer, and direct noproxy CONNECT 200.",
+    "expect": "Status line begins `HTTP/1.1 ` for every locally generated response; forwarded upstream responses preserve upstream protocol version (upstream CONNECT 2xx status uses upstream ProtoMajor/Minor).",
+    "go_tests": [
+      "TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses",
+      "TestG1_MaxForwards_Table",
+      "TestNoProxyCONNECTBypassEstablishesDirectTunnel"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-J2",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a77.8; internal/proxy/headers.go:140-145",
+    "level": "MUST",
+    "statement": "Upgrade is not forwarded to the next inbound server because the proxy does not support protocol upgrades.",
+    "stimulus": "Client sends `Upgrade: websocket` (and Connection: upgrade) on a forwarded request.",
+    "expect": "Upstream request contains no Upgrade header (and no Connection header); proxy does not negotiate an upgrade.",
+    "go_tests": [
+      "TestHopByHop_WellKnownHeadersStripped",
+      "TestSanitizeHopByHop_Unit"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-K3",
+    "kind": "standard",
+    "source": "RFC 9113 \u00a78.2.2 de facto; internal/proxy/headers.go:136-145",
+    "level": "SHOULD",
+    "statement": "The non-standard Proxy-Connection header is stripped from forwarded requests.",
+    "stimulus": "Client sends `Proxy-Connection: keep-alive`.",
+    "expect": "Upstream request contains no Proxy-Connection header.",
+    "go_tests": [
+      "TestHopByHop_WellKnownHeadersStripped",
+      "TestSanitizeHopByHop_Unit"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-K4",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a7\u00a76, 11.2; RFC 4559 \u00a75; internal/proxy/forward.go:31-63, 218-246; internal/proxy/direct.go:141-174",
+    "level": "MUST",
+    "statement": "Every request on a persistent connection is re-parsed, re-validated, and sanitized independently before forwarding; pipelined bytes are never raw-copied onto an authenticated upstream connection.",
+    "stimulus": "Client pipelines valid GET followed by forbidden `CONNECT internal-host:22`, or by request with `Proxy-Authorization: Negotiate evil-attacker-token`, or three requests on one upstream connection; another case pipelines GET + CONNECT on direct HTTP connection.",
+    "expect": "First GET reaches upstream with proxy token; forbidden CONNECT receives 403 `http_request_denied` and upstream sees no CONNECT; smuggled Proxy-Authorization is absent from second upstream request (token acquired once); direct HTTP pipelined CONNECT receives 400 `http_request_denied`.",
+    "go_tests": [
+      "TestHandleClientRejectsSmuggledRequest",
+      "TestRFC4559_ConnectionBoundAuthSingleTokenAcquisition",
+      "TestHandleClientKeepAliveForwardsSecondRequest",
+      "TestHandleDirectHTTPRejectsSmuggledConnect"
+    ],
+    "formal": "m1",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-K4.2",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a711.2; internal/proxy/direct.go:99-174",
+    "level": "MUST",
+    "statement": "A direct -noproxy HTTP connection is bound to the host it was dialled for: a later request for another host closes that connection and is re-routed normally, never sent to the wrong target.",
+    "stimulus": "Client pipelines `GET http://<first-target>/a` then `GET http://<second-target>/b` on one proxy connection, where both match -noproxy, and where second does not match -noproxy; host canonicalisation cases (`example.com`, `example.com:80`, case, whitespace, IPv6 brackets, different ports).",
+    "expect": "First target receives `/a` only; second host receives `/b` on a new direct connection if bypassed or via upstream if not; first target receives no second request; sameHost treats equivalent default-port/case/trim forms equal and different ports/hosts unequal.",
+    "go_tests": [
+      "TestHandleDirectHTTPReroutesSecondHost",
+      "TestSameHostCanonicalisation",
+      "FuzzSameHost"
+    ],
+    "formal": "m5",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-K1.1",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a75.5; internal/proxy/response.go:48-57; Go net/http",
+    "level": "MUST",
+    "statement": "Client header CR/LF/obs-fold is not forwarded as bare CR or LF to upstream.",
+    "stimulus": "Client sends raw `GET http://example.com/e5b HTTP/1.1` with `X-Evil: foo\\r\\n X-Continued: tab-folded`.",
+    "expect": "Either 200 with unfolded header value `foo tab-folded` or a 4xx rejection; in all cases no upstream header value contains CR or LF.",
+    "go_tests": [
+      "TestE5_RFC9110_RequestHeaderCRLFNotForwarded"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-L1",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a76.1; internal/proxy/direct.go:58-72; internal/proxy/errors_proxy.go:57-62, 93-98",
+    "level": "MUST",
+    "statement": "An upstream proxy connection failure returns 502 Bad Gateway with a structured error body, not a 200 or silent close.",
+    "stimulus": "Upstream address is a closed loopback port; client sends GET through proxy; also upstream sends invalid HTTP, and upstream connection is terminated while relaying.",
+    "expect": "Closed port returns 502 with `Proxy-Status: spnego-proxy; error=connection_refused` and exact refusal body; malformed response returns 502 `http_protocol_error`; terminated request write returns 502 `connection_terminated`.",
+    "go_tests": [
+      "TestL1_RFC9112_BadGatewayOnConnectionRefused",
+      "TestUnparseableUpstreamReturns502",
+      "TestE2_RFC9112_InvalidContentLengthInResponse",
+      "TestA3_RFC9209_ProxyStatusOnConnectionTerminated"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-L1.2",
+    "kind": "standard",
+    "source": "RFC 9112 \u00a76.1; internal/proxy/response.go:156-213; internal/proxy/errors_proxy.go:185-203",
+    "level": "MUST",
+    "statement": "A response that cannot be parsed as valid HTTP from the upstream proxy is discarded and answered with 502 Bad Gateway.",
+    "stimulus": "Upstream sends `THIS IS NOT HTTP\\r\\n` after reading the forwarded request.",
+    "expect": "Client receives 502 Bad Gateway with `Proxy-Status: spnego-proxy; error=http_protocol_error` and exact unparseable-response body; raw garbage is not relayed; upstream connection closes.",
+    "go_tests": [
+      "TestUnparseableUpstreamReturns502"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-L2",
+    "kind": "standard",
+    "source": "RFC 9110 \u00a715.6.5; internal/proxy/direct.go:58-72; internal/proxy/errors_proxy.go:51-56",
+    "level": "SHOULD",
+    "statement": "An upstream timeout (dial or waiting for an upstream response) returns 504 Gateway Timeout.",
+    "stimulus": "Configure short DialTimeout (for example 50 ms), send GET targeting unreachable `192.0.2.1:1`; upstream TLS handshake stalls beyond dialer timeout; separately accept the connection but never answer the forwarded request.",
+    "expect": "Dial timeout yields 504 Gateway Timeout with `Proxy-Status: spnego-proxy; error=connection_timeout` and exact timeout body within the timeout bound; a connected upstream that never responds currently hangs with no deadline/504.",
+    "go_tests": [
+      "TestL2_RFC9110_GatewayTimeoutOnDialTimeout",
+      "TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses",
+      "TestDialUpstreamTLSHandshakeTimeout"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": "Only the TCP/TLS dial is bounded by -dial-timeout; no deadline is set on writing the forwarded request or reading the upstream response, so a connected but stalled upstream is never timed out with 504."
+  },
+  {
+    "id": "STD-N1",
+    "kind": "standard",
+    "source": "RFC 8470 \u00a75.1; docs/http-proxy-standards-requirements.md N1",
+    "level": "MUST",
+    "statement": "An intermediary forwarding early data before TLS handshake completion must add Early-Data: 1, but this proxy has no client-facing TLS listener so the condition never occurs.",
+    "stimulus": "Client connects over TCP (only supported listener) and sends a request with or without `Early-Data: 1`.",
+    "expect": "Proxy adds no Early-Data header of its own and relays any client-sent Early-Data: 1 unchanged.",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": false,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null,
+    "why_not": "The proxy only listens on plain TCP; there is no 0-RTT client TLS listener to trigger injection."
+  },
+  {
+    "id": "STD-N2",
+    "kind": "standard",
+    "source": "RFC 8470 \u00a75.1; internal/proxy/headers.go:123-156",
+    "level": "MUST",
+    "statement": "The Early-Data header is never removed when present in a request.",
+    "stimulus": "Client sends `Early-Data: 1` on a plain request through the proxy.",
+    "expect": "Upstream receives `Early-Data: 1` unchanged.",
+    "go_tests": [
+      "TestN2_EarlyData_ForwardedToUpstream"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-M1",
+    "kind": "standard",
+    "source": "RFC 9113 \u00a78.2.2; docs/http-proxy-standards-requirements.md M1",
+    "level": "MUST",
+    "statement": "HTTP/1.x to HTTP/2 connection-specific header removal is not applicable because the proxy speaks HTTP/1.x only.",
+    "stimulus": "Client sends an HTTP/2 connection preface (`PRI * HTTP/2.0`).",
+    "expect": "Proxy treats bytes as HTTP/1.x: malformed request returns 400 http_request_error; no HTTP/2 translation exists.",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-M2",
+    "kind": "standard",
+    "source": "RFC 9113 \u00a78.5; docs/http-proxy-standards-requirements.md M2",
+    "level": "MUST",
+    "statement": "HTTP/2 CONNECT pseudo-header handling is not applicable because the proxy does not speak HTTP/2.",
+    "stimulus": "Client sends an HTTP/2 CONNECT frame/preface on the plain listener.",
+    "expect": "Proxy rejects as malformed HTTP/1.x (400/connection close); no HTTP/2 CONNECT semantics exist.",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null
+  },
+  {
+    "id": "STD-M3",
+    "kind": "standard",
+    "source": "docs/http-proxy-standards-requirements.md M3",
+    "level": "MAY",
+    "statement": "HTTP/3 over QUIC/UDP is not supported; the proxy listens on TCP only.",
+    "stimulus": "Send UDP packets to the listener's port.",
+    "expect": "No UDP socket is bound and no HTTP/3 response is produced; TCP listener remains unaffected.",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-1",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-addr` flag (string, default `127.0.0.1:8080`) sets the TCP bind address; an empty value makes -addr and -proxy required check fail with exit 1; invalid bind address fails to listen with exit 1.",
+    "stimulus": "Start the binary with default arguments (or `-addr` unset) and with explicit `-addr <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is `127.0.0.1:8080`; parse/validation behavior: sets the TCP bind address; an empty value makes -addr and -proxy required check fail with exit 1; invalid bind address fails to listen with exit 1; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestParseFlagsOverrides"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-2",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-proxy` flag (string, default ``) sets the upstream proxy address and is required; missing or empty exits 1 with JSON error `-addr and -proxy are required` and usage; also derives default SPN host.",
+    "stimulus": "Start the binary with default arguments (or `-proxy` unset) and with explicit `-proxy <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is ``; parse/validation behavior: sets the upstream proxy address and is required; missing or empty exits 1 with JSON error `-addr and -proxy are required` and usage; also derives default SPN host; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestParseFlagsOverrides",
+      "TestBuildProviderGokrb5MissingConfigRealm"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-3",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-spn` flag (string, default ``) optionally overrides the service principal name, accepting service@host or service/host and normalizing separator for the backend; default derives HTTP/<proxy-host> for gokrb5 and HTTP@<proxy-host> for native GSS.",
+    "stimulus": "Start the binary with default arguments (or `-spn` unset) and with explicit `-spn <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is ``; parse/validation behavior: optionally overrides the service principal name, accepting service@host or service/host and normalizing separator for the backend; default derives HTTP/<proxy-host> for gokrb5 and HTTP@<proxy-host> for native GSS; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestNewGokrb5TokenProviderInfersSPN",
+      "TestNewGokrb5TokenProviderNormalizesExplicitSPN",
+      "TestNormalizeSPN"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-4",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-debug` flag (bool, default `false`) raises slog level to Debug without changing JSON logging format; malformed boolean exits 2.",
+    "stimulus": "Start the binary with default arguments (or `-debug` unset) and with explicit `-debug <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is `false`; parse/validation behavior: raises slog level to Debug without changing JSON logging format; malformed boolean exits 2; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-5",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-dial-timeout` flag (duration, default `30s`) sets upstream/direct TCP dial timeout and upstream TLS handshake context; invalid duration syntax exits 2; 0 means no dial timeout.",
+    "stimulus": "Start the binary with default arguments (or `-dial-timeout` unset) and with explicit `-dial-timeout <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is `30s`; parse/validation behavior: sets upstream/direct TCP dial timeout and upstream TLS handshake context; invalid duration syntax exits 2; 0 means no dial timeout; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestParseFlagsOverrides",
+      "TestL2_RFC9110_GatewayTimeoutOnDialTimeout"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-6",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-read-timeout` flag (duration, default `30s`) sets per-request client read deadline (also bounds idle wait in keep-alive loop); timeout before first request returns 400 http_request_error; invalid syntax exits 2.",
+    "stimulus": "Start the binary with default arguments (or `-read-timeout` unset) and with explicit `-read-timeout <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is `30s`; parse/validation behavior: sets per-request client read deadline (also bounds idle wait in keep-alive loop); timeout before first request returns 400 http_request_error; invalid syntax exits 2; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestHandleClientReadTimeout"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-7",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-drain-timeout` flag (duration, default `30s`) caps how long shutdown waits for active session goroutines before returning; invalid syntax exits 2.",
+    "stimulus": "Start the binary with default arguments (or `-drain-timeout` unset) and with explicit `-drain-timeout <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is `30s`; parse/validation behavior: caps how long shutdown waits for active session goroutines before returning; invalid syntax exits 2; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestShutdownDrainTimeout"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-8",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-keepalive` flag (duration, default `30s`) enables TCP keepalive at this period on client, upstream and direct sockets when >0; 0 disables; invalid syntax exits 2.",
+    "stimulus": "Start the binary with default arguments (or `-keepalive` unset) and with explicit `-keepalive <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is `30s`; parse/validation behavior: enables TCP keepalive at this period on client, upstream and direct sockets when >0; 0 disables; invalid syntax exits 2; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestEnableKeepAlive",
+      "TestHandleClientKeepAlive"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-9",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-idle-timeout` flag (duration, default `5m`) sets CONNECT tunnel shared idle timeout; 0 disables idle check and uses io.Copy; negative is treated as disabled; invalid syntax exits 2.",
+    "stimulus": "Start the binary with default arguments (or `-idle-timeout` unset) and with explicit `-idle-timeout <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is `5m`; parse/validation behavior: sets CONNECT tunnel shared idle timeout; 0 disables idle check and uses io.Copy; negative is treated as disabled; invalid syntax exits 2; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestConnectTunnelIdleTimeout",
+      "TestTunnelDisabledTimeoutPreservesOptimizedCopy"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-10",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-max-conns` flag (int, default `512`) limits concurrent accepted client connections through netutil.LimitListener when >0; 0 (and negative) means unlimited; invalid syntax exits 2.",
+    "stimulus": "Start the binary with default arguments (or `-max-conns` unset) and with explicit `-max-conns <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is `512`; parse/validation behavior: limits concurrent accepted client connections through netutil.LimitListener when >0; 0 (and negative) means unlimited; invalid syntax exits 2; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestLimitListenerBlocksAtCapacity"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-11",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-connect-ports` flag (string, default `443`) sets comma-separated allowed CONNECT ports after SplitCSV; empty string yields empty slice which allows all ports, as does `*`; invalid syntax not applicable (any string parses).",
+    "stimulus": "Start the binary with default arguments (or `-connect-ports` unset) and with explicit `-connect-ports <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is `443`; parse/validation behavior: sets comma-separated allowed CONNECT ports after SplitCSV; empty string yields empty slice which allows all ports, as does `*`; invalid syntax not applicable (any string parses); a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestParseFlagsOverrides",
+      "TestD4_ConnectPortRestriction",
+      "TestD4_EmptyPortListAllowsAll",
+      "TestConnectPortWildcard"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-12",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-allowed-ips` flag (string, default ``) sets comma-separated IP/CIDR client allowlist; empty allows all; invalid IP/CIDR logs `invalid -allowed-ips` and exits 1.",
+    "stimulus": "Start the binary with default arguments (or `-allowed-ips` unset) and with explicit `-allowed-ips <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is ``; parse/validation behavior: sets comma-separated IP/CIDR client allowlist; empty allows all; invalid IP/CIDR logs `invalid -allowed-ips` and exits 1; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestParseAllowedIPs",
+      "TestAllowlistRejectsUnlisted"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-13",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-noproxy` flag (string, default ``) sets comma-separated bypass patterns with precedence flag > NO_PROXY > no_proxy; any string parses (unmatched forms become exact hostnames); startup logs noproxy configured when non-empty.",
+    "stimulus": "Start the binary with default arguments (or `-noproxy` unset) and with explicit `-noproxy <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is ``; parse/validation behavior: sets comma-separated bypass patterns with precedence flag > NO_PROXY > no_proxy; any string parses (unmatched forms become exact hostnames); startup logs noproxy configured when non-empty; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestResolveNoProxy_FlagTakesPrecedence",
+      "TestNoProxyMatcher_MultiplePatterns"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-14",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-cb-threshold` flag (int64, default `3`) sets consecutive token-acquisition failures before breaker opens; valid range 1..4294967295, out-of-range logs invalid flag value and exits 1; non-integer syntax exits 2.",
+    "stimulus": "Start the binary with default arguments (or `-cb-threshold` unset) and with explicit `-cb-threshold <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is `3`; parse/validation behavior: sets consecutive token-acquisition failures before breaker opens; valid range 1..4294967295, out-of-range logs invalid flag value and exits 1; non-integer syntax exits 2; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestValidateFlagsRejectsCircuitBreakerValues",
+      "TestValidateFlagsAcceptsBoundaryValues",
+      "TestCLIRejectsOutOfRangeThresholds"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-15",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-cb-timeout` flag (duration, default `30s`) sets breaker open-to-half-open cooldown; must be >0, non-positive logs invalid flag value and exits 1; invalid duration syntax exits 2.",
+    "stimulus": "Start the binary with default arguments (or `-cb-timeout` unset) and with explicit `-cb-timeout <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is `30s`; parse/validation behavior: sets breaker open-to-half-open cooldown; must be >0, non-positive logs invalid flag value and exits 1; invalid duration syntax exits 2; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestValidateFlagsRejectsCircuitBreakerValues",
+      "TestValidateFlagsAcceptsDefaults"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-16",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-forwarded` flag (bool, default `false`) enables RFC 7239 Forwarded header injection on upstream-routed requests; invalid boolean syntax exits 2.",
+    "stimulus": "Start the binary with default arguments (or `-forwarded` unset) and with explicit `-forwarded <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is `false`; parse/validation behavior: enables RFC 7239 Forwarded header injection on upstream-routed requests; invalid boolean syntax exits 2; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestForwardedHeaderAdded"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-17",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-x-forwarded-for` flag (bool, default `false`) enables X-Forwarded-For, X-Forwarded-Proto and X-Forwarded-Host injection on upstream-routed requests; invalid boolean syntax exits 2.",
+    "stimulus": "Start the binary with default arguments (or `-x-forwarded-for` unset) and with explicit `-x-forwarded-for <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is `false`; parse/validation behavior: enables X-Forwarded-For, X-Forwarded-Proto and X-Forwarded-Host injection on upstream-routed requests; invalid boolean syntax exits 2; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestBothForwardingHeadersEnabled"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-18",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-upstream-tls` flag (bool, default `false`) switches upstream proxy connection to TLS with minimum TLS 1.2; default plain TCP; invalid boolean syntax exits 2.",
+    "stimulus": "Start the binary with default arguments (or `-upstream-tls` unset) and with explicit `-upstream-tls <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is `false`; parse/validation behavior: switches upstream proxy connection to TLS with minimum TLS 1.2; default plain TCP; invalid boolean syntax exits 2; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestUpstreamPlainTCPDefault",
+      "TestUpstreamTLSConnection"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-19",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-upstream-ca` flag (string, default ``) path to PEM CA bundle for upstream TLS verification; unreadable or unparsable file makes startup log failed to build upstream TLS config and exit 1; default uses system roots.",
+    "stimulus": "Start the binary with default arguments (or `-upstream-ca` unset) and with explicit `-upstream-ca <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is ``; parse/validation behavior: path to PEM CA bundle for upstream TLS verification; unreadable or unparsable file makes startup log failed to build upstream TLS config and exit 1; default uses system roots; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestUpstreamTLSConnection"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-20",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-upstream-tls-insecure` flag (bool, default `false`) disables upstream TLS certificate verification and logs a startup warning; invalid boolean syntax exits 2.",
+    "stimulus": "Start the binary with default arguments (or `-upstream-tls-insecure` unset) and with explicit `-upstream-tls-insecure <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is `false`; parse/validation behavior: disables upstream TLS certificate verification and logs a startup warning; invalid boolean syntax exits 2; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-21",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-config` flag (string, default ``) path to Kerberos krb5.conf for gokrb5 password mode; required with `-user` (missing exits 1 provider error); invalid/missing config exits 1.",
+    "stimulus": "Start the binary with default arguments (or `-config` unset) and with explicit `-config <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is ``; parse/validation behavior: path to Kerberos krb5.conf for gokrb5 password mode; required with `-user` (missing exits 1 provider error); invalid/missing config exits 1; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestBuildProviderGokrb5MissingConfigRealm",
+      "TestNewGokrb5TokenProviderReturnsErrorForMissingConfig"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-22",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-user` flag (string, default ``) selects gokrb5 password authentication when non-empty; without -user on non-darwin, provider creation fails with exit 1 native GSS-API error.",
+    "stimulus": "Start the binary with default arguments (or `-user` unset) and with explicit `-user <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is ``; parse/validation behavior: selects gokrb5 password authentication when non-empty; without -user on non-darwin, provider creation fails with exit 1 native GSS-API error; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestBuildProviderNativeUnsupportedPlatform",
+      "TestBuildProviderGokrb5MissingConfigRealm"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-23",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-realm` flag (string, default ``) sets Kerberos realm for gokrb5 password mode; required with -user (missing exits 1 provider error).",
+    "stimulus": "Start the binary with default arguments (or `-realm` unset) and with explicit `-realm <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is ``; parse/validation behavior: sets Kerberos realm for gokrb5 password mode; required with -user (missing exits 1 provider error); a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestBuildProviderGokrb5MissingConfigRealm"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-24",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-password-file` flag (string, default ``) sets password source for gokrb5; file must be readable and have no group/other permission bits (0600/0400 etc), max 4096 bytes, trailing CR/LF stripped, re-read at login/check; missing or insecure file exits 1 at startup.",
+    "stimulus": "Start the binary with default arguments (or `-password-file` unset) and with explicit `-password-file <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is ``; parse/validation behavior: sets password source for gokrb5; file must be readable and have no group/other permission bits (0600/0400 etc), max 4096 bytes, trailing CR/LF stripped, re-read at login/check; missing or insecure file exits 1 at startup; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestBuildProviderGokrb5BadPasswordFile",
+      "TestBuildProviderGokrb5InsecurePasswordPerms",
+      "TestGetPasswordReadsFile",
+      "TestGetPasswordTrimsTrailingCRLF",
+      "TestGetPasswordRejectsInsecurePermissions",
+      "TestGetPasswordAcceptsSecurePermissions",
+      "TestGetPasswordEnforcesSizeLimit"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-25",
+    "kind": "feature",
+    "source": "cli.go:56-93; main.go:26-85",
+    "level": "CONTRACT",
+    "statement": "The `-version` flag (bool, default `false`) prints versionString to stdout and exits 0 before required-flag checks; invalid boolean syntax exits 2.",
+    "stimulus": "Start the binary with default arguments (or `-version` unset) and with explicit `-version <value>` variants, including an invalid value for its type or range where applicable.",
+    "expect": "Default value is `false`; parse/validation behavior: prints versionString to stdout and exits 0 before required-flag checks; invalid boolean syntax exits 2; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestParseFlagsVersion",
+      "TestVersionStringDevel",
+      "TestVersionStringWithVersion",
+      "TestVersionStringFull",
+      "TestVersionStringShortCommit"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-26",
+    "kind": "feature",
+    "source": "main.go:27-36; cli.go:94-98",
+    "level": "CONTRACT",
+    "statement": "`-h` and `-help` print the version string, `Usage of spnego-proxy:` and flag defaults to stderr and exit 0.",
+    "stimulus": "Run `spnego-proxy -h` or `spnego-proxy -help`.",
+    "expect": "Exit code 0; stdout empty; stderr starts with `spnego-proxy version ...`, includes `Usage of spnego-proxy:` and each flag default; no listener is started.",
+    "go_tests": [
+      "TestParseFlagsHelp"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-27",
+    "kind": "feature",
+    "source": "main.go:27-36; cli.go:100-102",
+    "level": "CONTRACT",
+    "statement": "Unknown flags and flag syntax errors print the flag error and usage to stderr and exit 2.",
+    "stimulus": "Run `spnego-proxy -no-such-flag` or `spnego-proxy -dial-timeout notaduration`.",
+    "expect": "Exit code 2; stderr contains `flag provided but not defined` or parse error and usage; stdout empty; no listener started.",
+    "go_tests": [
+      "TestParseFlagsUnknownFlag"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-28",
+    "kind": "feature",
+    "source": "main.go:47-51; cli.go:56-57",
+    "level": "CONTRACT",
+    "statement": "Missing or empty `-addr` or `-proxy` logs a JSON error and usage and exits 1.",
+    "stimulus": "Run `spnego-proxy` with no flags, or `spnego-proxy -proxy p:1 -addr ''`.",
+    "expect": "Exit code 1; stderr contains JSON log msg `-addr and -proxy are required` and flag usage; no listener started.",
+    "go_tests": [
+      "TestCLIRejectsOutOfRangeThresholds"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-29",
+    "kind": "feature",
+    "source": "main.go:66-84; cli.go:150-199",
+    "level": "CONTRACT",
+    "statement": "Startup validates flags, builds the provider, listens, builds allowed-ips/noproxy/upstream TLS config, logs `listening` with addr/proxy/via_pseudonym (and max_conns when >0), then serves until SIGINT/SIGTERM and closes the provider.",
+    "stimulus": "Start with valid gokrb5 flags; trigger invalid allowed-ips, invalid CA file, bind failure, and SIGTERM after a request.",
+    "expect": "Successful startup emits JSON Info `listening` with `addr`, `proxy`, `via_pseudonym` (`spnego-proxy-<8 hex>`), optional `max_conns`; invalid allowed-ips logs `invalid -allowed-ips` and exits 1; invalid CA logs `failed to build upstream TLS config` and exits 1; bind failure logs `failed to listen` with `addr` and exits 1; SIGTERM drains then exits 0 and provider Close runs.",
+    "go_tests": [
+      "TestParseFlagsDefaults",
+      "TestParseFlagsOverrides",
+      "TestShutdownDrainsInFlightConnections"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-30",
+    "kind": "feature",
+    "source": "cli.go:125-144; internal/proxy/auth_notdarwin.go:9-11; internal/proxy/auth_gss_darwin.go:81-90",
+    "level": "CONTRACT",
+    "statement": "Provider selection uses gokrb5 when `-user` is non-empty and native GSS-API otherwise, always wraps the provider in the circuit breaker, and logs `failed to create token provider` with exit 1 on startup failure.",
+    "stimulus": "Start on Linux without `-user`; start with `-user` but missing config/realm; start with valid gokrb5 config/realm/password-file.",
+    "expect": "Without `-user` on non-darwin exits 1 with error `native GSS-API is only available on macOS; use -user, -realm, -config, and -password-file for password-based authentication`; missing config/realm exits 1 with `-config and -realm are required`; successful provider is wrapped so breaker behavior applies to all calls; no listener starts on failure.",
+    "go_tests": [
+      "TestBuildProviderNativeUnsupportedPlatform",
+      "TestBuildProviderGokrb5MissingConfigRealm",
+      "TestBuildProviderWrapsInCircuitBreaker",
+      "TestParseFlagsVersion"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-CLI-31",
+    "kind": "feature",
+    "source": "version.go:11-22; main.go:38-41",
+    "level": "CONTRACT",
+    "statement": "versionString formats devel, version-only, and version-with-commit (commit truncated to 7 characters) and `-version` prints it to stdout then exits 0.",
+    "stimulus": "Run `-version` for builds with version empty and commit empty, version v0.1.0 with empty commit, or version v0.1.0 commit abc1234def5678; short commit `abc` is not truncated.",
+    "expect": "stdout has exactly `spnego-proxy version (devel)\\n`, `spnego-proxy version v0.1.0\\n`, `spnego-proxy version v0.1.0 (commit abc1234)\\n`, or `... (commit abc)\\n` respectively; exit 0; no stderr logs.",
+    "go_tests": [
+      "TestVersionStringDevel",
+      "TestVersionStringWithVersion",
+      "TestVersionStringFull",
+      "TestVersionStringShortCommit"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-LOG-1",
+    "kind": "feature",
+    "source": "main.go:20-24; internal/proxy/config.go:13-15",
+    "level": "CONTRACT",
+    "statement": "All logs are structured JSON objects on stderr with fields `time`, `level`, `msg` and event-specific attributes; `-debug` lowers level to DEBUG; stdout is reserved for `-version`.",
+    "stimulus": "Start proxy normally and with `-debug`, trigger a request, a warning, and an error; inspect stderr and stdout.",
+    "expect": "Every stderr log line parses as JSON with non-empty time, level (`DEBUG`/`INFO`/`WARN`/`ERROR`), and msg; no human console text; stdout empty unless `-version`.",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-LOG-2",
+    "kind": "feature",
+    "source": "cli.go:150-181; main.go:74-79",
+    "level": "CONTRACT",
+    "statement": "Startup/config log fields are part of the log contract: listening (addr, proxy, via_pseudonym, max_conns when >0), noproxy bypass configured (patterns, source `flag` or `env`), upstream TLS insecure warning.",
+    "stimulus": "Start with `-noproxy` flag, with NO_PROXY env only, with `-max-conns 10`, with `-upstream-tls-insecure`, and default max-conns 512.",
+    "expect": "JSON logs: msg `listening` has addr, proxy, via_pseudonym, and max_conns only when -max-conns >0; msg `noproxy bypass configured` has patterns and source `flag` when -noproxy nonempty else `env`; insecure TLS emits Warn `upstream TLS certificate verification is disabled`.",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-LOG-3",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:35-50, 112-126, 335; internal/proxy/direct.go:58-84; internal/proxy/forward.go:159-179",
+    "level": "CONTRACT",
+    "statement": "Operational error and security log events carry fixed JSON message names and fields: proxy loop detected, CONNECT port not allowed, failed to get SPNEGO token, failed to connect to proxy, failed to read request, client IP not in allowlist, empty pseudonym, noproxy direct dial failed/timeout.",
+    "stimulus": "Trigger each condition via the proxy process (loop Via, forbidden CONNECT port, closed upstream with -user, unlisted client IP, malformed request) and inspect JSON fields.",
+    "expect": "Fields: `proxy loop detected` has via, pseudonym, client_addr, method, host; `CONNECT port not allowed` has host, port, client_addr; `failed to get SPNEGO token` has error, error_type, client_addr, upstream_addr, method, host; `failed to connect to proxy` has error, error_type, client_addr, upstream_addr; `failed to read request` has error, error_type=`http_request_error`, client_addr; `client IP not in allowlist` has client_addr; empty pseudonym logs error and closes; direct dial errors include error, error_type, target, client_addr, path (`HTTP`/`CONNECT`).",
+    "go_tests": [
+      "TestGokrb5TokenProviderReadFailureLogsExcludeCredentialPath"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": true,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-LOG-4",
+    "kind": "feature",
+    "source": "internal/proxy/response.go:17-25, 185-203; internal/proxy/connect.go:162-178; internal/proxy/direct.go:78-84",
+    "level": "CONTRACT",
+    "statement": "Forwarding and response-error log events specify fields: TE/CL conflict resolved (direction, action, transfer_encoding, content_length), upstream response errors (error, error_type, client_addr, upstream_addr), forward failures and closes (error/from/to).",
+    "stimulus": "Trigger a malformed upstream response (invalid Content-Length, bad header byte, unparseable HTTP) and a tunnel idle timeout/close; send TE+CL on a request.",
+    "expect": "Malformed Content-Length/malformed header log at ERROR with msg `invalid Content-Length in upstream response` or `malformed upstream response header` and fields error, error_type, client_addr, upstream_addr; unparseable logs Warn `unparseable upstream response` with error_type `http_protocol_error`; TE/CL conflict logs Warn with direction/action/transfer_encoding/content_length when code sees conflict; idle tunnel logs Debug `tunnel closed after idle timeout` with from/to; forward error fields from/to.",
+    "go_tests": [
+      "TestE2_RFC9112_InvalidContentLengthInResponse",
+      "TestConnectTunnelIdleTimeout"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": "On Go 1.26/1.27 the net/http parser removes Content-Length from the header map when Transfer-Encoding is present before sanitizeHopByHop/readUpstreamResponse sees it, so the code's TE/CL conflict log branch is normally not reached from wire input."
+  },
+  {
+    "id": "FEAT-LOG-5",
+    "kind": "feature",
+    "source": "internal/proxy/circuit_breaker.go:51-60",
+    "level": "CONTRACT",
+    "statement": "Circuit breaker state changes log a Warn event `circuit breaker state change` with name `spnego-token` and from/to state strings closed/open/half-open.",
+    "stimulus": "Trip the breaker with three failing token acquisitions, wait for timeout then probe, and inspect logs.",
+    "expect": "Warn JSON entries with msg `circuit breaker state change`, fields name=`spnego-token`, from and to one of closed, open, half-open in order (closed->open, open->half-open, half-open->closed or open).",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": true,
+    "priority": "P2",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-LOG-6",
+    "kind": "feature",
+    "source": "internal/proxy/auth_gokrb5.go:320-341, 361-365; README.md:314-328",
+    "level": "CONTRACT",
+    "statement": "Password rejection and recovery logs are rate-limited to one immediate warning then one every 5 minutes with fields password_source (password file or terminal input at start-up) and recheck_interval=5m0s, and never include the password or password-file path.",
+    "stimulus": "Wrong password against a KDC; make 3 refused GetToken calls; rewrite password file with same password + CRLF; wait 5 min intervals with and without traffic; then write correct password.",
+    "expect": "First rejection logs Warn msg `KDC rejected the configured password; refusing Kerberos logins until the password changes` with password_source and recheck_interval `5m0s`; further refused calls add no warnings; every 5 min while rejected logs one warning even with no traffic/breaker open; password change logs Info `password changed; resuming Kerberos logins` and stops warnings; no log contains the password or password file path.",
+    "go_tests": [
+      "TestGokrb5TokenProviderStopsLoginsAfterPasswordRejection",
+      "TestGokrb5TokenProviderPeriodicRejectionWarnings",
+      "TestGokrb5TokenProviderRejectionTicksAfterDelayedDelivery",
+      "TestGokrb5TokenProviderReadFailureLogsExcludeCredentialPath"
+    ],
+    "formal": "m6",
+    "blackbox": true,
+    "needs_kdc": true,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-LOG-7",
+    "kind": "feature",
+    "source": "internal/proxy/server.go:76-91",
+    "level": "CONTRACT",
+    "statement": "Shutdown logs Info `shutting down, draining connections...`, then Info `all connections drained` or Warn `drain timeout exceeded, forcing exit` when the drain timeout expires.",
+    "stimulus": "Send SIGTERM to an idle or active proxy; also hold a response past `-drain-timeout`.",
+    "expect": "Stderr contains the shutdown Info log immediately after signal; on timely drain `all connections drained`; on expiry `drain timeout exceeded, forcing exit`; process exits 0 after Serve returns.",
+    "go_tests": [],
+    "formal": "m4",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-LOG-8",
+    "kind": "feature",
+    "source": "internal/proxy/server.go:50-68",
+    "level": "CONTRACT",
+    "statement": "Persistent accept errors log `accept error` with `error` and `retry_in` delay, retry after 5ms doubling to 1s, and reset to 5ms after a successful accept; shutdown interrupts the wait.",
+    "stimulus": "Use a listener that fails Accept with EMFILE repeatedly, then succeeds once, then fails again; cancel context during retry wait.",
+    "expect": "Logs show error and retry_in values 5ms,10ms,20ms,40ms,80ms,160ms,320ms,640ms,1s,1s; successful Accept resets next wait to 5ms; cancellation stops waiting within 100ms.",
+    "go_tests": [
+      "TestAcceptBackoffDoublesToMaxAndResets",
+      "TestServeBacksOffOnPersistentAcceptError",
+      "TestServeResetsAcceptBackoffAfterSuccess"
+    ],
+    "formal": "m4",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-AUTH-1",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:112-132; internal/proxy/headers_const.go:42",
+    "level": "CONTRACT",
+    "statement": "On the upstream path the proxy injects `Proxy-Authorization: Negotiate <base64-token>` (mandatory single space after Negotiate) on each newly authenticated upstream connection, including each fresh CONNECT connection.",
+    "stimulus": "With a working token provider, forward a GET and a CONNECT; inspect upstream request headers and token provider call count.",
+    "expect": "Upstream receives `Proxy-Authorization: Negotiate <token>` on first GET and on CONNECT; header prefix is exactly `Negotiate `; token is base64 SPNEGO starting with DER 0x60 and containing SPNEGO OID 1.3.6.1.5.5.2.",
+    "go_tests": [
+      "TestHopByHop_ProxyAuthInjectedAfterSanitization",
+      "TestHandleClientKeepAliveForwardsSecondRequest",
+      "TestProxyChainWithRealToken",
+      "TestForwardingHeadersDoNotAffectProxyAuthorization"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": true,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-AUTH-2",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:112-119; internal/proxy/errors_proxy.go:167-183",
+    "level": "CONTRACT",
+    "statement": "Token acquisition failures map to distinct 502 proxy_internal_error bodies by error type (generic, CredentialError, NegotiationError, CircuitBreakerError) and never forward the request.",
+    "stimulus": "Invoke the proxy with provider errors: generic error, CircuitBreakerError, CredentialError, NegotiationError (unit stub and real KDC failures); inspect response and upstream request count.",
+    "expect": "All return 502 Bad Gateway with Proxy-Status `spnego-proxy; error=proxy_internal_error` and distinct message/action bodies: generic `failed to acquire a SPNEGO authentication token`, Credential `Kerberos credentials are expired or unavailable`, Negotiation `SPNEGO negotiation with the KDC failed`, Breaker `Token acquisition is temporarily disabled...`; upstream receives zero requests.",
+    "go_tests": [
+      "TestA3_RFC9209_ProxyStatusOnProxyInternalError",
+      "TestGokrb5TokenProviderReadFailureLogsExcludeCredentialPath",
+      "TestGokrb5TokenProviderWrongPassword",
+      "TestGokrb5TokenProviderWrongRealm"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": true,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-AUTH-3",
+    "kind": "feature",
+    "source": "internal/proxy/config.go:25-38; internal/proxy/auth_gokrb5.go:125-137",
+    "level": "CONTRACT",
+    "statement": "SPN is inferred from the upstream proxy host (HTTP/<host> for gokrb5, HTTP@<host> for native GSS) when -spn is empty, and explicit SPNs are normalized between service@host and service/host.",
+    "stimulus": "Start with `-proxy proxy.example.com:3128` and no -spn (gokrb5 logs inferred SPN); start with `-spn HTTP@proxy.example.com`; unit normalizeSPN cases for @, /, both, and no separator.",
+    "expect": "Inferred SPN is `HTTP/proxy.example.com`; explicit `HTTP@proxy.example.com` becomes `HTTP/proxy.example.com` for gokrb5; normalizeSPN leaves target-separator input unchanged and converts alternate separator once; start-up logs `inferred service principal name` with spn.",
+    "go_tests": [
+      "TestNewGokrb5TokenProviderInfersSPN",
+      "TestNewGokrb5TokenProviderNormalizesExplicitSPN",
+      "TestNormalizeSPN"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-AUTH-4",
+    "kind": "feature",
+    "source": "internal/proxy/auth_gokrb5.go:82-117",
+    "level": "CONTRACT",
+    "statement": "Password file handling requires no group/other permission bits, reads at most 4096 bytes, strips trailing CR and LF, and rejects missing/unreadable files.",
+    "stimulus": "Create password files with modes 0600/0400 (accepted) and 0640/0644/0620/0602/0610/0777 (rejected); file of 4196 As read as 4096; contents with trailing \\n, \\r\\n, \\r, multiple newlines; missing path.",
+    "expect": "Accept 0600/0400; reject others with error containing `insecure permissions`; oversized password truncated to 4096 bytes; trailing CR/LF stripped; missing file error contains `failed to open password file`; non-terminal stdin with no -password-file fails with `stdin is not a terminal`.",
+    "go_tests": [
+      "TestGetPasswordReadsFile",
+      "TestGetPasswordTrimsTrailingCRLF",
+      "TestGetPasswordRejectsInsecurePermissions",
+      "TestGetPasswordAcceptsSecurePermissions",
+      "TestGetPasswordEnforcesSizeLimit",
+      "TestGetPasswordReturnsErrorForMissingFile",
+      "TestGetPasswordReturnsErrorForNonTerminalStdin",
+      "TestGetPasswordBytesCanBeZeroed"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-AUTH-5",
+    "kind": "feature",
+    "source": "internal/proxy/auth_gokrb5.go:82-95",
+    "level": "CONTRACT",
+    "statement": "When -password-file is omitted, a password is read from an interactive stdin with a `Password: ` prompt on stderr without echo.",
+    "stimulus": "Run with `-user` and no `-password-file` attached to a TTY, type password and Enter.",
+    "expect": "stderr prints `Password: `, input is hidden, newline written after input, password used for login; non-TTY stdin fails startup as in FEAT-AUTH-4.",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": false,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null,
+    "why_not": "Requires an interactive terminal/TTY; the black-box environment only supplies pipes, sockets, files and a KDC."
+  },
+  {
+    "id": "FEAT-AUTH-6",
+    "kind": "feature",
+    "source": "internal/proxy/auth_gokrb5.go:32-36, 218-240, 307-369",
+    "level": "CONTRACT",
+    "statement": "When the KDC rejects the configured password with KDC_ERR_PREAUTH_FAILED, the provider stops sending logins until the effective password changes, re-reads the file on each refused attempt and every 5 minutes, and resumes when the fingerprint differs (after trailing CR/LF stripping).",
+    "stimulus": "Run wrong-password login against KDC; make 3 further GetToken calls; rewrite file with same password plus `\\r\\n`; rewrite with correct password; wait 5-minute virtual intervals without traffic; separate case only change trailing CR/LF.",
+    "expect": "After first KDC_ERR_PREAUTH_FAILED rejection, KDC receives only the initial attempt pair (2 AS requests) and zero further AS exchanges while rejected; same password with/without CRLF does not permit retry; file change to different effective password clears latch and next GetToken succeeds with one new AS exchange; warning ticks every 5 minutes even without traffic; typed terminal password cannot change so stays refused until restart.",
+    "go_tests": [
+      "TestGokrb5TokenProviderStopsLoginsAfterPasswordRejection",
+      "TestGokrb5TokenProviderPeriodicRejectionWarnings",
+      "TestGokrb5TokenProviderRejectionTicksAfterDelayedDelivery",
+      "TestGokrb5TokenProviderLogsInOnlyInsideGetToken",
+      "TestIsPasswordRejection"
+    ],
+    "formal": "m6",
+    "blackbox": true,
+    "needs_kdc": true,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-AUTH-7",
+    "kind": "feature",
+    "source": "internal/proxy/auth_gokrb5.go:34-36, 226-233, 590-608",
+    "level": "CONTRACT",
+    "statement": "Only KDC_ERR_PREAUTH_FAILED latches password refusal; other acquisition failures such as clock skew, unreachable KDC, or wrong realm/credentials count as ordinary failures and are retried on subsequent calls.",
+    "stimulus": "Fail GetToken with clock skew then restore clockskew and call again; check isPasswordRejection table with preauth failed, generic AS-REP wrapper, clock skew, refused connection, nil; call with closed KDC port.",
+    "expect": "`isPasswordRejection` returns true only for error text containing `KDC_ERR_PREAUTH_FAILED`; clock-skew failure followed by corrected config succeeds with unchanged password and 2 total AS exchanges; closed KDC returns CredentialError and is not latched, so retries occur.",
+    "go_tests": [
+      "TestGokrb5TokenProviderRecoversAfterClockSkew",
+      "TestIsPasswordRejection",
+      "TestCircuitBreakerWithRealProvider",
+      "TestGetTokenReturnsErrorWithInvalidCredentials"
+    ],
+    "formal": "m6",
+    "blackbox": true,
+    "needs_kdc": true,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-AUTH-8",
+    "kind": "feature",
+    "source": "internal/proxy/auth_gokrb5.go:218-245, 247-294",
+    "level": "CONTRACT",
+    "statement": "A valid cached TGT and service ticket are reused: no password login occurs while the TGT is before 5/6 of its lifetime, no renewal goroutine runs outside GetToken, and each GetToken still returns a fresh SPNEGO token via the cached ticket.",
+    "stimulus": "KDC issues TGT with 10-minute lifetime; call GetToken twice and count AS and TGS exchanges; let a 3-second TGT pass 5/6 lifetime with changed KDC password and wait 3.5 s with no GetToken; then call GetToken with stale password and count failures/breaker state.",
+    "expect": "Two GetToken calls with usable TGT cause 1 AS exchange and 1 TGS exchange, both tokens non-empty and different; idle 3.5 s after password change causes 0 AS exchanges; stale password failures happen only inside GetToken and are counted by breaker; when TGT passes refresh deadline next GetToken performs one AS exchange (or fails without background retry).",
+    "go_tests": [
+      "TestGokrb5TokenProviderReusesCachedTicket",
+      "TestGokrb5TokenProviderLogsInOnlyInsideGetToken",
+      "TestGokrb5TokenProviderDoesNotReloginDuringAcquisition"
+    ],
+    "formal": "m6",
+    "blackbox": true,
+    "needs_kdc": true,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-AUTH-9",
+    "kind": "feature",
+    "source": "internal/proxy/auth_gokrb5.go:382-400",
+    "level": "CONTRACT",
+    "statement": "Provider Close is idempotent, marks provider closed so subsequent GetToken returns a CredentialError containing `closed`, destroys cached ticket client, stops warning ticker and zeroes typed password memory.",
+    "stimulus": "Call Close twice and then GetToken; inspect typed-password slice after Close in unit tests.",
+    "expect": "Close returns nil both times; GetToken after Close returns error containing `closed`; cached ticket client destroyed; warning ticker stopped; stdinPassword nil; no panic.",
+    "go_tests": [
+      "TestGokrb5TokenProviderCloseStopsAcquisition",
+      "TestGokrb5TokenProviderCloseIsIdempotent",
+      "TestGokrb5TokenProviderCloseZeroesTypedPassword"
+    ],
+    "formal": null,
+    "blackbox": false,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null,
+    "why_not": "Provider Close and memory zeroing happen on process shutdown and are not observable through sockets or files after the process exits."
+  },
+  {
+    "id": "FEAT-AUTH-10",
+    "kind": "feature",
+    "source": "internal/proxy/auth_gss_darwin.go:32-90",
+    "level": "CONTRACT",
+    "statement": "On macOS, the native GSS-API provider uses the default credential cache, derives SPN HTTP@<proxy-host> or normalizes explicit SPN with @, returns base64 tokens, maps GSS errors to CredentialError with klist/kinit hint, and warns but continues if startup credential probe fails.",
+    "stimulus": "Build on darwin with CGO_ENABLED=1, run with a valid ticket cache and with missing/invalid ticket cache.",
+    "expect": "startup logs `using macOS GSS-API` with spn; GetToken returns non-empty base64 SPNEGO token; missing credentials return CredentialError containing `GSS-API error` and hint; NewNativeTokenProvider logs Warn `initial credential check failed` and still returns provider; Close is no-op nil.",
+    "go_tests": [
+      "TestGSSTokenProviderInit",
+      "TestGSSTokenProviderExplicitSPN",
+      "TestGSSTokenProviderNoPort",
+      "TestGSSTokenProviderNormalizesKrb5SPN"
+    ],
+    "formal": null,
+    "blackbox": false,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null,
+    "why_not": "Requires macOS GSS.framework and CGO; not runnable on the Linux/WSL host and no macOS credential cache here."
+  },
+  {
+    "id": "FEAT-BREAKER-1",
+    "kind": "feature",
+    "source": "internal/proxy/circuit_breaker.go:14-25, 45-64, 83-102",
+    "level": "CONTRACT",
+    "statement": "After `-cb-threshold` consecutive GetToken failures the breaker opens and immediately returns CircuitBreakerError without calling the inner provider; any success resets the consecutive failure count.",
+    "stimulus": "With provider failing, call GetToken `threshold` times then once more; with intermittent failures (<threshold), succeed once, then fail again; inspect inner call count and errors.",
+    "expect": "Inner provider called exactly threshold times over the burst; subsequent calls return error containing `circuit breaker open` with inner calls unchanged; intermittent failures below threshold never produce a breaker error; success resets count so later failure is inner error.",
+    "go_tests": [
+      "TestCircuitBreakerOpensAfterConsecutiveFailures",
+      "TestCircuitBreakerDoesNotTripOnIntermittentFailures",
+      "TestCircuitBreakerPassesThrough",
+      "TestCircuitBreakerOpenRejectsWithoutCallingInner",
+      "TestCircuitBreakerWithRealProvider"
+    ],
+    "formal": "m2",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-BREAKER-2",
+    "kind": "feature",
+    "source": "internal/proxy/circuit_breaker.go:50-61, 90-99",
+    "level": "CONTRACT",
+    "statement": "After `-cb-timeout` the breaker allows a single half-open probe; probe success closes the circuit, probe failure reopens it, and calls during the probe wait or are rejected by gobreaker MaxRequests=1.",
+    "stimulus": "Trip breaker with Timeout=50ms; wait for StateHalfOpen; switch inner provider to slow success and issue concurrent GetToken calls; separate failing-probe run (expected reopen).",
+    "expect": "After timeout state becomes half-open; one inner call runs as probe; concurrent callers wait behind serialization and receive tokens once closed (no concurrent inner calls); a failing probe returns error and breaker returns to open for another timeout.",
+    "go_tests": [
+      "TestCircuitBreakerSerialisesConcurrentCallersWhileHalfOpen"
+    ],
+    "formal": "m2",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-BREAKER-3",
+    "kind": "feature",
+    "source": "internal/proxy/circuit_breaker.go:36-43, 83-101",
+    "level": "CONTRACT",
+    "statement": "Token acquisition is serialised under a mutex across the whole breaker execution so at most threshold inner login attempts happen for a concurrent burst while closed and max one acquisition runs at a time during half-open.",
+    "stimulus": "Start 10 concurrent GetToken callers against a failing provider with 20ms delay; start 5 concurrent callers during a half-open probe with 100ms delay; inspect inner call count, maxInFlight, rejection count.",
+    "expect": "Closed burst: inner calls == threshold (3), 7 callers get CircuitBreakerError; half-open: every caller succeeds with recovered token, maxInFlight == 1; 10 concurrent proxy clients against real provider cause at most threshold KDC AS exchanges and every client gets 502.",
+    "go_tests": [
+      "TestCircuitBreakerSerialisesConcurrentCallersWhileClosed",
+      "TestCircuitBreakerSerialisesConcurrentCallersWhileHalfOpen",
+      "TestGokrb5TokenProviderBurstStopsAtThreshold"
+    ],
+    "formal": "m2",
+    "blackbox": true,
+    "needs_kdc": true,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-BREAKER-4",
+    "kind": "feature",
+    "source": "cli.go:115-123, 143; internal/proxy/circuit_breaker.go:104-107",
+    "level": "CONTRACT",
+    "statement": "The CLI validates breaker settings and always wraps the selected provider in the circuit breaker; Close delegates to the inner provider.",
+    "stimulus": "Run with `-cb-threshold` -1/0/4294967296 and `-cb-timeout` 0/-1s; call Close on breaker provider.",
+    "expect": "Invalid threshold logs `-cb-threshold must be between 1 and 4294967295, got <value>`, usage, exit 1; invalid timeout logs `-cb-timeout must be greater than 0, got <value>`, usage, exit 1; boundary 1 and 4294967295 accepted; Close calls inner Close.",
+    "go_tests": [
+      "TestValidateFlagsRejectsCircuitBreakerValues",
+      "TestValidateFlagsAcceptsBoundaryValues",
+      "TestValidateFlagsAcceptsDefaults",
+      "TestCLIRejectsOutOfRangeThresholds",
+      "TestBuildProviderWrapsInCircuitBreaker",
+      "TestCircuitBreakerClosesDelegatesToInner"
+    ],
+    "formal": "m2",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-NOPROXY-1",
+    "kind": "feature",
+    "source": "internal/proxy/noproxy.go:40-64, 70-84",
+    "level": "CONTRACT",
+    "statement": "NoProxy patterns support exact hostnames (case-insensitive, exact only), `*.domain`/`.domain` wildcard suffix matching base domain and subdomains, exact IPs, CIDR prefixes, bare `*` matching all, with CSV whitespace trimming and original pattern returned for logs.",
+    "stimulus": "Matcher cases: exact example.com vs subdomain/prefix/case/port; `*.corp.com` and `.corp.com` vs corp.com, nested.foo.corp.com, notcorp.com, corp.com.evil.com; IPs IPv4/IPv6 with brackets/ports; CIDR 10/8 and 192.168/16; `*`; whitespace CSV; uppercase patterns.",
+    "expect": "Hostname matches only exact host ignoring case and port; wildcard matches base and all subdomains via suffix `.domain`, not lookalikes; IP/CIDR match address; `*` matches everything; invalid patterns are treated as exact hostnames; returned pattern is original spelling; arbitrary input never panics and matches independent reference for scoped grammar.",
+    "go_tests": [
+      "TestNoProxyMatcher_Empty",
+      "TestNoProxyMatcher_Hostname",
+      "TestNoProxyMatcher_Wildcard_StarDot",
+      "TestNoProxyMatcher_Wildcard_LeadingDot",
+      "TestNoProxyMatcher_IP",
+      "TestNoProxyMatcher_CIDR",
+      "TestNoProxyMatcher_MultiplePatterns",
+      "TestNoProxyMatcher_WhitespaceTrimming",
+      "TestNoProxyMatcher_ReturnedPatternMatchesOriginalInput",
+      "TestNoProxyMatcher_BareStarMatchesAll",
+      "FuzzNoProxyMatch"
+    ],
+    "formal": "m5",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-NOPROXY-2",
+    "kind": "feature",
+    "source": "internal/proxy/noproxy.go:111-116; cli.go:157-166",
+    "level": "CONTRACT",
+    "statement": "Effective noproxy value precedence is explicit `-noproxy` flag > `NO_PROXY` env > `no_proxy` env > empty; logging marks source as flag when flag nonempty else env.",
+    "stimulus": "Set flag / NO_PROXY / no_proxy in combinations including empty strings; start proxy and inspect startup log.",
+    "expect": "Flag nonempty wins even if env set; empty flag falls to NO_PROXY; empty NO_PROXY falls to no_proxy; all empty matches nothing; when effective patterns nonempty startup logs `noproxy bypass configured` patterns and source flag or env.",
+    "go_tests": [
+      "TestResolveNoProxy_FlagTakesPrecedence",
+      "TestResolveNoProxy_EmptyFlagFallsToNO_PROXY",
+      "TestResolveNoProxy_NO_PROXYEmptyFallsToLowercase",
+      "TestResolveNoProxy_AllEmptyReturnsEmpty",
+      "TestResolveNoProxy_OnlyFlagSet",
+      "TestNoProxyEnvVarIntegration"
+    ],
+    "formal": "m5",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-NOPROXY-3",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:255-264; internal/proxy/direct.go:99-130, 181-213",
+    "level": "CONTRACT",
+    "statement": "A plain HTTP request whose host matches noproxy bypasses the upstream and SPNEGO: the proxy dials the target directly (default port 80), rewrites absolute-form to origin-form, and injects Via on request and response.",
+    "stimulus": "Client sends `GET http://127.0.0.1:<port>/some/path?q=1 HTTP/1.1` with `-noproxy 127.0.0.1`; direct target returns 200 X-Direct; nonmatching host goes upstream; missing port defaults 80 for direct dial.",
+    "expect": "Direct target receives origin-form `GET /some/path?q=1` with Via; response has X-Direct and Via; upstream receives zero requests and token provider zero calls; nonmatching host goes upstream with Proxy-Authorization; direct dial timeout/refusal maps to 504/502.",
+    "go_tests": [
+      "TestNoProxyHTTPBypassGoesToTarget",
+      "TestNoProxyHTTPRequestInOriginForm",
+      "TestNoProxyNonMatchGoesUpstream"
+    ],
+    "formal": "m5",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-NOPROXY-4",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:255-264; internal/proxy/direct.go:220-247",
+    "level": "CONTRACT",
+    "statement": "A CONNECT whose host matches noproxy bypasses the upstream: after port allowlist validation the proxy dials the target directly (default port 443), replies with a local 200 Connection Established carrying Via, and tunnels bytes without SPNEGO.",
+    "stimulus": "Client sends CONNECT `<echo-addr>` with `-noproxy 127.0.0.1` and `-connect-ports *`; also CONNECT to forbidden port with noproxy match.",
+    "expect": "Direct dial succeeds then client sees `HTTP/1.1 200 OK\\r\\nVia: ...\\r\\n\\r\\n` (no CL/TE/Connection), tunnel echoes payload; upstream receives zero requests and token provider zero calls; forbidden port is rejected 403 before any dial; dial failure returns 502/504 without 200.",
+    "go_tests": [
+      "TestNoProxyCONNECTBypassEstablishesDirectTunnel",
+      "TestD4_ConnectPortRestriction"
+    ],
+    "formal": "m3",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-NOPROXY-5",
+    "kind": "feature",
+    "source": "internal/proxy/routeRequest; internal/proxy/forward.go:254-264 vs 347-356",
+    "level": "CONTRACT",
+    "statement": "Forwarding headers (`-forwarded`, `-x-forwarded-for`) are injected only on upstream-routed requests, not on noproxy direct requests.",
+    "stimulus": "Start with both forwarding flags and `-noproxy 127.0.0.1`; send a request to 127.0.0.1 target and a request to example.com via upstream.",
+    "expect": "Direct target receives Via but no Forwarded, X-Forwarded-For, X-Forwarded-Proto or X-Forwarded-Host; upstream receives all enabled forwarding headers plus Via.",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-NOPROXY-6",
+    "kind": "feature",
+    "source": "internal/proxy/direct.go:181-213",
+    "level": "CONTRACT",
+    "statement": "On the noproxy direct path, a malformed final origin response or invalid Content-Length must be rejected with a 502 HTTP error response like the upstream-proxy path.",
+    "stimulus": "With `-noproxy 127.0.0.1`, direct origin sends `THIS IS NOT HTTP` or invalid `Content-Length: abc` or bare CR header value after receiving request.",
+    "expect": "Proxy logs `noproxy read response failed` at ERROR and closes client connection; client receives EOF/no 502 error response (unlike upstream-proxy path).",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": "relayDirect does not call handleUpstreamResponseError/readUpstreamResponse validation on its final response, so RFC 9112 \u00a76.1 502 behavior applies only to the upstream-proxy route."
+  },
+  {
+    "id": "FEAT-NOPROXY-7",
+    "kind": "feature",
+    "source": "internal/proxy/direct.go:58-72",
+    "level": "CONTRACT",
+    "statement": "Direct dial errors are reported as 502 connection_refused for non-timeout failures and 504 connection_timeout for timeouts, with a log naming path HTTP or CONNECT.",
+    "stimulus": "With `-noproxy 127.0.0.1`, send HTTP to a closed port and CONNECT to a closed port; also use a blackhole address with short -dial-timeout.",
+    "expect": "Closed port returns 502 with Proxy-Status `spnego-proxy; error=connection_refused` and exact body; timeout returns 504 `connection_timeout`; logs `noproxy direct dial failed` or `noproxy direct dial timeout` with target, client_addr, path HTTP/CONNECT.",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-TUNNEL-1",
+    "kind": "feature",
+    "source": "internal/proxy/connect.go:42-138, 202-224; internal/proxy/tunnel_write.go:17-68",
+    "level": "CONTRACT",
+    "statement": "CONNECT idle timeout is a shared whole-tunnel budget (default 5m, 0/negative disables): transport progress in either direction refreshes it, and a stalled read or write past the budget closes both directions.",
+    "stimulus": "Established CONNECT tunnel with `-idle-timeout 100ms` idle; with 200ms idle timeout send pings every 100ms; upload 30 chunks every 50ms with 500ms timeout one-way; download one-way; stall a reader while reverse traffic continues; send 1MiB through timeout-enabled tunnel.",
+    "expect": "Idle tunnel closes within timeout+slack; periodic progress keeps tunnel open; one-way transfers outlasting timeout stay alive and complete; stalled reader causes both directions to close after budget despite reverse traffic; timeout=0 uses plain io.Copy with no write deadlines and preserves ReadFrom path.",
+    "go_tests": [
+      "TestConnectTunnelIdleTimeout",
+      "TestConnectTunnelIdleTimeoutResetOnData",
+      "TestConnectTunnelOneWayTransferOutlastsIdleTimeout",
+      "TestConnectTunnelOneWayDownloadOutlastsIdleTimeout",
+      "TestConnectTunnelStalledReaderCloses",
+      "TestForwardTunnelTransportProgressWithinTimeoutKeepsBothDirectionsOpen",
+      "TestForwardTunnelStalledReaderClosesBothDirections",
+      "TestTunnelClockKeepsLatestProgress",
+      "TestTunnelClockRevalidatesProgressDuringInactivitySampling",
+      "TestTunnelClockConcurrentProgressHasNonnegativeInactivity",
+      "TestTunnelClockElapsedOffsets",
+      "TestForwardTunnelTLSHalfCloseTimeoutClosesBothDirections"
+    ],
+    "formal": "m3",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-TUNNEL-2",
+    "kind": "feature",
+    "source": "internal/proxy/connect.go:180-224; internal/proxy/forward.go:152-158; internal/proxy/tunnel_write.go:93-118",
+    "level": "CONTRACT",
+    "statement": "Tunnel normal EOF half-closes the destination with CloseWrite so the reverse direction finishes; any copy error closes both connections; the proxy half-closes the client connection before full close to avoid RST; TLS close_write sends close_notify before marking write closed.",
+    "stimulus": "Half-close client side after sending request, receive reverse reply, with timeout 0 and enabled; induce copy error via stalled foot; inspect wrapped client conn CloseWrite calls; observe TLS close_notify ordering with TLS peer.",
+    "expect": "Reverse reply arrives after client EOF with timeout 0 or enabled; on half-close failure both connections close promptly; client conn CloseWrite called at least once before Close; TLS close_notify is written while write deadline still applies (observed write count increases before writeClosed set).",
+    "go_tests": [
+      "TestForwardTunnelEOFAllowsReverseReply",
+      "TestCloseWriteCalledOnForwardCompletion",
+      "TestForwardTunnelTLSHalfCloseTimeoutClosesBothDirections",
+      "TestTunnelTLSCloseWriteSendsAlertBeforeMarkingWriteClosed",
+      "TestTunnelTLSRecordProgressAfterHalfClose"
+    ],
+    "formal": "m3",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-TUNNEL-3",
+    "kind": "feature",
+    "source": "internal/proxy/tunnel_write.go:44-98; internal/proxy/tunnel_write_unix.go:12-38",
+    "level": "CONTRACT",
+    "statement": "Tunnel writes are batched and progress-tracked so large transfers do not hit per-write deadline overhead; write deadlines are armed per chunk when timeout enabled and absent when disabled.",
+    "stimulus": "Write 1MiB through tunnelConn with timeout enabled and count underlying Write/SetWriteDeadline calls; write 1KiB TLS record paced at timeout/4; run timeout=0/-1s forwarding and count ReadFrom/deadlines.",
+    "expect": "1MiB transfer uses >0 and <=64 underlying writes and <=1024 deadline updates; payload identical; paced TLS record completes with payload identical despite lasting >timeout; timeout disabled yields ReadFrom >=1 and SetWriteDeadline 0.",
+    "go_tests": [
+      "TestTunnelBufferedWriteBatchesPayload",
+      "TestTunnelBufferedWritePreservesTLSRecordWithTransportProgress",
+      "TestTunnelDisabledTimeoutPreservesOptimizedCopy"
+    ],
+    "formal": "m3",
+    "blackbox": false,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null,
+    "why_not": "Exact internal write and deadline call counts cannot be determined from outside the process; only payload/timing effects are observable over sockets."
+  },
+  {
+    "id": "FEAT-TUNNEL-4",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:386-412; internal/proxy/connect.go:226-270",
+    "level": "CONTRACT",
+    "statement": "CONNECT-via-upstream always dials a fresh upstream connection and acquires a fresh token, terminates the client keep-alive loop after the tunnel, and injects Via on the forwarded CONNECT and response; direct noproxy CONNECT replies locally after direct dial.",
+    "stimulus": "Pipeline GET then CONNECT on client connection; inspect accepted upstream connections and token calls; disconnect after tunnel and send another request on same client connection; direct noproxy CONNECT.",
+    "expect": "GET uses upstream connection 1 and token 1; CONNECT dials upstream connection 2 and acquires token 2; after tunnel client connection closes (no further requests processed); CONNECT forward carries Via; direct CONNECT has no upstream connection/token and local 200 with Via.",
+    "go_tests": [
+      "TestHandleClientCONNECTAsSecondRequest",
+      "TestNoProxyCONNECTBypassEstablishesDirectTunnel",
+      "TestHandleClientAddsViaToConnectResponse",
+      "TestD6_ClientPayloadNotSentBeforeUpstream2xx"
+    ],
+    "formal": "m3",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-SHUTDOWN-1",
+    "kind": "feature",
+    "source": "internal/proxy/server.go:44-69; main.go:81-84",
+    "level": "CONTRACT",
+    "statement": "On SIGINT or SIGTERM the proxy closes the listener, stops accepting new connections, waits for the accept loop to exit, drains active session goroutines up to -drain-timeout, then closes the provider and exits 0.",
+    "stimulus": "Run Serve in process, open active connections, send SIGINT/SIGTERM; attempt new dial after signal; hold a request past drain timeout.",
+    "expect": "New dials fail after shutdown; existing in-flight requests finish within drain timeout; logs shutdown/drained or drain timeout warning; process exits 0 after Serve returns and provider Close runs; no new accept after drain starts.",
+    "go_tests": [
+      "TestShutdownStopsAcceptingNewConnections",
+      "TestShutdownDrainsInFlightConnections",
+      "TestShutdownDrainTimeout",
+      "TestServeClosesIdleKeepAliveConnectionOnShutdown"
+    ],
+    "formal": "m4",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-SHUTDOWN-2",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:191-211, 285-315; internal/proxy/server.go:76-91",
+    "level": "CONTRACT",
+    "statement": "During shutdown an idle keep-alive connection closes immediately, while a busy connection finishes its current response; if cancellation is observed before response serialization the response gains Connection: close, and cancellation during serialization leaves the response unchanged.",
+    "stimulus": "Open idle keep-alive connection and signal shutdown; open connection with request in flight and cancel while origin holds response; cancel before and during writing a response via gated conn.",
+    "expect": "Idle connection closes immediately (Serve returns <1s despite 30s read timeout); busy connection returns its response with Connection: close and then closes without serving later requests; cancellation before write sets resp.Close true; cancellation during write leaves body `ok` and resp.Close false; watcher does not block on in-flight write.",
+    "go_tests": [
+      "TestServeClosesIdleKeepAliveConnectionOnShutdown",
+      "TestServeEndsBusyConnectionWithConnectionClose",
+      "TestSessionBusyResponseObservesCancellationWithoutWatcher",
+      "TestWriteResponseObservesCancellation"
+    ],
+    "formal": "m4",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-SHUTDOWN-3",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:285-307; internal/proxy/direct.go:141-174; internal/proxy/server.go:84-91",
+    "level": "CONTRACT",
+    "statement": "Requests read or buffered after shutdown begins are not admitted or routed; request admission checks context before and after ReadRequest on both upstream and direct loops, and a drain timeout returns from Serve without waiting further.",
+    "stimulus": "Cancel session context before/while a request is read or while a second request is buffered in padding pipeline; set short drain timeout with a request held open.",
+    "expect": "readRequest returns errSessionShutdown and nil request; readNextRequest returns nil for upstream loop; nextDirectRequest returns nil for direct path (same or changed host); buffered second request is not forwarded/served; drain timeout causes Serve return (Warn log) even with unfinished handler.",
+    "go_tests": [
+      "TestReadRequestDropsRequestParsedAfterShutdown",
+      "TestRequestAdmissionDropsBufferedRequestAfterCancellation",
+      "TestShutdownDrainTimeout"
+    ],
+    "formal": "m4",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-KEEPALIVE-1",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:218-246, 347-384; internal/proxy/session.go:26-45",
+    "level": "CONTRACT",
+    "statement": "On one HTTP/1.1 client connection, successive and pipelined plain HTTP requests are each parsed, validated and answered; a response with a body does not end the connection; request bodies are consumed before reading next request.",
+    "stimulus": "Pipeline/sequential GET `/one` and GET `/two` on same client connection via upstream and -noproxy; POST with Content-Length body1 then pipelined POST body2; response with body echoes path.",
+    "expect": "Both responses arrive with bodies `/one`, `/two`; both POST bodies reach correct requests; one upstream/target connection reused (provider token called once on upstream path); no misalignment after body.",
+    "go_tests": [
+      "TestHandleClientKeepAliveAfterResponseWithBody",
+      "TestHandleClientKeepAlivePostBody",
+      "TestF2_EachRequestGetsOwnFinalResponse",
+      "TestHandleClientKeepAliveForwardsSecondRequest"
+    ],
+    "formal": "m1",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-KEEPALIVE-2",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:347-356; internal/proxy/session.go:26-30",
+    "level": "CONTRACT",
+    "statement": "The upstream proxy TCP connection is lazily dialled on the first via-upstream plain HTTP request and reused for all subsequent via-upstream plain HTTP requests on that client session, with one token acquisition and Proxy-Authorization only on the first request.",
+    "stimulus": "Pipeline three GETs to different hosts on one client connection through upstream proxy; send CONNECT after a GET; inspect upstream accepted connection count, token provider calls, Proxy-Authorization headers.",
+    "expect": "All plain requests use one upstream connection; GetToken called exactly once (1 for plain keepalive, but 2 if CONNECT follows on fresh connection); first request has `Proxy-Authorization: Negotiate tok`, later requests have none; client-smuggled Proxy-Authorization on later request stripped.",
+    "go_tests": [
+      "TestHandleClientKeepAliveForwardsSecondRequest",
+      "TestRFC4559_ConnectionBoundAuthSingleTokenAcquisition",
+      "TestHandleClientKeepAliveAfterResponseWithBody",
+      "TestHandleClientCONNECTAsSecondRequest"
+    ],
+    "formal": "m1",
+    "blackbox": true,
+    "needs_kdc": true,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-KEEPALIVE-3",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:322-339",
+    "level": "CONTRACT",
+    "statement": "Read errors on iteration 0 are reported with 400 http_request_error, while read errors/timeouts on a later keep-alive iteration end the session silently with no error response.",
+    "stimulus": "Open connection and send nothing until ReadTimeout (first request); finish one valid request then send nothing or malformed bytes as second request.",
+    "expect": "First-request timeout returns 400 Bad Request `http_request_error` with exact body and closes; after a completed first exchange, later timeout/EOF/malformed closes connection without any additional HTTP response (debug log only).",
+    "go_tests": [
+      "TestHandleClientReadTimeout"
+    ],
+    "formal": "m1",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-KEEPALIVE-4",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:285-307",
+    "level": "CONTRACT",
+    "statement": "Each request read has its own -read-timeout deadline, cleared after each read, and idle connections are closed immediately on shutdown rather than waiting for the deadline.",
+    "stimulus": "Set ReadTimeout=50ms; connect and send nothing; after response wait idle; trigger shutdown.",
+    "expect": "Read timeout fires within ~50ms and yields 400 on first request; idle keep-alive connection closes immediately on shutdown rather than waiting read timeout.",
+    "go_tests": [
+      "TestHandleClientReadTimeout",
+      "TestServeClosesIdleKeepAliveConnectionOnShutdown"
+    ],
+    "formal": "m4",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-KEEPALIVE-5",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:97-102; internal/proxy/headers.go:123-156",
+    "level": "CONTRACT",
+    "statement": "Connection reuse ends on HTTP/1.0 client, request Connection: close, or response Connection: close; otherwise session loops and revalidates every next request.",
+    "stimulus": "Sequence tests HTTP/1.0 with Connection: Keep-Alive, HTTP/1.1 request with Connection: close, upstream response with Connection: close while second request pipelined.",
+    "expect": "Connection closes after response in each case; upstream receives only first request when close requested; HTTP/1.1 without close continues.",
+    "go_tests": [
+      "TestI1I2_ConnectionClosedAfterResponse",
+      "TestI2_RFC9112_RequestConnectionCloseTerminatesKeepAliveLoop",
+      "TestHandleClientConnectionCloseTerminatesLoop",
+      "TestHandleClientKeepAliveForwardsSecondRequest"
+    ],
+    "formal": "m1",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-KEEPALIVE-6",
+    "kind": "feature",
+    "source": "internal/proxy/direct.go:99-174; internal/proxy/forward.go:218-246",
+    "level": "CONTRACT",
+    "statement": "A -noproxy direct HTTP connection serves successive same-host requests on one target connection, but a request naming another host closes the direct connection and is routed again (direct if matched, otherwise upstream).",
+    "stimulus": "See STD-K4.2 stimulus (pipelined GET to two hosts, same/different default ports and case/IPv6 forms).",
+    "expect": "Same-host second request served on same direct target connection; different-host second request never appears at first target, gets served by new direct target or upstream; sameHost canonicalisation semantics match table.",
+    "go_tests": [
+      "TestHandleDirectHTTPReroutesSecondHost",
+      "TestSameHostCanonicalisation",
+      "FuzzSameHost"
+    ],
+    "formal": "m5",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ALLOWLIST-1",
+    "kind": "feature",
+    "source": "internal/proxy/config.go:91-135; cli.go:151-155",
+    "level": "CONTRACT",
+    "statement": "The -allowed-ips parser accepts comma-separated IPv4/IPv6 addresses and CIDR ranges, trims whitespace, treats empty as allow-all, canonicalises IPv4-mapped IPv6 to IPv4 for comparison, and rejects invalid entries with startup exit 1.",
+    "stimulus": "Parse `''`, `192.168.1.1`, `192.168.1.0/24`, mixed values, invalid `not-an-ip`; check membership of 192.168.1.5/10.0.0.1/10.0.0.2 and IPv4-mapped `::ffff:127.0.0.1` against 127.0.0.0/8; start with invalid `-allowed-ips`.",
+    "expect": "Empty allow list permits all; parsed entries count as expected; `not-an-ip` returns error and startup logs `invalid -allowed-ips` and exits 1; CIDR and exact addresses match only contained IPs; IPv4-mapped IPv6 matches bare IPv4 rule; fuzz decision agrees with netip reference (Unmap).",
+    "go_tests": [
+      "TestParseAllowedIPs",
+      "TestIPAllowed",
+      "TestIPAllowedEmptyList",
+      "FuzzIPAllowlistChain"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ALLOWLIST-2",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:165-179",
+    "level": "CONTRACT",
+    "statement": "Client IP allowlist is checked at connection accept before reading any request; a disallowed client receives 403 http_request_denied with drainage of unread data up to 1s then close.",
+    "stimulus": "Start proxy with -allowed-ips excluding the client's loopback address; connect and send a request (also try malformed data/none) from 127.0.0.1.",
+    "expect": "Client receives 403 Forbidden with Proxy-Status `spnego-proxy; error=http_request_denied` and exact client-denied body; no request parsed or forwarded; no token acquired; proxy drains input up to 1s to send FIN cleanly and closes; allowed loopback gets normal 200.",
+    "go_tests": [
+      "TestAllowlistRejectsUnlisted",
+      "TestAllowlistAllowsLocalhost"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-TLS-1",
+    "kind": "feature",
+    "source": "internal/proxy/dial.go:21-55",
+    "level": "CONTRACT",
+    "statement": "Upstream connections are plain TCP by default; -upstream-tls enables TLS 1.2+ with ServerName set to the upstream host and optional custom CA from -upstream-ca; -upstream-tls-insecure skips verification with a warning.",
+    "stimulus": "Start proxy default and with -upstream-tls -upstream-ca ca.pem against TLS mock upstream; start with -upstream-tls-insecure; start with missing/non-PEM CA file; present cert for IP 127.0.0.1.",
+    "expect": "Default: upstream sees plaintext HTTP request. TLS with matching CA: handshake succeeds (min TLS1.2), ServerName derived host, request/response relayed 200. Insecure: verification skipped and startup Warn `upstream TLS certificate verification is disabled`. Missing/non-PEM CA: startup logs `failed to build upstream TLS config` and exits 1.",
+    "go_tests": [
+      "TestUpstreamPlainTCPDefault",
+      "TestUpstreamTLSConnection"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-TLS-2",
+    "kind": "feature",
+    "source": "internal/proxy/dial.go:57-98; internal/proxy/forward.go:122-126",
+    "level": "CONTRACT",
+    "statement": "Upstream TLS handshake is bounded by -dial-timeout (context timeout/deadline); failure closes raw TCP and maps to 502 connection_refused (or 504 connection_timeout on timeout).",
+    "stimulus": "TLS upstream listener accepts TCP but never sends handshake; dial with Dialer.Timeout=50ms or Deadline=now+50ms; also connect to plain TCP or bad cert.",
+    "expect": "dialUpstream returns timeout error and closes raw connection (server sees EOF) within bound; proxy returns 504 connection_timeout if timeout, 502 connection_refused for cert/handshake failure; no upstream request sent.",
+    "go_tests": [
+      "TestDialUpstreamTLSHandshakeTimeout",
+      "TestUpstreamTLSConnection"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-TLS-3",
+    "kind": "feature",
+    "source": "internal/proxy/tunnel_write.go:100-131; internal/proxy/connect.go:202-224",
+    "level": "CONTRACT",
+    "statement": "Tunnels through a TLS upstream use an upstreamTLSConn wrapper that sends TLS close_notify on CloseWrite before marking write closed, tracks transport write progress, and closes TLS transport + underlying connection on error.",
+    "stimulus": "Establish CONNECT through -upstream-tls with TLS mock upstream; half-close client; let server pace TLS records longer than idle timeout; stall reader while reverse traffic continues.",
+    "expect": "close_notify written before write-closed; paced TLS payload completes despite duration > timeout; stalled reader closes both directions within budget; records preserved intact; on error both connections closed.",
+    "go_tests": [
+      "TestTunnelTLSCloseWriteSendsAlertBeforeMarkingWriteClosed",
+      "TestForwardTunnelTLSHalfCloseTimeoutClosesBothDirections",
+      "TestTunnelTLSRecordProgressAfterHalfClose",
+      "TestTunnelBufferedWritePreservesTLSRecordWithTransportProgress"
+    ],
+    "formal": "m3",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ERRORS-1",
+    "kind": "feature",
+    "source": "internal/proxy/errors_proxy.go:14-35, 143-165",
+    "level": "CONTRACT",
+    "statement": "Every proxy-generated error uses the fixed plain-text body format and fixed headers: status line HTTP/1.1, Content-Type text/plain; charset=utf-8, Connection: close, Proxy-Status spnego-proxy; error=<token>, exact Content-Length, no Date and no Via, then connection closes; write failures are ignored best-effort.",
+    "stimulus": "Trigger any proxyError; inspect raw client bytes; send an error then attempt another request on the same connection.",
+    "expect": "Raw response is `HTTP/1.1 <code> <reason>\\r\\nContent-Length: <len>\\r\\nConnection: close\\r\\nContent-Type: text/plain; charset=utf-8\\r\\nProxy-Status: spnego-proxy; error=<token>\\r\\n\\r\\n` followed by body `spnego-proxy error: <token>\\n\\n<message>\\n\\nSuggested action: <action>\\n` (or without Suggested action when action empty, though all built-ins have action); no Via/Date; connection closes after write; write errors are ignored.",
+    "go_tests": [
+      "TestA3_RFC9209_ProxyStatusOnProxyInternalError",
+      "TestA3_RFC9209_ProxyStatusOnMalformedRequest",
+      "TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ERRORS-2",
+    "kind": "feature",
+    "source": "internal/proxy/errors_proxy.go:errConnectionTimeout; internal/proxy/errors_proxy.go:147-165",
+    "level": "CONTRACT",
+    "statement": "errConnectionTimeout responds 504 with Proxy-Status `connection_timeout` and its fixed body/action when Upstream or direct dial exceeds -dial-timeout (closed/blackhole address); e.g. 192.0.2.1:1 with 50ms timeout, or direct TLS handshake stall..",
+    "stimulus": "Trigger errConnectionTimeout: Upstream or direct dial exceeds -dial-timeout (closed/blackhole address); e.g. 192.0.2.1:1 with 50ms timeout, or direct TLS handshake stall..",
+    "expect": "Exact raw response: `HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 245\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=connection_timeout\r\n\r\nspnego-proxy error: connection_timeout\n\nThe proxy timed out connecting to the upstream proxy.\n\nSuggested action: Verify the upstream proxy address and that it is reachable from this host. Check for network connectivity issues or firewall rules.\n` (body length 245 bytes; headers are Content-Length, Connection: close, Content-Type: text/plain; charset=utf-8, Proxy-Status: spnego-proxy; error=connection_timeout; no Via or Date); connection closes after response.",
+    "go_tests": [
+      "TestL2_RFC9110_GatewayTimeoutOnDialTimeout",
+      "TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses",
+      "TestDialUpstreamTLSHandshakeTimeout"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ERRORS-3",
+    "kind": "feature",
+    "source": "internal/proxy/errors_proxy.go:errConnectionRefused; internal/proxy/errors_proxy.go:147-165",
+    "level": "CONTRACT",
+    "statement": "errConnectionRefused responds 502 with Proxy-Status `connection_refused` and its fixed body/action when Upstream or direct dial fails non-timeout (connection refused, TLS cert/handshake failure) to reachable closed loopback port or bad TLS..",
+    "stimulus": "Trigger errConnectionRefused: Upstream or direct dial fails non-timeout (connection refused, TLS cert/handshake failure) to reachable closed loopback port or bad TLS..",
+    "expect": "Exact raw response: `HTTP/1.1 502 Bad Gateway\r\nContent-Length: 227\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=connection_refused\r\n\r\nspnego-proxy error: connection_refused\n\nThe upstream proxy refused the connection.\n\nSuggested action: Verify the upstream proxy is running and listening on the configured address. Check firewall rules and network connectivity.\n` (body length 227 bytes; headers are Content-Length, Connection: close, Content-Type: text/plain; charset=utf-8, Proxy-Status: spnego-proxy; error=connection_refused; no Via or Date); connection closes after response.",
+    "go_tests": [
+      "TestL1_RFC9112_BadGatewayOnConnectionRefused",
+      "TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ERRORS-4",
+    "kind": "feature",
+    "source": "internal/proxy/errors_proxy.go:errTokenAcquisition; internal/proxy/errors_proxy.go:147-165",
+    "level": "CONTRACT",
+    "statement": "errTokenAcquisition responds 502 with Proxy-Status `proxy_internal_error` and its fixed body/action when Token provider returns an unclassified/generic error (only reachable with a stub provider; real providers wrap in CredentialError/NegotiationError)..",
+    "stimulus": "Trigger errTokenAcquisition: Token provider returns an unclassified/generic error (only reachable with a stub provider; real providers wrap in CredentialError/NegotiationError)..",
+    "expect": "Exact raw response: `HTTP/1.1 502 Bad Gateway\r\nContent-Length: 225\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=proxy_internal_error\r\n\r\nspnego-proxy error: proxy_internal_error\n\nThe proxy failed to acquire a SPNEGO authentication token.\n\nSuggested action: Check Kerberos credentials. Run 'klist' to verify a valid ticket exists, or 'kinit' to obtain a new one.\n` (body length 225 bytes; headers are Content-Length, Connection: close, Content-Type: text/plain; charset=utf-8, Proxy-Status: spnego-proxy; error=proxy_internal_error; no Via or Date); connection closes after response.",
+    "go_tests": [
+      "TestA3_RFC9209_ProxyStatusOnProxyInternalError"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ERRORS-5",
+    "kind": "feature",
+    "source": "internal/proxy/errors_proxy.go:errCredentialFailure; internal/proxy/errors_proxy.go:147-165",
+    "level": "CONTRACT",
+    "statement": "errCredentialFailure responds 502 with Proxy-Status `proxy_internal_error` and its fixed body/action when Token provider returns *CredentialError (expired/missing credentials, wrong password/realm, unreadable password file, password-rejection latch, provider closed)..",
+    "stimulus": "Trigger errCredentialFailure: Token provider returns *CredentialError (expired/missing credentials, wrong password/realm, unreadable password file, password-rejection latch, provider closed)..",
+    "expect": "Exact raw response: `HTTP/1.1 502 Bad Gateway\r\nContent-Length: 221\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=proxy_internal_error\r\n\r\nspnego-proxy error: proxy_internal_error\n\nKerberos credentials are expired or unavailable.\n\nSuggested action: Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status.\n` (body length 221 bytes; headers are Content-Length, Connection: close, Content-Type: text/plain; charset=utf-8, Proxy-Status: spnego-proxy; error=proxy_internal_error; no Via or Date); connection closes after response.",
+    "go_tests": [
+      "TestA3_RFC9209_ProxyStatusOnProxyInternalError",
+      "TestGokrb5TokenProviderReadFailureLogsExcludeCredentialPath",
+      "TestGokrb5TokenProviderWrongPassword",
+      "TestGokrb5TokenProviderWrongRealm"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ERRORS-6",
+    "kind": "feature",
+    "source": "internal/proxy/errors_proxy.go:errNegotiationFailure; internal/proxy/errors_proxy.go:147-165",
+    "level": "CONTRACT",
+    "statement": "errNegotiationFailure responds 502 with Proxy-Status `proxy_internal_error` and its fixed body/action when Token provider returns *NegotiationError (context initialization or SPNEGO token marshalling/case failure after credentials available)..",
+    "stimulus": "Trigger errNegotiationFailure: Token provider returns *NegotiationError (context initialization or SPNEGO token marshalling/case failure after credentials available)..",
+    "expect": "Exact raw response: `HTTP/1.1 502 Bad Gateway\r\nContent-Length: 209\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=proxy_internal_error\r\n\r\nspnego-proxy error: proxy_internal_error\n\nSPNEGO negotiation with the KDC failed.\n\nSuggested action: Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable.\n` (body length 209 bytes; headers are Content-Length, Connection: close, Content-Type: text/plain; charset=utf-8, Proxy-Status: spnego-proxy; error=proxy_internal_error; no Via or Date); connection closes after response.",
+    "go_tests": [
+      "TestA3_RFC9209_ProxyStatusOnProxyInternalError"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ERRORS-7",
+    "kind": "feature",
+    "source": "internal/proxy/errors_proxy.go:errCircuitBreakerOpen; internal/proxy/errors_proxy.go:147-165",
+    "level": "CONTRACT",
+    "statement": "errCircuitBreakerOpen responds 502 with Proxy-Status `proxy_internal_error` and its fixed body/action when Token provider wrapped in breaker returns *CircuitBreakerError (breaker open, or half-open ErrTooManyRequests)..",
+    "stimulus": "Trigger errCircuitBreakerOpen: Token provider wrapped in breaker returns *CircuitBreakerError (breaker open, or half-open ErrTooManyRequests)..",
+    "expect": "Exact raw response: `HTTP/1.1 502 Bad Gateway\r\nContent-Length: 288\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=proxy_internal_error\r\n\r\nspnego-proxy error: proxy_internal_error\n\nToken acquisition is temporarily disabled after repeated failures (circuit breaker open).\n\nSuggested action: The proxy will automatically retry after a cooldown period. Check Kerberos credentials and the KDC. Run 'klist' to verify ticket status.\n` (body length 288 bytes; headers are Content-Length, Connection: close, Content-Type: text/plain; charset=utf-8, Proxy-Status: spnego-proxy; error=proxy_internal_error; no Via or Date); connection closes after response.",
+    "go_tests": [
+      "TestA3_RFC9209_ProxyStatusOnProxyInternalError",
+      "TestCircuitBreakerOpensAfterConsecutiveFailures"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ERRORS-8",
+    "kind": "feature",
+    "source": "internal/proxy/errors_proxy.go:errHTTPRequestError; internal/proxy/errors_proxy.go:147-165",
+    "level": "CONTRACT",
+    "statement": "errHTTPRequestError responds 400 with Proxy-Status `http_request_error` and its fixed body/action when First client request is malformed/unparseable, has invalid frame/TE/CL, or read times out before any request..",
+    "stimulus": "Trigger errHTTPRequestError: First client request is malformed/unparseable, has invalid frame/TE/CL, or read times out before any request..",
+    "expect": "Exact raw response: `HTTP/1.1 400 Bad Request\r\nContent-Length: 181\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=http_request_error\r\n\r\nspnego-proxy error: http_request_error\n\nThe proxy could not read or parse the HTTP request.\n\nSuggested action: Verify the client is sending a well-formed HTTP request to the proxy.\n` (body length 181 bytes; headers are Content-Length, Connection: close, Content-Type: text/plain; charset=utf-8, Proxy-Status: spnego-proxy; error=http_request_error; no Via or Date); connection closes after response.",
+    "go_tests": [
+      "TestA3_RFC9209_ProxyStatusOnMalformedRequest",
+      "TestHandleClientReadTimeout",
+      "TestE3_RFC9112_NonChunkedTransferEncoding_Request",
+      "TestE4_RFC9112_RequestContentLengthAnomalies"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ERRORS-9",
+    "kind": "feature",
+    "source": "internal/proxy/errors_proxy.go:errConnectionTerminated; internal/proxy/errors_proxy.go:147-165",
+    "level": "CONTRACT",
+    "statement": "errConnectionTerminated responds 502 with Proxy-Status `connection_terminated` and its fixed body/action when Writing the forwarded request to upstream (or direct target) fails after connection accepted/closed, or tunnel request write fails..",
+    "stimulus": "Trigger errConnectionTerminated: Writing the forwarded request to upstream (or direct target) fails after connection accepted/closed, or tunnel request write fails..",
+    "expect": "Exact raw response: `HTTP/1.1 502 Bad Gateway\r\nContent-Length: 219\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=connection_terminated\r\n\r\nspnego-proxy error: connection_terminated\n\nThe connection to the upstream proxy was lost while relaying the request.\n\nSuggested action: The upstream proxy may have closed the connection unexpectedly. Retry the request.\n` (body length 219 bytes; headers are Content-Length, Connection: close, Content-Type: text/plain; charset=utf-8, Proxy-Status: spnego-proxy; error=connection_terminated; no Via or Date); connection closes after response.",
+    "go_tests": [
+      "TestA3_RFC9209_ProxyStatusOnConnectionTerminated"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ERRORS-10",
+    "kind": "feature",
+    "source": "internal/proxy/errors_proxy.go:errProxyLoopDetected; internal/proxy/errors_proxy.go:147-165",
+    "level": "CONTRACT",
+    "statement": "errProxyLoopDetected responds 502 with Proxy-Status `proxy_loop_detected` and its fixed body/action when Incoming request Via first value contains this proxy's pseudonym (including substring)..",
+    "stimulus": "Trigger errProxyLoopDetected: Incoming request Via first value contains this proxy's pseudonym (including substring)..",
+    "expect": "Exact raw response: `HTTP/1.1 502 Bad Gateway\r\nContent-Length: 269\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=proxy_loop_detected\r\n\r\nspnego-proxy error: proxy_loop_detected\n\nA routing loop was detected: the request has already passed through this proxy instance.\n\nSuggested action: Check the proxy chain configuration for circular routing. The Via header in the request contains this proxy's identity.\n` (body length 269 bytes; headers are Content-Length, Connection: close, Content-Type: text/plain; charset=utf-8, Proxy-Status: spnego-proxy; error=proxy_loop_detected; no Via or Date); connection closes after response.",
+    "go_tests": [
+      "TestA2_RFC9110_LoopDetectionReturns502",
+      "TestA3_RFC9209_ProxyStatusOnLoopDetected",
+      "TestHopByHop_ConnectionViaCannotBypassLoopDetection"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ERRORS-11",
+    "kind": "feature",
+    "source": "internal/proxy/errors_proxy.go:errInvalidContentLength; internal/proxy/errors_proxy.go:147-165",
+    "level": "CONTRACT",
+    "statement": "errInvalidContentLength responds 502 with Proxy-Status `http_protocol_error` and its fixed body/action when Upstream response has non-numeric Content-Length, conflicting duplicate Content-Length headers, or Go ReadResponse reports Content-Length error..",
+    "stimulus": "Trigger errInvalidContentLength: Upstream response has non-numeric Content-Length, conflicting duplicate Content-Length headers, or Go ReadResponse reports Content-Length error..",
+    "expect": "Exact raw response: `HTTP/1.1 502 Bad Gateway\r\nContent-Length: 262\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=http_protocol_error\r\n\r\nspnego-proxy error: http_protocol_error\n\nThe upstream proxy sent a response with an invalid Content-Length header.\n\nSuggested action: This may indicate a misconfigured upstream proxy or an attempt at response splitting. Contact the upstream proxy administrator.\n` (body length 262 bytes; headers are Content-Length, Connection: close, Content-Type: text/plain; charset=utf-8, Proxy-Status: spnego-proxy; error=http_protocol_error; no Via or Date); connection closes after response.",
+    "go_tests": [
+      "TestE2_RFC9112_InvalidContentLengthInResponse",
+      "TestE2_RFC9112_MultipleDifferingCLInResponse",
+      "TestValidateResponseContentLength_Unit"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ERRORS-12",
+    "kind": "feature",
+    "source": "internal/proxy/errors_proxy.go:errMalformedResponseHeader; internal/proxy/errors_proxy.go:147-165",
+    "level": "CONTRACT",
+    "statement": "errMalformedResponseHeader responds 502 with Proxy-Status `http_protocol_error` and its fixed body/action when Upstream response header name not tchar or value contains forbidden octet (bare CR/LF, NUL, other C0 except HTAB, DEL), including a header name with space before colon..",
+    "stimulus": "Trigger errMalformedResponseHeader: Upstream response header name not tchar or value contains forbidden octet (bare CR/LF, NUL, other C0 except HTAB, DEL), including a header name with space before colon..",
+    "expect": "Exact raw response: `HTTP/1.1 502 Bad Gateway\r\nContent-Length: 318\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=http_protocol_error\r\n\r\nspnego-proxy error: http_protocol_error\n\nThe upstream proxy sent a response containing a header field with a malformed name or a forbidden control character in its value.\n\nSuggested action: This may indicate a misconfigured upstream proxy or an attempt at response splitting. Contact the upstream proxy administrator.\n` (body length 318 bytes; headers are Content-Length, Connection: close, Content-Type: text/plain; charset=utf-8, Proxy-Status: spnego-proxy; error=http_protocol_error; no Via or Date); connection closes after response.",
+    "go_tests": [
+      "TestE5_RFC9110_ResponseHeaderControlOctetsRejected",
+      "TestValidateResponseHeaderBytes_Unit",
+      "FuzzHeaderByteValidators"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ERRORS-13",
+    "kind": "feature",
+    "source": "internal/proxy/errors_proxy.go:errForbiddenPort; internal/proxy/errors_proxy.go:147-165",
+    "level": "CONTRACT",
+    "statement": "errForbiddenPort responds 403 with Proxy-Status `http_request_denied` and its fixed body/action when CONNECT target port not in -connect-ports allowlist (portless target defaults to 443 for this check)..",
+    "stimulus": "Trigger errForbiddenPort: CONNECT target port not in -connect-ports allowlist (portless target defaults to 443 for this check)..",
+    "expect": "Exact raw response: `HTTP/1.1 403 Forbidden\r\nContent-Length: 196\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=http_request_denied\r\n\r\nspnego-proxy error: http_request_denied\n\nCONNECT to the requested port is not allowed.\n\nSuggested action: The proxy restricts CONNECT tunneling to specific ports. Contact the proxy administrator.\n` (body length 196 bytes; headers are Content-Length, Connection: close, Content-Type: text/plain; charset=utf-8, Proxy-Status: spnego-proxy; error=http_request_denied; no Via or Date); connection closes after response.",
+    "go_tests": [
+      "TestD4_ConnectPortRestriction",
+      "TestD5_ConnectionClosedAfterConnectRejection",
+      "TestHandleClientRejectsSmuggledRequest"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ERRORS-14",
+    "kind": "feature",
+    "source": "internal/proxy/errors_proxy.go:errUnparseableResponse; internal/proxy/errors_proxy.go:147-165",
+    "level": "CONTRACT",
+    "statement": "errUnparseableResponse responds 502 with Proxy-Status `http_protocol_error` and its fixed body/action when Upstream sends garbage status line/headers, unsupported transfer encoding, or truncated/malformed HTTP on the upstream-proxy path..",
+    "stimulus": "Trigger errUnparseableResponse: Upstream sends garbage status line/headers, unsupported transfer encoding, or truncated/malformed HTTP on the upstream-proxy path..",
+    "expect": "Exact raw response: `HTTP/1.1 502 Bad Gateway\r\nContent-Length: 227\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=http_protocol_error\r\n\r\nspnego-proxy error: http_protocol_error\n\nThe upstream proxy sent a response that could not be parsed as valid HTTP.\n\nSuggested action: This may indicate a misconfigured upstream proxy. Contact the upstream proxy administrator.\n` (body length 227 bytes; headers are Content-Length, Connection: close, Content-Type: text/plain; charset=utf-8, Proxy-Status: spnego-proxy; error=http_protocol_error; no Via or Date); connection closes after response.",
+    "go_tests": [
+      "TestUnparseableUpstreamReturns502"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ERRORS-15",
+    "kind": "feature",
+    "source": "internal/proxy/errors_proxy.go:errClientDenied; internal/proxy/errors_proxy.go:147-165",
+    "level": "CONTRACT",
+    "statement": "errClientDenied responds 403 with Proxy-Status `http_request_denied` and its fixed body/action when Client connects from IP outside configured -allowed-ips..",
+    "stimulus": "Trigger errClientDenied: Client connects from IP outside configured -allowed-ips..",
+    "expect": "Exact raw response: `HTTP/1.1 403 Forbidden\r\nContent-Length: 168\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=http_request_denied\r\n\r\nspnego-proxy error: http_request_denied\n\nClient IP is not in the allowlist.\n\nSuggested action: Contact the proxy administrator to add your IP to the -allowed-ips list.\n` (body length 168 bytes; headers are Content-Length, Connection: close, Content-Type: text/plain; charset=utf-8, Proxy-Status: spnego-proxy; error=http_request_denied; no Via or Date); connection closes after response.",
+    "go_tests": [
+      "TestAllowlistRejectsUnlisted"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P0",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-ERRORS-16",
+    "kind": "feature",
+    "source": "internal/proxy/errors_proxy.go:errMismatchedTarget; internal/proxy/errors_proxy.go:147-165",
+    "level": "CONTRACT",
+    "statement": "errMismatchedTarget responds 400 with Proxy-Status `http_request_denied` and its fixed body/action when A CONNECT request arrives as a subsequent request on a same-host direct (noproxy) HTTP connection (after validation passes)..",
+    "stimulus": "Trigger errMismatchedTarget: A CONNECT request arrives as a subsequent request on a same-host direct (noproxy) HTTP connection (after validation passes)..",
+    "expect": "Exact raw response: `HTTP/1.1 400 Bad Request\r\nContent-Length: 177\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=http_request_denied\r\n\r\nspnego-proxy error: http_request_denied\n\nPipelined request is incompatible with the existing direct connection.\n\nSuggested action: Open a new connection to the proxy and retry.\n` (body length 177 bytes; headers are Content-Length, Connection: close, Content-Type: text/plain; charset=utf-8, Proxy-Status: spnego-proxy; error=http_request_denied; no Via or Date); connection closes after response.",
+    "go_tests": [
+      "TestHandleDirectHTTPRejectsSmuggledConnect"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-FORWARDED-1",
+    "kind": "feature",
+    "source": "internal/proxy/headers.go:48-74; cli.go:78-79",
+    "level": "CONTRACT",
+    "statement": "Both forwarding header families are disabled by default; enabling -forwarded injects only Forwarded, enabling -x-forwarded-for injects X-Forwarded-For, X-Forwarded-Proto when absent, and X-Forwarded-Host when absent; both can be enabled together.",
+    "stimulus": "Run proxy with neither flag, only -forwarded, only -x-forwarded-for, and both; forward GET to upstream.",
+    "expect": "Neither flag: no Forwarded/XFF/XFP/XFH headers (Via and Proxy-Authorization still present). Only -forwarded: Forwarded only. Only -x-forwarded-for: XFF + XFP:http + XFH:host, no Forwarded. Both: all four headers present with Via and Proxy-Authorization intact.",
+    "go_tests": [
+      "TestForwardedDisabledByDefault",
+      "TestXForwardedForDisabledByDefault",
+      "TestXForwardedProtoAbsentWhenDisabled",
+      "TestXForwardedHostAbsentWhenDisabled",
+      "TestBothForwardingHeadersEnabled",
+      "TestForwardingHeadersDoNotAffectVia",
+      "TestForwardingHeadersDoNotAffectProxyAuthorization"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-FORWARDED-2",
+    "kind": "feature",
+    "source": "internal/proxy/headers.go:26-32, 53-58",
+    "level": "CONTRACT",
+    "statement": "Each enabled Forwarded injection uses a freshly generated obfuscated identifier `_` plus 8 lowercase hex characters and `for=<id>;proto=http`; IDs come from crypto/rand and are unique across calls.",
+    "stimulus": "With -forwarded, send multiple requests (and call generateObfuscatedID 20 times); process exits 1 with entropy error if crypto/rand fails.",
+    "expect": "Each Forwarded header matches `for=_[0-9a-f]{8};proto=http`; consecutive IDs differ (probabilistic); generated IDs match RFC 7239 obfnode `_[A-Za-z0-9._-]+`.",
+    "go_tests": [
+      "TestForwardedHeaderAdded",
+      "TestForwardedObfuscatedFormat",
+      "TestGenerateObfuscatedIDUniqueness"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-FORWARDED-3",
+    "kind": "feature",
+    "source": "internal/proxy/headers.go:34-42, 61-73",
+    "level": "CONTRACT",
+    "statement": "X-Forwarded-For appends the client host extracted from RemoteAddr (port stripped) separated by `, `; X-Forwarded-Proto and X-Forwarded-Host are set only when currently empty, preserving existing non-empty values.",
+    "stimulus": "Loopback client sends no forwarding headers, then existing X-Forwarded-For `10.0.0.1`, existing X-Forwarded-Proto `https`, existing X-Forwarded-Host `original.example.com` with all combinations.",
+    "expect": "XFF becomes `127.0.0.1` or `10.0.0.1, 127.0.0.1`; XFP equals `http` when absent and `https` unchanged when present; XFH equals request Host when absent and `original.example.com` unchanged when present; no overwrite of existing values.",
+    "go_tests": [
+      "TestXForwardedForAdded",
+      "TestXForwardedForChaining",
+      "TestXForwardedProtoAddedWithXFF",
+      "TestXForwardedProtoNotOverwritten",
+      "TestXForwardedHostAddedWithXFF",
+      "TestXForwardedHostNotOverwritten"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-FORWARDED-4",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:360; internal/proxy/headers.go:48-74; Go net/http Request.Write",
+    "level": "CONTRACT",
+    "statement": "A forwarded request preserves the client's User-Agent header presence and value unchanged, without adding one when absent.",
+    "stimulus": "Client sends raw `GET http://example.com/ HTTP/1.1\\r\\nHost: example.com\\r\\n\\r\\n` with no User-Agent through the proxy; inspect upstream bytes.",
+    "expect": "Upstream receives `User-Agent: Go-http-client/1.1` even though client sent none; if client supplied User-Agent it is preserved unchanged.",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": "The proxy does not preserve the absence of User-Agent: Go's Request.Write injects User-Agent: Go-http-client/1.1 (for ordinary requests and CONNECT), diverging from transparent forwarding."
+  },
+  {
+    "id": "FEAT-FORWARDED-5",
+    "kind": "feature",
+    "source": "internal/proxy/headers.go:87-89; internal/proxy/headers.go:34-42; Go net/http Request/Response.Write",
+    "level": "CONTRACT",
+    "statement": "When appending Via, Forwarded or X-Forwarded-For, all existing field-line values of that header are preserved in order before the proxy's new value.",
+    "stimulus": "Client sends two separate `Via: 1.1 a` and `Via: 1.1 b` lines (or two X-Forwarded-For lines); proxy injects its entry and forwards.",
+    "expect": "Upstream receives one Via value `1.1 a, HTTP/1.1 <p>`; the second existing line `1.1 b` is dropped; headers not touched by appendHeaderValue (for example X-Custom) retain all same-name lines in order.",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": "appendHeaderValue uses Header.Get/Set rather than preserving all header values, so existing duplicate Via/Forwarded/X-Forwarded-For lines after the first are lost."
+  },
+  {
+    "id": "FEAT-FORWARDED-6",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:360; Go net/http ReadRequest/Request.Write",
+    "level": "CONTRACT",
+    "statement": "A request header line with whitespace between the field name and colon is normalized or rejected rather than silently dropped.",
+    "stimulus": "Client sends raw `GET http://example.com/ HTTP/1.1\\r\\nHost: example.com\\r\\nX-Test : v\\r\\n\\r\\n`.",
+    "expect": "Current Go code parses with header map key `X-Test ` (trailing space) and Request.WriteProxy omits that header, so upstream receives the GET without X-Test; no error is returned to client.",
+    "go_tests": [],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": "Go's ReadRequest keeps the trailing space in the header name and Request.Write drops the invalid name, so the header is silently omitted rather than normalized per RFC 9112 \u00a75.2."
+  },
+  {
+    "id": "FEAT-KEEPALIVE-7",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:356, 360; Go net/http Request.Write",
+    "level": "CONTRACT",
+    "statement": "For an HTTP/1.0 client request, the proxy closes the client connection after the response and forwards the request to upstream using HTTP/1.1 request-line syntax while Via records the received HTTP/1.0 protocol.",
+    "stimulus": "Client sends HTTP/1.0 request with Host and Connection: Keep-Alive; inspect upstream request line, Via header, and client read after response.",
+    "expect": "Upstream sees request line `GET http://example.com/ HTTP/1.1` with `Via: HTTP/1.0 <p>` (Go Request.Write emits HTTP/1.1), response returns, then client connection closes.",
+    "go_tests": [
+      "TestI1I2_ConnectionClosedAfterResponse"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-LIMITS-1",
+    "kind": "feature",
+    "source": "main.go:75-78; cli.go:67; internal/proxy/server.go:44-74",
+    "level": "CONTRACT",
+    "statement": "When -max-conns >0 (default 512) the accept loop blocks after that many concurrent connections until a slot is released; 0 (and negative) means unlimited and omits max_conns from the listening log.",
+    "stimulus": "Start with max-conns=2; open two accepted connections, attempt third dial and check Accept blocks; close one accepted connection and confirm third is accepted; start with max-conns=0.",
+    "expect": "Third connection is accepted at TCP queue but not delivered while 2 slots full; after releasing one slot the blocked connection is accepted; startup log includes max_conns only when >0; 0 gives no limit and no max_conns field.",
+    "go_tests": [
+      "TestLimitListenerBlocksAtCapacity"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P1",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-LIMITS-2",
+    "kind": "feature",
+    "source": "internal/proxy/forward.go:285-307; cli.go:62",
+    "level": "CONTRACT",
+    "statement": "The client request read deadline is set to -read-timeout (default 30s) per request and cleared after reading; no separate header/body size cap beyond available memory is enforced by the proxy, while bodies are streamed through Go HTTP readers.",
+    "stimulus": "Send a slow request with ReadTimeout=50ms; send an oversized header line/body; send a body larger than memory budget (streamed).",
+    "expect": "Silent client causes 400 http_request_error after ~50ms then close; proxy waits up to ReadTimeout for headers; body bytes stream through without whole-body buffering; header/body size is limited only by memory/OS and the overall read deadline during headers.",
+    "go_tests": [
+      "TestHandleClientReadTimeout"
+    ],
+    "formal": null,
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null
+  },
+  {
+    "id": "FEAT-LIMITS-3",
+    "kind": "feature",
+    "source": "internal/proxy/server.go:16-37, 50-68",
+    "level": "CONTRACT",
+    "statement": "Accept errors are retried with exponential backoff 5ms doubling to 1s cap, reset after a successful accept, and interrupted by context cancellation; accept loop never spins.",
+    "stimulus": "Use failingListener returning EMFILE; record Accept call timestamps and retry_in logs; cancel during 1s wait; scriptedListener succeeds on 7th call then fails.",
+    "expect": "Intervals between Accept calls are 5,10,20,40,80,160,320,640,1000,1000ms; success resets next failure wait to ~5ms; cancellation exits loop within 100ms; each error logs `accept error` with retry_in.",
+    "go_tests": [
+      "TestAcceptBackoffDoublesToMaxAndResets",
+      "TestServeBacksOffOnPersistentAcceptError",
+      "TestServeResetsAcceptBackoffAfterSuccess"
+    ],
+    "formal": "m4",
+    "blackbox": true,
+    "needs_kdc": false,
+    "priority": "P2",
+    "go_deviates": null
+  }
+]
