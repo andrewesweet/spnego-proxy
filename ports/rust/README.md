@@ -11,8 +11,7 @@ Needs Rust 1.101.0 (rustup reads `rust-toolchain.toml`), a C compiler, CMake and
 
     cargo build --release
 
-`TOKIO_WORKER_THREADS` sets the number of worker threads. The default is one per CPU. A connection
-stays on the thread that had the fewest connections when it arrived.
+`TOKIO_WORKER_THREADS` sets the number of worker threads. The default is one per CPU.
 `SPNEGO_PROXY_VERSION` and `SPNEGO_PROXY_COMMIT` at build time set what `-version` prints.
 
 ## Layout
@@ -21,7 +20,6 @@ stays on the thread that had the fewest connections when it arrived.
 | --- | --- |
 | `app`, `cli` | start-up and flags |
 | `server` | accepting, the connection limit and draining |
-| `workers` | the threads that serve connections, each with its own runtime |
 | `session` | one client connection: checks, routing and errors |
 | `exchange` | one request and its response, which may overlap |
 | `http` | message heads (`head`), body framing (`body`) and copying (`wire`) |

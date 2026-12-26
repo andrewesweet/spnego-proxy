@@ -11,7 +11,6 @@ use tokio_util::task::TaskTracker;
 
 use crate::log;
 use crate::session::{Config, serve};
-use crate::workers::Workers;
 
 const RETRY_MIN: Duration = Duration::from_millis(5);
 const RETRY_MAX: Duration = Duration::from_secs(1);
@@ -56,7 +55,6 @@ impl Backoff {
 /// Returns whether every session ended in time.
 pub async fn run(
     listener: TcpListener,
-    mut workers: Workers,
     config: Arc<Config>,
     max_conns: Option<usize>,
     drain: Option<Duration>,
@@ -65,7 +63,7 @@ pub async fn run(
     let sessions = TaskTracker::new();
     tokio::select! {
         () = shutdown.cancelled() => {}
-        () = accept(&listener, &mut workers, &config, max_conns, &sessions, &shutdown) => {}
+        () = accept(&listener, &config, max_conns, &sessions, &shutdown) => {}
     }
     log!(Info, "shutting down, draining connections...");
     drop(listener);
@@ -83,7 +81,6 @@ pub async fn run(
 
 async fn accept(
     listener: &TcpListener,
-    workers: &mut Workers,
     config: &Arc<Config>,
     max_conns: Option<usize>,
     sessions: &TaskTracker,
@@ -97,18 +94,15 @@ async fn accept(
             Some(slots) => Arc::clone(slots).acquire_owned().await.ok(),
             None => None,
         };
-        let accepted = listener.accept().await.and_then(|(client, address)| {
-            let (config, shutdown) = (Arc::clone(config), shutdown.clone());
-            workers.spawn(sessions, client, move |client| {
-                let session = serve(client, address, config, shutdown);
-                async move {
+        match listener.accept().await {
+            Ok((client, address)) => {
+                backoff.reset();
+                let session = serve(client, address, Arc::clone(config), shutdown.clone());
+                sessions.spawn(async move {
                     session.await;
                     drop(slot);
-                }
-            })
-        });
-        match accepted {
-            Ok(()) => backoff.reset(),
+                });
+            }
             Err(error) => {
                 let delay = backoff.next();
                 log!(Error, "accept error",

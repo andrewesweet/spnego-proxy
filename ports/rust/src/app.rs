@@ -17,7 +17,6 @@ use crate::log;
 use crate::net::{AllowList, ConnectPorts, NoProxy, host_of};
 use crate::server;
 use crate::session::{Config, random_hex};
-use crate::workers::{self, Workers};
 
 const NO_NATIVE_LOGIN: &str = "native GSS-API is only available on macOS; use -user, -realm, -config, and -password-file for password-based authentication";
 
@@ -43,7 +42,7 @@ pub fn run(options: &Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let runtime = match workers::runtime() {
+    let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
             log!(Error, "failed to start the runtime", "error" => error.to_string());
@@ -133,7 +132,6 @@ async fn serve(options: &Options, tokens: queue::Tokens) -> Option<bool> {
     }
     let drained = server::run(
         listener,
-        Workers::new(workers::count()),
         config,
         max_conns,
         options.drain_timeout.limit(),
