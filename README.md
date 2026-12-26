@@ -290,6 +290,10 @@ token acquisition returns. For ticket reuse and login timing, see
 [Kerberos account lockout protection](#kerberos-account-lockout-protection).
 Go cannot reliably scrub string-backed memory, so the
 library's password string may remain in memory after the request.
+
+The proxy refuses a password file of more than 4096 bytes, line ending
+included, and exits at startup.
+
 With `-password-file`, the file is re-read before each password login and the
 copy read at start-up is zeroed
 immediately; a corrected password therefore takes effect without a

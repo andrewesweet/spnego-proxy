@@ -109,9 +109,12 @@ func getPassword(passwordFile string) ([]byte, error) {
 	}
 
 	const maxPasswordFileSize = 4096
-	password, err := io.ReadAll(io.LimitReader(f, maxPasswordFileSize))
+	password, err := io.ReadAll(io.LimitReader(f, maxPasswordFileSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read password file: %w", err)
+	}
+	if len(password) > maxPasswordFileSize {
+		return nil, fmt.Errorf("password file %s is larger than %d bytes", passwordFile, maxPasswordFileSize)
 	}
 	return bytes.TrimRight(password, "\r\n"), nil
 }

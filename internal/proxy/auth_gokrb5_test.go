@@ -152,19 +152,30 @@ func TestGetPasswordAcceptsSecurePermissions(t *testing.T) {
 }
 
 func TestGetPasswordEnforcesSizeLimit(t *testing.T) {
-	// The implementation uses io.LimitReader(f, 4096) and reads the result.
-	// A file exactly at the limit should be read successfully; a file
-	// exceeding the limit should be truncated to 4096 bytes.
+	// The limit counts the raw file, line ending included. A longer file is
+	// refused: a password cut to the limit would only fail at the KDC.
 	const maxSize = 4096
-	large := strings.Repeat("A", maxSize+100)
-
-	path := writePasswordFile(t, large, 0o600)
-	pw, err := getPassword(path)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(pw) != maxSize {
-		t.Errorf("expected password to be truncated to %d bytes, got %d", maxSize, len(pw))
+	for _, tt := range []struct {
+		name, content string
+		wantLen       int // 0: refused
+	}{
+		{"at the limit", strings.Repeat("A", maxSize), maxSize},
+		{"at the limit with a line ending", strings.Repeat("A", maxSize-1) + "\n", maxSize - 1},
+		{"over the limit", strings.Repeat("A", maxSize+1), 0},
+		{"over the limit by the line ending", strings.Repeat("A", maxSize) + "\n", 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pw, err := getPassword(writePasswordFile(t, tt.content, 0o600))
+			if tt.wantLen == 0 {
+				if err == nil || !strings.Contains(err.Error(), "larger than 4096 bytes") {
+					t.Fatalf("password of %d bytes, error %v; want an error for the size", len(pw), err)
+				}
+				return
+			}
+			if err != nil || len(pw) != tt.wantLen {
+				t.Errorf("password of %d bytes, error %v; want %d bytes", len(pw), err, tt.wantLen)
+			}
+		})
 	}
 }
 
