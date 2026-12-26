@@ -250,6 +250,7 @@ struct Flow {
     stage: Stage,
     /// Set while a lot arrives at once.
     bulk: bool,
+    can_splice: bool,
     splice: Splice,
     /// How much was spliced since the reading side last had nothing.
     burst: usize,
@@ -271,6 +272,7 @@ impl Flow {
             unflushed: false,
             stage: Stage::Open,
             bulk: false,
+            can_splice: true,
             splice: Splice::default(),
             burst: 0,
         }
@@ -300,7 +302,7 @@ impl Flow {
                 if data.is_empty() {
                     self.stage = Stage::Ending;
                 }
-                self.bulk = data.len() >= WORTH_SPLICING;
+                self.bulk = self.can_splice && data.len() >= WORTH_SPLICING;
                 while !data.is_empty() {
                     self.unflushed = true;
                     match Pin::new(&mut *to).poll_write(cx, data)? {
@@ -348,7 +350,10 @@ impl Flow {
             }
             match self.splice.poll_take(cx, from, usize::MAX) {
                 Poll::Ready(count) => {
-                    let count = count?;
+                    let Some(count) = count? else {
+                        (self.bulk, self.can_splice) = (false, false);
+                        return Poll::Ready(Ok(()));
+                    };
                     if count == 0 {
                         self.stage = Stage::Ending;
                         return Poll::Ready(Ok(()));
@@ -400,10 +405,20 @@ where
     B: AsyncRead + AsyncWrite + Unpin + Socket,
 {
     let (mut up, mut down) = (Flow::new(Side::Server), Flow::new(Side::Client));
+    let mut down_first = false;
     let copy = poll_fn(|cx| {
-        let up = up.poll(cx, &mut client, &mut server, activity)?;
-        let down = down.poll(cx, &mut server, &mut client, activity)?;
-        if up.is_ready() && down.is_ready() {
+        // The first direction can use up what tokio lets a task do in one go, so they take turns.
+        down_first = !down_first;
+        let mut ended = true;
+        for turn in [down_first, !down_first] {
+            let moved = if turn {
+                down.poll(cx, &mut server, &mut client, activity)
+            } else {
+                up.poll(cx, &mut client, &mut server, activity)
+            };
+            ended &= moved?.is_ready();
+        }
+        if ended {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending

@@ -119,34 +119,48 @@ impl Splice {
         self.held == 0
     }
 
-    /// Takes up to `most` bytes from a socket. Zero means that the peer has finished. The caller
-    /// must have put out everything first, as a full pipe would look like a silent peer.
+    /// Takes up to `most` bytes from a socket. Zero means that the peer has finished, and `None`
+    /// that the system has no pipe to spare or cannot splice, so that the caller has to copy. The
+    /// caller must have put out everything first, as a full pipe would look like a silent peer.
     pub fn poll_take(
         &mut self,
         cx: &mut Context<'_>,
         from: &TcpStream,
         most: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<io::Result<Option<usize>>> {
         debug_assert!(self.is_empty());
         loop {
             ready!(from.poll_read_ready(cx))?;
             let pipe = match self.pipe.take() {
                 Some(pipe) => pipe,
-                None => Pipe::take()?,
+                None => match Pipe::take() {
+                    Ok(pipe) => pipe,
+                    Err(_) => return Poll::Ready(Ok(None)),
+                },
             };
             match from.try_io(Interest::READABLE, || {
                 splice(from, &pipe.entry, most.min(MOST))
             }) {
+                Ok(0) => {
+                    pipe.give_back();
+                    return Poll::Ready(Ok(Some(0)));
+                }
                 Ok(count) => {
                     self.pipe = Some(pipe);
                     self.held = count;
-                    return Poll::Ready(Ok(count));
+                    return Poll::Ready(Ok(Some(count)));
                 }
                 Err(error) => {
                     pipe.give_back();
-                    if error.kind() != io::ErrorKind::WouldBlock {
-                        return Poll::Ready(Err(error));
+                    // Tokio makes its own error for this one, which has no code.
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        continue;
                     }
+                    return Poll::Ready(match error.raw_os_error() {
+                        // Nothing was taken, and the socket is not at fault.
+                        Some(libc::EINVAL | libc::ENOSYS | libc::EPERM | libc::ENOMEM) => Ok(None),
+                        _ => Err(error),
+                    });
                 }
             }
         }

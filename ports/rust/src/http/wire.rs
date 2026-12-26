@@ -324,6 +324,7 @@ where
 {
     let mut decoder = Decoder::new(framing);
     let mut arrived = 0;
+    let mut can_splice = true;
     loop {
         match decoder.next(source.buf).map_err(|_| CopyError::Malformed)? {
             Piece::Data(data) => write_data(out, &data, coding)
@@ -345,15 +346,22 @@ where
             }
             Piece::Starved => {
                 out.flush().await.map_err(CopyError::Write)?;
-                arrived = if arrived >= WORTH_SPLICING
+                let spliced = if can_splice
+                    && arrived >= WORTH_SPLICING
                     && coding == Coding::Identity
                     && decoder.plain() >= Some(WORTH_SPLICING as u64)
                     && source.io.socket().is_some()
                     && out.get_ref().socket().is_some()
                 {
-                    splice_body(source, &mut decoder, out.get_ref()).await?
+                    let spliced = splice_body(source, &mut decoder, out.get_ref()).await?;
+                    can_splice = spliced.is_some();
+                    spliced
                 } else {
-                    source.fill().await.map_err(CopyError::Read)?
+                    None
+                };
+                arrived = match spliced {
+                    Some(count) => count,
+                    None => source.fill().await.map_err(CopyError::Read)?,
                 };
                 if arrived == 0 {
                     return if decoder.close_is_end() {
@@ -368,12 +376,13 @@ where
 }
 
 /// Splices the rest of a body that needs no decoding, or as much of it as comes in large pieces.
-/// Returns the size of the last piece, which is zero when the peer has finished.
+/// Returns the size of the last piece, which is zero when the peer has finished, or `None` when
+/// the rest has to be copied.
 async fn splice_body<R, W>(
     source: &mut Source<'_, R>,
     decoder: &mut Decoder,
     out: &W,
-) -> Result<usize, CopyError>
+) -> Result<Option<usize>, CopyError>
 where
     R: AsyncRead + Unpin + Socket,
     W: Socket,
@@ -388,8 +397,10 @@ where
         let count = match source.patience {
             Some(patience) => patience.wait(take).await,
             None => take.await,
-        }
-        .map_err(CopyError::Read)?;
+        };
+        let Some(count) = count.map_err(CopyError::Read)? else {
+            return Ok(None);
+        };
         if let Some(listener) = source.listener {
             listener.request_moved();
         }
@@ -403,7 +414,7 @@ where
             }
         }
         if count < WORTH_SPLICING || decoder.plain() == Some(0) {
-            return Ok(count);
+            return Ok(Some(count));
         }
     }
 }

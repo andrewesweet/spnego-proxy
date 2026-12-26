@@ -87,9 +87,12 @@ impl<S: TokenSource> TokenSource for Breaker<S> {
         self.token_at(Instant::now())
     }
 
-    /// There are tickets to lend only after a success, which also closed the breaker.
+    /// Lent tickets get past the breaker, so there are none while it counts failures.
     fn lend(&self) -> Option<Lent> {
-        self.source.lend()
+        match self.state {
+            State::Closed { failures: 0 } => self.source.lend(),
+            _ => None,
+        }
     }
 
     fn next_check(&self) -> Option<Instant> {

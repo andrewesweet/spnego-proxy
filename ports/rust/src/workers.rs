@@ -2,12 +2,13 @@
 //! thread for its life, so that its two sockets never wake a second one.
 
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 use tokio::net::TcpStream;
 use tokio::runtime::{Builder, Handle, Runtime};
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
 /// Counts the connections of one thread while they live.
@@ -37,6 +38,8 @@ pub struct Workers {
     most: usize,
     taken: Arc<AtomicUsize>,
     others: Vec<Worker>,
+    /// Ends the other threads when this is dropped.
+    stop: DropGuard,
 }
 
 pub fn runtime() -> io::Result<Runtime> {
@@ -54,14 +57,25 @@ pub fn count() -> usize {
 }
 
 impl Worker {
-    fn start() -> io::Result<Self> {
-        let runtime = runtime()?;
-        let handle = runtime.handle().clone();
+    /// The thread ends when `stop` is cancelled.
+    fn start(stop: CancellationToken) -> io::Result<Self> {
+        let (sender, started) = mpsc::channel();
+        // The thread makes its runtime itself: one that this thread made could not be dropped
+        // here if the new thread failed to start.
         thread::Builder::new()
             .name("worker".into())
-            .spawn(move || runtime.block_on(std::future::pending::<()>()))?;
+            .spawn(move || match runtime() {
+                Ok(runtime) => {
+                    let _ = sender.send(Ok(runtime.handle().clone()));
+                    runtime.block_on(stop.cancelled());
+                }
+                Err(error) => {
+                    let _ = sender.send(Err(error));
+                }
+            })?;
+        let runtime = started.recv().map_err(io::Error::other)??;
         Ok(Self {
-            runtime: handle,
+            runtime,
             taken: Arc::default(),
         })
     }
@@ -73,6 +87,7 @@ impl Workers {
             most,
             taken: Arc::default(),
             others: Vec::new(),
+            stop: CancellationToken::new().drop_guard(),
         }
     }
 
@@ -83,7 +98,7 @@ impl Workers {
         let all_busy = busy(&self.taken) && self.others.iter().all(|other| busy(&other.taken));
         if all_busy
             && self.others.len() + 1 < self.most
-            && let Ok(worker) = Worker::start()
+            && let Ok(worker) = Worker::start(self.stop.token().clone())
         {
             self.others.push(worker);
         }
@@ -118,10 +133,11 @@ impl Workers {
         let seat = Seat::take(&worker.taken);
         // The socket reports to the runtime it was accepted on, so it has to move.
         let client = client.into_std()?;
+        let entered = worker.runtime.enter();
+        let session = session(TcpStream::from_std(client)?);
+        drop(entered);
         let session = async move {
-            if let Ok(client) = TcpStream::from_std(client) {
-                session(client).await;
-            }
+            session.await;
             drop(seat);
         };
         sessions.spawn_on(session, &worker.runtime);

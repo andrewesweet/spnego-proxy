@@ -73,14 +73,19 @@ where
 {
     let (sender, requests) = mpsc::channel::<Reply>();
     let lent = Arc::new(Mutex::new(None));
-    let lend = Arc::clone(&lent);
+    let on_loan = Arc::clone(&lent);
     let worker = thread::spawn(move || {
         let mut source = make();
         while let Some(event) = next(&requests, source.next_check()) {
             match event {
                 Event::Request(reply) => {
+                    // Only a success closes the breaker, so nothing is on loan before the next.
+                    let set = |loan| *on_loan.lock().unwrap_or_else(PoisonError::into_inner) = loan;
+                    set(None);
                     let result = source.token();
-                    *lend.lock().unwrap_or_else(PoisonError::into_inner) = source.lend();
+                    if result.is_ok() {
+                        set(source.lend());
+                    }
                     reply(result);
                 }
                 Event::CheckDue => source.check(),

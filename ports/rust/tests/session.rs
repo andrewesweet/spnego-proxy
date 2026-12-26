@@ -795,3 +795,36 @@ async fn bytes_after_a_response_never_answer_the_next_request() {
         "each connection has its own token"
     );
 }
+
+/// Moving a large body uses up what tokio lets a task do in one go. The check for stray bytes must
+/// still see them.
+#[tokio::test]
+async fn bytes_after_a_large_response_never_answer_the_next_request() {
+    const LARGE: usize = 8 << 20;
+    let upstream = scripted(|number, mut wire| async move {
+        let _ = wire.read_head_bytes().await;
+        if number == 1 {
+            let mut answer =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {LARGE}\r\n\r\n").into_bytes();
+            answer.resize(answer.len() + LARGE, b'x');
+            answer.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil");
+            let _ = wire.write_all(&answer).await;
+        } else {
+            let _ = wire
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")
+                .await;
+        }
+        let _ = wire.read_to_eof().await;
+    })
+    .await;
+    let (tokens, _) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(upstream, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    for expected in [LARGE, 3] {
+        client
+            .write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .await
+            .expect("send request");
+        assert_eq!(read_response(&mut client).await.body.len(), expected);
+    }
+}
