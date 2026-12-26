@@ -755,3 +755,33 @@ async fn a_server_that_never_says_continue_is_given_up_on() {
         .expect("send head");
     assert_eq!(read_response(&mut client).await.status(), 504);
 }
+
+#[tokio::test]
+async fn bytes_after_a_response_never_answer_the_next_request() {
+    let upstream = scripted(|number, mut wire| async move {
+        let _ = wire.read_head_bytes().await;
+        let answer = if number == 1 {
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\noneHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo"
+        };
+        let _ = wire.write_all(answer.as_bytes()).await;
+        let _ = wire.read_to_eof().await;
+    })
+    .await;
+    let (tokens, calls) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(upstream, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    for expected in ["one", "two"] {
+        client
+            .write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .await
+            .expect("send request");
+        assert_eq!(read_response(&mut client).await.body, expected.as_bytes());
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "each connection has its own token"
+    );
+}
