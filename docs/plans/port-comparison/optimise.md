@@ -8,7 +8,9 @@ same for all three threads.
 - Eight measured ideas per round. An idea counts once its paired run has started, kept or not.
   Unused ideas do not carry over.
 - Reading, profiling and design are free, within the round.
-- The same helpers as in the baseline units. Astra reviews once per round, before the pull request.
+- The same helpers as in the baseline units. Opus and Astra now run at high effort in all three threads
+  and in their helpers; the baselines were written at medium. Astra reviews once per round, before the
+  pull request.
 
 ## Rules
 
