@@ -174,10 +174,11 @@ var (
 )
 
 // writeHTTPError sends a structured HTTP error response to the client with an
-// RFC 9209 Proxy-Status header indicating the error type. It is best-effort;
-// write failures are silently ignored because the connection is about to be
-// closed.
-func writeHTTPError(conn net.Conn, pe *proxyError) {
+// RFC 9209 Proxy-Status header indicating the error type. req is the request it
+// answers, or nil if none could be read; a HEAD request gets no body. It is
+// best-effort; write failures are silently ignored because the connection is
+// about to be closed.
+func writeHTTPError(conn net.Conn, req *http.Request, pe *proxyError) {
 	body := pe.body()
 	header := http.Header{
 		headerContentType: {contentTypeTextUTF8},
@@ -186,6 +187,7 @@ func writeHTTPError(conn net.Conn, pe *proxyError) {
 	}
 
 	resp := &http.Response{
+		Request:       req,
 		StatusCode:    pe.statusCode,
 		ProtoMajor:    1,
 		ProtoMinor:    1,
@@ -236,11 +238,11 @@ func classifyResponseError(err error) (pe *proxyError, message string, level slo
 
 // handleUpstreamResponseError logs an error from readUpstreamResponse and
 // sends the matching error response to the client.
-func handleUpstreamResponseError(conn, proxyConn net.Conn, err error, clientAddr string) {
+func handleUpstreamResponseError(conn, proxyConn net.Conn, req *http.Request, err error, clientAddr string) {
 	pe, message, level := classifyResponseError(err)
 	slog.Log(context.Background(), level, message,
 		"error", err, "error_type", pe.errorType,
 		"client_addr", clientAddr,
 		"upstream_addr", proxyConn.RemoteAddr())
-	writeHTTPError(conn, pe)
+	writeHTTPError(conn, req, pe)
 }
