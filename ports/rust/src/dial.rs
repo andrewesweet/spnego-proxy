@@ -19,8 +19,10 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
+use crate::halves::{self, Halves, Reader, Writer};
 use crate::net::{Endpoint, host_of};
-use crate::tunnel::{Activity, Side, Tracked, Wire};
+use crate::splice::Socket;
+use crate::tunnel::{Activity, Side, Tracked};
 
 type Tcp = Tracked<TcpStream>;
 
@@ -68,11 +70,21 @@ impl AsyncWrite for Stream {
     }
 }
 
-impl Wire for Stream {
+impl Socket for Stream {
     fn socket(&self) -> Option<&TcpStream> {
         match self {
             Stream::Plain(stream) => stream.socket(),
             Stream::Tls(_) => None,
+        }
+    }
+}
+
+impl Halves for Stream {
+    /// Only a tunnel needs to know when bytes move.
+    fn halves(&mut self) -> (Reader<'_, Self>, Writer<'_, Self>) {
+        match self {
+            Stream::Plain(stream) => halves::socket(stream.untracked()),
+            Stream::Tls(_) => halves::shared(self),
         }
     }
 }

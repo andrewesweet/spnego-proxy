@@ -11,7 +11,8 @@ use bytes::BytesMut;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
-use spnego_proxy::tunnel::{Activity, End, Prefixed, Side, Tracked, Wire, relay};
+use spnego_proxy::splice::Socket;
+use spnego_proxy::tunnel::{Activity, End, Prefixed, Side, Tracked, relay};
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,
 };
@@ -219,7 +220,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Probe<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Probe<S> {}
+impl<S> Socket for Probe<S> {}
 
 /// A tunnel whose server side goes through a [`Probe`].
 fn probed(

@@ -6,13 +6,53 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::task::{Context, Poll, ready};
 
-use tokio::io::Interest;
-use tokio::net::TcpStream;
+use tokio::io::{DuplexStream, Interest};
+use tokio::net::{TcpStream, tcp};
+use tokio_rustls::client::TlsStream;
 
+/// A flow that brings less than this each time is cheaper to copy than to splice.
+pub const WORTH_SPLICING: usize = 16 * 1024;
 /// How much to ask for at once. A pipe holds 16 pieces of a socket's data, whatever their size.
 const MOST: usize = 1 << 20;
 /// How many unused pipes a thread keeps.
 const SPARE: usize = 16;
+
+/// Part of a stream that may be a plain socket.
+pub trait Socket {
+    /// The socket, if the bytes of the stream are the bytes on the socket and none were read
+    /// ahead.
+    fn socket(&self) -> Option<&TcpStream> {
+        None
+    }
+}
+
+impl Socket for TcpStream {
+    fn socket(&self) -> Option<&TcpStream> {
+        Some(self)
+    }
+}
+
+impl Socket for tcp::ReadHalf<'_> {
+    fn socket(&self) -> Option<&TcpStream> {
+        Some(self.as_ref())
+    }
+}
+
+impl Socket for tcp::WriteHalf<'_> {
+    fn socket(&self) -> Option<&TcpStream> {
+        Some(self.as_ref())
+    }
+}
+
+impl<S: Socket> Socket for &mut S {
+    fn socket(&self) -> Option<&TcpStream> {
+        (**self).socket()
+    }
+}
+
+impl<S> Socket for TlsStream<S> {}
+impl Socket for DuplexStream {}
+impl Socket for Vec<u8> {}
 
 /// `splice` moves bytes only into and out of pipes.
 #[derive(Debug)]
@@ -127,6 +167,17 @@ impl Splice {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Poll::Ready(Err(error)),
             }
+        }
+    }
+}
+
+impl Drop for Splice {
+    fn drop(&mut self) {
+        // A pipe with bytes left in it would mix them into another flow, so that one is closed.
+        if self.held == 0
+            && let Some(pipe) = self.pipe.take()
+        {
+            pipe.give_back();
         }
     }
 }

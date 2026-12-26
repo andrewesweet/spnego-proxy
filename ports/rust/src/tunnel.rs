@@ -10,16 +10,13 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::{Buf, BytesMut};
-use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep_until};
-use tokio_rustls::client::TlsStream;
 
-use crate::splice::Splice;
+use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
 const COPY_BUFFER: usize = 64 * 1024;
-/// A flow that brings less than this each time is cheaper to copy than to splice.
-const WORTH_SPLICING: usize = 16 * 1024;
 
 thread_local! {
     /// Where every tunnel of this thread reads to. No tunnel owns a buffer while it is idle.
@@ -101,31 +98,13 @@ impl Activity {
     }
 }
 
-/// One end of a tunnel.
-pub trait Wire: AsyncRead + AsyncWrite + Unpin {
-    /// The socket, if the bytes of the stream are the bytes on the socket and none were read
-    /// ahead.
-    fn socket(&self) -> Option<&TcpStream> {
-        None
-    }
-}
-
-impl Wire for TcpStream {
-    fn socket(&self) -> Option<&TcpStream> {
-        Some(self)
-    }
-}
-
-impl<S: AsyncRead + AsyncWrite + Unpin> Wire for TlsStream<S> {}
-impl Wire for DuplexStream {}
-
-impl<S: Wire> Wire for Tracked<S> {
+impl<S: Socket> Socket for Tracked<S> {
     fn socket(&self) -> Option<&TcpStream> {
         self.inner.socket()
     }
 }
 
-impl<S: Wire> Wire for Prefixed<S> {
+impl<S: Socket> Socket for Prefixed<S> {
     fn socket(&self) -> Option<&TcpStream> {
         self.inner.socket().filter(|_| self.prefix.is_empty())
     }
@@ -150,6 +129,11 @@ impl<S> Tracked<S> {
 
     pub fn activity(&self) -> &Arc<Activity> {
         &self.activity
+    }
+
+    /// The stream itself, for uses that are not part of a tunnel.
+    pub fn untracked(&mut self) -> &mut S {
+        &mut self.inner
     }
 }
 
@@ -297,8 +281,8 @@ impl Flow {
     fn poll(
         &mut self,
         cx: &mut Context<'_>,
-        from: &mut impl Wire,
-        to: &mut impl Wire,
+        from: &mut (impl AsyncRead + AsyncWrite + Unpin + Socket),
+        to: &mut (impl AsyncRead + AsyncWrite + Unpin + Socket),
         activity: &Activity,
     ) -> Poll<io::Result<()>> {
         while self.stage == Stage::Open {
@@ -412,8 +396,8 @@ pub async fn relay<A, B>(
     idle: Option<Duration>,
 ) -> End
 where
-    A: Wire,
-    B: Wire,
+    A: AsyncRead + AsyncWrite + Unpin + Socket,
+    B: AsyncRead + AsyncWrite + Unpin + Socket,
 {
     let (mut up, mut down) = (Flow::new(Side::Server), Flow::new(Side::Client));
     let copy = poll_fn(|cx| {

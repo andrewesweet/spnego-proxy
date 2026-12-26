@@ -12,12 +12,14 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ProxyError;
+use crate::halves::Halves;
 use crate::http::body::{Framing, FramingError, ResponseBody, response_body};
 use crate::http::head::{
     RESPONSE_HOP_BY_HOP, ResponseError, ResponseHead, Version, parse_response,
 };
 use crate::http::wire::{Coding, CopyError, Patience, Progress, ReadError, Source, copy_body};
 use crate::log;
+use crate::splice::Socket;
 
 /// How an exchange failed, and so what the client can still be told.
 #[derive(Debug)]
@@ -68,11 +70,11 @@ pub async fn exchange<C, S>(
     terms: &Terms<'_>,
 ) -> Result<bool, Failure>
 where
-    C: AsyncRead + AsyncWrite + Unpin,
-    S: AsyncRead + AsyncWrite + Unpin,
+    C: Halves,
+    S: Halves,
 {
-    let (mut client_read, mut client_write) = tokio::io::split(client.0);
-    let (mut server_read, mut server_write) = tokio::io::split(server.0);
+    let (mut client_read, mut client_write) = client.0.halves();
+    let (mut server_read, mut server_write) = server.0.halves();
     let patience = Patience::new(terms.response_timeout);
     // Whether bytes of a final response may have reached the client.
     let answered = AtomicBool::new(false);
@@ -209,8 +211,8 @@ pub async fn relay_response<R, W>(
     terms: &Terms<'_>,
 ) -> Result<bool, Failure>
 where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin + Socket,
+    W: AsyncWrite + Unpin + Socket,
 {
     let body = response_body(&head, terms.method).map_err(|error| {
         let answer = match error {

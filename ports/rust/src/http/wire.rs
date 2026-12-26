@@ -1,5 +1,6 @@
 //! Reading messages from a connection and copying bodies between connections.
 
+use std::future::poll_fn;
 use std::io;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -10,6 +11,7 @@ use tokio::time::{Instant, timeout_at};
 
 use super::body::{Decoder, Framing, Piece, may_trail};
 use super::head::{BareLf, find_end};
+use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
 const READ_SIZE: usize = 16 * 1024;
 
@@ -236,10 +238,11 @@ pub async fn copy_body<R, W>(
     coding: Coding,
 ) -> Result<(), CopyError>
 where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin + Socket,
+    W: AsyncWrite + Unpin + Socket,
 {
     let mut decoder = Decoder::new(framing);
+    let mut arrived = 0;
     loop {
         match decoder.next(source.buf).map_err(|_| CopyError::Malformed)? {
             Piece::Data(data) => write_data(out, &data, coding)
@@ -261,7 +264,17 @@ where
             }
             Piece::Starved => {
                 out.flush().await.map_err(CopyError::Write)?;
-                if source.fill().await.map_err(CopyError::Read)? == 0 {
+                arrived = if arrived >= WORTH_SPLICING
+                    && coding == Coding::Identity
+                    && decoder.plain() >= Some(WORTH_SPLICING as u64)
+                    && source.io.socket().is_some()
+                    && out.get_ref().socket().is_some()
+                {
+                    splice_body(source, &mut decoder, out.get_ref()).await?
+                } else {
+                    source.fill().await.map_err(CopyError::Read)?
+                };
+                if arrived == 0 {
                     return if decoder.close_is_end() {
                         Ok(())
                     } else {
@@ -269,6 +282,47 @@ where
                     };
                 }
             }
+        }
+    }
+}
+
+/// Splices the rest of a body that needs no decoding, or as much of it as comes in large pieces.
+/// Returns the size of the last piece, which is zero when the peer has finished.
+async fn splice_body<R, W>(
+    source: &mut Source<'_, R>,
+    decoder: &mut Decoder,
+    out: &W,
+) -> Result<usize, CopyError>
+where
+    R: AsyncRead + Unpin + Socket,
+    W: Socket,
+{
+    let unsupported = || io::Error::from(io::ErrorKind::Unsupported);
+    let mut splice = Splice::default();
+    loop {
+        let from = source.io.socket().ok_or_else(unsupported);
+        let from = from.map_err(CopyError::Read)?;
+        let left = usize::try_from(decoder.plain().unwrap_or(0)).unwrap_or(usize::MAX);
+        let take = poll_fn(|cx| splice.poll_take(cx, from, left));
+        let count = match source.patience {
+            Some(patience) => patience.wait(take).await,
+            None => take.await,
+        }
+        .map_err(CopyError::Read)?;
+        if let Some(listener) = source.listener {
+            listener.request_moved();
+        }
+        decoder.passed(count as u64);
+        while !splice.is_empty() {
+            let to = out.socket().ok_or_else(unsupported);
+            let to = to.map_err(CopyError::Write)?;
+            let put = poll_fn(|cx| splice.poll_put(cx, to)).await;
+            if put.map_err(CopyError::Write)? == 0 {
+                return Err(CopyError::Write(io::ErrorKind::WriteZero.into()));
+            }
+        }
+        if count < WORTH_SPLICING || decoder.plain() == Some(0) {
+            return Ok(count);
         }
     }
 }

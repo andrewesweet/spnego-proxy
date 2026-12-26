@@ -162,6 +162,22 @@ enum State {
 }
 
 impl Decoder {
+    /// How many bytes are left of a body that needs no decoding.
+    pub fn plain(&self) -> Option<u64> {
+        match self.0 {
+            State::Length(left) => Some(left),
+            State::UntilClose => Some(u64::MAX),
+            _ => None,
+        }
+    }
+
+    /// Takes note of plain bytes that did not come through the buffer.
+    pub fn passed(&mut self, count: u64) {
+        if let State::Length(left) = &mut self.0 {
+            *left = left.saturating_sub(count);
+        }
+    }
+
     pub fn new(framing: Framing) -> Self {
         Self(match framing {
             Framing::None => State::Length(0),

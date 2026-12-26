@@ -10,6 +10,7 @@ pub mod dial;
 pub mod duration;
 pub mod error;
 pub mod exchange;
+pub mod halves;
 pub mod http;
 pub mod log;
 pub mod net;
