@@ -1,0 +1,334 @@
+//! Message heads and bodies, without a proxy around them.
+
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use proptest::prelude::*;
+use spnego_proxy::http::body::{Framing, FramingError, request_framing, response_body};
+use spnego_proxy::http::head::{
+    REQUEST_HOP_BY_HOP, RequestError, ResponseError, Target, parse_request, parse_response,
+};
+use spnego_proxy::http::wire::{Coding, CopyError, Patience, ReadError, Source, copy_body};
+use tokio::io::{AsyncWriteExt, BufWriter, duplex};
+use tokio::time::{Instant, sleep};
+
+fn request(fields: &str) -> Bytes {
+    format!("POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\n{fields}\r\n").into()
+}
+
+fn framing_of(fields: &str) -> Result<Framing, FramingError> {
+    request_framing(&parse_request(&request(fields)).expect("a valid head"))
+}
+
+#[test]
+fn a_request_body_has_exactly_one_possible_end() {
+    let cases = [
+        ("", Ok(Framing::None)),
+        ("Content-Length: 5\r\n", Ok(Framing::Length(5))),
+        (
+            "Content-Length: 5\r\nContent-Length: 5\r\n",
+            Ok(Framing::Length(5)),
+        ),
+        ("Content-Length: 5, 5\r\n", Ok(Framing::Length(5))),
+        ("Transfer-Encoding: Chunked\r\n", Ok(Framing::Chunked)),
+        (
+            "Content-Length: 5\r\nContent-Length: 6\r\n",
+            Err(FramingError::ContentLength),
+        ),
+        ("Content-Length: +5\r\n", Err(FramingError::ContentLength)),
+        ("Content-Length: -1\r\n", Err(FramingError::ContentLength)),
+        ("Content-Length: 0x5\r\n", Err(FramingError::ContentLength)),
+        ("Content-Length:\r\n", Err(FramingError::ContentLength)),
+        ("Content-Length: 5,\r\n", Err(FramingError::ContentLength)),
+        (
+            "Content-Length: 18446744073709551616\r\n",
+            Err(FramingError::ContentLength),
+        ),
+        (
+            "Transfer-Encoding: gzip, chunked\r\n",
+            Err(FramingError::TransferEncoding),
+        ),
+        (
+            "Transfer-Encoding: chunked, chunked\r\n",
+            Err(FramingError::TransferEncoding),
+        ),
+        (
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: x\r\n",
+            Err(FramingError::TransferEncoding),
+        ),
+        (
+            "Transfer-Encoding: xchunked\r\n",
+            Err(FramingError::TransferEncoding),
+        ),
+        (
+            "Transfer-Encoding:\r\n",
+            Err(FramingError::TransferEncoding),
+        ),
+        (
+            "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n",
+            Err(FramingError::Both),
+        ),
+    ];
+    for (fields, expected) in cases {
+        assert_eq!(framing_of(fields), expected, "{fields:?}");
+    }
+}
+
+#[test]
+fn heads_that_two_parsers_could_read_differently_are_refused() {
+    let heads = [
+        "GET http://a.test/ HTTP/1.1\r\nHost : a.test\r\n\r\n",
+        "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n folded\r\n\r\n",
+        "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\nX\r\n\r\n",
+        "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n: x\r\n\r\n",
+        "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\nX: a\rb\r\n\r\n",
+        "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\nX: a\0b\r\n\r\n",
+        "GET http://a.test/ HTTP/2.0\r\nHost: a.test\r\n\r\n",
+        "GET  http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        "GET http://a.test/a b HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        "GET http://user@a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        "GET http://a.test/#top HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        "GET * HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        "GET a.test HTTP/1.1\r\nHost: a.test\r\n\r\n",
+    ];
+    for head in heads {
+        assert!(parse_request(&Bytes::from(head)).is_err(), "{head:?}");
+    }
+}
+
+#[test]
+fn an_http_11_request_needs_exactly_one_host() {
+    let parse = |hosts: &str| parse_request(&format!("GET / HTTP/1.1\r\n{hosts}\r\n").into());
+    assert_eq!(parse("").unwrap_err(), RequestError::Host);
+    assert_eq!(
+        parse("Host: a\r\nHost: a\r\n").unwrap_err(),
+        RequestError::Host
+    );
+    assert_eq!(parse("Host: a\r\n").unwrap().authority.as_str(), "a");
+}
+
+#[test]
+fn the_target_names_the_server_and_the_path() {
+    let cases = [
+        ("GET http://b.test:81/x?y", "b.test:81", "/x?y"),
+        ("GET http://b.test", "b.test", "/"),
+        ("GET http://b.test?q", "b.test", "/?q"),
+        ("GET /x", "a.test", "/x"),
+        ("OPTIONS *", "a.test", ""),
+        ("OPTIONS http://b.test", "b.test", ""),
+    ];
+    for (line, authority, expected) in cases {
+        let head = parse_request(&format!("{line} HTTP/1.1\r\nHost: a.test\r\n\r\n").into());
+        let head = head.expect(line);
+        assert_eq!(head.authority.as_str(), authority, "{line}");
+        let Target::Resource { path, .. } = head.target else {
+            panic!("{line} is not a tunnel");
+        };
+        assert_eq!(path, expected, "{line}");
+    }
+    let portless = "CONNECT a.test HTTP/1.1\r\nHost: a.test\r\n\r\n".into();
+    assert_eq!(
+        parse_request(&portless).unwrap_err(),
+        RequestError::PortlessConnect
+    );
+}
+
+#[test]
+fn a_connection_field_removes_what_it_names() {
+    let mut head = parse_request(&request(
+        "Connection: close, X-Secret\r\nX-Secret: 1\r\nx-secret: 2\r\nTE: trailers\r\nX-Kept: 3\r\n",
+    ))
+    .unwrap();
+    head.fields.remove_hop_by_hop(REQUEST_HOP_BY_HOP);
+    let mut out = Vec::new();
+    head.fields.write_to(&mut out);
+    assert_eq!(out, b"X-Kept: 3\r\n");
+}
+
+#[test]
+fn a_response_is_repaired_where_rfc_9112_asks_for_it() {
+    let head = "HTTP/1.1 200 OK\r\nX : a\r\nY: b\r\n  c\r\n\td\r\n\r\n".into();
+    let mut out = Vec::new();
+    parse_response(&head).unwrap().fields.write_to(&mut out);
+    assert_eq!(out, b"X: a\r\nY: b c d\r\n");
+    let broken = "HTTP/1.1 200 OK\r\nno colon\r\n\r\n".into();
+    assert!(matches!(
+        parse_response(&broken),
+        Err(ResponseError::Field(_))
+    ));
+}
+
+#[test]
+fn the_method_and_status_decide_whether_a_response_has_a_body() {
+    let framing = |status: u16, fields: &str, method: &str| {
+        let head = format!("HTTP/1.1 {status} X\r\n{fields}\r\n").into();
+        response_body(&parse_response(&head).unwrap(), method.as_bytes()).map(|b| b.framing)
+    };
+    let (length, chunked) = ("Content-Length: 3\r\n", "Transfer-Encoding: chunked\r\n");
+    assert_eq!(framing(200, length, "GET"), Ok(Framing::Length(3)));
+    assert_eq!(framing(200, chunked, "GET"), Ok(Framing::Chunked));
+    assert_eq!(framing(200, "", "GET"), Ok(Framing::UntilClose));
+    for (status, method) in [(200, "HEAD"), (204, "GET"), (304, "GET"), (103, "GET")] {
+        assert_eq!(
+            framing(status, length, method),
+            Ok(Framing::None),
+            "{status} {method}"
+        );
+        assert_eq!(
+            framing(status, chunked, method),
+            Ok(Framing::None),
+            "{status} {method}"
+        );
+    }
+    assert_eq!(
+        framing(200, "Content-Length: x\r\n", "GET"),
+        Err(FramingError::ContentLength)
+    );
+}
+
+/// Copies a body that arrives in pieces of `step` bytes and then ends.
+async fn copy(
+    input: &[u8],
+    step: usize,
+    framing: Framing,
+    coding: Coding,
+) -> (Vec<u8>, Vec<u8>, Result<(), CopyError>) {
+    let (mut far, mut near) = duplex(step.max(1));
+    let input = input.to_vec();
+    let sender = tokio::spawn(async move {
+        // The reader may stop at an error, which breaks this pipe.
+        let _ = far.write_all(&input).await;
+    });
+    let mut buf = BytesMut::new();
+    let mut out = BufWriter::new(Vec::new());
+    let result = copy_body(
+        &mut Source::new(&mut near, &mut buf),
+        framing,
+        &mut out,
+        coding,
+    )
+    .await;
+    drop(near);
+    sender.await.unwrap();
+    (out.into_inner(), buf.to_vec(), result)
+}
+
+const TRAILERS: Coding = Coding::Chunked { trailers: true };
+
+#[tokio::test]
+async fn a_malformed_chunk_is_an_error_and_never_an_end() {
+    for body in [
+        "5\r\nhelloX\r\n0\r\n\r\n",
+        "5\nhello\r\n0\r\n\r\n",
+        "\r\nhello",
+        "0x5\r\nhello\r\n0\r\n\r\n",
+        "5 5\r\nhello\r\n0\r\n\r\n",
+        "-1\r\n",
+        "10000000000000000\r\n",
+        "0\r\nbad trailer\r\n\r\n",
+    ] {
+        let (_, _, result) = copy(body.as_bytes(), 3, Framing::Chunked, TRAILERS).await;
+        assert!(
+            matches!(result, Err(CopyError::Malformed)),
+            "{body:?}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_body_that_stops_early_is_an_error() {
+    for (body, framing) in [
+        ("hell", Framing::Length(5)),
+        ("5\r\nhell", Framing::Chunked),
+        ("5\r\nhello\r\n", Framing::Chunked),
+        ("5\r\nhello\r\n0\r\n", Framing::Chunked),
+    ] {
+        let (_, _, result) = copy(body.as_bytes(), 64, framing, TRAILERS).await;
+        assert!(
+            matches!(result, Err(CopyError::Read(_))),
+            "{body:?}: {result:?}"
+        );
+    }
+    let (out, _, result) = copy(b"all", 64, Framing::UntilClose, Coding::Identity).await;
+    assert!(result.is_ok());
+    assert_eq!(out, b"all");
+}
+
+#[tokio::test]
+async fn trailers_are_passed_on_without_those_that_matter_to_framing() {
+    let body = b"0\r\nX-Sum: 1\r\nContent-Length: 9\r\nHost: evil\r\n\r\n";
+    let (out, _, _) = copy(body, 64, Framing::Chunked, TRAILERS).await;
+    assert_eq!(out, b"0\r\nX-Sum: 1\r\n\r\n");
+    let without = Coding::Chunked { trailers: false };
+    let (out, _, _) = copy(body, 64, Framing::Chunked, without).await;
+    assert_eq!(out, b"0\r\n\r\n");
+}
+
+proptest! {
+    #[test]
+    fn a_body_survives_any_chunks_and_any_network_pieces(
+        chunks in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..50), 0..8),
+        next in prop::collection::vec(any::<u8>(), 0..20),
+        step in 1_usize..40,
+    ) {
+        let mut wire = Vec::new();
+        for chunk in &chunks {
+            wire.extend_from_slice(format!("{:X};ext=1\r\n", chunk.len()).as_bytes());
+            wire.extend_from_slice(chunk);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+        let end = wire.len();
+        wire.extend_from_slice(&next);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (out, left, result) = runtime.block_on(copy(&wire, step, Framing::Chunked, Coding::Identity));
+        prop_assert!(result.is_ok());
+        prop_assert_eq!(out, chunks.concat());
+        // What follows the body belongs to the next message.
+        prop_assert!(wire[end..].starts_with(&left));
+
+        // Written as chunks again, it still decodes to the same bytes.
+        let (rechunked, _, _) = runtime.block_on(copy(&wire, step, Framing::Chunked, TRAILERS));
+        let (out, _, result) = runtime.block_on(copy(&rechunked, step, Framing::Chunked, Coding::Identity));
+        prop_assert!(result.is_ok());
+        prop_assert_eq!(out, chunks.concat());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_a_response_starts_when_the_request_has_gone() {
+    const LIMIT: Duration = Duration::from_millis(100);
+    let (_far, mut near) = duplex(64);
+    let mut buf = BytesMut::new();
+    let patience = Patience::new(Some(LIMIT));
+    let start = Instant::now();
+    let mut source = Source::with_patience(&mut near, &mut buf, &patience);
+    let send = async {
+        sleep(LIMIT * 10).await;
+        patience.request_sent();
+    };
+    let (result, ()) = tokio::join!(source.head(), send);
+    assert!(matches!(result, Err(ReadError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut));
+    let waited = start.elapsed();
+    assert!(waited >= LIMIT * 11 && waited < LIMIT * 12, "{waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_byte_of_a_response_restarts_the_wait() {
+    const LIMIT: Duration = Duration::from_millis(100);
+    let (mut far, mut near) = duplex(64);
+    let mut buf = BytesMut::new();
+    let patience = Patience::new(Some(LIMIT));
+    patience.request_sent();
+    let slow = tokio::spawn(async move {
+        for byte in b"HTTP/1.1 200 OK\r\n\r\n" {
+            sleep(LIMIT * 9 / 10).await;
+            far.write_all(&[*byte]).await.unwrap();
+        }
+    });
+    let head = Source::with_patience(&mut near, &mut buf, &patience)
+        .head()
+        .await;
+    assert_eq!(head.unwrap(), "HTTP/1.1 200 OK\r\n\r\n");
+    slow.await.unwrap();
+}

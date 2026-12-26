@@ -1,0 +1,29 @@
+//! What is relayed of a response must hold no line breaks inside a field.
+#![no_main]
+
+use bytes::Bytes;
+use libfuzzer_sys::fuzz_target;
+use spnego_proxy::http::body::response_body;
+use spnego_proxy::http::head::{find_end, parse_response};
+
+fuzz_target!(|data: &[u8]| {
+    let Ok(Some(end)) = find_end(data, 0) else {
+        return;
+    };
+    let Ok(head) = parse_response(&Bytes::copy_from_slice(&data[..end])) else {
+        return;
+    };
+    let clean = |bytes: &[u8]| !bytes.iter().any(|b| b"\r\n\0".contains(b));
+    assert!(clean(head.reason.as_bytes()));
+    for field in head.fields.iter() {
+        assert!(clean(&field.name) && clean(&field.value));
+        assert!(!field.name.iter().any(u8::is_ascii_whitespace));
+    }
+    let _ = response_body(&head, b"GET");
+
+    let mut written = format!("HTTP/1.1 {} {}\r\n", head.status, head.reason).into_bytes();
+    head.fields.write_to(&mut written);
+    written.extend_from_slice(b"\r\n");
+    let again = parse_response(&written.into()).expect("written fields can be read");
+    assert_eq!(again.fields, head.fields);
+});
