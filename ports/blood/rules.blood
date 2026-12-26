@@ -288,9 +288,7 @@ pub fn write_response(h: Head, how: Homeward, mut out: std.bytes.Bytes) {
     push_status(h, mut out)
     let listed = listed_names(h)
     push_response_fields(h, listed, mut out)
-    if how.received is .Some(at) && (h.count("date") == 0 || listed.contains("date")) {
-        out.push_str("Date: ${http_date(at)}\r\n")
-    }
+    if how.received is .Some(at) { push_date(h, listed, at, mut out) }
     push_via(h, how.pseudonym, listed, mut out)
     if h.count("transfer-encoding") == 0 && how.framing is .Empty && (how.to_head || h.status == 304) {
         if (h.content_length() ?? .None) is .Some(n) { out.push_str("Content-Length: $n\r\n") }
@@ -320,11 +318,17 @@ fn push_trailer_names(h: Head, listed: Vec<str>, mut out: std.bytes.Bytes) {
     }
 }
 
-/// Appends an interim response, which never has a body.
-pub fn write_interim(h: Head, pseudonym: str, mut out: std.bytes.Bytes) {
+/// Appends a Date for a response that goes on without one from the server.
+fn push_date(h: Head, listed: Vec<str>, at: std.time.Timestamp, mut out: std.bytes.Bytes) {
+    if h.count("date") == 0 || listed.contains("date") { out.push_str("Date: ${http_date(at)}\r\n") }
+}
+
+/// Appends an interim response, which never has a body. It arrived at `received`.
+pub fn write_interim(h: Head, pseudonym: str, received: std.time.Timestamp, mut out: std.bytes.Bytes) {
     push_status(h, mut out)
     let listed = listed_names(h)
     push_response_fields(h, listed, mut out)
+    push_date(h, listed, received, mut out)
     push_via(h, pseudonym, listed, mut out)
     out.push_str("\r\n")
 }

@@ -52,7 +52,7 @@ Blood 0.0.23. Newest entries last. The final report compares this log with the o
 | A busy tunnel kept every byte it had sent until its buffer ran empty; an upstream connection taken up again after a direct one was used as a direct one; no response timeout after an early answer, and a wrong one after `100 Continue`; the read timeout cut a response that a slow client was still reading; a request admitted between the signal and the letter to the loop; a debug line with the password of a URL; a trailer passed on although `Connection` named it | the adviser's review, with a failing test for each |
 | Shutdown waited for a blocked name lookup: 19.5 s with `-drain-timeout 2s`, now 2.0 s | the adviser's review, by reading; measured here |
 | TLS reads or writes that wait for the other direction could spin or stall; a zero byte in a password hid which password was refused | the adviser's review, by reading; not reproduced |
-| No `Date` added to a response without one, an unsolicited 101 passed on, a body in the error for a HEAD request | the second review of the contract; the lab cases showed all three |
+| No `Date` added to a final or interim response without one, an unsolicited 101 passed on, a body in the error for a HEAD request | the second and third reviews of the contract; the lab cases showed all of them |
 | A tunnel stayed open while one side took nothing, as long as the other direction moved; both own tests of a stalled reader had a silent reverse direction | a new lab case with a TLS upstream that sends and never reads |
 | Lane tests over loopback TCP failed under load | repeated runs; they now use Unix socket pairs |
 
