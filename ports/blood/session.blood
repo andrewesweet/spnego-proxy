@@ -699,7 +699,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
     }
     if head.status < 200 {
         if head.status == 100 { s.invited = true }
-        if minor == 1 { write_interim(head, cfg.pseudonym, mut s.client.tx) }
+        if minor == 1 { write_interim(head, cfg.pseudonym, std.sys.Clock.wall(), mut s.client.tx) }
         return .Again
     }
     if head.status == 407 && !s.direct { return s.bad_response(.UpstreamRejectedAuth, "upstream answered 407", cfg, now) }
