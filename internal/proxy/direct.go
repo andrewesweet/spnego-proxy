@@ -144,9 +144,12 @@ func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
 func (s *ClientSession) nextDirectRequest(conn net.Conn, upstreamReader *headReader, boundHost, target string, iter int) (req *http.Request, reroute bool) {
 	req, rerr := s.readRequest()
 	if rerr != nil {
-		if errors.Is(rerr, errSessionShutdown) {
+		switch {
+		case errors.Is(rerr, errSessionShutdown):
 			slog.Debug("shutdown, closing idle noproxy connection", "target", target, "client_addr", s.clientAddr)
-		} else {
+		case errors.Is(rerr, errMalformedRequest):
+			s.rejectUnreadable(rerr)
+		default:
 			slog.Debug("noproxy keep-alive loop ended", "error", rerr, "target", target, "iter", iter, "client_addr", s.clientAddr)
 		}
 		return nil, false
