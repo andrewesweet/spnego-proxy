@@ -1,0 +1,58 @@
+{
+  "id": "e10-empty-line-before-request",
+  "catalogue": "STD-E10",
+  "catches": "answers 400 or closes the connection when an empty line comes before a request line",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/one"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/two"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "\r\nGET http://example.com/one HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "one"
+      }
+    },
+    {
+      "op": "send",
+      "text": "\r\nGET http://example.com/two HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "two"
+      }
+    }
+  ]
+}

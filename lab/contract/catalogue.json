@@ -749,6 +749,22 @@
   "go_deviates": null
  },
  {
+  "id": "STD-E10",
+  "gate": "wire",
+  "kind": "standard",
+  "source": "RFC 9112 \u00a72.2",
+  "level": "SHOULD",
+  "statement": "One empty line before a request line is ignored, on a new connection and between two requests.",
+  "stimulus": "Client sends an empty line and a GET, reads the response, and sends an empty line and a second GET on the same connection, as an old client does that ends a POST body with an extra CRLF.",
+  "expect": "The server receives both requests and the client gets both responses. More than one empty line is not judged.",
+  "go_tests": [],
+  "formal": null,
+  "blackbox": true,
+  "needs_kdc": true,
+  "priority": "P1",
+  "go_deviates": "Answers 400."
+ },
+ {
   "id": "STD-F1",
   "gate": "wire",
   "kind": "standard",

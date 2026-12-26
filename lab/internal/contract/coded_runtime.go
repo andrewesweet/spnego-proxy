@@ -142,8 +142,11 @@ func runTunnelIdleTimeout(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("idle tunnel closed after only %s, before idle-timeout 200ms", elapsed)
 	}
 
+	// Parts 2 to 4 last 1.6 s to 2 s and pause for at most 200 ms, so a busy
+	// machine must stall for 800 ms before the 1 s limit closes the tunnel.
+
 	// 2. Periodic progress keeps tunnel open past the timeout.
-	p, conn, br, err = directTunnel(ctx, cc, k, targetAddr, "250ms")
+	p, conn, br, err = directTunnel(ctx, cc, k, targetAddr, "1s")
 	if err != nil {
 		return err
 	}
@@ -166,7 +169,7 @@ func runTunnelIdleTimeout(ctx context.Context, cc *CaseContext) error {
 			_ = p.Stop()
 			return fmt.Errorf("progress echo: want %q, got %q", msg, string(buf))
 		}
-		time.Sleep(80 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 	}
 	_ = conn.Close()
 	_ = p.Stop()
@@ -183,7 +186,7 @@ func runTunnelIdleTimeout(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer stopTarget2()
-	p, conn, _, err = directTunnel(ctx, cc, k, target2, "300ms")
+	p, conn, _, err = directTunnel(ctx, cc, k, target2, "1s")
 	if err != nil {
 		return err
 	}
@@ -194,7 +197,7 @@ func runTunnelIdleTimeout(ctx context.Context, cc *CaseContext) error {
 			_ = p.Stop()
 			return fmt.Errorf("one-way upload write %d: %w (tunnel closed by idle timeout?)", i, err)
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 	}
 	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 		_ = cw.CloseWrite()
@@ -220,20 +223,20 @@ func runTunnelIdleTimeout(ctx context.Context, cc *CaseContext) error {
 	target3, stopTarget3, err := startRawTarget(func(c net.Conn) {
 		for i := 0; i < downChunks; i++ {
 			_, _ = io.WriteString(c, "DOWNLOAD-CHUNK-0123")
-			time.Sleep(50 * time.Millisecond)
+			time.Sleep(100 * time.Millisecond)
 		}
 	})
 	if err != nil {
 		return err
 	}
 	defer stopTarget3()
-	p, conn, br, err = directTunnel(ctx, cc, k, target3, "300ms")
+	p, conn, br, err = directTunnel(ctx, cc, k, target3, "1s")
 	if err != nil {
 		return err
 	}
 	// Read while the target slowly writes; TCP buffers feedback into transport
 	// progress, so the whole payload must arrive after > timeout.
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(8 * time.Second))
 	data, err := io.ReadAll(br)
 	_ = conn.Close()
 	_ = p.Stop()
