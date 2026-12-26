@@ -610,6 +610,7 @@ pub fn Session.server_ready(mut s: Session, cfg: Config, now: u64) needs { Log, 
     }
     write_direct_open(minor, cfg.pseudonym, mut s.client.tx)
     Log.event(.Debug, "noproxy CONNECT tunnel established", [attr("target", s.bound), attr("client_addr", s.peer)])
+    s.request = .None
     s.phase = .Tunnel
     s.mark = now
 }
@@ -707,6 +708,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
         write_tunnel_open(head, cfg.pseudonym, mut s.client.tx)
         if !s.direct { s.bound = cfg.upstream.clone() }
         Log.event(.Debug, "CONNECT tunnel established", [attr("client_addr", s.peer), attr("upstream_addr", cfg.upstream)])
+        s.request = .None
         s.phase = .Tunnel
         s.mark = now
         return .Again

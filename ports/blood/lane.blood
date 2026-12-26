@@ -260,6 +260,26 @@ struct Due {
     slot: u64
 }
 
+/// How many buffers a loop keeps for its next reads and writes.
+const SPARES: u64 = 16
+/// A buffer that grew beyond this goes back to the allocator.
+const LARGEST_SPARE: u64 = 4 * READ_SIZE
+
+/// Empty buffers that the connections of one loop take turns to use, so that a
+/// connection with nothing on its way holds none.
+struct Spares { held: Vec<std.bytes.Bytes> }
+
+fn Spares.lend(mut p: Spares, mut b: std.bytes.Bytes) {
+    if b.cap() != 0 { return }
+    if (try p.held.pop()).ok() is .Some(spare) { b = spare }
+}
+
+fn Spares.take_back(mut p: Spares, mut b: std.bytes.Bytes) {
+    if !b.is_empty() || b.cap() == 0 { return }
+    let old = std.mem.replace(mut b, std.bytes.Bytes.new())
+    if p.held.len() < SPARES && old.cap() <= LARGEST_SPARE { p.held.push(old) }
+}
+
 /// One event loop and the connections it owns. No other thread touches them.
 struct Lane {
     id: u64
@@ -271,6 +291,7 @@ struct Lane {
     closed: Vec<u64>
     live: u64
     timers: std.BinaryHeap<std.Reverse<Due>>
+    spares: Spares
     serial: u64
     stopping: bool
     /// The listener is registered with this poller.
@@ -282,7 +303,7 @@ struct Lane {
 fn Lane.new(id: u64, move poller: std.sys.Poller) -> Lane {
     Lane {
         id, poller, slots: [], free: [], closed: [], live: 0
-        timers: std.BinaryHeap.new(), serial: 1, stopping: false, accepting: false, accept_at: NEVER
+        timers: std.BinaryHeap.new(), spares: Spares { held: [] }, serial: 1, stopping: false, accepting: false, accept_at: NEVER
     }
 }
 
@@ -472,9 +493,11 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     l.slots[i].session.touch(now)
     if serial == l.slots[i].session.client.serial {
         if can_read && l.slots[i].session.reads_client() {
+            l.spares.lend(mut l.slots[i].session.client.rx)
             if read_wire(mut l.slots[i].session.client) && l.slots[i].session.phase is .Tunnel { l.slots[i].session.progress(now) }
         }
     } else if serial == l.slots[i].session.server.serial {
+        l.spares.lend(mut l.slots[i].session.server.rx)
         if l.slots[i].session.phase is .Dial {
             l.connected(hub, i, now)
         } else if (can_read || l.slots[i].session.server.read_waits == WRITE) && l.slots[i].session.reads_server() && read_wire(mut l.slots[i].session.server) {
@@ -492,6 +515,8 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
 /// Lets a session go on until it waits for a socket, another task or the clock.
 fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } {
+    l.spares.lend(mut l.slots[i].session.client.tx)
+    l.spares.lend(mut l.slots[i].session.server.tx)
     loop {
         if l.slots[i].session.client.broken {
             l.close(hub, i, false)
@@ -509,6 +534,10 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         l.slots[i].session.wrote(Taken { server: up, client: down }, now)
         if !asked && !up && !down { break }
     }
+    l.spares.take_back(mut l.slots[i].session.client.rx)
+    l.spares.take_back(mut l.slots[i].session.client.tx)
+    l.spares.take_back(mut l.slots[i].session.server.rx)
+    l.spares.take_back(mut l.slots[i].session.server.tx)
     l.watch(i)
     l.arm(hub, i)
 }
@@ -526,6 +555,7 @@ fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
             l.dial(hub, i, host, now)
         },
         .Probe => {
+            l.spares.lend(mut l.slots[i].session.server.rx)
             let idle = still_idle(mut l.slots[i].session.server)
             let next = l.slots[i].session.reuse(idle, hub.config, now)
             l.meet(hub, i, move next, now)
