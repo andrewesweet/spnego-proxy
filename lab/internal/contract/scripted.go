@@ -494,6 +494,7 @@ func stepBytes(text, b64 string, vars Vars) ([]byte, error) {
 // Finish closes the listener, waits up to grace for every expected script to
 // finish, and returns all script/connection errors.
 func (s *ScriptedServer) Finish(grace time.Duration) []string {
+	s.awaitAccepts(time.Second)
 	s.closeOnce.Do(func() {
 		close(s.closed)
 		_ = s.ln.Close()
@@ -524,6 +525,25 @@ func (s *ScriptedServer) Finish(grace time.Duration) []string {
 		s.errs = append(s.errs, fmt.Sprintf("%s: expected %d connection(s), got %d", s.name, len(s.scripts), s.accepted))
 	}
 	return append([]string(nil), s.errs...)
+}
+
+// awaitAccepts waits for the connections that the scripts expect. The kernel can
+// have completed one that Accept has not returned yet, because the proxy need
+// not wait for its peer; closing the listener now would lose it.
+func (s *ScriptedServer) awaitAccepts(limit time.Duration) {
+	for deadline := time.Now().Add(limit); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		s.mu.Lock()
+		missing := s.accepted < len(s.scripts)
+		s.mu.Unlock()
+		select {
+		case <-s.closed:
+			return
+		default:
+		}
+		if !missing {
+			return
+		}
+	}
 }
 
 // Close is idempotent cleanup for early failures.
