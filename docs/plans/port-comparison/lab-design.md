@@ -129,6 +129,10 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 | B1 | build: clean, no-op, one-line change, dev and release | s, peak MiB, binary bytes |
 
 - S3, S6 and S7 run when named; the rest run by default.
+- On this machine every `bind()` takes about 5 ms (median of 40, TCP, netlink and Unix sockets alike),
+  in the lab's private network too. WSL puts a seccomp filter on process 1, so nothing here escapes it;
+  that the filter is the cause is inferred. S8 therefore holds about 5 ms per bind that ordinary Linux
+  would not charge. The final report gives each proxy's binds per start beside its S8 time.
 - Windows' own load is sampled once a second beside every run and counts towards the discard rule.
   Free Windows memory under 500 MiB is a warning in the report.
 - Capacity: highest offered rate held with p99 < 10 ms, zero errors, no missed arrivals and no
