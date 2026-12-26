@@ -11,7 +11,7 @@ use bytes::BytesMut;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
-use spnego_proxy::tunnel::{Activity, End, Prefixed, Side, Tracked, relay};
+use spnego_proxy::tunnel::{Activity, End, Prefixed, Side, Tracked, Wire, relay};
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,
 };
@@ -219,6 +219,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Probe<S> {
     }
 }
 
+impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Probe<S> {}
+
 /// A tunnel whose server side goes through a [`Probe`].
 fn probed(
     idle: Option<Duration>,
@@ -373,4 +375,112 @@ async fn a_tls_connection_that_breaks_releases_the_client() {
     let _ = client.read_to_end(&mut rest).await;
     assert_eq!(rest, b"");
     assert!(matches!(relay.await.unwrap(), End::Failed(_)));
+}
+
+/// A relay between two real sockets, which uses `splice` when a lot arrives at once.
+async fn socket_tunnel(
+    idle: Option<Duration>,
+) -> (
+    tokio::net::TcpStream,
+    tokio::net::TcpStream,
+    JoinHandle<End>,
+) {
+    async fn pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let far = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (far, near) = tokio::join!(far, listener.accept());
+        (far.unwrap(), near.unwrap().0)
+    }
+    let (client, client_inner) = pair().await;
+    let (server, server_inner) = pair().await;
+    let relay = tokio::spawn(async move {
+        let activity = Arc::new(Activity::new());
+        let client = Tracked::new(client_inner, Side::Client, Arc::clone(&activity));
+        let server = Tracked::new(server_inner, Side::Server, Arc::clone(&activity));
+        relay(client, server, &activity, idle).await
+    });
+    (client, server, relay)
+}
+
+fn pattern(len: usize, seed: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| ((i + seed).wrapping_mul(0x9e37_79b1) >> 11).to_le_bytes()[0])
+        .collect()
+}
+
+/// Bursts of every size, in both directions at once, with a reader that is at times too slow.
+#[tokio::test]
+async fn bulk_through_real_sockets_arrives_whole_and_in_order() {
+    let (client, server, relay) = socket_tunnel(Some(HOUR)).await;
+    let one_way = async |mut from: tokio::net::tcp::OwnedWriteHalf,
+                         mut to: tokio::net::tcp::OwnedReadHalf,
+                         seed: usize| {
+        let sizes = [
+            1,
+            70_000,
+            3,
+            16_384,
+            16_383,
+            5 << 20,
+            100,
+            65_536,
+            65_537,
+            1 << 20,
+            7,
+        ];
+        let data = pattern(sizes.iter().sum(), seed);
+        let sent = async {
+            let mut rest = &data[..];
+            for size in sizes {
+                from.write_all(&rest[..size]).await.unwrap();
+                rest = &rest[size..];
+                sleep(Duration::from_millis(2)).await;
+            }
+            from.shutdown().await.unwrap();
+        };
+        let received = async {
+            let mut got = Vec::new();
+            let mut part = vec![0; 300_000];
+            loop {
+                let read = to.read(&mut part).await.unwrap();
+                if read == 0 {
+                    return got;
+                }
+                got.extend_from_slice(&part[..read]);
+                sleep(Duration::from_micros(500)).await;
+            }
+        };
+        let ((), got) = tokio::join!(sent, received);
+        assert!(got == data, "{} of {} bytes", got.len(), data.len());
+    };
+    let (client_read, client_write) = client.into_split();
+    let (server_read, server_write) = server.into_split();
+    tokio::join!(
+        one_way(client_write, server_read, 1),
+        one_way(server_write, client_read, 2)
+    );
+    assert!(matches!(relay.await.unwrap(), End::Finished));
+}
+
+#[tokio::test]
+async fn a_socket_whose_reader_stopped_counts_as_idle_while_splicing() {
+    let (mut client, _server, relay) = socket_tunnel(Some(IDLE)).await;
+    let start = Instant::now();
+    let failed = client.write_all(&vec![7; 64 << 20]).await;
+    assert!(failed.is_err());
+    assert!(start.elapsed() < HOUR);
+    assert!(matches!(relay.await.unwrap(), End::Idle));
+}
+
+#[tokio::test]
+async fn a_socket_that_breaks_while_splicing_ends_the_tunnel() {
+    let (mut client, server, relay) = socket_tunnel(None).await;
+    let sender = tokio::spawn(async move {
+        let _ = client.write_all(&vec![7; 64 << 20]).await;
+    });
+    sleep(Duration::from_millis(50)).await;
+    server.set_zero_linger().unwrap();
+    drop(server);
+    assert!(matches!(relay.await.unwrap(), End::Failed(_)));
+    sender.await.unwrap();
 }

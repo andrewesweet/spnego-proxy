@@ -20,7 +20,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use crate::net::{Endpoint, host_of};
-use crate::tunnel::{Activity, Side, Tracked};
+use crate::tunnel::{Activity, Side, Tracked, Wire};
 
 type Tcp = Tracked<TcpStream>;
 
@@ -65,6 +65,15 @@ impl AsyncWrite for Stream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         delegate!(self.poll_shutdown(cx))
+    }
+}
+
+impl Wire for Stream {
+    fn socket(&self) -> Option<&TcpStream> {
+        match self {
+            Stream::Plain(stream) => stream.socket(),
+            Stream::Tls(_) => None,
+        }
     }
 }
 

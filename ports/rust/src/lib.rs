@@ -15,5 +15,6 @@ pub mod log;
 pub mod net;
 pub mod server;
 pub mod session;
+pub mod splice;
 pub mod sync;
 pub mod tunnel;
