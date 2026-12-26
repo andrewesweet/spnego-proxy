@@ -225,9 +225,9 @@ pub struct ResponseHead {
 }
 
 impl ResponseHead {
-    /// An interim response is followed by another. 101 is not: it ends the HTTP exchange.
+    /// An interim response is followed by another.
     pub fn is_interim(&self) -> bool {
-        (100..200).contains(&self.status) && self.status != 101
+        (100..200).contains(&self.status)
     }
 
     pub fn closes(&self) -> bool {

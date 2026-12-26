@@ -83,18 +83,21 @@ pub struct ResponseBody {
     /// The declared length, which an answer to HEAD has without a body.
     pub length: Option<u64>,
     pub chunked: bool,
-    /// The sender gave two framings, so nothing after this message can be trusted.
-    pub conflict: bool,
+    /// The sender gave two framings, or one that its version does not have (RFC 9112 §6.1), so
+    /// nothing after this message can be trusted.
+    pub suspect: bool,
 }
 
 pub fn response_body(head: &ResponseHead, method: &[u8]) -> Result<ResponseBody, FramingError> {
+    let suspect = head.fields.contains("Transfer-Encoding")
+        && (head.fields.contains("Content-Length") || head.version == Version::Http10);
     if matches!(head.status, 100..200 | 204) {
         // These have no body, whatever their fields say.
         return Ok(ResponseBody {
             framing: Framing::None,
             length: None,
             chunked: false,
-            conflict: false,
+            suspect,
         });
     }
     let bodiless = method == b"HEAD" || head.status == 304;
@@ -119,8 +122,7 @@ pub fn response_body(head: &ResponseHead, method: &[u8]) -> Result<ResponseBody,
         framing,
         length,
         chunked,
-        conflict: head.fields.contains("Transfer-Encoding")
-            && head.fields.contains("Content-Length"),
+        suspect,
     })
 }
 

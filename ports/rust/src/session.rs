@@ -195,9 +195,11 @@ impl Session<'_> {
                         "error" => error.to_string(), "client_addr" => self.client_addr);
                     return Err(Next::Close);
                 }
-                return Err(self.refuse(&error.to_string()).await);
+                let with_body = !asks_for_head(&self.buf);
+                return Err(self.refuse(&error.to_string(), with_body).await);
             }
         };
+        let with_body = !asks_for_head(&raw);
         let head = match parse_request(&raw) {
             Ok(head) => head,
             Err(error @ RequestError::PortlessConnect) => {
@@ -205,7 +207,7 @@ impl Session<'_> {
                     "error" => error.to_string(), "client_addr" => self.client_addr);
                 return Err(self.answer(ProxyError::BadRequest, true).await);
             }
-            Err(error) => return Err(self.refuse(&error.to_string()).await),
+            Err(error) => return Err(self.refuse(&error.to_string(), with_body).await),
         };
         match request_framing(&head) {
             Ok(framing) => Ok((head, framing)),
@@ -225,18 +227,18 @@ impl Session<'_> {
                         "transfer_encoding" => list("Transfer-Encoding"),
                         "content_length" => list("Content-Length"));
                 }
-                Err(self.refuse(&error.to_string()).await)
+                Err(self.refuse(&error.to_string(), with_body).await)
             }
         }
     }
 
     /// Answers a request that makes no sense, or a first one that did not arrive.
-    async fn refuse(&mut self, error: &str) -> Next {
+    async fn refuse(&mut self, error: &str, with_body: bool) -> Next {
         log!(Error, "failed to read request",
             "error" => error,
             "error_type" => ProxyError::BadRequest.token(),
             "client_addr" => self.client_addr);
-        self.answer(ProxyError::BadRequest, true).await
+        self.answer(ProxyError::BadRequest, with_body).await
     }
 
     /// Sends one of the proxy's own errors, after which the connection closes.
@@ -621,7 +623,7 @@ impl Session<'_> {
         head: &RequestHead,
     ) -> Next {
         // Only Via: a length would make some clients think that the tunnel is over already.
-        let mut answer = format!("{} {} OK\r\n", response.version.as_str(), response.status);
+        let mut answer = format!("HTTP/1.1 {} OK\r\n", response.status);
         for via in response.fields.get_all("Via") {
             answer.push_str("Via: ");
             answer.push_str(&String::from_utf8_lossy(via));
@@ -656,6 +658,11 @@ impl Session<'_> {
         }
         Next::Drop
     }
+}
+
+/// Whether the answer must have no body (RFC 9110 §9.3.2). Also right for a head that is refused.
+fn asks_for_head(request: &[u8]) -> bool {
+    request.starts_with(b"HEAD ")
 }
 
 fn dial_error(error: &io::Error) -> ProxyError {

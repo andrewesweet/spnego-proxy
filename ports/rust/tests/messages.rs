@@ -364,3 +364,190 @@ async fn each_request_has_a_read_timeout_of_its_own() {
     };
     tokio::join!(silent, later, stalled);
 }
+
+/// STD-C10.
+#[tokio::test]
+async fn a_final_response_without_a_date_gets_one() {
+    const GIVEN: &str = "Tue, 15 Nov 1994 08:12:31 GMT";
+    for direct in [false, true] {
+        let route = route(direct, |head| {
+            let date = if head.target().ends_with("/dated") {
+                format!("date: {GIVEN}\r\n")
+            } else {
+                String::new()
+            };
+            format!(
+                "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n{date}Content-Length: 0\r\n\r\n"
+            )
+            .into_bytes()
+        })
+        .await;
+        let host = &route.host;
+        let mut client = Wire::connect(route.proxy.addr).await;
+        let mut dates = Vec::new();
+        for path in ["dated", "bare"] {
+            let request = format!("GET http://{host}/{path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            client.write_all(request.as_bytes()).await.expect("send");
+            assert_eq!(read_response(&mut client).await.header("Date"), None);
+            let answer = read_response(&mut client).await;
+            assert_eq!(answer.status(), 200);
+            let fields = answer.head.headers.into_iter();
+            dates.push(
+                fields
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("Date"))
+                    .map(|(_, value)| value)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(dates[0], [GIVEN]);
+        assert_eq!(dates[1].len(), 1);
+        let added = jiff::fmt::strtime::parse("%a, %d %b %Y %H:%M:%S GMT", &dates[1][0])
+            .and_then(|time| time.to_datetime())
+            .and_then(|time| time.to_zoned(jiff::tz::TimeZone::UTC))
+            .expect("an IMF-fixdate");
+        let age = jiff::Timestamp::now().as_second() - added.timestamp().as_second();
+        assert!((0..5).contains(&age), "{age}");
+        assert_eq!(dates[1][0].len(), GIVEN.len());
+    }
+}
+
+/// STD-F2 and STD-I5: what a server may not do ends its connection, and the client's with it.
+#[tokio::test]
+async fn a_server_that_breaks_the_rules_loses_its_connection() {
+    for direct in [false, true] {
+        for (method, answer) in [
+            (
+                "GET",
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\nmore",
+            ),
+            ("HEAD", "HTTP/1.1 101 Switching Protocols\r\n\r\n"),
+            ("CONNECT", "HTTP/1.1 101 Switching Protocols\r\n\r\n"),
+            (
+                "GET",
+                "HTTP/1.0 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "GET",
+                "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            ),
+        ] {
+            if direct && method == "CONNECT" {
+                continue; // The proxy answers this itself.
+            }
+            let route = route(direct, move |_| answer.into()).await;
+            let host = &route.host;
+            let target = if method == "CONNECT" {
+                "a.test:443".to_owned()
+            } else {
+                format!("http://{host}/")
+            };
+            let mut client = Wire::connect(route.proxy.addr).await;
+            let request = format!(
+                "{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n"
+            );
+            client.write_all(request.as_bytes()).await.expect("send");
+            let head = client.read_head_bytes().await.expect("a response head");
+            let head = common::parse_head(&head);
+            assert_eq!(head.status(), 502, "{method} {answer}");
+            assert_eq!(
+                head.header("Proxy-Status"),
+                Some("spnego-proxy; error=http_protocol_error")
+            );
+            // FEAT-ERRORS-1: HEAD learns the length of the body and does not get it.
+            let length: usize = head.header("Content-Length").unwrap().parse().unwrap();
+            let (rest, error) = client.read_to_eof().await;
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(rest.len(), if method == "HEAD" { 0 } else { length });
+        }
+    }
+}
+
+/// STD-I5 where no body follows, so that the response itself can be passed on.
+#[tokio::test]
+async fn a_transfer_encoding_in_http_10_ends_the_server_connection_even_without_a_body() {
+    for (method, status) in [("HEAD", "200 OK"), ("GET", "204 No"), ("GET", "304 No")] {
+        let route = route(false, move |_| {
+            format!(
+                "HTTP/1.0 {status}\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+            )
+            .into_bytes()
+        })
+        .await;
+        let mut client = Wire::connect(route.proxy.addr).await;
+        let request = format!("{method} http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n");
+        client
+            .write_all(request.repeat(2).as_bytes())
+            .await
+            .expect("send");
+        let (all, error) = client.read_to_eof().await;
+        assert!(error.is_none(), "{error:?}");
+        let all = String::from_utf8_lossy(&all);
+        assert!(all.starts_with(&format!("HTTP/1.1 {status}\r\n")), "{all}");
+        assert!(all.contains("Connection: close\r\n"), "{all}");
+        assert_eq!(route.server.request_count(), 1, "{method} {status}");
+    }
+}
+
+/// STD-E10.
+#[tokio::test]
+async fn an_empty_line_before_a_request_is_ignored() {
+    let route = route(false, ok).await;
+    let mut client = Wire::connect(route.proxy.addr).await;
+    for _ in 0..2 {
+        client
+            .write_all(b"\r\nGET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .await
+            .expect("send");
+        assert_eq!(read_response(&mut client).await.status(), 200);
+    }
+}
+
+/// FEAT-ERRORS-1: no body for HEAD, also when the request is refused.
+#[tokio::test]
+async fn a_refused_head_request_gets_no_body() {
+    let route = route(false, ok).await;
+    for fields in [
+        "",
+        "Host: a.test\r\nContent-Length: 1\r\nContent-Length: 2\r\n",
+        "Host: a.test\r\nBad Name: x\r\n",
+    ] {
+        for (method, has_body) in [("HEAD", false), ("GET", true)] {
+            let mut client = Wire::connect(route.proxy.addr).await;
+            let request = format!("{method} http://a.test/ HTTP/1.1\r\n{fields}\r\n");
+            client.write_all(request.as_bytes()).await.expect("send");
+            let head = client.read_head_bytes().await.expect("a response head");
+            let head = common::parse_head(&head);
+            assert_eq!(head.status(), 400, "{request}");
+            let length: usize = head.header("Content-Length").unwrap().parse().unwrap();
+            let (rest, error) = client.read_to_eof().await;
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(rest.len(), if has_body { length } else { 0 }, "{request}");
+        }
+    }
+}
+
+/// STD-J1.
+#[tokio::test]
+async fn every_start_line_sent_on_has_the_version_of_this_proxy() {
+    for (direct, connect) in [(false, false), (true, false), (false, true)] {
+        let route = route(direct, |_| {
+            b"HTTP/1.0 200 Fine\r\nContent-Length: 0\r\n\r\n".to_vec()
+        })
+        .await;
+        let line = if connect {
+            "CONNECT a.test:443".to_owned()
+        } else {
+            format!("GET http://{}/", route.host)
+        };
+        let mut client = Wire::connect(route.proxy.addr).await;
+        let request = format!("{line} HTTP/1.0\r\n\r\n");
+        client.write_all(request.as_bytes()).await.expect("send");
+        let head = client.read_head_bytes().await.expect("a response head");
+        let head = common::parse_head(&head);
+        assert!(head.line.starts_with("HTTP/1.1 200 "), "{}", head.line);
+        assert!(head.header("Via").unwrap().starts_with("HTTP/1.0 "));
+        let received = &route.server.requests()[0];
+        assert!(received.line.ends_with(" HTTP/1.1"), "{}", received.line);
+        assert!(received.header("Via").unwrap().starts_with("HTTP/1.0 "));
+    }
+}
