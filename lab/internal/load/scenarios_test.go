@@ -457,3 +457,20 @@ func TestRecoveryStartWindows(t *testing.T) {
 		}
 	}
 }
+
+func TestS5burstOpensAllTunnelsAtOnce(t *testing.T) {
+	srv := startEchoServer(t, echoOpts{})
+	cfg := baseConfig(ModeS5burst, srv.addr())
+	cfg.IdleTunnels = 24
+	cfg.Timeout = 2 * time.Second
+	res, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.TunnelsOpened != 24 || res.Success != 24 || res.Errors.Total() != 0 {
+		t.Fatalf("S5burst opened=%d success=%d errors=%+v", res.TunnelsOpened, res.Success, res.Errors)
+	}
+	if res.OpenLatency.Count != 24 || res.LastOpenMs <= 0 || res.OpenLatency.P99Ms <= 0 {
+		t.Fatalf("S5burst open latency = %+v last=%g", res.OpenLatency, res.LastOpenMs)
+	}
+}

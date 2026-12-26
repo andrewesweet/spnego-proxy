@@ -498,7 +498,7 @@ func TestS5IdleTunnelsProbed(t *testing.T) {
 	if res.TunnelsOpened != 8 || res.TunnelsProbed != 8 || res.TunnelsProbeFailed != 0 || res.Errors.Total() != 0 || res.Unfinished != 0 {
 		t.Fatalf("S5: opened=%d probed=%d failed=%d unfinished=%d errors=%+v", res.TunnelsOpened, res.TunnelsProbed, res.TunnelsProbeFailed, res.Unfinished, res.Errors)
 	}
-	if len(phases) < 4 || phases[0] != "opened" || phases[1] != "holding" || phases[len(phases)-1] != "probed" {
+	if len(phases) != 4 || phases[0] != "opened" || phases[1] != "idle" || phases[2] != "active" || phases[3] != "probed" {
 		t.Errorf("phases = %v", phases)
 	}
 	if res.Latency.Count != 8 {
@@ -570,5 +570,76 @@ func TestConstantDelayP99(t *testing.T) {
 	}
 	if medP99 > 10.0 {
 		t.Errorf("median p99 %.3f ms > 10 ms (5 ms delay + 5 ms): generator scheduling or GC pauses leaked into the tail", medP99)
+	}
+}
+
+func TestS5PacesUnansweredDials(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var inFlight, maxFlight atomic.Int64
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				line, err := br.ReadString('\n')
+				if err != nil || !strings.HasPrefix(line, "CONNECT ") {
+					return
+				}
+				for {
+					h, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if h == "\r\n" || h == "\n" {
+						break
+					}
+				}
+				n := inFlight.Add(1)
+				for {
+					m := maxFlight.Load()
+					if n <= m || maxFlight.CompareAndSwap(m, n) {
+						break
+					}
+				}
+				time.Sleep(15 * time.Millisecond)
+				inFlight.Add(-1)
+				_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				buf := make([]byte, 4096)
+				for {
+					n, err := br.Read(buf)
+					if n > 0 {
+						if _, werr := c.Write(buf[:n]); werr != nil {
+							return
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	cfg := baseConfig(ModeS5, ln.Addr().String())
+	cfg.IdleTunnels = 80
+	cfg.Hold = 10 * time.Millisecond
+	cfg.ProbeSize = 64
+	cfg.Timeout = 2 * time.Second
+	res, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.TunnelsOpened != 80 || res.TunnelsProbed != 80 {
+		t.Fatalf("opened=%d probed=%d, want 80 each", res.TunnelsOpened, res.TunnelsProbed)
+	}
+	if got := maxFlight.Load(); got > 32 || got < 2 {
+		t.Fatalf("max unanswered dials = %d, want at most 32 and more than 1", got)
 	}
 }

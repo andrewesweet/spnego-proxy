@@ -97,11 +97,7 @@ func (o *Options) defaults() {
 		}
 	}
 	if o.S5Hold <= 0 {
-		if o.Quick {
-			o.S5Hold = 200 * time.Millisecond
-		} else {
-			o.S5Hold = 600 * time.Millisecond
-		}
+		o.S5Hold = time.Second
 	}
 	if o.Progress == nil {
 		o.Progress = func(string) {}

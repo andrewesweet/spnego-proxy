@@ -79,7 +79,7 @@ func runBench(args []string) int {
 	}
 	scens := splitList(*scenarios)
 	for _, sc := range scens {
-		if _, ok := map[string]bool{"S1": true, "S1max": true, "S1wrk": true, "S2": true, "S3": true, "S4": true, "S5": true, "S6": true, "S7": true, "S8": true}[sc]; !ok {
+		if _, ok := map[string]bool{"S1": true, "S1max": true, "S1wrk": true, "S2": true, "S3": true, "S4": true, "S5": true, "S5burst": true, "S6": true, "S7": true, "S8": true}[sc]; !ok {
 			fmt.Fprintf(os.Stderr, "bench: unknown scenario %q\n", sc)
 			return 2
 		}

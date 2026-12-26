@@ -36,6 +36,7 @@ Go binary. Contestants never import lab code, and the lab never imports theirs.
 The first set is chosen by default. S3, S6 and S7 are off by default and selected with
 `-scenarios S3,S6,S7`.
 
+- S5 opens idle tunnels at 32 unanswered dials at a time, reads proxy memory while every tunnel is open and idle for 1 s, then after every tunnel echoes 16 KiB and all echoes are checked and the tunnels stay open for 1 s; any listen overflow or TCP timeout invalidates the row. S5burst dials 500 tunnels at once on a fresh proxy and reports last open, p99 open and listen overflows as data.
 - S3 runs closed-loop 1 MiB bodies over 16 keep-alive connections. Download and upload are
   separate fresh-proxy runs. Every body byte is verified by SHA-256. The headline metrics are
   proxy CPU seconds per GiB for download and upload; GiB/s is reported beside them. A direction

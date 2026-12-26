@@ -22,28 +22,30 @@ import (
 // as memory per tunnel (preallocation hides it), CPU for the whole guest, and
 // probe latency and shutdown time, which have too few samples for a claim; throughput at a fixed rate is a tie by construction.
 var scenarioMetrics = map[string][]string{
-	"S1":    {"cpu_per_1k", "p50_ms", "p99_ms"},
-	"S1max": {"throughput_rps"},
-	"S1wrk": {"throughput_rps"},
-	"S2":    {"cpu_ms_per_tunnel", "p50_ms", "p99_ms"},
-	"S3":    {"download_cpu_sec_per_gib", "upload_cpu_sec_per_gib"},
-	"S4":    {"cpu_sec_per_gib", "gib_per_s"},
-	"S5":    {"idle_pss_mib", "loaded_pss_mib", "loaded_cgroup_mib"},
-	"S6":    {"p99_ms"},
-	"S7":    {"goodput_2x_share", "recovery_ms"},
-	"S8":    {"startup_ms"},
+	"S1":      {"cpu_per_1k", "p50_ms", "p99_ms"},
+	"S1max":   {"throughput_rps"},
+	"S1wrk":   {"throughput_rps"},
+	"S2":      {"cpu_ms_per_tunnel", "p50_ms", "p99_ms"},
+	"S3":      {"download_cpu_sec_per_gib", "upload_cpu_sec_per_gib"},
+	"S4":      {"cpu_sec_per_gib", "gib_per_s"},
+	"S5":      {"idle_pss_mib", "active_pss_mib", "idle_cgroup_mib", "active_cgroup_mib"},
+	"S5burst": {"last_open_ms", "open_p99_ms", "listen_overflows"},
+	"S6":      {"p99_ms"},
+	"S7":      {"goodput_2x_share", "recovery_ms"},
+	"S8":      {"startup_ms"},
 }
 
 // diagnosticMetrics are shown beside scenarioMetrics and never win.
 var diagnosticMetrics = map[string][]string{
-	"S1": {"lab_cpu_per_1k"},
-	"S2": {"lab_cpu_ms_per_tunnel"},
-	"S3": {"download_gib_per_s", "upload_gib_per_s", "download_lab_cpu_sec_per_gib", "upload_lab_cpu_sec_per_gib"},
-	"S4": {"lab_cpu_sec_per_gib"},
-	"S5": {"after_pss_mib", "pss_bytes_per_tunnel", "cgroup_bytes_per_tunnel", "threads", "probe_p50_ms", "probe_p99_ms"},
-	"S6": {"proxy_peak_mib"},
-	"S7": {"goodput_2x", "p99_2x_ms", "goodput_0.5x_rps", "never_recovered"},
-	"S8": {"shutdown_idle_ms", "shutdown_loaded_ms"},
+	"S1":      {"lab_cpu_per_1k"},
+	"S2":      {"lab_cpu_ms_per_tunnel"},
+	"S3":      {"download_gib_per_s", "upload_gib_per_s", "download_lab_cpu_sec_per_gib", "upload_lab_cpu_sec_per_gib"},
+	"S4":      {"lab_cpu_sec_per_gib"},
+	"S5":      {"baseline_pss_mib", "idle_rss_mib", "active_rss_mib", "after_pss_mib", "pss_bytes_per_tunnel", "cgroup_bytes_per_tunnel", "threads", "echo_p50_ms", "echo_p99_ms"},
+	"S5burst": {"open_p50_ms"},
+	"S6":      {"proxy_peak_mib"},
+	"S7":      {"goodput_2x", "p99_2x_ms", "goodput_0.5x_rps", "never_recovered"},
+	"S8":      {"shutdown_idle_ms", "shutdown_loaded_ms"},
 }
 
 // ClaimCount is how many metrics the scenarios can win between them.
@@ -450,6 +452,8 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 		row = r.runS3(ctx, c, opts, mask, block, pos)
 	case "S5":
 		row = r.runS5(ctx, c, opts.Budget, mask, block, pos)
+	case "S5burst":
+		row = r.runS5burst(ctx, c, opts.Budget, mask, block, pos)
 	case "S6":
 		row = r.runS6(ctx, c, opts, mask, rate, block, pos)
 		row.Rate = rate

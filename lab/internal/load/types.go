@@ -24,13 +24,14 @@ import (
 type Mode string
 
 const (
-	ModeS1 Mode = "S1" // keep-alive GET through a proxy
-	ModeS2 Mode = "S2" // fresh CONNECT + 64-byte echo
-	ModeS3 Mode = "S3" // closed-loop 1 MiB body download or upload
-	ModeS4 Mode = "S4" // bulk bidirectional tunnels to a byte target
-	ModeS5 Mode = "S5" // idle tunnels opened, held, then probed
-	ModeS6 Mode = "S6" // S1 load beside slow readers of large streaming bodies
-	ModeS7 Mode = "S7" // S1 load stepped through overload and back to 0.5x
+	ModeS1      Mode = "S1"      // keep-alive GET through a proxy
+	ModeS2      Mode = "S2"      // fresh CONNECT + 64-byte echo
+	ModeS3      Mode = "S3"      // closed-loop 1 MiB body download or upload
+	ModeS4      Mode = "S4"      // bulk bidirectional tunnels to a byte target
+	ModeS5      Mode = "S5"      // idle tunnels opened, held, echoed, then closed
+	ModeS5burst Mode = "S5burst" // many tunnels opened at once
+	ModeS6      Mode = "S6"      // S1 load beside slow readers of large streaming bodies
+	ModeS7      Mode = "S7"      // S1 load stepped through overload and back to 0.5x
 )
 
 // Config describes one generator run. Zero fields take the defaults in
@@ -188,6 +189,8 @@ type Result struct {
 	TunnelsOpened       int64          `json:"tunnels_opened"`
 	TunnelsProbed       int64          `json:"tunnels_probed"`
 	TunnelsProbeFailed  int64          `json:"tunnels_probe_failed"`
+	LastOpenMs          float64        `json:"last_open_ms,omitempty"`
+	OpenLatency         LatencySummary `json:"open_latency,omitempty"`
 	ProcessCPUSeconds   float64        `json:"process_cpu_seconds"`
 	SchedulerCPUSeconds float64        `json:"scheduler_cpu_seconds"`
 	Workers             []WorkerCPU    `json:"workers"`
@@ -276,7 +279,11 @@ func (c *Config) normalize() error {
 			c.Hold = time.Second
 		}
 		if c.ProbeSize <= 0 {
-			c.ProbeSize = 64
+			c.ProbeSize = 16 << 10
+		}
+	case ModeS5burst:
+		if c.IdleTunnels <= 0 {
+			c.IdleTunnels = 500
 		}
 	case ModeS3:
 		if c.Conns <= 0 {
@@ -376,6 +383,8 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 		err = runS4(ctx, &cfg, res)
 	case ModeS5:
 		err = runS5(ctx, &cfg, res)
+	case ModeS5burst:
+		err = runS5burst(ctx, &cfg, res)
 	case ModeS3:
 		err = runS3(ctx, &cfg, res)
 	case ModeS6:

@@ -31,7 +31,7 @@ func main() {
 	var lead time.Duration
 	var maxLateness time.Duration
 
-	flag.StringVar(&mode, "mode", "S1", "S1|S2|S3|S4|S5|S6|S7")
+	flag.StringVar(&mode, "mode", "S1", "S1|S2|S3|S4|S5|S5burst|S6|S7")
 	flag.StringVar(&cfg.Target, "target", "", "proxy or upstream host:port")
 	flag.StringVar(&cfg.Host, "host", "any", "absolute-form Host authority for S1")
 	flag.StringVar(&cfg.ConnectHost, "connect-host", "echo:443", "CONNECT authority")
