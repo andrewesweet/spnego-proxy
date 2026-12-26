@@ -70,9 +70,6 @@ func runConform(args []string) int {
 		}
 		ids = append(ids, due...)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-
 	unlock := func() {}
 	var err error
 	if os.Getenv("LAB_NO_LOCK") == "" {
@@ -83,6 +80,10 @@ func runConform(args []string) int {
 		}
 		defer unlock()
 	}
+
+	// The limit covers the run, not the wait for the lock.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
 
 	bin := *binPath
 	var baseEnv map[string]string
