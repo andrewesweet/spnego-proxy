@@ -1,0 +1,38 @@
+    Blocking waiting for file lock on package cache
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.23s
+     Running tests/p2_shuttle.rs (target/debug/build/verify_spike/cec381cc33e92277/out/p2_shuttle-cec381cc33e92277)
+
+running 1 test
+test p2_shuttle_breaker ... FAILED
+
+failures:
+
+---- p2_shuttle_breaker stdout ----
+Task failed, serializing schedule
+test panicked in task 'main-thread'
+failing schedule:
+"
+91045ac390dceab7eb8799260008000021c2204288314410819041c210430c31c82042082282
+08218411460840084008210000008e01e520734a31c78073c0390720040000
+"
+pass that string to `shuttle::replay` to replay the failure
+
+thread 'p2_shuttle_breaker' (2313335) panicked at tests/p2_shuttle.rs:39:9:
+shuttle found broken invariants ["KDCFailuresBounded"] stats=BreakerStats { bad_logins: 6, probes: 1, peak_half: 1, started_open: false, state: Open }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test panicked in task 'main-thread'
+failing seed:
+"
+2752296800082135107
+"
+To replay the failure, either:
+    1) pass the seed to `shuttle::check_random_with_seed, or
+    2) set the environment variable SHUTTLE_RANDOM_SEED to the seed and run `shuttle::check_random`.
+
+
+failures:
+    p2_shuttle_breaker
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test p2_shuttle`

@@ -1,0 +1,15 @@
+query-v2 test scope=workspace
+verify_spike.contract ensures runtime trap (depth 0, Direct) native
+  fail cases=1: blood blame: callee verify_spike:verify_spike.broken_ensures#e47feb637b64 (expr 0)
+blood trap: ensures_violation in verify_spike:verify_spike.broken_ensures at contracts_tests.blood:8
+backtrace:
+  #0 verify_spike_verify_spike.broken_ensures (0x6013bca68af0)
+  #1 verify_spike_verify_spike.contract_ensures_runtime_trap (0x6013bca68b11)
+  #2 entry.report (0x6013bca68b8b)
+  #3 main (0x6013bca68f18)
+  #4 0x78ed6342a1c9
+  #5 0x78ed6342a28a
+  #6 _start (0x6013bca65324)
+
+  rerun: blood test 'verify_spike.contract ensures runtime trap' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

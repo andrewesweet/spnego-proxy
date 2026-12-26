@@ -1,0 +1,478 @@
+cache-tests 475 tests shipped through spnego-proxy (NO_PROXY localhost -> direct) against node test server
+result counts: {'Setup': 78, 'pass': 152, 'Assertion': 236, 'TypeError': 9, '_traces': 1}
+
+FAIL 304-etag-update-response-Cache-Control: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-Clear-Site-Data: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-Content-Encoding: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-Content-Foo: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-Content-Length: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-Content-Location: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-Content-MD5: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-Content-Range: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-Content-Security-Policy: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-Content-Type: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-ETag: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-Expires: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-Public-Key-Pins: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-Set-Cookie: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-Set-Cookie2: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-Test-Header: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-X-Content-Foo: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-X-Frame-Options: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-X-Test-Header: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-etag-update-response-X-XSS-Protection: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL 304-lm-use-stored-Test-Header: ['Setup', 'Request 2 should have been conditional, but it was not.']
+PASS age-parse-100-digits
+PASS age-parse-18446744073709551616
+PASS age-parse-9223372036854775807
+PASS age-parse-99999999999
+FAIL age-parse-dup-0: ['Assertion', 'Response 2 does not come from cache']
+FAIL age-parse-dup-0-twoline: ['Assertion', 'Response 2 does not come from cache']
+FAIL age-parse-dup-old: ['Assertion', 'Response 2 does not come from cache']
+FAIL age-parse-float: ['Assertion', 'Response 2 does not come from cache']
+PASS age-parse-large
+PASS age-parse-large-minus-one
+PASS age-parse-larger
+FAIL age-parse-negative: ['Assertion', 'Response 2 does not come from cache']
+FAIL age-parse-nonnumeric: ['Assertion', 'Response 2 does not come from cache']
+PASS age-parse-numeric-parameter
+PASS age-parse-parameter
+FAIL age-parse-prefix: ['Assertion', 'Response 2 does not come from cache']
+FAIL age-parse-prefix-twoline: ['Assertion', 'Response 2 does not come from cache']
+PASS age-parse-suffix
+PASS age-parse-suffix-twoline
+FAIL cc-resp-must-revalidate-fresh: ['Assertion', 'Response 2 does not come from cache']
+FAIL cc-resp-must-revalidate-stale: ['Setup', 'Response 2 does not come from cache']
+PASS cc-resp-no-cache
+PASS cc-resp-no-cache-case-insensitive
+FAIL cc-resp-no-cache-revalidate: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+FAIL cc-resp-no-cache-revalidate-fresh: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+PASS cc-resp-no-store
+PASS cc-resp-no-store-case-insensitive
+PASS cc-resp-no-store-fresh
+FAIL cc-resp-no-store-old-max-age: ['Assertion', 'Response 3 does not come from cache']
+FAIL cc-resp-no-store-old-new: ['Assertion', 'Response 3 does not come from cache']
+PASS cc-resp-private-shared
+PASS ccreq-ma0
+PASS ccreq-ma1
+PASS ccreq-magreaterage
+FAIL ccreq-max-stale: ['Assertion', 'Response 2 does not come from cache']
+FAIL ccreq-max-stale-age: ['Assertion', 'Response 2 does not come from cache']
+PASS ccreq-min-fresh
+PASS ccreq-min-fresh-age
+PASS ccreq-no-cache
+FAIL ccreq-no-cache-etag: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+FAIL ccreq-no-cache-lm: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+PASS ccreq-no-store
+FAIL ccreq-oic: ['Assertion', 'Response 1 status is 200, not 504']
+PASS cdn-cc-invalid-sh-type-unknown
+PASS cdn-cc-invalid-sh-type-wrong
+PASS cdn-date-update-exceed
+FAIL cdn-expires-update-exceed: ['Assertion', 'Response 2 header Expires is "null", not "Sat, 26 Dec 2026 00:20:59 GMT"']
+FAIL cdn-fresh-cc-nostore: ['Assertion', 'Response 2 does not come from cache']
+FAIL cdn-max-age: ['Assertion', 'Response 2 does not come from cache']
+PASS cdn-max-age-0
+PASS cdn-max-age-0-expires
+PASS cdn-max-age-age
+FAIL cdn-max-age-case-insensitive: ['Assertion', 'Response 2 does not come from cache']
+FAIL cdn-max-age-cc-max-age-invalid-expires: ['Assertion', 'Response 2 does not come from cache']
+FAIL cdn-max-age-expires: ['Assertion', 'Response 2 does not come from cache']
+FAIL cdn-max-age-extension: ['Assertion', 'Response 2 does not come from cache']
+PASS cdn-max-age-long-cc-max-age
+FAIL cdn-max-age-max: ['Assertion', 'Response 2 does not come from cache']
+FAIL cdn-max-age-max-plus: ['Assertion', 'Response 2 does not come from cache']
+FAIL cdn-max-age-short-cc-max-age: ['Assertion', 'Response 2 does not come from cache']
+PASS cdn-max-age-space-after-equals
+PASS cdn-max-age-space-before-equals
+PASS cdn-no-cache
+PASS cdn-no-store-cc-fresh
+PASS cdn-private
+FAIL cdn-remove-age-exceed: ['Assertion', 'Response 2 Age header not present.']
+PASS cdn-remove-header
+FAIL conditional-304-etag: ['Assertion', 'Response 2 does not come from cache']
+PASS conditional-etag-forward
+FAIL conditional-etag-forward-unquoted: ['Assertion', 'Request 1 header If-None-Match is "abcdef", not ""abcdef""']
+FAIL conditional-etag-precedence: ['Assertion', 'Response 2 does not come from cache']
+FAIL conditional-etag-quoted-respond-unquoted: ['Assertion', 'Response 2 does not come from cache']
+FAIL conditional-etag-strong-generate: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+FAIL conditional-etag-strong-generate-unquoted: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+FAIL conditional-etag-strong-respond: ['Assertion', 'Response 2 does not come from cache']
+FAIL conditional-etag-strong-respond-multiple-first: ['Assertion', 'Response 2 does not come from cache']
+FAIL conditional-etag-strong-respond-multiple-last: ['Assertion', 'Response 2 does not come from cache']
+FAIL conditional-etag-strong-respond-multiple-second: ['Assertion', 'Response 2 does not come from cache']
+FAIL conditional-etag-strong-respond-obs-text: ['Assertion', 'Response 2 does not come from cache']
+FAIL conditional-etag-unquoted-respond-quoted: ['Assertion', 'Response 2 does not come from cache']
+FAIL conditional-etag-unquoted-respond-unquoted: ['Assertion', 'Response 2 does not come from cache']
+FAIL conditional-etag-vary-headers: ['Setup', 'Request 2 should have been conditional, but it was not.']
+FAIL conditional-etag-vary-headers-mismatch: ['Assertion', 'Request 2 header If-None-Match is "undefined", not ""abcdef""']
+FAIL conditional-etag-weak-generate-weak: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+FAIL conditional-etag-weak-respond: ['Assertion', 'Response 2 does not come from cache']
+FAIL conditional-etag-weak-respond-backslash: ['Assertion', 'Response 2 does not come from cache']
+FAIL conditional-etag-weak-respond-lowercase: ['Assertion', 'Response 2 does not come from cache']
+FAIL conditional-etag-weak-respond-omit-slash: ['Assertion', 'Response 2 does not come from cache']
+FAIL conditional-lm-fresh: ['Assertion', 'Response 2 does not come from cache']
+FAIL conditional-lm-fresh-earlier: ['Assertion', 'Response 2 does not come from cache']
+FAIL conditional-lm-fresh-no-lm: ['Setup', 'Response 2 does not come from cache']
+FAIL conditional-lm-fresh-rfc850: ['Setup', 'Response 2 does not come from cache']
+PASS conditional-lm-stale
+FAIL conditional-lm-validate-exact-2262: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+FAIL conditional-lm-validate-exact-9999: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+FAIL freshness-expires-32bit: ['Assertion', 'Response 2 does not come from cache']
+PASS freshness-expires-age-fast-date
+PASS freshness-expires-age-slow-date
+FAIL freshness-expires-ansi-c: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-expires-ansi-c-http-date-max: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-expires-ansi-c-int64-ns-max: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-expires-far-future: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-expires-future: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-expires-http-date-max: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-expires-int64-ns-max: ['Assertion', 'Response 2 does not come from cache']
+PASS freshness-expires-invalid
+PASS freshness-expires-invalid-1-digit-hour
+PASS freshness-expires-invalid-2-digit-year
+PASS freshness-expires-invalid-aest
+FAIL freshness-expires-invalid-date: ['Assertion', 'Response 2 does not come from cache']
+PASS freshness-expires-invalid-date-dashes
+PASS freshness-expires-invalid-multiple-lines
+PASS freshness-expires-invalid-multiple-spaces
+PASS freshness-expires-invalid-no-comma
+PASS freshness-expires-invalid-time-periods
+PASS freshness-expires-invalid-utc
+PASS freshness-expires-old-date
+PASS freshness-expires-past
+PASS freshness-expires-present
+FAIL freshness-expires-rfc850: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-expires-wrong-case-month: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-expires-wrong-case-tz: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-expires-wrong-case-weekday: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-expires-wrong-weekday: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age: ['Assertion', 'Response 2 does not come from cache']
+PASS freshness-max-age-0
+PASS freshness-max-age-0-expires
+FAIL freshness-max-age-100-digits: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-100a: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-18446744073709551616: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-315360000: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-9223372036854775807: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-a100: ['Assertion', 'Response 2 does not come from cache']
+PASS freshness-max-age-age
+FAIL freshness-max-age-case-insensitive: ['Assertion', 'Response 2 does not come from cache']
+PASS freshness-max-age-date
+PASS freshness-max-age-date-9999
+FAIL freshness-max-age-decimal-five: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-decimal-zero: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-expires: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-expires-invalid: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-extension: ['Assertion', 'Response 2 does not come from cache']
+PASS freshness-max-age-ignore-quoted
+PASS freshness-max-age-ignore-quoted-rev
+FAIL freshness-max-age-leading-zero: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-max: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-max-minus-1: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-max-plus: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-max-plus-1: ['Assertion', 'Response 2 does not come from cache']
+PASS freshness-max-age-negative
+FAIL freshness-max-age-quoted: ['Assertion', 'Response 2 does not come from cache']
+PASS freshness-max-age-s-maxage-shared-longer
+PASS freshness-max-age-s-maxage-shared-longer-multiple
+PASS freshness-max-age-s-maxage-shared-longer-reversed
+FAIL freshness-max-age-s-maxage-shared-shorter: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-s-maxage-shared-shorter-expires: ['Assertion', 'Response 2 does not come from cache']
+PASS freshness-max-age-single-quoted
+PASS freshness-max-age-space-after-equals
+PASS freshness-max-age-space-before-equals
+PASS freshness-max-age-stale
+FAIL freshness-max-age-two-fresh-stale-sameline: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-two-fresh-stale-sepline: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-two-stale-fresh-sameline: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-max-age-two-stale-fresh-sepline: ['Assertion', 'Response 2 does not come from cache']
+PASS freshness-none
+FAIL freshness-s-maxage-100-digits: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-s-maxage-18446744073709551616: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-s-maxage-315360000: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-s-maxage-9223372036854775807: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-s-maxage-99999999999: ['Assertion', 'Response 2 does not come from cache']
+FAIL freshness-s-maxage-shared: ['Assertion', 'Response 2 does not come from cache']
+FAIL head-200-freshness-update: ['Assertion', 'Response 3 does not come from cache']
+FAIL head-200-retain: ['Assertion', 'Response 2 header Template-A is "null", not "1"']
+FAIL head-200-update: ['Setup', 'Response 3 does not come from cache']
+FAIL head-410-update: ['Setup', 'Response 3 does not come from cache']
+PASS head-writethrough
+FAIL headers-omit-headers-listed-in-Cache-Control-no-cache: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-omit-headers-listed-in-Cache-Control-no-cache-single: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-omit-headers-listed-in-Connection: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Cache-Control: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Clear-Site-Data: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Connection: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Content-Encoding: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Content-Foo: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Content-Length: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Content-Location: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Content-MD5: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Content-Range: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Content-Security-Policy: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Content-Type: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-ETag: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Expires: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Keep-Alive: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Proxy-Authenticate: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Proxy-Authentication-Info: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Proxy-Authorization: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Proxy-Connection: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Public-Key-Pins: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Set-Cookie: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Set-Cookie2: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-TE: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Test-Header: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-Transfer-Encoding: ['TypeError', 'fetch failed']
+FAIL headers-store-Upgrade: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-X-Content-Foo: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-X-Frame-Options: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-X-Test-Header: ['Setup', 'Response 2 does not come from cache']
+FAIL headers-store-X-XSS-Protection: ['Setup', 'Response 2 does not come from cache']
+FAIL heuristic-200-cached: ['Assertion', 'Response 2 does not come from cache']
+PASS heuristic-201-not_cached
+PASS heuristic-202-not_cached
+FAIL heuristic-203-cached: ['Assertion', 'Response 2 does not come from cache']
+FAIL heuristic-204-cached: ['Assertion', 'Response 2 does not come from cache']
+PASS heuristic-403-not_cached
+FAIL heuristic-404-cached: ['Assertion', 'Response 2 does not come from cache']
+FAIL heuristic-405-cached: ['Assertion', 'Response 2 does not come from cache']
+FAIL heuristic-410-cached: ['Assertion', 'Response 2 does not come from cache']
+FAIL heuristic-414-cached: ['Assertion', 'Response 2 does not come from cache']
+FAIL heuristic-501-cached: ['Assertion', 'Response 2 does not come from cache']
+PASS heuristic-502-not_cached
+PASS heuristic-503-not_cached
+PASS heuristic-504-not_cached
+FAIL heuristic-599-cached: ['Assertion', 'Response 2 does not come from cache']
+PASS heuristic-599-not_cached
+FAIL heuristic-delta-10: ['Assertion', 'Response 2 does not come from cache']
+FAIL heuristic-delta-1200: ['Assertion', 'Response 2 does not come from cache']
+FAIL heuristic-delta-1800: ['Assertion', 'Response 2 does not come from cache']
+FAIL heuristic-delta-30: ['Assertion', 'Response 2 does not come from cache']
+FAIL heuristic-delta-300: ['Assertion', 'Response 2 does not come from cache']
+FAIL heuristic-delta-3600: ['Assertion', 'Response 2 does not come from cache']
+FAIL heuristic-delta-43200: ['Assertion', 'Response 2 does not come from cache']
+FAIL heuristic-delta-5: ['Assertion', 'Response 2 does not come from cache']
+FAIL heuristic-delta-60: ['Assertion', 'Response 2 does not come from cache']
+FAIL heuristic-delta-600: ['Assertion', 'Response 2 does not come from cache']
+FAIL heuristic-delta-86400: ['Assertion', 'Response 2 does not come from cache']
+FAIL interim-102: ['Assertion', 'Response 2 does not come from cache']
+FAIL interim-103: ['Assertion', 'Response 2 does not come from cache']
+FAIL interim-no-header-reuse: ['Assertion', 'Response 2 does not come from cache']
+FAIL interim-not-cached: ['Assertion', 'Response 2 does not come from cache']
+PASS invalidate-DELETE
+PASS invalidate-DELETE-cl
+FAIL invalidate-DELETE-failed: ['Assertion', 'Response 3 does not come from cache']
+PASS invalidate-DELETE-location
+PASS invalidate-M-SEARCH
+PASS invalidate-M-SEARCH-cl
+FAIL invalidate-M-SEARCH-failed: ['Assertion', 'Response 3 does not come from cache']
+PASS invalidate-M-SEARCH-location
+PASS invalidate-POST
+PASS invalidate-POST-cl
+FAIL invalidate-POST-failed: ['Assertion', 'Response 3 does not come from cache']
+PASS invalidate-POST-location
+PASS invalidate-PUT
+PASS invalidate-PUT-cl
+FAIL invalidate-PUT-failed: ['Assertion', 'Response 3 does not come from cache']
+PASS invalidate-PUT-location
+FAIL method-POST: ['Assertion', 'Response 2 does not come from cache']
+FAIL other-age-delay: ['Assertion', 'Response 1 age header not present.']
+FAIL other-age-gen: ['Assertion', 'Response 2 does not come from cache']
+FAIL other-age-update-expires: ['Assertion', 'Response 2 does not come from cache']
+FAIL other-age-update-max-age: ['Assertion', 'Response 2 does not come from cache']
+PASS other-authorization
+FAIL other-authorization-must-revalidate: ['Assertion', 'Response 2 does not come from cache']
+FAIL other-authorization-public: ['Assertion', 'Response 2 does not come from cache']
+FAIL other-authorization-smaxage: ['Assertion', 'Response 2 does not come from cache']
+FAIL other-cookie: ['Assertion', 'Response 2 does not come from cache']
+FAIL other-date-update: ['Assertion', 'Response 2 does not come from cache']
+FAIL other-date-update-expires: ['Assertion', 'Response 2 does not come from cache']
+FAIL other-date-update-expires-update: ['Assertion', 'Response 2 does not come from cache']
+FAIL other-dates-preserved-2262: ['Setup', 'Response 2 does not come from cache']
+FAIL other-dates-preserved-9999: ['Setup', 'Response 2 does not come from cache']
+FAIL other-fresh-content-disposition-attachment: ['Assertion', 'Response 2 does not come from cache']
+FAIL other-heuristic-content-disposition-attachment: ['Assertion', 'Response 2 does not come from cache']
+FAIL other-set-cookie: ['Assertion', 'Response 2 does not come from cache']
+FAIL partial-store-complete-reuse-partial: ['Assertion', 'Response 2 does not come from cache']
+FAIL partial-store-complete-reuse-partial-no-last: ['Assertion', 'Response 2 does not come from cache']
+FAIL partial-store-complete-reuse-partial-suffix: ['Assertion', 'Response 2 does not come from cache']
+FAIL partial-store-partial-complete: ['Assertion', 'Request 2 header range is "undefined", not "bytes=5-"']
+FAIL partial-store-partial-reuse-partial: ['Assertion', 'Response 2 does not come from cache']
+FAIL partial-store-partial-reuse-partial-absent: ['Assertion', 'Response 2 does not come from cache']
+FAIL partial-store-partial-reuse-partial-byterange: ['Assertion', 'Response 2 does not come from cache']
+FAIL partial-store-partial-reuse-partial-suffix: ['Assertion', 'Response 2 does not come from cache']
+FAIL partial-use-headers: ['Setup', 'Response 2 does not come from cache']
+FAIL partial-use-stored-headers: ['Setup', 'Response 2 does not come from cache']
+FAIL pragma-request-extension: ['Assertion', 'Response 2 does not come from cache']
+FAIL pragma-request-no-cache: ['Assertion', 'Response 2 does not come from cache']
+FAIL pragma-response-extension: ['Assertion', 'Response 2 does not come from cache']
+FAIL pragma-response-no-cache: ['Assertion', 'Response 2 does not come from cache']
+FAIL pragma-response-no-cache-heuristic: ['Assertion', 'Response 2 does not come from cache']
+PASS query-args-different
+FAIL query-args-same: ['Assertion', 'Response 2 does not come from cache']
+FAIL stale-503: ['Assertion', 'Response 2 does not come from cache']
+FAIL stale-close: ['TypeError', 'fetch failed']
+FAIL stale-close-must-revalidate: ['TypeError', 'fetch failed']
+FAIL stale-close-no-cache: ['TypeError', 'fetch failed']
+FAIL stale-close-proxy-revalidate: ['TypeError', 'fetch failed']
+FAIL stale-close-s-maxage=2: ['TypeError', 'fetch failed']
+FAIL stale-sie-503: ['Assertion', 'Response 2 does not come from cache']
+FAIL stale-sie-503-99999999999: ['Assertion', 'Response 2 does not come from cache']
+FAIL stale-sie-close: ['TypeError', 'fetch failed']
+FAIL stale-warning-become: ['TypeError', 'fetch failed']
+FAIL stale-warning-stored: ['TypeError', 'fetch failed']
+FAIL stale-while-revalidate: ['Assertion', 'Response 2 does not come from cache']
+FAIL stale-while-revalidate-99999999999: ['Assertion', 'Response 2 does not come from cache']
+FAIL stale-while-revalidate-window: ['Setup', 'Response 2 does not come from cache']
+FAIL status-200-fresh: ['Assertion', 'Response 2 does not come from cache']
+FAIL status-200-must-understand: ['Assertion', 'Response 2 does not come from cache']
+PASS status-200-stale
+FAIL status-203-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-203-stale
+FAIL status-204-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-204-stale
+FAIL status-299-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-299-stale
+FAIL status-301-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-301-stale
+FAIL status-302-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-302-stale
+FAIL status-303-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-303-stale
+FAIL status-307-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-307-stale
+FAIL status-308-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-308-stale
+FAIL status-400-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-400-stale
+FAIL status-404-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-404-stale
+FAIL status-410-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-410-stale
+FAIL status-499-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-499-stale
+FAIL status-500-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-500-stale
+FAIL status-502-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-502-stale
+FAIL status-503-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-503-stale
+FAIL status-504-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-504-stale
+FAIL status-599-fresh: ['Assertion', 'Response 2 does not come from cache']
+PASS status-599-must-understand
+PASS status-599-stale
+FAIL vary-2-match: ['Assertion', 'Response 2 does not come from cache']
+PASS vary-2-match-omit
+PASS vary-2-no-match
+FAIL vary-3-match: ['Assertion', 'Response 2 does not come from cache']
+PASS vary-3-no-match
+FAIL vary-3-omit: ['Assertion', 'Response 2 does not come from cache']
+PASS vary-3-order
+FAIL vary-cache-key: ['Assertion', 'Response 2 does not come from cache']
+FAIL vary-invalidate: ['Assertion', 'Response 3 does not come from cache']
+FAIL vary-match: ['Assertion', 'Response 2 does not come from cache']
+PASS vary-no-match
+FAIL vary-normalise-combine: ['Assertion', 'Response 2 does not come from cache']
+FAIL vary-normalise-lang-case: ['Assertion', 'Response 2 does not come from cache']
+FAIL vary-normalise-lang-order: ['Assertion', 'Response 2 does not come from cache']
+FAIL vary-normalise-lang-select: ['Assertion', 'Response 2 does not come from cache']
+FAIL vary-normalise-lang-space: ['Assertion', 'Response 2 does not come from cache']
+FAIL vary-normalise-space: ['Assertion', 'Response 2 does not come from cache']
+PASS vary-omit
+PASS vary-omit-stored
+PASS vary-star
+PASS vary-syntax-empty-star
+PASS vary-syntax-empty-star-lines
+PASS vary-syntax-foo-star
+PASS vary-syntax-star
+PASS vary-syntax-star-foo
+PASS vary-syntax-star-star
+PASS vary-syntax-star-star-lines
+PASS y2038-age-4294967295
+PASS y2038-age-4294967296
+FAIL y2038-age-generated-across-int32-max: ['Setup', 'Response 2 does not come from cache']
+FAIL y2038-age-generated-near-int32-max: ['Setup', 'Response 2 does not come from cache']
+FAIL y2038-date-expires-int32-max: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-date-expires-round-year: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-date-expires-uint32-max: ['Assertion', 'Response 2 does not come from cache']
+PASS y2038-date-max-age-stale-int32-max
+PASS y2038-date-max-age-stale-round-year
+PASS y2038-date-max-age-stale-uint32-max
+PASS y2038-date-past-epoch
+PASS y2038-date-past-int32-min
+PASS y2038-date-past-minus-1
+FAIL y2038-expires-asctime-int32-max: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-expires-asctime-int32-max-plus-1: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-expires-asctime-next-day: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-expires-asctime-nginx-max: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-expires-asctime-round-year: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-expires-asctime-uint32-max: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-expires-asctime-uint32-max-plus-1: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-expires-int32-max: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-expires-next-day: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-expires-nginx-max: ['Assertion', 'Response 2 does not come from cache']
+PASS y2038-expires-past-epoch
+PASS y2038-expires-past-int32-min
+PASS y2038-expires-past-minus-1
+FAIL y2038-expires-rfc850-44-years: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-expires-rfc850-48-years: ['Assertion', 'Response 2 does not come from cache']
+PASS y2038-expires-rfc850-60-years
+FAIL y2038-expires-round-year: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-expires-uint32-max: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-expires-uint32-max-plus-1: ['Assertion', 'Response 2 does not come from cache']
+PASS y2038-heuristic-future-next-day
+PASS y2038-heuristic-future-round-year
+PASS y2038-heuristic-future-uint32-max-plus-1
+FAIL y2038-heuristic-past-epoch: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-heuristic-past-int32-min: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-heuristic-past-minus-1: ['Assertion', 'Response 2 does not come from cache']
+PASS y2038-if-range-control
+PASS y2038-if-range-int32-max-plus-1
+PASS y2038-if-range-int32-min
+PASS y2038-if-range-uint32-max-plus-1
+PASS y2038-if-unmodified-since-control
+PASS y2038-if-unmodified-since-int32-max-plus-1
+PASS y2038-if-unmodified-since-int32-min
+PASS y2038-if-unmodified-since-uint32-max-plus-1
+FAIL y2038-ims-future-int32-max-plus-1: ['Setup', 'Response 2 does not come from cache']
+FAIL y2038-ims-future-round-year: ['Setup', 'Response 2 does not come from cache']
+FAIL y2038-ims-future-uint32-max-plus-1: ['Setup', 'Response 2 does not come from cache']
+PASS y2038-ims-past-epoch
+PASS y2038-ims-past-int32-min
+PASS y2038-ims-past-minus-1
+FAIL y2038-max-age-4294967295: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-max-age-4294967296: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-max-age-expires-epoch: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-max-age-expires-int32-min: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-max-age-expires-minus-1: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-preserve-epoch: ['Setup', 'Response 2 does not come from cache']
+FAIL y2038-preserve-int32-max: ['Setup', 'Response 2 does not come from cache']
+FAIL y2038-preserve-int32-max-plus-1: ['Setup', 'Response 2 does not come from cache']
+FAIL y2038-preserve-int32-min: ['Setup', 'Response 2 does not come from cache']
+FAIL y2038-preserve-minus-1: ['Setup', 'Response 2 does not come from cache']
+FAIL y2038-preserve-next-day: ['Setup', 'Response 2 does not come from cache']
+FAIL y2038-preserve-nginx-max: ['Setup', 'Response 2 does not come from cache']
+FAIL y2038-preserve-round-year: ['Setup', 'Response 2 does not come from cache']
+FAIL y2038-preserve-uint32-max: ['Setup', 'Response 2 does not come from cache']
+FAIL y2038-preserve-uint32-max-plus-1: ['Setup', 'Response 2 does not come from cache']
+FAIL y2038-s-maxage-2147483647: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-s-maxage-2147483648: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-s-maxage-4294967295: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-s-maxage-4294967296: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-stale-if-error-2147483648: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-stale-if-error-4294967296: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-stale-while-revalidate-2147483648: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-stale-while-revalidate-4294967296: ['Assertion', 'Response 2 does not come from cache']
+FAIL y2038-validate-lm-epoch: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+FAIL y2038-validate-lm-int32-max: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+FAIL y2038-validate-lm-int32-max-plus-1: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+FAIL y2038-validate-lm-int32-min: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+FAIL y2038-validate-lm-minus-1: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+FAIL y2038-validate-lm-next-day: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+FAIL y2038-validate-lm-nginx-max: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+FAIL y2038-validate-lm-round-year: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+FAIL y2038-validate-lm-uint32-max: ['Assertion', 'Request 2 should have been conditional, but it was not.']
+FAIL y2038-validate-lm-uint32-max-plus-1: ['Assertion', 'Request 2 should have been conditional, but it was not.']

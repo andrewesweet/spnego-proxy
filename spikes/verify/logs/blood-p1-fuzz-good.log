@@ -1,0 +1,4 @@
+query-v2 test scope=workspace
+verify_spike.p1 fuzz good (depth 0, Direct) vm
+  pass cases=8
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

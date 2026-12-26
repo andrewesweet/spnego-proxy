@@ -1,0 +1,195 @@
+namespace blood_net.echo_uring
+
+const ACCEPT_TOKEN: u64 = 0
+
+struct UConn {
+    outbox: std.bytes.Bytes,
+    sending: bool,
+    eof: bool,
+}
+
+fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+fn token_recv(fd: i32) -> u64 { (fd.to_u64() << 2) | 1 }
+fn token_send(fd: i32) -> u64 { (fd.to_u64() << 2) | 2 }
+
+fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let text = std.sys.Env.var(name) ?? ""
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => fallback, std.Overflow {} => fallback }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env } {
+    let port = env_u64("PORT", 18003).to_u16()
+    let max_conn = env_u64("MAX_CONN", 1000000)
+    run(port, max_conn)
+}
+
+fn run(port: u16, max_conn: u64) -> u8 needs { std.sys.Net, std.sys.Stdio } {
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 4096 })?
+    } catch { std.sys.IoError { .. } => return 1 }
+    let maybe_nfd = std.sys.Net.native_fd(listener)
+    let .Some(lfd) = maybe_nfd else {
+        std.sys.Net.close_quiet(move listener)
+        return 2
+    }
+    let maybe_ring = std.sys.Uring.open(lfd)
+    let .Some(ring) = maybe_ring else {
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.eprintln("uring unavailable")
+        return 3
+    }
+    let u = ring
+    let conns: Map<i32, UConn> = Map.new()
+    let accepted: u64 = 0
+    let exit_code: u8 = 0
+    if accepted < max_conn {
+        let _ = std.sys.Uring.push_accept(mut u, lfd, ACCEPT_TOKEN)
+    }
+    loop {
+        if accepted >= max_conn && conns.len() == 0 {
+            break
+        }
+        let rc = std.sys.Uring.submit_and_wait(mut u, 1)
+        if rc < 0 {
+            exit_code = 1
+            break
+        }
+        loop {
+            let cqe = std.sys.Uring.pop_cqe(mut u)
+            if !cqe.ok {
+                break
+            }
+            let ud = cqe.user_data
+            let kind = ud & 3
+            if kind == 0 {
+                if cqe.res >= 0 {
+                    let fd = cqe.res
+                    let cf = std.os.from_raw(fd)
+                    let maybe_client = std.sys.Net.native_fd(cf)
+                    let started = if maybe_client is .Some(cnfd) {
+                        std.sys.Uring.tune_tcp(u, cnfd)
+                        std.sys.Uring.push_recv_mshot(mut u, cnfd, token_recv(fd))
+                    } else { false }
+                    let _ = std.os.into_raw(move cf)
+                    if started {
+                        conns.insert(fd, UConn { outbox: std.bytes.Bytes.with_capacity(65536), sending: false, eof: false })
+                        accepted += 1
+                    } else {
+                        close_fd(fd)
+                    }
+                }
+                if accepted < max_conn {
+                    let _ = std.sys.Uring.push_accept(mut u, lfd, ACCEPT_TOKEN)
+                }
+            } else if kind == 1 {
+                let fd = (ud >> 2).to_i32()
+                let held = conns.remove(fd)
+                let .Some(c) = held else { continue }
+                if cqe.res > 0 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0 {
+                    let bid = (cqe.flags >> 16).to_u16()
+                    std.sys.Uring.copy_buf_into(u, bid, cqe.res.to_u32(), mut c.outbox)
+                    std.sys.Uring.recycle_buf(mut u, bid)
+                }
+                if cqe.res <= 0 || (cqe.flags & std.sys.URING_CQE_F_MORE) == 0 {
+                    c.eof = true
+                }
+                if !c.sending && c.outbox.len() > 0 {
+                    let cf = std.os.from_raw(fd)
+                    let maybe_client = std.sys.Net.native_fd(cf)
+                    if maybe_client is .Some(cnfd) {
+                        let push = std.sys.Uring.push_send(mut u, cnfd, move c.outbox, 0, token_send(fd))
+                        match move push {
+                            .Queued => {
+                                c.sending = true
+                                c.outbox = std.bytes.Bytes.new()
+                            },
+                            .Empty { r#buf } => { c.outbox = r#buf },
+                            .Full { r#buf } => { c.outbox = r#buf },
+                        }
+                    }
+                    let _ = std.os.into_raw(move cf)
+                }
+                if c.eof && !c.sending && c.outbox.len() == 0 {
+                    let cf = std.os.from_raw(fd)
+                    let maybe_client = std.sys.Net.native_fd(cf)
+                    if maybe_client is .Some(cnfd) {
+                        std.sys.Uring.shutdown_rdwr(u, cnfd)
+                    }
+                    let _ = std.os.into_raw(move cf)
+                    close_fd(fd)
+                } else {
+                    conns.insert(fd, move c)
+                }
+            } else if kind == 2 {
+                let fd = (ud >> 2).to_i32()
+                let held_buf: Option<std.bytes.Bytes> = if cqe.has_send_buf {
+                    .Some(std.sys.Uring.take_send_buf(mut u))
+                } else { .None }
+                let live = conns.contains(fd)
+                if !live {
+                    continue
+                }
+                let held = conns.remove(fd)
+                let .Some(c) = held else { continue }
+                c.sending = false
+                if cqe.res < 0 {
+                    close_fd(fd)
+                    continue
+                }
+                if held_buf is .Some(buf) {
+                    c.outbox = buf
+                    c.outbox.consume(cqe.res.to_u64())
+                }
+                if c.outbox.len() > 0 {
+                    let cf = std.os.from_raw(fd)
+                    let maybe_client = std.sys.Net.native_fd(cf)
+                    if maybe_client is .Some(cnfd) {
+                        let push = std.sys.Uring.push_send(mut u, cnfd, move c.outbox, 0, token_send(fd))
+                        match move push {
+                            .Queued => {
+                                c.sending = true
+                                c.outbox = std.bytes.Bytes.new()
+                            },
+                            .Empty { r#buf } => { c.outbox = r#buf },
+                            .Full { r#buf } => { c.outbox = r#buf },
+                        }
+                    }
+                    let _ = std.os.into_raw(move cf)
+                }
+                if c.eof && !c.sending && c.outbox.len() == 0 {
+                    let cf = std.os.from_raw(fd)
+                    let maybe_client = std.sys.Net.native_fd(cf)
+                    if maybe_client is .Some(cnfd) {
+                        std.sys.Uring.shutdown_rdwr(u, cnfd)
+                    }
+                    let _ = std.os.into_raw(move cf)
+                    close_fd(fd)
+                } else {
+                    conns.insert(fd, move c)
+                }
+            }
+        }
+    }
+    // close remaining connections
+    let fds: Vec<i32> = Vec.new()
+    for k in conns.keys_view() {
+        fds.push(k)
+    }
+    for fd in move fds {
+        let _ = conns.remove(fd)
+        let f = std.os.from_raw(fd)
+        let maybe = std.sys.Net.native_fd(f)
+        if maybe is .Some(nfd) {
+            std.sys.Uring.shutdown_rdwr(u, nfd)
+        }
+        let _ = std.os.into_raw(move f)
+        close_fd(fd)
+    }
+    std.sys.Uring.close(move u)
+    std.sys.Net.close_quiet(move listener)
+    exit_code
+}

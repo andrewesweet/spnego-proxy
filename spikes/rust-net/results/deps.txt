@@ -1,0 +1,20 @@
+== relay-tokio (normal deps, default features, external crates excluding root)
+external_crate_count=11
+== relay-blocking (normal deps, default features, external crates excluding root)
+external_crate_count=0
+== relay-compio (normal deps, default features, external crates excluding root)
+external_crate_count=50
+== relay-epoll (normal deps, default features, external crates excluding root)
+external_crate_count=1
+== relay-tokio --features jemalloc
+external_crate_count=13
+== relay-tokio --features mimalloc
+external_crate_count=13
+== relay-blocking --features splice
+external_crate_count=1
+== http-probe hyper-probe (hyper 1.13.1 + hyper-util + tokio + http-body-util harness)
+external_crate_count=24
+== http-probe httparse-probe (httparse only; own framing has no extra crates)
+external_crate_count=1
+== http-probe hand (zero external crates)
+external_crate_count=0

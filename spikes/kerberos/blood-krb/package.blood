@@ -1,0 +1,12 @@
+Package {
+    name: "krbspike"
+    version: "0.1.0"
+    entry: "krbspike.main"
+    ffi: Ffi {
+        symbols: ["shim_login", "shim_token", "shim_close", "shim_last_error", "shim_last_wrong", "shim_thread_stress"]
+        common: Link {
+            c_sources: ["shim.c"]
+            libs: ["krb5", "gssapi_krb5", "pthread"]
+        }
+    }
+}

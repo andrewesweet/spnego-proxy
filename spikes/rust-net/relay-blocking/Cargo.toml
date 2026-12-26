@@ -1,0 +1,19 @@
+[package]
+name = "relay-blocking"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libc = { version = "0.2.192", optional = true }
+
+[features]
+splice = ["dep:libc"]
+
+[[bin]]
+name = "relay-blocking"
+path = "src/main.rs"
+
+[[bin]]
+name = "relay-blocking-splice"
+path = "src/bin/relay-blocking-splice.rs"
+required-features = ["splice"]

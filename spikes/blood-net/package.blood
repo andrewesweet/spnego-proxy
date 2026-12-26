@@ -1,0 +1,4 @@
+Package {
+    name: "blood_net"
+    ffi: Ffi { symbols: ["setsockopt", "getsockopt", "accept4", "pipe2", "splice"] }
+}

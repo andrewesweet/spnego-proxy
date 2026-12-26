@@ -1,0 +1,8 @@
+query-v2 test scope=workspace
+verify_spike.p2 model breaker max2 bug (depth 0, Direct) native
+  pass cases=1
+breaker_model_tests.blood:51: breaker-bug breaker custom:SingleProbe
+breaker_model_tests.blood:52: breaker-bug breaks breaker custom:SingleProbe after 15 steps
+breaker_model_tests.blood:58: admit 0, login 0, return 0, after 0, admit 0, login 0, return 0, after 0, admit 1, login 1, return 1, after 1, timeout, admit 1, admit 2
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

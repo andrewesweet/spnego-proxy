@@ -1,0 +1,111 @@
+namespace verify_spike
+
+pub struct HistResult {
+    pub calls: Vec<verify.Call<BOp>>,
+    pub stats: BRt,
+}
+
+fn run_phase2(
+    move calls: Vec<verify.Call<BOp>>,
+    state: std.sync.Mutex<BRt>,
+    exec: std.sync.Mutex<u64>,
+) -> Vec<verify.Call<BOp>> needs { std.tasks.Tasks, std.sys.Clock } {
+    let extra: Vec<Vec<verify.Call<BOp>>> = scope {
+        let t0 = fork { rt_worker(0u16, 1u64, state, exec) }
+        let t1 = fork { rt_worker(1u16, 1u64, state, exec) }
+        let t2 = fork { rt_worker(2u16, 1u64, state, exec) }
+        let t3 = fork { rt_worker(3u16, 1u64, state, exec) }
+        let r0: Vec<verify.Call<BOp>> = std.tasks.Task.join(move t0).ok() ?? []
+        let r1: Vec<verify.Call<BOp>> = std.tasks.Task.join(move t1).ok() ?? []
+        let r2: Vec<verify.Call<BOp>> = std.tasks.Task.join(move t2).ok() ?? []
+        let r3: Vec<verify.Call<BOp>> = std.tasks.Task.join(move t3).ok() ?? []
+        let parts: Vec<Vec<verify.Call<BOp>>> = []
+        parts.push(r0)
+        parts.push(r1)
+        parts.push(r2)
+        parts.push(r3)
+        parts
+    }
+    let out: Vec<verify.Call<BOp>> = calls
+    for part in move extra {
+        for c in move part {
+            out.push(c)
+        }
+    }
+    out
+}
+
+pub fn run_breaker_history(serialise: bool) -> HistResult needs { std.tasks.Tasks, std.sys.Clock } {
+    let state = std.sync.Mutex.new<BRt>(rt_new_state(serialise))
+    let exec = std.sync.Mutex.new<u64>(0u64)
+    let calls: Vec<verify.Call<BOp>> = []
+    let phase1: Vec<Vec<verify.Call<BOp>>> = scope {
+        let t0 = fork { rt_worker(0u16, 2u64, state, exec) }
+        let t1 = fork { rt_worker(1u16, 2u64, state, exec) }
+        let t2 = fork { rt_worker(2u16, 2u64, state, exec) }
+        let t3 = fork { rt_worker(3u16, 2u64, state, exec) }
+        let r0: Vec<verify.Call<BOp>> = std.tasks.Task.join(move t0).ok() ?? []
+        let r1: Vec<verify.Call<BOp>> = std.tasks.Task.join(move t1).ok() ?? []
+        let r2: Vec<verify.Call<BOp>> = std.tasks.Task.join(move t2).ok() ?? []
+        let r3: Vec<verify.Call<BOp>> = std.tasks.Task.join(move t3).ok() ?? []
+        let parts: Vec<Vec<verify.Call<BOp>>> = []
+        parts.push(r0)
+        parts.push(r1)
+        parts.push(r2)
+        parts.push(r3)
+        parts
+    }
+    for part in move phase1 {
+        for c in move part {
+            calls.push(c)
+        }
+    }
+    // Virtual time passes the 1s breaker timeout.
+    let _ = std.tasks.sleep(std.time.millis(1000)) ?? ()
+    let calls = run_phase2(move calls, state, exec)
+    let stats: BRt = state.with { mut s => s }
+    let _ = std.sync.Mutex.into_inner<u64>(move exec)
+    let _ = std.sync.Mutex.into_inner<BRt>(move state)
+    HistResult { calls, stats }
+}
+
+test "p2 vm scheduler breaker good" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Clock = std.tasks.SimClock } {
+        let res = run_breaker_history(true)
+        let st: BRt = res.stats
+        assert st.bad <= st.threshold + st.probes
+        assert !st.started_open
+        assert st.peak_half <= 1
+        let spec = verify.spec<SeqModel, SeqState, BOp>(SeqModel {
+            threshold: 3,
+            timeout_ns: 1_000_000_000u64,
+            max_requests: 1,
+        })
+        let proof = spec.try_linearizable(move res.calls, .{ name: "breaker-seq" })
+        if proof is verify.Proof.Proved { stats: verify.ProofStats.Linear { calls, configs, keys } } {
+            let _ = configs
+            let _ = keys
+            assert calls == 12
+        } else {
+            assert false
+        }
+    }
+}
+
+test "p2 vm scheduler breaker unserialised bug" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Clock = std.tasks.SimClock } {
+        let res = run_breaker_history(false)
+        let st: BRt = res.stats
+        // The concurrent run breaks the TLA+ bounds (bad logins > threshold).
+        let bounds_broken: bool = st.bad > st.threshold + st.probes || st.started_open || st.peak_half > 1
+        let spec = verify.spec<SeqModel, SeqState, BOp>(SeqModel {
+            threshold: 3,
+            timeout_ns: 1_000_000_000u64,
+            max_requests: 1,
+        })
+        let proof = spec.try_linearizable(move res.calls, .{ name: "breaker-seq" })
+        let linear_violated: bool = proof is verify.Proof.Violated { .. }
+        assert bounds_broken
+        assert linear_violated
+    }
+}

@@ -1,0 +1,209 @@
+namespace verify_spike
+
+/// One observable breaker call: outcome 0 auth fail, 1 rejected open,
+/// 2 rejected too many half-open requests; now_ns is the logical admission time.
+@derive(Copy, Eq, Ord, Hash)
+pub struct BOp {
+    pub outcome: u8,
+    pub now_ns: u64,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct BRt {
+    pub state: u8,
+    pub generation: u64,
+    pub requests: u64,
+    pub consec: u64,
+    pub opened_at: u64,
+    pub bad: u64,
+    pub probes: u64,
+    pub peak_half: u64,
+    pub started_open: bool,
+    pub threshold: u64,
+    pub timeout_ns: u64,
+    pub max_requests: u64,
+    pub serialise: bool,
+}
+
+@derive(Copy)
+pub struct AdmitRes {
+    pub outcome: u8, // 3 admitted, 1 open, 2 too many
+    pub generation: u64,
+}
+
+pub fn rt_new_state(serialise: bool) -> BRt {
+    BRt {
+        state: 0,
+        generation: 0,
+        requests: 0,
+        consec: 0,
+        opened_at: 0,
+        bad: 0,
+        probes: 0,
+        peak_half: 0,
+        started_open: false,
+        threshold: 3,
+        timeout_ns: 1_000_000_000u64,
+        max_requests: 1,
+        serialise,
+    }
+}
+
+fn rt_new_generation(mut s: BRt, to: u8) {
+    s.state = to
+    s.generation = s.generation + 1
+    s.requests = 0
+    s.consec = 0
+}
+
+fn rt_call(state: std.sync.Mutex<BRt>, now_ns: u64) -> u8 needs { std.tasks.Tasks } {
+    let adm = state.with { mut s =>
+        let outcome: u8 = 3
+        if s.state == 1 {
+            if now_ns >= s.opened_at && now_ns - s.opened_at >= s.timeout_ns {
+                rt_new_generation(mut s, 2)
+            } else {
+                outcome = 1
+            }
+        }
+        if outcome == 3 {
+            if s.state == 2 {
+                if s.requests >= s.max_requests {
+                    outcome = 2
+                } else {
+                    s.requests = s.requests + 1
+                    s.probes = s.probes + 1
+                    if s.requests > s.peak_half { s.peak_half = s.requests }
+                }
+            } else {
+                s.requests = s.requests + 1
+            }
+        }
+        AdmitRes { outcome, generation: s.generation }
+    }
+    if adm.outcome != 3 {
+        return adm.outcome
+    }
+    state.with { mut s =>
+        s.bad = s.bad + 1
+        if s.state == 1 { s.started_open = true }
+    }
+    let _ = std.tasks.sleep(std.time.millis(10)) ?? ()
+    state.with { mut s =>
+        if adm.generation == s.generation {
+            if s.state == 2 {
+                rt_new_generation(mut s, 1)
+                s.opened_at = now_ns
+            } else if s.state == 0 {
+                s.consec = s.consec + 1
+                if s.consec >= s.threshold {
+                    rt_new_generation(mut s, 1)
+                    s.opened_at = now_ns
+                }
+            }
+        }
+    }
+    0u8
+}
+
+pub fn rt_get_token(
+    state: std.sync.Mutex<BRt>,
+    exec: std.sync.Mutex<u64>,
+    now_ns: u64,
+) -> u8 needs { std.tasks.Tasks } {
+    let serialise: bool = state.with { mut s => s.serialise }
+    if serialise {
+        exec.with { mut _e => rt_call(state, now_ns) }
+    } else {
+        rt_call(state, now_ns)
+    }
+}
+
+pub fn rt_worker(
+    client: u16,
+    calls: u64,
+    state: std.sync.Mutex<BRt>,
+    exec: std.sync.Mutex<u64>,
+) -> Vec<verify.Call<BOp>> needs { std.tasks.Tasks, std.sys.Clock } {
+    let out: Vec<verify.Call<BOp>> = []
+    for _i in 0..calls {
+        let inv: u64 = std.sys.Clock.now()
+        let outcome: u8 = rt_get_token(state, exec, inv)
+        let ret: u64 = std.sys.Clock.now()
+        out.push(verify.Call.completed<BOp>(client, inv, ret, 0u64, BOp { outcome, now_ns: inv }))
+    }
+    out
+}
+
+/// Sequential specification of one breaker call for linearizability.
+@derive(Copy, Eq, Ord, Hash)
+pub struct SeqState {
+    pub state: u8,
+    pub requests: u64,
+    pub consec: u64,
+    pub opened_at: u64,
+}
+
+@derive(Copy)
+pub struct SeqModel {
+    pub threshold: u64,
+    pub timeout_ns: u64,
+    pub max_requests: u64,
+}
+
+impl verify.Model<SeqState, BOp> for SeqModel {
+    fn init(m: Self, mut out: Vec<SeqState>) {
+        let _ = m
+        out.push(SeqState { state: 0, requests: 0, consec: 0, opened_at: 0 })
+    }
+
+    fn actions(m: Self, s: SeqState, mut out: Vec<BOp>) {
+        let _ = m
+        let _ = s
+        let _ = out
+    }
+
+    fn step(m: Self, st: SeqState, op: BOp) -> Option<SeqState> {
+        let s: SeqState = st
+        let now: u64 = op.now_ns
+        if s.state == 1 {
+            if now >= s.opened_at && now - s.opened_at >= m.timeout_ns {
+                s.state = 2
+                s.requests = 0
+                s.consec = 0
+            } else {
+                if op.outcome == 1 { return .Some(s) }
+                return .None
+            }
+        }
+        if s.state == 2 && s.requests >= m.max_requests {
+            if op.outcome == 2 { return .Some(s) }
+            return .None
+        }
+        if op.outcome != 0 { return .None }
+        s.requests = s.requests + 1
+        if s.state == 2 {
+            s.state = 1
+            s.requests = 0
+            s.consec = 0
+            s.opened_at = now
+        } else {
+            s.consec = s.consec + 1
+            if s.consec >= m.threshold {
+                s.state = 1
+                s.requests = 0
+                s.consec = 0
+                s.opened_at = now
+            }
+        }
+        .Some(s)
+    }
+}
+
+impl verify.Named<BOp> for SeqModel {
+    fn action_name(m: Self, a: BOp) -> str {
+        let _ = m
+        let _ = a
+        "get_token"
+    }
+}

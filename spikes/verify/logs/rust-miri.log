@@ -1,0 +1,8 @@
+    Finished `test` profile [unoptimized + partial debuginfo] target(s) in 0.08s
+     Running tests/p1_proptest.rs (target/miri/x86_64-unknown-linux-gnu/debug/build/verify_spike/8e96a2a9d7f5329c/out/p1_proptest-8e96a2a9d7f5329c)
+
+running 1 test
+test p1_table_good ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.60s
+

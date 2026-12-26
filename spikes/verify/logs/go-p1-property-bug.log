@@ -1,0 +1,7 @@
+=== RUN   TestPropertyQuick
+    framing_test.go:63: counterexample cl="5\n7\n0\n5\n5" te="": accepted invalid headers (differing duplicate Content-Length)
+    framing_test.go:70: #40: failed on input verify.propertyInput{CL:"5\n7\n0\n5\n5", TE:""}
+--- FAIL: TestPropertyQuick (0.00s)
+FAIL
+FAIL	verify_spike	0.002s
+FAIL

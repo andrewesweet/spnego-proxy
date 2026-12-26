@@ -1,0 +1,12 @@
+namespace blood_net.dns_probe
+
+pub fn main() -> u8 needs { std.sys.Dns, std.sys.Stdio } {
+    let hosts = std.sys.Dns.resolve("localhost") catch { _ => return 1 }
+    let s = "dns_count=${hosts.len()}"
+    for h in hosts.view_of() {
+        s.push(" $h")
+    }
+    s.push("\n")
+    std.sys.Stdio.write_out(s) catch { std.sys.IoError { .. } => () }
+    0
+}

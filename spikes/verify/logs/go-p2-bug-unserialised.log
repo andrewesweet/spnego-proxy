@@ -1,0 +1,8 @@
+=== RUN   TestBreakerBug
+    breaker_test.go:84: stats: badLogins=7 probes=1 peakHalf=1 startedOpen=false state=1
+    breaker_test.go:84: broken invariants: KDCFailuresBounded
+    breaker_test.go:85: bug "unserialised" detected by invariant(s): KDCFailuresBounded
+--- FAIL: TestBreakerBug (0.00s)
+FAIL
+FAIL	verify_spike	0.009s
+FAIL

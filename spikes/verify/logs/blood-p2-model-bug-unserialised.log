@@ -1,0 +1,9 @@
+query-v2 test scope=workspace
+verify_spike.p2 model breaker unserialised bug (depth 0, Direct) native
+  pass cases=1
+breaker_model_tests.blood:31: breaker-bug breaker custom:KDCFailuresBounded
+breaker_model_tests.blood:32: breaker-bug breaks breaker custom:KDCFailuresBounded after 11 steps
+breaker_model_tests.blood:34: 11
+breaker_model_tests.blood:39: admit 0, login 0, return 0, admit 1, login 1, return 1, admit 2, login 2, return 2, admit 3, login 3
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

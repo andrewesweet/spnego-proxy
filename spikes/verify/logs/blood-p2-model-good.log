@@ -1,0 +1,8 @@
+query-v2 test scope=workspace
+verify_spike.p2 model breaker good (depth 0, Direct) native
+  pass cases=1
+breaker_model_tests.blood:17: 9255
+breaker_model_tests.blood:18: 11954
+breaker_model_tests.blood:19: 38
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

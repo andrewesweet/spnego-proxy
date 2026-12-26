@@ -1,0 +1,38 @@
+query-v2 test scope=workspace
+verify_spike.p1 property bug (depth 0, Direct) native
+  fail cases=1: framing_tests.blood:88: 5,7
+0
+framing_tests.blood:89: 
+framing_tests.blood:90: accepted invalid headers
+framing_tests.blood:88: 5,7
+0
+framing_tests.blood:89: 
+framing_tests.blood:90: accepted invalid headers
+framing_tests.blood:88: 5,7
+0
+framing_tests.blood:89: 
+framing_tests.blood:90: accepted invalid headers
+framing_tests.blood:88: 5,7
+0
+framing_tests.blood:89: 
+framing_tests.blood:90: accepted invalid headers
+framing_tests.blood:88: 5,7
+0
+framing_tests.blood:89: 
+framing_tests.blood:90: accepted invalid headers
+framing_tests.blood:88: 5,7
+framing_tests.blood:89: 
+framing_tests.blood:90: accepted invalid headers
+framing_tests.blood:88: 5,7
+framing_tests.blood:89: 
+framing_tests.blood:90: accepted invalid headers
+framing_tests.blood:88: 5,7
+framing_tests.blood:89: 
+framing_tests.blood:90: accepted invalid headers
+blood failure: assert failed in verify:verify.Proof.assert_ok#d4459adb3c41e767672e0048d729ee57f89dd893b764a689d27aa413e8719904#d4b921dd5ace (.blood/pkgs/7f1213f55720b3b0205d1ee4b18657644a33faf885cdbeb1ea8a20c04e422ead/assert.blood:55)
+expected proved or sampled, got violated property property custom:falsified: property: property failed at trial 164 of 400: draws [1, 5, 0] (3 draws, 29 shrink replays); seed 7; replay bt1_8_property_6349205013704881233_1_5_0 (trial_seed 6349205013704881233, campaign_seed 7)
+  replay token: bt1_8_property_6349205013704881233_1_5_0
+
+
+  rerun: blood test 'verify_spike.p1 property bug' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

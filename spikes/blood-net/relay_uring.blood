@@ -1,0 +1,256 @@
+namespace blood_net.relay_uring
+
+const ACCEPT_TOKEN: u64 = 0
+
+struct URelay {
+    client: i32,
+    upstream: i32,
+    c2u: std.bytes.Bytes,
+    u2c: std.bytes.Bytes,
+    u_sending: bool,
+    c_sending: bool,
+    c_eof: bool,
+    u_eof: bool,
+    u_shut: bool,
+    c_shut: bool,
+}
+
+fn tok(id: u64, kind: u64) -> u64 { (id << 3) | kind }
+fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+fn shutdown_wr(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    try { std.sys.Net.shutdown_write(f)? } catch { std.sys.IoError { .. } => () }
+    let _ = std.os.into_raw(move f)
+}
+
+fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let text = std.sys.Env.var(name) ?? ""
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => fallback, std.Overflow {} => fallback }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env } {
+    let port = env_u64("PORT", 18050).to_u16()
+    let up_port = env_u64("UPSTREAM_PORT", 18011).to_u16()
+    let max_conn = env_u64("MAX_CONN", 1000000)
+    run(port, up_port, max_conn)
+}
+
+fn run(port: u16, up_port: u16, max_conn: u64) -> u8 needs { std.sys.Net, std.sys.Stdio } {
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 4096 })?
+    } catch { std.sys.IoError { .. } => return 1 }
+    let maybe_nfd = std.sys.Net.native_fd(listener)
+    let .Some(lfd) = maybe_nfd else {
+        std.sys.Net.close_quiet(move listener)
+        return 2
+    }
+    let maybe_ring = std.sys.Uring.open(lfd)
+    let .Some(ring) = maybe_ring else {
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.eprintln("uring unavailable")
+        return 3
+    }
+    let u = ring
+    let conns: Map<u64, URelay> = Map.new()
+    let accepted: u64 = 0
+    let next_id: u64 = 1
+    let exit_code: u8 = 0
+    let up_addr = std.sys.SocketAddr.localhost(up_port)
+    if accepted < max_conn {
+        let _ = std.sys.Uring.push_accept(mut u, lfd, ACCEPT_TOKEN)
+    }
+    loop {
+        if accepted >= max_conn && conns.len() == 0 { break }
+        let rc = std.sys.Uring.submit_and_wait(mut u, 1)
+        if rc < 0 { exit_code = 1; break }
+        loop {
+            let cqe = std.sys.Uring.pop_cqe(mut u)
+            if !cqe.ok { break }
+            let ud = cqe.user_data
+            let kind = ud & 7
+            let id = ud >> 3
+            if kind == 0 {
+                if cqe.res >= 0 {
+                    let cfd = cqe.res
+                    let upstream = std.sys.Net.connect(up_addr, .None) catch {
+                        std.sys.IoError { .. } => {
+                            close_fd(cfd)
+                            if accepted < max_conn { let _ = std.sys.Uring.push_accept(mut u, lfd, ACCEPT_TOKEN) }
+                            continue
+                        }
+                    }
+                    let ufd = std.os.into_raw(move upstream)
+                    let cf = std.os.from_raw(cfd)
+                    let uc = std.os.from_raw(ufd)
+                    let mc = std.sys.Net.native_fd(cf)
+                    let mu = std.sys.Net.native_fd(uc)
+                    let started = if mc is .Some(cnfd) && mu is .Some(unfd) {
+                        std.sys.Uring.tune_tcp(u, cnfd)
+                        std.sys.Uring.tune_tcp(u, unfd)
+                        std.sys.Uring.push_recv_mshot(mut u, cnfd, tok(next_id, 1)) && std.sys.Uring.push_recv_mshot(mut u, unfd, tok(next_id, 2))
+                    } else { false }
+                    let _ = std.os.into_raw(move cf)
+                    let _ = std.os.into_raw(move uc)
+                    if started {
+                        conns.insert(next_id, URelay {
+                            client: cfd, upstream: ufd,
+                            c2u: std.bytes.Bytes.with_capacity(65536),
+                            u2c: std.bytes.Bytes.with_capacity(65536),
+                            u_sending: false, c_sending: false,
+                            c_eof: false, u_eof: false, u_shut: false, c_shut: false,
+                        })
+                        next_id += 1
+                        accepted += 1
+                    } else {
+                        close_fd(cfd)
+                        close_fd(ufd)
+                    }
+                }
+                if accepted < max_conn { let _ = std.sys.Uring.push_accept(mut u, lfd, ACCEPT_TOKEN) }
+            } else if kind == 1 || kind == 2 {
+                let held = conns.remove(id)
+                let .Some(r) = held else { continue }
+                let src = if kind == 1 { r.client } else { r.upstream }
+                let dst = if kind == 1 { r.upstream } else { r.client }
+                let terminal = (cqe.flags & std.sys.URING_CQE_F_MORE) == 0
+                if cqe.res > 0 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0 {
+                    let bid = (cqe.flags >> 16).to_u16()
+                    if kind == 1 {
+                        std.sys.Uring.copy_buf_into(u, bid, cqe.res.to_u32(), mut r.c2u)
+                    } else {
+                        std.sys.Uring.copy_buf_into(u, bid, cqe.res.to_u32(), mut r.u2c)
+                    }
+                    std.sys.Uring.recycle_buf(mut u, bid)
+                    if kind == 1 && !r.u_sending && r.c2u.len() > 0 {
+                        let df = std.os.from_raw(dst)
+                        let md = std.sys.Net.native_fd(df)
+                        if md is .Some(dnfd) {
+                            let push = std.sys.Uring.push_send(mut u, dnfd, move r.c2u, 0, tok(id, 4))
+                            match move push {
+                                .Queued => { r.u_sending = true; r.c2u = std.bytes.Bytes.new() },
+                                .Empty { r#buf } => { r.c2u = r#buf },
+                                .Full { r#buf } => { r.c2u = r#buf },
+                            }
+                        }
+                        let _ = std.os.into_raw(move df)
+                    } else if kind == 2 && !r.c_sending && r.u2c.len() > 0 {
+                        let df = std.os.from_raw(dst)
+                        let md = std.sys.Net.native_fd(df)
+                        if md is .Some(dnfd) {
+                            let push = std.sys.Uring.push_send(mut u, dnfd, move r.u2c, 0, tok(id, 3))
+                            match move push {
+                                .Queued => { r.c_sending = true; r.u2c = std.bytes.Bytes.new() },
+                                .Empty { r#buf } => { r.u2c = r#buf },
+                                .Full { r#buf } => { r.u2c = r#buf },
+                            }
+                        }
+                        let _ = std.os.into_raw(move df)
+                    }
+                }
+                if cqe.res <= 0 || terminal {
+                    if kind == 1 { r.c_eof = true } else { r.u_eof = true }
+                }
+                if kind == 1 && r.c_eof && !r.u_shut && r.c2u.len() == 0 && !r.u_sending {
+                    r.u_shut = true
+                    shutdown_wr(r.upstream)
+                }
+                if kind == 2 && r.u_eof && !r.c_shut && r.u2c.len() == 0 && !r.c_sending {
+                    r.c_shut = true
+                    shutdown_wr(r.client)
+                }
+                let done = r.c_eof && r.u_eof && r.c2u.len() == 0 && r.u2c.len() == 0 && !r.u_sending && !r.c_sending && r.u_shut && r.c_shut
+                if done {
+                    close_fd(r.client)
+                    close_fd(r.upstream)
+                } else {
+                    conns.insert(id, move r)
+                }
+            } else if kind == 3 || kind == 4 {
+                let held = conns.remove(id)
+                let .Some(r) = held else {
+                    if cqe.has_send_buf { let _ = std.sys.Uring.take_send_buf(mut u) }
+                    continue
+                }
+                let held_buf: Option<std.bytes.Bytes> = if cqe.has_send_buf { .Some(std.sys.Uring.take_send_buf(mut u)) } else { .None }
+                let is_up = kind == 4
+                if cqe.res < 0 {
+                    close_fd(r.client)
+                    close_fd(r.upstream)
+                    continue
+                }
+                if held_buf is .Some(buf) {
+                    if is_up {
+                        r.c2u = buf
+                        r.c2u.consume(cqe.res.to_u64())
+                        r.u_sending = false
+                    } else {
+                        r.u2c = buf
+                        r.u2c.consume(cqe.res.to_u64())
+                        r.c_sending = false
+                    }
+                } else {
+                    if is_up { r.u_sending = false } else { r.c_sending = false }
+                }
+                let dst = if is_up { r.upstream } else { r.client }
+                let df = std.os.from_raw(dst)
+                let md = std.sys.Net.native_fd(df)
+                if md is .Some(dnfd) {
+                    if is_up && !r.u_sending && r.c2u.len() > 0 {
+                        let push = std.sys.Uring.push_send(mut u, dnfd, move r.c2u, 0, tok(id, 4))
+                        match move push {
+                            .Queued => { r.u_sending = true; r.c2u = std.bytes.Bytes.new() },
+                            .Empty { r#buf } => { r.c2u = r#buf },
+                            .Full { r#buf } => { r.c2u = r#buf },
+                        }
+                    } else if !is_up && !r.c_sending && r.u2c.len() > 0 {
+                        let push = std.sys.Uring.push_send(mut u, dnfd, move r.u2c, 0, tok(id, 3))
+                        match move push {
+                            .Queued => { r.c_sending = true; r.u2c = std.bytes.Bytes.new() },
+                            .Empty { r#buf } => { r.u2c = r#buf },
+                            .Full { r#buf } => { r.u2c = r#buf },
+                        }
+                    }
+                }
+                let _ = std.os.into_raw(move df)
+                if r.c_eof && !r.u_shut && r.c2u.len() == 0 && !r.u_sending {
+                    r.u_shut = true
+                    shutdown_wr(r.upstream)
+                }
+                if r.u_eof && !r.c_shut && r.u2c.len() == 0 && !r.c_sending {
+                    r.c_shut = true
+                    shutdown_wr(r.client)
+                }
+                let done = r.c_eof && r.u_eof && r.c2u.len() == 0 && r.u2c.len() == 0 && !r.u_sending && !r.c_sending && r.u_shut && r.c_shut
+                if done {
+                    close_fd(r.client)
+                    close_fd(r.upstream)
+                } else {
+                    conns.insert(id, move r)
+                }
+            }
+        }
+    }
+    // Close any remaining descriptors after the ring cancels its operations.
+    let fds: Vec<i32> = Vec.new()
+    for k in conns.keys_view() {
+        if conns.get_view(k) is .Some(r) {
+            let rr = r
+            fds.push(rr.client)
+            fds.push(rr.upstream)
+        }
+    }
+    std.sys.Uring.close(move u)
+    for fd in move fds { close_fd(fd) }
+    // remove map entries so linear inner buffers are dropped properly
+    let ids: Vec<u64> = Vec.new()
+    for k in conns.keys_view() { ids.push(k) }
+    for id in move ids {
+        let _ = conns.remove(id)
+    }
+    std.sys.Net.close_quiet(move listener)
+    exit_code
+}

@@ -1,0 +1,59 @@
+
+[1mHTTP/1.1 Conformance (RFC 9112)[0m
+
+[1mRequest Line (RFC 9112 S3)[0m
+  [32m✓[0m 1. Simple GET accepted
+  [32m✓[0m 2. POST with Content-Length body
+  [32m✓[0m 3. OPTIONS * request-target accepted
+  [32m✓[0m 4. Absolute-form request-target accepted
+  [32m✓[0m 5. CONNECT authority-form accepted
+  [31m✗[0m 6. Invalid HTTP version rejected
+      [2mExpected 400 or 505, got 502[0m
+  [32m✓[0m 7. Malformed request line rejected
+
+[1mHeaders (RFC 9112 S5)[0m
+  [31m✗[0m 8. Missing Host header rejected
+      [2mExpected 400, got 502[0m
+  [32m✓[0m 9. Duplicate Host rejected
+  [31m✗[0m 10. Invalid Host value rejected
+      [2mExpected 400, got 502[0m
+  [31m✗[0m 11. Invalid header name rejected
+      [2mExpected 400, got 502[0m
+  [31m✗[0m 12. Obsolete line folding rejected
+      [2mExpected 400, got 502[0m
+  [31m✗[0m 13. Space before colon rejected
+      [2mExpected 400, got 502[0m
+  [32m✓[0m 14. Null byte in header rejected
+
+[1mBody (RFC 9112 S6-7)[0m
+  [32m✓[0m 15. Chunked encoding accepted
+  [31m✗[0m 16. Chunked + HTTP/1.0 rejected
+      [2mExpected 400, got 502[0m
+  [31m✗[0m 17. Chunked + Content-Length rejected
+      [2mExpected 400, got 502[0m
+  [32m✓[0m 18. Unknown transfer-coding rejected
+  [32m✓[0m 19. Chunked not-final coding rejected
+  [32m✓[0m 20. Invalid Content-Length rejected
+  [32m✓[0m 21. Conflicting Content-Length rejected
+  [32m✓[0m 22. Invalid chunk-size rejected
+  [32m✓[0m 23. Missing chunk terminator rejected
+  [31m✗[0m 24. Expect: 100-continue handling
+      [2mExpected 100 or immediate 4xx, got 502[0m
+
+[1mResponse Semantics (RFC 9110)[0m
+  [31m✗[0m 25. HEAD response has no body
+      [2mExpected empty body, got 227 bytes[0m
+  [32m✓[0m 26. Error response is self-delimiting
+
+[1mConnection (RFC 9112 S9)[0m
+  [31m✗[0m 27. Keep-alive default (HTTP/1.1)
+      [2mFirst: 502, Second: 0[0m
+  [32m✓[0m 28. Connection: close honored
+  [32m✓[0m 29. HTTP/1.0 closes by default
+
+[1mHardening (Implementation-defined limits)[0m
+  [32m✓[0m 30. Oversized request line
+  [32m✓[0m 31. Header flood
+  [32m✓[0m 32. Oversized header
+
+[31m21/32 passed, 11 failed[0m

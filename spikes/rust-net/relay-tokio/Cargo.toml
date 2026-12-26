@@ -1,0 +1,23 @@
+[package]
+name = "relay-tokio"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "io-util", "macros"] }
+
+[features]
+default = []
+jemalloc = ["dep:tikv-jemallocator"]
+mimalloc = ["dep:mimalloc"]
+
+[dependencies.tikv-jemallocator]
+version = "0.8.0"
+optional = true
+
+[dependencies.mimalloc]
+version = "3.7.3"
+optional = true
+
+[profile.release]
+debug = false

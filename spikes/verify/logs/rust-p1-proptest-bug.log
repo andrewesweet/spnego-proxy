@@ -1,0 +1,27 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running tests/p1_proptest.rs (target/debug/build/verify_spike/ecc53104938ef0bd/out/p1_proptest-ecc53104938ef0bd)
+
+running 1 test
+test p1_property_bug ... FAILED
+
+failures:
+
+---- p1_property_bug stdout ----
+proptest: FileFailurePersistence::SourceParallel set, but failed to find lib.rs or main.rs
+
+thread 'p1_property_bug' (2313045) panicked at tests/p1_proptest.rs:41:1:
+Test failed: cl="1\n0" te="": accepted invalid headers (differing duplicate Content-Length) at tests/p1_proptest.rs:58.
+minimal failing input: cl = "1\n0", te = ""
+	successes: 0
+	local rejects: 0
+	global rejects: 0
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    p1_property_bug
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test p1_proptest`

@@ -1,0 +1,235 @@
+namespace blood_net.graceful
+
+pub const LISTENER: u64 = 9223372036854775808
+const SIGNAL_TOKEN: u64 = 9223372036854775807
+
+pub struct Conn { outbox: std.bytes.Bytes }
+
+pub enum Step { Moved { n: u64 }, Blocked, Ended, Failed }
+
+fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
+fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+fn read_into(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 65536)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+fn write_from(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+fn flush(mut poll: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: Step = loop (at: u64 = 0) {
+        if at == c.outbox.len() { break .Moved(at) }
+        match write_from(fd, c.outbox, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            c.outbox.consume(n)
+            let interest = if c.outbox.len() > 0 { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+            watch(mut poll, fd, interest)
+        },
+        _ => false,
+    }
+}
+
+fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let text = std.sys.Env.var(name) ?? ""
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => fallback, std.Overflow {} => fallback }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Stdio } {
+    let port = env_u64("PORT", 18020).to_u16()
+    let drain_ms = env_u64("DRAIN_MS", 2000)
+    run_loop(port, drain_ms)
+}
+
+fn run_loop(port: u16, drain_ms: u64) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Stdio } {
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 4096 })?
+    } catch { std.sys.IoError { .. } => return 1 }
+    try { std.sys.Net.set_nonblocking(listener, true)? } catch { std.sys.IoError { .. } => {
+        std.sys.Net.close_quiet(move listener)
+        return 1
+    } }
+    let raw_listener = std.os.into_raw(move listener)
+    let listener_open = true
+    let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return 1 }
+    let p = poll
+    if !watch_token(mut p, raw_listener, LISTENER, std.sys.Interest.of(.Readable)) {
+        close_fd(raw_listener)
+        std.sys.Poll.close(mut p) ?? ()
+        return 1
+    }
+    let sigs: Vec<std.sys.Signal> = Vec.new()
+    sigs.push(.Term)
+    sigs.push(.Int)
+    let watcher = try { std.sys.Signals.open(sigs)? } catch { std.sys.IoError { .. } => {
+        close_fd(raw_listener)
+        std.sys.Poll.close(mut p) ?? ()
+        return 1
+    } }
+    let sig_fd_opt = std.sys.Signals.poll_fd(watcher)
+    if sig_fd_opt is .Some(bfd) {
+        let raw = std.os.BorrowedFd.raw_fd(bfd)
+        if !watch_token(mut p, raw, SIGNAL_TOKEN, std.sys.Interest.of(.Readable)) {
+            close_fd(raw_listener)
+            std.sys.Poll.close(mut p) ?? ()
+            std.sys.Signals.close(move watcher) ?? ()
+            return 1
+        }
+    }
+    let conns = Map.new()
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let draining = false
+    let deadline_ns: u64 = 0
+    let exit_code: u8 = 0
+    loop {
+        if draining {
+            if conns.len() == 0 || std.sys.Clock.now() >= deadline_ns { break }
+        }
+        let timeout: Option<u64> = if draining { .Some(deadline_ns - std.sys.Clock.now()) } else { .None }
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut p, mut ready, timeout)?
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                let tok = ev.token.raw
+                if tok == SIGNAL_TOKEN {
+                    loop {
+                        let got = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => .None }
+                        match got {
+                            .None => break,
+                            .Some(sig) => {
+                                if !draining {
+                                    draining = true
+                                    deadline_ns = std.sys.Clock.now() + drain_ms * 1_000_000u64
+                                    std.sys.Poll.deregister(mut p, raw_listener) ?? ()
+                                    close_fd(raw_listener)
+                                    listener_open = false
+                                    std.sys.Stdio.eprintln("{\"event\":\"drain\",\"signal\":\"$sig\"}")
+                                }
+                            },
+                        }
+                    }
+                } else if tok == LISTENER {
+                    if draining { continue }
+                    loop {
+                        let l = std.os.from_raw(raw_listener)
+                        let next: Option<std.os.Fd> = try {
+                            .Some(std.sys.Net.accept_nonblocking(l)?)
+                        } catch { std.sys.IoError { .. } => .None }
+                        let _ = std.os.into_raw(move l)
+                        match next {
+                            .None => break,
+                            .Some(client) => {
+                                let fd = std.os.into_raw(move client)
+                                if watch(mut p, fd, std.sys.Interest.of(.Readable)) {
+                                    conns.insert(fd, Conn { outbox: std.bytes.Bytes.with_capacity(4096) })
+                                } else {
+                                    close_fd(fd)
+                                }
+                            },
+                        }
+                    }
+                } else {
+                    let fd = (tok - 1).to_i32()
+                    if !conns.contains(fd) { continue }
+                    if ev.hangup || ev.error {
+                        let _ = conns.remove(fd)
+                        std.sys.Poll.deregister(mut p, fd) ?? ()
+                        close_fd(fd)
+                        continue
+                    }
+                    let held = conns.remove(fd)
+                    let .Some(c) = held else { continue }
+                    let open = if ev.writable && !ev.readable {
+                        flush(mut p, fd, mut c)
+                    } else {
+                        match read_into(fd, mut c.outbox) {
+                            .Moved(_) => flush(mut p, fd, mut c),
+                            .Blocked => watch(mut p, fd, std.sys.Interest.of(.Readable)),
+                            _ => false,
+                        }
+                    }
+                    if open {
+                        conns.insert(fd, move c)
+                    } else {
+                        std.sys.Poll.deregister(mut p, fd) ?? ()
+                        close_fd(fd)
+                    }
+                }
+            }
+            .None
+        } catch { err => .Some(err) }
+        match failed {
+            .Some(_) => { exit_code = 1; break },
+            .None => continue,
+        }
+    }
+    // close remaining connections on drain timeout
+    let fds: Vec<i32> = Vec.new()
+    for k in conns.keys_view() { fds.push(k) }
+    for fd in move fds {
+        if conns.remove(fd) is .Some(_) {
+            std.sys.Poll.deregister(mut p, fd) ?? ()
+            close_fd(fd)
+        }
+    }
+    if sig_fd_opt is .Some(bfd) {
+        let raw = std.os.BorrowedFd.raw_fd(bfd)
+        std.sys.Poll.deregister(mut p, raw) ?? ()
+    }
+    if listener_open {
+        close_fd(raw_listener)
+    }
+    std.sys.Signals.close(move watcher) ?? ()
+    std.sys.Poll.close(mut p) ?? ()
+    if draining {
+        std.sys.Stdio.eprintln("{\"event\":\"stopped\"}")
+    }
+    exit_code
+}

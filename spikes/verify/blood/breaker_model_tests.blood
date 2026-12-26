@@ -1,0 +1,64 @@
+namespace verify_spike
+
+priv fn model_config(bug: str) -> BreakerModel {
+    if bug == "unserialised" {
+        BreakerModel { k: 4, calls: 2, threshold: 3, max_requests: 1, serialize: false, invariants: 0 }
+    } else if bug == "max2" {
+        BreakerModel { k: 4, calls: 2, threshold: 3, max_requests: 2, serialize: false, invariants: 1 }
+    } else {
+        BreakerModel { k: 4, calls: 2, threshold: 3, max_requests: 1, serialize: true, invariants: 0 }
+    }
+}
+
+test "p2 model breaker good" {
+    let model = model_config("good")
+    let found = verify.spec<BreakerModel, BState, BAct>(model).try_explore(.{ name: "breaker" })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        let _ = std.dbg(states, std.dbg_site())
+        let _ = std.dbg(edges, std.dbg_site())
+        let _ = std.dbg(depth, std.dbg_site())
+        assert states > 0
+        assert edges > states
+    } else {
+        assert false
+    }
+}
+
+test "p2 model breaker unserialised bug" {
+    let model = model_config("unserialised")
+    let found = verify.spec<BreakerModel, BState, BAct>(model).try_explore(.{ name: "breaker-bug" })
+    if found.verdict is verify.Proof.Violated { id, detail, witness, .. } {
+        let _ = std.dbg(id.text(), std.dbg_site())
+        let _ = std.dbg(detail, std.dbg_site())
+        if witness is verify.Witness.Trace { steps, .. } {
+            let _ = std.dbg(steps.len(), std.dbg_site())
+            let names: Vec<str> = []
+            for a in steps {
+                names.push(b_name(a))
+            }
+            let _ = std.dbg(std.text.join(names, ", "), std.dbg_site())
+        }
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "p2 model breaker max2 bug" {
+    let model = model_config("max2")
+    let found = verify.spec<BreakerModel, BState, BAct>(model).try_explore(.{ name: "breaker-bug" })
+    if found.verdict is verify.Proof.Violated { id, detail, witness, .. } {
+        let _ = std.dbg(id.text(), std.dbg_site())
+        let _ = std.dbg(detail, std.dbg_site())
+        if witness is verify.Witness.Trace { steps, .. } {
+            let names: Vec<str> = []
+            for a in steps {
+                names.push(b_name(a))
+            }
+            let _ = std.dbg(std.text.join(names, ", "), std.dbg_site())
+        }
+        assert true
+    } else {
+        assert false
+    }
+}

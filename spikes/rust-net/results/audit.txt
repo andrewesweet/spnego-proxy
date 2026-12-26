@@ -1,0 +1,50 @@
+== relay-tokio cargo audit
+    Fetching advisory database from `https://github.com/RustSec/advisory-db.git`
+      Loaded 1691 security advisories (from ~/.cargo/advisory-db)
+    Updating crates.io index
+    Scanning Cargo.lock for vulnerabilities (24 crate dependencies)
+cargo_audit_exit=0
+== relay-tokio cargo deny check advisories
+2026-12-26 00:25:38 [WARN] unable to find a config path, falling back to default config
+advisories ok
+cargo_deny_advisories_exit=0
+== relay-blocking cargo audit
+    Fetching advisory database from `https://github.com/RustSec/advisory-db.git`
+      Loaded 1691 security advisories (from ~/.cargo/advisory-db)
+    Updating crates.io index
+    Scanning Cargo.lock for vulnerabilities (2 crate dependencies)
+cargo_audit_exit=0
+== relay-blocking cargo deny check advisories
+2026-12-26 00:25:39 [WARN] unable to find a config path, falling back to default config
+advisories ok
+cargo_deny_advisories_exit=0
+== relay-compio cargo audit
+    Fetching advisory database from `https://github.com/RustSec/advisory-db.git`
+      Loaded 1691 security advisories (from ~/.cargo/advisory-db)
+    Updating crates.io index
+    Scanning Cargo.lock for vulnerabilities (82 crate dependencies)
+cargo_audit_exit=0
+== relay-compio cargo deny check advisories
+2026-12-26 00:25:41 [WARN] unable to find a config path, falling back to default config
+advisories ok
+cargo_deny_advisories_exit=0
+== relay-epoll cargo audit
+    Fetching advisory database from `https://github.com/RustSec/advisory-db.git`
+      Loaded 1691 security advisories (from ~/.cargo/advisory-db)
+    Updating crates.io index
+    Scanning Cargo.lock for vulnerabilities (2 crate dependencies)
+cargo_audit_exit=0
+== relay-epoll cargo deny check advisories
+2026-12-26 00:25:42 [WARN] unable to find a config path, falling back to default config
+advisories ok
+cargo_deny_advisories_exit=0
+== http-probe cargo audit
+    Fetching advisory database from `https://github.com/RustSec/advisory-db.git`
+      Loaded 1691 security advisories (from ~/.cargo/advisory-db)
+    Updating crates.io index
+    Scanning Cargo.lock for vulnerabilities (29 crate dependencies)
+cargo_audit_exit=0
+== http-probe cargo deny check advisories
+2026-12-26 00:25:43 [WARN] unable to find a config path, falling back to default config
+advisories ok
+cargo_deny_advisories_exit=0

@@ -1,0 +1,10 @@
+fuzz: elapsed: 0s, gathering baseline coverage: 0/27 completed
+failure while testing seed corpus entry: FuzzFraming/e32e758e8acc7392
+fuzz: elapsed: 0s, gathering baseline coverage: 8/27 completed
+--- FAIL: FuzzFraming (0.03s)
+    --- FAIL: FuzzFraming (0.00s)
+        framing_test.go:119: cl="0,01" te="": accepted invalid headers (differing duplicate Content-Length)
+    
+FAIL
+exit status 1
+FAIL	verify_spike	0.037s

@@ -1,0 +1,106 @@
+namespace verify_spike
+
+priv fn draw_cl_line(mut t: std.Tape) -> str {
+    let k: u64 = t.pick(10)
+    match k {
+        0 => "0",
+        1 => "1",
+        2 => "5",
+        3 => "7",
+        4 => "5,5",
+        5 => "5,7",
+        6 => "+5",
+        7 => " 5",
+        8 => "abc",
+        _ => "18446744073709551616",
+    }
+}
+
+priv fn draw_te_line(mut t: std.Tape) -> str {
+    let k: u64 = t.pick(8)
+    match k {
+        0 => "chunked",
+        1 => "gzip, chunked",
+        2 => "gzip",
+        3 => "chunked, gzip",
+        4 => "chunked, chunked",
+        5 => " chunked ",
+        6 => "Chunked",
+        _ => "identity",
+    }
+}
+
+priv fn draw_case(mut t: std.Tape) -> (str, str) {
+    let cl_parts: Vec<str> = []
+    let cn: u64 = t.pick(4)
+    for _i in 0..cn {
+        cl_parts.push(draw_cl_line(mut t))
+    }
+    let te_parts: Vec<str> = []
+    let tn: u64 = t.pick(4)
+    for _i in 0..tn {
+        te_parts.push(draw_te_line(mut t))
+    }
+    (std.text.join(cl_parts, "\n"), std.text.join(te_parts, "\n"))
+}
+
+test "p1 table good" {
+    assert decide("", "", false) == Framing.Absent
+    assert decide("5", "", false) == Framing.Length(5)
+    assert decide("5\n5", "", false) == Framing.Length(5)
+    assert decide("5,5", "", false) == Framing.Length(5)
+    assert decide("5, 5", "", false) == Framing.Bad
+    assert decide("5\n7", "", false) == Framing.Bad
+    assert decide("+5", "", false) == Framing.Bad
+    assert decide("-1", "", false) == Framing.Bad
+    assert decide(" 5", "", false) == Framing.Bad
+    assert decide("5 ", "", false) == Framing.Bad
+    assert decide("18446744073709551616", "", false) == Framing.Bad
+    assert decide("", "chunked", false) == Framing.Chunked
+    assert decide("", "gzip, chunked", false) == Framing.Chunked
+    assert decide("", "chunked, gzip", false) == Framing.Bad
+    assert decide("", "chunked, chunked", false) == Framing.Bad
+    assert decide("5", "chunked", false) == Framing.Bad
+}
+
+test "p1 property good" {
+    verify.property(seed: 7, trials: 400) { mut t =>
+        let pair = draw_case(mut t)
+        let cl = pair.0
+        let te = pair.1
+        let msg = decide_ok(cl, te, false)
+        if msg != "" {
+            let _ = std.dbg(cl.clone(), std.dbg_site())
+            let _ = std.dbg(te.clone(), std.dbg_site())
+            let _ = std.dbg(msg.clone(), std.dbg_site())
+        }
+        msg == ""
+    }
+}
+
+test "p1 property bug" {
+    verify.property(seed: 7, trials: 400) { mut t =>
+        let pair = draw_case(mut t)
+        let cl = pair.0
+        let te = pair.1
+        let msg = decide_ok(cl, te, true)
+        if msg != "" {
+            let _ = std.dbg(cl.clone(), std.dbg_site())
+            let _ = std.dbg(te.clone(), std.dbg_site())
+            let _ = std.dbg(msg.clone(), std.dbg_site())
+        }
+        msg == ""
+    }
+}
+
+test "p1 fuzz good" (seed: u64, mut t: std.Tape) {
+    let pair = draw_case(mut t)
+    let msg = decide_ok(pair.0, pair.1, false)
+    assert msg == ""
+}
+
+test "p1 fuzz bug" (seed: u64, mut t: std.Tape) {
+    let pair = draw_case(mut t)
+    let msg = decide_ok(pair.0, pair.1, true)
+    assert msg == ""
+}

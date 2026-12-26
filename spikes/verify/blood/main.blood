@@ -1,0 +1,2 @@
+namespace verify_spike
+pub fn main() -> u8 { 0 }

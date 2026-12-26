@@ -1,0 +1,12 @@
+label	runs	median	min	max	remaining_bytes
+tokio-mt	5	834.40	681.18	1074.09	0
+tokio-ct	5	874.91	701.52	1293.96	0
+tokio-jemalloc	5	837.84	779.55	986.32	0
+tokio-mimalloc	5	916.08	747.15	1011.16	0
+tokio-native	5	827.27	693.41	926.33	0
+tokio-pgo	5	895.36	504.72	1035.35	0
+blocking	5	840.27	771.04	980.57	0
+epoll	5	859.52	656.43	968.33	0
+compio	5	898.83	790.71	928.28	0
+blocking-splice	5	993.49	669.23	1038.06	0
+compio-splice	5	739.66	560.68	980.57	0

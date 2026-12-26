@@ -1,0 +1,11 @@
+namespace blood_net.stats
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        let w = std.tasks.Tasks.width()
+        let c = std.tasks.Tasks.carrier_limit()
+        let s = "width=$w carrier_limit=$c\n"
+        let _ = try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+    }
+    0
+}

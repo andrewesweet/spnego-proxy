@@ -1,0 +1,24 @@
+namespace verify_spike
+
+/// Contract demonstration: requires and ensures are checked at run time.
+pub fn half(x: u64) -> u64 requires x % 2 == 0 {
+    x / 2
+}
+
+pub fn broken_ensures(x: u64) -> u64 ensures { r => r > x } {
+    x
+}
+
+test "contract good" {
+    assert half(4) == 2
+}
+
+test "contract requires runtime trap" {
+    let _ = half(3)
+    assert false
+}
+
+test "contract ensures runtime trap" {
+    let _ = broken_ensures(1)
+    assert false
+}

@@ -1,0 +1,8 @@
+=== RUN   TestBreakerBug
+    breaker_test.go:84: stats: badLogins=8 probes=2 peakHalf=2 startedOpen=false state=1
+    breaker_test.go:84: broken invariants: KDCFailuresBounded, SingleProbe
+    breaker_test.go:85: bug "max2" detected by invariant(s): KDCFailuresBounded, SingleProbe
+--- FAIL: TestBreakerBug (0.00s)
+FAIL
+FAIL	verify_spike	0.012s
+FAIL

@@ -1,0 +1,20 @@
+[package]
+name = "relay-compio"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+compio = { version = "0.19.2", default-features = false, features = ["runtime", "io-uring", "net"] }
+libc = { version = "0.2.192", optional = true }
+
+[features]
+splice = ["dep:libc"]
+
+[[bin]]
+name = "relay-compio"
+path = "src/main.rs"
+
+[[bin]]
+name = "relay-compio-splice"
+path = "src/bin/relay-compio-splice.rs"
+required-features = ["splice"]

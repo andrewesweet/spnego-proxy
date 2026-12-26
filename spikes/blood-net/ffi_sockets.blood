@@ -1,0 +1,120 @@
+namespace blood_net.ffi_sockets
+
+@repr(C) @derive(Copy)
+pub struct I32Box { pub v: i32 }
+
+@repr(C) @derive(Copy)
+pub struct U32Box { pub v: u32 }
+
+@repr(C) @derive(Copy)
+pub struct Timeval { pub sec: i64, pub usec: i64 }
+
+extern service Posix {
+    fn setsockopt_int(fd: i32, level: i32, optname: i32, optval: I32Box, optlen: u32) -> i32 = "setsockopt";
+    fn setsockopt_tv(fd: i32, level: i32, optname: i32, optval: Timeval, optlen: u32) -> i32 = "setsockopt";
+    fn getsockopt_int(fd: i32, level: i32, optname: i32, mut optval: I32Box, mut optlen: U32Box) -> i32 = "getsockopt";
+    fn accept4(fd: i32, addr: Option<std.ffi.Ptr<u8>>, addrlen: Option<std.ffi.Ptr<u32>>, flags: i32) -> i32 = "accept4";
+    fn pipe2(@ptr mut fds: [i32], flags: i32) -> i32 = "pipe2";
+    fn splice(fd_in: i32, off_in: Option<std.ffi.MutPtr<i64>>, fd_out: i32, off_out: Option<std.ffi.MutPtr<i64>>, len: u64, flags: u32) -> i64 = "splice";
+}
+
+const SOL_SOCKET: i32 = 1
+const IPPROTO_TCP: i32 = 6
+const SO_KEEPALIVE: i32 = 9
+const SO_RCVTIMEO: i32 = 20
+const TCP_NODELAY: i32 = 1
+const TCP_KEEPIDLE: i32 = 4
+const TCP_KEEPINTVL: i32 = 5
+const TCP_KEEPCNT: i32 = 6
+const SOCK_NONBLOCK: i32 = 0x800
+const SOCK_CLOEXEC: i32 = 0x80000
+
+fn get_int(fd: i32, level: i32, opt: i32) -> i32 needs { Posix } {
+    let val = I32Box { v: 0 }
+    let len = U32Box { v: 4 }
+    let rc = Posix.getsockopt_int(fd, level, opt, mut val, mut len)
+    if rc < 0 { -9999 } else { val.v }
+}
+
+fn set_int(fd: i32, level: i32, opt: i32, value: i32) -> i32 needs { Posix } {
+    let val = I32Box { v: value }
+    Posix.setsockopt_int(fd, level, opt, val, 4)
+}
+
+fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+fn client_task(port: u16, send_text: bool) needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { std.sys.IoError { .. } => return }
+    if send_text {
+        std.sys.Net.send(fd, b"splice") catch { std.sys.IoError { .. } => () }
+    }
+    std.sys.Clock.sleep(std.time.millis(250))
+    std.sys.Net.close_quiet(fd)
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+    provide { Posix } {
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(18060), std.sys.ListenOptions { backlog: 16 })?
+    } catch { std.sys.IoError { .. } => return 1 }
+    let raw_listener = std.os.into_raw(move listener)
+    defer close_fd(raw_listener)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let t = fork { client_task(18060, false) }
+            let lf = std.os.from_raw(raw_listener)
+            let client = try { std.sys.Net.accept(lf)? } catch { std.sys.IoError { .. } => {
+                let _ = std.os.into_raw(move lf)
+                let _ = std.tasks.Task.join_ok(move t)
+                return 1
+            } }
+            let _ = std.os.into_raw(move lf)
+            let raw = std.os.into_raw(move client)
+            let nodelay = get_int(raw, IPPROTO_TCP, TCP_NODELAY)
+            let ka_rc = set_int(raw, SOL_SOCKET, SO_KEEPALIVE, 1)
+            let ki_rc = set_int(raw, IPPROTO_TCP, TCP_KEEPIDLE, 7)
+            let kv_rc = set_int(raw, IPPROTO_TCP, TCP_KEEPINTVL, 5)
+            let kc_rc = set_int(raw, IPPROTO_TCP, TCP_KEEPCNT, 3)
+            let tv = Timeval { sec: 0, usec: 150000 }
+            let to_rc = Posix.setsockopt_tv(raw, SOL_SOCKET, SO_RCVTIMEO, tv, 16)
+            let ka = get_int(raw, SOL_SOCKET, SO_KEEPALIVE)
+            let ki = get_int(raw, IPPROTO_TCP, TCP_KEEPIDLE)
+            let kv = get_int(raw, IPPROTO_TCP, TCP_KEEPINTVL)
+            let kc = get_int(raw, IPPROTO_TCP, TCP_KEEPCNT)
+            let f = std.os.from_raw(raw)
+            let buf = std.bytes.Bytes.with_capacity(64)
+            let t0 = std.perf.now_ns()
+            let recv_failed = try {
+                let _ = std.sys.Net.recv_upto(f, mut buf, 64)?
+                false
+            } catch { std.sys.IoError { .. } => true }
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            let _ = std.os.into_raw(move f)
+            let s = "tcp_nodelay=$nodelay keepalive_set=$ka_rc/$ki_rc/$kv_rc/$kc_rc timeval_set=$to_rc keepalive=$ka idle=$ki intvl=$kv cnt=$kc recv_timeout_hit=$recv_failed elapsed_ms=$elapsed_ms\n"
+            std.sys.Stdio.write_out(s) catch { std.sys.IoError { .. } => () }
+            close_fd(raw)
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+        scope {
+            let t2 = fork { client_task(18060, true) }
+            std.sys.Clock.sleep(std.time.millis(100))
+            let cfd = Posix.accept4(raw_listener, Option<std.ffi.Ptr<u8>>.None, Option<std.ffi.Ptr<u32>>.None, SOCK_NONBLOCK | SOCK_CLOEXEC)
+            let pipe_fds: [i32; 2] = [0, 0]
+            let prc = Posix.pipe2(mut pipe_fds, 0)
+            let src = Posix.splice(cfd, Option<std.ffi.MutPtr<i64>>.None, pipe_fds[1], Option<std.ffi.MutPtr<i64>>.None, 6, 0)
+            let s2 = "accept4_fd=$cfd pipe2_rc=$prc splice_rc=$src\n"
+            std.sys.Stdio.write_out(s2) catch { std.sys.IoError { .. } => () }
+            if prc == 0 {
+                close_fd(pipe_fds[0])
+                close_fd(pipe_fds[1])
+            }
+            if cfd >= 0 { close_fd(cfd) }
+            let _ = std.tasks.Task.join_ok(move t2)
+        }
+    }
+    }
+    0
+}

@@ -1,0 +1,150 @@
+namespace tlsspike
+
+/// Trust roots supplied directly from a PEM string (the spike's custom CA). The built-in
+/// std.sys.TlsRoots.Live reads machine roots only and ignores SSL_CERT_FILE, so an override
+/// is needed for a private CA.
+priv layer PemRoots(pem: str): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let v = std.bytes.of_str(pem)
+        std.sys.RootSource.Pem { bytes: std.bytes.Bytes.from_vec(move v) }
+    }
+}
+
+priv fn make_seed() -> [u8; 32] needs { std.sys.Random } {
+    let v: Vec<u8> = std.sys.Random.bytes(32) ?? []
+    tls.array32(v.view_of())
+}
+
+priv fn parse_port(s: str) -> u16 {
+    (std.num.parse_u64(s) ?? 0).to_u16()
+}
+
+priv fn tls_roundtrip(mode: str, port: u16, ca_path: str) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    let pem_bytes = std.sys.Fs.read_regular_bounded(ca_path, 65536) ?? std.bytes.Bytes.new()
+    let roots_res: Result<tls.TrustStore, tls.Error> = try {
+        tls.TrustStore.from_pem(pem_bytes.view_of())?
+    }
+    let roots = match move roots_res {
+        .Ok(r) => r
+        .Err(e) => return "FAILED: ca parse: $e",
+    }
+    let name = if mode == "tls-mismatch" { "wrong.example" } else { "localhost" }
+    let cfg = tls.ClientConfig {
+        server_name: tls.ServerName.Dns { name },
+        roots,
+    }
+    let fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+    } catch {
+        _ => return "FAILED: tcp connect",
+    }
+    let nb_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    }
+    match nb_res {
+        .Ok(_) => ()
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return "FAILED: nonblocking"
+        }
+    }
+    let hs = tls.io.Handshake.client_manual(move cfg, move fd, make_seed(), std.sys.Clock.wall())
+    let outcome: Result<tls.io.Stream, tls.Error> = try {
+        loop (cur: tls.io.Handshake = hs) {
+            match cur.advance()? {
+                .Open { stream } => break stream,
+                .Waiting { hs: next } => {
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    continue(next)
+                }
+            }
+        }
+    }
+    let stream = match outcome {
+        .Ok(s) => s
+        .Err(e) => return "FAILED: $e",
+    }
+    let req = "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n"
+    let (stream, flow) = stream.write(std.bytes.of_str(req).view_of())
+    match flow {
+        .Moved { .. } => ()
+        .Failed { error } => {
+            stream.close()
+            return "FAILED: write $error"
+        }
+        _ => {
+            stream.close()
+            return "FAILED: write blocked"
+        }
+    }
+    let plain = std.bytes.Bytes.with_capacity(4096)
+    let (stream, flow) = loop (cur: tls.io.Stream = stream) {
+        let (next, fl) = cur.read(mut plain)
+        match fl {
+            .Blocked => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next)
+            }
+            _ => break (next, fl)
+        }
+    }
+    stream.close()
+    match flow {
+        .Moved { n } => {
+            let text = std.text.from_utf8_lossy(plain.view_of())
+            let head = if text.len() > 40 { text[0..40].clone() } else { text.clone() }
+            "OK tls bytes=$n head=${head.trim().replace("\r", " ").replace("\n", " ")}"
+        }
+        .Ended => "OK tls ended",
+        .Failed { error } => "FAILED: read $error",
+        _ => "FAILED: read blocked",
+    }
+}
+
+priv fn http_fetch(mode: str, port: u16) -> str needs { http.Client } {
+    let url = if mode == "http-mismatch" {
+        "https://127.0.0.1:${port}/"
+    } else {
+        "https://localhost:${port}/"
+    }
+    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: 5000 })
+    let res: Result<http.ClientResponse, http.ClientError> = try {
+        http.Client.execute(req)?
+    }
+    match move res {
+        .Ok(resp) => {
+            let body = resp.text() ?? ""
+            let head = if body.len() > 30 { body[0..30].clone() } else { body.clone() }
+            "OK http status=${resp.status} bytes=${resp.bytes().len()} body=${head.trim().replace("\n", " ")}"
+        }
+        .Err(err) => "FAILED: $err",
+    }
+}
+
+pub fn main() needs { std.sys.Env } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 3 {
+            std.sys.Stdio.write_out("usage: mode port ca.pem\n")?
+            return
+        }
+        let mode = args[0].clone()
+        let port = parse_port(args[1])
+        let ca_path = args[2].clone()
+        let out = if mode == "http-custom" || mode == "http-mismatch" {
+            let pem_str = std.sys.Fs.read_text(ca_path) ?? ""
+            provide {
+                http.DnsLookup,
+                PemRoots(pem_str),
+                http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true }),
+            } {
+                http_fetch(mode, port)
+            }
+        } else {
+            tls_roundtrip(mode, port, ca_path)
+        }
+        std.sys.Stdio.write_out("${out}\n")?
+    }
+}

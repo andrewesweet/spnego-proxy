@@ -1,0 +1,320 @@
+namespace blood_net.relay_poll
+
+pub const LISTENER: u64 = 9223372036854775808
+const HIGH_WATER: u64 = 131072
+
+pub struct Relay {
+    client: i32,
+    upstream: i32,
+    connected: bool,
+    c_eof: bool,
+    u_eof: bool,
+    c2u: std.bytes.Bytes,
+    u2c: std.bytes.Bytes,
+}
+
+pub enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
+fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+fn shutdown_wr(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    try { std.sys.Net.shutdown_write(f)? } catch { std.sys.IoError { .. } => () }
+    let _ = std.os.into_raw(move f)
+}
+
+fn read_into(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 65536)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+fn write_from(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+fn flush(fd: i32, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let ok: bool = loop {
+        if buf.len() == 0 { break true }
+        match write_from(fd, buf, 0) {
+            .Moved(n) => {
+                buf.consume(n)
+                continue
+            },
+            .Blocked => break true,
+            _ => break false,
+        }
+    }
+    ok
+}
+
+fn combine_interest(want_read: bool, want_write: bool) -> Option<std.sys.Interest> {
+    if want_read && want_write {
+        .Some(std.sys.Interest.of(.Readable).with(.Writable))
+    } else if want_read {
+        .Some(std.sys.Interest.of(.Readable))
+    } else if want_write {
+        .Some(std.sys.Interest.of(.Writable))
+    } else {
+        .None
+    }
+}
+
+fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let text = std.sys.Env.var(name) ?? ""
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => fallback, std.Overflow {} => fallback }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Poll, std.sys.Net } {
+    let port = env_u64("PORT", 18010).to_u16()
+    let upstream_port = env_u64("UPSTREAM_PORT", 18011).to_u16()
+    let max_conn = env_u64("MAX_CONN", 1000000)
+    run_loop(port, upstream_port, max_conn)
+}
+
+fn run_loop(port: u16, upstream_port: u16, max_conn: u64) -> u8 needs { std.sys.Poll, std.sys.Net } {
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 4096 })?
+    } catch { std.sys.IoError { .. } => return 1 }
+    try { std.sys.Net.set_nonblocking(listener, true)? } catch { std.sys.IoError { .. } => {
+        std.sys.Net.close_quiet(move listener)
+        return 1
+    } }
+    let raw_listener = std.os.into_raw(move listener)
+    defer close_fd(raw_listener)
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch { std.sys.IoError { .. } => return 1 }
+    let p = poll
+    if !watch_token(mut p, raw_listener, LISTENER, std.sys.Interest.of(.Readable)) {
+        std.sys.Poll.close(mut p) ?? ()
+        return 1
+    }
+    let conns: Map<u64, Relay> = Map.new()
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let accepted: u64 = 0
+    let next_id: u64 = 1
+    let listener_watched: bool = true
+    let exit_code: u8 = 0
+    let upstream_addr = std.sys.SocketAddr.localhost(upstream_port)
+    loop {
+        if accepted >= max_conn && conns.len() == 0 { break }
+        if accepted >= max_conn && listener_watched {
+            std.sys.Poll.deregister(mut p, raw_listener) ?? ()
+            listener_watched = false
+        }
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut p, mut ready, .None)?
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                let token = ev.token.raw
+                if token == LISTENER {
+                    loop {
+                        let l = std.os.from_raw(raw_listener)
+                        let next: Option<std.os.Fd> = try {
+                            .Some(std.sys.Net.accept_nonblocking(l)?)
+                        } catch { std.sys.IoError { .. } => .None }
+                        let _ = std.os.into_raw(move l)
+                        match next {
+                            .None => break,
+                            .Some(client) => {
+                                let cfd = std.os.into_raw(move client)
+                                let started = std.sys.Net.connect_start(upstream_addr) catch {
+                                    std.sys.IoError { .. } => {
+                                        close_fd(cfd)
+                                        continue
+                                    }
+                                }
+                                let (ufd, connected) = match started {
+                                    .Connected { fd } => (std.os.into_raw(move fd), true),
+                                    .InProgress { fd } => (std.os.into_raw(move fd), false),
+                                }
+                                let id = next_id
+                                next_id += 1
+                                let r = Relay {
+                                    client: cfd, upstream: ufd, connected,
+                                    c_eof: false, u_eof: false,
+                                    c2u: std.bytes.Bytes.with_capacity(65536),
+                                    u2c: std.bytes.Bytes.with_capacity(65536),
+                                }
+                                conns.insert(id, r)
+                                accepted += 1
+                                update_interest(mut p, id, mut conns)
+                            },
+                        }
+                    }
+                } else {
+                    let id = token >> 1
+                    let side = token & 1
+                    let held = conns.remove(id)
+                    let .Some(r) = held else { continue }
+                    handle_event(mut p, id, side, move r, ev, mut conns)
+                }
+            }
+            .None
+        } catch { err => .Some(err) }
+        match failed {
+            .Some(_) => { exit_code = 1; break },
+            .None => continue,
+        }
+    }
+    // close any remaining connections
+    let ids: Vec<u64> = Vec.new()
+    for k in conns.keys_view() { ids.push(k) }
+    for id in move ids {
+        if conns.remove(id) is .Some(r) {
+            std.sys.Poll.deregister(mut p, r.client) ?? ()
+            std.sys.Poll.deregister(mut p, r.upstream) ?? ()
+            close_fd(r.client)
+            close_fd(r.upstream)
+        }
+    }
+    std.sys.Poll.close(mut p) ?? ()
+    exit_code
+}
+
+fn update_interest(mut poll: std.sys.Poller, id: u64, mut conns: Map<u64, Relay>) needs { std.sys.Poll } {
+    let held = conns.remove(id)
+    let .Some(r) = held else { return }
+    update_one(mut poll, id, r, 0)
+    update_one(mut poll, id, r, 1)
+    conns.insert(id, move r)
+}
+
+fn update_one(mut poll: std.sys.Poller, id: u64, r: Relay, side: u64) needs { std.sys.Poll } {
+    let fd = if side == 0 { r.client } else { r.upstream }
+    let want_read = if side == 0 {
+        r.connected && !r.c_eof && r.c2u.len() < HIGH_WATER
+    } else {
+        r.connected && !r.u_eof && r.u2c.len() < HIGH_WATER
+    }
+    let want_write = if side == 0 {
+        r.u2c.len() > 0
+    } else {
+        !r.connected || r.c2u.len() > 0
+    }
+    match combine_interest(want_read, want_write) {
+        .Some(interest) => { let _ = watch_token(mut poll, fd, (id << 1) | side, interest) },
+        .None => { std.sys.Poll.deregister(mut poll, fd) ?? () },
+    }
+}
+
+fn close_relay(mut poll: std.sys.Poller, r: Relay) needs { std.sys.Poll, std.sys.Net } {
+    std.sys.Poll.deregister(mut poll, r.client) ?? ()
+    std.sys.Poll.deregister(mut poll, r.upstream) ?? ()
+    close_fd(r.client)
+    close_fd(r.upstream)
+}
+
+fn handle_event(mut poll: std.sys.Poller, id: u64, side: u64, move r: Relay, ev: std.sys.PollEvent, mut conns: Map<u64, Relay>) needs { std.sys.Poll, std.sys.Net } {
+    let dead = false
+    if !r.connected {
+        let f = std.os.from_raw(r.upstream)
+        let ok: bool = try {
+            std.sys.Net.connect_finish(f)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let _ = std.os.into_raw(move f)
+        if ok {
+            r.connected = true
+        } else {
+            dead = true
+        }
+    }
+    if dead {
+        close_relay(mut poll, r)
+        return
+    }
+    // client side event
+    if side == 0 {
+        if r.connected && ev.writable && r.u2c.len() > 0 {
+            if !flush(r.client, mut r.u2c) { dead = true }
+        }
+        if !dead && r.connected && !r.c_eof && (ev.readable || ev.hangup || ev.error) && r.c2u.len() < HIGH_WATER {
+            match read_into(r.client, mut r.c2u) {
+                .Moved(_) => {
+                    if !flush(r.upstream, mut r.c2u) { dead = true }
+                },
+                .Ended => {
+                    r.c_eof = true
+                    shutdown_wr(r.upstream)
+                },
+                .Blocked => {
+                    if ev.hangup || ev.error { dead = true }
+                },
+                .Failed => { dead = true },
+            }
+        }
+    } else {
+        if r.connected && ev.writable && r.c2u.len() > 0 {
+            if !flush(r.upstream, mut r.c2u) { dead = true }
+        }
+        if !dead && r.connected && !r.u_eof && (ev.readable || ev.hangup || ev.error) && r.u2c.len() < HIGH_WATER {
+            match read_into(r.upstream, mut r.u2c) {
+                .Moved(_) => {
+                    if !flush(r.client, mut r.u2c) { dead = true }
+                },
+                .Ended => {
+                    r.u_eof = true
+                    shutdown_wr(r.client)
+                },
+                .Blocked => {
+                    if ev.hangup || ev.error { dead = true }
+                },
+                .Failed => { dead = true },
+            }
+        }
+    }
+    if !dead && r.c_eof && r.u_eof && r.c2u.len() == 0 && r.u2c.len() == 0 {
+        close_relay(mut poll, r)
+        return
+    }
+    if dead {
+        close_relay(mut poll, r)
+        return
+    }
+    // update interests on both sides
+    update_one(mut poll, id, r, 0)
+    update_one(mut poll, id, r, 1)
+    conns.insert(id, move r)
+}

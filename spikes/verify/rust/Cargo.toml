@@ -1,0 +1,19 @@
+[package]
+name = "verify_spike"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+loom = ["dep:loom"]
+shuttle = ["dep:shuttle"]
+
+[dependencies]
+loom = { version = "0.7", optional = true }
+shuttle = { version = "0.9", optional = true }
+
+[dev-dependencies]
+proptest = "1"
+arbitrary = { version = "1", features = ["derive"] }
+
+[profile.release]
+debug = true

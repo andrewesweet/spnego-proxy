@@ -1,0 +1,103 @@
+namespace blood_net.workers
+
+fn worker(port: u16, move counter: Shared<Atomic<u64>>, move ids: Shared<Mutex<Vec<u64>>>) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let listener_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { reuse_addr: true, reuse_port: true, backlog: 16 })?)
+    } catch { std.sys.IoError { .. } => .None }
+    match move listener_opt {
+        .None => (),
+        .Some(listener) => {
+            let nb_ok: bool = try {
+                std.sys.Net.set_nonblocking(listener, true)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            let lraw = std.os.into_raw(move listener)
+            if nb_ok {
+                let poll_opt: Option<std.sys.Poller> = try {
+                    .Some(std.sys.Poll.open()?)
+                } catch { std.sys.IoError { .. } => .None }
+                match move poll_opt {
+                    .None => (),
+                    .Some(poll) => {
+                        let p = poll
+                        let reg_ok: bool = try {
+                            std.sys.Poll.register(mut p, lraw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+                            true
+                        } catch { std.sys.IoError { .. } => false }
+                        if reg_ok {
+                            let ready = Vec.with_capacity(8)
+                            let n = try { std.sys.Poll.wait(mut p, mut ready, .Some(5_000_000_000u64))? } catch { std.sys.IoError { .. } => 0 }
+                            if n > 0 {
+                                let lf = std.os.from_raw(lraw)
+                                let client_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+                                let _ = std.os.into_raw(move lf)
+                                match move client_opt {
+                                    .None => (),
+                                    .Some(client) => {
+                                        let inbuf = std.bytes.Bytes.with_capacity(64)
+                                        let _ = try { std.sys.Net.recv_upto(client, mut inbuf, 64)? } catch { std.sys.IoError { .. } => 0 }
+                                        let out = std.bytes.Bytes.new()
+                                        out.push_str("pong:")
+                                        out.push_bytes(inbuf.view_of())
+                                        let _ = try { std.sys.Net.send(client, out.view_of())? } catch { std.sys.IoError { .. } => () }
+                                        std.sys.Net.close_quiet(move client)
+                                        std.sync.Shared.with(counter, { a => let _ = a.fetch_add(1u64, .SeqCst) })
+                                        std.sync.Shared.with_mutex(ids, { mut v => v.push(std.perf.thread_id()) })
+                                    },
+                                }
+                            }
+                        }
+                        std.sys.Poll.close(mut p) ?? ()
+                    },
+                }
+            }
+            std.sys.Net.close_quiet(std.os.from_raw(lraw))
+        },
+    }
+    Shared.release_atomic(move counter)
+    std.sync.Shared.release_mutex(move ids)
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+    provide { std.tasks.PoolTasks } {
+        let counter = Shared.new_atomic<u64>(0)
+        let ids = Shared.new_mutex<Vec<u64>>(Vec.new())
+        scope {
+            let t1 = fork { worker(18071, counter.share(), ids.share()) }
+            let t2 = fork { worker(18072, counter.share(), ids.share()) }
+            let t3 = fork { worker(18073, counter.share(), ids.share()) }
+            let t4 = fork { worker(18074, counter.share(), ids.share()) }
+            std.sys.Clock.sleep(std.time.millis(100))
+            let good: u64 = 0
+            for i in 1..=4u16 {
+                let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(18070u16 + i), .None) catch { std.sys.IoError { .. } => continue }
+                let msg = "ping$i"
+                std.sys.Net.send(c, msg) catch { std.sys.IoError { .. } => () }
+                let buf = std.bytes.Bytes.with_capacity(64)
+                let _ = std.sys.Net.recv_upto(c, mut buf, 64) catch { std.sys.IoError { .. } => 0 }
+                let text = buf.to_str() catch { std.Malformed { .. } => "" }
+                if text == "pong:$msg" { good += 1 }
+                std.sys.Net.close_quiet(move c)
+            }
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move t2)
+            std.tasks.Task.join_ok(move t3)
+            std.tasks.Task.join_ok(move t4)
+            let total = Shared.with(counter, { a => a.load(.SeqCst) })
+            let n = Shared.with_mutex(ids, { v => v.len() })
+            let unique = Shared.with_mutex(ids, { v => {
+                v.sort()
+                let u: u64 = if v.len() == 0 { 0 } else { 1 }
+                for j in 1..v.len() {
+                    if v[j] != v[j - 1] { u += 1 }
+                }
+                u
+            } })
+            let s = "replies=$good/4 atomic=$total tasks=$n unique_tids=$unique\n"
+            std.sys.Stdio.write_out(s) catch { std.sys.IoError { .. } => () }
+            Shared.release_atomic(move counter)
+            std.sync.Shared.release_mutex(move ids)
+        }
+    }
+    0
+}

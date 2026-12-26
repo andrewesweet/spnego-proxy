@@ -1,0 +1,86 @@
+namespace blood_net.relay_pool
+
+fn pump_into(src: i32, dst: i32) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    loop {
+        buf.clear()
+        let f = std.os.from_raw(src)
+        let got: i64 = try {
+            std.sys.Net.recv_upto(f, mut buf, 65536)?.to_i64()
+        } catch { std.sys.IoError { .. } => -1 }
+        let _ = std.os.into_raw(move f)
+        if got <= 0 {
+            if got == 0 {
+                let d = std.os.from_raw(dst)
+                try { std.sys.Net.shutdown_write(d)? } catch { std.sys.IoError { .. } => () }
+                let _ = std.os.into_raw(move d)
+            }
+            break
+        }
+        let wf = std.os.from_raw(dst)
+        let ok: bool = try {
+            std.sys.Net.send(wf, buf.view_of())?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let _ = std.os.into_raw(move wf)
+        if !ok { break }
+    }
+}
+
+fn relay_conn(client_raw: i32, up_port: u16) needs { std.sys.Net, std.tasks.Tasks } {
+    let upstream = std.sys.Net.connect(std.sys.SocketAddr.localhost(up_port), .None) catch {
+        std.sys.IoError { .. } => {
+            let cf = std.os.from_raw(client_raw)
+            std.sys.Net.close_quiet(move cf)
+            return
+        }
+    }
+    let up_raw = std.os.into_raw(move upstream)
+    scope {
+        let a = fork { pump_into(client_raw, up_raw) }
+        let b = fork { pump_into(up_raw, client_raw) }
+        let _ = std.tasks.Task.join_ok(move a)
+        let _ = std.tasks.Task.join_ok(move b)
+    }
+    let cf = std.os.from_raw(client_raw)
+    std.sys.Net.close_quiet(move cf)
+    let uf = std.os.from_raw(up_raw)
+    std.sys.Net.close_quiet(move uf)
+}
+
+fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let text = std.sys.Env.var(name) ?? ""
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => fallback, std.Overflow {} => fallback }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env } {
+    let port = env_u64("PORT", 18040).to_u16()
+    let upstream_port = env_u64("UPSTREAM_PORT", 18011).to_u16()
+    let max_conn = env_u64("MAX_CONN", 1000000)
+    provide { std.tasks.PoolTasks } {
+        run(port, upstream_port, max_conn)
+    }
+}
+
+fn run(port: u16, upstream_port: u16, max_conn: u64) -> u8 needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 4096 })?
+    } catch { std.sys.IoError { .. } => return 1 }
+    defer std.sys.Net.close_quiet(move listener)
+    scope {
+        let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+        let accepted: u64 = 0
+        loop {
+            if accepted >= max_conn { break }
+            let client = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => break }
+            let raw = std.os.into_raw(move client)
+            accepted += 1
+            let t = fork { relay_conn(raw, upstream_port) }
+            ts.push(move t)
+        }
+        for t in move ts {
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+    }
+    0
+}

@@ -1,0 +1,16 @@
+namespace verify_spike
+
+test "p2 model mutation break gate" {
+    let good = verify.spec<BreakerModel, BState, BAct>(model_config("good")).try_explore(.{ name: "breaker" }).verdict
+    let survived = verify.breaks("good_as_mutant", good, .{})
+    assert survived is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Proved, .. }
+    let bug = verify.spec<BreakerModel, BState, BAct>(model_config("unserialised")).try_explore(.{ name: "breaker-bug" }).verdict
+    verify.breaks("unserialised", bug, .{}).assert_caught()
+    let bug2 = verify.spec<BreakerModel, BState, BAct>(model_config("max2")).try_explore(.{ name: "breaker-bug" }).verdict
+    verify.breaks(
+        "max2",
+        bug2,
+        op: Option.Some("breaker"),
+        kind: Option.Some(verify.FailureKind.Custom("SingleProbe")),
+    ).assert_caught()
+}

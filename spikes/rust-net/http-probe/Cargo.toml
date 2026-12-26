@@ -1,0 +1,33 @@
+[package]
+name = "http-probe"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+hyper-probe = ["dep:hyper", "dep:hyper-util", "dep:tokio", "dep:http-body-util"]
+httparse-probe = ["dep:httparse"]
+
+[dependencies]
+hyper = { version = "1.13.1", features = ["http1", "server", "client"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "io-util", "macros", "time"], optional = true }
+http-body-util = { version = "0.1.5", optional = true }
+httparse = { version = "1.10.1", optional = true }
+
+[[bin]]
+name = "probe-hyper"
+path = "src/bin/probe_hyper.rs"
+required-features = ["hyper-probe"]
+
+[[bin]]
+name = "probe-httparse"
+path = "src/bin/probe_httparse.rs"
+required-features = ["httparse-probe"]
+
+[[bin]]
+name = "probe-hand"
+path = "src/bin/probe_hand.rs"
+
+[profile.release]
+opt-level = 2

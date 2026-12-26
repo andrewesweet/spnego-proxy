@@ -1,0 +1,28 @@
+Package {
+    name: "opensslspike"
+    version: "0.1.0"
+    entry: "opensslspike.main"
+    ffi: Ffi {
+        symbols: [
+            "TLS_client_method",
+            "SSL_CTX_new",
+            "SSL_CTX_free",
+            "SSL_CTX_load_verify_file",
+            "SSL_CTX_set_verify",
+            "SSL_new",
+            "SSL_free",
+            "SSL_set_fd",
+            "SSL_ctrl",
+            "SSL_set1_host",
+            "SSL_connect",
+            "SSL_read",
+            "SSL_write",
+            "SSL_shutdown",
+            "SSL_get_error",
+            "SSL_get_verify_result",
+        ]
+        common: Link {
+            libs: ["ssl", "crypto"]
+        }
+    }
+}

@@ -1,0 +1,15 @@
+fuzz: elapsed: 0s, gathering baseline coverage: 0/8 completed
+fuzz: elapsed: 0s, gathering baseline coverage: 8/8 completed, now fuzzing with 12 workers
+fuzz: minimizing 46-byte failing input file
+fuzz: elapsed: 3s, minimizing
+fuzz: elapsed: 3s, minimizing
+--- FAIL: FuzzFraming (3.24s)
+    --- FAIL: FuzzFraming (0.00s)
+        framing_test.go:119: cl="0,01" te="": accepted invalid headers (differing duplicate Content-Length)
+    
+    Failing input written to testdata/fuzz/FuzzFraming/e32e758e8acc7392
+    To re-run:
+    go test -run=FuzzFraming/e32e758e8acc7392
+FAIL
+exit status 1
+FAIL	verify_spike	3.251s

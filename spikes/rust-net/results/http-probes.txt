@@ -1,0 +1,60 @@
+valid-interleaved-duplicates: httparse ACCEPT method=GET path=/path bytes=81 headers(order/case)=["X-Mixed: one", "x-multi: two", "Host: example", "X-Mixed: three"] semantics=Ok(())
+chunked-head: httparse ACCEPT body_offset=68 headers=["Host: example", "Transfer-Encoding: chunked"]
+chunked-framing(ours): chunks=["size=5 ext=\"foo=bar;x=1\" data=\"hello\"", "size=6 ext=\"\" data=\" world\""] trailers=[("X-Trailer", "one"), ("x-trailer", "two")]
+response[0]: httparse ACCEPT code=103 headers=["Link: </a>", "X-Mixed: A"] bytes=52
+response[1]: httparse ACCEPT code=200 headers=["Content-Length: 2", "x-mixed: b"] bytes=50
+bare-lf: httparse ACCEPT method=GET path=/ bytes=24 headers(order/case)=["Host: x"] semantics=Ok(())
+bare-cr-in-value: httparse REJECT httparse-error: invalid header value
+nul-in-value: httparse REJECT httparse-error: invalid header value
+obs-fold: httparse REJECT httparse-error: invalid header name
+space-before-colon: httparse REJECT httparse-error: invalid header name
+bad-tchar-name: httparse REJECT httparse-error: invalid header name
+double-space-reqline: httparse REJECT httparse-error: invalid token
+no-host: httparse ACCEPT method=GET path=/ bytes=18 headers(order/case)=[] semantics=Err("missing Host (semantic)")
+bad-content-length: httparse ACCEPT method=POST path=/ bytes=49 headers(order/case)=["Host: x", "Content-Length: abc"] semantics=Err("invalid Content-Length (semantic)")
+te-cl-conflict: httparse ACCEPT method=POST path=/ bytes=75 headers(order/case)=["Host: x", "Transfer-Encoding: chunked", "Content-Length: 5"] semantics=Err("TE+CL conflict (semantic)")
+trailing-ows-raw: httparse ACCEPT method=GET path=/ bytes=41 headers(order/case)=["Host: x", "X-Trail: v"] semantics=Ok(())
+
+valid-interleaved-duplicates: hand ACCEPT first="GET /path HTTP/1.1" headers(order/case)=["X-Mixed: one", "x-multi: two", "Host: example", "X-Mixed: three"] semantics=Ok(())
+chunked-head: hand ACCEPT body_offset=68 headers=["Host: example", "Transfer-Encoding: chunked"]
+chunked-framing: chunks=["size=5 ext=\"foo=bar;x=1\" data=\"hello\"", "size=6 ext=\"\" data=\" world\""] trailers=["X-Trailer: one", "x-trailer: two"]
+response[0]: hand ACCEPT first="HTTP/1.1 103 Early Hints" headers=["Link: </a>", "X-Mixed: A"] bytes=52
+response[1]: hand ACCEPT first="HTTP/1.1 200 OK" headers=["Content-Length: 2", "x-mixed: b"] bytes=50
+bare-lf: hand REJECT bare LF in start line
+bare-cr-in-value: hand REJECT bare CR in header value
+nul-in-value: hand REJECT CTL in header value
+obs-fold: hand REJECT obs-fold rejected
+space-before-colon: hand REJECT non-tchar in header name
+bad-tchar-name: hand REJECT non-tchar in header name
+double-space-reqline: hand REJECT bad request target
+no-host: hand ACCEPT first="GET / HTTP/1.1" headers(order/case)=[] semantics=Err("missing Host")
+bad-content-length: hand ACCEPT first="POST / HTTP/1.1" headers(order/case)=["Host: x", "Content-Length: abc"] semantics=Err("invalid Content-Length")
+te-cl-conflict: hand ACCEPT first="POST / HTTP/1.1" headers(order/case)=["Host: x", "Transfer-Encoding: chunked", "Content-Length: 5"] semantics=Err("TE+CL conflict")
+trailing-ows-raw: hand ACCEPT first="GET / HTTP/1.1" headers(order/case)=["Host: x", "X-Trail: v"] semantics=Ok(())
+
+hyper-request-observed(preserve_header_case=true): x-mixed: one | x-mixed: three | x-multi: two | host: example
+hyper-response-wire-lines:
+  line: HTTP/1.1 200 OK
+  line: x-mixed: one
+  line: x-mixed: three
+  line: x-multi: two
+  line: host: example
+  line: connection: close
+  line: content-length: 60
+  line: date: Sat, 26 Dec 2026 00:16:23 GMT
+hyper-response-duplicates-get_all: "x-mixed values are grouped by HeaderMap: two occurrences"
+hyper-chunked-observed: body="hello world" trailers=["x-trailer: one", "x-trailer: two", "x-other: mid"] chunk_extension_api=none
+hyper-chunk-ext-flood-wire: "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 84\r\ndate: Sat, 26 Dec 2026 00:16:23 GMT\r\n\r\nbody=\"ERR error reading a body from connection\" trailers=[] chunk_extension_api=none"
+hyper-reject bare-lf: HTTP/1.1 200 OK
+hyper-reject bare-cr-in-value: HTTP/1.1 400 Bad Request
+hyper-reject nul-in-value: HTTP/1.1 400 Bad Request
+hyper-reject obs-fold: HTTP/1.1 400 Bad Request
+hyper-reject space-before-colon: HTTP/1.1 400 Bad Request
+hyper-reject bad-tchar-name: HTTP/1.1 400 Bad Request
+hyper-reject double-space-reqline: HTTP/1.1 400 Bad Request
+hyper-reject no-host: HTTP/1.1 200 OK
+hyper-reject bad-content-length: HTTP/1.1 400 Bad Request
+hyper-reject te-cl-conflict: HTTP/1.1 200 OK
+hyper-client-1xx-callback: ["HTTP/1.1 103 Early Hints headers=[\"link: </a>\", \"x-mixed: A\"]"]
+hyper-client-final: status=200 OK headers=["content-length: 2", "x-mixed: b"] body="hi"
+hyper-server-try-send-103: wire="HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\ndate: Sat, 26 Dec 2026 00:16:23 GMT\r\n\r\n"

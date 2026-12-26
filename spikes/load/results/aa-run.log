@@ -1,0 +1,553 @@
+== building CGO_ENABLED=0 proxy and helper into /tmp/opencode-load-aa
+== writing ~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/load/results/aa.csv
+== mode=unpinned pairs=10 duration=10s rate=2000 conns=16 threads=4
+[00:11:23] DISCARD batch: load 10.26 > 1.0
+ 00:11:23 up 5 days,  7:05,  3 users,  load average: 10.26, 6.32, 4.90
+[00:11:33] DISCARD batch: load 11.07 > 1.0
+ 00:11:33 up 5 days,  7:06,  3 users,  load average: 11.07, 6.63, 5.02
+[00:11:43] DISCARD batch: load 12.30 > 1.0
+ 00:11:43 up 5 days,  7:06,  3 users,  load average: 12.30, 7.03, 5.17
+[00:11:53] DISCARD batch: load 13.53 > 1.0
+ 00:11:53 up 5 days,  7:06,  3 users,  load average: 13.53, 7.46, 5.33
+[00:12:03] DISCARD batch: load 14.28 > 1.0
+ 00:12:03 up 5 days,  7:06,  3 users,  load average: 14.28, 7.83, 5.47
+[00:12:13] DISCARD batch: load 14.97 > 1.0
+ 00:12:13 up 5 days,  7:06,  3 users,  load average: 14.97, 8.19, 5.61
+[00:12:23] DISCARD batch: load 15.18 > 1.0
+ 00:12:23 up 5 days,  7:06,  3 users,  load average: 15.18, 8.47, 5.73
+[00:12:34] DISCARD batch: load 15.54 > 1.0
+ 00:12:34 up 5 days,  7:07,  3 users,  load average: 15.54, 8.77, 5.86
+[00:12:44] DISCARD batch: load 17.91 > 1.0
+ 00:12:44 up 5 days,  7:07,  3 users,  load average: 17.91, 9.50, 6.13
+[00:12:54] DISCARD batch: load 19.95 > 1.0
+ 00:12:54 up 5 days,  7:07,  3 users,  load average: 19.95, 10.21, 6.39
+[00:13:04] DISCARD batch: load 19.77 > 1.0
+ 00:13:04 up 5 days,  7:07,  3 users,  load average: 19.77, 10.50, 6.53
+[00:13:14] DISCARD batch: load 18.58 > 1.0
+ 00:13:14 up 5 days,  7:07,  3 users,  load average: 18.58, 10.55, 6.59
+[00:13:24] DISCARD batch: load 18.99 > 1.0
+ 00:13:24 up 5 days,  7:07,  3 users,  load average: 18.99, 10.91, 6.75
+[00:13:34] DISCARD batch: load 21.39 > 1.0
+ 00:13:34 up 5 days,  7:08,  3 users,  load average: 21.39, 11.68, 7.05
+[00:13:44] DISCARD batch: load 20.18 > 1.0
+ 00:13:44 up 5 days,  7:08,  3 users,  load average: 20.18, 11.74, 7.12
+[00:13:54] DISCARD batch: load 21.15 > 1.0
+ 00:13:54 up 5 days,  7:08,  3 users,  load average: 21.15, 12.23, 7.32
+[00:14:04] DISCARD batch: load 20.96 > 1.0
+ 00:14:04 up 5 days,  7:08,  3 users,  load average: 20.96, 12.49, 7.46
+[00:14:14] DISCARD batch: load 20.65 > 1.0
+ 00:14:14 up 5 days,  7:08,  3 users,  load average: 20.65, 12.70, 7.58
+[00:14:24] DISCARD batch: load 21.73 > 1.0
+ 00:14:24 up 5 days,  7:08,  3 users,  load average: 21.73, 13.20, 7.80
+[00:14:34] DISCARD batch: load 22.41 > 1.0
+ 00:14:34 up 5 days,  7:09,  3 users,  load average: 22.41, 13.64, 8.00
+[00:14:44] DISCARD batch: load 22.44 > 1.0
+ 00:14:44 up 5 days,  7:09,  3 users,  load average: 22.44, 13.95, 8.16
+[00:14:54] DISCARD batch: load 21.21 > 1.0
+ 00:14:54 up 5 days,  7:09,  3 users,  load average: 21.21, 13.96, 8.23
+[00:15:04] DISCARD batch: load 19.50 > 1.0
+ 00:15:04 up 5 days,  7:09,  3 users,  load average: 19.50, 13.83, 8.25
+[00:15:14] DISCARD batch: load 19.14 > 1.0
+ 00:15:14 up 5 days,  7:09,  3 users,  load average: 19.14, 13.94, 8.35
+[00:15:24] DISCARD batch: load 18.65 > 1.0
+ 00:15:24 up 5 days,  7:09,  3 users,  load average: 18.65, 14.01, 8.43
+[00:15:34] DISCARD batch: load 17.78 > 1.0
+ 00:15:34 up 5 days,  7:10,  3 users,  load average: 17.78, 13.97, 8.48
+[00:15:44] DISCARD batch: load 17.45 > 1.0
+ 00:15:44 up 5 days,  7:10,  3 users,  load average: 17.45, 14.02, 8.55
+[00:15:54] DISCARD batch: load 17.72 > 1.0
+ 00:15:54 up 5 days,  7:10,  3 users,  load average: 17.72, 14.20, 8.67
+[00:16:04] DISCARD batch: load 16.76 > 1.0
+ 00:16:04 up 5 days,  7:10,  3 users,  load average: 16.76, 14.11, 8.70
+[00:16:14] DISCARD batch: load 15.92 > 1.0
+ 00:16:14 up 5 days,  7:10,  3 users,  load average: 15.92, 14.03, 8.73
+[00:16:24] DISCARD batch: load 14.39 > 1.0
+ 00:16:24 up 5 days,  7:10,  3 users,  load average: 14.39, 13.76, 8.70
+[00:16:34] DISCARD batch: load 13.40 > 1.0
+ 00:16:34 up 5 days,  7:11,  3 users,  load average: 13.40, 13.57, 8.69
+[00:16:44] DISCARD batch: load 13.21 > 1.0
+ 00:16:44 up 5 days,  7:11,  3 users,  load average: 13.21, 13.52, 8.73
+[00:16:54] DISCARD batch: load 13.15 > 1.0
+ 00:16:54 up 5 days,  7:11,  3 users,  load average: 13.15, 13.50, 8.78
+[00:17:04] DISCARD batch: load 13.49 > 1.0
+ 00:17:04 up 5 days,  7:11,  3 users,  load average: 13.49, 13.57, 8.85
+[00:17:15] DISCARD batch: load 13.01 > 1.0
+ 00:17:15 up 5 days,  7:11,  3 users,  load average: 13.01, 13.46, 8.87
+[00:17:25] DISCARD batch: load 12.08 > 1.0
+ 00:17:25 up 5 days,  7:11,  3 users,  load average: 12.08, 13.25, 8.84
+[00:17:35] DISCARD batch: load 11.15 > 1.0
+ 00:17:35 up 5 days,  7:12,  3 users,  load average: 11.15, 13.01, 8.81
+[00:17:45] DISCARD batch: load 10.80 > 1.0
+ 00:17:45 up 5 days,  7:12,  3 users,  load average: 10.80, 12.88, 8.82
+[00:17:55] DISCARD batch: load 11.18 > 1.0
+ 00:17:55 up 5 days,  7:12,  3 users,  load average: 11.18, 12.88, 8.86
+[00:18:05] DISCARD batch: load 11.16 > 1.0
+ 00:18:05 up 5 days,  7:12,  3 users,  load average: 11.16, 12.82, 8.88
+[00:18:15] DISCARD batch: load 11.78 > 1.0
+ 00:18:15 up 5 days,  7:12,  3 users,  load average: 11.78, 12.90, 8.95
+[00:18:25] DISCARD batch: load 10.97 > 1.0
+ 00:18:25 up 5 days,  7:12,  3 users,  load average: 10.97, 12.68, 8.92
+[00:18:35] DISCARD batch: load 11.18 > 1.0
+ 00:18:35 up 5 days,  7:13,  3 users,  load average: 11.18, 12.68, 8.96
+[00:18:45] DISCARD batch: load 10.39 > 1.0
+ 00:18:45 up 5 days,  7:13,  3 users,  load average: 10.39, 12.46, 8.93
+[00:18:55] DISCARD batch: load 9.72 > 1.0
+ 00:18:55 up 5 days,  7:13,  3 users,  load average: 9.72, 12.24, 8.90
+[00:19:05] DISCARD batch: load 8.68 > 1.0
+ 00:19:05 up 5 days,  7:13,  3 users,  load average: 8.68, 11.94, 8.83
+[00:19:15] DISCARD batch: load 8.65 > 1.0
+ 00:19:15 up 5 days,  7:13,  3 users,  load average: 8.65, 11.82, 8.83
+[00:19:25] DISCARD batch: load 9.96 > 1.0
+ 00:19:25 up 5 days,  7:13,  3 users,  load average: 9.96, 12.00, 8.92
+[00:19:35] DISCARD batch: load 10.38 > 1.0
+ 00:19:35 up 5 days,  7:14,  3 users,  load average: 10.38, 12.01, 8.96
+[00:19:45] DISCARD batch: load 9.91 > 1.0
+ 00:19:45 up 5 days,  7:14,  3 users,  load average: 9.91, 11.86, 8.94
+[00:19:55] DISCARD batch: load 9.72 > 1.0
+ 00:19:55 up 5 days,  7:14,  3 users,  load average: 9.72, 11.75, 8.94
+[00:20:05] DISCARD batch: load 9.97 > 1.0
+ 00:20:05 up 5 days,  7:14,  3 users,  load average: 9.97, 11.73, 8.96
+[00:20:15] DISCARD batch: load 8.73 > 1.0
+ 00:20:15 up 5 days,  7:14,  3 users,  load average: 8.73, 11.41, 8.88
+[00:20:25] DISCARD batch: load 9.54 > 1.0
+ 00:20:25 up 5 days,  7:14,  3 users,  load average: 9.54, 11.48, 8.93
+[00:20:35] DISCARD batch: load 8.78 > 1.0
+ 00:20:35 up 5 days,  7:15,  3 users,  load average: 8.78, 11.25, 8.88
+[00:20:45] DISCARD batch: load 10.13 > 1.0
+ 00:20:45 up 5 days,  7:15,  3 users,  load average: 10.13, 11.46, 8.98
+[00:20:55] DISCARD batch: load 10.87 > 1.0
+ 00:20:55 up 5 days,  7:15,  3 users,  load average: 10.87, 11.56, 9.04
+[00:21:05] DISCARD batch: load 11.66 > 1.0
+ 00:21:05 up 5 days,  7:15,  3 users,  load average: 11.66, 11.72, 9.12
+[00:21:15] DISCARD batch: load 11.11 > 1.0
+ 00:21:15 up 5 days,  7:15,  3 users,  load average: 11.11, 11.60, 9.10
+[00:21:25] DISCARD batch: load 10.70 > 1.0
+ 00:21:25 up 5 days,  7:15,  3 users,  load average: 10.70, 11.50, 9.10
+[00:21:35] DISCARD batch: load 10.56 > 1.0
+ 00:21:35 up 5 days,  7:16,  3 users,  load average: 10.56, 11.45, 9.11
+[00:21:45] DISCARD batch: load 12.66 > 1.0
+ 00:21:45 up 5 days,  7:16,  3 users,  load average: 12.66, 11.88, 9.27
+[00:21:55] DISCARD batch: load 12.57 > 1.0
+ 00:21:55 up 5 days,  7:16,  3 users,  load average: 12.57, 11.89, 9.31
+[00:22:05] DISCARD batch: load 14.21 > 1.0
+ 00:22:05 up 5 days,  7:16,  3 users,  load average: 14.21, 12.27, 9.46
+[00:22:15] DISCARD batch: load 13.97 > 1.0
+ 00:22:15 up 5 days,  7:16,  3 users,  load average: 13.97, 12.28, 9.49
+[00:22:25] DISCARD batch: load 14.80 > 1.0
+ 00:22:25 up 5 days,  7:16,  3 users,  load average: 14.80, 12.53, 9.60
+[00:22:35] DISCARD batch: load 12.76 > 1.0
+ 00:22:35 up 5 days,  7:17,  3 users,  load average: 12.76, 12.17, 9.52
+[00:22:45] DISCARD batch: load 10.95 > 1.0
+ 00:22:45 up 5 days,  7:17,  3 users,  load average: 10.95, 11.80, 9.42
+[00:22:55] DISCARD batch: load 9.57 > 1.0
+ 00:22:55 up 5 days,  7:17,  3 users,  load average: 9.57, 11.48, 9.34
+[00:23:05] DISCARD batch: load 8.41 > 1.0
+ 00:23:05 up 5 days,  7:17,  3 users,  load average: 8.41, 11.16, 9.27
+[00:23:15] DISCARD batch: load 7.43 > 1.0
+ 00:23:15 up 5 days,  7:17,  3 users,  load average: 7.43, 10.86, 9.19
+[00:23:25] DISCARD batch: load 6.44 > 1.0
+ 00:23:25 up 5 days,  7:17,  3 users,  load average: 6.44, 10.54, 9.10
+[00:23:35] DISCARD batch: load 5.76 > 1.0
+ 00:23:35 up 5 days,  7:18,  3 users,  load average: 5.76, 10.26, 9.02
+[00:23:45] DISCARD batch: load 5.11 > 1.0
+ 00:23:45 up 5 days,  7:18,  3 users,  load average: 5.11, 9.97, 8.94
+[00:23:56] DISCARD batch: load 4.64 > 1.0
+ 00:23:55 up 5 days,  7:18,  3 users,  load average: 4.64, 9.70, 8.87
+[00:24:06] DISCARD batch: load 4.15 > 1.0
+ 00:24:06 up 5 days,  7:18,  3 users,  load average: 4.15, 9.43, 8.79
+[00:24:16] DISCARD batch: load 3.89 > 1.0
+ 00:24:16 up 5 days,  7:18,  3 users,  load average: 3.89, 9.21, 8.72
+[00:24:26] DISCARD batch: load 3.53 > 1.0
+ 00:24:26 up 5 days,  7:18,  3 users,  load average: 3.53, 8.95, 8.64
+[00:24:36] DISCARD batch: load 3.37 > 1.0
+ 00:24:36 up 5 days,  7:19,  3 users,  load average: 3.37, 8.74, 8.57
+[00:24:46] DISCARD batch: load 3.54 > 1.0
+ 00:24:46 up 5 days,  7:19,  3 users,  load average: 3.54, 8.60, 8.53
+[00:24:56] DISCARD batch: load 3.15 > 1.0
+ 00:24:56 up 5 days,  7:19,  3 users,  load average: 3.15, 8.35, 8.45
+[00:25:06] DISCARD batch: load 3.38 > 1.0
+ 00:25:06 up 5 days,  7:19,  3 users,  load average: 3.38, 8.22, 8.41
+[00:25:16] DISCARD batch: load 3.16 > 1.0
+ 00:25:16 up 5 days,  7:19,  3 users,  load average: 3.16, 8.02, 8.34
+[00:25:26] DISCARD batch: load 3.07 > 1.0
+ 00:25:26 up 5 days,  7:19,  3 users,  load average: 2.91, 7.72, 8.23
+[00:25:36] DISCARD batch: load 2.83 > 1.0
+ 00:25:36 up 5 days,  7:20,  3 users,  load average: 2.77, 7.53, 8.17
+[00:25:46] DISCARD batch: load 2.94 > 1.0
+ 00:25:46 up 5 days,  7:20,  3 users,  load average: 2.95, 7.41, 8.12
+[00:25:56] DISCARD batch: load 2.80 > 1.0
+ 00:25:56 up 5 days,  7:20,  3 users,  load average: 2.80, 7.24, 8.06
+[00:26:06] DISCARD batch: load 2.60 > 1.0
+ 00:26:06 up 5 days,  7:20,  3 users,  load average: 2.60, 7.05, 7.99
+[00:26:16] DISCARD batch: load 2.58 > 1.0
+ 00:26:16 up 5 days,  7:20,  3 users,  load average: 2.58, 6.90, 7.93
+[00:26:26] DISCARD batch: load 2.42 > 1.0
+ 00:26:26 up 5 days,  7:20,  3 users,  load average: 2.42, 6.72, 7.86
+[00:26:36] DISCARD batch: load 2.27 > 1.0
+ 00:26:36 up 5 days,  7:21,  3 users,  load average: 2.27, 6.54, 7.79
+[00:26:46] DISCARD batch: load 2.08 > 1.0
+ 00:26:46 up 5 days,  7:21,  3 users,  load average: 2.08, 6.36, 7.71
+[00:26:56] DISCARD batch: load 1.98 > 1.0
+ 00:26:56 up 5 days,  7:21,  3 users,  load average: 1.98, 6.20, 7.65
+[00:27:06] DISCARD batch: load 2.14 > 1.0
+ 00:27:06 up 5 days,  7:21,  3 users,  load average: 2.14, 6.10, 7.60
+[00:27:16] DISCARD batch: load 1.97 > 1.0
+ 00:27:16 up 5 days,  7:21,  3 users,  load average: 1.97, 5.93, 7.53
+[00:27:26] DISCARD batch: load 1.90 > 1.0
+ 00:27:26 up 5 days,  7:21,  3 users,  load average: 1.90, 5.78, 7.46
+[00:27:36] DISCARD batch: load 1.84 > 1.0
+ 00:27:36 up 5 days,  7:22,  3 users,  load average: 1.84, 5.64, 7.40
+[00:27:46] DISCARD batch: load 1.87 > 1.0
+ 00:27:46 up 5 days,  7:22,  3 users,  load average: 1.87, 5.52, 7.34
+[00:27:56] DISCARD batch: load 1.89 > 1.0
+ 00:27:56 up 5 days,  7:22,  3 users,  load average: 1.89, 5.40, 7.28
+[00:28:06] DISCARD batch: load 1.75 > 1.0
+ 00:28:06 up 5 days,  7:22,  3 users,  load average: 1.75, 5.26, 7.21
+[00:28:16] DISCARD batch: load 1.71 > 1.0
+ 00:28:16 up 5 days,  7:22,  3 users,  load average: 1.71, 5.13, 7.15
+[00:28:26] DISCARD batch: load 1.52 > 1.0
+ 00:28:26 up 5 days,  7:22,  3 users,  load average: 1.52, 4.98, 7.08
+[00:28:36] DISCARD batch: load 1.37 > 1.0
+ 00:28:36 up 5 days,  7:23,  3 users,  load average: 1.37, 4.83, 7.01
+[00:28:46] DISCARD batch: load 1.77 > 1.0
+ 00:28:46 up 5 days,  7:23,  3 users,  load average: 1.77, 4.80, 6.98
+[00:28:56] DISCARD batch: load 1.65 > 1.0
+ 00:28:56 up 5 days,  7:23,  3 users,  load average: 1.65, 4.68, 6.91
+[00:29:06] DISCARD batch: load 1.63 > 1.0
+ 00:29:06 up 5 days,  7:23,  3 users,  load average: 1.63, 4.57, 6.85
+[00:29:16] DISCARD batch: load 2.49 > 1.0
+ 00:29:16 up 5 days,  7:23,  3 users,  load average: 2.49, 4.67, 6.86
+[00:29:26] DISCARD batch: load 2.19 > 1.0
+ 00:29:26 up 5 days,  7:23,  3 users,  load average: 2.19, 4.53, 6.79
+[00:29:36] DISCARD batch: load 2.09 > 1.0
+ 00:29:36 up 5 days,  7:24,  3 users,  load average: 2.09, 4.43, 6.73
+[00:29:46] DISCARD batch: load 1.77 > 1.0
+ 00:29:46 up 5 days,  7:24,  3 users,  load average: 1.77, 4.28, 6.66
+[00:29:56] DISCARD batch: load 1.66 > 1.0
+ 00:29:56 up 5 days,  7:24,  3 users,  load average: 1.66, 4.18, 6.60
+[00:30:06] DISCARD batch: load 1.40 > 1.0
+ 00:30:06 up 5 days,  7:24,  3 users,  load average: 1.40, 4.04, 6.53
+[00:30:16] DISCARD batch: load 1.26 > 1.0
+ 00:30:16 up 5 days,  7:24,  3 users,  load average: 1.26, 3.92, 6.46
+[00:30:26] DISCARD batch: load 1.21 > 1.0
+ 00:30:26 up 5 days,  7:24,  3 users,  load average: 1.21, 3.82, 6.41
+[00:30:36] DISCARD batch: load 1.10 > 1.0
+ 00:30:36 up 5 days,  7:25,  3 users,  load average: 1.10, 3.71, 6.34
+[00:31:06] DISCARD pair 0: load_after 1.02 > 1.0
+[00:31:26] DISCARD pair 0: load_after 1.28 > 1.0
+[00:31:26] DISCARD batch: load 1.28 > 1.0
+ 00:31:26 up 5 days,  7:25,  3 users,  load average: 1.28, 3.33, 6.07
+[00:31:36] DISCARD batch: load 1.08 > 1.0
+ 00:31:36 up 5 days,  7:26,  3 users,  load average: 1.08, 3.22, 6.00
+[00:32:46] DISCARD pair 2: load_after 1.08 > 1.0
+[00:32:46] DISCARD batch: load 1.08 > 1.0
+ 00:32:46 up 5 days,  7:27,  3 users,  load average: 1.08, 2.74, 5.63
+[00:34:17] DISCARD pair 5: load_after 1.59 > 1.0
+[00:34:17] DISCARD batch: load 1.59 > 1.0
+ 00:34:17 up 5 days,  7:28,  3 users,  load average: 1.59, 2.40, 5.23
+[00:34:27] DISCARD batch: load 1.50 > 1.0
+ 00:34:27 up 5 days,  7:28,  3 users,  load average: 1.50, 2.35, 5.19
+[00:34:37] DISCARD batch: load 1.34 > 1.0
+ 00:34:37 up 5 days,  7:29,  3 users,  load average: 1.34, 2.29, 5.14
+[00:34:47] DISCARD batch: load 1.44 > 1.0
+ 00:34:47 up 5 days,  7:29,  3 users,  load average: 1.44, 2.28, 5.10
+[00:34:57] DISCARD batch: load 1.22 > 1.0
+ 00:34:57 up 5 days,  7:29,  3 users,  load average: 1.22, 2.20, 5.05
+[00:35:07] DISCARD batch: load 1.03 > 1.0
+ 00:35:07 up 5 days,  7:29,  3 users,  load average: 1.03, 2.13, 4.99
+[00:36:57] DISCARD pair 9: load_after 1.15 > 1.0
+[00:36:57] DISCARD batch: load 1.15 > 1.0
+ 00:36:57 up 5 days,  7:31,  3 users,  load average: 1.15, 1.77, 4.53
+[00:37:07] DISCARD batch: load 1.13 > 1.0
+ 00:37:07 up 5 days,  7:31,  3 users,  load average: 1.13, 1.74, 4.50
+[00:37:17] DISCARD batch: load 1.11 > 1.0
+ 00:37:17 up 5 days,  7:31,  3 users,  load average: 1.11, 1.72, 4.46
+[00:37:27] DISCARD batch: load 1.17 > 1.0
+ 00:37:27 up 5 days,  7:31,  3 users,  load average: 1.17, 1.71, 4.43
+[00:37:37] DISCARD batch: load 1.23 > 1.0
+ 00:37:37 up 5 days,  7:32,  3 users,  load average: 1.23, 1.70, 4.39
+[00:37:47] DISCARD batch: load 1.34 > 1.0
+ 00:37:47 up 5 days,  7:32,  3 users,  load average: 1.34, 1.71, 4.37
+[00:37:57] DISCARD batch: load 1.29 > 1.0
+ 00:37:57 up 5 days,  7:32,  3 users,  load average: 1.29, 1.69, 4.33
+[00:38:07] DISCARD batch: load 1.24 > 1.0
+ 00:38:07 up 5 days,  7:32,  3 users,  load average: 1.24, 1.67, 4.30
+[00:38:17] DISCARD batch: load 1.20 > 1.0
+ 00:38:17 up 5 days,  7:32,  3 users,  load average: 1.20, 1.64, 4.26
+[00:38:27] DISCARD batch: load 1.17 > 1.0
+ 00:38:27 up 5 days,  7:32,  3 users,  load average: 1.17, 1.62, 4.22
+[00:38:37] DISCARD batch: load 1.60 > 1.0
+ 00:38:37 up 5 days,  7:33,  3 users,  load average: 1.60, 1.70, 4.22
+[00:38:47] DISCARD batch: load 1.51 > 1.0
+ 00:38:47 up 5 days,  7:33,  3 users,  load average: 1.51, 1.68, 4.19
+[00:38:57] DISCARD batch: load 1.43 > 1.0
+ 00:38:57 up 5 days,  7:33,  3 users,  load average: 1.43, 1.65, 4.15
+[00:39:07] DISCARD batch: load 1.36 > 1.0
+ 00:39:07 up 5 days,  7:33,  3 users,  load average: 1.36, 1.63, 4.12
+[00:39:17] DISCARD batch: load 1.31 > 1.0
+ 00:39:17 up 5 days,  7:33,  3 users,  load average: 1.31, 1.61, 4.08
+[00:39:27] DISCARD batch: load 1.26 > 1.0
+ 00:39:27 up 5 days,  7:33,  3 users,  load average: 1.26, 1.59, 4.05
+[00:39:37] DISCARD batch: load 1.30 > 1.0
+ 00:39:37 up 5 days,  7:34,  3 users,  load average: 1.30, 1.59, 4.02
+[00:39:47] DISCARD batch: load 1.33 > 1.0
+ 00:39:47 up 5 days,  7:34,  3 users,  load average: 1.33, 1.58, 3.99
+[00:39:57] DISCARD batch: load 1.35 > 1.0
+ 00:39:57 up 5 days,  7:34,  3 users,  load average: 1.35, 1.58, 3.97
+[00:40:07] DISCARD batch: load 1.30 > 1.0
+ 00:40:07 up 5 days,  7:34,  3 users,  load average: 1.30, 1.56, 3.94
+[00:40:17] DISCARD batch: load 1.40 > 1.0
+ 00:40:17 up 5 days,  7:34,  3 users,  load average: 1.40, 1.58, 3.91
+[00:40:27] DISCARD batch: load 1.48 > 1.0
+ 00:40:27 up 5 days,  7:34,  3 users,  load average: 1.48, 1.59, 3.89
+[00:40:37] DISCARD batch: load 1.49 > 1.0
+ 00:40:37 up 5 days,  7:35,  3 users,  load average: 1.49, 1.59, 3.87
+[00:40:47] DISCARD batch: load 1.41 > 1.0
+ 00:40:47 up 5 days,  7:35,  3 users,  load average: 1.41, 1.57, 3.84
+[00:40:57] DISCARD batch: load 1.35 > 1.0
+ 00:40:57 up 5 days,  7:35,  3 users,  load average: 1.35, 1.55, 3.80
+[00:41:07] DISCARD batch: load 1.30 > 1.0
+ 00:41:07 up 5 days,  7:35,  3 users,  load average: 1.30, 1.53, 3.77
+[00:41:17] DISCARD batch: load 1.25 > 1.0
+ 00:41:17 up 5 days,  7:35,  3 users,  load average: 1.25, 1.51, 3.74
+[00:41:27] DISCARD batch: load 1.21 > 1.0
+ 00:41:27 up 5 days,  7:35,  3 users,  load average: 1.21, 1.49, 3.71
+[00:41:37] DISCARD batch: load 1.18 > 1.0
+ 00:41:37 up 5 days,  7:36,  3 users,  load average: 1.18, 1.48, 3.68
+[00:41:47] DISCARD batch: load 1.22 > 1.0
+ 00:41:47 up 5 days,  7:36,  3 users,  load average: 1.22, 1.48, 3.66
+[00:41:57] DISCARD batch: load 1.26 > 1.0
+ 00:41:57 up 5 days,  7:36,  3 users,  load average: 1.26, 1.48, 3.64
+[00:42:08] DISCARD batch: load 1.22 > 1.0
+ 00:42:07 up 5 days,  7:36,  3 users,  load average: 1.22, 1.46, 3.61
+[00:42:18] DISCARD batch: load 1.27 > 1.0
+ 00:42:18 up 5 days,  7:36,  3 users,  load average: 1.27, 1.46, 3.58
+[00:42:28] DISCARD batch: load 1.23 > 1.0
+ 00:42:28 up 5 days,  7:36,  3 users,  load average: 1.23, 1.45, 3.56
+[00:42:38] DISCARD batch: load 1.55 > 1.0
+ 00:42:38 up 5 days,  7:37,  3 users,  load average: 1.55, 1.51, 3.56
+[00:42:48] DISCARD batch: load 1.47 > 1.0
+ 00:42:48 up 5 days,  7:37,  3 users,  load average: 1.47, 1.50, 3.53
+[00:42:58] DISCARD batch: load 1.24 > 1.0
+ 00:42:58 up 5 days,  7:37,  3 users,  load average: 1.24, 1.45, 3.49
+[00:43:08] DISCARD batch: load 1.05 > 1.0
+ 00:43:08 up 5 days,  7:37,  3 users,  load average: 1.05, 1.40, 3.45
+[00:43:18] DISCARD batch: load 1.05 > 1.0
+ 00:43:18 up 5 days,  7:37,  3 users,  load average: 1.05, 1.39, 3.43
+== mode=pinned pairs=10 duration=10s rate=2000 conns=16 threads=4
+[00:44:33] DISCARD pair 1: load_after 1.01 > 1.0
+[00:44:33] DISCARD batch: load 1.01 > 1.0
+ 00:44:33 up 5 days,  7:39,  3 users,  load average: 1.01, 1.26, 3.22
+[00:44:43] DISCARD batch: load 1.91 > 1.0
+ 00:44:43 up 5 days,  7:39,  3 users,  load average: 1.91, 1.45, 3.26
+[00:44:53] DISCARD batch: load 1.85 > 1.0
+ 00:44:53 up 5 days,  7:39,  3 users,  load average: 1.85, 1.45, 3.24
+[00:45:03] DISCARD batch: load 1.87 > 1.0
+ 00:45:03 up 5 days,  7:39,  3 users,  load average: 1.87, 1.47, 3.23
+[00:45:13] DISCARD batch: load 1.89 > 1.0
+ 00:45:13 up 5 days,  7:39,  3 users,  load average: 1.89, 1.49, 3.21
+[00:45:23] DISCARD batch: load 1.76 > 1.0
+ 00:45:23 up 5 days,  7:39,  3 users,  load average: 1.76, 1.47, 3.19
+[00:45:33] DISCARD batch: load 1.65 > 1.0
+ 00:45:33 up 5 days,  7:40,  3 users,  load average: 1.65, 1.46, 3.17
+[00:45:43] DISCARD batch: load 1.39 > 1.0
+ 00:45:43 up 5 days,  7:40,  3 users,  load average: 1.39, 1.41, 3.13
+[00:45:53] DISCARD batch: load 1.18 > 1.0
+ 00:45:53 up 5 days,  7:40,  3 users,  load average: 1.18, 1.36, 3.10
+[00:46:03] DISCARD batch: load 1.07 > 1.0
+ 00:46:03 up 5 days,  7:40,  3 users,  load average: 1.07, 1.33, 3.07
+[00:46:33] DISCARD pair 1: load_after 1.36 > 1.0
+[00:46:33] DISCARD batch: load 1.36 > 1.0
+ 00:46:33 up 5 days,  7:41,  3 users,  load average: 1.36, 1.37, 3.02
+[00:46:43] DISCARD batch: load 1.39 > 1.0
+ 00:46:43 up 5 days,  7:41,  3 users,  load average: 1.39, 1.37, 3.01
+[00:46:53] DISCARD batch: load 1.65 > 1.0
+ 00:46:53 up 5 days,  7:41,  3 users,  load average: 1.65, 1.43, 3.01
+[00:47:03] DISCARD batch: load 1.55 > 1.0
+ 00:47:03 up 5 days,  7:41,  3 users,  load average: 1.55, 1.41, 2.98
+[00:47:13] DISCARD batch: load 1.39 > 1.0
+ 00:47:13 up 5 days,  7:41,  3 users,  load average: 1.39, 1.38, 2.96
+[00:47:23] DISCARD batch: load 1.64 > 1.0
+ 00:47:23 up 5 days,  7:41,  3 users,  load average: 1.64, 1.44, 2.96
+[00:47:33] DISCARD batch: load 1.70 > 1.0
+ 00:47:33 up 5 days,  7:42,  3 users,  load average: 1.70, 1.45, 2.95
+[00:47:43] DISCARD batch: load 1.82 > 1.0
+ 00:47:43 up 5 days,  7:42,  3 users,  load average: 1.82, 1.49, 2.94
+[00:47:53] DISCARD batch: load 1.92 > 1.0
+ 00:47:53 up 5 days,  7:42,  3 users,  load average: 1.92, 1.52, 2.94
+[00:48:03] DISCARD batch: load 2.39 > 1.0
+ 00:48:03 up 5 days,  7:42,  3 users,  load average: 2.39, 1.64, 2.96
+[00:48:13] DISCARD batch: load 2.64 > 1.0
+ 00:48:13 up 5 days,  7:42,  3 users,  load average: 2.64, 1.72, 2.97
+[00:48:23] DISCARD batch: load 2.61 > 1.0
+ 00:48:23 up 5 days,  7:42,  3 users,  load average: 2.61, 1.74, 2.97
+[00:48:33] DISCARD batch: load 2.44 > 1.0
+ 00:48:33 up 5 days,  7:43,  3 users,  load average: 2.44, 1.73, 2.95
+[00:48:43] DISCARD batch: load 2.15 > 1.0
+ 00:48:43 up 5 days,  7:43,  3 users,  load average: 2.15, 1.69, 2.92
+[00:48:53] DISCARD batch: load 1.89 > 1.0
+ 00:48:53 up 5 days,  7:43,  3 users,  load average: 1.89, 1.65, 2.90
+[00:49:03] DISCARD batch: load 1.83 > 1.0
+ 00:49:03 up 5 days,  7:43,  3 users,  load average: 1.83, 1.65, 2.88
+[00:49:13] DISCARD batch: load 1.86 > 1.0
+ 00:49:13 up 5 days,  7:43,  3 users,  load average: 1.86, 1.66, 2.87
+[00:49:23] DISCARD batch: load 1.73 > 1.0
+ 00:49:23 up 5 days,  7:43,  3 users,  load average: 1.73, 1.64, 2.85
+[00:49:33] DISCARD batch: load 1.62 > 1.0
+ 00:49:33 up 5 days,  7:44,  3 users,  load average: 1.62, 1.62, 2.83
+[00:49:43] DISCARD batch: load 1.61 > 1.0
+ 00:49:43 up 5 days,  7:44,  3 users,  load average: 1.61, 1.61, 2.82
+[00:49:53] DISCARD batch: load 1.59 > 1.0
+ 00:49:53 up 5 days,  7:44,  3 users,  load average: 1.59, 1.61, 2.80
+[00:50:03] DISCARD batch: load 1.66 > 1.0
+ 00:50:03 up 5 days,  7:44,  3 users,  load average: 1.66, 1.62, 2.79
+[00:50:13] DISCARD batch: load 1.71 > 1.0
+ 00:50:13 up 5 days,  7:44,  3 users,  load average: 1.71, 1.64, 2.78
+[00:50:23] DISCARD batch: load 1.76 > 1.0
+ 00:50:23 up 5 days,  7:44,  3 users,  load average: 1.76, 1.65, 2.78
+[00:50:33] DISCARD batch: load 1.72 > 1.0
+ 00:50:33 up 5 days,  7:45,  3 users,  load average: 1.72, 1.64, 2.76
+[00:50:43] DISCARD batch: load 1.84 > 1.0
+ 00:50:43 up 5 days,  7:45,  3 users,  load average: 1.84, 1.67, 2.76
+[00:50:53] DISCARD batch: load 1.71 > 1.0
+ 00:50:53 up 5 days,  7:45,  3 users,  load average: 1.71, 1.65, 2.74
+[00:51:03] DISCARD batch: load 1.60 > 1.0
+ 00:51:03 up 5 days,  7:45,  3 users,  load average: 1.60, 1.63, 2.72
+[00:51:13] DISCARD batch: load 1.51 > 1.0
+ 00:51:13 up 5 days,  7:45,  3 users,  load average: 1.51, 1.61, 2.70
+[00:51:23] DISCARD batch: load 1.43 > 1.0
+ 00:51:23 up 5 days,  7:45,  3 users,  load average: 1.43, 1.59, 2.68
+[00:51:34] DISCARD batch: load 1.21 > 1.0
+ 00:51:34 up 5 days,  7:46,  3 users,  load average: 1.21, 1.53, 2.65
+[00:51:44] DISCARD batch: load 1.40 > 1.0
+ 00:51:44 up 5 days,  7:46,  3 users,  load average: 1.40, 1.56, 2.65
+[00:51:54] DISCARD batch: load 1.26 > 1.0
+ 00:51:54 up 5 days,  7:46,  3 users,  load average: 1.26, 1.53, 2.63
+[00:52:04] DISCARD batch: load 1.07 > 1.0
+ 00:52:04 up 5 days,  7:46,  3 users,  load average: 1.07, 1.48, 2.60
+[00:52:34] DISCARD pair 1: load_after 2.33 > 1.0
+[00:52:34] DISCARD batch: load 2.33 > 1.0
+ 00:52:34 up 5 days,  7:47,  3 users,  load average: 2.33, 1.70, 2.63
+[00:52:44] DISCARD batch: load 3.28 > 1.0
+ 00:52:44 up 5 days,  7:47,  3 users,  load average: 3.28, 1.92, 2.70
+[00:52:54] DISCARD batch: load 4.08 > 1.0
+ 00:52:54 up 5 days,  7:47,  3 users,  load average: 4.08, 2.14, 2.76
+[00:53:04] DISCARD batch: load 4.68 > 1.0
+ 00:53:04 up 5 days,  7:47,  3 users,  load average: 4.68, 2.33, 2.82
+[00:53:14] DISCARD batch: load 5.18 > 1.0
+ 00:53:14 up 5 days,  7:47,  3 users,  load average: 5.18, 2.52, 2.87
+[00:53:24] DISCARD batch: load 5.46 > 1.0
+ 00:53:24 up 5 days,  7:47,  3 users,  load average: 5.46, 2.67, 2.92
+[00:53:34] DISCARD batch: load 6.34 > 1.0
+ 00:53:34 up 5 days,  7:48,  3 users,  load average: 6.34, 2.94, 3.00
+[00:53:44] DISCARD batch: load 5.96 > 1.0
+ 00:53:44 up 5 days,  7:48,  3 users,  load average: 5.96, 2.98, 3.01
+[00:53:54] DISCARD batch: load 5.26 > 1.0
+ 00:53:54 up 5 days,  7:48,  3 users,  load average: 5.26, 2.93, 3.00
+[00:54:04] DISCARD batch: load 4.45 > 1.0
+ 00:54:04 up 5 days,  7:48,  3 users,  load average: 4.45, 2.83, 2.96
+[00:54:14] DISCARD batch: load 3.85 > 1.0
+ 00:54:14 up 5 days,  7:48,  3 users,  load average: 3.85, 2.75, 2.94
+[00:54:24] DISCARD batch: load 3.26 > 1.0
+ 00:54:24 up 5 days,  7:48,  3 users,  load average: 3.26, 2.66, 2.91
+[00:54:34] DISCARD batch: load 2.76 > 1.0
+ 00:54:34 up 5 days,  7:49,  3 users,  load average: 2.76, 2.58, 2.87
+[00:54:44] DISCARD batch: load 2.49 > 1.0
+ 00:54:44 up 5 days,  7:49,  3 users,  load average: 2.49, 2.52, 2.85
+[00:54:54] DISCARD batch: load 2.18 > 1.0
+ 00:54:54 up 5 days,  7:49,  3 users,  load average: 2.18, 2.46, 2.83
+[00:55:04] DISCARD batch: load 1.99 > 1.0
+ 00:55:04 up 5 days,  7:49,  3 users,  load average: 1.99, 2.41, 2.81
+[00:55:14] DISCARD batch: load 1.91 > 1.0
+ 00:55:14 up 5 days,  7:49,  3 users,  load average: 1.91, 2.38, 2.79
+[00:55:24] DISCARD batch: load 1.84 > 1.0
+ 00:55:24 up 5 days,  7:49,  3 users,  load average: 1.84, 2.35, 2.78
+[00:55:34] DISCARD batch: load 1.63 > 1.0
+ 00:55:34 up 5 days,  7:50,  3 users,  load average: 1.63, 2.29, 2.76
+[00:55:44] DISCARD batch: load 1.46 > 1.0
+ 00:55:44 up 5 days,  7:50,  3 users,  load average: 1.46, 2.23, 2.73
+[00:55:54] DISCARD batch: load 1.31 > 1.0
+ 00:55:54 up 5 days,  7:50,  3 users,  load average: 1.31, 2.17, 2.71
+[00:56:04] DISCARD batch: load 1.26 > 1.0
+ 00:56:04 up 5 days,  7:50,  3 users,  load average: 1.26, 2.13, 2.69
+[00:56:14] DISCARD batch: load 1.45 > 1.0
+ 00:56:14 up 5 days,  7:50,  3 users,  load average: 1.45, 2.14, 2.69
+[00:56:24] DISCARD batch: load 1.78 > 1.0
+ 00:56:24 up 5 days,  7:50,  3 users,  load average: 1.78, 2.19, 2.69
+[00:56:34] DISCARD batch: load 1.66 > 1.0
+ 00:56:34 up 5 days,  7:51,  3 users,  load average: 1.66, 2.15, 2.68
+[00:56:44] DISCARD batch: load 1.64 > 1.0
+ 00:56:44 up 5 days,  7:51,  3 users,  load average: 1.64, 2.13, 2.66
+[00:56:54] DISCARD batch: load 1.54 > 1.0
+ 00:56:54 up 5 days,  7:51,  3 users,  load average: 1.54, 2.09, 2.64
+[00:57:04] DISCARD batch: load 1.75 > 1.0
+ 00:57:04 up 5 days,  7:51,  3 users,  load average: 1.75, 2.12, 2.65
+[00:57:14] DISCARD batch: load 1.63 > 1.0
+ 00:57:14 up 5 days,  7:51,  3 users,  load average: 1.63, 2.08, 2.63
+[00:57:24] DISCARD batch: load 1.54 > 1.0
+ 00:57:24 up 5 days,  7:51,  3 users,  load average: 1.54, 2.04, 2.61
+[00:57:34] DISCARD batch: load 1.45 > 1.0
+ 00:57:34 up 5 days,  7:52,  3 users,  load average: 1.45, 2.01, 2.59
+[00:57:44] DISCARD batch: load 2.27 > 1.0
+ 00:57:44 up 5 days,  7:52,  3 users,  load average: 2.27, 2.17, 2.64
+[00:57:54] DISCARD batch: load 3.31 > 1.0
+ 00:57:54 up 5 days,  7:52,  3 users,  load average: 3.31, 2.40, 2.71
+[00:58:04] DISCARD batch: load 4.10 > 1.0
+ 00:58:04 up 5 days,  7:52,  3 users,  load average: 4.10, 2.60, 2.77
+[00:58:14] DISCARD batch: load 4.77 > 1.0
+ 00:58:14 up 5 days,  7:52,  3 users,  load average: 4.77, 2.79, 2.83
+[00:58:24] DISCARD batch: load 5.02 > 1.0
+ 00:58:24 up 5 days,  7:52,  3 users,  load average: 5.02, 2.92, 2.87
+[00:58:34] DISCARD batch: load 4.87 > 1.0
+ 00:58:34 up 5 days,  7:53,  3 users,  load average: 4.87, 2.95, 2.89
+[00:58:44] DISCARD batch: load 4.42 > 1.0
+ 00:58:44 up 5 days,  7:53,  3 users,  load average: 4.42, 2.92, 2.88
+[00:58:54] DISCARD batch: load 3.82 > 1.0
+ 00:58:54 up 5 days,  7:53,  3 users,  load average: 3.82, 2.84, 2.85
+== building CGO_ENABLED=0 proxy and helper into /tmp/opencode-load-aa
+== writing ~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/load/results/aa.csv
+== mode=pinned pairs=9 duration=10s rate=2000 conns=16 threads=4
+[00:59:27] DISCARD batch: other_load 1.27 > 1.0 (loadavg 2.96)
+ 00:59:27 up 5 days,  7:53,  3 users,  load average: 2.96, 2.72, 2.81
+[00:59:38] DISCARD batch: other_load 1.24 > 1.0 (loadavg 2.66)
+ 00:59:38 up 5 days,  7:54,  3 users,  load average: 2.53, 2.64, 2.78
+[00:59:49] DISCARD batch: other_load 2.01 > 1.0 (loadavg 2.29)
+ 00:59:49 up 5 days,  7:54,  3 users,  load average: 2.29, 2.59, 2.76
+[01:00:00] DISCARD batch: other_load 1.17 > 1.0 (loadavg 2.24)
+ 01:00:00 up 5 days,  7:54,  3 users,  load average: 2.24, 2.57, 2.75
+[01:00:11] DISCARD batch: other_load 2.00 > 1.0 (loadavg 2.13)
+ 01:00:11 up 5 days,  7:54,  3 users,  load average: 2.13, 2.53, 2.74
+[01:00:22] DISCARD batch: other_load 1.08 > 1.0 (loadavg 2.11)
+ 01:00:22 up 5 days,  7:54,  3 users,  load average: 2.11, 2.51, 2.73
+[01:00:33] DISCARD batch: other_load 1.65 > 1.0 (loadavg 2.02)
+ 01:00:33 up 5 days,  7:55,  3 users,  load average: 1.86, 2.44, 2.70
+[01:00:44] DISCARD batch: other_load 1.08 > 1.0 (loadavg 1.80)
+ 01:00:44 up 5 days,  7:55,  3 users,  load average: 1.80, 2.41, 2.69
+[01:00:55] DISCARD batch: other_load 1.28 > 1.0 (loadavg 1.76)
+ 01:00:55 up 5 days,  7:55,  3 users,  load average: 1.76, 2.38, 2.68
+[01:01:06] DISCARD batch: other_load 1.60 > 1.0 (loadavg 1.72)
+ 01:01:06 up 5 days,  7:55,  3 users,  load average: 1.72, 2.35, 2.66
+[01:01:17] DISCARD batch: other_load 1.31 > 1.0 (loadavg 1.69)
+ 01:01:17 up 5 days,  7:55,  3 users,  load average: 1.69, 2.32, 2.65
+[01:01:28] DISCARD batch: other_load 1.22 > 1.0 (loadavg 1.66)
+ 01:01:28 up 5 days,  7:55,  3 users,  load average: 1.52, 2.25, 2.62
+[01:01:39] DISCARD batch: other_load 1.18 > 1.0 (loadavg 1.44)
+ 01:01:39 up 5 days,  7:56,  3 users,  load average: 1.44, 2.21, 2.60
+[01:01:50] DISCARD batch: other_load 1.38 > 1.0 (loadavg 1.37)
+ 01:01:50 up 5 days,  7:56,  3 users,  load average: 1.37, 2.17, 2.59
+[01:03:29] DISCARD pair 4: other_load 1.57 > 1.0
+[01:03:30] DISCARD batch: other_load 1.69 > 1.0 (loadavg 2.07)
+ 01:03:30 up 5 days,  7:58,  3 users,  load average: 2.07, 2.14, 2.53
+[01:04:46] DISCARD pair 6: other_load 1.37 > 1.0
+[01:04:47] DISCARD batch: other_load 1.42 > 1.0 (loadavg 1.55)
+ 01:04:47 up 5 days,  7:59,  3 users,  load average: 1.55, 1.99, 2.44
+[01:05:20] DISCARD batch: other_load 1.80 > 1.0 (loadavg 1.83)
+ 01:05:20 up 5 days,  7:59,  3 users,  load average: 1.83, 2.00, 2.43
+[01:05:52] DISCARD pair 7: other_load 1.11 > 1.0
+[01:05:54] DISCARD batch: other_load 1.84 > 1.0 (loadavg 2.09)
+ 01:05:54 up 5 days,  8:00,  3 users,  load average: 2.01, 2.02, 2.42
+== done: ~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/load/results/aa.csv
+pinned A: n=10 rps_med=1998.9 p50_med=1.400ms p99_med=2.580ms cpu1k_med=0.12505s errors=0
+pinned B: n=10 rps_med=1998.9 p50_med=1.455ms p99_med=2.600ms cpu1k_med=0.12455s errors=0
+unpinned A: n=10 rps_med=1998.9 p50_med=1.470ms p99_med=3.865ms cpu1k_med=0.17857s errors=0
+unpinned B: n=10 rps_med=1998.9 p50_med=1.445ms p99_med=3.575ms cpu1k_med=0.16858s errors=0

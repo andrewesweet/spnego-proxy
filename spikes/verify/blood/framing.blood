@@ -1,0 +1,237 @@
+namespace verify_spike
+
+/// RFC 9112 section 6 request body framing decision.
+@derive(Eq)
+pub enum Framing {
+    Bad,
+    Absent,
+    Length(u64),
+    Chunked,
+}
+
+pub fn decode_lines(s: str) -> Vec<str> {
+    if s.is_empty() {
+        let none: Vec<str> = []
+        none
+    } else {
+        s.split("\n")
+    }
+}
+
+priv fn is_token_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '!'
+        || c == '#'
+        || c == '$'
+        || c == '%'
+        || c == '&'
+        || c == '\''
+        || c == '*'
+        || c == '+'
+        || c == '-'
+        || c == '.'
+        || c == '^'
+        || c == '_'
+        || c == '`'
+        || c == '|'
+        || c == '~'
+}
+
+priv fn is_chunked(tok: str) -> bool {
+    if tok.len() != 7 {
+        return false
+    }
+    let want = "chunked"
+    for i in 0..7 {
+        let a = tok.byte(i)
+        let b = want.byte(i)
+        let low = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        if low != b {
+            return false
+        }
+    }
+    true
+}
+
+/// Strict decimal u64: non-empty ASCII digits, no sign, no whitespace, no overflow.
+pub fn parse_cl_part(part: str) -> Option<u64> {
+    if part.is_empty() {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d: u64 = (c - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        n = n * 10 + d
+    }
+    .Some(n)
+}
+
+/// Decide request body framing from encoded Content-Length and
+/// Transfer-Encoding lines. With bug=true, differing duplicate Content-Length
+/// values are accepted (the planted bug).
+pub fn decide(cl: str, te: str, bug: bool) -> Framing {
+    let cl_lines = decode_lines(cl)
+    let te_lines = decode_lines(te)
+    if !cl_lines.is_empty() && !te_lines.is_empty() {
+        return .Bad
+    }
+    if !te_lines.is_empty() {
+        let tokens: Vec<str> = []
+        for line in te_lines {
+            let parts = line.split(",")
+            for part in parts {
+                let tok = part.trim()
+                if tok.is_empty() {
+                    return .Bad
+                }
+                for i in 0..tok.len() {
+                    if !is_token_byte(tok.byte(i)) {
+                        return .Bad
+                    }
+                }
+                tokens.push(tok)
+            }
+        }
+        if tokens.is_empty() {
+            return .Bad
+        }
+        if !is_chunked(tokens[tokens.len() - 1]) {
+            return .Bad
+        }
+        for i in 0..(tokens.len() - 1) {
+            if is_chunked(tokens[i]) {
+                return .Bad
+            }
+        }
+        return .Chunked
+    }
+    if !cl_lines.is_empty() {
+        let seen = false
+        let want: u64 = 0
+        for line in cl_lines {
+            let parts = line.split(",")
+            for part in parts {
+                let n: u64 = match parse_cl_part(part) {
+                    .Some(v) => v,
+                    .None => return .Bad,
+                }
+                if seen && n != want {
+                    if !bug {
+                        return .Bad
+                    }
+                } else {
+                    seen = true
+                    want = n
+                }
+            }
+        }
+        if !seen {
+            return .Bad
+        }
+        return .Length(want)
+    }
+    .Absent
+}
+
+priv fn want_bad(r: Framing, _why: str) -> str {
+    if r is .Bad {
+        ""
+    } else {
+        "accepted invalid headers"
+    }
+}
+
+/// Independent spec predicate. Returns "" when r obeys the rules.
+pub fn check_invariants(cl: str, te: str, r: Framing) -> str {
+    let cl_lines = decode_lines(cl)
+    let te_lines = decode_lines(te)
+    if !cl_lines.is_empty() && !te_lines.is_empty() {
+        if r is .Bad { return "" }
+        return "accepted both Content-Length and Transfer-Encoding"
+    }
+    if cl_lines.is_empty() && te_lines.is_empty() {
+        if r is .Absent { return "" }
+        return "rejected no framing headers"
+    }
+    if !te_lines.is_empty() {
+        let tokens: Vec<str> = []
+        let chunked_count: u64 = 0
+        for line in te_lines {
+            let parts = line.split(",")
+            for part in parts {
+                let tok = part.trim()
+                if tok.is_empty() {
+                    return want_bad(r, "empty transfer-coding")
+                }
+                for i in 0..tok.len() {
+                    if !is_token_byte(tok.byte(i)) {
+                        return want_bad(r, "invalid transfer-coding byte")
+                    }
+                }
+                if is_chunked(tok) {
+                    chunked_count = chunked_count + 1
+                }
+                tokens.push(tok)
+            }
+        }
+        if tokens.is_empty() || !is_chunked(tokens[tokens.len() - 1]) {
+            return want_bad(r, "final transfer-coding is not chunked")
+        }
+        if chunked_count != 1 {
+            return want_bad(r, "chunked applied more than once")
+        }
+        if r is .Chunked { return "" }
+        return "did not accept a valid final chunked Transfer-Encoding"
+    }
+    let seen = false
+    let want: u64 = 0
+    for line in cl_lines {
+        let parts = line.split(",")
+        for part in parts {
+            let parsed = parse_cl_part(part)
+            let n: u64 = match parsed {
+                .Some(v) => v,
+                .None => return want_bad(r, "malformed Content-Length"),
+            }
+            if seen && n != want {
+                return want_bad(r, "differing duplicate Content-Length")
+            }
+            seen = true
+            want = n
+        }
+    }
+    if !seen {
+        return want_bad(r, "no Content-Length")
+    }
+    match r {
+        .Length(v) => if v == want { "" } else { "wrong Content-Length decision" },
+        _ => "wrong Content-Length decision",
+    }
+}
+
+pub fn decide_ok(cl: str, te: str, bug: bool) -> str {
+    let r = decide(cl, te, bug)
+    check_invariants(cl, te, r)
+}
+
+pub fn bench_decide(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let ok: u64 = match decide("5", "gzip, chunked", false) {
+            Framing.Length(n) => n,
+            Framing.Chunked => 1,
+            _ => 0,
+        }
+        acc = acc + ok
+    }
+    acc
+}

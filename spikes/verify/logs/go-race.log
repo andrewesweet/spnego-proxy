@@ -1,0 +1,5 @@
+=== RUN   TestBreakerGood
+    breaker_test.go:70: stats: badLogins=4 probes=1 peakHalf=1 startedOpen=false state=1
+--- PASS: TestBreakerGood (0.00s)
+PASS
+ok  	verify_spike	1.010s

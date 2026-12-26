@@ -1,0 +1,21 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running tests/p2_loom.rs (target/debug/build/verify_spike/0302ca8b940f3505/out/p2_loom-0302ca8b940f3505)
+
+running 1 test
+test p2_loom_breaker ... FAILED
+
+failures:
+
+---- p2_loom_breaker stdout ----
+
+thread 'p2_loom_breaker' (2313180) panicked at tests/p2_loom.rs:41:9:
+loom found broken invariants ["KDCFailuresBounded"] stats=BreakerStats { bad_logins: 3, probes: 1, peak_half: 1, started_open: false, state: Open }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    p2_loom_breaker
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test p2_loom`

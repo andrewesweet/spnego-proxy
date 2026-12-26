@@ -1,0 +1,47 @@
+namespace blood_net.atomics
+
+fn worker(move counter: Shared<Atomic<u64>>, move ids: Shared<Mutex<Vec<u64>>>) needs { std.tasks.Tasks, std.sys.Poll } {
+    // Each worker owns its own event loop poller.
+    let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => {
+        Shared.release_atomic(move counter)
+        std.sync.Shared.release_mutex(move ids)
+        return
+    } }
+    let p = poll
+    std.sys.Poll.close(mut p) ?? ()
+    let tid = std.perf.thread_id()
+    std.sync.Shared.with_mutex(ids, { mut v => v.push(tid) })
+    for _ in 0..20000 {
+        std.sync.Shared.with(counter, { a => let _ = a.fetch_add(1u64, .Relaxed) })
+    }
+    Shared.release_atomic(move counter)
+    std.sync.Shared.release_mutex(move ids)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll } {
+    provide { std.tasks.PoolTasks } {
+        let counter = Shared.new_atomic<u64>(0)
+        let ids = Shared.new_mutex<Vec<u64>>(Vec.new())
+        let t0 = std.perf.now_ns()
+        std.sys.Clock.sleep(std.time.millis(20))
+        let elapsed = std.perf.now_ns() - t0
+        scope {
+            let t1 = fork { worker(counter.share(), ids.share()) }
+            let t2 = fork { worker(counter.share(), ids.share()) }
+            let t3 = fork { worker(counter.share(), ids.share()) }
+            let t4 = fork { worker(counter.share(), ids.share()) }
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move t2)
+            std.tasks.Task.join_ok(move t3)
+            std.tasks.Task.join_ok(move t4)
+        }
+        let total = Shared.with(counter, { a => a.load(.SeqCst) })
+        let n = Shared.with_mutex(ids, { v => v.len() })
+        let uniq = Shared.with_mutex(ids, { v => v.sort() ; v[0] })
+        let s = "counter=$total worker_tids=$n first_tid=$uniq span_ns=$elapsed\n"
+        std.sys.Stdio.write_out(s) catch { std.sys.IoError { .. } => () }
+        Shared.release_atomic(move counter)
+        std.sync.Shared.release_mutex(move ids)
+    }
+    0
+}

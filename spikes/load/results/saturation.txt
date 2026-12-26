@@ -1,0 +1,21 @@
+[01:08:18] uptime:  01:08:18 up 5 days,  8:02,  3 users,  load average: 1.49, 1.84, 2.30
+== wrk closed-loop direct
+Running 5s test @ http://127.0.0.1:19000/
+  4 threads and 64 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     1.59ms   10.86ms 499.05ms   99.74%
+    Req/Sec    13.70k     1.93k   22.91k    85.15%
+  275443 requests in 5.10s, 299.98MB read
+Requests/sec:  54008.66
+Transfer/sec:     58.82MB
+[01:08:24] uptime:  01:08:24 up 5 days,  8:02,  3 users,  load average: 1.69, 1.88, 2.30
+== oha unthrottled direct
+unthrottled: rps=55682.321774982076 status={'200': 167232} errors={'aborted due to deadline': 63}
+[01:09:13] uptime:  01:09:13 up 5 days,  8:03,  3 users,  load average: 1.28, 1.74, 2.24
+rate=10000: rps=9991.301106664809 p50=0.000612548 p99=0.001303674 status={'200': 29983} errors={}
+[01:09:17] uptime:  01:09:17 up 5 days,  8:03,  3 users,  load average: 1.26, 1.72, 2.23
+rate=20000: rps=19983.5082760037 p50=0.000735375 p99=0.001808521 status={'200': 59972} errors={'aborted due to deadline': 1}
+[01:09:21] uptime:  01:09:21 up 5 days,  8:03,  3 users,  load average: 2.04, 1.88, 2.28
+rate=40000: rps=39968.59032532216 p50=0.000986132 p99=0.003089653 status={'200': 119969} errors={'aborted due to deadline': 8}
+[01:09:25] uptime:  01:09:25 up 5 days,  8:03,  3 users,  load average: 2.19, 1.91, 2.29
+rate=60000: rps=59759.010479427394 p50=0.034674894 p99=0.052697324 status={'200': 179377} errors={'aborted due to deadline': 6}

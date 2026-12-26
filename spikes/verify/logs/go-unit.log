@@ -1,0 +1,32 @@
+=== RUN   TestBreakerGood
+    breaker_test.go:70: stats: badLogins=4 probes=1 peakHalf=1 startedOpen=false state=1
+--- PASS: TestBreakerGood (0.00s)
+=== RUN   TestBreakerBug
+    breaker_test.go:80: set SPIKE_BUG=unserialised or SPIKE_BUG=max2
+--- SKIP: TestBreakerBug (0.00s)
+=== RUN   TestPropertyQuick
+--- PASS: TestPropertyQuick (0.00s)
+=== RUN   TestTable
+--- PASS: TestTable (0.00s)
+=== RUN   FuzzFraming
+=== RUN   FuzzFraming/seed#0
+=== RUN   FuzzFraming/seed#1
+=== RUN   FuzzFraming/seed#2
+=== RUN   FuzzFraming/seed#3
+=== RUN   FuzzFraming/seed#4
+=== RUN   FuzzFraming/seed#5
+=== RUN   FuzzFraming/seed#6
+=== RUN   FuzzFraming/seed#7
+=== RUN   FuzzFraming/e32e758e8acc7392
+--- PASS: FuzzFraming (0.00s)
+    --- PASS: FuzzFraming/seed#0 (0.00s)
+    --- PASS: FuzzFraming/seed#1 (0.00s)
+    --- PASS: FuzzFraming/seed#2 (0.00s)
+    --- PASS: FuzzFraming/seed#3 (0.00s)
+    --- PASS: FuzzFraming/seed#4 (0.00s)
+    --- PASS: FuzzFraming/seed#5 (0.00s)
+    --- PASS: FuzzFraming/seed#6 (0.00s)
+    --- PASS: FuzzFraming/seed#7 (0.00s)
+    --- PASS: FuzzFraming/e32e758e8acc7392 (0.00s)
+PASS
+ok  	verify_spike	0.006s

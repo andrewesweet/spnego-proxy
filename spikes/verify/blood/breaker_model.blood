@@ -1,0 +1,344 @@
+namespace verify_spike
+
+/// Packed state of formal/m2-token-breaker/Breaker.tla for up to 8 callers.
+/// pc: 3 bits/caller (0 idle, 1 admitted, 2 in_kdc, 3 returned, 4 finished)
+/// made: 3 bits/caller; call_gen: 8 bits/caller.
+@derive(Copy, Eq, Ord, Hash)
+pub struct BState {
+    pub state: u8, // 0 closed, 1 open, 2 half_open
+    pub generation: u64,
+    pub requests: u64,
+    pub consec: u64,
+    pub bad: u64,
+    pub probes: u64,
+    pub pc: u64,
+    pub made: u64,
+    pub call_gen: u64,
+    pub inner_holder: u64,
+    pub exec_holder: u64,
+    pub started_open: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum BAct {
+    CallerRejected { c: u8 },
+    CallerAdmitted { c: u8 },
+    InnerSendsLogin { c: u8 },
+    InnerReturnsError { c: u8 },
+    AfterRequest { c: u8 },
+    TimeoutElapses,
+}
+
+@derive(Copy)
+pub struct BreakerModel {
+    pub k: u8,
+    pub calls: u64,
+    pub threshold: u64,
+    pub max_requests: u64,
+    pub serialize: bool,
+    pub invariants: u8, // 0 all three, 1 SingleProbe only
+}
+
+pub fn pc_get(v: u64, c: u8) -> u64 {
+    (v >> (c.to_u64() * 3)) & 7
+}
+
+pub fn pc_set(v: u64, c: u8, x: u64) -> u64 {
+    let sh: u64 = c.to_u64() * 3
+    (v & ~(7u64 << sh)) | (x << sh)
+}
+
+pub fn made_get(v: u64, c: u8) -> u64 {
+    (v >> (c.to_u64() * 3)) & 7
+}
+
+pub fn made_set(v: u64, c: u8, x: u64) -> u64 {
+    let sh: u64 = c.to_u64() * 3
+    (v & ~(7u64 << sh)) | (x << sh)
+}
+
+pub fn callgen_get(v: u64, c: u8) -> u64 {
+    (v >> (c.to_u64() * 8)) & 0xff
+}
+
+pub fn callgen_set(v: u64, c: u8, x: u64) -> u64 {
+    let sh: u64 = c.to_u64() * 8
+    (v & ~(0xffu64 << sh)) | ((x & 0xffu64) << sh)
+}
+
+pub fn b_new_generation(s: BState, to: u8) -> BState {
+    BState {
+        state: to,
+        generation: s.generation + 1,
+        requests: 0,
+        consec: 0,
+        bad: s.bad,
+        probes: s.probes,
+        pc: s.pc,
+        made: s.made,
+        call_gen: s.call_gen,
+        inner_holder: s.inner_holder,
+        exec_holder: s.exec_holder,
+        started_open: s.started_open,
+    }
+}
+
+pub fn b_can_reject(m: BreakerModel, s: BState, c: u8) -> bool {
+    pc_get(s.pc, c) == 0
+        && made_get(s.made, c) < m.calls
+        && (!m.serialize || s.exec_holder == 0)
+        && (s.state == 1 || (s.state == 2 && s.requests >= m.max_requests))
+}
+
+pub fn b_can_admit(m: BreakerModel, s: BState, c: u8) -> bool {
+    pc_get(s.pc, c) == 0
+        && made_get(s.made, c) < m.calls
+        && (!m.serialize || s.exec_holder == 0)
+        && (s.state == 0 || (s.state == 2 && s.requests < m.max_requests))
+}
+
+pub fn b_can_send(m: BreakerModel, s: BState, c: u8) -> bool {
+    let _ = m
+    pc_get(s.pc, c) == 1 && s.inner_holder == 0
+}
+
+pub fn b_can_return(m: BreakerModel, s: BState, c: u8) -> bool {
+    let _ = m
+    pc_get(s.pc, c) == 2
+}
+
+pub fn b_can_after(m: BreakerModel, s: BState, c: u8) -> bool {
+    let _ = m
+    pc_get(s.pc, c) == 3
+}
+
+pub fn b_reject(s: BState, c: u8, calls: u64) -> BState {
+    let n: u64 = made_get(s.made, c) + 1
+    BState {
+        state: s.state,
+        generation: s.generation,
+        requests: s.requests,
+        consec: s.consec,
+        bad: s.bad,
+        probes: s.probes,
+        pc: pc_set(s.pc, c, if n == calls { 4 } else { 0 }),
+        made: made_set(s.made, c, n),
+        call_gen: s.call_gen,
+        inner_holder: s.inner_holder,
+        exec_holder: s.exec_holder,
+        started_open: s.started_open,
+    }
+}
+
+pub fn b_admit(m: BreakerModel, s: BState, c: u8) -> BState {
+    BState {
+        state: s.state,
+        generation: s.generation,
+        requests: s.requests + 1,
+        consec: s.consec,
+        bad: s.bad,
+        probes: if s.state == 2 { s.probes + 1 } else { s.probes },
+        pc: pc_set(s.pc, c, 1),
+        made: s.made,
+        call_gen: callgen_set(s.call_gen, c, s.generation),
+        inner_holder: s.inner_holder,
+        exec_holder: if m.serialize { c.to_u64() + 1 } else { s.exec_holder },
+        started_open: s.started_open,
+    }
+}
+
+pub fn b_send(s: BState, c: u8) -> BState {
+    BState {
+        state: s.state,
+        generation: s.generation,
+        requests: s.requests,
+        consec: s.consec,
+        bad: s.bad + 1,
+        probes: s.probes,
+        pc: pc_set(s.pc, c, 2),
+        made: s.made,
+        call_gen: s.call_gen,
+        inner_holder: c.to_u64() + 1,
+        exec_holder: s.exec_holder,
+        started_open: s.started_open || s.state == 1,
+    }
+}
+
+pub fn b_returns(s: BState, c: u8) -> BState {
+    BState {
+        state: s.state,
+        generation: s.generation,
+        requests: s.requests,
+        consec: s.consec,
+        bad: s.bad,
+        probes: s.probes,
+        pc: pc_set(s.pc, c, 3),
+        made: s.made,
+        call_gen: s.call_gen,
+        inner_holder: 0,
+        exec_holder: s.exec_holder,
+        started_open: s.started_open,
+    }
+}
+
+pub fn b_after(m: BreakerModel, s: BState, c: u8) -> BState {
+    let n: u64 = made_get(s.made, c) + 1
+    let base: BState = BState {
+        state: s.state,
+        generation: s.generation,
+        requests: s.requests,
+        consec: s.consec,
+        bad: s.bad,
+        probes: s.probes,
+        pc: pc_set(s.pc, c, if n == m.calls { 4 } else { 0 }),
+        made: made_set(s.made, c, n),
+        call_gen: s.call_gen,
+        inner_holder: s.inner_holder,
+        exec_holder: if m.serialize { 0 } else { s.exec_holder },
+        started_open: s.started_open,
+    }
+    if callgen_get(s.call_gen, c) != s.generation {
+        return base
+    }
+    if s.state == 2 {
+        return b_new_generation(base, 1)
+    }
+    if s.consec + 1 >= m.threshold {
+        return b_new_generation(base, 1)
+    }
+    BState {
+        state: base.state,
+        generation: base.generation,
+        requests: base.requests,
+        consec: s.consec + 1,
+        bad: base.bad,
+        probes: base.probes,
+        pc: base.pc,
+        made: base.made,
+        call_gen: base.call_gen,
+        inner_holder: base.inner_holder,
+        exec_holder: base.exec_holder,
+        started_open: base.started_open,
+    }
+}
+
+pub fn b_name(a: BAct) -> str {
+    match a {
+        BAct.CallerRejected { c } => "reject ${c}",
+        BAct.CallerAdmitted { c } => "admit ${c}",
+        BAct.InnerSendsLogin { c } => "login ${c}",
+        BAct.InnerReturnsError { c } => "return ${c}",
+        BAct.AfterRequest { c } => "after ${c}",
+        BAct.TimeoutElapses => "timeout",
+    }
+}
+
+impl verify.Model<BState, BAct> for BreakerModel {
+    fn init(m: Self, mut out: Vec<BState>) {
+        let _ = m
+        out.push(BState {
+            state: 0,
+            generation: 0,
+            requests: 0,
+            consec: 0,
+            bad: 0,
+            probes: 0,
+            pc: 0,
+            made: 0,
+            call_gen: 0,
+            inner_holder: 0,
+            exec_holder: 0,
+            started_open: false,
+        })
+    }
+
+    fn actions(m: Self, s: BState, mut out: Vec<BAct>) {
+        for i in 0..m.k {
+            let c: u8 = i
+            if b_can_reject(m, s, c) {
+                out.push(BAct.CallerRejected { c })
+            }
+            if b_can_admit(m, s, c) {
+                out.push(BAct.CallerAdmitted { c })
+            }
+            if b_can_send(m, s, c) {
+                out.push(BAct.InnerSendsLogin { c })
+            }
+            if b_can_return(m, s, c) {
+                out.push(BAct.InnerReturnsError { c })
+            }
+            if b_can_after(m, s, c) {
+                out.push(BAct.AfterRequest { c })
+            }
+        }
+        if s.state == 1 {
+            out.push(BAct.TimeoutElapses)
+        }
+    }
+
+    fn step(m: Self, s: BState, a: BAct) -> Option<BState> {
+        match a {
+            BAct.CallerRejected { c } => {
+                if b_can_reject(m, s, c) {
+                    .Some(b_reject(s, c, m.calls))
+                } else {
+                    Option<BState>.None
+                }
+            },
+            BAct.CallerAdmitted { c } => {
+                if b_can_admit(m, s, c) {
+                    .Some(b_admit(m, s, c))
+                } else {
+                    Option<BState>.None
+                }
+            },
+            BAct.InnerSendsLogin { c } => {
+                if b_can_send(m, s, c) {
+                    .Some(b_send(s, c))
+                } else {
+                    Option<BState>.None
+                }
+            },
+            BAct.InnerReturnsError { c } => {
+                if b_can_return(m, s, c) {
+                    .Some(b_returns(s, c))
+                } else {
+                    Option<BState>.None
+                }
+            },
+            BAct.AfterRequest { c } => {
+                if b_can_after(m, s, c) {
+                    .Some(b_after(m, s, c))
+                } else {
+                    Option<BState>.None
+                }
+            },
+            BAct.TimeoutElapses => {
+                if s.state == 1 {
+                    .Some(b_new_generation(s, 2))
+                } else {
+                    Option<BState>.None
+                }
+            },
+        }
+    }
+
+    fn check(m: Self, s: BState, mut broken: Vec<verify.FailureId>) {
+        if m.invariants == 0 && s.bad > m.threshold + s.probes {
+            broken.push(verify.FailureId.invariant("breaker", verify.FailureKind.Custom("KDCFailuresBounded")))
+        }
+        if m.invariants == 0 && s.started_open {
+            broken.push(verify.FailureId.invariant("breaker", verify.FailureKind.Custom("NoLoginWhileOpen")))
+        }
+        if s.state == 2 && s.requests > 1 {
+            broken.push(verify.FailureId.invariant("breaker", verify.FailureKind.Custom("SingleProbe")))
+        }
+    }
+}
+
+impl verify.Named<BAct> for BreakerModel {
+    fn action_name(m: Self, a: BAct) -> str {
+        let _ = m
+        b_name(a)
+    }
+}

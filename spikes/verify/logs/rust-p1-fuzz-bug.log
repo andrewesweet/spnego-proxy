@@ -1,0 +1,84 @@
+    Finished `release` profile [optimized + partial debuginfo] target(s) in 0.02s
+    Finished `release` profile [optimized + partial debuginfo] target(s) in 0.00s
+     Running `fuzz/target/x86_64-unknown-linux-gnu/release/framing -artifact_prefix=~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/artifacts/framing/ -runs=200000 ~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/corpus/framing`
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2515143629
+INFO: Loaded 1 modules   (1403 inline 8-bit counters): 1403 [0x566e986db910, 0x566e986dbe8b), 
+INFO: Loaded 1 PC tables (1403 PCs): 1403 [0x566e986dbe90,0x566e986e1640), 
+INFO:       82 files found in ~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/corpus/framing
+INFO: -max_len is not provided; libFuzzer will not generate inputs larger than 4096 bytes
+INFO: seed corpus: files: 82 min: 1b max: 14b total: 686b rss: 33Mb
+#83	INITED cov: 365 ft: 687 corp: 58/456b exec/s: 0 rss: 38Mb
+#95	NEW    cov: 365 ft: 688 corp: 59/468b lim: 14 exec/s: 0 rss: 39Mb L: 12/14 MS: 2 InsertByte-CrossOver-
+#120	NEW    cov: 365 ft: 689 corp: 60/482b lim: 14 exec/s: 0 rss: 40Mb L: 14/14 MS: 5 ChangeByte-ChangeBit-ChangeByte-CopyPart-ShuffleBytes-
+#122	NEW    cov: 365 ft: 693 corp: 61/490b lim: 14 exec/s: 0 rss: 40Mb L: 8/14 MS: 2 CopyPart-CrossOver-
+#154	REDUCE cov: 365 ft: 693 corp: 61/489b lim: 14 exec/s: 0 rss: 41Mb L: 13/14 MS: 2 ChangeBinInt-EraseBytes-
+#190	NEW    cov: 365 ft: 697 corp: 62/499b lim: 14 exec/s: 0 rss: 41Mb L: 10/14 MS: 1 CrossOver-
+#202	NEW    cov: 365 ft: 701 corp: 63/513b lim: 14 exec/s: 0 rss: 41Mb L: 14/14 MS: 2 CrossOver-CopyPart-
+#239	NEW    cov: 365 ft: 704 corp: 64/516b lim: 14 exec/s: 0 rss: 42Mb L: 3/14 MS: 2 ChangeBit-ShuffleBytes-
+#241	NEW    cov: 365 ft: 708 corp: 65/520b lim: 14 exec/s: 0 rss: 42Mb L: 4/14 MS: 2 CopyPart-CopyPart-
+
+thread '<unnamed>' (2313099) panicked at fuzz_targets/framing.rs:16:9:
+cl="5\n2\n5" te="": accepted invalid headers (differing duplicate Content-Length)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+==2313099== ERROR: libFuzzer: deadly signal
+    #0 0x566e9852c4e1  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x1314e1) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #1 0x566e985a3dfd  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x1a8dfd) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #2 0x566e9857a315  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x17f315) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #3 0x70368404535f  (/lib/x86_64-linux-gnu/libc.so.6+0x4535f) (BuildId: f4b9688e06e5cbd9a4d6ce8cb3c53d639fc8db42)
+    #4 0x70368409e92b  (/lib/x86_64-linux-gnu/libc.so.6+0x9e92b) (BuildId: f4b9688e06e5cbd9a4d6ce8cb3c53d639fc8db42)
+    #5 0x7036840452ad  (/lib/x86_64-linux-gnu/libc.so.6+0x452ad) (BuildId: f4b9688e06e5cbd9a4d6ce8cb3c53d639fc8db42)
+    #6 0x7036840288fe  (/lib/x86_64-linux-gnu/libc.so.6+0x288fe) (BuildId: f4b9688e06e5cbd9a4d6ce8cb3c53d639fc8db42)
+    #7 0x566e986acc29  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x2b1c29) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #8 0x566e986ab8a9  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x2b08a9) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #9 0x566e98563264  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x168264) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #10 0x566e986abb31  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x2b0b31) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #11 0x566e9869a051  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x29f051) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #12 0x566e98693078  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x298078) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #13 0x566e9869a73c  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x29f73c) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #14 0x566e986bed6b  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x2c3d6b) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #15 0x566e98553fea  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x158fea) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #16 0x566e98555d6c  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x15ad6c) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #17 0x566e98562df4  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x167df4) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #18 0x566e98563bcb  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x168bcb) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #19 0x566e985624ed  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x1674ed) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #20 0x566e9857b1cf  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x1801cf) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #21 0x566e98596512  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x19b512) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #22 0x566e9859a274  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x19f274) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #23 0x566e9859eaef  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x1a3aef) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #24 0x566e9861744e  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x21c44e) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #25 0x566e98563c86  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x168c86) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+    #26 0x70368402a1c9  (/lib/x86_64-linux-gnu/libc.so.6+0x2a1c9) (BuildId: f4b9688e06e5cbd9a4d6ce8cb3c53d639fc8db42)
+    #27 0x70368402a28a  (/lib/x86_64-linux-gnu/libc.so.6+0x2a28a) (BuildId: f4b9688e06e5cbd9a4d6ce8cb3c53d639fc8db42)
+    #28 0x566e9848da94  (~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/target/x86_64-unknown-linux-gnu/release/framing+0x92a94) (BuildId: d7ac20add45dff658d3958a69de15f16f0398fce)
+
+NOTE: libFuzzer has rudimentary signal handlers.
+      Combine libFuzzer with AddressSanitizer or similar for better crash reports.
+SUMMARY: libFuzzer: deadly signal
+MS: 1 ChangeASCIIInt-; base unit: 2c5f39806bc8779142f1ae071f11ed7141bd1393
+0x35,0xa,0x32,0xa,0x35,
+5\0122\0125
+artifact_prefix='~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/artifacts/framing/'; Test unit written to ~/.t3/worktrees/spnego-proxy/t3-b5820031-3801b997eea57793/spikes/verify/rust/fuzz/artifacts/framing/crash-14bb4bdb232d38a57f7115cc6a9c80ac86351edf
+Base64: NQoyCjU=
+
+────────────────────────────────────────────────────────────────────────────────
+
+Failing input:
+
+	fuzz/artifacts/framing/crash-14bb4bdb232d38a57f7115cc6a9c80ac86351edf
+
+Output of `std::fmt::Debug`:
+
+	[53, 10, 50, 10, 53]
+
+Reproduce with:
+
+	cargo fuzz run framing fuzz/artifacts/framing/crash-14bb4bdb232d38a57f7115cc6a9c80ac86351edf
+
+Minimize test case with:
+
+	cargo fuzz tmin framing fuzz/artifacts/framing/crash-14bb4bdb232d38a57f7115cc6a9c80ac86351edf
+
+────────────────────────────────────────────────────────────────────────────────
+
+Error: Fuzz target exited with exit status: 77

@@ -1,0 +1,18 @@
+query-v2 test scope=declarations
+verify_spike.p1 fuzz bug (depth 0, Direct) vm
+  fail cases=14 seed=0 corpus=12 edges=336 milestones=0: assertion_failed: "accepted invalid headers" != ""
+  original: bt1_24_verify_spike.p1 fuzz bug_0_3_1_0_1_0
+  strict confirmations: 2
+  shrink: 32/192 probes
+  reduced: bt1_24_verify_spike.p1 fuzz bug_0_3_0_0_1_0
+  rerun: blood test --replay 'bt1_24_verify_spike.p1 fuzz bug_0_3_0_0_1_0' --engine vm
+  stack:
+  verify_spike:verify_spike.p1 fuzz bug
+    local0 = 0
+    local1 = {14 fields}
+    local3 = str(len=24)
+  entry.report
+    idx = 0
+    w0 = 0
+    case0 a1 = {0 fields}
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
