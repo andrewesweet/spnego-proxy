@@ -144,3 +144,33 @@ func BenchmarkToken(b *testing.B) {
 		}
 	})
 }
+
+// TestTokenMintTimeAlwaysAdvances checks that no two tokens have the same time,
+// whatever the clock does: a service could take the second one for a replay.
+func TestTokenMintTimeAlwaysAdvances(t *testing.T) {
+	cl, ticket, key, _ := newTestTicket(t, etypeID.AES256_CTS_HMAC_SHA1_96)
+	mint := newTokenMint(cl, ticket, key)
+	if mint == nil {
+		t.Fatal("no mint")
+	}
+	now := time.Now()
+	times := []time.Time{now, now.Add(2 * time.Millisecond), now, now.Add(-30 * time.Second)}
+	for range 1500 {
+		times = append(times, now)
+	}
+	var last time.Time
+	for i, at := range times {
+		if _, err := mint.token(at); err != nil {
+			t.Fatal(err)
+		}
+		if !mint.last.After(last) {
+			t.Fatalf("token %d has time %v after %v", i, mint.last, last)
+		}
+		last = mint.last
+	}
+	// The clock was far ahead and is right again.
+	back := now.Add(-time.Hour)
+	if _, err := mint.token(back); err != nil || mint.last.After(back) {
+		t.Errorf("time %v, want %v, %v", mint.last, back, err)
+	}
+}

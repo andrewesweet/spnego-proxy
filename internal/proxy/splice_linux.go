@@ -25,7 +25,10 @@ const (
 )
 
 // splicePipe is the pipe that splice(2) needs between two sockets.
-type splicePipe struct{ r, w int }
+type splicePipe struct {
+	r, w    int
+	cleanup runtime.Cleanup
+}
 
 // splicePipes keeps empty pipes. A pipe that the garbage collector drops is
 // closed.
@@ -41,7 +44,7 @@ func getSplicePipe() (*splicePipe, error) {
 	}
 	_, _, _ = syscall.Syscall(syscall.SYS_FCNTL, uintptr(fds[0]), fSetPipeSize, splicePipeSize)
 	p := &splicePipe{r: fds[0], w: fds[1]}
-	runtime.AddCleanup(p, closePipe, fds)
+	p.cleanup = runtime.AddCleanup(p, closePipe, fds)
 	return p, nil
 }
 
@@ -126,6 +129,16 @@ func (s *splicer) give() (int, error) {
 	return s.n, nil
 }
 
+// discard closes a pipe that still holds bytes, after a failure.
+func (s *splicer) discard() {
+	if s.pipe == nil {
+		return
+	}
+	s.pipe.cleanup.Stop()
+	closePipe([2]int{s.pipe.r, s.pipe.w})
+	s.pipe, s.held = nil, 0
+}
+
 func (s *splicer) out(fd uintptr) bool {
 	s.n, s.err = splice(s.pipe.r, int(fd), s.held)
 	return s.err != syscall.EAGAIN || !s.mayWait
@@ -163,6 +176,7 @@ func spliceBody(dst, src net.Conn, n int64, timeout time.Duration) (int64, error
 	}
 	s := newSplicer(dstRaw, srcRaw)
 	s.mayWait = true
+	defer s.discard()
 	for n > 0 {
 		if timeout > 0 {
 			_ = src.SetReadDeadline(time.Now().Add(timeout))

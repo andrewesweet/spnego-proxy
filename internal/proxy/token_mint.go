@@ -200,10 +200,12 @@ func (m *tokenMint) token(now time.Time) (string, error) {
 	if _, err := rand.Read(random[:]); err != nil {
 		return "", err
 	}
-	// A service takes a second token with the same microsecond for a replay
-	// (RFC 4120 §5.5.1). A clock that was set back starts again from there.
+	// A service may take a second token with the same microsecond for a replay
+	// (RFC 4120 §5.5.1), so the time goes on when the clock is set back. Services
+	// allow for clocks that differ by some minutes; after a larger step the
+	// clock is right and the last time was not.
 	now = now.UTC().Truncate(time.Microsecond)
-	if ahead := m.last.Sub(now); ahead >= 0 && ahead < time.Millisecond {
+	if ahead := m.last.Sub(now); ahead >= 0 && ahead < time.Minute {
 		now = m.last.Add(time.Microsecond)
 	}
 	m.last = now

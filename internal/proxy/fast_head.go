@@ -257,7 +257,7 @@ func appendFastResponse(dst, head []byte, pseudonym string) (out []byte, bodyLen
 			return dst, 0, false
 		}
 		switch len(name) {
-		case len("TE"), len("Via"), len("Date"), len("Trailer"), len("Connection"), len("Content-Length"),
+		case len("TE"), len("Via"), len("Date"), len("Pragma"), len("Trailer"), len("Connection"), len("Content-Length"),
 			len("Proxy-Connection"), len("Transfer-Encoding"), len("Proxy-Authenticate"):
 			switch {
 			case equalFold(name, "Via") && len(value) == 0:
@@ -277,7 +277,8 @@ func appendFastResponse(dst, head []byte, pseudonym string) (out []byte, bodyLen
 			case equalFold(name, "Keep-Alive"), equalFold(name, "TE"), equalFold(name, "Upgrade"),
 				equalFold(name, "Proxy-Connection"), equalFold(name, "Proxy-Authenticate"):
 				continue
-			case equalFold(name, "Trailer"), equalFold(name, "Transfer-Encoding"):
+			case equalFold(name, "Trailer"), equalFold(name, "Transfer-Encoding"),
+				equalFold(name, "Pragma"): // net/http derives Cache-Control from it
 				return dst, 0, false
 			}
 		}

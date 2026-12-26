@@ -350,6 +350,9 @@ func (s *ClientSession) readRequest(fast *fastRequest) (*http.Request, error) {
 	}
 	select {
 	case <-s.ctx.Done():
+		if fast != nil {
+			fast.release()
+		}
 		return nil, errSessionShutdown
 	default:
 	}
@@ -408,11 +411,7 @@ func (s *ClientSession) rejectUnreadable(err error) {
 func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 	injectForwardingHeaders(req, s.clientAddr, s.cfg.Forwarding)
 	if s.proxyConn != nil {
-		if err := checkReusable(s.proxyConn.Conn, s.upstreamReader); err != nil {
-			logNotReusable(err, s.clientAddr, s.cfg.Upstream)
-			_ = s.proxyConn.Close()
-			s.proxyConn = nil
-		}
+		s.dropUnlessReusable()
 	}
 	if s.proxyConn == nil {
 		conn := s.dialAndAuthUpstream(req)
@@ -436,6 +435,17 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 		return false
 	}
 	return s.finishReply(req, resp, clientErr, rerr)
+}
+
+// dropUnlessReusable closes the kept upstream connection unless it is open and
+// silent. The check may take a byte from the connection, so its result must not
+// be asked for twice.
+func (s *ClientSession) dropUnlessReusable() {
+	if err := checkReusable(s.proxyConn.Conn, s.upstreamReader); err != nil {
+		logNotReusable(err, s.clientAddr, s.cfg.Upstream)
+		_ = s.proxyConn.Close()
+		s.proxyConn = nil
+	}
 }
 
 // rejectUnsent logs and answers a request that the upstream proxy did not take.

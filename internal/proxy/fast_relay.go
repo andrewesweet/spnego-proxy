@@ -28,6 +28,14 @@ type fastRequest struct {
 	isConnect bool
 }
 
+// release gives up the request and its buffer.
+func (fr *fastRequest) release() {
+	if fr.out != nil {
+		relayBufferPool.Put(fr.out)
+	}
+	*fr = fastRequest{}
+}
+
 // fastPathAllowed reports whether the settings of this session leave a plain
 // request to be forwarded as appendFastRequest rewrites it. Debug logging uses
 // the general path, which logs each step.
@@ -62,7 +70,8 @@ func (s *ClientSession) takeFastRequest(fr *fastRequest) bool {
 		_, port, _ := bytes.Cut(host, []byte(":"))
 		ok = connectPortAllowed(string(port), s.cfg.ConnectPorts)
 	} else if ok {
-		ok = checkReusable(s.proxyConn.Conn, s.upstreamReader) == nil
+		s.dropUnlessReusable()
+		ok = s.proxyConn != nil
 	}
 	if !ok {
 		relayBufferPool.Put(buf)
@@ -98,19 +107,16 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 	return s.relayReply(parseSentRequest((*fr.out)[:headLen]))
 }
 
-// peekHead waits for the next message head and returns it without taking it. It
-// returns nothing if the head does not fit the buffer or the connection fails,
-// which the general path then meets again.
+// peekHead waits for the next message and returns its head without taking it. It
+// returns nothing if the head did not arrive in one piece. It must not wait for
+// the rest: only the general path knows a head that ends with bare LF or that is
+// already wrong.
 func (r *headReader) peekHead() []byte {
-	for {
-		buffered, _ := r.Peek(r.Reader.Buffered())
-		if n := headEnd(buffered); n > 0 {
-			return buffered[:n]
-		}
-		if _, err := r.Peek(len(buffered) + 1); err != nil {
-			return nil
-		}
+	if _, err := r.Peek(1); err != nil {
+		return nil // the general path meets it again
 	}
+	buffered, _ := r.Peek(r.Reader.Buffered())
+	return buffered[:headEnd(buffered)]
 }
 
 // openFastTunnel sends a CONNECT from takeFastRequest on a new upstream

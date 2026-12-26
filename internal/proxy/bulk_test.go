@@ -106,18 +106,69 @@ func TestTunnelBulkBothWays(t *testing.T) {
 // ends after the idle timeout, with bytes on their way inside the kernel.
 func TestTunnelBulkStalledReader(t *testing.T) {
 	client, conn, peer, upstream := newTunnelTestConnections(t, "tcp")
+	const idleTimeout = 300 * time.Millisecond
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		newTunnel(conn, upstream, bufio.NewReader(conn), bufio.NewReader(upstream), 300*time.Millisecond).run()
+		newTunnel(conn, upstream, bufio.NewReader(conn), bufio.NewReader(upstream), idleTimeout).run()
 	}()
-	go func() { _, _ = peer.Write(make([]byte, 64<<20)) }()
-	_, _ = io.ReadFull(client, make([]byte, 1<<20))
+	sent := make(chan error, 1)
+	go func() {
+		_, err := peer.Write(make([]byte, 64<<20))
+		sent <- err
+	}()
+	if _, err := io.ReadFull(client, make([]byte, 1<<20)); err != nil {
+		t.Fatal(err)
+	}
+	stalled := time.Now()
+	waitForDone(t, done)
+	if waited := time.Since(stalled); waited < idleTimeout*9/10 {
+		t.Errorf("the tunnel ended after %v, before the idle timeout", waited)
+	}
+	if err := <-sent; err == nil {
+		t.Error("the sender could send everything")
+	}
+}
+
+// TestTunnelWriteDeadlineAfterBufferedBytes checks that bytes which came with
+// the CONNECT leave no write deadline behind: the client may send more after a
+// long download.
+func TestTunnelWriteDeadlineAfterBufferedBytes(t *testing.T) {
+	client, conn, peer, upstream := newTunnelTestConnections(t, "tcp")
+	if _, err := io.WriteString(client, "first"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	if _, err := reader.Peek(len("first")); err != nil {
+		t.Fatal(err)
+	}
+	const idleTimeout = 300 * time.Millisecond
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		newTunnel(conn, upstream, reader, bufio.NewReader(upstream), idleTimeout).run()
+	}()
+	for range 8 {
+		time.Sleep(idleTimeout / 5)
+		if _, err := io.WriteString(peer, "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := io.WriteString(client, "second"); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len("firstsecond"))
+	if _, err := io.ReadFull(peer, got); err != nil || string(got) != "firstsecond" {
+		t.Errorf("got %q, %v", got, err)
+	}
+	_ = client.Close()
+	_ = peer.Close()
 	waitForDone(t, done)
 }
 
 func TestBulkBodiesKeepConnections(t *testing.T) {
-	sizes := []int{0, 1, 4096, spliceWorthwhile - 1, spliceWorthwhile, 100_000, 1 << 20, 9<<20 + 7}
+	const spliced = 32 << 10 // Linux moves bodies from this size inside the kernel
+	sizes := []int{0, 1, 4096, spliced - 1, spliced, 100_000, 1 << 20, 9<<20 + 7}
 	upstream := startRawTCPServer(t, func(conn net.Conn) {
 		br := bufio.NewReader(conn)
 		for i := range sizes {
@@ -153,7 +204,13 @@ func TestBulkBodiesKeepConnections(t *testing.T) {
 // passed off as whole: the client's connection must end too.
 func TestBulkBodyCutShort(t *testing.T) {
 	upstream := startRawTCPServer(t, func(conn net.Conn) {
-		if _, err := http.ReadRequest(bufio.NewReader(conn)); err != nil {
+		br := bufio.NewReader(conn)
+		// The first request on a connection never goes the short way.
+		if _, err := http.ReadRequest(br); err != nil {
+			return
+		}
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+		if _, err := http.ReadRequest(br); err != nil {
 			return
 		}
 		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2000000\r\n\r\n"+strings.Repeat("x", 1_000_000))
@@ -161,8 +218,13 @@ func TestBulkBodyCutShort(t *testing.T) {
 	p := NewProxyUnderTest(t, upstream.Addr())
 	defer p.Close()
 	conn := dialRawClient(t, p.Addr())
+	br := bufio.NewReader(conn)
 	writeProxyGet(t, conn, "example.test", "/")
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if _, err := http.ReadResponse(br, nil); err != nil { //nolint:bodyclose // no body
+		t.Fatal(err)
+	}
+	writeProxyGet(t, conn, "example.test", "/")
+	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -62,6 +62,16 @@ func tcpConn(conn net.Conn) *net.TCPConn {
 
 // copy runs until the source ends, a connection fails or the tunnel is idle.
 func (c *socketCopier) copy() error {
+	defer func() {
+		if c.splicer != nil {
+			c.splicer.discard()
+		}
+	}()
+	// Bytes that were written before may have left a write deadline, and wrote
+	// sets one only when it has to wait.
+	if err := c.dst.SetWriteDeadline(time.Time{}); err != nil {
+		return err
+	}
 	armed := false
 	for {
 		if !armed {
@@ -108,6 +118,9 @@ func (c *socketCopier) step() (int, error) {
 	err := c.flush()
 	copyBufPool.Put(c.buf)
 	c.buf = nil
+	if err == nil {
+		c.held = nil // it would keep the buffer alive
+	}
 	return n, err
 }
 

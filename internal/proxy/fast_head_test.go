@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/textproto"
 	"slices"
 	"strings"
 	"testing"
@@ -14,14 +15,14 @@ import (
 
 // generalRequest returns what the general path forwards for the request at the
 // start of message, or nil if it does not forward it.
-func generalRequest(message string) *http.Request {
+func generalRequest(message string) (sent *http.Request, raw []byte) {
 	req, err := newHeadReader(strings.NewReader(message)).readRequest()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	s := &ClientSession{cfg: Config{Pseudonym: testPseudonym}}
 	if proceed, _ := s.validateRequest(req); !proceed {
-		return nil
+		return nil, nil
 	}
 	injectVia(req.Header, req.Proto, testPseudonym)
 	req.Body = nil
@@ -29,15 +30,15 @@ func generalRequest(message string) *http.Request {
 	length := req.ContentLength
 	req.ContentLength = 0
 	if err := req.WriteProxy(&out); err != nil {
-		return nil
+		return nil, nil
 	}
-	sent, err := http.ReadRequest(bufio.NewReader(&out))
+	sent, err = http.ReadRequest(bufio.NewReader(bytes.NewReader(out.Bytes())))
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	sent.ContentLength = length
 	delete(sent.Header, headerContentLength)
-	return sent
+	return sent, out.Bytes()
 }
 
 // joined returns header with the lines of each field joined, which means the
@@ -50,6 +51,23 @@ func joined(header http.Header) map[string]string {
 	return out
 }
 
+// rawFields returns the fields of a message head as they are sent. net/http adds
+// and removes some when it reads a head, and would hide a difference.
+func rawFields(t *testing.T, head []byte) map[string]string {
+	t.Helper()
+	r := textproto.NewReader(bufio.NewReader(bytes.NewReader(head)))
+	if _, err := r.ReadLine(); err != nil {
+		t.Fatal(err)
+	}
+	fields, err := r.ReadMIMEHeader()
+	if err != nil {
+		t.Fatalf("%q: %v", head, err)
+	}
+	delete(fields, headerContentLength)
+	delete(fields, headerDate)
+	return joined(http.Header(fields))
+}
+
 // checkFastRequest fails if appendFastRequest accepts a request that the
 // general path refuses or forwards with another meaning.
 func checkFastRequest(t *testing.T, message string) (accepted bool) {
@@ -59,7 +77,7 @@ func checkFastRequest(t *testing.T, message string) (accepted bool) {
 	if !ok || head == "" {
 		return false
 	}
-	want := generalRequest(message)
+	want, raw := generalRequest(message)
 	if want == nil {
 		t.Fatalf("the general path refuses %q", message)
 	}
@@ -70,8 +88,8 @@ func checkFastRequest(t *testing.T, message string) (accepted bool) {
 	delete(got.Header, headerContentLength)
 	if got.Method != want.Method || got.RequestURI != want.RequestURI || got.Host != want.Host || string(host) != want.Host ||
 		got.Proto != want.Proto || got.ContentLength != want.ContentLength || bodyLen != want.ContentLength || got.Close != want.Close ||
-		!maps.Equal(joined(got.Header), joined(want.Header)) {
-		t.Errorf("%q\n fast    %q %v\n general %q %v", message, out, got.Header, want.RequestURI, want.Header)
+		!maps.Equal(rawFields(t, out), rawFields(t, raw)) {
+		t.Errorf("%q\n fast    %q\n general %q", message, out, raw)
 	}
 	return true
 }
@@ -96,7 +114,8 @@ func checkFastResponse(t *testing.T, message string) (accepted bool) {
 	if err := want.Write(&relayed); err != nil {
 		t.Fatal(err)
 	}
-	want, err = http.ReadResponse(bufio.NewReader(&relayed), req)
+	raw := relayed.Bytes()
+	want, err = http.ReadResponse(bufio.NewReader(bytes.NewReader(raw)), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,19 +123,12 @@ func checkFastResponse(t *testing.T, message string) (accepted bool) {
 	if err != nil {
 		t.Fatalf("%q was relayed as %q: %v", message, out, err)
 	}
-	for _, header := range []http.Header{got.Header, want.Header} {
-		delete(header, headerContentLength)
-	}
-	if !strings.Contains(strings.ToLower(message), "\ndate:") {
-		delete(want.Header, headerDate) // may differ by a second
-		if got.Header.Get(headerDate) == "" {
-			t.Errorf("%q was relayed without Date", message)
-		}
-		delete(got.Header, headerDate)
+	if got.Header.Get(headerDate) == "" || strings.Contains(strings.ToLower(message), "\ndate:") && got.Header.Get(headerDate) != want.Header.Get(headerDate) {
+		t.Errorf("%q was relayed with Date %q", message, got.Header.Get(headerDate))
 	}
 	if got.Status != want.Status || got.Proto != want.Proto || got.ContentLength != length || bodyLen != length || closing || got.Close ||
-		!maps.Equal(joined(got.Header), joined(want.Header)) {
-		t.Errorf("%q\n fast    %q %v\n general %v %v", message, out, got.Header, want.Status, want.Header)
+		!maps.Equal(rawFields(t, append(out, crlf...)), rawFields(t, raw)) {
+		t.Errorf("%q\n fast    %q\n general %q", message, out, raw)
 	}
 	return true
 }
@@ -240,6 +252,8 @@ var otherResponses = []string{
 	"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX: a\rb\r\n\r\n",
 	"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX: a\x7f\r\n\r\n",
 	"HTTP/1.1 200 O\x01K\r\nContent-Length: 0\r\n\r\n",
+	"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nPragma: no-cache\r\n\r\n",
+	"HTTP/1.1 200 OK\nContent-Length: 0\n\n",
 }
 
 // TestFastHeadsMatchGeneralPath checks that the short way takes plain messages,
