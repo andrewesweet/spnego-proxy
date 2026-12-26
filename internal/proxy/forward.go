@@ -3,7 +3,6 @@ package proxy
 import (
 	"context"
 	"errors"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -172,11 +171,9 @@ func handleClient(conn net.Conn, cfg Config) {
 // HTTP connection after its response.
 func handleClientCtx(ctx context.Context, conn net.Conn, cfg Config) {
 	defer func() { _ = conn.Close() }()
-	// Half-close the write half before the full close so the client
-	// reads EOF on the response stream rather than receiving a RST that
-	// could discard buffered response bytes (issue #75). Deferred AFTER
-	// conn.Close so it runs FIRST (LIFO order).
-	defer func() { _ = closeWrite(conn) }()
+	// Deferred AFTER conn.Close so it runs FIRST (LIFO order): the client reads
+	// the whole answer and EOF, not a reset (issue #75).
+	defer finishClientConn(ctx, conn)
 	if cfg.Pseudonym == "" {
 		slog.Error("empty pseudonym in ProxyConfig, refusing connection", "client_addr", conn.RemoteAddr())
 		return
@@ -189,12 +186,6 @@ func handleClientCtx(ctx context.Context, conn net.Conn, cfg Config) {
 		if !ipAllowed(net.ParseIP(clientHost), cfg.AllowedIPs) {
 			slog.Warn("client IP not in allowlist", "client_addr", clientAddr)
 			writeHTTPError(conn, errClientDenied)
-			// Drain any unread client data so the kernel can perform a
-			// graceful FIN-based close rather than sending a TCP RST.
-			// A RST would discard the server's send buffer, causing the
-			// client to receive a truncated error response.
-			_ = conn.SetReadDeadline(time.Now().Add(time.Second))
-			_, _ = io.Copy(io.Discard, conn)
 			return
 		}
 	}
