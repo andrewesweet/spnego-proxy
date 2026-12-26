@@ -631,6 +631,11 @@ async fn shutdown_closes_idle_connections_and_run_returns_true() {
         idle_error.is_none(),
         "idle keep-alive connection closed with error: {idle_error:?}"
     );
+    // It may still be in the listen queue, and Linux does not always reset such a connection when
+    // the listener closes. A request makes the end visible, and must not be served either.
+    let _ = newly_connected
+        .write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await;
     let (new_bytes, _new_error) = newly_connected.read_to_eof().await;
     assert!(new_bytes.is_empty(), "new idle connection received bytes");
     let drained = proxy.wait().await;
@@ -638,6 +643,7 @@ async fn shutdown_closes_idle_connections_and_run_returns_true() {
         drained,
         "run returned false when only idle connections remained"
     );
+    assert_eq!(upstream.request_count(), 1);
     drop(active);
     drop(newly_connected);
 }
