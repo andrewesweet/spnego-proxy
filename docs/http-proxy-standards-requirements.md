@@ -672,6 +672,20 @@ Syntax constraints:
 - **White-box integration test**: Client sends a request with `Connection: close`. Assert the proxy closes the connection after the response.
 - **Traceability**: RFC 9112 §9.6.
 
+#### I5. Transfer-Encoding in an HTTP/1.0 Response
+
+> "A server or client that receives an HTTP/1.0 message containing a Transfer-Encoding header field MUST treat the message as if the framing is faulty, even if a Content-Length is present, and close the connection after processing the message."
+>
+> — RFC 9112, §6.1
+
+**Level**: MUST
+**Details**: The client gets a 502 with `http_protocol_error`, and both connections close.
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestHTTP10TransferEncodingRefused` covers both routes.
+- **Traceability**: RFC 9112 §6.1.
+
 ---
 
 ### Group J: Protocol Version and Upgrade
@@ -880,6 +894,7 @@ Per RFC 9113, §8.2.2: "intermediaries SHOULD also remove other connection-speci
 | G1 | Max-Forwards for TRACE/OPTIONS | MUST |
 | I1 | No persistent connection with HTTP/1.0 clients | MUST NOT |
 | I2 | Honor Connection: close | MUST |
+| I5 | HTTP/1.0 response with Transfer-Encoding is faulty | MUST |
 | J1 | Advertise HTTP/1.1 | MUST |
 | J2 | Strip Upgrade unless supported | MUST NOT forward |
 | K3 | Strip Proxy-Connection | SHOULD |

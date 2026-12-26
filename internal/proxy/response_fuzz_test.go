@@ -137,10 +137,11 @@ var spaceBeforeColon = regexp.MustCompile(`(?m)^[^:\n]*[ \t]:`)
 // status, framing and fields. The allowed differences are the fields that the
 // reader puts back (Connection, and Content-Length beside Transfer-Encoding) and
 // the amount of whitespace where a folded line was rejoined. No claim is made
-// when a colon follows whitespace, because the reader removes that whitespace.
+// when a colon follows whitespace, because the reader removes that whitespace,
+// or about Transfer-Encoding in HTTP/1.0, which the reader refuses.
 func assertSameAsStdlib(t *testing.T, data []byte, req *http.Request, got *http.Response, gotErr error) {
 	t.Helper()
-	if spaceBeforeColon.Match(data) {
+	if spaceBeforeColon.Match(data) || errors.Is(gotErr, errOldTransferEncoding) {
 		return
 	}
 	want, wantErr := http.ReadResponse(bufio.NewReader(bytes.NewReader(data)), req)
@@ -189,6 +190,7 @@ func FuzzUpstreamResponseFraming(f *testing.F) {
 	f.Add([]byte("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"))
+	f.Add([]byte("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 204 No Content\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nX-H: a\rb\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nX-H: a\x00b\r\n\r\n"))

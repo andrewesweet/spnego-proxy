@@ -36,6 +36,10 @@ func newHeadReader(conn io.Reader) *headReader {
 	return r
 }
 
+// errOldTransferEncoding reports an HTTP/1.0 response with Transfer-Encoding,
+// whose framing is faulty (RFC 9112 §6.1).
+var errOldTransferEncoding = errors.New("Transfer-Encoding in an HTTP/1.0 response")
+
 // readResponse parses the next response.
 func (r *headReader) readResponse(req *http.Request) (*http.Response, error) {
 	removed, err := r.prepareHead(true)
@@ -46,6 +50,11 @@ func (r *headReader) readResponse(req *http.Request) (*http.Response, error) {
 	resp, err := http.ReadResponse(r.Reader, req)
 	if err != nil {
 		return nil, err
+	}
+	// net/http ignores Transfer-Encoding in HTTP/1.0 and would frame the body
+	// without it.
+	if len(removed.transferEncoding) > 0 && !resp.ProtoAtLeast(1, 1) && !opensTunnel(req, resp) {
+		return nil, errOldTransferEncoding
 	}
 	removed.restore(resp.Header, resp.TransferEncoding)
 	return resp, nil
@@ -72,7 +81,7 @@ func (r *headReader) readRequest() (*http.Request, error) {
 
 // removedFields holds the values of the fields that net/http may delete.
 type removedFields struct {
-	connection, contentLength []string
+	connection, contentLength, transferEncoding []string
 }
 
 func (f removedFields) restore(header http.Header, transferEncoding []string) {
@@ -124,6 +133,8 @@ func (r *headReader) prepareHead(response bool) (removed removedFields, err erro
 			removed.connection = append(removed.connection, string(bytes.TrimSpace(value)))
 		case strings.EqualFold(string(name), headerContentLength):
 			removed.contentLength = append(removed.contentLength, string(bytes.TrimSpace(value)))
+		case strings.EqualFold(string(name), "Transfer-Encoding"):
+			removed.transferEncoding = append(removed.transferEncoding, string(bytes.TrimSpace(value)))
 		}
 	}
 	r.unread(head)
