@@ -146,7 +146,10 @@ password-based path instead of the native GSS-API:
 
 HTTP/1.1 client connections can carry successive requests, including after
 responses with bodies. Reuse ends when either peer signals close or an error
-occurs; HTTP/1.0 client connections close after each response.
+occurs; HTTP/1.0 client connections close after each response. A malformed
+request gets a `400`, first or later on its connection. A connection that ends
+or times out between requests, or part-way through a later one, closes without
+an answer.
 
 With `-noproxy`, a request for another host on the same client connection
 goes through the routing decision again: matching hosts are dialled directly,

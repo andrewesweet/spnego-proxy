@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -50,11 +51,19 @@ func (r *headReader) readResponse(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// readRequest parses the next request.
+// errMalformedRequest wraps an error in a request whose header section arrived,
+// as opposed to an error of the connection.
+var errMalformedRequest = errors.New("malformed request")
+
+// readRequest parses the next request. Its error wraps errMalformedRequest if
+// the request itself is at fault.
 func (r *headReader) readRequest() (*http.Request, error) {
-	removed, _ := r.prepareHead(false) // net/http meets the error again
-	req, err := http.ReadRequest(r.Reader)
+	removed, headErr := r.prepareHead(false)
+	req, err := http.ReadRequest(r.Reader) // meets headErr again
 	if err != nil {
+		if headErr == nil {
+			err = fmt.Errorf("%w: %w", errMalformedRequest, err)
+		}
 		return nil, err
 	}
 	removed.restore(req.Header, req.TransferEncoding)

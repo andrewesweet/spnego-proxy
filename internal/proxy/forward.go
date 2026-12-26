@@ -314,10 +314,10 @@ func (s *ClientSession) beginShutdown() {
 }
 
 // readNextRequest reads the next request from the client connection under
-// the read timeout. It returns nil when no further request will arrive:
-// iteration 0 distinguishes an expected close from a malformed request (and
-// answers the latter with a 400), while a failure on a later iteration just
-// ends the keep-alive loop.
+// the read timeout. It returns nil when no further request will arrive. A
+// malformed request gets a 400 on every iteration. A connection that fails or
+// times out before a whole request arrived gets one on iteration 0 only, unless
+// it is an expected close.
 func (s *ClientSession) readNextRequest(iter int) *http.Request {
 	req, err := s.readRequest()
 	if err == nil {
@@ -326,15 +326,22 @@ func (s *ClientSession) readNextRequest(iter int) *http.Request {
 	switch {
 	case errors.Is(err, errSessionShutdown):
 		slog.Debug("shutdown, closing idle connection", "iter", iter, "client_addr", s.clientAddr)
+	case errors.Is(err, errMalformedRequest):
+		s.rejectUnreadable(err)
 	case iter > 0:
 		slog.Debug("keep-alive loop ended", "error", err, "iter", iter, "client_addr", s.clientAddr)
 	case isExpectedCloseError(err):
 		slog.Debug("client connection closed before request", "error", err, "client_addr", s.clientAddr)
 	default:
-		slog.Error("failed to read request", "error", err, "error_type", errHTTPRequestError.errorType, "client_addr", s.clientAddr)
-		writeHTTPError(s.conn, errHTTPRequestError)
+		s.rejectUnreadable(err)
 	}
 	return nil
+}
+
+// rejectUnreadable logs a failed request read and answers it with a 400.
+func (s *ClientSession) rejectUnreadable(err error) {
+	slog.Error("failed to read request", "error", err, "error_type", errHTTPRequestError.errorType, "client_addr", s.clientAddr)
+	writeHTTPError(s.conn, errHTTPRequestError)
 }
 
 // relayViaUpstream forwards one plain-HTTP request through the upstream
