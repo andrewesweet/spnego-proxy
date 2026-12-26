@@ -151,12 +151,14 @@ func sanitizeHopByHop(req *http.Request) {
 	req.Trailer = nil // ReadRequest moves Trailer into this field
 
 	// E1 (RFC 9112 §6.1): when both Transfer-Encoding and Content-Length
-	// are present, remove Content-Length to prevent request smuggling.
+	// are present, remove Content-Length to prevent request smuggling, and
+	// close both connections after the exchange.
 	// ReadRequest moves Transfer-Encoding into req.TransferEncoding, so
 	// we check that field rather than the header map.
 	if cl := header.Get(headerContentLength); len(req.TransferEncoding) > 0 && cl != "" {
 		logTECLConflict("request", req.TransferEncoding, cl)
 		header.Del(headerContentLength)
+		req.Close = true
 	}
 }
 
