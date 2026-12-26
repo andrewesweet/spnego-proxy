@@ -238,7 +238,7 @@ struct Lane {
 
 /// Runs one event loop until the hub stops and its last session has ended.
 pub fn run_lane(hub: Hub, id: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, Log } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } {
     let .Ok(poller) = hub.boxes[id].home.try_recv() else { return }
     let l = Lane {
         id, poller, slots: [], free: [], closed: [], live: 0
@@ -291,7 +291,7 @@ fn Lane.watch_listener(mut l: Lane, hub: Hub, on: bool) needs { std.sys.Poll, Lo
 
 /// Another task has posted a letter, freed a connection or asked for the end.
 fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, Log } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, OpenSsl, Log } {
     if !l.stopping && hub.stopping.load(.SeqCst) {
         l.stopping = true
         l.accept_at = NEVER
@@ -327,7 +327,7 @@ fn Lane.is_waiting(l: Lane, slot: u64, serial: u64, phase: Phase) -> bool {
 /// Takes one connection. The other loops see the listener as readable too, so
 /// the next one may go to any of them.
 fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, Log } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, OpenSsl, Log } {
     if l.stopping || !l.accepting { return }
     let max = hub.config.max_conns
     let before = hub.active.fetch_add(1, .SeqCst)
@@ -367,7 +367,7 @@ fn Lane.give_back(l: Lane, hub: Hub) {
 }
 
 fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, Log } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, OpenSsl, Log } {
     let peer = peer_of(fd)
     let ip = peer.ip()
     let session = Session.new(fd, l.next_serial(), peer.text(), ip.text(), now)
@@ -397,7 +397,7 @@ fn Lane.next_serial(mut l: Lane) -> u64 {
 }
 
 fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, Log } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, OpenSsl, Log } {
     let i = ev.token.raw & ((1 << SLOT_BITS) - 1)
     let serial = ev.token.raw >> SLOT_BITS
     if i >= l.slots.len() || !l.slots[i].live { return }
@@ -413,6 +413,11 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
         } else if can_read && l.slots[i].session.reads_server() && read_wire(mut l.slots[i].session.server) {
             l.slots[i].session.progress(now)
         }
+    } else if serial == l.slots[i].session.parked.serial {
+        // An idle connection has nothing to say: this is its end.
+        let _ = read_wire(mut l.slots[i].session.parked)
+        let idle = !l.slots[i].session.parked.eof && !l.slots[i].session.parked.broken && l.slots[i].session.parked.rx.is_empty()
+        if !idle { l.slots[i].session.retire_parked() }
     } else {
         return
     }
@@ -421,7 +426,7 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
 
 /// Lets a session go on until it waits for a socket, another task or the clock.
 fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, Log } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, OpenSsl, Log } {
     loop {
         if l.slots[i].session.client.broken {
             l.close(hub, i, false)
@@ -443,7 +448,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
 
 /// Does what a session asked for.
 fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, Log } {
+    needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
     match move need {
         .Nothing => (),
         .Token => {
@@ -457,25 +462,21 @@ fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
     }
 }
 
-fn Lane.close_retired(mut l: Lane, i: u64) needs { std.sys.Net, std.sys.Poll } {
-    let parked = l.slots[i].session.parked_fd()
-    if parked >= 0 { std.sys.Poll.deregister(mut l.poller, parked) ?? () }
-    while (try l.slots[i].session.retired.pop()).ok() is .Some(fd) {
-        close_raw(fd)
+fn Lane.close_retired(mut l: Lane, i: u64) needs { std.sys.Net, OpenSsl } {
+    while (try l.slots[i].session.retired.pop()).ok() is .Some(w) {
+        close_wire(w)
     }
 }
 
-fn Lane.close(mut l: Lane, hub: Hub, i: u64, reset: bool) needs { std.sys.Net, std.sys.Poll, Sockets, Log } {
+fn Lane.close(mut l: Lane, hub: Hub, i: u64, reset: bool) needs { std.sys.Net, Sockets, OpenSsl, Log } {
     l.close_retired(i)
-    let client = l.slots[i].session.client.fd
-    let server = l.slots[i].session.server.fd
-    let parked = l.slots[i].session.parked_fd()
-    if reset { let _ = Sockets.set_linger(client, SOL_SOCKET, SO_LINGER, Linger { on: 1, seconds: 0 }, 8) }
-    Log.event(.Debug, "stop processing request", [attr("client_addr", l.slots[i].session.peer)])
-    close_raw(client)
-    if server >= 0 { close_raw(server) }
-    if parked >= 0 { close_raw(parked) }
-    l.slots[i] = Slot { live: false, session: Session.new(-1, 0, "", "", 0), dialing: Dialing.idle(), queued: NEVER }
+    let ended = Slot { live: false, session: Session.new(-1, 0, "", "", 0), dialing: Dialing.idle(), queued: NEVER }
+    let old = std.mem.replace(mut l.slots[i], ended)
+    if reset { let _ = Sockets.set_linger(old.session.client.fd, SOL_SOCKET, SO_LINGER, Linger { on: 1, seconds: 0 }, 8) }
+    Log.event(.Debug, "stop processing request", [attr("client_addr", old.session.peer)])
+    close_wire(old.session.client)
+    close_wire(old.session.server)
+    close_wire(old.session.parked)
     l.closed.push(i)
     l.live -= 1
     l.give_back(hub)
@@ -483,7 +484,7 @@ fn Lane.close(mut l: Lane, hub: Hub, i: u64, reset: bool) needs { std.sys.Net, s
 
 /// Starts to reach `target`, which is `host:port`.
 fn Lane.dial(mut l: Lane, hub: Hub, i: u64, target: str, now: u64)
-    needs { std.sys.Net, std.sys.Random, Sockets, Log } {
+    needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
     let limit = hub.config.dial_timeout
     let d = Dialing.idle()
     if limit > 0 { d.due = now + limit }
@@ -524,7 +525,7 @@ fn Lane.names_ready(mut l: Lane, move result: Result<Vec<str>, str>, i: u64) {
 
 /// Tries the next address, or gives up when there is none left.
 fn Lane.connect_next(mut l: Lane, hub: Hub, i: u64, now: u64)
-    needs { std.sys.Net, std.sys.Random, Sockets, Log } {
+    needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
     loop {
         let left = l.slots[i].dialing.addrs.len() - l.slots[i].dialing.next
         if left == 0 || now >= l.slots[i].dialing.due { break }
@@ -546,7 +547,7 @@ fn Lane.connect_next(mut l: Lane, hub: Hub, i: u64, now: u64)
                 let serial = l.next_serial()
                 l.slots[i].session.server.fd = fd
                 l.slots[i].session.server.serial = serial
-                if open { l.server_open(hub, i, now) }
+                if open { l.tcp_open(hub, i, now) }
                 return
             },
         }
@@ -558,32 +559,61 @@ fn Lane.connect_next(mut l: Lane, hub: Hub, i: u64, now: u64)
     l.slots[i].session.dial_failed(hub.config, timed_out, why, now)
 }
 
-/// The socket that was connecting is writable, or has failed.
+/// The socket that was connecting is writable, or has failed, or TLS can go on.
 fn Lane.connected(mut l: Lane, hub: Hub, i: u64, now: u64)
-    needs { std.sys.Net, std.sys.Random, Sockets, Log } {
+    needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
+    if l.slots[i].session.server.tls != 0 {
+        l.shake(hub, i, now)
+        return
+    }
     let f = std.os.from_raw(l.slots[i].session.server.fd)
     let result = try std.sys.Net.connect_finish(f)
     let _ = std.os.into_raw(move f)
     match result {
-        .Ok(_) => l.server_open(hub, i, now),
+        .Ok(_) => l.tcp_open(hub, i, now),
         .Err(e) => l.attempt_failed(hub, i, e.kind is .TimedOut, io_text(e.kind), now),
     }
 }
 
+/// There is a TCP connection. The upstream proxy may want TLS on it first, for
+/// which the rest of the dial timeout is left.
+fn Lane.tcp_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Random, Sockets, OpenSsl, Log } {
+    if l.slots[i].session.direct || !hub.config.secure.is_on() {
+        l.server_open(hub, i, now)
+        return
+    }
+    l.slots[i].dialing.attempt_due = l.slots[i].dialing.due
+    l.slots[i].session.server.tls = hub.config.secure.start(l.slots[i].session.server.fd) catch {
+        TlsError { text } => {
+            l.slots[i].session.dial_failed(hub.config, false, "tls: $text", now)
+            return
+        },
+    }
+    l.shake(hub, i, now)
+}
+
+fn Lane.shake(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Random, Sockets, OpenSsl, Log } {
+    let done = l.slots[i].session.server.shake() catch {
+        TlsError { text } => {
+            l.slots[i].session.dial_failed(hub.config, false, "tls: $text", now)
+            return
+        },
+    }
+    if done { l.server_open(hub, i, now) }
+}
+
 fn Lane.attempt_failed(mut l: Lane, hub: Hub, i: u64, timed_out: bool, why: str, now: u64)
-    needs { std.sys.Net, std.sys.Random, Sockets, Log } {
+    needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
     let at = l.slots[i].dialing.next
     if at > 0 {
         let addr = l.slots[i].dialing.addrs[at - 1]
         l.slots[i].dialing.failed(timed_out, "dial tcp ${addr.text()}: $why")
     }
-    let fd = l.slots[i].session.server.fd
-    if fd >= 0 { close_raw(fd) }
-    l.slots[i].session.server = Wire.new()
+    close_wire(std.mem.replace(mut l.slots[i].session.server, Wire.new()))
     l.connect_next(hub, i, now)
 }
 
-fn Lane.server_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Random, Sockets, Log } {
+fn Lane.server_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Random, Sockets, OpenSsl, Log } {
     if hub.config.keepalive > 0 {
         set_keepalive(l.slots[i].session.client.fd, hub.config.keepalive)
         set_keepalive(l.slots[i].session.server.fd, hub.config.keepalive)
@@ -597,14 +627,15 @@ fn Lane.server_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Ran
 fn Lane.watch(mut l: Lane, i: u64) needs { std.sys.Poll, Log } {
     let reads_client = l.slots[i].session.reads_client()
     let reads_server = l.slots[i].session.reads_server()
-    let connecting = l.slots[i].session.phase is .Dial
+    let connecting = l.slots[i].session.phase is .Dial && l.slots[i].session.server.tls == 0
     watch_wire(mut l.poller, i, mut l.slots[i].session.client, reads_client, false)
     watch_wire(mut l.poller, i, mut l.slots[i].session.server, reads_server, connecting)
+    watch_wire(mut l.poller, i, mut l.slots[i].session.parked, true, false)
 }
 
 priv fn watch_wire(mut p: std.sys.Poller, slot: u64, mut w: Wire, read: bool, connecting: bool) needs { std.sys.Poll, Log } {
     if !w.is_open() { return }
-    let want: u8 = (if read { READ } else { 0 }) | (if connecting || w.waiting() > 0 { WRITE } else { 0 })
+    let want: u8 = (if read { READ } else { 0 }) | (if connecting || w.waiting() > 0 { WRITE } else { 0 }) | w.stuck
     if want == w.watched { return }
     let token = std.sys.Token { raw: (w.serial << SLOT_BITS) | slot }
     let interest = match want {
@@ -639,7 +670,7 @@ fn Lane.due_of(l: Lane, hub: Hub, i: u64) -> u64 {
 }
 
 fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, Log } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, OpenSsl, Log } {
     if l.accept_at <= now {
         l.accept_at = NEVER
         l.watch_listener(hub, true)
@@ -666,7 +697,8 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
 }
 
 /// Reads once. Answers whether any bytes arrived.
-fn read_wire(mut w: Wire) -> bool needs { std.sys.Net } {
+fn read_wire(mut w: Wire) -> bool needs { std.sys.Net, OpenSsl } {
+    if w.tls != 0 { return w.read_tls() }
     let f = std.os.from_raw(w.fd)
     let got = try std.sys.Net.recv_upto(f, mut w.rx, READ_SIZE)
     let _ = std.os.into_raw(move f)
@@ -685,8 +717,9 @@ fn read_wire(mut w: Wire) -> bool needs { std.sys.Net } {
 
 /// Writes what the socket takes, and ends the stream after the last byte when
 /// that was asked for. Answers whether anything changed.
-fn flush(mut w: Wire) -> bool needs { std.sys.Net } {
+fn flush(mut w: Wire) -> bool needs { std.sys.Net, OpenSsl } {
     if !w.is_open() || w.broken { return false }
+    if w.tls != 0 { return w.flush_tls() }
     let moved = false
     let f = std.os.from_raw(w.fd)
     while w.sent < w.tx.len() {
@@ -695,9 +728,7 @@ fn flush(mut w: Wire) -> bool needs { std.sys.Net } {
                 if !(kind is .WouldBlock) {
                     // The peer may have answered before it stopped reading.
                     let _ = std.sys.Net.recv_upto(f, mut w.rx, READ_SIZE) ?? 0
-                    w.broken = true
-                    w.tx.clear()
-                    w.sent = 0
+                    w.lose()
                     moved = true
                 }
                 break
@@ -706,10 +737,7 @@ fn flush(mut w: Wire) -> bool needs { std.sys.Net } {
         w.sent += n
         moved = true
     }
-    if w.sent > 0 && w.sent == w.tx.len() {
-        w.tx.clear()
-        w.sent = 0
-    }
+    w.forget_sent()
     if w.finish && !w.fin && !w.broken && w.tx.is_empty() {
         std.sys.Net.shutdown_write(f) ?? ()
         w.fin = true
@@ -717,6 +745,12 @@ fn flush(mut w: Wire) -> bool needs { std.sys.Net } {
     }
     let _ = std.os.into_raw(move f)
     moved
+}
+
+fn close_wire(move w: Wire) needs { std.sys.Net, OpenSsl } {
+    if !w.is_open() { return }
+    w.end_tls()
+    close_raw(w.fd)
 }
 
 fn close_raw(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }

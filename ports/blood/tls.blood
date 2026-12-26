@@ -1,0 +1,215 @@
+/// TLS to the upstream proxy, through the system's OpenSSL 3. A connection is
+/// used by one event loop only; the context is shared, which OpenSSL allows.
+namespace proxy
+
+pub shareable extern service OpenSsl {
+    fn method() -> u64 = "TLS_client_method";
+    fn ctx_new(method: u64) -> u64 = "SSL_CTX_new";
+    fn ctx_free(ctx: u64) = "SSL_CTX_free";
+    fn ctx_ctrl(ctx: u64, cmd: i32, larg: i64, parg: u64) -> i64 = "SSL_CTX_ctrl";
+    fn ctx_load_file(ctx: u64, path: std.ffi.CStr) -> i32 = "SSL_CTX_load_verify_file";
+    fn ctx_system_roots(ctx: u64) -> i32 = "SSL_CTX_set_default_verify_paths";
+    fn ctx_verify(ctx: u64, mode: i32, callback: u64) = "SSL_CTX_set_verify";
+    fn new(ctx: u64) -> u64 = "SSL_new";
+    fn free(ssl: u64) = "SSL_free";
+    fn set_fd(ssl: u64, fd: i32) -> i32 = "SSL_set_fd";
+    fn ctrl_name(ssl: u64, cmd: i32, larg: i64, name: std.ffi.CStr) -> i64 = "SSL_ctrl";
+    fn want_host(ssl: u64, name: std.ffi.CStr) -> i32 = "SSL_set1_host";
+    fn param(ssl: u64) -> u64 = "SSL_get0_param";
+    fn want_ip(param: u64, ip: std.ffi.CStr) -> i32 = "X509_VERIFY_PARAM_set1_ip_asc";
+    fn connect(ssl: u64) -> i32 = "SSL_connect";
+    fn read(ssl: u64, mut buf: [u8]) -> i32 = "SSL_read";
+    fn write(ssl: u64, buf: [u8]) -> i32 = "SSL_write";
+    fn shutdown(ssl: u64) -> i32 = "SSL_shutdown";
+    fn error_of(ssl: u64, rc: i32) -> i32 = "SSL_get_error";
+    fn verify_result(ssl: u64) -> i64 = "SSL_get_verify_result";
+    fn read_bio(ssl: u64) -> u64 = "SSL_get_rbio";
+    fn write_bio(ssl: u64) -> u64 = "SSL_get_wbio";
+    fn bytes_read(bio: u64) -> u64 = "BIO_number_read";
+    fn bytes_written(bio: u64) -> u64 = "BIO_number_written";
+    fn forget_errors() = "ERR_clear_error";
+    fn next_error() -> u64 = "ERR_get_error";
+    fn error_text(code: u64, mut buf: [u8]) = "ERR_error_string_n";
+    fn on_signal(signal: i32, action: u64) -> u64 = "signal";
+}
+
+const CTRL_MODE: i32 = 33
+const CTRL_SNI: i32 = 55
+const CTRL_MIN_VERSION: i32 = 123
+const TLS_1_2: i64 = 0x0303
+/// SSL_write may take a part of the bytes, and a retry may find them elsewhere.
+const PARTIAL_WRITES: i64 = 3
+const WANTS_READ: i32 = 2
+const WANTS_WRITE: i32 = 3
+const CLEAN_END: i32 = 6
+const SIGPIPE: i32 = 13
+const SIG_IGN: u64 = 1
+/// The most plain text in one TLS record.
+const RECORD: u64 = 16384
+
+/// How to reach the upstream proxy. Without a context the connection is plain.
+@derive(Eq, Show)
+pub struct Secure {
+    pub context: u64 = 0
+    /// The host name or address that the certificate must be for.
+    pub name: str = ""
+    pub verify: bool = true
+}
+
+pub fn Secure.is_on(s: Secure) -> bool { s.context != 0 }
+
+@derive(Eq, Show)
+pub struct TlsError {
+    pub text: str
+}
+
+/// Prepares TLS for the life of the process. `ca` is a PEM file; without one
+/// the system's certificates count.
+pub fn Secure.open(name: str, ca: str, verify: bool) -> Secure needs { OpenSsl } fails { TlsError } {
+    // OpenSSL writes with write(2), which raises SIGPIPE on a connection that is gone.
+    let _ = OpenSsl.on_signal(SIGPIPE, SIG_IGN)
+    let ctx = OpenSsl.ctx_new(OpenSsl.method())
+    if ctx == 0 { fail TlsError { text: first_error() } }
+    let _ = OpenSsl.ctx_ctrl(ctx, CTRL_MIN_VERSION, TLS_1_2, 0)
+    let _ = OpenSsl.ctx_ctrl(ctx, CTRL_MODE, PARTIAL_WRITES, 0)
+    let loaded: i32 = if ca.is_empty() { OpenSsl.ctx_system_roots(ctx) } else {
+        provide { std.mem.Arena } {
+            let path = std.ffi.CStr.from_str(ca) catch {
+                std.Malformed { .. } => {
+                    OpenSsl.ctx_free(ctx)
+                    fail TlsError { text: "invalid path" }
+                },
+            }
+            OpenSsl.ctx_load_file(ctx, path)
+        }
+    }
+    if loaded != 1 {
+        let text = first_error()
+        OpenSsl.ctx_free(ctx)
+        fail TlsError { text }
+    }
+    OpenSsl.ctx_verify(ctx, if verify { 1 } else { 0 }, 0)
+    Secure { context: ctx, name: name.clone(), verify }
+}
+
+/// A TLS connection over `fd`, before its handshake.
+fn Secure.start(s: Secure, fd: i32) -> u64 needs { OpenSsl } fails { TlsError } {
+    OpenSsl.forget_errors()
+    let ssl = OpenSsl.new(s.context)
+    if ssl == 0 { fail TlsError { text: first_error() } }
+    let ok = OpenSsl.set_fd(ssl, fd) == 1 && s.set_name(ssl)
+    if ok { return ssl }
+    let text = first_error()
+    OpenSsl.free(ssl)
+    fail TlsError { text }
+}
+
+/// Says who the peer must be. An address is not sent as a server name.
+fn Secure.set_name(s: Secure, ssl: u64) -> bool needs { OpenSsl } {
+    let is_ip = (try std.sys.IpAddr.parse(s.name)).is_ok()
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(s.name) catch { std.Malformed { .. } => return false }
+        if !is_ip && OpenSsl.ctrl_name(ssl, CTRL_SNI, 0, name) != 1 { return false }
+        if !s.verify { return true }
+        if is_ip { OpenSsl.want_ip(OpenSsl.param(ssl), name) == 1 } else { OpenSsl.want_host(ssl, name) == 1 }
+    }
+}
+
+/// The oldest error that OpenSSL holds for this thread.
+fn first_error() -> str needs { OpenSsl } {
+    let code = OpenSsl.next_error()
+    if code == 0 { return "connection closed" }
+    let buf = std.bytes.Bytes.zeroed(256)
+    OpenSsl.error_text(code, mut buf.slice_mut(0, 256))
+    c_text(buf)
+}
+
+/// Notes what OpenSSL waits for. Answers `false` when the connection is lost.
+fn Wire.blocked_on(mut w: Wire, code: i32) -> bool {
+    match code {
+        WANTS_READ => { w.stuck = READ },
+        WANTS_WRITE => { w.stuck = WRITE },
+        _ => return false,
+    }
+    true
+}
+
+/// Goes on with the handshake. Answers whether it is complete.
+fn Wire.shake(mut w: Wire) -> bool needs { OpenSsl } fails { TlsError } {
+    OpenSsl.forget_errors()
+    w.stuck = 0
+    let rc = OpenSsl.connect(w.tls)
+    if rc == 1 { return true }
+    if w.blocked_on(OpenSsl.error_of(w.tls, rc)) { return false }
+    let verdict = OpenSsl.verify_result(w.tls)
+    let text = first_error()
+    fail TlsError { text: if verdict == 0 { text } else { "$text (verify result $verdict)" } }
+}
+
+/// Reads what has arrived, up to `READ_SIZE`. Answers whether any bytes came in
+/// from the network, even when they do not complete a record.
+fn Wire.read_tls(mut w: Wire) -> bool needs { OpenSsl } {
+    let bio = OpenSsl.read_bio(w.tls)
+    let before = OpenSsl.bytes_read(bio)
+    let start = w.rx.len()
+    w.stuck = 0
+    while w.rx.len() - start < READ_SIZE {
+        let at = w.rx.len()
+        w.rx.resize(at + RECORD, 0)
+        OpenSsl.forget_errors()
+        let n = OpenSsl.read(w.tls, mut w.rx.slice_mut(at, at + RECORD))
+        if n > 0 {
+            w.rx.truncate(at + n.to_u64())
+            continue
+        }
+        w.rx.truncate(at)
+        let code = OpenSsl.error_of(w.tls, n)
+        if code == CLEAN_END {
+            w.eof = true
+        } else if code == WANTS_READ {
+            // The session decides whether to read on, so this is no wait.
+        } else if !w.blocked_on(code) {
+            w.broken = true
+        }
+        break
+    }
+    OpenSsl.bytes_read(bio) != before
+}
+
+/// Writes what the connection takes, then close_notify when the stream is to
+/// end. Answers whether anything changed.
+fn Wire.flush_tls(mut w: Wire) -> bool needs { OpenSsl } {
+    if w.waiting() == 0 && (!w.finish || w.fin) { return false }
+    let bio = OpenSsl.write_bio(w.tls)
+    let before = OpenSsl.bytes_written(bio)
+    w.stuck = 0
+    while w.sent < w.tx.len() {
+        OpenSsl.forget_errors()
+        let n = OpenSsl.write(w.tls, w.tx.view_range(w.sent, w.tx.len()))
+        if n <= 0 {
+            if w.blocked_on(OpenSsl.error_of(w.tls, n)) { break }
+            w.lose()
+            return true
+        }
+        w.sent += n.to_u64()
+    }
+    w.forget_sent()
+    if w.finish && !w.fin && w.tx.is_empty() {
+        OpenSsl.forget_errors()
+        let rc = OpenSsl.shutdown(w.tls)
+        if rc >= 0 || !w.blocked_on(OpenSsl.error_of(w.tls, rc)) {
+            w.fin = true
+            return true
+        }
+    }
+    OpenSsl.bytes_written(bio) != before
+}
+
+/// Ends TLS on a connection that is about to close.
+fn Wire.end_tls(mut w: Wire) needs { OpenSsl } {
+    if w.tls == 0 { return }
+    OpenSsl.forget_errors()
+    let _ = OpenSsl.shutdown(w.tls)
+    OpenSsl.free(w.tls)
+    w.tls = 0
+}

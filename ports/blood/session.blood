@@ -20,6 +20,8 @@ pub struct Config {
     pub connect_ports: Vec<str>
     pub allowed: AllowList
     pub noproxy: NoProxy
+    /// TLS to the upstream proxy.
+    pub secure: Secure = Secure {}
     pub forwarded: bool = false
     pub x_forwarded_for: bool = false
 }
@@ -43,6 +45,10 @@ pub struct Wire {
     pub broken: bool = false
     /// The interest that the poller holds: 1 for reading and 2 for writing.
     pub watched: u8 = 0
+    /// The OpenSSL connection, or 0 when the bytes are plain.
+    pub tls: u64 = 0
+    /// What TLS waits for before it can go on, as in `watched`.
+    pub stuck: u8 = 0
 }
 
 pub fn Wire.new() -> Wire { Wire { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() } }
@@ -50,6 +56,21 @@ pub fn Wire.new() -> Wire { Wire { rx: std.bytes.Bytes.new(), tx: std.bytes.Byte
 pub fn Wire.is_open(w: Wire) -> bool { w.fd >= 0 }
 
 pub fn Wire.waiting(w: Wire) -> u64 { w.tx.len() - w.sent }
+
+/// Starts the output buffer afresh once everything in it has been sent.
+fn Wire.forget_sent(mut w: Wire) {
+    if w.sent > 0 && w.sent == w.tx.len() {
+        w.tx.clear()
+        w.sent = 0
+    }
+}
+
+/// The connection cannot be written to any more.
+fn Wire.lose(mut w: Wire) {
+    w.broken = true
+    w.tx.clear()
+    w.sent = 0
+}
 
 fn Wire.has_room(w: Wire) -> bool { w.waiting() < HIGH_WATER }
 
@@ -97,9 +118,9 @@ pub struct Session {
     pub direct: bool = false
     pub bound: str = ""
     /// An idle upstream connection, kept while a direct one is in use.
-    parked: i32 = -1
+    pub parked: Wire
     /// Connections the event loop has to close.
-    pub retired: Vec<i32>
+    pub retired: Vec<Wire>
     request: Option<Request> = .None
     token: str = ""
     response: Option<Head> = .None
@@ -120,6 +141,7 @@ pub fn Session.new(fd: i32, serial: u64, peer: str, client_ip: str, now: u64) ->
     Session {
         client
         server: Wire.new()
+        parked: Wire.new()
         peer: peer.clone()
         client_ip: client_ip.clone()
         retired: []
@@ -244,18 +266,21 @@ fn Session.cut_short(s: Session) -> Need {
 
 /// Lets the server connection go, with anything still in its buffers.
 fn Session.retire_server(mut s: Session) {
-    if s.server.is_open() { s.retired.push(s.server.fd) }
-    s.server = Wire.new()
+    let old = std.mem.replace(mut s.server, Wire.new())
+    if old.is_open() { s.retired.push(old) }
     s.bound = ""
+}
+
+/// Closes the parked connection, if there is one.
+pub fn Session.retire_parked(mut s: Session) {
+    let old = std.mem.replace(mut s.parked, Wire.new())
+    if old.is_open() { s.retired.push(old) }
 }
 
 /// Ends the client connection once everything for it has been sent.
 fn Session.begin_closing(mut s: Session, now: u64) {
     s.retire_server()
-    if s.parked >= 0 {
-        s.retired.push(s.parked)
-        s.parked = -1
-    }
+    s.retire_parked()
     s.client.finish = true
     s.phase = .Closing
     s.mark = now
@@ -398,10 +423,7 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
     s.request = .Some(r)
     if !connect {
         if s.direct { s.leave_server() }
-        if s.parked >= 0 && !s.server.is_open() {
-            s.server.fd = s.parked
-            s.parked = -1
-        }
+        if !s.server.is_open() { std.mem.swap(mut s.server, mut s.parked) }
         if s.server.is_open() {
             s.begin_exchange(cfg, now)
             return .Again
@@ -418,16 +440,12 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
 /// because using it again costs no token.
 fn Session.leave_server(mut s: Session) {
     if s.server.is_open() && !s.direct {
-        if s.parked >= 0 { s.retired.push(s.parked) }
-        s.parked = s.server.fd
-        s.server = Wire.new()
+        s.retire_parked()
+        std.mem.swap(mut s.server, mut s.parked)
     } else {
         s.retire_server()
     }
 }
-
-/// The parked connection, which the event loop must not poll.
-pub fn Session.parked_fd(s: Session) -> i32 { s.parked }
 
 fn direct_address(host: str, default_port: str) -> str {
     match split_host_port(host) {

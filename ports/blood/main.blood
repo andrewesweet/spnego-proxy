@@ -29,7 +29,7 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
         std.sys.Stdio.write_out("${this_version()}\n") ?? ()
         return 0
     }
-    provide { Log.Live(opts.debug), Krb5, Sockets, std.tasks.PoolTasks } {
+    provide { Log.Live(opts.debug), Krb5, Sockets, OpenSsl, std.tasks.PoolTasks } {
         run(opts) catch {
             Refusal { msg, attrs, show_usage } => {
                 Log.event(.Error, msg, attrs)
@@ -46,7 +46,7 @@ fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes(t
 
 /// Checks the options, serves until a signal arrives, and drains.
 fn run(opts: Options)
-    needs { std.sys.Host, std.os.Libc, Krb5, Sockets, Log, std.tasks.Tasks } fails { Refusal } {
+    needs { std.sys.Host, std.os.Libc, Krb5, Sockets, OpenSsl, Log, std.tasks.Tasks } fails { Refusal } {
     if opts.addr.is_empty() || opts.proxy.is_empty() {
         fail Refusal { msg: "-addr and -proxy are required", show_usage: true }
     }
@@ -87,7 +87,7 @@ fn announce(opts: Options, config: Config) needs { Log } {
 
 /// Runs the tasks of the proxy until they have all ended.
 fn serve(move hub: Hub, move guard: Guard, opts: Options, signals: std.sys.SignalWatcher)
-    needs { std.sys.Host, std.os.Libc, Krb5, Sockets, Log, std.tasks.Tasks } {
+    needs { std.sys.Host, std.os.Libc, Krb5, Sockets, OpenSsl, Log, std.tasks.Tasks } {
     let principal = "${opts.user}@${opts.realm}"
     let spn = service_name(opts)
     // A task may only borrow from this one, so the lock is how it gets to write.
@@ -225,7 +225,7 @@ fn bind_addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.s
 fn nanos(n: i64) -> u64 { std.num.max(n, 0).to_u64() }
 
 fn build_config(opts: Options) -> Config
-    needs { std.sys.Env, std.sys.Random, Log } fails { Refusal } {
+    needs { std.sys.Env, std.sys.Random, OpenSsl, Log } fails { Refusal } {
     let allowed = AllowList.parse(opts.allowed_ips) catch {
         BadAddress { entry } => {
             let kind = if entry.contains("/") { "CIDR" } else { "IP address" }
@@ -240,6 +240,11 @@ fn build_config(opts: Options) -> Config
     if !patterns.is_empty() {
         Log.event(.Info, "noproxy bypass configured", [attr("patterns", patterns), attr("source", source)])
     }
+    let secure = if opts.upstream_tls {
+        Secure.open(without_brackets(host_of(opts.proxy)), opts.upstream_ca, !opts.upstream_tls_insecure) catch {
+            TlsError { text } => fail refused("failed to build upstream TLS config", text),
+        }
+    } else { Secure {} }
     if opts.upstream_tls_insecure { Log.event(.Warn, "upstream TLS certificate verification is disabled", []) }
     Config {
         upstream: opts.proxy.clone()
@@ -253,6 +258,7 @@ fn build_config(opts: Options) -> Config
         connect_ports: split_csv(opts.connect_ports)
         allowed
         noproxy: NoProxy.parse(patterns)
+        secure
         forwarded: opts.forwarded
         x_forwarded_for: opts.x_forwarded_for
     }
