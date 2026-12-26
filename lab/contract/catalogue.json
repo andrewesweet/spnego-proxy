@@ -2930,8 +2930,8 @@
   "source": "internal/proxy/forward.go:285-307",
   "level": "CONTRACT",
   "statement": "Each request read has its own -read-timeout deadline, cleared after each read, and idle connections are closed immediately on shutdown rather than waiting for the deadline.",
-  "stimulus": "Set -read-timeout 500ms. Connect and send nothing. On another connection complete one exchange, wait 300 ms, and send a second request that takes another 300 ms to arrive. On a third, wait idle after a response and trigger shutdown.",
-  "expect": "The silent connection gets 400 between 0.4 s and 3 s after it was opened. The second request is served, because its deadline is its own. The idle connection closes on shutdown without waiting for the read timeout.",
+  "stimulus": "Set -read-timeout 500ms. Connect and send nothing. On another connection wait 300 ms, complete one exchange, wait 300 ms again and send a second request. On a third, complete one exchange, wait 300 ms, send half a header section and then nothing. On a fourth, wait idle after a response and trigger shutdown.",
+  "expect": "The silent connection gets 400 between 0.4 s and 3 s after it was opened. The second request is served, although it comes more than 500 ms after the connection was opened, because its deadline starts at the end of the exchange before it. The third connection closes without a response at most 3 s after its first exchange, because the deadline covers the wait and the arrival of the header section together. The idle connection closes on shutdown without waiting for the read timeout.",
   "go_tests": [
    "TestHandleClientReadTimeout",
    "TestServeClosesIdleKeepAliveConnectionOnShutdown"
