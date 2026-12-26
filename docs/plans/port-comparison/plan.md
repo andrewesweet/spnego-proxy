@@ -26,7 +26,7 @@ The answer comes in three parts, never one score:
 | Where is bulk-tunnel CPU won? | In the kernel path. Go with `splice` uses 0.10 CPU s per GiB relayed and the best copy loop 0.32. | measured, table below |
 | How far is Go from its limit? | Far. It writes each response header field with its own system call, 18 per request. Buffering that one write took it from about 17,000 to 34,000 req/s on one vCPU. | measured on a throwaway build |
 | Whose tools prove most? | Blood explored all 9,255 states of the breaker model natively. Rust has loom, shuttle and Miri. Go has fuzzing and fake time but no exhaustive scheduler. | measured on two planted bugs; U7 widens this |
-| Where to measure? | The laptop, in a private network namespace. Bravo has no AVX2, which Blood needs. | measured |
+| Where to measure? | The laptop, in a private network namespace. Bravo decides start-up and gives a second opinion on CPU. | measured |
 
 Minimal relays, one vCPU, 3 GiB relayed per run, five rotated rounds, every byte accounted for
 (`spikes/relay-rematch/run.sh`):
@@ -125,12 +125,16 @@ Those are single short runs, two at each setting. The LAN profile joins both rac
 
 1. Long fuzzing and sanitizer runs for Go and Rust, so that the laptop stays quiet. It has 14 GB of
    disk free, so caches are capped.
-2. A second opinion on Go against Rust. It is bare metal with four equal cores and hardware counters,
-   which WSL lacks. Blood cannot join: its programs need AVX2 and `blood build` has no CPU option.
+2. The start-up ranking, and a second opinion on CPU, for all three. It is bare metal with four equal
+   cores, and a `bind()` takes 0.01 ms there against 5 ms on the laptop. It has no AVX2, so all three
+   are built for x86-64-v2: `GOAMD64=v2`, `-C target-cpu=x86-64-v2` and `BLOOD_CPU=x86-64-v2`. An
+   earlier version of this plan said that Blood could not run there; that was wrong. The lab runs from
+   a scratch folder on the host's own loopback, with the KDC unpacked beside it. Throughput, overload
+   and two-core results stay on the laptop, because the generator would need Bravo's other cores.
 3. One run over the real switch after the final race, reported apart, to catch anything that
    emulation misses.
 
-Jobs 2 and 3 need changes that only the operator can make; job 1 needs none.
+Job 3 needs changes that only the operator can make; jobs 1 and 2 need none.
 
 ## Before the first thread starts
 

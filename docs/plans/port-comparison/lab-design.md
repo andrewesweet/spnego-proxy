@@ -16,8 +16,13 @@ links to contestant code. Contestant threads may not edit `lab/`.
 ## Host and its limits
 
 Laptop, WSL2, i5-13420H, 12 vCPU shown as 6 SMT pairs. No hardware counters. The guest
-cannot tell P-cores from E-cores. Bravo cannot run Blood (Ivy Bridge has no AVX2; Blood
-needs x86-64-v3).
+cannot tell P-cores from E-cores.
+
+Bravo is the second host: bare metal, i5-3570K, 4 cores, no AVX2, so every contestant is built for
+x86-64-v2 there. `LAB_NET=host`, `LAB_GENERATOR_CPUS=3`, `LAB_UPSTREAM_CPUS=1` and `LAB_KDB_MODULE_DIR`
+(the KDC's database module, when the KDC is unpacked and not installed) make the lab run on it. One
+generator core is too few for capacity, and latencies of 0.69 ms repeat across all three proxies, so
+they are the generator's. Bravo reports CPU and start-up only.
 
 **Network.** WSL's mirrored networking routes `127.0.0.1` through `loopback0`, a Hyper-V adapter.
 A bulk relay job took 8.3 s there and 2.6 s on a real loopback, splicing showed almost no gain,
@@ -135,8 +140,7 @@ stopped by the compiler, violated in a model, caught in running code, false alar
   would not charge. The final report gives each proxy's binds per start beside its S8 time.
   One traced start with a login: Go 3 binds taking 19 ms, Rust 4 taking 10.5 ms, Blood 4 taking 10.3 ms.
   Single calls took 0.6 to 10 ms, so the count alone does not correct S8. The S8 medians of the baseline
-  race lie within 5 ms of each other: treat its startup ranking as open. Bravo, on bare metal, takes 0.01 ms
-  per bind and can settle Go against Rust, but not Blood, which needs AVX2.
+  race lie within 5 ms of each other, so Bravo decides the start-up ranking: it takes 0.01 ms per bind.
 - Windows' own load is sampled once a second beside every run and counts towards the discard rule.
   Free Windows memory under 500 MiB is a warning in the report.
 - Capacity: highest offered rate held with p99 < 10 ms, zero errors, no missed arrivals and no
