@@ -12,6 +12,9 @@
 \*       request for another host with reroute set, which ends the loop and
 \*       routes that request again; relayDirect (181-218) writes the request
 \*       on the bound connection.
+\* A direct connection that is closed or has unread bytes also ends the loop and
+\* routes the request again (checkReusable); not modelled, because it takes the
+\* same Route step as a request for another host.
 \* Hosts are compared after sameHost's canonical form (29-44); the parsing
 \* itself is out of scope here (fuzzed separately).
 \* The model covers plain-HTTP requests only. nextDirectRequest also answers a

@@ -14,7 +14,6 @@ import (
 	"syscall"
 
 	"github.com/andrewesweet/spnego-proxy/internal/proxy"
-	"golang.org/x/net/netutil"
 )
 
 func init() {
@@ -73,7 +72,6 @@ func main() {
 
 	logArgs := []any{"addr", c.Addr, "proxy", c.Proxy, "via_pseudonym", pseudonym}
 	if c.MaxConns > 0 {
-		l = netutil.LimitListener(l, c.MaxConns)
 		logArgs = append(logArgs, "max_conns", c.MaxConns)
 	}
 	slog.Info("listening", logArgs...)

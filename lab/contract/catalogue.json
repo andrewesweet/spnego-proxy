@@ -1546,7 +1546,7 @@
   "expect": "Default value is `512`; parse/validation behavior: limits concurrent accepted client connections when >0; 0 (and negative) means unlimited; invalid syntax exits 2; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
   "go_tests": [
    "TestParseFlagsDefaults",
-   "TestLimitListenerBlocksAtCapacity"
+   "TestServeMaxConnsBlocksAtCapacity"
   ],
   "formal": null,
   "blackbox": true,
@@ -2228,9 +2228,9 @@
   "kind": "feature",
   "source": "internal/proxy/auth_gokrb5.go:82-117",
   "level": "CONTRACT",
-  "statement": "Password file handling requires no group/other permission bits, reads at most 4096 bytes, strips trailing CR and LF, and rejects missing/unreadable files; a non-terminal stdin with no password file fails.",
-  "stimulus": "Create password files with modes 0600/0400 (accepted) and 0640/0644/0620/0602/0610/0777 (rejected); file of 4196 As read as 4096; contents with trailing \\n, \\r\\n, \\r, multiple newlines; missing path.",
-  "expect": "Accept 0600/0400; reject others with error containing `insecure permissions`; oversized password is read up to 4096 bytes; trailing CR/LF stripped; missing file error contains `failed to open password file`; non-terminal stdin with no -password-file fails with `stdin is not a terminal`.",
+  "statement": "Password file handling requires no group/other permission bits, refuses a file of more than 4096 bytes, strips trailing CR and LF, and rejects missing/unreadable files; a non-terminal stdin with no password file fails.",
+  "stimulus": "Create password files with modes 0600/0400 (accepted) and 0640/0644/0620/0602/0610/0777 (rejected); a file of exactly 4096 bytes and one of 4097 bytes; contents with trailing \\n, \\r\\n, \\r, multiple newlines; missing path.",
+  "expect": "Accept 0600/0400; reject others with error containing `insecure permissions`; the password of 4096 bytes logs in; with the file of 4097 bytes the proxy exits with 1 before it listens and stderr contains `larger than 4096 bytes`; a file that grows over the limit later is not judged; trailing CR/LF stripped; missing file error contains `failed to open password file`; non-terminal stdin with no -password-file fails with `stdin is not a terminal`.",
   "go_tests": [
    "TestGetPasswordReadsFile",
    "TestGetPasswordTrimsTrailingCRLF",
@@ -3647,7 +3647,7 @@
   "stimulus": "Start with max-conns=2; open two accepted connections, attempt third dial and check Accept blocks; close one accepted connection and confirm third is accepted; start with max-conns=0.",
   "expect": "Third connection is accepted at TCP queue but not delivered while 2 slots full; after releasing one slot the blocked connection is accepted; startup log includes max_conns only when >0; 0 gives no limit and no max_conns field.",
   "go_tests": [
-   "TestLimitListenerBlocksAtCapacity"
+   "TestServeMaxConnsBlocksAtCapacity"
   ],
   "formal": null,
   "blackbox": true,

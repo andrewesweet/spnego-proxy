@@ -1,15 +1,14 @@
 # expected: FEAT-LIMITS-5
---- a/internal/proxy/forward.go
-+++ b/internal/proxy/forward.go
-@@ -155,7 +155,10 @@ func handleClientCtx(ctx context.Context, conn net.Conn, cfg Config) {
- 	// reads EOF on the response stream rather than receiving a RST that
- 	// could discard buffered response bytes (issue #75). Deferred AFTER
- 	// conn.Close so it runs FIRST (LIFO order).
--	defer func() { _ = closeWrite(conn) }()
-+	defer func() {
-+		_ = closeWrite(conn)
-+		_, _ = io.Copy(io.Discard, conn)
-+	}()
- 	if cfg.Pseudonym == "" {
- 		slog.Error("empty pseudonym in ProxyConfig, refusing connection", "client_addr", conn.RemoteAddr())
- 		return
+--- a/internal/proxy/linger.go
++++ b/internal/proxy/linger.go
+@@ -24,10 +24,5 @@ func finishClientConn(ctx context.Context, conn net.Conn) {
+ 	if err := closeWrite(conn); err != nil {
+ 		return // already closed or reset
+ 	}
+-	_ = conn.SetReadDeadline(time.Now().Add(lingerTimeout))
+-	// Shutdown waits for every session, so it ends the wait. AfterFunc is set
+-	// after the deadline: its own deadline must be the later one.
+-	stop := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
+-	defer stop()
+ 	_, _ = io.Copy(io.Discard, conn)
+ }

@@ -19,17 +19,18 @@ type cliConfig struct {
 	SPN   string
 	Debug bool
 
-	DialTimeout  time.Duration
-	ReadTimeout  time.Duration
-	DrainTimeout time.Duration
-	KeepAlive    time.Duration
-	IdleTimeout  time.Duration
-	MaxConns     int
-	ConnectPorts string
-	AllowedIPs   string
-	NoProxy      string
-	CBThreshold  int64
-	CBTimeout    time.Duration
+	DialTimeout     time.Duration
+	ReadTimeout     time.Duration
+	DrainTimeout    time.Duration
+	KeepAlive       time.Duration
+	IdleTimeout     time.Duration
+	ResponseTimeout time.Duration
+	MaxConns        int
+	ConnectPorts    string
+	AllowedIPs      string
+	NoProxy         string
+	CBThreshold     int64
+	CBTimeout       time.Duration
 
 	Forwarded     bool
 	XForwardedFor bool
@@ -64,6 +65,8 @@ func parseFlags(args []string) (*cliConfig, *flag.FlagSet, error) {
 	fs.DurationVar(&c.KeepAlive, "keepalive", 30*time.Second, "TCP keepalive period for idle connection detection (0 to disable)")
 	fs.DurationVar(&c.IdleTimeout, "idle-timeout", 5*time.Minute,
 		"idle timeout for CONNECT tunnels; connections with no data flow are closed after this duration (0 to disable)")
+	fs.DurationVar(&c.ResponseTimeout, "response-timeout", 5*time.Minute,
+		"timeout for the next bytes of a response from the upstream proxy or a -noproxy target (0 to disable)")
 	fs.IntVar(&c.MaxConns, "max-conns", 512, "maximum number of concurrent connections (0 for unlimited)")
 	fs.StringVar(&c.ConnectPorts, "connect-ports", "443", "comma-separated list of ports allowed for CONNECT tunneling (default: 443; use "+proxy.ConnectPortWildcard+" for all)")
 	fs.StringVar(&c.AllowedIPs, "allowed-ips", "",
@@ -181,16 +184,18 @@ func buildConfig(c *cliConfig, provider proxy.TokenProvider, pseudonym string) p
 	}
 
 	return proxy.Config{
-		Upstream:     c.Proxy,
-		Provider:     provider,
-		Pseudonym:    pseudonym,
-		DialTimeout:  c.DialTimeout,
-		ReadTimeout:  c.ReadTimeout,
-		KeepAlive:    c.KeepAlive,
-		IdleTimeout:  c.IdleTimeout,
-		ConnectPorts: proxy.SplitCSV(c.ConnectPorts),
-		AllowedIPs:   allowList,
-		NoProxy:      noProxy,
+		Upstream:        c.Proxy,
+		Provider:        provider,
+		Pseudonym:       pseudonym,
+		DialTimeout:     c.DialTimeout,
+		ReadTimeout:     c.ReadTimeout,
+		KeepAlive:       c.KeepAlive,
+		IdleTimeout:     c.IdleTimeout,
+		ResponseTimeout: c.ResponseTimeout,
+		MaxConns:        c.MaxConns,
+		ConnectPorts:    proxy.SplitCSV(c.ConnectPorts),
+		AllowedIPs:      allowList,
+		NoProxy:         noProxy,
 		Forwarding: proxy.ForwardingConfig{
 			ForwardedEnabled:     c.Forwarded,
 			XForwardedForEnabled: c.XForwardedFor,

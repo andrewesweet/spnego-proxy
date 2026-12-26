@@ -3,7 +3,6 @@ package proxy
 // response_test.go — unit tests for the shared upstream-response helpers.
 
 import (
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -16,15 +15,9 @@ import (
 
 // TestD3_InterimResponseHeaderBytesValidated verifies that a 1xx interim
 // response whose header value carries a forbidden octet is never serialized to
-// the client, even when the response did not come from http.ReadResponse.
-//
-// readThroughInterim serializes an interim response by hand (framing headers
-// removed) instead of through resp.Write, so it must validate the header bytes
-// first, exactly as readUpstreamResponse does for the upstream path
-// (RFC 9110 §5.5, RFC 9112 §11.1). Go's parser rejects most such content
-// itself today; this pins the guarantee for any response object that reaches
-// the helper, including the -noproxy path, which has no wider response
-// validation.
+// the client. readThroughInterim serializes an interim response by hand, so
+// readForwardableResponse must reject it first (RFC 9110 §5.5, RFC 9112 §11.1),
+// whether net/http's parser or validateResponseHeaderBytes finds the octet.
 func TestD3_InterimResponseHeaderBytesValidated(t *testing.T) {
 	client, peer := net.Pipe()
 	defer func() { _ = client.Close() }()
@@ -35,29 +28,13 @@ func TestD3_InterimResponseHeaderBytesValidated(t *testing.T) {
 		t.Fatalf("new request: %v", err)
 	}
 
-	interim := &http.Response{
-		Status:     "103 Early Hints",
-		StatusCode: http.StatusEarlyHints,
-		ProtoMajor: 1,
-		ProtoMinor: 1,
-		Header:     http.Header{"X-Evil": {"foo\rInjected: 1"}},
-		Body:       http.NoBody,
-	}
-	final := &http.Response{
-		Status:     "200 OK",
-		StatusCode: http.StatusOK,
-		ProtoMajor: 1,
-		ProtoMinor: 1,
-		Header:     make(http.Header),
-		Body:       http.NoBody,
-	}
+	upstream := newHeadReader(strings.NewReader(
+		"HTTP/1.1 103 Early Hints\r\nX-Evil: foo\rInjected: 1\r\n\r\n" +
+			"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
 	reads := 0
 	readOne := func() (*http.Response, error) {
 		reads++
-		if reads == 1 {
-			return interim, nil
-		}
-		return final, nil
+		return readForwardableResponse(upstream, req, "test")
 	}
 
 	// Nothing may reach the client: the interim response carries a bare CR,
@@ -70,7 +47,7 @@ func TestD3_InterimResponseHeaderBytesValidated(t *testing.T) {
 		received <- string(buf[:n])
 	}()
 
-	resp, clientErr, rerr := readThroughInterim(client, req, readOne)
+	resp, clientErr, rerr := readThroughInterim(client, req, readOne, nil)
 	// Closing the client end unblocks the reader above: on a rejected interim
 	// response nothing was serialized, so the read ends at once with EOF
 	// instead of holding the test until the deadline.
@@ -78,8 +55,8 @@ func TestD3_InterimResponseHeaderBytesValidated(t *testing.T) {
 	if resp != nil {
 		defer func() { _ = resp.Body.Close() }()
 	}
-	if !errors.Is(rerr, errMalformedResponse) {
-		t.Fatalf("readThroughInterim error = %v, want errMalformedResponse", rerr)
+	if rerr == nil {
+		t.Fatal("readThroughInterim accepted a forbidden octet, want an error")
 	}
 	if resp != nil || clientErr != nil {
 		t.Fatalf("readThroughInterim = (resp %v, clientWriteErr %v), want both nil", resp, clientErr)
@@ -158,7 +135,7 @@ func TestD3_ExpectRaceDoesNotReuseConnection(t *testing.T) {
 		return nil
 	}
 
-	resp, writeErr, clientErr, err := exchangeRequest(client, writeCancellationReleaser{Conn: upstream, release: releaseUpload}, req, writeRequest, func() (*http.Response, error) {
+	resp, writeErr, clientErr, err := exchangeRequest(client, newHeadReader(client), newResponseConn(writeCancellationReleaser{Conn: upstream, release: releaseUpload}, 0), req, writeRequest, func() (*http.Response, error) {
 		return final, nil
 	})
 	if resp != nil {
