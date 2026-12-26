@@ -1,0 +1,97 @@
+{
+  "id": "h1-forwarded-enabled",
+  "catalogue": "STD-H1",
+  "catches": "Forwarded entry wrong, not chained, or duplicate field lines collapsed",
+  "flags": [
+    "-forwarded"
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/one",
+            "headers": [
+              {
+                "name": "Forwarded",
+                "value_regex": "^for=_[0-9a-f]{8};proto=http$"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/two",
+            "headers": [
+              {
+                "name": "Forwarded",
+                "value_regex": "^for=192\\.0\\.2\\.60;proto=http;by=203\\.0\\.113\\.43, for=_[0-9a-f]{8};proto=http$"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/three",
+            "headers": [
+              {
+                "name": "Forwarded",
+                "value_regex": "^for=192\\.0\\.2\\.1, for=192\\.0\\.2\\.2, for=_[0-9a-f]{8};proto=http$"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/one HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://example.com/two HTTP/1.1\r\nHost: example.com\r\nForwarded: for=192.0.2.60;proto=http;by=203.0.113.43\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://example.com/three HTTP/1.1\r\nHost: example.com\r\nForwarded: for=192.0.2.1\r\nForwarded: for=192.0.2.2\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}

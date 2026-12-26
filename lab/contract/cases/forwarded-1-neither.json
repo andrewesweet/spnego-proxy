@@ -1,0 +1,61 @@
+{
+  "id": "forwarded-1-neither",
+  "catalogue": "FEAT-FORWARDED-1",
+  "catches": "injects forwarding headers by default or omits Via/Proxy-Authorization",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/fwd",
+            "headers": [
+              {
+                "name": "Forwarded",
+                "absent": true
+              },
+              {
+                "name": "X-Forwarded-For",
+                "absent": true
+              },
+              {
+                "name": "X-Forwarded-Proto",
+                "absent": true
+              },
+              {
+                "name": "X-Forwarded-Host",
+                "absent": true
+              },
+              {
+                "name": "Via",
+                "value": "HTTP/1.1 {{pseudonym}}"
+              },
+              {
+                "name": "Proxy-Authorization",
+                "value": "Negotiate {{token}}"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/fwd HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}
