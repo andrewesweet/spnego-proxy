@@ -1,11 +1,13 @@
 package contract
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -56,6 +58,33 @@ func startFreshKDC(ctx context.Context) (*env.KDC, error) {
 	return env.StartKDC(ctx)
 }
 
+// verifyNegotiateHeader checks one Proxy-Authorization value the same way
+// for every request that must carry a real SPNEGO token.
+func verifyNegotiateHeader(k *env.KDC, auth, where string) (string, error) {
+	if !strings.HasPrefix(auth, "Negotiate ") {
+		return "", fmt.Errorf("%s: Proxy-Authorization prefix: want `Negotiate `, got %q", where, auth)
+	}
+	tok := strings.TrimPrefix(auth, "Negotiate ")
+	raw, err := base64.StdEncoding.DecodeString(tok)
+	if err != nil {
+		return "", fmt.Errorf("%s: token base64: %w", where, err)
+	}
+	if len(raw) == 0 || raw[0] != 0x60 {
+		return "", fmt.Errorf("%s: token DER: want leading 0x60, got %x", where, raw[:min(len(raw), 4)])
+	}
+	if !bytes.Contains(raw, []byte{0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02}) {
+		return "", fmt.Errorf("%s: token does not contain SPNEGO OID 1.3.6.1.5.5.2", where)
+	}
+	principal, err := env.VerifyToken(k, tok)
+	if err != nil {
+		return "", fmt.Errorf("%s: token rejected by MIT GSSAPI: %w", where, err)
+	}
+	if principal != "alice@TEST.LOCAL" {
+		return "", fmt.Errorf("%s: principal: want alice@TEST.LOCAL, got %q", where, principal)
+	}
+	return tok, nil
+}
+
 func runAuthTokenValid(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -83,27 +112,100 @@ func runAuthTokenValid(ctx context.Context, cc *CaseContext) error {
 	if len(reqs) < 1 {
 		return errors.New("upstream received no request")
 	}
-	auth := reqs[0].Joined("Proxy-Authorization")
-	if !strings.HasPrefix(auth, "Negotiate ") {
-		return fmt.Errorf("Proxy-Authorization prefix: want `Negotiate `, got %q", auth)
+	if _, err := verifyNegotiateHeader(k, reqs[0].Joined("Proxy-Authorization"), "GET"); err != nil {
+		return err
 	}
-	tok := strings.TrimPrefix(auth, "Negotiate ")
-	raw, err := base64.StdEncoding.DecodeString(tok)
+	return nil
+}
+
+func runAuthGetConnectTokens(ctx context.Context, cc *CaseContext) error {
+	k, err := startFreshKDC(ctx)
 	if err != nil {
-		return fmt.Errorf("token base64: %w", err)
+		return err
 	}
-	if len(raw) == 0 || raw[0] != 0x60 {
-		return fmt.Errorf("token DER: want leading 0x60, got %x", raw[:min(len(raw), 4)])
-	}
-	if !bytes.Contains(raw, []byte{0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02}) {
-		return errors.New("token does not contain SPNEGO OID 1.3.6.1.5.5.2")
-	}
-	principal, err := env.VerifyToken(k, tok)
+	defer k.Stop()
+	up, err := StartRecordingUpstream()
 	if err != nil {
-		return fmt.Errorf("token rejected by MIT GSSAPI: %w", err)
+		return err
 	}
-	if principal != "alice@TEST.LOCAL" {
-		return fmt.Errorf("principal: want alice@TEST.LOCAL, got %q", principal)
+	defer up.Close()
+	up.OnRequest = func(req *Message) []byte {
+		if req.Method == "CONNECT" {
+			return []byte("HTTP/1.1 200 Connection Established\r\n\r\n")
+		}
+		return nil
+	}
+	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-connect-ports", "443")
+	if err != nil {
+		return err
+	}
+	defer p.Stop()
+	conn, err := net.DialTimeout("tcp", p.Addr, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(12 * time.Second))
+	raw := "GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\n\r\n" +
+		"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+	if _, err := conn.Write([]byte(raw)); err != nil {
+		return err
+	}
+	br := bufio.NewReader(conn)
+	getResp, err := ReadResponse(br, false)
+	if err != nil {
+		return fmt.Errorf("GET response: %w", err)
+	}
+	if getResp.StatusCode != 200 {
+		return fmt.Errorf("GET status: want 200, got %d body=%q", getResp.StatusCode, string(getResp.Body))
+	}
+	connectResp, err := ReadResponse(br, true)
+	if err != nil {
+		return fmt.Errorf("CONNECT response: %w", err)
+	}
+	if connectResp.StatusCode != 200 {
+		return fmt.Errorf("CONNECT status: want 200, got %d body=%q", connectResp.StatusCode, string(connectResp.Body))
+	}
+	reqs := up.Requests()
+	var getReq, connectReq *Message
+	for _, r := range reqs {
+		switch r.Method {
+		case "GET":
+			if getReq == nil {
+				getReq = r
+			}
+		case "CONNECT":
+			if connectReq == nil {
+				connectReq = r
+			}
+		}
+	}
+	if getReq == nil {
+		return errors.New("upstream received no GET")
+	}
+	if connectReq == nil {
+		return errors.New("upstream received no CONNECT")
+	}
+	if got := up.Connections(); got != 2 {
+		return fmt.Errorf("upstream connections: want 2 (fresh CONNECT connection), got %d", got)
+	}
+	getTok, err := verifyNegotiateHeader(k, getReq.Joined("Proxy-Authorization"), "GET")
+	if err != nil {
+		return err
+	}
+	connectTok, err := verifyNegotiateHeader(k, connectReq.Joined("Proxy-Authorization"), "CONNECT")
+	if err != nil {
+		return err
+	}
+	if getTok == connectTok {
+		return errors.New("GET and CONNECT carry the same Proxy-Authorization token, want a fresh token")
+	}
+	as, err := k.ASReqs()
+	if err != nil {
+		return err
+	}
+	if as != 2 {
+		return fmt.Errorf("KDC AS_REQ lines: want 2 for one login shared by GET and CONNECT, got %d", as)
 	}
 	return nil
 }
@@ -186,55 +288,70 @@ func runPasswordFileHandling(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer up.Close()
-	// Trailing CRLF accepted and stripped.
-	pw, err := copyPasswordFile(k, k.Password+"\r\n", 0o600)
+	loginOK := func(k *env.KDC, up *RecordingUpstream, content string, mode os.FileMode, what string) error {
+		pw, err := copyPasswordFile(k, content, mode)
+		if err != nil {
+			return fmt.Errorf("%s: %w", what, err)
+		}
+		p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", what, err)
+		}
+		m, err := sendRequestAndRead(p.Addr, testGET)
+		stopErr := p.Stop()
+		if err != nil {
+			return fmt.Errorf("%s: %w", what, err)
+		}
+		if m.StatusCode != 200 {
+			return fmt.Errorf("%s: status want 200, got %d body %q", what, m.StatusCode, string(m.Body))
+		}
+		if stopErr != nil {
+			return fmt.Errorf("%s: stop: %w", what, stopErr)
+		}
+		return nil
+	}
+	// Accepted modes and trailing CR/LF forms must all actually log in.
+	accepted := []struct {
+		what    string
+		content string
+		mode    os.FileMode
+	}{
+		{"0600", k.Password, 0o600},
+		{"0400", k.Password, 0o400},
+		{"trailing CR", k.Password + "\r", 0o600},
+		{"trailing LF", k.Password + "\n", 0o600},
+		{"trailing CRLF", k.Password + "\r\n", 0o600},
+		{"trailing several CR/LF", k.Password + "\r\n\n\r\r\n", 0o600},
+	}
+	for _, tc := range accepted {
+		if err := loginOK(k, up, tc.content, tc.mode, tc.what); err != nil {
+			return err
+		}
+	}
+	// Modes with any group or other bit are rejected at startup.
+	refusedModes := []os.FileMode{0o640, 0o644, 0o620, 0o604, 0o602, 0o660}
+	refuseDir, err := os.MkdirTemp("", "lab-pw-refuse-")
 	if err != nil {
 		return err
 	}
-	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw)
-	if err != nil {
-		return err
-	}
-	m, err := sendRequestAndRead(p.Addr, testGET)
-	if err != nil {
-		_ = p.Stop()
-		return err
-	}
-	if m.StatusCode != 200 {
-		_ = p.Stop()
-		return fmt.Errorf("with trailing CRLF password: status %d body %q", m.StatusCode, string(m.Body))
-	}
-	_ = p.Stop()
-	// Owner-read-only 0400 accepted.
-	pw400, err := copyPasswordFile(k, k.Password, 0o400)
-	if err != nil {
-		return err
-	}
-	p2, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw400)
-	if err != nil {
-		return err
-	}
-	_ = p2.Stop()
-	// Insecure permission rejected at startup with exit 1.
-	dir, err := os.MkdirTemp("", "lab-pw-")
-	if err != nil {
-		return err
-	}
-	pwBad, err := writePasswordTemp(dir, k.Password, 0o644)
-	if err != nil {
-		return err
-	}
-	code, _, errText, err := runBinary(ctx, cc.Bin, nil,
-		"-addr", "127.0.0.1:0", "-proxy", "127.0.0.1:1",
-		"-config", k.Krb5Conf, "-user", k.User, "-realm", k.Realm, "-password-file", pwBad)
-	if err != nil {
-		return err
-	}
-	if code != 1 || !strings.Contains(errText, "insecure permissions") {
-		return fmt.Errorf("insecure permissions: want exit 1 with insecure permissions, got exit %d stderr %q", code, errText)
+	defer os.RemoveAll(refuseDir)
+	for _, mode := range refusedModes {
+		pwBad, err := writePasswordTemp(refuseDir, k.Password, mode)
+		if err != nil {
+			return err
+		}
+		code, _, errText, err := runBinary(ctx, cc.Bin, nil,
+			"-addr", "127.0.0.1:0", "-proxy", "127.0.0.1:1",
+			"-config", k.Krb5Conf, "-user", k.User, "-realm", k.Realm, "-password-file", pwBad)
+		if err != nil {
+			return err
+		}
+		if code != 1 || !strings.Contains(errText, "insecure permissions") {
+			return fmt.Errorf("mode %04o: want exit 1 with insecure permissions, got exit %d stderr %q", mode, code, errText)
+		}
 	}
 	// Missing file rejected.
-	code, _, errText, err = runBinary(ctx, cc.Bin, nil,
+	code, _, errText, err := runBinary(ctx, cc.Bin, nil,
 		"-addr", "127.0.0.1:0", "-proxy", "127.0.0.1:1",
 		"-config", k.Krb5Conf, "-user", k.User, "-realm", k.Realm, "-password-file", "/nonexistent/pw")
 	if err != nil {
@@ -252,6 +369,24 @@ func runPasswordFileHandling(ctx context.Context, cc *CaseContext) error {
 	}
 	if code != 1 || !strings.Contains(errText, "stdin is not a terminal") {
 		return fmt.Errorf("non-terminal stdin: want exit 1 with stdin is not a terminal, got exit %d stderr %q", code, errText)
+	}
+	// A 4096-byte password followed by more bytes: only the first 4096 bytes
+	// may be read, so the login succeeds. Needs a principal with that password.
+	const maxPasswordFileSize = 4096
+	longPassword := strings.Repeat("long-password-", maxPasswordFileSize/len("long-password-"))
+	longPassword += strings.Repeat("x", maxPasswordFileSize-len(longPassword))
+	kLong, err := env.StartKDCWithOptions(ctx, env.KDCOptions{Password: longPassword})
+	if err != nil {
+		return fmt.Errorf("KDC cannot take a %d-byte password: %w", len(longPassword), err)
+	}
+	defer kLong.Stop()
+	upLong, err := StartRecordingUpstream()
+	if err != nil {
+		return err
+	}
+	defer upLong.Close()
+	if err := loginOK(kLong, upLong, longPassword+"TRAILING-BYTES-AFTER-4096", 0o600, "4096-byte password plus trailing data"); err != nil {
+		return err
 	}
 	return nil
 }
@@ -379,8 +514,8 @@ func runCachedTicketReuse(ctx context.Context, cc *CaseContext) error {
 	if as != 2 {
 		return fmt.Errorf("two requests with usable TGT: AS_REQ lines want 2 (one login), got %d", as)
 	}
-	if tgs > 1 {
-		return fmt.Errorf("two requests with usable TGT: TGS_REQ lines want <=1, got %d", tgs)
+	if tgs != 1 {
+		return fmt.Errorf("two requests with usable TGT: TGS_REQ lines want 1, got %d", tgs)
 	}
 	reqs := up.Requests()
 	if len(reqs) < 2 {
@@ -410,6 +545,104 @@ func runCachedTicketReuse(ctx context.Context, cc *CaseContext) error {
 	asEnd, _ := k.ASReqs()
 	if asEnd != as {
 		return fmt.Errorf("cached TGT request after password change: AS_REQ delta want 0, got %d", asEnd-as)
+	}
+	return nil
+}
+
+// runCachedTicketRefresh checks the 5/6 lifetime refresh point: a request
+// before it reuses the TGT with no AS exchange, and one after it logs in once.
+func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
+	// 30 s is the shortest TGT lifetime all three proxies handle without
+	// extra AS exchanges; shorter lifetimes make MIT libkrb5 log in again.
+	const lifetime = 30 * time.Second
+	k, err := env.StartKDCWithOptions(ctx, env.KDCOptions{TicketLifetime: lifetime})
+	if err != nil {
+		return err
+	}
+	defer k.Stop()
+	up, err := StartRecordingUpstream()
+	if err != nil {
+		return err
+	}
+	defer up.Close()
+	p, err := cc.startProxy(ctx, k, up.Addr, nil)
+	if err != nil {
+		return err
+	}
+	defer p.Stop()
+	baseAS, err := k.ASReqs()
+	if err != nil {
+		return err
+	}
+	baseTGS, err := k.TGSReqs()
+	if err != nil {
+		return err
+	}
+	tStart := time.Now()
+	m, err := sendRequestAndRead(p.Addr, testGET)
+	if err != nil {
+		return err
+	}
+	if m.StatusCode != 200 {
+		return fmt.Errorf("first request: status want 200, got %d body=%q", m.StatusCode, string(m.Body))
+	}
+	tResp := time.Now()
+	as1, err := k.ASReqs()
+	if err != nil {
+		return err
+	}
+	if as1-baseAS != 2 {
+		return fmt.Errorf("first request: AS_REQ lines want +2 for one login, got +%d", as1-baseAS)
+	}
+	if tgs1, err := k.TGSReqs(); err != nil {
+		return err
+	} else if tgs1-baseTGS != 1 {
+		return fmt.Errorf("first request: TGS_REQ lines want +1, got +%d", tgs1-baseTGS)
+	}
+	// Before the refresh point: no new AS exchange.
+	if err := sleepCtx(ctx, time.Until(tStart.Add(lifetime/6))); err != nil {
+		return err
+	}
+	m, err = sendRequestAndRead(p.Addr, testGET)
+	if err != nil {
+		return err
+	}
+	if m.StatusCode != 200 {
+		return fmt.Errorf("before refresh: status want 200, got %d body=%q", m.StatusCode, string(m.Body))
+	}
+	as2, err := k.ASReqs()
+	if err != nil {
+		return err
+	}
+	if as2 != as1 {
+		return fmt.Errorf("before refresh: AS_REQ delta want 0, got %d", as2-as1)
+	}
+	// After 5/6 of the ticket lifetime, but while the TGT is still valid.
+	// Aim at the middle of the window between the latest refresh point and
+	// the earliest possible expiry so scheduling jitter cannot cross either.
+	latestRefresh := tResp.Add(lifetime * 5 / 6)
+	earliestExpiry := tStart.Add(lifetime - time.Second)
+	window := earliestExpiry.Sub(latestRefresh)
+	if window < 1500*time.Millisecond {
+		return fmt.Errorf("timing setup: only %s between latest refresh and earliest expiry", window)
+	}
+	afterAt := latestRefresh.Add(window / 2)
+	if err := sleepCtx(ctx, time.Until(afterAt)); err != nil {
+		return err
+	}
+	m, err = sendRequestAndRead(p.Addr, testGET)
+	if err != nil {
+		return err
+	}
+	if m.StatusCode != 200 {
+		return fmt.Errorf("after refresh: status want 200, got %d body=%q", m.StatusCode, string(m.Body))
+	}
+	as3, err := k.ASReqs()
+	if err != nil {
+		return err
+	}
+	if as3-as2 != 2 {
+		return fmt.Errorf("after refresh: AS_REQ delta want +2 for one new login, got +%d", as3-as2)
 	}
 	return nil
 }
@@ -792,14 +1025,17 @@ func runAuthNonPreauthRetried(ctx context.Context, cc *CaseContext) error {
 func init() {
 	registerCLISpecs()
 	registerCoded(CodedCase{ID: "auth-token-valid", Catalogue: "FEAT-AUTH-1", Catches: "sends missing/malformed/non-SPNEGO token or bad Negotiate spacing", Run: runAuthTokenValid})
+	registerCoded(CodedCase{ID: "auth-get-connect-tokens", Catalogue: "FEAT-AUTH-1", Parallel: true, Catches: "sends a dummy or reused token on CONNECT, or logs in twice for GET and CONNECT", Run: runAuthGetConnectTokens})
+	registerCoded(CodedCase{ID: "tunnel-4-get-connect-tokens", Catalogue: "FEAT-TUNNEL-4", Parallel: true, Catches: "reuses GET token or upstream connection on CONNECT, or logs in twice for GET and CONNECT", Run: runAuthGetConnectTokens})
 	registerCoded(CodedCase{ID: "auth-credential-body", Catalogue: "FEAT-AUTH-2.wire", Catches: "credential failure does not return the exact 502 credential body or leaks upstream request", Run: runCredentialFailure})
 	registerCoded(CodedCase{ID: "errors-credential-body", Catalogue: "FEAT-ERRORS-5", Catches: "credential failure error body/header/length wrong", Run: runCredentialFailure})
 	registerCoded(CodedCase{ID: "errors-negotiation-body", Catalogue: "FEAT-ERRORS-6", Catches: "negotiation failure error body wrong", Run: runNegotiationFailure})
-	registerCoded(CodedCase{ID: "auth-password-file", Catalogue: "FEAT-AUTH-4", Catches: "accepts insecure/missing password file, non-terminal stdin, or fails trailing CRLF", Run: runPasswordFileHandling})
+	registerCoded(CodedCase{ID: "auth-password-file", Catalogue: "FEAT-AUTH-4", Parallel: true, Catches: "accepts insecure/missing password file, rejects valid modes, mishandles trailing CR/LF, or reads past 4096 bytes", Run: runPasswordFileHandling})
 	registerCoded(CodedCase{ID: "auth-lockout-corrected-file", Catalogue: "FEAT-AUTH-6", Catches: "keeps sending KDC logins after PREAUTH_FAILED or does not resume after password change", Run: runLockoutAndCorrectedFile})
 	registerCoded(CodedCase{ID: "auth-lockout-logs", Catalogue: "FEAT-LOG-6", Catches: "missing/repeated rejection warnings or leaks password/path", Run: runLockoutAndCorrectedFile})
 	registerCoded(CodedCase{ID: "auth-non-preauth-retried", Catalogue: "FEAT-AUTH-7.wire", Catches: "latches non-PREAUTH credential failures instead of retrying", Run: runAuthNonPreauthRetried})
-	registerCoded(CodedCase{ID: "auth-cached-ticket-reuse", Catalogue: "FEAT-AUTH-8.wire", Catches: "logs in repeatedly with valid TGT or runs background login after KDC password change", Run: runCachedTicketReuse})
+	registerCoded(CodedCase{ID: "auth-cached-ticket-reuse", Catalogue: "FEAT-AUTH-8.wire", Catches: "logs in repeatedly with valid TGT, does not acquire exactly one TGS, or runs background login after KDC password change", Run: runCachedTicketReuse})
+	registerCoded(CodedCase{ID: "auth-cached-ticket-refresh", Catalogue: "FEAT-AUTH-8.wire", Parallel: true, Catches: "re-logs in before 5/6 of the TGT lifetime or fails to re-login after it", Run: runCachedTicketRefresh})
 	registerCoded(CodedCase{ID: "breaker-open", Catalogue: "FEAT-BREAKER-1.wire", Catches: "does not open after threshold, keeps logging in while open, or fails to reset on success", Run: runBreakerOpen})
 	registerCoded(CodedCase{ID: "errors-breaker-open-body", Catalogue: "FEAT-ERRORS-7", Catches: "breaker-open body/headers wrong", Run: runBreakerOpen})
 	registerCoded(CodedCase{ID: "breaker-probe", Catalogue: "FEAT-BREAKER-2.wire", Catches: "does not allow one probe after timeout, probe success does not close, failing probe does not reopen", Run: runBreakerProbe})
