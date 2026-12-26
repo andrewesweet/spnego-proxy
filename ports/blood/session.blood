@@ -535,6 +535,12 @@ fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, st
         close: !s.keep
         forwarding
     }
+    if Log.enabled(.Debug) {
+        Log.event(.Debug, "proxy request", [
+            attr("method", r.head.text(r.head.first)), attr("uri", r.head.text(r.head.second)), attr("client_addr", s.peer)
+            attr("upstream_addr", if s.direct { s.bound } else { cfg.upstream })
+        ])
+    }
     write_request(r.head, r.target, how, mut s.server.tx)
     s.upload = Body.new(r.framing, true)
     s.request = .Some(r)

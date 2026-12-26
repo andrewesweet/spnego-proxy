@@ -149,6 +149,10 @@ fn open_source(opts: Options) -> Guard
         Log.event(.Info, "inferred service principal name", [attr("spn", service_name(opts))])
         Log.event(.Info, "if it's not correct use the -spn flag", [])
     }
+    // The library treats a missing file as an empty one.
+    let _ = std.sys.Fs.read(opts.config) catch {
+        std.sys.IoError { kind, .. } => fail refused(what, "failed to load kerberos config: ${io_text(kind)}"),
+    }
     load_krb5_config(opts.config) catch {
         KdcError { text, .. } => fail refused(what, "failed to load kerberos config: $text"),
     }
@@ -186,7 +190,12 @@ fn first_password(path: str) -> std.bytes.Bytes
 fn listen(addr: str) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Refusal } {
     let why = "address $addr: missing or invalid port"
     let parts = split_host_port(addr)
-    if parts is .Some(hp) && parse_port(hp.port) is .Some(port) {
+    // Port 0 lets the system choose, which only a listener may ask for.
+    let port: Option<u16> = match parts {
+        .Some(hp) => if hp.port == "0" { .Some(0) } else { parse_port(hp.port) },
+        .None => .None,
+    }
+    if parts is .Some(hp) && port is .Some(port) {
         for at in bind_addresses(hp.host, port) {
             let fd = std.sys.Net.listen(at, std.sys.ListenOptions { backlog: BACKLOG }) catch {
                 std.sys.IoError { kind, .. } => {
