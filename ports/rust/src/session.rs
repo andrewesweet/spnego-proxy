@@ -158,12 +158,17 @@ impl Session<'_> {
     async fn next_request(&mut self) -> Result<(RequestHead, Framing), Next> {
         let mut source = Source::new(&mut self.client, &mut self.buf);
         let read = async {
-            match self.config.read_timeout {
-                None => source.request_head().await,
-                Some(limit) => tokio::time::timeout(limit, source.request_head())
-                    .await
-                    .unwrap_or_else(|_| Err(ReadError::Io(io::ErrorKind::TimedOut.into()))),
-            }
+            let Some(limit) = self.config.read_timeout else {
+                return source.request_head().await;
+            };
+            // The wait for a request and the reading of it each get the whole limit, so an idle
+            // spell between two requests does not leave the second with less time to arrive.
+            tokio::time::timeout(limit, source.arrival())
+                .await
+                .map_err(io::Error::from)??;
+            tokio::time::timeout(limit, source.request_head())
+                .await
+                .map_err(io::Error::from)?
         };
         let read = tokio::select! {
             biased;
@@ -195,6 +200,10 @@ impl Session<'_> {
                 log!(Warn, "CONNECT target has no port",
                     "error" => error.to_string(), "client_addr" => self.client_addr);
                 return Err(self.answer(ProxyError::BadRequest, true).await);
+            }
+            // RFC 9112 §3.2 asks for a 400 to any such request, so also to a later one.
+            Err(error @ RequestError::Host) => {
+                return Err(self.refuse(&error.to_string()).await);
             }
             Err(error) => return Err(self.refuse_unreadable(&error.to_string()).await),
         };
@@ -228,6 +237,10 @@ impl Session<'_> {
             log!(Debug, "keep-alive loop ended", "error" => error, "client_addr" => self.client_addr);
             return Next::Close;
         }
+        self.refuse(error).await
+    }
+
+    async fn refuse(&mut self, error: &str) -> Next {
         log!(Error, "failed to read request",
             "error" => error,
             "error_type" => ProxyError::BadRequest.token(),

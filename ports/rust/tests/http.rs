@@ -109,6 +109,44 @@ fn an_http_11_request_needs_exactly_one_host() {
     assert_eq!(parse("Host: a\r\n").unwrap().authority.as_str(), "a");
 }
 
+/// STD-C8: Host is checked even where the target names the server and Host is not used.
+#[test]
+fn an_invalid_host_is_refused_whatever_the_target_says() {
+    for line in ["GET http://a.test/", "CONNECT a.test:443", "GET /"] {
+        let parse = |version: &str, hosts: &str| {
+            let head = format!("{line} HTTP/{version}\r\n{hosts}\r\n");
+            parse_request(&head.into()).map(|_| ())
+        };
+        for value in [
+            "exa mple.com",
+            "u@a.test",
+            "http://a.test",
+            "a.test/x",
+            "a:b",
+            "a:1:2",
+            "::1",
+            "[::1",
+            "[x]",
+            "%zz",
+            "\u{e9}.test",
+        ] {
+            for version in ["1.1", "1.0"] {
+                let refused = parse(version, &format!("Host: {value}\r\n"));
+                assert_eq!(refused, Err(RequestError::Host), "{line} {version} {value}");
+            }
+        }
+        for value in ["a.test", "a.test:", "A.test:8080", "[::1]:80", "10.0.0.1"] {
+            let accepted = parse("1.1", &format!("Host: {value}\r\n"));
+            assert_eq!(accepted, Ok(()), "{line} {value}");
+        }
+    }
+    // A valid form, though nothing can be dialled there. The target decides where to go.
+    let unused = "GET http://a.test/ HTTP/1.1\r\nHost: a.test:0\r\n\r\n";
+    assert!(parse_request(&unused.into()).is_ok());
+    let old = "GET http://a.test/ HTTP/1.0\r\n\r\n";
+    assert!(parse_request(&old.into()).is_ok());
+}
+
 #[test]
 fn the_target_names_the_server_and_the_path() {
     let cases = [
@@ -185,6 +223,14 @@ fn the_method_and_status_decide_whether_a_response_has_a_body() {
     assert_eq!(
         framing(200, "Content-Length: x\r\n", "GET"),
         Err(FramingError::ContentLength)
+    );
+    // A coding this proxy cannot decode matters only where there is something to decode.
+    let gzip = "Transfer-Encoding: gzip, chunked\r\nContent-Length: 3\r\n";
+    assert_eq!(framing(200, gzip, "HEAD"), Ok(Framing::None));
+    assert_eq!(framing(304, gzip, "GET"), Ok(Framing::None));
+    assert_eq!(
+        framing(200, gzip, "GET"),
+        Err(FramingError::TransferEncoding)
     );
 }
 

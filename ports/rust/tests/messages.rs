@@ -1,0 +1,333 @@
+//! What the client and the server each get to see of a message, on both routes.
+
+mod common;
+
+use std::fmt::Write;
+use std::time::{Duration, Instant};
+
+use common::{RecordedServer, RunningProxy, Wire, config, ok_tokens, read_response, spawn_server};
+use spnego_proxy::net::NoProxy;
+use tokio::time::sleep;
+
+/// A proxy with its one server, which is the upstream proxy or, on the direct route, the target.
+struct Route {
+    server: RecordedServer,
+    /// The authority to ask for.
+    host: String,
+    proxy: RunningProxy,
+}
+
+async fn route(
+    direct: bool,
+    answer: impl Fn(&common::Head) -> Vec<u8> + Send + Sync + 'static,
+) -> Route {
+    let server = spawn_server(answer).await;
+    let (tokens, _) = ok_tokens("tok");
+    let mut config = config(server.addr, tokens);
+    let host = if direct {
+        config.noproxy = NoProxy::parse("127.0.0.1");
+        server.addr.to_string()
+    } else {
+        "a.test".to_owned()
+    };
+    let proxy = RunningProxy::start(config).await;
+    Route {
+        server,
+        host,
+        proxy,
+    }
+}
+
+fn ok(_: &common::Head) -> Vec<u8> {
+    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()
+}
+
+/// STD-C8.
+#[tokio::test]
+async fn a_request_without_one_valid_host_gets_400_and_goes_nowhere() {
+    for direct in [false, true] {
+        let route = route(direct, ok).await;
+        let host = &route.host;
+        for line in [format!("GET http://{host}/"), "CONNECT a.test:443".into()] {
+            for fields in [
+                String::new(),
+                format!("Host: {host}\r\nHost: {host}\r\n"),
+                "Host: exa mple.com\r\n".into(),
+            ] {
+                let mut client = Wire::connect(route.proxy.addr).await;
+                let request = format!("{line} HTTP/1.1\r\n{fields}\r\n");
+                client.write_all(request.as_bytes()).await.expect("send");
+                let answer = read_response(&mut client).await;
+                assert_eq!(answer.status(), 400, "{request}");
+                assert_eq!(
+                    answer.header("Proxy-Status"),
+                    Some("spnego-proxy; error=http_request_error")
+                );
+                let (rest, error) = client.read_to_eof().await;
+                assert!(rest.is_empty() && error.is_none(), "{error:?}");
+            }
+        }
+        assert_eq!(route.server.connection_count(), 0);
+
+        let mut client = Wire::connect(route.proxy.addr).await;
+        let old = format!("GET http://{host}/ HTTP/1.0\r\n\r\n");
+        client.write_all(old.as_bytes()).await.expect("send");
+        assert_eq!(read_response(&mut client).await.status(), 200);
+        assert_eq!(route.server.request_count(), 1);
+    }
+}
+
+/// STD-C8 again: the 400 is owed to any request, and not only to the first on a connection.
+#[tokio::test]
+async fn a_later_request_without_a_host_gets_its_400_too() {
+    let route = route(false, ok).await;
+    let mut client = Wire::connect(route.proxy.addr).await;
+    client
+        .write_all(
+            b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\nGET http://a.test/ HTTP/1.1\r\n\r\n",
+        )
+        .await
+        .expect("send");
+    assert_eq!(read_response(&mut client).await.status(), 200);
+    assert_eq!(read_response(&mut client).await.status(), 400);
+    assert_eq!(route.server.request_count(), 1);
+}
+
+/// STD-C9.
+#[tokio::test]
+async fn what_the_origin_and_the_client_say_to_each_other_is_left_alone() {
+    let conditions = [
+        ("If-None-Match", "\"a\", W/\"b\""),
+        ("If-Modified-Since", "Sat, 29 Oct 1994 19:43:31 GMT"),
+        ("If-Match", "*"),
+        ("If-Unmodified-Since", "Sat, 29 Oct 1994 19:43:31 GMT"),
+    ];
+    for direct in [false, true] {
+        let route = route(direct, |head| match head.target().rsplit('/').next() {
+            Some("401") => {
+                b"HTTP/1.1 401 No\r\nWWW-Authenticate: Basic realm=\"a, b\", Digest nonce=\"x\"\r\n\
+                WWW-Authenticate: Negotiate\r\nContent-Length: 0\r\n\r\n"
+                    .to_vec()
+            }
+            Some("405") => {
+                b"HTTP/1.1 405 No\r\nAllow: GET,  PURGE\r\nContent-Length: 0\r\n\r\n".to_vec()
+            }
+            _ => ok(head),
+        })
+        .await;
+        let host = &route.host;
+        let mut client = Wire::connect(route.proxy.addr).await;
+        let mut answers = Vec::new();
+        for path in ["401", "405", "200"] {
+            let mut request = format!("GET http://{host}/{path} HTTP/1.1\r\nHost: {host}\r\n");
+            for (name, value) in conditions {
+                write!(request, "{name}: {value}\r\n").expect("a String takes it");
+            }
+            request.push_str("\r\n");
+            client.write_all(request.as_bytes()).await.expect("send");
+            answers.push(read_response(&mut client).await);
+        }
+        let statuses: Vec<_> = answers.iter().map(common::Response::status).collect();
+        assert_eq!(statuses, [401, 405, 200]);
+        let challenges: Vec<_> = answers[0]
+            .head
+            .headers
+            .iter()
+            .filter(|(name, _)| name == "WWW-Authenticate")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(
+            challenges,
+            ["Basic realm=\"a, b\", Digest nonce=\"x\"", "Negotiate"]
+        );
+        assert_eq!(answers[1].header("Allow"), Some("GET,  PURGE"));
+        for request in route.server.requests() {
+            for (name, value) in conditions {
+                assert_eq!(request.header(name), Some(value));
+            }
+        }
+    }
+}
+
+/// STD-C4.2.
+#[tokio::test]
+async fn an_empty_path_becomes_what_the_next_server_can_read() {
+    let cases = [
+        ("GET", "", "/", "/"),
+        ("GET", "?id=1", "/?id=1", "/?id=1"),
+        ("OPTIONS", "", "*", ""),
+        ("OPTIONS", "?id=1", "/?id=1", "/?id=1"),
+    ];
+    for direct in [false, true] {
+        let route = route(direct, ok).await;
+        let host = &route.host;
+        let mut client = Wire::connect(route.proxy.addr).await;
+        for (method, rest, _, _) in cases {
+            let request = format!("{method} http://{host}{rest} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            client.write_all(request.as_bytes()).await.expect("send");
+            assert_eq!(read_response(&mut client).await.status(), 200);
+        }
+        let requests = route.server.requests();
+        assert_eq!(requests.len(), cases.len());
+        for (request, (method, _, origin, upstream)) in requests.iter().zip(cases) {
+            assert_eq!(request.method(), method);
+            let expected = if direct {
+                origin.to_owned()
+            } else {
+                format!("http://{host}{upstream}")
+            };
+            assert_eq!(request.target(), expected);
+        }
+    }
+}
+
+/// STD-E9. The next answer on the connection shows that no body was waited for or made up.
+#[tokio::test]
+async fn a_response_without_a_body_ends_at_its_head() {
+    for direct in [false, true] {
+        let route = route(direct, |head| {
+            let fields = match head.target().rsplit('/').next() {
+                Some("length") => "200 OK\r\nContent-Length: 5",
+                Some("chunked") => "200 OK\r\nTransfer-Encoding: chunked",
+                Some("gzip") => "200 OK\r\nTransfer-Encoding: gzip, chunked",
+                Some("204") => "204 No Content",
+                Some("304") => "304 Not Modified\r\nContent-Length: 5",
+                _ => return ok(head),
+            };
+            format!("HTTP/1.1 {fields}\r\n\r\n").into_bytes()
+        })
+        .await;
+        let host = &route.host;
+        let mut client = Wire::connect(route.proxy.addr).await;
+        for (method, path, status, length) in [
+            ("HEAD", "length", 200, Some("5")),
+            ("HEAD", "chunked", 200, None),
+            ("HEAD", "gzip", 200, None),
+            ("GET", "204", 204, None),
+            ("GET", "304", 304, Some("5")),
+        ] {
+            let request = format!("{method} http://{host}/{path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            client.write_all(request.as_bytes()).await.expect("send");
+            let head = client
+                .read_head_bytes()
+                .await
+                .expect("the head comes alone");
+            let head = common::parse_head(&head);
+            assert_eq!(head.status(), status, "{path}");
+            assert_eq!(head.header("Content-Length"), length, "{path}");
+
+            let next = format!("GET http://{host}/ HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            client.write_all(next.as_bytes()).await.expect("send");
+            assert_eq!(read_response(&mut client).await.body, b"ok", "after {path}");
+        }
+        assert_eq!(route.server.connection_count(), 1);
+    }
+}
+
+/// STD-I4.
+#[tokio::test]
+async fn an_http_10_client_gets_a_chunked_body_decoded() {
+    for direct in [false, true] {
+        let route = route(direct, |_| {
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n\
+              5\r\nhello\r\n1;x=y\r\n!\r\n0\r\nX-Sum: 1\r\n\r\n"
+                .to_vec()
+        })
+        .await;
+        let mut client = Wire::connect(route.proxy.addr).await;
+        let request = format!("GET http://{}/ HTTP/1.0\r\n\r\n", route.host);
+        client.write_all(request.as_bytes()).await.expect("send");
+        let answer = read_response(&mut client).await;
+        assert_eq!(answer.body, b"hello!");
+        assert_eq!(answer.header("Transfer-Encoding"), None);
+        assert_eq!(answer.header("Trailer"), None);
+    }
+}
+
+/// STD-E4.
+#[tokio::test]
+async fn a_coding_that_cannot_be_decoded_is_refused_with_its_body() {
+    let route = route(false, ok).await;
+    for coding in ["gzip", "chunked, gzip", "gzip, chunked"] {
+        let mut client = Wire::connect(route.proxy.addr).await;
+        let request = format!(
+            "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: {coding}\r\n\r\n\
+             5\r\nhello\r\n0\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.expect("send");
+        assert_eq!(read_response(&mut client).await.status(), 400, "{coding}");
+        let (rest, error) = client.read_to_eof().await;
+        assert!(rest.is_empty() && error.is_none(), "{coding}: {error:?}");
+    }
+    assert_eq!(route.server.connection_count(), 0);
+}
+
+/// STD-E2 and STD-E6, where the direct route must be as strict as the other.
+#[tokio::test]
+async fn a_malformed_response_becomes_a_502_on_both_routes() {
+    for direct in [false, true] {
+        for field in [
+            "Content-Length: not-a-number",
+            "Content-Length: 5\r\nContent-Length: 10",
+            "Content-Length: 5, 6",
+            "X-Evil: a\rInjected: 1",
+            "X-Evil: a\0b",
+            "X-Evil: a\x07b",
+            "X-Evil: a\x7fb",
+            "X Evil: a",
+        ] {
+            let route = route(direct, move |_| {
+                format!("HTTP/1.1 200 OK\r\n{field}\r\n\r\nhello").into_bytes()
+            })
+            .await;
+            let host = &route.host;
+            let mut client = Wire::connect(route.proxy.addr).await;
+            let request = format!("GET http://{host}/ HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            client.write_all(request.as_bytes()).await.expect("send");
+            let answer = read_response(&mut client).await;
+            assert_eq!(answer.status(), 502, "{field:?}");
+            assert_eq!(
+                answer.header("Proxy-Status"),
+                Some("spnego-proxy; error=http_protocol_error"),
+                "{field:?}"
+            );
+            assert_eq!(answer.header("Injected"), None);
+        }
+    }
+}
+
+/// FEAT-KEEPALIVE-4, with the times of the rule.
+#[tokio::test]
+async fn each_request_has_a_read_timeout_of_its_own() {
+    let server = spawn_server(ok).await;
+    let (tokens, _) = ok_tokens("tok");
+    let mut config = config(server.addr, tokens);
+    config.read_timeout = Some(Duration::from_millis(500));
+    let proxy = RunningProxy::start(config).await;
+    let request = b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
+
+    let silent = async {
+        let opened = Instant::now();
+        let mut client = Wire::connect(proxy.addr).await;
+        assert_eq!(read_response(&mut client).await.status(), 400);
+        let waited = opened.elapsed();
+        assert!(waited >= Duration::from_millis(400), "{waited:?}");
+        assert!(waited < Duration::from_secs(3), "{waited:?}");
+    };
+    let slow = async {
+        let mut client = Wire::connect(proxy.addr).await;
+        client.write_all(request).await.expect("send");
+        assert_eq!(read_response(&mut client).await.status(), 200);
+        sleep(Duration::from_millis(300)).await;
+        client.write_all(&request[..20]).await.expect("send");
+        sleep(Duration::from_millis(300)).await;
+        client.write_all(&request[20..]).await.expect("send");
+        assert_eq!(read_response(&mut client).await.status(), 200);
+    };
+    let stalled = async {
+        let mut client = Wire::connect(proxy.addr).await;
+        client.write_all(&request[..20]).await.expect("send");
+        assert_eq!(read_response(&mut client).await.status(), 400);
+    };
+    tokio::join!(silent, slow, stalled);
+}

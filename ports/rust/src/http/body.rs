@@ -97,15 +97,20 @@ pub fn response_body(head: &ResponseHead, method: &[u8]) -> Result<ResponseBody,
             conflict: false,
         });
     }
-    let chunked = is_chunked(&head.fields, head.version)?;
+    let bodiless = method == b"HEAD" || head.status == 304;
+    let chunked = match is_chunked(&head.fields, head.version) {
+        // No body follows, so a coding that is not understood does no harm. It is not passed on.
+        Err(_) if bodiless => false,
+        chunked => chunked?,
+    };
     // Transfer-Encoding overrides Content-Length, so then its value does not matter.
-    let length = if chunked {
+    let length = if head.fields.contains("Transfer-Encoding") {
         None
     } else {
         content_length(&head.fields)?
     };
     let framing = match length {
-        _ if method == b"HEAD" || head.status == 304 => Framing::None,
+        _ if bodiless => Framing::None,
         _ if chunked => Framing::Chunked,
         Some(length) => Framing::Length(length),
         None => Framing::UntilClose,
@@ -114,7 +119,8 @@ pub fn response_body(head: &ResponseHead, method: &[u8]) -> Result<ResponseBody,
         framing,
         length,
         chunked,
-        conflict: chunked && head.fields.contains("Content-Length"),
+        conflict: head.fields.contains("Transfer-Encoding")
+            && head.fields.contains("Content-Length"),
     })
 }
 

@@ -348,6 +348,11 @@ pub fn parse_request(head: &Bytes) -> Result<RequestHead, RequestError> {
             .map(|value| std::str::from_utf8(value).map_err(|_| RequestError::Host))
             .transpose()?
     };
+    // RFC 9112 §3.2 asks for this even when the target names the server and Host is not used. An
+    // empty value is what a client sends when its target has no authority.
+    if host.is_some_and(|value| !value.is_empty() && !Authority::is_well_formed(value)) {
+        return Err(RequestError::Host);
+    }
 
     let (target, authority) = parse_target(head, method, raw_target, host)?;
     Ok(RequestHead {
