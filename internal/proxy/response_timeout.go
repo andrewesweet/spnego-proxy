@@ -4,7 +4,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/http"
 	"os"
 	"sync/atomic"
 	"time"
@@ -21,7 +20,7 @@ var errResponseTimeout = errors.New("timed out waiting for the response")
 // a request that is still being written before the first read do not count.
 //
 // With Expect: 100-continue the proxy reads the response while the request
-// body is still on its way. From the first body byte, or a 100 (Continue), the
+// body is still on its way. From the first byte of the body, or a 100 (Continue), the
 // proxy waits for the client and not for the server, so the limit starts again
 // when the request has been sent.
 type responseConn struct {
@@ -86,12 +85,14 @@ func (c *responseConn) waitingSince(start time.Time) time.Time {
 	return start
 }
 
-// startUpload prepares for a response that is read while req is written, and
-// watches req's body for its first byte.
-func (c *responseConn) startUpload(req *http.Request) {
+// startUpload prepares for a response that is read while a request body is
+// copied from client. It watches the bytes that arrive and not the body that
+// net/http decodes from them, because a decoder may wait in the middle of a
+// chunk without returning anything.
+func (c *responseConn) startUpload(client *headReader) {
 	c.sentAt.Store(nil)
-	c.bodyExpected.Store(false)
-	req.Body = &uploadBody{ReadCloser: req.Body, conn: c}
+	c.bodyExpected.Store(client.Buffered() > 0)
+	client.src.received = &c.bodyExpected
 }
 
 // uploadDone records that the request has been sent.
@@ -109,18 +110,4 @@ func (c *responseConn) abortRead() {
 func (c *responseConn) resumeRead() {
 	c.aborted.Store(false)
 	_ = c.SetReadDeadline(time.Time{})
-}
-
-// uploadBody is a request body that reports its first byte to conn.
-type uploadBody struct {
-	io.ReadCloser
-	conn *responseConn
-}
-
-func (u *uploadBody) Read(b []byte) (int, error) {
-	n, err := u.ReadCloser.Read(b)
-	if n > 0 {
-		u.conn.bodyExpected.Store(true)
-	}
-	return n, err
 }

@@ -274,7 +274,7 @@ func relayInterimResponse(client net.Conn, req *http.Request, resp *http.Respons
 // exchangeRequest reads responses while an Expect upload is being written, so
 // a client waiting for 100 Continue can receive it before sending its body.
 // Other requests retain the synchronous write-before-read path.
-func exchangeRequest(client net.Conn, upstream *responseConn, req *http.Request, writeRequest func() error, readOne func() (*http.Response, error)) (resp *http.Response, requestWriteErr, clientWriteErr, err error) {
+func exchangeRequest(client net.Conn, clientReader *headReader, upstream *responseConn, req *http.Request, writeRequest func() error, readOne func() (*http.Response, error)) (resp *http.Response, requestWriteErr, clientWriteErr, err error) {
 	expectContinue := false
 	for _, value := range req.Header.Values("Expect") {
 		for token := range strings.SplitSeq(value, ",") {
@@ -288,11 +288,11 @@ func exchangeRequest(client net.Conn, upstream *responseConn, req *http.Request,
 		if requestWriteErr = writeRequest(); requestWriteErr != nil {
 			return
 		}
-		resp, clientWriteErr, err = readThroughInterim(client, req, readOne)
+		resp, clientWriteErr, err = readThroughInterim(client, req, readOne, nil)
 		return
 	}
 
-	upstream.startUpload(req)
+	upstream.startUpload(clientReader)
 	written := make(chan error, 1)
 	go func() {
 		writeErr := writeRequest()
@@ -303,7 +303,7 @@ func exchangeRequest(client net.Conn, upstream *responseConn, req *http.Request,
 		}
 		written <- writeErr
 	}()
-	resp, clientWriteErr, err = readThroughInterim(client, req, readOne)
+	resp, clientWriteErr, err = readThroughInterim(client, req, readOne, func() { upstream.bodyExpected.Store(true) })
 	select {
 	case requestWriteErr = <-written:
 	default:
@@ -330,6 +330,7 @@ func exchangeRequest(client net.Conn, upstream *responseConn, req *http.Request,
 		}
 	}
 	// A failed/cancelled upload must not prevent reading an early final body.
+	clientReader.src.received = nil
 	upstream.resumeRead()
 	if resp != nil && requestWriteErr != nil {
 		// Preserve an early final response, but never reuse its incomplete
@@ -349,10 +350,11 @@ func exchangeRequest(client net.Conn, upstream *responseConn, req *http.Request,
 // its own response.
 //
 // readOne returns one response from readForwardableResponse: its header bytes
-// must be validated, because an interim response is serialized by hand. The
+// must be validated, because an interim response is serialized by hand.
+// continued, if not nil, is called before a 100 (Continue) is relayed. The
 // returned clientWriteErr reports a failed write of an interim response to the
 // client; err reports any other failure. Both are nil on success.
-func readThroughInterim(client net.Conn, req *http.Request, readOne func() (*http.Response, error)) (resp *http.Response, clientWriteErr, err error) {
+func readThroughInterim(client net.Conn, req *http.Request, readOne func() (*http.Response, error), continued func()) (resp *http.Response, clientWriteErr, err error) {
 	for {
 		resp, readErr := readOne()
 		if readErr != nil {
@@ -361,8 +363,8 @@ func readThroughInterim(client net.Conn, req *http.Request, readOne func() (*htt
 		if !isInterimResponse(resp) {
 			return resp, nil, nil
 		}
-		if body, ok := req.Body.(*uploadBody); ok && resp.StatusCode == http.StatusContinue {
-			body.conn.bodyExpected.Store(true)
+		if resp.StatusCode == http.StatusContinue && continued != nil {
+			continued()
 		}
 		if werr := relayInterimResponse(client, req, resp); werr != nil {
 			return nil, werr, nil

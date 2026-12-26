@@ -231,7 +231,7 @@ func handleConnectTunnel(conn, proxyConn net.Conn, reqReader *bufio.Reader, req 
 	upstreamReader := newHeadReader(newResponseConn(proxyConn, responseTimeout))
 	resp, clientErr, err := readThroughInterim(conn, req, func() (*http.Response, error) { //nolint:bodyclose // S3: resp.Body is the raw tunnel stream; closing it would shut down the TCP connection we forward below.
 		return readUpstreamResponse(upstreamReader, req, pseudonym)
-	})
+	}, nil)
 	if clientErr != nil {
 		logForwardError(clientErr, proxyConn.RemoteAddr(), conn.RemoteAddr())
 		return

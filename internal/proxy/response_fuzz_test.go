@@ -78,7 +78,7 @@ func FuzzReadThroughInterim(f *testing.F) {
 		client := &interimFuzzConn{}
 		resp, clientErr, err := readThroughInterim(client, req, func() (*http.Response, error) {
 			return readUpstreamResponse(reader, req, testPseudonym)
-		})
+		}, nil)
 		if clientErr != nil || err != nil {
 			t.Fatalf("interim sequence failed: client=%v upstream=%v", clientErr, err)
 		}

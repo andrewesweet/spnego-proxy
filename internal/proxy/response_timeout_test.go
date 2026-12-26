@@ -709,3 +709,48 @@ func TestResponseTimeoutExpectWithoutAnswer(t *testing.T) {
 		})
 	}
 }
+
+// TestResponseTimeoutPartialChunkUpload checks that a client that stops in the
+// middle of a chunk, after Expect: 100-continue, is not taken for a slow
+// server.
+func TestResponseTimeoutPartialChunkUpload(t *testing.T) {
+	for _, route := range timeoutRoutes() {
+		t.Run(route.name, func(t *testing.T) {
+			srv := startRawTCPServer(t, func(conn net.Conn) {
+				req, err := http.ReadRequest(bufio.NewReader(conn))
+				if err != nil {
+					return
+				}
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return
+				}
+				_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+			})
+			proxy := startTimeoutTestProxy(t, srv.Addr(), responseTimeoutTest, route.direct)
+			client := dialRawClient(t, proxy.addr)
+			host := requestHost(srv.Addr(), route.direct)
+			for i, part := range []string{
+				fmt.Sprintf("POST http://%s/ HTTP/1.1\r\nHost: %s\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n", host, host),
+				"5\r\nhe",
+				"llo\r\n0\r\n\r\n",
+			} {
+				if i == 2 {
+					time.Sleep(2 * responseTimeoutTest)
+				}
+				if _, err := io.WriteString(client, part); err != nil {
+					t.Fatalf("write part %d: %v", i, err)
+				}
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+			if err != nil {
+				t.Fatalf("read response: %v", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			assertStatusCode(t, resp, http.StatusOK)
+			if got, err := io.ReadAll(resp.Body); err != nil || string(got) != "hello" {
+				t.Errorf("body = %q, %v; want %q", got, err, "hello")
+			}
+		})
+	}
+}

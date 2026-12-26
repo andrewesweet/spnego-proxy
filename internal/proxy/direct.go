@@ -187,7 +187,7 @@ func (s *ClientSession) nextDirectRequest(conn net.Conn, upstreamReader *headRea
 // because a side signalled close.
 func (s *ClientSession) relayDirect(req *http.Request, targetConn *responseConn, upstreamReader *headReader, target string, iter int) bool {
 	slog.Debug("noproxy HTTP response forwarding start", "target", target, "client_addr", s.clientAddr, "iter", iter)
-	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, targetConn, req, func() error {
+	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, targetConn, req, func() error {
 		// Write request in origin form (not proxy form).
 		return req.Write(targetConn)
 	}, func() (*http.Response, error) {

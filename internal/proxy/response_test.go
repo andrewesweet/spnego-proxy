@@ -47,7 +47,7 @@ func TestD3_InterimResponseHeaderBytesValidated(t *testing.T) {
 		received <- string(buf[:n])
 	}()
 
-	resp, clientErr, rerr := readThroughInterim(client, req, readOne)
+	resp, clientErr, rerr := readThroughInterim(client, req, readOne, nil)
 	// Closing the client end unblocks the reader above: on a rejected interim
 	// response nothing was serialized, so the read ends at once with EOF
 	// instead of holding the test until the deadline.
@@ -135,7 +135,7 @@ func TestD3_ExpectRaceDoesNotReuseConnection(t *testing.T) {
 		return nil
 	}
 
-	resp, writeErr, clientErr, err := exchangeRequest(client, newResponseConn(writeCancellationReleaser{Conn: upstream, release: releaseUpload}, 0), req, writeRequest, func() (*http.Response, error) {
+	resp, writeErr, clientErr, err := exchangeRequest(client, newHeadReader(client), newResponseConn(writeCancellationReleaser{Conn: upstream, release: releaseUpload}, 0), req, writeRequest, func() (*http.Response, error) {
 		return final, nil
 	})
 	if resp != nil {
