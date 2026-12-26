@@ -76,7 +76,7 @@ test "request target forms keep their authority scheme and path" {
     assert ct.scheme == ""
     assert connect.bytes(ct.path).len == 0
 
-    let nohost = rt_request("CONNECT example.com:443 HTTP/1.1\r\n\r\n")?
+    let nohost = rt_request("CONNECT example.com:443 HTTP/1.0\r\n\r\n")?
     let nt = Target.of(nohost)?
     assert nt.form is .Authority
     assert nt.host == "example.com:443"
@@ -125,8 +125,8 @@ test "target host validation takes ports and IPv6 brackets" {
     let t = Target.of(h)?
     assert t.host == "[::1]:8080"
 
-    // A CONNECT ignores the received Host field and uses its target.
-    let c = rt_request("CONNECT example.com:443 HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")?
+    // A CONNECT uses its target and not the received Host field.
+    let c = rt_request("CONNECT example.com:443 HTTP/1.1\r\nHost: a\r\n\r\n")?
     let ct = Target.of(c)?
     assert ct.host == "example.com:443"
 
@@ -681,4 +681,45 @@ test "fuzz any head" (seed: u64, mut t: std.Tape) {
     assert h1_head_request_survives(raw)
     assert h1_head_response_survives(raw)
     assert rt_means_the_same(raw)
+}
+
+test "a request needs one valid Host unless it is HTTP/1.0" {
+    let targets = ["GET http://a.example/", "GET /", "OPTIONS *", "CONNECT a.example:443"]
+    for target in targets {
+        for bad in [
+            "", "Host: a.example\r\nHost: a.example\r\n", "Host: exa mple.com\r\n", "Host: a.example:8x\r\n",
+            "Host: a:1:2\r\n", "Host: ::1\r\n", "Host: [::1\r\n", "Host: [::1]x\r\n", "Host: [a]\r\n", "Host: a]\r\n",
+        ] {
+            assert (try Target.of(rt_request("$target HTTP/1.1\r\n$bad\r\n")?)).is_err()
+        }
+        for good in ["a.example", "a.example:", "a.example:80", "[::1]", "[::1]:80", "10.0.0.1:1", "x_y-z~"] {
+            assert (try Target.of(rt_request("$target HTTP/1.1\r\nHost: $good\r\n\r\n")?)).is_ok()
+        }
+        assert (try Target.of(rt_request("$target HTTP/1.0\r\n\r\n")?)).is_ok()
+        assert (try Target.of(rt_request("$target HTTP/1.0\r\nHost: a\r\nHost: a\r\n\r\n")?)).is_err()
+    }
+}
+
+test "an empty path of OPTIONS stays empty upstream and becomes an asterisk at the origin" {
+    let direct = rt_onward()
+    direct.direct = true
+    let cases: Vec<(str, str, str)> = [
+        ("http://a.example", "http://a.example", "*"),
+        ("http://a.example?x=1", "http://a.example?x=1", "/?x=1"),
+        ("http://a.example/", "http://a.example/", "/"),
+        ("*", "*", "*"),
+    ]
+    for (target, upstream, origin) in cases {
+        let raw = "OPTIONS $target HTTP/1.1\r\nHost: a.example\r\n\r\n"
+        assert rt_written_request(raw, rt_onward())?.starts_with("OPTIONS $upstream HTTP/1.1\r\nHost: a.example\r\n")
+        assert rt_written_request(raw, direct)?.starts_with("OPTIONS $origin HTTP/1.1\r\nHost: a.example\r\n")
+    }
+}
+
+test "challenges, Allow and conditions pass unchanged" {
+    let how = rt_homeward()
+    let challenges = "WWW-Authenticate: Basic realm=\"a, b\", Digest nonce=\"x\"\r\nX-Between: 1\r\nWWW-Authenticate: Negotiate\r\nAllow: GET, HEAD\r\n"
+    assert rt_written_response("HTTP/1.1 401 Unauthorized\r\n${challenges}Content-Length: 0\r\n\r\n", how)?.contains(challenges)
+    let conditions = "If-None-Match: \"a\", W/\"b\"\r\nIf-Modified-Since: Sat, 26 Dec 2026 00:00:00 GMT\r\nIf-Match: *\r\nIf-Unmodified-Since: x\r\n"
+    assert rt_written_request("GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\n$conditions\r\n", rt_onward())?.contains(conditions)
 }

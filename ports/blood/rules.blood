@@ -20,10 +20,30 @@ pub struct Target {
     path: std.bytes.Span
 }
 
+/// Whether this is a host with an optional port, as RFC 9110 section 7.2 wants
+/// it in Host. The empty text is one.
 fn valid_host(s: [u8]) -> bool {
     for c in s {
         if c <= 32 || c >= 127 { return false }
         if c is '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}' | '/' | '?' | '#' | '@' | ',' { return false }
+    }
+    let stop = s.len
+    if s.len > 0 && s[0] == '[' {
+        let end = std.bytes.find_byte(s, 0, s.len, ']')
+        if end >= s.len { return false }
+        let ip = std.text.from_utf8_lossy(s[1..end])
+        if !((try std.sys.IpAddr.parse(ip)) is .Ok(.V6(_))) { return false }
+        stop = end + 1
+        if stop < s.len && s[stop] != ':' { return false }
+    } else {
+        stop = std.bytes.find_byte(s, 0, s.len, ':')
+        for c in s[0..std.num.min(stop, s.len)] {
+            if c is '[' | ']' { return false }
+        }
+    }
+    // What follows is the colon and the port, which may be empty.
+    for i in stop + 1..std.num.max(s.len, stop + 1) {
+        if s[i] < '0' || s[i] > '9' { return false }
     }
     true
 }
@@ -32,17 +52,19 @@ pub fn Target.of(h: Head) -> Target fails { HeadError } {
     let raw = h.bytes(h.second)
     let at = h.second.off.to_u64()
     let end = at + raw.len
+    // RFC 9112 section 3.2 wants a 400 for these, whatever the target says.
+    let hosts = h.count("host")
+    if hosts > 1 || (hosts == 0 && h.minor > 0) { fail .Malformed }
+    if h.find("host") is .Some(f) && !valid_host(h.bytes(f.value)) { fail .Malformed }
     if h.method_is("CONNECT") {
         if raw.len == 0 || !valid_host(raw) { fail .Malformed }
         return Target { form: .Authority, scheme: "", host: h.text(h.second), path: span(end, end) }
     }
-    if h.count("host") > 1 { fail .Malformed }
     if raw[0] == '/' || raw.eq("*") {
         let host = match h.find("host") {
             .Some(f) => h.text(f.value),
             .None => "",
         }
-        if !valid_host(host) { fail .Malformed }
         return Target { form: if raw[0] == '/' { .Origin } else { .Asterisk }, scheme: "", host, path: h.second }
     }
     // Absolute form. Its authority replaces Host, and any user information
@@ -223,6 +245,11 @@ fn push_target(h: Head, t: Target, direct: bool, mut out: std.bytes.Bytes) {
         },
         .Absolute => {
             if !direct { out.push_str("${t.scheme}://${t.host}") }
+            // For OPTIONS an empty path means the whole server and not its root.
+            if h.method_is("OPTIONS") && (!direct || t.path.len == 0) {
+                if direct { out.push_byte('*') } else { out.push_bytes(h.bytes(t.path)) }
+                return
+            }
             if t.path.len == 0 || h.bytes(t.path)[0] == '?' { out.push_byte('/') }
         },
         .Origin | .Asterisk => (),

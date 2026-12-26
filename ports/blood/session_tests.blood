@@ -507,3 +507,56 @@ test "TLS waits for the event it needs and not for the obvious one" {
     assert w.wanted(READ) == WRITE
     assert w.wanted(0) == 0
 }
+
+test "a response without a body ends after its head and the next one follows" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cases: Vec<(str, str, bool)> = [
+            ("HEAD", "200 OK\r\nContent-Length: 5", true),
+            ("HEAD", "200 OK\r\nTransfer-Encoding: chunked", false),
+            ("GET", "204 No Content", false),
+            ("GET", "304 Not Modified\r\nContent-Length: 5", true),
+            ("GET", "304 Not Modified\r\nTransfer-Encoding: chunked", false),
+        ]
+        for noproxy in ["", "*"] {
+            for (method, answer, sized) in cases {
+                let cfg = test_config(noproxy)
+                let s = client_says("$method http://a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n")
+                if noproxy.is_empty() { forward(mut s, cfg) } else {
+                    assert s.drive(cfg, false, 0) is .Dial(_)
+                    connect_server(mut s, cfg)
+                }
+                let _ = drain(mut s.server)
+                s.server.rx.push_str("HTTP/1.1 $answer\r\n\r\n")
+                assert s.drive(cfg, false, 0) is .Nothing
+                let got = drain(mut s.client)
+                assert got.ends_with("\r\n\r\n") && got.contains("Content-Length: 5\r\n") == sized
+                s.client.rx.push_str(GET_TWO)
+                assert s.drive(cfg, false, 0) is .Probe
+                assert s.reuse(true, cfg, 0) is .Nothing
+                let _ = drain(mut s.server)
+                s.server.rx.push_str(OK_ONE)
+                assert s.drive(cfg, false, 0) is .Nothing
+                assert drain(mut s.client).ends_with("\r\n\r\none")
+            }
+        }
+    }
+}
+
+test "an HTTP/1.0 client gets a chunked body decoded and then the end" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        for noproxy in ["", "*"] {
+            let cfg = test_config(noproxy)
+            let s = client_says("GET http://a.example/ HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+            if noproxy.is_empty() { forward(mut s, cfg) } else {
+                assert s.drive(cfg, false, 0) is .Dial(_)
+                connect_server(mut s, cfg)
+            }
+            let _ = drain(mut s.server)
+            s.server.rx.push_str("HTTP/1.1 200 OK\r\nTrailer: X-Sum\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n0\r\nX-Sum: 1\r\n\r\n")
+            assert s.drive(cfg, false, 0) is .Nothing
+            let got = drain(mut s.client)
+            assert got.ends_with("\r\n\r\none") && s.client.fin
+            assert !got.contains("Transfer-Encoding") && !got.contains("Trailer") && !got.contains("X-Sum")
+        }
+    }
+}
