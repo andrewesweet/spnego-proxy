@@ -42,9 +42,10 @@ type Config struct {
 	ConnectHost    string // CONNECT target authority, default "echo:443"
 	Rate           float64
 	Duration       time.Duration
-	Conns          int // S1 persistent connection workers
-	Workers        int // S2 workers (fresh connection per operation)
-	BodySize       int // S1 response body bytes
+	Conns          int      // S1 persistent connection workers
+	Workers        int      // S2 workers (fresh connection per operation)
+	BodySize       int      // S1 response body bytes
+	Headers        []string // extra field lines on every S1, S3, S6 and S7 request
 	Timeout        time.Duration
 	Drain          time.Duration
 	Lead           time.Duration
@@ -342,6 +343,9 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	if cfg.SetGC {
 		old := debug.SetGCPercent(cfg.GCPercent)
 		defer debug.SetGCPercent(old)
+	}
+	if len(cfg.Headers) > 0 { // one run per process, so the shared text can change
+		clientHeaders = defaultHeaders + strings.Join(cfg.Headers, "\r\n") + "\r\n"
 	}
 	res := &Result{
 		Type:        "result",

@@ -352,6 +352,9 @@ func loadgenArgs(cfg load.Config) []string {
 		"-step", cfg.StepDuration.String(),
 		"-final", cfg.FinalDuration.String(),
 	}
+	for _, h := range cfg.Headers {
+		args = append(args, "-header", h)
+	}
 	if cfg.DirectToken {
 		args = append(args, "-direct-token")
 	}

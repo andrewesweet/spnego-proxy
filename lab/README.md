@@ -52,6 +52,10 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   late requests are data, not invalid reasons. A generator or upstream above 70 % busy invalidates
   the row. `-rate-s1 R` freezes the load: the capacity is then taken as 2R.
 
+`-workload FILE` reshapes the scenarios: connections, body sizes, tunnels and extra request headers,
+as in `internal/bench/workload.go`. The orchestrator keeps variants outside the repository for the
+final race, so that no contestant can be tuned to them. The report names the variant.
+
 ## Windows host sampler
 
 On WSL 2 the guest cannot see load on the Windows host. When

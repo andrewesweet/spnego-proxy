@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,6 +30,7 @@ func runBench(args []string) int {
 	rateS1 := fs.Float64("rate-s1", 0, "S1 requests per second; 0 finds half the slowest capacity")
 	rateS2 := fs.Float64("rate-s2", 0, "S2 tunnels per second; 0 finds half the slowest capacity")
 	rtt := fs.Duration("rtt", 0, "emulated round trip between every pair of processes, e.g. 500us for a LAN")
+	workload := fs.String("workload", "", "JSON file that reshapes the scenarios (held-out variants)")
 	out := fs.String("out", "", "results directory (default lab/results/<time>)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -57,6 +59,19 @@ func runBench(args []string) int {
 	for _, sc := range scens {
 		if _, ok := map[string]bool{"S1": true, "S1max": true, "S1wrk": true, "S2": true, "S3": true, "S4": true, "S5": true, "S6": true, "S7": true, "S8": true}[sc]; !ok {
 			fmt.Fprintf(os.Stderr, "bench: unknown scenario %q\n", sc)
+			return 2
+		}
+	}
+
+	var shape bench.Workload
+	if *workload != "" {
+		var err error
+		if shape, err = bench.ReadWorkload(*workload); err != nil {
+			fmt.Fprintln(os.Stderr, "bench:", err)
+			return 2
+		}
+		if slices.Contains(scens, "S1wrk") {
+			fmt.Fprintln(os.Stderr, "bench: S1wrk has a fixed request and takes no -workload")
 			return 2
 		}
 	}
@@ -116,6 +131,7 @@ func runBench(args []string) int {
 		Root:        root,
 		WorkDir:     *out,
 		Quick:       *quick,
+		Workload:    shape,
 		FixedRates:  map[string]float64{"S1": *rateS1, "S2": *rateS2},
 		Progress: func(msg string) {
 			fmt.Fprintf(os.Stderr, "[%s] %s\n", time.Now().Format("15:04:05"), msg)

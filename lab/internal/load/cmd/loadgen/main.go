@@ -62,6 +62,10 @@ func main() {
 	flag.IntVar(&cfg.SlowBody, "slow-body", 0, "streamed body bytes per slow reader (S6)")
 	flag.DurationVar(&cfg.StepDuration, "step", 0, "S7 phase duration")
 	flag.DurationVar(&cfg.FinalDuration, "final", 0, "S7 recovery phase duration")
+	flag.Func("header", "field line added to every request (S1, S3, S6, S7); repeatable", func(h string) error {
+		cfg.Headers = append(cfg.Headers, h)
+		return nil
+	})
 	flag.StringVar(&outPath, "out", "", "optional path to also write the result JSON")
 	flag.Parse()
 

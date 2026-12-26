@@ -42,6 +42,7 @@ func (r *runner) runS3(ctx context.Context, c Contestant, opts Options, mask str
 			SetGC:          true,
 			GCPercent:      -1,
 		}
+		r.opts.Workload.apply(&cfg)
 		m, err := r.measure(ctx, c, opts.Budget, mask, measureOpts{cfg: cfg, warmup: 20})
 		if m == nil || m.gen == nil {
 			if err != nil {
@@ -218,6 +219,7 @@ func (r *runner) runS6(ctx context.Context, c Contestant, opts Options, mask str
 		SlowRate:       32 * 1024,
 		SlowBody:       64 << 20,
 	}
+	r.opts.Workload.apply(&cfg)
 	m, err := r.measure(ctx, c, opts.Budget, mask, measureOpts{cfg: cfg, warmup: 20})
 	if m == nil || m.gen == nil {
 		if err != nil {
@@ -295,6 +297,7 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 		SetGC:          true,
 		GCPercent:      -1,
 	}
+	r.opts.Workload.apply(&cfg)
 	m, err := r.measure(ctx, c, opts.Budget, mask, measureOpts{cfg: cfg, warmup: 20})
 	if m == nil || m.gen == nil {
 		if err != nil {
