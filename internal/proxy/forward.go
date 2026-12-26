@@ -341,7 +341,7 @@ func (s *ClientSession) readNextRequest(iter int) *http.Request {
 // rejectUnreadable logs a failed request read and answers it with a 400.
 func (s *ClientSession) rejectUnreadable(err error) {
 	slog.Error("failed to read request", "error", err, "error_type", errHTTPRequestError.errorType, "client_addr", s.clientAddr)
-	writeHTTPError(s.conn, nil, errHTTPRequestError)
+	writeHTTPError(s.conn, &http.Request{Method: s.reqReader.method}, errHTTPRequestError)
 }
 
 // relayViaUpstream forwards one plain-HTTP request through the upstream
