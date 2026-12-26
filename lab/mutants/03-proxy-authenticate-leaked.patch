@@ -1,11 +1,10 @@
 # expected: STD-B3.wire
 --- a/internal/proxy/response.go
 +++ b/internal/proxy/response.go
-@@ -200,11 +200,6 @@
- 		// of a fixed-length body derived from the removed header.
- 		resp.ContentLength = -1
- 	}
--
+@@ -218,10 +218,6 @@ func readForwardableResponse(upstreamReader *headReader, req *http.Request, pseu
+ 	// into resp.Close, so removing the header does not lose the signal.
+ 	removeHopByHop(resp.Header)
+ 
 -	// B3 (RFC 9110 §11.7.2): Proxy-Authenticate is hop-by-hop — it applies
 -	// only between the client and the next inbound proxy. Strip it before
 -	// relaying the response downstream.

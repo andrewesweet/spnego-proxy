@@ -1,10 +1,10 @@
 # expected: STD-F2 STD-F2.2 STD-F2.3 STD-F2.4 STD-F2.5
 --- a/internal/proxy/response.go
 +++ b/internal/proxy/response.go
-@@ -335,27 +335,6 @@
- // err reports any other failure, including a rejected interim response header.
- // Both are nil on success.
- func readThroughInterim(client net.Conn, req *http.Request, readOne func() (*http.Response, error)) (resp *http.Response, clientWriteErr, err error) {
+@@ -343,19 +343,6 @@ func exchangeRequest(client net.Conn, clientReader *headReader, upstream *respon
+ // returned clientWriteErr reports a failed write of an interim response to the
+ // client; err reports any other failure. Both are nil on success.
+ func readThroughInterim(client net.Conn, req *http.Request, readOne func() (*http.Response, error), continued func()) (resp *http.Response, clientWriteErr, err error) {
 -	for {
 -		resp, readErr := readOne()
 -		if readErr != nil {
@@ -13,22 +13,13 @@
 -		if !isInterimResponse(resp) {
 -			return resp, nil, nil
 -		}
--		// The interim response is serialized to the client by hand
--		// (relayInterimResponse), so its header field names and values must be
--		// safe before that happens: a bare CR, LF, or NUL would be written to
--		// the client verbatim (RFC 9110 §5.5, RFC 9112 §11.1). The upstream
--		// path has already checked in readUpstreamResponse; the -noproxy path
--		// has no wider response validation, so the check belongs at this shared
--		// seam, before any byte is serialized.
--		if pe := validateResponseHeaderBytes(resp); pe != nil {
--			_ = resp.Body.Close()
--			return nil, nil, errMalformedResponse
+-		if resp.StatusCode == http.StatusContinue && continued != nil {
+-			continued()
 -		}
 -		if werr := relayInterimResponse(client, req, resp); werr != nil {
 -			return nil, werr, nil
 -		}
 -	}
--}
 +	resp, err = readOne()
 +	return resp, nil, err
-+}
+ }
