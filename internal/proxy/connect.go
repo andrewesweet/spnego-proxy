@@ -237,7 +237,7 @@ func handleConnectTunnel(conn, proxyConn net.Conn, reqReader *bufio.Reader, req 
 		return
 	}
 	if err != nil {
-		handleUpstreamResponseError(conn, proxyConn, err, clientAddr)
+		handleUpstreamResponseError(conn, proxyConn, req, err, clientAddr)
 		return
 	}
 

@@ -55,7 +55,7 @@ func dialDirect(host, defaultPort string, timeout time.Duration) (net.Conn, stri
 
 // handleDialError logs and responds to a failed dial attempt. An empty path
 // identifies an upstream dial; direct dials use "HTTP" or "CONNECT".
-func (s *ClientSession) handleDialError(err error, target, path string) {
+func (s *ClientSession) handleDialError(req *http.Request, err error, target, path string) {
 	pe := errConnectionRefused
 	message := "noproxy direct dial failed"
 	var ne net.Error
@@ -68,7 +68,7 @@ func (s *ClientSession) handleDialError(err error, target, path string) {
 	} else {
 		slog.Error(message, "error", err, "target", target, "client_addr", s.clientAddr, "path", path)
 	}
-	writeHTTPError(s.conn, pe)
+	writeHTTPError(s.conn, req, pe)
 }
 
 // logDirectError logs a failure on a direct (noproxy) connection: at Debug
@@ -99,7 +99,7 @@ func (s *ClientSession) logDirectError(what string, err error, target string) {
 func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
 	targetConn, target, err := dialDirect(req.Host, "80", s.cfg.DialTimeout)
 	if err != nil {
-		s.handleDialError(err, target, "HTTP")
+		s.handleDialError(req, err, target, "HTTP")
 		return nil, false
 	}
 	defer func() { _ = targetConn.Close() }()
@@ -161,7 +161,7 @@ func (s *ClientSession) nextDirectRequest(boundHost, target string, iter int) (r
 	proceed, pe := s.validateRequest(req)
 	if !proceed {
 		if pe != nil {
-			writeHTTPError(s.conn, pe)
+			writeHTTPError(s.conn, req, pe)
 		}
 		return nil, false
 	}
@@ -169,7 +169,7 @@ func (s *ClientSession) nextDirectRequest(boundHost, target string, iter int) (r
 	// on a connection used for HTTP responses.
 	if req.Method == http.MethodConnect {
 		slog.Warn("noproxy pipelined CONNECT on HTTP connection", "client_addr", s.clientAddr)
-		writeHTTPError(s.conn, errMismatchedTarget)
+		writeHTTPError(s.conn, req, errMismatchedTarget)
 		return nil, false
 	}
 	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
@@ -191,7 +191,7 @@ func (s *ClientSession) relayDirect(req *http.Request, targetConn net.Conn, upst
 	})
 	if requestErr != nil {
 		s.logDirectError("noproxy write request", requestErr, target)
-		writeHTTPError(s.conn, errConnectionTerminated)
+		writeHTTPError(s.conn, req, errConnectionTerminated)
 		return false
 	}
 	if clientErr != nil {
@@ -201,7 +201,7 @@ func (s *ClientSession) relayDirect(req *http.Request, targetConn net.Conn, upst
 	if rerr != nil {
 		s.logDirectError("noproxy read response", rerr, target)
 		pe, _, _ := classifyResponseError(rerr)
-		writeHTTPError(s.conn, pe)
+		writeHTTPError(s.conn, req, pe)
 		return false
 	}
 	if err := s.writeResponse(resp); err != nil {
@@ -220,7 +220,7 @@ func (s *ClientSession) relayDirect(req *http.Request, targetConn net.Conn, upst
 func (s *ClientSession) tunnelDirect(req *http.Request) {
 	targetConn, target, err := dialDirect(req.Host, "443", s.cfg.DialTimeout)
 	if err != nil {
-		s.handleDialError(err, target, "CONNECT")
+		s.handleDialError(req, err, target, "CONNECT")
 		return
 	}
 	defer func() { _ = targetConn.Close() }()
