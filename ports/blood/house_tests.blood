@@ -1,0 +1,204 @@
+/// A model of the two promises that the event loops make to each other in
+/// `lane.blood`: with `-max-conns` a free place is always noticed, and a
+/// shutdown closes the shared listener once, after the last loop has left it.
+/// Each step is one atomic access or one system call of the real code.
+namespace proxy
+
+const DOORS: u64 = 2
+
+/// Where a loop stands between two steps.
+@derive(Copy, Eq, Hash)
+enum At {
+    Idle
+    /// It has counted itself in and will accept now.
+    Counted
+    /// It counted itself in and found the house full.
+    Full
+    /// It has to give a place back.
+    Leaving
+    /// It gave the last place back and wakes the loops from this one on.
+    Waking { next: u64 }
+}
+
+@derive(Copy, Eq, Hash)
+struct Door {
+    at: At
+    listening: bool = true
+    woken: bool = false
+    left: bool = false
+    guests: u64 = 0
+}
+
+@derive(Eq, Hash)
+struct House {
+    doors: [Door; 2]
+    active: u64 = 0
+    /// Clients in the listener's queue, and all that ever came.
+    queue: u64 = 0
+    came: u64 = 0
+    stopping: bool = false
+    released: u64 = 0
+    closed: u64 = 0
+    /// A loop used the listener after it was closed.
+    misused: bool = false
+    /// A loop woke the others without a free place, which would never end.
+    noisy: bool = false
+}
+
+@derive(Copy, Eq, Ord, Hash)
+enum HouseMove {
+    Come
+    Stop
+    /// The loop takes its next step, or looks at the listener when idle.
+    Go { door: u64 }
+    /// An idle loop answers its waker.
+    Wake { door: u64 }
+    /// A guest of an idle loop leaves.
+    Close { door: u64 }
+}
+
+/// When a loop that gives a place back wakes the others. The proxy does the
+/// first; the other two show that the check can fail.
+@derive(Copy, Eq)
+enum Wakes {
+    FirstFree
+    AnyFull
+    Never
+}
+
+@derive(Copy)
+struct HouseModel {
+    places: u64
+    wakes: Wakes = .FirstFree
+}
+
+fn go(m: HouseModel, s: House, i: u64) -> Option<House> {
+    let next = s.clone()
+    let d = s.doors[i]
+    match d.at {
+        .Idle => {
+            if !d.listening || s.queue == 0 { return .None }
+            d.at = if s.active >= m.places { .Full } else { .Counted }
+            next.active += 1
+        },
+        .Counted => {
+            next.misused = s.misused || s.closed > 0
+            d.at = .Leaving
+            if s.queue > 0 {
+                next.queue -= 1
+                d.guests += 1
+                d.at = .Idle
+            }
+        },
+        .Full => {
+            d.at = .Leaving
+            d.listening = false
+        },
+        .Leaving => {
+            let wakes = match m.wakes {
+                .FirstFree => s.active == m.places,
+                .AnyFull => s.active >= m.places,
+                .Never => false,
+            }
+            d.at = if wakes { .Waking(0) } else { .Idle }
+            next.active -= 1
+            next.noisy = s.noisy || (wakes && next.active >= m.places)
+        },
+        .Waking { next: k } => {
+            d.at = if k + 1 == DOORS { .Idle } else { .Waking(k + 1) }
+            next.doors[i] = d
+            next.doors[k].woken = true
+            return .Some(next)
+        },
+    }
+    next.doors[i] = d
+    .Some(next)
+}
+
+impl verify.Model<House, HouseMove> for HouseModel {
+    fn init(_m: Self, mut out: Vec<House>) {
+        let d = Door { at: .Idle }
+        out.push(House { doors: [d, d] })
+    }
+
+    fn actions(_m: Self, _s: House, mut out: Vec<HouseMove>) {
+        out.push(.Come)
+        out.push(.Stop)
+        for i in 0..DOORS {
+            out.push(.Go(i))
+            out.push(.Wake(i))
+            out.push(.Close(i))
+        }
+    }
+
+    fn step(m: Self, s: House, a: HouseMove) -> Option<House> {
+        let next = s.clone()
+        match a {
+            .Come => {
+                if s.came == 4 { return .None }
+                next.came += 1
+                next.queue += 1
+            },
+            .Stop => {
+                if s.stopping { return .None }
+                next.stopping = true
+                for i in 0..DOORS { next.doors[i].woken = true }
+            },
+            .Go(i) => return go(m, s, i),
+            .Wake(i) => {
+                let d = s.doors[i]
+                if d.at != .Idle || !d.woken { return .None }
+                d.woken = false
+                if s.stopping && !d.left {
+                    d.left = true
+                    d.listening = false
+                    next.released += 1
+                    if next.released == DOORS { next.closed += 1 }
+                } else if !d.left { d.listening = true }
+                next.doors[i] = d
+            },
+            .Close(i) => {
+                let d = s.doors[i]
+                if d.at != .Idle || d.guests == 0 { return .None }
+                d.guests -= 1
+                d.at = .Leaving
+                next.doors[i] = d
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(m: Self, s: House, mut broken: Vec<verify.FailureId>) {
+        let guests = s.doors[0].guests + s.doors[1].guests
+        if guests > m.places { broken.push(verify.FailureId.invariant("house", .Custom("MoreGuestsThanPlaces"))) }
+        if s.misused { broken.push(verify.FailureId.invariant("house", .Custom("ClosedListenerUsed"))) }
+        if s.noisy { broken.push(verify.FailureId.invariant("house", .Custom("WokenForNothing"))) }
+        let quiet = true
+        let heard = false
+        for d in s.doors {
+            if d.at != .Idle || d.woken { quiet = false }
+            if d.listening { heard = true }
+        }
+        if !quiet { return }
+        if s.active != guests { broken.push(verify.FailureId.invariant("house", .Custom("PlaceLost"))) }
+        if s.stopping {
+            if s.closed != 1 { broken.push(verify.FailureId.invariant("house", .Custom("ListenerNotClosedOnce"))) }
+        } else if s.queue > 0 && guests < m.places && !heard {
+            broken.push(verify.FailureId.invariant("house", .Custom("FreePlaceNotNoticed")))
+        }
+    }
+}
+
+test "a free place is always noticed and the listener closes once" {
+    for places in 1..=2 {
+        let found = verify.spec<HouseModel, House, HouseMove>(HouseModel { places }).try_explore(.{ name: "house" })
+        found.verdict.assert_proved()
+    }
+}
+
+test "the model notices a wake-up too many and one too few" {
+    for m in [HouseModel { places: 1, wakes: .AnyFull }, HouseModel { places: 1, wakes: .Never }] {
+        let found = verify.spec<HouseModel, House, HouseMove>(m).try_explore(.{ name: "broken-house" })
+        assert found.verdict is verify.Proof.Violated
+    }
+}

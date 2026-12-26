@@ -397,8 +397,6 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
     let max = hub.config.max_conns
     let before = hub.active.fetch_add(1, .SeqCst)
     if max > 0 && before >= max {
-        // Stop first and give the place back second: whoever closes a
-        // connection in between then sees a full house and wakes this loop.
         l.watch_listener(hub, false)
         l.give_back(hub)
         return
@@ -421,10 +419,12 @@ fn Lane.pause_accepting(mut l: Lane, hub: Hub, until: u64) needs { std.sys.Poll,
     l.accept_at = until
 }
 
-/// One connection fewer. When the house was full, some loop has stopped accepting.
+/// One connection fewer. The step that makes the first place free wakes the
+/// loops that stopped accepting. No other step may: a loop that finds the
+/// house full counts itself in and out, and would wake itself for ever.
 fn Lane.give_back(l: Lane, hub: Hub) {
     let before = hub.active.fetch_sub(1, .SeqCst)
-    if hub.config.max_conns == 0 || before < hub.config.max_conns { return }
+    if hub.config.max_conns == 0 || before != hub.config.max_conns { return }
     for b in hub.boxes {
         b.waker.wake()
     }

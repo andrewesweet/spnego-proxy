@@ -238,3 +238,141 @@ test "lengths go up to 63 bits and no further" {
     assert parse_duration("-9223372036854775808ns")? == std.i64.MIN
     assert (try parse_duration("9223372036854775808ns")).is_err()
 }
+
+/// One direction of a tunnel as its two peers see it. The sender's bytes are
+/// numbered, so a lost, doubled or swapped byte shows.
+@derive(Eq, Hash)
+struct Way {
+    rx: Vec<u8>
+    tx: Vec<u8>
+    made: u8 = 0
+    taken: u8 = 0
+    /// The receiver got something else than the next number.
+    wrong: bool = false
+    ended: bool = false
+    finish: bool = false
+    fin: bool = false
+}
+
+@derive(Eq, Hash)
+struct Ways {
+    up: Way
+    down: Way
+    closed: bool = false
+}
+
+/// What a peer or the network can do to the direction that `up` selects.
+@derive(Copy, Eq, Ord, Hash)
+struct Act {
+    up: bool
+    kind: ActKind
+}
+
+@derive(Copy, Eq, Ord, Hash)
+enum ActKind {
+    /// One more byte arrives.
+    Arrive
+    /// The sender ends its stream.
+    End
+    /// The receiver's socket takes one byte, or the end of the stream after the last one.
+    Take
+}
+
+@derive(Copy)
+struct RelayModel {
+    /// Bytes that each peer sends at most.
+    most: u8
+    /// Closes the tunnel at the first end of a stream, to show that the check can fail.
+    hasty: bool = false
+}
+
+fn bytes_of(w: std.bytes.Bytes) -> Vec<u8> { std.bytes.Bytes.into_vec(w.clone()) }
+
+/// The session that ships, with the buffers of `s`.
+fn tunnel_in(s: Ways) -> Session {
+    let t = open_tunnel()
+    t.client.rx.push_bytes(s.up.rx)
+    t.client.eof = s.up.ended
+    t.server.tx.push_bytes(s.up.tx)
+    t.server.finish = s.up.finish
+    t.server.fin = s.up.fin
+    t.server.rx.push_bytes(s.down.rx)
+    t.server.eof = s.down.ended
+    t.client.tx.push_bytes(s.down.tx)
+    t.client.finish = s.down.finish
+    t.client.fin = s.down.fin
+    t
+}
+
+impl verify.Model<Ways, Act> for RelayModel {
+    fn init(_m: Self, mut out: Vec<Ways>) {
+        out.push(Ways { up: Way { rx: [], tx: [] }, down: Way { rx: [], tx: [] } })
+    }
+
+    fn actions(_m: Self, _s: Ways, mut out: Vec<Act>) {
+        for up in [true, false] {
+            for kind in [ActKind.Arrive, .End, .Take] { out.push(Act { up, kind }) }
+        }
+    }
+
+    fn step(m: Self, s: Ways, a: Act) -> Option<Ways> {
+        if s.closed { return .None }
+        let next = s.clone()
+        let t = tunnel_in(s)
+        let reads = if a.up { t.reads_client() } else { t.reads_server() }
+        let way = if a.up { next.up.clone() } else { next.down.clone() }
+        match a.kind {
+            .Arrive => {
+                if !reads || way.made == m.most { return .None }
+                way.rx.push(way.made)
+                way.made += 1
+            },
+            .End => {
+                if !reads { return .None }
+                way.ended = true
+            },
+            .Take => {
+                if way.tx.len() > 0 {
+                    way.wrong = way.wrong || way.tx[0] != way.taken
+                    way.tx = way.tx.slice(1, way.tx.len())
+                    way.taken += 1
+                } else if way.finish && !way.fin {
+                    way.fin = true
+                } else { return .None }
+            },
+        }
+        if a.up { next.up = way } else { next.down = way }
+        let after = tunnel_in(next)
+        let turn = after.on_tunnel()
+        next.closed = turn is .Ask || (m.hasty && (next.up.ended || next.down.ended))
+        next.up.rx = bytes_of(after.client.rx)
+        next.up.tx = bytes_of(after.server.tx)
+        next.up.finish = after.server.finish
+        next.down.rx = bytes_of(after.server.rx)
+        next.down.tx = bytes_of(after.client.tx)
+        next.down.finish = after.client.finish
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: Ways, mut broken: Vec<verify.FailureId>) {
+        if s.up.wrong || s.down.wrong { broken.push(verify.FailureId.invariant("relay", .Custom("BytesOutOfOrder"))) }
+        for w in [s.up.clone(), s.down.clone()] {
+            if s.closed && !(w.ended && w.fin && w.taken == w.made) {
+                broken.push(verify.FailureId.invariant("relay", .Custom("ClosedTooEarly")))
+            }
+            if w.fin && w.taken != w.made { broken.push(verify.FailureId.invariant("relay", .Custom("EndBeforeTheLastByte"))) }
+            if w.ended && !w.finish { broken.push(verify.FailureId.invariant("relay", .Custom("EndNotPassedOn"))) }
+        }
+        if !s.closed && s.up.fin && s.down.fin { broken.push(verify.FailureId.invariant("relay", .Custom("NeverCloses"))) }
+    }
+}
+
+test "no order of bytes and ends loses anything in a tunnel" {
+    let found = verify.spec<RelayModel, Ways, Act>(RelayModel { most: 3 }).try_explore(.{ name: "relay" })
+    found.verdict.assert_proved()
+}
+
+test "the model notices a tunnel that closes at the first end" {
+    let found = verify.spec<RelayModel, Ways, Act>(RelayModel { most: 1, hasty: true }).try_explore(.{ name: "hasty-relay" })
+    assert found.verdict is verify.Proof.Violated
+}
