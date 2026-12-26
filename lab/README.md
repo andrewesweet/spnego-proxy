@@ -18,7 +18,8 @@ go run ./cmd/lab selftest [-quick]         # proves the measurements
 Every command but `build` and `upstream` runs in a private network namespace, because this laptop's
 `127.0.0.1` crosses a Hyper-V adapter. Builds inside it cannot download anything: run
 `cargo fetch` or `blood pkg lock` first. `bench -rtt 500us` emulates a LAN inside the namespace. `LAB_NET=host` measures over the host's network instead,
-for comparison only. `LAB_NO_LOCK=1` lets conformance runs share the machine.
+for comparison only. `LAB_NO_LOCK=1` lets `lab conform`, and nothing else, share the machine. A lab command
+started inside `flock /tmp/spnego-proxy-lab.lock` sees that its caller holds the lock and does not wait.
 
 `lab check -c go` wants the linter and the Go version that CI lints with, fetched once:
 

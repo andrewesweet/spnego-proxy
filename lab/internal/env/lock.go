@@ -4,21 +4,37 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
-var lockPath = filepath.Join(os.TempDir(), "spnego-proxy-lab.lock")
+const lockPath = "/tmp/spnego-proxy-lab.lock"
 
-// Lock takes the machine-wide advisory flock for one lab run at a time and
-// blocks until available.
-func Lock() (unlock func(), err error) {
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+// Lock takes the machine-wide flock that serialises lab runs. It returns at
+// once when the caller already holds the lock, so a lab command works inside
+// `flock /tmp/spnego-proxy-lab.lock` instead of waiting for its own parent.
+func Lock() (unlock func(), err error) { return lockFile(lockPath) }
+
+func lockFile(path string) (unlock func(), err error) {
+	if inheritsLock(path) {
+		return func() {}, nil
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err == syscall.EWOULDBLOCK {
+		fmt.Fprintf(os.Stderr, "lab: waiting for %s, held by another run\n", path)
+		for {
+			if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != syscall.EINTR {
+				break
+			}
+		}
+	}
+	if err != nil {
 		f.Close()
-		return nil, fmt.Errorf("lock %s: %w", lockPath, err)
+		return nil, fmt.Errorf("lock %s: %w", path, err)
 	}
 	var done bool
 	return func() {
@@ -29,4 +45,24 @@ func Lock() (unlock func(), err error) {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		_ = f.Close()
 	}, nil
+}
+
+// inheritsLock reports whether a descriptor this process inherited already
+// holds the lock. A flock belongs to the open file, not to a process, and the
+// kernel lists it in the fdinfo of every descriptor that shares that file.
+func inheritsLock(path string) bool {
+	fds, _ := filepath.Glob("/proc/self/fd/*")
+	for _, fd := range fds {
+		if target, err := os.Readlink(fd); err != nil || target != path {
+			continue
+		}
+		info, _ := os.ReadFile("/proc/self/fdinfo/" + filepath.Base(fd))
+		for line := range strings.Lines(string(info)) {
+			// A waiting request reads "1: -> FLOCK"; only a held lock counts.
+			if f := strings.Fields(line); len(f) > 4 && f[0] == "lock:" && f[2] == "FLOCK" && f[4] == "WRITE" {
+				return true
+			}
+		}
+	}
+	return false
 }
