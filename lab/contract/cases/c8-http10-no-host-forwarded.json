@@ -1,0 +1,39 @@
+{
+  "id": "c8-http10-no-host-forwarded",
+  "catalogue": "STD-C8",
+  "catches": "rejects an HTTP/1.0 GET that has no Host field instead of forwarding it",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/c8"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/c8 HTTP/1.0\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "OK"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

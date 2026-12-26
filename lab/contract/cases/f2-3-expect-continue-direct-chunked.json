@@ -1,0 +1,69 @@
+{
+  "id": "f2-3-expect-continue-direct-chunked",
+  "catalogue": "STD-F2.3",
+  "catches": "does not relay 100 Continue before a chunked upload on the direct route",
+  "flags": [
+    "-noproxy",
+    "*"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request_head",
+          "expect": {
+            "method": "POST",
+            "target": "/upload",
+            "headers": [
+              {
+                "name": "Expect",
+                "value": "100-Continue"
+              },
+              {
+                "name": "Transfer-Encoding",
+                "value_contains": "chunked"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 100 Continue\r\n\r\n"
+        },
+        {
+          "op": "read_chunked_body",
+          "expect": {
+            "body": "hello"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "POST http://127.0.0.1:{{target_port}}/upload HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\nTransfer-Encoding: chunked\r\nExpect: 100-Continue\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 100
+      }
+    },
+    {
+      "op": "send",
+      "text": "5\r\nhello\r\n0\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "hello"
+      }
+    }
+  ]
+}
