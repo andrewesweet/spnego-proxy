@@ -42,7 +42,9 @@ type Options struct {
 	S5Hold           time.Duration
 	FixedRates       map[string]float64 // scenario -> absolute rate, skips capacity search
 	SkipCapacity     bool
-	Workload         Workload // zero: the published scenarios
+	Workload         Workload    // zero: the published scenarios
+	OrderSeed        int64       // running order and masks; zero takes the time
+	Pairs            [][2]string // comparisons named in advance; empty means all
 	Progress         func(string)
 }
 
@@ -52,6 +54,9 @@ func (o *Options) defaults() {
 	}
 	if o.Blocks <= 0 {
 		o.Blocks = 1
+	}
+	if o.OrderSeed == 0 {
+		o.OrderSeed = time.Now().Unix()
 	}
 	if len(o.Scenarios) == 0 {
 		o.Scenarios = []string{"S1", "S1max", "S1wrk", "S2", "S4", "S5", "S8"}
