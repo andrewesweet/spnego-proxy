@@ -15,7 +15,7 @@ import (
 
 // validateRequest runs the per-request validation pipeline shared by
 // every iteration of the client-facing keep-alive loop (issue #215). It
-// performs, in order: Via loop detection, CONNECT port allowlist,
+// performs, in order: Via loop detection, CONNECT target and port allowlist,
 // Max-Forwards decrement (with local response for the terminal case), and
 // hop-by-hop header sanitisation.
 //
@@ -37,13 +37,13 @@ func (s *ClientSession) validateRequest(req *http.Request) (proceed bool, pe *pr
 		return false, errProxyLoopDetected
 	}
 
-	// D4 (RFC 9110 §9.3.6): restrict CONNECT to allowed ports.
-	if req.Method == http.MethodConnect && len(s.cfg.ConnectPorts) > 0 {
-		_, port, err := net.SplitHostPort(req.Host)
-		if err != nil {
-			slog.Debug("CONNECT host has no explicit port, defaulting to 443", "host", req.Host, "error", err, "client_addr", s.clientAddr)
-			port = "443"
+	if req.Method == http.MethodConnect {
+		port, ok := connectTargetPort(req.RequestURI)
+		if !ok {
+			slog.Warn("CONNECT target is not host:port", "target", req.RequestURI, "client_addr", s.clientAddr)
+			return false, errConnectTargetInvalid
 		}
+		// D4 (RFC 9110 §9.3.6): restrict CONNECT to allowed ports.
 		if !connectPortAllowed(port, s.cfg.ConnectPorts) {
 			slog.Warn("CONNECT port not allowed", "host", req.Host, "port", port, "client_addr", s.clientAddr)
 			return false, errForbiddenPort

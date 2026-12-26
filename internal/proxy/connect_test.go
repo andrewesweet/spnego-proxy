@@ -100,7 +100,6 @@ func newMockConnectUpstream(t *testing.T, afterConnect func(ctx context.Context,
 
 // TestD4_ConnectPortRestriction verifies that when connectPorts is set, the
 // proxy allows CONNECT to listed ports and rejects unlisted ones with 403.
-// It also verifies that a CONNECT target with no explicit port defaults to 443.
 func TestD4_ConnectPortRestriction(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -110,7 +109,6 @@ func TestD4_ConnectPortRestriction(t *testing.T) {
 	}{
 		{"allowed port", []string{"443", "8443"}, "example.com:443", http.StatusOK},
 		{"disallowed port", []string{"443", "8443"}, "example.com:25", http.StatusForbidden},
-		{"default port 443 when absent", []string{"443"}, "example.com", http.StatusOK},
 	}
 
 	for _, tc := range tests {
@@ -141,6 +139,32 @@ func TestD4_ConnectPortRestriction(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestD1_ConnectTargetWithoutValidPortRejected verifies that a CONNECT target
+// that is not host:port gets a 400 and goes nowhere (RFC 9110 §9.3.6), on
+// both routes and whatever the port list says.
+func TestD1_ConnectTargetWithoutValidPortRejected(t *testing.T) {
+	for _, target := range []string{
+		"example.com", "example.com:", "example.com:0", "example.com:65536",
+		"[::1]", ":443", "user@example.com:443", "/path",
+	} {
+		for _, path := range interimPaths {
+			t.Run(path.name+" "+target, func(t *testing.T) {
+				raw := "CONNECT " + target + " HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+				resp, reqs := proxyRawRoundTrip(t, raw, func(p *ProxyUnderTest) {
+					p.SetConnectPorts([]string{ConnectPortWildcard})
+					if path.direct {
+						p.SetNoProxy(NewNoProxyMatcher("*"))
+					}
+				})
+				assertProxyStatus(t, resp, http.StatusBadRequest, errorTypeHTTPRequestError)
+				if len(reqs) != 0 {
+					t.Errorf("upstream received %d requests, want none", len(reqs))
+				}
+			})
+		}
 	}
 }
 
