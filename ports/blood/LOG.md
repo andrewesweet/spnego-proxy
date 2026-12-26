@@ -47,7 +47,26 @@ Blood 0.0.23. Newest entries last. The final report compares this log with the o
 | Each event loop kept its own accept back-off, so the second loop started again at 5 ms | the contract (FEAT-LOG-8), with two loops |
 | A success in one loop reset the back-off that another loop was raising | the contract, one run in several |
 | A negative Max-Forwards passed on, empty host in `CONNECT :443`, no limit on a complete response head, sessions left behind by a failed poller, smallest duration refused, lengths above 18 digits refused | the review bot on the pull request |
+| With `-max-conns` reached and one client waiting, two loops used 2.8 s of CPU in 2 s, because a loop that found the house full woke every loop, itself included. Now 0 ms in 2 s | writing `house_tests.blood`, the model of that protocol; no contract case sees it |
+| A fraction of a duration cut at nine digits; an integer flag out of range called a parse error; a bracket accepted in a port | the helper's tests with Go's vectors |
 | Lane tests over loopback TCP failed under load | repeated runs; they now use Unix socket pairs |
+
+## Proofs
+
+| What | How far |
+| --- | --- |
+| Circuit breaker, the shipped code | every order of failures, successes and waits, for thresholds 1 to 3 |
+| Tunnel, the shipped session code | all 576 states with up to 3 bytes each way: no byte lost, doubled or swapped, no end before the last byte, closed only when both sides have ended |
+| Full house and shutdown, a hand-written model of `lane.blood` | all 4,960 and 11,376 states for 1 and 2 places, two loops and four clients |
+| Request heads | 2,500 trials a run, and 35,652 fuzz cases in 30 s: the parser never traps, and the next hop reads a forwarded request with the same framing and one `Host` |
+| Bodies | 2,500 trials each: the same output however the input is split, and chunked output decodes to the input |
+
+Each model has a broken variant that the checker must refuse, so a model that proves nothing shows.
+The model of the full house also corrected the author: a comment said that the order of two steps
+mattered, and the checker found no difference.
+
+There is no linearizability check. The state that the loops share is three atomic counters or flags
+and one mutex around the accept back-off. The model covers the counters, not the running code.
 
 The first full run of the contract against the event loops, before any fix, passed 88 of the 91
 required wire rules. The other three need TLS to the upstream.

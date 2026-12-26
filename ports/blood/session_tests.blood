@@ -98,6 +98,7 @@ test "an answer that nobody asked for is not given to the next upstream request"
         let cfg = test_config("")
         let s = client_says(GET_ONE)
         forward(mut s, cfg)
+        let _ = drain(mut s.server)
         s.server.rx.push_str("$OK_ONE$OK_BAD")
         assert s.drive(cfg, false, 0) is .Nothing
         assert drain(mut s.client).ends_with("one")
@@ -117,6 +118,7 @@ test "an answer that arrives with the next request is not given to it either" {
                 assert s.drive(cfg, false, 0) is .Dial(_)
                 connect_server(mut s, cfg)
             }
+            let _ = drain(mut s.server)
             s.server.rx.push_str(OK_ONE)
             assert s.drive(cfg, false, 0) is .Nothing
             s.client.rx.push_str(GET_TWO)
@@ -143,6 +145,27 @@ test "an idle connection that is still silent carries the next request" {
         let second = drain(mut s.server)
         assert second.starts_with("GET http://a.example/2 ")
         assert !second.contains("Proxy-Authorization")
+    }
+}
+
+test "an answer that overtakes its upload ends both connections" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        // The client has sent 2 of 9 bytes, and then all 9 while the server took none.
+        for body in ["ab", "abcdefghi"] {
+            let s = client_says("POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: 9\r\n\r\n$body")
+            forward(mut s, cfg)
+            assert s.drive(cfg, false, 0) is .Nothing
+            if body.len() < 9 { let _ = drain(mut s.server) }
+            s.server.rx.push_str("HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n")
+            let need = s.drive(cfg, false, 0)
+            assert drain(mut s.client).contains("\r\nConnection: close\r\n")
+            assert s.phase is .Closing && !s.parked.is_open() && !s.server.is_open()
+            s.client.rx.push_str("rest $GET_ONE")
+            let _ = s.drive(cfg, false, 0)
+            assert drain(mut s.client) == "" && !s.server.is_open()
+            assert !(need is .Token)
+        }
     }
 }
 

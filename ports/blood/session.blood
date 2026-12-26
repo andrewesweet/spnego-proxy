@@ -657,7 +657,9 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
         FramingError.BadCoding => return s.bad_response(.UnparseableResponse, "unsupported transfer encoding", cfg, now),
     }
     if framing is .Chunked && head.count("content-length") > 0 { log_conflict("response", head) }
-    if head.wants_close() || framing is .UntilClose || !s.upload.done || head.status == 101 || stopping { s.keep = false }
+    // An answer that overtakes its request may leave the rest of it unread.
+    let early = !s.upload.done || s.server.waiting() > 0
+    if head.wants_close() || framing is .UntilClose || early || head.status == 101 || stopping { s.keep = false }
     let how = Homeward { pseudonym: cfg.pseudonym.clone(), framing, to_head, rechunk: minor == 1, close: !s.keep }
     write_response(head, how, mut s.client.tx)
     s.download = Body.new(framing, minor == 1)
