@@ -84,7 +84,16 @@ pub fn read_password(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { 
         if n == 0 { break }
     }
     trim_line_end(mut out)
+    refuse_nul(out)?
     out
+}
+
+/// The Kerberos library would stop at a zero byte and send a shorter password
+/// than the one whose refusal the proxy remembers.
+pub fn refuse_nul(password: std.bytes.Bytes) fails { PasswordError } {
+    for c in password.view_of() {
+        if c == 0 { fail PasswordError { text: "the password contains a zero byte" } }
+    }
 }
 
 fn trim_line_end(mut b: std.bytes.Bytes) {

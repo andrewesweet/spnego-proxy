@@ -106,23 +106,28 @@ fn serve(move hub: Hub, move guard: Guard, opts: Options, signals: std.sys.Signa
         while (std.sys.Signals.wait(signals, .None) ?? .None) is .None {}
         Log.event(.Info, "shutting down, draining connections...", [])
         hub.stop()
-        if drained(hub, opts.drain_timeout) {
+        let end = std.sys.Clock.now() + std.num.max(opts.drain_timeout, 0).to_u64()
+        if ended(hub, hub.lanes, end) {
             Log.event(.Info, "all connections drained", [])
         } else {
             Log.event(.Warn, "drain timeout exceeded, forcing exit", [])
             std.os.exit(0)
         }
         hub.dismiss()
+        // A name server or a KDC may still keep a task that no client waits for.
+        if !ended(hub, NAME_TASKS + 1, end) {
+            Log.event(.Warn, "a lookup or login did not stop in time, forcing exit", [])
+            std.os.exit(0)
+        }
         tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
     let _ = std.sync.Mutex.into_inner(move desk)
     Hub.free(move hub)
 }
 
-/// Waits for every event loop to finish, and says whether they did in time.
-fn drained(hub: Hub, limit: i64) -> bool needs { std.sys.Clock } {
-    let end = std.sys.Clock.now() + std.num.max(limit, 0).to_u64()
-    for _ in 0..hub.lanes {
+/// Waits for `tasks` more tasks to finish, and says whether they did by `end`.
+fn ended(hub: Hub, tasks: u64, end: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0..tasks {
         let now = std.sys.Clock.now()
         let left = if end > now { end - now } else { 0 }
         if hub.finished.recv_timeout(left).is_err() { return false }
@@ -176,7 +181,7 @@ fn open_source(opts: Options) -> Guard
 fn first_password(path: str) -> std.bytes.Bytes
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { PasswordError } {
     if !path.is_empty() { return read_password(path)? }
-    std.sys.Tty.prompt_no_echo("Password: ", MAX_PASSWORD) catch {
+    let typed = std.sys.Tty.prompt_no_echo("Password: ", MAX_PASSWORD) catch {
         std.sys.IoError { kind, .. } => {
             let why = if kind is .Other(code) && code == 25 {
                 "no password file specified and stdin is not a terminal"
@@ -184,6 +189,8 @@ fn first_password(path: str) -> std.bytes.Bytes
             fail PasswordError { text: why }
         },
     }
+    refuse_nul(typed)?
+    typed
 }
 
 /// Binds the listening socket. An address without a host means every address.
