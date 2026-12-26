@@ -220,6 +220,9 @@ func runMutants(args []string) int {
 			out := mutantOutcome{Patch: p}
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			defer func() {
+				fmt.Fprintf(os.Stderr, "%s: %s %s\n", p.Name, outcomes[i].Verdict, strings.Join(outcomes[i].NewFailed, ","))
+			}()
 			bin := bins[p.Name]
 			if bin == "" {
 				out.Verdict = "BUILD-FAIL"
