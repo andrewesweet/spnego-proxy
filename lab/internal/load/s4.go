@@ -12,6 +12,7 @@ import (
 )
 
 func runS4(ctx context.Context, cfg *Config, res *Result) error {
+	emit(cfg, Event{Phase: "measure_start", UnixNano: time.Now().UnixNano()})
 	if cfg.Bytes < int64(cfg.Tunnels) {
 		// Very small targets still open every tunnel; the remainder is spread
 		// one byte at a time.

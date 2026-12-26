@@ -305,6 +305,7 @@ func (u *upstreamProc) snapshot(ctx context.Context) (upSnapshot, error) {
 
 type runner struct {
 	kdc          *env.KDC
+	genPID       int
 	up           *upstreamProc
 	loadgenBin   string
 	upstreamdBin string
@@ -385,11 +386,18 @@ func (r *runner) runLoadgen(ctx context.Context, cfg load.Config, onEvent func(l
 	if err != nil {
 		return nil, err
 	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start loadgen: %w", err)
 	}
+	defer stdin.Close()
+	r.genPID = cmd.Process.Pid
+	defer func() { r.genPID = 0 }()
 	var result *load.Result
 	dec := json.NewDecoder(bufio.NewReaderSize(stdout, 64*1024))
 	for {
@@ -414,6 +422,9 @@ func (r *runner) runLoadgen(ctx context.Context, cfg load.Config, onEvent func(l
 			if err := json.Unmarshal(raw, &ev); err == nil && onEvent != nil {
 				onEvent(ev)
 			}
+			if err == nil && ev.Phase == "measure_end" {
+				_, _ = io.WriteString(stdin, "ok\n")
+			}
 		case "result":
 			var res load.Result
 			if err := json.Unmarshal(raw, &res); err != nil {
@@ -433,17 +444,59 @@ func (r *runner) runLoadgen(ctx context.Context, cfg load.Config, onEvent func(l
 	return result, nil
 }
 
+// counterSnapshot is the CPU view of all four actors read at one moment.
+type counterSnapshot struct {
+	proxy    env.Usage
+	upstream upSnapshot
+	genCPU   float64
+	guest    otherCPUSample
+	took     time.Duration
+	at       time.Time
+}
+
+// snapshotCounters reads proxy, generator, upstream and guest CPU together.
+func (r *runner) snapshotCounters(ctx context.Context, proxy *env.Proxy) (counterSnapshot, error) {
+	start := time.Now()
+	var s counterSnapshot
+	s.at = start
+	var err error
+	s.proxy, err = proxy.Usage()
+	if err != nil {
+		s.took = time.Since(start)
+		return s, err
+	}
+	s.upstream, err = r.up.snapshot(ctx)
+	if err != nil {
+		s.took = time.Since(start)
+		return s, err
+	}
+	if r.genPID > 0 {
+		s.genCPU, err = env.ProcessCPUSeconds(r.genPID)
+		if err != nil {
+			s.took = time.Since(start)
+			return s, err
+		}
+	}
+	s.guest = sampleOtherCPU()
+	s.took = time.Since(start)
+	return s, nil
+}
+
 // measure wraps one fresh-proxy generator run and returns the raw pieces.
 type measurement struct {
-	gen      *load.Result
-	proxy    *env.Proxy
-	before   env.Usage
-	after    env.Usage
-	upBefore upSnapshot
-	upAfter  upSnapshot
-	wall     float64
-	elapsed  time.Duration
-	labCPU   float64 // busy CPU of the whole guest less that of outside processes
+	gen           *load.Result
+	proxy         *env.Proxy
+	before        env.Usage
+	after         env.Usage
+	upBefore      upSnapshot
+	upAfter       upSnapshot
+	wall          float64
+	elapsed       time.Duration
+	labCPU        float64 // busy CPU of the whole guest less that of outside processes
+	genCPU        float64
+	systemCPU     float64
+	unassignedCPU float64
+	counterRead   time.Duration
 }
 
 type measureOpts struct {
@@ -469,31 +522,34 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 			return nil, fmt.Errorf("warm-up: %w", err)
 		}
 	}
-	before, err := proxy.Usage()
-	if err != nil {
-		return nil, err
+	startSnap, snapErr := r.snapshotCounters(ctx, proxy)
+	if snapErr != nil {
+		return nil, snapErr
 	}
-	upBefore, err := r.up.snapshot(ctx)
-	if err != nil {
-		return nil, err
-	}
-	guestBefore := sampleOtherCPU()
 	cfg := mo.cfg
 	cfg.Target = proxy.Addr
 	start := time.Now()
-	var midUsage env.Usage
-	var midUp upSnapshot
-	var midAt time.Time
-	haveMid := false
+	var midSnap, endSnap counterSnapshot
+	var snapAtErr error
+	haveMid, haveEnd := false, false
 	gen, err := r.runLoadgen(ctx, cfg, func(ev load.Event) {
-		if ev.Phase == "measure_start" && !haveMid {
-			if u, uerr := proxy.Usage(); uerr == nil {
-				if us, serr := r.up.snapshot(ctx); serr == nil {
-					midUsage = u
-					midUp = us
-					midAt = time.Now()
-					guestBefore = sampleOtherCPU()
+		switch ev.Phase {
+		case "measure_start":
+			if !haveMid {
+				if s, serr := r.snapshotCounters(ctx, proxy); serr == nil {
+					midSnap = s
 					haveMid = true
+				} else if snapAtErr == nil {
+					snapAtErr = serr
+				}
+			}
+		case "measure_end":
+			if !haveEnd {
+				if s, serr := r.snapshotCounters(ctx, proxy); serr == nil {
+					endSnap = s
+					haveEnd = true
+				} else if snapAtErr == nil {
+					snapAtErr = serr
 				}
 			}
 		}
@@ -505,27 +561,46 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 	if err != nil && gen == nil {
 		return nil, err
 	}
-	guestAfter := sampleOtherCPU()
-	after, uerr := proxy.Usage()
-	if uerr != nil {
-		return nil, uerr
+	if snapAtErr != nil {
+		return nil, snapAtErr
 	}
-	upAfter, err2 := r.up.snapshot(ctx)
-	if err2 != nil {
-		return nil, err2
+	if !haveMid {
+		midSnap = startSnap
 	}
-	if haveMid {
-		before = midUsage
-		upBefore = midUp
+	if !haveEnd {
+		s, serr := r.snapshotCounters(ctx, proxy)
+		if serr != nil {
+			return nil, serr
+		}
+		if gen != nil {
+			s.genCPU = midSnap.genCPU + gen.ProcessCPUSeconds
+		}
+		endSnap = s
 	}
+	proxyCPU := max(0, (endSnap.proxy.CPU - midSnap.proxy.CPU).Seconds())
+	upCPU := max(0, endSnap.upstream.CPUSeconds-midSnap.upstream.CPUSeconds)
+	genCPU := max(0, endSnap.genCPU-midSnap.genCPU)
+	systemCPU := systemCPUSeconds(midSnap.guest, endSnap.guest)
+	labCPU := labCPUSeconds(midSnap.guest, endSnap.guest)
+	unassigned := max(0, systemCPU-proxyCPU-genCPU-upCPU)
 	wall := elapsed.Seconds()
 	if gen != nil && gen.WallSeconds > 0 {
 		wall = gen.WallSeconds
 	}
-	if haveMid {
-		wall = time.Since(midAt).Seconds()
+	if haveMid && haveEnd {
+		if d := endSnap.at.Sub(midSnap.at).Seconds(); d > 0 {
+			wall = d
+		}
 	}
-	return &measurement{gen: gen, proxy: proxy, before: before, after: after, upBefore: upBefore, upAfter: upAfter, wall: wall, elapsed: elapsed, labCPU: labCPUSeconds(guestBefore, guestAfter)}, err
+	counterRead := max(midSnap.took, endSnap.took)
+	return &measurement{
+		gen: gen, proxy: proxy,
+		before: midSnap.proxy, after: endSnap.proxy,
+		upBefore: midSnap.upstream, upAfter: endSnap.upstream,
+		wall: wall, elapsed: elapsed, labCPU: labCPU,
+		genCPU: genCPU, systemCPU: systemCPU, unassignedCPU: unassigned,
+		counterRead: counterRead,
+	}, err
 }
 
 func warmupProxy(ctx context.Context, addr string, n int) error {

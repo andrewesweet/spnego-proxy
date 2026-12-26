@@ -19,6 +19,8 @@ func (r *runner) runS3(ctx context.Context, c Contestant, opts Options, mask str
 	}
 	var (
 		totalProxyCPU, totalUpCPU, totalLabCPU, totalGenCPU, totalWall float64
+		totalSystemCPU, totalUnassignedCPU                             float64
+		maxCounterReadMs                                               float64
 		totalScheduled, totalSuccess, totalMissed                      int64
 		totalUnfinished, totalUpCount, totalViol                       int64
 		totalErrors                                                    ErrorsJSON
@@ -115,7 +117,7 @@ func (r *runner) runS3(ctx context.Context, c Contestant, opts Options, mask str
 		if genCPUs <= 0 {
 			genCPUs = 4
 		}
-		genShare := gen.ProcessCPUSeconds / elapsed / float64(genCPUs)
+		genShare := m.genCPU / elapsed / float64(genCPUs)
 		if genShare > maxGenShare {
 			maxGenShare = genShare
 		}
@@ -146,7 +148,13 @@ func (r *runner) runS3(ctx context.Context, c Contestant, opts Options, mask str
 		totalProxyCPU += proxyCPU
 		totalUpCPU += upCPU
 		totalLabCPU += m.labCPU
-		totalGenCPU += gen.ProcessCPUSeconds
+		totalGenCPU += m.genCPU
+		totalSystemCPU += m.systemCPU
+		totalUnassignedCPU += m.unassignedCPU
+		counterMs := float64(m.counterRead) / float64(time.Millisecond)
+		if counterMs > maxCounterReadMs {
+			maxCounterReadMs = counterMs
+		}
 		totalWall += elapsed
 		totalScheduled += gen.Scheduled
 		totalSuccess += gen.Success
@@ -182,6 +190,9 @@ func (r *runner) runS3(ctx context.Context, c Contestant, opts Options, mask str
 	row.ProxyCPU = totalProxyCPU
 	row.UpstreamCPU = totalUpCPU
 	row.LabCPU = totalLabCPU
+	row.SystemCPU = totalSystemCPU
+	row.UnassignedCPU = totalUnassignedCPU
+	row.CounterReadMs = maxCounterReadMs
 	row.GeneratorCPU = totalGenCPU
 	row.WallSeconds = totalWall
 	row.ProxyPeakBytes = peakBytes
@@ -194,6 +205,7 @@ func (r *runner) runS3(ctx context.Context, c Contestant, opts Options, mask str
 	if totalWall > 0 {
 		row.ProxyCPUShare = totalProxyCPU / totalWall / float64(opts.Budget)
 	}
+	markHelperLimited(&row)
 	return row
 }
 

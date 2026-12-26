@@ -207,7 +207,10 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 - A throughput row is void when the generator or the upstream is 70 % busy or more, because then it
   measures the helper.
 - Each result carries: errors, upstream count against generator count, generator CPU share,
-  proxy CPU share, CPU used by the whole guest (receive work can land outside the proxy), git revision, build command, tool versions.
+  proxy CPU share, system CPU for the whole guest and unassigned CPU (guest minus the known
+  processes), generator and upstream flagged `helper_limited` above 85 % of their CPUs, git
+  revision, build command, tool versions. Proxy, generator, upstream and guest CPU are read
+  together at the same two moments and the read duration is recorded.
 
 ### What the final report must not claim
 

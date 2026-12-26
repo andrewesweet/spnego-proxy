@@ -182,6 +182,10 @@ type Row struct {
 	ProxyCPU            float64            `json:"proxy_cpu_seconds"`
 	UpstreamCPU         float64            `json:"upstream_cpu_seconds"`
 	LabCPU              float64            `json:"lab_cpu_seconds"` // whole guest less outside processes
+	SystemCPU           float64            `json:"system_cpu_seconds"`
+	UnassignedCPU       float64            `json:"unassigned_cpu_seconds"`
+	CounterReadMs       float64            `json:"counter_read_ms"`
+	HelperLimited       bool               `json:"helper_limited"`
 	WallSeconds         float64            `json:"wall_seconds"`
 	Rate                float64            `json:"rate,omitempty"`
 	GitRevision         string             `json:"git_revision"`

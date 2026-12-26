@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"flag"
@@ -107,6 +108,12 @@ func main() {
 
 	res, err := load.Run(ctx, cfg)
 	if res != nil {
+		if cfg.Progress != nil {
+			cfg.Progress(load.Event{Type: "event", Phase: "measure_end", UnixNano: time.Now().UnixNano()})
+			if st, serr := os.Stdin.Stat(); serr == nil && st.Mode()&os.ModeCharDevice == 0 {
+				_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+			}
+		}
 		res.Type = "result"
 		outMu.Lock()
 		_ = enc.Encode(res)

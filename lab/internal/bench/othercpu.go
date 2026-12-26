@@ -39,6 +39,11 @@ func labCPUSeconds(start, end otherCPUSample) float64 {
 	return max(0, float64((end.busy-start.busy)-(end.ticks-start.ticks))/userHZ)
 }
 
+// systemCPUSeconds is all the CPU the whole guest used, including other processes.
+func systemCPUSeconds(start, end otherCPUSample) float64 {
+	return max(0, float64(end.busy-start.busy)/userHZ)
+}
+
 // cacheDrops counts the times somebody emptied the page cache. The host has a
 // timer that does so, and the next reads then come from the disk.
 func cacheDrops(vmstat string) int64 {

@@ -65,6 +65,9 @@ func (r *runner) fillMeasurement(row *Row, m *measurement) {
 	row.ProxyCPU = proxyCPU
 	row.UpstreamCPU = upCPU
 	row.LabCPU = m.labCPU
+	row.SystemCPU = m.systemCPU
+	row.UnassignedCPU = m.unassignedCPU
+	row.CounterReadMs = float64(m.counterRead) / float64(time.Millisecond)
 	row.WallSeconds = elapsed
 	row.Violations = viol
 	row.ProxyThreads = m.after.Threads
@@ -80,14 +83,21 @@ func (r *runner) fillMeasurement(row *Row, m *measurement) {
 	if m.gen != nil {
 		gen := m.gen
 		row.Errors = errsJSON(gen.Errors)
-		row.GeneratorCPU = gen.ProcessCPUSeconds
+		row.GeneratorCPU = m.genCPU
 		row.GenThreads = gen.Threads
 		genCPUs := gen.CPUsAllowed
 		if genCPUs <= 0 {
 			genCPUs = 4
 		}
-		row.GenCPUShare = gen.ProcessCPUSeconds / row.WallSeconds / float64(genCPUs)
+		row.GenCPUShare = m.genCPU / elapsed / float64(genCPUs)
 	}
+	markHelperLimited(row)
+}
+
+const helperFlagLimit = 0.85
+
+func markHelperLimited(row *Row) {
+	row.HelperLimited = row.GenCPUShare > helperFlagLimit || row.UpstreamShare > helperFlagLimit
 }
 
 // checkToken has MIT GSSAPI accept the newest token this row put on the wire.
@@ -368,16 +378,13 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 		invalidate(&row, "warm-up: "+err.Error())
 		return row
 	}
-	baseline, err := proxy.Usage()
+	beforeSnap, err := r.snapshotCounters(ctx, proxy)
 	if err != nil {
-		invalidate(&row, "baseline usage: "+err.Error())
+		invalidate(&row, "baseline counters: "+err.Error())
 		return row
 	}
-	upBefore, err := r.up.snapshot(ctx)
-	if err != nil {
-		invalidate(&row, "upstream snapshot: "+err.Error())
-		return row
-	}
+	baseline := beforeSnap.proxy
+	upBefore := beforeSnap.upstream
 
 	stages := append([]int(nil), r.opts.S5Stages...)
 	maxStage := 0
@@ -397,6 +404,7 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 		totalErrors   ErrorsJSON
 		genCPUSum     float64
 		genWallSum    float64
+		genCPUs       int
 		genThreadsMax int
 		maxLatencyP50 float64
 		maxLatencyP99 float64
@@ -474,6 +482,9 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 		totalErrors = addErrors(totalErrors, errsJSON(gen.Errors))
 		genCPUSum += gen.ProcessCPUSeconds
 		genWallSum += gen.WallSeconds
+		if gen.CPUsAllowed > 0 {
+			genCPUs = gen.CPUsAllowed
+		}
 		if gen.Threads > genThreadsMax {
 			genThreadsMax = gen.Threads
 		}
@@ -492,16 +503,12 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 		}
 	}
 	elapsed := time.Since(start).Seconds()
-	after, uerr := proxy.Usage()
+	afterSnap, uerr := r.snapshotCounters(ctx, proxy)
 	if uerr != nil {
 		invalidate(&row, "usage: "+uerr.Error())
 		return row
 	}
-	upAfter, err := r.up.snapshot(ctx)
-	if err != nil {
-		invalidate(&row, "upstream snapshot: "+err.Error())
-		return row
-	}
+	after, upAfter := afterSnap.proxy, afterSnap.upstream
 	tcpAfter := sampleOtherCPU()
 	overflows := tcpAfter.tcp.overflows - tcpBefore.tcp.overflows
 	if overflows < 0 {
@@ -542,15 +549,23 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 	row.UpstreamCPU = upCPU
 	row.WallSeconds = elapsed
 	row.GeneratorCPU = genCPUSum
+	systemCPU := systemCPUSeconds(beforeSnap.guest, afterSnap.guest)
+	row.SystemCPU = systemCPU
+	row.UnassignedCPU = max(0, systemCPU-proxyCPU-genCPUSum-upCPU)
+	row.CounterReadMs = float64(max(beforeSnap.took, afterSnap.took)) / float64(time.Millisecond)
 	row.ProxyCPUShare = proxyCPU / elapsed / float64(budget)
 	upCPUs := upAfter.CPUsAllowed
 	if upCPUs <= 0 {
 		upCPUs = 4
 	}
 	row.UpstreamShare = upCPU / elapsed / float64(upCPUs)
-	if genWallSum > 0 {
-		row.GenCPUShare = genCPUSum / genWallSum / 4
+	if genCPUs <= 0 {
+		genCPUs = 4
 	}
+	if elapsed > 0 {
+		row.GenCPUShare = genCPUSum / elapsed / float64(genCPUs)
+	}
+	markHelperLimited(&row)
 	row.GenThreads = genThreadsMax
 	row.UpstreamThreads = upAfter.Threads
 	row.ProxyPeakBytes = after.CgroupPeak
@@ -628,16 +643,12 @@ func (r *runner) runS5burst(ctx context.Context, c Contestant, budget int, mask 
 		return row
 	}
 	defer func() { _ = proxy.Stop() }()
-	baseline, err := proxy.Usage()
+	beforeSnap, err := r.snapshotCounters(ctx, proxy)
 	if err != nil {
-		invalidate(&row, "baseline usage: "+err.Error())
+		invalidate(&row, "baseline counters: "+err.Error())
 		return row
 	}
-	upBefore, err := r.up.snapshot(ctx)
-	if err != nil {
-		invalidate(&row, "upstream snapshot: "+err.Error())
-		return row
-	}
+	baseline, upBefore := beforeSnap.proxy, beforeSnap.upstream
 	cfg := load.Config{
 		Mode:        load.ModeS5burst,
 		Target:      proxy.Addr,
@@ -663,16 +674,12 @@ func (r *runner) runS5burst(ctx context.Context, c Contestant, budget int, mask 
 	if gerr != nil {
 		invalidate(&row, "loadgen: "+gerr.Error())
 	}
-	after, uerr := proxy.Usage()
+	afterSnap, uerr := r.snapshotCounters(ctx, proxy)
 	if uerr != nil {
 		invalidate(&row, "usage: "+uerr.Error())
 		return row
 	}
-	upAfter, err := r.up.snapshot(ctx)
-	if err != nil {
-		invalidate(&row, "upstream snapshot: "+err.Error())
-		return row
-	}
+	after, upAfter := afterSnap.proxy, afterSnap.upstream
 	tcpAfter := sampleOtherCPU()
 	overflows := tcpAfter.tcp.overflows - tcpBefore.tcp.overflows
 	if overflows < 0 {
@@ -722,6 +729,10 @@ func (r *runner) runS5burst(ctx context.Context, c Contestant, budget int, mask 
 	row.UpstreamCPU = upCPU
 	row.GeneratorCPU = gen.ProcessCPUSeconds
 	row.WallSeconds = elapsed
+	systemCPU := systemCPUSeconds(beforeSnap.guest, afterSnap.guest)
+	row.SystemCPU = systemCPU
+	row.UnassignedCPU = max(0, systemCPU-proxyCPU-gen.ProcessCPUSeconds-upCPU)
+	row.CounterReadMs = float64(max(beforeSnap.took, afterSnap.took)) / float64(time.Millisecond)
 	if elapsed > 0 {
 		row.ProxyCPUShare = proxyCPU / elapsed / float64(budget)
 		upCPUs := upAfter.CPUsAllowed
@@ -729,8 +740,13 @@ func (r *runner) runS5burst(ctx context.Context, c Contestant, budget int, mask 
 			upCPUs = 4
 		}
 		row.UpstreamShare = upCPU / elapsed / float64(upCPUs)
-		row.GenCPUShare = gen.ProcessCPUSeconds / elapsed / 4
+		genCPUs := gen.CPUsAllowed
+		if genCPUs <= 0 {
+			genCPUs = 4
+		}
+		row.GenCPUShare = gen.ProcessCPUSeconds / elapsed / float64(genCPUs)
 	}
+	markHelperLimited(&row)
 	row.ProxyThreads = after.Threads
 	row.GenThreads = gen.Threads
 	row.UpstreamThreads = upAfter.Threads
@@ -748,6 +764,9 @@ const startupSamples = 5
 
 func (r *runner) runS8(ctx context.Context, c Contestant, budget int, mask string, block, order int) Row {
 	row := r.initRow("S8", block, order, c, budget, mask)
+	guestStart := time.Now()
+	guestBefore := sampleOtherCPU()
+	guestBeforeTook := time.Since(guestStart)
 	upBefore, err := r.up.snapshot(ctx)
 	if err != nil {
 		invalidate(&row, "upstream snapshot: "+err.Error())
@@ -849,6 +868,12 @@ func (r *runner) runS8(ctx context.Context, c Contestant, budget int, mask strin
 	row.UpstreamCPU = upAfter.CPUSeconds - upBefore.CPUSeconds
 	row.WallSeconds = totalElapsed
 	row.ProxyCPU = p2Usage.CPU.Seconds()
+	guestEnd := time.Now()
+	guestAfter := sampleOtherCPU()
+	guestAfterTook := time.Since(guestEnd)
+	row.SystemCPU = systemCPUSeconds(guestBefore, guestAfter)
+	row.UnassignedCPU = max(0, row.SystemCPU-row.ProxyCPU-row.UpstreamCPU)
+	row.CounterReadMs = float64(max(guestBeforeTook, guestAfterTook)) / float64(time.Millisecond)
 	row.ProxyThreads = p2Usage.Threads
 	row.ProxyPeakBytes = p2Usage.CgroupPeak
 	row.ProxyPSSBytes = p2Usage.PSS
@@ -866,6 +891,7 @@ func (r *runner) runS8(ctx context.Context, c Contestant, budget int, mask strin
 	if totalElapsed > 0 && row.UpstreamCPU > 0 {
 		row.UpstreamShare = row.UpstreamCPU / totalElapsed / float64(upCPUs)
 	}
+	markHelperLimited(&row)
 	row.Metrics["startup_ms"] = medianOf(starts)
 	row.Metrics["shutdown_idle_ms"] = idleMs
 	row.Metrics["shutdown_loaded_ms"] = loadedMs

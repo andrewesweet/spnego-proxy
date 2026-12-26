@@ -119,3 +119,32 @@ func procFDs(pid int) int {
 	}
 	return len(entries)
 }
+
+// ProcessCPUSeconds reads user plus system CPU for a process from /proc.
+func ProcessCPUSeconds(pid int) (float64, error) {
+	if pid <= 0 {
+		return 0, errors.New("invalid pid")
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, err
+	}
+	s := string(data)
+	end := strings.LastIndexByte(s, ')')
+	if end < 0 || end+2 >= len(s) {
+		return 0, errors.New("malformed process stat")
+	}
+	fields := strings.Fields(s[end+1:])
+	if len(fields) < 15 {
+		return 0, errors.New("short process stat")
+	}
+	var ticks int64
+	for _, i := range []int{11, 12, 13, 14} { // utime, stime, cutime, cstime
+		n, err := strconv.ParseInt(fields[i], 10, 64)
+		if err != nil {
+			return 0, err
+		}
+		ticks += n
+	}
+	return float64(ticks) / 100.0, nil
+}
