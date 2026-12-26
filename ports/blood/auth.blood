@@ -76,12 +76,17 @@ pub fn read_password(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { 
         let octal = "0${mode >> 6}${(mode >> 3) & 7}${mode & 7}"
         fail PasswordError { text: "password file has insecure permissions $octal; must not be accessible by group or others (e.g. 0600)" }
     }
-    let out = std.bytes.Bytes.with_capacity(MAX_PASSWORD)
-    while out.len() < MAX_PASSWORD {
-        let n = std.sys.Fs.read_some_max(fd, mut out, MAX_PASSWORD - out.len()) catch {
+    let out = std.bytes.Bytes.with_capacity(MAX_PASSWORD + 1)
+    // One byte more than allowed shows that the file is too long.
+    while out.len() <= MAX_PASSWORD {
+        let n = std.sys.Fs.read_some_max(fd, mut out, MAX_PASSWORD + 1 - out.len()) catch {
             std.sys.IoError { kind, .. } => fail PasswordError { text: "failed to read password file: ${io_text(kind)}" },
         }
         if n == 0 { break }
+    }
+    if out.len() > MAX_PASSWORD {
+        out.zeroize()
+        fail PasswordError { text: "password file is larger than $MAX_PASSWORD bytes" }
     }
     trim_line_end(mut out)
     refuse_nul(out)?

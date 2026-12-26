@@ -51,6 +51,8 @@ pub struct Wire {
     /// is not the obvious one.
     pub read_waits: u8 = 0
     pub write_waits: u8 = 0
+    /// Since when the peer has taken nothing of what a tunnel holds for it.
+    stuck_since: Option<u64> = .None
 }
 
 pub fn Wire.new() -> Wire { Wire { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() } }
@@ -58,6 +60,12 @@ pub fn Wire.new() -> Wire { Wire { rx: std.bytes.Bytes.new(), tx: std.bytes.Byte
 pub fn Wire.is_open(w: Wire) -> bool { w.fd >= 0 }
 
 pub fn Wire.waiting(w: Wire) -> u64 { w.tx.len() - w.sent }
+
+/// Notes how a write to one side of a tunnel went. `moved` says that some bytes got out.
+fn Wire.note_write(mut w: Wire, moved: bool, now: u64) {
+    let owes = w.waiting() > 0 || (w.finish && !w.fin)
+    if !owes { w.stuck_since = .None } else if moved || w.stuck_since is .None { w.stuck_since = .Some(now) }
+}
 
 /// Drops the bytes that have been sent once they are at least half of the
 /// buffer, so that it stays small and moving the rest stays cheap.
@@ -243,6 +251,28 @@ pub fn Session.progress(mut s: Session, now: u64) {
     if s.phase is .Exchange | .Tunnel { s.mark = now }
 }
 
+/// Which sides of a session took bytes, or the end of the stream.
+@derive(Copy)
+pub struct Taken { pub server: bool, pub client: bool }
+
+/// Called after each attempt to write to both sides.
+pub fn Session.wrote(mut s: Session, taken: Taken, now: u64) {
+    if taken.server || (taken.client && s.phase is .Tunnel) { s.progress(now) }
+    if s.phase is .Tunnel {
+        s.server.note_write(taken.server, now)
+        s.client.note_write(taken.client, now)
+    }
+}
+
+/// The start of the wait that `-idle-timeout` limits. A side that takes nothing
+/// ends the tunnel even while the other direction moves.
+fn Session.quiet_since(s: Session) -> u64 {
+    let since = s.mark
+    if s.server.stuck_since is .Some(t) { since = std.num.min(since, t) }
+    if s.client.stuck_since is .Some(t) { since = std.num.min(since, t) }
+    since
+}
+
 /// When [[Session.expire]] is due, if at all. The event loop times a dial itself.
 pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
     let limit = match s.phase {
@@ -253,7 +283,8 @@ pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
         .Tunnel => cfg.idle_timeout,
         .Closing => if s.client.fin { LINGER } else { 0 },
     }
-    if limit == 0 { .None } else { .Some(s.mark + limit) }
+    if limit == 0 { return .None }
+    .Some((if s.phase is .Tunnel { s.quiet_since() } else { s.mark }) + limit)
 }
 
 /// The wait that [[Session.deadline]] limits has lasted too long.

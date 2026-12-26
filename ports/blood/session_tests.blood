@@ -231,6 +231,34 @@ test "a stalled reader stops the other side and then ends both directions" {
     }
 }
 
+test "a side that takes nothing ends the tunnel although the other direction moves" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
+        for server_stalls in [true, false] {
+            let s = open_tunnel()
+            // Long after the start, so that the wait begins with the first byte that is stuck.
+            let start = 100 * SECOND
+            s.progress(start)
+            if server_stalls { s.client.rx.push_str("stuck") } else { s.server.rx.push_str("stuck") }
+            for step in 0..3 {
+                let now = start + step * 100 * MS
+                s.progress(now)
+                if server_stalls { s.server.rx.push_byte('a') } else { s.client.rx.push_byte('a') }
+                assert s.drive(cfg, false, now) is .Nothing
+                let moving = if server_stalls { drain(mut s.client) } else { drain(mut s.server) }
+                assert moving == "a"
+                s.wrote(Taken { server: !server_stalls, client: server_stalls }, now)
+                assert s.deadline(cfg) is .Some(due) && due == start + cfg.idle_timeout
+            }
+            // One byte that gets out starts the wait again.
+            let later = start + 250 * MS
+            if server_stalls { s.server.sent += 1 } else { s.client.sent += 1 }
+            s.wrote(Taken { server: server_stalls, client: !server_stalls }, later)
+            assert s.deadline(cfg) is .Some(due) && due == later + cfg.idle_timeout
+        }
+    }
+}
+
 test "the end of one direction leaves the other one open" {
     let cfg = test_config("")
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
@@ -670,5 +698,22 @@ test "an empty line before a request is ignored" {
         let next = after_one_exchange(cfg)
         next.client.rx.push_str("\r\n$GET_TWO")
         assert next.drive(cfg, false, 0) is .Probe
+    }
+}
+
+test "a refused HEAD request gets no body" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let host = "Host: a.example\r\n"
+        for fields in ["", "${host}Content-Length: 1\r\nContent-Length: 2\r\n", "${host}Bad Name: x\r\n"] {
+            for method in ["HEAD", "GET"] {
+                let s = client_says("$method http://a.example/ HTTP/1.1\r\n$fields\r\n")
+                assert s.drive(cfg, false, 0) is .Nothing
+                let got = drain(mut s.client)
+                assert got.starts_with("HTTP/1.1 400 ") && got.contains("Content-Length: ")
+                assert got.ends_with("\r\n\r\n") == (method == "HEAD")
+                assert s.client.fin
+            }
+        }
     }
 }

@@ -191,6 +191,33 @@ test "a TLS peer that never reads cannot hold the tunnel open" {
     }
 }
 
+test "a TLS peer that sends but never reads cannot hold the tunnel open" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
+        let r = new_rig()?
+        r.client.tx.resize(32 * 1024 * 1024, 'x')
+        let quiet: u64 = 0
+        for _ in 0..100_000 {
+            quiet = if flush(mut r.client) { 0 } else { quiet + 1 }
+            if quiet == 3 { break }
+            r.turn()
+        }
+        assert r.l.slots[0].session.server.waiting() > 0
+        for step in 1..=3 {
+            assert r.is_live()
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 100 * MS.to_i64() })
+            say(mut r.peer, "a")
+            let _ = relay(mut r.inner, mut r.outer, READ_SIZE)
+            r.turn()
+            if step < 3 {
+                let _ = read_wire(mut r.client)
+                assert r.client.rx.len() == step
+            }
+        }
+        assert !r.is_live()
+        r.end()
+    }
+}
+
 test "bytes in the middle of a TLS record keep the tunnel open" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
         let r = new_rig()?

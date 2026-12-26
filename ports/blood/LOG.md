@@ -53,6 +53,7 @@ Blood 0.0.23. Newest entries last. The final report compares this log with the o
 | Shutdown waited for a blocked name lookup: 19.5 s with `-drain-timeout 2s`, now 2.0 s | the adviser's review, by reading; measured here |
 | TLS reads or writes that wait for the other direction could spin or stall; a zero byte in a password hid which password was refused | the adviser's review, by reading; not reproduced |
 | No `Date` added to a response without one, an unsolicited 101 passed on, a body in the error for a HEAD request | the second review of the contract; the lab cases showed all three |
+| A tunnel stayed open while one side took nothing, as long as the other direction moved; both own tests of a stalled reader had a silent reverse direction | a new lab case with a TLS upstream that sends and never reads |
 | Lane tests over loopback TCP failed under load | repeated runs; they now use Unix socket pairs |
 
 ## Proofs
