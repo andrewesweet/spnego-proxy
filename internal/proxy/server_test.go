@@ -477,7 +477,7 @@ func TestRequestAdmissionDropsBufferedRequestAfterCancellation(t *testing.T) {
 				if req := s.readNextRequest(1); req != nil {
 					t.Fatalf("admitted buffered request after cancellation: %s", req.URL)
 				}
-			} else if req, reroute := s.nextDirectRequest("example.test", "example.test:80", 1); req != nil || reroute {
+			} else if req, reroute := s.nextDirectRequest(server, newHeadReader(server), "example.test", "example.test:80", 1); req != nil || reroute {
 				t.Fatalf("admitted buffered direct request after cancellation: request=%v, reroute=%v", req, reroute)
 			}
 		})

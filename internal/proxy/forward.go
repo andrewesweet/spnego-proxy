@@ -349,11 +349,19 @@ func (s *ClientSession) readNextRequest(iter int) *http.Request {
 // relayViaUpstream forwards one plain-HTTP request through the upstream
 // proxy and relays the response to the client. The upstream connection is
 // lazy-dialled on the first such request and the SPNEGO-authenticated
-// connection is reused on subsequent ones (RFC 4559 §5). It reports whether
+// connection is reused on subsequent ones (RFC 4559 §5) while it is open and
+// silent; otherwise a new one is dialled and authenticated. It reports whether
 // the client connection may carry a further request; false means it must be
 // closed, either because of an error or because a side signalled close.
 func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 	injectForwardingHeaders(req, s.clientAddr, s.cfg.Forwarding)
+	if s.proxyConn != nil {
+		if err := checkReusable(s.proxyConn.Conn, s.upstreamReader); err != nil {
+			logNotReusable(err, s.clientAddr, s.cfg.Upstream)
+			_ = s.proxyConn.Close()
+			s.proxyConn = nil
+		}
+	}
 	if s.proxyConn == nil {
 		conn := s.dialAndAuthUpstream(req)
 		if conn == nil {

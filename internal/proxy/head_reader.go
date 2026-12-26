@@ -130,9 +130,14 @@ func (r *headReader) readLine() ([]byte, error) {
 	}
 }
 
+// Buffered returns the number of bytes received and not yet read.
+func (r *headReader) Buffered() int {
+	return r.Reader.Buffered() + len(r.src.pushed)
+}
+
 // unread puts p in front of the bytes not yet read.
 func (r *headReader) unread(p []byte) {
-	buffered, _ := r.Peek(r.Buffered())
+	buffered, _ := r.Peek(r.Reader.Buffered())
 	p = append(p, buffered...)
 	r.src.pushed = append(p, r.src.pushed...)
 	r.Reset(&r.src)
