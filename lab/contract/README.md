@@ -20,7 +20,7 @@ One JSON object per case:
 
 Client steps: `send` (`text` or `base64`), `expect` (status, status_line,
 header assertions, exact body, trailers, `connect` for a 2xx CONNECT with no
-HTTP body), `expect_raw` (`until`/`n`/`eof` + exact `text`/`base64`),
+HTTP body), `expect_raw` (`until`/`n`/`eof` + exact `text`/`base64`; `until` alone only checks that the marker arrives),
 `read_exact`, `read_until_eof`, `half_close`, `close`, `wait`, `expect_closed`,
 `expect_no_data`.
 
