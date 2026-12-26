@@ -124,7 +124,7 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 | S4 | bulk tunnels, 16, bidirectional | CPU s per GiB relayed, both directions counted; GiB/s |
 | S5 | 0, 100, 500 idle tunnels, then 1,000 with -max-conns 0 | MiB in use when idle (PSS) and when loaded (PSS, cgroup); memory per tunnel, threads and probe latency reported only |
 | S6 | 64 slow readers beside S1 load | p99 of the fast clients |
-| S7 | overload: 0.5x to 2x the proxy's own capacity, then back | throughput at 2x over that of the best step; recovery time (errors and p99 per step reported) |
+| S7 | overload: 0.5x to 2x the proxy's own saturation rate, then back | throughput at 2x over that of the best step; recovery time (errors and p99 per step reported) |
 | S8 | start to first 200, median of five starts, login included | ms; time from SIGTERM to exit reported only |
 | B1 | build: clean, no-op, one-line change, dev and release | s, peak MiB, binary bytes |
 
@@ -139,7 +139,13 @@ stopped by the compiler, violated in a model, caught in running code, false alar
   `-rate-s1` and `-rate-s2` freeze the rates, so that every session of one race offers the same load.
   Fixed-rate comparisons use one absolute rate for all: half the slowest capacity. S7 is the
   exception. A trial run on 26 December measured Rust and Blood at about six times Go's capacity, so
-  twice the slowest capacity overloads only Go. S7 searches each proxy's capacity in every session.
+  twice the slowest capacity overloads only Go. S7 takes the median of three closed-loop runs of each
+  proxy in every session. The capacity above has a latency limit, and in the first race one slow
+  second set it for Rust at 61,280 req/s when the closed loop reached 138,000.
+- Socket buffers are limited to 1 MiB each way. With Linux's 6 and 4 MiB, bulk runs of the first race
+  reached the kernel's limit on TCP memory 10 times, for 35 s in all. The kernel then dropped segments,
+  and a proxy waited 200 ms or more for each retransmission. A run in which TCP reaches that limit is
+  discarded. Every row also records retransmission timeouts and refused connections (listener queue full).
 - Generator: one small Go program, open loop, latency from the intended start, HDR-style
   buckets, body bytes verified, errors by class. Requests carry the
   ordinary client headers. Cross-checked against oha in closed loop, because at a fixed rate oha

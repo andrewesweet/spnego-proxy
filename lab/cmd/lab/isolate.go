@@ -114,6 +114,22 @@ func loopbackUp() error {
 	return nil
 }
 
+// limitSocketBuffers keeps bulk traffic out of the kernel's limit on TCP memory.
+// Linux lets every socket grow to 6 MiB in and 4 MiB out, and the limit is one
+// for the whole machine. Bulk runs reached it: the kernel then dropped segments,
+// and whichever proxy was running waited 200 ms or more for each retransmission.
+func limitSocketBuffers() error {
+	if os.Getenv(netEnv) != "private" {
+		return nil // these settings would be the host's own
+	}
+	for name, value := range map[string]string{"tcp_rmem": "4096 131072 1048576", "tcp_wmem": "4096 16384 1048576"} {
+		if err := os.WriteFile("/proc/sys/net/ipv4/"+name, []byte(value), 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // addDelay makes every packet on the private loopback take half of rtt, so the
 // client, the proxy and the upstream seem to be on different machines. It
 // refuses to touch the host's own loopback.

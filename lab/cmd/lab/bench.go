@@ -83,6 +83,10 @@ func runBench(args []string) int {
 	}
 	defer unlock()
 
+	if err := limitSocketBuffers(); err != nil {
+		fmt.Fprintln(os.Stderr, "bench:", err)
+		return 1
+	}
 	if *rtt > 0 {
 		if err := addDelay(*rtt); err != nil {
 			fmt.Fprintln(os.Stderr, "bench:", err)

@@ -265,9 +265,6 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	if scenarioSet["S6"] && fixedRate("S1") <= 0 {
 		needS1Cap = true
 	}
-	if scenarioSet["S7"] { // twice a rate is an overload only for the proxy it was measured on
-		needS1Cap = true
-	}
 	var s1Caps map[string]float64
 	var s1Slowest float64
 	if needS1Cap {
@@ -309,9 +306,15 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 		}
 	}
 	if scenarioSet["S7"] {
-		capacities["S7"] = s1Caps
+		// Twice a rate is an overload only for the proxy it was measured on.
+		capacities["S7"] = map[string]float64{}
 		for _, c := range opts.Contestants {
-			r.progressf("S7 %s capacity %.0f req/s", c.Name, s1Caps[c.Name])
+			rate, err := r.findSaturation(ctx, c)
+			if err != nil {
+				return nil, err
+			}
+			capacities["S7"][c.Name] = rate
+			r.progressf("S7 %s saturates at %.0f req/s", c.Name, rate)
 		}
 	}
 
@@ -333,21 +336,22 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 			}
 			for attempt := 0; ; attempt++ {
 				rows := make([]Row, 0, len(order))
-				disturbed, drops := 0.0, int64(0)
+				rerun, other, drops, pressures := false, 0.0, int64(0), int64(0)
 				for pos, name := range order {
 					rate := rates[sc]
 					if sc == "S7" {
-						rate = s1Caps[name]
+						rate = capacities["S7"][name]
 					}
 					row := r.runScenario(ctx, sc, byName[name], opts, mask, rate, block, pos)
 					row.Attempt = attempt
-					disturbed = max(disturbed, row.OtherCPUCores)
+					rerun = rerun || row.disturbed()
+					other = max(other, row.OtherCPUCores)
 					drops += row.CacheDrops
+					pressures += row.TCPPressures
 					rows = append(rows, row)
 				}
 				// Rerun the whole block, in its order, so that every pair is
 				// taken under the same conditions.
-				rerun := disturbed > maxOtherCores || drops > 0
 				for _, row := range rows {
 					row.Discarded = rerun
 					status := "valid"
@@ -358,7 +362,7 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 						}
 					}
 					if rerun {
-						status += fmt.Sprintf(" DISCARD block, other_cpu=%.2f cache_drops=%d", disturbed, drops)
+						status += fmt.Sprintf(" DISCARD block, other_cpu=%.2f cache_drops=%d tcp_pressures=%d", other, drops, pressures)
 					}
 					allRows = append(allRows, row)
 					if err := writeJSONLine(rowsFile, row); err != nil {
@@ -437,9 +441,22 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 		invalidate(&row, "unknown scenario")
 	}
 	after := sampleOtherCPU()
-	row.OtherCPUCores, row.CacheDrops = otherCores(before, after), after.drops-before.drops
+	row.disturbance(before, after)
 	r.applyWindows(ctx, &row, winStart, time.Now())
 	return row
+}
+
+func (row *Row) disturbance(before, after otherCPUSample) {
+	row.OtherCPUCores = otherCores(before, after)
+	row.CacheDrops = after.drops - before.drops
+	row.TCPPressures = after.tcp.pressures - before.tcp.pressures
+	row.TCPTimeouts = after.tcp.timeouts - before.tcp.timeouts
+	row.ListenOverflows = after.tcp.overflows - before.tcp.overflows
+}
+
+// disturbed says whether something other than the proxy may have decided the run.
+func (row *Row) disturbed() bool {
+	return row.OtherCPUCores > maxOtherCores || row.CacheDrops > 0 || row.TCPPressures > 0
 }
 
 func (r *runner) applyWindows(ctx context.Context, row *Row, t0, t1 time.Time) {

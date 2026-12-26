@@ -149,6 +149,9 @@ type Row struct {
 	Attempt             int                `json:"attempt"`         // 0 for the block's first run
 	OtherCPUCores       float64            `json:"other_cpu_cores"` // Linux other processes plus Windows other work
 	CacheDrops          int64              `json:"cache_drops"`     // times the page cache was emptied during the run
+	TCPPressures        int64              `json:"tcp_pressures"`   // times TCP reached the kernel's memory limit
+	TCPTimeouts         int64              `json:"tcp_timeouts"`    // retransmission timeouts
+	ListenOverflows     int64              `json:"listen_overflows"`
 	WindowsWatched      bool               `json:"windows_watched"`
 	WindowsOtherCores   float64            `json:"windows_other_cores"`
 	WindowsMinFreeBytes int64              `json:"windows_min_free_bytes"`

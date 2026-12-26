@@ -16,6 +16,7 @@ type otherCPUSample struct {
 	ticks int64
 	busy  int64 // the whole guest
 	drops int64 // page-cache drops since boot
+	tcp   tcpCounters
 	at    time.Time
 }
 
@@ -28,7 +29,7 @@ type procStat struct {
 // machine total. The kernel's network softirq work appears in the total but not
 // always in a process, so subtraction blamed our own traffic on others.
 func sampleOtherCPU() otherCPUSample {
-	return otherCPUSample{ticks: otherTicks(readProcs(), os.Getpid()), busy: busyTicks(), drops: cacheDrops(readFile("/proc/vmstat")), at: time.Now()}
+	return otherCPUSample{ticks: otherTicks(readProcs(), os.Getpid()), busy: busyTicks(), drops: cacheDrops(readFile("/proc/vmstat")), tcp: readTCPCounters(readFile("/proc/net/netstat")), at: time.Now()}
 }
 
 // labCPUSeconds is all the CPU the guest used for this run: proxy, helpers and
@@ -48,6 +49,44 @@ func cacheDrops(vmstat string) int64 {
 		}
 	}
 	return 0
+}
+
+// tcpCounters are the network namespace's own, so they count only this run.
+type tcpCounters struct {
+	pressures int64 // times TCP reached the kernel's memory limit, which drops segments
+	timeouts  int64 // retransmission timeouts, each a pause of 200 ms or more
+	overflows int64 // connections refused because a listener's queue was full
+}
+
+func readTCPCounters(netstat string) tcpCounters {
+	var names []string
+	for line := range strings.Lines(netstat) {
+		rest, ok := strings.CutPrefix(line, "TcpExt: ")
+		if !ok {
+			continue
+		}
+		if names == nil {
+			names = strings.Fields(rest)
+			continue
+		}
+		var c tcpCounters
+		for i, v := range strings.Fields(rest) {
+			if i >= len(names) {
+				break
+			}
+			n, _ := strconv.ParseInt(v, 10, 64)
+			switch names[i] {
+			case "TCPMemoryPressures":
+				c.pressures = n
+			case "TCPTimeouts":
+				c.timeouts = n
+			case "ListenOverflows":
+				c.overflows = n
+			}
+		}
+		return c
+	}
+	return tcpCounters{}
 }
 
 func readFile(path string) string {

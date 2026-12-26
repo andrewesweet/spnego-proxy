@@ -139,8 +139,6 @@ func (r *runner) runS3(ctx context.Context, c Contestant, opts Options, mask str
 			row.Metrics[d.name+"_lab_cpu_sec_per_gib"] = labPerGiB
 			row.Metrics[d.name+"_gib_per_s"] = gibPerS
 			if genShare >= helperLimit || upShare >= helperLimit {
-				delete(row.Metrics, d.name+"_cpu_sec_per_gib")
-				delete(row.Metrics, d.name+"_lab_cpu_sec_per_gib")
 				delete(row.Metrics, d.name+"_gib_per_s")
 				row.Metrics[d.name+"_helper_limited"] = 1
 			}

@@ -45,6 +45,10 @@ func runSelftest(args []string) int {
 		return 1
 	}
 	defer unlock()
+	if err := limitSocketBuffers(); err != nil {
+		fmt.Fprintln(os.Stderr, "selftest:", err)
+		return 1
+	}
 
 	ctx := context.Background()
 	root := findLabRoot(mustGetwd())

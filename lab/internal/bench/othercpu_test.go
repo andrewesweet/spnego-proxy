@@ -91,3 +91,31 @@ func TestOtherCoresSeesOnlyOutsiders(t *testing.T) {
 		t.Errorf("outside burner missed: %.2f against %.2f", withOutsider, base)
 	}
 }
+
+func TestReadTCPCounters(t *testing.T) {
+	const netstat = "TcpExt: SyncookiesSent ListenOverflows TCPTimeouts TCPMemoryPressures TCPMemoryPressuresChrono\n" +
+		"TcpExt: 1 5244 7943 10 34656\nIpExt: InNoRoutes TCPTimeouts\nIpExt: 0 9\n"
+	want := tcpCounters{pressures: 10, timeouts: 7943, overflows: 5244}
+	if got := readTCPCounters(netstat); got != want {
+		t.Errorf("readTCPCounters = %+v, want %+v", got, want)
+	}
+	if got := readTCPCounters(""); got != (tcpCounters{}) {
+		t.Errorf("readTCPCounters of nothing = %+v", got)
+	}
+}
+
+func TestDisturbed(t *testing.T) {
+	for name, row := range map[string]Row{
+		"other processes":  {OtherCPUCores: 1.1},
+		"page cache":       {CacheDrops: 1},
+		"TCP memory limit": {TCPPressures: 1},
+	} {
+		if !row.disturbed() {
+			t.Errorf("%s: not disturbed", name)
+		}
+	}
+	// These may be the proxy's own doing, so they are reported and count.
+	if calm := (&Row{OtherCPUCores: 0.9, TCPTimeouts: 3, ListenOverflows: 2}); calm.disturbed() {
+		t.Error("a retransmission alone discards the run")
+	}
+}

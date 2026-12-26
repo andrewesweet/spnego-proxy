@@ -82,7 +82,7 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 				}
 				rate := fmt.Sprintf("%.0f", rates[sc])
 				if sc == "S7" {
-					rate = "own capacity"
+					rate = "own saturation"
 				}
 				fmt.Fprintf(&b, "| %s | %s | %.0f | %s |\n", sc, c.Name, cap, rate)
 			}

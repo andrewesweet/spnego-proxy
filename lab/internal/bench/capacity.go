@@ -21,16 +21,16 @@ func (r *runner) capacityTrial(ctx context.Context, scenario string, c Contestan
 		invalidate(&row, "capacity search not defined for scenario")
 	}
 	after := sampleOtherCPU()
-	row.OtherCPUCores, row.CacheDrops = otherCores(before, after), after.drops-before.drops
+	row.disturbance(before, after)
 	r.applyWindows(ctx, &row, winStart, time.Now())
-	if row.OtherCPUCores > maxOtherCores || row.CacheDrops > 0 {
+	if row.disturbed() {
 		row.Discarded = true
 	}
 	p99 := row.Metrics["p99_ms"]
 	pass := row.Valid && !row.Discarded && p99 > 0 && p99 < 10.0
 	reason := row.InvalidReason
 	if row.Valid && row.Discarded {
-		reason = fmt.Sprintf("discarded: other processes used %.2f cores (limit 1.0), page cache emptied %d times", row.OtherCPUCores, row.CacheDrops)
+		reason = fmt.Sprintf("discarded: other processes used %.2f cores (limit 1.0), page cache emptied %d times, TCP at its memory limit %d times", row.OtherCPUCores, row.CacheDrops, row.TCPPressures)
 	} else if row.Valid && !pass {
 		reason = fmt.Sprintf("p99 %.3f ms >= 10 ms", p99)
 	}
@@ -182,6 +182,32 @@ func (r *runner) findCapacity(ctx context.Context, scenario string, c Contestant
 		return 0, trials, busy
 	}
 	return 0, trials, fmt.Errorf("%s %s: capacity candidate did not confirm", scenario, c.Name)
+}
+
+// findSaturation is the median throughput of three closed-loop runs. The capacity
+// that findCapacity returns has a latency limit, and one slow second can halve
+// it: in a race session it left Rust with room to spare at twice the "capacity".
+func (r *runner) findSaturation(ctx context.Context, c Contestant) (float64, error) {
+	var rates []float64
+	for range 3 {
+		_, row, err := undisturbed(func() (CapacityTrial, Row) {
+			before, start := sampleOtherCPU(), time.Now()
+			row := r.runS1(ctx, c, r.opts.Budget, "A", 0, 2*r.opts.CapacityDuration, 0, 0)
+			row.disturbance(before, sampleOtherCPU())
+			r.applyWindows(ctx, &row, start, time.Now())
+			return CapacityTrial{Discarded: row.disturbed(), Reason: fmt.Sprintf("other processes used %.2f cores", row.OtherCPUCores)}, row
+		}, func() error { return r.waitForCalm(ctx) })
+		if err != nil {
+			return 0, fmt.Errorf("S7 %s: %w", c.Name, err)
+		}
+		rate := row.Metrics["throughput_rps"]
+		if !row.Valid || rate <= 0 {
+			return 0, fmt.Errorf("S7 %s: no saturation rate: %s", c.Name, row.InvalidReason)
+		}
+		rates = append(rates, rate)
+	}
+	median, _, _ := medianValues(rates)
+	return median, nil
 }
 
 // undisturbed repeats a trial until other work on the host leaves it alone.
