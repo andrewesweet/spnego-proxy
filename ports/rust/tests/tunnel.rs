@@ -126,7 +126,7 @@ async fn a_reader_that_stops_ends_both_directions() {
     let mut t = tunnel(Some(IDLE), 64);
     // Nobody reads at the server's end, so this fills the tunnel and then waits.
     let start = Instant::now();
-    let failed = t.client.write_all(&[7; 1 << 20]).await;
+    let failed = t.client.write_all(&vec![7; 1 << 20]).await;
     assert!(failed.is_err());
     assert!(start.elapsed() < IDLE * 2);
     assert!(matches!(t.relay.await.unwrap(), End::Idle));
@@ -136,7 +136,7 @@ async fn a_reader_that_stops_ends_both_directions() {
 async fn a_stalled_reader_ends_the_tunnel_even_when_the_other_direction_is_busy() {
     let mut t = tunnel(Some(IDLE), 64);
     let (mut client_read, mut client_write) = tokio::io::split(t.client);
-    let stuck = tokio::spawn(async move { client_write.write_all(&[7; 1 << 16]).await });
+    let stuck = tokio::spawn(async move { client_write.write_all(&vec![7; 1 << 16]).await });
     let start = Instant::now();
     let mut byte = [0];
     while t.server.write_all(b"x").await.is_ok() && client_read.read_exact(&mut byte).await.is_ok()
@@ -330,7 +330,7 @@ async fn over_tls_the_end_of_one_side_is_a_close_notify() {
 async fn a_tls_peer_that_stopped_reading_cannot_hold_the_tunnel_open() {
     let (mut client, _server, relay) = tls_tunnel(4096, |far| far).await;
     let start = Instant::now();
-    let _ = client.write_all(&[7; 1 << 16]).await;
+    let _ = client.write_all(&vec![7; 1 << 16]).await;
     let _ = client.shutdown().await;
     assert!(matches!(relay.await.unwrap(), End::Idle));
     assert!(start.elapsed() < IDLE * 2);
@@ -359,7 +359,7 @@ async fn a_tls_record_slower_than_the_timeout_arrives_whole() {
     let (mut client, mut server, relay) = tls_tunnel(1 << 16, slow_wire).await;
     let start = Instant::now();
     // The largest record TLS allows.
-    pass(&mut server, &mut client, &[9; 16 * 1024]).await;
+    pass(&mut server, &mut client, &vec![9; 16 * 1024]).await;
     assert!(start.elapsed() > IDLE * 10);
     assert!(!relay.is_finished());
 }
