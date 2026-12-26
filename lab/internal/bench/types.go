@@ -195,28 +195,29 @@ type Row struct {
 
 // CapacityTrial is one capacity-search or confirmation attempt.
 type CapacityTrial struct {
-	Scenario            string  `json:"scenario"`
-	Contestant          string  `json:"contestant"`
-	Block               int     `json:"block"` // 0 for search/confirm
-	Rate                float64 `json:"rate"`
-	Pass                bool    `json:"pass"`
-	Reason              string  `json:"reason,omitempty"`
-	P99Ms               float64 `json:"p99_ms"`
-	P50Ms               float64 `json:"p50_ms"`
-	Success             int64   `json:"success"`
-	Scheduled           int64   `json:"scheduled"`
-	Errors              int64   `json:"errors"`
-	Missed              int64   `json:"missed"`
-	Unfinished          int64   `json:"unfinished"`
-	Duration            float64 `json:"duration_seconds"`
-	GenCPUShare         float64 `json:"generator_cpu_share"`
-	UpstreamShare       float64 `json:"upstream_cpu_share"`
-	ProxyCPUShare       float64 `json:"proxy_cpu_share"`
-	OtherCPUCores       float64 `json:"other_cpu_cores"`
-	CacheDrops          int64   `json:"cache_drops"`
-	WindowsOtherCores   float64 `json:"windows_other_cores"`
-	WindowsMinFreeBytes int64   `json:"windows_min_free_bytes"`
-	Discarded           bool    `json:"discarded"`
+	Scenario            string     `json:"scenario"`
+	Contestant          string     `json:"contestant"`
+	Block               int        `json:"block"` // 0 for search/confirm
+	Rate                float64    `json:"rate"`
+	Pass                bool       `json:"pass"`
+	Reason              string     `json:"reason,omitempty"`
+	P99Ms               float64    `json:"p99_ms"`
+	P50Ms               float64    `json:"p50_ms"`
+	Success             int64      `json:"success"`
+	Scheduled           int64      `json:"scheduled"`
+	Errors              int64      `json:"errors"`
+	ErrorClasses        ErrorsJSON `json:"error_classes"`
+	Missed              int64      `json:"missed"`
+	Unfinished          int64      `json:"unfinished"`
+	Duration            float64    `json:"duration_seconds"`
+	GenCPUShare         float64    `json:"generator_cpu_share"`
+	UpstreamShare       float64    `json:"upstream_cpu_share"`
+	ProxyCPUShare       float64    `json:"proxy_cpu_share"`
+	OtherCPUCores       float64    `json:"other_cpu_cores"`
+	CacheDrops          int64      `json:"cache_drops"`
+	WindowsOtherCores   float64    `json:"windows_other_cores"`
+	WindowsMinFreeBytes int64      `json:"windows_min_free_bytes"`
+	Discarded           bool       `json:"discarded"`
 }
 
 // Summary is the result of a bench run.

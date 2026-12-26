@@ -3,6 +3,7 @@ package bench
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestUndisturbedNeverReportsInterferenceAsFailure(t *testing.T) {
@@ -74,5 +75,72 @@ func TestOverloadShare(t *testing.T) {
 		if got := overloadShare(tc.steps); got != tc.want {
 			t.Errorf("overloadShare(%v) = %g, want %g", tc.steps, got, tc.want)
 		}
+	}
+}
+
+func TestSearchCapacityNeedsConfirmedRateAndDoubleUpperFail(t *testing.T) {
+	const limit = 1550.0
+	capDur, confirmDur := time.Millisecond, 2*time.Millisecond
+	fullPass := map[float64]int{}
+	fullFail := map[float64]int{}
+	probe := func(rate float64, dur time.Duration, label string) (CapacityTrial, error) {
+		pass := rate <= limit
+		if dur == confirmDur {
+			if pass {
+				fullPass[rate]++
+			} else {
+				fullFail[rate]++
+			}
+		}
+		return CapacityTrial{Pass: pass, Rate: rate}, nil
+	}
+	got, err := searchCapacity(probe, 2000, 64000, capDur, confirmDur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got <= 0 || got > limit {
+		t.Fatalf("capacity = %g, limit %g", got, limit)
+	}
+	if fullPass[got] == 0 {
+		t.Fatalf("returned rate %g was never confirmed", got)
+	}
+	upperOK := false
+	for rate, n := range fullFail {
+		if rate > got && rate <= got*1.1+1e-9 && n >= 2 {
+			upperOK = true
+		}
+	}
+	if !upperOK {
+		t.Fatalf("no upper rate within 10%% above %g failed twice: %v", got, fullFail)
+	}
+}
+
+func TestSearchCapacitySearchesUpAfterConfirmFailure(t *testing.T) {
+	const limit = 1050.0
+	capDur, confirmDur := time.Millisecond, 2*time.Millisecond
+	failedOnce := false
+	confirmed := map[float64]bool{}
+	probe := func(rate float64, dur time.Duration, label string) (CapacityTrial, error) {
+		pass := rate <= limit
+		if dur == confirmDur {
+			if pass {
+				confirmed[rate] = true
+			}
+			if !failedOnce && rate >= 1000 {
+				failedOnce = true
+				pass = false
+			}
+		}
+		return CapacityTrial{Pass: pass, Rate: rate}, nil
+	}
+	got, err := searchCapacity(probe, 2000, 64000, capDur, confirmDur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got <= 1000 {
+		t.Fatalf("capacity = %g, did not search up after stepping down", got)
+	}
+	if !confirmed[got] {
+		t.Fatalf("capacity %g was not confirmed", got)
 	}
 }

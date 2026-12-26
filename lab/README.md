@@ -45,6 +45,10 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   and reads it at 32 KiB/s. A slow reader that finishes early, errors, or is not held back
   invalidates the row. Holding back is proved by blocked writes counted at the upstream. The
   headline is p99 of the fast clients; proxy peak memory is reported too.
+- Capacity search accepts a maximum only between a confirmed rate and a rate at most 10 % higher
+  that failed twice; after a failed confirmation it steps down, then searches up again once a
+  lower rate is confirmed. No untried rate is reported as a limit. `capacity.jsonl` keeps every
+  error class beside totals.
 - S7 steps open-loop S1 load through 0.5x, 1x, 1.5x and 2x the slowest contestant's S1
   capacity, then back to 0.5x. Arrivals use up to 512 connections; one that finds no free
   connection within 50 ms is counted as not_offered and dropped by the generator. Each step

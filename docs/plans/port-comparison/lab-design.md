@@ -145,7 +145,10 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 - Windows' own load is sampled once a second beside every run and counts towards the discard rule.
   Free Windows memory under 500 MiB is a warning in the report.
 - Capacity: highest offered rate held with p99 < 10 ms, zero errors, no missed arrivals and no
-  unfinished requests. Found by step search, then confirmed by separate 30 s runs. It sets the
+  unfinished requests. Found by step search, then confirmed by separate 30 s runs. A maximum
+  counts only between a confirmed rate and a rate at most 10 % higher that failed twice. After a
+  failed confirmation the search steps down and searches up again once a lower rate is confirmed;
+  no untried rate is reported as a limit and capacity.jsonl keeps every error class. It sets the
   fixed rate and is reported; it is found once, so it has no interval and wins nothing. S1max does.
   A capacity step disturbed by other processes is repeated once the host is quiet again. After six
   disturbed attempts the search stops with an error, because interference says nothing about a proxy.
