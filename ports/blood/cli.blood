@@ -153,6 +153,7 @@ pub fn Options.parse(args: Vec<str>) -> Options fails { FlagError } {
         } else {
             let n = parse_number(kind, text) catch {
                 std.Malformed { .. } => fail .Bad("invalid value ${quoted(text)} for flag -$name: parse error"),
+                std.Overflow {} => fail .Bad("invalid value ${quoted(text)} for flag -$name: value out of range"),
             }
             o.set_number(name, n)
         }
@@ -174,12 +175,12 @@ fn parse_switch(s: str) -> Option<bool> {
     }
 }
 
-fn parse_number(kind: Kind, s: str) -> i64 fails { std.Malformed } {
+fn parse_number(kind: Kind, s: str) -> i64 fails { std.Malformed, std.Overflow } {
     if kind is .Duration { parse_duration(s)? } else { parse_integer(s)? }
 }
 
 /// A whole number with an optional sign, and in base 16, 8 or 2 with `0x`, `0o` or `0b`.
-fn parse_integer(s: str) -> i64 fails { std.Malformed } {
+fn parse_integer(s: str) -> i64 fails { std.Malformed, std.Overflow } {
     let negative = s.starts_with("-")
     let digits = if negative || s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
     let low = std.text.ascii_lower_str(digits)
@@ -189,12 +190,9 @@ fn parse_integer(s: str) -> i64 fails { std.Malformed } {
         8 => if low.starts_with("0o") { 2 } else { 1 },
         _ => 0,
     }
-    let n = std.bytes.parse_u64(low, radix, mut at) catch {
-        std.Malformed { .. } => fail std.Malformed { at },
-        std.Overflow {} => fail std.Malformed { at },
-    }
-    if at != low.len() || n > 9_223_372_036_854_775_807 { fail std.Malformed { at } }
-    if negative { -n.to_i64() } else { n.to_i64() }
+    let n = std.bytes.parse_u64(low, radix, mut at)?
+    if at != low.len() { fail std.Malformed { at } }
+    signed(negative, n)?
 }
 
 fn Options.set_switch(mut o: Options, name: str, on: bool) {

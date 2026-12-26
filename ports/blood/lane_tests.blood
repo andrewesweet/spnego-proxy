@@ -242,3 +242,22 @@ test "a loop whose poller fails gives its connections and their places back" {
         r.end()
     }
 }
+
+/// How many events the loop would wake up for now.
+fn Rig.woken(mut r: Rig) -> u64 needs { std.sys.Poll } {
+    std.sys.Poll.wait(mut r.l.poller, mut r.ready, .Some(0)) ?? 0
+}
+
+test "only the first free place wakes the loops" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
+        let r = new_rig()?
+        r.hub.config.max_conns = 1
+        // The house is full, and a loop that found it full counts itself out again.
+        let _ = r.hub.active.fetch_add(1, .SeqCst)
+        r.l.give_back(r.hub)
+        assert r.woken() == 0
+        r.l.give_back(r.hub)
+        assert r.woken() == 1
+        r.end()
+    }
+}

@@ -1,0 +1,975 @@
+namespace proxy
+
+priv fn h1_make_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+priv fn h1_req(raw: str) -> Head fails { HeadError } {
+    let b = h1_make_bytes(raw)
+    Head.request(b.view_of())?
+}
+
+priv fn h1_resp(raw: str) -> Head fails { HeadError } {
+    let b = h1_make_bytes(raw)
+    Head.response(b.view_of())?
+}
+
+priv fn h1_req_cl_head(value: str) -> Head fails { HeadError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: ")
+    b.push_str(value)
+    b.push_str("\r\n\r\n")
+    Head.request(b.view_of())?
+}
+
+priv fn h1_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn h1_body_refused(framing: Framing, input: [u8]) -> bool {
+    let b = Body.new(framing, false)
+    let out = std.bytes.Bytes.new()
+    let took = b.relay(input, mut out) catch { BadBody {} => return true }
+    let _ = took
+    false
+}
+
+priv fn h1_push_hex(mut out: std.bytes.Bytes, n: u64, upper: bool) {
+    let zero: u8 = '0'
+    let upper_a: u8 = 'A'
+    let lower_a: u8 = 'a'
+    let shift: u64 = 60
+    while shift > 0 && (n >> shift) == 0 {
+        shift -= 4
+    }
+    loop {
+        let d: u64 = (n >> shift) & 15
+        let c: u8 = if d < 10 {
+            zero + d.to_u8()
+        } else if upper {
+            upper_a + (d - 10).to_u8()
+        } else {
+            lower_a + (d - 10).to_u8()
+        }
+        out.push_byte(c)
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+priv fn h1_encode_chunked(body: [u8], cap: u64, upper: bool, extra: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let first = true
+    while at < body.len {
+        let n = std.num.min(cap, body.len - at)
+        h1_push_hex(mut out, n, upper)
+        if first && extra { out.push_str(";ext=foo") }
+        out.push_str("\r\n")
+        out.push_bytes(body[at..at + n])
+        out.push_str("\r\n")
+        at += n
+        first = false
+    }
+    out.push_str("0\r\n")
+    if extra { out.push_str("X-Checksum: abc123\r\n") }
+    out.push_str("\r\n")
+    out
+}
+
+/// Decodes complete data chunks from the bytes; a terminating zero chunk is optional.
+priv fn h1_decode_chunks(bytes: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < bytes.len {
+        let size: u64 = 0
+        let digits: u64 = 0
+        let line_end = false
+        while at < bytes.len && !line_end {
+            let c = bytes[at]
+            at += 1
+            if c == '\r' {
+                if at >= bytes.len || bytes[at] != '\n' { return .None }
+                at += 1
+                line_end = true
+            } else if c is ';' | ' ' | '\t' {
+                while at < bytes.len && bytes[at] != '\r' { at += 1 }
+                if at >= bytes.len || bytes[at] != '\r' { return .None }
+                at += 1
+                if at >= bytes.len || bytes[at] != '\n' { return .None }
+                at += 1
+                line_end = true
+            } else {
+                let v: u64 = 0
+                if c >= '0' && c <= '9' {
+                    v = (c - '0').to_u64()
+                } else if c >= 'a' && c <= 'f' {
+                    v = (c - 'a').to_u64() + 10
+                } else if c >= 'A' && c <= 'F' {
+                    v = (c - 'A').to_u64() + 10
+                } else {
+                    return .None
+                }
+                if digits >= 16 { return .None }
+                size = size * 16 + v
+                digits += 1
+            }
+        }
+        if !line_end || digits == 0 { return .None }
+        if size == 0 { break }
+        if size > bytes.len - at { return .None }
+        out.push_bytes(bytes[at..at + size])
+        at += size
+        if at + 2 > bytes.len { return .None }
+        if bytes[at] != '\r' || bytes[at + 1] != '\n' { return .None }
+        at += 2
+    }
+    .Some(out.into_vec())
+}
+
+priv fn h1_same_after_split(expected: [u8], input: [u8], framing: Framing, rechunk: bool, mut t: std.Tape) -> bool {
+    let one = Body.new(framing, rechunk)
+    let one_out = std.bytes.Bytes.new()
+    let one_took = one.relay(input, mut one_out) catch { BadBody {} => return false }
+    let many = Body.new(framing, rechunk)
+    let many_out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let total: u64 = 0
+    while pos < input.len {
+        let chunk = std.num.min(t.uint_span(1, 19), input.len - pos)
+        let took = many.relay(input[pos..pos + chunk], mut many_out) catch { BadBody {} => return false }
+        total += took
+        pos += chunk
+    }
+    if total != one_took { return false }
+    if one.done != many.done { return false }
+    if !h1_bytes_equal(one_out.view_of(), expected) { return false }
+    if !h1_bytes_equal(one_out.view_of(), many_out.view_of()) { return false }
+    if !h1_bytes_equal(one.trailer_bytes(), many.trailer_bytes()) { return false }
+    if one.done {
+        let extra = many.relay(b"after", mut many_out) catch { BadBody {} => return false }
+        if extra != 0 { return false }
+        if !h1_bytes_equal(one_out.view_of(), many_out.view_of()) { return false }
+    }
+    true
+}
+
+fn h1_head_request_survives(bytes: [u8]) -> bool {
+    let _ = head_end(bytes, 0)
+    let _ = leading_blank(bytes)
+    let h = Head.request(bytes) catch { HeadError.Malformed | HeadError.BadField => return true }
+    let _ = h.count("host")
+    let _ = h.find("HOST")
+    let _ = h.members("connection")
+    let _ = h.text(h.first)
+    let _ = h.bytes(h.second)
+    let _ = h.method_is("GET")
+    let _ = h.passed_through("px")
+    let _ = h.wants_close()
+    let _ = h.expects_continue()
+    let _ = h.hops()
+    let _ = try h.content_length()
+    let _ = try h.request_framing()
+    let _ = try Target.of(h)
+    true
+}
+
+fn h1_head_response_survives(bytes: [u8]) -> bool {
+    let _ = head_end(bytes, 0)
+    let h = Head.response(bytes) catch { HeadError.Malformed | HeadError.BadField => return true }
+    let _ = h.count("content-length")
+    let _ = h.members("transfer-encoding")
+    let _ = h.text(h.third)
+    let _ = h.find("content-type")
+    let _ = h.wants_close()
+    let _ = try h.content_length()
+    let _ = try h.response_framing(false)
+    let _ = try h.response_framing(true)
+    true
+}
+
+fn h1_mutated_head(mut t: std.Tape) -> Vec<u8> {
+    let which = t.pick(4)
+    let template: str = if which == 0 {
+        "GET / HTTP/1.1\r\nHost: example.com\r\nX-List: a, b\r\n\r\n"
+    } else if which == 1 {
+        "POST http://example.com:8080/p?q=1 HTTP/1.1\r\nHost: other\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"
+    } else if which == 2 {
+        "HTTP/1.1 200 OK\r\nX-Fold: a\r\n b\r\nContent-Length: 5\r\n\r\n"
+    } else {
+        "HTTP/1.0 204 No Content\r\nX: y\r\n\r\n"
+    }
+    let src: Vec<u8> = std.bytes.of_str(template)
+    let ops = t.uint_span(1, 4)
+    let i: u64 = 0
+    while i < ops {
+        let cur = src.len()
+        let kind = t.pick(5)
+        if kind == 0 && cur > 0 {
+            let at = t.uint_span(0, cur - 1)
+            src[at] = t.uint_span(0, 255).to_u8()
+        } else if kind == 1 && cur > 0 {
+            let cut = t.uint_span(0, cur)
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(src.view_of()[0..cut])
+            src = b.into_vec()
+        } else if kind == 2 {
+            let at = t.uint_span(0, cur)
+            let val = t.uint_span(0, 255).to_u8()
+            let b = std.bytes.Bytes.new()
+            let j: u64 = 0
+            while j < cur {
+                if j == at { b.push_byte(val) }
+                b.push_byte(src[j])
+                j += 1
+            }
+            if at == cur { b.push_byte(val) }
+            src = b.into_vec()
+        } else if kind == 3 && cur > 0 {
+            let at = t.uint_span(0, cur - 1)
+            src[at] = t.uint_span(0, 255).to_u8()
+        } else {
+            src.push(t.uint_span(0, 255).to_u8())
+        }
+        i += 1
+    }
+    src
+}
+
+priv fn h1_chunk_round_trip(body: [u8], cap: u64, upper: bool, extra: bool, mut t: std.Tape) -> bool {
+    let enc = h1_encode_chunked(body, cap, upper, extra)
+    enc.push_str("TAIL")
+    let b = Body.new(.Chunked, true)
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let total: u64 = 0
+    while pos < enc.len() {
+        let chunk = std.num.min(t.uint_span(1, 11), enc.len() - pos)
+        let took = b.relay(enc.view_range(pos, pos + chunk), mut out) catch { BadBody {} => return false }
+        total += took
+        pos += chunk
+    }
+    if !b.done || !b.may_end() { return false }
+    if total != enc.len() - 4 { return false }
+    let decoded = h1_decode_chunks(out.view_of())
+    match decoded {
+        .Some(got) => h1_bytes_equal(got.view_of(), body),
+        .None => false,
+    }
+}
+
+test "request heads parse methods targets versions and fields" {
+    let h = h1_req("GET /path?q=1 HTTP/1.1\r\nHost: example.com\r\nX-One:   a  \r\nX-Empty:\r\nX-Tab: a\tb\r\n\r\n")?
+    assert h.minor == 1
+    assert h.status == 0
+    assert h.method_is("GET")
+    assert !h.method_is("get")
+    assert h.bytes(h.first).eq("GET")
+    assert h.text(h.second) == "/path?q=1"
+    assert h.text(h.third) == "HTTP/1.1"
+    assert h.fields.len() == 4
+    match h.find("HOST") {
+        .Some(f) => assert h.text(f.value) == "example.com",
+        .None => assert false,
+    }
+    assert h.find("missing") is .None
+    assert h.count("host") == 1
+    assert h.count("x-one") == 1
+    assert h.count("missing") == 0
+    let one = h.fields[1]
+    assert h.text(one.name) == "X-One"
+    assert h.text(one.value) == "a"
+    assert h.named(one, "x-one")
+    let empty = h.fields[2]
+    assert h.text(empty.name) == "X-Empty"
+    assert h.text(empty.value) == ""
+    let tab = h.fields[3]
+    assert h.text(tab.value) == "a\tb"
+
+    let old = h1_req("GET /old HTTP/1.0\r\nHost: old.example\r\n\r\n")?
+    assert old.minor == 0
+    assert old.text(old.second) == "/old"
+    let later = h1_req("GET /new HTTP/1.9\r\nHost: new.example\r\n\r\n")?
+    assert later.minor == 1
+    let weird = h1_req("M-SEARCH * HTTP/1.1\r\nHost: ssdp.example\r\n\r\n")?
+    assert weird.minor == 1
+    assert weird.method_is("M-SEARCH")
+    assert weird.text(weird.second) == "*"
+}
+
+test "response heads parse status lines and reasons" {
+    let r = h1_resp("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n")?
+    assert r.status == 200
+    assert r.minor == 1
+    assert !r.method_is("GET")
+    assert r.bytes(r.first).eq("HTTP/1.1")
+    assert r.text(r.second) == "200"
+    assert r.text(r.third) == "OK"
+    assert r.count("content-length") == 1
+
+    let old = h1_resp("HTTP/1.0 404 Not Found\r\n\r\n")?
+    assert old.status == 404
+    assert old.minor == 0
+    assert old.text(old.third) == "Not Found"
+
+    let no_reason = h1_resp("HTTP/1.1 204\r\n\r\n")?
+    assert no_reason.status == 204
+    assert no_reason.text(no_reason.third) == ""
+    assert no_reason.fields.len() == 0
+
+    let spaced = h1_resp("HTTP/1.1 200 \r\n\r\n")?
+    assert spaced.status == 200
+    assert spaced.text(spaced.third) == ""
+
+    let custom = h1_resp("HTTP/1.1 999 Custom Reason\r\n\r\n")?
+    assert custom.status == 999
+    assert custom.text(custom.third) == "Custom Reason"
+
+    let later = h1_resp("HTTP/1.9 200 OK\r\n\r\n")?
+    assert later.minor == 1
+    assert later.status == 200
+}
+
+test "LF-only heads parse and leading blank lines are refused" {
+    let req = h1_req("GET /lf HTTP/1.1\nHost: lf.example\nX-A: b\n\n")?
+    assert req.text(req.second) == "/lf"
+    assert req.text(req.third) == "HTTP/1.1"
+    match req.find("host") {
+        .Some(f) => assert req.text(f.value) == "lf.example",
+        .None => assert false,
+    }
+    assert req.count("x-a") == 1
+
+    let resp = h1_resp("HTTP/1.1 200 OK\nContent-Type: text/plain\nContent-Length: 0\n\n")?
+    assert resp.status == 200
+    assert resp.text(resp.third) == "OK"
+    assert resp.count("content-type") == 1
+
+    let mixed = h1_req("GET /m HTTP/1.1\r\nHost: mixed.example\n\n")?
+    assert mixed.text(mixed.second) == "/m"
+    assert mixed.count("host") == 1
+
+    assert (try Head.request(b"\r\nGET / HTTP/1.1\r\n\r\n")) is .Err(.Malformed)
+    assert (try Head.request(b"\nGET / HTTP/1.1\r\n\r\n")) is .Err(.Malformed)
+}
+
+test "bad request methods targets and versions are refused" {
+    let refused = [
+        "GET\r\n\r\n",
+        "GET /\r\n\r\n",
+        "GET  / HTTP/1.1\r\n\r\n",
+        " / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1 extra\r\n\r\n",
+        "GET / HTTP/2.0\r\n\r\n",
+        "GET / HTTP/1.x\r\n\r\n",
+        "GET / http/1.1\r\n\r\n",
+        "GET / HTTP/1.11\r\n\r\n",
+        "GET / HTTP/1.1 \r\n\r\n",
+        "GET /a b HTTP/1.1\r\n\r\n",
+        "GET /a\tb HTTP/1.1\r\n\r\n",
+        "GE(T) / HTTP/1.1\r\n\r\n",
+        "G@T / HTTP/1.1\r\n\r\n",
+        "GET /a\rb HTTP/1.1\r\n\r\n",
+    ]
+    for raw in refused {
+        let r = try h1_req(raw)
+        assert r is .Err(.Malformed)
+    }
+    assert (try Head.request(b"G\x00T / HTTP/1.1\r\n\r\n")) is .Err(.Malformed)
+    assert (try Head.request(b"GET /a\x00b HTTP/1.1\r\n\r\n")) is .Err(.Malformed)
+    assert (try Head.request(b"GE\rT / HTTP/1.1\r\n\r\n")) is .Err(.Malformed)
+    assert (try Head.request(b"GET /a\x7fb HTTP/1.1\r\n\r\n")) is .Err(.Malformed)
+}
+
+test "bad response status lines and reasons are refused" {
+    let refused = [
+        "HTTP/1.1 20 OK\r\n\r\n",
+        "HTTP/1.1 2000 OK\r\n\r\n",
+        "HTTP/1.1 099 Low\r\n\r\n",
+        "HTTP/1.1 000 None\r\n\r\n",
+        "HTTP/1.1 2x0 OK\r\n\r\n",
+        "HTTX/1.1 200 OK\r\n\r\n",
+        "HTTP/2.0 200 OK\r\n\r\n",
+        "HTTP/1.1 200OK\r\n\r\n",
+        "HTTP/1.1 200\tOK\r\n\r\n",
+        " HTTP/1.1 200 OK\r\n\r\n",
+        "HTTP/1.1  200 OK\r\n\r\n",
+        "HTTP/1.1 200 OK\x01\r\n\r\n",
+    ]
+    for raw in refused {
+        let r = try h1_resp(raw)
+        assert r is .Err(.Malformed)
+    }
+    assert (try Head.response(b"HTTP/1.1 200 O\x00K\r\n\r\n")) is .Err(.Malformed)
+    assert (try Head.response(b"HTTP/1.1 200 O\rK\r\n\r\n")) is .Err(.Malformed)
+    assert (try Head.response(b"HTTP/1.1 200 O\x7fK\r\n\r\n")) is .Err(.Malformed)
+}
+
+test "bad field lines are refused and response colon whitespace is stripped" {
+    assert (try h1_req("GET / HTTP/1.1\r\nNoColon\r\n\r\n")) is .Err(.Malformed)
+    assert (try h1_resp("HTTP/1.1 200 OK\r\nNoColon\r\n\r\n")) is .Err(.Malformed)
+    assert (try h1_req("GET / HTTP/1.1\r\nHost : x\r\n\r\n")) is .Err(.BadField)
+    assert (try h1_req("GET / HTTP/1.1\r\nHost\t: x\r\n\r\n")) is .Err(.BadField)
+    assert (try h1_resp("HTTP/1.1 200 OK\r\nX(Bad): v\r\n\r\n")) is .Err(.BadField)
+    assert (try h1_resp("HTTP/1.1 200 OK\r\n: v\r\n\r\n")) is .Err(.BadField)
+    assert (try h1_resp("HTTP/1.1 200 OK\r\nX@Y: v\r\n\r\n")) is .Err(.BadField)
+    assert (try Head.request(b"GET / HTTP/1.1\r\nX\x00: v\r\n\r\n")) is .Err(.BadField)
+    assert (try Head.response(b"HTTP/1.1 200 OK\r\nX\x00: v\r\n\r\n")) is .Err(.BadField)
+
+    // Request folded lines are refused; response folded lines are joined.
+    assert (try h1_req("GET / HTTP/1.1\r\nX-A: one\r\n two\r\n\r\n")) is .Err(.Malformed)
+    assert (try h1_req("GET / HTTP/1.1\r\n continuation\r\n\r\n")) is .Err(.Malformed)
+    assert (try h1_req("GET / HTTP/1.1\r\nX-A: one\r\n\ttwo\r\n\r\n")) is .Err(.Malformed)
+    assert (try h1_resp("HTTP/1.1 200 OK\r\n folded\r\n\r\n")) is .Err(.Malformed)
+
+    let folded = h1_resp("HTTP/1.1 200 OK\r\nX-Fold: a\r\n b\r\nContent-Length: 0\r\n\r\n")?
+    match folded.find("x-fold") {
+        .Some(f) => {
+            let v = folded.text(f.value)
+            assert v.contains("a") && v.contains("b")
+            assert !v.contains("\r") && !v.contains("\n")
+        },
+        .None => assert false,
+    }
+
+    let spaced = h1_resp("HTTP/1.1 200 OK\r\nContent-Type : text/plain\r\nX-Space \t : v\r\n\r\n")?
+    match spaced.find("content-type") {
+        .Some(f) => {
+            assert spaced.text(f.name) == "Content-Type"
+            assert spaced.text(f.value) == "text/plain"
+        },
+        .None => assert false,
+    }
+    match spaced.find("X-SPACE") {
+        .Some(f) => {
+            assert spaced.text(f.name) == "X-Space"
+            assert spaced.text(f.value) == "v"
+        },
+        .None => assert false,
+    }
+}
+
+test "control octets in field values are refused" {
+    assert (try Head.request(b"GET / HTTP/1.1\r\nX: a\rb\r\n\r\n")) is .Err(.BadField)
+    assert (try Head.request(b"GET / HTTP/1.1\r\nX: a\x00b\r\n\r\n")) is .Err(.BadField)
+    assert (try Head.request(b"GET / HTTP/1.1\r\nX: a\x07b\r\n\r\n")) is .Err(.BadField)
+    assert (try Head.request(b"GET / HTTP/1.1\r\nX: a\x7fb\r\n\r\n")) is .Err(.BadField)
+    assert (try Head.response(b"HTTP/1.1 200 OK\r\nX: a\rb\r\n\r\n")) is .Err(.BadField)
+    assert (try Head.response(b"HTTP/1.1 200 OK\r\nX: a\x00b\r\n\r\n")) is .Err(.BadField)
+    assert (try Head.response(b"HTTP/1.1 200 OK\r\nX: a\x07b\r\n\r\n")) is .Err(.BadField)
+    assert (try Head.response(b"HTTP/1.1 200 OK\r\nX: a\x7fb\r\n\r\n")) is .Err(.BadField)
+
+    // Obs-text above 0x7f is kept in values.
+    let b = std.bytes.Bytes.new()
+    b.push_str("GET / HTTP/1.1\r\nX-Raw: a")
+    b.push_byte(0xFF)
+    b.push_str("b\r\n\r\n")
+    let h = Head.request(b.view_of())?
+    match h.find("x-raw") {
+        .Some(f) => {
+            let raw = h.bytes(f.value)
+            assert raw.len == 3 && raw[0] == 'a' && raw[1] == 0xFF && raw[2] == 'b'
+            let text = h.text(f.value)
+            assert text.len() == 5 && text.starts_with("a") && text.ends_with("b")
+        },
+        .None => assert false,
+    }
+}
+
+test "header names are tokens and header lookup ignores case" {
+    let valid: str = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    for c in valid.chars() {
+        assert is_token_byte(c.to_u8())
+    }
+    let invalid: str = " ()/:=@[]{}<>?,\"\\\t\r\n"
+    for c in invalid.chars() {
+        assert !is_token_byte(c.to_u8())
+    }
+    assert !is_token_byte(0)
+    assert !is_token_byte(127)
+    assert is_token(b"GET")
+    assert !is_token(b"")
+    assert !is_token(b"GET /")
+    assert is_token_byte('!')
+    assert !is_token_byte('(')
+}
+
+test "list members split comma fields trim and lowercase" {
+    let h = h1_req("GET / HTTP/1.1\r\nX-List: Foo, BAR ,, baz\r\nX-List: Qux\r\n\r\n")?
+    let m = h.members("x-list")
+    assert m.len() == 4
+    assert m[0] == "foo"
+    assert m[1] == "bar"
+    assert m[2] == "baz"
+    assert m[3] == "qux"
+    assert h.members("missing").len() == 0
+    let empty = h1_req("GET / HTTP/1.1\r\nX-List: , ,\r\n\r\n")?
+    assert empty.members("x-list").len() == 0
+    let mixed = h1_req("GET / HTTP/1.1\r\nx-list: A,b\r\n\r\n")?
+    assert mixed.members("X-LIST").len() == 2
+}
+
+test "decimal reads digits only and content length agrees across fields" {
+    assert decimal("0")? == 0
+    assert decimal("042")? == 42
+    assert decimal("999999999999999999")? == 999999999999999999
+    for bad in ["", "-1", "+1", " 1", "1 ", "1a", "1.0", "9223372036854775808"] {
+        let r = try decimal(bad)
+        assert r.is_err()
+    }
+
+    let none_h = h1_req("GET / HTTP/1.1\r\n\r\n")?
+    assert (none_h.content_length()?) is .None
+    let five = h1_req("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\n")?
+    assert (five.content_length()?) is .Some(n) && n == 5
+    let zero = h1_req("POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n")?
+    assert (zero.content_length()?) is .Some(n) && n == 0
+    let padded = h1_req("POST / HTTP/1.1\r\nContent-Length:  042 \r\n\r\n")?
+    assert (padded.content_length()?) is .Some(n) && n == 42
+    let comma = h1_req("POST / HTTP/1.1\r\nContent-Length: 5, 5\r\n\r\n")?
+    assert (comma.content_length()?) is .Some(n) && n == 5
+    let duplicate = h1_req("POST / HTTP/1.1\r\nContent-Length: 5\r\ncontent-length: 5\r\n\r\n")?
+    assert (duplicate.content_length()?) is .Some(n) && n == 5
+
+    let conflict = h1_req("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 7\r\n\r\n")?
+    let rc = try conflict.content_length()
+    assert rc is .Err(.BadLength)
+    for value in ["not-a-number", "-1", "+5", "0x05", "3.14", "", "5,6", "5,,5", "18446744073709551616"] {
+        let h = h1_req_cl_head(value)?
+        let r = try h.content_length()
+        assert r is .Err(.BadLength)
+    }
+}
+
+test "request framing accepts one consistent chunked or length coding" {
+    for raw in [
+        "GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+        "GET / HTTP/1.0\r\nHost: x\r\n\r\n",
+    ] {
+        let h = h1_req(raw)?
+        assert (h.request_framing()?) is .Empty
+    }
+    for raw in [
+        "POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: 5, 5\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: 5\r\ncontent-length: 5\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: 005\r\n\r\n",
+    ] {
+        let h = h1_req(raw)?
+        let f = h.request_framing()?
+        assert f is .Length(n) && n == 5
+    }
+    for raw in [
+        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "POST / HTTP/1.1\r\nTransfer-Encoding:  Chunked \r\n\r\n",
+        "POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\nContent-Length: 100\r\n\r\n",
+    ] {
+        let h = h1_req(raw)?
+        assert (h.request_framing()?) is .Chunked
+    }
+}
+
+test "request framing refuses bad codings and lengths" {
+    for raw in [
+        "POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
+        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
+        "POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
+        "POST / HTTP/1.1\r\nTransfer-Encoding:\r\n\r\n",
+        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked;q=1\r\n\r\n",
+    ] {
+        let h = h1_req(raw)?
+        let r = try h.request_framing()
+        assert r is .Err(.BadCoding)
+    }
+    for raw in [
+        "POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: 0x05\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: abc\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 7\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: 5, 6\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: 18446744073709551616\r\n\r\n",
+    ] {
+        let h = h1_req(raw)?
+        let r = try h.request_framing()
+        assert r is .Err(.BadLength)
+    }
+}
+
+test "response framing treats head no-content and not-modified as empty" {
+    let close = h1_resp("HTTP/1.1 200 OK\r\n\r\n")?
+    assert (close.response_framing(false)?) is .UntilClose
+    let five = h1_resp("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")?
+    let f5 = five.response_framing(false)?
+    assert f5 is .Length(n) && n == 5
+    let equal = h1_resp("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n")?
+    let fe = equal.response_framing(false)?
+    assert fe is .Length(n) && n == 5
+    let comma = h1_resp("HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\n")?
+    let fc = comma.response_framing(false)?
+    assert fc is .Length(n) && n == 5
+    let zero = h1_resp("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?
+    assert (zero.response_framing(false)?) is .Empty
+    let chunked = h1_resp("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n")?
+    assert (chunked.response_framing(false)?) is .Chunked
+
+    for status in ["HTTP/1.1 100 Continue", "HTTP/1.1 101 Switching Protocols", "HTTP/1.1 199 Custom", "HTTP/1.1 204 No Content", "HTTP/1.1 304 Not Modified"] {
+        let raw = "${status}\r\nContent-Length: 5\r\n\r\n"
+        let h = h1_resp(raw)?
+        assert (h.response_framing(false)?) is .Empty
+    }
+    let no_content = h1_resp("HTTP/1.1 204 No Content\r\n\r\n")?
+    assert (no_content.response_framing(false)?) is .Empty
+    let not_modified = h1_resp("HTTP/1.1 304 Not Modified\r\n\r\n")?
+    assert (not_modified.response_framing(false)?) is .Empty
+
+    let head_cl = h1_resp("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")?
+    assert (head_cl.response_framing(true)?) is .Empty
+    let head_chunked = h1_resp("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?
+    assert (head_chunked.response_framing(true)?) is .Empty
+    let head_none = h1_resp("HTTP/1.1 200 OK\r\n\r\n")?
+    assert (head_none.response_framing(true)?) is .Empty
+    let partial = h1_resp("HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n")?
+    assert (partial.response_framing(false)?) is .Empty
+    let partial_close = h1_resp("HTTP/1.1 205 Reset Content\r\n\r\n")?
+    assert (partial_close.response_framing(false)?) is .UntilClose
+}
+
+test "response framing refuses bad codings and lengths" {
+    for te in ["gzip", "chunked, gzip", "gzip, chunked", "chunked, chunked", ""] {
+        let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: ${te}\r\n\r\n"
+        let h = h1_resp(raw)?
+        let r = try h.response_framing(false)
+        assert r is .Err(.BadCoding)
+    }
+    let dup = h1_resp("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n")?
+    let rd = try dup.response_framing(false)
+    assert rd is .Err(.BadCoding)
+
+    for cl in ["not-a-number", "-1", "+5", "0x05", "5, 6", "18446744073709551616"] {
+        let raw = "HTTP/1.1 200 OK\r\nContent-Length: ${cl}\r\n\r\n"
+        let h = h1_resp(raw)?
+        let r = try h.response_framing(false)
+        assert r is .Err(.BadLength)
+    }
+    let conflict = h1_resp("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n")?
+    let rc = try conflict.response_framing(false)
+    assert rc is .Err(.BadLength)
+}
+
+test "empty and until-close bodies relay by their framing" {
+    let none = Body.new(.Empty, true)
+    assert none.done
+    assert !none.untouched()
+    assert none.may_end()
+    let out = std.bytes.Bytes.new()
+    assert (none.relay(b"abc", mut out)?) == 0
+    assert out.len() == 0
+    assert (none.relay(b"", mut out)?) == 0
+    assert out.len() == 0
+
+    let close = Body.new(.UntilClose, false)
+    assert !close.done
+    assert close.untouched()
+    assert close.may_end()
+    let out2 = std.bytes.Bytes.new()
+    assert (close.relay(b"hel", mut out2)?) == 3
+    assert close.may_end()
+    assert !close.untouched()
+    assert !close.done
+    assert (close.relay(b"lo", mut out2)?) == 2
+    assert out2.to_str()? == "hello"
+    assert !close.done
+    assert close.may_end()
+    let before = out2.len()
+    assert (close.relay(b"", mut out2)?) == 0
+    assert out2.len() == before
+}
+
+test "length bodies relay exactly their length and stop there" {
+    let b = Body.new(.Length(5), false)
+    assert !b.done
+    assert b.untouched()
+    assert !b.may_end()
+    let out = std.bytes.Bytes.new()
+    assert (b.relay(b"hel", mut out)?) == 3
+    assert out.to_str()? == "hel"
+    assert !b.untouched()
+    assert !b.may_end()
+    assert !b.done
+    assert (b.relay(b"loWORLD", mut out)?) == 2
+    assert out.to_str()? == "hello"
+    assert b.done
+    assert b.may_end()
+    assert (b.relay(b"X", mut out)?) == 0
+    assert out.to_str()? == "hello"
+
+    let one = Body.new(.Length(5), true)
+    let one_out = std.bytes.Bytes.new()
+    assert (one.relay(b"helloWORLD", mut one_out)?) == 5
+    assert one_out.to_str()? == "hello"
+    assert one.done
+
+    let wait = Body.new(.Length(2), true)
+    let wait_out = std.bytes.Bytes.new()
+    let empty = std.bytes.Bytes.new()
+    assert (wait.relay(empty.view_of(), mut wait_out)?) == 0
+    assert wait.untouched()
+    assert (wait.relay(b"ab", mut wait_out)?) == 2
+    assert wait_out.to_str()? == "ab"
+    assert wait.done
+}
+
+test "chunked bodies decode extensions trailers and uppercase sizes" {
+    let b = Body.new(.Chunked, false)
+    let out = std.bytes.Bytes.new()
+    let input = h1_make_bytes("A;ext=foo\r\n0123456789\r\n0\r\nX-Checksum: abc123\r\nX-Other: v\r\n\r\n")
+    let took = b.relay(input.view_of(), mut out)?
+    assert took == input.len()
+    assert out.to_str()? == "0123456789"
+    assert b.done
+    assert b.may_end()
+    assert !b.untouched()
+    let trailer = h1_make_bytes("X-Checksum: abc123\r\nX-Other: v\r\n\r\n")
+    assert h1_bytes_equal(b.trailer_bytes(), trailer.view_of())
+    assert (b.relay(b"NEXT", mut out)?) == 0
+    assert out.to_str()? == "0123456789"
+
+    let blank = Body.new(.Chunked, false)
+    let out2 = std.bytes.Bytes.new()
+    let msg = h1_make_bytes("0002\r\nab\r\n3\r\ncde\r\n0\r\n\r\n")
+    assert blank.relay(msg.view_of(), mut out2)? == msg.len()
+    assert out2.to_str()? == "abcde"
+    assert blank.done
+    let crlf = h1_make_bytes("\r\n")
+    assert h1_bytes_equal(blank.trailer_bytes(), crlf.view_of())
+
+    let ext = Body.new(.Chunked, false)
+    let out3 = std.bytes.Bytes.new()
+    let ext_in = h1_make_bytes("2 ; ext=1\r\nhi\r\n0\t;last\r\n\r\n")
+    assert ext.relay(ext_in.view_of(), mut out3)? == ext_in.len()
+    assert out3.to_str()? == "hi"
+    assert ext.done
+
+    let split = Body.new(.Chunked, false)
+    let out4 = std.bytes.Bytes.new()
+    assert (split.relay(b"5\r\nhe", mut out4)?) == 5
+    assert out4.to_str()? == "he"
+    assert !split.done
+    assert !split.may_end()
+    assert !split.untouched()
+    let rest = h1_make_bytes("llo\r\n0\r\n\r\n")
+    assert split.relay(rest.view_of(), mut out4)? == rest.len()
+    assert out4.to_str()? == "hello"
+    assert split.done
+    assert split.may_end()
+}
+
+test "chunked bodies stop after the terminating blank line" {
+    let b = Body.new(.Chunked, false)
+    let out = std.bytes.Bytes.new()
+    let msg = h1_make_bytes("5\r\nhello\r\n0\r\n\r\n")
+    let full = h1_make_bytes("5\r\nhello\r\n0\r\n\r\nNEXT")
+    assert b.relay(full.view_of(), mut out)? == msg.len()
+    assert out.to_str()? == "hello"
+    assert b.done
+    assert (b.relay(b"NEXT", mut out)?) == 0
+    assert out.to_str()? == "hello"
+
+    let partial = Body.new(.Chunked, false)
+    let out2 = std.bytes.Bytes.new()
+    assert (partial.relay(b"5\r\nhel", mut out2)?) == 6
+    assert out2.to_str()? == "hel"
+    assert !partial.done
+    assert !partial.may_end()
+    assert !partial.untouched()
+    let empty = std.bytes.Bytes.new()
+    assert (partial.relay(empty.view_of(), mut out2)?) == 0
+    assert !partial.done
+    assert !partial.may_end()
+}
+
+test "chunked bodies re-frame their output when rechunking" {
+    let b = Body.new(.Chunked, true)
+    let out = std.bytes.Bytes.new()
+    let input = h1_make_bytes("5;ext=foo\r\nhello\r\n0\r\n\r\n")
+    assert b.relay(input.view_of(), mut out)? == input.len()
+    let want = h1_make_bytes("5\r\nhello\r\n")
+    assert h1_bytes_equal(out.view_of(), want.view_of())
+    assert b.done
+    assert b.may_end()
+
+    let many = Body.new(.Chunked, true)
+    let out2 = std.bytes.Bytes.new()
+    let input2 = h1_make_bytes("A\r\n0123456789\r\n2\r\nxy\r\n0\r\n\r\n")
+    assert many.relay(input2.view_of(), mut out2)? == input2.len()
+    let want2 = h1_make_bytes("a\r\n0123456789\r\n2\r\nxy\r\n")
+    assert h1_bytes_equal(out2.view_of(), want2.view_of())
+
+    let empty = Body.new(.Chunked, true)
+    let out3 = std.bytes.Bytes.new()
+    assert (empty.relay(b"0\r\n\r\n", mut out3)?) == 5
+    assert out3.len() == 0
+    assert empty.done
+    let crlf = h1_make_bytes("\r\n")
+    assert h1_bytes_equal(empty.trailer_bytes(), crlf.view_of())
+
+    let with_trailer = Body.new(.Chunked, true)
+    let out4 = std.bytes.Bytes.new()
+    let t_in = h1_make_bytes("3\r\nabc\r\n0\r\nX-Checksum: xyz\r\n\r\n")
+    assert with_trailer.relay(t_in.view_of(), mut out4)? == t_in.len()
+    let want4 = h1_make_bytes("3\r\nabc\r\n")
+    assert h1_bytes_equal(out4.view_of(), want4.view_of())
+    let tr = h1_make_bytes("X-Checksum: xyz\r\n\r\n")
+    assert h1_bytes_equal(with_trailer.trailer_bytes(), tr.view_of())
+}
+
+test "chunked bodies refuse bad sizes lines and trailers" {
+    assert h1_body_refused(.Chunked, b"\r\n")
+    assert h1_body_refused(.Chunked, b"z\r\n")
+    assert h1_body_refused(.Chunked, b"5z\r\nhello\r\n0\r\n\r\n")
+    assert h1_body_refused(.Chunked, b"5\nhello")
+    assert h1_body_refused(.Chunked, b"5\rX")
+    assert h1_body_refused(.Chunked, b"5\r\nhelloXX")
+    assert h1_body_refused(.Chunked, b"5\r\nhello\rX")
+    assert h1_body_refused(.Chunked, b"5;\x01\r\nhello\r\n0\r\n\r\n")
+    assert h1_body_refused(.Chunked, b"0\r\nX: y\n\n")
+    assert h1_body_refused(.Chunked, b"0\r\n\n")
+    assert h1_body_refused(.Chunked, b"FFFFFFFFFFFFFFFFF\r\n")
+
+    // Sixteen digits still fit in 64 bits.
+    let widest = Body.new(.Chunked, false)
+    let widest_out = std.bytes.Bytes.new()
+    assert (widest.relay(b"FFFFFFFFFFFFFFFF\r\nab", mut widest_out)?) == 20
+    assert widest_out.to_str()? == "ab" && !widest.done
+
+    let big = std.bytes.Bytes.new()
+    big.push_str("1;")
+    for _ in 0..16_385 {
+        big.push_byte('a')
+    }
+    big.push_str("\r\nx\r\n0\r\n\r\n")
+    assert h1_body_refused(.Chunked, big.view_of())
+}
+
+test "chunk progress marks untouched and may-end correctly" {
+    let b = Body.new(.Chunked, false)
+    assert b.untouched()
+    assert !b.may_end()
+    assert !b.done
+    let out = std.bytes.Bytes.new()
+    assert (b.relay(b"5", mut out)?) == 1
+    assert out.len() == 0
+    assert !b.untouched()
+    assert !b.may_end()
+    assert !b.done
+    assert (b.relay(b"\r\nhello\r\n0\r\n", mut out)?) == 12
+    assert out.to_str()? == "hello"
+    assert !b.done
+    assert !b.may_end()
+    assert (b.relay(b"\r\n", mut out)?) == 2
+    assert b.done
+    assert b.may_end()
+
+    let len = Body.new(.Length(5), true)
+    assert len.untouched()
+    assert !len.may_end()
+    let lout = std.bytes.Bytes.new()
+    assert (len.relay(b"he", mut lout)?) == 2
+    assert !len.untouched()
+    assert !len.may_end()
+    assert (len.relay(b"llo", mut lout)?) == 3
+    assert len.done
+    assert len.may_end()
+}
+
+test "head_end finds the blank line and resumes a scan" {
+    let head = h1_make_bytes("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+    assert head_end(head.view_of(), 0) is .Some(n) && n == head.len()
+    assert head_end(head.view_of(), 1) is .Some(n) && n == head.len()
+    assert head_end(head.view_of(), 5) is .Some(n) && n == head.len()
+    assert head_end(head.view_of(), head.len() - 1) is .Some(n) && n == head.len()
+
+    let tailed = h1_make_bytes("GET / HTTP/1.1\r\nHost: example.com\r\n\r\nNEXT")
+    assert head_end(tailed.view_of(), 0) is .Some(n) && n == head.len()
+
+    let partial = h1_make_bytes("GET / HTTP/1.1\r\nHost: example.com\r\n")
+    assert head_end(partial.view_of(), 0) is .None
+    let almost = h1_make_bytes("GET / HTTP/1.1\r\nHost: example.com\r\n\r")
+    assert head_end(almost.view_of(), 0) is .None
+
+    let lf = h1_make_bytes("GET / HTTP/1.1\nHost: example.com\n\n")
+    assert head_end(lf.view_of(), 0) is .Some(n) && n == lf.len()
+    let lf_tail = h1_make_bytes("GET / HTTP/1.1\nHost: example.com\n\nNEXT")
+    assert head_end(lf_tail.view_of(), 0) is .Some(n) && n == lf.len()
+    let mixed = h1_make_bytes("GET / HTTP/1.1\r\n\n")
+    assert head_end(mixed.view_of(), 0) is .Some(n) && n == mixed.len()
+    let empty = h1_make_bytes("\r\n\r\n")
+    assert head_end(empty.view_of(), 0) is .Some(n) && n == 4
+    let empty_lf = h1_make_bytes("\n\n")
+    assert head_end(empty_lf.view_of(), 0) is .Some(n) && n == 2
+}
+
+test "leading_blank counts complete empty lines only" {
+    assert leading_blank(b"") == 0
+    assert leading_blank(b"GET /") == 0
+    assert leading_blank(b"\nGET") == 1
+    assert leading_blank(b"\r\nGET") == 2
+    assert leading_blank(b"\n\nGET") == 2
+    assert leading_blank(b"\r\n\r\nGET") == 4
+    assert leading_blank(b"\n\r\nGET") == 3
+    assert leading_blank(b"\rGET") == 0
+    assert leading_blank(b" \r\nGET") == 0
+    assert leading_blank(b"\r\n") == 2
+    assert leading_blank(b"\n\r") == 1
+}
+
+test "the head parser never traps on any bytes" {
+    verify.property(.{ seed: 731, trials: 2500, name: "http1-head-never-traps" }, { mut t =>
+        let raw = t.bytes(96)
+        let r1 = h1_head_request_survives(raw.view_of())
+        let r2 = h1_head_response_survives(raw.view_of())
+        let changed = h1_mutated_head(mut t)
+        let r3 = h1_head_request_survives(changed.view_of())
+        let r4 = h1_head_response_survives(changed.view_of())
+        r1 && r2 && r3 && r4
+    })
+}
+
+test "a body is relayed the same however it is split" {
+    verify.property(.{ seed: 422, trials: 2500, name: "http1-body-split" }, { mut t =>
+        let body = t.bytes(64)
+        let framing: Framing = if body.len() == 0 { .Empty } else { .Length(body.len()) }
+        let length_input = std.bytes.Bytes.new()
+        length_input.push_bytes(body.view_of())
+        length_input.push_str("NEXT")
+        let length_ok = h1_same_after_split(body.view_of(), length_input.view_of(), framing, true, mut t)
+        let cap = t.uint_span(1, 11)
+        let upper = t.bool()
+        let extra = t.bool()
+        let enc = h1_encode_chunked(body.view_of(), cap, upper, extra)
+        enc.push_str("NEXT")
+        let chunk_ok = h1_same_after_split(body.view_of(), enc.view_of(), .Chunked, false, mut t)
+        length_ok && chunk_ok
+    })
+}
+
+test "the chunked output decodes to the input" {
+    verify.property(.{ seed: 1153, trials: 2500, name: "http1-chunked-round-trip" }, { mut t =>
+        let body = t.bytes(80)
+        let cap = t.uint_span(1, 13)
+        let upper = t.bool()
+        let extra = t.bool()
+        h1_chunk_round_trip(body.view_of(), cap, upper, extra, mut t)
+    })
+}

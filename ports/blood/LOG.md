@@ -11,6 +11,10 @@ Blood 0.0.23. Newest entries last. The final report compares this log with the o
 | `proxy_krb_login`, `_token`, `_free` | 3 calls, one task | One password login, one SPNEGO token, release. |
 | `setsockopt` | 4 calls | Keep-alive times and a reset on close; `std.sys.Net` has neither. |
 | `getpeername` | 1 call | `std.sys.Net.accept_nonblocking` does not return the client's address. |
+| OpenSSL 3, in `tls.blood` | 28 functions, no C of ours | TLS to the upstream proxy. `pkg/tls` is unaudited by its own account. Fourteen calls set up or release a context or connection, five move bytes (`SSL_connect`, `SSL_read`, `SSL_write`, `SSL_shutdown`, `SSL_has_pending`), and the rest read state and error texts. |
+| `BIO_number_read`, `BIO_number_written` | 2 of those 28 | They count bytes on the wire. A half-received TLS record is progress, so it must keep an idle tunnel open (FEAT-TLS-3). |
+| `signal` | 1 call | OpenSSL writes with `write`, which raises SIGPIPE on a closed connection. |
+| `socketpair`, `TLS_server_method` | tests only | A real OpenSSL peer without loopback TCP. |
 
 ## What was hard
 
@@ -26,6 +30,8 @@ Blood 0.0.23. Newest entries last. The final report compares this log with the o
   offers a second service to steer it, as `std.sys.Clock.Test` does.
 - **Two builds at once in one checkout cancel each other** (`source was superseded by a newer
   owner`). Conformance runs for several slices have to take turns.
+- **`try` wraps exactly one failure type, and `?` is refused while a linear value is held.** Start-up
+  does everything that can fail before it opens the poller.
 - **There is no formatter.** `blood` says `formatting is not implemented yet`, so the `format` step
   of `lab check` only refuses tabs and trailing white space.
 
@@ -37,6 +43,30 @@ Blood 0.0.23. Newest entries last. The final report compares this log with the o
 | State shared between tasks without a lock | the checker (`worker_violation`) |
 | Effects that a function names and does not use | the linter (`unused_needs`) |
 | Listener refused port 0; missing Kerberos file accepted; 1 MiB limit on heads below what Go takes; no `proxy request` debug line | the contract, first full run |
+| A server connection taken from the idle list had serial 0, so its event token could equal that of the listener | reading the code; no test and no lab case had failed |
+| Each event loop kept its own accept back-off, so the second loop started again at 5 ms | the contract (FEAT-LOG-8), with two loops |
+| A success in one loop reset the back-off that another loop was raising | the contract, one run in several |
+| A negative Max-Forwards passed on, empty host in `CONNECT :443`, no limit on a complete response head, sessions left behind by a failed poller, smallest duration refused, lengths above 18 digits refused | the review bot on the pull request |
+| With `-max-conns` reached and one client waiting, two loops used 2.8 s of CPU in 2 s, because a loop that found the house full woke every loop, itself included. Now 0 ms in 2 s | writing `house_tests.blood`, the model of that protocol; no contract case sees it |
+| A fraction of a duration cut at nine digits; an integer flag out of range called a parse error; a bracket accepted in a port | the helper's tests with Go's vectors |
+| Lane tests over loopback TCP failed under load | repeated runs; they now use Unix socket pairs |
+
+## Proofs
+
+| What | How far |
+| --- | --- |
+| Circuit breaker, the shipped code | every order of failures, successes and waits, for thresholds 1 to 3 |
+| Tunnel, the shipped session code | all 576 states with up to 3 bytes each way: no byte lost, doubled or swapped, no end before the last byte, closed only when both sides have ended |
+| Full house and shutdown, a hand-written model of `lane.blood` | all 4,960 and 11,376 states for 1 and 2 places, two loops and four clients |
+| Request heads | 2,500 trials a run, and 35,652 fuzz cases in 30 s: the parser never traps, and the next hop reads a forwarded request with the same framing and one `Host` |
+| Bodies | 2,500 trials each: the same output however the input is split, and chunked output decodes to the input |
+
+Each model has a broken variant that the checker must refuse, so a model that proves nothing shows.
+The model of the full house also corrected the author: a comment said that the order of two steps
+mattered, and the checker found no difference.
+
+There is no linearizability check. The state that the loops share is three atomic counters or flags
+and one mutex around the accept back-off. The model covers the counters, not the running code.
 
 The first full run of the contract against the event loops, before any fix, passed 88 of the 91
 required wire rules. The other three need TLS to the upstream.

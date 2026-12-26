@@ -1,0 +1,292 @@
+namespace proxy
+
+priv fn cli_test_ok(args: Vec<str>) -> Options {
+    match try Options.parse(args) {
+        .Ok(o) => o,
+        .Err(_) => {
+            assert false
+            Options {}
+        },
+    }
+}
+
+priv fn cli_test_err(args: Vec<str>) -> FlagError {
+    match try Options.parse(args) {
+        .Err(e) => e,
+        .Ok(_) => {
+            assert false
+            FlagError.Bad("")
+        },
+    }
+}
+
+test "the command line defaults match cli.go" {
+    let o = cli_test_ok([])
+    assert o.addr == "127.0.0.1:8080"
+    assert o.proxy == ""
+    assert o.spn == ""
+    assert !o.debug
+    assert o.dial_timeout == 30_000_000_000
+    assert o.read_timeout == 30_000_000_000
+    assert o.response_timeout == 300_000_000_000
+    assert o.drain_timeout == 30_000_000_000
+    assert o.keepalive == 30_000_000_000
+    assert o.idle_timeout == 300_000_000_000
+    assert o.max_conns == 512
+    assert o.connect_ports == "443"
+    assert o.allowed_ips == ""
+    assert o.noproxy == ""
+    assert o.cb_threshold == 3
+    assert o.cb_timeout == 30_000_000_000
+    assert !o.forwarded
+    assert !o.x_forwarded_for
+    assert !o.upstream_tls
+    assert o.upstream_ca == ""
+    assert !o.upstream_tls_insecure
+    assert o.config == ""
+    assert o.user == ""
+    assert o.realm == ""
+    assert o.password_file == ""
+    assert !o.version
+}
+
+test "each option sets its field" {
+    let o = cli_test_ok([
+        "-addr", "a:1",
+        "-proxy", "p:2",
+        "-spn", "HTTP/x",
+        "-debug",
+        "-dial-timeout", "1ms",
+        "-read-timeout", "2ms",
+        "-response-timeout", "3ms",
+        "-drain-timeout", "4ms",
+        "-keepalive", "5ms",
+        "-idle-timeout", "6ms",
+        "-max-conns", "7",
+        "-connect-ports", "80,443",
+        "-allowed-ips", "10.0.0.1",
+        "-noproxy", "example.com",
+        "-cb-threshold", "8",
+        "-cb-timeout", "9ms",
+        "-forwarded",
+        "-x-forwarded-for",
+        "-upstream-tls",
+        "-upstream-ca", "ca.pem",
+        "-upstream-tls-insecure",
+        "-config", "krb5.conf",
+        "-user", "alice",
+        "-realm", "REALM",
+        "-password-file", "pw",
+        "-version",
+    ])
+    assert o.addr == "a:1"
+    assert o.proxy == "p:2"
+    assert o.spn == "HTTP/x"
+    assert o.debug
+    assert o.dial_timeout == 1_000_000
+    assert o.read_timeout == 2_000_000
+    assert o.response_timeout == 3_000_000
+    assert o.drain_timeout == 4_000_000
+    assert o.keepalive == 5_000_000
+    assert o.idle_timeout == 6_000_000
+    assert o.max_conns == 7
+    assert o.connect_ports == "80,443"
+    assert o.allowed_ips == "10.0.0.1"
+    assert o.noproxy == "example.com"
+    assert o.cb_threshold == 8
+    assert o.cb_timeout == 9_000_000
+    assert o.forwarded
+    assert o.x_forwarded_for
+    assert o.upstream_tls
+    assert o.upstream_ca == "ca.pem"
+    assert o.upstream_tls_insecure
+    assert o.config == "krb5.conf"
+    assert o.user == "alice"
+    assert o.realm == "REALM"
+    assert o.password_file == "pw"
+    assert o.version
+}
+
+test "flags take one or two dashes and either value form" {
+    assert cli_test_ok(["-addr", "x"]).addr == "x"
+    assert cli_test_ok(["-addr=x"]).addr == "x"
+    assert cli_test_ok(["--addr", "x"]).addr == "x"
+    assert cli_test_ok(["--addr=x"]).addr == "x"
+    assert cli_test_ok(["-addr="]).addr == ""
+    assert cli_test_ok(["-dial-timeout=5s"]).dial_timeout == 5_000_000_000
+    assert cli_test_ok(["--dial-timeout", "5s"]).dial_timeout == 5_000_000_000
+    assert cli_test_ok(["-addr", "-x"]).addr == "-x"
+    assert cli_test_ok(["-addr", "a", "-addr", "b"]).addr == "b"
+    assert cli_test_ok(["-addr=a=b"]).addr == "a=b"
+}
+
+test "boolean flags accept Go's spellings" {
+    let true_vals: Vec<str> = ["1", "t", "T", "true", "TRUE", "True"]
+    for text in true_vals {
+        let arg = "-debug=$text"
+        assert cli_test_ok([arg]).debug
+    }
+    let false_vals: Vec<str> = ["0", "f", "F", "false", "FALSE", "False"]
+    for text in false_vals {
+        let arg = "-debug=$text"
+        assert !cli_test_ok([arg]).debug
+    }
+    assert cli_test_ok(["-debug"]).debug
+    assert !cli_test_ok(["-debug=false"]).debug
+    assert !cli_test_ok(["--debug=FALSE"]).debug
+    assert cli_test_ok(["-debug", "false"]).debug
+}
+
+test "integer flags take Go's bases and signs" {
+    assert cli_test_ok(["-max-conns", "16"]).max_conns == 16
+    assert cli_test_ok(["-max-conns", "0x10"]).max_conns == 16
+    assert cli_test_ok(["-max-conns", "0X1f"]).max_conns == 31
+    assert cli_test_ok(["-max-conns", "010"]).max_conns == 8
+    assert cli_test_ok(["-max-conns", "0o10"]).max_conns == 8
+    assert cli_test_ok(["-max-conns", "0b101"]).max_conns == 5
+    assert cli_test_ok(["-max-conns", "+7"]).max_conns == 7
+    assert cli_test_ok(["-max-conns", "-7"]).max_conns == -7
+    assert cli_test_ok(["-max-conns", "-0x10"]).max_conns == -16
+    assert cli_test_ok(["-max-conns", "9223372036854775807"]).max_conns == 9_223_372_036_854_775_807
+    assert cli_test_ok(["-max-conns", "-9223372036854775807"]).max_conns == -9_223_372_036_854_775_807
+    assert cli_test_ok(["-max-conns", "-9223372036854775808"]).max_conns == dt_min()
+    assert cli_test_ok(["-cb-threshold", "0x10"]).cb_threshold == 16
+}
+
+test "malformed flags report Go's messages" {
+    assert cli_test_err(["-no-such-flag"]) == FlagError.Bad("flag provided but not defined: -no-such-flag")
+    assert cli_test_err(["--no-such-flag=x"]) == FlagError.Bad("flag provided but not defined: -no-such-flag")
+    assert cli_test_err(["-1"]) == FlagError.Bad("flag provided but not defined: -1")
+    assert cli_test_err(["---x"]) == FlagError.Bad("bad flag syntax: ---x")
+    assert cli_test_err(["-=x"]) == FlagError.Bad("bad flag syntax: -=x")
+    assert cli_test_err(["--=x"]) == FlagError.Bad("bad flag syntax: --=x")
+    assert cli_test_err(["-addr"]) == FlagError.Bad("flag needs an argument: -addr")
+    assert cli_test_err(["--dial-timeout"]) == FlagError.Bad("flag needs an argument: -dial-timeout")
+    assert cli_test_err(["-max-conns", "abc"]) == FlagError.Bad("invalid value \"abc\" for flag -max-conns: parse error")
+    assert cli_test_err(["-max-conns", "12x"]) == FlagError.Bad("invalid value \"12x\" for flag -max-conns: parse error")
+    assert cli_test_err(["-max-conns", ""]) == FlagError.Bad("invalid value \"\" for flag -max-conns: parse error")
+    assert cli_test_err(["-max-conns", "08"]) == FlagError.Bad("invalid value \"08\" for flag -max-conns: parse error")
+    assert cli_test_err(["-max-conns", "0x"]) == FlagError.Bad("invalid value \"0x\" for flag -max-conns: parse error")
+    assert cli_test_err(["-max-conns", "9223372036854775808"]) == FlagError.Bad("invalid value \"9223372036854775808\" for flag -max-conns: value out of range")
+    assert cli_test_err(["-max-conns", "99999999999999999999"]) == FlagError.Bad("invalid value \"99999999999999999999\" for flag -max-conns: value out of range")
+    assert cli_test_err(["-dial-timeout", "nope"]) == FlagError.Bad("invalid value \"nope\" for flag -dial-timeout: parse error")
+    assert cli_test_err(["-dial-timeout", "5"]) == FlagError.Bad("invalid value \"5\" for flag -dial-timeout: parse error")
+    assert cli_test_err(["-dial-timeout", "3d"]) == FlagError.Bad("invalid value \"3d\" for flag -dial-timeout: parse error")
+    assert cli_test_err(["-debug=maybe"]) == FlagError.Bad("invalid boolean value \"maybe\" for -debug: parse error")
+    assert cli_test_err(["-debug="]) == FlagError.Bad("invalid boolean value \"\" for -debug: parse error")
+}
+
+test "integer flags refuse malformed and overflowing values" {
+    let bad: Vec<str> = ["", "abc", "0x", "0b", "0o", "0xzz", " 5", "5 ", "--1", "9223372036854775808", "99999999999999999999"]
+    for text in bad {
+        let args: Vec<str> = ["-max-conns", text.clone()]
+        assert (try Options.parse(args)).is_err()
+    }
+}
+
+test "help and version flags behave as Go's flag package" {
+    assert cli_test_err(["-h"]) == FlagError.Help
+    assert cli_test_err(["--h"]) == FlagError.Help
+    assert cli_test_err(["-help"]) == FlagError.Help
+    assert cli_test_err(["--help"]) == FlagError.Help
+    assert cli_test_err(["-h=1"]) == FlagError.Help
+    assert cli_test_err(["-addr", "x", "-h"]) == FlagError.Help
+    assert cli_test_ok(["-version"]).version
+    assert cli_test_ok(["--version"]).version
+    assert !cli_test_ok(["-version=false"]).version
+    let o = cli_test_ok(["-version", "false"])
+    assert o.version
+}
+
+test "the first non-flag or double dash ends parsing" {
+    assert cli_test_ok(["-addr", "a", "stop", "-unknown"]).addr == "a"
+    assert !cli_test_ok(["-addr", "a", "stop", "-debug"]).debug
+    assert cli_test_ok(["-addr", "a", "--", "-unknown"]).addr == "a"
+    assert cli_test_ok(["--", "-addr", "b"]).addr == "127.0.0.1:8080"
+    assert cli_test_ok(["-", "-addr", "b"]).addr == "127.0.0.1:8080"
+    let stop = cli_test_ok(["hello", "-debug"])
+    assert !stop.debug
+    let boolstop = cli_test_ok(["-debug", "false", "-version"])
+    assert boolstop.debug && !boolstop.version
+}
+
+test "Options.problem matches cli.go validation" {
+    assert Options {}.problem() is .None
+    let bad_threshold: Vec<(i64, str)> = [
+        (0, "-cb-threshold must be between 1 and 4294967295, got 0"),
+        (-1, "-cb-threshold must be between 1 and 4294967295, got -1"),
+        (4_294_967_296, "-cb-threshold must be between 1 and 4294967295, got 4294967296"),
+    ]
+    for (n, want) in bad_threshold {
+        let o = Options { cb_threshold: n }
+        assert o.problem() is .Some(why) && why == want
+    }
+    assert Options { cb_threshold: 1 }.problem() is .None
+    assert Options { cb_threshold: 4_294_967_295 }.problem() is .None
+    assert Options { cb_timeout: 1 }.problem() is .None
+    let bad_timeout: Vec<(i64, str)> = [
+        (0, "-cb-timeout must be greater than 0, got 0s"),
+        (-1_000_000_000, "-cb-timeout must be greater than 0, got -1s"),
+        (-1, "-cb-timeout must be greater than 0, got -1ns"),
+        (-1_500_000_000, "-cb-timeout must be greater than 0, got -1.5s"),
+    ]
+    for (n, want) in bad_timeout {
+        let o = Options { cb_timeout: n }
+        assert o.problem() is .Some(why) && why == want
+    }
+    let parsed = cli_test_ok(["-cb-threshold", "0"])
+    assert parsed.problem() is .Some(why) && why == "-cb-threshold must be between 1 and 4294967295, got 0"
+    let parsed2 = cli_test_ok(["-cb-timeout", "0"])
+    assert parsed2.problem() is .Some(why) && why == "-cb-timeout must be greater than 0, got 0s"
+}
+
+test "the version text picks the devel, commit and short forms" {
+    assert version_text("", "") == "spnego-proxy version (devel)"
+    assert version_text("", "abc") == "spnego-proxy version (devel)"
+    assert version_text("v0.1.0", "") == "spnego-proxy version v0.1.0"
+    assert version_text("v0.1.0", "abc") == "spnego-proxy version v0.1.0 (commit abc)"
+    assert version_text("v0.1.0", "abc1234") == "spnego-proxy version v0.1.0 (commit abc1234)"
+    assert version_text("v0.1.0", "abc1234def5678") == "spnego-proxy version v0.1.0 (commit abc1234)"
+    assert this_version() == "spnego-proxy version (devel)"
+}
+
+test "usage lists every flag of cli.go and its default" {
+    let text = usage()
+    assert text.starts_with("spnego-proxy version (devel)\n\nUsage of spnego-proxy:\n")
+    let lines: Vec<str> = [
+        "  -addr string\n",
+        "  -allowed-ips string\n",
+        "  -cb-threshold int\n",
+        "  -cb-timeout duration\n",
+        "  -config string\n",
+        "  -connect-ports string\n",
+        "  -debug\n",
+        "  -dial-timeout duration\n",
+        "  -drain-timeout duration\n",
+        "  -forwarded\n",
+        "  -idle-timeout duration\n",
+        "  -keepalive duration\n",
+        "  -max-conns int\n",
+        "  -noproxy string\n",
+        "  -password-file string\n",
+        "  -proxy string\n",
+        "  -read-timeout duration\n",
+        "  -realm string\n",
+        "  -spn string\n",
+        "  -upstream-ca string\n",
+        "  -upstream-tls\n",
+        "  -upstream-tls-insecure\n",
+        "  -user string\n",
+        "  -version\n",
+        "  -x-forwarded-for\n",
+    ]
+    for line in lines {
+        assert text.contains(line)
+    }
+    assert text.contains("(default \"127.0.0.1:8080\")")
+    assert text.contains("(default 30s)")
+    assert text.contains("(default 5m0s)")
+    assert text.contains("(default 512)")
+    assert text.contains("(default \"443\")")
+    assert text.contains("(default 3)")
+}
