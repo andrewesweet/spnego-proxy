@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -123,6 +124,9 @@ func FuzzReadThroughInterim(f *testing.F) {
 	})
 }
 
+// foldedLine matches the start of a folded field line.
+var foldedLine = regexp.MustCompile(`\n[ \t]`)
+
 // assertSameAsStdlib checks that reading the head first does not change what
 // net/http makes of a response: the same bytes are accepted, with the same
 // status, framing and fields. Two differences are allowed: Connection, and the
@@ -141,7 +145,10 @@ func assertSameAsStdlib(t *testing.T, data []byte, req *http.Request, got *http.
 		out := http.Header{}
 		for name, values := range header {
 			for _, v := range values {
-				out[name] = append(out[name], strings.Join(strings.Fields(v), " "))
+				if foldedLine.Match(data) {
+					v = strings.Join(strings.Fields(v), " ")
+				}
+				out[name] = append(out[name], v)
 			}
 		}
 		out.Del(headerConnection)

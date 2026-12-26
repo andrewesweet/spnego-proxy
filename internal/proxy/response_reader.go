@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -43,22 +44,25 @@ func (r *responseReader) readResponse(req *http.Request) (*http.Response, error)
 
 // prepareHead reads the next response head, rejoins folded field lines
 // (RFC 9112 §5.2), and puts the result back in front of the unread bytes. It
-// returns the values of the Connection field lines. A read error or a line
-// that is not HTTP is left for http.ReadResponse to report.
+// returns the values of the Connection field lines. A read error is left for
+// http.ReadResponse to report. So is a line that it will reject: there is no
+// waiting for the rest of such a head.
 func (r *responseReader) prepareHead() (connection []string) {
 	var head []byte
 	lineStart := 0
 	for n := 0; ; n++ {
 		line, err := r.readLine()
-		if n > 1 && isFolded(line) && bytes.IndexByte(head[lineStart:], ':') >= 0 {
+		isFieldLine := true
+		if n > 1 && isFolded(line) {
 			head = append(trimEOL(head), ' ')
 			line = bytes.TrimLeft(line, " \t")
 		} else {
 			lineStart = len(head)
+			isFieldLine = !isFolded(line) && bytes.IndexByte(line, ':') >= 0
 		}
 		head = append(head, line...)
 		if err != nil || len(trimEOL(line)) == 0 && lineStart == len(head)-len(line) ||
-			n == 0 && !bytes.HasPrefix(line, []byte("HTTP/")) {
+			n == 0 && !isStatusLine(line) || n > 0 && !isFieldLine {
 			break
 		}
 	}
@@ -91,6 +95,16 @@ func (r *responseReader) unread(p []byte) {
 	p = append(p, buffered...)
 	r.src.pushed = append(p, r.src.pushed...)
 	r.Reset(&r.src)
+}
+
+// isStatusLine reports whether line has the form of a status line, as net/http
+// checks it.
+func isStatusLine(line []byte) bool {
+	proto, rest, _ := strings.Cut(string(trimEOL(line)), " ")
+	code, _, _ := strings.Cut(strings.TrimLeft(rest, " "), " ")
+	n, err := strconv.Atoi(code)
+	_, _, ok := http.ParseHTTPVersion(proto)
+	return ok && len(code) == 3 && err == nil && n >= 0
 }
 
 func isFolded(line []byte) bool {
@@ -127,6 +141,7 @@ func (p *pushbackReader) WriteTo(w io.Writer) (int64, error) {
 	if err != nil {
 		return int64(n), err
 	}
+	p.pushed = nil // release the memory for the life of the tunnel
 	rest, err := io.Copy(w, p.conn)
 	return int64(n) + rest, err
 }

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -49,6 +50,9 @@ func TestB1_ResponseHopByHopRemoved(t *testing.T) {
 					assertHeaderAbsent(t, msg.header, name)
 				}
 				assertHeaderPresent(t, msg.header, "X-End", "kept")
+			}
+			if got := strconv.Itoa(msgs[1].statusCode); !strings.HasPrefix(tc.status, got) {
+				t.Errorf("final status = %s, want %s", got, tc.status)
 			}
 			if msgs[1].body != "ok" {
 				t.Errorf("body = %q, want %q", msgs[1].body, "ok")

@@ -20,7 +20,11 @@ func sendThrough(t *testing.T, origin, method string, direct bool) net.Conn {
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	raw := forwardRequest(direct, origin, method, "/", "HTTP/1.1", "")
 	if method == http.MethodConnect {
-		raw = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+		target := "example.com:443"
+		if direct {
+			target = origin
+		}
+		raw = "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n"
 	}
 	if _, err := io.WriteString(conn, raw); err != nil {
 		t.Fatalf("write request: %v", err)
