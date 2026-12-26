@@ -145,9 +145,6 @@ func guardianHasHostField(c guardianCase) bool {
 
 func trimOWS(s string) string { return strings.Trim(s, " \t") }
 
-// guardianPlainlyValid picks the rows where a 4xx is never an acceptable
-// answer: HTTP/1.1, a valid request line and fields, and at most one simple
-// framing header (chunked alone, or one decimal Content-Length, not both).
 func isRequestTargetChar(c byte) bool {
 	switch {
 	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
@@ -183,6 +180,9 @@ func isHexDigit(c byte) bool {
 	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
 }
 
+// guardianPlainlyValid picks the rows where a 4xx is never an acceptable
+// answer: HTTP/1.1, a valid request line and fields, and at most one simple
+// framing header (chunked alone, or one decimal Content-Length, not both).
 func guardianPlainlyValid(c guardianCase) bool {
 	if c.Version != "HTTP/1.1" || !isHTTPToken(c.Method) {
 		return false
@@ -414,7 +414,7 @@ func (u *vectorUpstream) Close() {
 	}
 }
 
-// readForwardedCapture reads one forwarded request until it is complete,
+// readForwardedCaptureObserved reads one forwarded request until it is complete,
 // invalid, the overall deadline passes, or the upstream closes. Bytes are
 // reported as soon as they arrive so a refusal cannot hide a late forward.
 func readForwardedCaptureObserved(conn net.Conn, onBytes func([]byte)) (vectorUpstreamResult, bool) {
