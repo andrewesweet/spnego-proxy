@@ -2786,6 +2786,22 @@
   "go_deviates": null
  },
  {
+  "id": "FEAT-TUNNEL-5",
+  "gate": "wire",
+  "kind": "feature",
+  "source": "internal/proxy/connect.go",
+  "level": "CONTRACT",
+  "statement": "The memory of a tunnel does not grow with the number of bytes it has carried.",
+  "stimulus": "A server sends 256 MiB through a direct CONNECT tunnel as fast as it can, and the client reads a little more slowly, so that the proxy always has something left to send.",
+  "expect": "Every byte arrives, and the proxy's memory (PSS) never rises by more than 16 MiB.",
+  "go_tests": [],
+  "formal": "m3",
+  "blackbox": true,
+  "needs_kdc": true,
+  "priority": "P1",
+  "go_deviates": null
+ },
+ {
   "id": "FEAT-SHUTDOWN-1",
   "gate": "wire",
   "kind": "feature",
@@ -2893,11 +2909,11 @@
   "id": "FEAT-KEEPALIVE-3",
   "gate": "wire",
   "kind": "feature",
-  "source": "internal/proxy/forward.go:322-339",
+  "source": "internal/proxy/forward.go:322-339; RFC 9112 \u00a73.2, \u00a76.3",
   "level": "CONTRACT",
-  "statement": "Read errors on iteration 0 are reported with 400 http_request_error, while read errors/timeouts on a later keep-alive iteration end the session silently with no error response.",
-  "stimulus": "Open connection and send nothing until ReadTimeout (first request); finish one valid request then send nothing or malformed bytes as second request.",
-  "expect": "First-request timeout returns 400 Bad Request `http_request_error` with exact body and closes; after a completed first exchange, later timeout/EOF/malformed closes connection without any additional HTTP response.",
+  "statement": "A malformed request whose header section arrived whole gets 400 http_request_error, whether it is the first on its connection or a later one. A first request that does not arrive in time gets the same 400. A later one that times out or is cut off ends the connection without a response.",
+  "stimulus": "Open a connection and send nothing until -read-timeout passes. On other connections complete one exchange, then send a request line that is no request, a request without Host, a request with two different Content-Length lines, nothing at all until the timeout, or half a header section and the end of the stream.",
+  "expect": "First-request timeout: 400 with the exact http_request_error body, then close. The three malformed later requests: the same 400, then close, and no server receives them. Timeout and end of stream after the first exchange: the connection closes without a further response.",
   "go_tests": [
    "TestHandleClientReadTimeout"
   ],
@@ -2905,7 +2921,7 @@
   "blackbox": true,
   "needs_kdc": false,
   "priority": "P1",
-  "go_deviates": null
+  "go_deviates": "Closes without a response on every malformed later request."
  },
  {
   "id": "FEAT-KEEPALIVE-4",
