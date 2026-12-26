@@ -24,13 +24,16 @@ func medianValues(v []float64) (float64, float64, float64) {
 	return med, min, max
 }
 
-func renderReport(opts Options, root, revision string, versions map[string]string, rates map[string]float64, capacities map[string]map[string]float64, trials []CapacityTrial, rows []Row, cmp *stats.Comparison) string {
+func renderReport(opts Options, root, revision string, versions map[string]string, rates map[string]float64, capacities map[string]map[string]float64, trials []CapacityTrial, rows []Row, cmp *stats.Comparison, win windowsReport) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# spnego-proxy benchmark report\n\n")
 	fmt.Fprintf(&b, "- Time (UTC): %s\n", nowUTC())
 	fmt.Fprintf(&b, "- Git revision: `%s`\n", revision)
 	fmt.Fprintf(&b, "- Budget: %d vCPU per proxy; mask A = `%s`, mask B = `%s`; generator pinned 8-11; upstream pinned 4-7\n", opts.Budget, maskCPUs(opts.Budget, "A"), maskCPUs(opts.Budget, "B"))
 	fmt.Fprintf(&b, "- Blocks: %d; scenarios: %s; contestants: %s\n", opts.Blocks, strings.Join(opts.Scenarios, ", "), strings.Join(contestantNames(opts.Contestants), ", "))
+	if opts.Workload.Name != "" {
+		fmt.Fprintf(&b, "- Workload: held-out variant `%s`, not the published scenarios\n", opts.Workload.Name)
+	}
 	fmt.Fprintf(&b, "- Fixed rates: ")
 	if len(rates) == 0 {
 		fmt.Fprintf(&b, "none\n")
@@ -51,6 +54,20 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 	}
 	fmt.Fprintf(&b, "- Tools: %s\n", strings.Join(tv, "; "))
 	fmt.Fprintf(&b, "- Shared-host note: other agents share this guest; treat these numbers as rehearsal unless the host was quiet.\n")
+	if win.Watched {
+		wall := win.SamplerWall.Seconds()
+		pct := 0.0
+		if wall > 0 {
+			pct = win.SamplerCPU / wall * 100
+		}
+		fmt.Fprintf(&b, "- Windows host: watched; sampler CPU %.3f s over %.1f s (%.1f%% of one core)\n", win.SamplerCPU, wall, pct)
+	} else {
+		reason := win.Note
+		if reason == "" {
+			reason = "not available"
+		}
+		fmt.Fprintf(&b, "- Windows host: not watched (%s)\n", reason)
+	}
 	fmt.Fprintf(&b, "- Raw rows: `%s`; capacity trials: `capacity.jsonl`\n\n", filepathBase(opts.WorkDir)+"/rows.jsonl")
 
 	if len(trials) > 0 {
@@ -110,6 +127,10 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 			fmt.Fprintf(&b, "| %s | %d | %s |\n", c.Name, n, strings.Join(cells, " | "))
 		}
 		b.WriteString("\n")
+
+		if sc == "S7" {
+			renderS7Steps(&b, opts, rows)
+		}
 
 		// Pairwise comparisons from stats.
 		if cmp != nil {
@@ -182,11 +203,39 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 		}
 	}
 	fmt.Fprintf(&b, "- Peak valid CPU shares: generator %.1f%%, upstream %.1f%%, proxy %.1f%% of their budgeted vCPUs\n", maxGen*100, maxUp*100, maxProxy*100)
+	if win.Watched {
+		var minFree int64
+		low := 0
+		var lowIDs []string
+		for _, row := range rows {
+			if !row.WindowsWatched {
+				continue
+			}
+			if minFree == 0 || row.WindowsMinFreeBytes < minFree {
+				minFree = row.WindowsMinFreeBytes
+			}
+			if row.WindowsMinFreeBytes > 0 && row.WindowsMinFreeBytes < windowsFreeWarnBytes {
+				low++
+				lowIDs = append(lowIDs, fmt.Sprintf("%s block %d %s", row.Scenario, row.Block, row.Contestant))
+			}
+		}
+		fmt.Fprintf(&b, "- Windows host: lowest free physical memory %.0f MiB; sampler cost %.3f CPU s (%.1f%% of one core)\n", float64(minFree)/(1<<20), win.SamplerCPU, func() float64 {
+			if win.SamplerWall > 0 {
+				return win.SamplerCPU / win.SamplerWall.Seconds() * 100
+			}
+			return 0
+		}())
+		if low > 0 {
+			fmt.Fprintf(&b, "- WARNING: Windows free physical memory below 500 MiB in %d row(s) (warning only, not a discard): %s\n", low, strings.Join(lowIDs, "; "))
+		}
+	} else {
+		fmt.Fprintf(&b, "- Windows host: not watched; Windows load and free memory were not measured.\n")
+	}
 	fmt.Fprintf(&b, "- Every row records errors, upstream count against generator count, violations, CPU shares, thread counts, git revision and tool versions.\n\n")
 
 	fmt.Fprintf(&b, "## Rows\n\n")
-	fmt.Fprintf(&b, "| Scenario | Block | Order | Contestant | Mask | Valid | Discarded | Other cores | Errors | Upstream/Gen | Viol | Gen CPU | Up CPU | Proxy CPU | Proxy threads |\n")
-	fmt.Fprintf(&b, "|---|---:|---:|---|---|---|---|---:|---:|---|---:|---:|---:|---:|---:|\n")
+	fmt.Fprintf(&b, "| Scenario | Block | Order | Contestant | Mask | Valid | Discarded | Other cores | Win cores | Win free MiB | Errors | Upstream/Gen | Viol | Gen CPU | Up CPU | Proxy CPU | Proxy threads |\n")
+	fmt.Fprintf(&b, "|---|---:|---:|---|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|\n")
 	for _, row := range SortRows(rows) {
 		valid := "yes"
 		if !row.Valid {
@@ -196,13 +245,92 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 		if row.Discarded {
 			disc = "DISCARD"
 		}
-		fmt.Fprintf(&b, "| %s | %d | %d | %s | %s | %s | %s | %.2f | %d | %d/%d | %d | %.1f%% | %.1f%% | %.1f%% | %d |\n",
-			row.Scenario, row.Block, row.Order, row.Contestant, row.Mask, valid, disc, row.OtherCPUCores, row.Errors.Total,
+		winCores := "-"
+		winFree := "-"
+		if row.WindowsWatched {
+			winCores = fmt.Sprintf("%.2f", row.WindowsOtherCores)
+			winFree = fmt.Sprintf("%.0f", float64(row.WindowsMinFreeBytes)/(1<<20))
+		}
+		fmt.Fprintf(&b, "| %s | %d | %d | %s | %s | %s | %s | %.2f | %s | %s | %d | %d/%d | %d | %.1f%% | %.1f%% | %.1f%% | %d |\n",
+			row.Scenario, row.Block, row.Order, row.Contestant, row.Mask, valid, disc, row.OtherCPUCores, winCores, winFree, row.Errors.Total,
 			row.UpstreamCount, row.GeneratorCount, row.Violations,
 			row.GenCPUShare*100, row.UpstreamShare*100, row.ProxyCPUShare*100, row.ProxyThreads)
 	}
 	b.WriteString("\n")
 	return b.String()
+}
+
+func renderS7Steps(b *strings.Builder, opts Options, rows []Row) {
+	type stepAgg struct {
+		goodput, p99, missed                        []float64
+		connect, status, timeout, reset, short, bad []float64
+	}
+	aggs := map[string]map[string]*stepAgg{}
+	var order []string
+	for _, row := range rows {
+		if row.Scenario != "S7" || !row.Valid || row.Discarded {
+			continue
+		}
+		byName := aggs[row.Contestant]
+		if byName == nil {
+			byName = map[string]*stepAgg{}
+			aggs[row.Contestant] = byName
+		}
+		for _, st := range row.Steps {
+			if _, ok := byName[st.Name]; !ok {
+				byName[st.Name] = &stepAgg{}
+				seen := false
+				for _, n := range order {
+					if n == st.Name {
+						seen = true
+						break
+					}
+				}
+				if !seen {
+					order = append(order, st.Name)
+				}
+			}
+			a := byName[st.Name]
+			a.goodput = append(a.goodput, st.GoodputRPS)
+			a.p99 = append(a.p99, st.P99Ms)
+			a.missed = append(a.missed, float64(st.Missed))
+			a.connect = append(a.connect, float64(st.Errors.Connect))
+			a.status = append(a.status, float64(st.Errors.Status))
+			a.timeout = append(a.timeout, float64(st.Errors.Timeout))
+			a.reset = append(a.reset, float64(st.Errors.Reset))
+			a.short = append(a.short, float64(st.Errors.ShortBody))
+			a.bad = append(a.bad, float64(st.Errors.BadHash))
+		}
+	}
+	if len(order) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "### S7 steps (valid rows, medians)\n\n")
+	fmt.Fprintf(b, "| Contestant | Step | Goodput req/s | p99 ms | Missed | connect | status | timeout | reset | short_body | bad_hash |\n")
+	fmt.Fprintf(b, "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+	med := func(v []float64) string {
+		if len(v) == 0 {
+			return "-"
+		}
+		m, _, _ := medianValues(v)
+		return fmt.Sprintf("%.4g", m)
+	}
+	for _, c := range opts.Contestants {
+		byName := aggs[c.Name]
+		if byName == nil {
+			continue
+		}
+		for _, name := range order {
+			a := byName[name]
+			if a == nil {
+				continue
+			}
+			fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+				c.Name, name, med(a.goodput), med(a.p99), med(a.missed),
+				med(a.connect), med(a.status), med(a.timeout), med(a.reset), med(a.short), med(a.bad))
+		}
+	}
+	b.WriteString("\n")
 }
 
 func maskCPUs(budget int, mask string) string {

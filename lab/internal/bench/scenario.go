@@ -154,6 +154,7 @@ func (r *runner) runS1(ctx context.Context, c Contestant, budget int, mask strin
 		SetGC:          true,
 		GCPercent:      -1,
 	}
+	r.opts.Workload.apply(&cfg)
 	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20})
 	if m == nil || m.gen == nil {
 		if err != nil {
@@ -224,6 +225,7 @@ func (r *runner) runS2(ctx context.Context, c Contestant, budget int, mask strin
 		SetGC:       true,
 		GCPercent:   -1,
 	}
+	r.opts.Workload.apply(&cfg)
 	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20})
 	if m == nil || m.gen == nil {
 		if err != nil {
@@ -286,6 +288,7 @@ func (r *runner) runS4(ctx context.Context, c Contestant, budget int, mask strin
 		SetGC:       true,
 		GCPercent:   -1,
 	}
+	r.opts.Workload.apply(&cfg)
 	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20})
 	if m == nil || m.gen == nil {
 		if err != nil {

@@ -390,7 +390,9 @@ func hexNibble(c byte) (byte, bool) {
 
 // clientHeaders are what an ordinary client adds, and match what oha sends.
 // Copying headers is much of the proxy's work, so a bare Host flatters it.
-const clientHeaders = "Accept: */*\r\nAccept-Encoding: gzip, compress, deflate, br\r\nUser-Agent: loadgen/1.0.0\r\n"
+const defaultHeaders = "Accept: */*\r\nAccept-Encoding: gzip, compress, deflate, br\r\nUser-Agent: loadgen/1.0.0\r\n"
+
+var clientHeaders = defaultHeaders
 
 func buildS1Request(dst []byte, host string, bodySize int, seed uint64, token string) []byte {
 	dst = dst[:0]
