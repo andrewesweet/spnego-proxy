@@ -496,3 +496,27 @@ async fn an_empty_line_before_a_request_is_ignored() {
         assert_eq!(read_response(&mut client).await.status(), 200);
     }
 }
+
+/// FEAT-ERRORS-1: no body for HEAD, also when the request is refused.
+#[tokio::test]
+async fn a_refused_head_request_gets_no_body() {
+    let route = route(false, ok).await;
+    for fields in [
+        "",
+        "Host: a.test\r\nContent-Length: 1\r\nContent-Length: 2\r\n",
+        "Host: a.test\r\nBad Name: x\r\n",
+    ] {
+        for (method, has_body) in [("HEAD", false), ("GET", true)] {
+            let mut client = Wire::connect(route.proxy.addr).await;
+            let request = format!("{method} http://a.test/ HTTP/1.1\r\n{fields}\r\n");
+            client.write_all(request.as_bytes()).await.expect("send");
+            let head = client.read_head_bytes().await.expect("a response head");
+            let head = common::parse_head(&head);
+            assert_eq!(head.status(), 400, "{request}");
+            let length: usize = head.header("Content-Length").unwrap().parse().unwrap();
+            let (rest, error) = client.read_to_eof().await;
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(rest.len(), if has_body { length } else { 0 }, "{request}");
+        }
+    }
+}
