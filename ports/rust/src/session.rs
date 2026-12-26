@@ -340,7 +340,7 @@ impl Session<'_> {
         let closing = head.closes();
         self.prepare(&mut head, framing);
         self.add_forwarding_fields(&mut head);
-        let mut conn = match self.upstream.take() {
+        let mut conn = match self.upstream.take().and_then(Conn::if_quiet) {
             Some(conn) => conn,
             // The token authenticates the connection, so only its first request carries one.
             None => match self.dial_upstream(&head).await {
@@ -375,15 +375,13 @@ impl Session<'_> {
         let target = head.authority.endpoint(80);
         let closing = head.closes();
         self.prepare(&mut head, framing);
-        let mut conn = match self.direct.take() {
-            Some((bound, conn)) if bound == target => conn,
-            other => {
-                drop(other);
-                match self.dial_direct(&target, "HTTP").await {
-                    Ok(conn) => conn,
-                    Err(error) => return self.answer(error, with_body).await,
-                }
-            }
+        let kept = self.direct.take().filter(|(bound, _)| *bound == target);
+        let mut conn = match kept.and_then(|(_, conn)| conn.if_quiet()) {
+            Some(conn) => conn,
+            None => match self.dial_direct(&target, "HTTP").await {
+                Ok(conn) => conn,
+                Err(error) => return self.answer(error, with_body).await,
+            },
         };
         let next = self
             .run_exchange(&mut conn, &head, framing, closing, false)

@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -75,6 +75,19 @@ pub struct Conn {
 }
 
 impl Conn {
+    /// Keeps the connection only if it can take another request: still open, and nothing received
+    /// since the last response. Stray bytes would be taken for the answer to the next request.
+    pub fn if_quiet(mut self) -> Option<Self> {
+        let mut byte = [0];
+        let mut read = ReadBuf::new(&mut byte);
+        let mut cx = Context::from_waker(Waker::noop());
+        let quiet = self.buf.is_empty()
+            && Pin::new(&mut self.stream)
+                .poll_read(&mut cx, &mut read)
+                .is_pending();
+        quiet.then_some(self)
+    }
+
     pub fn activity(&self) -> Arc<Activity> {
         let tcp = match &self.stream {
             Stream::Plain(tcp) => tcp,
