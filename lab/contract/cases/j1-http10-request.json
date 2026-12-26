@@ -1,0 +1,40 @@
+{
+  "id": "j1-http10-request",
+  "catalogue": "STD-J1",
+  "catches": "forwards the request of an HTTP/1.0 client with the client's version",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/j1",
+            "proto": "HTTP/1.1"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/j1 HTTP/1.0\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "OK"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

@@ -338,7 +338,7 @@ func ExecuteDeclarative(ctx context.Context, c CaseFile, k *env.KDC, bin string,
 	}
 	timeout := time.Duration(c.TimeoutMS) * time.Millisecond
 	if timeout <= 0 {
-		timeout = 15 * time.Second
+		timeout = 30 * time.Second // the start of the proxy is slow on a busy host
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

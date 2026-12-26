@@ -1,0 +1,44 @@
+{
+  "id": "j1-http10-response-direct",
+  "catalogue": "STD-J1",
+  "catches": "relays the HTTP/1.0 of a server's status line on the direct route",
+  "flags": [
+    "-noproxy",
+    "*"
+  ],
+  "upstream": [],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/j1"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/j1 HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\nConnection: close\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "status_line": "HTTP/1.1 200 OK",
+        "body": "hello"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}
