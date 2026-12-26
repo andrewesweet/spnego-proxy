@@ -506,7 +506,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         l.close_retired(i)
         let up = flush(mut l.slots[i].session.server)
         let down = flush(mut l.slots[i].session.client)
-        if up || (down && l.slots[i].session.phase is .Tunnel) { l.slots[i].session.progress(now) }
+        l.slots[i].session.wrote(Taken { server: up, client: down }, now)
         if !asked && !up && !down { break }
     }
     l.watch(i)
