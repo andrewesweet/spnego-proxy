@@ -24,7 +24,10 @@ const (
 
 const windowsScript = `
 $ProgressPreference = 'SilentlyContinue'
-Add-Type -TypeDefinition @'
+$ok = $false
+for ($attempt = 0; $attempt -lt 3 -and -not $ok; $attempt++) {
+  try {
+    Add-Type -TypeDefinition @'
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -96,7 +99,16 @@ public static class WinLoadSampler
             nowMs, interval, other, vm, selfTicks, (long)freeBytes);
     }
 }
-'@
+'@ -ErrorAction Stop
+    $ok = $true
+  } catch {
+    Start-Sleep -Milliseconds 500
+  }
+}
+if (-not $ok) {
+  [Console]::Error.WriteLine("WINERR add-type failed")
+  exit 1
+}
 while ($true) {
   $line = [WinLoadSampler]::Sample()
   [Console]::Out.WriteLine($line)
@@ -220,7 +232,7 @@ func startWindowsSampler(ctx context.Context) (*winSampler, string) {
 		s.mu.Unlock()
 		close(s.done)
 	}()
-	deadline := time.After(20 * time.Second)
+	deadline := time.After(30 * time.Second)
 	for {
 		s.mu.Lock()
 		ready := false
@@ -238,7 +250,14 @@ func startWindowsSampler(ctx context.Context) (*winSampler, string) {
 		}
 		if closed {
 			s.cancel()
-			return nil, "powershell.exe exited before sampling"
+			note := "powershell.exe exited before sampling"
+			if msg := strings.TrimSpace(s.stderr.String()); msg != "" {
+				if len(msg) > 240 {
+					msg = msg[:240]
+				}
+				note += ": " + msg
+			}
+			return nil, note
 		}
 		select {
 		case <-wait:
