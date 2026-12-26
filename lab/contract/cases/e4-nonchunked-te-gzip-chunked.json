@@ -1,0 +1,25 @@
+{
+  "id": "e4-nonchunked-te-gzip-chunked",
+  "catalogue": "STD-E4",
+  "catches": "forwards a request with Transfer-Encoding gzip, chunked or returns a status other than 400/501",
+  "flags": [],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "POST http://example.com/e3 HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: gzip, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status_one_of": [
+          400,
+          501
+        ]
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

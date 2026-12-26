@@ -560,3 +560,47 @@ test "an HTTP/1.0 client gets a chunked body decoded and then the end" {
         }
     }
 }
+
+test "a malformed later request is answered and an unfinished one is not" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let post = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\n"
+        let whole = [
+            "GET http://a.example/ HTTP/1.1\r\n\r\n", "CONNECT a.example:443 HTTP/1.1\r\n\r\n", "nonsense\r\n\r\n", "GET http://a.example/ HTTP/1.1\nHost: a.example\n\n",
+            "${post}Content-Length: x\r\n\r\n", "${post}Transfer-Encoding: gzip\r\n\r\n",
+        ]
+        for text in whole {
+            let s = after_one_exchange(cfg)
+            s.client.rx.push_str("$text$GET_TWO")
+            assert s.drive(cfg, false, 0) is .Nothing
+            let got = drain(mut s.client)
+            assert got.starts_with("HTTP/1.1 400 ") && got.contains("error=http_request_error") && got.contains("Connection: close")
+            assert s.client.fin && s.phase is .Closing
+        }
+        for text in ["", "GET http://a.exa"] {
+            let ended = after_one_exchange(cfg)
+            ended.client.rx.push_str(text)
+            ended.client.eof = true
+            let _ = ended.drive(cfg, false, 0)
+            assert drain(mut ended.client) == "" && ended.client.fin
+            let late = after_one_exchange(cfg)
+            late.client.rx.push_str(text)
+            // The deadline runs from the end of the exchange, whatever has arrived since.
+            late.touch(20 * SECOND)
+            assert late.drive(cfg, false, 20 * SECOND) is .Nothing
+            assert late.deadline(cfg) is .Some(due) && due == cfg.read_timeout
+            assert late.expire(cfg.read_timeout) is .Close(_)
+            assert late.client.tx.is_empty()
+        }
+    }
+}
+
+fn after_one_exchange(cfg: Config) -> Session needs { Log, std.sys.Random } {
+    let s = client_says(GET_ONE)
+    forward(mut s, cfg)
+    let _ = drain(mut s.server)
+    s.server.rx.push_str(OK_ONE)
+    assert s.drive(cfg, false, 0) is .Nothing
+    assert drain(mut s.client).ends_with("one")
+    s
+}

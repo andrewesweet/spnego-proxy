@@ -1,0 +1,66 @@
+{
+  "id": "limits-4-never-answers-get-direct",
+  "catalogue": "FEAT-LIMITS-4",
+  "catches": "waits for ever for a silent target on the direct route",
+  "flags": [
+    "-noproxy",
+    "*",
+    "-response-timeout",
+    "1s"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/"
+          }
+        },
+        {
+          "op": "expect_closed"
+        }
+      ]
+    }
+  ],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/ HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 504,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=connection_read_timeout"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=utf-8"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          },
+          {
+            "name": "Content-Length",
+            "value": "197"
+          },
+          {
+            "name": "Proxy-Authenticate",
+            "absent": true
+          }
+        ],
+        "body": "spnego-proxy error: connection_read_timeout\n\nThe proxy timed out waiting for a response.\n\nSuggested action: Retry the request. If the server is known to be slow to answer, raise -response-timeout.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

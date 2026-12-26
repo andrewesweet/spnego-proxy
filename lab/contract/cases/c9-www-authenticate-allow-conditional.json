@@ -1,0 +1,111 @@
+{
+  "id": "c9-www-authenticate-allow-conditional",
+  "catalogue": "STD-C9",
+  "catches": "drops a WWW-Authenticate field line or challenge, alters Allow, or rewrites conditional request fields",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/c9-401"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate\r\nWWW-Authenticate: Basic realm=\"a\", Digest realm=\"b\"\r\nContent-Length: 0\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/c9-405"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD, OPTIONS\r\nContent-Length: 0\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/c9-cond",
+            "headers": [
+              {
+                "name": "If-None-Match",
+                "value": "\"etag-1\""
+              },
+              {
+                "name": "If-Modified-Since",
+                "value": "Wed, 21 Oct 2015 07:28:00 GMT"
+              },
+              {
+                "name": "If-Match",
+                "value": "\"etag-0\""
+              },
+              {
+                "name": "If-Unmodified-Since",
+                "value": "Tue, 20 Oct 2015 07:28:00 GMT"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/c9-401 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 401,
+        "headers": [
+          {
+            "name": "WWW-Authenticate",
+            "values": [
+              "Negotiate",
+              "Basic realm=\"a\", Digest realm=\"b\""
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://example.com/c9-405 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 405,
+        "headers": [
+          {
+            "name": "Allow",
+            "value": "GET, HEAD, OPTIONS"
+          }
+        ]
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://example.com/c9-cond HTTP/1.1\r\nHost: example.com\r\nIf-None-Match: \"etag-1\"\r\nIf-Modified-Since: Wed, 21 Oct 2015 07:28:00 GMT\r\nIf-Match: \"etag-0\"\r\nIf-Unmodified-Since: Tue, 20 Oct 2015 07:28:00 GMT\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "OK"
+      }
+    }
+  ]
+}

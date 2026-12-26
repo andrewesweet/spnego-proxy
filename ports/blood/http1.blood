@@ -170,8 +170,12 @@ fn trimmed(buf: [u8], from: u64, to: u64) -> std.bytes.Span {
     span(a, b)
 }
 
-/// Parses a request head that ends with its blank line.
+/// Parses a request head that ends with its blank line. Every line has to end
+/// with CR LF: a next hop that does not take a bare LF would see other lines.
 pub fn Head.request(bytes: [u8]) -> Head fails { HeadError } {
+    for i in 0..bytes.len {
+        if bytes[i] == '\n' && (i == 0 || bytes[i - 1] != '\r') { fail .Malformed }
+    }
     let raw = std.bytes.Bytes.new()
     raw.push_bytes(bytes)
     let (end, next) = line_at(bytes, 0)

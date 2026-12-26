@@ -31,18 +31,21 @@ type UpstreamStep struct {
 }
 
 type RequestExpect struct {
-	Method     string         `json:"method,omitempty"`
-	Target     string         `json:"target,omitempty"`
-	Proto      string         `json:"proto,omitempty"`
-	Headers    []HeaderExpect `json:"headers,omitempty"`
-	Body       *string        `json:"body,omitempty"`
-	BodyBase64 *string        `json:"body_base64,omitempty"`
-	Trailers   []HeaderExpect `json:"trailers,omitempty"`
+	Method      string         `json:"method,omitempty"`
+	Target      string         `json:"target,omitempty"`
+	TargetOneOf []string       `json:"target_one_of,omitempty"`
+	Proto       string         `json:"proto,omitempty"`
+	Headers     []HeaderExpect `json:"headers,omitempty"`
+	Body        *string        `json:"body,omitempty"`
+	BodyBase64  *string        `json:"body_base64,omitempty"`
+	Trailers    []HeaderExpect `json:"trailers,omitempty"`
 }
 
 type HeaderExpect struct {
-	Name          string   `json:"name"`
-	Absent        bool     `json:"absent,omitempty"`
+	Name   string `json:"name"`
+	Absent bool   `json:"absent,omitempty"`
+	// Optional accepts a missing field. A field that is there is still checked.
+	Optional      bool     `json:"optional,omitempty"`
 	Present       *bool    `json:"present,omitempty"`
 	Value         *string  `json:"value,omitempty"`
 	ValueContains string   `json:"value_contains,omitempty"`
@@ -108,6 +111,9 @@ func (h HeaderExpect) check(fields []HeaderField, vars Vars) error {
 		if len(got) > 0 {
 			return fmt.Errorf("header %s: want absent, got %q", h.Name, got)
 		}
+		return nil
+	}
+	if h.Optional && len(got) == 0 {
 		return nil
 	}
 	if h.Present != nil {
@@ -207,6 +213,20 @@ func checkRequest(m *Message, exp *RequestExpect, vars Vars) error {
 	}
 	if exp.Target != "" && m.Target != vars.expand(exp.Target) {
 		return fmt.Errorf("request target: want %q, got %q (line %q)", vars.expand(exp.Target), m.Target, m.RequestLine)
+	}
+	if len(exp.TargetOneOf) > 0 {
+		ok := false
+		var wants []string
+		for _, cand := range exp.TargetOneOf {
+			cand = vars.expand(cand)
+			wants = append(wants, cand)
+			if m.Target == cand {
+				ok = true
+			}
+		}
+		if !ok {
+			return fmt.Errorf("request target: want one of %q, got %q (line %q)", wants, m.Target, m.RequestLine)
+		}
 	}
 	if exp.Proto != "" && m.Proto != vars.expand(exp.Proto) {
 		return fmt.Errorf("request protocol: want %q, got %q", vars.expand(exp.Proto), m.Proto)
@@ -371,6 +391,22 @@ func (s *ScriptedServer) runStep(conn net.Conn, br *bufio.Reader, st UpstreamSte
 		if err := checkRawBytes(st.Bytes, st.BytesB64, buf, vars); err != nil {
 			return err
 		}
+	case "read_chunked_body":
+		s.deadline(conn, s.timeout)
+		body, trailers, err := parseChunked(br)
+		if err != nil {
+			return fmt.Errorf("read_chunked_body: %w (got %q)", err, string(body))
+		}
+		if st.Expect != nil {
+			if err := checkBody(st.Expect.Body, st.Expect.BodyBase64, body, vars); err != nil {
+				return err
+			}
+			if len(st.Expect.Trailers) > 0 {
+				if err := checkHeaders(trailers, st.Expect.Trailers, vars, "request trailers"); err != nil {
+					return err
+				}
+			}
+		}
 	case "read_until":
 		if st.Until == "" {
 			return fmt.Errorf("read_until needs until")
@@ -494,6 +530,7 @@ func stepBytes(text, b64 string, vars Vars) ([]byte, error) {
 // Finish closes the listener, waits up to grace for every expected script to
 // finish, and returns all script/connection errors.
 func (s *ScriptedServer) Finish(grace time.Duration) []string {
+	s.awaitAccepts(time.Second)
 	s.closeOnce.Do(func() {
 		close(s.closed)
 		_ = s.ln.Close()
@@ -524,6 +561,25 @@ func (s *ScriptedServer) Finish(grace time.Duration) []string {
 		s.errs = append(s.errs, fmt.Sprintf("%s: expected %d connection(s), got %d", s.name, len(s.scripts), s.accepted))
 	}
 	return append([]string(nil), s.errs...)
+}
+
+// awaitAccepts waits for the connections that the scripts expect. The kernel can
+// have completed one that Accept has not returned yet, because the proxy need
+// not wait for its peer; closing the listener now would lose it.
+func (s *ScriptedServer) awaitAccepts(limit time.Duration) {
+	for deadline := time.Now().Add(limit); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		s.mu.Lock()
+		missing := s.accepted < len(s.scripts)
+		s.mu.Unlock()
+		select {
+		case <-s.closed:
+			return
+		default:
+		}
+		if !missing {
+			return
+		}
+	}
 }
 
 // Close is idempotent cleanup for early failures.

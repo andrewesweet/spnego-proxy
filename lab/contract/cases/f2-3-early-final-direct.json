@@ -1,0 +1,55 @@
+{
+  "id": "f2-3-early-final-direct",
+  "catalogue": "STD-F2.3",
+  "catches": "does not relay an early 417 on the direct route or reuses the connection after it",
+  "flags": [
+    "-noproxy",
+    "*"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request_head",
+          "expect": {
+            "method": "POST",
+            "target": "/upload",
+            "headers": [
+              {
+                "name": "Expect",
+                "value": "100-Continue"
+              },
+              {
+                "name": "Content-Length",
+                "value": "5"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 417 Expectation Failed\r\nContent-Length: 6\r\n\r\ndenied"
+        },
+        {
+          "op": "expect_closed"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "POST http://127.0.0.1:{{target_port}}/upload HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\nContent-Length: 5\r\nExpect: 100-Continue\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 417,
+        "body": "denied"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

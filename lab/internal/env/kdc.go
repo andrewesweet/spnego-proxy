@@ -38,10 +38,21 @@ type KDC struct {
 	stopErr  error
 }
 
+// KDCOptions customizes a disposable KDC. Zero values keep the defaults.
+type KDCOptions struct {
+	Password       string        // user password; empty keeps the default
+	TicketLifetime time.Duration // whole seconds; 0 keeps the default max_life
+}
+
 // StartKDC starts a disposable KDC in its own temporary directory on a free
 // high port. The realm has one user requiring preauthentication and an
 // exported keytab for HTTP/localhost.
 func StartKDC(ctx context.Context) (*KDC, error) {
+	return StartKDCWithOptions(ctx, KDCOptions{})
+}
+
+// StartKDCWithOptions starts a disposable KDC with the given settings.
+func StartKDCWithOptions(ctx context.Context, opts KDCOptions) (*KDC, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -56,15 +67,29 @@ func StartKDC(ctx context.Context) (*KDC, error) {
 		}
 	}()
 
-	port, err := freePort()
+	port, err := FreePort()
 	if err != nil {
 		return nil, err
+	}
+	password := opts.Password
+	if password == "" {
+		password = "correct-horse-1"
+	}
+	maxLife := "1d 0h 0m 0s"
+	ticketLifetime := ""
+	if opts.TicketLifetime > 0 {
+		secs := int(opts.TicketLifetime / time.Second)
+		if secs < 1 {
+			return nil, fmt.Errorf("KDC ticket lifetime %s is shorter than one second", opts.TicketLifetime)
+		}
+		maxLife = fmt.Sprintf("0d 0h 0m %ds", secs)
+		ticketLifetime = fmt.Sprintf(" ticket_lifetime = 0d 0h 0m %ds\n", secs)
 	}
 	k := &KDC{
 		Dir:          dir,
 		Realm:        "TEST.LOCAL",
 		User:         "alice",
-		Password:     "correct-horse-1",
+		Password:     password,
 		PasswordFile: filepath.Join(dir, "password.txt"),
 		Krb5Conf:     filepath.Join(dir, "krb5.conf"),
 		Keytab:       filepath.Join(dir, "http.keytab"),
@@ -82,12 +107,12 @@ func StartKDC(ctx context.Context) (*KDC, error) {
   database_name = %s
   key_stash_file = %s
   acl_file = %s
-  max_life = 1d 0h 0m 0s
+  max_life = %s
   max_renewable_life = 7d 0h 0m 0s
   master_key_type = aes256-cts-hmac-sha1-96
   supported_enctypes = aes256-cts-hmac-sha1-96:normal
-  kdc_ports = %d
-  kdc_tcp_ports = %d
+  kdc_listen = 127.0.0.1:%d
+  kdc_tcp_listen = 127.0.0.1:%d
  }
 
 [logging]
@@ -98,6 +123,7 @@ func StartKDC(ctx context.Context) (*KDC, error) {
 		filepath.Join(dir, "krb5kdc"),
 		filepath.Join(dir, ".k5."+k.Realm),
 		filepath.Join(dir, "kadm5.acl"),
+		maxLife,
 		port, port,
 		filepath.Join(dir, "kdc.log"),
 		filepath.Join(dir, "kadmin.log"),
@@ -110,7 +136,7 @@ func StartKDC(ctx context.Context) (*KDC, error) {
  udp_preference_limit = 1
  forwardable = true
  renew_lifetime = 7d
- default_tkt_enctypes = aes256-cts-hmac-sha1-96
+%s default_tkt_enctypes = aes256-cts-hmac-sha1-96
  default_tgs_enctypes = aes256-cts-hmac-sha1-96
  permitted_enctypes = aes256-cts-hmac-sha1-96
 
@@ -122,7 +148,7 @@ func StartKDC(ctx context.Context) (*KDC, error) {
 [domain_realm]
  .localhost = %s
  localhost = %s
-`, k.Realm, k.Realm, port, k.Realm, k.Realm)
+`, k.Realm, ticketLifetime, k.Realm, port, k.Realm, k.Realm)
 
 	kdcConfPath := filepath.Join(dir, "kdc.conf")
 	if err := os.WriteFile(kdcConfPath, []byte(kdcConf), 0o600); err != nil {
@@ -154,7 +180,7 @@ func StartKDC(ctx context.Context) (*KDC, error) {
 	if err := run("kdb5_util", "create", "-s", "-r", k.Realm, "-P", master); err != nil {
 		return nil, err
 	}
-	if err := run("kadmin.local", "-r", k.Realm, "-q", fmt.Sprintf("addprinc -pw %s %s", k.Password, k.User)); err != nil {
+	if err := run("kadmin.local", "-r", k.Realm, "-q", fmt.Sprintf("addprinc -pw %s %s", kadminQuote(k.Password), k.User)); err != nil {
 		return nil, err
 	}
 	if err := run("kadmin.local", "-r", k.Realm, "-q", "modprinc +requires_preauth "+k.User); err != nil {
@@ -344,13 +370,4 @@ func (k *KDC) Stop() error {
 		}
 	})
 	return k.stopErr
-}
-
-func freePort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
 }

@@ -103,11 +103,14 @@ type tlsUpstream struct {
 }
 
 func startTLSUpstream(cert tls.Certificate) (*tlsUpstream, error) {
+	return startTLSUpstreamConfig(&tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+}
+
+func startTLSUpstreamConfig(cfg *tls.Config) (*tlsUpstream, error) {
 	raw, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
-	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 	ln := tls.NewListener(raw, cfg)
 	u := &tlsUpstream{Addr: raw.Addr().String(), ln: ln, closed: make(chan struct{})}
 	u.wg.Go(func() {
@@ -284,9 +287,79 @@ func runTLSInsecureWarning(ctx context.Context, cc *CaseContext) error {
 	}
 }
 
+// runTLSBelow12Refused checks the TLS 1.2 minimum: an upstream that only
+// speaks TLS 1.1 must fail the handshake without receiving an HTTP request.
+func runTLSBelow12Refused(ctx context.Context, cc *CaseContext) error {
+	k, err := startFreshKDC(ctx)
+	if err != nil {
+		return err
+	}
+	defer k.Stop()
+	fx, err := newTLSFixtures()
+	if err != nil {
+		return err
+	}
+	const legacySuite = tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA
+	up, err := startTLSUpstreamConfig(&tls.Config{
+		Certificates: []tls.Certificate{fx.goodCert},
+		MinVersion:   tls.VersionTLS10,
+		MaxVersion:   tls.VersionTLS11,
+		CipherSuites: []uint16{legacySuite},
+	})
+	if err != nil {
+		return err
+	}
+	defer up.Close()
+	// Prove the upstream really completes a TLS 1.1 handshake with the trusted
+	// certificate and right name before expecting the proxy to refuse it.
+	caPEM, err := os.ReadFile(fx.caFile)
+	if err != nil {
+		return err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return errors.New("failed to parse lab CA")
+	}
+	probe, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", up.Addr, &tls.Config{
+		RootCAs:      pool,
+		ServerName:   "127.0.0.1",
+		MinVersion:   tls.VersionTLS10,
+		MaxVersion:   tls.VersionTLS11,
+		CipherSuites: []uint16{legacySuite},
+	})
+	if err != nil {
+		return fmt.Errorf("probe TLS 1.1 upstream: %w", err)
+	}
+	if v := probe.ConnectionState().Version; v > tls.VersionTLS11 {
+		_ = probe.Close()
+		return fmt.Errorf("probe TLS upstream version: want <= TLS 1.1, got %#x", v)
+	}
+	_ = probe.Close()
+	if got := up.Requests(); got != 0 {
+		return fmt.Errorf("probe sent %d HTTP request(s), want 0", got)
+	}
+	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-upstream-tls", "-upstream-ca", fx.caFile)
+	if err != nil {
+		return err
+	}
+	defer p.Stop()
+	m, err := sendRequestAndRead(p.Addr, testGET)
+	if err != nil {
+		return err
+	}
+	if err := expectProxyError(m, 502, "connection_refused", refusedErrBody); err != nil {
+		return fmt.Errorf("TLS 1.1 upstream: %w", err)
+	}
+	if got := up.Requests(); got != 0 {
+		return fmt.Errorf("TLS 1.1 upstream received %d HTTP request(s), want 0", got)
+	}
+	return nil
+}
+
 func init() {
 	registerCoded(CodedCase{ID: "tls-upstream-modes", Catalogue: "FEAT-TLS-1", Catches: "custom CA TLS upstream fails, fails to use TLS, or insecure mode lacks warning", Run: runTLSUpstreamModes})
 	registerCoded(CodedCase{ID: "tls-bad-name", Catalogue: "FEAT-TLS-1", Catches: "accepts certificate with mismatched host name", Run: runTLSBadName})
+	registerCoded(CodedCase{ID: "tls-below-1-2-refused", Catalogue: "FEAT-TLS-1", Parallel: true, Catches: "accepts a TLS 1.1 upstream handshake and sends an HTTP request instead of failing with 502 connection_refused", Run: runTLSBelow12Refused})
 	registerCoded(CodedCase{ID: "tls-bad-name-mapping", Catalogue: "FEAT-TLS-2", Catches: "mismatched certificate host name is not mapped to 502 connection_refused", Run: runTLSBadName})
 	registerCoded(CodedCase{ID: "tls-insecure-warning", Catalogue: "FEAT-CLI-20", Catches: "-upstream-tls-insecure does not log startup warning", Run: runTLSInsecureWarning})
 }

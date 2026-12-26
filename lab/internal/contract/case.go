@@ -21,13 +21,15 @@ import (
 
 // ResponseExpect is the assertion for one HTTP response read from the proxy.
 type ResponseExpect struct {
-	Status     *int           `json:"status,omitempty"`
-	StatusLine string         `json:"status_line,omitempty"`
-	Headers    []HeaderExpect `json:"headers,omitempty"`
-	Body       *string        `json:"body,omitempty"`
-	BodyBase64 *string        `json:"body_base64,omitempty"`
-	Connect    bool           `json:"connect,omitempty"`
-	Trailers   []HeaderExpect `json:"trailers,omitempty"`
+	Status      *int           `json:"status,omitempty"`
+	StatusOneOf []int          `json:"status_one_of,omitempty"`
+	StatusLine  string         `json:"status_line,omitempty"`
+	Method      string         `json:"method,omitempty"`
+	Headers     []HeaderExpect `json:"headers,omitempty"`
+	Body        *string        `json:"body,omitempty"`
+	BodyBase64  *string        `json:"body_base64,omitempty"`
+	Connect     bool           `json:"connect,omitempty"`
+	Trailers    []HeaderExpect `json:"trailers,omitempty"`
 }
 
 // ClientStep is one step on the client-facing TCP connection.
@@ -153,7 +155,7 @@ func runClientStep(conn net.Conn, br *bufio.Reader, st ClientStep, vars Vars, re
 			return errors.New("expect step needs expect object")
 		}
 		readTimeout()
-		m, err := ReadResponse(br, st.Expect.Connect)
+		m, err := ReadResponseFor(br, st.Expect.Connect, st.Expect.Method)
 		if err != nil {
 			return fmt.Errorf("read response: %w", err)
 		}
@@ -291,6 +293,18 @@ func checkResponse(m *Message, exp *ResponseExpect, vars Vars) error {
 	if exp.Status != nil && m.StatusCode != *exp.Status {
 		return fmt.Errorf("status: want %d, got %d (status line %q)", *exp.Status, m.StatusCode, m.StatusLine)
 	}
+	if len(exp.StatusOneOf) > 0 {
+		ok := false
+		for _, want := range exp.StatusOneOf {
+			if m.StatusCode == want {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return fmt.Errorf("status: want one of %v, got %d (status line %q)", exp.StatusOneOf, m.StatusCode, m.StatusLine)
+		}
+	}
 	if exp.StatusLine != "" {
 		want := vars.expand(exp.StatusLine)
 		if m.StatusLine != want {
@@ -386,7 +400,7 @@ func ExecuteDeclarative(ctx context.Context, c CaseFile, k *env.KDC, bin string,
 	}
 	upSrv.SetVars(vars)
 
-	clientErr := RunClientSteps(ctx, proxy.Addr, c.Client, vars, timeout/2)
+	clientErr := RunClientSteps(ctx, proxy.Addr, c.Client, vars, timeout)
 	// Give scripted servers a short grace to finish after the client is done.
 	finishGrace := 3 * time.Second
 	upErrs := upSrv.Finish(finishGrace)

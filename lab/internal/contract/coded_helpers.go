@@ -59,23 +59,11 @@ func startProxyRetry(ctx context.Context, bin string, k *env.KDC, upstream strin
 
 // freeClosedAddr returns a loopback TCP address with nothing listening.
 func freeClosedAddr() (string, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	port, err := env.FreePort()
 	if err != nil {
 		return "", err
 	}
-	addr := l.Addr().String()
-	_ = l.Close()
-	return addr, nil
-}
-
-func freePort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	_ = l.Close()
-	return port, nil
+	return fmt.Sprintf("127.0.0.1:%d", port), nil
 }
 
 func writePasswordTemp(dir, content string, mode os.FileMode) (string, error) {
@@ -284,6 +272,95 @@ func waitExit(p *env.Proxy, timeout time.Duration) (int, error) {
 // sendSignal sends sig to the proxy process.
 func sendSignal(p *env.Proxy, sig os.Signal) error {
 	return p.Signal(sig)
+}
+
+// connectTimeoutAddr is a loopback TCP listener with a full accept queue and
+// no reader, so a fresh connect gets no SYN-ACK and times out. It proves the
+// dial timeout path rather than relying on a stalled application protocol.
+type connectTimeoutAddr struct {
+	addr string
+	fd   int
+	held []net.Conn
+	once sync.Once
+}
+
+// startConnectTimeoutAddr creates the listener and fills its queue until a
+// fresh dial times out, which checks the address is really silent first.
+func startConnectTimeoutAddr() (*connectTimeoutAddr, error) {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		return nil, fmt.Errorf("blackhole socket: %w", err)
+	}
+	syscall.CloseOnExec(fd)
+	fail := func(err error) (*connectTimeoutAddr, error) {
+		_ = syscall.Close(fd)
+		return nil, err
+	}
+	sa := &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}
+	if err := syscall.Bind(fd, sa); err != nil {
+		return fail(fmt.Errorf("blackhole bind: %w", err))
+	}
+	if err := syscall.Listen(fd, 1); err != nil {
+		return fail(fmt.Errorf("blackhole listen: %w", err))
+	}
+	got, err := syscall.Getsockname(fd)
+	if err != nil {
+		return fail(fmt.Errorf("blackhole getsockname: %w", err))
+	}
+	port := got.(*syscall.SockaddrInet4).Port
+	b := &connectTimeoutAddr{addr: fmt.Sprintf("127.0.0.1:%d", port), fd: fd}
+	for range 32 {
+		conn, err := net.DialTimeout("tcp", b.addr, 120*time.Millisecond)
+		if err == nil {
+			b.held = append(b.held, conn)
+			continue
+		}
+		ne, ok := err.(net.Error)
+		if !ok || !ne.Timeout() {
+			b.Close()
+			return nil, fmt.Errorf("blackhole fill dial: %w", err)
+		}
+		// Confirm with a fresh dial that the queue is now dropping SYNs.
+		conn, err = net.DialTimeout("tcp", b.addr, 250*time.Millisecond)
+		if err == nil {
+			b.held = append(b.held, conn)
+			continue
+		}
+		if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+			b.Close()
+			return nil, fmt.Errorf("blackhole verify dial: %w", err)
+		}
+		return b, nil
+	}
+	b.Close()
+	return nil, errors.New("blackhole listener never filled its accept queue")
+}
+
+func (b *connectTimeoutAddr) Addr() string { return b.addr }
+
+func (b *connectTimeoutAddr) Close() {
+	b.once.Do(func() {
+		_ = syscall.Close(b.fd)
+		for _, c := range b.held {
+			_ = c.Close()
+		}
+		b.held = nil
+	})
+}
+
+// sleepCtx waits for d or until ctx ends.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 var sigTerm = syscall.SIGTERM

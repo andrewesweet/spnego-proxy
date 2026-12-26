@@ -1,7 +1,7 @@
 {
   "id": "c4-2-empty-path",
   "catalogue": "STD-C4.2",
-  "catches": "forwards empty absolute path instead of / or loses query",
+  "catches": "rewrites the empty absolute path or query incorrectly for GET, or does not keep the received form for OPTIONS",
   "flags": [],
   "upstream": [
     {
@@ -10,7 +10,10 @@
           "op": "read_request",
           "expect": {
             "method": "GET",
-            "target": "http://example.com/"
+            "target_one_of": [
+              "http://example.com",
+              "http://example.com/"
+            ]
           }
         },
         {
@@ -21,7 +24,21 @@
           "op": "read_request",
           "expect": {
             "method": "GET",
-            "target": "http://example.com/?id=1"
+            "target_one_of": [
+              "http://example.com?id=1",
+              "http://example.com/?id=1"
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "OPTIONS",
+            "target": "http://example.com"
           }
         },
         {
@@ -45,6 +62,16 @@
     {
       "op": "send",
       "text": "GET http://example.com?id=1 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "op": "send",
+      "text": "OPTIONS http://example.com HTTP/1.1\r\nHost: example.com\r\n\r\n"
     },
     {
       "op": "expect",

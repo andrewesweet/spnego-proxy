@@ -1,0 +1,67 @@
+{
+  "id": "e2-conflicting-cl-list-direct",
+  "catalogue": "STD-E2",
+  "catches": "relays or fails to close the server connection after one comma-list Content-Length with differing values on the direct route",
+  "flags": [
+    "-noproxy",
+    "*"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/e2"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\nhello"
+        },
+        {
+          "op": "expect_closed"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/e2 HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 502,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_protocol_error"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=utf-8"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          },
+          {
+            "name": "Content-Length",
+            "value": "262"
+          },
+          {
+            "name": "Via",
+            "absent": true
+          }
+        ],
+        "body": "spnego-proxy error: http_protocol_error\n\nThe upstream proxy sent a response with an invalid Content-Length header.\n\nSuggested action: This may indicate a misconfigured upstream proxy or an attempt at response splitting. Contact the upstream proxy administrator.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

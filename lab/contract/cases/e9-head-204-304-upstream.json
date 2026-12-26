@@ -1,0 +1,113 @@
+{
+  "id": "e9-head-204-304-upstream",
+  "catalogue": "STD-E9",
+  "catches": "waits for a body after HEAD, 204 or 304 on the upstream route and loses the next response",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "HEAD",
+            "target": "http://example.com/e9"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/e9"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 204 No Content\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/e9b"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/e9c"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "HEAD http://example.com/e9 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "method": "HEAD",
+        "headers": [
+          {
+            "name": "Content-Length",
+            "value": "5"
+          }
+        ]
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://example.com/e9 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://example.com/e9b HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 304,
+        "headers": [
+          {
+            "name": "Content-Length",
+            "value": "5",
+            "optional": true
+          }
+        ]
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://example.com/e9c HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "OK"
+      }
+    }
+  ]
+}

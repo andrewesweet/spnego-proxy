@@ -1,0 +1,116 @@
+{
+  "id": "e9-head-204-304-direct",
+  "catalogue": "STD-E9",
+  "catches": "waits for a body after HEAD, 204 or 304 on the direct route and loses the next response",
+  "flags": [
+    "-noproxy",
+    "*"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "HEAD",
+            "target": "/e9"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/e9"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 204 No Content\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/e9b"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/e9c"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "HEAD http://127.0.0.1:{{target_port}}/e9 HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "method": "HEAD",
+        "headers": [
+          {
+            "name": "Content-Length",
+            "value": "5"
+          }
+        ]
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/e9 HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/e9b HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 304,
+        "headers": [
+          {
+            "name": "Content-Length",
+            "value": "5",
+            "optional": true
+          }
+        ]
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/e9c HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "OK"
+      }
+    }
+  ]
+}

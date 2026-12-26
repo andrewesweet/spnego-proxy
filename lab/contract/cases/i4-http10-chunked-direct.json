@@ -1,0 +1,52 @@
+{
+  "id": "i4-http10-chunked-direct",
+  "catalogue": "STD-I4",
+  "catches": "sends Transfer-Encoding or Trailer to an HTTP/1.0 client or fails to decode a chunked direct response",
+  "flags": [
+    "-noproxy",
+    "*"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/i4"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n5\r\nhello\r\n0\r\nX-Checksum: abc123\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/i4 HTTP/1.0\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "Transfer-Encoding",
+            "absent": true
+          },
+          {
+            "name": "Trailer",
+            "absent": true
+          }
+        ],
+        "body": "hello"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}
