@@ -281,7 +281,7 @@ Boxes for every slice, in each port:
 - [ ] Live: `lab conform -c <port> -slice <x>` and `lab native -c <port> -slice <x>` exit 0.
 - [ ] Perf: from slice c, `lab bench -blocks 6` is recorded. Nothing is tuned to it.
 
-The baseline is done when all 100 required rules pass against `contract/v1`, Astra has reviewed the
+The baseline is done when all 104 required rules pass against `contract/v1`, Astra has reviewed the
 port, and the orchestrator has tagged `baseline/rust` or `baseline/blood`.
 
 **First step for Blood.** A walking skeleton before slice a: one process that logs in through the C
