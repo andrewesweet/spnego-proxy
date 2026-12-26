@@ -12,44 +12,6 @@ import (
 	"time"
 )
 
-// startAnsweringServer answers every request head with answer, or with a body
-// "second" when the target ends in /second. It sends each head it reads on
-// the channel.
-func startAnsweringServer(t *testing.T, answer string) (addr string, heads <-chan string) {
-	t.Helper()
-	received := make(chan string, 8)
-	srv := startRawTCPServer(t, func(conn net.Conn) {
-		reader := bufio.NewReader(conn)
-		for {
-			head, err := readRawHead(reader)
-			if err != nil {
-				return
-			}
-			received <- head
-			reply := answer
-			if line, _, _ := strings.Cut(head, "\r\n"); strings.Contains(line, "/second ") {
-				reply = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond"
-			}
-			if _, err := io.WriteString(conn, reply); err != nil {
-				return
-			}
-		}
-	})
-	return srv.Addr(), received
-}
-
-// readRawHead reads up to and including the next empty line.
-func readRawHead(reader *bufio.Reader) (string, error) {
-	var head strings.Builder
-	for {
-		line, err := reader.ReadString('\n')
-		head.WriteString(line)
-		if err != nil || line == "\r\n" {
-			return head.String(), err
-		}
-	}
-}
-
 // parseHead returns the start line and the fields of a message, with the names
 // in canonical form and nothing hidden.
 func parseHead(t *testing.T, raw string) (string, textproto.MIMEHeader) {
@@ -64,22 +26,6 @@ func parseHead(t *testing.T, raw string) (string, textproto.MIMEHeader) {
 		t.Fatalf("read fields of %q: %v", raw, err)
 	}
 	return line, header
-}
-
-// forEachRoute runs test with a client connected to a proxy that sends
-// requests for server to it as the upstream proxy, and then directly.
-func forEachRoute(t *testing.T, server string, test func(t *testing.T, client net.Conn, direct bool)) {
-	t.Helper()
-	for _, route := range []string{"upstream", "direct"} {
-		t.Run(route, func(t *testing.T) {
-			cfg := defaultTestConfig(server, &stubTokenProvider{token: "test-token"})
-			if route == "direct" {
-				cfg.NoProxy = NewNoProxyMatcher("127.0.0.1")
-			}
-			addr, _, _ := startServeForTest(t, cfg, time.Second)
-			test(t, dialRawClient(t, addr), route == "direct")
-		})
-	}
 }
 
 // TestResponseWithoutBodyEndsAtHead checks RFC 9112 §6.3 rule 1: these
