@@ -576,7 +576,7 @@ func (r *runner) runS8(ctx context.Context, c Contestant, budget int, mask strin
 	start := time.Now()
 	starts := make([]float64, 0, startupSamples)
 	for range startupSamples {
-		took, err := env.TimeStartup(ctx, c.Bin, r.kdc, r.up.addr, lim.CPUs, c.Env)
+		took, err := env.TimeStartup(pctx, c.Bin, r.kdc, r.up.addr, lim)
 		if err != nil {
 			invalidate(&row, "startup: "+err.Error())
 			return row

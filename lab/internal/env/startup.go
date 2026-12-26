@@ -30,19 +30,20 @@ func proxyArgs(bin, addr, upstream string, k *KDC) []string {
 
 // TimeStartup measures from starting the process to its first 200, Kerberos
 // login included. It skips the cgroup scope, whose set-up would be counted.
-func TimeStartup(ctx context.Context, bin string, k *KDC, upstream, cpus string, extraEnv map[string]string) (time.Duration, error) {
+// The proxy gets the variables that WithEnv attached to ctx.
+func TimeStartup(ctx context.Context, bin string, k *KDC, upstream string, l Limits) (time.Duration, error) {
 	port, err := FreePort()
 	if err != nil {
 		return 0, err
 	}
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	cmd := exec.CommandContext(ctx, "taskset", append([]string{"-c", cpus}, proxyArgs(bin, addr, upstream, k)...)...)
+	cmd := exec.CommandContext(ctx, "taskset", append([]string{"-c", l.CPUs}, proxyArgs(bin, addr, upstream, k)...)...)
 	for _, kv := range os.Environ() {
 		if name, _, _ := strings.Cut(kv, "="); !strings.EqualFold(name, "NO_PROXY") {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
-	for name, v := range extraEnv {
+	for name, v := range envFromContext(ctx, l) {
 		cmd.Env = append(cmd.Env, name+"="+v)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
@@ -50,14 +51,23 @@ func TimeStartup(ctx context.Context, bin string, k *KDC, upstream, cpus string,
 	if err := cmd.Start(); err != nil {
 		return 0, err
 	}
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
 	defer func() {
 		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		<-exited
 	}()
 	for time.Since(start) < 15*time.Second {
 		conn, err := net.DialTimeout("tcp", addr, time.Second)
 		if err != nil {
-			time.Sleep(200 * time.Microsecond)
+			select {
+			case <-exited:
+				return 0, fmt.Errorf("the proxy ended before it answered: %v", cmd.ProcessState)
+			case <-time.After(200 * time.Microsecond):
+			}
 			continue
 		}
 		defer conn.Close()
