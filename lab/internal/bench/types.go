@@ -148,6 +148,7 @@ type Row struct {
 	Discarded           bool               `json:"discarded"`       // its block was disturbed and rerun
 	Attempt             int                `json:"attempt"`         // 0 for the block's first run
 	OtherCPUCores       float64            `json:"other_cpu_cores"` // Linux other processes plus Windows other work
+	CacheDrops          int64              `json:"cache_drops"`     // times the page cache was emptied during the run
 	WindowsWatched      bool               `json:"windows_watched"`
 	WindowsOtherCores   float64            `json:"windows_other_cores"`
 	WindowsMinFreeBytes int64              `json:"windows_min_free_bytes"`
@@ -200,6 +201,7 @@ type CapacityTrial struct {
 	UpstreamShare       float64 `json:"upstream_cpu_share"`
 	ProxyCPUShare       float64 `json:"proxy_cpu_share"`
 	OtherCPUCores       float64 `json:"other_cpu_cores"`
+	CacheDrops          int64   `json:"cache_drops"`
 	WindowsOtherCores   float64 `json:"windows_other_cores"`
 	WindowsMinFreeBytes int64   `json:"windows_min_free_bytes"`
 	Discarded           bool    `json:"discarded"`

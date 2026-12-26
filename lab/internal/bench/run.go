@@ -338,16 +338,17 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 			}
 			for attempt := 0; ; attempt++ {
 				rows := make([]Row, 0, len(order))
-				disturbed := 0.0
+				disturbed, drops := 0.0, int64(0)
 				for pos, name := range order {
 					row := r.runScenario(ctx, sc, byName[name], opts, mask, rates[sc], block, pos)
 					row.Attempt = attempt
 					disturbed = max(disturbed, row.OtherCPUCores)
+					drops += row.CacheDrops
 					rows = append(rows, row)
 				}
 				// Rerun the whole block, in its order, so that every pair is
 				// taken under the same conditions.
-				rerun := disturbed > maxOtherCores
+				rerun := disturbed > maxOtherCores || drops > 0
 				for _, row := range rows {
 					row.Discarded = rerun
 					status := "valid"
@@ -358,7 +359,7 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 						}
 					}
 					if rerun {
-						status += fmt.Sprintf(" DISCARD block, other_cpu=%.2f", disturbed)
+						status += fmt.Sprintf(" DISCARD block, other_cpu=%.2f cache_drops=%d", disturbed, drops)
 					}
 					allRows = append(allRows, row)
 					if err := writeJSONLine(rowsFile, row); err != nil {
@@ -433,7 +434,8 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 		row = r.initRow(sc, block, pos, c, opts.Budget, mask)
 		invalidate(&row, "unknown scenario")
 	}
-	row.OtherCPUCores = otherCores(before, sampleOtherCPU())
+	after := sampleOtherCPU()
+	row.OtherCPUCores, row.CacheDrops = otherCores(before, after), after.drops-before.drops
 	r.applyWindows(ctx, &row, winStart, time.Now())
 	return row
 }

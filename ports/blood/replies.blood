@@ -140,14 +140,15 @@ fn text_of(r: Reply) -> ReplyText {
 /// The RFC 9209 error type that a log line and Proxy-Status carry.
 pub fn Reply.token(r: Reply) -> str { text_of(r).token.clone() }
 
-/// Appends the whole response, which ends the client connection.
-pub fn Reply.write(r: Reply, mut out: std.bytes.Bytes) {
+/// Appends the response, which ends the client connection. The answer to a HEAD
+/// request announces the body and leaves it out.
+pub fn Reply.write(r: Reply, to_head: bool, mut out: std.bytes.Bytes) {
     let t = text_of(r)
     let body = "spnego-proxy error: ${t.token}\n\n${t.message}\n\nSuggested action: ${t.action}\n"
     let detail = if r is .UpstreamRejectedAuth { "; received-status=407" } else { "" }
     out.push_str("HTTP/1.1 ${t.status}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n")
     out.push_str("Content-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=${t.token}$detail\r\n\r\n")
-    out.push_str(body)
+    if !to_head { out.push_str(body) }
 }
 
 /// Appends the answer to a TRACE or OPTIONS request that may go no further.

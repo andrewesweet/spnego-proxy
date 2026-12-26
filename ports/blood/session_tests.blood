@@ -32,7 +32,7 @@ fn connect_server(mut s: Session, cfg: Config) needs { Log, std.sys.Random } {
 }
 
 /// Lets a request through to a new upstream connection.
-fn forward(mut s: Session, cfg: Config) needs { Log, std.sys.Random } {
+fn forward(mut s: Session, cfg: Config) needs { Log, std.sys.Random, std.sys.Clock } {
     assert s.drive(cfg, false, 0) is .Token
     assert s.token_ready(.Ok("dG9rZW4="), cfg, 0) is .Dial(host) && host == cfg.upstream
     connect_server(mut s, cfg)
@@ -595,7 +595,7 @@ test "a malformed later request is answered and an unfinished one is not" {
     }
 }
 
-fn after_one_exchange(cfg: Config) -> Session needs { Log, std.sys.Random } {
+fn after_one_exchange(cfg: Config) -> Session needs { Log, std.sys.Random, std.sys.Clock } {
     let s = client_says(GET_ONE)
     forward(mut s, cfg)
     let _ = drain(mut s.server)
@@ -603,4 +603,72 @@ fn after_one_exchange(cfg: Config) -> Session needs { Log, std.sys.Random } {
     assert s.drive(cfg, false, 0) is .Nothing
     assert drain(mut s.client).ends_with("one")
     s
+}
+
+test "an unsolicited 101 is refused and ends both connections" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        for request in [GET_ONE, "CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n"] {
+            let s = client_says(request)
+            forward(mut s, cfg)
+            s.server.rx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\nraw bytes")
+            assert s.drive(cfg, false, 0) is .Nothing
+            let got = drain(mut s.client)
+            assert got.starts_with("HTTP/1.1 502 ") && got.contains("error=http_protocol_error\r\n") && !got.contains("raw bytes")
+            assert s.client.fin && s.retired.len() == 1
+        }
+    }
+}
+
+test "an error for a HEAD request has no body, wherever it arises" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        for method in ["HEAD", "GET"] {
+            let ask = "$method http://a.example/ HTTP/1.1\r\nHost: a.example\r\n"
+            // On a kept connection, so that the flag follows each request.
+            let looped = after_one_exchange(cfg)
+            looped.client.rx.push_str("${ask}Via: 1.1 ${cfg.pseudonym}\r\n\r\n")
+            let _ = looped.drive(cfg, false, 0)
+            let garbled = client_says("$ask\r\n")
+            forward(mut garbled, cfg)
+            garbled.server.rx.push_str("nonsense\r\n\r\n")
+            let _ = garbled.drive(cfg, false, 0)
+            let late = client_says("$ask\r\n")
+            forward(mut late, cfg)
+            let _ = late.expire(cfg.response_timeout)
+            for got in [drain(mut looped.client), drain(mut garbled.client), drain(mut late.client)] {
+                assert got.starts_with("HTTP/1.1 50") && got.contains("Content-Length: ")
+                assert got.ends_with("\r\n\r\n") == (method == "HEAD")
+            }
+        }
+    }
+}
+
+test "a chunked HTTP/1.0 response is decoded and its connection closed" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        for noproxy in ["", "*"] {
+            let cfg = test_config(noproxy)
+            let s = client_says(GET_ONE)
+            if noproxy.is_empty() { forward(mut s, cfg) } else {
+                assert s.drive(cfg, false, 0) is .Dial(_)
+                connect_server(mut s, cfg)
+            }
+            s.server.rx.push_str("HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n0\r\n\r\n")
+            let _ = s.drive(cfg, false, 0)
+            let got = drain(mut s.client)
+            assert got.starts_with("HTTP/1.1 200 OK\r\n") && got.contains("3\r\none\r\n0\r\n")
+            assert s.retired.len() == 1 && !s.server.is_open()
+        }
+    }
+}
+
+test "an empty line before a request is ignored" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let first = client_says("\r\n$GET_ONE")
+        assert first.drive(cfg, false, 0) is .Token
+        let next = after_one_exchange(cfg)
+        next.client.rx.push_str("\r\n$GET_TWO")
+        assert next.drive(cfg, false, 0) is .Probe
+    }
 }
