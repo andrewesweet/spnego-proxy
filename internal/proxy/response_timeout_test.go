@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	responseTimeoutTest = 200 * time.Millisecond
+	responseTimeoutTest = 500 * time.Millisecond
 	responseTimeoutGap  = 100 * time.Millisecond
 
 	responseTimeoutBody = "spnego-proxy error: connection_read_timeout\n\nThe proxy timed out waiting for a response.\n\nSuggested action: Retry the request. If the server is known to be slow to answer, raise -response-timeout.\n"
@@ -188,7 +188,7 @@ func TestResponseTimeoutSilentUpstreamConnect(t *testing.T) {
 // TestResponseTimeoutSteadyBody checks that gaps below the timeout keep a
 // response alive for longer than the timeout in total.
 func TestResponseTimeoutSteadyBody(t *testing.T) {
-	const body = "hello"
+	const body = "hello world"
 	for _, route := range timeoutRoutes() {
 		t.Run(route.name, func(t *testing.T) {
 			srv := startRawTCPServer(t, func(conn net.Conn) {
@@ -197,7 +197,7 @@ func TestResponseTimeoutSteadyBody(t *testing.T) {
 					return
 				}
 				_ = conn.SetWriteDeadline(time.Now().Add(rawIOTimeout))
-				if _, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"); err != nil {
+				if _, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n"); err != nil {
 					return
 				}
 				for i := range len(body) {
@@ -290,7 +290,7 @@ func TestResponseTimeoutInterimResponsesRestartWait(t *testing.T) {
 					return
 				}
 				_ = conn.SetWriteDeadline(time.Now().Add(rawIOTimeout))
-				for range 2 {
+				for range 6 {
 					time.Sleep(responseTimeoutGap)
 					if _, err := io.WriteString(conn, "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"); err != nil {
 						return
@@ -304,7 +304,7 @@ func TestResponseTimeoutInterimResponsesRestartWait(t *testing.T) {
 
 			writeProxyGet(t, client, requestHost(srv.Addr(), route.direct), "/")
 			br := bufio.NewReader(client)
-			for i := range 2 {
+			for i := range 6 {
 				resp, err := http.ReadResponse(br, nil)
 				if err != nil {
 					t.Fatalf("read interim response %d: %v", i, err)
@@ -335,10 +335,10 @@ func TestResponseTimeoutInterimResponsesRestartWait(t *testing.T) {
 // request slower than the timeout does not count, with and without Expect:
 // 100-continue.
 func TestResponseTimeoutSlowRequestUpload(t *testing.T) {
-	const body = "ababab"
+	const body = "abababababab"
 	upload := func(t *testing.T, w io.Writer) {
 		t.Helper()
-		for range 3 {
+		for range 6 {
 			time.Sleep(responseTimeoutGap)
 			if _, err := io.WriteString(w, "ab"); err != nil {
 				t.Fatalf("write upload chunk: %v", err)
@@ -457,7 +457,7 @@ func TestResponseTimeoutSlowClientReader(t *testing.T) {
 
 			var got bytes.Buffer
 			buf := make([]byte, 4096)
-			for range 4 {
+			for range 6 {
 				time.Sleep(responseTimeoutGap)
 				n, err := io.ReadFull(resp.Body, buf)
 				if err != nil {
