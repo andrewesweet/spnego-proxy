@@ -349,6 +349,7 @@ func TestResponseViaKeepsEveryFieldLine(t *testing.T) {
 func TestA2_LoopDetectedOnLaterViaLine(t *testing.T) {
 	resp, reqs := proxyRawRoundTrip(t, "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n"+
 		"Via: 1.1 other\r\nVia: 1.1 "+testPseudonym+"\r\n\r\n")
+	defer func() { _ = resp.Body.Close() }()
 	assertProxyStatus(t, resp, http.StatusBadGateway, errorTypeProxyLoopDetected)
 	if len(reqs) != 0 {
 		t.Errorf("upstream received %d requests, want none", len(reqs))
