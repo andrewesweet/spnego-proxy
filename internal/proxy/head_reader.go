@@ -14,7 +14,7 @@ import (
 )
 
 // headReader reads HTTP messages from one connection. It looks at each message
-// head before net/http parses it, for two reasons:
+// head before net/http parses it, for three reasons:
 //
 //   - net/http deletes fields that the proxy has to act on: Connection when a
 //     response's value contains "close", and with it the names of the fields
@@ -23,6 +23,8 @@ import (
 //   - Whitespace before a colon in a response has to go first (RFC 9112 §5.1):
 //     net/http would take "Content-Length " for an unknown field and frame the
 //     body without it. In a request it is an error, and stays.
+//   - net/http takes the host of an absolute-form target and hides whether the
+//     request had a valid Host field (RFC 9112 §3.2).
 //
 // The embedded bufio.Reader holds whatever follows the last message, so a
 // tunnel can continue from it.
@@ -61,6 +63,9 @@ var errMalformedRequest = errors.New("malformed request")
 func (r *headReader) readRequest() (*http.Request, error) {
 	removed, headErr := r.prepareHead(false)
 	req, err := http.ReadRequest(r.Reader) // meets headErr again
+	if err == nil {
+		err = checkHost(req, removed.host)
+	}
 	if err != nil {
 		if headErr == nil {
 			err = fmt.Errorf("%w: %w", errMalformedRequest, err)
@@ -71,9 +76,10 @@ func (r *headReader) readRequest() (*http.Request, error) {
 	return req, nil
 }
 
-// removedFields holds the values of the fields that net/http may delete.
+// removedFields holds the values of the fields that net/http may delete. host
+// is not put back: net/http keeps it in Request.Host.
 type removedFields struct {
-	connection, contentLength []string
+	connection, contentLength, host []string
 }
 
 func (f removedFields) restore(header http.Header, transferEncoding []string) {
@@ -121,6 +127,8 @@ func (r *headReader) prepareHead(response bool) (removed removedFields, err erro
 			removed.connection = append(removed.connection, string(bytes.TrimSpace(value)))
 		case strings.EqualFold(string(name), headerContentLength):
 			removed.contentLength = append(removed.contentLength, string(bytes.TrimSpace(value)))
+		case strings.EqualFold(string(name), "Host"):
+			removed.host = append(removed.host, string(bytes.TrimSpace(value)))
 		}
 	}
 	r.unread(head)

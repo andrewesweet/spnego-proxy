@@ -261,6 +261,21 @@ Defined error types relevant to spnego-proxy:
 - **White-box integration test**: Send a request with `Cache-Control: no-transform`. Assert the response body arrives at the client byte-for-byte identical to what the upstream sent.
 - **Traceability**: RFC 9110 §7.7.
 
+#### C8. Exactly One Valid Host Field
+
+> "A server MUST respond with a 400 (Bad Request) status code to any HTTP/1.1 request message that lacks a Host header field and to any request message that contains more than one Host header field line or a Host header field with an invalid field value."
+>
+> — RFC 9112, §3.2
+
+**Level**: MUST
+**Details**: The check covers absolute-form requests and CONNECT, although the proxy routes them by the request target. An empty value is accepted if the target names the host. A request that names no host at all gets 400 in HTTP/1.0 too.
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestHostFieldRequired` and `TestOriginFormNeedsHost` cover both routes, GET and CONNECT, as first and as later request.
+- **Unit test**: `TestIsValidHost`.
+- **Traceability**: RFC 9112 §3.2; RFC 9110 §7.2.
+
 ---
 
 ### Group D: CONNECT Tunnel Handling
@@ -858,6 +873,7 @@ Per RFC 9113, §8.2.2: "intermediaries SHOULD also remove other connection-speci
 | C5 | Pass through Authorization header unmodified | MUST NOT modify |
 | C6 | Remove whitespace between header name and colon | MUST |
 | C7 | No-transform content integrity | MUST NOT transform |
+| C8 | Exactly one valid Host field | MUST |
 | D1 | CONNECT tunnel establishment | Already implemented |
 | D2 | CONNECT tunnel closure / data draining | Partially implemented |
 | D3 | No Transfer-Encoding in CONNECT 2xx | MUST NOT |
