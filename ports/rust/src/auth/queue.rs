@@ -1,0 +1,97 @@
+//! The thread that owns the credentials, and the queue in front of it.
+//!
+//! Kerberos calls block, and logins must be made one at a time. Giving the token source to one
+//! thread answers both: requests queue, and no lock is needed.
+
+use std::time::Instant;
+
+use tokio::sync::oneshot;
+
+use super::{AuthError, TokenSource};
+use crate::sync::{mpsc, thread};
+
+type Reply = Box<dyn FnOnce(Result<String, AuthError>) + Send>;
+
+/// Asks for tokens. Clones share one queue.
+#[derive(Clone)]
+pub struct Tokens(mpsc::Sender<Reply>);
+
+/// The thread behind the queue. It ends when every [`Tokens`] is gone.
+pub struct Worker(thread::JoinHandle<Result<(), AuthError>>);
+
+fn stopped() -> AuthError {
+    AuthError::Other("the authentication thread has stopped".into())
+}
+
+impl Tokens {
+    pub async fn get(&self) -> Result<String, AuthError> {
+        let (reply, answer) = oneshot::channel();
+        self.request(move |result| {
+            // The client may have left while its request was queued.
+            let _ = reply.send(result);
+        });
+        answer.await.unwrap_or_else(|_| Err(stopped()))
+    }
+
+    /// Queues a request, whose answer `reply` receives on the authentication thread.
+    pub fn request(&self, reply: impl FnOnce(Result<String, AuthError>) + Send + 'static) {
+        if let Err(mpsc::SendError(reply)) = self.0.send(Box::new(reply)) {
+            reply(Err(stopped()));
+        }
+    }
+}
+
+impl Worker {
+    /// Waits for the thread and returns what closing the credentials returned.
+    pub fn join(self) -> Result<(), AuthError> {
+        self.0.join().unwrap_or_else(|_| Err(stopped()))
+    }
+}
+
+/// Starts the thread. `make` runs on it, so the source never has to move between threads.
+pub fn start<S, F>(make: F) -> (Tokens, Worker)
+where
+    S: TokenSource,
+    F: FnOnce() -> S + Send + 'static,
+{
+    let (sender, requests) = mpsc::channel::<Reply>();
+    let worker = thread::spawn(move || {
+        let mut source = make();
+        while let Some(event) = next(&requests, source.next_check()) {
+            match event {
+                Event::Request(reply) => reply(source.token()),
+                Event::CheckDue => source.check(),
+            }
+        }
+        source.close()
+    });
+    (Tokens(sender), Worker(worker))
+}
+
+enum Event {
+    Request(Reply),
+    CheckDue,
+}
+
+/// Waits for a request, or for a check to fall due. `None` means nobody can ask any more.
+#[cfg(not(any(feature = "loom", feature = "shuttle")))]
+fn next(requests: &mpsc::Receiver<Reply>, check: Option<Instant>) -> Option<Event> {
+    let Some(due) = check else {
+        return requests.recv().ok().map(Event::Request);
+    };
+    let wait = due.saturating_duration_since(Instant::now());
+    match requests.recv_timeout(wait) {
+        Ok(reply) => Some(Event::Request(reply)),
+        Err(mpsc::RecvTimeoutError::Timeout) => Some(Event::CheckDue),
+        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+    }
+}
+
+/// Model checkers have no clock, so a due check runs at once.
+#[cfg(any(feature = "loom", feature = "shuttle"))]
+fn next(requests: &mpsc::Receiver<Reply>, check: Option<Instant>) -> Option<Event> {
+    if check.is_some() {
+        return Some(Event::CheckDue);
+    }
+    requests.recv().ok().map(Event::Request)
+}
