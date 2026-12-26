@@ -1191,6 +1191,7 @@ dependencies = [
  "bytes",
  "httparse",
  "jiff",
+ "libc",
  "loom",
  "proptest",
  "rcgen",

@@ -20,7 +20,7 @@ use crate::http::body::{Framing, FramingError, request_framing};
 use crate::http::head::{
     REQUEST_HOP_BY_HOP, RequestError, RequestHead, ResponseHead, Target, Version, parse_request,
 };
-use crate::http::wire::{Patience, ReadError, Source};
+use crate::http::wire::{Patience, Progress, ReadError, Source};
 use crate::log;
 use crate::net::{AllowList, ConnectPorts, Endpoint, NoProxy};
 use crate::tunnel::{End, Prefixed, Side, Tracked, relay};
@@ -145,8 +145,8 @@ impl Session<'_> {
         let mut source = Source::new(&mut self.client, &mut self.buf);
         let read = async {
             match self.config.read_timeout {
-                None => source.head().await,
-                Some(limit) => tokio::time::timeout(limit, source.head())
+                None => source.request_head().await,
+                Some(limit) => tokio::time::timeout(limit, source.request_head())
                     .await
                     .unwrap_or_else(|_| Err(ReadError::Io(io::ErrorKind::TimedOut.into()))),
             }
@@ -436,6 +436,7 @@ impl Session<'_> {
         let terms = Terms {
             method: &head.method,
             client: head.version,
+            expects_continue: head.fields.list_has("Expect", "100-continue"),
             closing,
             authenticated: through_upstream,
             pseudonym: &self.config.pseudonym,
@@ -545,18 +546,19 @@ impl Session<'_> {
             .map_err(lost)?;
         conn.stream.flush().await.map_err(lost)?;
         let patience = Patience::new(self.config.response_timeout);
-        patience.request_sent();
+        patience.set(Progress::Sent(Instant::now()));
         let mut source = Source::with_patience(&mut conn.stream, &mut conn.buf, &patience);
         let terms = Terms {
             method: &head.method,
             client: head.version,
+            expects_continue: head.fields.list_has("Expect", "100-continue"),
             closing: true,
             authenticated: true,
             pseudonym: &self.config.pseudonym,
             response_timeout: self.config.response_timeout,
             shutdown: self.shutdown,
         };
-        let response = final_head(&mut source, &mut self.client, &terms).await?;
+        let response = final_head(&mut source, &mut self.client, &patience, &terms).await?;
         if (200..300).contains(&response.status) {
             return Ok(Some(response));
         }

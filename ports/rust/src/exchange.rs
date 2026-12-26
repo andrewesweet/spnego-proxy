@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ProxyError;
@@ -13,7 +14,7 @@ use crate::http::body::{Framing, FramingError, ResponseBody, response_body};
 use crate::http::head::{
     RESPONSE_HOP_BY_HOP, ResponseError, ResponseHead, Version, parse_response,
 };
-use crate::http::wire::{Coding, CopyError, Patience, ReadError, Source, copy_body};
+use crate::http::wire::{Coding, CopyError, Patience, Progress, ReadError, Source, copy_body};
 use crate::log;
 
 /// How an exchange failed, and so what the client can still be told.
@@ -32,6 +33,8 @@ pub enum Failure {
 pub struct Terms<'a> {
     pub method: &'a [u8],
     pub client: Version,
+    /// The client holds the body back until it is told to continue.
+    pub expects_continue: bool,
     /// The client connection ends with this response, whatever the server says.
     pub closing: bool,
     /// The server is the upstream proxy, where a 407 is about this proxy's own login.
@@ -81,11 +84,18 @@ where
             Coding::Identity
         };
         let mut source = Source::new(&mut client_read, client.1);
+        if terms.expects_continue && framing != Framing::None {
+            // The server's turn: it may not keep the client waiting for longer than the limit.
+            out.flush().await.map_err(CopyError::Write)?;
+            patience.set(Progress::AwaitingContinue(Instant::now()));
+            source.arrival().await.map_err(CopyError::Read)?;
+            patience.set(Progress::Sending);
+        }
         copy_body(&mut source, framing, &mut out, coding).await
     };
     let answer = async {
         let mut source = Source::with_patience(&mut server_read, server.1, &patience);
-        let head = final_head(&mut source, &mut client_write, terms).await?;
+        let head = final_head(&mut source, &mut client_write, &patience, terms).await?;
         answered.store(true, Ordering::Relaxed);
         relay_response(head, &mut source, &mut client_write, &patience, terms).await
     };
@@ -99,7 +109,8 @@ where
                 sending = false;
                 match outcome {
                     // A server that stopped listening may still have answered, so keep reading.
-                    Ok(()) | Err(CopyError::Write(_)) => patience.request_sent(),
+                    Ok(()) => patience.set(Progress::Sent(Instant::now())),
+                    Err(CopyError::Write(_)) => patience.set(Progress::Refused(Instant::now())),
                     Err(CopyError::Malformed) if !answered.load(Ordering::Relaxed) => {
                         return Err(Failure::Answer(
                             ProxyError::BadRequest,
@@ -109,8 +120,8 @@ where
                     Err(error) => return Err(Failure::ClientGone(error.to_string())),
                 }
             }
-            // The request may still be on its way. Then the server connection cannot be reused,
-            // which `relay_response` has taken into account.
+            // Part of the request may still be unread. Then neither connection can be reused, as
+            // `relay_response` has seen in the progress.
             result = &mut answer => return result,
         }
     }
@@ -120,6 +131,7 @@ where
 pub async fn final_head<R, W>(
     source: &mut Source<'_, R>,
     client: &mut W,
+    patience: &Patience,
     terms: &Terms<'_>,
 ) -> Result<ResponseHead, Failure>
 where
@@ -152,6 +164,9 @@ where
                 ));
             }
             return Ok(head);
+        }
+        if let Progress::AwaitingContinue(_) = patience.progress() {
+            patience.set(Progress::Sending); // Now it is the client's turn.
         }
         // RFC 9110 §15.2: an HTTP/1.0 client cannot parse an interim response.
         if terms.client == Version::Http11 {
@@ -195,7 +210,7 @@ where
         && !body.conflict
         && body.framing != Framing::UntilClose
         && head.status != 101
-        && patience.is_request_sent()
+        && matches!(patience.progress(), Progress::Sent(_))
         && !terms.shutdown.is_cancelled();
 
     let coding = if body.framing == Framing::Chunked && terms.client == Version::Http11 {
@@ -231,14 +246,15 @@ fn response_head(
     terms: &Terms<'_>,
 ) -> Vec<u8> {
     head.fields.remove_hop_by_hop(RESPONSE_HOP_BY_HOP);
-    if body.is_none() {
+    let chunked = body.is_some_and(|body| body.chunked) && terms.client == Version::Http11;
+    if !chunked {
         head.fields.remove("Trailer");
     }
     head.fields.push("Via", terms.via(head.version));
     if let Some(body) = body {
         if let Some(length) = body.length {
             head.fields.push("Content-Length", length.to_string());
-        } else if body.chunked && terms.client == Version::Http11 {
+        } else if chunked {
             head.fields.push("Transfer-Encoding", "chunked");
         }
     }

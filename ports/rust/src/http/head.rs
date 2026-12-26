@@ -381,6 +381,10 @@ fn parse_target(
 }
 
 pub fn parse_response(head: &Bytes) -> Result<ResponseHead, ResponseError> {
+    // httparse skips empty lines, which only a client may send first.
+    if !head.starts_with(b"HTTP/") {
+        return Err(ResponseError::Syntax(httparse::Error::Version));
+    }
     let mut slots = header_slots(head);
     let mut parsed = httparse::Response::new(&mut slots);
     let outcome = httparse::ParserConfig::default()

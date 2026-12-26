@@ -18,7 +18,7 @@ use super::{AuthError, TokenSource};
 use crate::log;
 
 const RECHECK: Duration = Duration::from_mins(5);
-const MAX_PASSWORD: u64 = 4096;
+const MAX_PASSWORD: usize = 4096;
 
 pub type Password = Zeroizing<Vec<u8>>;
 
@@ -74,8 +74,8 @@ fn read_file(path: &Path) -> Result<Password, String> {
         ));
     }
     // Room for the largest password, so that no smaller copy is left behind by growing.
-    let mut password = Zeroizing::new(Vec::with_capacity(4096 + 1));
-    file.take(MAX_PASSWORD)
+    let mut password = Zeroizing::new(Vec::with_capacity(2 * MAX_PASSWORD));
+    file.take(MAX_PASSWORD as u64)
         .read_to_end(&mut password)
         .map_err(|e| format!("failed to read password file: {e}"))?;
     while password.last().is_some_and(|b| matches!(b, b'\r' | b'\n')) {

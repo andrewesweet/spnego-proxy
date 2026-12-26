@@ -8,7 +8,9 @@ use spnego_proxy::http::body::{Framing, FramingError, request_framing, response_
 use spnego_proxy::http::head::{
     REQUEST_HOP_BY_HOP, RequestError, ResponseError, Target, parse_request, parse_response,
 };
-use spnego_proxy::http::wire::{Coding, CopyError, Patience, ReadError, Source, copy_body};
+use spnego_proxy::http::wire::{
+    Coding, CopyError, Patience, Progress, ReadError, Source, copy_body,
+};
 use tokio::io::{AsyncWriteExt, BufWriter, duplex};
 use tokio::time::{Instant, sleep};
 
@@ -264,6 +266,37 @@ async fn trailers_are_passed_on_without_those_that_matter_to_framing() {
     assert_eq!(out, b"0\r\n\r\n");
 }
 
+#[tokio::test]
+async fn a_trailer_section_has_a_limit_however_it_arrives() {
+    let body = format!("0\r\nX: {}\r\n\r\n", "a".repeat(70_000));
+    for step in [1000, body.len()] {
+        let (_, _, result) = copy(body.as_bytes(), step, Framing::Chunked, TRAILERS).await;
+        assert!(
+            matches!(result, Err(CopyError::Malformed)),
+            "{step}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_lines_are_skipped_before_a_request_only() {
+    let text = b"\r\n\r\nGET / HTTP/1.1\r\n\r\n";
+    for step in [1, 64] {
+        let (mut far, mut near) = duplex(step);
+        let sender = tokio::spawn(async move { far.write_all(text).await });
+        let mut buf = BytesMut::new();
+        let head = Source::new(&mut near, &mut buf).request_head().await;
+        assert_eq!(head.unwrap(), "GET / HTTP/1.1\r\n\r\n");
+        sender.await.unwrap().unwrap();
+    }
+    for lines in ["\r\n", "\r\n\r\n"] {
+        let mut buf = BytesMut::from(format!("{lines}HTTP/1.1 200 OK\r\n\r\n").as_bytes());
+        let mut none = tokio::io::empty();
+        let head = Source::new(&mut none, &mut buf).head().await.unwrap();
+        assert!(parse_response(&head).is_err(), "{lines:?}");
+    }
+}
+
 proptest! {
     #[test]
     fn a_body_survives_any_chunks_and_any_network_pieces(
@@ -305,7 +338,7 @@ async fn the_wait_for_a_response_starts_when_the_request_has_gone() {
     let mut source = Source::with_patience(&mut near, &mut buf, &patience);
     let send = async {
         sleep(LIMIT * 10).await;
-        patience.request_sent();
+        patience.set(Progress::Sent(Instant::now()));
     };
     let (result, ()) = tokio::join!(source.head(), send);
     assert!(matches!(result, Err(ReadError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut));
@@ -319,7 +352,7 @@ async fn every_byte_of_a_response_restarts_the_wait() {
     let (mut far, mut near) = duplex(64);
     let mut buf = BytesMut::new();
     let patience = Patience::new(Some(LIMIT));
-    patience.request_sent();
+    patience.set(Progress::Sent(Instant::now()));
     let slow = tokio::spawn(async move {
         for byte in b"HTTP/1.1 200 OK\r\n\r\n" {
             sleep(LIMIT * 9 / 10).await;

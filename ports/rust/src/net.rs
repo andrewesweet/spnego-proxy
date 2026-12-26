@@ -21,7 +21,11 @@ impl Host {
         }
         // RFC 3986 reg-name. An empty name cannot be dialled.
         let valid = |b: u8| b.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=".contains(&b);
-        (!text.is_empty() && text.bytes().all(valid)).then(|| Host::Name(text.to_ascii_lowercase()))
+        let escapes = text.split('%').skip(1).all(|rest| {
+            matches!(rest.as_bytes(), [a, b, ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit())
+        });
+        (!text.is_empty() && text.bytes().all(valid) && escapes)
+            .then(|| Host::Name(text.to_ascii_lowercase()))
     }
 }
 

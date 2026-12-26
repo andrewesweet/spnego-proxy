@@ -1,7 +1,7 @@
 //! Reading messages from a connection and copying bodies between connections.
 
 use std::io;
-use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -13,31 +13,41 @@ use super::head::{BareLf, find_end};
 
 const READ_SIZE: usize = 16 * 1024;
 
-/// The limit on each wait for response bytes.
-///
-/// Time spent sending the request does not count, so the first wait starts when the request has
-/// gone out, however early the reading began.
-#[derive(Debug, Default)]
+/// How far the request has got, which decides whether a silent server is late.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// The client or the server is still busy with the request.
+    Sending,
+    /// The client waits for `100 Continue` since this moment.
+    AwaitingContinue(Instant),
+    /// The whole request went out at this moment.
+    Sent(Instant),
+    /// The server stopped taking the request at this moment. It may have answered before that.
+    Refused(Instant),
+}
+
+/// The limit on each wait for response bytes. Time spent sending the request does not count,
+/// however early the reading began.
+#[derive(Debug)]
 pub struct Patience {
     limit: Option<Duration>,
-    sent_at: OnceLock<Instant>,
+    progress: Mutex<Progress>,
 }
 
 impl Patience {
     pub fn new(limit: Option<Duration>) -> Self {
         Self {
             limit,
-            sent_at: OnceLock::new(),
+            progress: Mutex::new(Progress::Sending),
         }
     }
 
-    /// Marks the request as sent, which starts the clock.
-    pub fn request_sent(&self) {
-        let _ = self.sent_at.set(Instant::now());
+    pub fn progress(&self) -> Progress {
+        *self.progress.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn is_request_sent(&self) -> bool {
-        self.sent_at.get().is_some()
+    pub fn set(&self, progress: Progress) {
+        *self.progress.lock().unwrap_or_else(PoisonError::into_inner) = progress;
     }
 
     /// Runs one read under the limit.
@@ -46,16 +56,22 @@ impl Patience {
             return read.await;
         };
         tokio::pin!(read);
-        let mut deadline = Instant::now() + limit;
+        let start = Instant::now();
+        let mut deadline = start + limit;
         loop {
             if let Ok(result) = timeout_at(deadline, &mut read).await {
                 return result;
             }
-            deadline = match self.sent_at.get() {
-                None => Instant::now() + limit,
-                Some(&sent) if sent + limit > Instant::now() => sent + limit,
-                Some(_) => return Err(io::ErrorKind::TimedOut.into()),
+            let since = match self.progress() {
+                Progress::Sending => Instant::now(),
+                Progress::AwaitingContinue(at) | Progress::Sent(at) | Progress::Refused(at) => {
+                    at.max(start)
+                }
             };
+            if since + limit <= Instant::now() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            deadline = since + limit;
         }
     }
 }
@@ -107,31 +123,44 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
         }
     }
 
+    /// Waits until something has arrived, or the peer has finished.
+    pub async fn arrival(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            self.fill().await?;
+        }
+        Ok(())
+    }
+
+    /// Reads a request head, skipping the empty lines some clients send before it.
+    pub async fn request_head(&mut self) -> Result<Bytes, ReadError> {
+        loop {
+            super::head::skip_empty_lines(self.buf);
+            // A lone CR may be half of an empty line.
+            if !self.buf.is_empty() && self.buf[..] != *b"\r" {
+                return self.head().await;
+            }
+            self.fill_head().await?;
+        }
+    }
+
     /// Reads one message head, up to and including its empty line.
     pub async fn head(&mut self) -> Result<Bytes, ReadError> {
         let mut searched = 0;
         loop {
-            if searched == 0 {
-                super::head::skip_empty_lines(self.buf);
-            }
             match find_end(self.buf, searched) {
                 Ok(Some(end)) => return Ok(self.buf.split_to(end).freeze()),
                 Err(BareLf) => return Err(ReadError::BareLf),
-                Ok(None) => {}
+                Ok(None) => searched = self.buf.len(),
             }
-            // A lone CR may be half of an empty line, so look at it again.
-            searched = if self.buf[..] == *b"\r" {
-                0
-            } else {
-                self.buf.len()
-            };
-            if self.fill().await? == 0 {
-                return Err(if self.buf.is_empty() {
-                    ReadError::Closed
-                } else {
-                    ReadError::CutShort
-                });
-            }
+            self.fill_head().await?;
+        }
+    }
+
+    async fn fill_head(&mut self) -> Result<(), ReadError> {
+        match (self.fill().await?, self.buf.is_empty()) {
+            (0, true) => Err(ReadError::Closed),
+            (0, false) => Err(ReadError::CutShort),
+            _ => Ok(()),
         }
     }
 }

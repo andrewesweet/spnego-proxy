@@ -80,6 +80,10 @@ fn next(requests: &mpsc::Receiver<Reply>, check: Option<Instant>) -> Option<Even
         return requests.recv().ok().map(Event::Request);
     };
     let wait = due.saturating_duration_since(Instant::now());
+    // A busy queue must not put the check off for ever.
+    if wait.is_zero() {
+        return Some(Event::CheckDue);
+    }
     match requests.recv_timeout(wait) {
         Ok(reply) => Some(Event::Request(reply)),
         Err(mpsc::RecvTimeoutError::Timeout) => Some(Event::CheckDue),
@@ -87,11 +91,8 @@ fn next(requests: &mpsc::Receiver<Reply>, check: Option<Instant>) -> Option<Even
     }
 }
 
-/// Model checkers have no clock, so a due check runs at once.
+/// Model checkers have no clock, so no check ever falls due.
 #[cfg(any(feature = "loom", feature = "shuttle"))]
-fn next(requests: &mpsc::Receiver<Reply>, check: Option<Instant>) -> Option<Event> {
-    if check.is_some() {
-        return Some(Event::CheckDue);
-    }
+fn next(requests: &mpsc::Receiver<Reply>, _check: Option<Instant>) -> Option<Event> {
     requests.recv().ok().map(Event::Request)
 }

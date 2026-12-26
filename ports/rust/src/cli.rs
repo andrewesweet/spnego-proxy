@@ -305,9 +305,13 @@ fn parse_int(text: &str) -> Option<i64> {
     } else {
         (10, lower.as_str())
     };
-    if digits.starts_with(['+', '-']) {
+    // Go allows single underscores between digits and after a prefix.
+    let stray =
+        digits.ends_with('_') || digits.contains("__") || (radix == 10 && digits.starts_with('_'));
+    if stray || digits.starts_with(['+', '-']) {
         return None;
     }
+    let digits = digits.replace('_', "");
     i64::from_str_radix(&format!("{sign}{digits}"), radix).ok()
 }
 
@@ -492,5 +496,15 @@ mod tests {
         assert!(text.contains("  -debug\n    \tturn on debugging\n"));
         assert!(text.contains("(default 5m0s)"));
         assert!(text.contains("(default 512)"));
+    }
+
+    #[test]
+    fn integers_may_have_underscores_where_go_allows_them() {
+        for (text, value) in [("1_024", 1024), ("0x_10", 16), ("0_17", 15), ("-1_0", -10)] {
+            assert_eq!(parse_int(text), Some(value), "{text}");
+        }
+        for text in ["_1", "1_", "1__0", "0x", "+-1", "", "1_a"] {
+            assert_eq!(parse_int(text), None, "{text}");
+        }
     }
 }

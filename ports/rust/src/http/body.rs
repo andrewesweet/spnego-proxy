@@ -265,12 +265,12 @@ fn take_trailers(buf: &mut BytesMut) -> Result<Option<Fields>, Malformed> {
         buf.advance(2);
         return Ok(Some(Fields::default()));
     }
-    let Some(end) = find_end(buf, 0).map_err(|_| Malformed)? else {
-        return if buf.len() > MAX_TRAILERS {
-            Err(Malformed)
-        } else {
-            Ok(None)
-        };
+    let end = find_end(buf, 0).map_err(|_| Malformed)?;
+    if end.unwrap_or(buf.len()) > MAX_TRAILERS {
+        return Err(Malformed);
+    }
+    let Some(end) = end else {
+        return Ok(None);
     };
     let section: Bytes = buf.split_to(end).freeze();
     Fields::parse(&section).map(Some).ok_or(Malformed)

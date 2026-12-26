@@ -20,7 +20,14 @@ pub async fn listen(address: &str) -> io::Result<TcpListener> {
     match address.strip_prefix(':') {
         Some(port) => match TcpListener::bind(format!("[::]:{port}")).await {
             Ok(listener) => Ok(listener),
-            Err(_) => TcpListener::bind(format!("0.0.0.0:{port}")).await,
+            // The machine has no IPv6. Any other error, such as a port in use, is the answer.
+            Err(error)
+                if error.raw_os_error() == Some(libc::EAFNOSUPPORT)
+                    || error.kind() == io::ErrorKind::AddrNotAvailable =>
+            {
+                TcpListener::bind(format!("0.0.0.0:{port}")).await
+            }
+            Err(error) => Err(error),
         },
         None => TcpListener::bind(address).await,
     }

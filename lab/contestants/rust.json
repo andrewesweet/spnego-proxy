@@ -8,7 +8,7 @@
   "env": {
     "TOKIO_WORKER_THREADS": "$WORKERS"
   },
-  "edit_file": "ports/rust/src/app.rs",
+  "edit_file": "src/app.rs",
   "edit_from": "from_env(\"NO_PROXY\").or_else(|| from_env(\"no_proxy\"))",
   "edit_to": "from_env(\"no_proxy\").or_else(|| from_env(\"NO_PROXY\"))",
   "check": [
