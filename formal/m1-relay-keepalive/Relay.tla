@@ -23,6 +23,9 @@
 \* Relaying a 1xx is folded into the read action that reads it: the client is
 \* the only other party of that write, and ClientSkipsInterim consumes it.
 \* The shutdown checks of readRequest and writeResponse are outside this model.
+\* The upstream sends nothing that no request asked for. The code replaces a kept
+\* connection that has such bytes waiting or is closed (checkReusable, with
+\* conn_reuse_test.go); that step and -response-timeout are outside this model.
 \* Each request may receive up to MaxInterim 1xx messages before its final
 \* response, so the read loop reads past a 1xx more than once.
 EXTENDS Naturals, Sequences
