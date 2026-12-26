@@ -668,3 +668,41 @@ impl Tickets for KerberosTickets {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_service_name_may_be_written_with_an_at_sign() {
+        for (written, used) in [
+            ("HTTP@proxy.test", "HTTP/proxy.test"),
+            ("HTTP/proxy.test", "HTTP/proxy.test"),
+            ("HTTP/proxy.test@REALM", "HTTP/proxy.test@REALM"),
+            ("HTTP@proxy@test", "HTTP/proxy@test"),
+            ("proxy.test", "proxy.test"),
+        ] {
+            assert_eq!(normalize_spn(written), used);
+        }
+    }
+
+    #[test]
+    fn only_a_refused_password_counts_as_a_rejection() {
+        // Clock skew, unknown client, expired password, and no KDC in reach.
+        for code in [
+            -1_765_328_347,
+            -1_765_328_378,
+            -1_765_328_361,
+            -1_765_328_228,
+        ] {
+            let message = "KDC_ERR_PREAUTH_FAILED in the text does not matter".to_owned();
+            let error = LoginError::from(Error { code, message });
+            assert!(matches!(error, LoginError::Failed(_)), "{code}");
+        }
+        let error = LoginError::from(Error {
+            code: ffi::PREAUTH_FAILED,
+            message: String::new(),
+        });
+        assert!(matches!(error, LoginError::Rejected(m) if m.contains("KDC_ERR_PREAUTH_FAILED")));
+    }
+}
