@@ -24,9 +24,21 @@
       "text": "CONNECT 127.0.0.1:{{target_port}} HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\n"
     },
     {
-      "op": "expect_raw",
-      "until": "\r\n\r\n",
-      "text": "HTTP/1.1 200 OK\r\nVia: HTTP/1.1 {{pseudonym}}\r\n\r\n"
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "Transfer-Encoding",
+            "absent": true
+          },
+          {
+            "name": "Content-Length",
+            "absent": true
+          }
+        ],
+        "connect": true
+      }
     }
   ]
 }

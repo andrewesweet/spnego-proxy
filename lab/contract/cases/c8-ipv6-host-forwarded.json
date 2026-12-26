@@ -1,0 +1,42 @@
+{
+  "id": "c8-ipv6-host-forwarded",
+  "catalogue": "STD-C8",
+  "catches": "refuses a valid Host with an IPv6 address in brackets",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://[2001:db8::1]:8080/c8",
+            "headers": [
+              {
+                "name": "Host",
+                "value": "[2001:db8::1]:8080"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://[2001:db8::1]:8080/c8 HTTP/1.1\r\nHost: [2001:db8::1]:8080\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "OK"
+      }
+    }
+  ]
+}

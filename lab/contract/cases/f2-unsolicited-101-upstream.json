@@ -1,0 +1,57 @@
+{
+  "id": "f2-unsolicited-101-upstream",
+  "catalogue": "STD-F2",
+  "catches": "passes on a 101 although the proxy never forwards an Upgrade field",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/ws",
+            "headers": [
+              {
+                "name": "Upgrade",
+                "absent": true
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nraw bytes"
+        },
+        {
+          "op": "expect_closed"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 502,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_protocol_error"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

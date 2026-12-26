@@ -570,7 +570,8 @@ func runGuardianRow(proxyAddr string, up *vectorUpstream, c guardianCase) (ret e
 	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 		_ = cw.CloseWrite()
 	}
-	m, err := ReadResponse(bufio.NewReader(conn), false)
+	method, _, _ := strings.Cut(string(sent), " ")
+	m, err := ReadResponseFor(bufio.NewReader(conn), false, method)
 	if err != nil {
 		return fmt.Errorf("%s %s: read proxy response after sending %q: %w (RFC 9112 §6.3 requires one unambiguous forward or a 4xx refusal)",
 			c.File, c.Name, sent, err)

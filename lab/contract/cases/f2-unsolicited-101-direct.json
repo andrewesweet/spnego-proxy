@@ -1,0 +1,60 @@
+{
+  "id": "f2-unsolicited-101-direct",
+  "catalogue": "STD-F2",
+  "catches": "passes on a 101 on the direct route although the proxy never forwards an Upgrade field",
+  "flags": [
+    "-noproxy",
+    "*"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/ws",
+            "headers": [
+              {
+                "name": "Upgrade",
+                "absent": true
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nraw bytes"
+        },
+        {
+          "op": "expect_closed"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/ws HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 502,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_protocol_error"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

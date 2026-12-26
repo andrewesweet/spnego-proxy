@@ -1,0 +1,57 @@
+{
+  "id": "b1-connection-several-lines",
+  "catalogue": "STD-B1",
+  "catches": "reads only the first Connection field line of a request",
+  "flags": [],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/",
+            "headers": [
+              {
+                "name": "Connection",
+                "absent": true
+              },
+              {
+                "name": "X-Hop-A",
+                "absent": true
+              },
+              {
+                "name": "X-Hop-B",
+                "absent": true
+              },
+              {
+                "name": "X-Hop-C",
+                "absent": true
+              },
+              {
+                "name": "X-End-To-End",
+                "value": "preserved"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: X-Hop-A\r\nX-Hop-A: a\r\nX-Hop-B: b\r\nX-Hop-C: c\r\nconnection: x-hop-b\r\nCONNECTION: , X-HOP-C\r\nX-End-To-End: preserved\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}
