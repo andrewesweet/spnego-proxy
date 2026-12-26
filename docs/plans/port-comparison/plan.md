@@ -138,7 +138,7 @@ Jobs 2 and 3 need changes that only the operator can make; job 1 needs none.
 |---|---|---|---|
 | A stuck `wslhost.exe` uses 94 % of one core | 10 hours of kernel time; Linux cannot see it | done: `wsl --shutdown`, then the heal script; the process is gone | orchestrator, through a thread on the Windows host |
 | Windows has about 220 MB of memory free | 4.7 GB held compressed, 450 pages read in per second | agents' builds are capped at 5 GB together. Windows Terminal held 5.4 GB and is closed since. Free memory is checked again before U1's long runs, U6 and U9 | done |
-| Power plan is Balanced | the clock may drop between runs | the High performance plan exists; it is switched on for U6 and U9 only | orchestrator |
+| Power plan is Balanced | the clock may drop between runs | on 26 December the operator chose High performance whenever the laptop is on mains | orchestrator |
 | The lab cannot see Windows' load | the "other CPU" check covers Linux only | sample Windows' CPU and free memory around each block, discard on the same rule | U1 |
 | `master` had no branch protection | a merge publishes a release, and agents have full access | done: a ruleset requires a PR and green checks; only the release app may bypass it | U0 |
 | Missing tools on the laptop | no `cargo-nextest` or `cargo-llvm-cov` | install for the user only | U3 |
@@ -211,7 +211,7 @@ integration branch, cut from master. Each thread has its own worktree and branch
       for the 20 wire rules that are not required and have none.
 - [x] Unit: the new scenarios have tests against a scripted upstream.
 - [x] Live: `lab mutants` catches every mutant by its expected id.
-- [ ] Perf: `lab selftest` (24 blocks) passes: no win among three copies of one binary, handicaps of
+- [x] Perf: `lab selftest` (24 blocks) passes: no win among three copies of one binary, handicaps of
       25 % and 60 % measured within 10 points, generator under 70 % busy.
 
 ## U5. Freeze the contract
