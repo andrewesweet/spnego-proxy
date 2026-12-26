@@ -1546,7 +1546,7 @@
   "expect": "Default value is `512`; parse/validation behavior: limits concurrent accepted client connections when >0; 0 (and negative) means unlimited; invalid syntax exits 2; a malformed value for the flag type exits 2 with flag error and usage on stderr; validation/startup failures named in the description exit 1; `-h` exits 0 only for help.",
   "go_tests": [
    "TestParseFlagsDefaults",
-   "TestLimitListenerBlocksAtCapacity"
+   "TestServeMaxConnsBlocksAtCapacity"
   ],
   "formal": null,
   "blackbox": true,
@@ -3647,7 +3647,7 @@
   "stimulus": "Start with max-conns=2; open two accepted connections, attempt third dial and check Accept blocks; close one accepted connection and confirm third is accepted; start with max-conns=0.",
   "expect": "Third connection is accepted at TCP queue but not delivered while 2 slots full; after releasing one slot the blocked connection is accepted; startup log includes max_conns only when >0; 0 gives no limit and no max_conns field.",
   "go_tests": [
-   "TestLimitListenerBlocksAtCapacity"
+   "TestServeMaxConnsBlocksAtCapacity"
   ],
   "formal": null,
   "blackbox": true,
