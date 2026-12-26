@@ -242,7 +242,7 @@ func readForwardableResponse(upstreamReader *headReader, req *http.Request, pseu
 
 	// RFC 9110 §6.6.1: a proxy adds the time of receipt to a response without
 	// Date.
-	if _, ok := resp.Header[headerDate]; !ok && !isInterimResponse(resp) && !opensTunnel(req, resp) {
+	if _, ok := resp.Header[headerDate]; !ok && !opensTunnel(req, resp) {
 		resp.Header.Set(headerDate, time.Now().UTC().Format(http.TimeFormat))
 	}
 
