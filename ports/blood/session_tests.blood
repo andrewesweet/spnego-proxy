@@ -566,7 +566,7 @@ test "a malformed later request is answered and an unfinished one is not" {
         let cfg = test_config("")
         let post = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\n"
         let whole = [
-            "GET http://a.example/ HTTP/1.1\r\n\r\n", "CONNECT a.example:443 HTTP/1.1\r\n\r\n", "nonsense\r\n\r\n",
+            "GET http://a.example/ HTTP/1.1\r\n\r\n", "CONNECT a.example:443 HTTP/1.1\r\n\r\n", "nonsense\r\n\r\n", "GET http://a.example/ HTTP/1.1\nHost: a.example\n\n",
             "${post}Content-Length: x\r\n\r\n", "${post}Transfer-Encoding: gzip\r\n\r\n",
         ]
         for text in whole {
@@ -585,7 +585,10 @@ test "a malformed later request is answered and an unfinished one is not" {
             assert drain(mut ended.client) == "" && ended.client.fin
             let late = after_one_exchange(cfg)
             late.client.rx.push_str(text)
-            assert late.drive(cfg, false, 0) is .Nothing
+            // The deadline runs from the end of the exchange, whatever has arrived since.
+            late.touch(20 * SECOND)
+            assert late.drive(cfg, false, 20 * SECOND) is .Nothing
+            assert late.deadline(cfg) is .Some(due) && due == cfg.read_timeout
             assert late.expire(cfg.read_timeout) is .Close(_)
             assert late.client.tx.is_empty()
         }
