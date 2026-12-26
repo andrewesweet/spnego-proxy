@@ -1,64 +1,20 @@
 # expected: STD-E5
---- a/internal/proxy/forward.go
-+++ b/internal/proxy/forward.go
-@@ -2,6 +2,7 @@
- 
- import (
- 	"bufio"
-+	"bytes"
- 	"context"
- 	"errors"
- 	"io"
-@@ -293,6 +294,7 @@
+--- a/internal/proxy/head_reader.go
++++ b/internal/proxy/head_reader.go
+@@ -131,6 +131,16 @@ func (r *headReader) prepareHead(response bool) (removed removedFields, err erro
+ 			removed.host = append(removed.host, string(bytes.TrimSpace(value)))
+ 		}
  	}
- 	s.idle = true
- 	s.mu.Unlock()
-+	s.reqReader = normalizeDuplicateContentLength(s.reqReader)
- 	req, err := http.ReadRequest(s.reqReader)
- 	s.mu.Lock()
- 	s.idle = false
-@@ -312,6 +314,44 @@
- 	if s.idle {
- 		_ = s.conn.Close()
- 	}
-+}
-+
-+// normalizeDuplicateContentLength accepts conflicting Content-Length field
-+// lines by dropping all of them from the request head before parsing.
-+func normalizeDuplicateContentLength(r *bufio.Reader) *bufio.Reader {
-+	var head []byte
-+	for i := 1; i <= r.Size(); i++ {
-+		b, err := r.Peek(i)
-+		if err != nil {
-+			return r
++	if !response && len(removed.contentLength) > 1 {
++		var kept []byte
++		for _, line := range bytes.SplitAfter(head, []byte("\n")) {
++			if bytes.HasPrefix(bytes.ToLower(line), []byte("content-length:")) {
++				continue
++			}
++			kept = append(kept, line...)
 +		}
-+		if bytes.HasSuffix(b, []byte("\r\n\r\n")) {
-+			head = b
-+			break
-+		}
++		head = kept
 +	}
-+	if head == nil {
-+		return r
-+	}
-+	lines := bytes.SplitAfter(head, []byte("\n"))
-+	clCount := 0
-+	for _, line := range lines[1:] {
-+		if bytes.HasPrefix(bytes.ToLower(line), []byte("content-length:")) {
-+			clCount++
-+		}
-+	}
-+	if clCount < 2 {
-+		return r
-+	}
-+	var out bytes.Buffer
-+	for _, line := range lines {
-+		if bytes.HasPrefix(bytes.ToLower(line), []byte("content-length:")) {
-+			continue
-+		}
-+		out.Write(line)
-+	}
-+	_, _ = r.Discard(len(head))
-+	return bufio.NewReader(io.MultiReader(bytes.NewReader(out.Bytes()), r))
- }
- 
- // readNextRequest reads the next request from the client connection under
+ 	r.unread(head)
+ 	if errors.Is(err, io.EOF) && len(head) > 0 {
+ 		err = io.ErrUnexpectedEOF

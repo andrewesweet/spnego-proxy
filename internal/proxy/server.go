@@ -36,20 +36,60 @@ func (b *acceptBackoff) next() time.Duration {
 // reset restores the initial wait after a successful Accept.
 func (b *acceptBackoff) reset() { b.delay = 0 }
 
+// sessionSlots bounds how many client sessions run at once. A nil value sets
+// no limit.
+type sessionSlots chan struct{}
+
+func newSessionSlots(limit int) sessionSlots {
+	if limit <= 0 {
+		return nil
+	}
+	return make(sessionSlots, limit)
+}
+
+// acquire waits for a free slot. It reports false when ctx ends first.
+func (s sessionSlots) acquire(ctx context.Context) bool {
+	if s == nil {
+		return true
+	}
+	select {
+	case s <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// release frees a slot taken by acquire.
+func (s sessionSlots) release() {
+	if s != nil {
+		<-s
+	}
+}
+
 // Serve runs the accept loop until ctx is cancelled, then drains in-flight
 // connections. On cancellation the listener is closed and the function waits
 // up to drainTimeout for active session goroutines to finish before
-// returning. The listener is assumed to already have any concurrency limit
-// (netutil.LimitListener) applied by the caller.
+// returning.
+//
+// At most cfg.MaxConns sessions run at once: when all slots are taken, the
+// loop stops accepting until a session ends, and new clients wait in the
+// listen backlog. The limit is held here, not in a wrapped net.Conn, because a
+// wrapper hides the connection's CloseWrite and so breaks tunnel half-close.
 func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Duration) {
 	var wg sync.WaitGroup
+	slots := newSessionSlots(cfg.MaxConns)
 	acceptDone := make(chan struct{})
 	go func() {
 		defer close(acceptDone)
 		var backoff acceptBackoff
 		for {
+			if !slots.acquire(ctx) {
+				return
+			}
 			conn, err := l.Accept()
 			if err != nil {
+				slots.release()
 				select {
 				case <-ctx.Done():
 					return
@@ -68,6 +108,7 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 			}
 			backoff.reset()
 			wg.Go(func() {
+				defer slots.release()
 				handleClientCtx(ctx, conn, cfg)
 			})
 		}

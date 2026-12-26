@@ -3,9 +3,11 @@ package proxy
 import (
 	"bytes"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -302,5 +304,42 @@ func TestE7_RFC9112_ChunkedResponseWithTrailerConsistent(t *testing.T) {
 		if v := resp.Trailer.Get(advertised); v == "" {
 			t.Errorf("Trailer %q advertised but absent from resp.Trailer (=%v)", advertised, resp.Trailer)
 		}
+	}
+}
+
+// TestE1_RFC9112_TEAndCLRequestClosesConnection verifies that a request with
+// both Transfer-Encoding and Content-Length is the last one on its connection
+// (RFC 9112 §6.1): bytes that follow it are not read as a request.
+func TestE1_RFC9112_TEAndCLRequestClosesConnection(t *testing.T) {
+	for _, path := range interimPaths {
+		t.Run(path.name, func(t *testing.T) {
+			addr, reqs := keepAliveUpstream(t, 2, func(int, *http.Request) string {
+				return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+			})
+			conn, err := net.Dial("tcp", startInterimProxy(t, addr, path.direct))
+			if err != nil {
+				t.Fatalf("dial proxy: %v", err)
+			}
+			defer func() { _ = conn.Close() }()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			raw := "POST http://" + addr + "/first HTTP/1.1\r\nHost: " + addr + "\r\n" +
+				"Transfer-Encoding: chunked\r\nContent-Length: 100\r\n\r\n0\r\n\r\n" +
+				"GET http://" + addr + "/smuggled HTTP/1.1\r\nHost: " + addr + "\r\n\r\n"
+			if _, err := io.WriteString(conn, raw); err != nil {
+				t.Fatalf("write requests: %v", err)
+			}
+			got, err := io.ReadAll(conn)
+			if err != nil {
+				t.Fatalf("connection stayed open: %v", err)
+			}
+			if n := strings.Count(string(got), "HTTP/1.1 200"); n != 1 {
+				t.Errorf("client read %d responses, want 1: %q", n, got)
+			}
+			first := singleTestRequest(t, reqs, "the server")
+			if first.URL.Path != "/first" || first.Header.Get(headerContentLength) != "" {
+				t.Errorf("server read %s with Content-Length %q, want /first without one", first.URL.Path, first.Header.Get(headerContentLength))
+			}
+			assertNoMoreRequests(t, reqs, "the server")
+		})
 	}
 }

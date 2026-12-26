@@ -94,7 +94,7 @@ Defined error types relevant to spnego-proxy:
 | `connection_terminated` | Connection closed prematurely | 502 | §2.3.2.6 |
 | `dns_error` | DNS resolution failure | 502 | §2.3.2.9 |
 | `dns_timeout` | DNS resolution timed out | 504 | §2.3.2.10 |
-| `proxy_internal_error` | Internal proxy error | 500 | §2.3.2.12 |
+| `proxy_internal_error` | Internal proxy error | 500; 502 when authentication to the upstream fails (B3) | §2.3.2.12 |
 | `proxy_loop_detected` | Request loop detected | 502 | §2.3.2.8 |
 | `proxy_configuration_error` | Proxy misconfigured | 500 | §2.3.2.13 |
 | `http_request_error` | Malformed request | 400 | §2.3.2.16 |
@@ -150,11 +150,11 @@ Defined error types relevant to spnego-proxy:
 > — RFC 9110, §11.7.2 (implied by hop-by-hop semantics)
 
 **Level**: MUST NOT (implied)
-**Details**: If the upstream proxy returns `407 Proxy Authentication Required` with a `Proxy-Authenticate` header, spnego-proxy must consume this for its own SPNEGO negotiation and NOT forward the 407/Proxy-Authenticate to the downstream client. The client should not see the upstream's authentication challenges.
+**Details**: If the upstream proxy returns `407 Proxy Authentication Required` with a `Proxy-Authenticate` header, the upstream has rejected spnego-proxy's own credentials. The client cannot act on that, so it gets a `502` with `Proxy-Status: spnego-proxy; error=proxy_internal_error; received-status=407` and never the 407, its body or its `Proxy-Authenticate`. The request is not retried.
 
 **Testing strategy**:
 
-- **White-box integration test**: Configure a mock upstream that returns 407 with `Proxy-Authenticate: Negotiate`. Assert spnego-proxy handles this internally and does not forward the 407 to the client.
+- **White-box integration test**: Configure a mock upstream that returns 407 with `Proxy-Authenticate: Negotiate`. Assert the client gets the 502 and the upstream sees one request.
 - **Traceability**: RFC 9110 §11.7.2.
 
 ---
@@ -211,12 +211,12 @@ Defined error types relevant to spnego-proxy:
 > — RFC 9112, §3.2.2
 
 **Level**: MUST NOT
-**Details**: The proxy must forward the path and query string exactly as received. Only an empty path may be replaced with `/`.
+**Details**: The proxy must forward the path and query string exactly as received. Only an empty path may be replaced: with `/`, or for `OPTIONS` without a query with `*` towards an origin server. The upstream proxy receives an `OPTIONS` target without a path as the client sent it, because `/` would name one resource instead of the server (RFC 9110 §4.2.3, RFC 9112 §3.2.4).
 
 **Testing strategy**:
 
 - **White-box integration test**: Send `GET http://example.com/path?q=1&r=2%20 HTTP/1.1`. Assert the upstream receives the path and query unmodified.
-- **Test empty path**: Send `GET http://example.com HTTP/1.1`. Assert the upstream receives `/` as the path.
+- **Test empty path**: Send `GET http://example.com HTTP/1.1`. Assert the upstream receives `/` as the path. `TestEmptyPathTarget` covers this and `OPTIONS` on both routes.
 - **Traceability**: RFC 9112 §3.2.2.
 
 #### C5. Do Not Forward Authorization Header (Pass-Through)
@@ -260,6 +260,35 @@ Defined error types relevant to spnego-proxy:
 
 - **White-box integration test**: Send a request with `Cache-Control: no-transform`. Assert the response body arrives at the client byte-for-byte identical to what the upstream sent.
 - **Traceability**: RFC 9110 §7.7.
+
+#### C8. Exactly One Valid Host Field
+
+> "A server MUST respond with a 400 (Bad Request) status code to any HTTP/1.1 request message that lacks a Host header field and to any request message that contains more than one Host header field line or a Host header field with an invalid field value."
+>
+> — RFC 9112, §3.2
+
+**Level**: MUST
+**Details**: The check covers absolute-form requests and CONNECT, although the proxy routes them by the request target. An empty value is accepted if the target names the host. A request that names no host at all gets 400 in HTTP/1.0 too.
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestHostFieldRequired` and `TestOriginFormNeedsHost` cover both routes, GET and CONNECT, as first and as later request.
+- **Unit test**: `TestIsValidHost`.
+- **Traceability**: RFC 9112 §3.2; RFC 9110 §7.2.
+
+#### C10. Date on Responses Without One
+
+> "A recipient with a clock that receives a response message without a Date header field MUST record the time it was received and append a corresponding Date header field to the message's header section if it is cached or forwarded downstream."
+>
+> — RFC 9110, §6.6.1
+
+**Level**: MUST
+**Details**: The proxy adds the field to a final response and never changes a value the server sent. Interim responses, 2xx answers to CONNECT and the proxy's own errors get none.
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestDateAddedToResponse` covers both routes.
+- **Traceability**: RFC 9110 §6.6.1.
 
 ---
 
@@ -489,6 +518,34 @@ Defined error types relevant to spnego-proxy:
 - **White-box integration test** (`TestE7_RFC9112_ChunkedResponseWithTrailerConsistent`): upstream emits a chunked response declaring `Trailer: X-Checksum` and supplies the trailer. Assert that whenever `Trailer` survives in the response headers, the corresponding trailer value is present in `resp.Trailer`.
 - **Traceability**: RFC 9112 §7.1.2.
 
+#### E9. Responses That End at the Header Section
+
+> "Any response to a HEAD request and any response with a 1xx (Informational), 204 (No Content), or 304 (Not Modified) status code is always terminated by the first empty line after the header fields, regardless of the header fields present in the message, and thus cannot contain a message body or trailer section."
+>
+> — RFC 9112, §6.3
+
+**Level**: MUST
+**Details**: The proxy forwards such a response without a body and without Transfer-Encoding. It keeps the Content-Length of a HEAD or 304 response, which describes the omitted body, and drops the one of a 204 (RFC 9110 §8.6).
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestResponseWithoutBodyEndsAtHead` sends each kind with and without framing fields on both routes and asserts that the next response on the client connection is read correctly.
+- **Traceability**: RFC 9112 §6.3.
+
+#### E10. Empty Line Before a Request
+
+> "In the interest of robustness, a server that is expecting to receive and parse a request-line SHOULD ignore at least one empty line (CRLF) received prior to the request-line."
+>
+> — RFC 9112, §2.2
+
+**Level**: SHOULD
+**Details**: The proxy ignores one empty line before a request, on a new connection and between two requests. A second one is a malformed request.
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestEmptyLineBeforeRequest` covers both routes; `TestEmptyLineOnlyConnection` covers a connection that sends nothing else.
+- **Traceability**: RFC 9112 §2.2.
+
 ---
 
 ### Group F: Expect / 100-Continue Handling
@@ -516,7 +573,7 @@ For plain HTTP on both upstream and `-noproxy` routes, the proxy reads responses
 **Source**: RFC 9110 §15.2.
 
 **Level**: MUST / MUST NOT
-**Details**: For each request, the proxy keeps reading after every 1xx response other than `101 Switching Protocols` until the final response arrives. It relays interim responses to HTTP/1.1 clients and suppresses them for HTTP/1.0 clients, regardless of whether the request includes `Expect`. Each relayed response carries the proxy's `Via` entry. The interim loop stops at 101 because the HTTP message stream ends at a protocol switch.
+**Details**: For each request, the proxy keeps reading after every 1xx response until the final response arrives, except after `101 Switching Protocols`. It relays interim responses to HTTP/1.1 clients and suppresses them for HTTP/1.0 clients, regardless of whether the request includes `Expect`. Each relayed response carries the proxy's `Via` entry. The proxy never forwards `Upgrade`, so a 101 is a fault of the server (RFC 9110 §7.8): the client gets a 502 with `http_protocol_error`, and both connections close.
 
 Relayed interim responses have no body and omit `Content-Length`, `Transfer-Encoding`, and `Trailer` headers. Header names and values are validated before serialization on both routes.
 
@@ -526,7 +583,7 @@ This behavior applies to plain HTTP and CONNECT through the upstream proxy, and 
 
 - **HTTP regression tests**: The `TestF2_*` tests in [protocol_edge_cases_test.go](../internal/proxy/protocol_edge_cases_test.go) cover ordered interim and final responses, version-dependent suppression, bodyless interim framing, and request/response alignment on both routes.
 - **CONNECT regression test**: `TestD6D7_ConnectInterimResponsesBeforeFinal` in [connect_test.go](../internal/proxy/connect_test.go) covers 103 followed by success or rejection for HTTP/1.1 and HTTP/1.0 clients, including tunnel payload preservation.
-- **Fuzz target**: `FuzzReadThroughInterim` in [response_fuzz_test.go](../internal/proxy/response_fuzz_test.go) checks interim sequences, the 101 stopping point, and unread bytes after the final response.
+- **Fuzz target**: `FuzzReadThroughInterim` in [response_fuzz_test.go](../internal/proxy/response_fuzz_test.go) checks interim sequences, that a 101 is refused, and unread bytes after the final response.
 - **Traceability**: RFC 9110 §15.2; RFC 9112 §6.3.
 
 ---
@@ -643,6 +700,34 @@ Syntax constraints:
 
 - **White-box integration test**: Client sends a request with `Connection: close`. Assert the proxy closes the connection after the response.
 - **Traceability**: RFC 9112 §9.6.
+
+#### I4. No Transfer-Encoding to HTTP/1.0 Clients
+
+> "A server MUST NOT send a response containing Transfer-Encoding unless the corresponding request indicates HTTP/1.1 (or later minor revisions)."
+>
+> — RFC 9112, §6.1
+
+**Level**: MUST NOT
+**Details**: The proxy decodes a chunked response for an HTTP/1.0 client, drops the trailer section and ends the body by closing the connection. If the chunked body is cut short, it resets the connection, so that the part does not look complete.
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestHTTP10ClientGetsNoTransferEncoding` covers both routes, HEAD and a malformed chunk.
+- **Traceability**: RFC 9112 §6.1.
+
+#### I5. Transfer-Encoding in an HTTP/1.0 Response
+
+> "A server or client that receives an HTTP/1.0 message containing a Transfer-Encoding header field MUST treat the message as if the framing is faulty, even if a Content-Length is present, and close the connection after processing the message."
+>
+> — RFC 9112, §6.1
+
+**Level**: MUST
+**Details**: The client gets a 502 with `http_protocol_error`, and both connections close.
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestUnusableServerResponse` covers both routes.
+- **Traceability**: RFC 9112 §6.1.
 
 ---
 
@@ -830,6 +915,8 @@ Per RFC 9113, §8.2.2: "intermediaries SHOULD also remove other connection-speci
 | C5 | Pass through Authorization header unmodified | MUST NOT modify |
 | C6 | Remove whitespace between header name and colon | MUST |
 | C7 | No-transform content integrity | MUST NOT transform |
+| C8 | Exactly one valid Host field | MUST |
+| C10 | Add Date to a response without one | MUST |
 | D1 | CONNECT tunnel establishment | Already implemented |
 | D2 | CONNECT tunnel closure / data draining | Partially implemented |
 | D3 | No Transfer-Encoding in CONNECT 2xx | MUST NOT |
@@ -845,11 +932,15 @@ Per RFC 9113, §8.2.2: "intermediaries SHOULD also remove other connection-speci
 | E6 | Control octets in upstream response headers → 502 | MUST |
 | E7 | Chunk-extensions forwarded without misframing | MUST |
 | E8 | Chunked trailer consistency | MUST |
+| E9 | Responses to HEAD, 204 and 304 end at the header section | MUST |
+| E10 | Ignore one empty line before a request | SHOULD |
 | F1 | Forward Expect: 100-continue | MUST |
 | F2 | [Interim responses](#f2-interim-responses) | MUST / MUST NOT |
 | G1 | Max-Forwards for TRACE/OPTIONS | MUST |
 | I1 | No persistent connection with HTTP/1.0 clients | MUST NOT |
 | I2 | Honor Connection: close | MUST |
+| I4 | No Transfer-Encoding to HTTP/1.0 clients | MUST NOT |
+| I5 | HTTP/1.0 response with Transfer-Encoding is faulty | MUST |
 | J1 | Advertise HTTP/1.1 | MUST |
 | J2 | Strip Upgrade unless supported | MUST NOT forward |
 | K3 | Strip Proxy-Connection | SHOULD |

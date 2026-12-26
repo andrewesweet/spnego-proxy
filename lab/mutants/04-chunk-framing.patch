@@ -1,9 +1,9 @@
 # expected: STD-E7
 --- a/internal/proxy/headers.go
 +++ b/internal/proxy/headers.go
-@@ -144,6 +144,10 @@
- 		header.Del(name)
- 	}
+@@ -148,6 +148,10 @@ func sanitizeHopByHop(req *http.Request) {
+ 	// the proxy injects its own SPNEGO token after this function returns.
+ 	header.Del(headerProxyAuthorization)
  	req.Trailer = nil // ReadRequest moves Trailer into this field
 +	if len(req.TransferEncoding) > 0 {
 +		req.TransferEncoding = nil
@@ -11,4 +11,4 @@
 +	}
  
  	// E1 (RFC 9112 §6.1): when both Transfer-Encoding and Content-Length
- 	// are present, remove Content-Length to prevent request smuggling.
+ 	// are present, remove Content-Length to prevent request smuggling, and

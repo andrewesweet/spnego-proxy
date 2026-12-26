@@ -24,6 +24,19 @@ type proxyError struct {
 	errorType  string // RFC 9209 Proxy-Status token
 	message    string // human-readable description
 	action     string // suggested remediation
+
+	// receivedStatus is the upstream status code behind this error, reported in
+	// the RFC 9209 §2.3.4 received-status parameter. 0 omits the parameter.
+	receivedStatus int
+}
+
+// proxyStatus renders the Proxy-Status field value (RFC 9209, with RFC 8941
+// Structured Fields syntax).
+func (e *proxyError) proxyStatus() string {
+	if e.receivedStatus == 0 {
+		return proxyStatusPrefix + e.errorType
+	}
+	return fmt.Sprintf("%s%s; received-status=%d", proxyStatusPrefix, e.errorType, e.receivedStatus)
 }
 
 // body renders the structured plain-text response body.
@@ -36,14 +49,15 @@ func (e *proxyError) body() string {
 
 // RFC 9209 Proxy-Status error type tokens.
 const (
-	errorTypeConnectionTimeout    = "connection_timeout"
-	errorTypeConnectionRefused    = "connection_refused"
-	errorTypeConnectionTerminated = "connection_terminated"
-	errorTypeProxyInternalError   = "proxy_internal_error"
-	errorTypeHTTPRequestError     = "http_request_error"
-	errorTypeProxyLoopDetected    = "proxy_loop_detected"
-	errorTypeHTTPProtocolError    = "http_protocol_error"
-	errorTypeHTTPRequestDenied    = "http_request_denied"
+	errorTypeConnectionTimeout     = "connection_timeout"
+	errorTypeConnectionReadTimeout = "connection_read_timeout"
+	errorTypeConnectionRefused     = "connection_refused"
+	errorTypeConnectionTerminated  = "connection_terminated"
+	errorTypeProxyInternalError    = "proxy_internal_error"
+	errorTypeHTTPRequestError      = "http_request_error"
+	errorTypeProxyLoopDetected     = "proxy_loop_detected"
+	errorTypeHTTPProtocolError     = "http_protocol_error"
+	errorTypeHTTPRequestDenied     = "http_request_denied"
 )
 
 // Pre-defined proxy errors for each scenario the proxy can encounter.
@@ -59,6 +73,12 @@ var (
 		errorType:  errorTypeConnectionRefused,
 		message:    "The upstream proxy refused the connection.",
 		action:     "Verify the upstream proxy is running and listening on the configured address. Check firewall rules and network connectivity.",
+	}
+	errResponseWaitExpired = &proxyError{
+		statusCode: http.StatusGatewayTimeout,
+		errorType:  errorTypeConnectionReadTimeout,
+		message:    "The proxy timed out waiting for a response.",
+		action:     "Retry the request. If the server is known to be slow to answer, raise -response-timeout.",
 	}
 	errTokenAcquisition = &proxyError{
 		statusCode: http.StatusBadGateway,
@@ -83,6 +103,13 @@ var (
 		errorType:  errorTypeProxyInternalError,
 		message:    "Token acquisition is temporarily disabled after repeated failures (circuit breaker open).",
 		action:     "The proxy will automatically retry after a cooldown period. Check Kerberos credentials and the KDC. Run 'klist' to verify ticket status.",
+	}
+	errUpstreamAuthRejected = &proxyError{
+		statusCode:     http.StatusBadGateway,
+		errorType:      errorTypeProxyInternalError,
+		message:        "The upstream proxy rejected this proxy's Kerberos authentication.",
+		action:         "Check that this account may use the upstream proxy and that -spn names its Kerberos service. The upstream answered 407.",
+		receivedStatus: http.StatusProxyAuthRequired,
 	}
 	errHTTPRequestError = &proxyError{
 		statusCode: http.StatusBadRequest,
@@ -114,6 +141,12 @@ var (
 		message:    "The upstream proxy sent a response containing a header field with a malformed name or a forbidden control character in its value.",
 		action:     "This may indicate a misconfigured upstream proxy or an attempt at response splitting. Contact the upstream proxy administrator.",
 	}
+	errConnectTargetInvalid = &proxyError{
+		statusCode: http.StatusBadRequest,
+		errorType:  errorTypeHTTPRequestError,
+		message:    "The CONNECT request target is not host:port with a port from 1 to 65535.",
+		action:     "Send the port with the host name, for example example.com:443.",
+	}
 	errForbiddenPort = &proxyError{
 		statusCode: http.StatusForbidden,
 		errorType:  errorTypeHTTPRequestDenied,
@@ -125,6 +158,12 @@ var (
 		errorType:  errorTypeHTTPProtocolError,
 		message:    "The upstream proxy sent a response that could not be parsed as valid HTTP.",
 		action:     "This may indicate a misconfigured upstream proxy. Contact the upstream proxy administrator.",
+	}
+	errUnrequestedUpgrade = &proxyError{
+		statusCode: http.StatusBadGateway,
+		errorType:  errorTypeHTTPProtocolError,
+		message:    "The server answered 101 Switching Protocols, but the proxy never asks for another protocol.",
+		action:     "Use CONNECT for protocols such as WebSocket.",
 	}
 	errClientDenied = &proxyError{
 		statusCode: http.StatusForbidden,
@@ -141,19 +180,20 @@ var (
 )
 
 // writeHTTPError sends a structured HTTP error response to the client with an
-// RFC 9209 Proxy-Status header indicating the error type. It is best-effort;
-// write failures are silently ignored because the connection is about to be
-// closed.
-func writeHTTPError(conn net.Conn, pe *proxyError) {
+// RFC 9209 Proxy-Status header indicating the error type. req is the request it
+// answers, or nil if none could be read; a HEAD request gets no body. It is
+// best-effort; write failures are silently ignored because the connection is
+// about to be closed.
+func writeHTTPError(conn net.Conn, req *http.Request, pe *proxyError) {
 	body := pe.body()
-	// RFC 9209 Proxy-Status header with RFC 8941 Structured Fields syntax.
 	header := http.Header{
 		headerContentType: {contentTypeTextUTF8},
 		headerConnection:  {connectionClose},
-		headerProxyStatus: {proxyStatusPrefix + pe.errorType},
+		headerProxyStatus: {pe.proxyStatus()},
 	}
 
 	resp := &http.Response{
+		Request:       req,
 		StatusCode:    pe.statusCode,
 		ProtoMajor:    1,
 		ProtoMinor:    1,
@@ -182,22 +222,35 @@ func tokenErrorToProxyError(err error) *proxyError {
 	}
 }
 
-// handleUpstreamResponseError handles errors from readUpstreamResponse.
-// It sends a 502 error to the client, logging invalid Content-Length or
-// malformed response headers at Error level and other parse failures at Warn.
-func handleUpstreamResponseError(conn, proxyConn net.Conn, err error, clientAddr string) {
-	pe := errUnparseableResponse
-	message := "unparseable upstream response"
-	level := slog.LevelWarn
+// classifyResponseError maps an error from reading a response to the error the
+// client gets, and to the message and level it is logged with on the upstream
+// route.
+func classifyResponseError(err error) (pe *proxyError, message string, level slog.Level) {
 	switch {
 	case errors.Is(err, errContentLengthInvalid):
-		pe, message, level = errInvalidContentLength, "invalid Content-Length in upstream response", slog.LevelError
+		return errInvalidContentLength, "invalid Content-Length in upstream response", slog.LevelError
 	case errors.Is(err, errMalformedResponse):
-		pe, message, level = errMalformedResponseHeader, "malformed upstream response header", slog.LevelError
+		return errMalformedResponseHeader, "malformed upstream response header", slog.LevelError
+	case errors.Is(err, errSwitchedProtocols):
+		return errUnrequestedUpgrade, "server switched protocols without a request to do so", slog.LevelError
+	case errors.Is(err, errUpstreamRejectedAuth):
+		return errUpstreamAuthRejected, "upstream proxy rejected authentication", slog.LevelError
+	case errors.Is(err, errResponseTimeout):
+		return errResponseWaitExpired, "timed out waiting for the upstream response", slog.LevelError
+	case isExpectedCloseError(err):
+		return errConnectionTerminated, "upstream connection lost before a response", slog.LevelWarn
+	default:
+		return errUnparseableResponse, "unparseable upstream response", slog.LevelWarn
 	}
+}
+
+// handleUpstreamResponseError logs an error from readUpstreamResponse and
+// sends the matching error response to the client.
+func handleUpstreamResponseError(conn, proxyConn net.Conn, req *http.Request, err error, clientAddr string) {
+	pe, message, level := classifyResponseError(err)
 	slog.Log(context.Background(), level, message,
 		"error", err, "error_type", pe.errorType,
 		"client_addr", clientAddr,
 		"upstream_addr", proxyConn.RemoteAddr())
-	writeHTTPError(conn, pe)
+	writeHTTPError(conn, req, pe)
 }

@@ -370,8 +370,8 @@ func runPasswordFileHandling(ctx context.Context, cc *CaseContext) error {
 	if code != 1 || !strings.Contains(errText, "stdin is not a terminal") {
 		return fmt.Errorf("non-terminal stdin: want exit 1 with stdin is not a terminal, got exit %d stderr %q", code, errText)
 	}
-	// A 4096-byte password followed by more bytes: only the first 4096 bytes
-	// may be read, so the login succeeds. Needs a principal with that password.
+	// A file of 4096 bytes is the largest that is accepted. Needs a principal
+	// with that password.
 	const maxPasswordFileSize = 4096
 	longPassword := strings.Repeat("long-password-", maxPasswordFileSize/len("long-password-"))
 	longPassword += strings.Repeat("x", maxPasswordFileSize-len(longPassword))
@@ -385,8 +385,21 @@ func runPasswordFileHandling(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer upLong.Close()
-	if err := loginOK(kLong, upLong, longPassword+"TRAILING-BYTES-AFTER-4096", 0o600, "4096-byte password plus trailing data"); err != nil {
+	if err := loginOK(kLong, upLong, longPassword, 0o600, "password file of 4096 bytes"); err != nil {
 		return err
+	}
+	pwOver, err := writePasswordTemp(refuseDir, longPassword+"\n", 0o600)
+	if err != nil {
+		return err
+	}
+	code, _, errText, err = runBinary(ctx, cc.Bin, nil,
+		"-addr", "127.0.0.1:0", "-proxy", "127.0.0.1:1",
+		"-config", k.Krb5Conf, "-user", k.User, "-realm", k.Realm, "-password-file", pwOver)
+	if err != nil {
+		return err
+	}
+	if code != 1 || !strings.Contains(errText, "larger than 4096 bytes") {
+		return fmt.Errorf("password file of 4097 bytes: want exit 1 with `larger than 4096 bytes`, got exit %d stderr %q", code, errText)
 	}
 	return nil
 }
@@ -1030,7 +1043,7 @@ func init() {
 	registerCoded(CodedCase{ID: "auth-credential-body", Catalogue: "FEAT-AUTH-2.wire", Catches: "credential failure does not return the exact 502 credential body or leaks upstream request", Run: runCredentialFailure})
 	registerCoded(CodedCase{ID: "errors-credential-body", Catalogue: "FEAT-ERRORS-5", Catches: "credential failure error body/header/length wrong", Run: runCredentialFailure})
 	registerCoded(CodedCase{ID: "errors-negotiation-body", Catalogue: "FEAT-ERRORS-6", Catches: "negotiation failure error body wrong", Run: runNegotiationFailure})
-	registerCoded(CodedCase{ID: "auth-password-file", Catalogue: "FEAT-AUTH-4", Parallel: true, Catches: "accepts insecure/missing password file, rejects valid modes, mishandles trailing CR/LF, or reads past 4096 bytes", Run: runPasswordFileHandling})
+	registerCoded(CodedCase{ID: "auth-password-file", Catalogue: "FEAT-AUTH-4", Parallel: true, Catches: "accepts insecure/missing password file, rejects valid modes, mishandles trailing CR/LF, or accepts a file of more than 4096 bytes", Run: runPasswordFileHandling})
 	registerCoded(CodedCase{ID: "auth-lockout-corrected-file", Catalogue: "FEAT-AUTH-6", Catches: "keeps sending KDC logins after PREAUTH_FAILED or does not resume after password change", Run: runLockoutAndCorrectedFile})
 	registerCoded(CodedCase{ID: "auth-lockout-logs", Catalogue: "FEAT-LOG-6", Catches: "missing/repeated rejection warnings or leaks password/path", Run: runLockoutAndCorrectedFile})
 	registerCoded(CodedCase{ID: "auth-non-preauth-retried", Catalogue: "FEAT-AUTH-7.wire", Catches: "latches non-PREAUTH credential failures instead of retrying", Run: runAuthNonPreauthRetried})
