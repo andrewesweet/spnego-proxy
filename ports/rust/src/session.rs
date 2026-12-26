@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use bytes::BytesMut;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::queue::Tokens;
@@ -44,6 +44,18 @@ pub struct Config {
 /// How long to keep reading from a client that has been told the connection is over. Closing with
 /// unread data would send a reset, which can destroy the response before the client reads it.
 const LINGER: Duration = Duration::from_secs(1);
+
+/// Reads what the client still sends, for at most [`LINGER`].
+///
+/// The limit goes round the whole loop. A new timer for each read would never fire while data is
+/// always ready: tokio makes such a task yield without looking at a timer it has just made.
+async fn linger(client: &mut (impl AsyncRead + Unpin)) {
+    let rest = async {
+        let mut sink = [0; 1024];
+        while let Ok(1..) = client.read(&mut sink).await {}
+    };
+    let _ = tokio::time::timeout(LINGER, rest).await;
+}
 
 /// What happens to the client connection after a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,9 +140,7 @@ impl Session<'_> {
         match end {
             Next::Close => {
                 if client.shutdown().await.is_ok() {
-                    let deadline = Instant::now() + LINGER;
-                    let mut sink = [0; 1024];
-                    while let Ok(Ok(1..)) = timeout_at(deadline, client.read(&mut sink)).await {}
+                    linger(&mut client).await;
                 }
             }
             Next::Reset => {
@@ -718,4 +728,16 @@ pub fn random_hex() -> String {
         .fill(&mut bytes)
         .expect("the operating system provides random numbers");
     format!("{:08x}", u32::from_be_bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_client_that_never_stops_sending_is_cut_off() {
+        tokio::time::timeout(LINGER * 5, linger(&mut tokio::io::repeat(b'x')))
+            .await
+            .expect("lingering ends");
+    }
 }
