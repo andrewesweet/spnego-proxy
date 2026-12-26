@@ -367,7 +367,7 @@ async fn each_request_has_a_read_timeout_of_its_own() {
 
 /// STD-C10.
 #[tokio::test]
-async fn a_final_response_without_a_date_gets_one() {
+async fn a_response_without_a_date_gets_one_and_an_interim_one_too() {
     const GIVEN: &str = "Tue, 15 Nov 1994 08:12:31 GMT";
     for direct in [false, true] {
         let route = route(direct, |head| {
@@ -377,38 +377,49 @@ async fn a_final_response_without_a_date_gets_one() {
                 String::new()
             };
             format!(
-                "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n{date}Content-Length: 0\r\n\r\n"
+                "HTTP/1.1 103 Early Hints\r\n{date}\r\n\
+                 HTTP/1.1 200 OK\r\n{date}Content-Length: 0\r\n\r\n"
             )
             .into_bytes()
         })
         .await;
         let host = &route.host;
         let mut client = Wire::connect(route.proxy.addr).await;
-        let mut dates = Vec::new();
         for path in ["dated", "bare"] {
             let request = format!("GET http://{host}/{path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
             client.write_all(request.as_bytes()).await.expect("send");
-            assert_eq!(read_response(&mut client).await.header("Date"), None);
-            let answer = read_response(&mut client).await;
-            assert_eq!(answer.status(), 200);
-            let fields = answer.head.headers.into_iter();
-            dates.push(
-                fields
+            for status in [103, 200] {
+                let answer = read_response(&mut client).await;
+                assert_eq!(answer.status(), status);
+                let dates: Vec<_> = answer
+                    .head
+                    .headers
+                    .iter()
                     .filter(|(name, _)| name.eq_ignore_ascii_case("Date"))
-                    .map(|(_, value)| value)
-                    .collect::<Vec<_>>(),
-            );
+                    .map(|(_, value)| value.as_str())
+                    .collect();
+                let [date] = dates[..] else {
+                    panic!("{path} {status}: {dates:?}");
+                };
+                if path == "dated" {
+                    assert_eq!(date, GIVEN);
+                } else {
+                    assert_is_now(date);
+                }
+            }
         }
-        assert_eq!(dates[0], [GIVEN]);
-        assert_eq!(dates[1].len(), 1);
-        let added = jiff::fmt::strtime::parse("%a, %d %b %Y %H:%M:%S GMT", &dates[1][0])
-            .and_then(|time| time.to_datetime())
-            .and_then(|time| time.to_zoned(jiff::tz::TimeZone::UTC))
-            .expect("an IMF-fixdate");
-        let age = jiff::Timestamp::now().as_second() - added.timestamp().as_second();
-        assert!((0..5).contains(&age), "{age}");
-        assert_eq!(dates[1][0].len(), GIVEN.len());
     }
+}
+
+/// Checks that `date` is an IMF-fixdate of the last few seconds.
+fn assert_is_now(date: &str) {
+    let time = jiff::fmt::strtime::parse("%a, %d %b %Y %H:%M:%S GMT", date)
+        .and_then(|time| time.to_datetime())
+        .and_then(|time| time.to_zoned(jiff::tz::TimeZone::UTC))
+        .expect("an IMF-fixdate");
+    let age = jiff::Timestamp::now().as_second() - time.timestamp().as_second();
+    assert!((0..5).contains(&age), "{age}");
+    assert_eq!(date.len(), "Tue, 15 Nov 1994 08:12:31 GMT".len());
 }
 
 /// STD-F2 and STD-I5: what a server may not do ends its connection, and the client's with it.

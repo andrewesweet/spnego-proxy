@@ -277,11 +277,11 @@ fn response_head(
         head.fields.remove("Trailer");
     }
     head.fields.push("Via", terms.via(head.version));
+    // RFC 9110 §6.6.1. The head has only just arrived, so now is the time of receipt.
+    if !head.fields.contains("Date") {
+        head.fields.push("Date", http_date(Timestamp::now()));
+    }
     if let Some(body) = body {
-        // RFC 9110 §6.6.1. The head has only just arrived, so now is the time of receipt.
-        if !head.fields.contains("Date") {
-            head.fields.push("Date", http_date(Timestamp::now()));
-        }
         if let Some(length) = body.length {
             head.fields.push("Content-Length", length.to_string());
         } else if chunked {
