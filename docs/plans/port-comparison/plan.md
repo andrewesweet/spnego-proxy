@@ -300,11 +300,12 @@ thread files a minimal reproduction, and the report says Blood did not finish. T
 ## U6. Baseline race
 
 - [ ] Depends on: U2, U3, U4, U5.
-- [ ] Change: none to code. 24 blocks over two sessions at 1 vCPU and again at 2 vCPU, then the LAN profile
-      (S1, S2, S8 with `-rtt 500us`) and B1 builds.
+- [ ] Change: none to code. 12 blocks at 1 vCPU, at 2 vCPU and with the LAN profile (S1, S2, S8 with
+      `-rtt 500us`), then B1 builds. On 26 December the operator agreed to drop the second session:
+      these figures guide the optimisation, and U9 races the baselines again beside the final versions.
 - [ ] Live: every row has matching upstream and generator counts, verified body hashes and valid tokens.
 - [ ] Perf: one table per scenario with winner or tie, interval, and any regression. Discard share reported.
-- [ ] The operator reads this before U8 starts.
+- [x] The operator reads this before U8 starts. Done from the 1 vCPU session; the rest follows.
 
 ## U7. What each language's tools catch
 
@@ -322,7 +323,7 @@ thread files a minimal reproduction, and the report says Blood did not finish. T
 ## U8. Optimise
 
 - [ ] Depends on: U6.
-- [ ] Change: each thread works from its own profiles. One idea per commit, kept only if conformance
+- [ ] Change: the rules are in [optimise.md](optimise.md). Each thread works from its own profiles. One idea per commit, kept only if conformance
       still passes and a paired 6-block run shows the gain.
 - [ ] Budget: three rounds, and in each the same allowance for every thread: eight measured ideas and
       the same agent effort. Unused ideas do not carry over. The orchestrator publishes one standings
@@ -342,7 +343,8 @@ First places to look, from the spikes:
 
 - [ ] Depends on: U7 and U8.
 - [ ] Live: full conformance, every rule of any priority, and native checks again on the exact source and binaries raced.
-- [ ] Perf: as U6, and once more with the held-out workloads. A gain that vanishes there is reported
+- [ ] Perf: baseline and optimised version of each language in the same blocks, 24 over two sessions, in
+      the three profiles of U6, and once more with the held-out workloads. A gain that vanishes there is reported
       as tuned to the benchmark.
 - [ ] Result: a published report: baseline against optimised for each language, winner for each
       metric, lines of code and `unsafe`, build times, defects caught, what was hard.

@@ -23,6 +23,7 @@ func runBench(args []string) int {
 	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	contestants := fs.String("c", "go", "comma-separated contestant names")
+	bins := fs.String("bins", "", "race ready-made binaries of the one contestant in -c, e.g. old=/path/a,new=/path/b")
 	scenarios := fs.String("scenarios", "S1,S1max,S1wrk,S2,S4,S5,S8", "comma-separated scenarios")
 	budget := fs.Int("budget", 1, "proxy vCPU budget (1 or 2)")
 	blocks := fs.Int("blocks", 1, "paired blocks")
@@ -53,6 +54,15 @@ func runBench(args []string) int {
 	names := splitList(*contestants)
 	if len(names) == 0 {
 		fmt.Fprintln(os.Stderr, "bench: -c needs at least one contestant")
+		return 2
+	}
+	variants, err := parseBins(*bins)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bench:", err)
+		return 2
+	}
+	if len(variants) > 0 && len(names) != 1 {
+		fmt.Fprintln(os.Stderr, "bench: -bins needs exactly one contestant in -c, whose settings they all get")
 		return 2
 	}
 	scens := splitList(*scenarios)
@@ -119,6 +129,13 @@ func runBench(args []string) int {
 			fmt.Fprintln(os.Stderr, "bench:", err)
 			return 1
 		}
+		if len(variants) > 0 {
+			for _, v := range variants {
+				v.Env = c.Env
+				entries = append(entries, v)
+			}
+			break
+		}
 		outBin := filepath.Join(binDir, name)
 		fmt.Fprintf(os.Stderr, "bench: building %s (release)\n", name)
 		if err := c.BuildTo(ctx, "release", outBin); err != nil {
@@ -153,6 +170,31 @@ func runBench(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// parseBins reads "name=path" pairs.
+func parseBins(list string) ([]bench.Contestant, error) {
+	var out []bench.Contestant
+	for _, item := range splitList(list) {
+		name, path, ok := strings.Cut(item, "=")
+		if !ok || name == "" || path == "" {
+			return nil, fmt.Errorf("-bins: %q is not name=path", item)
+		}
+		if slices.ContainsFunc(out, func(c bench.Contestant) bool { return c.Name == name }) {
+			return nil, fmt.Errorf("-bins: the name %q appears twice", name)
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, err
+		}
+		if st, err := os.Stat(abs); err != nil {
+			return nil, fmt.Errorf("-bins: %w", err)
+		} else if st.IsDir() || st.Mode()&0o111 == 0 {
+			return nil, fmt.Errorf("-bins: %s is not an executable file", abs)
+		}
+		out = append(out, bench.Contestant{Name: name, Bin: abs})
+	}
+	return out, nil
 }
 
 func splitList(s string) []string {
