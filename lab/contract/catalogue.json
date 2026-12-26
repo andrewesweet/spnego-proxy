@@ -3580,5 +3580,21 @@
   "needs_kdc": true,
   "priority": "P0",
   "go_deviates": "Waits for ever: only the dial has a limit."
+ },
+ {
+  "id": "FEAT-LIMITS-5",
+  "gate": "wire",
+  "kind": "feature",
+  "source": "RFC 9112 \u00a79.6",
+  "level": "SHOULD",
+  "statement": "After an error answer that ends the connection, a client that keeps sending does not hold its connection open. The proxy may read on for a short time, so that the client can see the answer, and then closes in full.",
+  "stimulus": "A malformed request, and an upload to an unreachable target. In both, the client never stops sending.",
+  "expect": "The client reads the 400 or the 502, or a reset if the proxy closes at once. Within 10 s of the answer, writing to the connection fails.",
+  "go_tests": [],
+  "formal": null,
+  "blackbox": true,
+  "needs_kdc": true,
+  "priority": "P1",
+  "go_deviates": null
  }
 ]

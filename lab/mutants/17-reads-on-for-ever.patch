@@ -1,0 +1,15 @@
+# expected: FEAT-LIMITS-5
+--- a/internal/proxy/forward.go
++++ b/internal/proxy/forward.go
+@@ -155,7 +155,10 @@ func handleClientCtx(ctx context.Context, conn net.Conn, cfg Config) {
+ 	// reads EOF on the response stream rather than receiving a RST that
+ 	// could discard buffered response bytes (issue #75). Deferred AFTER
+ 	// conn.Close so it runs FIRST (LIFO order).
+-	defer func() { _ = closeWrite(conn) }()
++	defer func() {
++		_ = closeWrite(conn)
++		_, _ = io.Copy(io.Discard, conn)
++	}()
+ 	if cfg.Pseudonym == "" {
+ 		slog.Error("empty pseudonym in ProxyConfig, refusing connection", "client_addr", conn.RemoteAddr())
+ 		return

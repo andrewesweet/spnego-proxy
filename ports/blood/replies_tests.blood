@@ -1,0 +1,173 @@
+namespace proxy
+
+struct ReplyCase {
+    reply: Reply
+    status: str
+    token: str
+    detail: str
+    message: str
+    action: str
+}
+
+test "every reply writes its exact contract bytes" {
+    let cases: Vec<ReplyCase> = [
+        ReplyCase {
+            reply: .ConnectionTimeout
+            status: "504 Gateway Timeout"
+            token: "connection_timeout"
+            detail: ""
+            message: "The proxy timed out connecting to the upstream proxy."
+            action: "Verify the upstream proxy address and that it is reachable from this host. Check for network connectivity issues or firewall rules."
+        },
+        ReplyCase {
+            reply: .ConnectionRefused
+            status: "502 Bad Gateway"
+            token: "connection_refused"
+            detail: ""
+            message: "The upstream proxy refused the connection."
+            action: "Verify the upstream proxy is running and listening on the configured address. Check firewall rules and network connectivity."
+        },
+        ReplyCase {
+            reply: .ConnectionTerminated
+            status: "502 Bad Gateway"
+            token: "connection_terminated"
+            detail: ""
+            message: "The connection to the upstream proxy was lost while relaying the request."
+            action: "The upstream proxy may have closed the connection unexpectedly. Retry the request."
+        },
+        ReplyCase {
+            reply: .ReadTimeout
+            status: "504 Gateway Timeout"
+            token: "connection_read_timeout"
+            detail: ""
+            message: "The proxy timed out waiting for a response."
+            action: "Retry the request. If the server is known to be slow to answer, raise -response-timeout."
+        },
+        ReplyCase {
+            reply: .TokenFailure
+            status: "502 Bad Gateway"
+            token: "proxy_internal_error"
+            detail: ""
+            message: "The proxy failed to acquire a SPNEGO authentication token."
+            action: "Check Kerberos credentials. Run 'klist' to verify a valid ticket exists, or 'kinit' to obtain a new one."
+        },
+        ReplyCase {
+            reply: .CredentialFailure
+            status: "502 Bad Gateway"
+            token: "proxy_internal_error"
+            detail: ""
+            message: "Kerberos credentials are expired or unavailable."
+            action: "Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status."
+        },
+        ReplyCase {
+            reply: .NegotiationFailure
+            status: "502 Bad Gateway"
+            token: "proxy_internal_error"
+            detail: ""
+            message: "SPNEGO negotiation with the KDC failed."
+            action: "Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable."
+        },
+        ReplyCase {
+            reply: .BreakerOpen
+            status: "502 Bad Gateway"
+            token: "proxy_internal_error"
+            detail: ""
+            message: "Token acquisition is temporarily disabled after repeated failures (circuit breaker open)."
+            action: "The proxy will automatically retry after a cooldown period. Check Kerberos credentials and the KDC. Run 'klist' to verify ticket status."
+        },
+        ReplyCase {
+            reply: .UpstreamRejectedAuth
+            status: "502 Bad Gateway"
+            token: "proxy_internal_error"
+            detail: "; received-status=407"
+            message: "The upstream proxy rejected this proxy's Kerberos authentication."
+            action: "Check that this account may use the upstream proxy and that -spn names its Kerberos service. The upstream answered 407."
+        },
+        ReplyCase {
+            reply: .BadRequest
+            status: "400 Bad Request"
+            token: "http_request_error"
+            detail: ""
+            message: "The proxy could not read or parse the HTTP request."
+            action: "Verify the client is sending a well-formed HTTP request to the proxy."
+        },
+        ReplyCase {
+            reply: .LoopDetected
+            status: "502 Bad Gateway"
+            token: "proxy_loop_detected"
+            detail: ""
+            message: "A routing loop was detected: the request has already passed through this proxy instance."
+            action: "Check the proxy chain configuration for circular routing. The Via header in the request contains this proxy's identity."
+        },
+        ReplyCase {
+            reply: .BadContentLength
+            status: "502 Bad Gateway"
+            token: "http_protocol_error"
+            detail: ""
+            message: "The upstream proxy sent a response with an invalid Content-Length header."
+            action: "This may indicate a misconfigured upstream proxy or an attempt at response splitting. Contact the upstream proxy administrator."
+        },
+        ReplyCase {
+            reply: .BadResponseHeader
+            status: "502 Bad Gateway"
+            token: "http_protocol_error"
+            detail: ""
+            message: "The upstream proxy sent a response containing a header field with a malformed name or a forbidden control character in its value."
+            action: "This may indicate a misconfigured upstream proxy or an attempt at response splitting. Contact the upstream proxy administrator."
+        },
+        ReplyCase {
+            reply: .UnparseableResponse
+            status: "502 Bad Gateway"
+            token: "http_protocol_error"
+            detail: ""
+            message: "The upstream proxy sent a response that could not be parsed as valid HTTP."
+            action: "This may indicate a misconfigured upstream proxy. Contact the upstream proxy administrator."
+        },
+        ReplyCase {
+            reply: .ForbiddenPort
+            status: "403 Forbidden"
+            token: "http_request_denied"
+            detail: ""
+            message: "CONNECT to the requested port is not allowed."
+            action: "The proxy restricts CONNECT tunneling to specific ports. Contact the proxy administrator."
+        },
+        ReplyCase {
+            reply: .ClientDenied
+            status: "403 Forbidden"
+            token: "http_request_denied"
+            detail: ""
+            message: "Client IP is not in the allowlist."
+            action: "Contact the proxy administrator to add your IP to the -allowed-ips list."
+        },
+        ReplyCase {
+            reply: .MismatchedTarget
+            status: "400 Bad Request"
+            token: "http_request_denied"
+            detail: ""
+            message: "Pipelined request is incompatible with the existing direct connection."
+            action: "Open a new connection to the proxy and retry."
+        },
+    ]
+    for c in cases {
+        assert c.reply.token() == c.token
+        let body = "spnego-proxy error: ${c.token}\n\n${c.message}\n\nSuggested action: ${c.action}\n"
+        let expected = "HTTP/1.1 ${c.status}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=${c.token}${c.detail}\r\n\r\n${body}"
+        let out = std.bytes.Bytes.new()
+        c.reply.write(mut out)
+        let got = out.to_str()?
+        assert got == expected
+        assert !got.contains("Via:")
+        assert !got.contains("Date:")
+    }
+}
+
+test "the terminal reply exact bytes match the contract" {
+    let opt = std.bytes.Bytes.new()
+    write_terminal_reply(true, mut opt)
+    let opt_text = opt.to_str()?
+    assert opt_text == "HTTP/1.1 200 OK\r\nAllow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n"
+    let trace = std.bytes.Bytes.new()
+    write_terminal_reply(false, mut trace)
+    let trace_text = trace.to_str()?
+    assert trace_text == "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n"
+}

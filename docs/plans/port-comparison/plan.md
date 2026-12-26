@@ -137,7 +137,7 @@ Jobs 2 and 3 need changes that only the operator can make; job 1 needs none.
 | Problem | Seen on 26 December | Fix | Who |
 |---|---|---|---|
 | A stuck `wslhost.exe` uses 94 % of one core | 10 hours of kernel time; Linux cannot see it | done: `wsl --shutdown`, then the heal script; the process is gone | orchestrator, through a thread on the Windows host |
-| Windows has about 220 MB of memory free | 4.7 GB held compressed, 450 pages read in per second | agents' builds are capped at 5 GB together. The restart did not free enough: Windows Terminal alone holds 5.4 GB and must be closed and reopened before U6 and U9 | cap: done; Terminal: operator |
+| Windows has about 220 MB of memory free | 4.7 GB held compressed, 450 pages read in per second | agents' builds are capped at 5 GB together. Windows Terminal held 5.4 GB and is closed since. Free memory is checked again before U1's long runs, U6 and U9 | done |
 | Power plan is Balanced | the clock may drop between runs | the High performance plan exists; it is switched on for U6 and U9 only | orchestrator |
 | The lab cannot see Windows' load | the "other CPU" check covers Linux only | sample Windows' CPU and free memory around each block, discard on the same rule | U1 |
 | `master` had no branch protection | a merge publishes a release, and agents have full access | done: a ruleset requires a PR and green checks; only the release app may bypass it | U0 |

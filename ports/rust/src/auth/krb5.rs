@@ -365,7 +365,8 @@ impl Cache {
 
 impl Drop for Cache {
     fn drop(&mut self) {
-        // SAFETY: the cache came from this context. Destroying it also closes the handle.
+        // SAFETY: the cache came from this context. Destroying it also closes the handle. For a
+        // `MEMORY:` cache that always succeeds.
         unsafe { ffi::krb5_cc_destroy(self.1.0, self.0) };
     }
 }

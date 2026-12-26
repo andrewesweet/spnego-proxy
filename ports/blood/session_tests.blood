@@ -1,0 +1,401 @@
+namespace proxy
+
+const MS: u64 = 1_000_000
+
+fn test_config(noproxy: str) -> Config {
+    Config {
+        upstream: "up.example:3128", pseudonym: "spnego-proxy-test", connect_ports: ["443"]
+        allowed: AllowList { blocks: [] }, noproxy: NoProxy.parse(noproxy)
+        read_timeout: 30 * SECOND, response_timeout: 300 * SECOND, idle_timeout: 300 * MS
+    }
+}
+
+fn client_says(text: str) -> Session {
+    let s = Session.new(100, 1, "127.0.0.1:5000", "127.0.0.1", 0)
+    s.client.rx.push_str(text)
+    s
+}
+
+/// Takes what a connection was given to send, as the event loop does.
+fn drain(mut w: Wire) -> str {
+    let out = std.text.from_utf8_lossy(w.tx.view_range(w.sent, w.tx.len()))
+    w.sent = w.tx.len()
+    w.forget_sent()
+    if w.finish { w.fin = true }
+    out
+}
+
+fn connect_server(mut s: Session, cfg: Config) needs { Log, std.sys.Random } {
+    s.server.fd = 101
+    s.server.serial = 2
+    s.server_ready(cfg, 0)
+}
+
+/// Lets a request through to a new upstream connection.
+fn forward(mut s: Session, cfg: Config) needs { Log, std.sys.Random } {
+    assert s.drive(cfg, false, 0) is .Token
+    assert s.token_ready(.Ok("dG9rZW4="), cfg, 0) is .Dial(host) && host == cfg.upstream
+    connect_server(mut s, cfg)
+}
+
+const GET_ONE: str = "GET http://a.example/1 HTTP/1.1\r\nHost: a.example\r\n\r\n"
+const GET_TWO: str = "GET http://a.example/2 HTTP/1.1\r\nHost: a.example\r\n\r\n"
+const OK_ONE: str = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none"
+const OK_BAD: str = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nbad"
+
+test "a complete response head above the limit is refused" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let s = client_says(GET_ONE)
+        forward(mut s, cfg)
+        s.server.rx.push_str("HTTP/1.1 200 OK\r\nX: ")
+        s.server.rx.resize(s.server.rx.len() + MAX_HEAD, 'a')
+        s.server.rx.push_str("\r\n\r\n")
+        assert s.drive(cfg, false, 0) is .Nothing
+        assert drain(mut s.client).starts_with("HTTP/1.1 502 ")
+        assert s.phase is .Closing
+    }
+}
+
+test "Early-Data passes through and is never added" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cases: Vec<(str, u64)> = [("Early-Data: 1\r\n", 2), ("", 1)]
+        for (field, count) in cases {
+            let cfg = test_config("")
+            let s = client_says("GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\n$field\r\n")
+            forward(mut s, cfg)
+            let _ = s.drive(cfg, false, 0)
+            let sent = drain(mut s.server)
+            assert sent.starts_with("GET http://a.example/ HTTP/1.1\r\n")
+            assert std.text.ascii_lower_str(sent).split("early-data: 1\r\n").len() == count
+            assert std.text.ascii_lower_str(sent).split("early-data").len() == count
+        }
+    }
+}
+
+test "CONNECT without a host or a port is a bad request" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
+        for target in [":443", "[]:443", "a.example", "a.example:", "a.example:x"] {
+            let s = client_says("CONNECT $target HTTP/1.1\r\nHost: $target\r\n\r\n")
+            assert s.drive(test_config("*"), false, 0) is .Nothing
+            assert drain(mut s.client).starts_with("HTTP/1.1 400 ")
+        }
+    }
+}
+
+test "a negative Max-Forwards is answered here, and nonsense is passed on" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
+        let s = client_says("OPTIONS http://a.example/ HTTP/1.1\r\nHost: a.example\r\nMax-Forwards: -1\r\n\r\n")
+        assert s.drive(test_config(""), false, 0) is .Nothing
+        assert drain(mut s.client).starts_with("HTTP/1.1 200 OK\r\nAllow: ")
+        let other = client_says("OPTIONS http://a.example/ HTTP/1.1\r\nHost: a.example\r\nMax-Forwards: -x\r\n\r\n")
+        assert other.drive(test_config(""), false, 0) is .Token
+    }
+}
+
+test "an answer that nobody asked for is not given to the next upstream request" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let s = client_says(GET_ONE)
+        forward(mut s, cfg)
+        let _ = drain(mut s.server)
+        s.server.rx.push_str("$OK_ONE$OK_BAD")
+        assert s.drive(cfg, false, 0) is .Nothing
+        assert drain(mut s.client).ends_with("one")
+        s.client.rx.push_str(GET_TWO)
+        assert s.drive(cfg, false, 0) is .Token
+        assert s.retired.len() == 1
+        assert s.client.tx.is_empty()
+    }
+}
+
+test "an answer that arrives with the next request is not given to it either" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        for noproxy in ["", "*"] {
+            let cfg = test_config(noproxy)
+            let s = client_says(GET_ONE)
+            if noproxy.is_empty() { forward(mut s, cfg) } else {
+                assert s.drive(cfg, false, 0) is .Dial(_)
+                connect_server(mut s, cfg)
+            }
+            let _ = drain(mut s.server)
+            s.server.rx.push_str(OK_ONE)
+            assert s.drive(cfg, false, 0) is .Nothing
+            s.client.rx.push_str(GET_TWO)
+            assert s.drive(cfg, false, 0) is .Probe
+            // The event loop read the connection and found the surplus answer.
+            s.server.rx.push_str(OK_BAD)
+            let next = s.reuse(false, cfg, 0)
+            if noproxy.is_empty() { assert next is .Token } else { assert next is .Dial(_) }
+            assert s.retired.len() == 1
+            assert !s.server.is_open() && s.server.rx.is_empty()
+        }
+    }
+}
+
+test "an idle connection that is still silent carries the next request" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let s = client_says("$GET_ONE$GET_TWO")
+        forward(mut s, cfg)
+        assert drain(mut s.server).starts_with("GET http://a.example/1 ")
+        s.server.rx.push_str(OK_ONE)
+        assert s.drive(cfg, false, 0) is .Probe
+        assert s.reuse(true, cfg, 0) is .Nothing
+        let second = drain(mut s.server)
+        assert second.starts_with("GET http://a.example/2 ")
+        assert !second.contains("Proxy-Authorization")
+    }
+}
+
+test "an answer that overtakes its upload ends both connections" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        // The client has sent 2 of 9 bytes, and then all 9 while the server took none.
+        for body in ["ab", "abcdefghi"] {
+            let s = client_says("POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: 9\r\n\r\n$body")
+            forward(mut s, cfg)
+            assert s.drive(cfg, false, 0) is .Nothing
+            if body.len() < 9 { let _ = drain(mut s.server) }
+            s.server.rx.push_str("HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n")
+            let need = s.drive(cfg, false, 0)
+            assert drain(mut s.client).contains("\r\nConnection: close\r\n")
+            assert s.phase is .Closing && !s.parked.is_open() && !s.server.is_open()
+            s.client.rx.push_str("rest $GET_ONE")
+            let _ = s.drive(cfg, false, 0)
+            assert drain(mut s.client) == "" && !s.server.is_open()
+            assert !(need is .Token)
+        }
+    }
+}
+
+fn open_tunnel() -> Session {
+    let s = Session.new(100, 1, "127.0.0.1:5000", "127.0.0.1", 0)
+    s.server.fd = 101
+    s.bound = "a.example:443"
+    s.phase = .Tunnel
+    s
+}
+
+test "a tunnel without an idle timeout sets no timer and survives any pause" {
+    let cfg = test_config("")
+    cfg.idle_timeout = 0
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
+        let s = open_tunnel()
+        assert s.deadline(cfg) is .None
+        let late = 1_000_000 * SECOND
+        s.touch(late)
+        s.client.rx.push_str("still here")
+        assert s.drive(cfg, false, late) is .Nothing
+        assert drain(mut s.server) == "still here"
+        assert s.deadline(cfg) is .None
+    }
+}
+
+test "a one-way transfer outlasts the idle timeout with every byte intact" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
+        for upload in [true, false] {
+            let s = open_tunnel()
+            let got = ""
+            let sent = ""
+            // Twenty steps of 200 ms are thirteen times the timeout.
+            for step in 1..=20 {
+                let now = step * 200 * MS
+                assert s.deadline(cfg) is .Some(due) && due > now
+                s.progress(now)
+                let piece = "piece $step;"
+                sent.push(piece)
+                if upload { s.client.rx.push_str(piece) } else { s.server.rx.push_str(piece) }
+                assert s.drive(cfg, false, now) is .Nothing
+                got.push(if upload { drain(mut s.server) } else { drain(mut s.client) })
+            }
+            assert got == sent
+        }
+    }
+}
+
+test "a stalled reader stops the other side and then ends both directions" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, Log.Live(true) } {
+        let s = open_tunnel()
+        // The client takes nothing, so what it is owed piles up to a limit.
+        while s.reads_server() {
+            s.server.rx.resize(READ_SIZE, 'x')
+            assert s.drive(cfg, false, 0) is .Nothing
+        }
+        assert s.client.waiting() >= HIGH_WATER && s.client.waiting() <= HIGH_WATER + READ_SIZE
+        assert s.deadline(cfg) is .Some(due) && due == 300 * MS
+        assert s.expire(300 * MS) is .Close(false)
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("tunnel closed after idle timeout")
+    }
+}
+
+test "the end of one direction leaves the other one open" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
+        let s = open_tunnel()
+        s.client.rx.push_str("question")
+        s.client.eof = true
+        assert s.drive(cfg, false, 0) is .Nothing
+        assert s.server.finish && !s.server.fin
+        assert drain(mut s.server) == "question"
+        assert s.server.fin && !s.client.finish
+        for part in ["a long ", "answer"] {
+            assert s.reads_server()
+            s.server.rx.push_str(part)
+            assert s.drive(cfg, false, 0) is .Nothing
+            assert drain(mut s.client) == part
+        }
+        s.server.eof = true
+        assert s.drive(cfg, false, 0) is .Nothing
+        let _ = drain(mut s.client)
+        assert s.drive(cfg, false, 0) is .Close(false)
+    }
+}
+
+test "lengths go up to 63 bits and no further" {
+    assert decimal("9223372036854775807")? == 9_223_372_036_854_775_807
+    assert (try decimal("9223372036854775808")).is_err()
+    assert (try decimal("99999999999999999999999")).is_err()
+    assert parse_duration("-9223372036854775808ns")? == std.i64.MIN
+    assert (try parse_duration("9223372036854775808ns")).is_err()
+}
+
+/// One direction of a tunnel as its two peers see it. The sender's bytes are
+/// numbered, so a lost, doubled or swapped byte shows.
+@derive(Eq, Hash)
+struct Way {
+    rx: Vec<u8>
+    tx: Vec<u8>
+    made: u8 = 0
+    taken: u8 = 0
+    /// The receiver got something else than the next number.
+    wrong: bool = false
+    ended: bool = false
+    finish: bool = false
+    fin: bool = false
+}
+
+@derive(Eq, Hash)
+struct Ways {
+    up: Way
+    down: Way
+    closed: bool = false
+}
+
+/// What a peer or the network can do to the direction that `up` selects.
+@derive(Copy, Eq, Ord, Hash)
+struct Act {
+    up: bool
+    kind: ActKind
+}
+
+@derive(Copy, Eq, Ord, Hash)
+enum ActKind {
+    /// One more byte arrives.
+    Arrive
+    /// The sender ends its stream.
+    End
+    /// The receiver's socket takes one byte, or the end of the stream after the last one.
+    Take
+}
+
+@derive(Copy)
+struct RelayModel {
+    /// Bytes that each peer sends at most.
+    most: u8
+    /// Closes the tunnel at the first end of a stream, to show that the check can fail.
+    hasty: bool = false
+}
+
+fn bytes_of(w: std.bytes.Bytes) -> Vec<u8> { std.bytes.Bytes.into_vec(w.clone()) }
+
+/// The session that ships, with the buffers of `s`.
+fn tunnel_in(s: Ways) -> Session {
+    let t = open_tunnel()
+    t.client.rx.push_bytes(s.up.rx)
+    t.client.eof = s.up.ended
+    t.server.tx.push_bytes(s.up.tx)
+    t.server.finish = s.up.finish
+    t.server.fin = s.up.fin
+    t.server.rx.push_bytes(s.down.rx)
+    t.server.eof = s.down.ended
+    t.client.tx.push_bytes(s.down.tx)
+    t.client.finish = s.down.finish
+    t.client.fin = s.down.fin
+    t
+}
+
+impl verify.Model<Ways, Act> for RelayModel {
+    fn init(_m: Self, mut out: Vec<Ways>) {
+        out.push(Ways { up: Way { rx: [], tx: [] }, down: Way { rx: [], tx: [] } })
+    }
+
+    fn actions(_m: Self, _s: Ways, mut out: Vec<Act>) {
+        for up in [true, false] {
+            for kind in [ActKind.Arrive, .End, .Take] { out.push(Act { up, kind }) }
+        }
+    }
+
+    fn step(m: Self, s: Ways, a: Act) -> Option<Ways> {
+        if s.closed { return .None }
+        let next = s.clone()
+        let t = tunnel_in(s)
+        let reads = if a.up { t.reads_client() } else { t.reads_server() }
+        let way = if a.up { next.up.clone() } else { next.down.clone() }
+        match a.kind {
+            .Arrive => {
+                if !reads || way.made == m.most { return .None }
+                way.rx.push(way.made)
+                way.made += 1
+            },
+            .End => {
+                if !reads { return .None }
+                way.ended = true
+            },
+            .Take => {
+                if way.tx.len() > 0 {
+                    way.wrong = way.wrong || way.tx[0] != way.taken
+                    way.tx = way.tx.slice(1, way.tx.len())
+                    way.taken += 1
+                } else if way.finish && !way.fin {
+                    way.fin = true
+                } else { return .None }
+            },
+        }
+        if a.up { next.up = way } else { next.down = way }
+        let after = tunnel_in(next)
+        let turn = after.on_tunnel()
+        next.closed = turn is .Ask || (m.hasty && (next.up.ended || next.down.ended))
+        next.up.rx = bytes_of(after.client.rx)
+        next.up.tx = bytes_of(after.server.tx)
+        next.up.finish = after.server.finish
+        next.down.rx = bytes_of(after.server.rx)
+        next.down.tx = bytes_of(after.client.tx)
+        next.down.finish = after.client.finish
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: Ways, mut broken: Vec<verify.FailureId>) {
+        if s.up.wrong || s.down.wrong { broken.push(verify.FailureId.invariant("relay", .Custom("BytesOutOfOrder"))) }
+        for w in [s.up.clone(), s.down.clone()] {
+            if s.closed && !(w.ended && w.fin && w.taken == w.made) {
+                broken.push(verify.FailureId.invariant("relay", .Custom("ClosedTooEarly")))
+            }
+            if w.fin && w.taken != w.made { broken.push(verify.FailureId.invariant("relay", .Custom("EndBeforeTheLastByte"))) }
+            if w.ended && !w.finish { broken.push(verify.FailureId.invariant("relay", .Custom("EndNotPassedOn"))) }
+        }
+        if !s.closed && s.up.fin && s.down.fin { broken.push(verify.FailureId.invariant("relay", .Custom("NeverCloses"))) }
+    }
+}
+
+test "no order of bytes and ends loses anything in a tunnel" {
+    let found = verify.spec<RelayModel, Ways, Act>(RelayModel { most: 3 }).try_explore(.{ name: "relay" })
+    found.verdict.assert_proved()
+}
+
+test "the model notices a tunnel that closes at the first end" {
+    let found = verify.spec<RelayModel, Ways, Act>(RelayModel { most: 1, hasty: true }).try_explore(.{ name: "hasty-relay" })
+    assert found.verdict is verify.Proof.Violated
+}

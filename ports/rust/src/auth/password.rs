@@ -146,10 +146,16 @@ impl<L: Login> PasswordSource<L> {
         }
     }
 
-    /// Refuses while the password the KDC rejected is still the configured one.
-    fn ensure_not_rejected(&mut self) -> Result<(), AuthError> {
+    /// Reads the password to log in with. It is refused while it is the one the KDC rejected.
+    ///
+    /// The caller must use this copy: the file may change back before another read.
+    fn usable_password(&mut self) -> Result<Password, AuthError> {
         let Some(rejection) = &self.rejection else {
-            return Ok(());
+            return self.secret.read().map_err(|_| {
+                AuthError::Credential(
+                    "failed to get password: check password input and file permissions".into(),
+                )
+            });
         };
         let password = self.secret.read().map_err(|_| {
             AuthError::Credential("KDC rejected the configured password and the password cannot be re-read to check for a correction; check password input and file permissions".into())
@@ -163,7 +169,7 @@ impl<L: Login> PasswordSource<L> {
         self.rejection = None;
         log!(Info, "password changed; resuming Kerberos logins",
             "password_source" => self.secret.describe());
-        Ok(())
+        Ok(password)
     }
 
     fn warn_rejected(&self) {
@@ -172,11 +178,7 @@ impl<L: Login> PasswordSource<L> {
     }
 
     fn log_in(&mut self) -> Result<L::Tickets, AuthError> {
-        let password = self.secret.read().map_err(|_| {
-            AuthError::Credential(
-                "failed to get password: check password input and file permissions".into(),
-            )
-        })?;
+        let password = self.usable_password()?;
         self.login.login(&password).map_err(|error| {
             let (LoginError::Rejected(message) | LoginError::Failed(message)) = &error;
             let message = format!("could not acquire client credential: {message}");
@@ -197,7 +199,6 @@ impl<L: Login> TokenSource for PasswordSource<L> {
         if self.closed {
             return Err(AuthError::Credential("token provider is closed".into()));
         }
-        self.ensure_not_rejected()?;
         let mut tickets = match self.tickets.take() {
             Some(tickets) if SystemTime::now() < tickets.refresh_at() => tickets,
             _ => self.log_in()?,
@@ -215,7 +216,7 @@ impl<L: Login> TokenSource for PasswordSource<L> {
 
     /// Looks for a corrected password without waiting for traffic, and repeats the warning.
     fn check(&mut self) {
-        let _ = self.ensure_not_rejected();
+        let _ = self.usable_password();
         if let Some(rejection) = &mut self.rejection {
             rejection.warn_at = Instant::now() + RECHECK;
             self.warn_rejected();

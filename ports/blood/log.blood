@@ -1,0 +1,70 @@
+namespace proxy
+
+@derive(Copy, Eq, Show)
+pub enum Level {
+    Debug
+    Info
+    Warn
+    Error
+}
+
+/// The value of one log attribute.
+pub enum Value {
+    Text(str)
+    Number(u64)
+    List(Vec<str>)
+}
+
+pub struct Attr {
+    pub key: str
+    pub value: Value
+}
+
+/// A text attribute, which is what nearly all of them are.
+pub fn attr(key: str, value: str) -> Attr { Attr { key: key.clone(), value: .Text(value.clone()) } }
+
+/// Where log lines go. One line is one JSON object on standard error.
+pub shareable service Log {
+    fn enabled(level: Level) -> bool;
+    fn event(level: Level, msg: str, attrs: Vec<Attr>);
+}
+
+pub layer Log.Live(debug: bool): Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn enabled(level: Level) -> bool { debug || !(level is .Debug) }
+    fn event(level: Level, msg: str, attrs: Vec<Attr>) {
+        if debug || !(level is .Debug) {
+            std.sys.Stdio.eprintln(log_line(std.sys.Clock.wall(), level, msg, attrs))
+        }
+    }
+}
+
+pub fn log_line(at: std.time.Timestamp, level: Level, msg: str, attrs: Vec<Attr>) -> str {
+    let out = std.bytes.Bytes.new()
+    let name = match level {
+        .Debug => "DEBUG",
+        .Info => "INFO",
+        .Warn => "WARN",
+        .Error => "ERROR",
+    }
+    out.push_str("{\"time\":\"${std.time.format_rfc3339(at)}\",\"level\":\"$name\",\"msg\":")
+    std.json.push_str(mut out, msg)
+    for a in attrs {
+        out.push_byte(',')
+        std.json.push_str(mut out, a.key)
+        out.push_byte(':')
+        match a.value {
+            .Text(s) => std.json.push_str(mut out, s),
+            .Number(n) => out.push_u64(n),
+            .List(items) => {
+                out.push_byte('[')
+                for i in 0..items.len() {
+                    if i > 0 { out.push_byte(',') }
+                    std.json.push_str(mut out, items[i])
+                }
+                out.push_byte(']')
+            },
+        }
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}

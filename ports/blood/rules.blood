@@ -1,0 +1,330 @@
+namespace proxy
+
+/// The four forms of a request target (RFC 9112 section 3.2).
+@derive(Copy, Eq, Show)
+pub enum Form {
+    Origin
+    Absolute
+    Authority
+    Asterisk
+}
+
+/// Where a request wants to go.
+pub struct Target {
+    pub form: Form
+    /// The scheme of an absolute target, otherwise empty.
+    scheme: str
+    /// The host with any port. Empty when neither the target nor Host names one.
+    pub host: str
+    /// The path and query, exactly as they were sent.
+    path: std.bytes.Span
+}
+
+fn valid_host(s: [u8]) -> bool {
+    for c in s {
+        if c <= 32 || c >= 127 { return false }
+        if c is '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}' | '/' | '?' | '#' | '@' | ',' { return false }
+    }
+    true
+}
+
+pub fn Target.of(h: Head) -> Target fails { HeadError } {
+    let raw = h.bytes(h.second)
+    let at = h.second.off.to_u64()
+    let end = at + raw.len
+    if h.method_is("CONNECT") {
+        if raw.len == 0 || !valid_host(raw) { fail .Malformed }
+        return Target { form: .Authority, scheme: "", host: h.text(h.second), path: span(end, end) }
+    }
+    if h.count("host") > 1 { fail .Malformed }
+    if raw[0] == '/' || raw.eq("*") {
+        let host = match h.find("host") {
+            .Some(f) => h.text(f.value),
+            .None => "",
+        }
+        if !valid_host(host) { fail .Malformed }
+        return Target { form: if raw[0] == '/' { .Origin } else { .Asterisk }, scheme: "", host, path: h.second }
+    }
+    // Absolute form. Its authority replaces Host, and any user information
+    // stays behind, because a next hop has no use for it.
+    let colon = std.bytes.find(raw, 0, raw.len, "://")
+    if colon >= raw.len || colon == 0 || !is_token(raw[0..colon]) { fail .Malformed }
+    let from = colon + 3
+    let stop = std.bytes.find_byte3(raw, from, raw.len, '/', '?', '#')
+    if stop < raw.len && raw[stop] == '#' { fail .Malformed }
+    if std.bytes.rfind_byte(raw[from..stop], '@') is .Some(i) { from += i + 1 }
+    if from == stop || !valid_host(raw[from..stop]) { fail .Malformed }
+    Target {
+        form: .Absolute
+        scheme: h.text(span(at, at + colon))
+        host: h.text(span(at + from, at + stop))
+        path: span(at + stop, end)
+    }
+}
+
+/// What a Max-Forwards field asks for on TRACE and OPTIONS.
+@derive(Copy, Eq, Show)
+pub enum Hops {
+    /// Absent, not a number, or a method it does not apply to.
+    Unlimited
+    /// Answer here and go no further.
+    Last
+    /// Forward with this new value.
+    Left { n: u64 }
+}
+
+pub fn Head.hops(h: Head) -> Hops {
+    if !h.method_is("TRACE") && !h.method_is("OPTIONS") { return .Unlimited }
+    let .Some(f) = h.find("max-forwards") else { return .Unlimited }
+    let text = h.text(f.value)
+    // A number below zero has no hops left either.
+    let digits = if text.starts_with("-") { text[1..text.len()].clone() } else { text.clone() }
+    let n = decimal(digits) catch { std.Malformed { .. } => return .Unlimited }
+    if text.starts_with("-") { return .Last }
+    if n == 0 { .Last } else { .Left(n - 1) }
+}
+
+/// Whether any Via line already names this proxy.
+pub fn Head.passed_through(h: Head, pseudonym: str) -> bool {
+    for f in h.fields {
+        if h.named(f, "via") {
+            let v = h.bytes(f.value)
+            if std.bytes.find(v, 0, v.len, pseudonym) < v.len { return true }
+        }
+    }
+    false
+}
+
+/// Whether the sender asked for the connection to close after this message.
+pub fn Head.wants_close(h: Head) -> bool { h.minor == 0 || h.members("connection").contains("close") }
+
+pub fn Head.expects_continue(h: Head) -> bool { h.members("expect").contains("100-continue") }
+
+/// The field names that end at this hop because Connection lists them, sorted.
+fn listed_names(h: Head) -> Vec<str> {
+    let names = h.members("connection")
+    names.sort()
+    names
+}
+
+fn is_listed(h: Head, f: Field, names: Vec<str>) -> bool {
+    if names.len() == 0 { return false }
+    let name = std.text.ascii_lower_str(h.text(f.name))
+    let lo: u64 = 0
+    let hi = names.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if names[mid] < name { lo = mid + 1 } else { hi = mid }
+    }
+    lo < names.len() && names[lo] == name
+}
+
+fn is_any(h: Head, f: Field, names: [str]) -> bool {
+    for n in names {
+        if h.named(f, n) { return true }
+    }
+    false
+}
+
+fn push_field(h: Head, f: Field, mut out: std.bytes.Bytes) {
+    out.push_bytes(h.bytes(f.name))
+    out.push_str(": ")
+    out.push_bytes(h.bytes(f.value))
+    out.push_str("\r\n")
+}
+
+/// One line for `name`: every value received, in order, and then `own`.
+fn push_joined(h: Head, name: str, own: str, listed: Vec<str>, mut out: std.bytes.Bytes) {
+    out.push_str(name)
+    out.push_str(": ")
+    for f in h.fields {
+        if h.named(f, name) && f.value.len > 0 && !is_listed(h, f, listed) {
+            out.push_bytes(h.bytes(f.value))
+            out.push_str(", ")
+        }
+    }
+    out.push_str(own)
+    out.push_str("\r\n")
+}
+
+fn push_via(h: Head, pseudonym: str, listed: Vec<str>, mut out: std.bytes.Bytes) {
+    push_joined(h, "Via", "HTTP/1.${h.minor} $pseudonym", listed, mut out)
+}
+
+/// What the forwarding options add to a request for the upstream proxy.
+pub struct Forwarding {
+    /// The random `for` identifier of a Forwarded entry, or empty for none.
+    pub forwarded_id: str = ""
+    /// The client address for X-Forwarded-For, or empty for none.
+    pub client_ip: str = ""
+}
+
+/// How a request goes out on its next hop.
+pub struct Onward {
+    pub pseudonym: str
+    /// Straight to the target, and not through the upstream proxy.
+    pub direct: bool
+    /// The base64 SPNEGO token of a new upstream connection, otherwise empty.
+    pub token: str = ""
+    pub framing: Framing
+    pub close: bool
+    pub forwarding: Forwarding = Forwarding {}
+}
+
+/// Appends the head of the request to forward. Everything that belongs to the
+/// client's own hop is left out, and the message framing is written afresh.
+pub fn write_request(h: Head, t: Target, how: Onward, mut out: std.bytes.Bytes) {
+    let listed = listed_names(h)
+    out.push_bytes(h.bytes(h.first))
+    out.push_byte(' ')
+    push_target(h, t, how.direct, mut out)
+    out.push_str(" HTTP/1.1\r\nHost: ${t.host}\r\n")
+    let hops = h.hops()
+    let ours = how.forwarding.client_ip
+    for f in h.fields {
+        if is_any(h, f, [
+            "host", "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade",
+            "proxy-authorization", "transfer-encoding", "content-length", "via",
+        ]) { continue }
+        if hops is .Left(_) && h.named(f, "max-forwards") { continue }
+        if !how.forwarding.forwarded_id.is_empty() && h.named(f, "forwarded") { continue }
+        if !ours.is_empty() && h.named(f, "x-forwarded-for") { continue }
+        if is_listed(h, f, listed) { continue }
+        push_field(h, f, mut out)
+    }
+    push_via(h, how.pseudonym, listed, mut out)
+    if hops is .Left(n) { out.push_str("Max-Forwards: $n\r\n") }
+    if !how.forwarding.forwarded_id.is_empty() {
+        push_joined(h, "Forwarded", "for=${how.forwarding.forwarded_id};proto=http", listed, mut out)
+    }
+    if !ours.is_empty() {
+        push_joined(h, "X-Forwarded-For", ours, listed, mut out)
+        push_if_absent(h, "X-Forwarded-Proto", "http", listed, mut out)
+        push_if_absent(h, "X-Forwarded-Host", t.host, listed, mut out)
+    }
+    if !how.token.is_empty() { out.push_str("Proxy-Authorization: Negotiate ${how.token}\r\n") }
+    if t.form != .Authority { push_framing(h, how.framing, mut out) }
+    if how.close && t.form != .Authority { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+}
+
+fn push_if_absent(h: Head, name: str, value: str, listed: Vec<str>, mut out: std.bytes.Bytes) {
+    for f in h.fields {
+        if h.named(f, name) && f.value.len > 0 && !is_listed(h, f, listed) { return }
+    }
+    out.push_str("$name: $value\r\n")
+}
+
+fn push_target(h: Head, t: Target, direct: bool, mut out: std.bytes.Bytes) {
+    match t.form {
+        .Authority => {
+            out.push_str(t.host)
+            return
+        },
+        .Absolute => {
+            if !direct { out.push_str("${t.scheme}://${t.host}") }
+            if t.path.len == 0 || h.bytes(t.path)[0] == '?' { out.push_byte('/') }
+        },
+        .Origin | .Asterisk => (),
+    }
+    out.push_bytes(h.bytes(t.path))
+}
+
+fn push_framing(h: Head, framing: Framing, mut out: std.bytes.Bytes) {
+    match framing {
+        .Chunked => out.push_str("Transfer-Encoding: chunked\r\n"),
+        .Length(n) => out.push_str("Content-Length: $n\r\n"),
+        .Empty => if h.count("content-length") > 0 && h.count("transfer-encoding") == 0 { out.push_str("Content-Length: 0\r\n") },
+        .UntilClose => (),
+    }
+}
+
+/// How a response goes back to the client.
+pub struct Homeward {
+    pub pseudonym: str
+    pub framing: Framing
+    /// The answer to a HEAD request, whose Content-Length describes a body that is not sent.
+    pub to_head: bool = false
+    pub rechunk: bool = true
+    pub close: bool
+}
+
+/// Appends the head of a final response that carries `how.framing`.
+pub fn write_response(h: Head, how: Homeward, mut out: std.bytes.Bytes) {
+    push_status(h, mut out)
+    let listed = listed_names(h)
+    push_response_fields(h, listed, mut out)
+    push_via(h, how.pseudonym, listed, mut out)
+    if h.count("transfer-encoding") == 0 && how.framing is .Empty && (how.to_head || h.status == 304) {
+        if (h.content_length() ?? .None) is .Some(n) { out.push_str("Content-Length: $n\r\n") }
+    } else if how.framing is .Chunked {
+        if how.rechunk {
+            for f in h.fields {
+                if h.named(f, "trailer") { push_field(h, f, mut out) }
+            }
+            out.push_str("Transfer-Encoding: chunked\r\n")
+        }
+    } else if h.status != 204 && h.status != 101 {
+        push_framing(h, how.framing, mut out)
+    }
+    if how.close { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+}
+
+/// Appends an interim response, which never has a body.
+pub fn write_interim(h: Head, pseudonym: str, mut out: std.bytes.Bytes) {
+    push_status(h, mut out)
+    let listed = listed_names(h)
+    push_response_fields(h, listed, mut out)
+    push_via(h, pseudonym, listed, mut out)
+    out.push_str("\r\n")
+}
+
+/// Appends the answer that opens a tunnel: a status line and Via, and nothing
+/// that could be taken for a message body.
+pub fn write_tunnel_open(h: Head, pseudonym: str, mut out: std.bytes.Bytes) {
+    if h.status == 200 { out.push_str("HTTP/1.1 200 OK\r\n") } else { push_status(h, mut out) }
+    push_via(h, pseudonym, listed_names(h), mut out)
+    out.push_str("\r\n")
+}
+
+/// The same answer for a tunnel that the proxy opened itself.
+pub fn write_direct_open(request_minor: u8, pseudonym: str, mut out: std.bytes.Bytes) {
+    out.push_str("HTTP/1.1 200 OK\r\nVia: HTTP/1.$request_minor $pseudonym\r\n\r\n")
+}
+
+fn push_status(h: Head, mut out: std.bytes.Bytes) {
+    out.push_str("HTTP/1.1 ${h.status} ")
+    out.push_bytes(h.bytes(h.third))
+    out.push_str("\r\n")
+}
+
+fn push_response_fields(h: Head, listed: Vec<str>, mut out: std.bytes.Bytes) {
+    for f in h.fields {
+        if is_any(h, f, [
+            "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade", "proxy-authenticate",
+            "transfer-encoding", "content-length", "via",
+        ]) { continue }
+        if !is_listed(h, f, listed) { push_field(h, f, mut out) }
+    }
+}
+
+/// Appends the trailer section of a chunked response: the fields that Trailer
+/// announced, and none that could change how the message is read.
+pub fn write_trailers(h: Head, trailers: [u8], mut out: std.bytes.Bytes) fails { HeadError } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(trailers)
+    let fields: Vec<Field> = []
+    parse_fields(mut raw, 0, false, mut fields)?
+    let announced = h.members("trailer")
+    announced.sort()
+    let t = Head { raw, fields, first: span(0, 0), second: span(0, 0), third: span(0, 0), minor: 1, status: 0 }
+    for f in t.fields {
+        if !is_listed(t, f, announced) { continue }
+        if is_any(t, f, [
+            "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade", "proxy-authenticate",
+            "transfer-encoding", "content-length", "via", "host",
+        ]) { continue }
+        push_field(t, f, mut out)
+    }
+}

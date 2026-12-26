@@ -363,8 +363,13 @@ func runMaxConns(ctx context.Context, cc *CaseContext) error {
 	if _, err := io.WriteString(third, req); err != nil {
 		return err
 	}
-	// While 2 slots are full, the third connection must not be served.
-	_ = third.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+	// While 2 slots are full, the third connection must not be served, and the
+	// accept loop blocks: a waiting client costs no CPU time.
+	before, err := p.Usage()
+	if err != nil {
+		return err
+	}
+	_ = third.SetReadDeadline(time.Now().Add(time.Second))
 	buf := make([]byte, 64)
 	n, rerr := third.Read(buf)
 	if n > 0 {
@@ -375,6 +380,13 @@ func runMaxConns(ctx context.Context, cc *CaseContext) error {
 	}
 	if ne, ok := rerr.(net.Error); ok && !ne.Timeout() {
 		return fmt.Errorf("third connection closed unexpectedly: %v", rerr)
+	}
+	after, err := p.Usage()
+	if err != nil {
+		return err
+	}
+	if used := after.CPU - before.CPU; used > 100*time.Millisecond {
+		return fmt.Errorf("max-conns=2: the proxy used %v of CPU time in 1 s while a client waited for a slot, want it to block", used)
 	}
 	// Release one slot; the third must then be served.
 	_ = idle1.Close()
@@ -611,7 +623,7 @@ func init() {
 	registerCoded(CodedCase{ID: "tunnel-idle-timeout", Parallel: true, Catalogue: "FEAT-TUNNEL-1.wire", Catches: "closes active/one-way tunnel too early, keeps idle tunnel open, or fails timeout=0", Run: runTunnelIdleTimeout})
 	registerCoded(CodedCase{ID: "tunnel-half-close", Catalogue: "STD-D2.2", Catches: "full-closes on client EOF so reverse reply is lost", Run: runTunnelHalfClose})
 	registerCoded(CodedCase{ID: "tunnel-half-close-feature", Catalogue: "FEAT-TUNNEL-2.wire", Catches: "does not propagate half-close with timeout enabled/disabled", Run: runTunnelHalfClose})
-	registerCoded(CodedCase{ID: "max-conns", Catalogue: "FEAT-LIMITS-1", Catches: "serves more connections than -max-conns or fails to release slot", Run: runMaxConns})
+	registerCoded(CodedCase{ID: "max-conns", Catalogue: "FEAT-LIMITS-1", Catches: "serves more connections than -max-conns, fails to release a slot, or spins while a client waits for one", Run: runMaxConns})
 	registerCoded(CodedCase{ID: "shutdown-idle", Catalogue: "FEAT-SHUTDOWN-1", Catches: "does not close listener/idle connection or exits non-zero on SIGTERM", Run: runShutdownIdle})
 	registerCoded(CodedCase{ID: "shutdown-busy", Catalogue: "FEAT-SHUTDOWN-2", Catches: "drops in-flight response or fails to close busy connection on shutdown", Run: runShutdownBusy})
 	registerCoded(CodedCase{ID: "shutdown-drain-timeout", Catalogue: "FEAT-SHUTDOWN-3", Catches: "does not force exit with warning after drain timeout", Run: runShutdownDrainTimeout})

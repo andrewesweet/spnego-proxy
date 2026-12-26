@@ -1,0 +1,298 @@
+namespace proxy
+
+/// How often an unchanged rejected password is looked at again and warned about.
+const RECHECK: u64 = 300_000_000_000
+const MAX_PASSWORD: u64 = 4096
+
+/// A Kerberos ticket held by the C library, and its lifetime in Unix seconds.
+@derive(Copy)
+pub struct Ticket {
+    pub handle: u64
+    pub start: i64
+    pub end: i64
+}
+
+@derive(Eq, Show)
+pub struct KdcError {
+    /// The KDC answered that the password is wrong.
+    pub rejected: bool = false
+    pub text: str
+}
+
+/// The Kerberos library. The live layer calls MIT Kerberos through the shim.
+pub service Kdc {
+    /// One password login, and never a second one.
+    fn login(password: [u8]) -> Ticket fails { KdcError };
+    /// A fresh SPNEGO token in base64, from a ticket that `login` returned.
+    fn token(ticket: Ticket) -> str fails { KdcError };
+    fn release(ticket: Ticket) fails { KdcError };
+}
+
+/// Why there is no token.
+@derive(Eq, Show)
+pub enum TokenError {
+    /// The password, the login or the ticket.
+    Credential { text: str }
+    /// The exchange with the KDC for the upstream's service.
+    Negotiation { text: str }
+    BreakerOpen { threshold: u64 }
+    /// The authentication task has ended.
+    Unavailable
+}
+
+pub fn TokenError.reply(e: TokenError) -> Reply {
+    match e {
+        .Credential(_) => .CredentialFailure,
+        .Negotiation(_) => .NegotiationFailure,
+        .BreakerOpen(_) => .BreakerOpen,
+        .Unavailable => .TokenFailure,
+    }
+}
+
+pub fn TokenError.text(e: TokenError) -> str {
+    match e {
+        .Credential(text) | .Negotiation(text) => text.clone(),
+        .BreakerOpen(n) => "circuit breaker open: token acquisition disabled after $n consecutive failures",
+        .Unavailable => "token source is closed",
+    }
+}
+
+@derive(Eq, Show)
+pub struct PasswordError {
+    pub text: str
+}
+
+/// Reads the password file, which nobody but its owner may be able to open.
+pub fn read_password(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { PasswordError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { kind, .. } => fail PasswordError { text: "failed to open password file: ${io_text(kind)}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => fail PasswordError { text: "failed to stat password file: ${io_text(kind)}" },
+    }
+    let mode = st.mode.to_u64() & 0o777
+    if (mode & 0o077) != 0 {
+        let octal = "0${mode >> 6}${(mode >> 3) & 7}${mode & 7}"
+        fail PasswordError { text: "password file has insecure permissions $octal; must not be accessible by group or others (e.g. 0600)" }
+    }
+    let out = std.bytes.Bytes.with_capacity(MAX_PASSWORD)
+    while out.len() < MAX_PASSWORD {
+        let n = std.sys.Fs.read_some_max(fd, mut out, MAX_PASSWORD - out.len()) catch {
+            std.sys.IoError { kind, .. } => fail PasswordError { text: "failed to read password file: ${io_text(kind)}" },
+        }
+        if n == 0 { break }
+    }
+    trim_line_end(mut out)
+    out
+}
+
+fn trim_line_end(mut b: std.bytes.Bytes) {
+    while b.len() > 0 && (b.byte(b.len() - 1) == '\n' || b.byte(b.len() - 1) == '\r') {
+        b.truncate(b.len() - 1)
+    }
+}
+
+/// `service@host` in the form the Kerberos library reads, `service/host`.
+pub fn normal_spn(spn: str) -> str {
+    if spn.contains("/") { return spn.clone() }
+    let at = spn.find("@") catch { NotFound { .. } => return spn.clone() }
+    "${spn[0..at]}/${spn[at + 1..spn.len()]}"
+}
+
+/// Where tokens come from: the password, the current ticket, and whether the
+/// KDC has already refused this password.
+pub struct Source {
+    /// Empty when the password was typed at the terminal.
+    password_file: str
+    typed: std.bytes.Bytes
+    ticket: Option<Ticket> = .None
+    /// When the ticket is replaced, in Unix nanoseconds.
+    refresh_at: i64 = 0
+    key: Vec<u8>
+    /// A keyed fingerprint of the password that the KDC refused.
+    refused: Option<Vec<u8>> = .None
+    warn_at: u64 = 0
+    closed: bool = false
+}
+
+/// `key` is random and never leaves the process, so that a fingerprint cannot
+/// be tested against a list of passwords.
+pub fn Source.new(password_file: str, move typed: std.bytes.Bytes, move key: Vec<u8>) -> Source {
+    Source { password_file: password_file.clone(), typed, key }
+}
+
+fn Source.password(s: Source) -> std.bytes.Bytes needs { std.sys.Fs } fails { PasswordError } {
+    if !s.password_file.is_empty() { return read_password(s.password_file)? }
+    s.typed.clone()
+}
+
+fn Source.origin(s: Source) -> str {
+    if s.password_file.is_empty() { "terminal input at start-up" } else { "password file" }
+}
+
+fn Source.fingerprint(s: Source, password: std.bytes.Bytes) -> Vec<u8> {
+    let tag = std.crypto.hmac_sha256(s.key, password.view_of())
+    tag[0..32].to_vec()
+}
+
+fn Source.warn_refused(s: Source) needs { Log } {
+    Log.event(.Warn, "KDC rejected the configured password; refusing Kerberos logins until the password changes", [
+        attr("password_source", s.origin())
+        attr("recheck_interval", show_duration(RECHECK.to_i64()))
+    ])
+}
+
+/// Refuses while the KDC has rejected the password that is still configured.
+fn Source.check_refused(mut s: Source) needs { std.sys.Fs, Log } fails { TokenError } {
+    let same = match s.refused {
+        .None => return,
+        .Some(old) => {
+            let password = s.password() catch {
+                PasswordError { .. } => fail .Credential("KDC rejected the configured password and the password cannot be re-read to check for a correction; check password input and file permissions"),
+            }
+            let now = s.fingerprint(password)
+            password.zeroize()
+            std.crypto.ct_eq(now, old)
+        },
+    }
+    if same {
+        fail .Credential("KDC rejected the configured password; refusing Kerberos logins until the password changes (source: ${s.origin()})")
+    }
+    s.refused = .None
+    Log.event(.Info, "password changed; resuming Kerberos logins", [attr("password_source", s.origin())])
+}
+
+/// Nanoseconds until the next look at a refused password, or `None` when there is none.
+pub fn Source.recheck_in(s: Source, now: u64) -> Option<u64> {
+    if s.refused is .None { return .None }
+    .Some(if s.warn_at > now { s.warn_at - now } else { 0 })
+}
+
+/// Looks again at a refused password, so that a correction is noticed without traffic.
+pub fn Source.recheck(mut s: Source) needs { std.sys.Fs, std.sys.Clock, Log } {
+    s.warn_at = std.sys.Clock.now() + RECHECK
+    if (try s.check_refused()).is_err() { s.warn_refused() }
+}
+
+/// A fresh token. It logs in only when there is no ticket with enough lifetime left.
+pub fn Source.token(mut s: Source) -> str needs { Kdc, std.sys.Fs, std.sys.Clock, Log } fails { TokenError } {
+    if s.closed { fail .Credential("token source is closed") }
+    s.check_refused()?
+    let fresh = std.sys.Clock.wall().ns < s.refresh_at
+    let ticket = match s.ticket {
+        .Some(t) if fresh => t,
+        _ => s.log_in()?,
+    }
+    Kdc.token(ticket) catch {
+        KdcError { text, .. } => fail .Negotiation("could not initialize context: $text"),
+    }
+}
+
+fn Source.log_in(mut s: Source) -> Ticket needs { Kdc, std.sys.Fs, std.sys.Clock, Log } fails { TokenError } {
+    let password = s.password() catch {
+        PasswordError { .. } => fail .Credential("failed to get password: check password input and file permissions"),
+    }
+    let print = s.fingerprint(password)
+    let result = try Kdc.login(password.view_of())
+    password.zeroize()
+    let ticket = match result {
+        .Ok(t) => t,
+        .Err(e) => {
+            if e.rejected {
+                s.refused = .Some(print)
+                s.warn_at = std.sys.Clock.now() + RECHECK
+                s.warn_refused()
+            }
+            fail .Credential("could not acquire client credential: ${e.text}")
+        },
+    }
+    let old = s.ticket
+    s.ticket = .Some(ticket)
+    s.refresh_at = refresh_time(ticket)
+    if old is .Some(t) { release_ticket(t) }
+    ticket
+}
+
+/// Five sixths of the way through the lifetime, in Unix nanoseconds.
+pub fn refresh_time(t: Ticket) -> i64 {
+    let second: i64 = 1_000_000_000
+    t.end * second - (t.end - t.start) * second / 6
+}
+
+fn release_ticket(t: Ticket) needs { Kdc, Log } {
+    Kdc.release(t) catch {
+        KdcError { text, .. } => Log.event(.Warn, "failed to close the authentication source", [attr("error", text)]),
+    }
+}
+
+/// Forgets the ticket and the password. Closing again does nothing.
+pub fn Source.close(mut s: Source) needs { Kdc } fails { KdcError } {
+    s.closed = true
+    s.typed.zeroize()
+    s.refused = .None
+    s.key = []
+    let held = s.ticket
+    s.ticket = .None
+    if held is .Some(t) { Kdc.release(t)? }
+}
+
+/// A token source behind its circuit breaker. One task owns it, so attempts are
+/// serialised and a burst cannot send more logins than the threshold.
+pub struct Guard {
+    source: Source
+    breaker: Breaker
+}
+
+pub fn Guard.new(move source: Source, threshold: u64, cooldown: u64) -> Guard {
+    Guard { source, breaker: Breaker { threshold, cooldown } }
+}
+
+fn log_change(from: Circuit, to: Circuit) needs { Log } {
+    if from == to { return }
+    Log.event(.Warn, "circuit breaker state change", [attr("name", "spnego-token"), attr("from", from.name()), attr("to", to.name())])
+}
+
+pub fn Guard.token(mut g: Guard) -> str needs { Kdc, std.sys.Fs, std.sys.Clock, Log } fails { TokenError } {
+    let before = g.breaker.circuit
+    let admitted = g.breaker.admit(std.sys.Clock.now())
+    log_change(before, g.breaker.circuit)
+    if !admitted { fail .BreakerOpen(g.breaker.threshold) }
+    let during = g.breaker.circuit
+    let result = try g.source.token()
+    g.breaker.record(result.is_ok(), std.sys.Clock.now())
+    log_change(during, g.breaker.circuit)
+    result?
+}
+
+pub fn Guard.recheck_in(g: Guard, now: u64) -> Option<u64> { g.source.recheck_in(now) }
+
+pub fn Guard.recheck(mut g: Guard) needs { std.sys.Fs, std.sys.Clock, Log } { g.source.recheck() }
+
+pub fn Guard.close(mut g: Guard) needs { Kdc } fails { KdcError } { g.source.close()? }
+
+/// The reason in an I/O failure, without the path it names.
+pub fn io_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid argument",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "resource temporarily unavailable",
+        .Other(code) => match code {
+            98 => "address already in use",
+            99 => "cannot assign requested address",
+            101 => "network is unreachable",
+            104 => "connection reset by peer",
+            111 => "connection refused",
+            113 => "no route to host",
+            _ => "system error $code",
+        },
+    }
+}

@@ -559,3 +559,49 @@ fn a_busy_queue_does_not_put_off_a_check_that_is_due() {
         ["check", "token", "token", "token"]
     );
 }
+
+/// Whoever corrects the file may put the old password back a moment later. The one that was
+/// checked is the one to use.
+#[test]
+fn the_password_that_was_checked_is_the_one_that_is_sent() {
+    struct Recorder(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl Login for Recorder {
+        type Tickets = FakeTickets;
+
+        fn login(&self, password: &[u8]) -> Result<FakeTickets, LoginError> {
+            self.0.lock().unwrap().push(password.to_vec());
+            Err(rejected("KDC_ERR_PREAUTH_FAILED"))
+        }
+    }
+
+    let file = TempPassword::new("old");
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let secret = Secret::File(file.path().to_path_buf());
+    let mut source = PasswordSource::new(Recorder(Arc::clone(&sent)), secret);
+    let _ = source.token();
+    std::thread::scope(|scope| {
+        let flipping = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let on = Arc::clone(&flipping);
+        let (path, next) = (file.path(), file.path().with_extension("next"));
+        scope.spawn(move || {
+            // Renaming swaps whole files, so no read sees half a password.
+            for number in 0.. {
+                if !on.load(Ordering::Relaxed) {
+                    break;
+                }
+                let new = if number % 2 == 0 { "new" } else { "old" };
+                fs::write(&next, new).unwrap();
+                fs::set_permissions(&next, fs::Permissions::from_mode(0o600)).unwrap();
+                fs::rename(&next, path).unwrap();
+            }
+        });
+        for _ in 0..20_000 {
+            let _ = source.token();
+        }
+        flipping.store(false, Ordering::Relaxed);
+    });
+    let sent = sent.lock().unwrap();
+    assert!(sent.len() > 1, "the change was never seen");
+    let repeated = sent.windows(2).any(|pair| pair[0] == pair[1]);
+    assert!(!repeated, "a rejected password was sent again");
+}

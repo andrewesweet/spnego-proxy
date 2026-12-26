@@ -14,6 +14,9 @@ contract. The cases `breaker-probe-concurrent` and `allowlist-2-denied-before-re
 them. A full rerun later the same day caught **16 of 16**. The table and the proofs below record
 the first run.
 
+`17-reads-on-for-ever` came later. It was built by hand and run against `FEAT-LIMITS-5` alone, on a
+busy host: caught in 6 of 6 runs, with the unmodified Go build passing 6 of 6.
+
 | Mutant | Expected catalogue ids | Newly failed ids | Verdict |
 |---|---|---|---|
 | `01-connect-port-allowlist` | STD-D4 FEAT-ERRORS-13 STD-D5 STD-K4 FEAT-NOPROXY-4 | FEAT-ERRORS-13 STD-D5 STD-K4 | CAUGHT |

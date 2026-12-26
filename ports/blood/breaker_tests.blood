@@ -1,0 +1,113 @@
+namespace proxy
+
+const COOLDOWN: u64 = 100
+
+fn new_breaker(threshold: u64) -> Breaker { Breaker { threshold, cooldown: COOLDOWN } }
+
+test "the circuit opens at the threshold and not before" {
+    let b = new_breaker(3)
+    for _ in 0..2 {
+        assert b.admit(0)
+        b.record(false, 0)
+        assert b.circuit is .Closed
+    }
+    assert b.admit(0)
+    b.record(false, 0)
+    assert b.circuit is .Open
+    assert !b.admit(COOLDOWN - 1)
+}
+
+test "a success clears the count" {
+    let b = new_breaker(2)
+    b.record(false, 0)
+    b.record(true, 0)
+    b.record(false, 0)
+    assert b.circuit is .Closed
+}
+
+test "the probe decides after the cooldown" {
+    let b = new_breaker(1)
+    b.record(false, 0)
+    assert b.admit(COOLDOWN)
+    assert b.circuit is .HalfOpen
+    b.record(false, COOLDOWN)
+    assert !b.admit(2 * COOLDOWN - 1)
+    assert b.admit(2 * COOLDOWN)
+    b.record(true, 2 * COOLDOWN)
+    assert b.circuit is .Closed
+}
+
+/// The breaker that ships, driven through every order of failures, successes
+/// and waiting, next to what an observer outside it can count.
+@derive(Eq, Hash)
+struct World {
+    b: Breaker
+    now: u64 = 0
+    /// Failed attempts since a success or since the last probe began.
+    burst: u64 = 0
+    opened_at: Option<u64> = .None
+    /// A probe ran before the cooldown had passed.
+    early: bool = false
+}
+
+@derive(Copy, Eq, Ord, Hash)
+enum Move {
+    Fail
+    Succeed
+    Wait
+}
+
+@derive(Copy)
+struct BreakerModel {
+    threshold: u64
+    /// Makes the breaker forget its cooldown, to show that the check can fail.
+    broken: bool = false
+}
+
+impl verify.Model<World, Move> for BreakerModel {
+    fn init(m: Self, mut out: Vec<World>) { out.push(World { b: Breaker { threshold: m.threshold, cooldown: 2 } }) }
+
+    fn actions(_m: Self, _s: World, mut out: Vec<Move>) {
+        out.push(.Fail)
+        out.push(.Succeed)
+        out.push(.Wait)
+    }
+
+    fn step(m: Self, s: World, a: Move) -> Option<World> {
+        let next = s.clone()
+        if a is .Wait {
+            if s.now == 9 { return .None }
+            next.now += 1
+            return .Some(next)
+        }
+        if m.broken { next.b.retry_at = 0 }
+        if !next.b.admit(next.now) { return .None }
+        if next.b.circuit is .HalfOpen {
+            next.burst = 0
+            next.early = s.opened_at is .Some(at) && s.now < at + 2
+        }
+        let ok = a is .Succeed
+        next.b.record(ok, next.now)
+        next.burst = if ok { 0 } else { next.burst + 1 }
+        next.opened_at = if next.b.circuit is .Open { .Some(next.now) } else { .None }
+        .Some(next)
+    }
+
+    fn check(m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        if s.burst > m.threshold { broken.push(verify.FailureId.invariant("breaker", .Custom("MoreFailuresThanTheThreshold"))) }
+        if s.burst >= m.threshold && s.b.circuit is .Closed { broken.push(verify.FailureId.invariant("breaker", .Custom("ClosedAtTheThreshold"))) }
+        if s.early { broken.push(verify.FailureId.invariant("breaker", .Custom("ProbeBeforeTheCooldown"))) }
+    }
+}
+
+test "no order of events gets past the breaker" {
+    for threshold in 1..=3 {
+        let found = verify.spec<BreakerModel, World, Move>(BreakerModel { threshold }).try_explore(.{ name: "breaker" })
+        found.verdict.assert_proved()
+    }
+}
+
+test "the model notices a breaker without a cooldown" {
+    let found = verify.spec<BreakerModel, World, Move>(BreakerModel { threshold: 2, broken: true }).try_explore(.{ name: "no-cooldown" })
+    assert found.verdict is verify.Proof.Violated
+}

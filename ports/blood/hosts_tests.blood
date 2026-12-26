@@ -1,0 +1,767 @@
+namespace proxy
+
+priv fn hosts_test_words(got: Vec<str>, want: Vec<str>) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+@derive(Eq)
+priv struct HostsTestRefBlock {
+    base: str
+    bits: u64
+}
+
+@derive(Copy)
+priv struct HostsTestRefNet {
+    v4: bool
+    a: u64
+    b: u64
+    bits: u64
+}
+
+@derive(Copy)
+priv struct HostsTestRandAddr {
+    ip: std.sys.IpAddr
+    v4: bool
+    a: u64
+    b: u64
+}
+
+priv fn hosts_test_ref_u64(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 18 { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn hosts_test_ref_block(s: str) -> Option<HostsTestRefBlock> {
+    let slash = s.find("/") catch { NotFound { .. } => s.len() }
+    let base = s[0..slash].clone()
+    let ip = std.sys.IpAddr.parse(base) catch { std.Malformed { .. } => return .None }
+    let width: u64 = match ip {
+        .V4(_) => 32,
+        .V6(_) => 128,
+    }
+    let bits: u64 = if slash < s.len() {
+        let text = s[slash + 1..s.len()].clone()
+        if text.len() > 1 && text.starts_with("0") { return .None }
+        match hosts_test_ref_u64(text) {
+            .Some(n) => n,
+            .None => return .None,
+        }
+    } else {
+        width
+    }
+    if bits > width { return .None }
+    .Some(HostsTestRefBlock { base: base, bits: bits })
+}
+
+priv fn hosts_test_ref_v4(a: std.sys.Ipv4Addr, b: std.sys.Ipv4Addr, bits: u64) -> bool {
+    if bits == 0 { return true }
+    let sh: u32 = 32 - bits.to_u32()
+    ((a.bits() ^ b.bits()) >> sh) == 0
+}
+
+priv fn hosts_test_ref_v6(a: std.sys.Ipv6Addr, b: std.sys.Ipv6Addr, bits: u64) -> bool {
+    if bits == 0 { return true }
+    let oa = a.octets()
+    let ob = b.octets()
+    let full = bits / 8
+    let rem = bits % 8
+    for i in 0..full {
+        if oa[i] != ob[i] { return false }
+    }
+    if rem > 0 {
+        let sh: u8 = 8 - rem.to_u8()
+        if (oa[full] >> sh) != (ob[full] >> sh) { return false }
+    }
+    true
+}
+
+priv fn hosts_test_ref_contains(b: HostsTestRefBlock, host: str) -> bool {
+    let bip = std.sys.IpAddr.parse(b.base) catch { std.Malformed { .. } => return false }
+    let hip = std.sys.IpAddr.parse(host) catch { std.Malformed { .. } => return false }
+    match (bip, hip) {
+        (.V4(a), .V4(c)) => hosts_test_ref_v4(a, c, b.bits),
+        (.V6(a), .V6(c)) => hosts_test_ref_v6(a, c, b.bits),
+        _ => false,
+    }
+}
+
+priv fn hosts_test_ref_match(patterns: str, host: str) -> bool {
+    for raw in patterns.split(",") {
+        let tok = raw.trim()
+        if tok.is_empty() { continue }
+        let low = std.text.ascii_lower_str(tok)
+        if low == "*" { return true }
+        match hosts_test_ref_block(low) {
+            .Some(b) => {
+                if hosts_test_ref_contains(b, host) { return true }
+            },
+            .None => {
+                let tail = if low.starts_with("*") { low[1..low.len()].clone() } else { low.clone() }
+                if tail.starts_with(".") {
+                    if host == tail[1..tail.len()] || host.ends_with(tail) { return true }
+                } else if host == low {
+                    return true
+                }
+            },
+        }
+    }
+    false
+}
+
+priv fn hosts_test_patterns() -> Vec<str> {
+    [
+        "example.com",
+        "EXAMPLE.COM",
+        "example",
+        "corp.com",
+        "*.corp.com",
+        "*.CORP.COM",
+        ".corp.com",
+        ".CORP.COM",
+        ".x",
+        ".*",
+        "foo.corp.com",
+        "other.net",
+        "*",
+        "  example.com  ",
+        "",
+        "not-an-ip",
+        "999.1.1.1",
+        "1.2.3.4/33",
+        "192.168.1.100",
+        "192.168.1.0/24",
+        "10.0.0.0/8",
+        "::1",
+        "fd00::/8",
+        "fd00::1",
+        "2001:db8::/32",
+        "::ffff:10.0.0.1",
+        "0.0.0.0/0",
+        "::/0",
+        "10.0.0.1",
+        "example.com:80",
+        "not-an-ip:1",
+    ]
+}
+
+priv fn hosts_test_target_forms() -> Vec<str> {
+    [
+        "example.com",
+        "EXAMPLE.COM",
+        "Example.Com:8080",
+        "example.com:443",
+        "foo.example.com",
+        "foo.corp.com",
+        "FOO.CORP.COM:80",
+        "corp.com",
+        "CORP.COM",
+        "sub.corp.com",
+        "other.net",
+        "not-an-ip",
+        "not-an-ip:80",
+        "999.1.1.1",
+        "192.168.1.100",
+        "192.168.1.100:3128",
+        "192.168.1.101",
+        "192.168.2.1",
+        "10.0.0.1",
+        "10.42.0.1:3128",
+        "11.0.0.1",
+        "::1",
+        "[::1]",
+        "[::1]:443",
+        "fd00::1",
+        "[fd00::1]:443",
+        "[fd00::2]:443",
+        "2001:db8::5",
+        "[2001:db8::5]:80",
+        "::ffff:10.0.0.1",
+        "a.x",
+        "A.X:8080",
+        " example.com ",
+        "example",
+        "10.0.0.1/33",
+        "[::ffff:10.0.0.1]",
+    ]
+}
+
+priv fn hosts_test_target_hosts() -> Vec<str> {
+    [
+        "example.com",
+        "example.com",
+        "example.com",
+        "example.com",
+        "foo.example.com",
+        "foo.corp.com",
+        "foo.corp.com",
+        "corp.com",
+        "corp.com",
+        "sub.corp.com",
+        "other.net",
+        "not-an-ip",
+        "not-an-ip",
+        "999.1.1.1",
+        "192.168.1.100",
+        "192.168.1.100",
+        "192.168.1.101",
+        "192.168.2.1",
+        "10.0.0.1",
+        "10.42.0.1",
+        "11.0.0.1",
+        "::1",
+        "::1",
+        "::1",
+        "fd00::1",
+        "fd00::1",
+        "fd00::2",
+        "2001:db8::5",
+        "2001:db8::5",
+        "::ffff:10.0.0.1",
+        "a.x",
+        "a.x",
+        " example.com ",
+        "example",
+        "10.0.0.1/33",
+        "::ffff:10.0.0.1",
+    ]
+}
+
+priv fn hosts_test_capture_trial(mut t: std.Tape) -> bool {
+    let tokens = hosts_test_patterns()
+    let forms = hosts_test_target_forms()
+    let hosts = hosts_test_target_hosts()
+    let pats = ""
+    let count: u64 = t.pick(5)
+    for i in 0..count {
+        if i > 0 { pats.push(",") }
+        if t.bool() { pats.push(" ") }
+        let at: u64 = t.pick(tokens.len())
+        pats.push(tokens[at].clone())
+        if t.bool() { pats.push("  ") }
+    }
+    let ta: u64 = t.pick(forms.len())
+    let target = forms[ta].clone()
+    let expected_host = hosts[ta].clone()
+    let got = NoProxy.parse(pats).matched(target).is_some()
+    let want = hosts_test_ref_match(pats, expected_host)
+    got == want
+}
+
+priv fn hosts_test_pack4(bytes: [u8; 4]) -> u64 {
+    let n: u64 = 0
+    for i in 0..4 {
+        n = n * 256 + bytes[i].to_u64()
+    }
+    n
+}
+
+priv fn hosts_test_pack_part(bytes: [u8; 16], from: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..8 {
+        n = n * 256 + bytes[from + i].to_u64()
+    }
+    n
+}
+
+priv fn hosts_test_rand_addr(mut t: std.Tape) -> HostsTestRandAddr {
+    if t.bool() {
+        let bytes: [u8; 4] = t.draw<[u8; 4]>()
+        let a = hosts_test_pack4(bytes)
+        let ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets(bytes))
+        HostsTestRandAddr { ip: ip, v4: true, a: a, b: 0 }
+    } else {
+        let bytes: [u8; 16] = t.draw<[u8; 16]>()
+        let a = hosts_test_pack_part(bytes, 0)
+        let b = hosts_test_pack_part(bytes, 8)
+        let ip = std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets(bytes))
+        HostsTestRandAddr { ip: ip, v4: false, a: a, b: b }
+    }
+}
+
+priv fn hosts_test_prefix_eq(x: u64, y: u64, bits: u64, width: u64) -> bool {
+    if bits == 0 { return true }
+    ((x ^ y) >> (width - bits)) == 0
+}
+
+priv fn hosts_test_ref_net_has(n: HostsTestRefNet, ip: HostsTestRandAddr) -> bool {
+    if n.v4 != ip.v4 { return false }
+    if n.v4 {
+        return hosts_test_prefix_eq(n.a, ip.a, n.bits, 32)
+    }
+    let high = std.num.min(n.bits, 64)
+    let low = n.bits - high
+    hosts_test_prefix_eq(n.a, ip.a, high, 64) && hosts_test_prefix_eq(n.b, ip.b, low, 64)
+}
+
+priv fn hosts_test_allow_trial(mut t: std.Tape) -> bool {
+    let csv = ""
+    let nets: Vec<HostsTestRefNet> = []
+    let count: u64 = t.pick(5)
+    for i in 0..count {
+        let ra = hosts_test_rand_addr(mut t)
+        let width: u64 = if ra.v4 { 32 } else { 128 }
+        let bits: u64 = if t.bool() { t.uint_span(0, width) } else { width }
+        let base = std.sys.IpAddr.text(ra.ip)
+        let entry = if bits == width { base.clone() } else { "$base/${bits}" }
+        if i > 0 { csv.push(",") }
+        csv.push(entry)
+        nets.push(HostsTestRefNet { v4: ra.v4, a: ra.a, b: ra.b, bits: bits })
+    }
+    let client = hosts_test_rand_addr(mut t)
+    let list = AllowList.parse(csv) catch { BadAddress { .. } => return false }
+    if list.blocks.len() != nets.len() { return false }
+    let got = AllowList.allows(list, client.ip)
+    let want = if nets.len() == 0 {
+        true
+    } else {
+        let hit = false
+        for n in nets {
+            if hosts_test_ref_net_has(n, client) { hit = true }
+        }
+        hit
+    }
+    got == want
+}
+
+priv fn hosts_test_text_tokens() -> Vec<str> {
+    [
+        "example.com",
+        "EXAMPLE.COM",
+        "host",
+        "host:80",
+        "host:",
+        "[::1]",
+        "[::1]:80",
+        "::1",
+        "0:0:0:0:0:0:0:1",
+        "[0:0:0:0:0:0:0:1]:80",
+        "a:b:c",
+        "[bad",
+        "bad]",
+        "h:0080",
+        " h:80 ",
+        "[]",
+        "[]:80",
+        ":",
+        "::",
+        "",
+        " ",
+        "[2001:db8::1]",
+        "[2001:db8::1]:443",
+        "::ffff:1.2.3.4",
+        "[::ffff:1.2.3.4]",
+        ":80",
+        "h:80]",
+        "h]80",
+        "a]b:80",
+        "a[b:80",
+    ]
+}
+
+priv fn hosts_test_rand_text(mut t: std.Tape, tokens: Vec<str>) -> str {
+    let kind: u64 = t.pick(3)
+    if kind == 0 { return t.ascii(12) }
+    if kind == 1 { return t.utf8(8) }
+    let at: u64 = t.pick(tokens.len())
+    tokens[at].clone()
+}
+
+priv fn hosts_test_same_host_trial(mut t: std.Tape) -> bool {
+    let tokens = hosts_test_text_tokens()
+    let a = hosts_test_rand_text(mut t, tokens)
+    let b = hosts_test_rand_text(mut t, tokens)
+    let d = hosts_test_rand_text(mut t, tokens)
+    let reflexive = same_host(a, a, d)
+    let forward = same_host(a, b, d)
+    let backward = same_host(b, a, d)
+    if !reflexive { return false }
+    forward == backward
+}
+
+test "split_csv trims and drops empty members" {
+    assert hosts_test_words(split_csv(""), [])
+    assert hosts_test_words(split_csv("   "), [])
+    assert hosts_test_words(split_csv(",,, "), [])
+    assert hosts_test_words(split_csv("a"), ["a"])
+    assert hosts_test_words(split_csv("a,b"), ["a", "b"])
+    assert hosts_test_words(split_csv(" a , b , c "), ["a", "b", "c"])
+    assert hosts_test_words(split_csv("a,,b"), ["a", "b"])
+    assert hosts_test_words(split_csv(", a ,, b ,"), ["a", "b"])
+    assert hosts_test_words(split_csv("\t a \n, b "), ["a", "b"])
+    assert hosts_test_words(split_csv("a b, c d"), ["a b", "c d"])
+}
+
+test "split_host_port splits the Go SplitHostPort forms" {
+    let cases: Vec<(str, bool, str, str)> = [
+        ("example.com:80", true, "example.com", "80"),
+        ("host:", true, "host", ""),
+        (":80", true, "", "80"),
+        (":", true, "", ""),
+        ("[::1]:443", true, "::1", "443"),
+        ("[::1]:", true, "::1", ""),
+        ("[2001:db8::1]:443", true, "2001:db8::1", "443"),
+        ("[]:80", true, "", "80"),
+        ("[]:", true, "", ""),
+        ("[a]:b", true, "a", "b"),
+        ("a:80b", true, "a", "80b"),
+        ("example.com", false, "", ""),
+        ("::1", false, "", ""),
+        ("[::1]", false, "", ""),
+        ("a:b:c", false, "", ""),
+        ("[::1", false, "", ""),
+        ("host]", false, "", ""),
+        ("a]b:80", false, "", ""),
+        ("a[b:80", false, "", ""),
+        ("host:80]", false, "", ""),
+        ("host:[80", false, "", ""),
+        ("[::1]extra:80", false, "", ""),
+        ("host:80:90", false, "", ""),
+        ("", false, "", ""),
+        ("[]", false, "", ""),
+        ("[", false, "", ""),
+        ("]", false, "", ""),
+    ]
+    for (text, some, host, port) in cases {
+        let got = split_host_port(text)
+        if some {
+            assert got is .Some(hp) && hp.host == host && hp.port == port
+        } else {
+            assert got is .None
+        }
+    }
+}
+
+test "host_of removes brackets and the port only" {
+    let cases: Vec<(str, str)> = [
+        ("example.com:8080", "example.com"),
+        ("example.com", "example.com"),
+        ("[::1]:443", "::1"),
+        ("[::1]", "::1"),
+        ("::1", "::1"),
+        ("a:b:c", "a:b:c"),
+        ("a]b:80", "a]b:80"),
+        ("a[b:80", "a[b:80"),
+        ("[bad", "[bad"),
+        ("bad]", "bad]"),
+        ("[]", ""),
+        ("[]:80", ""),
+        (":80", ""),
+        (":", ""),
+        ("", ""),
+        ("host:", "host"),
+        ("[::1]:", "::1"),
+        ("[a]:80", "a"),
+        (" host ", " host "),
+        ("host]:80", "host]:80"),
+    ]
+    for (text, want) in cases {
+        assert host_of(text) == want
+    }
+}
+
+test "join_host_port brackets only a host that has a colon" {
+    let cases: Vec<(str, str, str)> = [
+        ("example.com", "80", "example.com:80"),
+        ("::1", "443", "[::1]:443"),
+        ("2001:db8::1", "443", "[2001:db8::1]:443"),
+        ("", "80", ":80"),
+        ("host", "", "host:"),
+        ("[::1]", "80", "[[::1]]:80"),
+        ("a:b:c", "80", "[a:b:c]:80"),
+    ]
+    for (host, port, want) in cases {
+        assert join_host_port(host, port) == want
+    }
+}
+
+test "canonical_host lowercases and fills a missing port" {
+    let cases: Vec<(str, str, str)> = [
+        ("Example.COM:80", "80", "example.com:80"),
+        ("example.com", "80", "example.com:80"),
+        (" example.com ", "80", "example.com:80"),
+        ("[::1]", "80", "[::1]:80"),
+        ("[::1]:443", "80", "[::1]:443"),
+        ("::1", "80", "[::1]:80"),
+        ("[2001:db8::1]", "443", "[2001:db8::1]:443"),
+        ("[::ffff:1.2.3.4]", "443", "[::ffff:1.2.3.4]:443"),
+        ("", "80", ":80"),
+        (":80", "80", ":80"),
+        ("[]", "80", ":80"),
+        ("[]:80", "80", ":80"),
+        (" host:0080 ", "80", "host:0080"),
+        ("a:b:c", "80", "[a:b:c]:80"),
+        ("a]b:80", "80", "[a]b:80]:80"),
+    ]
+    for (text, default_port, want) in cases {
+        assert canonical_host(text, default_port) == want
+    }
+}
+
+test "same_host covers the Go canonicalisation and fuzz cases" {
+    let cases: Vec<(str, str, str, bool)> = [
+        ("example.com:80", "example.com:80", "80", true),
+        ("example.com", "example.com:80", "80", true),
+        ("EXAMPLE.com", "example.COM", "80", true),
+        ("example.com:80", "example.com:81", "80", false),
+        ("a.example.com", "b.example.com", "80", false),
+        ("example.com:80 ", "example.com:80", "80", true),
+        ("[::1]", "[::1]:80", "80", true),
+        ("[::1]", "[::1]:81", "80", false),
+        ("[2001:db8::1]:443", "[2001:db8::1]:443", "443", true),
+        ("127.0.0.1", "127.0.0.1:80", "80", true),
+        ("Example.com:80", "example.com", "80", true),
+        ("[::1]", "[0:0:0:0:0:0:0:1]:80", "80", false),
+        ("[::1]:80", "[::1]:80", "80", true),
+        ("host", "host:80", "80", true),
+        (" host ", "host", "80", true),
+        ("[::ffff:1.2.3.4]", "1.2.3.4", "443", false),
+        ("h:80", "h:0080", "80", false),
+        ("[bad", "[bad", "80", true),
+        ("a:b:c", "a:b:c", "443", true),
+    ]
+    for (a, b, default_port, want) in cases {
+        assert same_host(a, b, default_port) == want
+    }
+}
+
+test "parse_port accepts decimal ports from 1 to 65535" {
+    let good: Vec<(str, u16)> = [
+        ("1", 1),
+        ("80", 80),
+        ("443", 443),
+        ("65535", 65535),
+    ]
+    for (text, want) in good {
+        let got = parse_port(text)
+        assert got is .Some(port) && port == want
+    }
+    let bad: Vec<str> = [
+        "",
+        "0",
+        "65536",
+        "99999999999999999999",
+        "-1",
+        "+80",
+        " 80",
+        "80 ",
+        "0x50",
+        "1.0",
+        "not",
+    ]
+    for text in bad {
+        assert parse_port(text) is .None
+    }
+}
+
+test "port_allowed is empty-all, wildcard and exact-string membership" {
+    assert port_allowed("443", [])
+    assert port_allowed("9999", [])
+    assert port_allowed("80", ["*"])
+    assert port_allowed("443", ["443"])
+    assert port_allowed("8443", ["443", "8443"])
+    assert port_allowed("80", ["443", "*"])
+    assert port_allowed("80", ["8443", "*"])
+    assert !port_allowed("80", ["443"])
+    assert !port_allowed("0443", ["443"])
+    assert !port_allowed("+443", ["443"])
+    assert !port_allowed("", ["443"])
+}
+
+test "the allowlist counts Go's valid entries" {
+    let cases: Vec<(str, u64)> = [
+        ("", 0),
+        ("  ", 0),
+        ("192.168.1.1", 1),
+        ("192.168.1.1,10.0.0.1", 2),
+        ("192.168.1.0/24", 1),
+        ("192.168.1.1,10.0.0.0/8", 2),
+        (" 192.168.1.1 , 10.0.0.1 ", 2),
+        ("::1", 1),
+        ("2001:db8::/32", 1),
+        ("0.0.0.0/0", 1),
+        ("::/0", 1),
+        ("::ffff:127.0.0.1", 1),
+    ]
+    for (text, count) in cases {
+        let list = AllowList.parse(text)?
+        assert list.blocks.len() == count
+    }
+}
+
+test "the allowlist names the invalid entry" {
+    let bad: Vec<(str, str)> = [
+        ("not-an-ip", "not-an-ip"),
+        ("192.168.1.0/33", "192.168.1.0/33"),
+        ("2001:db8::/129", "2001:db8::/129"),
+        ("1.2.3.4/24/8", "1.2.3.4/24/8"),
+        ("10.0.0.0/08", "10.0.0.0/08"),
+        ("999.1.1.1", "999.1.1.1"),
+        ("10.0.0.1,not-an-ip", "not-an-ip"),
+    ]
+    for (text, want_entry) in bad {
+        let r = try AllowList.parse(text)
+        assert r is .Err(BadAddress { entry }) && entry == want_entry
+    }
+}
+
+test "the allowlist matches Go's ipAllowed decision table" {
+    let list = AllowList.parse("192.168.1.0/24,10.0.0.1")?
+    let cases: Vec<(str, bool)> = [
+        ("192.168.1.5", true),
+        ("192.168.1.255", true),
+        ("192.168.2.1", false),
+        ("10.0.0.1", true),
+        ("10.0.0.2", false),
+        ("2001:db8::1", false),
+    ]
+    for (text, want) in cases {
+        let ip = std.sys.IpAddr.parse(text)?
+        assert AllowList.allows(list, ip) == want
+    }
+}
+
+test "an empty allowlist allows every address" {
+    let list = AllowList.parse("")?
+    assert list.blocks.len() == 0
+    for text in ["1.2.3.4", "::1", "::ffff:127.0.0.1"] {
+        let ip = std.sys.IpAddr.parse(text)?
+        assert AllowList.allows(list, ip)
+    }
+}
+
+test "an IPv4-mapped IPv6 client matches a bare IPv4 rule" {
+    let bare = AllowList.parse("127.0.0.1")?
+    let cases: Vec<(str, bool)> = [
+        ("127.0.0.1", true),
+        ("127.0.0.2", false),
+        ("::ffff:127.0.0.1", true),
+        ("::ffff:127.0.0.2", false),
+        ("::1", false),
+    ]
+    for (text, want) in cases {
+        let ip = std.sys.IpAddr.parse(text)?
+        assert AllowList.allows(bare, ip) == want
+    }
+    let cidr = AllowList.parse("192.168.1.0/24")?
+    let mapped_cases: Vec<(str, bool)> = [
+        ("::ffff:192.168.1.5", true),
+        ("::ffff:192.168.2.5", false),
+    ]
+    for (text, want) in mapped_cases {
+        let ip = std.sys.IpAddr.parse(text)?
+        assert AllowList.allows(cidr, ip) == want
+    }
+}
+
+test "noproxy covers Go's hostname, wildcard, IP and CIDR vectors" {
+    let rows: Vec<(str, str, bool)> = [
+        ("", "example.com", false),
+        ("", "192.168.1.1", false),
+        ("", "10.0.0.1", false),
+        ("", "foo.bar.com", false),
+        ("example.com", "example.com", true),
+        ("example.com", "EXAMPLE.COM", true),
+        ("EXAMPLE.COM", "example.com", true),
+        ("example.com", "example.com:8080", true),
+        ("example.com", "other.com", false),
+        ("example.com", "sub.example.com", false),
+        ("example.com", "notexample.com", false),
+        ("*.corp.com", "foo.corp.com", true),
+        ("*.corp.com", "bar.corp.com", true),
+        ("*.corp.com", "corp.com", true),
+        ("*.corp.com", "nested.foo.corp.com", true),
+        ("*.corp.com", "notcorp.com", false),
+        ("*.corp.com", "corp.com.evil.com", false),
+        ("*.corp.com", "othercorp.com", false),
+        (".corp.com", "foo.corp.com", true),
+        (".corp.com", "corp.com", true),
+        (".corp.com", "corp.com:8080", true),
+        (".corp.com", "notcorp.com", false),
+        ("192.168.1.100,::1", "192.168.1.100", true),
+        ("192.168.1.100,::1", "192.168.1.100:8080", true),
+        ("192.168.1.100,::1", "192.168.1.101", false),
+        ("192.168.1.100,::1", "::1", true),
+        ("192.168.1.100,::1", "[::1]:443", true),
+        ("192.168.1.100,::1", "::2", false),
+        ("10.0.0.0/8,192.168.0.0/16", "10.1.2.3", true),
+        ("10.0.0.0/8,192.168.0.0/16", "10.0.0.0", true),
+        ("10.0.0.0/8,192.168.0.0/16", "10.255.255.255", true),
+        ("10.0.0.0/8,192.168.0.0/16", "10.42.0.1:3128", true),
+        ("10.0.0.0/8,192.168.0.0/16", "192.168.100.200", true),
+        ("10.0.0.0/8,192.168.0.0/16", "192.168.0.0:80", true),
+        ("10.0.0.0/8,192.168.0.0/16", "172.16.0.1", false),
+        ("10.0.0.0/8,192.168.0.0/16", "11.0.0.1", false),
+        ("localhost,127.0.0.1,*.internal,10.0.0.0/8", "foo.internal", true),
+        ("localhost,127.0.0.1,*.internal,10.0.0.0/8", "internal", true),
+        ("localhost,127.0.0.1,*.internal,10.0.0.0/8", "example.com", false),
+        ("*", "example.com", true),
+        ("*", "10.0.0.1", true),
+        ("*", "[::1]:443", true),
+        ("  example.com , *.corp.com ,  127.0.0.1  ", "example.com", true),
+        ("  example.com , *.corp.com ,  127.0.0.1  ", "corp.com", true),
+        ("  example.com , *.corp.com ,  127.0.0.1  ", "other.com", false),
+        ("not-an-ip", "not-an-ip", true),
+        ("not-an-ip", "NOT-AN-IP", true),
+        ("1.2.3.4/33", "1.2.3.4/33", true),
+        ("1.2.3.4/33", "1.2.3.4", false),
+        ("fd00::/8", "[fd00::1]:443", true),
+        ("fd00::/8", "fd01::1", true),
+        ("fd00::/8", "fe00::1", false),
+        ("1.2.3.0/24", "1.2.3.255", true),
+        ("corp.com.", "corp.com", false),
+        (".x", "A.X", true),
+        ("example.com:80", "example.com:80", false),
+    ]
+    for (patterns, target, want) in rows {
+        let got = NoProxy.parse(patterns).matched(target)
+        if want {
+            assert got.is_some()
+        } else {
+            assert got.is_none()
+        }
+    }
+}
+
+test "noproxy returns the pattern in its original spelling" {
+    let cases: Vec<(str, str, str)> = [
+        ("EXAMPLE.COM", "example.com", "EXAMPLE.COM"),
+        ("*.CORP.COM", "foo.corp.com", "*.CORP.COM"),
+        (".CORP.COM", "corp.com", ".CORP.COM"),
+        ("192.168.1.1", "192.168.1.1", "192.168.1.1"),
+        ("10.0.0.0/8", "10.5.6.7", "10.0.0.0/8"),
+        ("  Example.COM  ", "example.com", "Example.COM"),
+        ("*", "anything", "*"),
+    ]
+    for (pattern, target, want) in cases {
+        let got = NoProxy.parse(pattern).matched(target)
+        assert got is .Some(pat) && pat == want
+    }
+}
+
+test "every noproxy input is decided without a trap and agrees with a reference" {
+    verify.property(seed: 17, trials: 2500) { mut t =>
+        hosts_test_capture_trial(mut t)
+    }
+}
+
+test "the allowlist agrees with a bit-by-bit reference" {
+    verify.property(seed: 23, trials: 2500) { mut t =>
+        hosts_test_allow_trial(mut t)
+    }
+}
+
+test "same_host is reflexive, symmetric and never traps" {
+    verify.property(seed: 37, trials: 2500) { mut t =>
+        hosts_test_same_host_trial(mut t)
+    }
+}
