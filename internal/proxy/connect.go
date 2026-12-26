@@ -227,11 +227,11 @@ func forwardTunnel(conn, peerConn net.Conn, reqReader, peerReader *bufio.Reader,
 // It reads the upstream response before forwarding any client payload (D6),
 // relays the response to the client (D7), and then starts bidirectional
 // forwarding only after a 2xx is confirmed.
-func handleConnectTunnel(conn, proxyConn net.Conn, reqReader *bufio.Reader, req *http.Request, pseudonym, clientAddr string, idleTimeout time.Duration) {
-	upstreamReader := bufio.NewReader(proxyConn)
+func handleConnectTunnel(conn, proxyConn net.Conn, reqReader *bufio.Reader, req *http.Request, pseudonym, clientAddr string, idleTimeout, responseTimeout time.Duration) {
+	upstreamReader := newHeadReader(newResponseConn(proxyConn, responseTimeout))
 	resp, clientErr, err := readThroughInterim(conn, req, func() (*http.Response, error) { //nolint:bodyclose // S3: resp.Body is the raw tunnel stream; closing it would shut down the TCP connection we forward below.
 		return readUpstreamResponse(upstreamReader, req, pseudonym)
-	})
+	}, nil)
 	if clientErr != nil {
 		logForwardError(clientErr, proxyConn.RemoteAddr(), conn.RemoteAddr())
 		return
@@ -249,7 +249,7 @@ func handleConnectTunnel(conn, proxyConn net.Conn, reqReader *bufio.Reader, req 
 		// Non-2xx is terminal, so Content-Length/Connection are fine.
 		// Connection is cleaned up by deferred conn.Close() in
 		// handleClient (D5).
-		if err := resp.Write(conn); err != nil {
+		if err := relayResponse(conn, resp); err != nil {
 			logForwardError(err, proxyConn.RemoteAddr(), conn.RemoteAddr())
 		}
 		slog.Debug("upstream rejected CONNECT", "status", resp.StatusCode, "client_addr", clientAddr)
@@ -265,6 +265,10 @@ func handleConnectTunnel(conn, proxyConn net.Conn, reqReader *bufio.Reader, req 
 		return
 	}
 
+	// From here on only -idle-timeout applies.
+	upstreamReader.src.conn = proxyConn
+	_ = proxyConn.SetReadDeadline(time.Time{})
+
 	slog.Debug("CONNECT tunnel established", "client_addr", clientAddr, "upstream_addr", proxyConn.RemoteAddr())
-	forwardTunnel(conn, proxyConn, reqReader, upstreamReader, idleTimeout)
+	forwardTunnel(conn, proxyConn, reqReader, upstreamReader.Reader, idleTimeout)
 }

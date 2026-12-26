@@ -41,12 +41,13 @@ func sameHost(a, b, defaultPort string) bool {
 	return canon(a) == canon(b)
 }
 
-// dialDirect dials a target host directly, defaulting to defaultPort when
-// the host has no explicit port. Used by both noproxy bypass paths.
-func dialDirect(host, defaultPort string, timeout time.Duration) (net.Conn, string, error) {
+// dialDirect dials a target host directly, on port 80 when the host has no
+// explicit port. Used by both noproxy bypass paths; a CONNECT target always
+// has a port (validateRequest).
+func dialDirect(host string, timeout time.Duration) (net.Conn, string, error) {
 	target := host
 	if _, _, err := net.SplitHostPort(target); err != nil {
-		target = net.JoinHostPort(target, defaultPort)
+		target = net.JoinHostPort(target, "80")
 	}
 	dialer := net.Dialer{Timeout: timeout}
 	conn, err := dialer.Dial("tcp", target)
@@ -66,7 +67,7 @@ func (s *ClientSession) handleDialError(err error, target, path string) {
 	if path == "" {
 		slog.Error("failed to connect to proxy", "error", err, "error_type", pe.errorType, "client_addr", s.clientAddr, "upstream_addr", target)
 	} else {
-		slog.Error(message, "error", err, "target", target, "client_addr", s.clientAddr, "path", path)
+		slog.Error(message, "error", err, "error_type", pe.errorType, "target", target, "client_addr", s.clientAddr, "path", path)
 	}
 	writeHTTPError(s.conn, pe)
 }
@@ -97,25 +98,26 @@ func (s *ClientSession) logDirectError(what string, err error, target string) {
 // not authorised for while letting one client connection carry requests for
 // many hosts.
 func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
-	targetConn, target, err := dialDirect(req.Host, "80", s.cfg.DialTimeout)
+	conn, target, err := dialDirect(req.Host, s.cfg.DialTimeout)
 	if err != nil {
 		s.handleDialError(err, target, "HTTP")
 		return nil, false
 	}
-	defer func() { _ = targetConn.Close() }()
+	defer func() { _ = conn.Close() }()
 
 	if s.cfg.KeepAlive > 0 {
 		enableKeepAlive(s.conn, s.cfg.KeepAlive)
-		enableKeepAlive(targetConn, s.cfg.KeepAlive)
+		enableKeepAlive(conn, s.cfg.KeepAlive)
 	}
 
 	boundHost := req.Host
-	upstreamReader := bufio.NewReader(targetConn)
+	targetConn := newResponseConn(conn, s.cfg.ResponseTimeout)
+	upstreamReader := newHeadReader(targetConn)
 
 	for iter := 0; ; iter++ {
 		if iter > 0 {
 			var reroute bool
-			req, reroute = s.nextDirectRequest(boundHost, target, iter)
+			req, reroute = s.nextDirectRequest(conn, upstreamReader, boundHost, target, iter)
 			if req == nil {
 				return nil, false
 			}
@@ -137,13 +139,17 @@ func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
 //
 // A request for a host other than the one this connection is bound to is
 // returned with reroute set: the caller closes this connection and routes the
-// request again, so the binding is never widened.
-func (s *ClientSession) nextDirectRequest(boundHost, target string, iter int) (req *http.Request, reroute bool) {
+// request again, so the binding is never widened. The same happens when the
+// connection is closed or not silent (checkReusable).
+func (s *ClientSession) nextDirectRequest(conn net.Conn, upstreamReader *headReader, boundHost, target string, iter int) (req *http.Request, reroute bool) {
 	req, rerr := s.readRequest()
 	if rerr != nil {
-		if errors.Is(rerr, errSessionShutdown) {
+		switch {
+		case errors.Is(rerr, errSessionShutdown):
 			slog.Debug("shutdown, closing idle noproxy connection", "target", target, "client_addr", s.clientAddr)
-		} else {
+		case errors.Is(rerr, errMalformedRequest):
+			s.rejectUnreadable(rerr)
+		default:
 			slog.Debug("noproxy keep-alive loop ended", "error", rerr, "target", target, "iter", iter, "client_addr", s.clientAddr)
 		}
 		return nil, false
@@ -153,6 +159,10 @@ func (s *ClientSession) nextDirectRequest(boundHost, target string, iter int) (r
 	// dialled on, either a new direct one or the upstream proxy.
 	if !sameHost(req.Host, boundHost, "80") {
 		slog.Debug("noproxy direct connection is bound to another host, rerouting", "bound_host", boundHost, "request_host", req.Host, "client_addr", s.clientAddr)
+		return req, true
+	}
+	if err := checkReusable(conn, upstreamReader); err != nil {
+		logNotReusable(err, s.clientAddr, target)
 		return req, true
 	}
 	proceed, pe := s.validateRequest(req)
@@ -178,18 +188,14 @@ func (s *ClientSession) nextDirectRequest(boundHost, target string, iter int) (r
 // reports whether both connections may be reused for a further request;
 // false means the connection must be closed, either because of an error or
 // because a side signalled close.
-func (s *ClientSession) relayDirect(req *http.Request, targetConn net.Conn, upstreamReader *bufio.Reader, target string, iter int) bool {
+func (s *ClientSession) relayDirect(req *http.Request, targetConn *responseConn, upstreamReader *headReader, target string, iter int) bool {
 	slog.Debug("noproxy HTTP response forwarding start", "target", target, "client_addr", s.clientAddr, "iter", iter)
-	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, targetConn, req, func() error {
+	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, targetConn, req, func() error {
 		// Write request in origin form (not proxy form).
+		keepEmptyOptionsPath(req, false)
 		return req.Write(targetConn)
 	}, func() (*http.Response, error) {
-		resp, readErr := http.ReadResponse(upstreamReader, req)
-		if readErr != nil {
-			return nil, readErr
-		}
-		injectVia(resp.Header, resp.Proto, s.cfg.Pseudonym)
-		return resp, nil
+		return readForwardableResponse(upstreamReader, req, s.cfg.Pseudonym)
 	})
 	if requestErr != nil {
 		s.logDirectError("noproxy write request", requestErr, target)
@@ -202,6 +208,8 @@ func (s *ClientSession) relayDirect(req *http.Request, targetConn net.Conn, upst
 	}
 	if rerr != nil {
 		s.logDirectError("noproxy read response", rerr, target)
+		pe, _, _ := classifyResponseError(rerr)
+		writeHTTPError(s.conn, pe)
 		return false
 	}
 	if err := s.writeResponse(resp); err != nil {
@@ -218,7 +226,7 @@ func (s *ClientSession) relayDirect(req *http.Request, targetConn net.Conn, upst
 // forwarded for CONNECT tunnels). targetConn is method-local (the noproxy
 // connection is single-target and never reused as s.proxyConn).
 func (s *ClientSession) tunnelDirect(req *http.Request) {
-	targetConn, target, err := dialDirect(req.Host, "443", s.cfg.DialTimeout)
+	targetConn, target, err := dialDirect(req.Host, s.cfg.DialTimeout)
 	if err != nil {
 		s.handleDialError(err, target, "CONNECT")
 		return
@@ -243,5 +251,5 @@ func (s *ClientSession) tunnelDirect(req *http.Request) {
 	}
 
 	slog.Debug("noproxy CONNECT tunnel established", "target", target, "client_addr", s.clientAddr)
-	forwardTunnel(s.conn, targetConn, s.reqReader, bufio.NewReader(targetConn), s.cfg.IdleTimeout)
+	forwardTunnel(s.conn, targetConn, s.reqReader.Reader, bufio.NewReader(targetConn), s.cfg.IdleTimeout)
 }

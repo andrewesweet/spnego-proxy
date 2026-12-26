@@ -1,0 +1,63 @@
+package proxy
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+)
+
+// relayResponse writes resp, the answer to resp.Request, to the client. When
+// the server stops part-way through a body that only the end of the connection
+// delimits, an orderly close would make the message look complete (RFC 9112
+// §8), so the client connection is reset instead.
+func relayResponse(conn net.Conn, resp *http.Response) error {
+	if endsAtHead(resp) {
+		return writeResponseHead(conn, resp, resp.StatusCode != http.StatusNoContent)
+	}
+	if !resp.Request.ProtoAtLeast(1, 1) {
+		// RFC 9112 §6.1: an HTTP/1.0 client gets no Transfer-Encoding. The end
+		// of the connection delimits the decoded body.
+		resp.TransferEncoding = nil
+	}
+	endsWithConnection := resp.ContentLength < 0 && len(resp.TransferEncoding) == 0
+	err := resp.Write(conn)
+	if tc, ok := conn.(*net.TCPConn); ok && err != nil && endsWithConnection {
+		_ = tc.SetLinger(0)
+		_ = tc.Close()
+	}
+	return err
+}
+
+// endsAtHead reports whether resp ends at the empty line after its header
+// section, whatever framing fields it carries (RFC 9112 §6.3).
+func endsAtHead(resp *http.Response) bool {
+	return resp.Request.Method == http.MethodHead ||
+		resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified
+}
+
+// writeResponseHead writes a response that has no body. Response.Write cannot
+// do it: it drops the Content-Length of a 304, sends a last chunk after a
+// chunked 204 or 304, and announces a close for a HEAD response without
+// Content-Length. The caller must have validated the header bytes.
+func writeResponseHead(w io.Writer, resp *http.Response, withLength bool) error {
+	code := strconv.Itoa(resp.StatusCode)
+	reason := strings.TrimPrefix(strings.TrimPrefix(resp.Status, code), " ")
+	var buf strings.Builder
+	fmt.Fprintf(&buf, "HTTP/%d.%d %s %s\r\n", resp.ProtoMajor, resp.ProtoMinor, code, reason)
+	if err := resp.Header.WriteSubset(&buf, map[string]bool{
+		headerContentLength: !withLength,
+		"Transfer-Encoding": true,
+		headerTrailer:       true,
+	}); err != nil {
+		return err
+	}
+	if resp.Close {
+		buf.WriteString("Connection: close\r\n")
+	}
+	buf.WriteString("\r\n")
+	_, err := io.WriteString(w, buf.String())
+	return err
+}
