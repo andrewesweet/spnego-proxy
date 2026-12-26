@@ -358,6 +358,8 @@ When a machine changes on purpose, bring the model with it in the same commit:
 Each model was last confirmed against the code at **commit `52034ab`**. The line
 numbers in the models' header comments refer to that commit; when a listed
 function has moved, treat the model as unconfirmed until you have re-read it.
+`internal/proxy/tunnel_copy_linux.go` is newer than that commit, so m3 is not
+confirmed against it.
 
 For the current user-facing contract, see
 [HTTP connection reuse and shutdown](../../../README.md#http-connection-reuse-and-shutdown).
@@ -366,7 +368,7 @@ For the current user-facing contract, see
 | --- | --- |
 | m1 | `internal/proxy/forward.go`, `internal/proxy/response.go` |
 | m2 | `internal/proxy/circuit_breaker.go`, `internal/proxy/auth_gokrb5.go` (mutex only; cached TGT and password-rejection latch omitted), `internal/proxy/forward.go`, gobreaker v2.4.0 |
-| m3 | `internal/proxy/connect.go`, `internal/proxy/tunnel_write.go`, `internal/proxy/tunnel_copy_linux.go`, `cli.go` (`-idle-timeout`) |
+| m3 | `internal/proxy/connect.go`, `internal/proxy/tunnel_write.go`, `internal/proxy/forward.go`, `cli.go` (`-idle-timeout`) |
 | m4 | `internal/proxy/server.go`, `internal/proxy/forward.go`, `main.go` |
 | m5 | `internal/proxy/direct.go`, `internal/proxy/forward.go` |
 | m6 | `internal/proxy/circuit_breaker.go`, `internal/proxy/auth_gokrb5.go` (gokrb5 internals no longer covered) |

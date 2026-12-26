@@ -75,7 +75,8 @@ func TestShutdownDropsFastRequest(t *testing.T) {
 }
 
 // TestFastPathDropsConnectionWithUnreadBytes checks that a kept connection is
-// given up at the first check, which may have taken the unread byte.
+// given up at the first check that finds an unread byte. On some systems this
+// check takes the byte, so a second one would find nothing.
 func TestFastPathDropsConnectionWithUnreadBytes(t *testing.T) {
 	_, conn, peer, upstream := newTunnelTestConnections(t, "tcp")
 	if _, err := io.WriteString(peer, "x"); err != nil {
@@ -83,15 +84,22 @@ func TestFastPathDropsConnectionWithUnreadBytes(t *testing.T) {
 	}
 	server := newResponseConn(upstream, 0)
 	s := &ClientSession{conn: conn, cfg: Config{Pseudonym: testPseudonym}, fast: true, proxyConn: server, upstreamReader: newHeadReader(server)}
-	s.reqReader = newHeadReader(strings.NewReader("GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n"))
-	if _, err := s.reqReader.Peek(1); err != nil {
-		t.Fatal(err)
+	// Until the byte arrives, a request is taken.
+	for deadline := time.Now().Add(rawIOTimeout); ; time.Sleep(time.Millisecond) {
+		s.reqReader = newHeadReader(strings.NewReader("GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n"))
+		if _, err := s.reqReader.Peek(1); err != nil {
+			t.Fatal(err)
+		}
+		var fast fastRequest
+		if !s.takeFastRequest(&fast) {
+			break
+		}
+		fast.release()
+		if time.Now().After(deadline) {
+			t.Fatal("the unread byte was not noticed")
+		}
 	}
-	for deadline := time.Now().Add(rawIOTimeout); checkReusable(upstream, s.upstreamReader) == nil && time.Now().Before(deadline); {
-		time.Sleep(time.Millisecond)
-	}
-	var fast fastRequest
-	if s.takeFastRequest(&fast) || s.proxyConn != nil {
-		t.Errorf("took the request: %+v; kept the connection: %v", fast, s.proxyConn != nil)
+	if s.proxyConn != nil {
+		t.Error("kept the connection")
 	}
 }

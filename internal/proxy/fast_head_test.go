@@ -123,8 +123,10 @@ func checkFastResponse(t *testing.T, message string) (accepted bool) {
 	if err != nil {
 		t.Fatalf("%q was relayed as %q: %v", message, out, err)
 	}
-	if got.Header.Get(headerDate) == "" || strings.Contains(strings.ToLower(message), "\ndate:") && got.Header.Get(headerDate) != want.Header.Get(headerDate) {
-		t.Errorf("%q was relayed with Date %q", message, got.Header.Get(headerDate))
+	// The two paths may add the date in different seconds.
+	dates := got.Header[headerDate]
+	if len(dates) == 0 || strings.Contains(strings.ToLower(message), "\ndate:") && !slices.Equal(dates, want.Header[headerDate]) {
+		t.Errorf("%q was relayed with Date %q", message, dates)
 	}
 	if got.Status != want.Status || got.Proto != want.Proto || got.ContentLength != length || bodyLen != length || closing || got.Close ||
 		!maps.Equal(rawFields(t, append(out, crlf...)), rawFields(t, raw)) {
@@ -231,6 +233,7 @@ var otherConnectReplies = []string{
 var plainResponses = []string{
 	"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
 	"HTTP/1.1 200 \r\nContent-Length: 0\r\nVia:\r\n\r\n",
+	"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nDate:\r\n\r\n",
 	"HTTP/1.1 404 Not Found\r\ndate: Sat, 26 Dec 2026 12:00:00 GMT\r\ncontent-length: 1\r\nconnection: keep-alive\r\nKeep-Alive: 5\r\nVia: 1.1 other\r\nSet-Cookie: a=b\r\nSet-Cookie: c=d\r\nProxy-Authenticate: Basic\r\nUpgrade: h2c\r\nTE: x\r\nProxy-Connection: x\r\n\r\nx",
 }
 

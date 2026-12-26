@@ -84,6 +84,9 @@ func exchange(b *testing.B, conn net.Conn, br *bufio.Reader, method, request str
 	if err != nil {
 		b.Fatal(err)
 	}
+	if resp.StatusCode != http.StatusOK {
+		b.Fatalf("status %d", resp.StatusCode)
+	}
 	if method == http.MethodConnect {
 		return // the body is the tunnel
 	}

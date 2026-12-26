@@ -7,6 +7,17 @@ import (
 	"testing"
 )
 
+// openPipeEnds counts the ends of p that are still open pipes.
+func openPipeEnds(p splicePipe) (open int) {
+	for _, fd := range []int{p.r, p.w} {
+		var stat syscall.Stat_t
+		if err := syscall.Fstat(fd, &stat); err == nil && stat.Mode&syscall.S_IFMT == syscall.S_IFIFO {
+			open++
+		}
+	}
+	return open
+}
+
 // TestSplicerClosesDirtyPipe checks that a pipe with bytes in it is closed at
 // once after a failure, and neither reused nor left to the garbage collector.
 func TestSplicerClosesDirtyPipe(t *testing.T) {
@@ -29,11 +40,10 @@ func TestSplicerClosesDirtyPipe(t *testing.T) {
 	if _, err := s.give(); err == nil {
 		t.Fatal("no error from a closed connection")
 	}
-	fd := s.pipe.r
+	pipe := s.pipe
 	s.discard()
-	var stat syscall.Stat_t
-	if err := syscall.Fstat(fd, &stat); err == nil && stat.Mode&syscall.S_IFMT == syscall.S_IFIFO {
-		t.Error("the pipe is still open")
+	if open := openPipeEnds(pipe); open != 0 {
+		t.Errorf("%d ends of the pipe are still open", open)
 	}
 	if s.held != 0 {
 		t.Errorf("still holds %d bytes", s.held)
@@ -56,12 +66,9 @@ func TestSparePipesAreFew(t *testing.T) {
 	}
 	open := 0
 	for _, p := range pipes {
-		var stat syscall.Stat_t
-		if err := syscall.Fstat(p.r, &stat); err == nil && stat.Mode&syscall.S_IFMT == syscall.S_IFIFO {
-			open++
-		}
+		open += openPipeEnds(p)
 	}
-	if open != cap(sparePipes) {
-		t.Errorf("%d pipes are open, want %d", open, cap(sparePipes))
+	if open != 2*cap(sparePipes) {
+		t.Errorf("%d pipe ends are open, want %d", open, 2*cap(sparePipes))
 	}
 }

@@ -279,7 +279,8 @@ SessionsBounded == wg <= M
 ShutdownNotHeldBySlots ==
   (phase = "awaiting_loop" /\ loop = "acquiring") => ENABLED LoopGivesUpSlot
 
-\* No wg.Go runs after wg.Wait has started (server.go 116-125).
+\* The accept loop starts no session after wg.Wait has started (server.go
+\* 116-125). This says nothing about the wg.Go of a tunnel; see the header.
 NoAddAfterWait == ~addAfterWait
 
 \* Shutdown waits only for requests in flight: it never waits for a read
