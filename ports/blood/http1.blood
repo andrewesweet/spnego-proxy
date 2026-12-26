@@ -270,14 +270,19 @@ pub fn Head.content_length(h: Head) -> Option<u64> fails { FramingError } {
     found
 }
 
+/// The largest number that a length may have, which leaves room to add to it.
+const LARGEST: u64 = 9_223_372_036_854_775_807
+
 /// Digits only: no sign, no space and no base prefix.
 pub fn decimal(s: str) -> u64 fails { std.Malformed } {
-    if s.is_empty() || s.len() > 18 { fail std.Malformed { at: 0 } }
+    if s.is_empty() { fail std.Malformed { at: 0 } }
     let n: u64 = 0
     for i in 0..s.len() {
         let c = s.byte(i)
         if c < '0' || c > '9' { fail std.Malformed { at: i } }
-        n = n * 10 + (c - '0').to_u64()
+        let digit = (c - '0').to_u64()
+        if n > (LARGEST - digit) / 10 { fail std.Malformed { at: i } }
+        n = n * 10 + digit
     }
     n
 }
@@ -407,7 +412,7 @@ fn copy_chunks(mut b: Body, input: [u8], mut out: std.bytes.Bytes) -> u64 fails 
         match b.state {
             .Size => match hex_value(c) {
                 .Some(v) => {
-                    if b.digits == 15 { fail BadBody {} }
+                    if b.digits == 16 { fail BadBody {} }
                     b.left = b.left * 16 + v
                     b.digits += 1
                 },

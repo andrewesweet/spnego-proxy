@@ -44,7 +44,10 @@ tokens = []
 def upstream(c):
     head = b""
     while b"\r\n\r\n" not in head:
-        head += c.recv(65536)
+        data = c.recv(65536)
+        if not data:
+            return
+        head += data
     tokens.append(re.search(rb"Negotiate (\S+)", head).group(1))
     c.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
     while data := c.recv(65536):
@@ -83,8 +86,9 @@ with tempfile.TemporaryDirectory() as tmp:
                           "-password-file", secret, "-noproxy", "127.0.0.1", "-connect-ports", "*"],
                          env=dict(os.environ, BLOOD_THREADS=workers), stderr=subprocess.PIPE)
     try:
-        while b"listening" not in p.stderr.readline():
-            pass
+        while b"listening" not in (line := p.stderr.readline()):
+            if not line:
+                raise RuntimeError(f"the proxy ended before it listened, status {p.wait(5)}")
 
         def tunnel(target):
             s = socket.create_connection(("127.0.0.1", port))
@@ -92,16 +96,30 @@ with tempfile.TemporaryDirectory() as tmp:
             s.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
             return s
 
+        def answer(s):
+            # The echo server says nothing first, so nothing follows the head.
+            head = b""
+            s.settimeout(30)
+            while not head.endswith(b"\r\n\r\n"):
+                data = s.recv(4096)
+                if not data:
+                    raise ConnectionError(f"closed after {head!r}")
+                head += data
+            assert b" 200 " in head, head
+
         def open_tunnel(target):
             s = tunnel(target)
-            assert b" 200 " in s.recv(4096)
+            answer(s)
             return s
 
         def trip(s):
             t, got = time.monotonic(), 0
             s.sendall(b"x" * 512)
             while got < 512:
-                got += len(s.recv(4096))
+                data = s.recv(4096)
+                if not data:
+                    raise ConnectionError("the tunnel closed before the echo was complete")
+                got += len(data)
             return time.monotonic() - t
 
         done, echoes, opens = threading.Event(), [], []
@@ -118,17 +136,18 @@ with tempfile.TemporaryDirectory() as tmp:
 
         steady = [open_tunnel(f"127.0.0.1:{plain}") for _ in range(8)]
         delays[0] = delay
-        for s in steady:
-            threading.Thread(target=talk, args=(s,), daemon=True).start()
-        threading.Thread(target=arrive, daemon=True).start()
+        busy = [threading.Thread(target=talk, args=(s,), daemon=True) for s in steady]
+        busy.append(threading.Thread(target=arrive, daemon=True))
+        for t in busy:
+            t.start()
         started = time.monotonic()
         waiting = [tunnel("echo:443") for _ in range(6)]
         for s in waiting:
-            s.settimeout(30)
-            assert b" 200 " in s.recv(4096)
+            answer(s)
         took = time.monotonic() - started
         done.set()
-        time.sleep(0.1)
+        for t in busy:
+            t.join(30)
         for s in waiting + steady:
             trip(s)
         ticks = [sum(map(int, open(f"/proc/{p.pid}/task/{t}/stat").read().rsplit(")", 1)[1].split()[11:13]))

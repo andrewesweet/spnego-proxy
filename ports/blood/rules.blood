@@ -76,7 +76,11 @@ pub enum Hops {
 pub fn Head.hops(h: Head) -> Hops {
     if !h.method_is("TRACE") && !h.method_is("OPTIONS") { return .Unlimited }
     let .Some(f) = h.find("max-forwards") else { return .Unlimited }
-    let n = decimal(h.text(f.value)) catch { std.Malformed { .. } => return .Unlimited }
+    let text = h.text(f.value)
+    // A number below zero has no hops left either.
+    let digits = if text.starts_with("-") { text[1..text.len()].clone() } else { text.clone() }
+    let n = decimal(digits) catch { std.Malformed { .. } => return .Unlimited }
+    if text.starts_with("-") { return .Last }
     if n == 0 { .Last } else { .Left(n - 1) }
 }
 

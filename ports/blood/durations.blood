@@ -19,7 +19,7 @@ pub fn parse_duration(s: str) -> i64 fails { std.Malformed } {
         let whole: u64 = 0
         let digits: u64 = 0
         while at < s.len() && is_digit(s.byte(at)) {
-            if whole > 1_000_000_000_000_000_000 { fail std.Malformed { at } }
+            if whole > 922_337_203_685_477_580 { fail std.Malformed { at } }
             whole = whole * 10 + (s.byte(at) - '0').to_u64()
             digits += 1
             at += 1
@@ -44,7 +44,7 @@ pub fn parse_duration(s: str) -> i64 fails { std.Malformed } {
         }
         let unit = unit_of(s[from..at])
         if unit == 0 { fail std.Malformed { at: from } }
-        let limit: u64 = 9_223_372_036_854_775_807
+        let limit: u64 = if negative { 9_223_372_036_854_775_808 } else { 9_223_372_036_854_775_807 }
         if whole > (limit - total) / unit { fail std.Malformed { at: from } }
         total += whole * unit
         // The fraction is below one unit, so split it to stay inside 64 bits.
@@ -52,7 +52,7 @@ pub fn parse_duration(s: str) -> i64 fails { std.Malformed } {
         if extra > limit - total { fail std.Malformed { at: from } }
         total += extra
     }
-    if negative { -total.to_i64() } else { total.to_i64() }
+    if negative && total > 0 { -(total - 1).to_i64() - 1 } else { total.to_i64() }
 }
 
 fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }

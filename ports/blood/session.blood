@@ -163,7 +163,7 @@ enum Turn {
 }
 
 /// Goes as far as the buffered bytes allow.
-pub fn Session.drive(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Need needs { Log, std.sys.Random } {
+pub fn Session.drive(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Need needs { Log } {
     loop {
         let turn: Turn = match s.phase {
             .Head => s.on_head(cfg, stopping, now),
@@ -317,7 +317,7 @@ fn Session.bad_request(mut s: Session, why: str, now: u64) -> Turn needs { Log }
     .Again
 }
 
-fn Session.on_head(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Turn needs { Log, std.sys.Random } {
+fn Session.on_head(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Turn needs { Log } {
     if s.server.is_open() && (s.server.eof || s.server.broken || !s.server.rx.is_empty()) { s.retire_server() }
     if stopping {
         // Responses that are already written still go out in full.
@@ -365,7 +365,12 @@ fn read_request(bytes: [u8]) -> Request fails { Unreadable } {
             FramingError.BadCoding => fail Unreadable { why: "unsupported transfer encoding" },
         }
     }
-    if target.form is .Authority && split_host_port(target.host) is .None { fail Unreadable { why: "CONNECT target has no port" } }
+    if target.form is .Authority {
+        match split_host_port(target.host) {
+            .Some(hp) => if hp.host.is_empty() { fail Unreadable { why: "CONNECT target has no host" } },
+            .None => fail Unreadable { why: "CONNECT target has no port" },
+        }
+    }
     Request { head, target, framing }
 }
 
@@ -608,7 +613,10 @@ fn Session.on_exchange(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
 /// Reads one interim or final response head from the server.
 fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Turn needs { Log } {
     let end = match head_end(s.server.rx.view_of(), s.scanned) {
-        .Some(n) => n,
+        .Some(n) => {
+            if n > MAX_HEAD { return s.bad_response(.UnparseableResponse, "response head too large", cfg, now) }
+            n
+        },
         .None => {
             let n = s.server.rx.len()
             s.scanned = n
