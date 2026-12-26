@@ -760,10 +760,15 @@ a time. A release note is due, since an answer can come earlier than before.
 #### PROMISE-B2 After four password proofs that the KDC did not accept, the proxy waits 17 minutes before the next one
 
 The proxy counts every sending of a proof: the first one, each copy, and the one to the primary. When
-it reads that a proof was accepted, it takes the sendings of that proof off the count. While the
-count is four, a login is barred, whatever value the file holds. When 17 minutes have passed since the
-end of the last attempt that added to the count, the count is zero again. A request that the wait
-stops gets a 503, and `Retry-After` may name the rest of the wait.
+it reads that a proof was accepted, it takes one sending off the count, the accepted one. Other copies of
+the same proof may have cost a failed logon at a KDC that lags behind, so they stay. While the count
+is four, no further proof is sent, whatever value the file holds. A sending that is on its way still
+gets its answer. A login that has not made its proof is barred. The count returns to zero when no attempt
+is running and 17 minutes have passed since the end of the last attempt that added to it. This count has
+nothing to do with the one of BREAKER-8.
+BREAKER-13 then gets one more row, below the one of the open breaker: no usable TGT, and this wait bars the
+login. The status is 503, the error type is as for the open breaker, and `Retry-After` MAY name the
+rest of the wait, rounded up.
 
 **Today:** The first four risks under "What the user must be told".
 **Gain:** A number. One proxy process causes at most four failed logons before each pause that is
@@ -780,18 +785,20 @@ through can still log in.
 
 It holds under these conditions:
 
-- The directory counts each sending at most once, and no accepted one. The failure is counted within
-  a minute of the end of the attempt, or never.
+- The directory counts each sending at most once, and never the one that was accepted. The failure is
+  counted within a minute of the end of the attempt, or never.
 - The directory forgets after 15 quiet minutes. For a longer time, the wait must be that time plus 2
   minutes. For a lock at four failures or fewer, the number must be lower than that.
 - The proxy is not restarted, and no second one uses the account. Each restart and each further
   process adds up to four.
-- Nobody else fails to log in. Failures from elsewhere add to the four. One that falls into the pause
-  also keeps the directory from forgetting them.
+- The directory's counter is clear when the proxy starts, and nobody else fails to log in. Failures
+  from elsewhere add to the four. One that falls into the pause also keeps the directory from
+  forgetting them.
 
-The model `lab/spec/model/Budget.tla` confirms the bound under these conditions. It finds five failures
-if the wait is 16 minutes, if an accepted proof clears the count, if the directory needs 30 minutes to
-forget, or if another client fails once.
+The model `lab/spec/model/Budget.tla` confirms the bound under these conditions, in steps of 30 seconds.
+It finds a fifth failure if the wait is 16 minutes, if an accepted proof clears the whole count or
+takes all its copies off it, if the directory needs 30 minutes to forget, or if another client fails
+once.
 
 #### PROMISE-B4 While the proxy holds a valid ticket for the upstream, a KDC outage does not stop requests
 

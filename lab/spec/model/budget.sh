@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks Budget.tla: the bound of PROMISE-B2, and four changes that must break it.
+# Checks Budget.tla: the bound of PROMISE-B2, and five changes that must break it.
 # Needs TLA2TOOLS (the path of tla2tools.jar, 1.7.4) and Java 11 or later.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -25,13 +25,14 @@ check() { # name, invariant, wanted verdict, constants...
 timing="L=1 Late=2"
 # shellcheck disable=SC2086
 {
-	check four AtMostB holds B=4 Pause=34 Reset=30 Others=FALSE Refund=FALSE EndClock=TRUE $timing
-	check two AtMostB holds B=2 Pause=34 Reset=30 Others=FALSE Refund=FALSE EndClock=TRUE $timing
-	check reached NotB fails B=4 Pause=34 Reset=30 Others=FALSE Refund=FALSE EndClock=TRUE $timing
-	check wait16 AtMostB fails B=4 Pause=32 Reset=30 Others=FALSE Refund=FALSE EndClock=TRUE $timing
-	check fromSending AtMostB holds B=4 Pause=34 Reset=30 Others=FALSE Refund=FALSE EndClock=FALSE $timing
-	check acceptedClears AtMostB fails B=4 Pause=34 Reset=30 Others=FALSE Refund=TRUE EndClock=TRUE $timing
-	check forgets30 AtMostB fails B=4 Pause=34 Reset=60 Others=FALSE Refund=FALSE EndClock=TRUE $timing
-	check otherClient AtMostB fails B=4 Pause=34 Reset=30 Others=TRUE Refund=FALSE EndClock=TRUE $timing
+	check four AtMostB holds B=4 Pause=34 Reset=30 Others=FALSE Refund=\"one\" EndClock=TRUE $timing
+	check two AtMostB holds B=2 Pause=34 Reset=30 Others=FALSE Refund=\"one\" EndClock=TRUE $timing
+	check reached NotB fails B=4 Pause=34 Reset=30 Others=FALSE Refund=\"one\" EndClock=TRUE $timing
+	check wait16 AtMostB fails B=4 Pause=32 Reset=30 Others=FALSE Refund=\"one\" EndClock=TRUE $timing
+	check fromSending AtMostB holds B=4 Pause=34 Reset=30 Others=FALSE Refund=\"one\" EndClock=FALSE $timing
+	check refundsAll AtMostB fails B=4 Pause=34 Reset=30 Others=FALSE Refund=\"all\" EndClock=TRUE $timing
+	check refundsCopies AtMostB fails B=4 Pause=34 Reset=30 Others=FALSE Refund=\"group\" EndClock=TRUE $timing
+	check forgets30 AtMostB fails B=4 Pause=34 Reset=60 Others=FALSE Refund=\"one\" EndClock=TRUE $timing
+	check otherClient AtMostB fails B=4 Pause=34 Reset=30 Others=TRUE Refund=\"one\" EndClock=TRUE $timing
 }
 exit $bad
