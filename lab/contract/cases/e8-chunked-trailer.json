@@ -1,7 +1,7 @@
 {
   "id": "e8-chunked-trailer",
   "catalogue": "STD-E8",
-  "catches": "misframes chunked response with trailer or advertises trailer it drops",
+  "catches": "forwards request Trailer header or trailer field, or mangles the chunked request body",
   "flags": [],
   "upstream": [
     {
@@ -9,13 +9,30 @@
         {
           "op": "read_request",
           "expect": {
-            "method": "GET",
-            "target": "http://example.com/e7"
+            "method": "POST",
+            "target": "http://example.com/e8",
+            "headers": [
+              {
+                "name": "Trailer",
+                "absent": true
+              },
+              {
+                "name": "X-Checksum",
+                "absent": true
+              }
+            ],
+            "body": "hello",
+            "trailers": [
+              {
+                "name": "X-Checksum",
+                "absent": true
+              }
+            ]
           }
         },
         {
           "op": "send",
-          "text": "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n5\r\nhello\r\n0\r\nX-Checksum: abc123\r\n\r\n"
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
         }
       ]
     }
@@ -23,13 +40,13 @@
   "client": [
     {
       "op": "send",
-      "text": "GET http://example.com/e7 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+      "text": "POST http://example.com/e8 HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n5\r\nhello\r\n0\r\nX-Checksum: abc123\r\n\r\n"
     },
     {
       "op": "expect",
       "expect": {
         "status": 200,
-        "body": "hello"
+        "body": "OK"
       }
     }
   ]

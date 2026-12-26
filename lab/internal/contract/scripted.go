@@ -31,13 +31,14 @@ type UpstreamStep struct {
 }
 
 type RequestExpect struct {
-	Method     string         `json:"method,omitempty"`
-	Target     string         `json:"target,omitempty"`
-	Proto      string         `json:"proto,omitempty"`
-	Headers    []HeaderExpect `json:"headers,omitempty"`
-	Body       *string        `json:"body,omitempty"`
-	BodyBase64 *string        `json:"body_base64,omitempty"`
-	Trailers   []HeaderExpect `json:"trailers,omitempty"`
+	Method      string         `json:"method,omitempty"`
+	Target      string         `json:"target,omitempty"`
+	TargetOneOf []string       `json:"target_one_of,omitempty"`
+	Proto       string         `json:"proto,omitempty"`
+	Headers     []HeaderExpect `json:"headers,omitempty"`
+	Body        *string        `json:"body,omitempty"`
+	BodyBase64  *string        `json:"body_base64,omitempty"`
+	Trailers    []HeaderExpect `json:"trailers,omitempty"`
 }
 
 type HeaderExpect struct {
@@ -208,6 +209,20 @@ func checkRequest(m *Message, exp *RequestExpect, vars Vars) error {
 	if exp.Target != "" && m.Target != vars.expand(exp.Target) {
 		return fmt.Errorf("request target: want %q, got %q (line %q)", vars.expand(exp.Target), m.Target, m.RequestLine)
 	}
+	if len(exp.TargetOneOf) > 0 {
+		ok := false
+		var wants []string
+		for _, cand := range exp.TargetOneOf {
+			cand = vars.expand(cand)
+			wants = append(wants, cand)
+			if m.Target == cand {
+				ok = true
+			}
+		}
+		if !ok {
+			return fmt.Errorf("request target: want one of %q, got %q (line %q)", wants, m.Target, m.RequestLine)
+		}
+	}
 	if exp.Proto != "" && m.Proto != vars.expand(exp.Proto) {
 		return fmt.Errorf("request protocol: want %q, got %q", vars.expand(exp.Proto), m.Proto)
 	}
@@ -266,7 +281,7 @@ func StartScripted(name string, scripts []ConnScript, vars Vars) (*ScriptedServe
 		vars:    vars,
 		conns:   make(map[net.Conn]struct{}),
 		closed:  make(chan struct{}),
-		timeout: 8 * time.Second,
+		timeout: 5 * time.Second,
 	}
 	s.acceptWg.Go(s.acceptLoop)
 	return s, nil
@@ -370,6 +385,22 @@ func (s *ScriptedServer) runStep(conn net.Conn, br *bufio.Reader, st UpstreamSte
 		}
 		if err := checkRawBytes(st.Bytes, st.BytesB64, buf, vars); err != nil {
 			return err
+		}
+	case "read_chunked_body":
+		s.deadline(conn, s.timeout)
+		body, trailers, err := parseChunked(br)
+		if err != nil {
+			return fmt.Errorf("read_chunked_body: %w (got %q)", err, string(body))
+		}
+		if st.Expect != nil {
+			if err := checkBody(st.Expect.Body, st.Expect.BodyBase64, body, vars); err != nil {
+				return err
+			}
+			if len(st.Expect.Trailers) > 0 {
+				if err := checkHeaders(trailers, st.Expect.Trailers, vars, "request trailers"); err != nil {
+					return err
+				}
+			}
 		}
 	case "read_until":
 		if st.Until == "" {

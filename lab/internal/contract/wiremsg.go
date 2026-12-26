@@ -230,6 +230,13 @@ func contentLength(fields []HeaderField) (int64, bool, error) {
 // ReadResponse reads one response from br. connect is true when the request was
 // CONNECT so a 2xx response has no HTTP body (the tunnel begins immediately).
 func ReadResponse(br *bufio.Reader, connect bool) (*Message, error) {
+	return ReadResponseFor(br, connect, "")
+}
+
+// ReadResponseFor reads one response to a request whose method is method.
+// A HEAD response ends at the empty line whatever its framing headers say,
+// so the caller does not consume bytes that belong to the next response.
+func ReadResponseFor(br *bufio.Reader, connect bool, method string) (*Message, error) {
 	m := &Message{}
 	line, err := readLineLimited(br, 1<<20)
 	if err != nil {
@@ -247,7 +254,9 @@ func ReadResponse(br *bufio.Reader, connect bool) (*Message, error) {
 	m.Fields = fields
 	m.RawHead = append([]byte(line+"\r\n"), raw...)
 
-	noBody := (m.StatusCode >= 100 && m.StatusCode < 200) || m.StatusCode == 204 || m.StatusCode == 304 || (connect && m.StatusCode >= 200 && m.StatusCode < 300)
+	noBody := strings.EqualFold(method, "HEAD") ||
+		(m.StatusCode >= 100 && m.StatusCode < 200) || m.StatusCode == 204 || m.StatusCode == 304 ||
+		(connect && m.StatusCode >= 200 && m.StatusCode < 300)
 	if noBody {
 		return m, nil
 	}
