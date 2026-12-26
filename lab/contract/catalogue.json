@@ -3724,5 +3724,37 @@
   "needs_kdc": true,
   "priority": "P1",
   "go_deviates": null
+ },
+ {
+  "id": "FEAT-LIMITS-6",
+  "gate": "wire",
+  "kind": "feature",
+  "source": "internal/proxy/server.go; internal/proxy/connect.go; internal/proxy/direct.go",
+  "level": "CONTRACT",
+  "statement": "When the process has no file descriptors left, tunnels and responses already established still carry every byte.",
+  "stimulus": "Start each proxy with a low `ulimit -n` chosen from its descriptors at rest. Establish three CONNECT tunnels and one plain response, then open idle tunnels and connections until `accept error` is logged or a new connection is not served. On both routes, send 4 MiB each way through each tunnel and the rest of the plain response body.",
+  "expect": "With every descriptor in use, all three tunnels and the established response carry every byte in both directions; both the client and server hashes match the 4 MiB patterns and no byte is lost or reordered.",
+  "go_tests": [],
+  "formal": null,
+  "blackbox": true,
+  "needs_kdc": true,
+  "priority": "P1",
+  "go_deviates": null
+ },
+ {
+  "id": "FEAT-LIMITS-7",
+  "gate": "wire",
+  "kind": "feature",
+  "source": "internal/proxy/connect.go; internal/proxy/direct.go",
+  "level": "CONTRACT",
+  "statement": "Connections that end, normally or not, give their file descriptors back while the proxy runs.",
+  "stimulus": "Warm up with 100 1 MiB transfers (half cut mid-transfer by the client, tunnels and plain requests mixed, at most 20 at once), wait up to 5 s for calm and count `/proc/PID/fd`; then do 300 more and count again on both routes.",
+  "expect": "After the second 300 transfers the descriptor count has grown by at most 10 over the count after warm-up; a bounded pool of spare pipes may remain open.",
+  "go_tests": [],
+  "formal": null,
+  "blackbox": true,
+  "needs_kdc": true,
+  "priority": "P1",
+  "go_deviates": null
  }
 ]
