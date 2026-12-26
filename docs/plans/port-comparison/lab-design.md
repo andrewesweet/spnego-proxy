@@ -16,8 +16,13 @@ links to contestant code. Contestant threads may not edit `lab/`.
 ## Host and its limits
 
 Laptop, WSL2, i5-13420H, 12 vCPU shown as 6 SMT pairs. No hardware counters. The guest
-cannot tell P-cores from E-cores. Bravo cannot run Blood (Ivy Bridge has no AVX2; Blood
-needs x86-64-v3).
+cannot tell P-cores from E-cores.
+
+Bravo is the second host: bare metal, i5-3570K, 4 cores, no AVX2, so every contestant is built for
+x86-64-v2 there. `LAB_NET=host`, `LAB_GENERATOR_CPUS=3`, `LAB_UPSTREAM_CPUS=1` and `LAB_KDB_MODULE_DIR`
+(the KDC's database module, when the KDC is unpacked and not installed) make the lab run on it. One
+generator core is too few for capacity, and latencies of 0.69 ms repeat across all three proxies, so
+they are the generator's. Bravo reports CPU and start-up only.
 
 **Network.** WSL's mirrored networking routes `127.0.0.1` through `loopback0`, a Hyper-V adapter.
 A bulk relay job took 8.3 s there and 2.6 s on a real loopback, splicing showed almost no gain,
@@ -129,6 +134,13 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 | B1 | build: clean, no-op, one-line change, dev and release | s, peak MiB, binary bytes |
 
 - S3, S6 and S7 run when named; the rest run by default.
+- On this machine every `bind()` takes about 5 ms (median of 40, TCP, netlink and Unix sockets alike),
+  in the lab's private network too. WSL puts a seccomp filter on process 1, so nothing here escapes it;
+  that the filter is the cause is inferred. S8 therefore holds about 5 ms per bind that ordinary Linux
+  would not charge. The final report gives each proxy's binds per start beside its S8 time.
+  One traced start with a login: Go 3 binds taking 19 ms, Rust 4 taking 10.5 ms, Blood 4 taking 10.3 ms.
+  Single calls took 0.6 to 10 ms, so the count alone does not correct S8. The S8 medians of the baseline
+  race lie within about 5 ms of each other, so the start-up ranking is taken from Bravo and named after it: it takes 0.01 ms per bind.
 - Windows' own load is sampled once a second beside every run and counts towards the discard rule.
   Free Windows memory under 500 MiB is a warning in the report.
 - Capacity: highest offered rate held with p99 < 10 ms, zero errors, no missed arrivals and no
@@ -171,10 +183,15 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 
 ## Statistics and claims
 
-- Fresh process and port for every run. A block runs each contestant once; all six orders
-  appear equally often. 24 blocks over at least two sessions for a claim, 6 for a quick look.
-- Paired log-ratios within a block, median, bootstrap over whole blocks, Holm correction over
-  every metric and every pair of contestants.
+- Fresh process and port for every run. A block runs each contestant once. The orders form Williams
+  squares, shuffled by a seed that the report names: each entry stands equally often in each place and
+  after each other entry, and each order runs on both CPU masks. 24 blocks over at least two sessions
+  for a claim, 6 for a quick look.
+- Paired log-ratios within a block, their median, and an interval from a bootstrap over whole blocks. The
+  p-value comes from the exact Wilcoxon signed-rank test, with Holm's correction over every metric and
+  every pair compared. The final race names its pairs in advance (`-pairs`): each language against its own
+  baseline, and the three optimised versions against each other.
+- A pair with a missing block is shown as not measured. A zero is a value and loses.
 - Margin: 10 %, and 25 % for p99. Interval wholly beyond the margin: a win. Wholly inside:
   equivalent. Anything else: inconclusive. The margin is symmetric on the log scale, so the order in
   which two contestants are named cannot change a verdict. The A/A/A pilot may raise the margin, never lower it.
@@ -190,6 +207,16 @@ stopped by the compiler, violated in a model, caught in running code, false alar
   measures the helper.
 - Each result carries: errors, upstream count against generator count, generator CPU share,
   proxy CPU share, CPU used by the whole guest (receive work can land outside the proxy), git revision, build command, tool versions.
+
+### What the final report must not claim
+
+- That a language is faster or leaner. It compares three proxies: one mature Go product and two new ports,
+  with different HTTP, TLS and Kerberos code, tuned by agents under the budgets of `optimise.md`. A claim
+  about languages would need several independent implementations of each.
+- That one start-up ranking holds everywhere. It holds for the machine it was measured on.
+- That CPU of the proxy is the cost of the system. Both are reported, because network work can land outside
+  the proxy: on two cores Blood's S4 took 0.41 s of proxy CPU per GiB against Go's 0.48, while the whole
+  guest took 1.85 against 1.65.
 
 ## Verifying the lab itself (`lab selftest`)
 

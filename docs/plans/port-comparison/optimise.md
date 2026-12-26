@@ -1,21 +1,36 @@
 # Optimisation rounds (U8)
 
-Each language thread makes its own proxy faster and leaner. The exercise compares languages, not
-threads, so ideas are shared between rounds and each thread goes on until its gains run out. The rules
+Each language thread makes its own proxy faster and leaner. The exercise asks about languages, not
+threads, so ideas are shared between rounds and each thread goes on until its gains run out. One
+implementation for each language still cannot separate the two; the report speaks of these three proxies. The rules
 are the same for all three threads.
 
 ## When a thread stops
 
 - A thread stops after a round without a worthwhile gain, once it has answered every shared idea.
-- A gain is worthwhile when it is half of what wins the final race: 5 % on a headline metric, 12.5 % on a
-  p99. Its 95 % interval must exclude 1, and no other headline metric may be worse by as much.
-- The orchestrator measures this: the round's result against the one before, 12 paired blocks.
+- The orchestrator decides that on new measurements, see "Accepting a round". The thread's own numbers
+  choose ideas. They are never evidence of a gain, because somebody who tries 48 ideas finds some by luck.
 - At least two rounds, because sharing starts in the second. At most six; then the operator decides.
 - A stopped thread starts again when another thread publishes an idea that it has not answered.
 - When all three have stopped, one last exchange lets them adopt shared ideas. It takes no new ones.
 
 The report shows gain against rounds, ideas and time for each language, and standings after round two,
 when all three have had the same number of rounds.
+
+## Accepting a round
+
+- Before the measurement the thread names the headline metrics that the round should improve, with the
+  direction. A gain on another metric is reported as unplanned and does not count for the stop rule.
+- The round's binary runs beside the one before it, in 12 new paired blocks: all scenarios on one core,
+  S1, S2 and S4 on two cores, and S1 and S2 with the LAN delay.
+- **Gain:** a named metric is better by at least 5 % (12.5 % for a p99), its 95 % interval excludes 1, and
+  the exact signed-rank test, corrected over the named metrics, gives p < 0.05.
+- **No harm:** for every metric, named or not, the whole interval must lie above a loss of 10 % (25 % for a
+  p99). An interval that is too wide gets 12 more blocks once. If it still reaches past the limit, the
+  loss is reported and the orchestrator asks the thread to explain or to take the change back.
+- A metric with a missing pair is not measured. It proves neither a gain nor the absence of harm.
+- `lab conform` and `lab native` must give the verdict of the baseline or a better one for **every** id,
+  P1 and P2 included. A new rule that the baseline also passes counts from the day it is announced.
 
 ## Sharing ideas
 
@@ -43,11 +58,12 @@ when all three have had the same number of rounds.
 
 1. Profile first. Every idea names the metric it should move and the profile or count that suggests it.
 2. One idea per commit. The commit body gives the before, the after and the interval.
-3. An idea stays when the target metric's 95 % interval excludes 1 in the right direction, the median
+3. This is a filter for ideas, not a proof. An idea stays when the target metric's 95 % interval excludes 1 in the right direction, the median
    gain is at least 3 %, and no other headline metric of the same run is worse by more than 3 % with an
    interval that excludes 1. For a p99 both limits are 12.5 %. Otherwise revert it and record it as tried.
    The headline metrics are the ones with paired comparisons in the report.
-4. `lab conform` and `lab native` pass before the round's pull request. The contract is frozen.
+4. `lab conform` and `lab native` pass before the round's pull request. Changes of the contract get a new
+   version and go to all three threads in the same words.
 5. No weaker validation, no fewer log lines at the default level, and no detection of the lab.
 6. `unsafe`, FFI and C are allowed. `LOG.md` counts them after each round.
 7. Defaults of the command line stay as they are.
@@ -63,7 +79,8 @@ uses more than one core for more than a few seconds runs under the lab's lock:
 
     flock /tmp/spnego-proxy-lab.lock <build, test or profile command>
 
-`lab bench` takes the lock itself. `lab conform` does too, so inside `flock` set `LAB_NO_LOCK=1`.
+`lab bench` and `lab conform` take the lock themselves, so they need no `flock` around them. A script that
+holds the lock may still call them: they see that their caller holds it and do not wait.
 Hold the lock for one command at a time and never while thinking. Wait for the lock; do not work around it.
 
 ## Measuring an idea
@@ -76,8 +93,10 @@ Build the binary before and after the change, then race the two:
 - The rates freeze the offered load. The brief gives them.
 - Add S3 for large bodies, S6 for slow readers, S7 for overload, S8 for start-up, `-budget 2` for a
   second core and `-rtt 500us` for a network. An idea that aims at one of these must run it.
-- The report has the interval of every metric. With 6 blocks the corrected p-value cannot reach
-  significance, so rule 3 uses the interval.
+- The report has the interval of every metric. With 6 blocks the smallest possible p-value is 0.03 before
+  correction, so rule 3 uses the interval.
+- S8 on the laptop: `bind()` costs about 5 ms there and 0.01 ms on Bravo. A gain that comes only from fewer
+  binds is judged on Bravo.
 - Rows count `tcp_timeouts` and `listen_overflows`. Neither should appear in a healthy run except the
   timeouts of S6.
 

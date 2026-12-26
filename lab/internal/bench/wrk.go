@@ -49,7 +49,7 @@ func (r *runner) runS1wrk(ctx context.Context, c Contestant, budget int, mask st
 	secs := max(1, int(duration.Round(time.Second).Seconds()))
 	wctx, cancel := context.WithTimeout(ctx, time.Duration(secs+20)*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(wctx, "taskset", "-c", "8-11", "wrk", "-t4", "-c"+strconv.Itoa(conns),
+	out, err := exec.CommandContext(wctx, "taskset", "-c", generatorCPUs(), "wrk", "-t4", "-c"+strconv.Itoa(conns),
 		"-d"+strconv.Itoa(secs)+"s", "-s", r.wrkScript, "http://"+proxy.Addr).CombinedOutput()
 	if err != nil {
 		invalidate(&row, fmt.Sprintf("wrk: %v: %s", err, strings.TrimSpace(string(out))))

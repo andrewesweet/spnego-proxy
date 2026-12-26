@@ -3,8 +3,9 @@
 // For every pair of contestants and every metric, each block contributes the
 // log-ratio log(A/B). The estimator is the median of those log-ratios (the
 // median paired ratio on the ratio scale). Its confidence interval comes from
-// a bootstrap that resamples whole blocks, never individual requests. Holm
-// correction is applied across every metric and every pair in one call.
+// a bootstrap that resamples whole blocks, never individual requests. The
+// p-value is that of the exact Wilcoxon signed-rank test on the same log-ratios.
+// Holm correction is applied across every metric and every pair in one call.
 //
 // A verdict follows the pre-registered margin rule:
 //
@@ -18,16 +19,18 @@
 package stats
 
 import (
+	"cmp"
 	"fmt"
 	"hash/fnv"
 	"math"
 	"math/rand"
+	"slices"
 	"sort"
 )
 
 // Sample is one contestant's measurements in one block. All blocks should
-// contain the same contestants; a pair uses only blocks that carry a positive
-// value for both sides.
+// contain the same contestants; a pair uses only blocks that carry a value for
+// both sides. Zero is a value: a proxy that delivers nothing must lose.
 type Sample struct {
 	Block      string
 	Contestant string
@@ -53,6 +56,7 @@ type Options struct {
 	Margins      map[string]float64 // per-metric margin override, e.g. p99: 0.25
 	HigherBetter map[string]bool    // metric polarity; unknown metrics default to true
 	MinBlocks    int                // fewer paired blocks -> INCONCLUSIVE, default 2
+	Pairs        [][2]string        // the pairs named in advance; empty compares all
 }
 
 // Result is one pair/metric comparison. Pair is in canonical (sorted) order
@@ -153,6 +157,9 @@ func Compare(samples []Sample, opts Options) (*Comparison, error) {
 		for i := 0; i < len(contestants); i++ {
 			for j := i + 1; j < len(contestants); j++ {
 				a, b := contestants[i], contestants[j]
+				if !opts.wants(a, b) {
+					continue
+				}
 				var logs []float64
 				for _, blk := range blockIDs {
 					ma := byBlock[blk][a]
@@ -162,10 +169,10 @@ func Compare(samples []Sample, opts Options) (*Comparison, error) {
 					}
 					va, oka := ma[metric]
 					vb, okb := mb[metric]
-					if !oka || !okb || va <= 0 || vb <= 0 {
+					if !oka || !okb || va < 0 || vb < 0 {
 						continue
 					}
-					logs = append(logs, math.Log(va/vb))
+					logs = append(logs, logRatio(va, vb))
 				}
 				r := Result{
 					Pair:   [2]string{a, b},
@@ -200,13 +207,7 @@ func Compare(samples []Sample, opts Options) (*Comparison, error) {
 					hi := quantileSorted(boot, 1-opts.Alpha/2)
 					r.CILow = math.Exp(lo)
 					r.CIHigh = math.Exp(hi)
-					below := sort.SearchFloat64s(boot, 0)
-					above := len(boot) - below
-					p := 2 * math.Min(float64(below+1), float64(above+1)) / float64(len(boot)+1)
-					if p > 1 {
-						p = 1
-					}
-					r.PValue = p
+					r.PValue = signedRankP(logs)
 				} else {
 					// One block cannot estimate uncertainty. Keep the point
 					// estimate visible but make the interval degenerate and
@@ -262,6 +263,69 @@ func Compare(samples []Sample, opts Options) (*Comparison, error) {
 	}
 
 	return &Comparison{Options: opts, Results: results}, nil
+}
+
+func (o Options) wants(a, b string) bool {
+	return len(o.Pairs) == 0 || slices.Contains(o.Pairs, [2]string{a, b}) || slices.Contains(o.Pairs, [2]string{b, a})
+}
+
+// logRatio is log(a/b). A zero against something counts as a factor of 10^9.
+func logRatio(a, b float64) float64 {
+	const zero = 9 * math.Ln10
+	switch {
+	case a == b:
+		return 0
+	case a == 0:
+		return -zero
+	case b == 0:
+		return zero
+	}
+	return math.Log(a / b)
+}
+
+// signedRankP is the two-sided p-value of the exact Wilcoxon signed-rank test.
+// Blocks without a difference say nothing and are left out. Equal differences
+// share their mean rank; ranks are doubled to stay whole.
+func signedRankP(logs []float64) float64 {
+	var d []float64
+	for _, v := range logs {
+		if v != 0 {
+			d = append(d, v)
+		}
+	}
+	slices.SortFunc(d, func(a, b float64) int { return cmp.Compare(math.Abs(a), math.Abs(b)) })
+	ranks := make([]int, len(d))
+	total, positive := 0, 0
+	for i := 0; i < len(d); {
+		j := i
+		for j < len(d) && math.Abs(d[j]) == math.Abs(d[i]) {
+			j++
+		}
+		for k := i; k < j; k++ {
+			ranks[k] = i + 1 + j // twice the mean of ranks i+1 to j
+			total += ranks[k]
+			if d[k] > 0 {
+				positive += ranks[k]
+			}
+		}
+		i = j
+	}
+	// ways[s] is the share of all sign patterns whose positive ranks sum to s.
+	ways := make([]float64, total+1)
+	ways[0] = 1
+	for _, r := range ranks {
+		for s := total; s >= 0; s-- {
+			ways[s] /= 2
+			if s >= r {
+				ways[s] += ways[s-r] / 2
+			}
+		}
+	}
+	tail := 0.0
+	for s := 0; s <= min(positive, total-positive); s++ {
+		tail += ways[s]
+	}
+	return min(1, 2*tail)
 }
 
 // holmAdjust sets HolmP on results in place. All comparisons in the slice are

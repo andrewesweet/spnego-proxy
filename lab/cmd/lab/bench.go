@@ -23,7 +23,9 @@ func runBench(args []string) int {
 	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	contestants := fs.String("c", "go", "comma-separated contestant names")
-	bins := fs.String("bins", "", "race ready-made binaries of the one contestant in -c, e.g. old=/path/a,new=/path/b")
+	bins := fs.String("bins", "", "race ready-made binaries: old=/path/a,new=/path/b with the settings of the one contestant in -c, or go-old=go:/path/a,rust-new=rust:/path/b")
+	pairs := fs.String("pairs", "", "compare only these pairs, named in advance, e.g. go-new/go-old,go-new/rust-new")
+	seed := fs.Int64("order-seed", 0, "seed of the running order and CPU masks; 0 takes the time")
 	scenarios := fs.String("scenarios", "S1,S1max,S1wrk,S2,S4,S5,S8", "comma-separated scenarios")
 	budget := fs.Int("budget", 1, "proxy vCPU budget (1 or 2)")
 	blocks := fs.Int("blocks", 1, "paired blocks")
@@ -61,8 +63,18 @@ func runBench(args []string) int {
 		fmt.Fprintln(os.Stderr, "bench:", err)
 		return 2
 	}
-	if len(variants) > 0 && len(names) != 1 {
-		fmt.Fprintln(os.Stderr, "bench: -bins needs exactly one contestant in -c, whose settings they all get")
+	for i := range variants {
+		if variants[i].Settings == "" {
+			if len(names) != 1 {
+				fmt.Fprintf(os.Stderr, "bench: -bins: %s needs name=contestant:path, or exactly one contestant in -c\n", variants[i].Name)
+				return 2
+			}
+			variants[i].Settings = names[0]
+		}
+	}
+	contrasts, err := parsePairs(*pairs)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bench:", err)
 		return 2
 	}
 	scens := splitList(*scenarios)
@@ -122,19 +134,24 @@ func runBench(args []string) int {
 		return 1
 	}
 	defer os.RemoveAll(binDir)
-	entries := make([]bench.Contestant, 0, len(names))
+	entries := make([]bench.Contestant, 0, len(names)+len(variants))
+	for _, v := range variants {
+		c, err := env.LoadContestant(v.Settings)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bench:", err)
+			return 1
+		}
+		v.Env = c.Env
+		entries = append(entries, v.Contestant)
+	}
+	if len(variants) > 0 {
+		names = nil
+	}
 	for _, name := range names {
 		c, err := env.LoadContestant(name)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "bench:", err)
 			return 1
-		}
-		if len(variants) > 0 {
-			for _, v := range variants {
-				v.Env = c.Env
-				entries = append(entries, v)
-			}
-			break
 		}
 		outBin := filepath.Join(binDir, name)
 		fmt.Fprintf(os.Stderr, "bench: building %s (release)\n", name)
@@ -144,7 +161,17 @@ func runBench(args []string) int {
 		}
 		entries = append(entries, bench.Contestant{Name: c.Name, Bin: outBin, Env: c.Env})
 	}
+	for _, p := range contrasts {
+		for _, name := range p {
+			if !slices.ContainsFunc(entries, func(c bench.Contestant) bool { return c.Name == name }) {
+				fmt.Fprintf(os.Stderr, "bench: -pairs: nobody is called %q\n", name)
+				return 2
+			}
+		}
+	}
 	opts := bench.Options{
+		OrderSeed:   *seed,
+		Pairs:       contrasts,
 		Contestants: entries,
 		Scenarios:   scens,
 		Budget:      *budget,
@@ -172,15 +199,38 @@ func runBench(args []string) int {
 	return 0
 }
 
-// parseBins reads "name=path" pairs.
-func parseBins(list string) ([]bench.Contestant, error) {
-	var out []bench.Contestant
+// A variant is a ready-made binary. Settings names the contestant whose
+// environment it gets.
+type variant struct {
+	bench.Contestant
+	Settings string
+}
+
+func parsePairs(list string) ([][2]string, error) {
+	var out [][2]string
+	for _, item := range splitList(list) {
+		a, b, ok := strings.Cut(item, "/")
+		if !ok || a == "" || b == "" || a == b {
+			return nil, fmt.Errorf("-pairs: %q is not one/other", item)
+		}
+		out = append(out, [2]string{a, b})
+	}
+	return out, nil
+}
+
+// parseBins reads "name=path" and "name=contestant:path".
+func parseBins(list string) ([]variant, error) {
+	var out []variant
 	for _, item := range splitList(list) {
 		name, path, ok := strings.Cut(item, "=")
 		if !ok || name == "" || path == "" {
 			return nil, fmt.Errorf("-bins: %q is not name=path", item)
 		}
-		if slices.ContainsFunc(out, func(c bench.Contestant) bool { return c.Name == name }) {
+		settings := ""
+		if who, rest, ok := strings.Cut(path, ":"); ok && !strings.Contains(who, "/") {
+			settings, path = who, rest
+		}
+		if slices.ContainsFunc(out, func(v variant) bool { return v.Name == name }) {
 			return nil, fmt.Errorf("-bins: the name %q appears twice", name)
 		}
 		abs, err := filepath.Abs(path)
@@ -192,7 +242,7 @@ func parseBins(list string) ([]bench.Contestant, error) {
 		} else if st.IsDir() || st.Mode()&0o111 == 0 {
 			return nil, fmt.Errorf("-bins: %s is not an executable file", abs)
 		}
-		out = append(out, bench.Contestant{Name: name, Bin: abs})
+		out = append(out, variant{bench.Contestant{Name: name, Bin: abs}, settings})
 	}
 	return out, nil
 }

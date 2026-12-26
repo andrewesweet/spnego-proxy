@@ -150,6 +150,11 @@ func StartKDCWithOptions(ctx context.Context, opts KDCOptions) (*KDC, error) {
  localhost = %s
 `, k.Realm, ticketLifetime, k.Realm, port, k.Realm, k.Realm)
 
+	// A KDC unpacked into a home directory finds its database module here.
+	if modules := os.Getenv("LAB_KDB_MODULE_DIR"); modules != "" {
+		kdcConf += fmt.Sprintf("\n[dbmodules]\n db_module_dir = %s\n", modules)
+	}
+
 	kdcConfPath := filepath.Join(dir, "kdc.conf")
 	if err := os.WriteFile(kdcConfPath, []byte(kdcConf), 0o600); err != nil {
 		return nil, err
