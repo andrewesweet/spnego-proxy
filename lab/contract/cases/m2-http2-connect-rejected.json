@@ -1,0 +1,32 @@
+{
+  "id": "m2-http2-connect-rejected",
+  "catalogue": "STD-M2",
+  "catches": "accepts an HTTP/2 CONNECT frame or gets HTTP/2 semantics on the plain listener",
+  "flags": [],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "base64": "UFJJICogSFRUUC8yLjANCg0KU00NCg0KAAAABAAAAAAAAAAYAQQAAAABQwdDT05ORUNUhoRBC2V4YW1wbGUuY29t"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 400,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_request_error"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}
