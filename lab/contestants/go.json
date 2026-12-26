@@ -44,10 +44,12 @@
       ]
     },
     "FEAT-BREAKER-4.native": {
-      "run": "go test -count=1 -v -run '^(TestBuildProviderWrapsInCircuitBreaker|TestCircuitBreakerClosesDelegatesToInner)$' . ./internal/proxy",
+      "run": "go test -count=1 -v -run '^(TestBuildProviderWrapsInCircuitBreaker|TestCircuitBreakerClosesDelegatesToInner|TestShutdownClosesProvider)$' . ./internal/proxy",
       "expect": [
         "--- PASS: TestBuildProviderWrapsInCircuitBreaker ",
-        "--- PASS: TestCircuitBreakerClosesDelegatesToInner "
+        "--- PASS: TestCircuitBreakerClosesDelegatesToInner ",
+        "--- PASS: TestShutdownClosesProvider/closed ",
+        "--- PASS: TestShutdownClosesProvider/close_fails "
       ]
     },
     "FEAT-NOPROXY-1.native": {

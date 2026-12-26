@@ -283,7 +283,7 @@ Defined error types relevant to spnego-proxy:
 > — RFC 9110, §6.6.1
 
 **Level**: MUST
-**Details**: The proxy adds the field to a final response and never changes a value the server sent. Interim responses, 2xx answers to CONNECT and the proxy's own errors get none.
+**Details**: The proxy adds the field to every response it forwards, interim responses included, and never changes a value the server sent. 2xx answers to CONNECT and the proxy's own errors get none.
 
 **Testing strategy**:
 
