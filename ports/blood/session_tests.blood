@@ -672,3 +672,20 @@ test "an empty line before a request is ignored" {
         assert next.drive(cfg, false, 0) is .Probe
     }
 }
+
+test "a refused HEAD request gets no body" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let host = "Host: a.example\r\n"
+        for fields in ["", "${host}Content-Length: 1\r\nContent-Length: 2\r\n", "${host}Bad Name: x\r\n"] {
+            for method in ["HEAD", "GET"] {
+                let s = client_says("$method http://a.example/ HTTP/1.1\r\n$fields\r\n")
+                assert s.drive(cfg, false, 0) is .Nothing
+                let got = drain(mut s.client)
+                assert got.starts_with("HTTP/1.1 400 ") && got.contains("Content-Length: ")
+                assert got.ends_with("\r\n\r\n") == (method == "HEAD")
+                assert s.client.fin
+            }
+        }
+    }
+}

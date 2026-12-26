@@ -277,3 +277,26 @@ test "a password with a zero byte is refused" {
     b.push_str("after")
     assert (try refuse_nul(b)).is_err()
 }
+
+test "a password file is refused above 4096 bytes, line end included" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("proxy")?
+        let done = try measure_passwords("${dir.path()}/password")
+        dir.close()?
+        done?
+    }
+}
+
+fn measure_passwords(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let filler: Vec<u8> = Vec.filled(4095, 'p')
+    let most = std.text.from_utf8_lossy(filler.view_of())
+    let cases: Vec<(str, u64)> = [("${most}p", 4096), ("$most\n", 4095)]
+    for (text, len) in cases {
+        write_secret(path, text)?
+        assert (try read_password(path)) is .Ok(p) && p.len() == len
+    }
+    for text in ["${most}pp", "$most\r\n"] {
+        write_secret(path, text)?
+        assert (try read_password(path)) is .Err(e) && e.text.contains("larger than 4096 bytes")
+    }
+}
