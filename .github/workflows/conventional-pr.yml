@@ -1,11 +1,10 @@
 name: Conventional PR Title
 
 on:
-  # zizmor: ignore[dangerous-triggers] pull_request_target is required so the
-  # workflow can read the PR title even when the PR comes from a fork. The
-  # workflow never checks out or executes PR head code; it only inspects
-  # github.event.pull_request.title via the `pull-requests: read` permission.
-  pull_request_target:
+  # Not pull_request_target: GitHub blocks it by default in public repositories
+  # since 2 December 2026. The read-only token that a pull request from a fork
+  # gets here is enough to read the title.
+  pull_request:
     types: [opened, reopened, edited]
 
 permissions:
