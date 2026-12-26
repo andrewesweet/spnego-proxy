@@ -124,7 +124,7 @@ func FuzzReadThroughInterim(f *testing.F) {
 	})
 }
 
-var spaceBeforeColon = regexp.MustCompile(`[ \t]:`)
+var spaceBeforeColon = regexp.MustCompile(`(?m)^[^:\n]*[ \t]:`)
 
 // foldedLine matches the start of a folded field line.
 var foldedLine = regexp.MustCompile(`\n[ \t]`)

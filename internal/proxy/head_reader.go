@@ -162,9 +162,9 @@ func trimFieldName(line []byte) []byte {
 func isStartLine(line []byte, response bool) bool {
 	first, rest, _ := strings.Cut(string(trimEOL(line)), " ")
 	if !response {
-		_, proto, _ := strings.Cut(rest, " ")
+		target, proto, _ := strings.Cut(rest, " ")
 		_, _, ok := http.ParseHTTPVersion(proto)
-		return ok
+		return ok && first != "" && target != ""
 	}
 	code, _, _ := strings.Cut(strings.TrimLeft(rest, " "), " ")
 	n, err := strconv.Atoi(code)

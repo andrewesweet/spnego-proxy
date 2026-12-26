@@ -77,6 +77,7 @@ func TestHeadReaderRejectsMalformedHeadAtOnce(t *testing.T) {
 		{"response field without colon", response, "HTTP/1.1 200 OK\r\nno colon\r\n"},
 		{"response fold first", response, "HTTP/1.1 200 OK\r\n fold: x\r\n"},
 		{"request not HTTP", request, "THIS IS NOT HTTP\r\n"},
+		{"request without target", request, "GET  HTTP/1.1\r\n"},
 		{"request version", request, "GET / HTTP/x\r\n"},
 		{"request field without colon", request, "GET / HTTP/1.1\r\nno colon\r\n"},
 	}
