@@ -108,6 +108,26 @@ func writeConnectOK(conn net.Conn, resp *http.Response) error {
 	return err
 }
 
+// removeHopByHop deletes the hop-by-hop fields that requests and responses
+// share (RFC 9110 §7.6.1): every field that Connection names, Connection
+// itself, and the well-known ones, including the non-standard
+// Proxy-Connection (K3) and the unsupported Upgrade (J2).
+func removeHopByHop(header http.Header) {
+	for _, v := range header[headerConnection] {
+		for name := range strings.SplitSeq(v, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				header.Del(name)
+			}
+		}
+	}
+	for _, name := range []string{
+		headerConnection, headerKeepAlive, headerProxyConnection,
+		headerTE, headerUpgrade,
+	} {
+		header.Del(name)
+	}
+}
+
 // sanitizeHopByHop removes hop-by-hop headers from the request before
 // forwarding to the upstream proxy per RFC 9110 §7.6.1. It also handles
 // the Transfer-Encoding / Content-Length conflict (RFC 9112 §6.1) and
@@ -123,26 +143,11 @@ func writeConnectOK(conn net.Conn, resp *http.Response) error {
 func sanitizeHopByHop(req *http.Request) {
 	header := req.Header
 
-	// B1 (RFC 9110 §7.6.1): parse the Connection header for additional
-	// field names to remove, then remove Connection itself.
-	for _, v := range header[headerConnection] {
-		for name := range strings.SplitSeq(v, ",") {
-			if name = strings.TrimSpace(name); name != "" {
-				header.Del(name)
-			}
-		}
-	}
-
-	// Well-known hop-by-hop headers (RFC 9110 §7.6.1, RFC 9113 §8.2.2).
-	// Includes non-standard Proxy-Connection (K3) and unsupported Upgrade (J2).
+	removeHopByHop(header)
+	header.Del(headerTrailer)
 	// B2 (RFC 9110 §11.7.1): consume the client's Proxy-Authorization before
 	// the proxy injects its own SPNEGO token after this function returns.
-	for _, name := range []string{
-		headerConnection, headerKeepAlive, headerProxyConnection,
-		headerTE, headerTrailer, headerUpgrade, headerProxyAuthorization,
-	} {
-		header.Del(name)
-	}
+	header.Del(headerProxyAuthorization)
 	req.Trailer = nil // ReadRequest moves Trailer into this field
 
 	// E1 (RFC 9112 §6.1): when both Transfer-Encoding and Content-Length
