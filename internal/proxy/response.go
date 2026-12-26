@@ -130,19 +130,19 @@ func validateResponseContentLength(resp *http.Response) *proxyError {
 }
 
 // errContentLengthInvalid is a sentinel error returned by readUpstreamResponse
-// when the upstream response has an invalid Content-Length header, either
+// when the response has an invalid Content-Length header, either
 // detected by Go's ReadResponse or by validateResponseContentLength.
 var errContentLengthInvalid = errors.New("invalid Content-Length in upstream response")
 
 // errMalformedResponse is a sentinel error returned by readUpstreamResponse
-// when the upstream response contains a malformed header field name or
+// when the response contains a malformed header field name or
 // forbidden control octet in a header value (RFC 9110 §5.5 / RFC 9112 §11.1).
 var errMalformedResponse = errors.New("malformed upstream response header")
 
-// readUpstreamResponse reads and validates one upstream HTTP response. It
-// performs: ReadResponse, Content-Length error detection, content-length
-// validation, Transfer-Encoding / Content-Length conflict resolution,
-// hop-by-hop header removal, and Via header injection.
+// readUpstreamResponse reads one HTTP response, from the upstream proxy or
+// from a direct target, and makes it fit to forward: it validates the
+// Content-Length and header bytes, resolves a Transfer-Encoding /
+// Content-Length conflict, removes hop-by-hop fields and adds Via.
 //
 // The response it returns may be a 1xx interim response: http.ReadResponse
 // does not read past one (only http.Transport does), so relay loops that must
@@ -151,7 +151,8 @@ var errMalformedResponse = errors.New("malformed upstream response header")
 // On success it returns the parsed response (caller must close Body).
 // On Content-Length errors it returns errContentLengthInvalid so the caller
 // can send a 502. Other parse failures are returned unchanged for callers to
-// pass to handleUpstreamResponseError.
+// pass to classifyResponseError. The body of a rejected response is not closed,
+// because Close reads it to its end; the caller closes the connection.
 func readUpstreamResponse(upstreamReader *responseReader, req *http.Request, pseudonym string) (*http.Response, error) {
 	resp, err := upstreamReader.readResponse(req)
 	if err != nil {
@@ -177,7 +178,6 @@ func readUpstreamResponse(upstreamReader *responseReader, req *http.Request, pse
 	// validator catches edge cases (e.g. comma-separated differing
 	// values) and guards against future Go stdlib changes.
 	if pe := validateResponseContentLength(resp); pe != nil {
-		_ = resp.Body.Close()
 		return nil, errContentLengthInvalid
 	}
 
@@ -186,7 +186,6 @@ func readUpstreamResponse(upstreamReader *responseReader, req *http.Request, pse
 	// defence-in-depth). Go's textproto parser already rejects most such
 	// content, but a bare CR mid-value or a NUL byte can survive parsing.
 	if pe := validateResponseHeaderBytes(resp); pe != nil {
-		_ = resp.Body.Close()
 		return nil, errMalformedResponse
 	}
 
@@ -330,13 +329,10 @@ func exchangeRequest(client, upstream net.Conn, req *http.Request, writeRequest 
 // request stream, so a following request on a reused connection is answered by
 // its own response.
 //
-// readOne returns one parsed response with the proxy's Via header already
-// injected. Every interim response it returns is validated here before it is
-// serialized, so a readOne on a path with no wider response validation (the
-// -noproxy direct path) cannot relay forbidden header bytes. The returned
-// clientWriteErr reports a failed write of an interim response to the client;
-// err reports any other failure, including a rejected interim response header.
-// Both are nil on success.
+// readOne returns one response from readUpstreamResponse: its header bytes
+// must be validated, because an interim response is serialized by hand. The
+// returned clientWriteErr reports a failed write of an interim response to the
+// client; err reports any other failure. Both are nil on success.
 func readThroughInterim(client net.Conn, req *http.Request, readOne func() (*http.Response, error)) (resp *http.Response, clientWriteErr, err error) {
 	for {
 		resp, readErr := readOne()
@@ -345,17 +341,6 @@ func readThroughInterim(client net.Conn, req *http.Request, readOne func() (*htt
 		}
 		if !isInterimResponse(resp) {
 			return resp, nil, nil
-		}
-		// The interim response is serialized to the client by hand
-		// (relayInterimResponse), so its header field names and values must be
-		// safe before that happens: a bare CR, LF, or NUL would be written to
-		// the client verbatim (RFC 9110 §5.5, RFC 9112 §11.1). The upstream
-		// path has already checked in readUpstreamResponse; the -noproxy path
-		// has no wider response validation, so the check belongs at this shared
-		// seam, before any byte is serialized.
-		if pe := validateResponseHeaderBytes(resp); pe != nil {
-			_ = resp.Body.Close()
-			return nil, nil, errMalformedResponse
 		}
 		if werr := relayInterimResponse(client, req, resp); werr != nil {
 			return nil, werr, nil

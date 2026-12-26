@@ -6,13 +6,16 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 )
 
 // responseReader reads HTTP responses from one connection. It looks at each
 // response head before http.ReadResponse does, because ReadResponse deletes
 // the Connection field when it contains "close", and with it the names of the
-// fields that must be removed (RFC 9110 §7.6.1).
+// fields that must be removed (RFC 9110 §7.6.1). It also has to remove
+// whitespace before a colon first: ReadResponse would take "Content-Length "
+// for an unknown field and frame the body without it.
 //
 // The embedded bufio.Reader holds whatever follows the last response, so a
 // tunnel can continue from it.
@@ -42,7 +45,8 @@ func (r *responseReader) readResponse(req *http.Request) (*http.Response, error)
 }
 
 // prepareHead reads the next response head, rejoins folded field lines
-// (RFC 9112 §5.2), and puts the result back in front of the unread bytes. It
+// (RFC 9112 §5.2), removes whitespace between a field name and its colon
+// (RFC 9112 §5.1), and puts the result back in front of the unread bytes. It
 // returns the values of the Connection field lines. A read error or a line
 // that is not HTTP is left for http.ReadResponse to report.
 func (r *responseReader) prepareHead() (connection []string) {
@@ -55,6 +59,9 @@ func (r *responseReader) prepareHead() (connection []string) {
 			line = bytes.TrimLeft(line, " \t")
 		} else {
 			lineStart = len(head)
+			if n > 0 && !isFolded(line) {
+				line = trimFieldName(line)
+			}
 		}
 		head = append(head, line...)
 		if err != nil || len(trimEOL(line)) == 0 && lineStart == len(head)-len(line) ||
@@ -91,6 +98,16 @@ func (r *responseReader) unread(p []byte) {
 	p = append(p, buffered...)
 	r.src.pushed = append(p, r.src.pushed...)
 	r.Reset(&r.src)
+}
+
+// trimFieldName removes whitespace between a field name and its colon.
+func trimFieldName(line []byte) []byte {
+	name, rest, ok := bytes.Cut(line, []byte(":"))
+	trimmed := bytes.TrimRight(name, " \t")
+	if !ok || len(trimmed) == len(name) {
+		return line
+	}
+	return slices.Concat(trimmed, []byte(":"), rest)
 }
 
 func isFolded(line []byte) bool {

@@ -182,34 +182,16 @@ serialized in full.
 - **Informational responses:** See [interim response handling](docs/http-proxy-standards-requirements.md#f2-interim-responses)
   for the HTTP version rules on upstream and `-noproxy` routes.
 
-### Known deviation: response Via fallback
+### Malformed responses
 
-RFC 9110 §7.6.3 states that a proxy **MUST** add a `Via` header to each
-message it forwards. `spnego-proxy` complies with this requirement for
-all parseable HTTP responses. However, if the upstream proxy sends a
-response that cannot be parsed as valid HTTP (e.g., a severely malformed
-status line or truncated headers), injecting a `Via` header is
-impossible because there are no structured headers to modify.
+A response the proxy cannot relay safely becomes a `502` with
+`error=http_protocol_error`: one that is not valid HTTP, one with an invalid
+or conflicting `Content-Length`, or one with a forbidden octet in a header
+field. This holds for the upstream proxy and for `-noproxy` targets, and
+nothing of the malformed response reaches the client.
 
-In this edge case the proxy falls back to raw byte relay — forwarding
-the unparseable data to the client without a `Via` header. This
-trade-off was chosen deliberately:
-
-1. **Client impact:** Returning a `502` error would discard whatever
-   data the upstream sent. Raw relay preserves the original bytes, which
-   may still be useful to the client or to downstream debugging tools.
-2. **Impossibility of injection:** Without parseable headers there is no
-   safe byte offset at which to insert a header line. Attempting to
-   splice bytes could corrupt the stream.
-3. **Operator visibility:** The proxy emits a `slog.Warn`-level log
-   entry whenever the fallback triggers, including the parse error and
-   client address, so the condition is always visible in operational
-   monitoring.
-
-In practice, this fallback should rarely (if ever) fire because
-conforming HTTP proxies always send well-formed responses. If it does
-fire, the log entry provides the information needed to investigate the
-upstream proxy.
+Whitespace between a response field name and its colon is removed, as
+RFC 9112 §5.1 requires of a proxy, and the response is forwarded.
 
 ## Architecture
 

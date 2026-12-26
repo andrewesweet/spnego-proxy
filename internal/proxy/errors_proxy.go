@@ -188,19 +188,24 @@ func tokenErrorToProxyError(err error) *proxyError {
 	}
 }
 
-// handleUpstreamResponseError handles errors from readUpstreamResponse.
-// It sends a 502 error to the client, logging invalid Content-Length or
-// malformed response headers at Error level and other parse failures at Warn.
-func handleUpstreamResponseError(conn, proxyConn net.Conn, err error, clientAddr string) {
-	pe := errUnparseableResponse
-	message := "unparseable upstream response"
-	level := slog.LevelWarn
+// classifyResponseError maps an error from reading a response to the error the
+// client gets, and to the message and level it is logged with on the upstream
+// route.
+func classifyResponseError(err error) (pe *proxyError, message string, level slog.Level) {
 	switch {
 	case errors.Is(err, errContentLengthInvalid):
-		pe, message, level = errInvalidContentLength, "invalid Content-Length in upstream response", slog.LevelError
+		return errInvalidContentLength, "invalid Content-Length in upstream response", slog.LevelError
 	case errors.Is(err, errMalformedResponse):
-		pe, message, level = errMalformedResponseHeader, "malformed upstream response header", slog.LevelError
+		return errMalformedResponseHeader, "malformed upstream response header", slog.LevelError
+	default:
+		return errUnparseableResponse, "unparseable upstream response", slog.LevelWarn
 	}
+}
+
+// handleUpstreamResponseError logs an error from readUpstreamResponse and
+// sends the matching error response to the client.
+func handleUpstreamResponseError(conn, proxyConn net.Conn, err error, clientAddr string) {
+	pe, message, level := classifyResponseError(err)
 	slog.Log(context.Background(), level, message,
 		"error", err, "error_type", pe.errorType,
 		"client_addr", clientAddr,
