@@ -79,7 +79,8 @@ uses more than one core for more than a few seconds runs under the lab's lock:
 
     flock /tmp/spnego-proxy-lab.lock <build, test or profile command>
 
-`lab bench` takes the lock itself. `lab conform` does too, so inside `flock` set `LAB_NO_LOCK=1`.
+`lab bench` and `lab conform` take the lock themselves, so they need no `flock` around them. A script that
+holds the lock may still call them: they see that their caller holds it and do not wait.
 Hold the lock for one command at a time and never while thinking. Wait for the lock; do not work around it.
 
 ## Measuring an idea
