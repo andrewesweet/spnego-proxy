@@ -550,11 +550,11 @@ client's end, passed on, would destroy the answer that this rule protects (open 
   byte, and for a client that ended its sending before the commit.
 - When both ends are passed on, the proxy closes both connections at once.
 - With TLS 1.2 to the upstream proxy, two things differ. The client's end is never passed on. When
-  the proxy reads the upstream's end, in the same step it replies, unless it has already ended its sending there, closes the
-  upstream connection, and
-  discards what it holds for it, in a final drain of that connection too. What it still receives for it
-  is discarded as well. The tunnel stays open until the upstream's end is
-  passed on to the client. At that moment the final drain of the client connection starts.
+  the proxy reads the upstream's end, in the same step it replies, unless it has already ended its
+  sending there, closes the upstream connection, and discards what it holds for it, in a final drain of
+  that connection too. What it still receives for it is discarded as well. The tunnel stays open until
+  the upstream's end is passed on to the client. At that moment the final drain of the client
+  connection starts.
 - Released by: client gone, far side gone, TLS 1.2 end for the direction to the upstream proxy, T
   over, D over.
 

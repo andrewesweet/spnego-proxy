@@ -63,7 +63,7 @@ def check(c):
         module, cfg = inputs(c)
         (wd / "Run.tla").write_text(module)
         (wd / "Run.cfg").write_text(cfg)
-        cmd = ["nice", "-n", "10", "java", "-Xmx3g", "-XX:ActiveProcessorCount=1",
+        cmd = ["nice", "-n", "10", os.environ.get('JAVA','java'), "-Xmx3g", "-XX:ActiveProcessorCount=1",
                "-XX:TieredStopAtLevel=1", "-XX:+UseParallelGC", f"-Djava.io.tmpdir={wd}",
                "-cp", str(jar), "tlc2.TLC", "-lncheck", "final", "-workers", "1",
                "-deadlock", "-fp", "0", "-seed", "17", "-config", "Run.cfg", "Run"]
