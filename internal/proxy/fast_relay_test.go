@@ -35,6 +35,7 @@ func TestBareLFReplyIsNotWaitedFor(t *testing.T) {
 			p := NewProxyUnderTest(t, upstream.Addr())
 			defer p.Close()
 			conn := dialRawClient(t, p.Addr())
+			defer func() { _ = conn.Close() }() // before p, which waits for the tunnel
 			br := bufio.NewReader(conn)
 			// The first GET opens the upstream connection, the second goes the
 			// short way.
