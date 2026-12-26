@@ -118,67 +118,90 @@ func errorsFromCounts(c, st, to, re, sh, bh int64) ErrorsJSON {
 		Total: c + st + to + re + sh + bh}
 }
 
+// StepRow is one S7 phase in a row.
+type StepRow struct {
+	Name            string     `json:"name"`
+	Multiplier      float64    `json:"multiplier"`
+	Rate            float64    `json:"rate"`
+	DurationSeconds float64    `json:"duration_seconds"`
+	Scheduled       int64      `json:"scheduled"`
+	Started         int64      `json:"started"`
+	Success         int64      `json:"success"`
+	Missed          int64      `json:"missed"`
+	GoodputRPS      float64    `json:"goodput_rps"`
+	P99Ms           float64    `json:"p99_ms"`
+	P50Ms           float64    `json:"p50_ms"`
+	Errors          ErrorsJSON `json:"errors"`
+}
+
 // Row is one measurement row, written as a JSON line to rows.jsonl.
 type Row struct {
-	Scenario        string             `json:"scenario"`
-	Block           int                `json:"block"`
-	Order           int                `json:"order"`
-	Contestant      string             `json:"contestant"`
-	Mask            string             `json:"mask"` // A or B
-	Budget          int                `json:"budget"`
-	Valid           bool               `json:"valid"`
-	InvalidReason   string             `json:"invalid_reason,omitempty"`
-	Discarded       bool               `json:"discarded"` // its block was disturbed and rerun
-	Attempt         int                `json:"attempt"`   // 0 for the block's first run
-	OtherCPUCores   float64            `json:"other_cpu_cores"`
-	Metrics         map[string]float64 `json:"metrics"`
-	Errors          ErrorsJSON         `json:"errors"`
-	Scheduled       int64              `json:"scheduled"`
-	Missed          int64              `json:"missed"`
-	Unfinished      int64              `json:"unfinished"`
-	UpstreamCount   int64              `json:"upstream_count"`
-	GeneratorCount  int64              `json:"generator_count"`
-	Violations      int64              `json:"violations"`
-	GenCPUShare     float64            `json:"generator_cpu_share"`
-	UpstreamShare   float64            `json:"upstream_cpu_share"`
-	ProxyCPUShare   float64            `json:"proxy_cpu_share"`
-	ProxyThreads    int                `json:"proxy_threads"`
-	GenThreads      int                `json:"generator_threads"`
-	UpstreamThreads int                `json:"upstream_threads"`
-	ProxyPeakBytes  int64              `json:"proxy_peak_bytes"`
-	ProxyPSSBytes   int64              `json:"proxy_pss_bytes"`
-	GeneratorCPU    float64            `json:"generator_cpu_seconds"`
-	ProxyCPU        float64            `json:"proxy_cpu_seconds"`
-	UpstreamCPU     float64            `json:"upstream_cpu_seconds"`
-	LabCPU          float64            `json:"lab_cpu_seconds"` // whole guest less outside processes
-	WallSeconds     float64            `json:"wall_seconds"`
-	Rate            float64            `json:"rate,omitempty"`
-	GitRevision     string             `json:"git_revision"`
-	ToolVersions    map[string]string  `json:"tool_versions"`
-	TimestampUnix   int64              `json:"timestamp_unix"`
+	Scenario            string             `json:"scenario"`
+	Block               int                `json:"block"`
+	Order               int                `json:"order"`
+	Contestant          string             `json:"contestant"`
+	Mask                string             `json:"mask"` // A or B
+	Budget              int                `json:"budget"`
+	Valid               bool               `json:"valid"`
+	InvalidReason       string             `json:"invalid_reason,omitempty"`
+	Discarded           bool               `json:"discarded"`       // its block was disturbed and rerun
+	Attempt             int                `json:"attempt"`         // 0 for the block's first run
+	OtherCPUCores       float64            `json:"other_cpu_cores"` // Linux other processes plus Windows other work
+	WindowsWatched      bool               `json:"windows_watched"`
+	WindowsOtherCores   float64            `json:"windows_other_cores"`
+	WindowsMinFreeBytes int64              `json:"windows_min_free_bytes"`
+	WindowsSamplerCPU   float64            `json:"windows_sampler_cpu_seconds"`
+	Steps               []StepRow          `json:"steps,omitempty"`
+	Metrics             map[string]float64 `json:"metrics"`
+	Errors              ErrorsJSON         `json:"errors"`
+	Scheduled           int64              `json:"scheduled"`
+	Missed              int64              `json:"missed"`
+	Unfinished          int64              `json:"unfinished"`
+	UpstreamCount       int64              `json:"upstream_count"`
+	GeneratorCount      int64              `json:"generator_count"`
+	Violations          int64              `json:"violations"`
+	GenCPUShare         float64            `json:"generator_cpu_share"`
+	UpstreamShare       float64            `json:"upstream_cpu_share"`
+	ProxyCPUShare       float64            `json:"proxy_cpu_share"`
+	ProxyThreads        int                `json:"proxy_threads"`
+	GenThreads          int                `json:"generator_threads"`
+	UpstreamThreads     int                `json:"upstream_threads"`
+	ProxyPeakBytes      int64              `json:"proxy_peak_bytes"`
+	ProxyPSSBytes       int64              `json:"proxy_pss_bytes"`
+	GeneratorCPU        float64            `json:"generator_cpu_seconds"`
+	ProxyCPU            float64            `json:"proxy_cpu_seconds"`
+	UpstreamCPU         float64            `json:"upstream_cpu_seconds"`
+	LabCPU              float64            `json:"lab_cpu_seconds"` // whole guest less outside processes
+	WallSeconds         float64            `json:"wall_seconds"`
+	Rate                float64            `json:"rate,omitempty"`
+	GitRevision         string             `json:"git_revision"`
+	ToolVersions        map[string]string  `json:"tool_versions"`
+	TimestampUnix       int64              `json:"timestamp_unix"`
 }
 
 // CapacityTrial is one capacity-search or confirmation attempt.
 type CapacityTrial struct {
-	Scenario      string  `json:"scenario"`
-	Contestant    string  `json:"contestant"`
-	Block         int     `json:"block"` // 0 for search/confirm
-	Rate          float64 `json:"rate"`
-	Pass          bool    `json:"pass"`
-	Reason        string  `json:"reason,omitempty"`
-	P99Ms         float64 `json:"p99_ms"`
-	P50Ms         float64 `json:"p50_ms"`
-	Success       int64   `json:"success"`
-	Scheduled     int64   `json:"scheduled"`
-	Errors        int64   `json:"errors"`
-	Missed        int64   `json:"missed"`
-	Unfinished    int64   `json:"unfinished"`
-	Duration      float64 `json:"duration_seconds"`
-	GenCPUShare   float64 `json:"generator_cpu_share"`
-	UpstreamShare float64 `json:"upstream_cpu_share"`
-	ProxyCPUShare float64 `json:"proxy_cpu_share"`
-	OtherCPUCores float64 `json:"other_cpu_cores"`
-	Discarded     bool    `json:"discarded"`
+	Scenario            string  `json:"scenario"`
+	Contestant          string  `json:"contestant"`
+	Block               int     `json:"block"` // 0 for search/confirm
+	Rate                float64 `json:"rate"`
+	Pass                bool    `json:"pass"`
+	Reason              string  `json:"reason,omitempty"`
+	P99Ms               float64 `json:"p99_ms"`
+	P50Ms               float64 `json:"p50_ms"`
+	Success             int64   `json:"success"`
+	Scheduled           int64   `json:"scheduled"`
+	Errors              int64   `json:"errors"`
+	Missed              int64   `json:"missed"`
+	Unfinished          int64   `json:"unfinished"`
+	Duration            float64 `json:"duration_seconds"`
+	GenCPUShare         float64 `json:"generator_cpu_share"`
+	UpstreamShare       float64 `json:"upstream_cpu_share"`
+	ProxyCPUShare       float64 `json:"proxy_cpu_share"`
+	OtherCPUCores       float64 `json:"other_cpu_cores"`
+	WindowsOtherCores   float64 `json:"windows_other_cores"`
+	WindowsMinFreeBytes int64   `json:"windows_min_free_bytes"`
+	Discarded           bool    `json:"discarded"`
 }
 
 // Summary is the result of a bench run.

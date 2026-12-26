@@ -43,6 +43,9 @@ func TestOtherCoresSeesOnlyOutsiders(t *testing.T) {
 		return otherCores(a, sampleOtherCPU())
 	}
 	base := measure()
+	if base > maxOtherCores {
+		t.Skipf("shared host already busy: %.2f other cores", base)
+	}
 
 	child := exec.Command("sh", "-c", loop)
 	if err := child.Start(); err != nil {

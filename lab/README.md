@@ -9,6 +9,7 @@ go run ./cmd/lab conform  -c go            # contract check, exit 1 on a failed 
 go run ./cmd/lab conform  -c rust -slice b # only the required rules due by build slice b
 go run ./cmd/lab native   -c go            # each language's own tests for rules not seen on the wire
 go run ./cmd/lab bench    -c go,rust,blood -scenarios S1,S1max,S2 -blocks 6
+go run ./cmd/lab bench    -c go -scenarios S3,S6,S7 -blocks 2 -quick
 go run ./cmd/lab build    -c go,rust,blood
 go run ./cmd/lab mutants                   # broken Go builds the contract must catch
 go run ./cmd/lab selftest [-quick]         # proves the measurements
@@ -28,6 +29,41 @@ GOTOOLCHAIN=go1.26.0 go version
 
 A contestant is one file, `contestants/<name>.json`. Every contestant accepts the flags of the
 Go binary. Contestants never import lab code, and the lab never imports theirs.
+
+## Load scenarios
+
+The first set is chosen by default. S3, S6 and S7 are off by default and selected with
+`-scenarios S3,S6,S7`.
+
+- S3 runs closed-loop 1 MiB bodies over 16 keep-alive connections. Download and upload are
+  separate fresh-proxy runs. Every body byte is verified by SHA-256. The headline metrics are
+  proxy CPU seconds per GiB for download and upload; GiB/s is reported beside them. A direction
+  whose generator or upstream is 70 % busy is marked helper-limited and its metrics are dropped.
+- S6 runs S1's fixed-rate load beside 64 slow readers. Each reader requests a large streamed body
+  and reads it at 32 KiB/s. A slow reader that finishes early, errors, or is not held back
+  invalidates the row. Holding back is proved by blocked writes counted at the upstream. The
+  headline is p99 of the fast clients; proxy peak memory is reported too.
+- S7 steps open-loop S1 load through 0.5x, 1x, 1.5x and 2x the slowest contestant's S1
+  capacity, then back to 0.5x. Each step reports goodput, errors by class and p99 from the
+  intended start. The headline metrics are goodput at 2x and recovery time: the time after the
+  return to 0.5x until the p99 of every later 500 ms window is under 10 ms. Overload errors and
+  late requests are data, not invalid reasons. A generator or upstream above 70 % busy, or a
+  run that never recovers, invalidates the row.
+
+## Windows host sampler
+
+On WSL 2 the guest cannot see load on the Windows host. When
+`/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe` exists, `bench` starts one
+long-lived PowerShell process for the run. It prints one line a second with CPU ticks for all
+Windows processes except `vmmem` or `vmmemWSL` and the sampler itself, plus free physical
+memory. Summing the other processes one by one avoids the misleading machine-total subtraction.
+The sampler also reports its own CPU cost. It starts and works inside the private network
+namespace, so no bridge to the outer process is needed.
+
+Windows CPU outside the VM counts as other work and uses the same 1.0 core discard rule as Linux
+other processes. Free physical memory below 500 MiB is a report warning only, not a discard. The
+lab changes no Windows setting and stops the PowerShell process when the run ends. If
+`powershell.exe` is absent, the lab runs as before and the report says Windows was not watched.
 
 ## Package interfaces
 
@@ -72,10 +108,12 @@ func VerifyToken(k *KDC, b64 string) (principal string, err error) // MIT GSSAPI
 type Server struct{ Addr string /* plus unexported state */ }
 func Start(addr string) (*Server, error)         // also runnable as `lab upstream -addr`
 func (s *Server) Stats() Stats
-type Stats struct { Conns, Requests, Connects, BytesIn, BytesOut, DistinctTokens int64
+type Stats struct { Conns, Requests, Connects, BytesIn, BytesOut, BlockedWrites, BlockedBodies, DistinctTokens int64
 	Violations map[string]int64; TokenSample []string }
 // GET http://any/bytes/N?seed=S returns N bytes generated from S with their hash in
 // X-Body-SHA256. POST to /hash returns the hash of what arrived.
+// GET http://any/stream/N?seed=S streams N bytes in pieces from the same seed space, so
+// slow readers can verify bytes cheaply and the upstream can count blocked writes.
 // CONNECT echo:443, sink:443, source:443 select the tunnel behaviour.
 
 // internal/load: open-loop generator. internal/stats: block statistics.

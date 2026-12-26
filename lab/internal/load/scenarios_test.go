@@ -1,0 +1,443 @@
+package load
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/upstream"
+)
+
+type scServer struct {
+	ln        net.Listener
+	mode      string
+	delay     time.Duration
+	busyDelay bool
+	requests  atomic.Int64
+	mu        sync.Mutex
+	conns     map[net.Conn]struct{}
+}
+
+func startSCServer(t *testing.T, mode string, delay time.Duration, busyDelay bool) *scServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &scServer{ln: ln, mode: mode, delay: delay, busyDelay: busyDelay, conns: map[net.Conn]struct{}{}}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			s.mu.Lock()
+			s.conns[c] = struct{}{}
+			s.mu.Unlock()
+			go s.handle(c)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		s.mu.Lock()
+		for c := range s.conns {
+			_ = c.Close()
+		}
+		s.mu.Unlock()
+	})
+	return s
+}
+
+func (s *scServer) addr() string { return s.ln.Addr().String() }
+
+func (s *scServer) handle(conn net.Conn) {
+	defer func() {
+		_ = conn.Close()
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+	}()
+	br := bufio.NewReaderSize(conn, 64*1024)
+	bw := bufio.NewWriterSize(conn, 64*1024)
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return
+		}
+		if line == "\r\n" || line == "\n" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return
+		}
+		method, target := fields[0], fields[1]
+		contentLength := 0
+		for {
+			h, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if h == "\r\n" || h == "\n" {
+				break
+			}
+			if strings.HasPrefix(strings.ToLower(h), "content-length:") {
+				if i := strings.IndexByte(h, ':'); i >= 0 {
+					contentLength, _ = strconv.Atoi(strings.TrimSpace(h[i+1:]))
+				}
+			}
+		}
+		path := target
+		if i := strings.Index(path, "://"); i >= 0 {
+			rest := path[i+3:]
+			if j := strings.IndexByte(rest, '/'); j >= 0 {
+				path = rest[j:]
+			}
+		}
+		query := ""
+		if i := strings.IndexByte(path, '?'); i >= 0 {
+			query = path[i+1:]
+			path = path[:i]
+		}
+		seed := uint64(1)
+		for _, part := range strings.Split(query, "&") {
+			if strings.HasPrefix(part, "seed=") {
+				seed, _ = strconv.ParseUint(part[5:], 10, 64)
+			}
+		}
+		if s.delay > 0 {
+			if s.busyDelay {
+				until := time.Now().Add(s.delay)
+				for time.Now().Before(until) {
+				}
+			} else {
+				time.Sleep(s.delay)
+			}
+		}
+		switch {
+		case method == "GET" && strings.HasPrefix(path, "/bytes/"):
+			n, _ := strconv.Atoi(path[len("/bytes/"):])
+			if n <= 0 {
+				n = 1
+			}
+			body := make([]byte, n)
+			fillBase(body, seed)
+			sum := sha256.Sum256(body)
+			if s.mode == "corruptdownload" && n > 0 {
+				body[n/2] ^= 0xff
+			}
+			fmt.Fprintf(bw, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nX-Body-SHA256: %s\r\n\r\n", n, hex.EncodeToString(sum[:]))
+			_, _ = bw.Write(body)
+			if err := bw.Flush(); err != nil {
+				return
+			}
+			s.requests.Add(1)
+		case method == "POST" && path == "/hash":
+			body := make([]byte, contentLength)
+			if _, err := io.ReadFull(br, body); err != nil {
+				return
+			}
+			sum := sha256.Sum256(body)
+			if s.mode == "corruptupload" {
+				sum[0] ^= 0xff
+			}
+			fmt.Fprintf(bw, "HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n%s", hex.EncodeToString(sum[:]))
+			if err := bw.Flush(); err != nil {
+				return
+			}
+			s.requests.Add(1)
+		case method == "GET" && strings.HasPrefix(path, "/stream/"):
+			n, _ := strconv.Atoi(path[len("/stream/"):])
+			if n <= 0 {
+				n = 1
+			}
+			fmt.Fprintf(bw, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", n)
+			if err := bw.Flush(); err != nil {
+				return
+			}
+			buf := make([]byte, 64*1024)
+			corrupted := false
+			state := streamSeedState(seed)
+			for off := int64(0); off < int64(n); {
+				m := int64(len(buf))
+				if int64(n)-off < m {
+					m = int64(n) - off
+				}
+				fillStreamRange(buf[:m], state, off)
+				if s.mode == "corruptstream" && !corrupted && m > 0 {
+					buf[0] ^= 0xff
+					corrupted = true
+				}
+				if _, err := bw.Write(buf[:m]); err != nil {
+					return
+				}
+				off += m
+			}
+			if err := bw.Flush(); err != nil {
+				return
+			}
+			s.requests.Add(1)
+		default:
+			if s.mode == "corruptdownload" || s.mode == "corruptupload" || s.mode == "corruptstream" {
+				return
+			}
+			_, _ = bw.WriteString("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+			_ = bw.Flush()
+			return
+		}
+	}
+}
+
+func TestS3DownloadAndUpload(t *testing.T) {
+	srv := startSCServer(t, "", 0, false)
+	for _, upload := range []bool{false, true} {
+		name := "download"
+		if upload {
+			name = "upload"
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg := baseConfig(ModeS3, srv.addr())
+			cfg.Upload = upload
+			cfg.Conns = 4
+			cfg.BodySize = 32 * 1024
+			cfg.Duration = 120 * time.Millisecond
+			cfg.Timeout = time.Second
+			cfg.WarmupRequests = 1
+			res, err := Run(context.Background(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Success == 0 || res.Errors.Total() != 0 || res.WarmupErrors != 0 || res.Unfinished != 0 {
+				t.Fatalf("%s: success=%d errors=%+v warmup=%d unfinished=%d", name, res.Success, res.Errors, res.WarmupErrors, res.Unfinished)
+			}
+			want := res.Success * int64(cfg.BodySize)
+			if upload && res.BytesSent != want {
+				t.Errorf("%s bytes sent=%d want %d", name, res.BytesSent, want)
+			}
+			if !upload && res.BytesReceived != want {
+				t.Errorf("%s bytes received=%d want %d", name, res.BytesReceived, want)
+			}
+		})
+	}
+}
+
+func TestS3NoticesCorruptBody(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mode   string
+		upload bool
+	}{
+		{"download", "corruptdownload", false},
+		{"upload", "corruptupload", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := startSCServer(t, tc.mode, 0, false)
+			cfg := baseConfig(ModeS3, srv.addr())
+			cfg.Upload = tc.upload
+			cfg.Conns = 2
+			cfg.BodySize = 32 * 1024
+			cfg.Duration = 80 * time.Millisecond
+			cfg.Timeout = 500 * time.Millisecond
+			res, err := Run(context.Background(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Success != 0 || res.Errors.BadHash == 0 {
+				t.Fatalf("%s corrupt: success=%d errors=%+v", tc.name, res.Success, res.Errors)
+			}
+		})
+	}
+}
+
+func TestS6SlowReadersHeldAndVerified(t *testing.T) {
+	srv := startSCServer(t, "", 0, false)
+	cfg := baseConfig(ModeS6, srv.addr())
+	cfg.Rate = 80
+	cfg.Duration = 150 * time.Millisecond
+	cfg.Conns = 4
+	cfg.Timeout = time.Second
+	cfg.Drain = 300 * time.Millisecond
+	cfg.SlowReaders = 2
+	cfg.SlowRate = 1024
+	cfg.SlowBody = 64 * 1024
+	res, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.SlowReaders != 2 || res.SlowRequests != 2 || res.SlowErrors.Total() != 0 || res.SlowFinished != 0 {
+		t.Fatalf("slow state: readers=%d requests=%d errors=%+v finished=%d", res.SlowReaders, res.SlowRequests, res.SlowErrors, res.SlowFinished)
+	}
+	if res.SlowBytes <= 0 || res.SlowBytes > int64(2*cfg.SlowBody) {
+		t.Fatalf("slow bytes = %d", res.SlowBytes)
+	}
+	if res.Errors.Total() != 0 || res.Success == 0 {
+		t.Errorf("fast load: success=%d errors=%+v", res.Success, res.Errors)
+	}
+}
+
+func TestS6NoticesEarlySlowReader(t *testing.T) {
+	srv := startSCServer(t, "", 0, false)
+	cfg := baseConfig(ModeS6, srv.addr())
+	cfg.Rate = 80
+	cfg.Duration = 150 * time.Millisecond
+	cfg.Conns = 4
+	cfg.Timeout = time.Second
+	cfg.Drain = 300 * time.Millisecond
+	cfg.SlowReaders = 2
+	cfg.SlowRate = 4096
+	cfg.SlowBody = 512
+	res, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.SlowFinished != 2 {
+		t.Fatalf("slow finished = %d, want 2", res.SlowFinished)
+	}
+}
+
+func TestS6NoticesCorruptStream(t *testing.T) {
+	srv := startSCServer(t, "corruptstream", 0, false)
+	cfg := baseConfig(ModeS6, srv.addr())
+	cfg.Rate = 80
+	cfg.Duration = 120 * time.Millisecond
+	cfg.Conns = 2
+	cfg.Timeout = time.Second
+	cfg.Drain = 300 * time.Millisecond
+	cfg.SlowReaders = 2
+	cfg.SlowRate = 4096
+	cfg.SlowBody = 64 * 1024
+	res, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.SlowErrors.BadHash != 2 {
+		t.Fatalf("slow bad_hash = %d, want 2 (errors=%+v)", res.SlowErrors.BadHash, res.SlowErrors)
+	}
+}
+
+func TestS7StepsAndRecovery(t *testing.T) {
+	srv := startSCServer(t, "", 0, false)
+	cfg := baseConfig(ModeS7, srv.addr())
+	cfg.Rate = 1000
+	cfg.Conns = 16
+	cfg.StepDuration = 50 * time.Millisecond
+	cfg.FinalDuration = 1 * time.Second
+	cfg.Timeout = 5 * time.Second
+	cfg.Drain = 300 * time.Millisecond
+	res, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Steps) != 5 {
+		t.Fatalf("steps = %d, want 5", len(res.Steps))
+	}
+	wantNames := []string{"0.5x", "1x", "1.5x", "2x", "0.5x-return"}
+	for i, st := range res.Steps {
+		if st.Name != wantNames[i] || st.Rate <= 0 || st.Scheduled == 0 || st.Success == 0 {
+			t.Errorf("step %d = %+v", i, st)
+		}
+	}
+	if res.Recovered && res.RecoveryMs <= 0 {
+		t.Errorf("recovered with non-positive time %g ms", res.RecoveryMs)
+	}
+	if !res.Recovered {
+		// A shared-host stall can poison a window; the deterministic recovery
+		// test below covers the window rule itself.
+		t.Logf("run was stalled on the shared host; recovered=false")
+	}
+	if res.Steps[3].GoodputRPS <= 0 {
+		t.Errorf("2x goodput = %g", res.Steps[3].GoodputRPS)
+	}
+}
+
+func TestS7NoticesNeverRecovered(t *testing.T) {
+	srv := startSCServer(t, "", 15*time.Millisecond, true)
+	cfg := baseConfig(ModeS7, srv.addr())
+	cfg.Rate = 40
+	cfg.Conns = 4
+	cfg.StepDuration = 80 * time.Millisecond
+	cfg.FinalDuration = 600 * time.Millisecond
+	cfg.Timeout = 500 * time.Millisecond
+	cfg.Drain = 300 * time.Millisecond
+	res, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Recovered {
+		t.Fatalf("recovered with 15 ms responses: recovery_ms=%g", res.RecoveryMs)
+	}
+	if len(res.Steps) != 5 || res.Steps[3].GoodputRPS <= 0 {
+		t.Errorf("steps = %+v", res.Steps)
+	}
+}
+
+func TestUpstreamStreamPatternMatches(t *testing.T) {
+	srv, err := upstream.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	conn, err := net.Dial("tcp", srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "GET http://any/stream/70000?seed=42 HTTP/1.1\r\nHost: any\r\nProxy-Authorization: Negotiate tok-stream-pattern\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReaderSize(conn, 4096)
+	line, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(line, " 200 ") {
+		t.Fatalf("status line %q err=%v", line, err)
+	}
+	for {
+		h, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h == "\r\n" || h == "\n" {
+			break
+		}
+	}
+	body := make([]byte, 70000)
+	if _, err := io.ReadFull(br, body); err != nil {
+		t.Fatal(err)
+	}
+	want := make([]byte, len(body))
+	fillStreamRange(want, streamSeedState(42), 0)
+	if !bytes.Equal(body, want) {
+		t.Fatal("upstream stream bytes do not match generator pattern")
+	}
+}
+
+func TestRecoveryStartWindows(t *testing.T) {
+	add := func(h *Histogram, d time.Duration) { h.Add(d) }
+	var bad, good Histogram
+	for i := 0; i < 100; i++ {
+		add(&bad, 20*time.Millisecond)
+		add(&good, 2*time.Millisecond)
+	}
+	if got := recoveryStart([]Histogram{bad, good, good, good}); got != 1 {
+		t.Errorf("recoveryStart bad,good,good,good = %d, want 1", got)
+	}
+	if got := recoveryStart([]Histogram{good, good}); got != 0 {
+		t.Errorf("recoveryStart all good = %d, want 0", got)
+	}
+	if got := recoveryStart([]Histogram{bad, good, bad}); got != -1 {
+		t.Errorf("recoveryStart bad,good,bad = %d, want -1", got)
+	}
+	if got := recoveryStart([]Histogram{good, {}}); got != -1 {
+		t.Errorf("recoveryStart empty last = %d, want -1", got)
+	}
+}

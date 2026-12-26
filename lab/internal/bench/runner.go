@@ -162,22 +162,26 @@ type upstreamStatsData struct {
 	Connects       int64            `json:"Connects"`
 	BytesIn        int64            `json:"BytesIn"`
 	BytesOut       int64            `json:"BytesOut"`
+	BlockedWrites  int64            `json:"BlockedWrites"`
+	BlockedBodies  int64            `json:"BlockedBodies"`
 	DistinctTokens int64            `json:"DistinctTokens"`
 	Violations     map[string]int64 `json:"Violations"`
 	TokenSample    []string         `json:"TokenSample"`
 }
 
 type upSnapshot struct {
-	Requests    int64
-	Conns       int64
-	Connects    int64
-	BytesIn     int64
-	BytesOut    int64
-	Violations  int64
-	CPUSeconds  float64
-	Threads     int
-	CPUsAllowed int
-	Tokens      []string // the newest first tokens seen
+	Requests      int64
+	Conns         int64
+	Connects      int64
+	BytesIn       int64
+	BytesOut      int64
+	BlockedWrites int64
+	BlockedBodies int64
+	Violations    int64
+	CPUSeconds    float64
+	Threads       int
+	CPUsAllowed   int
+	Tokens        []string // the newest first tokens seen
 }
 
 type upstreamProc struct {
@@ -284,16 +288,18 @@ func (u *upstreamProc) snapshot(ctx context.Context) (upSnapshot, error) {
 		viol += n
 	}
 	return upSnapshot{
-		Requests:    body.Stats.Requests,
-		Conns:       body.Stats.Conns,
-		Connects:    body.Stats.Connects,
-		BytesIn:     body.Stats.BytesIn,
-		BytesOut:    body.Stats.BytesOut,
-		Violations:  viol,
-		CPUSeconds:  body.CPUSeconds,
-		Threads:     body.Threads,
-		CPUsAllowed: body.CPUsAllowed,
-		Tokens:      body.Stats.TokenSample,
+		Requests:      body.Stats.Requests,
+		Conns:         body.Stats.Conns,
+		Connects:      body.Stats.Connects,
+		BytesIn:       body.Stats.BytesIn,
+		BytesOut:      body.Stats.BytesOut,
+		BlockedWrites: body.Stats.BlockedWrites,
+		BlockedBodies: body.Stats.BlockedBodies,
+		Violations:    viol,
+		CPUSeconds:    body.CPUSeconds,
+		Threads:       body.Threads,
+		CPUsAllowed:   body.CPUsAllowed,
+		Tokens:        body.Stats.TokenSample,
 	}, nil
 }
 
@@ -307,6 +313,8 @@ type runner struct {
 	revision     string
 	versions     map[string]string
 	opts         Options
+	win          *winSampler
+	winNote      string
 }
 
 func (r *runner) progressf(format string, args ...any) {
@@ -338,9 +346,17 @@ func loadgenArgs(cfg load.Config) []string {
 		"-idle", strconv.Itoa(cfg.IdleTunnels),
 		"-hold", cfg.Hold.String(),
 		"-probe", strconv.Itoa(cfg.ProbeSize),
+		"-slow-readers", strconv.Itoa(cfg.SlowReaders),
+		"-slow-rate", strconv.Itoa(cfg.SlowRate),
+		"-slow-body", strconv.Itoa(cfg.SlowBody),
+		"-step", cfg.StepDuration.String(),
+		"-final", cfg.FinalDuration.String(),
 	}
 	if cfg.DirectToken {
 		args = append(args, "-direct-token")
+	}
+	if cfg.Upload {
+		args = append(args, "-upload")
 	}
 	return args
 }
