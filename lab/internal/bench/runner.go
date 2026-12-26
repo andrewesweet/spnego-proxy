@@ -196,7 +196,7 @@ type upstreamProc struct {
 
 func startUpstreamd(ctx context.Context, bin string) (*upstreamProc, error) {
 	pctx, cancel := context.WithCancel(ctx)
-	cmd := exec.CommandContext(pctx, "taskset", "-c", "4-7", bin, "-addr", "127.0.0.1:0", "-admin", "127.0.0.1:0")
+	cmd := exec.CommandContext(pctx, "taskset", "-c", upstreamCPUs(), bin, "-addr", "127.0.0.1:0", "-admin", "127.0.0.1:0")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
@@ -379,7 +379,7 @@ func (r *runner) runLoadgen(ctx context.Context, cfg load.Config, onEvent func(l
 	}
 	lctx, cancel := context.WithTimeout(ctx, maxDur)
 	defer cancel()
-	args := append([]string{"-c", "8-11", r.loadgenBin}, loadgenArgs(cfg)...)
+	args := append([]string{"-c", generatorCPUs(), r.loadgenBin}, loadgenArgs(cfg)...)
 	cmd := exec.CommandContext(lctx, "taskset", args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

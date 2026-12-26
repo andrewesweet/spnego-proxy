@@ -29,7 +29,7 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 	fmt.Fprintf(&b, "# spnego-proxy benchmark report\n\n")
 	fmt.Fprintf(&b, "- Time (UTC): %s\n", nowUTC())
 	fmt.Fprintf(&b, "- Git revision: `%s`\n", revision)
-	fmt.Fprintf(&b, "- Budget: %d vCPU per proxy; mask A = `%s`, mask B = `%s`; generator pinned 8-11; upstream pinned 4-7\n", opts.Budget, maskCPUs(opts.Budget, "A"), maskCPUs(opts.Budget, "B"))
+	fmt.Fprintf(&b, "- Budget: %d vCPU per proxy; mask A = `%s`, mask B = `%s`; generator pinned %s; upstream pinned %s\n", opts.Budget, maskCPUs(opts.Budget, "A"), maskCPUs(opts.Budget, "B"), generatorCPUs(), upstreamCPUs())
 	fmt.Fprintf(&b, "- Blocks: %d; scenarios: %s; contestants: %s\n", opts.Blocks, strings.Join(opts.Scenarios, ", "), strings.Join(contestantNames(opts.Contestants), ", "))
 	if opts.Workload.Name != "" {
 		fmt.Fprintf(&b, "- Workload: held-out variant `%s`, not the published scenarios\n", opts.Workload.Name)
