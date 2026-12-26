@@ -34,6 +34,7 @@ type ClientSession struct {
 	conn       net.Conn
 	cfg        Config
 	clientAddr string
+	fast       bool // see fastPathAllowed
 
 	mu   sync.Mutex
 	idle bool

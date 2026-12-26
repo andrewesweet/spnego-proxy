@@ -199,6 +199,7 @@ func handleClientCtx(ctx context.Context, conn net.Conn, cfg Config) {
 		cfg:        cfg,
 		clientAddr: clientAddr,
 		reqReader:  newHeadReader(conn),
+		fast:       fastPathAllowed(&cfg),
 	}
 	// Shutdown closes a connection that is idle between requests at once: the
 	// blocked request read would otherwise hold the drain for its whole
@@ -235,7 +236,14 @@ func (s *ClientSession) run() {
 	for iter := 0; ; iter++ {
 		req := pending
 		if req == nil {
-			req = s.readNextRequest(iter)
+			var fast fastRequest
+			req = s.readNextRequest(iter, &fast)
+			if fast.out != nil {
+				if s.relayFast(fast) {
+					continue
+				}
+				return
+			}
 			if req == nil {
 				return
 			}
@@ -293,8 +301,10 @@ var errSessionShutdown = errors.New("proxy: shutdown")
 
 // readRequest reads the next request from the client under the read timeout.
 // The session counts as idle while it waits, which lets shutdown close the
-// connection at once instead of waiting for the deadline (D8).
-func (s *ClientSession) readRequest() (*http.Request, error) {
+// connection at once instead of waiting for the deadline (D8). If fast is not
+// nil and the request can go the short way, readRequest stores it there and
+// returns no request.
+func (s *ClientSession) readRequest(fast *fastRequest) (*http.Request, error) {
 	_ = s.conn.SetReadDeadline(time.Now().Add(s.cfg.ReadTimeout))
 	s.mu.Lock()
 	select {
@@ -305,11 +315,19 @@ func (s *ClientSession) readRequest() (*http.Request, error) {
 	}
 	s.idle = true
 	s.mu.Unlock()
-	req, err := s.reqReader.readRequest()
+	var req *http.Request
+	_, err := s.reqReader.Peek(1)
+	if err == nil && (fast == nil || !s.takeFastRequest(fast)) {
+		req, err = s.reqReader.readRequest()
+	}
 	s.mu.Lock()
 	s.idle = false
 	s.mu.Unlock()
-	_ = s.conn.SetReadDeadline(time.Time{})
+	if err != nil || req != nil || fast.bodyLen > 0 {
+		// The next wait sets the deadline again, so a plain request without a
+		// body can leave it.
+		_ = s.conn.SetReadDeadline(time.Time{})
+	}
 	select {
 	case <-s.ctx.Done():
 		return nil, errSessionShutdown
@@ -331,8 +349,11 @@ func (s *ClientSession) beginShutdown() {
 // malformed request gets a 400 on every iteration. A connection that fails or
 // times out before a whole request arrived gets one on iteration 0 only, unless
 // it is an expected close.
-func (s *ClientSession) readNextRequest(iter int) *http.Request {
-	req, err := s.readRequest()
+//
+// If the request can go the short way, readNextRequest stores it in fast and
+// returns nil.
+func (s *ClientSession) readNextRequest(iter int, fast *fastRequest) *http.Request {
+	req, err := s.readRequest(fast)
 	if err == nil {
 		return req
 	}
@@ -395,20 +416,32 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 		writeHTTPError(s.conn, req, errConnectionTerminated)
 		return false
 	}
+	return s.finishReply(req, resp, clientErr, rerr)
+}
+
+// relayReply reads the response to req, which has been sent, and relays it. It
+// reports whether the client connection may carry a further request.
+func (s *ClientSession) relayReply(req *http.Request) bool {
+	resp, clientErr, err := readThroughInterim(s.conn, req, func() (*http.Response, error) {
+		return readUpstreamResponse(s.upstreamReader, req, s.cfg.Pseudonym)
+	}, nil)
+	return s.finishReply(req, resp, clientErr, err)
+}
+
+// finishReply relays the final response, or reports the failure to get it.
+func (s *ClientSession) finishReply(req *http.Request, resp *http.Response, clientErr, err error) bool {
 	if clientErr != nil {
 		logForwardError(clientErr, s.proxyConn.RemoteAddr(), s.conn.RemoteAddr())
 		return false
 	}
-	if rerr != nil {
-		handleUpstreamResponseError(s.conn, s.proxyConn, req, rerr, s.clientAddr)
+	if err != nil {
+		handleUpstreamResponseError(s.conn, s.proxyConn, req, err, s.clientAddr)
 		return false
 	}
-
 	if err := s.writeResponse(resp, s.proxyConn); err != nil {
 		logForwardError(err, s.proxyConn.RemoteAddr(), s.conn.RemoteAddr())
 		return false
 	}
-
 	return !connectionWillClose(req, resp)
 }
 

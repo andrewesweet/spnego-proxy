@@ -1,0 +1,218 @@
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"io"
+	"maps"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// generalRequest returns what the general path forwards for the request at the
+// start of message, or nil if it does not forward it.
+func generalRequest(message string) *http.Request {
+	req, err := newHeadReader(strings.NewReader(message)).readRequest()
+	if err != nil {
+		return nil
+	}
+	s := &ClientSession{cfg: Config{Pseudonym: testPseudonym}}
+	if proceed, _ := s.validateRequest(req); !proceed {
+		return nil
+	}
+	injectVia(req.Header, req.Proto, testPseudonym)
+	req.Body = nil
+	var out bytes.Buffer
+	length := req.ContentLength
+	req.ContentLength = 0
+	if err := req.WriteProxy(&out); err != nil {
+		return nil
+	}
+	sent, err := http.ReadRequest(bufio.NewReader(&out))
+	if err != nil {
+		return nil
+	}
+	sent.ContentLength = length
+	delete(sent.Header, headerContentLength)
+	return sent
+}
+
+// joined returns header with the lines of each field joined, which means the
+// same (RFC 9110 §5.3).
+func joined(header http.Header) map[string]string {
+	out := map[string]string{}
+	for name, values := range header {
+		out[name] = strings.Join(values, ", ")
+	}
+	return out
+}
+
+// checkFastRequest fails if appendFastRequest accepts a request that the
+// general path refuses or forwards with another meaning.
+func checkFastRequest(t *testing.T, message string) (accepted bool) {
+	t.Helper()
+	head := message[:headEnd([]byte(message))]
+	out, host, bodyLen, ok := appendFastRequest(nil, []byte(head), testPseudonym)
+	if !ok || head == "" {
+		return false
+	}
+	want := generalRequest(message)
+	if want == nil {
+		t.Fatalf("the general path refuses %q", message)
+	}
+	got, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(out)))
+	if err != nil {
+		t.Fatalf("%q was forwarded as %q: %v", message, out, err)
+	}
+	delete(got.Header, headerContentLength)
+	if got.Method != want.Method || got.RequestURI != want.RequestURI || got.Host != want.Host || string(host) != want.Host ||
+		got.Proto != want.Proto || got.ContentLength != want.ContentLength || bodyLen != want.ContentLength || got.Close != want.Close ||
+		!maps.Equal(joined(got.Header), joined(want.Header)) {
+		t.Errorf("%q\n fast    %q %v\n general %q %v", message, out, got.Header, want.RequestURI, want.Header)
+	}
+	return true
+}
+
+// checkFastResponse fails if appendFastResponse accepts a response that the
+// general path refuses or relays with another meaning.
+func checkFastResponse(t *testing.T, message string) (accepted bool) {
+	t.Helper()
+	head := message[:headEnd([]byte(message))]
+	out, bodyLen, ok := appendFastResponse(nil, []byte(head), testPseudonym)
+	if !ok || head == "" {
+		return false
+	}
+	req := &http.Request{Method: http.MethodGet, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1}
+	want, err := readUpstreamResponse(newHeadReader(strings.NewReader(message)), req, testPseudonym)
+	if err != nil {
+		t.Fatalf("the general path refuses %q: %v", message, err)
+	}
+	length, closing := want.ContentLength, want.Close
+	want.Body, want.ContentLength = io.NopCloser(strings.NewReader(strings.Repeat("x", int(min(length, 1<<16))))), min(length, 1<<16)
+	var relayed bytes.Buffer
+	if err := want.Write(&relayed); err != nil {
+		t.Fatal(err)
+	}
+	want, err = http.ReadResponse(bufio.NewReader(&relayed), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := http.ReadResponse(bufio.NewReader(strings.NewReader(string(out)+crlf)), req)
+	if err != nil {
+		t.Fatalf("%q was relayed as %q: %v", message, out, err)
+	}
+	for _, header := range []http.Header{got.Header, want.Header} {
+		delete(header, headerContentLength)
+	}
+	if !strings.Contains(strings.ToLower(message), "\ndate:") {
+		delete(want.Header, headerDate) // may differ by a second
+		if got.Header.Get(headerDate) == "" {
+			t.Errorf("%q was relayed without Date", message)
+		}
+		delete(got.Header, headerDate)
+	}
+	if got.Status != want.Status || got.Proto != want.Proto || got.ContentLength != length || bodyLen != length || closing || got.Close ||
+		!maps.Equal(joined(got.Header), joined(want.Header)) {
+		t.Errorf("%q\n fast    %q %v\n general %v %v", message, out, got.Header, want.Status, want.Header)
+	}
+	return true
+}
+
+var plainRequests = []string{
+	"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+	"GET http://example.com:8080/a/b?q=1&r=a:b HTTP/1.1\r\nhost: other.example\r\nAccept: */*\r\naccept: text/html\r\nConnection: Keep-Alive\r\nProxy-Connection: keep-alive\r\nKeep-Alive: 5\r\nTE: gzip\r\nUpgrade: h2c\r\nProxy-Authorization: Basic x\r\n\r\n",
+	"HEAD http://10.0.0.1/ HTTP/1.1\r\nHost: 10.0.0.1\r\nUser-Agent: \t t \r\nVia: 1.1 other\r\nX-Empty:\r\nMax-Forwards: 0\r\nCookie: a=b; c=d\r\n\r\n",
+	"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia:\r\n\r\n",
+	"POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello",
+	"PUT http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
+}
+
+var otherRequests = []string{
+	"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+	"GET http://example.com HTTP/1.1\r\nHost: example.com\r\n\r\n",
+	"GET http://user@example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+	"GET http://example.com/%41 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+	"GET http://example.com/#f HTTP/1.1\r\nHost: example.com\r\n\r\n",
+	"GET http://example.com:99999/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+	"GET http://example.com/ HTTP/1.0\r\nHost: example.com\r\n\r\n",
+	"GET http://example.com/  HTTP/1.1\r\nHost: example.com\r\n\r\n",
+	"GET http://example.com/ HTTP/1.1\r\n\r\n",
+	"GET http://example.com/ HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+	"GET http://example.com/ HTTP/1.1\r\nHost: a b\r\n\r\n",
+	"GET http://example.com/ HTTP/1.1\nHost: a\r\n\r\n",
+	"GET http://example.com/ HTTP/1.1\r\nHost: a\r\nX : b\r\n\r\n",
+	"GET http://example.com/ HTTP/1.1\r\nHost: a\r\nX: b\r\n folded\r\n\r\n",
+	"GET http://example.com/ HTTP/1.1\r\nHost: a\r\nX: b\rc\r\n\r\n",
+	"GET http://example.com/ HTTP/1.1\r\nHost: a\r\nX: b\x00\r\n\r\n",
+	"GET http://example.com/ HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+	"GET http://example.com/ HTTP/1.1\r\nHost: a\r\nConnection: X\r\nX: 1\r\n\r\n",
+	"GET http://example.com/ HTTP/1.1\r\nHost: a\r\nVia: 1.1 " + testPseudonym + "\r\n\r\n",
+	"GET http://example.com/ HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n",
+	"GET http://example.com/ HTTP/1.1\r\nHost: a\r\nPragma: no-cache\r\n\r\n",
+	"POST http://example.com/ HTTP/1.1\r\nHost: a\r\n\r\n",
+	"POST http://example.com/ HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx",
+	"POST http://example.com/ HTTP/1.1\r\nHost: a\r\nContent-Length: +1\r\n\r\nx",
+	"POST http://example.com/ HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+	"POST http://example.com/ HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\nx",
+	"OPTIONS http://example.com/ HTTP/1.1\r\nHost: a\r\n\r\n",
+	"CONNECT example.com:443 HTTP/1.1\r\nHost: a\r\n\r\n",
+}
+
+var plainResponses = []string{
+	"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+	"HTTP/1.1 200 \r\nContent-Length: 0\r\nVia:\r\n\r\n",
+	"HTTP/1.1 404 Not Found\r\ndate: Sat, 26 Dec 2026 12:00:00 GMT\r\ncontent-length: 1\r\nconnection: keep-alive\r\nKeep-Alive: 5\r\nVia: 1.1 other\r\nSet-Cookie: a=b\r\nSet-Cookie: c=d\r\nProxy-Authenticate: Basic\r\nUpgrade: h2c\r\nTE: x\r\nProxy-Connection: x\r\n\r\nx",
+}
+
+var otherResponses = []string{
+	"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+	"HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n",
+	"HTTP/1.1 100 Continue\r\n\r\n",
+	"HTTP/1.1 101 Switching Protocols\r\nContent-Length: 0\r\n\r\n",
+	"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+	"HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n",
+	"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+	"HTTP/1.1 200 OK\r\n\r\n",
+	"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx",
+	"HTTP/1.1 200 OK\r\nContent-Length: 1, 1\r\n\r\nx",
+	"HTTP/1.1 200 OK\r\nContent-Length : 1\r\n\r\nx",
+	"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+	"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+	"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: X\r\nX: 1\r\n\r\n",
+	"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX: a\rb\r\n\r\n",
+	"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX: a\x7f\r\n\r\n",
+	"HTTP/1.1 200 O\x01K\r\nContent-Length: 0\r\n\r\n",
+}
+
+// TestFastHeadsMatchGeneralPath checks that the short way takes plain messages,
+// leaves the others alone, and forwards what the general path would.
+func TestFastHeadsMatchGeneralPath(t *testing.T) {
+	for _, tc := range []struct {
+		messages []string
+		check    func(*testing.T, string) bool
+		want     bool
+	}{
+		{plainRequests, checkFastRequest, true},
+		{otherRequests, checkFastRequest, false},
+		{plainResponses, checkFastResponse, true},
+		{otherResponses, checkFastResponse, false},
+	} {
+		for _, message := range tc.messages {
+			if got := tc.check(t, message); got != tc.want {
+				t.Errorf("accepted = %v, want %v: %q", got, tc.want, message)
+			}
+		}
+	}
+}
+
+func FuzzFastHeadsMatchGeneralPath(f *testing.F) {
+	for _, message := range slices.Concat(plainRequests, otherRequests, plainResponses, otherResponses) {
+		f.Add(message)
+	}
+	f.Fuzz(func(t *testing.T, message string) {
+		checkFastRequest(t, message)
+		checkFastResponse(t, message)
+	})
+}

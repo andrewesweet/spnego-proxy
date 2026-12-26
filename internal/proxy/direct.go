@@ -142,7 +142,7 @@ func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
 // request again, so the binding is never widened. The same happens when the
 // connection is closed or not silent (checkReusable).
 func (s *ClientSession) nextDirectRequest(conn net.Conn, upstreamReader *headReader, boundHost, target string, iter int) (req *http.Request, reroute bool) {
-	req, rerr := s.readRequest()
+	req, rerr := s.readRequest(nil)
 	if rerr != nil {
 		switch {
 		case errors.Is(rerr, errSessionShutdown):
