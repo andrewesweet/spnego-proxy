@@ -120,6 +120,7 @@ All flags:
 | `-user` | Kerberos username (triggers password-based auth on macOS) | Password mode only |
 | `-realm` | Kerberos realm | Password mode only |
 | `-password-file` | Path to password file (prompts if omitted); see [Password handling](#password-handling) and [Kerberos account lockout protection](#kerberos-account-lockout-protection) | No |
+| `-response-timeout` | Longest wait for the next bytes of a response; `0` disables it (default: `5m`); see [Response timeout](#response-timeout) | No |
 | `-cb-threshold` | Consecutive token acquisition failures before the circuit breaker opens; 1–4294967295 (default: `3`) | No |
 | `-cb-timeout` | Circuit breaker cooldown; must be greater than zero (default: `30s`) | No |
 
@@ -146,7 +147,14 @@ password-based path instead of the native GSS-API:
 
 HTTP/1.1 client connections can carry successive requests, including after
 responses with bodies. Reuse ends when either peer signals close or an error
-occurs; HTTP/1.0 client connections close after each response.
+occurs; HTTP/1.0 client connections close after each response. A malformed
+request gets a `400`, first or later on its connection. A connection that ends
+or times out between requests, or part-way through a later one, closes without
+an answer.
+
+An HTTP/1.1 request, `CONNECT` included, needs exactly one valid `Host` field.
+Without it the proxy answers `400` and forwards nothing (RFC 9112 §3.2).
+HTTP/1.0 requests may omit the field if the request target names the host.
 
 With `-noproxy`, a request for another host on the same client connection
 goes through the routing decision again: matching hosts are dialled directly,
@@ -182,34 +190,19 @@ serialized in full.
 - **Informational responses:** See [interim response handling](docs/http-proxy-standards-requirements.md#f2-interim-responses)
   for the HTTP version rules on upstream and `-noproxy` routes.
 
-### Known deviation: response Via fallback
+### Malformed responses
 
-RFC 9110 §7.6.3 states that a proxy **MUST** add a `Via` header to each
-message it forwards. `spnego-proxy` complies with this requirement for
-all parseable HTTP responses. However, if the upstream proxy sends a
-response that cannot be parsed as valid HTTP (e.g., a severely malformed
-status line or truncated headers), injecting a `Via` header is
-impossible because there are no structured headers to modify.
+A response the proxy cannot relay safely becomes a `502` with
+`error=http_protocol_error`: one that is not valid HTTP, one with an invalid
+or conflicting `Content-Length`, or one with a forbidden octet in a header
+field. This holds for the upstream proxy and for `-noproxy` targets, and
+nothing of the malformed response reaches the client.
 
-In this edge case the proxy falls back to raw byte relay — forwarding
-the unparseable data to the client without a `Via` header. This
-trade-off was chosen deliberately:
+A server that closes the connection without answering gives
+`error=connection_terminated` instead.
 
-1. **Client impact:** Returning a `502` error would discard whatever
-   data the upstream sent. Raw relay preserves the original bytes, which
-   may still be useful to the client or to downstream debugging tools.
-2. **Impossibility of injection:** Without parseable headers there is no
-   safe byte offset at which to insert a header line. Attempting to
-   splice bytes could corrupt the stream.
-3. **Operator visibility:** The proxy emits a `slog.Warn`-level log
-   entry whenever the fallback triggers, including the parse error and
-   client address, so the condition is always visible in operational
-   monitoring.
-
-In practice, this fallback should rarely (if ever) fire because
-conforming HTTP proxies always send well-formed responses. If it does
-fire, the log entry provides the information needed to investigate the
-upstream proxy.
+Whitespace between a response field name and its colon is removed, as
+RFC 9112 §5.1 requires of a proxy, and the response is forwarded.
 
 ## Architecture
 
@@ -257,6 +250,20 @@ drains small amounts of data, as described in
 If this prevents the kernel from accepting more bytes for longer than
 `-idle-timeout`, the proxy treats it as inactivity and closes the tunnel,
 even if the remote application continues reading.
+
+### Response timeout
+
+`-response-timeout` (default `5m`, `0` disables it) limits how long the proxy
+waits for the next bytes of a response, from the upstream proxy or from a
+`-noproxy` target. It covers plain requests and the answer to a `CONNECT`.
+Every byte received restarts the wait, so a long download is not cut off.
+Time spent sending the request or waiting for a slow client does not count.
+
+If no response head arrives in time, the client gets a `504` with
+`Proxy-Status: spnego-proxy; error=connection_read_timeout`. If the server
+stalls later, in the body, the proxy closes both connections and the client
+sees an incomplete message. An established tunnel is governed by
+`-idle-timeout` alone.
 
 ### Upstream TLS
 

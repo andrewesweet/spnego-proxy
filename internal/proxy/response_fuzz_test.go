@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/textproto"
+	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -72,11 +74,11 @@ func FuzzReadThroughInterim(f *testing.F) {
 		if http10 {
 			req.ProtoMinor = 0
 		}
-		reader := bufio.NewReader(strings.NewReader(upstream.String()))
+		reader := newHeadReader(strings.NewReader(upstream.String()))
 		client := &interimFuzzConn{}
 		resp, clientErr, err := readThroughInterim(client, req, func() (*http.Response, error) {
 			return readUpstreamResponse(reader, req, testPseudonym)
-		})
+		}, nil)
 		if clientErr != nil || err != nil {
 			t.Fatalf("interim sequence failed: client=%v upstream=%v", clientErr, err)
 		}
@@ -122,6 +124,53 @@ func FuzzReadThroughInterim(f *testing.F) {
 	})
 }
 
+var spaceBeforeColon = regexp.MustCompile(`(?m)^[^:\n]*[ \t]:`)
+
+// foldedLine matches the start of a folded field line.
+var foldedLine = regexp.MustCompile(`\n[ \t]`)
+
+// assertSameAsStdlib checks that reading the head first does not change what
+// net/http makes of a response: the same bytes are accepted, with the same
+// status, framing and fields. The allowed differences are the fields that the
+// reader puts back (Connection, and Content-Length beside Transfer-Encoding) and
+// the amount of whitespace where a folded line was rejoined. No claim is made
+// when a colon follows whitespace, because the reader removes that whitespace.
+func assertSameAsStdlib(t *testing.T, data []byte, req *http.Request, got *http.Response, gotErr error) {
+	t.Helper()
+	if spaceBeforeColon.Match(data) {
+		return
+	}
+	want, wantErr := http.ReadResponse(bufio.NewReader(bytes.NewReader(data)), req)
+	if (gotErr == nil) != (wantErr == nil) {
+		t.Fatalf("error = %v, net/http reports %v; input=%q", gotErr, wantErr, data)
+	}
+	if wantErr != nil {
+		return
+	}
+	defer func() { _ = want.Body.Close() }()
+	fields := func(header http.Header) http.Header {
+		out := http.Header{}
+		for name, values := range header {
+			for _, v := range values {
+				if foldedLine.Match(data) {
+					v = strings.Join(strings.Fields(v), " ")
+				}
+				out[name] = append(out[name], v)
+			}
+		}
+		out.Del(headerConnection)
+		if len(want.TransferEncoding) > 0 {
+			out.Del(headerContentLength)
+		}
+		return out
+	}
+	gotHeader, wantHeader := fields(got.Header), fields(want.Header)
+	if got.Status != want.Status || got.ContentLength != want.ContentLength || got.Close != want.Close ||
+		!slices.Equal(got.TransferEncoding, want.TransferEncoding) || !reflect.DeepEqual(gotHeader, wantHeader) {
+		t.Fatalf("response = %+v, net/http reads %+v; input=%q", got, want, data)
+	}
+}
+
 // FuzzUpstreamResponseFraming exercises the request-smuggling surface: if this
 // proxy's response validators accept an upstream response, then serialising
 // what we would forward and re-parsing it MUST yield identical body framing
@@ -141,13 +190,23 @@ func FuzzUpstreamResponseFraming(f *testing.F) {
 	f.Add([]byte("HTTP/1.1 200 OK\r\nX-H: a\rb\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nX-H: a\x00b\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nX\x01Y: v\r\n\r\n"))
+	f.Add([]byte("HTTP/1.1 200 OK\r\nConnection: close,\r\n\tX-Hop\r\nX-Hop: v\r\n \r\n\r\n"))
+	f.Add([]byte("HTTP/1.1 200 OK\r\nContent-Length : 5\r\nX-A \t: b\r\n\r\nhello"))
+	f.Add([]byte("HTTP/1.1 200 OK\r\n folded: first\r\n\r\n"))
+	f.Add([]byte("HTTP/1.1 200 OK\nX-Name\n : v\n\n"))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		req := &http.Request{Method: "GET"}
 
-		resp1, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(data)), req)
+		resp1, err := newHeadReader(bytes.NewReader(data)).readResponse(req)
+		assertSameAsStdlib(t, data, req, resp1, err)
 		if err != nil {
 			return
+		}
+
+		// readForwardableResponse lets Transfer-Encoding win in the same way.
+		if len(resp1.TransferEncoding) > 0 {
+			resp1.Header.Del(headerContentLength)
 		}
 
 		// Only the responses this proxy would actually forward are subject to

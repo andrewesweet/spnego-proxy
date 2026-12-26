@@ -1,9 +1,11 @@
 package proxy
 
 import (
+	"bufio"
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -291,4 +293,65 @@ func TestForwardingHeadersDoNotAffectProxyAuthorization(t *testing.T) {
 	rec := proxyRoundTrip(t, nil, withForwardingConfig(cfg))
 
 	assertHeaderPresent(t, rec.Header, headerProxyAuthorization, fmt.Sprintf("Negotiate %s", "test-token"))
+}
+
+// TestAppendedHeadersKeepEveryFieldLine verifies that a header the proxy
+// appends to keeps the values of all its field lines, in order.
+func TestAppendedHeadersKeepEveryFieldLine(t *testing.T) {
+	req := proxyRoundTrip(t, http.Header{
+		headerVia:           {"1.1 a", "1.0 b, 1.1 c"},
+		headerXForwardedFor: {"10.0.0.1", "10.0.0.2"},
+		headerForwarded:     {"for=_a", "for=_b"},
+		"X-Untouched":       {"one", "two"},
+	}, func(p *ProxyUnderTest) {
+		p.SetForwardingConfig(ForwardingConfig{ForwardedEnabled: true, XForwardedForEnabled: true})
+	})
+
+	assertHeaderPresent(t, req.Header, headerVia, "1.1 a, 1.0 b, 1.1 c, HTTP/1.1 "+testPseudonym)
+	assertHeaderPresent(t, req.Header, headerXForwardedFor, "10.0.0.1, 10.0.0.2, 127.0.0.1")
+	if got := req.Header.Get(headerForwarded); !strings.HasPrefix(got, "for=_a, for=_b, for=_") {
+		t.Errorf("Forwarded = %q, want both existing elements before the proxy's", got)
+	}
+	if got := req.Header.Values("X-Untouched"); !slices.Equal(got, []string{"one", "two"}) {
+		t.Errorf("X-Untouched = %q, want both field lines unchanged", got)
+	}
+}
+
+// TestResponseViaKeepsEveryFieldLine is the response side of the same rule, on
+// both routes and in a CONNECT response.
+func TestResponseViaKeepsEveryFieldLine(t *testing.T) {
+	tests := []struct {
+		name, method string
+		direct       bool
+	}{
+		{"upstream", http.MethodGet, false},
+		{"noproxy direct", http.MethodGet, true},
+		{"CONNECT", http.MethodConnect, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			origin := startRawInterimOrigin(t, "", func(*http.Request) string {
+				return "HTTP/1.1 200 OK\r\nVia: 1.1 a\r\nVia: 1.1 b\r\nContent-Length: 0\r\n\r\n"
+			})
+			conn := sendThrough(t, origin, tc.method, tc.direct)
+			resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: tc.method})
+			if err != nil {
+				t.Fatalf("read response: %v", err)
+			}
+			_ = resp.Body.Close()
+			assertHeaderPresent(t, resp.Header, headerVia, "1.1 a, 1.1 b, HTTP/1.1 "+testPseudonym)
+		})
+	}
+}
+
+// TestA2_LoopDetectedOnLaterViaLine verifies that the proxy finds its own
+// pseudonym on any Via field line, not only the first.
+func TestA2_LoopDetectedOnLaterViaLine(t *testing.T) {
+	resp, reqs := proxyRawRoundTrip(t, "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n"+
+		"Via: 1.1 other\r\nVia: 1.1 "+testPseudonym+"\r\n\r\n")
+	defer func() { _ = resp.Body.Close() }()
+	assertProxyStatus(t, resp, http.StatusBadGateway, errorTypeProxyLoopDetected)
+	if len(reqs) != 0 {
+		t.Errorf("upstream received %d requests, want none", len(reqs))
+	}
 }
