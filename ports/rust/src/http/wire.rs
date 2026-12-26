@@ -20,6 +20,8 @@ pub enum Progress {
     Sending,
     /// The client waits for `100 Continue` since this moment.
     AwaitingContinue(Instant),
+    /// The final answer has begun, but the request goes on. This is when a part of it last came.
+    Overlapping(Instant),
     /// The whole request went out at this moment.
     Sent(Instant),
     /// The server stopped taking the request at this moment. It may have answered before that.
@@ -50,6 +52,29 @@ impl Patience {
         *self.progress.lock().unwrap_or_else(PoisonError::into_inner) = progress;
     }
 
+    /// Notes that the client may send its body, unless the final answer has begun.
+    pub fn may_send(&self) {
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Progress::AwaitingContinue(_) = *progress {
+            *progress = Progress::Sending;
+        }
+    }
+
+    /// Notes that the final answer has begun. From here on silence in both directions counts.
+    pub fn answer_begins(&self) {
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Progress::Sending | Progress::AwaitingContinue(_) = *progress {
+            *progress = Progress::Overlapping(Instant::now());
+        }
+    }
+
+    fn request_moved(&self) {
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Progress::Overlapping(at) = &mut *progress {
+            *at = Instant::now();
+        }
+    }
+
     /// Runs one read under the limit.
     async fn wait<T>(&self, read: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         let Some(limit) = self.limit else {
@@ -64,9 +89,10 @@ impl Patience {
             }
             let since = match self.progress() {
                 Progress::Sending => Instant::now(),
-                Progress::AwaitingContinue(at) | Progress::Sent(at) | Progress::Refused(at) => {
-                    at.max(start)
-                }
+                Progress::AwaitingContinue(at)
+                | Progress::Overlapping(at)
+                | Progress::Sent(at)
+                | Progress::Refused(at) => at.max(start),
             };
             if since + limit <= Instant::now() {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -81,6 +107,8 @@ pub struct Source<'a, R> {
     io: &'a mut R,
     buf: &'a mut BytesMut,
     patience: Option<&'a Patience>,
+    /// Hears of every arrival, when this is the request that an answer waits for.
+    listener: Option<&'a Patience>,
 }
 
 /// Why no head could be read.
@@ -102,14 +130,22 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
             io,
             buf,
             patience: None,
+            listener: None,
+        }
+    }
+
+    /// A request body, whose arrival `listener` takes into account for the answer.
+    pub fn heard_by(io: &'a mut R, buf: &'a mut BytesMut, listener: &'a Patience) -> Self {
+        Self {
+            listener: Some(listener),
+            ..Self::new(io, buf)
         }
     }
 
     pub fn with_patience(io: &'a mut R, buf: &'a mut BytesMut, patience: &'a Patience) -> Self {
         Self {
-            io,
-            buf,
             patience: Some(patience),
+            ..Self::new(io, buf)
         }
     }
 
@@ -117,10 +153,14 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
     async fn fill(&mut self) -> io::Result<usize> {
         self.buf.reserve(READ_SIZE);
         let read = self.io.read_buf(self.buf);
-        match self.patience {
-            Some(patience) => patience.wait(read).await,
-            None => read.await,
+        let count = match self.patience {
+            Some(patience) => patience.wait(read).await?,
+            None => read.await?,
+        };
+        if let Some(listener) = self.listener {
+            listener.request_moved();
         }
+        Ok(count)
     }
 
     /// Waits until something has arrived, or the peer has finished.

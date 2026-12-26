@@ -3,12 +3,17 @@
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use bytes::BytesMut;
-use spnego_proxy::exchange::{Terms, exchange};
+use spnego_proxy::error::ProxyError;
+use spnego_proxy::exchange::{Failure, Terms, exchange};
 use spnego_proxy::http::body::Framing;
 use spnego_proxy::http::head::Version;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, duplex};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,
+};
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 /// Takes `room` bytes, refuses the rest, and only then answers.
@@ -98,4 +103,103 @@ async fn a_refused_upload_ends_the_connection_even_if_the_answer_would_keep_it()
     let mut answer = String::new();
     client.read_to_string(&mut answer).await.unwrap();
     assert!(answer.contains("Connection: close\r\n"), "{answer}");
+}
+
+const LIMIT: Duration = Duration::from_secs(1);
+
+/// Runs a POST with a body of `length` bytes between two in-memory connections.
+async fn post(
+    length: u64,
+    expects_continue: bool,
+    client: DuplexStream,
+    server: DuplexStream,
+) -> Result<bool, Failure> {
+    let (mut client, mut server) = (client, server);
+    let terms = Terms {
+        method: b"POST",
+        client: Version::Http11,
+        expects_continue,
+        closing: false,
+        authenticated: true,
+        pseudonym: "p",
+        response_timeout: Some(LIMIT),
+        shutdown: &CancellationToken::new(),
+    };
+    exchange(
+        (&mut client, &mut BytesMut::new()),
+        (&mut server, &mut BytesMut::new()),
+        b"POST http://a.test/ HTTP/1.1\r\n\r\n",
+        Framing::Length(length),
+        &terms,
+    )
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn hints_do_not_stand_in_for_the_continue_a_client_waits_for() {
+    let ((_client, near), (mut far, server)) = (duplex(4096), duplex(4096));
+    far.write_all(b"HTTP/1.1 103 Early Hints\r\n\r\n")
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(LIMIT * 3, post(1, true, near, server)).await;
+    let result = result.expect("the limit applies");
+    assert!(
+        matches!(result, Err(Failure::Answer(ProxyError::ResponseTimeout, _))),
+        "{result:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_breaks_off_its_upload_still_gets_the_whole_answer() {
+    let ((mut client, near), (mut far, server)) = (duplex(4096), duplex(4096));
+    let peers = async {
+        far.write_all(b"HTTP/1.1 413 No\r\nContent-Length: 4\r\n\r\n")
+            .await
+            .unwrap();
+        let mut start = [0; 12];
+        client.read_exact(&mut start).await.unwrap();
+        client.shutdown().await.unwrap();
+        sleep(LIMIT / 10).await;
+        far.write_all(b"oops").await.unwrap();
+        let mut rest = String::new();
+        client.read_to_string(&mut rest).await.unwrap();
+        assert!(rest.ends_with("oops"), "{rest}");
+    };
+    let (result, ()) = tokio::join!(post(1, true, near, server), peers);
+    assert!(matches!(result, Ok(false)), "{result:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_early_answer_that_stalls_is_given_up_on() {
+    let ((_client, near), (mut far, server)) = (duplex(4096), duplex(4096));
+    far.write_all(b"HTTP/1.1 413 No\r\nContent-Length: 4\r\n\r\n")
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(LIMIT * 3, post(2, false, near, server)).await;
+    let result = result.expect("the limit applies");
+    assert!(matches!(result, Err(Failure::CutShort(_))), "{result:?}");
+}
+
+/// Some servers begin their answer and go on reading, as an echo does.
+#[tokio::test(start_paused = true)]
+async fn an_upload_goes_on_under_an_early_answer_for_longer_than_the_limit() {
+    let ((mut client, near), (mut far, server)) = (duplex(4096), duplex(4096));
+    let peers = async {
+        far.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            sleep(LIMIT * 9 / 10).await;
+            client.write_all(b"x").await.unwrap();
+        }
+        let mut request = vec![0; b"POST http://a.test/ HTTP/1.1\r\n\r\n".len() + 10];
+        far.read_exact(&mut request).await.unwrap();
+        assert!(request.ends_with(b"xxxxxxxxxx"));
+        far.write_all(b"done").await.unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.ends_with("done"), "{answer}");
+    };
+    let (result, ()) = tokio::join!(post(10, false, near, server), peers);
+    assert!(matches!(result, Ok(false)), "{result:?}");
 }

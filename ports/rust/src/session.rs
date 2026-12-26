@@ -121,6 +121,10 @@ impl Session<'_> {
                 Ok(request) => request,
                 Err(end) => return end,
             };
+            // Shutdown may have begun while the request was being read.
+            if self.shutdown.is_cancelled() {
+                return Next::Drop;
+            }
             let next = self.handle(head, framing).await;
             if next != Next::Continue {
                 return next;
