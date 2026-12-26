@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -28,6 +29,15 @@ func TestParseProcStatWithAwkwardName(t *testing.T) {
 	p, ok := parseProcStat("7 (a) b (c)) S 3 7 7 0 -1 0 0 0 0 0 10 20 30 40 20 0 1 0 5\n")
 	if !ok || p.ppid != 3 || p.ticks != 100 {
 		t.Fatalf("got %+v ok=%v", p, ok)
+	}
+}
+
+func TestCacheDropsReadsTheKernelCounter(t *testing.T) {
+	if got := cacheDrops("pgmajfault 9\ndrop_pagecache 12\ndrop_slab 3\n"); got != 12 {
+		t.Fatalf("cacheDrops = %d, want 12", got)
+	}
+	if !strings.Contains(readFile("/proc/vmstat"), "\ndrop_pagecache ") {
+		t.Fatal("this kernel does not report drop_pagecache, so a drop would go unseen")
 	}
 }
 

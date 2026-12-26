@@ -20,16 +20,17 @@ func (r *runner) capacityTrial(ctx context.Context, scenario string, c Contestan
 		row = Row{Contestant: c.Name, Scenario: scenario}
 		invalidate(&row, "capacity search not defined for scenario")
 	}
-	row.OtherCPUCores = otherCores(before, sampleOtherCPU())
+	after := sampleOtherCPU()
+	row.OtherCPUCores, row.CacheDrops = otherCores(before, after), after.drops-before.drops
 	r.applyWindows(ctx, &row, winStart, time.Now())
-	if row.OtherCPUCores > maxOtherCores {
+	if row.OtherCPUCores > maxOtherCores || row.CacheDrops > 0 {
 		row.Discarded = true
 	}
 	p99 := row.Metrics["p99_ms"]
 	pass := row.Valid && !row.Discarded && p99 > 0 && p99 < 10.0
 	reason := row.InvalidReason
 	if row.Valid && row.Discarded {
-		reason = fmt.Sprintf("discarded: other processes used %.2f cores (> 1.0)", row.OtherCPUCores)
+		reason = fmt.Sprintf("discarded: other processes used %.2f cores (limit 1.0), page cache emptied %d times", row.OtherCPUCores, row.CacheDrops)
 	} else if row.Valid && !pass {
 		reason = fmt.Sprintf("p99 %.3f ms >= 10 ms", p99)
 	}
@@ -52,6 +53,7 @@ func (r *runner) capacityTrial(ctx context.Context, scenario string, c Contestan
 		UpstreamShare:       row.UpstreamShare,
 		ProxyCPUShare:       row.ProxyCPUShare,
 		OtherCPUCores:       row.OtherCPUCores,
+		CacheDrops:          row.CacheDrops,
 		WindowsOtherCores:   row.WindowsOtherCores,
 		WindowsMinFreeBytes: row.WindowsMinFreeBytes,
 		Discarded:           row.Discarded,
