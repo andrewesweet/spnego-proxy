@@ -24,6 +24,19 @@ type proxyError struct {
 	errorType  string // RFC 9209 Proxy-Status token
 	message    string // human-readable description
 	action     string // suggested remediation
+
+	// receivedStatus is the upstream status code behind this error, reported in
+	// the RFC 9209 §2.3.4 received-status parameter. 0 omits the parameter.
+	receivedStatus int
+}
+
+// proxyStatus renders the Proxy-Status field value (RFC 9209, with RFC 8941
+// Structured Fields syntax).
+func (e *proxyError) proxyStatus() string {
+	if e.receivedStatus == 0 {
+		return proxyStatusPrefix + e.errorType
+	}
+	return fmt.Sprintf("%s%s; received-status=%d", proxyStatusPrefix, e.errorType, e.receivedStatus)
 }
 
 // body renders the structured plain-text response body.
@@ -83,6 +96,13 @@ var (
 		errorType:  errorTypeProxyInternalError,
 		message:    "Token acquisition is temporarily disabled after repeated failures (circuit breaker open).",
 		action:     "The proxy will automatically retry after a cooldown period. Check Kerberos credentials and the KDC. Run 'klist' to verify ticket status.",
+	}
+	errUpstreamAuthRejected = &proxyError{
+		statusCode:     http.StatusBadGateway,
+		errorType:      errorTypeProxyInternalError,
+		message:        "The upstream proxy rejected this proxy's Kerberos authentication.",
+		action:         "Check that this account may use the upstream proxy and that -spn names its Kerberos service. The upstream answered 407.",
+		receivedStatus: http.StatusProxyAuthRequired,
 	}
 	errHTTPRequestError = &proxyError{
 		statusCode: http.StatusBadRequest,
@@ -150,7 +170,7 @@ func writeHTTPError(conn net.Conn, pe *proxyError) {
 	header := http.Header{
 		headerContentType: {contentTypeTextUTF8},
 		headerConnection:  {connectionClose},
-		headerProxyStatus: {proxyStatusPrefix + pe.errorType},
+		headerProxyStatus: {pe.proxyStatus()},
 	}
 
 	resp := &http.Response{
@@ -194,6 +214,8 @@ func handleUpstreamResponseError(conn, proxyConn net.Conn, err error, clientAddr
 		pe, message, level = errInvalidContentLength, "invalid Content-Length in upstream response", slog.LevelError
 	case errors.Is(err, errMalformedResponse):
 		pe, message, level = errMalformedResponseHeader, "malformed upstream response header", slog.LevelError
+	case errors.Is(err, errUpstreamRejectedAuth):
+		pe, message, level = errUpstreamAuthRejected, "upstream proxy rejected authentication", slog.LevelError
 	}
 	slog.Log(context.Background(), level, message,
 		"error", err, "error_type", pe.errorType,
