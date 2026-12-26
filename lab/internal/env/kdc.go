@@ -304,6 +304,16 @@ func (k *KDC) count(kind string) (int, error) {
 // ASReqs counts AS_REQ lines seen in the KDC log so far.
 func (k *KDC) ASReqs() (int, error) { return k.count("AS_REQ") }
 
+// LogTail returns the last n lines of the KDC log, to explain a wrong count.
+func (k *KDC) LogTail(n int) string {
+	data, err := os.ReadFile(filepath.Join(k.Dir, "kdc.log"))
+	if err != nil {
+		return err.Error()
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	return strings.Join(lines[max(0, len(lines)-n):], " | ")
+}
+
 // TGSReqs counts TGS_REQ lines seen in the KDC log so far.
 func (k *KDC) TGSReqs() (int, error) { return k.count("TGS_REQ") }
 
