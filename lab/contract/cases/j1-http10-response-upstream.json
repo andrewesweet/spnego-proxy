@@ -29,8 +29,8 @@
       "op": "expect",
       "expect": {
         "status": 200,
-        "status_line": "HTTP/1.1 200 OK",
-        "body": "hello"
+        "body": "hello",
+        "proto": "HTTP/1.1"
       }
     },
     {

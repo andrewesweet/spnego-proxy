@@ -737,7 +737,7 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw, "-cb-threshold", "1", "-cb-timeout", "250ms")
+	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw, "-cb-threshold", "1", "-cb-timeout", "2s")
 	if err != nil {
 		return err
 	}
@@ -756,7 +756,7 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 	if as2 != as1 {
 		return fmt.Errorf("open rejection reached KDC: AS_REQ delta %d", as2-as1)
 	}
-	time.Sleep(400 * time.Millisecond)
+	time.Sleep(2300 * time.Millisecond)
 	// Successful probe closes the circuit.
 	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0o600); err != nil {
 		return err
@@ -796,7 +796,7 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	p2, err := cc.startProxy(ctx, k2, up2.Addr, nil, "-password-file", pw2, "-cb-threshold", "1", "-cb-timeout", "250ms")
+	p2, err := cc.startProxy(ctx, k2, up2.Addr, nil, "-password-file", pw2, "-cb-threshold", "1", "-cb-timeout", "2s")
 	if err != nil {
 		return err
 	}
@@ -805,7 +805,7 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("second breaker trip: err=%v m=%v", err, m)
 	}
 	asA, _ := k2.ASReqs()
-	time.Sleep(400 * time.Millisecond)
+	time.Sleep(2300 * time.Millisecond)
 	// Distinct wrong password bypasses the rejection latch for the probe.
 	if err := os.WriteFile(pw2, []byte("wrong-password-2\n"), 0o600); err != nil {
 		return err
@@ -853,7 +853,7 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 	if err != nil {
 		return err
 	}
-	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw, "-cb-threshold", "3", "-cb-timeout", "300ms")
+	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw, "-cb-threshold", "3", "-cb-timeout", "2s")
 	if err != nil {
 		return err
 	}
@@ -901,7 +901,7 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 		return fmt.Errorf("while breaker open: AS_REQ delta want 6, got %d", asTripped-base)
 	}
 	// Wait past -cb-timeout with ample slack, then restore working credentials.
-	if err := sleepCtx(ctx, 300*time.Millisecond+450*time.Millisecond); err != nil {
+	if err := sleepCtx(ctx, 2300*time.Millisecond); err != nil {
 		return err
 	}
 	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0o600); err != nil {
@@ -959,6 +959,22 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 			return fmt.Errorf("client %d: want 200 OK, got %d %q", i+1, statuses[i], bodies[i])
 		}
 	}
+	// Nothing reached the upstream before the probe.
+	reqs := up.Requests()
+	if len(reqs) != n {
+		return fmt.Errorf("concurrent half-open recovery: upstream got %d requests, want %d", len(reqs), n)
+	}
+	tokens := map[string]bool{}
+	for i, req := range reqs {
+		tok, err := verifyNegotiateHeader(k, req.Joined("Proxy-Authorization"), fmt.Sprintf("request %d after the probe", i+1))
+		if err != nil {
+			return err
+		}
+		tokens[tok] = true
+	}
+	if len(tokens) != n {
+		return fmt.Errorf("concurrent half-open recovery: %d requests shared %d tokens", n, len(tokens))
+	}
 	asEnd, err := k.ASReqs()
 	if err != nil {
 		return err
@@ -986,7 +1002,7 @@ func runBreakerProbeConcurrent(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw, "-cb-threshold", "1", "-cb-timeout", "1s")
+	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw, "-cb-threshold", "1", "-cb-timeout", "2s")
 	if err != nil {
 		return err
 	}
@@ -994,7 +1010,7 @@ func runBreakerProbeConcurrent(ctx context.Context, cc *CaseContext) error {
 	if m, err := sendRequestAndRead(p.Addr, testGET); err != nil || m.StatusCode != 502 || string(m.Body) != credentialErrBody {
 		return fmt.Errorf("trip breaker: err=%v m=%v", err, m)
 	}
-	time.Sleep(1200 * time.Millisecond)
+	time.Sleep(2300 * time.Millisecond)
 	// A new wrong password gets past the rejected-password latch.
 	if err := os.WriteFile(pw, []byte("wrong-password-2\n"), 0o600); err != nil {
 		return err

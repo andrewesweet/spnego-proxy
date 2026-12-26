@@ -24,6 +24,7 @@ type ResponseExpect struct {
 	Status      *int           `json:"status,omitempty"`
 	StatusOneOf []int          `json:"status_one_of,omitempty"`
 	StatusLine  string         `json:"status_line,omitempty"`
+	Proto       string         `json:"proto,omitempty"`
 	Method      string         `json:"method,omitempty"`
 	Headers     []HeaderExpect `json:"headers,omitempty"`
 	Body        *string        `json:"body,omitempty"`
@@ -130,6 +131,9 @@ func RunClientSteps(ctx context.Context, proxyAddr string, steps []ClientStep, v
 	for i, st := range steps {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("client step %d (%s): context: %w", i+1, st.Op, err)
+		}
+		if st.Op == "send" {
+			vars.SentAt = time.Now()
 		}
 		if err := runClientStep(conn, br, st, vars, readTimeout, writeTimeout); err != nil {
 			return fmt.Errorf("client step %d (%s): %w", i+1, st.Op, err)
@@ -310,6 +314,9 @@ func checkResponse(m *Message, exp *ResponseExpect, vars Vars) error {
 		if m.StatusLine != want {
 			return fmt.Errorf("status line: want %q, got %q", want, m.StatusLine)
 		}
+	}
+	if proto, _, _ := strings.Cut(m.StatusLine, " "); exp.Proto != "" && proto != exp.Proto {
+		return fmt.Errorf("response protocol: want %q, got status line %q", exp.Proto, m.StatusLine)
 	}
 	if err := checkHeaders(m.Fields, exp.Headers, vars, "response headers"); err != nil {
 		return err

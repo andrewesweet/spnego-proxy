@@ -1,0 +1,72 @@
+{
+  "id": "c10-date-interim-direct",
+  "catalogue": "STD-C10",
+  "catches": "forwards an interim response without Date, or changes the Date that the server sent with it",
+  "flags": [
+    "-noproxy",
+    "*"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/upload"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 103 Early Hints\r\nDate: Tue, 15 Nov 1994 08:12:31 GMT\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n/upload"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/upload HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 103,
+        "headers": [
+          {
+            "name": "Date",
+            "count": 1,
+            "received_now": true
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 103,
+        "headers": [
+          {
+            "name": "Date",
+            "count": 1,
+            "value": "Tue, 15 Nov 1994 08:12:31 GMT"
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "Date",
+            "count": 1,
+            "received_now": true
+          }
+        ],
+        "body": "/upload"
+      }
+    }
+  ]
+}

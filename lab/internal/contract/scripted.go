@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net"
+	"net/http"
 	"regexp"
 	"strings"
 	"sync"
@@ -54,6 +55,8 @@ type HeaderExpect struct {
 	ValueRegex    string   `json:"value_regex,omitempty"`
 	Values        []string `json:"values,omitempty"`
 	Count         *int     `json:"count,omitempty"`
+	// ReceivedNow wants the time at which the proxy received the message.
+	ReceivedNow bool `json:"received_now,omitempty"`
 }
 
 // Vars are runtime placeholders substituted into case bytes and assertions.
@@ -62,6 +65,7 @@ type Vars struct {
 	UpstreamPort string
 	TargetPort   string
 	ProxyAddr    string
+	SentAt       time.Time // when the client sent its last bytes
 }
 
 func (v Vars) expand(s string) string {
@@ -160,6 +164,11 @@ func (h HeaderExpect) check(fields []HeaderField, vars Vars) error {
 			return fmt.Errorf("header %s: want regex %q, got %q", h.Name, h.ValueRegex, joined)
 		}
 	}
+	if h.ReceivedNow {
+		if err := checkReceivedNow(joined, vars.SentAt, time.Now()); err != nil {
+			return fmt.Errorf("header %s: %w", h.Name, err)
+		}
+	}
 	if len(h.Values) > 0 {
 		if len(got) != len(h.Values) {
 			return fmt.Errorf("header %s: want ordered field-line values %q, got %q", h.Name, h.Values, got)
@@ -172,6 +181,19 @@ func (h HeaderExpect) check(fields []HeaderField, vars Vars) error {
 	}
 	if h.Present == nil && !h.Absent && h.Value == nil && h.ValueContains == "" && h.ValuePrefix == "" && h.ValueSuffix == "" && h.ValueRegex == "" && len(h.Values) == 0 && h.Count == nil && len(got) == 0 {
 		return fmt.Errorf("header %s: want present, got absent", h.Name)
+	}
+	return nil
+}
+
+// checkReceivedNow wants an IMF-fixdate between the two times. The date has
+// whole seconds, so it may be up to one second early.
+func checkReceivedNow(value string, from, to time.Time) error {
+	date, err := http.ParseTime(value)
+	if err != nil || date.Format(http.TimeFormat) != value {
+		return fmt.Errorf("want an IMF-fixdate, got %q", value)
+	}
+	if date.Before(from.Add(-time.Second)) || date.After(to.Add(time.Second)) {
+		return fmt.Errorf("want a time from %s to %s, got %q", from.UTC().Format(time.TimeOnly), to.UTC().Format(time.TimeOnly), value)
 	}
 	return nil
 }
