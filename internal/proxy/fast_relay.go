@@ -110,7 +110,11 @@ func (s *ClientSession) sendFastRequest(fr fastRequest) error {
 	if _, err := s.proxyConn.Conn.Write(out); err != nil {
 		return err
 	}
-	return copyExactly(s.proxyConn.Conn, s.reqReader, fr.bodyLen-int64(len(part)))
+	rest, err := spliceBody(s.proxyConn.Conn, s.conn, fr.bodyLen-int64(len(part)), 0)
+	if err != nil {
+		return err
+	}
+	return copyExactly(s.proxyConn.Conn, s.reqReader, rest)
 }
 
 // sendFastResponse writes the response whose rewritten head, without the empty
@@ -126,8 +130,12 @@ func (s *ClientSession) sendFastResponse(out []byte, bodyLen int64) bool {
 	out = append(out, part...)
 	_, _ = s.upstreamReader.Discard(len(part))
 	_, err := s.conn.Write(out)
+	rest := bodyLen - int64(len(part))
 	if err == nil {
-		err = copyExactly(s.conn, s.upstreamReader, bodyLen-int64(len(part)))
+		rest, err = spliceBody(s.conn, s.proxyConn.Conn, rest, s.cfg.ResponseTimeout)
+	}
+	if err == nil {
+		err = copyExactly(s.conn, s.upstreamReader, rest)
 	}
 	if err != nil {
 		logForwardError(err, s.proxyConn.RemoteAddr(), s.conn.RemoteAddr())

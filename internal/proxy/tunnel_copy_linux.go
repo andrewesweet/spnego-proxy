@@ -26,6 +26,10 @@ type socketCopier struct {
 	n       int
 	errno   syscall.Errno
 	mayWait bool // writeOnce may wait, because the write deadline is set
+
+	splicer *splicer // nil until the first bulk transfer
+	bulk    bool     // the last read filled the buffer
+	noPipe  bool     // splicing failed
 }
 
 // newSocketCopier returns nil if the connections are not both plain TCP or the
@@ -72,27 +76,86 @@ func (c *socketCopier) copy() error {
 			}
 			armed = true
 		}
-		if err := c.srcRaw.Read(c.readOnce); err != nil {
-			if isTimeoutError(err) {
-				armed = false
-				continue
-			}
+		n, err := c.step()
+		switch {
+		case errors.Is(err, os.ErrDeadlineExceeded) && len(c.held) == 0 && !c.holdsPipe():
+			armed = false // the wait for the source ended; ask the clock
+		case err != nil:
 			return err
-		}
-		if c.errno != 0 {
-			return os.NewSyscallError("read", c.errno)
-		}
-		if c.n == 0 {
+		case n == 0:
 			return nil
 		}
-		c.clock.touch()
-		err := c.flush()
-		copyBufPool.Put(c.buf)
-		c.buf, c.held = nil, nil
+	}
+}
+
+// step waits for bytes and forwards them. It returns 0 at the end of the stream.
+func (c *socketCopier) step() (int, error) {
+	if c.bulk {
+		return c.splice()
+	}
+	if err := c.srcRaw.Read(c.readOnce); err != nil {
+		return 0, err
+	}
+	if c.errno != 0 {
+		return 0, os.NewSyscallError("read", c.errno)
+	}
+	if c.n == 0 {
+		return 0, nil
+	}
+	n := c.n
+	c.bulk = n == len(*c.buf) && !c.noPipe
+	c.clock.touch()
+	err := c.flush()
+	copyBufPool.Put(c.buf)
+	c.buf = nil
+	return n, err
+}
+
+// splice is step for bulk transfers.
+func (c *socketCopier) splice() (int, error) {
+	if c.splicer == nil {
+		c.splicer = newSplicer(c.dstRaw, c.srcRaw)
+	}
+	n, err := c.splicer.take(splicePipeSize)
+	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) && !isExpectedCloseError(err) {
+		c.bulk, c.noPipe = false, true
+		return c.step()
+	}
+	if err != nil || n == 0 {
+		return 0, err
+	}
+	c.bulk = n >= spliceWorthwhile
+	c.clock.touch()
+	for c.splicer.held > 0 {
+		c.splicer.mayWait = c.mayWait
+		given, err := c.splicer.give()
 		if err != nil {
-			return err
+			return 0, err
+		}
+		if err := c.wrote(given); err != nil {
+			return 0, err
 		}
 	}
+	return n, nil
+}
+
+func (c *socketCopier) holdsPipe() bool { return c.splicer != nil && c.splicer.held > 0 }
+
+// wrote records that the destination took n bytes. If it took none, the next
+// write waits, and the peer has the whole idle timeout to take something.
+func (c *socketCopier) wrote(n int) error {
+	var deadline time.Time
+	switch {
+	case n == 0:
+		deadline = time.Now().Add(c.clock.timeout)
+	case !c.mayWait:
+		c.clock.touch()
+		return nil
+	default:
+		c.clock.touch()
+	}
+	c.mayWait = n == 0
+	return c.dst.SetWriteDeadline(deadline)
 }
 
 // read is called when the source may have bytes. It reports false to be called
@@ -109,33 +172,22 @@ func (c *socketCopier) read(fd uintptr) bool {
 	return c.errno != syscall.EAGAIN
 }
 
-// flush writes what is held. The peer has the whole idle timeout to take the
-// next bytes.
+// flush writes what is held.
 func (c *socketCopier) flush() error {
 	for len(c.held) > 0 {
 		if err := c.dstRaw.Write(c.writeOnce); err != nil {
 			return err
 		}
-		if c.errno == syscall.EAGAIN { // only if it may not wait
-			if err := c.dst.SetWriteDeadline(time.Now().Add(c.clock.timeout)); err != nil {
-				return err
-			}
-			c.mayWait = true
-			continue
-		}
-		if c.errno != 0 {
+		switch {
+		case c.errno == syscall.EAGAIN: // only if it may not wait
+		case c.errno != 0:
 			return os.NewSyscallError("write", c.errno)
-		}
-		if c.n == 0 {
+		case c.n == 0:
 			return io.ErrNoProgress
 		}
 		c.held = c.held[c.n:]
-		c.clock.touch()
-		if c.mayWait {
-			c.mayWait = false
-			if err := c.dst.SetWriteDeadline(time.Time{}); err != nil {
-				return err
-			}
+		if err := c.wrote(c.n); err != nil {
+			return err
 		}
 	}
 	return nil
