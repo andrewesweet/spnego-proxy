@@ -136,6 +136,8 @@ pub struct Session {
     request: Option<Request> = .None
     token: str = ""
     response: Option<Head> = .None
+    /// The current request is a HEAD, so nothing that answers it has a body.
+    to_head: bool = false
     upload: Body
     download: Body
     answered: bool = false
@@ -174,7 +176,7 @@ enum Turn {
 }
 
 /// Goes as far as the buffered bytes allow.
-pub fn Session.drive(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Need needs { Log } {
+pub fn Session.drive(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Need needs { Log, std.sys.Clock } {
     loop {
         let turn: Turn = match s.phase {
             .Head => s.on_head(cfg, stopping, now),
@@ -305,7 +307,7 @@ fn Session.begin_closing(mut s: Session, now: u64) {
 
 /// Answers with an error, which always ends the client connection.
 pub fn Session.refuse(mut s: Session, reply: Reply, now: u64) {
-    reply.write(mut s.client.tx)
+    reply.write(s.to_head, mut s.client.tx)
     s.begin_closing(now)
 }
 
@@ -358,6 +360,7 @@ fn Session.on_head(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Tur
         s.begin_closing(now)
         return .Again
     }
+    s.to_head = std.bytes.starts_with(s.client.rx.view_of(), "HEAD ")
     let read = try read_request(s.client.rx.view_range(0, end))
     s.client.rx.consume(end)
     s.scanned = 0
@@ -614,7 +617,7 @@ fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, st
     s.mark = now
 }
 
-fn Session.on_exchange(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Turn needs { Log } {
+fn Session.on_exchange(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Turn needs { Log, std.sys.Clock } {
     if !s.upload.done && !s.server.broken {
         if !s.client.rx.is_empty() && s.server.has_room() {
             let taken = s.upload.relay(s.client.rx.view_of(), mut s.server.tx) catch {
@@ -634,7 +637,7 @@ fn Session.on_exchange(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
 }
 
 /// Reads one interim or final response head from the server.
-fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Turn needs { Log } {
+fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Turn needs { Log, std.sys.Clock } {
     let end = match head_end(s.server.rx.view_of(), s.scanned) {
         .Some(n) => {
             if n > MAX_HEAD { return s.bad_response(.UnparseableResponse, "response head too large", cfg, now) }
@@ -658,11 +661,12 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
     }
     s.server.rx.consume(end)
     s.scanned = 0
-    let (minor, connect, to_head): (u8, bool, bool) = match s.request {
-        .Some(r) => (r.head.minor, r.target.form is .Authority, r.head.method_is("HEAD")),
-        .None => (1, false, false),
+    if head.status == 101 { return s.bad_response(.UnparseableResponse, "unsolicited 101 response", cfg, now) }
+    let (minor, connect): (u8, bool) = match s.request {
+        .Some(r) => (r.head.minor, r.target.form is .Authority),
+        .None => (1, false),
     }
-    if head.status < 200 && head.status != 101 {
+    if head.status < 200 {
         if head.status == 100 { s.invited = true }
         if minor == 1 { write_interim(head, cfg.pseudonym, mut s.client.tx) }
         return .Again
@@ -676,15 +680,18 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
         s.mark = now
         return .Again
     }
-    let framing = head.response_framing(to_head) catch {
+    let framing = head.response_framing(s.to_head) catch {
         FramingError.BadLength => return s.bad_response(.BadContentLength, "invalid Content-Length in upstream response", cfg, now),
         FramingError.BadCoding => return s.bad_response(.UnparseableResponse, "unsupported transfer encoding", cfg, now),
     }
     if framing is .Chunked && head.count("content-length") > 0 { log_conflict("response", head) }
     // An answer that overtakes its request may leave the rest of it unread.
     let early = !s.upload.done || s.server.waiting() > 0
-    if head.wants_close() || framing is .UntilClose || early || head.status == 101 || stopping { s.keep = false }
-    let how = Homeward { pseudonym: cfg.pseudonym.clone(), framing, to_head, rechunk: minor == 1, close: !s.keep }
+    if head.wants_close() || framing is .UntilClose || early || stopping { s.keep = false }
+    let how = Homeward {
+        pseudonym: cfg.pseudonym.clone(), framing, to_head: s.to_head, rechunk: minor == 1, close: !s.keep
+        received: .Some(std.sys.Clock.wall())
+    }
     write_response(head, how, mut s.client.tx)
     s.download = Body.new(framing, minor == 1)
     s.response = .Some(head)

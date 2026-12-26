@@ -153,9 +153,12 @@ test "every reply writes its exact contract bytes" {
         let body = "spnego-proxy error: ${c.token}\n\n${c.message}\n\nSuggested action: ${c.action}\n"
         let expected = "HTTP/1.1 ${c.status}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=${c.token}${c.detail}\r\n\r\n${body}"
         let out = std.bytes.Bytes.new()
-        c.reply.write(mut out)
+        c.reply.write(false, mut out)
         let got = out.to_str()?
         assert got == expected
+        let bare = std.bytes.Bytes.new()
+        c.reply.write(true, mut bare)
+        assert "${bare.to_str()?}$body" == expected
         assert !got.contains("Via:")
         assert !got.contains("Date:")
     }
