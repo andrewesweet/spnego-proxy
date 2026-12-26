@@ -66,6 +66,7 @@ func TestParseFlagsDefaults(t *testing.T) {
 		{"drain-timeout", c.DrainTimeout, 30 * time.Second},
 		{"keepalive", c.KeepAlive, 30 * time.Second},
 		{"idle-timeout", c.IdleTimeout, 5 * time.Minute},
+		{"response-timeout", c.ResponseTimeout, 5 * time.Minute},
 		{"max-conns", c.MaxConns, 512},
 		{"connect-ports", c.ConnectPorts, "443"},
 		{"allowed-ips", c.AllowedIPs, ""},

@@ -56,19 +56,22 @@ type ForwardingConfig struct {
 
 // Config groups the non-connection parameters for handleClient.
 type Config struct {
-	Upstream     string
-	Provider     TokenProvider
-	Pseudonym    string
-	DialTimeout  time.Duration
-	ReadTimeout  time.Duration
-	KeepAlive    time.Duration
-	IdleTimeout  time.Duration
-	MaxConns     int // concurrent client connections; 0 or less means no limit
-	ConnectPorts []string
-	AllowedIPs   []*net.IPNet
-	NoProxy      *NoProxyMatcher
-	Forwarding   ForwardingConfig
-	UpstreamTLS  UpstreamTLSConfig
+	Upstream    string
+	Provider    TokenProvider
+	Pseudonym   string
+	DialTimeout time.Duration
+	ReadTimeout time.Duration
+	KeepAlive   time.Duration
+	IdleTimeout time.Duration
+	// ResponseTimeout limits each wait for the next bytes of a response from
+	// the upstream proxy or a direct target; 0 or less means no limit.
+	ResponseTimeout time.Duration
+	MaxConns        int // concurrent client connections; 0 or less means no limit
+	ConnectPorts    []string
+	AllowedIPs      []*net.IPNet
+	NoProxy         *NoProxyMatcher
+	Forwarding      ForwardingConfig
+	UpstreamTLS     UpstreamTLSConfig
 }
 
 // TokenProvider acquires SPNEGO tokens for proxy authentication.

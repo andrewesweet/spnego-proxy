@@ -40,6 +40,6 @@ type ClientSession struct {
 
 	reqReader *headReader
 
-	proxyConn      net.Conn
+	proxyConn      *responseConn
 	upstreamReader *headReader
 }

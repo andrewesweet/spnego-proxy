@@ -49,14 +49,15 @@ func (e *proxyError) body() string {
 
 // RFC 9209 Proxy-Status error type tokens.
 const (
-	errorTypeConnectionTimeout    = "connection_timeout"
-	errorTypeConnectionRefused    = "connection_refused"
-	errorTypeConnectionTerminated = "connection_terminated"
-	errorTypeProxyInternalError   = "proxy_internal_error"
-	errorTypeHTTPRequestError     = "http_request_error"
-	errorTypeProxyLoopDetected    = "proxy_loop_detected"
-	errorTypeHTTPProtocolError    = "http_protocol_error"
-	errorTypeHTTPRequestDenied    = "http_request_denied"
+	errorTypeConnectionTimeout     = "connection_timeout"
+	errorTypeConnectionReadTimeout = "connection_read_timeout"
+	errorTypeConnectionRefused     = "connection_refused"
+	errorTypeConnectionTerminated  = "connection_terminated"
+	errorTypeProxyInternalError    = "proxy_internal_error"
+	errorTypeHTTPRequestError      = "http_request_error"
+	errorTypeProxyLoopDetected     = "proxy_loop_detected"
+	errorTypeHTTPProtocolError     = "http_protocol_error"
+	errorTypeHTTPRequestDenied     = "http_request_denied"
 )
 
 // Pre-defined proxy errors for each scenario the proxy can encounter.
@@ -72,6 +73,12 @@ var (
 		errorType:  errorTypeConnectionRefused,
 		message:    "The upstream proxy refused the connection.",
 		action:     "Verify the upstream proxy is running and listening on the configured address. Check firewall rules and network connectivity.",
+	}
+	errResponseWaitExpired = &proxyError{
+		statusCode: http.StatusGatewayTimeout,
+		errorType:  errorTypeConnectionReadTimeout,
+		message:    "The proxy timed out waiting for a response.",
+		action:     "Retry the request. If the server is known to be slow to answer, raise -response-timeout.",
 	}
 	errTokenAcquisition = &proxyError{
 		statusCode: http.StatusBadGateway,
@@ -218,6 +225,8 @@ func classifyResponseError(err error) (pe *proxyError, message string, level slo
 		return errMalformedResponseHeader, "malformed upstream response header", slog.LevelError
 	case errors.Is(err, errUpstreamRejectedAuth):
 		return errUpstreamAuthRejected, "upstream proxy rejected authentication", slog.LevelError
+	case errors.Is(err, errResponseTimeout):
+		return errResponseWaitExpired, "timed out waiting for the upstream response", slog.LevelError
 	default:
 		return errUnparseableResponse, "unparseable upstream response", slog.LevelWarn
 	}

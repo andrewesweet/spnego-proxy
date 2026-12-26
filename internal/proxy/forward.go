@@ -346,10 +346,11 @@ func (s *ClientSession) readNextRequest(iter int) *http.Request {
 func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 	injectForwardingHeaders(req, s.clientAddr, s.cfg.Forwarding)
 	if s.proxyConn == nil {
-		s.proxyConn = s.dialAndAuthUpstream(req)
-		if s.proxyConn == nil {
+		conn := s.dialAndAuthUpstream(req)
+		if conn == nil {
 			return false
 		}
+		s.proxyConn = newResponseConn(conn, s.cfg.ResponseTimeout)
 		s.upstreamReader = newHeadReader(s.proxyConn)
 	}
 	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
@@ -407,7 +408,7 @@ func (s *ClientSession) tunnelViaUpstream(req *http.Request) {
 		return
 	}
 
-	handleConnectTunnel(s.conn, proxyConn, s.reqReader.Reader, req, s.cfg.Pseudonym, s.clientAddr, s.cfg.IdleTimeout)
+	handleConnectTunnel(s.conn, proxyConn, s.reqReader.Reader, req, s.cfg.Pseudonym, s.clientAddr, s.cfg.IdleTimeout, s.cfg.ResponseTimeout)
 }
 
 // writeResponse relays one response to the client.
@@ -424,9 +425,23 @@ func (s *ClientSession) writeResponse(resp *http.Response) error {
 		resp.Close = true
 	default:
 	}
-	err := resp.Write(s.conn)
+	err := relayResponse(s.conn, resp)
 	// Write has already closed the body when it succeeded; this close only
 	// releases it on the error path.
 	_ = resp.Body.Close()
+	return err
+}
+
+// relayResponse writes resp to the client. When the server stops part-way
+// through a body that only the end of the connection delimits, an orderly
+// close would make the message look complete (RFC 9112 §8), so the client
+// connection is reset instead.
+func relayResponse(conn net.Conn, resp *http.Response) error {
+	endsWithConnection := resp.ContentLength < 0 && len(resp.TransferEncoding) == 0
+	err := resp.Write(conn)
+	if tc, ok := conn.(*net.TCPConn); ok && err != nil && endsWithConnection {
+		_ = tc.SetLinger(0)
+		_ = tc.Close()
+	}
 	return err
 }

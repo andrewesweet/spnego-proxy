@@ -120,6 +120,7 @@ All flags:
 | `-user` | Kerberos username (triggers password-based auth on macOS) | Password mode only |
 | `-realm` | Kerberos realm | Password mode only |
 | `-password-file` | Path to password file (prompts if omitted); see [Password handling](#password-handling) and [Kerberos account lockout protection](#kerberos-account-lockout-protection) | No |
+| `-response-timeout` | Longest wait for the next bytes of a response; `0` disables it (default: `5m`); see [Response timeout](#response-timeout) | No |
 | `-cb-threshold` | Consecutive token acquisition failures before the circuit breaker opens; 1–4294967295 (default: `3`) | No |
 | `-cb-timeout` | Circuit breaker cooldown; must be greater than zero (default: `30s`) | No |
 
@@ -239,6 +240,20 @@ drains small amounts of data, as described in
 If this prevents the kernel from accepting more bytes for longer than
 `-idle-timeout`, the proxy treats it as inactivity and closes the tunnel,
 even if the remote application continues reading.
+
+### Response timeout
+
+`-response-timeout` (default `5m`, `0` disables it) limits how long the proxy
+waits for the next bytes of a response, from the upstream proxy or from a
+`-noproxy` target. It covers plain requests and the answer to a `CONNECT`.
+Every byte received restarts the wait, so a long download is not cut off.
+Time spent sending the request or waiting for a slow client does not count.
+
+If no response head arrives in time, the client gets a `504` with
+`Proxy-Status: spnego-proxy; error=connection_read_timeout`. If the server
+stalls later, in the body, the proxy closes both connections and the client
+sees an incomplete message. An established tunnel is governed by
+`-idle-timeout` alone.
 
 ### Upstream TLS
 

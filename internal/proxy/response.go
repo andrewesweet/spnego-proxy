@@ -274,7 +274,7 @@ func relayInterimResponse(client net.Conn, req *http.Request, resp *http.Respons
 // exchangeRequest reads responses while an Expect upload is being written, so
 // a client waiting for 100 Continue can receive it before sending its body.
 // Other requests retain the synchronous write-before-read path.
-func exchangeRequest(client, upstream net.Conn, req *http.Request, writeRequest func() error, readOne func() (*http.Response, error)) (resp *http.Response, requestWriteErr, clientWriteErr, err error) {
+func exchangeRequest(client net.Conn, upstream *responseConn, req *http.Request, writeRequest func() error, readOne func() (*http.Response, error)) (resp *http.Response, requestWriteErr, clientWriteErr, err error) {
 	expectContinue := false
 	for _, value := range req.Header.Values("Expect") {
 		for token := range strings.SplitSeq(value, ",") {
@@ -292,12 +292,14 @@ func exchangeRequest(client, upstream net.Conn, req *http.Request, writeRequest 
 		return
 	}
 
+	upstream.startUpload(req)
 	written := make(chan error, 1)
 	go func() {
 		writeErr := writeRequest()
+		upstream.uploadDone()
 		if writeErr != nil {
 			// Wake a response read if the upload fails without a response.
-			_ = upstream.SetReadDeadline(time.Now())
+			upstream.abortRead()
 		}
 		written <- writeErr
 	}()
@@ -328,7 +330,7 @@ func exchangeRequest(client, upstream net.Conn, req *http.Request, writeRequest 
 		}
 	}
 	// A failed/cancelled upload must not prevent reading an early final body.
-	_ = upstream.SetReadDeadline(time.Time{})
+	upstream.resumeRead()
 	if resp != nil && requestWriteErr != nil {
 		// Preserve an early final response, but never reuse its incomplete
 		// request stream, even if the upload failed before we could cancel it.
@@ -358,6 +360,9 @@ func readThroughInterim(client net.Conn, req *http.Request, readOne func() (*htt
 		}
 		if !isInterimResponse(resp) {
 			return resp, nil, nil
+		}
+		if body, ok := req.Body.(*uploadBody); ok && resp.StatusCode == http.StatusContinue {
+			body.conn.bodyExpected.Store(true)
 		}
 		if werr := relayInterimResponse(client, req, resp); werr != nil {
 			return nil, werr, nil

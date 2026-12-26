@@ -98,19 +98,20 @@ func (s *ClientSession) logDirectError(what string, err error, target string) {
 // not authorised for while letting one client connection carry requests for
 // many hosts.
 func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
-	targetConn, target, err := dialDirect(req.Host, s.cfg.DialTimeout)
+	conn, target, err := dialDirect(req.Host, s.cfg.DialTimeout)
 	if err != nil {
 		s.handleDialError(err, target, "HTTP")
 		return nil, false
 	}
-	defer func() { _ = targetConn.Close() }()
+	defer func() { _ = conn.Close() }()
 
 	if s.cfg.KeepAlive > 0 {
 		enableKeepAlive(s.conn, s.cfg.KeepAlive)
-		enableKeepAlive(targetConn, s.cfg.KeepAlive)
+		enableKeepAlive(conn, s.cfg.KeepAlive)
 	}
 
 	boundHost := req.Host
+	targetConn := newResponseConn(conn, s.cfg.ResponseTimeout)
 	upstreamReader := newHeadReader(targetConn)
 
 	for iter := 0; ; iter++ {
@@ -179,7 +180,7 @@ func (s *ClientSession) nextDirectRequest(boundHost, target string, iter int) (r
 // reports whether both connections may be reused for a further request;
 // false means the connection must be closed, either because of an error or
 // because a side signalled close.
-func (s *ClientSession) relayDirect(req *http.Request, targetConn net.Conn, upstreamReader *headReader, target string, iter int) bool {
+func (s *ClientSession) relayDirect(req *http.Request, targetConn *responseConn, upstreamReader *headReader, target string, iter int) bool {
 	slog.Debug("noproxy HTTP response forwarding start", "target", target, "client_addr", s.clientAddr, "iter", iter)
 	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, targetConn, req, func() error {
 		// Write request in origin form (not proxy form).

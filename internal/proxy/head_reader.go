@@ -36,7 +36,11 @@ func newHeadReader(conn io.Reader) *headReader {
 
 // readResponse parses the next response.
 func (r *headReader) readResponse(req *http.Request) (*http.Response, error) {
-	removed := r.prepareHead(true)
+	removed, err := r.prepareHead(true)
+	if err != nil && !errors.Is(err, io.EOF) {
+		// net/http would parse the part that arrived and hide the error.
+		return nil, err
+	}
 	resp, err := http.ReadResponse(r.Reader, req)
 	if err != nil {
 		return nil, err
@@ -47,7 +51,7 @@ func (r *headReader) readResponse(req *http.Request) (*http.Response, error) {
 
 // readRequest parses the next request.
 func (r *headReader) readRequest() (*http.Request, error) {
-	removed := r.prepareHead(false)
+	removed, _ := r.prepareHead(false) // net/http meets the error again
 	req, err := http.ReadRequest(r.Reader)
 	if err != nil {
 		return nil, err
@@ -72,13 +76,14 @@ func (f removedFields) restore(header http.Header, transferEncoding []string) {
 
 // prepareHead reads the next message head, rejoins folded field lines
 // (RFC 9112 §5.2), in a response removes whitespace between a field name and
-// its colon, and puts the result back in front of the unread bytes. A read
-// error or a start line that is not HTTP is left for net/http to report.
-func (r *headReader) prepareHead(response bool) (removed removedFields) {
+// its colon, and puts the result back in front of the unread bytes, also after a
+// read error. A start line that is not HTTP is left for net/http to report.
+func (r *headReader) prepareHead(response bool) (removed removedFields, err error) {
 	var head []byte
 	lineStart := 0
 	for n := 0; ; n++ {
-		line, err := r.readLine()
+		var line []byte
+		line, err = r.readLine()
 		if n > 1 && isFolded(line) && bytes.IndexByte(head[lineStart:], ':') >= 0 {
 			head = append(trimEOL(head), ' ')
 			line = bytes.TrimLeft(line, " \t")
@@ -105,7 +110,7 @@ func (r *headReader) prepareHead(response bool) (removed removedFields) {
 		}
 	}
 	r.unread(head)
-	return removed
+	return removed, err
 }
 
 // readLine returns a copy of the next line with its line ending, or the bytes
