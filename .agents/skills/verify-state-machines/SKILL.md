@@ -1,6 +1,6 @@
 ---
 name: verify-state-machines
-description: "Re-run the TLA+ model checks that formal/ holds for spnego-proxy's concurrent state machines: the keep-alive relay, the token circuit breaker, the CONNECT tunnel idle timeout, the accept loop and shutdown, the -noproxy direct loop, and the gokrb5 TGT session behind the breaker. Use after changing internal/proxy/forward.go, response.go, connect.go, tunnel_write.go, server.go, direct.go, circuit_breaker.go or auth_gokrb5.go, after changing a flag listed under 'When to run the checks', or when you need the shortest path through a state machine that breaks one of its promises."
+description: "Re-run the TLA+ model checks that formal/ holds for spnego-proxy's concurrent state machines: the keep-alive relay, the token circuit breaker, the CONNECT tunnel idle timeout, the accept loop and shutdown, the -noproxy direct loop, and the gokrb5 TGT session behind the breaker. Use after changing internal/proxy/forward.go, response.go, connect.go, tunnel_write.go, tunnel_copy_linux.go, server.go, direct.go, circuit_breaker.go or auth_gokrb5.go, after changing a flag listed under 'When to run the checks', or when you need the shortest path through a state machine that breaks one of its promises."
 ---
 
 # Verify the state machines
@@ -194,11 +194,11 @@ armed — in the code that is the shared tunnelClock, whose last touch can come
 from either half. `timeoutReArms` counts the deadlines that passed while the
 tunnel was not idle and were re-armed; `cutWhileFlowing` counts every cut.
 
-Covers `internal/proxy/connect.go` (`idleCopy`, `forwardHalf`,
-`forwardTunnel`, the `tunnelClock`), `internal/proxy/tunnel_write.go`
+Covers `internal/proxy/connect.go` (`idleCopy`, `tunnel.run`,
+`tunnel.forward`, the `tunnelClock`), `internal/proxy/tunnel_write.go`
 (`tunnelConn`, which re-arms the read deadline and arms a write deadline),
-`internal/proxy/forward.go` (`handleClientCtx`, which closes both connections
-after the tunnel returns), and the `-idle-timeout` help text in `cli.go`.
+`internal/proxy/tunnel_copy_linux.go` (`socketCopier`, which does both between
+two plain TCP sockets), and the `-idle-timeout` help text in `cli.go`.
 
 - `IdleCutOnlyWhenIdle` — a read deadline never cuts a direction, and never
   closes the tunnel, while the other direction moved data in that read window.
@@ -366,7 +366,7 @@ For the current user-facing contract, see
 | --- | --- |
 | m1 | `internal/proxy/forward.go`, `internal/proxy/response.go` |
 | m2 | `internal/proxy/circuit_breaker.go`, `internal/proxy/auth_gokrb5.go` (mutex only; cached TGT and password-rejection latch omitted), `internal/proxy/forward.go`, gobreaker v2.4.0 |
-| m3 | `internal/proxy/connect.go`, `internal/proxy/tunnel_write.go`, `internal/proxy/forward.go`, `cli.go` (`-idle-timeout`) |
+| m3 | `internal/proxy/connect.go`, `internal/proxy/tunnel_write.go`, `internal/proxy/tunnel_copy_linux.go`, `cli.go` (`-idle-timeout`) |
 | m4 | `internal/proxy/server.go`, `internal/proxy/forward.go`, `main.go` |
 | m5 | `internal/proxy/direct.go`, `internal/proxy/forward.go` |
 | m6 | `internal/proxy/circuit_breaker.go`, `internal/proxy/auth_gokrb5.go` (gokrb5 internals no longer covered) |
