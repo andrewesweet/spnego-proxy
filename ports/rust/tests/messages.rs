@@ -215,6 +215,7 @@ async fn a_response_without_a_body_ends_at_its_head() {
                 Some("gzip") => "200 OK\r\nTransfer-Encoding: gzip, chunked",
                 Some("204") => "204 No Content",
                 Some("304") => "304 Not Modified\r\nContent-Length: 5",
+                Some("304-gzip") => "304 Not Modified\r\nTransfer-Encoding: gzip, chunked",
                 _ => return ok(head),
             };
             format!("HTTP/1.1 {fields}\r\n\r\n").into_bytes()
@@ -222,12 +223,14 @@ async fn a_response_without_a_body_ends_at_its_head() {
         .await;
         let host = &route.host;
         let mut client = Wire::connect(route.proxy.addr).await;
-        for (method, path, status, length) in [
-            ("HEAD", "length", 200, Some("5")),
-            ("HEAD", "chunked", 200, None),
-            ("HEAD", "gzip", 200, None),
-            ("GET", "204", 204, None),
-            ("GET", "304", 304, Some("5")),
+        // A coding this proxy does not know is dropped, as RFC 9112 §6.1 lets any recipient do.
+        for (method, path, status, length, coding) in [
+            ("HEAD", "length", 200, Some("5"), None),
+            ("HEAD", "chunked", 200, None, Some("chunked")),
+            ("HEAD", "gzip", 200, None, None),
+            ("GET", "204", 204, None, None),
+            ("GET", "304", 304, Some("5"), None),
+            ("GET", "304-gzip", 304, None, None),
         ] {
             let request = format!("{method} http://{host}/{path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
             client.write_all(request.as_bytes()).await.expect("send");
@@ -238,6 +241,7 @@ async fn a_response_without_a_body_ends_at_its_head() {
             let head = common::parse_head(&head);
             assert_eq!(head.status(), status, "{path}");
             assert_eq!(head.header("Content-Length"), length, "{path}");
+            assert_eq!(head.header("Transfer-Encoding"), coding, "{path}");
 
             let next = format!("GET http://{host}/ HTTP/1.1\r\nHost: {host}\r\n\r\n");
             client.write_all(next.as_bytes()).await.expect("send");
