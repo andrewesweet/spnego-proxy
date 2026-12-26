@@ -1,7 +1,34 @@
 # Optimisation rounds (U8)
 
-Each language thread makes its own proxy faster and leaner. There are three rounds. The rules are the
-same for all three threads.
+Each language thread makes its own proxy faster and leaner. The exercise compares languages, not
+threads, so ideas are shared between rounds and each thread goes on until its gains run out. The rules
+are the same for all three threads.
+
+## When a thread stops
+
+- A thread stops after a round without a worthwhile gain, once it has answered every shared idea.
+- A gain is worthwhile when it is half of what wins the final race: 5 % on a headline metric, 12.5 % on a
+  p99. Its 95 % interval must exclude 1, and no other headline metric may be worse by as much.
+- The orchestrator measures this: the round's result against the one before, 12 paired blocks.
+- At least two rounds, because sharing starts in the second. At most six; then the operator decides.
+- A stopped thread starts again when another thread publishes an idea that it has not answered.
+- When all three have stopped, one last exchange lets them adopt shared ideas. It takes no new ones.
+
+The report shows gain against rounds, ideas and time for each language, and standings after round two,
+when all three have had the same number of rounds.
+
+## Sharing ideas
+
+- Round one is private. It shows what each language and its tools lead to without help.
+- After every round each thread hands in its list of ideas, failed ones included. The orchestrator
+  publishes one list: the technique, what it changed and by how much, and the system features it needs.
+  It holds no code and no link to another thread's work.
+- Each thread answers every idea on the list with evidence: adopted, already had it, tried without a
+  gain, or not practical in this language.
+- An answer to a shared idea does not use up the round's allowance.
+- For an adopted idea `LOG.md` records the gain, the time it took, the lines changed and any `unsafe` or
+  C. The same idea in three languages is a direct comparison of them.
+- Facts about the lab, Linux and the shared Kerberos library go to all threads at once.
 
 ## Budget
 
@@ -26,8 +53,7 @@ same for all three threads.
 8. The final race also uses workloads that nobody in the threads has seen. A gain that vanishes there is
    reported as tuned to the benchmark.
 
-A thread does not read the other threads' branches, pull requests or logs. The orchestrator publishes
-one table of standings after each round.
+A thread does not read the other threads' branches, pull requests or logs.
 
 ## Sharing one machine
 
@@ -56,5 +82,6 @@ Build the binary before and after the change, then race the two:
 
 ## At the end of a round
 
-One pull request into `lab/port-comparison` with a table of all ideas, kept and rejected: metric, before,
-after, interval. The orchestrator runs the gate, merges, measures all three and posts the standings.
+One pull request into `lab/port-comparison` with a table of all ideas, kept and rejected: technique,
+metric, before, after, interval, and what it needs from the system. The orchestrator runs the gate,
+merges, measures, and publishes the standings and the shared list.

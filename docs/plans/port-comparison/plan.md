@@ -325,9 +325,10 @@ thread files a minimal reproduction, and the report says Blood did not finish. T
 - [ ] Depends on: U6.
 - [ ] Change: the rules are in [optimise.md](optimise.md). Each thread works from its own profiles. One idea per commit, kept only if conformance
       still passes and a paired 6-block run shows the gain.
-- [ ] Budget: three rounds, and in each the same allowance for every thread: eight measured ideas and
-      the same agent effort. Unused ideas do not carry over. The orchestrator publishes one standings
-      table after each round, so threads see where they trail but not how the others got there.
+- [ ] Budget: eight measured ideas per round and the same agent effort for every thread. A thread stops
+      when a round brings no worthwhile gain, after two rounds at least and six at most. Ideas, not code,
+      are shared between rounds. The operator chose both rules on 26 December, because the exercise
+      compares languages and not threads.
 - [ ] Limits: no weaker validation, no fewer log lines at the default level, no detection of the lab.
       `unsafe`, FFI and C lines are allowed, counted and reported.
 
