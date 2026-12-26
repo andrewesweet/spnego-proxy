@@ -8,9 +8,9 @@ use std::time::Duration;
 use bytes::BytesMut;
 use spnego_proxy::error::ProxyError;
 use spnego_proxy::exchange::{Failure, Terms, exchange};
+use spnego_proxy::halves::Halves;
 use spnego_proxy::http::body::Framing;
 use spnego_proxy::http::head::Version;
-use spnego_proxy::halves::Halves;
 use spnego_proxy::splice::Socket;
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,

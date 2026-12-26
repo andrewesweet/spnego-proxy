@@ -1,12 +1,13 @@
 //! Reading messages from a connection and copying bodies between connections.
 
+use std::cell::RefCell;
 use std::future::poll_fn;
-use std::io;
+use std::io::{self, Write};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Instant, timeout_at};
 
 use super::body::{Decoder, Framing, Piece, may_trail};
@@ -207,6 +208,86 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
     }
 }
 
+/// How many bytes to collect before writing them.
+const GATHER: usize = 16 * 1024;
+/// How many unused buffers a thread keeps.
+const SPARE: usize = 16;
+
+thread_local! {
+    static BUFFERS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Collects small writes to a connection, so that a head goes out together with the first of its
+/// body. The buffer goes back to the thread for the next message.
+#[derive(Debug)]
+pub struct Gather<W> {
+    inner: W,
+    buf: Vec<u8>,
+}
+
+impl<W> Gather<W> {
+    pub fn new(inner: W) -> Self {
+        let buf = BUFFERS.with_borrow_mut(Vec::pop);
+        Self {
+            inner,
+            buf: buf.unwrap_or_else(|| Vec::with_capacity(GATHER)),
+        }
+    }
+
+    pub fn get_ref(&self) -> &W {
+        &self.inner
+    }
+
+    /// Where to append a message head.
+    pub fn head(&mut self) -> &mut Vec<u8> {
+        &mut self.buf
+    }
+}
+
+impl<W> Drop for Gather<W> {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        // One huge head should not take up memory for ever.
+        if buf.capacity() > 2 * GATHER {
+            return;
+        }
+        buf.clear();
+        BUFFERS.with_borrow_mut(|buffers| {
+            if buffers.len() < SPARE {
+                buffers.push(buf);
+            }
+        });
+    }
+}
+
+impl<W: AsyncWrite + Unpin> Gather<W> {
+    pub async fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        if self.buf.len() + data.len() <= GATHER {
+            self.buf.extend_from_slice(data);
+            return Ok(());
+        }
+        self.write_gathered().await?;
+        if data.len() < GATHER {
+            self.buf.extend_from_slice(data);
+            return Ok(());
+        }
+        self.inner.write_all(data).await
+    }
+
+    async fn write_gathered(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            self.inner.write_all(&self.buf).await?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    pub async fn flush(&mut self) -> io::Result<()> {
+        self.write_gathered().await?;
+        self.inner.flush().await
+    }
+}
+
 /// How a body is written out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Coding {
@@ -234,7 +315,7 @@ pub enum CopyError {
 pub async fn copy_body<R, W>(
     source: &mut Source<'_, R>,
     framing: Framing,
-    out: &mut BufWriter<W>,
+    out: &mut Gather<W>,
     coding: Coding,
 ) -> Result<(), CopyError>
 where
@@ -251,10 +332,10 @@ where
             Piece::End(trailers) => {
                 if let Coding::Chunked { trailers: keep } = coding {
                     let mut end = b"0\r\n".to_vec();
-                    for field in trailers.iter().filter(|f| keep && may_trail(&f.name)) {
-                        end.extend_from_slice(&field.name);
+                    for field in trailers.iter().filter(|f| keep && may_trail(f.name)) {
+                        end.extend_from_slice(field.name);
                         end.extend_from_slice(b": ");
-                        end.extend_from_slice(&field.value);
+                        end.extend_from_slice(field.value);
                         end.extend_from_slice(b"\r\n");
                     }
                     end.extend_from_slice(b"\r\n");
@@ -328,15 +409,14 @@ where
 }
 
 async fn write_data<W: AsyncWrite + Unpin>(
-    out: &mut BufWriter<W>,
+    out: &mut Gather<W>,
     data: &[u8],
     coding: Coding,
 ) -> io::Result<()> {
     if coding == Coding::Identity {
         return out.write_all(data).await;
     }
-    out.write_all(format!("{:x}\r\n", data.len()).as_bytes())
-        .await?;
+    let _ = write!(out.head(), "{:x}\r\n", data.len());
     out.write_all(data).await?;
     out.write_all(b"\r\n").await
 }

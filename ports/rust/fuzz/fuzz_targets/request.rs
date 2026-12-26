@@ -18,7 +18,7 @@ fuzz_target!(|data: &[u8]| {
     let clean = |bytes: &[u8]| !bytes.iter().any(|b| b"\r\n\0".contains(b));
     assert!(clean(&head.method) && clean(head.authority.as_str().as_bytes()));
     for field in head.fields.iter() {
-        assert!(clean(&field.name) && clean(&field.value) && !field.name.is_empty());
+        assert!(clean(field.name) && clean(field.value) && !field.name.is_empty());
         assert!(!field.name.iter().any(u8::is_ascii_whitespace));
     }
     let Ok(framing) = request_framing(&head) else {
@@ -48,7 +48,7 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(again.authority.as_str(), head.authority.as_str());
         assert_eq!(again.fields, head.fields);
         // The scheme is lost in origin-form.
-        if for_proxy || matches!(&head.target, Target::Resource { scheme, .. } if scheme == "http")
+        if for_proxy || matches!(&head.target, Target::Resource { scheme, .. } if **scheme == *b"http")
         {
             assert_eq!(again.target, head.target);
         }

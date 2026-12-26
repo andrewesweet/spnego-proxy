@@ -29,9 +29,7 @@ pub trait Halves: AsyncRead + AsyncWrite + Unpin + Sized {
     }
 }
 
-pub fn shared<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-) -> (Reader<'_, S>, Writer<'_, S>) {
+pub fn shared<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> (Reader<'_, S>, Writer<'_, S>) {
     let (read, write) = tokio::io::split(stream);
     (Reader::Shared(read), Writer::Shared(write))
 }

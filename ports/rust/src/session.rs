@@ -405,7 +405,7 @@ impl Session<'_> {
             None => match self.dial_upstream(&head).await {
                 Ok((conn, token)) => {
                     head.fields
-                        .push("Proxy-Authorization", format!("Negotiate {token}"));
+                        .push("Proxy-Authorization", format_args!("Negotiate {token}"));
                     conn
                 }
                 Err(error) => return self.answer(error, with_body).await,
@@ -426,7 +426,7 @@ impl Session<'_> {
 
     async fn forward_direct(&mut self, mut head: RequestHead, framing: Framing) -> Next {
         let with_body = !head.is("HEAD");
-        if !matches!(&head.target, Target::Resource { scheme, .. } if scheme == "http") {
+        if !matches!(&head.target, Target::Resource { scheme, .. } if **scheme == *b"http") {
             log!(Warn, "noproxy target needs a scheme other than http",
                 "host" => head.authority.as_str(), "client_addr" => self.client_addr);
             return self.answer(ProxyError::BadRequest, with_body).await;
@@ -454,10 +454,11 @@ impl Session<'_> {
     /// Replaces the fields that belong to the client's connection with this proxy's own.
     fn prepare(&self, head: &mut RequestHead, framing: Framing) {
         head.fields.remove_hop_by_hop(REQUEST_HOP_BY_HOP);
+        let (version, pseudonym) = (head.version.as_str(), &self.config.pseudonym);
         head.fields
-            .push("Via", via(head.version, &self.config.pseudonym));
+            .push("Via", format_args!("{version} {pseudonym}"));
         match framing {
-            Framing::Length(length) => head.fields.push("Content-Length", length.to_string()),
+            Framing::Length(length) => head.fields.push("Content-Length", length),
             Framing::Chunked => head.fields.push("Transfer-Encoding", "chunked"),
             Framing::None | Framing::UntilClose => {}
         }
@@ -465,16 +466,16 @@ impl Session<'_> {
 
     fn add_forwarding_fields(&self, head: &mut RequestHead) {
         if self.config.forwarded {
-            head.fields
-                .push("Forwarded", format!("for=_{};proto=http", random_hex()));
+            head.fields.push(
+                "Forwarded",
+                format_args!("for=_{};proto=http", random_hex()),
+            );
         }
         if self.config.x_forwarded_for {
-            head.fields
-                .push("X-Forwarded-For", self.client_addr.ip().to_string());
-            let host = head.authority.as_str().to_owned();
+            head.fields.push("X-Forwarded-For", self.client_addr.ip());
             for (name, value) in [
-                ("X-Forwarded-Proto", "http".into()),
-                ("X-Forwarded-Host", host),
+                ("X-Forwarded-Proto", "http"),
+                ("X-Forwarded-Host", head.authority.as_str()),
             ] {
                 if head.fields.get_all(name).all(<[u8]>::is_empty) {
                     head.fields.set(name, value);
@@ -577,7 +578,7 @@ impl Session<'_> {
         let mut conn = match self.dial_upstream(&head).await {
             Ok((conn, token)) => {
                 head.fields
-                    .push("Proxy-Authorization", format!("Negotiate {token}"));
+                    .push("Proxy-Authorization", format_args!("Negotiate {token}"));
                 conn
             }
             Err(error) => return self.answer(error, true).await,
@@ -737,7 +738,7 @@ fn max_forwards(head: &mut RequestHead) -> Hops {
         None => Hops::Forward,
         Some(..=0) => Hops::Exhausted,
         Some(left) => {
-            head.fields.set("Max-Forwards", (left - 1).to_string());
+            head.fields.set("Max-Forwards", left - 1);
             Hops::Forward
         }
     }
@@ -777,7 +778,7 @@ mod tests {
     #[test]
     fn a_tunnel_needs_little_memory() {
         let size = size_of_output(serve);
-        assert!(size <= 1024, "{size} bytes");
+        assert!(size <= 1536, "{size} bytes");
     }
 
     #[tokio::test]

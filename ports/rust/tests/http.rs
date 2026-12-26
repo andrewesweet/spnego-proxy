@@ -9,9 +9,9 @@ use spnego_proxy::http::head::{
     REQUEST_HOP_BY_HOP, RequestError, ResponseError, Target, parse_request, parse_response,
 };
 use spnego_proxy::http::wire::{
-    Coding, CopyError, Patience, Progress, ReadError, Source, copy_body,
+    Coding, CopyError, Gather, Patience, Progress, ReadError, Source, copy_body,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, duplex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::time::{Instant, sleep};
 
 fn request(fields: &str) -> Bytes {
@@ -251,7 +251,8 @@ async fn copy(
         let _ = far.write_all(&input).await;
     });
     let mut buf = BytesMut::new();
-    let mut out = BufWriter::new(Vec::new());
+    let mut written = Vec::new();
+    let mut out = Gather::new(&mut written);
     let result = copy_body(
         &mut Source::new(&mut near, &mut buf),
         framing,
@@ -265,7 +266,8 @@ async fn copy(
     }
     drop(near);
     sender.await.unwrap();
-    (out.into_inner(), left, result)
+    drop(out);
+    (written, left, result)
 }
 
 const TRAILERS: Coding = Coding::Chunked { trailers: true };
