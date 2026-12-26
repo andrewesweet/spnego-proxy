@@ -111,3 +111,30 @@ func TestS6ValidationRequiresBlockedWrites(t *testing.T) {
 		t.Fatalf("missing slow request: valid=%v reason=%q", row.Valid, row.InvalidReason)
 	}
 }
+
+func TestReportSaysWhenWindowsWasNotWatched(t *testing.T) {
+	opts := Options{Budget: 1, Blocks: 1, Scenarios: []string{"S1"}, WorkDir: "/tmp/lab-report"}
+	md := renderReport(opts, ".", "rev", map[string]string{}, map[string]float64{}, map[string]map[string]float64{}, nil, nil, nil, windowsReport{Note: "powershell.exe absent"})
+	if !strings.Contains(md, "not watched (powershell.exe absent)") {
+		t.Fatalf("report missing not-watched line:\n%s", md)
+	}
+	if !strings.Contains(md, "Windows load and free memory were not measured") {
+		t.Fatalf("report missing validation note:\n%s", md)
+	}
+}
+
+func TestReportWarnsWhenWindowsFreeMemoryIsLow(t *testing.T) {
+	opts := Options{Budget: 1, Blocks: 1, Scenarios: []string{"S1"}, WorkDir: "/tmp/lab-report"}
+	rows := []Row{{
+		Scenario: "S1", Contestant: "go", Valid: true, Discarded: false,
+		WindowsWatched: true, WindowsMinFreeBytes: 100 << 20,
+	}}
+	md := renderReport(opts, ".", "rev", map[string]string{}, map[string]float64{}, map[string]map[string]float64{}, nil, rows, nil,
+		windowsReport{Watched: true, SamplerCPU: 1, SamplerWall: 10 * time.Second})
+	if !strings.Contains(md, "WARNING: Windows free physical memory below 500 MiB") {
+		t.Fatalf("report missing low-memory warning:\n%s", md)
+	}
+	if rows[0].Discarded {
+		t.Fatal("low Windows free memory must not discard a row")
+	}
+}

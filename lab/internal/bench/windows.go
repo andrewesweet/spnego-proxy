@@ -76,7 +76,7 @@ public static class WinLoadSampler
                 cur[pid] = raw;
                 string lower = name.ToLowerInvariant();
                 if (lower == "idle" || lower == "_total") continue;
-                if (lower == "vmmem" || lower == "vmmemwsl" || lower.StartsWith("vmmemwsl#")) {
+                if (lower == "vmmem" || lower == "vmmemwsl" || lower.StartsWith("vmmemwsl#") || lower.StartsWith("vmmem#")) {
                     vm += delta;
                 } else if (pid == self) {
                     selfTicks += delta;
