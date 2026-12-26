@@ -10,7 +10,7 @@
 -		clientHost := extractHost(clientAddr)
 -		if !ipAllowed(net.ParseIP(clientHost), cfg.AllowedIPs) {
 -			slog.Warn("client IP not in allowlist", "client_addr", clientAddr)
--			writeHTTPError(conn, errClientDenied)
+-			writeHTTPError(conn, nil, errClientDenied)
 -			return
 -		}
 -	}
@@ -26,7 +26,7 @@
 +			clientHost := extractHost(s.clientAddr)
 +			if !ipAllowed(net.ParseIP(clientHost), s.cfg.AllowedIPs) {
 +				slog.Warn("client IP not in allowlist", "client_addr", s.clientAddr)
-+				writeHTTPError(s.conn, errClientDenied)
++				writeHTTPError(s.conn, req, errClientDenied)
 +				return
 +			}
 +		}
