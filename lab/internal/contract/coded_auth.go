@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -612,8 +613,11 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 	} else if tgs1-baseTGS != 1 {
 		return fmt.Errorf("first request: TGS_REQ lines want +1, got +%d", tgs1-baseTGS)
 	}
-	// Before the refresh point: no new AS exchange.
-	if err := sleepCtx(ctx, time.Until(tStart.Add(lifetime/6))); err != nil {
+	// Before the 5/6 refresh point: no new AS exchange. Sample close to the
+	// deadline so a proxy that refreshes early (for example at half the
+	// lifetime) is caught. Kerberos times have one-second granularity, so
+	// 22 s after the first login is safely before the 25 s refresh point.
+	if err := sleepCtx(ctx, time.Until(tStart.Add(22*time.Second))); err != nil {
 		return err
 	}
 	m, err = sendRequestAndRead(p.Addr, testGET)
@@ -826,6 +830,140 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 	asC, _ := k2.ASReqs()
 	if asC != asB {
 		return fmt.Errorf("after failing probe reopen: AS_REQ delta want 0, got %d", asC-asB)
+	}
+	return nil
+}
+
+// runBreakerProbeSuccessConcurrent checks the ruled half-open policy: callers
+// arriving while the probe runs wait for it, and when the probe succeeds every
+// caller succeeds with the single probe login shared between them.
+func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) error {
+	k, err := startFreshKDC(ctx)
+	if err != nil {
+		return err
+	}
+	defer k.Stop()
+	up, err := StartRecordingUpstream()
+	if err != nil {
+		return err
+	}
+	defer up.Close()
+	pw, err := copyPasswordFile(k, "wrong-password-1\n", 0o600)
+	if err != nil {
+		return err
+	}
+	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw, "-cb-threshold", "3", "-cb-timeout", "300ms")
+	if err != nil {
+		return err
+	}
+	defer p.Stop()
+	base, err := k.ASReqs()
+	if err != nil {
+		return err
+	}
+	// Distinct wrong passwords keep the rejection latch from hiding failures
+	// from the breaker, as in the other breaker cases.
+	for i := 0; i < 3; i++ {
+		if i > 0 {
+			if err := os.WriteFile(pw, []byte(fmt.Sprintf("wrong-password-%d\n", i+1)), 0o600); err != nil {
+				return err
+			}
+		}
+		m, err := sendRequestAndRead(p.Addr, testGET)
+		if err != nil {
+			return err
+		}
+		if m.StatusCode != 502 || string(m.Body) != credentialErrBody {
+			return fmt.Errorf("trip attempt %d: want 502 credential body, got %d %q", i+1, m.StatusCode, string(m.Body))
+		}
+		as, err := k.ASReqs()
+		if err != nil {
+			return err
+		}
+		if as-base != 2*(i+1) {
+			return fmt.Errorf("trip attempt %d: AS_REQ delta want %d, got %d", i+1, 2*(i+1), as-base)
+		}
+	}
+	// Confirm the breaker is open before waiting for the timeout.
+	m, err := sendRequestAndRead(p.Addr, testGET)
+	if err != nil {
+		return err
+	}
+	if err := expectProxyError(m, 502, "proxy_internal_error", breakerErrBody); err != nil {
+		return fmt.Errorf("breaker-open confirmation: %w", err)
+	}
+	asTripped, err := k.ASReqs()
+	if err != nil {
+		return err
+	}
+	if asTripped-base != 6 {
+		return fmt.Errorf("while breaker open: AS_REQ delta want 6, got %d", asTripped-base)
+	}
+	// Wait past -cb-timeout with ample slack, then restore working credentials.
+	if err := sleepCtx(ctx, 300*time.Millisecond+450*time.Millisecond); err != nil {
+		return err
+	}
+	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0o600); err != nil {
+		return err
+	}
+	// Pre-dial five separate connections and release all requests together so
+	// they reach the half-open probe concurrently.
+	const n = 5
+	conns := make([]net.Conn, n)
+	defer func() {
+		for _, c := range conns {
+			if c != nil {
+				_ = c.Close()
+			}
+		}
+	}()
+	for i := range n {
+		c, err := net.DialTimeout("tcp", p.Addr, 5*time.Second)
+		if err != nil {
+			return fmt.Errorf("dial client %d: %w", i+1, err)
+		}
+		conns[i] = c
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	}
+	start := make(chan struct{})
+	statuses := make([]int, n)
+	bodies := make([]string, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			<-start
+			c := conns[i]
+			if _, err := io.WriteString(c, testGET); err != nil {
+				errs[i] = fmt.Errorf("write: %w", err)
+				return
+			}
+			br := bufio.NewReader(c)
+			m, err := ReadResponse(br, false)
+			if err != nil {
+				errs[i] = fmt.Errorf("read response: %w", err)
+				return
+			}
+			statuses[i] = m.StatusCode
+			bodies[i] = string(m.Body)
+		})
+	}
+	close(start)
+	wg.Wait()
+	for i := range n {
+		if errs[i] != nil {
+			return fmt.Errorf("client %d: %w", i+1, errs[i])
+		}
+		if statuses[i] != 200 || bodies[i] != "OK" {
+			return fmt.Errorf("client %d: want 200 OK, got %d %q", i+1, statuses[i], bodies[i])
+		}
+	}
+	asEnd, err := k.ASReqs()
+	if err != nil {
+		return err
+	}
+	if asEnd-asTripped != 2 {
+		return fmt.Errorf("concurrent half-open recovery: AS_REQ delta want +2 for exactly one probe login, got +%d", asEnd-asTripped)
 	}
 	return nil
 }
@@ -1053,6 +1191,8 @@ func init() {
 	registerCoded(CodedCase{ID: "errors-breaker-open-body", Catalogue: "FEAT-ERRORS-7", Catches: "breaker-open body/headers wrong", Run: runBreakerOpen})
 	registerCoded(CodedCase{ID: "breaker-probe", Catalogue: "FEAT-BREAKER-2.wire", Catches: "does not allow one probe after timeout, probe success does not close, failing probe does not reopen", Run: runBreakerProbe})
 	registerCoded(CodedCase{ID: "breaker-probe-concurrent", Catalogue: "FEAT-BREAKER-2.wire", Catches: "admits more than one login while half-open", Run: runBreakerProbeConcurrent})
+	registerCoded(CodedCase{ID: "breaker-probe-success-concurrent", Catalogue: "FEAT-BREAKER-2.wire", Parallel: true, Catches: "rejects or fails callers waiting on a successful half-open probe, or performs more than one probe login", Run: runBreakerProbeSuccessConcurrent})
 	registerCoded(CodedCase{ID: "breaker-concurrent-burst", Catalogue: "FEAT-BREAKER-3.wire", Catches: "concurrent burst sends more than threshold KDC logins", Run: runBreakerBurst})
+	registerCoded(CodedCase{ID: "breaker-concurrent-probe-success", Catalogue: "FEAT-BREAKER-3.wire", Parallel: true, Catches: "rejects or fails callers waiting on a successful half-open probe, or performs more than one probe login", Run: runBreakerProbeSuccessConcurrent})
 	registerCoded(CodedCase{ID: "breaker-cli-boundaries", Catalogue: "FEAT-BREAKER-4.wire", Catches: "rejects boundary breaker values or fails to start", Run: runBreakerBoundary})
 }
