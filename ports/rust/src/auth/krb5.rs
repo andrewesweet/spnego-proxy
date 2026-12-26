@@ -10,11 +10,15 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 use std::ptr;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use zeroize::Zeroizing;
 
 use super::password::{Login, LoginError, Tickets, refresh_deadline};
+use super::{Lent, Mint};
 
 /// Types and functions as the C headers declare them on 64-bit Linux.
 mod ffi {
@@ -524,11 +528,15 @@ impl Login for Kerberos {
 
         let times = creds.0.times;
         let refresh_at = refresh_deadline(timestamp(times.auth), timestamp(times.end));
-        Ok(KerberosTickets {
+        let press = Press {
             cache: Cache::holding(&mut creds, &client)?,
             service: context.service(&self.service, &self.host)?,
             client,
             ticket: None,
+            refresh_at,
+        };
+        Ok(KerberosTickets {
+            press: Arc::new(Mutex::new(press)),
             refresh_at,
         })
     }
@@ -541,12 +549,41 @@ fn timestamp(seconds: i32) -> SystemTime {
 
 /// The tickets of one login.
 pub struct KerberosTickets {
+    press: Arc<Mutex<Press>>,
+    refresh_at: SystemTime,
+}
+
+/// The tickets of one login and the libkrb5 context they belong to.
+struct Press {
     cache: Cache,
     client: Principal,
     service: Principal,
     /// The service ticket, once it has been needed.
     ticket: Option<Ticket>,
     refresh_at: SystemTime,
+}
+
+// SAFETY: libkrb5 lets any thread use a context and what was made from it, as long as only one
+// does so at a time. A `Press` owns its context and every reference to it: `login` leaves none
+// behind, and no method hands one out.
+unsafe impl Send for Press {}
+
+impl Press {
+    fn ticket(&self) -> Option<&Ticket> {
+        self.ticket
+            .as_ref()
+            .filter(|ticket| SystemTime::now() < ticket.expires())
+    }
+}
+
+impl Mint for Press {
+    fn mint(&mut self) -> Option<String> {
+        if SystemTime::now() >= self.refresh_at {
+            return None;
+        }
+        let request = self.ticket()?.request().ok()?;
+        Some(STANDARD.encode(first_token(request.bytes())))
+    }
 }
 
 impl Tickets for KerberosTickets {
@@ -557,16 +594,20 @@ impl Tickets for KerberosTickets {
     /// Makes the first token of a SPNEGO exchange. The service ticket is fetched the first time
     /// and used again until it expires.
     fn token(&mut self) -> Result<Vec<u8>, String> {
-        let valid = |ticket: &Ticket| SystemTime::now() < ticket.expires();
-        let ticket = match self.ticket.take().filter(valid) {
-            Some(ticket) => ticket,
-            None => self
-                .cache
-                .ticket(&self.client, &self.service)
-                .map_err(|e| e.message)?,
-        };
-        let request = self.ticket.insert(ticket).request();
-        Ok(first_token(request.map_err(|e| e.message)?.bytes()))
+        let mut press = self.press.lock().unwrap_or_else(PoisonError::into_inner);
+        if press.ticket().is_none() {
+            press.ticket = None;
+            let ticket = press.cache.ticket(&press.client, &press.service);
+            press.ticket = Some(ticket.map_err(|e| e.message)?);
+        }
+        let ticket = press.ticket.as_ref().ok_or("the ticket has expired")?;
+        let request = ticket.request().map_err(|e| e.message)?;
+        Ok(first_token(request.bytes()))
+    }
+
+    fn lend(&self) -> Option<Lent> {
+        let press: Weak<Mutex<Press>> = Arc::downgrade(&self.press);
+        Some(press)
     }
 }
 

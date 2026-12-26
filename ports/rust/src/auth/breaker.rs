@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::{AuthError, TokenSource};
+use super::{AuthError, Lent, TokenSource};
 use crate::log;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +85,11 @@ impl<S: TokenSource> Breaker<S> {
 impl<S: TokenSource> TokenSource for Breaker<S> {
     fn token(&mut self) -> Result<String, AuthError> {
         self.token_at(Instant::now())
+    }
+
+    /// There are tickets to lend only after a success, which also closed the breaker.
+    fn lend(&self) -> Option<Lent> {
+        self.source.lend()
     }
 
     fn next_check(&self) -> Option<Instant> {
