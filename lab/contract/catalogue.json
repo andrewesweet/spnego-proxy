@@ -3201,8 +3201,8 @@
   "kind": "feature",
   "source": "internal/proxy/errors_proxy.go:14-35, 143-165",
   "level": "CONTRACT",
-  "statement": "Every proxy-generated error uses the fixed plain-text body format and fixed headers: status line HTTP/1.1, Content-Type text/plain; charset=utf-8, Connection: close, Proxy-Status spnego-proxy; error=<token>, exact Content-Length, no Date and no Via, then connection closes; the response to a HEAD request has the same header section and no body; write failures are ignored best-effort.",
-  "stimulus": "Trigger any proxyError; trigger one with a well-formed HEAD request; inspect raw client bytes; send an error then attempt another request on the same connection.",
+  "statement": "Every proxy-generated error uses the fixed plain-text body format and fixed headers: status line HTTP/1.1, Content-Type text/plain; charset=utf-8, Connection: close, Proxy-Status spnego-proxy; error=<token>, exact Content-Length, no Date and no Via, then connection closes; the response to a HEAD request has the same header section and no body, also when the proxy refuses that request, as soon as it has read a valid request line and the whole header section; write failures are ignored best-effort.",
+  "stimulus": "Trigger any proxyError; trigger one with a well-formed HEAD request, and with HEAD requests that have no Host, two different Content-Length values and a malformed field name (a HEAD request that ends inside the header section is not judged); inspect raw client bytes; send an error then attempt another request on the same connection.",
   "expect": "Raw response has status line `HTTP/1.1 <code> <reason>`, headers `Content-Length: <len>`, `Connection: close`, `Content-Type: text/plain; charset=utf-8`, `Proxy-Status: spnego-proxy; error=<token>`, and body `spnego-proxy error: <token>\\n\\n<message>\\n\\nSuggested action: <action>\\n` (or without Suggested action when action empty, though all built-ins have action); no Via or Date; connection closes after write.",
   "go_tests": [
    "TestA3_RFC9209_ProxyStatusOnProxyInternalError",

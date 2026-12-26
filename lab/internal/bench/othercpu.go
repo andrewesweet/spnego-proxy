@@ -15,6 +15,7 @@ const userHZ = 100
 type otherCPUSample struct {
 	ticks int64
 	busy  int64 // the whole guest
+	drops int64 // page-cache drops since boot
 	at    time.Time
 }
 
@@ -27,7 +28,7 @@ type procStat struct {
 // machine total. The kernel's network softirq work appears in the total but not
 // always in a process, so subtraction blamed our own traffic on others.
 func sampleOtherCPU() otherCPUSample {
-	return otherCPUSample{ticks: otherTicks(readProcs(), os.Getpid()), busy: busyTicks(), at: time.Now()}
+	return otherCPUSample{ticks: otherTicks(readProcs(), os.Getpid()), busy: busyTicks(), drops: cacheDrops(readFile("/proc/vmstat")), at: time.Now()}
 }
 
 // labCPUSeconds is all the CPU the guest used for this run: proxy, helpers and
@@ -35,6 +36,23 @@ func sampleOtherCPU() otherCPUSample {
 // only because its cost moved elsewhere does not look cheap here.
 func labCPUSeconds(start, end otherCPUSample) float64 {
 	return max(0, float64((end.busy-start.busy)-(end.ticks-start.ticks))/userHZ)
+}
+
+// cacheDrops counts the times somebody emptied the page cache. The host has a
+// timer that does so, and the next reads then come from the disk.
+func cacheDrops(vmstat string) int64 {
+	for line := range strings.Lines(vmstat) {
+		if v, ok := strings.CutPrefix(line, "drop_pagecache "); ok {
+			n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			return n
+		}
+	}
+	return 0
+}
+
+func readFile(path string) string {
+	data, _ := os.ReadFile(path)
+	return string(data)
 }
 
 func busyTicks() int64 {

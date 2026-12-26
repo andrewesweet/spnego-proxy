@@ -557,15 +557,24 @@ test "write_response writes each framing without stale headers" {
         head,
     )?
     assert to_head == "HTTP/1.1 200 OK\r\nVia: HTTP/1.1 px\r\nContent-Length: 42\r\n\r\n"
+}
 
-    let switching = rt_homeward()
-    switching.framing = .Empty
-    switching.close = true
-    let s101 = rt_written_response(
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nContent-Length: 0\r\n\r\n",
-        switching,
-    )?
-    assert s101 == "HTTP/1.1 101 Switching Protocols\r\nVia: HTTP/1.1 px\r\nConnection: close\r\n\r\n"
+test "a final response without a Date gets the time it arrived" {
+    let how = rt_homeward()
+    how.received = .Some(std.time.Timestamp { ns: 784_887_151 * SECOND.to_i64() })
+    let own = "Date: Tue, 15 Nov 1994 08:12:31 GMT\r\n"
+    let cases: Vec<(str, str)> = [
+        ("", own.clone()), ("date: Mon, 01 Jan 2001 00:00:00 GMT\r\n", "date: Mon, 01 Jan 2001 00:00:00 GMT\r\n")
+        // Even one that is wrong is the server's own.
+        ("Date: yesterday\r\n", "Date: yesterday\r\n")
+        // Connection takes the server's away.
+        ("Connection: Date\r\nDate: Mon, 01 Jan 2001 00:00:00 GMT\r\n", own)
+    ]
+    for (sent, expected) in cases {
+        let got = rt_written_response("HTTP/1.1 204 No Content\r\n$sent\r\n", how)?
+        assert got == "HTTP/1.1 204 No Content\r\n${expected}Via: HTTP/1.1 px\r\n\r\n"
+    }
+    assert http_date(std.time.Timestamp { ns: 0 }) == "Thu, 01 Jan 1970 00:00:00 GMT"
 }
 
 test "interim responses drop body framing and keep end-to-end fields" {

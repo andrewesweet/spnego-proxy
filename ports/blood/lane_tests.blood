@@ -67,7 +67,7 @@ fn relay(mut from: Wire, mut to: Wire, most: u64) -> u64 needs { std.sys.Net, Op
 }
 
 fn new_rig() -> Rig
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, OpenSsl, TestC, Log } fails { std.sys.IoError, TlsError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, OpenSsl, TestC, Log, std.sys.Clock } fails { std.sys.IoError, TlsError } {
     let (client, client_side) = socket_pair()
     let (outer_fd, server_side) = socket_pair()
     let (peer_fd, inner_fd) = socket_pair()
