@@ -7,6 +7,7 @@ pub shareable extern service OpenSsl {
     fn ctx_new(method: u64) -> u64 = "SSL_CTX_new";
     fn ctx_free(ctx: u64) = "SSL_CTX_free";
     fn ctx_ctrl(ctx: u64, cmd: i32, larg: i64, parg: u64) -> i64 = "SSL_CTX_ctrl";
+    fn ctx_options(ctx: u64, options: u64) -> u64 = "SSL_CTX_set_options";
     fn ctx_load_file(ctx: u64, path: std.ffi.CStr) -> i32 = "SSL_CTX_load_verify_file";
     fn ctx_system_roots(ctx: u64) -> i32 = "SSL_CTX_set_default_verify_paths";
     fn ctx_verify(ctx: u64, mode: i32, callback: u64) = "SSL_CTX_set_verify";
@@ -40,6 +41,8 @@ const CTRL_MIN_VERSION: i32 = 123
 const TLS_1_2: i64 = 0x0303
 /// SSL_write may take a part of the bytes, and a retry may find them elsewhere.
 const PARTIAL_WRITES: i64 = 3
+/// SSL_OP_NO_RENEGOTIATION.
+const NO_RENEGOTIATION: u64 = 1 << 30
 const WANTS_READ: i32 = 2
 const WANTS_WRITE: i32 = 3
 const CLEAN_END: i32 = 6
@@ -73,6 +76,7 @@ pub fn Secure.open(name: str, ca: str, verify: bool) -> Secure needs { OpenSsl }
     if ctx == 0 { fail TlsError { text: first_error() } }
     let _ = OpenSsl.ctx_ctrl(ctx, CTRL_MIN_VERSION, TLS_1_2, 0)
     let _ = OpenSsl.ctx_ctrl(ctx, CTRL_MODE, PARTIAL_WRITES, 0)
+    let _ = OpenSsl.ctx_options(ctx, NO_RENEGOTIATION)
     let loaded: i32 = if ca.is_empty() { OpenSsl.ctx_system_roots(ctx) } else {
         provide { std.mem.Arena } {
             let path = std.ffi.CStr.from_str(ca) catch {
@@ -127,23 +131,23 @@ fn first_error() -> str needs { OpenSsl } {
     c_text(buf)
 }
 
-/// Notes what OpenSSL waits for. Answers `false` when the connection is lost.
-fn Wire.blocked_on(mut w: Wire, code: i32) -> bool {
+/// The event that OpenSSL waits for, or 0 when the connection is lost.
+fn awaited(code: i32) -> u8 {
     match code {
-        WANTS_READ => { w.stuck = READ },
-        WANTS_WRITE => { w.stuck = WRITE },
-        _ => return false,
+        WANTS_READ => READ,
+        WANTS_WRITE => WRITE,
+        _ => 0,
     }
-    true
 }
 
 /// Goes on with the handshake. Answers whether it is complete.
 fn Wire.shake(mut w: Wire) -> bool needs { OpenSsl } fails { TlsError } {
     OpenSsl.forget_errors()
-    w.stuck = 0
+    w.write_waits = 0
     let rc = OpenSsl.connect(w.tls)
     if rc == 1 { return true }
-    if w.blocked_on(OpenSsl.error_of(w.tls, rc)) { return false }
+    w.write_waits = awaited(OpenSsl.error_of(w.tls, rc))
+    if w.write_waits != 0 { return false }
     let verdict = OpenSsl.verify_result(w.tls)
     let text = first_error()
     fail TlsError { text: if verdict == 0 { text } else { "$text (verify result $verdict)" } }
@@ -155,7 +159,7 @@ fn Wire.read_tls(mut w: Wire) -> bool needs { OpenSsl } {
     let bio = OpenSsl.read_bio(w.tls)
     let before = OpenSsl.bytes_read(bio)
     let start = w.rx.len()
-    w.stuck = 0
+    w.read_waits = 0
     while w.rx.len() - start < READ_SIZE {
         let at = w.rx.len()
         w.rx.resize(at + RECORD, 0)
@@ -169,10 +173,9 @@ fn Wire.read_tls(mut w: Wire) -> bool needs { OpenSsl } {
         let code = OpenSsl.error_of(w.tls, n)
         if code == CLEAN_END {
             w.eof = true
-        } else if code == WANTS_READ {
-            // The session decides whether to read on, so this is no wait.
-        } else if !w.blocked_on(code) {
-            w.broken = true
+        } else {
+            w.read_waits = awaited(code)
+            if w.read_waits == 0 { w.broken = true }
         }
         break
     }
@@ -185,12 +188,13 @@ fn Wire.flush_tls(mut w: Wire) -> bool needs { OpenSsl } {
     if w.waiting() == 0 && (!w.finish || w.fin) { return false }
     let bio = OpenSsl.write_bio(w.tls)
     let before = OpenSsl.bytes_written(bio)
-    w.stuck = 0
+    w.write_waits = 0
     while w.sent < w.tx.len() {
         OpenSsl.forget_errors()
         let n = OpenSsl.write(w.tls, w.tx.view_range(w.sent, w.tx.len()))
         if n <= 0 {
-            if w.blocked_on(OpenSsl.error_of(w.tls, n)) { break }
+            w.write_waits = awaited(OpenSsl.error_of(w.tls, n))
+            if w.write_waits != 0 { break }
             w.lose()
             return true
         }
@@ -200,7 +204,8 @@ fn Wire.flush_tls(mut w: Wire) -> bool needs { OpenSsl } {
     if w.finish && !w.fin && w.tx.is_empty() {
         OpenSsl.forget_errors()
         let rc = OpenSsl.shutdown(w.tls)
-        if rc >= 0 || !w.blocked_on(OpenSsl.error_of(w.tls, rc)) {
+        if rc < 0 { w.write_waits = awaited(OpenSsl.error_of(w.tls, rc)) }
+        if w.write_waits == 0 {
             w.fin = true
             return true
         }

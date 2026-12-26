@@ -399,3 +399,164 @@ test "the model notices a tunnel that closes at the first end" {
     let found = verify.spec<RelayModel, Ways, Act>(RelayModel { most: 1, hasty: true }).try_explore(.{ name: "hasty-relay" })
     assert found.verdict is verify.Proof.Violated
 }
+
+test "an upstream connection taken up again after a direct one is used as one" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        for idle in [true, false] {
+            let cfg = test_config("b.example")
+            let s = client_says(GET_ONE)
+            forward(mut s, cfg)
+            let _ = drain(mut s.server)
+            s.server.rx.push_str(OK_ONE)
+            s.client.rx.push_str("GET http://b.example/ HTTP/1.1\r\nHost: b.example\r\n\r\n")
+            assert s.drive(cfg, false, 0) is .Dial(_)
+            s.server.fd = 102
+            s.server.serial = 3
+            s.server_ready(cfg, 0)
+            assert drain(mut s.server).starts_with("GET / ")
+            s.server.rx.push_str(OK_ONE)
+            s.client.rx.push_str(GET_TWO)
+            assert s.drive(cfg, false, 0) is .Probe
+            assert s.server.fd == 101
+            let next = s.reuse(idle, cfg, 0)
+            if idle {
+                assert next is .Nothing
+                assert drain(mut s.server).starts_with("GET http://a.example/2 ")
+            } else { assert next is .Token }
+        }
+    }
+}
+
+test "the response timeout covers an early answer and ends with 100 Continue" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let head = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: 100\r\n"
+        let early = client_says("$head\r\nx")
+        forward(mut early, cfg)
+        let _ = early.drive(cfg, false, 0)
+        let _ = drain(mut early.server)
+        assert early.deadline(cfg) is .None
+        early.server.rx.push_str("HTTP/1.1 413 Content Too Large\r\nContent-Length: 10\r\n\r\ny")
+        assert early.drive(cfg, false, 0) is .Nothing
+        assert drain(mut early.client).ends_with("y")
+        assert early.deadline(cfg) is .Some(_)
+
+        let polite = client_says("${head}Expect: 100-continue\r\n\r\n")
+        forward(mut polite, cfg)
+        let _ = drain(mut polite.server)
+        assert polite.deadline(cfg) is .Some(_)
+        polite.server.rx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        assert polite.drive(cfg, false, 0) is .Nothing
+        assert polite.deadline(cfg) is .None
+    }
+}
+
+test "the wait for the next request starts when the last response is out" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let s = client_says(GET_ONE)
+        forward(mut s, cfg)
+        let _ = drain(mut s.server)
+        s.server.rx.push_str(OK_ONE)
+        assert s.drive(cfg, false, 0) is .Nothing
+        assert s.phase is .Head && s.client.waiting() > 0
+        assert s.deadline(cfg) is .None
+        s.touch(90 * SECOND)
+        assert drain(mut s.client).ends_with("one")
+        assert s.deadline(cfg) is .Some(due) && due == 90 * SECOND + cfg.read_timeout
+    }
+}
+
+test "a password in a request target stays out of the log" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(true) } {
+        let s = client_says("GET http://name:secret@a.example/x HTTP/1.1\r\nHost: a.example\r\n\r\n")
+        forward(mut s, test_config(""))
+        let log = std.sys.Stdio.Capture.stderr_text()?
+        assert log.contains("http://a.example/x") && !log.contains("secret")
+    }
+}
+
+test "a buffer that never runs empty stays small and in order" {
+    let w = Wire.new()
+    let made: u64 = 0
+    let taken: u64 = 0
+    for _ in 0..200 {
+        for _ in 0..1000 {
+            w.tx.push_byte((made % 251).to_u8())
+            made += 1
+        }
+        while w.waiting() > 7 {
+            assert w.tx.byte(w.sent) == (taken % 251).to_u8()
+            w.sent += 1
+            taken += 1
+            w.forget_sent()
+        }
+        assert w.tx.len() < 3000
+    }
+}
+
+test "TLS waits for the event it needs and not for the obvious one" {
+    let w = Wire.new()
+    w.tx.push_str("x")
+    assert w.wanted(READ) == READ | WRITE
+    w.write_waits = READ
+    assert w.wanted(0) == READ
+    w.write_waits = 0
+    w.sent = 1
+    w.read_waits = WRITE
+    assert w.wanted(READ) == WRITE
+    assert w.wanted(0) == 0
+}
+
+test "a response without a body ends after its head and the next one follows" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cases: Vec<(str, str, bool)> = [
+            ("HEAD", "200 OK\r\nContent-Length: 5", true),
+            ("HEAD", "200 OK\r\nTransfer-Encoding: chunked", false),
+            ("GET", "204 No Content", false),
+            ("GET", "304 Not Modified\r\nContent-Length: 5", true),
+            ("GET", "304 Not Modified\r\nTransfer-Encoding: chunked", false),
+        ]
+        for noproxy in ["", "*"] {
+            for (method, answer, sized) in cases {
+                let cfg = test_config(noproxy)
+                let s = client_says("$method http://a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n")
+                if noproxy.is_empty() { forward(mut s, cfg) } else {
+                    assert s.drive(cfg, false, 0) is .Dial(_)
+                    connect_server(mut s, cfg)
+                }
+                let _ = drain(mut s.server)
+                s.server.rx.push_str("HTTP/1.1 $answer\r\n\r\n")
+                assert s.drive(cfg, false, 0) is .Nothing
+                let got = drain(mut s.client)
+                assert got.ends_with("\r\n\r\n") && got.contains("Content-Length: 5\r\n") == sized
+                s.client.rx.push_str(GET_TWO)
+                assert s.drive(cfg, false, 0) is .Probe
+                assert s.reuse(true, cfg, 0) is .Nothing
+                let _ = drain(mut s.server)
+                s.server.rx.push_str(OK_ONE)
+                assert s.drive(cfg, false, 0) is .Nothing
+                assert drain(mut s.client).ends_with("\r\n\r\none")
+            }
+        }
+    }
+}
+
+test "an HTTP/1.0 client gets a chunked body decoded and then the end" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        for noproxy in ["", "*"] {
+            let cfg = test_config(noproxy)
+            let s = client_says("GET http://a.example/ HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+            if noproxy.is_empty() { forward(mut s, cfg) } else {
+                assert s.drive(cfg, false, 0) is .Dial(_)
+                connect_server(mut s, cfg)
+            }
+            let _ = drain(mut s.server)
+            s.server.rx.push_str("HTTP/1.1 200 OK\r\nTrailer: X-Sum\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n0\r\nX-Sum: 1\r\n\r\n")
+            assert s.drive(cfg, false, 0) is .Nothing
+            let got = drain(mut s.client)
+            assert got.ends_with("\r\n\r\none") && s.client.fin
+            assert !got.contains("Transfer-Encoding") && !got.contains("Trailer") && !got.contains("X-Sum")
+        }
+    }
+}

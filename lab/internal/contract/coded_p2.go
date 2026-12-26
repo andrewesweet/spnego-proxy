@@ -1200,8 +1200,17 @@ func runAcceptBackoff(ctx context.Context, cc *CaseContext, checkResetAndCancel 
 	if len(entries) < 10 {
 		return fmt.Errorf("accept error logs: want at least 10, got %d; logs: %s", len(entries), logMessages(cp.stderr.Bytes()))
 	}
-	if checkResetAndCancel {
-		// Only first 10 sequence checked here; reset/cancel below.
+	// A descriptor that start-up still held can come free after the first errors.
+	// Then one more accept succeeds, and the delay rightly starts again. That may
+	// happen once; after it the whole sequence has to follow.
+	for i := 1; i < 4; i++ {
+		if got, ok := parseRetryDuration(entries[i]["retry_in"]); ok && got == wantDelays[0] {
+			if entries = waitEntries(10+i, 8*time.Second); len(entries) < 10+i {
+				return fmt.Errorf("accept error logs after a restart: want at least %d, got %d", 10+i, len(entries))
+			}
+			entries = entries[i:]
+			break
+		}
 	}
 	for i, want := range wantDelays {
 		e := entries[i]
