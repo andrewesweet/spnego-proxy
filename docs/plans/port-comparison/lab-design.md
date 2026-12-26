@@ -133,6 +133,10 @@ stopped by the compiler, violated in a model, caught in running code, false alar
   in the lab's private network too. WSL puts a seccomp filter on process 1, so nothing here escapes it;
   that the filter is the cause is inferred. S8 therefore holds about 5 ms per bind that ordinary Linux
   would not charge. The final report gives each proxy's binds per start beside its S8 time.
+  One traced start with a login: Go 3 binds taking 19 ms, Rust 4 taking 10.5 ms, Blood 4 taking 10.3 ms.
+  Single calls took 0.6 to 10 ms, so the count alone does not correct S8. The S8 medians of the baseline
+  race lie within 5 ms of each other: treat its startup ranking as open. Bravo, on bare metal, takes 0.01 ms
+  per bind and can settle Go against Rust, but not Blood, which needs AVX2.
 - Windows' own load is sampled once a second beside every run and counts towards the discard rule.
   Free Windows memory under 500 MiB is a warning in the report.
 - Capacity: highest offered rate held with p99 < 10 ms, zero errors, no missed arrivals and no
