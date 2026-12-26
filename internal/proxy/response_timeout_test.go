@@ -444,7 +444,7 @@ func TestResponseTimeoutSlowClientReader(t *testing.T) {
 			proxy := startTimeoutTestProxy(t, srv.Addr(), responseTimeoutTest, route.direct)
 			client := dialRawClient(t, proxy.addr)
 			if tc, ok := client.(*net.TCPConn); ok {
-				_ = tc.SetReadBuffer(4096)
+				_ = tc.SetReadBuffer(65536)
 			}
 
 			writeProxyGet(t, client, requestHost(srv.Addr(), route.direct), "/")
