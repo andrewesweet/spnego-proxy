@@ -61,9 +61,7 @@ func FuzzReadThroughInterim(f *testing.F) {
 			}
 			upstream.WriteString("\r\n")
 		}
-		wantFinal := http.StatusOK
 		if upgrade {
-			wantFinal = http.StatusSwitchingProtocols
 			upstream.WriteString("HTTP/1.1 101 Switching Protocols\r\nX-Final: stop\r\n\r\n")
 		} else {
 			upstream.WriteString("HTTP/1.1 200 OK\r\nX-Final: stop\r\nContent-Length: 0\r\n\r\n")
@@ -79,15 +77,20 @@ func FuzzReadThroughInterim(f *testing.F) {
 		resp, clientErr, err := readThroughInterim(client, req, func() (*http.Response, error) {
 			return readUpstreamResponse(reader, req, testPseudonym)
 		})
-		if clientErr != nil || err != nil {
-			t.Fatalf("interim sequence failed: client=%v upstream=%v", clientErr, err)
+		if resp != nil {
+			defer func() { _ = resp.Body.Close() }()
 		}
-		if resp == nil {
-			t.Fatal("missing final response")
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != wantFinal || resp.Header.Get("X-Final") != "stop" {
-			t.Fatalf("RFC 9110 section 15.2: stopped at %s, want marked final %d", resp.Status, wantFinal)
+		if upgrade {
+			if clientErr != nil || !errors.Is(err, errSwitchedProtocols) {
+				t.Fatalf("RFC 9110 section 7.8: a 101 gave client=%v upstream=%v", clientErr, err)
+			}
+		} else {
+			if clientErr != nil || err != nil {
+				t.Fatalf("interim sequence failed: client=%v upstream=%v", clientErr, err)
+			}
+			if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Final") != "stop" {
+				t.Fatalf("RFC 9110 section 15.2: stopped at %s, want the marked final 200", resp.Status)
+			}
 		}
 		remaining, err := io.ReadAll(reader)
 		if err != nil || string(remaining) != remainder {

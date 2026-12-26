@@ -126,6 +126,12 @@ var (
 		message:    "The upstream proxy sent a response that could not be parsed as valid HTTP.",
 		action:     "This may indicate a misconfigured upstream proxy. Contact the upstream proxy administrator.",
 	}
+	errUnrequestedUpgrade = &proxyError{
+		statusCode: http.StatusBadGateway,
+		errorType:  errorTypeHTTPProtocolError,
+		message:    "The server answered 101 Switching Protocols, but the proxy never asks for another protocol.",
+		action:     "Use CONNECT for protocols such as WebSocket.",
+	}
 	errClientDenied = &proxyError{
 		statusCode: http.StatusForbidden,
 		errorType:  errorTypeHTTPRequestDenied,
@@ -189,6 +195,8 @@ func classifyResponseError(err error) (pe *proxyError, message string, level slo
 	switch {
 	case errors.Is(err, errContentLengthInvalid):
 		return errInvalidContentLength, "invalid Content-Length in upstream response", slog.LevelError
+	case errors.Is(err, errSwitchedProtocols):
+		return errUnrequestedUpgrade, "server switched protocols without a request to do so", slog.LevelError
 	case errors.Is(err, errMalformedResponse):
 		return errMalformedResponseHeader, "malformed upstream response header", slog.LevelError
 	default:
