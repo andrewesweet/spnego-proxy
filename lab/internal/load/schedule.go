@@ -10,8 +10,10 @@ import (
 )
 
 type slot struct {
-	at  time.Time // intended start; zero means when the worker takes it
-	seq int64
+	at     time.Time // intended start; zero means when the worker takes it
+	seq    int64
+	phase  int // S7 phase index
+	window int // S7 final-window index; -1 outside the recovery phase
 }
 
 // scheduleSpinWindow is how long before each intended start the single
@@ -104,12 +106,16 @@ func saturate(ctx context.Context, end time.Time, chans []chan slot) int64 {
 
 // workerStat is the per-worker result collected without locks.
 type workerStat struct {
-	Worker       int
-	Success      int64
-	Errors       Errors
-	WarmupErrors int64
-	Hist         Histogram
-	Stalls       int64
+	Worker        int
+	Started       int64
+	Completed     int64
+	Success       int64
+	Errors        Errors
+	WarmupErrors  int64
+	Hist          Histogram
+	Stalls        int64
+	BytesSent     int64
+	BytesReceived int64
 }
 
 func seedFor(base uint64, seq int64) uint64 {
@@ -148,6 +154,9 @@ func executeScheduled(ctx context.Context, cfg *Config, res *Result, workers int
 		}(i)
 	}
 	ready.Wait()
+	if cfg.preSchedule != nil {
+		cfg.preSchedule()
+	}
 	if cfg.Progress != nil {
 		cfg.Progress(Event{Type: "event", Phase: "measure_start", UnixNano: time.Now().UnixNano()})
 	}
@@ -161,6 +170,9 @@ func executeScheduled(ctx context.Context, cfg *Config, res *Result, workers int
 		scheduled = saturate(runCtx, base.Add(cfg.Duration), chans)
 	}
 	feedSeconds := time.Since(base).Seconds()
+	if cfg.postSchedule != nil {
+		cfg.postSchedule()
+	}
 
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
@@ -207,6 +219,8 @@ func executeScheduled(ctx context.Context, cfg *Config, res *Result, workers int
 		res.Errors.merge(st.Errors)
 		res.WarmupErrors += st.WarmupErrors
 		res.StallsOver100ms += st.Stalls
+		res.BytesSent += st.BytesSent
+		res.BytesReceived += st.BytesReceived
 		hist.Merge(&st.Hist)
 		res.Workers = append(res.Workers, WorkerCPU{
 			Worker:  st.Worker,
