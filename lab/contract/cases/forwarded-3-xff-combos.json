@@ -1,0 +1,86 @@
+{
+  "id": "forwarded-3-xff-combos",
+  "catalogue": "FEAT-FORWARDED-3",
+  "catches": "X-Forwarded-For not chained with client host or existing XFP/XFH overwritten",
+  "flags": [
+    "-x-forwarded-for"
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/one",
+            "headers": [
+              {
+                "name": "X-Forwarded-For",
+                "value": "127.0.0.1"
+              },
+              {
+                "name": "X-Forwarded-Proto",
+                "value": "http"
+              },
+              {
+                "name": "X-Forwarded-Host",
+                "value": "example.com"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/two",
+            "headers": [
+              {
+                "name": "X-Forwarded-For",
+                "value": "10.0.0.1, 127.0.0.1"
+              },
+              {
+                "name": "X-Forwarded-Proto",
+                "value": "https"
+              },
+              {
+                "name": "X-Forwarded-Host",
+                "value": "original.example.com"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/one HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://example.com/two HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-For: 10.0.0.1\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: original.example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}

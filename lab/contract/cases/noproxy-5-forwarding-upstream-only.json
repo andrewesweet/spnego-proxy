@@ -1,0 +1,117 @@
+{
+  "id": "noproxy-5-forwarding-upstream-only",
+  "catalogue": "FEAT-NOPROXY-5",
+  "catches": "injects Forwarded/X-Forwarded-* on a noproxy direct request or omits them upstream",
+  "flags": [
+    "-forwarded",
+    "-x-forwarded-for",
+    "-noproxy",
+    "127.0.0.1"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/direct",
+            "headers": [
+              {
+                "name": "Via",
+                "value": "HTTP/1.1 {{pseudonym}}"
+              },
+              {
+                "name": "Forwarded",
+                "absent": true
+              },
+              {
+                "name": "X-Forwarded-For",
+                "absent": true
+              },
+              {
+                "name": "X-Forwarded-Proto",
+                "absent": true
+              },
+              {
+                "name": "X-Forwarded-Host",
+                "absent": true
+              },
+              {
+                "name": "Proxy-Authorization",
+                "absent": true
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nD"
+        }
+      ]
+    }
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/up",
+            "headers": [
+              {
+                "name": "Via",
+                "value": "HTTP/1.1 {{pseudonym}}"
+              },
+              {
+                "name": "Forwarded",
+                "value_regex": "^for=_[0-9a-f]{8};proto=http$"
+              },
+              {
+                "name": "X-Forwarded-For",
+                "value": "127.0.0.1"
+              },
+              {
+                "name": "X-Forwarded-Proto",
+                "value": "http"
+              },
+              {
+                "name": "X-Forwarded-Host",
+                "value": "example.com"
+              },
+              {
+                "name": "Proxy-Authorization",
+                "value": "Negotiate {{token}}"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nU"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/direct HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\nGET http://example.com/up HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "D"
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "U"
+      }
+    }
+  ]
+}

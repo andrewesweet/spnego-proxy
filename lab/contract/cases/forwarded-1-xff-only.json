@@ -1,0 +1,63 @@
+{
+  "id": "forwarded-1-xff-only",
+  "catalogue": "FEAT-FORWARDED-1",
+  "catches": "-x-forwarded-for alone omits XFF/XFP/XFH, injects Forwarded, or loses Via/Proxy-Authorization",
+  "flags": [
+    "-x-forwarded-for"
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/fwd",
+            "headers": [
+              {
+                "name": "Forwarded",
+                "absent": true
+              },
+              {
+                "name": "X-Forwarded-For",
+                "value": "127.0.0.1"
+              },
+              {
+                "name": "X-Forwarded-Proto",
+                "value": "http"
+              },
+              {
+                "name": "X-Forwarded-Host",
+                "value": "example.com"
+              },
+              {
+                "name": "Via",
+                "value": "HTTP/1.1 {{pseudonym}}"
+              },
+              {
+                "name": "Proxy-Authorization",
+                "value": "Negotiate {{token}}"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/fwd HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}
