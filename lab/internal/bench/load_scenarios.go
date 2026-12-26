@@ -284,13 +284,13 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 		Rate:           capacity,
 		StepDuration:   opts.FixedRunDuration,
 		FinalDuration:  final,
-		Conns:          64,
+		Conns:          512,
 		BodySize:       1024,
 		Timeout:        5 * time.Second,
 		Drain:          2 * time.Second,
 		Lead:           20 * time.Millisecond,
 		QueueCap:       64,
-		WarmupRequests: 1,
+		WarmupRequests: 0,
 		Seed:           1,
 		SetGC:          true,
 		GCPercent:      -1,
@@ -321,9 +321,7 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 	upReq := m.upAfter.Requests - m.upBefore.Requests
 	row.UpstreamCount = upReq
 	row.GeneratorCount = gen.Success
-	if row.Violations != 0 {
-		invalidate(&row, fmt.Sprintf("upstream violations %d", row.Violations))
-	}
+	validateS7(&row, gen, upReq)
 	if row.GenCPUShare >= helperLimit {
 		invalidate(&row, fmt.Sprintf("generator busy %.0f%% >= %.0f%%", row.GenCPUShare*100, helperLimit*100))
 	}
@@ -345,8 +343,12 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 			DurationSeconds: st.DurationSeconds,
 			Scheduled:       st.Scheduled,
 			Started:         st.Started,
+			Sent:            st.Sent,
 			Success:         st.Success,
 			Missed:          st.Missed,
+			NotOffered:      st.NotOffered,
+			Refused:         st.Refused,
+			Failed:          st.Failed,
 			GoodputRPS:      st.GoodputRPS,
 			P99Ms:           st.Latency.P99Ms,
 			P50Ms:           st.Latency.P50Ms,
@@ -363,6 +365,21 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 	row.Metrics["goodput_2x_share"] = overloadShare(row.Steps)
 	r.checkToken(&row, m.upAfter.Tokens)
 	return row
+}
+
+// validateS7 makes body integrity and the upstream count fatal, while proxy
+// overload errors stay as data.
+func validateS7(row *Row, gen *load.Result, upReq int64) {
+	if row.Violations != 0 {
+		invalidate(row, fmt.Sprintf("upstream violations %d", row.Violations))
+	}
+	if gen.Errors.BadHash != 0 {
+		invalidate(row, fmt.Sprintf("body hash mismatch=%d", gen.Errors.BadHash))
+	}
+	wantUp := (gen.Sent - gen.Errors.Status) + (gen.ProbeSent - gen.ProbeStatus)
+	if upReq != wantUp {
+		invalidate(row, fmt.Sprintf("upstream requests %d != generator offered %d (load %d, probe %d)", upReq, wantUp, gen.Sent-gen.Errors.Status, gen.ProbeSent-gen.ProbeStatus))
+	}
 }
 
 // overloadShare is the throughput at twice the capacity over that of the best

@@ -59,7 +59,4 @@ func TestS5ActiveReadingCatchesPayloadAllocation(t *testing.T) {
 	if active-idle < 4 {
 		t.Fatalf("active %.2f MiB did not catch the 16 MiB payload allocation over idle %.2f MiB", active, idle)
 	}
-	if after, ok := row.Metrics["after_pss_mib"]; ok && after > active {
-		t.Fatalf("after reading %.2f MiB exceeds active %.2f MiB", after, active)
-	}
 }

@@ -158,8 +158,12 @@ type StepResult struct {
 	DurationSeconds float64        `json:"duration_seconds"`
 	Scheduled       int64          `json:"scheduled"`
 	Started         int64          `json:"started"`
+	Sent            int64          `json:"sent"`
 	Success         int64          `json:"success"`
 	Missed          int64          `json:"missed"`
+	NotOffered      int64          `json:"not_offered"`
+	Refused         int64          `json:"refused"`
+	Failed          int64          `json:"failed"`
 	GoodputRPS      float64        `json:"goodput_rps"`
 	Errors          Errors         `json:"errors"`
 	Latency         LatencySummary `json:"latency"`
@@ -175,10 +179,17 @@ type Result struct {
 	WallSeconds         float64        `json:"wall_seconds"`
 	Scheduled           int64          `json:"scheduled"`
 	Started             int64          `json:"started"`
+	Sent                int64          `json:"sent"`
+	ProbeSent           int64          `json:"probe_sent"`
+	ProbeSuccess        int64          `json:"probe_success"`
+	ProbeStatus         int64          `json:"probe_status"`
 	Success             int64          `json:"success"`
 	Errors              Errors         `json:"errors"`
 	WarmupErrors        int64          `json:"warmup_errors"`
 	Missed              int64          `json:"missed"`
+	NotOffered          int64          `json:"not_offered"`
+	Refused             int64          `json:"refused"`
+	Failed              int64          `json:"failed"`
 	Unfinished          int64          `json:"unfinished"`
 	StallsOver100ms     int64          `json:"stalls_over_100ms"`
 	Latency             LatencySummary `json:"latency"`
@@ -309,8 +320,8 @@ func (c *Config) normalize() error {
 			c.SlowBody = 64 << 20
 		}
 	case ModeS7:
-		if c.Conns <= 0 {
-			c.Conns = 64
+		if c.Conns <= 0 || c.Conns > 512 {
+			c.Conns = 512
 		}
 		if c.Rate <= 0 {
 			return errors.New("load: S7 needs Rate")

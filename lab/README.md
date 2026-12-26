@@ -46,13 +46,16 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   invalidates the row. Holding back is proved by blocked writes counted at the upstream. The
   headline is p99 of the fast clients; proxy peak memory is reported too.
 - S7 steps open-loop S1 load through 0.5x, 1x, 1.5x and 2x the slowest contestant's S1
-  capacity, then back to 0.5x. Each step reports goodput, errors by class and p99 from the
-  intended start. The headline metrics are goodput at 2x and recovery time: the time after the
-  return to 0.5x until the end of the first good 500 ms window that opens three good ones in a row.
-  A window is good when 99 % of the requests due in it succeed with a p99 under 10 ms. A proxy that
-  never recovers scores the whole phase and is counted under `never_recovered`. Overload errors and
-  late requests are data, not invalid reasons. A generator or upstream above 70 % busy invalidates
-  the row. `-rate-s1 R` freezes the load: the capacity is then taken as 2R.
+  capacity, then back to 0.5x. Arrivals use up to 512 connections; one that finds no free
+  connection within 50 ms is counted as not_offered and dropped by the generator. Each step
+  reports correct answers per second, refused, failed and not offered. Body hashes and the
+  upstream count are checked and a mismatch invalidates the row. A separate probe client on its
+  own connection sends 50 requests per second through the whole run. Recovery is the time from
+  the end of the overload until 10 probes in a row are below twice the p99 before it, at 20 ms
+  resolution. A proxy that never recovers scores the whole phase and is counted under
+  `never_recovered`. Overload errors and late requests are data, not invalid reasons. A generator
+  or upstream above 70 % busy invalidates the row. `-rate-s1 R` freezes the load: the capacity is
+  then taken as 2R.
 
 `-workload FILE` reshapes the scenarios: connections, body sizes, tunnels and extra request headers,
 as in `internal/bench/workload.go`. The orchestrator keeps variants outside the repository for the

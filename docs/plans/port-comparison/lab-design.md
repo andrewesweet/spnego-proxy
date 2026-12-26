@@ -130,7 +130,7 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 | S5 | 0, 100, 500 idle tunnels, then 1,000 with -max-conns 0 | MiB in use when idle after open+1s and active after a 16 KiB echo+1s (PSS, cgroup); memory per tunnel, threads and echo latency reported only |
 | S5burst | 500 CONNECT tunnels dialled at once on a fresh proxy | time to last open; p99 open time; listen overflows |
 | S6 | 64 slow readers beside S1 load | p99 of the fast clients |
-| S7 | overload: 0.5x to 2x the proxy's own saturation rate, then back | throughput at 2x over that of the best step; recovery time (errors and p99 per step reported) |
+| S7 | overload: 0.5x to 2x the proxy's own saturation rate, then back | throughput at 2x over that of the best step; probe recovery time (correct answers, refused, failed, not offered per step) |
 | S8 | start to first 200, median of five starts, login included | ms; time from SIGTERM to exit reported only |
 | B1 | build: clean, no-op, one-line change, dev and release | s, peak MiB, binary bytes |
 

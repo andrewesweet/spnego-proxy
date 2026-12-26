@@ -128,8 +128,12 @@ type StepRow struct {
 	DurationSeconds float64    `json:"duration_seconds"`
 	Scheduled       int64      `json:"scheduled"`
 	Started         int64      `json:"started"`
+	Sent            int64      `json:"sent"`
 	Success         int64      `json:"success"`
 	Missed          int64      `json:"missed"`
+	NotOffered      int64      `json:"not_offered"`
+	Refused         int64      `json:"refused"`
+	Failed          int64      `json:"failed"`
 	GoodputRPS      float64    `json:"goodput_rps"`
 	P99Ms           float64    `json:"p99_ms"`
 	P50Ms           float64    `json:"p50_ms"`

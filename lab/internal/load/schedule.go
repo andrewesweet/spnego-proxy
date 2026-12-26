@@ -109,6 +109,7 @@ type workerStat struct {
 	Worker        int
 	Started       int64
 	Completed     int64
+	Sent          int64
 	Success       int64
 	Errors        Errors
 	WarmupErrors  int64
