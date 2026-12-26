@@ -274,6 +274,13 @@ pub struct Homeward {
     pub to_head: bool = false
     pub rechunk: bool = true
     pub close: bool
+    /// When the response arrived, for the Date field that it may lack.
+    pub received: Option<std.time.Timestamp> = .None
+}
+
+/// A time as RFC 9110 section 5.6.7 wants it in a Date field.
+fn http_date(at: std.time.Timestamp) -> str {
+    std.time.format_civil(std.time.at_offset(at, 0), "%a, %d %b %Y %H:%M:%S GMT")
 }
 
 /// Appends the head of a final response that carries `how.framing`.
@@ -281,6 +288,9 @@ pub fn write_response(h: Head, how: Homeward, mut out: std.bytes.Bytes) {
     push_status(h, mut out)
     let listed = listed_names(h)
     push_response_fields(h, listed, mut out)
+    if how.received is .Some(at) && (h.count("date") == 0 || listed.contains("date")) {
+        out.push_str("Date: ${http_date(at)}\r\n")
+    }
     push_via(h, how.pseudonym, listed, mut out)
     if h.count("transfer-encoding") == 0 && how.framing is .Empty && (how.to_head || h.status == 304) {
         if (h.content_length() ?? .None) is .Some(n) { out.push_str("Content-Length: $n\r\n") }
@@ -289,7 +299,7 @@ pub fn write_response(h: Head, how: Homeward, mut out: std.bytes.Bytes) {
             push_trailer_names(h, listed, mut out)
             out.push_str("Transfer-Encoding: chunked\r\n")
         }
-    } else if h.status != 204 && h.status != 101 {
+    } else if h.status != 204 {
         push_framing(h, how.framing, mut out)
     }
     if how.close { out.push_str("Connection: close\r\n") }
