@@ -152,7 +152,11 @@ its own schedule, and locks the account while no client is connected.
 
 > [RFC 4120 §7.2.1] the KDC MUST return KRB_ERR_RESPONSE_TOO_BIG, forcing the client to retry the request using the TCP transport.
 
-> [RFC 4120 §7.5.9] KDC_ERR_CLIENT_REVOKED 18 Clients credentials have been revoked [...] KDC_ERR_KEY_EXPIRED 23 Password has expired; change password to reset KDC_ERR_PREAUTH_FAILED 24 Pre-authentication information was invalid [...] KRB_AP_ERR_SKEW 37 Clock skew too great
+> [RFC 4120 §7.5.9] KDC_ERR_CLIENT_REVOKED 18 Clients credentials have been revoked
+
+> [RFC 4120 §7.5.9] KDC_ERR_KEY_EXPIRED 23 Password has expired; change password to reset KDC_ERR_PREAUTH_FAILED 24 Pre-authentication information was invalid
+
+> [RFC 4120 §7.5.9] KRB_AP_ERR_SKEW 37 Clock skew too great
 
 **Source:** hazard
 **Level:** MUST
@@ -263,7 +267,9 @@ stays in its probing state. It refuses every later request, although the KDC is 
 
 ### BREAKER-11 A ticket that the KDC refuses is not offered again and again
 
-> [RFC 4120 §7.5.9] KDC_ERR_TGT_REVOKED 20 TGT has been revoked [...] KRB_AP_ERR_BAD_INTEGRITY 31 Integrity check on decrypted field failed KRB_AP_ERR_TKT_EXPIRED 32 Ticket expired
+> [RFC 4120 §7.5.9] KDC_ERR_TGT_REVOKED 20 TGT has been revoked
+
+> [RFC 4120 §7.5.9] KRB_AP_ERR_BAD_INTEGRITY 31 Integrity check on decrypted field failed KRB_AP_ERR_TKT_EXPIRED 32 Ticket expired
 
 **Source:** hazard
 **Level:** MUST

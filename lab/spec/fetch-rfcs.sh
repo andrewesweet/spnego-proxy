@@ -3,7 +3,9 @@
 set -eu
 cd "$(dirname "$0")"
 mkdir -p rfc
-while read -r _ name; do
-	[ -f "rfc/$name" ] || curl -fsS -o "rfc/$name" "https://www.rfc-editor.org/rfc/$name"
+while read -r sum name; do
+	echo "$sum  rfc/$name" | sha256sum --status -c 2>/dev/null && continue
+	curl -fsS -o "rfc/$name.part" "https://www.rfc-editor.org/rfc/$name"
+	echo "$sum  rfc/$name.part" | sha256sum --quiet -c
+	mv "rfc/$name.part" "rfc/$name"
 done <rfc.sha256
-cd rfc && sha256sum --quiet -c ../rfc.sha256
