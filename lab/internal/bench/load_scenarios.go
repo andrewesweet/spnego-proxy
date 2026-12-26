@@ -388,9 +388,12 @@ func validateS7(row *Row, gen *load.Result, upReq int64) {
 	if gen.Errors.BadHash != 0 {
 		invalidate(row, fmt.Sprintf("body hash mismatch=%d", gen.Errors.BadHash))
 	}
-	wantUp := (gen.Sent - gen.Errors.Status) + (gen.ProbeSent - gen.ProbeStatus)
-	if upReq != wantUp {
-		invalidate(row, fmt.Sprintf("upstream requests %d != generator offered %d (load %d, probe %d)", upReq, wantUp, gen.Sent-gen.Errors.Status, gen.ProbeSent-gen.ProbeStatus))
+	// A request that got no answer may or may not have reached the upstream, so
+	// the count has bounds: every good answer came from there, no refusal did.
+	least := gen.Success + gen.ProbeSuccess
+	most := (gen.Sent - gen.Errors.Status) + (gen.ProbeSent - gen.ProbeStatus)
+	if upReq < least || upReq > most {
+		invalidate(row, fmt.Sprintf("upstream requests %d outside %d..%d (good answers..sent and not refused)", upReq, least, most))
 	}
 }
 
