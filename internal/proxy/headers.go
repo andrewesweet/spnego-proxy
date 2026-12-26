@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -31,14 +32,12 @@ func generateObfuscatedID() string {
 	return "_" + randomHex(4)
 }
 
-// appendHeaderValue appends value to the existing comma-separated header
-// identified by key, or sets it when the header is absent.
+// appendHeaderValue appends value to the comma-separated header identified by
+// key. A header sent on several field lines becomes one line that keeps every
+// value in order (RFC 9110 §5.3).
 func appendHeaderValue(header http.Header, key, value string) {
-	if existing := header.Get(key); existing != "" {
-		header.Set(key, existing+", "+value)
-	} else {
-		header.Set(key, value)
-	}
+	values := slices.DeleteFunc(header.Values(key), func(v string) bool { return v == "" })
+	header.Set(key, strings.Join(append(values, value), ", "))
 }
 
 // injectForwardingHeaders adds RFC 7239 Forwarded and/or de-facto

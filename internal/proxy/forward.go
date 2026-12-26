@@ -32,7 +32,7 @@ func (s *ClientSession) validateRequest(req *http.Request) (proceed bool, pe *pr
 	// RFC 9110 §7.6.3: loop detection must run BEFORE sanitizeHopByHop so
 	// that a client sending "Connection: Via" cannot strip Via and bypass
 	// the check.
-	if prior := req.Header.Get(headerVia); prior != "" && strings.Contains(prior, s.cfg.Pseudonym) {
+	if prior := strings.Join(req.Header.Values(headerVia), ", "); strings.Contains(prior, s.cfg.Pseudonym) {
 		slog.Warn("proxy loop detected", "via", prior, "pseudonym", s.cfg.Pseudonym, "client_addr", s.clientAddr, "method", req.Method, "host", req.Host)
 		return false, errProxyLoopDetected
 	}
