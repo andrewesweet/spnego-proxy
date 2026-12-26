@@ -26,8 +26,11 @@ type Mode string
 const (
 	ModeS1 Mode = "S1" // keep-alive GET through a proxy
 	ModeS2 Mode = "S2" // fresh CONNECT + 64-byte echo
+	ModeS3 Mode = "S3" // closed-loop 1 MiB body download or upload
 	ModeS4 Mode = "S4" // bulk bidirectional tunnels to a byte target
 	ModeS5 Mode = "S5" // idle tunnels opened, held, then probed
+	ModeS6 Mode = "S6" // S1 load beside slow readers of large streaming bodies
+	ModeS7 Mode = "S7" // S1 load stepped through overload and back to 0.5x
 )
 
 // Config describes one generator run. Zero fields take the defaults in
@@ -39,9 +42,10 @@ type Config struct {
 	ConnectHost    string // CONNECT target authority, default "echo:443"
 	Rate           float64
 	Duration       time.Duration
-	Conns          int // S1 persistent connection workers
-	Workers        int // S2 workers (fresh connection per operation)
-	BodySize       int // S1 response body bytes
+	Conns          int      // S1 persistent connection workers
+	Workers        int      // S2 workers (fresh connection per operation)
+	BodySize       int      // S1 response body bytes
+	Headers        []string // extra field lines on every S1, S3, S6 and S7 request
 	Timeout        time.Duration
 	Drain          time.Duration
 	Lead           time.Duration
@@ -62,6 +66,19 @@ type Config struct {
 	IdleTunnels int
 	Hold        time.Duration
 	ProbeSize   int
+	// S3: upload instead of download.
+	Upload bool
+	// S6: slow readers.
+	SlowReaders int
+	SlowRate    int // bytes per second per slow reader
+	SlowBody    int // bytes per slow reader response
+	// S7: phase lengths.
+	StepDuration  time.Duration
+	FinalDuration time.Duration
+
+	// Internal hooks used by S6 to start and stop its background readers.
+	preSchedule  func()
+	postSchedule func()
 }
 
 // Event is a phase notification used by the runner (notably S5 memory
@@ -132,6 +149,21 @@ type ThreadCPU struct {
 	CPUSeconds float64 `json:"cpu_seconds"`
 }
 
+// StepResult is one phase of an S7 overload run.
+type StepResult struct {
+	Name            string         `json:"name"`
+	Multiplier      float64        `json:"multiplier"`
+	Rate            float64        `json:"rate"`
+	DurationSeconds float64        `json:"duration_seconds"`
+	Scheduled       int64          `json:"scheduled"`
+	Started         int64          `json:"started"`
+	Success         int64          `json:"success"`
+	Missed          int64          `json:"missed"`
+	GoodputRPS      float64        `json:"goodput_rps"`
+	Errors          Errors         `json:"errors"`
+	Latency         LatencySummary `json:"latency"`
+}
+
 // Result is the complete JSON record of one generator run.
 type Result struct {
 	Type                string         `json:"type"`
@@ -166,6 +198,14 @@ type Result struct {
 	CPUsAllowed         int            `json:"cpus_allowed"`
 	StartUnixNano       int64          `json:"start_unix_nano"`
 	EndUnixNano         int64          `json:"end_unix_nano"`
+	SlowReaders         int            `json:"slow_readers,omitempty"`
+	SlowRequests        int64          `json:"slow_requests,omitempty"`
+	SlowBytes           int64          `json:"slow_bytes,omitempty"`
+	SlowFinished        int64          `json:"slow_finished,omitempty"`
+	SlowErrors          Errors         `json:"slow_errors,omitempty"`
+	Steps               []StepResult   `json:"steps,omitempty"`
+	Recovered           bool           `json:"recovered,omitempty"`
+	RecoveryMs          float64        `json:"recovery_ms,omitempty"`
 }
 
 func (c *Config) normalize() error {
@@ -238,6 +278,45 @@ func (c *Config) normalize() error {
 		if c.ProbeSize <= 0 {
 			c.ProbeSize = 64
 		}
+	case ModeS3:
+		if c.Conns <= 0 {
+			c.Conns = 16
+		}
+		if c.Duration <= 0 {
+			return errors.New("load: S3 needs Duration")
+		}
+	case ModeS6:
+		if c.Conns <= 0 {
+			c.Conns = 64
+		}
+		if c.Rate <= 0 || c.Duration <= 0 {
+			return errors.New("load: S6 needs Rate and Duration")
+		}
+		if c.SlowReaders <= 0 {
+			c.SlowReaders = 64
+		}
+		if c.SlowRate <= 0 {
+			c.SlowRate = 32 * 1024
+		}
+		if c.SlowBody <= 0 {
+			c.SlowBody = 64 << 20
+		}
+	case ModeS7:
+		if c.Conns <= 0 {
+			c.Conns = 64
+		}
+		if c.Rate <= 0 {
+			return errors.New("load: S7 needs Rate")
+		}
+		if c.StepDuration <= 0 {
+			c.StepDuration = time.Second
+		}
+		if c.FinalDuration <= 0 {
+			c.FinalDuration = 2 * time.Second
+		}
+		if c.FinalDuration < 500*time.Millisecond {
+			return errors.New("load: S7 needs FinalDuration >= 500ms")
+		}
 	default:
 		return errors.New("load: unknown mode " + string(c.Mode))
 	}
@@ -246,6 +325,12 @@ func (c *Config) normalize() error {
 	}
 	if c.Hold > 60*time.Second {
 		c.Hold = 60 * time.Second
+	}
+	if c.StepDuration > 60*time.Second {
+		c.StepDuration = 60 * time.Second
+	}
+	if c.FinalDuration > 60*time.Second {
+		c.FinalDuration = 60 * time.Second
 	}
 	return nil
 }
@@ -258,6 +343,9 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	if cfg.SetGC {
 		old := debug.SetGCPercent(cfg.GCPercent)
 		defer debug.SetGCPercent(old)
+	}
+	if len(cfg.Headers) > 0 { // one run per process, so the shared text can change
+		clientHeaders = defaultHeaders + strings.Join(cfg.Headers, "\r\n") + "\r\n"
 	}
 	res := &Result{
 		Type:        "result",
@@ -288,6 +376,12 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 		err = runS4(ctx, &cfg, res)
 	case ModeS5:
 		err = runS5(ctx, &cfg, res)
+	case ModeS3:
+		err = runS3(ctx, &cfg, res)
+	case ModeS6:
+		err = runS6(ctx, &cfg, res)
+	case ModeS7:
+		err = runS7(ctx, &cfg, res)
 	}
 	res.EndUnixNano = time.Now().UnixNano()
 	res.WallSeconds = time.Since(startUnix).Seconds()

@@ -7,7 +7,7 @@ Lab: [lab-design.md](lab-design.md). Evidence: [research](../../research/port-co
 
 Two new implementations of the proxy, `ports/rust` and `ports/blood`, take the same command line as
 the Go one and are judged by the same black-box lab. Go stays the shipped product. It also has to
-pass the contract, and today it does not. Of 99 required rules, 91 are checked on the wire and Go
+pass the contract, and at the start it did not. Of the first 99 required rules, 91 are checked on the wire and Go
 fails 15 of them; the other 8 need each language's own tests, and Go passes all 8.
 
 The answer comes in three parts, never one score:
@@ -281,7 +281,7 @@ Boxes for every slice, in each port:
 - [ ] Live: `lab conform -c <port> -slice <x>` and `lab native -c <port> -slice <x>` exit 0.
 - [ ] Perf: from slice c, `lab bench -blocks 6` is recorded. Nothing is tuned to it.
 
-The baseline is done when all 99 required rules pass against `contract/v1`, Astra has reviewed the
+The baseline is done when all 100 required rules pass against `contract/v1`, Astra has reviewed the
 port, and the orchestrator has tagged `baseline/rust` or `baseline/blood`.
 
 **First step for Blood.** A walking skeleton before slice a: one process that logs in through the C

@@ -100,7 +100,7 @@ written contract, never Go's behaviour. Rulings on the places where Go deviates:
   idle timeout, max-conns, keep-alive rebinding, TLS.
 - Imported vectors: aws/http-desync-guardian, httpwg/structured-field-tests.
 - Output per id: PASS, FAIL, NOT-COVERED. `lab conform` prints coverage against the catalogue.
-- Required to compete: priority P0, 91 `wire` and 8 `native` rules. It holds every MUST that applies to
+- Required to compete: priority P0, 92 `wire` and 8 `native` rules. It holds every MUST that applies to
   an HTTP/1.1 proxy, and the parts of our own specification that clients rely on.
 - Native rules state behaviour, not Go's way of getting it. `contestants/<name>.json` names a command
   for each and the lines that prove its tests ran; `lab native` runs them.
@@ -120,15 +120,17 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 | S1max | the same, each connection sending as fast as it is answered | req/s |
 | S1wrk | S1max driven by a four-thread wrk | req/s |
 | S2 | new CONNECT + 64 B echo, open loop | setup-to-first-byte p50, p99; CPU per tunnel (whole stack, token included) |
-| S3 | 1 MiB bodies, 16 connections, each way | CPU s per GiB |
+| S3 | 1 MiB bodies, 16 connections, each way | CPU s per GiB, one figure per direction |
 | S4 | bulk tunnels, 16, bidirectional | CPU s per GiB relayed, both directions counted; GiB/s |
 | S5 | 0, 100, 500 idle tunnels, then 1,000 with -max-conns 0 | MiB in use when idle (PSS) and when loaded (PSS, cgroup); memory per tunnel, threads and probe latency reported only |
 | S6 | 64 slow readers beside S1 load | p99 of the fast clients |
-| S7 | overload: 0.5x to 2x capacity | error mix, p99, recovery time |
+| S7 | overload: 0.5x to 2x the slowest capacity, then back | goodput at 2x; recovery time (errors and p99 per step reported) |
 | S8 | start to first 200, median of five starts, login included | ms; time from SIGTERM to exit reported only |
 | B1 | build: clean, no-op, one-line change, dev and release | s, peak MiB, binary bytes |
 
-- First version: S1, S1max, S1wrk, S2, S4, S5, S8 and B1. S3, S6 and S7 follow once it passes selftest.
+- S3, S6 and S7 run when named; the rest run by default.
+- Windows' own load is sampled once a second beside every run and counts towards the discard rule.
+  Free Windows memory under 500 MiB is a warning in the report.
 - Capacity: highest offered rate held with p99 < 10 ms, zero errors, no missed arrivals and no
   unfinished requests. Found by step search, then confirmed by separate 30 s runs. It sets the
   fixed rate and is reported; it is found once, so it has no interval and wins nothing. S1max does.
