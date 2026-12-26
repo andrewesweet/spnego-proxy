@@ -228,7 +228,7 @@ func forwardTunnel(conn, peerConn net.Conn, reqReader, peerReader *bufio.Reader,
 // relays the response to the client (D7), and then starts bidirectional
 // forwarding only after a 2xx is confirmed.
 func handleConnectTunnel(conn, proxyConn net.Conn, reqReader *bufio.Reader, req *http.Request, pseudonym, clientAddr string, idleTimeout time.Duration) {
-	upstreamReader := newResponseReader(proxyConn)
+	upstreamReader := newHeadReader(proxyConn)
 	resp, clientErr, err := readThroughInterim(conn, req, func() (*http.Response, error) { //nolint:bodyclose // S3: resp.Body is the raw tunnel stream; closing it would shut down the TCP connection we forward below.
 		return readUpstreamResponse(upstreamReader, req, pseudonym)
 	})

@@ -391,7 +391,7 @@ func TestSessionBusyResponseObservesCancellationWithoutWatcher(t *testing.T) {
 			defer func() { _ = client.Close() }()
 			defer func() { _ = server.Close() }()
 			_ = client.SetDeadline(time.Now().Add(5 * time.Second))
-			s := &ClientSession{ctx: ctx, conn: server, cfg: cfg, reqReader: bufio.NewReader(server)}
+			s := &ClientSession{ctx: ctx, conn: server, cfg: cfg, reqReader: newHeadReader(server)}
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
@@ -437,7 +437,7 @@ func TestReadRequestDropsRequestParsedAfterShutdown(t *testing.T) {
 	defer cancel()
 
 	s := &ClientSession{ctx: ctx, conn: server, cfg: Config{ReadTimeout: time.Second}}
-	s.reqReader = bufio.NewReader(&shutdownInjectingReader{
+	s.reqReader = newHeadReader(&shutdownInjectingReader{
 		cancel: cancel,
 		r:      strings.NewReader("GET http://example.test/one HTTP/1.1\r\nHost: example.test\r\n\r\n"),
 	})
@@ -465,7 +465,7 @@ func TestRequestAdmissionDropsBufferedRequestAfterCancellation(t *testing.T) {
 			}
 			pipeline := "GET http://example.test/one HTTP/1.1\r\nHost: example.test\r\n\r\n" +
 				"GET http://" + secondHost + "/two HTTP/1.1\r\nHost: " + secondHost + "\r\n\r\n"
-			s := &ClientSession{ctx: ctx, conn: server, cfg: Config{ReadTimeout: time.Second}, reqReader: bufio.NewReader(strings.NewReader(pipeline))}
+			s := &ClientSession{ctx: ctx, conn: server, cfg: Config{ReadTimeout: time.Second}, reqReader: newHeadReader(strings.NewReader(pipeline))}
 			if _, err := s.readRequest(); err != nil {
 				t.Fatal(err)
 			}

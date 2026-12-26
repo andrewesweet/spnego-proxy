@@ -11,10 +11,10 @@ import (
 	"time"
 )
 
-// TestResponseReaderKeepsStreamAligned reads several responses and trailing
+// TestHeadReaderKeepsStreamAligned reads several responses and trailing
 // tunnel bytes from one stream, whatever sizes the bytes arrive in, with a
 // head larger than the read buffer in the middle.
-func TestResponseReaderKeepsStreamAligned(t *testing.T) {
+func TestHeadReaderKeepsStreamAligned(t *testing.T) {
 	big := strings.Repeat("x", 10_000)
 	stream := "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none" +
 		"HTTP/1.1 200 OK\r\nX-Big: " + big + "\r\nContent-Length: 3\r\n\r\ntwo" +
@@ -28,7 +28,7 @@ func TestResponseReaderKeepsStreamAligned(t *testing.T) {
 	}
 	for name, wrap := range readers {
 		t.Run(name, func(t *testing.T) {
-			r := newResponseReader(wrap(strings.NewReader(stream)))
+			r := newHeadReader(wrap(strings.NewReader(stream)))
 			req := &http.Request{Method: http.MethodGet}
 			for _, want := range []string{"one", "two", "three", ""} {
 				resp, err := r.readResponse(req)
@@ -52,26 +52,34 @@ func TestResponseReaderKeepsStreamAligned(t *testing.T) {
 	}
 }
 
-// TestResponseReaderRejectsMalformedHeadAtOnce verifies that a peer that sends a
+// TestHeadReaderRejectsMalformedHeadAtOnce verifies that a peer that sends a
 // line that cannot be part of a head, and then stays silent, does not hold the
 // reader.
-func TestResponseReaderRejectsMalformedHeadAtOnce(t *testing.T) {
-	response := func(r *responseReader) error {
+func TestHeadReaderRejectsMalformedHeadAtOnce(t *testing.T) {
+	response := func(r *headReader) error {
 		resp, err := r.readResponse(&http.Request{Method: http.MethodGet})
 		if err == nil {
 			_ = resp.Body.Close()
 		}
 		return err
 	}
+	request := func(r *headReader) error {
+		_, err := r.readRequest()
+		return err
+	}
 	tests := []struct {
 		name string
-		read func(*responseReader) error
+		read func(*headReader) error
 		sent string
 	}{
 		{"response not HTTP", response, "THIS IS NOT HTTP\r\n"},
 		{"response status", response, "HTTP/1.1 error\r\n"},
 		{"response field without colon", response, "HTTP/1.1 200 OK\r\nno colon\r\n"},
 		{"response fold first", response, "HTTP/1.1 200 OK\r\n fold: x\r\n"},
+		{"request not HTTP", request, "THIS IS NOT HTTP\r\n"},
+		{"request without target", request, "GET  HTTP/1.1\r\n"},
+		{"request version", request, "GET / HTTP/x\r\n"},
+		{"request field without colon", request, "GET / HTTP/1.1\r\nno colon\r\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -79,7 +87,7 @@ func TestResponseReaderRejectsMalformedHeadAtOnce(t *testing.T) {
 			defer func() { _ = pw.Close() }()
 			go func() { _, _ = io.WriteString(pw, tt.sent) }()
 			done := make(chan error, 1)
-			go func() { done <- tt.read(newResponseReader(pr)) }()
+			go func() { done <- tt.read(newHeadReader(pr)) }()
 			select {
 			case err := <-done:
 				if err == nil || errors.Is(err, io.ErrUnexpectedEOF) {
