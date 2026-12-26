@@ -253,8 +253,10 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 - CPU and memory cover the whole process tree. No helper outside the budget.
 - S5 probes every idle tunnel at the end, and memory is read again after churn and load, so
   dropped tunnels, deferred GC and leaks show.
-- Build timings copy only what git tracks or would track, use an isolated cache, downloaded
-  dependencies and a real one-line change, and include C shims. A different contestant goes first in
-  each repetition. PGO preparation time is listed separately.
+- Build timings copy only what git tracks or would track, use an empty build cache for the clean
+  build and the same warm cache for the no-op and one-line builds, keep downloaded dependencies
+  available, and include C shims. Go's GOCACHE, Cargo's target dir and Blood's BLOOD_CACHE_DIR
+  store outside the source copy; each row records the cache state. A different contestant goes
+  first in each repetition. PGO preparation time is listed separately.
 - Report: winner, value, interval and any regression per scenario. No combined score: it would
   count capacity and CPU twice and hide a bad tail.

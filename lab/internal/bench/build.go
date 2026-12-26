@@ -34,6 +34,7 @@ type BuildRow struct {
 	Seconds         float64 `json:"seconds"`
 	PeakMemoryBytes int64   `json:"peak_memory_bytes"`
 	BinaryBytes     int64   `json:"binary_bytes"`
+	CacheState      string  `json:"cache_state"`
 	GeneratorOutput string  `json:"binary_example"` // e.g. output path suffix only
 }
 
@@ -77,7 +78,7 @@ func expandContestantEnv(c env.Contestant, workers int) map[string]string {
 	return c.EnvFor(env.Limits{Workers: workers})
 }
 
-func runMeasuredBuild(ctx context.Context, scratchRoot, outBin, cacheDir, buildCmd string, extraEnv map[string]string) (seconds float64, peakBytes, binBytes int64, err error) {
+func runMeasuredBuild(ctx context.Context, scratchRoot, outBin string, cacheEnv map[string]string, buildCmd string, extraEnv map[string]string) (seconds float64, peakBytes, binBytes int64, err error) {
 	tmpDir, err := os.MkdirTemp("", "opencode-lab-build-measure-")
 	if err != nil {
 		return 0, 0, 0, err
@@ -105,12 +106,14 @@ exit $st`
 	cmd.Dir = scratchRoot
 	envMap := map[string]string{
 		"OUT":           outBin,
-		"GOCACHE":       cacheDir,
 		"GOPROXY":       "off",
 		"LAB_BUILD_DIR": scratchRoot,
 		"LAB_BUILD_CMD": buildCmd,
 		"LAB_TIME_FILE": timeFile,
 		"LAB_PEAK_FILE": peakFile,
+	}
+	for k, v := range cacheEnv {
+		envMap[k] = v
 	}
 	for k, v := range extraEnv {
 		envMap[k] = v
@@ -153,12 +156,33 @@ func filteredEnv(env []string) []string {
 		name, _, _ := strings.Cut(kv, "=")
 		switch name {
 		case "OUT", "GOCACHE", "GOPROXY", "LAB_BUILD_DIR", "LAB_BUILD_CMD", "LAB_TIME_FILE", "LAB_PEAK_FILE",
-			"RUSTC_WRAPPER", "CARGO_TARGET_DIR": // a shared cache would make a clean build warm
-			continue
+			"RUSTC_WRAPPER", "CARGO_TARGET_DIR", "BLOOD_CACHE_DIR", "BLOOD_OBJ_CACHE", "BLOOD_PKG_CACHE", "BLOOD_DB":
+			continue // a shared cache would make a clean build warm
 		}
 		out = append(out, kv)
 	}
 	return out
+}
+
+func buildCacheEnv(cacheRoot string) (map[string]string, error) {
+	dirs := map[string]string{
+		"GOCACHE":          filepath.Join(cacheRoot, "go"),
+		"CARGO_TARGET_DIR": filepath.Join(cacheRoot, "cargo"),
+		"BLOOD_CACHE_DIR":  filepath.Join(cacheRoot, "blood"),
+	}
+	for _, d := range dirs {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return nil, err
+		}
+	}
+	pkgCache := os.Getenv("BLOOD_PKG_CACHE")
+	if pkgCache == "" {
+		if base, err := os.UserCacheDir(); err == nil {
+			pkgCache = filepath.Join(base, "blood", "v1", "pkgs")
+		}
+	}
+	dirs["BLOOD_PKG_CACHE"] = pkgCache
+	return dirs, nil
 }
 
 func buildOnce(ctx context.Context, root string, c env.Contestant, profile string, rep int) ([]BuildRow, error) {
@@ -168,9 +192,9 @@ func buildOnce(ctx context.Context, root string, c env.Contestant, profile strin
 	}
 	defer os.RemoveAll(scratchParent)
 	scratchRoot := filepath.Join(scratchParent, "src")
-	cacheDir := filepath.Join(scratchParent, "gocache")
 	outBin := filepath.Join(scratchParent, "out.bin")
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+	cacheEnv, err := buildCacheEnv(filepath.Join(scratchParent, "cache"))
+	if err != nil {
 		return nil, err
 	}
 	srcRoot := root
@@ -208,9 +232,13 @@ func buildOnce(ctx context.Context, root string, c env.Contestant, profile strin
 				return nil, err
 			}
 		}
-		secs, peak, binBytes, err := runMeasuredBuild(ctx, scratchRoot, outBin, cacheDir, buildCmd, extraEnv)
+		secs, peak, binBytes, err := runMeasuredBuild(ctx, scratchRoot, outBin, cacheEnv, buildCmd, extraEnv)
 		if err != nil {
 			return nil, fmt.Errorf("%s %s %s rep %d: %w", c.Name, profile, phase, rep, err)
+		}
+		cacheState := "warm"
+		if phase == "clean" {
+			cacheState = "empty"
 		}
 		rows = append(rows, BuildRow{
 			Contestant:      c.Name,
@@ -220,6 +248,7 @@ func buildOnce(ctx context.Context, root string, c env.Contestant, profile strin
 			Seconds:         secs,
 			PeakMemoryBytes: peak,
 			BinaryBytes:     binBytes,
+			CacheState:      cacheState,
 		})
 	}
 	return rows, nil

@@ -45,6 +45,8 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   and reads it at 32 KiB/s. A slow reader that finishes early, errors, or is not held back
   invalidates the row. Holding back is proved by blocked writes counted at the upstream. The
   headline is p99 of the fast clients; proxy peak memory is reported too.
+- Build rows use an empty build cache for the clean phase and the same warm cache for no-op and
+  one-line phases (Go GOCACHE, Cargo target dir, Blood BLOOD_CACHE_DIR); `cache_state` records it.
 - Capacity search accepts a maximum only between a confirmed rate and a rate at most 10 % higher
   that failed twice; after a failed confirmation it steps down, then searches up again once a
   lower rate is confirmed. No untried rate is reported as a limit. `capacity.jsonl` keeps every
