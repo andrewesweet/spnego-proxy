@@ -319,9 +319,15 @@ fn Session.on_closing(mut s: Session) -> Turn {
     if s.client.fin && s.client.eof { .Ask(.Close { reset: false }) } else { .Wait }
 }
 
-/// A request that cannot be read. Only the first one on a connection is
-/// answered: after that the client may already be waiting for something else.
+/// Answers a request whose head arrived whole and cannot be served.
 fn Session.bad_request(mut s: Session, why: str, now: u64) -> Turn needs { Log } {
+    s.refuse_request(why, now)
+    .Again
+}
+
+/// The head of a request did not arrive whole. Only the first one on a
+/// connection is answered: a client may end the connection after any response.
+fn Session.no_request(mut s: Session, why: str, now: u64) -> Turn needs { Log } {
     if s.served > 0 {
         Log.event(.Debug, "keep-alive loop ended", [attr("error", why), attr("client_addr", s.peer)])
         s.begin_closing(now)
@@ -346,9 +352,9 @@ fn Session.on_head(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Tur
     }
     let .Some(end) = head_end(s.client.rx.view_of(), s.scanned) else {
         s.scanned = s.client.rx.len()
-        if s.scanned > MAX_HEAD { return s.bad_request("request head too large", now) }
+        if s.scanned > MAX_HEAD { return s.no_request("request head too large", now) }
         if !s.client.eof { return .Wait }
-        if s.scanned > 0 { return s.bad_request("unexpected EOF", now) }
+        if s.scanned > 0 { return s.no_request("unexpected EOF", now) }
         s.begin_closing(now)
         return .Again
     }
