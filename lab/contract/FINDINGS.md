@@ -76,6 +76,18 @@ Contract FEAT-LOG-3 expects `error, error_type, target, client_addr, path` on
 `error_type` is present on upstream dial errors (`failed to connect to proxy`)
 but absent on the direct path.
 
+## Product notes, outside the contract
+
+Both are read from the code. Nobody has triggered them.
+
+- **A password over 4,096 bytes is cut without a word (FEAT-AUTH-4).** The login then fails as a
+  wrong password. Refusing the file at start-up would say why. That changes released behaviour, so
+  the operator decides.
+- **Go reads a corrected password file twice.** `checkPasswordRejected` compares one copy and
+  `ticketGrantingClient` logs in with the next. If the old file comes back in between, the rejected
+  password is sent once more, which counts towards an account lockout. The Rust port had the same
+  fault and now uses the copy it checked.
+
 ## Ruling-table points left unclear
 
 - **STD-E1 (TE+CL, request)**: settled. RFC 9112 §6.1 lets a server reject such a request or
