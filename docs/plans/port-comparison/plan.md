@@ -136,12 +136,12 @@ Jobs 2 and 3 need changes that only the operator can make; job 1 needs none.
 
 | Problem | Seen on 26 December | Fix | Who |
 |---|---|---|---|
-| A stuck `wslhost.exe` uses 94 % of one core | 10 hours of kernel time; Linux cannot see it | `wsl --shutdown`, which ends every session, then the existing heal script | orchestrator, through a thread on the Windows host |
-| Windows has about 220 MB of memory free | 4.7 GB held compressed, 450 pages read in per second | the restart above; close what is not needed; limit agents' builds to 6 GB | U0 |
-| Power plan is Balanced | the clock may drop between runs | High performance during U6 and U9, Balanced again after | orchestrator |
+| A stuck `wslhost.exe` uses 94 % of one core | 10 hours of kernel time; Linux cannot see it | done: `wsl --shutdown`, then the heal script; the process is gone | orchestrator, through a thread on the Windows host |
+| Windows has about 220 MB of memory free | 4.7 GB held compressed, 450 pages read in per second | agents' builds are capped at 5 GB together. The restart did not free enough: Windows Terminal alone holds 5.4 GB and must be closed and reopened before U6 and U9 | cap: done; Terminal: operator |
+| Power plan is Balanced | the clock may drop between runs | the High performance plan exists; it is switched on for U6 and U9 only | orchestrator |
 | The lab cannot see Windows' load | the "other CPU" check covers Linux only | sample Windows' CPU and free memory around each block, discard on the same rule | U1 |
 | `master` had no branch protection | a merge publishes a release, and agents have full access | done: a ruleset requires a PR and green checks; only the release app may bypass it | U0 |
-| Missing tools on the laptop | no `cargo-nextest` or `cargo-llvm-cov` | install for the user only | U0 |
+| Missing tools on the laptop | no `cargo-nextest` or `cargo-llvm-cov` | install for the user only | U3 |
 
 ## Order of work
 
@@ -195,12 +195,12 @@ integration branch, cut from master. Each thread has its own worktree and branch
 
 ## U0. Commit the lab
 
-- [ ] Depends on: the operator's go and the fixes listed above.
-- [ ] Files: `lab/`, `docs/research/`, `docs/plans/port-comparison/`, `spikes/`, `.gitignore`.
-- [ ] Change: one commit per part on `lab/port-comparison`, build outputs and results ignored.
-- [ ] Unit: `go vet ./... && go test ./...` in `lab/` and at the root.
-- [ ] Live: a fresh clone runs `lab conform -c go` and gets the recorded verdicts.
-- [ ] Perf: none.
+- [x] Depends on: the operator's go and the fixes listed above.
+- [x] Files: `lab/`, `docs/research/`, `docs/plans/port-comparison/`, `spikes/`, `.gitignore`.
+- [x] Change: one commit per part on `lab/port-comparison`, build outputs and results ignored.
+- [x] Unit: `go vet ./... && go test ./...` in `lab/` and at the root.
+- [x] Live: a fresh clone runs `lab conform -c go` and gets the recorded verdicts.
+- [x] Perf: none.
 
 ## U1. Finish the lab
 
