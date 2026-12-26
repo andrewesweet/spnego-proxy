@@ -378,6 +378,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 
 	slog.Debug("proxy request", "method", req.Method, "uri", req.RequestURI, "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia), "iter", iter)
 	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, s.proxyConn, req, func() error {
+		keepEmptyOptionsPath(req, true)
 		return req.WriteProxy(s.proxyConn)
 	}, func() (*http.Response, error) {
 		return readUpstreamResponse(s.upstreamReader, req, s.cfg.Pseudonym)
@@ -432,11 +433,10 @@ func (s *ClientSession) tunnelViaUpstream(req *http.Request) {
 	handleConnectTunnel(s.conn, proxyConn, s.reqReader.Reader, req, s.cfg.Pseudonym, s.clientAddr, s.cfg.IdleTimeout, s.cfg.ResponseTimeout)
 }
 
-// writeResponse relays one response to the client.
-// Response.Write reads the body to its end and closes
-// it, so no separate drain follows: a read or close failure on the body comes
-// back from Write as the error, and callers treat it as fatal because a failed
-// write leaves the client stream misaligned (D2).
+// writeResponse relays one response to the client. relayResponse reads the body
+// to its end, so no separate drain follows: a read or close failure on the body
+// comes back as the error, and callers treat it as fatal because a failed write
+// leaves the client stream misaligned (D2).
 // Shutdown is checked against the context before serialization, independently
 // of the idle-connection watcher. Do not hold s.mu across Write: cancellation
 // must not block on or alter a response whose serialization has already begun.
@@ -450,19 +450,5 @@ func (s *ClientSession) writeResponse(resp *http.Response) error {
 	// Write has already closed the body when it succeeded; this close only
 	// releases it on the error path.
 	_ = resp.Body.Close()
-	return err
-}
-
-// relayResponse writes resp to the client. When the server stops part-way
-// through a body that only the end of the connection delimits, an orderly
-// close would make the message look complete (RFC 9112 §8), so the client
-// connection is reset instead.
-func relayResponse(conn net.Conn, resp *http.Response) error {
-	endsWithConnection := resp.ContentLength < 0 && len(resp.TransferEncoding) == 0
-	err := resp.Write(conn)
-	if tc, ok := conn.(*net.TCPConn); ok && err != nil && endsWithConnection {
-		_ = tc.SetLinger(0)
-		_ = tc.Close()
-	}
 	return err
 }

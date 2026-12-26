@@ -189,6 +189,7 @@ func (s *ClientSession) relayDirect(req *http.Request, targetConn *responseConn,
 	slog.Debug("noproxy HTTP response forwarding start", "target", target, "client_addr", s.clientAddr, "iter", iter)
 	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, targetConn, req, func() error {
 		// Write request in origin form (not proxy form).
+		keepEmptyOptionsPath(req, false)
 		return req.Write(targetConn)
 	}, func() (*http.Response, error) {
 		return readForwardableResponse(upstreamReader, req, s.cfg.Pseudonym)
