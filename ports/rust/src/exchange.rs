@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::BytesMut;
+use jiff::Timestamp;
+use jiff::fmt::rfc2822::DateTimePrinter;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -161,6 +163,13 @@ where
             };
             Failure::Answer(answer, error.to_string())
         })?;
+        // RFC 9110 §7.8: no Upgrade field was sent, so there is nothing to switch to.
+        if head.status == 101 {
+            return Err(Failure::Answer(
+                ProxyError::UnparseableResponse,
+                "the server switched protocols without being asked".into(),
+            ));
+        }
         if !head.is_interim() {
             if terms.authenticated && head.status == 407 {
                 return Err(Failure::Answer(
@@ -203,7 +212,7 @@ where
         };
         Failure::Answer(answer, error.to_string())
     })?;
-    if body.conflict {
+    if body.chunked && head.fields.contains("Content-Length") {
         log!(Warn, "TE/CL conflict resolved",
             "direction" => "response",
             "action" => "removed Content-Length per RFC 9112 §6.3",
@@ -212,9 +221,8 @@ where
     }
     let reusable = !terms.closing
         && !head.closes()
-        && !body.conflict
+        && !body.suspect
         && body.framing != Framing::UntilClose
-        && head.status != 101
         && matches!(patience.progress(), Progress::Sent(_))
         && !terms.shutdown.is_cancelled();
 
@@ -243,6 +251,12 @@ fn join(head: &ResponseHead, name: &str) -> String {
     values.join(", ")
 }
 
+fn http_date(time: Timestamp) -> String {
+    DateTimePrinter::new()
+        .timestamp_to_rfc9110_string(&time)
+        .expect("only a year before 0 has no such form")
+}
+
 /// Writes a response head for the client. `body` is absent for an interim response.
 fn response_head(
     mut head: ResponseHead,
@@ -257,6 +271,10 @@ fn response_head(
     }
     head.fields.push("Via", terms.via(head.version));
     if let Some(body) = body {
+        // RFC 9110 §6.6.1. The head has only just arrived, so now is the time of receipt.
+        if !head.fields.contains("Date") {
+            head.fields.push("Date", http_date(Timestamp::now()));
+        }
         if let Some(length) = body.length {
             head.fields.push("Content-Length", length.to_string());
         } else if chunked {
