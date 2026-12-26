@@ -140,7 +140,7 @@ stopped by the compiler, violated in a model, caught in running code, false alar
   would not charge. The final report gives each proxy's binds per start beside its S8 time.
   One traced start with a login: Go 3 binds taking 19 ms, Rust 4 taking 10.5 ms, Blood 4 taking 10.3 ms.
   Single calls took 0.6 to 10 ms, so the count alone does not correct S8. The S8 medians of the baseline
-  race lie within 5 ms of each other, so Bravo decides the start-up ranking: it takes 0.01 ms per bind.
+  race lie within about 5 ms of each other, so the start-up ranking is taken from Bravo and named after it: it takes 0.01 ms per bind.
 - Windows' own load is sampled once a second beside every run and counts towards the discard rule.
   Free Windows memory under 500 MiB is a warning in the report.
 - Capacity: highest offered rate held with p99 < 10 ms, zero errors, no missed arrivals and no
@@ -183,10 +183,15 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 
 ## Statistics and claims
 
-- Fresh process and port for every run. A block runs each contestant once; all six orders
-  appear equally often. 24 blocks over at least two sessions for a claim, 6 for a quick look.
-- Paired log-ratios within a block, median, bootstrap over whole blocks, Holm correction over
-  every metric and every pair of contestants.
+- Fresh process and port for every run. A block runs each contestant once. The orders form Williams
+  squares, shuffled by a seed that the report names: each entry stands equally often in each place and
+  after each other entry, and each order runs on both CPU masks. 24 blocks over at least two sessions
+  for a claim, 6 for a quick look.
+- Paired log-ratios within a block, their median, and an interval from a bootstrap over whole blocks. The
+  p-value comes from the exact Wilcoxon signed-rank test, with Holm's correction over every metric and
+  every pair compared. The final race names its pairs in advance (`-pairs`): each language against its own
+  baseline, and the three optimised versions against each other.
+- A pair with a missing block is shown as not measured. A zero is a value and loses.
 - Margin: 10 %, and 25 % for p99. Interval wholly beyond the margin: a win. Wholly inside:
   equivalent. Anything else: inconclusive. The margin is symmetric on the log scale, so the order in
   which two contestants are named cannot change a verdict. The A/A/A pilot may raise the margin, never lower it.
@@ -202,6 +207,16 @@ stopped by the compiler, violated in a model, caught in running code, false alar
   measures the helper.
 - Each result carries: errors, upstream count against generator count, generator CPU share,
   proxy CPU share, CPU used by the whole guest (receive work can land outside the proxy), git revision, build command, tool versions.
+
+### What the final report must not claim
+
+- That a language is faster or leaner. It compares three proxies: one mature Go product and two new ports,
+  with different HTTP, TLS and Kerberos code, tuned by agents under the budgets of `optimise.md`. A claim
+  about languages would need several independent implementations of each.
+- That one start-up ranking holds everywhere. It holds for the machine it was measured on.
+- That CPU of the proxy is the cost of the system. Both are reported, because network work can land outside
+  the proxy: on two cores Blood's S4 took 0.41 s of proxy CPU per GiB against Go's 0.48, while the whole
+  guest took 1.85 against 1.65.
 
 ## Verifying the lab itself (`lab selftest`)
 

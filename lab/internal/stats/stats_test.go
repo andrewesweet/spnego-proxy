@@ -402,3 +402,40 @@ func TestVerdictIgnoresNames(t *testing.T) {
 		t.Errorf("slow second: %s %q", r.Verdict, r.Winner)
 	}
 }
+
+// The bootstrap once called two contestants different that were equal in every block.
+func TestSignedRankP(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		logs []float64
+		want float64
+	}{
+		{"all equal", make([]float64, 12), 1},
+		{"six on one side", []float64{1, 2, 3, 4, 5, 6}, 2.0 / 64},
+		{"six on the other side", []float64{-1, -2, -3, -4, -5, -6}, 2.0 / 64},
+		{"twelve on one side", []float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, 2.0 / 4096},
+		{"equal sizes share a rank", []float64{1, 1, 1, 1, 1, -1}, 14.0 / 64},
+		{"balanced", []float64{1, -1, 2, -2}, 1},
+		{"ties are left out", []float64{0, 0, 1, 2, 3, 4, 5, 6}, 2.0 / 64},
+	} {
+		if got := signedRankP(tc.logs); math.Abs(got-tc.want) > 1e-12 {
+			t.Errorf("%s: p = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestZeroLosesAndPairsLimitTheFamily(t *testing.T) {
+	var samples []Sample
+	for b := range 12 {
+		for name, v := range map[string]float64{"a": 100 + float64(b), "b": 0, "c": 100} {
+			samples = append(samples, Sample{Block: fmt.Sprint(b), Contestant: name, Metrics: map[string]float64{"goodput": v}})
+		}
+	}
+	cmp, err := Compare(samples, Options{MinBlocks: 12, Pairs: [][2]string{{"b", "a"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cmp.Results) != 1 || cmp.Results[0].Verdict != WIN || cmp.Results[0].Winner != "a" {
+		t.Fatalf("got %+v, want one result that a wins", cmp.Results)
+	}
+}
