@@ -334,6 +334,6 @@ func handleConnectTunnel(conn net.Conn, server *responseConn, reqReader, upstrea
 // from now on only the idle timeout applies.
 func newUpstreamTunnel(conn net.Conn, server *responseConn, reqReader, upstreamReader *headReader, idleTimeout time.Duration) *tunnel {
 	upstreamReader.src.conn = server.Conn
-	_ = server.Conn.SetReadDeadline(time.Time{})
+	_ = server.SetReadDeadline(time.Time{})
 	return newTunnel(conn, server.Conn, reqReader, upstreamReader, idleTimeout)
 }

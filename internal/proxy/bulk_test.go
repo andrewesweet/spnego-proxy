@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -15,7 +16,7 @@ import (
 )
 
 // bulkData returns bytes in which a lost, repeated or moved part shows.
-func bulkData(seed uint64, n int) []byte {
+func bulkData(seed, n int) []byte {
 	b := make([]byte, n)
 	_, _ = rand.NewChaCha8([32]byte{byte(seed)}).Read(b)
 	return b
@@ -62,9 +63,9 @@ func TestTunnelBulkBothWays(t *testing.T) {
 		go func() {
 			defer close(sent)
 			// Small and large writes, so that the copy changes its method.
-			for rest := down; len(rest) > 0; {
-				n := min(len(rest), 1+rand.IntN(200<<10))
-				if rand.IntN(4) == 0 {
+			for i, rest := 1, down; len(rest) > 0; i++ {
+				n := min(len(rest), i*7919%(200<<10))
+				if i%4 == 0 {
 					n = min(n, 100)
 				}
 				if _, err := conn.Write(rest[:n]); err != nil {
@@ -177,8 +178,8 @@ func TestBulkBodiesKeepConnections(t *testing.T) {
 				t.Errorf("read request %d: %v", i, err)
 				return
 			}
-			checkBulk(t, fmt.Sprint("request ", i), &slowReader{Reader: req.Body}, bulkData(uint64(i), sizes[i]))
-			body := bulkData(uint64(100+i), sizes[len(sizes)-1-i])
+			checkBulk(t, fmt.Sprint("request ", i), &slowReader{Reader: req.Body}, bulkData(i, sizes[i]))
+			body := bulkData(100+i, sizes[len(sizes)-1-i])
 			_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", len(body))
 			_, _ = conn.Write(body)
 		}
@@ -191,12 +192,13 @@ func TestBulkBodiesKeepConnections(t *testing.T) {
 	br := bufio.NewReader(conn)
 	for i, size := range sizes {
 		_, _ = fmt.Fprintf(conn, "POST http://example.test/%d HTTP/1.1\r\nHost: example.test\r\nContent-Length: %d\r\n\r\n", i, size)
-		_, _ = conn.Write(bulkData(uint64(i), size))
+		_, _ = conn.Write(bulkData(i, size))
 		resp, err := http.ReadResponse(br, nil)
 		if err != nil {
 			t.Fatalf("response %d: %v", i, err)
 		}
-		checkBulk(t, fmt.Sprint("response ", i), &slowReader{Reader: resp.Body}, bulkData(uint64(100+i), sizes[len(sizes)-1-i]))
+		checkBulk(t, fmt.Sprint("response ", i), &slowReader{Reader: resp.Body}, bulkData(100+i, sizes[len(sizes)-1-i]))
+		_ = resp.Body.Close()
 	}
 }
 
@@ -228,7 +230,8 @@ func TestBulkBodyCutShort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := io.Copy(io.Discard, resp.Body); err != io.ErrUnexpectedEOF || n != 1_000_000 {
+	defer func() { _ = resp.Body.Close() }()
+	if n, err := io.Copy(io.Discard, resp.Body); !errors.Is(err, io.ErrUnexpectedEOF) || n != 1_000_000 {
 		t.Errorf("got %d bytes and %v, want 1000000 and an unexpected EOF", n, err)
 	}
 }

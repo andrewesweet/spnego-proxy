@@ -84,11 +84,13 @@ func exchange(b *testing.B, conn net.Conn, br *bufio.Reader, method, request str
 	if err != nil {
 		b.Fatal(err)
 	}
-	if method != http.MethodConnect {
-		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-			b.Fatal(err)
-		}
+	if method == http.MethodConnect {
+		return // the body is the tunnel
 	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		b.Fatal(err)
+	}
+	_ = resp.Body.Close()
 }
 
 const benchGET = "GET http://example.test/path?q=1 HTTP/1.1\r\nHost: example.test\r\nUser-Agent: bench\r\nAccept: */*\r\n\r\n"

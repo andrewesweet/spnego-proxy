@@ -170,7 +170,7 @@ func (s *ClientSession) sendFastRequest(fr fastRequest) error {
 	out = append(out, part...)
 	_, _ = s.reqReader.Discard(len(part))
 	*fr.out = out
-	if _, err := s.proxyConn.Conn.Write(out); err != nil {
+	if _, err := s.proxyConn.Write(out); err != nil {
 		return err
 	}
 	rest, err := spliceBody(s.proxyConn.Conn, s.conn, fr.bodyLen-int64(len(part)), 0)

@@ -104,7 +104,7 @@ func (s *splicer) in(fd uintptr) bool {
 		return true
 	}
 	putSplicePipe(s.pipe)
-	if s.err == syscall.EAGAIN {
+	if errors.Is(s.err, syscall.EAGAIN) {
 		return false
 	}
 	s.err = os.NewSyscallError("splice", s.err)
@@ -118,7 +118,7 @@ func (s *splicer) give() (int, error) {
 		return 0, err
 	}
 	switch {
-	case s.err == syscall.EAGAIN:
+	case errors.Is(s.err, syscall.EAGAIN):
 		return 0, nil
 	case s.err != nil:
 		return 0, os.NewSyscallError("splice", s.err)
@@ -141,13 +141,13 @@ func (s *splicer) discard() {
 
 func (s *splicer) out(fd uintptr) bool {
 	s.n, s.err = splice(s.pipe.r, int(fd), s.held)
-	return s.err != syscall.EAGAIN || !s.mayWait
+	return !errors.Is(s.err, syscall.EAGAIN) || !s.mayWait
 }
 
 func splice(from, to, limit int) (int, error) {
 	for {
 		n, err := syscall.Splice(from, nil, to, nil, limit, spliceFlags)
-		if err != syscall.EINTR {
+		if !errors.Is(err, syscall.EINTR) {
 			return int(max(n, 0)), err
 		}
 	}
