@@ -46,9 +46,11 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
 - S7 steps open-loop S1 load through 0.5x, 1x, 1.5x and 2x the slowest contestant's S1
   capacity, then back to 0.5x. Each step reports goodput, errors by class and p99 from the
   intended start. The headline metrics are goodput at 2x and recovery time: the time after the
-  return to 0.5x until the p99 of every later 500 ms window is under 10 ms. Overload errors and
-  late requests are data, not invalid reasons. A generator or upstream above 70 % busy, or a
-  run that never recovers, invalidates the row.
+  return to 0.5x until the end of the first good 500 ms window that opens three good ones in a row.
+  A window is good when 99 % of the requests due in it succeed with a p99 under 10 ms. A proxy that
+  never recovers scores the whole phase and is counted under `never_recovered`. Overload errors and
+  late requests are data, not invalid reasons. A generator or upstream above 70 % busy invalidates
+  the row. `-rate-s1 R` freezes the load: the capacity is then taken as 2R.
 
 ## Windows host sampler
 

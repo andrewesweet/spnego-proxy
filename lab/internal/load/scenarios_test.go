@@ -332,7 +332,7 @@ func TestS7StepsAndRecovery(t *testing.T) {
 	cfg.Rate = 1000
 	cfg.Conns = 16
 	cfg.StepDuration = 50 * time.Millisecond
-	cfg.FinalDuration = 1 * time.Second
+	cfg.FinalDuration = 2 * time.Second
 	cfg.Timeout = 5 * time.Second
 	cfg.Drain = 300 * time.Millisecond
 	res, err := Run(context.Background(), cfg)
@@ -367,7 +367,7 @@ func TestS7NoticesNeverRecovered(t *testing.T) {
 	cfg.Rate = 40
 	cfg.Conns = 4
 	cfg.StepDuration = 80 * time.Millisecond
-	cfg.FinalDuration = 600 * time.Millisecond
+	cfg.FinalDuration = 1600 * time.Millisecond
 	cfg.Timeout = 500 * time.Millisecond
 	cfg.Drain = 300 * time.Millisecond
 	res, err := Run(context.Background(), cfg)
@@ -376,6 +376,9 @@ func TestS7NoticesNeverRecovered(t *testing.T) {
 	}
 	if res.Recovered {
 		t.Fatalf("recovered with 15 ms responses: recovery_ms=%g", res.RecoveryMs)
+	}
+	if res.RecoveryMs != 1600 {
+		t.Errorf("recovery_ms = %g without a recovery, want the whole phase", res.RecoveryMs)
 	}
 	if len(res.Steps) != 5 || res.Steps[3].GoodputRPS <= 0 {
 		t.Errorf("steps = %+v", res.Steps)
@@ -428,16 +431,29 @@ func TestRecoveryStartWindows(t *testing.T) {
 		add(&bad, 20*time.Millisecond)
 		add(&good, 2*time.Millisecond)
 	}
-	if got := recoveryStart([]Histogram{bad, good, good, good}); got != 1 {
-		t.Errorf("recoveryStart bad,good,good,good = %d, want 1", got)
+	var few Histogram // fast, but most of the requests due are missing
+	for i := 0; i < 40; i++ {
+		add(&few, time.Millisecond)
 	}
-	if got := recoveryStart([]Histogram{good, good}); got != 0 {
-		t.Errorf("recoveryStart all good = %d, want 0", got)
-	}
-	if got := recoveryStart([]Histogram{bad, good, bad}); got != -1 {
-		t.Errorf("recoveryStart bad,good,bad = %d, want -1", got)
-	}
-	if got := recoveryStart([]Histogram{good, {}}); got != -1 {
-		t.Errorf("recoveryStart empty last = %d, want -1", got)
+	for _, c := range []struct {
+		name string
+		win  []Histogram
+		want int
+	}{
+		{"recovers", []Histogram{bad, good, good, good}, 1},
+		{"at once", []Histogram{good, good, good}, 0},
+		{"too short", []Histogram{bad, good, good}, -1},
+		{"one stall later", []Histogram{good, good, good, bad, good}, 0},
+		{"relapses at first", []Histogram{good, bad, good, good, good}, 2},
+		{"no samples", []Histogram{{}, {}, {}}, -1},
+		{"fast refusals", []Histogram{few, few, few, few}, -1},
+	} {
+		due := make([]int64, len(c.win))
+		for i := range due {
+			due[i] = 100
+		}
+		if got := recoveryStart(c.win, due); got != c.want {
+			t.Errorf("%s: got %d, want %d", c.name, got, c.want)
+		}
 	}
 }

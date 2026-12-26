@@ -16,7 +16,12 @@ var (
 	s7Names       = []string{"0.5x", "1x", "1.5x", "2x", "0.5x-return"}
 )
 
-const recoveryWindow = 500 * time.Millisecond
+const (
+	recoveryWindow = 500 * time.Millisecond
+	// recoveryRun is how many good windows in a row make a recovery. One stall
+	// later in the run is noise, not a relapse.
+	recoveryRun = 3
+)
 
 type s7WorkerStat struct {
 	phase        []workerStat
@@ -59,7 +64,7 @@ func runS7(ctx context.Context, cfg *Config, res *Result) error {
 		cfg.Progress(Event{Type: "event", Phase: "measure_start", UnixNano: time.Now().UnixNano()})
 	}
 	base := time.Now().Add(cfg.Lead)
-	scheduled, missed, schedCPU := scheduleS7(runCtx, cfg, phaseDur, numWindows, base, chans)
+	scheduled, missed, winScheduled, schedCPU := scheduleS7(runCtx, cfg, phaseDur, numWindows, base, chans)
 
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
@@ -146,39 +151,45 @@ func runS7(ctx context.Context, cfg *Config, res *Result) error {
 	if res.DurationSeconds > 0 {
 		res.ThroughputRPS = float64(res.Success) / res.DurationSeconds
 	}
-	start := recoveryStart(winHists)
+	start := recoveryStart(winHists, winScheduled)
 	if start >= 0 {
 		res.Recovered = true
 		// A window's p99 is only known when the 500 ms window completes.
 		res.RecoveryMs = float64(start+1) * float64(recoveryWindow) / float64(time.Millisecond)
+	} else {
+		// No recovery is a result, the worst there is: at least the whole phase.
+		res.RecoveryMs = float64(cfg.FinalDuration) / float64(time.Millisecond)
 	}
 	return nil
 }
 
-// recoveryStart returns the earliest 500 ms window k such that every window
-// from k to the end has successful samples with p99 under 10 ms, or -1.
-func recoveryStart(windows []Histogram) int {
-	start := -1
-	allGood := true
-	for k := len(windows) - 1; k >= 0; k-- {
+// recoveryStart returns the first window that opens a run of recoveryRun good
+// ones, or -1. A window is good when at least 99 % of the requests due in it
+// succeeded, with a p99 under 10 ms. Counting only the successes would call a
+// proxy that refuses most requests quickly recovered.
+func recoveryStart(windows []Histogram, scheduled []int64) int {
+	run := 0
+	for k := range windows {
 		h := &windows[k]
-		good := h.Count > 0 && h.Quantile(0.99) < 10*time.Millisecond
-		if !good {
-			allGood = false
+		if h.Count > 0 && float64(h.Count) >= 0.99*float64(scheduled[k]) && h.Quantile(0.99) < 10*time.Millisecond {
+			run++
+		} else {
+			run = 0
 		}
-		if allGood {
-			start = k
+		if run == recoveryRun {
+			return k - recoveryRun + 1
 		}
 	}
-	return start
+	return -1
 }
 
-func scheduleS7(ctx context.Context, cfg *Config, phaseDur []time.Duration, numWindows int, base time.Time, chans []chan slot) ([]int64, []int64, float64) {
+func scheduleS7(ctx context.Context, cfg *Config, phaseDur []time.Duration, numWindows int, base time.Time, chans []chan slot) (scheduled, missed, winScheduled []int64, cpuSeconds float64) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	cpu0, _ := threadCPUSeconds()
-	scheduled := make([]int64, len(phaseDur))
-	missed := make([]int64, len(phaseDur))
+	scheduled = make([]int64, len(phaseDur))
+	missed = make([]int64, len(phaseDur))
+	winScheduled = make([]int64, numWindows)
 	workers := int64(len(chans))
 	var seq int64
 	phaseStart := base
@@ -213,6 +224,7 @@ func scheduleS7(ctx context.Context, cfg *Config, phaseDur []time.Duration, numW
 					wi = numWindows - 1
 				}
 				s.window = wi
+				winScheduled[wi]++
 			}
 			w := int(s.seq % workers)
 			select {
@@ -227,7 +239,7 @@ func scheduleS7(ctx context.Context, cfg *Config, phaseDur []time.Duration, numW
 		close(ch)
 	}
 	cpu1, _ := threadCPUSeconds()
-	return scheduled, missed, cpu1 - cpu0
+	return scheduled, missed, winScheduled, cpu1 - cpu0
 }
 
 func s7Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan slot, ws *s7WorkerStat, readyDone func()) {

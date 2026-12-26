@@ -329,10 +329,11 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 	if row.UpstreamShare >= helperLimit {
 		invalidate(&row, fmt.Sprintf("upstream busy %.0f%% >= %.0f%%", row.UpstreamShare*100, helperLimit*100))
 	}
+	// A proxy that never recovers scores the whole final phase; it is not excused.
+	row.Metrics["recovery_ms"] = gen.RecoveryMs
+	row.Metrics["never_recovered"] = 0
 	if !gen.Recovered {
-		invalidate(&row, "never recovered within the final 0.5x window")
-	} else {
-		row.Metrics["recovery_ms"] = gen.RecoveryMs
+		row.Metrics["never_recovered"] = 1
 	}
 	row.Steps = make([]StepRow, 0, len(gen.Steps))
 	for _, st := range gen.Steps {

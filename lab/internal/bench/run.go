@@ -41,7 +41,7 @@ var diagnosticMetrics = map[string][]string{
 	"S4": {"lab_cpu_sec_per_gib"},
 	"S5": {"after_pss_mib", "pss_bytes_per_tunnel", "cgroup_bytes_per_tunnel", "threads", "probe_p50_ms", "probe_p99_ms"},
 	"S6": {"proxy_peak_mib"},
-	"S7": {"p99_2x_ms", "goodput_0.5x_rps"},
+	"S7": {"p99_2x_ms", "goodput_0.5x_rps", "never_recovered"},
 	"S8": {"shutdown_idle_ms", "shutdown_loaded_ms"},
 }
 
@@ -265,7 +265,7 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	if scenarioSet["S6"] && fixedRate("S1") <= 0 {
 		needS1Cap = true
 	}
-	if scenarioSet["S7"] {
+	if scenarioSet["S7"] && fixedRate("S1") <= 0 {
 		needS1Cap = true
 	}
 	var s1Caps map[string]float64
@@ -309,11 +309,15 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 		}
 	}
 	if scenarioSet["S7"] {
+		// S1's fixed rate is half the slowest capacity, so it freezes S7's load too.
 		rates["S7"] = s1Slowest
+		if f := fixedRate("S1"); f > 0 {
+			rates["S7"] = 2 * f
+		}
 		if s1Caps != nil {
 			capacities["S7"] = s1Caps
 		}
-		r.progressf("S7 capacity %.0f req/s (slowest S1 capacity)", s1Slowest)
+		r.progressf("S7 capacity %.0f req/s (slowest S1 capacity)", rates["S7"])
 	}
 
 	byName := map[string]Contestant{}
