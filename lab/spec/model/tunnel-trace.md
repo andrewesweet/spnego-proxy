@@ -1,0 +1,48 @@
+# From a socket recording to a behaviour of the tunnel model
+
+## 1. Translate the recording
+
+Use a common monotonic clock. Record uncertainty, target, connection, attempt and decrypted events at both peers. Preserve stream order. Try both orders across sockets if their times overlap. Use different targets for parallel tests.
+
+Bind observations to exchange `e` and current `p = x[e]`. The far socket is `p.conn`. Retire it on replacement. Side `up` is the client, side `down` the far peer. Stream `up` goes to the far peer. Labels for exchange 2 start with `2.`.
+
+| Evidence | Match |
+|---|---|
+| Client CONNECT | `ClientCONNECT(e,p)` with class good, host, port, length, te, both, zero or zone. Use the complete header. |
+| New far connection | `Contact` before `Accept` or `Fail(cause)`. Borrow has no handshake. Silence cannot establish Ignore. |
+| Upstream sees CONNECT | Earlier `Ask(token)`, or `Begin.token` for a partial write then `TakeRest`. Check target. Store only token equality classes absent, a, b. |
+| Upstream sends HTTP | `SendReply(h)` per classified header or part, `ChallengeBody` for a 407 remainder, `SendBody(piece/end/cut)` for refusal content. Normal EOF completes an unframed body. |
+| Client sees HTTP | Queue earlier `PassHead` or `PassRefusal`. Check status, framing, fields and content prefix. Track optional interim forwarding separately. |
+| Payload | `Send(e,p,d)` at source. `Arrive(e,p,d)` at destination after Receive and Pass. An application read bounds arrival from above. ReadToggle records Pause or Read only. |
+| Peer ends or resets | `End(e,p,s)` for FIN or close_notify. Use NoAnswer before final headers and framing events in a body. `Reset(s)` for RST or bare TLS FIN. Abort is the later report. |
+| Peer sees EOF or RST | `ArriveEnd(d)` follows a FIN from PassEnd, TLSReply, DrainEnd, Close or Exit. Match RST to finish[d] or Replace. Add receipt flags for resets and retired sockets. |
+| Supervisor | Match Signal and Exit only with external evidence. |
+
+Compare actual octets before assigning triples of exchange, stream and position. Split writes at framing, buffer, commit, FIN and timer boundaries. Collapse a span only if every relevant prefix, capacity and progress boundary survives. Scale B and M together. Refine atomic headers and refusal parts before judging a cut inside one.
+
+## 2. Search for a matching prefix
+
+Extend Tunnel. Set N, B, M, Mode, Link, R, T and Features for the test, Fault to "-", Trace to TRUE and Path empty. Add Obs, cursor idx, hidden count gap, pending outputs and receipt flags. Initialise at Init with empty queues. Constrain Next to a hidden step or the next match. A receipt alone may leave v unchanged. Increment idx once per match. Allow late delivery after done.
+
+Hidden steps include admission, lookup, borrowing, tokens, inbound arrival, proxy reads, decisions, transport writes, Room, Ack, Abort, Notice, Discard, disposal and clock expiry. With S reachable states at fixed cursor including time regions but excluding gap, S minus one hidden steps suffice by cycle removal. Prefer TLC closure without a cap. A smaller arbitrary limit makes a miss inconclusive. The examples allow 15 hidden labels, each at most once. Limit 16 suffices.
+
+For timed replay add bounded time and origins per clock. Advance to observations or relevant boundaries in a single consistent order.
+
+- C starts on attempt. R starts after the whole request, restarts on answer bytes and resumes fresh after held refusal output clears.
+- F starts on holding refusal output without progress. Drain F starts separately on abort report, last refusal pass or TLS downstream PassEnd.
+- At commit start idle and writes for existing holdings. Receive and Pass refresh idle. First holding starts its write clock. Passing there refreshes it, including header bytes. FIN refreshes neither.
+- D starts on signal. Allow only Exit at D. R and T at zero are off.
+
+An origin in [a,b] gives earliest expiry a+L and latest b+L if uninterrupted. Include clock error. Explore ties and queued bytes at R. Never infer room or a failed attempt from a read. Ambiguous timing is inconclusive.
+
+Check safety and `NoMatch == idx < Len(Obs)` under Replay. A NoMatch violation accepts. Exhaustion rejects within bounds. Other errors invalidate the test. Finite silence cannot establish starvation.
+
+### Three untimed runs
+
+[Sockets.tla](Sockets.tla) uses one plain upstream exchange, M = B = 1, R and T off, no abort, signal or unrecorded peer send. P means client sends CONNECT then A, upstream accepts and sees CONNECT. Q means upstream sends 200, client sees 200, upstream sees A, client sends FIN and upstream sees EOF.
+
+| Recording | TLC |
+|---|---|
+| P, Q, upstream sends B, client sees B, upstream sends FIN, client sees EOF | Accepted in 27 steps |
+| P, upstream sees A, upstream sends 200, client sees 200 | Rejected. No prior agreement |
+| P, Q, client sees EOF | Rejected. No reverse FIN or release |

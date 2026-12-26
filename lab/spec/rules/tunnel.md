@@ -243,7 +243,6 @@ gone, a cause of TUNNEL-6, stop, D over. Always: it takes each whole header sect
 | Any status but 2xx, with an invalid or conflicting `Content-Length` | an unusable answer (TUNNEL-6) |
 | Another 1xx | nothing: the proxy goes on reading |
 | 2xx, whatever `Content-Length` and `Transfer-Encoding` say | an agreement, and the next byte is tunnel data |
-
 | 407 | a challenge (TUNNEL-7) |
 | Any other | the upstream's refusal (TUNNEL-9) |
 
@@ -404,8 +403,8 @@ ever. No limit in the README covers it, so F does.
 - In the end: the proxy passes on the whole refusal.
 - The proxy gives the refusal up when the upstream proxy aborts or ends its sending before the end
   of the message, when R > 0 passes while it needs more of it, or when it has held a part of it for
-  F and passed on none. Then it closes both connections at once. If the last attempt of TUNNEL-12 passes
-  something on, F starts anew.
+  F and passed on none, not even in the last attempt of TUNNEL-12. Then it closes both connections at
+  once. If that attempt passes something on, F starts anew.
 - The second Always and F hold also for a refusal that the proxy made itself.
 - Released by: client gone, given up, D over.
 
@@ -551,7 +550,8 @@ client's end, passed on, would destroy the answer that this rule protects (open 
   byte, and for a client that ended its sending before the commit.
 - When both ends are passed on, the proxy closes both connections at once.
 - With TLS 1.2 to the upstream proxy, two things differ. The client's end is never passed on. When
-  the proxy reads the upstream's end, in the same step it replies, closes the upstream connection, and
+  the proxy reads the upstream's end, in the same step it replies, unless it has already ended its sending there, closes the
+  upstream connection, and
   discards what it holds for it, in a final drain of that connection too. What it still receives for it
   is discarded as well. The tunnel stays open until the upstream's end is
   passed on to the client. At that moment the final drain of the client connection starts.
