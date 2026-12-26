@@ -78,7 +78,17 @@
     {
       "op": "expect",
       "expect": {
-        "status": 204
+        "status": 204,
+        "headers": [
+          {
+            "name": "Content-Length",
+            "absent": true
+          },
+          {
+            "name": "Transfer-Encoding",
+            "absent": true
+          }
+        ]
       }
     },
     {

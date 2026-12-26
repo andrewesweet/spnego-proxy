@@ -52,26 +52,34 @@ impl Authority {
     /// the real host from a reader.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim_matches([' ', '\t']);
-        let port_colon = match text.rfind(':') {
-            Some(at) if !text[at..].contains(']') => Some(at),
-            _ => None,
-        };
-        let (host, port) = match port_colon {
-            Some(at) => (&text[..at], &text[at + 1..]),
-            None => (text, ""),
-        };
+        let (host, port) = Self::split(text)?;
         let port = match port {
             "" => None,
-            digits if digits.bytes().all(|b| b.is_ascii_digit()) => {
-                Some(digits.parse().ok().filter(|&port| port != 0)?)
-            }
-            _ => return None,
+            digits => Some(digits.parse().ok().filter(|&port| port != 0)?),
         };
         Some(Self {
             text: text.to_owned(),
-            host: Host::parse(host)?,
+            host,
             port,
         })
+    }
+
+    /// Whether `text` has the form of a Host field value. Unlike [`Authority::parse`], this does
+    /// not ask for a port that can be dialled.
+    pub fn is_well_formed(text: &str) -> bool {
+        Self::split(text).is_some()
+    }
+
+    /// Takes `host[:digits]` apart.
+    fn split(text: &str) -> Option<(Host, &str)> {
+        let (host, port) = match text.rfind(':') {
+            Some(at) if !text[at..].contains(']') => (&text[..at], &text[at + 1..]),
+            _ => (text, ""),
+        };
+        if !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some((Host::parse(host)?, port))
     }
 
     pub fn as_str(&self) -> &str {

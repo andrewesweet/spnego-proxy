@@ -1,0 +1,33 @@
+{
+  "id": "e5-cl-plus",
+  "catalogue": "STD-E5",
+  "catches": "accepts a request with Content-Length +5",
+  "flags": [],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "POST http://example.com/e5 HTTP/1.1\r\nHost: example.com\r\nContent-Length: +5\r\n\r\nhello"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 400,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_request_error"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          }
+        ],
+        "body": "spnego-proxy error: http_request_error\n\nThe proxy could not read or parse the HTTP request.\n\nSuggested action: Verify the client is sending a well-formed HTTP request to the proxy.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}
