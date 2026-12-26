@@ -231,7 +231,11 @@ func (s *ClientSession) tunnelDirect(req *http.Request) {
 		s.handleDialError(req, err, target, "CONNECT")
 		return
 	}
-	defer func() { _ = targetConn.Close() }()
+	defer func() {
+		if s.tunnel == nil {
+			_ = targetConn.Close()
+		}
+	}()
 
 	resp := &http.Response{
 		StatusCode: http.StatusOK,
@@ -251,5 +255,5 @@ func (s *ClientSession) tunnelDirect(req *http.Request) {
 	}
 
 	slog.Debug("noproxy CONNECT tunnel established", "target", target, "client_addr", s.clientAddr)
-	forwardTunnel(s.conn, targetConn, s.reqReader.Reader, bufio.NewReader(targetConn), s.cfg.IdleTimeout)
+	s.tunnel = newTunnel(s.conn, targetConn, s.reqReader, bufio.NewReader(targetConn), s.cfg.IdleTimeout)
 }

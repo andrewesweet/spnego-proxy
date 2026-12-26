@@ -163,20 +163,32 @@ func handleClient(conn net.Conn, cfg Config) {
 	handleClientCtx(context.Background(), conn, cfg)
 }
 
-// handleClientCtx is Serve's session entry point. It performs the connection-level
-// guards (pseudonym, IP allowlist), owns the conn close / closeWrite and proxyConn
-// cleanup defers (issue #75 LIFO ordering), constructs the per-connection
-// ClientSession, and delegates the request lifecycle to ClientSession.run.
-// Context cancellation closes an idle connection immediately and ends a busy
+// handleClientCtx serves one client connection to its end. serveClient performs
+// the connection-level guards (pseudonym, IP allowlist), closes the connections
+// (issue #75 ordering), constructs the per-connection ClientSession, and
+// delegates the request lifecycle to ClientSession.run. Context cancellation closes an idle connection immediately and ends a busy
 // HTTP connection after its response.
 func handleClientCtx(ctx context.Context, conn net.Conn, cfg Config) {
-	defer func() { _ = conn.Close() }()
-	// Deferred AFTER conn.Close so it runs FIRST (LIFO order): the client reads
-	// the whole answer and EOF, not a reset (issue #75).
-	defer finishClientConn(ctx, conn)
+	if t := serveClient(ctx, conn, cfg); t != nil {
+		t.run()
+	}
+}
+
+// serveClient serves the requests of one connection. If the last one opened a
+// tunnel, it returns the tunnel, which then owns conn: the caller can run it
+// without the stack and the buffers that the requests needed.
+func serveClient(ctx context.Context, conn net.Conn, cfg Config) (t *tunnel) {
+	defer func() {
+		if t != nil {
+			return
+		}
+		// The client reads the whole answer and EOF, not a reset (issue #75).
+		finishClientConn(ctx, conn)
+		_ = conn.Close()
+	}()
 	if cfg.Pseudonym == "" {
 		slog.Error("empty pseudonym in ProxyConfig, refusing connection", "client_addr", conn.RemoteAddr())
-		return
+		return nil
 	}
 	clientAddr := conn.RemoteAddr().String()
 
@@ -186,7 +198,7 @@ func handleClientCtx(ctx context.Context, conn net.Conn, cfg Config) {
 		if !ipAllowed(net.ParseIP(clientHost), cfg.AllowedIPs) {
 			slog.Warn("client IP not in allowlist", "client_addr", clientAddr)
 			writeHTTPError(conn, nil, errClientDenied)
-			return
+			return nil
 		}
 	}
 
@@ -205,15 +217,8 @@ func handleClientCtx(ctx context.Context, conn net.Conn, cfg Config) {
 	// blocked request read would otherwise hold the drain for its whole
 	// read-timeout. A busy connection is left alone so the request in flight
 	// still gets an answer.
-	stopWatch := make(chan struct{})
-	defer close(stopWatch)
-	go func() {
-		select {
-		case <-ctx.Done():
-			s.beginShutdown()
-		case <-stopWatch:
-		}
-	}()
+	stop := context.AfterFunc(ctx, s.beginShutdown)
+	defer stop()
 	defer func() {
 		if s.proxyConn != nil {
 			_ = s.proxyConn.Close()
@@ -221,6 +226,7 @@ func handleClientCtx(ctx context.Context, conn net.Conn, cfg Config) {
 	}()
 
 	s.run()
+	return s.tunnel
 }
 
 // run executes the client-facing keep-alive loop: read a request, run the
@@ -451,8 +457,8 @@ func (s *ClientSession) finishReply(req *http.Request, resp *http.Response, clie
 // A fresh connection is required because a CONNECT tunnel co-opts the
 // entire upstream connection for opaque bytes; it must not share with
 // prior keep-alive HTTP traffic on the same socket. The fresh proxyConn is
-// therefore a method-local connection with its own deferred Close and is
-// never stored on the session (s.proxyConn is the reused keep-alive conn).
+// therefore closed here unless a tunnel opens and takes it over, and is
+// never stored as s.proxyConn, the reused keep-alive conn.
 func (s *ClientSession) tunnelViaUpstream(req *http.Request) {
 	injectForwardingHeaders(req, s.clientAddr, s.cfg.Forwarding)
 
@@ -460,7 +466,11 @@ func (s *ClientSession) tunnelViaUpstream(req *http.Request) {
 	if proxyConn == nil {
 		return
 	}
-	defer func() { _ = proxyConn.Close() }()
+	defer func() {
+		if s.tunnel == nil {
+			_ = proxyConn.Close()
+		}
+	}()
 	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
 
 	slog.Debug("proxy request", "method", req.Method, "uri", req.RequestURI, "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia))
@@ -470,7 +480,7 @@ func (s *ClientSession) tunnelViaUpstream(req *http.Request) {
 		return
 	}
 
-	handleConnectTunnel(s.conn, proxyConn, s.reqReader.Reader, req, s.cfg.Pseudonym, s.clientAddr, s.cfg.IdleTimeout, s.cfg.ResponseTimeout)
+	s.tunnel = handleConnectTunnel(s.conn, proxyConn, s.reqReader, req, s.cfg.Pseudonym, s.clientAddr, s.cfg.IdleTimeout, s.cfg.ResponseTimeout)
 }
 
 // writeResponse relays one response to the client. relayResponse reads the body

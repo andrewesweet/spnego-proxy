@@ -32,8 +32,10 @@ type fastRequest struct {
 // the general path, which logs each step.
 func fastPathAllowed(cfg *Config) bool {
 	return !cfg.Forwarding.ForwardedEnabled && !cfg.Forwarding.XForwardedForEnabled &&
-		!slog.Default().Enabled(context.Background(), slog.LevelDebug)
+		!debugLogging()
 }
+
+func debugLogging() bool { return slog.Default().Enabled(context.Background(), slog.LevelDebug) }
 
 // takeFastRequest takes the next request from the client's reader if it is
 // plain, has arrived in full up to its body, and can go out on the upstream
