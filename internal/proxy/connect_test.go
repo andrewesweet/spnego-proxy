@@ -159,6 +159,7 @@ func TestD1_ConnectTargetWithoutValidPortRejected(t *testing.T) {
 						p.SetNoProxy(NewNoProxyMatcher("*"))
 					}
 				})
+				defer func() { _ = resp.Body.Close() }()
 				assertProxyStatus(t, resp, http.StatusBadRequest, errorTypeHTTPRequestError)
 				if len(reqs) != 0 {
 					t.Errorf("upstream received %d requests, want none", len(reqs))
