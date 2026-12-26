@@ -158,17 +158,13 @@ impl Session<'_> {
     async fn next_request(&mut self) -> Result<(RequestHead, Framing), Next> {
         let mut source = Source::new(&mut self.client, &mut self.buf);
         let read = async {
-            let Some(limit) = self.config.read_timeout else {
-                return source.request_head().await;
-            };
-            // The wait for a request and the reading of it each get the whole limit, so an idle
-            // spell between two requests does not leave the second with less time to arrive.
-            tokio::time::timeout(limit, source.arrival())
-                .await
-                .map_err(io::Error::from)??;
-            tokio::time::timeout(limit, source.request_head())
-                .await
-                .map_err(io::Error::from)?
+            // One limit for the wait and the reading together.
+            match self.config.read_timeout {
+                None => source.request_head().await,
+                Some(limit) => tokio::time::timeout(limit, source.request_head())
+                    .await
+                    .map_err(io::Error::from)?,
+            }
         };
         let read = tokio::select! {
             biased;

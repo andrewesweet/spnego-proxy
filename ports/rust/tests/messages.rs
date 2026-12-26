@@ -337,20 +337,26 @@ async fn each_request_has_a_read_timeout_of_its_own() {
         assert!(waited >= Duration::from_millis(400), "{waited:?}");
         assert!(waited < Duration::from_secs(3), "{waited:?}");
     };
-    let slow = async {
+    let later = async {
         let mut client = Wire::connect(proxy.addr).await;
-        client.write_all(request).await.expect("send");
-        assert_eq!(read_response(&mut client).await.status(), 200);
-        sleep(Duration::from_millis(300)).await;
-        client.write_all(&request[..20]).await.expect("send");
-        sleep(Duration::from_millis(300)).await;
-        client.write_all(&request[20..]).await.expect("send");
-        assert_eq!(read_response(&mut client).await.status(), 200);
+        for _ in 0..2 {
+            sleep(Duration::from_millis(300)).await;
+            client.write_all(request).await.expect("send");
+            assert_eq!(read_response(&mut client).await.status(), 200);
+        }
     };
     let stalled = async {
         let mut client = Wire::connect(proxy.addr).await;
+        client.write_all(request).await.expect("send");
+        assert_eq!(read_response(&mut client).await.status(), 200);
+        let answered = Instant::now();
+        sleep(Duration::from_millis(300)).await;
         client.write_all(&request[..20]).await.expect("send");
-        assert_eq!(read_response(&mut client).await.status(), 400);
+        let (rest, error) = client.read_to_eof().await;
+        assert!(rest.is_empty() && error.is_none(), "{error:?}");
+        // A second full limit, from the first byte, would end after 800 ms.
+        let waited = answered.elapsed();
+        assert!(waited < Duration::from_millis(750), "{waited:?}");
     };
-    tokio::join!(silent, slow, stalled);
+    tokio::join!(silent, later, stalled);
 }
