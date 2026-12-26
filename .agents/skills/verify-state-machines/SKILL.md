@@ -232,7 +232,8 @@ connection after its response), and `main.go`'s signal handling.
   waiting. Holds in the code config.
 - `DrainSkipsIdle` — shutdown waits only for requests in flight, never for a
   read deadline on a connection sitting idle between requests.
-- `SessionsBounded` — no more than `-max-conns` sessions run at once.
+- `SessionsBounded` — with a positive `-max-conns`, no more than that many
+  sessions run at once.
 - `ShutdownNotHeldBySlots` — an accept loop waiting for a free session slot can
   stop at shutdown although no session ends.
 
