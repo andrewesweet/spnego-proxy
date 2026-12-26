@@ -94,6 +94,9 @@ pub enum Need {
     Nothing
     Token
     Dial { host: str }
+    /// Look whether the idle server connection has anything to say, and answer
+    /// with [[Session.reuse]].
+    Probe
     /// Close both connections. `reset` makes sure that the client cannot take
     /// a response that was cut short for a complete one.
     Close { reset: bool }
@@ -250,7 +253,7 @@ pub fn Session.expire(mut s: Session, now: u64) -> Need needs { Log } {
             s.refuse(.ReadTimeout, now)
         },
         .Tunnel => {
-            Log.event(.Debug, "tunnel closed after idle timeout", [attr("client_addr", s.peer)])
+            Log.event(.Debug, "tunnel closed after idle timeout", [attr("from", s.peer), attr("to", s.bound)])
             return .Close { reset: false }
         },
         .Token | .Dial | .Closing => return .Close { reset: false },
@@ -367,7 +370,7 @@ fn read_request(bytes: [u8]) -> Request fails { Unreadable } {
 }
 
 /// Checks a request and decides which way it goes.
-fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn needs { Log, std.sys.Random } {
+fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn needs { Log } {
     let connect = r.target.form is .Authority
     let method = r.head.text(r.head.first)
     if r.head.passed_through(cfg.pseudonym) {
@@ -410,8 +413,7 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
                 return .Again
             }
             s.request = .Some(r)
-            s.begin_exchange(cfg, now)
-            return .Again
+            return .Ask(.Probe)
         }
         s.leave_server()
         s.direct = true
@@ -424,16 +426,31 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
     if !connect {
         if s.direct { s.leave_server() }
         if !s.server.is_open() { std.mem.swap(mut s.server, mut s.parked) }
-        if s.server.is_open() {
-            s.begin_exchange(cfg, now)
-            return .Again
-        }
+        if s.server.is_open() { return .Ask(.Probe) }
     } else {
         s.retire_server()
     }
     s.direct = false
     s.phase = .Token
     .Ask(.Token)
+}
+
+/// Sends the request on the idle server connection, or asks for a new one. Bytes
+/// that no request asked for may never pass for the answer to this one.
+pub fn Session.reuse(mut s: Session, idle: bool, cfg: Config, now: u64) -> Need needs { Log, std.sys.Random } {
+    if idle {
+        s.begin_exchange(cfg, now)
+        return .Nothing
+    }
+    let bound = s.bound.clone()
+    s.retire_server()
+    if s.direct {
+        s.bound = bound
+        s.phase = .Dial
+        return .Dial(direct_address(s.bound, "80"))
+    }
+    s.phase = .Token
+    .Token
 }
 
 /// Makes room for another server connection. An upstream one is parked,
@@ -621,6 +638,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
     if head.status == 407 && !s.direct { return s.bad_response(.UpstreamRejectedAuth, "upstream answered 407", cfg, now) }
     if connect && head.status >= 200 && head.status < 300 {
         write_tunnel_open(head, cfg.pseudonym, mut s.client.tx)
+        if !s.direct { s.bound = cfg.upstream.clone() }
         Log.event(.Debug, "CONNECT tunnel established", [attr("client_addr", s.peer), attr("upstream_addr", cfg.upstream)])
         s.phase = .Tunnel
         s.mark = now

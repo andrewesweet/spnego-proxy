@@ -21,6 +21,7 @@ pub shareable extern service OpenSsl {
     fn read(ssl: u64, mut buf: [u8]) -> i32 = "SSL_read";
     fn write(ssl: u64, buf: [u8]) -> i32 = "SSL_write";
     fn shutdown(ssl: u64) -> i32 = "SSL_shutdown";
+    fn has_pending(ssl: u64) -> i32 = "SSL_has_pending";
     fn error_of(ssl: u64, rc: i32) -> i32 = "SSL_get_error";
     fn verify_result(ssl: u64) -> i64 = "SSL_get_verify_result";
     fn read_bio(ssl: u64) -> u64 = "SSL_get_rbio";
@@ -91,6 +92,8 @@ pub fn Secure.open(name: str, ca: str, verify: bool) -> Secure needs { OpenSsl }
     OpenSsl.ctx_verify(ctx, if verify { 1 } else { 0 }, 0)
     Secure { context: ctx, name: name.clone(), verify }
 }
+
+pub fn Secure.free(s: Secure) needs { OpenSsl } { OpenSsl.ctx_free(s.context) }
 
 /// A TLS connection over `fd`, before its handshake.
 fn Secure.start(s: Secure, fd: i32) -> u64 needs { OpenSsl } fails { TlsError } {

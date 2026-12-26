@@ -79,6 +79,10 @@ pub struct Hub {
     stopping: Atomic<bool>
     /// Loops that no longer use the listener. The last one closes it.
     released: Atomic<u64>
+    /// After an accept error every loop leaves the listener alone until
+    /// `retry_at`. The wait doubles from one error to the next.
+    retry_at: Atomic<u64>
+    retry_delay: Atomic<u64>
 }
 
 pub fn Hub.new(move config: Config, move listener: std.os.Fd, move boxes: Vec<Mailbox>) -> Hub {
@@ -93,6 +97,8 @@ pub fn Hub.new(move config: Config, move listener: std.os.Fd, move boxes: Vec<Ma
         active: Atomic.new(0)
         stopping: Atomic.new(false)
         released: Atomic.new(0)
+        retry_at: Atomic.new(0)
+        retry_delay: Atomic.new(0)
     }
 }
 
@@ -233,7 +239,6 @@ struct Lane {
     accepting: bool
     /// When to try the listener again after an accept error.
     accept_at: u64
-    accept_delay: u64
 }
 
 /// Runs one event loop until the hub stops and its last session has ended.
@@ -242,7 +247,7 @@ pub fn run_lane(hub: Hub, id: u64)
     let .Ok(poller) = hub.boxes[id].home.try_recv() else { return }
     let l = Lane {
         id, poller, slots: [], free: [], closed: [], live: 0
-        timers: std.BinaryHeap.new(), serial: 1, stopping: false, accepting: false, accept_at: NEVER, accept_delay: 0
+        timers: std.BinaryHeap.new(), serial: 1, stopping: false, accepting: false, accept_at: NEVER
     }
     l.watch_listener(hub, true)
     let ready: Vec<std.sys.PollEvent> = []
@@ -329,6 +334,11 @@ fn Lane.is_waiting(l: Lane, slot: u64, serial: u64, phase: Phase) -> bool {
 fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, OpenSsl, Log } {
     if l.stopping || !l.accepting { return }
+    let paused = hub.retry_at.load(.SeqCst)
+    if paused > now {
+        l.pause_accepting(hub, paused)
+        return
+    }
     let max = hub.config.max_conns
     let before = hub.active.fetch_add(1, .SeqCst)
     if max > 0 && before >= max {
@@ -343,18 +353,27 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
     let _ = std.os.into_raw(move listener)
     match move accepted {
         .Ok(fd) => {
-            l.accept_delay = 0
+            if hub.retry_delay.load(.Relaxed) != 0 { hub.retry_delay.store(0, .SeqCst) }
             l.admit(hub, std.os.into_raw(move fd), now)
         },
         .Err(e) => {
             l.give_back(hub)
             if e.kind is .WouldBlock { return }
-            l.accept_delay = if l.accept_delay == 0 { RETRY_FIRST } else { std.num.min(l.accept_delay * 2, SECOND) }
-            l.accept_at = now + l.accept_delay
-            l.watch_listener(hub, false)
-            Log.event(.Error, "accept error", [attr("error", io_text(e.kind)), attr("retry_in", show_duration(l.accept_delay.to_i64()))])
+            let delay = if hub.retry_delay.load(.SeqCst) == 0 { RETRY_FIRST } else { std.num.min(hub.retry_delay.load(.SeqCst) * 2, SECOND) }
+            // Only one loop answers for an error that several of them met.
+            let (_, first) = hub.retry_at.compare_exchange(paused, now + delay, .SeqCst, .SeqCst)
+            if first {
+                hub.retry_delay.store(delay, .SeqCst)
+                Log.event(.Error, "accept error", [attr("error", io_text(e.kind)), attr("retry_in", show_duration(delay.to_i64()))])
+            }
+            l.pause_accepting(hub, hub.retry_at.load(.SeqCst))
         },
     }
+}
+
+fn Lane.pause_accepting(mut l: Lane, hub: Hub, until: u64) needs { std.sys.Poll, Log } {
+    l.watch_listener(hub, false)
+    l.accept_at = until
 }
 
 /// One connection fewer. When the house was full, some loop has stopped accepting.
@@ -415,9 +434,7 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
         }
     } else if serial == l.slots[i].session.parked.serial {
         // An idle connection has nothing to say: this is its end.
-        let _ = read_wire(mut l.slots[i].session.parked)
-        let idle = !l.slots[i].session.parked.eof && !l.slots[i].session.parked.broken && l.slots[i].session.parked.rx.is_empty()
-        if !idle { l.slots[i].session.retire_parked() }
+        if !still_idle(mut l.slots[i].session.parked) { l.slots[i].session.retire_parked() }
     } else {
         return
     }
@@ -457,6 +474,11 @@ fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
         .Dial(host) => {
             l.close_retired(i)
             l.dial(hub, i, host, now)
+        },
+        .Probe => {
+            let idle = still_idle(mut l.slots[i].session.server)
+            let next = l.slots[i].session.reuse(idle, hub.config, now)
+            l.meet(hub, i, move next, now)
         },
         .Close(reset) => l.close(hub, i, reset),
     }
@@ -713,6 +735,14 @@ fn read_wire(mut w: Wire) -> bool needs { std.sys.Net, OpenSsl } {
             false
         },
     }
+}
+
+/// Reads an idle connection, and says whether it is still open with nothing
+/// received that nobody asked for.
+fn still_idle(mut w: Wire) -> bool needs { std.sys.Net, OpenSsl } {
+    if !w.eof && !w.broken { let _ = read_wire(mut w) }
+    if w.tls != 0 && OpenSsl.has_pending(w.tls) != 0 { return false }
+    !w.eof && !w.broken && w.rx.is_empty()
 }
 
 /// Writes what the socket takes, and ends the stream after the last byte when

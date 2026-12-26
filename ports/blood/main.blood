@@ -240,11 +240,14 @@ fn build_config(opts: Options) -> Config
     if !patterns.is_empty() {
         Log.event(.Info, "noproxy bypass configured", [attr("patterns", patterns), attr("source", source)])
     }
-    let secure = if opts.upstream_tls {
-        Secure.open(without_brackets(host_of(opts.proxy)), opts.upstream_ca, !opts.upstream_tls_insecure) catch {
-            TlsError { text } => fail refused("failed to build upstream TLS config", text),
-        }
-    } else { Secure {} }
+    // A bad certificate file is refused even when nothing uses it.
+    let secure = if opts.upstream_tls || !opts.upstream_ca.is_empty() { Secure.open(without_brackets(host_of(opts.proxy)), opts.upstream_ca, !opts.upstream_tls_insecure) catch {
+        TlsError { text } => fail refused("failed to build upstream TLS config", text),
+    } } else { Secure {} }
+    if !opts.upstream_tls && secure.is_on() {
+        secure.free()
+        secure = Secure {}
+    }
     if opts.upstream_tls_insecure { Log.event(.Warn, "upstream TLS certificate verification is disabled", []) }
     Config {
         upstream: opts.proxy.clone()
