@@ -73,7 +73,7 @@ func (r *runner) findCapacity(ctx context.Context, scenario string, c Contestant
 			trials = append(trials, tr)
 			r.progressf("capacity %s %s %s rate=%.0f p99=%.2fms pass=%v %s", scenario, c.Name, label, rate, tr.P99Ms, tr.Pass, tr.Reason)
 			return tr, row
-		}, func(attempt int) error { return r.waitForCalm(ctx, attempt) })
+		}, func() error { return r.waitForCalm(ctx) })
 		if err != nil {
 			busy = fmt.Errorf("%s %s: capacity search at %.0f req/s: %w", scenario, c.Name, rate, err)
 			return false, row
@@ -188,7 +188,7 @@ func (r *runner) findCapacity(ctx context.Context, scenario string, c Contestant
 // Interference says nothing about the proxy, so when every attempt is disturbed
 // it returns an error. Reporting a failed trial would send the search to a lower
 // rate and understate the capacity.
-func undisturbed(run func() (CapacityTrial, Row), wait func(attempt int) error) (CapacityTrial, Row, error) {
+func undisturbed(run func() (CapacityTrial, Row), wait func() error) (CapacityTrial, Row, error) {
 	for attempt := 0; ; attempt++ {
 		tr, row := run()
 		if !tr.Discarded {
@@ -197,22 +197,54 @@ func undisturbed(run func() (CapacityTrial, Row), wait func(attempt int) error) 
 		if attempt == maxBlockReruns {
 			return tr, row, fmt.Errorf("the host is too busy: %s", tr.Reason)
 		}
-		if err := wait(attempt); err != nil {
+		if err := wait(); err != nil {
 			return tr, row, err
 		}
 	}
 }
 
-// waitForCalm pauses longer after each disturbed attempt, 75 s in all, so that
-// a short burst of other work does not use up every attempt.
-func (r *runner) waitForCalm(ctx context.Context, attempt int) error {
+// Reruns are few, so each one waits until the disturbance has ended.
+const (
+	calmProbe   = 5 * time.Second
+	calmProbes  = 3                // this many quiet probes in a row
+	calmMaxWait = 10 * time.Minute // then try anyway; the rerun decides
+)
+
+// waitForCalm returns when other processes have been quiet for a while.
+func (r *runner) waitForCalm(ctx context.Context) error {
 	if r.opts.Quick {
 		return ctx.Err()
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(time.Duration(attempt+1) * 5 * time.Second):
-		return nil
+	return waitQuiet(calmProbes, int(calmMaxWait/calmProbe), func() (bool, error) {
+		before := sampleOtherCPU()
+		start := time.Now()
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(calmProbe):
+		}
+		after := sampleOtherCPU()
+		other := otherCores(before, after)
+		if r.win != nil {
+			other += r.win.sample(ctx, start, time.Now()).otherCores
+		}
+		return other <= maxOtherCores/2 && after.drops == before.drops, nil
+	})
+}
+
+// waitQuiet probes until want probes in a row are quiet, at most limit times.
+func waitQuiet(want, limit int, quiet func() (bool, error)) error {
+	run := 0
+	for n := 0; n < limit && run < want; n++ {
+		ok, err := quiet()
+		if err != nil {
+			return err
+		}
+		if ok {
+			run++
+		} else {
+			run = 0
+		}
 	}
+	return nil
 }

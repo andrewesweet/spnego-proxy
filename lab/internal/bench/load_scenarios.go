@@ -362,6 +362,24 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 			row.Metrics["goodput_0.5x_rps"] = st.GoodputRPS
 		}
 	}
+	row.Metrics["goodput_2x_share"] = overloadShare(row.Steps)
 	r.checkToken(&row, m.upAfter.Tokens)
 	return row
+}
+
+// overloadShare is the throughput at twice the capacity over that of the best
+// step. Capacity has a latency limit and so is no measure of the most a proxy
+// can serve: dividing by it would reward a proxy that is slow below saturation.
+func overloadShare(steps []StepRow) float64 {
+	best, twice := 0.0, 0.0
+	for _, st := range steps {
+		best = max(best, st.GoodputRPS)
+		if st.Multiplier == 2.0 {
+			twice = st.GoodputRPS
+		}
+	}
+	if best == 0 {
+		return 0
+	}
+	return twice / best
 }

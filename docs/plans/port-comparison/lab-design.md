@@ -100,7 +100,7 @@ written contract, never Go's behaviour. Rulings on the places where Go deviates:
   idle timeout, max-conns, keep-alive rebinding, TLS.
 - Imported vectors: aws/http-desync-guardian, httpwg/structured-field-tests.
 - Output per id: PASS, FAIL, NOT-COVERED. `lab conform` prints coverage against the catalogue.
-- Required to compete: priority P0, 96 `wire` and 8 `native` rules. It holds every MUST that applies to
+- Required to compete: priority P0, 106 rules. It holds every MUST that applies to
   an HTTP/1.1 proxy, and the parts of our own specification that clients rely on.
 - Native rules state behaviour, not Go's way of getting it. `contestants/<name>.json` names a command
   for each and the lines that prove its tests ran; `lab native` runs them.
@@ -124,7 +124,7 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 | S4 | bulk tunnels, 16, bidirectional | CPU s per GiB relayed, both directions counted; GiB/s |
 | S5 | 0, 100, 500 idle tunnels, then 1,000 with -max-conns 0 | MiB in use when idle (PSS) and when loaded (PSS, cgroup); memory per tunnel, threads and probe latency reported only |
 | S6 | 64 slow readers beside S1 load | p99 of the fast clients |
-| S7 | overload: 0.5x to 2x the slowest capacity, then back | goodput at 2x; recovery time (errors and p99 per step reported) |
+| S7 | overload: 0.5x to 2x the proxy's own capacity, then back | throughput at 2x over that of the best step; recovery time (errors and p99 per step reported) |
 | S8 | start to first 200, median of five starts, login included | ms; time from SIGTERM to exit reported only |
 | B1 | build: clean, no-op, one-line change, dev and release | s, peak MiB, binary bytes |
 
@@ -134,9 +134,12 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 - Capacity: highest offered rate held with p99 < 10 ms, zero errors, no missed arrivals and no
   unfinished requests. Found by step search, then confirmed by separate 30 s runs. It sets the
   fixed rate and is reported; it is found once, so it has no interval and wins nothing. S1max does.
-  A capacity step disturbed by other processes is repeated. `-rate-s1` and `-rate-s2` freeze the
-  rates, so that every session of one race offers the same load.
-  Fixed-rate comparisons use one absolute rate for all: half the slowest capacity.
+  A capacity step disturbed by other processes is repeated once the host is quiet again. After six
+  disturbed attempts the search stops with an error, because interference says nothing about a proxy.
+  `-rate-s1` and `-rate-s2` freeze the rates, so that every session of one race offers the same load.
+  Fixed-rate comparisons use one absolute rate for all: half the slowest capacity. S7 is the
+  exception. A trial run on 26 December measured Rust and Blood at about six times Go's capacity, so
+  twice the slowest capacity overloads only Go. S7 searches each proxy's capacity in every session.
 - Generator: one small Go program, open loop, latency from the intended start, HDR-style
   buckets, body bytes verified, errors by class. Requests carry the
   ordinary client headers. Cross-checked against oha in closed loop, because at a fixed rate oha

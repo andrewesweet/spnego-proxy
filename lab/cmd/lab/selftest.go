@@ -57,7 +57,14 @@ func runSelftest(args []string) int {
 		fmt.Fprintln(os.Stderr, "selftest:", err)
 		return 1
 	}
-	defer os.RemoveAll(baseDir)
+	allPass := false
+	defer func() {
+		if allPass {
+			os.RemoveAll(baseDir)
+			return
+		}
+		fmt.Println("selftest: evidence kept in", baseDir)
+	}()
 	binDir := filepath.Join(baseDir, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		fmt.Fprintln(os.Stderr, "selftest:", err)
@@ -82,7 +89,7 @@ func runSelftest(args []string) int {
 	}
 	goEntry := bench.Contestant{Name: "go", Bin: goBin, Env: goContestant.Env}
 
-	allPass := true
+	allPass = true
 	emit := func(name string, pass bool, format string, a ...any) {
 		status := "PASS"
 		if !pass {

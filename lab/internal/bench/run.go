@@ -29,7 +29,7 @@ var scenarioMetrics = map[string][]string{
 	"S4":    {"cpu_sec_per_gib", "gib_per_s"},
 	"S5":    {"idle_pss_mib", "loaded_pss_mib", "loaded_cgroup_mib"},
 	"S6":    {"p99_ms"},
-	"S7":    {"goodput_2x", "recovery_ms"},
+	"S7":    {"goodput_2x_share", "recovery_ms"},
 	"S8":    {"startup_ms"},
 }
 
@@ -41,7 +41,7 @@ var diagnosticMetrics = map[string][]string{
 	"S4": {"lab_cpu_sec_per_gib"},
 	"S5": {"after_pss_mib", "pss_bytes_per_tunnel", "cgroup_bytes_per_tunnel", "threads", "probe_p50_ms", "probe_p99_ms"},
 	"S6": {"proxy_peak_mib"},
-	"S7": {"p99_2x_ms", "goodput_0.5x_rps", "never_recovered"},
+	"S7": {"goodput_2x", "p99_2x_ms", "goodput_0.5x_rps", "never_recovered"},
 	"S8": {"shutdown_idle_ms", "shutdown_loaded_ms"},
 }
 
@@ -60,7 +60,7 @@ func reportMetrics(scenario string) []string {
 
 func higherBetterMetric(metric string) bool {
 	switch metric {
-	case "throughput_rps", "gib_per_s", "download_gib_per_s", "upload_gib_per_s", "goodput_2x", "goodput_0.5x_rps":
+	case "throughput_rps", "gib_per_s", "download_gib_per_s", "upload_gib_per_s", "goodput_2x", "goodput_2x_share", "goodput_0.5x_rps":
 		return true
 	default:
 		return false
@@ -265,7 +265,7 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	if scenarioSet["S6"] && fixedRate("S1") <= 0 {
 		needS1Cap = true
 	}
-	if scenarioSet["S7"] && fixedRate("S1") <= 0 {
+	if scenarioSet["S7"] { // twice a rate is an overload only for the proxy it was measured on
 		needS1Cap = true
 	}
 	var s1Caps map[string]float64
@@ -277,7 +277,7 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 		}
 		s1Caps, s1Slowest = caps, slowest
 		capacities["S1"] = caps
-		if scenarioSet["S1"] {
+		if scenarioSet["S1"] && fixedRate("S1") <= 0 {
 			rates["S1"] = 0.5 * slowest
 			r.progressf("fixed S1 rate %.0f req/s (slowest capacity %.0f)", rates["S1"], slowest)
 		}
@@ -309,15 +309,10 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 		}
 	}
 	if scenarioSet["S7"] {
-		// S1's fixed rate is half the slowest capacity, so it freezes S7's load too.
-		rates["S7"] = s1Slowest
-		if f := fixedRate("S1"); f > 0 {
-			rates["S7"] = 2 * f
+		capacities["S7"] = s1Caps
+		for _, c := range opts.Contestants {
+			r.progressf("S7 %s capacity %.0f req/s", c.Name, s1Caps[c.Name])
 		}
-		if s1Caps != nil {
-			capacities["S7"] = s1Caps
-		}
-		r.progressf("S7 capacity %.0f req/s (slowest S1 capacity)", rates["S7"])
 	}
 
 	byName := map[string]Contestant{}
@@ -340,7 +335,11 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 				rows := make([]Row, 0, len(order))
 				disturbed, drops := 0.0, int64(0)
 				for pos, name := range order {
-					row := r.runScenario(ctx, sc, byName[name], opts, mask, rates[sc], block, pos)
+					rate := rates[sc]
+					if sc == "S7" {
+						rate = s1Caps[name]
+					}
+					row := r.runScenario(ctx, sc, byName[name], opts, mask, rate, block, pos)
 					row.Attempt = attempt
 					disturbed = max(disturbed, row.OtherCPUCores)
 					drops += row.CacheDrops
@@ -370,7 +369,7 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 				if !rerun || attempt == maxBlockReruns {
 					break
 				}
-				if err := r.waitForCalm(ctx, attempt); err != nil {
+				if err := r.waitForCalm(ctx); err != nil {
 					return nil, err
 				}
 			}
