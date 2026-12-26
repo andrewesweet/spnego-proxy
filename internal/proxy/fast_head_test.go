@@ -104,7 +104,7 @@ func checkFastResponse(t *testing.T, message string) (accepted bool) {
 		return false
 	}
 	req := &http.Request{Method: http.MethodGet, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1}
-	want, err := readUpstreamResponse(newHeadReader(strings.NewReader(message)), req, testPseudonym)
+	want, err := readUpstreamResponse(newHeadReader(strings.NewReader(message)), req, testPseudonym) //nolint:bodyclose // it is replaced
 	if err != nil {
 		t.Fatalf("the general path refuses %q: %v", message, err)
 	}

@@ -424,7 +424,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
 
 	slog.Debug("proxy request", "method", req.Method, "uri", req.RequestURI, "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia), "iter", iter)
-	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, s.proxyConn, req, func() error {
+	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, s.proxyConn, req, func() error { //nolint:bodyclose // finishReply closes it
 		keepEmptyOptionsPath(req, true)
 		return req.WriteProxy(s.proxyConn)
 	}, func() (*http.Response, error) {
@@ -457,7 +457,7 @@ func (s *ClientSession) rejectUnsent(req *http.Request, err error) {
 // relayReply reads the response to req, which has been sent, and relays it. It
 // reports whether the client connection may carry a further request.
 func (s *ClientSession) relayReply(req *http.Request) bool {
-	resp, clientErr, err := readThroughInterim(s.conn, req, func() (*http.Response, error) {
+	resp, clientErr, err := readThroughInterim(s.conn, req, func() (*http.Response, error) { //nolint:bodyclose // finishReply closes it
 		return readUpstreamResponse(s.upstreamReader, req, s.cfg.Pseudonym)
 	}, nil)
 	return s.finishReply(req, resp, clientErr, err)

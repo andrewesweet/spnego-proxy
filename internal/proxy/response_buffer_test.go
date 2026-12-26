@@ -30,7 +30,7 @@ func TestResponseIsWrittenAtOnce(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			near, far := net.Pipe()
-			defer near.Close()
+			defer func() { _ = near.Close() }()
 			go func() { _, _ = io.WriteString(far, message) }()
 			server := newResponseConn(near, 0)
 			req, _ := http.NewRequest(http.MethodGet, "http://example.com/", nil)
