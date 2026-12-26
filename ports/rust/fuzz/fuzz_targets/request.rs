@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use spnego_proxy::http::body::{Framing, request_framing};
-use spnego_proxy::http::head::{find_end, parse_request};
+use spnego_proxy::http::head::{Target, find_end, parse_request};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(Some(end)) = find_end(data, 0) else {
@@ -38,16 +38,19 @@ fuzz_target!(|data: &[u8]| {
         usize::from(head.fields.contains("Host"))
     );
 
-    let mut written = format!("GET / {}\r\n", head.version.as_str()).into_bytes();
-    head.fields.write_to(&mut written);
-    written.extend_from_slice(b"\r\n");
-    if head.fields.contains("Host")
-        && spnego_proxy::net::Authority::parse(&String::from_utf8_lossy(
-            head.fields.get_all("Host").next().unwrap(),
-        ))
-        .is_some()
-    {
-        let again = parse_request(&written.into()).expect("written fields can be read");
+    let mut head = head;
+    head.fields.remove("Host");
+    for for_proxy in [true, false] {
+        let written = head.to_bytes(for_proxy).into();
+        let mut again = parse_request(&written).expect("a written head can be read");
+        again.fields.remove("Host");
+        assert_eq!(again.method, head.method);
+        assert_eq!(again.authority.as_str(), head.authority.as_str());
         assert_eq!(again.fields, head.fields);
+        // The scheme is lost in origin-form.
+        if for_proxy || matches!(&head.target, Target::Resource { scheme, .. } if scheme == "http")
+        {
+            assert_eq!(again.target, head.target);
+        }
     }
 });

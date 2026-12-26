@@ -11,7 +11,7 @@ use spnego_proxy::http::head::{
 use spnego_proxy::http::wire::{
     Coding, CopyError, Patience, Progress, ReadError, Source, copy_body,
 };
-use tokio::io::{AsyncWriteExt, BufWriter, duplex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, duplex};
 use tokio::time::{Instant, sleep};
 
 fn request(fields: &str) -> Bytes {
@@ -188,7 +188,8 @@ fn the_method_and_status_decide_whether_a_response_has_a_body() {
     );
 }
 
-/// Copies a body that arrives in pieces of `step` bytes and then ends.
+/// Copies a body that arrives in pieces of `step` bytes and then ends. Returns what was written,
+/// what was left for the next message, and the result.
 async fn copy(
     input: &[u8],
     step: usize,
@@ -210,9 +211,13 @@ async fn copy(
         coding,
     )
     .await;
+    let mut left = buf.to_vec();
+    if result.is_ok() {
+        near.read_to_end(&mut left).await.unwrap();
+    }
     drop(near);
     sender.await.unwrap();
-    (out.into_inner(), buf.to_vec(), result)
+    (out.into_inner(), left, result)
 }
 
 const TRAILERS: Coding = Coding::Chunked { trailers: true };
@@ -311,14 +316,13 @@ proptest! {
             wire.extend_from_slice(b"\r\n");
         }
         wire.extend_from_slice(b"0\r\n\r\n");
-        let end = wire.len();
         wire.extend_from_slice(&next);
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let (out, left, result) = runtime.block_on(copy(&wire, step, Framing::Chunked, Coding::Identity));
         prop_assert!(result.is_ok());
         prop_assert_eq!(out, chunks.concat());
         // What follows the body belongs to the next message.
-        prop_assert!(wire[end..].starts_with(&left));
+        prop_assert_eq!(&left, &next);
 
         // Written as chunks again, it still decodes to the same bytes.
         let (rechunked, _, _) = runtime.block_on(copy(&wire, step, Framing::Chunked, TRAILERS));

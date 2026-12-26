@@ -81,7 +81,11 @@ pub mod mpsc {
 
     impl<T> Drop for Receiver<T> {
         fn drop(&mut self) {
-            self.0.0.lock().unwrap().receiver_alive = false;
+            let mut queue = self.0.0.lock().unwrap();
+            queue.receiver_alive = false;
+            let unread = std::mem::take(&mut queue.items);
+            drop(queue);
+            drop(unread);
         }
     }
 }

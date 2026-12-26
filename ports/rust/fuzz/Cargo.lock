@@ -531,6 +531,7 @@ dependencies = [
  "bytes",
  "httparse",
  "jiff",
+ "libc",
  "rpassword",
  "rustls",
  "rustls-native-certs",

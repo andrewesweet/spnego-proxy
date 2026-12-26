@@ -442,7 +442,7 @@ impl Session<'_> {
         closing: bool,
         through_upstream: bool,
     ) -> Next {
-        let request = request_bytes(head, through_upstream);
+        let request = head.to_bytes(through_upstream);
         let terms = Terms {
             method: &head.method,
             client: head.version,
@@ -551,7 +551,7 @@ impl Session<'_> {
     ) -> Result<Option<ResponseHead>, Failure> {
         let lost = |e: io::Error| Failure::Answer(ProxyError::ConnectionTerminated, e.to_string());
         conn.stream
-            .write_all(&request_bytes(head, true))
+            .write_all(&head.to_bytes(true))
             .await
             .map_err(lost)?;
         conn.stream.flush().await.map_err(lost)?;
@@ -656,30 +656,6 @@ fn dial_error(error: &io::Error) -> ProxyError {
     } else {
         ProxyError::ConnectionRefused
     }
-}
-
-/// The request head to send on: absolute-form for a proxy, origin-form for the target itself.
-fn request_bytes(head: &RequestHead, through_upstream: bool) -> Vec<u8> {
-    let authority = head.authority.as_str().as_bytes();
-    let mut out = Vec::with_capacity(512);
-    out.extend_from_slice(&head.method);
-    out.push(b' ');
-    match &head.target {
-        Target::Tunnel => out.extend_from_slice(authority),
-        Target::Resource { scheme, path } if through_upstream => {
-            for part in [scheme.as_bytes(), b"://", authority, path] {
-                out.extend_from_slice(part);
-            }
-        }
-        Target::Resource { path, .. } if path.is_empty() => out.push(b'*'),
-        Target::Resource { path, .. } => out.extend_from_slice(path),
-    }
-    out.extend_from_slice(b" HTTP/1.1\r\nHost: ");
-    out.extend_from_slice(authority);
-    out.extend_from_slice(b"\r\n");
-    head.fields.write_to(&mut out);
-    out.extend_from_slice(b"\r\n");
-    out
 }
 
 enum Hops {

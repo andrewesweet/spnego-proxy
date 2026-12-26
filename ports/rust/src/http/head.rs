@@ -152,7 +152,7 @@ pub const RESPONSE_HOP_BY_HOP: &[&str] = &[
 ];
 
 /// What a request asks for.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     /// `CONNECT host:port`.
     Tunnel,
@@ -183,6 +183,32 @@ impl RequestHead {
     /// The client will not send another request, or must not be allowed to.
     pub fn closes(&self) -> bool {
         self.version == Version::Http10 || self.fields.list_has("Connection", "close")
+    }
+
+    /// The head to send on: absolute-form for a proxy, origin-form for the target itself. The
+    /// Host field is written from the target, so `fields` should not have one.
+    pub fn to_bytes(&self, for_proxy: bool) -> Vec<u8> {
+        let authority = self.authority.as_str().as_bytes();
+        let mut out = Vec::with_capacity(512);
+        out.extend_from_slice(&self.method);
+        out.push(b' ');
+        match &self.target {
+            Target::Tunnel => out.extend_from_slice(authority),
+            Target::Resource { scheme, path } if for_proxy => {
+                for part in [scheme.as_bytes(), b"://", authority, path] {
+                    out.extend_from_slice(part);
+                }
+            }
+            // RFC 9112 §3.2.4: a question about the whole server is a `*` to that server.
+            Target::Resource { path, .. } if path.is_empty() => out.push(b'*'),
+            Target::Resource { path, .. } => out.extend_from_slice(path),
+        }
+        out.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+        out.extend_from_slice(authority);
+        out.extend_from_slice(b"\r\n");
+        self.fields.write_to(&mut out);
+        out.extend_from_slice(b"\r\n");
+        out
     }
 
     pub fn method_str(&self) -> &str {

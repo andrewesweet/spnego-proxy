@@ -1,4 +1,5 @@
-//! Every schedule of a few clients asking for tokens while the logins fail.
+//! A few clients ask for tokens while the logins fail, in every schedule that switches threads
+//! against their will at most three times.
 //!
 //! Run with `cargo test --release --features loom --test loom`.
 #![cfg(feature = "loom")]
