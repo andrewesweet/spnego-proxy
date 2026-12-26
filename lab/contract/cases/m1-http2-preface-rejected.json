@@ -1,0 +1,42 @@
+{
+  "id": "m1-http2-preface-rejected",
+  "catalogue": "STD-M1",
+  "catches": "accepts and forwards an HTTP/2 connection preface as HTTP/1.x",
+  "flags": [],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "base64": "UFJJICogSFRUUC8yLjANCg0KU00NCg0K"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 400,
+        "status_line": "HTTP/1.1 400 Bad Request",
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_request_error"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=utf-8"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          },
+          {
+            "name": "Content-Length",
+            "value": "181"
+          }
+        ],
+        "body": "spnego-proxy error: http_request_error\n\nThe proxy could not read or parse the HTTP request.\n\nSuggested action: Verify the client is sending a well-formed HTTP request to the proxy.\n"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}

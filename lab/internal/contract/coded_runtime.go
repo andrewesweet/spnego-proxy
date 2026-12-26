@@ -608,7 +608,7 @@ func runShutdownDrainTimeout(ctx context.Context, cc *CaseContext) error {
 }
 
 func init() {
-	registerCoded(CodedCase{ID: "tunnel-idle-timeout", Catalogue: "FEAT-TUNNEL-1.wire", Catches: "closes active/one-way tunnel too early, keeps idle tunnel open, or fails timeout=0", Run: runTunnelIdleTimeout})
+	registerCoded(CodedCase{ID: "tunnel-idle-timeout", Parallel: true, Catalogue: "FEAT-TUNNEL-1.wire", Catches: "closes active/one-way tunnel too early, keeps idle tunnel open, or fails timeout=0", Run: runTunnelIdleTimeout})
 	registerCoded(CodedCase{ID: "tunnel-half-close", Catalogue: "STD-D2.2", Catches: "full-closes on client EOF so reverse reply is lost", Run: runTunnelHalfClose})
 	registerCoded(CodedCase{ID: "tunnel-half-close-feature", Catalogue: "FEAT-TUNNEL-2.wire", Catches: "does not propagate half-close with timeout enabled/disabled", Run: runTunnelHalfClose})
 	registerCoded(CodedCase{ID: "max-conns", Catalogue: "FEAT-LIMITS-1", Catches: "serves more connections than -max-conns or fails to release slot", Run: runMaxConns})

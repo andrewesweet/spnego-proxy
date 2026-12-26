@@ -1,0 +1,70 @@
+{
+  "id": "h4-xfh-enabled",
+  "catalogue": "STD-H4",
+  "catches": "X-Forwarded-Host not set from request Host when absent or overwrites existing value",
+  "flags": [
+    "-x-forwarded-for"
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/test",
+            "headers": [
+              {
+                "name": "X-Forwarded-Host",
+                "value": "example.com"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/test2",
+            "headers": [
+              {
+                "name": "X-Forwarded-Host",
+                "value": "original.example.com"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://example.com/test HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://example.com/test2 HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-Host: original.example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}
