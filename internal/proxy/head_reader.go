@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 // headReader reads HTTP messages from one connection. It looks at each message
@@ -77,26 +79,28 @@ func (f removedFields) restore(header http.Header, transferEncoding []string) {
 // prepareHead reads the next message head, rejoins folded field lines
 // (RFC 9112 §5.2), in a response removes whitespace between a field name and
 // its colon, and puts the result back in front of the unread bytes, also after a
-// read error. The error is io.EOF only if no byte arrived. A start line that is
-// not HTTP is left for net/http to report.
+// read error. The error is io.EOF only if no byte arrived. It stops at a line that
+// net/http will reject, so that a peer that sends no more gets its answer now.
 func (r *headReader) prepareHead(response bool) (removed removedFields, err error) {
 	var head []byte
 	lineStart := 0
 	for n := 0; ; n++ {
 		var line []byte
 		line, err = r.readLine()
-		if n > 1 && isFolded(line) && bytes.IndexByte(head[lineStart:], ':') >= 0 {
+		isFieldLine := true
+		if n > 1 && isFolded(line) {
 			head = append(trimEOL(head), ' ')
 			line = bytes.TrimLeft(line, " \t")
 		} else {
 			lineStart = len(head)
+			isFieldLine = !isFolded(line) && bytes.IndexByte(line, ':') >= 0
 			if response && n > 0 && !isFolded(line) {
 				line = trimFieldName(line)
 			}
 		}
 		head = append(head, line...)
 		if err != nil || len(trimEOL(line)) == 0 && lineStart == len(head)-len(line) ||
-			n == 0 && !isStartLine(line, response) {
+			n == 0 && !isStartLine(line, response) || n > 0 && !isFieldLine {
 			break
 		}
 	}
@@ -153,13 +157,19 @@ func trimFieldName(line []byte) []byte {
 	return slices.Concat(trimmed, []byte(":"), rest)
 }
 
-// isStartLine reports whether line can start an HTTP message. Anything else is
-// rejected at once, without waiting for a head that may never come.
+// isStartLine reports whether line has the form of a status line or a request
+// line, as net/http checks it.
 func isStartLine(line []byte, response bool) bool {
-	if response {
-		return bytes.HasPrefix(line, []byte("HTTP/"))
+	first, rest, _ := strings.Cut(string(trimEOL(line)), " ")
+	if !response {
+		_, proto, _ := strings.Cut(rest, " ")
+		_, _, ok := http.ParseHTTPVersion(proto)
+		return ok
 	}
-	return bytes.Contains(line, []byte(" HTTP/"))
+	code, _, _ := strings.Cut(strings.TrimLeft(rest, " "), " ")
+	n, err := strconv.Atoi(code)
+	_, _, ok := http.ParseHTTPVersion(first)
+	return ok && len(code) == 3 && err == nil && n >= 0
 }
 
 func isFolded(line []byte) bool {
@@ -174,13 +184,18 @@ func trimEOL(line []byte) []byte {
 
 // pushbackReader reads pushed and then conn.
 type pushbackReader struct {
-	conn   io.Reader
-	pushed []byte
+	conn     io.Reader
+	pushed   []byte
+	received *atomic.Bool // when not nil, set as soon as conn delivers a byte
 }
 
 func (p *pushbackReader) Read(b []byte) (int, error) {
 	if len(p.pushed) == 0 {
-		return p.conn.Read(b)
+		n, err := p.conn.Read(b)
+		if n > 0 && p.received != nil {
+			p.received.Store(true)
+		}
+		return n, err
 	}
 	n := copy(b, p.pushed)
 	if p.pushed = p.pushed[n:]; len(p.pushed) == 0 {
