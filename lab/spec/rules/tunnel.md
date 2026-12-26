@@ -31,7 +31,9 @@ Each word has one meaning here, and the rules use it in no other.
 - **End of sending**: a side ends its sending with FIN on a plain link, and with `close_notify` on a
   TLS link. The proxy sees it after the last byte of that side. The proxy ends its own sending in
   the same way, for one of three reasons: it **passes on** the end of the other side, it **replies**
-  to a TLS 1.2 end, or it makes its **own end** in a final drain.
+  to a TLS 1.2 end, or it makes its
+  **own end** in a final drain. Where a rule lets the proxy close a connection with FIN, that FIN is none
+  of the three.
 - **Abort**: the proxy's TCP reports one connection as dead (a RST, a failed write, a timeout inside
   TCP), or its TLS link fails, or its TLS link gets FIN without `close_notify`. The report counts,
   not the moment at which the proxy looks at it. The side is then **gone** on that connection: it
@@ -72,7 +74,7 @@ speaks of that.
 | D | time from the signal to stop to the end of the process | `-drain-timeout`, default 30 s, which the README does not say |
 | C | one connection attempt: name lookup, TCP and TLS together | a flag, default 30 s, which the README does not name |
 | F | a final drain, and a client that takes nothing of a refusal | 5 s, proposed, the product owner decides |
-| B | bytes held for one direction of one exchange | fixed by the implementation |
+| B | bytes held for one direction of one exchange | fixed by the implementation, at least 1 |
 
 ## Releases
 
@@ -87,7 +89,7 @@ duty. No other event does.
 | F over | A final drain has lasted F. | All duties towards that side |
 | given up | The proxy gives a refusal up, as TUNNEL-9 defines it. | The duty to deliver the refusal |
 | T over | A clock of TUNNEL-16 reaches T. | All duties of that tunnel except to close it |
-| TLS 1.2 end | In an open tunnel the proxy reads the upstream's end of sending on a TLS 1.2 link. | All duties towards the upstream proxy |
+| TLS 1.2 end | In an open tunnel, or in the final drain of the upstream connection, the proxy reads the upstream's end of sending on a TLS 1.2 link. | The duty to pass on bytes to the upstream proxy |
 | stop | SIGINT or SIGTERM arrives. | The duties to admit, to contact and to commit, and the duty to answer a request that is not admitted |
 | D over | D has passed since the signal to stop. | All duties except to close and to end the process |
 
@@ -199,8 +201,8 @@ commit. The port was judged on the request target, and only that value may be us
 - In the end: the proxy decides on every CONNECT that has arrived whole, whatever other exchanges
   do: it admits it or refuses it. It contacts the far side for every admitted request. When the far
   side agrees, it commits at once. A cause of TUNNEL-6 may come before either step.
-- In the end: after the commit the proxy passes on the whole header section of the 2xx. An abort of
-  the far side does not end this duty.
+- In the end: after the commit the proxy passes on the header section of the 2xx, all of it if the
+  client makes room for it. An abort of the far side does not end this duty.
 - Released by, before the commit: client gone, stop, D over. After it: client gone, F over, T over,
   D over.
 
@@ -232,15 +234,16 @@ same for "an invalid or conflicting `Content-Length`". There no second MUST help
 field is ignored in a 2xx and only there. A forbidden octet in the value is something else: then the
 header section is not valid HTTP.
 **Rule:** In the end: while the proxy awaits an answer, it reads what arrives. Released by: client
-gone, stop, D over. Always: it takes each whole header section by the first row that fits.
+gone, a cause of TUNNEL-6, stop, D over. Always: it takes each whole header section by the first row that fits.
 
 | Header section | It is |
 | --- | --- |
 | Not valid HTTP/1.x, or a status outside 100 to 599, or 101 | an unusable answer (TUNNEL-6) |
 | HTTP/1.0 with `Transfer-Encoding`, a 1xx included | an unusable answer (TUNNEL-6) |
+| Any status but 2xx, with an invalid or conflicting `Content-Length` | an unusable answer (TUNNEL-6) |
 | Another 1xx | nothing: the proxy goes on reading |
 | 2xx, whatever `Content-Length` and `Transfer-Encoding` say | an agreement, and the next byte is tunnel data |
-| Any other with an invalid or conflicting `Content-Length` | an unusable answer (TUNNEL-6) |
+
 | 407 | a challenge (TUNNEL-7) |
 | Any other | the upstream's refusal (TUNNEL-9) |
 
@@ -286,7 +289,7 @@ count". So no limit covers a CONNECT that the upstream's TCP does not take (PROM
 | There is no route to the far side | 502 | `error=destination_ip_unroutable` |
 | The connection attempt is not complete after C | 504 | `error=dns_timeout` during the name lookup, else `error=connection_timeout` |
 | TLS to the upstream proxy fails during the connection attempt | 502 | `error=tls_protocol_error`, `tls_certificate_error` or `tls_alert_received` |
-| The connection is lost after its set-up, a borrowed idle one included: the upstream proxy ends its sending before a whole final header section, or the far side aborts before the commit and has sent neither a challenge (TUNNEL-7) nor a refusal (TUNNEL-9) | 502 | `error=connection_terminated` |
+| The connection is lost after its set-up, a borrowed idle one included: the upstream proxy ends its sending before a whole final header section, or the far side aborts before the commit, and the proxy has read neither a challenge (TUNNEL-7) nor a refusal (TUNNEL-9) to the last CONNECT | 502 | `error=connection_terminated` |
 | The upstream proxy sends an unusable answer | 502 | `error=http_protocol_error` |
 | R > 0 passes before a whole final header section | 504 | `error=connection_read_timeout` |
 | A challenge that TUNNEL-7 leaves unanswered | 502 | `received-status=407` |
@@ -332,12 +335,13 @@ credentials. A passed-on 407 makes a browser ask for a password that nobody will
   end and the 407 lets the connection persist. Otherwise the proxy closes the first connection and
   uses another. An abort of the first connection, or R while the proxy reads the rest of the 407,
   rules out only the reuse of that connection.
-- In the end: after a challenge the proxy sends the second CONNECT, or refuses. Released by: client
-  gone, D over.
+- In the end: after a challenge the proxy sends the second CONNECT, or refuses, under the conditions
+  of the progress table. Released by: client gone, D over.
 - Always: no answer to the client, a 2xx included, has a `Proxy-Authenticate` or a
   `Proxy-Authentication-Info` field that came from the upstream proxy.
 
-**Freedom:** The proxy may leave a challenge unanswered as soon as it has read the header section.
+**Freedom:** From the moment when it has read the header section of a challenge until it begins to
+send the second CONNECT, the proxy may decide to leave the challenge unanswered.
 It may send the first CONNECT without a token. It may use a new connection even when it could reuse
 the first.
 **Broken by:** The upstream proxy reads the CONNECT and closes. The proxy silently sends it again on
@@ -360,8 +364,8 @@ that data can look like a request, and this proxy would add the user's Kerberos 
 9931 allows an exception for clients that are known to wait. This product does not use it. A refusal
 that the proxy passes on rejects the request just as one of its own does. If the client has sent
 such data, an immediate close makes TCP send a RST that can erase the refusal, so the connection
-ends with a final drain. The proxy's own end comes first in it, because the client may itself wait
-for the end of a body that has no length.
+ends with a final drain. The proxy makes its own end in it without waiting for the client,
+because the client may itself wait for the end of a body that has no length.
 **Rule:**
 
 - Always: once the proxy has refused, no byte that follows the header section of the CONNECT causes
@@ -395,11 +399,13 @@ ever. No limit in the README covers it, so F does.
   content. A body with neither a length nor chunks is whole when the upstream proxy ends its
   sending.
 - Always: a refusal that is not passed on whole never looks complete, however the exchange ends, at
-  D too. If the client was given neither a length nor chunks, the proxy resets the connection.
+  D too. If the client is not gone and was given neither a length nor chunks, the proxy
+  resets the connection.
 - In the end: the proxy passes on the whole refusal.
 - The proxy gives the refusal up when the upstream proxy aborts or ends its sending before the end
   of the message, when R > 0 passes while it needs more of it, or when it has held a part of it for
-  F and passed on none. Then it closes both connections at once.
+  F and passed on none. Then it closes both connections at once. If the last attempt of TUNNEL-12 passes
+  something on, F starts anew.
 - The second Always and F hold also for a refusal that the proxy made itself.
 - Released by: client gone, given up, D over.
 
@@ -476,7 +482,7 @@ not take cannot be delivered, so its room is the one legitimate wait.
 **Rule:**
 
 - In the end, while the tunnel is open: when the proxy holds nothing in a direction, it receives the
-  next byte that arrives there. When there is room, it passes on what it holds for that side, the
+  next byte that has arrived there, or reads the end. When there is room, it passes on what it holds for that side, the
   oldest byte first. It does neither depending on more bytes, on the other direction, on another
   exchange, or on a first word from the client.
 - Always: before F or T makes the proxy discard a held byte, a part of a refusal included, the proxy
@@ -545,8 +551,9 @@ client's end, passed on, would destroy the answer that this rule protects (open 
   byte, and for a client that ended its sending before the commit.
 - When both ends are passed on, the proxy closes both connections at once.
 - With TLS 1.2 to the upstream proxy, two things differ. The client's end is never passed on. When
-  the proxy has read the upstream's end, it replies, closes the upstream connection at once, and
-  discards what it holds or still receives for it. The tunnel stays open until the upstream's end is
+  the proxy reads the upstream's end, in the same step it replies, closes the upstream connection, and
+  discards what it holds for it, in a final drain of that connection too. What it still receives for it
+  is discarded as well. The tunnel stays open until the upstream's end is
   passed on to the client. At that moment the final drain of the client connection starts.
 - Released by: client gone, far side gone, TLS 1.2 end for the direction to the upstream proxy, T
   over, D over.
@@ -687,8 +694,8 @@ leaves a clean connection.
   byte of a tunnel is ever read as an HTTP message.
 - Always: when an exchange is done, the proxy does nothing more for it. What was passed on can still
   arrive.
-- In the end: every exchange is done, and what it used is free for the next one, under the
-  conditions of the progress table. With R = 0 a silent upstream proxy, and with T = 0 a silent
+- In the end: an exchange is done when a row of the progress table demands it, and what it used is
+  then free for the next one. A tunnel in which both sides go on sending is not such a case. With R = 0 a silent upstream proxy, and with T = 0 a silent
   tunnel, can keep an exchange until D.
 
 **Freedom:** Memory kept for reuse, if it does not grow with the number of past exchanges.
@@ -811,7 +818,7 @@ Replace, Commit and Refuse need a client that is not gone.
 | Receive(d), ReadEnd(d) | `open`, or for `up` before the commit; the byte or end has arrived; for a byte fewer than B are held | hidden |
 | Pass(d) | `open` or draining to that side, `held[d]` not empty, `room[d]`, and for `down` `head` is `passed` | yes, at the other side |
 | PassEnd(d) | `open`, `endRead[d]`, nothing is held for that side; not for `up` if `link` is `tls12`, and then for `down` only after TLSReply | yes, FIN or `close_notify` |
-| TLSReply | `open`, `link` is `tls12`, `endRead[down]`. Drops `up` and closes `hop` | yes, `close_notify` and FIN at the upstream proxy |
+| TLSReply | `link` is `tls12`, `open` or draining to the upstream proxy, and its end has arrived. It takes the place of ReadEnd(`down`), sets `endRead[down]`, drops `up` and closes `hop` | yes, `close_notify` and FIN at the upstream proxy |
 | Notice(s) | `gone[s]`. Closes that connection and drops what is held for it | hidden |
 | DrainEnd | `draining`, nothing is held for that side, `finish` is `none` | yes, FIN or `close_notify`; after an abort also RST if not `unacked` |
 | Discard | `draining`, or `up` after TLSReply; something has arrived from the living side | hidden |
@@ -844,14 +851,15 @@ that stays possible is taken in the end, and a clock that keeps running expires.
 each step, each exchange and each direction by itself, because a proxy that always serves `up` and
 never `down` is wrong. Where several steps are possible, the proxy may choose. Formally this is weak
 fairness of each step. Strong fairness is not needed, because room lasts until it is used. Of the
-sides and the network only the condition is assumed.
+sides only the condition is assumed. Of the network it is assumed that what a side sends reaches the
+proxy in order, or that the proxy's TCP reports an abort.
 
 | Property | Condition |
 | --- | --- |
 | A CONNECT that has arrived whole is admitted, refused or closed, whatever other exchanges do (1 to 4, 17) | none |
 | An admitted request leads to `answer` or `done` (4, 6, 7) | direct mode: none. Upstream mode: a token is obtained or fails, the upstream's TCP takes each CONNECT whole, and to each CONNECT the upstream proxy sends a whole final answer, or aborts, or ends its sending, or R > 0 and it does not send bytes for ever without a final answer. Or D |
 | An agreement that was read leads to `success` or `done` (4) | no `stop` and no abort before the commit |
-| In `open`, a byte or end that has arrived is received if nothing is held in that direction, or the phase changes (12) | none. For `up` no TLS 1.2 end |
+| In `open`, if nothing is held in a direction, the next byte or end that has arrived there is received, or the phase changes (12) | none. For `up` no TLS 1.2 end |
 | From the commit on, everything held is passed on or dropped, early bytes and the header section of the 2xx included (4, 12, 15) | the side makes room again and again, or T > 0, or the phase changes, or D |
 | In `open`, `endRead[d]` leads to `endPassed[d]`, or the phase changes (14) | as for something held. Not for `up` with TLS 1.2 |
 | In `open`, the sent ends of both sides lead to `done` (14) | both sides make room again and again, or T > 0, or D |
@@ -877,8 +885,7 @@ sides and the network only the condition is assumed.
   and FIN, because the proxy reads and discards for up to F after the last byte (8, 10). If the
   client takes nothing for F, the refusal is given up and is visibly cut (9). Holds.
 - (e) **The client ends its sending, the target answers after 10 s.** The end reaches the target at
-  once. The answer reaches the client if T is 0 or more than 10 s. After a shorter T the tunnel is
-  closed, and that is right (14, 16). Holds.
+  once. The answer reaches the client if T is 0, or if it arrives before T. Otherwise the tunnel is closed, and that is right (14, 16). Holds.
 - (f) **One side reads nothing while the other direction is busy.** The busy direction goes on. When
   the proxy cannot pass on a held byte for T, it has tried, and closes both connections. With T = 0
   the busy direction goes on without limit, and at most B bytes are held (12, 13, 16). Holds.
@@ -888,14 +895,13 @@ sides and the network only the condition is assumed.
   D comes first, and both connections close without an answer (4, 6, 17, 18). Holds.
 - (h) **2xx, banner and FIN in one segment.** The header section is the agreement, the banner has
   the positions from 1, and FIN is the end after them. The client gets the 2xx, the banner, then the
-  end, and may still send (5, 11, 14). With TLS 1.2 it may not: the proxy replies, drops the upload,
+  end, and may still send (5, 11, 14). With TLS 1.2 that leads nowhere: the proxy replies, discards the upload,
   and the client's drain starts when the end is passed on. With TLS and a bare FIN the far side has
   aborted. Before the commit that gives 502. After it the client gets the 2xx and the received part
   of the banner, if it makes room within F (4, 6, 15). Holds.
 - (i) **Several 103, then a 407 with a body.** The 103s decide nothing, and each restarts R. In
   HTTP/1.0 with `Transfer-Encoding` the first would already give 502. The 407 allows one more
-  CONNECT, on the same connection only after its body is read. If that connection aborts first, the
-  proxy uses another, and the exchange goes on there. A second 407 gives 502 with
+  CONNECT, on the same connection only after its body is read. If that connection aborts first, the proxy uses another or refuses. A second 407 gives 502 with
   `received-status=407` and no challenge (5, 6, 7). Holds.
 - (j) **The client aborts, the upstream says nothing, R = 0.** The proxy closes both connections at
   once and waits for no clock (15). Holds. If the client gives up with FIN, it looks like (c), and
