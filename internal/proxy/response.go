@@ -222,6 +222,10 @@ func readUpstreamResponse(upstreamReader *headReader, req *http.Request, pseudon
 	// RFC 9110 §7.6.3: a forward proxy MUST add Via to responses.
 	injectVia(resp.Header, resp.Proto, pseudonym)
 
+	// RFC 9112 §2.3: a proxy sends its own version. ReadResponse has already
+	// used the received one to frame the body and to set resp.Close.
+	resp.Proto, resp.ProtoMajor, resp.ProtoMinor = "HTTP/1.1", 1, 1
+
 	// RFC 9110 §6.6.1: a proxy adds the time of receipt to a response without
 	// Date.
 	if _, ok := resp.Header[headerDate]; !ok && !opensTunnel(req, resp) {

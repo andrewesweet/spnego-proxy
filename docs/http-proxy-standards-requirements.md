@@ -697,11 +697,12 @@ Syntax constraints:
 > — RFC 9112, §2.1 (paraphrased from version negotiation rules)
 
 **Level**: MUST
-**Details**: The proxy should use `HTTP/1.1` in its response status line, even when communicating with HTTP/1.0 clients, as long as it implements HTTP/1.1 correctly (especially chunked encoding).
+**Details**: The proxy should use `HTTP/1.1` in its response status line, even when communicating with HTTP/1.0 clients, as long as it implements HTTP/1.1 correctly (especially chunked encoding). The same holds for a message it forwards: an intermediary sends its own version, not the one it received (RFC 9112 §2.3). `Via` names the received version.
 
 **Testing strategy**:
 
 - **White-box integration test**: Send an HTTP/1.0 request. Assert the proxy's own error responses (e.g., 502) use `HTTP/1.1` in the status line.
+- **Forwarded responses**: `TestResponseCarriesOwnVersion` sends HTTP/1.0 responses on both routes.
 - **Traceability**: RFC 9112 §2.1.
 
 #### J2. Upgrade Header Handling
