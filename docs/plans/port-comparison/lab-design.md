@@ -189,7 +189,7 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 2. Known handicaps: Go builds that burn 25 % and 60 % extra CPU per request are detected, and the
    estimates fall within 10 points. The burn is sized from the A/A/A baseline and a separate
    timing of the loop, so the lab cannot confirm its own error.
-3. Conformance mutants: 16 patched Go builds, each breaking one rule, each caught by an expected
+3. Conformance mutants: 18 patched Go builds, each breaking one rule, each caught by an expected
    id and no unrelated one ([results](../../../lab/mutants/RESULTS.md)).
 4. Generator headroom: at the highest measured capacity the generator and upstream each use
    under 70 % of their cores.

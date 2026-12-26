@@ -17,6 +17,11 @@ the first run.
 `17-reads-on-for-ever` came later. It was built by hand and run against `FEAT-LIMITS-5` alone, on a
 busy host: caught in 6 of 6 runs, with the unmodified Go build passing 6 of 6.
 
+Before the freeze, on 5dea4c2 (Go 7e65651) and a busy host: **18 of 18 CAUGHT**, each by an expected
+id, in 20 minutes. The unmodified build failed one id, `STD-C10`, whose new case Go met later in
+712c7a2. Nine mutants also broke other ids, such as `STD-E1` and `STD-E8` for the chunk framing; each
+extra failure came back on a rerun of the mutant and not on the unmodified build.
+
 | Mutant | Expected catalogue ids | Newly failed ids | Verdict |
 |---|---|---|---|
 | `01-connect-port-allowlist` | STD-D4 FEAT-ERRORS-13 STD-D5 STD-K4 FEAT-NOPROXY-4 | FEAT-ERRORS-13 STD-D5 STD-K4 | CAUGHT |

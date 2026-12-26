@@ -204,44 +204,50 @@ integration branch, cut from master. Each thread has its own worktree and branch
 
 ## U1. Finish the lab
 
-- [ ] Depends on: U0.
-- [ ] Change: add S3 (1 MiB bodies), S6 (slow readers beside fast clients) and S7 (overload and
+- [x] Depends on: U0.
+- [x] Change: add S3 (1 MiB bodies), S6 (slow readers beside fast clients) and S7 (overload and
       recovery); import the `http-desync-guardian` and `structured-field-tests` vectors; write the
       held-out workloads outside the repository; sample Windows' load around each block; write cases
       for the 20 wire rules that are not required and have none.
-- [ ] Unit: the new scenarios have tests against a scripted upstream.
-- [ ] Live: `lab mutants` catches every mutant by its expected id.
+- [x] Unit: the new scenarios have tests against a scripted upstream.
+- [x] Live: `lab mutants` catches every mutant by its expected id.
 - [ ] Perf: `lab selftest` (24 blocks) passes: no win among three copies of one binary, handicaps of
       25 % and 60 % measured within 10 points, generator under 70 % busy.
 
 ## U5. Freeze the contract
 
-- [ ] Depends on: U1, and Go passing every required case, which proves that each case can be passed.
+- [x] Depends on: U1, and Go passing every required case, which proves that each case can be passed.
       The `STD-B3.2` and `FEAT-LIMITS-4` cases have only been seen to fail so far.
-- [ ] Change: tag `contract/v1`. A later change needs a ruling and a rerun for all three.
-- [ ] Live: Astra tries to find a P0 rule with no check, or a check that contradicts its source.
+- [x] Change: tag `contract/v1`. A later change needs a ruling and a rerun for all three.
+- [x] Live: Astra tries to find a P0 rule with no check, or a check that contradicts its source.
+      Three rounds. The last one named seven points; all are settled in
+      [`CONTRADICTIONS.md`](../../../lab/contract/CONTRADICTIONS.md).
+
+Frozen on 26 December 2026. The 24-block self-test of U1 was still open: it tests the measurements,
+not the rules.
 
 ## U2. Go meets the contract
 
 One fix per behaviour on `compete/go`, then one PR to master for it, in this order. Each starts with a failing test.
 
-- [ ] U2a half-close behind `-max-conns` (`STD-D2`, `FEAT-TUNNEL-4`).
-- [ ] U2b response hop-by-hop fields are removed (`STD-B1.2`).
-- [ ] U2c every `Via` line is kept and read for loops (`STD-A1`, `STD-A1.2`, `STD-A2`).
-- [ ] U2d a CONNECT without a port gets 400 (`STD-D1`, `STD-D4`, `FEAT-NOPROXY-4`).
-- [ ] U2e malformed responses: a space before the colon is removed, and the direct route answers 502
+- [x] U2a half-close behind `-max-conns` (`STD-D2`, `FEAT-TUNNEL-4`).
+- [x] U2b response hop-by-hop fields are removed (`STD-B1.2`).
+- [x] U2c every `Via` line is kept and read for loops (`STD-A1`, `STD-A1.2`, `STD-A2`).
+- [x] U2d a CONNECT without a port gets 400 (`STD-D1`, `STD-D4`, `FEAT-NOPROXY-4`).
+- [x] U2e malformed responses: a space before the colon is removed, and the direct route answers 502
       (`STD-C6`, `STD-E2`, `STD-E6`).
-- [ ] U2f a request with both TE and CL closes the connection (`STD-E1`).
-- [ ] U2g an upstream 407 becomes a 502 with a reason (`STD-B3.2`).
-- [ ] U2h `-response-timeout` (`FEAT-LIMITS-4`). A `feat:`, so a minor release.
-- [ ] U2i the failures outside the required set: `FEAT-ERRORS-9`, `FEAT-LOG-3`, `FEAT-NOPROXY-6`,
+- [x] U2f a request with both TE and CL closes the connection (`STD-E1`).
+- [x] U2g an upstream 407 becomes a 502 with a reason (`STD-B3.2`).
+- [x] U2h `-response-timeout` (`FEAT-LIMITS-4`). A `feat:`, so a minor release.
+- [x] U2i the failures outside the required set: `FEAT-ERRORS-9`, `FEAT-LOG-3`, `FEAT-NOPROXY-6`,
       `FEAT-FORWARDED-5`, `FEAT-FORWARDED-6`, and whatever the new U1 cases find.
 - [ ] Unit: `lab check -c go`; the TLA+ models still pass where a
       modelled behaviour changes.
-- [ ] Live: the named ids turn from FAIL to PASS and no other id changes.
+- [x] Live: the named ids turn from FAIL to PASS and no other id changes.
 - [ ] Perf: `lab bench -scenarios S1,S2,S4 -blocks 6` against the previous release shows no loss
       beyond the margin.
-- [ ] Result: tag `baseline/go` on the integration branch with no failing rule of any priority against `contract/v1`.
+- [ ] Release: the PRs to master are open and wait for GitHub's macOS runners.
+- [x] Result: tag `baseline/go` on the integration branch with no failing rule of any priority against `contract/v1`.
 
 ## U3 and U4. The Rust and Blood baselines
 
@@ -276,9 +282,9 @@ logs), its own proofs and its optimisation shortlist.
 
 Boxes for every slice, in each port:
 
-- [ ] Depends on: U0 and the slice before it.
-- [ ] Unit: `lab check -c <port>` passes, with the proof above for any state machine in the slice.
-- [ ] Live: `lab conform -c <port> -slice <x>` and `lab native -c <port> -slice <x>` exit 0.
+- [x] Depends on: U0 and the slice before it.
+- [x] Unit: `lab check -c <port>` passes, with the proof above for any state machine in the slice.
+- [x] Live: `lab conform -c <port> -slice <x>` and `lab native -c <port> -slice <x>` exit 0.
 - [ ] Perf: from slice c, `lab bench -blocks 6` is recorded. Nothing is tuned to it.
 
 The baseline is done when all 106 required rules pass against `contract/v1`, Astra has reviewed the
