@@ -37,12 +37,12 @@ func FuzzConnectPortChain(f *testing.F) {
 	f.Fuzz(func(t *testing.T, authority, allowedCSV string) {
 		allowed := SplitCSV(allowedCSV)
 
-		_, port, err := net.SplitHostPort(authority)
-		if err != nil {
-			port = "443"
+		port, ok := connectTargetPort(authority)
+		if ok && !strings.HasSuffix(authority, ":"+port) {
+			t.Fatalf("target %q accepted with port %q, which it does not end in", authority, port)
 		}
 
-		accepted := connectPortAllowed(port, allowed)
+		accepted := ok && connectPortAllowed(port, allowed)
 
 		if accepted && len(allowed) > 0 && !slices.Contains(allowed, ConnectPortWildcard) {
 			if !slices.Contains(allowed, port) {
