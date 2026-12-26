@@ -1,0 +1,258 @@
+//! One request and its response, between a client connection and a server connection.
+
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use bytes::BytesMut;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::ProxyError;
+use crate::http::body::{Framing, FramingError, ResponseBody, response_body};
+use crate::http::head::{
+    RESPONSE_HOP_BY_HOP, ResponseError, ResponseHead, Version, parse_response,
+};
+use crate::http::wire::{Coding, CopyError, Patience, ReadError, Source, copy_body};
+use crate::log;
+
+/// How an exchange failed, and so what the client can still be told.
+#[derive(Debug)]
+pub enum Failure {
+    /// Nothing of a final response has been sent, so this one can be.
+    Answer(ProxyError, String),
+    /// The response broke off half way. The client must not take it for a complete one.
+    CutShort(String),
+    /// The client connection is of no more use.
+    ClientGone(String),
+}
+
+/// What the response depends on besides the server.
+#[derive(Clone, Debug)]
+pub struct Terms<'a> {
+    pub method: &'a [u8],
+    pub client: Version,
+    /// The client connection ends with this response, whatever the server says.
+    pub closing: bool,
+    /// The server is the upstream proxy, where a 407 is about this proxy's own login.
+    pub authenticated: bool,
+    pub pseudonym: &'a str,
+    pub response_timeout: Option<Duration>,
+    pub shutdown: &'a CancellationToken,
+}
+
+impl Terms<'_> {
+    fn via(&self, version: Version) -> String {
+        via(version, self.pseudonym)
+    }
+}
+
+pub fn via(version: Version, pseudonym: &str) -> String {
+    format!("{} {pseudonym}", version.as_str())
+}
+
+/// Sends `head` and the request body, and relays the response. The two overlap: a server may
+/// answer before it has the whole body, and a client may wait for `100 Continue` to send it.
+///
+/// Returns whether both connections can carry another exchange.
+pub async fn exchange<C, S>(
+    client: (&mut C, &mut BytesMut),
+    server: (&mut S, &mut BytesMut),
+    head: &[u8],
+    framing: Framing,
+    terms: &Terms<'_>,
+) -> Result<bool, Failure>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut client_read, mut client_write) = tokio::io::split(client.0);
+    let (mut server_read, mut server_write) = tokio::io::split(server.0);
+    let patience = Patience::new(terms.response_timeout);
+    // Whether bytes of a final response may have reached the client.
+    let answered = AtomicBool::new(false);
+
+    let send = async {
+        let mut out = BufWriter::new(&mut server_write);
+        out.write_all(head).await.map_err(CopyError::Write)?;
+        let coding = if framing == Framing::Chunked {
+            Coding::Chunked { trailers: false }
+        } else {
+            Coding::Identity
+        };
+        let mut source = Source::new(&mut client_read, client.1);
+        copy_body(&mut source, framing, &mut out, coding).await
+    };
+    let answer = async {
+        let mut source = Source::with_patience(&mut server_read, server.1, &patience);
+        let head = final_head(&mut source, &mut client_write, terms).await?;
+        answered.store(true, Ordering::Relaxed);
+        relay_response(head, &mut source, &mut client_write, &patience, terms).await
+    };
+    tokio::pin!(send, answer);
+
+    let mut sending = true;
+    loop {
+        tokio::select! {
+            biased;
+            outcome = &mut send, if sending => {
+                sending = false;
+                match outcome {
+                    // A server that stopped listening may still have answered, so keep reading.
+                    Ok(()) | Err(CopyError::Write(_)) => patience.request_sent(),
+                    Err(CopyError::Malformed) if !answered.load(Ordering::Relaxed) => {
+                        return Err(Failure::Answer(
+                            ProxyError::BadRequest,
+                            CopyError::Malformed.to_string(),
+                        ));
+                    }
+                    Err(error) => return Err(Failure::ClientGone(error.to_string())),
+                }
+            }
+            // The request may still be on its way. Then the server connection cannot be reused,
+            // which `relay_response` has taken into account.
+            result = &mut answer => return result,
+        }
+    }
+}
+
+/// Reads up to the final response head, relaying the interim responses before it.
+pub async fn final_head<R, W>(
+    source: &mut Source<'_, R>,
+    client: &mut W,
+    terms: &Terms<'_>,
+) -> Result<ResponseHead, Failure>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    loop {
+        let raw = source.head().await.map_err(|error| {
+            let answer = match &error {
+                ReadError::CutShort | ReadError::BareLf => ProxyError::UnparseableResponse,
+                ReadError::Io(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    ProxyError::ResponseTimeout
+                }
+                ReadError::Closed | ReadError::Io(_) => ProxyError::ConnectionTerminated,
+            };
+            Failure::Answer(answer, error.to_string())
+        })?;
+        let head = parse_response(&raw).map_err(|error| {
+            let answer = match error {
+                ResponseError::Field(_) => ProxyError::MalformedResponseHeader,
+                ResponseError::Syntax(_) | ResponseError::BareLf => ProxyError::UnparseableResponse,
+            };
+            Failure::Answer(answer, error.to_string())
+        })?;
+        if !head.is_interim() {
+            if terms.authenticated && head.status == 407 {
+                return Err(Failure::Answer(
+                    ProxyError::AuthenticationRejected,
+                    "the upstream proxy answered 407".into(),
+                ));
+            }
+            return Ok(head);
+        }
+        // RFC 9110 §15.2: an HTTP/1.0 client cannot parse an interim response.
+        if terms.client == Version::Http11 {
+            let out = response_head(head, None, false, terms);
+            client
+                .write_all(&out)
+                .await
+                .map_err(|e| Failure::ClientGone(e.to_string()))?;
+        }
+    }
+}
+
+/// Relays a final response and its body. Returns whether the connections can be used again.
+pub async fn relay_response<R, W>(
+    head: ResponseHead,
+    source: &mut Source<'_, R>,
+    client: &mut W,
+    patience: &Patience,
+    terms: &Terms<'_>,
+) -> Result<bool, Failure>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let body = response_body(&head, terms.method).map_err(|error| {
+        let answer = match error {
+            FramingError::ContentLength => ProxyError::InvalidContentLength,
+            FramingError::TransferEncoding | FramingError::Both => ProxyError::UnparseableResponse,
+        };
+        Failure::Answer(answer, error.to_string())
+    })?;
+    if body.conflict {
+        log!(Warn, "TE/CL conflict resolved",
+            "direction" => "response",
+            "action" => "removed Content-Length per RFC 9112 §6.3",
+            "transfer_encoding" => join(&head, "Transfer-Encoding"),
+            "content_length" => join(&head, "Content-Length"));
+    }
+    let reusable = !terms.closing
+        && !head.closes()
+        && !body.conflict
+        && body.framing != Framing::UntilClose
+        && head.status != 101
+        && patience.is_request_sent()
+        && !terms.shutdown.is_cancelled();
+
+    let coding = if body.framing == Framing::Chunked && terms.client == Version::Http11 {
+        Coding::Chunked { trailers: true }
+    } else {
+        Coding::Identity
+    };
+    let mut out = BufWriter::new(client);
+    out.write_all(&response_head(head, Some(&body), !reusable, terms))
+        .await
+        .map_err(|e| Failure::ClientGone(e.to_string()))?;
+    match copy_body(source, body.framing, &mut out, coding).await {
+        Ok(()) => Ok(reusable),
+        Err(error @ CopyError::Write(_)) => Err(Failure::ClientGone(error.to_string())),
+        Err(error) => Err(Failure::CutShort(error.to_string())),
+    }
+}
+
+fn join(head: &ResponseHead, name: &str) -> String {
+    let values: Vec<_> = head
+        .fields
+        .get_all(name)
+        .map(String::from_utf8_lossy)
+        .collect();
+    values.join(", ")
+}
+
+/// Writes a response head for the client. `body` is absent for an interim response.
+fn response_head(
+    mut head: ResponseHead,
+    body: Option<&ResponseBody>,
+    close: bool,
+    terms: &Terms<'_>,
+) -> Vec<u8> {
+    head.fields.remove_hop_by_hop(RESPONSE_HOP_BY_HOP);
+    if body.is_none() {
+        head.fields.remove("Trailer");
+    }
+    head.fields.push("Via", terms.via(head.version));
+    if let Some(body) = body {
+        if let Some(length) = body.length {
+            head.fields.push("Content-Length", length.to_string());
+        } else if body.chunked && terms.client == Version::Http11 {
+            head.fields.push("Transfer-Encoding", "chunked");
+        }
+    }
+    if close {
+        head.fields.push("Connection", "close");
+    }
+    let mut out = format!(
+        "{} {} {}\r\n",
+        head.version.as_str(),
+        head.status,
+        head.reason
+    )
+    .into_bytes();
+    head.fields.write_to(&mut out);
+    out.extend_from_slice(b"\r\n");
+    out
+}

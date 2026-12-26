@@ -1,0 +1,194 @@
+//! Start-up: from parsed options to a running proxy.
+
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use tokio::signal::unix::{SignalKind, signal};
+use tokio_util::sync::CancellationToken;
+
+use crate::auth::breaker::Breaker;
+use crate::auth::krb5::{Kerberos, normalize_spn};
+use crate::auth::password::{PasswordSource, Secret};
+use crate::auth::queue;
+use crate::cli::{Options, usage, validate};
+use crate::dial::{Dialer, Tls, Upstream, check_ca_file};
+use crate::log;
+use crate::net::{AllowList, ConnectPorts, NoProxy, host_of};
+use crate::server;
+use crate::session::{Config, random_hex};
+
+const NO_NATIVE_LOGIN: &str = "native GSS-API is only available on macOS; use -user, -realm, -config, and -password-file for password-based authentication";
+
+/// Runs the proxy until a signal stops it. Every start-up error is logged and exits with 1.
+pub fn run(options: &Options) -> ExitCode {
+    if options.addr.is_empty() || options.proxy.is_empty() {
+        log!(Error, "-addr and -proxy are required");
+        eprint!("{}", usage());
+        return ExitCode::FAILURE;
+    }
+    let threshold = match validate(options) {
+        Ok(threshold) => threshold,
+        Err(error) => {
+            log!(Error, "invalid flag value", "error" => error);
+            eprint!("{}", usage());
+            return ExitCode::FAILURE;
+        }
+    };
+    let (login, secret) = match credentials(options) {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            log!(Error, "failed to create token provider", "error" => error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            log!(Error, "failed to start the runtime", "error" => error.to_string());
+            return ExitCode::FAILURE;
+        }
+    };
+    let cooldown = options.cb_timeout.limit().unwrap_or_default();
+    let (tokens, worker) =
+        queue::start(move || Breaker::new(PasswordSource::new(login, secret), threshold, cooldown));
+    let end = runtime.block_on(serve(options, tokens));
+    let Some(drained) = end else {
+        return ExitCode::FAILURE;
+    };
+    // Sessions left behind may still be waiting for a login, which nothing can hurry.
+    runtime.shutdown_background();
+    if drained && let Err(error) = worker.join() {
+        log!(Error, "failed to close the token provider", "error" => error.to_string());
+    }
+    ExitCode::SUCCESS
+}
+
+fn credentials(options: &Options) -> Result<(Kerberos, Secret), String> {
+    if options.user.is_empty() {
+        return Err(NO_NATIVE_LOGIN.into());
+    }
+    if options.config.is_empty() || options.realm.is_empty() {
+        return Err(
+            "-config and -realm are required when using password-based authentication".into(),
+        );
+    }
+    let spn = if options.spn.is_empty() {
+        let spn = format!("HTTP/{}", host_of(&options.proxy));
+        log!(Info, "inferred service principal name", "spn" => spn);
+        log!(Info, "if it's not correct use the -spn flag");
+        spn
+    } else {
+        normalize_spn(&options.spn)
+    };
+    Kerberos::check_config(Path::new(&options.config))?;
+    let secret =
+        Secret::open(&options.password_file).map_err(|e| format!("failed to get password: {e}"))?;
+    Ok((Kerberos::new(&options.user, &options.realm, &spn)?, secret))
+}
+
+/// Serves until a signal. Returns whether every session ended in time, or `None` if start-up
+/// failed.
+async fn serve(options: &Options, tokens: queue::Tokens) -> Option<bool> {
+    let listener = match server::listen(&options.addr).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            log!(Error, "failed to listen", "error" => error.to_string(), "addr" => options.addr);
+            return None;
+        }
+    };
+    let config = match config(options, tokens) {
+        Ok(config) => Arc::new(config),
+        Err((message, error)) => {
+            log!(Error, message, "error" => error);
+            return None;
+        }
+    };
+    let shutdown = CancellationToken::new();
+    let signals = [SignalKind::interrupt(), SignalKind::terminate()].map(signal);
+    for received in signals {
+        match received {
+            Ok(mut received) => {
+                let shutdown = shutdown.clone();
+                tokio::spawn(async move {
+                    received.recv().await;
+                    shutdown.cancel();
+                });
+            }
+            Err(error) => {
+                log!(Error, "failed to watch for signals", "error" => error.to_string());
+                return None;
+            }
+        }
+    }
+
+    let max_conns = usize::try_from(options.max_conns).ok().filter(|&n| n > 0);
+    if let Some(max) = max_conns {
+        log!(Info, "listening", "addr" => options.addr, "proxy" => options.proxy,
+            "via_pseudonym" => config.pseudonym, "max_conns" => max);
+    } else {
+        log!(Info, "listening", "addr" => options.addr, "proxy" => options.proxy,
+            "via_pseudonym" => config.pseudonym);
+    }
+    let drained = server::run(
+        listener,
+        config,
+        max_conns,
+        options.drain_timeout.limit(),
+        shutdown,
+    )
+    .await;
+    Some(drained)
+}
+
+/// Builds what the sessions share. The error is a log message and its cause.
+fn config(options: &Options, tokens: queue::Tokens) -> Result<Config, (&'static str, String)> {
+    let allow_list =
+        AllowList::parse(&options.allowed_ips).map_err(|e| ("invalid -allowed-ips", e))?;
+    let from_env = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let (patterns, source) = if options.noproxy.is_empty() {
+        let patterns = from_env("NO_PROXY").or_else(|| from_env("no_proxy"));
+        (patterns.unwrap_or_default(), "env")
+    } else {
+        (options.noproxy.clone(), "flag")
+    };
+    if !patterns.is_empty() {
+        log!(Info, "noproxy bypass configured", "patterns" => patterns, "source" => source);
+    }
+
+    let tls = if options.upstream_tls {
+        Tls::new(
+            &options.proxy,
+            &options.upstream_ca,
+            options.upstream_tls_insecure,
+        )
+        .map(Some)
+    } else {
+        check_ca_file(&options.upstream_ca).map(|()| None)
+    }
+    .map_err(|e| ("failed to build upstream TLS config", e))?;
+    if options.upstream_tls_insecure {
+        log!(Warn, "upstream TLS certificate verification is disabled");
+    }
+
+    Ok(Config {
+        upstream: Upstream {
+            address: options.proxy.clone(),
+            tls,
+        },
+        tokens,
+        pseudonym: format!("spnego-proxy-{}", random_hex()),
+        dialer: Dialer {
+            timeout: options.dial_timeout.limit(),
+            keepalive: options.keepalive.limit(),
+        },
+        read_timeout: options.read_timeout.limit(),
+        response_timeout: options.response_timeout.limit(),
+        idle_timeout: options.idle_timeout.limit(),
+        connect_ports: ConnectPorts::parse(&options.connect_ports),
+        allow_list,
+        noproxy: NoProxy::parse(&patterns),
+        forwarded: options.forwarded,
+        x_forwarded_for: options.x_forwarded_for,
+    })
+}
