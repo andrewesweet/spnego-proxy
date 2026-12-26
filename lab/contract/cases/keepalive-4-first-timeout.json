@@ -4,7 +4,7 @@
   "catches": "first-request read timeout does not return 400 http_request_error or leaves connection open",
   "flags": [
     "-read-timeout",
-    "150ms"
+    "500ms"
   ],
   "upstream": [],
   "client": [

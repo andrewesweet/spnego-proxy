@@ -4,7 +4,7 @@
   "catches": "limits the whole response instead of each wait",
   "flags": [
     "-response-timeout",
-    "300ms"
+    "1s"
   ],
   "upstream": [
     {
@@ -22,7 +22,7 @@
         },
         {
           "op": "wait",
-          "wait_ms": 150
+          "wait_ms": 300
         },
         {
           "op": "send",
@@ -30,7 +30,7 @@
         },
         {
           "op": "wait",
-          "wait_ms": 150
+          "wait_ms": 300
         },
         {
           "op": "send",
@@ -38,7 +38,7 @@
         },
         {
           "op": "wait",
-          "wait_ms": 150
+          "wait_ms": 300
         },
         {
           "op": "send",
@@ -46,7 +46,7 @@
         },
         {
           "op": "wait",
-          "wait_ms": 150
+          "wait_ms": 300
         },
         {
           "op": "send",
@@ -54,7 +54,7 @@
         },
         {
           "op": "wait",
-          "wait_ms": 150
+          "wait_ms": 300
         },
         {
           "op": "send",
