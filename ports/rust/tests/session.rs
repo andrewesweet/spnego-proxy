@@ -1,0 +1,757 @@
+mod common;
+
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use common::{
+    RunningProxy, Wire, config, error_tokens, ok_tokens, parse_head, read_response, spawn_server,
+};
+use spnego_proxy::auth::AuthError;
+use spnego_proxy::net::NoProxy;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+
+const CREDENTIAL_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nKerberos credentials are expired or unavailable.\n\nSuggested action: Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status.\n";
+const NEGOTIATION_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nSPNEGO negotiation with the KDC failed.\n\nSuggested action: Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable.\n";
+const BREAKER_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nToken acquisition is temporarily disabled after repeated failures (circuit breaker open).\n\nSuggested action: The proxy will automatically retry after a cooldown period. Check Kerberos credentials and the KDC. Run 'klist' to verify ticket status.\n";
+const OTHER_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nThe proxy failed to acquire a SPNEGO authentication token.\n\nSuggested action: Check Kerberos credentials. Run 'klist' to verify a valid ticket exists, or 'kinit' to obtain a new one.\n";
+const REJECTED_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nThe upstream proxy rejected this proxy's Kerberos authentication.\n\nSuggested action: Check that this account may use the upstream proxy and that -spn names its Kerberos service. The upstream answered 407.\n";
+const MISMATCHED_TARGET_BODY: &str = "spnego-proxy error: http_request_denied\n\nPipelined request is incompatible with the existing direct connection.\n\nSuggested action: Open a new connection to the proxy and retry.\n";
+
+fn empty_ok() -> Vec<u8> {
+    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()
+}
+
+async fn assert_auth_error_answers(error: AuthError, expected_body: &str) {
+    let upstream = spawn_server(|_| empty_ok()).await;
+    let (tokens, calls) = error_tokens(error);
+    let proxy = RunningProxy::start(config(upstream.addr, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    client
+        .write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await
+        .expect("send request");
+
+    let response = read_response(&mut client).await;
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response.header("Proxy-Status"),
+        Some("spnego-proxy; error=proxy_internal_error")
+    );
+    let expected_length = expected_body.len().to_string();
+    assert_eq!(
+        response.header("Content-Length"),
+        Some(expected_length.as_str())
+    );
+    assert_eq!(response.header("Connection"), Some("close"));
+    assert_eq!(
+        String::from_utf8(response.body).expect("error body is UTF-8"),
+        expected_body
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(upstream.connection_count(), 0);
+    assert_eq!(upstream.request_count(), 0);
+    drop(client);
+}
+
+#[tokio::test]
+async fn credential_auth_error_answers_502_with_fixed_body() {
+    assert_auth_error_answers(
+        AuthError::Credential("KDC_ERR_PREAUTH_FAILED".into()),
+        CREDENTIAL_BODY,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn negotiation_auth_error_answers_502_with_fixed_body() {
+    assert_auth_error_answers(
+        AuthError::Negotiation("SPN mismatch".into()),
+        NEGOTIATION_BODY,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn breaker_open_auth_error_answers_502_with_fixed_body() {
+    assert_auth_error_answers(AuthError::BreakerOpen { threshold: 3 }, BREAKER_BODY).await;
+}
+
+#[tokio::test]
+async fn other_auth_error_answers_502_with_fixed_body() {
+    assert_auth_error_answers(
+        AuthError::Other("generic GSS-API failure".into()),
+        OTHER_BODY,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn second_direct_request_for_another_host_uses_a_new_connection_not_the_first() {
+    let first = spawn_server(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nA1".to_vec()).await;
+    let second = spawn_server(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nB2".to_vec()).await;
+    let upstream = spawn_server(|_| empty_ok()).await;
+    let (tokens, _) = ok_tokens("tok");
+    let mut cfg = config(upstream.addr, tokens);
+    cfg.noproxy = NoProxy::parse("127.0.0.1");
+    let proxy = RunningProxy::start(cfg).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    let pipeline = format!(
+        "GET http://{0}/a HTTP/1.1\r\nHost: {0}\r\n\r\nGET http://{1}/b HTTP/1.1\r\nHost: {1}\r\n\r\n",
+        first.addr, second.addr
+    );
+    client
+        .write_all(pipeline.as_bytes())
+        .await
+        .expect("send pipelined requests");
+
+    let one = read_response(&mut client).await;
+    assert_eq!(one.status(), 200);
+    assert_eq!(one.body, b"A1");
+    let two = read_response(&mut client).await;
+    assert_eq!(two.status(), 200);
+    assert_eq!(two.body, b"B2");
+
+    assert_eq!(first.connection_count(), 1);
+    assert_eq!(first.request_count(), 1);
+    assert_eq!(first.requests()[0].target(), "/a");
+    assert_eq!(second.connection_count(), 1);
+    assert_eq!(second.request_count(), 1);
+    assert_eq!(second.requests()[0].target(), "/b");
+    assert_eq!(upstream.connection_count(), 0);
+    drop(client);
+}
+
+#[tokio::test]
+async fn second_direct_request_for_same_host_reuses_the_target_connection() {
+    let target = spawn_server(|head| {
+        let path = head.target().to_owned();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{path}",
+            path.len()
+        )
+        .into_bytes()
+    })
+    .await;
+    let upstream = spawn_server(|_| empty_ok()).await;
+    let (tokens, _) = ok_tokens("tok");
+    let mut cfg = config(upstream.addr, tokens);
+    cfg.noproxy = NoProxy::parse("127.0.0.1");
+    let proxy = RunningProxy::start(cfg).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    let pipeline = format!(
+        "GET http://{0}/one HTTP/1.1\r\nHost: {0}\r\n\r\nGET http://{0}/two HTTP/1.1\r\nHost: {0}\r\n\r\n",
+        target.addr
+    );
+    client
+        .write_all(pipeline.as_bytes())
+        .await
+        .expect("send pipelined requests");
+
+    let one = read_response(&mut client).await;
+    assert_eq!(one.status(), 200);
+    assert_eq!(one.body, b"/one");
+    let two = read_response(&mut client).await;
+    assert_eq!(two.status(), 200);
+    assert_eq!(two.body, b"/two");
+    assert_eq!(target.connection_count(), 1);
+    assert_eq!(target.request_count(), 2);
+    drop(client);
+}
+
+#[tokio::test]
+async fn second_request_for_unmatched_host_after_direct_goes_upstream() {
+    let direct = spawn_server(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nD1".to_vec()).await;
+    let upstream =
+        spawn_server(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nU2".to_vec()).await;
+    let (tokens, _) = ok_tokens("tok");
+    let mut cfg = config(upstream.addr, tokens);
+    cfg.noproxy = NoProxy::parse("127.0.0.1");
+    let proxy = RunningProxy::start(cfg).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    let pipeline = format!(
+        "GET http://{0}/a HTTP/1.1\r\nHost: {0}\r\n\r\nGET http://unmatched.test/b HTTP/1.1\r\nHost: unmatched.test\r\n\r\n",
+        direct.addr
+    );
+    client
+        .write_all(pipeline.as_bytes())
+        .await
+        .expect("send pipelined requests");
+
+    let one = read_response(&mut client).await;
+    assert_eq!(one.status(), 200);
+    assert_eq!(one.body, b"D1");
+    let two = read_response(&mut client).await;
+    assert_eq!(two.status(), 200);
+    assert_eq!(two.body, b"U2");
+    assert_eq!(direct.request_count(), 1);
+    assert_eq!(direct.requests()[0].target(), "/a");
+    assert_eq!(upstream.request_count(), 1);
+    assert_eq!(upstream.requests()[0].target(), "http://unmatched.test/b");
+    drop(client);
+}
+
+#[tokio::test]
+async fn connect_for_same_host_on_used_direct_connection_is_refused() {
+    let target = spawn_server(|_| empty_ok()).await;
+    let upstream = spawn_server(|_| empty_ok()).await;
+    let (tokens, _) = ok_tokens("tok");
+    let mut cfg = config(upstream.addr, tokens);
+    cfg.noproxy = NoProxy::parse("127.0.0.1");
+    let proxy = RunningProxy::start(cfg).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    let authority = target.addr.to_string();
+    let get = format!("GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    client
+        .write_all(get.as_bytes())
+        .await
+        .expect("send direct GET");
+    let first = read_response(&mut client).await;
+    assert_eq!(first.status(), 200);
+
+    let connect = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    client
+        .write_all(connect.as_bytes())
+        .await
+        .expect("send CONNECT on used direct connection");
+    let second = read_response(&mut client).await;
+    assert_eq!(second.status(), 400);
+    assert_eq!(
+        second.header("Proxy-Status"),
+        Some("spnego-proxy; error=http_request_denied")
+    );
+    assert_eq!(
+        String::from_utf8(second.body).expect("error body is UTF-8"),
+        MISMATCHED_TARGET_BODY
+    );
+    assert_eq!(target.connection_count(), 1);
+    assert_eq!(target.request_count(), 1);
+    assert_eq!(upstream.connection_count(), 0);
+    drop(client);
+}
+
+#[tokio::test]
+async fn one_upstream_connection_serves_several_requests_and_only_first_has_proxy_authorization() {
+    let upstream = spawn_server(|_| empty_ok()).await;
+    let (tokens, calls) = ok_tokens("scripted-token");
+    let proxy = RunningProxy::start(config(upstream.addr, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    let pipeline = concat!(
+        "GET http://a.example.test/one HTTP/1.1\r\nHost: a.example.test\r\n\r\n",
+        "GET http://b.example.test/two HTTP/1.1\r\nHost: b.example.test\r\n",
+        "Proxy-Authorization: Negotiate smuggled\r\n\r\n"
+    );
+    client
+        .write_all(pipeline.as_bytes())
+        .await
+        .expect("send pipelined requests");
+
+    let one = read_response(&mut client).await;
+    assert_eq!(one.status(), 200);
+    let two = read_response(&mut client).await;
+    assert_eq!(two.status(), 200);
+
+    assert_eq!(upstream.connection_count(), 1);
+    assert_eq!(upstream.request_count(), 2);
+    let requests = upstream.requests();
+    assert_eq!(requests[0].target(), "http://a.example.test/one");
+    assert_eq!(
+        requests[0].header("Proxy-Authorization"),
+        Some("Negotiate scripted-token")
+    );
+    assert_eq!(requests[1].target(), "http://b.example.test/two");
+    assert_eq!(requests[1].header("Proxy-Authorization"), None);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    drop(client);
+}
+
+#[tokio::test]
+async fn upstream_407_becomes_502_and_is_not_retried() {
+    let upstream = spawn_server(|_| {
+        b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n".to_vec()
+    })
+    .await;
+    let (tokens, calls) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(upstream.addr, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    client
+        .write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await
+        .expect("send request");
+    let response = read_response(&mut client).await;
+
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response.header("Proxy-Status"),
+        Some("spnego-proxy; error=proxy_internal_error; received-status=407")
+    );
+    assert_eq!(
+        String::from_utf8(response.body).expect("error body is UTF-8"),
+        REJECTED_BODY
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(upstream.connection_count(), 1);
+    assert_eq!(upstream.request_count(), 1);
+    drop(client);
+}
+
+async fn assert_bad_request_not_forwarded(raw: &[u8]) {
+    let upstream = spawn_server(|_| empty_ok()).await;
+    let (tokens, calls) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(upstream.addr, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    client.write_all(raw).await.expect("send malformed request");
+    let response = read_response(&mut client).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        response.header("Proxy-Status"),
+        Some("spnego-proxy; error=http_request_error")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(upstream.connection_count(), 0);
+    assert_eq!(upstream.request_count(), 0);
+    drop(client);
+}
+
+#[tokio::test]
+async fn transfer_encoding_with_content_length_is_rejected_before_upstream() {
+    assert_bad_request_not_forwarded(
+        b"POST http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\
+          Transfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn differing_content_lengths_are_rejected_before_upstream() {
+    assert_bad_request_not_forwarded(
+        b"POST http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\
+          Content-Length: 5\r\nContent-Length: 6\r\n\r\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unknown_transfer_encoding_is_rejected_before_upstream() {
+    assert_bad_request_not_forwarded(
+        b"POST http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\
+          Transfer-Encoding: xchunked\r\n\r\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bare_lf_request_is_rejected_before_upstream() {
+    assert_bad_request_not_forwarded(b"GET http://example.test/ HTTP/1.1\nHost: example.test\n\n")
+        .await;
+}
+
+#[tokio::test]
+async fn space_before_header_colon_is_rejected_before_upstream() {
+    assert_bad_request_not_forwarded(
+        b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\nX-Bad : value\r\n\r\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn obs_fold_request_is_rejected_before_upstream() {
+    assert_bad_request_not_forwarded(
+        b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\nX-Fold: one\r\n two\r\n\r\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn truncated_content_length_upstream_body_never_looks_complete() {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind truncated upstream");
+    let upstream_addr = listener.local_addr().expect("truncated upstream address");
+    let upstream_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept proxy connection");
+        let mut wire = Wire::new(stream);
+        let _ = wire.read_head_bytes().await.expect("read request head");
+        wire.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello")
+            .await
+            .expect("write partial response");
+    });
+    let (tokens, _) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(upstream_addr, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    client
+        .write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await
+        .expect("send request");
+
+    let head = parse_head(&client.read_head_bytes().await.expect("read response head"));
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.header("Content-Length"), Some("10"));
+    let (partial, error) = client.read_to_eof().await;
+    assert!(
+        partial.len() < 10,
+        "client received a complete {}-byte body",
+        partial.len()
+    );
+    assert!(
+        error.is_some(),
+        "proxy closed cleanly after a truncated upstream body"
+    );
+    timeout(Duration::from_secs(10), upstream_task)
+        .await
+        .expect("upstream task timed out")
+        .expect("upstream task panicked");
+}
+
+#[tokio::test]
+async fn truncated_chunked_upstream_body_never_looks_complete() {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind truncated upstream");
+    let upstream_addr = listener.local_addr().expect("truncated upstream address");
+    let upstream_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept proxy connection");
+        let mut wire = Wire::new(stream);
+        let _ = wire.read_head_bytes().await.expect("read request head");
+        wire.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+            .await
+            .expect("write partial chunked response");
+    });
+    let (tokens, _) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(upstream_addr, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    client
+        .write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await
+        .expect("send request");
+
+    let head = parse_head(&client.read_head_bytes().await.expect("read response head"));
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.header("Transfer-Encoding"), Some("chunked"));
+    let (partial, error) = client.read_to_eof().await;
+    assert!(
+        !partial.windows(5).any(|window| window == b"0\r\n\r\n"),
+        "client received a complete chunked body: {:?}",
+        String::from_utf8_lossy(&partial)
+    );
+    assert!(
+        error.is_some(),
+        "proxy closed cleanly after a truncated chunked body"
+    );
+    timeout(Duration::from_secs(10), upstream_task)
+        .await
+        .expect("upstream task timed out")
+        .expect("upstream task panicked");
+}
+
+#[tokio::test]
+async fn connect_forwards_client_bytes_sent_with_the_head_to_the_target() {
+    let target_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind tunnel target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let (early_tx, early_rx) = oneshot::channel();
+    let target_task = tokio::spawn(async move {
+        let (stream, _) = target_listener
+            .accept()
+            .await
+            .expect("accept target connection");
+        let mut wire = Wire::new(stream);
+        let bytes = wire
+            .read_exact(b"early!".len())
+            .await
+            .expect("read early tunnel bytes");
+        early_tx.send(bytes).expect("signal early bytes");
+    });
+    let upstream = spawn_server(|_| empty_ok()).await;
+    let (tokens, _) = ok_tokens("tok");
+    let mut cfg = config(upstream.addr, tokens);
+    cfg.noproxy = NoProxy::parse("127.0.0.1");
+    let proxy = RunningProxy::start(cfg).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    let request = format!("CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\n\r\nearly!");
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("send CONNECT with early bytes");
+    let head = parse_head(
+        &client
+            .read_head_bytes()
+            .await
+            .expect("read CONNECT response"),
+    );
+    assert_eq!(head.status(), 200);
+    let early = timeout(Duration::from_secs(10), early_rx)
+        .await
+        .expect("target early bytes timed out")
+        .expect("target dropped before reading early bytes");
+    assert_eq!(early, b"early!");
+    timeout(Duration::from_secs(10), target_task)
+        .await
+        .expect("target task timed out")
+        .expect("target task panicked");
+    assert_eq!(upstream.connection_count(), 0);
+    drop(client);
+}
+
+#[tokio::test]
+async fn connect_forwards_server_bytes_sent_with_its_200_to_the_client() {
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind fake upstream");
+    let upstream_addr = upstream_listener.local_addr().expect("upstream address");
+    let (head_tx, head_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let upstream_task = tokio::spawn(async move {
+        let (stream, _) = upstream_listener
+            .accept()
+            .await
+            .expect("accept proxy connection");
+        let mut wire = Wire::new(stream);
+        let head = parse_head(
+            &wire
+                .read_head_bytes()
+                .await
+                .expect("read CONNECT request head"),
+        );
+        head_tx.send(head).expect("signal CONNECT head");
+        wire.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nserver-early")
+            .await
+            .expect("write 200 with early bytes");
+        let _ = release_rx.await;
+    });
+    let (tokens, _) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(upstream_addr, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    client
+        .write_all(b"CONNECT target.test:443 HTTP/1.1\r\nHost: target.test:443\r\n\r\n")
+        .await
+        .expect("send CONNECT");
+    let head = parse_head(
+        &client
+            .read_head_bytes()
+            .await
+            .expect("read CONNECT response"),
+    );
+    assert_eq!(head.status(), 200);
+    let early = client
+        .read_exact(b"server-early".len())
+        .await
+        .expect("read server early bytes");
+    assert_eq!(early, b"server-early");
+
+    let upstream_head = timeout(Duration::from_secs(10), head_rx)
+        .await
+        .expect("upstream head timed out")
+        .expect("upstream dropped before sending head");
+    assert_eq!(upstream_head.method(), "CONNECT");
+    assert_eq!(
+        upstream_head.header("Proxy-Authorization"),
+        Some("Negotiate tok")
+    );
+    release_tx.send(()).expect("release upstream");
+    drop(client);
+    timeout(Duration::from_secs(10), upstream_task)
+        .await
+        .expect("upstream task timed out")
+        .expect("upstream task panicked");
+}
+
+#[tokio::test]
+async fn shutdown_lets_an_in_flight_response_complete_and_run_returns_true() {
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind in-flight upstream");
+    let upstream_addr = upstream_listener.local_addr().expect("upstream address");
+    let (seen_tx, seen_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let upstream_task = tokio::spawn(async move {
+        let (stream, _) = upstream_listener
+            .accept()
+            .await
+            .expect("accept proxy connection");
+        let mut wire = Wire::new(stream);
+        let _ = wire.read_head_bytes().await.expect("read request head");
+        seen_tx.send(()).expect("signal request seen");
+        release_rx.await.expect("wait for release");
+        wire.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+            .await
+            .expect("write in-flight response");
+    });
+    let (tokens, _) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(upstream_addr, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    client
+        .write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await
+        .expect("send request");
+    timeout(Duration::from_secs(10), seen_rx)
+        .await
+        .expect("upstream did not see the request")
+        .expect("seen sender dropped");
+
+    proxy.cancel();
+    release_tx.send(()).expect("release upstream response");
+    let response = read_response(&mut client).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.body, b"hello");
+    assert_eq!(response.header("Connection"), Some("close"));
+    drop(client);
+
+    let drained = proxy.wait().await;
+    assert!(
+        drained,
+        "run returned false while the in-flight response finished"
+    );
+    timeout(Duration::from_secs(10), upstream_task)
+        .await
+        .expect("upstream task timed out")
+        .expect("upstream task panicked");
+}
+
+#[tokio::test]
+async fn shutdown_closes_idle_connections_and_run_returns_true() {
+    let upstream = spawn_server(|_| empty_ok()).await;
+    let (tokens, _) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(upstream.addr, tokens)).await;
+    let mut active = Wire::connect(proxy.addr).await;
+    active
+        .write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await
+        .expect("send request");
+    let response = read_response(&mut active).await;
+    assert_eq!(response.status(), 200);
+    let mut newly_connected = Wire::connect(proxy.addr).await;
+
+    proxy.cancel();
+    let (idle_bytes, idle_error) = active.read_to_eof().await;
+    assert!(idle_bytes.is_empty(), "idle connection received bytes");
+    assert!(
+        idle_error.is_none(),
+        "idle keep-alive connection closed with error: {idle_error:?}"
+    );
+    let (new_bytes, _new_error) = newly_connected.read_to_eof().await;
+    assert!(new_bytes.is_empty(), "new idle connection received bytes");
+    let drained = proxy.wait().await;
+    assert!(
+        drained,
+        "run returned false when only idle connections remained"
+    );
+    drop(active);
+    drop(newly_connected);
+}
+
+#[tokio::test]
+async fn a_stuck_session_makes_run_return_false_after_the_drain_time() {
+    let drain = Duration::from_millis(200);
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind stuck upstream");
+    let upstream_addr = upstream_listener.local_addr().expect("upstream address");
+    let (seen_tx, seen_rx) = oneshot::channel();
+    let upstream_task = tokio::spawn(async move {
+        let (stream, _) = upstream_listener
+            .accept()
+            .await
+            .expect("accept proxy connection");
+        let mut wire = Wire::new(stream);
+        let _ = wire.read_head_bytes().await.expect("read request head");
+        seen_tx.send(()).expect("signal request seen");
+        let (_keep_tx, keep_rx) = oneshot::channel::<()>();
+        let _ = keep_rx.await;
+        drop(wire);
+    });
+    let (tokens, _) = ok_tokens("tok");
+    let mut cfg = config(upstream_addr, tokens);
+    cfg.response_timeout = None;
+    let proxy = RunningProxy::start_with_drain(cfg, Some(drain)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    client
+        .write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await
+        .expect("send request");
+    timeout(Duration::from_secs(10), seen_rx)
+        .await
+        .expect("upstream did not see the request")
+        .expect("seen sender dropped");
+
+    let started = Instant::now();
+    proxy.cancel();
+    let drained = proxy.wait().await;
+    let elapsed = started.elapsed();
+    assert!(!drained, "run returned true while a session was stuck");
+    assert!(
+        elapsed >= drain,
+        "run returned after {elapsed:?}, before the {drain:?} drain time"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "run took too long after drain timeout: {elapsed:?}"
+    );
+    drop(client);
+    upstream_task.abort();
+    let _ = upstream_task.await;
+}
+
+/// Accepts one connection after another and hands each to `serve`.
+async fn scripted<F, Fut>(serve: F) -> std::net::SocketAddr
+where
+    F: Fn(usize, Wire) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send,
+{
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        let mut number = 0;
+        loop {
+            number += 1;
+            let (stream, _) = listener.accept().await.expect("accept");
+            serve(number, Wire::new(stream)).await;
+        }
+    });
+    address
+}
+
+#[tokio::test]
+async fn an_answer_before_the_whole_body_ends_the_client_connection() {
+    let upstream = scripted(|_, mut wire| async move {
+        let _ = wire.read_head_bytes().await;
+        let _ = wire
+            .write_all(b"HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        // Dropped with the body unread, so the upload fails part of the way.
+    })
+    .await;
+    let (tokens, _) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(upstream, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    let head = "POST http://example.test/ HTTP/1.1\r\nHost: example.test\r\nContent-Length: 9000000\r\n\r\n";
+    client.write_all(head.as_bytes()).await.expect("send head");
+    // The body looks like requests, in case the proxy takes its rest for some.
+    let part = "GET http://smuggled.test/ HTTP/1.1\r\nHost: smuggled.test\r\n\r\n".repeat(1000);
+    while client.write_all(part.as_bytes()).await.is_ok() {}
+    let (answer, _) = client.read_to_eof().await;
+    let answer = String::from_utf8_lossy(&answer);
+    let answers = answer.lines().filter(|line| line.starts_with("HTTP/1.1 "));
+    assert!(answers.count() <= 1, "{answer}");
+}
+
+#[tokio::test]
+async fn a_server_that_never_says_continue_is_given_up_on() {
+    let upstream = scripted(|_, mut wire| async move {
+        let _ = wire.read_head_bytes().await;
+        let _ = wire.read_to_eof().await;
+    })
+    .await;
+    let (tokens, _) = ok_tokens("tok");
+    let mut config = config(upstream, tokens);
+    config.response_timeout = Some(Duration::from_millis(100));
+    let proxy = RunningProxy::start(config).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    client
+        .write_all(b"PUT http://example.test/ HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n")
+        .await
+        .expect("send head");
+    assert_eq!(read_response(&mut client).await.status(), 504);
+}
