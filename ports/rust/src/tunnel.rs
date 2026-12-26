@@ -1,5 +1,7 @@
 //! The byte relay behind a CONNECT, and its idle timeout.
 
+use std::cell::RefCell;
+use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -8,10 +10,15 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::{Buf, BytesMut};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional_with_sizes};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, sleep_until};
 
-const COPY_BUFFER: usize = 16 * 1024;
+const COPY_BUFFER: usize = 64 * 1024;
+
+thread_local! {
+    /// Where every tunnel of this thread reads to. No tunnel owns a buffer while it is idle.
+    static SCRATCH: RefCell<Box<[u8]>> = RefCell::new(vec![0; COPY_BUFFER].into());
+}
 
 /// Which connection of the tunnel a stream is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +164,12 @@ pub struct Prefixed<S> {
 
 impl<S> Prefixed<S> {
     pub fn new(prefix: BytesMut, inner: S) -> Self {
+        // An empty buffer can still own the memory it was filled from.
+        let prefix = if prefix.is_empty() {
+            BytesMut::new()
+        } else {
+            prefix
+        };
         Self { prefix, inner }
     }
 }
@@ -207,6 +220,89 @@ pub enum End {
     Failed(io::Error),
 }
 
+/// One direction of a tunnel.
+#[derive(Default)]
+struct Flow {
+    /// Bytes that were read, but that the other side has not taken yet.
+    waiting: BytesMut,
+    unflushed: bool,
+    stage: Stage,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Stage {
+    #[default]
+    Open,
+    /// The reading side has finished. The other side has yet to be told.
+    Ending,
+    Ended,
+}
+
+impl Flow {
+    /// Moves what it can. Completes when the reading side has finished and the other has been
+    /// told.
+    fn poll<R, W>(&mut self, cx: &mut Context<'_>, from: &mut R, to: &mut W) -> Poll<io::Result<()>>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        while self.stage == Stage::Open {
+            ready!(self.poll_waiting(cx, to))?;
+            let read = SCRATCH.with_borrow_mut(|scratch| -> Poll<io::Result<()>> {
+                let mut buf = ReadBuf::new(scratch);
+                ready!(Pin::new(&mut *from).poll_read(cx, &mut buf))?;
+                let mut data = buf.filled();
+                if data.is_empty() {
+                    self.stage = Stage::Ending;
+                }
+                while !data.is_empty() {
+                    self.unflushed = true;
+                    match Pin::new(&mut *to).poll_write(cx, data)? {
+                        Poll::Ready(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                        Poll::Ready(count) => data = &data[count..],
+                        Poll::Pending => {
+                            self.waiting = data.into();
+                            break;
+                        }
+                    }
+                }
+                Poll::Ready(Ok(()))
+            });
+            if read?.is_pending() {
+                if self.unflushed {
+                    ready!(Pin::new(&mut *to).poll_flush(cx))?;
+                    self.unflushed = false;
+                }
+                return Poll::Pending;
+            }
+        }
+        if self.stage == Stage::Ending {
+            ready!(Pin::new(to).poll_shutdown(cx))?;
+            self.stage = Stage::Ended;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_waiting<W: AsyncWrite + Unpin>(
+        &mut self,
+        cx: &mut Context<'_>,
+        to: &mut W,
+    ) -> Poll<io::Result<()>> {
+        if self.waiting.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        while !self.waiting.is_empty() {
+            let count = ready!(Pin::new(&mut *to).poll_write(cx, &self.waiting))?;
+            if count == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.waiting.advance(count);
+        }
+        self.waiting = BytesMut::new();
+        Poll::Ready(Ok(()))
+    }
+}
+
 /// Relays bytes both ways until both sides have finished, one fails, or the tunnel is idle.
 ///
 /// When one side finishes, the other is told and the reverse direction goes on. In every other
@@ -221,7 +317,16 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let copy = copy_bidirectional_with_sizes(&mut client, &mut server, COPY_BUFFER, COPY_BUFFER);
+    let (mut up, mut down) = (Flow::default(), Flow::default());
+    let copy = poll_fn(|cx| {
+        let up = up.poll(cx, &mut client, &mut server)?;
+        let down = down.poll(cx, &mut server, &mut client)?;
+        if up.is_ready() && down.is_ready() {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    });
     let result = match idle {
         None => copy.await,
         Some(idle) => {
@@ -233,7 +338,7 @@ where
         }
     };
     match result {
-        Ok(_) => End::Finished,
+        Ok(()) => End::Finished,
         Err(error) => End::Failed(error),
     }
 }

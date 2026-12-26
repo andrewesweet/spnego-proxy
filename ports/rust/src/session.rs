@@ -58,9 +58,10 @@ async fn linger(client: &mut (impl AsyncRead + Unpin)) {
 }
 
 /// What happens to the client connection after a request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Next {
     Continue,
+    /// The connection now belongs to a tunnel to this server.
+    Tunnel(Conn, String),
     /// The client has its answer, and no more will follow.
     Close,
     /// Close with a reset, as a clean end would make a broken-off response look complete.
@@ -83,15 +84,44 @@ struct Session<'a> {
     answered_before: bool,
 }
 
+/// A client and a server that talk to each other through this proxy.
+struct Tunnel {
+    client: TcpStream,
+    /// Bytes read ahead from the client.
+    buf: BytesMut,
+    server: Conn,
+    /// The server's name in the request.
+    target: String,
+}
+
 /// Serves one client connection until it ends.
-pub async fn serve(
+///
+/// The part before a tunnel has its own allocation, so that the many idle tunnels do not hold it.
+pub fn serve(
     client: TcpStream,
     client_addr: SocketAddr,
     config: Arc<Config>,
     shutdown: CancellationToken,
-) {
+) -> impl Future<Output = ()> + Send {
+    let idle = config.idle_timeout;
     // A dual-stack listener reports IPv4 clients in mapped form.
     let client_addr = SocketAddr::new(client_addr.ip().to_canonical(), client_addr.port());
+    let conversation = Box::pin(converse(client, client_addr, config, shutdown));
+    async move {
+        if let Some(tunnel) = conversation.await {
+            tunnel.run(client_addr, idle).await;
+        }
+        log!(Debug, "stop processing request", "client_addr" => client_addr);
+    }
+}
+
+/// Answers requests until the connection ends or becomes a tunnel.
+async fn converse(
+    client: TcpStream,
+    client_addr: SocketAddr,
+    config: Arc<Config>,
+    shutdown: CancellationToken,
+) -> Option<Tunnel> {
     config.dialer.tune(&client);
     log!(Debug, "new client", "client_addr" => client_addr);
     let mut session = Session {
@@ -110,8 +140,7 @@ pub async fn serve(
         log!(Warn, "client IP not in allowlist", "client_addr" => client_addr);
         session.answer(ProxyError::ClientDenied, true).await
     };
-    session.finish(end).await;
-    log!(Debug, "stop processing request", "client_addr" => client_addr);
+    session.finish(end).await
 }
 
 impl Session<'_> {
@@ -126,16 +155,17 @@ impl Session<'_> {
                 return Next::Drop;
             }
             let next = self.handle(head, framing).await;
-            if next != Next::Continue {
+            let Next::Continue = next else {
                 return next;
-            }
+            };
             self.answered_before = true;
         }
     }
 
-    async fn finish(self, end: Next) {
+    async fn finish(self, end: Next) -> Option<Tunnel> {
         let Self {
             mut client,
+            buf,
             upstream,
             direct,
             ..
@@ -150,8 +180,17 @@ impl Session<'_> {
             Next::Reset => {
                 let _ = client.set_zero_linger();
             }
+            Next::Tunnel(server, target) => {
+                return Some(Tunnel {
+                    client,
+                    buf,
+                    server,
+                    target,
+                });
+            }
             Next::Continue | Next::Drop => {}
         }
+        None
     }
 
     /// Reads and checks the next request. The error says how to end the connection.
@@ -379,7 +418,7 @@ impl Session<'_> {
         let next = self
             .run_exchange(&mut conn, &head, framing, closing, true)
             .await;
-        if next == Next::Continue {
+        if matches!(next, Next::Continue) {
             self.upstream = Some(conn);
         }
         next
@@ -406,7 +445,7 @@ impl Session<'_> {
         let next = self
             .run_exchange(&mut conn, &head, framing, closing, false)
             .await;
-        if next == Next::Continue {
+        if matches!(next, Next::Continue) {
             self.direct = Some((target, conn));
         }
         next
@@ -548,7 +587,7 @@ impl Session<'_> {
             Err(failure) => return self.fail(failure, &head).await,
         };
         match result {
-            Some(response) => self.run_tunnel(conn, &response, &head).await,
+            Some(response) => self.open_tunnel(conn, &response, &head).await,
             None => Next::Close,
         }
     }
@@ -609,14 +648,14 @@ impl Session<'_> {
                     reason: String::new(),
                     fields: crate::http::head::Fields::default(),
                 };
-                self.run_tunnel(conn, &established, head).await
+                self.open_tunnel(conn, &established, head).await
             }
             Err(error) => self.answer(error, true).await,
         }
     }
 
-    /// Tells the client the tunnel is there, and relays until it ends.
-    async fn run_tunnel(
+    /// Tells the client the tunnel is there.
+    async fn open_tunnel(
         &mut self,
         conn: Conn,
         response: &ResponseHead,
@@ -637,15 +676,21 @@ impl Session<'_> {
         }
         log!(Debug, "CONNECT tunnel established",
             "client_addr" => self.client_addr, "target" => head.authority.as_str());
+        Next::Tunnel(conn, head.authority.as_str().to_owned())
+    }
+}
 
-        let activity = conn.activity();
+impl Tunnel {
+    /// Relays until the tunnel ends.
+    async fn run(self, from: SocketAddr, idle: Option<Duration>) {
+        let activity = self.server.activity();
         let client = Prefixed::new(
-            std::mem::take(&mut self.buf),
-            Tracked::new(&mut self.client, Side::Client, Arc::clone(&activity)),
+            self.buf,
+            Tracked::new(self.client, Side::Client, Arc::clone(&activity)),
         );
-        let server = Prefixed::new(conn.buf, conn.stream);
-        let end = Box::pin(relay(client, server, &activity, self.config.idle_timeout)).await;
-        let (from, to) = (self.client_addr, head.authority.as_str());
+        let server = Prefixed::new(self.server.buf, self.server.stream);
+        let end = relay(client, server, &activity, idle).await;
+        let to = self.target;
         match end {
             End::Finished => log!(Debug, "forward done", "from" => from, "to" => to),
             End::Idle => {
@@ -656,7 +701,6 @@ impl Session<'_> {
                     "error" => error.to_string(), "from" => from, "to" => to);
             }
         }
-        Next::Drop
     }
 }
 
@@ -724,6 +768,17 @@ pub fn random_hex() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn size_of_output<A, B, C, D, F>(_: fn(A, B, C, D) -> F) -> usize {
+        size_of::<F>()
+    }
+
+    /// Thousands of tunnels may be open and idle, and each one keeps this much for its life.
+    #[test]
+    fn a_tunnel_needs_little_memory() {
+        let size = size_of_output(serve);
+        assert!(size <= 1024, "{size} bytes");
+    }
 
     #[tokio::test]
     async fn a_client_that_never_stops_sending_is_cut_off() {
