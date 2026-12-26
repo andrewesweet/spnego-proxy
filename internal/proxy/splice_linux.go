@@ -5,8 +5,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"runtime"
-	"sync"
 	"syscall"
 	"time"
 )
@@ -25,32 +23,38 @@ const (
 )
 
 // splicePipe is the pipe that splice(2) needs between two sockets.
-type splicePipe struct {
-	r, w    int
-	cleanup runtime.Cleanup
-}
+type splicePipe struct{ r, w int }
 
-// splicePipes keeps empty pipes. A pipe that the garbage collector drops is
-// closed.
-var splicePipes sync.Pool
+// sparePipes keeps a few empty pipes. The number is small because each holds two
+// file descriptors that connections may need.
+var sparePipes = make(chan splicePipe, 4)
 
-func getSplicePipe() (*splicePipe, error) {
-	if p, ok := splicePipes.Get().(*splicePipe); ok {
+func getSplicePipe() (splicePipe, error) {
+	select {
+	case p := <-sparePipes:
 		return p, nil
+	default:
 	}
 	var fds [2]int
 	if err := syscall.Pipe2(fds[:], syscall.O_CLOEXEC|syscall.O_NONBLOCK); err != nil {
-		return nil, os.NewSyscallError("pipe2", err)
+		return splicePipe{}, os.NewSyscallError("pipe2", err)
 	}
 	_, _, _ = syscall.Syscall(syscall.SYS_FCNTL, uintptr(fds[0]), fSetPipeSize, splicePipeSize)
-	p := &splicePipe{r: fds[0], w: fds[1]}
-	p.cleanup = runtime.AddCleanup(p, closePipe, fds)
-	return p, nil
+	return splicePipe{r: fds[0], w: fds[1]}, nil
 }
 
-func closePipe(fds [2]int) {
-	_ = syscall.Close(fds[0])
-	_ = syscall.Close(fds[1])
+// putSplicePipe takes back an empty pipe.
+func putSplicePipe(p splicePipe) {
+	select {
+	case sparePipes <- p:
+	default:
+		p.close()
+	}
+}
+
+func (p splicePipe) close() {
+	_ = syscall.Close(p.r)
+	_ = syscall.Close(p.w)
 }
 
 // splicer moves bytes from one TCP socket to another without copying them to
@@ -61,9 +65,9 @@ type splicer struct {
 	// The callbacks are made once, because each would be an allocation.
 	inOnce, outOnce func(fd uintptr) bool
 
-	pipe  *splicePipe
+	pipe  splicePipe
 	limit int // most bytes to take
-	held  int // bytes in the pipe
+	held  int // bytes in the pipe; it is only held while there are some
 	n     int
 	err   error
 	// mayWait lets outOnce wait for the destination.
@@ -99,8 +103,7 @@ func (s *splicer) in(fd uintptr) bool {
 	if s.err == nil && s.n > 0 {
 		return true
 	}
-	splicePipes.Put(s.pipe)
-	s.pipe = nil
+	putSplicePipe(s.pipe)
 	if s.err == syscall.EAGAIN {
 		return false
 	}
@@ -123,20 +126,17 @@ func (s *splicer) give() (int, error) {
 		return 0, io.ErrNoProgress
 	}
 	if s.held -= s.n; s.held == 0 {
-		splicePipes.Put(s.pipe)
-		s.pipe = nil
+		putSplicePipe(s.pipe)
 	}
 	return s.n, nil
 }
 
 // discard closes a pipe that still holds bytes, after a failure.
 func (s *splicer) discard() {
-	if s.pipe == nil {
-		return
+	if s.held > 0 {
+		s.pipe.close()
+		s.held = 0
 	}
-	s.pipe.cleanup.Stop()
-	closePipe([2]int{s.pipe.r, s.pipe.w})
-	s.pipe, s.held = nil, 0
 }
 
 func (s *splicer) out(fd uintptr) bool {

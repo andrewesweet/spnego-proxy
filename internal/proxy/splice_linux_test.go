@@ -35,7 +35,33 @@ func TestSplicerClosesDirtyPipe(t *testing.T) {
 	if err := syscall.Fstat(fd, &stat); err == nil && stat.Mode&syscall.S_IFMT == syscall.S_IFIFO {
 		t.Error("the pipe is still open")
 	}
-	if s.pipe != nil || s.held != 0 {
+	if s.held != 0 {
 		t.Errorf("still holds %d bytes", s.held)
+	}
+}
+
+// TestSparePipesAreFew checks that pipes beyond the spare ones are closed, so
+// that ended transfers give their file descriptors back.
+func TestSparePipesAreFew(t *testing.T) {
+	var pipes []splicePipe
+	for range 3 * cap(sparePipes) {
+		p, err := getSplicePipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pipes = append(pipes, p)
+	}
+	for _, p := range pipes {
+		putSplicePipe(p)
+	}
+	open := 0
+	for _, p := range pipes {
+		var stat syscall.Stat_t
+		if err := syscall.Fstat(p.r, &stat); err == nil && stat.Mode&syscall.S_IFMT == syscall.S_IFIFO {
+			open++
+		}
+	}
+	if open != cap(sparePipes) {
+		t.Errorf("%d pipes are open, want %d", open, cap(sparePipes))
 	}
 }
