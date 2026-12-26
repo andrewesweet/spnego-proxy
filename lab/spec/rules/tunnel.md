@@ -1,753 +1,974 @@
 # CONNECT tunnels
 
-These rules cover the life of one tunnel, from the CONNECT request to the release of both
-connections. The proxy plays four roles in turn. It is an HTTP server to the client. In
-upstream mode it is an HTTP client of the upstream proxy. After the 2xx it is a tunnel. All
-the time it is a TCP endpoint on two separate connections.
+These rules cover one exchange: a CONNECT, its answer, the tunnel if there is one, and the release
+of both connections. The proxy is an HTTP server to the client. In upstream mode it is an HTTP
+client of the upstream proxy. After a 2xx it is a tunnel. All the time it is a TCP endpoint on two
+separate connections.
 
-Words used below:
+Out of scope: how a token is obtained, how login attempts are limited, `Via` and loop detection,
+the `Host` field, `-allowed-ips`, and the choice between upstream and direct mode. The rules for
+ordinary messages apply to the CONNECT, to its interim responses and to its refusal. They are
+written elsewhere. This file names only what is special to CONNECT.
 
-- **Far side**: the upstream proxy in upstream mode, the target in direct mode.
-- **Side**: the client or the far side.
-- **Refusal**: a final response to CONNECT whose status is not 2xx.
-- **End of sending**: the side sent FIN. On a TLS link, a `close_notify` counts too.
-- **Abort**: the side sent RST, or TCP reported the connection dead.
-- **Outstanding data**: bytes the proxy has received and not yet passed on.
-- **R**, **T**, **D**: the values of `-response-timeout`, `-idle-timeout`, `-drain-timeout`.
-- **G**: the allowance for scheduling and for the network, 5 seconds. It is an allowance for
-  tests, not a promise. A rule with "at most X + G" is broken only after X + G.
+## Words
 
-Out of scope: how the token is obtained, how login attempts are limited, `Via` and loop
-detection, the `Host` field, `-allowed-ips`, and the choice between upstream and direct mode.
+Each word has one meaning here, and the rules use it in no other.
+
+- **Side**: the client or the far side. **Far side**: the upstream proxy in upstream mode, the
+  target in direct mode.
+- **Contact**: a name lookup for the far side, a connection attempt to it, or a request sent to it.
+- **Admitted request**: a CONNECT whose header section the proxy has read to the end before a
+  signal to stop, and which passes TUNNEL-1, TUNNEL-2, TUNNEL-3 and the checks that are out of
+  scope here.
+- **Agree**: the far side agrees to an admitted request when the TCP handshake with the target is
+  complete (direct mode), or when the proxy has read an agreement as TUNNEL-5 defines it (upstream
+  mode).
+- **Commit**: the moment from which the answer to an admitted request is a 2xx. It is one hidden
+  step of the proxy. The tunnel is **open** from the commit until a final drain starts or both
+  connections are closed.
+- **Refusal**: a final answer that is not a 2xx, made by the proxy or passed on from the upstream
+  proxy. The proxy *refuses* at the moment from which the answer is a refusal.
+- **End of sending**: a side ends its sending with FIN on a plain link, and with `close_notify` on
+  a TLS link. The proxy sees it after the last byte of that side. The proxy ends its own sending
+  towards a side in the same way.
+- **Abort**: a side aborts when the proxy's TCP reports its connection as dead (a RST, a failed
+  write, a timeout inside TCP), or when a TLS link fails, or when a TLS link gets FIN without
+  `close_notify`. The report counts, not the moment at which the proxy looks at it. A side that
+  aborted is **gone**: it sends nothing more and takes nothing more.
+- **Received by the proxy**: a byte is received when a read by the proxy has returned it. A byte
+  that waits in the proxy's TCP is not received.
+- **Passed on**: a byte is passed on when the transport of the other side's connection has accepted
+  it for sending. An end of sending is passed on when the proxy has ended its own sending towards
+  the other side. A byte that is received and neither passed on nor discarded is **held**.
+- **Progress**: the proxy receives at least one byte of the tunnel, or passes on at least one. FIN,
+  the header section of the 2xx, and TCP segments without data are not progress.
+- **Final drain** of a connection: its last stage. The proxy passes on what it holds for that side,
+  then ends its sending there, then reads and discards until that side has ended its sending or is
+  gone. The drain is over then, or when F has passed since the start that a rule names. Where a
+  rule says that a reset is allowed, the proxy may reset the connection instead of ending its
+  sending, but not before that side's TCP has acknowledged every byte passed on.
+- **Close** a connection: the proxy stops to use it and discards what it holds for it. TCP may
+  still deliver what was passed on.
+- **Done**: an exchange is done when the proxy has closed both connections, or has closed the
+  client's and has kept the upstream's as TUNNEL-18 allows. No clock, connection attempt or held
+  byte of the exchange is left.
+
+**At once** means that the proxy waits for no other event and no clock. The rules do not say how
+long its own work takes.
+
+**Limits.** They are exact in the rules. A test adds its own tolerance, and only **Undecided**
+speaks of that.
+
+| Name | Meaning | Value |
+| --- | --- | --- |
+| R | wait for the next bytes of an answer | `-response-timeout`, default 5 minutes, 0 is off |
+| T | idle limit of an open tunnel | `-idle-timeout`, default 5 minutes, 0 is off |
+| D | time from the signal to stop to the end of the process | `-drain-timeout`, default not in the README |
+| C | one connection attempt: name lookup, TCP and TLS together | 30 s, proposed, the product owner decides |
+| F | a final drain, and a client that takes nothing of a refusal | 5 s, proposed, the product owner decides |
+| B | bytes held for one direction of one exchange | fixed by the implementation |
+
+## Releases
+
+Every rule separates three things. **Always** must hold at every moment. **In the end** must
+happen if its condition holds and no release comes first. **Released by** names the events that
+end the duty. No other event does.
+
+| Release | Event | Duties that end |
+| --- | --- | --- |
+| client gone | The client aborts. | All duties towards the client |
+| far side gone | The far side aborts. | All duties towards the far side |
+| F over | A final drain has lasted F. | All duties towards that side |
+| given up | The proxy gives a refusal up, as TUNNEL-9 defines it. | The duty to deliver the refusal |
+| T over | A clock of TUNNEL-16 reaches T. | All duties of that tunnel except to close |
+| TLS 1.2 end | The upstream proxy ends its sending on a TLS 1.2 link. | All duties towards the upstream proxy |
+| stop | SIGINT or SIGTERM arrives. | The duty to commit, and the duty to answer a request that is not admitted |
+| D over | D has passed since the signal to stop. | All duties except to close and to end the process |
+
+No release ends an **Always**.
 
 ## Admission and answer
 
-### TUNNEL-1 A CONNECT without a valid host and port is refused with 400
+### TUNNEL-1 A CONNECT without a valid host and port gets 400
 
 > [RFC 9110 §9.3.6] There is no default port; a client MUST send the port number even if the CONNECT request is based on a URI reference that contains an authority component with an elided port (Section 4.1). [...] A server MUST reject a CONNECT request that targets an empty or invalid port number, typically by responding with a 400 (Bad Request) status code.
 
 > [RFC 9112 §3.2.3] It consists of only the uri-host and port number of the tunnel destination, separated by a colon (":").
 
-> [RFC 3986 §3.2.3] The port subcomponent of authority is designated by an optional port number in decimal following the host and delimited from it by a single colon (":") character.
+> [RFC 3986 §3.2.2] A host identified by an Internet Protocol literal address, version 6 [RFC3513] or later, is distinguished by enclosing the IP literal within square brackets ("[" and "]").
 
 **Source:** RFC
 **Level:** MUST
-**Reading:** The proxy is the server that must reject. A port is valid when it is decimal and
-from 1 to 65535. The RFC does not name 0, but no TCP service can be reached there, so 0 is
-invalid here. An empty host names no destination. `userinfo@`, a scheme, a path or a query are
-not part of the authority form. An IPv6 address needs its square brackets, or the last colon is
-ambiguous. "Typically" leaves the code open, but no other code describes a malformed target,
-and the product promises 400 for a malformed request.
-**Rule:** Given a CONNECT whose request target is not `host:port` with a non-empty host and a
-decimal port from 1 to 65535, when its header section is complete, then the client receives
-400. Neither the upstream proxy nor any target sees a connection or a request because of it.
-**Freedom:** Leading zeros in the port, a zone identifier in an IPv6 address, and unusual
-characters in a registered name may be accepted or refused. The body of the 400 is free. For
-port 0 alone, 403 is also correct, because 0 is a well-formed number outside every list.
-**Broken by:** The client sends `CONNECT example.com HTTP/1.1`. The proxy assumes 443 and
-answers 200.
+**Reading:** The proxy is the server that must reject. The RFC does not say when a number is an
+invalid port. No TCP service can be reached at port 0, and no port is above 65535. `userinfo@`, a
+scheme, a path and a query are not part of the authority form. "Typically" leaves the code open. The
+README closes it: "A malformed request gets a `400`". RFC 3986 allows any number of digits, so the
+value counts and not the spelling.
+**Rule:**
 
-### TUNNEL-2 A CONNECT to a port outside the allowed list is refused with 403 before any contact
+- Always: a CONNECT is not admitted unless its request target is a non-empty `uri-host`, a colon and
+  a decimal number whose value is from 1 to 65535.
+- In the end: a CONNECT that is not admitted for this reason is refused with 400.
+- Released by: client gone, stop, D over.
 
-> [RFC 9110 §9.3.6] There are significant risks in establishing a tunnel to arbitrary servers, particularly when the destination is a well-known or reserved TCP port that is not intended for Web traffic. [...] Proxies that support CONNECT SHOULD restrict its use to a limited set of known ports or a configurable list of safe request targets.
+**Freedom:** The body of the 400. A zone identifier in an IPv6 address and an IP literal of a
+future version may be refused or passed to the system's resolver.
+**Broken by:** The client sends `CONNECT example.com HTTP/1.1`. The proxy assumes 443 and opens a
+tunnel.
+**Undecided:** Nothing.
+
+### TUNNEL-2 A CONNECT that declares content gets 400
+
+> [RFC 9110 §9.3.6] A CONNECT request message does not have content.
+
+> [RFC 9112 §6] The presence of a message body in a request is signaled by a Content-Length or Transfer-Encoding header field. Request message framing is independent of method semantics.
+
+> [RFC 9112 §6.1] A server MAY reject a request that contains both Content-Length and Transfer-Encoding or process such a request in accordance with the Transfer-Encoding alone. Regardless, the server MUST close the connection after responding to such a request to avoid the potential attacks.
+
+**Source:** RFC for the contradiction, hazard for the choice
+**Level:** MUST
+**Reading:** The method has no content, and the framing of a request does not depend on its method.
+So a declared body is a contradiction inside the request. One reader takes the bytes after the
+header section as a body, another as tunnel data. If this proxy and the upstream proxy differ, an
+attacker chooses which bytes become a request. Only a refusal is safe under both readings. A length
+of zero declares nothing.
+**Rule:**
+
+- Always: a CONNECT is not admitted if it has a `Transfer-Encoding` field, or a `Content-Length`
+  field other than one field line that holds one number with the value 0.
+- In the end: a CONNECT that is not admitted for this reason is refused with 400.
+- Released by: client gone, stop, D over.
+
+**Freedom:** The body of the 400.
+**Broken by:** The client sends `Content-Length: 5` and then a TLS ClientHello. The proxy discards
+five bytes as content, and the target sees a corrupt handshake.
+**Undecided:** Nothing.
+
+### TUNNEL-3 A CONNECT to a port outside the list gets 403
+
+> [RFC 9110 §9.3.6] Proxies that support CONNECT SHOULD restrict its use to a limited set of known ports or a configurable list of safe request targets.
 
 > [RFC 9110 §15.5.4] The 403 (Forbidden) status code indicates that the server understood the request but refuses to fulfill it.
 
-**Source:** RFC, with the default and the flag from a product promise
-**Level:** SHOULD
-**Reading:** The RFC asks for a limit and leaves the list to the product. The product promises
-443 by default, a comma-separated list in `-connect-ports`, and `*` for every port. The list
-holds in both modes. It must be judged on the request target, because that is the value the
-RFC says identifies the destination. If the proxy judged one value and used another, for
-example `Host`, the limit would protect nothing.
-**Rule:** Given a valid target whose port is not allowed, when the CONNECT arrives, then the
-client receives 403, and neither the upstream proxy, nor any target, nor the KDC is contacted
-for it. Given
-a valid target whose port is allowed, then the port is no reason for a refusal. The far side
-that is asked for or connected to is always the host and port of the request target.
-**Freedom:** The body of the 403. The letter case of the host and leading zeros of the port may
-be normalised on the way to the upstream proxy. The proxy may hold idle upstream connections
-that this request did not cause.
-**Broken by:** The client sends `CONNECT mail.example:25` with `Host: mail.example:443`. The
-proxy checks the port in `Host` and opens a tunnel to port 25.
+**Source:** RFC, with the flag and its default from a product promise
+**Level:** SHOULD in the RFC, MUST for the product
+**Reading:** The RFC asks for a limit and leaves the list open. The README promises 443 by default,
+a comma-separated list in `-connect-ports`, and `*` for all ports. A limit that a user has set and
+that does not hold is worse than none, so it is a MUST here. A request that TUNNEL-1 or TUNNEL-2
+stops was not "understood", and gets 400 instead.
+**Rule:**
 
-### TUNNEL-3 The client gets a 2xx only when the tunnel exists, and any 2xx from upstream makes one
+- Always: a CONNECT is not admitted unless the value of its port is in the list. `0443` is 443.
+- In the end: a CONNECT that is not admitted for this reason alone is refused with 403.
+- Released by: client gone, stop, D over.
 
-> [RFC 9110 §9.3.6] Any 2xx (Successful) response indicates that the sender (and all inbound proxies) will switch to tunnel mode immediately after the response header section; data received after that header section is from the server identified by the request target. Any response other than a successful response indicates that the tunnel has not yet been formed.
+**Freedom:** The body of the 403.
+**Broken by:** `CONNECT mail.example:25` with `Host: mail.example:443`. The proxy checks the port in
+`Host` and opens a tunnel to port 25.
+**Undecided:** Nothing.
 
-> [RFC 9112 §6.3] Any 2xx (Successful) response to a CONNECT request implies that the connection will become a tunnel immediately after the empty line that concludes the header fields.
+### TUNNEL-4 An admitted request gets a 2xx exactly when its far side agrees
+
+> [RFC 9110 §9.3.6] Any 2xx (Successful) response indicates that the sender (and all inbound proxies) will switch to tunnel mode immediately after the response header section; data received after that header section is from the server identified by the request target.
+
+> [RFC 9110 §9.3.6] A server MUST NOT send any Transfer-Encoding or Content-Length header fields in a 2xx (Successful) response to CONNECT. [...] Responses to the CONNECT method are not cacheable.
+
+> [RFC 9110 §15] A single request can have multiple associated responses: zero or more "interim" (non-final) responses with status codes in the "informational" (1xx) range, followed by exactly one "final" response with a status code in one of the other ranges.
+
+**Source:** RFC for "only when", hazard for "whenever"
+**Level:** MUST
+**Reading:** A 2xx speaks for "all inbound proxies", so the proxy cannot send it before the next hop
+has agreed. In direct mode the TCP handshake is the agreement. Whether the program at the target has
+accepted the connection is not visible and does not matter. The other half is not in the RFC: a
+proxy that refuses every request, or that answers 503 after a good handshake, sends no false 2xx,
+but it is useless. So agreement must lead to a commit. The port was judged on the request target,
+and only that value may be used afterwards.
+**Rule:**
+
+- Always: the proxy contacts nobody because of a CONNECT that is not admitted, neither the far side
+  nor the KDC. For an admitted request it asks for, or connects to, the host and the port value of
+  the request target and nothing else. It commits only after the far side has agreed to this
+  request. An exchange has at most one final answer. A 2xx has no `Transfer-Encoding` and no
+  `Content-Length`.
+- In the end: the proxy contacts the far side for every admitted request, unless a cause of TUNNEL-6
+  comes first. When the far side agrees,
+  the proxy commits at once, and the client receives the whole header section of a 2xx.
+- Released by: client gone, stop, D over. Far side gone, if that comes before the commit. T over,
+  after the commit.
+
+**Freedom:** The 2xx code of the upstream proxy or a 200. The reason phrase. The case of the host
+and leading zeros of the port on the way to the upstream proxy. Idle connections to the upstream
+proxy that no request caused.
+**Broken by:** The target accepts the connection. The proxy answers 503, closes, and does so for
+every request.
+**Undecided:** A failed connection attempt while the machine has no file descriptors or memory left.
+Such a run is void. A test that sees only sockets cannot say whether the KDC was contacted for this
+request or for another one at the same time.
+
+### TUNNEL-5 The answer of the upstream proxy is read by this table
+
+> [RFC 9110 §9.3.6] A client MUST ignore any Content-Length or Transfer-Encoding header fields received in a successful response to CONNECT.
+
+> [RFC 9112 §6.1] A server or client that receives an HTTP/1.0 message containing a Transfer-Encoding header field MUST treat the message as if the framing is faulty, even if a Content-Length is present, and close the connection after processing the message.
 
 > [RFC 9110 §15.2] A client MUST be able to parse one or more 1xx responses received prior to a final response, even if the client does not expect one.
 
-**Source:** RFC
+**Source:** RFC, with a product promise where two MUSTs meet
 **Level:** MUST
-**Reading:** A 2xx speaks for the sender "and all inbound proxies". So the proxy cannot send it
-before it knows that the next hop has agreed. In upstream mode it knows when the whole header
-section of a final 2xx has arrived. In direct mode it knows when the TCP connection to the
-target is established. "Any 2xx" covers 200 to 299. 204, 206 and an HTTP/1.0 200 also form a
-tunnel. A 1xx is not final and decides nothing. A `Connection: close` in the 2xx, or HTTP/1.0 on
-either side, speaks about HTTP persistence and does not end a tunnel.
-**Rule:** Given a CONNECT, when the client receives a 2xx, then the upstream proxy had already
-sent the complete header section of a final 2xx to a CONNECT for that target, or the target had
-already accepted the TCP connection. When the upstream proxy sends a complete, valid 2xx header
-section and the client is still connected, then the client receives a 2xx at most G later, and
-the tunnel is open. The client receives exactly one final response to the CONNECT.
-**Freedom:** The proxy may pass on the upstream's 2xx code or send 200 itself. The reason phrase
-and additional header fields are free, within TUNNEL-4. How 1xx responses are passed on belongs
-to the rules for responses.
-**Broken by:** In direct mode the proxy answers 200 first and then dials. The target refuses.
-The client has started TLS on a tunnel that never existed.
+**Reading:** The proxy is the client of the upstream proxy. For an HTTP/1.0 2xx with
+`Transfer-Encoding` the first quotation says to ignore the field, and the second says to treat the
+message as faulty. Both are MUSTs. The README decides: "an HTTP/1.0 response with
+`Transfer-Encoding`" becomes a 502, and "This holds for the upstream proxy". The README promises the
+same for "an invalid or conflicting `Content-Length`". There no second MUST helps it, because RFC
+9112 §6.3 puts the 2xx to CONNECT before the case of an invalid length. So the RFC wins, and the
+field is ignored. A forbidden octet in the value is something else: then the header section is not
+valid HTTP.
+**Rule:** Always: when the proxy has read a whole header section from the upstream proxy, it takes
+it by the first row that fits.
 
-### TUNNEL-4 A 2xx to CONNECT has no framing fields, and framing fields from upstream are ignored
+| Header section | It is |
+| --- | --- |
+| Not valid HTTP/1.x, or a status outside 100 to 599, or 101 | an unusable answer |
+| Another 1xx | nothing: the proxy goes on reading |
+| HTTP/1.0 with `Transfer-Encoding` | an unusable answer |
+| 2xx, whatever `Content-Length` and `Transfer-Encoding` say | an agreement, and the next byte is tunnel data |
+| 407 | a challenge |
+| Any other | the upstream's refusal |
 
-> [RFC 9110 §9.3.6] A server MUST NOT send any Transfer-Encoding or Content-Length header fields in a 2xx (Successful) response to CONNECT. A client MUST ignore any Content-Length or Transfer-Encoding header fields received in a successful response to CONNECT.
+An unusable answer leads to TUNNEL-6, a challenge to TUNNEL-7, the upstream's refusal to TUNNEL-9.
 
-> [RFC 9110 §11.7.1] Unlike WWW-Authenticate, the Proxy-Authenticate header field applies only to the next outbound client on the response chain.
+**Freedom:** None. Whether a 1xx is passed on to the client belongs to the rules for ordinary
+messages.
+**Broken by:** The upstream sends 200 with `Content-Length: 5` and then `hello world`. The client
+gets `hello`, and the proxy treats the exchange as finished.
+**Undecided:** Nothing.
 
-**Source:** RFC
-**Level:** MUST
-**Reading:** The proxy has both roles at once. As client of the upstream it ignores the fields.
-As server to its own client it must not send them, not even `Content-Length: 0`, and not when
-it merely passes on what it received. Such a field is not a malformed response, so it is no
-reason to refuse the tunnel. A `Proxy-Authenticate` with the last leg of the Negotiate exchange
-is addressed to this proxy, which is "the next outbound client". The end client cannot use it,
-so it stops here.
-**Rule:** Given a CONNECT, when the client receives a 2xx, then its header section contains no
-`Transfer-Encoding`, no `Content-Length` and no `Proxy-Authenticate` that came from the upstream
-proxy. Given an upstream 2xx that carries any `Content-Length` or `Transfer-Encoding`, even an
-invalid one, then the tunnel opens, and every byte after the empty line is tunnel data.
-**Freedom:** Other fields, such as `Via`, `Date` and `Proxy-Status`, may be present or absent.
-**Broken by:** The upstream sends `200` with `Content-Length: 5` and then `hello world`. The
-client gets `hello`, and the proxy then treats the connection as finished.
+### TUNNEL-6 An admitted request without agreement is refused, and the refusal names the cause
 
-### TUNNEL-5 A refusal from the upstream proxy reaches the client as that refusal
-
-> [RFC 9110 §9.3.6] Any response other than a successful response indicates that the tunnel has not yet been formed.
-
-> [RFC 9110 §7.6] Intermediaries are expected to forward messages even when protocol elements are not recognized (e.g., new methods, status codes, or field names) since that preserves extensibility for downstream recipients.
-
-**Source:** RFC
-**Level:** SHOULD
-**Reading:** Without a 2xx the proxy is still an ordinary message-forwarding proxy, and the
-response has a body framed by the usual rules. The RFC says "expected", which is less than a
-MUST. The user needs the upstream's own answer, because it holds the reason, for example a
-policy page. 502 is for an *invalid* response, and a refusal is a valid one. 407 has its own
-rule. 101 is not a valid answer, because nobody asked for an upgrade.
-**Rule:** Given a well-formed final response from the upstream proxy with a status from 300 to
-599 except 407, when it answers the CONNECT, then the client receives the same status and the
-same content, no tunnel is open, and no byte the client sent after the CONNECT reaches the
-upstream proxy.
-**Freedom:** The transfer coding of the content may change. Header fields change as they do for
-any forwarded response. The reason phrase is free.
-**Broken by:** The upstream answers 403 with a page that names the policy. The client gets a
-502 without the reason.
-
-### TUNNEL-6 A repeated 407 from upstream ends in a bounded number of attempts and never in a tunnel
-
-> [RFC 9110 §15.5.8] The client MAY repeat the request with a new or replaced Proxy-Authorization header field (Section 11.7.2).
-
-> [RFC 9110 §11.7.1] A proxy MUST send at least one Proxy-Authenticate header field in each 407 (Proxy Authentication Required) response that it generates.
-
-> [RFC 4559 §5] This cycle can continue until the security context is complete.
-
-**Source:** RFC for the right to repeat, hazard for the bound
-**Level:** MUST
-**Reading:** The proxy is the client that a 407 addresses. It may repeat the CONNECT with a new
-token. The RFCs give no bound. The harm without one: an upstream that always says 407 turns one
-client request into endless requests, each with a fresh token, and the client waits for ever.
-Three sends are enough for one attempt without a token, one with a token, and one with a renewed
-token or a further leg. The number 3 is chosen here, not quoted. What the client then sees is
-Open question 1.
-**Rule:** Given an upstream proxy that answers every CONNECT with 407, when a client sends one
-CONNECT, then the upstream proxy receives at most 3 CONNECT requests for it. The client receives
-one final response, which is a 4xx or a 5xx, at most G after the last 407. If that response is a
-407, it carries at least one `Proxy-Authenticate` field.
-**Freedom:** One, two or three attempts. The same upstream connection or a new one for each. A
-token in the first attempt or only after a 407.
-**Broken by:** The upstream has a wrong clock and rejects every token. The proxy asks for a new
-token and repeats the CONNECT without end.
-
-### TUNNEL-7 The proxy does not resend a CONNECT that got no answer
-
-> [RFC 9110 §9.2.2] Of the request methods defined by this specification, PUT, DELETE, and safe request methods are idempotent. [...] A proxy MUST NOT automatically retry non-idempotent requests.
-
-**Source:** RFC
-**Level:** MUST
-**Reading:** CONNECT is not in the list, so it is not idempotent. The upstream may have opened
-the connection to the target before its answer was lost. The ban concerns a repeat after a
-failure of communication. A repeat after a 407 is a new request with new credentials, and
-TUNNEL-6 allows it. A new TCP connection attempt before any request was sent is not a repeat.
-**Rule:** Given that the upstream proxy received a CONNECT in full, when its connection ends or
-times out before a complete final header section, then the upstream proxy receives no second
-CONNECT for the same client request, and the client gets the failure from TUNNEL-8.
-**Freedom:** Trying several addresses of one name while none is connected. Using a new or a kept
-upstream connection for the CONNECT.
-**Broken by:** The upstream reads the CONNECT and closes. The proxy silently sends it again on a
-new connection.
-
-### TUNNEL-8 A failure to reach the far side is answered with 502 or 504
-
-> [RFC 9110 §15.6.3] The 502 (Bad Gateway) status code indicates that the server, while acting as a gateway or proxy, received an invalid response from an inbound server it accessed while attempting to fulfill the request.
+> [RFC 9209 §2.1.1] When sending the error parameter, the most specific proxy error type SHOULD be sent, provided that it accurately represents the error condition. [...] When generating an HTTP response containing the error, its HTTP status code SHOULD be set to the recommended HTTP status code.
 
 > [RFC 9110 §15.6.5] The 504 (Gateway Timeout) status code indicates that the server, while acting as a gateway or proxy, did not receive a timely response from an upstream server it needed to access in order to complete the request.
 
-> [RFC 9209 §2.1.1] Each proxy error type has a recommended HTTP status code. When generating an HTTP response containing the error, its HTTP status code SHOULD be set to the recommended HTTP status code.
+> [RFC 9293 §3.8.3] The application can close the connection (i.e., give up on the open attempt) sooner, of course.
 
-**Source:** RFC, with R from a product promise
-**Level:** SHOULD
-**Reading:** The client must learn that there is no tunnel, and why. RFC 9209 gives each cause a
-code. The product promises `Proxy-Status` on every error response, so the error type is
-observable. The type must not be false, but a more general type is allowed, because the RFC asks
-for the most specific one only with SHOULD. The product promises that each byte received
-restarts R.
-**Rule:** Given a CONNECT that passed TUNNEL-1 and TUNNEL-2, when a cause below prevents the
-tunnel, then the client receives the status in the table, in a response that carries
-`Proxy-Status`.
+**Source:** RFC for the codes, product promise for `Proxy-Status` and R, hazard for C
+**Level:** SHOULD in the RFC, MUST for the product
+**Reading:** The README promises a structured `Proxy-Status` on every error response, and names the
+type for a missing answer, a malformed one and a closed connection. The other types come from RFC
+9209. Without C a client of an address that drops packets waits as long as the system's TCP likes,
+which RFC 9293 makes at least 3 minutes. R does not cover this time, because no answer is awaited
+yet. R runs only while the proxy waits for bytes from the upstream proxy: from the moment the whole
+CONNECT is passed on, or from the last byte received after that. It does not run while the proxy
+waits for a slow client.
+**Rule:**
 
-| Cause | Status | Error type |
+- Always: the proxy makes a refusal of an admitted request only for a cause in the table, with the
+  status and the `Proxy-Status` in its row. C and R are causes
+  only when they have passed in full.
+- In the end: when a cause occurs before the commit, the proxy refuses at once.
+- Released by: client gone, D over.
+
+| Cause | Status | `Proxy-Status` |
 | --- | --- | --- |
-| The name of the far side does not resolve | 502 | `dns_error` |
-| Name resolution times out | 504 | `dns_timeout` |
-| The far side refuses the TCP connection | 502 | `connection_refused` |
-| There is no route to the far side | 502 | `destination_ip_unroutable` |
-| The TCP connection is not established in time | 504 | `connection_timeout` |
-| TLS to the upstream proxy fails | 502 | a `tls_` type |
-| The upstream closes before a complete final header section | 502 | `connection_terminated` |
-| The upstream sends something that is not a valid HTTP response, or 101 | 502 | `http_protocol_error` |
-| The upstream sends no byte for R while a final header section is awaited | 504 | `connection_read_timeout` |
+| The name of the far side does not resolve | 502 | `error=dns_error` |
+| The far side refuses the TCP connection | 502 | `error=connection_refused` |
+| There is no route to the far side | 502 | `error=destination_ip_unroutable` |
+| The connection attempt is not complete after C | 504 | `error=dns_timeout` during the name lookup, else `error=connection_timeout` |
+| TLS to the upstream proxy fails | 502 | `error=tls_protocol_error`, `tls_certificate_error` or `tls_alert_received` |
+| The upstream proxy ends its sending or aborts while the proxy awaits a whole final header section | 502 | `error=connection_terminated` |
+| The far side aborts between its agreement and the commit | 502 | `error=connection_terminated` |
+| The upstream proxy sends an unusable answer | 502 | `error=http_protocol_error` |
+| R > 0 and no byte came from the upstream proxy for R | 504 | `error=connection_read_timeout` |
+| A challenge that TUNNEL-7 does not answer | 502 | `received-status=407` |
+| No token can be obtained | the rules for authentication decide | the same |
+| The signal to stop, if the proxy chooses not to go on | 503 | no `error` that names the far side |
 
-In the last row the 504 comes at least R and at most R + G after the last byte from the
-upstream, or after the CONNECT was sent if there was none. With R = 0 it does not come. In
-the other rows, except the two that time out, it comes at most G after the cause.
-**Freedom:** Parameters of `Proxy-Status`, a more general true error type, and the body. The
-limits for name resolution and connection attempts are the implementation's own, but they are
-finite (Open question 2). A name that does not resolve may be reported as either `dns_` type
-with its status if the resolver does not tell them apart. If no token can be obtained, the
-answer is a 5xx that the rules for authentication decide.
-**Broken by:** The upstream accepts the CONNECT and stays silent. The proxy closes the client
-connection after R without a response, and the client cannot tell a timeout from a crash.
+**Freedom:** The body, and further parameters of `Proxy-Status`. Which address of a name is tried,
+in which order, and which failure is named if they fail differently. All addresses together have one
+C. Two causes at about the same time: either row.
+**Broken by:** The upstream proxy accepts the CONNECT and stays silent. After R the proxy closes the
+client connection without an answer. The client cannot tell a timeout from a crash.
+**Undecided:** A refusal that comes later than its limit by less than the test's tolerance. A
+resolver that reports a timeout of its own as "not found".
 
-### TUNNEL-9 After a refusal the client connection is closed and nothing more on it is processed
+### TUNNEL-7 A CONNECT is sent a second time only to answer a challenge, and never a third time
+
+> [RFC 9110 §15.5.8] The client MAY repeat the request with a new or replaced Proxy-Authorization header field (Section 11.7.2).
+
+> [RFC 9110 §9.2.2] A proxy MUST NOT automatically retry non-idempotent requests.
+
+> [RFC 9112 §9.3] Likewise, a client MUST read the entire response message body if it intends to reuse the same connection for a subsequent request.
+
+> [RFC 9110 §11.7.1] Unlike WWW-Authenticate, the Proxy-Authenticate header field applies only to the next outbound client on the response chain.
+
+**Source:** RFC, hazard for the number 2
+**Level:** MUST
+**Reading:** The proxy is the client that a 407 addresses, and "the next outbound client". CONNECT
+is not idempotent, so a lost answer is no reason to ask again: the upstream proxy may already have
+opened the tunnel. A 407 is a different case, because the request was answered. No RFC bounds the
+repeats. An upstream proxy that rejects every token would get requests without end, each with a
+fresh token under the user's name. The least number that lets a new token replace a rejected one is
+2. That number is proposed. The product owner decides. The end client has no use for the challenge,
+because only this proxy holds the credentials. A passed-on 407 makes a browser ask for a password
+that nobody will use.
+**Rule:** Always:
+
+- For one admitted request the upstream proxy receives at most two CONNECTs.
+- It receives the second only after the proxy has read the whole header section of a challenge to
+  the first. The second carries a token that the first did not carry.
+- The second goes over the connection of the first only if the proxy has read the 407 to its end and
+  the 407 lets the connection persist. Otherwise it goes over another connection, and the first is
+  closed.
+- No answer to the client, a 2xx included, has a `Proxy-Authenticate` or a
+  `Proxy-Authentication-Info` field that came from the upstream proxy.
+
+**Freedom:** The proxy may leave a challenge unanswered, and then TUNNEL-6 applies. It may send the
+first CONNECT without a token. It may use a new connection even when it could reuse the first.
+**Broken by:** The upstream proxy reads the CONNECT and closes. The proxy silently sends it again on
+a new connection.
+**Undecided:** Two tokens can differ in bytes and still come from one ticket. A test compares only
+the bytes. It must tell the CONNECTs of parallel clients apart by their targets.
+
+### TUNNEL-8 A refusal is the last thing on the client connection
 
 > [RFC 9931 §8] As a mitigation, proxy servers MUST close the underlying connection when rejecting a CONNECT request without processing any further requests on that connection. This requirement applies whether or not the request includes a "close" connection option.
 
-> [RFC 9931 §8] As a performance optimization, proxy servers MAY disable this mitigation if the client is known to wait for a 2xx (Successful) response before forwarding untrusted TCP payload data (i.e., complying with item 1 above).
-
 > [RFC 9112 §9.6] A sender SHOULD send a Connection header field (Section 7.6.1 of [HTTP]) containing the "close" connection option when it intends to close a connection.
 
-**Source:** RFC
+> [RFC 9112 §9.6] If the server receives additional data from the client on a fully closed connection, such as another request sent by the client before receiving the server's response, the server's TCP stack will send a reset packet to the client; unfortunately, the reset packet might erase the client's unacknowledged input buffers before they can be read and interpreted by the client's HTTP parser. To avoid the TCP reset problem, servers typically close a connection in stages.
+
+**Source:** RFC, hazard for the stages
 **Level:** MUST
-**Reading:** RFC 9931 updates RFC 9112. Before it, bytes after a refused CONNECT were the next
-request. A client may send tunnel data early on behalf of an untrusted program, and that data
-can look like a request. This proxy makes it worse: it would add the user's Kerberos identity to
-the forged request. "Rejecting" covers every refusal the client sees, made by this proxy or
-passed on. The exception needs a list of known clients. No such list is promised, so the rule
-ignores the exception. The MUST outranks the product's promise that HTTP/1.1 client connections
-carry successive requests.
-**Rule:** Given a CONNECT, when the client has been sent a refusal, then the proxy closes the
-client connection at most G after the end of the response has been taken by the client. No byte
-received after the CONNECT header section causes a response, a connection or a request to
-anyone. The refusal carries `Connection: close` (SHOULD).
-**Freedom:** A test must not demand that the connection stays open. A port that uses the
-exception must document its list of clients; the tests use a client that is not on it.
-**Broken by:** The client sends `CONNECT nohost.example:443` and at once `GET
-http://intranet.example/delete`. The CONNECT fails with 502. The proxy then forwards the GET
-with the user's token.
+**Reading:** A client may send tunnel data early on behalf of an untrusted program. After a refusal
+that data can look like a request, and this proxy would add the user's Kerberos identity to it. RFC
+9931 allows an exception for clients that are known to wait. This product does not use it. A refusal
+that the proxy passes on rejects the request just as one of its own does. If the client has sent
+such data, an immediate close makes TCP send a RST that can erase the refusal, so the connection
+ends with a final drain. The drain begins with the proxy's own end of sending. It does not wait for
+the client, because the client may itself wait for the end of a body that has no length.
+**Rule:**
 
-### TUNNEL-10 A CONNECT with declared content is refused or the declaration has no effect
+- Always: once the proxy has refused, no byte that follows the header section of the CONNECT causes
+  an answer, a contact or a request. The refusal carries `Connection: close` (SHOULD).
+- In the end: when the last byte of the refusal is passed on, the final drain of the client
+  connection starts at once. When it is over, the proxy closes the connection.
+- Released by: client gone, given up, F over, D over.
 
-> [RFC 9110 §9.3.6] A CONNECT request message does not have content. The interpretation of data sent after the header section of the CONNECT request message is specific to the version of HTTP in use.
+**Freedom:** None.
+**Broken by:** `CONNECT nohost.example:443` and at once `GET http://intranet.example/delete`. The
+CONNECT gets 502. The proxy then forwards the GET with the user's token.
+**Undecided:** A client that keeps sending for longer than F can get a RST and lose the refusal. A
+test judges the refusal only if the client stopped sending before F was over.
 
-> [RFC 9112 §11.2] Request smuggling ([Linhart]) is a technique that exploits differences in protocol parsing among various recipients to hide additional requests (which might otherwise be blocked or disabled by policy) within an apparently harmless request.
+### TUNNEL-9 The upstream's refusal reaches the client whole, or visibly cut
 
-> [RFC 9112 §6.3] If a Transfer-Encoding header field is present in a request and the chunked transfer coding is not the final encoding, the message body length cannot be determined reliably; the server MUST respond with the 400 (Bad Request) status code and then close the connection. [...] If the unrecoverable error is in a request message, the server MUST respond with a 400 (Bad Request) status code and then close the connection.
+> [RFC 9110 §7.6] Intermediaries are expected to forward messages even when protocol elements are not recognized (e.g., new methods, status codes, or field names) since that preserves extensibility for downstream recipients.
 
-**Source:** RFC for the absence of content and for invalid framing, hazard for the rest
-**Level:** MUST
-**Reading:** `Content-Length: 5` or `Transfer-Encoding: chunked` on a CONNECT contradicts the
-method. One reading takes the declared bytes as content and drops them. Another takes them as
-tunnel data. If this proxy and the upstream proxy choose differently, bytes vanish or change
-place. The least rule is that the next hop never sees the declaration and no byte vanishes from
-an open tunnel. For framing that is itself invalid, RFC 9112 leaves no choice. Whether to refuse
-valid framing is Open question 3.
-**Rule:** Given a CONNECT with an invalid `Content-Length`, or with a `Transfer-Encoding` that does
-not end in `chunked`, then the client receives 400. Given a CONNECT with another
-`Transfer-Encoding`, or with a valid `Content-Length` other than `0`, then either the client receives a 4xx or 5xx refusal, or the tunnel opens and every byte after
-the empty line of the CONNECT is delivered to the far side as tunnel data. In no case does the
-upstream proxy receive a CONNECT with `Transfer-Encoding` or a `Content-Length` other than `0`.
-**Freedom:** For valid framing: refusal or tunnel, as long as one of the two holds in full. 400 is
-the natural code. `Content-Length: 0` may be refused or accepted.
-**Broken by:** The client sends `Content-Length: 5` and then a TLS ClientHello. The proxy
-discards five bytes as content, and the target sees a corrupt handshake.
+> [RFC 9112 §8] A response that has neither chunked transfer coding nor Content-Length is terminated by closure of the connection and, if the header section was received intact, is considered complete unless an error was indicated by the underlying connection
 
-## Early bytes
+**Source:** RFC, product promise for the visible cut, hazard for F
+**Level:** SHOULD for passing on, MUST for the rest
+**Reading:** The upstream's own words hold the reason, for example a policy page. The README
+promises for a server that stalls in the body that "the proxy closes both connections and the client
+sees an incomplete message". Once the header section is passed on, there is no second status to
+send, and only the way the connection ends can speak. Where the body has no length, FIN means
+"complete", so only a reset says "cut". A client that does not read would hold two connections for
+ever. No limit in the README covers it, so F does.
+**Rule:**
 
-### TUNNEL-11 Early client bytes wait for the 2xx and are then the first bytes of the tunnel
+- Always: the client gets the upstream's status and a prefix of the upstream's content. Nothing
+  marks the refusal as complete unless the proxy has received all of it.
+- In the end: the client receives the whole refusal.
+- The proxy gives the refusal up when the upstream proxy aborts or ends its sending before the end
+  of the message, when R > 0 has passed while it waits for more of it, or when it has held a part of
+  it for F and passed on none. Then it closes both connections at once. If the client was given no
+  length and no chunks, it resets the client connection. The limit F holds in the same way for a
+  refusal that the proxy made itself.
+- Released by: client gone, given up, D over.
+
+**Freedom:** The transfer coding towards the client.
+**Broken by:** The upstream proxy sends half of a policy page and aborts. The proxy sends the final
+chunk, and the client shows half a page as if it were whole.
+**Undecided:** A client that is slow but reads. Its TCP may report no room for F, although the
+program still reads a few bytes.
+
+## Start of the tunnel
+
+### TUNNEL-10 No client byte leaves the proxy before the commit
 
 > [RFC 9931 §8] Proxy clients that send CONNECT requests on behalf of untrusted TCP clients MUST do one or both of the following: 1. Wait for a 2xx (Successful) response before forwarding any TCP payload data. 2. Send a "Connection: close" request header.
 
-> [RFC 9110 §9.3.6] thereafter restrict its behavior to blind forwarding of data, in both directions, until the tunnel is closed.
-
-**Source:** RFC, with a hazard that removes the second choice
+**Source:** RFC, hazard for the choice between the two
 **Level:** MUST
-**Reading:** The proxy is the "proxy client" towards the upstream. Any local program can use it,
-so its clients are untrusted in this sense. RFC 9931 offers two ways. The second relies on the
-upstream to honour `close`. If it does not, client bytes are parsed as a request on a connection
-that carries the user's authentication. So the proxy waits. The bytes are not lost: they are
-data that the client sent into the tunnel, only soon. Where the header section ends has nothing
-to do with segments.
-**Rule:** Given a client that sends bytes after the empty line of its CONNECT, in the same
-segment or later, before it receives an answer, then the far side receives none of them before
-the upstream has sent its 2xx header section. When the tunnel opens, the far side receives them
-first, complete and in order, before any later client byte. If the CONNECT is refused, nobody
-receives them.
-**Freedom:** How many early bytes the proxy reads before the 2xx. It may read none beyond those
-that came with the header section and leave the rest to TCP flow control. In direct mode the
-far side may receive the early bytes before the client receives the 2xx.
-**Broken by:** `CONNECT`, the empty line and a ClientHello arrive in one segment. The proxy's
-HTTP parser keeps the ClientHello in its buffer. The relay reads from the socket and never
-sends it.
+**Reading:** The proxy is the "proxy client" of the upstream proxy. Any local program can use it, so
+its clients are untrusted in this sense. The second way relies on the upstream proxy to honour
+`close`. If it does not, client bytes become a request on a connection that carries the user's
+identity. So the proxy waits. A client byte may arrive in the same segment as the CONNECT or at
+any time after it. That makes no difference.
+**Rule:** Always: before the commit no byte that follows the header section of the CONNECT is passed
+on to anyone. After a refusal none ever is.
+**Freedom:** How many early bytes the proxy receives before the commit, from none up to B. In direct
+mode the target may get them before the client gets the 2xx.
+**Broken by:** `CONNECT`, the empty line and a ClientHello arrive in one segment. The proxy sends
+all of it upstream. The upstream proxy answers 407 and then reads the ClientHello as a request.
+**Undecided:** Nothing.
 
-### TUNNEL-12 Early bytes from the far side follow the 2xx header section to the client
+## Relay
 
-> [RFC 9110 §9.3.6] data received after that header section is from the server identified by the request target.
+### TUNNEL-11 What a side gets is always a prefix of what the other side sent
+
+> [RFC 9110 §3.7] A "tunnel" acts as a blind relay between two connections without changing the messages. Once active, a tunnel is not considered a party to the HTTP communication, though the tunnel might have been initiated by an HTTP request.
 
 > [RFC 9110 §15.3.1] For CONNECT, there is no content because the successful result is a tunnel, which begins immediately after the 200 response header section.
 
 **Source:** RFC
 **Level:** MUST
-**Reading:** Some servers speak first, for example with a banner. In upstream mode the banner can
-share a segment with the 2xx. In direct mode it can arrive before the proxy has written its 2xx.
-The client must be able to parse the response, so the header section comes first and is whole.
-**Rule:** Given a far side that sends bytes as early as it can, when the tunnel opens, then the
-client receives the complete 2xx header section, then exactly those bytes from the first one,
-then the later ones. The client need not send anything first.
-**Freedom:** Whether the header section and the first bytes share a segment.
-**Broken by:** The upstream sends its 200 and an SSH banner in one segment. The proxy drops the
-rest of its read buffer when it switches to relaying. Both ends wait for ever.
+**Reading:** "Blind" means that no value of a byte matters, also when it looks like HTTP. The proxy
+is no longer a party, so it has no voice in the stream. After the commit an error cannot be told in
+HTTP, because the client would take the text as data from the target. Each byte belongs to one
+tunnel, one direction and one position. Where a segment ends means nothing.
+**Rule:** Always:
 
-## Relay
+- The bytes that the far side gets are a prefix of the bytes that the client sent after the empty
+  line of its CONNECT.
+- The bytes that the client gets are the whole header section of the 2xx, and then a prefix of the
+  bytes that the far side sent: from the first byte in direct mode, from the byte after the empty
+  line of the agreement in upstream mode.
 
-### TUNNEL-13 Each side receives exactly the bytes the other side sent, in order, and nothing else
+A prefix has the same bytes in the same order, without a gap, a repeat or a byte of another tunnel.
 
-> [RFC 9110 §3.7] A "tunnel" acts as a blind relay between two connections without changing the messages. Once active, a tunnel is not considered a party to the HTTP communication, though the tunnel might have been initiated by an HTTP request.
+**Freedom:** Segment sizes, merging and splitting of writes, the PSH flag. TCP urgent data needs no
+special treatment.
+**Broken by:** The target resets during a download. The proxy writes `HTTP/1.1 502 Bad Gateway` into
+the stream that the client is reading.
+**Undecided:** Nothing, if every byte value in the test names its tunnel, direction and position.
 
-> [RFC 9293 §2.2] TCP provides a reliable, in-order, byte-stream service to applications.
+### TUNNEL-12 A byte waits only for room at its receiver
 
-**Source:** RFC
-**Level:** MUST
-**Reading:** "Blind" means that no value of a byte matters, including bytes that look like HTTP.
-Once active, the proxy is not a party, so it has no voice in the stream. An error, a timeout or
-a shutdown after the 2xx cannot be told in HTTP, because the client would take the text as data
-from the target.
-**Rule:** Given an open tunnel, then at every moment the bytes a side has received through the
-tunnel are a prefix of the bytes the other side has sent into it. While both sides are connected
-and the tunnel is not ended by another rule, the prefix grows to the whole.
-**Freedom:** Segment sizes, merging and splitting of writes, the PSH flag. TCP urgent data needs
-no special treatment.
-**Broken by:** The target resets during a download. The proxy writes
-`HTTP/1.1 502 Bad Gateway` into the stream that the client is reading.
-
-### TUNNEL-14 A byte is passed on without waiting for more bytes
-
-> [RFC 9293 §3.9.1.2] An application program is logically required to set the PUSH flag in a SEND call whenever it needs to force delivery of the data to avoid a communication deadlock.
-
-**Source:** hazard
-**Level:** MUST
-**Reading:** The RFC shows the danger at the level of TCP. The harm at this level is the same.
-Most protocols wait for an answer to a short message. If the proxy holds a short message until
-its buffer is full, the answer never comes, and both ends wait until the tunnel is closed as
-idle.
-**Rule:** Given an open tunnel in which one side sends one or more bytes and then nothing, when
-the receiver is reading, then the receiver has all of them at most G after they were sent.
-**Freedom:** Short delays to merge writes.
-**Broken by:** The client sends a 20-byte request. The proxy waits to fill 4096 bytes.
-
-### TUNNEL-15 A receiver that does not read stops only its own direction
-
-> [RFC 9110 §9.3.6] blind forwarding of data, in both directions, until the tunnel is closed.
+> [RFC 9110 §9.3.6] thereafter restrict its behavior to blind forwarding of data, in both directions, until the tunnel is closed.
 
 > [RFC 9293 §3.9.1.2] However, this simple method is both subject to deadlocks (for example, both sides of the connection might try to do SENDs before doing any RECEIVEs) and offers poor performance, so it is not recommended.
 
-**Source:** RFC for both directions, hazard for independence
+**Source:** RFC for both directions, hazard for the rest
 **Level:** MUST
-**Reading:** The two ends of the tunnel can be programs that send before they read. On a direct
-connection each direction has its own flow control. If the proxy waits for one write before it
-serves the other direction, it creates a deadlock that would not exist without it. One stuck
-tunnel must also not hold up the others, because one client could then stop the proxy for all.
-**Rule:** Given an open tunnel where side X does not read, when X itself sends and the other side
-reads, then the other side receives X's bytes under TUNNEL-14. Given that neither side reads,
-when one of them starts to read again before the idle rules end the tunnel, then it receives all
-bytes the other sent, in order. In both cases other tunnels work, and new CONNECT requests are
-answered as if the stalled tunnel did not exist.
-**Freedom:** Throughput, fairness and the size of buffers. A limit on the number of connections
-is allowed if it is documented.
-**Broken by:** The client uploads without reading, and the target echoes. The proxy has one loop
-for both directions and blocks in its write to the client. The upload stops as well.
+**Reading:** Three waits create a deadlock that a direct connection would not have. The first is a
+wait for a full buffer: most protocols answer a short message only after they have all of it. The
+second is a wait for the other direction: both ends may send before they read. The third is a wait
+for another exchange: one stuck tunnel would then stop the proxy for everybody. What a receiver
+does not take cannot be delivered, so its room is the one legitimate wait.
+**Rule:** In the end, while the tunnel is open:
 
-### TUNNEL-16 Data for a slow receiver is held back at the sender, not stored without limit
+- when the proxy holds nothing in a direction, it receives the next byte that arrives there;
+- when the transport of the receiving side has room, the proxy passes on the bytes it holds for that
+  side, the oldest first.
+
+It does neither depending on more bytes, on the other direction, on another exchange, or on a first
+word from the client. Admission of new requests does not wait for a tunnel either. Released by:
+client gone, far side gone, TLS 1.2 end, T over, D over.
+**Freedom:** Throughput, fairness between tunnels, sizes of reads and writes.
+**Broken by:** The client uploads without reading, and the target echoes. The proxy has one loop for
+both directions and blocks in its write to the client. The upload stops as well.
+**Undecided:** How long a short message takes. A test measures that separately, with its own
+tolerance. A test may demand only a byte that the proxy has received. It can show that by a later
+byte or the end of sending of the same direction that has come through, or by an empty receive
+queue at the proxy's socket. The time at which the sender sent it shows nothing.
+
+### TUNNEL-13 The proxy holds at most B bytes for a direction
 
 > [RFC 9293 §3.8.6.1] A TCP implementation MAY keep its offered receive window closed indefinitely (MAY-8).
 
-> [RFC 9112 §9.5] A server SHOULD sustain persistent connections, when possible, and allow the underlying transport's flow-control mechanisms to resolve temporary overloads rather than terminate connections with the expectation that clients will retry.
-
 **Source:** hazard
 **Level:** MUST
-**Reading:** The harm: a fast sender and a stopped receiver make the proxy store everything. One
-download can use up the memory of the user's machine. TCP has the remedy. If the proxy stops
-reading, the sender's window closes. An observer cannot see the proxy's memory, but can see how
-many bytes the sender got rid of. This number includes four kernel buffers, and systems can grow
-each to several MiB. So the bound for a test must be generous.
-**Rule:** Given an open tunnel whose receiver has stopped reading, when the sender keeps sending,
-then the sender's TCP stops accepting data after a finite amount that does not depend on how
-much there is to send. The sum of bytes accepted from the sender and not read by the receiver
-stays below 64 MiB with default kernel settings on the test machine.
-**Freedom:** Any buffer size and strategy below that bound. A test must first find the kernel's
-buffer limits, and must raise the bound if they alone exceed it.
+**Reading:** With a fast sender and a receiver that stopped, a proxy without a bound stores
+everything. One download uses up the memory of the user's machine. TCP has the remedy. If the proxy
+stops receiving, the sender's window closes and may stay closed.
+**Rule:** Always: the proxy holds at most B bytes for one direction of one exchange. B is fixed
+before the exchange starts. It depends neither on what a side sends nor on how long it sends.
+**Freedom:** The value of B, and how the storage is organised.
 **Broken by:** A target sends 10 GiB to a client that sleeps. The proxy puts it in a queue that
 grows until the process is killed.
+**Undecided:** A test sees only how much the sender got rid of. That includes the buffers of the
+kernel on both connections, which can grow. A test sets its limit well above B and those buffers.
+A run between the two counts for neither.
 
-## End of a tunnel
+## End of the tunnel
 
-### TUNNEL-17 End of sending is passed on, and the other direction keeps working
-
-> [RFC 9110 §9.3.6] A tunnel is closed when a tunnel intermediary detects that either side has closed its connection: the intermediary MUST attempt to send any outstanding data that came from the closed side to the other side, close both connections, and then discard any remaining data left undelivered.
-
-> [RFC 9110 §3.7] A tunnel ceases to exist when both ends of the relayed connection are closed.
-
-> [RFC 9293 §3.6] CLOSE is an operation meaning "I have no more data to send." [...] The user who CLOSEs may continue to RECEIVE until the TCP receiver is told that the remote peer has CLOSED also.
+### TUNNEL-14 The end of sending is passed on by itself, and the other direction goes on
 
 > [RFC 9293 §3.6.1] Since the two directions of a TCP connection are closed independently, it is possible for a connection to be "half closed", i.e., closed in only one direction, and a host is permitted to continue sending data in the open direction on a half-closed connection.
 
-> [RFC 9112 §9.6] Note that a TCP connection that is half-closed by the client does not delimit a request message, nor does it imply that the client is no longer interested in a response.
+> [RFC 9110 §9.3.6] A tunnel is closed when a tunnel intermediary detects that either side has closed its connection
 
-**Source:** RFC for the reading, hazard for the choice
+> [RFC 9110 §3.7] A tunnel ceases to exist when both ends of the relayed connection are closed.
+
+> [RFC 9846 §6.1] Each party MUST send a "close_notify" alert before closing its write side of the connection, unless it has already sent some error alert. This does not have any effect on its read side of the connection. Note that this is a change from versions of TLS prior to TLS 1.3 in which implementations were required to react to a "close_notify" by discarding pending writes and sending an immediate "close_notify" alert of their own.
+
+**Source:** hazard, as a requirement of the product that the RFCs permit
 **Level:** MUST
-**Reading:** The words "has closed its connection" allow two readings.
-Reading A: a FIN closes the side. The proxy delivers that side's data, closes both connections
-and discards what still flows the other way.
-Reading B: a FIN ends one direction. The side has closed its *connection* only when both
-directions have ended or the connection was aborted.
-For A: a program that calls a full close also sends only a FIN, and RFC 9110 expects data left
-undelivered. For B: TCP itself separates the two. RFC 9293 calls a connection after one FIN
-"half closed", which is not closed, and lets the other direction go on. RFC 9112 says of the
-same event that the client may still want the answer. RFC 9110 §3.7 ends a tunnel when *both*
-ends are closed.
-The FIN does not tell the proxy which case it sees. So compare the errors. If A is wrong, the
-receiver loses the rest of an answer, and it cannot notice, because the stream ends with an
-ordinary FIN. If B is wrong, the proxy holds a dead connection until its first write brings a
-RST, or until the idle limit. The first error destroys user data. The second costs a socket for
-a limited time. B is chosen. It also obeys the MUST in the first quotation: when the side turns
-out to be fully closed, TUNNEL-18 applies.
-**Rule:** Given an open tunnel, when side X ends its sending while the connection is otherwise
-intact, then the other side Y receives all bytes that X sent, and then the end of sending, at
-most G after Y has read the last byte. Y never receives an end of sending before the last byte
-of X. While Y keeps sending and X keeps reading, X receives all of Y's bytes under TUNNEL-13,
-until Y ends its sending or another rule ends the tunnel. This holds for either side as X, and
-also when the client's FIN arrives before the 2xx: the CONNECT is still answered, and the FIN is
-passed on after the early bytes.
-**Freedom:** Whether Y's FIN shares a segment with the last bytes. A TLS upstream that sends FIN
-without `close_notify` may be treated as an end of sending or as an abort. The TLS link to an upstream
-that cannot take a half-close is Open question 4.
-**Broken by:** The client sends a request through the tunnel and ends its sending. The target
-needs 10 seconds and then sends the answer. The proxy has closed both connections on the FIN,
-and the client reads an empty answer.
+**Reading:** RFC 9110 does not say whether one FIN means "has closed its connection". If the proxy
+takes it so and closes both connections, a client that ends its sending and waits for a late answer
+loses it, and reads an ordinary end without any sign of the loss. If the proxy keeps the other
+direction open and the side was in truth finished, the cost is one connection until its first RST or
+until T. The first error destroys data, so the end of sending ends one direction only. A slow
+half-closed download is legitimate, so no separate limit applies to it. TLS 1.3 has the same two
+directions. TLS 1.2 has not: whoever gets a `close_notify` discards what it still had to send. If
+the proxy passed the client's end on, it would destroy the answer that this rule protects. So it
+holds the end back, and the README must say so.
+**Rule:**
 
-### TUNNEL-18 When one side is gone, its last data is delivered and both connections are closed
+- Always, while the tunnel is open: the proxy ends its sending towards a side only after the other
+  side has ended its sending and every byte of that direction is passed on.
+- In the end: when a side has ended its sending and its last byte is passed on, the proxy passes on
+  the end at once. This holds for each direction by itself, for a direction without any byte, and
+  for a client that ended its sending before the commit.
+- When both ends are passed on, the proxy closes both connections at once.
+- With TLS 1.2 to the upstream proxy, two things differ. The client's end is not passed on before
+  the upstream proxy has ended its sending. The upstream's end of sending ends both directions: the
+  proxy answers it, closes the upstream connection at once, and discards what it holds or still
+  receives for it. When the end is passed on to the client, the final drain of the client connection
+  starts.
+- Released by: client gone, far side gone, TLS 1.2 end, F over, T over, D over.
+
+**Freedom:** Whether an end shares a segment with the last bytes.
+**Broken by:** The client sends a request and ends its sending. The target needs 10 seconds for its
+answer. The proxy has closed both connections on the FIN, and the client reads an empty answer.
+**Undecided:** The end of sending cannot be shown to be held up while the receiver has not read all
+earlier bytes. How long the passing on takes, within the test's tolerance.
+
+### TUNNEL-15 An abort ends the exchange, after one attempt to deliver what is held
 
 > [RFC 9110 §9.3.6] the intermediary MUST attempt to send any outstanding data that came from the closed side to the other side, close both connections, and then discard any remaining data left undelivered.
 
-> [RFC 9293 §3.5.3] If the receiver was in any other state, it aborts the connection and advises the user and goes to the CLOSED state.
-
 > [RFC 9112 §9.5] Implementations SHOULD constantly monitor open connections for a received closure signal and respond to it as appropriate, since prompt closure of both sides of a connection enables allocated system resources to be reclaimed.
 
-**Source:** RFC
+> [RFC 9846 §6.1] If a transport-level close is received prior to a "close_notify", the receiver cannot know that all the data that was sent has been received.
+
+**Source:** RFC, hazard for F and for the case before the commit
 **Level:** MUST
-**Reading:** Under both readings of TUNNEL-17 a side is closed after an abort, and after both
-directions have ended. A write that fails says the same as an abort. The order in the RFC
-matters: first deliver, then close, then discard. "Outstanding data that came from the closed
-side" goes to the living side. Data for the dead side has no receiver and is dropped. "Attempt"
-has no time limit in the RFC. A living side that does not read could hold the tunnel for ever,
-so the idle limit applies to this last delivery too.
-**Rule:** Given an open tunnel, when side X aborts, or a write to X fails, then the living side Y
-receives every byte that X sent at least G before the abort, provided that Y is reading. The
-proxy closes Y's connection at most G after Y has taken that data, even if Y is still sending
-and never reads or ends. When both sides have ended their sending and all data is delivered,
-then both connections are closed at most G later.
-**Freedom:** Bytes that X sent less than G before its abort may be lost, because TCP may drop
-them. Y's connection may end with FIN or with RST (Open question 5). If Y is not reading at the
-abort, the proxy may give up at once or keep trying, for T > 0 at most T + G.
-**Broken by:** The target is killed while the client only reads and sends nothing. The proxy
-closes its side to the target and leaves the client connection open for ever.
+**Reading:** The RFC asks for an attempt, not for delivery. "Outstanding" is what the proxy holds.
+What still waited in its TCP may be lost with the RST. The attempt has no limit in the RFC. A living
+side that does not read could hold it for ever, most of all with T = 0, so F limits it. The
+monitoring is a SHOULD in the RFC. It is a MUST here: with T = 0 or R = 0 nothing else ever releases
+the connection that is left, and clients that give up and try again would pile up such connections
+at the upstream proxy, under the user's name. Before the commit nothing may be passed to the far
+side, so nothing is left to attempt. A FIN on a TLS link without `close_notify` may have cut the
+data short. It counts as an abort, so the proxy delivers what it holds.
+**Rule:** In the end:
 
-### TUNNEL-19 A close by the proxy does not destroy bytes already on their way
+- When a side aborts while the tunnel is open, the proxy closes that side's connection at once. The
+  final drain of the other connection starts, counted from the abort, and a reset is allowed in
+  it. When it is over, the proxy closes that connection.
+- When the client aborts before the commit or during a refusal, the proxy stops the work for this
+  exchange at once. It sends no further CONNECT. It closes a connection attempt, or closes the
+  connection as soon as the attempt succeeds. It closes an upstream connection that awaits an
+  answer. It does not wait for R, for C or for a word from the far side.
+- The proxy notices an abort at any time, also while it holds B bytes or waits for the other side.
+- Released by: the abort of the other side too, F over, D over.
 
-> [RFC 9112 §9.6] If the server receives additional data from the client on a fully closed connection, such as another request sent by the client before receiving the server's response, the server's TCP stack will send a reset packet to the client; unfortunately, the reset packet might erase the client's unacknowledged input buffers before they can be read and interpreted by the client's HTTP parser. To avoid the TCP reset problem, servers typically close a connection in stages.
+**Freedom:** Whether the living side gets the end of sending or a reset. After FIN without
+`close_notify`, both are right too.
+**Broken by:** T = 0. The client does not read, and the proxy waits in a write to it. The target
+resets. The proxy never looks at the target's connection again and keeps both for ever.
+**Undecided:** Bytes that the test cannot show to have been received before the abort. When the RST
+reached the proxy's TCP. A client that gives up with FIN and not with RST looks like one that waits
+for its answer.
 
-> [RFC 9293 §3.6.1] If such a host issues a CLOSE call while received data is still pending in the TCP connection, or if new data is received after CLOSE is called, its TCP implementation SHOULD send a RST to show that data was lost (SHLD-3).
-
-**Source:** hazard, with the mechanism from two RFCs
-**Level:** SHOULD
-**Reading:** The proxy closes connections on which the peer may still be sending in two places.
-One is a refusal while the client has already sent its ClientHello (TUNNEL-9). The other is the
-living side after an abort (TUNNEL-18). An immediate full close makes the kernel send RST, and
-the peer can lose the refusal or the last data. The RFC says what servers "typically" do and
-gives no keyword, so this is a SHOULD. The stages are: end sending, read and discard, then
-close.
-**Rule:** Given a peer that has sent bytes the proxy will not use, and keeps sending for less
-than 1 second after the proxy's last byte, when the proxy closes that connection, then a peer
-that reads continuously receives the proxy's last bytes in full, followed by FIN, before any RST.
-**Freedom:** How long the proxy reads and discards, from 1 second up to G after its last byte. A peer that keeps
-sending longer may get a RST. The proxy may skip this for a connection it closes because of an
-idle limit or the end of D.
-**Broken by:** The client sends CONNECT to a forbidden port and a ClientHello in one segment. The
-proxy writes 403 and closes with the ClientHello unread. The client sees "connection reset"
-and never the 403.
-
-### TUNNEL-20 A client that aborts before the answer leaves nothing behind
-
-> [RFC 9112 §9.5] Implementations SHOULD constantly monitor open connections for a received closure signal and respond to it as appropriate, since prompt closure of both sides of a connection enables allocated system resources to be reclaimed.
-
-**Source:** RFC for the monitoring, hazard for the outcome
-**Level:** SHOULD
-**Reading:** The harm: clients give up on slow destinations and try again. If each lost attempt
-leaves a connection to the far side, they pile up at the user's upstream proxy, under the user's
-name. Only an abort counts. A FIN before the answer is an end of sending, and TUNNEL-17 covers
-it.
-**Rule:** Given a CONNECT without an answer, when the client aborts, then every connection to the
-far side that this CONNECT caused is closed, at most G after the later of two moments: the
-abort, and the moment the far side accepts the connection or answers.
-**Freedom:** The proxy may stop the attempt at once or let it finish and then close. An upstream
-connection that got a complete refusal may be kept for later requests.
-**Broken by:** The client resets while the upstream is still dialling. The upstream's 200 arrives
-later, and the proxy keeps that tunnel open until the idle limit.
-
-## Limits
-
-### TUNNEL-21 A tunnel ends when no byte moved in either direction for T
+### TUNNEL-16 T limits silence and a blocked write, and no other clock ends an open tunnel
 
 > [RFC 9112 §9.5] A client, server, or proxy MAY close the transport connection at any time.
 
 > [RFC 9293 §2.2] TCP is connection oriented, though it does not inherently include a liveness detection capability.
 
+> [RFC 9293 §3.8.6.1] As long as the receiving TCP peer continues to send acknowledgments in response to the probe segments, the sending TCP peer MUST allow the connection to stay open (MUST-37).
+
 **Source:** product promise, permitted by the RFC
 **Level:** MUST
-**Reading:** TCP does not notice a peer that vanished without a word. Without a limit such
-tunnels collect for ever. The product promises 5 minutes by default, one budget for both
-directions, and that bytes received and bytes accepted by the kernel for writing both count. One
-clock is also what blind forwarding needs. With a clock for each direction, a long download
-would end because the client has nothing to say. Bytes count. TCP signals without data, such as
-keep-alive probes, window probes and empty acknowledgements, do not count. The client cannot
-rely on them, and the proxy cannot see them.
-**Rule:** Given an open tunnel and T > 0, when neither side sends or can be sent a byte any more,
-then the proxy closes both connections, not earlier than T after the last byte moved in either
-direction, and at most T + G after it. If no byte ever moved, the time counts from the 2xx. While at least one byte moves in either direction in
-every period shorter than T, this rule does not close the tunnel. The same clock runs after one
-side has ended its sending. The default of T is 5 minutes.
-**Freedom:** Whether an end of sending restarts the clock. FIN or RST at the close. For a test,
-"last byte moved" lies between the last send by a side and the last read by a side.
-**Broken by:** A 20-minute download with a silent client and T = 5 minutes. The proxy has a read
-limit on the client connection and closes the tunnel after 5 minutes.
+**Reading:** TCP does not notice a peer that vanished, and it never ends a blocked direction by
+itself. MUST-37 binds TCP and not the program that uses it. The README promises one shared idle
+budget for both directions, and a deadline for each write "even while reverse traffic continues".
+Both clocks belong to what the proxy itself reads and writes. The proxy cannot see when a remote
+program reads. The README also promises that an established tunnel "is governed by `-idle-timeout`
+alone", so R and the age of a tunnel have no say.
+**Rule:** Two kinds of clock run while the tunnel is open, and only then.
 
-### TUNNEL-22 A write that makes no progress for T ends the tunnel, even with reverse traffic
+- The idle clock starts at the commit. Every progress in either direction sets it back to zero.
+- The write clock of a direction runs while the proxy holds something for that side, the header
+  section of the 2xx included. It starts when the proxy begins to hold something, and every byte
+  passed on in that direction sets it back to zero.
+- Always: while the tunnel is open, no clock makes the proxy close it, except one of these that has
+  reached T, and D. With T = 0 neither of them runs.
+- In the end: when one of them reaches T, the proxy closes both connections at once, without a final
+  drain.
+- Released by: client gone, far side gone, D over.
 
-> [RFC 9293 §3.8.6.1] As long as the receiving TCP peer continues to send acknowledgments in response to the probe segments, the sending TCP peer MUST allow the connection to stay open (MUST-37). [...] The behavior is subject to the implementation's resource management concerns, as noted in [41].
+**Freedom:** FIN or RST at the close. The proxy may use TCP keep-alive. A peer that TCP then
+reports as dead has aborted.
+**Broken by:** The client uploads without pause and never reads. The upload restarts the only clock
+each time, and the blocked download is never noticed.
+**Undecided:** The proxy's reads and writes are hidden. The last progress lies between the last send
+of one side and the last arrival at the other. A test judges only a gap that is longer or shorter
+than T by more than its tolerance under both assumptions. A receiver that reads small amounts may
+not reopen its window (RFC 9293 §3.8.6.2.2), and then the write is blocked although the program
+reads.
 
-> [RFC 9112 §9.5] A client, server, or proxy MAY close the transport connection at any time.
-
-**Source:** product promise
-**Level:** MUST
-**Reading:** MUST-37 binds the TCP implementation, not the program that uses it. So TCP will
-never end a stalled direction by itself, and the program may. No RFC and no hazard demands this
-rule, because TUNNEL-16 already bounds the memory. It stands only on the promise in the product
-README. The promise there says "each destination write also has a deadline". A stall is visible to
-the proxy only when the kernel accepts no more bytes. Data that fits into kernel buffers is not
-a stalled write. The README names a limit: a receiver that reads very little may not reopen its
-window within T, because RFC 9293 §3.8.6.2.2 lets it wait for up to half its buffer.
-**Rule:** Given an open tunnel and T > 0, when side X reads nothing and the other side Y has sent
-so much that its own TCP accepts no more, then the proxy closes both connections, not earlier
-than T after X's last read, and at most T + G after the moment Y's TCP stopped accepting. This
-holds even if bytes flow from X to Y all the time. While X reads at least its whole receive
-buffer in every period of T/2, this rule does not close the tunnel.
-**Freedom:** Everything between these two cases. Undelivered data may be dropped. FIN or RST at
-the close.
-**Broken by:** The client uploads without pause and never reads. The upload restarts the shared
-clock each time, and the stalled download is never noticed.
-
-### TUNNEL-23 T = 0 switches both idle limits off, and no other clock ends an open tunnel
-
-> [RFC 9110 §9.3.6] blind forwarding of data, in both directions, until the tunnel is closed.
-
-**Source:** product promise
-**Level:** MUST
-**Reading:** The product promises that `-idle-timeout 0` disables the limit, and that an
-established tunnel is governed by `-idle-timeout` alone. So 0 does not mean "at once". R stops
-to matter when the final header section has arrived. There is no maximum age. A user who sets 0
-accepts that a vanished peer is noticed late or never.
-**Rule:** Given an open tunnel, when T = 0, then no period of silence and no stalled write makes
-the proxy close it. Given any T, then neither R nor the age of the tunnel makes the proxy close
-it. Shutdown is the only exception (TUNNEL-24).
-**Freedom:** The proxy may use TCP keep-alive. If the kernel then reports the peer as dead, that
-is an abort under TUNNEL-18.
-**Broken by:** R is 10 seconds and T is 5 minutes. The proxy sets R as a read limit on the
-upstream connection and forgets to remove it. The tunnel ends after 10 silent seconds.
-
-### TUNNEL-24 Shutdown admits no new tunnel and ends every open one within D
+### TUNNEL-17 After the signal to stop nothing is admitted, and at D everything has ended
 
 > [RFC 9112 §9.5] A client, server, or proxy MAY close the transport connection at any time.
 
-**Source:** hazard, with D from a product promise
+**Source:** product promise for the signal and D, hazard for the end
 **Level:** MUST
-**Reading:** A tunnel has no natural end, so a proxy that waits for its tunnels never stops. The
-harm: the service manager kills it later, with the data of all other exchanges. The product
-promises that shutdown starts on SIGINT or SIGTERM, that the proxy then stops accepting, that
-exchanges in progress may finish within D, and that later requests are not routed. The README
-does not say that a tunnel counts as such an exchange, nor what the default of D is. What a
-tunnel may do during D is Open question 6.
-**Rule:** Given open tunnels, when the proxy receives SIGINT or SIGTERM, then a CONNECT that
-arrives after that opens no tunnel and causes no contact with the far side. At most D + G after
-the signal, both connections of every tunnel are closed and the process has ended. Until its
-end, each tunnel obeys TUNNEL-13.
-**Freedom:** A CONNECT in progress at the signal may be finished or refused. The status of such a
-refusal. A late CONNECT may be refused with a response or by closing the connection. FIN or RST
-at the end of D. The effect of a second signal.
-**Broken by:** An SSH session through the tunnel never ends. The proxy waits for it after
-SIGTERM, long after D.
+**Reading:** The README promises that requests in flight "can finish within `-drain-timeout`", and
+that requests read after shutdown starts are not routed, "including requests buffered on the client
+connection". A tunnel has no natural end. If it could outlast D, the service manager would kill the
+process, with everything else that is still in progress. An open tunnel is an exchange in flight, so
+it goes on until D.
+**Rule:**
 
-## Release
+- Always: after SIGINT or SIGTERM no request is admitted. A commit made before or after the signal
+  stands. The signal itself ends no open tunnel.
+- In the end: a CONNECT admitted before the signal either goes on as if there were no signal, or is
+  refused before the commit. When D has passed since the signal, the proxy closes every connection
+  at once, and the process has ended. No other clock and no final drain extends D.
+- Released by: nothing.
 
-### TUNNEL-25 After a tunnel neither connection carries HTTP again, and nothing of it remains
+**Freedom:** The choice for a request that is admitted but not committed. A request that is not
+admitted gets a refusal or a close without an answer. For a tunnel, FIN or RST at D. An end of the
+process before D when no exchange is left. The effect of a second signal.
+**Broken by:** An SSH session through the tunnel never ends. The proxy waits for it long after D,
+and is killed.
+**Undecided:** A CONNECT whose last header byte arrives within the test's tolerance of the signal. A
+process that ends later than D by less than the tolerance.
 
-> [RFC 9110 §9.3.6] the intermediary MUST attempt to send any outstanding data that came from the closed side to the other side, close both connections, and then discard any remaining data left undelivered.
+### TUNNEL-18 Nothing of an exchange is left, and no connection of a tunnel is used again
 
 > [RFC 9112 §9.2] If a client receives data on a connection that doesn't have outstanding requests, the client MUST NOT consider that data to be a valid response;
 
-**Source:** RFC
+> [RFC 9112 §6.3] Any 2xx (Successful) response to a CONNECT request implies that the connection will become a tunnel immediately after the empty line that concludes the header fields.
+
+**Source:** RFC, hazard for the leak
 **Level:** MUST
-**Reading:** "Close both connections" leaves nothing to reuse. After the 2xx every byte on either
-connection is tunnel data. If the proxy went back to HTTP, tunnel data could become a request
-with the user's credentials, or an answer to another client. "Nothing remains" is visible as
-capacity: a leak shows when tunnels follow each other in large numbers.
-**Rule:** Given a tunnel that opened, when it has ended for any reason, then both connections are
-closed, and no byte received on either is ever treated as an HTTP message. No later request is
-sent on that upstream connection. Given a limit of N open files for the process, when many more
-than N tunnels are opened and ended one after another, by FIN, by abort and by idle limit, then
-the last one works like the first.
-**Freedom:** TIME-WAIT and orphaned connections in the kernel. Memory kept for reuse, if it does
-not grow with the number of past tunnels.
-**Broken by:** The upstream's 200 had `Content-Length: 0`. The proxy sees a complete response,
-puts the upstream connection back into its pool, and sends another client's request into the
-tunnel.
+**Reading:** After an agreement every byte on the upstream connection is tunnel data. If that
+connection returned to a pool, tunnel data could become an answer to another client, and another
+client's request could enter a tunnel. An upstream connection with an unanswered CONNECT is no
+better, because its agreement can still come. Only a refusal or a challenge that was read to its end
+leaves a clean connection.
+**Rule:**
+
+- Always: after an exchange the proxy keeps the upstream connection only if the upstream proxy
+  refused or challenged the last CONNECT on it, the proxy has read that answer to its end, and the
+  answer lets the connection persist. The proxy closes every other connection of the exchange. No
+  byte of a tunnel is ever read as an HTTP message.
+- In the end: every exchange is done, and what it used is free for the next one.
+- "In the end" holds under the conditions of TUNNEL-6, 9, 14, 15, 16 and 17. With R = 0 a silent
+  upstream proxy, and with T = 0 a silent tunnel, can keep an exchange until D.
+
+**Freedom:** Memory kept for reuse, if it does not grow with the number of past exchanges.
+**Broken by:** The upstream's 200 had `Content-Length: 0`. The proxy sees a complete response, puts
+the connection back into its pool, and sends another client's request into the tunnel.
+**Undecided:** A connection that the proxy closed can stay in the kernel for a while (TIME-WAIT,
+unsent data). A test looks for a leak by many exchanges one after the other, with a limit on open
+files far above what is in use at one time, and with ports to spare.
 
 ## Open questions
 
-**1. What does the client see when the upstream proxy still answers 407 (TUNNEL-6)?**
-Reading A: pass the 407 on with the upstream's `Proxy-Authenticate`. RFC 9110 §7.6 expects
-messages to be forwarded, and the client sees the true cause.
-Reading B: answer 502. RFC 9110 §11.7.1 says that the challenge applies "only to the next
-outbound client", which is this proxy, and only this proxy has credentials.
-*Recommendation: B, with a `Proxy-Status` that names the upstream's 407 (`received-status`).* A
-passed-on 407 makes a browser ask the user for a password that this proxy will not use, and the
-password crosses the local link. Until this is decided a test accepts 407 and 502.
+**1. What are C, F and the number of CONNECTs?** The rules use 30 s, 5 s and 2. All three are
+proposed. F has a price: a client that pauses for longer than F at the moment the far side aborts
+loses what the proxy still holds for it, at most B bytes. *Recommendation: 30 s, 5 s, 2, and name
+them in the README.*
 
-**2. How long may a connection attempt take (TUNNEL-8)?**
-RFC 9293 §3.8.3 makes TCP try for at least 3 minutes and lets the application give up sooner.
-The product README gives no limit and no flag. *Recommendation: promise a fixed 30 seconds for
-the whole attempt, name resolution and TLS included, and write it in the README.* Until then a
-test can check only that the 504 comes at last, and may wait 5 minutes.
+**2. What is the default of `-drain-timeout`, and what does 0 mean?** The README names the flag and
+gives neither. TUNNEL-17 holds for any D. *Recommendation: PROMISE-T4.*
 
-**3. Is a CONNECT with declared content refused (TUNNEL-10)?**
-For valid framing both answers conform. *Recommendation: refuse with 400 when `Transfer-Encoding` is present or
-`Content-Length` is not `0`. Accept `Content-Length: 0`, which says the truth.* A refusal is the
-only answer that cannot differ from the upstream's view.
+**3. How is the number of connections limited?** The README does not mention `-max-conns`. Without a
+documented limit a client can keep any number of half-closed tunnels alive with little traffic.
+*Recommendation: PROMISE-T3.*
 
-**4. How is an end of sending passed on over TLS to the upstream proxy (TUNNEL-17)?**
-In TLS 1.3 a `close_notify` closes one direction. RFC 8446 §6.1 says that older versions required
-the peer to answer by "discarding pending writes". With TLS 1.2 the passed-on end can thus
-destroy the answer that TUNNEL-17 protects. *Recommendation: send `close_notify` at once with
-TLS 1.3. With TLS 1.2, hold it back until the upstream has ended its sending or the tunnel ends.*
-The cost is that a target behind TLS 1.2 does not see the end of sending. Until this is decided,
-tests of TUNNEL-17 with TLS use version 1.3 only.
-
-**5. Does the living side get RST when the other side aborted (TUNNEL-18)?**
-With FIN, a receiver of unencrypted data without a length takes a broken transfer as complete.
-With RST, the receiver can lose the data that RFC 9110 §9.3.6 wants delivered (RFC 9112 §9.6).
-*Recommendation: allow both. Prefer to deliver the data and then to send FIN, because delivery has
-a MUST and the signal has no keyword.* Protocols that need to know carry their own end mark, as
-TLS does.
-
-**6. Do open tunnels keep relaying during D (TUNNEL-24)?**
-Reading A: a tunnel is a "request in flight" and relays until it ends or D is over.
-Reading B: the exchange was over with the 2xx, so tunnels are closed at the signal.
-*Recommendation: A.* It loses no data that B would save, and it costs at most D. The README must
-then say so, and must state the default of `-drain-timeout`, which it does not mention. Until
-this is decided a test accepts an end at any time from the signal to D + G.
-
-**7. Does a slow trickle of header bytes hold a CONNECT open for ever (TUNNEL-8)?**
-The product promises that every byte restarts R. An upstream that sends one byte before each end
-of R can hold the client for as long as the limit on the header size allows.
-*Recommendation: keep the promise, and add a separate limit on the whole wait for a final header
-section only with a flag of its own.* The upstream is chosen by the user, so the harm is small.
+**4. Two sentences are missing in the README.** "The rule for an invalid `Content-Length` does not
+apply to a 2xx to CONNECT" (TUNNEL-5). "With TLS 1.2 to the upstream proxy, the target does not
+learn that the client has ended its sending" (TUNNEL-14). A program that sends all its input, ends
+its sending and only then expects an answer hangs there until T.
 
 ## State and events
 
-A model needs one record for each tunnel. Time appears only as the expiry of a named clock. Bytes
-need no values, only positions in a stream.
+One record for each exchange `e`. Directions are `up` (client to far side) and `down`. Time appears
+only as clocks that expire.
 
-**Phase of the tunnel**
+**A byte** is a triple `<<exchange, direction, position>>`. Positions count from 1, after the empty
+line of the CONNECT (`up`), after the empty line of the agreement (`down`, upstream mode) or from
+the first byte of the target (`down`, direct mode). A stream is a sequence of such triples, so a
+repeat, a gap, a swap or a byte of another tunnel is visible in the state.
 
-| Phase | Meaning |
-| --- | --- |
-| `Checking` | The CONNECT header section is complete. Nobody has been contacted. |
-| `Reaching` | A connection attempt, a CONNECT to the upstream, or its answer is pending. |
-| `Open` | A 2xx is decided. Its header section is the first item for the client. |
-| `Ending` | One side is gone, or a limit or D has expired. Last data is being delivered. |
-| `Refused` | A refusal is decided. It is being sent, then the client connection closes. |
-| `Done` | Both connections are closed. This is the only final phase. |
-
-There is no way from `Refused` to `Open`, and none from `Open` or `Ending` to `Refused`.
-
-**Variables for each direction** (client to far side, and back)
+**Variables of an exchange**
 
 | Variable | Values |
 | --- | --- |
-| `sent`, `held`, `delivered` | Sequences or counters. `delivered` followed by `held` is a prefix of `sent`. `held` is bounded. |
-| `sending` | `open`, `ended` (FIN seen), `gone` (abort seen) |
-| `endPassed` | Whether the end of sending was passed on. True only if `sending` is `ended` and `held` is empty. |
-| `reading` | Whether the receiver reads now |
-| `stall` | Clock for a write without progress. It runs only while `held` is not empty and `reading` is false. |
+| `mode`, `link` | `direct`, `upstream`; `plain`, `tls12`, `tls13` |
+| `phase` | `new`, `reaching`, `open`, `refusing`, `draining`, `done` |
+| `answer` | `none`, `success`, `refusal`. Set once, never changed |
+| `head` | the 2xx header section: `none`, `held`, `passed` |
+| `hop` | the current connection to the far side: `none`, `trying`, `asked`, `agreed`, `closed`, `kept` |
+| `asks` | CONNECTs sent: 0, 1, 2 |
+| `reply` | last whole header section read: `none`, `interim`, `agreement`, `challenge`, `refusal`, `unusable` |
+| `body` | the refusal: `none`, `arriving`, `whole`, `cut`; with `bodyHeld` true or false |
+| `clientOpen` | whether the proxy still has the client connection |
 
-**Variables for the tunnel**: the phase, the number of CONNECTs sent upstream (0 to 3), the reply
-to the client (none, 2xx, or a refusal with its status), one idle clock for both directions, and a
-flag for shutdown.
+**Variables of a direction** `d` of an exchange
 
-**Events that the environment controls**
+| Variable | Values |
+| --- | --- |
+| `sent[d]`, `received[d]`, `passed[d]`, `seen[d]` | streams: sent by the side, received by the proxy, passed on, arrived at the other side |
+| `room[d]` | whether the transport of the receiving side accepts a byte now. It is not the same as "the program reads" |
+| `ended[d]`, `endRead[d]`, `endPassed[d]`, `endSeen[d]` | history of the end of sending: sent, seen by the proxy, passed on, arrived. True for ever once true, also after a later abort |
+| `dropped[d]` | whether a release has discarded what was held. `held[d]` is `received[d]` without `passed[d]`, and empty if `dropped[d]` |
 
-- Client: sends CONNECT (valid, invalid target, forbidden port, declared content), sends bytes at
-  any time after it, ends sending, aborts, stops reading, reads again.
-- Far side: accepts, refuses or ignores the connection attempt. Sends a 2xx, 407, another
-  refusal, a malformed answer, or part of an answer. Then the same five actions as the client.
-- Clocks: R, T for idle, T for a stalled write, D, and the limit of a connection attempt expire.
-- Operator: sends SIGINT or SIGTERM.
+**Variables of a side** `s`: `gone[s]` (the proxy's TCP has reported the abort), `noticed[s]` (the
+proxy has seen the report).
 
-**Events that the implementation chooses** (each may happen at any moment when it is enabled, but
-if it stays enabled it must happen within G)
+**Clocks**, each `off`, `running` or `expired`: `connect` (C), `answerWait` (R), `idle` (T),
+`write[d]` (T), `bodyWait` (F), `drain` (F). For the whole process: `stop` (true or false) and
+`deadline` (D).
 
-- Contact the far side. Send the CONNECT. Repeat it after a 407 while the count is below 3.
-- Send the 2xx header section. Send a refusal.
-- Move bytes from `sent` to `held`, in any amount that the bound allows. Move bytes from `held`
-  to `delivered`, in any amount.
-- Pass on an end of sending.
-- Enter `Ending`, discard data that can no longer be delivered, close either connection.
-- Close with FIN or with RST where the Freedom of a rule permits both.
+**Phases**
 
-**Properties to check**
+| From | To | On |
+| --- | --- | --- |
+| `new` | `reaching` | Admit, if `stop` is false and TUNNEL-1 to 3 pass |
+| `new`, `reaching` | `refusing` | Refuse |
+| `reaching` | `open` | Commit |
+| `open` | `draining` | an abort is noticed, or both directions are over after a TLS 1.2 end |
+| `open` | `done` | both ends passed on, both sides gone, T, D |
+| `refusing` | `draining` | the last byte of the refusal is passed on |
+| `refusing` | `done` | the refusal is given up, D |
+| `new`, `reaching`, `refusing`, `draining` | `done` | client gone; drain over; D |
 
-- Safety: the prefix relation of TUNNEL-13; no 2xx before the far side agreed (3); no early byte
-  at the far side before its 2xx (11); no processing after a refusal (9); no `endPassed` with data
-  in `held` (17); at most 3 CONNECTs (6); bounded `held` (16); no HTTP after `Open` (25).
-- Liveness, if the implementation's enabled events happen: `held` drains while the receiver reads,
-  whatever the other direction does (14, 15); a FIN arrives (17); `Done` is reached after an
-  abort, after two ends of sending, after T, and after D (18, 21, 22, 24).
-- Absence of a false end: with T = 0, no shutdown, no abort, and `sending` still `open` in at least
-  one direction, the phase stays `Open` (17, 23).
+`draining` belongs to one connection. The other one is already closed or kept.
+
+**Events of the environment**
+
+| Event | Visible at a socket |
+| --- | --- |
+| Client sends a CONNECT, sends a byte, ends its sending, resets | yes, at the client. That it arrived at the proxy is hidden |
+| Far side accepts or refuses the connection attempt | yes, at the far side |
+| Far side ignores the attempt | hidden. Only the time that passes shows it |
+| Upstream proxy sends an interim response, an agreement, a challenge, a refusal or a part of one, an unusable answer | yes, at the upstream proxy |
+| Far side sends a byte, ends its sending, resets | yes, at the far side |
+| A side reads, or stops to read | yes, in the test program |
+| `room[d]` becomes true | hidden. It can become true without a read by the program |
+| TCP reports an abort to the proxy | hidden |
+| A clock expires | hidden |
+| SIGINT or SIGTERM | yes, to whoever sends it. Its handling is hidden |
+
+**Events of the implementation**
+
+| Event | Condition | Visible at a socket |
+| --- | --- | --- |
+| Admit | `new`, request passes, no `stop` | hidden |
+| Contact | `reaching`, `hop` is `none` | yes, a connection at the far side |
+| Ask | `asks` is 0, or `asks` is 1 and `reply` is `challenge` | yes, a CONNECT at the upstream proxy |
+| Commit | `hop` is `agreed`, `answer` is `none` | hidden. Shown by the first byte of the 2xx at the client, or by a client byte at the far side |
+| Refuse | not admitted, or a cause of TUNNEL-6, or the upstream's refusal; `answer` is `none` | hidden. Shown by the first byte of the refusal |
+| Pass the header section, or a part of the refusal | `room[down]` | yes, at the client |
+| Receive(d) | bytes have arrived, and fewer than B are held | hidden |
+| Pass(d) | `phase` is `open` or `draining`, `held[d]` not empty, `room[d]`, and for `down` `head` is `passed` | yes, at the other side |
+| PassEnd(d) | `endRead[d]`, `held[d]` empty, and not (`d` is `up`, `link` is `tls12`, `endRead[down]` false) | yes, FIN or `close_notify` |
+| Notice(s) | `gone[s]` | hidden |
+| StartDrain, Discard | see TUNNEL-8, 14, 15 | hidden, except for the end of sending |
+| Close | see TUNNEL-9, 14 to 18 | FIN and RST are visible. A close after FIN is not, except by a RST for later bytes |
+
+**Safety** (**Always**)
+
+- `seen[d]` is a prefix of `passed[d]`, `passed[d]` of `received[d]`, `received[d]` of `sent[d]`.
+  Every byte in them has this `e` and this `d` (11).
+- `answer = "success"` implies that the far side agreed to this request before. `answer` is written
+  once (4). `head = "passed"` implies `answer = "success"`.
+- `passed["up"]` is empty unless `answer = "success"`. `seen["down"]` is empty unless `head =
+  "passed"` (10, 11).
+- `asks <= 2`, and `asks = 2` implies that the first was answered by a challenge (7).
+- No contact and no Admit for a CONNECT that fails TUNNEL-1 to 3, and none for bytes after a refusal
+  (1, 2, 3, 4, 8).
+- `endPassed[d]` while `open` implies `endRead[d]` and `passed[d] = received[d]`. A later abort does
+  not make this false, because `endRead[d]` is history (14).
+- `held[d]` has at most B bytes (13).
+- The client gets a mark of completeness only if `body = "whole"` or the proxy made the refusal (9).
+- `open` ends only by both ends passed on, a TLS 1.2 end, an abort, T or D (14, 15, 16, 17).
+- `idle` expires only after T without Receive or Pass. `write[d]` expires only after T with
+  something held for that side and no Pass there (16).
+- `hop = "kept"` implies that `reply` is `refusal` or `challenge` and was read to its end (18).
+- After `done` no event of `e` is enabled (18).
+
+**Progress** (**In the end**). WF is weak fairness: a step that stays enabled is taken. The clocks
+need WF of time itself, or they never expire. WF is enough for Pass(d): once there is room, it stays
+until the proxy uses it or the side is gone. Nothing here needs strong fairness.
+
+| Property | Condition | Fairness |
+| --- | --- | --- |
+| An admitted request leads to `answer` or `done` (4, 6) | R > 0 and the upstream proxy does not send bytes for ever without a final answer; or it answers or ends; or D | WF of Contact, Ask, Commit, Refuse, `connect`, `answerWait` |
+| Agreement leads to `success` or `done` (4) | no stop, no abort before the commit | WF of Commit |
+| Arrived bytes with nothing held in `d` lead to Receive(d) (12) | `open`, no release | WF of Receive(d) for each `d` by itself |
+| A held byte leads to Pass(d) or `dropped[d]` (12) | the side makes room again and again, or T > 0, or D | WF of Pass(d) for each `d` by itself, and of `write[d]` |
+| `endRead[d]` leads to `endPassed[d]` or `done` (14) | as for a held byte; for `up` with TLS 1.2 also `endRead["down"]` | WF of PassEnd(d) |
+| Both ends sent lead to `done` (14) | both sides make room again and again, or T > 0, or D | WF of all relay steps and Close |
+| `gone[s]` leads to `done` (15) | none | WF of Notice, Pass, Discard, Close, `drain` |
+| A refusal leads to `done` (8, 9) | the upstream's refusal ends or is cut, or R > 0 and it does not trickle for ever, or D | WF of passing the refusal, StartDrain, Close, `answerWait`, `bodyWait`, `drain` |
+| No progress leads to `done` (16) | T > 0 | WF of `idle`, `write[d]`, Close |
+| `stop` leads to `done` for every `e`, and to the end of the process (17) | none | WF of `deadline`, Close |
+
+Fairness for one relay step taken as a whole is not enough. It would allow a proxy that always
+serves `up` and never `down`.
+
+**Never too early.** With `open`, T = 0, no `stop`, no abort, and at least one direction without an
+`endPassed`, the phase stays `open`, except after a TLS 1.2 end. This rejects a proxy that closes
+both connections on the first FIN.
+
+## Walks
+
+- (a) **Both sides end while data waits both ways.** Each direction passes on its held bytes and
+  then its own end. The second end closes both connections. If one side takes nothing, its write
+  clock ends the tunnel at T. With T = 0 it waits for room or D (12, 14, 16). Holds.
+- (b) **One side resets, the other does not read, T = 0.** The proxy notices the abort although its
+  buffer is full. It tries to deliver, and closes the other connection at the latest F after the
+  abort (15). Holds.
+- (c) **The client ends its sending before the 2xx.** Not an abort. The commit follows, the client
+  gets the 2xx, the far side gets the early bytes and then the end, and the answer flows back (10,
+  14). Holds. With TLS 1.2 the end stays with the proxy.
+- (d) **Early bytes and then a refusal.** Nobody gets the bytes. The client gets the whole refusal
+  and FIN, because the proxy reads and discards for up to F before it closes (8, 10). Holds.
+- (e) **The client ends its sending, the target answers after 10 s.** The end reaches the target at
+  once. The answer reaches the client if T is 0 or more than 10 s. After a shorter T the tunnel is
+  closed, and that is right (14, 16). Holds.
+- (f) **One side reads nothing while the other direction is busy.** The busy direction goes on. When
+  the proxy cannot pass on a held byte for T, both connections are closed. With T = 0 the busy
+  direction goes on without limit, and at most B bytes are held (12, 13, 16). Holds.
+- (g) **The signal comes while the CONNECT is upstream, then the 200.** Either the proxy commits,
+  and the tunnel runs until D. Or it has refused with 503 before that, and closes the upstream
+  connection, because an unread agreement makes it unfit to keep (4, 6, 17, 18). Holds, two
+  outcomes.
+- (h) **2xx, banner and FIN in one segment.** The header section is the agreement, the banner has
+  the positions from 1, and FIN is the end after them. The client gets the 2xx, the banner, then the
+  end, and may still send (5, 11, 14). With TLS 1.2 it may not. With TLS and a bare FIN the abort
+  may come before the commit, and then 502 is right as well (6, 15). Holds.
+- (i) **Several 103, then a 407 with a body.** The 103s decide nothing, and each restarts R. The 407
+  allows one more CONNECT, on the same connection only after its body is read. A second 407 gives
+  502 with `received-status=407` and no challenge (5, 6, 7). Holds.
+- (j) **The client aborts, the upstream says nothing, R = 0.** The proxy closes both connections at
+  once and waits for no clock (15). Holds. If the client gives up with FIN, it looks like (c), and
+  with R = 0 the exchange stays until the upstream proxy speaks or ends, or until D.
+- (k) **The client waits for the end of a refusal without a length.** The proxy ends its own sending
+  right after the last byte and does not wait for the client (8). If the body was cut, the client
+  gets a reset and not FIN (9). Holds.
+
+## Proposed promises
+
+C, F and the limit of two CONNECTs already stand in the rules, marked as proposed. They are not
+repeated here. The headings have four `#`, because `check-quotes.py` takes three for a rule.
+
+#### PROMISE-T1 A tunnel that was cut never looks like one that ended normally
+
+**Today:** After an abort, at T and at D the proxy may end the living side's connection with FIN or
+with a reset (Freedom of TUNNEL-15, 16 and 17). FIN is also the sign of a normal end.
+**Gain:** A program that reads unencrypted data until the end cannot take half a file for the whole
+one. The reset is better than FIN because it is what the program would have got without the proxy.
+**Cost:** A receiver may lose bytes that its TCP has acknowledged and that it has not read, because
+RFC 9293 §3.10.7.4 lets TCP flush its queues on a RST. FIN does not have this price, but its error
+is silent, and this one is not. At T and at D the proxy must reset only after the other TCP has
+acknowledged what was passed on, or after waiting at most F, and not beyond D. Clients see
+"connection reset" where some saw an ordinary end. No new flag. It changes CONNECT behaviour, so the
+owner has to decide whether it is a breaking change.
+**Advice:** adopt
+
+#### PROMISE-T2 A CONNECT is answered or refused within a time that you can set, whatever the upstream proxy sends
+
+**Today:** Every byte restarts R, 1xx responses included (TUNNEL-6). An upstream proxy that sends
+one byte before each end of R keeps a client waiting without limit. With R = 0 silence is enough.
+**Gain:** No client hangs before its tunnel exists. The operator has one number for "how long can
+this take".
+**Cost:** One more clock and one new flag, for example `-connect-timeout`, default 10 minutes, 0 is
+off. An upstream proxy that asks a person for approval and sends 1xx responses for longer would now
+fail with 504. A new flag is a minor version.
+**Advice:** adopt with a flag
+
+#### PROMISE-T3 The proxy never serves more than a documented number of connections, and says so when it is full
+
+**Today:** The README names no limit. A half-closed tunnel with little traffic lives without limit
+(TUNNEL-14, 16). B limits one direction, but nothing documented limits their number (TUNNEL-13).
+**Gain:** A runaway program cannot use up file descriptors and memory for everybody else. With B in
+the README too, the operator can compute the memory that the proxy needs.
+**Cost:** The README must describe `-max-conns`: its default, that half-closed tunnels and
+connections in final drain count, and whether a client above the limit waits or gets 503. A 503 is
+better, because a client that waits cannot tell a full proxy from a dead one. If the flag exists
+with this behaviour, it is only documentation. A lower default is a breaking change.
+**Advice:** adopt
+
+#### PROMISE-T4 After a signal to stop, open tunnels and CONNECTs in progress go on until `-drain-timeout`, which is N seconds by default
+
+**Today:** A CONNECT that is admitted and not yet committed may be refused (Freedom of TUNNEL-17).
+The README does not say that tunnels count as requests in flight, nor what the default is.
+**Gain:** A restart does not refuse a client whose tunnel was a moment from ready. The operator can
+set the service manager's own limit above D and never sees a kill.
+**Cost:** The implementation loses the shortcut of dropping what is not committed. No new flag. Not
+a breaking change if the default stays as it is.
+**Advice:** adopt
+
+#### PROMISE-T5 The log says for every tunnel why it ended and how many bytes went each way
+
+**Today:** The rules say nothing. After the 2xx the proxy has no voice towards the client
+(TUNNEL-11), so T, D, F and an abort by the far side look alike there.
+**Gain:** "Why did my connection drop?" has an answer: idle, blocked write, client, far side, or
+stop.
+**Cost:** One more JSON line for each tunnel. The log is part of the public contract, so its field
+names become fixed. The line holds the target that the log of CONNECT attempts may already hold, no
+content and no token. A minor version.
+**Advice:** adopt
+
+#### PROMISE-T6 Every CONNECT to the upstream proxy uses a new connection
+
+**Today:** The proxy may use an idle upstream connection (TUNNEL-4). If the upstream proxy closes it
+at that moment, TUNNEL-7 forbids a second try, and the client gets 502.
+**Gain:** A 502 `connection_terminated` that comes only from a stale connection goes away. A tunnel
+uses up its connection anyway, so reuse saves one handshake at most.
+**Cost:** One TCP handshake, and one TLS handshake if used, for a CONNECT that could have found an
+idle connection. The second CONNECT after a 407 may stay on the first connection, because that one
+is not idle. No flag, not a breaking change.
+**Advice:** adopt
+
+#### PROMISE-T7 If the upstream proxy rejects a token, the proxy tries exactly once more with a new one
+
+**Today:** The proxy may leave a 407 unanswered (Freedom of TUNNEL-7).
+**Gain:** A ticket that became invalid between two requests costs the user nothing visible.
+**Cost:** One more request to the upstream proxy when the user really has no right to it. The new
+token must stay under the rules that protect the account from a lockout: if it needs a login that
+they forbid, there is no second try. No flag, not a breaking change.
+**Advice:** adopt
+
+#### PROMISE-T8 Every refused CONNECT says who refused it, this proxy or the upstream proxy
+
+**Today:** A refusal made here has `Proxy-Status` (TUNNEL-6). A refusal passed on need not name its
+origin (TUNNEL-9).
+**Gain:** With a 403 the user knows whether to change `-connect-ports` or to call the network team.
+**Cost:** One field on refusals passed on, for example `Proxy-Status: spnego-proxy;
+received-status=403`, after the entries that are already there. An added header is a minor version.
+**Advice:** adopt
+
+#### PROMISE-T9 A peer that vanished is noticed within a few minutes, even with `-idle-timeout 0`
+
+**Today:** TCP keep-alive is allowed and not promised (Freedom of TUNNEL-16). With T = 0 a laptop
+that lost its network leaves its tunnels open until D.
+**Gain:** `-idle-timeout 0` becomes safe for people with long silent sessions.
+**Cost:** RFC 9293 §3.8.4 leaves keep-alive off by default, so the proxy must switch it on for both
+connections. Probes wake sleeping devices. A tunnel that would have survived a long network failure
+in silence ends. With T of 5 minutes there is little to gain. No flag, but the README names the
+time.
+**Advice:** adopt for T = 0, leave free otherwise
+
+**Leave free**
+
+- The value of B: a fixed number would forbid larger buffers on fast links and transfer inside the
+  kernel.
+- How many early client bytes are read before the commit: the client sees no difference.
+- Whether the upstream connection is kept after a refusal: safe either way under TUNNEL-18.
+- A limit for half-closed tunnels or for the age of a tunnel: it would cut legitimate long
+  downloads.
+- A client that gives up with FIN before the answer: to treat it as gone would break walk (c).
+- The effect of a second signal: the service manager can already kill the process.
+- An exact time for passing on a short message: it depends on the machine, and a number would be
+  false on some.

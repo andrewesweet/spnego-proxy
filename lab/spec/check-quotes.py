@@ -16,7 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 HEAD = re.compile(r"^\[RFC (\d+) §([\d.]+|[A-Z](?:\.\d+)*)\]\s*(.*)$")
 RULE = re.compile(r"^### ([A-Z][A-Z-]*-\d+)\b")
-FIELDS = ("Source", "Level", "Reading", "Rule", "Freedom", "Broken by")
+FIELDS = ("Source", "Level", "Reading", "Rule", "Freedom", "Broken by", "Undecided")
 # Page breaks of the older RFCs: a footer, a form feed and a running header.
 PAGE = re.compile(r"\n+[^\n]*\[Page \d+\]\s*(?:RFC ?\d+[^\n]*\n+)?|\f")
 # RFC 1122 indents its deeper headings. Elsewhere only headings start at the margin.
