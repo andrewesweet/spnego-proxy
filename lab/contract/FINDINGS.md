@@ -78,16 +78,11 @@ but absent on the direct path.
 
 ## Ruling-table points left unclear
 
-- **STD-E1 (TE+CL, request)**: the ruling says "CL removed or 400, then
-  connection closed". RFC 9112 §6.3 item 3 says such a message "ought to be
-  handled as an error" and an intermediary that forwards it MUST remove
-  Content-Length; item 4 requires 400 + connection close only when the final
-  Transfer-Encoding coding is not chunked. RFC 9112 does not require closing
-  after a forwarded chunked TE+CL request. The lab keeps the binding ruling
-  (Go forwards with CL removed but leaves the connection open, so it FAILS);
-  clarify whether "then connection closed" is required for both branches.
+- **STD-E1 (TE+CL, request)**: settled. RFC 9112 §6.1 lets a server reject such a request or
+  process it by Transfer-Encoding alone, and adds that "the server MUST close the connection after
+  responding to such a request". So the close is required for both branches.
 - **Portless CONNECT (STD-D1, STD-D4, FEAT-NOPROXY-4)**: the ruling requires
   400 but does not specify a Proxy-Status token or body; the cases assert
   status 400 and no forward only.
-- **Open rows** remain open and are reported `NOT-COVERED`: upstream 407
-  (`STD-B3.open`) and connected upstream that never answers (`STD-L2.open`).
+- **Former open rows**: settled by the operator as `STD-B3.2` (an upstream 407 becomes a 502) and
+  `FEAT-LIMITS-4` (`-response-timeout`).
