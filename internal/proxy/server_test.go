@@ -512,7 +512,7 @@ func TestWriteResponseObservesCancellation(t *testing.T) {
 
 		response := testResponse()
 		defer func() { _ = response.Body.Close() }()
-		if err := s.writeResponse(response); err != nil {
+		if err := s.writeResponse(response, &responseConn{}); err != nil {
 			t.Fatalf("writeResponse: %v", err)
 		}
 		resp, err := http.ReadResponse(bufio.NewReader(strings.NewReader(conn.written.String())), nil)
@@ -534,7 +534,7 @@ func TestWriteResponseObservesCancellation(t *testing.T) {
 		response := testResponse()
 		defer func() { _ = response.Body.Close() }()
 		writeDone := make(chan error, 1)
-		go func() { writeDone <- s.writeResponse(response) }()
+		go func() { writeDone <- s.writeResponse(response, &responseConn{}) }()
 		<-conn.started
 		cancel()
 

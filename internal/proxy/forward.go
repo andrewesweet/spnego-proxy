@@ -404,7 +404,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 		return false
 	}
 
-	if err := s.writeResponse(resp); err != nil {
+	if err := s.writeResponse(resp, s.proxyConn); err != nil {
 		logForwardError(err, s.proxyConn.RemoteAddr(), s.conn.RemoteAddr())
 		return false
 	}
@@ -447,13 +447,13 @@ func (s *ClientSession) tunnelViaUpstream(req *http.Request) {
 // Shutdown is checked against the context before serialization, independently
 // of the idle-connection watcher. Do not hold s.mu across Write: cancellation
 // must not block on or alter a response whose serialization has already begun.
-func (s *ClientSession) writeResponse(resp *http.Response) error {
+func (s *ClientSession) writeResponse(resp *http.Response, server *responseConn) error {
 	select {
 	case <-s.ctx.Done():
 		resp.Close = true
 	default:
 	}
-	err := relayResponse(s.conn, resp)
+	err := relayResponse(s.conn, resp, server)
 	// Write has already closed the body when it succeeded; this close only
 	// releases it on the error path.
 	_ = resp.Body.Close()

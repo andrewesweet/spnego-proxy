@@ -28,6 +28,10 @@ type responseConn struct {
 	timeout time.Duration // 0 or less means no limit
 	expired bool          // used by the reading goroutine only
 
+	// beforeWait, if not nil, runs before each read of the socket. Like
+	// expired, it belongs to the reading goroutine.
+	beforeWait func() error
+
 	bodyExpected atomic.Bool               // the client may send, or is sending, the body
 	sentAt       atomic.Pointer[time.Time] // when the request had been sent; nil before that
 	aborted      atomic.Bool               // abortRead was called
@@ -40,6 +44,11 @@ func newResponseConn(conn net.Conn, timeout time.Duration) *responseConn {
 func (c *responseConn) Read(b []byte) (int, error) {
 	if c.expired {
 		return 0, errResponseTimeout
+	}
+	if c.beforeWait != nil {
+		if err := c.beforeWait(); err != nil {
+			return 0, err
+		}
 	}
 	if c.timeout <= 0 {
 		return c.Conn.Read(b)

@@ -212,7 +212,7 @@ func (s *ClientSession) relayDirect(req *http.Request, targetConn *responseConn,
 		writeHTTPError(s.conn, req, pe)
 		return false
 	}
-	if err := s.writeResponse(resp); err != nil {
+	if err := s.writeResponse(resp, targetConn); err != nil {
 		s.logDirectError("noproxy forward response", err, target)
 		return false
 	}
