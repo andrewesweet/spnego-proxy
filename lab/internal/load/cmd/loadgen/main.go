@@ -31,7 +31,7 @@ func main() {
 	var lead time.Duration
 	var maxLateness time.Duration
 
-	flag.StringVar(&mode, "mode", "S1", "S1|S2|S4|S5")
+	flag.StringVar(&mode, "mode", "S1", "S1|S2|S3|S4|S5|S6|S7")
 	flag.StringVar(&cfg.Target, "target", "", "proxy or upstream host:port")
 	flag.StringVar(&cfg.Host, "host", "any", "absolute-form Host authority for S1")
 	flag.StringVar(&cfg.ConnectHost, "connect-host", "echo:443", "CONNECT authority")
@@ -56,6 +56,16 @@ func main() {
 	flag.IntVar(&cfg.IdleTunnels, "idle", 0, "idle tunnel count (S5)")
 	flag.DurationVar(&hold, "hold", time.Second, "idle hold duration (S5)")
 	flag.IntVar(&cfg.ProbeSize, "probe", 0, "idle probe payload bytes (S5)")
+	flag.BoolVar(&cfg.Upload, "upload", false, "S3 direction: upload instead of download")
+	flag.IntVar(&cfg.SlowReaders, "slow-readers", 0, "slow readers beside S1 load (S6)")
+	flag.IntVar(&cfg.SlowRate, "slow-rate", 0, "bytes per second per slow reader (S6)")
+	flag.IntVar(&cfg.SlowBody, "slow-body", 0, "streamed body bytes per slow reader (S6)")
+	flag.DurationVar(&cfg.StepDuration, "step", 0, "S7 phase duration")
+	flag.DurationVar(&cfg.FinalDuration, "final", 0, "S7 recovery phase duration")
+	flag.Func("header", "field line added to every request (S1, S3, S6, S7); repeatable", func(h string) error {
+		cfg.Headers = append(cfg.Headers, h)
+		return nil
+	})
 	flag.StringVar(&outPath, "out", "", "optional path to also write the result JSON")
 	flag.Parse()
 

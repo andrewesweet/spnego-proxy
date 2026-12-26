@@ -973,6 +973,22 @@
   "go_deviates": null
  },
  {
+  "id": "STD-I3",
+  "gate": "wire",
+  "kind": "standard",
+  "source": "RFC 9112 §9.2",
+  "level": "MUST",
+  "statement": "Bytes that a server sends after a complete response, with no request outstanding, are never taken as the response to a later request.",
+  "stimulus": "On both the upstream-proxy and the noproxy direct route, the server answers the first request with a complete response and a second, unsolicited one in the same write. The client then sends another request on its persistent connection.",
+  "expect": "The unsolicited response never reaches the client. The second request gets its own response over a new connection, a 502, or a closed client connection.",
+  "go_tests": [],
+  "formal": null,
+  "blackbox": true,
+  "needs_kdc": true,
+  "priority": "P0",
+  "go_deviates": "Both routes keep the buffered reader across requests and read the extra response as the answer to the next one."
+ },
+ {
   "id": "STD-J1",
   "gate": "wire",
   "kind": "standard",

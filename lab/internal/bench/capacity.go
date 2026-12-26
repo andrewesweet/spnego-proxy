@@ -9,6 +9,7 @@ import (
 
 func (r *runner) capacityTrial(ctx context.Context, scenario string, c Contestant, budget int, mask string, rate float64, duration time.Duration, block int) (CapacityTrial, Row) {
 	var row Row
+	winStart := time.Now()
 	before := sampleOtherCPU()
 	switch scenario {
 	case "S1":
@@ -20,6 +21,7 @@ func (r *runner) capacityTrial(ctx context.Context, scenario string, c Contestan
 		invalidate(&row, "capacity search not defined for scenario")
 	}
 	row.OtherCPUCores = otherCores(before, sampleOtherCPU())
+	r.applyWindows(ctx, &row, winStart, time.Now())
 	if row.OtherCPUCores > maxOtherCores {
 		row.Discarded = true
 	}
@@ -32,25 +34,27 @@ func (r *runner) capacityTrial(ctx context.Context, scenario string, c Contestan
 		reason = fmt.Sprintf("p99 %.3f ms >= 10 ms", p99)
 	}
 	tr := CapacityTrial{
-		Scenario:      scenario,
-		Contestant:    c.Name,
-		Block:         block,
-		Rate:          rate,
-		Pass:          pass,
-		Reason:        reason,
-		P99Ms:         p99,
-		P50Ms:         row.Metrics["p50_ms"],
-		Success:       row.GeneratorCount,
-		Scheduled:     row.Scheduled,
-		Errors:        row.Errors.Total,
-		Missed:        row.Missed,
-		Unfinished:    row.Unfinished,
-		Duration:      row.WallSeconds,
-		GenCPUShare:   row.GenCPUShare,
-		UpstreamShare: row.UpstreamShare,
-		ProxyCPUShare: row.ProxyCPUShare,
-		OtherCPUCores: row.OtherCPUCores,
-		Discarded:     row.Discarded,
+		Scenario:            scenario,
+		Contestant:          c.Name,
+		Block:               block,
+		Rate:                rate,
+		Pass:                pass,
+		Reason:              reason,
+		P99Ms:               p99,
+		P50Ms:               row.Metrics["p50_ms"],
+		Success:             row.GeneratorCount,
+		Scheduled:           row.Scheduled,
+		Errors:              row.Errors.Total,
+		Missed:              row.Missed,
+		Unfinished:          row.Unfinished,
+		Duration:            row.WallSeconds,
+		GenCPUShare:         row.GenCPUShare,
+		UpstreamShare:       row.UpstreamShare,
+		ProxyCPUShare:       row.ProxyCPUShare,
+		OtherCPUCores:       row.OtherCPUCores,
+		WindowsOtherCores:   row.WindowsOtherCores,
+		WindowsMinFreeBytes: row.WindowsMinFreeBytes,
+		Discarded:           row.Discarded,
 	}
 	return tr, row
 }
