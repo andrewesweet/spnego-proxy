@@ -325,6 +325,19 @@ downloaded but not compiled, and that includes the standard library of Go:
 
 Blood's and Rust's binaries load libkrb5 from the system, and Blood's also loads OpenSSL.
 
+Bravo, the same source built for x86-64-v2, 12 blocks, one core, medians; ratios with a bootstrap 95 % interval:
+
+| Metric | Go | Rust | Blood | Rust/Go | Blood/Go | Blood/Rust |
+|---|---:|---:|---:|---|---|---|
+| Start to first 200, ms | 19.8 | 60.2 | 16.5 | 3.04 [3.01, 3.07] | 0.84 [0.82, 0.85] | 0.28 [0.27, 0.28] |
+| CPU s per 1k requests (S1, 1,500 req/s) | 0.292 | 0.079 | 0.081 | 0.27 [0.26, 0.28] | 0.28 [0.27, 0.29] | 1.04 [1.03, 1.04] |
+| CPU ms per tunnel (S2, 400/s) | 0.62 | 0.44 | 0.53 | 0.73 [0.70, 0.74] | 0.85 [0.76, 0.94] | 1.23 [1.12, 1.30] |
+| CPU s per GiB of tunnel (S4, 1 GiB) | 1.04 | 1.11 | 0.82 | 1.07 [1.05, 1.11] | 0.78 [0.78, 0.79] | 0.73 [0.71, 0.75] |
+
+Rust starts late because its TLS library, aws-lc, gathers timing-jitter entropy first: the `jent_*`
+functions lead a profile of its start. On the laptop the start-up medians were 39, 44 and 42 ms.
+Rust and Blood change places in S1 and S2 between the two machines, so neither leads on CPU there.
+
 ## U7. What each language's tools catch
 
 - [ ] Depends on: U6.
