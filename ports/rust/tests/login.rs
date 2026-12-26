@@ -167,6 +167,19 @@ fn a_rejected_password_is_not_sent_again_until_the_password_file_changes() {
     assert_eq!(logins.load(Ordering::SeqCst), 2);
 }
 
+/// FEAT-AUTH-4: the limit is on the file as it is, before its line end is removed.
+#[test]
+fn a_password_file_over_the_limit_is_refused() {
+    let file = TempPassword::new(&"x".repeat(4096));
+    let path = file.path().display().to_string();
+    assert!(Secret::open(&path).is_ok());
+    for content in ["x".repeat(4097), "x".repeat(4096) + "\n", "\n".repeat(5000)] {
+        file.write(&content);
+        let error = Secret::open(&path).err().expect("too large");
+        assert!(error.contains("larger than 4096 bytes"), "{error}");
+    }
+}
+
 #[test]
 fn a_missing_password_file_gives_an_error_without_the_path_or_password() {
     let file = TempPassword::new("secret-value");
