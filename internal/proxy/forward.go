@@ -15,9 +15,9 @@ import (
 
 // validateRequest runs the per-request validation pipeline shared by
 // every iteration of the client-facing keep-alive loop (issue #215). It
-// performs, in order: Via loop detection, CONNECT port allowlist,
-// Max-Forwards decrement (with local response for the terminal case), and
-// hop-by-hop header sanitisation.
+// performs, in order: HTTP version and field name checks, Via loop detection,
+// CONNECT port allowlist, Max-Forwards decrement (with local response for the
+// terminal case), and hop-by-hop header sanitisation.
 //
 // Return values:
 //   - proceed=true, pe=nil      → forward the request.
@@ -29,6 +29,22 @@ import (
 // Noproxy matching and forwarding-header injection are NOT performed here;
 // they are caller-side routing decisions that vary by call site.
 func (s *ClientSession) validateRequest(req *http.Request) (proceed bool, pe *proxyError) {
+	// net/http also parses the HTTP/2 preface, "PRI * HTTP/2.0". This proxy
+	// speaks HTTP/1.x only.
+	if req.ProtoMajor != 1 {
+		slog.Warn("request is not HTTP/1.x", "proto", req.Proto, "client_addr", s.clientAddr, "method", req.Method)
+		return false, errHTTPRequestError
+	}
+
+	// RFC 9112 §5.1: net/http keeps a name with whitespace before the colon as
+	// an unknown field and drops it when it writes the request.
+	for name := range req.Header {
+		if strings.ContainsAny(name, " \t") {
+			slog.Warn("whitespace in a request field name", "field", name, "client_addr", s.clientAddr, "method", req.Method, "host", req.Host)
+			return false, errHTTPRequestError
+		}
+	}
+
 	// RFC 9110 §7.6.3: loop detection must run BEFORE sanitizeHopByHop so
 	// that a client sending "Connection: Via" cannot strip Via and bypass
 	// the check.
