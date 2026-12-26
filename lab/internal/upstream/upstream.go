@@ -27,6 +27,8 @@ const (
 	ViolConnectOnUsed   = "connect_on_used_socket"
 	maxTokenSample      = 64
 	responseHeaderSpace = 512
+	streamChunk         = 256 * 1024
+	blockThreshold      = 25 * time.Millisecond
 )
 
 // Server is the fake upstream proxy.
@@ -53,6 +55,9 @@ type Server struct {
 	bytesIn  atomic.Int64
 	bytesOut atomic.Int64
 
+	blockedWrites atomic.Int64
+	blockedBodies atomic.Int64
+
 	vMissing atomic.Int64
 	vReused  atomic.Int64
 	vLate    atomic.Int64
@@ -66,6 +71,8 @@ type Stats struct {
 	Connects       int64
 	BytesIn        int64
 	BytesOut       int64
+	BlockedWrites  int64
+	BlockedBodies  int64
 	DistinctTokens int64
 	Violations     map[string]int64
 	TokenSample    []string
@@ -162,6 +169,8 @@ func (s *Server) Stats() Stats {
 		Connects:       s.connects.Load(),
 		BytesIn:        s.bytesIn.Load(),
 		BytesOut:       s.bytesOut.Load(),
+		BlockedWrites:  s.blockedWrites.Load(),
+		BlockedBodies:  s.blockedBodies.Load(),
 		DistinctTokens: s.tokens.count.Load(),
 		Violations:     make(map[string]int64),
 	}
@@ -423,6 +432,26 @@ func (s *Server) handle(c net.Conn) {
 		}
 
 		path, query := splitPath(target)
+		if bytes.HasPrefix(path, []byte("/stream/")) {
+			n, ok := parseLength(path[len("/stream/"):])
+			if !ok || n > 512<<20 {
+				if !writeSimple(c, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") {
+					return
+				}
+				return
+			}
+			state, ok := seedState(query)
+			if !ok {
+				state = s.secret ^ (s.seq.Add(1) * 0x9E3779B97F4A7C15)
+			}
+			if !s.serveStream(c, n, state, closeAfter) {
+				return
+			}
+			if closeAfter {
+				return
+			}
+			continue
+		}
 		if bytes.HasPrefix(path, []byte("/bytes/")) {
 			n, ok := parseLength(path[len("/bytes/"):])
 			if !ok || n > 512<<20 {
@@ -586,6 +615,90 @@ func (s *Server) serveBytes(c net.Conn, bufp *[]byte, n int, state uint64, close
 	*bufp = buf
 	s.bytesOut.Add(int64(n))
 	return true
+}
+
+// fillStreamRange fills dst with the deterministic stream pattern for
+// absolute offsets off..off+len(dst). It splits by absolute 8-byte block so a
+// slow reader can verify any slice of a body generated in pieces.
+func fillStreamRange(dst []byte, seed uint64, off int64) {
+	for i := 0; i < len(dst); {
+		pos := off + int64(i)
+		block := uint64(pos / 8)
+		x := seed + (block+1)*0x9E3779B97F4A7C15
+		z := x
+		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+		z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+		z ^= z >> 31
+		var word [8]byte
+		binary.LittleEndian.PutUint64(word[:], z)
+		n := copy(dst[i:], word[int(pos%8):])
+		i += n
+	}
+}
+
+func (s *Server) serveStream(c net.Conn, n int64, state uint64, closeAfter bool) bool {
+	hdr := make([]byte, 0, responseHeaderSpace)
+	hdr = append(hdr, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "...)
+	hdr = strconv.AppendInt(hdr, n, 10)
+	hdr = append(hdr, "\r\n"...)
+	if closeAfter {
+		hdr = append(hdr, "Connection: close\r\n"...)
+	}
+	hdr = append(hdr, "\r\n"...)
+	if !writeAll(c, hdr) {
+		return false
+	}
+	buf := make([]byte, streamChunk)
+	var marked atomic.Bool
+	var off int64
+	for off < n {
+		m := int64(len(buf))
+		if n-off < m {
+			m = n - off
+		}
+		fillStreamRange(buf[:m], state, off)
+		w, err := s.writeMonitored(c, buf[:m], &marked)
+		if w > 0 {
+			s.bytesOut.Add(int64(w))
+			off += int64(w)
+		}
+		if err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// writeMonitored counts a write as blocked once it has been in flight for
+// blockThreshold, and keeps counting while it stays blocked. A body response
+// whose write is still blocked at a snapshot therefore ticks during the run.
+func (s *Server) writeMonitored(c net.Conn, b []byte, body *atomic.Bool) (int, error) {
+	done := make(chan struct{})
+	go func() {
+		timer := time.NewTimer(blockThreshold)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			s.blockedWrites.Add(1)
+			if body.CompareAndSwap(false, true) {
+				s.blockedBodies.Add(1)
+			}
+			ticker := time.NewTicker(blockThreshold)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					s.blockedWrites.Add(1)
+				case <-done:
+					return
+				}
+			}
+		case <-done:
+		}
+	}()
+	n, err := writeCount(c, b)
+	close(done)
+	return n, err
 }
 
 func (s *Server) readBodyHash(br *bufio.Reader, ioBuf []byte, hasher hashWriter, length int64, hasCL bool) (*[32]byte, bool) {
