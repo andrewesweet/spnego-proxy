@@ -1,0 +1,60 @@
+package proxy
+
+import (
+	"bufio"
+	"io"
+	"net"
+	"net/textproto"
+	"slices"
+	"testing"
+	"time"
+)
+
+// TestUserAgentNotInvented checks that a request without User-Agent is
+// forwarded without one, and that the client's own value is kept.
+func TestUserAgentNotInvented(t *testing.T) {
+	for _, route := range []string{"upstream", "direct", "CONNECT"} {
+		for _, agent := range []string{"", "test-agent/1.0"} {
+			t.Run(route+"/"+agent, func(t *testing.T) {
+				got := make(chan []string, 1)
+				srv := startRawTCPServer(t, func(conn net.Conn) {
+					tp := textproto.NewReader(bufio.NewReader(conn))
+					if _, err := tp.ReadLine(); err != nil {
+						return
+					}
+					header, err := tp.ReadMIMEHeader()
+					if err != nil {
+						return
+					}
+					got <- header["User-Agent"]
+				})
+				cfg := defaultTestConfig(srv.Addr(), &stubTokenProvider{token: "test-token"})
+				if route == "direct" {
+					cfg.NoProxy = NewNoProxyMatcher("127.0.0.1")
+				}
+				addr, _, _ := startServeForTest(t, cfg, time.Second)
+				client := dialRawClient(t, addr)
+				line := "GET http://" + srv.Addr() + "/ HTTP/1.1\r\nHost: " + srv.Addr() + "\r\n"
+				if route == "CONNECT" {
+					line = "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n"
+				}
+				var want []string
+				if agent != "" {
+					line += "User-Agent: " + agent + "\r\n"
+					want = []string{agent}
+				}
+				if _, err := io.WriteString(client, line+"\r\n"); err != nil {
+					t.Fatalf("write request: %v", err)
+				}
+				select {
+				case agents := <-got:
+					if !slices.Equal(agents, want) {
+						t.Errorf("User-Agent = %q, want %q", agents, want)
+					}
+				case <-time.After(rawIOTimeout):
+					t.Fatal("the server received no request")
+				}
+			})
+		}
+	}
+}
