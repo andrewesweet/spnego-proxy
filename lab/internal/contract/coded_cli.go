@@ -3,7 +3,10 @@ package contract
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
@@ -20,6 +23,108 @@ type cliSpec struct {
 	stderrEmpty bool
 	stdout      string // exact if non-empty
 	check       func(cc *CaseContext, code int, out, errText string) error
+	helpFlags   []helpFlagCheck
+}
+
+type helpFlagCheck struct {
+	name     string
+	kind     string
+	value    string
+	duration time.Duration
+	integer  int64
+}
+
+// splitHelpFlags maps each flag to the lines of its help block. A line that
+// starts with spaces and -name opens a block; following lines belong to it
+// until the next flag line.
+func splitHelpFlags(text string) map[string]string {
+	re := regexp.MustCompile(`^[ \t]+-([A-Za-z0-9][A-Za-z0-9-]*)(?:[ \t]|$)`)
+	blocks := map[string]string{}
+	var cur string
+	var b strings.Builder
+	flush := func() {
+		if cur == "" {
+			return
+		}
+		if _, seen := blocks[cur]; !seen {
+			blocks[cur] = b.String()
+		}
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if m := re.FindStringSubmatch(line); m != nil {
+			flush()
+			cur = m[1]
+			b.Reset()
+			b.WriteString(line)
+			b.WriteByte('\n')
+			continue
+		}
+		if cur != "" {
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+	}
+	flush()
+	return blocks
+}
+
+func helpFlagDefault(block string) (string, bool) {
+	idx := strings.LastIndex(block, "(default ")
+	if idx < 0 {
+		return "", false
+	}
+	rest := block[idx+len("(default "):]
+	end := strings.IndexByte(rest, ')')
+	if end < 0 {
+		return "", false
+	}
+	return rest[:end], true
+}
+
+func checkHelpFlags(errText string, checks []helpFlagCheck) error {
+	blocks := splitHelpFlags(errText)
+	for _, want := range checks {
+		block, ok := blocks[want.name]
+		if !ok {
+			return fmt.Errorf("help: flag -%s has no block", want.name)
+		}
+		if want.kind == "present" {
+			continue
+		}
+		raw, ok := helpFlagDefault(block)
+		if !ok {
+			return fmt.Errorf("help -%s: no default shown in block:\n%s", want.name, block)
+		}
+		switch want.kind {
+		case "string":
+			got := raw
+			if unq, err := strconv.Unquote(raw); err == nil {
+				got = unq
+			}
+			if got != want.value {
+				return fmt.Errorf("help -%s: default %q, want %q (block:\n%s)", want.name, got, want.value, block)
+			}
+		case "int":
+			got, err := strconv.ParseInt(strings.Trim(raw, `"`), 10, 64)
+			if err != nil {
+				return fmt.Errorf("help -%s: default %q is not an int: %v", want.name, raw, err)
+			}
+			if got != want.integer {
+				return fmt.Errorf("help -%s: default %d, want %d", want.name, got, want.integer)
+			}
+		case "duration":
+			got, err := time.ParseDuration(strings.Trim(raw, `"`))
+			if err != nil {
+				return fmt.Errorf("help -%s: default %q is not a duration: %v", want.name, raw, err)
+			}
+			if got != want.duration {
+				return fmt.Errorf("help -%s: default %v, want %v (block:\n%s)", want.name, got, want.duration, block)
+			}
+		default:
+			return fmt.Errorf("help -%s: unknown check kind %q", want.name, want.kind)
+		}
+	}
+	return nil
 }
 
 func baseFlags(extra ...string) []string {
@@ -119,10 +224,14 @@ func registerCLISpecs() {
 		},
 		{
 			id: "cli-help", catalogue: "FEAT-CLI-26",
-			catches:     "help does not exit 0 with usage/version on stderr and empty stdout",
-			args:        func(cc *CaseContext) []string { return []string{"-h"} },
-			wantExit:    0,
-			contains:    []string{"spnego-proxy version", "Usage of spnego-proxy:", "-addr", "127.0.0.1:8080", "-proxy"},
+			catches:  "help does not exit 0 with usage/version on stderr and empty stdout",
+			args:     func(cc *CaseContext) []string { return []string{"-h"} },
+			wantExit: 0,
+			contains: []string{"spnego-proxy version", "Usage of spnego-proxy:"},
+			helpFlags: []helpFlagCheck{
+				{name: "addr", kind: "string", value: "127.0.0.1:8080"},
+				{name: "proxy", kind: "present"},
+			},
 			stdoutEmpty: true,
 		},
 		{
@@ -165,7 +274,9 @@ func registerCLISpecs() {
 			catches:  "-addr default or help output changed",
 			args:     func(cc *CaseContext) []string { return []string{"-h"} },
 			wantExit: 0,
-			contains: []string{"-addr", "127.0.0.1:8080"},
+			helpFlags: []helpFlagCheck{
+				{name: "addr", kind: "string", value: "127.0.0.1:8080"},
+			},
 		},
 		{
 			id: "cli-proxy-required", catalogue: "FEAT-CLI-2",
@@ -179,49 +290,63 @@ func registerCLISpecs() {
 			catches:  "-dial-timeout default 30s or invalid syntax handling changed",
 			args:     func(cc *CaseContext) []string { return []string{"-h"} },
 			wantExit: 0,
-			contains: []string{"-dial-timeout", "30s"},
+			helpFlags: []helpFlagCheck{
+				{name: "dial-timeout", kind: "duration", duration: 30 * time.Second},
+			},
 		},
 		{
 			id: "cli-read-timeout-default", catalogue: "FEAT-CLI-6",
 			catches:  "-read-timeout default or syntax handling changed",
 			args:     func(cc *CaseContext) []string { return []string{"-h"} },
 			wantExit: 0,
-			contains: []string{"-read-timeout", "30s"},
+			helpFlags: []helpFlagCheck{
+				{name: "read-timeout", kind: "duration", duration: 30 * time.Second},
+			},
 		},
 		{
 			id: "cli-drain-timeout-default", catalogue: "FEAT-CLI-7",
 			catches:  "-drain-timeout default or syntax handling changed",
 			args:     func(cc *CaseContext) []string { return []string{"-h"} },
 			wantExit: 0,
-			contains: []string{"-drain-timeout", "30s"},
+			helpFlags: []helpFlagCheck{
+				{name: "drain-timeout", kind: "duration", duration: 30 * time.Second},
+			},
 		},
 		{
 			id: "cli-keepalive-default", catalogue: "FEAT-CLI-8",
 			catches:  "-keepalive default or syntax handling changed",
 			args:     func(cc *CaseContext) []string { return []string{"-h"} },
 			wantExit: 0,
-			contains: []string{"-keepalive", "30s"},
+			helpFlags: []helpFlagCheck{
+				{name: "keepalive", kind: "duration", duration: 30 * time.Second},
+			},
 		},
 		{
 			id: "cli-idle-timeout-default", catalogue: "FEAT-CLI-9",
 			catches:  "-idle-timeout default 5m or syntax handling changed",
 			args:     func(cc *CaseContext) []string { return []string{"-h"} },
 			wantExit: 0,
-			contains: []string{"-idle-timeout", "5m0s"},
+			helpFlags: []helpFlagCheck{
+				{name: "idle-timeout", kind: "duration", duration: 5 * time.Minute},
+			},
 		},
 		{
 			id: "cli-max-conns-default", catalogue: "FEAT-CLI-10",
 			catches:  "-max-conns default 512 or syntax handling changed",
 			args:     func(cc *CaseContext) []string { return []string{"-h"} },
 			wantExit: 0,
-			contains: []string{"-max-conns", "512"},
+			helpFlags: []helpFlagCheck{
+				{name: "max-conns", kind: "int", integer: 512},
+			},
 		},
 		{
 			id: "cli-connect-ports-default", catalogue: "FEAT-CLI-11",
 			catches:  "-connect-ports default 443 changed",
 			args:     func(cc *CaseContext) []string { return []string{"-h"} },
 			wantExit: 0,
-			contains: []string{"-connect-ports", "443"},
+			helpFlags: []helpFlagCheck{
+				{name: "connect-ports", kind: "string", value: "443"},
+			},
 		},
 		{
 			id: "cli-allowed-ips-invalid", catalogue: "FEAT-CLI-12",
@@ -360,6 +485,11 @@ func registerCLISpecs() {
 				}
 				if sp.stdout != "" && out != sp.stdout {
 					return fmt.Errorf("stdout: want %q, got %q", sp.stdout, out)
+				}
+				if len(sp.helpFlags) > 0 {
+					if err := checkHelpFlags(errText, sp.helpFlags); err != nil {
+						return err
+					}
 				}
 				if sp.check != nil {
 					if err := sp.check(cc, code, out, errText); err != nil {
