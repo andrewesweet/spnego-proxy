@@ -376,8 +376,8 @@ For the current user-facing contract, see
   against the real proxy are not committed here.
 - **Parsing.** Request, response, host and `-noproxy` parsing is left to the
   fuzz targets (see `CONTRIBUTING.md`).
-- **The macOS GSS provider**, upstream TLS, the dial paths, `netutil.LimitListener`
-  and the Windows build.
+- **The macOS GSS provider**, upstream TLS, the dial paths, the
+  `-max-conns` session slots and the Windows build.
 - **The accept-error backoff**: the accept loop waits out an exponential
   backoff between failed accepts (server.go); m4 treats the loop's retry as
   one step and does not model the backoff timing.
