@@ -181,8 +181,8 @@ var (
 
 // writeHTTPError sends a structured HTTP error response to the client with an
 // RFC 9209 Proxy-Status header indicating the error type. req is the request it
-// answers, or nil if none could be read; a HEAD request gets no body. It is
-// best-effort; write failures are silently ignored because the connection is
+// answers, or nil if none was read; only its method counts, because the answer
+// to HEAD has no body. It is best-effort; write failures are silently ignored because the connection is
 // about to be closed.
 func writeHTTPError(conn net.Conn, req *http.Request, pe *proxyError) {
 	body := pe.body()
