@@ -21,10 +21,16 @@ fn main() -> ExitCode {
     if options.debug {
         log::enable_debug();
     }
-    if !options.config.is_empty() {
-        // SAFETY: no other thread has started, so nothing can be reading the environment. This is
-        // the only way to give GSSAPI, which makes its own libkrb5 context, a configuration file.
-        unsafe { std::env::set_var("KRB5_CONFIG", &options.config) };
+    // SAFETY: no other thread has started, so nothing can be reading the environment. This is the
+    // only way to configure GSSAPI, which makes its own libkrb5 context.
+    unsafe {
+        if !options.config.is_empty() {
+            std::env::set_var("KRB5_CONFIG", &options.config);
+        }
+        // With a ticket that ends within 30 seconds, GSSAPI logs in again by itself from the
+        // machine's client keytab. Such a login would get past the circuit breaker and the check
+        // for a rejected password. No keytab type is called NONE, so it finds none to try.
+        std::env::set_var("KRB5_CLIENT_KTNAME", "NONE:");
     }
     app::run(&options)
 }
