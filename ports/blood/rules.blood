@@ -259,9 +259,7 @@ pub fn write_response(h: Head, how: Homeward, mut out: std.bytes.Bytes) {
         if (h.content_length() ?? .None) is .Some(n) { out.push_str("Content-Length: $n\r\n") }
     } else if how.framing is .Chunked {
         if how.rechunk {
-            for f in h.fields {
-                if h.named(f, "trailer") { push_field(h, f, mut out) }
-            }
+            push_trailer_names(h, listed, mut out)
             out.push_str("Transfer-Encoding: chunked\r\n")
         }
     } else if h.status != 204 && h.status != 101 {
@@ -269,6 +267,20 @@ pub fn write_response(h: Head, how: Homeward, mut out: std.bytes.Bytes) {
     }
     if how.close { out.push_str("Connection: close\r\n") }
     out.push_str("\r\n")
+}
+
+/// Announces the trailers that will be passed on: not those that Connection
+/// names, which are for this proxy only.
+fn push_trailer_names(h: Head, listed: Vec<str>, mut out: std.bytes.Bytes) {
+    let names = h.members("trailer")
+    let kept = names.filter { n => !listed.contains(n) }
+    if kept.len() < names.len() {
+        if kept.len() > 0 { out.push_str("Trailer: ${std.text.join(kept, ", ")}\r\n") }
+        return
+    }
+    for f in h.fields {
+        if h.named(f, "trailer") { push_field(h, f, mut out) }
+    }
 }
 
 /// Appends an interim response, which never has a body.
@@ -318,9 +330,10 @@ pub fn write_trailers(h: Head, trailers: [u8], mut out: std.bytes.Bytes) fails {
     parse_fields(mut raw, 0, false, mut fields)?
     let announced = h.members("trailer")
     announced.sort()
+    let listed = listed_names(h)
     let t = Head { raw, fields, first: span(0, 0), second: span(0, 0), third: span(0, 0), minor: 1, status: 0 }
     for f in t.fields {
-        if !is_listed(t, f, announced) { continue }
+        if !is_listed(t, f, announced) || is_listed(t, f, listed) { continue }
         if is_any(t, f, [
             "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade", "proxy-authenticate",
             "transfer-encoding", "content-length", "via", "host",

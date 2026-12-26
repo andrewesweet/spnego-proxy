@@ -621,6 +621,14 @@ test "write_trailers keeps only announced safe trailer fields" {
     write_trailers(several, b"X-One: 1\r\nX-Two: 2\r\nX-Three: 3\r\nX-One: again\r\n\r\n", mut out4)?
     assert out4.to_str()? == "X-One: 1\r\nX-Two: 2\r\nX-Three: 3\r\nX-One: again\r\n"
 
+    let hop = "HTTP/1.1 200 OK\r\nConnection: X-Hop\r\nTrailer: X-Hop, X-Sum\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let hop_out = std.bytes.Bytes.new()
+    write_trailers(rt_response(hop)?, b"X-Hop: local\r\nX-Sum: 1\r\n\r\n", mut hop_out)?
+    assert hop_out.to_str()? == "X-Sum: 1\r\n"
+    let how = rt_homeward()
+    how.framing = .Chunked
+    assert rt_written_response(hop, how)? == "HTTP/1.1 200 OK\r\nVia: HTTP/1.1 px\r\nTrailer: x-sum\r\nTransfer-Encoding: chunked\r\n\r\n"
+
     let silent = rt_response("HTTP/1.1 200 OK\r\n\r\n")?
     let out5 = std.bytes.Bytes.new()
     write_trailers(silent, b"X-Checksum: abc\r\n\r\n", mut out5)?

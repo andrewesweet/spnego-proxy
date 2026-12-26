@@ -110,7 +110,8 @@ pub struct Hub {
     boxes: Vec<Mailbox>
     tokens: std.sync.Channel<TokenAsk>
     names: std.sync.Channel<NameAsk>
-    pub finished: std.sync.Channel<u64>
+    /// One letter from every loop, and after [[Hub.dismiss]] one from every other task.
+    pub finished: std.sync.Channel<()>
     /// Open client connections in every loop.
     active: Atomic<u64>
     stopping: Atomic<bool>
@@ -205,6 +206,7 @@ pub fn token_task(hub: Hub, mut guard: Guard) needs { Kdc, std.sys.Fs, std.sys.C
     guard.close() catch {
         KdcError { text, .. } => Log.event(.Warn, "failed to close the authentication source", [attr("error", text)]),
     }
+    let _ = hub.finished.send(())
 }
 
 /// Resolves host names, which can block for as long as a name server likes.
@@ -216,6 +218,7 @@ pub fn name_task(hub: Hub) needs { std.sys.Dns } {
         }
         hub.boxes[ask.lane].post(.Names { slot: ask.slot, serial: ask.serial, result })
     }
+    let _ = hub.finished.send(())
 }
 
 /// The attempts to reach a next hop, one address after another.
@@ -300,7 +303,7 @@ pub fn run_lane(hub: Hub, id: u64)
         }
     }
     std.sys.Poll.close(mut l.poller) ?? ()
-    let _ = hub.finished.send(id)
+    let _ = hub.finished.send(())
 }
 
 /// Waits for events once, and handles them and the timers that are due.
@@ -393,7 +396,7 @@ fn Lane.is_waiting(l: Lane, slot: u64, serial: u64, phase: Phase) -> bool {
 /// the next one may go to any of them.
 fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, OpenSsl, Log } {
-    if l.stopping || !l.accepting { return }
+    if l.stopping || !l.accepting || hub.stopping.load(.SeqCst) { return }
     let max = hub.config.max_conns
     let before = hub.active.fetch_add(1, .SeqCst)
     if max > 0 && before >= max {
@@ -474,7 +477,7 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     } else if serial == l.slots[i].session.server.serial {
         if l.slots[i].session.phase is .Dial {
             l.connected(hub, i, now)
-        } else if can_read && l.slots[i].session.reads_server() && read_wire(mut l.slots[i].session.server) {
+        } else if (can_read || l.slots[i].session.server.read_waits == WRITE) && l.slots[i].session.reads_server() && read_wire(mut l.slots[i].session.server) {
             l.slots[i].session.progress(now)
         }
     } else if serial == l.slots[i].session.parked.serial {
@@ -494,7 +497,9 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
             l.close(hub, i, false)
             return
         }
-        let need = l.slots[i].session.drive(hub.config, l.stopping, now)
+        // A client may come before the letter that says the hub is stopping.
+        let stopping = l.stopping || hub.stopping.load(.SeqCst)
+        let need = l.slots[i].session.drive(hub.config, stopping, now)
         let asked = !(need is .Nothing)
         l.meet(hub, i, move need, now)
         if !l.slots[i].live { return }
@@ -700,9 +705,18 @@ fn Lane.watch(mut l: Lane, i: u64) needs { std.sys.Poll, Log } {
     watch_wire(mut l.poller, i, mut l.slots[i].session.parked, true, false)
 }
 
+/// The events that let this connection go on, given those that the session
+/// asks for and what is still to be sent. TLS may need the other
+/// direction first, and then the obvious event would come again and again.
+fn Wire.wanted(w: Wire, asked: u8) -> u8 {
+    let to_read: u8 = if asked & READ == 0 { 0 } else if w.read_waits != 0 { w.read_waits } else { READ }
+    let to_write: u8 = if w.write_waits != 0 { w.write_waits } else if asked & WRITE != 0 || w.waiting() > 0 { WRITE } else { 0 }
+    to_read | to_write
+}
+
 priv fn watch_wire(mut p: std.sys.Poller, slot: u64, mut w: Wire, read: bool, connecting: bool) needs { std.sys.Poll, Log } {
     if !w.is_open() { return }
-    let want: u8 = (if read { READ } else { 0 }) | (if connecting || w.waiting() > 0 { WRITE } else { 0 }) | w.stuck
+    let want = w.wanted((if read { READ } else { 0 }) | (if connecting { WRITE } else { 0 }))
     if want == w.watched { return }
     let token = std.sys.Token { raw: (w.serial << SLOT_BITS) | slot }
     let interest = match want {

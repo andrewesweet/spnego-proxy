@@ -268,3 +268,12 @@ test "the end of the proxy closes the source once and reports an error" {
         assert log.contains("cannot destroy the cache")
     }
 }
+
+test "a password with a zero byte is refused" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("before")
+    refuse_nul(b)?
+    b.push_byte(0)
+    b.push_str("after")
+    assert (try refuse_nul(b)).is_err()
+}
