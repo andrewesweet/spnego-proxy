@@ -1,0 +1,9 @@
+Package {
+    name: "skeleton"
+    entry: "skeleton.main"
+    toolchain: "0.0.23"
+    ffi: Ffi {
+        symbols: ["proxy_krb_*"]
+        common: Link { c_sources: ["krb5_shim.c"], libs: ["krb5", "gssapi_krb5"] }
+    }
+}
