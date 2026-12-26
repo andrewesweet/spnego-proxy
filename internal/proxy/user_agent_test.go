@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/textproto"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -16,17 +17,22 @@ func TestUserAgentNotInvented(t *testing.T) {
 	for _, route := range []string{"upstream", "direct", "CONNECT"} {
 		for _, agent := range []string{"", "test-agent/1.0"} {
 			t.Run(route+"/"+agent, func(t *testing.T) {
-				got := make(chan []string, 1)
+				type request struct {
+					line   string
+					agents []string
+				}
+				got := make(chan request, 1)
 				srv := startRawTCPServer(t, func(conn net.Conn) {
 					tp := textproto.NewReader(bufio.NewReader(conn))
-					if _, err := tp.ReadLine(); err != nil {
+					line, err := tp.ReadLine()
+					if err != nil {
 						return
 					}
 					header, err := tp.ReadMIMEHeader()
 					if err != nil {
 						return
 					}
-					got <- header["User-Agent"]
+					got <- request{line, header["User-Agent"]}
 				})
 				cfg := defaultTestConfig(srv.Addr(), &stubTokenProvider{token: "test-token"})
 				if route == "direct" {
@@ -49,9 +55,12 @@ func TestUserAgentNotInvented(t *testing.T) {
 					t.Fatalf("write request: %v", err)
 				}
 				select {
-				case agents := <-got:
-					if !slices.Equal(agents, want) {
-						t.Errorf("User-Agent = %q, want %q", agents, want)
+				case req := <-got:
+					if !slices.Equal(req.agents, want) {
+						t.Errorf("User-Agent = %q, want %q", req.agents, want)
+					}
+					if direct := strings.HasPrefix(req.line, "GET / "); direct != (route == "direct") {
+						t.Errorf("request line = %q on route %s", req.line, route)
 					}
 				case <-time.After(rawIOTimeout):
 					t.Fatal("the server received no request")

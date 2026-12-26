@@ -211,6 +211,7 @@ func (p *pushbackReader) WriteTo(w io.Writer) (int64, error) {
 	if err != nil {
 		return int64(n), err
 	}
+	p.pushed = nil // release the memory for the life of the tunnel
 	rest, err := io.Copy(w, p.conn)
 	return int64(n) + rest, err
 }
