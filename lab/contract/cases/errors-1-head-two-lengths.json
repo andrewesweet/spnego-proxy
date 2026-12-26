@@ -1,0 +1,41 @@
+{
+  "id": "errors-1-head-two-lengths",
+  "catalogue": "FEAT-ERRORS-1",
+  "catches": "sends an error body to a HEAD request with two different lengths",
+  "flags": [],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "HEAD http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 400,
+        "headers": [
+          {
+            "name": "Proxy-Status",
+            "value": "spnego-proxy; error=http_request_error"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=utf-8"
+          },
+          {
+            "name": "Content-Length",
+            "value": "181"
+          }
+        ],
+        "method": "HEAD"
+      }
+    },
+    {
+      "op": "expect_closed"
+    }
+  ]
+}
