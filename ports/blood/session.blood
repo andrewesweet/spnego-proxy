@@ -47,8 +47,10 @@ pub struct Wire {
     pub watched: u8 = 0
     /// The OpenSSL connection, or 0 when the bytes are plain.
     pub tls: u64 = 0
-    /// What TLS waits for before it can go on, as in `watched`.
-    pub stuck: u8 = 0
+    /// The event that a TLS read or write waits for, as in `watched`, when it
+    /// is not the obvious one.
+    pub read_waits: u8 = 0
+    pub write_waits: u8 = 0
 }
 
 pub fn Wire.new() -> Wire { Wire { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() } }
@@ -57,10 +59,11 @@ pub fn Wire.is_open(w: Wire) -> bool { w.fd >= 0 }
 
 pub fn Wire.waiting(w: Wire) -> u64 { w.tx.len() - w.sent }
 
-/// Starts the output buffer afresh once everything in it has been sent.
+/// Drops the bytes that have been sent once they are at least half of the
+/// buffer, so that it stays small and moving the rest stays cheap.
 fn Wire.forget_sent(mut w: Wire) {
-    if w.sent > 0 && w.sent == w.tx.len() {
-        w.tx.clear()
+    if w.sent > 0 && w.sent >= w.waiting() {
+        w.tx.consume(w.sent)
         w.sent = 0
     }
 }
@@ -108,6 +111,12 @@ struct Request {
     framing: Framing
 }
 
+/// The request target for a log, without any user name and password.
+fn Request.shown_uri(r: Request) -> str {
+    if !(r.target.form is .Absolute) { return r.head.text(r.head.second) }
+    "${r.target.scheme}://${r.target.host}${r.head.text(r.target.path)}"
+}
+
 /// One client connection and everything that is done for it. It reads and
 /// writes buffers only; the event loop moves them.
 pub struct Session {
@@ -130,6 +139,8 @@ pub struct Session {
     upload: Body
     download: Body
     answered: bool = false
+    /// The server has asked for the body with a 100 response.
+    invited: bool = false
     keep: bool = false
     scanned: u64 = 0
     served: u64 = 0
@@ -204,10 +215,11 @@ pub fn Session.reads_server(s: Session) -> bool {
 }
 
 /// Whether time counts against the response timeout: the server has everything
-/// it was sent, and the client is not what holds the response up.
+/// it was sent or has begun its answer, and the client is not what holds it up.
 fn Session.awaits_server(s: Session) -> bool {
-    if s.phase != .Exchange || s.server.waiting() > 0 || !s.client.has_room() { return false }
-    s.upload.done || (s.upload.untouched() && s.expects_continue())
+    if s.phase != .Exchange || !s.client.has_room() { return false }
+    if s.answered { return true }
+    s.server.waiting() == 0 && (s.upload.done || (s.upload.untouched() && s.expects_continue() && !s.invited))
 }
 
 fn Session.expects_continue(s: Session) -> bool {
@@ -221,6 +233,7 @@ fn Session.expects_continue(s: Session) -> bool {
 /// starts again from now.
 pub fn Session.touch(mut s: Session, now: u64) {
     if s.phase is .Exchange && !s.awaits_server() { s.mark = now }
+    if s.phase is .Head && s.client.waiting() > 0 { s.mark = now }
 }
 
 /// Called when bytes moved on the server side, or either side of a tunnel.
@@ -231,7 +244,8 @@ pub fn Session.progress(mut s: Session, now: u64) {
 /// When [[Session.expire]] is due, if at all. The event loop times a dial itself.
 pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
     let limit = match s.phase {
-        .Head => cfg.read_timeout,
+        // The wait for the next request starts when the last response is out.
+        .Head => if s.client.waiting() > 0 { 0 } else { cfg.read_timeout },
         .Token | .Dial => 0,
         .Exchange => if s.awaits_server() { cfg.response_timeout } else { 0 },
         .Tunnel => cfg.idle_timeout,
@@ -430,6 +444,8 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
     s.request = .Some(r)
     if !connect {
         if s.direct { s.leave_server() }
+        // The parked connection goes to the upstream proxy, so this comes first.
+        s.direct = false
         if !s.server.is_open() { std.mem.swap(mut s.server, mut s.parked) }
         if s.server.is_open() { return .Ask(.Probe) }
     } else {
@@ -577,7 +593,7 @@ fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, st
     }
     if Log.enabled(.Debug) {
         Log.event(.Debug, "proxy request", [
-            attr("method", r.head.text(r.head.first)), attr("uri", r.head.text(r.head.second)), attr("client_addr", s.peer)
+            attr("method", r.head.text(r.head.first)), attr("uri", r.shown_uri()), attr("client_addr", s.peer)
             attr("upstream_addr", if s.direct { s.bound } else { cfg.upstream })
         ])
     }
@@ -586,6 +602,7 @@ fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, st
     s.request = .Some(r)
     s.response = .None
     s.answered = false
+    s.invited = false
     s.scanned = 0
     s.phase = .Exchange
     s.mark = now
@@ -640,6 +657,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
         .None => (1, false, false),
     }
     if head.status < 200 && head.status != 101 {
+        if head.status == 100 { s.invited = true }
         if minor == 1 { write_interim(head, cfg.pseudonym, mut s.client.tx) }
         return .Again
     }

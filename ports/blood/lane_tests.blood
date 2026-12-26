@@ -261,3 +261,19 @@ test "only the first free place wakes the loops" {
         r.end()
     }
 }
+
+test "a request that comes before the letter about the end is not admitted" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
+        let r = new_rig()?
+        r.l.slots[0].session.phase = .Head
+        r.l.slots[0].session.retire_server()
+        r.l.close_retired(0)
+        r.hub.stop()
+        r.l.slots[0].session.client.rx.push_str(GET_ONE)
+        r.l.serve(r.hub, 0, 1)
+        let asked = r.hub.tokens.try_recv().is_ok()
+        let live = r.is_live()
+        r.end()
+        assert !asked && !live
+    }
+}

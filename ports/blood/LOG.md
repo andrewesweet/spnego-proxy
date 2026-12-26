@@ -11,8 +11,8 @@ Blood 0.0.23. Newest entries last. The final report compares this log with the o
 | `proxy_krb_login`, `_token`, `_free` | 3 calls, one task | One password login, one SPNEGO token, release. |
 | `setsockopt` | 4 calls | Keep-alive times and a reset on close; `std.sys.Net` has neither. |
 | `getpeername` | 1 call | `std.sys.Net.accept_nonblocking` does not return the client's address. |
-| OpenSSL 3, in `tls.blood` | 28 functions, no C of ours | TLS to the upstream proxy. `pkg/tls` is unaudited by its own account. Fourteen calls set up or release a context or connection, five move bytes (`SSL_connect`, `SSL_read`, `SSL_write`, `SSL_shutdown`, `SSL_has_pending`), and the rest read state and error texts. |
-| `BIO_number_read`, `BIO_number_written` | 2 of those 28 | They count bytes on the wire. A half-received TLS record is progress, so it must keep an idle tunnel open (FEAT-TLS-3). |
+| OpenSSL 3, in `tls.blood` | 29 functions, no C of ours | TLS to the upstream proxy. `pkg/tls` is unaudited by its own account. Fifteen calls set up or release a context or connection, five move bytes (`SSL_connect`, `SSL_read`, `SSL_write`, `SSL_shutdown`, `SSL_has_pending`), and the rest read state and error texts. |
+| `BIO_number_read`, `BIO_number_written` | 2 of those 29 | They count bytes on the wire. A half-received TLS record is progress, so it must keep an idle tunnel open (FEAT-TLS-3). |
 | `signal` | 1 call | OpenSSL writes with `write`, which raises SIGPIPE on a closed connection. |
 | `socketpair`, `TLS_server_method` | tests only | A real OpenSSL peer without loopback TCP. |
 
@@ -47,8 +47,11 @@ Blood 0.0.23. Newest entries last. The final report compares this log with the o
 | Each event loop kept its own accept back-off, so the second loop started again at 5 ms | the contract (FEAT-LOG-8), with two loops |
 | A success in one loop reset the back-off that another loop was raising | the contract, one run in several |
 | A negative Max-Forwards passed on, empty host in `CONNECT :443`, no limit on a complete response head, sessions left behind by a failed poller, smallest duration refused, lengths above 18 digits refused | the review bot on the pull request |
-| With `-max-conns` reached and one client waiting, two loops used 2.8 s of CPU in 2 s, because a loop that found the house full woke every loop, itself included. Now 0 ms in 2 s | writing `house_tests.blood`, the model of that protocol; no contract case sees it |
+| With `-max-conns` reached and one client waiting, two loops used 2.8 s of CPU in 2 s, because a loop that found the house full woke every loop, itself included. Now 0 ms in 2 s | writing `house_tests.blood`, the model of that protocol. No contract case saw it then; FEAT-LIMITS-1 does now |
 | A fraction of a duration cut at nine digits; an integer flag out of range called a parse error; a bracket accepted in a port | the helper's tests with Go's vectors |
+| A busy tunnel kept every byte it had sent until its buffer ran empty; an upstream connection taken up again after a direct one was used as a direct one; no response timeout after an early answer, and a wrong one after `100 Continue`; the read timeout cut a response that a slow client was still reading; a request admitted between the signal and the letter to the loop; a debug line with the password of a URL; a trailer passed on although `Connection` named it | the adviser's review, with a failing test for each |
+| Shutdown waited for a blocked name lookup: 19.5 s with `-drain-timeout 2s`, now 2.0 s | the adviser's review, by reading; measured here |
+| TLS reads or writes that wait for the other direction could spin or stall; a zero byte in a password hid which password was refused | the adviser's review, by reading; not reproduced |
 | Lane tests over loopback TCP failed under load | repeated runs; they now use Unix socket pairs |
 
 ## Proofs
