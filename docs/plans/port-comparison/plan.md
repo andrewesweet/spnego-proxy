@@ -285,7 +285,8 @@ Boxes for every slice, in each port:
 - [x] Depends on: U0 and the slice before it.
 - [x] Unit: `lab check -c <port>` passes, with the proof above for any state machine in the slice.
 - [x] Live: `lab conform -c <port> -slice <x>` and `lab native -c <port> -slice <x>` exit 0.
-- [ ] Perf: from slice c, `lab bench -blocks 6` is recorded. Nothing is tuned to it.
+- [x] Perf: from slice c, `lab bench -blocks 6` is recorded. Nothing is tuned to it. Replaced by U6's
+      12 blocks on the finished baselines.
 
 The baseline is done when all 106 required rules pass against `contract/v1`, Astra has reviewed the
 port, and the orchestrator has tagged `baseline/rust` or `baseline/blood`.
@@ -299,13 +300,26 @@ thread files a minimal reproduction, and the report says Blood did not finish. T
 
 ## U6. Baseline race
 
-- [ ] Depends on: U2, U3, U4, U5.
-- [ ] Change: none to code. 12 blocks at 1 vCPU, at 2 vCPU and with the LAN profile (S1, S2, S8 with
+- [x] Depends on: U2, U3, U4, U5.
+- [x] Change: none to code. 12 blocks at 1 vCPU, at 2 vCPU and with the LAN profile (S1, S2, S8 with
       `-rtt 500us`), then B1 builds. On 26 December the operator agreed to drop the second session:
       these figures guide the optimisation, and U9 races the baselines again beside the final versions.
-- [ ] Live: every row has matching upstream and generator counts, verified body hashes and valid tokens.
-- [ ] Perf: one table per scenario with winner or tie, interval, and any regression. Discard share reported.
+- [x] Live: every row has matching upstream and generator counts, verified body hashes and valid tokens.
+- [x] Perf: one table per scenario with winner or tie, interval, and any regression. Discard share reported:
+      39 of 867 rows (4.5 %), each rerun with its whole block.
 - [x] The operator reads this before U8 starts. Done from the 1 vCPU session; the rest follows.
+
+B1 builds, median of 5 in seconds, 12 logical cores. Dependencies are already
+downloaded but not compiled, and that includes the standard library of Go:
+
+| Release build | Go | Rust | Blood |
+|---|---:|---:|---:|
+| Clean | 5.94 | 23.80 | 2.99 |
+| One line changed | 0.40 | 2.26 | 0.52 |
+| Nothing changed | 0.06 | 0.08 | 0.36 |
+| Binary, MB | 7.5 | 6.3 | 1.1 |
+
+Blood's and Rust's binaries load libkrb5 from the system, and Blood's also loads OpenSSL.
 
 ## U7. What each language's tools catch
 
