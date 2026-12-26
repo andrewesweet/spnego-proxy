@@ -37,8 +37,7 @@
             "name": "Proxy-Status",
             "value": "spnego-proxy; error=http_protocol_error"
           }
-        ],
-        "body": "spnego-proxy error: http_protocol_error\n\nThe upstream proxy sent a response containing a header field with a malformed name or a forbidden control character in its value.\n\nSuggested action: This may indicate a misconfigured upstream proxy or an attempt at response splitting. Contact the upstream proxy administrator.\n"
+        ]
       }
     }
   ]
