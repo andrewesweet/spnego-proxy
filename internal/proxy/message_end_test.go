@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/textproto"
 	"slices"
 	"strings"
 	"testing"
@@ -47,6 +48,22 @@ func readRawHead(reader *bufio.Reader) (string, error) {
 			return head.String(), err
 		}
 	}
+}
+
+// parseHead returns the start line and the fields of a message, with the names
+// in canonical form and nothing hidden.
+func parseHead(t *testing.T, raw string) (string, textproto.MIMEHeader) {
+	t.Helper()
+	reader := textproto.NewReader(bufio.NewReader(strings.NewReader(raw)))
+	line, err := reader.ReadLine()
+	if err != nil {
+		t.Fatalf("read start line of %q: %v", raw, err)
+	}
+	header, err := reader.ReadMIMEHeader()
+	if err != nil {
+		t.Fatalf("read fields of %q: %v", raw, err)
+	}
+	return line, header
 }
 
 // forEachRoute runs test with a client connected to a proxy that sends
@@ -147,7 +164,8 @@ func TestHTTP10ClientGetsNoTransferEncoding(t *testing.T) {
 				if err != nil {
 					t.Fatalf("read response: %v", err)
 				}
-				_, header, body := parseRawHTTPResponse(t, raw)
+				_, header := parseHead(t, string(raw))
+				_, body, _ := strings.Cut(string(raw), "\r\n\r\n")
 				if body != tt.want {
 					t.Errorf("body = %q, want %q", body, tt.want)
 				}
@@ -214,7 +232,7 @@ func TestFieldsForTheClientOrServerPassUnchanged(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read response: %v", err)
 		}
-		status, header, _ := parseRawHTTPResponse(t, []byte(raw))
+		status, header := parseHead(t, raw)
 		if status != "HTTP/1.1 200 OK" {
 			t.Errorf("status line = %q, want the server's 200", status)
 		}
