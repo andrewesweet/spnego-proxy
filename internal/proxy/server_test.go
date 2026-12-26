@@ -573,6 +573,7 @@ func TestWriteResponseObservesCancellation(t *testing.T) {
 func testResponse() *http.Response {
 	const body = "ok"
 	return &http.Response{
+		Request:       &http.Request{Method: http.MethodGet, ProtoMajor: 1, ProtoMinor: 1},
 		StatusCode:    http.StatusOK,
 		ProtoMajor:    1,
 		ProtoMinor:    1,
