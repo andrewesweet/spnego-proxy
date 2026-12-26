@@ -25,8 +25,11 @@ var scenarioMetrics = map[string][]string{
 	"S1max": {"throughput_rps"},
 	"S1wrk": {"throughput_rps"},
 	"S2":    {"cpu_ms_per_tunnel", "p50_ms", "p99_ms"},
+	"S3":    {"download_cpu_sec_per_gib", "upload_cpu_sec_per_gib"},
 	"S4":    {"cpu_sec_per_gib", "gib_per_s"},
 	"S5":    {"idle_pss_mib", "loaded_pss_mib", "loaded_cgroup_mib"},
+	"S6":    {"p99_ms"},
+	"S7":    {"goodput_2x", "recovery_ms"},
 	"S8":    {"startup_ms"},
 }
 
@@ -34,8 +37,11 @@ var scenarioMetrics = map[string][]string{
 var diagnosticMetrics = map[string][]string{
 	"S1": {"lab_cpu_per_1k"},
 	"S2": {"lab_cpu_ms_per_tunnel"},
+	"S3": {"download_gib_per_s", "upload_gib_per_s", "download_lab_cpu_sec_per_gib", "upload_lab_cpu_sec_per_gib"},
 	"S4": {"lab_cpu_sec_per_gib"},
 	"S5": {"after_pss_mib", "pss_bytes_per_tunnel", "cgroup_bytes_per_tunnel", "threads", "probe_p50_ms", "probe_p99_ms"},
+	"S6": {"proxy_peak_mib"},
+	"S7": {"p99_2x_ms", "goodput_0.5x_rps"},
 	"S8": {"shutdown_idle_ms", "shutdown_loaded_ms"},
 }
 
@@ -54,7 +60,7 @@ func reportMetrics(scenario string) []string {
 
 func higherBetterMetric(metric string) bool {
 	switch metric {
-	case "throughput_rps", "gib_per_s":
+	case "throughput_rps", "gib_per_s", "download_gib_per_s", "upload_gib_per_s", "goodput_2x", "goodput_0.5x_rps":
 		return true
 	default:
 		return false
@@ -205,19 +211,32 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	r.kdc = kdc
 	defer func() { _ = kdc.Stop() }()
 
-	rates := map[string]float64{}
-	capacities := map[string]map[string]float64{}
-	var allTrials []CapacityTrial
+	if _, err := os.Stat(windowsPowerShellPath); err == nil {
+		win, note := startWindowsSampler(ctx)
+		if win != nil {
+			r.win = win
+			defer win.stop()
+		} else {
+			r.winNote = note
+		}
+	} else {
+		r.winNote = "powershell.exe absent"
+	}
+
+	scenarioSet := map[string]bool{}
 	for _, sc := range opts.Scenarios {
-		if sc != "S1" && sc != "S2" {
-			continue
+		scenarioSet[sc] = true
+	}
+	fixedRate := func(sc string) float64 {
+		if opts.FixedRates == nil {
+			return 0
 		}
-		if opts.FixedRates != nil && opts.FixedRates[sc] > 0 {
-			rates[sc] = opts.FixedRates[sc]
-			continue
-		}
+		return opts.FixedRates[sc]
+	}
+	var allTrials []CapacityTrial
+	findCaps := func(sc string) (map[string]float64, float64, error) {
 		if opts.SkipCapacity {
-			return nil, fmt.Errorf("bench: %s needs a fixed rate or capacity search", sc)
+			return nil, 0, fmt.Errorf("bench: %s needs a fixed rate or capacity search", sc)
 		}
 		caps := map[string]float64{}
 		slowest := math.Inf(1)
@@ -228,16 +247,73 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 				allTrials = append(allTrials, tr)
 			}
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			caps[c.Name] = rate
 			if rate < slowest {
 				slowest = rate
 			}
 		}
-		capacities[sc] = caps
-		rates[sc] = 0.5 * slowest
-		r.progressf("fixed %s rate %.0f req/s (slowest capacity %.0f)", sc, rates[sc], slowest)
+		return caps, slowest, nil
+	}
+	rates := map[string]float64{}
+	capacities := map[string]map[string]float64{}
+	needS1Cap := false
+	if scenarioSet["S1"] && fixedRate("S1") <= 0 {
+		needS1Cap = true
+	}
+	if scenarioSet["S6"] && fixedRate("S1") <= 0 {
+		needS1Cap = true
+	}
+	if scenarioSet["S7"] {
+		needS1Cap = true
+	}
+	var s1Caps map[string]float64
+	var s1Slowest float64
+	if needS1Cap {
+		caps, slowest, err := findCaps("S1")
+		if err != nil {
+			return nil, err
+		}
+		s1Caps, s1Slowest = caps, slowest
+		capacities["S1"] = caps
+		if scenarioSet["S1"] {
+			rates["S1"] = 0.5 * slowest
+			r.progressf("fixed S1 rate %.0f req/s (slowest capacity %.0f)", rates["S1"], slowest)
+		}
+	}
+	if scenarioSet["S1"] && fixedRate("S1") > 0 {
+		rates["S1"] = fixedRate("S1")
+	}
+	if scenarioSet["S2"] {
+		if fixedRate("S2") > 0 {
+			rates["S2"] = fixedRate("S2")
+		} else {
+			caps, slowest, err := findCaps("S2")
+			if err != nil {
+				return nil, err
+			}
+			capacities["S2"] = caps
+			rates["S2"] = 0.5 * slowest
+			r.progressf("fixed S2 rate %.0f req/s (slowest capacity %.0f)", rates["S2"], slowest)
+		}
+	}
+	if scenarioSet["S6"] {
+		if fixedRate("S1") > 0 {
+			rates["S6"] = fixedRate("S1")
+		} else {
+			rates["S6"] = 0.5 * s1Slowest
+		}
+		if s1Caps != nil {
+			capacities["S6"] = s1Caps
+		}
+	}
+	if scenarioSet["S7"] {
+		rates["S7"] = s1Slowest
+		if s1Caps != nil {
+			capacities["S7"] = s1Caps
+		}
+		r.progressf("S7 capacity %.0f req/s (slowest S1 capacity)", s1Slowest)
 	}
 
 	byName := map[string]Contestant{}
@@ -295,8 +371,12 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	_ = rowsFile.Sync()
 	_ = capFile.Sync()
 
+	winInfo := windowsReport{Watched: r.win != nil, Note: r.winNote}
+	if r.win != nil {
+		winInfo.SamplerCPU, winInfo.SamplerWall = r.win.totalCPU()
+	}
 	comparison := compareRows(allRows, opts, names)
-	md := renderReport(opts, root, revision, versions, rates, capacities, allTrials, allRows, comparison)
+	md := renderReport(opts, root, revision, versions, rates, capacities, allTrials, allRows, comparison, winInfo)
 	if err := os.WriteFile(reportPath, []byte(md), 0o644); err != nil {
 		return nil, err
 	}
@@ -318,6 +398,7 @@ const (
 
 func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts Options, mask string, rate float64, block, pos int) Row {
 	var row Row
+	winStart := time.Now()
 	before := sampleOtherCPU()
 	switch sc {
 	case "S1":
@@ -332,8 +413,16 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 		row.Rate = rate
 	case "S4":
 		row = r.runS4(ctx, c, opts.Budget, mask, block, pos)
+	case "S3":
+		row = r.runS3(ctx, c, opts, mask, block, pos)
 	case "S5":
 		row = r.runS5(ctx, c, opts.Budget, mask, block, pos)
+	case "S6":
+		row = r.runS6(ctx, c, opts, mask, rate, block, pos)
+		row.Rate = rate
+	case "S7":
+		row = r.runS7(ctx, c, opts, mask, rate, block, pos)
+		row.Rate = rate
 	case "S8":
 		row = r.runS8(ctx, c, opts.Budget, mask, block, pos)
 	default:
@@ -341,7 +430,20 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 		invalidate(&row, "unknown scenario")
 	}
 	row.OtherCPUCores = otherCores(before, sampleOtherCPU())
+	r.applyWindows(ctx, &row, winStart, time.Now())
 	return row
+}
+
+func (r *runner) applyWindows(ctx context.Context, row *Row, t0, t1 time.Time) {
+	if r.win == nil {
+		return
+	}
+	m := r.win.sample(ctx, t0, t1)
+	row.WindowsWatched = true
+	row.WindowsOtherCores = m.otherCores
+	row.WindowsMinFreeBytes = m.minFree
+	row.WindowsSamplerCPU = m.samplerCPU
+	row.OtherCPUCores += m.otherCores
 }
 
 func rowSummary(row Row) string {
