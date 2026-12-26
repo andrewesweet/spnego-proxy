@@ -134,14 +134,14 @@ func (s *ClientSession) dialAndAuthUpstream(req *http.Request) net.Conn {
 	if terr != nil {
 		pe := tokenErrorToProxyError(terr)
 		slog.Error("failed to get SPNEGO token", "error", terr, "error_type", pe.errorType, "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "method", req.Method, "host", req.Host)
-		writeHTTPError(s.conn, pe)
+		writeHTTPError(s.conn, req, pe)
 		return nil
 	}
 	req.Header.Set(headerProxyAuthorization, negotiateScheme+token)
 
 	proxyConn, derr := dialUpstream(s.cfg.Upstream, s.cfg.UpstreamTLS)
 	if derr != nil {
-		s.handleDialError(derr, s.cfg.Upstream, "")
+		s.handleDialError(req, derr, s.cfg.Upstream, "")
 		return nil
 	}
 	if s.cfg.KeepAlive > 0 {
@@ -185,7 +185,7 @@ func handleClientCtx(ctx context.Context, conn net.Conn, cfg Config) {
 		clientHost := extractHost(clientAddr)
 		if !ipAllowed(net.ParseIP(clientHost), cfg.AllowedIPs) {
 			slog.Warn("client IP not in allowlist", "client_addr", clientAddr)
-			writeHTTPError(conn, errClientDenied)
+			writeHTTPError(conn, nil, errClientDenied)
 			return
 		}
 	}
@@ -244,7 +244,7 @@ func (s *ClientSession) run() {
 		proceed, pe := s.validateRequest(req)
 		if !proceed {
 			if pe != nil {
-				writeHTTPError(s.conn, pe)
+				writeHTTPError(s.conn, req, pe)
 			}
 			return
 		}
@@ -354,7 +354,7 @@ func (s *ClientSession) readNextRequest(iter int) *http.Request {
 // rejectUnreadable logs a failed request read and answers it with a 400.
 func (s *ClientSession) rejectUnreadable(err error) {
 	slog.Error("failed to read request", "error", err, "error_type", errHTTPRequestError.errorType, "client_addr", s.clientAddr)
-	writeHTTPError(s.conn, errHTTPRequestError)
+	writeHTTPError(s.conn, nil, errHTTPRequestError)
 }
 
 // relayViaUpstream forwards one plain-HTTP request through the upstream
@@ -392,7 +392,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 	})
 	if requestErr != nil {
 		slog.Error("failed to write request to proxy", "error", requestErr, "error_type", errConnectionTerminated.errorType, "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "method", req.Method, "host", req.Host)
-		writeHTTPError(s.conn, errConnectionTerminated)
+		writeHTTPError(s.conn, req, errConnectionTerminated)
 		return false
 	}
 	if clientErr != nil {
@@ -400,7 +400,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 		return false
 	}
 	if rerr != nil {
-		handleUpstreamResponseError(s.conn, s.proxyConn, rerr, s.clientAddr)
+		handleUpstreamResponseError(s.conn, s.proxyConn, req, rerr, s.clientAddr)
 		return false
 	}
 
@@ -433,7 +433,7 @@ func (s *ClientSession) tunnelViaUpstream(req *http.Request) {
 	slog.Debug("proxy request", "method", req.Method, "uri", req.RequestURI, "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia))
 	if err := req.WriteProxy(proxyConn); err != nil {
 		slog.Error("failed to write request to proxy", "error", err, "error_type", errConnectionTerminated.errorType, "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "method", req.Method, "host", req.Host)
-		writeHTTPError(s.conn, errConnectionTerminated)
+		writeHTTPError(s.conn, req, errConnectionTerminated)
 		return
 	}
 

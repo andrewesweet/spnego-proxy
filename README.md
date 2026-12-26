@@ -194,15 +194,17 @@ serialized in full.
 
 A response the proxy cannot relay safely becomes a `502` with
 `error=http_protocol_error`: one that is not valid HTTP, one with an invalid
-or conflicting `Content-Length`, or one with a forbidden octet in a header
-field. This holds for the upstream proxy and for `-noproxy` targets, and
+or conflicting `Content-Length`, one with a forbidden octet in a header field,
+an HTTP/1.0 response with `Transfer-Encoding`, or a `101 Switching Protocols`,
+which the proxy never asks for. This holds for the upstream proxy and for `-noproxy` targets, and
 nothing of the malformed response reaches the client.
 
 A server that closes the connection without answering gives
 `error=connection_terminated` instead.
 
 Whitespace between a response field name and its colon is removed, as
-RFC 9112 §5.1 requires of a proxy, and the response is forwarded.
+RFC 9112 §5.1 requires of a proxy, and the response is forwarded. A response
+without `Date` gets one with the time of receipt.
 
 ## Architecture
 

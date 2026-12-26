@@ -61,9 +61,7 @@ func FuzzReadThroughInterim(f *testing.F) {
 			}
 			upstream.WriteString("\r\n")
 		}
-		wantFinal := http.StatusOK
 		if upgrade {
-			wantFinal = http.StatusSwitchingProtocols
 			upstream.WriteString("HTTP/1.1 101 Switching Protocols\r\nX-Final: stop\r\n\r\n")
 		} else {
 			upstream.WriteString("HTTP/1.1 200 OK\r\nX-Final: stop\r\nContent-Length: 0\r\n\r\n")
@@ -79,15 +77,20 @@ func FuzzReadThroughInterim(f *testing.F) {
 		resp, clientErr, err := readThroughInterim(client, req, func() (*http.Response, error) {
 			return readUpstreamResponse(reader, req, testPseudonym)
 		}, nil)
-		if clientErr != nil || err != nil {
-			t.Fatalf("interim sequence failed: client=%v upstream=%v", clientErr, err)
+		if resp != nil {
+			defer func() { _ = resp.Body.Close() }()
 		}
-		if resp == nil {
-			t.Fatal("missing final response")
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != wantFinal || resp.Header.Get("X-Final") != "stop" {
-			t.Fatalf("RFC 9110 section 15.2: stopped at %s, want marked final %d", resp.Status, wantFinal)
+		if upgrade {
+			if clientErr != nil || !errors.Is(err, errSwitchedProtocols) {
+				t.Fatalf("RFC 9110 section 7.8: a 101 gave client=%v upstream=%v", clientErr, err)
+			}
+		} else {
+			if clientErr != nil || err != nil {
+				t.Fatalf("interim sequence failed: client=%v upstream=%v", clientErr, err)
+			}
+			if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Final") != "stop" {
+				t.Fatalf("RFC 9110 section 15.2: stopped at %s, want the marked final 200", resp.Status)
+			}
 		}
 		remaining, err := io.ReadAll(reader)
 		if err != nil || string(remaining) != remainder {
@@ -134,10 +137,11 @@ var foldedLine = regexp.MustCompile(`\n[ \t]`)
 // status, framing and fields. The allowed differences are the fields that the
 // reader puts back (Connection, and Content-Length beside Transfer-Encoding) and
 // the amount of whitespace where a folded line was rejoined. No claim is made
-// when a colon follows whitespace, because the reader removes that whitespace.
+// when a colon follows whitespace, because the reader removes that whitespace,
+// or about Transfer-Encoding in HTTP/1.0, which the reader refuses.
 func assertSameAsStdlib(t *testing.T, data []byte, req *http.Request, got *http.Response, gotErr error) {
 	t.Helper()
-	if spaceBeforeColon.Match(data) {
+	if spaceBeforeColon.Match(data) || errors.Is(gotErr, errOldTransferEncoding) {
 		return
 	}
 	want, wantErr := http.ReadResponse(bufio.NewReader(bytes.NewReader(data)), req)
@@ -186,6 +190,7 @@ func FuzzUpstreamResponseFraming(f *testing.F) {
 	f.Add([]byte("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"))
+	f.Add([]byte("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 204 No Content\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nX-H: a\rb\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nX-H: a\x00b\r\n\r\n"))

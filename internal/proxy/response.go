@@ -137,6 +137,11 @@ var errContentLengthInvalid = errors.New("invalid Content-Length in upstream res
 // forbidden control octet in a header value (RFC 9110 §5.5 / RFC 9112 §11.1).
 var errMalformedResponse = errors.New("malformed upstream response header")
 
+// errSwitchedProtocols is a sentinel error returned by readForwardableResponse
+// for a 101. The proxy forwards no Upgrade field, so no server may answer with
+// it (RFC 9110 §7.8), and its connection no longer carries HTTP.
+var errSwitchedProtocols = errors.New("server answered 101 Switching Protocols")
+
 // errUpstreamRejectedAuth is a sentinel error returned by readUpstreamResponse
 // when the upstream proxy answers 407: it refused this proxy's credentials.
 var errUpstreamRejectedAuth = errors.New("upstream proxy answered 407 Proxy Authentication Required")
@@ -156,7 +161,8 @@ func readUpstreamResponse(upstreamReader *headReader, req *http.Request, pseudon
 // readForwardableResponse reads one HTTP response, from the upstream proxy or
 // from a direct target, and makes it fit to forward: it validates the
 // Content-Length and header bytes, resolves a Transfer-Encoding /
-// Content-Length conflict, removes hop-by-hop fields and adds Via.
+// Content-Length conflict, removes hop-by-hop fields and adds Via and a missing
+// Date.
 //
 // The response it returns may be a 1xx interim response: http.ReadResponse
 // does not read past one (only http.Transport does), so relay loops that must
@@ -184,6 +190,10 @@ func readForwardableResponse(upstreamReader *headReader, req *http.Request, pseu
 			return nil, errContentLengthInvalid
 		}
 		return nil, err
+	}
+
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		return nil, errSwitchedProtocols
 	}
 
 	// RFC 9112 §6.1: if both Transfer-Encoding and Content-Length
@@ -226,16 +236,26 @@ func readForwardableResponse(upstreamReader *headReader, req *http.Request, pseu
 	// RFC 9110 §7.6.3: a forward proxy MUST add Via to responses.
 	injectVia(resp.Header, resp.Proto, pseudonym)
 
+	// RFC 9110 §6.6.1: a proxy adds the time of receipt to a response without
+	// Date.
+	if _, ok := resp.Header[headerDate]; !ok && !isInterimResponse(resp) && !opensTunnel(req, resp) {
+		resp.Header.Set(headerDate, time.Now().UTC().Format(http.TimeFormat))
+	}
+
 	return resp, nil
 }
 
+// opensTunnel reports whether resp starts a tunnel. Such a response has no body,
+// and its framing fields mean nothing (RFC 9110 §9.3.6).
+func opensTunnel(req *http.Request, resp *http.Response) bool {
+	return req.Method == http.MethodConnect && resp.StatusCode/100 == 2
+}
+
 // isInterimResponse reports whether resp is a 1xx interim response that the
-// proxy must relay or drop before reading the final response. 101 Switching
-// Protocols is excluded: it is the final response of a protocol upgrade, and
-// the HTTP message stream ends there.
+// proxy must relay or drop before reading the final response.
+// readForwardableResponse has already refused a 101.
 func isInterimResponse(resp *http.Response) bool {
-	return resp.StatusCode >= 100 && resp.StatusCode < 200 &&
-		resp.StatusCode != http.StatusSwitchingProtocols
+	return resp.StatusCode >= 100 && resp.StatusCode < 200
 }
 
 // clientCannotParseInterim reports whether the client that sent req cannot
@@ -330,7 +350,7 @@ func exchangeRequest(client net.Conn, clientReader *headReader, upstream *respon
 }
 
 // readThroughInterim reads responses with readOne until the final response
-// arrives. Every 1xx other than 101 is interim (RFC 9110 §15.2): it is relayed
+// arrives. Every 1xx is interim (RFC 9110 §15.2): it is relayed
 // to an HTTP/1.1 client and dropped for an HTTP/1.0 client, and then the read
 // continues, because the final response to the request is still outstanding.
 // Draining this way keeps the upstream reader aligned with the client's

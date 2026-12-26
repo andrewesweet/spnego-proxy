@@ -276,6 +276,20 @@ Defined error types relevant to spnego-proxy:
 - **Unit test**: `TestIsValidHost`.
 - **Traceability**: RFC 9112 §3.2; RFC 9110 §7.2.
 
+#### C10. Date on Responses Without One
+
+> "A recipient with a clock that receives a response message without a Date header field MUST record the time it was received and append a corresponding Date header field to the message's header section if it is cached or forwarded downstream."
+>
+> — RFC 9110, §6.6.1
+
+**Level**: MUST
+**Details**: The proxy adds the field to a final response and never changes a value the server sent. Interim responses, 2xx answers to CONNECT and the proxy's own errors get none.
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestDateAddedToResponse` covers both routes.
+- **Traceability**: RFC 9110 §6.6.1.
+
 ---
 
 ### Group D: CONNECT Tunnel Handling
@@ -559,7 +573,7 @@ For plain HTTP on both upstream and `-noproxy` routes, the proxy reads responses
 **Source**: RFC 9110 §15.2.
 
 **Level**: MUST / MUST NOT
-**Details**: For each request, the proxy keeps reading after every 1xx response other than `101 Switching Protocols` until the final response arrives. It relays interim responses to HTTP/1.1 clients and suppresses them for HTTP/1.0 clients, regardless of whether the request includes `Expect`. Each relayed response carries the proxy's `Via` entry. The interim loop stops at 101 because the HTTP message stream ends at a protocol switch.
+**Details**: For each request, the proxy keeps reading after every 1xx response until the final response arrives, except after `101 Switching Protocols`. It relays interim responses to HTTP/1.1 clients and suppresses them for HTTP/1.0 clients, regardless of whether the request includes `Expect`. Each relayed response carries the proxy's `Via` entry. The proxy never forwards `Upgrade`, so a 101 is a fault of the server (RFC 9110 §7.8): the client gets a 502 with `http_protocol_error`, and both connections close.
 
 Relayed interim responses have no body and omit `Content-Length`, `Transfer-Encoding`, and `Trailer` headers. Header names and values are validated before serialization on both routes.
 
@@ -569,7 +583,7 @@ This behavior applies to plain HTTP and CONNECT through the upstream proxy, and 
 
 - **HTTP regression tests**: The `TestF2_*` tests in [protocol_edge_cases_test.go](../internal/proxy/protocol_edge_cases_test.go) cover ordered interim and final responses, version-dependent suppression, bodyless interim framing, and request/response alignment on both routes.
 - **CONNECT regression test**: `TestD6D7_ConnectInterimResponsesBeforeFinal` in [connect_test.go](../internal/proxy/connect_test.go) covers 103 followed by success or rejection for HTTP/1.1 and HTTP/1.0 clients, including tunnel payload preservation.
-- **Fuzz target**: `FuzzReadThroughInterim` in [response_fuzz_test.go](../internal/proxy/response_fuzz_test.go) checks interim sequences, the 101 stopping point, and unread bytes after the final response.
+- **Fuzz target**: `FuzzReadThroughInterim` in [response_fuzz_test.go](../internal/proxy/response_fuzz_test.go) checks interim sequences, that a 101 is refused, and unread bytes after the final response.
 - **Traceability**: RFC 9110 §15.2; RFC 9112 §6.3.
 
 ---
@@ -699,6 +713,20 @@ Syntax constraints:
 **Testing strategy**:
 
 - **White-box integration test**: `TestHTTP10ClientGetsNoTransferEncoding` covers both routes, HEAD and a malformed chunk.
+- **Traceability**: RFC 9112 §6.1.
+
+#### I5. Transfer-Encoding in an HTTP/1.0 Response
+
+> "A server or client that receives an HTTP/1.0 message containing a Transfer-Encoding header field MUST treat the message as if the framing is faulty, even if a Content-Length is present, and close the connection after processing the message."
+>
+> — RFC 9112, §6.1
+
+**Level**: MUST
+**Details**: The client gets a 502 with `http_protocol_error`, and both connections close.
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestUnusableServerResponse` covers both routes.
 - **Traceability**: RFC 9112 §6.1.
 
 ---
@@ -888,6 +916,7 @@ Per RFC 9113, §8.2.2: "intermediaries SHOULD also remove other connection-speci
 | C6 | Remove whitespace between header name and colon | MUST |
 | C7 | No-transform content integrity | MUST NOT transform |
 | C8 | Exactly one valid Host field | MUST |
+| C10 | Add Date to a response without one | MUST |
 | D1 | CONNECT tunnel establishment | Already implemented |
 | D2 | CONNECT tunnel closure / data draining | Partially implemented |
 | D3 | No Transfer-Encoding in CONNECT 2xx | MUST NOT |
@@ -911,6 +940,7 @@ Per RFC 9113, §8.2.2: "intermediaries SHOULD also remove other connection-speci
 | I1 | No persistent connection with HTTP/1.0 clients | MUST NOT |
 | I2 | Honor Connection: close | MUST |
 | I4 | No Transfer-Encoding to HTTP/1.0 clients | MUST NOT |
+| I5 | HTTP/1.0 response with Transfer-Encoding is faulty | MUST |
 | J1 | Advertise HTTP/1.1 | MUST |
 | J2 | Strip Upgrade unless supported | MUST NOT forward |
 | K3 | Strip Proxy-Connection | SHOULD |
