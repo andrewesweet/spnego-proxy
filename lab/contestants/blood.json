@@ -1,0 +1,29 @@
+{
+  "name": "blood",
+  "dir": "ports/blood",
+  "build": {
+    "release": "blood build proxy.main -o \"$OUT\"",
+    "dev": "blood build proxy.main --dev -o \"$OUT\""
+  },
+  "env": {
+    "BLOOD_THREADS": "$WORKERS"
+  },
+  "edit_file": "main.blood",
+  "edit_from": "(std.sys.Env.var_non_empty(\"NO_PROXY\") ?? std.sys.Env.var_non_empty(\"no_proxy\") ?? \"\", \"env\")",
+  "edit_to": "(std.sys.Env.var_non_empty(\"no_proxy\") ?? std.sys.Env.var_non_empty(\"NO_PROXY\") ?? \"\", \"env\")",
+  "check": [
+    {
+      "name": "format",
+      "run": "! grep -nP '\\t|\\s+$' *.blood"
+    },
+    {
+      "name": "lint",
+      "run": "blood check && out=$(blood lint) && test \"$out\" = 'ok: 0 lint findings' || { echo \"$out\"; exit 1; }"
+    },
+    {
+      "name": "test",
+      "run": "blood test"
+    }
+  ],
+  "native": {}
+}

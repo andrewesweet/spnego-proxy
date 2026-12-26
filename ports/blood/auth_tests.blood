@@ -1,0 +1,270 @@
+namespace proxy
+
+const PASSWORD: str = "correct-horse-1"
+const KDC_HOUR: i64 = 3600
+
+/// How the scripted KDC answers.
+@derive(Copy, Eq)
+enum Mood {
+    Works
+    /// No KDC can be reached.
+    Down
+    /// The KDC says that the password is wrong.
+    Rejects
+    /// Logins work, and the upstream's service is unknown.
+    NoService
+}
+
+/// What the scripted KDC has seen.
+@derive(Copy)
+struct Seen {
+    mood: Mood = .Works
+    close_fails: bool = false
+    logins: u64 = 0
+    tokens: u64 = 0
+    releases: u64 = 0
+}
+
+shareable service KdcScript {
+    fn mood(m: Mood);
+    fn break_close();
+    fn seen() -> Seen;
+}
+
+fn on_login(mut s: Seen) -> Ticket fails { KdcError } {
+    s.logins += 1
+    if s.mood is .Down { fail KdcError { text: "Cannot contact any KDC" } }
+    if s.mood is .Rejects { fail KdcError { rejected: true, text: "Preauthentication failed" } }
+    Ticket { handle: s.logins, start: 0, end: 6 * KDC_HOUR }
+}
+
+fn on_token(mut s: Seen, ticket: Ticket) -> str fails { KdcError } {
+    if s.mood is .NoService { fail KdcError { text: "Server not found" } }
+    s.tokens += 1
+    "ticket-${ticket.handle}-token-${s.tokens}"
+}
+
+fn on_release(mut s: Seen) fails { KdcError } {
+    s.releases += 1
+    if s.close_fails { fail KdcError { text: "cannot destroy the cache" } }
+}
+
+layer Kdc.Scripted: Kdc, KdcScript {
+    let state: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex<Seen>(Seen {})
+    fn login(password: [u8]) -> Ticket fails { KdcError } { std.sync.Shared.with_mutex(state, { mut s => on_login(mut s)? }) }
+    fn token(ticket: Ticket) -> str fails { KdcError } { std.sync.Shared.with_mutex(state, { mut s => on_token(mut s, ticket)? }) }
+    fn release(ticket: Ticket) fails { KdcError } { std.sync.Shared.with_mutex(state, { mut s => on_release(mut s)? }) }
+    fn mood(m: Mood) { std.sync.Shared.with_mutex(state, { mut s => s.mood = m }) }
+    fn break_close() { std.sync.Shared.with_mutex(state, { mut s => s.close_fails = true }) }
+    fn seen() -> Seen { std.sync.Shared.with_mutex(state, { mut s => s }) }
+}
+
+fn guard_of(password_file: str, threshold: u64) -> Guard {
+    let typed = std.bytes.Bytes.from_vec(std.bytes.of_str(if password_file.is_empty() { PASSWORD } else { "" }))
+    Guard.new(Source.new(password_file, move typed, [1, 2, 3]), threshold, 1_000_000_000)
+}
+
+fn seconds(n: i64) -> std.time.Duration { std.time.Duration { ns: n * 1_000_000_000 } }
+
+test "a ticket is used until five sixths of its lifetime have passed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Kdc.Scripted, Log.Live(false) } {
+        let g = guard_of("", 3)
+        assert g.token()? == "ticket-1-token-1"
+        assert g.token()? == "ticket-1-token-2"
+        std.sys.Clock.Test.advance(seconds(5 * KDC_HOUR - 1))
+        assert g.token()? == "ticket-1-token-3"
+        std.sys.Clock.Test.advance(seconds(1))
+        assert g.token()? == "ticket-2-token-4"
+        assert KdcScript.seen().releases == 1
+        g.close()?
+        assert KdcScript.seen().releases == 2
+    }
+}
+
+test "closing twice is closing once, and ends the source" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Kdc.Scripted, Log.Live(false) } {
+        let g = guard_of("", 3)
+        let _ = g.token()?
+        g.close()?
+        g.close()?
+        assert KdcScript.seen().releases == 1
+        let after = try g.token()
+        assert after is .Err(.Credential(text)) && text.contains("closed")
+        assert g.source.typed.is_empty()
+        assert g.recheck_in(0) is .None
+    }
+}
+
+test "every failure has its own answer" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Kdc.Scripted, Log.Live(false) } {
+        KdcScript.mood(.Down)
+        let g = guard_of("", 2)
+        let down = try g.token()
+        assert down is .Err(e) && e.reply() is .CredentialFailure
+        KdcScript.mood(.NoService)
+        let unknown = try g.token()
+        assert unknown is .Err(e) && e.reply() is .NegotiationFailure
+        let open = try g.token()
+        assert open is .Err(e) && e.reply() is .BreakerOpen
+        assert TokenError.Unavailable.reply() is .TokenFailure
+        g.close()?
+    }
+}
+
+test "the token failures answer with the contract's words" {
+    let wanted = [
+        (Reply.TokenFailure, "The proxy failed to acquire a SPNEGO authentication token.")
+        (Reply.CredentialFailure, "Kerberos credentials are expired or unavailable")
+        (Reply.NegotiationFailure, "SPNEGO negotiation with the KDC failed")
+        (Reply.BreakerOpen, "Token acquisition is temporarily disabled")
+    ]
+    for (reply, words) in wanted {
+        let out = std.bytes.Bytes.new()
+        reply.write(mut out)
+        let text = out.to_str()?
+        assert text.starts_with("HTTP/1.1 502 Bad Gateway\r\n")
+        assert text.contains("Proxy-Status: spnego-proxy; error=proxy_internal_error\r\n")
+        assert text.contains(words)
+    }
+}
+
+test "only a refused pre-authentication proves a wrong password" {
+    // KRB5KDC_ERR_PREAUTH_FAILED is error 24 above the library's base.
+    assert is_rejection(-1765328384 + 24)
+    for code in 0..=60 {
+        if code != 24 { assert !is_rejection(-1765328384 + code.to_i32()) }
+    }
+    assert !is_rejection(-1765328228) // KRB5_KDC_UNREACH
+    assert !is_rejection(-1765328164) // KRB5_REALM_CANT_RESOLVE
+}
+
+test "an unreachable KDC does not latch the password" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Kdc.Scripted, Log.Live(false) } {
+        KdcScript.mood(.Down)
+        let g = guard_of("", 3)
+        assert (try g.token()).is_err()
+        assert g.recheck_in(0) is .None
+        KdcScript.mood(.Works)
+        assert (try g.token()).is_ok()
+        assert KdcScript.seen().logins == 2
+        g.close()?
+    }
+}
+
+fn write_secret(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+test "a refused password is not tried again until it changes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Stdio.Capture, Kdc.Scripted, Log.Live(false) } {
+        let dir = std.r#test.TempDir.with_prefix("proxy")?
+        let done = try refuse_then_correct("${dir.path()}/password")
+        dir.close()?
+        done?
+        let log = std.sys.Stdio.Capture.stderr_text()?
+        assert log.contains("KDC rejected the configured password")
+        assert log.contains("password changed; resuming Kerberos logins")
+        assert !log.contains("wrong-horse")
+    }
+}
+
+fn refuse_then_correct(path: str)
+    needs { Kdc, KdcScript, Log, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    write_secret(path, "wrong-horse\n")?
+    KdcScript.mood(.Rejects)
+    let g = guard_of(path, 100)
+    for _ in 0..5 {
+        let r = try g.token()
+        assert r is .Err(e) && e.reply() is .CredentialFailure
+    }
+    assert KdcScript.seen().logins == 1
+    assert g.recheck_in(std.sys.Clock.now()) is .Some(RECHECK)
+    KdcScript.mood(.Works)
+    assert (try g.token()).is_err()
+    // The same password with another line end is the same password.
+    write_secret(path, "wrong-horse\r\n")?
+    assert (try g.token()).is_err()
+    write_secret(path, "right-horse\n")?
+    assert (try g.token()).is_ok()
+    assert KdcScript.seen().logins == 2
+    assert (try g.close()).is_ok()
+}
+
+test "the service name takes either separator" {
+    assert normal_spn("HTTP@host.example") == "HTTP/host.example"
+    assert normal_spn("HTTP/host.example") == "HTTP/host.example"
+    assert normal_spn("HTTP/host@REALM") == "HTTP/host@REALM"
+    assert normal_spn("HTTP") == "HTTP"
+}
+
+/// Runs the authentication task as the proxy does, and sends it `n` requests
+/// at once from as many tasks. The task closes the source when it ends.
+fn burst(n: u64, move g: Guard) -> Vec<Result<str, TokenError>>
+    needs { Kdc, Log, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let boxes: Vec<Mailbox> = Vec.new_linear()
+    open_lanes(1, mut boxes) catch { std.sys.IoError { kind, path } => {
+        free_boxes(move boxes)
+        fail std.sys.IoError { kind, path }
+    } }
+    let desk = std.sync.Mutex.new(move g)
+    let config = Config { upstream: "", pseudonym: "", connect_ports: [], allowed: AllowList { blocks: [] }, noproxy: NoProxy.parse("") }
+    let hub = Hub.new(move config, std.os.from_raw(-1), move boxes)
+    let results: Vec<Result<str, TokenError>> = []
+    scope {
+        let auth = fork { desk.with { mut held => token_task(hub, mut held) } }
+        std.tasks.for_n_unordered(n, n, { i =>
+            let _ = hub.tokens.send(TokenAsk { lane: 0, slot: i, serial: 0 })
+        })
+        while results.len() < n {
+            match hub.boxes[0].letters.recv_timeout(10 * SECOND) {
+                .Ok(.Token { result, .. }) => results.push(result),
+                _ => break,
+            }
+        }
+        hub.dismiss()
+        std.tasks.Task.join_ok(move auth)
+    }
+    let _ = std.sync.Mutex.into_inner(move desk)
+    Hub.free(move hub)
+    results
+}
+
+test "a burst sends no more failing logins than the threshold" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Poll.Live, std.tasks.PoolTasks, Kdc.Scripted, Log.Live(false) } {
+        KdcScript.mood(.Down)
+        let results = burst(10, guard_of("", 3))?
+        assert results.len() == 10
+        assert results.filter({ r => r is .Err(.BreakerOpen(_)) }).len() == 7
+        assert KdcScript.seen().logins == 3
+    }
+}
+
+test "a burst on a half-open circuit logs in once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Poll.Live, std.tasks.PoolTasks, Kdc.Scripted, Log.Live(false) } {
+        KdcScript.mood(.Down)
+        let g = guard_of("", 1)
+        assert (try g.token()).is_err()
+        assert g.breaker.circuit is .Open
+        KdcScript.mood(.Works)
+        std.sys.Clock.Test.advance(seconds(1))
+        let results = burst(10, move g)?
+        assert results.len() == 10
+        assert results.all({ r => r.is_ok() })
+        assert KdcScript.seen().logins == 2
+    }
+}
+
+test "the end of the proxy closes the source once and reports an error" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Poll.Live, std.tasks.PoolTasks, Kdc.Scripted, Log.Live(false) } {
+        KdcScript.break_close()
+        let results = burst(1, guard_of("", 3))?
+        assert results.len() == 1
+        assert KdcScript.seen().releases == 1
+        let log = std.sys.Stdio.Capture.stderr_text()?
+        assert log.contains("failed to close the authentication source")
+        assert log.contains("cannot destroy the cache")
+    }
+}
