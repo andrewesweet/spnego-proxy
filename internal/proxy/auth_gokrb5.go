@@ -62,6 +62,7 @@ type Gokrb5TokenProvider struct {
 	// no renewal goroutine, so reusing it cannot log in outside GetToken.
 	ticketClient    *client.Client
 	ticketRefreshAt time.Time
+	mint            *tokenMint // makes tokens for the current service ticket
 	// stdinPassword holds the password when it was typed at a terminal
 	// (-password-file omitted): there is no file to re-read, so the provider
 	// keeps it for the lifetime of the process.
@@ -201,6 +202,22 @@ func (p *Gokrb5TokenProvider) GetToken() (string, error) {
 	krbClient, err := p.ticketGrantingClient()
 	if err != nil {
 		return "", err
+	}
+	ticket, key, err := krbClient.GetServiceTicket(p.spn)
+	if err != nil {
+		return "", &NegotiationError{authError{msg: fmt.Sprintf("could not initialize context: %v", err), cause: err}}
+	}
+	if len(ticket.EncPart.Cipher) > 0 {
+		if p.mint == nil || p.mint.ticket != &ticket.EncPart.Cipher[0] {
+			p.mint = newTokenMint(krbClient, ticket, key)
+		}
+		if p.mint != nil {
+			token, err := p.mint.token(time.Now())
+			if err != nil {
+				return "", &NegotiationError{authError{msg: fmt.Sprintf("could not make a token: %v", err), cause: err}}
+			}
+			return token, nil
+		}
 	}
 	spnegoClient := spnego.SPNEGOClient(krbClient, p.spn)
 	token, err := spnegoClient.InitSecContext()
@@ -390,6 +407,7 @@ func (p *Gokrb5TokenProvider) Close() error {
 		p.ticketClient.Destroy()
 		p.ticketClient = nil
 	}
+	p.mint = nil
 	if p.rejectWarnTicker != nil {
 		p.rejectWarnTicker.Stop()
 		close(p.rejectWarnStop)
