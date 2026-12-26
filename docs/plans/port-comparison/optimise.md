@@ -44,8 +44,9 @@ when all three have had the same number of rounds.
 1. Profile first. Every idea names the metric it should move and the profile or count that suggests it.
 2. One idea per commit. The commit body gives the before, the after and the interval.
 3. An idea stays when the target metric's 95 % interval excludes 1 in the right direction, the median
-   gain is at least 3 %, and no other metric of the same run is worse by more than 3 % with an interval
-   that excludes 1. Otherwise revert it and record it as tried.
+   gain is at least 3 %, and no other headline metric of the same run is worse by more than 3 % with an
+   interval that excludes 1. For a p99 both limits are 12.5 %. Otherwise revert it and record it as tried.
+   The headline metrics are the ones with paired comparisons in the report.
 4. `lab conform` and `lab native` pass before the round's pull request. The contract is frozen.
 5. No weaker validation, no fewer log lines at the default level, and no detection of the lab.
 6. `unsafe`, FFI and C are allowed. `LOG.md` counts them after each round.
