@@ -336,24 +336,18 @@ test "response heads parse status lines and reasons" {
     assert later.status == 200
 }
 
-test "LF-only heads parse and leading blank lines are refused" {
-    let req = h1_req("GET /lf HTTP/1.1\nHost: lf.example\nX-A: b\n\n")?
-    assert req.text(req.second) == "/lf"
-    assert req.text(req.third) == "HTTP/1.1"
-    match req.find("host") {
-        .Some(f) => assert req.text(f.value) == "lf.example",
-        .None => assert false,
+test "a bare LF is taken in a response and refused in a request" {
+    for raw in [
+        "GET /lf HTTP/1.1\nHost: lf.example\nX-A: b\n\n", "GET /m HTTP/1.1\r\nHost: mixed.example\n\n",
+        "GET /m HTTP/1.1\nHost: mixed.example\r\n\r\n", "GET /m HTTP/1.1\r\nHost: mixed.example\r\n\n",
+    ] {
+        assert (try h1_req(raw)) is .Err(.Malformed)
     }
-    assert req.count("x-a") == 1
 
     let resp = h1_resp("HTTP/1.1 200 OK\nContent-Type: text/plain\nContent-Length: 0\n\n")?
     assert resp.status == 200
     assert resp.text(resp.third) == "OK"
     assert resp.count("content-type") == 1
-
-    let mixed = h1_req("GET /m HTTP/1.1\r\nHost: mixed.example\n\n")?
-    assert mixed.text(mixed.second) == "/m"
-    assert mixed.count("host") == 1
 
     assert (try Head.request(b"\r\nGET / HTTP/1.1\r\n\r\n")) is .Err(.Malformed)
     assert (try Head.request(b"\nGET / HTTP/1.1\r\n\r\n")) is .Err(.Malformed)
