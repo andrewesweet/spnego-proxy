@@ -1,0 +1,73 @@
+namespace proxy
+
+@repr(C) @derive(Copy)
+struct HandleOut { value: u64 }
+
+@repr(C) @derive(Copy)
+struct TimesOut { start: i64, end: i64 }
+
+/// The functions of krb5_shim.c. Only the authentication task calls them; it
+/// is `shareable` because that task does not run on the main thread.
+pub shareable extern service Krb5 {
+    fn setup(config: std.ffi.CStr, mut err: [u8]) -> i32 = "proxy_krb_setup";
+    fn login(principal: std.ffi.CStr, password: [u8], spn: std.ffi.CStr, mut out: HandleOut, mut times: TimesOut, mut err: [u8]) -> i32 = "proxy_krb_login";
+    fn token(handle: u64, mut out: [u8], mut err: [u8]) -> i64 = "proxy_krb_token";
+    fn free(handle: u64) -> i32 = "proxy_krb_free";
+}
+
+/// KRB5KDC_ERR_PREAUTH_FAILED: the KDC could not read a timestamp encrypted
+/// with this password. No other code proves that the password is wrong.
+const PREAUTH_FAILED: i32 = -1765328360
+const ERROR_ROOM: u64 = 512
+const TOKEN_ROOM: u64 = 65536
+
+pub layer Kdc.Mit(principal: str, spn: str): Kdc needs { Krb5 } {
+    fn login(password: [u8]) -> Ticket fails { KdcError } { mit_login(principal, spn, password)? }
+    fn token(ticket: Ticket) -> str fails { KdcError } { mit_token(ticket)? }
+    fn release(ticket: Ticket) fails { KdcError } {
+        let rc = Krb5.free(ticket.handle)
+        if rc != 0 { fail KdcError { text: "krb5 error $rc" } }
+    }
+}
+
+pub fn is_rejection(code: i32) -> bool { code == PREAUTH_FAILED }
+
+fn mit_login(principal: str, spn: str, password: [u8]) -> Ticket needs { Krb5 } fails { KdcError } {
+    let err = std.bytes.Bytes.zeroed(ERROR_ROOM)
+    let out = HandleOut { value: 0 }
+    let times = TimesOut { start: 0, end: 0 }
+    let rc: i32 = provide { std.mem.Arena } {
+        let who = std.ffi.CStr.from_str(principal) catch { std.Malformed { .. } => fail KdcError { text: "invalid user or realm" } }
+        let service = std.ffi.CStr.from_str(spn) catch { std.Malformed { .. } => fail KdcError { text: "invalid service principal name" } }
+        Krb5.login(who, password, service, mut out, mut times, mut err.slice_mut(0, ERROR_ROOM))
+    }
+    if rc != 0 { fail KdcError { rejected: is_rejection(rc), text: c_text(err) } }
+    Ticket { handle: out.value, start: times.start, end: times.end }
+}
+
+fn mit_token(ticket: Ticket) -> str needs { Krb5 } fails { KdcError } {
+    let err = std.bytes.Bytes.zeroed(ERROR_ROOM)
+    let out = std.bytes.Bytes.zeroed(TOKEN_ROOM)
+    let n = Krb5.token(ticket.handle, mut out.slice_mut(0, TOKEN_ROOM), mut err.slice_mut(0, ERROR_ROOM))
+    if n < 0 { fail KdcError { text: c_text(err) } }
+    std.enc.base64_str(out.view_range(0, n.to_u64()), .Standard)
+}
+
+/// Loads the Kerberos configuration. It sets KRB5_CONFIG, so it must run while
+/// the process still has one thread.
+pub fn load_krb5_config(path: str) needs { Krb5 } fails { KdcError } {
+    let err = std.bytes.Bytes.zeroed(ERROR_ROOM)
+    let rc: i32 = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail KdcError { text: "invalid path" } }
+        Krb5.setup(name, mut err.slice_mut(0, ERROR_ROOM))
+    }
+    if rc != 0 { fail KdcError { text: c_text(err) } }
+}
+
+/// The text before the NUL that C wrote.
+fn c_text(b: std.bytes.Bytes) -> str {
+    let end = std.bytes.find_byte(b.view_of(), 0, b.len(), 0)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b.view_range(0, end))
+    std.bytes.Bytes.into_str_lossy(move out)
+}

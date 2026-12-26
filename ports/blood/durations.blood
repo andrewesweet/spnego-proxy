@@ -1,0 +1,100 @@
+namespace proxy
+
+const NANOS: u64 = 1
+pub const MILLISECOND: u64 = 1_000_000
+pub const SECOND: u64 = 1_000_000_000
+pub const MINUTE: u64 = 60_000_000_000
+const HOUR: u64 = 3_600_000_000_000
+
+/// Reads a duration such as `1m30s`, `250ms` or `-1.5h` into nanoseconds. This
+/// is the notation of the command-line contract.
+pub fn parse_duration(s: str) -> i64 fails { std.Malformed } {
+    let at: u64 = 0
+    let negative = s.starts_with("-")
+    if negative || s.starts_with("+") { at = 1 }
+    if s[at..s.len()] == "0" { return 0 }
+    if at == s.len() { fail std.Malformed { at } }
+    let total: u64 = 0
+    while at < s.len() {
+        let whole: u64 = 0
+        let digits: u64 = 0
+        while at < s.len() && is_digit(s.byte(at)) {
+            if whole > 1_000_000_000_000_000_000 { fail std.Malformed { at } }
+            whole = whole * 10 + (s.byte(at) - '0').to_u64()
+            digits += 1
+            at += 1
+        }
+        let part: u64 = 0
+        let scale: u64 = 1
+        if at < s.len() && s.byte(at) == '.' {
+            at += 1
+            while at < s.len() && is_digit(s.byte(at)) {
+                if scale < 1_000_000_000 {
+                    part = part * 10 + (s.byte(at) - '0').to_u64()
+                    scale *= 10
+                }
+                digits += 1
+                at += 1
+            }
+        }
+        if digits == 0 { fail std.Malformed { at } }
+        let from = at
+        while at < s.len() && s.byte(at) != '.' && !is_digit(s.byte(at)) {
+            at += 1
+        }
+        let unit = unit_of(s[from..at])
+        if unit == 0 { fail std.Malformed { at: from } }
+        let limit: u64 = 9_223_372_036_854_775_807
+        if whole > (limit - total) / unit { fail std.Malformed { at: from } }
+        total += whole * unit
+        // The fraction is below one unit, so split it to stay inside 64 bits.
+        let extra = unit / scale * part + unit % scale * part / scale
+        if extra > limit - total { fail std.Malformed { at: from } }
+        total += extra
+    }
+    if negative { -total.to_i64() } else { total.to_i64() }
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn unit_of(s: str) -> u64 {
+    match s {
+        "ns" => NANOS,
+        "us" | "µs" | "μs" => 1_000,
+        "ms" => MILLISECOND,
+        "s" => SECOND,
+        "m" => MINUTE,
+        "h" => HOUR,
+        _ => 0,
+    }
+}
+
+/// Writes nanoseconds in the notation [[parse_duration]] reads, such as `5m0s`.
+pub fn show_duration(ns: i64) -> str {
+    if ns == 0 { return "0s" }
+    let sign = if ns < 0 { "-" } else { "" }
+    let n = if ns < 0 { (-(ns + 1)).to_u64() + 1 } else { ns.to_u64() }
+    if n < 1_000 { return "$sign${n}ns" }
+    if n < MILLISECOND { return "$sign${decimal_of(n, 1_000)}µs" }
+    if n < SECOND { return "$sign${decimal_of(n, MILLISECOND)}ms" }
+    let hours = n / HOUR
+    let minutes = n % HOUR / MINUTE
+    let seconds = decimal_of(n % MINUTE, SECOND)
+    if hours > 0 { return "$sign${hours}h${minutes}m${seconds}s" }
+    if minutes > 0 { return "$sign${minutes}m${seconds}s" }
+    "$sign${seconds}s"
+}
+
+/// `n / unit` with only the decimal places it needs.
+fn decimal_of(n: u64, unit: u64) -> str {
+    let out = "${n / unit}"
+    let rest = n % unit
+    if rest > 0 { out.push(".") }
+    let place = unit / 10
+    while rest > 0 {
+        out.push("${rest / place}")
+        rest = rest % place
+        place /= 10
+    }
+    out
+}

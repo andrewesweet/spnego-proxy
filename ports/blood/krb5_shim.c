@@ -49,15 +49,17 @@ int32_t proxy_krb_setup(const char *config, char *err, size_t cap) {
     return 0;
 }
 
-void proxy_krb_free(uint64_t handle) {
+int32_t proxy_krb_free(uint64_t handle) {
     ticket *t = (ticket *)(uintptr_t)handle;
+    krb5_error_code rc = 0;
     OM_uint32 min;
-    if (!t) return;
+    if (!t) return 0;
     if (t->target) gss_release_name(&min, &t->target);
     if (t->cred) gss_release_cred(&min, &t->cred);
-    if (t->cc) krb5_cc_destroy(t->ctx, t->cc);
+    if (t->cc) rc = krb5_cc_destroy(t->ctx, t->cc);
     if (t->ctx) krb5_free_context(t->ctx);
     free(t);
+    return rc;
 }
 
 /* Exactly one password login. krb5_get_init_creds_password would repeat a

@@ -1,0 +1,698 @@
+namespace proxy
+
+/// A wire stops taking more to send once this much is waiting.
+pub const HIGH_WATER: u64 = 262_144
+/// How long a closing connection waits for the client to finish, so that the
+/// kernel does not reset it and destroy the last reply.
+const LINGER: u64 = 1_000_000_000
+
+/// What every session reads and none changes.
+pub struct Config {
+    pub upstream: str
+    pub pseudonym: str
+    /// Nanoseconds; `0` means no limit in each of these.
+    pub dial_timeout: u64 = 0
+    pub read_timeout: u64 = 0
+    pub response_timeout: u64 = 0
+    pub idle_timeout: u64 = 0
+    pub keepalive: u64 = 0
+    pub max_conns: u64 = 0
+    pub connect_ports: Vec<str>
+    pub allowed: AllowList
+    pub noproxy: NoProxy
+    pub forwarded: bool = false
+    pub x_forwarded_for: bool = false
+}
+
+/// One connection and the bytes on their way in and out of it.
+pub struct Wire {
+    pub fd: i32 = -1
+    /// Unique within an event loop, so that a late event for a closed
+    /// connection is never taken for one of its successor.
+    pub serial: u64 = 0
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub sent: u64 = 0
+    /// The peer has ended its stream.
+    pub eof: bool = false
+    /// End our stream once `tx` is out.
+    pub finish: bool = false
+    /// Our stream has ended.
+    pub fin: bool = false
+    /// Reading or writing failed.
+    pub broken: bool = false
+    /// The interest that the poller holds: 1 for reading and 2 for writing.
+    pub watched: u8 = 0
+}
+
+pub fn Wire.new() -> Wire { Wire { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() } }
+
+pub fn Wire.is_open(w: Wire) -> bool { w.fd >= 0 }
+
+pub fn Wire.waiting(w: Wire) -> u64 { w.tx.len() - w.sent }
+
+fn Wire.has_room(w: Wire) -> bool { w.waiting() < HIGH_WATER }
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// Waiting for a request.
+    Head
+    /// Waiting for the authentication task.
+    Token
+    /// Resolving, connecting to or shaking hands with the next hop.
+    Dial
+    /// A request and its response are in flight, in both directions at once.
+    Exchange
+    Tunnel
+    /// The last bytes go out, and then the client connection ends.
+    Closing
+}
+
+/// What a session needs from the event loop before it can go on.
+pub enum Need {
+    Nothing
+    Token
+    Dial { host: str }
+    /// Close both connections. `reset` makes sure that the client cannot take
+    /// a response that was cut short for a complete one.
+    Close { reset: bool }
+}
+
+struct Request {
+    head: Head
+    target: Target
+    framing: Framing
+}
+
+/// One client connection and everything that is done for it. It reads and
+/// writes buffers only; the event loop moves them.
+pub struct Session {
+    pub phase: Phase = .Head
+    pub client: Wire
+    pub server: Wire
+    /// The client address, for logs and for X-Forwarded-For.
+    pub peer: str = ""
+    pub client_ip: str = ""
+    /// `server` goes straight to `bound` and not to the upstream proxy.
+    pub direct: bool = false
+    pub bound: str = ""
+    /// An idle upstream connection, kept while a direct one is in use.
+    parked: i32 = -1
+    /// Connections the event loop has to close.
+    pub retired: Vec<i32>
+    request: Option<Request> = .None
+    token: str = ""
+    response: Option<Head> = .None
+    upload: Body
+    download: Body
+    answered: bool = false
+    keep: bool = false
+    scanned: u64 = 0
+    served: u64 = 0
+    /// When the current wait began.
+    pub mark: u64
+}
+
+pub fn Session.new(fd: i32, serial: u64, peer: str, client_ip: str, now: u64) -> Session {
+    let client = Wire.new()
+    client.fd = fd
+    client.serial = serial
+    Session {
+        client
+        server: Wire.new()
+        peer: peer.clone()
+        client_ip: client_ip.clone()
+        retired: []
+        upload: Body.new(.Empty, true)
+        download: Body.new(.Empty, true)
+        mark: now
+    }
+}
+
+enum Turn {
+    /// Something changed, so look again.
+    Again
+    /// Only new input, output or time can change anything.
+    Wait
+    Ask { need: Need }
+}
+
+/// Goes as far as the buffered bytes allow.
+pub fn Session.drive(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Need needs { Log, std.sys.Random } {
+    loop {
+        let turn: Turn = match s.phase {
+            .Head => s.on_head(cfg, stopping, now),
+            .Token | .Dial => .Wait,
+            .Exchange => s.on_exchange(cfg, stopping, now),
+            .Tunnel => s.on_tunnel(),
+            .Closing => s.on_closing(),
+        }
+        match move turn {
+            .Again => continue,
+            .Wait => return .Nothing,
+            .Ask(need) => return need,
+        }
+    }
+}
+
+/// Whether the session wants to read from the client.
+pub fn Session.reads_client(s: Session) -> bool {
+    if s.client.eof || s.client.broken { return false }
+    match s.phase {
+        .Head | .Closing => true,
+        .Token | .Dial => false,
+        .Exchange => !s.upload.done && !s.server.broken && s.client.rx.is_empty() && s.server.has_room(),
+        .Tunnel => s.client.rx.is_empty() && s.server.has_room(),
+    }
+}
+
+/// Whether the session wants to read from the server. An idle one is read too,
+/// to notice when it closes.
+pub fn Session.reads_server(s: Session) -> bool {
+    if s.server.eof || s.server.broken { return false }
+    match s.phase {
+        .Head => true,
+        .Token | .Dial | .Closing => false,
+        .Exchange => (!s.answered || s.server.rx.is_empty()) && s.client.has_room(),
+        .Tunnel => s.server.rx.is_empty() && s.client.has_room(),
+    }
+}
+
+/// Whether time counts against the response timeout: the server has everything
+/// it was sent, and the client is not what holds the response up.
+fn Session.awaits_server(s: Session) -> bool {
+    if s.phase != .Exchange || s.server.waiting() > 0 || !s.client.has_room() { return false }
+    s.upload.done || (s.upload.untouched() && s.expects_continue())
+}
+
+fn Session.expects_continue(s: Session) -> bool {
+    match s.request {
+        .Some(r) => r.head.expects_continue(),
+        .None => false,
+    }
+}
+
+/// Called before the event loop moves any bytes. A wait that does not count
+/// starts again from now.
+pub fn Session.touch(mut s: Session, now: u64) {
+    if s.phase is .Exchange && !s.awaits_server() { s.mark = now }
+}
+
+/// Called when bytes moved on the server side, or either side of a tunnel.
+pub fn Session.progress(mut s: Session, now: u64) {
+    if s.phase is .Exchange | .Tunnel { s.mark = now }
+}
+
+/// When [[Session.expire]] is due, if at all. The event loop times a dial itself.
+pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
+    let limit = match s.phase {
+        .Head => cfg.read_timeout,
+        .Token | .Dial => 0,
+        .Exchange => if s.awaits_server() { cfg.response_timeout } else { 0 },
+        .Tunnel => cfg.idle_timeout,
+        .Closing => if s.client.fin { LINGER } else { 0 },
+    }
+    if limit == 0 { .None } else { .Some(s.mark + limit) }
+}
+
+/// The wait that [[Session.deadline]] limits has lasted too long.
+pub fn Session.expire(mut s: Session, now: u64) -> Need needs { Log } {
+    match s.phase {
+        .Head => {
+            if s.served > 0 { return .Close { reset: false } }
+            s.refuse_request("i/o timeout", now)
+        },
+        .Exchange => {
+            Log.event(.Warn, "timed out waiting for a response", [attr("error_type", Reply.ReadTimeout.token()), attr("client_addr", s.peer)])
+            if s.answered { return s.cut_short() }
+            s.refuse(.ReadTimeout, now)
+        },
+        .Tunnel => {
+            Log.event(.Debug, "tunnel closed after idle timeout", [attr("client_addr", s.peer)])
+            return .Close { reset: false }
+        },
+        .Token | .Dial | .Closing => return .Close { reset: false },
+    }
+    .Nothing
+}
+
+/// Ends the session when a response cannot be completed.
+fn Session.cut_short(s: Session) -> Need {
+    let ends_by_close = !s.download.rechunk || s.download.framing is .UntilClose
+    .Close { reset: ends_by_close }
+}
+
+/// Lets the server connection go, with anything still in its buffers.
+fn Session.retire_server(mut s: Session) {
+    if s.server.is_open() { s.retired.push(s.server.fd) }
+    s.server = Wire.new()
+    s.bound = ""
+}
+
+/// Ends the client connection once everything for it has been sent.
+fn Session.begin_closing(mut s: Session, now: u64) {
+    s.retire_server()
+    if s.parked >= 0 {
+        s.retired.push(s.parked)
+        s.parked = -1
+    }
+    s.client.finish = true
+    s.phase = .Closing
+    s.mark = now
+}
+
+/// Answers with an error, which always ends the client connection.
+pub fn Session.refuse(mut s: Session, reply: Reply, now: u64) {
+    reply.write(mut s.client.tx)
+    s.begin_closing(now)
+}
+
+fn Session.refuse_request(mut s: Session, why: str, now: u64) needs { Log } {
+    Log.event(.Error, "failed to read request", [attr("error", why), attr("error_type", Reply.BadRequest.token()), attr("client_addr", s.peer)])
+    s.refuse(.BadRequest, now)
+}
+
+fn Session.on_closing(mut s: Session) -> Turn {
+    s.client.rx.clear()
+    if s.client.fin && s.client.eof { .Ask(.Close { reset: false }) } else { .Wait }
+}
+
+/// A request that cannot be read. Only the first one on a connection is
+/// answered: after that the client may already be waiting for something else.
+fn Session.bad_request(mut s: Session, why: str, now: u64) -> Turn needs { Log } {
+    if s.served > 0 {
+        Log.event(.Debug, "keep-alive loop ended", [attr("error", why), attr("client_addr", s.peer)])
+        s.begin_closing(now)
+    } else {
+        s.refuse_request(why, now)
+    }
+    .Again
+}
+
+fn Session.on_head(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Turn needs { Log, std.sys.Random } {
+    if s.server.is_open() && (s.server.eof || s.server.broken || !s.server.rx.is_empty()) { s.retire_server() }
+    if stopping {
+        // Responses that are already written still go out in full.
+        if s.client.waiting() == 0 { return .Ask(.Close { reset: false }) }
+        s.begin_closing(now)
+        return .Again
+    }
+    let blank = leading_blank(s.client.rx.view_of())
+    if blank > 0 {
+        s.client.rx.consume(blank)
+        s.scanned = 0
+    }
+    let .Some(end) = head_end(s.client.rx.view_of(), s.scanned) else {
+        s.scanned = s.client.rx.len()
+        if s.scanned > MAX_HEAD { return s.bad_request("request head too large", now) }
+        if !s.client.eof { return .Wait }
+        if s.scanned > 0 { return s.bad_request("unexpected EOF", now) }
+        s.begin_closing(now)
+        return .Again
+    }
+    let read = try read_request(s.client.rx.view_range(0, end))
+    s.client.rx.consume(end)
+    s.scanned = 0
+    match move read {
+        .Ok(r) => s.route(move r, cfg, now),
+        .Err(e) => s.bad_request(e.why, now),
+    }
+}
+
+struct Unreadable { why: str }
+
+fn read_request(bytes: [u8]) -> Request fails { Unreadable } {
+    if bytes.len > MAX_HEAD { fail Unreadable { why: "request head too large" } }
+    let head = Head.request(bytes) catch {
+        HeadError.Malformed => fail Unreadable { why: "malformed HTTP request" },
+        HeadError.BadField => fail Unreadable { why: "malformed header field" },
+    }
+    let target = Target.of(head) catch {
+        HeadError.Malformed | HeadError.BadField => fail Unreadable { why: "malformed request target" },
+    }
+    // A tunnel starts right after the head, so a CONNECT never has a body.
+    let framing: Framing = if target.form is .Authority { .Empty } else {
+        head.request_framing() catch {
+            FramingError.BadLength => fail Unreadable { why: "bad Content-Length" },
+            FramingError.BadCoding => fail Unreadable { why: "unsupported transfer encoding" },
+        }
+    }
+    if target.form is .Authority && split_host_port(target.host) is .None { fail Unreadable { why: "CONNECT target has no port" } }
+    Request { head, target, framing }
+}
+
+/// Checks a request and decides which way it goes.
+fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn needs { Log, std.sys.Random } {
+    let connect = r.target.form is .Authority
+    let method = r.head.text(r.head.first)
+    if r.head.passed_through(cfg.pseudonym) {
+        let via = std.text.join(r.head.members("via"), ", ")
+        Log.event(.Warn, "proxy loop detected", [
+            attr("via", via), attr("pseudonym", cfg.pseudonym), attr("client_addr", s.peer)
+            attr("method", method), attr("host", r.target.host)
+        ])
+        s.refuse(.LoopDetected, now)
+        return .Again
+    }
+    if connect {
+        let port = match split_host_port(r.target.host) {
+            .Some(hp) => hp.port.clone(),
+            .None => "",
+        }
+        if parse_port(port) is .None { return s.bad_request("CONNECT target has no valid port", now) }
+        if !port_allowed(port, cfg.connect_ports) {
+            Log.event(.Warn, "CONNECT port not allowed", [attr("host", r.target.host), attr("port", port), attr("client_addr", s.peer)])
+            s.refuse(.ForbiddenPort, now)
+            return .Again
+        }
+    }
+    if r.head.hops() is .Last {
+        write_terminal_reply(r.head.method_is("OPTIONS"), mut s.client.tx)
+        s.begin_closing(now)
+        return .Again
+    }
+    if r.target.host.is_empty() { return s.bad_request("missing Host", now) }
+    if r.framing is .Chunked && r.head.count("content-length") > 0 { log_conflict("request", r.head) }
+
+    let host = r.target.host.clone()
+    let bypass = cfg.noproxy.matched(host)
+    if bypass is .Some(pattern) {
+        Log.event(.Debug, "noproxy bypass", [attr("host", host), attr("pattern", pattern), attr("method", method), attr("client_addr", s.peer)])
+        if s.server.is_open() && s.direct && same_host(host, s.bound, "80") {
+            if connect {
+                Log.event(.Warn, "noproxy pipelined CONNECT on HTTP connection", [attr("client_addr", s.peer)])
+                s.refuse(.MismatchedTarget, now)
+                return .Again
+            }
+            s.request = .Some(r)
+            s.begin_exchange(cfg, now)
+            return .Again
+        }
+        s.leave_server()
+        s.direct = true
+        s.bound = host.clone()
+        s.request = .Some(r)
+        s.phase = .Dial
+        return .Ask(.Dial(direct_address(host, if connect { "443" } else { "80" })))
+    }
+    s.request = .Some(r)
+    if !connect {
+        if s.direct { s.leave_server() }
+        if s.parked >= 0 && !s.server.is_open() {
+            s.server.fd = s.parked
+            s.parked = -1
+        }
+        if s.server.is_open() {
+            s.begin_exchange(cfg, now)
+            return .Again
+        }
+    } else {
+        s.retire_server()
+    }
+    s.direct = false
+    s.phase = .Token
+    .Ask(.Token)
+}
+
+/// Makes room for another server connection. An upstream one is parked,
+/// because using it again costs no token.
+fn Session.leave_server(mut s: Session) {
+    if s.server.is_open() && !s.direct {
+        if s.parked >= 0 { s.retired.push(s.parked) }
+        s.parked = s.server.fd
+        s.server = Wire.new()
+    } else {
+        s.retire_server()
+    }
+}
+
+/// The parked connection, which the event loop must not poll.
+pub fn Session.parked_fd(s: Session) -> i32 { s.parked }
+
+fn direct_address(host: str, default_port: str) -> str {
+    match split_host_port(host) {
+        .Some(hp) => join_host_port(hp.host, if hp.port.is_empty() { default_port } else { hp.port }),
+        .None => join_host_port(without_brackets(host), default_port),
+    }
+}
+
+fn log_conflict(direction: str, h: Head) needs { Log } {
+    let length = match h.find("content-length") {
+        .Some(f) => h.text(f.value),
+        .None => "",
+    }
+    Log.event(.Warn, "TE/CL conflict resolved", [
+        attr("direction", direction)
+        attr("action", "removed Content-Length per RFC 9110 §6.2")
+        Attr { key: "transfer_encoding", value: .List(h.members("transfer-encoding")) }
+        attr("content_length", length)
+    ])
+}
+
+/// The authentication task has answered.
+pub fn Session.token_ready(mut s: Session, move result: Result<str, TokenError>, cfg: Config, now: u64) -> Need needs { Log } {
+    match move result {
+        .Ok(token) => {
+            s.token = token
+            s.phase = .Dial
+            .Dial(cfg.upstream.clone())
+        },
+        .Err(e) => {
+            let reply = e.reply()
+            let (method, host) = s.request_names()
+            Log.event(.Error, "failed to get SPNEGO token", [
+                attr("error", e.text()), attr("error_type", reply.token()), attr("client_addr", s.peer)
+                attr("upstream_addr", cfg.upstream), attr("method", method), attr("host", host)
+            ])
+            s.refuse(reply, now)
+            .Nothing
+        },
+    }
+}
+
+fn Session.request_names(s: Session) -> (str, str) {
+    match s.request {
+        .Some(r) => (r.head.text(r.head.first), r.target.host.clone()),
+        .None => ("", ""),
+    }
+}
+
+/// The next hop could not be reached.
+pub fn Session.dial_failed(mut s: Session, cfg: Config, timed_out: bool, why: str, now: u64) needs { Log } {
+    let reply: Reply = if timed_out { .ConnectionTimeout } else { .ConnectionRefused }
+    if s.direct {
+        let connect = s.is_connect()
+        Log.event(.Error, if timed_out { "noproxy direct dial timeout" } else { "noproxy direct dial failed" }, [
+            attr("error", why), attr("error_type", reply.token())
+            attr("target", direct_address(s.bound, if connect { "443" } else { "80" }))
+            attr("client_addr", s.peer), attr("path", if connect { "CONNECT" } else { "HTTP" })
+        ])
+    } else {
+        Log.event(.Error, "failed to connect to proxy", [
+            attr("error", why), attr("error_type", reply.token()), attr("client_addr", s.peer), attr("upstream_addr", cfg.upstream)
+        ])
+    }
+    s.refuse(reply, now)
+}
+
+fn Session.is_connect(s: Session) -> bool {
+    match s.request {
+        .Some(r) => r.target.form is .Authority,
+        .None => false,
+    }
+}
+
+/// The next hop is connected, so the request can go out.
+pub fn Session.server_ready(mut s: Session, cfg: Config, now: u64) needs { Log, std.sys.Random } {
+    if !s.direct || !s.is_connect() {
+        s.begin_exchange(cfg, now)
+        return
+    }
+    let minor: u8 = match s.request {
+        .Some(r) => r.head.minor,
+        .None => 1,
+    }
+    write_direct_open(minor, cfg.pseudonym, mut s.client.tx)
+    Log.event(.Debug, "noproxy CONNECT tunnel established", [attr("target", s.bound), attr("client_addr", s.peer)])
+    s.phase = .Tunnel
+    s.mark = now
+}
+
+fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, std.sys.Random } {
+    let held = std.mem.take(mut s.request)
+    let .Some(r) = held else { return }
+    let forwarding = Forwarding {
+        forwarded_id: if cfg.forwarded && !s.direct { "_${random_hex(4)}" } else { "" }
+        client_ip: if cfg.x_forwarded_for && !s.direct { s.client_ip.clone() } else { "" }
+    }
+    let conflict = r.framing is .Chunked && r.head.count("content-length") > 0
+    s.keep = !r.head.wants_close() && !conflict && !(r.target.form is .Authority)
+    let how = Onward {
+        pseudonym: cfg.pseudonym.clone()
+        direct: s.direct
+        token: std.mem.take(mut s.token)
+        framing: r.framing
+        close: !s.keep
+        forwarding
+    }
+    write_request(r.head, r.target, how, mut s.server.tx)
+    s.upload = Body.new(r.framing, true)
+    s.request = .Some(r)
+    s.response = .None
+    s.answered = false
+    s.scanned = 0
+    s.phase = .Exchange
+    s.mark = now
+}
+
+fn Session.on_exchange(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Turn needs { Log } {
+    if !s.upload.done && !s.server.broken {
+        if !s.client.rx.is_empty() && s.server.has_room() {
+            let taken = s.upload.relay(s.client.rx.view_of(), mut s.server.tx) catch {
+                BadBody {} => {
+                    if s.answered { return .Ask(s.cut_short()) }
+                    s.refuse_request("malformed chunked encoding", now)
+                    return .Again
+                },
+            }
+            s.client.rx.consume(taken)
+            if s.upload.done && s.upload.framing is .Chunked { s.server.tx.push_str("0\r\n\r\n") }
+        }
+        // The client left in the middle of its request.
+        if !s.upload.done && s.client.eof && s.client.rx.is_empty() { return .Ask(.Close { reset: false }) }
+    }
+    if s.answered { s.relay_body(now) } else { s.read_answer(cfg, stopping, now) }
+}
+
+/// Reads one interim or final response head from the server.
+fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Turn needs { Log } {
+    let end = match head_end(s.server.rx.view_of(), s.scanned) {
+        .Some(n) => n,
+        .None => {
+            let n = s.server.rx.len()
+            s.scanned = n
+            if n > MAX_HEAD { return s.bad_response(.UnparseableResponse, "response head too large", cfg, now) }
+            if n >= 5 && !std.bytes.starts_with(s.server.rx.view_of(), "HTTP/") {
+                return s.bad_response(.UnparseableResponse, "malformed HTTP response", cfg, now)
+            }
+            if s.server.broken { return s.bad_response(.ConnectionTerminated, "connection lost", cfg, now) }
+            if s.server.eof { return s.bad_response(.UnparseableResponse, "unexpected EOF", cfg, now) }
+            return .Wait
+        },
+    }
+    let head = Head.response(s.server.rx.view_range(0, end)) catch {
+        HeadError.Malformed => return s.bad_response(.UnparseableResponse, "malformed HTTP response", cfg, now),
+        HeadError.BadField => return s.bad_response(.BadResponseHeader, "malformed upstream response header", cfg, now),
+    }
+    s.server.rx.consume(end)
+    s.scanned = 0
+    let (minor, connect, to_head): (u8, bool, bool) = match s.request {
+        .Some(r) => (r.head.minor, r.target.form is .Authority, r.head.method_is("HEAD")),
+        .None => (1, false, false),
+    }
+    if head.status < 200 && head.status != 101 {
+        if minor == 1 { write_interim(head, cfg.pseudonym, mut s.client.tx) }
+        return .Again
+    }
+    if head.status == 407 && !s.direct { return s.bad_response(.UpstreamRejectedAuth, "upstream answered 407", cfg, now) }
+    if connect && head.status >= 200 && head.status < 300 {
+        write_tunnel_open(head, cfg.pseudonym, mut s.client.tx)
+        Log.event(.Debug, "CONNECT tunnel established", [attr("client_addr", s.peer), attr("upstream_addr", cfg.upstream)])
+        s.phase = .Tunnel
+        s.mark = now
+        return .Again
+    }
+    let framing = head.response_framing(to_head) catch {
+        FramingError.BadLength => return s.bad_response(.BadContentLength, "invalid Content-Length in upstream response", cfg, now),
+        FramingError.BadCoding => return s.bad_response(.UnparseableResponse, "unsupported transfer encoding", cfg, now),
+    }
+    if framing is .Chunked && head.count("content-length") > 0 { log_conflict("response", head) }
+    if head.wants_close() || framing is .UntilClose || !s.upload.done || head.status == 101 || stopping { s.keep = false }
+    let how = Homeward { pseudonym: cfg.pseudonym.clone(), framing, to_head, rechunk: minor == 1, close: !s.keep }
+    write_response(head, how, mut s.client.tx)
+    s.download = Body.new(framing, minor == 1)
+    s.response = .Some(head)
+    s.answered = true
+    .Again
+}
+
+fn Session.bad_response(mut s: Session, reply: Reply, why: str, cfg: Config, now: u64) -> Turn needs { Log } {
+    let (level, msg): (Level, str) = match reply {
+        .BadContentLength | .BadResponseHeader => (.Error, why.clone()),
+        .UpstreamRejectedAuth => (.Error, "upstream proxy rejected the Kerberos authentication"),
+        .ConnectionTerminated => (.Error, "failed to relay the request to the next hop"),
+        _ => (.Warn, "unparseable upstream response"),
+    }
+    Log.event(level, msg, [
+        attr("error", why), attr("error_type", reply.token()), attr("client_addr", s.peer)
+        attr("upstream_addr", if s.direct { s.bound } else { cfg.upstream })
+    ])
+    s.refuse(reply, now)
+    .Again
+}
+
+fn Session.relay_body(mut s: Session, now: u64) -> Turn {
+    if !s.download.done {
+        if !s.server.rx.is_empty() && s.client.has_room() {
+            let taken = s.download.relay(s.server.rx.view_of(), mut s.client.tx) catch { BadBody {} => return .Ask(s.cut_short()) }
+            s.server.rx.consume(taken)
+            if s.download.done && s.download.framing is .Chunked && s.download.rechunk {
+                s.client.tx.push_str("0\r\n")
+                let ok = match s.response {
+                    .Some(h) => (try write_trailers(h, s.download.trailer_bytes(), mut s.client.tx)).is_ok(),
+                    .None => true,
+                }
+                if !ok { return .Ask(s.cut_short()) }
+                s.client.tx.push_str("\r\n")
+            }
+        }
+        if !s.download.done {
+            if !s.server.rx.is_empty() || !(s.server.eof || s.server.broken) { return .Wait }
+            if s.server.broken || !s.download.may_end() { return .Ask(s.cut_short()) }
+        }
+    }
+    s.request = .None
+    s.response = .None
+    if !s.keep {
+        s.begin_closing(now)
+        return .Again
+    }
+    s.served += 1
+    s.scanned = 0
+    s.phase = .Head
+    s.mark = now
+    .Again
+}
+
+fn Session.on_tunnel(mut s: Session) -> Turn {
+    if s.client.broken || s.server.broken { return .Ask(.Close { reset: false }) }
+    pass_on(mut s.client, mut s.server)
+    pass_on(mut s.server, mut s.client)
+    if s.client.fin && s.server.fin { .Ask(.Close { reset: false }) } else { .Wait }
+}
+
+/// Moves what one side of a tunnel sent to the other side, and its end of stream after it.
+fn pass_on(mut from: Wire, mut to: Wire) {
+    if !from.rx.is_empty() && to.has_room() {
+        if to.waiting() == 0 {
+            to.tx.clear()
+            to.sent = 0
+            std.mem.swap(mut from.rx, mut to.tx)
+        } else {
+            to.tx.push_bytes(from.rx.view_of())
+            from.rx.clear()
+        }
+    }
+    if from.eof && from.rx.is_empty() { to.finish = true }
+}
+
+/// `n` random bytes in lower-case hexadecimal.
+pub fn random_hex(n: u64) -> str needs { std.sys.Random, Log } {
+    let bytes = std.sys.Random.bytes(n) catch {
+        std.os.Errno { .. } => {
+            Log.event(.Error, "entropy source failure", [])
+            []
+        },
+    }
+    std.enc.hex_str(bytes)
+}

@@ -1,0 +1,220 @@
+namespace proxy
+
+/// The trimmed, non-empty members of a comma-separated option.
+pub fn split_csv(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.split(",") {
+        let member = part.trim()
+        if !member.is_empty() { out.push(member) }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct HostPort {
+    pub host: str
+    pub port: str
+}
+
+/// Splits `host:port` or `[v6]:port`. A missing port, or an IPv6 address
+/// without brackets, answers `None`.
+pub fn split_host_port(s: str) -> Option<HostPort> {
+    let colon = std.text.rfind(s, ":") catch { NotFound { .. } => return .None }
+    let bracketed = s.starts_with("[")
+    if bracketed && (colon < 2 || s.byte(colon - 1) != ']') { return .None }
+    let host = if bracketed { s[1..colon - 1].clone() } else { s[0..colon].clone() }
+    if host.contains("[") || host.contains("]") || (!bracketed && host.contains(":")) { return .None }
+    .Some(HostPort { host, port: s[colon + 1..s.len()].clone() })
+}
+
+/// The host of `host:port`, or the whole text when it has no port.
+pub fn host_of(s: str) -> str {
+    match split_host_port(s) {
+        .Some(hp) => hp.host.clone(),
+        .None => without_brackets(s),
+    }
+}
+
+fn without_brackets(s: str) -> str {
+    if s.len() >= 2 && s.starts_with("[") && s.ends_with("]") { return s[1..s.len() - 1].clone() }
+    s.clone()
+}
+
+pub fn join_host_port(host: str, port: str) -> str {
+    if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
+}
+
+/// One spelling for every way to write the same host and port.
+pub fn canonical_host(s: str, default_port: str) -> str {
+    let low = std.text.ascii_lower_str(s.trim())
+    match split_host_port(low) {
+        .Some(hp) => join_host_port(hp.host, if hp.port.is_empty() { default_port } else { hp.port }),
+        .None => join_host_port(without_brackets(low), default_port),
+    }
+}
+
+pub fn same_host(a: str, b: str, default_port: str) -> bool {
+    canonical_host(a, default_port) == canonical_host(b, default_port)
+}
+
+/// A port from 1 to 65535 in decimal digits.
+pub fn parse_port(s: str) -> Option<u16> {
+    let n = decimal(s) catch { std.Malformed { .. } => return .None }
+    if n == 0 || n > 65535 { return .None }
+    .Some(n.to_u16())
+}
+
+/// An address range. An IPv4 address is the first 32 bits of `hi`.
+@derive(Copy, Eq, Show)
+pub struct Block {
+    v4: bool
+    hi: u64
+    lo: u64
+    bits: u64
+}
+
+/// Which form an IPv4-mapped IPv6 address keeps.
+@derive(Copy, Eq)
+pub enum Mapped {
+    /// `::ffff:1.2.3.4` is the IPv4 address `1.2.3.4`.
+    AsV4
+    /// `::ffff:1.2.3.4` stays an IPv6 address.
+    AsV6
+}
+
+pub fn Block.address(ip: std.sys.IpAddr) -> Block {
+    match ip {
+        .V4(a) => Block { v4: true, hi: a.bits().to_u64() << 32, lo: 0, bits: 32 },
+        .V6(a) => {
+            let o = a.octets()
+            Block { v4: false, hi: std.bytes.load_u64_be(o, 0), lo: std.bytes.load_u64_be(o, 8), bits: 128 }
+        },
+    }
+}
+
+/// Parses an address or a CIDR range.
+pub fn Block.parse(s: str, mapped: Mapped) -> Option<Block> {
+    let slash = s.find("/") catch { NotFound { .. } => s.len() }
+    let ip = std.sys.IpAddr.parse(s[0..slash]) catch { std.Malformed { .. } => return .None }
+    let block = Block.address(ip)
+    if slash < s.len() {
+        let bits = s[slash + 1..s.len()]
+        if bits.len() > 1 && bits.starts_with("0") { return .None }
+        let n = decimal(bits) catch { std.Malformed { .. } => return .None }
+        if n > block.bits { return .None }
+        block.bits = n
+    }
+    .Some(if mapped is .AsV4 { block.unmapped() } else { block })
+}
+
+fn Block.unmapped(b: Block) -> Block {
+    if b.v4 || b.hi != 0 || (b.lo >> 32) != 0xffff || b.bits < 96 { return b }
+    Block { v4: true, hi: (b.lo & 0xffff_ffff) << 32, lo: 0, bits: b.bits - 96 }
+}
+
+/// Whether the range `b` holds the single address `ip`.
+pub fn Block.covers(b: Block, ip: Block) -> bool {
+    if b.v4 != ip.v4 { return false }
+    let high = std.num.min(b.bits, 64)
+    let low = b.bits - high
+    same_prefix(b.hi, ip.hi, high) && same_prefix(b.lo, ip.lo, low)
+}
+
+fn same_prefix(a: u64, b: u64, bits: u64) -> bool {
+    bits == 0 || ((a ^ b) >> (64 - bits)) == 0
+}
+
+/// Who may connect: everybody when the list is empty.
+pub struct AllowList {
+    blocks: Vec<Block>
+}
+
+/// `entry` is the member that is neither an address nor a range.
+@derive(Eq, Show)
+pub struct BadAddress {
+    pub entry: str
+}
+
+pub fn AllowList.parse(s: str) -> AllowList fails { BadAddress } {
+    let blocks: Vec<Block> = []
+    for entry in split_csv(s) {
+        let .Some(b) = Block.parse(entry, .AsV4) else { fail BadAddress { entry: entry.clone() } }
+        blocks.push(b)
+    }
+    AllowList { blocks }
+}
+
+pub fn AllowList.len(a: AllowList) -> u64 { a.blocks.len() }
+
+pub fn AllowList.allows(a: AllowList, ip: std.sys.IpAddr) -> bool {
+    if a.blocks.len() == 0 { return true }
+    let one = Block.address(ip).unmapped()
+    for b in a.blocks {
+        if b.covers(one) { return true }
+    }
+    false
+}
+
+enum Rule {
+    All
+    Range { block: Block }
+    Suffix { suffix: str }
+    Exact { host: str }
+}
+
+struct Pattern {
+    text: str
+    rule: Rule
+}
+
+/// The hosts that are reached directly and not through the upstream proxy.
+pub struct NoProxy {
+    patterns: Vec<Pattern>
+}
+
+pub fn NoProxy.parse(s: str) -> NoProxy {
+    let patterns: Vec<Pattern> = []
+    for text in split_csv(s) {
+        let low = std.text.ascii_lower_str(text)
+        let tail = if low.starts_with("*") { low[1..low.len()].clone() } else { low.clone() }
+        let rule: Rule = if low == "*" {
+            .All
+        } else if Block.parse(low, .AsV6) is .Some(block) {
+            .Range(block)
+        } else if tail.starts_with(".") {
+            .Suffix(tail)
+        } else {
+            .Exact(low)
+        }
+        patterns.push(Pattern { text: text.clone(), rule })
+    }
+    NoProxy { patterns }
+}
+
+/// The pattern that matches `target`, which may carry a port.
+pub fn NoProxy.matched(m: NoProxy, target: str) -> Option<str> {
+    if m.patterns.len() == 0 { return .None }
+    let host = std.text.ascii_lower_str(host_of(target))
+    let ip: Option<Block> = try {
+        .Some(Block.address(std.sys.IpAddr.parse(host)?))
+    } catch { std.Malformed { .. } => .None }
+    for p in m.patterns {
+        let hit = match p.rule {
+            .All => true,
+            .Range(block) => ip is .Some(one) && block.covers(one),
+            .Suffix(suffix) => host.ends_with(suffix) || host == suffix[1..suffix.len()],
+            .Exact(name) => host == name,
+        }
+        if hit { return .Some(p.text.clone()) }
+    }
+    .None
+}
+
+/// Whether CONNECT may reach `port`. An empty list and `*` allow every port.
+pub fn port_allowed(port: str, allowed: Vec<str>) -> bool {
+    if allowed.len() == 0 { return true }
+    for p in allowed {
+        if p == "*" || p == port { return true }
+    }
+    false
+}

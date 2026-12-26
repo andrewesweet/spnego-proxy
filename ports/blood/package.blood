@@ -1,9 +1,9 @@
 Package {
-    name: "skeleton"
-    entry: "skeleton.main"
+    name: "proxy"
+    entry: "proxy.main"
     toolchain: "0.0.23"
     ffi: Ffi {
-        symbols: ["proxy_krb_*"]
+        symbols: ["proxy_krb_*", "setsockopt", "getpeername"]
         common: Link { c_sources: ["krb5_shim.c"], libs: ["krb5", "gssapi_krb5"] }
     }
 }

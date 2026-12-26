@@ -1,0 +1,248 @@
+namespace proxy
+
+/// Set by a release build. An empty version reports `(devel)`.
+const VERSION: str = ""
+const COMMIT: str = ""
+
+pub fn version_text(version: str, commit: str) -> str {
+    if version.is_empty() { return "spnego-proxy version (devel)" }
+    if commit.is_empty() { return "spnego-proxy version $version" }
+    let short = if commit.len() > 7 { commit[0..7].clone() } else { commit.clone() }
+    "spnego-proxy version $version (commit $short)"
+}
+
+pub fn this_version() -> str { version_text(VERSION, COMMIT) }
+
+/// Every command-line option. Durations are nanoseconds.
+pub struct Options {
+    pub addr: str = "127.0.0.1:8080"
+    pub proxy: str = ""
+    pub spn: str = ""
+    pub debug: bool = false
+    pub dial_timeout: i64 = 30_000_000_000
+    pub read_timeout: i64 = 30_000_000_000
+    pub response_timeout: i64 = 300_000_000_000
+    pub drain_timeout: i64 = 30_000_000_000
+    pub keepalive: i64 = 30_000_000_000
+    pub idle_timeout: i64 = 300_000_000_000
+    pub max_conns: i64 = 512
+    pub connect_ports: str = "443"
+    pub allowed_ips: str = ""
+    pub noproxy: str = ""
+    pub cb_threshold: i64 = 3
+    pub cb_timeout: i64 = 30_000_000_000
+    pub forwarded: bool = false
+    pub x_forwarded_for: bool = false
+    pub upstream_tls: bool = false
+    pub upstream_ca: str = ""
+    pub upstream_tls_insecure: bool = false
+    pub config: str = ""
+    pub user: str = ""
+    pub realm: str = ""
+    pub password_file: str = ""
+    pub version: bool = false
+}
+
+@derive(Copy, Eq)
+enum Kind {
+    Text
+    Switch
+    Integer
+    Duration
+}
+
+struct Flag {
+    name: str
+    kind: Kind
+    help: str
+    default: str = ""
+}
+
+/// In the order the usage text lists them.
+fn flags() -> Vec<Flag> {
+    [
+        Flag { name: "addr", kind: .Text, help: "bind address", default: "\"127.0.0.1:8080\"" },
+        Flag { name: "allowed-ips", kind: .Text, help: "comma-separated list of allowed client IPs or CIDR ranges (empty = allow all; recommended when binding to non-loopback)" },
+        Flag { name: "cb-threshold", kind: .Integer, help: "consecutive failures before circuit breaker opens (token acquisitions are serialised, so a burst of requests cannot exceed this count)", default: "3" },
+        Flag { name: "cb-timeout", kind: .Duration, help: "circuit breaker cooldown duration", default: "30s" },
+        Flag { name: "config", kind: .Text, help: "kerberos config file" },
+        Flag { name: "connect-ports", kind: .Text, help: "comma-separated list of ports allowed for CONNECT tunneling (default: 443; use * for all)", default: "\"443\"" },
+        Flag { name: "debug", kind: .Switch, help: "turn on debugging" },
+        Flag { name: "dial-timeout", kind: .Duration, help: "timeout for connecting to upstream proxy", default: "30s" },
+        Flag { name: "drain-timeout", kind: .Duration, help: "timeout for draining in-flight connections on shutdown", default: "30s" },
+        Flag { name: "forwarded", kind: .Switch, help: "inject RFC 7239 Forwarded header with obfuscated client identifier" },
+        Flag { name: "idle-timeout", kind: .Duration, help: "idle timeout for CONNECT tunnels; connections with no data flow are closed after this duration (0 to disable)", default: "5m0s" },
+        Flag { name: "keepalive", kind: .Duration, help: "TCP keepalive period for idle connection detection (0 to disable)", default: "30s" },
+        Flag { name: "max-conns", kind: .Integer, help: "maximum number of concurrent connections (0 for unlimited)", default: "512" },
+        Flag { name: "noproxy", kind: .Text, help: "comma-separated list of hosts/domains/IPs/CIDRs to bypass upstream proxy (supports *.domain, .domain, CIDR, * for all; also reads NO_PROXY/no_proxy env vars)" },
+        Flag { name: "password-file", kind: .Text, help: "password file path (re-read for each login; logins stop after a KDC password rejection until the password value changes; trailing CR/LF ignored)" },
+        Flag { name: "proxy", kind: .Text, help: "proxy address" },
+        Flag { name: "read-timeout", kind: .Duration, help: "timeout for reading client HTTP request", default: "30s" },
+        Flag { name: "realm", kind: .Text, help: "kerberos realm" },
+        Flag { name: "response-timeout", kind: .Duration, help: "longest wait for the next bytes of a response to a request or CONNECT (0 to disable)", default: "5m0s" },
+        Flag { name: "spn", kind: .Text, help: "service principal name; accepts service@host or service/host (default: derived from -proxy)" },
+        Flag { name: "upstream-ca", kind: .Text, help: "path to CA certificate for upstream TLS verification" },
+        Flag { name: "upstream-tls", kind: .Switch, help: "use TLS for upstream proxy connection" },
+        Flag { name: "upstream-tls-insecure", kind: .Switch, help: "skip TLS certificate verification for upstream (not recommended)" },
+        Flag { name: "user", kind: .Text, help: "kerberos user name" },
+        Flag { name: "version", kind: .Switch, help: "print version information and exit" },
+        Flag { name: "x-forwarded-for", kind: .Switch, help: "inject X-Forwarded-For, X-Forwarded-Proto, and X-Forwarded-Host headers" },
+    ]
+}
+
+pub fn usage() -> str {
+    let out = "${this_version()}\n\nUsage of spnego-proxy:\n"
+    for f in flags() {
+        let kind = match f.kind {
+            .Text => " string",
+            .Switch => "",
+            .Integer => " int",
+            .Duration => " duration",
+        }
+        let default = if f.default.is_empty() { "" } else { " (default ${f.default})" }
+        out.push("  -${f.name}$kind\n    \t${f.help}$default\n")
+    }
+    out
+}
+
+/// Why the command line did not parse.
+@derive(Eq, Show)
+pub enum FlagError {
+    /// `-h` or `-help`, which is no error.
+    Help
+    Bad { text: str }
+}
+
+/// Reads the flags up to the first argument that is not one.
+pub fn Options.parse(args: Vec<str>) -> Options fails { FlagError } {
+    let o = Options {}
+    let known = flags()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg.len() < 2 || !arg.starts_with("-") || arg == "--" { break }
+        let body = if arg.starts_with("--") { arg[2..arg.len()].clone() } else { arg[1..arg.len()].clone() }
+        if body.starts_with("-") || body.starts_with("=") { fail .Bad("bad flag syntax: $arg") }
+        let eq = body.find("=") catch { NotFound { .. } => body.len() }
+        let name = body[0..eq].clone()
+        let .Some(at) = known.find_index({ f => f.name == name }) else {
+            if name == "h" || name == "help" { fail .Help }
+            fail .Bad("flag provided but not defined: -$name")
+        }
+        let given: Option<str> = if eq < body.len() { .Some(body[eq + 1..body.len()].clone()) } else { .None }
+        let kind = known[at].kind
+        if kind is .Switch {
+            let text = given ?? "true"
+            let .Some(on) = parse_switch(text) else {
+                fail .Bad("invalid boolean value ${quoted(text)} for -$name: parse error")
+            }
+            o.set_switch(name, on)
+            continue
+        }
+        let text = match given {
+            .Some(v) => v.clone(),
+            .None => {
+                if i >= args.len() { fail .Bad("flag needs an argument: -$name") }
+                i += 1
+                args[i - 1].clone()
+            },
+        }
+        if kind is .Text {
+            o.set_text(name, move text)
+        } else {
+            let n = parse_number(kind, text) catch {
+                std.Malformed { .. } => fail .Bad("invalid value ${quoted(text)} for flag -$name: parse error"),
+            }
+            o.set_number(name, n)
+        }
+    }
+    o
+}
+
+fn quoted(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+fn parse_switch(s: str) -> Option<bool> {
+    match s {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => .Some(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => .Some(false),
+        _ => .None,
+    }
+}
+
+fn parse_number(kind: Kind, s: str) -> i64 fails { std.Malformed } {
+    if kind is .Duration { parse_duration(s)? } else { parse_integer(s)? }
+}
+
+/// A whole number with an optional sign, and in base 16, 8 or 2 with `0x`, `0o` or `0b`.
+fn parse_integer(s: str) -> i64 fails { std.Malformed } {
+    let negative = s.starts_with("-")
+    let digits = if negative || s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    let low = std.text.ascii_lower_str(digits)
+    let radix: u8 = if low.starts_with("0x") { 16 } else if low.starts_with("0b") { 2 } else if low.starts_with("0") && low.len() > 1 { 8 } else { 10 }
+    let at: u64 = match radix {
+        16 | 2 => 2,
+        8 => if low.starts_with("0o") { 2 } else { 1 },
+        _ => 0,
+    }
+    let n = std.bytes.parse_u64(low, radix, mut at) catch {
+        std.Malformed { .. } => fail std.Malformed { at },
+        std.Overflow {} => fail std.Malformed { at },
+    }
+    if at != low.len() || n > 9_223_372_036_854_775_807 { fail std.Malformed { at } }
+    if negative { -n.to_i64() } else { n.to_i64() }
+}
+
+fn Options.set_switch(mut o: Options, name: str, on: bool) {
+    match name {
+        "debug" => { o.debug = on },
+        "forwarded" => { o.forwarded = on },
+        "x-forwarded-for" => { o.x_forwarded_for = on },
+        "upstream-tls" => { o.upstream_tls = on },
+        "upstream-tls-insecure" => { o.upstream_tls_insecure = on },
+        _ => { o.version = on },
+    }
+}
+
+fn Options.set_text(mut o: Options, name: str, move text: str) {
+    match name {
+        "addr" => { o.addr = text },
+        "allowed-ips" => { o.allowed_ips = text },
+        "config" => { o.config = text },
+        "connect-ports" => { o.connect_ports = text },
+        "noproxy" => { o.noproxy = text },
+        "password-file" => { o.password_file = text },
+        "proxy" => { o.proxy = text },
+        "realm" => { o.realm = text },
+        "spn" => { o.spn = text },
+        "upstream-ca" => { o.upstream_ca = text },
+        _ => { o.user = text },
+    }
+}
+
+fn Options.set_number(mut o: Options, name: str, n: i64) {
+    match name {
+        "cb-threshold" => { o.cb_threshold = n },
+        "cb-timeout" => { o.cb_timeout = n },
+        "dial-timeout" => { o.dial_timeout = n },
+        "drain-timeout" => { o.drain_timeout = n },
+        "idle-timeout" => { o.idle_timeout = n },
+        "keepalive" => { o.keepalive = n },
+        "max-conns" => { o.max_conns = n },
+        "read-timeout" => { o.read_timeout = n },
+        _ => { o.response_timeout = n },
+    }
+}
+
+/// What is wrong with values that parse and yet cannot be used.
+pub fn Options.problem(o: Options) -> Option<str> {
+    if o.cb_threshold < 1 || o.cb_threshold > 4_294_967_295 {
+        return .Some("-cb-threshold must be between 1 and 4294967295, got ${o.cb_threshold}")
+    }
+    if o.cb_timeout <= 0 { return .Some("-cb-timeout must be greater than 0, got ${show_duration(o.cb_timeout)}") }
+    .None
+}

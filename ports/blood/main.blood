@@ -1,0 +1,250 @@
+/// A local HTTP proxy that adds SPNEGO authentication to the requests it
+/// forwards to an upstream proxy.
+namespace proxy
+
+const BACKLOG: i32 = 4096
+const NAME_TASKS: u64 = 2
+
+/// A start-up failure: the log line, and whether the usage text follows it.
+struct Refusal {
+    msg: str
+    attrs: Vec<Attr> = []
+    show_usage: bool = false
+}
+
+fn refused(msg: str, error: str) -> Refusal { Refusal { msg: msg.clone(), attrs: [attr("error", error)] } }
+
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+    let opts = Options.parse(std.os.args()) catch {
+        FlagError.Help => {
+            complain(usage())
+            return 0
+        },
+        FlagError.Bad(text) => {
+            complain("$text\n${usage()}")
+            return 2
+        },
+    }
+    if opts.version {
+        std.sys.Stdio.write_out("${this_version()}\n") ?? ()
+        return 0
+    }
+    provide { Log.Live(opts.debug), Krb5, Sockets, std.tasks.PoolTasks } {
+        run(opts) catch {
+            Refusal { msg, attrs, show_usage } => {
+                Log.event(.Error, msg, attrs)
+                if show_usage { complain(usage()) }
+                return 1
+            },
+        }
+    }
+    0
+}
+
+/// Writes to standard error. There is nobody to tell when that fails.
+fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes(text) ?? () }
+
+/// Checks the options, serves until a signal arrives, and drains.
+fn run(opts: Options)
+    needs { std.sys.Host, std.os.Libc, Krb5, Sockets, Log, std.tasks.Tasks } fails { Refusal } {
+    if opts.addr.is_empty() || opts.proxy.is_empty() {
+        fail Refusal { msg: "-addr and -proxy are required", show_usage: true }
+    }
+    if opts.problem() is .Some(why) {
+        fail Refusal { msg: "invalid flag value", attrs: [attr("error", why)], show_usage: true }
+    }
+    let guard = open_source(opts)?
+    let listener = listen(opts.addr) catch {
+        Refusal { msg, attrs, .. } => {
+            guard.source.typed.zeroize()
+            fail Refusal { msg, attrs }
+        },
+    }
+    errdefer std.sys.Net.close_quiet(move listener)
+    let config = build_config(opts)?
+    // Threads inherit the blocked signals, so this comes before the first fork.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        std.sys.IoError { kind, .. } => fail refused("cannot watch signals", io_text(kind)),
+    }
+    let boxes: Vec<Mailbox> = Vec.new_linear()
+    open_lanes(std.tasks.Tasks.width(), mut boxes) catch {
+        std.sys.IoError { kind, .. } => {
+            free_boxes(move boxes)
+            signals.close() ?? ()
+            fail refused("cannot start an event loop", io_text(kind))
+        },
+    }
+    announce(opts, config)
+    serve(Hub.new(move config, move listener, move boxes), move guard, opts, signals)
+    signals.close() ?? ()
+}
+
+fn announce(opts: Options, config: Config) needs { Log } {
+    let attrs: Vec<Attr> = [attr("addr", opts.addr), attr("proxy", opts.proxy), attr("via_pseudonym", config.pseudonym)]
+    if config.max_conns > 0 { attrs.push(Attr { key: "max_conns", value: .Number(config.max_conns) }) }
+    Log.event(.Info, "listening", attrs)
+}
+
+/// Runs the tasks of the proxy until they have all ended.
+fn serve(move hub: Hub, move guard: Guard, opts: Options, signals: std.sys.SignalWatcher)
+    needs { std.sys.Host, std.os.Libc, Krb5, Sockets, Log, std.tasks.Tasks } {
+    let principal = "${opts.user}@${opts.realm}"
+    let spn = service_name(opts)
+    // A task may only borrow from this one, so the lock is how it gets to write.
+    let desk = std.sync.Mutex.new(move guard)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        tasks.push_linear(fork {
+            provide { Kdc.Mit(principal, spn) } { desk.with { mut g => token_task(hub, mut g) } }
+        })
+        for _ in 0..NAME_TASKS {
+            tasks.push_linear(fork { name_task(hub) })
+        }
+        for id in 0..hub.lanes {
+            tasks.push_linear(fork { run_lane(hub, id) })
+        }
+        while (std.sys.Signals.wait(signals, .None) ?? .None) is .None {}
+        Log.event(.Info, "shutting down, draining connections...", [])
+        hub.stop()
+        if drained(hub, opts.drain_timeout) {
+            Log.event(.Info, "all connections drained", [])
+        } else {
+            Log.event(.Warn, "drain timeout exceeded, forcing exit", [])
+            std.os.exit(0)
+        }
+        hub.dismiss()
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    let _ = std.sync.Mutex.into_inner(move desk)
+    Hub.free(move hub)
+}
+
+/// Waits for every event loop to finish, and says whether they did in time.
+fn drained(hub: Hub, limit: i64) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + std.num.max(limit, 0).to_u64()
+    for _ in 0..hub.lanes {
+        let now = std.sys.Clock.now()
+        let left = if end > now { end - now } else { 0 }
+        if hub.finished.recv_timeout(left).is_err() { return false }
+    }
+    true
+}
+
+fn service_name(opts: Options) -> str {
+    normal_spn(if opts.spn.is_empty() { "HTTP/${host_of(opts.proxy)}" } else { opts.spn.clone() })
+}
+
+/// Checks what the Kerberos login needs, and reads the password once so that a
+/// bad one is reported now and not at the first request.
+fn open_source(opts: Options) -> Guard
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Random, Krb5, Log } fails { Refusal } {
+    let what = "failed to create token provider"
+    if opts.user.is_empty() {
+        fail refused(what, "native GSS-API is only available on macOS; use -user, -realm, -config, and -password-file for password-based authentication")
+    }
+    if opts.config.is_empty() || opts.realm.is_empty() {
+        fail refused(what, "-config and -realm are required when using password-based authentication")
+    }
+    if opts.spn.is_empty() {
+        Log.event(.Info, "inferred service principal name", [attr("spn", service_name(opts))])
+        Log.event(.Info, "if it's not correct use the -spn flag", [])
+    }
+    load_krb5_config(opts.config) catch {
+        KdcError { text, .. } => fail refused(what, "failed to load kerberos config: $text"),
+    }
+    let password = first_password(opts.password_file) catch {
+        PasswordError { text } => fail refused(what, "failed to get password: $text"),
+    }
+    let key = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => {
+            password.zeroize()
+            fail refused(what, "failed to read random bytes")
+        },
+    }
+    if !opts.password_file.is_empty() {
+        password.zeroize()
+        password = std.bytes.Bytes.new()
+    }
+    let source = Source.new(opts.password_file, move password, move key)
+    Guard.new(move source, opts.cb_threshold.to_u64(), opts.cb_timeout.to_u64())
+}
+
+fn first_password(path: str) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { PasswordError } {
+    if !path.is_empty() { return read_password(path)? }
+    std.sys.Tty.prompt_no_echo("Password: ", MAX_PASSWORD) catch {
+        std.sys.IoError { kind, .. } => {
+            let why = if kind is .Other(code) && code == 25 {
+                "no password file specified and stdin is not a terminal"
+            } else { "failed to read password: ${io_text(kind)}" }
+            fail PasswordError { text: why }
+        },
+    }
+}
+
+/// Binds the listening socket. An address without a host means every address.
+fn listen(addr: str) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Refusal } {
+    let why = "address $addr: missing or invalid port"
+    let parts = split_host_port(addr)
+    if parts is .Some(hp) && parse_port(hp.port) is .Some(port) {
+        for at in bind_addresses(hp.host, port) {
+            let fd = std.sys.Net.listen(at, std.sys.ListenOptions { backlog: BACKLOG }) catch {
+                std.sys.IoError { kind, .. } => {
+                    why = "listen tcp $addr: bind: ${io_text(kind)}"
+                    continue
+                },
+            }
+            std.sys.Net.set_nonblocking(fd, true) catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Net.close_quiet(move fd)
+                    why = "listen tcp $addr: ${io_text(kind)}"
+                    continue
+                },
+            }
+            return move fd
+        }
+    }
+    fail Refusal { msg: "failed to listen", attrs: [attr("error", why), attr("addr", addr)] }
+}
+
+fn bind_addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if host.is_empty() { return [std.sys.SocketAddr.unspecified_v6(port), std.sys.SocketAddr.unspecified(port)] }
+    let .Ok(names) = try std.sys.Dns.resolve(host) else { return [] }
+    std.sys.SocketAddr.from_dns(names, port) catch { std.Malformed { .. } => [] }
+}
+
+fn nanos(n: i64) -> u64 { std.num.max(n, 0).to_u64() }
+
+fn build_config(opts: Options) -> Config
+    needs { std.sys.Env, std.sys.Random, Log } fails { Refusal } {
+    let allowed = AllowList.parse(opts.allowed_ips) catch {
+        BadAddress { entry } => {
+            let kind = if entry.contains("/") { "CIDR" } else { "IP address" }
+            fail refused("invalid -allowed-ips", "invalid $kind: \"$entry\"")
+        },
+    }
+    let (patterns, source) = if !opts.noproxy.is_empty() {
+        (opts.noproxy.clone(), "flag")
+    } else {
+        (std.sys.Env.var_non_empty("NO_PROXY") ?? std.sys.Env.var_non_empty("no_proxy") ?? "", "env")
+    }
+    if !patterns.is_empty() {
+        Log.event(.Info, "noproxy bypass configured", [attr("patterns", patterns), attr("source", source)])
+    }
+    if opts.upstream_tls_insecure { Log.event(.Warn, "upstream TLS certificate verification is disabled", []) }
+    Config {
+        upstream: opts.proxy.clone()
+        pseudonym: "spnego-proxy-${random_hex(4)}"
+        dial_timeout: nanos(opts.dial_timeout)
+        read_timeout: nanos(opts.read_timeout)
+        response_timeout: nanos(opts.response_timeout)
+        idle_timeout: nanos(opts.idle_timeout)
+        keepalive: nanos(opts.keepalive)
+        max_conns: nanos(opts.max_conns)
+        connect_ports: split_csv(opts.connect_ports)
+        allowed
+        noproxy: NoProxy.parse(patterns)
+        forwarded: opts.forwarded
+        x_forwarded_for: opts.x_forwarded_for
+    }
+}
