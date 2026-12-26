@@ -43,7 +43,9 @@ func TestUserAgentNotInvented(t *testing.T) {
 					line += "User-Agent: " + agent + "\r\n"
 					want = []string{agent}
 				}
-				if _, err := io.WriteString(client, line+"\r\n"); err != nil {
+				if route != "CONNECT" && agent == "" {
+					writeProxyGet(t, client, srv.Addr(), "/")
+				} else if _, err := io.WriteString(client, line+"\r\n"); err != nil {
 					t.Fatalf("write request: %v", err)
 				}
 				select {

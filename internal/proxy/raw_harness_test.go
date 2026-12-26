@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"fmt"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -72,4 +74,11 @@ func dialRawClient(t *testing.T, addr string) net.Conn {
 		t.Fatalf("set client deadline: %v", err)
 	}
 	return conn
+}
+
+func writeProxyGet(t *testing.T, w io.Writer, host, path string) {
+	t.Helper()
+	if _, err := fmt.Fprintf(w, "GET http://%s%s HTTP/1.1\r\nHost: %s\r\n\r\n", host, path, host); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
 }
