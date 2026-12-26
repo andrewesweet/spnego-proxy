@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -186,7 +185,7 @@ func handleClientCtx(ctx context.Context, conn net.Conn, cfg Config) {
 		conn:       conn,
 		cfg:        cfg,
 		clientAddr: clientAddr,
-		reqReader:  bufio.NewReader(conn),
+		reqReader:  newHeadReader(conn),
 	}
 	// Shutdown closes a connection that is idle between requests at once: the
 	// blocked request read would otherwise hold the drain for its whole
@@ -293,7 +292,7 @@ func (s *ClientSession) readRequest() (*http.Request, error) {
 	}
 	s.idle = true
 	s.mu.Unlock()
-	req, err := http.ReadRequest(s.reqReader)
+	req, err := s.reqReader.readRequest()
 	s.mu.Lock()
 	s.idle = false
 	s.mu.Unlock()
@@ -351,7 +350,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 		if s.proxyConn == nil {
 			return false
 		}
-		s.upstreamReader = newResponseReader(s.proxyConn)
+		s.upstreamReader = newHeadReader(s.proxyConn)
 	}
 	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
 
@@ -408,7 +407,7 @@ func (s *ClientSession) tunnelViaUpstream(req *http.Request) {
 		return
 	}
 
-	handleConnectTunnel(s.conn, proxyConn, s.reqReader, req, s.cfg.Pseudonym, s.clientAddr, s.cfg.IdleTimeout)
+	handleConnectTunnel(s.conn, proxyConn, s.reqReader.Reader, req, s.cfg.Pseudonym, s.clientAddr, s.cfg.IdleTimeout)
 }
 
 // writeResponse relays one response to the client.

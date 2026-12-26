@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bufio"
 	"context"
 	"net"
 	"sync"
@@ -39,8 +38,8 @@ type ClientSession struct {
 	mu   sync.Mutex
 	idle bool
 
-	reqReader *bufio.Reader
+	reqReader *headReader
 
 	proxyConn      net.Conn
-	upstreamReader *responseReader
+	upstreamReader *headReader
 }

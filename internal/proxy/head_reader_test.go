@@ -10,10 +10,10 @@ import (
 	"testing/iotest"
 )
 
-// TestResponseReaderKeepsStreamAligned reads several responses and trailing
+// TestHeadReaderKeepsStreamAligned reads several responses and trailing
 // tunnel bytes from one stream, whatever sizes the bytes arrive in, with a
 // head larger than the read buffer in the middle.
-func TestResponseReaderKeepsStreamAligned(t *testing.T) {
+func TestHeadReaderKeepsStreamAligned(t *testing.T) {
 	big := strings.Repeat("x", 10_000)
 	stream := "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none" +
 		"HTTP/1.1 200 OK\r\nX-Big: " + big + "\r\nContent-Length: 3\r\n\r\ntwo" +
@@ -27,7 +27,7 @@ func TestResponseReaderKeepsStreamAligned(t *testing.T) {
 	}
 	for name, wrap := range readers {
 		t.Run(name, func(t *testing.T) {
-			r := newResponseReader(wrap(strings.NewReader(stream)))
+			r := newHeadReader(wrap(strings.NewReader(stream)))
 			req := &http.Request{Method: http.MethodGet}
 			for _, want := range []string{"one", "two", "three", ""} {
 				resp, err := r.readResponse(req)
@@ -51,14 +51,14 @@ func TestResponseReaderKeepsStreamAligned(t *testing.T) {
 	}
 }
 
-// TestResponseReaderRejectsNonHTTPAtOnce verifies that a server that sends
+// TestHeadReaderRejectsNonHTTPAtOnce verifies that a server that sends
 // something else and then stays silent does not hold the reader.
-func TestResponseReaderRejectsNonHTTPAtOnce(t *testing.T) {
+func TestHeadReaderRejectsNonHTTPAtOnce(t *testing.T) {
 	pr, pw := io.Pipe()
 	defer func() { _ = pw.Close() }()
 	go func() { _, _ = io.WriteString(pw, "THIS IS NOT HTTP\r\n") }()
 
-	resp, err := newResponseReader(pr).readResponse(&http.Request{Method: http.MethodGet})
+	resp, err := newHeadReader(pr).readResponse(&http.Request{Method: http.MethodGet})
 	if err == nil {
 		_ = resp.Body.Close()
 		t.Fatal("non-HTTP response accepted")

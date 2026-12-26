@@ -147,7 +147,7 @@ var errUpstreamRejectedAuth = errors.New("upstream proxy answered 407 Proxy Auth
 // readForwardableResponse. A 407 becomes errUpstreamRejectedAuth: it concerns
 // this proxy's own credentials (RFC 9110 §11.7.2), so the client could not act
 // on it.
-func readUpstreamResponse(upstreamReader *responseReader, req *http.Request, pseudonym string) (*http.Response, error) {
+func readUpstreamResponse(upstreamReader *headReader, req *http.Request, pseudonym string) (*http.Response, error) {
 	resp, err := readForwardableResponse(upstreamReader, req, pseudonym)
 	if err == nil && resp.StatusCode == http.StatusProxyAuthRequired {
 		return nil, errUpstreamRejectedAuth
@@ -169,7 +169,7 @@ func readUpstreamResponse(upstreamReader *responseReader, req *http.Request, pse
 // can send a 502. Other parse failures are returned unchanged for callers to
 // pass to classifyResponseError. The body of a rejected response is not closed,
 // because Close reads it to its end; the caller closes the connection.
-func readForwardableResponse(upstreamReader *responseReader, req *http.Request, pseudonym string) (*http.Response, error) {
+func readForwardableResponse(upstreamReader *headReader, req *http.Request, pseudonym string) (*http.Response, error) {
 	resp, err := upstreamReader.readResponse(req)
 	if err != nil {
 		// E2 (RFC 9112 §6.1): Go's ReadResponse rejects responses
@@ -188,6 +188,17 @@ func readForwardableResponse(upstreamReader *responseReader, req *http.Request, 
 		return nil, err
 	}
 
+	// RFC 9112 §6.1: if both Transfer-Encoding and Content-Length
+	// are present in the response, Transfer-Encoding frames the body whatever
+	// Content-Length says, so remove Content-Length before validating it.
+	if cl := resp.Header.Get(headerContentLength); len(resp.TransferEncoding) > 0 && cl != "" {
+		logTECLConflict("response", resp.TransferEncoding, cl)
+		resp.Header.Del(headerContentLength)
+		// Reset to -1 so resp.Write uses chunked framing instead
+		// of a fixed-length body derived from the removed header.
+		resp.ContentLength = -1
+	}
+
 	// E2 (RFC 9112 §6.1): reject responses with invalid Content-Length.
 	// Defense-in-depth: Go's ReadResponse currently rejects most
 	// invalid Content-Length values before this point, but our
@@ -203,16 +214,6 @@ func readForwardableResponse(upstreamReader *responseReader, req *http.Request, 
 	// content, but a bare CR mid-value or a NUL byte can survive parsing.
 	if pe := validateResponseHeaderBytes(resp); pe != nil {
 		return nil, errMalformedResponse
-	}
-
-	// RFC 9112 §6.1: if both Transfer-Encoding and Content-Length
-	// are present in the response, remove Content-Length.
-	if cl := resp.Header.Get(headerContentLength); len(resp.TransferEncoding) > 0 && cl != "" {
-		logTECLConflict("response", resp.TransferEncoding, cl)
-		resp.Header.Del(headerContentLength)
-		// Reset to -1 so resp.Write uses chunked framing instead
-		// of a fixed-length body derived from the removed header.
-		resp.ContentLength = -1
 	}
 
 	// B1 (RFC 9110 §7.6.1): ReadResponse has already turned Connection: close
