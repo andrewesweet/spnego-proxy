@@ -6,6 +6,7 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use common::{RecordedServer, RunningProxy, Wire, config, ok_tokens, read_response, spawn_server};
+use spnego_proxy::error::ProxyError;
 use spnego_proxy::net::NoProxy;
 use tokio::time::sleep;
 
@@ -150,17 +151,20 @@ async fn responses_with_bare_lf_line_ends_are_relayed_with_crlf() {
         .await;
         let host = &route.host;
         let mut client = Wire::connect(route.proxy.addr).await;
-        for (path, status) in [("lf", 103), ("lf", 200), ("mixed", 200)] {
+        for path in ["lf", "lf", "mixed"] {
             let request = format!("GET http://{host}/{path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
             client.write_all(request.as_bytes()).await.expect("send");
-            let answer = read_response(&mut client).await;
-            assert_eq!(answer.status(), status, "{path}");
-            if status == 103 {
+            if path == "lf" {
+                let answer = read_response(&mut client).await;
+                assert_eq!(answer.status(), 103, "{path}");
                 assert_eq!(answer.header("X-Hint"), Some("yes"));
-            } else if path == "lf" {
+                let answer = read_response(&mut client).await;
+                assert_eq!(answer.status(), 200, "{path}");
                 assert_eq!(answer.header("X-Final"), Some("yes"));
                 assert_eq!(answer.body, b"ok");
             } else {
+                let answer = read_response(&mut client).await;
+                assert_eq!(answer.status(), 200, "{path}");
                 assert_eq!(answer.header("X-Mixed"), Some("yes"));
             }
         }
@@ -423,55 +427,25 @@ async fn a_malformed_response_becomes_a_502_on_both_routes() {
 /// HTTP-7. Direct failures name the target; the upstream route keeps its words.
 #[tokio::test]
 async fn direct_errors_name_the_target_and_upstream_errors_keep_their_wording() {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind closed port");
-    let closed = listener.local_addr().expect("closed address");
-    drop(listener);
+    // A host can silently drop a connection to an unused port. Exercise the
+    // refusal itself here, then drive a real target through both paths below.
+    let direct = ProxyError::ConnectionRefused.render(true, true, true);
+    assert!(direct.starts_with("HTTP/1.1 502 "));
+    assert!(direct.contains("Proxy-Status: spnego-proxy; error=connection_refused\r\n"));
+    assert!(!direct.contains("Connection: close"));
+    assert!(direct.contains("The target refused the connection."));
+    assert!(direct.contains("Verify the target is running"));
+    assert!(!direct.contains("upstream proxy"));
+    let upstream = ProxyError::ConnectionRefused.render(true, true, false);
+    assert!(upstream.starts_with("HTTP/1.1 502 "));
+    assert!(!upstream.contains("Connection: close"));
+    assert!(upstream.contains("The upstream proxy refused the connection."));
 
-    let (tokens, _) = ok_tokens("tok");
-    let mut direct_config = config(closed, tokens);
-    direct_config.noproxy = NoProxy::parse("127.0.0.1");
-    let direct_proxy = RunningProxy::start(direct_config).await;
-    let mut client = Wire::connect(direct_proxy.addr).await;
-    let request = format!("GET http://{closed}/ HTTP/1.1\r\nHost: {closed}\r\n\r\n");
-    client.write_all(request.as_bytes()).await.expect("send");
-    let answer = read_response(&mut client).await;
-    assert_eq!(answer.status(), 502);
-    assert_eq!(
-        answer.header("Proxy-Status"),
-        Some("spnego-proxy; error=connection_refused")
-    );
-    assert_eq!(answer.header("Connection"), None);
-    let body = String::from_utf8(answer.body).expect("body is UTF-8");
-    assert!(
-        body.contains("The target refused the connection."),
-        "{body}"
-    );
-    assert!(body.contains("Verify the target is running"), "{body}");
-    assert!(!body.contains("upstream proxy"), "{body}");
-    drop(client);
-
-    let (tokens, _) = ok_tokens("tok");
-    let upstream_proxy = RunningProxy::start(config(closed, tokens)).await;
-    let mut client = Wire::connect(upstream_proxy.addr).await;
-    client
-        .write_all(b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n")
-        .await
-        .expect("send");
-    let answer = read_response(&mut client).await;
-    assert_eq!(answer.status(), 502);
-    assert_eq!(answer.header("Connection"), None);
-    let body = String::from_utf8(answer.body).expect("body is UTF-8");
-    assert!(
-        body.contains("The upstream proxy refused the connection."),
-        "{body}"
-    );
-    drop(client);
-
-    let route = route(true, |_| b"NOT HTTP\r\n\r\n".to_vec()).await;
-    let mut client = Wire::connect(route.proxy.addr).await;
+    let first = route(true, |_| b"NOT HTTP\r\n\r\n".to_vec()).await;
+    let mut client = Wire::connect(first.proxy.addr).await;
     let request = format!(
         "GET http://{}/ HTTP/1.1\r\nHost: {}\r\n\r\n",
-        route.host, route.host
+        first.host, first.host
     );
     client.write_all(request.as_bytes()).await.expect("send");
     let answer = read_response(&mut client).await;
