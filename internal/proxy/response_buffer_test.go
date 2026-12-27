@@ -34,7 +34,7 @@ func TestResponseIsWrittenAtOnce(t *testing.T) {
 			go func() { _, _ = io.WriteString(far, message) }()
 			server := newResponseConn(near, 0)
 			req, _ := http.NewRequest(http.MethodGet, "http://example.com/", nil)
-			resp, err := newHeadReader(server).readResponse(req)
+			resp, err := newHeadReader(server).readResponse(req) //nolint:bodyclose // it reads from the test's own connection
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -60,7 +60,7 @@ func TestStreamedResponseIsNotHeldBack(t *testing.T) {
 		client := &recordingConn{}
 		done := make(chan error, 1)
 		go func() {
-			resp, err := newHeadReader(server).readResponse(req)
+			resp, err := newHeadReader(server).readResponse(req) //nolint:bodyclose // it reads from the test's own connection
 			if err == nil {
 				err = relayResponse(client, resp, server)
 			}

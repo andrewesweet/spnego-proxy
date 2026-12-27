@@ -115,11 +115,11 @@ func checkFastResponse(t *testing.T, message string) (accepted bool) {
 		t.Fatal(err)
 	}
 	raw := relayed.Bytes()
-	want, err = http.ReadResponse(bufio.NewReader(bytes.NewReader(raw)), req)
+	want, err = http.ReadResponse(bufio.NewReader(bytes.NewReader(raw)), req) //nolint:bodyclose // it reads from memory
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := http.ReadResponse(bufio.NewReader(strings.NewReader(string(out)+crlf)), req)
+	got, err := http.ReadResponse(bufio.NewReader(strings.NewReader(string(out)+crlf)), req) //nolint:bodyclose // it reads from memory
 	if err != nil {
 		t.Fatalf("%q was relayed as %q: %v", message, out, err)
 	}
@@ -145,7 +145,7 @@ func checkFastConnectReply(t *testing.T, message string) (accepted bool) {
 		return false
 	}
 	req := &http.Request{Method: http.MethodConnect, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1}
-	resp, err := readUpstreamResponse(newHeadReader(strings.NewReader(message)), req, testPseudonym)
+	resp, err := readUpstreamResponse(newHeadReader(strings.NewReader(message)), req, testPseudonym) //nolint:bodyclose // it reads from memory
 	if err != nil {
 		t.Fatalf("the general path refuses %q: %v", message, err)
 	}
