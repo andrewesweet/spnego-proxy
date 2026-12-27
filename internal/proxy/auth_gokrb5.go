@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/jcmturner/gokrb5/v8/client"
@@ -92,7 +93,17 @@ func getPassword(passwordFile string) ([]byte, error) {
 		return password, nil
 	}
 
-	f, err := os.Open(passwordFile) //nolint:gosec // path comes from a CLI flag, not user-controlled input
+	return readPasswordFile(passwordFile, time.Time{})
+}
+
+func readPasswordFile(passwordFile string, deadline time.Time) ([]byte, error) {
+	// Startup may wait for a pipe writer. A later check must also
+	// recover if an unattended pipe is replaced by a regular file.
+	flags := os.O_RDONLY
+	if !deadline.IsZero() {
+		flags |= syscall.O_NONBLOCK
+	}
+	f, err := os.OpenFile(passwordFile, flags, 0) //nolint:gosec // path comes from a CLI flag, not user-controlled input
 	if err != nil {
 		return nil, fmt.Errorf("failed to open password file: %w", err)
 	}
@@ -106,12 +117,19 @@ func getPassword(passwordFile string) ([]byte, error) {
 		return nil, fmt.Errorf("password file %s has insecure permissions %04o; must not be accessible by group or others (e.g. 0600)", passwordFile, mode)
 	}
 
+	if !deadline.IsZero() && info.Mode()&os.ModeNamedPipe != 0 {
+		if err := f.SetReadDeadline(deadline); err != nil {
+			return nil, err
+		}
+	}
 	const maxPasswordFileSize = 4096
 	password, err := io.ReadAll(io.LimitReader(f, maxPasswordFileSize+1))
 	if err != nil {
+		clear(password)
 		return nil, fmt.Errorf("failed to read password file: %w", err)
 	}
 	if len(password) > maxPasswordFileSize {
+		clear(password)
 		return nil, fmt.Errorf("password file %s is larger than %d bytes", passwordFile, maxPasswordFileSize)
 	}
 	return bytes.TrimRight(password, "\r\n"), nil

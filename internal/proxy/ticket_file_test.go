@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func holdPasswordRead(t *testing.T, file string) {
+func holdPasswordRead(t *testing.T, file string) *os.File {
 	t.Helper()
 	if err := syscall.Mkfifo(file, 0o600); err != nil {
 		t.Fatal(err)
@@ -20,6 +20,7 @@ func holdPasswordRead(t *testing.T, file string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pipe.Close() })
+	return pipe
 }
 
 // Hold a file read in the kernel, not the KDC. A refresh must leave the
@@ -126,5 +127,60 @@ func TestDueTGTOutlivesBlockedFile(t *testing.T) {
 	got, err := p.grant(ctx, nil)
 	if err != nil || got.token == "" || as.count() != before || time.Since(start) < 4*time.Second {
 		t.Fatalf("held TGT after %s, AS count %d, want %d, err %v", time.Since(start), as.count(), before, err)
+	}
+}
+
+func TestPasswordPipeStartupAndRecovery(t *testing.T) {
+	file := t.TempDir() + "/pipe"
+	if err := syscall.Mkfifo(file, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writer := make(chan error, 1)
+	go func() { writer <- os.WriteFile(file, []byte("start"), 0o600) }()
+	if pass, err := getPassword(file); err != nil || string(pass) != "start" {
+		t.Fatalf("startup failed: %v", err)
+	}
+	if err := <-writer; err != nil {
+		t.Fatal(err)
+	}
+	p := &Gokrb5TokenProvider{passwordFile: file}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if pass := p.attemptPassword(ctx); len(pass) != 0 || ctx.Err() != nil {
+		t.Fatal("runtime read of a writerless pipe did not return promptly")
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("updated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if string(p.attemptPassword(ctx)) != "updated" {
+		t.Fatal("did not recover after file replacement")
+	}
+}
+
+func TestPasswordPipeDiscardsIncompleteRead(t *testing.T) {
+	file := t.TempDir() + "/pipe"
+	pipe := holdPasswordRead(t, file)
+	if _, err := pipe.Write([]byte("partial")); err != nil {
+		t.Fatal(err)
+	}
+	p := &Gokrb5TokenProvider{passwordFile: file}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if pass := p.attemptPassword(ctx); len(pass) != 0 {
+		t.Fatal("accepted incomplete password")
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("updated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	again, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	if string(p.attemptPassword(again)) != "updated" {
+		t.Fatal("previous read blocked recovery")
 	}
 }
