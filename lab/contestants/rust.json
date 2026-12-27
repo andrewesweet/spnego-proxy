@@ -27,7 +27,7 @@
   ],
   "native": {
     "FEAT-AUTH-2.native": {
-      "run": "cargo test --locked --test session -- --exact credential_auth_error_answers_with_fixed_body negotiation_auth_error_answers_with_fixed_body breaker_open_auth_error_answers_with_fixed_body other_auth_error_answers_with_fixed_body",
+      "run": "out=$(cargo test --locked --test session -- --exact credential_auth_error_answers_with_fixed_body negotiation_auth_error_answers_with_fixed_body breaker_open_auth_error_answers_with_fixed_body other_auth_error_answers_with_fixed_body); rc=$?; printf '%s\\n' \"$out\"; exit \"$rc\"",
       "expect": [
         "test credential_auth_error_answers_with_fixed_body ... ok",
         "test negotiation_auth_error_answers_with_fixed_body ... ok",
@@ -48,7 +48,7 @@
       ]
     },
     "FEAT-AUTH-7.native": {
-      "run": "cargo test --locked --lib -- --exact auth::krb5::tests::only_a_refused_password_counts_as_a_rejection && cargo test --locked --test login -- --exact a_login_that_failed_for_another_reason_is_tried_again_with_the_same_password a_rejected_password_is_not_sent_again_until_the_password_file_changes",
+      "run": "out=$(cargo test --locked --lib -- --exact auth::krb5::tests::only_a_refused_password_counts_as_a_rejection && cargo test --locked --test login -- --exact a_login_that_failed_for_another_reason_is_tried_again_with_the_same_password a_rejected_password_is_not_sent_again_until_the_password_file_changes); rc=$?; printf '%s\\n' \"$out\"; exit \"$rc\"",
       "expect": [
         "test auth::krb5::tests::only_a_refused_password_counts_as_a_rejection ... ok",
         "test a_login_that_failed_for_another_reason_is_tried_again_with_the_same_password ... ok",
@@ -62,7 +62,7 @@
       ]
     },
     "FEAT-BREAKER-3.native": {
-      "run": "cargo test --locked --test login -- --exact a_delayed_failure_is_shared_by_every_waiting_caller a_delayed_half_open_success_gives_every_caller_a_distinct_minted_token after_the_cooldown_exactly_one_probe_is_made_and_its_failure_reopens && cargo test --locked --release --features loom --test loom -- --exact a_burst_stops_at_the_threshold_and_everyone_gets_an_answer",
+      "run": "out=$(cargo test --locked --test login -- --exact a_delayed_failure_is_shared_by_every_waiting_caller a_delayed_half_open_success_gives_every_caller_a_distinct_minted_token after_the_cooldown_exactly_one_probe_is_made_and_its_failure_reopens && cargo test --locked --release --features loom --test loom -- --exact a_burst_stops_at_the_threshold_and_everyone_gets_an_answer); rc=$?; printf '%s\\n' \"$out\"; exit \"$rc\"",
       "expect": [
         "test a_delayed_failure_is_shared_by_every_waiting_caller ... ok",
         "test a_delayed_half_open_success_gives_every_caller_a_distinct_minted_token ... ok",
@@ -148,7 +148,7 @@
       ]
     },
     "FEAT-ERRORS-4": {
-      "run": "cargo test --locked --test session -- --exact other_auth_error_answers_with_fixed_body",
+      "run": "out=$(cargo test --locked --test session -- --exact other_auth_error_answers_with_fixed_body); rc=$?; printf '%s\\n' \"$out\"; exit \"$rc\"",
       "expect": [
         "test other_auth_error_answers_with_fixed_body ... ok"
       ]
