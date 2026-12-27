@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"time"
 
@@ -258,6 +257,8 @@ func (p *Gokrb5TokenProvider) startAttempt(now time.Time, challenge bool) *ticke
 	return a
 }
 
+const passwordReadLimit = 5 * time.Second
+
 // A filesystem call may not be cancellable. Leave at most one outstanding
 // read per provider. A late result belongs only to its original attempt.
 func (p *Gokrb5TokenProvider) attemptPassword(ctx context.Context) []byte {
@@ -266,19 +267,33 @@ func (p *Gokrb5TokenProvider) attemptPassword(ctx context.Context) []byte {
 		defer p.mu.Unlock()
 		return bytes.Clone(p.stdinPassword)
 	}
-	if p.fileDone != nil {
+	ctx, cancel := context.WithTimeout(ctx, passwordReadLimit)
+	defer cancel()
+	p.mu.Lock()
+	for p.fileDone != nil {
+		prior := p.fileDone
+		p.mu.Unlock()
 		select {
-		case <-p.fileDone:
+		case <-prior:
 		case <-ctx.Done():
 			return nil
 		}
+		p.mu.Lock()
 	}
-	done := make(chan struct{})
-	p.fileDone = done
+	if p.closed || ctx.Err() != nil {
+		p.mu.Unlock()
+		return nil
+	}
+	p.fileDone = make(chan struct{})
+	p.mu.Unlock()
 	result := make(chan []byte)
 	go func(path string) {
-		defer close(done)
-		pass, _ := getPassword(path)
+		deadline, _ := ctx.Deadline()
+		pass, _ := readPasswordFile(path, deadline)
+		p.mu.Lock()
+		close(p.fileDone)
+		p.fileDone = nil
+		p.mu.Unlock()
 		select {
 		case result <- pass:
 		case <-ctx.Done():
@@ -305,9 +320,8 @@ func (p *Gokrb5TokenProvider) passwordFor(ctx context.Context, a *ticketAttempt)
 	a.missing = len(pass) == 0
 	a.fingerprint = p.passwordFingerprint(pass)
 	a.marked = p.passwordRejected && a.fingerprint == p.rejectedFingerprint
-	if p.passwordRejected && !a.marked && !a.missing && !p.correctionLogged {
-		slog.Info("password changed; resuming Kerberos logins", "password_source", p.passwordSource())
-		p.correctionLogged = true
+	if p.passwordRejected && !a.marked && !a.missing {
+		p.logCorrection()
 	}
 	return pass
 }
@@ -315,17 +329,32 @@ func (p *Gokrb5TokenProvider) passwordFor(ctx context.Context, a *ticketAttempt)
 // Check local refusals before the breaker. No proof or breaker failure
 // is charged for an attempt that did not reach the exchange.
 func (p *Gokrb5TokenProvider) admit(ctx context.Context, a *ticketAttempt) error {
+	p.mu.Lock()
+	now := time.Now()
+	if now.Before(p.guard.openUntil) {
+		if a.tgt != nil || !p.passwordRejected {
+			defer p.mu.Unlock()
+			return p.refusal(now, false, nil)
+		}
+		// A marked value has priority over the breaker. Only an
+		// immediately available correction can change the refusal.
+		p.mu.Unlock()
+		quick, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+		defer cancel()
+		clear(p.passwordFor(quick, a))
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.refusal(time.Now(), a.missing || a.marked, nil)
+	}
+	p.mu.Unlock()
 	if a.tgt.due(time.Now()) || a.tgt.doubt {
 		clear(p.passwordFor(ctx, a))
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	now := time.Now()
+	now = time.Now()
 	if (a.missing || a.marked || a.spent) && (a.tgt == nil || a.refresh && !a.challenge) {
 		return p.refusal(now, a.missing || a.marked, nil)
-	}
-	if now.Before(p.guard.openUntil) {
-		return p.refusal(now, false, nil)
 	}
 	if p.guard.failures >= p.guard.threshold {
 		logBreakerTransition("open", "half-open")
