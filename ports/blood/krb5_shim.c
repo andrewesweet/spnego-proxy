@@ -437,6 +437,12 @@ int32_t proxy_krb_begin(const char *principal, uint64_t budget, uint64_t *out, c
     return rc;
 }
 
+/* MIT can synchronise the exchange context to the KDC. Compare each grant
+ * with a context that has never spoken to the KDC, before caching it. */
+static int check_start(krb5_context local, const krb5_creds *c) {
+    return krb5_check_clockskew(local, c->times.starttime ? c->times.starttime : c->times.authtime);
+}
+
 int32_t proxy_krb_login(uint64_t handle, const uint8_t *password, size_t length,
                         uint64_t budget, int64_t *times, char *err, size_t cap) {
     uint64_t until = now_ns() + budget;
@@ -461,6 +467,14 @@ int32_t proxy_krb_login(uint64_t handle, const uint8_t *password, size_t length,
     if (!rc) rc = krb5_init_creds_get_creds(t->ctx, t->login, &c);
     krb5_init_creds_free(t->ctx, t->login);
     t->login = NULL;
+    if (!rc) {
+        /* A local failure after a verified grant costs no failed proof. */
+        if (times[2]) times[2] = 2;
+        krb5_context local = NULL;
+        rc = krb5_init_context(&local);
+        if (!rc) rc = check_start(local, &c);
+        if (local) krb5_free_context(local);
+    }
     if (!rc) {
         times[0] = (uint32_t)c.times.authtime;
         times[1] = (uint32_t)c.times.endtime;
@@ -499,6 +513,7 @@ int32_t proxy_krb_service(uint64_t handle, const char *spn, uint64_t budget,
     }
     if (!rc && !(s->creds = calloc(1, sizeof *s->creds))) rc = KRB5_CC_NOMEM;
     if (!rc) rc = krb5_tkt_creds_get_creds(t->ctx, service, s->creds);
+    if (!rc) rc = check_start(s->ctx, s->creds);
     free(t->discovered);
     t->discovered = NULL;
     if (service) krb5_tkt_creds_free(t->ctx, service);

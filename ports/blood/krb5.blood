@@ -3,6 +3,7 @@ namespace proxy
 @repr(C) @derive(Copy)
 struct HandleOut { value: u64 }
 
+/// Proof status from the shim is 0 for none, 1 for sent, 2 for accepted.
 @repr(C) @derive(Copy)
 struct TimesOut { start: i64 = 0, end: i64 = 0, proof: i64 = 0 }
 
@@ -60,7 +61,11 @@ fn mit_login(start: Ticket, password: [u8], budget: u64) -> Ticket needs { Krb5 
     let err = std.bytes.Bytes.zeroed(ERROR_ROOM)
     let times = TimesOut {}
     let rc = Krb5.login(start.handle, password, budget, mut times, mut err.slice_mut(0, ERROR_ROOM))
-    if rc != 0 { fail problem_from(rc, times.proof != 0, err) }
+    if rc != 0 {
+        let e = problem_from(rc, times.proof != 0, err)
+        e.accepted = times.proof == 2
+        fail e
+    }
     Ticket { handle: start.handle, start: times.start, end: times.end, proof: times.proof != 0 }
 }
 

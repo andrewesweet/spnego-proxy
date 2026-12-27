@@ -17,6 +17,8 @@ pub struct Ticket {
 pub struct KdcError {
     /// The KDC answered that the password is wrong.
     pub rejected: bool = false
+    /// The proof succeeded but the grant failed a local check.
+    pub accepted: bool = false
     pub sent: bool = false
     pub proof: bool = false
     pub code: i64 = 0
@@ -259,7 +261,8 @@ fn Attempt.replace_tgt(mut a: Attempt) needs { Kdc, std.sys.Fs, std.sys.Clock, L
         },
         .Err(e) => {
             release_ticket(start)
-            a.raised = e.proof
+            if e.accepted { a.source.refused = .None }
+            a.raised = e.proof && !e.accepted
             if e.rejected {
                 a.source.refused = .Some(print)
                 a.source.changed = false
