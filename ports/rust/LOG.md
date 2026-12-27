@@ -154,23 +154,23 @@ of the two descriptors, and `splice`. In `main.rs` it is `set_var` before any ot
 ## Round two, part A, 27 December 2026
 
 Astra led this round, DeepSeek wrote tests and drafted documentation, and Opus reviewed it.
-Round one had Opus leading and Astra reviewing. This part changes behaviour for contract v2.
+Round one had Opus leading and Astra reviewing. This part changes behaviour for contract v2.2.
 There was no race and no new optimisation.
 
 ### Cost and choices
 
 These are approximate minutes of implementation and local diagnosis, excluding waits for the
 shared machine. The line counts are additions and deletions including tests, by group of commits.
-HTTP includes the common flags and error mapping. Authentication includes the native check
-manifest and the authenticated connection exemption. CONNECT includes transport and scheduling.
+HTTP includes the common flags and error mapping. Authentication includes the authenticated
+connection exemption. The native checks count with the groups that added them. CONNECT includes transport and scheduling.
 The counts include review changes on top of the first pass, so the net diff is smaller. The README and this log are separate.
 
 | Group | Lines added | Lines removed | Minutes |
 | --- | ---: | ---: | ---: |
-| HTTP, CLI and routing | 1154 | 209 | 7 |
+| HTTP, CLI and routing | 1209 | 264 | 7 |
 | Breaker, proofs and Kerberos | 1797 | 574 | 16 |
 | CONNECT, relay and shutdown | 1118 | 181 | 12 |
-| KDC discovery, including both lock files | 706 | 44 | 7 |
+| KDC discovery, including both lock files | 749 | 55 | 8 |
 
 **HTTP.** Keep the raw request head until the parser has ruled on it. This lets TRACE preserve
 octets and remove entire sensitive fields. Check for the head limit while looking for the empty
@@ -264,3 +264,16 @@ costs a runtime per DNS-backed exchange. A scripted local resolver and TCP serve
 priority, failover, port selection, root and empty answers and expiry. Isolated child
 processes exercise the MIT settings and listed-host precedence without changing the
 test runner's environment. Opus reviewed the earlier implementation before this new rule.
+
+### Part A checks
+
+The release binary passed 580 breaker and 1,570 tunnel scenarios on seeds 1, 2, 3, 17
+and 73 with `-known none`. No verdict was undecided. Seed 1 ran with the v2.1 lab before
+the catalogue update. The generators and judge for these traces did not change. The other
+four seeds ran with v2.2. An interrupted batch was discarded and the remaining commands
+took the lock separately.
+
+The v2.2 toolchain, formatting, lint and test checks passed. The native runner passed
+17 rules, including FEAT-RULE-49. Only the macOS rule described above remains uncovered.
+All 224 v2.2 wire rules passed, including authenticated reuse with an open breaker and
+the checks of authenticator times. There were no unmeasured wire verdicts.
