@@ -1286,13 +1286,16 @@ async fn authenticated_keep_alive_skips_due_refresh_and_an_open_breaker() {
 /// longer than an ordinary close would wait.
 #[tokio::test]
 async fn an_early_error_survives_a_client_that_keeps_sending() {
-    let upstream = scripted(|_, mut wire| async move {
-        let _ = wire.read_head_bytes().await;
-        let _ = wire
-            .write_all(b"HTTP/1.1 413 Too Large\r\nContent-Length: 4\r\n\r\nstop")
-            .await;
-        let (rest, _) = wire.read_to_eof().await;
-        assert!(rest.len() < 2000, "the upload goes on");
+    let (report, mut uploaded) = tokio::sync::mpsc::unbounded_channel();
+    let upstream = scripted(move |_, mut wire| {
+        let report = report.clone();
+        async move {
+            let _ = wire.read_head_bytes().await;
+            let _ = wire
+                .write_all(b"HTTP/1.1 413 Too Large\r\nContent-Length: 4\r\n\r\nstop")
+                .await;
+            let _ = report.send(wire.read_to_eof().await.0.len());
+        }
     })
     .await;
     let (tokens, _) = ok_tokens("tok");
@@ -1309,4 +1312,5 @@ async fn an_early_error_survives_a_client_that_keeps_sending() {
     }
     let (rest, error) = client.read_to_eof().await;
     assert!(rest.is_empty() && error.is_none(), "{error:?}");
+    assert_eq!(uploaded.recv().await, Some(0), "the upload went on");
 }

@@ -10,78 +10,72 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SECOND: u32 = 1_000_000;
-/// How many seconds share an entry in the record of the past. The clock steps are rare, and a year
-/// of use takes some 120,000 entries.
+/// How many seconds share an entry in the record of the past. A year of use takes some 120,000.
 const BLOCK: u32 = 256;
 
-pub(super) struct Clock {
-    now: fn() -> SystemTime,
-    used: Mutex<Used>,
-}
+#[derive(Default)]
+pub(super) struct Clock(Mutex<Used>);
 
 impl Clock {
-    pub(super) fn new(now: fn() -> SystemTime) -> Self {
-        Self {
-            now,
-            used: Mutex::default(),
-        }
-    }
-
     /// A second and a microsecond that no earlier call returned.
     pub(super) fn stamp(&self) -> (u32, u32) {
-        let now = (self.now)().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
         let second = u32::try_from(now.as_secs()).unwrap_or(u32::MAX);
-        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut used = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         used.take(second)
     }
 }
 
 /// What has been handed out. Each second gives its microseconds in a fixed order, so a count tells
 /// which are gone.
-#[derive(Default)]
 struct Used {
-    second: u32,
-    /// How many of this second are gone.
-    count: u32,
-    /// Where a second starts, because an earlier pass over the block may have been to it.
-    floor: u32,
-    /// The highest count of any second in this block.
-    top: u32,
-    /// The highest count in each block that the clock has left.
+    block: u32,
+    /// For each second of the block.
+    counts: [u32; BLOCK as usize],
+    /// The highest count in each block that the clock has left. If it comes back, every second
+    /// there starts at that.
     past: HashMap<u32, u32>,
     /// The order starts anywhere in the second. Otherwise two processes with one account would
     /// begin each second with the same time, and some servers compare no more than that.
     order: RandomState,
 }
 
+impl Default for Used {
+    fn default() -> Self {
+        Self {
+            block: 0,
+            counts: [0; BLOCK as usize],
+            past: HashMap::new(),
+            order: RandomState::new(),
+        }
+    }
+}
+
 impl Used {
     fn take(&mut self, mut second: u32) -> (u32, u32) {
-        if second != self.second {
-            self.enter(second);
-        }
-        while self.count == SECOND {
+        loop {
+            self.enter(second / BLOCK);
+            let count = &mut self.counts[(second % BLOCK) as usize];
+            if *count < SECOND {
+                let start = self.order.hash_one(second) % u64::from(SECOND);
+                let micros = (start + u64::from(*count)) % u64::from(SECOND);
+                *count += 1;
+                return (second, u32::try_from(micros).expect("less than a second"));
+            }
             second = second.wrapping_add(1);
-            self.enter(second);
         }
-        let start = self.order.hash_one(second) % u64::from(SECOND);
-        let micros = (start + u64::from(self.count)) % u64::from(SECOND);
-        self.count += 1;
-        self.top = self.top.max(self.count);
-        (second, u32::try_from(micros).expect("less than a second"))
     }
 
-    fn enter(&mut self, second: u32) {
-        let (old, new) = (self.second / BLOCK, second / BLOCK);
-        if old != new {
-            self.past.insert(old, self.top);
-            self.top = self.past.get(&new).copied().unwrap_or(0);
+    fn enter(&mut self, block: u32) {
+        if block != self.block {
+            let most = self.counts.iter().copied().max().unwrap_or(0);
+            self.past.insert(self.block, most);
+            self.counts
+                .fill(self.past.get(&block).copied().unwrap_or(0));
+            self.block = block;
         }
-        // While the seconds only grow, each is new since the floor was set.
-        if old != new || second < self.second {
-            self.floor = self.top;
-        }
-        self.second = second;
-        self.count = self.floor;
     }
 }
 
@@ -116,8 +110,9 @@ mod tests {
         }
         for _ in 0..3 {
             let stamp = used.take(7);
-            assert!((8..=BLOCK).contains(&stamp.0));
+            assert_eq!(stamp.0, 8);
             assert!(seen.insert(stamp));
         }
+        assert_eq!(used.take(6).0, 6);
     }
 }

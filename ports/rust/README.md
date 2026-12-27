@@ -211,9 +211,8 @@ at most 5 s (F) so that the rest of the body cannot destroy the answer.
 
 After any other final answer the server gets the rest of the body, also when the answer is
 complete first. The client may pause as before. The upload ends early when the server closes the
-connection or takes nothing for R (`-response-timeout`). If the server has only ended its
-sending, a pause of F ends the upload as well. A client that never got its `100 Continue`
-is not waited for after a final answer.
+connection or takes nothing for R (`-response-timeout`). A client that never got its
+`100 Continue` is not waited for after a final answer.
 
 Chunk sizes and chunk data require CRLF on both routes. If the proxy detects a malformed
 chunk while the final response is still buffered, it sends 502 with `http_protocol_error`.

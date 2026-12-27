@@ -917,15 +917,8 @@ impl Kerberos {
             client: text(&format!("{user}@{realm}"))?,
             service: text(service)?,
             host: text(host)?,
-            clock: Arc::new(Clock::new(SystemTime::now)),
+            clock: Arc::default(),
         })
-    }
-
-    /// Takes the time in tokens from another clock, which a test can set back.
-    #[must_use]
-    pub fn with_clock(mut self, now: fn() -> SystemTime) -> Self {
-        self.clock = Arc::new(Clock::new(now));
-        self
     }
 
     /// Checks that libkrb5 can read its configuration.

@@ -21,7 +21,7 @@ use crate::http::head::{
     RESPONSE_HOP_BY_HOP, ResponseError, ResponseHead, Version, parse_response,
 };
 use crate::http::wire::{
-    Coding, CopyError, Gather, Patience, Progress, ReadError, Source, copy_body,
+    Coding, CopyError, Gather, Noted, Patience, Progress, ReadError, Source, copy_body,
 };
 use crate::log;
 use crate::splice::Socket;
@@ -104,7 +104,7 @@ where
     );
 
     let send = async {
-        let mut out = Gather::new(&mut server_write);
+        let mut out = Gather::new(Noted::new(&mut server_write, &patience));
         out.write_all(head).await.map_err(CopyError::Write)?;
         let coding = if framing == Framing::Chunked {
             Coding::Chunked { trailers: false }
@@ -138,38 +138,35 @@ where
             relay_response(head, &mut source, &mut client_write, &patience, terms).await
         };
         tokio::pin!(answer);
+        let mut answer_first = true;
         loop {
-            // Not a precondition of the branch: the answer can end the upload in the same poll.
-            let upload = poll_fn(|cx| {
-                if upload_ends.load(Ordering::Relaxed) {
-                    return Poll::Pending;
-                }
-                send.as_mut().poll(cx)
-            });
-            tokio::select! {
-                biased;
-                outcome = upload, if sending => {
-                    sending = false;
-                    match outcome {
-                        // A server that stopped listening may still have answered, so keep reading.
-                        Ok(()) => patience.set(Progress::Sent(Instant::now())),
-                        Err(CopyError::Write(_)) => patience.set(Progress::Refused(Instant::now())),
-                        // The answer has begun and does not depend on the rest of the request.
-                        Err(_) if server_answered.load(Ordering::Relaxed) => {
-                            patience.set(Progress::Refused(Instant::now()));
+            // They take turns at being first. Either could use up what tokio lets a task do in one
+            // go, each time, and the other would then never see that its socket is ready.
+            let event = poll_fn(|cx| {
+                answer_first = !answer_first;
+                for turn in [answer_first, !answer_first] {
+                    if turn {
+                        if let Poll::Ready(result) = answer.as_mut().poll(cx) {
+                            return Poll::Ready(Event::Answered(result));
                         }
-                        Err(CopyError::Malformed) => {
-                            return Err(Failure::Answer(
-                                ProxyError::BadRequest,
-                                CopyError::Malformed.to_string(),
-                            ));
-                        }
-                        Err(error) => return Err(Failure::ClientGone(error.to_string())),
+                    } else if sending
+                        && !upload_ends.load(Ordering::Relaxed)
+                        && let Poll::Ready(outcome) = send.as_mut().poll(cx)
+                    {
+                        return Poll::Ready(Event::Uploaded(outcome));
                     }
+                }
+                Poll::Pending
+            });
+            match event.await {
+                Event::Uploaded(outcome) => {
+                    sending = false;
+                    let answered = server_answered.load(Ordering::Relaxed);
+                    patience.set(after_upload(outcome, answered)?);
                 }
                 // Part of the request may still be unread. Then neither connection can be reused, as
                 // `relay_response` has seen in the progress.
-                result = &mut answer => break result,
+                Event::Answered(result) => break result,
             }
         }
     };
@@ -196,25 +193,45 @@ where
     }
 }
 
+/// How far the request has got when nothing more of it will be sent.
+fn after_upload(outcome: Result<(), CopyError>, answered: bool) -> Result<Progress, Failure> {
+    match outcome {
+        Ok(()) => Ok(Progress::Sent(Instant::now())),
+        // A server that stopped listening may still have answered, so keep reading.
+        Err(CopyError::Write(_)) => Ok(Progress::Refused(Instant::now())),
+        // The answer has begun and does not depend on the rest of the request.
+        Err(_) if answered => Ok(Progress::Refused(Instant::now())),
+        Err(CopyError::Malformed) => Err(Failure::Answer(
+            ProxyError::BadRequest,
+            CopyError::Malformed.to_string(),
+        )),
+        Err(error) => Err(Failure::ClientGone(error.to_string())),
+    }
+}
+
+enum Event<U, A> {
+    Uploaded(U),
+    Answered(A),
+}
+
 /// Passes on the rest of an upload whose answer is complete, for as long as the server takes it.
 async fn finish_upload<T>(
     mut send: Pin<&mut impl Future<Output = T>>,
     server: &mut (impl AsyncRead + Unpin),
     patience: &Patience,
 ) {
-    let (mut watched, mut ended) = (true, None);
+    let mut watched = true;
     loop {
         tokio::select! {
             biased;
             _ = &mut send => return,
             read = async { server.read(&mut [0; 1]).await }, if watched => match read {
-                // The server may have closed only its sending. Its next refusal of a write tells.
-                Ok(0) => (watched, ended) = (false, Some(LINGER)),
-                // Nothing may follow the answer. It must not keep this loop busy either.
+                // The server may have closed only its sending. If not, it refuses the next write.
+                // Any bytes here belong to no answer, and must not keep this loop busy.
                 Ok(_) => watched = false,
                 Err(_) => return,
             },
-            () = patience.upload_stalls(ended) => return,
+            () = patience.upload_stalls() => return,
         }
     }
 }

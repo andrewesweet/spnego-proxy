@@ -935,7 +935,12 @@ async fn user_information_in_the_target_goes_nowhere() {
             };
             assert_eq!(request.target(), target);
             assert_eq!(request.header("Host"), Some(host.as_str()));
-            assert_eq!(request.header("Authorization"), authorization);
+            let fields = request.headers.iter();
+            let sent: Vec<_> = fields
+                .filter(|(name, _)| name.eq_ignore_ascii_case("Authorization"))
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(sent, Vec::from_iter(authorization));
             assert!(!format!("{request:?}").contains("hunter2"));
         }
         assert_eq!(requests.len(), 2);

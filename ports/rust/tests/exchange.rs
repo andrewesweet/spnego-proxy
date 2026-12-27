@@ -2,7 +2,7 @@
 
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -259,8 +259,13 @@ async fn an_upload_outlives_a_complete_answer_that_is_no_error() {
             let mut request = vec![0; REQUEST + 6];
             far.read_exact(&mut request).await.unwrap();
             assert!(request.ends_with(b"xxxxxx"));
+            let mut received = String::new();
+            client.read_to_string(&mut received).await.unwrap();
+            let body = answer.split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(received.split_once("\r\n\r\n").unwrap().1, body);
         };
-        let (result, ()) = tokio::join!(post(6, false, near, server), peers);
+        let post = async { post(6, false, near, server).await };
+        let (result, ()) = tokio::join!(post, peers);
         assert!(matches!(result, Ok(Done::Closing)), "{answer}: {result:?}");
     }
 }
@@ -298,14 +303,114 @@ async fn an_upload_ends_with_a_server_that_has_answered_and_stopped() {
     assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
     assert_eq!(start.elapsed().as_secs(), LIMIT.as_secs());
 
-    // It closed its side, and the client is silent.
-    let ((_client, near), (mut far, server)) = (duplex(4096), duplex(4096));
+    // It closed its side, which may be only its sending. The client leaves after a long time.
+    let ((client, near), (mut far, server)) = (duplex(4096), duplex(4096));
     far.write_all(ANSWER).await.unwrap();
     far.shutdown().await.unwrap();
     let start = tokio::time::Instant::now();
-    let result = post(2000, false, near, server).await;
+    let leave = async {
+        sleep(LIMIT * 100).await;
+        drop(client);
+    };
+    let (result, ()) = tokio::join!(post(2000, false, near, server), leave);
     assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
-    assert_eq!(start.elapsed().as_secs(), 5);
+    assert_eq!(start.elapsed().as_secs(), 100);
+}
+
+/// It takes a little at a time, always within the limit, and the whole takes far longer.
+#[tokio::test(start_paused = true)]
+async fn an_upload_after_an_answer_goes_on_for_a_slow_server() {
+    let ((mut client, near), (mut far, server)) = (duplex(8192), duplex(64));
+    let peers = async {
+        far.write_all(b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        client.write_all(&[b'x'; 4000]).await.unwrap();
+        let mut request = Vec::new();
+        while request.len() < REQUEST + 4000 {
+            sleep(LIMIT * 4 / 10).await;
+            let mut piece = [0; 64];
+            let count = far.read(&mut piece).await.unwrap();
+            assert_ne!(count, 0, "cut after {}", request.len());
+            request.extend_from_slice(&piece[..count]);
+        }
+    };
+    let (result, ()) = tokio::join!(post(4000, false, near, server), peers);
+    assert!(matches!(result, Ok(Done::Closing)), "{result:?}");
+}
+
+/// Always ready, so that only tokio's budget for a task interrupts it. Reads give `answer` first.
+struct Busy {
+    answer: &'static [u8],
+    taken: usize,
+}
+
+impl Socket for Busy {}
+impl Halves for Busy {}
+
+impl AsyncRead for Busy {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        ready!(tokio::task::coop::poll_proceed(cx)).made_progress();
+        if self.answer.is_empty() {
+            let free = buf.initialize_unfilled().len();
+            buf.advance(free);
+        } else {
+            buf.put_slice(self.answer);
+            self.answer = b"";
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Busy {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        ready!(tokio::task::coop::poll_proceed(cx)).made_progress();
+        self.taken += data.len();
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn a_fast_upload_does_not_hide_the_error_that_ends_it() {
+    let busy = |answer| Busy { answer, taken: 0 };
+    let mut client = busy(b"");
+    let mut server = busy(b"HTTP/1.1 413 No\r\nContent-Length: 0\r\n\r\n");
+    let terms = Terms {
+        method: b"POST",
+        client: Version::Http11,
+        expects_continue: false,
+        closing: false,
+        authenticated: true,
+        pseudonym: "p",
+        response_timeout: None,
+        shutdown: &CancellationToken::new(),
+    };
+    let result = exchange(
+        (&mut client, &mut BytesMut::new()),
+        (&mut server, &mut BytesMut::new()),
+        b"POST http://a.test/ HTTP/1.1\r\n\r\n",
+        Framing::Length(1 << 28),
+        &terms,
+    )
+    .await;
+    assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
+    assert!(server.taken < 8 << 20, "{} bytes", server.taken);
 }
 
 /// The server gets nothing after its error, although it would take more.
@@ -328,6 +433,7 @@ async fn an_error_ends_the_upload_before_its_own_body_is_complete() {
         assert!(answer.ends_with("oops"), "{answer}");
     };
     let post = async { post(4, false, near, server).await };
-    let (result, ()) = tokio::join!(post, peers);
+    let both = async { tokio::join!(post, peers) };
+    let (result, ()) = tokio::time::timeout(LIMIT * 60, both).await.unwrap();
     assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
 }

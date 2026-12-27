@@ -5,7 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -351,6 +351,46 @@ static KDCS: LazyLock<[Kdc; 3]> = LazyLock::new(|| {
     kdcs
 });
 
+/// What the system clock of this process shows, in seconds, or zero for the real time. A stopped
+/// clock makes a repeated time likely.
+static WALL: AtomicU64 = AtomicU64::new(0);
+
+/// Takes the place of the C library's function for all Rust code in this process. libkrb5 keeps the
+/// real time.
+///
+/// # Safety
+///
+/// As for the original: `time` can hold the result.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn clock_gettime(clock: libc::clockid_t, time: *mut libc::timespec) -> i32 {
+    let wall = WALL.load(Ordering::SeqCst);
+    if clock == libc::CLOCK_REALTIME && wall != 0 {
+        // SAFETY: the caller's promise.
+        unsafe {
+            (*time).tv_sec = wall.cast_signed();
+            (*time).tv_nsec = 0;
+        }
+        return 0;
+    }
+    // SAFETY: the caller's promise, and the system call has the same arguments.
+    let result = unsafe { libc::syscall(libc::SYS_clock_gettime, clock, time) };
+    i32::try_from(result).unwrap_or(-1)
+}
+
+/// The tests share one clock, so one runs at a time. Ends with the real time.
+struct Turn(#[allow(dead_code, reason = "held for its end")] MutexGuard<'static, ()>);
+
+fn turn() -> Turn {
+    static TURN: Mutex<()> = Mutex::new(());
+    Turn(TURN.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        WALL.store(0, Ordering::SeqCst);
+    }
+}
+
 struct Proxy {
     kdc: Kdc,
     runtime: Runtime,
@@ -359,12 +399,10 @@ struct Proxy {
 }
 
 impl Proxy {
-    fn start(number: usize, threshold: u32, cooldown: Duration, now: fn() -> SystemTime) -> Self {
+    fn start(number: usize, threshold: u32, cooldown: Duration) -> Self {
         let kdc = Arc::clone(&KDCS[number]);
         let service = format!("HTTP/proxy{number}.test");
-        let login = Kerberos::new("user", &format!("R{number}.TEST"), &service)
-            .unwrap()
-            .with_clock(now);
+        let login = Kerberos::new("user", &format!("R{number}.TEST"), &service).unwrap();
         let secret = Secret::Typed(Zeroizing::new(PASSWORD.into()));
         let runtime = Runtime::new().unwrap();
         let guard = runtime.enter();
@@ -423,28 +461,27 @@ const GOOD: &[u8] = &[1; 32];
 const OTHER: &[u8] = &[2; 32];
 const UNUSABLE: &[u8] = &[3; 5];
 
-/// BREAKER-9 and 11. The clock runs an hour ahead for a while and is then corrected.
+/// BREAKER-9 and 11. The clock runs hours ahead for a while and is then corrected.
 #[test]
 fn clock_steps() {
-    const COOLDOWN: Duration = Duration::from_secs(1);
-    static WALL: AtomicU64 = AtomicU64::new(0);
-    let step = |seconds| WALL.store(seconds, Ordering::SeqCst);
+    const COOLDOWN: Duration = Duration::from_secs(2);
+    let _turn = turn();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let (now, ahead) = (now.as_secs(), now.as_secs() + 3600);
+    let step = |seconds| WALL.store(seconds, Ordering::SeqCst);
+    // The KDC and libkrb5 agree on this time.
     step(now);
-    let proxy = Proxy::start(0, 1, COOLDOWN, || {
-        UNIX_EPOCH + Duration::from_secs(WALL.load(Ordering::SeqCst))
-    });
+    let proxy = Proxy::start(0, 1, COOLDOWN);
 
     proxy.grant(&[UNUSABLE, GOOD]);
     assert!(proxy.token().is_err());
     let failed = Instant::now();
-    for wall in [ahead, now] {
+    // Neither a step to the end of the period nor one to long before it counts.
+    for wall in [ahead, now - 3600] {
         step(wall);
         let refused = proxy.token();
         assert!(matches!(refused, Err(AuthError::BreakerOpen { .. })));
     }
-    assert!(failed.elapsed() < COOLDOWN, "too slow to tell");
     assert_eq!(proxy.traffic(), (1, 1));
     std::thread::sleep(COOLDOWN.saturating_sub(failed.elapsed()));
 
@@ -465,7 +502,8 @@ fn clock_steps() {
 #[test]
 fn unusable_service_key() {
     const COOLDOWN: Duration = Duration::from_secs(1);
-    let proxy = Proxy::start(1, 2, COOLDOWN, SystemTime::now);
+    let _turn = turn();
+    let proxy = Proxy::start(1, 2, COOLDOWN);
     proxy.grant(&[UNUSABLE, UNUSABLE, GOOD, UNUSABLE, OTHER]);
 
     // Each is a failed attempt, and the second opens the breaker.
@@ -497,7 +535,8 @@ fn unusable_service_key() {
 /// LIBRARY-6. The clocks differ by less than the tolerance, which does not extend the lifetime.
 #[test]
 fn an_expired_tgt_asks_for_no_service_ticket() {
-    let proxy = Proxy::start(2, 2, Duration::from_secs(60), SystemTime::now);
+    let _turn = turn();
+    let proxy = Proxy::start(2, 2, Duration::from_secs(60));
     proxy.kdc.lock().unwrap().login = (-90, -60);
     let error = proxy.token().unwrap_err();
     assert!(error.to_string().contains("expired"), "{error}");

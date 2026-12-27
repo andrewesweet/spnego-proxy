@@ -3,12 +3,15 @@
 use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io::{self, Write};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use super::body::{Decoder, Framing, Piece, may_trail};
@@ -91,11 +94,10 @@ impl Patience {
         }
     }
 
-    /// Ends when an upload that outlives its answer has stood still for too long. The client may
-    /// take its time as before the answer, unless the server has `ended` its side. Then it may not
-    /// be reading any more, which only a write can tell, so the silence of either counts.
-    pub async fn upload_stalls(&self, ended: Option<Duration>) {
-        let Some(limit) = ended.or(self.limit) else {
+    /// Ends when the server has taken nothing of an upload that outlives its answer for the whole
+    /// limit. The client may take its time as before the answer.
+    pub async fn upload_stalls(&self) {
+        let Some(limit) = self.limit else {
             return std::future::pending().await;
         };
         let start = Instant::now();
@@ -104,7 +106,7 @@ impl Patience {
             sleep_until(since + limit).await;
             let now = Instant::now();
             since = match self.progress() {
-                _ if ended.is_none() && self.starved.load(Ordering::Relaxed) => now,
+                _ if self.starved.load(Ordering::Relaxed) => now,
                 Progress::Overlapping(at) => at.max(start),
                 _ => now,
             };
@@ -278,6 +280,46 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
             (0, false) => Err(ReadError::CutShort),
             _ => Ok(()),
         }
+    }
+}
+
+/// The way to the server, which notes each piece of the request that it takes.
+pub struct Noted<'a, W> {
+    inner: &'a mut W,
+    patience: &'a Patience,
+}
+
+impl<'a, W> Noted<'a, W> {
+    pub fn new(inner: &'a mut W, patience: &'a Patience) -> Self {
+        Self { inner, patience }
+    }
+}
+
+impl<W: Socket> Socket for Noted<'_, W> {
+    fn socket(&self) -> Option<&TcpStream> {
+        self.inner.socket()
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for Noted<'_, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut *self.inner).poll_write(cx, data);
+        if result.is_ready() {
+            self.patience.request_moved();
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
     }
 }
 

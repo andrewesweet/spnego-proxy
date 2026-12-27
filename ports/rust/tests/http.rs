@@ -107,17 +107,39 @@ fn heads_that_two_parsers_could_read_differently_are_refused() {
 /// HTTP-15. The user information goes, and what looks like some in a path stays.
 #[test]
 fn user_information_is_removed_from_an_absolute_target_only() {
-    for (target, clean) in [
-        ("http://user:pw@a.test/x@y", "http://a.test/x@y"),
-        ("http://user@a.test:8080", "http://a.test:8080/"),
-        ("http://:@a.test/?q=a@b", "http://a.test/?q=a@b"),
-        ("http://@a.test/", "http://a.test/"),
-        ("http://%40:!$&'()*+,;=@[::1]:80/", "http://[::1]:80/"),
+    // What a proxy gets, and what a TRACE echo shows.
+    for (target, clean, shown) in [
         (
-            "/http://user:pw@b.test/",
-            "http://a.test/http://user:pw@b.test/",
+            "http://user:pw@a.test/x@y",
+            "http://a.test/x@y",
+            "http://a.test/x@y",
         ),
-        ("//user:pw@b.test/", "http://a.test//user:pw@b.test/"),
+        (
+            "http://user@a.test:8080",
+            "http://a.test:8080/",
+            "http://a.test:8080",
+        ),
+        (
+            "http://:@a.test/?q=a@b",
+            "http://a.test/?q=a@b",
+            "http://a.test/?q=a@b",
+        ),
+        ("http://@a.test/", "http://a.test/", "http://a.test/"),
+        (
+            "http://%40:!$&'()*+,;=@[::1]:80/",
+            "http://[::1]:80/",
+            "http://[::1]:80/",
+        ),
+        (
+            "/http://u:p@b.test/",
+            "http://a.test/http://u:p@b.test/",
+            "/http://u:p@b.test/",
+        ),
+        (
+            "//u:p@b.test/",
+            "http://a.test//u:p@b.test/",
+            "//u:p@b.test/",
+        ),
     ] {
         let head = format!("GET {target} HTTP/1.1\r\nHost: a.test\r\nX: user:pw@\r\n\r\n");
         let head = parse_request(&head.into()).unwrap_or_else(|e| panic!("{target}: {e}"));
@@ -126,18 +148,10 @@ fn user_information_is_removed_from_an_absolute_target_only() {
             sent.starts_with(&format!("GET {clean} HTTP/1.1\r\n")),
             "{sent}"
         );
-
-        let kept = if target.starts_with('/') {
-            target
-        } else {
-            clean
-        };
-        let slash = clean.trim_end_matches('/');
         let echo = String::from_utf8(head.trace_echo()).unwrap();
-        let line = echo.lines().next().unwrap();
         assert!(
-            line == format!("GET {kept} HTTP/1.1") || line == format!("GET {slash} HTTP/1.1"),
-            "{line}"
+            echo.starts_with(&format!("GET {shown} HTTP/1.1\r\n")),
+            "{echo}"
         );
         assert!(echo.ends_with("\r\nX: user:pw@\r\n\r\n"));
     }
