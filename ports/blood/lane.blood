@@ -404,8 +404,9 @@ fn Pipes.close(mut p: Pipes) needs { std.sys.Net } {
 }
 
 fn Pipes.lend(mut p: Pipes) -> Option<Pipe> needs { Sockets } {
+    if p.refused { return .None }
     if (try p.empty.pop()).ok() is .Some(spare) { return .Some(spare) }
-    if p.refused || p.open >= PIPES { return .None }
+    if p.open >= PIPES { return .None }
     let ends = Pipe { out: -1, into: -1 }
     if Sockets.pipe(mut ends, PIPE_FLAGS) != 0 { return .None }
     p.open += 1

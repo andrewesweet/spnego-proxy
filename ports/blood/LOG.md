@@ -356,3 +356,37 @@ remains uncovered on Linux because it requires macOS GSS.framework.
 With `-known none` the trace judge accepted 314 tunnel and 116 breaker
 scenarios on each of seeds 23 and 71. That is 860 accepted, none
 rejected or undecided and no tool errors. No performance work ran.
+
+## Contract 2.3.1 on the shared Linux host, 27 December 2026
+
+The guest reports KVM, AMD EPYC 9375F, x86-64, Ubuntu 24.04.5 and Linux
+6.8.0-163-generic. Blood 0.0.23, Go 1.27.5, MIT Kerberos 1.20.1 and
+OpenSSL 3.0.13. I used the lab environment with `LAB_NET` unset.
+
+I ran the full gate at `5afed48` and again after the repair below.
+Both runs passed `lab check` and all 234 wire demands (100 P0,
+114 P1 and 20 P2), including all ten library demands. None was
+NOT-MEASURED. All 17 Linux native checks passed. FEAT-AUTH-10 remains
+NOT-COVERED because it needs macOS GSS.framework. With `-known none`,
+each of seeds 37 and 83 passed 314 tunnel and 116 breaker scenarios.
+That is 860 accepted per run, none rejected or undecided and no tool errors.
+
+Both review findings on #357 reproduced. With `strace` injecting
+`ENOSYS` on every `splice`, the bulk test received all 1,000,000 bytes
+in order and saw EOF. It then failed because no bytes had waited in a
+pipe. The lost connection test failed for the same reason. Both tests
+now check the copy path as well as the pipe path. The bulk test also
+runs with copying selected from the start on every host.
+
+The same transfer tried `splice` 15 times. The lane returned the empty
+pipe to its pool after the first refusal. A new test showed that
+`Pipes.lend` then lent it again. Checking the refusal before taking a
+spare left just one attempt. All 15 lane tests passed with and without
+the injected error. This command repeats the refusal from this directory.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 flock /tmp/spnego-proxy-lab.lock \
+  strace -f -qq -e trace=splice -e inject=splice:error=ENOSYS blood test lane_tests.blood
+```
+
+No new FFI calls, C or unsafe code. No race or performance measurement.
