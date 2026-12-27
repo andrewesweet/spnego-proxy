@@ -16,6 +16,11 @@ enum Mood {
     Doubt
     LostLogin
     Skew
+    /// The service grant has a session key that libkrb5 cannot use.
+    BadKey
+    /// The lifetime of the grant is over when it arrives.
+    EndedLogin
+    EndedService
 }
 
 /// What the scripted KDC has seen.
@@ -24,10 +29,13 @@ struct Seen {
     mood: Mood = .Works
     close_fails: bool = false
     logins: u64 = 0
+    fetches: u64 = 0
     delay: bool = false
     running: u64 = 0
     peak: u64 = 0
     tokens: u64 = 0
+    /// The time of the last authenticator.
+    stamp: i64 = 0
     releases: u64 = 0
 }
 
@@ -43,13 +51,29 @@ fn on_login(mut s: Seen) -> Ticket fails { KdcError } {
     if s.mood is .Down { fail KdcError { text: "Cannot contact any KDC" } }
     if s.mood is .Rejects { fail KdcError { proof: true, rejected: true, text: "Preauthentication failed" } }
     if s.mood is .Skew { fail KdcError { proof: true, accepted: true, text: "Clock skew too great" } }
-    Ticket { handle: s.logins, start: 0, end: 6 * KDC_HOUR, proof: true }
+    Ticket { handle: s.logins, start: 0, end: if s.mood is .EndedLogin { 0 } else { 6 * KDC_HOUR }, proof: true }
 }
 
-fn on_token(mut s: Seen, ticket: Ticket) -> str fails { KdcError } {
+/// KRB5_CRYPTO_INTERNAL, which libkrb5 gives for a session key of the wrong length.
+const CRYPTO_INTERNAL: i32 = -1765328206
+
+fn on_fetch(mut s: Seen, tgt: Ticket) -> Ticket fails { KdcError } {
+    s.fetches += 1
+    match s.mood {
+        .Doubt => fail KdcError { code: 44, text: "key version unavailable" },
+        .NoService => fail KdcError { code: 7, text: "Server not found" },
+        .BadKey => fail problem_from(CRYPTO_INTERNAL, false, std.bytes.Bytes.zeroed(1)),
+        .EndedService => Ticket { handle: 99, start: 0, end: 0 },
+        _ => tgt,
+    }
+}
+
+fn on_token(mut s: Seen, ticket: Ticket, first: i64) -> Token fails { KdcError } {
     if s.mood is .NoService { fail KdcError { text: "Server not found" } }
     s.tokens += 1
-    "ticket-${ticket.handle}-token-${s.tokens}"
+    // Two authenticators in the same microsecond are what BREAKER-11 is about.
+    s.stamp = first
+    Token { text: "ticket-${ticket.handle}-token-${s.tokens}", last: first }
 }
 
 fn on_release(mut s: Seen) fails { KdcError } {
@@ -82,14 +106,8 @@ layer Kdc.Scripted: Kdc, KdcScript, Passwords needs { std.sys.Fs } {
             on_login(mut s)?
         })
     }
-    fn fetch(tgt: Ticket, budget: u64) -> Ticket fails { KdcError } {
-        if std.sync.Shared.with_mutex(state, { mut s => s.mood == .Doubt }) {
-            fail KdcError { code: 44, text: "key version unavailable" }
-        }
-        if std.sync.Shared.with_mutex(state, { mut s => s.mood == .NoService }) { fail KdcError { code: 7, text: "Server not found" } }
-        tgt
-    }
-    fn token(ticket: Ticket) -> str fails { KdcError } { std.sync.Shared.with_mutex(state, { mut s => on_token(mut s, ticket)? }) }
+    fn fetch(tgt: Ticket, budget: u64) -> Ticket fails { KdcError } { std.sync.Shared.with_mutex(state, { mut s => on_fetch(mut s, tgt)? }) }
+    fn token(ticket: Ticket, first: i64) -> Token fails { KdcError } { std.sync.Shared.with_mutex(state, { mut s => on_token(mut s, ticket, first)? }) }
     fn release(ticket: Ticket) fails { KdcError } { std.sync.Shared.with_mutex(state, { mut s => on_release(mut s)? }) }
     fn mood(m: Mood) { std.sync.Shared.with_mutex(state, { mut s => s.mood = m }) }
     fn delay() { std.sync.Shared.with_mutex(state, { mut s => s.delay = true }) }
@@ -530,5 +548,124 @@ test "an open breaker leaves an authenticated connection alone but gates replace
             assert KdcScript.seen().tokens == seen.tokens
             g.close()?
         }
+    }
+}
+
+/// Elapsed and wall time that move apart, as they do when somebody sets the clock.
+@derive(Copy)
+struct Times { now: u64 = SECOND, wall: i64 = 100_000_005_000 }
+
+shareable service ClockScript {
+    fn pass(ns: u64);
+    fn set_clock(ns: i64);
+}
+
+layer std.sys.Clock.Scripted: std.sys.Clock, ClockScript {
+    let state: std.sync.Shared<std.sync.Mutex<Times>> = std.sync.Shared.new_mutex<Times>(Times {})
+    fn now() -> u64 { std.sync.Shared.with_mutex(state, { mut t => t.now }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sync.Shared.with_mutex(state, { mut t => t.wall }) } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {}
+    fn pass(ns: u64) { std.sync.Shared.with_mutex(state, { mut t => t.now += ns }) }
+    fn set_clock(ns: i64) { std.sync.Shared.with_mutex(state, { mut t => t.wall = ns }) }
+}
+
+test "clock steps" {
+    provide { std.sys.MemFs, std.sys.Clock.Scripted, std.sys.Stdio.Null, Kdc.Scripted, Log.Live(false) } {
+        let start = std.sys.Clock.wall().ns
+        let micros = start / 1000
+        let jump: i64 = 1000 * 1_000_000_000
+        let working = guard_of("", 1)
+        let failing = guard_of("", 1)
+        let _ = working.token()?
+        assert KdcScript.seen().stamp == micros
+        KdcScript.mood(.Down)
+        assert (try failing.token()) is .Err(.Temporary(_))
+
+        // The jump ends no cooldown, and the token carries the new time.
+        ClockScript.set_clock(start + jump)
+        assert (try failing.token()) is .Err(.BreakerOpen(_))
+        let _ = working.token()?
+        assert KdcScript.seen().stamp == micros + jump / 1000
+
+        // Back in a second that already has a token, each gets its own
+        // microsecond of that second and not one near the jump.
+        ClockScript.set_clock(start)
+        for n in 1..=3 {
+            let _ = working.token()?
+            assert KdcScript.seen().stamp == micros + n.to_i64()
+        }
+
+        // Neither step moves the end of the cooldown.
+        KdcScript.mood(.Works)
+        ClockScript.pass(SECOND - 1)
+        assert (try failing.token()) is .Err(.BreakerOpen(_))
+        ClockScript.pass(1)
+        assert (try failing.token()).is_ok()
+        working.close()?
+        failing.close()?
+    }
+}
+
+test "times of authenticators stay unique when old stretches merge" {
+    let s = Stamps {}
+    // Every other second is taken, from the last to the first.
+    for n in 0..200 {
+        let at = (1000 - 2 * n.to_i64()) * 1_000_000
+        assert s.next(at) == at && s.reserve(at, at + 10)
+        assert s.used.len() <= STRETCHES
+        assert !s.reserve(at + 10, at + 20) && !s.reserve(at - 5, at)
+    }
+    for n in 0..200 {
+        let at = (1000 - 2 * n.to_i64()) * 1_000_000
+        assert s.next(at) > at + 10
+    }
+    assert !s.reserve(5, 4)
+}
+
+test "unusable service key" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Kdc.Scripted, Log.Live(false) } {
+        let g = guard_of("", 3)
+        KdcScript.mood(.BadKey)
+        assert (try g.token()) is .Err(.Temporary(_))
+        assert g.breaker.failures == 1 && g.service_ticket is .None && g.source.ticket is .Some(_)
+        // The next attempt asks for a new service ticket with the same TGT.
+        KdcScript.mood(.Works)
+        assert g.token()? == "ticket-1-token-1"
+        assert g.breaker.failures == 0 && KdcScript.seen().logins == 1 && KdcScript.seen().fetches == 2
+
+        // Such a grant does not replace a ticket that works.
+        KdcScript.mood(.BadKey)
+        let job = g.admit(true)?
+        let outcome = try job.run()
+        assert g.complete(job, outcome) is .Some(.Temporary(_))
+        assert g.breaker.failures == 1 && g.generation == 1
+        assert g.token()? == "ticket-1-token-2"
+        KdcScript.mood(.Works)
+        std.sys.Clock.Test.advance(seconds(1))
+        let again = g.admit(true)?
+        let renewed = try again.run()
+        assert g.complete(again, renewed) is .None
+        assert g.breaker.failures == 0 && g.generation == 2
+        g.close()?
+    }
+}
+
+test "a grant that has already ended is a failure and is not kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Kdc.Scripted, Log.Live(false) } {
+        let g = guard_of("", 3)
+        KdcScript.mood(.EndedLogin)
+        assert (try g.token()) is .Err(.Temporary(_))
+        // The KDC took the password, so no proof counts, and it sees no TGS request.
+        assert g.breaker.failures == 1 && g.proofs == 0 && g.source.ticket is .None
+        assert KdcScript.seen().fetches == 0 && KdcScript.seen().releases == 1
+        KdcScript.mood(.EndedService)
+        assert (try g.token()) is .Err(.Temporary(_))
+        assert g.breaker.failures == 2 && g.service_ticket is .None && g.source.ticket is .Some(_)
+        assert KdcScript.seen().tokens == 0 && KdcScript.seen().releases == 2
+        KdcScript.mood(.Works)
+        assert (try g.token()).is_ok()
+        assert g.breaker.failures == 0 && KdcScript.seen().logins == 2
+        g.close()?
     }
 }
