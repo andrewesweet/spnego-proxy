@@ -14,13 +14,16 @@ func TestRequestTargetLogs(t *testing.T) {
 		status           int
 	}{
 		{"CONNECT warning", "CONNECT " + user + host + " HTTP/1.1", "target=" + host, 400},
+		{"CONNECT missing port", "CONNECT " + user + "Example.test HTTP/1.1", "target=Example.test", 400},
 		{"CONNECT with slashes", "CONNECT //" + user + host + " HTTP/1.1", "target=//" + host, 400},
 		{"CONNECT embedded at", "CONNECT testname:t@estpass@" + host + " HTTP/1.1", "target=" + host, 400},
 		{"CONNECT without user information", "CONNECT " + host + "/@path HTTP/1.1", "target=" + host + "/@path", 400},
 		{"upstream GET", "GET HtTp://" + user + host + path + " HTTP/1.1", "uri=HtTp://" + host + path, 200},
 		{"GET embedded at", "GET http://testname:t@estpass@" + host + "?@value HTTP/1.1", "uri=http://" + host + "?@value", 200},
 		{"no user information", "GET http://" + host + path + " HTTP/1.1", "uri=http://" + host + path, 200},
-		{"invalid URL", "GET http://" + user + host + "/%zz HTTP/1.1", "failed to read request", 400},
+		{"invalid port", "GET http://" + user + "Example.test:bad/ HTTP/1.1", `error="invalid request target"`, 400},
+		{"invalid URL", "GET http://" + user + host + "/%zz HTTP/1.1", `error="invalid request target"`, 400},
+		{"missing version", "GET http://" + host + "/plain", `error="malformed request"`, 400},
 		{"invalid request line", "GET http://" + user + host, "failed to read request", 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
