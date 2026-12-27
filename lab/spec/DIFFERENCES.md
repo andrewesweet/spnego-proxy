@@ -5,6 +5,8 @@ written from the RFCs and the hazards. A comparison of all demands found 127, of
 tested by the contract, 48 partly and 49 not at all. The rest differ, as listed here. That count was made
 before the product owner's promises became rules. What they add is in the second section.
 
+The [version one audit](../contract/AUDIT.md) lists the wire cases and native demands checked against each row.
+
 ## The rule wins, and the contract changes for all three ports at once
 
 | Rule | Earlier contract | Change |

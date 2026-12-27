@@ -103,6 +103,7 @@ var faults = map[string]string{
 	"edit-clears":        "BREAKER-15: a new password clears the proof count",
 	"refresh-each":       "BREAKER-16: each 407 asks for a new service ticket",
 	"drop-ticket":        "BREAKER-16: a 407 drops the service ticket",
+	"reuse-refused":      "BREAKER-10: asks for a credential on an authenticated connection",
 	"plain-again":        "BREAKER-16: sends a GET again after a 407",
 }
 
@@ -453,7 +454,7 @@ func (p *peer) unsent() int {
 	return int(n)
 }
 
-// exchange is one CONNECT.
+// exchange is one client session, ending at the latest with a CONNECT.
 type exchange struct {
 	s      *server
 	mu     sync.Mutex
@@ -466,6 +467,7 @@ type exchange struct {
 	left   chan struct{} // closed when the client has aborted
 
 	// Set only while processing a complete non-CONNECT request.
+	idlePlain        *peer // authenticated upstream, only used by serve
 	canReuse         bool
 	reusedAfterError bool
 
@@ -531,7 +533,15 @@ func (x *exchange) enter(stage string) {
 	x.mu.Unlock()
 }
 
+func (x *exchange) closeIdle() {
+	if x.idlePlain != nil {
+		x.idlePlain.close()
+		x.idlePlain = nil
+	}
+}
+
 func (s *server) serve(x *exchange) {
+	defer x.closeIdle()
 	c := x.client.raw
 	defer c.Close()
 	if s.fault == "setup-early" {
@@ -589,6 +599,7 @@ func (s *server) serve(x *exchange) {
 		line, fields = split(head)
 		parts = strings.Fields(line)
 	}
+	x.closeIdle()
 	// A local OPTIONS can check that a refusal left the connection usable.
 	if len(parts) == 3 && parts[0] == "OPTIONS" && slices.Equal(fields["max-forwards"], []string{"0"}) {
 		_, _ = io.WriteString(x.client.conn, "HTTP/1.1 200 OK\r\nAllow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n")
@@ -900,34 +911,30 @@ func (x *exchange) get(line string, fields map[string][]string, body []byte) boo
 		return false
 	}
 	for ask := 1; ; ask++ {
-		var far *peer
-		var cause string
-		if s.variant == "dial-first" {
-			far, cause = x.dial(s.proxy, s.tls)
+		far := x.idlePlain
+		x.idlePlain = nil
+		reused := far != nil
+		if !reused {
+			far = x.plainDial(ask)
+			if far == nil {
+				return false
+			}
+		} else if s.fault == "reuse-refused" && !x.credential(ask) {
+			far.close()
+			return false
 		}
-		if !x.credential(ask) {
-			if far != nil {
+		defer func() {
+			if far != x.idlePlain {
 				far.close()
 			}
-			return false
-		}
-		if s.fault == "fake-hit" && !x.had.was {
-			_, _ = io.WriteString(x.client.conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
-			return false
-		}
-		if s.fault == "reject-grant" && x.had.was {
-			x.refuse(403, "http_request_denied", "")
-			return false
-		}
-		if s.variant != "dial-first" {
-			far, cause = x.dial(s.proxy, s.tls)
-		}
-		if far == nil {
-			x.refuseFor(cause)
-			return false
-		}
-		defer far.close()
-		if _, err := io.WriteString(far.conn, x.plainHead(line, fields, body)+string(body)); err != nil {
+		}()
+		n, err := io.WriteString(far.conn, x.plainHead(line, fields, body, reused)+string(body))
+		if err != nil {
+			if reused && n == 0 {
+				far.close()
+				ask = 0 // this request now needs a token
+				continue
+			}
 			x.lost(far, err)
 			return false
 		}
@@ -944,10 +951,43 @@ func (x *exchange) get(line string, fields map[string][]string, body []byte) boo
 		if s.fault == "plain-again" && ask == 1 {
 			continue
 		}
-		s.auth.denied(x.had)
+		if !reused {
+			s.auth.denied(x.had)
+		}
 		x.refuse(502, "proxy_internal_error", "; received-status=407")
 		return false
 	}
+}
+
+// plainDial opens a connection for a plain request that needs a token.
+func (x *exchange) plainDial(ask int) *peer {
+	s := x.s
+	var far *peer
+	var cause string
+	if s.variant == "dial-first" {
+		far, cause = x.dial(s.proxy, s.tls)
+	}
+	if !x.credential(ask) {
+		if far != nil {
+			far.close()
+		}
+		return nil
+	}
+	if s.fault == "fake-hit" && !x.had.was {
+		_, _ = io.WriteString(x.client.conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+		return nil
+	}
+	if s.fault == "reject-grant" && x.had.was {
+		x.refuse(403, "http_request_denied", "")
+		return nil
+	}
+	if s.variant != "dial-first" {
+		far, cause = x.dial(s.proxy, s.tls)
+	}
+	if far == nil {
+		x.refuseFor(cause)
+	}
+	return far
 }
 
 // dial connects to the far side. It returns nil and no cause if the client left.
@@ -1346,7 +1386,11 @@ func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[str
 		}
 		whole = whole || left == 0
 	}
-	far.close()
+	if keep && whole && strings.HasPrefix(line, "HTTP/1.1 200 ") && persists(line, fields) && br.Buffered() == 0 {
+		x.idlePlain = far
+	} else {
+		far.close()
+	}
 	if !whole && x.s.fault != "cut-fin" {
 		x.client.reset()
 		return false

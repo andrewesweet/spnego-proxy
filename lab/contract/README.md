@@ -5,8 +5,8 @@ for `lab conform`). `CONTRADICTIONS.md` lists the contradictions found in the
 research catalogue and their resolutions. `FINDINGS.md` records Go results that
 are not explained by a ruling-table row.
 
-The 241 demands split into 224 wire and 17 native checks. There are 106 P0,
-110 P1 and 25 P2 demands.
+The 242 demands split into 224 wire and 18 native checks. There are 106 P0,
+111 P1 and 25 P2 demands.
 
 The [round-two controls](../mutants/round2/README.md) exercise the
 request, forwarding, response and startup changes. The wildcard listener cases need the
@@ -72,7 +72,7 @@ interface through `lab/internal/env`; no contestant code is imported.
 
 Cases derived directly from `lab/spec/rules/tunnel.md` and
 `lab/spec/rules/breaker.md` use the marked catalogue ids from `FEAT-RULE-1` to
-`FEAT-RULE-48` (the `FEAT-RULE-` prefix is reserved for this set).
+`FEAT-RULE-49` (the `FEAT-RULE-` prefix is reserved for this set).
 `FEAT-RULE-24` to `FEAT-RULE-29` test the TLS failures of TUNNEL-6 and
 `FEAT-RULE-37` to `FEAT-RULE-39` its DNS and route failures; all nine are P1
 wire. List them and their case ids with one command:
@@ -99,6 +99,9 @@ promises start with round two.
 
 `FEAT-RULE-40` to `FEAT-RULE-48` test the adopted TUNNEL promises. The
 round-one versions pass only `FEAT-RULE-44` and `FEAT-RULE-46`.
+
+`FEAT-RULE-49` is the P1 native demand for BREAKER-17. Each port supplies its own
+scripted resolver check. The order of servers of equal priority is outside the verdict.
 
 ## Running
 
