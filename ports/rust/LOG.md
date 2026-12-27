@@ -513,3 +513,79 @@ discarded the old result.
 
 The Rust checks passed. On v2.3.3 all 234 wire demands passed and none were
 unmeasured. Native checks passed 17 demands. Only FEAT-AUTH-10 remained uncovered.
+
+### Contract v2.3.5, 27 December 2026
+
+The start was `4409e02`, with 34 failed cases and no checks for FEAT-RULE-68 and 69.
+This was no optimisation round. The rules and the choices behind the code:
+
+| Group | Change |
+| --- | --- |
+| HTTP-15 | Remove user information after checking its grammar |
+| HTTP-17 | The request's limit of 1 MiB now also holds for each response head |
+| HTTP-18 | An error ends the upload. After another answer the upload goes on |
+| LIBRARY-6 | Compare the end of a new grant with the local clock |
+| FEAT-RULE-68 | Current second, unused microsecond |
+| FEAT-RULE-69 | No change to the behaviour, a test only |
+
+The cost in lines, with the repairs after the review, and in time from the first edit:
+
+| Group | Source lines | Test lines | Time |
+| --- | ---: | ---: | --- |
+| HTTP-15 | +42 −9 | +76 −1 | 5 minutes for the three HTTP groups |
+| HTTP-17 | +20 −4 | +90 | |
+| HTTP-18 | +252 −67 | +241 −8 | 4 more minutes for the repairs, with those of the clock |
+| LIBRARY-6 | +20 −13 | +550 for the three groups | 4 minutes for the three groups |
+| FEAT-RULE-68 | +132 −35 | | |
+| FEAT-RULE-69 | 0 | | |
+
+Reading the rules and the code first took 4 minutes. Waiting for the machine is not counted.
+
+- **User information.** Only its place in the received head is kept, for the TRACE echo. The
+  forwarded target comes from the parsed authority, so no other path has to remove anything.
+- **Answers during an upload.** An error head stops the upload at once. After another answer the
+  exchange waits for the upload and watches the server. The client may pause without a limit, as
+  before the answer. The upload ends when the server refuses a write or takes nothing for R.
+- **Drain.** An ordinary close waited 1 s for the client's end. It now waits for F when part of a
+  request body can still arrive. A client that sent for 2 s after a 413 used to get a reset.
+- **Clock.** The old high-water mark kept future times after a correction. The proxy now counts
+  the microseconds used in each second of the current 256 s, which is 1 KiB for the process. Of
+  each such block that the clock has left it keeps the highest count, some 8 bytes each and
+  120,000 a year. If the clock returns to a block, each second there starts at that count. Each
+  second begins at a random microsecond, so that two processes with one account do not meet at
+  the same time. A test of random clock steps checks that no pair repeats.
+- **Cost on the hot paths.** The exchange notes each write to the server under a lock that
+  nobody else wants. An upload stores two flags for each read. An open tunnel keeps nothing new.
+  No race was run.
+
+`tests/contract.rs` plays the KDC over TCP with libk5crypto and reads the authenticators. It
+also replaces `clock_gettime` for the Rust code in that process. No `unsafe`, FFI or C was added
+to the proxy. Those of the test stay in that file.
+
+The review by Astra found five faults in the code and six weak tests. Four faults are
+repaired: a fast upload could hide the server's error, a pause of 5 s after the server's half-close
+cut the upload, slow partial writes counted as none, and one crowded second used up its whole
+block. The fifth is no fault in our reading: `http://user@host/%ZZ` is served because
+`http://host/%ZZ` is, and HTTP-15 asks for the same treatment. One remark on a test stands. No
+test sees a ticket that is stored inside the login without being lent, because no request can.
+
+These planted faults made the port's tests fail:
+
+| Fault | Caught by |
+| --- | --- |
+| Keep the highest time after the clock is corrected | `clock_steps` |
+| Forget what was used before a step | `clock_steps` |
+| Measure the cooldown on the system clock | `clock_steps` |
+| Hold a service ticket whose key made no token | `unusable_service_key` |
+| Do not count that failure | `unusable_service_key` |
+| Do not compare the end of a grant, or allow the skew there | `an_expired_tgt_asks_for_no_service_ticket` |
+| No limit on a response head | `a_response_head_over_the_limit_gets_502` |
+| Go on with the upload after an error | `an_error_ends_the_upload_before_its_own_body_is_complete` |
+| Cut the upload after an early 200 | `an_upload_outlives_a_complete_answer_that_is_no_error` |
+| Always poll the upload first | `a_fast_upload_does_not_hide_the_error_that_ends_it` |
+| Echo the user information | `user_information_is_removed_from_an_absolute_target_only` |
+
+The gate ran on `b098de3`. All 587 cases passed, and so did all 242 wire demands. Native had 0
+failed and 0 without a check. FEAT-AUTH-10 needs macOS and FEAT-RULE-67 does not apply. With
+`-known none`, seeds 5309 and 77123 each gave 314 accepted tunnel and 116 accepted breaker
+scenarios, with none rejected or undecided. The toolchain, format, lint and test checks passed.
