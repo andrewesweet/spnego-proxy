@@ -474,3 +474,42 @@ forced the head out by filling the buffer before a bad chunk end.
 The Rust checks and all 234 v2.3.3 wire demands passed. None were unmeasured.
 Native checks passed 17 demands. Only FEAT-AUTH-10 remained uncovered.
 The chunk cases above were local tests. No new `unsafe`, FFI calls or C were needed.
+
+### A password file that stops answering, 27 December 2026
+
+The credential worker used to open and read the file itself. A stuck open could
+outlast BREAKER-3 and block the join at shutdown (TUNNEL-17). The runtime already
+used background shutdown. It was the credential worker that the process awaited.
+
+One separate thread now reads the file after start-up. Callers share a pending
+read. They discard a late result before checking the current file. The 30 s
+budget starts when the request enters the queue. It covers the file checks,
+the read for the proof and the KDC exchanges. At shutdown the credential worker
+stops waiting. The process never joins the file reader. A pipe at start-up
+supplies a value once, so a login can use process substitution.
+
+Review found that a blocking open can stay on an unnamed pipe after a rename.
+It also found that spending all of L on a file check leaves no time for a TGS
+exchange with a usable TGT. After start-up the proxy opens with `O_NONBLOCK`.
+It waits for a complete value, including EOF on a pipe. I chose 500 ms per read
+to leave time for the TGS and keep a local refusal within 1 s. The separate
+reader still bounds waits on filesystems that ignore the flag.
+
+In a run of the debug binary I replaced the file after start-up, before the
+first login, with a pipe without a writer. Three concurrent GETs received
+500 `proxy_configuration_error` at 0.503 s. I counted one file reader after
+a fourth GET. With D = 2 s the process exited 1.318 s after SIGTERM.
+In another run with D = 0 it exited 0.016 s after SIGTERM.
+
+No new `unsafe`, FFI calls or C were needed. `O_NONBLOCK` and the test's
+`ENXIO` are constants from libc.
+
+In the socket test a held ticket served a GET while refresh was due. A GET
+on a new connection after expiry received 500 `proxy_configuration_error`.
+The login tests covered recovery by rename without a writer, using a due TGT
+after a stalled read and after a challenge, and a pipe at start-up. A channel
+test held one read across two deadlines and verified that the next check
+discarded the old result.
+
+The Rust checks passed. On v2.3.3 all 234 wire demands passed and none were
+unmeasured. Native checks passed 17 demands. Only FEAT-AUTH-10 remained uncovered.
