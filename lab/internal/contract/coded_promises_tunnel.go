@@ -503,6 +503,8 @@ func runPtRuleTunnel15(ctx context.Context, cc *CaseContext) error {
 			runs[link+"/normal-end-passed"] = func() error { return ptTunnel15NormalEndSub(ctx, cc, k, fx, link) }
 		}
 	}
+	runs["held/room"] = func() error { return abortedWhileHeld(ctx, cc, "client", true) }
+	runs["held/no-room"] = func() error { return abortedWhileHeld(ctx, cc, "far", false) }
 	return together(runs)
 }
 
@@ -2954,7 +2956,7 @@ func runPtRuleTunnel9PassedOn(ctx context.Context, cc *CaseContext) error {
 func init() {
 	registerCoded(CodedCase{
 		ID: "rule-promise-tunnel-15-reset", Catalogue: "FEAT-RULE-40", Parallel: true,
-		Catches: "ends a cut open tunnel with FIN instead of ECONNRESET in either direction, through a plain or TLS 1.3 upstream or in direct mode, or leaves the living side open",
+		Catches: "ends a cut open tunnel with FIN instead of ECONNRESET in either direction, through a plain or TLS 1.3 upstream or in direct mode, drops what it held, or leaves the living side open",
 		Run:     runPtRuleTunnel15,
 	})
 	registerCoded(CodedCase{

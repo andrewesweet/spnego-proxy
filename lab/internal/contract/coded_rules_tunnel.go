@@ -832,7 +832,15 @@ func runRuleTunnel8(ctx context.Context, cc *CaseContext) error {
 	if !errors.Is(endErr, io.EOF) {
 		return fmt.Errorf("client connection ended with %v, want FIN (EOF) after the whole refusal; raw bytes %s", endErr, rawSnippet(raw, 1024))
 	}
-	time.Sleep(150 * time.Millisecond)
+	// The final drain reads what the client still sends. A proxy that closes at
+	// once answers it with a reset, which can erase the refusal.
+	for started := time.Now(); time.Since(started) < 2*time.Second; time.Sleep(100 * time.Millisecond) {
+		_ = conn.SetWriteDeadline(time.Now().Add(ptTol))
+		if _, err := io.WriteString(conn, "late"); err != nil {
+			return fmt.Errorf("the client could send for only %s after the refusal, before the final drain of 5 s was over: %w",
+				time.Since(started).Round(time.Millisecond), err)
+		}
+	}
 	if errs := up.Errors(); len(errs) > 0 {
 		return fmt.Errorf("TUNNEL-8: %s", strings.Join(errs, "; "))
 	}

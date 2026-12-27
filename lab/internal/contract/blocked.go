@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -12,7 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
@@ -228,6 +231,7 @@ type blockedTunnel struct {
 	sampled   time.Time // the last sample began
 	looked    time.Time // and ended
 	trickle   []trickled
+	quiet     bool // no further trickle
 	takerEnd  time.Time
 	takerFIN  bool
 	takerGone bool
@@ -289,7 +293,7 @@ func (b *blockedTunnel) look() error {
 		}
 		b.sampled, b.unacked = before, peer.tx
 	}
-	if n := len(b.trickle); n == 0 || before.Sub(b.trickle[n-1].before) >= trickleEvery {
+	if n := len(b.trickle); !b.quiet && (n == 0 || before.Sub(b.trickle[n-1].before) >= trickleEvery) {
 		sent := trickled{before: time.Now()}
 		_ = b.taker.conn.SetWriteDeadline(sent.before.Add(200 * time.Millisecond))
 		_, err := b.taker.conn.Write(trickleText(n))
@@ -417,9 +421,107 @@ func (b *blockedTunnel) over(T time.Duration) func() bool {
 	return func() bool { return b.looked.After(b.still.Add(T + ptF + ptTol + 300*time.Millisecond)) }
 }
 
+// bytesReceived is what the TCP of a connection has ever acknowledged, in the
+// field tcpi_bytes_received. It is right after a reset too.
+func bytesReceived(conn net.Conn) (int64, error) {
+	sc, ok := conn.(syscall.Conn)
+	if !ok {
+		return 0, notMeasured("the connection does not show its socket")
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return 0, notMeasured("socket: %w", err)
+	}
+	var info [256]byte
+	size := uint32(len(info))
+	var errno syscall.Errno
+	err = raw.Control(func(fd uintptr) {
+		_, _, errno = syscall.Syscall6(syscall.SYS_GETSOCKOPT, fd, syscall.IPPROTO_TCP, syscall.TCP_INFO,
+			uintptr(unsafe.Pointer(&info[0])), uintptr(unsafe.Pointer(&size)), 0)
+	})
+	const at = 128
+	if err != nil || errno != 0 || size < at+8 {
+		return 0, notMeasured("TCP_INFO: %w, %w, %d bytes", err, errno, size)
+	}
+	return int64(binary.NativeEndian.Uint64(info[at:])), nil
+}
+
+// abortWhileHeld aborts the giver when the proxy holds bytes for the taker, and
+// says when that was. T is too long to matter.
+func (b *blockedTunnel) abortWhileHeld(ctx context.Context) (time.Time, error) {
+	const rest = time.Second
+	if err := b.watch(ctx, func() bool { return b.looked.After(b.still.Add(rest)) }); err != nil {
+		return time.Time{}, err
+	}
+	if b.takerGone {
+		return time.Time{}, fmt.Errorf("%s: its connection ended before the abort", b.name)
+	}
+	if err := b.full(); err != nil {
+		return time.Time{}, err
+	}
+	b.quiet = true // a failed write to the giver would show the abort to the proxy
+	at := time.Now()
+	closeRuleReset(b.giver.conn)
+	return at, nil
+}
+
+// abortedWhileHeld is the part of FEAT-RULE-40 about a proxy that holds bytes
+// when a side aborts. With room, the living side gets them before its reset.
+// Without room it is reset when F is over.
+func abortedWhileHeld(ctx context.Context, cc *CaseContext, side string, room bool) error {
+	return runBlocked(ctx, cc, side, 60*time.Second, func(b *blockedTunnel) error {
+		at, err := b.abortWhileHeld(ctx)
+		if err != nil {
+			return err
+		}
+		passed, last := b.passed, at.Add(ptF+ptTol)
+		if !room {
+			b.still = at
+			if err := b.watch(ctx, func() bool { return b.looked.After(last.Add(300 * time.Millisecond)) }); err != nil {
+				return err
+			}
+			switch {
+			case !b.takerGone || b.takerEnd.After(last):
+				return fmt.Errorf("%s: it was not reset within F+1s after the other side aborted", b.name)
+			case b.takerFIN:
+				return fmt.Errorf("%s: it saw an ordinary end after the other side aborted", b.name)
+			case b.unacked > 0 && b.takerEnd.Before(at.Add(ptF-ptTol)):
+				return fmt.Errorf("%s: it was reset %s after the abort, before F was over, and %d bytes were not acknowledged",
+					b.name, b.takerEnd.Sub(at).Round(time.Millisecond), b.unacked)
+			}
+			return nil
+		}
+		own, _, err := tcpRows(b.here, b.there)
+		before, err2 := bytesReceived(b.taker.conn)
+		if err := errors.Join(err, err2); err != nil || own == nil {
+			return notMeasured("%s: its socket after the abort: %w", b.name, err)
+		}
+		// Head is what came before the tunnel, or is read already.
+		head := before - own.rx - b.buffered
+		got, err, _, timedOut := ptStartStream(b.taker.br).Wait(time.Until(last))
+		switch {
+		case timedOut:
+			return fmt.Errorf("%s: it was not reset within F+1s after the other side aborted", b.name)
+		case errors.Is(err, io.EOF):
+			return fmt.Errorf("%s: it saw an ordinary end after the other side aborted", b.name)
+		case int64(len(got)) > passed:
+			return nil
+		}
+		// Its TCP may have thrown bytes away, so its counter decides.
+		all, err := bytesReceived(b.taker.conn)
+		if err != nil {
+			return err
+		}
+		if all-head <= passed {
+			return fmt.Errorf("%s: it got %d bytes after the other side aborted, and all of them had been passed on before: the proxy dropped what it held, or reset too early", b.name, all-head)
+		}
+		return notMeasured("%s: its TCP got %d bytes, but the program could read only %d", b.name, all-head, len(got))
+	})
+}
+
 const blockedT = 3 * time.Second
 
-func runBlocked(ctx context.Context, cc *CaseContext, side string, judge func(*blockedTunnel) error) error {
+func runBlocked(ctx context.Context, cc *CaseContext, side string, T time.Duration, judge func(*blockedTunnel) error) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
 		return err
@@ -430,7 +532,7 @@ func runBlocked(ctx context.Context, cc *CaseContext, side string, judge func(*b
 		return err
 	}
 	defer rig.close()
-	rig.p, err = cc.startProxy(ctx, k, rig.srv.Addr(), nil, "-connect-ports", "443", "-idle-timeout", blockedT.String())
+	rig.p, err = cc.startProxy(ctx, k, rig.srv.Addr(), nil, "-connect-ports", "443", "-idle-timeout", T.String())
 	if err != nil {
 		return err
 	}
@@ -459,7 +561,7 @@ func runPtRuleTunnel16Blocked(ctx context.Context, cc *CaseContext) error {
 	runs := map[string]func() error{}
 	for _, side := range []string{"client", "far"} {
 		runs[side] = func() error {
-			return runBlocked(ctx, cc, side, func(b *blockedTunnel) error {
+			return runBlocked(ctx, cc, side, blockedT, func(b *blockedTunnel) error {
 				if err := b.watch(ctx, b.over(blockedT)); err != nil {
 					return err
 				}
@@ -482,7 +584,7 @@ func runPtRuleTunnel16Blocked(ctx context.Context, cc *CaseContext) error {
 // T: the silent side starts to read after T, and gets what was passed on
 // before and no more.
 func runPtRuleTunnel16Discard(ctx context.Context, cc *CaseContext) error {
-	return runBlocked(ctx, cc, "client", func(b *blockedTunnel) error {
+	return runBlocked(ctx, cc, "client", blockedT, func(b *blockedTunnel) error {
 		const room = blockedT + ptTol + 200*time.Millisecond
 		if err := b.watch(ctx, func() bool { return b.looked.After(b.still.Add(room)) }); err != nil {
 			return err
