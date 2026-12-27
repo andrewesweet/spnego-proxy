@@ -452,3 +452,52 @@ The rules for Expect: 100-continue are unchanged.
 complete.
 **Broken by:** Waiting for the entire upload before reading a 413.
 **Undecided:** The observation allows one second of timing tolerance.
+
+### HTTP-19 Forward path and query octet for octet
+
+> [RFC 9110 §7.7] A proxy MUST NOT modify the "absolute-path" and "query" parts of the received target URI when forwarding it to the next inbound server except as required by that forwarding protocol.
+
+> [RFC 9112 §3.2] Recipients of an invalid request-line SHOULD respond with either a 400 (Bad Request) error or a 301 (Moved Permanently) redirect with the request-target properly encoded.
+
+> [RFC 9112 §3.2] A recipient SHOULD NOT attempt to autocorrect and then process the request without a redirect, since the invalid request-line might be deliberately crafted to bypass security filters along the request chain.
+
+**Source:** RFC and product decision.
+**Level:** MUST in the RFC for forwarding unchanged. Serving the octets in
+point 2 is a MUST for the product. **It departs from the advice of
+RFC 9112 §3.2.** Such a line gets neither the 400 nor the 301 of the first
+SHOULD. The second forbids a correction without a redirect. The proxy keeps
+its words, because it corrects nothing, but not its aim: it processes a line
+that the RFC wants stopped.
+**Reading:** Common clients send such targets. In a listener trial
+Chromium 161, Firefox 162 and curl 8.5 sent a lone percent sign in path and
+query unchanged. All three sent a raw `|` in a query. Firefox and curl
+also sent one in a path. curl sent every other printable character and raw
+octets above 0x7F as given. The WHATWG URL standard leaves a lone percent
+sign alone and encodes `"` but not `|` in a path. As in HTTP-15, serve what
+common clients send. The RFC fears a line crafted to pass a filter. With
+the same octets the next server reads what the client wrote, and the
+proxy adds no second reading. A server that parses octets as RFC 9112
+§§2.2 and 3 say finds the same message boundary, because point 2 admits
+neither SP nor CR nor LF.
+**Rule:** For every method except CONNECT, on both routes and for origin
+and absolute form:
+
+1. Forward path and query with their original octets. Do not decode,
+   encode, change case, remove dot segments or merge slashes. An empty path
+   keeps STD-C4.2.
+2. A percent sign without two hexadecimal digits, a printable ASCII
+   character that RFC 3986 does not allow there and an octet from 0x80 to
+   0xFF do not make a target invalid. Serve them unchanged.
+3. Answer a target containing `#` with a local 400 `http_request_error`
+   or pass it on unchanged. Never encode the `#` or cut the target there.
+4. A terminal TRACE echoes the same octets under HTTP-13.
+
+The authority ends before the first `/`, `?` or `#` and keeps HTTP-15 and
+HTTP-16. Point 2 does not apply to it. Control characters and spaces keep
+their present rules.
+**Freedom:** Either answer to `#`. HTTP-16 decides the target form sent to
+the upstream proxy.
+**Broken by:** Refusing `/a%`, sending `/a|b` as `/a%7Cb` or resolving
+`/a/../b`.
+**Undecided:** How the next server reads such a target. Some treat 0x85
+and 0xA0 as white space.

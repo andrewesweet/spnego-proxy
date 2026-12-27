@@ -2,7 +2,8 @@
 // with -fault breaks one of them on purpose. With -variant it keeps them in
 // another way. It exists only to test `lab trace`: the tool must accept it
 // without a fault, whatever the variant, and reject it with one. It takes the
-// flags of the real proxies. It knows CONNECT, and GET and POST to an http URL.
+// flags of the real proxies. It knows CONNECT, and other
+// requests with at most a Content-Length.
 package main
 
 import (
@@ -21,7 +22,6 @@ import (
 	"log/slog"
 	"maps"
 	"net"
-	"net/url"
 	"os"
 	"os/signal"
 	"slices"
@@ -579,6 +579,7 @@ type exchange struct {
 	idlePlain        *peer  // authenticated upstream, only used by serve
 	canReuse         bool
 	reusedAfterError bool
+	noBody           bool // the answer to a HEAD ends at its head
 
 	had     credential    // of the last transmission
 	halt    chan struct{} // closed with left, and when S has passed
@@ -689,8 +690,15 @@ func (s *server) serve(x *exchange) {
 	}
 	go x.readClient()
 	line, fields := split(head)
-	parts := strings.Fields(line)
-	for plain(parts) {
+	for {
+		method, u, ok := s.plain(line, fields)
+		if !ok {
+			break
+		}
+		if method == "TRACE" && terminal(fields) {
+			x.echo(head, u)
+			return
+		}
 		body, ok := x.content(fields)
 		if !ok {
 			x.refuse(400, "http_request_error", "")
@@ -698,7 +706,7 @@ func (s *server) serve(x *exchange) {
 		}
 		x.canReuse = persists(line, fields)
 		x.reusedAfterError = false
-		keep := x.get(line, fields, body)
+		keep := x.get(method, line, u, fields, body)
 		x.canReuse = false
 		if !keep && !x.reusedAfterError {
 			return
@@ -710,8 +718,9 @@ func (s *server) serve(x *exchange) {
 		x.settled = false
 		x.mu.Unlock()
 		line, fields = split(head)
-		parts = strings.Fields(line)
 	}
+	parts := strings.Split(line, " ")
+	x.noBody = false
 	x.closeIdle()
 	// A local OPTIONS can check that a refusal left the connection usable.
 	if len(parts) == 3 && parts[0] == "OPTIONS" && slices.Equal(fields["max-forwards"], []string{"0"}) {
@@ -1001,27 +1010,11 @@ func (x *exchange) gone() bool {
 
 // get serves a request that is no CONNECT. It returns true if the client's
 // connection may carry another one.
-func (x *exchange) get(line string, fields map[string][]string, body []byte) bool {
+func (x *exchange) get(method, line string, u uri, fields map[string][]string, body []byte) bool {
 	s := x.s
-	// Only failed direct dials are in the referee table.
+	x.noBody = method == "HEAD"
 	if s.noproxy == "*" {
-		parts := strings.Fields(line)
-		u, err := url.ParseRequestURI(parts[1])
-		if err != nil {
-			x.refuse(400, "http_request_error", "")
-			return false
-		}
-		address := u.Host
-		if u.Port() == "" {
-			address = net.JoinHostPort(u.Hostname(), "80")
-		}
-		far, cause := x.dial(address, nil)
-		if far != nil {
-			far.close()
-		} else {
-			x.refuseFor(cause)
-		}
-		return false
+		return x.direct(method, u, fields, body)
 	}
 	for ask := 1; ; ask++ {
 		far := x.idlePlain
@@ -1041,7 +1034,7 @@ func (x *exchange) get(line string, fields map[string][]string, body []byte) boo
 				far.close()
 			}
 		}()
-		n, err := io.WriteString(far.conn, x.plainHead(line, fields, body, reused)+string(body))
+		n, err := io.WriteString(far.conn, x.plainHead(method, line, u, fields, body, reused)+string(body))
 		if err != nil {
 			if reused && n == 0 {
 				far.close()
@@ -1553,6 +1546,9 @@ func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[str
 		fmt.Fprintf(&b, "Content-Length: %d\r\n", left)
 	}
 	b.WriteString("\r\n")
+	if x.noBody {
+		left, chunked = 0, false
+	}
 	first := time.Now()
 	send := func(p []byte) bool {
 		end := time.Now().Add(limitF)

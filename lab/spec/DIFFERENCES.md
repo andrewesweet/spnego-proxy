@@ -61,6 +61,7 @@ The decisions apply equally to Go, Rust and Blood.
 | HTTP-16 | FEAT-RULE-62 | Check target forms before use, including terminal TRACE. Preserve leading slashes in origin form. |
 | HTTP-17 | FEAT-RULE-63 | Count interim and final heads separately. Discard the server connection on an excessive head. |
 | HTTP-18 | FEAT-RULE-64 | A blocked upload cannot delay a short error. Preserve an upload after an early success or redirect. |
+| HTTP-19 | FEAT-RULE-71, STD-C4 | Forward path and query octet for octet, also where RFC 3986 does not allow the octets. STD-C4 had one clean URI. |
 | BREAKER-18 | FEAT-RULE-65 | A password pipe may have a short gap between writers. Discard an incomplete value on timeout. |
 | HTTP-10 | FEAT-RULE-66 | Observe both sockets with keep-alive enabled and disabled. |
 | BREAKER-7 to 11 | FEAT-RULE-67 to 69 | Check platform cache changes where supported, clock steps and unusable service keys in each relevant port. |

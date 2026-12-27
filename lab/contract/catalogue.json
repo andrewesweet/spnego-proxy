@@ -250,7 +250,7 @@
   "id": "STD-C4",
   "gate": "wire",
   "kind": "standard",
-  "source": "RFC 9112 §3.2.2; internal/proxy/forward.go:360",
+  "source": "HTTP-19; RFC 9110 §7.7; RFC 9112 §3.2.2; internal/proxy/forward.go:360",
   "level": "MUST",
   "statement": "The proxy preserves the absolute-path and query of an absolute-form request-target without modification.",
   "stimulus": "Client sends `GET http://example.com/path/to/resource?q=1&r=2%20 HTTP/1.1`.",
@@ -4900,5 +4900,21 @@
   "needs_kdc": true,
   "priority": "P1",
   "go_deviates": null
+ },
+ {
+  "id": "FEAT-RULE-71",
+  "gate": "wire",
+  "kind": "feature",
+  "source": "lab/spec/rules/http.md HTTP-19, HTTP-13, HTTP-15, RFC 9110 §7.7, RFC 9112 §3.2",
+  "level": "MUST",
+  "statement": "Forward path and query octet for octet for every method except CONNECT, on both routes and from origin and absolute form. A lone percent sign, a printable ASCII character that RFC 3986 does not allow there and an octet from 0x80 to 0xFF do not make a target invalid. A target containing # gets a local 400 or passes unchanged.",
+  "stimulus": "Send lone percent signs, every printable character outside RFC 3986, every octet from 0x80 to 0xFF, valid escapes in both cases, dot segments, double slashes and a fragment, each in path and query. Use GET on both routes in both forms and terminal TRACE. Send a mixed target with eight other methods. Combine user information with a lone percent sign.",
+  "expect": "The next server receives the same path and query. Terminal TRACE echoes them. Only a target containing # may instead get 400 http_request_error, without forwarding. User information is removed and the rest stays as received.",
+  "go_tests": [],
+  "formal": null,
+  "blackbox": true,
+  "needs_kdc": true,
+  "priority": "P0",
+  "go_deviates": "Answers 400 to a lone percent sign in the path. Percent-encodes other printable characters, octets above 0x7F and #."
  }
 ]

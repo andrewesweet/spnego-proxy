@@ -127,9 +127,12 @@ func parseStatusLine(line string) (proto string, code int, reason string, err er
 	return parts[0], code, reason, nil
 }
 
+// parseRequestLine splits at SP alone. A target may hold octets that Unicode
+// counts as white space (HTTP-19).
 func parseRequestLine(line string) (method, target, proto string, err error) {
-	parts := strings.Fields(line)
-	if len(parts) != 3 || !strings.HasPrefix(parts[2], "HTTP/") {
+	parts := strings.Split(line, " ")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || !strings.HasPrefix(parts[2], "HTTP/") ||
+		strings.ContainsAny(line, "\t\v\f\r") {
 		return "", "", "", fmt.Errorf("malformed request line %q", line)
 	}
 	return parts[0], parts[1], parts[2], nil
