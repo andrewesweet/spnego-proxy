@@ -3,19 +3,24 @@
 use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io::{self, Write};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::time::{Instant, timeout_at};
+use tokio::net::TcpStream;
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 use super::body::{Decoder, Framing, Piece, may_trail};
 use super::head::{BareLf, find_end};
 use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
 const READ_SIZE: usize = 16 * 1024;
+/// The largest message head, with its empty line. Every interim response has this much to itself.
+const MAX_HEAD: usize = 1024 * 1024;
 
 /// How far the request has got, which decides whether a silent server is late.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +45,8 @@ pub struct Patience {
     progress: Mutex<Progress>,
     pub consumed: AtomicBool,
     pub interim: AtomicBool,
+    /// The upload waits for the client rather than for the server.
+    starved: AtomicBool,
 }
 
 impl Patience {
@@ -49,6 +56,7 @@ impl Patience {
             progress: Mutex::new(Progress::Sending),
             consumed: AtomicBool::new(false),
             interim: AtomicBool::new(false),
+            starved: AtomicBool::new(false),
         }
     }
 
@@ -69,11 +77,14 @@ impl Patience {
     }
 
     /// Notes that the final answer has begun. From here on silence in both directions counts.
-    pub fn answer_begins(&self) {
+    /// Returns whether the client may go on with its body, rather than still waiting to be asked.
+    pub fn answer_begins(&self) -> bool {
         let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        let invited = *progress == Progress::Sending;
         if let Progress::Sending | Progress::AwaitingContinue(_) = *progress {
             *progress = Progress::Overlapping(Instant::now());
         }
+        invited
     }
 
     fn request_moved(&self) {
@@ -81,6 +92,37 @@ impl Patience {
         if let Progress::Overlapping(at) = &mut *progress {
             *at = Instant::now();
         }
+    }
+
+    /// Ends when the server has taken nothing of an upload that outlives its answer for the whole
+    /// limit. The client may take its time as before the answer.
+    pub async fn upload_stalls(&self) {
+        let Some(limit) = self.limit else {
+            return std::future::pending().await;
+        };
+        let start = Instant::now();
+        let mut since = start;
+        loop {
+            sleep_until(since + limit).await;
+            let now = Instant::now();
+            since = match self.progress() {
+                _ if self.starved.load(Ordering::Relaxed) => now,
+                Progress::Overlapping(at) => at.max(start),
+                _ => now,
+            };
+            if since + limit <= now {
+                return;
+            }
+        }
+    }
+
+    /// Runs one read of the request, noting that it is the client's turn.
+    async fn hear<T>(&self, read: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        self.starved.store(true, Ordering::Relaxed);
+        let result = read.await;
+        self.starved.store(false, Ordering::Relaxed);
+        self.request_moved();
+        result
     }
 
     /// Runs one read under the limit.
@@ -126,7 +168,7 @@ pub enum ReadError {
     Closed,
     #[error("connection closed in the middle of a message head")]
     CutShort,
-    #[error("request head too large")]
+    #[error("message head too large")]
     TooLarge { request_line: bool },
     #[error("line ends in a bare LF")]
     BareLf,
@@ -164,14 +206,11 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
         self.buf.reserve(READ_SIZE);
         let mut reader = (&mut *self.io).take(READ_SIZE as u64);
         let read = reader.read_buf(self.buf);
-        let count = match self.patience {
-            Some(patience) => patience.wait(read).await?,
-            None => read.await?,
-        };
-        if let Some(listener) = self.listener {
-            listener.request_moved();
+        match (self.patience, self.listener) {
+            (Some(patience), _) => patience.wait(read).await,
+            (None, Some(listener)) => listener.hear(read).await,
+            (None, None) => read.await,
         }
-        Ok(count)
     }
 
     /// Waits until something has arrived, or the peer has finished.
@@ -184,7 +223,6 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
 
     /// Reads a request head, skipping the empty lines some clients send before it.
     pub async fn request_head(&mut self) -> Result<Bytes, ReadError> {
-        const LIMIT: usize = 1024 * 1024;
         loop {
             super::head::skip_empty_lines(self.buf);
             // A lone CR may be half of an empty line.
@@ -196,9 +234,9 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
         let mut searched = 0;
         loop {
             let end = find_end(self.buf, searched).map_err(|BareLf| ReadError::BareLf)?;
-            if end.unwrap_or(self.buf.len()) > LIMIT {
+            if end.unwrap_or(self.buf.len()) > MAX_HEAD {
                 return Err(ReadError::TooLarge {
-                    request_line: !self.buf[..LIMIT].contains(&b'\n'),
+                    request_line: !self.buf[..MAX_HEAD].contains(&b'\n'),
                 });
             }
             if let Some(end) = end {
@@ -209,17 +247,29 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
         }
     }
 
-    /// Reads a response. Each line may end in CRLF or LF. Leave all following bytes untouched.
+    /// Reads a response head. Each line may end in CRLF or LF. Leave all following bytes untouched.
+    ///
+    /// The limit counts what has arrived, so a line that never ends cannot get round it.
     pub async fn head(&mut self) -> Result<Bytes, ReadError> {
         let mut searched: usize = 0;
         loop {
             let start = searched.saturating_sub(2);
             for lf in memchr::memchr_iter(b'\n', &self.buf[start..]).map(|n| n + start) {
                 if self.buf[..lf].ends_with(b"\n") || self.buf[..lf].ends_with(b"\n\r") {
+                    if lf >= MAX_HEAD {
+                        return Err(ReadError::TooLarge {
+                            request_line: false,
+                        });
+                    }
                     return Ok(self.buf.split_to(lf + 1).freeze());
                 }
             }
             searched = self.buf.len();
+            if searched > MAX_HEAD {
+                return Err(ReadError::TooLarge {
+                    request_line: false,
+                });
+            }
             self.fill_head().await?;
         }
     }
@@ -230,6 +280,46 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
             (0, false) => Err(ReadError::CutShort),
             _ => Ok(()),
         }
+    }
+}
+
+/// The way to the server, which notes each piece of the request that it takes.
+pub struct Noted<'a, W> {
+    inner: &'a mut W,
+    patience: &'a Patience,
+}
+
+impl<'a, W> Noted<'a, W> {
+    pub fn new(inner: &'a mut W, patience: &'a Patience) -> Self {
+        Self { inner, patience }
+    }
+}
+
+impl<W: Socket> Socket for Noted<'_, W> {
+    fn socket(&self) -> Option<&TcpStream> {
+        self.inner.socket()
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for Noted<'_, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut *self.inner).poll_write(cx, data);
+        if result.is_ready() {
+            self.patience.request_moved();
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
     }
 }
 
@@ -320,6 +410,11 @@ impl<W: AsyncWrite + Unpin> Gather<W> {
     pub async fn flush(&mut self) -> io::Result<()> {
         self.write_gathered().await?;
         self.inner.flush().await
+    }
+
+    /// Ends the sending, after everything has been flushed.
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        self.inner.shutdown().await
     }
 }
 
@@ -435,16 +530,14 @@ where
         let from = from.map_err(CopyError::Read)?;
         let left = usize::try_from(decoder.plain().unwrap_or(0)).unwrap_or(usize::MAX);
         let take = poll_fn(|cx| splice.poll_take(cx, from, left));
-        let count = match source.patience {
-            Some(patience) => patience.wait(take).await,
-            None => take.await,
+        let count = match (source.patience, source.listener) {
+            (Some(patience), _) => patience.wait(take).await,
+            (None, Some(listener)) => listener.hear(take).await,
+            (None, None) => take.await,
         };
         let Some(count) = count.map_err(CopyError::Read)? else {
             return Ok(None);
         };
-        if let Some(listener) = source.listener {
-            listener.request_moved();
-        }
         decoder.passed(count as u64);
         if decoder.plain() == Some(0)
             && let Some(listener) = source.listener
@@ -457,6 +550,9 @@ where
             let put = poll_fn(|cx| splice.poll_put(cx, to)).await;
             if put.map_err(CopyError::Write)? == 0 {
                 return Err(CopyError::Write(io::ErrorKind::WriteZero.into()));
+            }
+            if let Some(listener) = source.listener {
+                listener.request_moved();
             }
         }
         if count < WORTH_SPLICING || decoder.plain() == Some(0) {

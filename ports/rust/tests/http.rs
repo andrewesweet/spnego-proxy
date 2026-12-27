@@ -88,13 +88,102 @@ fn heads_that_two_parsers_could_read_differently_are_refused() {
         "GET http://a.test/ HTTP/2.0\r\nHost: a.test\r\n\r\n",
         "GET  http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
         "GET http://a.test/a b HTTP/1.1\r\nHost: a.test\r\n\r\n",
-        "GET http://user@a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        "GET http://user@/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        "GET http://a@b@a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        "GET http://us%er@a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        "GET http://us[er@a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        "GET http://user@a.test:0/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        "GET http:user@a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        "CONNECT user@a.test:443 HTTP/1.1\r\nHost: a.test\r\n\r\n",
         "GET http://a.test/#top HTTP/1.1\r\nHost: a.test\r\n\r\n",
         "GET * HTTP/1.1\r\nHost: a.test\r\n\r\n",
         "GET a.test HTTP/1.1\r\nHost: a.test\r\n\r\n",
     ];
     for head in heads {
         assert!(parse_request(&Bytes::from(head)).is_err(), "{head:?}");
+    }
+}
+
+/// HTTP-15. The user information goes, and what looks like some in a path stays.
+#[test]
+fn user_information_is_removed_from_an_absolute_target_only() {
+    // What a proxy gets, and what a TRACE echo shows.
+    for (target, clean, shown) in [
+        (
+            "http://user:pw@a.test/x@y",
+            "http://a.test/x@y",
+            "http://a.test/x@y",
+        ),
+        (
+            "http://user@a.test:8080",
+            "http://a.test:8080/",
+            "http://a.test:8080",
+        ),
+        (
+            "http://:@a.test/?q=a@b",
+            "http://a.test/?q=a@b",
+            "http://a.test/?q=a@b",
+        ),
+        ("http://@a.test/", "http://a.test/", "http://a.test/"),
+        (
+            "http://%40:!$&'()*+,;=@[::1]:80/",
+            "http://[::1]:80/",
+            "http://[::1]:80/",
+        ),
+        (
+            "/http://u:p@b.test/",
+            "http://a.test/http://u:p@b.test/",
+            "/http://u:p@b.test/",
+        ),
+        (
+            "//u:p@b.test/",
+            "http://a.test//u:p@b.test/",
+            "//u:p@b.test/",
+        ),
+    ] {
+        let head = format!("GET {target} HTTP/1.1\r\nHost: a.test\r\nX: user:pw@\r\n\r\n");
+        let head = parse_request(&head.into()).unwrap_or_else(|e| panic!("{target}: {e}"));
+        let sent = String::from_utf8(head.to_bytes(true)).unwrap();
+        assert!(
+            sent.starts_with(&format!("GET {clean} HTTP/1.1\r\n")),
+            "{sent}"
+        );
+        let echo = String::from_utf8(head.trace_echo()).unwrap();
+        assert!(
+            echo.starts_with(&format!("GET {shown} HTTP/1.1\r\n")),
+            "{echo}"
+        );
+        assert!(echo.ends_with("\r\nX: user:pw@\r\n\r\n"));
+    }
+}
+
+/// HTTP-17. Every head has 1 MiB, and what follows it does not count.
+#[tokio::test]
+async fn a_response_head_may_have_a_mebibyte() {
+    const LIMIT: usize = 1 << 20;
+    let sized = |status: &str, line_end: &str, size: usize| {
+        let start = format!("HTTP/1.1 {status}{line_end}X: ");
+        let pad = size - start.len() - 2 * line_end.len();
+        format!("{start}{}{line_end}{line_end}", "p".repeat(pad))
+    };
+    for end in ["\r\n", "\n"] {
+        let interim = sized("103 Early Hints", end, LIMIT);
+        let last = sized("200 OK", end, LIMIT);
+        let wire = format!("{interim}{last}{}", "b".repeat(100_000));
+        let (mut wire, mut buf) = (wire.as_bytes(), BytesMut::new());
+        let mut source = Source::new(&mut wire, &mut buf);
+        assert_eq!(source.head().await.unwrap(), interim);
+        assert_eq!(source.head().await.unwrap(), last);
+
+        let long = sized("200 OK", end, LIMIT + 1);
+        for wire in [long.clone() + "body", long.replace('\n', "") + "pppp"] {
+            let (mut wire, mut buf) = (wire.as_bytes(), BytesMut::new());
+            let result = Source::new(&mut wire, &mut buf).head().await;
+            assert!(
+                matches!(result, Err(ReadError::TooLarge { .. })),
+                "{result:?}"
+            );
+        }
     }
 }
 

@@ -31,8 +31,13 @@ lists explicitly set to AES256, both requests offered AES256 and succeeded.
 Before storing a new TGT or using a new service ticket, the proxy compares its start
 time with the local system clock. The allowed difference is `clockskew` seconds in
 `[libdefaults]` (default 300). A KDC clock ahead or behind by more than this
-causes a refusal. This check does not extend the ticket's lifetime. If the KDC
+causes a refusal. This check does not extend the ticket's lifetime: a grant that has
+already ended is refused too, and an ended TGT asks for no service ticket. If the KDC
 accepted the password proof, a local time refusal does not spend a password try.
+
+Each authenticator has the current second of the system clock, also after a step back.
+Its microsecond is only a number that this process has not used in that second. Two
+processes choose theirs independently.
 
 ## Build
 
@@ -182,9 +187,32 @@ unnoticed until shutdown.
 The request line, headers and terminating empty line together are limited to 1 MiB.
 An initial empty CRLF does not count. An excessive request line gets 414 and excessive headers
 get 431. A partial head at the read deadline gets 408. An idle client closes silently.
-Client heads require CRLF. Response heads may use LF. A request with both Transfer-Encoding
+Client heads require CRLF. Response heads may use LF.
+
+Each response head is limited to 1 MiB too, from the status line through the empty line.
+Every interim response has its own 1 MiB. Content does not count. At one byte more, even in
+an unfinished line, the proxy drops the server connection and sends 502 with
+`http_protocol_error`. An agreement to a CONNECT above the limit opens no tunnel.
+
+A request with both Transfer-Encoding
 and Content-Length gets 400. A terminal TRACE omits fields whose names indicate credentials
 or other sensitive content.
+
+User information in an absolute target, as in `http://user:password@host/`, is removed with
+its `@`, and the request is served as if it had been absent. It reaches no server, no TRACE
+echo and no log. An `Authorization` field passes unchanged and none is made from the target.
+In a CONNECT target, a `Host` field or a malformed target it gets 400.
+
+### Answers during an upload
+
+The proxy reads the server's answer while it sends the request body. A final 4xx or 5xx ends
+the upload. The client gets the whole error with `Connection: close`, and the proxy reads on for
+at most 5 s (F) so that the rest of the body cannot destroy the answer.
+
+After any other final answer the server gets the rest of the body, also when the answer is
+complete first. The client may pause as before. The upload ends early when the server closes the
+connection or takes nothing for R (`-response-timeout`). A client that never got its
+`100 Continue` is not waited for after a final answer.
 
 Chunk sizes and chunk data require CRLF on both routes. If the proxy detects a malformed
 chunk while the final response is still buffered, it sends 502 with `http_protocol_error`.
@@ -249,7 +277,8 @@ Shutdown never joins the file reader. The proxy holds a service ticket until it 
 usable or replaced. A 407 leaves it available while the KDC is down. The proxy requests a
 non-renewable TGT and logs in again at 5/6 of its lifetime while traffic is flowing.
 Only a request triggers KDC traffic. Each new upstream connection gets a fresh
-authenticator. Plain HTTP reuses a live authenticated connection without a token or a
+authenticator. A service ticket is held only once its session key has made a token. If it cannot,
+that is a failure like any other and the next eligible attempt fetches a new one. Plain HTTP reuses a live authenticated connection without a token or a
 refresh, even after ticket expiry or while the breaker is open. If that connection fails
 before accepting a byte of the next request, the proxy obtains a token for a new one.
 All state below belongs to one
@@ -341,7 +370,7 @@ make tokens until the service ticket expires or is replaced.
 
 ## Tests
 
-    cargo test
+    cargo test                             # tests/contract.rs plays the KDC, needs no other
     cargo test --release --features loom --test loom
     cargo test --release --features shuttle --test shuttle
     MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --lib

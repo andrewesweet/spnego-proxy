@@ -48,8 +48,7 @@ pub struct Authority {
 }
 
 impl Authority {
-    /// Parses an authority. User information is refused: a proxy has no use for it, and it hides
-    /// the real host from a reader.
+    /// Parses an authority without user information. That of a request target is removed before.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim_matches([' ', '\t']);
         let (host, port) = Self::split(text)?;

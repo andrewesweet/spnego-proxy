@@ -2,12 +2,12 @@
 
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
 use bytes::BytesMut;
 use spnego_proxy::error::ProxyError;
-use spnego_proxy::exchange::{Failure, Terms, exchange};
+use spnego_proxy::exchange::{Done, Failure, Terms, exchange};
 use spnego_proxy::halves::Halves;
 use spnego_proxy::http::body::Framing;
 use spnego_proxy::http::head::Version;
@@ -94,7 +94,7 @@ async fn a_refused_upload_ends_the_connection_even_if_the_answer_would_keep_it()
         response_timeout: None,
         shutdown: &CancellationToken::new(),
     };
-    let reusable = exchange(
+    let done = exchange(
         (&mut near, &mut BytesMut::new()),
         (&mut server, &mut BytesMut::new()),
         b"POST http://a.test/ HTTP/1.1\r\n\r\n",
@@ -103,7 +103,7 @@ async fn a_refused_upload_ends_the_connection_even_if_the_answer_would_keep_it()
     )
     .await
     .expect("the answer is relayed");
-    assert!(!reusable);
+    assert_eq!(done, Done::Unread);
     drop(near);
     let mut answer = String::new();
     client.read_to_string(&mut answer).await.unwrap();
@@ -118,7 +118,7 @@ async fn post(
     expects_continue: bool,
     client: DuplexStream,
     server: DuplexStream,
-) -> Result<bool, Failure> {
+) -> Result<Done, Failure> {
     let (mut client, mut server) = (client, server);
     let terms = Terms {
         method: b"POST",
@@ -162,7 +162,7 @@ async fn an_empty_body_is_not_waited_for() {
         .await
         .unwrap();
     let result = post(0, true, near, server).await;
-    assert!(matches!(result, Ok(true)), "{result:?}");
+    assert!(matches!(result, Ok(Done::Reusable)), "{result:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -182,7 +182,7 @@ async fn a_client_that_breaks_off_its_upload_still_gets_the_whole_answer() {
         assert!(rest.ends_with("oops"), "{rest}");
     };
     let (result, ()) = tokio::join!(post(1, true, near, server), peers);
-    assert!(matches!(result, Ok(false)), "{result:?}");
+    assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -235,5 +235,205 @@ async fn an_upload_goes_on_under_an_early_answer_for_longer_than_the_limit() {
         assert!(answer.ends_with("done"), "{answer}");
     };
     let (result, ()) = tokio::join!(post(10, false, near, server), peers);
-    assert!(matches!(result, Ok(false)), "{result:?}");
+    assert!(matches!(result, Ok(Done::Closing)), "{result:?}");
+}
+
+const REQUEST: usize = b"POST http://a.test/ HTTP/1.1\r\n\r\n".len();
+
+/// HTTP-18. The answer is complete long before the upload, and the server still reads.
+#[tokio::test(start_paused = true)]
+async fn an_upload_outlives_a_complete_answer_that_is_no_error() {
+    for answer in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone",
+        "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\n\r\n",
+    ] {
+        let ((mut client, near), (mut far, server)) = (duplex(4096), duplex(4096));
+        let peers = async {
+            far.write_all(answer.as_bytes()).await.unwrap();
+            // A client may pause for longer than the server may.
+            for _ in 0..3 {
+                sleep(LIMIT * 5).await;
+                client.write_all(b"xx").await.unwrap();
+            }
+            let mut request = vec![0; REQUEST + 6];
+            far.read_exact(&mut request).await.unwrap();
+            assert!(request.ends_with(b"xxxxxx"));
+            let mut received = String::new();
+            client.read_to_string(&mut received).await.unwrap();
+            let body = answer.split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(received.split_once("\r\n\r\n").unwrap().1, body);
+        };
+        let post = async { post(6, false, near, server).await };
+        let (result, ()) = tokio::join!(post, peers);
+        assert!(matches!(result, Ok(Done::Closing)), "{answer}: {result:?}");
+    }
+}
+
+/// The end of the sending is the only sign that this answer is complete.
+#[tokio::test(start_paused = true)]
+async fn a_client_can_wait_for_the_end_of_an_early_answer_before_it_goes_on() {
+    let ((mut client, near), (mut far, server)) = (duplex(4096), duplex(4096));
+    let peers = async {
+        far.write_all(b"HTTP/1.1 200 OK\r\n\r\nall").await.unwrap();
+        far.shutdown().await.unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.ends_with("\r\n\r\nall"), "{answer}");
+        client.write_all(b"xx").await.unwrap();
+        let mut request = Vec::new();
+        far.read_to_end(&mut request).await.unwrap();
+        assert!(request.ends_with(b"xx"));
+    };
+    let post = async { post(2, false, near, server).await };
+    let (result, ()) = tokio::join!(post, peers);
+    assert!(matches!(result, Ok(Done::Closing)), "{result:?}");
+}
+
+/// Nobody waits for ever for a server that took its answer for the end.
+#[tokio::test(start_paused = true)]
+async fn an_upload_ends_with_a_server_that_has_answered_and_stopped() {
+    const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    // It reads no more, with bytes on their way to it.
+    let ((mut client, near), (mut far, server)) = (duplex(4096), duplex(64));
+    far.write_all(ANSWER).await.unwrap();
+    client.write_all(&[b'x'; 1000]).await.unwrap();
+    let start = tokio::time::Instant::now();
+    let result = post(2000, false, near, server).await;
+    assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
+    assert_eq!(start.elapsed().as_secs(), LIMIT.as_secs());
+
+    // It closed its side, which may be only its sending. The client leaves after a long time.
+    let ((client, near), (mut far, server)) = (duplex(4096), duplex(4096));
+    far.write_all(ANSWER).await.unwrap();
+    far.shutdown().await.unwrap();
+    let start = tokio::time::Instant::now();
+    let leave = async {
+        sleep(LIMIT * 100).await;
+        drop(client);
+    };
+    let (result, ()) = tokio::join!(post(2000, false, near, server), leave);
+    assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
+    assert_eq!(start.elapsed().as_secs(), 100);
+}
+
+/// It takes a little at a time, always within the limit, and the whole takes far longer.
+#[tokio::test(start_paused = true)]
+async fn an_upload_after_an_answer_goes_on_for_a_slow_server() {
+    let ((mut client, near), (mut far, server)) = (duplex(8192), duplex(64));
+    let peers = async {
+        far.write_all(b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        client.write_all(&[b'x'; 4000]).await.unwrap();
+        let mut request = Vec::new();
+        while request.len() < REQUEST + 4000 {
+            sleep(LIMIT * 4 / 10).await;
+            let mut piece = [0; 64];
+            let count = far.read(&mut piece).await.unwrap();
+            assert_ne!(count, 0, "cut after {}", request.len());
+            request.extend_from_slice(&piece[..count]);
+        }
+    };
+    let (result, ()) = tokio::join!(post(4000, false, near, server), peers);
+    assert!(matches!(result, Ok(Done::Closing)), "{result:?}");
+}
+
+/// Always ready, so that only tokio's budget for a task interrupts it. Reads give `answer` first.
+struct Busy {
+    answer: &'static [u8],
+    taken: usize,
+}
+
+impl Socket for Busy {}
+impl Halves for Busy {}
+
+impl AsyncRead for Busy {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        ready!(tokio::task::coop::poll_proceed(cx)).made_progress();
+        if self.answer.is_empty() {
+            let free = buf.initialize_unfilled().len();
+            buf.advance(free);
+        } else {
+            buf.put_slice(self.answer);
+            self.answer = b"";
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Busy {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        ready!(tokio::task::coop::poll_proceed(cx)).made_progress();
+        self.taken += data.len();
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn a_fast_upload_does_not_hide_the_error_that_ends_it() {
+    let busy = |answer| Busy { answer, taken: 0 };
+    let mut client = busy(b"");
+    let mut server = busy(b"HTTP/1.1 413 No\r\nContent-Length: 0\r\n\r\n");
+    let terms = Terms {
+        method: b"POST",
+        client: Version::Http11,
+        expects_continue: false,
+        closing: false,
+        authenticated: true,
+        pseudonym: "p",
+        response_timeout: None,
+        shutdown: &CancellationToken::new(),
+    };
+    let result = exchange(
+        (&mut client, &mut BytesMut::new()),
+        (&mut server, &mut BytesMut::new()),
+        b"POST http://a.test/ HTTP/1.1\r\n\r\n",
+        Framing::Length(1 << 28),
+        &terms,
+    )
+    .await;
+    assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
+    assert!(server.taken < 8 << 20, "{} bytes", server.taken);
+}
+
+/// The server gets nothing after its error, although it would take more.
+#[tokio::test(start_paused = true)]
+async fn an_error_ends_the_upload_before_its_own_body_is_complete() {
+    let ((mut client, near), (mut far, server)) = (duplex(4096), duplex(4096));
+    let peers = async {
+        far.write_all(b"HTTP/1.1 500 No\r\nContent-Length: 4\r\n\r\n")
+            .await
+            .unwrap();
+        client.read_exact(&mut [0; 12]).await.unwrap();
+        client.write_all(b"xx").await.unwrap();
+        sleep(LIMIT / 2).await;
+        far.write_all(b"oops").await.unwrap();
+        let mut request = Vec::new();
+        far.read_to_end(&mut request).await.unwrap();
+        assert_eq!(request.len(), REQUEST);
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.ends_with("oops"), "{answer}");
+    };
+    let post = async { post(4, false, near, server).await };
+    let both = async { tokio::join!(post, peers) };
+    let (result, ()) = tokio::time::timeout(LIMIT * 60, both).await.unwrap();
+    assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
 }
