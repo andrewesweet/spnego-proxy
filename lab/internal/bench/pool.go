@@ -2,67 +2,209 @@ package bench
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/stats"
 )
 
-// PoolReport compares the rows of several sessions of one race as one set of
-// blocks. The sessions must have run the same code with the same budget and
-// offered load, or their blocks are not repetitions of each other. With no
-// scenarios named it reports them all.
+type sessionPlan struct {
+	RTT         time.Duration     `json:"rtt_ns"`
+	Quick       bool              `json:"quick"`
+	Workload    string            `json:"workload_sha256"`
+	Binaries    map[string]string `json:"binary_sha256"`
+	Seed        int64             `json:"order_seed"`
+	Blocks      int               `json:"blocks"`
+	Scenarios   []string          `json:"scenarios"`
+	Contestants []string          `json:"contestants"`
+}
+
+func writePlan(opts Options) error {
+	// Keep held-out workload details and binary paths out of the report.
+	shape, err := json.Marshal(opts.Workload)
+	if err != nil {
+		return err
+	}
+	plan := sessionPlan{Blocks: opts.Blocks, Scenarios: opts.Scenarios, Contestants: contestantNames(opts.Contestants),
+		RTT: opts.RTT, Quick: opts.Quick, Seed: opts.OrderSeed, Workload: fmt.Sprintf("%x", sha256.Sum256(shape)), Binaries: map[string]string{}}
+	for _, c := range opts.Contestants {
+		hash := fileHash(c.Bin)
+		if hash == "unreadable" {
+			return fmt.Errorf("cannot fingerprint %s", c.Name)
+		}
+		plan.Binaries[c.Name] = hash
+	}
+	data, err := json.Marshal(plan)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(opts.WorkDir, "plan.json"), append(data, '\n'), 0644)
+}
+
+// Older sessions have only rows. An explicit count also detects a missing
+// tail there. Infer from all scenarios before applying any display filter.
+func readPlan(dir string, rows []Row, blocks int) (sessionPlan, bool, error) {
+	var plan sessionPlan
+	data, err := os.ReadFile(filepath.Join(dir, "plan.json"))
+	legacy := errors.Is(err, os.ErrNotExist)
+	switch {
+	case legacy:
+		for _, r := range rows {
+			plan.Blocks = max(plan.Blocks, r.Block+1)
+			if !slices.Contains(plan.Scenarios, r.Scenario) {
+				plan.Scenarios = append(plan.Scenarios, r.Scenario)
+			}
+			if !slices.Contains(plan.Contestants, r.Contestant) {
+				plan.Contestants = append(plan.Contestants, r.Contestant)
+			}
+		}
+		if blocks > 0 {
+			plan.Blocks = blocks
+		}
+	case err != nil:
+		return plan, false, err
+	default:
+		if err := json.Unmarshal(data, &plan); err != nil {
+			return plan, false, fmt.Errorf("%s: plan.json: %w", dir, err)
+		}
+		for _, name := range plan.Contestants {
+			if plan.Binaries[name] == "" {
+				return plan, false, fmt.Errorf("%s: missing binary hash for %s", dir, name)
+			}
+		}
+		if blocks > 0 && blocks != plan.Blocks {
+			return plan, false, fmt.Errorf("%s: planned %d blocks, requested %d", dir, plan.Blocks, blocks)
+		}
+	}
+	for _, r := range rows {
+		if r.Block < 0 || r.Block >= plan.Blocks || r.Attempt < 0 || !slices.Contains(plan.Contestants, r.Contestant) || !slices.Contains(plan.Scenarios, r.Scenario) {
+			return plan, false, fmt.Errorf("%s: %s block %d %s attempt %d outside plan", dir, r.Scenario, r.Block, r.Contestant, r.Attempt)
+		}
+	}
+	return plan, legacy, nil
+}
+
+type pool struct {
+	opts     Options
+	rows     []Row
+	rates    map[string]float64
+	revision string
+	versions map[string]string
+	sessions []string
+	plans    []sessionPlan
+}
+
+// PoolReport compares sessions of one race, with all metrics in one family.
 func PoolReport(dirs, scenarios []string) (string, error) {
-	var rows []Row
-	opts := Options{WorkDir: "pooled"}
-	rates := map[string]float64{}
-	var revision string
-	var versions map[string]string
+	return Report(dirs, ReportOptions{Scenarios: scenarios})
+}
+
+func readPool(dirs []string, config ReportOptions) (*pool, error) {
+	p := &pool{rates: map[string]float64{}}
+	opts := &p.opts
+	opts.WorkDir = "pooled"
+	var names []string
 	for i, dir := range dirs {
 		session, err := readRows(filepath.Join(dir, "rows.jsonl"))
 		if err != nil {
-			return "", err
+			return nil, err
 		}
+		plan, legacy, err := readPlan(dir, session, config.Blocks)
+		if err != nil {
+			return nil, err
+		}
+		start := opts.Blocks
+		opts.Blocks += plan.Blocks
+		note := fmt.Sprintf("Session %d covers blocks %d to %d.", i+1, start, opts.Blocks-1)
+		if i > 0 {
+			first := p.plans[0]
+			if plan.RTT != first.RTT || plan.Quick != first.Quick || plan.Workload != first.Workload || !maps.Equal(plan.Binaries, first.Binaries) {
+				return nil, fmt.Errorf("%s: session differs in delay, quick mode, workload or binaries", dir)
+			}
+		}
+		if legacy {
+			note += " Legacy results lack delay, workload and binary checks."
+		} else {
+			note += fmt.Sprintf(" Order seed %d, RTT %s, quick %t, workload `%s`.", plan.Seed, plan.RTT, plan.Quick, plan.Workload)
+		}
+		if legacy && config.Blocks == 0 {
+			note += " Count inferred from rows. A missing tail is undetectable without -blocks."
+		}
+		p.sessions = append(p.sessions, note)
 		if i == 0 {
-			revision, versions, opts.Budget = session[0].GitRevision, session[0].ToolVersions, session[0].Budget
+			p.revision, p.versions, opts.Budget = session[0].GitRevision, session[0].ToolVersions, session[0].Budget
 		}
-		next := opts.Blocks
-		for _, row := range session {
-			if len(scenarios) > 0 && !slices.Contains(scenarios, row.Scenario) {
+		for _, name := range plan.Contestants {
+			if !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+		for _, sc := range plan.Scenarios {
+			if len(config.Scenarios) > 0 && !slices.Contains(config.Scenarios, sc) {
+				p.sessions = append(p.sessions, fmt.Sprintf("Partial report. Session %d excludes %s.", i+1, sc))
 				continue
 			}
-			if row.GitRevision != revision || row.Budget != opts.Budget {
-				return "", fmt.Errorf("%s: revision %s with %d vCPU, but the first session has %s with %d", dir, row.GitRevision, row.Budget, revision, opts.Budget)
+			if !slices.Contains(opts.Scenarios, sc) {
+				opts.Scenarios = append(opts.Scenarios, sc)
+			}
+		}
+		if legacy {
+			// Without a schedule, absence cannot prove a scenario was
+			// deliberately left out of a follow-up session.
+			plan.Scenarios = nil
+		}
+		p.plans = append(p.plans, plan)
+		for _, row := range session {
+			if !slices.Contains(opts.Scenarios, row.Scenario) {
+				continue
+			}
+			if row.GitRevision != p.revision || row.Budget != opts.Budget {
+				return nil, fmt.Errorf("%s: revision %s with %d vCPU, but the first session has %s with %d", dir, row.GitRevision, row.Budget, p.revision, opts.Budget)
 			}
 			if row.Scenario != "S7" { // it offers each proxy its own capacity
-				if rate, ok := rates[row.Scenario]; ok && math.Abs(rate-row.Rate) > rate/100 { // -rate-s1 takes a rounded figure
-					return "", fmt.Errorf("%s: %s offered %.0f/s, but an earlier session %.0f/s", dir, row.Scenario, row.Rate, rate)
+				if rate, ok := p.rates[row.Scenario]; !ok {
+					p.rates[row.Scenario] = row.Rate
+				} else if math.Abs(rate-row.Rate) > rate/100 {
+					return nil, fmt.Errorf("%s: %s offered %.0f/s, but an earlier session %.0f/s", dir, row.Scenario, row.Rate, rate)
 				}
-				if i == 0 {
-					rates[row.Scenario] = row.Rate
-				}
 			}
-			if !slices.Contains(opts.Scenarios, row.Scenario) {
-				opts.Scenarios = append(opts.Scenarios, row.Scenario)
-			}
-			if !slices.ContainsFunc(opts.Contestants, func(c Contestant) bool { return c.Name == row.Contestant }) {
-				opts.Contestants = append(opts.Contestants, Contestant{Name: row.Contestant})
-			}
-			row.Block += next
-			opts.Blocks = max(opts.Blocks, row.Block+1)
-			rows = append(rows, row)
+			row.Block += start
+			p.rows = append(p.rows, row)
 		}
 	}
-	if len(rows) == 0 {
-		return "", fmt.Errorf("no rows of %v", scenarios)
+	if len(opts.Scenarios) == 0 {
+		return nil, fmt.Errorf("no scenarios matching %v", config.Scenarios)
 	}
-	slices.SortFunc(opts.Contestants, func(a, b Contestant) int { return slices.Compare([]byte(a.Name), []byte(b.Name)) })
-	cmp := compareRows(rows, opts, contestantNames(opts.Contestants))
-	win := windowsReport{Note: "sampled in each session; see the rows"}
-	return renderReport(opts, "", revision, versions, rates, nil, nil, rows, cmp, win), nil
+	for _, sc := range config.Scenarios {
+		if !slices.Contains(opts.Scenarios, sc) {
+			return nil, fmt.Errorf("no scenario %q", sc)
+		}
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		opts.Contestants = append(opts.Contestants, Contestant{Name: name})
+	}
+	return p, nil
+}
+
+func (p *pool) render(cmp *stats.Comparison) string {
+	win := windowsReport{Note: "sampled in each session, see the rows"}
+	for _, c := range p.opts.Contestants {
+		if hash := p.plans[0].Binaries[c.Name]; hash != "" {
+			p.sessions = append(p.sessions, fmt.Sprintf("Binary of %s has SHA-256 `%s`.", c.Name, hash))
+		}
+	}
+	return strings.Join(p.sessions, "\n\n") + "\n\n" + renderReport(p.opts, "", p.revision, p.versions, p.rates, nil, nil, p.rows, cmp, win)
 }
 
 func readRows(path string) (rows []Row, err error) {
@@ -74,9 +216,25 @@ func readRows(path string) (rows []Row, err error) {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(nil, 1<<24)
 	for sc.Scan() {
-		var row Row
-		if err := json.Unmarshal(sc.Bytes(), &row); err != nil {
+		// Unmarshalling null into a number would silently invent a zero.
+		var entry struct {
+			Row
+			Block   *int                `json:"block"`
+			Metrics map[string]*float64 `json:"metrics"`
+		}
+		if err := json.Unmarshal(sc.Bytes(), &entry); err != nil {
 			return nil, fmt.Errorf("%s: row %d: %w", path, len(rows)+1, err)
+		}
+		if entry.Block == nil {
+			return nil, fmt.Errorf("%s: row %d: missing block number", path, len(rows)+1)
+		}
+		row := entry.Row
+		row.Block = *entry.Block
+		row.Metrics = make(map[string]float64, len(entry.Metrics))
+		for key, v := range entry.Metrics {
+			if v != nil {
+				row.Metrics[key] = *v
+			}
 		}
 		rows = append(rows, row)
 	}
@@ -87,4 +245,97 @@ func readRows(path string) (rows []Row, err error) {
 		return nil, fmt.Errorf("%s: no rows", path)
 	}
 	return rows, nil
+}
+
+// A follow-up session can repeat just the scenarios with wide intervals.
+// Keep the original pooled IDs, even when one session skips a scenario.
+func (p *pool) blockIDs(scenario string) []string {
+	plans := p.plans
+	if len(plans) == 0 {
+		plans = []sessionPlan{{Blocks: p.opts.Blocks}}
+	}
+	var ids []string
+	start := 0
+	for _, plan := range plans {
+		if plan.Scenarios == nil || slices.Contains(plan.Scenarios, scenario) {
+			for i := range plan.Blocks {
+				ids = append(ids, strconv.Itoa(start+i))
+			}
+		}
+		start += plan.Blocks
+	}
+	return ids
+}
+
+func (p *pool) compare() (*stats.Comparison, error) {
+	input := comparisonInput{}
+	if err := input.add("", p); err != nil {
+		return nil, err
+	}
+	return input.compare(p.opts.Pairs, nil)
+}
+
+// Claims from different profiles share a correction, never a pair.
+// The profile and scenario are part of every metric key.
+type comparisonInput struct {
+	samples []stats.Sample
+	options stats.Options
+}
+
+func (in *comparisonInput) add(prefix string, p *pool) error {
+	o := &in.options
+	if o.Plan == nil {
+		o.Plan = map[string][]string{}
+		o.Margins = map[string]float64{}
+		o.HigherBetter = map[string]bool{}
+	}
+	for _, sc := range p.opts.Scenarios {
+		ids := p.blockIDs(sc)
+		for _, metric := range scenarioMetrics[sc] {
+			key := prefix + sc + "/" + metric
+			o.Plan[key] = ids
+			o.Margins[key] = metricMargin(metric)
+			o.HigherBetter[key] = higherBetterMetric(metric)
+		}
+	}
+	// Keep the full roster even if every value for a contestant is lost.
+	for _, c := range p.opts.Contestants {
+		in.samples = append(in.samples, stats.Sample{Block: "0", Contestant: c.Name})
+	}
+	type slot struct {
+		scenario, name string
+		block          int
+	}
+	seen := map[slot]bool{}
+	for _, row := range p.rows {
+		if row.Discarded {
+			continue
+		}
+		k := slot{row.Scenario, row.Contestant, row.Block}
+		if seen[k] {
+			return fmt.Errorf("duplicate retained row for %s block %d %s", k.scenario, k.block, k.name)
+		}
+		seen[k] = true
+		if !row.Valid {
+			continue
+		}
+		metrics := map[string]float64{}
+		for _, metric := range scenarioMetrics[row.Scenario] {
+			if v, ok := row.Metrics[metric]; ok {
+				metrics[prefix+row.Scenario+"/"+metric] = v
+			}
+		}
+		in.samples = append(in.samples, stats.Sample{
+			Block: strconv.Itoa(row.Block), Contestant: row.Contestant,
+			Group: fmt.Sprintf("%d/%s", row.Attempt, row.Mask), Metrics: metrics,
+		})
+	}
+	return nil
+}
+
+func (in *comparisonInput) compare(pairs [][2]string, named []string) (*stats.Comparison, error) {
+	o := in.options
+	o.Resamples, o.Seed = 3000, 1
+	o.Pairs, o.NamedMetrics = pairs, named
+	return stats.Compare(in.samples, o)
 }
