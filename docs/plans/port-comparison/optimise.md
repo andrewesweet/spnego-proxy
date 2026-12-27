@@ -3,7 +3,8 @@
 Each language thread makes its own proxy faster and leaner. The exercise asks about languages, not
 threads, so ideas are shared between rounds and each thread goes on until its gains run out. One
 implementation for each language still cannot separate the two; the report speaks of these three proxies. The rules
-are the same for all three threads.
+are the same for all three threads. Round two has a first part of its own, without a race: see
+[round-two.md](round-two.md).
 
 ## When a thread stops
 
