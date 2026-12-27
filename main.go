@@ -63,11 +63,16 @@ func main() {
 		os.Exit(1)
 	}
 
-	l, err := net.Listen("tcp", c.Addr)
+	// Watch for signals before anyone can see the listener. Until then a signal
+	// ends the process at once, without a drain.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	l, err := listen(c.Addr)
 	if err != nil {
 		slog.Error("failed to listen", "error", err, "addr", c.Addr)
 		os.Exit(1)
 	}
+	defer stop()
+
 	pseudonym := proxy.GenerateViaPseudonym()
 	cfg := buildConfig(c, provider, pseudonym)
 
@@ -77,10 +82,16 @@ func main() {
 	}
 	slog.Info("listening", logArgs...)
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	serve(ctx, l, cfg, c.DrainTimeout)
+}
+
+// listen opens the client-facing socket. The proxy has no use for Multipath TCP,
+// which Go asks for by default: a kernel without it looks for a module first,
+// and one with it does more work for each connection.
+func listen(addr string) (net.Listener, error) {
+	var lc net.ListenConfig
+	lc.SetMultipathTCP(false)
+	return lc.Listen(context.Background(), "tcp", addr)
 }
 
 // serve runs the proxy until ctx is done and then closes the token provider.
