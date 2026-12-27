@@ -21,6 +21,9 @@ use base64::engine::general_purpose::STANDARD;
 use super::password::{Login, LoginError, Proof, Tickets, refresh_deadline};
 use super::{Lent, Mint};
 
+mod discovery;
+use discovery::Kdcs;
+
 /// Types and functions as the C headers declare them on 64-bit Linux.
 mod ffi {
     use super::{c_char, c_void};
@@ -144,6 +147,14 @@ mod ffi {
             profile: *mut c_void,
             keys: *const *const c_char,
             out: *mut *mut *mut c_char,
+        ) -> std::ffi::c_long;
+        pub fn profile_get_boolean(
+            profile: *mut c_void,
+            section: *const c_char,
+            key: *const c_char,
+            subkey: *const c_char,
+            default: i32,
+            value: *mut i32,
         ) -> std::ffi::c_long;
         pub fn profile_release(profile: *mut c_void);
         pub fn profile_free_list(list: *mut *mut c_char);
@@ -297,7 +308,7 @@ enum Exchange<'a> {
 
 impl Context {
     /// Let the MIT profile reader handle includes, substitutions and repeated KDCs.
-    fn kdcs(&self, realm: &[u8]) -> Result<Vec<String>, LoginError> {
+    fn kdcs(&self, realm: &[u8]) -> Result<Kdcs, LoginError> {
         let realm = CString::new(realm).map_err(|e| LoginError::Failed(e.to_string()))?;
         let keys = [
             c"realms".as_ptr(),
@@ -308,12 +319,13 @@ impl Context {
         let mut profile = ptr::null_mut();
         let mut values = ptr::null_mut();
         let mut hosts = Vec::new();
+        let mut lookup = 0;
         // SAFETY: keys and the returned string list are null-terminated. The profile
         // and the copied list are released once, after their last use.
         unsafe {
             self.check(ffi::krb5_get_profile(self.0, &raw mut profile))?;
             let result = ffi::profile_get_values(profile, keys.as_ptr(), &raw mut values);
-            ffi::profile_release(profile);
+
             if result == 0 && !values.is_null() {
                 let mut cursor = values;
                 while !(*cursor).is_null() {
@@ -322,8 +334,29 @@ impl Context {
                 }
                 ffi::profile_free_list(values);
             }
+            // SAFETY: the profile is still live and lookup is an int output.
+            if hosts.is_empty()
+                && ffi::profile_get_boolean(
+                    profile,
+                    c"libdefaults".as_ptr(),
+                    c"dns_lookup_kdc".as_ptr(),
+                    ptr::null(),
+                    0,
+                    &raw mut lookup,
+                ) != 0
+            {
+                lookup = 0;
+            }
+            ffi::profile_release(profile);
         }
-        Ok(hosts)
+        if lookup != 0 {
+            let realm = realm
+                .into_string()
+                .map_err(|e| LoginError::Failed(e.to_string()))?;
+            Ok(Kdcs::Dns(realm))
+        } else {
+            Ok(Kdcs::Listed(hosts))
+        }
     }
 
     /// MIT builds and checks every message. We own the transport so that it can
@@ -420,22 +453,13 @@ impl Context {
                 ));
             }
             let hosts = self.kdcs(realm.bytes())?;
-            let request = self.1.send(
+            reply = self.1.request(
                 hosts,
                 out.bytes(),
                 proof.as_deref_mut(),
                 with_proof,
                 deadline,
-            );
-            reply = tokio::runtime::Handle::current().block_on(async {
-                tokio::select! {
-                    biased;
-                    () = self.1.stop.cancelled() => Err(LoginError::Failed("proxy stopping".into())),
-                    result = tokio::time::timeout_at(deadline.into(), request) =>
-                        result.map_err(|_| LoginError::Failed("KDC timeout".into()))?
-                            .map_err(|e| LoginError::Failed(e.to_string()))
-                }
-            })?;
+            )?;
         }
     }
 }
@@ -446,44 +470,65 @@ fn kdc_code(number: u32) -> i32 {
 
 #[derive(Default)]
 struct Network {
+    resolver: Option<std::net::SocketAddr>,
     preferred: Mutex<Option<String>>,
     stop: tokio_util::sync::CancellationToken,
 }
 
 impl Network {
+    fn request(
+        &self,
+        kdcs: Kdcs,
+        message: &[u8],
+        proof: Option<&mut Proof<'_>>,
+        with_proof: bool,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, LoginError> {
+        // The resolver spawns transport tasks. Own their executor on the login
+        // thread so dropping it also stops retries when the attempt ends.
+        let runtime = if matches!(kdcs, Kdcs::Dns(_)) {
+            Some(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| LoginError::Failed(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let run = async {
+            let request = self.send(kdcs, message, proof, with_proof, deadline);
+            tokio::select! {
+                biased;
+                () = self.stop.cancelled() => Err(LoginError::Failed("proxy stopping".into())),
+                result = tokio::time::timeout_at(deadline.into(), request) =>
+                    result.map_err(|_| LoginError::Failed("KDC timeout".into()))?
+                        .map_err(|e| LoginError::Failed(e.to_string()))
+            }
+        };
+        match runtime {
+            Some(rt) => rt.block_on(run),
+            None => tokio::runtime::Handle::current().block_on(run),
+        }
+    }
+
     /// Divide the remaining deadline among configured KDCs. Retry on a lost
     /// reply only before a password proof, or for a service ticket.
     async fn send(
         &self,
-        mut hosts: Vec<String>,
+        kdcs: Kdcs,
         message: &[u8],
         mut proof: Option<&mut Proof<'_>>,
         with_proof: bool,
         deadline: Instant,
     ) -> std::io::Result<Vec<u8>> {
         use std::io::{Error, ErrorKind};
-        use tokio::net::TcpStream;
         use tokio::time::timeout;
         let mut last = Error::new(ErrorKind::NotFound, "no TCP KDC configured for realm");
-        if let Some(i) = self
-            .preferred
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|good| hosts.iter().position(|h| h == good))
-        {
-            hosts.swap(0, i);
-        }
+        let hosts = self.locate(kdcs).await?;
         let length = u32::try_from(message.len()).map_err(|_| ErrorKind::InvalidInput)?;
         let frame = [length.to_be_bytes().as_slice(), message].concat();
         for (i, host) in hosts.iter().enumerate() {
-            let address = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-                std::net::SocketAddr::new(ip, 88).to_string()
-            } else if host.contains(':') && !host.ends_with(']') {
-                host.clone()
-            } else {
-                format!("{host}:88")
-            };
             let count = u32::try_from(hosts.len() - i).unwrap_or(u32::MAX);
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -494,7 +539,7 @@ impl Network {
             } else {
                 (remaining / count).min(Duration::from_secs(3))
             };
-            let mut tcp = match timeout(share, TcpStream::connect(address))
+            let mut tcp = match timeout(share, host.connect())
                 .await
                 .unwrap_or_else(|e| Err(e.into()))
             {
@@ -527,7 +572,9 @@ impl Network {
             };
             match result {
                 Ok(reply) => {
-                    *self.preferred.lock().unwrap() = Some(host.clone());
+                    if let discovery::Host::Listed(name) = host {
+                        *self.preferred.lock().unwrap() = Some(name.clone());
+                    }
                     return Ok(reply);
                 }
                 Err(e) if with_proof => return Err(e),
@@ -973,13 +1020,13 @@ mod tests {
             drop(first.accept().await.unwrap());
         };
         let (result, ()) = tokio::join!(
-            network.send(hosts.clone(), &[42], None, false, deadline),
+            network.send(Kdcs::Listed(hosts.clone()), &[42], None, false, deadline),
             drop_first
         );
         assert_eq!(result.unwrap(), [7]);
         assert_eq!(
             network
-                .send(hosts, &[42], None, true, deadline)
+                .send(Kdcs::Listed(hosts), &[42], None, true, deadline)
                 .await
                 .unwrap(),
             [7]
