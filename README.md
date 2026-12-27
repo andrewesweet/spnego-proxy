@@ -132,7 +132,7 @@ password-based path:
 | `-addr` | `127.0.0.1:8080` | Listen address. |
 | `-proxy` | none | Upstream proxy address. Required. |
 | `-spn` | derived from `-proxy` | Service principal name. Native macOS GSS uses `HTTP@<proxy-host>`. Password mode uses `HTTP/<proxy-host>`, including on macOS with `-user`. |
-| `-debug` | `false` | Enable debug logging. Request targets in logs omit user information. Paths and queries remain visible. |
+| `-debug` | `false` | Enable debug logging. Logs omit user information from the authority of a request URL. Paths and queries remain visible. |
 | `-config` | none | Kerberos configuration file path for password mode. |
 | `-user` | none | Kerberos user name. Setting it selects password mode, including on macOS. |
 | `-realm` | none | Kerberos realm for password mode. |
@@ -232,10 +232,14 @@ Even a trusted proxy in front loses its values here. Use `-forwarded`
 (RFC 7239) to keep the entry of every hop. With `-x-forwarded-for` off
 the three fields pass unchanged after hop-by-hop removal. Neither flag adds fields to direct requests.
 
+Use a path starting with `/` or an absolute URL with a host. Only OPTIONS
+accepts `*`. CONNECT requires `host:port`. Other target forms get 400.
+A path may start with `//` and contain `@`.
+
 A TRACE with `Max-Forwards: 0` gets a local 200 `message/http` echo of
 the received request before forwarding changes. The proxy removes user
-information from the target URL. It omits each field and its continuations
-if the name contains any of these words, ignoring ASCII case.
+information from the authority of the target URL. It omits each field
+and its continuations if the name contains any of these words, ignoring ASCII case.
 
 `auth`, `cookie`, `token`, `secret`, `password`, `session`, `key`, `jwt`, `signature`
 
@@ -487,8 +491,11 @@ The proxy refuses a password file of more than 4096 bytes, line ending
 included, and exits at startup.
 
 At startup the proxy waits for a writer if the password file is a pipe.
-Later reads treat a writerless pipe as unavailable and discard incomplete
-input on timeout. Replacing the pipe with a readable file restores access.
+Later reads wait within the read deadline for a writer to supply data and
+close the pipe. Supply a fresh value for each read, including the second
+read during login. A timeout discards incomplete input. An empty regular
+file is unavailable immediately. Replacing the pipe with a readable file
+restores access on the next read.
 
 With `-password-file`, the proxy re-reads the file before each password proof
 and before starting a login. A corrected password therefore
@@ -509,6 +516,8 @@ in total and continues if a client leaves. Each password file read after
 startup has at most five seconds within that limit. A slow read can
 therefore leave time to fetch a service ticket using a still valid TGT.
 An open breaker refuses requests without waiting for a slow file.
+During a password pause with no usable TGT, a file check to choose
+between 500 and 503 takes at most 10 ms.
 No request means no KDC traffic.
 
 On macOS a stuck native GSS call blocks new logins until it returns.
