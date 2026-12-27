@@ -55,6 +55,7 @@ type Gokrb5TokenProvider struct {
 	tgt        *heldTicket
 	service    *serviceTicket
 	generation uint64
+	lastAuth   time.Time // high-water mark across ticket replacements
 	// stdinPassword holds the password when it was typed at a terminal
 	// (-password-file omitted): there is no file to re-read, so the provider
 	// keeps it for the lifetime of the process.

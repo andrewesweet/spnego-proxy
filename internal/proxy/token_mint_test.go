@@ -154,7 +154,7 @@ func TestTokenMintTimeAlwaysAdvances(t *testing.T) {
 		t.Fatal("no mint")
 	}
 	now := time.Now()
-	times := []time.Time{now, now.Add(2 * time.Millisecond), now, now.Add(-30 * time.Second)}
+	times := []time.Time{now, now.Add(2 * time.Millisecond), now, now.Add(-30 * time.Second), now.Add(-time.Hour)}
 	for range 1500 {
 		times = append(times, now)
 	}
@@ -168,9 +168,30 @@ func TestTokenMintTimeAlwaysAdvances(t *testing.T) {
 		}
 		last = mint.last
 	}
-	// The clock was far ahead and is right again.
-	back := now.Add(-time.Hour)
-	if _, err := mint.token(back); err != nil || mint.last.After(back) {
-		t.Errorf("time %v, want %v, %v", mint.last, back, err)
+}
+
+func TestAuthenticatorClockAcrossTicketReplacements(t *testing.T) {
+	p := &Gokrb5TokenProvider{user: "user", realm: "TEST.REALM", cfg: config.New(), lastAuth: time.Now().UTC().Truncate(time.Second).Add(time.Hour)}
+	for _, etype := range []int32{etypeID.AES256_CTS_HMAC_SHA1_96, etypeID.RC4_HMAC, etypeID.AES128_CTS_HMAC_SHA1_96} {
+		cl, ticket, key, _ := newTestTicket(t, etype)
+		s := &serviceTicket{mint: newTokenMint(cl, ticket, key)}
+		s.ticket, s.part.Key = ticket, key
+		want := p.lastAuth.Add(time.Microsecond)
+		g, err := p.makeGrant(s, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := base64.StdEncoding.DecodeString(g.token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var token spnego.SPNEGOToken
+		if err := token.Unmarshal(raw); err != nil {
+			t.Fatal(err)
+		}
+		a := decodeToken(t, &token, key).Authenticator
+		if got := a.CTime.Add(time.Duration(a.Cusec) * time.Microsecond); !got.Equal(want) {
+			t.Fatalf("type %d: time %v, want %v", etype, got, want)
+		}
 	}
 }
