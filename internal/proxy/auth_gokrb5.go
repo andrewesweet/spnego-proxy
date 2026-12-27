@@ -54,6 +54,7 @@ type Gokrb5TokenProvider struct {
 	mu         sync.Mutex
 	guard      ticketGuard
 	flight     *ticketAttempt
+	fileDone   chan struct{} // owned by the single acquisition, including across timeouts
 	tgt        *heldTicket
 	service    *serviceTicket
 	generation uint64

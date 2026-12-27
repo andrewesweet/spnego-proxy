@@ -291,9 +291,7 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 
 	// The file may have changed since admission. Only this value may be
 	// marked by the result, even if the file changes again before the reply.
-	p.mu.Lock()
-	pass := p.passwordFor(a)
-	p.mu.Unlock()
+	pass := p.passwordFor(ctx, a)
 	if a.missing || a.marked || a.spent || ctx.Err() != nil {
 		clear(pass)
 		return errors.New("password login unavailable")
