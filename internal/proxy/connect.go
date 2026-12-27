@@ -361,11 +361,16 @@ func (t *tunnel) forward(i int, done chan<- halfResult) {
 	err := h.copy(t.clock)
 	// TLS alerts can block behind a full send buffer. Keep the coordinator
 	// free to interrupt them on a reset or at the shutdown deadline.
-	if tc, ok := h.dst.(*upstreamTLSConn); ok && !t.tls12() && err == nil && !t.clock.stopped.Load() && !socketAborted(h.src, !t.clientEndSent.Load()) {
-		t.clock.watchWrite()
-		err = tc.CloseWrite()
-		t.clock.writeDone()
-		h.writing = err != nil
+	if tc, ok := h.dst.(*upstreamTLSConn); ok && !t.tls12() && err == nil && !t.clock.stopped.Load() {
+		if socketAborted(h.src, !t.clientEndSent.Load()) {
+			// The check can consume the pending error after our FIN.
+			err = syscall.ECONNRESET
+		} else {
+			t.clock.watchWrite()
+			err = tc.CloseWrite()
+			t.clock.writeDone()
+			h.writing = err != nil
+		}
 	}
 	if err != nil {
 		logForwardError(err, h.src.RemoteAddr(), h.dst.RemoteAddr())

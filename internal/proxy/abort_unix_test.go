@@ -1,3 +1,5 @@
+//go:build linux || darwin
+
 package proxy
 
 import (
@@ -95,5 +97,42 @@ func TestTunnelShutdownBeforeCommit(t *testing.T) {
 				t.Fatalf("shutdown read returned %v, want %v", err, want)
 			}
 		})
+	}
+}
+
+func TestTunnelSocketFINIsNotReset(t *testing.T) {
+	client, peer := newTunnelTestTCPPair(t)
+	if !acknowledged(peer) {
+		t.Fatal("a fresh socket has unsent bytes")
+	}
+	if err := closeWrite(client); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected FIN: %v", err)
+	}
+	if socketAborted(peer, true) {
+		t.Fatal("treated FIN as a reset")
+	}
+	if _, err := peer.Write([]byte("a")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTunnelSocketResetBehindData(t *testing.T) {
+	client, peer := newTunnelTestTCPPair(t)
+	if _, err := client.Write([]byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.(*net.TCPConn).SetLinger(0); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.Close()
+	deadline := time.Now().Add(time.Second)
+	for !socketAborted(peer, true) {
+		if time.Now().After(deadline) {
+			t.Fatal("missed reset with data still queued")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
