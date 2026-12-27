@@ -154,7 +154,7 @@ func FuzzPathOctets(f *testing.F) {
 		path = "/" + path
 		prefix, want := "", path
 		if absolute {
-			prefix = "http://user:pass@host.example"
+			prefix = "http://user@host.example"
 			if toProxy {
 				want = "http://host.example" + path
 			}
@@ -175,4 +175,49 @@ func FuzzPathOctets(f *testing.F) {
 			t.Errorf("sent %q, want %q", out.String(), line)
 		}
 	})
+}
+
+// TestOnlyTheRequestLineChanges sends a head larger than the buffer of net/http
+// and a body that looks like a request, and expects both unchanged.
+func TestOnlyTheRequestLineChanges(t *testing.T) {
+	field := "X-Large: " + strings.Repeat("a / HTTP/1.1 ", 1000) + "b" + crlf
+	body := strings.Repeat("GET / HTTP/1.1"+crlf+crlf, 1000)
+	got := make(chan string, 2)
+	server := startRawTCPServer(t, func(conn net.Conn) {
+		reader := bufio.NewReader(conn)
+		head, _ := readRawHead(reader)
+		content := make([]byte, len(body))
+		_, _ = io.ReadFull(reader, content)
+		got <- head + string(content)
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+	}).Addr()
+	forEachRoute(t, server, func(t *testing.T, client net.Conn, direct bool) {
+		if _, err := fmt.Fprintf(client, "POST http://%s/%%|b HTTP/1.1\r\nHost: %s\r\n%sContent-Length: %d\r\n\r\n%s", server, server, field, len(body), body); err != nil {
+			t.Fatal(err)
+		}
+		target := "/%|b"
+		if !direct {
+			target = "http://" + server + target
+		}
+		select {
+		case message := <-got:
+			if !strings.HasPrefix(message, "POST "+target+" HTTP/1.1"+crlf) || !strings.Contains(message, crlf+field) || !strings.HasSuffix(message, crlf+crlf+body) {
+				t.Errorf("the server got %.300q", message)
+			}
+		case <-time.After(rawIOTimeout):
+			t.Fatal("the server received no request")
+		}
+	})
+}
+
+// TestSentRequestKeepsItsHost checks that a request that went the short way can
+// be named in the log whatever its path holds.
+func TestSentRequestKeepsItsHost(t *testing.T) {
+	head, _, _, ok := appendFastRequest(nil, []byte("HEAD http://host.example/%| HTTP/1.1\r\nHost: host.example\r\nX: y\r\n\r\n"), testPseudonym)
+	if !ok {
+		t.Fatal("not a request for the short way")
+	}
+	if req := parseSentRequest(head); req.Method != http.MethodHead || req.Host != "host.example" || req.Header.Get("X") != "y" {
+		t.Errorf("got %s, host %q, fields %v", req.Method, req.Host, req.Header)
+	}
 }
