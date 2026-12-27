@@ -46,8 +46,8 @@ interface through `lab/internal/env`; no contestant code is imported.
 
 Cases derived directly from `lab/spec/rules/tunnel.md` and
 `lab/spec/rules/breaker.md` use the marked catalogue ids from `FEAT-RULE-1` to
-`FEAT-RULE-36` (24 to 29 are unused; the `FEAT-RULE-` prefix is reserved for this set). List them
-and their case ids with one command:
+`FEAT-RULE-48` (24 to 29 and 37 to 39 are unused; the `FEAT-RULE-` prefix is
+reserved for this set). List them and their case ids with one command:
 
 ```sh
 jq -r '.[] | select(.id | startswith("FEAT-RULE-")) | "\(.id) \(.source)"' lab/contract/catalogue.json
@@ -66,6 +66,9 @@ the flags `-password-tries` and `-password-pause` and put a scripted relay
 (`lab/internal/env/kdc_script.go`) in front of the KDC. The round-one versions
 of all three ports fail each of them except `FEAT-RULE-33`, because the
 promises start with round two.
+
+`FEAT-RULE-40` to `FEAT-RULE-48` test the adopted TUNNEL promises. The
+round-one versions pass only `FEAT-RULE-44` and `FEAT-RULE-46`.
 
 ## Running
 
