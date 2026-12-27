@@ -465,7 +465,7 @@ Closed(p,a,b,k) ==
  [p EXCEPT !.phase="done",!.clientOpen=FALSE,!.bodyHeld=FALSE,!.partial=FALSE,
    !.head=IF @="held" THEN "none" ELSE @,!.expired="-",!.drainTo="-",
    !.dropped=Pair(TRUE),!.finish[U]=IF k THEN "-" ELSE a,!.finish[D]=IF Bad("goneReset") /\ Ref(p) /\ p.gone[U] THEN "rst" ELSE b,
-   !.endPassed[U]=@ \/ (Bad("forceRelay") /\ Timed(p) /\ a="fin"),
+   !.endPassed[U]=@ \/ (Bad("forceRelay") /\ Timed(p)),
    !.cutClose=Ref(p) /\ ~p.gone[U],
    \* 20. One line for each tunnel, also at D.
    !.why=IF ~Tunnelled(p) THEN @ ELSE Set(p,IF Whole(p) THEN "completed" ELSE "shutdown"),

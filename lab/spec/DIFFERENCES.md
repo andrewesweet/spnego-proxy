@@ -22,7 +22,7 @@ Each row takes effect when all three ports are judged by the new rules, and not 
 | BREAKER-2: a failed attempt refuses every request in it, and nobody waits longer than 30 s | FEAT-BREAKER-1 and 3 let the requests of a burst make up to `-cb-threshold` attempts | A burst makes one attempt, and one failure is counted |
 | BREAKER-15: 4 sendings of a password proof, then 17 minutes without one | nothing | Two new flags, and a case with a KDC that loses its answers |
 | BREAKER-6 (e): a refresh runs beside the traffic | FEAT-AUTH-8: one login after the deadline, in the path of the request | The request that finds an old TGT is forwarded before the KDC answers |
-| BREAKER-6 (a): only a request leads to the KDC | nothing for an idle proxy | A case with an idle proxy past 5/6 of the TGT's lifetime |
+| BREAKER-6 (a): only a request leads to the KDC | FEAT-AUTH-8 has an idle wait before 5/6 of the lifetime, and none after it or at the start | The wait covers the start and the last sixth |
 | TUNNEL-7 and BREAKER-16: a 407 to a CONNECT is answered with a second CONNECT | STD-B3.2: "The request is not retried" | The sentence holds for other requests only. The final 502 keeps its fields |
 | TUNNEL-9: `spnego-proxy; received-status=<code>` on a refusal that is passed on | nothing | The field is demanded |
 | TUNNEL-15 to 17: a cut tunnel ends with a reset | FEAT-TUNNEL-1 says when a tunnel closes at `-idle-timeout`, and not how | FIN is wrong. A side that acknowledges nothing may take F longer |
