@@ -276,6 +276,10 @@ func tokenErrorToProxyError(err error) *proxyError {
 	case errors.As(err, &negErr):
 		pe = *errNegotiationFailure
 	}
+	if credErr != nil || negErr != nil && kdcConfigurationError(err) {
+		pe.statusCode, pe.errorType = http.StatusInternalServerError, "proxy_configuration_error"
+		return &pe
+	}
 	pe.statusCode = http.StatusServiceUnavailable
 	pe.retryAt = time.Now()
 	return &pe

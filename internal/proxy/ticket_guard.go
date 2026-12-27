@@ -132,11 +132,15 @@ type ticketRefusal struct {
 	response proxyError
 }
 
+func kdcConfigurationError(err error) bool {
+	var kdc messages.KRBError
+	return errors.As(err, &kdc) && (kdc.ErrorCode == 6 || kdc.ErrorCode == 7 || kdc.ErrorCode == 23)
+}
+
 func (p *Gokrb5TokenProvider) refusal(now time.Time, local bool, err error) error {
 	g := &p.guard
 	pe := *errNegotiationFailure
-	var kdc messages.KRBError
-	config := errors.As(err, &kdc) && (kdc.ErrorCode == 6 || kdc.ErrorCode == 7 || kdc.ErrorCode == 23)
+	config := kdcConfigurationError(err)
 	switch {
 	case local || config:
 		if local || !p.tgt.usable(now) {
@@ -313,7 +317,7 @@ func (p *Gokrb5TokenProvider) acquire(ctx context.Context, a *ticketAttempt) {
 		g.expire(now)
 	}
 	if err != nil {
-		if a.sent || !a.missing && !a.marked {
+		if a.sent || a.tgt != nil || !a.missing && !a.marked {
 			from := "half-open"
 			if g.failures < g.threshold {
 				from = "closed"

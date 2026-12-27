@@ -27,6 +27,8 @@ package proxy
 //	Proxy-Status: spnego-proxy; error=<error_type>
 
 import (
+	"github.com/jcmturner/gokrb5/v8/messages"
+
 	"bufio"
 	"errors"
 	"fmt"
@@ -72,7 +74,8 @@ func TestA3_RFC9209_ProxyStatusOnProxyInternalError(t *testing.T) {
 	tests := []struct {
 		name string
 		// providerErr is the error the stubTokenProvider returns.
-		providerErr error
+		providerErr   error
+		configuration bool
 		// rawRequest, if non-empty, is sent instead of the default GET.
 		// This allows testing CONNECT and other method-specific paths.
 		rawRequest string
@@ -116,19 +119,26 @@ func TestA3_RFC9209_ProxyStatusOnProxyInternalError(t *testing.T) {
 			},
 		},
 		{
-			name: "credential_failure",
+			name:          "credential_failure",
+			configuration: true,
 			providerErr: &CredentialError{authError{
 				msg:   "could not acquire client credential: KDC_ERR_PREAUTH_FAILED",
 				cause: errors.New("KDC_ERR_PREAUTH_FAILED"),
 			}},
 			wantBodyContains: []string{
-				"proxy_internal_error",
+				"proxy_configuration_error",
 				"Kerberos credentials are expired or unavailable",
 				"kinit",
 			},
 			wantBodyExcludes: []string{
 				"failed to acquire a SPNEGO authentication token",
 			},
+		},
+		{
+			name:             "negotiation_configuration",
+			configuration:    true,
+			providerErr:      &NegotiationError{authError{cause: messages.KRBError{ErrorCode: 7}}},
+			wantBodyContains: []string{"proxy_configuration_error", "SPNEGO negotiation with the KDC failed"},
 		},
 		{
 			name: "negotiation_failure",
@@ -178,9 +188,14 @@ func TestA3_RFC9209_ProxyStatusOnProxyInternalError(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = resp.Body.Close() })
 
-			assertProxyStatus(t, resp, http.StatusServiceUnavailable, "proxy_internal_error")
-			if got := resp.Header.Get("Retry-After"); got != "1" {
-				t.Errorf("Retry-After = %q, want 1", got)
+			if tc.configuration {
+				assertProxyStatus(t, resp, http.StatusInternalServerError, "proxy_configuration_error")
+				assertHeaderAbsent(t, resp.Header, "Retry-After")
+			} else {
+				assertProxyStatus(t, resp, http.StatusServiceUnavailable, "proxy_internal_error")
+				if got := resp.Header.Get("Retry-After"); got != "1" {
+					t.Errorf("Retry-After = %q, want 1", got)
+				}
 			}
 
 			// Verify the proxy identifier prefix is exactly "spnego-proxy;".
