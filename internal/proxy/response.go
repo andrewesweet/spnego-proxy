@@ -239,7 +239,12 @@ func readForwardableResponse(upstreamReader *headReader, req *http.Request, pseu
 	resp.Header.Del("Proxy-Authentication-Info")
 
 	// RFC 9110 §7.6.3: a forward proxy MUST add Via to responses.
-	injectVia(resp.Header, resp.Proto, pseudonym)
+	if opensTunnel(req, resp) {
+		// Keep each received line on a successful CONNECT, including Via.
+		resp.Header.Add(headerVia, strings.TrimPrefix(resp.Proto, "HTTP/")+" "+pseudonym)
+	} else {
+		injectVia(resp.Header, resp.Proto, pseudonym)
+	}
 
 	// RFC 9112 §2.3: a proxy sends its own version. ReadResponse has already
 	// used the received one to frame the body and to set resp.Close.
@@ -247,7 +252,7 @@ func readForwardableResponse(upstreamReader *headReader, req *http.Request, pseu
 
 	// RFC 9110 §6.6.1: a proxy adds the time of receipt to a response without
 	// Date.
-	if _, ok := resp.Header[headerDate]; !ok && !opensTunnel(req, resp) {
+	if _, ok := resp.Header[headerDate]; !ok {
 		resp.Header.Set(headerDate, time.Now().UTC().Format(http.TimeFormat))
 	}
 

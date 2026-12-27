@@ -300,9 +300,11 @@ CONNECT with `Transfer-Encoding` or declared content is refused. A refusal is
 the last thing on that client connection, and the proxy processes no later
 request on it.
 
-On success, the proxy passes on end-to-end response fields in addition
-to Via. It removes hop-by-hop fields and any message framing. Tunnel
-data starts immediately after the empty line.
+On upstream success, the proxy preserves end-to-end fields, including
+separate repeated lines in their original order. It appends its Via after
+the received ones and adds Date if missing. It removes hop-by-hop fields,
+proxy authentication fields and message framing. Tunnel data starts after
+the empty line. A direct CONNECT still gets a local reply with Via.
 
 ### Tunnel setup timeout
 
