@@ -3,7 +3,7 @@
 | Files | What they check | Time on a quad-core from 2012 |
 | --- | --- | --- |
 | `Breaker.tla`, `Trace.tla`, `breaker.py` | BREAKER-1 to 16: 231 runs, 63 of them with a planted fault | 3 min 54 s |
-| `Tunnel.tla`, `Sockets.tla`, `cases.tsv`, `tunnel.py` | TUNNEL-1 to 20: 312 runs, 79 of them with a planted fault | 8 min 40 s |
+| `Tunnel.tla`, `Sockets.tla`, `cases.tsv`, `tunnel.py` | TUNNEL-1 to 20: 313 runs, 79 of them with a planted fault | 8 min 40 s |
 | `Budget.tla`, `budget.sh` | what BREAKER-15 means for the directory: 9 runs, 5 of which must find a fifth failed logon | 18 s |
 
 Set `TLA2TOOLS` to the path of `tla2tools.jar` 1.7.4, and `JAVA` if `java` is not on the path. Each script

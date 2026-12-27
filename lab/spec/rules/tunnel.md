@@ -84,7 +84,7 @@ speaks of that.
 | R | wait for the next byte of an answer | `-response-timeout`, default 5 minutes, 0 is off |
 | T | limit for silence and for a blocked write in an open tunnel | `-idle-timeout`, default 5 minutes, 0 is off |
 | S | setting a tunnel up: from the admission of a CONNECT to its outcome | a new flag, `-tunnel-setup-timeout`, default 10 minutes, 0 is off |
-| D | time from the signal to stop to the end of the process | `-drain-timeout`, default 30 s |
+| D | time from the signal to stop to the end of the process | `-drain-timeout`, default 30 s. With 0 or less D has passed at the signal |
 | C | one connection attempt: name lookup, TCP and TLS together | a flag, default 30 s, which the README does not name |
 | F | a final drain, and a client that takes nothing of a refusal | 5 s |
 | B | bytes held for one direction of one exchange | fixed by the implementation, at least 1 |
@@ -92,7 +92,8 @@ speaks of that.
 
 The value of F and the name of the flag for S are adopted until the product owner objects
 ([DECISIONS.md](../DECISIONS.md)). The README has to give the defaults of S, D and K, the flag for C,
-and the values of B and F.
+and the values of B and F. It has to say that `-drain-timeout 0`
+ends the process at the signal, because 0 switches the other limits off.
 
 ## Releases
 
@@ -766,7 +767,7 @@ between.
 **Rule:**
 
 - Always: after SIGINT or SIGTERM no request is admitted. A commit made before or after the signal
-  stands. The signal itself ends no open tunnel.
+  stands. The signal itself ends no open tunnel, unless D is 0.
 - Always: a CONNECT admitted before the signal goes on until D as if there were no signal, with its
   commit, its second try and its limits. The signal is no cause of a refusal for it.
 - In the end: when D has passed since the signal, the proxy closes every connection, the idle ones
@@ -775,6 +776,8 @@ between.
   tunnel or of a cut one is reset, one in its final drain included, whether its TCP has acknowledged
   everything or not. Two kinds of tunnel were not cut: both ends were passed on, or the end of a TLS 1.2
   upstream was. What is left of them is closed without a reset. A CONNECT without an answer gets none.
+- With D = 0, or a negative value, D has passed at the signal. The step at D follows at once, for open
+  tunnels and for CONNECTs without an answer too.
 - Nothing releases the step at D.
 
 **Freedom:** A request that is not admitted gets a 503 or a close without an answer. An end of the
@@ -910,9 +913,8 @@ acknowledged or taken everything F after the cut can lose what the proxy still h
 bytes, and what the proxy's TCP had accepted and that side had not acknowledged by then. The README
 names F, with the flag for C.
 
-**2. What does `-drain-timeout 0` mean?** This is open. R, S and T are off at 0. The README and the help of
-the flag say nothing about 0 for D. No rule here says it either, and no test judges it. Without D an open
-tunnel could keep the process for ever.
+**2 is settled** by TUNNEL-17: `-drain-timeout 0` ends the process at the signal. R, S and T are off at 0,
+and D is not, so the README has to say it.
 
 **3 is settled** by TUNNEL-19.
 

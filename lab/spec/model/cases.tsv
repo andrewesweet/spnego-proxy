@@ -311,3 +311,4 @@ w-drainD	direct	plain	1	1	2		script down abort signal	-	1	Order Clocks	CONNECT.g
 w-apart	direct	plain	1	1	2	T	script up	-	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead Sendup Receiveup Passup Idle Ackdown SafeResetdown Fcut Close	Both([d \in Dirs |-> x[1].finish[d]="rst"])		witness
 no-earlyAck	direct	plain	1	1	2	T	script down arrival	-	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead Senddown Receivedown Passdown Idle Ackdown			unreached
 w-ackArrived	direct	plain	1	1	2	T	script down arrival	-	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead Senddown Receivedown Passdown Arrivedown Idle Ackdown SafeResetdown	~x[1].clientOpen		witness
+w-stopNow	direct	plain	1	1	2		script signal	-	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead Signal Exit	x[1].finish[D]="rst" /\ x[1].why="shutdown" /\ exited		witness

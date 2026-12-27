@@ -519,7 +519,8 @@ Close(e,p) ==
     Put(e,"Close",Closed(p,a,b,k))
 \* 17. Expiry is a hidden boundary. Only atomic Exit can follow it.
 Signal == /\ On("signal") /\ ~stop /\ ~exited /\ Record("Signal")
-          /\ stop'=TRUE /\ deadline'="running" /\ UNCHANGED <<x,exited,idlePool,slots>>
+          \* With D = 0 the deadline has passed at the signal.
+          /\ stop'=TRUE /\ deadline' \in {"running","expired"} /\ UNCHANGED <<x,exited,idlePool,slots>>
 ExpireDeadline == /\ deadline="running" /\ Record("D") /\ deadline'="expired"
                   /\ UNCHANGED <<x,stop,exited,idlePool,slots>>
 Exit ==
