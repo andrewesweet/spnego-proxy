@@ -95,13 +95,13 @@ const quickKDC = 40 * time.Millisecond
 
 // newTicketGranted waits until a condition about the KDC holds, for a refresh
 // that the rules demand. The proxy may end a refresh early if the KDC is
-// silent, so a miss with a slow KDC is not measured.
-func newTicketGranted(ctx context.Context, relay *env.KDCProxy, since time.Time, limit time.Duration, what string, granted func() bool) error {
+// silent, so a miss with a slow KDC is not measured, if the proxy has tried.
+func newTicketGranted(ctx context.Context, relay *env.KDCProxy, since time.Time, limit time.Duration, what string, tried, granted func() bool) error {
 	deadline := time.Now().Add(limit)
 	for !granted() {
 		if time.Now().After(deadline) {
 			err := fmt.Errorf("%s: no new ticket within %s", what, limit)
-			if slow := relay.SlowestAnswer(since); slow > quickKDC {
+			if slow := relay.SlowestAnswer(since); slow > quickKDC && tried() {
 				return notMeasured("%w; the KDC took %s for an answer, and the proxy may give up on a slow one", err, slow.Round(time.Millisecond))
 			}
 			return err

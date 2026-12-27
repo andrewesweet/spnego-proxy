@@ -65,6 +65,9 @@ func TestRefereeTable(t *testing.T) {
 	if err := table.Check(names["fault"], names["variant"]); err != nil {
 		t.Error(err)
 	}
+	if ids := table.Unshown(); len(ids) > 0 {
+		t.Errorf("no fault shows that these cases find anything: %q", ids)
+	}
 }
 
 func TestLogLineLeak(t *testing.T) {

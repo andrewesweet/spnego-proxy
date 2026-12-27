@@ -611,7 +611,7 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	newTGTs := func() int { return relay.ASGranted() + relay.RenewGranted() }
-	before := newTGTs()
+	before, asked := newTGTs(), askedTGT(relay)
 	// After 5/6 of the ticket lifetime, but while the TGT is still valid.
 	// Aim at the middle of the window between the latest refresh point and
 	// the earliest possible expiry so scheduling jitter cannot cross either.
@@ -636,7 +636,7 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 	// The refresh runs beside the traffic, and it is a login or a renewal of
 	// the TGT (BREAKER-6 (e), (f)).
 	if err := newTicketGranted(ctx, relay, due, 2*time.Second, "a request after 5/6 of the lifetime of the TGT",
-		func() bool { return newTGTs() > before }); err != nil {
+		func() bool { return askedTGT(relay) > asked }, func() bool { return newTGTs() > before }); err != nil {
 		return fmt.Errorf("%w; KDC log: %s", err, k.LogTail(10))
 	}
 	if n := newTGTs() - before; n != 1 {

@@ -254,10 +254,11 @@ func caseWeight(id string) int {
 		"rule-breaker-6-refresh-early":          32,
 		"rule-breaker-6-declined-renewal":       31,
 		"rule-breaker-6-expired-service-ticket": 31,
-		"rule-promise-tunnel-20-log-line":       16,
-		"rule-promise-tunnel-16-blocked":        15,
 		"rule-breaker-15-lost-answers":          14,
-		"rule-promise-tunnel-6-setup-timeout":   13,
+		"rule-promise-tunnel-20-log-line":       13,
 		"rule-promise-tunnel-16-progress":       12,
+		"rule-promise-tunnel-16-blocked":        10,
+		"rule-promise-tunnel-15-reset":          9,
+		"rule-promise-tunnel-6-setup-timeout":   6,
 	}[id]
 }

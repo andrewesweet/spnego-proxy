@@ -445,6 +445,9 @@ func breakerClientLeaves(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	slow := func(err error) error {
+		if err == nil {
+			return nil
+		}
 		if d := relay.SlowestAnswer(since); d > delay+quickKDC {
 			return notMeasured("the KDC took %s for an answer: %w", d.Round(time.Millisecond), err)
 		}
@@ -1288,16 +1291,23 @@ func runPromiseBreaker6IdleSilence(ctx context.Context, cc *CaseContext) error {
 // FEAT-RULE-34 / BREAKER-6 (e), (f) (B7)
 
 // promiseGrants is what the KDC has granted through a relay.
-type promiseGrants struct{ tgts, services int }
+type promiseGrants struct {
+	tgts, services int
+	asked          int // messages for a TGT
+}
+
+// askedTGT counts the messages that ask for a TGT, by a login or by a renewal.
+func askedTGT(relay *env.KDCProxy) int { return relay.DistinctASRequests() + relay.RenewRequests() }
 
 func promiseGranted(relay *env.KDCProxy) promiseGrants {
-	return promiseGrants{relay.ASGranted() + relay.RenewGranted(), relay.ServiceGranted()}
+	return promiseGrants{relay.ASGranted() + relay.RenewGranted(), relay.ServiceGranted(), askedTGT(relay)}
 }
 
 // promiseWaitReplacement waits for a new TGT, by a login or by a renewal, and
 // for a new service ticket.
 func promiseWaitReplacement(ctx context.Context, relay *env.KDCProxy, before promiseGrants, since time.Time, what string) error {
-	err := newTicketGranted(ctx, relay, since, 5*time.Second, what, func() bool {
+	tried := func() bool { return askedTGT(relay) > before.asked }
+	err := newTicketGranted(ctx, relay, since, 5*time.Second, what, tried, func() bool {
 		now := promiseGranted(relay)
 		return now.tgts > before.tgts && now.services > before.services
 	})
@@ -1719,7 +1729,8 @@ func runPromiseBreaker16RefreshLimit(ctx context.Context, cc *CaseContext) error
 		return nil
 	}
 	waitRefresh := func(label string, prevTGS, prevService int) error {
-		if err := newTicketGranted(ctx, relay, time.Now(), 3*time.Second, label, func() bool {
+		tried := func() bool { return relay.DistinctTGSRequests() > prevTGS }
+		if err := newTicketGranted(ctx, relay, time.Now(), 3*time.Second, label, tried, func() bool {
 			return relay.DistinctTGSRequests() > prevTGS && relay.ServiceGranted() > prevService
 		}); err != nil {
 			return fmt.Errorf("%w; a proxy that does not refresh after a 407 is caught here (distinct TGS %d->%d, service granted %d->%d)",
@@ -2000,7 +2011,8 @@ func runPromiseBreaker16POST407(ctx context.Context, cc *CaseContext) error {
 	if posts != 1 {
 		return fmt.Errorf("POST meeting a 407 reached upstream %d time(s), want exactly 1 (non-CONNECT requests are never retried)", posts)
 	}
-	if err := newTicketGranted(ctx, relay, tPost, 3*time.Second, "refresh at relay after POST 407", func() bool {
+	tried := func() bool { return relay.DistinctTGSRequests() > baseTGS }
+	if err := newTicketGranted(ctx, relay, tPost, 3*time.Second, "refresh at relay after POST 407", tried, func() bool {
 		return relay.DistinctTGSRequests() > baseTGS && relay.ServiceGranted() > baseService
 	}); err != nil {
 		return fmt.Errorf("%w; a proxy that does not refresh after a POST 407 is caught here (distinct TGS %d->%d, service granted %d->%d)",

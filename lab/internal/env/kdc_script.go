@@ -94,6 +94,8 @@ func HoldPort(port int) (release func(), err error) {
 	if err != nil {
 		return nil, err
 	}
+	// Old connections of others may still have the port in TIME_WAIT.
+	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
 	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}}); err != nil {
 		_ = syscall.Close(fd)
 		return nil, err
