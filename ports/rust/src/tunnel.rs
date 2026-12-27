@@ -1,8 +1,10 @@
 //! The byte relay behind a CONNECT, and its idle timeout.
 
+use socket2::SockRef;
 use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -99,12 +101,24 @@ impl Activity {
 }
 
 impl<S: Socket> Socket for Tracked<S> {
+    fn tcp(&self) -> Option<&TcpStream> {
+        self.inner.tcp()
+    }
+    fn tls12(&self) -> bool {
+        self.inner.tls12()
+    }
     fn socket(&self) -> Option<&TcpStream> {
         self.inner.socket()
     }
 }
 
 impl<S: Socket> Socket for Prefixed<S> {
+    fn tcp(&self) -> Option<&TcpStream> {
+        self.inner.tcp()
+    }
+    fn tls12(&self) -> bool {
+        self.inner.tls12()
+    }
     fn socket(&self) -> Option<&TcpStream> {
         self.inner.socket().filter(|_| self.prefix.is_empty())
     }
@@ -244,6 +258,8 @@ pub enum End {
 struct Flow {
     /// The side that the bytes go to.
     to: Side,
+    fault: Side,
+    sent: u64,
     /// Bytes that were read, but that the other side has not taken yet.
     waiting: BytesMut,
     unflushed: bool,
@@ -265,9 +281,18 @@ enum Stage {
 }
 
 impl Flow {
+    fn from(&self) -> Side {
+        match self.to {
+            Side::Client => Side::Server,
+            Side::Server => Side::Client,
+        }
+    }
+
     fn new(to: Side) -> Self {
         Self {
             to,
+            fault: to,
+            sent: 0,
             waiting: BytesMut::new(),
             unflushed: false,
             stage: Stage::Open,
@@ -288,6 +313,7 @@ impl Flow {
         activity: &Activity,
     ) -> Poll<io::Result<()>> {
         while self.stage == Stage::Open {
+            self.fault = self.to;
             ready!(self.poll_waiting(cx, to))?;
             if self.bulk
                 && let (Some(from), Some(to)) = (from.socket(), to.socket())
@@ -295,9 +321,11 @@ impl Flow {
                 ready!(self.poll_splice(cx, from, to, activity))?;
                 continue;
             }
+            self.fault = self.from();
             let read = SCRATCH.with_borrow_mut(|scratch| -> Poll<io::Result<()>> {
                 let mut buf = ReadBuf::new(scratch);
                 ready!(Pin::new(&mut *from).poll_read(cx, &mut buf))?;
+                self.fault = self.to;
                 let mut data = buf.filled();
                 if data.is_empty() {
                     self.stage = Stage::Ending;
@@ -307,7 +335,10 @@ impl Flow {
                     self.unflushed = true;
                     match Pin::new(&mut *to).poll_write(cx, data)? {
                         Poll::Ready(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                        Poll::Ready(count) => data = &data[count..],
+                        Poll::Ready(count) => {
+                            self.sent += count as u64;
+                            data = &data[count..];
+                        }
                         Poll::Pending => {
                             self.waiting = data.into();
                             break;
@@ -317,6 +348,7 @@ impl Flow {
                 Poll::Ready(Ok(()))
             });
             if read?.is_pending() {
+                self.fault = self.to;
                 if self.unflushed {
                     ready!(Pin::new(&mut *to).poll_flush(cx))?;
                     self.unflushed = false;
@@ -325,7 +357,12 @@ impl Flow {
             }
         }
         if self.stage == Stage::Ending {
-            ready!(Pin::new(to).poll_shutdown(cx))?;
+            self.fault = self.to;
+            if to.tls12() {
+                ready!(Pin::new(to).poll_flush(cx))?;
+            } else {
+                ready!(Pin::new(to).poll_shutdown(cx))?;
+            }
             self.stage = Stage::Ended;
         }
         Poll::Ready(Ok(()))
@@ -341,13 +378,17 @@ impl Flow {
     ) -> Poll<io::Result<()>> {
         loop {
             while !self.splice.is_empty() {
+                self.fault = self.to;
                 let put = self.splice.poll_put(cx, to);
                 activity.wrote(self.to, &put);
-                if ready!(put)? == 0 {
+                let n = ready!(put)?;
+                self.sent += n as u64;
+                if n == 0 {
                     return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
                 }
                 activity.touch();
             }
+            self.fault = self.from();
             match self.splice.poll_take(cx, from, usize::MAX) {
                 Poll::Ready(count) => {
                     let Some(count) = count? else {
@@ -383,6 +424,7 @@ impl Flow {
             if count == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
+            self.sent += count as u64;
             self.waiting.advance(count);
         }
         self.waiting = BytesMut::new();
@@ -390,52 +432,239 @@ impl Flow {
     }
 }
 
-/// Relays bytes both ways until both sides have finished, one fails, or the tunnel is idle.
-///
-/// When one side finishes, the other is told and the reverse direction goes on. In every other
-/// case the caller must drop both streams, which closes them.
-pub async fn relay<A, B>(
-    mut client: A,
-    mut server: B,
-    activity: &Activity,
-    idle: Option<Duration>,
-) -> End
+/// The guard owns both counters, including while a cut is draining. Cancellation at
+/// the shutdown deadline drops it just like an ordinary return.
+pub(crate) struct Relay {
+    up: Flow,
+    down: Flow,
+    header: u64,
+    reason: &'static str,
+    peer: Option<(std::net::SocketAddr, String, Option<String>)>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let Some((client, target, upstream)) = &self.peer else {
+            return;
+        };
+        let mut line = crate::log::Line::new(crate::log::Level::Info, "tunnel closed");
+        line.field("client_addr", client);
+        line.field("target", target);
+        if let Some(addr) = upstream {
+            line.field("upstream_addr", addr);
+        }
+        line.field("reason", self.reason);
+        line.field("bytes_up", &self.up.sent);
+        line.field("bytes_down", &self.down.sent.saturating_sub(self.header));
+        if crate::log::enabled(crate::log::Level::Info) {
+            line.emit();
+        }
+    }
+}
+
+/// Keep abortive close armed until both ends have been passed on. In particular,
+/// dropping the task at D must not turn a truncated stream into a clean EOF.
+fn abortive(s: &impl Socket, arm: bool) {
+    if let Some(tcp) = s.tcp() {
+        let _ = SockRef::from(tcp).set_linger(arm.then_some(Duration::ZERO));
+    }
+}
+
+fn acknowledged(tcp: &TcpStream) -> bool {
+    let mut pending: libc::c_int = 0;
+    // SAFETY: TIOCOUTQ writes one int, and tcp is borrowed for the call.
+    let result = unsafe { libc::ioctl(tcp.as_raw_fd(), libc::TIOCOUTQ, &raw mut pending) };
+    result == 0 && pending == 0
+}
+
+trait Peer: AsyncRead + AsyncWrite + Unpin + Socket {}
+impl<S: AsyncRead + AsyncWrite + Unpin + Socket> Peer for S {}
+
+/// Each surviving socket has its own F. After an abort its remaining bytes still
+/// count. After T the only remaining work is to wait for acknowledgements.
+async fn drain(mut peer: impl Peer, flow: &mut Flow, deliver: bool) {
+    if peer.tcp().is_none() {
+        return;
+    }
+    let mut eof = false;
+    let mut tick = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+    let finish = poll_fn(|cx| -> Poll<io::Result<()>> {
+        if !eof {
+            let mut scratch = [0; 8192];
+            let mut buf = ReadBuf::new(&mut scratch);
+            if let Poll::Ready(()) = Pin::new(&mut peer).poll_read(cx, &mut buf)? {
+                eof = buf.filled().is_empty();
+                if !eof {
+                    cx.waker().wake_by_ref();
+                }
+            }
+        }
+        if eof && peer.tls12() {
+            ready!(Pin::new(&mut peer).poll_shutdown(cx))?;
+            abortive(&peer, false);
+            return Poll::Ready(Ok(()));
+        }
+        if deliver {
+            ready!(flow.poll_waiting(cx, &mut peer))?;
+            while !flow.splice.is_empty() {
+                let n = ready!(flow.splice.poll_put(cx, peer.tcp().expect("TCP")))?;
+                if n == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                flow.sent += n as u64;
+            }
+            ready!(Pin::new(&mut peer).poll_flush(cx))?;
+        }
+        if acknowledged(peer.tcp().expect("TCP")) {
+            return Poll::Ready(Ok(()));
+        }
+        if tick.as_mut().poll(cx).is_ready() {
+            tick.as_mut()
+                .reset(Instant::now() + Duration::from_millis(5));
+            let _ = tick.as_mut().poll(cx);
+        }
+        Poll::Pending
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(5), finish).await;
+}
+
+impl Relay {
+    pub(crate) fn new(
+        answer: &[u8],
+        peer: Option<(std::net::SocketAddr, String, Option<String>)>,
+    ) -> Self {
+        let mut down = Flow::new(Side::Client);
+        down.waiting = BytesMut::from(answer);
+        Self {
+            up: Flow::new(Side::Server),
+            down,
+            header: answer.len() as u64,
+            reason: "shutdown",
+            peer,
+        }
+    }
+
+    pub(crate) async fn run<A, B>(
+        &mut self,
+        mut client: A,
+        mut server: B,
+        activity: &Activity,
+        idle: Option<Duration>,
+    ) -> End
+    where
+        A: AsyncRead + AsyncWrite + Unpin + Socket,
+        B: AsyncRead + AsyncWrite + Unpin + Socket,
+    {
+        let (up, down) = (&mut self.up, &mut self.down);
+        abortive(&client, true);
+        abortive(&server, true);
+        let tls12 = server.tls12();
+        let mut down_first = false;
+        activity.touch();
+        let mut probe = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+        let copy = poll_fn(|cx| {
+            // Alternate which flow has first use of tokio's cooperative budget.
+            down_first = !down_first;
+            for turn in [down_first, !down_first] {
+                if turn {
+                    let _ = down
+                        .poll(cx, &mut server, &mut client, activity)
+                        .map_err(|e| (down.fault, e))?;
+                } else if !tls12 || down.stage == Stage::Open {
+                    let _ = up
+                        .poll(cx, &mut client, &mut server, activity)
+                        .map_err(|e| (up.fault, e))?;
+                }
+            }
+            if tls12 && down.stage != Stage::Open {
+                ready!(Pin::new(&mut server).poll_shutdown(cx)).map_err(|e| (Side::Server, e))?;
+                up.stage = Stage::Ended;
+            }
+            if down.stage == Stage::Ended && up.stage == Stage::Ended {
+                return Poll::Ready(Ok(()));
+            }
+            // A blocked destination or an earlier FIN can leave no read pending on
+            // the other socket. Check SO_ERROR in that case, even with T disabled.
+            if (up.blocked() || down.blocked()) && probe.as_mut().poll(cx).is_ready() {
+                for (side, socket) in [(Side::Client, client.tcp()), (Side::Server, server.tcp())] {
+                    if let Some(error) = socket.and_then(|s| s.take_error().ok().flatten()) {
+                        return Poll::Ready(Err((side, error)));
+                    }
+                }
+                probe
+                    .as_mut()
+                    .reset(Instant::now() + Duration::from_millis(25));
+                let _ = probe.as_mut().poll(cx);
+            }
+            Poll::Pending
+        });
+        let result = match idle {
+            None => Some(copy.await),
+            Some(idle) => tokio::select! {
+                biased;
+                result = copy => Some(result),
+                () = activity.wait_until_idle(idle) => None,
+            },
+        };
+        match result {
+            Some(Ok(())) => {
+                self.reason = "completed";
+                abortive(&client, false);
+                abortive(&server, false);
+                drop(server);
+                if tls12 {
+                    crate::session::linger(&mut client).await;
+                }
+                End::Finished
+            }
+            Some(Err((side, error))) => {
+                match side {
+                    Side::Client => {
+                        self.reason = "client_aborted";
+                        drop(client);
+                        drain(server, up, true).await;
+                    }
+                    Side::Server => {
+                        self.reason = "remote_aborted";
+                        drop(server);
+                        drain(client, down, true).await;
+                    }
+                }
+                End::Failed(error)
+            }
+            None => {
+                self.reason = if activity
+                    .stuck
+                    .iter()
+                    .any(|w| w.load(Ordering::Relaxed) != NOT_STUCK)
+                {
+                    "write_timeout"
+                } else {
+                    "idle_timeout"
+                };
+                tokio::join!(drain(server, up, false), drain(client, down, false));
+                End::Idle
+            }
+        }
+    }
+}
+
+impl Flow {
+    fn blocked(&self) -> bool {
+        self.stage != Stage::Open
+            || !self.waiting.is_empty()
+            || !self.splice.is_empty()
+            || self.unflushed
+    }
+}
+
+/// Relays two streams without a CONNECT response or a session log.
+pub async fn relay<A, B>(client: A, server: B, activity: &Activity, idle: Option<Duration>) -> End
 where
     A: AsyncRead + AsyncWrite + Unpin + Socket,
     B: AsyncRead + AsyncWrite + Unpin + Socket,
 {
-    let (mut up, mut down) = (Flow::new(Side::Server), Flow::new(Side::Client));
-    let mut down_first = false;
-    let copy = poll_fn(|cx| {
-        // The first direction can use up what tokio lets a task do in one go, so they take turns.
-        down_first = !down_first;
-        let mut ended = true;
-        for turn in [down_first, !down_first] {
-            let moved = if turn {
-                down.poll(cx, &mut server, &mut client, activity)
-            } else {
-                up.poll(cx, &mut client, &mut server, activity)
-            };
-            ended &= moved?.is_ready();
-        }
-        if ended {
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Pending
-        }
-    });
-    let result = match idle {
-        None => copy.await,
-        Some(idle) => {
-            activity.touch();
-            tokio::select! {
-                result = copy => result,
-                () = activity.wait_until_idle(idle) => return End::Idle,
-            }
-        }
-    };
-    match result {
-        Ok(()) => End::Finished,
-        Err(error) => End::Failed(error),
-    }
+    Relay::new(&[], None)
+        .run(client, server, activity, idle)
+        .await
 }

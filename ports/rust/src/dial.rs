@@ -75,6 +75,15 @@ impl AsyncWrite for Stream {
 }
 
 impl Socket for Stream {
+    fn tcp(&self) -> Option<&TcpStream> {
+        match self {
+            Stream::Plain(s) => s.socket(),
+            Stream::Tls(s) => s.tcp(),
+        }
+    }
+    fn tls12(&self) -> bool {
+        matches!(self, Stream::Tls(s) if s.tls12())
+    }
     fn socket(&self) -> Option<&TcpStream> {
         match self {
             Stream::Plain(stream) => stream.socket(),
@@ -131,6 +140,12 @@ pub struct Dialer {
 type DialError = (ProxyError, io::Error);
 
 impl Dialer {
+    pub fn cap(&mut self, deadline: Option<Instant>) {
+        if let Some(at) = deadline {
+            let left = at.saturating_duration_since(Instant::now());
+            self.timeout = Some(self.timeout.map_or(left, |limit| limit.min(left)));
+        }
+    }
     pub async fn direct(&self, target: &Endpoint) -> Result<Conn, DialError> {
         self.dial(&target.to_string(), None).await
     }

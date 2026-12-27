@@ -11,6 +11,7 @@ use bytes::BytesMut;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use spnego_proxy::dial::Stream;
 use spnego_proxy::splice::Socket;
 use spnego_proxy::tunnel::{Activity, End, Prefixed, Side, Tracked, relay};
 use tokio::io::{
@@ -484,4 +485,111 @@ async fn a_socket_that_breaks_while_splicing_ends_the_tunnel() {
     drop(server);
     assert!(matches!(relay.await.unwrap(), End::Failed(_)));
     sender.await.unwrap();
+}
+
+/// TUNNEL-16: a timeout cuts an open TCP tunnel with a reset on both connections.
+#[tokio::test]
+async fn a_timeout_on_tcp_resets_both_sides() {
+    let (mut client, mut server, relay) = socket_tunnel(Some(IDLE)).await;
+    pass(&mut client, &mut server, b"ping").await;
+    let start = Instant::now();
+    let mut client_rest = Vec::new();
+    let mut server_rest = Vec::new();
+    let (client_end, server_end) = tokio::join!(
+        client.read_to_end(&mut client_rest),
+        server.read_to_end(&mut server_rest)
+    );
+    assert_eq!(
+        client_end.expect_err("the client is reset").kind(),
+        io::ErrorKind::ConnectionReset
+    );
+    assert_eq!(
+        server_end.expect_err("the server is reset").kind(),
+        io::ErrorKind::ConnectionReset
+    );
+    assert!(client_rest.is_empty());
+    assert!(server_rest.is_empty());
+    assert!(start.elapsed() < IDLE + Duration::from_secs(1));
+    assert!(matches!(relay.await.unwrap(), End::Idle));
+}
+
+/// TUNNEL-15: an abort on TCP preserves what the surviving side was sent, then resets it
+/// promptly instead of ending it cleanly or waiting for F.
+#[tokio::test]
+async fn an_abort_on_tcp_resets_the_surviving_peer_promptly() {
+    let (mut client, mut server, relay) = socket_tunnel(None).await;
+    let data = pattern(1 << 16, 13);
+    pass(&mut server, &mut client, &data).await;
+    let start = Instant::now();
+    server.set_zero_linger().unwrap();
+    drop(server);
+    let mut rest = Vec::new();
+    let error = client
+        .read_to_end(&mut rest)
+        .await
+        .expect_err("the surviving side is reset");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    assert!(rest.is_empty());
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(matches!(relay.await.unwrap(), End::Failed(_)));
+}
+
+/// TUNNEL-14: with TLS 1.2 to the upstream, the client's end is not passed on, the answer
+/// still flows, and the upstream's `close_notify` gets a `close_notify` reply and a clean client end.
+#[tokio::test]
+async fn tls12_keeps_the_client_half_close_and_replies_to_upstream_close_notify() {
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(["proxy.test".to_owned()]).unwrap();
+    let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_config = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.der().clone()).unwrap();
+    let client_config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+
+    let (mut client, client_inner) = duplex(1 << 16);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let far = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+    let (far, near) = tokio::join!(far, listener.accept());
+    let far = far.unwrap();
+    let near = near.unwrap().0;
+    let activity = Arc::new(Activity::new());
+    let connect = TlsConnector::from(Arc::new(client_config)).connect(
+        ServerName::try_from("proxy.test").unwrap(),
+        Tracked::new(near, Side::Server, Arc::clone(&activity)),
+    );
+    let accept = TlsAcceptor::from(Arc::new(server_config)).accept(far);
+    let (near, server) = tokio::join!(connect, accept);
+    let near = near.expect("the handshake works");
+    let mut server = server.expect("the handshake works");
+    let relay = tokio::spawn(async move {
+        let client = Tracked::new(client_inner, Side::Client, Arc::clone(&activity));
+        let server = Stream::Tls(Box::new(near));
+        relay(client, server, &activity, None).await
+    });
+
+    pass(&mut client, &mut server, b"question").await;
+    client.shutdown().await.unwrap();
+    let mut byte = [0_u8; 1];
+    assert!(
+        tokio::time::timeout(IDLE * 5, server.read(&mut byte))
+            .await
+            .is_err(),
+        "the client's end reached the TLS 1.2 upstream"
+    );
+    assert!(!relay.is_finished());
+    pass(&mut server, &mut client, b"answer").await;
+    server.shutdown().await.unwrap();
+    assert_ended(&mut server).await;
+    assert_ended(&mut client).await;
+    assert!(matches!(relay.await.unwrap(), End::Finished));
 }
