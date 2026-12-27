@@ -9,6 +9,28 @@ The last change before those measurements could only take one kind of report awa
 it, all runs of `traceref` without a fault and every tunnel run that had such a report were made again. The
 other tunnel runs are from one commit earlier.
 
+## A slow reader in seed 9602
+
+In tunnel 283 the client had read 1,090,344 bytes when the kernel probe
+at 567.981 ms showed 1,702,112 received and 1,617,416 passed on. The
+client reset at 1,814.387 ms. Rechecking the 55 events from the printed
+record reproduced the rejection of byte 1,507,328 under TUNNEL-12.
+The revised check clears that byte. The record remains undecided for
+byte 2,097,152. No probe showed when the proxy had it. The record
+does not explain the delay at the client.
+
+The control with the counter held at 1,507,327 fails. A later sample
+of the input queue cannot restart the wait. TUNNEL-14 still waits for
+the receiver to read the last byte before timing the end of sending.
+A byte count cannot show that a FIN was sent.
+
+With no known differences allowed the reference passed all 314 tunnel
+scenarios on seed 9602. On seed 1 the judge caught `nothing` in scenario
+5, `lose-held` in 12 and `count-held` in 22 twice each. Two runs of 18
+missed `inject`. All five runs of 154 caught it under TUNNEL-11 and 20.
+After excluding probes taken after release, the full seed passed again
+and one more run of each of 5, 12, 22 and 154 caught its fault.
+
 ## Request and startup decisions
 
 HTTP-10 moves `minus-drain` from the historical table below to the

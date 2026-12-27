@@ -688,7 +688,7 @@ func (tl *timeline) refusal(limitF time.Duration) []Finding {
 	return append(out, f)
 }
 
-// delivery: bytes and ends come through while the receiver reads (TUNNEL-12, 14).
+// delivery: the proxy passes on bytes and ends while the receiver reads (TUNNEL-12, 14).
 func (tl *timeline) delivery(dir string) []Finding {
 	to := tl.receiver(dir)
 	if to == "" || tl.paused[to] {
@@ -718,7 +718,7 @@ func (tl *timeline) delivery(dir string) []Finding {
 			slack = time.Duration(s.Off) * time.Second / (32 << 20)
 		}
 		total, last = s.Off, sent
-		text, got := fmt.Sprintf("byte %d %s arrives while its receiver reads", s.Off, dir), arrived(s.Off)
+		text, got := fmt.Sprintf("byte %d %s is passed on while its receiver reads", s.Off, dir), arrived(s.Off)
 		// Only what the proxy has received can be late. A byte that lies in its TCP
 		// must be received some time.
 		base, shown := max(sent, open), false
@@ -729,6 +729,20 @@ func (tl *timeline) delivery(dir string) []Finding {
 			text += ", for it lies in the proxy's TCP"
 		}
 		f := tl.demand("TUNNEL-12", text, base, got, until, slack)
+		// The proxy has met TUNNEL-12 once its TCP accepts the byte.
+		// Keep watching a pending read for the content and count checks.
+		// Only replace a late or missing read with earlier kernel evidence.
+		if f.Verdict == Rejected || f.Verdict == Undecided {
+			for _, p := range tl.probes {
+				if until != 0 && p.T > until {
+					break // the duty had already ended
+				}
+				if p.Dir == dir && p.Num >= s.Off {
+					f = tl.demand("TUNNEL-12", text, base, earliest(got, p.T), until, slack)
+					break
+				}
+			}
+		}
 		if f.Verdict == Rejected && !shown {
 			f.Verdict = Undecided
 			f.Text += ", and nothing shows when the proxy had it"
@@ -746,6 +760,8 @@ func (tl *timeline) delivery(dir string) []Finding {
 	}
 	base := max(end, open, last)
 	if total > 0 {
+		// TUNNEL-14 is undecidable until the receiver has read all
+		// preceding bytes. A probe cannot stand in for that read or a FIN.
 		t := arrived(total)
 		if t == 0 {
 			return out
@@ -765,19 +781,21 @@ func (tl *timeline) delivery(dir string) []Finding {
 
 // taken returns when the proxy's TCP, or the proxy itself, surely had a byte.
 func (tl *timeline) taken(dir string, off int64, how string) time.Duration {
+	var first time.Duration
 	for _, e := range tl.took {
 		if e.Dir == dir && e.Off >= off && e.Text == how {
-			return e.T
+			first = e.T
+			break
 		}
 	}
 	if how == "read" {
 		for _, p := range tl.probes {
 			if p.Dir == dir && p.Off >= off {
-				return p.T
+				return earliest(first, p.T)
 			}
 		}
 	}
-	return 0
+	return first
 }
 
 func rank(v string) int {
