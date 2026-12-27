@@ -17,12 +17,22 @@ fuzz_target!(|data: &[u8]| {
     // No CR, LF or NUL may survive anywhere that is copied to the next server.
     let clean = |bytes: &[u8]| !bytes.iter().any(|b| b"\r\n\0".contains(b));
     assert!(clean(&head.method) && clean(head.authority.as_str().as_bytes()));
-    // Path and query are the end of the received target, octet for octet.
-    let sent: Vec<_> = raw.splitn(3, |&b| b == b' ').collect();
-    assert!(sent[1].iter().all(|&b| b > b' ' && b != 0x7F));
+    // Path and query are what follows the authority, octet for octet.
+    let sent = raw.splitn(3, |&b| b == b' ').nth(1).expect("a target");
+    assert!(sent.iter().all(|&b| b > b' ' && b != 0x7F));
     if let Target::Resource { path, .. } = &head.target {
-        let made = path.strip_prefix(b"/").unwrap_or(path);
-        assert!(sent[1].ends_with(path) || (sent[1].ends_with(made) && !made.starts_with(b"/")));
+        let rest: &[u8] = match sent.windows(3).position(|part| part == b"://") {
+            _ if sent == b"*" => &[],
+            Some(at) if sent[0] != b'/' => {
+                let rest = &sent[at + 3..];
+                let end = rest.iter().position(|b| b"/?".contains(b));
+                &rest[end.unwrap_or(rest.len())..]
+            }
+            _ => sent,
+        };
+        let bare = !rest.starts_with(b"/") && (!rest.is_empty() || *head.method != *b"OPTIONS");
+        let added: &[u8] = if bare { b"/" } else { b"" };
+        assert_eq!(*path, [added, rest].concat());
     }
     for field in head.fields.iter() {
         assert!(clean(field.name) && clean(field.value) && !field.name.is_empty());

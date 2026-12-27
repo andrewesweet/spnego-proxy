@@ -291,6 +291,8 @@ fn octets_that_do_not_belong_in_a_request_line_are_refused() {
     ] {
         refused(format!("{line}\r\nHost: a.test\r\n\r\n").as_bytes());
     }
+    // Any two octets in place of the line end.
+    refused(b"GET / HTTP/1.1XYHost: a.test\r\n\r\n");
 }
 
 /// HTTP-17. Every head has 1 MiB, and what follows it does not count.
