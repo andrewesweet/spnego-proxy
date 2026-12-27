@@ -146,7 +146,7 @@ func (s *ClientSession) nextDirectRequest(conn net.Conn, upstreamReader interfac
 		if errors.Is(rerr, errSessionShutdown) {
 			slog.Debug("shutdown, closing idle noproxy connection", "target", target, "client_addr", s.clientAddr)
 		} else {
-			slog.Debug("noproxy keep-alive loop ended", "error", rerr, "target", target, "iter", iter, "client_addr", s.clientAddr)
+			slog.Debug("noproxy keep-alive loop ended", "error", requestReadLogError(rerr), "target", target, "iter", iter, "client_addr", s.clientAddr)
 		}
 		return nil, false
 	}

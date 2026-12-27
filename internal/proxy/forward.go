@@ -56,7 +56,7 @@ func (s *ClientSession) validateRequest(req *http.Request) (proceed bool, pe *pr
 	if req.Method == http.MethodConnect {
 		port, ok := connectTargetPort(req.RequestURI)
 		if !ok {
-			slog.Warn("CONNECT target is not host:port", "target", req.RequestURI, "client_addr", s.clientAddr)
+			slog.Warn("CONNECT target is not host:port", "target", targetWithoutUserinfo(req), "client_addr", s.clientAddr)
 			return false, errConnectTargetInvalid
 		}
 		// D4 (RFC 9110 §9.3.6): restrict CONNECT to allowed ports.
@@ -350,11 +350,11 @@ func (s *ClientSession) readNextRequest(iter int) *http.Request {
 	case errors.Is(err, errSessionShutdown):
 		slog.Debug("shutdown, closing idle connection", "iter", iter, "client_addr", s.clientAddr)
 	case iter > 0:
-		slog.Debug("keep-alive loop ended", "error", err, "iter", iter, "client_addr", s.clientAddr)
+		slog.Debug("keep-alive loop ended", "error", requestReadLogError(err), "iter", iter, "client_addr", s.clientAddr)
 	case isExpectedCloseError(err):
-		slog.Debug("client connection closed before request", "error", err, "client_addr", s.clientAddr)
+		slog.Debug("client connection closed before request", "error", requestReadLogError(err), "client_addr", s.clientAddr)
 	default:
-		slog.Error("failed to read request", "error", err, "error_type", errHTTPRequestError.errorType, "client_addr", s.clientAddr)
+		slog.Error("failed to read request", "error", requestReadLogError(err), "error_type", errHTTPRequestError.errorType, "client_addr", s.clientAddr)
 		writeHTTPError(s.conn, errHTTPRequestError)
 	}
 	return nil
@@ -385,7 +385,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 	}
 	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
 
-	slog.Debug("proxy request", "method", req.Method, "uri", req.RequestURI, "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia), "iter", iter)
+	slog.Debug("proxy request", "method", req.Method, "uri", targetWithoutUserinfo(req), "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia), "iter", iter)
 	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.proxyConn, req, func() error {
 		keepEmptyOptionsPath(req, true)
 		return req.WriteProxy(s.proxyConn)
@@ -432,7 +432,7 @@ func (s *ClientSession) tunnelViaUpstream(req *http.Request) {
 	defer func() { _ = proxyConn.Close() }()
 	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
 
-	slog.Debug("proxy request", "method", req.Method, "uri", req.RequestURI, "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia))
+	slog.Debug("proxy request", "method", req.Method, "uri", targetWithoutUserinfo(req), "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia))
 	if err := req.WriteProxy(proxyConn); err != nil {
 		slog.Error("failed to write request to proxy", "error", err, "error_type", errConnectionTerminated.errorType, "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "method", req.Method, "host", req.Host)
 		writeHTTPError(s.conn, errConnectionTerminated)
