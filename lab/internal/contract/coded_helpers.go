@@ -337,16 +337,24 @@ type connectTimeoutAddr struct {
 // startConnectTimeoutAddr creates the listener and fills its queue until a
 // fresh dial times out, which checks the address is really silent first.
 func startConnectTimeoutAddr() (*connectTimeoutAddr, error) {
-	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	return silentLoopback(false)
+}
+
+func silentLoopback(ipv6 bool) (*connectTimeoutAddr, error) {
+	family := syscall.AF_INET
+	var sa syscall.Sockaddr = &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}
+	if ipv6 {
+		family = syscall.AF_INET6
+		sa = &syscall.SockaddrInet6{Addr: [16]byte{15: 1}}
+	}
+	fd, err := syscall.Socket(family, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("blackhole socket: %w", err)
 	}
-	syscall.CloseOnExec(fd)
 	fail := func(err error) (*connectTimeoutAddr, error) {
 		_ = syscall.Close(fd)
 		return nil, err
 	}
-	sa := &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}
 	if err := syscall.Bind(fd, sa); err != nil {
 		return fail(fmt.Errorf("blackhole bind: %w", err))
 	}
@@ -357,8 +365,12 @@ func startConnectTimeoutAddr() (*connectTimeoutAddr, error) {
 	if err != nil {
 		return fail(fmt.Errorf("blackhole getsockname: %w", err))
 	}
-	port := got.(*syscall.SockaddrInet4).Port
-	b := &connectTimeoutAddr{addr: fmt.Sprintf("127.0.0.1:%d", port), fd: fd}
+	b := &connectTimeoutAddr{fd: fd}
+	if ipv6 {
+		b.addr = net.JoinHostPort("::1", fmt.Sprint(got.(*syscall.SockaddrInet6).Port))
+	} else {
+		b.addr = net.JoinHostPort(net.IPv4(127, 0, 0, 1).String(), fmt.Sprint(got.(*syscall.SockaddrInet4).Port))
+	}
 	for range 32 {
 		conn, err := net.DialTimeout("tcp", b.addr, 120*time.Millisecond)
 		if err == nil {

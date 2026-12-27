@@ -1,10 +1,14 @@
 # Checking the referee
 
+See [contract v2.3](LIBRARIES.md) for the 34 library cases, their controls
+and the limits of the observations. The table now has 367 expected failures
+and 2,898 expected passes.
+
 ## Authenticated connections and authenticator times
 
 The [version one audit](AUDIT.md) added five verdicts for `repeat-time`.
 It also added `keepalive-2-open-breaker` and the fault `reuse-refused`.
-The table now has 324 expected failures and 2,184 expected passes.
+The table then had 324 expected failures and 2,184 expected passes.
 
 The first GET authenticates. Both tickets expire. In another session
 one failed login opens the breaker. After the password is corrected a

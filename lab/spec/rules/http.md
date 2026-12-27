@@ -123,7 +123,8 @@ still stream. A complete malformed head gets 400 even after a good request.
 **Reading:** Operators need the same diagnosis for the same failed connection.
 **Rule:** Before a final answer, other methods use the same status and
 `Proxy-Status` as CONNECT for name lookup, routing, connection and TLS
-failures. Apply both TUNNEL-6 tables for those causes. DNS timeout gives
+failures. On both routes apply [LIBRARY-8](library.md) to lookup and address
+fallback within one C. Apply both TUNNEL-6 tables for those causes. DNS timeout gives
 504 `dns_timeout`, failed lookup gives 502 `dns_error`, no route gives
 502 `destination_ip_unroutable`. TLS alert, certificate and protocol errors
 give 502 with their respective types. The CONNECT setup clock does not apply.

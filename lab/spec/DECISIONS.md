@@ -81,3 +81,11 @@ TLS, and the 503 of TUNNEL T3. Together they make the release a major version.
 
 T1 changes what a client sees after a cut: a reset in place of an ordinary end. It is released as a
 fix, because the ordinary end told the client that a cut stream was whole.
+
+## Library behaviour in contract v2.3
+
+All three ports must meet [LIBRARY-1 to 8](rules/library.md).
+[The catalogue mapping](../contract/LIBRARIES.md) distinguishes the P0
+certificate rejections and trust replacement from the P1 cases.
+For an empty service type list one successful login is allowed. An empty
+login type list permits no AS request. Both require a local diagnostic.

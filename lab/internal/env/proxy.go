@@ -308,6 +308,9 @@ func StartProxy(ctx context.Context, bin string, k *KDC, upstream string, l Limi
 
 	fail := func(err error) (*Proxy, error) {
 		_ = p.Stop()
+		if code, waitErr := p.Wait(0); code == 1 && waitErr != nil {
+			err = errors.Join(err, waitErr)
+		}
 		msg := strings.TrimSpace(string(outBuf.Bytes()))
 		if msg != "" {
 			return nil, fmt.Errorf("%w: %s", err, msg)

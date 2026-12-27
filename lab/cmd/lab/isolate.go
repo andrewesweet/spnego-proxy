@@ -25,10 +25,11 @@ var isolated = map[string]bool{
 }
 
 const (
-	netEnv     = "LAB_NET" // "host" skips isolation; the lab sets "private" for the inner process
-	capNetAdm  = 12
-	siocgflags = 0x8913
-	siocsflags = 0x8914
+	netEnv         = "LAB_NET" // "host" skips isolation; the lab sets "private" for the inner process
+	capBindService = 10
+	capNetAdm      = 12
+	siocgflags     = 0x8913
+	siocsflags     = 0x8914
 )
 
 // isolate reports done=true when it ran the command in an inner process and
@@ -63,7 +64,7 @@ func isolate(args []string) (code int, done bool) {
 		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET,
 		UidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getuid(), HostID: os.Getuid(), Size: 1}},
 		GidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getgid(), HostID: os.Getgid(), Size: 1}},
-		AmbientCaps: []uintptr{capNetAdm},
+		AmbientCaps: []uintptr{capNetAdm, capBindService}, // private DNS on port 53
 		Pdeathsig:   syscall.SIGTERM,
 	}
 	// A terminal's Ctrl-C reaches the inner process directly.

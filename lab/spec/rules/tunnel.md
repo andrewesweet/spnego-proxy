@@ -328,6 +328,8 @@ nothing about the wait for a place, which has its own limit (TUNNEL-19).
 - Always: a refusal of an admitted request that the proxy makes itself has a cause in the table,
   with the status and the `Proxy-Status` in its row. The table does not limit the upstream's
   refusal.
+- Apply [LIBRARY-8](library.md) to lookup and address fallback on both routes.
+  All addresses together have one C.
 - Always: C and R are causes only when they have passed in full. R runs only while the proxy needs
   the next byte from the upstream proxy and holds no part of a refusal. It starts anew when the
   whole CONNECT is passed on, with every byte received, and when the proxy has passed on what it
@@ -377,8 +379,8 @@ the 407. If S passes while the proxy waits for two things at once, such as a tok
 type of either is right. If S passes while the request waits in a Kerberos attempt, the request leaves
 the attempt like a client that left. The attempt goes on for the others (BREAKER-3).
 
-**Freedom:** The body, and further parameters of `Proxy-Status`. Which address of a name is tried, in
-which order, and which failure is named if they fail differently. All addresses together have one C.
+**Freedom:** The body, and further parameters of `Proxy-Status`. Address order within LIBRARY-8,
+and which failure is named if addresses fail differently.
 `alert-id` and `alert-message` beside `tls_alert_received`. Two types are
 right in these cases. A certificate that cannot be decoded, one that is missing, and a signature in the
 handshake that does not fit the certificate: `tls_certificate_error` or `tls_protocol_error`. A

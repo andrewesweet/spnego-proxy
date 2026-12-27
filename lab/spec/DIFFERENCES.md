@@ -64,3 +64,9 @@ The decisions apply equally to Go, Rust and Blood.
 A rule leaves a choice free, and the product has made it: exact error bodies, `Connection: close` on
 CONNECT refusals, no second try of a plain request after a 407, and at most 16 MiB of growth under a stalled
 reader.
+
+## Library behaviour in contract v2.3
+
+[FEAT-RULE-50 to 59](../contract/LIBRARIES.md) cover the new
+[requirements](rules/library.md). TUNNEL-6 and HTTP-6 still permit
+address ordering. They now require fallback within the same deadline.
