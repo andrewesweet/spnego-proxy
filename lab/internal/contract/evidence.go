@@ -112,3 +112,55 @@ func newTicketGranted(ctx context.Context, relay *env.KDCProxy, since time.Time,
 	}
 	return nil
 }
+
+// fileSettled is how long a change of the password file must be old before a
+// case judges by it. Within 1 s both values are accepted (BREAKER-1, 5).
+const fileSettled = 1200 * time.Millisecond
+
+// probeRoom is how long before the last moment that is provably too early a
+// case sends its probe.
+const probeRoom = 300 * time.Millisecond
+
+// provablyEarly returns a function for what a proxy did wrong before a time. If
+// the time has passed when the case sees it, the case was too slow to know.
+func provablyEarly(limit time.Time) func(error) error {
+	return provablyEarlyAt(limit, time.Now)
+}
+
+// provablyEarlyAt does the same for something that has a time of its own.
+func provablyEarlyAt(limit time.Time, seen func() time.Time) func(error) error {
+	return func(err error) error {
+		if late := seen().Sub(limit); late > 0 {
+			return notMeasured("%w; but this was %s after the last moment that the case can judge", err, late.Round(time.Millisecond))
+		}
+		return err
+	}
+}
+
+// twoTransmissions checks a CONNECT that met a 407: the upstream must have got
+// it exactly twice, for the same target, and with two tokens (TUNNEL-4, 7).
+func twoTransmissions(book *tokenBook, reqs []*Message, target, what string) ([2]verifier.Token, error) {
+	var tokens [2]verifier.Token
+	n := 0
+	for _, r := range reqs {
+		if r.Method != "CONNECT" {
+			continue
+		}
+		n++
+		if n > len(tokens) {
+			continue
+		}
+		if !ptSameTarget(r.Target, target) {
+			return tokens, fmt.Errorf("%s: transmission %d has the target %q, want %q", what, n, r.Target, target)
+		}
+		t, err := book.read(r.Joined("Proxy-Authorization"), fmt.Sprintf("%s: transmission %d", what, n))
+		if err != nil {
+			return tokens, err
+		}
+		tokens[n-1] = t
+	}
+	if n != len(tokens) {
+		return tokens, fmt.Errorf("%s: reached the upstream %d time(s), want 2 (the first try and one second try with a new token)", what, n)
+	}
+	return tokens, nil
+}

@@ -11,7 +11,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,20 +21,6 @@ import (
 
 // Round-two rule cases (FEAT-RULE-16 to FEAT-RULE-23). Refusal statuses and
 // Proxy-Status types outside the TUNNEL tables are not judged.
-
-func r2ProofASLines(k *env.KDC) (int, error) {
-	data, err := os.ReadFile(filepath.Join(k.Dir, "kdc.log"))
-	if err != nil {
-		return 0, err
-	}
-	n := 0
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.Contains(line, "AS_REQ") && !strings.Contains(line, "NEEDED_PREAUTH") {
-			n++
-		}
-	}
-	return n, nil
-}
 
 // BREAKER-4 and BREAKER-5:
 //
@@ -70,11 +55,12 @@ func runRuleBreaker16EmptyPassword(ctx context.Context, cc *CaseContext) error {
 
 func r2EmptyPasswordVariant(ctx context.Context, cc *CaseContext, label, content string, missing bool) error {
 	const threshold, cooldown = 2, 5 * time.Second
-	k, err := startFreshKDC(ctx)
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -101,10 +87,9 @@ func r2EmptyPasswordVariant(ctx context.Context, cc *CaseContext, label, content
 		if err := os.Remove(pw); err != nil {
 			return err
 		}
-	}
-	baseProof, err := r2ProofASLines(k)
-	if err != nil {
-		return err
+		if err := sleepCtx(ctx, fileSettled); err != nil {
+			return err
+		}
 	}
 	for i := 1; i <= threshold+2; i++ {
 		m, err := breakerRequest(ctx, p, fmt.Sprintf("%s request %d", label, i))
@@ -114,17 +99,11 @@ func r2EmptyPasswordVariant(ctx context.Context, cc *CaseContext, label, content
 		if err := breakerRefusal(m, up, 0, fmt.Sprintf("%s request %d", label, i)); err != nil {
 			return err
 		}
-		if err := sleepCtx(ctx, 100*time.Millisecond); err != nil {
-			return err
-		}
-		proofs, err := r2ProofASLines(k)
-		if err != nil {
-			return err
-		}
-		if proofs > baseProof {
-			return fmt.Errorf("%d AS request(s) with a proof were sent while the password value was missing (%s); KDC log: %s",
-				proofs-baseProof, label, k.LogTail(8))
-		}
+	}
+	// A login is barred without a value, so nothing is sent, not even an AS
+	// request without a proof.
+	if err := silentKDC(ctx, relay, kdcCount{}, label+": requests while the password is missing"); err != nil {
+		return err
 	}
 	if len(up.Requests()) != 0 {
 		return fmt.Errorf("upstream received %d request(s) while no password was configured", len(up.Requests()))
@@ -145,14 +124,8 @@ func r2EmptyPasswordVariant(ctx context.Context, cc *CaseContext, label, content
 		return fmt.Errorf("corrected password took %s to log in and forward, want at once without waiting for C=%s (missing/empty file requests must not count toward the breaker)",
 			elapsed.Round(time.Millisecond), cooldown)
 	}
-	proofs, err := r2ProofASLines(k)
-	if err != nil {
-		return err
-	}
-	if proofs <= baseProof {
-		return fmt.Errorf("corrected password did not log in at the KDC (no proof AS request); KDC tail: %s", k.LogTail(8))
-	}
-	return nil
+	_, err = oneLogin(relay, kdcCount{}, label+": corrected password")
+	return err
 }
 
 // ---------------------------------------------------------------------------

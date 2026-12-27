@@ -43,6 +43,7 @@ type KDCProxy struct {
 	mu              sync.Mutex
 	closed          bool // no connection is registered any more
 	asked           []kdcExchange
+	lastProof       time.Time
 	conns           map[net.Conn]struct{}
 	asSeen          map[string]bool
 	tgsSeen         map[string]bool
@@ -158,6 +159,13 @@ func (p *KDCProxy) SetDropProofAnswers(on bool) { p.dropProof.Store(on) }
 
 // ProofRequests is the number of AS requests carrying a proof seen so far.
 func (p *KDCProxy) ProofRequests() int { return int(p.proofReqs.Load()) }
+
+// LastProof is when the last AS request with a proof arrived.
+func (p *KDCProxy) LastProof() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastProof
+}
 
 // RenewRequests is the number of TGS renewal requests seen so far.
 func (p *KDCProxy) RenewRequests() int { return int(p.renewReqs.Load()) }
@@ -301,6 +309,9 @@ func (p *KDCProxy) noteRequest(body []byte, renew, proof bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	key := string(body)
+	if proof {
+		p.lastProof = time.Now()
+	}
 	if proof && !p.proofSeen[key] {
 		p.proofSeen[key] = true
 		p.proofDistinct++
