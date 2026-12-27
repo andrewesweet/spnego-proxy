@@ -539,7 +539,8 @@ impl Network {
             } else {
                 (remaining / count).min(Duration::from_secs(3))
             };
-            let mut tcp = match timeout(share, host.connect())
+            let end = tokio::time::Instant::now() + share;
+            let mut tcp = match tokio::time::timeout_at(end, host.connect(end))
                 .await
                 .unwrap_or_else(|e| Err(e.into()))
             {

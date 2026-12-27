@@ -21,8 +21,8 @@ pub(super) enum Host {
 }
 
 impl Host {
-    pub(super) async fn connect(&self) -> io::Result<TcpStream> {
-        match self {
+    pub(super) async fn connect(&self, deadline: tokio::time::Instant) -> io::Result<TcpStream> {
+        let addresses: Vec<_> = match self {
             Self::Listed(host) => {
                 let address = if let Ok(ip) = host.parse::<IpAddr>() {
                     SocketAddr::new(ip, 88).to_string()
@@ -31,14 +31,14 @@ impl Host {
                 } else {
                     format!("{host}:88")
                 };
-                TcpStream::connect(address).await
+                tokio::net::lookup_host(address).await?.collect()
             }
             Self::Srv(resolver, target, port) => {
                 let answer = resolver.lookup_host(target).await?;
-                let addresses: Vec<_> = answer.port_iter(*port).collect();
-                TcpStream::connect(addresses.as_slice()).await
+                answer.port_iter(*port).collect()
             }
-        }
+        };
+        crate::dial::connect_tcp(Some(deadline), &addresses).await
     }
 }
 

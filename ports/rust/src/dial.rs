@@ -3,6 +3,7 @@
 use std::fs;
 use std::future::poll_fn;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -156,7 +157,7 @@ impl Dialer {
 
     async fn dial(&self, address: &str, tls: Option<&Tls>) -> Result<Conn, DialError> {
         let deadline = self.timeout.map(|limit| Instant::now() + limit);
-        let stream = if let Ok(addr) = address.parse::<std::net::SocketAddr>() {
+        let stream = if let Ok(addr) = address.parse::<SocketAddr>() {
             connect(deadline, &[addr]).await?
         } else {
             let addresses = within(deadline, tokio::net::lookup_host(address))
@@ -225,22 +226,51 @@ async fn within<T>(
     }
 }
 
+/// Reserve time for every remaining address, including the other family.
+/// A refusal leaves the unused share for later addresses. With no deadline
+/// each socket uses the system TCP timeout.
+pub(crate) async fn connect_tcp(
+    deadline: Option<Instant>,
+    addresses: &[SocketAddr],
+) -> io::Result<TcpStream> {
+    try_addresses(deadline, addresses, TcpStream::connect).await
+}
+
+async fn try_addresses<T, F: Future<Output = io::Result<T>>>(
+    deadline: Option<Instant>,
+    mut addresses: &[SocketAddr],
+    mut dial: impl FnMut(SocketAddr) -> F,
+) -> io::Result<T> {
+    let mut last = io::ErrorKind::NotFound.into();
+    while let Some((&address, rest)) = addresses.split_first() {
+        let end = deadline.map(|at| {
+            let now = Instant::now();
+            let count = u32::try_from(addresses.len()).unwrap_or(u32::MAX);
+            now + at.saturating_duration_since(now) / count
+        });
+        match within(end, dial(address)).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = error,
+        }
+        addresses = rest;
+    }
+    Err(last)
+}
+
 async fn connect(
     deadline: Option<Instant>,
-    addresses: &[std::net::SocketAddr],
+    addresses: &[SocketAddr],
 ) -> Result<TcpStream, DialError> {
-    within(deadline, TcpStream::connect(addresses))
-        .await
-        .map_err(|e| {
-            let cause = match e.kind() {
-                io::ErrorKind::TimedOut => ProxyError::ConnectionTimeout,
-                io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable => {
-                    ProxyError::Unroutable
-                }
-                _ => ProxyError::ConnectionRefused,
-            };
-            (cause, e)
-        })
+    connect_tcp(deadline, addresses).await.map_err(|e| {
+        let cause = match e.kind() {
+            io::ErrorKind::TimedOut => ProxyError::ConnectionTimeout,
+            io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable => {
+                ProxyError::Unroutable
+            }
+            _ => ProxyError::ConnectionRefused,
+        };
+        (cause, e)
+    })
 }
 
 /// The upstream proxy: its address, and how to speak TLS to it.
@@ -352,5 +382,61 @@ impl ServerCertVerifier for AcceptAnyCertificate {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_address_leaves_time_for_the_other_family() {
+        let v4 = SocketAddr::from(([127, 0, 0, 1], 88));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 88));
+        for pair in [[v4, v6], [v6, v4]] {
+            let start = Instant::now();
+            let result = try_addresses(
+                Some(start + Duration::from_secs(4)),
+                &pair,
+                |addr| async move {
+                    if addr == pair[0] {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(addr)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, pair[1]);
+            assert_eq!(start.elapsed(), Duration::from_secs(2));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_spends_no_time_and_silent_addresses_share_the_deadline() {
+        let first = SocketAddr::from(([127, 0, 0, 1], 1));
+        let next = SocketAddr::from(([127, 0, 0, 1], 2));
+        let start = Instant::now();
+        let mut calls = Vec::new();
+        let result = try_addresses(
+            Some(start + Duration::from_secs(6)),
+            &[first, next, next],
+            |addr| {
+                calls.push(start.elapsed());
+                async move {
+                    if addr == first {
+                        return Err::<(), _>(io::ErrorKind::ConnectionRefused.into());
+                    }
+                    std::future::pending().await
+                }
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            calls,
+            [Duration::ZERO, Duration::ZERO, Duration::from_secs(3)]
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(6));
     }
 }
