@@ -1,6 +1,7 @@
 mod common;
 
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{
@@ -17,7 +18,6 @@ const NEGOTIATION_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nSPNE
 const BREAKER_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nToken acquisition is temporarily disabled after repeated failures (circuit breaker open).\n\nSuggested action: The proxy will automatically retry after a cooldown period. Check Kerberos credentials and the KDC. Run 'klist' to verify ticket status.\n";
 const OTHER_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nThe proxy failed to acquire a SPNEGO authentication token.\n\nSuggested action: Check Kerberos credentials. Run 'klist' to verify a valid ticket exists, or 'kinit' to obtain a new one.\n";
 const REJECTED_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nThe upstream proxy rejected this proxy's Kerberos authentication.\n\nSuggested action: Check that this account may use the upstream proxy and that -spn names its Kerberos service. The upstream answered 407.\n";
-const MISMATCHED_TARGET_BODY: &str = "spnego-proxy error: http_request_denied\n\nPipelined request is incompatible with the existing direct connection.\n\nSuggested action: Open a new connection to the proxy and retry.\n";
 
 fn empty_ok() -> Vec<u8> {
     b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()
@@ -192,8 +192,10 @@ async fn second_request_for_unmatched_host_after_direct_goes_upstream() {
     drop(client);
 }
 
+/// HTTP-8. A CONNECT after a direct exchange chooses its route afresh and opens a new connection,
+/// even when it names the same destination.
 #[tokio::test]
-async fn connect_for_same_host_on_used_direct_connection_is_refused() {
+async fn connect_after_a_direct_request_opens_a_fresh_connection_for_the_tunnel() {
     let target = spawn_server(|_| empty_ok()).await;
     let upstream = spawn_server(|_| empty_ok()).await;
     let (tokens, _) = ok_tokens("tok");
@@ -202,31 +204,35 @@ async fn connect_for_same_host_on_used_direct_connection_is_refused() {
     let proxy = RunningProxy::start(cfg).await;
     let mut client = Wire::connect(proxy.addr).await;
     let authority = target.addr.to_string();
-    let get = format!("GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    let pipeline = format!(
+        "GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\n\r\n\
+         CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"
+    );
     client
-        .write_all(get.as_bytes())
+        .write_all(pipeline.as_bytes())
         .await
-        .expect("send direct GET");
+        .expect("send pipelined GET and CONNECT");
     let first = read_response(&mut client).await;
     assert_eq!(first.status(), 200);
-
-    let connect = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
-    client
-        .write_all(connect.as_bytes())
+    let tunnel_head = client
+        .read_head_bytes()
         .await
-        .expect("send CONNECT on used direct connection");
-    let second = read_response(&mut client).await;
-    assert_eq!(second.status(), 400);
-    assert_eq!(
-        second.header("Proxy-Status"),
-        Some("spnego-proxy; error=http_request_denied")
-    );
-    assert_eq!(
-        String::from_utf8(second.body).expect("error body is UTF-8"),
-        MISMATCHED_TARGET_BODY
-    );
-    assert_eq!(target.connection_count(), 1);
-    assert_eq!(target.request_count(), 1);
+        .expect("read CONNECT response head");
+    let tunnel_head = parse_head(&tunnel_head);
+    assert_eq!(tunnel_head.status(), 200);
+
+    let through = format!("GET /through-tunnel HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    client
+        .write_all(through.as_bytes())
+        .await
+        .expect("send request through tunnel");
+    let response = read_response(&mut client).await;
+    assert_eq!(response.status(), 200);
+
+    assert_eq!(target.connection_count(), 2);
+    assert_eq!(target.request_count(), 2);
+    assert_eq!(target.requests()[0].target(), "/");
+    assert_eq!(target.requests()[1].target(), "/through-tunnel");
     assert_eq!(upstream.connection_count(), 0);
     drop(client);
 }
@@ -826,5 +832,122 @@ async fn bytes_after_a_large_response_never_answer_the_next_request() {
             .await
             .expect("send request");
         assert_eq!(read_response(&mut client).await.body.len(), expected);
+    }
+}
+
+/// HTTP-14. A loop error does not spoil the pipelined request behind it.
+#[tokio::test]
+async fn a_pipelined_request_after_a_loop_error_gets_its_own_answer() {
+    let upstream = spawn_server(|_| empty_ok()).await;
+    let (tokens, _) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(upstream.addr, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    let pipeline = concat!(
+        "GET http://a.example.test/one HTTP/1.1\r\nHost: a.example.test\r\n\
+         Via: 1.1 spnego-proxy-test\r\n\r\n",
+        "GET http://b.example.test/two HTTP/1.1\r\nHost: b.example.test\r\n\r\n",
+    );
+    client
+        .write_all(pipeline.as_bytes())
+        .await
+        .expect("send pipelined requests");
+    let first = read_response(&mut client).await;
+    assert_eq!(first.status(), 502);
+    assert_eq!(
+        first.header("Proxy-Status"),
+        Some("spnego-proxy; error=proxy_loop_detected")
+    );
+    assert_eq!(first.header("Connection"), None);
+    let second = read_response(&mut client).await;
+    assert_eq!(second.status(), 200);
+    assert_eq!(upstream.request_count(), 1);
+    assert_eq!(upstream.requests()[0].target(), "http://b.example.test/two");
+    drop(client);
+}
+
+/// HTTP-14. A complete upload followed by a local error keeps the next pipelined request clean.
+#[tokio::test]
+async fn a_pipelined_request_after_a_complete_upload_error_is_answered_in_order() {
+    for body in [
+        "Content-Length: 8\r\n\r\nbody-one",
+        "Transfer-Encoding: chunked\r\n\r\n8\r\nbody-one\r\n0\r\n\r\n",
+    ] {
+        let seen = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let record = Arc::clone(&seen);
+        let upstream = scripted(move |number, mut wire| {
+            let record = Arc::clone(&record);
+            async move {
+                let head_bytes = wire.read_head_bytes().await.expect("upstream head");
+                let head = parse_head(&head_bytes);
+                let mut forwarded = Vec::new();
+                if let Some(length) = head.header("Content-Length") {
+                    let length: usize = length.parse().expect("numeric length");
+                    forwarded = wire.read_exact(length).await.expect("fixed body");
+                } else if head.header("Transfer-Encoding").is_some() {
+                    loop {
+                        let byte = wire.read_exact(1).await.expect("chunk byte");
+                        forwarded.push(byte[0]);
+                        if forwarded.ends_with(b"0\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+                record
+                    .lock()
+                    .expect("record lock")
+                    .push((head.target().to_owned(), forwarded));
+                if number == 1 {
+                    let _ = wire.write_all(b"NOT HTTP\r\n\r\n").await;
+                } else {
+                    let _ = wire
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecond",
+                        )
+                        .await;
+                }
+            }
+        })
+        .await;
+        let (tokens, _) = ok_tokens("tok");
+        let proxy = RunningProxy::start(config(upstream, tokens)).await;
+        let mut client = Wire::connect(proxy.addr).await;
+        let pipeline = format!(
+            "POST http://example.test/first HTTP/1.1\r\nHost: example.test\r\n{body}\
+             GET http://example.test/second HTTP/1.1\r\nHost: example.test\r\n\r\n"
+        );
+        client
+            .write_all(pipeline.as_bytes())
+            .await
+            .expect("send pipeline");
+        let first = read_response(&mut client).await;
+        assert_eq!(first.status(), 502, "{body}");
+        assert_eq!(
+            first.header("Proxy-Status"),
+            Some("spnego-proxy; error=http_protocol_error"),
+            "{body}"
+        );
+        assert_eq!(first.header("Connection"), None, "{body}");
+        let second = read_response(&mut client).await;
+        assert_eq!(second.status(), 200, "{body}");
+        assert_eq!(second.body, b"second", "{body}");
+
+        let recorded = seen.lock().expect("record lock").clone();
+        assert_eq!(recorded.len(), 2, "{body}");
+        assert_eq!(recorded[0].0, "http://example.test/first", "{body}");
+        assert!(
+            recorded[0]
+                .1
+                .windows(b"body-one".len())
+                .any(|window| window == b"body-one"),
+            "{body}: {:?}",
+            String::from_utf8_lossy(&recorded[0].1)
+        );
+        assert!(
+            !recorded[0].1.windows(4).any(|window| window == b"GET "),
+            "{body}"
+        );
+        assert_eq!(recorded[1].0, "http://example.test/second", "{body}");
+        assert!(recorded[1].1.is_empty(), "{body}");
+        drop(client);
     }
 }

@@ -80,35 +80,130 @@ async fn a_request_without_one_valid_host_gets_400_and_goes_nowhere() {
     }
 }
 
-/// FEAT-KEEPALIVE-3.
+/// HTTP-1. The head budget includes every octet through the final CRLF.
 #[tokio::test]
-async fn a_later_request_gets_a_400_if_it_is_malformed_and_silence_if_it_never_arrives() {
+async fn a_request_head_is_served_at_one_mebibyte_and_refused_above_the_tolerance() {
+    const LIMIT: usize = 1024 * 1024;
+    const TOLERANCE: usize = 8 * 1024;
+    let route = route(false, ok).await;
+    let prefix = "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\nX-Pad: ";
+    let suffix = "\r\n\r\n";
+    let head = format!(
+        "{prefix}{}{suffix}",
+        "a".repeat(LIMIT - prefix.len() - suffix.len())
+    );
+    assert_eq!(head.len(), LIMIT);
+    let mut client = Wire::connect(route.proxy.addr).await;
+    client
+        .write_all(head.as_bytes())
+        .await
+        .expect("send limit head");
+    let answer = read_response(&mut client).await;
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.body, b"ok");
+    assert_eq!(route.server.request_count(), 1);
+    drop(client);
+
+    let before = route.server.connection_count();
+    let line = "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\nX-Pad: ";
+    let over = format!("{line}{}", "a".repeat(LIMIT + TOLERANCE + 1 - line.len()));
+    assert_eq!(over.len(), LIMIT + TOLERANCE + 1);
+    let mut client = Wire::connect(route.proxy.addr).await;
+    let _ = client.write_all(over.as_bytes()).await;
+    let answer = read_response(&mut client).await;
+    assert_eq!(answer.status(), 431);
+    assert_eq!(
+        answer.header("Proxy-Status"),
+        Some("spnego-proxy; error=http_request_error")
+    );
+    assert_eq!(answer.header("Connection"), Some("close"));
+    assert_eq!(route.server.connection_count(), before);
+    drop(client);
+
+    let line = "GET http://a.test/";
+    let unfinished = format!("{line}{}", "a".repeat(LIMIT + TOLERANCE + 1 - line.len()));
+    assert_eq!(unfinished.len(), LIMIT + TOLERANCE + 1);
+    let mut client = Wire::connect(route.proxy.addr).await;
+    let _ = client.write_all(unfinished.as_bytes()).await;
+    let answer = read_response(&mut client).await;
+    assert_eq!(answer.status(), 414);
+    assert_eq!(
+        answer.header("Proxy-Status"),
+        Some("spnego-proxy; error=http_request_error")
+    );
+    assert_eq!(answer.header("Connection"), Some("close"));
+    assert_eq!(route.server.connection_count(), before);
+    drop(client);
+}
+
+/// HTTP-4 and HTTP-9. Bare LF is accepted on every response line and CRLF is sent to the client.
+#[tokio::test]
+async fn responses_with_bare_lf_line_ends_are_relayed_with_crlf() {
+    for direct in [false, true] {
+        let route = route(direct, |head| {
+            if head.target().ends_with("/mixed") {
+                b"HTTP/1.1 200 OK\nContent-Length: 0\r\nX-Mixed: yes\n\n".to_vec()
+            } else {
+                b"HTTP/1.1 103 Early Hints\nX-Hint: yes\n\nHTTP/1.1 200 OK\nContent-Length: 2\nX-Final: yes\n\nok".to_vec()
+            }
+        })
+        .await;
+        let host = &route.host;
+        let mut client = Wire::connect(route.proxy.addr).await;
+        for (path, status) in [("lf", 103), ("lf", 200), ("mixed", 200)] {
+            let request = format!("GET http://{host}/{path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            client.write_all(request.as_bytes()).await.expect("send");
+            let answer = read_response(&mut client).await;
+            assert_eq!(answer.status(), status, "{path}");
+            if status == 103 {
+                assert_eq!(answer.header("X-Hint"), Some("yes"));
+            } else if path == "lf" {
+                assert_eq!(answer.header("X-Final"), Some("yes"));
+                assert_eq!(answer.body, b"ok");
+            } else {
+                assert_eq!(answer.header("X-Mixed"), Some("yes"));
+            }
+        }
+        assert_eq!(route.server.request_count(), 3);
+    }
+}
+
+/// FEAT-KEEPALIVE-3, HTTP-5.
+#[tokio::test]
+async fn a_later_request_gets_400_or_408_and_silence_if_it_never_arrives() {
     let server = spawn_server(ok).await;
     let (tokens, _) = ok_tokens("tok");
     let mut config = config(server.addr, tokens);
     config.read_timeout = Some(Duration::from_millis(200));
     let proxy = RunningProxy::start(config).await;
-    for (later, answered) in [
-        ("NONSENSE\r\n\r\n", true),
-        ("GET http://a.test/ HTTP/1.1\r\n\r\n", true),
-        ("GET http://a.test/ HTTP/1.1\nHost: a.test\n\n", true),
+    for (later, status) in [
+        ("NONSENSE\r\n\r\n", Some(400)),
+        ("GET http://a.test/ HTTP/1.1\r\n\r\n", Some(400)),
+        ("GET http://a.test/ HTTP/1.1\nHost: a.test\n\n", Some(400)),
         (
             "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab",
-            true,
+            Some(400),
         ),
         (
             "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: gzip\r\n\r\nab",
-            true,
+            Some(400),
         ),
-        ("GET http://a.test/ HTTP/1.1\r\nHo", false),
-        ("", false),
+        ("GET http://a.test/ HTTP/1.1\r\nHo", Some(408)),
+        ("", None),
     ] {
         let mut client = Wire::connect(proxy.addr).await;
         let requests = format!("GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n{later}");
         client.write_all(requests.as_bytes()).await.expect("send");
         assert_eq!(read_response(&mut client).await.status(), 200);
-        if answered {
-            assert_eq!(read_response(&mut client).await.status(), 400, "{later:?}");
+        if let Some(status) = status {
+            let answer = read_response(&mut client).await;
+            assert_eq!(answer.status(), status, "{later:?}");
+            assert_eq!(
+                answer.header("Proxy-Status"),
+                Some("spnego-proxy; error=http_request_error"),
+                "{later:?}"
+            );
+            assert_eq!(answer.header("Connection"), Some("close"), "{later:?}");
         }
         let (rest, error) = client.read_to_eof().await;
         assert!(rest.is_empty() && error.is_none(), "{later:?}: {error:?}");
@@ -319,11 +414,158 @@ async fn a_malformed_response_becomes_a_502_on_both_routes() {
                 "{field:?}"
             );
             assert_eq!(answer.header("Injected"), None);
+            // HTTP-14: the request was consumed and no response bytes were sent before the error.
+            assert_eq!(answer.header("Connection"), None, "{field:?}");
         }
     }
 }
 
-/// FEAT-KEEPALIVE-4, with the times of the rule.
+/// HTTP-7. Direct failures name the target; the upstream route keeps its words.
+#[tokio::test]
+async fn direct_errors_name_the_target_and_upstream_errors_keep_their_wording() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind closed port");
+    let closed = listener.local_addr().expect("closed address");
+    drop(listener);
+
+    let (tokens, _) = ok_tokens("tok");
+    let mut direct_config = config(closed, tokens);
+    direct_config.noproxy = NoProxy::parse("127.0.0.1");
+    let direct_proxy = RunningProxy::start(direct_config).await;
+    let mut client = Wire::connect(direct_proxy.addr).await;
+    let request = format!("GET http://{closed}/ HTTP/1.1\r\nHost: {closed}\r\n\r\n");
+    client.write_all(request.as_bytes()).await.expect("send");
+    let answer = read_response(&mut client).await;
+    assert_eq!(answer.status(), 502);
+    assert_eq!(
+        answer.header("Proxy-Status"),
+        Some("spnego-proxy; error=connection_refused")
+    );
+    assert_eq!(answer.header("Connection"), None);
+    let body = String::from_utf8(answer.body).expect("body is UTF-8");
+    assert!(
+        body.contains("The target refused the connection."),
+        "{body}"
+    );
+    assert!(body.contains("Verify the target is running"), "{body}");
+    assert!(!body.contains("upstream proxy"), "{body}");
+    drop(client);
+
+    let (tokens, _) = ok_tokens("tok");
+    let upstream_proxy = RunningProxy::start(config(closed, tokens)).await;
+    let mut client = Wire::connect(upstream_proxy.addr).await;
+    client
+        .write_all(b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .await
+        .expect("send");
+    let answer = read_response(&mut client).await;
+    assert_eq!(answer.status(), 502);
+    assert_eq!(answer.header("Connection"), None);
+    let body = String::from_utf8(answer.body).expect("body is UTF-8");
+    assert!(
+        body.contains("The upstream proxy refused the connection."),
+        "{body}"
+    );
+    drop(client);
+
+    let route = route(true, |_| b"NOT HTTP\r\n\r\n".to_vec()).await;
+    let mut client = Wire::connect(route.proxy.addr).await;
+    let request = format!(
+        "GET http://{}/ HTTP/1.1\r\nHost: {}\r\n\r\n",
+        route.host, route.host
+    );
+    client.write_all(request.as_bytes()).await.expect("send");
+    let answer = read_response(&mut client).await;
+    assert_eq!(answer.status(), 502);
+    assert_eq!(
+        answer.header("Proxy-Status"),
+        Some("spnego-proxy; error=http_protocol_error")
+    );
+    assert_eq!(answer.header("Connection"), None);
+    let body = String::from_utf8(answer.body).expect("body is UTF-8");
+    assert!(
+        body.contains("The target sent a response that could not be parsed as valid HTTP."),
+        "{body}"
+    );
+    assert!(body.contains("misconfigured target"), "{body}");
+    assert!(body.contains("Contact the target administrator."), "{body}");
+    assert!(!body.contains("upstream proxy"), "{body}");
+
+    let route = route(true, |_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n".to_vec()
+    })
+    .await;
+    let mut client = Wire::connect(route.proxy.addr).await;
+    let request = format!(
+        "GET http://{}/ HTTP/1.1\r\nHost: {}\r\n\r\n",
+        route.host, route.host
+    );
+    client.write_all(request.as_bytes()).await.expect("send");
+    let answer = read_response(&mut client).await;
+    assert_eq!(answer.status(), 502);
+    assert_eq!(answer.header("Connection"), None);
+    let body = String::from_utf8(answer.body).expect("body is UTF-8");
+    assert!(
+        body.contains("The upstream proxy sent a response with an invalid Content-Length header."),
+        "{body}"
+    );
+}
+
+/// HTTP-13. A terminal TRACE echoes the received head without fields likely to carry secrets.
+#[tokio::test]
+async fn a_terminal_trace_reflects_the_head_without_sensitive_fields() {
+    let route = route(false, ok).await;
+    let request_line = "TRACE http://a.test/trace?token=shared HTTP/1.1\r\n";
+    let fields = [
+        ("Host: a.test", true),
+        ("Authorization: Bearer shared", false),
+        ("X-Keep: shared", true),
+        ("Proxy-Authorization: Negotiate x", false),
+        ("Cookie: a=b", false),
+        ("X-Token: t", false),
+        ("X-Spaced:   two  spaces ", true),
+        ("Client-Secret: s", false),
+        ("X-Password: p", false),
+        ("X-Session-Id: sid", false),
+        ("X-Key: k", false),
+        ("Cf-Access-Jwt-Assertion: j", false),
+        ("X-Hub-Signature-256: sig", false),
+        ("Via: 1.1 earlier", true),
+        ("Max-Forwards: 0", true),
+    ];
+    let mut request = String::from(request_line);
+    let mut echo = String::from(request_line);
+    for (line, kept) in fields {
+        request.push_str(line);
+        request.push_str("\r\n");
+        if kept {
+            echo.push_str(line);
+            echo.push_str("\r\n");
+        }
+    }
+    request.push_str("\r\n");
+    echo.push_str("\r\n");
+
+    let mut client = Wire::connect(route.proxy.addr).await;
+    client.write_all(request.as_bytes()).await.expect("send");
+    let answer = read_response(&mut client).await;
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.header("Content-Type"), Some("message/http"));
+    assert_eq!(answer.header("Connection"), Some("close"));
+    let expected_length = echo.len().to_string();
+    assert_eq!(
+        answer.header("Content-Length"),
+        Some(expected_length.as_str())
+    );
+    assert_eq!(answer.header("Allow"), None);
+    assert_eq!(answer.header("Via"), None);
+    assert_eq!(answer.header("Proxy-Status"), None);
+    assert_eq!(String::from_utf8(answer.body).expect("echo is UTF-8"), echo);
+    let (rest, error) = client.read_to_eof().await;
+    assert!(rest.is_empty() && error.is_none(), "{error:?}");
+    assert_eq!(route.server.connection_count(), 0);
+}
+
+/// FEAT-KEEPALIVE-4, HTTP-5, with the times of the rule.
 #[tokio::test]
 async fn each_request_has_a_read_timeout_of_its_own() {
     let server = spawn_server(ok).await;
@@ -336,7 +578,20 @@ async fn each_request_has_a_read_timeout_of_its_own() {
     let silent = async {
         let opened = Instant::now();
         let mut client = Wire::connect(proxy.addr).await;
-        assert_eq!(read_response(&mut client).await.status(), 400);
+        let (rest, error) = client.read_to_eof().await;
+        assert!(rest.is_empty() && error.is_none(), "{error:?}");
+        let waited = opened.elapsed();
+        assert!(waited >= Duration::from_millis(400), "{waited:?}");
+        assert!(waited < Duration::from_secs(3), "{waited:?}");
+    };
+    let partial_first = async {
+        let opened = Instant::now();
+        let mut client = Wire::connect(proxy.addr).await;
+        client.write_all(&request[..20]).await.expect("send");
+        let answer = read_response(&mut client).await;
+        assert_eq!(answer.status(), 408);
+        let (rest, error) = client.read_to_eof().await;
+        assert!(rest.is_empty() && error.is_none(), "{error:?}");
         let waited = opened.elapsed();
         assert!(waited >= Duration::from_millis(400), "{waited:?}");
         assert!(waited < Duration::from_secs(3), "{waited:?}");
@@ -356,13 +611,19 @@ async fn each_request_has_a_read_timeout_of_its_own() {
         let answered = Instant::now();
         sleep(Duration::from_millis(300)).await;
         client.write_all(&request[..20]).await.expect("send");
+        let answer = read_response(&mut client).await;
+        assert_eq!(answer.status(), 408);
+        assert_eq!(
+            answer.header("Proxy-Status"),
+            Some("spnego-proxy; error=http_request_error")
+        );
         let (rest, error) = client.read_to_eof().await;
         assert!(rest.is_empty() && error.is_none(), "{error:?}");
         // A second full limit, from the first byte, would end after 800 ms.
         let waited = answered.elapsed();
         assert!(waited < Duration::from_millis(750), "{waited:?}");
     };
-    tokio::join!(silent, later, stalled);
+    tokio::join!(silent, partial_first, later, stalled);
 }
 
 /// STD-C10.
@@ -422,9 +683,10 @@ fn assert_is_now(date: &str) {
     assert_eq!(date.len(), "Tue, 15 Nov 1994 08:12:31 GMT".len());
 }
 
-/// STD-F2 and STD-I5: what a server may not do ends its connection, and the client's with it.
+/// STD-F2, STD-I5 and HTTP-14: what a server may not do gets a local error, and only a CONNECT
+/// refusal closes the client connection.
 #[tokio::test]
-async fn a_server_that_breaks_the_rules_loses_its_connection() {
+async fn a_server_that_breaks_the_rules_gets_a_local_error() {
     for direct in [false, true] {
         for (method, answer) in [
             (
@@ -466,9 +728,23 @@ async fn a_server_that_breaks_the_rules_loses_its_connection() {
             );
             // FEAT-ERRORS-1: HEAD learns the length of the body and does not get it.
             let length: usize = head.header("Content-Length").unwrap().parse().unwrap();
-            let (rest, error) = client.read_to_eof().await;
-            assert!(error.is_none(), "{error:?}");
-            assert_eq!(rest.len(), if method == "HEAD" { 0 } else { length });
+            if method == "CONNECT" {
+                assert_eq!(
+                    head.header("Connection"),
+                    Some("close"),
+                    "{method} {answer}"
+                );
+                let (rest, error) = client.read_to_eof().await;
+                assert!(error.is_none(), "{error:?}");
+                assert_eq!(rest.len(), length);
+            } else {
+                assert_eq!(head.header("Connection"), None, "{method} {answer}");
+                let body = client
+                    .read_exact(if method == "HEAD" { 0 } else { length })
+                    .await
+                    .expect("read local error body");
+                assert_eq!(body.len(), if method == "HEAD" { 0 } else { length });
+            }
         }
     }
 }
@@ -537,7 +813,7 @@ async fn a_refused_head_request_gets_no_body() {
     }
 }
 
-/// STD-J1.
+/// STD-J1 and HTTP-9.
 #[tokio::test]
 async fn every_start_line_sent_on_has_the_version_of_this_proxy() {
     for (direct, connect) in [(false, false), (true, false), (false, true)] {
@@ -556,9 +832,44 @@ async fn every_start_line_sent_on_has_the_version_of_this_proxy() {
         let head = client.read_head_bytes().await.expect("a response head");
         let head = common::parse_head(&head);
         assert!(head.line.starts_with("HTTP/1.1 200 "), "{}", head.line);
-        assert!(head.header("Via").unwrap().starts_with("HTTP/1.0 "));
+        assert!(head.header("Via").unwrap().starts_with("1.0 "));
         let received = &route.server.requests()[0];
         assert!(received.line.ends_with(" HTTP/1.1"), "{}", received.line);
-        assert!(received.header("Via").unwrap().starts_with("HTTP/1.0 "));
+        assert!(received.header("Via").unwrap().starts_with("1.0 "));
+    }
+}
+
+/// HTTP-9. Each direction records the version received in that direction.
+#[tokio::test]
+async fn via_records_the_version_received_in_each_direction() {
+    for direct in [false, true] {
+        for (client_version, response_version) in [("1.1", "1.0"), ("1.0", "1.1")] {
+            let route = route(direct, move |_| {
+                format!("HTTP/{response_version} 200 OK\r\nContent-Length: 0\r\n\r\n").into_bytes()
+            })
+            .await;
+            let host = &route.host;
+            let mut client = Wire::connect(route.proxy.addr).await;
+            let request = if client_version == "1.0" {
+                format!("GET http://{host}/ HTTP/1.0\r\n\r\n")
+            } else {
+                format!("GET http://{host}/ HTTP/1.1\r\nHost: {host}\r\n\r\n")
+            };
+            client.write_all(request.as_bytes()).await.expect("send");
+            let answer = read_response(&mut client).await;
+            assert_eq!(answer.status(), 200);
+            let expected_response_via = format!("{response_version} spnego-proxy-test");
+            assert_eq!(
+                answer.header("Via"),
+                Some(expected_response_via.as_str()),
+                "{direct} {client_version} {response_version}"
+            );
+            let expected_request_via = format!("{client_version} spnego-proxy-test");
+            assert_eq!(
+                route.server.requests()[0].header("Via"),
+                Some(expected_request_via.as_str()),
+                "{direct} {client_version} {response_version}"
+            );
+        }
     }
 }
