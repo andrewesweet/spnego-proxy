@@ -1,6 +1,7 @@
 // Command traceref is a small proxy that keeps the rules of lab/spec/rules, and
-// with -fault breaks one of them on purpose. It exists only to test `lab trace`:
-// the tool must accept it without a fault and reject it with one. It takes the
+// with -fault breaks one of them on purpose. With -variant it keeps them in
+// another way. It exists only to test `lab trace`: the tool must accept it
+// without a fault, whatever the variant, and reject it with one. It takes the
 // flags of the real proxies. It knows CONNECT, and other requests without content.
 package main
 
@@ -45,6 +46,7 @@ var faults = map[string]string{
 	"no-drain":     "TUNNEL-8: closes at once after a refusal",
 	"nothing":      "TUNNEL-12: opens tunnels and moves no byte",
 	"one-loop":     "TUNNEL-12: a blocked write stops the other direction",
+	"hoard":        "TUNNEL-13: takes from the far side what it gets, without a bound",
 	"keep-far":     "TUNNEL-15: waits for R when the client is gone",
 	"outlive":      "TUNNEL-17: does not end at D",
 	"no-dial-time": "TUNNEL-6: no limit for the connection attempt",
@@ -100,17 +102,31 @@ var faults = map[string]string{
 	"plain-again":        "BREAKER-16: sends a GET again after a 407",
 }
 
+// Variants that -variant can choose, and the freedom that each uses.
+var variants = map[string]string{
+	"no-ack":       "TUNNEL-15, 16: cannot ask its TCP for acknowledgements, and waits for F",
+	"no-ack-far":   "TUNNEL-15, 16: the same, but only towards the far side",
+	"early-retire": "BREAKER-6: stops to use each ticket at 5/6 of its lifetime",
+	"short-kdc":    "BREAKER-3: gives a silent KDC up after 350 ms",
+	"slow-kdc":     "BREAKER-3: tries a KDC that it does not reach, or that says nothing, for 11 s",
+	"old-tgt":      "BREAKER-3, 6: goes on with the old TGT when a login or a renewal gets no answer",
+	"udp-copy":     "BREAKER-15: sends a copy of each proof over UDP too, and counts it",
+	"host-upper":   "TUNNEL-4: sends the host in capitals and the port with a leading zero",
+	"late-log":     "TUNNEL-20: writes the line 1.7 s after the end, but before its own",
+}
+
 const (
 	limitF = 5 * time.Second
 	limitB = 64 << 10
 )
 
 type config struct {
-	addr, proxy, noproxy, ports, ca, fault string
-	useTLS                                 bool
-	dial, response, idle, drainTime        time.Duration
-	setup                                  time.Duration
-	maxConns                               int
+	addr, proxy, noproxy, ports, ca, fault, variant string
+
+	useTLS                          bool
+	dial, response, idle, drainTime time.Duration
+	setup                           time.Duration
+	maxConns                        int
 	*auth
 }
 
@@ -118,6 +134,7 @@ type server struct {
 	config
 	tls  *tls.Config
 	stop chan struct{} // closed by the signal to stop
+	dead chan struct{} // closed at D
 	busy sync.WaitGroup
 	cuts sync.Map // clients whose refusal is not whole yet
 
@@ -142,6 +159,7 @@ func main() {
 	fs.DurationVar(&c.setup, "tunnel-setup-timeout", 10*time.Minute, "")
 	fs.IntVar(&c.maxConns, "max-conns", 1024, "")
 	fs.StringVar(&c.fault, "fault", "", "plant this fault")
+	fs.StringVar(&c.variant, "variant", "", "use this freedom of the rules")
 	fs.StringVar(&c.user, "user", "", "")
 	fs.StringVar(&c.realm, "realm", "", "")
 	fs.StringVar(&c.file, "password-file", "", "")
@@ -151,7 +169,6 @@ func main() {
 	fs.DurationVar(&c.c, "cb-timeout", 30*time.Second, "")
 	fs.IntVar(&c.m, "password-tries", 4, "")
 	fs.DurationVar(&c.z, "password-pause", 17*time.Minute, "")
-	fs.BoolVar(&c.auth.goOn, "go-on", false, "go on with an attempt when the KDC gives no answer to a login or a renewal")
 	switch err := fs.Parse(os.Args[1:]); {
 	case errors.Is(err, flag.ErrHelp):
 		return
@@ -166,12 +183,16 @@ func main() {
 		fmt.Fprintln(os.Stderr, "unknown fault", c.fault)
 		os.Exit(2)
 	}
-	c.auth.fault = c.fault
+	if _, ok := variants[c.variant]; c.variant != "" && !ok {
+		fmt.Fprintln(os.Stderr, "unknown variant", c.variant)
+		os.Exit(2)
+	}
+	c.auth.fault, c.auth.variant = c.fault, c.variant
 	if err := c.configure(*conf); err != nil && c.noproxy != "*" {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	s := &server{config: c, stop: make(chan struct{}), log: slog.New(slog.NewJSONHandler(os.Stderr, nil))}
+	s := &server{config: c, stop: make(chan struct{}), dead: make(chan struct{}), log: slog.New(slog.NewJSONHandler(os.Stderr, nil))}
 	if c.maxConns > 0 {
 		s.places = make(chan struct{}, c.maxConns)
 	}
@@ -244,6 +265,7 @@ func (x *exchange) free() {
 // deadline is D: every connection that is left is closed, and that of a cut
 // tunnel is reset.
 func (s *server) deadline() {
+	close(s.dead)
 	s.cuts.Range(func(conn, _ any) bool {
 		_ = conn.(*net.TCPConn).SetLinger(0)
 		return true
@@ -565,10 +587,13 @@ func (x *exchange) read(p *peer) {
 	buf := make([]byte, 32<<10)
 	for {
 		x.mu.Lock()
-		for len(p.held) >= limitB && !p.closed {
+		for len(p.held) >= limitB && !p.closed && !(x.s.fault == "hoard" && p == x.far) {
 			x.cond.Wait()
 		}
 		room := limitB - len(p.held)
+		if x.s.fault == "hoard" && p == x.far {
+			room = len(buf)
+		}
 		x.mu.Unlock()
 		n, err := p.r.Read(buf[:min(len(buf), max(room, 1))])
 		x.mu.Lock()
@@ -913,6 +938,10 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 		}
 	}()
 	x.enter("http_response_timeout")
+	if s.variant == "host-upper" {
+		i := strings.LastIndexByte(asked, ':')
+		asked = strings.ToUpper(asked[:i]) + ":0" + asked[i+1:]
+	}
 	req := "CONNECT " + asked + " HTTP/1.1\r\nHost: " + asked + "\r\n"
 	if s.fault != "bare" {
 		req += "Proxy-Authorization: Negotiate " + base64.StdEncoding.EncodeToString(x.had.token) + "\r\n"
@@ -1178,6 +1207,12 @@ func (x *exchange) tunnel(far *peer, head string) {
 	wg.Go(func() { x.write(far, x.client, head) })
 	x.watch()
 	wg.Wait()
+	if x.s.variant == "late-log" {
+		select {
+		case <-x.s.dead:
+		case <-time.After(1700 * time.Millisecond):
+		}
+	}
 	x.report()
 	close(x.logged)
 	x.s.tunnels.Delete(x)
@@ -1343,7 +1378,8 @@ func (x *exchange) watch() {
 					from.held = nil // found no room, or comes from the side that lives
 				}
 				waits := len(from.held) > 0 || x.busy[i] || p == c && x.head && !x.timed()
-				if !p.closed && (!waits && (p.unsent() == 0 || s.fault == "rash-reset") || now.Sub(x.cut) >= limitF && s.fault != "no-cut-limit") {
+				blind := s.variant == "no-ack" || s.variant == "no-ack-far" && p == f
+				if !p.closed && (!waits && !blind && (p.unsent() == 0 || s.fault == "rash-reset") || now.Sub(x.cut) >= limitF && s.fault != "no-cut-limit") {
 					if s.fault == "cut-end" {
 						p.endWrite()
 						p.close()

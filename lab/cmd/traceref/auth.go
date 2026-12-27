@@ -32,14 +32,17 @@ type ticket struct {
 	renewed bool // presented for renewal
 	served  bool // the KDC has granted a service ticket for it
 	doubted bool // error 31 or 44, and no login since
+	early   bool // it is used only until it is old
 }
 
-func (t *ticket) usable() bool { return t != nil && time.Now().Before(t.end) }
-
-// due reports whether 5/6 of the lifetime have passed.
-func (t *ticket) due() bool {
-	return !t.usable() || !time.Now().Before(t.end.Add(-t.end.Sub(t.start)/6))
+func (t *ticket) usable() bool {
+	return t != nil && time.Now().Before(t.end) && !(t.early && t.old())
 }
+
+// old reports whether 5/6 of the lifetime have passed.
+func (t *ticket) old() bool { return !time.Now().Before(t.end.Add(-t.end.Sub(t.start) / 6)) }
+
+func (t *ticket) due() bool { return !t.usable() || t.old() }
 
 // attempt is one effort to get a service ticket.
 type attempt struct {
@@ -52,15 +55,15 @@ type attempt struct {
 	due     bool
 	mark    int // 1 the KDC has rejected the value, -1 it has accepted it
 	ends    time.Time
-	silent  bool          // the KDC has given no answer, which ends the attempt without -go-on
+	silent  bool          // the KDC has given no answer, which ends the attempt but in the variant old-tgt
 	nobody  chan struct{} // closed when its only request has left, for setup-kills
 }
 
 // auth is the state of BREAKER.
 type auth struct {
-	fault, file, user, realm, spn, kdc string
+	fault, variant, file, user, realm, spn, kdc string
 
-	goOn bool // BREAKER-3 and 6: silence ends only the message, and the attempt does what else it may
+	goOn bool // the variant old-tgt
 
 	n, m     int
 	c, z     time.Duration
@@ -88,6 +91,7 @@ var (
 )
 
 func (a *auth) configure(path string) error {
+	a.goOn = a.variant == "old-tgt"
 	conf, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -550,14 +554,50 @@ func (a *auth) token() []byte {
 // ask sends one message to the KDC and reads its answer. The code is that of an
 // error, or -1 without an answer that can be used.
 func (a *auth) ask(at *attempt, msg []byte, want byte, key []byte, usage uint32, nonce int64) (*ticket, int64) {
+	const patience, pause = 11 * time.Second, 700 * time.Millisecond
+	for start := time.Now(); ; time.Sleep(pause) {
+		t, code := a.askOnce(at, msg, want, key, usage, nonce)
+		if a.variant != "slow-kdc" || !at.silent || time.Since(start) > patience || time.Until(at.ends) < 2*pause {
+			return t, code
+		}
+		if want == krb.TagASRep && key != nil && !a.countCopy(at) {
+			return t, code
+		}
+	}
+}
+
+// countCopy counts one more sending of the proof, if BREAKER-15 allows it.
+func (a *auth) countCopy(at *attempt) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.spent() {
+		return false
+	}
+	a.proofs++
+	at.mine++
+	return true
+}
+
+func (a *auth) askOnce(at *attempt, msg []byte, want byte, key []byte, usage uint32, nonce int64) (*ticket, int64) {
 	select {
 	case <-at.nobody:
 		return nil, -1
 	default:
 	}
-	c, err := net.DialTimeout("tcp", a.kdc, min(5*time.Second, time.Until(at.ends)))
+	limit := 5 * time.Second
+	if a.variant == "short-kdc" {
+		limit = 350 * time.Millisecond
+	}
+	c, err := net.DialTimeout("tcp", a.kdc, min(limit, time.Until(at.ends)))
 	if err != nil {
+		at.silent, at.sent = true, true // BREAKER-8 counts it like a KDC that says nothing
 		return nil, -1
+	}
+	if a.variant == "udp-copy" && want == krb.TagASRep && key != nil && a.countCopy(at) {
+		if u, err := net.Dial("udp", a.kdc); err == nil {
+			defer u.Close()
+			_, _ = u.Write(msg)
+		}
 	}
 	defer c.Close()
 	done := make(chan struct{})
@@ -569,7 +609,7 @@ func (a *auth) ask(at *attempt, msg []byte, want byte, key []byte, usage uint32,
 		case <-done:
 		}
 	}()
-	_ = c.SetDeadline(time.Now().Add(min(5*time.Second, time.Until(at.ends))))
+	_ = c.SetDeadline(time.Now().Add(min(limit, time.Until(at.ends))))
 	at.sent, at.silent = true, true
 	if _, err := c.Write(append(binary.BigEndian.AppendUint32(nil, uint32(len(msg))), msg...)); err != nil {
 		return nil, -1
@@ -603,7 +643,7 @@ func (a *auth) ask(at *attempt, msg []byte, want byte, key []byte, usage uint32,
 		t, _ := time.Parse("20060102150405Z", string(krb.Inside(krb.Field(part, n), 0x18)))
 		return t
 	}
-	t := &ticket{der: bytes.Clone(krb.Field(seq, 5)), key: krb.Inside(krb.Field(krb.Inside(krb.Field(part, 0), 0x30), 1), 0x04), start: when(6), end: when(7)}
+	t := &ticket{der: bytes.Clone(krb.Field(seq, 5)), key: krb.Inside(krb.Field(krb.Inside(krb.Field(part, 0), 0x30), 1), 0x04), start: when(6), end: when(7), early: a.variant == "early-retire"}
 	if t.start.IsZero() {
 		t.start = when(5)
 	}
