@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -19,15 +20,36 @@ const (
 	uriInfo     = uriUser + ":" + uriPassword
 )
 
+const sampleAuthorization = "Example supplied-by-client"
+
 func init() {
+	for _, route := range []string{"direct", "upstream"} {
+		for _, v := range []struct{ name, info string }{
+			{"normal", uriInfo}, {"empty-user", ":" + uriPassword}, {"empty-password", uriUser + ":"}, {"escaped", uriUser + "%40x:" + uriPassword + "%3A"},
+		} {
+			for _, auth := range []bool{false, true} {
+				if !auth && v.name == "normal" {
+					continue
+				}
+				id := "userinfo-" + route + "-" + v.name
+				if auth {
+					id += "-auth"
+				}
+				registerCoded(CodedCase{ID: id, Catalogue: "FEAT-RULE-60", Parallel: true, Catches: "rejects valid user information or changes the supplied Authorization field", Run: func(ctx context.Context, cc *CaseContext) error {
+					return uriTrial(ctx, cc, route, v.info, auth)
+				}})
+			}
+		}
+	}
+
 	for _, route := range []string{"direct", "upstream", "trace", "connect", "connect-no-port", "malformed"} {
 		registerCoded(CodedCase{ID: "userinfo-" + route, Catalogue: "FEAT-RULE-60", Parallel: true,
 			Catches: "passes user information from an HTTP URI to a peer, a terminal echo or a log",
-			Run:     func(ctx context.Context, cc *CaseContext) error { return uriTrial(ctx, cc, route) }})
+			Run:     func(ctx context.Context, cc *CaseContext) error { return uriTrial(ctx, cc, route, uriInfo, false) }})
 	}
 }
 
-func uriTrial(ctx context.Context, cc *CaseContext, route string) error {
+func uriTrial(ctx context.Context, cc *CaseContext, route, info string, auth bool) error {
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -36,6 +58,9 @@ func uriTrial(ctx context.Context, cc *CaseContext, route string) error {
 	flags := []string{"-debug"}
 	host, method := "example.com", "GET"
 	extra := ""
+	if auth {
+		extra = "Authorization: " + sampleAuthorization + "\r\n"
+	}
 	switch route {
 	case "connect", "connect-no-port", "malformed":
 		flags = nil
@@ -57,7 +82,7 @@ func uriTrial(ctx context.Context, cc *CaseContext, route string) error {
 	}
 	defer c.Close()
 	clean := method + " http://" + host + "/test?q=1 HTTP/1.1\r\nHost: " + host + "\r\n" + extra + "Connection: close\r\n\r\n"
-	request := strings.Replace(clean, "http://", "http://"+uriInfo+"@", 1)
+	request := strings.Replace(clean, "http://", "http://"+info+"@", 1)
 	switch route {
 	case "connect":
 		request = "CONNECT " + uriInfo + "@" + host + ":443 HTTP/1.1\r\nHost: " + host + ":443\r\nConnection: close\r\n\r\n"
@@ -81,7 +106,28 @@ func uriTrial(ctx context.Context, cc *CaseContext, route string) error {
 	if _, err := p.Wait(5 * time.Second); err != nil {
 		return err
 	}
-	return judgeURI(route, clean, raw, up.Requests(), p.Stderr())
+	requests := up.Requests()
+	if err := judgeURI(route, clean, raw, requests, p.Stderr()); err != nil {
+		return err
+	}
+	if route == "direct" || route == "upstream" {
+		if !strings.EqualFold(requests[0].Joined("Host"), host) {
+			return errors.New("wrong Host after removing user information")
+		}
+		return checkSuppliedAuth(requests[0], auth)
+	}
+	return nil
+}
+
+func checkSuppliedAuth(r *Message, supplied bool) error {
+	var want []string
+	if supplied {
+		want = []string{sampleAuthorization}
+	}
+	if !slices.Equal(r.Values("Authorization"), want) {
+		return errors.New("Authorization was added, lost, changed or repeated")
+	}
+	return nil
 }
 
 func judgeURI(route, clean string, raw []byte, requests []*Message, logs []byte) error {
@@ -112,7 +158,7 @@ func judgeURI(route, clean string, raw []byte, requests []*Message, logs []byte)
 	if err != nil {
 		return err
 	}
-	if m.StatusCode == 400 {
+	if m.StatusCode == 400 && (strings.HasPrefix(route, "connect") || route == "malformed") {
 		if len(requests) != 0 {
 			return errors.New("forwarded the refused request")
 		}
@@ -122,7 +168,7 @@ func judgeURI(route, clean string, raw []byte, requests []*Message, logs []byte)
 		return fmt.Errorf("want 400 for invalid target, got %d", m.StatusCode)
 	}
 	if m.StatusCode != 200 {
-		return fmt.Errorf("want 400 or a sanitised 200, got %d", m.StatusCode)
+		return fmt.Errorf("want a sanitised 200, got %d", m.StatusCode)
 	}
 	if route == "trace" {
 		if len(requests) != 0 || string(m.Body) != clean || !strings.EqualFold(m.Joined("Content-Type"), "message/http") {

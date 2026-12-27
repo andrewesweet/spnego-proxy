@@ -36,6 +36,8 @@ import (
 
 // Faults that -fault can plant, and the rule that each breaks.
 var faults = map[string]string{
+	"refusal-stale":       "TUNNEL-9: fails to restart F when a blocked refusal makes progress",
+	"refusal-wait":        "TUNNEL-9: never times out a blocked refusal",
 	"fifo-stop":           "TUNNEL-17: waits for a password pipe beyond shutdown",
 	"fifo-block":          "BREAKER-10: waits for a password pipe with a usable ticket",
 	"reset-deadline":      "LIBRARY-4: gives a second server a fresh L",
@@ -1551,8 +1553,16 @@ func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[str
 		fmt.Fprintf(&b, "Content-Length: %d\r\n", left)
 	}
 	b.WriteString("\r\n")
+	first := time.Now()
 	send := func(p []byte) bool {
-		_ = x.client.raw.SetWriteDeadline(time.Now().Add(limitF))
+		end := time.Now().Add(limitF)
+		switch x.s.fault {
+		case "refusal-stale":
+			end = first.Add(limitF)
+		case "refusal-wait":
+			end = time.Time{}
+		}
+		_ = x.client.raw.SetWriteDeadline(end)
 		_, err := x.client.conn.Write(p)
 		return err == nil
 	}

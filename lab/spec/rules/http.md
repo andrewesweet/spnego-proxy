@@ -214,10 +214,15 @@ Disabling one limit leaves the other limits in force.
 | `-response-timeout` | No limit R on waiting for the next response bytes on either route |
 | `-tunnel-setup-timeout` | No limit S from CONNECT admission to its outcome |
 | `-idle-timeout` | No silence or blocked write limit T in an open tunnel |
-| `-keepalive` | Disable TCP keep-alive on both tunnel connections |
+| `-keepalive` | Disable TCP keep-alive on both connections for HTTP and CONNECT |
 | `-drain-timeout` | End the process at the stop signal |
 | `-cb-timeout` | Reject at startup with exit status 1 |
 | `-password-pause` | Reject at startup with exit status 1 |
+
+The README promises a TCP keep-alive period on both connections, for
+HTTP and CONNECT. For a positive period request a probe after that
+much silence and the same interval between unanswered probes, wherever
+the operating system supports those settings. The default is 30 s.
 
 **Freedom:** Diagnostic text unless otherwise promised.
 **Broken by:** Starting with a negative drain time as if it were zero.
@@ -278,8 +283,8 @@ reading, as HTTP-15 explains.
 200 with Content-Type `message/http`. Do not forward it. Echo the received
 request line, field lines and final empty line with their original octets,
 order, spacing, case and CRLF, before local changes. Validate the target
-first. For a target containing user information, HTTP-15 allows a local
-400 instead. Otherwise remove the user information and its delimiter
+first. For a valid target containing user information, HTTP-15 requires
+removing the user information and its delimiter
 from the echoed request line. This is the only change to that line.
 
 Omit an entire field, including any continuation lines, when its name
@@ -359,21 +364,91 @@ promising persistence, or reading another request after an incomplete upload.
 
 ### HTTP-15 Keep user information in the target private
 
-> [RFC 9110 §4.2.4] [...] a recipient SHOULD parse for userinfo and treat its presence as an error [...]
+> [RFC 9110 §4.2.4] Before making use of an "http" or "https" URI reference received from an untrusted source, a recipient SHOULD parse for userinfo and treat its presence as an error; [...]
 
 **Source:** RFC 9110 §§4.2.4 and 9.3.8 and product decision.
-**Level:** SHOULD for rejection in the RFC. MUST for the product alternatives below.
-**Reading:** The authority may contain a password. The recipient of the
-request, an echo and the diagnostic log must never receive it.
-RFC 9110 §9.3.8 discusses sensitive fields in TRACE. Extending that
-protection to the request target is our product decision.
-**Rule:** For every method and route, given an otherwise valid HTTP URI
-with user information in the request target, either answer 400
-`http_request_error` locally or serve the request as if the user information
-and its delimiter were absent. Never forward or echo the user information.
+**Level:** MUST for the product. We depart from the SHOULD for an
+untrusted reference.
+**Reading:** In the product owner's listener trial, wget with
+`--auth-no-challenge` sent both the user information in the target and
+an Authorization field. curl sent a clean target and the field. Refusal
+breaks the wget request. Removing the user information preserves the
+destination without revealing it. Applying the TRACE field guidance
+of RFC 9110 §9.3.8 to the target is our own reading.
+**Rule:** On both routes, for every method except CONNECT, remove the
+user information and its delimiter from an otherwise valid absolute
+HTTP URI. Serve it exactly as if they were absent. Forward a supplied
+Authorization field unchanged. Never create one from the target.
+Never forward or echo the user information.
 Never write it to a log at any level, including debug. This also holds
 for error text and malformed targets. User information in a CONNECT
 authority or a malformed absolute target requires 400 `http_request_error`.
-**Freedom:** The choice above.
+**Freedom:** How to remove user information.
 **Broken by:** Echoing the original target in a terminal TRACE.
 **Undecided:** Nothing.
+
+### HTTP-16 Validate the target before using it
+
+> [RFC 9112 §3.2] Recipients of an invalid request-line SHOULD respond with either a 400 (Bad Request) error or a 301 (Moved Permanently) redirect with the request-target properly encoded.
+
+> [RFC 9112 §3.2.4] The "asterisk-form" of request-target is only used for a server-wide OPTIONS request (Section 9.3.7 of [HTTP]).
+
+**Source:** RFC 9112 §3.2, product decision and the hazard in HTTP-15.
+**Level:** MUST for the product.
+**Reading:** The proxy must know where the authority ends before logging
+or reflecting a target. The product requires a host in absolute form and
+chooses refusal over redirection. A leading double slash in origin form
+is part of the path.
+**Rule:** CONNECT requires authority form under TUNNEL-1 and TUNNEL-2.
+For other methods require origin form starting with a slash, absolute
+form with a host, or a single asterisk for OPTIONS only. Otherwise send
+400 `http_request_error` locally. Never log, forward or echo that target,
+including on terminal TRACE. Preserve an origin path starting with one
+or two slashes, including any at sign. HTTP-15 still governs user
+information in an otherwise valid absolute URI.
+**Freedom:** How to parse the target.
+**Broken by:** Accepting a hostless absolute target because Host is valid.
+**Undecided:** Nothing.
+
+### HTTP-17 Bound each response head
+
+> [RFC 9110 §5.4] HTTP does not place a predefined limit on the length of each field line, field value, or on the length of a header or trailer section as a whole, as described in Section 2.
+
+**Source:** Hazard and product decision. RFC 9110 §5.4 leaves the limit open.
+**Level:** MUST for the product.
+**Reading:** In its client role the proxy can be left waiting for an
+unbounded field. Truncation can change framing. Bound the head as in
+HTTP-1 and decide before passing on its first byte.
+**Rule:** On either route, count received octets from the first byte of
+the status line through the empty line inclusive. Apply a fresh budget
+to every interim and final head including CONNECT. Exclude content and
+tunnel bytes. Accept a valid head through 1 MiB. Above 1 MiB plus 8 KiB
+reject even an unfinished line. Discard the server connection, send
+502 `http_protocol_error` and apply HTTP-14 to the client. An excessive
+agreement never commits a tunnel.
+**Freedom:** Accept or reject within the extra 8 KiB.
+**Broken by:** Charging a final head for a previous 103.
+**Undecided:** Nothing.
+
+### HTTP-18 Read the answer during an upload
+
+> [RFC 9112 §9.5] A client sending a message body SHOULD monitor the network connection for an error response while it is transmitting the request.
+
+**Source:** RFC, deadlock hazard and product decision.
+**Level:** SHOULD in the RFC, MUST for this proxy on both routes.
+**Reading:** The proxy acts as the server's client. If the server refuses
+the upload and stops reading, waiting for the next write can hide the
+answer forever. A successful answer can precede the end of the upload.
+**Rule:** Monitor the server even during a blocked write. On a final 4xx
+or 5xx, stop the upload and relay the error and its body. The existing
+407 handling still applies. With a reading client, forward a complete
+short error within one second of receiving it. R covers gaps in response
+data. Close the server connection. Send Connection: close, end sending
+to the client and drain its input within F so that further upload bytes
+cannot destroy the answer. Stop uploading if the server closes. For a
+2xx or 3xx while the server still reads, deliver both bodies in full.
+The rules for Expect: 100-continue are unchanged.
+**Freedom:** When to relay an early non-error response if both bodies
+complete.
+**Broken by:** Waiting for the entire upload before reading a 413.
+**Undecided:** The observation allows one second of timing tolerance.

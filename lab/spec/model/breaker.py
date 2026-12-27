@@ -466,6 +466,22 @@ checks = {
 }
 expected = {'f_'+f: reason for reason,names in checks.items() for f in names.split()}
 expected['trace_legal']=expected['trace_stopped']=expected['trace_again']=expected['trace_plain']='Unmatched'
+# Small independent clocks and cache model. The witness must reach a
+# successful retry after replacement and issue all four tokens.
+for fault_name, invariant in {
+    'none': 'pass', 'reopen': 'Cooldown', 'wallTimer': 'Cooldown',
+    'staleCache': 'Cache', 'keepUnusable': 'Service', 'skipFailure': 'Service',
+    'noRetry': 'Service', 'highWater': 'Current', 'reuse': 'Distinct',
+    'witness': 'Miss',
+}.items():
+    name='credentials_'+fault_name
+    expected[name]=invariant
+    planted='none' if fault_name=='witness' else fault_name
+    invariants='Cooldown Service Cache Current Distinct'
+    if fault_name=='witness': invariants+=' Miss'
+    cases[name]=('---- MODULE Run ----\nEXTENDS Credentials\n====\n',
+                 f'SPECIFICATION Spec\nCONSTANT Fault = "{planted}"\n'
+                 f'CHECK_DEADLOCK FALSE\nINVARIANT {invariants}\n')
 here=Path(__file__).resolve().parent
 jar=Path(os.environ['TLA2TOOLS']).resolve()
 
@@ -475,7 +491,7 @@ def run(name):
           else expected.get(name,'pass'))
     with TemporaryDirectory() as tmp:
         root=Path(tmp)
-        for file in ['Breaker.tla','Trace.tla']:
+        for file in ['Breaker.tla','Trace.tla','Credentials.tla']:
             shutil.copyfile(here/file,root/file)
         (root/'Run.tla').write_text(mod)
         (root/'Run.cfg').write_text(cfg)

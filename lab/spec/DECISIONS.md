@@ -53,7 +53,12 @@ product owner.
 | HTTP-11 | One JSON line at WARN mentioning `-allowed-ips` by the first exchange. Match the effective bind address, including wildcards. |
 | HTTP-13 | Include `jwt` for identity assertions such as Cf-Access-Jwt-Assertion and `signature` for signed requests such as X-Hub-Signature-256. Neither matches the other seven words. Match names only. |
 | HTTP-14 | When only consumption of a complete body is in doubt, verify the announced choice by reading to the end or obtaining the answer to another request. |
-| HTTP-15 | Reject an HTTP URI with user information locally or remove that information before serving. The rule covers TRACE echoes and all log levels. |
+| HTTP-15 | Remove user information before serving an otherwise valid HTTP URI. Preserve a supplied Authorization field. The rule covers TRACE echoes and all log levels. |
+| HTTP-16 | Check the request target before forwarding, logging or local TRACE. Preserve paths that start with two slashes. |
+| HTTP-17 | Apply a separate 1 MiB limit and 8 KiB tolerance to each response head, including an agreement. |
+| HTTP-18 | Relay a short error within one second during a blocked upload. Preserve both bodies after an early success or redirect. |
+| BREAKER-18 | After startup wait for a complete pipe value across short gaps between writers. Discard partial input at the read limit. |
+| BREAKER-7 to 11 | Test cache replacement where applicable, unusable service grants and clock changes at the native boundaries. |
 | TUNNEL-21 | Less than two per cent of one core for 200 idle tunnels over five seconds. |
 | The flag of TUNNEL T2 | `-tunnel-setup-timeout`, default 10 minutes |
 

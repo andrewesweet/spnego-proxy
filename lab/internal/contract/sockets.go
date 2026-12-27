@@ -15,8 +15,10 @@ const (
 
 // tcpRow is what the kernel says about one socket.
 type tcpRow struct {
-	state  int
-	tx, rx int64 // bytes that are not acknowledged, and bytes that nobody has read
+	state   int
+	timer   byte   // idiag_timer on an established socket
+	expires uint32 // milliseconds until that timer fires
+	tx, rx  int64  // bytes that are not acknowledged, and bytes that nobody has read
 }
 
 // tcpRows returns the sockets between two ports of 127.0.0.1: the one at the port
@@ -99,6 +101,6 @@ func tcpSocket(local, remote int) (*tcpRow, error) {
 		if m[1] == tcpListen {
 			return nil, nil // there is no such connection, so the kernel names the listener
 		}
-		return &tcpRow{state: int(m[1]), rx: int64(order.Uint32(m[56:])), tx: int64(order.Uint32(m[60:]))}, nil
+		return &tcpRow{state: int(m[1]), timer: m[2], expires: order.Uint32(m[52:]), rx: int64(order.Uint32(m[56:])), tx: int64(order.Uint32(m[60:]))}, nil
 	}
 }

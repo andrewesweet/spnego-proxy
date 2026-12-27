@@ -26,6 +26,18 @@
     }
   ],
   "native": {
+    "FEAT-RULE-68": {
+      "run": "cargo test --locked --test contract -- --exact clock_steps",
+      "expect": [
+        "test clock_steps ... ok"
+      ]
+    },
+    "FEAT-RULE-69": {
+      "run": "cargo test --locked --test contract -- --exact unusable_service_key",
+      "expect": [
+        "test unusable_service_key ... ok"
+      ]
+    },
     "FEAT-AUTH-2.native": {
       "run": "out=$(cargo test --locked --test session -- --exact credential_auth_error_answers_with_fixed_body negotiation_auth_error_answers_with_fixed_body breaker_open_auth_error_answers_with_fixed_body other_auth_error_answers_with_fixed_body); rc=$?; printf '%s\\n' \"$out\"; exit \"$rc\"",
       "expect": [

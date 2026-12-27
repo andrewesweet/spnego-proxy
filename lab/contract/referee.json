@@ -229,7 +229,10 @@
       "rule-promise-tunnel-16-idle",
       "rule-promise-tunnel-16-progress"
     ],
+    "refusal-stale": ["rule-refusal-blocked"],
+    "refusal-wait": ["rule-refusal-blocked"],
     "cut-fin": [
+      "rule-refusal-blocked",
       "rule-tunnel-9-refusal-cut"
     ],
     "deadline-fin": [

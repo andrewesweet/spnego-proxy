@@ -11,8 +11,9 @@ func TestUserInformation(t *testing.T) {
 	echo := http234TestTraceAnswer(clean)
 	refused := []byte("HTTP/1.1 400 Bad Request\r\nProxy-Status: spnego-proxy; error=http_request_error\r\nContent-Length: 0\r\n\r\n")
 	for _, route := range []string{"direct", "upstream", "trace", "connect", "connect-no-port", "malformed"} {
-		if err := judgeURI(route, clean, refused, nil, nil); err != nil {
-			t.Fatal(err)
+		invalid := strings.HasPrefix(route, "connect") || route == "malformed"
+		if err := judgeURI(route, clean, refused, nil, nil); (err == nil) != invalid {
+			t.Errorf("%s: 400 got %v, want acceptance only for invalid targets", route, err)
 		}
 		if route == "connect" || route == "connect-no-port" || route == "malformed" {
 			if judgeURI(route, clean, refused, nil, []byte("WARN "+uriPassword)) == nil {
@@ -45,5 +46,50 @@ func TestUserInformation(t *testing.T) {
 		if judgeURI(route, clean, answer, reqs, nil) == nil {
 			t.Errorf("%s accepted user information", route)
 		}
+	}
+}
+
+func TestSuppliedAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		supplied bool
+		values   []string
+		ok       bool
+	}{
+		{false, nil, true}, {true, []string{sampleAuthorization}, true}, {false, []string{"added"}, false}, {true, nil, false}, {true, []string{"changed"}, false}, {true, []string{sampleAuthorization, sampleAuthorization}, false},
+	} {
+		r := new(Message)
+		for _, v := range tc.values {
+			r.Fields = append(r.Fields, HeaderField{"Authorization", v})
+		}
+		if (checkSuppliedAuth(r, tc.supplied) == nil) != tc.ok {
+			t.Errorf("wrong result for %v", tc)
+		}
+	}
+}
+
+func TestTargetForm(t *testing.T) {
+	bad := []byte("HTTP/1.1 400 Bad Request\r\nProxy-Status: spnego-proxy; error=http_request_error\r\nContent-Length: 0\r\n\r\n")
+	ok := []byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+	check := func(target string, raw, logs []byte, rs []*Message) error {
+		return checkTarget(target, "example.com", false, raw, logs, rs)
+	}
+	path := "//" + uriInfo + "@host/"
+	reqs := []*Message{{Method: "GET", Target: "http://example.com" + path, Fields: []HeaderField{{"Host", "example.com"}}}}
+	if check(path, ok, nil, reqs) != nil || check(path[1:], ok, nil, reqs) == nil {
+		t.Error("path comparison")
+	}
+	if checkTarget(path, "example.com", true, ok, nil, reqs) == nil {
+		t.Error("absolute form on direct route")
+	}
+	reqs[0].Target = path
+	if checkTarget(path, "example.com", true, ok, nil, reqs) != nil || check(path, ok, nil, reqs) != nil {
+		t.Error("origin path lost")
+	}
+	reqs[0].Fields[0].Value = "host"
+	if check(path, ok, nil, reqs) == nil {
+		t.Error("authority taken from path")
+	}
+	if check("http:/path", bad, nil, nil) != nil || check("*", ok, nil, nil) == nil || check("*", bad, nil, reqs) == nil || check("http:/path", bad, []byte("http:/path"), nil) == nil {
+		t.Error("invalid target comparison")
 	}
 }

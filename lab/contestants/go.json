@@ -26,6 +26,24 @@
     }
   ],
   "native": {
+    "FEAT-RULE-67": {
+      "run": "go test -count=1 -v -run '^TestContractCacheReplacement$' ./internal/proxy",
+      "expect": [
+        "--- PASS: TestContractCacheReplacement "
+      ]
+    },
+    "FEAT-RULE-68": {
+      "run": "go test -count=1 -v -run '^TestContractClockSteps$' ./internal/proxy",
+      "expect": [
+        "--- PASS: TestContractClockSteps "
+      ]
+    },
+    "FEAT-RULE-69": {
+      "run": "go test -count=1 -v -run '^TestContractUnusableServiceKey$' ./internal/proxy",
+      "expect": [
+        "--- PASS: TestContractUnusableServiceKey "
+      ]
+    },
     "FEAT-RULE-49": {
       "run": "go test -count=1 -v -run '^(TestKDCDiscoveryWithScriptedResolver|TestKDCDiscoverySharesAttemptDeadline|TestSendKDCProofFreeFailsOverFromSilentServer)$' ./internal/proxy",
       "expect": [

@@ -79,6 +79,10 @@ func runNative(args []string) int {
 	slots := make(chan struct{}, *jobs)
 	var wg sync.WaitGroup
 	for i, e := range rules {
+		if reason := e.NotApplicable[*name]; reason != "" {
+			verdicts[i], details[i] = "NOT-APPLICABLE", reason
+			continue
+		}
 		check, ok := c.Native[e.ID]
 		if !ok {
 			verdicts[i] = "NOT-COVERED"
