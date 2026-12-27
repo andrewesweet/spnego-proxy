@@ -127,8 +127,8 @@ and unattended runs.
 | --- | ---: | ---: | ---: |
 | LIBRARY-1 to 3, TLS | 54 | 0 | 2 |
 | LIBRARY-4 to 7, Kerberos | 225 | 6 | 6 |
-| LIBRARY-8, address fallback | 26 | 5 | 2 |
-| README | 34 | 4 | 1 |
+| LIBRARY-8, address fallback and DNS test helper | 170 | 20 | 5 |
+| README | 37 | 2 | 1 |
 
 No new unsafe code, FFI, C or dependencies. No benchmark or part B work.
 
@@ -151,9 +151,10 @@ No new unsafe code, FFI, C or dependencies. No benchmark or part B work.
   attempt still reached the KDC. Realm keys match without case.
 - Go starts its 300 ms fallback delay after lookup. With a 200 ms
   connection limit and a silent first family both routes returned 504.
-  Both now pass the marker test at 200 ms for either the connection
-  or setup limit. Starting both families together can produce an
-  extra TCP connection that closes without an HTTP request.
+  A 1 ns fallback solved that but opened a connection to each of two
+  ready listeners. The revised delay is a quarter of the tighter
+  remaining limit, bounded to 10–250 ms, or 250 ms without a limit.
+  A slow lookup can still leave too little time for fallback.
 
 ### Results
 
@@ -168,12 +169,18 @@ After merging `5afed48`, the full FEAT-RULE-50 to 59 set passed again
 with `LAB_NET` unset. This includes the v2.3.1 cases for a service KDC
 alone at ±90 seconds. No product code changed between the two runs.
 
+After the dial revision in `9a09efb`, the two-listener regression and
+delay tests passed ten times under the race detector. Only one family
+received a connection. Both routes passed FEAT-RULE-57 with a 200 ms
+dial limit and again with a 200 ms setup limit. Lint found no issues.
+All ten library demands passed again with `LAB_NET` unset.
+
 ### Separate release follow-up
 
 The published v1.3.11 Linux amd64 binary returned 502 in all four
 empty-list cases and sent an AS request with no login types. With
 `clockskew = 5` and the service KDC alone 90 seconds ahead or behind,
 it returned 200 in both cases. Both routes also failed the 200 ms dial
-test. The probe omitted the newer
-`-password-tries` option on that binary. Keep these fixes for later
-`fix:` PRs to master, outside the agreed release batch.
+test. The probe omitted the newer `-password-tries` option on that
+binary. Keep these fixes for later `fix:` PRs to master, outside the
+agreed release batch. Use the revised staggered delay for that work.
