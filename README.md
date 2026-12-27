@@ -169,7 +169,8 @@ startup with status 1. Unknown flags or invalid flag syntax exit with status 2.
 The proxy accepts one empty line before a request and requires CRLF in
 request heads. The 1 MiB limit counts the request line, fields and final
 CRLF. A longer request line gets 414 and a longer head gets 431. A request
-with both `Transfer-Encoding` and `Content-Length` gets 400.
+with both `Transfer-Encoding` and `Content-Length` gets 400. An HTTP/1.0
+request with any `Transfer-Encoding` gets 400 and closes.
 
 HTTP/1.1 client connections can carry successive requests, including after
 responses with bodies. HTTP/1.0 connections close after each response.

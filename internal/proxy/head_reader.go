@@ -138,6 +138,11 @@ func (r *headReader) readRequest() (*http.Request, error) {
 		return nil, fmt.Errorf("%w: invalid CONNECT framing", errMalformedRequest)
 	}
 	req, err := http.ReadRequest(r.Reader)
+	// net/http silently drops transfer codings on HTTP/1.0 requests.
+	// Reject the original field before forwarding (RFC 9112 §6.1).
+	if err == nil && !req.ProtoAtLeast(1, 1) && len(removed.transferEncoding) != 0 {
+		return nil, fmt.Errorf("%w: Transfer-Encoding in HTTP/1.0 request", errMalformedRequest)
+	}
 	if err == nil {
 		err = checkHost(req, removed.host)
 	}
