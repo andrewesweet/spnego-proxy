@@ -461,8 +461,9 @@ func breakerClientLeaves(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return fmt.Errorf("the next request: %w", err)
 	}
-	if err := breakerSuccess(m, up, 2, "the next request"); err != nil {
-		return err
+	// Whether the request of the client that left goes upstream is not said.
+	if m.StatusCode != 200 {
+		return fmt.Errorf("the next request: status %d, want 200", m.StatusCode)
 	}
 	return slow(silentKDC(ctx, relay, after, "the request after the login of a client that left"))
 }

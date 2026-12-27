@@ -229,7 +229,9 @@ func (b *blockedTunnel) look() error {
 		return nil
 	}
 	if peer != nil {
-		if passed := own.rx + peer.tx + b.buffered; passed != b.passed {
+		// Behind the end of sending there is only the FIN, which tx counts too.
+		sends := peer.state == tcpEstablished || peer.state == tcpCloseWait
+		if passed := own.rx + peer.tx + b.buffered; sends && passed != b.passed {
 			b.passed, b.moved, b.still = passed, b.sampled, b.looked
 		}
 		b.sampled, b.unacked = before, peer.tx
