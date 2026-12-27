@@ -138,6 +138,11 @@ func (r *headReader) readRequest() (*http.Request, error) {
 		return nil, fmt.Errorf("%w: invalid CONNECT framing", errMalformedRequest)
 	}
 	req, err := http.ReadRequest(r.Reader)
+	// net/http accepts opaque URLs and URLs without an authority.
+	// Reject them before logging, local TRACE or routing (RFC 9112 §3.2).
+	if err == nil && !validRequestTarget(req) {
+		return nil, errMalformedRequest
+	}
 	// net/http silently drops transfer codings on HTTP/1.0 requests.
 	// Reject the original field before forwarding (RFC 9112 §6.1).
 	if err == nil && !req.ProtoAtLeast(1, 1) && len(removed.transferEncoding) != 0 {
