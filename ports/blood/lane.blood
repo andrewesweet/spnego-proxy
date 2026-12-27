@@ -89,6 +89,7 @@ enum TokenEvent {
 }
 
 pub struct NameAsk {
+    due: u64
     lane: u64
     slot: u64
     serial: u64
@@ -140,6 +141,7 @@ pub struct Hub {
     boxes: Vec<Mailbox>
     tokens: std.sync.Channel<TokenEvent>
     names: std.sync.Channel<NameAsk>
+    upstream_names: std.sync.Channel<NameAsk>
     /// One letter from every loop, and after [[Hub.dismiss]] one from every other task.
     pub finished: std.sync.Channel<()>
     /// Open client connections in every loop.
@@ -162,6 +164,7 @@ pub fn Hub.new(move config: Config, move listener: std.os.Fd, move boxes: Vec<Ma
         boxes
         tokens: std.sync.Channel.unbounded()
         names: std.sync.Channel.unbounded()
+        upstream_names: std.sync.Channel.unbounded()
         finished: std.sync.Channel.unbounded()
         active: Atomic.new(0)
         extra: Atomic.new(0)
@@ -185,14 +188,16 @@ pub fn Hub.stop(h: Hub) {
 pub fn Hub.dismiss(h: Hub) {
     let _ = h.tokens.send(.Stop)
     h.names.close()
+    h.upstream_names.close()
 }
 
 pub fn Hub.free(move h: Hub) {
-    let Hub { boxes, tokens, names, finished, backoff, .. } = move h
+    let Hub { boxes, tokens, names, upstream_names, finished, backoff, .. } = move h
     let _ = std.sync.Mutex.into_inner(move backoff)
     free_boxes(move boxes)
     std.sync.Channel.release(move tokens)
     std.sync.Channel.release(move names)
+    std.sync.Channel.release(move upstream_names)
     std.sync.Channel.release(move finished)
 }
 
@@ -296,8 +301,9 @@ fn Guard.request(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, a: Tok
 }
 
 /// Resolves host names, which can block for as long as a name server likes.
-pub fn name_task(hub: Hub) needs { std.sys.Dns } {
-    while (try hub.names.recv()).ok() is .Some(ask) {
+pub fn name_task(hub: Hub, requests: std.sync.Channel<NameAsk>) needs { std.sys.Dns, std.sys.Clock } {
+    while (try requests.recv()).ok() is .Some(ask) {
+        if std.sys.Clock.now() >= ask.due { continue }
         let result: Result<Vec<str>, str> = match try std.sys.Dns.resolve(ask.host) {
             .Ok(found) => .Ok(found),
             .Err(_) => .Err("lookup ${ask.host}: no such host"),
@@ -337,7 +343,9 @@ fn Dialing.idle() -> Dialing {
 }
 
 fn Dialing.failed(mut d: Dialing, reply: Reply, text: str) {
-    if d.failure is .None { d.failure = .Some(DialFailure { reply, text: text.clone() }) }
+    if d.failure is .None || (d.failure is .Some(f) && f.reply is .ConnectionTimeout) {
+        d.failure = .Some(DialFailure { reply, text: text.clone() })
+    }
 }
 
 struct Slot {
@@ -574,7 +582,8 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
             if l.slots[i].live && l.slots[i].session.phase is .Queue && l.promote(hub, i, now) { l.serve(hub, i, now) }
         }
     }
-    if !l.stopping && l.accept_at == NEVER && hub.extra.load(.SeqCst) < 64 { l.watch_listener(hub, true) }
+    let free = hub.config.max_conns == 0 || hub.active.load(.SeqCst) < hub.config.max_conns
+    if !l.stopping && l.accept_at == NEVER && (free || hub.extra.load(.SeqCst) < 64) { l.watch_listener(hub, true) }
     while hub.boxes[l.id].letters.try_recv() is .Ok(mail) {
         match move mail {
             .Token { slot, serial, result, generation, joined, retry_at } => {
@@ -791,9 +800,15 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         l.meet(hub, i, move need, now)
         if !l.slots[i].live { return }
         l.close_retired(i)
+        let before_up = l.slots[i].session.server.passed
+        let before_down = std.num.max(l.slots[i].session.client.passed, l.slots[i].session.head_left)
         let up = flush(mut l.slots[i].session.server)
         let down = flush(mut l.slots[i].session.client)
-        l.slots[i].session.wrote(Taken { server: up, client: down }, now)
+        // A FIN and the 2xx are state changes, but neither is payload.
+        let moved = if l.slots[i].session.phase is .Tunnel {
+            Taken { server: l.slots[i].session.server.passed > before_up, client: l.slots[i].session.client.passed > before_down }
+        } else { Taken { server: up, client: down } }
+        l.slots[i].session.wrote(moved, now)
         if l.slots[i].session.phase is .Cut {
             if l.finish_cut(i, now) {
                 l.close(hub, i, false)
@@ -865,7 +880,8 @@ fn Lane.close(mut l: Lane, hub: Hub, i: u64, reset: bool) needs { std.sys.Net, S
         if old.session.reason.is_empty() { old.session.reason = "shutdown" }
         old.session.client.reset()
         old.session.server.reset()
-    } else if reset || (old.session.answered && old.session.is_connect() && old.session.download.framing is .UntilClose) {
+    } else if reset || (old.session.answered && (old.session.phase is .Exchange || old.session.client.waiting() > 0)
+        && (old.session.download.framing is .UntilClose || !old.session.download.rechunk)) {
         old.session.client.reset()
     }
     Log.event(.Debug, "stop processing request", [attr("client_addr", old.session.peer)])
@@ -958,7 +974,10 @@ fn Lane.dial(mut l: Lane, hub: Hub, i: u64, target: str, now: u64)
     } else {
         let serial = l.next_serial()
         l.slots[i].session.pending = serial
-        let _ = hub.names.send(NameAsk { lane: l.id, slot: i, serial, host: hp.host.clone() })
+        let due = std.num.min(l.slots[i].dialing.due, l.slots[i].session.setup)
+        let ask = NameAsk { lane: l.id, slot: i, serial, host: hp.host.clone(), due }
+        if l.slots[i].session.direct { let _ = hub.names.send(ask) }
+        else { let _ = hub.upstream_names.send(ask) }
     }
 }
 
@@ -1046,7 +1065,7 @@ fn Lane.tcp_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Random
 }
 
 fn Lane.shake(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Random, Sockets, OpenSsl, Log } {
-    let done = l.slots[i].session.server.shake() catch {
+    let done = l.slots[i].session.server.shake(hub.config.secure.verify) catch {
         TlsError { text } => {
             let cause = l.slots[i].session.server.tls_failure
             l.slots[i].session.dial_failed(hub.config, if cause is .ConnectionTerminated { .TlsProtocol } else { cause }, "tls: $text", now)

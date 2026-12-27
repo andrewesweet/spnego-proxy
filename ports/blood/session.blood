@@ -270,7 +270,7 @@ pub fn Session.reads_server(s: Session) -> bool {
 /// How many bytes from the client may go to the server without a look at them.
 /// Both of these ask about a side that the session wants to read from.
 pub fn Session.plain_up(s: Session) -> u64 {
-    if s.client.tls != 0 || s.server.tls != 0 || s.server.broken { return 0 }
+    if !s.server.is_open() || s.client.tls != 0 || s.server.tls != 0 || s.server.broken { return 0 }
     match s.phase {
         .Tunnel => std.u64.MAX,
         .Exchange => s.upload.plain_run(),

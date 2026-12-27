@@ -87,7 +87,7 @@ fn new_rig() -> Rig
     let accepted = false
     for _ in 0..1000 {
         if done && accepted { break }
-        if !done { done = server.shake()? }
+        if !done { done = server.shake(true)? }
         let _ = relay(mut outer, mut inner, READ_SIZE)
         if !accepted { accepted = TestC.accept(peer.tls) == 1 }
         let _ = relay(mut inner, mut outer, READ_SIZE)

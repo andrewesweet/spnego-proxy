@@ -132,9 +132,9 @@ def tls13_silent_timeout(client, tls):
         data = client.recv(4096)
     except socket.timeout as exc:
         raise AssertionError("a silent TLS 1.3 peer held the tunnel past the idle timeout") from exc
-    except OSError:
-        data = b""
-    assert data == b"", data
+    except ConnectionResetError:
+        return
+    raise AssertionError(f"expected a reset at the idle timeout, got {data!r}")
 
 
 def tls13_stopped_reader(client, tls):
@@ -166,12 +166,11 @@ def tls13_stopped_reader(client, tls):
             data = client.recv(4096)
         except (BlockingIOError, InterruptedError):
             continue
-        except OSError:
+        except ConnectionResetError:
             closed = True
             break
         if not data:
-            closed = True
-            break
+            raise AssertionError("stalled upload ended with FIN instead of reset")
         raise AssertionError(f"unexpected tunnel data {data!r}")
     assert blocked, "the path to the stopped TLS reader did not fill"
     assert closed, "a TLS peer that never reads held the tunnel past the idle timeout"

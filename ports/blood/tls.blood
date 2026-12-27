@@ -147,7 +147,7 @@ fn awaited(code: i32) -> u8 {
 }
 
 /// Goes on with the handshake. Answers whether it is complete.
-fn Wire.shake(mut w: Wire) -> bool needs { OpenSsl } fails { TlsError } {
+fn Wire.shake(mut w: Wire, verify: bool) -> bool needs { OpenSsl } fails { TlsError } {
     OpenSsl.forget_errors()
     w.write_waits = 0
     let rc = OpenSsl.connect(w.tls)
@@ -158,7 +158,7 @@ fn Wire.shake(mut w: Wire) -> bool needs { OpenSsl } fails { TlsError } {
     w.write_waits = awaited(OpenSsl.error_of(w.tls, rc))
     if w.write_waits != 0 { return false }
     let verdict = OpenSsl.verify_result(w.tls)
-    w.tls_failure = if verdict != 0 { .TlsCertificate } else { tls_failure(true) }
+    w.tls_failure = if verify && verdict != 0 { .TlsCertificate } else { tls_failure(true) }
     let text = first_error()
     fail TlsError { text: if verdict == 0 { text } else { "$text (verify result $verdict)" } }
 }
@@ -192,7 +192,7 @@ fn Wire.read_tls(mut w: Wire) -> bool needs { OpenSsl } {
         }
         break
     }
-    OpenSsl.bytes_read(bio) != before
+    OpenSsl.bytes_read(bio) != before && (!w.eof || !w.rx.is_empty())
 }
 
 /// Writes what the connection takes, then close_notify when the stream is to
