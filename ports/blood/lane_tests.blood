@@ -32,7 +32,7 @@ fn wire_on(fd: i32) -> Wire {
 }
 
 /// Sends `text` on a plain socket, or with TLS.
-fn say(mut w: Wire, text: str) needs { std.sys.Net, OpenSsl } {
+fn say(mut w: Wire, text: str) needs { std.sys.Net, Sockets, OpenSsl } {
     w.tx.push_str(text)
     let _ = flush(mut w)
 }
@@ -57,7 +57,7 @@ fn anonymous(ctx: u64) needs { OpenSsl, TestC } {
 }
 
 /// Moves up to `most` bytes from one end of the relay to the other.
-fn relay(mut from: Wire, mut to: Wire, most: u64) -> u64 needs { std.sys.Net, OpenSsl } {
+fn relay(mut from: Wire, mut to: Wire, most: u64) -> u64 needs { std.sys.Net, Sockets, OpenSsl } {
     let _ = read_wire(mut from)
     let n = std.num.min(most, from.rx.len())
     to.tx.push_bytes(from.rx.view_range(0, n))
@@ -68,6 +68,7 @@ fn relay(mut from: Wire, mut to: Wire, most: u64) -> u64 needs { std.sys.Net, Op
 
 fn new_rig() -> Rig
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, OpenSsl, TestC, Log, std.sys.Clock } fails { std.sys.IoError, TlsError } {
+    let _ = Sockets.on_signal(SIGPIPE, SIG_IGN)
     let (client, client_side) = socket_pair()
     let (outer_fd, server_side) = socket_pair()
     let (peer_fd, inner_fd) = socket_pair()
@@ -126,6 +127,7 @@ fn Rig.is_live(r: Rig) -> bool { r.l.live == 1 }
 fn Rig.end(move r: Rig) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl, Log } {
     let Rig { hub, l, client, peer, inner, outer, .. } = move r
     if !l.stopping { l.abandon(hub) }
+    l.pipes.close()
     std.sys.Poll.close(mut l.poller) ?? ()
     close_wire(client)
     close_wire(peer)
@@ -302,5 +304,183 @@ test "a request that comes before the letter about the end is not admitted" {
         let live = r.is_live()
         r.end()
         assert !asked && !live
+    }
+}
+
+/// Makes the upstream of the tunnel a plain socket, and returns its far end.
+fn Rig.without_tls(mut r: Rig) -> Wire needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, Sockets, OpenSsl, TestC, Log } {
+    let (far, near) = socket_pair()
+    let server = wire_on(near)
+    server.serial = 1001
+    r.l.slots[0].session.retired.push(std.mem.replace(mut r.l.slots[0].session.server, server))
+    r.l.serve(r.hub, 0, 0)
+    wire_on(far)
+}
+
+/// One turn of the loop, unless it would only wait.
+fn Rig.go_on(mut r: Rig)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } {
+    if r.woken() > 0 { r.turn() }
+}
+
+/// `n` bytes in which every place differs from those a few steps away.
+fn pattern(n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        b.push_byte(((i * 31 + i / 251 + i / 65_536) & 255).to_u8())
+    }
+    b
+}
+
+test "bulk data goes through a pipe in order, and the end of the stream after it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        let sent = pattern(1_000_000)
+        r.client.tx.push_bytes(sent)
+        r.client.finish = true
+        let most_held: u64 = 0
+        for step in 0..20_000 {
+            if far.eof { break }
+            let _ = flush(mut r.client)
+            r.go_on()
+            most_held = std.num.max(most_held, r.l.slots[0].session.server.piped)
+            // A slow reader leaves bytes in the pipe between two turns.
+            if step % 7 == 6 { let _ = read_wire(mut far) }
+        }
+        assert far.eof
+        assert far.rx.view_of() == sent.view_of()
+        assert most_held > 0
+        assert r.is_live() && r.l.slots[0].session.server.pipe is .None
+        assert r.l.pipes.open == 1 && r.l.pipes.empty.len() == 1
+        // The other direction is still open.
+        say(mut far, "bye")
+        far.finish = true
+        for _ in 0..RIG_TURNS {
+            if !r.is_live() { break }
+            let _ = flush(mut far)
+            r.go_on()
+        }
+        let _ = read_wire(mut r.client)
+        assert (r.client.rx.to_str() ?? "") == "bye"
+        assert !r.is_live()
+        close_wire(far)
+        r.end()
+    }
+}
+
+test "a lost connection takes the bytes in its pipe with it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.client.tx.push_bytes(pattern(4_000_000))
+        for _ in 0..RIG_TURNS {
+            if r.l.slots[0].session.server.piped > 0 { break }
+            let _ = flush(mut r.client)
+            r.go_on()
+        }
+        assert r.l.slots[0].session.server.piped > 0 && r.l.pipes.open == 1
+        close_wire(far)
+        for _ in 0..RIG_TURNS {
+            if !r.is_live() { break }
+            r.go_on()
+        }
+        assert !r.is_live()
+        assert r.l.pipes.open == 0 && r.l.pipes.empty.is_empty()
+        r.end()
+    }
+}
+
+test "a body goes out before the answer to the next request" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.l.slots[0].session.phase = .Head
+        // The second request is refused, and the client has not read a byte yet.
+        say(mut r.client, "${GET_ONE}GET nonsense HTTP/1.1\r\n\r\n")
+        for _ in 0..RIG_TURNS {
+            if !far.rx.is_empty() { break }
+            r.go_on()
+            let _ = read_wire(mut far)
+        }
+        assert !far.rx.is_empty()
+        let body = pattern(1_500_000)
+        far.tx.push_str("HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\nContent-Length: 1500000\r\n\r\n")
+        far.tx.push_bytes(body)
+        for step in 0..20_000 {
+            if r.client.eof { break }
+            let _ = flush(mut far)
+            r.go_on()
+            assert r.l.slots[0].session.client.piped == 0
+            if step % 7 == 6 { let _ = read_wire(mut r.client) }
+            // The proxy waits a moment for the client to end its side.
+            if r.client.rx.len() > 1_500_000 && r.l.live == 0 { let _ = read_wire(mut r.client) }
+        }
+        assert r.l.pipes.open == 1
+        let start = head_end(r.client.rx.view_of(), 0) ?? 0
+        assert start > 0 && r.client.rx.len() > start + body.len()
+        assert r.client.rx.view_range(start, start + body.len()) == body.view_of()
+        assert std.bytes.starts_with(r.client.rx.view_range(start + body.len(), r.client.rx.len()), "HTTP/1.1 400 ")
+        close_wire(far)
+        r.end()
+    }
+}
+
+test "a server that stops in the middle of a body runs into the timeout while the client reads nothing" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
+        let r = new_rig()?
+        r.hub.config.response_timeout = 100 * MS
+        let far = r.without_tls()
+        r.l.slots[0].session.phase = .Head
+        say(mut r.client, GET_ONE)
+        r.go_on()
+        far.tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 9000000\r\n\r\n")
+        far.tx.push_bytes(pattern(400_000))
+        for _ in 0..RIG_TURNS {
+            let _ = flush(mut far)
+            r.go_on()
+        }
+        assert far.tx.is_empty() && r.l.pipes.open == 1
+        let waiting = r.l.slots[0].session.client.waiting()
+        assert waiting > 0 && waiting < HIGH_WATER
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 101 * MS.to_i64() })
+        r.turn()
+        assert !r.is_live()
+        close_wire(far)
+        r.end()
+    }
+}
+
+test "a client that is quiet stays watched, and one that sends too early does not spin the loop" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.l.slots[0].session.phase = .Head
+        for _ in 0..2 {
+            say(mut r.client, GET_ONE)
+            r.go_on()
+            assert r.l.slots[0].session.phase is .Exchange
+            assert r.l.slots[0].session.client.watched == READ
+            assert r.woken() == 0
+            say(mut far, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            r.go_on()
+            assert r.l.slots[0].session.phase is .Head
+        }
+        // The second of these two has to wait, and is reported once at most.
+        say(mut r.client, "$GET_ONE$GET_ONE")
+        r.go_on()
+        say(mut r.client, GET_ONE)
+        r.go_on()
+        assert r.l.slots[0].session.client.watched == 0
+        assert r.woken() == 0
+        for _ in 0..3 {
+            say(mut far, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            r.go_on()
+            r.go_on()
+        }
+        assert r.l.slots[0].session.phase is .Head
+        assert r.l.slots[0].session.served == 5
+        close_wire(far)
+        r.end()
     }
 }

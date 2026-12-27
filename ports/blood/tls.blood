@@ -32,7 +32,6 @@ pub shareable extern service OpenSsl {
     fn forget_errors() = "ERR_clear_error";
     fn next_error() -> u64 = "ERR_get_error";
     fn error_text(code: u64, mut buf: [u8]) = "ERR_error_string_n";
-    fn on_signal(signal: i32, action: u64) -> u64 = "signal";
 }
 
 const CTRL_MODE: i32 = 33
@@ -46,8 +45,6 @@ const NO_RENEGOTIATION: u64 = 1 << 30
 const WANTS_READ: i32 = 2
 const WANTS_WRITE: i32 = 3
 const CLEAN_END: i32 = 6
-const SIGPIPE: i32 = 13
-const SIG_IGN: u64 = 1
 /// The most plain text in one TLS record.
 const RECORD: u64 = 16384
 
@@ -70,8 +67,6 @@ pub struct TlsError {
 /// Prepares TLS for the life of the process. `ca` is a PEM file; without one
 /// the system's certificates count.
 pub fn Secure.open(name: str, ca: str, verify: bool) -> Secure needs { OpenSsl } fails { TlsError } {
-    // OpenSSL writes with write(2), which raises SIGPIPE on a connection that is gone.
-    let _ = OpenSsl.on_signal(SIGPIPE, SIG_IGN)
     let ctx = OpenSsl.ctx_new(OpenSsl.method())
     if ctx == 0 { fail TlsError { text: first_error() } }
     let _ = OpenSsl.ctx_ctrl(ctx, CTRL_MIN_VERSION, TLS_1_2, 0)

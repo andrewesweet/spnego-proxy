@@ -736,3 +736,18 @@ test "challenges, Allow and conditions pass unchanged" {
     let conditions = "If-None-Match: \"a\", W/\"b\"\r\nIf-Modified-Since: Sat, 26 Dec 2026 00:00:00 GMT\r\nIf-Match: *\r\nIf-Unmodified-Since: x\r\n"
     assert rt_written_request("GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\n$conditions\r\n", rt_onward())?.contains(conditions)
 }
+
+fn http_date(at: std.time.Timestamp) -> str {
+    let out = std.bytes.Bytes.new()
+    push_http_date(at, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "a date is written as the general formatter writes it" {
+    for k in 0..4_000 {
+        let at = std.time.Timestamp { ns: (k * 2_147_483 * 1000 + 951_782_400).to_i64() * 1_000_000 }
+        assert http_date(at) == std.time.format_civil(std.time.at_offset(at, 0), "%a, %d %b %Y %H:%M:%S GMT")
+    }
+    let late = std.time.Timestamp { ns: 4_107_542_399 * SECOND.to_i64() }
+    assert http_date(late) == "Sun, 28 Feb 2100 23:59:59 GMT"
+}

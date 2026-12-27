@@ -6,14 +6,16 @@ Blood 0.0.23. Newest entries last. The final report compares this log with the o
 
 | What | Lines or calls | Why |
 | --- | --- | --- |
-| `krb5_shim.c` | 182 lines, 4 functions | MIT Kerberos hands out structs, macros and pointers to pointers. The shim turns them into an integer handle, two buffers and an error text. |
+| `krb5_shim.c` | 301 lines, 4 functions | MIT Kerberos hands out structs, macros and pointers to pointers. The shim turns them into an integer handle, two buffers and an error text. |
 | `proxy_krb_setup` | 1 call, before any thread starts | It sets `KRB5_CONFIG`; `setenv` is not thread-safe. |
 | `proxy_krb_login`, `_token`, `_free` | 3 calls, one task | One password login, one SPNEGO token, release. |
+| `learn` and `quick_token`, inside the shim | 119 of the lines above, no call from Blood | They build the token from the service ticket at hand instead of setting GSSAPI up for each one. Without a ticket that lasts another minute, GSSAPI does it. |
+| `pipe2`, `splice`, `read` | 3 calls | Bulk data moves between two sockets inside the kernel. `read` takes back what a pipe still holds. |
 | `setsockopt` | 4 calls | Keep-alive times and a reset on close; `std.sys.Net` has neither. |
 | `getpeername` | 1 call | `std.sys.Net.accept_nonblocking` does not return the client's address. |
 | OpenSSL 3, in `tls.blood` | 29 functions, no C of ours | TLS to the upstream proxy. `pkg/tls` is unaudited by its own account. Fifteen calls set up or release a context or connection, five move bytes (`SSL_connect`, `SSL_read`, `SSL_write`, `SSL_shutdown`, `SSL_has_pending`), and the rest read state and error texts. |
 | `BIO_number_read`, `BIO_number_written` | 2 of those 29 | They count bytes on the wire. A half-received TLS record is progress, so it must keep an idle tunnel open (FEAT-TLS-3). |
-| `signal` | 1 call | OpenSSL writes with `write`, which raises SIGPIPE on a closed connection. |
+| `signal` | 1 call, in `main` | OpenSSL writes with `write`, and `splice` writes too. Both raise SIGPIPE on a closed connection. |
 | `socketpair`, `TLS_server_method` | tests only | A real OpenSSL peer without loopback TCP. |
 
 ## What was hard
@@ -32,6 +34,11 @@ Blood 0.0.23. Newest entries last. The final report compares this log with the o
   owner`). Conformance runs for several slices have to take turns.
 - **`try` wraps exactly one failure type, and `?` is refused while a linear value is held.** Start-up
   does everything that can fail before it opens the poller.
+- **An `Atomic` inside a linear struct in a `Vec` cannot be reached by a loop over the `Vec`.** The
+  checker says `not_copyable`, for a field that nobody copies. An index loop and small methods on
+  the struct work.
+- **Tests that wait in real time hide in a scripted clock.** The poller waits for real even when
+  the clock service is a script, so a test that turns the loop once too often hangs.
 - **There is no formatter.** `blood` says `formatting is not implemented yet`, so the `format` step
   of `lab check` only refuses tabs and trailing white space.
 
@@ -55,6 +62,44 @@ Blood 0.0.23. Newest entries last. The final report compares this log with the o
 | No `Date` added to a final or interim response without one, an unsolicited 101 passed on, a body in the error for a HEAD request | the second and third reviews of the contract; the lab cases showed all of them |
 | A tunnel stayed open while one side took nothing, as long as the other direction moved; both own tests of a stalled reader had a silent reverse direction | a new lab case with a TLS upstream that sends and never reads |
 | Lane tests over loopback TCP failed under load | repeated runs; they now use Unix socket pairs |
+| Round one: a connection handed to a loop that had just given up was lost; bytes waiting in a pipe hid a stalled server from the response timeout; a kernel that refuses `splice` ended transfers; spare pipes kept up to 128 descriptors per loop; a connection handed on got a new read deadline; two C comparisons without a sequence point | the adviser's review, by reading; a test for the first two |
+| Round one: a test killed by SIGPIPE after `signal` had moved | the test run |
+
+## Round one of optimisation, 26 and 27 December 2026
+
+Every figure is new/old for one idea against the version before it, with 6 paired blocks and the
+95 % interval. The before and after are medians. One core unless the row says otherwise.
+
+| Idea | Aimed at | Before | After | New/old | Lines | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1. Lend buffers only to connections that have something to move | S5 loaded_pss_mib | 18.1 | 4.5 | 0.243 [0.240, 0.266] | 33 | kept; S4 CPU also 0.854 [0.833, 0.888] |
+| 2. Move bulk data with `splice` through a lent pipe | S4 cpu_sec_per_gib | 0.346 | 0.183 | 0.523 [0.502, 0.537] | 272 | kept; S3 download 0.697, upload 0.688 |
+| 3. Leave a silent connection registered with epoll | S1max throughput | 85,000 | 101,000 | 1.193 [1.110, 1.245] | 9 | kept |
+| 4. Give a new connection to the event loop with the fewest | S1max throughput, two cores | 147,000 | 164,000 | 1.094 [1.016, 1.285] | 74 | rejected: S2 p99 on two cores 2.01 [1.13, 83] |
+| 5. Make the AP-REQ from the ticket at hand, without GSSAPI | S2 cpu_ms_per_tunnel | 0.243 | 0.206 | 0.831 [0.815, 0.901] | 120 of C | kept; S2 p50 0.937 [0.928, 0.950] |
+| 6. Give each known field name a bit when the head is parsed | S1max throughput | 105,000 | 125,000 | 1.195 [1.185, 1.217] | 186 | kept; two cores 1.159 [1.091, 1.214] |
+| 7. Let the event loop make the token instead of asking a task | S2 cpu_ms_per_tunnel | 0.207 | 0.193 | 0.926 [0.826, 0.964] | 73 | rejected: S1 p99 1.76 [1.30, 2.12] |
+| 8. `--opt 3 --lto thin` | S1max throughput | 123,000 | 125,000 | 1.009 [0.994, 1.025] | 0 | rejected: below 3 % |
+
+Lines are those added outside the tests. Idea 2 was raced twice. The second race, given here, has the
+fixes of the review and was run together with idea 3, which had moved S4 by 0.4 %.
+
+- **Tunnels stall on two cores, with and without idea 4.** In its race the p99 of S2 passed 20 ms in 7
+  of 27 rows with the idea, up to 556 ms, and in none of 9 without it. That looked like its fault. A
+  second run of 12 blocks, with the blocks that the lab discarded, says otherwise: 3 of 16 rows of the
+  baseline (26 to 52 ms), 1 of 16 with ideas 1 to 4 (40 ms) and 4 of 16 of the final version (51 to
+  395 ms). On one core no row passed 3 ms. The cause is not known. The rule had rejected idea 4 on the
+  first run, and it stays out until it is measured again.
+- **The loss of idea 7 may be noise.** The binary of idea 8 holds the same code and had a p99 of
+  0.42 ms where idea 7 had 0.73 ms. The rule rejects it all the same. It is the first to measure again.
+- **Time.** Ideas 1 to 6 were written between 19:44 and 20:22, idea 7 and the fixes of the review by
+  21:27. Single ideas were not timed. The tests take 8 s and a build 3 s. This thread could measure
+  nothing between 21:25 and 23:19, because others used the machine or its lock was stuck.
+- **The five kept ideas together on two cores**, against `baseline/blood`: S1max throughput 147,500 to
+  189,400, 1.261 [1.218, 1.346]; S1 cpu_per_1k 0.897 [0.651, 0.912]; S2 cpu_ms_per_tunnel 0.810
+  [0.682, 0.853] and p50 0.887 [0.762, 0.916], in 12 blocks; S4 cpu_sec_per_gib 0.546 [0.469, 0.607].
+- **S5 is from the older lab**, which read the memory before any payload. It says nothing about
+  tunnels that have carried data.
 
 ## Proofs
 

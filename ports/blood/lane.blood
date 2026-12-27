@@ -22,15 +22,33 @@ struct AddrLen { value: u32 }
 pub shareable extern service Sockets {
     fn set_int(fd: i32, level: i32, name: i32, value: IntOption, len: u32) -> i32 = "setsockopt";
     fn set_linger(fd: i32, level: i32, name: i32, value: Linger, len: u32) -> i32 = "setsockopt";
+    fn pipe(mut ends: Pipe, flags: i32) -> i32 = "pipe2";
+    fn splice(from: i32, from_at: u64, to: i32, to_at: u64, most: u64, flags: u32) -> i64 fails { std.os.Errno } = "splice";
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn on_signal(signal: i32, action: u64) -> u64 = "signal";
     fn peer(fd: i32, @ptr mut addr: [u8], mut len: AddrLen) -> i32 = "getpeername";
 }
 
+const SIGPIPE: i32 = 13
+const SIG_IGN: u64 = 1
 const SOL_SOCKET: i32 = 1
 const SO_KEEPALIVE: i32 = 9
 const SO_LINGER: i32 = 13
 const IPPROTO_TCP: i32 = 6
 const TCP_KEEPIDLE: i32 = 4
 const TCP_KEEPINTVL: i32 = 5
+
+/// O_NONBLOCK with O_CLOEXEC.
+const PIPE_FLAGS: i32 = 0o4000 | 0o2000000
+/// SPLICE_F_MOVE with SPLICE_F_NONBLOCK.
+const SPLICE_FLAGS: u32 = 3
+const EPERM: i32 = 1
+const EAGAIN: i32 = 11
+const ENOMEM: i32 = 12
+const EACCES: i32 = 13
+const EINVAL: i32 = 22
+const ENOSYS: i32 = 38
+const EOPNOTSUPP: i32 = 95
 
 /// An answer for a session, from a task that may block.
 pub enum Mail {
@@ -260,6 +278,103 @@ struct Due {
     slot: u64
 }
 
+/// How many buffers a loop keeps for its next reads and writes.
+const SPARES: u64 = 16
+/// A buffer that grew beyond this goes back to the allocator.
+const LARGEST_SPARE: u64 = 4 * READ_SIZE
+
+/// Empty buffers that the connections of one loop take turns to use, so that a
+/// connection with nothing on its way holds none.
+struct Spares { held: Vec<std.bytes.Bytes> }
+
+fn Spares.lend(mut p: Spares, mut b: std.bytes.Bytes) {
+    if b.cap() != 0 { return }
+    if (try p.held.pop()).ok() is .Some(spare) { b = spare }
+}
+
+fn Spares.take_back(mut p: Spares, mut b: std.bytes.Bytes) {
+    if !b.is_empty() || b.cap() == 0 { return }
+    let old = std.mem.replace(mut b, std.bytes.Bytes.new())
+    if p.held.len() < SPARES && old.cap() <= LARGEST_SPARE { p.held.push(old) }
+}
+
+/// The most pipes that one loop opens. Connections beyond that copy their bytes.
+const PIPES: u64 = 64
+/// Moving less than this at once costs more than copying it.
+const WORTH_A_PIPE: u64 = 16384
+/// Empty pipes beyond this are closed, so that they do not use up descriptors.
+const SPARE_PIPES: u64 = 8
+
+struct Pipes {
+    empty: Vec<Pipe>
+    open: u64
+    /// The system does not allow splice, so every byte is copied.
+    refused: bool = false
+}
+
+fn Pipes.close(mut p: Pipes) needs { std.sys.Net } {
+    while (try p.empty.pop()).ok() is .Some(ends) {
+        p.open -= 1
+        close_pipe(ends)
+    }
+}
+
+fn Pipes.lend(mut p: Pipes) -> Option<Pipe> needs { Sockets } {
+    if (try p.empty.pop()).ok() is .Some(spare) { return .Some(spare) }
+    if p.refused || p.open >= PIPES { return .None }
+    let ends = Pipe { out: -1, into: -1 }
+    if Sockets.pipe(mut ends, PIPE_FLAGS) != 0 { return .None }
+    p.open += 1
+    .Some(ends)
+}
+
+/// Takes the pipe of a wire back when nothing is left in it. The pipe of a
+/// lost connection still holds bytes that must reach nobody.
+fn Pipes.take_back(mut p: Pipes, mut w: Wire) needs { std.sys.Net } {
+    let .Some(ends) = w.pipe else { return }
+    if w.piped > 0 && !w.broken { return }
+    w.pipe = .None
+    if w.broken || p.empty.len() >= SPARE_PIPES {
+        p.open -= 1
+        close_pipe(ends)
+    } else {
+        p.empty.push(ends)
+    }
+}
+
+/// The wire is about to go away, and its pipe with it.
+fn Pipes.drop(mut p: Pipes, mut w: Wire) needs { std.sys.Net } {
+    if w.pipe is .None { return }
+    w.lose()
+    p.take_back(mut w)
+}
+
+fn close_pipe(ends: Pipe) needs { std.sys.Net } {
+    close_raw(ends.out)
+    close_raw(ends.into)
+}
+
+/// Fills the empty pipe of `to` from `from`. Answers how many bytes went in.
+fn Pipes.fill(mut p: Pipes, mut from: Wire, mut to: Wire, ends: Pipe, most: u64) -> u64 needs { Sockets } {
+    to.pipe = .Some(ends)
+    let n = Sockets.splice(from.fd, 0, ends.into, 0, std.num.min(most, HIGH_WATER), SPLICE_FLAGS) catch {
+        std.os.Errno { code } => {
+            // The pipe is empty, so it is the socket that has nothing.
+            from.bulky = false
+            match code {
+                EAGAIN | ENOMEM => (),
+                // The next read copies, and shows what is wrong if anything is.
+                EPERM | EACCES | EINVAL | ENOSYS | EOPNOTSUPP => { p.refused = true },
+                _ => { from.broken = true },
+            }
+            return 0
+        },
+    }
+    if n == 0 { from.eof = true }
+    from.bulky = n.to_u64() >= WORTH_A_PIPE
+    n.to_u64()
+}
+
 /// One event loop and the connections it owns. No other thread touches them.
 struct Lane {
     id: u64
@@ -271,6 +386,8 @@ struct Lane {
     closed: Vec<u64>
     live: u64
     timers: std.BinaryHeap<std.Reverse<Due>>
+    spares: Spares
+    pipes: Pipes
     serial: u64
     stopping: bool
     /// The listener is registered with this poller.
@@ -282,7 +399,8 @@ struct Lane {
 fn Lane.new(id: u64, move poller: std.sys.Poller) -> Lane {
     Lane {
         id, poller, slots: [], free: [], closed: [], live: 0
-        timers: std.BinaryHeap.new(), serial: 1, stopping: false, accepting: false, accept_at: NEVER
+        timers: std.BinaryHeap.new(), spares: Spares { held: [] }, pipes: Pipes { empty: [], open: 0 }
+        serial: 1, stopping: false, accepting: false, accept_at: NEVER
     }
 }
 
@@ -303,6 +421,7 @@ pub fn run_lane(hub: Hub, id: u64)
         }
     }
     std.sys.Poll.close(mut l.poller) ?? ()
+    l.pipes.close()
     let _ = hub.finished.send(())
 }
 
@@ -471,13 +590,15 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     let can_read = ev.readable || ev.hangup || ev.error
     l.slots[i].session.touch(now)
     if serial == l.slots[i].session.client.serial {
+        if can_read { l.slots[i].session.client.nagged = !l.slots[i].session.reads_client() }
         if can_read && l.slots[i].session.reads_client() {
-            if read_wire(mut l.slots[i].session.client) && l.slots[i].session.phase is .Tunnel { l.slots[i].session.progress(now) }
+            if l.read_client(i) && l.slots[i].session.phase is .Tunnel { l.slots[i].session.progress(now) }
         }
     } else if serial == l.slots[i].session.server.serial {
+        if can_read { l.slots[i].session.server.nagged = !l.slots[i].session.reads_server() }
         if l.slots[i].session.phase is .Dial {
             l.connected(hub, i, now)
-        } else if (can_read || l.slots[i].session.server.read_waits == WRITE) && l.slots[i].session.reads_server() && read_wire(mut l.slots[i].session.server) {
+        } else if (can_read || l.slots[i].session.server.read_waits == WRITE) && l.slots[i].session.reads_server() && l.read_server(i) {
             l.slots[i].session.progress(now)
         }
     } else if serial == l.slots[i].session.parked.serial {
@@ -489,9 +610,40 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     l.serve(hub, i, now)
 }
 
+/// Reads once from the client, straight into a pipe when that is worth it.
+/// Answers whether any bytes arrived.
+fn Lane.read_client(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
+    if l.slots[i].session.client.bulky {
+        let most = l.slots[i].session.plain_up()
+        if most >= WORTH_A_PIPE && l.pipes.lend() is .Some(ends) {
+            let n = l.pipes.fill(mut l.slots[i].session.client, mut l.slots[i].session.server, ends, most)
+            l.slots[i].session.piped_up(n)
+            return n > 0
+        }
+    }
+    l.spares.lend(mut l.slots[i].session.client.rx)
+    read_wire(mut l.slots[i].session.client)
+}
+
+/// The same for the server.
+fn Lane.read_server(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
+    if l.slots[i].session.server.bulky {
+        let most = l.slots[i].session.plain_down()
+        if most >= WORTH_A_PIPE && l.pipes.lend() is .Some(ends) {
+            let n = l.pipes.fill(mut l.slots[i].session.server, mut l.slots[i].session.client, ends, most)
+            l.slots[i].session.piped_down(n)
+            return n > 0
+        }
+    }
+    l.spares.lend(mut l.slots[i].session.server.rx)
+    read_wire(mut l.slots[i].session.server)
+}
+
 /// Lets a session go on until it waits for a socket, another task or the clock.
 fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } {
+    l.spares.lend(mut l.slots[i].session.client.tx)
+    l.spares.lend(mut l.slots[i].session.server.tx)
     loop {
         if l.slots[i].session.client.broken {
             l.close(hub, i, false)
@@ -507,8 +659,22 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         let up = flush(mut l.slots[i].session.server)
         let down = flush(mut l.slots[i].session.client)
         l.slots[i].session.wrote(Taken { server: up, client: down }, now)
-        if !asked && !up && !down { break }
+        if l.slots[i].session.phase is .Tunnel {
+            if !asked && !up && !down { break }
+        } else {
+            // The timeouts of an exchange need to know what the sender does
+            // while the receiver is slow, so its bytes may not block the way.
+            let up_held = unpipe(mut l.slots[i].session.server)
+            let down_held = unpipe(mut l.slots[i].session.client)
+            if !asked && !up && !down && !up_held && !down_held { break }
+        }
     }
+    l.spares.take_back(mut l.slots[i].session.client.rx)
+    l.spares.take_back(mut l.slots[i].session.client.tx)
+    l.spares.take_back(mut l.slots[i].session.server.rx)
+    l.spares.take_back(mut l.slots[i].session.server.tx)
+    l.pipes.take_back(mut l.slots[i].session.client)
+    l.pipes.take_back(mut l.slots[i].session.server)
     l.watch(i)
     l.arm(hub, i)
 }
@@ -526,6 +692,7 @@ fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
             l.dial(hub, i, host, now)
         },
         .Probe => {
+            l.spares.lend(mut l.slots[i].session.server.rx)
             let idle = still_idle(mut l.slots[i].session.server)
             let next = l.slots[i].session.reuse(idle, hub.config, now)
             l.meet(hub, i, move next, now)
@@ -536,6 +703,7 @@ fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
 
 fn Lane.close_retired(mut l: Lane, i: u64) needs { std.sys.Net, OpenSsl } {
     while (try l.slots[i].session.retired.pop()).ok() is .Some(w) {
+        l.pipes.drop(mut w)
         close_wire(w)
     }
 }
@@ -546,6 +714,8 @@ fn Lane.close(mut l: Lane, hub: Hub, i: u64, reset: bool) needs { std.sys.Net, S
     let old = std.mem.replace(mut l.slots[i], ended)
     if reset { let _ = Sockets.set_linger(old.session.client.fd, SOL_SOCKET, SO_LINGER, Linger { on: 1, seconds: 0 }, 8) }
     Log.event(.Debug, "stop processing request", [attr("client_addr", old.session.peer)])
+    l.pipes.drop(mut old.session.client)
+    l.pipes.drop(mut old.session.server)
     close_wire(old.session.client)
     close_wire(old.session.server)
     close_wire(old.session.parked)
@@ -694,8 +864,7 @@ fn Lane.server_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Ran
     l.slots[i].session.server_ready(hub.config, now)
 }
 
-/// Asks the poller for what the session waits for, and for nothing else: a
-/// connection that nobody reads would be reported again and again.
+/// Asks the poller for what the session waits for.
 fn Lane.watch(mut l: Lane, i: u64) needs { std.sys.Poll, Log } {
     let reads_client = l.slots[i].session.reads_client()
     let reads_server = l.slots[i].session.reads_server()
@@ -718,6 +887,9 @@ priv fn watch_wire(mut p: std.sys.Poller, slot: u64, mut w: Wire, read: bool, co
     if !w.is_open() { return }
     let want = w.wanted((if read { READ } else { 0 }) | (if connecting { WRITE } else { 0 }))
     if want == w.watched { return }
+    // Most peers stay silent until they have their answer. So reading is only
+    // given up once bytes have come too early, which saves two calls a request.
+    if want & READ != 0 { w.nagged = false } else if w.watched == want | READ && !w.nagged && w.tls == 0 { return }
     let token = std.sys.Token { raw: (w.serial << SLOT_BITS) | slot }
     let interest = match want {
         READ => std.sys.Interest.of(.Readable),
@@ -788,7 +960,10 @@ fn read_wire(mut w: Wire) -> bool needs { std.sys.Net, OpenSsl } {
             w.eof = true
             false
         },
-        .Ok(_) => true,
+        .Ok(n) => {
+            w.bulky = n == READ_SIZE
+            true
+        },
         .Err(e) => {
             if !(e.kind is .WouldBlock) { w.broken = true }
             false
@@ -806,7 +981,7 @@ fn still_idle(mut w: Wire) -> bool needs { std.sys.Net, OpenSsl } {
 
 /// Writes what the socket takes, and ends the stream after the last byte when
 /// that was asked for. Answers whether anything changed.
-fn flush(mut w: Wire) -> bool needs { std.sys.Net, OpenSsl } {
+fn flush(mut w: Wire) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
     if !w.is_open() || w.broken { return false }
     if w.tls != 0 { return w.flush_tls() }
     let moved = false
@@ -815,9 +990,7 @@ fn flush(mut w: Wire) -> bool needs { std.sys.Net, OpenSsl } {
         let n = std.sys.Net.send_from(f, w.tx, w.sent) catch {
             std.sys.IoError { kind, .. } => {
                 if !(kind is .WouldBlock) {
-                    // The peer may have answered before it stopped reading.
-                    let _ = std.sys.Net.recv_upto(f, mut w.rx, READ_SIZE) ?? 0
-                    w.lose()
+                    w.give_up(f)
                     moved = true
                 }
                 break
@@ -827,12 +1000,61 @@ fn flush(mut w: Wire) -> bool needs { std.sys.Net, OpenSsl } {
         moved = true
     }
     w.forget_sent()
-    if w.finish && !w.fin && !w.broken && w.tx.is_empty() {
+    if w.piped > 0 && w.tx.is_empty() && drain_pipe(mut w, f) { moved = true }
+    if w.finish && !w.fin && !w.broken && w.waiting() == 0 {
         std.sys.Net.shutdown_write(f) ?? ()
         w.fin = true
         moved = true
     }
     let _ = std.os.into_raw(move f)
+    moved
+}
+
+/// Writing has failed. The peer may have answered before it stopped reading.
+fn Wire.give_up(mut w: Wire, f: std.os.Fd) needs { std.sys.Net } {
+    let _ = std.sys.Net.recv_upto(f, mut w.rx, READ_SIZE) ?? 0
+    w.lose()
+}
+
+/// Takes the bytes that the socket did not accept out of the pipe again.
+/// Answers whether there were any.
+fn unpipe(mut w: Wire) -> bool needs { Sockets } {
+    let .Some(ends) = w.pipe else { return false }
+    if w.piped == 0 { return false }
+    let at = w.tx.len()
+    let end = at + w.piped
+    w.tx.resize(end, 0)
+    while at < end {
+        let n = Sockets.read(ends.out, mut w.tx.slice_mut(at, end)) catch { std.os.Errno { .. } => 0 }
+        if n <= 0 {
+            w.lose()
+            return true
+        }
+        at += n.to_u64()
+    }
+    w.piped = 0
+    true
+}
+
+/// Sends what the pipe holds, as far as the socket takes it. Answers whether
+/// anything changed.
+fn drain_pipe(mut w: Wire, f: std.os.Fd) -> bool needs { std.sys.Net, Sockets } {
+    let .Some(ends) = w.pipe else { return false }
+    let moved = false
+    while w.piped > 0 {
+        let n = Sockets.splice(ends.out, 0, w.fd, 0, w.piped, SPLICE_FLAGS) catch {
+            std.os.Errno { code } => {
+                if code != EAGAIN {
+                    w.give_up(f)
+                    moved = true
+                }
+                break
+            },
+        }
+        if n == 0 { break }
+        w.piped -= n.to_u64()
+        moved = true
+    }
     moved
 }
 
