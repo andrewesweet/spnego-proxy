@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -1580,7 +1581,7 @@ func TestAuthenticatedConnectionSurvivesOpenBreaker(t *testing.T) {
 	breaker.mu.Lock()
 	provider.err = io.ErrUnexpectedEOF
 	breaker.mu.Unlock()
-	if _, err := breaker.GetToken(); err != io.ErrUnexpectedEOF {
+	if _, err := breaker.GetToken(); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("provider error %v", err)
 	}
 	if auth := get("/two"); auth != "" {
