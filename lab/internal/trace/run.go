@@ -520,7 +520,9 @@ func (g *rig) watch(quit chan struct{}) {
 				}
 				if !p.gone() {
 					missing[l] = 0
-					l.written.Store(max(l.written.Load(), p.written))
+					if p.counters {
+						l.written.Store(max(l.written.Load(), p.written))
+					}
 					return
 				}
 				if missing[l]++; missing[l] == 2 {
@@ -557,8 +559,12 @@ func (x *exchange) took(dir string, from, client *link) {
 	if _, out := from.queued(); out > 0 {
 		return
 	}
+	p, err := from.peer()
+	if err != nil || !p.counters {
+		return
+	}
 	text := "arrived"
-	if p, err := from.peer(); err == nil && p.found && p.rx == 0 {
+	if p.rx == 0 {
 		text = "read"
 	}
 	x.mu.Lock()

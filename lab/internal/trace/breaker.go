@@ -1050,7 +1050,7 @@ func (l *life) readBy(x int64, c net.Conn) bool {
 			return true
 		}
 		if s.found && s.state == 1 {
-			if s.rx == 0 {
+			if s.counters && s.rx == 0 {
 				l.rec.add(Event{Conn: "k", Kind: EvRead, Num: x})
 				return true
 			}

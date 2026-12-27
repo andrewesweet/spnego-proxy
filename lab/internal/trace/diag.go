@@ -10,10 +10,11 @@ import (
 
 // sock is what the kernel says about one TCP socket.
 type sock struct {
-	found  bool
-	state  int
-	tx, rx int64 // bytes not yet acknowledged, bytes not yet read
-	owned  bool  // a process holds it
+	found    bool
+	counters bool // the byte and queue counts are usable
+	state    int
+	tx, rx   int64 // bytes not yet acknowledged, bytes not yet read
+	owned    bool  // a process holds it
 
 	received int64 // payload that has arrived
 	written  int64 // payload that the process has written
@@ -67,7 +68,6 @@ func (d *diag) ask(local, remote *net.TCPAddr) (sock, error) {
 	ne.PutUint16(req[4:], byFamily)
 	ne.PutUint16(req[6:], syscall.NLM_F_REQUEST)
 	ne.PutUint32(req[8:], d.seq)
-	const info = 2 // INET_DIAG_INFO
 	req[16], req[17], req[18] = syscall.AF_INET, syscall.IPPROTO_TCP, 1<<(info-1)
 	ne.PutUint32(req[20:], 0xffffffff) // all states
 	binary.BigEndian.PutUint16(req[24:], uint16(local.Port))
@@ -94,33 +94,56 @@ func (d *diag) ask(local, remote *net.TCPAddr) (sock, error) {
 			}
 			return sock{}, nil
 		}
-		m := buf[16:n]
-		if len(m) < 72 {
-			return sock{}, errors.New("a short answer of sock_diag")
-		}
-		const listening = 10
-		if m[1] == listening {
-			return sock{}, nil // the kernel falls back to the listener
-		}
-		out := sock{
-			found: true, state: int(m[1]),
-			rx: int64(ne.Uint32(m[56:])), tx: int64(ne.Uint32(m[60:])),
-			owned: ne.Uint32(m[68:]) != 0,
-		}
-		for at := m[72:]; len(at) >= 4; {
-			size, kind := int(ne.Uint16(at)), ne.Uint16(at[2:])
-			if size < 4 || size > len(at) {
-				break
-			}
-			if t := at[4:size]; kind == info && len(t) >= 216 { // struct tcp_info of Linux 4.19
-				out.received = int64(ne.Uint64(t[128:]))
-				notSent, sent, again := ne.Uint32(t[144:]), ne.Uint64(t[200:]), ne.Uint64(t[208:])
-				out.written = int64(sent) - int64(again) + int64(notSent)
-			}
-			at = at[min((size+3)&^3, len(at)):]
-		}
-		return out, nil
+		return decodeDiag(buf[16:n])
 	}
+}
+
+const info = 2 // INET_DIAG_INFO
+
+// decodeDiag reads inet_diag_msg and its attributes, after the netlink header.
+func decodeDiag(m []byte) (sock, error) {
+	ne := binary.NativeEndian
+	if len(m) < 72 {
+		return sock{}, errors.New("a short answer of sock_diag")
+	}
+	const listening = 10
+	if m[1] == listening {
+		return sock{}, nil // the kernel falls back to the listener
+	}
+	out := sock{found: true, state: int(m[1]), owned: ne.Uint32(m[68:]) != 0}
+	for at := m[72:]; len(at) >= 4; {
+		size, kind := int(ne.Uint16(at)), ne.Uint16(at[2:])
+		if size < 4 || size > len(at) {
+			break
+		}
+		if t := at[4:size]; kind == info && len(t) > 0 {
+			// Linux fills idiag_state and the queues before tcp_get_info.
+			// tcp_disconnect clears the byte counters and advances write_seq
+			// without advancing snd_nxt. The resulting unsent bytes are fictitious.
+			const tcpClose = 7
+			if t[0] == tcpClose {
+				out.state = tcpClose
+				return out, nil
+			}
+			if len(t) < 216 { // need struct tcp_info of Linux 4.19
+				return out, nil
+			}
+			notSent, sent, again := ne.Uint32(t[144:]), ne.Uint64(t[200:]), ne.Uint64(t[208:])
+			// Even tcpi_state can precede the socket lock. A live socket
+			// queuing a first write still has the handshake segments.
+			if notSent > 0 && sent == 0 && ne.Uint32(t[136:]) == 0 && ne.Uint32(t[140:]) == 0 {
+				return out, nil
+			}
+			out.counters = true
+			out.rx = int64(ne.Uint32(m[56:]))
+			out.tx = int64(ne.Uint32(m[60:]))
+			out.received = int64(ne.Uint64(t[128:]))
+			out.written = int64(sent) - int64(again) + int64(notSent)
+			return out, nil
+		}
+		at = at[min((size+3)&^3, len(at)):]
+	}
+	return out, nil
 }
 
 // peer returns the state of the proxy's end of this connection.
