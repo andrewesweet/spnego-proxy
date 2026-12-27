@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks Budget.tla: the bound of PROMISE-B2, and five changes that must break it.
+# Checks Budget.tla: the bound of BREAKER-15 (PROMISE-B2), and five changes that must break it.
 # Needs TLA2TOOLS (the path of tla2tools.jar, 1.7.4) and Java 11 or later.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
