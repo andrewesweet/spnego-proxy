@@ -571,7 +571,7 @@
   "stimulus": "Send GET with chunked coding and Content-Length 100, then with Content-Length 0 before a mixed-case Transfer-Encoding. Send CONNECT with chunked coding and Content-Length 0.",
   "expect": "Each gets 400 with http_request_error and `Connection: close`. Forward no bytes and close. For CONNECT make no contact with the far side or KDC.",
   "go_tests": [
-   "TestE1_RFC9112_TEAndCLConflictRemovesCL",
+   "TestE1_RFC9112_TEAndCLRequestRefused",
    "TestSanitizeHopByHop_Unit"
   ],
   "formal": null,
@@ -1000,7 +1000,7 @@
   "expect": "Flag on, upstream route: upstream sees one X-Forwarded-Proto field with value `http`, both when the client sent none and when it sent one or more field lines. Flag off or direct bypass: the proxy adds no X-Forwarded-Proto; client values are preserved in order unless hop-by-hop removal applies (for example Connection: X-Forwarded-Proto removes the field).",
   "go_tests": [
    "TestXForwardedProtoAddedWithXFF",
-   "TestXForwardedProtoNotOverwritten",
+   "TestXForwardedProtoReplaced",
    "TestXForwardedProtoAbsentWhenDisabled"
   ],
   "formal": null,
@@ -1020,7 +1020,7 @@
   "expect": "Flag on, upstream route: upstream sees one X-Forwarded-Host field with value `example.com` for the first request and `example.com:8080` for the second, taken from the request target including its explicit port. Flag off or direct bypass: the proxy adds no X-Forwarded-Host; client values are preserved in order unless hop-by-hop removal applies (for example Connection: X-Forwarded-Host removes the field).",
   "go_tests": [
    "TestXForwardedHostAddedWithXFF",
-   "TestXForwardedHostNotOverwritten",
+   "TestXForwardedHostReplaced",
    "TestXForwardedHostAbsentWhenDisabled"
   ],
   "formal": null,
@@ -1187,7 +1187,7 @@
    "TestHandleClientRejectsSmuggledRequest",
    "TestRFC4559_ConnectionBoundAuthSingleTokenAcquisition",
    "TestHandleClientKeepAliveForwardsSecondRequest",
-   "TestHandleDirectHTTPRejectsSmuggledConnect"
+   "TestDirectConnectAfterGet"
   ],
   "formal": "m1",
   "blackbox": true,
@@ -3512,7 +3512,7 @@
   "stimulus": "Complete a direct GET then issue CONNECT for the same authority. Also pipeline CONNECT after GET for a forbidden port, a portless authority or a destination that routes upstream.",
   "expect": "Answer the GET first. A valid CONNECT opens a fresh connection and tunnels in both directions. On the upstream route send the authenticated CONNECT there. Reject a forbidden port with 403 http_request_denied and a portless authority with 400 http_request_error. Send `Connection: close` and close on either refusal. Never tunnel on the earlier HTTP connection.",
   "go_tests": [
-   "TestHandleDirectHTTPRejectsSmuggledConnect"
+   "TestDirectConnectAfterGet"
   ],
   "formal": null,
   "blackbox": true,
@@ -3577,9 +3577,9 @@
    "TestXForwardedForAdded",
    "TestXForwardedForChaining",
    "TestXForwardedProtoAddedWithXFF",
-   "TestXForwardedProtoNotOverwritten",
+   "TestXForwardedProtoReplaced",
    "TestXForwardedHostAddedWithXFF",
-   "TestXForwardedHostNotOverwritten"
+   "TestXForwardedHostReplaced"
   ],
   "formal": null,
   "blackbox": true,
