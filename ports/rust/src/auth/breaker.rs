@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use super::{AuthError, Lent, TokenSource};
-use crate::log;
+use crate::log::{Level, Line};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -48,10 +48,16 @@ impl<S: TokenSource> Breaker<S> {
         self.state
     }
 
-    fn enter(&mut self, next: State) {
+    fn enter(&mut self, next: State, cause: Option<&AuthError>) {
         if self.state.name() != next.name() {
-            log!(Warn, "circuit breaker state change",
-                "name" => "spnego-token", "from" => self.state.name(), "to" => next.name());
+            let mut line = Line::new(Level::Warn, "circuit breaker state change");
+            line.field("name", "spnego-token");
+            line.field("from", self.state.name());
+            line.field("to", next.name());
+            if let Some(error) = cause {
+                line.field("error", &error.to_string());
+            }
+            line.emit();
         }
         self.state = next;
     }
@@ -66,7 +72,7 @@ impl<S: TokenSource> Breaker<S> {
                 }
                 return Err(self.open_error(barred.as_ref(), until));
             }
-            self.enter(State::HalfOpen);
+            self.enter(State::HalfOpen, None);
         }
         if let Some(error) = barred {
             return Err(error);
@@ -92,7 +98,8 @@ impl<S: TokenSource> Breaker<S> {
                 until: now.max(Instant::now()) + self.cooldown,
             },
         };
-        self.enter(next);
+        // Keep the original cause before replacing a temporary error for the client.
+        self.enter(next, result.as_ref().err());
         if let (State::Open { until }, Err(error @ AuthError::Temporary { .. })) = (next, &result) {
             return Err(self.open_error(Some(error), until));
         }
@@ -134,7 +141,7 @@ impl<S: TokenSource> TokenSource for Breaker<S> {
         }
         let result = self.source.refresh(challenge)?;
         if matches!(self.state, State::Open { .. }) {
-            self.enter(State::HalfOpen);
+            self.enter(State::HalfOpen, None);
         }
         self.refresh_after = Some(Instant::now() + self.cooldown);
         Some(self.finish(now, result))
