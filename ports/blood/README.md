@@ -160,8 +160,12 @@ octet through the final CRLF. An otherwise valid head up to that limit is
 served. A head above the limit is rejected, even
 without a line ending. An unfinished request line gets 414, and any later
 overflow gets 431. There is one budget and no separate target limit. Bodies
-stream and do not count against the head budget. Response heads have a separate
-16 MiB limit.
+stream and do not count against the head budget.
+
+Each response head may also have up to 1 MiB, from the first octet of the
+status line through the empty line. Every interim and final head has a
+budget of its own. A larger one gives 502 with `error=http_protocol_error`,
+even without a line ending, and the server connection is closed.
 
 ### Client connection limit
 
@@ -255,6 +259,18 @@ lines sent to a client use CRLF. A request with both `Content-Length` and
 `Transfer-Encoding` gets 400 with `http_request_error`, is not forwarded and
 closes.
 
+A request target is an origin path that starts with a slash, an absolute URI
+with a host, or a single asterisk for OPTIONS. Anything else gets 400 with
+`http_request_error` and is not forwarded. User information in an absolute
+URI is removed first, and the request is served without it.
+
+The proxy reads the answer while it still sends the request. A final 4xx or
+5xx ends the upload at once. The error is passed on with its body and
+`Connection: close`, and later upload bytes are thrown away for up to F after
+it. A final 2xx or 3xx does not end the upload: both bodies are delivered, and
+then the connection closes. If the server takes none of the remaining upload
+for R after its complete answer, the proxy ends the exchange.
+
 `-read-timeout` starts once for each request while the proxy is ready for it and
 is not restarted by arriving bytes. Expiry with no request byte closes silently,
 including on a new connection. Expiry with a partial head gives 408 with
@@ -298,7 +314,12 @@ without delaying that request. A TGT refused with errors 20 or 32 is retired. A
 TGT refused with 31 or 44 requires another login attempt before reuse,
 unless login is barred.
 
-Every token carries a new authenticator. Ordinary HTTP requests on an
+A grant whose lifetime has already ended on arrival is a failed attempt and is
+never used. So is a service ticket whose session key cannot make a token. A
+usable service ticket stays in place, and a later attempt can fetch a new one.
+
+Every token carries a new authenticator with the current wall time, also after
+the clock was set forward and back. Ordinary HTTP requests on an
 already authenticated upstream connection need no new token. They continue
 even with expired tickets or an open breaker, without starting a refresh.
 When the connection has gone away before the request starts, the normal

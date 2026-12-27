@@ -40,21 +40,182 @@ fn forward(mut s: Session, cfg: Config) needs { Log, std.sys.Random, std.sys.Clo
 }
 
 const GET_ONE: str = "GET http://a.example/1 HTTP/1.1\r\nHost: a.example\r\n\r\n"
+const CONNECT_A: str = "CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n"
 const GET_TWO: str = "GET http://a.example/2 HTTP/1.1\r\nHost: a.example\r\n\r\n"
 const OK_ONE: str = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none"
 const OK_BAD: str = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nbad"
 
-test "a complete response head above the limit is refused" {
+/// A response head of `size` bytes, whose fields are one long line or many.
+fn head_of(status: str, size: u64, many: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("HTTP/1.1 $status\r\n")
+    while many && b.len() + 5000 < size {
+        b.push_str("X-Row: ")
+        b.resize(b.len() + 4000, 'x')
+        b.push_str("\r\n")
+    }
+    b.push_str("X: ")
+    b.resize(size - 4, 'a')
+    b.push_str("\r\n\r\n")
+    b
+}
+
+/// A session whose request has gone out in full.
+fn sent(request: str, cfg: Config, upstream: bool) -> Session needs { Log, std.sys.Random, std.sys.Clock } {
+    let s = client_says(request)
+    if upstream { forward(mut s, cfg) } else {
+        assert s.drive(cfg, false, 0) is .Dial(_)
+        connect_server(mut s, cfg)
+    }
+    let _ = drain(mut s.server)
+    s
+}
+
+test "each response head has a budget of 1 MiB on every route" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        for (route, first) in [("", GET_ONE), ("*", GET_ONE), ("", CONNECT_A)] {
+            let cfg = test_config(route)
+            let connect = first == CONNECT_A
+            for many in [false, true] {
+                // Two heads of exactly 1 MiB do not share one budget.
+                let full = sent(first, cfg, route.is_empty())
+                full.server.rx.push_bytes(head_of("103 Early Hints", 1_048_576, many).view_of())
+                full.server.rx.push_bytes(head_of("204 No Content", 1_048_576, many).view_of())
+                assert full.drive(cfg, false, 0) is .Nothing
+                let out = drain(mut full.client)
+                assert out.starts_with("HTTP/1.1 103 ") && out.contains("\r\n\r\nHTTP/1.1 204 ")
+                assert (full.phase is .Tunnel) == connect
+
+                let cases: Vec<(str, u64)> = [("204 No Content", 0), ("103 Early Hints", 0), ("204 No Content", 4)]
+                for (status, cut) in cases {
+                    // An unfinished head is refused without waiting for its end.
+                    let s = sent(first, cfg, route.is_empty())
+                    let big = head_of(status, 1_048_577 + cut, many)
+                    s.server.rx.push_bytes(big.view_range(0, 1_048_577))
+                    assert s.drive(cfg, false, 0) is .Nothing
+                    let answer = drain(mut s.client)
+                    assert answer.starts_with("HTTP/1.1 502 ") && answer.contains("error=http_protocol_error")
+                    assert !s.server.is_open() && s.retired.len() == 1
+                    assert (s.phase is .Closing) == connect && answer.contains("Connection: close") == connect
+                }
+            }
+        }
+    }
+}
+
+test "only OPTIONS may ask about the whole server" {
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
         let cfg = test_config("")
-        let s = client_says(GET_ONE)
+        for method in ["GET", "TRACE", "HEAD", "POST", "options"] {
+            let s = client_says("$method * HTTP/1.1\r\nHost: a.example\r\nMax-Forwards: 0\r\n\r\n")
+            assert s.drive(cfg, false, 0) is .Nothing
+            let out = drain(mut s.client)
+            assert out.starts_with("HTTP/1.1 400 ") && out.contains("error=http_request_error") && !out.contains("*")
+            assert s.phase is .Closing
+        }
+        let s = client_says("OPTIONS * HTTP/1.1\r\nHost: a.example\r\n\r\n")
         forward(mut s, cfg)
-        s.server.rx.push_str("HTTP/1.1 200 OK\r\nX: ")
-        s.server.rx.resize(s.server.rx.len() + MAX_HEAD, 'a')
-        s.server.rx.push_str("\r\n\r\n")
-        assert s.drive(cfg, false, 0) is .Nothing
-        assert drain(mut s.client).starts_with("HTTP/1.1 502 ")
-        assert s.phase is .Head
+        assert drain(mut s.server).starts_with("OPTIONS * HTTP/1.1\r\n")
+    }
+}
+
+const UPLOAD_HEAD: str = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\n"
+
+test "an early 2xx or 3xx leaves the upload whole" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        for (framing, part, rest, sent) in [
+            ("Content-Length: 9\r\n", "abc", "defghi", "abcdefghi")
+            ("Transfer-Encoding: chunked\r\n", "3\r\nabc\r\n", "6\r\ndefghi\r\n0\r\n\r\n", "3\r\nabc\r\n6\r\ndefghi\r\n0\r\n\r\n")
+        ] {
+            for (status, eof, taken) in [("200 OK", false, true), ("302 Found", true, true), ("200 OK", false, false)] {
+                let s = client_says("$UPLOAD_HEAD$framing\r\n$part")
+                forward(mut s, cfg)
+                assert s.drive(cfg, false, 0) is .Nothing
+                let up = if taken { drain(mut s.server) } else { "" }
+                s.server.rx.push_str("HTTP/1.1 $status\r\nContent-Length: 3\r\n\r\none")
+                // The server may end its own stream and still read.
+                s.server.eof = eof
+                assert s.drive(cfg, false, 0) is .Nothing
+                let answer = drain(mut s.client)
+                assert answer.contains("Connection: close") && answer.ends_with("one")
+                assert s.phase is .Exchange && s.server.is_open() && s.reads_client()
+                // Only a server that takes nothing runs into the timeout.
+                s.touch(5)
+                assert (s.deadline(cfg) is .None) == taken
+
+                s.client.rx.push_str(rest)
+                assert s.drive(cfg, false, 6) is .Nothing
+                assert s.phase is .Exchange && s.server.is_open()
+                up.push(drain(mut s.server))
+                assert up.ends_with("\r\n\r\n$sent")
+                assert s.drive(cfg, false, 7) is .Nothing
+                assert s.phase is .Closing && !s.server.is_open() && drain(mut s.client) == ""
+            }
+        }
+    }
+}
+
+test "the rest of an upload that nobody takes does not hold up the end" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        for how in ["timeout", "reset", "client left", "bad chunk", "no 100"] {
+            let framing = match how {
+                "bad chunk" => "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n"
+                "no 100" => "Expect: 100-continue\r\nContent-Length: 9\r\n\r\n"
+                _ => "Content-Length: 9\r\n\r\nabc"
+            }
+            let s = client_says("$UPLOAD_HEAD$framing")
+            forward(mut s, cfg)
+            assert s.drive(cfg, false, 0) is .Nothing
+            if how != "timeout" { let _ = drain(mut s.server) }
+            s.server.rx.push_str(OK_ONE)
+            assert s.drive(cfg, false, 0) is .Nothing
+            assert (s.phase is .Closing) == (how == "no 100")
+            match how {
+                "timeout" => { assert s.expire(cfg.response_timeout) is .Nothing },
+                "reset" => { s.server.broken = true },
+                "client left" => { s.client.eof = true },
+                "bad chunk" => s.client.rx.push_str("zz\r\n"),
+                _ => (),
+            }
+            assert s.drive(cfg, false, 1) is .Nothing
+            // The answer goes out whole, and nothing else after it.
+            assert s.phase is .Closing && !s.server.is_open()
+            assert drain(mut s.client).ends_with("\r\n\r\none")
+            // Bytes that still come may not reset it for five seconds.
+            s.mark = 0
+            assert s.deadline(cfg) is .Some(at) && at == LINGER
+        }
+    }
+}
+
+test "an early error ends the upload at once and is passed on whole" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        for left in [false, true] {
+            let s = client_says("${UPLOAD_HEAD}Content-Length: 900\r\n\r\nabc")
+            forward(mut s, cfg)
+            assert s.drive(cfg, false, 0) is .Nothing
+            let _ = drain(mut s.server)
+            s.client.rx.push_str("def")
+            assert s.drive(cfg, false, 0) is .Nothing
+            // These three were still waiting. The error arrives in two parts.
+            s.server.rx.push_str("HTTP/1.1 507 Insufficient Storage\r\nContent-Length: 6\r\n\r\nful")
+            assert s.drive(cfg, false, 0) is .Nothing
+            assert s.server.waiting() == 0 && s.server.is_open()
+            assert s.reads_client() && s.plain_up() == 0
+            s.client.rx.push_str("more")
+            s.client.eof = left
+            assert s.drive(cfg, false, 0) is .Nothing
+            assert s.server.waiting() == 0 && s.client.rx.is_empty() && s.phase is .Exchange
+            s.server.rx.push_str("l up")
+            s.server.rx.truncate(s.server.rx.len() - 1)
+            assert s.drive(cfg, false, 0) is .Nothing
+            let answer = drain(mut s.client)
+            assert answer.contains("Connection: close") && answer.ends_with("full u")
+            assert s.phase is .Closing && !s.server.is_open()
+        }
     }
 }
 
