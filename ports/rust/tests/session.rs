@@ -2,7 +2,7 @@ mod common;
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use common::{
     RunningProxy, Wire, config, error_tokens, ok_tokens, parse_head, read_response, spawn_server,
@@ -1076,4 +1076,107 @@ async fn an_idle_client_occupies_a_place_and_an_excess_client_gets_an_empty_503(
     drop((waiting, idle));
     shutdown.cancel();
     assert!(run.await.unwrap());
+}
+
+/// BREAKER-6(e): a reused upstream connection still causes one background refresh when the TGT is
+/// due, while the request is served from the held ticket without waiting for the refresh.
+#[tokio::test]
+async fn reused_upstream_connection_causes_one_background_refresh_when_tgt_is_due() {
+    struct Ticket;
+    impl Mint for Ticket {
+        fn mint(&mut self) -> Option<String> {
+            Some("lent-token".to_owned())
+        }
+        fn usable(&self) -> bool {
+            true
+        }
+    }
+    struct Source {
+        ticket: Lent,
+        tokens: Arc<std::sync::atomic::AtomicUsize>,
+        refreshes: Arc<std::sync::atomic::AtomicUsize>,
+        started: tokio::sync::mpsc::UnboundedSender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl TokenSource for Source {
+        fn token(&mut self) -> Result<String, AuthError> {
+            self.tokens.fetch_add(1, Ordering::SeqCst);
+            Ok("first-token".to_owned())
+        }
+        fn lend(&self) -> Option<Lent> {
+            Some(Arc::clone(&self.ticket))
+        }
+        fn due(&self) -> Option<SystemTime> {
+            Some(SystemTime::now() - Duration::from_secs(60))
+        }
+        fn refresh(&mut self, _challenge: bool) -> Option<Result<String, AuthError>> {
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+            self.started.send(()).expect("signal refresh");
+            self.release
+                .recv_timeout(Duration::from_secs(5))
+                .expect("refresh is released by the test");
+            Some(Ok("refreshed-token".to_owned()))
+        }
+    }
+
+    let ticket: Lent = Arc::new(Mutex::new(Ticket));
+    let tokens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let source = Source {
+        ticket,
+        tokens: Arc::clone(&tokens),
+        refreshes: Arc::clone(&refreshes),
+        started: started_tx,
+        release: release_rx,
+    };
+    let (queue, worker) = queue::start(move || source);
+    let upstream = spawn_server(|_| empty_ok()).await;
+    let proxy = RunningProxy::start(config(upstream.addr, queue)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+
+    client
+        .write_all(b"GET http://example.test/one HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await
+        .expect("send first request");
+    let first = read_response(&mut client).await;
+    assert_eq!(first.status(), 200);
+    assert!(
+        started_rx.try_recv().is_err(),
+        "first request caused a refresh"
+    );
+    assert_eq!(tokens.load(Ordering::SeqCst), 1);
+    assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+
+    client
+        .write_all(b"GET http://example.test/two HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await
+        .expect("send second request");
+    timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .expect("second request triggers a refresh")
+        .expect("refresh sender stays open");
+    let second = timeout(Duration::from_secs(2), read_response(&mut client))
+        .await
+        .expect("second response does not wait for the refresh");
+    assert_eq!(second.status(), 200);
+    assert_eq!(second.body, b"");
+
+    release_tx.send(()).expect("release refresh");
+    drop(client);
+    proxy.cancel();
+    assert!(proxy.wait().await);
+    worker.join().unwrap();
+
+    assert_eq!(upstream.connection_count(), 1);
+    assert_eq!(upstream.request_count(), 2);
+    let requests = upstream.requests();
+    assert_eq!(
+        requests[0].header("Proxy-Authorization"),
+        Some("Negotiate first-token")
+    );
+    assert_eq!(requests[1].header("Proxy-Authorization"), None);
+    assert_eq!(tokens.load(Ordering::SeqCst), 1);
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
 }

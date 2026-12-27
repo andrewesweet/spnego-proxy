@@ -218,17 +218,20 @@ const GSS_FLAGS: [u8; 24] = [
 ];
 
 /// A libkrb5 context. Shared by everything made from it, and used by one thread at a time.
-struct Context(ffi::Context);
+struct Context(ffi::Context, Arc<Network>);
 
 impl Context {
     fn new() -> Result<Rc<Self>, String> {
+        Self::with_network(Arc::default())
+    }
+    fn with_network(network: Arc<Network>) -> Result<Rc<Self>, String> {
         let mut raw = ptr::null_mut();
         // SAFETY: `raw` is a valid place for the new context.
         let code = unsafe { ffi::krb5_init_context(&raw mut raw) };
         if code != 0 {
             return Err(format!("krb5_init_context failed with code {code}"));
         }
-        Ok(Rc::new(Self(raw)))
+        Ok(Rc::new(Self(raw, network)))
     }
 
     /// Turns a libkrb5 result into a `Result` with the library's own message.
@@ -341,9 +344,9 @@ impl Context {
                 length: u32::try_from(reply.len()).expect("bounded reply"),
                 data: reply.as_mut_ptr().cast(),
             };
-            // MIT may retry a refused referral without canonicalisation. Keep the
-            // actual last error and do not re-present a retired or suspect TGT.
-            if matches!(kind, Exchange::Service(_)) && reply.first() == Some(&0x7e) {
+            // Preserve the actual KDC response even if MIT maps it to a
+            // different local error or tries another pre-authentication method.
+            let protocol = if reply.first() == Some(&0x7e) {
                 let mut error = ptr::null_mut();
                 // SAFETY: input borrows reply, and the decoded error is read and freed
                 // only on success, before the context can go away.
@@ -353,9 +356,16 @@ impl Context {
                     ffi::krb5_free_error(self.0, error);
                     number
                 };
-                if number <= 127 {
-                    self.check(-1_765_328_384 + number.cast_signed())?;
+                Some(number)
+            } else {
+                None
+            };
+            match (kind, protocol) {
+                (Exchange::Service(_), Some(n @ (20 | 31 | 32 | 44))) => self.check(kdc_code(n))?,
+                (Exchange::Login(_), Some(24)) if proof.as_ref().is_some_and(|p| p.sent) => {
+                    self.check(ffi::PREAUTH_FAILED)?;
                 }
+                _ => {}
             }
             let mut out = Request(ffi::Data::EMPTY, Rc::clone(self));
             let mut realm = Request(ffi::Data::EMPTY, Rc::clone(self));
@@ -393,65 +403,139 @@ impl Context {
                     ),
                 }
             };
+            if code != 0
+                && let Some(n @ 1..=127) = protocol
+            {
+                self.check(kdc_code(n))?;
+            }
             self.check(code)?;
             if flags & 1 == 0 {
                 return Ok(());
             }
-            let sending = proof.as_deref_mut().filter(|_| !reply.is_empty());
-            if sending.as_ref().is_some_and(|p| p.sent) {
+            // MORE_PREAUTH_DATA_REQUIRED continues the same proof (e.g. SPAKE).
+            let with_proof = !reply.is_empty() && proof.is_some();
+            if proof.as_ref().is_some_and(|p| p.sent) && protocol != Some(91) {
                 return Err(LoginError::Failed(
                     "additional password proof refused".into(),
                 ));
             }
             let hosts = self.kdcs(realm.bytes())?;
+            let request = self.1.send(
+                hosts,
+                out.bytes(),
+                proof.as_deref_mut(),
+                with_proof,
+                deadline,
+            );
             reply = tokio::runtime::Handle::current().block_on(async {
-                tokio::time::timeout_at(deadline.into(), send(&hosts, out.bytes(), sending))
-                    .await
-                    .map_err(|_| LoginError::Failed("KDC timeout".into()))?
-                    .map_err(|e| LoginError::Failed(e.to_string()))
+                tokio::select! {
+                    biased;
+                    () = self.1.stop.cancelled() => Err(LoginError::Failed("proxy stopping".into())),
+                    result = tokio::time::timeout_at(deadline.into(), request) =>
+                        result.map_err(|_| LoginError::Failed("KDC timeout".into()))?
+                            .map_err(|e| LoginError::Failed(e.to_string()))
+                }
             })?;
         }
     }
 }
 
-/// One TCP frame. Try another address only before a message has been sent.
-async fn send(
-    hosts: &[String],
-    message: &[u8],
-    proof: Option<&mut Proof<'_>>,
-) -> std::io::Result<Vec<u8>> {
-    use std::io::{Error, ErrorKind};
-    let mut last = Error::new(ErrorKind::NotFound, "no TCP KDC configured for realm");
-    for host in hosts {
-        let address = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            std::net::SocketAddr::new(ip, 88).to_string()
-        } else if host.contains(':') && !host.ends_with(']') {
-            host.clone()
-        } else {
-            format!("{host}:88")
-        };
-        let mut tcp = match tokio::net::TcpStream::connect(address).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                last = error;
-                continue;
-            }
-        };
+fn kdc_code(number: u32) -> i32 {
+    -1_765_328_384 + number.cast_signed()
+}
+
+#[derive(Default)]
+struct Network {
+    preferred: Mutex<Option<String>>,
+    stop: tokio_util::sync::CancellationToken,
+}
+
+impl Network {
+    /// Divide the remaining deadline among configured KDCs. Retry on a lost
+    /// reply only before a password proof, or for a service ticket.
+    async fn send(
+        &self,
+        mut hosts: Vec<String>,
+        message: &[u8],
+        mut proof: Option<&mut Proof<'_>>,
+        with_proof: bool,
+        deadline: Instant,
+    ) -> std::io::Result<Vec<u8>> {
+        use std::io::{Error, ErrorKind};
+        use tokio::net::TcpStream;
+        use tokio::time::timeout;
+        let mut last = Error::new(ErrorKind::NotFound, "no TCP KDC configured for realm");
+        if let Some(i) = self
+            .preferred
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|good| hosts.iter().position(|h| h == good))
+        {
+            hosts.swap(0, i);
+        }
         let length = u32::try_from(message.len()).map_err(|_| ErrorKind::InvalidInput)?;
-        tcp.write_u32(length).await?;
-        tcp.write_all(message).await?;
-        if let Some(proof) = proof {
-            proof.sent = true;
+        let frame = [length.to_be_bytes().as_slice(), message].concat();
+        for (i, host) in hosts.iter().enumerate() {
+            let address = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                std::net::SocketAddr::new(ip, 88).to_string()
+            } else if host.contains(':') && !host.ends_with(']') {
+                host.clone()
+            } else {
+                format!("{host}:88")
+            };
+            let count = u32::try_from(hosts.len() - i).unwrap_or(u32::MAX);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let share = if count == 1 {
+                remaining
+            } else {
+                (remaining / count).min(Duration::from_secs(3))
+            };
+            let mut tcp = match timeout(share, TcpStream::connect(address))
+                .await
+                .unwrap_or_else(|e| Err(e.into()))
+            {
+                Ok(stream) => stream,
+                Err(error) => {
+                    last = error;
+                    continue;
+                }
+            };
+            let exchange = async {
+                tcp.write_all(&frame).await?;
+                if let Some(p) = proof.as_deref_mut() {
+                    p.tried = true;
+                    p.sent |= with_proof;
+                }
+                let length = tcp.read_u32().await? as usize;
+                if !(1..=16 * 1024 * 1024).contains(&length) {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                let mut reply = vec![0; length];
+                tcp.read_exact(&mut reply).await?;
+                Ok(reply)
+            };
+            let result = if with_proof {
+                exchange.await
+            } else {
+                timeout(share, exchange)
+                    .await
+                    .unwrap_or_else(|e| Err(e.into()))
+            };
+            match result {
+                Ok(reply) => {
+                    *self.preferred.lock().unwrap() = Some(host.clone());
+                    return Ok(reply);
+                }
+                Err(e) if with_proof => return Err(e),
+                Err(e) => last = e,
+            }
         }
-        let length = tcp.read_u32().await? as usize;
-        if !(1..=16 * 1024 * 1024).contains(&length) {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        let mut reply = vec![0; length];
-        tcp.read_exact(&mut reply).await?;
-        return Ok(reply);
+        Err(last)
     }
-    Err(last)
 }
 
 impl Drop for Context {
@@ -730,18 +814,24 @@ fn first_token(request: &[u8]) -> Vec<u8> {
 
 /// Logs one user in with a password.
 pub struct Kerberos {
+    network: Arc<Network>,
     client: CString,
     service: CString,
     host: CString,
 }
 
 impl Kerberos {
+    pub fn cancellation(&self) -> tokio_util::sync::CancellationToken {
+        self.network.stop.clone()
+    }
+
     /// `spn` is `service/host` or `service@host`.
     pub fn new(user: &str, realm: &str, spn: &str) -> Result<Self, String> {
         let text = |s: &str| CString::new(s).map_err(|_| format!("{s:?} contains a NUL byte"));
         let spn = normalize_spn(spn);
         let (service, host) = spn.split_once('/').unwrap_or(("HTTP", &spn));
         Ok(Self {
+            network: Arc::default(),
             client: text(&format!("{user}@{realm}"))?,
             service: text(service)?,
             host: text(host)?,
@@ -774,7 +864,8 @@ impl Login for Kerberos {
         proof: &mut Proof<'_>,
         deadline: Instant,
     ) -> Result<KerberosTickets, LoginError> {
-        let context = Context::new().map_err(LoginError::Failed)?;
+        let context =
+            Context::with_network(Arc::clone(&self.network)).map_err(LoginError::Failed)?;
         let client = context.parse_name(&self.client)?;
         let mut raw = ptr::null_mut();
         let mut opt = ptr::null_mut();
@@ -859,6 +950,42 @@ impl Tickets for KerberosTickets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fail_over_before_a_proof_and_remember_the_working_kdc() {
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hosts = vec![
+            first.local_addr().unwrap().to_string(),
+            good.local_addr().unwrap().to_string(),
+        ];
+        let network = Network::default();
+        let reply = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut conn, _) = good.accept().await.unwrap();
+                assert_eq!(conn.read_u32().await.unwrap(), 1);
+                assert_eq!(conn.read_u8().await.unwrap(), 42);
+                conn.write_all(&[0, 0, 0, 1, 7]).await.unwrap();
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let drop_first = async {
+            drop(first.accept().await.unwrap());
+        };
+        let (result, ()) = tokio::join!(
+            network.send(hosts.clone(), &[42], None, false, deadline),
+            drop_first
+        );
+        assert_eq!(result.unwrap(), [7]);
+        assert_eq!(
+            network
+                .send(hosts, &[42], None, true, deadline)
+                .await
+                .unwrap(),
+            [7]
+        );
+        reply.await.unwrap();
+    }
 
     #[test]
     fn authenticator_times_stay_distinct_across_a_backwards_step() {

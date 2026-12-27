@@ -52,6 +52,7 @@ pub fn run(options: &Options) -> ExitCode {
     let cooldown = options.cb_timeout.limit().unwrap_or_default();
     let tries = u32::try_from(options.password_tries).expect("validated");
     let pause = options.password_pause.limit().expect("validated");
+    let stop = login.cancellation();
     let guard = runtime.enter();
     let (tokens, worker) = queue::start(move || {
         Breaker::new(
@@ -62,14 +63,15 @@ pub fn run(options: &Options) -> ExitCode {
     });
     drop(guard);
     let end = runtime.block_on(serve(options, tokens));
-    let Some(drained) = end else {
+    let Some(_) = end else {
         return ExitCode::FAILURE;
     };
-    // Sessions left behind may still be waiting for a login, which nothing can hurry.
-    runtime.shutdown_background();
-    if drained && let Err(error) = worker.join() {
+    // Cancel the worker's KDC wait while its runtime can still drive timers.
+    stop.cancel();
+    if let Err(error) = worker.join() {
         log!(Error, "failed to close the token provider", "error" => error.to_string());
     }
+    runtime.shutdown_background();
     ExitCode::SUCCESS
 }
 

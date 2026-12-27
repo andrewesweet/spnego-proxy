@@ -34,6 +34,7 @@ type Reply = Box<dyn FnOnce(Answer) + Send>;
 
 #[derive(Default)]
 struct State {
+    stopped: bool,
     ticket: Option<Lent>,
     due: Option<SystemTime>,
     generation: u64,
@@ -90,6 +91,11 @@ impl Tokens {
         answer.await.unwrap_or_else(|_| Err(stopped()))
     }
 
+    /// A reused HTTP connection needs no new token, but still triggers a due refresh.
+    pub fn arrived(&self) {
+        self.submit(None, None);
+    }
+
     /// A plain request never waits after a challenge.
     pub fn rejected(&self, stamp: Stamp) {
         self.submit(Some(stamp), None);
@@ -104,6 +110,13 @@ impl Tokens {
 
     fn submit(&self, retry: Option<Stamp>, mut reply: Option<Reply>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.stopped {
+            drop(state);
+            if let Some(done) = reply {
+                done(Err(stopped()));
+            }
+            return;
+        }
         let usable = state.usable();
         let fresh = retry.is_some_and(|s| s.waited || s.generation != state.generation);
         let must_wait = if usable {
@@ -160,6 +173,20 @@ impl Worker {
     }
 }
 
+/// Resolve pending requests even if the credential provider unwinds.
+struct OnStop(Arc<Mutex<State>>);
+impl Drop for OnStop {
+    fn drop(&mut self) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.stopped = true;
+        let waiters = state.waiters.take().unwrap_or_default();
+        drop(state);
+        for reply in waiters {
+            reply(Err(stopped()));
+        }
+    }
+}
+
 /// Starts the thread. `make` runs on it, so the source never has to move between threads.
 pub fn start<S, F>(make: F) -> (Tokens, Worker)
 where
@@ -172,6 +199,7 @@ where
     let runtime = tokio::runtime::Handle::try_current().ok();
     let worker = thread::spawn(move || {
         let _guard = runtime.as_ref().map(tokio::runtime::Handle::enter);
+        let _on_stop = OnStop(Arc::clone(&shared));
         let mut source = make();
         while let Some(event) = next(&requests, source.next_check()) {
             let Event::Request(job) = event else {

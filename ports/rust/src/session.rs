@@ -519,7 +519,10 @@ impl Session<'_> {
         self.prepare(&mut head, framing);
         self.add_forwarding_fields(&mut head);
         let mut conn = match self.upstream.take().and_then(Conn::if_quiet) {
-            Some(conn) => conn,
+            Some(conn) => {
+                self.config.tokens.arrived();
+                conn
+            }
             // The token authenticates the connection, so only its first request carries one.
             None => match self.dial_upstream(&head, None, None).await {
                 Ok((conn, token, stamp)) => {

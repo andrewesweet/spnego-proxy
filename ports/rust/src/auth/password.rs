@@ -152,6 +152,7 @@ pub struct Proof<'a> {
     rejection: Option<&'a Rejection>,
     fingerprint: Option<hmac::Tag>,
     pub sent: bool,
+    pub(super) tried: bool,
 }
 
 impl Proof<'_> {
@@ -188,11 +189,12 @@ struct Budget {
     pause: Duration,
     spent: u32,
     reset: Option<Instant>,
+    raised: bool,
 }
 
 impl Budget {
     fn blocked(&mut self, now: Instant) -> Option<Instant> {
-        if self.reset.is_some_and(|at| now >= at) {
+        if !self.raised && self.reset.is_some_and(|at| now >= at) {
             self.spent = 0;
             self.reset = None;
         }
@@ -202,7 +204,7 @@ impl Budget {
     fn charge(&mut self) {
         if self.limit != 0 {
             self.spent += 1;
-            self.reset = Some(Instant::now() + self.pause);
+            self.raised = true;
         }
     }
 }
@@ -243,6 +245,7 @@ impl<L: Login> PasswordSource<L> {
                 pause,
                 spent: 0,
                 reset: None,
+                raised: false,
             },
         }
     }
@@ -271,9 +274,12 @@ impl<L: Login> PasswordSource<L> {
             rejection: self.rejection.as_ref(),
             fingerprint: None,
             sent: false,
+            tried: false,
         };
         let outcome = self.login.login(&mut proof, deadline);
-        self.doubtful = false;
+        if proof.tried || proof.sent {
+            self.doubtful = false;
+        }
         if proof.sent {
             if outcome.is_err() {
                 self.budget.charge();
@@ -311,62 +317,7 @@ impl<L: Login> PasswordSource<L> {
         }
     }
 
-    fn failure(&mut self, error: LoginError, negotiation: bool) -> AuthError {
-        let message = match error {
-            LoginError::Configuration(m) => {
-                return if negotiation {
-                    AuthError::Negotiation(m)
-                } else {
-                    AuthError::Credential(m)
-                };
-            }
-            LoginError::Barred(m) | LoginError::Rejected(m) if self.tickets.is_none() => {
-                return AuthError::Credential(m);
-            }
-            LoginError::Retired(m) => {
-                self.tickets = None;
-                m
-            }
-            LoginError::Doubt(m) => {
-                self.doubtful = true;
-                m
-            }
-            LoginError::Failed(m)
-            | LoginError::Declined(m)
-            | LoginError::Rejected(m)
-            | LoginError::Barred(m) => m,
-        };
-        let now = Instant::now();
-        if self.tickets.is_none()
-            && let Some(bar) = self.login_bar(now)
-        {
-            return bar;
-        }
-        AuthError::Temporary {
-            message,
-            negotiation,
-            until: now,
-        }
-    }
-}
-
-impl<L: Login> TokenSource for PasswordSource<L> {
-    fn barred(&mut self, now: Instant) -> Option<AuthError> {
-        if self.closed {
-            return Some(AuthError::Credential("token provider is closed".into()));
-        }
-        if self
-            .tickets
-            .as_ref()
-            .is_some_and(|t| SystemTime::now() < t.expires())
-        {
-            return None;
-        }
-        self.tickets = None;
-        self.login_bar(now)
-    }
-
-    fn token(&mut self) -> Result<String, AuthError> {
+    fn attempt(&mut self) -> Result<String, AuthError> {
         let deadline = Instant::now() + Duration::from_secs(30);
         if let Some(error) = self.barred(Instant::now()) {
             return Err(error);
@@ -405,6 +356,78 @@ impl<L: Login> TokenSource for PasswordSource<L> {
                 Err(error) => return Err(self.failure(error, true)),
             }
         }
+    }
+
+    fn failure(&mut self, error: LoginError, negotiation: bool) -> AuthError {
+        let message = match error {
+            LoginError::Configuration(m) => {
+                return if negotiation {
+                    AuthError::Negotiation(m)
+                } else {
+                    AuthError::Credential(m)
+                };
+            }
+            LoginError::Barred(m) | LoginError::Rejected(m) if self.tickets.is_none() => {
+                return AuthError::Credential(m);
+            }
+            LoginError::Retired(m) => {
+                self.tickets = None;
+                m
+            }
+            LoginError::Doubt(m) => {
+                self.doubtful = true;
+                m
+            }
+            LoginError::Failed(m)
+            | LoginError::Declined(m)
+            | LoginError::Rejected(m)
+            | LoginError::Barred(m) => m,
+        };
+        let now = Instant::now();
+        // A file edit after the proof does not change this attempt's value.
+        let until = if self.tickets.is_none() {
+            self.budget.blocked(now).unwrap_or(now)
+        } else {
+            now
+        };
+        AuthError::Temporary {
+            message,
+            negotiation,
+            until,
+        }
+    }
+}
+
+impl<L: Login> TokenSource for PasswordSource<L> {
+    fn barred(&mut self, now: Instant) -> Option<AuthError> {
+        if self.closed {
+            return Some(AuthError::Credential("token provider is closed".into()));
+        }
+        if self
+            .tickets
+            .as_ref()
+            .is_some_and(|t| SystemTime::now() < t.expires())
+        {
+            return None;
+        }
+        self.tickets = None;
+        self.login_bar(now)
+    }
+
+    fn token(&mut self) -> Result<String, AuthError> {
+        let mut result = self.attempt();
+        if std::mem::take(&mut self.budget.raised) {
+            // Z starts after any fallback TGS using the previous ticket.
+            let reset = Instant::now() + self.budget.pause;
+            self.budget.reset = Some(reset);
+            if self.budget.spent >= self.budget.limit
+                && self.tickets.is_none()
+                && let Err(AuthError::Temporary { until, .. }) = &mut result
+            {
+                *until = reset;
+            }
+        }
+        result
     }
 
     fn refresh(&mut self, challenge: bool) -> Option<Result<String, AuthError>> {
