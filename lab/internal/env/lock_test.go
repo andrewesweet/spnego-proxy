@@ -72,3 +72,36 @@ func TestLockWaitsForAnotherRun(t *testing.T) {
 	}
 	second()
 }
+
+func TestLockSerialises(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lock")
+	unlock1, err := lockFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan func(), 1)
+	go func() {
+		u, err := lockFile(path)
+		if err != nil {
+			got <- nil
+			return
+		}
+		got <- u
+	}()
+	select {
+	case <-got:
+		t.Fatal("second Lock returned while first was held")
+	case <-time.After(150 * time.Millisecond):
+	}
+	unlock1()
+	unlock1() // idempotent
+	select {
+	case u := <-got:
+		if u == nil {
+			t.Fatal("second Lock failed")
+		}
+		u()
+	case <-time.After(2 * time.Second):
+		t.Fatal("second Lock did not return after unlock")
+	}
+}

@@ -4,15 +4,22 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 )
 
 const lockPath = "/tmp/spnego-proxy-lab.lock"
 
+// openedHere holds the numbers of the lock descriptors this process opened
+// itself, so that inheritsLock does not mistake them for inherited ones.
+var openedHere sync.Map
+
 // Lock takes the machine-wide flock that serialises lab runs. It returns at
-// once when the caller already holds the lock, so a lab command works inside
-// `flock /tmp/spnego-proxy-lab.lock` instead of waiting for its own parent.
+// once when a parent of this process already holds the lock, so a lab command
+// works inside `flock /tmp/spnego-proxy-lab.lock` instead of waiting for that
+// parent. A second Lock in the same process waits for the first.
 func Lock() (unlock func(), err error) { return lockFile(lockPath) }
 
 func lockFile(path string) (unlock func(), err error) {
@@ -23,6 +30,8 @@ func lockFile(path string) (unlock func(), err error) {
 	if err != nil {
 		return nil, err
 	}
+	fd := strconv.Itoa(int(f.Fd()))
+	openedHere.Store(fd, true)
 	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	if err == syscall.EWOULDBLOCK {
 		fmt.Fprintf(os.Stderr, "lab: waiting for %s, held by another run\n", path)
@@ -33,6 +42,7 @@ func lockFile(path string) (unlock func(), err error) {
 		}
 	}
 	if err != nil {
+		openedHere.Delete(fd)
 		f.Close()
 		return nil, fmt.Errorf("lock %s: %w", path, err)
 	}
@@ -43,6 +53,7 @@ func lockFile(path string) (unlock func(), err error) {
 		}
 		done = true
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		openedHere.Delete(fd)
 		_ = f.Close()
 	}, nil
 }
@@ -53,6 +64,9 @@ func lockFile(path string) (unlock func(), err error) {
 func inheritsLock(path string) bool {
 	fds, _ := filepath.Glob("/proc/self/fd/*")
 	for _, fd := range fds {
+		if _, own := openedHere.Load(filepath.Base(fd)); own {
+			continue
+		}
 		if target, err := os.Readlink(fd); err != nil || target != path {
 			continue
 		}
