@@ -142,7 +142,7 @@ func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
 // request again, so the binding is never widened. The same happens when the
 // connection is closed or not silent (checkReusable).
 func (s *ClientSession) nextDirectRequest(conn net.Conn, upstreamReader *headReader, boundHost, target string, iter int) (req *http.Request, reroute bool) {
-	req, rerr := s.readRequest()
+	req, rerr := s.readRequest(nil)
 	if rerr != nil {
 		switch {
 		case errors.Is(rerr, errSessionShutdown):
@@ -212,7 +212,7 @@ func (s *ClientSession) relayDirect(req *http.Request, targetConn *responseConn,
 		writeHTTPError(s.conn, req, pe)
 		return false
 	}
-	if err := s.writeResponse(resp); err != nil {
+	if err := s.writeResponse(resp, targetConn); err != nil {
 		s.logDirectError("noproxy forward response", err, target)
 		return false
 	}
@@ -231,7 +231,11 @@ func (s *ClientSession) tunnelDirect(req *http.Request) {
 		s.handleDialError(req, err, target, "CONNECT")
 		return
 	}
-	defer func() { _ = targetConn.Close() }()
+	defer func() {
+		if s.tunnel == nil {
+			_ = targetConn.Close()
+		}
+	}()
 
 	resp := &http.Response{
 		StatusCode: http.StatusOK,
@@ -251,5 +255,5 @@ func (s *ClientSession) tunnelDirect(req *http.Request) {
 	}
 
 	slog.Debug("noproxy CONNECT tunnel established", "target", target, "client_addr", s.clientAddr)
-	forwardTunnel(s.conn, targetConn, s.reqReader.Reader, bufio.NewReader(targetConn), s.cfg.IdleTimeout)
+	s.tunnel = newTunnel(s.conn, targetConn, s.reqReader, bufio.NewReader(targetConn), s.cfg.IdleTimeout)
 }

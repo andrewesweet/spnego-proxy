@@ -12,8 +12,9 @@ import (
 // relayResponse writes resp, the answer to resp.Request, to the client. When
 // the server stops part-way through a body that only the end of the connection
 // delimits, an orderly close would make the message look complete (RFC 9112
-// §8), so the client connection is reset instead.
-func relayResponse(conn net.Conn, resp *http.Response) error {
+// §8), so the client connection is reset instead. server is the connection that
+// the body comes from.
+func relayResponse(conn net.Conn, resp *http.Response, server *responseConn) error {
 	if endsAtHead(resp) {
 		return writeResponseHead(conn, resp, resp.StatusCode != http.StatusNoContent)
 	}
@@ -23,7 +24,14 @@ func relayResponse(conn net.Conn, resp *http.Response) error {
 		resp.TransferEncoding = nil
 	}
 	endsWithConnection := resp.ContentLength < 0 && len(resp.TransferEncoding) == 0
-	err := resp.Write(conn)
+	out := newResponseBuffer(conn)
+	server.beforeWait = out.flush
+	err := resp.Write(out)
+	server.beforeWait = nil
+	if ferr := out.flush(); err == nil {
+		err = ferr
+	}
+	out.release()
 	if tc, ok := conn.(*net.TCPConn); ok && err != nil && endsWithConnection {
 		_ = tc.SetLinger(0)
 		_ = tc.Close()

@@ -108,8 +108,17 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 			}
 			backoff.reset()
 			wg.Go(func() {
-				defer slots.release()
-				handleClientCtx(ctx, conn, cfg)
+				t := serveClient(ctx, conn, cfg)
+				if t == nil {
+					slots.release()
+					return
+				}
+				// A new goroutine starts with a small stack, and this
+				// one's goes back. wg cannot reach zero in between.
+				wg.Go(func() {
+					defer slots.release()
+					t.run()
+				})
 			})
 		}
 	}()

@@ -17,14 +17,14 @@ import (
 // every keep-alive iteration and stays a method parameter.
 //
 // Ownership rules (enforced by structure, previously by convention):
-//   - conn is owned by handleClientCtx, which retains the close/closeWrite
-//     defers in their original LIFO order (issue #75).
+//   - conn is owned by serveClient, which finishes and closes it (issue #75),
+//     until a tunnel takes it over.
 //   - reqReader is created exactly once over conn and reused on every
 //     keep-alive iteration; recreating it would drop buffered bytes for
 //     pipelined requests.
 //   - proxyConn / upstreamReader are lazily dialled on the first
 //     via-upstream plain-HTTP request and reused on subsequent ones
-//     (RFC 4559 §5); they are closed by the handleClientCtx defer. The
+//     (RFC 4559 §5); they are closed by the serveClient defer. The
 //     CONNECT-via-upstream and noproxy-direct flows use their own
 //     method-local connections and never touch these fields.
 //   - cfg is a read-only value snapshot, identical to the previous
@@ -34,6 +34,7 @@ type ClientSession struct {
 	conn       net.Conn
 	cfg        Config
 	clientAddr string
+	fast       bool // see fastPathAllowed
 
 	mu   sync.Mutex
 	idle bool
@@ -42,4 +43,7 @@ type ClientSession struct {
 
 	proxyConn      *responseConn
 	upstreamReader *headReader
+
+	// tunnel is set when a CONNECT opened one. It ends the session and owns conn.
+	tunnel *tunnel
 }
