@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strconv"
 	"time"
 
 	"github.com/jcmturner/gokrb5/v8/client"
@@ -19,6 +20,25 @@ import (
 	"github.com/jcmturner/gokrb5/v8/types"
 )
 
+// Use the configured servers first. gokrb5's fallback SRV lookup has
+// no context, so perform that lookup within the same budget as the dial.
+func (p *Gokrb5TokenProvider) kdcs(ctx context.Context, realm string) (int, map[int]string, error) {
+	cfg := *p.cfg
+	cfg.LibDefaults.DNSLookupKDC = false
+	n, addrs, err := cfg.GetKDCs(realm, true)
+	if n > 0 || !p.cfg.LibDefaults.DNSLookupKDC {
+		return n, addrs, err
+	}
+	_, servers, err := net.DefaultResolver.LookupSRV(ctx, "kerberos", "tcp", realm)
+	if err != nil {
+		return 0, nil, err
+	}
+	for i, srv := range servers {
+		addrs[i+1] = net.JoinHostPort(srv.Target, strconv.Itoa(int(srv.Port)))
+	}
+	return len(servers), addrs, nil
+}
+
 // gokrb5's client transport can retry an authenticated AS request without
 // consulting the account guard. Use its message creation and verification
 // with a single TCP send and a shared deadline for the entire attempt.
@@ -27,7 +47,7 @@ func (p *Gokrb5TokenProvider) roundTrip(ctx context.Context, a *ticketAttempt, r
 	if err != nil {
 		return nil, err
 	}
-	n, addrs, err := p.cfg.GetKDCs(realm, true)
+	n, addrs, err := p.kdcs(ctx, realm)
 	if err != nil {
 		return nil, err
 	}
@@ -189,8 +209,7 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 		}
 		wire, err = p.roundTrip(ctx, a, p.realm, &req, true)
 		if err != nil {
-			var problem messages.KRBError
-			a.rejected = errors.As(err, &problem) && problem.ErrorCode == errorcode.KDC_ERR_PREAUTH_FAILED
+			a.rejected = isPasswordRejection(err)
 			return err
 		}
 	}

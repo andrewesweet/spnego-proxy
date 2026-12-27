@@ -615,8 +615,18 @@ func TestIsPasswordRejection(t *testing.T) {
 	}{
 		{
 			name: "pre-authentication failed",
-			err:  errors.New("[Root cause: KDC_Error] AS Exchange Error: kerberos error response from KDC: KRB Error: KDC_ERR_PREAUTH_FAILED Pre-authentication information was invalid"),
+			err:  fmt.Errorf("login: %w", messages.KRBError{ErrorCode: errorcode.KDC_ERR_PREAUTH_FAILED}),
 			want: true,
+		},
+		{
+			name: "untrusted text is not a rejection",
+			err:  errors.New("KDC_ERR_PREAUTH_FAILED"),
+			want: false,
+		},
+		{
+			name: "another KDC error with misleading text",
+			err:  messages.KRBError{ErrorCode: 37, EText: "KDC_ERR_PREAUTH_FAILED"},
+			want: false,
 		},
 		{
 			name: "generic AS-REP verification wrapper",

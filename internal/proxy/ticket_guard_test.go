@@ -111,3 +111,18 @@ func TestCloseDropsHeldTickets(t *testing.T) {
 		t.Errorf("closed provider: %v", err)
 	}
 }
+
+func TestKDCDiscoverySharesAttemptDeadline(t *testing.T) {
+	kdc, _ := startLockoutKDC(t, 0)
+	p := newLockoutProvider(t, kdc, writePasswordFile(t, "unused", 0o600))
+	p.cfg.LibDefaults.DNSLookupKDC = true
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if n, _, err := p.kdcs(ctx, p.realm); err != nil || n != 1 {
+		t.Fatalf("configured server should need no DNS: %d, %v", n, err)
+	}
+	p.cfg.Realms[0].KDC = nil
+	if _, _, err := p.kdcs(ctx, p.realm); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled SRV lookup: %v", err)
+	}
+}

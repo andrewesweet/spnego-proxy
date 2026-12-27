@@ -11,12 +11,12 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/jcmturner/gokrb5/v8/client"
 	"github.com/jcmturner/gokrb5/v8/config"
+	"github.com/jcmturner/gokrb5/v8/iana/errorcode"
 	"github.com/jcmturner/gokrb5/v8/messages"
 	"golang.org/x/term"
 )
@@ -30,7 +30,8 @@ const passwordRejectWarnInterval = 5 * time.Minute
 // isPasswordRejection reports whether err is the KDC rejecting the configured
 // password, as opposed to a transient failure such as an unreachable KDC.
 func isPasswordRejection(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "KDC_ERR_PREAUTH_FAILED")
+	var problem messages.KRBError
+	return errors.As(err, &problem) && problem.ErrorCode == errorcode.KDC_ERR_PREAUTH_FAILED
 }
 
 // Gokrb5TokenProvider uses the pure-Go gokrb5 library for SPNEGO token acquisition.
