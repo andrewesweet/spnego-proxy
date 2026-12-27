@@ -32,6 +32,7 @@ type item struct {
 // lifeRecording is one life of a proxy for TLC.
 type lifeRecording struct {
 	n     int
+	last  int64
 	arr   [maxClients]int64
 	evs   []string
 	files []string
@@ -104,6 +105,9 @@ func abstractLife(rec *Record) lifeRecording {
 			}
 		}
 	}
+	if n := len(rec.Events); n > 0 {
+		out.last = at(rec.Events[n-1].T)
+	}
 	for i := int64(1); i <= maxClients; i++ {
 		f := fates[i]
 		if f.kind == "" {
@@ -131,8 +135,8 @@ func headOf(raw string) string {
 
 func (r lifeRecording) tla() string {
 	list := func(l []string) string { return "<<" + strings.Join(l, ",\n   ") + ">>" }
-	return fmt.Sprintf("[count |-> %s, arr |-> <<%s>>,\n  evs |-> %s,\n  files |-> %s,\n  ex |-> %s,\n  out |-> %s]",
-		yes(r.count), strings.Trim(strings.ReplaceAll(fmt.Sprint(r.arr), " ", ","), "[]"), list(r.evs), list(r.files), list(r.ex), list(r.out))
+	return fmt.Sprintf("[count |-> %s, last |-> %d, arr |-> <<%s>>,\n  evs |-> %s,\n  files |-> %s,\n  ex |-> %s,\n  out |-> %s]",
+		yes(r.count), r.last, strings.Trim(strings.ReplaceAll(fmt.Sprint(r.arr), " ", ","), "[]"), list(r.evs), list(r.files), list(r.ex), list(r.out))
 }
 
 const breakerConfig = `SPECIFICATION TraceSpec
@@ -204,12 +208,13 @@ type window struct{ sec, soon int64 }
 // with the 1 s that the rules allow, can reject.
 var (
 	narrow = window{30, 10}
+	middle = window{200, 20} // for the search for shorter scenarios, whose result is judged again
 	wide   = window{10000, 1000}
 )
 
 // ExplainLives judges recordings that share N and the choice to hold tickets.
 // If counts is set, it says which lives fit only if a refusal counts as a failure.
-func (t *TLC) ExplainLives(ctx context.Context, n int, holds, counts bool, recs []lifeRecording) (got []explained, counted []bool, err error) {
+func (t *TLC) ExplainLives(ctx context.Context, n int, holds, counts bool, last window, recs []lifeRecording) (got []explained, counted []bool, err error) {
 	got, err = t.explainLives(ctx, n, holds, narrow, recs)
 	counted = make([]bool, len(recs))
 	if err != nil {
@@ -231,7 +236,7 @@ func (t *TLC) ExplainLives(ctx context.Context, n int, holds, counts bool, recs 
 	if len(rest) == 0 {
 		return got, counted, nil
 	}
-	again, err := t.explainLives(ctx, n, holds, wide, rest)
+	again, err := t.explainLives(ctx, n, holds, last, rest)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -269,8 +274,8 @@ func knows(known []Difference, id string) bool {
 	return slices.ContainsFunc(known, func(d Difference) bool { return d.ID == id })
 }
 
-// JudgeBreaker gives every life a verdict.
-func JudgeBreaker(ctx context.Context, tlc *TLC, recs []*Record, known []Difference) ([]*Judgement, error) {
+// JudgeBreaker gives every life a verdict. TLC rejects what it cannot explain in the last window.
+func JudgeBreaker(ctx context.Context, tlc *TLC, recs []*Record, known []Difference, last window) ([]*Judgement, error) {
 	out := make([]*Judgement, len(recs))
 	groups := map[int][]lifeRecording{}
 	owner := map[int][]int{}
@@ -320,7 +325,7 @@ func JudgeBreaker(ctx context.Context, tlc *TLC, recs []*Record, known []Differe
 		wg.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			got, counted, err := tlc.ExplainLives(ctx, n, holds, knows(known, "breaker-counts-refusals"), list)
+			got, counted, err := tlc.ExplainLives(ctx, n, holds, knows(known, "breaker-counts-refusals"), last, list)
 			mu.Lock()
 			defer mu.Unlock()
 			results[n] = answer{got, counted}

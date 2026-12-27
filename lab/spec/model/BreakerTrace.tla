@@ -14,6 +14,7 @@
    ex     requests to the KDC, at the time when the lab read them. `again` says
           that the same request, or for a proof the same proof, came before.
           `read` is that of the answer
+   last   the last moment of the recording
    out    what became of request i: "ok" (its token reached the upstream),
           "refused" or "none", and when the lab saw it
 
@@ -145,15 +146,20 @@ Jump == /\ ~Urgent /\ UNCHANGED <<idx,fed,sent,cur,tally,fin>>
 
 TraceNext == ~Finished /\ (Step \/ (~AtOnce /\ (Skip \/ Blur \/ Late1 \/ Count \/ Jump)))
 TraceSpec == TraceInit /\ [][TraceNext]_tv
-\* What can no longer matter must not keep two states apart: when a decided request
-\* came, exact ends of tickets that outlive the recording, counters of identities,
-\* and the parts of the observer for S8 and S12. The lab compares the tokens.
+\* What can no longer matter must not keep two states apart:
+\* - when a request or an attempt began, if the recording ends before W or L,
+\* - exact ends of tickets that outlive the recording, and counters of identities,
+\* - the cause of a refusal, which the lab checks in the text of the answer,
+\* - the observer. Breaker keeps its rules in every behaviour, and the lab compares the tokens.
 Past(u) == IF t-u<Sec THEN u ELSE 0
-View == <<[x EXCEPT !.r=[i \in Ids |-> IF Decided(i) THEN [Absent EXCEPT !.state=r[i].state] ELSE r[i]],
+Short(u,limit) == IF Rec.last<u+limit THEN 0 ELSE u
+View == <<[x EXCEPT !.r=[i \in Ids |-> [Absent EXCEPT !.state=r[i].state, !.left=~Decided(i) /\ r[i].left,
+                                        !.since=IF Decided(i) THEN 0 ELSE Short(r[i].since,W)]],
+                    !.a.since=Short(@,L), !.a.healthyStart=FALSE,
                     !.tgt=[g EXCEPT !.expiry=IF Usable THEN 1 ELSE 0, !.replace=IF @>t THEN 1 ELSE 0],
                     !.ticket=IF Held THEN 1 ELSE 0, !.openUntil=Past(@),
                     !.auth=0, !.seq=0, !.late=FALSE],
-          [audit EXCEPT !.starts= <<>>, !.total=0, !.seen={}],rec,idx,fed,sent,cur,tally,Past(fin),must>>
+          rec,idx,fed,sent,cur,tally,Past(fin),must>>
 
 \* One worker, so that a register belongs to all states. Prints the last moment
 \* that some behaviour reached: what was due then has no explanation.

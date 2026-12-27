@@ -109,7 +109,7 @@ func TestModelJudgesLives(t *testing.T) {
 	for i, l := range lives {
 		recs[i] = l.t.wait(time.Second).add(Event{Conn: "-", Kind: EvDone}).rec
 	}
-	js, err := JudgeBreaker(t.Context(), tlc, recs, BreakerDifferences)
+	js, err := JudgeBreaker(t.Context(), tlc, recs, BreakerDifferences, wide)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestCountedRefusals(t *testing.T) {
 		known   []Difference
 		verdict string
 	}{{BreakerDifferences, Accepted}, {BreakerDifferences[1:], Rejected}} {
-		js, err := JudgeBreaker(t.Context(), tlc, []*Record{rec}, c.known)
+		js, err := JudgeBreaker(t.Context(), tlc, []*Record{rec}, c.known, wide)
 		if err != nil {
 			t.Fatal(err)
 		}

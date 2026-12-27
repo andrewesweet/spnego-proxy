@@ -31,7 +31,9 @@ type SuiteOptions struct {
 	Known   []Difference
 	Shrink  bool
 	Verbose bool
-	TLC     *TLC
+
+	rough bool // judge fast, for a result that is judged again
+	TLC   *TLC
 }
 
 // SetKnown chooses the known differences by id.
@@ -364,7 +366,11 @@ func (o SuiteOptions) start(ctx context.Context) (player, error) {
 
 func (o SuiteOptions) judge(ctx context.Context, recs []*Record) ([]*Judgement, error) {
 	if o.Area == "breaker" {
-		return JudgeBreaker(ctx, o.TLC, recs, o.Known)
+		last := wide
+		if o.rough {
+			last = middle
+		}
+		return JudgeBreaker(ctx, o.TLC, recs, o.Known, last)
 	}
 	return Judge(ctx, o.TLC, recs, o.LimitF, o.Known)
 }

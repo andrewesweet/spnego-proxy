@@ -7,16 +7,22 @@ import (
 )
 
 // shrinkAll looks for a shorter scenario for each fault. Every round plays all
-// candidates of all faults at once, each three times, because a race need not
-// show every time, and gives them to TLC together.
+// candidates of all faults at once and gives them to TLC together. A tunnel plays
+// each three times, because a race need not show every time.
 func shrinkAll(ctx context.Context, rig player, opt SuiteOptions, faults []*Fault) error {
-	const maxFaults, rounds, tries = 8, 6, 3
-	const budget = 25 * time.Second
+	const maxFaults, rounds = 8, 6
+	const budget, patience = 25 * time.Second, 40 * time.Second
+	tries, rough := 3, opt
+	if opt.Area == "breaker" {
+		tries, rough.rough = 1, true
+	}
 	started := time.Now()
+	limited, stop := context.WithTimeout(ctx, patience)
+	defer stop()
 	todo := faults[:min(len(faults), maxFaults)]
-	busy := make([]bool, len(todo))
+	busy, first := make([]bool, len(todo)), make([]*Judgement, len(todo))
 	for i := range busy {
-		busy[i] = true
+		busy[i], first[i] = true, todo[i].Best
 	}
 	for round := 0; round < rounds && time.Since(started) < budget; round++ {
 		var list []*Scenario
@@ -34,7 +40,10 @@ func shrinkAll(ctx context.Context, rig player, opt SuiteOptions, faults []*Faul
 		if len(list) == 0 {
 			break
 		}
-		js, err := playAndJudge(ctx, rig, opt, list)
+		js, err := playAndJudge(limited, rig, rough, list)
+		if limited.Err() != nil && ctx.Err() == nil {
+			break // what the rounds before have found is good enough
+		}
 		if err != nil {
 			return err
 		}
@@ -72,6 +81,11 @@ func shrinkAll(ctx context.Context, rig player, opt SuiteOptions, faults []*Faul
 		f.Best.Attempts++
 		if f.same(j) {
 			f.Best.Again++
+		}
+	}
+	for i, f := range todo {
+		if f.Best.Again == 0 && f.Best != first[i] {
+			f.Best, f.Shrunk = first[i], 0 // a fault of the search
 		}
 	}
 	return nil
@@ -128,6 +142,11 @@ func smaller(s *Scenario) []*Scenario {
 		if weight(c) < weight(s) {
 			out = append(out, c)
 		}
+	}
+	if half := len(s.Steps) / 2; half > 1 {
+		try(func(c *Scenario) { c.Steps = c.Steps[:half] })
+		try(func(c *Scenario) { c.Steps = c.Steps[half:] })
+		try(func(c *Scenario) { c.Steps = c.Steps[:half+half/2] })
 	}
 	for i := range s.Steps {
 		try(func(c *Scenario) {
