@@ -102,7 +102,7 @@ func TestCatalogueRules(t *testing.T) {
 	areas := map[string]bool{
 		"CLI": true, "LOG": true, "AUTH": true, "BREAKER": true, "NOPROXY": true,
 		"TUNNEL": true, "SHUTDOWN": true, "KEEPALIVE": true, "ALLOWLIST": true,
-		"TLS": true, "ERRORS": true, "FORWARDED": true, "LIMITS": true,
+		"TLS": true, "ERRORS": true, "FORWARDED": true, "LIMITS": true, "RULE": true,
 	}
 	levels := map[string]bool{"MUST": true, "SHOULD": true, "MAY": true, "CONTRACT": true}
 	priorities := map[string]bool{"P0": true, "P1": true, "P2": true}

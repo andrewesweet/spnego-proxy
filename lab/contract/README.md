@@ -44,6 +44,18 @@ Temporal and process behaviour lives in `lab/internal/contract/coded_*.go` and
 is registered in `CodedCases`. Coded cases use the same black-box process
 interface through `lab/internal/env`; no contestant code is imported.
 
+Cases derived directly from `lab/spec/rules/tunnel.md` use the marked catalogue
+ids `FEAT-RULE-1` to `FEAT-RULE-9` (the `FEAT-RULE-` prefix is reserved for
+this set). List them and their case ids with one command:
+
+```sh
+jq -r '.[] | select(.id | startswith("FEAT-RULE-")) | "\\(.id) \\(.source)"' lab/contract/catalogue.json
+```
+
+`FEAT-RULE-9` is the new TLS 1.2 form of TUNNEL-14; it deliberately sits
+beside the old FEAT-TUNNEL-2/FEAT-TLS-3 case, which still states the earlier
+contradicting demand.
+
 ## Running
 
 ```sh
