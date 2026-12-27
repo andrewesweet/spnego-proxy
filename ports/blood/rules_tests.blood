@@ -407,26 +407,26 @@ test "write_request writes framing afresh and drops the received framing fields"
 
 test "write_request adds or chains Forwarded and X-Forwarded headers" {
     let off = rt_written_request(
-        "GET http://example.com/ HTTP/1.1\r\nHost: other.com\r\nForwarded: for=192.0.2.60;proto=http\r\nX-Forwarded-For: 10.0.0.1\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: original.example.com\r\n\r\n",
+        "GET http://example.com/ HTTP/1.1\r\nHost: other.com\r\nForwarded: for=192.0.2.60;proto=http\r\nX-Forwarded-For: 198.51.100.1\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: original.example.com\r\n\r\n",
         rt_onward(),
     )?
-    assert off == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nForwarded: for=192.0.2.60;proto=http\r\nX-Forwarded-For: 10.0.0.1\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: original.example.com\r\nVia: 1.1 px\r\n\r\n"
+    assert off == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nForwarded: for=192.0.2.60;proto=http\r\nX-Forwarded-For: 198.51.100.1\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: original.example.com\r\nVia: 1.1 px\r\n\r\n"
 
     let fwd = rt_onward()
     fwd.forwarding.forwarded_id = "_deadbeef"
     let forwarded = rt_written_request(
-        "GET http://example.com/ HTTP/1.1\r\nHost: other.com\r\nForwarded: for=a\r\nForwarded: for=b\r\nX-Forwarded-For: 10.0.0.1\r\n\r\n",
+        "GET http://example.com/ HTTP/1.1\r\nHost: other.com\r\nForwarded: for=a\r\nForwarded: for=b\r\nX-Forwarded-For: 198.51.100.1\r\n\r\n",
         fwd,
     )?
-    assert forwarded == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-For: 10.0.0.1\r\nVia: 1.1 px\r\nForwarded: for=a, for=b, for=_deadbeef;proto=http\r\n\r\n"
+    assert forwarded == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-For: 198.51.100.1\r\nVia: 1.1 px\r\nForwarded: for=a, for=b, for=_deadbeef;proto=http\r\n\r\n"
 
     let xff = rt_onward()
     xff.forwarding.client_ip = "127.0.0.1"
     let xff_out = rt_written_request(
-        "GET http://example.com/ HTTP/1.1\r\nHost: other.com\r\nX-Forwarded-For: 10.0.0.1\r\nX-Forwarded-For: 10.0.0.2\r\n\r\n",
+        "GET http://example.com/ HTTP/1.1\r\nHost: other.com\r\nX-Forwarded-For: 198.51.100.1\r\nX-Forwarded-For: 198.51.100.2\r\n\r\n",
         xff,
     )?
-    assert xff_out == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\nX-Forwarded-For: 10.0.0.1, 10.0.0.2, 127.0.0.1\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Host: example.com\r\n\r\n"
+    assert xff_out == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\nX-Forwarded-For: 198.51.100.1, 198.51.100.2, 127.0.0.1\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Host: example.com\r\n\r\n"
 
     let preserved = rt_onward()
     preserved.forwarding.client_ip = "127.0.0.1"
