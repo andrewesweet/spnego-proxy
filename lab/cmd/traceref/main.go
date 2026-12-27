@@ -1459,6 +1459,9 @@ func (x *exchange) watch() {
 			}
 		}
 		over := c.closed && f.closed
+		if c.closed {
+			x.free() // the far side's connection takes no place
+		}
 		x.cond.Broadcast()
 		x.mu.Unlock()
 		if over {
