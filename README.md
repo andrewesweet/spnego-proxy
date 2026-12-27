@@ -306,11 +306,16 @@ A second 407 becomes 502 with `received-status=407`. Other methods get that
 502 immediately and are never replayed.
 
 The first timeout wins. Each connection attempt has one `-dial-timeout`
-(default 30 seconds) for DNS, TCP and TLS together. With both IPv4 and
-IPv6 addresses, the proxy tries both families in parallel after lookup.
-Either address can win. The other server may see a connection close
-without a request. When setup expires the client gets 504. The
-`Proxy-Status` error identifies the unfinished step.
+(default 30 seconds) for DNS, TCP and TLS together. When setup expires
+the client gets 504. The `Proxy-Status` error identifies the unfinished step.
+
+When a name has both IPv4 and IPv6 addresses, the preferred family
+normally gets a 250 ms head start. If the first connection stalls, the
+delay before trying the other family is a quarter of the shorter of
+`-dial-timeout` and the remaining CONNECT setup time, bounded to 10–250 ms.
+Disabled limits are ignored. With neither limit the delay is 250 ms.
+The timer starts after DNS, so a slow lookup can leave too little time
+for a second attempt.
 
 | Step | Error |
 | --- | --- |
