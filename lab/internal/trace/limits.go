@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -241,6 +242,37 @@ func (tl *timeline) overT() time.Duration {
 				from, passed = p.T, p.Num
 			}
 		}
+		// Without probes, as over TLS, only the receiver that does not read shows
+		// that a write may be blocked. What was sent after T and still arrives, in
+		// either direction, proves that T has not ended the tunnel.
+		to := tl.receiver(dir)
+		if to == "" || tl.pausedAt[to] == 0 || slices.ContainsFunc(tl.probes, func(p Event) bool { return p.Dir == dir }) {
+			continue
+		}
+		until := tl.now
+		if t := tl.resumed[to]; t > tl.pausedAt[to] {
+			until = t
+		}
+		var got int64
+		for _, a := range tl.arr[dir] {
+			if a.T < until {
+				got = a.Off
+			}
+		}
+		i := slices.IndexFunc(tl.send[dir], func(s Event) bool { return s.Off > got })
+		if i < 0 {
+			continue
+		}
+		first := max(tl.pausedAt[to], cmp.Or(tl.send[dir][i].T0, tl.send[dir][i].T))
+		late := map[string]int64{"up": 0, "down": 0}
+		for d := range late {
+			for _, s := range tl.send[d] {
+				if s.T < first+LimitT+Hard {
+					late[d] = s.Off
+				}
+			}
+		}
+		ends(first, until, late)
 	}
 	return over
 }
@@ -838,7 +870,8 @@ func (tl *timeline) passedAfterT() []Finding {
 			}
 			came := slices.IndexFunc(tl.arr[dir], func(a Event) bool { return a.Off > from })
 			from = s.Off
-			if gap := s.T - before; came >= 0 && gap > LimitT+Hard {
+			// The clock starts at the commit, and before is 0 until then.
+			if gap := s.T - before; before != 0 && came >= 0 && gap > LimitT+Hard {
 				return []Finding{{Rule: "TUNNEL-16", Verdict: Rejected, At: tl.arr[dir][came].T,
 					Text: fmt.Sprintf("the tunnel was silent for %v, and a byte %s that was sent then still goes through", gap.Round(time.Millisecond), dir)}}
 			}

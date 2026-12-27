@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -53,6 +54,19 @@ func TestLimitsOfTheRules(t *testing.T) {
 	held := func(evs ...Event) *Record { // the proxy has read bytes up to 9 from the target, which then aborts
 		return direct(append([]Event{at(2*ms, "f1", EvSend, "down", 9), at(3*ms, "c", EvArr, "down", 4), probed(4*ms, "down", 9, 9), at(5*ms, "f1", EvRst, "down", 0)}, evs...)...)
 	}
+	// The far side does not read until resume, and the proxy has 9 bytes for it
+	// from read on. Bytes the other way keep the tunnel from being silent. There
+	// are no probes over TLS.
+	stalled := func(read, resume time.Duration) *Record {
+		evs := []Event{at(2*ms, "f1", EvPause, "down", 0), at(3*ms, "c", EvSend, "up", 9)}
+		for i := int64(1); time.Duration(i)*500*ms < resume+400*ms; i++ {
+			t := time.Duration(i) * 500 * ms
+			evs = append(evs, at(t, "f1", EvSend, "down", i), at(t+ms, "c", EvArr, "down", i))
+		}
+		evs = append(evs, took(read, "up", 9, "read"), at(resume, "f1", EvResume, "down", 0), at(resume+2*ms, "f1", EvArr, "up", 4))
+		slices.SortStableFunc(evs, func(a, b Event) int { return cmp.Compare(a.T, b.T) })
+		return direct(evs...)
+	}
 	for _, c := range []struct {
 		name    string
 		rec     *Record
@@ -69,9 +83,14 @@ func TestLimitsOfTheRules(t *testing.T) {
 		{"T and F", direct(reset(LimitT + limitF + 5*ms)...), LimitT + limitF + 6*ms, Waiting, "TUNNEL-20"},
 		{"more than T and F", direct(), LimitT + limitF + Hard + 10*ms, Rejected, "TUNNEL-16"},
 		{"a byte after T", direct(at(LimitT+Hard+10*ms, "c", EvSend, "up", 5), at(LimitT+Hard+11*ms, "f1", EvArr, "up", 5)), LimitT + Hard + 20*ms, Rejected, "TUNNEL-16"},
+		{"a byte that comes right behind a late agreement", upstreamAt(2*LimitT, at(2*LimitT-ms/10, "f1", EvSend, "down", 5), reply(2*LimitT-ms/5, "f1", "200"),
+			says(2*LimitT, 200), at(2*LimitT+ms, "c", EvArr, "down", 5)), 2*LimitT + 2*ms, Waiting, ""},
 		{"a byte that is sent when T may have passed", direct(at(LimitT-500*ms, "c", EvSend, "up", 5), took(LimitT-400*ms, "up", 5, "read")), LimitT + Hard + 20*ms, Waiting, "TUNNEL-16"},
 		{"a byte that is lost although a later one proves that T has not passed", direct(at(LimitT-500*ms, "c", EvSend, "up", 5), took(LimitT-400*ms, "up", 5, "read"),
 			at(LimitT-300*ms, "f1", EvSend, "down", 5), at(LimitT-299*ms, "c", EvArr, "down", 5)), LimitT + Hard + 20*ms, Rejected, "TUNNEL-12"},
+		{"over TLS, held bytes of a write that T may have ended", stalled(LimitT+500*ms, LimitT+time.Second), LimitT + time.Second + Hard + 20*ms, Waiting, "TUNNEL-16"},
+		{"over TLS, held bytes that are lost before T", stalled(100*ms, time.Second), time.Second + Hard + 400*ms, Rejected, "TUNNEL-12"},
+		{"over TLS, held bytes that are lost although later ones prove that T has not passed", stalled(100*ms, LimitT+Hard), LimitT + 2*Hard + 400*ms, Rejected, "TUNNEL-12"},
 		{"held bytes when the client leaves after T", direct(at(LimitT-500*ms, "c", EvSend, "up", 5), probed(LimitT-400*ms, "up", 5, 0), at(LimitT-300*ms, "c", EvRst, "up", 0),
 			at(LimitT+limitF, "f1", EvReset, "up", 0), at(LimitT+limitF, "f1", EvGone, "", 0)), LimitT + limitF + 20*ms, Accepted, ""},
 
