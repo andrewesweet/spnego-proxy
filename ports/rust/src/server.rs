@@ -92,19 +92,18 @@ async fn accept(
     force: &CancellationToken,
 ) {
     let slots = max_conns.map(|n| Arc::new(Semaphore::new(n.min(Semaphore::MAX_PERMITS))));
-    let waiting = Arc::new(Semaphore::new(64));
+    // Reserve only the combined capacity before accept. Reserving a service
+    // slot here can strand it in accept while a client already waits for it.
+    let capacity = max_conns.map(|n| {
+        Arc::new(Semaphore::new(
+            n.saturating_add(64).min(Semaphore::MAX_PERMITS),
+        ))
+    });
     let mut backoff = Backoff::default();
     loop {
-        // Reserve a place before accept. All Q refusals can still be draining
-        // when a served client leaves, so either kind of place permits accept.
-        let (place, reserved) = if let Some(slots) = &slots {
-            tokio::select! {
-                biased;
-                slot = Arc::clone(slots).acquire_owned() => (None,slot.ok()),
-                place = Arc::clone(&waiting).acquire_owned() => (place.ok(),None),
-            }
-        } else {
-            (None, None)
+        let place = match &capacity {
+            Some(limit) => Arc::clone(limit).acquire_owned().await.ok(),
+            None => None,
         };
         match listener.accept().await {
             Ok((client, address)) => {
@@ -115,7 +114,11 @@ async fn accept(
                     force.clone(),
                     slots.clone(),
                 );
+                let reserved = slots
+                    .as_ref()
+                    .and_then(|s| Arc::clone(s).try_acquire_owned().ok());
                 let serve_client = async move {
+                    let _place = place;
                     let slot = if let Some(slot) = reserved {
                         Some(slot)
                     } else if let Some(slots) = slots {
@@ -134,7 +137,6 @@ async fn accept(
                     } else {
                         None
                     };
-                    drop(place);
                     serve(client, address, config, shutdown).await;
                     drop(slot);
                 };
