@@ -388,6 +388,66 @@ fn a_delayed_failure_is_shared_by_every_waiting_caller() {
 }
 
 #[test]
+fn opening_and_reopening_log_the_cause_before_mapping_the_error() {
+    // Capture the real JSON logger in isolation from other tests' stderr.
+    if std::env::var_os("PROXY_TEST_BREAKER_LOG").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "opening_and_reopening_log_the_cause_before_mapping_the_error",
+            ])
+            .env("PROXY_TEST_BREAKER_LOG", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let records: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stderr)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let causes: Vec<_> = records
+            .iter()
+            .filter(|record| record["to"] == "open")
+            .map(|record| record["error"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            causes,
+            [
+                "no supported encryption type",
+                "no supported encryption type",
+                "login refused",
+                "login refused"
+            ]
+        );
+        return;
+    }
+    for reason in [
+        AuthError::Temporary {
+            message: "no supported encryption type".into(),
+            negotiation: false,
+            until: Instant::now(),
+        },
+        AuthError::Credential("login refused".into()),
+    ] {
+        let (mut source, ..) = CountingSource::failing();
+        source.result = Err(reason.clone());
+        let mut breaker = Breaker::new(source, 1, Duration::from_secs(10));
+        let mut now = Instant::now();
+        for _ in 0..2 {
+            let error = breaker.token_at(now).unwrap_err();
+            if matches!(reason, AuthError::Temporary { .. }) {
+                assert!(matches!(error, AuthError::BreakerOpen { .. }));
+            } else {
+                assert_eq!(error, reason);
+            }
+            let State::Open { until } = breaker.state() else {
+                panic!("expected open")
+            };
+            now = until;
+        }
+    }
+}
+
+#[test]
 fn after_the_cooldown_exactly_one_probe_is_made_and_its_failure_reopens() {
     let cooldown = Duration::from_secs(10);
     let (source, calls, _, _) = CountingSource::failing();
