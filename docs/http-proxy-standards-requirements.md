@@ -633,13 +633,14 @@ This behavior applies to plain HTTP and CONNECT through the upstream proxy, and 
 > — RFC 9110, §7.6.2
 
 **Level**: MUST / SHOULD
-**Details**: For TRACE and OPTIONS requests that include `Max-Forwards`, the proxy decrements the value and stops forwarding at zero. For OPTIONS a zero value gets a local 200. For a valid TRACE with zero value the proxy returns 200 with `Content-Type: message/http` and echoes the received request line, field lines and final empty line with their original octets, order, spacing, case and CRLF. It omits each field whose name contains any of `auth`, `cookie`, `token`, `secret`, `password`, `session`, `key`, `jwt` or `signature`, ignoring ASCII case, together with any continuation lines. It tests names only. The response has `Connection: close`, a recomputed `Content-Length`, and no `Allow`, `Via` or `Proxy-Status`. A received `Via` in the echoed request stays.
+**Details**: For TRACE and OPTIONS requests that include `Max-Forwards`, the proxy decrements the value and stops forwarding at zero. For OPTIONS a zero value gets a local 200. For a valid TRACE with zero value the proxy returns 200 with `Content-Type: message/http` and echoes the received request line, field lines and final empty line with their original octets, order, spacing, case and CRLF. It removes user information from the target URL. It omits each field whose name contains any of `auth`, `cookie`, `token`, `secret`, `password`, `session`, `key`, `jwt` or `signature`, ignoring ASCII case, together with any continuation lines. The field filter tests names only. The response has `Connection: close`, a recomputed `Content-Length`, and no `Allow`, `Via` or `Proxy-Status`. A received `Via` in the echoed request stays.
 
 **Testing strategy**:
 
 - **White-box integration test**: Send `OPTIONS * HTTP/1.1` with `Max-Forwards: 1`. Assert the proxy decrements to 0 and generates a 200 response itself.
 - **Send with Max-Forwards: 2**: Assert the upstream receives `Max-Forwards: 1`.
 - **TRACE reflection test**: Send a TRACE with `Max-Forwards: 0` and sensitive field names plus a retained field sharing a value. Assert the sensitive fields are absent and all other octets are echoed.
+- **TRACE target test**: Send absolute URLs with and without user information, including an embedded `@`. Check that the proxy removes only the user information and its separator, preserving any `@` in the path or query.
 - **Traceability**: RFC 9110 §7.6.2, RFC 9110 §9.3.8.
 
 ---

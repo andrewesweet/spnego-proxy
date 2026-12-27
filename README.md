@@ -234,14 +234,15 @@ the three fields pass unchanged after hop-by-hop removal. Direct
 connections keep their existing behaviour.
 
 A TRACE with `Max-Forwards: 0` gets a local 200 `message/http` echo of
-the received request before forwarding changes. The proxy omits each
-field and its continuations if the name contains any of these words,
-ignoring ASCII case.
+the received request before forwarding changes. The proxy removes user
+information from the target URL. It omits each field and its continuations
+if the name contains any of these words, ignoring ASCII case.
 
 `auth`, `cookie`, `token`, `secret`, `password`, `session`, `key`, `jwt`, `signature`
 
-Keep secrets out of TRACE. The request line and all other fields remain
-visible, even when they repeat a value from an omitted field.
+Keep secrets out of TRACE. The rest of the request line, including the
+path and query, and all other fields remain visible, even when they
+repeat a value from an omitted field.
 
 ### Malformed responses
 
