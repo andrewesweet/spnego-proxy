@@ -337,13 +337,14 @@ var BreakerDifferences = []Difference{
 	{ID: "breaker-counts-refusals", Rule: "BREAKER-8", Text: "a refusal after a rejected password counts as a failure and can open the breaker"},
 	{ID: "burst-attempts", Rule: "BREAKER-2", Text: "after a failed attempt the requests that waited for it make another one"},
 	{ID: "early-refresh", Rule: "BREAKER-6", Text: "an old TGT is replaced in the path of a request or not at all"},
+	{ID: "short-ticket", Rule: "BREAKER-6", Text: "with a TGT that lives for less than a minute more, a library sends another AS request without a proof"},
 	{ID: "proof-limit", Rule: "BREAKER-15", Text: "nothing limits the number of proofs", Flag: "password-tries"},
 }
 
 // touching returns the known differences that can matter for a life.
 func touching(rec *Record, known []Difference) []string {
 	var out []string
-	burst, old, denied := false, false, false
+	burst, old, denied, short := false, false, false, false
 	arrived := 0
 	end := rec.Events[len(rec.Events)-1].T
 	for _, e := range rec.Events {
@@ -358,9 +359,10 @@ func touching(rec *Record, known []Difference) []string {
 		case e.Due != 0 && e.Due < end+time.Second:
 			old = true
 		}
+		short = short || e.Due != 0 && e.End < e.T+time.Minute
 	}
 	for id, on := range map[string]bool{
-		"breaker-counts-refusals": true, "burst-attempts": burst, "early-refresh": old, "second-connect": denied,
+		"breaker-counts-refusals": true, "burst-attempts": burst, "early-refresh": old, "short-ticket": short, "second-connect": denied,
 	} {
 		if on && isKnown(known, id) {
 			out = append(out, id)
@@ -523,6 +525,7 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 			if e.Num == asking {
 				asking = 0
 			}
+			declined = e.Text == "decline"
 			if e.Due != 0 {
 				due, newest = e.Due, e.Ticket
 			}

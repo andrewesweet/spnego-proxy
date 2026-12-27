@@ -39,7 +39,7 @@ var Differences = []Difference{
 		change: func(rec *Record, r *recording) bool {
 			before := len(r.outs)
 			r.outs = slices.DeleteFunc(slices.Clone(r.outs), func(o output) bool {
-				return rec.Scenario.Link == "tls12" && o.kind == "end" && o.dir == "up" && o.eu && !o.ed && !o.ru && o.rd == 0
+				return rec.Scenario.Link == "tls12" && o.kind == "end" && o.dir == "up" && o.eu && !o.ed && !o.ru
 			})
 			return len(r.outs) < before
 		},
@@ -62,7 +62,8 @@ var Differences = []Difference{
 		Text: "a tunnel that is cut ends with FIN",
 		change: func(rec *Record, r *recording) bool {
 			return slices.ContainsFunc(r.outs, func(o output) bool {
-				return o.kind == "end" && (o.ru || o.rd != 0 || o.s || !(o.dir == "up" && o.eu || o.dir == "down" && o.ed))
+				late := slices.ContainsFunc(o.clocks, func(c string) bool { return c == "idle" || strings.HasPrefix(c, "write") })
+				return o.kind == "end" && (late || o.ru || o.rd != 0 || o.s || !(o.dir == "up" && o.eu || o.dir == "down" && o.ed))
 			}) && r.allow("cutEnd")
 		},
 	},
@@ -74,19 +75,8 @@ var Differences = []Difference{
 		},
 	},
 	{
-		ID: "signal-refuses", Rule: "TUNNEL-17",
-		Text: "the signal to stop refuses a CONNECT that was admitted before it",
-		change: func(rec *Record, r *recording) bool {
-			return slices.ContainsFunc(r.outs, func(o output) bool { return o.kind == "ref" && o.e == "stop" }) && r.allow("stopDrop")
-		},
-	},
-	{
 		ID: "received-status", Rule: "TUNNEL-9",
 		Text: "a refusal that is passed on has no `spnego-proxy; received-status=`",
-	},
-	{
-		ID: "own-error", Rule: "TUNNEL-9",
-		Text: "a refusal of a CONNECT that is not admitted has no error in Proxy-Status",
 	},
 	{
 		ID: "tunnel-log", Rule: "TUNNEL-20",

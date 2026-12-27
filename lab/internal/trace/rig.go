@@ -524,6 +524,7 @@ func (x *exchange) connect(ctx context.Context) error {
 	early := make([]byte, x.sc.Early)
 	x.up.fill(0, early)
 	x.upOff = int64(len(early))
+	time.Sleep(x.sc.Hold)
 	x.client.do(func() {
 		if x.sc.Split {
 			cut := len(req) - 3
@@ -694,7 +695,12 @@ func (x *exchange) act(st Step, l *link, name, dir string, s stream, off *int64)
 		if e, ok := x.probe(dir); ok {
 			x.rec.add(e)
 		}
-		x.rec.add(Event{Conn: name, Kind: EvRst, Dir: dir})
+		e := Event{Conn: name, Kind: EvRst, Dir: dir}
+		// A reply that still waits in the queue has not been sent, whatever the record says.
+		if p, err := l.peer(); err == nil && p.found && !l.tls() && l.pending.Load() == 0 && p.rx == 0 && p.received >= l.accepted.Load() && l.accepted.Load() > 0 {
+			e.Text = "read" // the proxy has read all that was sent
+		}
+		x.rec.add(e)
 		l.reset()
 	case "barefin":
 		x.rec.add(Event{Conn: name, Kind: EvRst, Dir: dir, Text: "FIN without close_notify"})

@@ -44,7 +44,7 @@
    Nudge     the tolerance of BREAKER-6, 15 and 16: the replacement time and the
              ends of the two pauses may come up to 1 s earlier or later
    Fade      that of BREAKER-10: a ticket may end up to 1 s earlier or later
-   Differ    steps that only a known difference explains
+   Differ    steps that only a known difference explains, and Extra
 
  There is one KDC. The proxy cannot know that it is not the primary, so it is.
  The lab's KDC can always be reached. So an attempt fails only after a packet,
@@ -219,6 +219,11 @@ Differ ==
     \/ Uses("burst-attempts") /\ t=fin /\ \E i \in Ids : /\ r[i].state="bad" /\ ~r[i].chal /\ Next1(i)
                                                        /\ Only("Retry",[x EXCEPT !.r[i].state="retry"])
 
+\* An AS request that nobody needs. No proof follows, and its answer is skipped.
+Extra == /\ ~tally /\ Uses("short-ticket") /\ a.active /\ a.step="idle" /\ Usable /\ g.expiry<t+60*Sec
+         /\ sent<Len(Rec.ex) /\ LET p == Rec.ex[sent+1] IN p.k="as" /\ t<=p.t /\ p.t<=t+Sec
+         /\ Only("Extra",x) /\ sent'=sent+1 /\ UNCHANGED <<idx,fed,cur,tally,fin,got>>
+
 Urgent == tally \/ x.wake \/ Pending#{} \/ Expired \/ a.grant \/ a.fatal \/ MustStop
 \* These moments must not pass unused. The clock stops at the first one.
 Deadlines ==
@@ -239,7 +244,7 @@ Jump == /\ ~Urgent /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
            IN all#{} /\ u>t /\ Only("Jump",[x EXCEPT !.now=u, !.tgt=IF @.expiry<=u THEN NoTgt ELSE @,
                                     !.proofs=IF ~a.active /\ x.free<=u THEN 0 ELSE @])
 
-TraceNext == ~Finished /\ (Step \/ (~AtOnce /\ (Skip \/ Blur \/ Late1 \/ Count \/ Nudge \/ Fade \/ Differ \/ Jump)))
+TraceNext == ~Finished /\ (Step \/ (~AtOnce /\ (Skip \/ Blur \/ Late1 \/ Count \/ Nudge \/ Fade \/ Differ \/ Extra \/ Jump)))
 TraceSpec == TraceInit /\ [][TraceNext]_tv
 \* What can no longer matter must not keep two states apart:
 \* - times after the recording, or so long ago that no tolerance reaches them,

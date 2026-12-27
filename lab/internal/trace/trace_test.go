@@ -142,6 +142,14 @@ func TestLimits(t *testing.T) {
 			Event{T: 5 * ms, Conn: "f1", Kind: EvReply, Text: "403te"}, at(6*ms, "f1", EvFin, "down", 0), at(8*ms, "c", EvReset, "down", 0)),
 			LimitR + Hard, Accepted, ""},
 		{"a refusal that is not passed on", upstream(Event{T: 5 * ms, Conn: "f1", Kind: EvReply, Text: "403te"}), LimitR, Rejected, "TUNNEL-6"},
+		{"a refusal after an agreement that was read", upstream(
+			Event{T: 5 * ms, Conn: "f1", Kind: EvReply, Text: "200"}, Event{T: 9 * ms, Conn: "f1", Kind: EvRst, Dir: "down", Text: "read"},
+			Event{T: 12 * ms, Conn: "c", Kind: EvHead, Num: 502, Text: "HTTP/1.1 502 X\r\nProxy-Status: spnego-proxy; error=connection_terminated\r\nContent-Length: 0\r\n\r\n"}),
+			13 * ms, Rejected, "TUNNEL-4"},
+		{"held bytes after T", direct(Event{T: 3 * ms, Conn: "c", Kind: EvPause}, at(4*ms, "f1", EvSend, "down", 9),
+			Event{T: 5 * ms, Conn: "p", Kind: EvProbe, Dir: "down", Off: 9, Num: 4}, at(LimitT+6*ms, "f1", EvReset, "up", 0),
+			Event{T: LimitT + Soft + 300*ms, Conn: "c", Kind: EvResume}, at(LimitT+Soft+301*ms, "c", EvArr, "down", 9)),
+			LimitT + Soft + 310*ms, Rejected, "TUNNEL-16"},
 		{"R in time", silent, LimitR + 5200*ms, Accepted, ""},
 		{"R too early", hasty, LimitR/2 + ms, Rejected, "TUNNEL-6"},
 	} {

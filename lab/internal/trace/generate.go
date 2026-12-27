@@ -96,7 +96,7 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		links = focus.Links
 	}
 	s.Link = links[g.IntN(len(links))]
-	if kind >= 20 || len(focus.Modes) > 0 && focus.Modes[0] == "direct" {
+	if kind >= 30 || len(focus.Modes) > 0 && focus.Modes[0] == "direct" {
 		return nil
 	}
 	reply := func(arg string, n int, wait string, gap time.Duration) {
@@ -124,7 +124,10 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		}
 	case kind < 7: // an agreement in time ends S
 		s.Setup, s.Limits = true, true
-		reply("200", 0, first.Wait, first.Gap)
+		if g.chance(70) { // and what was sent early leaves no clock behind
+			g.add(Step{Who: "client", Op: "send", N: g.size(), Fin: g.chance(70)})
+		}
+		reply("200", 1+g.IntN(100), first.Wait, first.Gap)
 		for range 4 {
 			g.add(Step{Who: "far", Op: "send", N: g.size(), Gap: 900 * time.Millisecond})
 		}
@@ -177,7 +180,7 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		if s.Off || g.chance(40) {
 			g.add(Step{Who: sender, Op: "rst", Gap: time.Duration(20+g.IntN(80)) * time.Millisecond})
 		}
-	default: // an end that was passed on, and then a cut
+	case kind < 20: // an end that was passed on, and then a cut
 		reply("200", g.size(), first.Wait, first.Gap)
 		sides := []string{"client", "far"}
 		if g.chance(50) {
@@ -189,6 +192,42 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 			g.s.Steps = g.s.Steps[:len(g.s.Steps)-1]
 			s.Limits = true
 		}
+	case kind < 22: // room comes only after T has cut the tunnel
+		s.Block, s.Limits, s.Link = true, true, "plain"
+		reply("200", 0, first.Wait, first.Gap)
+		sender, receiver := "far", "client"
+		if g.chance(50) {
+			sender, receiver = receiver, sender
+		}
+		g.add(Step{Who: receiver, Op: "pause", Wait: "answered"})
+		g.add(Step{Who: sender, Op: "send", N: 6<<20 + g.IntN(6<<20)})
+		g.add(Step{Who: receiver, Op: "resume", Wait: "blocked", Gap: LimitT + Hard + time.Duration(100+g.IntN(900))*time.Millisecond})
+	case kind < 23: // S does not count from the connection
+		s.Setup, s.Limits, s.Off = true, true, true
+		s.Hold = time.Duration(1300+g.IntN(500)) * time.Millisecond
+	case kind < 24: // nor from the 407
+		s.Setup, s.Limits, s.Off = true, true, true
+		reply("407", 0, first.Wait, time.Duration(1350+g.IntN(400))*time.Millisecond)
+	case kind < 25:
+		s.Now, s.Minus = true, true
+		reply("200", g.size(), first.Wait, first.Gap)
+		g.add(Step{Who: "client", Op: "send", N: g.size(), Wait: "answered"})
+		g.add(Step{Who: "proxy", Op: "signal", Gap: g.gap()})
+	case kind < 26, kind >= 28: // the agreement is the commit, whatever follows it
+		s.Link = "plain"
+		reply("200", g.IntN(100), first.Wait, first.Gap)
+		g.add(Step{Who: "far", Op: "rst", Gap: time.Duration(500+g.IntN(7500)) * time.Microsecond})
+	case kind < 28: // what the proxy holds outlives the abort of its sender
+		s.Block, s.Link = true, "plain"
+		reply("200", 0, first.Wait, first.Gap)
+		sender, receiver := "far", "client"
+		if g.chance(50) {
+			sender, receiver = receiver, sender
+		}
+		g.add(Step{Who: receiver, Op: "pause", Wait: "answered"})
+		g.add(Step{Who: sender, Op: "send", N: 6<<20 + g.IntN(6<<20)})
+		g.add(Step{Who: sender, Op: "rst", Wait: "blocked", Gap: g.gap()})
+		g.add(Step{Who: receiver, Op: "resume", Gap: time.Duration(20+g.IntN(1000)) * time.Millisecond})
 	}
 	return s
 }
@@ -502,7 +541,7 @@ func (g *generator) signal() {
 	steps = append(steps, st)
 	steps = append(steps, g.s.Steps[at:]...)
 	if g.chance(50) {
-		steps = append(steps, Step{Who: "client", Op: "late", Gap: Soft + 200*time.Millisecond})
+		steps = append(steps, Step{Who: "client", Op: "late", Gap: Soft + 100*time.Millisecond})
 	}
 	g.s.Steps = steps
 }

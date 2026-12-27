@@ -22,6 +22,7 @@ var States = []string{
 	"an abort cuts a tunnel, the living side is reset", "T cuts a tunnel, both sides are reset", "D cuts a tunnel with a reset",
 	"a cut after an end that was passed on", "a paused side is reset F later",
 	"an admitted CONNECT is answered after the signal", "D = 0 ends the process at the signal",
+	"room comes after T", "a CONNECT long after its connection", "a target aborts right after the agreement",
 	"a client waits for a place", "the upstream's own Proxy-Status is passed on", "a line `tunnel closed`",
 	"two inputs within 1 ms", "an input within 5 ms of a limit",
 }
@@ -136,6 +137,17 @@ func coverage(rec *Record) map[string]bool {
 		set("S passes after a 407", len(tl.asks) > 1)
 	}
 	set("D = 0 ends the process at the signal", rec.Scenario.Now && tl.exit != 0)
+	for _, dir := range []string{"up", "down"} {
+		_, cut, ok := int64(0), time.Duration(0), false
+		if open {
+			_, cut, ok = tl.stuck(dir)
+		}
+		set("room comes after T", ok && cut != 0)
+	}
+	set("a CONNECT long after its connection", rec.Scenario.Hold > 0 && len(tl.asks) > 0)
+	for i, e := range tl.replies {
+		set("a target aborts right after the agreement", e.Kind == EvRst && i > 0 && classOf(tl.replies[i-1].Text) == "agreement" && e.T-tl.replies[i-1].T < 6*time.Millisecond)
+	}
 	set("a client waits for a place", tl.full != 0 && tl.conns["f1"] > tl.connect)
 	set("the upstream's own Proxy-Status is passed on", answered && len(members(strings.Join(parseHead(tl.head.Text).fields.Values("Proxy-Status"), ","))) > 1)
 	set("a line `tunnel closed`", len(tl.logs) > 0)

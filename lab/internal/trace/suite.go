@@ -208,8 +208,13 @@ func (s *Scenario) describe() string {
 	if s.Setup {
 		out += ", S on"
 	}
-	if s.Now {
+	if s.Minus {
+		out += ", D < 0"
+	} else if s.Now {
 		out += ", D = 0"
+	}
+	if s.Hold > 0 {
+		out += fmt.Sprintf(", CONNECT %v after the connection", s.Hold)
 	}
 	if s.Crowd > 0 {
 		out += fmt.Sprintf(", %d clients before it and as many places", s.Crowd)
@@ -266,6 +271,9 @@ func RunSuite(ctx context.Context, opt SuiteOptions) (*Report, error) {
 	default:
 		if opt.Count == 0 {
 			opt.Count = map[string]int{"tunnel": 300, "breaker": 100}[opt.Area]
+			if opt.Only >= 0 {
+				opt.Count = 3
+			}
 		}
 		for i := range opt.Count {
 			if opt.Only < 0 {

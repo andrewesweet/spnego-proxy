@@ -220,6 +220,7 @@ func TestKnownLives(t *testing.T) {
 		{"burst-attempts", life1("right", 3).arrive(1).arrive(2).asks("as").wait(1100*ms).answer(1, "error").refused(1).wait(300*ms).ask("as", "error").refused(2)},
 		{"second-connect", life1("right", 3).arrive(1).success(1).wait(1200 * ms).arrive(2).denied(2).refused407(2).wait(3 * time.Second)},
 		{"second-connect", life1("right", 3).arrive(1).success(1).wait(1200 * ms).get(2).denied(2).refused407(2).wait(3 * time.Second)},
+		{"short-ticket", life1("right", 3).arrive(1).ends(12*time.Second).login("right", "accept").ask("as", "25").ask("tgs", "service").served(1)},
 		{"early-refresh", life1("right", 3).arrive(1).ends(12 * time.Second).success(1).wait(11200 * ms).arrive(2).served(2).wait(3 * time.Second)},
 		{"early-refresh", life1("right", 3).arrive(1).ends(12*time.Second).success(1).wait(11200*ms).
 			arrive(2).ends(12*time.Second).login("right", "accept").wait(300*ms).ask("tgs", "service").served(2).wait(time.Second)},

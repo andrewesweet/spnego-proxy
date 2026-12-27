@@ -238,7 +238,11 @@ func (r *Rig) start(ctx context.Context, key string, s *Scenario) (*rig, func(),
 		return nil, stop, err
 	}
 	g.closed = fmt.Sprintf("127.0.0.1:%d", port)
-	args := []string{"-dial-timeout", LimitC.String(), "-drain-timeout", s.drain().String()}
+	drain := s.drain()
+	if s.Minus {
+		drain = -time.Second
+	}
+	args := []string{"-dial-timeout", LimitC.String(), "-drain-timeout", drain.String()}
 	if s.Setup {
 		args = append(args, "-tunnel-setup-timeout", LimitS.String())
 	}

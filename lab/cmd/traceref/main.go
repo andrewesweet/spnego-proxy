@@ -59,6 +59,10 @@ var faults = map[string]string{
 	"bare":          "TUNNEL-7: the first CONNECT has no token",
 	"no-setup":      "TUNNEL-6: no limit for the set-up",
 	"setup-restart": "TUNNEL-6: a 407 starts S anew",
+	"setup-early":   "TUNNEL-6: S counts from the connection",
+	"late-room":     "TUNNEL-16: passes held bytes on after T when room comes",
+	"no-commit":     "TUNNEL-4: a target that aborts right after its agreement gets a 502",
+	"minus-drain":   "TUNNEL-17: takes a negative drain timeout for no limit",
 	"setup-407":     "TUNNEL-6: names the 407 when S has passed",
 	"mute":          "TUNNEL-9: says nothing about the origin of a refusal",
 	"drop-members":  "TUNNEL-9: removes the upstream's members of Proxy-Status",
@@ -98,11 +102,11 @@ const (
 )
 
 type config struct {
-	addr, proxy, noproxy, ports, ca, fault       string
-	useTLS                                       bool
-	readTimeout, dial, response, idle, drainTime time.Duration
-	setup                                        time.Duration
-	maxConns                                     int
+	addr, proxy, noproxy, ports, ca, fault string
+	useTLS                                 bool
+	dial, response, idle, drainTime        time.Duration
+	setup                                  time.Duration
+	maxConns                               int
 	*auth
 }
 
@@ -179,7 +183,7 @@ func main() {
 		<-sigs
 		close(s.stop)
 		_ = ln.Close()
-		if c.fault == "outlive" || c.fault == "zero-drain" && c.drainTime <= 0 {
+		if c.fault == "outlive" || c.fault == "zero-drain" && c.drainTime == 0 || c.fault == "minus-drain" && c.drainTime < 0 {
 			return
 		}
 		time.AfterFunc(max(c.drainTime, 0), s.deadline)
@@ -422,7 +426,7 @@ func (x *exchange) stopWork() {
 
 // admit starts S.
 func (x *exchange) admit() {
-	if x.s.setup <= 0 || x.s.fault == "no-setup" {
+	if x.s.setup <= 0 || x.s.fault == "no-setup" || x.setup != nil {
 		return
 	}
 	x.setup = time.AfterFunc(x.s.setup, func() {
@@ -455,6 +459,9 @@ func (x *exchange) enter(stage string) {
 func (s *server) serve(x *exchange) {
 	c := x.client.raw
 	defer c.Close()
+	if s.fault == "setup-early" {
+		x.admit()
+	}
 	br := bufio.NewReaderSize(c, 8<<10)
 	head, err := readHead(br)
 	if err != nil {
@@ -779,10 +786,6 @@ func (x *exchange) get(line string, fields map[string][]string) {
 
 // dial connects to the far side. It returns nil and no cause if the client left.
 func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
-	type result struct {
-		p   *peer
-		err error
-	}
 	limit := x.s.dial
 	if x.s.fault == "no-dial-time" {
 		limit = time.Hour
@@ -947,6 +950,13 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 			if s.stopped() && s.fault == "stop-drop" {
 				x.refuse(503, "connection_terminated", "")
 				return false
+			}
+			if s.fault == "no-commit" {
+				time.Sleep(10 * time.Millisecond)
+				if aborted(far.raw) {
+					x.refuseFor("connection_terminated")
+					return false
+				}
 			}
 			if !x.settle() {
 				x.refuseFor("")
@@ -1187,10 +1197,10 @@ func (x *exchange) write(from, to *peer, first string) {
 		x.mu.Lock()
 		// TLS 1.2 would turn the client's end into the end of the answer, so that
 		// end stays here.
-		for first == "" && len(from.held) == 0 && !to.closed && !x.timed() && x.reason == "" && (!from.ended || to.tls12()) {
+		for first == "" && len(from.held) == 0 && !to.closed && !x.done() && x.reason == "" && (!from.ended || to.tls12()) {
 			x.cond.Wait()
 		}
-		if to.closed || x.timed() {
+		if to.closed || x.done() {
 			x.mu.Unlock()
 			return
 		}
@@ -1234,6 +1244,9 @@ func (x *exchange) write(from, to *peer, first string) {
 		x.mu.Unlock()
 	}
 }
+
+// done reports whether nothing more may be passed on. The lock is held.
+func (x *exchange) done() bool { return x.timed() && x.s.fault != "late-room" }
 
 // timed reports whether T or D has ended the tunnel. The lock is held.
 func (x *exchange) timed() bool {
@@ -1309,7 +1322,7 @@ func (x *exchange) watch() {
 				if p == c {
 					from = f
 				}
-				if x.timed() || !from.gone {
+				if x.done() || !from.gone && s.fault != "late-room" {
 					from.held = nil // found no room, or comes from the side that lives
 				}
 				waits := len(from.held) > 0 || x.busy[i] || p == c && x.head && !x.timed()

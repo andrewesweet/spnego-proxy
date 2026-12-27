@@ -32,7 +32,7 @@ func runTrace(args []string) int {
 	fs.StringVar(&opt.Bin, "bin", "", "use an already built binary")
 	fs.StringVar(&opt.Area, "area", "tunnel", "tunnel or breaker")
 	fs.Uint64Var(&opt.Seed, "seed", 1, "seed of the scenarios")
-	fs.IntVar(&opt.Count, "count", 0, "number of scenarios (0 is the normal run of about a minute)")
+	fs.IntVar(&opt.Count, "count", 0, "number of scenarios, or of repeats of a single one (0 is the normal run of about a minute, or 3 repeats)")
 	only := fs.Int("only", -1, "run only this scenario of the seed")
 	fs.StringVar(&opt.Replay, "replay", "", "run the scenario in this file again, -count times (default 3)")
 	fs.StringVar(&opt.Out, "out", "", "directory for the records of runs that are not accepted")

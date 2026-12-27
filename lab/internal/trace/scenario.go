@@ -22,11 +22,12 @@ const (
 	LimitS = 2500 * time.Millisecond // -tunnel-setup-timeout, where a scenario wants it
 )
 
-// Tolerances. What must happen at once is fine up to Soft and a fault after
-// Hard. Between them a run is undecided. Early allows for the timer slack of
-// the lab's own machine: a limit that ends earlier than this is a fault.
+// Tolerances. What must happen at once is fine up to Soft, the 1 s of the
+// rules, and a fault after Hard. Between them a run is undecided. Early allows
+// for the timer slack of the lab's own machine: a limit that ends earlier than
+// this is a fault.
 const (
-	Soft  = 400 * time.Millisecond
+	Soft  = time.Second
 	Hard  = 1200 * time.Millisecond
 	Early = 20 * time.Millisecond
 )
@@ -47,9 +48,11 @@ type Scenario struct {
 	Split    bool   `json:"split,omitempty"`     // the CONNECT arrives in two pieces
 	EndEarly bool   `json:"end_early,omitempty"` // the client's FIN follows at once
 
-	Setup bool `json:"setup,omitempty"` // S is on
-	Now   bool `json:"now,omitempty"`   // D is 0
-	Crowd int  `json:"crowd,omitempty"` // K, and so many clients before this one
+	Setup bool          `json:"setup,omitempty"` // S is on
+	Now   bool          `json:"now,omitempty"`   // D is 0
+	Minus bool          `json:"minus,omitempty"` // and given as a negative value
+	Crowd int           `json:"crowd,omitempty"` // K, and so many clients before this one
+	Hold  time.Duration `json:"hold,omitempty"`  // the client is connected for so long before it sends its CONNECT
 
 	Steps []Step `json:"steps"`
 	// Of the area breaker, whose mode is "breaker".
