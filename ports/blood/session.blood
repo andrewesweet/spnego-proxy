@@ -866,7 +866,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
         return s.bad_response(.UpstreamRejectedAuth, "upstream answered 407", cfg, now)
     }
     if connect && head.status >= 200 && head.status < 300 {
-        write_tunnel_open(head, cfg.pseudonym, mut s.client.tx)
+        write_tunnel_open(head, cfg.pseudonym, std.sys.Clock.wall(), mut s.client.tx)
         if !s.direct { s.bound = cfg.upstream.clone() }
         Log.event(.Debug, "CONNECT tunnel established", [attr("client_addr", s.peer), attr("upstream_addr", cfg.upstream)])
         s.commit(now)

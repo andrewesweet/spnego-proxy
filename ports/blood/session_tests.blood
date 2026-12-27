@@ -177,6 +177,36 @@ fn open_tunnel() -> Session {
     s
 }
 
+test "zero disables each request, response, setup and tunnel deadline" {
+    provide { std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, OpenSsl, Log.Live(false) } {
+        for flag in ["-read-timeout", "-response-timeout", "-tunnel-setup-timeout", "-idle-timeout"] {
+            let opts = Options.parse(["-proxy", "up.example:3128", flag.clone(), "0"])?
+            assert opts.problem() is .None
+            let cfg = build_config(opts)?
+            let partial = client_says("GET /")
+            assert partial.drive(cfg, false, 0) is .Nothing
+            assert partial.deadline(cfg).is_none() == (flag == "-read-timeout")
+
+            let response = client_says(GET_ONE)
+            forward(mut response, cfg)
+            let _ = drain(mut response.server)
+            assert response.deadline(cfg).is_none() == (flag == "-response-timeout")
+
+            let setup = client_says("CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n")
+            assert setup.drive(cfg, false, 0) is .Token
+            assert setup.deadline(cfg).is_none() == (flag == "-tunnel-setup-timeout")
+
+            let tunnel = open_tunnel()
+            assert tunnel.deadline(cfg).is_none() == (flag == "-idle-timeout")
+            tunnel.server.tx.push_str("blocked")
+            tunnel.wrote(Taken { client: false, server: false }, 0)
+            assert tunnel.server.stuck_since.is_some()
+            tunnel.progress(SECOND)
+            assert tunnel.deadline(cfg).is_none() == (flag == "-idle-timeout")
+        }
+    }
+}
+
 test "a tunnel without an idle timeout sets no timer and survives any pause" {
     let cfg = test_config("")
     cfg.idle_timeout = 0
@@ -755,6 +785,27 @@ test "a 407 reports the ticket of the failed GET before accepting the next reque
         assert drain(mut s.client).starts_with("HTTP/1.1 502 ")
         s.client.rx.push_str(GET_TWO)
         assert s.drive(cfg, false, 2) is .Token
+    }
+}
+
+test "a tunnel open leaves the first payload byte after the complete head" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let s = client_says("CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n")
+        forward(mut s, cfg)
+        let _ = drain(mut s.server)
+        s.server.rx.push_str("HTTP/1.1 200 OK\r\nX-Bytes: ")
+        s.server.rx.push_byte(255)
+        s.server.rx.push_str("\r\nContent-Length: 8\r\n\r\nbanner")
+        assert s.drive(cfg, false, 0) is .Nothing
+        assert s.phase is .Tunnel
+        let expected = std.bytes.Bytes.new()
+        expected.push_str("HTTP/1.1 200 OK\r\nX-Bytes: ")
+        expected.push_byte(255)
+        expected.push_str("\r\nDate: ${http_date(std.sys.Clock.wall())}\r\nVia: 1.1 ${cfg.pseudonym}\r\n\r\n")
+        assert s.head_left == expected.len()
+        expected.push_str("banner")
+        assert s.client.tx.view_of() == expected.view_of()
     }
 }
 

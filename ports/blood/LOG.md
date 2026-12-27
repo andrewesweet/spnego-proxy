@@ -397,3 +397,31 @@ After merging `8ba2982` I reran FEAT-RULE-50 to 59 with `LAB_NET` unset.
 All ten passed, including the two new FEAT-RULE-57 cases with both
 address families ready on the direct and upstream routes. The dialler
 tries one address at a time. No port change was needed.
+
+## TUNNEL-4 and zero durations, 27 December 2026
+
+The old test required the proxy to discard a field on an upstream 2xx
+to CONNECT. Three new tests failed before the change. The output lost
+end-to-end fields, joined the Via lines and supplied no Date.
+In the session test the proxy counted 47 bytes of response head instead
+of 96. This count separates the response from the tunnel payload.
+
+The proxy now uses the ordinary response filter. It keeps field lines
+in order, including repeated Via lines, and copies the bytes after the
+colon without decoding them. The tests cover a non-UTF-8 byte, a banner
+in the same read, mixed line endings, two Connection lines, proxy
+authentication fields and misleading framing. The proxy keeps a received
+Date or supplies the time of receipt after filtering. Its own Via comes
+last. The direct answer is unchanged.
+
+Each zero flag went through the command-line parser. Zero removed the
+read, response, CONNECT setup and idle deadlines one at a time. The
+idle check included a blocked write. With a zero dial timeout both the
+resolver request and event loop had no deadline. With two seconds both
+had the same deadline. On a direct tunnel, strace saw the proxy enable
+SO_KEEPALIVE on two descriptors at 30s and none at zero.
+
+With the lab at `f6ed61a` and `LAB_NET` unset, `lab check` passed. All
+234 wire demands and all 17 Linux native checks passed. FEAT-AUTH-10
+needs macOS. These results precede the new v2.3.3 cases. No new FFI
+calls, C or unsafe code. No performance work.

@@ -2,7 +2,7 @@
 """Checks that need the whole process. Usage: process_checks.py prompt|tunnel|tls13 BINARY
 
 prompt  FEAT-AUTH-5: the password typed at a terminal is not echoed, and it logs in.
-tunnel  FEAT-TUNNEL-3: strace counts the writes and timed waits of a 1 MiB transfer.
+tunnel  FEAT-TUNNEL-3: strace checks TCP keep-alive and counts the writes and timed waits of a 1 MiB transfer.
 tls13   FEAT-TUNNEL-2.native: a TLS 1.3 upstream passes a half-close as close_notify,
         keeps the reverse direction open for the reply, and enforces the idle timeout.
 """
@@ -311,7 +311,7 @@ def prompt(tmp):
         subprocess.run([kdc, "stop", d], stdout=subprocess.DEVNULL)
 
 
-def tunnel(tmp, idle):
+def tunnel(tmp, idle, keepalive):
     trace, secret = tmp + "/trace", tmp + "/password"
     with open(os.open(secret, os.O_CREAT | os.O_WRONLY, 0o600), "w") as f:
         f.write("unused")
@@ -330,15 +330,20 @@ def tunnel(tmp, idle):
     t = threading.Thread(target=sink, daemon=True)
     t.start()
     port = free_port()
-    p = subprocess.Popen(["strace", "-f", "-qq", "-e", "trace=/write|send|epoll_p?wait|timer|alarm", "-o", trace,
+    p = subprocess.Popen(["strace", "-f", "-qq", "-e", "trace=/write|send|epoll_p?wait|timer|alarm|setsockopt", "-o", trace,
                           binary, "-addr", f"127.0.0.1:{port}", "-proxy", "127.0.0.1:1", "-user", "a", "-realm", "X",
                           "-config", tmp + "/krb5.conf", "-password-file", secret, "-noproxy", "*",
-                          "-connect-ports", "*", "-idle-timeout", idle],
+                          "-connect-ports", "*", "-idle-timeout", idle, "-keepalive", keepalive],
                          env=dict(os.environ, BLOOD_THREADS="1"), stderr=subprocess.PIPE, start_new_session=True)
     try:
         read_until(p.stderr.fileno(), b"listening")
         s = connect(port, f"127.0.0.1:{ls.getsockname()[1]}")
-        before = len(open(trace).readlines())
+        with open(trace) as f:
+            setup = f.readlines()
+        # Both sockets start with keep-alive off. Count distinct descriptors
+        # so that setting one end twice cannot stand in for setting both.
+        enabled = set(re.findall(r"setsockopt\((\d+), SOL_SOCKET, SO_KEEPALIVE, \[1\]", "".join(setup)))
+        assert len(enabled) == (0 if keepalive == "0" else 2), (keepalive, enabled)
         payload = os.urandom(MIB)
         s.sendall(payload)
         s.shutdown(socket.SHUT_WR)
@@ -346,7 +351,7 @@ def tunnel(tmp, idle):
         assert got and hashlib.sha256(got[0]).digest() == hashlib.sha256(payload).digest(), "the payload changed"
         assert s.recv(1) == b""
         time.sleep(0.2)
-        lines = open(trace).readlines()[before:]
+        lines = open(trace).readlines()[len(setup):]
     finally:
         os.killpg(p.pid, signal.SIGKILL)
         p.wait()
@@ -365,8 +370,8 @@ with tempfile.TemporaryDirectory() as tmp:
     elif what == "tls13":
         tls13(tmp, binary)
     else:
-        for idle in "30s", "0s":
-            writes, waits, timers = tunnel(tmp, idle)
+        for idle, keepalive in [("30s", "0"), ("0s", "30s")]:
+            writes, waits, timers = tunnel(tmp, idle, keepalive)
             assert 0 < writes <= 64 and waits + timers <= 1024
             assert timers == 0 or idle != "0s"
             os.unlink(tmp + "/password")

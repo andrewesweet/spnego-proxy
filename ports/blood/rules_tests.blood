@@ -593,17 +593,37 @@ test "interim responses drop body framing and keep end-to-end fields" {
     assert kept.to_str()? == "HTTP/1.1 100 Continue\r\nDate: Mon, 01 Jan 2001 00:00:00 GMT\r\nVia: 1.1 px\r\n\r\n"
 }
 
-test "tunnel and direct opens send only status and Via" {
-    let ok = rt_response("HTTP/1.1 200 Connection Established\r\nVia: 1.0 up\r\nX-Ignore: yes\r\nContent-Length: 0\r\n\r\n")?
+test "a tunnel open keeps end-to-end lines in order and strips framing and hop fields" {
+    let h = rt_response(rt_concat([
+        "HTTP/1.1 200 Connection Established\r\n",
+        "Via: 1.0 first\r\nSet-Cookie:\ta=1  \r\nX-Hop: secret\r\n",
+        "Connection: x-HOP, keep-alive\r\nKeep-Alive: timeout=5\r\n",
+        "Proxy-Connection: close\r\nTE: trailers\r\nUpgrade: chat\r\n",
+        "Proxy-Authenticate: Negotiate\r\npRoXy-Authentication-Info: secret\r\n",
+        "Date: Mon, 01 Jan 2001 00:00:00 GMT\r\nvIa: 1.1 second\n",
+        "X-Other: hidden\r\nConnection: X-Other\r\n",
+        "Content-Length: invalid\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n",
+        "Set-Cookie:b=2\r\n\r\n",
+    ]))?
     let out = std.bytes.Bytes.new()
-    write_tunnel_open(ok, "px", mut out)
-    assert out.to_str()? == "HTTP/1.1 200 OK\r\nVia: 1.0 up, 1.1 px\r\n\r\n"
+    write_tunnel_open(h, "px", std.time.Timestamp { ns: 0 }, mut out)
+    assert out.to_str()? == rt_concat([
+        "HTTP/1.1 200 OK\r\nVia: 1.0 first\r\nSet-Cookie:\ta=1  \r\n",
+        "Date: Mon, 01 Jan 2001 00:00:00 GMT\r\nvIa: 1.1 second\r\n",
+        "Set-Cookie:b=2\r\nVia: 1.1 px\r\n\r\n",
+    ])
+}
 
-    let rejected = rt_response("HTTP/1.1 201 Created\r\nX-Ignore: yes\r\n\r\n")?
-    let out2 = std.bytes.Bytes.new()
-    write_tunnel_open(rejected, "px", mut out2)
-    assert out2.to_str()? == "HTTP/1.1 201 Created\r\nVia: 1.1 px\r\n\r\n"
+test "a tunnel open adds the receipt date and its own Via after filtering" {
+    for fields in ["", "Connection: Via, Date\r\nVia: 1.1 hidden\r\nDate: Mon, 01 Jan 2001 00:00:00 GMT\r\n"] {
+        let h = rt_response("HTTP/1.0 201 Created\r\n${fields}X-Keep: yes\r\n\r\n")?
+        let out = std.bytes.Bytes.new()
+        write_tunnel_open(h, "px", std.time.Timestamp { ns: 784_887_151 * SECOND.to_i64() }, mut out)
+        assert out.to_str()? == "HTTP/1.1 201 Created\r\nX-Keep: yes\r\nDate: Tue, 15 Nov 1994 08:12:31 GMT\r\nVia: 1.0 px\r\n\r\n"
+    }
+}
 
+test "a direct open sends only status and Via" {
     let direct1 = std.bytes.Bytes.new()
     write_direct_open(1, "px", mut direct1)
     assert direct1.to_str()? == "HTTP/1.1 200 OK\r\nVia: 1.1 px\r\n\r\n"

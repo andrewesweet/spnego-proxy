@@ -215,6 +215,12 @@ next byte is tunnel data. An HTTP/1.0 response with `Transfer-Encoding` is
 unusable and gives 502. Any other status with an invalid or conflicting
 `Content-Length` is also unusable.
 
+On an upstream 2xx the proxy forwards end-to-end fields in order, keeping
+repeated lines separate. It removes hop-by-hop fields, proxy authentication
+fields and body framing. If no `Date` remains, it adds the time it received
+the response. It appends its own `Via` after the received lines. A direct
+tunnel still opens with only the status line and the proxy's `Via`.
+
 With TLS 1.2 to the upstream proxy, the target does not learn that the client
 has ended its sending. With TLS 1.2 to the upstream proxy, the end of the
 download also ends the upload. What the target has not got by then is lost, and
