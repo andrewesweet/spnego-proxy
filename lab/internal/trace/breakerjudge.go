@@ -337,7 +337,7 @@ var BreakerDifferences = []Difference{
 	{ID: "breaker-counts-refusals", Rule: "BREAKER-8", Text: "a refusal after a rejected password counts as a failure and can open the breaker"},
 	{ID: "burst-attempts", Rule: "BREAKER-2", Text: "after a failed attempt the requests that waited for it make another one"},
 	{ID: "early-refresh", Rule: "BREAKER-6", Text: "an old TGT is replaced in the path of a request or not at all"},
-	{ID: "short-ticket", Rule: "BREAKER-6", Text: "with a TGT that lives for less than a minute more, a library sends another AS request without a proof"},
+	{ID: "short-ticket", Rule: "BREAKER-6", Text: "with a TGT that lives for less than 30 s more, a library sends another AS request without a proof", Off: true},
 	{ID: "proof-limit", Rule: "BREAKER-15", Text: "nothing limits the number of proofs", Flag: "password-tries"},
 }
 
@@ -359,7 +359,7 @@ func touching(rec *Record, known []Difference) []string {
 		case e.Due != 0 && e.Due < end+time.Second:
 			old = true
 		}
-		short = short || e.Due != 0 && e.End < e.T+time.Minute
+		short = short || e.Due != 0 && e.End < e.T+31*time.Second
 	}
 	for id, on := range map[string]bool{
 		"breaker-counts-refusals": true, "burst-attempts": burst, "early-refresh": old, "short-ticket": short, "second-connect": denied,
@@ -831,6 +831,7 @@ var BreakerStates = []string{
 	"a request while the TGT is due", "a refresh beside a held ticket", "a TGT is renewed", "a login replaces a TGT", "a request after the old TGT has ended",
 	"a 407 to a CONNECT", "a 407 to another request", "a second CONNECT", "two 407 to one CONNECT", "a new service ticket after a 407", "a 407 within C of a refresh",
 	"more than N requests without a password", "S passes during an attempt",
+	"the KDC gives no answer to a login or a renewal", "the attempt goes on after that",
 }
 
 func breakerCoverage(rec *Record) map[string]bool {
@@ -840,6 +841,7 @@ func breakerCoverage(rec *Record) map[string]bool {
 	var open, began, granted time.Duration
 	var rejected, probing bool
 	busy := map[int64]bool{}
+	silent := false // the last message had no answer, and nobody was refused since
 	for _, e := range rec.Events {
 		switch e.Kind {
 		case EvArrive:
@@ -877,10 +879,17 @@ func breakerCoverage(rec *Record) map[string]bool {
 			}
 		case EvAsked:
 			asked++
+			// The next attempt could begin with a TGS request too, but not with a proof.
+			out["the attempt goes on after that"] = out["the attempt goes on after that"] || silent
+			silent = false
 			if probing {
 				out["a probe after C"] = true
 			}
 		case EvLost:
+			if rec.asked(e.Num) != "tgs" {
+				silent = true
+				out["the KDC gives no answer to a login or a renewal"] = true
+			}
 			if strings.HasPrefix(rec.asked(e.Num), "proof") {
 				out["an answer to a proof is lost"] = true
 			}
@@ -902,6 +911,7 @@ func breakerCoverage(rec *Record) map[string]bool {
 			if fromLab(e) {
 				continue
 			}
+			silent = false
 			if e.T-began > 5*time.Second {
 				out["an attempt of more than 5 s"] = true
 			}

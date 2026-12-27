@@ -28,10 +28,8 @@
  The steps of the proxy are hidden, also those that the lab saw later: a
  request to the KDC or a decision happens at most Sec before it is seen. So
  the lab's own delay is no contradiction, and "at once" is at most 1 s.
- The rules do not say how soon after its admission an attempt sends its first
- packet, nor how soon after an answer the next one or its end. Without a limit no
- recording could show that a refresh or a second way to a TGT is missing. So the
- lab allows First for each, which is 1 s too.
+ First is the tolerance of BREAKER-3 for the first message of an attempt and for
+ the next one, or the end, after an answer. It is 1 s too.
 
  The clock does not tick. It jumps to the next moment at which something is
  due. Every other step is a step of Breaker, except these:
@@ -62,7 +60,7 @@ ASSUME Len(Recs)<Store /\ TLCSet(Store,Recs)
 Rec == TLCGet(Store)[rec]
 NoPlan == <<>>
 Answers == {"Preauth","GrantAS","Accept","Reject","GrantService","Renewed","Decline","RefuseTGT","OtherError"}
-Steps == {"Compact"} \cup StartNames \cup (EndNames \ {"Cancel"}) \cup {"AS","Proof","Copy","TGS","Renew","Resend"}
+Steps == {"Compact"} \cup StartNames \cup (EndNames \ {"Cancel"}) \cup {"AS","Proof","Copy","TGS","Renew","Resend","Abandon"}
   \cup {"Join","Rejoin","Refuse","Forward","ResendUpstream","Challenge","Plain407","Leave","Notice","Read","Bar","File"}
   \cup {"EarlyTGT","EarlyTicket"} \cup Answers
 OneKdc == {"primary"}
@@ -155,6 +153,9 @@ Bound ==
    [] e="Leave" -> Now("leave") /\ Ev.i=d[1] /\ idx'=idx+1 /\ UNCHANGED <<fed,sent,cur,tally,fin,got,drift>>
    [] e="File" -> /\ fed<Len(Rec.files) /\ Rec.files[fed+1].t<=t /\ d[1]=Rec.files[fed+1].v
                   /\ fed'=fed+1 /\ UNCHANGED <<idx,sent,cur,tally,fin,got,drift>>
+   \* What follows is sent at once. An end instead is a Failure, which also gives up.
+   [] e="Abandon" -> /\ sent<Len(Rec.ex) /\ Rec.ex[sent+1].t<=t+Sec /\ (\A n \in cur : ~Rec.ex[n].read)
+                     /\ cur'={} /\ UNCHANGED <<idx,fed,sent,tally,fin,got,drift>>
    [] e \in Packets -> Sends(e,d) /\ UNCHANGED <<idx,fed,tally,fin,got,drift>>
    [] e \in EndNames -> /\ (e="Failure" => a.sent /\ ~MustRead /\ \A n \in cur : ~Rec.ex[n].read) /\ (e="Void" => MustStop \/ Expired)
                         /\ cur'={} /\ got'=0 /\ fin'=IF e \in {"Failure","Timeout"} THEN t ELSE fin
@@ -220,7 +221,7 @@ Differ ==
                                                        /\ Only("Retry",[x EXCEPT !.r[i].state="retry"])
 
 \* An AS request that nobody needs. No proof follows, and its answer is skipped.
-Extra == /\ ~tally /\ Uses("short-ticket") /\ a.active /\ a.step="idle" /\ Usable /\ g.expiry<t+60*Sec
+Extra == /\ ~tally /\ Uses("short-ticket") /\ a.active /\ a.step="idle" /\ Usable /\ g.expiry<t+31*Sec
          /\ sent<Len(Rec.ex) /\ LET p == Rec.ex[sent+1] IN p.k="as" /\ t<=p.t /\ p.t<=t+Sec
          /\ Only("Extra",x) /\ sent'=sent+1 /\ UNCHANGED <<idx,fed,cur,tally,fin,got>>
 

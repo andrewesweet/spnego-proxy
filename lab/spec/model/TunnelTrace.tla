@@ -94,7 +94,7 @@ Hidden(p) ==
               \/ Contact(1,p) \/ Ask(1,p) \/ Replace(1,p)
               \/ (Rec.far="accept" /\ Accept(1,p))
               \/ (Rec.far \notin {"accept","ignore"} /\ Fail(1,p) /\ last'=Rec.far)
-              \/ (Rec.soon /\ Out.rd#0 /\ Fail(1,p) /\ last'="connection_refused")
+              \/ (Rec.soon /\ Out.rd#0 /\ Fail(1,p) /\ last' \in {"connection_refused","connection_terminated"})
               \/ (May("S") /\ ExpireSetup(1,p))
               \/ (May("C") /\ ExpireConnect(1,p)))
          \/ Refuse(1,p)

@@ -110,6 +110,12 @@ func (a *tale) success(i int64) *tale {
 	return a.login("right", "accept").ask("tgs", "service").served(i)
 }
 
+// inDoubt is a life whose KDC has refused the new TGT with error 44. The second
+// request has arrived.
+func inDoubt() *tale {
+	return life1("right", 3).arrive(1).login("right", "accept").ask("tgs", "44").refused(1).wait(1200 * ms).arrive(2)
+}
+
 // lives are what TLC must explain (want is empty) or must not.
 var lives = []struct {
 	name, want string
@@ -139,6 +145,15 @@ var lives = []struct {
 		arrive(1).ask("as", "error").refused(1).wait(LimitCB+1500*ms).arrive(2).arrive(3).asks("as").asks("as").answer(2, "25").answer(3, "25")},
 	{"a retired TGT", "BREAKER-7", life1("right", 3).arrive(1).login("right", "accept").ask("tgs", "32").refused(1).
 		wait(1500*ms).arrive(2).ask("tgs", "32").refused(2)},
+	{"silence after the login, and then the old TGT", "", inDoubt().asks("as").wait(time.Second).ask("tgs", "service").served(2)},
+	{"silence after the proof, and then the old TGT", "", inDoubt().ask("as", "25").asks("proof right b").wait(time.Second).ask("tgs", "service").served(2)},
+	{"a second proof after silence", "BREAKER-4", inDoubt().ask("as", "25").asks("proof right b").wait(time.Second).ask("proof right c", "accept").ask("tgs", "service").served(2)},
+	{"an answer and then 2.5 s of nothing", "BREAKER-3", inDoubt().ask("as", "error").wait(2500*ms).ask("tgs", "service").served(2)},
+	{"a rejection that was read is no silence", "BREAKER-5", inDoubt().login("right", "24").ask("tgs", "service").served(2).wait(26*time.Hour).arrive(3).login("right", "24")},
+	{"silence after the renewal, and then a login", "", life1("right", 3).arrive(1).ends(12*time.Second).success(1).
+		wait(11*time.Second).arrive(2).served(2).ends(12*time.Second).asks("renew").wait(500*ms).login("right", "accept").ask("tgs", "service")},
+	{"silence after the renewal, and then the old TGT", "BREAKER-6", life1("right", 3).arrive(1).ends(12*time.Second).success(1).
+		wait(11*time.Second).arrive(2).served(2).asks("renew").wait(500*ms).ask("tgs", "service")},
 	{"a client that leaves ends no attempt", "", life1("right", 2).arrive(1).ask("as", "25").leave(1).ask("proof right a", "accept").ask("tgs", "service").
 		wait(1500 * ms).arrive(2).served(2)},
 

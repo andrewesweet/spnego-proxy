@@ -41,13 +41,19 @@ func (o *SuiteOptions) SetKnown(list string) error {
 	all := slices.Concat(Differences, BreakerDifferences)
 	switch list {
 	case "all":
-		o.Known = all
+		o.Known = slices.DeleteFunc(all, func(d Difference) bool { return d.Off })
 		return nil
 	case "none", "":
 		o.Known = nil
 		return nil
 	}
 	for _, id := range strings.Split(list, ",") {
+		if id == "all" {
+			if err := o.SetKnown(id); err != nil {
+				return err
+			}
+			continue
+		}
 		i := slices.IndexFunc(all, func(d Difference) bool { return d.ID == id })
 		if i < 0 {
 			return fmt.Errorf("unknown difference %q", id)

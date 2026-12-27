@@ -26,6 +26,7 @@ type Judgement struct {
 type Difference struct {
 	ID, Rule, Text string
 	Flag           string // the gap is that this flag is missing
+	Off            bool   // a fault of a port that is kept apart only when asked
 	// change takes the difference out of a recording, and returns false if the
 	// difference does not touch it. It is nil if only the limits see the gap.
 	change func(*Record, *recording) bool

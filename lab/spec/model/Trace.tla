@@ -20,7 +20,7 @@ Match ==
  IN /\ outbox'=IF decision THEN outbox \cup {record} ELSE outbox
     /\ CASE initial -> Consume(<<"Arrive",d[1],r[d[1]].method>>)
          [] decision \/ n \in EndNames \cup {"Read","Bar","Notice",
-                                      "Refresh","Replace","EarlyTGT","EarlyTicket"} -> Hide
+                                      "Refresh","Replace","EarlyTGT","EarlyTicket","Seek","Abandon"} -> Hide
          [] OTHER -> Consume(record)
 Deliver == \E e \in outbox :
              /\ Consume(e) /\ outbox'=outbox \ {e} /\ UNCHANGED vars

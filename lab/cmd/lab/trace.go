@@ -39,7 +39,7 @@ func runTrace(args []string) int {
 	fs.IntVar(&opt.Jobs, "jobs", 24, "scenarios at the same time")
 	fs.DurationVar(&opt.LimitF, "final-drain", 5*time.Second, "F of the tunnel rules")
 	links := fs.String("link", "", "only these links to the far side: direct, plain, tls13, tls12")
-	known := fs.String("known", "all", "known differences to report apart, by id: all, none or a list")
+	known := fs.String("known", "all", "known differences to report apart, by id: all, none or a list. all leaves out short-ticket, and all,short-ticket has it too")
 	noShrink := fs.Bool("no-shrink", false, "do not look for shorter scenarios")
 	fs.BoolVar(&opt.Verbose, "v", false, "print the record of every run that is not accepted, and of a single run")
 	proxyArgs := fs.String("proxy-args", "", "further flags for the proxy, separated by spaces")

@@ -56,6 +56,10 @@ func GenerateBreaker(seed uint64, index int, _ Focus) *Scenario {
 		g.Rand = own
 		g.promisedLife()
 		return s
+	} else if own := rand.New(rand.NewPCG(seed, uint64(index)|1<<42)); own.IntN(100) < 12 {
+		g.Rand = own
+		g.silentLife()
+		return s
 	}
 	s.Threshold = 1 + g.IntN(3)
 	s.First = []string{"wrong", "wrong", "wrong", "right", "right", "right", "right", "empty"}[g.IntN(8)]
@@ -293,6 +297,46 @@ func (g *generator) promisedLife() {
 		}
 		arrive(1, how(), "decided", g.between(1700*time.Millisecond, 2000*time.Millisecond))
 	}
+}
+
+// silentLife writes a scenario whose KDC gives no answer to a login or a renewal
+// while an old TGT is held. The attempt may end, or go on with what else it may do.
+func (g *generator) silentLife() {
+	sc := g.s
+	sc.First, sc.Threshold = "right", 3
+	kdc := func(kind, arg, wait string) { g.add(Step{Who: "kdc", Op: kind, Arg: arg, Wait: wait}) }
+	arrive := func(wait string, gap time.Duration) {
+		g.add(Step{Who: "client", Op: "arrive", N: 1, Wait: wait, Gap: gap})
+	}
+	quiet := func() string { return []string{"close", "close", "lose"}[g.IntN(3)] }
+	if g.chance(40) { // the TGT is in doubt, and no login brings another
+		if g.chance(50) {
+			sc.Tries = tries(3)
+		}
+		kdc("tgs", []string{"31", "44"}[g.IntN(2)], "")
+		arrive("decided", 0)
+		kdc("tgs", "ok", "decided")
+		kdc([]string{"as", "proof"}[g.IntN(2)], quiet(), "decided")
+	} else { // it is due
+		sc.Life = 12
+		arrive("", 0)
+		switch g.IntN(3) {
+		case 0:
+			kdc("renew", quiet(), "decided")
+		case 1:
+			kdc("renew", "13", "decided")
+			kdc([]string{"as", "proof"}[g.IntN(2)], quiet(), "decided")
+		default:
+			kdc("renew", quiet(), "decided")
+			kdc([]string{"as", "proof"}[g.IntN(2)], quiet(), "decided")
+		}
+		arrive("end", g.between(700*time.Millisecond, 950*time.Millisecond))
+	}
+	arrive("decided", g.between(0, 300*time.Millisecond))
+	for _, kind := range []string{"as", "proof"} {
+		kdc(kind, "ok", "decided")
+	}
+	arrive("decided", g.between(1050*time.Millisecond, 2200*time.Millisecond))
 }
 
 // tries is M for a life with this N. TLC needs one value for all lives of a run.
