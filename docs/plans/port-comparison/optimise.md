@@ -24,12 +24,16 @@ when all three have had the same number of rounds.
   direction. A gain on another metric is reported as unplanned and does not count for the stop rule.
 - The round's binary runs beside the one before it, in 12 new paired blocks: all scenarios on one core,
   S1, S2 and S4 on two cores, and S1 and S2 with the LAN delay.
-- **Gain:** a named metric is better by at least 5 % (12.5 % for a p99), its 95 % interval excludes 1, and
-  the exact signed-rank test, corrected over the named metrics, gives p < 0.05.
-- **No harm:** for every metric, named or not, the whole interval must lie above a loss of 10 % (25 % for a
-  p99). An interval that is too wide gets 12 more blocks once. If it still reaches past the limit, the
-  loss is reported and the orchestrator asks the thread to explain or to take the change back.
-- A metric with a missing pair is not measured. It proves neither a gain nor the absence of harm.
+- **Gain** is tested once, on the first 12 blocks. A named metric must improve by at least 5 %
+  (12.5 % for a p99). Its 95 % interval must exclude 1 and the exact signed-rank test must give
+  p < 0.05 after Holm correction over the named metrics.
+- **No harm** requires the whole interval for every metric, named or not, to lie above a loss of
+  10 % (25 % for a p99). An interval that is too wide gets 12 more blocks once. Use all 24 blocks
+  only to settle no harm. If the interval still reaches the limit, report the possible loss.
+  The orchestrator asks the thread to explain or to take the change back.
+- A metric with a missing pair in any of its planned blocks, including the extra 12, is not measured.
+  It proves neither a gain nor the absence of harm. Still judge every metric with complete pairs.
+  An unmeasured named metric stays in the Holm correction at p = 1.
 - `lab conform` and `lab native` must give the verdict of the baseline or a better one for **every** id,
   P1 and P2 included. A new rule that the baseline also passes counts from the day it is announced.
 

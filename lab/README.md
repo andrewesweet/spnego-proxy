@@ -111,14 +111,14 @@ headlines and never certifies the whole round or its conformance checks.
 - Every headline must rule out a loss of 10% (25% for p99). An interval
   straddling the limit at 12 blocks calls for 12 more once. A loss still
   possible at 24 blocks needs explanation. The extra 12 can cover just
-  the affected scenarios. Only the first 12 decide gain. A loss of data
-  anywhere in the planned 24 still withholds both conclusions for that
-  comparison. Other block counts are exploratory.
+  the affected scenarios. Test gain once on the first 12 blocks. Use all
+  24 only to settle no harm. Other block counts are exploratory.
 - A pair needs a valid value on both sides in the same session, scenario,
   block, attempt and mask. Zero counts. A whole discarded attempt may be
-  replaced. Two retained rows for one slot are an error. Any missing pair
-  leaves that metric for that pair unmeasured, with no estimate of gain
-  or safety. A planned test keeps its place in Holm at p = 1. The report
+  replaced. Two retained rows for one slot are an error. A missing pair,
+  even in the extra 12 blocks, withholds both verdicts for that metric
+  and contestant pair alone. Still judge metrics with complete pairs.
+  An unmeasured named metric stays in Holm at p = 1. The report
   lists missing sides by pooled block and keeps valid partners in the
   descriptive medians and row table.
 - Each new session writes `plan.json` before the first row. It records
@@ -267,8 +267,8 @@ It prints each wrong verdict and a line with the counts.
 | 2 | the tool failed, or the table does not match the faults and variants of `traceref` |
 | 4 | no wrong verdict, but at least one case lacked enough evidence |
 
-The table has 3,420 verdicts on 184 proxies. The reference proxy and its 20 variants each face
-145 cases. Another 375 pairs check how the cases judge planted faults. See the
+The table has 3,464 verdicts on 185 proxies. The reference proxy and its 20 variants each face
+147 cases. Another 377 pairs check how the cases judge planted faults. See the
 [review of the verdicts](contract/REFEREE.md) for the runs, the limits of the evidence and the
 cost of adding more cases.
 
