@@ -16,6 +16,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/signal"
@@ -47,6 +48,28 @@ var faults = map[string]string{
 	"keep-far":     "TUNNEL-15: waits for R when the client is gone",
 	"outlive":      "TUNNEL-17: does not end at D",
 	"no-dial-time": "TUNNEL-6: no limit for the connection attempt",
+
+	"cut-end":       "TUNNEL-15, 16: ends a cut tunnel with FIN",
+	"rash-reset":    "TUNNEL-15, 16: resets before everything is acknowledged",
+	"no-cut-limit":  "TUNNEL-15, 16: waits for acknowledgements without a limit",
+	"deadline-fin":  "TUNNEL-17: ends open tunnels with FIN at D",
+	"stop-drop":     "TUNNEL-17: the signal refuses admitted CONNECTs",
+	"zero-drain":    "TUNNEL-17: takes a drain timeout of 0 for no limit",
+	"decline":       "TUNNEL-7: answers a 407 with a refusal",
+	"same-token":    "TUNNEL-7: sends the first token again",
+	"bare":          "TUNNEL-7: the first CONNECT has no token",
+	"no-setup":      "TUNNEL-6: no limit for the set-up",
+	"setup-restart": "TUNNEL-6: a 407 starts S anew",
+	"setup-407":     "TUNNEL-6: names the 407 when S has passed",
+	"mute":          "TUNNEL-9: says nothing about the origin of a refusal",
+	"drop-members":  "TUNNEL-9: removes the upstream's members of Proxy-Status",
+	"keep-hop":      "TUNNEL-9: passes on a Proxy-Status that Connection names",
+	"half-free":     "TUNNEL-19: a half-closed tunnel takes no place",
+	"idle-free":     "TUNNEL-19: a client that sends nothing takes no place",
+	"no-log":        "TUNNEL-20: writes no line when a tunnel closes",
+	"log-twice":     "TUNNEL-20: writes two lines",
+	"wrong-reason":  "TUNNEL-20: every tunnel is completed",
+	"count-held":    "TUNNEL-20: counts bytes that it received and not only what it passed on",
 }
 
 const (
@@ -58,6 +81,8 @@ type config struct {
 	addr, proxy, noproxy, ports, ca, fault       string
 	useTLS                                       bool
 	readTimeout, dial, response, idle, drainTime time.Duration
+	setup                                        time.Duration
+	maxConns                                     int
 }
 
 type server struct {
@@ -66,6 +91,10 @@ type server struct {
 	stop chan struct{} // closed by the signal to stop
 	busy sync.WaitGroup
 	cuts sync.Map // clients whose refusal is not whole yet
+
+	tunnels sync.Map // the open ones, by exchange
+	places  chan struct{}
+	log     *slog.Logger
 }
 
 func main() {
@@ -81,6 +110,8 @@ func main() {
 	fs.DurationVar(&c.response, "response-timeout", 5*time.Minute, "")
 	fs.DurationVar(&c.idle, "idle-timeout", 5*time.Minute, "")
 	fs.DurationVar(&c.drainTime, "drain-timeout", 30*time.Second, "")
+	fs.DurationVar(&c.setup, "tunnel-setup-timeout", 10*time.Minute, "")
+	fs.IntVar(&c.maxConns, "max-conns", 1024, "")
 	fs.StringVar(&c.fault, "fault", "", "plant this fault")
 	for _, name := range []string{"config", "user", "realm", "password-file", "spn"} {
 		fs.String(name, "", "ignored")
@@ -90,7 +121,10 @@ func main() {
 		fmt.Fprintln(os.Stderr, "unknown fault", c.fault)
 		os.Exit(2)
 	}
-	s := &server{config: c, stop: make(chan struct{})}
+	s := &server{config: c, stop: make(chan struct{}), log: slog.New(slog.NewJSONHandler(os.Stderr, nil))}
+	if c.maxConns > 0 {
+		s.places = make(chan struct{}, c.maxConns)
+	}
 	if c.useTLS {
 		pem, err := os.ReadFile(c.ca)
 		if err != nil {
@@ -113,25 +147,81 @@ func main() {
 		<-sigs
 		close(s.stop)
 		_ = ln.Close()
-		if c.fault == "outlive" {
+		if c.fault == "outlive" || c.fault == "zero-drain" && c.drainTime <= 0 {
 			return
 		}
-		time.AfterFunc(c.drainTime, func() {
-			s.cuts.Range(func(conn, _ any) bool {
-				_ = conn.(*net.TCPConn).SetLinger(0)
-				return true
-			})
-			os.Exit(0)
-		})
+		time.AfterFunc(max(c.drainTime, 0), s.deadline)
 	}()
-	for {
+	for s.place() {
 		conn, err := ln.Accept()
 		if err != nil {
 			break
 		}
-		s.busy.Go(func() { s.serve(conn.(*net.TCPConn)) })
+		s.busy.Go(func() {
+			c := conn.(*net.TCPConn)
+			x := &exchange{s: s, client: &peer{raw: c, conn: c}, left: make(chan struct{}), halt: make(chan struct{})}
+			x.cond = sync.NewCond(&x.mu)
+			if s.fault == "idle-free" {
+				x.free()
+			}
+			s.serve(x)
+			x.free()
+		})
 	}
 	s.busy.Wait()
+}
+
+// place waits until a further client may be served.
+func (s *server) place() bool {
+	if s.places == nil {
+		return true
+	}
+	select {
+	case s.places <- struct{}{}:
+		return true
+	case <-s.stop:
+		return false
+	}
+}
+
+// free gives the place of a client back, once.
+func (x *exchange) free() {
+	if x.s.places != nil && !x.freed.Swap(true) {
+		<-x.s.places
+	}
+}
+
+// deadline is D: every connection that is left is closed, and that of a cut
+// tunnel is reset.
+func (s *server) deadline() {
+	s.cuts.Range(func(conn, _ any) bool {
+		_ = conn.(*net.TCPConn).SetLinger(0)
+		return true
+	})
+	s.tunnels.Range(func(key, _ any) bool {
+		x := key.(*exchange)
+		x.mu.Lock()
+		if x.reason == "" {
+			x.reason = "shutdown"
+		}
+		for _, p := range []*peer{x.client, x.far} {
+			if x.reason != "completed" && s.fault != "deadline-fin" {
+				p.reset()
+			}
+			p.close()
+		}
+		x.cond.Broadcast()
+		x.mu.Unlock()
+		return true
+	})
+	s.tunnels.Range(func(key, _ any) bool {
+		select {
+		case <-key.(*exchange).logged:
+		case <-time.After(100 * time.Millisecond):
+		}
+		return true
+	})
+	os.Exit(0)
 }
 
 func (s *server) stopped() bool {
@@ -222,8 +312,24 @@ func (p *peer) close() {
 }
 
 func (p *peer) reset() {
-	_ = p.raw.SetLinger(0)
-	p.close()
+	if !p.closed {
+		_ = p.raw.SetLinger(0)
+		p.close()
+	}
+}
+
+// unsent returns the bytes that the peer's TCP has not acknowledged.
+func (p *peer) unsent() int {
+	sc, err := p.raw.SyscallConn()
+	if err != nil {
+		return 0
+	}
+	var n int32
+	_ = sc.Control(func(fd uintptr) {
+		const siocOutQ = 0x5411
+		_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, fd, siocOutQ, uintptr(unsafe.Pointer(&n)))
+	})
+	return int(n)
 }
 
 // exchange is one CONNECT.
@@ -234,15 +340,71 @@ type exchange struct {
 	client *peer
 	far    *peer
 	open   bool
-	over   bool
 	last   time.Time     // of any progress in the tunnel
 	wrote  [2]time.Time  // start of the write clocks: up, down
 	left   chan struct{} // closed when the client has aborted
+
+	token   []byte
+	halt    chan struct{} // closed with left, and when S has passed
+	halted  bool
+	late    bool   // S has passed before the outcome
+	settled bool   // the outcome is known, so S has no say any more
+	target  string // as the client wrote it
+	stage   string // what S would name
+	setup   *time.Timer
+	freed   atomic.Bool
+
+	reason string    // why the tunnel ended
+	cut    time.Time // when that was
+	head   bool      // the 2xx is not passed on yet
+	busy   [2]bool   // a write is running: up, down
+	passed [2]int64
+	got    [2]int64
+	logged chan struct{}
 }
 
-func (s *server) serve(c *net.TCPConn) {
-	x := &exchange{s: s, client: &peer{raw: c, conn: c}, left: make(chan struct{})}
-	x.cond = sync.NewCond(&x.mu)
+// stopWork ends whatever the exchange waits for. The lock is held.
+func (x *exchange) stopWork() {
+	if !x.halted {
+		x.halted = true
+		close(x.halt)
+	}
+}
+
+// admit starts S.
+func (x *exchange) admit() {
+	if x.s.setup <= 0 || x.s.fault == "no-setup" {
+		return
+	}
+	x.setup = time.AfterFunc(x.s.setup, func() {
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		if !x.settled {
+			x.late = true
+			x.stopWork()
+		}
+	})
+}
+
+// settle ends S. It returns false if S or the client was first.
+func (x *exchange) settle() bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.halted {
+		return false
+	}
+	x.settled = true
+	return true
+}
+
+func (x *exchange) enter(stage string) {
+	x.mu.Lock()
+	x.stage = stage
+	x.mu.Unlock()
+}
+
+func (s *server) serve(x *exchange) {
+	c := x.client.raw
 	defer c.Close()
 	br := bufio.NewReaderSize(c, 8<<10)
 	head, err := readHead(br)
@@ -272,6 +434,7 @@ func (s *server) serve(c *net.TCPConn) {
 		x.refuse(403, "http_request_denied", "")
 		return
 	}
+	x.target = parts[1]
 	x.route(net.JoinHostPort(host, port), parts[1])
 }
 
@@ -335,6 +498,9 @@ func (x *exchange) read(p *peer) {
 		x.mu.Unlock()
 		n, err := p.r.Read(buf[:min(len(buf), max(room, 1))])
 		x.mu.Lock()
+		if x.open {
+			x.got[x.index(p)] += int64(n)
+		}
 		if p.closed {
 			x.mu.Unlock()
 			return
@@ -354,6 +520,9 @@ func (x *exchange) read(p *peer) {
 		if err != nil {
 			if errors.Is(err, io.EOF) && !(p.below != nil && p.below.eof.Load()) {
 				p.ended = true
+				if x.s.fault == "half-free" && x.open {
+					x.free()
+				}
 				if p == x.far && p.tls12() {
 					// Reply, discard and close in one step.
 					p.endWrite()
@@ -394,11 +563,26 @@ func (x *exchange) abort(p *peer) {
 	}
 	if p == x.client {
 		close(x.left)
+		x.stopWork()
+	}
+	if x.open {
+		x.end(map[bool]string{true: "client_aborted", false: "remote_aborted"}[p == x.client])
+	}
+}
+
+// end cuts or completes the tunnel. The first reason stays. The lock is held.
+func (x *exchange) end(reason string) {
+	if x.reason == "" {
+		x.reason, x.cut = reason, time.Now()
 	}
 }
 
 func (x *exchange) route(address, asked string) {
 	s := x.s
+	x.admit()
+	if x.setup != nil {
+		defer x.setup.Stop()
+	}
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() { // sees the abort of a client whose buffer is full
@@ -422,7 +606,7 @@ func (x *exchange) route(address, asked string) {
 			x.refuseFor(cause)
 			return
 		}
-		if far != nil {
+		if far != nil && x.settle() {
 			x.tunnel(far, "HTTP/1.1 200 Connection established\r\n\r\n")
 		}
 		return
@@ -440,6 +624,13 @@ func (x *exchange) route(address, asked string) {
 		if !again {
 			return
 		}
+		if s.fault == "decline" {
+			x.refuse(502, "proxy_internal_error", "; received-status=407")
+			return
+		}
+		if s.fault == "setup-restart" && x.setup != nil {
+			x.setup.Reset(s.setup)
+		}
 	}
 }
 
@@ -453,15 +644,16 @@ func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 	if x.s.fault == "no-dial-time" {
 		limit = time.Hour
 	}
+	x.enter("connection_timeout")
 	started := time.Now()
-	d := net.Dialer{Timeout: limit, Cancel: x.left} //nolint:staticcheck // the shortest way to cancel here
+	d := net.Dialer{Timeout: limit, Cancel: x.halt} //nolint:staticcheck // the shortest way to cancel here
 	c, err := d.Dial("tcp", address)
 	select {
-	case <-x.left:
+	case <-x.halt:
 		if err == nil {
 			_ = c.Close()
 		}
-		return nil, ""
+		return nil, x.lateCause()
 	default:
 	}
 	if err != nil {
@@ -485,22 +677,46 @@ func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 		below := &eofConn{Conn: raw}
 		tc := tls.Client(below, conf)
 		_ = raw.SetDeadline(started.Add(limit))
-		if err := tc.Handshake(); err != nil {
+		shaken := make(chan struct{})
+		go func() {
+			select {
+			case <-x.halt:
+				_ = raw.SetDeadline(time.Now())
+			case <-shaken:
+			}
+		}()
+		err := tc.Handshake()
+		close(shaken)
+		select {
+		case <-x.halt:
+			_ = raw.Close()
+			return nil, x.lateCause()
+		default:
+		}
+		if err != nil {
 			_ = raw.Close()
 			var t net.Error
 			switch {
 			case errors.As(err, &t) && t.Timeout():
 				return nil, "connection_timeout"
-			case errors.Is(err, io.EOF), errors.Is(err, syscall.ECONNRESET):
-				return nil, "connection_terminated"
 			}
-			return nil, "tls_protocol_error"
+			return nil, "connection_refused" // until the next major version
 		}
 		_ = raw.SetDeadline(time.Time{})
 		p.conn, p.below = tc, below
 	}
 	p.r = p.conn
 	return p, ""
+}
+
+// lateCause names what S has ended, or nothing if it was the client.
+func (x *exchange) lateCause() string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !x.late {
+		return ""
+	}
+	return x.stage
 }
 
 // deadlined restarts R before each read.
@@ -530,18 +746,24 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 	defer settled()
 	go func() {
 		select {
-		case <-x.left:
-			if s.fault != "keep-far" {
+		case <-x.halt:
+			if s.fault != "keep-far" || x.lateCause() != "" {
 				_ = far.raw.SetReadDeadline(time.Now())
 				far.raw.Close()
 			}
 		case <-quit:
 		}
 	}()
-	token := make([]byte, 48)
-	_, _ = rand.Read(token)
-	req := "CONNECT " + asked + " HTTP/1.1\r\nHost: " + asked + "\r\nProxy-Authorization: Negotiate " +
-		base64.StdEncoding.EncodeToString(token) + "\r\n\r\n"
+	if number == 1 || s.fault != "same-token" {
+		x.token = make([]byte, 48)
+		_, _ = rand.Read(x.token)
+	}
+	x.enter("http_response_timeout")
+	req := "CONNECT " + asked + " HTTP/1.1\r\nHost: " + asked + "\r\n"
+	if number > 1 || s.fault != "bare" {
+		req += "Proxy-Authorization: Negotiate " + base64.StdEncoding.EncodeToString(x.token) + "\r\n"
+	}
+	req += "\r\n"
 	if s.fault == "early-bytes" {
 		time.Sleep(time.Millisecond)
 		x.mu.Lock()
@@ -585,8 +807,12 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 		case status < 200:
 			continue
 		case status/100 == 2:
-			if s.stopped() {
-				x.refuse(503, "", "")
+			if s.stopped() && s.fault == "stop-drop" {
+				x.refuse(503, "connection_terminated", "")
+				return false
+			}
+			if !x.settle() {
+				x.refuseFor("")
 				return false
 			}
 			_ = far.conn.SetReadDeadline(time.Time{})
@@ -599,7 +825,12 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 		case status == 407 && number == 1:
 			return true
 		case status == 407:
-			x.refuse(502, "", "; received-status=407")
+			x.settle()
+			x.refuse(502, "proxy_internal_error", "; received-status=407")
+			return false
+		}
+		if !x.settle() {
+			x.refuseFor("")
 			return false
 		}
 		x.pass(far, br, line, fields)
@@ -614,9 +845,17 @@ func (x *exchange) refuseFor(cause string) {
 	default:
 	}
 	status := 502
+	if late := x.lateCause(); late != "" {
+		cause, status = late, 504
+		if x.s.fault == "setup-407" && x.token != nil {
+			x.refuse(502, "proxy_internal_error", "; received-status=407")
+			return
+		}
+	}
 	if strings.HasSuffix(cause, "timeout") {
 		status = 504
 	}
+	x.settle()
 	x.refuse(status, cause, "")
 }
 
@@ -626,7 +865,7 @@ func (x *exchange) refuse(status int, cause, extra string) {
 		extra = "; error=" + cause + extra
 	}
 	body := "refused\n"
-	msg := fmt.Sprintf("HTTP/1.1 %d Refused\r\nProxy-Status: traceref%s\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", status, extra, len(body), body)
+	msg := fmt.Sprintf("HTTP/1.1 %d Refused\r\nProxy-Status: spnego-proxy%s\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", status, extra, len(body), body)
 	_ = x.client.raw.SetWriteDeadline(time.Now().Add(limitF))
 	if _, err := io.WriteString(x.client.conn, msg); err != nil {
 		x.client.reset()
@@ -660,6 +899,17 @@ func (x *exchange) drainClient() {
 func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[string][]string) {
 	var b strings.Builder
 	b.WriteString(line + "\r\nConnection: close\r\n")
+	status := fields["proxy-status"]
+	if slices.ContainsFunc(fields["connection"], func(v string) bool { return strings.Contains(strings.ToLower(v), "proxy-status") }) && x.s.fault != "keep-hop" ||
+		x.s.fault == "drop-members" {
+		status = nil
+	}
+	if x.s.fault != "mute" {
+		status = append(slices.Clone(status), "spnego-proxy; received-status="+strings.Fields(line)[1])
+	}
+	if len(status) > 0 {
+		b.WriteString("Proxy-Status: " + strings.Join(status, ", ") + "\r\n")
+	}
 	left := int64(-1)
 	chunked := len(fields["transfer-encoding"]) > 0
 	if chunked {
@@ -745,8 +995,11 @@ func (x *exchange) tunnel(far *peer, head string) {
 		x.mu.Unlock()
 		return
 	}
-	x.far, x.open, x.last = far, true, time.Now()
+	x.far, x.open, x.last, x.head = far, true, time.Now(), true
 	x.wrote = [2]time.Time{x.last, x.last}
+	x.got[0] = int64(len(x.client.held))
+	x.logged = make(chan struct{})
+	x.s.tunnels.Store(x, true)
 	x.mu.Unlock()
 	go x.read(far)
 	var wg sync.WaitGroup
@@ -754,23 +1007,56 @@ func (x *exchange) tunnel(far *peer, head string) {
 	wg.Go(func() { x.write(far, x.client, head) })
 	x.watch()
 	wg.Wait()
+	x.report()
+	close(x.logged)
+	x.s.tunnels.Delete(x)
+}
+
+// report writes the line about a tunnel that is over.
+func (x *exchange) report() {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	reason, n := x.reason, x.passed
+	switch x.s.fault {
+	case "no-log":
+		return
+	case "wrong-reason":
+		reason = "completed"
+	case "count-held":
+		n = x.got
+	}
+	args := []any{"client_addr", x.client.raw.RemoteAddr().String(), "target", x.target}
+	if x.s.noproxy != "*" {
+		args = append(args, "upstream_addr", x.s.proxy)
+	}
+	args = append(args, "reason", reason, "bytes_up", n[0], "bytes_down", n[1])
+	x.s.log.Info("tunnel closed", args...)
+	if x.s.fault == "log-twice" {
+		x.s.log.Info("tunnel closed", args...)
+	}
 }
 
 // write passes on what one side sent to the other.
 func (x *exchange) write(from, to *peer, first string) {
+	dir := x.index(from)
 	for {
 		x.mu.Lock()
-		for first == "" && len(from.held) == 0 && !from.gone && !x.over && !to.closed && (!from.ended || to.tls12()) {
-			// TLS 1.2 would turn the client's end into the end of the answer, so
-			// that end stays here.
+		// TLS 1.2 would turn the client's end into the end of the answer, so that
+		// end stays here.
+		for first == "" && len(from.held) == 0 && !to.closed && !x.timed() && x.reason == "" && (!from.ended || to.tls12()) {
 			x.cond.Wait()
 		}
-		if x.over || to.closed {
+		if to.closed || x.timed() {
 			x.mu.Unlock()
 			return
 		}
 		if first == "" && len(from.held) == 0 || from.ended && x.s.fault == "end-early" && first == "" {
-			to.endWrite() // everything is passed on
+			if x.reason == "" {
+				to.endWrite() // everything is passed on
+				if to.finished && to == x.client && from.tls12() || x.client.finished && x.far.finished {
+					x.end("completed")
+				}
+			}
 			x.cond.Broadcast()
 			x.mu.Unlock()
 			return
@@ -779,26 +1065,35 @@ func (x *exchange) write(from, to *peer, first string) {
 		if first == "" {
 			chunk = slices.Clone(from.held[:min(len(from.held), 16<<10)])
 		}
+		x.busy[dir] = true
 		x.mu.Unlock()
 		n, err := x.push(to, chunk)
 		x.mu.Lock()
+		x.busy[dir] = false
 		if n > 0 {
 			if first != "" {
 				first = first[n:]
+				x.head = first != ""
 			} else {
+				x.passed[dir] += int64(n)
 				from.held = from.held[min(n, len(from.held)):]
 				if x.s.fault != "idle-up-only" || from == x.client {
 					x.last = time.Now()
 				}
 			}
-			x.wrote[x.index(from)] = time.Now()
+			x.wrote[dir] = time.Now()
 		}
-		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) && !to.closed {
 			x.abort(to)
 		}
 		x.cond.Broadcast()
 		x.mu.Unlock()
 	}
+}
+
+// timed reports whether T or D has ended the tunnel. The lock is held.
+func (x *exchange) timed() bool {
+	return x.reason == "idle_timeout" || x.reason == "write_timeout" || x.reason == "shutdown"
 }
 
 var loop sync.Map // one-loop: the lock of each exchange
@@ -816,7 +1111,7 @@ func (x *exchange) push(to *peer, chunk []byte) (int, error) {
 			m, err := to.conn.Write(chunk[n:])
 			n += m
 			x.mu.Lock()
-			over := x.over || to.closed
+			over := to.closed
 			x.mu.Unlock()
 			if over || err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
 				return n, err
@@ -830,49 +1125,60 @@ func (x *exchange) push(to *peer, chunk []byte) (int, error) {
 	return to.conn.Write(chunk)
 }
 
-// watch looks at the clocks and at the ends, and closes both connections when
-// a rule says so.
+// watch looks at the clocks and at the ends, and closes each connection when a
+// rule says so.
 func (x *exchange) watch() {
-	s := x.s
-	var drain time.Time // start of the final drain
-	var living *peer
+	s, c, f := x.s, x.client, x.far
+	full := func(p *peer) bool { return len(p.held) >= limitB }
 	for {
 		time.Sleep(2 * time.Millisecond)
 		x.mu.Lock()
 		now := time.Now()
-		c, f := x.client, x.far
-		full := func(p *peer) bool { return len(p.held) >= limitB }
 		for _, p := range []*peer{c, f} {
 			if !p.closed && !(s.fault == "miss-abort" && (full(c) || full(f))) && aborted(p.raw) {
 				x.abort(p)
 			}
 		}
-		if living == nil {
+		if s.fault == "first-fin" && (c.ended || f.ended) {
+			x.end("completed")
+		}
+		if x.reason == "" && s.idle > 0 {
 			switch {
-			case c.gone:
-				living, drain = f, now
-			case f.gone, f.closed && c.finished:
-				living, drain = c, now
+			case (len(c.held) > 0 && now.Sub(x.wrote[0]) >= s.idle) || (len(f.held) > 0 || x.head) && now.Sub(x.wrote[1]) >= s.idle:
+				x.end("write_timeout")
+			case now.Sub(x.last) >= s.idle:
+				x.end("idle_timeout")
+			}
+		}
+		switch x.reason {
+		case "":
+		case "completed":
+			// Only the end of a TLS 1.2 upstream leaves the client's to wait for.
+			c.held = nil
+			if !f.closed || !f.tls12() || c.ended || now.Sub(x.cut) >= limitF {
+				c.close()
+				f.close()
+			}
+		default:
+			for i, p := range []*peer{f, c} { // i is the direction towards p
+				from := x.client
+				if p == c {
+					from = f
+				}
+				if x.timed() || !from.gone {
+					from.held = nil // found no room, or comes from the side that lives
+				}
+				waits := len(from.held) > 0 || x.busy[i] || p == c && x.head && !x.timed()
+				if !p.closed && (!waits && (p.unsent() == 0 || s.fault == "rash-reset") || now.Sub(x.cut) >= limitF && s.fault != "no-cut-limit") {
+					if s.fault == "cut-end" {
+						p.endWrite()
+						p.close()
+					}
+					p.reset()
+				}
 			}
 		}
 		over := c.closed && f.closed
-		if living != nil {
-			// The proxy still takes what the living side sends, to discard it.
-			living.held = nil
-			over = over || now.Sub(drain) >= limitF || living.finished && living.ended
-		} else {
-			over = over || c.finished && f.finished && len(c.held) == 0 && len(f.held) == 0 && !f.tls12()
-			if s.idle > 0 {
-				over = over || now.Sub(x.last) >= s.idle ||
-					len(c.held) > 0 && now.Sub(x.wrote[0]) >= s.idle || len(f.held) > 0 && now.Sub(x.wrote[1]) >= s.idle
-			}
-			over = over || s.fault == "first-fin" && (c.ended || f.ended)
-		}
-		if over {
-			x.over = true
-			c.close()
-			f.close()
-		}
 		x.cond.Broadcast()
 		x.mu.Unlock()
 		if over {

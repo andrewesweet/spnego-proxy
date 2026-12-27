@@ -15,7 +15,11 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -31,7 +35,7 @@ type Options struct {
 	Args    []string // extra flags for the proxy
 	LimitF  time.Duration
 	Jobs    int
-	TLC     *TLC
+	Known   []Difference
 	Log     func(format string, args ...any)
 	Verbose bool
 }
@@ -46,8 +50,10 @@ type Rig struct {
 	wrongCert tls.Certificate
 	caPath    string
 	stalls    *stalls
+	flags     map[string]bool // that the proxy knows
 
 	Leaks []string // faults that belong to a process and not to one exchange
+	Notes []string
 	mu    sync.Mutex
 }
 
@@ -72,7 +78,50 @@ func NewRig(ctx context.Context, opt Options) (*Rig, error) {
 	if err := r.makeCert(); err != nil {
 		return nil, err
 	}
+	if r.flags, err = knownFlags(ctx, opt.Bin, opt.Env); err != nil {
+		return nil, err
+	}
+	r.Leaks, r.Notes = missingFlags(r.flags, opt.Known, Differences)
 	return r, nil
+}
+
+var flagLine = regexp.MustCompile(`(?m)^\s*--?([a-z][a-z0-9-]*)`)
+
+// knownFlags asks the proxy for its help text and reads the names of the flags.
+func knownFlags(ctx context.Context, bin string, vars map[string]string) (map[string]bool, error) {
+	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	cmd := exec.CommandContext(ctx, bin, "-help")
+	cmd.Env = os.Environ()
+	for k, v := range vars {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	text, _ := cmd.CombinedOutput() // a help text may come with any exit code
+	flags := map[string]bool{}
+	for _, m := range flagLine.FindAllStringSubmatch(string(text), -1) {
+		flags[m[1]] = true
+	}
+	if !flags["proxy"] {
+		return nil, fmt.Errorf("%s -help does not list the flags of the proxy: %.200q", bin, text)
+	}
+	return flags, nil
+}
+
+// missingFlags returns the flags that the rules demand and the proxy lacks: as a
+// fault, or as a note if that is a known difference.
+func missingFlags(flags map[string]bool, known, area []Difference) (faults, notes []string) {
+	for _, d := range area {
+		if d.Flag == "" || flags[d.Flag] {
+			continue
+		}
+		text := fmt.Sprintf("%s: the proxy has no flag -%s", d.Rule, d.Flag)
+		if isKnown(known, d.ID) {
+			notes = append(notes, text+", so nothing here tests what it limits (known difference "+d.ID+")")
+		} else {
+			faults = append(faults, text)
+		}
+	}
+	return faults, notes
 }
 
 func (r *Rig) Close() {
@@ -136,8 +185,11 @@ func rigKey(s *Scenario, place int) string {
 	if s.Mode == "upstream" && s.Far != "accept" {
 		key += "/" + s.Far
 	}
-	if s.Solo() {
-		key += fmt.Sprintf("/solo-%d", place)
+	if s.Setup {
+		key += "/setup"
+	}
+	if s.Solo() || s.Crowd > 0 {
+		key += fmt.Sprintf("/own-%d", place)
 	}
 	return key
 }
@@ -174,7 +226,7 @@ func silentAddr() (string, func(), error) {
 }
 
 func (r *Rig) start(ctx context.Context, key string, s *Scenario) (*rig, func(), error) {
-	g := &rig{key: key, live: map[uint32]*exchange{}, over: map[uint32]time.Time{}}
+	g := &rig{key: key, live: map[uint32]*exchange{}, over: map[uint32]time.Time{}, clients: map[string]*exchange{}, own: r}
 	var closers []func()
 	stop := func() {
 		for i := len(closers) - 1; i >= 0; i-- {
@@ -186,7 +238,13 @@ func (r *Rig) start(ctx context.Context, key string, s *Scenario) (*rig, func(),
 		return nil, stop, err
 	}
 	g.closed = fmt.Sprintf("127.0.0.1:%d", port)
-	args := []string{"-dial-timeout", LimitC.String(), "-drain-timeout", LimitD.String()}
+	args := []string{"-dial-timeout", LimitC.String(), "-drain-timeout", s.drain().String()}
+	if s.Setup {
+		args = append(args, "-tunnel-setup-timeout", LimitS.String())
+	}
+	if s.Crowd > 0 {
+		args = append(args, "-max-conns", strconv.Itoa(s.Crowd))
+	}
 	if s.Off {
 		args = append(args, "-response-timeout", "0", "-idle-timeout", "0")
 	} else {
@@ -225,6 +283,7 @@ func (r *Rig) start(ctx context.Context, key string, s *Scenario) (*rig, func(),
 			g.tlsConf.Certificates[0] = r.wrongCert
 		}
 	}
+	g.upstreamAddr = upstream
 	args = append(args, r.opt.Args...)
 	if g.upstream != nil {
 		switch s.Far {
@@ -274,7 +333,13 @@ func warm(addr string) error {
 func (r *Rig) Run(ctx context.Context, scenarios []*Scenario) ([]*Record, error) {
 	groups := map[string][]int{}
 	var keys []string
+	scenarios = slices.Clone(scenarios)
 	for i, s := range scenarios {
+		if s.Setup && !r.flags["tunnel-setup-timeout"] {
+			s = s.clone()
+			s.Setup = false
+			scenarios[i] = s
+		}
 		k := rigKey(s, i)
 		if groups[k] == nil {
 			keys = append(keys, k)
@@ -390,7 +455,10 @@ func (r *Rig) leaks(g *rig, base, exchanges int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, s := range g.stray {
-		r.Leaks = append(r.Leaks, "TUNNEL-8: "+g.key+": "+s)
+		if !strings.HasPrefix(s, "TUNNEL-") {
+			s = "TUNNEL-8: " + s
+		}
+		r.Leaks = append(r.Leaks, s+" ("+g.key+")")
 	}
 }
 
@@ -404,6 +472,7 @@ func (g *rig) watch(quit chan struct{}) {
 			return
 		case <-time.After(5 * time.Millisecond):
 		}
+		g.readLog()
 		g.mu.Lock()
 		var live []*exchange
 		for _, x := range g.live {
@@ -421,6 +490,7 @@ func (g *rig) watch(quit chan struct{}) {
 				}
 				if !p.gone() {
 					missing[l] = 0
+					l.written.Store(max(l.written.Load(), p.written))
 					return
 				}
 				if missing[l]++; missing[l] == 2 {
@@ -471,6 +541,14 @@ func (g *rig) run(ctx context.Context, sc *Scenario, r *Rig) *Record {
 		rec.Void = err.Error()
 		return rec
 	}
+	if sc.Crowd > 0 {
+		leave, err := x.fill()
+		defer leave()
+		if err != nil {
+			rec.Void = "clients that take the places: " + err.Error()
+			return rec
+		}
+	}
 	if err := x.connect(ctx); err != nil {
 		rec.Void = "connect to the proxy: " + err.Error()
 		return rec
@@ -502,18 +580,20 @@ func (g *rig) run(ctx context.Context, sc *Scenario, r *Rig) *Record {
 		}
 	}
 	x.drained(100 * time.Millisecond)
-	x.settle(r.opt.LimitF, sc.Limits)
+	x.settle(sc.Limits)
 	// In the end the client goes away. Then nothing of the exchange may stay.
 	if !sc.Solo() && !x.client.closed.Load() && !rec.has(EvGone, "c") {
 		x.step(Step{Who: "client", Op: "rst"})
-		x.settle(r.opt.LimitF, false)
+		x.settle(false)
 	}
+	x.look()
 	if sc.Solo() {
 		select {
 		case <-exited:
 		case <-time.After(LimitD + 2*Hard):
 		}
 		time.Sleep(20 * time.Millisecond) // the readers see the last FIN
+		g.readLog()
 	}
 	rec.add(Event{Conn: "-", Kind: EvDone})
 	return rec
@@ -530,13 +610,35 @@ func (x *exchange) drained(limit time.Duration) {
 	}
 }
 
+// look reads what a side that stopped reading has got when the proxy closed its
+// connection, and how that connection ended.
+func (x *exchange) look() {
+	links := map[string]*link{"c": x.client}
+	if f := x.lastFar(); f != nil {
+		links[f.name] = f.link
+	}
+	for name, l := range links {
+		if !l.stopped() || !x.rec.has(EvGone, name) {
+			continue
+		}
+		x.rec.add(Event{Conn: name, Kind: EvLook})
+		l.pause(false)
+		for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			if x.rec.has(EvEnd, name) || x.rec.has(EvReset, name) {
+				break
+			}
+		}
+	}
+}
+
 // settle waits until no demand is open, or none can be met any more.
-func (x *exchange) settle(limitF time.Duration, limits bool) {
+func (x *exchange) settle(limits bool) {
+	limitF, known := x.rig.own.opt.LimitF, x.rig.own.opt.Known
 	for deadline := time.Now().Add(limitF + LimitT + 2*Hard); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		waiting := false
 		now := x.rec.now()
 		for _, f := range Limits(&Record{Scenario: x.sc, Events: x.rec.snapshot()}, now, limitF) {
-			if f.Verdict == Waiting && (limits || !f.Clock) {
+			if f.Verdict == Waiting && (limits || !f.Clock) && !isKnown(known, f.Known) {
 				waiting = true
 			}
 		}

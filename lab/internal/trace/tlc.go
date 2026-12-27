@@ -141,11 +141,15 @@ CONSTANTS
   Mode = %q
   Link = %q
   R = TRUE
+  S = TRUE
+  Steps = 0
   T = TRUE
+  K = 0
   Fault = "-"
   Trace = TRUE
   Features = {"up","down","ends","reset","early","challenge","body","headers","invalid","framing","fail","signal","room"}
   Path <- NoPath
+  Bad <- KnownBad
   Recs <- Recordings
 VIEW View
 CONSTRAINT Open1

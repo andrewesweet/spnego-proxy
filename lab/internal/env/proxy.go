@@ -430,6 +430,13 @@ done`
 // Stderr returns everything the process has logged so far.
 func (p *Proxy) Stderr() []byte { return p.output.Bytes() }
 
+// OutputFrom returns the output from byte n on, so that a caller can follow it.
+func (p *Proxy) OutputFrom(n int) []byte {
+	p.output.mu.Lock()
+	defer p.output.mu.Unlock()
+	return bytes.Clone(p.output.b.Bytes()[min(n, p.output.b.Len()):])
+}
+
 // Signal sends a signal to the proxy process.
 func (p *Proxy) Signal(sig os.Signal) error {
 	if p.cmd == nil || p.cmd.Process == nil {

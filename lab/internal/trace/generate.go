@@ -2,6 +2,7 @@ package trace
 
 import (
 	"math/rand/v2"
+	"slices"
 	"time"
 )
 
@@ -24,6 +25,9 @@ type generator struct {
 // Generate returns scenario number index of a seed. The same pair always gives
 // the same scenario.
 func Generate(seed uint64, index int, focus Focus) *Scenario {
+	if s := promised(seed, index, focus); s != nil {
+		return s
+	}
 	g := &generator{Rand: rand.New(rand.NewPCG(seed, uint64(index)))}
 	s := &Scenario{Seed: seed, Index: index, Mode: "upstream", Link: "plain", Far: "accept", Request: "good"}
 	g.s = s
@@ -75,6 +79,116 @@ func Generate(seed uint64, index int, focus Focus) *Scenario {
 	// Only a clock ends a far side that never answers.
 	if g.chance(12) || s.Far == "ignore" || s.Far == "hang" {
 		s.Limits = true
+	}
+	return s
+}
+
+// promised returns a scenario that aims at one of the promises that became rules
+// later, or nil for most numbers. It draws from numbers of its own, so the other
+// scenarios of a seed stay as they were.
+func promised(seed uint64, index int, focus Focus) *Scenario {
+	g := &generator{Rand: rand.New(rand.NewPCG(seed, 1<<40+uint64(index)))}
+	s := &Scenario{Seed: seed, Index: index, Mode: "upstream", Link: "plain", Far: "accept", Request: "good"}
+	g.s = s
+	kind := g.IntN(100)
+	links := []string{"plain", "plain", "plain", "tls13", "tls12"}
+	if len(focus.Links) > 0 {
+		links = focus.Links
+	}
+	s.Link = links[g.IntN(len(links))]
+	if kind >= 20 || len(focus.Modes) > 0 && focus.Modes[0] == "direct" {
+		return nil
+	}
+	reply := func(arg string, n int, wait string, gap time.Duration) {
+		g.add(Step{Who: "far", Op: "reply", Arg: arg, N: n, Wait: wait, Gap: gap})
+	}
+	first := Step{Wait: "asked", Gap: g.gap()}
+	switch {
+	case kind < 6: // the outcome is not settled, whatever comes, until S has passed
+		s.Setup, s.Limits = true, true
+		wait := first.Wait
+		if g.chance(50) {
+			reply("407", 0, wait, g.near(LimitR/2))
+			wait = "asked:2"
+		}
+		if g.chance(30) {
+			s.Off = true // with R off, silence is enough
+			break
+		}
+		for range 5 {
+			reply("103", 0, wait, time.Duration(500+g.IntN(600))*time.Millisecond)
+			wait = ""
+		}
+		if g.chance(40) {
+			reply("200", g.size(), "", g.gap())
+		}
+	case kind < 7: // an agreement in time ends S
+		s.Setup, s.Limits = true, true
+		reply("200", 0, first.Wait, first.Gap)
+		for range 4 {
+			g.add(Step{Who: "far", Op: "send", N: g.size(), Gap: 900 * time.Millisecond})
+		}
+	case kind < 9:
+		s.Crowd, s.Off, s.Link = 2+g.IntN(3), true, "plain"
+		if g.chance(30) {
+			reply("403", 0, first.Wait, first.Gap)
+			break
+		}
+		reply("200", g.IntN(100), first.Wait, first.Gap)
+		g.tunnel("answered")
+		s.Limits = false
+	case kind < 11:
+		reply([]string{"403ps", "403hop"}[g.IntN(2)], []int{0, 40}[g.IntN(2)], first.Wait, first.Gap)
+		g.add(Step{Who: "far", Op: "bodyend"})
+	case kind < 12:
+		s.Now = true
+		if g.chance(60) {
+			reply("200", g.size(), first.Wait, first.Gap)
+			first = Step{Wait: "answered", Gap: g.gap()}
+			g.add(Step{Who: "client", Op: "send", N: g.size()})
+		}
+		g.add(Step{Who: "proxy", Op: "signal", Wait: first.Wait, Gap: first.Gap})
+	case kind < 14: // an admitted CONNECT outlives the signal
+		wait := first.Wait
+		if g.chance(40) {
+			reply("407", 20, wait, g.gap())
+			g.add(Step{Who: "far", Op: "rest"})
+			wait = []string{"asked", "asked:2"}[g.IntN(2)]
+		}
+		g.add(Step{Who: "proxy", Op: "signal", Wait: wait, Gap: first.Gap})
+		reply("200", g.size(), "asked", time.Duration(g.IntN(500))*time.Millisecond)
+		g.tunnel("answered")
+	case kind < 17: // one side takes nothing while the tunnel is cut
+		s.Block, s.Limits, s.Off = true, true, g.chance(50)
+		if g.chance(50) {
+			s.Link = "plain"
+		}
+		reply("200", 0, first.Wait, first.Gap)
+		sender, receiver := "far", "client"
+		if g.chance(50) {
+			sender, receiver = receiver, sender
+		}
+		g.add(Step{Who: receiver, Op: "pause", Wait: "answered"})
+		n := 6<<20 + g.IntN(6<<20)
+		if g.chance(40) {
+			n = 1 + g.IntN(8<<10) // it all fits into the receiver's TCP
+		}
+		g.add(Step{Who: sender, Op: "send", N: n})
+		if s.Off || g.chance(40) {
+			g.add(Step{Who: sender, Op: "rst", Gap: time.Duration(20+g.IntN(80)) * time.Millisecond})
+		}
+	default: // an end that was passed on, and then a cut
+		reply("200", g.size(), first.Wait, first.Gap)
+		sides := []string{"client", "far"}
+		if g.chance(50) {
+			slices.Reverse(sides)
+		}
+		g.add(Step{Who: sides[0], Op: "send", N: g.size(), Wait: "answered", Fin: true})
+		g.add(Step{Who: sides[g.IntN(2)], Op: "rst", Gap: time.Duration(5+g.IntN(60)) * time.Millisecond})
+		if g.chance(40) { // T cuts it
+			g.s.Steps = g.s.Steps[:len(g.s.Steps)-1]
+			s.Limits = true
+		}
 	}
 	return s
 }

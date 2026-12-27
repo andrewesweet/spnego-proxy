@@ -13,11 +13,17 @@
    h        entries of http that the upstream proxy has sent
    s        the signal to stop was sent
    f        clocks that can have expired by then, from the times in Go
+   known    the known differences that may explain this copy of the recording. They
+            are planted faults of Tunnel. A recording is first judged with none
 
  A thing that was sent reaches the model in a hidden step at any later time,
  or never. So a send that the proxy could not know of is no contradiction.
  An output is a condition on the state. It stays true once it is true, so
  an output that the lab read late is no contradiction either.
+
+ Nobody sees an acknowledgement, so Ack is free in a cut tunnel, and the end of
+ F after T (ExpireCut) can explain nothing more. That a reset came too early is
+ for Go to say, which reads the counters of the kernel.
 
  The module adds no step to Tunnel. Faithful says so, and SafeAll that no rule
  is broken on the way. The test TestModuleIsFaithful in lab/internal/trace
@@ -33,6 +39,9 @@ ASSUME Len(Recs)<Store /\ TLCSet(Store,Recs)
 Rec == TLCGet(Store)[rec]
 Out == Rec.outs[idx+1]
 p1 == x[1]
+\* Takes the place of Bad.
+KnownBad(f) == f \in Rec.known
+\* S is one step of time, which passes when Go says that it can have passed.
 
 TraceInit == Init /\ rec \in 1..Len(Recs) /\ idx=0 /\ fed=0
 
@@ -76,13 +85,15 @@ May(c) == c \in Out.f
 Hidden(p) ==
  /\ Keep
  /\ \/ Close(1,p)
-    \/ (~Done(p) /\ ~Dead /\ (Notice(1,p,U) \/ Notice(1,p,D) \/ PassHead(1,p) \/ (\E d \in Dirs : Pass(1,p,d))))
+    \/ (~Done(p) /\ ~Dead /\ (Notice(1,p,U) \/ Notice(1,p,D) \/ PassHead(1,p) \/ (\E d \in Dirs : Pass(1,p,d))
+                              \/ (Timed(p) /\ \E d \in Dirs : Ack(1,p,d) \/ SafeReset(1,p,d))))
     \/ (Live(p) /\
          \/ (p.phase="new" /\ Admit(1,p))
          \/ (Reach(p) /\
               \/ Contact(1,p) \/ Ask(1,p) \/ Replace(1,p) \/ Commit(1,p)
               \/ (Rec.far="accept" /\ Accept(1,p))
               \/ (Rec.far \notin {"accept","ignore"} /\ Fail(1,p) /\ last'=Rec.far)
+              \/ (May("S") /\ ExpireSetup(1,p))
               \/ (May("C") /\ ExpireConnect(1,p)))
          \/ Refuse(1,p)
          \/ (May("R") /\ ExpireWait(1,p))
@@ -124,6 +135,7 @@ Seen(o) ==
                      \/ Shut(o.d,o.c) /\ Unread(o.d)
                      \/ o.d=U /\ (p1.answer#"success" \/ Retired(o.c)) /\ Shut(U,o.c)
    [] o.k="exit"  -> exited
+   [] o.k="log"   -> p1.log#<<>> /\ p1.log[1][1]=o.e
    [] OTHER -> FALSE
 
 Observe == /\ Seen(Out) /\ idx'=idx+1 /\ UNCHANGED <<v,rec,fed>>
@@ -132,12 +144,13 @@ TraceNext ==
  /\ LET p==x[1] IN
     \/ (~Handed(p) /\ Observe)
     \/ (Handed(p) /\ Take(p) /\ Roomy)
-    \/ (~Handed(p) /\ (Hidden(p) \/ (~Done(p) /\ ~Dead /\ Live(p) /\ Feed(p)) \/ (Out.s /\ Keep /\ Signal)) /\ Roomy)
+    \/ (~Handed(p) /\ (Hidden(p) \/ (~Done(p) /\ ~Dead /\ Live(p) /\ Feed(p)) \/ (Out.s /\ Keep /\ Signal /\ (Dead' => May("D")))) /\ Roomy)
 TraceSpec == TraceInit /\ [][TraceNext]_tv
 
 \* These parts of the state enable nothing. They are for properties of Tunnel.
 Forget(p) == [p EXCEPT !.idleEpoch=FALSE,!.writeEpoch=Pair(FALSE),!.pulse=FALSE,!.tried=Pair(FALSE),
-                       !.lengthHint=FALSE,!.causeAtAnswer="-",!.target=0]
+                       !.lengthHint=FALSE,!.causeAtAnswer="-",!.target=0,!.says="-",
+                       !.why=IF Rec.logged THEN p.why ELSE "-",!.log=IF Rec.logged THEN p.log ELSE <<>>]
 View == <<rec,idx,fed,Forget(x[1]),stop,deadline,exited>>
 
 \* One worker, so that a register belongs to all states. Prints how far each
@@ -147,5 +160,5 @@ Report == IF idx>TLCGet(rec) THEN TLCSet(rec,idx) /\ PrintT(<<"explained",rec,id
 \* Nothing more to learn about a recording that is explained to its end.
 Open1 == TLCGet(rec)<Len(Rec.outs) \/ idx=Len(Rec.outs)
 Faithful == [][Next]_v
-SafeAll == Streams /\ Admission /\ Success /\ Barrier /\ Retry /\ Refusal /\ Ends /\ Process
+SafeAll == Rec.known={} => Streams /\ Admission /\ Success /\ Barrier /\ Retry /\ Refusal /\ Ends /\ Logged /\ Process
 =============================================================================

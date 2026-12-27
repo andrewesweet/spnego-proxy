@@ -59,6 +59,28 @@ var replies = map[string]string{
 	"403te": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
 }
 
+// innerStatus is what an upstream proxy says about itself in Proxy-Status.
+var innerStatus = []string{`edge; details="a, b"`, `"corp proxy"; error=http_request_denied`}
+
+func init() {
+	ps := "Proxy-Status: " + innerStatus[0] + "\r\nProxy-Status: " + innerStatus[1] + "\r\n"
+	form := "HTTP/1.1 403 Forbidden\r\n" + ps + "Content-Type: text/plain\r\nContent-Length: %d\r\n"
+	replies["403ps"] = form + "\r\n"
+	replies["403hop"] = form + "Connection: Proxy-Status\r\n\r\n"
+}
+
+// passedMembers are the members of the upstream's Proxy-Status that the client
+// has to see too.
+func passedMembers(reply string) []string {
+	if reply == "403ps" {
+		return innerStatus
+	}
+	return nil
+}
+
+// sized reports whether a refusal announces its length.
+func sized(reply string) bool { return reply == "403" || reply == "403ps" || reply == "403hop" }
+
 // classOf says what a reply is by the table of TUNNEL-5.
 func classOf(reply string) string {
 	switch reply {
@@ -68,7 +90,7 @@ func classOf(reply string) string {
 		return "agreement"
 	case "407", "407close":
 		return "challenge"
-	case "403", "403close", "403te":
+	case "403", "403close", "403te", "403ps", "403hop":
 		return "refusal"
 	}
 	return "unusable"

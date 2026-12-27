@@ -70,6 +70,18 @@ func (r *Record) add(e Event) {
 	}
 }
 
+// began is when the CONNECT was sent, or the start of the record.
+func (r *Record) began() time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, e := range r.Events {
+		if e.Kind == EvConnect || e.Kind == EvFull {
+			return r.start.Add(e.T)
+		}
+	}
+	return r.start
+}
+
 func (r *Record) snapshot() []Event {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -118,6 +130,12 @@ func (e Event) String() string {
 	}
 	if e.Kind == EvProbe {
 		return out + fmt.Sprintf(" received %d, passed on %d", e.Off, e.Num)
+	}
+	switch e.Kind {
+	case EvTCP:
+		return out + fmt.Sprintf(" of %d bytes that the proxy's TCP took, %d arrived %s", e.Num, e.Off, e.Text)
+	case EvLog:
+		return out + fmt.Sprintf(" %q, %d bytes up, %d bytes down", e.Text, e.Off, e.Num)
 	}
 	if e.Num != 0 {
 		out += fmt.Sprintf(" %d", e.Num)

@@ -40,11 +40,14 @@ type recording struct {
 	nu, nd int
 	http   []httpItem
 	outs   []output
+	known  []string // planted faults of the model that count as known differences
 }
 
 func (r recording) tla() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "[far |-> %q, req |-> %q, block |-> %s, nu |-> %d, nd |-> %d, http |-> <<", r.far, r.req, yes(r.block), r.nu, r.nd)
+	logged := slices.ContainsFunc(r.outs, func(o output) bool { return o.kind == "log" })
+	fmt.Fprintf(&b, "[far |-> %q, req |-> %q, block |-> %s, logged |-> %s, known |-> %s, nu |-> %d, nd |-> %d, http |-> <<",
+		r.far, r.req, yes(r.block), yes(logged), set(r.known), r.nu, r.nd)
 	for i, h := range r.http {
 		if i > 0 {
 			b.WriteString(", ")
@@ -56,18 +59,20 @@ func (r recording) tla() string {
 		if i > 0 {
 			b.WriteString(",")
 		}
-		fmt.Fprintf(&b, "\n  [k |-> %q, d |-> %q, n |-> %d, c |-> %d, e |-> %q, au |-> %d, ad |-> %d, eu |-> %s, ed |-> %s, ru |-> %s, rd |-> %d, h |-> %d, s |-> %s, f |-> {",
-			o.kind, cmp.Or(o.dir, "-"), o.n, o.c, cmp.Or(o.e, "-"), o.au, o.ad, yes(o.eu), yes(o.ed), yes(o.ru), o.rd, o.h, yes(o.s))
-		for j, c := range o.clocks {
-			if j > 0 {
-				b.WriteString(", ")
-			}
-			fmt.Fprintf(&b, "%q", c)
-		}
-		b.WriteString("}]")
+		fmt.Fprintf(&b, "\n  [k |-> %q, d |-> %q, n |-> %d, c |-> %d, e |-> %q, au |-> %d, ad |-> %d, eu |-> %s, ed |-> %s, ru |-> %s, rd |-> %d, h |-> %d, s |-> %s, f |-> %s]",
+			o.kind, cmp.Or(o.dir, "-"), o.n, o.c, cmp.Or(o.e, "-"), o.au, o.ad, yes(o.eu), yes(o.ed), yes(o.ru), o.rd, o.h, yes(o.s), set(o.clocks))
 	}
 	b.WriteString(">>]")
 	return b.String()
+}
+
+// set writes a set of strings in TLA+.
+func set(list []string) string {
+	quoted := make([]string, len(list))
+	for i, s := range list {
+		quoted[i] = fmt.Sprintf("%q", s)
+	}
+	return "{" + strings.Join(quoted, ", ") + "}"
 }
 
 func connIndex(name string) int {
@@ -88,7 +93,7 @@ func isInput(kind string) bool {
 
 func isOutput(kind string) bool {
 	switch kind {
-	case EvConn, EvAsk, EvHead, EvRefBody, EvWhole, EvArr, EvEnd, EvReset, EvExit:
+	case EvConn, EvAsk, EvHead, EvRefBody, EvWhole, EvArr, EvEnd, EvReset, EvLog, EvExit:
 		return true
 	}
 	return false
@@ -111,15 +116,7 @@ func abstract(rec *Record, limitF time.Duration) recording {
 	case "hang":
 		out.far = "ignore"
 	case "badcert", "nottls":
-		// Any of three types is right. The model wants to know which one.
-		out.far = "tls_protocol_error"
-		for _, e := range rec.Events {
-			if e.Kind == EvHead {
-				if c := refusalCause(rec, e); c == "tls_certificate_error" || c == "tls_alert_received" {
-					out.far = c
-				}
-			}
-		}
+		out.far = "tls_protocol_error" // the answer names it connection_refused
 	}
 	evs := rec.Events
 	keep := map[int]bool{}
@@ -221,7 +218,7 @@ func abstract(rec *Record, limitF time.Duration) recording {
 		case EvReply:
 			last[conn] = classOf(e.Text)
 			kind := e.Text
-			if kind == "403te" {
+			if kind == "403te" || kind == "403ps" || kind == "403hop" {
 				kind = "403"
 			}
 			add(conn, kind)
@@ -274,6 +271,8 @@ func abstract(rec *Record, limitF time.Duration) recording {
 			}
 		case EvReset:
 			o.kind, o.n = "reset", seen[e.Dir]
+		case EvLog:
+			o.kind, o.e = "log", e.Text
 		case EvExit:
 			o.kind = "exit"
 		}
@@ -297,7 +296,21 @@ func refusalCause(rec *Record, e Event) string {
 	case h.status == 503 && rec.has(EvSignal, ""):
 		return "stop"
 	case errorParam.MatchString(status):
-		return errorParam.FindStringSubmatch(status)[1]
+		name := errorParam.FindStringSubmatch(status)[1]
+		if h.status == 504 && rec.Scenario.Setup {
+			switch name {
+			case "http_response_timeout", "connection_write_timeout", "proxy_internal_error":
+				return "setup"
+			case "connection_timeout", "dns_timeout":
+				// C is shorter. So it is S that ends an attempt then.
+				for _, c := range rec.Events {
+					if c.Kind == EvConnect && e.T >= c.T+LimitS-Early {
+						return "setup"
+					}
+				}
+			}
+		}
+		return name
 	}
 	return "?"
 }
@@ -352,6 +365,9 @@ func clocks(rec *Record, evs []Event, i int, limitF time.Duration) []string {
 	if t >= c0+LimitC {
 		out = append(out, "C")
 	}
+	if sc.Setup && t >= c0+LimitS {
+		out = append(out, "S")
+	}
 	if !sc.Off {
 		// The client has seen content, so the proxy has read what came before it.
 		origin := c0
@@ -389,7 +405,7 @@ func clocks(rec *Record, evs []Event, i int, limitF time.Duration) []string {
 			}
 		}
 	}
-	if signal != 0 && t >= signal+LimitD {
+	if signal != 0 && t >= signal+sc.drain() {
 		out = append(out, "D")
 	}
 	return out

@@ -19,6 +19,7 @@ const (
 	LimitT = 2 * time.Second         // -idle-timeout
 	LimitC = 1 * time.Second         // -dial-timeout
 	LimitD = 2 * time.Second         // -drain-timeout
+	LimitS = 2500 * time.Millisecond // -tunnel-setup-timeout, where a scenario wants it
 )
 
 // Tolerances. What must happen at once is fine up to Soft and a fault after
@@ -45,6 +46,10 @@ type Scenario struct {
 	UpText   string `json:"up_text,omitempty"`   // the client's payload starts with this
 	Split    bool   `json:"split,omitempty"`     // the CONNECT arrives in two pieces
 	EndEarly bool   `json:"end_early,omitempty"` // the client's FIN follows at once
+
+	Setup bool `json:"setup,omitempty"` // S is on
+	Now   bool `json:"now,omitempty"`   // D is 0
+	Crowd int  `json:"crowd,omitempty"` // K, and so many clients before this one
 
 	Steps []Step `json:"steps"`
 	// Of the area breaker, whose mode is "breaker".
@@ -85,6 +90,14 @@ func (s Step) String() string {
 		out += " after " + s.Gap.String()
 	}
 	return out
+}
+
+// drain is D.
+func (s *Scenario) drain() time.Duration {
+	if s.Now {
+		return 0
+	}
+	return LimitD
 }
 
 // Solo says that the scenario needs a proxy process of its own.
@@ -144,6 +157,10 @@ const (
 	EvReset   = "reset"   // the receiver reads a reset
 	EvGone    = "gone"    // the proxy's socket for this connection has no owner any more
 	EvProbe   = "probe"   // the proxy has received Off bytes of a stream and passed on Num
+	EvTCP     = "tcp"     // at a reset: the lab's TCP had received Off bytes of the Num that the proxy had written
+	EvLook    = "look"    // the lab reads again what a paused side has got, after the proxy closed it
+	EvLog     = "log"     // the line `tunnel closed`, Text is the reason, Off and Num the bytes up and down
+	EvFull    = "full"    // the CONNECT was sent while K other clients are served
 	EvExit    = "exit"    // the process has ended
 	EvNote    = "note"    // something went wrong in the lab
 	EvDone    = "done"    // the lab stopped watching

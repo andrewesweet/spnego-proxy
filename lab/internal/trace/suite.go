@@ -68,6 +68,7 @@ type Report struct {
 	Faults   []*Fault         `json:"faults,omitempty"`
 	Unsure   []*Judgement     `json:"undecided,omitempty"`
 	Leaks    []string         `json:"leaks,omitempty"`
+	Notes    []string         `json:"notes,omitempty"`
 	Errors   []string         `json:"errors,omitempty"`
 	Times    map[string]int64 `json:"milliseconds"`
 	TLCRuns  int              `json:"tlc_runs"`
@@ -138,6 +139,9 @@ func (r *Report) String() string {
 			fmt.Fprintf(&b, "\nknown difference %s in %d scenarios: %s, %s\n", d.ID, n, d.Rule, d.Text)
 		}
 	}
+	for _, n := range r.Notes {
+		fmt.Fprintf(&b, "\nnote: %s\n", n)
+	}
 	for _, f := range r.Faults {
 		j := f.Best
 		s := j.Record.Scenario
@@ -190,6 +194,15 @@ func (s *Scenario) describe() string {
 	}
 	if s.Split {
 		out += ", CONNECT in two pieces"
+	}
+	if s.Setup {
+		out += ", S on"
+	}
+	if s.Now {
+		out += ", D = 0"
+	}
+	if s.Crowd > 0 {
+		out += fmt.Sprintf(", %d clients before it and as many places", s.Crowd)
 	}
 	return out
 }
@@ -278,7 +291,7 @@ func RunSuite(ctx context.Context, opt SuiteOptions) (*Report, error) {
 		return nil, ctx.Err()
 	}
 	if g, ok := rig.(*Rig); ok {
-		r.Leaks = g.Leaks
+		r.Leaks, r.Notes = g.Leaks, g.Notes
 	}
 	started = time.Now()
 	js, err := opt.judge(ctx, recs)
@@ -357,7 +370,7 @@ type player interface {
 }
 
 func (o SuiteOptions) start(ctx context.Context) (player, error) {
-	opt := Options{Bin: o.Bin, Env: o.Env, Args: o.Args, LimitF: o.LimitF, Jobs: o.Jobs}
+	opt := Options{Bin: o.Bin, Env: o.Env, Args: o.Args, LimitF: o.LimitF, Jobs: o.Jobs, Known: o.Known}
 	if o.Area == "breaker" {
 		return NewBreakerRig(ctx, opt)
 	}

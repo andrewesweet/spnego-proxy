@@ -21,63 +21,107 @@ type Judgement struct {
 	Again    int       `json:"again,omitempty"`    // of these, runs with the same verdict
 }
 
-// Difference is a known gap between the rules and the proxies. Its entry goes
-// when the contract changes, see lab/spec/DIFFERENCES.md.
+// Difference is a known gap between the rules and the proxies of today. Its entry
+// goes when the proxies change, see lab/spec/DIFFERENCES.md.
 type Difference struct {
 	ID, Rule, Text string
-	// change returns the recording with the difference taken out, and false if
-	// the difference does not touch it.
-	change func(*Record, recording) (recording, bool)
+	Flag           string // the gap is that this flag is missing
+	// change takes the difference out of a recording, and returns false if the
+	// difference does not touch it. It is nil if only the limits see the gap.
+	change func(*Record, *recording) bool
 }
 
-// Differences are what lab/spec/DIFFERENCES.md names for tunnels, and F, whose
-// value the rules only propose.
+// Differences are the known ones for tunnels.
 var Differences = []Difference{
 	{
 		ID: "tls12-client-end", Rule: "TUNNEL-14",
 		Text: "over TLS 1.2 the client's end of sending is passed on to the upstream proxy",
-		change: func(rec *Record, r recording) (recording, bool) {
-			return without(r, func(o output) bool {
+		change: func(rec *Record, r *recording) bool {
+			before := len(r.outs)
+			r.outs = slices.DeleteFunc(slices.Clone(r.outs), func(o output) bool {
 				return rec.Scenario.Link == "tls12" && o.kind == "end" && o.dir == "up" && o.eu && !o.ed && !o.ru && o.rd == 0
 			})
-		},
-	},
-	{
-		ID: "tls-error-type", Rule: "TUNNEL-6",
-		Text: "a failed TLS handshake is called connection_refused",
-		change: func(rec *Record, r recording) (recording, bool) {
-			if f := rec.Scenario.Far; f != "badcert" && f != "nottls" {
-				return r, false
-			}
-			r.outs = slices.Clone(r.outs)
-			for i, o := range r.outs {
-				if o.kind == "ref" && o.e == "connection_refused" {
-					r.outs[i].e = r.far
-					return r, true
-				}
-			}
-			return r, false
+			return len(r.outs) < before
 		},
 	},
 	{
 		ID: "final-drain", Rule: "TUNNEL-8",
-		Text: "after a refusal the client's connection is drained for less than F, which is 5 s as a proposal",
-		change: func(rec *Record, r recording) (recording, bool) {
-			if r.outs[len(r.outs)-1].kind != "exit" {
-				return r, false
+		Text: "after a refusal the client's connection is drained for less than F = 5 s",
+		change: func(rec *Record, r *recording) bool {
+			if len(r.outs) == 0 || r.outs[len(r.outs)-1].kind != "exit" {
+				return false
 			}
-			return abstract(rec, shortF), true
+			for i, o := range r.outs {
+				r.outs[i].clocks = clocks(rec, rec.Events, o.event, shortF)
+			}
+			return true
 		},
 	},
+	{
+		ID: "cut-fin", Rule: "TUNNEL-15, 16, 17",
+		Text: "a tunnel that is cut ends with FIN",
+		change: func(rec *Record, r *recording) bool {
+			return slices.ContainsFunc(r.outs, func(o output) bool {
+				return o.kind == "end" && (o.ru || o.rd != 0 || o.s || !(o.dir == "up" && o.eu || o.dir == "down" && o.ed))
+			}) && r.allow("cutEnd")
+		},
+	},
+	{
+		ID: "second-connect", Rule: "TUNNEL-7, BREAKER-16",
+		Text: "a 407 to a CONNECT is answered with a refusal and not with a second CONNECT",
+		change: func(rec *Record, r *recording) bool {
+			return slices.ContainsFunc(r.outs, func(o output) bool { return o.kind == "ref" && o.e == "407" }) && r.allow("decline")
+		},
+	},
+	{
+		ID: "signal-refuses", Rule: "TUNNEL-17",
+		Text: "the signal to stop refuses a CONNECT that was admitted before it",
+		change: func(rec *Record, r *recording) bool {
+			return slices.ContainsFunc(r.outs, func(o output) bool { return o.kind == "ref" && o.e == "stop" }) && r.allow("stopDrop")
+		},
+	},
+	{
+		ID: "received-status", Rule: "TUNNEL-9",
+		Text: "a refusal that is passed on has no `spnego-proxy; received-status=`",
+	},
+	{
+		ID: "own-error", Rule: "TUNNEL-9",
+		Text: "a refusal of a CONNECT that is not admitted has no error in Proxy-Status",
+	},
+	{
+		ID: "tunnel-log", Rule: "TUNNEL-20",
+		Text: "no line `tunnel closed` is written",
+	},
+	{
+		ID: "setup-limit", Rule: "TUNNEL-6", Flag: "tunnel-setup-timeout",
+		Text: "nothing limits the set-up of a tunnel as a whole",
+	},
+}
+
+// allow turns on a planted fault of the model for this recording.
+func (r *recording) allow(fault string) bool {
+	r.known = append(slices.Clip(r.known), fault)
+	return true
+}
+
+// excuse returns the recording with all known differences that touch it, and
+// their names.
+func excuse(rec *Record, r recording, known []Difference) (recording, []string) {
+	r.outs = slices.Clone(r.outs)
+	var ids []string
+	for _, d := range known {
+		if d.change != nil && d.change(rec, &r) {
+			ids = append(ids, d.ID)
+		}
+	}
+	return r, ids
 }
 
 // shortF is a little less than the shortest drain of the proxies today.
 const shortF = 900 * time.Millisecond
 
-func without(r recording, drop func(output) bool) (recording, bool) {
-	before := len(r.outs)
-	r.outs = slices.DeleteFunc(slices.Clone(r.outs), drop)
-	return r, len(r.outs) < before && len(r.outs) > 0
+func isKnown(known []Difference, id string) bool {
+	return slices.ContainsFunc(known, func(d Difference) bool { return d.ID == id })
 }
 
 func (j *Judgement) add(f Finding) { j.Findings = append(j.Findings, f) }
@@ -100,7 +144,7 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 	out := make([]*Judgement, len(recs))
 	type job struct {
 		i     int
-		known string
+		known []string // nil is the recording as it is
 		rec   recording
 	}
 	groups := map[[2]string][]job{}
@@ -125,8 +169,10 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 			if f.Verdict == Waiting {
 				continue // the lab chose not to wait for this clock
 			}
-			if f.Known != "" && slices.ContainsFunc(known, func(d Difference) bool { return d.ID == f.Known }) {
-				j.Known = append(j.Known, f.Known)
+			if f.Verdict != Accepted && isKnown(known, f.Known) {
+				if !slices.Contains(j.Known, f.Known) {
+					j.Known = append(j.Known, f.Known)
+				}
 				continue
 			}
 			if f.Verdict == Rejected && r.Stall > Soft/4 && strings.Contains(f.Text, "late") {
@@ -145,14 +191,9 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 		if len(abs.outs) == 0 {
 			continue
 		}
-		groups[key] = append(groups[key], job{i, "", abs})
-		for _, d := range known {
-			if d.change == nil {
-				continue // of the other area
-			}
-			if alt, ok := d.change(r, abs); ok {
-				groups[key] = append(groups[key], job{i, d.ID, alt})
-			}
+		groups[key] = append(groups[key], job{i, nil, abs})
+		if alt, ids := excuse(r, abs, known); len(ids) > 0 && len(alt.outs) > 0 {
+			groups[key] = append(groups[key], job{i, ids, alt})
 		}
 	}
 	type result struct {
@@ -192,27 +233,34 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 		strict, excused := map[int]bool{}, map[int]bool{}
 		for i, jb := range groups[k] {
 			j := out[jb.i]
-			if jb.known != "" {
-				if !strict[jb.i] && r.got[i].accepted() {
-					j.Known, excused[jb.i] = append(j.Known, jb.known), true
+			switch {
+			case strict[jb.i]:
+				continue
+			case r.got[i].accepted() && jb.known == nil:
+				strict[jb.i] = true
+				continue
+			case r.got[i].accepted():
+				excused[jb.i] = true
+				for _, id := range jb.known {
+					if !slices.Contains(j.Known, id) {
+						j.Known = append(j.Known, id)
+					}
 				}
 				continue
 			}
-			strict[jb.i] = r.got[i].accepted()
-			if strict[jb.i] {
-				continue
-			}
+			// What the known differences cannot explain either is the news.
+			j.Findings = slices.DeleteFunc(j.Findings, isUnexplained)
 			o := jb.rec.outs[r.got[i].Got]
 			j.Unmet = o.event + 1
 			j.add(unexplained(j.Record, o))
 		}
 		for _, jb := range groups[k] {
 			j := out[jb.i]
-			if jb.known != "" || strict[jb.i] {
+			if jb.known != nil || strict[jb.i] {
 				continue
 			}
 			if excused[jb.i] {
-				j.Findings = slices.DeleteFunc(j.Findings, func(f Finding) bool { return f.Verdict == Rejected && strings.HasPrefix(f.Text, unexplainedText) })
+				j.Findings = slices.DeleteFunc(j.Findings, isUnexplained)
 				j.Unmet = 0
 				continue
 			}
@@ -228,6 +276,10 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 		}
 	}
 	return out, nil
+}
+
+func isUnexplained(f Finding) bool {
+	return f.Verdict == Rejected && strings.HasPrefix(f.Text, unexplainedText)
 }
 
 const unexplainedText = "no behaviour of the model explains: "
@@ -265,10 +317,14 @@ func unexplained(rec *Record, o output) Finding {
 		}
 	case "ref":
 		rule, why = "TUNNEL-6", fmt.Sprintf("a refusal %d with the cause %q, which did not occur", o.n, o.e)
-		if o.e == "?" {
+		if o.e == "407" {
+			rule, why = "TUNNEL-7", "a refusal because of a 407, without a second CONNECT that met one too"
+		} else if o.e == "stop" {
+			rule, why = "TUNNEL-17", "the signal refuses a CONNECT that was admitted before it"
+		} else if o.e == "?" {
 			why = fmt.Sprintf("a refusal %d that names no known cause", o.n)
 		}
-		if reply != "" && o.e != "remote" {
+		if reply != "" && o.e != "remote" && rule == "TUNNEL-6" {
 			rule = "TUNNEL-5"
 		}
 	case "part", "whole":
@@ -278,6 +334,8 @@ func unexplained(rec *Record, o output) Finding {
 		if o.dir == "up" && !open {
 			rule, why = "TUNNEL-10", "client bytes before the commit, or after a refusal"
 		}
+	case "log":
+		rule, why = "TUNNEL-20", fmt.Sprintf("a line that names %q, which did not happen first in an open tunnel that is over", o.e)
 	case "end", "reset":
 		rule, why = "TUNNEL-14", "one side has ended its sending, and the proxy ends the other direction too"
 		if !o.eu && !o.ed {
@@ -297,8 +355,16 @@ func unexplained(rec *Record, o output) Finding {
 			rule, why = "TUNNEL-17", "the process ends in the final drain after an abort, before D and before F"
 		case o.ru || o.rd != 0:
 			rule = "TUNNEL-15"
+			if o.kind == "end" {
+				why = "a tunnel that an abort cut ends with FIN"
+			}
 		case o.s:
 			rule = "TUNNEL-17"
+		}
+		if open && o.kind == "end" && slices.Contains(o.clocks, "D") && !o.ru && o.rd == 0 {
+			rule, why = "TUNNEL-17", "a tunnel that D cut ends with FIN"
+		} else if open && o.kind == "end" && !o.ru && o.rd == 0 && slices.ContainsFunc(o.clocks, func(c string) bool { return c == "idle" || strings.HasPrefix(c, "write") }) {
+			rule, why = "TUNNEL-16", "a tunnel that T cut ends with FIN"
 		}
 	case "exit":
 		rule, why = "TUNNEL-17", "the process ends although an exchange goes on and D has not passed"

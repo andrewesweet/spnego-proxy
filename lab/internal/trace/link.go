@@ -3,6 +3,7 @@ package trace
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -32,6 +33,9 @@ type link struct {
 
 	accepted atomic.Int64 // bytes that the kernel took from the lab
 	read     atomic.Int64 // bytes that the lab has read
+
+	born    time.Time
+	written atomic.Int64 // bytes that the proxy was seen to have written
 }
 
 // segment is the largest TCP segment on the lab's connections, as on Ethernet.
@@ -84,7 +88,7 @@ func bareEnd(c net.Conn) bool {
 }
 
 func newLink(raw *net.TCPConn, conn net.Conn) *link {
-	l := &link{raw: raw, conn: conn, jobs: make(chan func(), 256)}
+	l := &link{raw: raw, conn: conn, jobs: make(chan func(), 256), born: time.Now()}
 	l.cond = sync.NewCond(&l.mu)
 	go func() {
 		for job := range l.jobs {
@@ -163,6 +167,12 @@ func (l *link) pause(on bool) {
 	l.paused = on
 	l.mu.Unlock()
 	l.cond.Broadcast()
+}
+
+func (l *link) stopped() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.paused
 }
 
 // readLoop reads until the stream ends. It returns how it ended: "end",
@@ -257,6 +267,24 @@ func (l *link) queued() (in, out int64) {
 		}
 	})
 	return in, out
+}
+
+// arrived returns the bytes that the lab's TCP has received on this connection.
+// It works after a reset too, as long as the socket is not closed.
+func (l *link) arrived() (int64, bool) {
+	sc, err := l.raw.SyscallConn()
+	if err != nil {
+		return 0, false
+	}
+	var info [232]byte
+	size := uint32(len(info))
+	ok := false
+	_ = sc.Control(func(fd uintptr) {
+		_, _, e := syscall.Syscall6(syscall.SYS_GETSOCKOPT, fd, syscall.IPPROTO_TCP, syscall.TCP_INFO,
+			uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&size)), 0)
+		ok = e == 0 && size >= 136
+	})
+	return int64(binary.NativeEndian.Uint64(info[128:])), ok
 }
 
 // stalls watches how late the lab's own goroutines run.

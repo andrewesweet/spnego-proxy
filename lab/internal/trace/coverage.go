@@ -3,6 +3,7 @@ package trace
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 // States lists the interesting states in the order of the report. A run that
@@ -17,6 +18,11 @@ var States = []string{
 	"upstream's refusal whole", "upstream's refusal cut", "unusable answer", "lost before the answer",
 	"R passes", "C passes", "refused by TUNNEL-1 to 3", "far side cannot be reached", "TLS to the upstream fails",
 	"signal before the answer", "signal in an open tunnel", "D ends the process", "a request after the signal",
+	"a second CONNECT after a 407 leads to a tunnel", "S passes", "S passes after a 407",
+	"an abort cuts a tunnel, the living side is reset", "T cuts a tunnel, both sides are reset", "D cuts a tunnel with a reset",
+	"a cut after an end that was passed on", "a paused side is reset F later",
+	"an admitted CONNECT is answered after the signal", "D = 0 ends the process at the signal",
+	"a client waits for a place", "the upstream's own Proxy-Status is passed on", "a line `tunnel closed`",
 	"two inputs within 1 ms", "an input within 5 ms of a limit",
 }
 
@@ -75,7 +81,7 @@ func coverage(rec *Record) map[string]bool {
 				set("other direction moves while one is blocked", a.T > p.T && tl.pausedAt[tl.receiver(p.Dir)] != 0 && (tl.resumed[tl.receiver(p.Dir)] == 0 || a.T < tl.resumed[tl.receiver(p.Dir)]))
 			}
 		}
-		for _, f := range tl.idle() {
+		for _, f := range tl.idle(0) {
 			gone := earliest(tl.gone["c"], tl.gone[tl.far()])
 			if gone != 0 && gone >= f.At-Early && (client == 0 || gone < client) && far == 0 && tl.exit == 0 {
 				set("T ends a silent tunnel", strings.Contains(f.Text, "silent"))
@@ -106,9 +112,33 @@ func coverage(rec *Record) map[string]bool {
 	if tl.signal != 0 {
 		set("signal before the answer", !answered || tl.signal < tl.head.T)
 		set("signal in an open tunnel", open && tl.head.T < tl.signal)
-		set("D ends the process", tl.exit > tl.signal+LimitD-Early)
+		set("D ends the process", tl.exit > tl.signal+rec.Scenario.drain()-Early)
 		set("a request after the signal", hasStep(rec.Scenario, "client", "late"))
 	}
+	reset := func(conn string) bool { return tl.seenEnd[conn].Kind == EvReset }
+	if open {
+		set("a second CONNECT after a 407 leads to a tunnel", len(tl.asks) > 1)
+		set("an abort cuts a tunnel, the living side is reset", client != 0 && far == 0 && reset(tl.far()) || far != 0 && client == 0 && reset("c"))
+		set("T cuts a tunnel, both sides are reset", client == 0 && far == 0 && tl.signal == 0 && reset("c") && reset(tl.far()))
+		set("D cuts a tunnel with a reset", tl.exit != 0 && client == 0 && far == 0 && reset("c") && reset(tl.far()))
+		set("a cut after an end that was passed on", up.Kind == EvEnd && tl.rst[tl.far()] > tl.fin["up"] && tl.fin["up"] != 0 || down.Kind == EvEnd && client > tl.fin["down"] && tl.fin["down"] != 0)
+		for conn, e := range tl.seenEnd {
+			other := tl.rst["c"]
+			if conn == "c" {
+				other = tl.rst[tl.far()]
+			}
+			set("a paused side is reset F later", tl.paused[conn] && e.Kind == EvReset && tl.gone[conn] > max(other, tl.head.T)+4*time.Second)
+		}
+		set("an admitted CONNECT is answered after the signal", tl.signal != 0 && tl.signal < tl.head.T)
+	}
+	if answered && tl.head.T >= tl.connect+LimitS-Early && rec.Scenario.Setup && tl.head.Num == 504 {
+		set("S passes", true)
+		set("S passes after a 407", len(tl.asks) > 1)
+	}
+	set("D = 0 ends the process at the signal", rec.Scenario.Now && tl.exit != 0)
+	set("a client waits for a place", tl.full != 0 && tl.conns["f1"] > tl.connect)
+	set("the upstream's own Proxy-Status is passed on", answered && len(members(strings.Join(parseHead(tl.head.Text).fields.Values("Proxy-Status"), ","))) > 1)
+	set("a line `tunnel closed`", len(tl.logs) > 0)
 	var prev *Event
 	for i, e := range rec.Events {
 		if !isInput(e.Kind) {

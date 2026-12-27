@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -31,6 +32,13 @@ type rig struct {
 	live  map[uint32]*exchange
 	over  map[uint32]time.Time // when the exchanges were over
 	stray []string             // connections that never carried a CONNECT of a known exchange
+
+	own          *Rig
+	upstreamAddr string
+	clients      map[string]*exchange // by the address that the proxy sees
+	logMu        sync.Mutex
+	logged       int    // bytes of the output that were read
+	rest         []byte // an unfinished line
 }
 
 // exchange is one running scenario.
@@ -58,6 +66,8 @@ type exchange struct {
 	far  []*farSide
 	last map[string]Event // the last probe of each stream
 	ln   net.Listener     // direct mode
+
+	crowd []*net.TCPConn // the clients that take all places
 }
 
 // farSide is one connection of an exchange to its far side.
@@ -123,6 +133,7 @@ func (r *rig) handle(raw *net.TCPConn) {
 	l := newLink(raw, conn)
 	var cur *farSide
 	var buf []byte
+	filler := false
 	kind, detail := l.readLoop(func(data []byte) {
 		if cur != nil {
 			if reply, over := cur.state(); !over || reply != "challenge" && reply != "refusal" {
@@ -148,6 +159,15 @@ func (r *rig) handle(raw *net.TCPConn) {
 				_ = l.write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
 				l.endWrite()
 				return
+			case x == nil && strings.Contains(raw, ".fill.test"):
+				filler = true
+				switch {
+				case strings.Contains(raw, "open.fill"):
+					_ = l.write([]byte(replies["200"]))
+				case strings.Contains(raw, "refuse.fill"):
+					_ = l.write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
+				}
+				return
 			case x == nil && r.late(raw):
 				// The client left while this CONNECT was on its way.
 				_ = l.raw.Close()
@@ -168,8 +188,10 @@ func (r *rig) handle(raw *net.TCPConn) {
 		}
 	})
 	if cur != nil && kind != "" {
-		dir := "up"
-		cur.x.rec.add(Event{Conn: cur.name, Kind: kind, Dir: dir, Off: cur.upGot, Text: detail})
+		cur.x.ended(cur.link, cur.name, kind, "up", cur.upGot, detail)
+	}
+	if filler && kind == EvEnd {
+		return // it stays half-closed as long as the client's place is taken
 	}
 	if cur == nil || kind == "" {
 		l.close()
@@ -226,7 +248,136 @@ func (x *exchange) addFar(l *link) *farSide {
 	f.sent.Store(l.accepted.Load())
 	x.far = append(x.far, f)
 	x.rec.add(Event{Conn: f.name, Kind: EvConn})
+	if len(x.far) == 1 && l.born.Before(x.rec.began()) {
+		x.rec.add(Event{Conn: f.name, Kind: EvBad, Text: "the first CONNECT goes over a connection that is older than its request"})
+	}
 	return f
+}
+
+// ended writes down how a connection ended. A reset comes with the bytes that
+// the lab's TCP got before it.
+func (x *exchange) ended(l *link, name, kind, dir string, off int64, text string) {
+	if got, ok := l.arrived(); ok && kind == EvReset && l.written.Load() > 0 {
+		e := Event{Conn: name, Kind: EvTCP, Off: got, Num: l.written.Load()}
+		if !l.tls() && l.read.Load() < got {
+			e.Text = "unread"
+		}
+		x.rec.add(e)
+	}
+	x.rec.add(Event{Conn: name, Kind: kind, Dir: dir, Off: off, Text: text})
+}
+
+// readLog reads what the proxy has written since the last call, and gives each
+// line `tunnel closed` to its exchange.
+func (r *rig) readLog() {
+	r.logMu.Lock()
+	defer r.logMu.Unlock()
+	data := r.proxy.OutputFrom(r.logged)
+	r.logged += len(data)
+	r.rest = append(r.rest, data...)
+	for {
+		line, rest, ok := bytes.Cut(r.rest, []byte("\n"))
+		if !ok {
+			return
+		}
+		r.rest = rest
+		var f struct {
+			Level    string `json:"level"`
+			Msg      string `json:"msg"`
+			Client   string `json:"client_addr"`
+			Target   string `json:"target"`
+			Upstream string `json:"upstream_addr"`
+			Reason   string `json:"reason"`
+			Up       *int64 `json:"bytes_up"`
+			Down     *int64 `json:"bytes_down"`
+		}
+		if json.Unmarshal(line, &f) != nil || f.Msg != "tunnel closed" {
+			continue
+		}
+		r.mu.Lock()
+		x := r.clients[f.Client]
+		r.mu.Unlock()
+		if x == nil {
+			continue // of a client that is no exchange
+		}
+		want := ""
+		if x.sc.Mode == "upstream" {
+			want = r.upstreamAddr
+		}
+		var bad string
+		switch {
+		case f.Level != "INFO":
+			bad = "its level is " + f.Level
+		case f.Target != x.target:
+			bad = "its target is " + f.Target
+		case f.Upstream != want || x.sc.Mode == "direct" && bytes.Contains(line, []byte(`"upstream_addr"`)):
+			bad = "its upstream_addr is " + f.Upstream
+		case f.Up == nil || f.Down == nil:
+			bad = "a count is missing"
+		case bytes.Contains(line, []byte("/trap")):
+			bad = "it has bytes of the tunnel"
+		}
+		if x.rec.has(EvDone, "") && x.rec.has(EvLog, "") {
+			r.mu.Lock()
+			r.stray = append(r.stray, "TUNNEL-20: a second line `tunnel closed` for a tunnel")
+			r.mu.Unlock()
+			continue
+		}
+		e := Event{Conn: "p", Kind: EvLog, Text: f.Reason}
+		if f.Up != nil && f.Down != nil {
+			e.Off, e.Num = *f.Up, *f.Down
+		}
+		x.rec.add(e)
+		if bad != "" {
+			x.rec.add(Event{Conn: "log", Kind: EvBad, Text: bad})
+		}
+	}
+}
+
+// crowdKind is what client number i does that takes a place.
+func crowdKind(s *Scenario, i int) string {
+	kinds := []string{"open", "half", "idle", "refuse", "open", "wait"}
+	return kinds[(s.Index+i)%len(kinds)]
+}
+
+// fill takes every place that the proxy has for clients (TUNNEL-19). The
+// returned function lets all of them go.
+func (x *exchange) fill() (func(), error) {
+	stop := func() {
+		for _, c := range x.crowd {
+			_ = c.SetLinger(0)
+			_ = c.Close()
+		}
+	}
+	for i := range x.sc.Crowd {
+		kind := crowdKind(x.sc, i)
+		c, err := net.DialTimeout("tcp", x.rig.proxy.Addr, 2*time.Second)
+		if err != nil {
+			return stop, err
+		}
+		x.crowd = append(x.crowd, c.(*net.TCPConn))
+		if kind == "idle" {
+			continue
+		}
+		name := kind
+		if kind == "half" {
+			name = "open"
+		}
+		_, _ = c.Write([]byte(request("good", name+".fill.test:443", 0)))
+		if kind != "wait" {
+			_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			buf := make([]byte, 1024)
+			n, err := c.Read(buf)
+			if err != nil || kind != "refuse" && !bytes.HasPrefix(buf[:n], []byte("HTTP/1.1 200")) {
+				return stop, fmt.Errorf("a client of the kind %q got %q, %v", kind, buf[:n], err)
+			}
+		}
+		if kind == "half" {
+			_ = c.(*net.TCPConn).CloseWrite()
+		}
+	}
+	time.Sleep(100 * time.Millisecond) // an idle one gives no sign that it is served
+	return stop, nil
 }
 
 func (x *exchange) lastFar() *farSide {
@@ -332,7 +483,7 @@ func (x *exchange) open() error {
 				f := x.addFar(newLink(raw, raw))
 				go func() {
 					if kind, detail := f.link.readLoop(f.payload); kind != "" {
-						x.rec.add(Event{Conn: f.name, Kind: kind, Dir: "up", Off: f.upGot, Text: detail})
+						x.ended(f.link, f.name, kind, "up", f.upGot, detail)
 					}
 				}()
 			}
@@ -352,6 +503,9 @@ func (x *exchange) connect(ctx context.Context) error {
 	x.mu.Lock()
 	x.client = newLink(raw, raw)
 	x.mu.Unlock()
+	x.rig.mu.Lock()
+	x.rig.clients[raw.LocalAddr().String()] = x
+	x.rig.mu.Unlock()
 	go func() {
 		if kind, detail := x.client.readLoop(x.fromProxy); kind != "" {
 			text := detail
@@ -363,7 +517,7 @@ func (x *exchange) connect(ctx context.Context) error {
 					text = "cut"
 				}
 			}
-			x.rec.add(Event{Conn: "c", Kind: kind, Dir: "down", Off: x.downGot, Text: text})
+			x.ended(x.client, "c", kind, "down", x.downGot, text)
 		}
 	}()
 	req := []byte(request(x.sc.Request, x.target, x.sc.Index))
@@ -379,7 +533,11 @@ func (x *exchange) connect(ctx context.Context) error {
 			time.Sleep(20 * time.Millisecond)
 			req = req[cut:]
 		}
-		x.rec.add(Event{Conn: "c", Kind: EvConnect, Text: x.sc.Request})
+		if x.sc.Crowd > 0 {
+			x.rec.add(Event{Conn: "c", Kind: EvFull, Num: int64(x.sc.Crowd)})
+		} else {
+			x.rec.add(Event{Conn: "c", Kind: EvConnect, Text: x.sc.Request})
+		}
 		if len(early) > 0 {
 			x.rec.add(Event{Conn: "c", Kind: EvSend, Dir: "up", Off: int64(len(early))})
 		}
@@ -391,8 +549,25 @@ func (x *exchange) connect(ctx context.Context) error {
 			x.client.endWrite()
 		}
 	})
+	if n := x.sc.Crowd; n > 0 {
+		time.Sleep(crowdWait)
+		x.rec.add(Event{Conn: "c", Kind: EvConnect, Text: x.sc.Request})
+		one := x.crowd[0]
+		for i := range x.crowd {
+			// Its reset is surely seen, also by a proxy that has TUNNEL-15 wrong.
+			if k := crowdKind(x.sc, i); k == "open" || k == "idle" {
+				one = x.crowd[i]
+			}
+		}
+		_ = one.SetLinger(0)
+		_ = one.Close()
+	}
 	return nil
 }
+
+// crowdWait is how long a client without a place is watched. It is less than the
+// shortest final drain, whose client keeps its place.
+const crowdWait = 300 * time.Millisecond
 
 // fromProxy reads the client's connection: interim responses, the final header
 // section, and then the tunnel or the refusal.
@@ -601,7 +776,7 @@ func (f *farSide) answer(st Step) bool {
 		f.link.do(func() {
 			x.rec.add(Event{Conn: f.name, Kind: EvReply, Text: st.Arg})
 			f.sent.Add(int64(len(raw)))
-			if st.N == 0 && (class == "challenge" || st.Arg == "403") {
+			if st.N == 0 && (class == "challenge" || sized(st.Arg)) {
 				f.set(class, true)
 				kind := EvRest
 				if class == "refusal" {

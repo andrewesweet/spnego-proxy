@@ -113,11 +113,11 @@ func TestLimits(t *testing.T) {
 	fin := Event{T: 10 * ms, Conn: "c", Kind: EvFin, Dir: "up"}
 	silent := upstream()
 	silent.Events = append(silent.Events, Event{T: LimitR + 5*ms, Conn: "c", Kind: EvHead, Num: 504,
-		Text: "HTTP/1.1 504 X\r\nProxy-Status: p; error=connection_read_timeout\r\nContent-Length: 0\r\n\r\n"},
+		Text: "HTTP/1.1 504 X\r\nProxy-Status: spnego-proxy; error=connection_read_timeout\r\nContent-Length: 0\r\n\r\n"},
 		Event{T: LimitR + 5*ms, Conn: "c", Kind: EvWhole}, Event{T: LimitR + 5*ms, Conn: "c", Kind: EvEnd, Dir: "down"},
 		Event{T: LimitR + 5100*ms, Conn: "c", Kind: EvGone})
 	hasty := upstream(Event{T: LimitR / 2, Conn: "c", Kind: EvHead, Num: 504,
-		Text: "HTTP/1.1 504 X\r\nProxy-Status: p; error=connection_read_timeout\r\nContent-Length: 0\r\n\r\n"})
+		Text: "HTTP/1.1 504 X\r\nProxy-Status: spnego-proxy; error=connection_read_timeout\r\nContent-Length: 0\r\n\r\n"})
 	for _, c := range []struct {
 		name    string
 		rec     *Record
@@ -183,14 +183,22 @@ var histories = []struct {
 	{"the end before the last bytes", "TUNNEL-14", direct(
 		at(2*ms, "c", EvSend, "up", 5), at(3*ms, "f1", EvArr, "up", 3), at(4*ms, "c", EvFin, "up", 0), at(5*ms, "f1", EvEnd, "up", 0))},
 	{"an end without a cause", "TUNNEL-16", direct(at(5*ms, "f1", EvEnd, "up", 0))},
-	{"T passes", "", direct(at(LimitT+5*ms, "f1", EvEnd, "up", 0), at(LimitT+5*ms, "c", EvEnd, "down", 0))},
+	{"T passes", "", direct(at(LimitT+5*ms, "f1", EvReset, "up", 0), at(LimitT+5*ms, "c", EvReset, "down", 0),
+		Event{T: LimitT + 6*ms, Conn: "p", Kind: EvLog, Text: "idle_timeout"})},
+	{"T ends a tunnel with FIN", "TUNNEL-16", direct(at(LimitT+5*ms, "f1", EvEnd, "up", 0), at(LimitT+5*ms, "c", EvEnd, "down", 0))},
+	{"a wrong reason in the log", "TUNNEL-20", direct(at(2*ms, "c", EvRst, "up", 0), at(3*ms, "f1", EvReset, "up", 0),
+		Event{T: 4 * ms, Conn: "p", Kind: EvLog, Text: "completed"})},
+	{"an end that was passed on, and then a cut", "", direct(
+		at(2*ms, "c", EvFin, "up", 0), at(3*ms, "f1", EvEnd, "up", 0), at(4*ms, "f1", EvRst, "down", 0), at(5*ms, "c", EvReset, "down", 0),
+		Event{T: 6 * ms, Conn: "p", Kind: EvLog, Text: "remote_aborted"})},
 	{"held bytes after an abort", "", direct(
-		at(2*ms, "c", EvSend, "up", 5), at(3*ms, "c", EvRst, "up", 0), at(4*ms, "f1", EvArr, "up", 5), at(5*ms, "f1", EvEnd, "up", 0))},
+		at(2*ms, "c", EvSend, "up", 5), at(3*ms, "c", EvRst, "up", 0), at(4*ms, "f1", EvArr, "up", 5), at(5*ms, "f1", EvReset, "up", 0))},
+	{"an abort passed on as an end", "TUNNEL-15", direct(at(3*ms, "c", EvRst, "up", 0), at(5*ms, "f1", EvEnd, "up", 0))},
 	{"early bytes before the 200", "TUNNEL-10", upstream(
 		at(2*ms, "c", EvSend, "up", 5), at(3*ms, "f1", EvArr, "up", 5))},
 	{"an agreement answered with 502", "TUNNEL-5", upstream(
 		Event{T: 2 * ms, Conn: "f1", Kind: EvReply, Text: "200bad"}, at(3*ms, "f1", EvEnd, "up", 0),
-		Event{T: 4 * ms, Conn: "c", Kind: EvHead, Num: 502, Text: "HTTP/1.1 502 X\r\nProxy-Status: p; error=http_protocol_error\r\n\r\n"})},
+		Event{T: 4 * ms, Conn: "c", Kind: EvHead, Num: 502, Text: "HTTP/1.1 502 X\r\nProxy-Status: spnego-proxy; error=http_protocol_error\r\n\r\n"})},
 	{"a CONNECT sent again after a loss", "TUNNEL-7", upstream(
 		at(2*ms, "f1", EvFin, "down", 0), at(3*ms, "f2", EvConn, "", 0), Event{T: 3 * ms, Conn: "f2", Kind: EvAsk, Num: 2})},
 	{"a challenge and a second CONNECT", "", upstream(
@@ -198,17 +206,59 @@ var histories = []struct {
 		at(3*ms, "f2", EvConn, "", 0), Event{T: 3 * ms, Conn: "f2", Kind: EvAsk, Num: 2},
 		Event{T: 4 * ms, Conn: "f2", Kind: EvReply, Text: "200"}, Event{T: 5 * ms, Conn: "c", Kind: EvHead, Num: 200, Text: "HTTP/1.1 200 OK\r\n\r\n"},
 		at(6*ms, "f1", EvEnd, "up", 0))},
+	{"a challenge that is refused", "TUNNEL-7", upstream(
+		Event{T: 2 * ms, Conn: "f1", Kind: EvReply, Text: "407"}, at(2*ms, "f1", EvRest, "", 0),
+		Event{T: 4 * ms, Conn: "c", Kind: EvHead, Num: 502, Text: "HTTP/1.1 502 X\r\nProxy-Status: spnego-proxy; error=proxy_internal_error; received-status=407\r\n\r\n"})},
+	{"S passes after a challenge", "", withSetup(upstream(
+		Event{T: LimitS - 9*ms, Conn: "f1", Kind: EvReply, Text: "407"}, at(LimitS-9*ms, "f1", EvRest, "", 0),
+		Event{T: LimitS - 8*ms, Conn: "f1", Kind: EvAsk, Num: 2},
+		Event{T: LimitS + 2*ms, Conn: "c", Kind: EvHead, Num: 504, Text: "HTTP/1.1 504 X\r\nProxy-Status: spnego-proxy; error=http_response_timeout\r\n\r\n"}))},
+	{"S before its time", "TUNNEL-6", withSetup(upstream(
+		Event{T: LimitS - 90*ms, Conn: "c", Kind: EvHead, Num: 504, Text: "HTTP/1.1 504 X\r\nProxy-Status: spnego-proxy; error=http_response_timeout\r\n\r\n"}))},
+	{"an admitted CONNECT after the signal", "", upstream(at(2*ms, "p", EvSignal, "", 0),
+		Event{T: 5 * ms, Conn: "f1", Kind: EvReply, Text: "200"}, Event{T: 6 * ms, Conn: "c", Kind: EvHead, Num: 200, Text: "HTTP/1.1 200 OK\r\n\r\n"})},
+	{"the signal refuses an admitted CONNECT", "TUNNEL-17", upstream(at(2*ms, "p", EvSignal, "", 0),
+		Event{T: 5 * ms, Conn: "c", Kind: EvHead, Num: 503, Text: "HTTP/1.1 503 X\r\nProxy-Status: spnego-proxy; error=connection_terminated\r\n\r\n"})},
 	{"a cut refusal that looks whole", "TUNNEL-9", upstream(
 		Event{T: 2 * ms, Conn: "f1", Kind: EvReply, Text: "403close"}, Event{T: 3 * ms, Conn: "c", Kind: EvHead, Num: 403, Text: "HTTP/1.1 403 No\r\n\r\n"},
 		at(4*ms, "f1", EvRst, "down", 0), Event{T: 5 * ms, Conn: "c", Kind: EvWhole, Text: "close"})},
 	{"a 504 beside a refusal that comes just then", "", upstream(
 		Event{T: LimitR + 9*ms, Conn: "f1", Kind: EvReply, Text: "403close"}, Event{T: LimitR + 9*ms, Conn: "f1", Kind: EvBody, Off: 15},
-		Event{T: LimitR + 10*ms, Conn: "c", Kind: EvHead, Num: 504, Text: "HTTP/1.1 504 X\r\nContent-Length: 197\r\nProxy-Status: p; error=connection_read_timeout\r\n\r\n"},
+		Event{T: LimitR + 10*ms, Conn: "c", Kind: EvHead, Num: 504, Text: "HTTP/1.1 504 X\r\nContent-Length: 197\r\nProxy-Status: spnego-proxy; error=connection_read_timeout\r\n\r\n"},
 		at(LimitR+10*ms, "f1", EvEnd, "up", 0),
 		Event{T: LimitR + 11*ms, Conn: "c", Kind: EvRefBody, Off: 197}, Event{T: LimitR + 11*ms, Conn: "c", Kind: EvWhole, Text: "length"})},
 	{"the signal and D", "", direct(
-		at(2*ms, "p", EvSignal, "", 0), at(2*ms+LimitD, "f1", EvEnd, "up", 0), at(3*ms+LimitD, "p", EvExit, "", 0))},
+		at(2*ms, "p", EvSignal, "", 0), at(2*ms+LimitD, "f1", EvReset, "up", 0), at(3*ms+LimitD, "p", EvExit, "", 0))},
 	{"an exit before D", "TUNNEL-17", direct(at(2*ms, "p", EvSignal, "", 0), at(9*ms, "p", EvExit, "", 0))},
+}
+
+func withSetup(r *Record) *Record {
+	r.Scenario.Setup = true
+	return r
+}
+
+// The differences take out what they name and nothing else.
+func TestKnownDifferencesExcuse(t *testing.T) {
+	tlc := model(t)
+	fin := direct(at(3*ms, "c", EvRst, "up", 0), at(5*ms, "f1", EvEnd, "up", 0))
+	early := direct(at(3*ms, "c", EvRst, "up", 0), at(5*ms, "f1", EvEnd, "up", 0), at(6*ms, "c", EvArr, "down", 3))
+	js, err := Judge(t.Context(), tlc, []*Record{fin, early}, 5*time.Second, Differences)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if js[0].Verdict != Accepted || !slices.Contains(js[0].Known, "cut-fin") {
+		t.Errorf("a FIN after a cut: %s %v %v", js[0].Verdict, js[0].Known, js[0].Findings)
+	}
+	if js[1].Verdict != Rejected || js[1].Unmet != 6 {
+		t.Errorf("a byte from nowhere beside it: %s, event %d", js[1].Verdict, js[1].Unmet)
+	}
+	js, err = Judge(t.Context(), tlc, []*Record{fin}, 5*time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if js[0].Verdict != Rejected {
+		t.Errorf("without the difference: %s", js[0].Verdict)
+	}
 }
 
 func TestModelJudgesHistories(t *testing.T) {
