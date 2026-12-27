@@ -5,7 +5,8 @@ the orchestrator says so, for all three at once, because the machine for the rac
 
 ## Part A: meet contract version 2
 
-Tag `contract/v2` holds the rules, the cases and the tools. Merge it into your `compete/*` branch first.
+Tag `contract/v2` holds the rules, the cases and the tools. Merge the head of `lab/port-comparison` into
+your `compete/*` branch first. It holds that tag and this text.
 Contract version 1 no longer counts where the two differ.
 
 ### What to read
@@ -44,7 +45,7 @@ with `-known none`.
 4. The port has tests of its own for the new behaviour. They do not call the lab.
 5. No fewer log lines at the default level, no weaker validation, and no detection of the lab.
 
-Open one pull request into `lab/port-comparison`. Astra reviews it once before that. The description says
+Open one pull request into `lab/port-comparison`. Opus reviews it once before that. The description says
 what each group of rules cost in changed lines and time, any `unsafe`, FFI or C that you added, and what the
 language or its libraries made easy or hard. Record the same in `LOG.md`.
 
@@ -68,6 +69,20 @@ itself and does not hide a gain or a loss of an idea.
 
 The rules of [optimise.md](optimise.md) hold: eight measured ideas, one pull request, a gate and a race.
 Before it starts, every thread gets the shared list of round-one ideas and the machine to measure on.
+
+## Who does the work
+
+The roles of Opus and Astra are swapped from round one, in all three threads at the same time. The reason
+is the usage of the accounts, not the quality of the work.
+
+- GPT-6.3 Astra leads the thread, at high effort.
+- DeepSeek V4.1 Flash does the legwork: reading logs, tests from a list, repetitive edits. The lead checks
+  what it returns.
+- Claude Opus 5.6 gives one review, at high effort, before the pull request. It gets no other task.
+- At most two helpers run at the same time.
+
+The published report has to say that the results come from a mix of models: round one was led by Opus and
+reviewed by Astra, and round two the other way round.
 
 ## Machines
 
