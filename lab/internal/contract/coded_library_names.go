@@ -52,7 +52,7 @@ func resolverFiles(ctx context.Context, cc *CaseContext, hosts, resolv string) (
 	script := "exec unshare --user --map-root-user --mount --propagation private -- sh -ec " + quote(setup.String()+"exec \"$@\"") + " sh "
 	out := *cc
 	out.Bin = filepath.Join(dir, "proxy")
-	wrapper := "#!/bin/sh\nif [ \"$1\" = --lab-probe ]; then " + script + "getent ahostsv4 resolver-probe.test; fi\n" + script + quote(cc.Bin) + " \"$@\"\n"
+	wrapper := "#!/bin/sh\nif [ \"$1\" = --lab-probe ]; then " + script + "getent ahosts resolver-probe.test; fi\n" + script + quote(cc.Bin) + " \"$@\"\n"
 	if err := os.WriteFile(out.Bin, []byte(wrapper), 0700); err != nil {
 		return nil, notMeasured("resolver wrapper: %w", err)
 	}
