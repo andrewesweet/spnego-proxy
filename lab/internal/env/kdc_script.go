@@ -41,6 +41,8 @@ type KDCProxy struct {
 	dropProof atomic.Bool
 
 	mu              sync.Mutex
+	closed          bool // no connection is registered any more
+	asked           []kdcExchange
 	conns           map[net.Conn]struct{}
 	asSeen          map[string]bool
 	tgsSeen         map[string]bool
@@ -110,9 +112,18 @@ func startKDCProxy(target, realm string, opts KDCProxyOptions) (*KDCProxy, error
 			if err != nil {
 				return
 			}
+			// Close sweeps the connections once. One that is accepted at that
+			// moment must not be registered after the sweep.
 			p.mu.Lock()
-			p.conns[c] = struct{}{}
+			closed := p.closed
+			if !closed {
+				p.conns[c] = struct{}{}
+			}
 			p.mu.Unlock()
+			if closed {
+				_ = c.Close()
+				return
+			}
 			p.wg.Go(func() {
 				defer func() {
 					p.mu.Lock()
@@ -198,12 +209,48 @@ func (p *KDCProxy) ServiceGranted() int {
 	return p.serviceGrantCnt
 }
 
+// kdcExchange is one message to the KDC. It has no end while the KDC is silent.
+type kdcExchange struct{ start, end time.Time }
+
+// SlowestAnswer is the longest time that the KDC took for a message that was
+// not answered at the time since. A proxy may give up on a silent KDC after a
+// time that it chooses, so a missing login proves something only if the KDC was
+// quick.
+func (p *KDCProxy) SlowestAnswer(since time.Time) time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var slowest time.Duration
+	for _, x := range p.asked {
+		switch {
+		case x.end.IsZero():
+			slowest = max(slowest, time.Since(x.start))
+		case x.end.After(since):
+			slowest = max(slowest, x.end.Sub(x.start))
+		}
+	}
+	return slowest
+}
+
+// ask passes a message to the KDC and measures the answer.
+func (p *KDCProxy) ask(roundTrip func(target string, req []byte) ([]byte, error), req []byte) ([]byte, error) {
+	p.mu.Lock()
+	n := len(p.asked)
+	p.asked = append(p.asked, kdcExchange{start: time.Now()})
+	p.mu.Unlock()
+	reply, err := roundTrip(p.target, req)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.asked[n].end = time.Now()
+	return reply, err
+}
+
 // Close stops the relay. It is idempotent.
 func (p *KDCProxy) Close() {
 	p.closeOnce.Do(func() {
 		_ = p.tcp.Close()
 		_ = p.udp.Close()
 		p.mu.Lock()
+		p.closed = true
 		for c := range p.conns {
 			_ = c.Close()
 		}
@@ -323,7 +370,7 @@ func (p *KDCProxy) handleTCP(c net.Conn) {
 			}
 			continue
 		}
-		reply, err := kdcRoundTripTCP(p.target, body)
+		reply, err := p.ask(kdcRoundTripTCP, body)
 		if err != nil {
 			return
 		}
@@ -346,7 +393,7 @@ func (p *KDCProxy) handleUDP(pkt []byte, addr net.Addr) {
 		_, _ = p.udp.WriteTo(krbErrorPolicy(p.realm), addr)
 		return
 	}
-	reply, err := kdcRoundTripUDP(p.target, pkt)
+	reply, err := p.ask(kdcRoundTripUDP, pkt)
 	if err != nil {
 		return
 	}
