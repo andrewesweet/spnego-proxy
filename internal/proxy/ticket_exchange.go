@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jcmturner/gokrb5/v8/client"
@@ -154,6 +155,29 @@ func exchangeTCP(ctx context.Context, a *ticketAttempt, addr string, wire []byte
 	return reply, nil
 }
 
+func (p *Gokrb5TokenProvider) serviceRealm(spn types.PrincipalName) string {
+	// The parser folds mapping keys to lower case. Preserve the SPN itself.
+	host := spn.NameString[len(spn.NameString)-1]
+	return p.cfg.ResolveRealm(strings.ToLower(host))
+}
+
+// A recent login can satisfy gokrb5's clock check even if the new
+// ticket starts outside the tolerance. Only an omitted start inherits
+// the authentication time. Skew never extends the end of a ticket.
+func (p *Gokrb5TokenProvider) checkGrant(part messages.EncKDCRepPart, now time.Time) error {
+	start := part.StartTime
+	if start.IsZero() {
+		start = part.AuthTime
+	}
+	if now.Sub(start).Abs() > p.cfg.LibDefaults.Clockskew {
+		return errors.New("ticket start exceeds configured clockskew")
+	}
+	if !now.Before(part.EndTime) {
+		return errors.New("expired ticket")
+	}
+	return nil
+}
+
 func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) error {
 	if a.tgt.due(time.Now()) || a.tgt.doubt {
 		if !a.spent && !a.missing && !a.marked {
@@ -172,7 +196,7 @@ func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) er
 	defer cl.Destroy()
 	spn := types.NewPrincipalName(nametype.KRB_NT_PRINCIPAL, p.spn)
 	tgt, realm := a.tgt, p.realm
-	targetRealm := p.cfg.ResolveRealm(spn.NameString[len(spn.NameString)-1])
+	targetRealm := p.serviceRealm(spn)
 	for range 6 {
 		want := spn
 		if targetRealm != "" && targetRealm != realm {
@@ -206,8 +230,8 @@ func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) er
 			return err
 		}
 		ticket := heldTicket{ticket: rep.Ticket, part: rep.DecryptedEncPart}
-		if !ticket.usable(time.Now()) {
-			return errors.New("expired ticket")
+		if err := p.checkGrant(ticket.part, time.Now()); err != nil {
+			return err
 		}
 		names := rep.Ticket.SName.NameString
 		if len(names) == 2 && names[0] == "krbtgt" && !rep.Ticket.SName.Equal(spn) {
@@ -280,6 +304,9 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 		return err
 	}
 	if ok, err := rep.Verify(p.cfg, cl.Credentials, req); !ok {
+		return err
+	}
+	if err := p.checkGrant(rep.DecryptedEncPart, time.Now()); err != nil {
 		return err
 	}
 	a.accepted = a.proof
