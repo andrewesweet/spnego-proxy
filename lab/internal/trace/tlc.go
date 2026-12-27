@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -202,6 +203,49 @@ func planted(mode string) (good, bad recording) {
 
 // Explain judges recordings of one mode and link. It splits them into batches
 // and runs two TLC at once.
+// setting is what the recordings of one TLC run share: the mode and the link.
+type setting [2]string
+
+// explainAll judges the recordings of every setting.
+func (t *TLC) explainAll(ctx context.Context, groups map[setting][]recording) (map[setting][]explained, error) {
+	out := map[setting][]explained{}
+	var errs []error
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 2)
+	for k, list := range groups {
+		wg.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			got, err := t.Explain(ctx, k[0], k[1], list)
+			mu.Lock()
+			defer mu.Unlock()
+			out[k], errs = got, append(errs, err)
+		})
+	}
+	wg.Wait()
+	return out, errors.Join(errs...)
+}
+
+// subsets returns every choice from a list with fewer than n of its members, the
+// small ones first.
+func subsets(list []string, n int) [][]string {
+	out := [][]string{}
+	for bits := range 1 << len(list) {
+		var one []string
+		for i, s := range list {
+			if bits>>i&1 == 1 {
+				one = append(one, s)
+			}
+		}
+		if len(one) < n {
+			out = append(out, one)
+		}
+	}
+	slices.SortStableFunc(out, func(a, b []string) int { return cmp.Compare(len(a), len(b)) })
+	return out
+}
+
 func (t *TLC) Explain(ctx context.Context, mode, link string, recs []recording) ([]explained, error) {
 	const batch = 120
 	good, bad := planted(mode)

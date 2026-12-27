@@ -300,6 +300,62 @@ func TestKnownDifferencesExcuse(t *testing.T) {
 	}
 }
 
+// Beside what a switch excuses there is a fault that it must not excuse, and the
+// report names the fewest switches that explain a recording. All are on.
+func TestSwitchesOfTheTunnel(t *testing.T) {
+	tlc := model(t)
+	tls12 := func(events ...Event) *Record {
+		r := upstream(append([]Event{reply(2*ms, "f1", "200"), says(3*ms, 200)}, events...)...)
+		r.Scenario.Link = "tls12"
+		return r
+	}
+	upEnd := func(t time.Duration, off int64) []Event {
+		return []Event{at(4*ms, "c", EvSend, "up", 5), at(5*ms, "f1", EvArr, "up", off), at(6*ms, "c", EvFin, "up", 0), at(t, "f1", EvEnd, "up", off)}
+	}
+	const met407 = "Proxy-Status: spnego-proxy; error=proxy_internal_error; received-status=407"
+	line := func(t time.Duration, reason string) Event { return Event{T: t, Conn: "p", Kind: EvLog, Text: reason} }
+	cut := func(more ...Event) *Record { // T ends a silent tunnel
+		return direct(append([]Event{at(LimitT+5*ms, "f1", EvReset, "up", 0), at(LimitT+5*ms, "c", EvReset, "down", 0),
+			at(LimitT+5*ms, "c", EvGone, "", 0), at(LimitT+5*ms, "f1", EvGone, "", 0)}, append(more, at(LimitT+2*time.Second, "-", EvDone, "", 0), at(LimitT+3*time.Second, "p", EvOver, "", 0))...)...)
+	}
+	list := []struct {
+		name  string
+		rec   *Record
+		known []string // nil: rejected
+		rule  string
+	}{
+		{"tls12-client-end", tls12(upEnd(7*ms, 5)...), []string{"tls12-client-end"}, ""},
+		{"tls12-client-end: the end overtakes bytes", tls12(upEnd(7*ms, 3)...), nil, "TUNNEL-14"},
+		{"tls12-client-end: the end is passed on before it came", tls12(at(4*ms, "f1", EvEnd, "up", 0), at(8*ms, "c", EvFin, "up", 0)), nil, "TUNNEL-16"},
+		{"two switches fit, and one is enough", tls12(upEnd(LimitT+20*ms, 5)...), []string{"tls12-client-end"}, ""},
+		{"cut-fin", direct(at(3*ms, "c", EvRst, "up", 0), at(5*ms, "f1", EvEnd, "up", 0)), []string{"cut-fin"}, ""},
+		{"cut-fin: a FIN before T", direct(at(1500*ms, "f1", EvEnd, "up", 0)), nil, "TUNNEL-16"},
+		{"second-connect", upstream(reply(2*ms, "f1", "407"), at(2*ms, "f1", EvRest, "", 0), says(3*ms, 502, met407)), []string{"second-connect"}, ""},
+		{"second-connect: a third CONNECT", upstream(reply(2*ms, "f1", "407"), at(2*ms, "f1", EvRest, "", 0), ask(3*ms, "f1", 2, "b"), reply(4*ms, "f1", "407"),
+			at(4*ms, "f1", EvRest, "", 0), ask(5*ms, "f1", 3, "c")), nil, "TUNNEL-7"},
+		{"second-connect: another cause is named", upstream(reply(2*ms, "f1", "407"), at(2*ms, "f1", EvRest, "", 0), says(3*ms, 502, "Proxy-Status: spnego-proxy; error=connection_terminated")), nil, "TUNNEL-5"},
+		{"tunnel-log", cut(), []string{"tunnel-log"}, ""},
+		{"tunnel-log: a line with another reason", cut(line(LimitT+6*ms, "completed")), nil, "TUNNEL-20"},
+		{"tunnel-log: two lines", cut(line(LimitT+6*ms, "idle_timeout"), line(LimitT+7*ms, "idle_timeout")), nil, "TUNNEL-20"},
+	}
+	recs := make([]*Record, len(list))
+	for i, c := range list {
+		recs[i] = c.rec
+	}
+	js, err := Judge(t.Context(), tlc, recs, limitF, Differences)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range list {
+		switch j := js[i]; {
+		case c.known == nil && (j.Verdict != Rejected || !slices.Contains(j.Rules(), c.rule)):
+			t.Errorf("%s: %s with %v, %+v, want %s", c.name, j.Verdict, j.Known, j.Findings, c.rule)
+		case c.known != nil && (j.Verdict != Accepted || !slices.Equal(j.Known, c.known)):
+			t.Errorf("%s: %s with %v, %+v, want %v", c.name, j.Verdict, j.Known, j.Findings, c.known)
+		}
+	}
+}
+
 func TestModelJudgesHistories(t *testing.T) {
 	tlc := model(t)
 	for _, mode := range []string{"direct", "upstream"} {

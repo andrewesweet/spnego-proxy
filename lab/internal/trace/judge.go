@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 )
@@ -40,7 +39,7 @@ var Differences = []Difference{
 		change: func(rec *Record, r *recording) bool {
 			before := len(r.outs)
 			r.outs = slices.DeleteFunc(slices.Clone(r.outs), func(o output) bool {
-				return rec.Scenario.Link == "tls12" && o.kind == "end" && o.dir == "up" && o.eu && !o.ed && !o.ru
+				return rec.Scenario.Link == "tls12" && o.kind == "end" && o.dir == "up" && o.eu && !o.ed && !o.ru && o.n == o.au && o.e != "cut"
 			})
 			return len(r.outs) < before
 		},
@@ -129,16 +128,18 @@ func (j *Judgement) Rules() []string {
 	return slices.Compact(out)
 }
 
+// excused is recording i, changed by the known differences that touch it.
+type excused struct {
+	i     int
+	known []string // nil is the recording as it is
+	rec   recording
+}
+
 // Judge gives every record a verdict. known lists the differences that count
 // as known.
 func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, known []Difference) ([]*Judgement, error) {
 	out := make([]*Judgement, len(recs))
-	type job struct {
-		i     int
-		known []string // nil is the recording as it is
-		rec   recording
-	}
-	groups := map[[2]string][]job{}
+	groups := map[setting][]excused{}
 	for i, r := range recs {
 		j := &Judgement{Record: r, Verdict: Accepted}
 		out[i] = j
@@ -163,9 +164,7 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 				continue // the lab chose not to wait for this clock
 			}
 			if f.Verdict != Accepted && isKnown(known, f.Known) {
-				if !slices.Contains(j.Known, f.Known) {
-					j.Known = append(j.Known, f.Known)
-				}
+				j.also([]string{f.Known})
 				continue
 			}
 			if f.Verdict == Rejected && r.Stall > Soft/4 && strings.Contains(f.Text, "late") {
@@ -179,80 +178,55 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 				j.Verdict, j.Layer = f.Verdict, "limits"
 			}
 		}
-		key := [2]string{r.Scenario.Mode, r.Scenario.Link}
+		key := setting{r.Scenario.Mode, r.Scenario.Link}
 		abs := abstract(r, limitF)
 		if len(abs.outs) == 0 {
 			continue
 		}
-		groups[key] = append(groups[key], job{i, nil, abs})
+		groups[key] = append(groups[key], excused{i, nil, abs})
 		if alt, ids := excuse(r, abs, known); len(ids) > 0 && len(alt.outs) > 0 {
-			groups[key] = append(groups[key], job{i, ids, alt})
+			groups[key] = append(groups[key], excused{i, ids, alt})
 		}
 	}
-	type result struct {
-		key [2]string
-		got []explained
-		err error
-	}
-	results := make(chan result)
-	keys := make([][2]string, 0, len(groups))
-	for k := range groups {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(a, b int) bool { return fmt.Sprint(keys[a]) < fmt.Sprint(keys[b]) })
-	slots := make(chan struct{}, 2)
-	for _, k := range keys {
-		go func() {
-			slots <- struct{}{}
-			defer func() { <-slots }()
-			list := make([]recording, len(groups[k]))
-			for i, jb := range groups[k] {
-				list[i] = jb.rec
-			}
-			got, err := tlc.Explain(ctx, k[0], k[1], list)
-			results <- result{k, got, err}
-		}()
-	}
-	done := map[[2]string]result{}
-	for range keys {
-		r := <-results
-		done[r.key] = r
-	}
-	for _, k := range keys {
-		r := done[k]
-		if r.err != nil {
-			return out, r.err
+	lists := map[setting][]recording{}
+	for k, list := range groups {
+		for _, jb := range list {
+			lists[k] = append(lists[k], jb.rec)
 		}
-		strict, excused := map[int]bool{}, map[int]bool{}
-		for i, jb := range groups[k] {
+	}
+	done, err := tlc.explainAll(ctx, lists)
+	if err != nil {
+		return out, err
+	}
+	var many []excused // that more than one difference explains together
+	for k, list := range groups {
+		got := done[k]
+		strict, helped := map[int]bool{}, map[int]bool{}
+		for i, jb := range list {
 			j := out[jb.i]
 			switch {
 			case strict[jb.i]:
 				continue
-			case r.got[i].accepted() && jb.known == nil:
+			case got[i].accepted() && jb.known == nil:
 				strict[jb.i] = true
 				continue
-			case r.got[i].accepted():
-				excused[jb.i] = true
-				for _, id := range jb.known {
-					if !slices.Contains(j.Known, id) {
-						j.Known = append(j.Known, id)
-					}
-				}
+			case got[i].accepted():
+				helped[jb.i] = true
+				many = append(many, jb)
 				continue
 			}
 			// What the known differences cannot explain either is the news.
 			j.Findings = slices.DeleteFunc(j.Findings, isUnexplained)
-			o := jb.rec.outs[r.got[i].Got]
+			o := jb.rec.outs[got[i].Got]
 			j.Unmet = o.event + 1
 			j.add(unexplained(j.Record, o))
 		}
-		for _, jb := range groups[k] {
+		for _, jb := range list {
 			j := out[jb.i]
 			if jb.known != nil || strict[jb.i] {
 				continue
 			}
-			if excused[jb.i] {
+			if helped[jb.i] {
 				j.Findings = slices.DeleteFunc(j.Findings, isUnexplained)
 				j.Unmet = 0
 				continue
@@ -268,7 +242,60 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 			}
 		}
 	}
-	return out, nil
+	return out, fewest(ctx, tlc, limitF, known, out, many)
+}
+
+// also adds the differences that a judgement does not name yet.
+func (j *Judgement) also(ids []string) {
+	for _, id := range ids {
+		if !slices.Contains(j.Known, id) {
+			j.Known = append(j.Known, id)
+		}
+	}
+}
+
+// fewest names the differences that the recordings need which some explain. That
+// a difference touches a recording does not mean that it is needed.
+func fewest(ctx context.Context, tlc *TLC, limitF time.Duration, known []Difference, out []*Judgement, list []excused) error {
+	type choice struct {
+		of  int // in list
+		ids []string
+	}
+	tries, choices := map[setting][]recording{}, map[setting][]choice{}
+	best := make([][]string, len(list))
+	for n, e := range list {
+		best[n] = e.known
+		if len(e.known) < 2 {
+			continue
+		}
+		rec := out[e.i].Record
+		key := setting{rec.Scenario.Mode, rec.Scenario.Link}
+		for _, ids := range subsets(e.known, len(e.known)) {
+			if len(ids) == 0 {
+				continue // that it needs some is known
+			}
+			some := slices.DeleteFunc(slices.Clone(known), func(d Difference) bool { return !slices.Contains(ids, d.ID) })
+			alt, _ := excuse(rec, abstract(rec, limitF), some)
+			tries[key], choices[key] = append(tries[key], alt), append(choices[key], choice{n, ids})
+		}
+	}
+	if len(tries) > 0 {
+		got, err := tlc.explainAll(ctx, tries)
+		if err != nil {
+			return err
+		}
+		for key, list := range choices {
+			for k, c := range list {
+				if got[key][k].accepted() && len(c.ids) < len(best[c.of]) {
+					best[c.of] = c.ids
+				}
+			}
+		}
+	}
+	for n, e := range list {
+		out[e.i].also(best[n])
+	}
+	return nil
 }
 
 func isUnexplained(f Finding) bool {
