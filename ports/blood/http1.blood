@@ -379,6 +379,25 @@ pub fn Body.relay(mut b: Body, input: [u8], mut out: std.bytes.Bytes) -> u64 fai
     }
 }
 
+/// How many of the next bytes are body and nothing else, and go out as they are.
+pub fn Body.plain_run(b: Body) -> u64 {
+    if b.done { return 0 }
+    match b.framing {
+        .Length(_) => b.left,
+        .UntilClose => std.u64.MAX,
+        .Empty | .Chunked => 0,
+    }
+}
+
+/// Counts `n` bytes of a [[Body.plain_run]] that went past [[Body.relay]].
+pub fn Body.passed(mut b: Body, n: u64) {
+    if n == 0 { return }
+    b.touched = true
+    if !(b.framing is .Length(_)) { return }
+    b.left -= n
+    b.done = b.left == 0
+}
+
 /// Whether no part of the body has arrived yet.
 pub fn Body.untouched(b: Body) -> bool { !b.touched && !b.done }
 

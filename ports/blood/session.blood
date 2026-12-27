@@ -51,15 +51,25 @@ pub struct Wire {
     /// is not the obvious one.
     pub read_waits: u8 = 0
     pub write_waits: u8 = 0
+    /// The last read filled its buffer, so more is likely to be there.
+    pub bulky: bool = false
+    /// Bytes in the kernel that go out after `tx`. Nothing may be added to `tx`
+    /// before they are gone. Only a tunnel keeps some from one event to the next.
+    pub piped: u64 = 0
+    pub pipe: Option<Pipe> = .None
     /// Since when the peer has taken nothing of what a tunnel holds for it.
     stuck_since: Option<u64> = .None
 }
+
+/// Carries bytes from one socket to another inside the kernel.
+@repr(C) @derive(Copy)
+pub struct Pipe { pub out: i32, pub into: i32 }
 
 pub fn Wire.new() -> Wire { Wire { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() } }
 
 pub fn Wire.is_open(w: Wire) -> bool { w.fd >= 0 }
 
-pub fn Wire.waiting(w: Wire) -> u64 { w.tx.len() - w.sent }
+pub fn Wire.waiting(w: Wire) -> u64 { w.tx.len() - w.sent + w.piped }
 
 /// Notes how a write to one side of a tunnel went. `moved` says that some bytes got out.
 fn Wire.note_write(mut w: Wire, moved: bool, now: u64) {
@@ -70,7 +80,7 @@ fn Wire.note_write(mut w: Wire, moved: bool, now: u64) {
 /// Drops the bytes that have been sent once they are at least half of the
 /// buffer, so that it stays small and moving the rest stays cheap.
 fn Wire.forget_sent(mut w: Wire) {
-    if w.sent > 0 && w.sent >= w.waiting() {
+    if w.sent > 0 && w.sent >= w.tx.len() - w.sent {
         w.tx.consume(w.sent)
         w.sent = 0
     }
@@ -81,9 +91,10 @@ fn Wire.lose(mut w: Wire) {
     w.broken = true
     w.tx.clear()
     w.sent = 0
+    w.piped = 0
 }
 
-fn Wire.has_room(w: Wire) -> bool { w.waiting() < HIGH_WATER }
+fn Wire.has_room(w: Wire) -> bool { w.piped == 0 && w.waiting() < HIGH_WATER }
 
 @derive(Copy, Eq, Show)
 pub enum Phase {
@@ -205,7 +216,8 @@ pub fn Session.drive(mut s: Session, cfg: Config, stopping: bool, now: u64) -> N
 pub fn Session.reads_client(s: Session) -> bool {
     if s.client.eof || s.client.broken { return false }
     match s.phase {
-        .Head | .Closing => true,
+        .Head => s.client.piped == 0,
+        .Closing => true,
         .Token | .Dial => false,
         .Exchange => !s.upload.done && !s.server.broken && s.client.rx.is_empty() && s.server.has_room(),
         .Tunnel => s.client.rx.is_empty() && s.server.has_room(),
@@ -222,6 +234,38 @@ pub fn Session.reads_server(s: Session) -> bool {
         .Exchange => (!s.answered || s.server.rx.is_empty()) && s.client.has_room(),
         .Tunnel => s.server.rx.is_empty() && s.client.has_room(),
     }
+}
+
+/// How many bytes from the client may go to the server without a look at them.
+/// Both of these ask about a side that the session wants to read from.
+pub fn Session.plain_up(s: Session) -> u64 {
+    if s.client.tls != 0 || s.server.tls != 0 || s.server.broken { return 0 }
+    match s.phase {
+        .Tunnel => std.u64.MAX,
+        .Exchange => s.upload.plain_run(),
+        _ => 0,
+    }
+}
+
+/// How many bytes from the server may go to the client without a look at them.
+pub fn Session.plain_down(s: Session) -> u64 {
+    if s.client.tls != 0 || s.server.tls != 0 { return 0 }
+    match s.phase {
+        .Tunnel => std.u64.MAX,
+        .Exchange => if s.answered { s.download.plain_run() } else { 0 },
+        _ => 0,
+    }
+}
+
+/// `n` bytes went from one connection into the pipe of the other.
+pub fn Session.piped_up(mut s: Session, n: u64) {
+    s.server.piped = n
+    if s.phase is .Exchange { s.upload.passed(n) }
+}
+
+pub fn Session.piped_down(mut s: Session, n: u64) {
+    s.client.piped = n
+    if s.phase is .Exchange { s.download.passed(n) }
 }
 
 /// Whether time counts against the response timeout: the server has everything
@@ -378,6 +422,8 @@ fn Session.on_head(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Tur
         s.begin_closing(now)
         return .Again
     }
+    // An answer to this request may not overtake the end of the last one.
+    if s.client.piped > 0 { return .Wait }
     let blank = leading_blank(s.client.rx.view_of())
     if blank > 0 {
         s.client.rx.consume(blank)
