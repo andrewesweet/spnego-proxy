@@ -53,7 +53,7 @@ test "a complete response head above the limit is refused" {
         s.server.rx.push_str("\r\n\r\n")
         assert s.drive(cfg, false, 0) is .Nothing
         assert drain(mut s.client).starts_with("HTTP/1.1 502 ")
-        assert s.phase is .Closing
+        assert s.phase is .Head
     }
 }
 
@@ -617,8 +617,12 @@ test "a malformed later request is answered and an unfinished one is not" {
             late.touch(20 * SECOND)
             assert late.drive(cfg, false, 20 * SECOND) is .Nothing
             assert late.deadline(cfg) is .Some(due) && due == cfg.read_timeout
-            assert late.expire(cfg.read_timeout) is .Close(_)
-            assert late.client.tx.is_empty()
+            let expired = late.expire(cfg.read_timeout)
+            if text.is_empty() {
+                assert expired is .Close(_) && late.client.tx.is_empty()
+            } else {
+                assert drain(mut late.client).starts_with("HTTP/1.1 408 ")
+            }
         }
     }
 }
@@ -633,7 +637,7 @@ fn after_one_exchange(cfg: Config) -> Session needs { Log, std.sys.Random, std.s
     s
 }
 
-test "an unsolicited 101 is refused and ends both connections" {
+test "an unsolicited 101 retires the server and only ends CONNECT clients" {
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
         let cfg = test_config("")
         for request in [GET_ONE, "CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n"] {
@@ -643,7 +647,7 @@ test "an unsolicited 101 is refused and ends both connections" {
             assert s.drive(cfg, false, 0) is .Nothing
             let got = drain(mut s.client)
             assert got.starts_with("HTTP/1.1 502 ") && got.contains("error=http_protocol_error\r\n") && !got.contains("raw bytes")
-            assert s.client.fin && s.retired.len() == 1
+            assert s.client.fin == request.starts_with("CONNECT") && s.retired.len() == 1
         }
     }
 }
@@ -716,4 +720,22 @@ test "a refused HEAD request gets no body" {
             }
         }
     }
+}
+
+test "a terminal TRACE keeps line octets and strips sensitive names" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
+        let prefix = "TRACE / HTTP/1.1\r\nHost: a.test\r\nMax-Forwards: 0\r\n"
+        let s = client_says("${prefix}X-Key: hidden\r\nCooKie: hidden\r\nVia:\t1.1 a  \r\n\r\n")
+        assert s.drive(test_config(""), false, 0) is .Nothing
+        let reply = drain(mut s.client)
+        assert reply.contains("Content-Type: message/http") && reply.ends_with("\r\n\r\n${prefix}Via:\t1.1 a  \r\n\r\n")
+    }
+}
+
+test "CONNECT only allows one decimal zero and no transfer coding" {
+    let prefix = "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test\r\n"
+    for field in ["Content-Length: 0,0", "Content-Length: 1", "Content-Length: 0\r\nContent-Length: 0", "Transfer-Encoding: chunked"] {
+        assert (try read_request("$prefix$field\r\n\r\n")).is_err()
+    }
+    assert (try read_request("${prefix}Content-Length: 000\r\n\r\n")).is_ok()
 }

@@ -25,6 +25,7 @@ pub struct Options {
     pub drain_timeout: i64 = 30_000_000_000
     pub keepalive: i64 = 30_000_000_000
     pub idle_timeout: i64 = 300_000_000_000
+    pub tunnel_setup_timeout: i64 = 600_000_000_000
     pub max_conns: i64 = 512
     pub connect_ports: str = "443"
     pub allowed_ips: str = ""
@@ -40,6 +41,8 @@ pub struct Options {
     pub user: str = ""
     pub realm: str = ""
     pub password_file: str = ""
+    pub password_pause: i64 = 1_020_000_000_000
+    pub password_tries: i64 = 4
     pub version: bool = false
 }
 
@@ -76,11 +79,14 @@ fn flags() -> Vec<Flag> {
         Flag { name: "max-conns", kind: .Integer, help: "maximum number of concurrent connections (0 for unlimited)", default: "512" },
         Flag { name: "noproxy", kind: .Text, help: "comma-separated list of hosts/domains/IPs/CIDRs to bypass upstream proxy (supports *.domain, .domain, CIDR, * for all; also reads NO_PROXY/no_proxy env vars)" },
         Flag { name: "password-file", kind: .Text, help: "password file path (re-read for each login; logins stop after a KDC password rejection until the password value changes; trailing CR/LF ignored)" },
+        Flag { name: "password-pause", kind: .Duration, help: "wait after the password proof limit is reached before another proof is sent", default: "17m0s" },
+        Flag { name: "password-tries", kind: .Integer, help: "password proof sendings before a pause (0 to disable)", default: "4" },
         Flag { name: "proxy", kind: .Text, help: "proxy address" },
         Flag { name: "read-timeout", kind: .Duration, help: "timeout for reading client HTTP request", default: "30s" },
         Flag { name: "realm", kind: .Text, help: "kerberos realm" },
         Flag { name: "response-timeout", kind: .Duration, help: "longest wait for the next bytes of a response to a request or CONNECT (0 to disable)", default: "5m0s" },
         Flag { name: "spn", kind: .Text, help: "service principal name; accepts service@host or service/host (default: derived from -proxy)" },
+        Flag { name: "tunnel-setup-timeout", kind: .Duration, help: "timeout for setting up a CONNECT tunnel from admission to outcome (0 to disable)", default: "10m0s" },
         Flag { name: "upstream-ca", kind: .Text, help: "path to CA certificate for upstream TLS verification" },
         Flag { name: "upstream-tls", kind: .Switch, help: "use TLS for upstream proxy connection" },
         Flag { name: "upstream-tls-insecure", kind: .Switch, help: "skip TLS certificate verification for upstream (not recommended)" },
@@ -231,16 +237,31 @@ fn Options.set_number(mut o: Options, name: str, n: i64) {
         "idle-timeout" => { o.idle_timeout = n },
         "keepalive" => { o.keepalive = n },
         "max-conns" => { o.max_conns = n },
+        "password-pause" => { o.password_pause = n },
+        "password-tries" => { o.password_tries = n },
         "read-timeout" => { o.read_timeout = n },
+        "tunnel-setup-timeout" => { o.tunnel_setup_timeout = n },
         _ => { o.response_timeout = n },
     }
 }
 
 /// What is wrong with values that parse and yet cannot be used.
 pub fn Options.problem(o: Options) -> Option<str> {
+    if o.dial_timeout < 0 { return .Some("-dial-timeout must not be negative, got ${show_duration(o.dial_timeout)}") }
+    if o.read_timeout < 0 { return .Some("-read-timeout must not be negative, got ${show_duration(o.read_timeout)}") }
+    if o.response_timeout < 0 { return .Some("-response-timeout must not be negative, got ${show_duration(o.response_timeout)}") }
+    if o.drain_timeout < 0 { return .Some("-drain-timeout must not be negative, got ${show_duration(o.drain_timeout)}") }
+    if o.keepalive < 0 { return .Some("-keepalive must not be negative, got ${show_duration(o.keepalive)}") }
+    if o.idle_timeout < 0 { return .Some("-idle-timeout must not be negative, got ${show_duration(o.idle_timeout)}") }
+    if o.tunnel_setup_timeout < 0 { return .Some("-tunnel-setup-timeout must not be negative, got ${show_duration(o.tunnel_setup_timeout)}") }
+    if o.password_pause <= 0 { return .Some("-password-pause must be greater than 0, got ${show_duration(o.password_pause)}") }
     if o.cb_threshold < 1 || o.cb_threshold > 4_294_967_295 {
         return .Some("-cb-threshold must be between 1 and 4294967295, got ${o.cb_threshold}")
     }
     if o.cb_timeout <= 0 { return .Some("-cb-timeout must be greater than 0, got ${show_duration(o.cb_timeout)}") }
+    if o.password_tries < 0 || o.password_tries > 4_294_967_295 {
+        return .Some("-password-tries must be between 0 and 4294967295, got ${o.password_tries}")
+    }
+    if split_csv(o.connect_ports).is_empty() { return .Some("-connect-ports must include at least one port") }
     .None
 }

@@ -563,16 +563,16 @@ test "parse_port accepts decimal ports from 1 to 65535" {
     }
 }
 
-test "port_allowed is empty-all, wildcard and exact-string membership" {
-    assert port_allowed("443", [])
-    assert port_allowed("9999", [])
+test "port_allowed requires an explicit wildcard or a matching port number" {
+    assert !port_allowed("443", [])
+    assert !port_allowed("9999", [])
     assert port_allowed("80", ["*"])
     assert port_allowed("443", ["443"])
     assert port_allowed("8443", ["443", "8443"])
     assert port_allowed("80", ["443", "*"])
     assert port_allowed("80", ["8443", "*"])
     assert !port_allowed("80", ["443"])
-    assert !port_allowed("0443", ["443"])
+    assert port_allowed("0443", ["443"])
     assert !port_allowed("+443", ["443"])
     assert !port_allowed("", ["443"])
 }

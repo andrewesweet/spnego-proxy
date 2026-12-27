@@ -175,7 +175,7 @@ fn push_received(h: Head, name: str, listed: Vec<str>, mut out: std.bytes.Bytes)
 fn push_via(h: Head, pseudonym: str, listed: Vec<str>, mut out: std.bytes.Bytes) {
     out.push_str("Via: ")
     if h.has(VIA) { push_received(h, "Via", listed, mut out) }
-    out.push_str(if h.minor == 0 { "HTTP/1.0 " } else { "HTTP/1.1 " })
+    out.push_str(if h.minor == 0 { "1.0 " } else { "1.1 " })
     out.push_str(pseudonym)
     out.push_str("\r\n")
 }
@@ -216,7 +216,7 @@ pub fn write_request(h: Head, t: Target, how: Onward, mut out: std.bytes.Bytes) 
         if f.known & (OWN | HOST | PROXY_AUTHORIZATION) != 0 { continue }
         if hops is .Left(_) && f.known == MAX_FORWARDS { continue }
         if !how.forwarding.forwarded_id.is_empty() && f.known == FORWARDED { continue }
-        if !ours.is_empty() && f.known == X_FORWARDED_FOR { continue }
+        if !ours.is_empty() && (f.known == X_FORWARDED_FOR || h.named(f, "x-forwarded-proto") || h.named(f, "x-forwarded-host")) { continue }
         if is_listed(h, f, listed) { continue }
         push_field(h, f, mut out)
     }
@@ -227,20 +227,12 @@ pub fn write_request(h: Head, t: Target, how: Onward, mut out: std.bytes.Bytes) 
     }
     if !ours.is_empty() {
         push_joined(h, "X-Forwarded-For", ours, listed, mut out)
-        push_if_absent(h, "X-Forwarded-Proto", "http", listed, mut out)
-        push_if_absent(h, "X-Forwarded-Host", t.host, listed, mut out)
+        out.push_str("X-Forwarded-Proto: http\r\nX-Forwarded-Host: ${t.host}\r\n")
     }
     if !how.token.is_empty() { out.push_str("Proxy-Authorization: Negotiate ${how.token}\r\n") }
     if t.form != .Authority { push_framing(h, how.framing, mut out) }
     if how.close && t.form != .Authority { out.push_str("Connection: close\r\n") }
     out.push_str("\r\n")
-}
-
-fn push_if_absent(h: Head, name: str, value: str, listed: Vec<str>, mut out: std.bytes.Bytes) {
-    for f in h.fields {
-        if h.named(f, name) && f.value.len > 0 && !is_listed(h, f, listed) { return }
-    }
-    out.push_str("$name: $value\r\n")
 }
 
 fn push_target(h: Head, t: Target, direct: bool, mut out: std.bytes.Bytes) {
@@ -280,6 +272,7 @@ fn push_length(n: u64, mut out: std.bytes.Bytes) {
 
 /// How a response goes back to the client.
 pub struct Homeward {
+    pub refusal: bool = false
     pub pseudonym: str
     pub framing: Framing
     /// The answer to a HEAD request, whose Content-Length describes a body that is not sent.
@@ -321,6 +314,7 @@ pub fn write_response(h: Head, how: Homeward, mut out: std.bytes.Bytes) {
     push_status(h, mut out)
     let listed = listed_names(h)
     push_response_fields(h, listed, mut out)
+    if how.refusal { out.push_str("Proxy-Status: spnego-proxy; received-status=${h.status}\r\n") }
     if how.received is .Some(at) { push_date(h, listed, at, mut out) }
     push_via(h, how.pseudonym, listed, mut out)
     if !h.has(TRANSFER_ENCODING) && how.framing is .Empty && (how.to_head || h.status == 304) {
@@ -379,7 +373,7 @@ pub fn write_tunnel_open(h: Head, pseudonym: str, mut out: std.bytes.Bytes) {
 
 /// The same answer for a tunnel that the proxy opened itself.
 pub fn write_direct_open(request_minor: u8, pseudonym: str, mut out: std.bytes.Bytes) {
-    out.push_str("HTTP/1.1 200 OK\r\nVia: HTTP/1.$request_minor $pseudonym\r\n\r\n")
+    out.push_str("HTTP/1.1 200 OK\r\nVia: 1.$request_minor $pseudonym\r\n\r\n")
 }
 
 fn push_status(h: Head, mut out: std.bytes.Bytes) {
@@ -392,7 +386,7 @@ fn push_status(h: Head, mut out: std.bytes.Bytes) {
 
 fn push_response_fields(h: Head, listed: Vec<str>, mut out: std.bytes.Bytes) {
     for f in h.fields {
-        if f.known & (OWN | PROXY_AUTHENTICATE) != 0 { continue }
+        if h.named(f, "proxy-authentication-info") || f.known & (OWN | PROXY_AUTHENTICATE) != 0 { continue }
         if !is_listed(h, f, listed) { push_field(h, f, mut out) }
     }
 }
@@ -410,7 +404,7 @@ pub fn write_trailers(h: Head, trailers: [u8], mut out: std.bytes.Bytes) fails {
     let t = Head { raw, seen: all_known(fields), fields, first: span(0, 0), second: span(0, 0), third: span(0, 0), minor: 1, status: 0 }
     for f in t.fields {
         if !is_listed(t, f, announced) || is_listed(t, f, listed) { continue }
-        if f.known & (OWN | PROXY_AUTHENTICATE | HOST) != 0 { continue }
+        if t.named(f, "proxy-authentication-info") || f.known & (OWN | PROXY_AUTHENTICATE | HOST) != 0 { continue }
         push_field(t, f, mut out)
     }
 }

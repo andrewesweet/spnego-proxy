@@ -222,7 +222,7 @@ test "write_request rewrites the target and Host from the chosen form" {
         "GET http://example.com/path?q=1 HTTP/1.1\r\nHost: other.com\r\nX-Keep: yes\r\n\r\n",
         rt_onward(),
     )?
-    assert abs == "GET http://example.com/path?q=1 HTTP/1.1\r\nHost: example.com\r\nX-Keep: yes\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert abs == "GET http://example.com/path?q=1 HTTP/1.1\r\nHost: example.com\r\nX-Keep: yes\r\nVia: 1.1 px\r\n\r\n"
 
     let direct = rt_onward()
     direct.direct = true
@@ -230,19 +230,19 @@ test "write_request rewrites the target and Host from the chosen form" {
         "GET http://example.com/path?q=1 HTTP/1.1\r\nHost: other.com\r\nX-Keep: yes\r\n\r\n",
         direct,
     )?
-    assert direct_out == "GET /path?q=1 HTTP/1.1\r\nHost: example.com\r\nX-Keep: yes\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert direct_out == "GET /path?q=1 HTTP/1.1\r\nHost: example.com\r\nX-Keep: yes\r\nVia: 1.1 px\r\n\r\n"
 
     let bare = rt_written_request(
         "GET http://example.com HTTP/1.1\r\nHost: other.com\r\n\r\n",
         rt_onward(),
     )?
-    assert bare == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert bare == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\n\r\n"
 
     let query = rt_written_request(
         "GET http://example.com?id=1 HTTP/1.1\r\nHost: other.com\r\n\r\n",
         rt_onward(),
     )?
-    assert query == "GET http://example.com/?id=1 HTTP/1.1\r\nHost: example.com\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert query == "GET http://example.com/?id=1 HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\n\r\n"
 
     let query_direct = rt_onward()
     query_direct.direct = true
@@ -250,31 +250,31 @@ test "write_request rewrites the target and Host from the chosen form" {
         "GET http://example.com?id=1 HTTP/1.1\r\nHost: other.com\r\n\r\n",
         query_direct,
     )?
-    assert qd == "GET /?id=1 HTTP/1.1\r\nHost: example.com\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert qd == "GET /?id=1 HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\n\r\n"
 
     let userinfo = rt_written_request(
         "GET http://user:pass@example.com/secret HTTP/1.1\r\nHost: ignored\r\n\r\n",
         rt_onward(),
     )?
-    assert userinfo == "GET http://example.com/secret HTTP/1.1\r\nHost: example.com\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert userinfo == "GET http://example.com/secret HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\n\r\n"
 
     let origin = rt_written_request(
         "GET /a?b=c HTTP/1.1\r\nHost: origin.test:8080\r\n\r\n",
         rt_onward(),
     )?
-    assert origin == "GET /a?b=c HTTP/1.1\r\nHost: origin.test:8080\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert origin == "GET /a?b=c HTTP/1.1\r\nHost: origin.test:8080\r\nVia: 1.1 px\r\n\r\n"
 
     let star = rt_written_request(
         "OPTIONS * HTTP/1.1\r\nHost: star.test\r\nMax-Forwards: 3\r\n\r\n",
         rt_onward(),
     )?
-    assert star == "OPTIONS * HTTP/1.1\r\nHost: star.test\r\nVia: HTTP/1.1 px\r\nMax-Forwards: 2\r\n\r\n"
+    assert star == "OPTIONS * HTTP/1.1\r\nHost: star.test\r\nVia: 1.1 px\r\nMax-Forwards: 2\r\n\r\n"
 
     let trace = rt_written_request(
         "TRACE / HTTP/1.1\r\nHost: t.test\r\nMax-Forwards: not-a-number\r\n\r\n",
         rt_onward(),
     )?
-    assert trace == "TRACE / HTTP/1.1\r\nHost: t.test\r\nMax-Forwards: not-a-number\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert trace == "TRACE / HTTP/1.1\r\nHost: t.test\r\nMax-Forwards: not-a-number\r\nVia: 1.1 px\r\n\r\n"
 
     let connect_how = rt_onward()
     connect_how.token = "tok"
@@ -284,7 +284,7 @@ test "write_request rewrites the target and Host from the chosen form" {
         "CONNECT example.com:443 HTTP/1.1\r\nHost: ignored\r\nProxy-Authorization: Basic bad\r\n\r\n",
         connect_how,
     )?
-    assert connect == "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nVia: HTTP/1.1 px\r\nProxy-Authorization: Negotiate tok\r\n\r\n"
+    assert connect == "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nVia: 1.1 px\r\nProxy-Authorization: Negotiate tok\r\n\r\n"
 }
 
 test "write_request appends Via and preserves every existing value" {
@@ -292,25 +292,25 @@ test "write_request appends Via and preserves every existing value" {
         "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 other-proxy\r\n\r\n",
         rt_onward(),
     )?
-    assert one == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 other-proxy, HTTP/1.1 px\r\n\r\n"
+    assert one == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 other-proxy, 1.1 px\r\n\r\n"
 
     let two = rt_written_request(
         "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 a\r\nVia: 1.1 b\r\n\r\n",
         rt_onward(),
     )?
-    assert two == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 a, 1.1 b, HTTP/1.1 px\r\n\r\n"
+    assert two == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 a, 1.1 b, 1.1 px\r\n\r\n"
 
     let old = rt_written_request(
         "GET http://example.com/ HTTP/1.0\r\nHost: example.com\r\nVia: 1.1 other-proxy\r\n\r\n",
         rt_onward(),
     )?
-    assert old == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 other-proxy, HTTP/1.0 px\r\n\r\n"
+    assert old == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 other-proxy, 1.0 px\r\n\r\n"
 
     let empty_via = rt_written_request(
         "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia:\r\n\r\n",
         rt_onward(),
     )?
-    assert empty_via == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert empty_via == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\n\r\n"
 }
 
 test "write_request removes hop-by-hop and connection-named fields" {
@@ -344,7 +344,7 @@ test "write_request removes hop-by-hop and connection-named fields" {
         "X-Keep-2: two\r\n",
         "X-Keep-1: three\r\n",
         "Authorization: Bearer keep\r\n",
-        "Via: HTTP/1.1 px\r\n",
+        "Via: 1.1 px\r\n",
         "Proxy-Authorization: Negotiate tok\r\n",
         "Connection: close\r\n",
         "\r\n",
@@ -354,7 +354,7 @@ test "write_request removes hop-by-hop and connection-named fields" {
         "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic abc123\r\n\r\n",
         rt_onward(),
     )?
-    assert no_token == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert no_token == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\n\r\n"
     assert !no_token.contains("Proxy-Authorization")
 }
 
@@ -363,13 +363,13 @@ test "write_request writes framing afresh and drops the received framing fields"
         "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
         rt_onward(),
     )?
-    assert plain == "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert plain == "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\n\r\n"
 
     let cl0 = rt_written_request(
         "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
         rt_onward(),
     )?
-    assert cl0 == "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: HTTP/1.1 px\r\nContent-Length: 0\r\n\r\n"
+    assert cl0 == "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\nContent-Length: 0\r\n\r\n"
 
     let len = rt_onward()
     len.framing = .Length(5)
@@ -377,7 +377,7 @@ test "write_request writes framing afresh and drops the received framing fields"
         "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 9\r\n\r\n",
         len,
     )?
-    assert fixed == "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: HTTP/1.1 px\r\nContent-Length: 5\r\n\r\n"
+    assert fixed == "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\nContent-Length: 5\r\n\r\n"
 
     let chunk = rt_onward()
     chunk.framing = .Chunked
@@ -385,7 +385,7 @@ test "write_request writes framing afresh and drops the received framing fields"
         "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
         chunk,
     )?
-    assert chunked == "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: HTTP/1.1 px\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert chunked == "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\nTransfer-Encoding: chunked\r\n\r\n"
 
     let conflict = rt_onward()
     conflict.framing = .Chunked
@@ -393,7 +393,7 @@ test "write_request writes framing afresh and drops the received framing fields"
         "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 100\r\n\r\n",
         conflict,
     )?
-    assert both == "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: HTTP/1.1 px\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert both == "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\nTransfer-Encoding: chunked\r\n\r\n"
     assert !both.contains("Content-Length")
 
     let override = rt_onward()
@@ -402,7 +402,7 @@ test "write_request writes framing afresh and drops the received framing fields"
         "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
         override,
     )?
-    assert over == "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: HTTP/1.1 px\r\nContent-Length: 7\r\n\r\n"
+    assert over == "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\nContent-Length: 7\r\n\r\n"
 }
 
 test "write_request adds or chains Forwarded and X-Forwarded headers" {
@@ -410,7 +410,7 @@ test "write_request adds or chains Forwarded and X-Forwarded headers" {
         "GET http://example.com/ HTTP/1.1\r\nHost: other.com\r\nForwarded: for=192.0.2.60;proto=http\r\nX-Forwarded-For: 10.0.0.1\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: original.example.com\r\n\r\n",
         rt_onward(),
     )?
-    assert off == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nForwarded: for=192.0.2.60;proto=http\r\nX-Forwarded-For: 10.0.0.1\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: original.example.com\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert off == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nForwarded: for=192.0.2.60;proto=http\r\nX-Forwarded-For: 10.0.0.1\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: original.example.com\r\nVia: 1.1 px\r\n\r\n"
 
     let fwd = rt_onward()
     fwd.forwarding.forwarded_id = "_deadbeef"
@@ -418,7 +418,7 @@ test "write_request adds or chains Forwarded and X-Forwarded headers" {
         "GET http://example.com/ HTTP/1.1\r\nHost: other.com\r\nForwarded: for=a\r\nForwarded: for=b\r\nX-Forwarded-For: 10.0.0.1\r\n\r\n",
         fwd,
     )?
-    assert forwarded == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-For: 10.0.0.1\r\nVia: HTTP/1.1 px\r\nForwarded: for=a, for=b, for=_deadbeef;proto=http\r\n\r\n"
+    assert forwarded == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-For: 10.0.0.1\r\nVia: 1.1 px\r\nForwarded: for=a, for=b, for=_deadbeef;proto=http\r\n\r\n"
 
     let xff = rt_onward()
     xff.forwarding.client_ip = "127.0.0.1"
@@ -426,7 +426,7 @@ test "write_request adds or chains Forwarded and X-Forwarded headers" {
         "GET http://example.com/ HTTP/1.1\r\nHost: other.com\r\nX-Forwarded-For: 10.0.0.1\r\nX-Forwarded-For: 10.0.0.2\r\n\r\n",
         xff,
     )?
-    assert xff_out == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: HTTP/1.1 px\r\nX-Forwarded-For: 10.0.0.1, 10.0.0.2, 127.0.0.1\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Host: example.com\r\n\r\n"
+    assert xff_out == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\nX-Forwarded-For: 10.0.0.1, 10.0.0.2, 127.0.0.1\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Host: example.com\r\n\r\n"
 
     let preserved = rt_onward()
     preserved.forwarding.client_ip = "127.0.0.1"
@@ -434,7 +434,7 @@ test "write_request adds or chains Forwarded and X-Forwarded headers" {
         "GET http://example.com/ HTTP/1.1\r\nHost: other.com\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: original.example.com\r\n\r\n",
         preserved,
     )?
-    assert pres == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: original.example.com\r\nVia: HTTP/1.1 px\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n"
+    assert pres == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\nX-Forwarded-For: 127.0.0.1\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Host: example.com\r\n\r\n"
 
     let both = rt_onward()
     both.forwarding.forwarded_id = "_00000001"
@@ -443,7 +443,7 @@ test "write_request adds or chains Forwarded and X-Forwarded headers" {
         "GET http://example.com/ HTTP/1.1\r\nHost: other.com\r\n\r\n",
         both,
     )?
-    assert both_out == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: HTTP/1.1 px\r\nForwarded: for=_00000001;proto=http\r\nX-Forwarded-For: 127.0.0.1\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Host: example.com\r\n\r\n"
+    assert both_out == "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 px\r\nForwarded: for=_00000001;proto=http\r\nX-Forwarded-For: 127.0.0.1\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Host: example.com\r\n\r\n"
 }
 
 test "write_response relays status headers Via and framing" {
@@ -453,7 +453,7 @@ test "write_response relays status headers Via and framing" {
         "HTTP/1.1 200 OK\r\nX-Keep: yes\r\nVia: 1.0 upstream-proxy\r\nContent-Length: 5\r\n\r\n",
         how,
     )?
-    assert out == "HTTP/1.1 200 OK\r\nX-Keep: yes\r\nVia: 1.0 upstream-proxy, HTTP/1.1 px\r\nContent-Length: 5\r\n\r\n"
+    assert out == "HTTP/1.1 200 OK\r\nX-Keep: yes\r\nVia: 1.0 upstream-proxy, 1.1 px\r\nContent-Length: 5\r\n\r\n"
 
     let vias = rt_homeward()
     vias.framing = .Length(2)
@@ -461,7 +461,7 @@ test "write_response relays status headers Via and framing" {
         "HTTP/1.1 200 OK\r\nVia: 1.1 a\r\nContent-Type: text/plain\r\nVia: 1.1 b\r\nContent-Length: 9\r\n\r\n",
         vias,
     )?
-    assert multi == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nVia: 1.1 a, 1.1 b, HTTP/1.1 px\r\nContent-Length: 2\r\n\r\n"
+    assert multi == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nVia: 1.1 a, 1.1 b, 1.1 px\r\nContent-Length: 2\r\n\r\n"
 
     let strip = rt_homeward()
     strip.close = true
@@ -490,7 +490,7 @@ test "write_response relays status headers Via and framing" {
         "X-Keep-1: one\r\n",
         "X-Keep-2: two\r\n",
         "X-Keep-1: three\r\n",
-        "Via: 1.0 up, HTTP/1.1 px\r\n",
+        "Via: 1.0 up, 1.1 px\r\n",
         "Content-Length: 0\r\n",
         "Connection: close\r\n",
         "\r\n",
@@ -504,7 +504,7 @@ test "write_response writes each framing without stale headers" {
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nTrailer: X-Checksum\r\nX-Keep: yes\r\n\r\n",
         chunk,
     )?
-    assert chunked == "HTTP/1.1 200 OK\r\nX-Keep: yes\r\nVia: HTTP/1.1 px\r\nTrailer: X-Checksum\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert chunked == "HTTP/1.1 200 OK\r\nX-Keep: yes\r\nVia: 1.1 px\r\nTrailer: X-Checksum\r\nTransfer-Encoding: chunked\r\n\r\n"
 
     let old_client = rt_homeward()
     old_client.framing = .Chunked
@@ -514,7 +514,7 @@ test "write_response writes each framing without stale headers" {
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\nX-Keep: yes\r\n\r\n",
         old_client,
     )?
-    assert plain == "HTTP/1.1 200 OK\r\nX-Keep: yes\r\nVia: HTTP/1.1 px\r\nConnection: close\r\n\r\n"
+    assert plain == "HTTP/1.1 200 OK\r\nX-Keep: yes\r\nVia: 1.1 px\r\nConnection: close\r\n\r\n"
 
     let until = rt_homeward()
     until.framing = .UntilClose
@@ -523,7 +523,7 @@ test "write_response writes each framing without stale headers" {
         "HTTP/1.1 200 OK\r\nX-Keep: yes\r\n\r\n",
         until,
     )?
-    assert close_delimited == "HTTP/1.1 200 OK\r\nX-Keep: yes\r\nVia: HTTP/1.1 px\r\nConnection: close\r\n\r\n"
+    assert close_delimited == "HTTP/1.1 200 OK\r\nX-Keep: yes\r\nVia: 1.1 px\r\nConnection: close\r\n\r\n"
 
     let empty = rt_homeward()
     empty.framing = .Empty
@@ -531,7 +531,7 @@ test "write_response writes each framing without stale headers" {
         "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
         empty,
     )?
-    assert zero == "HTTP/1.1 200 OK\r\nVia: HTTP/1.1 px\r\nContent-Length: 0\r\n\r\n"
+    assert zero == "HTTP/1.1 200 OK\r\nVia: 1.1 px\r\nContent-Length: 0\r\n\r\n"
 
     let no_content = rt_homeward()
     no_content.framing = .Empty
@@ -539,7 +539,7 @@ test "write_response writes each framing without stale headers" {
         "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
         no_content,
     )?
-    assert s204 == "HTTP/1.1 204 No Content\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert s204 == "HTTP/1.1 204 No Content\r\nVia: 1.1 px\r\n\r\n"
 
     let not_modified = rt_homeward()
     not_modified.framing = .Empty
@@ -547,7 +547,7 @@ test "write_response writes each framing without stale headers" {
         "HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n",
         not_modified,
     )?
-    assert s304 == "HTTP/1.1 304 Not Modified\r\nVia: HTTP/1.1 px\r\nContent-Length: 5\r\n\r\n"
+    assert s304 == "HTTP/1.1 304 Not Modified\r\nVia: 1.1 px\r\nContent-Length: 5\r\n\r\n"
 
     let head = rt_homeward()
     head.to_head = true
@@ -556,7 +556,7 @@ test "write_response writes each framing without stale headers" {
         "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n",
         head,
     )?
-    assert to_head == "HTTP/1.1 200 OK\r\nVia: HTTP/1.1 px\r\nContent-Length: 42\r\n\r\n"
+    assert to_head == "HTTP/1.1 200 OK\r\nVia: 1.1 px\r\nContent-Length: 42\r\n\r\n"
 }
 
 test "a final response without a Date gets the time it arrived" {
@@ -572,7 +572,7 @@ test "a final response without a Date gets the time it arrived" {
     ]
     for (sent, expected) in cases {
         let got = rt_written_response("HTTP/1.1 204 No Content\r\n$sent\r\n", how)?
-        assert got == "HTTP/1.1 204 No Content\r\n${expected}Via: HTTP/1.1 px\r\n\r\n"
+        assert got == "HTTP/1.1 204 No Content\r\n${expected}Via: 1.1 px\r\n\r\n"
     }
     assert http_date(std.time.Timestamp { ns: 0 }) == "Thu, 01 Jan 1970 00:00:00 GMT"
 }
@@ -581,36 +581,36 @@ test "interim responses drop body framing and keep end-to-end fields" {
     let h = rt_response("HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\nX-Interim: 1\r\nVia: 1.0 up\r\n\r\n")?
     let out = std.bytes.Bytes.new()
     write_interim(h, "px", std.time.Timestamp { ns: 0 }, mut out)
-    assert out.to_str()? == "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\nX-Interim: 1\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nVia: 1.0 up, HTTP/1.1 px\r\n\r\n"
+    assert out.to_str()? == "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\nX-Interim: 1\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nVia: 1.0 up, 1.1 px\r\n\r\n"
 
     let cont = rt_response("HTTP/1.1 100 Continue\r\n\r\n")?
     let out2 = std.bytes.Bytes.new()
     write_interim(cont, "px", std.time.Timestamp { ns: 0 }, mut out2)
-    assert out2.to_str()? == "HTTP/1.1 100 Continue\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert out2.to_str()? == "HTTP/1.1 100 Continue\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nVia: 1.1 px\r\n\r\n"
     let dated = rt_response("HTTP/1.1 100 Continue\r\nDate: Mon, 01 Jan 2001 00:00:00 GMT\r\n\r\n")?
     let kept = std.bytes.Bytes.new()
     write_interim(dated, "px", std.time.Timestamp { ns: 0 }, mut kept)
-    assert kept.to_str()? == "HTTP/1.1 100 Continue\r\nDate: Mon, 01 Jan 2001 00:00:00 GMT\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert kept.to_str()? == "HTTP/1.1 100 Continue\r\nDate: Mon, 01 Jan 2001 00:00:00 GMT\r\nVia: 1.1 px\r\n\r\n"
 }
 
 test "tunnel and direct opens send only status and Via" {
     let ok = rt_response("HTTP/1.1 200 Connection Established\r\nVia: 1.0 up\r\nX-Ignore: yes\r\nContent-Length: 0\r\n\r\n")?
     let out = std.bytes.Bytes.new()
     write_tunnel_open(ok, "px", mut out)
-    assert out.to_str()? == "HTTP/1.1 200 OK\r\nVia: 1.0 up, HTTP/1.1 px\r\n\r\n"
+    assert out.to_str()? == "HTTP/1.1 200 OK\r\nVia: 1.0 up, 1.1 px\r\n\r\n"
 
     let rejected = rt_response("HTTP/1.1 201 Created\r\nX-Ignore: yes\r\n\r\n")?
     let out2 = std.bytes.Bytes.new()
     write_tunnel_open(rejected, "px", mut out2)
-    assert out2.to_str()? == "HTTP/1.1 201 Created\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert out2.to_str()? == "HTTP/1.1 201 Created\r\nVia: 1.1 px\r\n\r\n"
 
     let direct1 = std.bytes.Bytes.new()
     write_direct_open(1, "px", mut direct1)
-    assert direct1.to_str()? == "HTTP/1.1 200 OK\r\nVia: HTTP/1.1 px\r\n\r\n"
+    assert direct1.to_str()? == "HTTP/1.1 200 OK\r\nVia: 1.1 px\r\n\r\n"
 
     let direct0 = std.bytes.Bytes.new()
     write_direct_open(0, "px", mut direct0)
-    assert direct0.to_str()? == "HTTP/1.1 200 OK\r\nVia: HTTP/1.0 px\r\n\r\n"
+    assert direct0.to_str()? == "HTTP/1.1 200 OK\r\nVia: 1.0 px\r\n\r\n"
 }
 
 test "write_trailers keeps only announced safe trailer fields" {
@@ -640,7 +640,7 @@ test "write_trailers keeps only announced safe trailer fields" {
     assert hop_out.to_str()? == "X-Sum: 1\r\n"
     let how = rt_homeward()
     how.framing = .Chunked
-    assert rt_written_response(hop, how)? == "HTTP/1.1 200 OK\r\nVia: HTTP/1.1 px\r\nTrailer: x-sum\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert rt_written_response(hop, how)? == "HTTP/1.1 200 OK\r\nVia: 1.1 px\r\nTrailer: x-sum\r\nTransfer-Encoding: chunked\r\n\r\n"
 
     let silent = rt_response("HTTP/1.1 200 OK\r\n\r\n")?
     let out5 = std.bytes.Bytes.new()

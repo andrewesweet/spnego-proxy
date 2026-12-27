@@ -50,6 +50,8 @@ pub struct Wire {
     pub nagged: bool = false
     /// The OpenSSL connection, or 0 when the bytes are plain.
     pub tls: u64 = 0
+    tls_failure: Reply = .ConnectionTerminated
+    tls12: bool = false
     /// The event that a TLS read or write waits for, as in `watched`, when it
     /// is not the obvious one.
     pub read_waits: u8 = 0
@@ -168,6 +170,9 @@ pub struct Session {
     keep: bool = false
     scanned: u64 = 0
     served: u64 = 0
+    stopping: bool = false
+    interim: bool = false
+    retry_at: u64 = 0
     /// When the current wait began.
     pub mark: u64
 }
@@ -199,6 +204,7 @@ enum Turn {
 
 /// Goes as far as the buffered bytes allow.
 pub fn Session.drive(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Need needs { Log, std.sys.Clock } {
+    s.stopping = stopping
     loop {
         let turn: Turn = match s.phase {
             .Head => s.on_head(cfg, stopping, now),
@@ -338,8 +344,9 @@ pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
 pub fn Session.expire(mut s: Session, now: u64) -> Need needs { Log } {
     match s.phase {
         .Head => {
-            if s.served > 0 { return .Close { reset: false } }
-            s.refuse_request("i/o timeout", now)
+            if s.client.rx.is_empty() { return .Close { reset: false } }
+            Log.event(.Error, "failed to read request", [attr("error", "i/o timeout"), attr("client_addr", s.peer)])
+            s.refuse(.RequestTimeout, now)
         },
         .Exchange => {
             Log.event(.Warn, "timed out waiting for a response", [attr("error_type", Reply.ReadTimeout.token()), attr("client_addr", s.peer)])
@@ -383,10 +390,28 @@ fn Session.begin_closing(mut s: Session, now: u64) {
     s.mark = now
 }
 
-/// Answers with an error, which always ends the client connection.
+/// A local error leaves the stream usable only at a known request boundary.
 pub fn Session.refuse(mut s: Session, reply: Reply, now: u64) {
-    reply.write(s.to_head, mut s.client.tx)
-    s.begin_closing(now)
+    let reuse = s.keep && s.upload.done && !s.interim && !s.stopping && !s.answered && !(reply is .BadRequest)
+    let retry = if s.retry_at > now { (s.retry_at - now + SECOND - 1) / SECOND } else { 1 }
+    reply.answer(s.to_head, !reuse, s.direct, retry, mut s.client.tx)
+    if reuse {
+        s.retire_server()
+        s.next_request(now)
+    } else { s.begin_closing(now) }
+}
+
+fn Session.next_request(mut s: Session, now: u64) {
+    s.request = .None
+    s.response = .None
+    s.keep = false
+    s.answered = false
+    s.interim = false
+    s.retry_at = 0
+    s.served += 1
+    s.scanned = 0
+    s.phase = .Head
+    s.mark = now
 }
 
 fn Session.refuse_request(mut s: Session, why: str, now: u64) needs { Log } {
@@ -432,15 +457,20 @@ fn Session.on_head(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Tur
         s.client.rx.consume(blank)
         s.scanned = 0
     }
-    let .Some(end) = head_end(s.client.rx.view_of(), s.scanned) else {
+    s.to_head = std.bytes.starts_with(s.client.rx.view_of(), "HEAD ")
+    let complete = head_end(s.client.rx.view_of(), s.scanned)
+    if (complete ?? s.client.rx.len()) > MAX_REQUEST {
+        let line = std.bytes.find_byte(s.client.rx.view_of(), 0, MAX_REQUEST, '\n')
+        s.refuse(if line >= MAX_REQUEST { .LongTarget } else { .LongFields }, now)
+        return .Again
+    }
+    let .Some(end) = complete else {
         s.scanned = s.client.rx.len()
-        if s.scanned > MAX_HEAD { return s.no_request("request head too large", now) }
         if !s.client.eof { return .Wait }
         if s.scanned > 0 { return s.no_request("unexpected EOF", now) }
         s.begin_closing(now)
         return .Again
     }
-    s.to_head = std.bytes.starts_with(s.client.rx.view_of(), "HEAD ")
     let read = try read_request(s.client.rx.view_range(0, end))
     s.client.rx.consume(end)
     s.scanned = 0
@@ -453,7 +483,7 @@ fn Session.on_head(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Tur
 struct Unreadable { why: str }
 
 fn read_request(bytes: [u8]) -> Request fails { Unreadable } {
-    if bytes.len > MAX_HEAD { fail Unreadable { why: "request head too large" } }
+    if bytes.len > MAX_REQUEST { fail Unreadable { why: "request head too large" } }
     let head = Head.request(bytes) catch {
         HeadError.Malformed => fail Unreadable { why: "malformed HTTP request" },
         HeadError.BadField => fail Unreadable { why: "malformed header field" },
@@ -461,6 +491,7 @@ fn read_request(bytes: [u8]) -> Request fails { Unreadable } {
     let target = Target.of(head) catch {
         HeadError.Malformed | HeadError.BadField => fail Unreadable { why: "malformed request target" },
     }
+    if head.has(TRANSFER_ENCODING) && head.has(CONTENT_LENGTH) { fail Unreadable { why: "conflicting request framing" } }
     // A tunnel starts right after the head, so a CONNECT never has a body.
     let framing: Framing = if target.form is .Authority { .Empty } else {
         head.request_framing() catch {
@@ -469,6 +500,10 @@ fn read_request(bytes: [u8]) -> Request fails { Unreadable } {
         }
     }
     if target.form is .Authority {
+        if head.has(TRANSFER_ENCODING) || head.count("content-length") > 1 { fail Unreadable { why: "CONNECT declares content" } }
+        if head.first_known(CONTENT_LENGTH) is .Some(f) && (decimal(head.text(f.value)) ?? 1) != 0 {
+            fail Unreadable { why: "CONNECT declares content" }
+        }
         match split_host_port(target.host) {
             .Some(hp) => if hp.host.is_empty() { fail Unreadable { why: "CONNECT target has no host" } },
             .None => fail Unreadable { why: "CONNECT target has no port" },
@@ -480,6 +515,8 @@ fn read_request(bytes: [u8]) -> Request fails { Unreadable } {
 /// Checks a request and decides which way it goes.
 fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn needs { Log } {
     let connect = r.target.form is .Authority
+    s.keep = !connect && !r.head.wants_close()
+    s.upload = Body.new(r.framing, true)
     let method = r.head.text(r.head.first)
     if r.head.passed_through(cfg.pseudonym) {
         let via = std.text.join(r.head.members("via"), ", ")
@@ -503,23 +540,17 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
         }
     }
     if r.head.hops() is .Last {
-        write_terminal_reply(r.head.method_is("OPTIONS"), mut s.client.tx)
+        if r.head.method_is("OPTIONS") { write_terminal_reply(true, mut s.client.tx) } else { write_trace(r.head, mut s.client.tx) }
         s.begin_closing(now)
         return .Again
     }
     if r.target.host.is_empty() { return s.bad_request("missing Host", now) }
-    if r.framing is .Chunked && r.head.has(CONTENT_LENGTH) { log_conflict("request", r.head) }
 
     let host = r.target.host.clone()
     let bypass = cfg.noproxy.matched(host)
     if bypass is .Some(pattern) {
         Log.event(.Debug, "noproxy bypass", [attr("host", host), attr("pattern", pattern), attr("method", method), attr("client_addr", s.peer)])
-        if s.server.is_open() && s.direct && same_host(host, s.bound, "80") {
-            if connect {
-                Log.event(.Warn, "noproxy pipelined CONNECT on HTTP connection", [attr("client_addr", s.peer)])
-                s.refuse(.MismatchedTarget, now)
-                return .Again
-            }
+        if !connect && s.server.is_open() && s.direct && same_host(host, s.bound, "80") {
             s.request = .Some(r)
             return .Ask(.Probe)
         }
@@ -623,8 +654,8 @@ fn Session.request_names(s: Session) -> (str, str) {
 }
 
 /// The next hop could not be reached.
-pub fn Session.dial_failed(mut s: Session, cfg: Config, timed_out: bool, why: str, now: u64) needs { Log } {
-    let reply: Reply = if timed_out { .ConnectionTimeout } else { .ConnectionRefused }
+pub fn Session.dial_failed(mut s: Session, cfg: Config, reply: Reply, why: str, now: u64) needs { Log } {
+    let timed_out = reply is .ConnectionTimeout | .DnsTimeout
     if s.direct {
         let connect = s.is_connect()
         Log.event(.Error, if timed_out { "noproxy direct dial timeout" } else { "noproxy direct dial failed" }, [
@@ -671,8 +702,6 @@ fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, st
         forwarded_id: if cfg.forwarded && !s.direct { "_${random_hex(4)}" } else { "" }
         client_ip: if cfg.x_forwarded_for && !s.direct { s.client_ip.clone() } else { "" }
     }
-    let conflict = r.framing is .Chunked && r.head.has(CONTENT_LENGTH)
-    s.keep = !r.head.wants_close() && !conflict && !(r.target.form is .Authority)
     let how = Onward {
         pseudonym: cfg.pseudonym.clone()
         direct: s.direct
@@ -688,7 +717,6 @@ fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, st
         ])
     }
     write_request(r.head, r.target, how, mut s.server.tx)
-    s.upload = Body.new(r.framing, true)
     s.request = .Some(r)
     s.response = .None
     s.answered = false
@@ -731,8 +759,9 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
             if n >= 5 && !std.bytes.starts_with(s.server.rx.view_of(), "HTTP/") {
                 return s.bad_response(.UnparseableResponse, "malformed HTTP response", cfg, now)
             }
-            if s.server.broken { return s.bad_response(.ConnectionTerminated, "connection lost", cfg, now) }
-            if s.server.eof { return s.bad_response(.UnparseableResponse, "unexpected EOF", cfg, now) }
+            let cause = s.server.tls_failure
+            if s.server.broken { return s.bad_response(cause, "connection lost", cfg, now) }
+            if s.server.eof { return s.bad_response(if s.is_connect() { .ConnectionTerminated } else { .UnparseableResponse }, "unexpected EOF", cfg, now) }
             return .Wait
         },
     }
@@ -747,7 +776,14 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
         .Some(r) => (r.head.minor, r.target.form is .Authority),
         .None => (1, false),
     }
+    if connect && (head.status > 599 || (head.minor == 0 && head.has(TRANSFER_ENCODING))) {
+        return s.bad_response(.UnparseableResponse, "invalid CONNECT response status or transfer coding", cfg, now)
+    }
+    if connect && (head.status < 200 || head.status >= 300) && (try head.content_length()).is_err() {
+        return s.bad_response(.BadContentLength, "invalid Content-Length in upstream response", cfg, now)
+    }
     if head.status < 200 {
+        if minor == 1 { s.interim = true }
         if head.status == 100 { s.invited = true }
         if minor == 1 { write_interim(head, cfg.pseudonym, std.sys.Clock.wall(), mut s.client.tx) }
         return .Again
@@ -771,6 +807,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
     let early = !s.upload.done || s.server.waiting() > 0
     if head.wants_close() || framing is .UntilClose || early || stopping { s.keep = false }
     let how = Homeward {
+        refusal: connect
         pseudonym: cfg.pseudonym.clone(), framing, to_head: s.to_head, rechunk: minor == 1, close: !s.keep
         received: .Some(std.sys.Clock.wall())
     }
@@ -816,16 +853,7 @@ fn Session.relay_body(mut s: Session, now: u64) -> Turn {
             if s.server.broken || !s.download.may_end() { return .Ask(s.cut_short()) }
         }
     }
-    s.request = .None
-    s.response = .None
-    if !s.keep {
-        s.begin_closing(now)
-        return .Again
-    }
-    s.served += 1
-    s.scanned = 0
-    s.phase = .Head
-    s.mark = now
+    if !s.keep { s.begin_closing(now) } else { s.next_request(now) }
     .Again
 }
 

@@ -54,7 +54,7 @@ fn run(opts: Options)
         fail Refusal { msg: "invalid flag value", attrs: [attr("error", why)], show_usage: true }
     }
     let guard = open_source(opts)?
-    let listener = listen(opts.addr) catch {
+    let listener = listen(opts.addr, split_csv(opts.allowed_ips).is_empty()) catch {
         Refusal { msg, attrs, .. } => {
             guard.source.typed.zeroize()
             fail Refusal { msg, attrs }
@@ -196,7 +196,7 @@ fn first_password(path: str) -> std.bytes.Bytes
 }
 
 /// Binds the listening socket. An address without a host means every address.
-fn listen(addr: str) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Refusal } {
+fn listen(addr: str, unrestricted: bool) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, Log } fails { Refusal } {
     let why = "address $addr: missing or invalid port"
     let parts = split_host_port(addr)
     // Port 0 lets the system choose, which only a listener may ask for.
@@ -218,6 +218,10 @@ fn listen(addr: str) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Ref
                     why = "listen tcp $addr: ${io_text(kind)}"
                     continue
                 },
+            }
+            let ip = at.ip().text()
+            if unrestricted && !ip.starts_with("127.") && ip != "::1" && !ip.starts_with("::ffff:127.") {
+                Log.event(.Warn, "unrestricted listener without -allowed-ips", [])
             }
             return move fd
         }

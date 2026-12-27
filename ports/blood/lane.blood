@@ -239,6 +239,14 @@ pub fn name_task(hub: Hub) needs { std.sys.Dns } {
     let _ = hub.finished.send(())
 }
 
+fn dial_error(kind: std.sys.IoKind) -> Reply {
+    match kind {
+        .Other(101) | .Other(113) => .NoRoute,
+        .TimedOut => .ConnectionTimeout,
+        _ => .ConnectionRefused,
+    }
+}
+
 /// The attempts to reach a next hop, one address after another.
 struct Dialing {
     addrs: Vec<std.sys.SocketAddr>
@@ -252,7 +260,7 @@ struct Dialing {
 }
 
 struct DialFailure {
-    timed_out: bool
+    reply: Reply
     text: str
 }
 
@@ -260,8 +268,8 @@ fn Dialing.idle() -> Dialing {
     Dialing { addrs: [], next: 0, due: NEVER, attempt_due: NEVER, port: 0, failure: .None }
 }
 
-fn Dialing.failed(mut d: Dialing, timed_out: bool, text: str) {
-    if d.failure is .None { d.failure = .Some(DialFailure { timed_out, text: text.clone() }) }
+fn Dialing.failed(mut d: Dialing, reply: Reply, text: str) {
+    if d.failure is .None { d.failure = .Some(DialFailure { reply, text: text.clone() }) }
 }
 
 struct Slot {
@@ -499,8 +507,12 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
             },
             .Names { slot, serial, result } => {
                 if !l.is_waiting(slot, serial, .Dial) { continue }
-                l.names_ready(result, slot)
-                l.connect_next(hub, slot, now)
+                if now >= l.slots[slot].dialing.due {
+                    l.slots[slot].session.dial_failed(hub.config, .DnsTimeout, "lookup timed out", now)
+                } else {
+                    l.names_ready(result, slot)
+                    l.connect_next(hub, slot, now)
+                }
                 l.serve(hub, slot, now)
             },
         }
@@ -737,7 +749,7 @@ fn Lane.dial(mut l: Lane, hub: Hub, i: u64, target: str, now: u64)
         .None => .None,
     }
     let (.Some(hp), .Some(number)) = (parts, port) else {
-        l.slots[i].session.dial_failed(hub.config, false, "address $target: missing or invalid port", now)
+        l.slots[i].session.dial_failed(hub.config, .ConnectionRefused, "address $target: missing or invalid port", now)
         return
     }
     d.port = number
@@ -759,9 +771,9 @@ fn Lane.names_ready(mut l: Lane, move result: Result<Vec<str>, str>, i: u64) {
             for text in found {
                 if (try std.sys.SocketAddr.parse_ip(text, port)).ok() is .Some(a) { l.slots[i].dialing.addrs.push(a) }
             }
-            if l.slots[i].dialing.addrs.is_empty() { l.slots[i].dialing.failed(false, "no usable address") }
+            if l.slots[i].dialing.addrs.is_empty() { l.slots[i].dialing.failed(.DnsError, "no usable address") }
         },
-        .Err(why) => l.slots[i].dialing.failed(false, why),
+        .Err(why) => l.slots[i].dialing.failed(.DnsError, why),
     }
 }
 
@@ -780,7 +792,7 @@ fn Lane.connect_next(mut l: Lane, hub: Hub, i: u64, now: u64)
             l.slots[i].dialing.attempt_due = std.num.min(due, now + share)
         }
         match move (try std.sys.Net.connect_start(addr)) {
-            .Err(e) => l.slots[i].dialing.failed(e.kind is .TimedOut, "dial tcp ${addr.text()}: ${io_text(e.kind)}"),
+            .Err(e) => l.slots[i].dialing.failed(dial_error(e.kind), "dial tcp ${addr.text()}: ${io_text(e.kind)}"),
             .Ok(started) => {
                 let (fd, open) = match move started {
                     .Connected { fd } => (std.os.into_raw(move fd), true),
@@ -794,11 +806,11 @@ fn Lane.connect_next(mut l: Lane, hub: Hub, i: u64, now: u64)
             },
         }
     }
-    let (timed_out, why) = match l.slots[i].dialing.failure {
-        .Some(f) => (f.timed_out, f.text.clone()),
-        .None => (true, "i/o timeout"),
+    let (reason, why) = match l.slots[i].dialing.failure {
+        .Some(f) => (f.reply, f.text.clone()),
+        .None => (Reply.ConnectionTimeout, "i/o timeout"),
     }
-    l.slots[i].session.dial_failed(hub.config, timed_out, why, now)
+    l.slots[i].session.dial_failed(hub.config, reason, why, now)
 }
 
 /// The socket that was connecting is writable, or has failed, or TLS can go on.
@@ -813,7 +825,7 @@ fn Lane.connected(mut l: Lane, hub: Hub, i: u64, now: u64)
     let _ = std.os.into_raw(move f)
     match result {
         .Ok(_) => l.tcp_open(hub, i, now),
-        .Err(e) => l.attempt_failed(hub, i, e.kind is .TimedOut, io_text(e.kind), now),
+        .Err(e) => l.attempt_failed(hub, i, dial_error(e.kind), io_text(e.kind), now),
     }
 }
 
@@ -827,7 +839,8 @@ fn Lane.tcp_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Random
     l.slots[i].dialing.attempt_due = l.slots[i].dialing.due
     l.slots[i].session.server.tls = hub.config.secure.start(l.slots[i].session.server.fd) catch {
         TlsError { text } => {
-            l.slots[i].session.dial_failed(hub.config, false, "tls: $text", now)
+            let cause = l.slots[i].session.server.tls_failure
+            l.slots[i].session.dial_failed(hub.config, if cause is .ConnectionTerminated { .TlsProtocol } else { cause }, "tls: $text", now)
             return
         },
     }
@@ -837,19 +850,20 @@ fn Lane.tcp_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Random
 fn Lane.shake(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Random, Sockets, OpenSsl, Log } {
     let done = l.slots[i].session.server.shake() catch {
         TlsError { text } => {
-            l.slots[i].session.dial_failed(hub.config, false, "tls: $text", now)
+            let cause = l.slots[i].session.server.tls_failure
+            l.slots[i].session.dial_failed(hub.config, if cause is .ConnectionTerminated { .TlsProtocol } else { cause }, "tls: $text", now)
             return
         },
     }
     if done { l.server_open(hub, i, now) }
 }
 
-fn Lane.attempt_failed(mut l: Lane, hub: Hub, i: u64, timed_out: bool, why: str, now: u64)
+fn Lane.attempt_failed(mut l: Lane, hub: Hub, i: u64, reply: Reply, why: str, now: u64)
     needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
     let at = l.slots[i].dialing.next
     if at > 0 {
         let addr = l.slots[i].dialing.addrs[at - 1]
-        l.slots[i].dialing.failed(timed_out, "dial tcp ${addr.text()}: $why")
+        l.slots[i].dialing.failed(reply, "dial tcp ${addr.text()}: $why")
     }
     close_wire(std.mem.replace(mut l.slots[i].session.server, Wire.new()))
     l.connect_next(hub, i, now)
@@ -939,7 +953,9 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
             continue
         }
         if l.slots[i].session.phase is .Dial {
-            l.attempt_failed(hub, i, true, "i/o timeout", now)
+            if l.slots[i].dialing.next == 0 {
+                l.slots[i].session.dial_failed(hub.config, .DnsTimeout, "lookup timed out", now)
+            } else { l.attempt_failed(hub, i, .ConnectionTimeout, "i/o timeout", now) }
         } else {
             let need = l.slots[i].session.expire(now)
             l.meet(hub, i, move need, now)

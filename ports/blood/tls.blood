@@ -18,6 +18,7 @@ pub shareable extern service OpenSsl {
     fn want_host(ssl: u64, name: std.ffi.CStr) -> i32 = "SSL_set1_host";
     fn param(ssl: u64) -> u64 = "SSL_get0_param";
     fn want_ip(param: u64, ip: std.ffi.CStr) -> i32 = "X509_VERIFY_PARAM_set1_ip_asc";
+    fn version(ssl: u64) -> i32 = "SSL_version";
     fn connect(ssl: u64) -> i32 = "SSL_connect";
     fn read(ssl: u64, mut buf: [u8]) -> i32 = "SSL_read";
     fn write(ssl: u64, buf: [u8]) -> i32 = "SSL_write";
@@ -30,6 +31,7 @@ pub shareable extern service OpenSsl {
     fn bytes_read(bio: u64) -> u64 = "BIO_number_read";
     fn bytes_written(bio: u64) -> u64 = "BIO_number_written";
     fn forget_errors() = "ERR_clear_error";
+    fn peek_error() -> u64 = "ERR_peek_error";
     fn next_error() -> u64 = "ERR_get_error";
     fn error_text(code: u64, mut buf: [u8]) = "ERR_error_string_n";
 }
@@ -117,6 +119,15 @@ fn Secure.set_name(s: Secure, ssl: u64) -> bool needs { OpenSsl } {
     }
 }
 
+/// OpenSSL reports received fatal alerts as SSL_AD_REASON_OFFSET + alert.
+fn tls_failure(handshake: bool) -> Reply needs { OpenSsl } {
+    let reason = OpenSsl.peek_error() & 0x7fffff
+    if reason >= 1000 && reason <= 1255 { return .TlsAlert }
+    // SSL_R_UNEXPECTED_EOF_WHILE_READING or a bare socket error.
+    if !handshake && (reason == 294 || reason == 0) { return .ConnectionTerminated }
+    .TlsProtocol
+}
+
 /// The oldest error that OpenSSL holds for this thread.
 fn first_error() -> str needs { OpenSsl } {
     let code = OpenSsl.next_error()
@@ -140,10 +151,14 @@ fn Wire.shake(mut w: Wire) -> bool needs { OpenSsl } fails { TlsError } {
     OpenSsl.forget_errors()
     w.write_waits = 0
     let rc = OpenSsl.connect(w.tls)
-    if rc == 1 { return true }
+    if rc == 1 {
+        w.tls12 = OpenSsl.version(w.tls) == TLS_1_2.to_i32()
+        return true
+    }
     w.write_waits = awaited(OpenSsl.error_of(w.tls, rc))
     if w.write_waits != 0 { return false }
     let verdict = OpenSsl.verify_result(w.tls)
+    w.tls_failure = if verdict != 0 { .TlsCertificate } else { tls_failure(true) }
     let text = first_error()
     fail TlsError { text: if verdict == 0 { text } else { "$text (verify result $verdict)" } }
 }
@@ -170,7 +185,10 @@ fn Wire.read_tls(mut w: Wire) -> bool needs { OpenSsl } {
             w.eof = true
         } else {
             w.read_waits = awaited(code)
-            if w.read_waits == 0 { w.broken = true }
+            if w.read_waits == 0 {
+                w.tls_failure = tls_failure(false)
+                w.broken = true
+            }
         }
         break
     }
@@ -190,6 +208,7 @@ fn Wire.flush_tls(mut w: Wire) -> bool needs { OpenSsl } {
         if n <= 0 {
             w.write_waits = awaited(OpenSsl.error_of(w.tls, n))
             if w.write_waits != 0 { break }
+            w.tls_failure = tls_failure(false)
             w.lose()
             return true
         }

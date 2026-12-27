@@ -14,6 +14,19 @@ pub enum Reply {
     BreakerOpen
     UpstreamRejectedAuth
     BadRequest
+    RequestTimeout
+    LongTarget
+    LongFields
+    Full
+    DnsError
+    DnsTimeout
+    NoRoute
+    TlsAlert
+    TlsCertificate
+    TlsProtocol
+    SetupToken
+    SetupWrite
+    SetupResponse
     LoopDetected
     BadContentLength
     BadResponseHeader
@@ -32,6 +45,35 @@ struct ReplyText {
 
 fn text_of(r: Reply) -> ReplyText {
     match r {
+        .RequestTimeout | .LongTarget | .LongFields => {
+            let t = text_of(.BadRequest)
+            t.status = if r is .RequestTimeout { "408 Request Timeout" } else if r is .LongTarget { "414 URI Too Long" } else { "431 Request Header Fields Too Large" }
+            t
+        },
+        .Full => ReplyText {
+            status: "503 Service Unavailable"
+            token: "proxy_internal_response"
+            message: "The proxy has no free connection."
+            action: "Try again later."
+        },
+        .SetupToken | .SetupWrite | .SetupResponse => ReplyText {
+            status: "504 Gateway Timeout"
+            token: if r is .SetupToken { "proxy_internal_error" } else if r is .SetupWrite { "connection_write_timeout" } else { "http_response_timeout" }
+            message: "Tunnel setup timed out."
+            action: "Check the network and the tunnel setup timeout."
+        },
+        .DnsError | .DnsTimeout | .NoRoute => ReplyText {
+            status: if r is .DnsTimeout { "504 Gateway Timeout" } else { "502 Bad Gateway" }
+            token: if r is .DnsError { "dns_error" } else if r is .DnsTimeout { "dns_timeout" } else { "destination_ip_unroutable" }
+            message: "The proxy could not resolve or reach the next hop."
+            action: "Check name resolution and network routing."
+        },
+        .TlsAlert | .TlsCertificate | .TlsProtocol => ReplyText {
+            status: "502 Bad Gateway"
+            token: if r is .TlsAlert { "tls_alert_received" } else if r is .TlsCertificate { "tls_certificate_error" } else { "tls_protocol_error" }
+            message: "TLS to the upstream proxy failed."
+            action: "Check the TLS configuration and certificates."
+        },
         .ConnectionTimeout => ReplyText {
             status: "504 Gateway Timeout"
             token: "connection_timeout"
@@ -140,13 +182,17 @@ fn text_of(r: Reply) -> ReplyText {
 /// The RFC 9209 error type that a log line and Proxy-Status carry.
 pub fn Reply.token(r: Reply) -> str { text_of(r).token.clone() }
 
-/// Appends the response, which ends the client connection. The answer to a HEAD
-/// request announces the body and leaves it out.
-pub fn Reply.write(r: Reply, to_head: bool, mut out: std.bytes.Bytes) {
+priv fn Reply.answer(r: Reply, to_head: bool, close: bool, direct: bool, retry: u64, mut out: std.bytes.Bytes) {
     let t = text_of(r)
+    if direct && r is .ConnectionTimeout | .ConnectionRefused | .ConnectionTerminated | .UnparseableResponse {
+        t.message = t.message.replace("upstream proxy", "target")
+        t.action = t.action.replace("upstream proxy", "target")
+    }
     let body = "spnego-proxy error: ${t.token}\n\n${t.message}\n\nSuggested action: ${t.action}\n"
     let detail = if r is .UpstreamRejectedAuth { "; received-status=407" } else { "" }
-    out.push_str("HTTP/1.1 ${t.status}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n")
+    out.push_str("HTTP/1.1 ${t.status}\r\nContent-Length: ${body.len()}\r\n")
+    if close { out.push_str("Connection: close\r\n") }
+    if t.status.starts_with("503") && !(r is .Full) { out.push_str("Retry-After: $retry\r\n") }
     out.push_str("Content-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=${t.token}$detail\r\n\r\n")
     if !to_head { out.push_str(body) }
 }
@@ -156,4 +202,34 @@ pub fn write_terminal_reply(is_options: bool, mut out: std.bytes.Bytes) {
     out.push_str("HTTP/1.1 200 OK\r\n")
     if is_options { out.push_str("Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT\r\n") }
     out.push_str("Connection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n")
+}
+
+/// Keep the exact received lines. Request parsing has already refused folding.
+fn write_trace(h: Head, mut out: std.bytes.Bytes) {
+    let echo = std.bytes.Bytes.new()
+    let (_, first) = line_at(h.raw.view_of(), 0)
+    if std.bytes.find_byte(h.bytes(h.second), 0, h.second.len.to_u64(), '@') < h.second.len.to_u64() {
+        let target = Target.of(h) catch { HeadError.Malformed | HeadError.BadField => return }
+        echo.push_str("TRACE ")
+        push_target(h, target, false, mut echo)
+        echo.push_bytes(h.raw.view_range(h.third.off.to_u64() - 1, first))
+    } else {
+        echo.push_bytes(h.raw.view_range(0, first))
+    }
+    for f in h.fields {
+        let name = std.text.ascii_lower_str(h.text(f.name))
+        let hide = false
+        for word in ["auth", "cookie", "token", "secret", "password", "session", "key", "jwt", "signature"] {
+            if name.contains(word) { hide = true }
+        }
+        if hide { continue }
+        let at = f.name.off.to_u64()
+        let (_, next) = line_at(h.raw.view_of(), at)
+        echo.push_bytes(h.raw.view_range(at, next))
+    }
+    echo.push_str("\r\n")
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: message/http\r\nConnection: close\r\n")
+    push_length(echo.len(), mut out)
+    out.push_str("\r\n")
+    out.push_bytes(echo.view_of())
 }
