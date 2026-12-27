@@ -7,6 +7,20 @@ import (
 	"strings"
 )
 
+func validRequestTarget(req *http.Request) bool {
+	switch {
+	case req.Method == http.MethodConnect:
+		// validateRequest checks the authority and port together.
+		return true
+	case req.RequestURI == "*":
+		return req.Method == http.MethodOptions
+	case strings.HasPrefix(req.RequestURI, "/"):
+		return true // Includes paths starting with two slashes.
+	default:
+		return req.URL.IsAbs() && req.URL.Hostname() != ""
+	}
+}
+
 // keepEmptyOptionsPath makes req keep a request target without a path when it
 // is written, if it is an OPTIONS request. OPTIONS without a path asks about
 // the server as a whole and OPTIONS with "/" about one resource (RFC 9110

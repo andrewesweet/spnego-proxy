@@ -391,6 +391,8 @@ func TestTerminalTraceUserinfo(t *testing.T) {
 		{"no userinfo", "http://" + host + path, "http://" + host + path},
 		{"no at sign", "http://" + host + "/plain", "http://" + host + "/plain"},
 		{"origin form", "/p?url=http://a@b", "/p?url=http://a@b"},
+		{"single slash", "/u:sample@host/", "/u:sample@host/"},
+		{"double slash", "//u:sample@host/", "//u:sample@host/"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp, requests := proxyRawRoundTrip(t, "TRACE "+tc.target+fields)

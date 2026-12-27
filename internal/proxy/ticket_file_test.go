@@ -4,6 +4,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"os"
 	"syscall"
 	"testing"
@@ -144,10 +145,10 @@ func TestPasswordPipeStartupAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := &Gokrb5TokenProvider{passwordFile: file}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	if pass := p.attemptPassword(ctx); len(pass) != 0 || ctx.Err() != nil {
-		t.Fatal("runtime read of a writerless pipe did not return promptly")
+	if pass := p.attemptPassword(ctx); len(pass) != 0 {
+		t.Fatal("accepted a writerless pipe")
 	}
 	if err := os.Remove(file); err != nil {
 		t.Fatal(err)
@@ -155,7 +156,9 @@ func TestPasswordPipeStartupAndRecovery(t *testing.T) {
 	if err := os.WriteFile(file, []byte("updated"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if string(p.attemptPassword(ctx)) != "updated" {
+	again, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	if string(p.attemptPassword(again)) != "updated" {
 		t.Fatal("did not recover after file replacement")
 	}
 }
@@ -182,5 +185,77 @@ func TestPasswordPipeDiscardsIncompleteRead(t *testing.T) {
 	defer stop()
 	if string(p.attemptPassword(again)) != "updated" {
 		t.Fatal("previous read blocked recovery")
+	}
+}
+
+// A shell password helper closes the pipe between writes. Login needs
+// one value for admission and another for the proof.
+func TestPasswordPipeBetweenWrites(t *testing.T) {
+	kdc, _ := startLockoutKDC(t, 0)
+	password := kdc.Principals[testKDCUser].Password
+	file := writePasswordFile(t, password, 0o600)
+	p := newLockoutProvider(t, kdc, file)
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(file, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.GetToken()
+		done <- err
+	}()
+	timeout := time.After(3 * time.Second)
+	writes := 0
+	for {
+		select {
+		case err := <-done:
+			if err != nil || writes != 2 {
+				t.Fatalf("login after %d writes, want two: %v", writes, err)
+			}
+			return
+		case <-timeout:
+			t.Fatalf("login stalled after %d writes", writes)
+		default:
+		}
+		// A non-blocking open lets the test stop if the reader gives up.
+		f, err := os.OpenFile(file, os.O_WRONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // private test pipe
+		if errors.Is(err, syscall.ENXIO) {
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.WriteString(password + "\n")
+		_ = f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		writes++
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+func TestPasswordPauseWithoutTicket(t *testing.T) {
+	for _, blocked := range []bool{true, false} {
+		file := t.TempDir() + "/password"
+		want := 503
+		if blocked {
+			holdPasswordRead(t, file)
+			want = 500
+		} else {
+			file = writePasswordFile(t, "available", 0o600)
+		}
+		p := &Gokrb5TokenProvider{passwordFile: file}
+		p.guard.limit, p.guard.proofs = 1, 1
+		p.guard.clearProofs = time.Now().Add(time.Minute)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		_, err := p.grant(ctx, nil)
+		cancel()
+		_ = p.Close()
+		if err == nil || errors.Is(err, context.DeadlineExceeded) || tokenErrorToProxyError(err).statusCode != want {
+			t.Fatalf("blocked=%t, want prompt %d, got %v", blocked, want, err)
+		}
 	}
 }

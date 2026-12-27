@@ -109,10 +109,11 @@ func TestTunnelBulkBothWays(t *testing.T) {
 func TestTunnelBulkStalledReader(t *testing.T) {
 	client, conn, peer, upstream := newTunnelTestConnections(t, "tcp")
 	const idleTimeout = 300 * time.Millisecond
+	relay := newTunnel(conn, upstream, bufio.NewReader(conn), bufio.NewReader(upstream), idleTimeout)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		newTunnel(conn, upstream, bufio.NewReader(conn), bufio.NewReader(upstream), idleTimeout).run()
+		relay.run()
 	}()
 	sent := make(chan error, 1)
 	go func() {
@@ -122,16 +123,22 @@ func TestTunnelBulkStalledReader(t *testing.T) {
 	if _, err := io.ReadFull(client, make([]byte, 1<<20)); err != nil {
 		t.Fatal(err)
 	}
-	stalled := time.Now()
-	closeBudget := idleTimeout + lingerTimeout + time.Second
+	// The kernel can still accept writes after the application stops
+	// reading. Bound the whole wait, then measure T and F separately.
 	select {
 	case <-done:
-	case <-time.After(closeBudget):
-		t.Fatalf("stalled tunnel still open after %v (T %v plus final drain %v)",
-			closeBudget, idleTimeout, lingerTimeout)
+	case <-time.After(idleTimeout + lingerTimeout + 3*time.Second):
+		t.Fatalf("stalled tunnel still open, quiet for %v", relay.clock.quietFor())
 	}
-	if waited := time.Since(stalled); waited < idleTimeout*9/10 {
-		t.Errorf("the tunnel ended after %v, before the idle timeout", waited)
+	if relay.reason != "idle_timeout" && relay.reason != "write_timeout" {
+		t.Fatalf("unexpected close reason %q", relay.reason)
+	}
+	last := relay.clock.origin.Add(time.Duration(relay.clock.last.Load()))
+	if idle := relay.cutAt.Sub(last); idle < idleTimeout*9/10 || idle > idleTimeout+time.Second {
+		t.Errorf("cut after %v without progress, want %v", idle, idleTimeout)
+	}
+	if drain := time.Since(relay.cutAt); drain > lingerTimeout+time.Second {
+		t.Errorf("drain took %v, limit %v", drain, lingerTimeout)
 	}
 	if err := <-sent; err == nil {
 		t.Error("the sender could send everything")
@@ -168,6 +175,9 @@ func TestTunnelWriteDeadlineAfterBufferedBytes(t *testing.T) {
 	got := make([]byte, len("firstsecond"))
 	if _, err := io.ReadFull(peer, got); err != nil || string(got) != "firstsecond" {
 		t.Errorf("got %q, %v", got, err)
+	}
+	if _, err := io.ReadFull(client, got[:8]); err != nil || string(got[:8]) != "xxxxxxxx" {
+		t.Fatalf("download = %q, %v", got[:8], err)
 	}
 	_ = client.Close()
 	_ = peer.Close()
