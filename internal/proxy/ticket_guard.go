@@ -288,7 +288,8 @@ func (p *Gokrb5TokenProvider) attemptPassword(ctx context.Context) []byte {
 	p.mu.Unlock()
 	result := make(chan []byte)
 	go func(path string) {
-		pass, _ := getPassword(path)
+		deadline, _ := ctx.Deadline()
+		pass, _ := readPasswordFile(path, deadline)
 		p.mu.Lock()
 		close(p.fileDone)
 		p.fileDone = nil
