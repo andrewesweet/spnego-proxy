@@ -169,7 +169,8 @@ The counts include review changes on top of the first pass, so the net diff is s
 | --- | ---: | ---: | ---: |
 | HTTP, CLI and routing | 1154 | 209 | 7 |
 | Breaker, proofs and Kerberos | 1797 | 574 | 16 |
-| CONNECT, relay and shutdown | 1094 | 169 | 10 |
+| CONNECT, relay and shutdown | 1118 | 181 | 12 |
+| KDC discovery, including both lock files | 706 | 44 | 7 |
 
 **HTTP.** Keep the raw request head until the parser has ruled on it. This lets TRACE preserve
 octets and remove entire sensitive fields. Check for the head limit while looking for the empty
@@ -189,13 +190,13 @@ wall-clock steps.
 
 MIT's high-level calls hide retries and their deadlines. Its step API lets the proxy control
 TCP framing, proof sendings and a single 30 s deadline while MIT builds and validates the
-messages. This needs explicit TCP KDC entries in the profile. UDP, DNS SRV and KDC proxies
-are outside this transport. The held-ticket and error cases exposed a second TGS exchange
+messages. It uses TCP to reach KDCs. It does not implement KDC proxies. The held-ticket
+and error cases exposed a second TGS exchange
 after a definitive KDC error. Decoding that error before the next step keeps the original
 cause and prevents reuse of a retired TGT.
 
 **CONNECT.** A fresh connection on a 407 avoids draining an arbitrary challenge body before
-retrying. Separate semaphores bound service and waiting places. Two independent flows include
+retrying. Separate semaphores bound service and total places. Two independent flows include
 the agreement head in the download queue, so an upload can start while the client is slow.
 Arm abortive close at commitment and disarm it on clean completion. A drop guard records the
 first cause and byte counts even when the shutdown deadline cancels the session. The first
@@ -242,3 +243,24 @@ Linux exercises the password provider, including missing credentials, and reject
 to use native login here. FEAT-AUTH-10 remains NOT-COVERED. This port has no macOS GSS-API
 provider. Linux cannot verify the default macOS cache or the errors it reports. BREAKER-6
 rules out probing it at startup. The orchestrator will arrange the separate macOS trial.
+
+The full wire run found two admission failures, FEAT-ERRORS-1 and FEAT-RULE-44. A listener
+waiting in `accept` could hold the last free service slot while an accepted client waited
+for it. Reserving total capacity first and assigning service slots after accept passed both
+cases. A regression test releases an idle connection and asks the next one for a local error.
+
+### KDC discovery
+
+The later BREAKER-17 demand adds one MIT FFI binding, `profile_get_boolean`. It uses the
+live profile and a writable integer inside the existing unsafe block. Listed KDCs take
+precedence. With no entry the proxy defaults to no discovery. An explicit true selects
+the `domain` crate for TCP SRV ordering and address lookup. The crate handles parsing and
+weighting. Its default fallback to the bare realm would be wrong on an empty answer. A
+sentinel port of zero keeps that fallback out of the connection list.
+
+The resolver starts its own transport tasks. The login thread owns a temporary Tokio
+runtime for discovery so that retries cannot survive the deadline or cancellation. This
+costs a runtime per DNS-backed exchange. A scripted local resolver and TCP servers test
+priority, failover, port selection, root and empty answers and expiry. Isolated child
+processes exercise the MIT settings and listed-host precedence without changing the
+test runner's environment. Opus reviewed the earlier implementation before this new rule.

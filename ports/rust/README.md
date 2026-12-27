@@ -4,10 +4,15 @@ An entry in the [port comparison](../../docs/plans/port-comparison/plan.md). It 
 the Go binary and follows the [version 2 rules](../../lab/spec/DECISIONS.md).
 
 This port is Linux only and uses MIT Kerberos through `libkrb5` (password mode only). Cache mode and
-native GSS-API are out of scope. Set a TCP-capable `kdc` entry for each realm in the Kerberos
-profile. The port prefers the last responsive KDC and tries other configured hosts on failure.
-The default port is 88. The proxy never retries a password proof at another KDC. It does not
-use UDP, DNS SRV discovery or a KDC proxy.
+native GSS-API are out of scope. List TCP-capable `kdc` entries in the Kerberos
+profile (port 88 by default). The proxy prefers the last responsive listed KDC and tries
+other listed hosts on failure. If any are listed for the realm, it skips SRV discovery.
+
+With no listed KDC, set `dns_lookup_kdc = true` in `[libdefaults]` to discover
+`_kerberos._tcp.<REALM>` using the system's DNS servers. This port defaults to `false`.
+The `domain` resolver orders targets by priority and weight. A target of `.` or no answer
+means no KDC. Resolution shares the attempt's 30 s deadline. The proxy never retries a
+password proof at another KDC. It does not use UDP for Kerberos or support KDC proxies.
 
 ## Build
 
