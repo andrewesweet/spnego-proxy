@@ -419,3 +419,56 @@ test "a lost answer still counts as the one login after a doubtful TGT" {
         g.close()?
     }
 }
+
+test "an open breaker leaves an authenticated connection alone but gates replacement and CONNECT" {
+    let cfg = test_config("")
+    for path in ["reused", "lost", "CONNECT"] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, Kdc.Scripted, Log.Live(false) } {
+            KdcScript.mood(.Works)
+            let g = guard_of("", 1)
+            let s = client_says(GET_ONE)
+            assert s.drive(cfg, false, 0) is .Token
+            assert s.token_ready(.Ok(g.token()?), cfg, 0) is .Dial(_)
+            connect_server(mut s, cfg)
+            assert g.ready()
+            assert drain(mut s.server).contains("Proxy-Authorization: Negotiate ")
+            s.server.rx.push_str(OK_ONE)
+            assert s.drive(cfg, false, 0) is .Nothing
+            assert drain(mut s.client).ends_with("one")
+
+            // Another client needs a new ticket after expiry. Its failure
+            // opens the shared breaker while this connection is idle.
+            std.sys.Clock.Test.advance(seconds(6 * KDC_HOUR + 1))
+            KdcScript.mood(.Down)
+            assert (try g.token()) is .Err(.Temporary(_))
+            assert g.breaker.circuit is .Open && !g.ready()
+            let seen = KdcScript.seen()
+            let now = std.sys.Clock.now()
+            if path == "CONNECT" {
+                s.client.rx.push_str("CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n")
+                assert s.drive(cfg, false, now) is .Token
+            } else {
+                s.client.rx.push_str(GET_TWO)
+                assert s.drive(cfg, false, now) is .Probe
+                if path == "reused" {
+                    assert s.reuse(true, cfg, now) is .Nothing
+                    let request = drain(mut s.server)
+                    assert request.starts_with("GET http://a.example/2 ")
+                    assert !request.contains("Proxy-Authorization")
+                } else {
+                    assert s.reuse(false, cfg, now) is .Token
+                }
+            }
+            if path != "reused" {
+                let refused = try g.token()
+                assert refused is .Err(.BreakerOpen(_))
+                assert s.token_ready(refused, cfg, now) is .Nothing
+                assert drain(mut s.client).starts_with("HTTP/1.1 503 ")
+            }
+            assert g.breaker.circuit is .Open
+            assert KdcScript.seen().logins == seen.logins
+            assert KdcScript.seen().tokens == seen.tokens
+            g.close()?
+        }
+    }
+}

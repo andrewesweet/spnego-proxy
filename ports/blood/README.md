@@ -236,7 +236,10 @@ TGT refused with 31 or 44 requires another login attempt before reuse,
 unless login is barred.
 
 Every token carries a new authenticator. Ordinary HTTP requests on an
-already authenticated upstream connection need no new token. An upstream 407 may
+already authenticated upstream connection need no new token. They continue
+even with expired tickets or an open breaker, without starting a refresh.
+When the connection has gone away before the request starts, the normal
+token checks apply again. A CONNECT always uses a fresh upstream connection. An upstream 407 may
 replace the service ticket at most once per `-cb-timeout`, while requests with a
 usable service ticket continue. A CONNECT that meets a 407 gets a second
 attempt with a new token. Any other request that meets a 407 gets 502 and is not
