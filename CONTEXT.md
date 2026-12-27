@@ -26,7 +26,7 @@ decisions crystallise; record decisions as ADRs under `docs/adr/`.
 - **Tunnel** — opaque bidirectional byte relay established after a
   CONNECT, with no HTTP framing. Methods: `ClientSession.tunnelViaUpstream`
   (through the upstream proxy) and `ClientSession.tunnelDirect` (noproxy);
-  the byte-pump primitive is `handleConnectTunnel` / `forwardHalf`.
+  the byte-pump primitive is `tunnel.forward`.
 
 - **Via-Upstream** — traffic routed through the SPNEGO/Kerberos-
   authenticated upstream proxy, carrying `Proxy-Authorization: Negotiate

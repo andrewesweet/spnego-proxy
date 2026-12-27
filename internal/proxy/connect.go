@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bufio"
 	"errors"
 	"io"
 	"log/slog"
@@ -177,68 +176,130 @@ func logForwardError(err error, fromAddr, toAddr net.Addr) {
 	}
 }
 
-// forwardHalf copies data from src to dst, calling CloseWrite on dst only
-// after normal EOF so the reverse direction can finish. Errors are returned
-// to forwardTunnel for full tunnel teardown. It logs the start, completion,
-// and any errors. Callers use
-// wg.Go to launch forwardHalf so the WaitGroup is managed automatically.
-// The clock is shared by both halves of the tunnel, so the idle timeout is
-// measured across the tunnel as a whole; a disabled clock turns idleCopy into
-// plain io.Copy.
-func forwardHalf(dst net.Conn, src io.Reader, srcConn net.Conn, fromAddr, toAddr net.Addr, clock *tunnelClock) error {
-	slog.Debug("forward start", "from", fromAddr, "to", toAddr)
-	defer slog.Debug("forward done", "from", fromAddr, "to", toAddr)
-	_, err := idleCopy(dst, src, srcConn, clock)
-	if err == nil {
-		err = closeWrite(dst)
-	}
-	logForwardError(err, fromAddr, toAddr)
-	return err
+// tunnelReader holds what arrived behind a message head, followed by the rest of
+// its connection.
+type tunnelReader interface {
+	io.Reader
+	Buffered() int
 }
 
-// forwardTunnel copies both directions, preserving half-close on normal EOF
-// and closing both connections if either copy fails. Reuse the existing
-// readers so payload buffered while reading HTTP headers is preserved.
-func forwardTunnel(conn, peerConn net.Conn, reqReader, peerReader *bufio.Reader, idleTimeout time.Duration) {
-	clock := newTunnelClock(idleTimeout)
-	conn = trackTunnelActivity(conn, clock)
-	peerConn = trackTunnelActivity(peerConn, clock)
-	forward := func(dst net.Conn, src *bufio.Reader, srcConn net.Conn) {
-		if err := forwardHalf(dst, src, srcConn, srcConn.RemoteAddr(), dst.RemoteAddr(), clock); err != nil {
-			for _, c := range []net.Conn{conn, peerConn} {
-				if tc, ok := c.(*upstreamTLSConn); ok {
-					_ = tc.transport.Close()
-				}
-				_ = c.Close()
-			}
+// tunnel is an open CONNECT tunnel between two connections, which it owns.
+type tunnel struct {
+	halves [2]tunnelHalf // client to server, server to client
+	clock  *tunnelClock
+	other  sync.WaitGroup
+}
+
+// tunnelHalf is one direction of a tunnel. It lives in the tunnel and not on a
+// stack, because an open tunnel is mostly idle and there may be thousands.
+type tunnelHalf struct {
+	dst, src net.Conn
+	reader   tunnelReader // reads src; nil once it is used up
+}
+
+func newTunnel(client, server net.Conn, clientReader, serverReader tunnelReader, idleTimeout time.Duration) *tunnel {
+	t := &tunnel{clock: newTunnelClock(idleTimeout)}
+	client = trackTunnelActivity(client, t.clock)
+	server = trackTunnelActivity(server, t.clock)
+	t.halves[0] = tunnelHalf{dst: server, src: client, reader: clientReader}
+	t.halves[1] = tunnelHalf{dst: client, src: server, reader: serverReader}
+	return t
+}
+
+// run copies both directions until both have ended, preserving half-close on
+// normal EOF, and closes both connections. It closes them at once if either copy
+// fails.
+func (t *tunnel) run() {
+	t.other.Go(t.forwardResponse)
+	t.forward(&t.halves[0])
+	t.other.Wait()
+	t.close()
+}
+
+func (t *tunnel) forwardResponse() { t.forward(&t.halves[1]) }
+
+func (t *tunnel) close() {
+	for i := range t.halves {
+		if tc, ok := t.halves[i].src.(*upstreamTLSConn); ok {
+			_ = tc.transport.Close()
+		}
+		_ = t.halves[i].src.Close()
+	}
+}
+
+// forward copies one direction. After normal EOF it ends the write side of the
+// destination, so that the reverse direction can finish.
+func (t *tunnel) forward(h *tunnelHalf) {
+	if debugLogging() {
+		slog.Debug("forward start", "from", h.src.RemoteAddr(), "to", h.dst.RemoteAddr())
+		defer slog.Debug("forward done", "from", h.src.RemoteAddr(), "to", h.dst.RemoteAddr())
+	}
+	err := h.copy(t.clock)
+	if err == nil {
+		err = closeWrite(h.dst)
+	}
+	if err != nil {
+		logForwardError(err, h.src.RemoteAddr(), h.dst.RemoteAddr())
+		t.close()
+	}
+}
+
+// copy forwards what the reader holds and then the rest of the connection. A
+// disabled clock turns idleCopy into plain io.Copy.
+func (h *tunnelHalf) copy(clock *tunnelClock) error {
+	sockets := newSocketCopier(h.dst, h.src, clock)
+	if sockets == nil {
+		_, err := idleCopy(h.dst, h.reader, h.src, clock)
+		return err
+	}
+	if err := h.drainReader(); err != nil {
+		return err
+	}
+	return sockets.copy()
+}
+
+// drainReader writes the bytes that the reader holds, and drops it.
+func (h *tunnelHalf) drainReader() error {
+	reader := h.reader
+	h.reader = nil
+	if reader.Buffered() == 0 {
+		return nil
+	}
+	bufp := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufp)
+	for reader.Buffered() > 0 {
+		n, err := reader.Read((*bufp)[:min(len(*bufp), reader.Buffered())])
+		if err != nil {
+			return err
+		}
+		if _, err := h.dst.Write((*bufp)[:n]); err != nil {
+			return err
 		}
 	}
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		forward(peerConn, reqReader, conn)
-	})
-	wg.Go(func() {
-		forward(conn, peerReader, peerConn)
-	})
-	wg.Wait()
+	return nil
+}
+
+// forwardTunnel runs a tunnel between the two connections.
+func forwardTunnel(conn, peerConn net.Conn, reqReader, peerReader tunnelReader, idleTimeout time.Duration) {
+	newTunnel(conn, peerConn, reqReader, peerReader, idleTimeout).run()
 }
 
 // handleConnectTunnel manages the CONNECT tunnel lifecycle per RFC 9110 §9.3.6.
 // It reads the upstream response before forwarding any client payload (D6),
-// relays the response to the client (D7), and then starts bidirectional
-// forwarding only after a 2xx is confirmed.
-func handleConnectTunnel(conn, proxyConn net.Conn, reqReader *bufio.Reader, req *http.Request, pseudonym, clientAddr string, idleTimeout, responseTimeout time.Duration) {
-	upstreamReader := newHeadReader(newResponseConn(proxyConn, responseTimeout))
+// relays the response to the client (D7), and returns the tunnel to run only
+// after a 2xx is confirmed. Without a tunnel the caller keeps proxyConn.
+func handleConnectTunnel(conn net.Conn, server *responseConn, reqReader, upstreamReader *headReader, req *http.Request, pseudonym, clientAddr string, idleTimeout time.Duration) *tunnel {
+	proxyConn := server.Conn
 	resp, clientErr, err := readThroughInterim(conn, req, func() (*http.Response, error) { //nolint:bodyclose // S3: resp.Body is the raw tunnel stream; closing it would shut down the TCP connection we forward below.
 		return readUpstreamResponse(upstreamReader, req, pseudonym)
 	}, nil)
 	if clientErr != nil {
 		logForwardError(clientErr, proxyConn.RemoteAddr(), conn.RemoteAddr())
-		return
+		return nil
 	}
 	if err != nil {
 		handleUpstreamResponseError(conn, proxyConn, req, err, clientAddr)
-		return
+		return nil
 	}
 
 	// D7 (RFC 9110 §9.3.6): relay the upstream's actual response to the
@@ -249,11 +310,11 @@ func handleConnectTunnel(conn, proxyConn net.Conn, reqReader *bufio.Reader, req 
 		// Non-2xx is terminal, so Content-Length/Connection are fine.
 		// Connection is cleaned up by deferred conn.Close() in
 		// handleClient (D5).
-		if err := relayResponse(conn, resp); err != nil {
+		if err := relayResponse(conn, resp, server); err != nil {
 			logForwardError(err, proxyConn.RemoteAddr(), conn.RemoteAddr())
 		}
 		slog.Debug("upstream rejected CONNECT", "status", resp.StatusCode, "client_addr", clientAddr)
-		return
+		return nil
 	}
 
 	// For 2xx CONNECT responses, write a raw status line instead of using
@@ -262,13 +323,17 @@ func handleConnectTunnel(conn, proxyConn net.Conn, reqReader *bufio.Reader, req 
 	// the TLS handshake through the tunnel can begin.
 	if err := writeConnectOK(conn, resp); err != nil {
 		logForwardError(err, proxyConn.RemoteAddr(), conn.RemoteAddr())
-		return
+		return nil
 	}
 
-	// From here on only -idle-timeout applies.
-	upstreamReader.src.conn = proxyConn
-	_ = proxyConn.SetReadDeadline(time.Time{})
-
 	slog.Debug("CONNECT tunnel established", "client_addr", clientAddr, "upstream_addr", proxyConn.RemoteAddr())
-	forwardTunnel(conn, proxyConn, reqReader, upstreamReader.Reader, idleTimeout)
+	return newUpstreamTunnel(conn, server, reqReader, upstreamReader, idleTimeout)
+}
+
+// newUpstreamTunnel returns a tunnel over the connection of server, on which
+// from now on only the idle timeout applies.
+func newUpstreamTunnel(conn net.Conn, server *responseConn, reqReader, upstreamReader *headReader, idleTimeout time.Duration) *tunnel {
+	upstreamReader.src.conn = server.Conn
+	_ = server.SetReadDeadline(time.Time{})
+	return newTunnel(conn, server.Conn, reqReader, upstreamReader, idleTimeout)
 }
