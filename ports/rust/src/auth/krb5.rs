@@ -10,7 +10,6 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 use std::ptr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,7 +21,9 @@ use super::password::{Login, LoginError, Proof, Tickets, refresh_deadline};
 use super::{Lent, Mint};
 
 mod discovery;
+mod stamp;
 use discovery::Kdcs;
+use stamp::Clock;
 
 /// Types and functions as the C headers declare them on 64-bit Linux.
 mod ffi {
@@ -370,7 +371,8 @@ impl Context {
 
     /// MIT can adjust the exchange clock to the KDC. Compare each new grant
     /// with the local clock before storing a TGT or using a service ticket.
-    fn check_start(&self, times: ffi::TicketTimes) -> Result<(), LoginError> {
+    /// The tolerance is for its start only and never extends its end.
+    fn check_times(&self, times: ffi::TicketTimes) -> Result<(), LoginError> {
         let mut profile = ptr::null_mut();
         let mut skew = 0;
         // SAFETY: the profile belongs to this live context. The strings are
@@ -397,12 +399,7 @@ impl Context {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        if !within_skew(times, now, skew.cast_unsigned()) {
-            return Err(LoginError::Failed(
-                "ticket start time outside configured clockskew".into(),
-            ));
-        }
-        Ok(())
+        check_grant(times, now, skew.cast_unsigned()).map_err(|e| LoginError::Failed(e.into()))
     }
 
     /// MIT builds and checks every message. We own the transport so that it can
@@ -729,6 +726,7 @@ impl Cache {
         &self,
         client: &Principal,
         service: &Principal,
+        clock: &Arc<Clock>,
         deadline: Instant,
     ) -> Result<Ticket, LoginError> {
         const NO_STORE: i32 = 8;
@@ -750,8 +748,8 @@ impl Cache {
         // SAFETY: tgs is complete and creds has the krb5_creds layout and owns the copy.
         let code = unsafe { ffi::krb5_tkt_creds_get_creds(context.0, tgs.0, &raw mut creds.0) };
         context.check(code)?;
-        context.check_start(creds.0.times)?;
-        Ok(Ticket(creds))
+        context.check_times(creds.0.times)?;
+        Ok(Ticket(creds, Arc::clone(clock)))
     }
 }
 
@@ -764,7 +762,7 @@ impl Drop for Cache {
 }
 
 /// A service ticket with its session key.
-struct Ticket(Creds);
+struct Ticket(Creds, Arc<Clock>);
 
 // SAFETY: the service credential owns the only reference to its separate context. Its
 // methods never give out a reference to it and a mutex serialises all calls.
@@ -780,19 +778,10 @@ impl Ticket {
         let context = &self.0.1;
         // Assign the authenticator time ourselves. MIT normally guards only consecutive
         // timestamps, which is insufficient when the wall clock moves backwards.
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let time = next_time(now);
+        let (second, micros) = self.1.stamp();
         // SAFETY: only this token uses this context. MIT's fixed clock is set anew per AP-REQ.
         context.check(unsafe {
-            ffi::krb5_set_debugging_time(
-                context.0,
-                u32::try_from(time.as_secs())
-                    .unwrap_or(u32::MAX)
-                    .cast_signed(),
-                time.subsec_micros().cast_signed(),
-            )
+            ffi::krb5_set_debugging_time(context.0, second.cast_signed(), micros.cast_signed())
         })?;
         let mut raw = ptr::null_mut();
         // SAFETY: the context is live and `raw` can hold the result.
@@ -829,17 +818,6 @@ impl Ticket {
         }
         Ok(out)
     }
-}
-
-fn next_time(now: Duration) -> Duration {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let micros = u64::try_from(now.as_micros()).unwrap_or_default();
-    let last = LAST
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
-            Some(micros.max(t + 1))
-        })
-        .unwrap();
-    Duration::from_micros(micros.max(last + 1))
 }
 
 impl Mint for Ticket {
@@ -921,6 +899,7 @@ pub struct Kerberos {
     client: CString,
     service: CString,
     host: CString,
+    clock: Arc<Clock>,
 }
 
 impl Kerberos {
@@ -938,7 +917,15 @@ impl Kerberos {
             client: text(&format!("{user}@{realm}"))?,
             service: text(service)?,
             host: text(host)?,
+            clock: Arc::new(Clock::new(SystemTime::now)),
         })
+    }
+
+    /// Takes the time in tokens from another clock, which a test can set back.
+    #[must_use]
+    pub fn with_clock(mut self, now: fn() -> SystemTime) -> Self {
+        self.clock = Arc::new(Clock::new(now));
+        self
     }
 
     /// Checks that libkrb5 can read its configuration.
@@ -1003,12 +990,13 @@ impl Login for Kerberos {
         })?;
 
         let times = creds.0.times;
-        context.check_start(times)?;
+        context.check_times(times)?;
         let refresh_at = refresh_deadline(timestamp(times.auth), timestamp(times.end));
         Ok(KerberosTickets {
             cache: Cache::holding(&mut creds, &client)?,
             service: context.service(&self.service, &self.host)?,
             client,
+            clock: Arc::clone(&self.clock),
             ticket: None,
             refresh_at,
             expires: timestamp(times.end),
@@ -1016,14 +1004,20 @@ impl Login for Kerberos {
     }
 }
 
-fn within_skew(times: ffi::TicketTimes, now: u64, skew: u32) -> bool {
+fn check_grant(times: ffi::TicketTimes, now: u64, skew: u32) -> Result<(), &'static str> {
     // A ticket without a separate start time starts at authentication.
     let start = if times.start == 0 {
         times.auth
     } else {
         times.start
     };
-    now.abs_diff(u64::from(start.cast_unsigned())) <= u64::from(skew)
+    if now.abs_diff(u64::from(start.cast_unsigned())) > u64::from(skew) {
+        return Err("ticket start time outside configured clockskew");
+    }
+    if u64::from(times.end.cast_unsigned()) <= now {
+        return Err("ticket has already expired");
+    }
+    Ok(())
 }
 
 /// libkrb5 keeps times in 32 bits and reads them as unsigned, which lasts until 2106.
@@ -1035,6 +1029,7 @@ pub struct KerberosTickets {
     cache: Cache,
     client: Principal,
     service: Principal,
+    clock: Arc<Clock>,
     ticket: Option<Lent>,
     refresh_at: SystemTime,
     expires: SystemTime,
@@ -1049,10 +1044,10 @@ impl Tickets for KerberosTickets {
     }
 
     fn token(&mut self, deadline: Instant) -> Result<Vec<u8>, LoginError> {
-        let mut ticket = self.cache.ticket(&self.client, &self.service, deadline)?;
-        if !ticket.usable() {
-            return Err(LoginError::Failed("service ticket expired".into()));
-        }
+        let mut ticket = self
+            .cache
+            .ticket(&self.client, &self.service, &self.clock, deadline)?;
+        // Hold it only once its session key has made a token.
         let token = first_token(ticket.request()?.bytes());
         self.ticket = Some(Arc::new(Mutex::new(ticket)));
         Ok(token)
@@ -1071,8 +1066,10 @@ mod tests {
     fn ticket_start_uses_local_time_in_both_directions() {
         let mut times = ffi::TicketTimes {
             auth: 1000,
+            end: 9000,
             ..Default::default()
         };
+        let within_skew = |times, now, skew| check_grant(times, now, skew).is_ok();
         for now in [910, 1090] {
             assert!(!within_skew(times, now, 5));
             assert!(within_skew(times, now, 180));
@@ -1082,6 +1079,10 @@ mod tests {
         assert!(within_skew(times, 5005, 5));
         assert!(!within_skew(times, 4994, 5));
         assert!(!within_skew(times, 1000, 5));
+        // The tolerance does not extend the end.
+        times.end = 5010;
+        assert!(within_skew(times, 5009, 300));
+        assert!(!within_skew(times, 5010, 300));
     }
 
     #[tokio::test]
@@ -1118,14 +1119,6 @@ mod tests {
             [7]
         );
         reply.await.unwrap();
-    }
-
-    #[test]
-    fn authenticator_times_stay_distinct_across_a_backwards_step() {
-        let before = next_time(Duration::from_secs(42));
-        let after = next_time(Duration::from_secs(20));
-        assert!(after > before);
-        assert!(next_time(Duration::from_secs(42)) > after);
     }
 
     #[test]
