@@ -306,8 +306,11 @@ A second 407 becomes 502 with `received-status=407`. Other methods get that
 502 immediately and are never replayed.
 
 The first timeout wins. Each connection attempt has one `-dial-timeout`
-(default 30 seconds) for DNS, TCP and TLS together. When setup expires
-the client gets 504. The `Proxy-Status` error identifies the unfinished step.
+(default 30 seconds) for DNS, TCP and TLS together. With both IPv4 and
+IPv6 addresses, the proxy tries both families in parallel after lookup.
+Either address can win. The other server may see a connection close
+without a request. When setup expires the client gets 504. The
+`Proxy-Status` error identifies the unfinished step.
 
 | Step | Error |
 | --- | --- |
@@ -411,7 +414,8 @@ give way to the next server before a password proof has been sent.
 
 In password mode, set `default_tkt_enctypes` for login requests and
 `default_tgs_enctypes` for service ticket requests in `[libdefaults]`.
-Each list keeps the supported types in the order you give them. If
+Separate names with spaces. Commas are not separators. Each list
+keeps the supported types in the order you give them. If
 either list has no supported type, the proxy names the setting and
 exits with status 1 before reading the password or contacting a KDC.
 
@@ -424,7 +428,8 @@ The proxy uses the service host to look up `[domain_realm]` without
 regard to case. An exact host takes precedence over the longest matching
 domain suffix. The login realm stays as given by `-realm`. The
 `clockskew` tolerance applies to new ticket start times and never
-extends a ticket's expiry.
+extends a ticket's expiry. If the KDC accepted the password proof,
+rejecting the ticket locally for clock skew does not use up a password try.
 
 - Ensure `krb5.conf` is read-only and owned by root or the service account.
 - `KRB5_CONFIG` and `KRB5CCNAME` environment variables affect authentication
