@@ -233,7 +233,7 @@ func Referee(ctx context.Context, t *RefereeTable, opts RefereeOptions) ([]Rulin
 		time.Sleep(20 * time.Millisecond)
 		wg.Go(func() {
 			defer func() { <-slots }()
-			j.ruling.Result = j.run.Judge(ctx, &CaseContext{Bin: j.bin, KDC: shared})
+			j.ruling.Result = j.run.Judge(ctx, &CaseContext{Bin: j.bin, executable: opts.Binary, KDC: shared})
 			rulings[i] = j.ruling
 			if opts.Report != nil {
 				mu.Lock()

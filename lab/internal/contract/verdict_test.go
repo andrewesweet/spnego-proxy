@@ -57,7 +57,7 @@ func TestFailureOnSlowMachine(t *testing.T) {
 		{"failure on last try", []error{void, void, fault}, VerdictNotMeasured, 3},
 		{"pass then failure after no measurement", []error{void, fault, nil}, VerdictNotMeasured, 3},
 		{"unmeasured wire error", []error{errors.Join(fault, notMeasured("wrong stimulus: %w", wireFailure("403"))), nil, nil}, VerdictPass, 3},
-		{"cooldown may have expired", []error{breakerRefusal(&Message{StatusCode: 200}, nil, 0, "open"), nil, nil}, VerdictPass, 3},
+		{"cooldown may have expired", []error{(&CaseContext{}).breakerRefusal(&Message{StatusCode: 200}, nil, 0, "open", 0), nil, nil}, VerdictPass, 3},
 		{"fails twice", []error{fault, fault}, VerdictFail, 2},
 		{"fails once", []error{fault, nil, nil}, VerdictPass, 3},
 		{"two of three", []error{fault, nil, fault}, VerdictFail, 3},
@@ -80,7 +80,7 @@ func TestFailureOnSlowMachine(t *testing.T) {
 // must not hide an intermittent error that was already on the wire.
 func TestRefusalDuringStall(t *testing.T) {
 	m := &Message{StatusCode: 403}
-	failure := breakerRefusal(m, nil, 0, "client that stays")
+	failure := (&CaseContext{}).breakerRefusal(m, nil, 0, "client that stays", 0)
 	runs := 0
 	res := repeat(t.Context(), func() (time.Duration, error) {
 		runs++

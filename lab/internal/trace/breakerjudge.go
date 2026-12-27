@@ -44,6 +44,7 @@ type lifeRecording struct {
 	out      [maxClients]string
 	known    []string // differences that may explain it
 	items    []item
+	rows     bool // compare the observed refusal rows as well as the order
 }
 
 // values are the names of the passwords in Breaker.tla, whose file holds P at first.
@@ -78,6 +79,7 @@ func abstractLife(rec *Record) lifeRecording {
 		from      int64 // the exchange that granted its ticket
 	}
 	fates := map[int64]fate{}
+	rows := map[int64]string{}
 	ups := map[int64][]sending{}
 	last, bodies := "", map[string]bool{}
 	read := map[int64]bool{}
@@ -152,6 +154,13 @@ func abstractLife(rec *Record) lifeRecording {
 				fates[i] = fate{"none", 0}
 			default:
 				fates[i] = fate{"refused", t}
+				if e.Num == 500 || e.Num == 503 {
+					h, _, _ := finalAnswer(e.Text)
+					retry, _ := strconv.ParseUint(h.fields.Get("Retry-After"), 10, 31)
+					// Longer than any possible wait, and small enough for TLC.
+					rows[i] = fmt.Sprintf(", status |-> %d, retry |-> %d", e.Num, min(retry, 100))
+					out.rows = true
+				}
 				out.items = append(out.items, item{t, "refused", i, "", n})
 			}
 		}
@@ -167,7 +176,7 @@ func abstractLife(rec *Record) lifeRecording {
 	}
 	for client, i := range number {
 		if f := fates[client]; f.kind != "" {
-			out.out[i-1] = fmt.Sprintf(`[k |-> %q, t |-> %d]`, f.kind, f.t)
+			out.out[i-1] = fmt.Sprintf(`[k |-> %q, t |-> %d%s]`, f.kind, f.t, rows[client])
 		}
 		for _, u := range ups[client] {
 			out.up[i-1] = append(out.up[i-1], fmt.Sprintf(`[t |-> %d, no |-> %s, at |-> %d, from |-> %d]`, u.t, yes(u.denied != 0), u.denied, u.from))
@@ -198,8 +207,8 @@ func (r lifeRecording) tla() string {
 	for _, id := range r.known {
 		known = append(known, strconv.Quote(id))
 	}
-	return fmt.Sprintf("[known |-> {%s}, last |-> %d, conn |-> %d, arr |-> <<%s>>,\n  evs |-> %s,\n  files |-> %s,\n  down |-> %s,\n  ex |-> %s,\n  up |-> %s,\n  out |-> %s]",
-		strings.Join(known, ","), r.last, r.conn, strings.Trim(strings.ReplaceAll(fmt.Sprint(r.arr), " ", ","), "[]"),
+	return fmt.Sprintf("[rows |-> %s, known |-> {%s}, last |-> %d, conn |-> %d, arr |-> <<%s>>,\n  evs |-> %s,\n  files |-> %s,\n  down |-> %s,\n  ex |-> %s,\n  up |-> %s,\n  out |-> %s]",
+		yes(r.rows), strings.Join(known, ","), r.last, r.conn, strings.Trim(strings.ReplaceAll(fmt.Sprint(r.arr), " ", ","), "[]"),
 		list(r.evs), list(r.files), list(r.down), list(r.ex), list(ups), list(r.out[:]))
 }
 
@@ -217,7 +226,6 @@ CONSTANTS
   Horizon = 0
   Span = "shared"
   Fixed = FALSE
-  Release = TRUE
   Mode = "password"
   Live = FALSE
   Fault = "none"
@@ -424,6 +432,7 @@ func JudgeBreaker(ctx context.Context, tlc *TLC, recs []*Record, known []Differe
 		known [][]string
 		owner []int
 		got   []explained
+		wrong map[int]bool
 	}
 	groups := map[lifeGroup]*lives{}
 	longest := patience(recs)
@@ -472,7 +481,34 @@ func JudgeBreaker(ctx context.Context, tlc *TLC, recs []*Record, known []Differe
 		wg.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			got, err := tlc.ExplainLives(ctx, key, last, g.recs, g.known)
+			// Judge order even when the old status is the first thing on
+			// the wire. Only a recording with the right order can establish
+			// which causes and waits are possible.
+			order := slices.Clone(g.recs)
+			for i := range order {
+				order[i].rows = false
+			}
+			got, err := tlc.ExplainLives(ctx, key, last, order, g.known)
+			if err == nil {
+				var check []lifeRecording
+				var owners []int
+				for i, r := range g.recs {
+					if !r.rows || !got[i].accepted() {
+						continue
+					}
+					r.known = got[i].Used
+					check = append(check, r)
+					owners = append(owners, i)
+				}
+				if len(check) > 0 {
+					var rows []explained
+					rows, err = tlc.explainLives(ctx, key, last, check)
+					g.wrong = map[int]bool{}
+					for i, reply := range rows {
+						g.wrong[owners[i]] = !reply.accepted()
+					}
+				}
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			g.got = got
@@ -488,6 +524,10 @@ func JudgeBreaker(ctx context.Context, tlc *TLC, recs []*Record, known []Differe
 	for _, g := range groups {
 		for k, rec := range g.recs {
 			j := out[g.owner[k]]
+			if g.wrong[k] {
+				j.add(Finding{Rule: "BREAKER-13", Verdict: Rejected, Text: "no possible attempt gives these statuses and Retry-After values"})
+				j.Verdict, j.Layer = Rejected, "order"
+			}
 			if g.got[k].accepted() {
 				slices.Sort(g.got[k].Used)
 				j.also(g.got[k].Used)
@@ -974,23 +1014,31 @@ func refusalText(e Event, met407, late bool) []Finding {
 	h, _, _ := finalAnswer(e.Text)
 	if h.status/100 != 5 {
 		bad("BREAKER-12", fmt.Sprintf("a missing credential is answered with %d", h.status))
-	} else if h.status != 502 && !late {
-		bad("BREAKER-13", fmt.Sprintf("a missing credential is a %d, not a 502", h.status))
 	}
 	if len(h.fields.Values("Proxy-Authenticate")) != 0 {
 		bad("BREAKER-12", "the client is asked to authenticate")
 	}
 	p := h.proxyStatus()
-	if p.cause == "" {
-		bad("BREAKER-13", "a refusal has no Proxy-Status with an error")
-	} else if p.cause != "proxy_internal_error" {
-		bad("BREAKER-13", "the error is not proxy_internal_error: "+p.last)
+	kind := "proxy_internal_error"
+	if !met407 && !late && h.status == 500 {
+		kind = "proxy_configuration_error"
 	}
-	if !late && (met407 && p.received != "407" || !met407 && p.received != "") {
+	switch {
+	case late && h.status != 504, !late && met407 && h.status != 502, !late && !met407 && h.status != 500 && h.status != 503:
+		bad("BREAKER-13", fmt.Sprintf("wrong refusal status %d", h.status))
+	case p.cause != kind || len(p.before) != 0:
+		bad("BREAKER-13", "want one Proxy-Status with error="+kind+", got "+p.last)
+	case !late && (met407 && p.received != "407" || !met407 && p.received != ""):
 		bad("BREAKER-13", "the error is wrong about a 407: "+p.last)
 	}
-	if len(h.fields.Values("Retry-After")) != 0 {
-		bad("BREAKER-13", "the refusal has a Retry-After field")
+	retry := h.fields.Values("Retry-After")
+	if h.status == 503 && !met407 && !late {
+		n, err := strconv.ParseUint(h.fields.Get("Retry-After"), 10, 63)
+		if len(retry) != 1 || err != nil || n == 0 {
+			bad("BREAKER-13", "a 503 needs one positive Retry-After in seconds")
+		}
+	} else if len(retry) != 0 {
+		bad("BREAKER-13", "unexpected Retry-After")
 	}
 	return append(out, markers(e)...)
 }

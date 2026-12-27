@@ -956,8 +956,8 @@ func runLog5(ctx context.Context, cc *CaseContext) error {
 		if err != nil {
 			return err
 		}
-		if m.StatusCode != 502 || string(m.Body) != credentialErrBody {
-			return fmt.Errorf("trip attempt %d: want 502 credential body, got %d %q", i+1, m.StatusCode, string(m.Body))
+		if err := cc.refused(m, "marked password", 500, 0, credentialErrBody); err != nil {
+			return err
 		}
 	}
 	time.Sleep(350 * time.Millisecond)

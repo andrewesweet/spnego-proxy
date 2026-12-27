@@ -23,6 +23,9 @@ func TestRefusalParameters(t *testing.T) {
 		{good + ", spnego-proxy; error=connection_refused", false, false},
 	} {
 		e := says(ms, 502, "Proxy-Status: spnego-proxy; "+c.params)
+		if !c.denied {
+			e = says(ms, 503, "Retry-After: 1\r\nProxy-Status: spnego-proxy; "+c.params)
+		}
 		if fs := refusalText(e, c.denied, false); (len(fs) == 0) != c.ok {
 			t.Errorf("%s (407 %v): %v", c.params, c.denied, fs)
 		}
@@ -83,19 +86,19 @@ func TestRepeatedGrantIsNotAReplacement(t *testing.T) {
 }
 
 func TestBreakerResponseFraming(t *testing.T) {
-	const head = "HTTP/1.1 502 Refused\r\nProxy-Status: p; error=proxy_internal_error\r\n"
+	const head = "HTTP/1.1 500 Refused\r\nProxy-Status: p; error=proxy_configuration_error\r\n"
 	const interim = "HTTP/1.1 103 Hints\r\nX-Info: alice\r\n\r\n"
 	const chunks = head + "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Info: public\r\n\r\n"
 	if !complete([]byte(chunks)) || complete([]byte(chunks[:len(chunks)-1])) {
 		t.Error("must stop at the end of the trailers")
 	}
-	e := Event{Conn: "c1", Num: 502, Kind: EvHead, Text: interim + head + "Content-Length: 0\r\n\r\n"}
+	e := Event{Conn: "c1", Num: 500, Kind: EvHead, Text: interim + head + "Content-Length: 0\r\n\r\n"}
 	if fs := refusalText(e, false, false); len(fs) != 1 || fs[0].Rule != "BREAKER-14" {
 		t.Errorf("interim field: %v", fs)
 	}
 	e.Text = head + "X-Lab: 1\r\nContent-Length: 5\r\n\r\nalice"
 	if fromLab(e) {
-		t.Error("the lab did not send a 502")
+		t.Error("the lab did not send a 500")
 	}
 }
 
@@ -123,7 +126,7 @@ func TestSlowBodyCannotHideEarly504(t *testing.T) {
 
 func TestForbiddenRefusalFields(t *testing.T) {
 	for field, rule := range map[string]string{"Proxy-Authenticate": "BREAKER-12", "Retry-After": "BREAKER-13"} {
-		e := says(ms, 502, "Proxy-Status: spnego-proxy; error=proxy_internal_error\r\n"+field+":\r\n"+field+": 1")
+		e := says(ms, 500, "Proxy-Status: spnego-proxy; error=proxy_configuration_error\r\n"+field+":\r\n"+field+": 1")
 		if fs := refusalText(e, false, false); len(fs) != 1 || fs[0].Rule != rule {
 			t.Errorf("%s: %v", field, fs)
 		}

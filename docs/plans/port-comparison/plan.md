@@ -266,8 +266,8 @@ route. `lab conform -c rust -slice c` checks everything due by slice c.
 | Slice | Builds | Required rules |
 |---|---|---|
 | a | flags, exit codes, JSON logs, password login, one token per upstream connection, CONNECT | 17 wire |
-| b | HTTP/1.1 framing, keep-alive, reuse of the upstream connection | 21 wire |
-| c | forwarding: `Via`, hop-by-hop fields, interim responses, `Max-Forwards` | 26 wire |
+| b | HTTP/1.1 framing, keep-alive, reuse of the upstream connection | 25 wire |
+| c | forwarding: `Via`, hop-by-hop fields, interim responses, `Max-Forwards` | 29 wire |
 | d | direct route, client allowlist | 13 wire, 3 native |
 | e | circuit breaker, rejected-password latch, upstream TLS, idle and response timeouts | 14 wire, 5 native |
 

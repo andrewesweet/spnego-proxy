@@ -275,7 +275,7 @@ func (r *Rig) start(ctx context.Context, key string, s *Scenario) (*rig, func(),
 	}
 	if s.Mode == "direct" {
 		args = append(args, "-noproxy", "*", "-connect-ports", "*")
-	} else if s.Far == "accept" || s.Far == "badcert" || s.Far == "nottls" || s.Far == "hang" {
+	} else if s.Far == "accept" || s.Far == "alert" || s.Far == "badcert" || s.Far == "nottls" || s.Far == "hang" {
 		ln, err := listen(false)
 		if err != nil {
 			return nil, stop, err
@@ -298,8 +298,8 @@ func (r *Rig) start(ctx context.Context, key string, s *Scenario) (*rig, func(),
 	args = append(args, r.opt.Args...)
 	if g.upstream != nil {
 		switch s.Far {
-		case "hang", "nottls":
-			go g.neverTLS(s.Far == "hang")
+		case "hang", "nottls", "alert":
+			go g.neverTLS(s.Far)
 		default:
 			go g.serve()
 		}

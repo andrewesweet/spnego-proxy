@@ -91,7 +91,7 @@ var faults = map[string]string{
 	"count-refusals":     "BREAKER-8, 9: a refusal is a failure",
 	"old-service":        "BREAKER-10: keeps the old service ticket when a new one is granted",
 	"same-authenticator": "BREAKER-11: sends one token with every request",
-	"retry-after":        "BREAKER-13: answers with 503 and Retry-After, which is for the next major version",
+	"retry-after":        "BREAKER-13: sets Retry-After to zero",
 	"no-proof-limit":     "BREAKER-15: nothing limits the proofs",
 	"prove-again":        "BREAKER-4: makes a second proof when the KDC does not answer the first",
 	"refund-lost":        "BREAKER-15: a proof without an answer does not count",
@@ -122,7 +122,7 @@ const (
 )
 
 type config struct {
-	addr, proxy, noproxy, ports, ca, fault, variant string
+	addr, allow, proxy, noproxy, ports, ca, fault, variant string
 
 	useTLS                          bool
 	dial, response, idle, drainTime time.Duration
@@ -139,9 +139,10 @@ type server struct {
 	busy sync.WaitGroup
 	cuts sync.Map // clients whose refusal is not whole yet
 
-	tunnels sync.Map // the open ones, by exchange
-	places  chan struct{}
-	log     *slog.Logger
+	tunnels       sync.Map // the open ones, by exchange
+	places, slots chan struct{}
+	turned        atomic.Bool // for the full-next fault
+	log           *slog.Logger
 }
 
 func main() {
@@ -158,7 +159,8 @@ func main() {
 	fs.DurationVar(&c.idle, "idle-timeout", 5*time.Minute, "")
 	fs.DurationVar(&c.drainTime, "drain-timeout", 30*time.Second, "")
 	fs.DurationVar(&c.setup, "tunnel-setup-timeout", 10*time.Minute, "")
-	fs.IntVar(&c.maxConns, "max-conns", 1024, "")
+	fs.StringVar(&c.allow, "allowed-ips", "", "")
+	fs.IntVar(&c.maxConns, "max-conns", 512, "")
 	fs.StringVar(&c.fault, "fault", "", "plant this fault")
 	fs.StringVar(&c.variant, "variant", "", "use this freedom of the rules")
 	fs.StringVar(&c.user, "user", "", "")
@@ -210,6 +212,11 @@ func main() {
 	s := &server{config: c, stop: make(chan struct{}), dead: make(chan struct{}), log: c.log}
 	if c.maxConns > 0 {
 		s.places = make(chan struct{}, c.maxConns)
+		q := 64
+		if c.fault == "full-extra" {
+			q++
+		}
+		s.slots = make(chan struct{}, c.maxConns+q)
 	}
 	if c.useTLS {
 		pem, err := os.ReadFile(c.ca)
@@ -232,6 +239,9 @@ func main() {
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
 		<-sigs
+		if s.fault == "full-stop-early" {
+			os.Exit(0)
+		}
 		close(s.stop)
 		_ = ln.Close()
 		if c.fault == "outlive" || c.fault == "zero-drain" && c.drainTime == 0 || c.fault == "minus-drain" && c.drainTime < 0 {
@@ -239,15 +249,28 @@ func main() {
 		}
 		time.AfterFunc(max(c.drainTime, 0), s.deadline)
 	}()
-	for s.place() {
+	for s.take() {
 		conn, err := ln.Accept()
 		if err != nil {
 			break
 		}
 		s.busy.Go(func() {
 			c := conn.(*net.TCPConn)
+			if s.slots != nil {
+				defer func() { <-s.slots }()
+			}
+			defer c.Close()
 			x := &exchange{s: s, client: &peer{raw: c, conn: c}, left: make(chan struct{}), halt: make(chan struct{})}
 			x.cond = sync.NewCond(&x.mu)
+			if s.blocked(c) && s.fault != "full-allow" {
+				x.client.r = c
+				go x.readClient()
+				x.refuse(403, "http_request_denied", "")
+				return
+			}
+			if !x.place() {
+				return
+			}
 			if s.fault == "idle-free" {
 				x.free()
 			}
@@ -256,19 +279,6 @@ func main() {
 		})
 	}
 	s.busy.Wait()
-}
-
-// place waits until a further client may be served.
-func (s *server) place() bool {
-	if s.places == nil {
-		return true
-	}
-	select {
-	case s.places <- struct{}{}:
-		return true
-	case <-s.stop:
-		return false
-	}
 }
 
 // free gives the place of a client back, once.
@@ -517,8 +527,24 @@ func (s *server) serve(x *exchange) {
 	if s.fault == "setup-early" {
 		x.admit()
 	}
+	// Stop also wakes an idle client whose place was granted just
+	// before the signal. An admitted exchange keeps its own clocks.
+	ready := make(chan struct{})
+	go func() {
+		select {
+		case <-s.stop:
+			select {
+			case <-ready:
+				return
+			default:
+			}
+			_ = c.SetReadDeadline(time.Now())
+		case <-ready:
+		}
+	}()
 	br := bufio.NewReaderSize(c, 8<<10)
 	head, err := readHead(br)
+	close(ready)
 	if err != nil {
 		return
 	}
@@ -807,11 +833,11 @@ func (x *exchange) credential(number int) bool {
 	if x.gone() {
 		return false
 	}
-	if s.fault == "retry-after" {
-		x.refuseWith(503, "proxy_internal_error", extra, "Retry-After: 2\r\n", c.why)
-		return false
+	if number > 1 {
+		x.refuseWith(502, "proxy_internal_error", extra, "", c.why)
+	} else {
+		x.missing(c)
 	}
-	x.refuseWith(502, "proxy_internal_error", extra, "", c.why)
 	return false
 }
 
@@ -857,13 +883,13 @@ func (x *exchange) get(line string, fields map[string][]string, body []byte) boo
 		}
 		defer far.close()
 		if _, err := io.WriteString(far.conn, x.plainHead(line, fields, body)+string(body)); err != nil {
-			x.refuseFor("connection_terminated")
+			x.lost(far, err)
 			return false
 		}
 		br := bufio.NewReaderSize(deadlined{far.conn, s.response}, 8<<10)
 		head, err := readHead(br)
 		if err != nil {
-			x.refuseFor("connection_terminated")
+			x.lost(far, err)
 			return false
 		}
 		answer, got := split(head)
@@ -901,11 +927,22 @@ func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 		var dns *net.DNSError
 		var t net.Error
 		switch {
+		case errors.As(err, &dns) && dns.Timeout():
+			if x.s.fault == "dns-slow-tcp" {
+				return nil, "connection_timeout"
+			}
+			return nil, "dns_timeout"
 		case errors.As(err, &dns):
+			if x.s.fault == "dns-as-tcp" {
+				return nil, "connection_refused"
+			}
 			return nil, "dns_error"
 		case errors.As(err, &t) && t.Timeout():
 			return nil, "connection_timeout"
 		case errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.ECONNRESET): // the second right after the handshake
+			return nil, "connection_refused"
+		}
+		if x.s.fault == "route-as-tcp" {
 			return nil, "connection_refused"
 		}
 		return nil, "destination_ip_unroutable"
@@ -939,7 +976,15 @@ func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 			case errors.As(err, &t) && t.Timeout():
 				return nil, "connection_timeout"
 			}
-			return nil, "connection_refused" // until the next major version
+			if x.s.variant == "tls-choices" {
+				switch {
+				case errors.Is(err, io.EOF) && !below.eof.Load():
+					return nil, "tls_alert_received"
+				case strings.Contains(err.Error(), "failed to parse certificate"):
+					return nil, "tls_certificate_error"
+				}
+			}
+			return nil, x.tlsError(err, true)
 		}
 		_ = raw.SetDeadline(time.Time{})
 		p.conn, p.below = tc, below
@@ -1015,7 +1060,7 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 		x.mu.Unlock()
 	}
 	if _, err := io.WriteString(far.conn, req); err != nil {
-		x.refuseFor("connection_terminated")
+		x.lost(far, err)
 		return false
 	}
 	br := bufio.NewReaderSize(deadlined{far.conn, s.response}, 8<<10)
@@ -1029,7 +1074,7 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 			case s.fault == "lost-retry" && number == 1:
 				return true
 			default:
-				x.refuseFor("connection_terminated")
+				x.lost(far, err)
 			}
 			return false
 		}
@@ -1112,7 +1157,11 @@ func (x *exchange) refuseFor(cause string) {
 		status = 504
 	}
 	x.settle()
-	x.refuse(status, cause, "")
+	extra := ""
+	if cause == "tls_alert_received" && x.s.variant == "tls-details" {
+		extra = `; alert-message="TLS alert"`
+	}
+	x.refuse(status, cause, extra)
 }
 
 // refuse answers with an error of the proxy's own.
@@ -1121,7 +1170,7 @@ func (x *exchange) refuse(status int, cause, extra string) {
 }
 
 func (x *exchange) refuseWith(status int, cause, extra, field, why string) {
-	if x.s.fault == "challenge-client" && cause == "proxy_internal_error" {
+	if x.s.fault == "challenge-client" && (cause == "proxy_internal_error" || cause == "proxy_configuration_error") {
 		field += "Proxy-Authenticate: Negotiate\r\n"
 	}
 	body := say(cause, why)

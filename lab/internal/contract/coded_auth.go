@@ -18,17 +18,18 @@ import (
 )
 
 const (
-	credentialErrBody  = "spnego-proxy error: proxy_internal_error\n\nKerberos credentials are expired or unavailable.\n\nSuggested action: Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status.\n"
-	negotiationErrBody = "spnego-proxy error: proxy_internal_error\n\nSPNEGO negotiation with the KDC failed.\n\nSuggested action: Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable.\n"
-	breakerErrBody     = "spnego-proxy error: proxy_internal_error\n\nToken acquisition is temporarily disabled after repeated failures (circuit breaker open).\n\nSuggested action: The proxy will automatically retry after a cooldown period. Check Kerberos credentials and the KDC. Run 'klist' to verify ticket status.\n"
-	unparseableErrBody = "spnego-proxy error: http_protocol_error\n\nThe upstream proxy sent a response that could not be parsed as valid HTTP.\n\nSuggested action: This may indicate a misconfigured upstream proxy. Contact the upstream proxy administrator.\n"
-	refusedErrBody     = "spnego-proxy error: connection_refused\n\nThe upstream proxy refused the connection.\n\nSuggested action: Verify the upstream proxy is running and listening on the configured address. Check firewall rules and network connectivity.\n"
-	timeoutErrBody     = "spnego-proxy error: connection_timeout\n\nThe proxy timed out connecting to the upstream proxy.\n\nSuggested action: Verify the upstream proxy address and that it is reachable from this host. Check for network connectivity issues or firewall rules.\n"
-	terminatedErrBody  = "spnego-proxy error: connection_terminated\n\nThe connection to the upstream proxy was lost while relaying the request.\n\nSuggested action: The upstream proxy may have closed the connection unexpectedly. Retry the request.\n"
-	httpRequestErrBody = "spnego-proxy error: http_request_error\n\nThe proxy could not read or parse the HTTP request.\n\nSuggested action: Verify the client is sending a well-formed HTTP request to the proxy.\n"
-	loopErrBody        = "spnego-proxy error: proxy_loop_detected\n\nA routing loop was detected: the request has already passed through this proxy instance.\n\nSuggested action: Check the proxy chain configuration for circular routing. The Via header in the request contains this proxy's identity.\n"
-	clientDeniedBody   = "spnego-proxy error: http_request_denied\n\nClient IP is not in the allowlist.\n\nSuggested action: Contact the proxy administrator to add your IP to the -allowed-ips list.\n"
-	forbiddenPortBody  = "spnego-proxy error: http_request_denied\n\nCONNECT to the requested port is not allowed.\n\nSuggested action: The proxy restricts CONNECT tunneling to specific ports. Contact the proxy administrator.\n"
+	credentialErrBody    = "spnego-proxy error: proxy_configuration_error\n\nKerberos credentials are expired or unavailable.\n\nSuggested action: Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status.\n"
+	negotiationErrBody   = "spnego-proxy error: proxy_configuration_error\n\nSPNEGO negotiation with the KDC failed.\n\nSuggested action: Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable.\n"
+	negotiationTemporary = "spnego-proxy error: proxy_internal_error\n\nSPNEGO negotiation with the KDC failed.\n\nSuggested action: Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable.\n"
+	breakerErrBody       = "spnego-proxy error: proxy_internal_error\n\nToken acquisition is temporarily disabled after repeated failures (circuit breaker open).\n\nSuggested action: The proxy will automatically retry after a cooldown period. Check Kerberos credentials and the KDC. Run 'klist' to verify ticket status.\n"
+	unparseableErrBody   = "spnego-proxy error: http_protocol_error\n\nThe upstream proxy sent a response that could not be parsed as valid HTTP.\n\nSuggested action: This may indicate a misconfigured upstream proxy. Contact the upstream proxy administrator.\n"
+	refusedErrBody       = "spnego-proxy error: connection_refused\n\nThe upstream proxy refused the connection.\n\nSuggested action: Verify the upstream proxy is running and listening on the configured address. Check firewall rules and network connectivity.\n"
+	timeoutErrBody       = "spnego-proxy error: connection_timeout\n\nThe proxy timed out connecting to the upstream proxy.\n\nSuggested action: Verify the upstream proxy address and that it is reachable from this host. Check for network connectivity issues or firewall rules.\n"
+	terminatedErrBody    = "spnego-proxy error: connection_terminated\n\nThe connection to the upstream proxy was lost while relaying the request.\n\nSuggested action: The upstream proxy may have closed the connection unexpectedly. Retry the request.\n"
+	httpRequestErrBody   = "spnego-proxy error: http_request_error\n\nThe proxy could not read or parse the HTTP request.\n\nSuggested action: Verify the client is sending a well-formed HTTP request to the proxy.\n"
+	loopErrBody          = "spnego-proxy error: proxy_loop_detected\n\nA routing loop was detected: the request has already passed through this proxy instance.\n\nSuggested action: Check the proxy chain configuration for circular routing. The Via header in the request contains this proxy's identity.\n"
+	clientDeniedBody     = "spnego-proxy error: http_request_denied\n\nClient IP is not in the allowlist.\n\nSuggested action: Contact the proxy administrator to add your IP to the -allowed-ips list.\n"
+	forbiddenPortBody    = "spnego-proxy error: http_request_denied\n\nCONNECT to the requested port is not allowed.\n\nSuggested action: The proxy restricts CONNECT tunneling to specific ports. Contact the proxy administrator.\n"
 )
 
 const testGET = "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
@@ -238,7 +239,7 @@ func runCredentialFailure(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if err := expectProxyError(m, 502, "proxy_internal_error", credentialErrBody); err != nil {
+	if err := cc.refused(m, "credential", 500, 0, credentialErrBody); err != nil {
 		return err
 	}
 	if len(up.Requests()) != 0 {
@@ -268,7 +269,7 @@ func runNegotiationFailure(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if err := expectProxyError(m, 502, "proxy_internal_error", negotiationErrBody); err != nil {
+	if err := cc.refused(m, "negotiation", 500, 0, negotiationErrBody); err != nil {
 		return err
 	}
 	if len(up.Requests()) != 0 {
@@ -430,7 +431,7 @@ func runLockoutAndCorrectedFile(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if err := expectProxyError(m, 502, "proxy_internal_error", credentialErrBody); err != nil {
+	if err := cc.refused(m, "credential", 500, 0, credentialErrBody); err != nil {
 		return fmt.Errorf("first wrong-password attempt: %w", err)
 	}
 	seen, err := oneLogin(relay, kdcCount{}, "the first wrong password")
@@ -443,8 +444,8 @@ func runLockoutAndCorrectedFile(ctx context.Context, cc *CaseContext) error {
 		if err != nil {
 			return err
 		}
-		if m.StatusCode != 502 || string(m.Body) != credentialErrBody {
-			return fmt.Errorf("refused attempt %d: want 502 credential body, got %d %q", i+1, m.StatusCode, string(m.Body))
+		if err := cc.refused(m, "marked password", 500, 0, credentialErrBody); err != nil {
+			return err
 		}
 	}
 	if err := silentKDC(ctx, relay, seen, "while the password is stopped"); err != nil {
@@ -458,8 +459,8 @@ func runLockoutAndCorrectedFile(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if m.StatusCode != 502 || string(m.Body) != credentialErrBody {
-		return fmt.Errorf("same password with CRLF: want credential refusal, got %d %q", m.StatusCode, string(m.Body))
+	if err := cc.refused(m, "marked password", 500, 0, credentialErrBody); err != nil {
+		return err
 	}
 	if err := silentKDC(ctx, relay, seen, "after the same password was written with CRLF"); err != nil {
 		return err
@@ -667,6 +668,7 @@ func runBreakerOpen(ctx context.Context, cc *CaseContext) error {
 	}
 	defer p.Stop()
 	var seen kdcCount
+	var opened time.Time
 	// Use a distinct wrong password for each attempt so the rejection latch
 	// (FEAT-AUTH-6) does not stop the breaker from seeing three inner failures.
 	for i := 0; i < 3; i++ {
@@ -679,19 +681,24 @@ func runBreakerOpen(ctx context.Context, cc *CaseContext) error {
 		if err != nil {
 			return err
 		}
-		if m.StatusCode != 502 || string(m.Body) != credentialErrBody {
-			return fmt.Errorf("attempt %d: want 502 credential body, got %d %q", i+1, m.StatusCode, string(m.Body))
+		if err := cc.refused(m, "marked password", 500, 0, credentialErrBody); err != nil {
+			return err
 		}
+		opened = time.Now()
 		if seen, err = oneLogin(relay, seen, fmt.Sprintf("attempt %d", i+1)); err != nil {
 			return err
 		}
+	}
+	// A different value leaves row 1 of BREAKER-13.
+	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0600); err != nil {
+		return err
 	}
 	// Fourth request while open must not reach KDC and must carry breaker body.
 	m, err := sendRequestAndRead(p.Addr, testGET)
 	if err != nil {
 		return err
 	}
-	if err := expectProxyError(m, 502, "proxy_internal_error", breakerErrBody); err != nil {
+	if err := cc.refused(m, "open", 503, time.Until(opened.Add(30*time.Second)), breakerErrBody); err != nil {
 		return fmt.Errorf("breaker-open request: %w", err)
 	}
 	return silentKDC(ctx, relay, seen, "a request while the breaker is open")
@@ -718,15 +725,19 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer p.Stop()
-	if m, err := sendRequestAndRead(p.Addr, testGET); err != nil || m.StatusCode != 502 || string(m.Body) != credentialErrBody {
-		return fmt.Errorf("trip breaker: err=%v m=%v", err, m)
+	if m, err := sendRequestAndRead(p.Addr, testGET); err != nil {
+		return err
+	} else if err := cc.refused(m, "trip breaker", 500, 0, credentialErrBody); err != nil {
+		return err
 	}
 	seen, err := oneLogin(relay, kdcCount{}, "trip breaker")
 	if err != nil {
 		return err
 	}
-	if m, err := sendRequestAndRead(p.Addr, testGET); err != nil || m.StatusCode != 502 {
-		return fmt.Errorf("open rejection: err=%v m=%v", err, m)
+	if m, err := sendRequestAndRead(p.Addr, testGET); err != nil {
+		return err
+	} else if err := cc.refused(m, "open rejection", 500, 0, credentialErrBody); err != nil {
+		return err
 	}
 	if err := silentKDC(ctx, relay, seen, "a request while the breaker is open"); err != nil {
 		return err
@@ -775,8 +786,10 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer p2.Stop()
-	if m, err := sendRequestAndRead(p2.Addr, testGET); err != nil || m.StatusCode != 502 {
-		return fmt.Errorf("second breaker trip: err=%v m=%v", err, m)
+	if m, err := sendRequestAndRead(p2.Addr, testGET); err != nil {
+		return err
+	} else if err := cc.refused(m, "second breaker trip", 500, 0, credentialErrBody); err != nil {
+		return err
 	}
 	seen = countKDC(relay2)
 	time.Sleep(2300 * time.Millisecond)
@@ -788,8 +801,8 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if m2.StatusCode != 502 || string(m2.Body) != credentialErrBody {
-		return fmt.Errorf("failing probe: want credential body, got %d %q", m2.StatusCode, string(m2.Body))
+	if err := cc.refused(m2, "marked password", 500, 0, credentialErrBody); err != nil {
+		return err
 	}
 	if seen, err = oneLogin(relay2, seen, "failing probe"); err != nil {
 		return err
@@ -798,8 +811,8 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if m3.StatusCode != 502 || string(m3.Body) != breakerErrBody {
-		return fmt.Errorf("after failing probe: want breaker open body, got %d %q", m3.StatusCode, string(m3.Body))
+	if err := cc.refused(m3, "marked password", 500, 0, credentialErrBody); err != nil {
+		return err
 	}
 	return silentKDC(ctx, relay2, seen, "a request after the failing probe")
 }
@@ -829,6 +842,7 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 	}
 	defer p.Stop()
 	var seen kdcCount
+	var opened time.Time
 	// Distinct wrong passwords keep the rejection latch from hiding failures
 	// from the breaker, as in the other breaker cases.
 	for i := 0; i < 3; i++ {
@@ -841,19 +855,24 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 		if err != nil {
 			return err
 		}
-		if m.StatusCode != 502 || string(m.Body) != credentialErrBody {
-			return fmt.Errorf("trip attempt %d: want 502 credential body, got %d %q", i+1, m.StatusCode, string(m.Body))
+		if err := cc.refused(m, "marked password", 500, 0, credentialErrBody); err != nil {
+			return err
 		}
+		opened = time.Now()
 		if seen, err = oneLogin(relay, seen, fmt.Sprintf("trip attempt %d", i+1)); err != nil {
 			return err
 		}
+	}
+	// A different value leaves row 1 of BREAKER-13.
+	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0600); err != nil {
+		return err
 	}
 	// Confirm the breaker is open before waiting for the timeout.
 	m, err := sendRequestAndRead(p.Addr, testGET)
 	if err != nil {
 		return err
 	}
-	if err := expectProxyError(m, 502, "proxy_internal_error", breakerErrBody); err != nil {
+	if err := cc.refused(m, "open", 503, time.Until(opened.Add(2*time.Second)), breakerErrBody); err != nil {
 		return fmt.Errorf("breaker-open confirmation: %w", err)
 	}
 	if err := silentKDC(ctx, relay, seen, "a request while the breaker is open"); err != nil {
@@ -888,6 +907,7 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 	start := make(chan struct{})
 	statuses := make([]int, n)
 	bodies := make([]string, n)
+
 	errs := make([]error, n)
 	var wg sync.WaitGroup
 	for i := range n {
@@ -961,8 +981,10 @@ func runBreakerProbeConcurrent(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer p.Stop()
-	if m, err := sendRequestAndRead(p.Addr, testGET); err != nil || m.StatusCode != 502 || string(m.Body) != credentialErrBody {
-		return fmt.Errorf("trip breaker: err=%v m=%v", err, m)
+	if m, err := sendRequestAndRead(p.Addr, testGET); err != nil {
+		return err
+	} else if err := cc.refused(m, "trip breaker", 500, 0, credentialErrBody); err != nil {
+		return err
 	}
 	time.Sleep(2300 * time.Millisecond)
 	seen := countKDC(relay)
@@ -971,7 +993,7 @@ func runBreakerProbeConcurrent(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	const n = 8
-	bodies := make([]string, n)
+
 	errs := make([]error, n)
 	release := make(chan struct{})
 	var wg sync.WaitGroup
@@ -983,26 +1005,13 @@ func runBreakerProbeConcurrent(ctx context.Context, cc *CaseContext) error {
 				errs[i] = err
 				return
 			}
-			bodies[i] = string(m.Body)
+			errs[i] = cc.refused(m, fmt.Sprintf("probe client %d", i), 500, 0, credentialErrBody)
 		})
 	}
 	close(release)
 	wg.Wait()
-	var probes, open int
-	for i := range n {
-		switch {
-		case errs[i] != nil:
-			return fmt.Errorf("client %d: %w", i, errs[i])
-		case bodies[i] == credentialErrBody:
-			probes++
-		case bodies[i] == breakerErrBody:
-			open++
-		}
-	}
-	// The requests that waited for the probe may be refused for its failure or
-	// for the breaker that it opened again. The KDC shows how many logins ran.
-	if probes < 1 || probes+open != n {
-		return fmt.Errorf("half-open: want %d refusals with the credential or the breaker-open body, got %d and %d", n, probes, open)
+	if err := errors.Join(errs...); err != nil {
+		return err
 	}
 	_, err = oneLogin(relay, seen, fmt.Sprintf("%d requests for one probe", n))
 	return err
@@ -1041,9 +1050,7 @@ func runBreakerBurst(ctx context.Context, cc *CaseContext) error {
 				errs[i] = err
 				return
 			}
-			if m.StatusCode != 502 {
-				errs[i] = fmt.Errorf("client %d: status want 502, got %d", i, m.StatusCode)
-			}
+			errs[i] = cc.refused(m, fmt.Sprintf("client %d", i), 500, 0, credentialErrBody)
 		}(i)
 	}
 	wg.Wait()
@@ -1052,8 +1059,8 @@ func runBreakerBurst(ctx context.Context, cc *CaseContext) error {
 			return e
 		}
 	}
-	if n := countKDC(relay).proofs; n < 1 || n > 3 {
-		return fmt.Errorf("concurrent burst: %d different proofs reached the KDC, want between 1 and the threshold of 3", n)
+	if n := countKDC(relay).proofs; n != 1 {
+		return fmt.Errorf("concurrent burst: %d different proofs reached the KDC, want one", n)
 	}
 	return nil
 }
@@ -1118,7 +1125,7 @@ func runAuthNonPreauthRetried(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if err := expectProxyError(m, 502, "proxy_internal_error", credentialErrBody); err != nil {
+	if err := cc.refused(m, "credential", 500, 0, credentialErrBody); err != nil {
 		return err
 	}
 	if err := silentKDC(ctx, relay, kdcCount{}, "a request without a password file"); err != nil {
@@ -1149,7 +1156,7 @@ func init() {
 	registerCoded(CodedCase{ID: "auth-token-valid", Catalogue: "FEAT-AUTH-1", Catches: "sends missing/malformed/non-SPNEGO token or bad Negotiate spacing", Run: runAuthTokenValid})
 	registerCoded(CodedCase{ID: "auth-get-connect-tokens", Catalogue: "FEAT-AUTH-1", Parallel: true, Catches: "sends a dummy or reused token on CONNECT, or logs in twice for GET and CONNECT", Run: runAuthGetConnectTokens})
 	registerCoded(CodedCase{ID: "tunnel-4-get-connect-tokens", Catalogue: "FEAT-TUNNEL-4", Parallel: true, Catches: "reuses GET token or upstream connection on CONNECT, or logs in twice for GET and CONNECT", Run: runAuthGetConnectTokens})
-	registerCoded(CodedCase{ID: "auth-credential-body", Catalogue: "FEAT-AUTH-2.wire", Catches: "credential failure does not return the exact 502 credential body or leaks upstream request", Run: runCredentialFailure})
+	registerCoded(CodedCase{ID: "auth-credential-body", Catalogue: "FEAT-AUTH-2.wire", Catches: "credential failure does not return the exact 500 credential body or leaks upstream request", Run: runCredentialFailure})
 	registerCoded(CodedCase{ID: "errors-credential-body", Catalogue: "FEAT-ERRORS-5", Catches: "credential failure error body/header/length wrong", Run: runCredentialFailure})
 	registerCoded(CodedCase{ID: "errors-negotiation-body", Catalogue: "FEAT-ERRORS-6", Catches: "negotiation failure error body wrong", Run: runNegotiationFailure})
 	registerCoded(CodedCase{ID: "auth-password-file", Catalogue: "FEAT-AUTH-4", Parallel: true, Catches: "accepts insecure/missing password file, rejects valid modes, mishandles trailing CR/LF, or accepts a file of more than 4096 bytes", Run: runPasswordFileHandling})
@@ -1163,7 +1170,7 @@ func init() {
 	registerCoded(CodedCase{ID: "breaker-probe", Catalogue: "FEAT-BREAKER-2.wire", Catches: "does not allow one probe after timeout, probe success does not close, failing probe does not reopen", Run: runBreakerProbe})
 	registerCoded(CodedCase{ID: "breaker-probe-concurrent", Catalogue: "FEAT-BREAKER-2.wire", Catches: "admits more than one login while half-open", Run: runBreakerProbeConcurrent})
 	registerCoded(CodedCase{ID: "breaker-probe-success-concurrent", Catalogue: "FEAT-BREAKER-2.wire", Parallel: true, Catches: "rejects or fails callers waiting on a successful half-open probe, or performs more than one probe login", Run: runBreakerProbeSuccessConcurrent})
-	registerCoded(CodedCase{ID: "breaker-concurrent-burst", Catalogue: "FEAT-BREAKER-3.wire", Catches: "concurrent burst sends more than threshold KDC logins", Run: runBreakerBurst})
+	registerCoded(CodedCase{ID: "breaker-concurrent-burst", Catalogue: "FEAT-BREAKER-3.wire", Catches: "concurrent burst sends more than one distinct proof or fails to share the refusal", Run: runBreakerBurst})
 	registerCoded(CodedCase{ID: "breaker-concurrent-probe-success", Catalogue: "FEAT-BREAKER-3.wire", Parallel: true, Catches: "rejects or fails callers waiting on a successful half-open probe, or performs more than one probe login", Run: runBreakerProbeSuccessConcurrent})
 	registerCoded(CodedCase{ID: "breaker-cli-boundaries", Catalogue: "FEAT-BREAKER-4.wire", Catches: "rejects boundary breaker values or fails to start", Run: runBreakerBoundary})
 }

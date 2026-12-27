@@ -96,7 +96,7 @@ func r2EmptyPasswordVariant(ctx context.Context, cc *CaseContext, label, content
 		if err != nil {
 			return err
 		}
-		if err := breakerRefusal(m, up, 0, fmt.Sprintf("%s request %d", label, i)); err != nil {
+		if err := cc.breakerRefusal(m, up, 0, fmt.Sprintf("%s request %d", label, i), 500); err != nil {
 			return err
 		}
 	}
@@ -414,7 +414,7 @@ func r2RetiredTGTVariant(ctx context.Context, cc *CaseContext, label string, cod
 	if err != nil {
 		return err
 	}
-	if err := breakerRefusal(m, up, 0, label+" first request"); err != nil {
+	if err := cc.breakerRefusal(m, up, 0, label+" first request", 503); err != nil {
 		return err
 	}
 	if err := sleepCtx(ctx, 150*time.Millisecond); err != nil {

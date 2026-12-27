@@ -926,7 +926,7 @@ func runStructuredFieldVectors(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		scenFailures = append(scenFailures, fmt.Sprintf("proxy_internal_error request: %v", err))
 	} else {
-		check("proxy_internal_error", m, 502, "proxy_internal_error")
+		check("proxy_configuration_error", m, 500, "proxy_configuration_error")
 	}
 
 	if len(emitted) < 6 {

@@ -3,6 +3,7 @@ package trace
 import (
 	"cmp"
 	"fmt"
+	"net"
 	"reflect"
 	"slices"
 	"testing"
@@ -42,7 +43,14 @@ func (a *tale) leave(i int64) *tale {
 }
 
 func (a *tale) refused(i int64) *tale {
-	return a.add(Event{Conn: fmt.Sprintf("c%d", i), Kind: EvHead, Num: 502, Text: "HTTP/1.1 502 Bad Gateway\r\nProxy-Status: p; error=proxy_internal_error\r\n\r\n"})
+	if a.rec.Scenario.First != "right" {
+		return a.add(Event{Conn: fmt.Sprintf("c%d", i), Kind: EvHead, Num: 500, Text: "HTTP/1.1 500 Error\r\nProxy-Status: p; error=proxy_configuration_error\r\n\r\n"})
+	}
+	return a.retry(i, 1)
+}
+
+func (a *tale) retry(i int64, seconds int) *tale {
+	return a.add(Event{Conn: fmt.Sprintf("c%d", i), Kind: EvHead, Num: 503, Text: fmt.Sprintf("HTTP/1.1 503 Error\r\nProxy-Status: p; error=proxy_internal_error\r\nRetry-After: %d\r\n\r\n", seconds)})
 }
 
 // refused407 is the refusal of a request that has met a 407.
@@ -123,7 +131,13 @@ func (a *tale) success(i int64) *tale {
 func (a *tale) lone(n int64) *tale {
 	for i := int64(1); i <= n; i++ {
 		a.arrive(i).ask("as", "25").asks(fmt.Sprint("proof right ", i)).wait(20 * ms)
-		a.add(Event{Conn: "k", Kind: EvLost, Num: a.x, Text: "nothing"}).refused(i).wait(1200 * ms)
+		a.add(Event{Conn: "k", Kind: EvLost, Num: a.x, Text: "nothing"})
+		if int(i) == a.rec.Tries {
+			a.retry(i, 5)
+		} else {
+			a.refused(i)
+		}
+		a.wait(1200 * ms)
 	}
 	return a
 }
@@ -207,13 +221,13 @@ var lives = []struct {
 		wait(11200*ms).ask("renew", "renewed")},
 	{"a second proof after the first has met no answer", "BREAKER-4", life1("right", 3).arrive(1).ask("as", "25").asks("proof right 1").wait(1200*ms).ask("as", "25").ask("proof right 2", "error").refused(1)},
 	{"another login after an accepted proof", "BREAKER-6", life1("right", 3).arrive(1).login("right", "accept").ask("as", "25").ask("tgs", "service").served(1)},
-	{"proofs without an answer, and no further one", "", life1("right", 3).tries(2).lone(2).wait(1200 * ms).arrive(3).refused(3)},
+	{"proofs without an answer, and no further one", "", life1("right", 3).tries(2).lone(2).wait(1200*ms).arrive(3).retry(3, 3)},
 	{"proofs without an answer do not count", "BREAKER-15", life1("right", 3).tries(2).lone(2).wait(1200*ms).arrive(3).login("right", "accept")},
-	{"four proofs and a pause", "", life1("right", 3).tries(2).arrive(1).login("right", "error").refused(1).wait(50*ms).arrive(2).login("right", "error").refused(2).
-		wait(1500 * ms).arrive(3).refused(3).wait(LimitZ - 200*ms).arrive(4).success(4)},
-	{"a proof too many", "BREAKER-15", life1("right", 3).tries(2).arrive(1).login("right", "error").refused(1).wait(50*ms).arrive(2).login("right", "error").refused(2).
+	{"four proofs and a pause", "", life1("right", 3).tries(2).arrive(1).login("right", "error").refused(1).wait(50*ms).arrive(2).login("right", "error").retry(2, 5).
+		wait(1500*ms).arrive(3).retry(3, 4).wait(LimitZ - 200*ms).arrive(4).success(4)},
+	{"a proof too many", "BREAKER-15", life1("right", 3).tries(2).arrive(1).login("right", "error").refused(1).wait(50*ms).arrive(2).login("right", "error").retry(2, 5).
 		wait(1500*ms).arrive(3).login("right", "accept")},
-	{"no proof after the pause", "BREAKER-15", life1("right", 3).tries(2).arrive(1).login("right", "error").refused(1).wait(50*ms).arrive(2).login("right", "error").refused(2).
+	{"no proof after the pause", "BREAKER-15", life1("right", 3).tries(2).arrive(1).login("right", "error").refused(1).wait(50*ms).arrive(2).login("right", "error").retry(2, 5).
 		wait(LimitZ + 1500*ms).arrive(3).refused(3)},
 	{"an accepted proof does not count", "", life1("right", 3).tries(2).arrive(1).login("right", "accept").ask("tgs", "32").refused(1).
 		arrive(2).login("right", "accept").ask("tgs", "32").refused(2).wait(1200 * ms).arrive(3).success(3)},
@@ -446,8 +460,8 @@ func TestTheAnswerOfS(t *testing.T) {
 // proxy that opens without one.
 func TestCountedRefusals(t *testing.T) {
 	tlc := model(t)
-	rec := life1("wrong", 2).arrive(1).login("wrong", "24").refused(1).wait(100 * ms).arrive(2).refused(2).
-		file("right").wait(1300 * ms).arrive(3).refused(3).wait(time.Second).add(Event{Conn: "-", Kind: EvDone}).rec
+	rec := life1("wrong", 2).arrive(1).login("wrong", "24").refused(1).wait(100*ms).arrive(2).refused(2).
+		file("right").wait(1300*ms).arrive(3).retry(3, 1).wait(time.Second).add(Event{Conn: "-", Kind: EvDone}).rec
 	for _, c := range []struct {
 		known   []Difference
 		verdict string
@@ -477,5 +491,79 @@ func TestGenerateBreakerDependsOnlyOnTheSeed(t *testing.T) {
 		if clients > maxClients {
 			t.Fatalf("number %d has %d clients, the model knows %d", i, clients, maxClients)
 		}
+	}
+}
+
+func TestRefusalRows(t *testing.T) {
+	var recs []*Record
+	for _, seconds := range []int{4, 5, 6, 0, 1, 3, 7} {
+		a := life1("right", 1).tries(1).arrive(1).login("right", "error").retry(1, seconds)
+		recs = append(recs, a.wait(time.Second).add(Event{Conn: "-", Kind: EvDone}).rec)
+	}
+	a := life1("right", 1).arrive(1).ask("as", "named").retry(1, 2)
+	recs = append(recs, a.wait(time.Second).add(Event{Conn: "-", Kind: EvDone}).rec)
+	js, err := JudgeBreaker(t.Context(), model(t), recs, nil, wide)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, j := range js {
+		if i < 3 && j.Verdict != Accepted || i >= 3 && !slices.Contains(j.Rules(), "BREAKER-13") {
+			t.Errorf("%d: %s %v", i, j.Verdict, j.Findings)
+		}
+	}
+}
+
+func TestRelayWhenUDPBusy(t *testing.T) {
+	busy, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	l := &life{done: make(chan struct{})}
+	first := true
+	release, err := l.startRelay(func() (int, func(), error) {
+		if first {
+			first = false
+			return busy.LocalAddr().(*net.UDPAddr).Port, func() {}, nil
+		}
+		return holdPort()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	defer l.hush()
+	defer close(l.done)
+	if l.kdcEnd == busy.LocalAddr().String() {
+		t.Fatal("reused the busy port")
+	}
+}
+
+func TestNamedCopy(t *testing.T) {
+	// A copy can get the same answer. The model may skip that packet,
+	// but it must retain the cause when the proxy reads the other one.
+	a := life1("right", 3).tries(2).arrive(1).ask("as", "25").
+		asks("proof right p").asks("proof right p").
+		add(Event{Conn: "k", Kind: EvSaid, Num: 2, Text: "named"}).answer(3, "named").
+		add(Event{Conn: "c1", Kind: EvHead, Num: 500, Text: "HTTP/1.1 500 Error\r\nProxy-Status: p; error=proxy_configuration_error\r\n\r\n"}).
+		wait(1200*ms).arrive(2).retry(2, 4).wait(time.Second).add(Event{Conn: "-", Kind: EvDone})
+	js, err := JudgeBreaker(t.Context(), model(t), []*Record{a.rec}, nil, wide)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if js[0].Verdict != Accepted {
+		t.Fatal(js[0].Findings)
+	}
+}
+
+func TestLateRow(t *testing.T) {
+	a := life1("right", 1).arrive(1).login("right", "error").retry(1, 2).
+		wait(100*ms).arrive(2).retry(2, 99).wait(time.Second).add(Event{Conn: "-", Kind: EvDone})
+	js, err := JudgeBreaker(t.Context(), model(t), []*Record{a.rec}, nil, wide)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(js[0].Rules(), "BREAKER-13") {
+		t.Fatal("a 99 s wait passed with C = 2 s", js[0].Findings)
 	}
 }

@@ -39,7 +39,7 @@ type Scenario struct {
 	Mode string `json:"mode"` // direct, upstream, or breaker
 	Link string `json:"link"` // plain, tls12, tls13
 	Off  bool   `json:"off"`  // R and T are off (0)
-	Far  string `json:"far"`  // accept, refuse, ignore, nxdomain; with TLS also badcert, nottls, hang
+	Far  string `json:"far"`  // accept, refuse, ignore, nxdomain; with TLS also badcert, nottls, alert, hang
 
 	Request  string `json:"request"`             // class of the CONNECT, as in Tunnel.tla
 	Early    int    `json:"early,omitempty"`     // payload in the same write as the CONNECT
@@ -50,6 +50,7 @@ type Scenario struct {
 	Setup bool          `json:"setup,omitempty"` // S is on
 	Now   bool          `json:"now,omitempty"`   // D is 0
 	Minus bool          `json:"minus,omitempty"` // and given as a negative value
+	Full  bool          `json:"full,omitempty"`  // no place comes free during W
 	Crowd int           `json:"crowd,omitempty"` // K, and so many clients before this one
 	Hold  time.Duration `json:"hold,omitempty"`  // the client is connected for so long before it sends its CONNECT
 

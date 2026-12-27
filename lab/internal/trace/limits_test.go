@@ -215,3 +215,28 @@ func TestSwitchesInTheLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestWaitForPlaceStartsAtAccept(t *testing.T) {
+	// Accept can precede both the return of Dial and the client's first write.
+	for _, tc := range []struct {
+		elapsed time.Duration
+		wrong   bool
+	}{{2999 * ms, true}, {3000 * ms, false}, {3020 * ms, false}, {4020 * ms, false}, {4100 * ms, true}} {
+		r := &Record{Scenario: &Scenario{Full: true, Crowd: 1, Request: "good"}, Events: []Event{
+			{Kind: EvFull, Conn: "c", T0: ms, T: 21 * ms},
+			says(ms+tc.elapsed, 503, "Connection: example, Close", "Proxy-Status: spnego-proxy; error=proxy_internal_response", "Content-Length: 0"),
+			{Kind: EvWhole, Conn: "c", T: ms + tc.elapsed}, {Kind: EvEnd, Conn: "c", Dir: "down", T: ms + tc.elapsed},
+		}}
+		fs := Limits(r, 5*time.Second, limitF)
+		if slices.ContainsFunc(fs, func(f Finding) bool { return f.Verdict == Rejected }) != tc.wrong {
+			t.Errorf("%v: %v", tc.elapsed, fs)
+		}
+	}
+}
+
+func TestLookupMayTakeUntilC(t *testing.T) {
+	r := &Record{Scenario: &Scenario{Mode: "direct", Far: "nxdomain", Request: "good"}, Events: []Event{{Kind: EvConnect, Conn: "c", T: ms}}}
+	if fs := Limits(r, LimitC, limitF); !slices.ContainsFunc(fs, func(f Finding) bool { return f.Rule == "TUNNEL-6" && f.Verdict == Waiting }) {
+		t.Errorf("ended before C: %v", fs)
+	}
+}

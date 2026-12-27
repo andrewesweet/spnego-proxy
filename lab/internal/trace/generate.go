@@ -17,7 +17,8 @@ type Focus struct {
 const (
 	tunnelDraws  = 300
 	breakerDraws = 100
-	tunnelCount  = tunnelDraws + 10
+	cutEnd       = tunnelDraws + 10
+	tunnelCount  = cutEnd + 4
 	breakerCount = breakerDraws + 16
 )
 
@@ -63,7 +64,7 @@ func Generate(seed uint64, index int, focus Focus) *Scenario {
 		}
 		s.Request = classes[g.IntN(len(classes))]
 	case g.chance(6) && s.Link != "plain" && !signal:
-		s.Far = []string{"badcert", "nottls", "hang"}[g.IntN(3)]
+		s.Far = []string{"badcert", "nottls", "hang", "alert"}[g.IntN(4)]
 	case g.chance(8) && s.Link == "plain" && !signal:
 		s.Far = "refuse"
 		if g.chance(50) {
@@ -105,8 +106,23 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		links = focus.Links
 	}
 	s.Link = links[g.IntN(len(links))]
+	// Each seed exercises all three TLS failures and a full listener.
+	if index >= cutEnd && index < tunnelCount && (len(focus.Modes) == 0 || slices.Contains(focus.Modes, "upstream")) {
+		if index == cutEnd && (len(focus.Links) == 0 || slices.Contains(focus.Links, "plain")) {
+			s.Crowd, s.Off, s.Link, s.Full, s.Limits = 2, true, "plain", true, true
+			s.EndEarly = g.chance(50)
+			return s
+		}
+		if index > cutEnd && (len(focus.Links) == 0 || s.Link != "plain") {
+			if s.Link == "plain" {
+				s.Link = "tls13"
+			}
+			s.Far = []string{"alert", "badcert", "nottls"}[index-cutEnd-1]
+			return s
+		}
+	}
 	// Only a reset distinguishes this cut from a whole refusal.
-	if index >= tunnelDraws && index < tunnelCount && (len(focus.Modes) == 0 || slices.Contains(focus.Modes, "upstream")) {
+	if index >= tunnelDraws && index < cutEnd && (len(focus.Modes) == 0 || slices.Contains(focus.Modes, "upstream")) {
 		s.Off = g.chance(30)
 		g.add(Step{Who: "far", Op: "reply", Arg: "403close", Wait: "asked"})
 		if index%2 == 1 {

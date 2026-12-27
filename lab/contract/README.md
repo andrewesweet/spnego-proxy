@@ -5,6 +5,9 @@ for `lab conform`). `CONTRADICTIONS.md` lists the contradictions found in the
 research catalogue and their resolutions. `FINDINGS.md` records Go results that
 are not explained by a ruling-table row.
 
+The 240 demands split into 223 wire and 17 native checks. There are 106 P0,
+109 P1 and 25 P2 demands.
+
 ## Declarative cases (`cases/*.json`)
 
 One JSON object per case:
@@ -46,8 +49,10 @@ interface through `lab/internal/env`; no contestant code is imported.
 
 Cases derived directly from `lab/spec/rules/tunnel.md` and
 `lab/spec/rules/breaker.md` use the marked catalogue ids from `FEAT-RULE-1` to
-`FEAT-RULE-48` (24 to 29 and 37 to 39 are unused; the `FEAT-RULE-` prefix is
-reserved for this set). List them and their case ids with one command:
+`FEAT-RULE-48` (the `FEAT-RULE-` prefix is reserved for this set).
+`FEAT-RULE-24` to `FEAT-RULE-29` test the TLS failures of TUNNEL-6 and
+`FEAT-RULE-37` to `FEAT-RULE-39` its DNS and route failures; all nine are P1
+wire. List them and their case ids with one command:
 
 ```sh
 jq -r '.[] | select(.id | startswith("FEAT-RULE-")) | "\(.id) \(.source)"' lab/contract/catalogue.json
@@ -57,9 +62,10 @@ jq -r '.[] | select(.id | startswith("FEAT-RULE-")) | "\(.id) \(.source)"' lab/c
 beside the old FEAT-TUNNEL-2/FEAT-TLS-3 case, which still states the earlier
 contradicting demand. `FEAT-RULE-10` to `FEAT-RULE-15` are the BREAKER rule
 cases and `FEAT-RULE-16` to `FEAT-RULE-23` are the second batch of BREAKER
-and TUNNEL rule cases; `FEAT-RULE-10` notes that it replaces FEAT-BREAKER-1's
-sentence about refusals counting, while FEAT-BREAKER-1 is left unchanged for
-now.
+and TUNNEL rule cases; `FEAT-RULE-10` is the case that replaced FEAT-BREAKER-1's
+sentence about refusals counting, and FEAT-BREAKER-1 now states that a refusal
+leaves the count alone. `FEAT-RULE-15` and `FEAT-RULE-31` also carry the
+BREAKER-13 status and `Retry-After` checks.
 
 `FEAT-RULE-30` to `FEAT-RULE-36` test the adopted BREAKER promises. They drive
 the flags `-password-tries` and `-password-pause` and put a scripted relay
