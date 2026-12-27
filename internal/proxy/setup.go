@@ -27,7 +27,7 @@ func watchAbort(ctx context.Context, client net.Conn, cancel context.CancelFunc)
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if socketAborted(client) {
+			if socketAborted(client, true) {
 				cancel()
 				return
 			}
@@ -78,7 +78,7 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 		target, path := s.cfg.Upstream, ""
 		if direct {
 			target, path = req.Host, "CONNECT"
-			dialer := net.Dialer{Timeout: s.cfg.DialTimeout}
+			dialer := setupDialer(ctx, NewTCPDialer(s.cfg.DialTimeout))
 			peer, err = dialer.DialContext(ctx, "tcp", target)
 		} else {
 			peer, err = dialUpstreamContext(ctx, target, s.cfg.UpstreamTLS)
@@ -89,10 +89,8 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 			}
 			return
 		}
-		if s.cfg.KeepAlive > 0 {
-			enableKeepAlive(s.conn, s.cfg.KeepAlive)
-			enableKeepAlive(peer, s.cfg.KeepAlive)
-		}
+		configureKeepAlive(s.conn, s.cfg.KeepAlive)
+		configureKeepAlive(peer, s.cfg.KeepAlive)
 		reader := newHeadReader(peer)
 		if direct {
 			resp := &http.Response{StatusCode: http.StatusOK, ProtoMajor: 1, ProtoMinor: 1, Header: make(http.Header)}
@@ -188,6 +186,16 @@ func (s *ClientSession) setupTimeout(ctx context.Context, req *http.Request, kin
 }
 
 func (s *ClientSession) commitTunnel(req *http.Request, peer net.Conn, reader *headReader, resp *http.Response, reply []byte, direct bool) {
+	if s.cfg.tunnels != nil {
+		// Join before writing the 2xx. At D even a blocked write must
+		// leave a reset on both sides and a final log line.
+		s.cfg.tunnels.RLock()
+		if !s.stopForce() || s.cfg.force.Err() != nil {
+			s.cfg.tunnels.RUnlock()
+			_ = peer.Close()
+			return
+		}
+	}
 	reader.src.conn = peer
 	_ = peer.SetReadDeadline(time.Time{})
 	t := newTunnel(s.conn, peer, s.reqReader, reader, s.cfg.IdleTimeout)
@@ -197,6 +205,8 @@ func (s *ClientSession) commitTunnel(req *http.Request, peer net.Conn, reader *h
 	}
 	t.force = s.forceContext()
 	s.tunnel = t
+	stop := context.AfterFunc(t.force, func() { resetConn(s.conn) })
+	defer stop()
 	if s.cfg.IdleTimeout > 0 {
 		_ = s.conn.SetWriteDeadline(time.Now().Add(s.cfg.IdleTimeout))
 	}
@@ -209,7 +219,14 @@ func (s *ClientSession) commitTunnel(req *http.Request, peer net.Conn, reader *h
 	_ = s.conn.SetWriteDeadline(time.Time{})
 	if err != nil {
 		logForwardError(err, peer.RemoteAddr(), s.conn.RemoteAddr())
-		t.cut("client_aborted")
+		switch {
+		case t.force.Err() != nil:
+			t.cut("shutdown")
+		case isTimeoutError(err):
+			t.cut("write_timeout")
+		default:
+			t.cut("client_aborted")
+		}
 	}
 	slog.Debug("CONNECT tunnel established", "target", req.Host, "client_addr", s.clientAddr)
 }

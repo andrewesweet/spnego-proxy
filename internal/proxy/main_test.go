@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -562,7 +563,7 @@ func TestRandomHexUniqueness(t *testing.T) {
 }
 
 func TestEnableKeepAlive(t *testing.T) {
-	// enableKeepAlive should configure keepalive on real TCP connections
+	// configureKeepAlive should configure keepalive on real TCP connections
 	// without error.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -589,18 +590,18 @@ func TestEnableKeepAlive(t *testing.T) {
 	case serverConn := <-accepted:
 		defer func() { _ = serverConn.Close() }()
 		// Should succeed on TCP connections without panic.
-		enableKeepAlive(serverConn, 30*time.Second)
+		configureKeepAlive(serverConn, 30*time.Second)
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for accept")
 	}
-	enableKeepAlive(clientConn, 30*time.Second)
+	configureKeepAlive(clientConn, 30*time.Second)
 
 	// Should be a silent no-op on non-TCP connections (e.g. net.Pipe).
 	a, b := net.Pipe()
 	defer func() { _ = a.Close() }()
 	defer func() { _ = b.Close() }()
-	enableKeepAlive(a, 30*time.Second)
-	enableKeepAlive(b, 30*time.Second)
+	configureKeepAlive(a, 30*time.Second)
+	configureKeepAlive(b, 30*time.Second)
 }
 
 // TestHandleClientKeepAlive verifies that handleClient works correctly
@@ -1555,5 +1556,45 @@ func TestRFC4559_ConnectionBoundAuthSingleTokenAcquisition(t *testing.T) {
 
 	if n := provider.calls.Load(); n != 1 {
 		t.Errorf("GetToken called %d times, want exactly 1 (RFC 4559 §5)", n)
+	}
+}
+
+func TestAuthenticatedConnectionSurvivesOpenBreaker(t *testing.T) {
+	upstream, requests := keepAliveUpstream(t, 2, func(_ int, _ *http.Request) string {
+		return "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+	})
+	provider := &stubTokenProvider{token: "first"}
+	breaker := NewCircuitBreakerTokenProvider(provider, 1, time.Minute)
+	addr, done := acceptOneAndHandle(t, defaultTestConfig(upstream, breaker))
+	client := dialRawClient(t, addr)
+	br := bufio.NewReader(client)
+	get := func(path string) string {
+		t.Helper()
+		writeProxyGet(t, client, "example.test", path)
+		pipelineResponse(t, br, "GET", 200, "", false)
+		return (<-requests).Header.Get(headerProxyAuthorization)
+	}
+	if auth := get("/one"); auth != "Negotiate first" {
+		t.Fatalf("initial token %q", auth)
+	}
+	// Another session needs a new token and trips the breaker.
+	breaker.mu.Lock()
+	provider.err = io.ErrUnexpectedEOF
+	breaker.mu.Unlock()
+	if _, err := breaker.GetToken(); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("provider error %v", err)
+	}
+	if auth := get("/two"); auth != "" {
+		t.Fatalf("unexpected token on reuse %q", auth)
+	}
+	// A CONNECT always requires a fresh authenticated connection.
+	if _, err := io.WriteString(client, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	pipelineResponse(t, br, "CONNECT", 503, errorTypeProxyInternalError, true)
+	_ = client.Close()
+	waitForDone(t, done)
+	if n := provider.calls.Load(); n != 2 {
+		t.Errorf("provider called %d times, want 2", n)
 	}
 }

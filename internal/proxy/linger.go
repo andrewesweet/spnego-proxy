@@ -24,7 +24,11 @@ func finishClientConn(ctx context.Context, conn net.Conn) {
 	if err := closeWrite(conn); err != nil {
 		return // already closed or reset
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(lingerTimeout))
+	drainClient(ctx, conn, time.Now().Add(lingerTimeout))
+}
+
+func drainClient(ctx context.Context, conn net.Conn, deadline time.Time) {
+	_ = conn.SetReadDeadline(deadline)
 	// Shutdown waits for every session, so it ends the wait. AfterFunc is set
 	// after the deadline: its own deadline must be the later one.
 	stop := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })

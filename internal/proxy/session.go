@@ -30,6 +30,7 @@ import (
 //   - cfg is a read-only value snapshot, identical to the previous
 //     pass-by-value Config parameter.
 type ClientSession struct {
+	stopForce   func() bool // hand forced shutdown to the tunnel on commit
 	ctx         context.Context
 	conn        net.Conn
 	cfg         Config

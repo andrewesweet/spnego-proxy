@@ -12,12 +12,17 @@ import (
 	"time"
 )
 
-// enableKeepAlive enables TCP keepalive on conn with the given period.
+// configureKeepAlive applies the requested idle period to each probe too.
 // Non-TCP connections (e.g. net.Pipe in tests) are silently skipped.
-func enableKeepAlive(conn net.Conn, period time.Duration) {
-	if tc, ok := conn.(*net.TCPConn); ok {
-		_ = tc.SetKeepAlive(true)
-		_ = tc.SetKeepAlivePeriod(period)
+func configureKeepAlive(conn net.Conn, period time.Duration) {
+	if tc, ok := transportOf(conn).(*net.TCPConn); ok {
+		if period <= 0 {
+			_ = tc.SetKeepAlive(false)
+			return
+		}
+		_ = tc.SetKeepAliveConfig(net.KeepAliveConfig{
+			Enable: true, Idle: period, Interval: period, Count: 9,
+		})
 	}
 }
 
@@ -41,6 +46,7 @@ var errTunnelIdle = errors.New("tunnel idle timeout")
 type tunnelClock struct {
 	timeout time.Duration
 	origin  time.Time
+	stopped atomic.Bool  // stop reading at a cut, even if the reverse direction made progress
 	last    atomic.Int64 // Nanoseconds since origin of the latest observed transport progress
 }
 
@@ -97,15 +103,22 @@ func (c *tunnelClock) remaining() time.Duration { return c.timeout - c.quietFor(
 // withholding beyond the timeout counts as inactivity even if the remote
 // application continues reading. A zero timeout disables the idle check and
 // falls back to plain io.Copy.
-func idleCopy(dst net.Conn, src io.Reader, srcConn net.Conn, clock *tunnelClock) (int64, error) {
+func (h *tunnelHalf) idleCopy(clock *tunnelClock) (int64, error) {
+	dst, src, srcConn := h.dst, h.reader, h.src
 	if clock.timeout <= 0 {
-		return io.Copy(dst, src)
+		n, err := io.Copy(dst, src)
+		var op *net.OpError
+		h.writing = errors.As(err, &op) && op.Op == "write"
+		return n, err
 	}
 	bufp := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bufp)
 	buf := *bufp
 	var total int64
 	for {
+		if clock.stopped.Load() {
+			return total, net.ErrClosed
+		}
 		remaining := clock.remaining()
 		if remaining <= 0 {
 			return total, errTunnelIdle
@@ -117,6 +130,7 @@ func idleCopy(dst net.Conn, src io.Reader, srcConn net.Conn, clock *tunnelClock)
 			nw, writeErr := dst.Write(buf[:n])
 			total += int64(nw)
 			if writeErr != nil {
+				h.writing = true
 				return total, writeErr
 			}
 		}
@@ -192,6 +206,8 @@ type tunnel struct {
 	cutAt                    time.Time
 	finished                 [2]bool
 	closed                   [2]bool
+	tlsReply                 chan struct{}
+	clientEndSent            atomic.Bool
 }
 
 // tunnelHalf is one direction of a tunnel. It lives in the tunnel and not on a
@@ -237,11 +253,20 @@ func (t *tunnel) run() {
 			t.finished[result.direction] = true
 			if t.reason == "" {
 				t.ended(result)
+			} else if t.reason == "client_aborted" && result.direction == 1 && result.err == nil && t.tls12() && !t.closed[1] {
+				t.replyTLS12()
+			}
+			if t.reason == "completed" && t.tlsReply != nil && t.finished[0] {
+				// The upload no longer reads the socket or changes its deadline.
+				raw := transportOf(t.halves[0].src)
+				drainClient(t.force, raw, t.cutAt.Add(lingerTimeout))
+				_ = raw.Close()
+				t.closed[0] = true
 			}
 		case <-tick.C:
 			if t.reason == "" {
 				for i := range t.halves {
-					if socketAborted(t.halves[i].src) {
+					if socketAborted(t.halves[i].src, !t.finished[1-i]) {
 						t.cut(abortReason(i))
 						break
 					}
@@ -250,6 +275,9 @@ func (t *tunnel) run() {
 		case <-stop:
 			stop = nil
 			t.cut("shutdown")
+			if t.reason == "completed" {
+				continue
+			}
 			for i := range t.halves {
 				t.reset(i)
 			}
@@ -257,6 +285,9 @@ func (t *tunnel) run() {
 		if t.reason != "" && t.reason != "completed" {
 			t.drain()
 		}
+	}
+	if t.tlsReply != nil {
+		<-t.tlsReply
 	}
 	attrs := []any{"client_addr", client.String(), "target", t.target, "reason", t.reason, "bytes_up", t.halves[0].sent, "bytes_down", t.halves[1].sent}
 	if t.upstream != "" {
@@ -279,6 +310,12 @@ func (t *tunnel) forward(i int, done chan<- halfResult) {
 		defer slog.Debug("forward done", "from", h.src.RemoteAddr(), "to", h.dst.RemoteAddr())
 	}
 	err := h.copy(t.clock)
+	// TLS alerts can block behind a full send buffer. Keep the coordinator
+	// free to interrupt them on a reset or at the shutdown deadline.
+	if tc, ok := h.dst.(*upstreamTLSConn); ok && !t.tls12() && err == nil && !t.clock.stopped.Load() && !socketAborted(h.src, !t.clientEndSent.Load()) {
+		err = tc.CloseWrite()
+		h.writing = err != nil
+	}
 	if err != nil {
 		logForwardError(err, h.src.RemoteAddr(), h.dst.RemoteAddr())
 	}
@@ -288,7 +325,17 @@ func (t *tunnel) forward(i int, done chan<- halfResult) {
 func (t *tunnel) ended(r halfResult) {
 	i := r.direction
 	h := &t.halves[i]
+	// A simultaneous write can consume the reset, leaving an apparent
+	// EOF on this side. Check before passing a normal end to the peer.
+	if socketAborted(h.src, !t.finished[1-i]) {
+		t.cut(abortReason(i))
+		return
+	}
 	if r.err != nil {
+		if socketAborted(h.dst, true) {
+			t.cut(abortReason(1 - i))
+			return
+		}
 		switch {
 		case errors.Is(r.err, errTunnelIdle):
 			t.cut("idle_timeout")
@@ -301,26 +348,31 @@ func (t *tunnel) ended(r halfResult) {
 		}
 		return
 	}
-	if tc, ok := t.halves[1].src.(*upstreamTLSConn); ok && tc.ConnectionState().Version == tls.VersionTLS12 {
+	if t.tls12() {
 		if i == 0 {
 			return
 		}
-		_ = tc.CloseWrite()
-		_ = tc.transport.Close()
-		t.closed[1] = true
 		t.reason = "completed"
-		finishClientConn(t.force, h.dst)
-		_ = h.dst.Close()
-		t.closed[0] = true
+		t.cutAt = time.Now()
+		t.clock.stopped.Store(true)
+		client := transportOf(h.dst)
+		_ = client.SetReadDeadline(t.cutAt)
+		t.replyTLS12()
+		_ = closeWrite(client)
 		return
 	}
-	if err := closeWrite(h.dst); err != nil {
-		if isTimeoutError(err) {
-			t.cut("write_timeout")
-		} else {
-			t.cut(abortReason(1 - i))
+	if _, tlsDst := h.dst.(*upstreamTLSConn); !tlsDst {
+		if i == 1 {
+			t.clientEndSent.Store(true)
 		}
-		return
+		if err := closeWrite(h.dst); err != nil {
+			if isTimeoutError(err) {
+				t.cut("write_timeout")
+			} else {
+				t.cut(abortReason(1 - i))
+			}
+			return
+		}
 	}
 	if t.finished[1-i] {
 		t.reason = "completed"
@@ -329,6 +381,30 @@ func (t *tunnel) ended(r halfResult) {
 			t.closed[j] = true
 		}
 	}
+}
+
+func (t *tunnel) tls12() bool {
+	tc, ok := t.halves[1].src.(*upstreamTLSConn)
+	return ok && tc.ConnectionState().Version == tls.VersionTLS12
+}
+
+// Interrupt any pending upload before taking the TLS output lock. After
+// this point the reply owns the upstream socket, bounded by F and D.
+func (t *tunnel) replyTLS12() {
+	tc := t.halves[1].src.(*upstreamTLSConn)
+	t.closed[1] = true
+	t.tlsReply = make(chan struct{})
+	_ = tc.transport.SetWriteDeadline(time.Now())
+	tc.transport.clock.Store(nil)
+	ctx, cancel := context.WithDeadline(t.force, t.cutAt.Add(lingerTimeout))
+	go func() {
+		defer close(t.tlsReply)
+		defer cancel()
+		stop := context.AfterFunc(ctx, func() { _ = tc.transport.Close() })
+		defer stop()
+		_ = tc.CloseWrite()
+		_ = tc.transport.Close()
+	}()
 }
 
 func transportOf(conn net.Conn) net.Conn {
@@ -345,12 +421,15 @@ func (t *tunnel) reset(side int) {
 	if t.closed[side] {
 		return
 	}
-	conn := transportOf(t.halves[side].src)
+	resetConn(transportOf(t.halves[side].src))
+	t.closed[side] = true
+}
+
+func resetConn(conn net.Conn) {
 	if tcp, ok := conn.(*net.TCPConn); ok {
 		_ = tcp.SetLinger(0)
 	}
 	_ = conn.Close()
-	t.closed[side] = true
 }
 
 func (t *tunnel) cut(reason string) {
@@ -358,6 +437,7 @@ func (t *tunnel) cut(reason string) {
 		return
 	}
 	t.reason = reason
+	t.clock.stopped.Store(true)
 	t.cutAt = time.Now()
 	for i := range t.halves {
 		if reason == abortReason(i) {
@@ -366,6 +446,9 @@ func (t *tunnel) cut(reason string) {
 		}
 		c := transportOf(t.halves[i].src)
 		_ = c.SetReadDeadline(t.cutAt)
+		// An abort allows F to deliver held bytes to the survivor.
+		// At T a blocked write has already tried. Only acknowledgements
+		// of bytes accepted before the cut may still be pending.
 		until := t.cutAt
 		if reason == abortReason(1-i) {
 			until = until.Add(lingerTimeout)
@@ -393,10 +476,8 @@ func (t *tunnel) drain() {
 func (h *tunnelHalf) copy(clock *tunnelClock) error {
 	sockets := newSocketCopier(h.dst, h.src, clock)
 	if sockets == nil {
-		n, err := idleCopy(h.dst, h.reader, h.src, clock)
+		n, err := h.idleCopy(clock)
 		h.sent = n
-		var op *net.OpError
-		h.writing = errors.As(err, &op) && op.Op == "write"
 		return err
 	}
 	if err := h.drainReader(); err != nil {

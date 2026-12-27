@@ -47,7 +47,7 @@ func dialDirect(host string, timeout time.Duration) (net.Conn, string, error) {
 	if _, _, err := net.SplitHostPort(target); err != nil {
 		target = net.JoinHostPort(target, "80")
 	}
-	dialer := net.Dialer{Timeout: timeout}
+	dialer := NewTCPDialer(timeout)
 	conn, err := dialer.Dial("tcp", target)
 	return conn, target, err
 }
@@ -104,10 +104,8 @@ func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
 	}
 	defer func() { _ = conn.Close() }()
 
-	if s.cfg.KeepAlive > 0 {
-		enableKeepAlive(s.conn, s.cfg.KeepAlive)
-		enableKeepAlive(conn, s.cfg.KeepAlive)
-	}
+	configureKeepAlive(s.conn, s.cfg.KeepAlive)
+	configureKeepAlive(conn, s.cfg.KeepAlive)
 
 	boundHost := req.Host
 	targetConn := newResponseConn(conn, s.cfg.ResponseTimeout)

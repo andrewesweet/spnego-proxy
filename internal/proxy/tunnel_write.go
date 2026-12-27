@@ -3,6 +3,7 @@ package proxy
 import (
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync/atomic"
@@ -21,7 +22,9 @@ type tunnelConn struct {
 func (c *tunnelConn) readTransport(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if c.tlsTransport && errors.Is(err, io.EOF) {
-		err = io.ErrUnexpectedEOF
+		// crypto/tls converts the unwrapped sentinel back into EOF
+		// when a record ends exactly at the transport boundary.
+		err = fmt.Errorf("TCP end without TLS close_notify: %w", io.ErrUnexpectedEOF)
 	}
 	return n, err
 }
@@ -32,6 +35,9 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 		return c.readTransport(p)
 	}
 	for {
+		if clock.stopped.Load() {
+			return 0, net.ErrClosed
+		}
 		remaining := clock.remaining()
 		if remaining <= 0 {
 			return 0, errTunnelIdle
@@ -55,7 +61,12 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 
 func (c *tunnelConn) Write(p []byte) (int, error) {
 	clock := c.clock.Load()
-	if clock == nil || clock.timeout <= 0 || c.writeClosed.Load() {
+	if clock != nil && clock.timeout <= 0 && !clock.stopped.Load() {
+		// crypto/tls adds its own five-second close_notify deadline.
+		// With no idle limit only the coordinator may cut this write.
+		_ = c.SetWriteDeadline(time.Time{})
+	}
+	if clock == nil || clock.timeout <= 0 || clock.stopped.Load() || c.writeClosed.Load() {
 		return c.Conn.Write(p)
 	}
 	total := 0
@@ -130,12 +141,12 @@ func (c *upstreamTLSConn) Close() error {
 }
 
 func trackTunnelActivity(conn net.Conn, clock *tunnelClock) net.Conn {
-	if clock.timeout <= 0 {
-		return conn
-	}
 	if tc, ok := conn.(*upstreamTLSConn); ok {
 		tc.transport.clock.Store(clock)
 		return tc
+	}
+	if clock.timeout <= 0 {
+		return conn
 	}
 	c := &tunnelConn{Conn: conn}
 	c.clock.Store(clock)

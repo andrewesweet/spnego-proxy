@@ -57,6 +57,7 @@ type ForwardingConfig struct {
 
 // Config groups the non-connection parameters for handleClient.
 type Config struct {
+	tunnels     *sync.RWMutex   // joins committed tunnels at the drain deadline
 	force       context.Context // cancelled only at the drain deadline
 	Upstream    string
 	Provider    TokenProvider

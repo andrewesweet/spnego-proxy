@@ -24,6 +24,14 @@ func relayResponse(conn net.Conn, resp *http.Response, server *responseConn) err
 		resp.TransferEncoding = nil
 	}
 	endsWithConnection := resp.ContentLength < 0 && len(resp.TransferEncoding) == 0
+	// Arm the reset before sending a close-delimited CONNECT refusal.
+	// At the drain deadline even process exit can close the socket
+	// before this goroutine sees a read or write failure.
+	tc, tcp := transportOf(conn).(*net.TCPConn)
+	armed := tcp && endsWithConnection && resp.Request.Method == http.MethodConnect
+	if armed {
+		_ = tc.SetLinger(0)
+	}
 	out := newResponseBuffer(conn)
 	server.beforeWait = out.flush
 	err := resp.Write(out)
@@ -32,9 +40,10 @@ func relayResponse(conn net.Conn, resp *http.Response, server *responseConn) err
 		err = ferr
 	}
 	out.release()
-	if tc, ok := transportOf(conn).(*net.TCPConn); ok && err != nil && endsWithConnection {
-		_ = tc.SetLinger(0)
-		_ = tc.Close()
+	if tcp && err != nil && endsWithConnection {
+		resetConn(tc)
+	} else if armed {
+		_ = tc.SetLinger(-1)
 	}
 	return err
 }

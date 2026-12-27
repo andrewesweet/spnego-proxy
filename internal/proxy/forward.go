@@ -159,10 +159,8 @@ func (s *ClientSession) openUpstream(request func() *http.Request) (net.Conn, st
 		s.handleDialError(request(), derr, s.cfg.Upstream, "")
 		return nil, ""
 	}
-	if s.cfg.KeepAlive > 0 {
-		enableKeepAlive(s.conn, s.cfg.KeepAlive)
-		enableKeepAlive(proxyConn, s.cfg.KeepAlive)
-	}
+	configureKeepAlive(s.conn, s.cfg.KeepAlive)
+	configureKeepAlive(proxyConn, s.cfg.KeepAlive)
 	return proxyConn, token
 }
 
@@ -231,6 +229,10 @@ func serveClient(ctx context.Context, conn net.Conn, cfg Config) (t *tunnel) {
 		clientAddr: clientAddr,
 		reqReader:  newHeadReader(conn),
 		fast:       fastPathAllowed(&cfg),
+	}
+	if cfg.force != nil {
+		s.stopForce = context.AfterFunc(cfg.force, func() { _ = conn.Close() })
+		defer s.stopForce()
 	}
 	// Shutdown closes a connection that is idle between requests at once: the
 	// blocked request read would otherwise hold the drain for its whole

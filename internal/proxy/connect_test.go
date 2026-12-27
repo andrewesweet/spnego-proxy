@@ -1229,7 +1229,7 @@ func newTunnelTestConnections(t *testing.T, transport string) (client, conn, pee
 			t.Fatal(err)
 		}
 	}
-	if transport == "tls" {
+	if transport == "tls" || transport == "tls12" {
 		certPEM, keyPEM := generateTestCert(t)
 		cert, err := tls.X509KeyPair(certPEM, keyPEM)
 		if err != nil {
@@ -1239,9 +1239,15 @@ func newTunnelTestConnections(t *testing.T, transport string) (client, conn, pee
 		if !roots.AppendCertsFromPEM(certPEM) {
 			t.Fatal("add test TLS root")
 		}
-		raw := &tunnelConn{Conn: peer}
+		version := uint16(tls.VersionTLS13)
+		if transport == "tls12" {
+			version = tls.VersionTLS12
+			// A bare TCP FIN must not look like a close_notify.
+			upstream = &tunnelConn{Conn: upstream, tlsTransport: true}
+		}
+		raw := &tunnelConn{Conn: peer, tlsTransport: true}
 		tlsClient := tls.Client(raw, &tls.Config{RootCAs: roots, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12})
-		tlsServer := tls.Server(upstream, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+		tlsServer := tls.Server(upstream, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, MaxVersion: version})
 		handshakeDone := make(chan error, 1)
 		go func() { handshakeDone <- tlsServer.Handshake() }()
 		if err := tlsClient.Handshake(); err != nil {
@@ -1447,7 +1453,7 @@ func TestForwardTunnelStalledReaderClosesBothDirections(t *testing.T) {
 }
 
 func TestForwardTunnelEOFAllowsReverseReply(t *testing.T) {
-	for _, transport := range []string{"tcp", "tls"} {
+	for _, transport := range []string{"tcp", "tls12", "tls"} {
 		for _, timeout := range []time.Duration{0, time.Second} {
 			t.Run(fmt.Sprintf("%s/%v", transport, timeout), func(t *testing.T) {
 				client, conn, peer, upstream := newTunnelTestConnections(t, transport)
@@ -1462,7 +1468,17 @@ func TestForwardTunnelEOFAllowsReverseReply(t *testing.T) {
 				if err := closeWrite(client); err != nil {
 					t.Fatalf("half-close client: %v", err)
 				}
+				if transport == "tls12" {
+					_ = upstream.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+				}
 				request, err := io.ReadAll(upstream)
+				if transport == "tls12" {
+					if !isTimeoutError(err) {
+						t.Fatalf("client end passed on before TLS 1.2 reply: %v", err)
+					}
+					_ = upstream.SetReadDeadline(time.Now().Add(2 * time.Second))
+					err = nil
+				}
 				if err != nil || string(request) != "request" {
 					t.Fatalf("half-closed request: %q, %v", request, err)
 				}
@@ -1471,6 +1487,11 @@ func TestForwardTunnelEOFAllowsReverseReply(t *testing.T) {
 				}
 				if err := closeWrite(upstream); err != nil {
 					t.Fatalf("half-close upstream: %v", err)
+				}
+				if transport == "tls12" {
+					if extra, err := io.ReadAll(upstream); err != nil || len(extra) != 0 {
+						t.Fatalf("expected TLS 1.2 close_notify, got %q, %v", extra, err)
+					}
 				}
 				reply, err := io.ReadAll(client)
 				if err != nil || string(reply) != "reply" {
