@@ -18,7 +18,8 @@ go run ./cmd/lab selftest [-quick]         # proves the measurements
 Every command but `build` and `upstream` runs in a private network namespace, because this laptop's
 `127.0.0.1` crosses a Hyper-V adapter. Builds inside it cannot download anything: run
 `cargo fetch` or `blood pkg lock` first. `bench -rtt 500us` emulates a LAN inside the namespace. `LAB_NET=host` measures over the host's network instead,
-for comparison only. `LAB_NO_LOCK=1` lets conformance runs share the machine.
+for comparison only. `LAB_NO_LOCK=1` lets `lab conform`, and nothing else, share the machine. A lab command
+started inside `flock /tmp/spnego-proxy-lab.lock` sees that its caller holds the lock and does not wait.
 
 `lab check -c go` wants the linter and the Go version that CI lints with, fetched once:
 
@@ -35,6 +36,7 @@ Go binary. Contestants never import lab code, and the lab never imports theirs.
 The first set is chosen by default. S3, S6 and S7 are off by default and selected with
 `-scenarios S3,S6,S7`.
 
+- S5 opens idle tunnels at 32 unanswered dials at a time, reads proxy memory while every tunnel is open and idle for 1 s, then after every tunnel echoes 16 KiB and all echoes are checked and the tunnels stay open for 1 s; any listen overflow or TCP timeout invalidates the row. S5burst dials 500 tunnels at once on a fresh proxy and reports last open, p99 open and listen overflows as data.
 - S3 runs closed-loop 1 MiB bodies over 16 keep-alive connections. Download and upload are
   separate fresh-proxy runs. Every body byte is verified by SHA-256. The headline metrics are
   proxy CPU seconds per GiB for download and upload; GiB/s is reported beside them. A direction
@@ -43,14 +45,24 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   and reads it at 32 KiB/s. A slow reader that finishes early, errors, or is not held back
   invalidates the row. Holding back is proved by blocked writes counted at the upstream. The
   headline is p99 of the fast clients; proxy peak memory is reported too.
+- Build rows use an empty build cache for the clean phase and the same warm cache for no-op and
+  one-line phases (Go GOCACHE, Cargo target dir, Blood BLOOD_CACHE_DIR); `cache_state` records it.
+- Capacity search accepts a maximum only between a confirmed rate and a rate at most 10 % higher
+  that failed twice; after a failed confirmation it steps down, then searches up again once a
+  lower rate is confirmed. No untried rate is reported as a limit. `capacity.jsonl` keeps every
+  error class beside totals.
+- S1 and S2 record gaps over 100 ms without a completed request, and S4 records gaps over 100 ms without any byte moved; every row carries `stalls_over_100ms`.
 - S7 steps open-loop S1 load through 0.5x, 1x, 1.5x and 2x the slowest contestant's S1
-  capacity, then back to 0.5x. Each step reports goodput, errors by class and p99 from the
-  intended start. The headline metrics are goodput at 2x and recovery time: the time after the
-  return to 0.5x until the end of the first good 500 ms window that opens three good ones in a row.
-  A window is good when 99 % of the requests due in it succeed with a p99 under 10 ms. A proxy that
-  never recovers scores the whole phase and is counted under `never_recovered`. Overload errors and
-  late requests are data, not invalid reasons. A generator or upstream above 70 % busy invalidates
-  the row. `-rate-s1 R` freezes the load: the capacity is then taken as 2R.
+  capacity, then back to 0.5x. Arrivals use up to 512 connections; one that finds no free
+  connection within 50 ms is counted as not_offered and dropped by the generator. Each step
+  reports correct answers per second, refused, failed and not offered. Body hashes and the
+  upstream count are checked and a mismatch invalidates the row. A separate probe client on its
+  own connection sends 50 requests per second through the whole run. Recovery is the time from
+  the end of the overload until 10 probes in a row are below twice the p99 before it, at 20 ms
+  resolution. A proxy that never recovers scores the whole phase and is counted under
+  `never_recovered`. Overload errors and late requests are data, not invalid reasons. A generator
+  or upstream above 70 % busy invalidates the row. `-rate-s1 R` freezes the load: the capacity is
+  then taken as 2R.
 
 `-workload FILE` reshapes the scenarios: connections, body sizes, tunnels and extra request headers,
 as in `internal/bench/workload.go`. The orchestrator keeps variants outside the repository for the

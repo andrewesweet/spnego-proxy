@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,28 +22,30 @@ import (
 // as memory per tunnel (preallocation hides it), CPU for the whole guest, and
 // probe latency and shutdown time, which have too few samples for a claim; throughput at a fixed rate is a tie by construction.
 var scenarioMetrics = map[string][]string{
-	"S1":    {"cpu_per_1k", "p50_ms", "p99_ms"},
-	"S1max": {"throughput_rps"},
-	"S1wrk": {"throughput_rps"},
-	"S2":    {"cpu_ms_per_tunnel", "p50_ms", "p99_ms"},
-	"S3":    {"download_cpu_sec_per_gib", "upload_cpu_sec_per_gib"},
-	"S4":    {"cpu_sec_per_gib", "gib_per_s"},
-	"S5":    {"idle_pss_mib", "loaded_pss_mib", "loaded_cgroup_mib"},
-	"S6":    {"p99_ms"},
-	"S7":    {"goodput_2x_share", "recovery_ms"},
-	"S8":    {"startup_ms"},
+	"S1":      {"cpu_per_1k", "p50_ms", "p99_ms"},
+	"S1max":   {"throughput_rps"},
+	"S1wrk":   {"throughput_rps"},
+	"S2":      {"cpu_ms_per_tunnel", "p50_ms", "p99_ms"},
+	"S3":      {"download_cpu_sec_per_gib", "upload_cpu_sec_per_gib"},
+	"S4":      {"cpu_sec_per_gib", "gib_per_s"},
+	"S5":      {"idle_pss_mib", "active_pss_mib", "idle_cgroup_mib", "active_cgroup_mib"},
+	"S5burst": {"last_open_ms", "open_p99_ms", "listen_overflows"},
+	"S6":      {"p99_ms"},
+	"S7":      {"goodput_2x_share", "recovery_ms"},
+	"S8":      {"startup_ms"},
 }
 
 // diagnosticMetrics are shown beside scenarioMetrics and never win.
 var diagnosticMetrics = map[string][]string{
-	"S1": {"lab_cpu_per_1k"},
-	"S2": {"lab_cpu_ms_per_tunnel"},
-	"S3": {"download_gib_per_s", "upload_gib_per_s", "download_lab_cpu_sec_per_gib", "upload_lab_cpu_sec_per_gib"},
-	"S4": {"lab_cpu_sec_per_gib"},
-	"S5": {"after_pss_mib", "pss_bytes_per_tunnel", "cgroup_bytes_per_tunnel", "threads", "probe_p50_ms", "probe_p99_ms"},
-	"S6": {"proxy_peak_mib"},
-	"S7": {"goodput_2x", "p99_2x_ms", "goodput_0.5x_rps", "never_recovered"},
-	"S8": {"shutdown_idle_ms", "shutdown_loaded_ms"},
+	"S1":      {"lab_cpu_per_1k"},
+	"S2":      {"lab_cpu_ms_per_tunnel"},
+	"S3":      {"download_gib_per_s", "upload_gib_per_s", "download_lab_cpu_sec_per_gib", "upload_lab_cpu_sec_per_gib"},
+	"S4":      {"lab_cpu_sec_per_gib"},
+	"S5":      {"baseline_pss_mib", "idle_rss_mib", "active_rss_mib", "after_pss_mib", "pss_bytes_per_tunnel", "cgroup_bytes_per_tunnel", "threads", "echo_p50_ms", "echo_p99_ms"},
+	"S5burst": {"open_p50_ms"},
+	"S6":      {"proxy_peak_mib"},
+	"S7":      {"goodput_2x", "p99_2x_ms", "goodput_0.5x_rps", "never_recovered"},
+	"S8":      {"shutdown_idle_ms", "shutdown_loaded_ms"},
 }
 
 // ClaimCount is how many metrics the scenarios can win between them.
@@ -74,25 +77,50 @@ func metricMargin(metric string) float64 {
 	return 0.10
 }
 
-func permutations(names []string) [][]string {
-	var out [][]string
-	var rec func(cur, rest []string)
-	rec = func(cur, rest []string) {
-		if len(rest) == 0 {
-			cp := append([]string(nil), cur...)
-			out = append(out, cp)
-			return
-		}
-		for i := range rest {
-			nextRest := append(append([]string(nil), rest[:i]...), rest[i+1:]...)
-			rec(append(cur, rest[i]), nextRest)
+type blockPlan struct {
+	Order []string
+	Mask  string
+}
+
+// planBlocks chooses the running order and the CPU mask of every block. The
+// orders form Williams squares: each entry runs equally often in each position
+// and equally often after each other entry. Every square runs twice, the second
+// time with the other mask, so that neither order nor mask can favour an entry.
+func planBlocks(names []string, blocks int, rng *rand.Rand) []blockPlan {
+	k := len(names)
+	first := make([]int, k)
+	for i := range first {
+		if i%2 == 1 {
+			first[i] = (i + 1) / 2
+		} else {
+			first[i] = (k - i/2) % k
 		}
 	}
-	rec(nil, append([]string(nil), names...))
-	if len(out) == 0 {
-		out = [][]string{{}}
+	var out []blockPlan
+	for len(out) < blocks {
+		label := rng.Perm(k)
+		var square [][]string
+		for shift := range k {
+			row := make([]string, k)
+			for i, v := range first {
+				row[i] = names[label[(v+shift)%k]]
+			}
+			square = append(square, row)
+			if k%2 == 1 && k > 1 { // an odd square needs its mirror image
+				back := slices.Clone(row)
+				slices.Reverse(back)
+				square = append(square, back)
+			}
+		}
+		rng.Shuffle(len(square), func(i, j int) { square[i], square[j] = square[j], square[i] })
+		swap := rng.Intn(2)
+		for pass := range 2 {
+			for i, order := range square {
+				out = append(out, blockPlan{order, []string{"A", "B"}[(i+pass+swap)%2]})
+			}
+		}
 	}
-	return out
+	return out[:blocks]
 }
 
 func writeJSONLine(f *os.File, v any) error {
@@ -324,16 +352,12 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 		byName[c.Name] = c
 		names = append(names, c.Name)
 	}
-	orders := permutations(names)
+	rng := rand.New(rand.NewSource(opts.OrderSeed))
 	var allRows []Row
 	invalid := 0
-	for si, sc := range opts.Scenarios {
-		for block := 0; block < opts.Blocks; block++ {
-			order := orders[(block+si)%len(orders)]
-			mask := "A"
-			if block%2 == 1 {
-				mask = "B"
-			}
+	for _, sc := range opts.Scenarios {
+		for block, plan := range planBlocks(names, opts.Blocks, rng) {
+			order, mask := plan.Order, plan.Mask
 			for attempt := 0; ; attempt++ {
 				rows := make([]Row, 0, len(order))
 				rerun, other, drops, pressures := false, 0.0, int64(0), int64(0)
@@ -428,6 +452,8 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 		row = r.runS3(ctx, c, opts, mask, block, pos)
 	case "S5":
 		row = r.runS5(ctx, c, opts.Budget, mask, block, pos)
+	case "S5burst":
+		row = r.runS5burst(ctx, c, opts.Budget, mask, block, pos)
 	case "S6":
 		row = r.runS6(ctx, c, opts, mask, rate, block, pos)
 		row.Rate = rate
@@ -491,7 +517,7 @@ func compareRows(rows []Row, opts Options, names []string) *stats.Comparison {
 		metrics := map[string]float64{}
 		for _, metric := range scenarioMetrics[row.Scenario] {
 			v, ok := row.Metrics[metric]
-			if !ok || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			if !ok || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 				continue
 			}
 			metrics[row.Scenario+"/"+metric] = v
@@ -522,6 +548,7 @@ func compareRows(rows []Row, opts Options, names []string) *stats.Comparison {
 		Margins:      margins,
 		HigherBetter: higher,
 		MinBlocks:    max(2, opts.Blocks), // a lost pair is never quietly dropped
+		Pairs:        opts.Pairs,
 	})
 	if err != nil {
 		return &stats.Comparison{Options: stats.Options{Margin: 0.10}}

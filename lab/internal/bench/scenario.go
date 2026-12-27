@@ -65,6 +65,9 @@ func (r *runner) fillMeasurement(row *Row, m *measurement) {
 	row.ProxyCPU = proxyCPU
 	row.UpstreamCPU = upCPU
 	row.LabCPU = m.labCPU
+	row.SystemCPU = m.systemCPU
+	row.UnassignedCPU = m.unassignedCPU
+	row.CounterReadMs = float64(m.counterRead) / float64(time.Millisecond)
 	row.WallSeconds = elapsed
 	row.Violations = viol
 	row.ProxyThreads = m.after.Threads
@@ -80,14 +83,21 @@ func (r *runner) fillMeasurement(row *Row, m *measurement) {
 	if m.gen != nil {
 		gen := m.gen
 		row.Errors = errsJSON(gen.Errors)
-		row.GeneratorCPU = gen.ProcessCPUSeconds
+		row.GeneratorCPU = m.genCPU
 		row.GenThreads = gen.Threads
 		genCPUs := gen.CPUsAllowed
 		if genCPUs <= 0 {
 			genCPUs = 4
 		}
-		row.GenCPUShare = gen.ProcessCPUSeconds / row.WallSeconds / float64(genCPUs)
+		row.GenCPUShare = m.genCPU / elapsed / float64(genCPUs)
 	}
+	markHelperLimited(row)
+}
+
+const helperFlagLimit = 0.85
+
+func markHelperLimited(row *Row) {
+	row.HelperLimited = row.GenCPUShare > helperFlagLimit || row.UpstreamShare > helperFlagLimit
 }
 
 // checkToken has MIT GSSAPI accept the newest token this row put on the wire.
@@ -173,6 +183,7 @@ func (r *runner) runS1(ctx context.Context, c Contestant, budget int, mask strin
 	row.Scheduled = gen.Scheduled
 	row.Missed = gen.Missed
 	row.Unfinished = gen.Unfinished
+	row.StallsOver100ms = gen.StallsOver100ms
 	upReq := m.upAfter.Requests - m.upBefore.Requests
 	upConn := m.upAfter.Connects - m.upBefore.Connects
 	row.UpstreamCount = upReq
@@ -246,6 +257,7 @@ func (r *runner) runS2(ctx context.Context, c Contestant, budget int, mask strin
 	row.Scheduled = gen.Scheduled
 	row.Missed = gen.Missed
 	row.Unfinished = gen.Unfinished
+	row.StallsOver100ms = gen.StallsOver100ms
 	upReq := m.upAfter.Requests - m.upBefore.Requests
 	upConn := m.upAfter.Connects - m.upBefore.Connects
 	row.UpstreamCount = upReq
@@ -309,6 +321,7 @@ func (r *runner) runS4(ctx context.Context, c Contestant, budget int, mask strin
 	row.Scheduled = int64(cfg.Tunnels)
 	row.Missed = gen.Missed
 	row.Unfinished = gen.Unfinished
+	row.StallsOver100ms = gen.StallsOver100ms
 	upReq := m.upAfter.Requests - m.upBefore.Requests
 	upConn := m.upAfter.Connects - m.upBefore.Connects
 	upIn := m.upAfter.BytesIn - m.upBefore.BytesIn
@@ -352,6 +365,7 @@ func (r *runner) runS4(ctx context.Context, c Contestant, budget int, mask strin
 
 func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask string, block, order int) Row {
 	row := r.initRow("S5", block, order, c, budget, mask)
+	tcpBefore := sampleOtherCPU()
 	_, lim := limitsFor(budget, mask)
 	pctx := ctx
 	if len(c.Env) > 0 {
@@ -367,16 +381,13 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 		invalidate(&row, "warm-up: "+err.Error())
 		return row
 	}
-	baseline, err := proxy.Usage()
+	beforeSnap, err := r.snapshotCounters(ctx, proxy)
 	if err != nil {
-		invalidate(&row, "baseline usage: "+err.Error())
+		invalidate(&row, "baseline counters: "+err.Error())
 		return row
 	}
-	upBefore, err := r.up.snapshot(ctx)
-	if err != nil {
-		invalidate(&row, "upstream snapshot: "+err.Error())
-		return row
-	}
+	baseline := beforeSnap.proxy
+	upBefore := beforeSnap.upstream
 
 	stages := append([]int(nil), r.opts.S5Stages...)
 	maxStage := 0
@@ -386,8 +397,9 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 		}
 	}
 	var (
-		holdUsage     env.Usage
-		holdCaptured  bool
+		idleUsage     env.Usage
+		activeUsage   env.Usage
+		haveReadings  bool
 		totalOpened   int64
 		totalProbed   int64
 		totalMissed   int64
@@ -395,6 +407,7 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 		totalErrors   ErrorsJSON
 		genCPUSum     float64
 		genWallSum    float64
+		genCPUs       int
 		genThreadsMax int
 		maxLatencyP50 float64
 		maxLatencyP99 float64
@@ -411,20 +424,37 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 			ConnectHost: "echo:443",
 			IdleTunnels: n,
 			Hold:        r.opts.S5Hold,
-			ProbeSize:   64,
+			ProbeSize:   16 << 10,
 			Timeout:     5 * time.Second,
 			Drain:       1 * time.Second,
 			Seed:        1,
 			SetGC:       true,
 			GCPercent:   -1,
 		}
-		var stageUsage env.Usage
-		var stageCaptured bool
+		var stageIdle, stageActive env.Usage
+		var idleOK, activeOK bool
+		var readErr string
 		gen, gerr := r.runLoadgen(ctx, cfg, func(ev load.Event) {
-			if ev.Phase == "holding" && !stageCaptured {
+			switch ev.Phase {
+			case "idle":
+				if idleOK {
+					return
+				}
 				if u, uerr := proxy.Usage(); uerr == nil {
-					stageUsage = u
-					stageCaptured = true
+					stageIdle = u
+					idleOK = true
+				} else {
+					readErr = "idle usage: " + uerr.Error()
+				}
+			case "active":
+				if activeOK {
+					return
+				}
+				if u, uerr := proxy.Usage(); uerr == nil {
+					stageActive = u
+					activeOK = true
+				} else {
+					readErr = "active usage: " + uerr.Error()
 				}
 			}
 		})
@@ -435,10 +465,18 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 		if gerr != nil {
 			errDetails = append(errDetails, fmt.Sprintf("stage %d loadgen: %v", n, gerr))
 		}
-		if !stageCaptured {
-			if u, uerr := proxy.Usage(); uerr == nil {
-				stageUsage = u
+		if !idleOK || !activeOK {
+			reason := readErr
+			if reason == "" {
+				reason = "missing memory reading"
 			}
+			if !idleOK {
+				reason = "missing idle reading"
+			}
+			if !activeOK {
+				reason = "missing active reading"
+			}
+			errDetails = append(errDetails, fmt.Sprintf("stage %d: %s", n, reason))
 		}
 		totalOpened += gen.TunnelsOpened
 		totalProbed += gen.TunnelsProbed
@@ -447,6 +485,9 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 		totalErrors = addErrors(totalErrors, errsJSON(gen.Errors))
 		genCPUSum += gen.ProcessCPUSeconds
 		genWallSum += gen.WallSeconds
+		if gen.CPUsAllowed > 0 {
+			genCPUs = gen.CPUsAllowed
+		}
 		if gen.Threads > genThreadsMax {
 			genThreadsMax = gen.Threads
 		}
@@ -455,28 +496,41 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 				n, gen.TunnelsOpened, gen.TunnelsProbed, gen.TunnelsProbeFailed, gen.Errors.Total(), gen.Unfinished))
 		}
 		if n == maxStage {
-			holdUsage = stageUsage
-			holdCaptured = true
+			if idleOK && activeOK {
+				idleUsage = stageIdle
+				activeUsage = stageActive
+				haveReadings = true
+			}
 			maxLatencyP50 = gen.Latency.P50Ms
 			maxLatencyP99 = gen.Latency.P99Ms
 		}
 	}
 	elapsed := time.Since(start).Seconds()
-	after, uerr := proxy.Usage()
+	afterSnap, uerr := r.snapshotCounters(ctx, proxy)
 	if uerr != nil {
 		invalidate(&row, "usage: "+uerr.Error())
 		return row
 	}
-	upAfter, err := r.up.snapshot(ctx)
-	if err != nil {
-		invalidate(&row, "upstream snapshot: "+err.Error())
-		return row
+	after, upAfter := afterSnap.proxy, afterSnap.upstream
+	tcpAfter := sampleOtherCPU()
+	overflows := tcpAfter.tcp.overflows - tcpBefore.tcp.overflows
+	if overflows < 0 {
+		overflows = 0
+	}
+	timeouts := tcpAfter.tcp.timeouts - tcpBefore.tcp.timeouts
+	if timeouts < 0 {
+		timeouts = 0
+	}
+	row.ListenOverflows = overflows
+	row.TCPTimeouts = timeouts
+	if overflows > 0 {
+		invalidate(&row, fmt.Sprintf("listen overflows=%d", overflows))
+	}
+	if timeouts > 0 {
+		invalidate(&row, fmt.Sprintf("TCP timeouts=%d", timeouts))
 	}
 	if len(errDetails) > 0 {
 		invalidate(&row, joinStrings(errDetails, "; "))
-	}
-	if !holdCaptured {
-		holdUsage = after
 	}
 	proxyCPU := (after.CPU - baseline.CPU).Seconds()
 	if proxyCPU < 0 {
@@ -498,19 +552,25 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 	row.UpstreamCPU = upCPU
 	row.WallSeconds = elapsed
 	row.GeneratorCPU = genCPUSum
+	systemCPU := systemCPUSeconds(beforeSnap.guest, afterSnap.guest)
+	row.SystemCPU = systemCPU
+	row.UnassignedCPU = max(0, systemCPU-proxyCPU-genCPUSum-upCPU)
+	row.CounterReadMs = float64(max(beforeSnap.took, afterSnap.took)) / float64(time.Millisecond)
 	row.ProxyCPUShare = proxyCPU / elapsed / float64(budget)
 	upCPUs := upAfter.CPUsAllowed
 	if upCPUs <= 0 {
 		upCPUs = 4
 	}
 	row.UpstreamShare = upCPU / elapsed / float64(upCPUs)
-	if genWallSum > 0 {
-		row.GenCPUShare = genCPUSum / genWallSum / 4
+	if genCPUs <= 0 {
+		genCPUs = 4
 	}
-	row.ProxyThreads = holdUsage.Threads
+	if elapsed > 0 {
+		row.GenCPUShare = genCPUSum / elapsed / float64(genCPUs)
+	}
+	markHelperLimited(&row)
 	row.GenThreads = genThreadsMax
 	row.UpstreamThreads = upAfter.Threads
-	row.ProxyPSSBytes = holdUsage.PSS
 	row.ProxyPeakBytes = after.CgroupPeak
 	row.Violations = viol
 	upReq := upAfter.Requests - upBefore.Requests
@@ -537,24 +597,168 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 	if upConn != totalOpened {
 		invalidate(&row, fmt.Sprintf("upstream CONNECTs %d != opened %d", upConn, totalOpened))
 	}
-	wantProbeBytes := totalProbed * 64
+	wantProbeBytes := totalProbed * int64(16<<10)
 	if upIn != wantProbeBytes || upOut != wantProbeBytes {
 		invalidate(&row, fmt.Sprintf("upstream probe bytes in/out %d/%d != %d", upIn, upOut, wantProbeBytes))
 	}
 	if row.Violations != 0 {
 		invalidate(&row, fmt.Sprintf("upstream violations %d", row.Violations))
 	}
-	if maxStage > 0 {
-		row.Metrics["idle_pss_mib"] = float64(baseline.PSS) / (1 << 20)
-		row.Metrics["loaded_pss_mib"] = float64(holdUsage.PSS) / (1 << 20)
-		row.Metrics["loaded_cgroup_mib"] = float64(holdUsage.CgroupBytes) / (1 << 20)
-		row.Metrics["after_pss_mib"] = float64(after.PSS) / (1 << 20)
-		row.Metrics["pss_bytes_per_tunnel"] = float64(holdUsage.PSS-baseline.PSS) / float64(maxStage)
-		row.Metrics["cgroup_bytes_per_tunnel"] = float64(holdUsage.CgroupBytes-baseline.CgroupBytes) / float64(maxStage)
-		row.Metrics["threads"] = float64(holdUsage.Threads)
-		row.Metrics["probe_p50_ms"] = maxLatencyP50
-		row.Metrics["probe_p99_ms"] = maxLatencyP99
+	if haveReadings {
+		row.ProxyPSSBytes = idleUsage.PSS
+		row.ProxyThreads = idleUsage.Threads
+	} else if maxStage > 0 {
+		invalidate(&row, "missing idle or active reading")
 	}
+	if maxStage > 0 && haveReadings {
+		row.Metrics["baseline_pss_mib"] = float64(baseline.PSS) / (1 << 20)
+		row.Metrics["idle_pss_mib"] = float64(idleUsage.PSS) / (1 << 20)
+		row.Metrics["idle_cgroup_mib"] = float64(idleUsage.CgroupBytes) / (1 << 20)
+		row.Metrics["idle_rss_mib"] = float64(idleUsage.RSS) / (1 << 20)
+		row.Metrics["active_pss_mib"] = float64(activeUsage.PSS) / (1 << 20)
+		row.Metrics["active_cgroup_mib"] = float64(activeUsage.CgroupBytes) / (1 << 20)
+		row.Metrics["active_rss_mib"] = float64(activeUsage.RSS) / (1 << 20)
+		row.Metrics["after_pss_mib"] = float64(after.PSS) / (1 << 20)
+		row.Metrics["pss_bytes_per_tunnel"] = float64(idleUsage.PSS-baseline.PSS) / float64(maxStage)
+		row.Metrics["cgroup_bytes_per_tunnel"] = float64(idleUsage.CgroupBytes-baseline.CgroupBytes) / float64(maxStage)
+		row.Metrics["threads"] = float64(idleUsage.Threads)
+		row.Metrics["echo_p50_ms"] = maxLatencyP50
+		row.Metrics["echo_p99_ms"] = maxLatencyP99
+	} else if maxStage > 0 {
+		row.Metrics["after_pss_mib"] = float64(after.PSS) / (1 << 20)
+	}
+	return row
+}
+
+// runS5burst dials 500 tunnels at once on a fresh proxy and records how long
+// the burst takes. Listen overflows are data here, not an invalid row.
+func (r *runner) runS5burst(ctx context.Context, c Contestant, budget int, mask string, block, order int) Row {
+	row := r.initRow("S5burst", block, order, c, budget, mask)
+	tcpBefore := sampleOtherCPU()
+	_, lim := limitsFor(budget, mask)
+	pctx := ctx
+	if len(c.Env) > 0 {
+		pctx = env.WithEnv(ctx, c.Env)
+	}
+	proxy, err := env.StartProxy(pctx, c.Bin, r.kdc, r.up.addr, lim, "-max-conns", "0")
+	if err != nil {
+		invalidate(&row, "start proxy: "+err.Error())
+		return row
+	}
+	defer func() { _ = proxy.Stop() }()
+	beforeSnap, err := r.snapshotCounters(ctx, proxy)
+	if err != nil {
+		invalidate(&row, "baseline counters: "+err.Error())
+		return row
+	}
+	baseline, upBefore := beforeSnap.proxy, beforeSnap.upstream
+	cfg := load.Config{
+		Mode:        load.ModeS5burst,
+		Target:      proxy.Addr,
+		ConnectHost: "echo:443",
+		IdleTunnels: 500,
+		Timeout:     5 * time.Second,
+		Drain:       1 * time.Second,
+		Seed:        1,
+		SetGC:       true,
+		GCPercent:   -1,
+	}
+	start := time.Now()
+	gen, gerr := r.runLoadgen(ctx, cfg, nil)
+	elapsed := time.Since(start).Seconds()
+	if gen == nil {
+		if gerr != nil {
+			invalidate(&row, "loadgen: "+gerr.Error())
+		} else {
+			invalidate(&row, "loadgen: no result")
+		}
+		return row
+	}
+	if gerr != nil {
+		invalidate(&row, "loadgen: "+gerr.Error())
+	}
+	afterSnap, uerr := r.snapshotCounters(ctx, proxy)
+	if uerr != nil {
+		invalidate(&row, "usage: "+uerr.Error())
+		return row
+	}
+	after, upAfter := afterSnap.proxy, afterSnap.upstream
+	tcpAfter := sampleOtherCPU()
+	overflows := tcpAfter.tcp.overflows - tcpBefore.tcp.overflows
+	if overflows < 0 {
+		overflows = 0
+	}
+	timeouts := tcpAfter.tcp.timeouts - tcpBefore.tcp.timeouts
+	if timeouts < 0 {
+		timeouts = 0
+	}
+	row.ListenOverflows = overflows
+	row.TCPTimeouts = timeouts
+	validateGenerator(&row, gen)
+	if gen.TunnelsOpened != 500 {
+		invalidate(&row, fmt.Sprintf("tunnels opened %d != 500", gen.TunnelsOpened))
+	}
+	upReq := upAfter.Requests - upBefore.Requests
+	upConn := upAfter.Connects - upBefore.Connects
+	viol := upAfter.Violations - upBefore.Violations
+	if viol < 0 {
+		viol = 0
+	}
+	row.Scheduled = 500
+	row.Missed = gen.Missed
+	row.Unfinished = gen.Unfinished
+	row.Errors = errsJSON(gen.Errors)
+	row.UpstreamCount = upReq
+	row.GeneratorCount = gen.TunnelsOpened
+	if upReq != gen.TunnelsOpened {
+		invalidate(&row, fmt.Sprintf("upstream requests %d != opened %d", upReq, gen.TunnelsOpened))
+	}
+	if upConn != gen.TunnelsOpened {
+		invalidate(&row, fmt.Sprintf("upstream CONNECTs %d != opened %d", upConn, gen.TunnelsOpened))
+	}
+	if viol != 0 {
+		row.Violations = viol
+		invalidate(&row, fmt.Sprintf("upstream violations %d", viol))
+	}
+	proxyCPU := (after.CPU - baseline.CPU).Seconds()
+	if proxyCPU < 0 {
+		proxyCPU = 0
+	}
+	upCPU := upAfter.CPUSeconds - upBefore.CPUSeconds
+	if upCPU < 0 {
+		upCPU = 0
+	}
+	row.ProxyCPU = proxyCPU
+	row.UpstreamCPU = upCPU
+	row.GeneratorCPU = gen.ProcessCPUSeconds
+	row.WallSeconds = elapsed
+	systemCPU := systemCPUSeconds(beforeSnap.guest, afterSnap.guest)
+	row.SystemCPU = systemCPU
+	row.UnassignedCPU = max(0, systemCPU-proxyCPU-gen.ProcessCPUSeconds-upCPU)
+	row.CounterReadMs = float64(max(beforeSnap.took, afterSnap.took)) / float64(time.Millisecond)
+	if elapsed > 0 {
+		row.ProxyCPUShare = proxyCPU / elapsed / float64(budget)
+		upCPUs := upAfter.CPUsAllowed
+		if upCPUs <= 0 {
+			upCPUs = 4
+		}
+		row.UpstreamShare = upCPU / elapsed / float64(upCPUs)
+		genCPUs := gen.CPUsAllowed
+		if genCPUs <= 0 {
+			genCPUs = 4
+		}
+		row.GenCPUShare = gen.ProcessCPUSeconds / elapsed / float64(genCPUs)
+	}
+	markHelperLimited(&row)
+	row.ProxyThreads = after.Threads
+	row.GenThreads = gen.Threads
+	row.UpstreamThreads = upAfter.Threads
+	row.ProxyPSSBytes = after.PSS
+	row.ProxyPeakBytes = after.CgroupPeak
+	row.Metrics["last_open_ms"] = gen.LastOpenMs
+	row.Metrics["open_p99_ms"] = gen.OpenLatency.P99Ms
+	row.Metrics["open_p50_ms"] = gen.OpenLatency.P50Ms
+	row.Metrics["listen_overflows"] = float64(overflows)
 	return row
 }
 
@@ -563,6 +767,9 @@ const startupSamples = 5
 
 func (r *runner) runS8(ctx context.Context, c Contestant, budget int, mask string, block, order int) Row {
 	row := r.initRow("S8", block, order, c, budget, mask)
+	guestStart := time.Now()
+	guestBefore := sampleOtherCPU()
+	guestBeforeTook := time.Since(guestStart)
 	upBefore, err := r.up.snapshot(ctx)
 	if err != nil {
 		invalidate(&row, "upstream snapshot: "+err.Error())
@@ -664,6 +871,12 @@ func (r *runner) runS8(ctx context.Context, c Contestant, budget int, mask strin
 	row.UpstreamCPU = upAfter.CPUSeconds - upBefore.CPUSeconds
 	row.WallSeconds = totalElapsed
 	row.ProxyCPU = p2Usage.CPU.Seconds()
+	guestEnd := time.Now()
+	guestAfter := sampleOtherCPU()
+	guestAfterTook := time.Since(guestEnd)
+	row.SystemCPU = systemCPUSeconds(guestBefore, guestAfter)
+	row.UnassignedCPU = max(0, row.SystemCPU-row.ProxyCPU-row.UpstreamCPU)
+	row.CounterReadMs = float64(max(guestBeforeTook, guestAfterTook)) / float64(time.Millisecond)
 	row.ProxyThreads = p2Usage.Threads
 	row.ProxyPeakBytes = p2Usage.CgroupPeak
 	row.ProxyPSSBytes = p2Usage.PSS
@@ -681,6 +894,7 @@ func (r *runner) runS8(ctx context.Context, c Contestant, budget int, mask strin
 	if totalElapsed > 0 && row.UpstreamCPU > 0 {
 		row.UpstreamShare = row.UpstreamCPU / totalElapsed / float64(upCPUs)
 	}
+	markHelperLimited(&row)
 	row.Metrics["startup_ms"] = medianOf(starts)
 	row.Metrics["shutdown_idle_ms"] = idleMs
 	row.Metrics["shutdown_loaded_ms"] = loadedMs

@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"flag"
@@ -31,7 +32,7 @@ func main() {
 	var lead time.Duration
 	var maxLateness time.Duration
 
-	flag.StringVar(&mode, "mode", "S1", "S1|S2|S3|S4|S5|S6|S7")
+	flag.StringVar(&mode, "mode", "S1", "S1|S2|S3|S4|S5|S5burst|S6|S7")
 	flag.StringVar(&cfg.Target, "target", "", "proxy or upstream host:port")
 	flag.StringVar(&cfg.Host, "host", "any", "absolute-form Host authority for S1")
 	flag.StringVar(&cfg.ConnectHost, "connect-host", "echo:443", "CONNECT authority")
@@ -107,6 +108,12 @@ func main() {
 
 	res, err := load.Run(ctx, cfg)
 	if res != nil {
+		if cfg.Progress != nil {
+			cfg.Progress(load.Event{Type: "event", Phase: "measure_end", UnixNano: time.Now().UnixNano()})
+			if st, serr := os.Stdin.Stat(); serr == nil && st.Mode()&os.ModeCharDevice == 0 {
+				_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+			}
+		}
 		res.Type = "result"
 		outMu.Lock()
 		_ = enc.Encode(res)

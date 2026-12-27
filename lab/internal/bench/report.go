@@ -1,8 +1,10 @@
 package bench
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"math"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -24,13 +26,25 @@ func medianValues(v []float64) (float64, float64, float64) {
 	return med, min, max
 }
 
+func fileHash(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "unreadable"
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
 func renderReport(opts Options, root, revision string, versions map[string]string, rates map[string]float64, capacities map[string]map[string]float64, trials []CapacityTrial, rows []Row, cmp *stats.Comparison, win windowsReport) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# spnego-proxy benchmark report\n\n")
 	fmt.Fprintf(&b, "- Time (UTC): %s\n", nowUTC())
 	fmt.Fprintf(&b, "- Git revision: `%s`\n", revision)
-	fmt.Fprintf(&b, "- Budget: %d vCPU per proxy; mask A = `%s`, mask B = `%s`; generator pinned 8-11; upstream pinned 4-7\n", opts.Budget, maskCPUs(opts.Budget, "A"), maskCPUs(opts.Budget, "B"))
+	fmt.Fprintf(&b, "- Budget: %d vCPU per proxy; mask A = `%s`, mask B = `%s`; generator pinned %s; upstream pinned %s\n", opts.Budget, maskCPUs(opts.Budget, "A"), maskCPUs(opts.Budget, "B"), generatorCPUs(), upstreamCPUs())
 	fmt.Fprintf(&b, "- Blocks: %d; scenarios: %s; contestants: %s\n", opts.Blocks, strings.Join(opts.Scenarios, ", "), strings.Join(contestantNames(opts.Contestants), ", "))
+	fmt.Fprintf(&b, "- Order seed: %d\n", opts.OrderSeed)
+	for _, c := range opts.Contestants {
+		fmt.Fprintf(&b, "- Binary of %s: sha256 `%s`\n", c.Name, fileHash(c.Bin))
+	}
 	if opts.Workload.Name != "" {
 		fmt.Fprintf(&b, "- Workload: held-out variant `%s`, not the published scenarios\n", opts.Workload.Name)
 	}
@@ -152,6 +166,12 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 					metric := strings.TrimPrefix(res.Metric, sc+"/")
 					ratio := fmt.Sprintf("%.3f (%+.1f%%)", res.MedianRatio, stats.Percent(res.MedianRatio))
 					ci := fmt.Sprintf("[%.3f, %.3f]", res.CILow, res.CIHigh)
+					if res.Blocks < opts.Blocks {
+						// An estimate from the pairs that are left could come from what was lost.
+						fmt.Fprintf(&b, "| %s | %s/%s | %d of %d | not measured | - | - | - | %.0f%% | %s | - |\n",
+							metric, res.Pair[0], res.Pair[1], res.Blocks, opts.Blocks, res.Margin*100, res.Verdict)
+						continue
+					}
 					winner := "-"
 					if res.Verdict == stats.WIN {
 						winner = res.Winner

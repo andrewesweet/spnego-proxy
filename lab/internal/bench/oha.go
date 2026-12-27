@@ -120,7 +120,7 @@ func (r *runner) runOhaS1Once(ctx context.Context, ohaBin string, c Contestant, 
 		return 0, 0, 0, 0, fmt.Errorf("oha warm-up: %w", err)
 	}
 	args := []string{
-		"-c", "8-11", ohaBin,
+		"-c", generatorCPUs(), ohaBin,
 		"-z", duration.String(),
 		"-c", strconv.Itoa(conns),
 		"--no-tui",

@@ -26,7 +26,7 @@ The answer comes in three parts, never one score:
 | Where is bulk-tunnel CPU won? | In the kernel path. Go with `splice` uses 0.10 CPU s per GiB relayed and the best copy loop 0.32. | measured, table below |
 | How far is Go from its limit? | Far. It writes each response header field with its own system call, 18 per request. Buffering that one write took it from about 17,000 to 34,000 req/s on one vCPU. | measured on a throwaway build |
 | Whose tools prove most? | Blood explored all 9,255 states of the breaker model natively. Rust has loom, shuttle and Miri. Go has fuzzing and fake time but no exhaustive scheduler. | measured on two planted bugs; U7 widens this |
-| Where to measure? | The laptop, in a private network namespace. Bravo has no AVX2, which Blood needs. | measured |
+| Where to measure? | The laptop, in a private network namespace. Bravo decides start-up and gives a second opinion on CPU. | measured |
 
 Minimal relays, one vCPU, 3 GiB relayed per run, five rotated rounds, every byte accounted for
 (`spikes/relay-rematch/run.sh`):
@@ -125,12 +125,16 @@ Those are single short runs, two at each setting. The LAN profile joins both rac
 
 1. Long fuzzing and sanitizer runs for Go and Rust, so that the laptop stays quiet. It has 14 GB of
    disk free, so caches are capped.
-2. A second opinion on Go against Rust. It is bare metal with four equal cores and hardware counters,
-   which WSL lacks. Blood cannot join: its programs need AVX2 and `blood build` has no CPU option.
+2. The start-up ranking, and a second opinion on CPU, for all three. It is bare metal with four equal
+   cores, and a `bind()` takes 0.01 ms there against 5 ms on the laptop. It has no AVX2, so all three
+   are built for x86-64-v2: `GOAMD64=v2`, `-C target-cpu=x86-64-v2` and `BLOOD_CPU=x86-64-v2`. An
+   earlier version of this plan said that Blood could not run there; that was wrong. The lab runs from
+   a scratch folder on the host's own loopback, with the KDC unpacked beside it. Throughput, overload
+   and two-core results stay on the laptop, because the generator would need Bravo's other cores.
 3. One run over the real switch after the final race, reported apart, to catch anything that
    emulation misses.
 
-Jobs 2 and 3 need changes that only the operator can make; job 1 needs none.
+Job 3 needs changes that only the operator can make; jobs 1 and 2 need none.
 
 ## Before the first thread starts
 
@@ -277,7 +281,7 @@ logs), its own proofs and its optimisation shortlist.
 | Kerberos | MIT libkrb5 through FFI, tickets in memory | same library through a C shim, on its own thread |
 | TLS to upstream | rustls with the operator's CA | OpenSSL through FFI |
 | Parser proof | proptest, cargo-fuzz | `verify.property`, `blood test --fuzz` |
-| Concurrency proof | loom on the breaker, shuttle on the relay, Miri on `unsafe` | `verify.Model` on the breaker, relay and drain; linearizability on the running code |
+| Concurrency proof | loom on the breaker, shuttle on the relay, Miri on `unsafe` | `verify.Model` on the breaker, relay and drain; linearizability on the running code was planned and not done (`ports/blood/LOG.md`) |
 | Main risk | FFI to libkrb5 needs `unsafe` | pre-1.0 compiler; a blocking call stalls every connection on its loop |
 
 Boxes for every slice, in each port:
@@ -300,14 +304,22 @@ thread files a minimal reproduction, and the report says Blood did not finish. T
 
 ## U6. Baseline race
 
-- [x] Depends on: U2, U3, U4, U5.
+- [x] Depends on: U2 (its behaviour; the boxes for TLA+, Perf and Release were open), U3, U4, U5.
 - [x] Change: none to code. 12 blocks at 1 vCPU, at 2 vCPU and with the LAN profile (S1, S2, S8 with
       `-rtt 500us`), then B1 builds. On 26 December the operator agreed to drop the second session:
       these figures guide the optimisation, and U9 races the baselines again beside the final versions.
-- [x] Live: every row has matching upstream and generator counts, verified body hashes and valid tokens.
+- [ ] Live: every row has matching upstream and generator counts, verified body hashes and valid tokens.
+      Open: `wrk` checks no bodies and leaves 45 to 64 requests a run unfinished at the deadline, and S5
+      and S8 do not check tokens.
 - [x] Perf: one table per scenario with winner or tie, interval, and any regression. Discard share reported:
       39 of 867 rows (4.5 %), each rerun with its whole block.
 - [x] The operator reads this before U8 starts. Done from the 1 vCPU session; the rest follows.
+- A later review found faults in the lab. With the exact signed-rank test in place of the bootstrap
+  p-value, one of the 135 verdicts changes: Blood no longer wins S2's p99 against Go on two cores.
+  "Loaded" memory in S5 was read after the last CONNECT and before any payload, and the simultaneous
+  dials overflowed only Rust's listen queue, so the S5 figures are not used. S7's recovery time also holds
+  the generator's own backlog. On two cores the helpers were over 70 % busy in most S3 and S4 rows, so
+  their CPU wins there are open. The final race measures all of this again with the repaired lab.
 
 B1 builds, median of 5 in seconds, 12 logical cores. Dependencies are already
 downloaded but not compiled, and that includes the standard library of Go:
@@ -315,11 +327,30 @@ downloaded but not compiled, and that includes the standard library of Go:
 | Release build | Go | Rust | Blood |
 |---|---:|---:|---:|
 | Clean | 5.94 | 23.80 | 2.99 |
-| One line changed | 0.40 | 2.26 | 0.52 |
+| One line changed | 0.40 | 2.25 | 0.52 |
 | Nothing changed | 0.06 | 0.08 | 0.36 |
 | Binary, MB | 7.5 | 6.3 | 1.1 |
 
 Blood's and Rust's binaries load libkrb5 from the system, and Blood's also loads OpenSSL.
+Go and Rust started from an empty cache of compiled code. Blood keeps a store outside the build folder
+that was not emptied, so its clean build may be too fast. The final race repeats it from an empty store.
+
+Bravo, the same source built for x86-64-v2, 12 blocks, one core, medians; ratios with a bootstrap 95 % interval:
+
+| Metric | Go | Rust | Blood | Rust/Go | Blood/Go | Blood/Rust |
+|---|---:|---:|---:|---|---|---|
+| Start to first 200, ms | 19.8 | 60.2 | 16.5 | 3.04 [3.01, 3.07] | 0.84 [0.82, 0.85] | 0.27 [0.27, 0.28] |
+| CPU s per 1k requests (S1, 1,500 req/s) | 0.292 | 0.079 | 0.081 | 0.27 [0.26, 0.27] | 0.28 [0.27, 0.29] | 1.04 [1.02, 1.04] |
+| CPU ms per tunnel (S2, 400/s) | 0.62 | 0.44 | 0.53 | 0.73 [0.69, 0.74] | 0.85 [0.76, 0.94] | 1.23 [1.12, 1.30] |
+| CPU s per GiB of tunnel (S4, 1 GiB) | 1.04 | 1.11 | 0.82 | 1.07 [1.05, 1.11] | 0.78 [0.78, 0.79] | 0.73 [0.71, 0.75] |
+
+One session, and the build of the lab was not a clean commit (`8d98310+dirty`), so the final race repeats
+these rows. The generator had one core and was 99 to 100 % busy in S1 and S4 and 78 % in S2: read the CPU
+figures as support for the laptop, never alone. S4 at 8 GiB each way was killed by a 60 s limit six times;
+the rows above come from runs with 1 GiB each way.
+A profile of Rust's start is led by the `jent_*` functions, with which its TLS library, aws-lc, gathers
+timing-jitter entropy. How much of the 60 ms they cause has not been tested by removing them. On the laptop the start-up medians were 39, 44 and 42 ms.
+Rust and Blood change places in S1 and S2 between the two machines, so neither leads on CPU there.
 
 ## U7. What each language's tools catch
 

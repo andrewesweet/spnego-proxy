@@ -12,6 +12,7 @@ import (
 )
 
 func runS4(ctx context.Context, cfg *Config, res *Result) error {
+	emit(cfg, Event{Phase: "measure_start", UnixNano: time.Now().UnixNano()})
 	if cfg.Bytes < int64(cfg.Tunnels) {
 		// Very small targets still open every tunnel; the remainder is spread
 		// one byte at a time.
@@ -34,6 +35,8 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 	}
 	stats := make([]WorkerCPU, 2*cfg.Tunnels)
 	start := time.Now()
+	stalls := newStallTracker()
+	stalls.start(start)
 	var wg sync.WaitGroup
 	for i := 0; i < cfg.Tunnels; i++ {
 		target := cfg.Bytes / int64(cfg.Tunnels)
@@ -116,6 +119,7 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 					}
 					_, _ = h.Write(buf[:n])
 					sent.Add(n)
+					stalls.observe(time.Now())
 					off += n
 				}
 				sum := h.Sum(nil)
@@ -147,6 +151,7 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 						break
 					}
 					recv.Add(n)
+					stalls.observe(time.Now())
 					// Verify header: tunnel id and offset, then the payload
 					// against the per-tunnel base pattern.
 					if n < 8 {
@@ -202,6 +207,7 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 	}
 	wg.Wait()
 	end := time.Now()
+	stalls.finish(end)
 	errorsMu.Lock()
 	res.Errors = errs
 	errorsMu.Unlock()
@@ -209,6 +215,7 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 	res.Success = success.Load()
 	res.BytesSent = sent.Load()
 	res.BytesReceived = recv.Load()
+	res.StallsOver100ms = stalls.total()
 	res.Unfinished = res.TunnelsOpened - res.Success
 	if res.Unfinished < 0 {
 		res.Unfinished = 0

@@ -46,6 +46,7 @@ func (r *runner) capacityTrial(ctx context.Context, scenario string, c Contestan
 		Success:             row.GeneratorCount,
 		Scheduled:           row.Scheduled,
 		Errors:              row.Errors.Total,
+		ErrorClasses:        row.Errors,
 		Missed:              row.Missed,
 		Unfinished:          row.Unfinished,
 		Duration:            row.WallSeconds,
@@ -61,12 +62,205 @@ func (r *runner) capacityTrial(ctx context.Context, scenario string, c Contestan
 	return tr, row
 }
 
+// searchCapacity finds a confirmed rate with a tested upper rate at most 10 %
+// higher that failed twice. It steps down after a failed confirmation, then
+// searches up again once a lower rate is confirmed.
+func searchCapacity(probe func(rate float64, dur time.Duration, label string) (CapacityTrial, error), initial, maxRate float64, capDur, confirmDur time.Duration) (float64, error) {
+	quickPass := map[int]bool{}
+	quickFail := map[int]bool{}
+	fullFail := map[int]int{}
+	var lo, hi float64
+	quick := func(rate float64, label string) (bool, error) {
+		tr, err := probe(rate, capDur, label)
+		if err != nil {
+			return false, err
+		}
+		key := int(math.Round(rate))
+		if tr.Pass {
+			quickPass[key] = true
+			delete(quickFail, key)
+			if rate > lo {
+				lo = rate
+			}
+			if hi > 0 && rate >= hi {
+				hi = 0
+			}
+		} else {
+			quickFail[key] = true
+			if hi == 0 || rate < hi {
+				hi = rate
+			}
+		}
+		return tr.Pass, nil
+	}
+	confirm := func(rate float64) (bool, error) {
+		tr, err := probe(rate, confirmDur, "confirm")
+		if err != nil {
+			return false, err
+		}
+		key := int(math.Round(rate))
+		if tr.Pass {
+			delete(quickFail, key)
+			quickPass[key] = true
+			if rate > lo {
+				lo = rate
+			}
+			if hi > 0 && rate >= hi {
+				hi = 0
+			}
+		} else {
+			fullFail[key]++
+			if hi == 0 || rate < hi {
+				hi = rate
+			}
+		}
+		return tr.Pass, nil
+	}
+
+	rate := initial
+	for {
+		if rate < 10 {
+			return 0, fmt.Errorf("no passing capacity trial at <= 50 req/s")
+		}
+		pass, err := quick(rate, "seek")
+		if err != nil {
+			return 0, err
+		}
+		if pass {
+			break
+		}
+		if rate <= 50 {
+			return 0, fmt.Errorf("no passing capacity trial at <= 50 req/s")
+		}
+		rate /= 2
+	}
+	for lo < maxRate {
+		next := lo * 2
+		if next > maxRate {
+			next = maxRate
+		}
+		pass, err := quick(next, "grow")
+		if err != nil {
+			return 0, err
+		}
+		if pass {
+			lo = next
+			if lo >= maxRate {
+				return 0, fmt.Errorf("no failing rate at or below %.0f req/s", maxRate)
+			}
+			continue
+		}
+		hi = next
+		break
+	}
+	if hi == 0 {
+		return 0, fmt.Errorf("no failing rate at or below %.0f req/s", maxRate)
+	}
+	for range 8 {
+		if hi/lo <= 1.04 {
+			break
+		}
+		mid := math.Round(math.Sqrt(lo * hi))
+		if mid <= lo || mid >= hi {
+			break
+		}
+		pass, err := quick(mid, "refine")
+		if err != nil {
+			return 0, err
+		}
+		if pass {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+
+	confirmed := 0.0
+	candidate := lo
+	for attempt := 0; attempt < 80; attempt++ {
+		if confirmed == 0 {
+			if candidate < 10 {
+				return 0, fmt.Errorf("capacity candidate did not confirm")
+			}
+			pass, err := confirm(candidate)
+			if err != nil {
+				return 0, err
+			}
+			if pass {
+				confirmed = candidate
+				continue
+			}
+			next := math.Floor(candidate * 0.9)
+			if next >= candidate {
+				next = candidate - 1
+			}
+			found := false
+			for step := 0; step < 8 && next >= 10; step++ {
+				pass, err := quick(next, "preconfirm")
+				if err != nil {
+					return 0, err
+				}
+				if pass {
+					candidate = next
+					found = true
+					break
+				}
+				next = math.Floor(next * 0.9)
+				if next >= candidate {
+					next = candidate - 1
+				}
+			}
+			if !found {
+				return 0, fmt.Errorf("capacity candidate did not confirm")
+			}
+			continue
+		}
+		maxUpper := math.Floor(confirmed * 1.10)
+		if maxUpper <= confirmed {
+			return 0, fmt.Errorf("no rate within 10%% above confirmed capacity %.0f", confirmed)
+		}
+		certified := false
+		for key, n := range fullFail {
+			r := float64(key)
+			if r > confirmed && r <= maxUpper && n >= 2 {
+				certified = true
+				break
+			}
+		}
+		if certified {
+			return confirmed, nil
+		}
+		upper := maxUpper
+		if hi > confirmed && hi <= maxUpper {
+			upper = hi
+		}
+		upper = math.Round(upper)
+		promoted := false
+		for fullFail[int(upper)] < 2 {
+			pass, err := confirm(upper)
+			if err != nil {
+				return 0, err
+			}
+			if pass {
+				confirmed = upper
+				promoted = true
+				break
+			}
+		}
+		if promoted {
+			continue
+		}
+		return confirmed, nil
+	}
+	return 0, fmt.Errorf("capacity search did not converge")
+}
+
 func (r *runner) findCapacity(ctx context.Context, scenario string, c Contestant, budget int) (float64, []CapacityTrial, error) {
 	var trials []CapacityTrial
-	var busy error // set when interference spoilt every attempt of a trial
-	trial := func(rate float64, dur time.Duration, label string) (bool, Row) {
+	var busy error
+	probe := func(rate float64, dur time.Duration, label string) (CapacityTrial, error) {
 		if busy != nil {
-			return false, Row{}
+			return CapacityTrial{}, busy
 		}
 		tr, row, err := undisturbed(func() (CapacityTrial, Row) {
 			tr, row := r.capacityTrial(ctx, scenario, c, budget, "A", rate, dur, 0)
@@ -76,112 +270,23 @@ func (r *runner) findCapacity(ctx context.Context, scenario string, c Contestant
 		}, func() error { return r.waitForCalm(ctx) })
 		if err != nil {
 			busy = fmt.Errorf("%s %s: capacity search at %.0f req/s: %w", scenario, c.Name, rate, err)
-			return false, row
+			return tr, busy
 		}
-		return tr.Pass, row
+		_ = row
+		return tr, nil
 	}
-
 	initial := 2000.0
 	if scenario == "S2" {
 		initial = 500.0
 	}
-	rate := initial
-	var lo, hi float64
-	// Find a passing rate.
-	for {
-		pass, row := trial(rate, r.opts.CapacityDuration, "seek")
-		if busy != nil {
-			return 0, trials, busy
-		}
-		if pass {
-			lo = rate
-			break
-		}
-		if row.InvalidReason != "" && rate <= 50 {
-			return 0, trials, fmt.Errorf("%s %s: no passing capacity trial: %s", scenario, c.Name, row.InvalidReason)
-		}
-		if rate <= 50 {
-			return 0, trials, fmt.Errorf("%s %s: no passing capacity trial at <= 50 req/s", scenario, c.Name)
-		}
-		rate /= 2
-	}
-	// Grow until a trial fails.
-	const maxRate = 64000.0
-	for lo < maxRate {
-		next := lo * 2
-		if next > maxRate {
-			next = maxRate
-		}
-		pass, _ := trial(next, r.opts.CapacityDuration, "grow")
-		if busy != nil {
-			return 0, trials, busy
-		}
-		if pass {
-			lo = next
-			if lo == maxRate {
-				break
-			}
-			continue
-		}
-		hi = next
-		break
-	}
-	if hi == 0 {
-		hi = lo * 1.5
-	}
-	// Geometric refine between the highest pass and lowest fail.
-	for i := 0; i < 6 && hi/lo > 1.04; i++ {
-		mid := math.Round(math.Sqrt(lo*hi)/10) * 10
-		if mid <= lo || mid >= hi {
-			break
-		}
-		pass, _ := trial(mid, r.opts.CapacityDuration, "refine")
-		if busy != nil {
-			return 0, trials, busy
-		}
-		if pass {
-			lo = mid
-		} else {
-			hi = mid
-		}
-	}
-	// Confirm the candidate with a separate run at the confirmation duration.
-	// If a long confirmation fails, pre-confirm shorter runs stepping down
-	// find a stable lower candidate before paying another full confirmation.
-	candidate := lo
-	short := r.opts.ConfirmDuration
-	if short > 5*time.Second {
-		short = 5 * time.Second
-	}
-	for attempt := 0; attempt < 12; attempt++ {
-		pass, _ := trial(candidate, r.opts.ConfirmDuration, "confirm")
-		if pass {
-			return candidate, trials, nil
-		}
-		if busy != nil {
-			return 0, trials, busy
-		}
-		if short < r.opts.ConfirmDuration {
-			for step := 0; step < 6; step++ {
-				candidate = math.Floor(candidate*0.9/10) * 10
-				if candidate < 10 {
-					break
-				}
-				if ok, _ := trial(candidate, short, "preconfirm"); ok {
-					break
-				}
-			}
-		} else {
-			candidate = math.Floor(candidate*0.9/10) * 10
-		}
-		if candidate < 10 {
-			break
-		}
-	}
+	rate, err := searchCapacity(probe, initial, 64000, r.opts.CapacityDuration, r.opts.ConfirmDuration)
 	if busy != nil {
 		return 0, trials, busy
 	}
-	return 0, trials, fmt.Errorf("%s %s: capacity candidate did not confirm", scenario, c.Name)
+	if err != nil {
+		return 0, trials, fmt.Errorf("%s %s: %w", scenario, c.Name, err)
+	}
+	return rate, trials, nil
 }
 
 // findSaturation is the median throughput of three closed-loop runs. The capacity

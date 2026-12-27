@@ -19,6 +19,8 @@ func (r *runner) runS3(ctx context.Context, c Contestant, opts Options, mask str
 	}
 	var (
 		totalProxyCPU, totalUpCPU, totalLabCPU, totalGenCPU, totalWall float64
+		totalSystemCPU, totalUnassignedCPU                             float64
+		maxCounterReadMs                                               float64
 		totalScheduled, totalSuccess, totalMissed                      int64
 		totalUnfinished, totalUpCount, totalViol                       int64
 		totalErrors                                                    ErrorsJSON
@@ -115,7 +117,7 @@ func (r *runner) runS3(ctx context.Context, c Contestant, opts Options, mask str
 		if genCPUs <= 0 {
 			genCPUs = 4
 		}
-		genShare := gen.ProcessCPUSeconds / elapsed / float64(genCPUs)
+		genShare := m.genCPU / elapsed / float64(genCPUs)
 		if genShare > maxGenShare {
 			maxGenShare = genShare
 		}
@@ -146,7 +148,13 @@ func (r *runner) runS3(ctx context.Context, c Contestant, opts Options, mask str
 		totalProxyCPU += proxyCPU
 		totalUpCPU += upCPU
 		totalLabCPU += m.labCPU
-		totalGenCPU += gen.ProcessCPUSeconds
+		totalGenCPU += m.genCPU
+		totalSystemCPU += m.systemCPU
+		totalUnassignedCPU += m.unassignedCPU
+		counterMs := float64(m.counterRead) / float64(time.Millisecond)
+		if counterMs > maxCounterReadMs {
+			maxCounterReadMs = counterMs
+		}
 		totalWall += elapsed
 		totalScheduled += gen.Scheduled
 		totalSuccess += gen.Success
@@ -182,6 +190,9 @@ func (r *runner) runS3(ctx context.Context, c Contestant, opts Options, mask str
 	row.ProxyCPU = totalProxyCPU
 	row.UpstreamCPU = totalUpCPU
 	row.LabCPU = totalLabCPU
+	row.SystemCPU = totalSystemCPU
+	row.UnassignedCPU = totalUnassignedCPU
+	row.CounterReadMs = maxCounterReadMs
 	row.GeneratorCPU = totalGenCPU
 	row.WallSeconds = totalWall
 	row.ProxyPeakBytes = peakBytes
@@ -194,6 +205,7 @@ func (r *runner) runS3(ctx context.Context, c Contestant, opts Options, mask str
 	if totalWall > 0 {
 		row.ProxyCPUShare = totalProxyCPU / totalWall / float64(opts.Budget)
 	}
+	markHelperLimited(&row)
 	return row
 }
 
@@ -284,13 +296,13 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 		Rate:           capacity,
 		StepDuration:   opts.FixedRunDuration,
 		FinalDuration:  final,
-		Conns:          64,
+		Conns:          512,
 		BodySize:       1024,
 		Timeout:        5 * time.Second,
 		Drain:          2 * time.Second,
 		Lead:           20 * time.Millisecond,
 		QueueCap:       64,
-		WarmupRequests: 1,
+		WarmupRequests: 0,
 		Seed:           1,
 		SetGC:          true,
 		GCPercent:      -1,
@@ -321,9 +333,7 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 	upReq := m.upAfter.Requests - m.upBefore.Requests
 	row.UpstreamCount = upReq
 	row.GeneratorCount = gen.Success
-	if row.Violations != 0 {
-		invalidate(&row, fmt.Sprintf("upstream violations %d", row.Violations))
-	}
+	validateS7(&row, gen, upReq)
 	if row.GenCPUShare >= helperLimit {
 		invalidate(&row, fmt.Sprintf("generator busy %.0f%% >= %.0f%%", row.GenCPUShare*100, helperLimit*100))
 	}
@@ -345,8 +355,12 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 			DurationSeconds: st.DurationSeconds,
 			Scheduled:       st.Scheduled,
 			Started:         st.Started,
+			Sent:            st.Sent,
 			Success:         st.Success,
 			Missed:          st.Missed,
+			NotOffered:      st.NotOffered,
+			Refused:         st.Refused,
+			Failed:          st.Failed,
 			GoodputRPS:      st.GoodputRPS,
 			P99Ms:           st.Latency.P99Ms,
 			P50Ms:           st.Latency.P50Ms,
@@ -363,6 +377,24 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 	row.Metrics["goodput_2x_share"] = overloadShare(row.Steps)
 	r.checkToken(&row, m.upAfter.Tokens)
 	return row
+}
+
+// validateS7 makes body integrity and the upstream count fatal, while proxy
+// overload errors stay as data.
+func validateS7(row *Row, gen *load.Result, upReq int64) {
+	if row.Violations != 0 {
+		invalidate(row, fmt.Sprintf("upstream violations %d", row.Violations))
+	}
+	if gen.Errors.BadHash != 0 {
+		invalidate(row, fmt.Sprintf("body hash mismatch=%d", gen.Errors.BadHash))
+	}
+	// A request that got no answer may or may not have reached the upstream, so
+	// the count has bounds: every good answer came from there, no refusal did.
+	least := gen.Success + gen.ProbeSuccess
+	most := (gen.Sent - gen.Errors.Status) + (gen.ProbeSent - gen.ProbeStatus)
+	if upReq < least || upReq > most {
+		invalidate(row, fmt.Sprintf("upstream requests %d outside %d..%d (good answers..sent and not refused)", upReq, least, most))
+	}
 }
 
 // overloadShare is the throughput at twice the capacity over that of the best

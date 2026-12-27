@@ -42,7 +42,9 @@ type Options struct {
 	S5Hold           time.Duration
 	FixedRates       map[string]float64 // scenario -> absolute rate, skips capacity search
 	SkipCapacity     bool
-	Workload         Workload // zero: the published scenarios
+	Workload         Workload    // zero: the published scenarios
+	OrderSeed        int64       // running order and masks; zero takes the time
+	Pairs            [][2]string // comparisons named in advance; empty means all
 	Progress         func(string)
 }
 
@@ -52,6 +54,9 @@ func (o *Options) defaults() {
 	}
 	if o.Blocks <= 0 {
 		o.Blocks = 1
+	}
+	if o.OrderSeed == 0 {
+		o.OrderSeed = time.Now().Unix()
 	}
 	if len(o.Scenarios) == 0 {
 		o.Scenarios = []string{"S1", "S1max", "S1wrk", "S2", "S4", "S5", "S8"}
@@ -92,11 +97,7 @@ func (o *Options) defaults() {
 		}
 	}
 	if o.S5Hold <= 0 {
-		if o.Quick {
-			o.S5Hold = 200 * time.Millisecond
-		} else {
-			o.S5Hold = 600 * time.Millisecond
-		}
+		o.S5Hold = time.Second
 	}
 	if o.Progress == nil {
 		o.Progress = func(string) {}
@@ -127,8 +128,12 @@ type StepRow struct {
 	DurationSeconds float64    `json:"duration_seconds"`
 	Scheduled       int64      `json:"scheduled"`
 	Started         int64      `json:"started"`
+	Sent            int64      `json:"sent"`
 	Success         int64      `json:"success"`
 	Missed          int64      `json:"missed"`
+	NotOffered      int64      `json:"not_offered"`
+	Refused         int64      `json:"refused"`
+	Failed          int64      `json:"failed"`
 	GoodputRPS      float64    `json:"goodput_rps"`
 	P99Ms           float64    `json:"p99_ms"`
 	P50Ms           float64    `json:"p50_ms"`
@@ -162,6 +167,7 @@ type Row struct {
 	Scheduled           int64              `json:"scheduled"`
 	Missed              int64              `json:"missed"`
 	Unfinished          int64              `json:"unfinished"`
+	StallsOver100ms     int64              `json:"stalls_over_100ms"`
 	UpstreamCount       int64              `json:"upstream_count"`
 	GeneratorCount      int64              `json:"generator_count"`
 	Violations          int64              `json:"violations"`
@@ -177,6 +183,10 @@ type Row struct {
 	ProxyCPU            float64            `json:"proxy_cpu_seconds"`
 	UpstreamCPU         float64            `json:"upstream_cpu_seconds"`
 	LabCPU              float64            `json:"lab_cpu_seconds"` // whole guest less outside processes
+	SystemCPU           float64            `json:"system_cpu_seconds"`
+	UnassignedCPU       float64            `json:"unassigned_cpu_seconds"`
+	CounterReadMs       float64            `json:"counter_read_ms"`
+	HelperLimited       bool               `json:"helper_limited"`
 	WallSeconds         float64            `json:"wall_seconds"`
 	Rate                float64            `json:"rate,omitempty"`
 	GitRevision         string             `json:"git_revision"`
@@ -186,28 +196,29 @@ type Row struct {
 
 // CapacityTrial is one capacity-search or confirmation attempt.
 type CapacityTrial struct {
-	Scenario            string  `json:"scenario"`
-	Contestant          string  `json:"contestant"`
-	Block               int     `json:"block"` // 0 for search/confirm
-	Rate                float64 `json:"rate"`
-	Pass                bool    `json:"pass"`
-	Reason              string  `json:"reason,omitempty"`
-	P99Ms               float64 `json:"p99_ms"`
-	P50Ms               float64 `json:"p50_ms"`
-	Success             int64   `json:"success"`
-	Scheduled           int64   `json:"scheduled"`
-	Errors              int64   `json:"errors"`
-	Missed              int64   `json:"missed"`
-	Unfinished          int64   `json:"unfinished"`
-	Duration            float64 `json:"duration_seconds"`
-	GenCPUShare         float64 `json:"generator_cpu_share"`
-	UpstreamShare       float64 `json:"upstream_cpu_share"`
-	ProxyCPUShare       float64 `json:"proxy_cpu_share"`
-	OtherCPUCores       float64 `json:"other_cpu_cores"`
-	CacheDrops          int64   `json:"cache_drops"`
-	WindowsOtherCores   float64 `json:"windows_other_cores"`
-	WindowsMinFreeBytes int64   `json:"windows_min_free_bytes"`
-	Discarded           bool    `json:"discarded"`
+	Scenario            string     `json:"scenario"`
+	Contestant          string     `json:"contestant"`
+	Block               int        `json:"block"` // 0 for search/confirm
+	Rate                float64    `json:"rate"`
+	Pass                bool       `json:"pass"`
+	Reason              string     `json:"reason,omitempty"`
+	P99Ms               float64    `json:"p99_ms"`
+	P50Ms               float64    `json:"p50_ms"`
+	Success             int64      `json:"success"`
+	Scheduled           int64      `json:"scheduled"`
+	Errors              int64      `json:"errors"`
+	ErrorClasses        ErrorsJSON `json:"error_classes"`
+	Missed              int64      `json:"missed"`
+	Unfinished          int64      `json:"unfinished"`
+	Duration            float64    `json:"duration_seconds"`
+	GenCPUShare         float64    `json:"generator_cpu_share"`
+	UpstreamShare       float64    `json:"upstream_cpu_share"`
+	ProxyCPUShare       float64    `json:"proxy_cpu_share"`
+	OtherCPUCores       float64    `json:"other_cpu_cores"`
+	CacheDrops          int64      `json:"cache_drops"`
+	WindowsOtherCores   float64    `json:"windows_other_cores"`
+	WindowsMinFreeBytes int64      `json:"windows_min_free_bytes"`
+	Discarded           bool       `json:"discarded"`
 }
 
 // Summary is the result of a bench run.
