@@ -117,7 +117,7 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 				if !admitClient(ctx, conn, cfg, slots, waiting, taken) {
 					return
 				}
-				stop := context.AfterFunc(force, func() { _ = conn.Close() })
+				stop := context.AfterFunc(force, func() { resetConn(conn) })
 				defer stop()
 				t := serveClient(ctx, conn, cfg)
 				if t == nil {

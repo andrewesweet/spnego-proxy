@@ -76,6 +76,9 @@ func (c *socketCopier) copy() error {
 	}
 	armed := false
 	for {
+		if c.clock.stopped.Load() {
+			return net.ErrClosed
+		}
 		if !armed {
 			remaining := c.clock.remaining()
 			if remaining <= 0 {

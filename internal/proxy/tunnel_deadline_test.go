@@ -1,0 +1,213 @@
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// TestTunnelTLS12EndForceInterruptsClientDrain covers a TLS 1.2 upstream end
+// while the client stays open: the end reaches the client, and cancelling the
+// force context (shutdown D) ends the final drain well before F.
+func TestTunnelTLS12EndForceInterruptsClientDrain(t *testing.T) {
+	client, conn, peer, upstream := newTunnelTestConnections(t, "tls12")
+	force, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tunnel := newTunnel(conn, peer, bufio.NewReader(conn), bufio.NewReader(peer), time.Minute)
+	tunnel.force = force
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tunnel.run()
+	}()
+
+	if _, err := io.WriteString(upstream, "end"); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeWrite(upstream); err != nil {
+		t.Fatalf("half-close upstream: %v", err)
+	}
+	if err := client.SetReadDeadline(time.Now().Add(rawIOTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(client)
+	if err != nil || string(got) != "end" {
+		t.Fatalf("client read %q, %v; want end and EOF", got, err)
+	}
+
+	start := time.Now()
+	cancel()
+	select {
+	case <-done:
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("force context took %v to interrupt final drain, want <1s", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("force context did not interrupt final drain within 1s")
+	}
+}
+
+// TestTunnelTLS12EndWithBlockedUploadReachesClient checks that a TLS 1.2
+// upstream end still reaches the client promptly with T=0 while the upload is
+// blocked on the unread upstream.
+func TestTunnelTLS12EndWithBlockedUploadReachesClient(t *testing.T) {
+	client, conn, peer, upstream := newTunnelTestConnections(t, "tls12")
+	tunnel := newTunnel(conn, peer, bufio.NewReader(conn), bufio.NewReader(peer), 0)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tunnel.run()
+	}()
+
+	var uploaded atomic.Int64
+	uploadStopped := make(chan struct{})
+	go func() {
+		defer close(uploadStopped)
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := client.Write(buf)
+			uploaded.Add(int64(n))
+			if err != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		_ = client.Close()
+		<-uploadStopped
+	}()
+
+	deadline := time.Now().Add(rawIOTimeout)
+	for {
+		before := uploaded.Load()
+		time.Sleep(100 * time.Millisecond)
+		if after := uploaded.Load(); after > 0 && after == before {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("upload did not block after %d bytes", uploaded.Load())
+		}
+	}
+
+	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if _, err := io.WriteString(upstream, "end"); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeWrite(upstream); err != nil {
+		t.Fatalf("half-close upstream: %v", err)
+	}
+	got, err := io.ReadAll(client)
+	if err != nil || string(got) != "end" {
+		t.Fatalf("client read %q, %v; want end and EOF with upload blocked", got, err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("client got the end after %v, want <1s", elapsed)
+	}
+	_ = client.Close()
+	select {
+	case <-done:
+	case <-time.After(lingerTimeout + time.Second):
+		t.Fatal("TLS shutdown exceeded the final drain budget")
+	}
+}
+
+// TestTunnelSetupTimeoutSilentUpstream checks that TUNNEL-6's CONNECT setup
+// timeout ends a silent upstream wait with 504 http_response_timeout.
+func TestTunnelSetupTimeoutSilentUpstream(t *testing.T) {
+	const setupTimeout = 200 * time.Millisecond
+	const body = "spnego-proxy error: http_response_timeout\n\nThe proxy timed out waiting for a response.\n\nSuggested action: Retry the request. If the server is known to be slow to answer, raise -response-timeout.\n"
+
+	serverAddr, events := startProbeTCPServer(t, nil)
+	cfg := defaultTestConfig(serverAddr, &stubTokenProvider{token: "test-token"})
+	cfg.ResponseTimeout = 0
+	cfg.TunnelSetupTimeout = setupTimeout
+	addr, _, _ := startServeForTest(t, cfg, time.Second)
+	client := dialRawClient(t, addr)
+
+	sent := time.Now()
+	writeProxyConnect(t, client, "example.com:443")
+	raw := readAllUntilClose(t, client)
+	elapsed := time.Since(sent)
+	assertExactProxyError(t, raw, http.StatusGatewayTimeout, "spnego-proxy; error=http_response_timeout", strconv.Itoa(len(body)), body)
+	if elapsed < setupTimeout/2 || elapsed > setupTimeout+2*time.Second {
+		t.Errorf("CONNECT refusal after %v, want about %v", elapsed, setupTimeout)
+	}
+	waitForServerClosure(t, events)
+}
+
+// TestTunnelSetupClientAbortClosesSilentUpstream checks that a client abort
+// before the CONNECT commit closes an upstream that never answers.
+func TestTunnelSetupClientAbortClosesSilentUpstream(t *testing.T) {
+	seen := make(chan struct{}, 1)
+	closed := make(chan error, 1)
+	upstream := startRawTCPServer(t, func(conn net.Conn) {
+		br := bufio.NewReader(conn)
+		if _, err := http.ReadRequest(br); err != nil {
+			return
+		}
+		seen <- struct{}{}
+		_ = conn.SetReadDeadline(time.Now().Add(rawIOTimeout))
+		_, err := br.Read(make([]byte, 1))
+		closed <- err
+	})
+
+	cfg := defaultTestConfig(upstream.Addr(), &stubTokenProvider{token: "test-token"})
+	cfg.ResponseTimeout = 0
+	cfg.TunnelSetupTimeout = 0
+	addr, _, _ := startServeForTest(t, cfg, time.Second)
+	client := dialRawClient(t, addr)
+	writeProxyConnect(t, client, "example.com:443")
+	select {
+	case <-seen:
+	case <-time.After(rawIOTimeout):
+		t.Fatal("upstream did not receive the CONNECT")
+	}
+
+	abortAt := time.Now()
+	tcp, ok := client.(*net.TCPConn)
+	if !ok {
+		t.Fatalf("client connection is %T, want *net.TCPConn", client)
+	}
+	if err := tcp.SetLinger(0); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.Close()
+	select {
+	case err := <-closed:
+		if !isExpectedCloseError(err) {
+			t.Fatalf("upstream read after client abort: %v, want closed connection", err)
+		}
+		if elapsed := time.Since(abortAt); elapsed > 2*time.Second {
+			t.Fatalf("upstream closed after %v, want within 2s", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy left the silent upstream open after the client aborted")
+	}
+}
+
+func TestTunnelTLSBareFINIsAnAbort(t *testing.T) {
+	client, conn, peer, upstream := newTunnelTestConnections(t, "tls")
+	tunnel := newTunnel(conn, peer, bufio.NewReader(conn), bufio.NewReader(peer), time.Minute)
+	done := make(chan struct{})
+	go func() { defer close(done); tunnel.run() }()
+	_ = upstream.(*tls.Conn).NetConn().Close()
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := client.Read(make([]byte, 1)); err == nil || errors.Is(err, io.EOF) || isTimeoutError(err) {
+		t.Fatalf("expected reset after TCP FIN without TLS alert, got %v", err)
+	}
+	waitForDone(t, done)
+	if tunnel.reason != "remote_aborted" {
+		t.Fatalf("reason %q, want remote_aborted", tunnel.reason)
+	}
+}

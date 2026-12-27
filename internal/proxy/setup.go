@@ -207,7 +207,14 @@ func (s *ClientSession) commitTunnel(req *http.Request, peer net.Conn, reader *h
 	_ = s.conn.SetWriteDeadline(time.Time{})
 	if err != nil {
 		logForwardError(err, peer.RemoteAddr(), s.conn.RemoteAddr())
-		t.cut("client_aborted")
+		switch {
+		case t.force.Err() != nil:
+			t.cut("shutdown")
+		case isTimeoutError(err):
+			t.cut("write_timeout")
+		default:
+			t.cut("client_aborted")
+		}
 	}
 	slog.Debug("CONNECT tunnel established", "target", req.Host, "client_addr", s.clientAddr)
 }
