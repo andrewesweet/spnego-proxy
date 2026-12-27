@@ -445,6 +445,14 @@ func ExecuteDeclarative(ctx context.Context, c CaseFile, k *env.KDC, bin string,
 	if len(upErrs) > 0 {
 		return fmt.Errorf("upstream assertions: %s\nproxy stderr:\n%s", strings.Join(upErrs, "; "), tailLines(string(proxy.Stderr()), 40))
 	}
+	if len(upSrv.tokens) > 0 {
+		book := newTokenBook(k)
+		for i, auth := range upSrv.tokens {
+			if _, err := book.read(auth, fmt.Sprintf("upstream transmission %d", i+1)); err != nil {
+				return err
+			}
+		}
+	}
 	if len(tgtErrs) > 0 {
 		return fmt.Errorf("target assertions: %s\nproxy stderr:\n%s", strings.Join(tgtErrs, "; "), tailLines(string(proxy.Stderr()), 40))
 	}

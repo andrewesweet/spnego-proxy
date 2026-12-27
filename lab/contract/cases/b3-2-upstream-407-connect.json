@@ -1,7 +1,7 @@
 {
   "id": "b3-2-upstream-407-connect",
   "catalogue": "STD-B3.2",
-  "catches": "relays an upstream 407 to the client, or hides why it failed",
+  "catches": "skips the second CONNECT, repeats a token, sends a third CONNECT or relays the challenge",
   "flags": [],
   "upstream": [
     {
@@ -10,12 +10,41 @@
           "op": "read_request_head",
           "expect": {
             "method": "CONNECT",
-            "target": "example.com:443"
+            "target": "example.com:443",
+            "fresh_token": true
           }
         },
         {
           "op": "send",
-          "text": "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nContent-Length: 6\r\n\r\ndenied"
+          "text": "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nConnection: close\r\nContent-Length: 6\r\n\r\ndenied"
+        },
+        {
+          "op": "half_close"
+        },
+        {
+          "op": "expect_closed"
+        }
+      ]
+    },
+    {
+      "steps": [
+        {
+          "op": "read_request_head",
+          "expect": {
+            "method": "CONNECT",
+            "target": "example.com:443",
+            "fresh_token": true
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nConnection: close\r\nContent-Length: 6\r\n\r\ndenied"
+        },
+        {
+          "op": "half_close"
+        },
+        {
+          "op": "expect_closed"
         }
       ]
     }
@@ -48,6 +77,10 @@
           },
           {
             "name": "Proxy-Authenticate",
+            "absent": true
+          },
+          {
+            "name": "Proxy-Authentication-Info",
             "absent": true
           }
         ],

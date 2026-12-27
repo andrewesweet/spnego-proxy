@@ -1,6 +1,7 @@
 {
   "cases": [
     "rule-*",
+    "b3-2-upstream-407-*",
     "cli-drain-timeout-negative",
     "errors-1-credential-reuse",
     "noproxy-7-get-*",
@@ -19,7 +20,8 @@
     "tunnel-4-get-connect-tokens",
     "tls-bad-name",
     "tls-bad-name-mapping",
-    "tls-below-1-2-refused"
+    "tls-below-1-2-refused",
+    "tls-tunnel-half-close*"
   ],
   "not_applicable": {},
   "variants": {
@@ -58,6 +60,7 @@
       "rule-breaker-6-idle-silence"
     ],
     "bare": [
+      "b3-2-upstream-407-connect",
       "rule-promise-tunnel-6-setup-timeout",
       "rule-promise-tunnel-7-challenge-retry"
     ],
@@ -72,6 +75,8 @@
       "rule-breaker-8-final-errors"
     ],
     "challenge-client": [
+      "b3-2-upstream-407-connect",
+      "b3-2-upstream-407-get",
       "rule-breaker-3-abandoned-login",
       "rule-breaker-8-unreached"
     ],
@@ -79,6 +84,7 @@
       "auth-credential-body",
       "auth-lockout-corrected-file",
       "auth-non-preauth-retried",
+      "b3-2-upstream-407-get",
       "breaker-concurrent-burst",
       "breaker-open",
       "breaker-probe",
@@ -135,6 +141,7 @@
       "rule-promise-tunnel-17-drain-reset"
     ],
     "decline": [
+      "b3-2-upstream-407-connect",
       "rule-promise-tunnel-6-setup-timeout",
       "rule-promise-tunnel-7-challenge-retry"
     ],
@@ -393,6 +400,7 @@
       "rule-promise-tunnel-6-setup-timeout"
     ],
     "no-ticket-again": [
+      "b3-2-upstream-407-connect",
       "rule-promise-tunnel-7-challenge-retry"
     ],
     "nothing": [
@@ -441,6 +449,7 @@
       "rule-breaker-15-lost-answers"
     ],
     "other-target": [
+      "b3-2-upstream-407-connect",
       "rule-promise-tunnel-7-challenge-retry"
     ],
     "outlive": [
@@ -458,6 +467,7 @@
       "rule-breaker-15-lost-answers"
     ],
     "plain-again": [
+      "b3-2-upstream-407-get",
       "rule-breaker-16-post-407"
     ],
     "post-no-refresh": [
@@ -496,6 +506,7 @@
       "rule-breaker-3-abandoned-login"
     ],
     "repeat-time": [
+      "b3-2-upstream-407-connect",
       "rule-breaker-10-held-ticket",
       "rule-breaker-16-connect-retry",
       "rule-breaker-16-post-407",
@@ -524,6 +535,7 @@
       "tunnel-4-get-connect-tokens"
     ],
     "same-token": [
+      "b3-2-upstream-407-connect",
       "rule-promise-tunnel-7-challenge-retry"
     ],
     "setup-407": [
@@ -559,6 +571,9 @@
       "rule-promise-tunnel-17-drain-reset",
       "rule-tunnel-17-stop-connect"
     ],
+    "third-connect": [
+      "b3-2-upstream-407-connect"
+    ],
     "tls-as-tcp": [
       "rule-tunnel-6-tls-choices",
       "rule-tunnel-6-tls-protocol-connect",
@@ -574,6 +589,20 @@
     "tls-no-cert": [
       "rule-tunnel-6-tls-cert-connect",
       "rule-tunnel-6-tls-cert-http"
+    ],
+    "tls12-no-reply": [
+      "rule-tunnel-14-tls12-client-end",
+      "tls-tunnel-half-close",
+      "tls-tunnel-half-close-feature"
+    ],
+    "tls12-pass-end": [
+      "rule-tunnel-14-tls12-client-end",
+      "tls-tunnel-half-close",
+      "tls-tunnel-half-close-feature"
+    ],
+    "tls13-hold-end": [
+      "tls-tunnel-half-close",
+      "tls-tunnel-half-close-feature"
     ],
     "unreached": [
       "rule-breaker-8-unreached"
