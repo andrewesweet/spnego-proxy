@@ -19,7 +19,9 @@ import (
 // RefereeTable is lab/contract/referee.json: what the cases must say about the
 // reference proxy, lab/cmd/traceref.
 type RefereeTable struct {
-	// Cases are the coded cases that can judge the reference proxy. A star at
+	available map[string]wireCase
+
+	// Cases are the wire cases that can judge the reference proxy. A star at
 	// the end stands for the rest of the name.
 	Cases []string `json:"cases"`
 	// NotApplicable names cases about the same rules that cannot, and why.
@@ -47,10 +49,21 @@ func LoadRefereeTable() (*RefereeTable, error) {
 	if err := json.Unmarshal(data, &t); err != nil {
 		return nil, fmt.Errorf("referee.json: %w", err)
 	}
+	all, err := wireCases(dir)
+	if err != nil {
+		return nil, err
+	}
+	t.available = make(map[string]wireCase, len(all))
+	for _, c := range all {
+		if _, exists := t.available[c.ID]; exists {
+			return nil, fmt.Errorf("duplicate wire case %q", c.ID)
+		}
+		t.available[c.ID] = c
+	}
 	var ids []string
 	for _, pattern := range t.Cases {
 		found := false
-		for _, c := range CodedCases {
+		for _, c := range all {
 			if ok, _ := path.Match(pattern, c.ID); ok && t.NotApplicable[c.ID] == "" {
 				found = true
 				ids = append(ids, c.ID)
@@ -150,8 +163,8 @@ func matchesOne(patterns []string, name string) bool {
 	})
 }
 
-// Referee judges the cases by the reference proxy. Every case has a KDC and an
-// upstream of its own, so all of them can run beside each other.
+// Referee judges the cases by the reference proxy. Cases in the table may
+// share a KDC. A case that counts KDC traffic starts its own.
 func Referee(ctx context.Context, t *RefereeTable, opts RefereeOptions) ([]Ruling, error) {
 	defer cleanupTLSFallbackDirs()
 	dir, err := os.MkdirTemp("", "lab-referee-")
@@ -168,7 +181,7 @@ func Referee(ctx context.Context, t *RefereeTable, opts RefereeOptions) ([]Rulin
 	type job struct {
 		ruling Ruling
 		bin    string
-		run    CodedCase
+		run    wireCase
 	}
 	var jobs []job
 	add := func(kind, name, want string, ids []string) error {
@@ -188,7 +201,7 @@ func Referee(ctx context.Context, t *RefereeTable, opts RefereeOptions) ([]Rulin
 			return err
 		}
 		for _, id := range ids {
-			c, ok := FindCase(id)
+			c, ok := t.available[id]
 			if !ok {
 				return fmt.Errorf("no case %q", id)
 			}

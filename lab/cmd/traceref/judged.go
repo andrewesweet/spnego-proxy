@@ -25,6 +25,9 @@ import (
 
 func init() {
 	maps.Copy(faults, map[string]string{
+		"tls12-pass-end":   "TUNNEL-14: passes the client's end to a TLS 1.2 upstream",
+		"tls12-no-reply":   "TUNNEL-14: closes without replying to a TLS 1.2 end",
+		"tls13-hold-end":   "TUNNEL-14: withholds the client's end over TLS 1.3",
 		"leave-relogin":    "BREAKER-3: cancels and restarts the login when the client leaves",
 		"late-login":       "BREAKER-3: starts a second login after the client has received its refusal",
 		"count-twice":      "BREAKER-8: counts an unreachable KDC twice",
@@ -179,6 +182,8 @@ var words = map[string][2]string{
 	"tls_certificate_error": {"The proxy rejected the upstream proxy's TLS certificate.", "Verify that the upstream proxy certificate is valid and issued for the configured host. Check -upstream-ca or the system trust store."},
 	"tls_protocol_error":    {"TLS negotiation with the upstream proxy failed.", "Verify that the upstream proxy speaks TLS 1.2 or later on this port and that -upstream-tls is configured for it."},
 
+	"challenge": {"The upstream proxy rejected this proxy's Kerberos authentication.",
+		"Check that this account may use the upstream proxy and that -spn names its Kerberos service. The upstream answered 407."},
 	"credential": {"Kerberos credentials are expired or unavailable.",
 		"Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status."},
 	"negotiation": {"SPNEGO negotiation with the KDC failed.",

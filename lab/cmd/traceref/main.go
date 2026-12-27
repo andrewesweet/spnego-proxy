@@ -59,6 +59,7 @@ var faults = map[string]string{
 	"deadline-fin":  "TUNNEL-17: ends open tunnels with FIN at D",
 	"stop-drop":     "TUNNEL-17: the signal refuses admitted CONNECTs",
 	"zero-drain":    "TUNNEL-17: takes a drain timeout of 0 for no limit",
+	"third-connect": "TUNNEL-7: tries again after a second 407",
 	"decline":       "TUNNEL-7: answers a 407 with a refusal",
 	"same-token":    "TUNNEL-7: sends the first token again",
 	"bare":          "TUNNEL-7: the first CONNECT has no token",
@@ -588,6 +589,12 @@ func (s *server) serve(x *exchange) {
 		line, fields = split(head)
 		parts = strings.Fields(line)
 	}
+	// A local OPTIONS can check that a refusal left the connection usable.
+	if len(parts) == 3 && parts[0] == "OPTIONS" && slices.Equal(fields["max-forwards"], []string{"0"}) {
+		_, _ = io.WriteString(x.client.conn, "HTTP/1.1 200 OK\r\nAllow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n")
+		x.drainClient()
+		return
+	}
 	if len(parts) != 3 || parts[0] != "CONNECT" {
 		x.refuse(400, "http_request_error", "")
 		return
@@ -706,7 +713,9 @@ func (x *exchange) read(p *peer) {
 				}
 				if p == x.far && p.tls12() && !x.timed() { // after T it is only discarded
 					// Reply, discard and close in one step.
-					p.endWrite()
+					if x.s.fault != "tls12-no-reply" {
+						p.endWrite()
+					}
 					p.close()
 					x.client.held = nil
 				}
@@ -1159,7 +1168,7 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 			settled() // from here on an abort starts a final drain
 			x.tunnel(far, "HTTP/1.1 "+strings.Join(parts[1:], " ")+"\r\n\r\n")
 			return false
-		case status == 407 && number == 1:
+		case status == 407 && (number == 1 || number == 2 && s.fault == "third-connect"):
 			return true
 		case status == 407:
 			x.settle()
@@ -1208,6 +1217,9 @@ func (x *exchange) refuse(status int, cause, extra string) {
 func (x *exchange) refuseWith(status int, cause, extra, field, why string) {
 	if x.s.fault == "challenge-client" && (cause == "proxy_internal_error" || cause == "proxy_configuration_error") {
 		field += "Proxy-Authenticate: Negotiate\r\n"
+	}
+	if cause == "proxy_internal_error" && extra == "; received-status=407" {
+		why = "challenge"
 	}
 	body := say(cause, why)
 	if cause != "" {
@@ -1437,12 +1449,14 @@ func (x *exchange) write(from, to *peer, first string) {
 	// On TLS 1.2 keep the last reply byte for the fault. Otherwise both
 	// writers can empty their queues before either reader sees EOF.
 	saveLast := x.s.fault == "end-early" && from.tls12()
+	holdEnd := to.tls12() && x.s.fault != "tls12-pass-end" ||
+		to.below != nil && !to.tls12() && x.s.fault == "tls13-hold-end"
 	for {
 		x.mu.Lock()
 		// TLS 1.2 would turn the client's end into the end of the answer, so that
 		// end stays here.
 		for first == "" && !to.closed && !x.done() && x.reason == "" {
-			wait := len(from.held) == 0 && (!from.ended || to.tls12())
+			wait := len(from.held) == 0 && (!from.ended || holdEnd)
 			if !wait && !(saveLast && len(from.held) == 1 && !from.ended) {
 				break
 			}
