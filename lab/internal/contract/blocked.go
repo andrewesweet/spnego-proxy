@@ -9,9 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
-	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -24,68 +21,6 @@ import (
 // one side of a tunnel never reads, the other one floods it, and a trickle
 // runs the other way. The record tells when the last byte was passed on to the
 // silent side, how many there were, and what the trickle showed after that.
-
-const (
-	tcpEstablished = 1
-	tcpCloseWait   = 8
-)
-
-// tcpRow is what the kernel says about one socket.
-type tcpRow struct {
-	state  int
-	tx, rx int64 // bytes that are not acknowledged, and bytes that nobody has read
-}
-
-// tcpRows reads the sockets between two ports of this machine: the one at the
-// port here, and its peer. A socket that is reset is not listed any more.
-func tcpRows(here, there int) (own, peer *tcpRow, err error) {
-	read := false
-	for _, path := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
-		if own != nil && peer != nil {
-			break
-		}
-		text, rerr := os.ReadFile(path)
-		if rerr != nil {
-			continue
-		}
-		read = true
-		for line := range strings.Lines(string(text)) {
-			f := strings.Fields(line)
-			if len(f) < 5 {
-				continue
-			}
-			row := tcpRow{}
-			local, remote := hexAfter(f[1]), hexAfter(f[2])
-			state, serr := strconv.ParseInt(f[3], 16, 32)
-			tx, rx, ok := strings.Cut(f[4], ":")
-			if serr != nil || !ok {
-				continue
-			}
-			row.state = int(state)
-			row.tx, _ = strconv.ParseInt(tx, 16, 64)
-			row.rx, _ = strconv.ParseInt(rx, 16, 64)
-			switch {
-			case local == here && remote == there:
-				own = &row
-			case local == there && remote == here:
-				peer = &row
-			}
-		}
-	}
-	if !read {
-		return nil, nil, errors.New("the kernel lists no sockets")
-	}
-	return own, peer, nil
-}
-
-func hexAfter(address string) int {
-	_, port, _ := strings.Cut(address, ":")
-	n, err := strconv.ParseInt(port, 16, 32)
-	if err != nil {
-		return -1
-	}
-	return int(n)
-}
 
 // tunnelEnd is one of the two programs at the ends of a tunnel.
 type tunnelEnd struct {
@@ -328,7 +263,7 @@ func (b *blockedTunnel) watch(ctx context.Context, enough func() bool) error {
 		if ctx.Err() != nil || time.Now().After(limit) {
 			return notMeasured("%s: the bytes passed on did not come to rest", b.name)
 		}
-		time.Sleep(40 * time.Millisecond) // the kernel's list is slow to read
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -382,6 +317,9 @@ func (b *blockedTunnel) judgeCut(T time.Duration) error {
 		return fmt.Errorf("%s: the tunnel was cut early: chunk %d of the trickle, sent %s after the last byte for the silent side, never arrived, with T=%s",
 			b.name, n, b.trickle[n].after.Sub(b.moved).Round(time.Millisecond), T)
 	}
+	if n < len(b.trickle) && (n == 0 || b.trickle[n-1].after.Before(early.Add(-300*time.Millisecond))) {
+		return notMeasured("%s: the lab sent no trickle for too long before T", b.name)
+	}
 	if n > 0 && b.trickle[n-1].before.After(late) {
 		return fmt.Errorf("%s: the tunnel still passed bytes on %s after the last byte for the silent side, with T=%s",
 			b.name, b.trickle[n-1].before.Sub(b.still).Round(time.Millisecond), T)
@@ -400,8 +338,8 @@ func (b *blockedTunnel) judgeTakerReset(T time.Duration) error {
 	case b.unacked > 0 && b.takerEnd.Before(b.moved.Add(T+ptF-ptTol)):
 		return fmt.Errorf("%s: the silent side was reset %s after its last byte, before T+F, and %d bytes were not acknowledged",
 			b.name, b.takerEnd.Sub(b.moved).Round(time.Millisecond), b.unacked)
-	case b.takerEnd.After(b.still.Add(T + ptF + ptTol)):
-		return fmt.Errorf("%s: the silent side was reset %s after its last byte, want T+F+1s at the latest", b.name, b.takerEnd.Sub(b.still).Round(time.Millisecond))
+	case b.sampled.After(b.still.Add(T + ptF + ptTol)): // it was open in that sample; the end itself is seen late
+		return fmt.Errorf("%s: the silent side was open %s after its last byte, want a reset at T+F+1s at the latest", b.name, b.sampled.Sub(b.still).Round(time.Millisecond))
 	}
 	return nil
 }
@@ -427,7 +365,7 @@ func (b *blockedTunnel) judgeGiverReset(T time.Duration) error {
 
 // over is enough for a case that wants to see both ends.
 func (b *blockedTunnel) over(T time.Duration) func() bool {
-	return func() bool { return b.looked.After(b.still.Add(T + ptF + ptTol + 300*time.Millisecond)) }
+	return func() bool { return b.sampled.After(b.still.Add(T + ptF + ptTol + 300*time.Millisecond)) }
 }
 
 // bytesReceived is what the TCP of a connection has ever acknowledged, in the
@@ -486,11 +424,11 @@ func abortedWhileHeld(ctx context.Context, cc *CaseContext, side string, room bo
 		passed, last := b.passed, at.Add(ptF+ptTol)
 		if !room {
 			b.still = at
-			if err := b.watch(ctx, func() bool { return b.looked.After(last.Add(300 * time.Millisecond)) }); err != nil {
+			if err := b.watch(ctx, func() bool { return b.sampled.After(last.Add(300 * time.Millisecond)) }); err != nil {
 				return err
 			}
 			switch {
-			case !b.takerGone || b.takerEnd.After(last):
+			case !b.takerGone || b.sampled.After(last):
 				return fmt.Errorf("%s: it was not reset within F+1s after the other side aborted", b.name)
 			case b.takerFIN:
 				return fmt.Errorf("%s: it saw an ordinary end after the other side aborted", b.name)

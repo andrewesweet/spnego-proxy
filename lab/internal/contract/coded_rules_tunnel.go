@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -1098,50 +1097,13 @@ func runRuleTunnel9(ctx context.Context, cc *CaseContext) error {
 // ---------------------------------------------------------------------------
 // TUNNEL-15
 
-// procTCPRxQueue returns the receive queue of the TCP socket whose local and
-// remote ports are given, from /proc/net/tcp.
-func procTCPRxQueue(localPort, remotePort int) (int, bool, error) {
-	for _, path := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		lines := strings.Split(string(data), "\n")
-		for _, line := range lines[1:] {
-			f := strings.Fields(line)
-			if len(f) < 5 {
-				continue
-			}
-			li := strings.LastIndexByte(f[1], ':')
-			ri := strings.LastIndexByte(f[2], ':')
-			if li < 0 || ri < 0 {
-				continue
-			}
-			lp, err1 := strconv.ParseInt(f[1][li+1:], 16, 32)
-			rp, err2 := strconv.ParseInt(f[2][ri+1:], 16, 32)
-			if err1 != nil || err2 != nil || int(lp) != localPort || int(rp) != remotePort {
-				continue
-			}
-			qparts := strings.SplitN(f[4], ":", 2)
-			if len(qparts) != 2 {
-				continue
-			}
-			rx, err := strconv.ParseInt(qparts[1], 16, 64)
-			if err != nil {
-				return 0, false, err
-			}
-			return int(rx), true, nil
-		}
-	}
-	return 0, false, nil
-}
-
 // waitProxyReceived proves that the proxy application has read the bytes sent
 // on conn: the sender's send queue is empty (TIOCOUTQ 0) and the proxy's
 // receive queue for that connection is empty, as TUNNEL-12 Undecided allows.
 func waitProxyReceived(sender net.Conn, proxyLocalPort, proxyRemotePort int, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
-	var lastPending, lastQ int
+	var lastPending int
+	var lastQ int64
 	lastSeen := false
 	for {
 		pending, err := sendQueueBytes(sender)
@@ -1149,13 +1111,15 @@ func waitProxyReceived(sender net.Conn, proxyLocalPort, proxyRemotePort int, tim
 			return notMeasured("TIOCOUTQ: %w", err)
 		}
 		lastPending = pending
-		q, ok, err := procTCPRxQueue(proxyLocalPort, proxyRemotePort)
+		row, err := tcpSocket(proxyLocalPort, proxyRemotePort)
 		if err != nil {
 			return err
 		}
-		lastSeen = ok
-		lastQ = q
-		if pending == 0 && ok && q == 0 {
+		lastSeen = row != nil
+		if row != nil {
+			lastQ = row.rx
+		}
+		if pending == 0 && row != nil && row.rx == 0 {
 			return nil
 		}
 		if time.Now().After(deadline) {
@@ -1179,6 +1143,7 @@ func runTunnelAbort(ctx context.Context, cc *CaseContext, k *env.KDC, direct boo
 		err error
 	}
 	resCh := make(chan serverResult, 1)
+	arrived := make(chan struct{}) // closed when the client has got the payload
 	var serverPort int
 	up, err := startRuleServer(func(s *ruleServer, idx int, c net.Conn) {
 		if idx != 0 {
@@ -1205,7 +1170,7 @@ func runTunnelAbort(ctx context.Context, cc *CaseContext, k *env.KDC, direct boo
 				return
 			}
 		}
-		if abortSide == "far" {
+		if abortSide != "client" {
 			if _, err := c.Write(payload); err != nil {
 				resCh <- serverResult{err: fmt.Errorf("write payload: %w", err)}
 				return
@@ -1218,6 +1183,12 @@ func runTunnelAbort(ctx context.Context, cc *CaseContext, k *env.KDC, direct boo
 			if err := waitProxyReceived(c, proxyLocal.Port, serverPort, 2*time.Second); err != nil {
 				resCh <- serverResult{err: err}
 				return
+			}
+			if abortSide == "later-far" {
+				select {
+				case <-arrived:
+				case <-time.After(3 * time.Second):
+				}
 			}
 			end := time.Now()
 			closeRuleReset(c)
@@ -1301,7 +1272,16 @@ func runTunnelAbort(ctx context.Context, cc *CaseContext, k *env.KDC, direct boo
 			return fmt.Errorf("%s: far-side connection did not end within F+1s after the client reset", label)
 		}
 	} else {
+		var early []byte
+		if abortSide == "later-far" {
+			early = make([]byte, len(payload))
+			if _, err := io.ReadFull(br, early); err != nil {
+				return fmt.Errorf("%s: client read the payload before the abort: %w", label, err)
+			}
+			close(arrived)
+		}
 		raw, endErr, timedOut := readAllFrom(conn, br, 6*time.Second)
+		raw = append(early, raw...)
 		endAt := time.Now()
 		if timedOut {
 			return fmt.Errorf("%s: client connection stayed open %s after the far side reset; raw bytes %s",
@@ -1318,6 +1298,15 @@ func runTunnelAbort(ctx context.Context, cc *CaseContext, k *env.KDC, direct boo
 			if !bytes.HasPrefix(payload, raw) {
 				return fmt.Errorf("%s: client received %s (end %v), want a prefix of the provably received payload %q",
 					label, rawSnippet(raw, 512), endErr, string(payload))
+			}
+			// A reset throws away what this case has not read yet, so the count of
+			// the kernel decides whether there was more. It may count a FIN too.
+			all, err := bytesReceived(conn)
+			if err != nil {
+				return fmt.Errorf("%s: %w", label, err)
+			}
+			if n := all - int64(len(resp.RawHead)); n > int64(len(payload))+1 {
+				return fmt.Errorf("%s: %d bytes came through the tunnel to the client, but the far side sent only %d", label, n, len(payload))
 			}
 			if !res.end.IsZero() && endAt.Sub(res.end) > 6*time.Second {
 				return fmt.Errorf("%s: client connection ended %s after the far-side reset, want within F+1s",
