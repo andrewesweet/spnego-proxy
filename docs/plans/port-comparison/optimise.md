@@ -57,7 +57,7 @@ when all three have had the same number of rounds.
 - Reading, profiling and design are free, within the round.
 - The same helpers as in the baseline units. Opus and Astra now run at high effort in all three threads
   and in their helpers; the baselines were written at medium. Astra reviews once per round, before the
-  pull request. From round two on the roles are swapped, as [round-two.md](round-two.md) says.
+  pull request. [round-two.md](round-two.md) says which model led which part.
 
 ## Rules
 

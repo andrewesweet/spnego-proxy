@@ -72,22 +72,27 @@ Before it starts, every thread gets the shared list of round-one ideas and the m
 
 ## Who does the work
 
-The roles of Opus and Astra are swapped from round one, in all three threads at the same time. The reason
-is the usage of the accounts, not the quality of the work.
+The lead model changed twice, each time in all three threads together and because of account usage, not
+the quality of the work.
 
-- GPT-6.3 Astra leads the thread, at high effort.
+| Work | Lead | Review |
+| --- | --- | --- |
+| Baselines and round one | Claude Opus 5.6 | GPT-6.3 Astra |
+| Part A, up to contract v2.3.4 | GPT-6.3 Astra | Claude Opus 5.6 |
+| Contract v2.3.5 and part B | Claude Opus 5.6 | GPT-6.3 Astra |
+
+- Opus leads each thread at high effort.
 - DeepSeek V4.1 Flash does the legwork: reading logs, tests from a list, repetitive edits. The lead checks
   what it returns.
-- Claude Opus 5.6 gives one review, at high effort, before the pull request. It gets no other task.
+- Astra gives one review, at high effort, before the pull request. It gets no other task.
 - At most two helpers run at the same time.
 
-The published report has to say that the results come from a mix of models: round one was led by Opus and
-reviewed by Astra, and round two the other way round.
+The published report has to say that the results come from a mix of models, and which model led which part.
 
 ## Machines
 
-- Build and test on the laptop, under the lab's lock as before. `LAB_NO_LOCK=1` is for one short
-  `lab conform` beside other work, not for a full run.
+- Build and test on the VPS, under the lab's lock. `LAB_NO_LOCK=1` is for one short `lab conform` beside
+  other work, not for a full run. The laptop is for timing runs only.
 - `lab trace` and the cases judge time. If a run fails only when the machine is busy, repeat it alone
   before you change the port, and report the case.
 - Do not read the other threads' branches, pull requests or logs.
