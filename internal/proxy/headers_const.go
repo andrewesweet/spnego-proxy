@@ -32,6 +32,7 @@ const (
 	headerContentType        = "Content-Type"
 	headerAllow              = "Allow"        // RFC 9110 §10.2.1
 	headerMaxForwards        = "Max-Forwards" // RFC 9110 §7.6.2
+	headerUserAgent          = "User-Agent"   // RFC 9110 §10.1.5
 	headerProxyStatus        = "Proxy-Status" // RFC 9209
 )
 

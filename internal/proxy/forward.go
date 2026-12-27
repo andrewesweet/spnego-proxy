@@ -59,6 +59,12 @@ func (s *ClientSession) validateRequest(req *http.Request) (proceed bool, pe *pr
 	// iteration so a smuggled Proxy-Authorization cannot ride an
 	// already-authenticated upstream connection.
 	sanitizeHopByHop(req)
+
+	// Request.Write adds its own User-Agent when the field is absent. An empty
+	// value makes it write none.
+	if _, ok := req.Header[headerUserAgent]; !ok {
+		req.Header[headerUserAgent] = []string{""}
+	}
 	return true, nil
 }
 
