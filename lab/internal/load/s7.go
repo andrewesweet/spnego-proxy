@@ -36,6 +36,12 @@ type s7Probe struct {
 }
 
 func runS7(ctx context.Context, cfg *Config, res *Result) error {
+	if cfg.dial == nil {
+		cfg.dial = dialTCP
+	}
+	if cfg.waitSlot == nil {
+		cfg.waitSlot = waitUntil
+	}
 	maxConns := cfg.Conns
 	if maxConns <= 0 || maxConns > s7MaxConnections {
 		maxConns = s7MaxConnections
@@ -217,7 +223,7 @@ func runS7Probes(ctx context.Context, cfg *Config, base time.Time, total time.Du
 		if conn != nil {
 			return true
 		}
-		c, err := dialTCP(ctx, cfg.Target, cfg.Timeout)
+		c, err := cfg.dial(ctx, cfg.Target, cfg.Timeout)
 		if err != nil {
 			return false
 		}
@@ -232,7 +238,7 @@ func runS7Probes(ctx context.Context, cfg *Config, base time.Time, total time.Du
 	next := base
 	seq := int64(0)
 	for next.Before(end) {
-		waitUntil(next)
+		cfg.waitSlot(next)
 		if ctx.Err() != nil {
 			break
 		}
@@ -364,7 +370,7 @@ func scheduleS7(ctx context.Context, cfg *Config, phaseDur []time.Duration, base
 				break
 			}
 			target := phaseStart.Add(time.Duration(math.Round(float64(i) * stepNanos)))
-			waitUntil(target)
+			cfg.waitSlot(target)
 			s := slot{at: target, seq: seq, phase: p, window: -1}
 			seq++
 			if p == len(s7Multipliers)-1 && !target.Before(finalStart) {
@@ -404,7 +410,7 @@ func s7Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		if conn != nil {
 			return true
 		}
-		c, err := dialTCP(ctx, cfg.Target, cfg.Timeout)
+		c, err := cfg.dial(ctx, cfg.Target, cfg.Timeout)
 		if err != nil {
 			return false
 		}

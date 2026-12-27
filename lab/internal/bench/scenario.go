@@ -363,9 +363,9 @@ func (r *runner) runS4(ctx context.Context, c Contestant, budget int, mask strin
 	return row
 }
 
-func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask string, block, order int) Row {
+func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask string, block, order int, sample func() otherCPUSample) Row {
 	row := r.initRow("S5", block, order, c, budget, mask)
-	tcpBefore := sampleOtherCPU()
+	tcpBefore := sample()
 	_, lim := limitsFor(budget, mask)
 	pctx := ctx
 	if len(c.Env) > 0 {
@@ -512,7 +512,7 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 		return row
 	}
 	after, upAfter := afterSnap.proxy, afterSnap.upstream
-	tcpAfter := sampleOtherCPU()
+	tcpAfter := sample()
 	overflows := tcpAfter.tcp.overflows - tcpBefore.tcp.overflows
 	if overflows < 0 {
 		overflows = 0

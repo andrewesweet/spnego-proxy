@@ -42,26 +42,45 @@ func notMeasured(format string, args ...any) error {
 	return &notMeasuredError{fmt.Errorf(format, args...)}
 }
 
-// isNotMeasured reports whether an error says nothing about the proxy. One
-// real failure among several errors is enough for a FAIL.
-func isNotMeasured(err error) bool {
-	if _, ok := err.(*notMeasuredError); ok { //nolint:errorlint // this walks the tree itself
-		return true
-	}
-	switch e := err.(type) { //nolint:errorlint // the same
-	case interface{ Unwrap() []error }:
-		errs := e.Unwrap()
-		for _, sub := range errs {
-			if !isNotMeasured(sub) {
-				return false
-			}
-		}
-		return len(errs) > 0
-	case interface{ Unwrap() error }:
-		return e.Unwrap() != nil && isNotMeasured(e.Unwrap())
-	}
-	return false
+// A wire error is conclusive even if the lab stalled. Use this only for
+// observed bytes that are forbidden regardless of the time of arrival.
+type wireError struct{ error }
+
+func wireFailure(format string, args ...any) error {
+	return &wireError{fmt.Errorf(format, args...)}
 }
+
+type evidence int
+
+const (
+	unmeasured evidence = iota
+	timingSensitive
+	conclusive
+)
+
+// A case may join the results of several experiments. Take the strongest
+// evidence, but never use the cause of a discarded experiment as proof.
+func classify(err error) evidence {
+	switch e := err.(type) { //nolint:errorlint // walk the tree one branch at a time
+	case *notMeasuredError:
+		return unmeasured
+	case *wireError:
+		return conclusive
+	case interface{ Unwrap() []error }:
+		var best evidence
+		for _, sub := range e.Unwrap() {
+			best = max(best, classify(sub))
+		}
+		return best
+	case interface{ Unwrap() error }:
+		if sub := e.Unwrap(); sub != nil {
+			return classify(sub)
+		}
+	}
+	return timingSensitive
+}
+
+func isNotMeasured(err error) bool { return classify(err) == unmeasured }
 
 // judge runs a case, and repeats it while it measures nothing.
 func judge(ctx context.Context, run func(context.Context) error) CaseResult {
@@ -69,34 +88,47 @@ func judge(ctx context.Context, run func(context.Context) error) CaseResult {
 }
 
 // repeat makes a verdict of up to three runs. Each run says how long the lab
-// stood still in it. A failure on a slow machine counts if another run agrees,
+// stood still in it. A timing failure on a slow machine needs a second one,
 // and a pass after such a failure does too.
 func repeat(ctx context.Context, once func() (time.Duration, error)) CaseResult {
 	start := time.Now()
 	var res CaseResult
-	failed, passed := 0, 0
+	failed, passed, discarded := 0, 0, 0
 	for try := 1; ; try++ {
 		if try > 1 {
 			res.Tries = try
 		}
 		stall, err := once()
 		res.Duration = time.Since(start).Round(time.Millisecond).String()
+		kind := classify(err)
+		// A long stall cannot vote for failure. It still casts doubt
+		// on an isolated pass, just as a shorter stall would.
+		if err != nil && kind == timingSensitive && stall > longestStall {
+			discarded++
+			err = notMeasured("the lab itself stood still for %s: %w", stall.Round(time.Millisecond), err)
+			kind = unmeasured
+		}
 		last := try == measureTries || ctx.Err() != nil
 		switch {
 		case err == nil:
 			passed++
-			if last || failed == 0 || passed > 1 {
+			if failed+discarded == 0 || passed > 1 {
 				res.Verdict, res.Error = VerdictPass, ""
 				return res
 			}
-		case !isNotMeasured(err):
+		case kind != unmeasured:
 			failed++
-			if last || stall <= smallStall || failed > 1 {
+			if kind == conclusive || stall <= smallStall || failed > 1 {
 				res.Verdict, res.Error = VerdictFail, err.Error()
 				return res
 			}
 		case last:
 			res.Verdict, res.Error = VerdictNotMeasured, err.Error()
+			return res
+		}
+		if last {
+			res.Verdict = VerdictNotMeasured
+			res.Error = fmt.Sprintf("no agreement after a stall: %d failed, %d passed, %d failures discarded", failed, passed, discarded)
 			return res
 		}
 	}
@@ -118,12 +150,10 @@ func judgeOnce(ctx context.Context, run func(context.Context) error) (time.Durat
 	}
 	longest := stall()
 	switch {
-	case err == nil || isNotMeasured(err):
+	case err == nil || classify(err) != timingSensitive:
 		return longest, err
 	case caseCtx.Err() != nil:
 		return longest, notMeasured("the case did not end within %s: %w", caseLimit, err)
-	case longest > longestStall:
-		return longest, notMeasured("the lab itself stood still for %s: %w", longest.Round(time.Millisecond), err)
 	}
 	return longest, err
 }
@@ -135,8 +165,10 @@ func watchStalls() func() time.Duration {
 	quit := make(chan struct{})
 	var wg sync.WaitGroup
 	var longest time.Duration
+	// Include a stall before the first tick and one that ends with
+	// the case, even when quit wins the select against a pending tick.
+	last := time.Now()
 	wg.Go(func() {
-		last := time.Now()
 		for {
 			select {
 			case <-quit:
@@ -149,9 +181,10 @@ func watchStalls() func() time.Duration {
 		}
 	})
 	return func() time.Duration {
+		end := time.Now()
 		close(quit)
 		wg.Wait()
-		return longest
+		return max(longest, end.Sub(last)-step)
 	}
 }
 

@@ -25,12 +25,22 @@ import (
 
 func init() {
 	maps.Copy(faults, map[string]string{
-		"raw-token":       "FEAT-AUTH-1: sends a Kerberos token without the wrapping of SPNEGO",
-		"spn-given":       "FEAT-AUTH-3: does not know that service@host is service/host",
-		"line-end":        "FEAT-AUTH-4: takes the end of the line for a part of the password",
-		"flag-limits":     "BREAKER-9, 15: other defaults and other ranges for the flags of the limits",
-		"early-write-cut": "TUNNEL-16: cuts a blocked write at T/4 and then waits for F",
-		"rash-write-cut":  "TUNNEL-16: cuts a blocked write at T/4 and resets at once",
+		"leave-relogin":    "BREAKER-3: cancels and restarts the login when the client leaves",
+		"late-login":       "BREAKER-3: starts a second login after the client has received its refusal",
+		"count-twice":      "BREAKER-8: counts an unreachable KDC twice",
+		"challenge-client": "BREAKER-12: adds a challenge to a refusal for a missing credential",
+		"reject-grant":     "BREAKER-2: refuses a request with 403 after a successful login",
+		"echo-down":        "TUNNEL-11: echoes an upload back to its sender",
+		"echo-up":          "TUNNEL-11: echoes a reply back to its sender",
+		"fake-hit":         "BREAKER-10: returns a local 200 on a cache hit without using the ticket",
+		"bare-hit":         "BREAKER-10: forwards a GET without its token on a cache hit",
+		"extra-up":         "TUNNEL-11: sends a byte of its own to the far side at the commit",
+		"raw-token":        "FEAT-AUTH-1: sends a Kerberos token without the wrapping of SPNEGO",
+		"spn-given":        "FEAT-AUTH-3: does not know that service@host is service/host",
+		"line-end":         "FEAT-AUTH-4: takes the end of the line for a part of the password",
+		"flag-limits":      "BREAKER-9, 15: other defaults and other ranges for the flags of the limits",
+		"early-write-cut":  "TUNNEL-16: cuts a blocked write at T/4 and then waits for F",
+		"rash-write-cut":   "TUNNEL-16: cuts a blocked write at T/4 and resets at once",
 		"abort-fin-direct": "TUNNEL-15: ends the other side with FIN after an abort, but only in " +
 			"direct mode",
 		"other-target":    "TUNNEL-7: names another target in the second CONNECT",
@@ -56,6 +66,7 @@ func init() {
 		"post-no-refresh":     "BREAKER-16: a 407 to another request causes no refresh",
 	})
 	maps.Copy(variants, map[string]string{
+		"dial-first":    "BREAKER-12: opens the upstream connection for a GET before obtaining a token",
 		"proof-first":   "BREAKER-3, 4: sends its proof with the first AS request, and gives a silent KDC up after 350 ms",
 		"proof-copy":    "BREAKER-4, 15: sends its proof first, and a copy of it over TCP that it counts",
 		"quick-refresh": "BREAKER-3, 6: a refresh gives a silent KDC up after 75 ms",
@@ -239,6 +250,9 @@ func (x *exchange) plainHead(line string, fields map[string][]string, body []byt
 	b.WriteString(line + "\r\nHost: " + strings.Join(fields["host"], "") + "\r\nConnection: close\r\n")
 	if len(body) > 0 || len(fields["content-length"]) > 0 {
 		fmt.Fprintf(&b, "Content-Length: %d\r\n", len(body))
+	}
+	if x.s.fault == "bare-hit" && !x.had.was {
+		return b.String() + "\r\n"
 	}
 	b.WriteString("Proxy-Authorization: Negotiate " + base64.StdEncoding.EncodeToString(x.had.token) + "\r\n\r\n")
 	return b.String()

@@ -201,12 +201,12 @@ It prints each wrong verdict and a line with the counts.
 | 0 | every verdict is right |
 | 1 | a case passed a fault that it has to fail, or failed a correct proxy |
 | 2 | the tool failed, or the table does not match the faults and variants of `traceref` |
-| 4 | nothing is wrong, but a case could not be measured three times in a row |
+| 4 | no wrong verdict, but at least one case lacked enough evidence |
 
-The table has 1,318 verdicts on 107 proxies: 75 cases for the correct proxy and its 14 variants, and 193
-pairs of a fault and a case. On two cores of a machine with other work, and with four more busy
-processes on the same two cores, it took 5 min 24 s and every verdict was right. Most of the time is
-waiting. A quiet machine with four cores has not been measured with this table.
+The table has 1,406 verdicts on 118 proxies. The reference proxy and its 15 variants each face
+75 cases. Another 206 pairs check how the cases judge planted faults. See the
+[review of the verdicts](contract/REFEREE.md) for the runs, the limits of the evidence and the
+cost of adding more cases.
 
 A new or changed case needs a planted fault that it fails. Add the fault to `cmd/traceref` and to the
 table first, and see `lab referee` call the old verdict wrong. A freedom that a rule gives becomes a variant.

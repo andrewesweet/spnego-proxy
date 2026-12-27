@@ -10,6 +10,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/upstream"
 )
 
 func TestEndToEnd(t *testing.T) {
@@ -57,7 +59,15 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("echo = %q, want %q", got, payload)
 	}
 
-	st := up.Stats()
+	// The server updates its byte counters after the write returns, so the
+	// client can finish reading before the count becomes visible.
+	var st upstream.Stats
+	waitUntil(t, 5*time.Second, "upstream counters to settle", func() bool {
+		st = up.Stats()
+		return st.Requests >= 2 && st.Connects >= 1 &&
+			st.BytesOut >= int64(len(body)+len(payload)) &&
+			st.BytesIn >= int64(len(payload))
+	})
 	if len(st.Violations) != 0 {
 		t.Fatalf("violations = %v", st.Violations)
 	}

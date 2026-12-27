@@ -414,9 +414,15 @@ func breakerClientLeaves(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("client that stays: %w", err)
 	}
 	if m.StatusCode != 200 {
+		if err := breakerRefusal(m, up, 0, "client that stays"); err != nil {
+			return err
+		}
 		return notMeasured("the proxy does not wait %s for an answer of the KDC: status %d", delay, m.StatusCode)
 	}
 
+	if err := breakerSuccess(m, up, 1, "client that stays"); err != nil {
+		return err
+	}
 	second, err := start()
 	if err != nil {
 		return err
@@ -456,14 +462,39 @@ func breakerClientLeaves(ctx context.Context, cc *CaseContext) error {
 	if relay.ServiceGranted() == granted {
 		return slow(errors.New("the login ended when its client left: no service ticket was granted for it"))
 	}
-	after := countKDC(relay)
-	m, _, err = promiseRequest(second.Addr, testGET, promiseAttemptTimeout)
+	after, err := oneLogin(relay, before, "login of the client that left")
+	if err != nil {
+		return err
+	}
+	// Give this request its own target. The client that left may also have
+	// had its request forwarded, even after the next client arrived.
+	const target = "http://example.com/after"
+	next := strings.Replace(testGET, "http://example.com/", target, 1)
+	m, _, err = promiseRequest(second.Addr, next, promiseAttemptTimeout)
 	if err != nil {
 		return fmt.Errorf("the next request: %w", err)
 	}
-	// Whether the request of the client that left goes upstream is not said.
+	found := 0
+	for _, r := range up.Requests() {
+		if r.Target == target {
+			found++
+			if ptExtractNegotiateToken(r.Joined("Proxy-Authorization")) == "" {
+				return wireFailure("the next request reached the upstream without a token")
+			}
+		}
+	}
 	if m.StatusCode != 200 {
-		return fmt.Errorf("the next request: status %d, want 200", m.StatusCode)
+		if err := checkBreakerRefusal(m, "the next request"); err != nil {
+			return err
+		}
+		if found != 0 {
+			return wireFailure("the refused request reached the upstream")
+		}
+		// The KDC may have granted a ticket after the proxy gave up.
+		return slow(errors.New("the request after the abandoned login was refused"))
+	}
+	if found != 1 || string(m.Body) != "OK" {
+		return fmt.Errorf("the next request reached the upstream %d times, want one forwarded 200 OK", found)
 	}
 	return slow(silentKDC(ctx, relay, after, "the request after the login of a client that left"))
 }
@@ -496,7 +527,9 @@ func breakerOneProof(ctx context.Context, cc *CaseContext) error {
 	if err := breakerRefusal(m, up, 0, "request with a lost answer"); err != nil {
 		return err
 	}
-	if err := sleepCtx(ctx, 300*time.Millisecond); err != nil {
+	// Keep observing past the one-second tolerance. A new login after
+	// refusal is still a second proof. Copies of the first do not count.
+	if err := sleepCtx(ctx, 2*time.Second); err != nil {
 		return err
 	}
 	_, err = oneLogin(relay, before, "request with a lost answer")
@@ -1884,6 +1917,13 @@ func runPromiseBreaker16ConnectRetry(ctx context.Context, cc *CaseContext) error
 // nobody there. That is a failure that counts (BREAKER-8), and with a threshold
 // of 1 it opens the breaker. Then a KDC is there again, on the same port.
 func runPromiseBreaker8Unreached(ctx context.Context, cc *CaseContext) error {
+	return together(map[string]func() error{
+		"threshold 1": func() error { return breakerUnreached(ctx, cc, "1") },
+		"threshold 2": func() error { return breakerUnreached(ctx, cc, "2") },
+	})
+}
+
+func breakerUnreached(ctx context.Context, cc *CaseContext, threshold string) error {
 	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
@@ -1896,7 +1936,7 @@ func runPromiseBreaker8Unreached(ctx context.Context, cc *CaseContext) error {
 	}
 	defer up.Close()
 	// The attempt may last L = 30 s, and the breaker is open from its end.
-	p, err := promiseStartProxy(ctx, cc, k, up.Addr, "-cb-threshold", "1", "-cb-timeout", "60s")
+	p, err := promiseStartProxy(ctx, cc, k, up.Addr, "-cb-threshold", threshold, "-cb-timeout", "60s")
 	if err != nil {
 		return err
 	}
@@ -1912,8 +1952,8 @@ func runPromiseBreaker8Unreached(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return fmt.Errorf("no KDC at the port: %w", err)
 	}
-	if m.StatusCode < 500 {
-		return fmt.Errorf("no KDC at the port: status %d, want a refusal", m.StatusCode)
+	if err := breakerRefusal(m, up, 0, "no KDC at the port"); err != nil {
+		return err
 	}
 	release()
 	again, err := k.ScriptOn(port, env.KDCProxyOptions{})
@@ -1921,17 +1961,37 @@ func runPromiseBreaker8Unreached(ctx context.Context, cc *CaseContext) error {
 		return notMeasured("the KDC could not come back to its port: %w", err)
 	}
 	relay = again
+	// Stay clear of the second around the end of the attempt (BREAKER-1).
+	if err := sleepCtx(ctx, ptTol+100*time.Millisecond); err != nil {
+		return err
+	}
+	// BREAKER-1 times when an error is ready. Reading its body also
+	// measures delivery, which the breaker does not bound.
 	m, _, err = promiseRequest(p.Addr, testGET, promiseAttemptTimeout)
 	if err != nil {
 		return fmt.Errorf("next request, KDC there again: %w", err)
 	}
-	if n := relay.DistinctASRequests(); n != 0 || m.StatusCode < 500 {
-		return fmt.Errorf("next request: status %d with %d AS requests, want a refusal by the open breaker: a KDC that nobody reached is a failure too", m.StatusCode, n)
+	if threshold == "2" {
+		// One failure must not yet open this breaker. An ordinary refusal
+		// alone cannot prove it opened. The KDC may still be unreachable
+		// to the library even though the lab has restored its port.
+		if m.StatusCode != 200 {
+			if err := breakerRefusal(m, up, 0, "next request"); err != nil {
+				return err
+			}
+			if string(m.Body) == breakerErrBody {
+				return wireFailure("the breaker opened after only one failed attempt")
+			}
+			return notMeasured("no successful login after restoring the KDC, with no sign that the breaker opened")
+		}
+		return breakerSuccess(m, up, 1, "next request")
 	}
-	if n := up.Connections(); n != 0 {
-		return fmt.Errorf("%d connections went upstream without a ticket", n)
+	// BREAKER-12 permits opening the connection before obtaining a token.
+	// Neither request may have reached the upstream.
+	if err := breakerRefusal(m, up, 0, "next request, KDC there again"); err != nil {
+		return err
 	}
-	return nil
+	return silentKDC(ctx, relay, kdcCount{}, "a KDC that nobody reached must open the breaker too")
 }
 
 func runPromiseBreaker16POST407(ctx context.Context, cc *CaseContext) error {

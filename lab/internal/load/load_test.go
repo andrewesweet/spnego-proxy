@@ -147,10 +147,10 @@ func (s *s1Server) handle(conn net.Conn) {
 		time.Sleep(s.opts.delay)
 		if s.opts.mode == "status500" {
 			_, _ = bw.WriteString("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+			s.requests.Add(1)
 			if err := bw.Flush(); err != nil {
 				return
 			}
-			s.requests.Add(1)
 			continue
 		}
 		body := make([]byte, size)
@@ -166,10 +166,12 @@ func (s *s1Server) handle(conn net.Conn) {
 		}
 		fmt.Fprintf(bw, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nX-Body-SHA256: %s\r\n\r\n", size, hashHex)
 		_, _ = bw.Write(body[:writeLen])
+		// Count before the flush: the client can finish reading the response
+		// before this goroutine gets another turn on a busy machine.
+		s.requests.Add(1)
 		if err := bw.Flush(); err != nil {
 			return
 		}
-		s.requests.Add(1)
 		if s.opts.mode == "shortbody" {
 			return
 		}
@@ -316,87 +318,107 @@ func TestS1Success(t *testing.T) {
 	}
 }
 
-func TestS1DirectTokenOncePerSocket(t *testing.T) {
-	srv := startS1Server(t, s1Opts{requireToken: true})
-	cfg := baseConfig(ModeS1, srv.addr())
-	cfg.Rate = 1000
-	cfg.Duration = 200 * time.Millisecond
-	cfg.Conns = 8
-	cfg.DirectToken = true
-	res, err := Run(context.Background(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Success != 200 || res.Errors.Total() != 0 || srv.violations.Load() != 0 {
-		t.Fatalf("direct-token run: success=%d errors=%+v violations=%d", res.Success, res.Errors, srv.violations.Load())
-	}
-	if got := srv.tokenCount(); got != 8 {
-		t.Errorf("distinct tokens = %d, want one per persistent socket = 8", got)
-	}
-
-	// Without tokens the server rejects every request with status 500.
-	cfg.DirectToken = false
-	res, err = Run(context.Background(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Success != 0 || res.Errors.Status != 200 || srv.violations.Load() == 0 {
-		t.Fatalf("missing-token run: success=%d errors=%+v violations=%d", res.Success, res.Errors, srv.violations.Load())
+func pipeDial(t *testing.T, handle func(net.Conn)) func(context.Context, string, time.Duration) (net.Conn, error) {
+	var handlers sync.WaitGroup
+	t.Cleanup(handlers.Wait)
+	return func(context.Context, string, time.Duration) (net.Conn, error) {
+		client, server := net.Pipe()
+		handlers.Go(func() { handle(server) })
+		return client, nil
 	}
 }
 
-func TestErrorClasses(t *testing.T) {
-	// Closed listener gives connect errors.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+func virtualWaitSlot(target time.Time) {
+	if d := time.Until(target); d > 0 {
+		time.Sleep(d)
 	}
-	closedAddr := ln.Addr().String()
-	_ = ln.Close()
+}
 
+func TestS1DirectTokenOncePerSocket(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := &s1Server{opts: s1Opts{requireToken: true}, tokens: make(map[string]bool)}
+		cfg := baseConfig(ModeS1, "pipe:0")
+		cfg.Rate = 1000
+		cfg.Duration = 200 * time.Millisecond
+		cfg.Conns = 8
+		cfg.DirectToken = true
+		cfg.dial = pipeDial(t, srv.handle)
+		cfg.waitSlot = virtualWaitSlot
+		res, err := Run(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Success != 200 || res.Errors.Total() != 0 || srv.violations.Load() != 0 {
+			t.Fatalf("direct-token run: success=%d errors=%+v violations=%d", res.Success, res.Errors, srv.violations.Load())
+		}
+		if got := srv.tokenCount(); got != 8 {
+			t.Errorf("distinct tokens = %d, want one per persistent socket = 8", got)
+		}
+
+		// Without tokens the server rejects every request with status 500.
+		plain := &s1Server{opts: s1Opts{requireToken: true}, tokens: make(map[string]bool)}
+		cfg.DirectToken = false
+		cfg.dial = pipeDial(t, plain.handle)
+		res, err = Run(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Success != 0 || res.Errors.Status != 200 || plain.violations.Load() == 0 {
+			t.Fatalf("missing-token run: success=%d errors=%+v violations=%d", res.Success, res.Errors, plain.violations.Load())
+		}
+	})
+}
+
+func TestErrorClasses(t *testing.T) {
 	cases := []struct {
 		name     string
 		srvOpts  s1Opts
-		target   string
 		timeout  time.Duration
 		check    func(Errors) int64
 		rate     float64
 		duration time.Duration
 	}{
-		{"connect", s1Opts{}, closedAddr, 30 * time.Millisecond, func(e Errors) int64 { return e.Connect }, 20, 100 * time.Millisecond},
-		{"status", s1Opts{mode: "status500"}, "", 500 * time.Millisecond, func(e Errors) int64 { return e.Status }, 100, 100 * time.Millisecond},
-		{"reset", s1Opts{mode: "reset"}, "", 500 * time.Millisecond, func(e Errors) int64 { return e.Reset }, 100, 100 * time.Millisecond},
-		{"short_body", s1Opts{mode: "shortbody"}, "", 500 * time.Millisecond, func(e Errors) int64 { return e.ShortBody }, 100, 100 * time.Millisecond},
-		{"bad_hash", s1Opts{mode: "badhash"}, "", 500 * time.Millisecond, func(e Errors) int64 { return e.BadHash }, 100, 100 * time.Millisecond},
-		{"timeout", s1Opts{mode: "timeout"}, "", 60 * time.Millisecond, func(e Errors) int64 { return e.Timeout }, 20, 100 * time.Millisecond},
+		{"connect", s1Opts{}, 30 * time.Millisecond, func(e Errors) int64 { return e.Connect }, 20, 100 * time.Millisecond},
+		{"status", s1Opts{mode: "status500"}, 500 * time.Millisecond, func(e Errors) int64 { return e.Status }, 100, 100 * time.Millisecond},
+		{"reset", s1Opts{mode: "reset"}, 500 * time.Millisecond, func(e Errors) int64 { return e.Reset }, 100, 100 * time.Millisecond},
+		{"short_body", s1Opts{mode: "shortbody"}, 500 * time.Millisecond, func(e Errors) int64 { return e.ShortBody }, 100, 100 * time.Millisecond},
+		{"bad_hash", s1Opts{mode: "badhash"}, 500 * time.Millisecond, func(e Errors) int64 { return e.BadHash }, 100, 100 * time.Millisecond},
+		{"timeout", s1Opts{mode: "timeout"}, 60 * time.Millisecond, func(e Errors) int64 { return e.Timeout }, 20, 100 * time.Millisecond},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			target := tc.target
-			if target == "" {
-				srv := startS1Server(t, tc.srvOpts)
-				target = srv.addr()
-			}
-			cfg := baseConfig(ModeS1, target)
-			cfg.Rate = tc.rate
-			cfg.Duration = tc.duration
-			cfg.Conns = 4
-			cfg.Timeout = tc.timeout
-			cfg.Drain = 400 * time.Millisecond
-			res, err := Run(context.Background(), cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if res.Success != 0 {
-				t.Errorf("success = %d, want 0", res.Success)
-			}
-			want := res.Scheduled
-			if got := tc.check(res.Errors); got != want && tc.name != "timeout" {
-				t.Errorf("%s errors = %d (%+v), want %d", tc.name, got, res.Errors, want)
-			}
-			if tc.name == "timeout" && res.Errors.Timeout == 0 {
-				t.Errorf("timeout errors = 0 (%+v)", res.Errors)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				cfg := baseConfig(ModeS1, "pipe:0")
+				cfg.Rate = tc.rate
+				cfg.Duration = tc.duration
+				cfg.Conns = 4
+				cfg.Timeout = tc.timeout
+				cfg.Drain = 400 * time.Millisecond
+				if tc.name == "connect" {
+					cfg.dial = func(context.Context, string, time.Duration) (net.Conn, error) {
+						return nil, net.ErrClosed
+					}
+				} else {
+					srv := &s1Server{opts: tc.srvOpts, tokens: make(map[string]bool)}
+					cfg.dial = pipeDial(t, srv.handle)
+				}
+				cfg.waitSlot = virtualWaitSlot
+				res, err := Run(t.Context(), cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if res.Success != 0 {
+					t.Errorf("success = %d, want 0", res.Success)
+				}
+				want := res.Scheduled
+				if got := tc.check(res.Errors); got != want && tc.name != "timeout" {
+					t.Errorf("%s errors = %d (%+v), want %d", tc.name, got, res.Errors, want)
+				}
+				if tc.name == "timeout" && res.Errors.Timeout == 0 {
+					t.Errorf("timeout errors = 0 (%+v)", res.Errors)
+				}
+
+			})
 		})
 	}
 }
@@ -532,11 +554,7 @@ func TestConstantDelayP99(t *testing.T) {
 			}
 			time.Sleep(time.Until(target) + late)
 		}
-		cfg.dialS1 = func(context.Context, string, time.Duration) (net.Conn, error) {
-			client, server := net.Pipe()
-			go srv.handle(server)
-			return client, nil
-		}
+		cfg.dial = pipeDial(t, srv.handle)
 
 		oldGC := debug.SetGCPercent(-1)
 		defer debug.SetGCPercent(oldGC)

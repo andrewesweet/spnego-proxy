@@ -71,6 +71,12 @@ func StartKDCWithOptions(ctx context.Context, opts KDCOptions) (*KDC, error) {
 	if err != nil {
 		return nil, err
 	}
+	started := false
+	defer func() {
+		if !started {
+			releasePort(port)
+		}
+	}()
 	password := opts.Password
 	if password == "" {
 		password = "correct-horse-1"
@@ -216,6 +222,7 @@ func StartKDCWithOptions(ctx context.Context, opts KDCOptions) (*KDC, error) {
 		_ = stderr.Close()
 		return nil, err
 	}
+	started = true // Stop owns the reservation from here.
 	k.cmd = cmd
 	go func() {
 		k.wait = cmd.Wait()
@@ -369,6 +376,7 @@ func (k *KDC) Stop() error {
 		if k.done != nil {
 			select {
 			case <-k.done:
+				releasePort(k.port)
 			case <-time.After(3 * time.Second):
 				if k.cmd != nil && k.cmd.Process != nil {
 					_ = k.cmd.Process.Kill()

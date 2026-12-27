@@ -16,7 +16,8 @@ const (
 	portHigh = 32000
 )
 
-// claims keeps the claimed ports of this process until it exits.
+// claims keeps a port reserved until its owner releases it. Addresses
+// deliberately left closed by a case stay reserved until process exit.
 var claims sync.Map
 
 // claimPort reserves a port among all lab processes in this network namespace.
@@ -31,6 +32,13 @@ func claimPort(port int) bool {
 	return true
 }
 
+// releasePort is called once by the owner, never while its server is live.
+func releasePort(port int) {
+	if l, ok := claims.LoadAndDelete(port); ok {
+		_ = l.(net.Listener).Close()
+	}
+}
+
 // FreePort returns a free loopback TCP port that no lab process has claimed.
 func FreePort() (int, error) {
 	for range 1000 {
@@ -40,6 +48,7 @@ func FreePort() (int, error) {
 		}
 		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		if err != nil {
+			releasePort(port)
 			continue
 		}
 		_ = l.Close()

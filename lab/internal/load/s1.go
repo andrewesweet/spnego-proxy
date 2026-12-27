@@ -35,7 +35,7 @@ func s1Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 	}
 	defer closeConn()
 
-	dial := cfg.dialS1
+	dial := cfg.dial
 	if dial == nil {
 		dial = dialTCP
 	}
