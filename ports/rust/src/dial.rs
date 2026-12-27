@@ -428,14 +428,84 @@ impl ServerCertVerifier for AcceptAnyCertificate {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn issuing_ca_alone_trusts_a_full_wildcard_but_not_a_partial_one() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use tokio_rustls::TlsAcceptor;
+
+        let ca = |name: &str| {
+            let mut params = CertificateParams::default();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.distinguished_name.push(DnType::CommonName, name);
+            params
+        };
+        let root = CertifiedIssuer::self_signed(ca("Root"), KeyPair::generate().unwrap()).unwrap();
+        let issuer =
+            CertifiedIssuer::signed_by(ca("Issuer"), KeyPair::generate().unwrap(), &root).unwrap();
+        let bundle = tempfile::NamedTempFile::new().unwrap();
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            STANDARD.encode(issuer.der())
+        );
+        fs::write(bundle.path(), pem).unwrap();
+        let tls = Tls::new(
+            "foo.example.test:443",
+            bundle.path().to_str().unwrap(),
+            false,
+        )
+        .unwrap();
+        let connector = TlsConnector::from(tls.config);
+        for (san, valid) in [
+            ("foo.example.test", true),
+            ("*.example.test", true),
+            ("f*.example.test", false),
+        ] {
+            let key = KeyPair::generate().unwrap();
+            let leaf = CertificateParams::new(vec![san.to_owned()])
+                .unwrap()
+                .signed_by(&key, &issuer)
+                .unwrap();
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+            let acceptor = TlsAcceptor::from(Arc::new(config));
+            let (client, server) = tokio::io::duplex(16384);
+            let (result, _) = tokio::join!(
+                connector.connect(tls.name.clone(), client),
+                acceptor.accept(server)
+            );
+            assert_eq!(result.is_ok(), valid, "{san}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_silent_address_leaves_time_for_the_other_family() {
         let v4 = SocketAddr::from(([127, 0, 0, 1], 88));
         let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 88));
-        for pair in [[v4, v6], [v6, v4]] {
+        let second = Duration::from_secs(1);
+        for (pair, dial_limit, setup_limit) in [
+            ([v4, v6], second, None),
+            ([v6, v4], Duration::from_secs(30), Some(second)),
+        ] {
             let start = Instant::now();
+            let mut dialer = Dialer {
+                timeout: Some(dial_limit),
+                keepalive: None,
+            };
+            dialer.cap(setup_limit.map(|limit| start + limit));
+            assert_eq!(dialer.timeout, Some(second));
             let result = try_addresses(
-                Some(start + Duration::from_secs(4)),
+                dialer.timeout.map(|limit| start + limit),
                 &pair,
                 |addr| async move {
                     if addr == pair[0] {
