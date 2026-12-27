@@ -1,0 +1,100 @@
+--- a/internal/proxy/head_reader.go
++++ b/internal/proxy/head_reader.go
+@@ -37,0 +38,3 @@
++
++	// requestHead holds the last request head as received, before rewriting.
++	requestHead []byte
+@@ -116 +119 @@
+-	var head []byte
++	var head, rawHead []byte
+@@ -123,0 +127 @@
++		rawHead = append(rawHead, line...)
+@@ -139,0 +144,3 @@
++	}
++	if !response {
++		r.requestHead = rawHead
+--- a/internal/proxy/forward.go
++++ b/internal/proxy/forward.go
+@@ -103 +103,5 @@
+-		writeMaxForwardsResponse(s.conn, req)
++		if req.Method == http.MethodTrace {
++			writeTraceResponse(s.conn, s.reqReader.requestHead)
++		} else {
++			writeMaxForwardsResponse(s.conn, req)
++		}
+--- a/internal/proxy/headers.go
++++ b/internal/proxy/headers.go
+@@ -3,0 +4 @@
++	"bytes"
+@@ -190,0 +192,71 @@
++}
++
++// traceSensitiveName reports whether a field name contains a screened word,
++// matched as an ASCII case-insensitive substring.
++func traceSensitiveName(name []byte) bool {
++	lower := make([]byte, len(name))
++	for i, b := range name {
++		if 'A' <= b && b <= 'Z' {
++			b += 'a' - 'A'
++		}
++		lower[i] = b
++	}
++	for _, word := range []string{"auth", "cookie", "token", "secret", "password",
++		"session", "key", "jwt", "signature"} {
++		if bytes.Contains(lower, []byte(word)) {
++			return true
++		}
++	}
++	return false
++}
++
++// traceEchoHead removes screened fields, including their continuation lines,
++// and otherwise keeps the request head bytes unchanged.
++func traceEchoHead(raw []byte) []byte {
++	out := make([]byte, 0, len(raw))
++	skipping := false
++	first := true
++	for len(raw) > 0 {
++		i := bytes.IndexByte(raw, '\n')
++		line := raw
++		if i >= 0 {
++			line = raw[:i+1]
++		}
++		raw = raw[len(line):]
++		if first {
++			out = append(out, line...)
++			first = false
++			continue
++		}
++		text := bytes.TrimRight(line, "\r\n")
++		if len(text) == 0 {
++			out = append(out, line...)
++			break
++		}
++		if text[0] == ' ' || text[0] == '\t' {
++			if !skipping {
++				out = append(out, line...)
++			}
++			continue
++		}
++		name := text
++		if j := bytes.IndexByte(text, ':'); j >= 0 {
++			name = text[:j]
++		}
++		skipping = traceSensitiveName(name)
++		if !skipping {
++			out = append(out, line...)
++		}
++	}
++	return out
++}
++
++// writeTraceResponse answers a terminal TRACE with the received head, minus
++// screened fields, as a message/http body.
++func writeTraceResponse(conn net.Conn, raw []byte) {
++	body := traceEchoHead(raw)
++	head := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: message/http\r\nConnection: close\r\nContent-Length: %d\r\n\r\n", len(body))
++	if _, err := io.WriteString(conn, head); err != nil {
++		return
++	}
++	_, _ = conn.Write(body)

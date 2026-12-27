@@ -83,10 +83,14 @@ func checkRow(m *Message, status int, wait time.Duration, body string) error {
 		return errors.New("received-status without an upstream answer")
 	}
 	if body != "" {
+		// These exact-body cases send a complete persistent GET.
+		if err := errorConnection(m, false); err != nil {
+			return err
+		}
 		if string(m.Body) != body {
 			return fmt.Errorf("wrong %d body for %s", status, kind)
 		}
-		if m.Joined("Content-Type") != "text/plain; charset=utf-8" || !strings.EqualFold(m.Joined("Connection"), "close") || m.Joined("Content-Length") != strconv.Itoa(len(body)) || len(m.Values("Date"))+len(m.Values("Via")) > 0 {
+		if m.Joined("Content-Type") != "text/plain; charset=utf-8" || m.Joined("Content-Length") != strconv.Itoa(len(body)) || len(m.Values("Date"))+len(m.Values("Via")) > 0 {
 			return fmt.Errorf("wrong fields for the %d body", status)
 		}
 	}

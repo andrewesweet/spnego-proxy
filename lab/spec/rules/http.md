@@ -1,0 +1,327 @@
+# Requests and startup
+
+These fourteen product decisions apply from round two. The proxy first checks
+the client address and grants a place under TUNNEL-19. Only a served
+connection reaches the request rules. They apply afresh on each exchange.
+A request head includes the request line, the field lines and the empty
+line that ends them. The answers below are due while the client is still
+there and the proxy is serving. The shutdown rules still apply.
+
+### HTTP-1 Bound the request head
+
+> [RFC 9110 §5.4] A server that receives a request header field line, field value, or set of fields larger than it wishes to process MUST respond with an appropriate 4xx (Client Error) status code.
+
+> [RFC 9112 §3] A server that receives a request-target longer than any URI it wishes to parse MUST respond with a 414 (URI Too Long) status code (see Section 15.5.15 of [HTTP]).
+
+> [RFC 6585 §5] The 431 status code indicates that the server is unwilling to process the request because its header fields are too large.
+
+**Source:** RFC, hazard and product decision 1.
+**Level:** MUST for the product.
+**Reading:** A client can keep a line open forever. Bound storage before
+looking for the next line end. Leave room for large Kerberos tokens.
+**Rule:** Count raw octets from the first octet of the request line through
+the final CRLF inclusive. Count each line end. Exclude a preceding empty
+line, the body and any bytes of the next exchange. Serve an otherwise valid
+head up to and including 1 MiB (1,048,576 octets). Reject above 1 MiB plus
+8 KiB, even without a line end. If the budget runs out before the request
+line ends, send 414. Otherwise send 431. Use `http_request_error`, forward
+nothing and close. There is one budget. No separate target limit applies.
+
+Storage for an unfinished head must stay bounded. On Linux, eight live
+clients each four octets short of 1 MiB may add at most 40 MiB of
+anonymous resident memory to the proxy process. Sample the idle proxy before
+the clients connect and again once all eight prefixes have left the TCP
+queues. This allows 4 MiB per reader for the input, work space and allocation
+overhead, plus 8 MiB shared.
+**Freedom:** Reject or serve in the tolerance band. With a malformed prefix
+and an excessive head, either 400 or the size refusal is right. Within the
+limit a syntax error still gets 400.
+**Broken by:** Reading an entire line into memory before checking its length.
+**Undecided:** Nothing.
+
+### HTTP-2 An empty port list is a startup error
+
+> [RFC 9110 §9.3.6] Proxies that support CONNECT SHOULD restrict its use to a limited set of known ports or a configurable list of safe request targets.
+
+**Source:** RFC, hazard and product decision 2.
+**Level:** SHOULD in the RFC, MUST for the product.
+**Reading:** Omitting a configuration value must never open every port.
+**Rule:** An omitted `-connect-ports` means 443. An explicitly empty value
+or a list containing only separators and white space ends startup with exit
+status 1. An explicit `*` allows every valid port under TUNNEL-3.
+**Freedom:** Diagnostic text.
+**Broken by:** An empty environment variable silently opens port 25.
+**Undecided:** Nothing.
+
+### HTTP-3 Reject conflicting request framing
+
+> [RFC 9112 §6.1] A server MAY reject a request that contains both Content-Length and Transfer-Encoding or process such a request in accordance with the Transfer-Encoding alone. Regardless, the server MUST close the connection after responding to such a request to avoid the potential attacks.
+
+**Source:** RFC, hazard and product decision 3.
+**Level:** MUST for the product.
+**Reading:** Choosing rejection avoids two readers finding different message ends.
+**Rule:** Both fields in a request mean 400 `http_request_error`, no
+forwarding and a closed connection. Order, case, method and a length of zero
+make no difference. For CONNECT apply TUNNEL-2 and TUNNEL-4 before making
+contact with the far side or the KDC.
+**Freedom:** HTTP-1 for excessive heads. Responses keep their existing rules.
+**Broken by:** Stripping Content-Length and forwarding a chunked POST.
+**Undecided:** Nothing.
+
+### HTTP-4 Require CRLF from clients and accept LF in response heads
+
+> [RFC 9112 §2.2] Although the line terminator for the start-line and fields is the sequence CRLF, a recipient MAY recognize a single LF as a line terminator and ignore any preceding CR.
+
+**Source:** RFC, hazard and product decision 4.
+**Level:** MAY in the RFC. The two directions below are MUST for the product.
+**Reading:** Different line boundaries can turn a field into a second request.
+**Rule:** A bare LF ending the request line, a field line or the empty
+line gets 400 `http_request_error` without forwarding. Close as for a
+malformed request. A preceding empty CRLF remains allowed under STD-E10.
+
+Accept CRLF and bare LF independently on the status line, each field
+line and the empty line of every interim and final response from an
+upstream proxy or a direct target. This includes the responses to
+CONNECT. End every line sent to the client with CRLF. A bare CR remains
+an error. The rule changes neither chunk-size lines nor the terminator
+of chunk data. Tunnel bytes are data after the agreement.
+**Freedom:** HTTP-1 for excessive heads.
+**Broken by:** Accepting LF after Host in a request, refusing an upstream
+103 for its LF line ends or copying those line ends to the client.
+**Undecided:** Nothing.
+
+### HTTP-5 Only a partial request gets 408
+
+> [RFC 9110 §15.5.9] The 408 (Request Timeout) status code indicates that the server did not receive a complete request message within the time that it was prepared to wait.
+
+> [RFC 9209 §2.3.16] The intermediary is generating a client (4xx) response on the origin's behalf. Applicable status codes include (but are not limited to) 400, 403, 405, 406, 408, 411, 413, 414, 415, 416, 417, and 429.
+
+**Source:** RFC and product decision 5.
+**Level:** MUST for the product.
+**Reading:** Silence has no request to answer. A timeout is distinct from malformed input.
+**Rule:** Start one `-read-timeout` when ready for each request. At its
+expiry close silently if no request octet has arrived, including on a new
+connection. With a partial head send 408 `http_request_error` and close.
+A byte does not restart the deadline. Clear it after the head. Bodies
+still stream. A complete malformed head gets 400 even after a good request.
+**Freedom:** The body of the 408. A client FIN is a separate event.
+**Broken by:** Silently dropping a partial second request at the deadline.
+**Undecided:** Nothing.
+
+### HTTP-6 Name the failed step on every method
+
+> [RFC 9209 §2.1.1] When sending the error parameter, the most specific proxy error type SHOULD be sent, provided that it accurately represents the error condition.
+
+> [RFC 9209 §2.3.1] The intermediary encountered a timeout when trying to find an IP address for the next-hop hostname.
+
+> [RFC 9209 §2.3.2] The intermediary encountered a DNS error when trying to find an IP address for the next-hop hostname.
+
+> [RFC 9209 §2.3.6] The intermediary cannot find a route to the next-hop IP address.
+
+**Source:** RFC, TUNNEL-6 including its TLS quotations and product decision 6.
+**Level:** SHOULD in the RFC, MUST for the product.
+**Reading:** Operators need the same diagnosis for the same failed connection.
+**Rule:** Before a final answer, other methods use the same status and
+`Proxy-Status` as CONNECT for name lookup, routing, connection and TLS
+failures. Apply both TUNNEL-6 tables for those causes. DNS timeout gives
+504 `dns_timeout`, failed lookup gives 502 `dns_error`, no route gives
+502 `destination_ip_unroutable`. TLS alert, certificate and protocol errors
+give 502 with their respective types. The CONNECT setup clock does not apply.
+**Freedom:** The same ambiguous causes and further parameters as in TUNNEL-6.
+**Broken by:** Calling a failed GET lookup a refused TCP connection.
+**Undecided:** Nothing.
+
+### HTTP-7 Direct errors identify the target
+
+> [RFC 9209 §2.1.1] When sending the error parameter, the most specific proxy error type SHOULD be sent, provided that it accurately represents the error condition.
+
+**Source:** Product decision 7. The RFC governs the type alone.
+**Level:** MUST for the product.
+**Reading:** Sending an operator to the wrong machine wastes recovery time.
+**Rule:** For a direct connection timeout, refusal, loss or unparseable
+response, the message and advice refer to the target. Use the corresponding
+FEAT-ERRORS-2, 3, 9 or 14 text with each “upstream proxy” replaced by
+“target”. Recompute Content-Length. Do not echo a client-supplied address.
+**Freedom:** The upstream route keeps its existing messages. Other error
+texts stay as they are on both routes. In particular, an invalid
+Content-Length diagnosed under FEAT-ERRORS-11 keeps its own message.
+**Broken by:** Blaming the upstream proxy for a refused direct connection.
+**Undecided:** Nothing.
+
+### HTTP-8 Choose a fresh route for CONNECT
+
+> [RFC 9110 §3.3] HTTP is defined as a stateless protocol, meaning that each request message's semantics can be understood in isolation, and that the relationship between connections and messages on them has no impact on the interpretation of those messages.
+
+> [RFC 9110 §9.3.6] The CONNECT method requests that the recipient establish a tunnel to the destination origin server identified by the request target and, if successful, thereafter restrict its behavior to blind forwarding of data, in both directions, until the tunnel is closed.
+
+**Source:** RFC and product decision 8.
+**Level:** MUST for the product.
+**Reading:** Reusing the previous HTTP connection as a tunnel would bypass route selection.
+**Rule:** On a persistent client connection after a direct exchange, process
+CONNECT in order as on the upstream route, including when already buffered.
+Apply TUNNEL-1 to 4 to its own authority. Check the address and port and
+apply `-noproxy` afresh. Open a new connection for the tunnel even for
+the same destination. Never tunnel on the previous plain HTTP connection.
+**Freedom:** The usual route and admission rules.
+**Broken by:** Answering 400 solely because the preceding GET went direct.
+**Undecided:** Nothing.
+
+### HTTP-9 Record the received HTTP version in Via
+
+> [RFC 9110 §7.6.3] A proxy MUST send an appropriate Via header field, as described below, in each message that it forwards.
+
+> [RFC 9110 §7.6.3] For brevity, the protocol-name is omitted when the received protocol is HTTP.
+
+**Source:** RFC and product decision 9.
+**Level:** MUST for the product.
+**Reading:** Each hop records the version it received in that direction.
+**Rule:** Append `1.1 <name>` for HTTP/1.1 and `1.0 <name>` for HTTP/1.0
+to the existing Via entries in order. Use the proxy pseudonym. For a
+response use the received response version even if the client used another.
+**Freedom:** Existing field line combination rules. Loop comparison is unchanged.
+**Broken by:** Writing `HTTP/1.1` or copying the request version into a response entry.
+**Undecided:** Nothing.
+
+### HTTP-10 Reject negative durations at startup
+
+**Source:** Hazard and product decision 10.
+**Level:** MUST for the product.
+**Reading:** A sign error can silently disable a timeout.
+**Rule:** A parsed duration below zero ends startup with exit status 1.
+This covers `-dial-timeout`, `-read-timeout`, `-drain-timeout`, `-keepalive`,
+`-idle-timeout`, `-response-timeout`, `-cb-timeout`, `-tunnel-setup-timeout`
+and `-password-pause`. Zero retains each flag's own meaning. Invalid duration
+syntax still exits 2. Integer flags such as `-max-conns` are unaffected.
+**Freedom:** Diagnostic text unless otherwise promised.
+**Broken by:** Starting with a negative drain time as if it were zero.
+**Undecided:** Nothing.
+
+### HTTP-11 Warn once on an unrestricted listener
+
+**Source:** Hazard and product decision 11.
+**Level:** MUST for the product.
+**Reading:** The operator may have exposed a credentialled proxy unintentionally.
+**Rule:** At startup with a non-loopback listener and an empty
+`-allowed-ips`, log one JSON WARN line about unrestricted access mentioning
+`-allowed-ips` and continue serving. It must be present by the first
+exchange. Wildcard binds count as non-loopback. Use the bound address for
+a host name. Omit this warning on loopback or with an explicit allowlist.
+**Freedom:** Wording. Other warnings are independent.
+**Broken by:** Binding all interfaces silently or exiting after the warning.
+**Undecided:** Nothing.
+
+### HTTP-12 Replace the forwarded scheme and host
+
+> [RFC 7239 §4] A proxy server that wants to add a new "Forwarded" header field value can either append it to the last existing "Forwarded" header field after a comma separator or add a new field at the end of the header block.
+
+> [RFC 9110 §7.6.1] Intermediaries MUST parse a received Connection header field before a message is forwarded and, for each connection-option in this field, remove any header or trailer field(s) from the message with the same name as the connection-option, and then remove the Connection header field itself (or replace it with the intermediary's own control options for the forwarded message).
+
+**Source:** Product decision 12 and hazard. RFC 7239 defines Forwarded.
+The X-Forwarded fields are a product choice.
+**Level:** MUST for the product.
+**Reading:** A recipient relying on this proxy for the scheme or host
+must get the answer this proxy saw. A client must not choose it by
+sending an earlier field line.
+**Rule:** On the upstream route, remove hop-by-hop fields first. With
+`-x-forwarded-for` on, send exactly one X-Forwarded-Proto with value
+`http` and one X-Forwarded-Host with the host of the request target,
+including an explicit port. Replace every prior line regardless of case.
+Still append the client address to X-Forwarded-For. With the flag off,
+leave all three fields as they were after hop removal. Independently,
+`-forwarded` appends a Forwarded entry and keeps earlier entries in order.
+**Freedom:** No change to the bypass route or to field combination rules.
+**Broken by:** Keeping the scheme supplied by an earlier proxy.
+**Undecided:** Nothing.
+
+### HTTP-13 Reflect a terminal TRACE without sensitive fields
+
+> [RFC 9110 §9.3.8] The final recipient of the request SHOULD reflect the message received, excluding some fields described below, back to the client as the content of a 200 (OK) response.
+
+> [RFC 9110 §9.3.8] The final recipient of the request SHOULD exclude any request fields that are likely to contain sensitive data when that recipient generates the response content.
+
+> [RFC 9110 §9.3.8] A client MUST NOT send content in a TRACE request.
+
+**Source:** RFC, hazard and product decision 13.
+**Level:** SHOULD in the RFC, MUST for the product.
+**Reading:** TRACE diagnoses what arrived. Rewriting fields before the
+echo hides the changes made upstream. Omit fields likely to carry credentials.
+**Rule:** For a valid TRACE ending here with Max-Forwards zero, return
+200 with Content-Type `message/http`. Do not forward it. Echo the received
+request line, field lines and final empty line with their original octets,
+order, spacing, case and CRLF, before local changes. Existing validation
+and treatment of user information in the target still apply.
+
+Omit an entire field, including any continuation lines, when its name
+contains any of `auth`, `cookie`, `token`, `secret`, `password`, `session`,
+`key`, `jwt` or `signature`, ignoring ASCII case. Do not copy it to any
+other part of the answer. Test names only. A value shared with a retained
+field or the request line does not remove it. Set Content-Length to the
+remaining octet count. Close with `Connection: close`. No Allow, Via or
+Proxy-Status in the response head. A received Via stays in the echo.
+**Freedom:** The existing choice to reject obsolete folding before
+reflection. OPTIONS and non-terminal TRACE keep their previous rules.
+**Broken by:** Returning an empty body or moving an excluded value to
+a response header.
+**Undecided:** Nothing.
+
+### HTTP-14 Reuse the client connection after a local error
+
+> [RFC 9112 §9.3] A server MUST read the entire request message body or close the connection after sending its response; otherwise, the remaining data on a persistent connection would be misinterpreted as the next request.
+
+> [RFC 9112 §9.3] A proxy server MUST NOT maintain a persistent connection with an HTTP/1.0 client (see Appendix C.2.2 for information and discussion of the problems with the Keep-Alive header field implemented by many HTTP/1.0 clients).
+
+> [RFC 9112 §9.6] A server that sends a "close" connection option MUST initiate closure of the connection (see below) after it sends the response containing the "close" connection option. The server MUST NOT process any further requests received on that connection.
+
+**Source:** RFC, TUNNEL-8, hazard and product decision 14.
+**Level:** MUST for the product.
+**Reading:** A failed dial does not spoil the client stream. An unread
+body does. Mistaking its bytes for another request would cross a message
+boundary. After CONNECT the next bytes could belong to a tunnel.
+**Rule:** Decide at the start of the final error response made by this
+proxy. Keep the client connection open **if and only if** all these hold.
+
+1. This is a valid non-CONNECT request from an admitted client. Its
+   transfer coding is supported under STD-E4.
+2. The proxy has consumed the entire request. With no declared content
+   or a single zero length, the end of a valid head suffices. Otherwise
+   consume the declared octets or validate the complete chunked coding
+   through the last chunk, trailers and final empty line. Bytes waiting
+   in a socket or an input buffer do not by themselves count.
+3. No response byte for this request has gone to the client, including
+   any 1xx. Bytes answering an earlier request do not count.
+4. The request is HTTP/1.1 with no `close` option in any Connection
+   field line, ignoring case. The proxy is still serving.
+
+| Catalogue error | Decision |
+| --- | --- |
+| FEAT-ERRORS-2, 3 and 9, HTTP-6, FEAT-LIMITS-4. Dial, name, route, TLS, write or response failure | Keep when the four conditions hold. Otherwise close. |
+| FEAT-ERRORS-4 to 7 and BREAKER-12 to 16. Local login, credential, breaker or replacement of 407 | Keep under the same conditions, even on 500 or 503. Otherwise close. |
+| FEAT-ERRORS-10. Loop | Keep under the same conditions. Otherwise close. |
+| FEAT-ERRORS-11, 12 and 14, STD-F2. Invalid length, field, response or unexpected upgrade | Keep under the same conditions. Otherwise close. |
+| FEAT-ERRORS-8 and STD-E4. Bad, partial or excessive request or unsupported transfer coding (400, 408, 414, 431 or 501) | Close. |
+| FEAT-ERRORS-13 and 16, TUNNEL-8. Any CONNECT refusal | Close, even without early bytes. |
+| FEAT-ERRORS-15 and TUNNEL-19. Address denial or no place | Close. |
+| Shutdown before the error head, or a prior 1xx for this request | Close. |
+
+Send the `close` option exactly when closing. A later shutdown, timeout
+or peer departure cannot change an answer already started. If the final
+answer has already begun, never send a second status. Terminate an
+incomplete answer under its existing framing rules. A forwarded response
+keeps its own rules.
+
+On reuse, start the usual next-request deadline, keep the place under
+`-max-conns` and answer the next request in order, even if pipelined.
+No part of the previous request may enter it. Recheck routing and
+admission as after a success. On close, process no further request.
+**Freedom:** The proxy need not read on solely to enable reuse. If valid
+content was sent in full but the observer cannot tell whether the proxy
+consumed it before deciding, the observer accepts either announcement
+and checks it. With `close`, the client must see the end. Without it, a
+timely second request must get its own answer. When the server received
+the complete fixed-length body before causing the error, consumption
+is established. For chunked input the server can witness a unique last
+trailer and the end of the message. The end of the outgoing body alone
+does not prove that the proxy read the incoming trailers.
+**Broken by:** Always closing on a failed lookup, silently closing after
+promising persistence, or reading another request after an incomplete upload.
+**Undecided:** Nothing.

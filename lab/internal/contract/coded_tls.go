@@ -305,7 +305,7 @@ func runTLSBadName(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if err := expectProxyErrorAllowed(m, 502, map[string]string{"tls_certificate_error": tlsCertErrBody}); err != nil {
+	if err := expectProxyErrorAllowed(m, false, 502, map[string]string{"tls_certificate_error": tlsCertErrBody}); err != nil {
 		return fmt.Errorf("bad certificate name: %w", err)
 	}
 	if up.Requests() != 0 {
@@ -408,7 +408,7 @@ func runTLSBelow12Refused(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if err := expectProxyErrorAllowed(m, 502, map[string]string{
+	if err := expectProxyErrorAllowed(m, false, 502, map[string]string{
 		"tls_alert_received": tlsAlertErrBody,
 		"tls_protocol_error": tlsProtoErrBody,
 	}); err != nil {

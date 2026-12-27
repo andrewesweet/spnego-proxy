@@ -244,7 +244,7 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		s.Setup, s.Limits, s.Off = true, true, true
 		reply("407", 0, first.Wait, time.Duration(1350+g.IntN(400))*time.Millisecond)
 	case kind < 25:
-		s.Now, s.Minus = true, true
+		s.Now = true
 		reply("200", g.size(), first.Wait, first.Gap)
 		g.add(Step{Who: "client", Op: "send", N: g.size(), Wait: "answered"})
 		g.add(Step{Who: "proxy", Op: "signal", Gap: g.gap()})

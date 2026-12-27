@@ -1,6 +1,9 @@
 {
   "cases": [
     "rule-*",
+    "cli-drain-timeout-negative",
+    "errors-1-credential-reuse",
+    "noproxy-7-get-*",
     "auth-3-spn",
     "auth-cached-ticket-*",
     "auth-credential-body",
@@ -72,6 +75,30 @@
       "rule-breaker-3-abandoned-login",
       "rule-breaker-8-unreached"
     ],
+    "close-error": [
+      "auth-credential-body",
+      "auth-lockout-corrected-file",
+      "auth-non-preauth-retried",
+      "breaker-concurrent-burst",
+      "breaker-open",
+      "breaker-probe",
+      "breaker-probe-concurrent",
+      "errors-1-credential-reuse",
+      "errors-breaker-open-body",
+      "errors-credential-body",
+      "errors-negotiation-body",
+      "noproxy-7-get-dns-error",
+      "noproxy-7-get-dns-timeout",
+      "noproxy-7-get-route-unroutable",
+      "rule-breaker-13-final-error",
+      "rule-breaker-13-longest-wait",
+      "rule-tunnel-6-tls-alert-http",
+      "rule-tunnel-6-tls-cert-http",
+      "rule-tunnel-6-tls-protocol-http",
+      "tls-bad-name",
+      "tls-bad-name-mapping",
+      "tls-below-1-2-refused"
+    ],
     "connect-no-refresh": [
       "rule-breaker-10-held-ticket",
       "rule-breaker-16-connect-retry",
@@ -112,10 +139,12 @@
       "rule-promise-tunnel-7-challenge-retry"
     ],
     "dns-as-tcp": [
-      "rule-tunnel-6-dns-error"
+      "rule-tunnel-6-dns-error",
+      "noproxy-7-get-dns-error"
     ],
     "dns-slow-tcp": [
-      "rule-tunnel-6-dns-timeout"
+      "rule-tunnel-6-dns-timeout",
+      "noproxy-7-get-dns-timeout"
     ],
     "drop-members": [
       "rule-promise-tunnel-9-passed-refusal"
@@ -314,7 +343,7 @@
       "rule-tunnel-6-connect-answer-cause"
     ],
     "minus-drain": [
-      "rule-promise-tunnel-17-drain-reset"
+      "cli-drain-timeout-negative"
     ],
     "miss-abort": [
       "rule-promise-tunnel-15-reset"
@@ -482,7 +511,8 @@
       "rule-breaker-8-unreached"
     ],
     "route-as-tcp": [
-      "rule-tunnel-6-route-unroutable"
+      "rule-tunnel-6-route-unroutable",
+      "noproxy-7-get-route-unroutable"
     ],
     "same-authenticator": [
       "auth-cached-ticket-reuse",

@@ -14,7 +14,7 @@
             "headers": [
               {
                 "name": "Via",
-                "value": "HTTP/1.1 {{pseudonym}}"
+                "value": "1.1 {{pseudonym}}"
               },
               {
                 "name": "Proxy-Authorization",
@@ -55,7 +55,7 @@
         "headers": [
           {
             "name": "Via",
-            "value_contains": "{{pseudonym}}"
+            "value": "1.1 {{pseudonym}}"
           },
           {
             "name": "Content-Length",

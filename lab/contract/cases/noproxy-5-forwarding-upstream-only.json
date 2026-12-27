@@ -19,7 +19,7 @@
             "headers": [
               {
                 "name": "Via",
-                "value": "HTTP/1.1 {{pseudonym}}"
+                "value": "1.1 {{pseudonym}}"
               },
               {
                 "name": "Forwarded",
@@ -62,7 +62,7 @@
             "headers": [
               {
                 "name": "Via",
-                "value": "HTTP/1.1 {{pseudonym}}"
+                "value": "1.1 {{pseudonym}}"
               },
               {
                 "name": "Forwarded",

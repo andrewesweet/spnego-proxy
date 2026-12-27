@@ -1,7 +1,7 @@
 {
   "id": "k4-direct-pipelined-connect",
   "catalogue": "STD-K4",
-  "catches": "tunnels a smuggled CONNECT on a direct HTTP connection",
+  "catches": "rejects a pipelined CONNECT after a direct GET, reuses the HTTP connection or loses buffered tunnel data",
   "flags": [
     "-noproxy",
     "*",
@@ -32,12 +32,29 @@
           "op": "expect_closed"
         }
       ]
+    },
+    {
+      "steps": [
+        {
+          "op": "read_exact",
+          "n": 4,
+          "bytes": "ping"
+        },
+        {
+          "op": "send",
+          "text": "pong"
+        },
+        {
+          "op": "wait",
+          "wait_ms": 150
+        }
+      ]
     }
   ],
   "client": [
     {
       "op": "send",
-      "text": "GET http://127.0.0.1:{{target_port}}/a HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\nCONNECT 127.0.0.1:{{target_port}} HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\n"
+      "text": "GET http://127.0.0.1:{{target_port}}/a HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\nCONNECT 127.0.0.1:{{target_port}} HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\nping"
     },
     {
       "op": "expect",
@@ -49,18 +66,15 @@
     {
       "op": "expect",
       "expect": {
-        "status": 400,
-        "headers": [
-          {
-            "name": "Proxy-Status",
-            "value": "spnego-proxy; error=http_request_denied"
-          }
-        ],
-        "body": "spnego-proxy error: http_request_denied\n\nPipelined request is incompatible with the existing direct connection.\n\nSuggested action: Open a new connection to the proxy and retry.\n"
+        "status": 200,
+        "connect": true
       }
     },
     {
-      "op": "expect_closed"
+      "op": "read_exact",
+      "n": 4,
+      "text": "pong"
     }
-  ]
+  ],
+  "upstream": []
 }

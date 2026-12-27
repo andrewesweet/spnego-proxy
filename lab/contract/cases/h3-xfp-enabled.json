@@ -1,7 +1,7 @@
 {
   "id": "h3-xfp-enabled",
   "catalogue": "STD-H3",
-  "catches": "X-Forwarded-Proto not set to http when absent or overwrites existing value",
+  "catches": "X-Forwarded-Proto not replaced with a single http value when absent or present on several mixed-case field lines",
   "flags": [
     "-x-forwarded-for"
   ],
@@ -16,6 +16,7 @@
             "headers": [
               {
                 "name": "X-Forwarded-Proto",
+                "count": 1,
                 "value": "http"
               }
             ]
@@ -33,7 +34,26 @@
             "headers": [
               {
                 "name": "X-Forwarded-Proto",
-                "value": "https"
+                "count": 1,
+                "value": "http"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/three",
+            "headers": [
+              {
+                "name": "X-Forwarded-Proto",
+                "count": 1,
+                "value": "http"
               }
             ]
           }
@@ -58,7 +78,17 @@
     },
     {
       "op": "send",
-      "text": "GET http://example.com/two HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-Proto: https\r\n\r\n"
+      "text": "GET http://example.com/two HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-Proto: https\r\nx-forwarded-proto: ws\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://example.com/three HTTP/1.1\r\nHost: example.com\r\nConnection: X-Forwarded-Proto\r\nX-Forwarded-Proto: https\r\n\r\n"
     },
     {
       "op": "expect",

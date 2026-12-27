@@ -21,6 +21,7 @@ import (
 
 // ResponseExpect is the assertion for one HTTP response read from the proxy.
 type ResponseExpect struct {
+	ProbeReuse  bool           `json:"probe_reuse,omitempty"`
 	Status      *int           `json:"status,omitempty"`
 	StatusOneOf []int          `json:"status_one_of,omitempty"`
 	StatusLine  string         `json:"status_line,omitempty"`
@@ -35,14 +36,15 @@ type ResponseExpect struct {
 
 // ClientStep is one step on the client-facing TCP connection.
 type ClientStep struct {
-	Op     string          `json:"op"`
-	Text   string          `json:"text,omitempty"`
-	Base64 string          `json:"base64,omitempty"`
-	WaitMS int             `json:"wait_ms,omitempty"`
-	N      int             `json:"n,omitempty"`
-	Until  string          `json:"until,omitempty"`
-	Eof    bool            `json:"eof,omitempty"`
-	Expect *ResponseExpect `json:"expect,omitempty"`
+	Op           string          `json:"op"`
+	Text         string          `json:"text,omitempty"`
+	Base64       string          `json:"base64,omitempty"`
+	WaitMS       int             `json:"wait_ms,omitempty"`
+	MinElapsedMS int             `json:"min_elapsed_ms,omitempty"`
+	N            int             `json:"n,omitempty"`
+	Until        string          `json:"until,omitempty"`
+	Eof          bool            `json:"eof,omitempty"`
+	Expect       *ResponseExpect `json:"expect,omitempty"`
 }
 
 // CaseFile is one declarative black-box case in lab/contract/cases/*.json.
@@ -111,6 +113,9 @@ func RunClientSteps(ctx context.Context, proxyAddr string, steps []ClientStep, v
 	}
 	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
 	defer cancel()
+	// Start before dial. The proxy can accept before DialContext returns,
+	// and a busy client may run late after the handshake.
+	dialStart := time.Now()
 	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", proxyAddr)
 	if err != nil {
 		return fmt.Errorf("dial proxy: %w", err)
@@ -137,6 +142,11 @@ func RunClientSteps(ctx context.Context, proxyAddr string, steps []ClientStep, v
 		}
 		if err := runClientStep(conn, br, st, vars, readTimeout, writeTimeout); err != nil {
 			return fmt.Errorf("client step %d (%s): %w", i+1, st.Op, err)
+		}
+		if st.Op == "expect_closed" && st.MinElapsedMS > 0 {
+			if elapsed := time.Since(dialStart); elapsed < time.Duration(st.MinElapsedMS)*time.Millisecond {
+				return fmt.Errorf("client step %d: closed after %s, want at least %d ms from dial", i+1, elapsed, st.MinElapsedMS)
+			}
 		}
 	}
 	return nil
@@ -165,6 +175,14 @@ func runClientStep(conn net.Conn, br *bufio.Reader, st ClientStep, vars Vars, re
 		}
 		if err := checkResponse(m, st.Expect, vars); err != nil {
 			return err
+		}
+		if st.Expect.ProbeReuse {
+			if err := errorConnection(m, false); err != nil {
+				return err
+			}
+			writeTimeout()
+			readTimeout()
+			return probeReuse(conn, br)
 		}
 		return nil
 	case "expect_raw":

@@ -472,9 +472,9 @@ func runNoProxyNoKerberos(ctx context.Context, cc *CaseContext) error {
 		_ = conn.Close()
 		return fmt.Errorf("direct CONNECT status: want 200, got %d", resp.StatusCode)
 	}
-	if resp.Joined("Via") == "" || !strings.Contains(resp.Joined("Via"), pseudo) {
+	if resp.Joined("Via") != "1.1 "+pseudo {
 		_ = conn.Close()
-		return fmt.Errorf("direct CONNECT Via: want %q, got %q", pseudo, resp.Joined("Via"))
+		return fmt.Errorf("direct CONNECT Via: want %q, got %q", "1.1 "+pseudo, resp.Joined("Via"))
 	}
 	const tunnelPayload = "DIRECT-TUNNEL"
 	if _, err := io.WriteString(conn, tunnelPayload); err != nil {
@@ -546,7 +546,7 @@ func runNoProxyDirectTimeout(ctx context.Context, cc *CaseContext) error {
 		_ = p.Stop()
 		return fmt.Errorf("direct HTTP timeout response took %s, expected within generous bound", time.Since(start))
 	}
-	if err := expectProxyError(m, 504, "connection_timeout", timeoutErrBody); err != nil {
+	if err := expectProxyErrorAllowed(m, false, 504, map[string]string{"connection_timeout": targetBody(timeoutErrBody)}); err != nil {
 		_ = p.Stop()
 		return fmt.Errorf("direct HTTP timeout: %w", err)
 	}
@@ -571,7 +571,7 @@ func runNoProxyDirectTimeout(ctx context.Context, cc *CaseContext) error {
 		_ = p2.Stop()
 		return fmt.Errorf("direct CONNECT timeout response took %s, expected within generous bound", time.Since(start))
 	}
-	if err := expectProxyError(m, 504, "connection_timeout", timeoutErrBody); err != nil {
+	if err := expectProxyErrorAllowed(m, true, 504, map[string]string{"connection_timeout": targetBody(timeoutErrBody)}); err != nil {
 		_ = p2.Stop()
 		return fmt.Errorf("direct CONNECT timeout: %w", err)
 	}
@@ -655,78 +655,6 @@ func runE3ResponseFold(ctx context.Context, cc *CaseContext) error {
 	return fmt.Errorf("X-Fold missing from %q", head)
 }
 
-func runE1TECL(ctx context.Context, cc *CaseContext) error {
-	k, err := startFreshKDC(ctx)
-	if err != nil {
-		return err
-	}
-	defer k.Stop()
-	up, err := StartRecordingUpstream()
-	if err != nil {
-		return err
-	}
-	defer up.Close()
-	p, err := cc.startProxy(ctx, k, up.Addr, nil)
-	if err != nil {
-		return err
-	}
-	defer p.Stop()
-	conn, err := net.DialTimeout("tcp", p.Addr, 5*time.Second)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
-	raw := "GET http://example.com/e1 HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 100\r\n\r\n0\r\n\r\n"
-	if _, err := io.WriteString(conn, raw); err != nil {
-		return err
-	}
-	br := bufio.NewReader(conn)
-	resp, err := ReadResponse(br, false)
-	if err != nil {
-		return fmt.Errorf("read response: %w", err)
-	}
-	// Connection must close after the exchange under the ruling.
-	_ = conn.SetReadDeadline(time.Now().Add(700 * time.Millisecond))
-	buf := make([]byte, 1)
-	n, rerr := br.Read(buf)
-	if n > 0 {
-		return fmt.Errorf("unexpected extra bytes after E1 response: %q", string(buf[:n]))
-	}
-	if rerr == nil {
-		return errors.New("read returned no data and no error")
-	}
-	if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
-		return errors.New("E1 violation: connection stayed open after TE+CL request")
-	}
-	switch resp.StatusCode {
-	case 200:
-		reqs := up.Requests()
-		if len(reqs) != 1 {
-			return fmt.Errorf("forwarded E1: upstream saw %d requests, want 1", len(reqs))
-		}
-		if cl := reqs[0].Joined("Content-Length"); cl != "" {
-			return fmt.Errorf("forwarded E1: upstream saw Content-Length %q, want removed", cl)
-		}
-		te := strings.ToLower(reqs[0].Joined("Transfer-Encoding"))
-		if !strings.Contains(te, "chunked") {
-			return fmt.Errorf("forwarded E1: upstream Transfer-Encoding %q, want chunked", te)
-		}
-		return nil
-	case 400:
-		if len(up.Requests()) != 0 {
-			return fmt.Errorf("rejected E1: upstream saw %d requests, want 0", len(up.Requests()))
-		}
-		ps := resp.Joined("Proxy-Status")
-		if !strings.HasPrefix(ps, "spnego-proxy; error=http_") {
-			return fmt.Errorf("rejected E1: Proxy-Status want http_*, got %q", ps)
-		}
-		return nil
-	default:
-		return fmt.Errorf("E1 status: want 200 with CL removed or 400 rejected, got %d", resp.StatusCode)
-	}
-}
-
 func runK11HeaderCRLF(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -789,64 +717,65 @@ func init() {
 	registerCoded(CodedCase{ID: "noproxy-4-no-kerberos", Catalogue: "FEAT-NOPROXY-4", Parallel: true, Catches: "direct CONNECT causes Kerberos AS/TGS traffic or contacts the upstream proxy", Run: runNoProxyNoKerberos})
 	registerCoded(CodedCase{ID: "noproxy-7-direct-dial-timeout", Catalogue: "FEAT-NOPROXY-7", Parallel: true, Catches: "direct GET/CONNECT TCP connect timeout returns wrong status/Proxy-Status or lacks noproxy direct dial timeout log with path", Run: runNoProxyDirectTimeout})
 	registerCoded(CodedCase{ID: "e3-response-obs-fold", Catalogue: "STD-E3", Catches: "relays a folded response header line, or drops or truncates its value", Run: runE3ResponseFold})
-	registerCoded(CodedCase{ID: "e1-te-cl", Catalogue: "STD-E1", Catches: "forwards both CL and TE, keeps connection open, or fails to reject", Run: runE1TECL})
 	registerCoded(CodedCase{ID: "k1-1-request-crlf", Catalogue: "STD-K1.1", Catches: "forwards CR/LF raw in upstream request header value", Run: runK11HeaderCRLF})
 	_ = base64.StdEncoding
 }
 
-func runConnectionTerminated(ctx context.Context, cc *CaseContext) error {
-	k, err := startFreshKDC(ctx)
-	if err != nil {
-		return err
-	}
-	defer k.Stop()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return err
-	}
-	defer ln.Close()
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
+func targetBody(upstream string) string {
+	return strings.ReplaceAll(upstream, "upstream proxy", "target")
+}
+
+func connectionTerminated(direct bool) func(context.Context, *CaseContext) error {
+	return func(ctx context.Context, cc *CaseContext) error {
+		k, err := startFreshKDC(ctx)
+		if err != nil {
+			return err
+		}
+		defer k.Stop()
+		// Reset after the first bytes. Leave the request head below the limit.
+		reset := make(chan error, 1)
+		addr, stop, err := startRawTarget(func(c net.Conn) {
+			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+			var b [1]byte
+			if _, err := io.ReadFull(c, b[:]); err != nil {
 				return
 			}
-			go func(c net.Conn) {
-				if tc, ok := c.(*net.TCPConn); ok {
-					_ = tc.SetLinger(0)
-				}
-				time.Sleep(80 * time.Millisecond)
-				_ = c.Close()
-			}(c)
+			select {
+			case reset <- c.(*net.TCPConn).SetLinger(0):
+			default:
+			}
+		})
+		if err != nil {
+			return err
 		}
-	}()
-	p, err := cc.startProxy(ctx, k, ln.Addr().String(), nil, "-dial-timeout", "5s")
-	if err != nil {
-		return err
+		defer stop()
+		p, err := startRouteProxy(ctx, cc, k, direct, addr)
+		if err != nil {
+			return err
+		}
+		defer p.Stop()
+		host, body := "example.com", terminatedErrBody
+		if direct {
+			host, body = addr, targetBody(body)
+		}
+		req := "GET http://" + host + "/big HTTP/1.1\r\nHost: " + host + "\r\nX-Big: " + strings.Repeat("a", 512<<10) + "\r\n\r\n"
+		m, err := sendRequestAndRead(p.Addr, req)
+		if err != nil {
+			return fmt.Errorf("read response: %w", err)
+		}
+		select {
+		case err := <-reset:
+			if err != nil {
+				return notMeasured("reset: %v", err)
+			}
+		default:
+			return fmt.Errorf("got %d without contacting the destination", m.StatusCode)
+		}
+		return expectProxyErrorAllowed(m, false, 502, map[string]string{"connection_terminated": body})
 	}
-	defer p.Stop()
-	// A large forwarded header forces the proxy's upstream write to block; the
-	// upstream then resets the connection, producing connection_terminated.
-	big := strings.Repeat("a", 1<<20)
-	req := "GET http://example.com/big HTTP/1.1\r\nHost: example.com\r\nX-Big: " + big + "\r\n\r\n"
-	conn, err := net.DialTimeout("tcp", p.Addr, 5*time.Second)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(12 * time.Second))
-	go func() { _, _ = io.WriteString(conn, req) }()
-	br := bufio.NewReader(conn)
-	m, err := ReadResponse(br, false)
-	if err != nil {
-		return fmt.Errorf("read response: %w; proxy logs: %s", err, tailLines(string(p.Stderr()), 10))
-	}
-	if err := expectProxyError(m, 502, "connection_terminated", terminatedErrBody); err != nil {
-		return err
-	}
-	return nil
 }
 
 func init() {
-	registerCoded(CodedCase{ID: "errors-connection-terminated", Catalogue: "FEAT-ERRORS-9", Catches: "upstream write failure does not return 502 connection_terminated exact body", Run: runConnectionTerminated})
+	registerCoded(CodedCase{ID: "errors-connection-terminated", Catalogue: "FEAT-ERRORS-9", Catches: "upstream reset does not return 502 connection_terminated with the upstream text", Run: connectionTerminated(false)})
+	registerCoded(CodedCase{ID: "errors-direct-terminated", Catalogue: "FEAT-ERRORS-9", Catches: "direct reset does not return 502 connection_terminated naming the target", Run: connectionTerminated(true)})
 }

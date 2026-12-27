@@ -24,7 +24,7 @@ const (
 // expectProxyErrorAllowed accepts any of the named causes, the matching exact
 // body, and further parameters on the proxy's own Proxy-Status member. It
 // rejects extra framing or proxy metadata headers.
-func expectProxyErrorAllowed(m *Message, status int, bodies map[string]string) error {
+func expectProxyErrorAllowed(m *Message, connect bool, status int, bodies map[string]string) error {
 	if m.StatusCode != status {
 		return fmt.Errorf("status: want %d, got %d (Proxy-Status %q)", status, m.StatusCode, m.Joined("Proxy-Status"))
 	}
@@ -61,8 +61,8 @@ func expectProxyErrorAllowed(m *Message, status int, bodies map[string]string) e
 	if got := m.Joined("Content-Type"); got != "text/plain; charset=utf-8" {
 		return fmt.Errorf("Content-Type: want text/plain; charset=utf-8, got %q", got)
 	}
-	if got := m.Joined("Connection"); got != "close" {
-		return fmt.Errorf("Connection: want close, got %q", got)
+	if err := errorConnection(m, connect); err != nil {
+		return err
 	}
 	if len(m.Values("Transfer-Encoding")) != 0 {
 		return fmt.Errorf("Transfer-Encoding: want absent, got %q", m.Joined("Transfer-Encoding"))
@@ -269,7 +269,7 @@ func runTLSFailureVariants(ctx context.Context, cc *CaseContext, connect bool, w
 			if err != nil {
 				return fmt.Errorf("read response: %w (proxy stderr: %s)", err, tailLines(string(p.Stderr()), 8))
 			}
-			if err := expectProxyErrorAllowed(m, wantStatus, bodies); err != nil {
+			if err := expectProxyErrorAllowed(m, connect, wantStatus, bodies); err != nil {
 				return err
 			}
 			return nil

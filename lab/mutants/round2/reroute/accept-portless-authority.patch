@@ -1,0 +1,11 @@
+--- a/internal/proxy/config.go
++++ b/internal/proxy/config.go
+@@ -154 +154,7 @@
+-	if err != nil || host == "" || strings.ContainsAny(host, "@/?#") {
++	if err != nil {
++		if target != "" {
++			return "443", true
++		}
++		return "", false
++	}
++	if host == "" || strings.ContainsAny(host, "@/?#") {

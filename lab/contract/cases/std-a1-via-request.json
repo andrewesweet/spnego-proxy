@@ -13,7 +13,7 @@
             "method": "GET",
             "target": "http://example.com/one",
             "headers": [
-              {"name": "Via", "value": "HTTP/1.1 {{pseudonym}}"}
+              {"name": "Via", "value": "1.1 {{pseudonym}}"}
             ]
           }
         },
@@ -24,7 +24,7 @@
             "method": "GET",
             "target": "http://example.com/two",
             "headers": [
-              {"name": "Via", "value": "1.1 other-proxy, HTTP/1.1 {{pseudonym}}"}
+              {"name": "Via", "value": "1.1 other-proxy, 1.1 {{pseudonym}}"}
             ]
           }
         },
@@ -35,7 +35,7 @@
             "method": "GET",
             "target": "http://example.com/three",
             "headers": [
-              {"name": "Via", "value": "1.1 a, 1.1 b, HTTP/1.1 {{pseudonym}}"}
+              {"name": "Via", "value": "1.1 a, 1.1 b, 1.1 {{pseudonym}}"}
             ]
           }
         },

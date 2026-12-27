@@ -1,0 +1,32 @@
+--- a/internal/proxy/direct.go
++++ b/internal/proxy/direct.go
+@@ -136,3 +136,2 @@
+-// stopped sending, validation rejected the request, or it is a CONNECT that
+-// cannot tunnel on a connection already used for HTTP responses. Any
+-// client-facing error response has already been written in those cases.
++// stopped sending or validation rejected the request. Any client-facing error
++// response has already been written in those cases.
+@@ -140,4 +139,5 @@
+-// A request for a host other than the one this connection is bound to is
+-// returned with reroute set: the caller closes this connection and routes the
+-// request again, so the binding is never widened. The same happens when the
+-// connection is closed or not silent (checkReusable).
++// A request for a host other than the one this connection is bound to, or a
++// CONNECT, is returned with reroute set: the caller closes this connection and
++// routes the request again, so the binding is never widened and a tunnel never
++// reuses the plain HTTP connection. The same happens when the connection is
++// closed or not silent (checkReusable).
+@@ -163,0 +164,5 @@
++	// A CONNECT after a direct exchange gets its own route and fresh
++	// connection, never the connection used for plain HTTP responses.
++	if req.Method == http.MethodConnect {
++		return req, true
++	}
+@@ -173,7 +177,0 @@
+-		return nil, false
+-	}
+-	// CONNECT on a plain-HTTP direct connection: cannot tunnel
+-	// on a connection used for HTTP responses.
+-	if req.Method == http.MethodConnect {
+-		slog.Warn("noproxy pipelined CONNECT on HTTP connection", "client_addr", s.clientAddr)
+-		writeHTTPError(s.conn, req, errMismatchedTarget)

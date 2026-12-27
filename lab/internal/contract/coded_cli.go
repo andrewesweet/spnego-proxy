@@ -22,6 +22,7 @@ type cliSpec struct {
 	stdoutEmpty bool
 	stderrEmpty bool
 	stdout      string // exact if non-empty
+	timeout     time.Duration
 	check       func(cc *CaseContext, code int, out, errText string) error
 	helpFlags   []helpFlagCheck
 }
@@ -349,6 +350,33 @@ func registerCLISpecs() {
 			},
 		},
 		{
+			id: "d4-2-connect-ports-empty", catalogue: "STD-D4.2",
+			catches: "starts with empty -connect-ports instead of exit 1",
+			args: func(cc *CaseContext) []string {
+				return append(loginFlags(cc), "-connect-ports", "")
+			},
+			wantExit: 1,
+			timeout:  5 * time.Second,
+		},
+		{
+			id: "cli-connect-ports-no-port", catalogue: "FEAT-CLI-11",
+			catches: "starts with a -connect-ports list that has no port instead of exit 1",
+			args: func(cc *CaseContext) []string {
+				return append(loginFlags(cc), "-connect-ports", ",")
+			},
+			wantExit: 1,
+			timeout:  5 * time.Second,
+		},
+		{
+			id: "cli-connect-ports-whitespace", catalogue: "FEAT-CLI-11",
+			catches: "counts white space between separators as a port",
+			args: func(cc *CaseContext) []string {
+				return append(loginFlags(cc), "-connect-ports", " , ")
+			},
+			wantExit: 1,
+			timeout:  5 * time.Second,
+		},
+		{
 			id: "cli-allowed-ips-invalid", catalogue: "FEAT-CLI-12",
 			catches: "invalid -allowed-ips does not log invalid -allowed-ips and exit 1",
 			args: func(cc *CaseContext) []string {
@@ -455,12 +483,39 @@ func registerCLISpecs() {
 			contains: []string{"failed to create token provider", "-config and -realm are required"},
 		},
 	}
+	for _, d := range []struct{ name, catalogue string }{
+		{"dial-timeout", "FEAT-CLI-5"},
+		{"read-timeout", "FEAT-CLI-6"},
+		{"drain-timeout", "FEAT-CLI-7"},
+		{"keepalive", "FEAT-CLI-8"},
+		{"idle-timeout", "FEAT-CLI-9"},
+		{"response-timeout", "FEAT-LIMITS-4"},
+		{"password-pause", "FEAT-RULE-31"},
+		{"tunnel-setup-timeout", "FEAT-RULE-43"},
+	} {
+		d := d
+		specs = append(specs, cliSpec{
+			id: "cli-" + d.name + "-negative", catalogue: d.catalogue,
+			catches: "accepts negative -" + d.name + " instead of exit 1",
+			args: func(cc *CaseContext) []string {
+				return append(loginFlags(cc), "-"+d.name+"=-1s")
+			},
+			wantExit: 1,
+			timeout:  5 * time.Second,
+		})
+	}
 	for _, sp := range specs {
 		sp := sp
 		registerCoded(CodedCase{
 			ID: sp.id, Catalogue: sp.catalogue, Catches: sp.catches, Parallel: true,
 			Run: func(ctx context.Context, cc *CaseContext) error {
-				code, out, errText, err := runBinary(ctx, cc.Bin, nil, sp.args(cc)...)
+				runCtx := ctx
+				if sp.timeout > 0 {
+					var cancel context.CancelFunc
+					runCtx, cancel = context.WithTimeout(ctx, sp.timeout)
+					defer cancel()
+				}
+				code, out, errText, err := runBinary(runCtx, cc.Bin, nil, sp.args(cc)...)
 				if err != nil {
 					return err
 				}

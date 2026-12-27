@@ -1,0 +1,5 @@
+--- a/internal/proxy/response_write.go
++++ b/internal/proxy/response_write.go
+@@ -57 +57 @@
+-	fmt.Fprintf(&buf, "HTTP/%d.%d %s %s\r\n", resp.ProtoMajor, resp.ProtoMinor, code, reason)
++	fmt.Fprintf(&buf, "HTTP/%d.%d %s %s\n", resp.ProtoMajor, resp.ProtoMinor, code, reason)

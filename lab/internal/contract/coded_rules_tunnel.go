@@ -421,6 +421,7 @@ func runRuleTunnel2(ctx context.Context, cc *CaseContext) error {
 		{"Transfer-Encoding", "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"},
 		{"Content-Length-5", "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nContent-Length: 5\r\n\r\nhello"},
 		{"two-Content-Length-fields", "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n"},
+		{"both framing fields", "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n"},
 		{"Transfer-Encoding-with-forbidden-port", "CONNECT example.com:25 HTTP/1.1\r\nHost: example.com:25\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"},
 	}
 	refused := func(req string) error {

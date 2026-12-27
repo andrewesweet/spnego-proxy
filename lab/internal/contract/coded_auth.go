@@ -47,8 +47,8 @@ func expectProxyError(m *Message, status int, token, body string) error {
 	if got := m.Joined("Content-Type"); got != "text/plain; charset=utf-8" {
 		return fmt.Errorf("Content-Type: want text/plain; charset=utf-8, got %q", got)
 	}
-	if got := m.Joined("Connection"); got != "close" {
-		return fmt.Errorf("Connection: want close, got %q", got)
+	if err := errorConnection(m, false); err != nil {
+		return err
 	}
 	if len(m.Body) != len(body) {
 		return fmt.Errorf("body length: want %d, got %d (body %q)", len(body), len(m.Body), string(m.Body))

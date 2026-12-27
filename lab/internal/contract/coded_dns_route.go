@@ -19,7 +19,7 @@ func directConnectRequest(target string) string {
 	return "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n"
 }
 
-func runTunnel6DirectCONNECT(ctx context.Context, cc *CaseContext, target string, flags []string, wantStatus int, bodies map[string]string) error {
+func runDirectFailure(ctx context.Context, cc *CaseContext, method, target string, flags []string, wantStatus int, bodies map[string]string) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
 		return err
@@ -31,28 +31,36 @@ func runTunnel6DirectCONNECT(ctx context.Context, cc *CaseContext, target string
 		return err
 	}
 	defer p.Stop()
-	m, err := sendRequestAndRead(p.Addr, directConnectRequest(target))
+	request := directConnectRequest(target)
+	if method == "GET" {
+		request = "GET http://" + target + "/ HTTP/1.1\r\nHost: " + target + "\r\n\r\n"
+	}
+	m, err := sendRequestAndRead(p.Addr, request)
 	if err != nil {
 		return fmt.Errorf("read response: %w (proxy stderr: %s)", err, tailLines(string(p.Stderr()), 8))
 	}
-	return expectProxyErrorAllowed(m, wantStatus, bodies)
+	return expectProxyErrorAllowed(m, method == "CONNECT", wantStatus, bodies)
 }
 
-func runTunnel6DNSError(ctx context.Context, cc *CaseContext) error {
-	return runTunnel6DirectCONNECT(ctx, cc, "does-not-resolve.invalid:443", nil, 502,
+func checkDNSError(ctx context.Context, cc *CaseContext, method string) error {
+	target := "does-not-resolve.invalid:443"
+	if method == "GET" {
+		target = "does-not-resolve.invalid" // the default HTTP port
+	}
+	return runDirectFailure(ctx, cc, method, target, nil, 502,
 		map[string]string{"dns_error": dnsErrBody})
 }
 
-func runTunnel6DNSTimeout(ctx context.Context, cc *CaseContext) error {
+func checkDNSTimeout(ctx context.Context, cc *CaseContext, method string) error {
 	// A one nanosecond dial limit expires before the resolver can answer, so
 	// the failure is reported during the name lookup rather than as a TCP
 	// connection timeout.
-	return runTunnel6DirectCONNECT(ctx, cc, "does-not-resolve.invalid:443",
+	return runDirectFailure(ctx, cc, method, "does-not-resolve.invalid:443",
 		[]string{"-dial-timeout", "1ns"}, 504,
 		map[string]string{"dns_timeout": dnsTimeoutErrBody})
 }
 
-func runTunnel6RouteUnroutable(ctx context.Context, cc *CaseContext) error {
+func checkRouteUnroutable(ctx context.Context, cc *CaseContext, method string) error {
 	const target = "255.255.255.255:443"
 	// Confirm that this host has no route to the test address and fails the
 	// dial immediately, so a timeout or another network error cannot pose as
@@ -65,24 +73,28 @@ func runTunnel6RouteUnroutable(ctx context.Context, cc *CaseContext) error {
 	if !errors.Is(err, syscall.ENETUNREACH) && !errors.Is(err, syscall.EHOSTUNREACH) {
 		return notMeasured("dialing the unroutable test address %s gives %v, not a no-route error", target, err)
 	}
-	return runTunnel6DirectCONNECT(ctx, cc, target, nil, 502,
+	return runDirectFailure(ctx, cc, method, target, nil, 502,
 		map[string]string{"destination_ip_unroutable": unroutableErrBody})
 }
 
 func init() {
-	registerCoded(CodedCase{
-		ID: "rule-tunnel-6-dns-error", Catalogue: "FEAT-RULE-37", Parallel: true,
-		Catches: "maps a CONNECT whose target name does not resolve to connection_refused or another error, or returns the wrong body/headers",
-		Run:     runTunnel6DNSError,
-	})
-	registerCoded(CodedCase{
-		ID: "rule-tunnel-6-dns-timeout", Catalogue: "FEAT-RULE-38", Parallel: true,
-		Catches: "maps a CONNECT whose name lookup exceeds -dial-timeout to connection_timeout or another error, or returns the wrong body/headers",
-		Run:     runTunnel6DNSTimeout,
-	})
-	registerCoded(CodedCase{
-		ID: "rule-tunnel-6-route-unroutable", Catalogue: "FEAT-RULE-39", Parallel: true,
-		Catches: "maps a CONNECT whose far side has no route to connection_refused or another error, or returns the wrong body/headers",
-		Run:     runTunnel6RouteUnroutable,
-	})
+	for _, row := range []struct {
+		id, cat, token string
+		check          func(context.Context, *CaseContext, string) error
+	}{
+		{"dns-error", "FEAT-RULE-37", "dns_error", checkDNSError},
+		{"dns-timeout", "FEAT-RULE-38", "dns_timeout", checkDNSTimeout},
+		{"route-unroutable", "FEAT-RULE-39", "destination_ip_unroutable", checkRouteUnroutable},
+	} {
+		for _, test := range []struct{ method, prefix, cat string }{
+			{"CONNECT", "rule-tunnel-6-", row.cat},
+			{"GET", "noproxy-7-get-", "FEAT-NOPROXY-7"},
+		} {
+			registerCoded(CodedCase{
+				ID: test.prefix + row.id, Catalogue: test.cat, Parallel: true,
+				Catches: "wrong " + row.token + " status, type or body on a direct " + test.method,
+				Run:     func(ctx context.Context, cc *CaseContext) error { return row.check(ctx, cc, test.method) },
+			})
+		}
+	}
 }

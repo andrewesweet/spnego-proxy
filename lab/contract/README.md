@@ -5,8 +5,14 @@ for `lab conform`). `CONTRADICTIONS.md` lists the contradictions found in the
 research catalogue and their resolutions. `FINDINGS.md` records Go results that
 are not explained by a ruling-table row.
 
-The 240 demands split into 223 wire and 17 native checks. There are 106 P0,
-109 P1 and 25 P2 demands.
+The 241 demands split into 224 wire and 17 native checks. There are 106 P0,
+110 P1 and 25 P2 demands.
+
+The [round-two controls](../mutants/round2/README.md) exercise the
+request, forwarding, response and startup changes. The wildcard listener cases need the
+private lab network. On the host network they report NOT-MEASURED.
+The head memory check needs Linux and access to the child process's
+`smaps_rollup`.
 
 ## Declarative cases (`cases/*.json`)
 
@@ -26,6 +32,17 @@ header assertions, exact body, trailers, `connect` for a 2xx CONNECT with no
 HTTP body), `expect_raw` (`until`/`n`/`eof` + exact `text`/`base64`; `until` alone only checks that the marker arrives),
 `read_exact`, `read_until_eof`, `half_close`, `close`, `wait`, `expect_closed`,
 `expect_no_data`.
+
+For a silent first connection, set `min_elapsed_ms` on `expect_closed`
+to require the socket to last at least that long from the start of the
+client dial. The step fails on any answer byte or an early end.
+
+On an `expect` step, `"probe_reuse": true` checks that a local error
+did not announce closure, then sends OPTIONS with Max-Forwards zero
+and a close option on the same connection. It requires the local
+OPTIONS answer. A following `expect_closed` checks the end of that
+second answer. The coded HTTP-14 cases also cover a pipelined GET,
+upload boundaries, idle timeouts and admission.
 
 Scripted upstream/target steps: `read_request`, `read_request_head`,
 `read_exact`, `read_until`, `read_eof`, `send`, `wait`, `half_close`, `close`,

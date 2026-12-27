@@ -1,5 +1,38 @@
 # Checking the referee
 
+## Reuse after a refusal
+
+All 2,378 verdicts on 150 proxies were right in 6 min 29 s with 24 jobs.
+The 99 cases passed all 21 correct configurations. The 299 expected
+failures all failed. No case lacked a measurement.
+
+The old reference always closed after a credential refusal. The new
+two-request case rejected it. The reference now keeps the client after
+eligible errors on the plain requests it handles. The `close-error`
+fault restores the old behaviour. Twenty-two cases reject it. The
+[Go controls](../mutants/round2/README.md) cover the remaining exchanges,
+including a failure during an upload and after a 103.
+
+The direct DNS case now omits the default HTTP port on GET.
+The reference misclassified that failure as an unreachable address.
+After supplying port 80 at dial time it passed the 69 verdicts on 25
+proxies for the three direct GET cases.
+
+## Request and startup decisions
+
+All 2,335 verdicts on 149 proxies were right in 7 min 32 s with 24 jobs.
+There were 2,058 passes, 277 failures and no unmeasured cases. The
+table covers 98 cases with 20 variants beside the plain proxy.
+Three new cases exercise a direct GET with the DNS and route faults
+used for CONNECT. The reference supports failed direct GET dials only.
+The four other groups and CLI controls are recorded in
+[the round-two trials](../mutants/round2/README.md).
+
+The first run had one wrong verdict. The old `minus-drain` fault
+passed the shutdown case because negative durations now prevent
+startup. The revised fault starts when it should exit 1. The negative
+duration case caught it and passed all 21 correct configurations.
+
 ## Major version
 
 At `8dc90ef` the full run with 24 jobs took 7 min 34 s on a shared
@@ -12,8 +45,8 @@ The same rule sources passed 268 breaker checks, 326 tunnel checks,
 no mismatch in 93 quotations across 36 rules. The trace results
 are in [RESULTS.md](../mutants/trace/RESULTS.md).
 
-The table now checks 94 cases against the reference and 20 variants.
-There are 274 pairs of a case and a planted fault, covering 128 faults.
+That table checked 94 cases against the reference and 20 variants.
+There were 274 pairs of a case and a planted fault, covering 128 faults.
 This includes three earlier checks on certificate names and TLS 1.1.
 The DNS timeout case sets the dial timeout to 1 ns. The route case first
 checks that the test host reports no route. A different result there

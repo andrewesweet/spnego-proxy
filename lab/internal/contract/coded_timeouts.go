@@ -766,8 +766,6 @@ func runShutdownBufferedRoute(ctx context.Context, cc *CaseContext, route string
 	return nil
 }
 
-const errHTTPRequestBody = "spnego-proxy error: http_request_error\n\nThe proxy could not read or parse the HTTP request.\n\nSuggested action: Verify the client is sending a well-formed HTTP request to the proxy.\n"
-
 func runKeepalive4TimeoutWindow(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -786,32 +784,11 @@ func runKeepalive4TimeoutWindow(ctx context.Context, cc *CaseContext) error {
 	defer conn.Close()
 	t0 := time.Now()
 	_ = conn.SetReadDeadline(t0.Add(3 * time.Second))
-	br := bufio.NewReader(conn)
-	resp, err := ReadResponse(br, false)
-	if err != nil {
-		return fmt.Errorf("silent connection: %w", err)
+	if err := endOfAnswer(bufio.NewReader(conn)); err != nil {
+		return fmt.Errorf("silent first connection: %w", err)
 	}
-	elapsed := time.Since(t0)
-	if elapsed < 400*time.Millisecond || elapsed > 3*time.Second {
-		return fmt.Errorf("silent connection got 400 after %s, want between 0.4s and 3s", elapsed)
-	}
-	if resp.StatusCode != 400 {
-		return fmt.Errorf("silent connection: want 400, got %d", resp.StatusCode)
-	}
-	if ps := resp.Joined("Proxy-Status"); ps != "spnego-proxy; error=http_request_error" {
-		return fmt.Errorf("silent connection Proxy-Status: got %q", ps)
-	}
-	if string(resp.Body) != errHTTPRequestBody {
-		return fmt.Errorf("silent connection body: got %q", string(resp.Body))
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
-	one := make([]byte, 1)
-	n, rerr := br.Read(one)
-	if n > 0 {
-		return fmt.Errorf("silent connection got extra bytes %q after 400", string(one[:n]))
-	}
-	if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
-		return errors.New("silent connection stayed open after 400")
+	if elapsed := time.Since(t0); elapsed < 400*time.Millisecond || elapsed > 3*time.Second {
+		return fmt.Errorf("silent connection closed after %s, want between 0.4s and 3s", elapsed)
 	}
 	return nil
 }
@@ -984,18 +961,27 @@ func runKeepalive4PartialRoute(ctx context.Context, cc *CaseContext, k *env.KDC,
 	// One deadline of 2 s ends here at 2 s. A proxy that starts a new one when
 	// the header section begins to arrive would close at 3.2 s.
 	_ = conn.SetReadDeadline(t0.Add(2800 * time.Millisecond))
-	buf := make([]byte, 256)
-	n, rerr := br.Read(buf)
-	if n > 0 {
-		return fmt.Errorf("%s partial header: got %q after a half header, want close without a response", route, string(buf[:n]))
+	m, err := ReadResponse(br, false)
+	if err != nil {
+		return fmt.Errorf("%s partial header: want 408: %w", route, err)
 	}
-	if rerr == nil {
-		return fmt.Errorf("%s partial header: read returned no data and no error", route)
+	if time.Since(t0) < 1800*time.Millisecond {
+		return fmt.Errorf("%s: early timeout after %s", route, time.Since(t0))
 	}
-	if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
-		return fmt.Errorf("%s partial header: connection still open 2.8s after the first exchange, the read timeout is 2s", route)
+	if err := checkRequestTimeout(m); err != nil {
+		return fmt.Errorf("%s partial header: %w", route, err)
 	}
-	return nil
+	return endOfAnswer(br)
+}
+
+func checkRequestTimeout(m *Message) error {
+	if m.StatusCode != 408 {
+		return fmt.Errorf("want 408, got %d", m.StatusCode)
+	}
+	if err := errorConnection(m, true); err != nil {
+		return err
+	}
+	return checkOwnError(m.Fields, "http_request_error")
 }
 
 func runKeepalive4ShutdownIdle(ctx context.Context, cc *CaseContext) error {
@@ -1090,13 +1076,13 @@ func init() {
 		Catches: "forwards a buffered second request after shutdown begins on the direct route",
 		Run:     runShutdownBufferedDirect})
 	registerCoded(CodedCase{ID: "keepalive-4-timeout-window", Catalogue: "FEAT-KEEPALIVE-4", Parallel: true,
-		Catches: "does not return 400 in the stated 0.4s..3s window for a 500ms read timeout",
+		Catches: "does not close silently in the stated 0.4s..3s window for a 500ms read timeout",
 		Run:     runKeepalive4TimeoutWindow})
 	registerCoded(CodedCase{ID: "keepalive-4-second-request", Catalogue: "FEAT-KEEPALIVE-4", Parallel: true,
 		Catches: "does not give the second request on a keep-alive connection its own deadline",
 		Run:     runKeepalive4SecondRequest})
 	registerCoded(CodedCase{ID: "keepalive-4-partial-header", Catalogue: "FEAT-KEEPALIVE-4", Parallel: true,
-		Catches: "starts a second deadline when a half header section arrives, or answers it",
+		Catches: "starts a second deadline when a half header section arrives, or fails to return 408 and close",
 		Run:     runKeepalive4PartialHeader})
 	registerCoded(CodedCase{ID: "keepalive-4-shutdown-idle", Catalogue: "FEAT-KEEPALIVE-4", Parallel: true,
 		Catches: "waits for the read timeout to close an idle connection on shutdown",

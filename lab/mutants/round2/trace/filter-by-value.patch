@@ -1,0 +1,6 @@
+--- a/internal/proxy/headers.go
++++ b/internal/proxy/headers.go
+@@ -246 +246,2 @@
+-		skipping = traceSensitiveName(name)
++		skipping = traceSensitiveName(text)
++		_ = name

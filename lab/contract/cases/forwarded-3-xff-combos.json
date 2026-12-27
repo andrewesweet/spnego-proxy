@@ -1,7 +1,7 @@
 {
   "id": "forwarded-3-xff-combos",
   "catalogue": "FEAT-FORWARDED-3",
-  "catches": "X-Forwarded-For not chained with client host or existing XFP/XFH overwritten",
+  "catches": "X-Forwarded-For not chained with the client host, or X-Forwarded-Proto and X-Forwarded-Host not replaced by one value each",
   "flags": [
     "-x-forwarded-for"
   ],
@@ -20,10 +20,12 @@
               },
               {
                 "name": "X-Forwarded-Proto",
+                "count": 1,
                 "value": "http"
               },
               {
                 "name": "X-Forwarded-Host",
+                "count": 1,
                 "value": "example.com"
               }
             ]
@@ -37,19 +39,21 @@
           "op": "read_request",
           "expect": {
             "method": "GET",
-            "target": "http://example.com/two",
+            "target": "http://example.com:8080/two",
             "headers": [
               {
                 "name": "X-Forwarded-For",
-                "value": "10.0.0.1, 127.0.0.1"
+                "value": "192.0.2.1, 127.0.0.1"
               },
               {
                 "name": "X-Forwarded-Proto",
-                "value": "https"
+                "count": 1,
+                "value": "http"
               },
               {
                 "name": "X-Forwarded-Host",
-                "value": "original.example.com"
+                "count": 1,
+                "value": "example.com:8080"
               }
             ]
           }
@@ -74,7 +78,7 @@
     },
     {
       "op": "send",
-      "text": "GET http://example.com/two HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-For: 10.0.0.1\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: original.example.com\r\n\r\n"
+      "text": "GET http://example.com:8080/two HTTP/1.1\r\nHost: other.example\r\nX-Forwarded-For: 192.0.2.1\r\nX-Forwarded-Proto: https\r\nx-forwarded-proto: ws\r\nX-Forwarded-Host: original.example\r\nx-forwarded-host: second.example\r\n\r\n"
     },
     {
       "op": "expect",

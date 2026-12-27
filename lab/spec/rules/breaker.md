@@ -660,7 +660,7 @@ receives a request without a token. For CONNECT there is no tunnel.
 So a request that never had a credential never reaches the upstream, and one that is refused after a 407
 was there once or twice before.
 **Freedom:** Which 5xx (BREAKER-13). The proxy may already have opened a connection to the
-upstream. The client's connection may stay open or close under the usual rules of HTTP. What the
+upstream. HTTP-14 decides whether the client connection stays open. What the
 proxy does with a 407 is said in BREAKER-16 and TUNNEL-7.
 **Broken by:** The breaker is open. The proxy sends the CONNECT without a token and relays the
 upstream's `407` with `Proxy-Authenticate: Negotiate`.

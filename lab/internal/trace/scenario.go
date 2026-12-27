@@ -49,7 +49,7 @@ type Scenario struct {
 
 	Setup bool          `json:"setup,omitempty"` // S is on
 	Now   bool          `json:"now,omitempty"`   // D is 0
-	Minus bool          `json:"minus,omitempty"` // and given as a negative value
+	Minus bool          `json:"minus,omitempty"` // only to diagnose obsolete replays (HTTP-10)
 	Full  bool          `json:"full,omitempty"`  // no place comes free during W
 	Crowd int           `json:"crowd,omitempty"` // K, and so many clients before this one
 	Hold  time.Duration `json:"hold,omitempty"`  // the client is connected for so long before it sends its CONNECT

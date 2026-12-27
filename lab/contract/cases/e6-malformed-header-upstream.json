@@ -42,7 +42,8 @@
             "name": "X-Evil",
             "absent": true
           }
-        ]
+        ],
+        "probe_reuse": true
       }
     }
   ]

@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"maps"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"slices"
@@ -33,6 +34,7 @@ import (
 
 // Faults that -fault can plant, and the rule that each breaks.
 var faults = map[string]string{
+	"close-error":  "HTTP-14: closes after every local refusal",
 	"first-fin":    "TUNNEL-14: closes both connections on the first end of sending",
 	"lose-held":    "TUNNEL-15: discards what it holds when a side aborts",
 	"early-bytes":  "TUNNEL-10: sends the client's early bytes before the 200",
@@ -66,7 +68,7 @@ var faults = map[string]string{
 	"late-room":     "TUNNEL-16: passes held bytes on after T when room comes",
 	"loose-length":  "TUNNEL-5: does not see that a single Content-Length is no number",
 	"no-commit":     "TUNNEL-4: a target that aborts right after its agreement gets a 502",
-	"minus-drain":   "TUNNEL-17: takes a negative drain timeout for no limit",
+	"minus-drain":   "HTTP-10: starts with a negative drain timeout",
 	"setup-407":     "TUNNEL-6: names the 407 when S has passed",
 	"mute":          "TUNNEL-9: says nothing about the origin of a refusal",
 	"drop-members":  "TUNNEL-9: removes the upstream's members of Proxy-Status",
@@ -191,6 +193,9 @@ func main() {
 	case *names:
 		printNames()
 		return
+	case c.drainTime < 0 && c.fault != "minus-drain", c.dial < 0, c.response < 0, c.idle < 0, c.setup < 0, c.c < 0:
+		fmt.Fprintln(os.Stderr, "negative duration")
+		os.Exit(1)
 	case c.badLimits():
 		fmt.Fprintln(os.Stderr, "-password-tries is 0 to 4294967295, and -password-pause is more than 0")
 		fs.Usage()
@@ -244,7 +249,7 @@ func main() {
 		}
 		close(s.stop)
 		_ = ln.Close()
-		if c.fault == "outlive" || c.fault == "zero-drain" && c.drainTime == 0 || c.fault == "minus-drain" && c.drainTime < 0 {
+		if c.fault == "outlive" || c.fault == "zero-drain" && c.drainTime == 0 {
 			return
 		}
 		time.AfterFunc(max(c.drainTime, 0), s.deadline)
@@ -459,6 +464,10 @@ type exchange struct {
 	wrote  [2]time.Time  // start of the write clocks: up, down
 	left   chan struct{} // closed when the client has aborted
 
+	// Set only while processing a complete non-CONNECT request.
+	canReuse         bool
+	reusedAfterError bool
+
 	had     credential    // of the last transmission
 	halt    chan struct{} // closed with left, and when S has passed
 	halted  bool
@@ -557,18 +566,25 @@ func (s *server) serve(x *exchange) {
 	go x.readClient()
 	line, fields := split(head)
 	parts := strings.Fields(line)
-	for plain(parts) && s.noproxy != "*" {
+	for plain(parts) {
 		body, ok := x.content(fields)
 		if !ok {
 			x.refuse(400, "http_request_error", "")
 			return
 		}
-		if !x.get(line, fields, body) {
+		x.canReuse = persists(line, fields)
+		x.reusedAfterError = false
+		keep := x.get(line, fields, body)
+		x.canReuse = false
+		if !keep && !x.reusedAfterError {
 			return
 		}
-		if head, ok = x.nextHead(); !ok {
+		if head, ok = x.nextHead(); !ok || s.stopped() {
 			return
 		}
+		x.mu.Lock()
+		x.settled = false
+		x.mu.Unlock()
 		line, fields = split(head)
 		parts = strings.Fields(line)
 	}
@@ -854,6 +870,26 @@ func (x *exchange) gone() bool {
 // connection may carry another one.
 func (x *exchange) get(line string, fields map[string][]string, body []byte) bool {
 	s := x.s
+	// Only failed direct dials are in the referee table.
+	if s.noproxy == "*" {
+		parts := strings.Fields(line)
+		u, err := url.ParseRequestURI(parts[1])
+		if err != nil {
+			x.refuse(400, "http_request_error", "")
+			return false
+		}
+		address := u.Host
+		if u.Port() == "" {
+			address = net.JoinHostPort(u.Hostname(), "80")
+		}
+		far, cause := x.dial(address, nil)
+		if far != nil {
+			far.close()
+		} else {
+			x.refuseFor(cause)
+		}
+		return false
+	}
 	for ask := 1; ; ask++ {
 		var far *peer
 		var cause string
@@ -1184,10 +1220,19 @@ func (x *exchange) refuseWith(status int, cause, extra, field, why string) {
 	case "last-member":
 		extra += ", spnego-proxy; error=destination_unavailable"
 	}
-	msg := fmt.Sprintf("HTTP/1.1 %d Refused\r\nProxy-Status: spnego-proxy%s\r\n%sConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s", status, extra, field, length, body)
+	keep := x.canReuse && status >= 500 && !x.s.stopped() && x.s.fault != "close-error"
+	if !keep {
+		field += "Connection: close\r\n"
+	}
+	msg := fmt.Sprintf("HTTP/1.1 %d Refused\r\nProxy-Status: spnego-proxy%s\r\n%sContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s", status, extra, field, length, body)
 	_ = x.client.raw.SetWriteDeadline(time.Now().Add(limitF))
 	if _, err := io.WriteString(x.client.conn, msg); err != nil {
 		x.client.reset()
+		return
+	}
+	if keep {
+		_ = x.client.raw.SetWriteDeadline(time.Time{})
+		x.reusedAfterError = true
 		return
 	}
 	x.drainClient()

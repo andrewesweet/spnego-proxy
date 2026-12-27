@@ -60,6 +60,27 @@ func TestGenerateDependsOnlyOnTheSeed(t *testing.T) {
 	}
 }
 
+func TestImmediateDrainAndObsoleteReplay(t *testing.T) {
+	s := Generate(1, 145, Focus{})
+	if s.Minus || s.drain() != 0 {
+		t.Fatalf("immediate drain: %+v", s)
+	}
+	s.Minus = true
+	data, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "old.json")
+	for _, record := range []string{string(data), `{"record":{"scenario":` + string(data) + `}}`} {
+		if err := os.WriteFile(path, []byte(record), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadScenario(path); err == nil || !strings.Contains(err.Error(), "HTTP-10") {
+			t.Fatalf("obsolete replay: %v", err)
+		}
+	}
+}
+
 func TestSmallerScenariosWeighLess(t *testing.T) {
 	for i := range 100 {
 		s := Generate(1, i, Focus{})

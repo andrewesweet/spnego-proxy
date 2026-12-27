@@ -30,7 +30,13 @@
       "expect": {
         "status": 200,
         "body": "hello",
-        "proto": "HTTP/1.1"
+        "proto": "HTTP/1.1",
+        "headers": [
+          {
+            "name": "Via",
+            "value": "1.0 {{pseudonym}}"
+          }
+        ]
       }
     },
     {

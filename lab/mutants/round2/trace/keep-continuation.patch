@@ -1,0 +1,5 @@
+--- a/internal/proxy/headers.go
++++ b/internal/proxy/headers.go
+@@ -237 +237 @@
+-			if !skipping {
++			if true {

@@ -45,12 +45,9 @@
           {
             "name": "Proxy-Status",
             "value": "spnego-proxy; error=http_protocol_error"
-          },
-          {
-            "name": "Connection",
-            "value": "close"
           }
-        ]
+        ],
+        "probe_reuse": true
       }
     },
     {

@@ -1,5 +1,60 @@
 # Faults of the three ports, with a scenario for each
 
+## Forwarding, TRACE and local errors, round-one binaries
+
+The lab ran 23 selected cases per port against the next major version.
+Each port showed these differences.
+
+- With `-x-forwarded-for` on, the upstream saw both incoming scheme
+  lines and both host lines. HTTP-12 requires one replacement of each.
+  See `h3-xfp-enabled` and `h4-xfh-enabled`. Both flag-off cases passed.
+- Terminal TRACE got a 200 with zero body bytes. HTTP-13 requires the
+  screened request head. See `g1-2-trace-echo-screening`.
+- After a local loop error on a complete persistent GET or HEAD, the
+  proxy sent `Connection: close`. It also announced closure after the
+  server received a whole fixed-length POST and sent a malformed reply.
+  HTTP-14 requires reuse. See `errors-1-format-loop`, `errors-1-head` and
+  `errors-1-pipeline`. Failure on the first answer establishes nothing
+  about the queued GET, the idle deadline or the place limit.
+- An unknown user still got 502 in both credential trials. This repeats
+  the BREAKER-13 difference below.
+
+Only Rust failed HTTP-4 on responses. It answered 502 on the first
+LF-terminated 200 status line for an upstream GET, a direct GET and an
+upstream CONNECT. Go and Blood passed all 24 exchanges apiece, including
+103 and CRLF on the client side. See the three `response-lf-*` cases.
+
+All three passed the loop and dial trials with outstanding content,
+the shutdown trial and both trials with a prior interim response.
+In `errors-1-partial-chunk` Go gave no observable response head within
+7 s of starting the trial. Its choice of connection header is unmeasured.
+Rust and Blood passed. The [control trials](../round2/README.md)
+describe how the lab distinguishes a partial upload from a prior 1xx.
+
+## Later request rules, round-one binaries
+
+The lab ran 22 selected cases on each round-one binary. These are
+observations against the new major-version rules. They do not change
+the earlier scores. All three served eight 1 MiB heads within the memory
+allowance. Each also forwarded a 1 MiB head with a long request target
+intact and passed the response log check. All three showed these differences.
+
+- Answered 400 on a silent first connection and on a partial first
+  request. A partial second request on the upstream route got EOF.
+- Called a failed GET lookup and a missing route `connection_refused`.
+  A lookup timeout got `connection_timeout`.
+- Answered 400 to a same-target CONNECT after a direct GET, both
+  sequentially and pipelined. A change of route, a forbidden port and
+  a missing port all passed.
+- Answered 502 to a CONNECT one byte over 1 MiB plus 8 KiB after
+  a successful GET. HTTP-1 requires 431.
+- Logged `listening` with `-connect-ports " , "` and kept running
+  when the case stopped them after 5 s. HTTP-2 requires exit 1.
+
+Rust refused conflicting framing and bare LF. Blood refused bare LF
+but forwarded bytes on the framing trial. Go forwarded bytes on both.
+The response line ending decision is recorded above.
+
 ## Major version, seed 1
 
 The lab ran each supplied Linux binary once through `lab conform -jobs 4`

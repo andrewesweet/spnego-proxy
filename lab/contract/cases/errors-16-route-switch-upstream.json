@@ -1,0 +1,83 @@
+{
+  "id": "errors-16-route-switch-upstream",
+  "catalogue": "FEAT-ERRORS-16",
+  "catches": "does not route a CONNECT for another host to the upstream proxy after a direct GET",
+  "flags": [
+    "-noproxy",
+    "127.0.0.1",
+    "-connect-ports",
+    "443"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/a"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        },
+        {
+          "op": "expect_closed"
+        }
+      ]
+    }
+  ],
+  "upstream": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "CONNECT",
+            "target": "other.invalid:443",
+            "headers": [
+              {
+                "name": "Proxy-Authorization",
+                "value": "Negotiate {{token}}"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 Connection Established\r\n\r\nUP"
+        },
+        {
+          "op": "wait",
+          "wait_ms": 150
+        }
+      ]
+    }
+  ],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/a HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\nCONNECT other.invalid:443 HTTP/1.1\r\nHost: other.invalid:443\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "OK"
+      }
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "connect": true
+      }
+    },
+    {
+      "op": "read_exact",
+      "n": 2,
+      "text": "UP"
+    }
+  ]
+}

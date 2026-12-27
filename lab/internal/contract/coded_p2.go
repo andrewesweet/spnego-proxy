@@ -329,34 +329,15 @@ func runLimits2(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer up.Close()
-	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-read-timeout", "50ms")
+	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-read-timeout", "2s")
 	if err != nil {
 		return err
 	}
 	defer p.Stop()
 
-	// Silent client: 400 http_request_error after about the read timeout, then close.
+	// Use the same window as for a partial subsequent head.
+	start := time.Now()
 	conn, err := net.DialTimeout("tcp", p.Addr, 5*time.Second)
-	if err != nil {
-		return err
-	}
-	t0 := time.Now()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	m, err := ReadResponse(bufio.NewReader(conn), false)
-	elapsed := time.Since(t0)
-	_ = conn.Close()
-	if err != nil {
-		return fmt.Errorf("silent client response: %w", err)
-	}
-	if err := expectProxyError(m, 400, "http_request_error", httpRequestErrBody); err != nil {
-		return fmt.Errorf("silent client: %w", err)
-	}
-	if elapsed < 25*time.Millisecond || elapsed > 2*time.Second {
-		return fmt.Errorf("silent client read timeout: elapsed %s, want about 50ms", elapsed)
-	}
-
-	// Partial request headers stall: likewise rejected at the read timeout.
-	conn, err = net.DialTimeout("tcp", p.Addr, 5*time.Second)
 	if err != nil {
 		return err
 	}
@@ -365,12 +346,21 @@ func runLimits2(ctx context.Context, cc *CaseContext) error {
 		_ = conn.Close()
 		return err
 	}
-	m, err = ReadResponse(bufio.NewReader(conn), false)
+	br := bufio.NewReader(conn)
+	_ = conn.SetReadDeadline(time.Now().Add(2800 * time.Millisecond))
+	m, err := ReadResponse(br, false)
+	if err == nil && time.Since(start) < 1800*time.Millisecond {
+		err = fmt.Errorf("premature answer after %s", time.Since(start))
+	}
+	if err == nil {
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		err = endOfAnswer(br)
+	}
 	_ = conn.Close()
 	if err != nil {
 		return fmt.Errorf("partial headers response: %w", err)
 	}
-	if err := expectProxyError(m, 400, "http_request_error", httpRequestErrBody); err != nil {
+	if err := checkRequestTimeout(m); err != nil {
 		return fmt.Errorf("partial headers: %w", err)
 	}
 
@@ -870,24 +860,8 @@ func runLog4(ctx context.Context, cc *CaseContext) error {
 		}
 	}
 
-	// TE/CL conflict on request and response.
-	up, err := StartRecordingUpstream()
-	if err != nil {
-		return err
-	}
-	p, err := cc.startProxy(ctx, k, up.Addr, nil)
-	if err != nil {
-		up.Close()
-		return err
-	}
-	_, _ = sendRequestAndRead(p.Addr, "GET http://example.com/e1 HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 100\r\n\r\n0\r\n\r\n")
-	time.Sleep(100 * time.Millisecond)
-	stderr = string(p.Stderr())
-	p.Stop()
-	up.Close()
-	checkLog("te-cl-request", []byte(stderr), "TE/CL conflict resolved", "WARN",
-		"direction", "action", "transfer_encoding", "content_length")
-
+	// Only a response can have its framing conflict resolved. HTTP-3
+	// rejects the request before forwarding and promises no log for it.
 	stderr = upstreamReply("te-cl-response",
 		"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
 		testGET, 200)

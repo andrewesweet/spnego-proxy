@@ -546,6 +546,27 @@ func waitRowResult(row *vectorRow) (vectorUpstreamResult, bool) {
 	}
 }
 
+// Catalogue assignment uses approximate names. Only real field names on
+// the wire trigger HTTP-3. Stop at the empty line so body bytes never
+// trigger HTTP-4.
+func requiresBadRequest(sent []byte) bool {
+	te, cl := false, false
+	for line := range strings.SplitSeq(string(sent), "\n") {
+		if line == "\r" {
+			break
+		}
+		if !strings.HasSuffix(line, "\r") {
+			return true
+		}
+		name, _, ok := strings.Cut(line, ":")
+		if ok {
+			te = te || strings.EqualFold(name, "Transfer-Encoding")
+			cl = cl || strings.EqualFold(name, "Content-Length")
+		}
+	}
+	return te && cl
+}
+
 func runGuardianRow(proxyAddr string, up *vectorUpstream, c guardianCase) (ret error) {
 	row := up.setRow()
 	acceptedRefusal := false
@@ -575,6 +596,9 @@ func runGuardianRow(proxyAddr string, up *vectorUpstream, c guardianCase) (ret e
 	if err != nil {
 		return fmt.Errorf("%s %s: read proxy response after sending %q: %w (RFC 9112 §6.3 requires one unambiguous forward or a 4xx refusal)",
 			c.File, c.Name, sent, err)
+	}
+	if requiresBadRequest(sent) && m.StatusCode != 400 {
+		return fmt.Errorf("%s %s: want 400 for both framing fields or bare LF, got %d", c.File, c.Name, m.StatusCode)
 	}
 	plain := guardianPlainlyValid(c)
 	refusal := (m.StatusCode >= 400 && m.StatusCode < 500) || m.StatusCode == 501

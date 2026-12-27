@@ -1,0 +1,13 @@
+--- a/internal/proxy/headers.go
++++ b/internal/proxy/headers.go
+@@ -47,0 +48,4 @@
++	if !fwdCfg.XForwardedForEnabled {
++		req.Header.Del(headerXForwardedProto)
++		req.Header.Del(headerXForwardedHost)
++	}
+--- a/internal/proxy/fast_head.go
++++ b/internal/proxy/fast_head.go
+@@ -170,0 +171,3 @@
++		if equalFold(name, "X-Forwarded-Proto") || equalFold(name, "X-Forwarded-Host") {
++			continue
++		}

@@ -1,0 +1,5 @@
+--- a/internal/proxy/server.go
++++ b/internal/proxy/server.go
+@@ -81 +81 @@
+-	slots := newSessionSlots(cfg.MaxConns)
++	slots := newSessionSlots(0)

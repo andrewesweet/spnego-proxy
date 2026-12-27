@@ -163,6 +163,79 @@ func startProxyDirect(ctx context.Context, cc *CaseContext, k *env.KDC, upstream
 	return "", nil, nil, fmt.Errorf("proxy did not log listening; output: %s", tailLines(buf.String(), 10))
 }
 
+// Never open an unrestricted listener on the host network. The lab's
+// private namespace has only loopback, so a wildcard bind is safe there.
+func checkListener(ctx context.Context, cc *CaseContext, host string, want int, flags ...string) error {
+	if host == "0.0.0.0" && os.Getenv("LAB_NET") != "private" {
+		return notMeasured("the wildcard listener needs the lab's private network")
+	}
+	port, err := env.FreePort()
+	if err != nil {
+		return notMeasured("listener port: %v", err)
+	}
+	args := append(loginFlags(cc), flags...)
+	args[1] = fmt.Sprintf("%s:%d", host, port)
+	cmd := exec.CommandContext(ctx, cc.Bin, args...)
+	var logs lockedBuffer
+	cmd.Stderr = &logs
+	if err := cmd.Start(); err != nil {
+		return notMeasured("start proxy: %v", err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	deadline := time.Now().Add(5 * time.Second)
+	listening := func() bool {
+		for _, event := range JSONLogs([]byte(logs.String())) {
+			if event["msg"] == "listening" && event["level"] == "INFO" {
+				return true
+			}
+		}
+		return false
+	}
+	for !listening() {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s: no listening log: %s", host, tailLines(logs.String(), 8))
+		}
+		if err := sleepCtx(ctx, 20*time.Millisecond); err != nil {
+			return err
+		}
+	}
+	// A listening log alone is insufficient. Require a local answer before
+	// counting the startup warnings. Unrelated warnings do not count.
+	addr := args[1]
+	if host == "0.0.0.0" {
+		addr = fmt.Sprintf("127.0.0.1:%d", port)
+	}
+	m, err := sendRequestAndRead(addr, "BAD\r\n\r\n")
+	if err != nil {
+		return fmt.Errorf("after listening: %w", err)
+	}
+	if m.StatusCode != 400 {
+		return fmt.Errorf("after listening: want 400, got %d", m.StatusCode)
+	}
+	count := 0
+	for _, line := range strings.Split(logs.String(), "\n") {
+		var entry struct{ Level string }
+		if json.Unmarshal([]byte(line), &entry) == nil && entry.Level == "WARN" && strings.Contains(line, "-allowed-ips") {
+			count++
+		}
+	}
+	if count != want {
+		return fmt.Errorf("%s: want %d -allowed-ips warnings, got %d", host, want, count)
+	}
+	return nil
+}
+
+func runCLINonLoopbackWarning(ctx context.Context, cc *CaseContext) error {
+	return checkListener(ctx, cc, "0.0.0.0", 1)
+}
+
+func runCLINoNonLoopbackWarning(ctx context.Context, cc *CaseContext) error {
+	if err := checkListener(ctx, cc, "127.0.0.1", 0); err != nil {
+		return err
+	}
+	return checkListener(ctx, cc, "0.0.0.0", 0, "-allowed-ips", "127.0.0.1")
+}
+
 func runCLINoProxyPrecedence(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -266,5 +339,7 @@ func init() {
 	registerCoded(CodedCase{ID: "cli-debug", Catalogue: "FEAT-CLI-4", Catches: "-debug does not raise log level to DEBUG", Run: runCLIDebug})
 	registerCoded(CodedCase{ID: "cli-noproxy-precedence", Catalogue: "FEAT-CLI-13", Catches: "noproxy precedence/log source wrong", Run: runCLINoProxyPrecedence})
 	registerCoded(CodedCase{ID: "noproxy-2-precedence", Catalogue: "FEAT-NOPROXY-2", Catches: "flag/env noproxy precedence or source log wrong", Run: runCLINoProxyPrecedence})
+	registerCoded(CodedCase{ID: "cli-addr-nonloopback-warning", Catalogue: "FEAT-CLI-12", Parallel: true, Catches: "non-loopback -addr with empty -allowed-ips fails to serve or log exactly one startup warning", Run: runCLINonLoopbackWarning})
+	registerCoded(CodedCase{ID: "cli-addr-nonloopback-no-warning", Catalogue: "FEAT-CLI-12", Parallel: true, Catches: "warns for loopback -addr or when -allowed-ips is non-empty", Run: runCLINoNonLoopbackWarning})
 	registerCoded(CodedCase{ID: "cli-startup-fields", Catalogue: "FEAT-CLI-29", Catches: "listening log fields/via_pseudonym/max_conns wrong or bind failure exit wrong", Run: runCLIStartupFields})
 }
