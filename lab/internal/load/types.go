@@ -81,6 +81,10 @@ type Config struct {
 	preSchedule  func()
 	postSchedule func()
 	stalls       *stallTracker
+
+	// Tests can run the S1 clients and server on a virtual clock.
+	dialS1   func(context.Context, string, time.Duration) (net.Conn, error)
+	waitSlot func(time.Time)
 }
 
 // Event is a phase notification used by the runner (notably S5 memory

@@ -10,18 +10,17 @@ import (
 	"net"
 	"runtime"
 	"runtime/debug"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 type s1Opts struct {
 	delay        time.Duration
-	busyDelay    bool
 	mode         string // "", status500, badhash, shortbody, reset, timeout
 	requireToken bool
 }
@@ -145,15 +144,7 @@ func (s *s1Server) handle(conn net.Conn) {
 			time.Sleep(300 * time.Millisecond)
 			return
 		}
-		if s.opts.delay > 0 {
-			if s.opts.busyDelay {
-				until := time.Now().Add(s.opts.delay)
-				for time.Now().Before(until) {
-				}
-			} else {
-				time.Sleep(s.opts.delay)
-			}
-		}
+		time.Sleep(s.opts.delay)
 		if s.opts.mode == "status500" {
 			_, _ = bw.WriteString("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
 			if err := bw.Flush(); err != nil {
@@ -523,32 +514,35 @@ func TestS5IdleTunnelsProbed(t *testing.T) {
 	}
 }
 
+// Drive the real schedule, workers and histogram on one virtual clock.
+// Only the spin wait and TCP sockets need stand-ins. TestS1Success covers TCP.
 func TestConstantDelayP99(t *testing.T) {
-	// A busy-wait constant delay avoids the WSL guest's sleepy-timer jitter
-	// (time.Sleep(10ms) wakes about 1 ms late and can spike much higher). At
-	// 100 req/s * 5 ms the server busy-wait costs 0.5 core, and the scheduler
-	// spins for 2 ms of each 10 ms slot (0.2 core), leaving the host room to
-	// run other agents without deciding the test. Other agents share this
-	// host, so a single run's p99 can contain an unrelated host stall; the
-	// proof takes the median p99 of three runs and separately confirms the
-	// generator collected no GC cycles.
-	const delay = 5 * time.Millisecond
-	srv := startS1Server(t, s1Opts{delay: delay, busyDelay: true})
-	oldGC := debug.SetGCPercent(-1)
-	defer debug.SetGCPercent(oldGC)
-	var p50s, p99s []float64
-	var gcDelta uint32
-	for trial := 0; trial < 3; trial++ {
-		cfg := baseConfig(ModeS1, srv.addr())
-		cfg.Rate = 100
-		cfg.Duration = 2 * time.Second
-		cfg.Conns = 16
-		cfg.BodySize = 1024
-		cfg.SetGC = true
-		cfg.GCPercent = -1
+	synctest.Test(t, func(t *testing.T) {
+		srv := &s1Server{opts: s1Opts{delay: 5 * time.Millisecond}}
+		cfg := baseConfig(ModeS1, "test:80")
+		cfg.Rate, cfg.Duration, cfg.Conns, cfg.BodySize = 100, 2*time.Second, 16, 1024
+		// A slot starts 1 ms late, every 25th slot 4 ms late. The
+		// percentiles must include that delay from the intended start.
+		var slots int
+		cfg.waitSlot = func(target time.Time) {
+			slots++
+			late := time.Millisecond
+			if slots%25 == 0 {
+				late = 4 * time.Millisecond
+			}
+			time.Sleep(time.Until(target) + late)
+		}
+		cfg.dialS1 = func(context.Context, string, time.Duration) (net.Conn, error) {
+			client, server := net.Pipe()
+			go srv.handle(server)
+			return client, nil
+		}
+
+		oldGC := debug.SetGCPercent(-1)
+		defer debug.SetGCPercent(oldGC)
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		res, err := Run(context.Background(), cfg)
+		res, err := Run(t.Context(), cfg)
 		runtime.ReadMemStats(&after)
 		if err != nil {
 			t.Fatal(err)
@@ -556,25 +550,16 @@ func TestConstantDelayP99(t *testing.T) {
 		if res.Success != 200 || res.Errors.Total() != 0 || res.Missed != 0 || res.Unfinished != 0 {
 			t.Fatalf("constant-delay run: success=%d/%d errors=%+v missed=%d unfinished=%d", res.Success, res.Scheduled, res.Errors, res.Missed, res.Unfinished)
 		}
-		p50s = append(p50s, res.Latency.P50Ms)
-		p99s = append(p99s, res.Latency.P99Ms)
-		if after.NumGC > before.NumGC {
-			gcDelta += after.NumGC - before.NumGC
+		if after.NumGC != before.NumGC {
+			t.Errorf("generator collected %d GC cycles with GC disabled", after.NumGC-before.NumGC)
 		}
-		t.Logf("trial %d: p50=%.3f ms p99=%.3f ms max=%.3f ms gc=%d", trial, res.Latency.P50Ms, res.Latency.P99Ms, res.Latency.MaxMs, res.GCPercent)
-	}
-	sort.Float64s(p50s)
-	sort.Float64s(p99s)
-	medP50, medP99 := p50s[1], p99s[1]
-	if gcDelta != 0 {
-		t.Errorf("generator collected %d GC cycles with GC disabled", gcDelta)
-	}
-	if medP50 < 5.0 || medP50 > 8.0 {
-		t.Errorf("median p50 %.3f ms not within 3 ms of 5 ms constant delay", medP50)
-	}
-	if medP99 > 10.0 {
-		t.Errorf("median p99 %.3f ms > 10 ms (5 ms delay + 5 ms): generator scheduling or GC pauses leaked into the tail", medP99)
-	}
+		if p := res.Latency.P50Ms; p < 5 || p > 8 {
+			t.Errorf("p50 %.3f ms outside 5 to 8 ms", p)
+		}
+		if p := res.Latency.P99Ms; p < 8 || p > 10 {
+			t.Errorf("p99 %.3f ms outside 8 to 10 ms", p)
+		}
+	})
 }
 
 func TestS5PacesUnansweredDials(t *testing.T) {
