@@ -96,11 +96,13 @@ that case. It does not imply identical bytes.
   `TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses`.
   The isolated run included all three. The host-specific cause remains
   unconfirmed.
-- One full Linux run exceeded the six-second test allowance for shutdown in
-  `TestTunnelTLS12EndWithBlockedUploadReachesClient`. Three isolated
-  repeats with the race detector passed in 5.23 to 5.26 seconds.
-  The full suite then passed on the same code. The test and the five-second
-  drain limit are unchanged.
+- One run of `TestTunnelTLS12EndWithBlockedUploadReachesClient` exceeded
+  the original six-second wait. In six timed race runs, setup and waiting
+  for the upload to block took 225–298 ms before the shutdown check.
+  The tunnel finished 5.001–5.005 seconds after the cut. Pausing the test
+  process across the deadline reproduced the failure. The original run
+  had no scheduling trace. The test now allows seven seconds for teardown.
+  The one-second client EOF check and five-second proxy limit are unchanged.
 - Two fresh seeds each produced 314 tunnel scenarios and 116 breaker
   scenarios. All 860 were accepted, with no rejections, undecided results
   or tool errors. Both runs excluded previously known examples.
