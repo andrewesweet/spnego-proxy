@@ -114,6 +114,12 @@ var (
 		message:    "The upstream proxy sent a response containing a header field with a malformed name or a forbidden control character in its value.",
 		action:     "This may indicate a misconfigured upstream proxy or an attempt at response splitting. Contact the upstream proxy administrator.",
 	}
+	errConnectTargetInvalid = &proxyError{
+		statusCode: http.StatusBadRequest,
+		errorType:  errorTypeHTTPRequestError,
+		message:    "The CONNECT request target is not host:port with a port from 1 to 65535.",
+		action:     "Send the port with the host name, for example example.com:443.",
+	}
 	errForbiddenPort = &proxyError{
 		statusCode: http.StatusForbidden,
 		errorType:  errorTypeHTTPRequestDenied,
