@@ -488,7 +488,11 @@ Password mode requires a KDC reachable over TCP. The first login request
 has no password proof. If challenged, the proxy reads the password again
 and sends one proof, even if the reply is lost. Each request that needs a
 ticket joins the current attempt or starts one. The attempt has 30 seconds
-in total and continues if a client leaves. No request means no KDC traffic.
+in total and continues if a client leaves. Each password file read after
+startup has at most five seconds within that limit. A slow read can
+therefore leave time to fetch a service ticket using a still valid TGT.
+An open breaker refuses requests without waiting for a slow file.
+No request means no KDC traffic.
 
 On macOS a stuck native GSS call blocks new logins until it returns.
 Requests waiting for that login get 503 at the 30-second deadline.

@@ -85,3 +85,46 @@ func TestPasswordReadSharesAttemptDeadline(t *testing.T) {
 		t.Fatal("read outlived attempt deadline")
 	}
 }
+
+func TestOpenBreakerSkipsBlockedFile(t *testing.T) {
+	file := t.TempDir() + "/password"
+	holdPasswordRead(t, file)
+	p := &Gokrb5TokenProvider{passwordFile: file}
+	p.guard.openUntil = time.Now().Add(time.Minute)
+	defer func() { _ = p.Close() }()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err := p.grant(ctx, nil)
+	if ctx.Err() != nil || err == nil || tokenErrorToProxyError(err).statusCode != 503 {
+		t.Fatalf("open breaker should return a prompt 503, got %v", err)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.fileDone != nil {
+		t.Fatal("opened the password file during cooldown")
+	}
+}
+
+func TestDueTGTOutlivesBlockedFile(t *testing.T) {
+	kdc, as := startLockoutKDC(t, 0)
+	file := writePasswordFile(t, kdc.Principals[testKDCUser].Password, 0o600)
+	p := newLockoutProvider(t, kdc, file)
+	if _, err := p.GetToken(); err != nil {
+		t.Fatal(err)
+	}
+	before := as.count()
+	p.service = nil
+	p.tgt.part.AuthTime = time.Now().Add(-time.Hour)
+	p.tgt.part.EndTime = time.Now().Add(time.Minute)
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	holdPasswordRead(t, file)
+	ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
+	defer cancel()
+	start := time.Now()
+	got, err := p.grant(ctx, nil)
+	if err != nil || got.token == "" || as.count() != before || time.Since(start) < 4*time.Second {
+		t.Fatalf("held TGT after %s, AS count %d, want %d, err %v", time.Since(start), as.count(), before, err)
+	}
+}
