@@ -14,6 +14,7 @@ type Record struct {
 	Events   []Event       `json:"events"`
 	Stall    time.Duration `json:"stall,omitempty"` // the lab itself was late by this much
 	Void     string        `json:"void,omitempty"`  // the lab failed, so the run says nothing
+	Tries    int           `json:"tries,omitempty"` // M, as far as the proxy has a flag for it
 
 	mu    sync.Mutex
 	over  bool
@@ -26,6 +27,9 @@ func newRecord(s *Scenario, ex uint32) *Record {
 }
 
 func (r *Record) now() time.Duration { return time.Since(r.start) }
+
+// at converts a time of the wall clock, which the tickets have.
+func (r *Record) at(wall time.Time) time.Duration { return r.now() + time.Until(wall) }
 
 // add appends an event. A read or a write that directly continues the last
 // line of the same stream is merged into it: a write keeps its first time and a
@@ -149,6 +153,15 @@ func (e Event) String() string {
 			text = text[:160] + "..."
 		}
 		out += fmt.Sprintf(" %q", text)
+	}
+	if e.Ticket != "" {
+		out += " ticket " + e.Ticket
+	}
+	if e.End != 0 {
+		out += fmt.Sprintf(", ends at %d ms", e.End.Milliseconds())
+	}
+	if e.Due != 0 {
+		out += fmt.Sprintf(", due at %d ms", e.Due.Milliseconds())
 	}
 	return out
 }

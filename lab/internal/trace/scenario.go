@@ -55,6 +55,8 @@ type Scenario struct {
 	// Of the area breaker, whose mode is "breaker".
 	Threshold int    `json:"threshold,omitempty"` // N
 	First     string `json:"first,omitempty"`     // what the password file holds at the start
+	Tries     int    `json:"tries,omitempty"`     // M, 0 is off
+	Life      int    `json:"life,omitempty"`      // lifetime of the tickets in seconds, 0 is a day
 
 	Limits bool `json:"limits,omitempty"` // wait for the clocks at the end
 	Block  bool `json:"block,omitempty"`  // a side stops reading
@@ -63,8 +65,8 @@ type Scenario struct {
 // Step is one act of the environment. It is done when Wait holds and Gap has
 // passed after the step before it.
 type Step struct {
-	Who  string        `json:"who"` // client, far, proxy, file, kdc
-	Op   string        `json:"op"`  // send, fin, rst, pause, resume, reply, rest, body, bodyend, signal, arrive, leave, write, or a kind of KDC message
+	Who  string        `json:"who"` // client, far, proxy, file, kdc, upstream
+	Op   string        `json:"op"`  // send, fin, rst, pause, resume, reply, rest, body, bodyend, signal, arrive, leave, write, deny, or a kind of KDC message
 	N    int           `json:"n,omitempty"`
 	Arg  string        `json:"arg,omitempty"` // class of the reply
 	Fin  bool          `json:"fin,omitempty"` // the end follows in the same moment
@@ -129,6 +131,12 @@ type Event struct {
 	Text string        `json:"text,omitempty"` // raw header section, class, digest
 	ID   string        `json:"id,omitempty"`   // of a message to the KDC, the same if it is sent again
 	T0   time.Duration `json:"t0,omitempty"`   // of several merged writes the last time, of reads the first
+
+	// Of the area breaker.
+	Ticket string        `json:"ticket,omitempty"` // digest of the ticket that a message holds or grants
+	End    time.Duration `json:"end,omitempty"`    // when the granted ticket ends
+	Due    time.Duration `json:"due,omitempty"`    // when 5/6 of its lifetime have passed
+	Renew  bool          `json:"renew,omitempty"`  // it can be renewed
 }
 
 // Kinds of events. The first group is input.

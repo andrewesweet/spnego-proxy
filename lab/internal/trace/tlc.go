@@ -46,13 +46,18 @@ func NewTLC(models string) (*TLC, error) {
 	return t, nil
 }
 
-// explained is how far TLC came with one recording: Got outputs of Want.
-type explained struct{ Got, Want int }
+// explained is how far TLC came with one recording: Got outputs of Want. Used
+// are the known differences that the explanation needs.
+type explained struct {
+	Got, Want int
+	Used      []string
+}
 
 func (e explained) accepted() bool { return e.Got == e.Want }
 
 var (
 	reachedLine = regexp.MustCompile(`<<"explained", (\d+), (\d+), (\d+)>>`)
+	usedLine    = regexp.MustCompile(`<<"used", (\d+), \{(.*)\}>>`)
 	statesLine  = regexp.MustCompile(`(\d+) states generated, (\d+) distinct states found, 0 states left on queue`)
 )
 
@@ -112,7 +117,14 @@ func (t *TLC) run(ctx context.Context, module, cfg string, n int) ([]explained, 
 		if rec < 1 || rec > n {
 			return nil, fmt.Errorf("TLC names recording %d of %d", rec, n)
 		}
-		result[rec-1] = explained{max(got, result[rec-1].Got), want}
+		result[rec-1] = explained{Got: max(got, result[rec-1].Got), Want: want}
+	}
+	for _, m := range usedLine.FindAllStringSubmatch(out, -1) {
+		if rec, _ := strconv.Atoi(m[1]); rec >= 1 && rec <= n && m[2] != "" {
+			for id := range strings.SplitSeq(m[2], ", ") {
+				result[rec-1].Used = append(result[rec-1].Used, strings.Trim(id, `"`))
+			}
+		}
 	}
 	for i, r := range result {
 		if r.Got < 0 {

@@ -180,7 +180,17 @@ func (r *Report) String() string {
 
 func (s *Scenario) describe() string {
 	if s.Mode == "breaker" {
-		return fmt.Sprintf("N = %d, the password file holds: %s", s.Threshold, s.First)
+		out := fmt.Sprintf("N = %d, the password file holds: %s", s.Threshold, s.First)
+		if s.Tries > 0 {
+			out += fmt.Sprintf(", M = %d", s.Tries)
+		}
+		if s.Life > 0 {
+			out += fmt.Sprintf(", tickets of %d s", s.Life)
+		}
+		if s.Setup {
+			out += ", S on"
+		}
+		return out
 	}
 	out := s.Mode + " " + s.Link + ", request " + s.Request + ", far side: " + s.Far
 	if s.Off {
@@ -290,7 +300,10 @@ func RunSuite(ctx context.Context, opt SuiteOptions) (*Report, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if g, ok := rig.(*Rig); ok {
+	switch g := rig.(type) {
+	case *Rig:
+		r.Leaks, r.Notes = g.Leaks, g.Notes
+	case *BreakerRig:
 		r.Leaks, r.Notes = g.Leaks, g.Notes
 	}
 	started = time.Now()
