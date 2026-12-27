@@ -112,15 +112,8 @@ func breakerRefusal(m *Message, up *RecordingUpstream, wantReqs int, label strin
 	if m.StatusCode != 502 {
 		return fmt.Errorf("%s: status want 502, got %d %q", label, m.StatusCode, string(m.Body))
 	}
-	ok := false
-	for _, e := range proxyStatusErrors(m.Fields) {
-		if e == "proxy_internal_error" {
-			ok = true
-			break
-		}
-	}
-	if !ok {
-		return fmt.Errorf("%s: Proxy-Status errors %v, want proxy_internal_error (header %q)", label, proxyStatusErrors(m.Fields), m.Joined("Proxy-Status"))
+	if err := checkOwnError(m.Fields, "proxy_internal_error"); err != nil {
+		return fmt.Errorf("%s: %w", label, err)
 	}
 	if len(m.Values("Retry-After")) != 0 {
 		return fmt.Errorf("%s: Retry-After present (%q), want absent", label, m.Joined("Retry-After"))
@@ -150,14 +143,6 @@ func breakerRequest(ctx context.Context, p *env.Proxy, label string) (*Message, 
 		return nil, fmt.Errorf("%s: %w", label, err)
 	}
 	return m, nil
-}
-
-func breakerRejectionSeen(k *env.KDC) bool {
-	data, err := os.ReadFile(filepath.Join(k.Dir, "kdc.log"))
-	if err != nil {
-		return false
-	}
-	return strings.Contains(string(data), "PREAUTH_FAILED")
 }
 
 func breakerUnchangedKDC(ctx context.Context, k *env.KDC, as, tgs int, label string) error {
@@ -590,12 +575,13 @@ func runRuleBreaker8FinalErrors(ctx context.Context, cc *CaseContext) error {
 //	 not: a refusal, a new password, a new kinit, a client that leaves, and a
 //	 step of the system clock."
 func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
-	const cooldown = 3 * time.Second
-	k, err := startFreshKDC(ctx)
+	const cooldown = 4 * time.Second
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -613,6 +599,7 @@ func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 	defer p.Stop()
 
 	// Trip the breaker with one failure.
+	tTrip := time.Now()
 	m, err := breakerRequest(ctx, p, "trip breaker")
 	if err != nil {
 		return err
@@ -621,12 +608,11 @@ func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	tEnd := time.Now()
-	asOpen, err := breakerWaitASAtLeast(ctx, k, 1, 2*time.Second)
+	seen, err := oneLogin(relay, kdcCount{}, "trip breaker")
 	if err != nil {
-		return fmt.Errorf("trip breaker: %w", err)
+		return err
 	}
-	asOpen, _ = k.ASReqs()
-	tgsOpen, _ := k.TGSReqs()
+	tooEarly := provablyEarly(tTrip.Add(cooldown - time.Second))
 
 	// Event 1: corrected password file.
 	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0o600); err != nil {
@@ -639,7 +625,7 @@ func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	if err := breakerRefusal(m, up, 0, "cool-down refusal"); err != nil {
-		return err
+		return tooEarly(err)
 	}
 	// Event 3: a client that leaves after sending a request, without waiting
 	// for the answer.
@@ -655,21 +641,22 @@ func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 	time.Sleep(30 * time.Millisecond)
 	closeRuleReset(leaver)
 
-	// Check at 1 s: still open, no KDC contact.
-	if wait := time.Until(tEnd.Add(1 * time.Second)); wait > 0 {
+	// Still open and no KDC contact shortly before the last moment that is
+	// provably too early. The attempt cannot have ended before its request.
+	if wait := time.Until(tTrip.Add(cooldown - time.Second - probeRoom)); wait > 0 {
 		if err := sleepCtx(ctx, wait); err != nil {
 			return err
 		}
 	}
-	m, err = breakerRequest(ctx, p, "check at 1s")
+	m, err = breakerRequest(ctx, p, "check before the end of C")
 	if err != nil {
 		return err
 	}
-	if err := breakerRefusal(m, up, 0, "check at 1s (breaker must still be open)"); err != nil {
-		return err
+	if err := breakerRefusal(m, up, 0, "check before the end of C (breaker must still be open)"); err != nil {
+		return tooEarly(err)
 	}
-	if err := breakerUnchangedKDC(ctx, k, asOpen, tgsOpen, "cool-down events must not move the breaker"); err != nil {
-		return err
+	if err := silentKDC(ctx, relay, seen, "cool-down events must not move the breaker"); err != nil {
+		return tooEarly(err)
 	}
 
 	// Check after C + 1 s: closed, admits a probe, and the corrected
@@ -686,11 +673,8 @@ func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 	if err := breakerSuccess(m, up, 1, "probe after C (breaker must be closed)"); err != nil {
 		return err
 	}
-	asAfter, _ := k.ASReqs()
-	if asAfter <= asOpen {
-		return fmt.Errorf("probe after C did not reach the KDC: AS_REQ %d, was %d", asAfter, asOpen)
-	}
-	return nil
+	_, err = oneLogin(relay, seen, "probe after C")
+	return err
 }
 
 // BREAKER-9:
@@ -699,12 +683,13 @@ func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 //	 count at N or more, so it opens the breaker for a new C. A successful
 //	 one clears the count."
 func runRuleBreaker9FailedProbe(ctx context.Context, cc *CaseContext) error {
-	const cooldown = 3 * time.Second
-	k, err := startFreshKDC(ctx)
+	const cooldown = 4 * time.Second
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -730,9 +715,9 @@ func runRuleBreaker9FailedProbe(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	tTrip := time.Now()
-	as, err := breakerWaitASAtLeast(ctx, k, 1, 2*time.Second)
+	seen, err := oneLogin(relay, kdcCount{}, "trip breaker")
 	if err != nil {
-		return fmt.Errorf("trip breaker: %w", err)
+		return err
 	}
 	// Wait past the first C so the breaker is closed.
 	if wait := time.Until(tTrip.Add(cooldown + time.Second)); wait > 0 {
@@ -744,7 +729,7 @@ func runRuleBreaker9FailedProbe(ctx context.Context, cc *CaseContext) error {
 	if err := os.WriteFile(pw, []byte("wrong-password-2\n"), 0o600); err != nil {
 		return err
 	}
-	asBeforeProbe, _ := k.ASReqs()
+	tProbeSent := time.Now()
 	m, err = breakerRequest(ctx, p, "failed probe")
 	if err != nil {
 		return err
@@ -753,31 +738,30 @@ func runRuleBreaker9FailedProbe(ctx context.Context, cc *CaseContext) error {
 	if err := breakerRefusal(m, up, 0, "failed probe"); err != nil {
 		return err
 	}
-	asAfterProbe, err := breakerMovedAS(ctx, k, asBeforeProbe, "failed probe")
-	if err != nil {
+	if seen, err = oneLogin(relay, seen, "failed probe"); err != nil {
 		return err
 	}
-	_ = as
-	// Corrected file: a request at 1 s must still be refused by the new open
-	// period; a request after the new C + 1 s must succeed as the probe.
+	tooEarly := provablyEarly(tProbeSent.Add(cooldown - time.Second))
+	// Corrected file: a request shortly before the last moment that is provably
+	// too early must still be refused by the new open period; a request after
+	// the new C + 1 s must succeed as the probe.
 	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0o600); err != nil {
 		return err
 	}
-	if wait := time.Until(tProbe.Add(1 * time.Second)); wait > 0 {
+	if wait := time.Until(tProbeSent.Add(cooldown - time.Second - probeRoom)); wait > 0 {
 		if err := sleepCtx(ctx, wait); err != nil {
 			return err
 		}
 	}
-	tgsAfterProbe, _ := k.TGSReqs()
-	m, err = breakerRequest(ctx, p, "check 1s after failed probe")
+	m, err = breakerRequest(ctx, p, "check after failed probe")
 	if err != nil {
 		return err
 	}
-	if err := breakerRefusal(m, up, 0, "check 1s after failed probe (breaker must reopen for a new C)"); err != nil {
-		return err
+	if err := breakerRefusal(m, up, 0, "check after failed probe (breaker must reopen for a new C)"); err != nil {
+		return tooEarly(err)
 	}
-	if err := breakerUnchangedKDC(ctx, k, asAfterProbe, tgsAfterProbe, "1s after failed probe"); err != nil {
-		return err
+	if err := silentKDC(ctx, relay, seen, "check after failed probe"); err != nil {
+		return tooEarly(err)
 	}
 	if wait := time.Until(tProbe.Add(cooldown + time.Second)); wait > 0 {
 		if err := sleepCtx(ctx, wait); err != nil {
@@ -791,10 +775,8 @@ func runRuleBreaker9FailedProbe(ctx context.Context, cc *CaseContext) error {
 	if err := breakerSuccess(m, up, 1, "probe after new C"); err != nil {
 		return err
 	}
-	if asFinal, _ := k.ASReqs(); asFinal <= asAfterProbe {
-		return fmt.Errorf("probe after new C did not reach KDC: AS_REQ %d, was %d", asFinal, asAfterProbe)
-	}
-	return nil
+	_, err = oneLogin(relay, seen, "probe after new C")
+	return err
 }
 
 // BREAKER-1:
@@ -940,54 +922,46 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("burst: %d distinct TGS exchange(s), want none", tgs)
 	}
 
-	// A rejection must have been read from the KDC before the mark can stop a
-	// later login. A proxy that ended the frozen attempt early read no answer,
-	// so one healthy wrong request reads the rejection first.
-	if !breakerRejectionSeen(k) {
-		m, err := breakerRequest(ctx, p, "healthy request to read rejection")
-		if err != nil {
-			return err
-		}
-		if err := breakerRefusal(m, up, 0, "healthy request to read rejection"); err != nil {
-			return err
-		}
-		deadline := time.Now().Add(2 * time.Second)
-		for !breakerRejectionSeen(k) && time.Now().Before(deadline) {
-			if err := sleepCtx(ctx, 10*time.Millisecond); err != nil {
-				return err
-			}
-		}
-		if !breakerRejectionSeen(k) {
-			return errors.New("healthy wrong-password request did not produce a KDC rejection to read")
-		}
-	}
-	asBefore, err := k.ASReqs()
+	// Only a rejection that the proxy has read marks the value (BREAKER-5). A
+	// proxy may give up on the frozen KDC before it reads the answer, and the
+	// log of the KDC does not show that. So one request with the same value may
+	// log in once more, now that the KDC answers.
+	healthy := time.Now()
+	m, err := breakerRequest(ctx, p, "request with the wrong password after the burst")
 	if err != nil {
 		return err
 	}
-	tgsBefore, err := k.TGSReqs()
+	if err := breakerRefusal(m, up, 0, "request with the wrong password after the burst"); err != nil {
+		return err
+	}
+	seen := countKDC(relay)
+	if seen.proofs > 2 {
+		return fmt.Errorf("burst and one more request: %d different proofs from one wrong password, want at most 2", seen.proofs)
+	}
+	m, err = breakerRequest(ctx, p, "request with the stopped password")
 	if err != nil {
 		return err
 	}
-	m, err := breakerRequest(ctx, p, "after failed burst with same password")
-	if err != nil {
+	if err := breakerRefusal(m, up, 0, "request with the stopped password"); err != nil {
 		return err
 	}
-	if err := breakerRefusal(m, up, 0, "after failed burst with same password"); err != nil {
-		return err
-	}
-	if err := breakerUnchangedKDC(ctx, k, asBefore, tgsBefore, "later request with marked password"); err != nil {
+	if err := silentKDC(ctx, relay, seen, "request with the stopped password"); err != nil {
+		if slow := relay.SlowestAnswer(healthy); slow > quickKDC {
+			return notMeasured("%w; the KDC took %s for the rejection, and the proxy may give up before it reads that", err, slow.Round(time.Millisecond))
+		}
 		return err
 	}
 
 	// Part B: a missing password file. It is not a stopped value, so case 2
-	// does not fit. The request is refused, no proof is made, and restoring
-	// the correct file lets the next request log in.
+	// does not fit. But a login is barred without a value, so the attempt ends as
+	// a void and sends nothing, not even an AS request without a proof.
+	// Restoring the correct file lets the next request log in.
 	if err := os.Remove(pw); err != nil {
 		return fmt.Errorf("remove password file: %w", err)
 	}
-	asBeforeMissing := relay.DistinctASRequests()
-	tgsBeforeMissing := relay.DistinctTGSRequests()
+	if err := sleepCtx(ctx, fileSettled); err != nil {
+		return err
+	}
 	m, err = breakerRequest(ctx, p, "missing password file")
 	if err != nil {
 		return err
@@ -995,14 +969,8 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 	if err := breakerRefusal(m, up, 0, "missing password file"); err != nil {
 		return err
 	}
-	if err := sleepCtx(ctx, 100*time.Millisecond); err != nil {
+	if err := silentKDC(ctx, relay, seen, "missing password file"); err != nil {
 		return err
-	}
-	if d := relay.DistinctASRequests() - asBeforeMissing; d > 1 {
-		return fmt.Errorf("missing password file: %d distinct AS request(s), want no proof (at most one AS request without a proof)", d)
-	}
-	if tgsAfterMissing := relay.DistinctTGSRequests(); tgsAfterMissing != tgsBeforeMissing {
-		return fmt.Errorf("missing password file: distinct TGS count changed %d->%d", tgsBeforeMissing, tgsAfterMissing)
 	}
 	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0o600); err != nil {
 		return err

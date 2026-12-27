@@ -59,7 +59,11 @@ func expectProxyError(m *Message, status int, token, body string) error {
 }
 
 func startFreshKDC(ctx context.Context) (*env.KDC, error) {
-	return env.StartKDC(ctx)
+	k, err := env.StartKDC(ctx)
+	if err != nil {
+		return nil, notMeasured("start the KDC: %w", err)
+	}
+	return k, nil
 }
 
 // verifyNegotiateHeader checks one Proxy-Authorization value the same way
@@ -123,11 +127,12 @@ func runAuthTokenValid(ctx context.Context, cc *CaseContext) error {
 }
 
 func runAuthGetConnectTokens(ctx context.Context, cc *CaseContext) error {
-	k, err := startFreshKDC(ctx)
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -204,22 +209,17 @@ func runAuthGetConnectTokens(ctx context.Context, cc *CaseContext) error {
 	if getTok == connectTok {
 		return errors.New("GET and CONNECT carry the same Proxy-Authorization token, want a fresh token")
 	}
-	as, err := k.ASReqs()
-	if err != nil {
-		return err
-	}
-	if as != 2 {
-		return fmt.Errorf("KDC AS_REQ lines: want 2 for one login shared by GET and CONNECT, got %d", as)
-	}
-	return nil
+	_, err = oneLogin(relay, kdcCount{}, "GET and CONNECT")
+	return err
 }
 
 func runCredentialFailure(ctx context.Context, cc *CaseContext) error {
-	k, err := startFreshKDC(ctx)
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 	pw, err := copyPasswordFile(k, "wrong-password\n", 0o600)
 	if err != nil {
 		return err
@@ -234,7 +234,6 @@ func runCredentialFailure(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer p.Stop()
-	before, _ := k.ASReqs()
 	m, err := sendRequestAndRead(p.Addr, testGET)
 	if err != nil {
 		return err
@@ -245,11 +244,8 @@ func runCredentialFailure(ctx context.Context, cc *CaseContext) error {
 	if len(up.Requests()) != 0 {
 		return fmt.Errorf("upstream received %d request(s), want 0", len(up.Requests()))
 	}
-	after, _ := k.ASReqs()
-	if after-before != 2 {
-		return fmt.Errorf("KDC AS_REQ lines: want +2 for one login attempt, got +%d", after-before)
-	}
-	return nil
+	_, err = oneLogin(relay, kdcCount{}, "a wrong password")
+	return err
 }
 
 func runNegotiationFailure(ctx context.Context, cc *CaseContext) error {
@@ -409,11 +405,12 @@ func runPasswordFileHandling(ctx context.Context, cc *CaseContext) error {
 }
 
 func runLockoutAndCorrectedFile(ctx context.Context, cc *CaseContext) error {
-	k, err := startFreshKDC(ctx)
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -428,7 +425,6 @@ func runLockoutAndCorrectedFile(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer p.Stop()
-	baseAS, _ := k.ASReqs()
 	// First attempt reaches KDC and is rejected.
 	m, err := sendRequestAndRead(p.Addr, testGET)
 	if err != nil {
@@ -437,9 +433,9 @@ func runLockoutAndCorrectedFile(ctx context.Context, cc *CaseContext) error {
 	if err := expectProxyError(m, 502, "proxy_internal_error", credentialErrBody); err != nil {
 		return fmt.Errorf("first wrong-password attempt: %w", err)
 	}
-	as1, _ := k.ASReqs()
-	if as1-baseAS != 2 {
-		return fmt.Errorf("after first wrong password: AS_REQ delta want 2, got %d", as1-baseAS)
+	seen, err := oneLogin(relay, kdcCount{}, "the first wrong password")
+	if err != nil {
+		return err
 	}
 	// Three further attempts must be refused locally without AS traffic.
 	for i := 0; i < 3; i++ {
@@ -451,9 +447,8 @@ func runLockoutAndCorrectedFile(ctx context.Context, cc *CaseContext) error {
 			return fmt.Errorf("refused attempt %d: want 502 credential body, got %d %q", i+1, m.StatusCode, string(m.Body))
 		}
 	}
-	as2, _ := k.ASReqs()
-	if as2 != as1 {
-		return fmt.Errorf("while password latched: AS_REQ delta want 0, got %d", as2-as1)
+	if err := silentKDC(ctx, relay, seen, "while the password is stopped"); err != nil {
+		return err
 	}
 	// Same effective password with trailing CRLF must not unlock.
 	if err := os.WriteFile(pw, []byte("wrong-password\r\n"), 0o600); err != nil {
@@ -466,9 +461,8 @@ func runLockoutAndCorrectedFile(ctx context.Context, cc *CaseContext) error {
 	if m.StatusCode != 502 || string(m.Body) != credentialErrBody {
 		return fmt.Errorf("same password with CRLF: want credential refusal, got %d %q", m.StatusCode, string(m.Body))
 	}
-	as3, _ := k.ASReqs()
-	if as3 != as2 {
-		return fmt.Errorf("after same-password CRLF change: AS_REQ delta want 0, got %d", as3-as2)
+	if err := silentKDC(ctx, relay, seen, "after the same password was written with CRLF"); err != nil {
+		return err
 	}
 	// Correct password clears the latch and logs in once.
 	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0o600); err != nil {
@@ -481,9 +475,8 @@ func runLockoutAndCorrectedFile(ctx context.Context, cc *CaseContext) error {
 	if m.StatusCode != 200 {
 		return fmt.Errorf("after correct password: status want 200, got %d body %q", m.StatusCode, string(m.Body))
 	}
-	as4, _ := k.ASReqs()
-	if as4-as3 != 2 {
-		return fmt.Errorf("after corrected password: AS_REQ delta want 2, got %d", as4-as3)
+	if _, err := oneLogin(relay, seen, "the corrected password"); err != nil {
+		return err
 	}
 	logs := string(p.Stderr())
 	if !strings.Contains(logs, "KDC rejected the configured password; refusing Kerberos logins until the password changes") {
@@ -502,11 +495,12 @@ func runLockoutAndCorrectedFile(ctx context.Context, cc *CaseContext) error {
 }
 
 func runCachedTicketReuse(ctx context.Context, cc *CaseContext) error {
-	k, err := startFreshKDC(ctx)
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -526,13 +520,12 @@ func runCachedTicketReuse(ctx context.Context, cc *CaseContext) error {
 			return fmt.Errorf("request %d: status want 200, got %d body %q", i+1, m.StatusCode, string(m.Body))
 		}
 	}
-	as, _ := k.ASReqs()
-	tgs, _ := k.TGSReqs()
-	if as != 2 {
-		return fmt.Errorf("two requests with usable TGT: AS_REQ lines want 2 (one login), got %d", as)
+	seen, err := oneLogin(relay, kdcCount{}, "two requests with a usable TGT")
+	if err != nil {
+		return err
 	}
-	if tgs != 1 {
-		return fmt.Errorf("two requests with usable TGT: TGS_REQ lines want 1, got %d", tgs)
+	if seen.tgs != 1 {
+		return fmt.Errorf("two requests with a usable TGT: %d TGS requests, want 1", seen.tgs)
 	}
 	reqs := up.Requests()
 	if len(reqs) < 2 {
@@ -548,9 +541,8 @@ func runCachedTicketReuse(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	time.Sleep(500 * time.Millisecond)
-	asMid, _ := k.ASReqs()
-	if asMid != as {
-		return fmt.Errorf("idle wait after password change: AS_REQ delta want 0, got %d", asMid-as)
+	if err := silentKDC(ctx, relay, seen, "idle after the password was changed at the KDC"); err != nil {
+		return err
 	}
 	m, err := sendRequestAndRead(p.Addr, testGET)
 	if err != nil {
@@ -559,11 +551,7 @@ func runCachedTicketReuse(ctx context.Context, cc *CaseContext) error {
 	if m.StatusCode != 200 {
 		return fmt.Errorf("request with cached TGT after KDC password change: status %d body %q", m.StatusCode, string(m.Body))
 	}
-	asEnd, _ := k.ASReqs()
-	if asEnd != as {
-		return fmt.Errorf("cached TGT request after password change: AS_REQ delta want 0, got %d", asEnd-as)
-	}
-	return nil
+	return silentKDC(ctx, relay, seen, "a request with the held ticket after the password was changed at the KDC")
 }
 
 // runCachedTicketRefresh checks the 5/6 lifetime refresh point: a request
@@ -573,11 +561,12 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 	// when a credential is first used, and asks the KDC twice for nothing. The
 	// extra seconds keep a slow login clear of that limit.
 	const lifetime = 36 * time.Second
-	k, err := env.StartKDCWithOptions(ctx, env.KDCOptions{TicketLifetime: lifetime})
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{TicketLifetime: lifetime})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -588,14 +577,6 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer p.Stop()
-	baseAS, err := k.ASReqs()
-	if err != nil {
-		return err
-	}
-	baseTGS, err := k.TGSReqs()
-	if err != nil {
-		return err
-	}
 	tStart := time.Now()
 	m, err := sendRequestAndRead(p.Addr, testGET)
 	if err != nil {
@@ -605,17 +586,12 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("first request: status want 200, got %d body=%q", m.StatusCode, string(m.Body))
 	}
 	tResp := time.Now()
-	as1, err := k.ASReqs()
+	seen, err := oneLogin(relay, kdcCount{}, "first request")
 	if err != nil {
 		return err
 	}
-	if as1-baseAS != 2 {
-		return fmt.Errorf("first request: AS_REQ lines want +2 for one login, got +%d; KDC log: %s", as1-baseAS, k.LogTail(10))
-	}
-	if tgs1, err := k.TGSReqs(); err != nil {
-		return err
-	} else if tgs1-baseTGS != 1 {
-		return fmt.Errorf("first request: TGS_REQ lines want +1, got +%d", tgs1-baseTGS)
+	if seen.tgs != 1 {
+		return fmt.Errorf("first request: %d TGS requests, want 1", seen.tgs)
 	}
 	// Before the 5/6 refresh point: no new AS exchange. Sample close to the
 	// deadline so a proxy that refreshes early (for example at half the
@@ -631,13 +607,11 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 	if m.StatusCode != 200 {
 		return fmt.Errorf("before refresh: status want 200, got %d body=%q", m.StatusCode, string(m.Body))
 	}
-	as2, err := k.ASReqs()
-	if err != nil {
+	if err := silentKDC(ctx, relay, seen, "a request before 5/6 of the lifetime of the TGT"); err != nil {
 		return err
 	}
-	if as2 != as1 {
-		return fmt.Errorf("before refresh: AS_REQ delta want 0, got %d", as2-as1)
-	}
+	newTGTs := func() int { return relay.ASGranted() + relay.RenewGranted() }
+	before, asked := newTGTs(), askedTGT(relay)
 	// After 5/6 of the ticket lifetime, but while the TGT is still valid.
 	// Aim at the middle of the window between the latest refresh point and
 	// the earliest possible expiry so scheduling jitter cannot cross either.
@@ -645,12 +619,13 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 	earliestExpiry := tStart.Add(lifetime - time.Second)
 	window := earliestExpiry.Sub(latestRefresh)
 	if window < 1500*time.Millisecond {
-		return fmt.Errorf("timing setup: only %s between latest refresh and earliest expiry", window)
+		return notMeasured("only %s between the latest refresh and the earliest end of the TGT", window)
 	}
 	afterAt := latestRefresh.Add(window / 2)
 	if err := sleepCtx(ctx, time.Until(afterAt)); err != nil {
 		return err
 	}
+	due := time.Now()
 	m, err = sendRequestAndRead(p.Addr, testGET)
 	if err != nil {
 		return err
@@ -658,22 +633,25 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 	if m.StatusCode != 200 {
 		return fmt.Errorf("after refresh: status want 200, got %d body=%q", m.StatusCode, string(m.Body))
 	}
-	as3, err := k.ASReqs()
-	if err != nil {
-		return err
+	// The refresh runs beside the traffic, and it is a login or a renewal of
+	// the TGT (BREAKER-6 (e), (f)).
+	if err := newTicketGranted(ctx, relay, due, 2*time.Second, "a request after 5/6 of the lifetime of the TGT",
+		func() bool { return askedTGT(relay) > asked }, func() bool { return newTGTs() > before }); err != nil {
+		return fmt.Errorf("%w; KDC log: %s", err, k.LogTail(10))
 	}
-	if as3-as2 != 2 {
-		return fmt.Errorf("after refresh: AS_REQ delta want +2 for one new login, got +%d; KDC log: %s", as3-as2, k.LogTail(10))
+	if n := newTGTs() - before; n != 1 {
+		return fmt.Errorf("after 5/6 of the lifetime of the TGT: %d new TGTs, want 1", n)
 	}
 	return nil
 }
 
 func runBreakerOpen(ctx context.Context, cc *CaseContext) error {
-	k, err := startFreshKDC(ctx)
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -688,7 +666,7 @@ func runBreakerOpen(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer p.Stop()
-	base, _ := k.ASReqs()
+	var seen kdcCount
 	// Use a distinct wrong password for each attempt so the rejection latch
 	// (FEAT-AUTH-6) does not stop the breaker from seeing three inner failures.
 	for i := 0; i < 3; i++ {
@@ -704,12 +682,10 @@ func runBreakerOpen(ctx context.Context, cc *CaseContext) error {
 		if m.StatusCode != 502 || string(m.Body) != credentialErrBody {
 			return fmt.Errorf("attempt %d: want 502 credential body, got %d %q", i+1, m.StatusCode, string(m.Body))
 		}
-		as, _ := k.ASReqs()
-		if as-base != 2*(i+1) {
-			return fmt.Errorf("attempt %d: AS_REQ lines want %d, got %d", i+1, 2*(i+1), as-base)
+		if seen, err = oneLogin(relay, seen, fmt.Sprintf("attempt %d", i+1)); err != nil {
+			return err
 		}
 	}
-	asAfter, _ := k.ASReqs()
 	// Fourth request while open must not reach KDC and must carry breaker body.
 	m, err := sendRequestAndRead(p.Addr, testGET)
 	if err != nil {
@@ -718,19 +694,16 @@ func runBreakerOpen(ctx context.Context, cc *CaseContext) error {
 	if err := expectProxyError(m, 502, "proxy_internal_error", breakerErrBody); err != nil {
 		return fmt.Errorf("breaker-open request: %w", err)
 	}
-	asOpen, _ := k.ASReqs()
-	if asOpen != asAfter {
-		return fmt.Errorf("breaker-open request reached KDC: AS_REQ delta %d", asOpen-asAfter)
-	}
-	return nil
+	return silentKDC(ctx, relay, seen, "a request while the breaker is open")
 }
 
 func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
-	k, err := startFreshKDC(ctx)
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -748,16 +721,15 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 	if m, err := sendRequestAndRead(p.Addr, testGET); err != nil || m.StatusCode != 502 || string(m.Body) != credentialErrBody {
 		return fmt.Errorf("trip breaker: err=%v m=%v", err, m)
 	}
-	as1, _ := k.ASReqs()
-	if as1 != 2 {
-		return fmt.Errorf("after trip: AS_REQ want 2, got %d", as1)
+	seen, err := oneLogin(relay, kdcCount{}, "trip breaker")
+	if err != nil {
+		return err
 	}
 	if m, err := sendRequestAndRead(p.Addr, testGET); err != nil || m.StatusCode != 502 {
 		return fmt.Errorf("open rejection: err=%v m=%v", err, m)
 	}
-	as2, _ := k.ASReqs()
-	if as2 != as1 {
-		return fmt.Errorf("open rejection reached KDC: AS_REQ delta %d", as2-as1)
+	if err := silentKDC(ctx, relay, seen, "a request while the breaker is open"); err != nil {
+		return err
 	}
 	time.Sleep(2300 * time.Millisecond)
 	// Successful probe closes the circuit.
@@ -771,25 +743,24 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 	if m.StatusCode != 200 {
 		return fmt.Errorf("half-open probe success: status want 200, got %d body %q", m.StatusCode, string(m.Body))
 	}
-	as3, _ := k.ASReqs()
-	if as3-as2 != 2 {
-		return fmt.Errorf("probe success: AS_REQ delta want 2, got %d", as3-as2)
+	if seen, err = oneLogin(relay, seen, "probe success"); err != nil {
+		return err
 	}
 	// Next request uses cached ticket, no further login.
 	if m, err := sendRequestAndRead(p.Addr, testGET); err != nil || m.StatusCode != 200 {
 		return fmt.Errorf("after probe close: err=%v m=%v", err, m)
 	}
-	as4, _ := k.ASReqs()
-	if as4 != as3 {
-		return fmt.Errorf("after probe close: AS_REQ delta want 0, got %d", as4-as3)
+	if err := silentKDC(ctx, relay, seen, "a request after the probe"); err != nil {
+		return err
 	}
 
 	// Failing probe reopens the breaker for another timeout.
-	k2, err := startFreshKDC(ctx)
+	k2, relay2, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k2.Stop()
+	defer relay2.Close()
 	up2, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -807,7 +778,7 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 	if m, err := sendRequestAndRead(p2.Addr, testGET); err != nil || m.StatusCode != 502 {
 		return fmt.Errorf("second breaker trip: err=%v m=%v", err, m)
 	}
-	asA, _ := k2.ASReqs()
+	seen = countKDC(relay2)
 	time.Sleep(2300 * time.Millisecond)
 	// Distinct wrong password bypasses the rejection latch for the probe.
 	if err := os.WriteFile(pw2, []byte("wrong-password-2\n"), 0o600); err != nil {
@@ -820,9 +791,8 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 	if m2.StatusCode != 502 || string(m2.Body) != credentialErrBody {
 		return fmt.Errorf("failing probe: want credential body, got %d %q", m2.StatusCode, string(m2.Body))
 	}
-	asB, _ := k2.ASReqs()
-	if asB-asA != 2 {
-		return fmt.Errorf("failing probe: AS_REQ delta want 2, got %d", asB-asA)
+	if seen, err = oneLogin(relay2, seen, "failing probe"); err != nil {
+		return err
 	}
 	m3, err := sendRequestAndRead(p2.Addr, testGET)
 	if err != nil {
@@ -831,22 +801,19 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 	if m3.StatusCode != 502 || string(m3.Body) != breakerErrBody {
 		return fmt.Errorf("after failing probe: want breaker open body, got %d %q", m3.StatusCode, string(m3.Body))
 	}
-	asC, _ := k2.ASReqs()
-	if asC != asB {
-		return fmt.Errorf("after failing probe reopen: AS_REQ delta want 0, got %d", asC-asB)
-	}
-	return nil
+	return silentKDC(ctx, relay2, seen, "a request after the failing probe")
 }
 
 // runBreakerProbeSuccessConcurrent checks the ruled half-open policy: callers
 // arriving while the probe runs wait for it, and when the probe succeeds every
 // caller succeeds with the single probe login shared between them.
 func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) error {
-	k, err := startFreshKDC(ctx)
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -861,10 +828,7 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 		return err
 	}
 	defer p.Stop()
-	base, err := k.ASReqs()
-	if err != nil {
-		return err
-	}
+	var seen kdcCount
 	// Distinct wrong passwords keep the rejection latch from hiding failures
 	// from the breaker, as in the other breaker cases.
 	for i := 0; i < 3; i++ {
@@ -880,12 +844,8 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 		if m.StatusCode != 502 || string(m.Body) != credentialErrBody {
 			return fmt.Errorf("trip attempt %d: want 502 credential body, got %d %q", i+1, m.StatusCode, string(m.Body))
 		}
-		as, err := k.ASReqs()
-		if err != nil {
+		if seen, err = oneLogin(relay, seen, fmt.Sprintf("trip attempt %d", i+1)); err != nil {
 			return err
-		}
-		if as-base != 2*(i+1) {
-			return fmt.Errorf("trip attempt %d: AS_REQ delta want %d, got %d", i+1, 2*(i+1), as-base)
 		}
 	}
 	// Confirm the breaker is open before waiting for the timeout.
@@ -896,12 +856,8 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 	if err := expectProxyError(m, 502, "proxy_internal_error", breakerErrBody); err != nil {
 		return fmt.Errorf("breaker-open confirmation: %w", err)
 	}
-	asTripped, err := k.ASReqs()
-	if err != nil {
+	if err := silentKDC(ctx, relay, seen, "a request while the breaker is open"); err != nil {
 		return err
-	}
-	if asTripped-base != 6 {
-		return fmt.Errorf("while breaker open: AS_REQ delta want 6, got %d", asTripped-base)
 	}
 	// Wait past -cb-timeout with ample slack, then restore working credentials.
 	if err := sleepCtx(ctx, 2300*time.Millisecond); err != nil {
@@ -978,24 +934,19 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 	if len(tokens) != n {
 		return fmt.Errorf("concurrent half-open recovery: %d requests shared %d tokens", n, len(tokens))
 	}
-	asEnd, err := k.ASReqs()
-	if err != nil {
-		return err
-	}
-	if asEnd-asTripped != 2 {
-		return fmt.Errorf("concurrent half-open recovery: AS_REQ delta want +2 for exactly one probe login, got +%d", asEnd-asTripped)
-	}
-	return nil
+	_, err = oneLogin(relay, seen, "concurrent half-open recovery")
+	return err
 }
 
 // runBreakerProbeConcurrent releases many clients at once when the breaker is
 // ready to probe. Exactly one may try to log in; the rest see it open.
 func runBreakerProbeConcurrent(ctx context.Context, cc *CaseContext) error {
-	k, err := startFreshKDC(ctx)
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -1014,10 +965,7 @@ func runBreakerProbeConcurrent(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("trip breaker: err=%v m=%v", err, m)
 	}
 	time.Sleep(2300 * time.Millisecond)
-	base, err := k.ASReqs()
-	if err != nil {
-		return err
-	}
+	seen := countKDC(relay)
 	// A new wrong password gets past the rejected-password latch.
 	if err := os.WriteFile(pw, []byte("wrong-password-2\n"), 0o600); err != nil {
 		return err
@@ -1056,22 +1004,17 @@ func runBreakerProbeConcurrent(ctx context.Context, cc *CaseContext) error {
 	if probes < 1 || probes+open != n {
 		return fmt.Errorf("half-open: want %d refusals with the credential or the breaker-open body, got %d and %d", n, probes, open)
 	}
-	as, err := k.ASReqs()
-	if err != nil {
-		return err
-	}
-	if as-base != 2 {
-		return fmt.Errorf("half-open: want one login (2 AS_REQ lines) for %d requests, got %d lines", n, as-base)
-	}
-	return nil
+	_, err = oneLogin(relay, seen, fmt.Sprintf("%d requests for one probe", n))
+	return err
 }
 
 func runBreakerBurst(ctx context.Context, cc *CaseContext) error {
-	k, err := startFreshKDC(ctx)
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -1086,7 +1029,6 @@ func runBreakerBurst(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer p.Stop()
-	base, _ := k.ASReqs()
 	const n = 10
 	var wg sync.WaitGroup
 	errs := make([]error, n)
@@ -1110,12 +1052,8 @@ func runBreakerBurst(ctx context.Context, cc *CaseContext) error {
 			return e
 		}
 	}
-	as, _ := k.ASReqs()
-	if as-base > 6 {
-		return fmt.Errorf("concurrent burst: AS_REQ lines %d > threshold*2 (6)", as-base)
-	}
-	if as-base < 2 {
-		return fmt.Errorf("concurrent burst: AS_REQ lines %d, expected at least one login attempt", as-base)
+	if n := countKDC(relay).proofs; n < 1 || n > 3 {
+		return fmt.Errorf("concurrent burst: %d different proofs reached the KDC, want between 1 and the threshold of 3", n)
 	}
 	return nil
 }
@@ -1150,11 +1088,12 @@ func runBreakerBoundary(ctx context.Context, cc *CaseContext) error {
 }
 
 func runAuthNonPreauthRetried(ctx context.Context, cc *CaseContext) error {
-	k, err := startFreshKDC(ctx)
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -1169,7 +1108,6 @@ func runAuthNonPreauthRetried(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer p.Stop()
-	base, _ := k.ASReqs()
 	// Make the password file unreadable by renaming it: this is a credential
 	// failure that is not KDC_ERR_PREAUTH_FAILED, so it must not latch.
 	gone := pw + ".gone"
@@ -1183,8 +1121,8 @@ func runAuthNonPreauthRetried(ctx context.Context, cc *CaseContext) error {
 	if err := expectProxyError(m, 502, "proxy_internal_error", credentialErrBody); err != nil {
 		return err
 	}
-	if as, _ := k.ASReqs(); as != base {
-		return fmt.Errorf("unreadable password file unexpectedly reached KDC: AS_REQ delta %d", as-base)
+	if err := silentKDC(ctx, relay, kdcCount{}, "a request without a password file"); err != nil {
+		return err
 	}
 	// Restore the correct password file: the next request must retry and succeed.
 	if err := os.Rename(gone, pw); err != nil {
@@ -1197,8 +1135,8 @@ func runAuthNonPreauthRetried(ctx context.Context, cc *CaseContext) error {
 	if m.StatusCode != 200 {
 		return fmt.Errorf("after restoring password file: status want 200, got %d body %q", m.StatusCode, string(m.Body))
 	}
-	if as, _ := k.ASReqs(); as-base != 2 {
-		return fmt.Errorf("after restoring password file: AS_REQ delta want 2, got %d", as-base)
+	if _, err := oneLogin(relay, kdcCount{}, "after restoring the password file"); err != nil {
+		return err
 	}
 	if strings.Contains(string(p.Stderr()), "KDC rejected the configured password") {
 		return errors.New("non-PREAUTH failure was wrongly latched as password rejection")

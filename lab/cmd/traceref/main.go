@@ -2,7 +2,7 @@
 // with -fault breaks one of them on purpose. With -variant it keeps them in
 // another way. It exists only to test `lab trace`: the tool must accept it
 // without a fault, whatever the variant, and reject it with one. It takes the
-// flags of the real proxies. It knows CONNECT, and other requests without content.
+// flags of the real proxies. It knows CONNECT, and GET and POST to an http URL.
 package main
 
 import (
@@ -11,13 +11,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"maps"
-	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -170,12 +170,26 @@ func main() {
 	fs.DurationVar(&c.c, "cb-timeout", 30*time.Second, "")
 	fs.IntVar(&c.m, "password-tries", 4, "")
 	fs.DurationVar(&c.z, "password-pause", 17*time.Minute, "")
-	switch err := fs.Parse(os.Args[1:]); {
+	fs.BoolVar(new(bool), "debug", false, "")
+	fs.Usage = func() {
+		if c.fault == "flag-limits" {
+			fs.Lookup("password-tries").DefValue = "5"
+		}
+		fmt.Fprintln(os.Stderr, "Usage of spnego-proxy:")
+		fs.PrintDefaults()
+	}
+	names := fs.Bool("names", false, "print the faults and the variants, and end")
+	err := fs.Parse(os.Args[1:])
+	c.auth.fault, c.auth.variant = c.fault, c.variant
+	switch {
 	case errors.Is(err, flag.ErrHelp):
 		return
 	case err != nil:
 		os.Exit(1)
-	case c.m < 0 || c.m > math.MaxUint32 || c.z <= 0: // BREAKER-15
+	case *names:
+		printNames()
+		return
+	case c.badLimits():
 		fmt.Fprintln(os.Stderr, "-password-tries is 0 to 4294967295, and -password-pause is more than 0")
 		fs.Usage()
 		os.Exit(1)
@@ -188,12 +202,12 @@ func main() {
 		fmt.Fprintln(os.Stderr, "unknown variant", c.variant)
 		os.Exit(2)
 	}
-	c.auth.fault, c.auth.variant = c.fault, c.variant
-	if err := c.configure(*conf); err != nil && c.noproxy != "*" {
+	c.log = slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	if err := errors.Join(c.setUp(c.proxy), c.configure(*conf)); err != nil && c.noproxy != "*" {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	s := &server{config: c, stop: make(chan struct{}), dead: make(chan struct{}), log: slog.New(slog.NewJSONHandler(os.Stderr, nil))}
+	s := &server{config: c, stop: make(chan struct{}), dead: make(chan struct{}), log: c.log}
 	if c.maxConns > 0 {
 		s.places = make(chan struct{}, c.maxConns)
 	}
@@ -213,6 +227,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	s.log.Info("listening", "addr", ln.Addr().String(), "via_pseudonym", "traceref")
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
@@ -449,8 +464,11 @@ type exchange struct {
 	head   bool      // the 2xx is not passed on yet
 	busy   [2]bool   // a write is running: up, down
 	passed [2]int64
-	got    [2]int64
-	logged chan struct{}
+
+	stalled [2]int64 // for slow-relay
+	sample  []byte   // for log-payload
+	got     [2]int64
+	logged  chan struct{}
 }
 
 // stopWork ends whatever the exchange waits for. The lock is held.
@@ -513,9 +531,20 @@ func (s *server) serve(x *exchange) {
 	go x.readClient()
 	line, fields := split(head)
 	parts := strings.Fields(line)
-	if len(parts) == 3 && parts[0] == "GET" && strings.HasPrefix(parts[1], "http://") && s.noproxy != "*" {
-		x.get(line, fields)
-		return
+	for plain(parts) && s.noproxy != "*" {
+		body, ok := x.content(fields)
+		if !ok {
+			x.refuse(400, "http_request_error", "")
+			return
+		}
+		if !x.get(line, fields, body) {
+			return
+		}
+		if head, ok = x.nextHead(); !ok {
+			return
+		}
+		line, fields = split(head)
+		parts = strings.Fields(line)
 	}
 	if len(parts) != 3 || parts[0] != "CONNECT" {
 		x.refuse(400, "http_request_error", "")
@@ -779,10 +808,10 @@ func (x *exchange) credential(number int) bool {
 		return false
 	}
 	if s.fault == "retry-after" {
-		x.refuseWith(503, "proxy_internal_error", extra, "Retry-After: 2\r\n")
+		x.refuseWith(503, "proxy_internal_error", extra, "Retry-After: 2\r\n", c.why)
 		return false
 	}
-	x.refuse(502, "proxy_internal_error", extra)
+	x.refuseWith(502, "proxy_internal_error", extra, "", c.why)
 	return false
 }
 
@@ -795,42 +824,40 @@ func (x *exchange) gone() bool {
 	}
 }
 
-// get serves a request that is no CONNECT and has no content.
-func (x *exchange) get(line string, fields map[string][]string) {
+// get serves a request that is no CONNECT. It returns true if the client's
+// connection may carry another one.
+func (x *exchange) get(line string, fields map[string][]string, body []byte) bool {
 	s := x.s
 	for ask := 1; ; ask++ {
 		if !x.credential(ask) {
-			return
+			return false
 		}
 		far, cause := x.dial(s.proxy, s.tls)
 		if far == nil {
 			x.refuseFor(cause)
-			return
+			return false
 		}
 		defer far.close()
-		req := line + "\r\nHost: " + strings.Join(fields["host"], "") + "\r\nConnection: close\r\nProxy-Authorization: Negotiate " +
-			base64.StdEncoding.EncodeToString(x.had.token) + "\r\n\r\n"
-		if _, err := io.WriteString(far.conn, req); err != nil {
+		if _, err := io.WriteString(far.conn, x.plainHead(line, fields, body)+string(body)); err != nil {
 			x.refuseFor("connection_terminated")
-			return
+			return false
 		}
 		br := bufio.NewReaderSize(deadlined{far.conn, s.response}, 8<<10)
 		head, err := readHead(br)
 		if err != nil {
 			x.refuseFor("connection_terminated")
-			return
+			return false
 		}
 		answer, got := split(head)
 		if parts := strings.Fields(answer); len(parts) < 2 || parts[1] != "407" {
-			x.pass(far, br, answer, got)
-			return
+			return x.pass(far, br, answer, got, persists(line, fields))
 		}
 		if s.fault == "plain-again" && ask == 1 {
 			continue
 		}
 		s.auth.denied(x.had)
 		x.refuse(502, "proxy_internal_error", "; received-status=407")
-		return
+		return false
 	}
 }
 
@@ -953,9 +980,13 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 		i := strings.LastIndexByte(asked, ':')
 		asked = strings.ToUpper(asked[:i]) + ":0" + asked[i+1:]
 	}
+	token := base64.StdEncoding.EncodeToString(x.had.token)
+	if number > 1 {
+		asked, token = x.wrongAgain(asked, token)
+	}
 	req := "CONNECT " + asked + " HTTP/1.1\r\nHost: " + asked + "\r\n"
 	if s.fault != "bare" {
-		req += "Proxy-Authorization: Negotiate " + base64.StdEncoding.EncodeToString(x.had.token) + "\r\n"
+		req += "Proxy-Authorization: Negotiate " + token + "\r\n"
 	}
 	req += "\r\n"
 	if s.fault == "early-bytes" {
@@ -1009,7 +1040,10 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 				return false
 			}
 			if s.fault == "no-commit" {
-				time.Sleep(10 * time.Millisecond)
+				// Long enough to see the abort on a busy machine.
+				for end := time.Now().Add(time.Second); !aborted(far.raw) && time.Now().Before(end); {
+					time.Sleep(10 * time.Millisecond)
+				}
 				if aborted(far.raw) {
 					x.refuseFor("connection_terminated")
 					return false
@@ -1037,7 +1071,7 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 			x.refuseFor("")
 			return false
 		}
-		x.pass(far, br, line, fields)
+		x.pass(far, br, line, fields, false)
 		return false
 	}
 }
@@ -1064,14 +1098,23 @@ func (x *exchange) refuseFor(cause string) {
 }
 
 // refuse answers with an error of the proxy's own.
-func (x *exchange) refuse(status int, cause, extra string) { x.refuseWith(status, cause, extra, "") }
+func (x *exchange) refuse(status int, cause, extra string) {
+	x.refuseWith(status, cause, extra, "", "")
+}
 
-func (x *exchange) refuseWith(status int, cause, extra, field string) {
+func (x *exchange) refuseWith(status int, cause, extra, field, why string) {
+	body := say(cause, why)
 	if cause != "" {
 		extra = "; error=" + cause + extra
 	}
-	body := "refused\n"
-	msg := fmt.Sprintf("HTTP/1.1 %d Refused\r\nProxy-Status: spnego-proxy%s\r\n%sConnection: close\r\nContent-Length: %d\r\n\r\n%s", status, extra, field, len(body), body)
+	length := len(body)
+	switch x.s.fault {
+	case "long-length":
+		length += 7
+	case "last-member":
+		extra += ", spnego-proxy; error=destination_unavailable"
+	}
+	msg := fmt.Sprintf("HTTP/1.1 %d Refused\r\nProxy-Status: spnego-proxy%s\r\n%sConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s", status, extra, field, length, body)
 	_ = x.client.raw.SetWriteDeadline(time.Now().Add(limitF))
 	if _, err := io.WriteString(x.client.conn, msg); err != nil {
 		x.client.reset()
@@ -1101,10 +1144,15 @@ func (x *exchange) drainClient() {
 	x.cond.Broadcast()
 }
 
-// pass sends the upstream's refusal on, in the framing that it has.
-func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[string][]string) {
+// pass sends the upstream's answer on, in the framing that it has. It returns
+// true if the client's connection stays open, which keep asks for.
+func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[string][]string, keep bool) bool {
 	var b strings.Builder
-	b.WriteString(line + "\r\nConnection: close\r\n")
+	b.WriteString(line + "\r\n")
+	keep = keep && (len(fields["transfer-encoding"]) > 0 || len(fields["content-length"]) == 1)
+	if !keep {
+		b.WriteString("Connection: close\r\n")
+	}
 	for _, k := range slices.Sorted(maps.Keys(fields)) {
 		if strings.HasPrefix(k, "x-") {
 			b.WriteString(k + ": " + strings.Join(fields[k], ", ") + "\r\n")
@@ -1120,6 +1168,11 @@ func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[str
 	}
 	if len(status) > 0 {
 		b.WriteString("Proxy-Status: " + strings.Join(status, ", ") + "\r\n")
+	}
+	if x.s.fault == "empty-body" && !keep {
+		_, _ = io.WriteString(x.client.conn, b.String()+"Content-Length: 0\r\n\r\n")
+		x.drainClient()
+		return false
 	}
 	left := int64(-1)
 	chunked := len(fields["transfer-encoding"]) > 0
@@ -1137,7 +1190,7 @@ func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[str
 	}
 	if !send([]byte(b.String())) {
 		x.client.reset()
-		return
+		return false
 	}
 	whole := false
 	x.s.cuts.Store(x.client.raw, true)
@@ -1169,10 +1222,14 @@ func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[str
 	far.close()
 	if !whole && x.s.fault != "cut-fin" {
 		x.client.reset()
-		return
+		return false
 	}
 	x.s.cuts.Delete(x.client.raw)
+	if keep {
+		return true
+	}
 	x.drainClient()
+	return false
 }
 
 func passChunks(br *bufio.Reader, send func([]byte) bool) bool {
@@ -1218,10 +1275,10 @@ func (x *exchange) tunnel(far *peer, head string) {
 	wg.Go(func() { x.write(far, x.client, head) })
 	x.watch()
 	wg.Wait()
-	if x.s.variant == "late-log" {
+	if d, ok := map[string]time.Duration{"late-log": 1700 * time.Millisecond, "later-log": 16 * time.Second}[x.s.variant]; ok {
 		select {
 		case <-x.s.dead:
-		case <-time.After(1700 * time.Millisecond):
+		case <-time.After(d):
 		}
 	}
 	x.report()
@@ -1247,6 +1304,9 @@ func (x *exchange) report() {
 		args = append(args, "upstream_addr", x.s.proxy)
 	}
 	args = append(args, "reason", reason, "bytes_up", n[0], "bytes_down", n[1])
+	if name, raw := x.leak(); name != "" {
+		args = append(args, name, json.RawMessage(raw))
+	}
 	x.s.log.Info("tunnel closed", args...)
 	if x.s.fault == "log-twice" {
 		x.s.log.Info("tunnel closed", args...)
@@ -1293,6 +1353,9 @@ func (x *exchange) write(from, to *peer, first string) {
 				x.head = first != ""
 			} else {
 				x.passed[dir] += int64(n)
+				if x.sample == nil {
+					x.sample = chunk[:min(n, 32)]
+				}
 				from.held = from.held[min(n, len(from.held)):]
 				if x.s.fault != "idle-up-only" || from == x.client {
 					x.last = time.Now()
@@ -1305,6 +1368,7 @@ func (x *exchange) write(from, to *peer, first string) {
 		}
 		x.cond.Broadcast()
 		x.mu.Unlock()
+		x.stall(dir)
 	}
 }
 
@@ -1350,6 +1414,10 @@ func (x *exchange) push(to *peer, chunk []byte) (int, error) {
 func (x *exchange) watch() {
 	s, c, f := x.s, x.client, x.far
 	full := func(p *peer) bool { return len(p.held) >= limitB }
+	patience := s.idle
+	if s.fault == "early-write-cut" || s.fault == "rash-write-cut" {
+		patience /= 4
+	}
 	for {
 		time.Sleep(2 * time.Millisecond)
 		x.mu.Lock()
@@ -1365,7 +1433,7 @@ func (x *exchange) watch() {
 		}
 		if x.reason == "" && s.idle > 0 {
 			switch {
-			case (len(c.held) > 0 && now.Sub(x.wrote[0]) >= s.idle) || (len(f.held) > 0 || x.head) && now.Sub(x.wrote[1]) >= s.idle:
+			case (len(c.held) > 0 && now.Sub(x.wrote[0]) >= patience) || (len(f.held) > 0 || x.head) && now.Sub(x.wrote[1]) >= patience:
 				x.end("write_timeout")
 			case now.Sub(x.last) >= s.idle:
 				x.end("idle_timeout")
@@ -1390,9 +1458,10 @@ func (x *exchange) watch() {
 					from.held = nil // found no room, or comes from the side that lives
 				}
 				waits := len(from.held) > 0 || x.busy[i] || p == c && x.head && !x.timed()
-				blind := s.variant == "no-ack" || s.variant == "no-ack-far" && p == f
-				if !p.closed && (!waits && !blind && (p.unsent() == 0 || s.fault == "rash-reset") || now.Sub(x.cut) >= limitF && s.fault != "no-cut-limit") {
-					if s.fault == "cut-end" {
+				blind := s.variant == "no-ack" || s.variant == "no-ack-far" && p == f || s.fault == "early-write-cut" && x.reason == "write_timeout"
+				rash := s.fault == "rash-reset" || s.fault == "rash-write-cut" && x.reason == "write_timeout"
+				if !p.closed && (!waits && !blind && (p.unsent() == 0 || rash) || now.Sub(x.cut) >= limitF && s.fault != "no-cut-limit") {
+					if s.fault == "cut-end" || s.fault == "abort-fin-direct" && s.noproxy == "*" && strings.HasSuffix(x.reason, "_aborted") {
 						p.endWrite()
 						p.close()
 					}
@@ -1401,6 +1470,9 @@ func (x *exchange) watch() {
 			}
 		}
 		over := c.closed && f.closed
+		if c.closed {
+			x.free() // the far side's connection takes no place
+		}
 		x.cond.Broadcast()
 		x.mu.Unlock()
 		if over {

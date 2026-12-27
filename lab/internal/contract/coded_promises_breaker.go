@@ -71,15 +71,8 @@ func promiseCheckUsedUpRefusal(m *Message, label string) error {
 	if m.StatusCode != 502 {
 		return fmt.Errorf("%s: status want 502 for used-up proofs, got %d %q", label, m.StatusCode, string(m.Body))
 	}
-	ok := false
-	for _, e := range proxyStatusErrors(m.Fields) {
-		if e == "proxy_internal_error" {
-			ok = true
-			break
-		}
-	}
-	if !ok {
-		return fmt.Errorf("%s: Proxy-Status errors %v, want proxy_internal_error (header %q)", label, proxyStatusErrors(m.Fields), m.Joined("Proxy-Status"))
+	if err := checkOwnError(m.Fields, "proxy_internal_error"); err != nil {
+		return fmt.Errorf("%s: %w", label, err)
 	}
 	if len(m.Values("Retry-After")) != 0 {
 		return fmt.Errorf("%s: Retry-After present (%q), want absent", label, m.Joined("Retry-After"))
@@ -97,32 +90,10 @@ func promiseCheck407Refusal(m *Message, label string) error {
 	if len(m.Values("Retry-After")) != 0 {
 		return fmt.Errorf("%s: Retry-After present (%q), want absent", label, m.Joined("Retry-After"))
 	}
-	for _, joined := range m.Values("Proxy-Status") {
-		for _, member := range strings.Split(joined, ",") {
-			parts := strings.Split(member, ";")
-			if len(parts) < 3 || !strings.EqualFold(strings.TrimSpace(parts[0]), "spnego-proxy") {
-				continue
-			}
-			errVal, recvVal := "", ""
-			for _, p := range parts[1:] {
-				key, value, ok := strings.Cut(strings.TrimSpace(p), "=")
-				if !ok {
-					continue
-				}
-				value = strings.Trim(strings.TrimSpace(value), `"`)
-				switch strings.ToLower(strings.TrimSpace(key)) {
-				case "error":
-					errVal = value
-				case "received-status":
-					recvVal = value
-				}
-			}
-			if errVal == "proxy_internal_error" && recvVal == "407" {
-				return nil
-			}
-		}
+	if err := checkReceived407(m.Fields); err != nil {
+		return fmt.Errorf("%s: %w", label, err)
 	}
-	return fmt.Errorf("%s: Proxy-Status %q, want spnego-proxy error=proxy_internal_error and received-status=407", label, m.Joined("Proxy-Status"))
+	return nil
 }
 
 func promiseFreezeKDC(k *env.KDC) (func(), error) {
@@ -168,25 +139,6 @@ func promiseMethodCount(reqs []*Message, method string) int {
 		}
 	}
 	return n
-}
-
-func promiseWaitFor(ctx context.Context, timeout time.Duration, what string, fn func() (bool, error)) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		ok, err := fn()
-		if err != nil {
-			return err
-		}
-		if ok {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timeout after %s waiting for %s", timeout, what)
-		}
-		if err := sleepCtx(ctx, 20*time.Millisecond); err != nil {
-			return err
-		}
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -420,6 +372,137 @@ func runPromiseBreaker2SilentDeadline(ctx context.Context, cc *CaseContext) erro
 	return nil
 }
 
+// runPromiseBreaker3AbandonedLogin is FEAT-RULE-30 for a login whose client
+// leaves, and for one whose proof gets no answer.
+func runPromiseBreaker3AbandonedLogin(ctx context.Context, cc *CaseContext) error {
+	return together(map[string]func() error{
+		"client leaves": func() error { return breakerClientLeaves(ctx, cc) },
+		"lost answer":   func() error { return breakerOneProof(ctx, cc) },
+	})
+}
+
+// breakerClientLeaves has a KDC that takes a quarter of a second for each
+// answer. The client leaves when its proof is on the way. The login goes on
+// (BREAKER-3), so the next request finds a ticket.
+func breakerClientLeaves(ctx context.Context, cc *CaseContext) error {
+	const delay = 250 * time.Millisecond
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
+	if err != nil {
+		return err
+	}
+	defer k.Stop()
+	defer relay.Close()
+	relay.SetDelay(delay)
+	up, err := StartRecordingUpstream()
+	if err != nil {
+		return err
+	}
+	defer up.Close()
+	start := func() (*env.Proxy, error) {
+		return promiseStartProxy(ctx, cc, k, up.Addr, "-cb-threshold", "1000", "-cb-timeout", "30s")
+	}
+
+	// A proxy may give a KDC up after a time that it chooses. Only one that has
+	// waited for such answers with a client that stays is judged.
+	first, err := start()
+	if err != nil {
+		return err
+	}
+	defer first.Stop()
+	m, _, err := promiseRequest(first.Addr, testGET, promiseAttemptTimeout)
+	if err != nil {
+		return fmt.Errorf("client that stays: %w", err)
+	}
+	if m.StatusCode != 200 {
+		return notMeasured("the proxy does not wait %s for an answer of the KDC: status %d", delay, m.StatusCode)
+	}
+
+	second, err := start()
+	if err != nil {
+		return err
+	}
+	defer second.Stop()
+	before, granted, since := countKDC(relay), relay.ServiceGranted(), time.Now()
+	conn, err := dialRuleProxy(ctx, second.Addr, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, testGET); err != nil {
+		return fmt.Errorf("client that leaves: write: %w", err)
+	}
+	for countKDC(relay).proofs == before.proofs {
+		if time.Since(since) > 5*time.Second {
+			return notMeasured("no proof reached the KDC within 5s")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if relay.ServiceGranted() != granted {
+		return notMeasured("the login was over before the client could leave")
+	}
+	closeRuleReset(conn)
+	if err := sleepCtx(ctx, 2*delay+ptTol); err != nil {
+		return err
+	}
+	slow := func(err error) error {
+		if err == nil {
+			return nil
+		}
+		if d := relay.SlowestAnswer(since); d > delay+quickKDC {
+			return notMeasured("the KDC took %s for an answer: %w", d.Round(time.Millisecond), err)
+		}
+		return err
+	}
+	if relay.ServiceGranted() == granted {
+		return slow(errors.New("the login ended when its client left: no service ticket was granted for it"))
+	}
+	after := countKDC(relay)
+	m, _, err = promiseRequest(second.Addr, testGET, promiseAttemptTimeout)
+	if err != nil {
+		return fmt.Errorf("the next request: %w", err)
+	}
+	// Whether the request of the client that left goes upstream is not said.
+	if m.StatusCode != 200 {
+		return fmt.Errorf("the next request: status %d, want 200", m.StatusCode)
+	}
+	return slow(silentKDC(ctx, relay, after, "the request after the login of a client that left"))
+}
+
+// breakerOneProof loses the answer to a proof. The attempt has made its one
+// proof then (BREAKER-4), and it may only send copies.
+func breakerOneProof(ctx context.Context, cc *CaseContext) error {
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
+	if err != nil {
+		return err
+	}
+	defer k.Stop()
+	defer relay.Close()
+	relay.SetDropProofAnswers(true)
+	up, err := StartRecordingUpstream()
+	if err != nil {
+		return err
+	}
+	defer up.Close()
+	p, err := promiseStartProxy(ctx, cc, k, up.Addr, "-cb-threshold", "1000", "-cb-timeout", "30s")
+	if err != nil {
+		return err
+	}
+	defer p.Stop()
+	before := countKDC(relay)
+	m, _, err := promiseRequest(p.Addr, testGET, promiseAttemptTimeout)
+	if err != nil {
+		return fmt.Errorf("request with a lost answer: %w", err)
+	}
+	if err := breakerRefusal(m, up, 0, "request with a lost answer"); err != nil {
+		return err
+	}
+	if err := sleepCtx(ctx, 300*time.Millisecond); err != nil {
+		return err
+	}
+	_, err = oneLogin(relay, before, "request with a lost answer")
+	return err
+}
+
 // ---------------------------------------------------------------------------
 // FEAT-RULE-31 / BREAKER-15 (B2)
 
@@ -507,41 +590,39 @@ func runPromiseBreaker15Alternating(ctx context.Context, cc *CaseContext) error 
 		return errors.New("no attempt recorded as raising the proof count")
 	}
 	allProofs := baseProof + tries
+	// The attempt cannot have ended before its request was sent, so a proof is
+	// provably too early until 1 s before the wait after that.
+	earlyLimit := lastRaiseStart.Add(pause - time.Second)
+	tooEarly := provablyEarly(earlyLimit)
+	proofTooEarly := provablyEarlyAt(earlyLimit, relay.LastProof)
 	// Immediately after the counted sendings, no proof may reach the KDC
 	// whatever the file holds: wrong values and the right one alike.
 	checks := []string{"wrong-alt-c\n", k.Password + "\n", "wrong-alt-d\n", "wrong-alt-a\n"}
-	earlyDeadline := lastRaiseStart.Add(pause - time.Second)
 	for i, value := range checks {
 		if err := promiseWritePassword(pw, value); err != nil {
 			return err
 		}
-		t0 := time.Now()
 		m, _, err := promiseRequest(p.Addr, testGET, 5*time.Second)
 		if err != nil {
 			return fmt.Errorf("pause request %d: %w", i+1, err)
 		}
 		if err := promiseCheckUsedUpRefusal(m, fmt.Sprintf("pause request %d", i+1)); err != nil {
-			return err
+			return tooEarly(err)
 		}
 		if len(up.Requests()) != 0 {
-			return fmt.Errorf("pause request %d reached upstream", i+1)
+			return tooEarly(fmt.Errorf("pause request %d reached upstream", i+1))
 		}
 		proofs, err := promiseRelayProofs(ctx, relay, fmt.Sprintf("pause request %d", i+1))
 		if err != nil {
 			return err
 		}
 		if proofs != allProofs {
-			return fmt.Errorf("pause request %d (file %q): proof arrivals at relay changed to %d, want no proof after the %d counted sendings until %s has passed since the attempt end",
-				i+1, strings.TrimSpace(value), proofs, tries, pause)
-		}
-		if t0.After(earlyDeadline) {
-			return fmt.Errorf("test timing: pause request %d started too late (%s after last raising request, want before %s)",
-				i+1, t0.Sub(lastRaiseStart).Round(time.Millisecond), pause-time.Second)
+			return proofTooEarly(fmt.Errorf("pause request %d (file %q): proof arrivals at relay changed to %d, want no proof after the %d counted sendings until %s has passed since the attempt end",
+				i+1, strings.TrimSpace(value), proofs, tries, pause))
 		}
 	}
-	// Probe again shortly before the pause ends, with room for the 1 s
-	// tolerance. A proxy with half of Z lets this proof through.
-	nearAt := lastRaiseEnd.Add(pause - 3500*time.Millisecond)
+	// Probe again shortly before the last moment that is provably too early.
+	nearAt := lastRaiseStart.Add(pause - time.Second - probeRoom)
 	if wait := time.Until(nearAt); wait > 0 {
 		if err := sleepCtx(ctx, wait); err != nil {
 			return err
@@ -550,29 +631,20 @@ func runPromiseBreaker15Alternating(ctx context.Context, cc *CaseContext) error 
 	if err := promiseWritePassword(pw, "wrong-alt-late\n"); err != nil {
 		return err
 	}
-	tProbe := time.Now()
 	m, _, err := promiseRequest(p.Addr, testGET, 5*time.Second)
 	if err != nil {
 		return fmt.Errorf("near-end pause request: %w", err)
 	}
 	if err := promiseCheckUsedUpRefusal(m, "near-end pause request"); err != nil {
-		return err
+		return tooEarly(err)
 	}
 	proofsProbe, err := promiseRelayProofs(ctx, relay, "near-end pause request")
 	if err != nil {
 		return err
 	}
 	if proofsProbe != allProofs {
-		return fmt.Errorf("near-end pause request: proof arrivals at relay changed to %d (was %d) before %s had passed from the attempt end; a short pause lets a proof through",
-			proofsProbe, allProofs, pause)
-	}
-	// Attempt end is at most 1 s before its refusal arrived; earliest end is
-	// latestEnd-1 s. With 1 s undecided tolerance, a proof is too early before
-	// latestEnd+pause-2 s.
-	probeDeadline := lastRaiseEnd.Add(pause - 2*time.Second)
-	if tProbe.After(probeDeadline) {
-		return fmt.Errorf("test timing: near-end probe started %s after the latest raising request, past the safe early limit %s",
-			tProbe.Sub(lastRaiseEnd).Round(time.Millisecond), pause-2*time.Second)
+		return proofTooEarly(fmt.Errorf("near-end pause request: proof arrivals at relay changed to %d (was %d) before %s had passed from the attempt end; a short pause lets a proof through",
+			proofsProbe, allProofs, pause))
 	}
 	// Wait until the pause has certainly passed from the latest possible end.
 	if wait := time.Until(lastRaiseEnd.Add(pause + time.Second)); wait > 0 {
@@ -607,7 +679,7 @@ func runPromiseBreaker15Alternating(ctx context.Context, cc *CaseContext) error 
 
 func runPromiseBreaker15LostAnswers(ctx context.Context, cc *CaseContext) error {
 	const tries = 1
-	const pause = 8 * time.Second
+	const pause = 10 * time.Second
 	k, err := startFreshKDC(ctx)
 	if err != nil {
 		return err
@@ -662,6 +734,13 @@ func runPromiseBreaker15LostAnswers(ctx context.Context, cc *CaseContext) error 
 		return fmt.Errorf("lost-answer attempt sent %d proof sending(s) to the relay, want exactly -password-tries=%d (copies count and are not allowed past the limit)", sent, tries)
 	}
 	allProofs := proofs
+	// Without an answer the attempt has no record of its end. A request is
+	// settled within 1 s of it (BREAKER-2), so it did not end before that.
+	earliestEnd := tEnd.Add(-time.Second)
+	if earliestEnd.Before(tStart) {
+		earliestEnd = tStart
+	}
+	proofTooEarly := provablyEarlyAt(earliestEnd.Add(pause-time.Second), relay.LastProof)
 	// The sending happened even though no answer was read, so the single
 	// allowed sending is used up: further requests send no proof, whatever the
 	// file holds, until the pause passes.
@@ -681,11 +760,11 @@ func runPromiseBreaker15LostAnswers(ctx context.Context, cc *CaseContext) error 
 			return err
 		}
 		if nowProofs != allProofs {
-			return fmt.Errorf("lost-answer pause request %d: sent a new proof before the pause passed (relay proof arrivals %d -> %d); a lost answer still counts its sending",
-				i+1, allProofs, nowProofs)
+			return proofTooEarly(fmt.Errorf("lost-answer pause request %d: sent a new proof before the pause passed (relay proof arrivals %d -> %d); a lost answer still counts its sending",
+				i+1, allProofs, nowProofs))
 		}
 	}
-	nearAt := tEnd.Add(pause - 3500*time.Millisecond)
+	nearAt := earliestEnd.Add(pause - time.Second - probeRoom)
 	if wait := time.Until(nearAt); wait > 0 {
 		if err := sleepCtx(ctx, wait); err != nil {
 			return err
@@ -694,7 +773,6 @@ func runPromiseBreaker15LostAnswers(ctx context.Context, cc *CaseContext) error 
 	if err := promiseWritePassword(pw, "wrong-lost-late\n"); err != nil {
 		return err
 	}
-	tProbe := time.Now()
 	m, _, err = promiseRequest(p.Addr, testGET, 8*time.Second)
 	if err != nil {
 		return fmt.Errorf("lost-answer near-end request: %w", err)
@@ -707,13 +785,8 @@ func runPromiseBreaker15LostAnswers(ctx context.Context, cc *CaseContext) error 
 		return err
 	}
 	if probeProofs != allProofs {
-		return fmt.Errorf("lost-answer near-end request: proof arrivals at relay changed to %d (was %d) before %s had passed from the attempt end; a short pause lets a proof through",
-			probeProofs, allProofs, pause)
-	}
-	probeDeadline := tEnd.Add(pause - 2*time.Second)
-	if tProbe.After(probeDeadline) {
-		return fmt.Errorf("test timing: lost-answer near-end probe started %s after the refusal, past the safe early limit %s",
-			tProbe.Sub(tEnd).Round(time.Millisecond), pause-2*time.Second)
+		return proofTooEarly(fmt.Errorf("lost-answer near-end request: proof arrivals at relay changed to %d (was %d) before %s had passed from the attempt end; a short pause lets a proof through",
+			probeProofs, allProofs, pause))
 	}
 	if wait := time.Until(tEnd.Add(pause + time.Second)); wait > 0 {
 		if err := sleepCtx(ctx, wait); err != nil {
@@ -1038,11 +1111,16 @@ func runPromiseBreaker10HeldTicket(ctx context.Context, cc *CaseContext) error {
 	if err := breakerSuccess(m, up, 1, "initial request"); err != nil {
 		return err
 	}
+	book := newTokenBook(k)
 	initialReqs := up.Requests()
 	if len(initialReqs) == 0 {
 		return errors.New("initial request did not reach upstream")
 	}
-	if _, err := verifyNegotiateHeader(k, initialReqs[0].Joined("Proxy-Authorization"), "initial request"); err != nil {
+	if _, err := book.read(initialReqs[0].Joined("Proxy-Authorization"), "initial request"); err != nil {
+		return err
+	}
+	// Within 1 s of the end of the login nothing is decided for a 407.
+	if err := sleepCtx(ctx, attemptSettled); err != nil {
 		return err
 	}
 	if err := promiseKillKDC(k); err != nil {
@@ -1078,22 +1156,8 @@ func runPromiseBreaker10HeldTicket(ctx context.Context, cc *CaseContext) error {
 	if got := promiseMethodCount(afterCONNECT, "CONNECT") - connectsBefore; got != 2 {
 		return fmt.Errorf("CONNECT after a failed refresh reached upstream %d time(s), want 2 (first try and second try with a new token from the held ticket)", got)
 	}
-	var connectTokens []string
-	for _, r := range afterCONNECT[beforeCONNECT:] {
-		if r.Method == "CONNECT" {
-			connectTokens = append(connectTokens, strings.TrimPrefix(r.Joined("Proxy-Authorization"), "Negotiate "))
-		}
-	}
-	if len(connectTokens) != 2 {
-		return fmt.Errorf("recorded %d CONNECT tokens, want 2", len(connectTokens))
-	}
-	if connectTokens[0] == connectTokens[1] {
-		return errors.New("CONNECT retry reused the first token; want a new authenticator from the held ticket")
-	}
-	for i, tok := range connectTokens {
-		if _, err := verifyNegotiateHeader(k, "Negotiate "+tok, fmt.Sprintf("CONNECT transmission %d", i+1)); err != nil {
-			return err
-		}
+	if _, err := twoTransmissions(book, afterCONNECT[beforeCONNECT:], "example.com:443", "CONNECT after a failed refresh"); err != nil {
+		return err
 	}
 	// The breaker is now open for 30 s (threshold 1). Requests with the held
 	// service ticket are still served at once.
@@ -1120,7 +1184,7 @@ func runPromiseBreaker10HeldTicket(ctx context.Context, cc *CaseContext) error {
 			continue
 		}
 		getIndex++
-		if _, err := verifyNegotiateHeader(k, r.Joined("Proxy-Authorization"), fmt.Sprintf("GET %d after KDC outage", getIndex)); err != nil {
+		if _, err := book.read(r.Joined("Proxy-Authorization"), fmt.Sprintf("GET %d after KDC outage", getIndex)); err != nil {
 			return err
 		}
 	}
@@ -1227,35 +1291,48 @@ func runPromiseBreaker6IdleSilence(ctx context.Context, cc *CaseContext) error {
 // ---------------------------------------------------------------------------
 // FEAT-RULE-34 / BREAKER-6 (e), (f) (B7)
 
-func promiseWaitTGTReplacement(ctx context.Context, k *env.KDC, relay *env.KDCProxy, baseASGranted, baseRenewGranted, baseServiceGranted int, what string, timeout time.Duration) error {
-	return promiseWaitFor(ctx, timeout, what, func() (bool, error) {
-		if relay == nil {
-			return false, errors.New("no KDC relay to observe replacement")
-		}
-		replaced := relay.ASGranted() > baseASGranted || relay.RenewGranted() > baseRenewGranted
-		served := relay.ServiceGranted() > baseServiceGranted
-		return replaced && served, nil
-	})
+// promiseGrants is what the KDC has granted through a relay.
+type promiseGrants struct {
+	tgts, services int
+	asked          int // messages for a TGT
 }
 
+// askedTGT counts the messages that ask for a TGT, by a login or by a renewal.
+func askedTGT(relay *env.KDCProxy) int { return relay.DistinctASRequests() + relay.RenewRequests() }
+
+func promiseGranted(relay *env.KDCProxy) promiseGrants {
+	return promiseGrants{relay.ASGranted() + relay.RenewGranted(), relay.ServiceGranted(), askedTGT(relay)}
+}
+
+// promiseWaitReplacement waits for a new TGT, by a login or by a renewal, and
+// for a new service ticket.
+func promiseWaitReplacement(ctx context.Context, relay *env.KDCProxy, before promiseGrants, since time.Time, what string) error {
+	tried := func() bool { return askedTGT(relay) > before.asked }
+	err := newTicketGranted(ctx, relay, since, 5*time.Second, what, tried, func() bool {
+		now := promiseGranted(relay)
+		return now.tgts > before.tgts && now.services > before.services
+	})
+	if err != nil {
+		now := promiseGranted(relay)
+		return fmt.Errorf("%w; since the request the KDC granted %d TGT(s) and %d service ticket(s)", err, now.tgts-before.tgts, now.services-before.services)
+	}
+	return nil
+}
+
+// runPromiseBreaker6RefreshEarly has two proxies. The KDC answers the refresh
+// of the first one, which must replace both tickets. Then the KDC falls
+// silent, and the second one must forward a request with the held ticket. It
+// may give up on its refresh, and a next one is allowed only after C, so the
+// second proxy cannot show a replacement as well.
 func runPromiseBreaker6RefreshEarly(ctx context.Context, cc *CaseContext) error {
 	const lifetime = 36 * time.Second
 	const serviceDelay = 24 * time.Second
-	k, err := env.StartKDCWithOptions(ctx, env.KDCOptions{TicketLifetime: lifetime})
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{TicketLifetime: lifetime})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
-	relay, err := k.Script(env.KDCProxyOptions{})
-	if err != nil {
-		return err
-	}
 	defer relay.Close()
-	up, err := StartRecordingUpstream()
-	if err != nil {
-		return err
-	}
-	defer up.Close()
 	pw, err := copyPasswordFile(k, k.Password+"\n", 0o600)
 	if err != nil {
 		return err
@@ -1265,95 +1342,103 @@ func runPromiseBreaker6RefreshEarly(ctx context.Context, cc *CaseContext) error 
 	// stop using a ticket a sixth early; the service ticket must still be held
 	// at the request after 5/6 of the TGT lifetime.
 	if err := breakerKadmin(ctx, k, "modprinc -allow_tix "+k.SPN); err != nil {
-		return fmt.Errorf("disallow service ticket for the first request: %w", err)
+		return notMeasured("disallow service ticket for the first request: %w", err)
 	}
-	p, err := promiseStartProxy(ctx, cc, k, up.Addr, "-password-file", pw)
-	if err != nil {
-		return err
+	type side struct {
+		name string
+		up   *RecordingUpstream
+		p    *env.Proxy
 	}
-	defer p.Stop()
-	m, tTGT, err := promiseRequest(p.Addr, testGET, 10*time.Second)
-	if err != nil {
-		return fmt.Errorf("TGT-only first request: %w", err)
+	answered, silent := &side{name: "KDC that answers"}, &side{name: "silent KDC"}
+	for _, s := range []*side{answered, silent} {
+		if s.up, err = StartRecordingUpstream(); err != nil {
+			return err
+		}
+		defer s.up.Close()
+		if s.p, err = promiseStartProxy(ctx, cc, k, s.up.Addr, "-password-file", pw); err != nil {
+			return err
+		}
+		defer s.p.Stop()
 	}
-	if err := breakerRefusal(m, up, 0, "TGT-only first request"); err != nil {
-		return err
+	// Both TGTs are asked for within a moment, so one clock serves for both.
+	first := time.Now()
+	var last time.Time
+	for _, s := range []*side{answered, silent} {
+		before := promiseGranted(relay)
+		var m *Message
+		if m, last, err = promiseRequest(s.p.Addr, testGET, 10*time.Second); err != nil {
+			return fmt.Errorf("TGT-only first request: %w", err)
+		}
+		if err := breakerRefusal(m, s.up, 0, "TGT-only first request"); err != nil {
+			return err
+		}
+		if promiseGranted(relay).tgts == before.tgts {
+			return notMeasured("the first request did not get a TGT")
+		}
 	}
-	if relay.ASGranted() < 1 {
-		return errors.New("first request did not obtain a granted TGT at the relay KDC")
+	if d := last.Sub(first); d > time.Second {
+		return notMeasured("the two first requests took %s, want both TGTs at the same time", d.Round(time.Millisecond))
 	}
+	// 2 s before the end of the older TGT, everything after 5/6 must be over.
+	inTime := provablyEarly(first.Add(lifetime - 2*time.Second))
 	if err := breakerKadmin(ctx, k, "modprinc +allow_tix "+k.SPN); err != nil {
-		return fmt.Errorf("allow service ticket: %w", err)
+		return notMeasured("allow service ticket: %w", err)
 	}
-	if err := sleepCtx(ctx, time.Until(tTGT.Add(serviceDelay))); err != nil {
+	if err := sleepCtx(ctx, time.Until(last.Add(serviceDelay))); err != nil {
 		return err
 	}
-	m, _, err = promiseRequest(p.Addr, testGET, 10*time.Second)
-	if err != nil {
-		return fmt.Errorf("service-ticket request: %w", err)
+	for _, s := range []*side{answered, silent} {
+		before := promiseGranted(relay)
+		m, _, err := promiseRequest(s.p.Addr, testGET, 10*time.Second)
+		if err != nil {
+			return fmt.Errorf("service-ticket request: %w", err)
+		}
+		if err := breakerSuccess(m, s.up, 1, "service-ticket request"); err != nil {
+			return err
+		}
+		if promiseGranted(relay).services == before.services {
+			return notMeasured("the service-ticket request did not get a service ticket")
+		}
 	}
-	if err := breakerSuccess(m, up, 1, "service-ticket request"); err != nil {
+	if err := sleepCtx(ctx, time.Until(last.Add(lifetime*5/6+time.Second))); err != nil {
 		return err
 	}
-	reqs := up.Requests()
-	if len(reqs) < 1 {
-		return errors.New("service-ticket request did not reach upstream")
+	forward := func(s *side) error {
+		label := "request past 5/6, " + s.name
+		// At once, with the tolerance. A longer wait would run into the end of
+		// the ticket.
+		m, _, err := promiseRequest(s.p.Addr, testGET, 2*time.Second)
+		if err != nil {
+			return fmt.Errorf("%s: not forwarded beside the refresh: %w", label, err)
+		}
+		if err := breakerSuccess(m, s.up, 2, label); err != nil {
+			return err
+		}
+		book := newTokenBook(k)
+		for i, r := range s.up.Requests() {
+			if _, err := book.read(r.Joined("Proxy-Authorization"), fmt.Sprintf("%s: request %d", s.name, i+1)); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	if _, err := verifyNegotiateHeader(k, reqs[0].Joined("Proxy-Authorization"), "service-ticket request"); err != nil {
+	before, since := promiseGranted(relay), time.Now()
+	if err := forward(answered); err != nil {
+		return inTime(err)
+	}
+	if err := inTime(errors.New("the request past 5/6")); isNotMeasured(err) {
 		return err
 	}
-	if relay.ServiceGranted() < 1 {
-		return errors.New("service-ticket request did not obtain a granted service ticket at the relay KDC")
-	}
-	baseASGranted := relay.ASGranted()
-	baseRenew := relay.RenewGranted()
-	baseService := relay.ServiceGranted()
-	if err := sleepCtx(ctx, time.Until(tTGT.Add(lifetime*5/6+time.Second))); err != nil {
+	if err := promiseWaitReplacement(ctx, relay, before, since, "new TGT and new service ticket after the request past 5/6"); err != nil {
 		return err
 	}
 	resume, err := promiseFreezeKDC(k)
 	if err != nil {
 		return err
 	}
-	resumed := false
-	defer func() {
-		if !resumed {
-			resume()
-		}
-	}()
-	t0 := time.Now()
-	m, _, err = promiseRequest(p.Addr, testGET, 5*time.Second)
-	if err != nil {
-		resume()
-		resumed = true
-		return fmt.Errorf("request past 5/6 with slow KDC was not forwarded before the KDC answered: %w", err)
-	}
-	elapsed := time.Since(t0)
-	if err := breakerSuccess(m, up, 2, "request past 5/6 with slow KDC"); err != nil {
-		resume()
-		resumed = true
-		return err
-	}
-	if elapsed > 3*time.Second {
-		resume()
-		resumed = true
-		return fmt.Errorf("request past 5/6 took %s while the KDC was held, want forwarded at once from the held service ticket before the KDC answers", elapsed.Round(time.Millisecond))
-	}
-	reqs = up.Requests()
-	if len(reqs) < 2 {
-		return errors.New("request past 5/6 did not reach upstream")
-	}
-	if _, err := verifyNegotiateHeader(k, reqs[1].Joined("Proxy-Authorization"), "request past 5/6 with slow KDC"); err != nil {
-		resume()
-		resumed = true
-		return err
-	}
-	resume()
-	resumed = true
-	if err := promiseWaitTGTReplacement(ctx, k, relay, baseASGranted, baseRenew, baseService,
-		"new TGT and new service ticket after the request past 5/6", 8*time.Second); err != nil {
-		return fmt.Errorf("%w; relay counts AS granted %d->%d, renewal granted %d->%d, service granted %d->%d",
-			err, baseASGranted, relay.ASGranted(), baseRenew, relay.RenewGranted(), baseService, relay.ServiceGranted())
+	defer resume()
+	if err := forward(silent); err != nil {
+		return inTime(err)
 	}
 	return nil
 }
@@ -1391,13 +1476,12 @@ func runPromiseBreaker6DeclinedRenewal(ctx context.Context, cc *CaseContext) err
 	if err := breakerSuccess(m, up, 1, "first request"); err != nil {
 		return err
 	}
-	baseASGranted := relay.ASGranted()
-	baseRenew := relay.RenewGranted()
-	baseService := relay.ServiceGranted()
+	before := promiseGranted(relay)
 	baseRenewReq := relay.RenewRequests()
 	if err := sleepCtx(ctx, time.Until(tResp.Add(lifetime*5/6+time.Second))); err != nil {
 		return err
 	}
+	since := time.Now()
 	m, _, err = promiseRequest(p.Addr, testGET, 10*time.Second)
 	if err != nil {
 		return fmt.Errorf("request past 5/6 with declined renewal: %w", err)
@@ -1408,15 +1492,8 @@ func runPromiseBreaker6DeclinedRenewal(ctx context.Context, cc *CaseContext) err
 	// No new request is sent: a login that follows a declined renewal must be
 	// part of the same attempt, and a granted TGT then asks for the service
 	// ticket.
-	err = promiseWaitTGTReplacement(ctx, k, relay, baseASGranted, baseRenew, baseService,
-		"granted replacement TGT and service ticket after declined renewal", 8*time.Second)
-	if err != nil {
-		if relay.RenewRequests() > baseRenewReq {
-			return fmt.Errorf("KDC declined the renewal (error 12) seen by the relay, but no granted login and service ticket followed in the same attempt: AS granted %d->%d, renewal granted %d->%d, service granted %d->%d (renew requests +%d)",
-				baseASGranted, relay.ASGranted(), baseRenew, relay.RenewGranted(), baseService, relay.ServiceGranted(), relay.RenewRequests()-baseRenewReq)
-		}
-		return fmt.Errorf("TGT was not replaced after the request past 5/6: AS granted %d->%d, renewal granted %d->%d, service granted %d->%d",
-			baseASGranted, relay.ASGranted(), baseRenew, relay.RenewGranted(), baseService, relay.ServiceGranted())
+	if err := promiseWaitReplacement(ctx, relay, before, since, "new TGT and new service ticket in the attempt whose renewal is declined"); err != nil {
+		return fmt.Errorf("%w; the KDC declined %d renewal(s) with error 12", err, relay.RenewRequests()-baseRenewReq)
 	}
 	return nil
 }
@@ -1457,14 +1534,13 @@ func runPromiseBreaker6ExpiredServiceTicket(ctx context.Context, cc *CaseContext
 	if err := breakerSuccess(m, up, 1, "first request"); err != nil {
 		return err
 	}
-	baseASGranted := relay.ASGranted()
-	baseRenew := relay.RenewGranted()
-	baseService := relay.ServiceGranted()
+	before := promiseGranted(relay)
 	if err := sleepCtx(ctx, time.Until(tResp.Add(lifetime*5/6+time.Second))); err != nil {
 		return err
 	}
 	// The service ticket (6 s) ended long ago; the TGT is past 5/6 but still
 	// usable. The ordinary attempt must renew or log in to replace the TGT.
+	since := time.Now()
 	m, _, err = promiseRequest(p.Addr, testGET, 10*time.Second)
 	if err != nil {
 		return fmt.Errorf("request after service ticket ended: %w", err)
@@ -1479,12 +1555,7 @@ func runPromiseBreaker6ExpiredServiceTicket(ctx context.Context, cc *CaseContext
 	if _, err := verifyNegotiateHeader(k, reqs[1].Joined("Proxy-Authorization"), "request after service ticket ended"); err != nil {
 		return fmt.Errorf("%w: the request was not forwarded with a usable new service ticket", err)
 	}
-	if err := promiseWaitTGTReplacement(ctx, k, relay, baseASGranted, baseRenew, baseService,
-		"new TGT and service ticket in the ordinary attempt after the service ticket ended", 5*time.Second); err != nil {
-		return fmt.Errorf("%w: the ordinary attempt got a service ticket without replacing the TGT (AS granted %d->%d, renewal granted %d->%d, service granted %d->%d)",
-			err, baseASGranted, relay.ASGranted(), baseRenew, relay.RenewGranted(), baseService, relay.ServiceGranted())
-	}
-	return nil
+	return promiseWaitReplacement(ctx, relay, before, since, "new TGT and new service ticket in the ordinary attempt after the service ticket ended")
 }
 
 // ---------------------------------------------------------------------------
@@ -1493,11 +1564,12 @@ func runPromiseBreaker6ExpiredServiceTicket(ctx context.Context, cc *CaseContext
 func runPromiseBreaker8MissingFile(ctx context.Context, cc *CaseContext) error {
 	const threshold = 2
 	const cooldown = 10 * time.Second
-	k, err := startFreshKDC(ctx)
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -1518,6 +1590,9 @@ func runPromiseBreaker8MissingFile(ctx context.Context, cc *CaseContext) error {
 	if err := os.Remove(pw); err != nil {
 		return err
 	}
+	if err := sleepCtx(ctx, fileSettled); err != nil {
+		return err
+	}
 	for i := 0; i < threshold+3; i++ {
 		m, _, err := promiseRequest(p.Addr, testGET, 8*time.Second)
 		if err != nil {
@@ -1526,6 +1601,11 @@ func runPromiseBreaker8MissingFile(ctx context.Context, cc *CaseContext) error {
 		if err := breakerRefusal(m, up, 0, fmt.Sprintf("missing-file request %d", i+1)); err != nil {
 			return err
 		}
+	}
+	// A login is barred while the value is missing, so each attempt is a void
+	// and sends nothing, not even an AS request without a proof.
+	if err := silentKDC(ctx, relay, kdcCount{}, "requests while the password file is missing"); err != nil {
+		return err
 	}
 	if err := promiseWritePassword(pw, k.Password+"\n"); err != nil {
 		return err
@@ -1552,7 +1632,7 @@ func runPromiseBreaker8MissingFile(ctx context.Context, cc *CaseContext) error {
 
 func runPromiseBreaker16RefreshLimit(ctx context.Context, cc *CaseContext) error {
 	const cooldown = 8 * time.Second
-	const burst = 8
+	const burst = 5
 	k, err := startFreshKDC(ctx)
 	if err != nil {
 		return err
@@ -1597,8 +1677,22 @@ func runPromiseBreaker16RefreshLimit(ctx context.Context, cc *CaseContext) error
 	baseASGranted := relay.ASGranted()
 	baseTGS := relay.DistinctTGSRequests()
 	baseService := relay.ServiceGranted()
+	// Within 1 s of the end of the login nothing is decided for a 407.
+	if err := sleepCtx(ctx, attemptSettled); err != nil {
+		return err
+	}
 	challenge.Store(true)
-	sendChallenge := func(label string) (time.Time, error) {
+	book := newTokenBook(k)
+	first, err := book.read(up.Requests()[0].Joined("Proxy-Authorization"), "initial GET")
+	if err != nil {
+		return err
+	}
+	held := first.Ticket
+	// sendChallenge sends a CONNECT that meets two 407s. If the first one causes
+	// a refresh, the CONNECT is in it, and its second token must be made from
+	// the new ticket. Every other token must be made from the held ticket.
+	sendChallenge := func(label string, refresh bool) (time.Time, error) {
+		start := time.Now()
 		before := len(up.Requests())
 		m, done, err := promiseRequest(p.Addr, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", 10*time.Second)
 		if err != nil {
@@ -1608,25 +1702,24 @@ func runPromiseBreaker16RefreshLimit(ctx context.Context, cc *CaseContext) error
 			return done, err
 		}
 		reqs := up.Requests()
-		var connects []*Message
-		for _, r := range reqs[before:] {
-			if r.Method == "CONNECT" {
-				connects = append(connects, r)
+		tokens, err := twoTransmissions(book, reqs[before:], "example.com:443", label)
+		if err != nil {
+			return done, err
+		}
+		if tokens[0].Ticket != held {
+			return done, fmt.Errorf("%s: the first token was not made from the ticket that the KDC granted last", label)
+		}
+		switch renewed := tokens[1].Ticket != held; {
+		case refresh && !renewed:
+			err := fmt.Errorf("%s: the second token was made from the old ticket, want the one that the refresh got", label)
+			if slow := relay.SlowestAnswer(start); slow > quickKDC {
+				return done, notMeasured("%w; the KDC took %s, and the proxy may give up on a slow one", err, slow.Round(time.Millisecond))
 			}
+			return done, err
+		case !refresh && renewed:
+			return done, fmt.Errorf("%s: the second token was made from another ticket, want the held one", label)
 		}
-		if len(connects) != 2 {
-			return done, fmt.Errorf("%s reached upstream %d time(s), want 2 (first try and one second try)", label, len(connects))
-		}
-		t1 := connects[0].Joined("Proxy-Authorization")
-		t2 := connects[1].Joined("Proxy-Authorization")
-		if t1 == t2 {
-			return done, fmt.Errorf("%s reused its token on the second try", label)
-		}
-		for i, tok := range []string{t1, t2} {
-			if _, err := verifyNegotiateHeader(k, tok, fmt.Sprintf("%s token %d", label, i+1)); err != nil {
-				return done, err
-			}
-		}
+		held = tokens[1].Ticket
 		return done, nil
 	}
 	checkNoLogin := func(label string) error {
@@ -1637,8 +1730,9 @@ func runPromiseBreaker16RefreshLimit(ctx context.Context, cc *CaseContext) error
 		return nil
 	}
 	waitRefresh := func(label string, prevTGS, prevService int) error {
-		if err := promiseWaitFor(ctx, 3*time.Second, label, func() (bool, error) {
-			return relay.DistinctTGSRequests() > prevTGS && relay.ServiceGranted() > prevService, nil
+		tried := func() bool { return relay.DistinctTGSRequests() > prevTGS }
+		if err := newTicketGranted(ctx, relay, time.Now(), 3*time.Second, label, tried, func() bool {
+			return relay.DistinctTGSRequests() > prevTGS && relay.ServiceGranted() > prevService
 		}); err != nil {
 			return fmt.Errorf("%w; a proxy that does not refresh after a 407 is caught here (distinct TGS %d->%d, service granted %d->%d)",
 				err, prevTGS, relay.DistinctTGSRequests(), prevService, relay.ServiceGranted())
@@ -1655,7 +1749,8 @@ func runPromiseBreaker16RefreshLimit(ctx context.Context, cc *CaseContext) error
 		return nil
 	}
 	// The first challenged CONNECT alone opens the first cooldown window.
-	tFirstDone, err := sendChallenge("first challenged CONNECT")
+	tFirst := time.Now()
+	tFirstDone, err := sendChallenge("first challenged CONNECT", true)
 	if err != nil {
 		return err
 	}
@@ -1667,30 +1762,28 @@ func runPromiseBreaker16RefreshLimit(ctx context.Context, cc *CaseContext) error
 	}
 	baseTGS1 := relay.DistinctTGSRequests()
 	baseService1 := relay.ServiceGranted()
-	// Further challenged CONNECTs follow one after the other while they still
-	// start inside the same cooldown; measure the times before judging.
-	insideCutoff := tFirstDone.Add(cooldown - 3*time.Second)
-	insideStart := time.Now()
-	insideSent := 0
-	for i := 1; i < burst; i++ {
-		if !time.Now().Before(insideCutoff) {
-			break
+	// Further challenged CONNECTs follow, the last of them shortly before the
+	// last moment that is provably too early for a refresh. The first refresh
+	// cannot have ended before its CONNECT was sent.
+	tooEarly := provablyEarly(tFirst.Add(cooldown - time.Second))
+	for i := 1; i <= burst; i++ {
+		label := fmt.Sprintf("challenged CONNECT %d inside the cooldown", i)
+		if i == burst {
+			label = "challenged CONNECT near the end of the cooldown"
+			if err := sleepCtx(ctx, time.Until(tFirst.Add(cooldown-time.Second-probeRoom))); err != nil {
+				return err
+			}
 		}
-		if _, err := sendChallenge(fmt.Sprintf("challenged CONNECT %d inside cooldown", i+1)); err != nil {
+		if _, err := sendChallenge(label, false); err != nil {
+			return tooEarly(err)
+		}
+		if err := sleepCtx(ctx, 100*time.Millisecond); err != nil {
 			return err
 		}
-		insideSent++
-	}
-	insideTaken := time.Since(insideStart)
-	if insideSent == 0 {
-		return fmt.Errorf("test timing: no further challenged CONNECT started inside cooldown=%s", cooldown)
-	}
-	if err := sleepCtx(ctx, 150*time.Millisecond); err != nil {
-		return err
-	}
-	if relay.DistinctTGSRequests() != baseTGS1 || relay.ServiceGranted() != baseService1 {
-		return fmt.Errorf("%d further challenged CONNECTs in %s inside -cb-timeout=%s started another refresh (distinct TGS %d->%d, service granted %d->%d), want no refresh inside the cooldown",
-			insideSent, insideTaken.Round(time.Millisecond), cooldown, baseTGS1, relay.DistinctTGSRequests(), baseService1, relay.ServiceGranted())
+		if relay.DistinctTGSRequests() != baseTGS1 || relay.ServiceGranted() != baseService1 {
+			return tooEarly(fmt.Errorf("%s: another refresh inside -cb-timeout=%s (distinct TGS %d->%d, service granted %d->%d), want none",
+				label, cooldown, baseTGS1, relay.DistinctTGSRequests(), baseService1, relay.ServiceGranted()))
+		}
 	}
 	if err := checkNoLogin("challenged CONNECTs inside cooldown"); err != nil {
 		return err
@@ -1704,7 +1797,7 @@ func runPromiseBreaker16RefreshLimit(ctx context.Context, cc *CaseContext) error
 	}
 	baseTGS2 := relay.DistinctTGSRequests()
 	baseService2 := relay.ServiceGranted()
-	if _, err := sendChallenge("challenged CONNECT after cooldown"); err != nil {
+	if _, err := sendChallenge("challenged CONNECT after cooldown", true); err != nil {
 		return err
 	}
 	if err := waitRefresh("challenged CONNECT after cooldown", baseTGS2, baseService2); err != nil {
@@ -1759,7 +1852,12 @@ func runPromiseBreaker16ConnectRetry(ctx context.Context, cc *CaseContext) error
 	if len(reqs) == 0 {
 		return errors.New("initial GET did not reach upstream")
 	}
-	if _, err := verifyNegotiateHeader(k, reqs[0].Joined("Proxy-Authorization"), "initial GET"); err != nil {
+	book := newTokenBook(k)
+	if _, err := book.read(reqs[0].Joined("Proxy-Authorization"), "initial GET"); err != nil {
+		return err
+	}
+	// Within 1 s of the end of the login nothing is decided for a 407.
+	if err := sleepCtx(ctx, attemptSettled); err != nil {
 		return err
 	}
 	if err := promiseKillKDC(k); err != nil {
@@ -1778,25 +1876,60 @@ func runPromiseBreaker16ConnectRetry(ctx context.Context, cc *CaseContext) error
 		return errors.New("CONNECT meeting a 407 did not attempt a refresh at the relay before its second try")
 	}
 	after := up.Requests()
-	connectReqs := make([]*Message, 0, 2)
-	for _, r := range after[baseReqs:] {
-		if r.Method == "CONNECT" {
-			connectReqs = append(connectReqs, r)
-		}
-	}
-	if len(connectReqs) != 2 {
-		return fmt.Errorf("CONNECT whose refresh failed reached upstream %d time(s), want 2 (a second try with a new token from the held service ticket)", len(connectReqs))
-	}
-	t1 := connectReqs[0].Joined("Proxy-Authorization")
-	t2 := connectReqs[1].Joined("Proxy-Authorization")
-	if t1 == t2 {
-		return errors.New("CONNECT retry after a failed refresh reused the first token; want a new authenticator from the held ticket")
-	}
-	if _, err := verifyNegotiateHeader(k, t1, "CONNECT first transmission"); err != nil {
+	_, err = twoTransmissions(book, after[baseReqs:], "example.com:443", "CONNECT whose refresh failed")
+	return err
+}
+
+// runPromiseBreaker8Unreached closes the port of the KDC, so that a login finds
+// nobody there. That is a failure that counts (BREAKER-8), and with a threshold
+// of 1 it opens the breaker. Then a KDC is there again, on the same port.
+func runPromiseBreaker8Unreached(ctx context.Context, cc *CaseContext) error {
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
+	if err != nil {
 		return err
 	}
-	if _, err := verifyNegotiateHeader(k, t2, "CONNECT second transmission"); err != nil {
+	defer k.Stop()
+	defer func() { relay.Close() }()
+	up, err := StartRecordingUpstream()
+	if err != nil {
 		return err
+	}
+	defer up.Close()
+	// The attempt may last L = 30 s, and the breaker is open from its end.
+	p, err := promiseStartProxy(ctx, cc, k, up.Addr, "-cb-threshold", "1", "-cb-timeout", "60s")
+	if err != nil {
+		return err
+	}
+	defer p.Stop()
+	port := relay.Port()
+	relay.Close()
+	release, err := env.HoldPort(port)
+	if err != nil {
+		return notMeasured("the port of the KDC could not be kept closed: %w", err)
+	}
+	defer release()
+	m, _, err := promiseRequest(p.Addr, testGET, promiseAttemptTimeout)
+	if err != nil {
+		return fmt.Errorf("no KDC at the port: %w", err)
+	}
+	if m.StatusCode < 500 {
+		return fmt.Errorf("no KDC at the port: status %d, want a refusal", m.StatusCode)
+	}
+	release()
+	again, err := k.ScriptOn(port, env.KDCProxyOptions{})
+	if err != nil {
+		return notMeasured("the KDC could not come back to its port: %w", err)
+	}
+	relay = again
+	m, _, err = promiseRequest(p.Addr, testGET, promiseAttemptTimeout)
+	if err != nil {
+		return fmt.Errorf("next request, KDC there again: %w", err)
+	}
+	if n := relay.DistinctASRequests(); n != 0 || m.StatusCode < 500 {
+		return fmt.Errorf("next request: status %d with %d AS requests, want a refusal by the open breaker: a KDC that nobody reached is a failure too", m.StatusCode, n)
+	}
+	if n := up.Connections(); n != 0 {
+		return fmt.Errorf("%d connections went upstream without a ticket", n)
 	}
 	return nil
 }
@@ -1841,12 +1974,22 @@ func runPromiseBreaker16POST407(ctx context.Context, cc *CaseContext) error {
 	if err := breakerSuccess(m, up, 1, "initial GET"); err != nil {
 		return err
 	}
+	book := newTokenBook(k)
+	first, err := book.read(up.Requests()[0].Joined("Proxy-Authorization"), "initial GET")
+	if err != nil {
+		return err
+	}
 	baseDistinctAS := relay.DistinctASRequests()
 	baseASGranted := relay.ASGranted()
 	baseTGS := relay.DistinctTGSRequests()
 	baseService := relay.ServiceGranted()
 	baseReqs := len(up.Requests())
+	// Within 1 s of the end of the login nothing is decided for a 407.
+	if err := sleepCtx(ctx, attemptSettled); err != nil {
+		return err
+	}
 	challenged.Store(true)
+	tPost := time.Now()
 	const body = "post-body-407"
 	postReq := fmt.Sprintf("POST http://example.com/post HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
 	m, _, err = promiseRequest(p.Addr, postReq, 10*time.Second)
@@ -1869,8 +2012,9 @@ func runPromiseBreaker16POST407(ctx context.Context, cc *CaseContext) error {
 	if posts != 1 {
 		return fmt.Errorf("POST meeting a 407 reached upstream %d time(s), want exactly 1 (non-CONNECT requests are never retried)", posts)
 	}
-	if err := promiseWaitFor(ctx, 3*time.Second, "refresh at relay after POST 407", func() (bool, error) {
-		return relay.DistinctTGSRequests() > baseTGS && relay.ServiceGranted() > baseService, nil
+	tried := func() bool { return relay.DistinctTGSRequests() > baseTGS }
+	if err := newTicketGranted(ctx, relay, tPost, 3*time.Second, "refresh at relay after POST 407", tried, func() bool {
+		return relay.DistinctTGSRequests() > baseTGS && relay.ServiceGranted() > baseService
 	}); err != nil {
 		return fmt.Errorf("%w; a proxy that does not refresh after a POST 407 is caught here (distinct TGS %d->%d, service granted %d->%d)",
 			err, baseTGS, relay.DistinctTGSRequests(), baseService, relay.ServiceGranted())
@@ -1888,6 +2032,24 @@ func runPromiseBreaker16POST407(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("POST meeting a 407 caused a login while the TGT was good (distinct AS %d->%d, AS granted %d->%d)",
 			baseDistinctAS, relay.DistinctASRequests(), baseASGranted, relay.ASGranted())
 	}
+	// The new ticket replaces the old one. 1 s after the end of the refresh that
+	// is certain.
+	if err := sleepCtx(ctx, time.Second); err != nil {
+		return err
+	}
+	if m, _, err = promiseRequest(p.Addr, testGET, 10*time.Second); err != nil {
+		return fmt.Errorf("GET after the refresh: %w", err)
+	}
+	if err := breakerSuccess(m, up, baseReqs+2, "GET after the refresh"); err != nil {
+		return err
+	}
+	last, err := book.read(up.Requests()[baseReqs+1].Joined("Proxy-Authorization"), "GET after the refresh")
+	if err != nil {
+		return err
+	}
+	if last.Ticket == first.Ticket {
+		return errors.New("GET after the refresh: the token was made from the old ticket, want the one that the refresh got")
+	}
 	return nil
 }
 func init() {
@@ -1900,6 +2062,16 @@ func init() {
 		ID: "rule-breaker-2-silent-deadline", Catalogue: "FEAT-RULE-30", Parallel: true,
 		Catches: "leaves a silent-KDC request or a late joiner unanswered past L=30s, or sends a TGS request for it",
 		Run:     runPromiseBreaker2SilentDeadline,
+	})
+	registerCoded(CodedCase{
+		ID: "rule-breaker-3-abandoned-login", Catalogue: "FEAT-RULE-30", Parallel: true,
+		Catches: "ends a login when its client leaves, or makes a second proof when the answer to the first one is lost",
+		Run:     runPromiseBreaker3AbandonedLogin,
+	})
+	registerCoded(CodedCase{
+		ID: "rule-breaker-8-unreached", Catalogue: "FEAT-RULE-12", Parallel: true,
+		Catches: "does not count an attempt that found no KDC at the port, so that the breaker stays closed",
+		Run:     runPromiseBreaker8Unreached,
 	})
 	registerCoded(CodedCase{
 		ID: "rule-breaker-15-alternating-pause", Catalogue: "FEAT-RULE-31", Parallel: true,

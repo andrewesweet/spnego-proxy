@@ -1,0 +1,416 @@
+{
+  "cases": [
+    "rule-*",
+    "auth-3-spn",
+    "auth-cached-ticket-*",
+    "auth-credential-body",
+    "auth-get-connect-tokens",
+    "auth-lockout-*",
+    "auth-non-preauth-retried",
+    "auth-password-file",
+    "auth-token-valid",
+    "breaker-*",
+    "errors-breaker-open-body",
+    "errors-credential-body",
+    "errors-negotiation-body",
+    "tunnel-4-get-connect-tokens"
+  ],
+  "not_applicable": {},
+  "variants": {
+    "": {},
+    "early-retire": {},
+    "host-upper": {},
+    "late-log": {},
+    "later-log": {},
+    "no-ack": {},
+    "no-ack-far": {},
+    "old-tgt": {},
+    "proof-copy": {},
+    "proof-first": {},
+    "quick-refresh": {},
+    "short-kdc": {},
+    "slow-kdc": {},
+    "slow-relay": {},
+    "udp-copy": {}
+  },
+  "faults": {
+    "abort-fin-direct": [
+      "rule-promise-tunnel-15-reset"
+    ],
+    "ask-missing": [
+      "rule-breaker-1-join-and-missing",
+      "rule-breaker-16-empty-password",
+      "rule-breaker-8-missing-file"
+    ],
+    "background": [
+      "rule-breaker-6-idle-silence"
+    ],
+    "bare": [
+      "rule-promise-tunnel-6-setup-timeout",
+      "rule-promise-tunnel-7-challenge-retry"
+    ],
+    "burst-retry": [
+      "rule-breaker-1-join-and-missing",
+      "rule-breaker-16-empty-password",
+      "rule-breaker-17-retired-tgt",
+      "rule-breaker-2-silent-deadline",
+      "rule-breaker-8-final-errors"
+    ],
+    "connect-no-refresh": [
+      "rule-breaker-10-held-ticket",
+      "rule-breaker-16-connect-retry",
+      "rule-breaker-16-refresh-limit"
+    ],
+    "count-accepted": [
+      "rule-breaker-15-accepted-refund"
+    ],
+    "count-held": [
+      "rule-promise-tunnel-20-log-line"
+    ],
+    "count-missing": [
+      "rule-breaker-16-empty-password",
+      "rule-breaker-8-missing-file"
+    ],
+    "count-refusals": [
+      "rule-breaker-8-refusals-count",
+      "rule-breaker-9-events",
+      "rule-breaker-9-failed-probe"
+    ],
+    "cut-end": [
+      "rule-promise-tunnel-15-reset",
+      "rule-promise-tunnel-16-discard",
+      "rule-promise-tunnel-16-idle",
+      "rule-promise-tunnel-16-progress"
+    ],
+    "cut-fin": [
+      "rule-tunnel-9-refusal-cut"
+    ],
+    "deadline-fin": [
+      "rule-promise-tunnel-17-drain-reset"
+    ],
+    "decline": [
+      "rule-promise-tunnel-6-setup-timeout",
+      "rule-promise-tunnel-7-challenge-retry"
+    ],
+    "drop-members": [
+      "rule-promise-tunnel-9-passed-refusal"
+    ],
+    "drop-ticket": [
+      "rule-breaker-10-held-ticket",
+      "rule-breaker-16-connect-retry",
+      "rule-breaker-16-refresh-limit"
+    ],
+    "early-bytes": [
+      "rule-tunnel-8-refusal-last"
+    ],
+    "early-write-cut": [
+      "rule-promise-tunnel-16-blocked",
+      "rule-promise-tunnel-16-discard"
+    ],
+    "edit-clears": [
+      "rule-breaker-15-accepted-refund",
+      "rule-breaker-15-alternating-pause"
+    ],
+    "empty-body": [
+      "rule-promise-tunnel-9-passed-refusal",
+      "rule-tunnel-8-refusal-last",
+      "rule-tunnel-9-refusal-cut"
+    ],
+    "end-early": [
+      "rule-tunnel-14-tls12-client-end"
+    ],
+    "first-fin": [
+      "rule-tunnel-14-tls12-client-end"
+    ],
+    "flag-limits": [
+      "breaker-cli-boundaries",
+      "rule-breaker-15-flag-defaults",
+      "rule-breaker-15-flag-range"
+    ],
+    "half-free": [
+      "rule-promise-tunnel-19-max-conns-half"
+    ],
+    "half-open": [
+      "rule-breaker-9-events",
+      "rule-breaker-9-failed-probe"
+    ],
+    "half-refresh": [
+      "rule-breaker-16-refresh-limit"
+    ],
+    "hoard": [
+      "rule-promise-tunnel-16-blocked"
+    ],
+    "idle-free": [
+      "rule-promise-tunnel-19-max-conns-half"
+    ],
+    "idle-up-only": [
+      "rule-promise-tunnel-16-progress"
+    ],
+    "inject": [
+      "rule-tunnel-15-abort"
+    ],
+    "keep-far": [
+      "rule-tunnel-15-abort",
+      "rule-tunnel-18-reset-before-answer"
+    ],
+    "keep-hop": [
+      "rule-promise-tunnel-9-passed-refusal"
+    ],
+    "keep-retired": [
+      "rule-breaker-17-retired-tgt"
+    ],
+    "last-member": [
+      "rule-promise-tunnel-6-setup-timeout",
+      "rule-promise-tunnel-7-challenge-retry",
+      "rule-promise-tunnel-9-passed-refusal",
+      "rule-tunnel-20-unusable-407",
+      "rule-tunnel-21-reset-classification",
+      "rule-tunnel-22-interim-103",
+      "rule-tunnel-5-unusable-connect-answer",
+      "rule-tunnel-6-connect-answer-cause"
+    ],
+    "late-room": [
+      "rule-promise-tunnel-16-discard"
+    ],
+    "line-end": [
+      "auth-password-file"
+    ],
+    "log-payload": [
+      "rule-promise-tunnel-20-log-line"
+    ],
+    "log-token": [
+      "rule-promise-tunnel-20-log-line"
+    ],
+    "log-token-escaped": [
+      "rule-promise-tunnel-20-log-line"
+    ],
+    "log-twice": [
+      "rule-promise-tunnel-20-log-line"
+    ],
+    "long-length": [
+      "rule-promise-tunnel-6-setup-timeout",
+      "rule-promise-tunnel-7-challenge-retry",
+      "rule-promise-tunnel-9-passed-refusal",
+      "rule-tunnel-2-content-declared",
+      "rule-tunnel-20-unusable-407",
+      "rule-tunnel-21-reset-classification",
+      "rule-tunnel-22-interim-103",
+      "rule-tunnel-5-unusable-connect-answer",
+      "rule-tunnel-6-connect-answer-cause"
+    ],
+    "loose-length": [
+      "rule-tunnel-20-unusable-407"
+    ],
+    "lose-held": [
+      "rule-promise-tunnel-15-reset"
+    ],
+    "lost-retry": [
+      "rule-promise-tunnel-6-setup-timeout",
+      "rule-promise-tunnel-7-challenge-retry",
+      "rule-tunnel-21-reset-classification",
+      "rule-tunnel-6-connect-answer-cause"
+    ],
+    "minus-drain": [
+      "rule-promise-tunnel-17-drain-reset"
+    ],
+    "miss-abort": [
+      "rule-promise-tunnel-15-reset"
+    ],
+    "mute": [
+      "rule-promise-tunnel-9-passed-refusal"
+    ],
+    "no-commit": [
+      "rule-tunnel-15-abort"
+    ],
+    "no-cut-limit": [
+      "rule-promise-tunnel-15-reset",
+      "rule-promise-tunnel-16-blocked"
+    ],
+    "no-dial-time": [
+      "rule-promise-tunnel-6-setup-timeout"
+    ],
+    "no-drain": [
+      "rule-tunnel-8-refusal-last"
+    ],
+    "no-log": [
+      "rule-promise-tunnel-20-log-line"
+    ],
+    "no-proof-limit": [
+      "rule-breaker-15-accepted-refund",
+      "rule-breaker-15-alternating-pause",
+      "rule-breaker-15-lost-answers"
+    ],
+    "no-refresh": [
+      "auth-cached-ticket-refresh",
+      "rule-breaker-10-held-ticket",
+      "rule-breaker-16-connect-retry",
+      "rule-breaker-16-post-407",
+      "rule-breaker-16-refresh-limit",
+      "rule-breaker-6-declined-renewal",
+      "rule-breaker-6-refresh-early"
+    ],
+    "no-setup": [
+      "rule-promise-tunnel-6-setup-timeout"
+    ],
+    "no-ticket-again": [
+      "rule-promise-tunnel-7-challenge-retry"
+    ],
+    "nothing": [
+      "rule-promise-tunnel-4-fresh-upstream",
+      "rule-promise-tunnel-6-setup-timeout",
+      "rule-promise-tunnel-7-challenge-retry",
+      "rule-tunnel-14-tls12-client-end",
+      "rule-tunnel-17-stop-connect",
+      "rule-tunnel-18-no-reuse",
+      "rule-tunnel-19-agreement-bad-cl",
+      "rule-tunnel-22-interim-103",
+      "rule-tunnel-23-late-client-data-tls12"
+    ],
+    "old-service": [
+      "rule-breaker-16-post-407",
+      "rule-breaker-16-refresh-limit"
+    ],
+    "old-tgt": [
+      "auth-cached-ticket-refresh",
+      "rule-breaker-6-declined-renewal",
+      "rule-breaker-6-expired-service-ticket",
+      "rule-breaker-6-refresh-early"
+    ],
+    "one-loop": [
+      "rule-promise-tunnel-16-blocked"
+    ],
+    "one-more-proof": [
+      "rule-breaker-15-accepted-refund",
+      "rule-breaker-15-alternating-pause",
+      "rule-breaker-15-lost-answers"
+    ],
+    "other-target": [
+      "rule-promise-tunnel-7-challenge-retry"
+    ],
+    "outlive": [
+      "rule-promise-tunnel-17-drain-reset"
+    ],
+    "path-refresh": [
+      "rule-breaker-6-refresh-early"
+    ],
+    "pause-half": [
+      "rule-breaker-15-alternating-pause",
+      "rule-breaker-15-lost-answers"
+    ],
+    "pause-two-thirds": [
+      "rule-breaker-15-alternating-pause",
+      "rule-breaker-15-lost-answers"
+    ],
+    "plain-again": [
+      "rule-breaker-16-post-407"
+    ],
+    "post-no-refresh": [
+      "rule-breaker-16-post-407"
+    ],
+    "prove-again": [
+      "rule-breaker-3-abandoned-login"
+    ],
+    "rash-reset": [
+      "rule-promise-tunnel-15-reset",
+      "rule-promise-tunnel-16-blocked"
+    ],
+    "rash-write-cut": [
+      "rule-promise-tunnel-16-blocked",
+      "rule-promise-tunnel-16-discard"
+    ],
+    "raw-token": [
+      "auth-token-valid",
+      "tunnel-4-get-connect-tokens"
+    ],
+    "refresh-after-login": [
+      "rule-promise-tunnel-7-challenge-retry"
+    ],
+    "refresh-as-only": [
+      "auth-cached-ticket-refresh",
+      "rule-breaker-6-declined-renewal",
+      "rule-breaker-6-refresh-early"
+    ],
+    "refresh-each": [
+      "rule-breaker-16-refresh-limit"
+    ],
+    "refund-lost": [
+      "rule-breaker-15-lost-answers"
+    ],
+    "repeat-time": [
+      "rule-breaker-10-held-ticket",
+      "rule-breaker-16-connect-retry",
+      "rule-breaker-16-post-407",
+      "rule-breaker-16-refresh-limit",
+      "rule-promise-tunnel-7-challenge-retry"
+    ],
+    "retry-after": [
+      "auth-credential-body",
+      "auth-lockout-corrected-file",
+      "auth-lockout-logs",
+      "auth-non-preauth-retried",
+      "breaker-concurrent-burst",
+      "breaker-open",
+      "breaker-probe",
+      "breaker-probe-concurrent",
+      "errors-breaker-open-body",
+      "errors-credential-body",
+      "errors-negotiation-body",
+      "rule-breaker-15-tries-off",
+      "rule-breaker-2-burst-rejected",
+      "rule-breaker-8-refusals-count",
+      "rule-breaker-8-success-clears"
+    ],
+    "same-authenticator": [
+      "auth-cached-ticket-reuse",
+      "auth-get-connect-tokens",
+      "breaker-concurrent-probe-success",
+      "breaker-probe-success-concurrent",
+      "rule-breaker-10-held-ticket",
+      "rule-breaker-16-connect-retry",
+      "tunnel-4-get-connect-tokens"
+    ],
+    "same-token": [
+      "rule-promise-tunnel-7-challenge-retry"
+    ],
+    "setup-407": [
+      "rule-promise-tunnel-6-setup-timeout"
+    ],
+    "setup-early": [
+      "rule-promise-tunnel-6-setup-timeout"
+    ],
+    "setup-kills": [
+      "rule-breaker-3-abandoned-login"
+    ],
+    "setup-restart": [
+      "rule-promise-tunnel-6-setup-timeout"
+    ],
+    "shared-clock": [
+      "rule-promise-tunnel-16-blocked",
+      "rule-promise-tunnel-16-discard"
+    ],
+    "short-pause": [
+      "rule-breaker-15-alternating-pause",
+      "rule-breaker-15-lost-answers"
+    ],
+    "skip-way": [
+      "rule-breaker-6-declined-renewal"
+    ],
+    "spn-given": [
+      "auth-3-spn"
+    ],
+    "stop-drop": [
+      "rule-promise-tunnel-17-drain-reset",
+      "rule-tunnel-17-stop-connect"
+    ],
+    "unreached": [
+      "rule-breaker-8-unreached"
+    ],
+    "wrong-reason": [
+      "rule-promise-tunnel-20-log-line"
+    ],
+    "zero-drain": [
+      "rule-promise-tunnel-17-drain-reset"
+    ]
+  },
+  "not_judged": {}
+}
