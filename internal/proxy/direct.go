@@ -195,7 +195,7 @@ func (s *ClientSession) relayDirect(req *http.Request, targetConn net.Conn, upst
 		if readErr != nil {
 			return nil, readErr
 		}
-		removeHopByHop(resp.Header)
+		removeResponseHops(resp)
 		injectVia(resp.Header, resp.Proto, s.cfg.Pseudonym)
 		return resp, nil
 	})

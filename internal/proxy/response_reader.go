@@ -31,7 +31,10 @@ func newResponseReader(conn io.Reader) *responseReader {
 // readResponse parses the next response. Unlike http.ReadResponse, it keeps
 // the Connection field in the header whatever its value.
 func (r *responseReader) readResponse(req *http.Request) (*http.Response, error) {
-	connection := r.prepareHead()
+	connection, err := r.prepareHead()
+	if err != nil {
+		return nil, err
+	}
 	resp, err := http.ReadResponse(r.Reader, req)
 	if err != nil {
 		return nil, err
@@ -45,26 +48,38 @@ func (r *responseReader) readResponse(req *http.Request) (*http.Response, error)
 // prepareHead reads the next response head, rejoins folded field lines
 // (RFC 9112 §5.2), and puts the result back in front of the unread bytes. It
 // returns the values of the Connection field lines. A read error is left for
-// http.ReadResponse to report. So is a line that it will reject: there is no
-// waiting for the rest of such a head.
-func (r *responseReader) prepareHead() (connection []string) {
+// http.ReadResponse to report. Reject invalid fields before looking for the
+// next line, which might never arrive.
+func (r *responseReader) prepareHead() (connection []string, err error) {
 	var head []byte
-	lineStart := 0
 	for n := 0; ; n++ {
 		line, err := r.readLine()
-		isFieldLine := true
-		if n > 1 && isFolded(line) {
-			head = append(trimEOL(head), ' ')
-			line = bytes.TrimLeft(line, " \t")
-		} else {
-			lineStart = len(head)
-			isFieldLine = !isFolded(line) && bytes.IndexByte(line, ':') >= 0
-		}
-		head = append(head, line...)
-		if err != nil || len(trimEOL(line)) == 0 && lineStart == len(head)-len(line) ||
-			n == 0 && !isStatusLine(line) || n > 0 && !isFieldLine {
+		value := trimEOL(line)
+		if err != nil || len(value) == 0 {
+			head = append(head, line...)
 			break
 		}
+		if n == 0 {
+			if !isStatusLine(line) {
+				head = append(head, line...)
+				break
+			}
+		} else {
+			if n > 1 && isFolded(line) {
+				head = append(trimEOL(head), ' ')
+				line = bytes.TrimLeft(line, " \t")
+			} else {
+				name, field, ok := bytes.Cut(trimEOL(line), []byte(":"))
+				if !ok || !isValidFieldName(string(name)) {
+					return nil, errMalformedResponse
+				}
+				value = field
+			}
+			if hasForbiddenFieldValueByte(string(value)) {
+				return nil, errMalformedResponse
+			}
+		}
+		head = append(head, line...)
 	}
 	for line := range bytes.SplitSeq(head, []byte("\n")) {
 		name, value, ok := bytes.Cut(line, []byte(":"))
@@ -73,7 +88,7 @@ func (r *responseReader) prepareHead() (connection []string) {
 		}
 	}
 	r.unread(head)
-	return connection
+	return connection, nil
 }
 
 // readLine returns a copy of the next line with its line ending, or the bytes

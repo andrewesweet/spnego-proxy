@@ -134,6 +134,12 @@ var foldedLine = regexp.MustCompile(`\n[ \t]`)
 func assertSameAsStdlib(t *testing.T, data []byte, req *http.Request, got *http.Response, gotErr error) {
 	t.Helper()
 	want, wantErr := http.ReadResponse(bufio.NewReader(bytes.NewReader(data)), req)
+	// net/http tolerates spaces in field names. The pre-scan now
+	// enforces the same byte checks as the forwarding path.
+	if wantErr == nil && errors.Is(gotErr, errMalformedResponse) && validateResponseHeaderBytes(want) != nil {
+		_ = want.Body.Close()
+		return
+	}
 	if (gotErr == nil) != (wantErr == nil) {
 		t.Fatalf("error = %v, net/http reports %v; input=%q", gotErr, wantErr, data)
 	}
@@ -180,6 +186,7 @@ func FuzzUpstreamResponseFraming(f *testing.F) {
 	f.Add([]byte("HTTP/1.1 200 OK\r\nX-H: a\rb\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nX-H: a\x00b\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nX\x01Y: v\r\n\r\n"))
+	f.Add([]byte("HTTP/1.1 200 OK\r\nBad Name: x\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nConnection: close,\r\n\tX-Hop\r\nX-Hop: v\r\n \r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\n folded: first\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\nX-Name\n : v\n\n"))

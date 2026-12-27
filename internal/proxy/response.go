@@ -200,7 +200,7 @@ func readUpstreamResponse(upstreamReader *responseReader, req *http.Request, pse
 
 	// B1 (RFC 9110 §7.6.1): ReadResponse has already turned Connection: close
 	// into resp.Close, so removing the header does not lose the signal.
-	removeHopByHop(resp.Header)
+	removeResponseHops(resp)
 
 	// B3 (RFC 9110 §11.7.2): Proxy-Authenticate is hop-by-hop — it applies
 	// only between the client and the next inbound proxy. Strip it before

@@ -80,3 +80,26 @@ func TestB1_ResponseConnectionCloseStillSignalled(t *testing.T) {
 		})
 	}
 }
+
+// net/http exposes the declaration before the body and fills the trailer
+// map again at EOF. Neither point may leak a connection option.
+func TestResponseHopByHopTrailers(t *testing.T) {
+	for _, path := range interimPaths {
+		t.Run(path.name, func(t *testing.T) {
+			origin := startRawInterimOrigin(t, "", func(*http.Request) string {
+				return "HTTP/1.1 200 OK\r\nConnection: close, x-Hop\r\nConnection: X-Late\r\n" +
+					"Transfer-Encoding: chunked\r\nTrailer: X-Hop, X-End\r\n\r\n" +
+					"2\r\nok\r\n0\r\nX-Hop: hidden\r\nX-Late: hidden\r\nX-End: kept\r\n\r\n"
+			})
+			wire, err := io.ReadAll(sendThrough(t, origin, http.MethodGet, path.direct))
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := strings.ToLower(string(wire))
+			if strings.Contains(text, "x-hop") || strings.Contains(text, "x-late") || strings.Contains(text, "hidden") ||
+				!strings.Contains(text, "\r\ntrailer: x-end\r\n") || !strings.HasSuffix(text, "\r\n2\r\nok\r\n0\r\nx-end: kept\r\n\r\n") {
+				t.Errorf("want the body and only the end-to-end trailer, got %q", wire)
+			}
+		})
+	}
+}

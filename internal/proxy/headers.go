@@ -111,8 +111,8 @@ func writeConnectOK(conn net.Conn, resp *http.Response) error {
 // share (RFC 9110 §7.6.1): every field that Connection names, Connection
 // itself, and the well-known ones, including the non-standard
 // Proxy-Connection (K3) and the unsupported Upgrade (J2).
-func removeHopByHop(header http.Header) {
-	for _, v := range header[headerConnection] {
+func removeHopByHop(header http.Header, connection []string) {
+	for _, v := range connection {
 		for name := range strings.SplitSeq(v, ",") {
 			if name = strings.TrimSpace(name); name != "" {
 				header.Del(name)
@@ -125,6 +125,32 @@ func removeHopByHop(header http.Header) {
 	} {
 		header.Del(name)
 	}
+}
+
+// net/http declares trailers before writing the head, then merges the
+// received values into the same map on the last read. Apply the original
+// Connection options at both points, including to undeclared late fields.
+func removeResponseHops(resp *http.Response) {
+	connection := resp.Header[headerConnection]
+	removeHopByHop(resp.Header, connection)
+	if resp.Trailer != nil {
+		removeHopByHop(resp.Trailer, connection)
+		resp.Body = &trailerFilter{resp.Body, resp.Trailer, connection}
+	}
+}
+
+type trailerFilter struct {
+	io.ReadCloser
+	trailer    http.Header
+	connection []string
+}
+
+func (f *trailerFilter) Read(p []byte) (int, error) {
+	n, err := f.ReadCloser.Read(p)
+	if err == io.EOF {
+		removeHopByHop(f.trailer, f.connection)
+	}
+	return n, err
 }
 
 // sanitizeHopByHop removes hop-by-hop headers from the request before
@@ -142,7 +168,7 @@ func removeHopByHop(header http.Header) {
 func sanitizeHopByHop(req *http.Request) {
 	header := req.Header
 
-	removeHopByHop(header)
+	removeHopByHop(header, header[headerConnection])
 	header.Del(headerTrailer)
 	// B2 (RFC 9110 §11.7.1): consume the client's Proxy-Authorization before
 	// the proxy injects its own SPNEGO token after this function returns.

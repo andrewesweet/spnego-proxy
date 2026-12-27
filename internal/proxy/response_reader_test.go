@@ -71,6 +71,8 @@ func TestResponseReaderRejectsMalformedHeadAtOnce(t *testing.T) {
 		{"response not HTTP", response, "THIS IS NOT HTTP\r\n"},
 		{"response status", response, "HTTP/1.1 error\r\n"},
 		{"response field without colon", response, "HTTP/1.1 200 OK\r\nno colon\r\n"},
+		{"invalid name", response, "HTTP/1.1 200 OK\r\nBad\x00Name: x\r\n"},
+		{"invalid value", response, "HTTP/1.1 200 OK\r\nX: bad\x00value\r\n"},
 		{"response fold first", response, "HTTP/1.1 200 OK\r\n fold: x\r\n"},
 	}
 	for _, tt := range tests {
@@ -116,4 +118,30 @@ func TestResponseReaderCountsUnsolicitedResponse(t *testing.T) {
 			t.Errorf("reader reports %d bytes after first reply, want %d", r.Buffered(), len(next))
 		}
 	}
+}
+
+// A read past the prefix would block on a silent peer. Fail immediately
+// instead, so every possible split is checked without a timing assumption.
+func TestInvalidResponseFieldStopsAtLineEnd(t *testing.T) {
+	for _, field := range []string{"Bad\x00Name: x", "X: bad\x7fvalue", "X: first\r\n bad\x00fold"} {
+		wire := "HTTP/1.1 200 OK\r\n" + field + "\r\nY"
+		for split := 0; split <= len(wire); split++ {
+			silent := &silentPeer{}
+			input := io.MultiReader(strings.NewReader(wire[:split]), strings.NewReader(wire[split:]), silent)
+			resp, err := newResponseReader(input).readResponse(&http.Request{Method: http.MethodGet})
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if !errors.Is(err, errMalformedResponse) || silent.read {
+				t.Fatalf("field %q split %d: error %v, waited for more bytes = %v", field, split, err, silent.read)
+			}
+		}
+	}
+}
+
+type silentPeer struct{ read bool }
+
+func (p *silentPeer) Read([]byte) (int, error) {
+	p.read = true
+	return 0, io.ErrNoProgress
 }
