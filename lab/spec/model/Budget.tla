@@ -4,6 +4,8 @@
 \* until Late ticks after the attempt ended. Values, edits and rejections need
 \* no variable: the limit ignores them, so every order of them is allowed.
 EXTENDS Naturals
+\* BREAKER-15 in rules/breaker.md. Breaker.tla has the same count beside the breaker
+\* and the mark, but not the directory. B is M there, and Pause is Z.
 CONSTANTS B,      \* budget of one series
           Pause,  \* ticks from the last end to a new series
           L,      \* longest attempt
