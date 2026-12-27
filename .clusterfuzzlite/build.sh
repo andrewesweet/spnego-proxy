@@ -42,6 +42,7 @@ compile_native_go_fuzzer_v2 "$PKG" FuzzSameHost                fuzz_same_host
 compile_native_go_fuzzer_v2 "$PKG" FuzzIPAllowlistChain        fuzz_ip_allowlist_chain
 compile_native_go_fuzzer_v2 "$PKG" FuzzContentLengthValues     fuzz_content_length_values
 compile_native_go_fuzzer_v2 "$PKG" FuzzHeaderByteValidators    fuzz_header_byte_validators
+compile_native_go_fuzzer_v2 "$PKG" FuzzFastHeadsMatchGeneralPath fuzz_fast_heads_match_general_path
 
 # Carry the committed Go regression seed into the ClusterFuzzLite corpus so a
 # fresh storage repo starts from the known FuzzNoProxyMatch reproducer.
