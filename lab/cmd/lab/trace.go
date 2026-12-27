@@ -41,7 +41,7 @@ func runTrace(args []string) int {
 	links := fs.String("link", "", "only these links to the far side: direct, plain, tls13, tls12")
 	known := fs.String("known", "all", "known differences to report apart, by id: all, none or a list")
 	noShrink := fs.Bool("no-shrink", false, "do not look for shorter scenarios")
-	fs.BoolVar(&opt.Verbose, "v", false, "print the record of every run that is not accepted")
+	fs.BoolVar(&opt.Verbose, "v", false, "print the record of every run that is not accepted, and of a single run")
 	proxyArgs := fs.String("proxy-args", "", "further flags for the proxy, separated by spaces")
 	keep := fs.String("keep-tla", "", "keep the modules that TLC reads in this directory")
 	if err := fs.Parse(args); err != nil {

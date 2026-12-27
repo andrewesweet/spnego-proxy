@@ -65,7 +65,7 @@ func coverage(rec *Record) map[string]bool {
 			}
 			set("a side stops reading and the proxy is blocked", true)
 			abort := tl.rst[tl.sender(p.Dir)]
-			if abort > p.T && (i+1 == len(tl.probes) || tl.probes[i+1].T > abort) && !last {
+			if abort > p.T && (i+1 == len(tl.probes) || tl.probes[i+1].T > abort) && !(last && p.Dir == "up") {
 				set("abort while the proxy holds bytes", true)
 				if a := tl.arr[p.Dir]; len(a) > 0 && a[len(a)-1].Off >= p.Off {
 					set("held bytes delivered after an abort", true)

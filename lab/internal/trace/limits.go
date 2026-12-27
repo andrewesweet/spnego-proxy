@@ -76,7 +76,10 @@ func newTimeline(rec *Record, now time.Duration) *timeline {
 		case EvArr:
 			tl.arr[e.Dir] = append(tl.arr[e.Dir], e)
 		case EvFin:
-			tl.fin[e.Dir] = e.T
+			// An end on a connection that was replaced is not the tunnel's.
+			if e.Dir == "up" || e.Conn == tl.far() {
+				tl.fin[e.Dir] = e.T
+			}
 			if e.Dir == "down" {
 				tl.replies = append(tl.replies, e)
 			}

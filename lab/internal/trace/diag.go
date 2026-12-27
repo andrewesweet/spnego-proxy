@@ -14,6 +14,9 @@ type sock struct {
 	state  int
 	tx, rx int64 // bytes not yet acknowledged, bytes not yet read
 	owned  bool  // a process holds it
+
+	received int64 // payload that has arrived
+	written  int64 // payload that the process has written
 }
 
 // gone reports whether the process has closed the socket. One that it has not
@@ -64,7 +67,8 @@ func (d *diag) ask(local, remote *net.TCPAddr) (sock, error) {
 	ne.PutUint16(req[4:], byFamily)
 	ne.PutUint16(req[6:], syscall.NLM_F_REQUEST)
 	ne.PutUint32(req[8:], d.seq)
-	req[16], req[17] = syscall.AF_INET, syscall.IPPROTO_TCP
+	const info = 2 // INET_DIAG_INFO
+	req[16], req[17], req[18] = syscall.AF_INET, syscall.IPPROTO_TCP, 1<<(info-1)
 	ne.PutUint32(req[20:], 0xffffffff) // all states
 	binary.BigEndian.PutUint16(req[24:], uint16(local.Port))
 	binary.BigEndian.PutUint16(req[26:], uint16(remote.Port))
@@ -98,11 +102,24 @@ func (d *diag) ask(local, remote *net.TCPAddr) (sock, error) {
 		if m[1] == listening {
 			return sock{}, nil // the kernel falls back to the listener
 		}
-		return sock{
+		out := sock{
 			found: true, state: int(m[1]),
 			rx: int64(ne.Uint32(m[56:])), tx: int64(ne.Uint32(m[60:])),
 			owned: ne.Uint32(m[68:]) != 0,
-		}, nil
+		}
+		for at := m[72:]; len(at) >= 4; {
+			size, kind := int(ne.Uint16(at)), ne.Uint16(at[2:])
+			if size < 4 || size > len(at) {
+				break
+			}
+			if t := at[4:size]; kind == info && len(t) >= 216 { // struct tcp_info of Linux 4.19
+				out.received = int64(ne.Uint64(t[128:]))
+				notSent, sent, again := ne.Uint32(t[144:]), ne.Uint64(t[200:]), ne.Uint64(t[208:])
+				out.written = int64(sent) - int64(again) + int64(notSent)
+			}
+			at = at[min((size+3)&^3, len(at)):]
+		}
+		return out, nil
 	}
 }
 

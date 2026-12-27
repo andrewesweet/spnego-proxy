@@ -515,6 +515,10 @@ func (x *exchange) act(st Step, l *link, name, dir string, s stream, off *int64)
 		x.send(l, name, dir, s, off, int64(st.N), nil)
 	case "fin":
 	case "rst":
+		// What the proxy holds now is outstanding (TUNNEL-15).
+		if e, ok := x.probe(dir); ok {
+			x.rec.add(e)
+		}
 		x.rec.add(Event{Conn: name, Kind: EvRst, Dir: dir})
 		l.reset()
 	case "barefin":
@@ -684,20 +688,19 @@ func (x *exchange) probe(dir string) (Event, bool) {
 		if src.closed.Load() || dst.closed.Load() {
 			return 0, 0, false
 		}
-		taken := src.accepted.Load()
-		_, unacked := src.queued()
 		in, err1 := src.peer()
 		outSock, err2 := dst.peer()
 		if err1 != nil || err2 != nil || !in.found || !outSock.found {
 			return 0, 0, false
 		}
-		got := dst.read.Load()
-		unread, _ := dst.queued()
-		received = taken - unacked - in.rx - before
+		// The counters of the kernel are exact. What waits for an
+		// acknowledgement may have been read already.
+		// They count a FIN as a byte, which only comes after all others.
+		received = min(in.received-in.rx, src.accepted.Load()) - before
 		if dir == "up" {
-			passed = got + unread + outSock.tx - f.raw.Load()
+			passed = outSock.written - f.raw.Load()
 		} else {
-			passed = x.downGotSafe() + unread + outSock.tx
+			passed = x.downGotSafe() + outSock.written - dst.read.Load()
 		}
 		return received, passed, true
 	}

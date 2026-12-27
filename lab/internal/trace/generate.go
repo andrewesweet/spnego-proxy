@@ -320,7 +320,11 @@ func (g *generator) blocked(wait string) {
 	switch n := g.IntN(100); {
 	case n < 40: // the abort comes while the proxy is stuck in a write
 		g.add(act)
-		if g.chance(60) {
+		if g.chance(65) {
+			if g.chance(60) {
+				// Long enough for the proxy to notice the abort first.
+				resume.Gap = time.Duration(20+g.IntN(130)) * time.Millisecond
+			}
 			g.add(resume)
 		} else {
 			// Without R and T only the abort itself can end this.

@@ -71,6 +71,7 @@ type Report struct {
 
 	order   []string
 	verbose bool
+	shown   []*Judgement // accepted, but asked for alone
 }
 
 // Fault is one kind of rejection, with the shortest scenario that shows it.
@@ -138,6 +139,9 @@ func (r *Report) String() string {
 				b.WriteString(j.events())
 			}
 		}
+	}
+	for _, j := range r.shown {
+		fmt.Fprintf(&b, "\naccepted, number %d:\n%s", j.Record.Scenario.Index, j.events())
 	}
 	for _, l := range r.Leaks {
 		fmt.Fprintf(&b, "\nREJECTED %s\n", l)
@@ -257,6 +261,10 @@ func RunSuite(ctx context.Context, opt SuiteOptions) (*Report, error) {
 			}
 		}
 		switch j.Verdict {
+		case Accepted:
+			if opt.Verbose && len(js) == 1 {
+				r.shown = append(r.shown, j)
+			}
 		case Undecided:
 			r.Unsure = append(r.Unsure, j)
 		case ToolError:
