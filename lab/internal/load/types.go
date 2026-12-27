@@ -82,8 +82,8 @@ type Config struct {
 	postSchedule func()
 	stalls       *stallTracker
 
-	// Tests can run the S1 clients and server on a virtual clock.
-	dialS1   func(context.Context, string, time.Duration) (net.Conn, error)
+	// Tests can run the S1 and S7 clients and server on a virtual clock.
+	dial     func(context.Context, string, time.Duration) (net.Conn, error)
 	waitSlot func(time.Time)
 }
 

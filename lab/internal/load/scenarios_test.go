@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/upstream"
@@ -223,6 +224,7 @@ func TestS3DownloadAndUpload(t *testing.T) {
 			cfg.Conns = 4
 			cfg.BodySize = 32 * 1024
 			cfg.Duration = 120 * time.Millisecond
+			cfg.Rate = 40 // schedule a fixed number even if a stall spans the window
 			cfg.Timeout = time.Second
 			cfg.WarmupRequests = 1
 			res, err := Run(context.Background(), cfg)
@@ -259,6 +261,7 @@ func TestS3NoticesCorruptBody(t *testing.T) {
 			cfg.Conns = 2
 			cfg.BodySize = 32 * 1024
 			cfg.Duration = 80 * time.Millisecond
+			cfg.Rate = 25 // two scheduled transfers, independent of host speed
 			cfg.Timeout = 500 * time.Millisecond
 			res, err := Run(context.Background(), cfg)
 			if err != nil {
@@ -373,61 +376,69 @@ func TestS7StepsAndRecovery(t *testing.T) {
 }
 
 func TestS7NoticesNeverRecovered(t *testing.T) {
-	start := time.Now()
-	srv := startSCServerFault(t, "", 0, false, func() (time.Duration, bool) {
-		if time.Since(start) > 320*time.Millisecond {
-			return 3 * time.Second, false
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		srv := &scServer{fault: func() (time.Duration, bool) {
+			if time.Since(start) > 320*time.Millisecond {
+				return 3 * time.Second, false
+			}
+			return time.Millisecond, false
+		}}
+		cfg := baseConfig(ModeS7, "pipe:0")
+		cfg.dial = pipeDial(t, srv.handle)
+		cfg.waitSlot = virtualWaitSlot
+		cfg.Rate = 40
+		cfg.Conns = 4
+		cfg.StepDuration = 80 * time.Millisecond
+		cfg.FinalDuration = 1600 * time.Millisecond
+		cfg.Timeout = 400 * time.Millisecond
+		cfg.Drain = 300 * time.Millisecond
+		res, err := Run(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return time.Millisecond, false
+		if res.Recovered {
+			t.Fatalf("recovered while the proxy stopped answering: recovery_ms=%g", res.RecoveryMs)
+		}
+		if res.RecoveryMs != 1600 {
+			t.Errorf("recovery_ms = %g without a recovery, want the whole phase", res.RecoveryMs)
+		}
+		if len(res.Steps) != 5 || res.Steps[3].GoodputRPS <= 0 {
+			t.Errorf("steps = %+v", res.Steps)
+		}
 	})
-	cfg := baseConfig(ModeS7, srv.addr())
-	cfg.Rate = 40
-	cfg.Conns = 4
-	cfg.StepDuration = 80 * time.Millisecond
-	cfg.FinalDuration = 1600 * time.Millisecond
-	cfg.Timeout = 400 * time.Millisecond
-	cfg.Drain = 300 * time.Millisecond
-	res, err := Run(context.Background(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Recovered {
-		t.Fatalf("recovered while the proxy stopped answering: recovery_ms=%g", res.RecoveryMs)
-	}
-	if res.RecoveryMs != 1600 {
-		t.Errorf("recovery_ms = %g without a recovery, want the whole phase", res.RecoveryMs)
-	}
-	if len(res.Steps) != 5 || res.Steps[3].GoodputRPS <= 0 {
-		t.Errorf("steps = %+v", res.Steps)
-	}
 }
 
 func TestS7ProbeRecoveryAfterStall(t *testing.T) {
-	start := time.Now()
-	srv := startSCServerFault(t, "", 0, false, func() (time.Duration, bool) {
-		el := time.Since(start)
-		if el > 390*time.Millisecond && el < 1390*time.Millisecond {
-			return time.Second, false
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		srv := &scServer{fault: func() (time.Duration, bool) {
+			el := time.Since(start)
+			if el > 390*time.Millisecond && el < 1390*time.Millisecond {
+				return time.Second, false
+			}
+			return 10 * time.Millisecond, false
+		}}
+		cfg := baseConfig(ModeS7, "pipe:0")
+		cfg.dial = pipeDial(t, srv.handle)
+		cfg.waitSlot = virtualWaitSlot
+		cfg.Rate = 100
+		cfg.Conns = 4
+		cfg.StepDuration = 100 * time.Millisecond
+		cfg.FinalDuration = 2500 * time.Millisecond
+		cfg.Timeout = 2 * time.Second
+		cfg.Drain = 500 * time.Millisecond
+		res, err := Run(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return 10 * time.Millisecond, false
+		if !res.Recovered {
+			t.Fatalf("probe did not recover after the stall: recovery_ms=%g", res.RecoveryMs)
+		}
+		if res.RecoveryMs < 700 || res.RecoveryMs > 1900 {
+			t.Fatalf("recovery_ms=%g, want about the 1 s stall plus 10 probes", res.RecoveryMs)
+		}
 	})
-	cfg := baseConfig(ModeS7, srv.addr())
-	cfg.Rate = 100
-	cfg.Conns = 4
-	cfg.StepDuration = 100 * time.Millisecond
-	cfg.FinalDuration = 2500 * time.Millisecond
-	cfg.Timeout = 2 * time.Second
-	cfg.Drain = 500 * time.Millisecond
-	res, err := Run(context.Background(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !res.Recovered {
-		t.Fatalf("probe did not recover after the stall: recovery_ms=%g", res.RecoveryMs)
-	}
-	if res.RecoveryMs < 700 || res.RecoveryMs > 1900 {
-		t.Fatalf("recovery_ms=%g, want about the 1 s stall plus 10 probes", res.RecoveryMs)
-	}
 }
 
 func TestS7WrongBodiesUnderOverload(t *testing.T) {

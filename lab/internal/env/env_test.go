@@ -423,6 +423,12 @@ func TestContextCancellationStopsProxy(t *testing.T) {
 func TestSignalAndWait(t *testing.T) {
 	k := startKDC(t)
 	p, _ := startProxyFor(t, k, Limits{Workers: 1, MemoryMax: "128M", TasksMax: 64}, nil)
+	// StartProxy only waits for the listener, which exists before main installs
+	// its signal handler. Serve one request so SIGTERM reaches that handler.
+	code, _, body := proxyGET(t, p.Addr, "http://any/bytes/64?seed=signal")
+	if code != 200 || len(body) != 64 {
+		t.Fatalf("warm-up GET status=%d len=%d", code, len(body))
+	}
 	if err := p.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}

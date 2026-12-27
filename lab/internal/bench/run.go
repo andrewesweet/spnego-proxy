@@ -481,7 +481,7 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 	case "S3":
 		row = r.runS3(ctx, c, opts, mask, block, pos)
 	case "S5":
-		row = r.runS5(ctx, c, opts.Budget, mask, block, pos)
+		row = r.runS5(ctx, c, opts.Budget, mask, block, pos, sampleOtherCPU)
 	case "S5burst":
 		row = r.runS5burst(ctx, c, opts.Budget, mask, block, pos)
 	case "S6":

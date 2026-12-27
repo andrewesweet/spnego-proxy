@@ -2,10 +2,7 @@ package bench
 
 import (
 	"os"
-	"os/exec"
-	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -63,54 +60,26 @@ func TestReclaimDisturbsARun(t *testing.T) {
 	}
 }
 
-// Our own children must not count and an unrelated burner must.
+// Apply known CPU deltas to one process snapshot. Unrelated changes in
+// load between two live samples used to count against the child.
 func TestOtherCoresSeesOnlyOutsiders(t *testing.T) {
-	if _, err := exec.LookPath("setsid"); err != nil {
-		t.Skip("setsid missing")
+	procs := readProcs()
+	self := os.Getpid()
+	if _, ok := procs[self]; !ok {
+		t.Fatal("process snapshot lacks this test")
 	}
-	const loop = "while :; do :; done"
-	measure := func() float64 {
-		a := sampleOtherCPU()
-		time.Sleep(time.Second)
-		return otherCores(a, sampleOtherCPU())
+	start := otherCPUSample{ticks: otherTicks(procs, self), at: time.Now()}
+	end := otherCPUSample{at: start.at.Add(time.Second)}
+	// Negative IDs cannot collide with live processes.
+	procs[-1] = procStat{ppid: self, ticks: userHZ}
+	end.ticks = otherTicks(procs, self)
+	if got := otherCores(start, end); got != 0 {
+		t.Fatalf("own child contributed %g cores", got)
 	}
-	base := measure()
-	if base > maxOtherCores {
-		t.Skipf("shared host already busy: %.2f other cores", base)
-	}
-
-	child := exec.Command("sh", "-c", loop)
-	if err := child.Start(); err != nil {
-		t.Fatal(err)
-	}
-	withChild := measure()
-	_ = child.Process.Kill()
-	_ = child.Wait()
-
-	// The inner shell exits at once, so its burner is adopted by init.
-	out, err := exec.Command("sh", "-c", "setsid timeout 5 sh -c '"+loop+"' >/dev/null 2>&1 & echo $!").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var pid int
-	for _, c := range out {
-		if c >= '0' && c <= '9' {
-			pid = pid*10 + int(c-'0')
-		}
-	}
-	defer func() { _ = syscall.Kill(-pid, syscall.SIGKILL) }()
-	time.Sleep(100 * time.Millisecond)
-	if _, err := os.Stat("/proc/" + strconv.Itoa(pid)); err != nil {
-		t.Fatalf("burner %d not running: %v", pid, err)
-	}
-	withOutsider := measure()
-
-	t.Logf("base %.2f, own child %.2f, outsider %.2f", base, withChild, withOutsider)
-	if withChild > base+0.5 {
-		t.Errorf("own child counted as an outsider: %.2f against %.2f", withChild, base)
-	}
-	if withOutsider < base+0.5 {
-		t.Errorf("outside burner missed: %.2f against %.2f", withOutsider, base)
+	procs[-2] = procStat{ppid: 1, ticks: userHZ}
+	end.ticks = otherTicks(procs, self)
+	if got := otherCores(start, end); got != 1 {
+		t.Fatalf("outside process contributed %g cores, want 1", got)
 	}
 }
 
