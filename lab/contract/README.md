@@ -49,7 +49,7 @@ ids `FEAT-RULE-1` to `FEAT-RULE-9` (the `FEAT-RULE-` prefix is reserved for
 this set). List them and their case ids with one command:
 
 ```sh
-jq -r '.[] | select(.id | startswith("FEAT-RULE-")) | "\\(.id) \\(.source)"' lab/contract/catalogue.json
+jq -r '.[] | select(.id | startswith("FEAT-RULE-")) | "\(.id) \(.source)"' lab/contract/catalogue.json
 ```
 
 `FEAT-RULE-9` is the new TLS 1.2 form of TUNNEL-14; it deliberately sits
