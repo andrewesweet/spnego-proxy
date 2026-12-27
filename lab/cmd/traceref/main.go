@@ -829,10 +829,28 @@ func (x *exchange) gone() bool {
 func (x *exchange) get(line string, fields map[string][]string, body []byte) bool {
 	s := x.s
 	for ask := 1; ; ask++ {
+		var far *peer
+		var cause string
+		if s.variant == "dial-first" {
+			far, cause = x.dial(s.proxy, s.tls)
+		}
 		if !x.credential(ask) {
+			if far != nil {
+				far.close()
+			}
 			return false
 		}
-		far, cause := x.dial(s.proxy, s.tls)
+		if s.fault == "fake-hit" && !x.had.was {
+			_, _ = io.WriteString(x.client.conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+			return false
+		}
+		if s.fault == "reject-grant" && x.had.was {
+			x.refuse(403, "http_request_denied", "")
+			return false
+		}
+		if s.variant != "dial-first" {
+			far, cause = x.dial(s.proxy, s.tls)
+		}
 		if far == nil {
 			x.refuseFor(cause)
 			return false
@@ -1103,6 +1121,9 @@ func (x *exchange) refuse(status int, cause, extra string) {
 }
 
 func (x *exchange) refuseWith(status int, cause, extra, field, why string) {
+	if x.s.fault == "challenge-client" && cause == "proxy_internal_error" {
+		field += "Proxy-Authenticate: Negotiate\r\n"
+	}
 	body := say(cause, why)
 	if cause != "" {
 		extra = "; error=" + cause + extra
@@ -1257,6 +1278,9 @@ func passChunks(br *bufio.Reader, send func([]byte) bool) bool {
 
 // tunnel relays both directions until a rule ends it.
 func (x *exchange) tunnel(far *peer, head string) {
+	if x.s.fault == "extra-up" {
+		_, _ = far.conn.Write([]byte("!"))
+	}
 	x.mu.Lock()
 	if x.client.gone {
 		far.close()
@@ -1316,11 +1340,18 @@ func (x *exchange) report() {
 // write passes on what one side sent to the other.
 func (x *exchange) write(from, to *peer, first string) {
 	dir := x.index(from)
+	// On TLS 1.2 keep the last reply byte for the fault. Otherwise both
+	// writers can empty their queues before either reader sees EOF.
+	saveLast := x.s.fault == "end-early" && from.tls12()
 	for {
 		x.mu.Lock()
 		// TLS 1.2 would turn the client's end into the end of the answer, so that
 		// end stays here.
-		for first == "" && len(from.held) == 0 && !to.closed && !x.done() && x.reason == "" && (!from.ended || to.tls12()) {
+		for first == "" && !to.closed && !x.done() && x.reason == "" {
+			wait := len(from.held) == 0 && (!from.ended || to.tls12())
+			if !wait && !(saveLast && len(from.held) == 1 && !from.ended) {
+				break
+			}
 			x.cond.Wait()
 		}
 		if to.closed || x.done() {
@@ -1340,10 +1371,17 @@ func (x *exchange) write(from, to *peer, first string) {
 		}
 		chunk := []byte(first)
 		if first == "" {
-			chunk = slices.Clone(from.held[:min(len(from.held), 16<<10)])
+			n := len(from.held)
+			if saveLast && n > 1 {
+				n--
+			}
+			chunk = slices.Clone(from.held[:min(n, 16<<10)])
 		}
 		x.busy[dir] = true
 		x.mu.Unlock()
+		if first == "" && (x.s.fault == "echo-up" && from == x.far || x.s.fault == "echo-down" && from == x.client) {
+			_, _ = from.conn.Write(chunk)
+		}
 		n, err := x.push(to, chunk)
 		x.mu.Lock()
 		x.busy[dir] = false

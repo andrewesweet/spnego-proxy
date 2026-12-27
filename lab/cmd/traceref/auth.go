@@ -57,8 +57,9 @@ type attempt struct {
 	mark    int // 1 the KDC has rejected the value, -1 it has accepted it
 	ends    time.Time
 	silent  bool          // the KDC has given no answer, which ends the attempt but in the variant old-tgt
-	nobody  chan struct{} // closed when its only request has left, for setup-kills
-	why     string        // what the refusal of its requests says
+	nobody  chan struct{} // closed when a request leaves, for the cancellation faults
+	left    sync.Once
+	why     string // what the refusal of its requests says
 }
 
 // auth is the state of BREAKER.
@@ -214,8 +215,8 @@ func (a *auth) wait(halt <-chan struct{}) (ok, left bool) {
 	case <-at.over:
 		return at.ok, false
 	case <-halt:
-		if a.fault == "setup-kills" {
-			close(at.nobody)
+		if a.fault == "setup-kills" || a.fault == "leave-relogin" {
+			at.left.Do(func() { close(at.nobody) })
 		}
 		return false, true
 	}
@@ -303,6 +304,9 @@ func (a *auth) run(at *attempt) {
 		a.count = 0
 	case at.sent || a.fault == "count-missing":
 		a.failed()
+		if a.fault == "count-twice" && at.silent {
+			a.failed()
+		}
 	}
 	switch {
 	case at.mark > 0:
@@ -322,6 +326,22 @@ func (a *auth) run(at *attempt) {
 	}
 	a.now = nil
 	close(at.over)
+	if a.fault == "leave-relogin" {
+		select {
+		case <-at.nobody:
+			a.start(false)
+		default:
+		}
+	}
+	if a.fault == "late-login" && at.silent && a.count == 1 {
+		time.AfterFunc(600*time.Millisecond, func() {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if a.now == nil {
+				a.start(false)
+			}
+		})
+	}
 }
 
 func (a *auth) failed() {

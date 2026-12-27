@@ -53,6 +53,11 @@ func TestFailureOnSlowMachine(t *testing.T) {
 		tries   int
 	}{
 		{"pass", []error{nil}, VerdictPass, 0},
+		{"single pass after failure", []error{fault, void, nil}, VerdictNotMeasured, 3},
+		{"failure on last try", []error{void, void, fault}, VerdictNotMeasured, 3},
+		{"pass then failure after no measurement", []error{void, fault, nil}, VerdictNotMeasured, 3},
+		{"unmeasured wire error", []error{errors.Join(fault, notMeasured("wrong stimulus: %w", wireFailure("403"))), nil, nil}, VerdictPass, 3},
+		{"cooldown may have expired", []error{breakerRefusal(&Message{StatusCode: 200}, nil, 0, "open"), nil, nil}, VerdictPass, 3},
 		{"fails twice", []error{fault, fault}, VerdictFail, 2},
 		{"fails once", []error{fault, nil, nil}, VerdictPass, 3},
 		{"two of three", []error{fault, nil, fault}, VerdictFail, 3},
@@ -68,6 +73,24 @@ func TestFailureOnSlowMachine(t *testing.T) {
 				t.Errorf("verdict %s after %d tries, want %s after %d", res.Verdict, res.Tries, tc.verdict, tc.tries)
 			}
 		})
+	}
+}
+
+// A stall cannot explain a proxy refusing a valid login with 403. Two clean reruns
+// must not hide an intermittent error that was already on the wire.
+func TestRefusalDuringStall(t *testing.T) {
+	m := &Message{StatusCode: 403}
+	failure := breakerRefusal(m, nil, 0, "client that stays")
+	runs := 0
+	res := repeat(t.Context(), func() (time.Duration, error) {
+		runs++
+		if runs == 1 {
+			return smallStall + 1, errors.Join(notMeasured("other side"), fmt.Errorf("control: %w", failure))
+		}
+		return 0, nil
+	})
+	if res.Verdict != VerdictFail || runs != 1 {
+		t.Fatalf("403 followed by two clean runs: got %s after %d runs", res.Verdict, runs)
 	}
 }
 
@@ -121,5 +144,24 @@ func TestLogLineLeak(t *testing.T) {
 				t.Errorf("got %v, want a leak: %v", err, tc.leaks)
 			}
 		})
+	}
+}
+
+func TestDiscardedFailureNeedsTwoPasses(t *testing.T) {
+	for _, tc := range []struct {
+		failures int
+		want     string
+	}{{1, VerdictPass}, {2, VerdictNotMeasured}, {3, VerdictNotMeasured}} {
+		runs := 0
+		res := repeat(t.Context(), func() (time.Duration, error) {
+			runs++
+			if runs <= tc.failures {
+				return longestStall + 1, errors.New("late reset")
+			}
+			return 0, nil
+		})
+		if res.Verdict != tc.want || runs != measureTries {
+			t.Errorf("%d disputed failures: %s after %d runs, want %s after three", tc.failures, res.Verdict, runs, tc.want)
+		}
 	}
 }

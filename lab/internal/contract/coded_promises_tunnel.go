@@ -834,6 +834,7 @@ func ptTunnel16IdleSub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tls
 		tlsConf = ptNewTLS13Server(fx)
 	}
 	type farResult struct {
+		data     []byte
 		err      error
 		at       time.Time
 		timedOut bool
@@ -855,8 +856,8 @@ func ptTunnel16IdleSub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tls
 			return
 		}
 		stream := ptStartStream(br)
-		_, rerr, at, timedOut := stream.Wait(11 * time.Second)
-		farCh <- farResult{err: rerr, at: at, timedOut: timedOut}
+		data, rerr, at, timedOut := stream.Wait(11 * time.Second)
+		farCh <- farResult{data: data, err: rerr, at: at, timedOut: timedOut}
 	})
 	if err != nil {
 		return err
@@ -891,7 +892,7 @@ func ptTunnel16IdleSub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tls
 		return fmt.Errorf("client stayed open after idle timeout T=2s (waited T+F+2s); got %d bytes", len(data))
 	}
 	if len(data) != 0 {
-		return fmt.Errorf("client received unexpected tunnel bytes %s", rawSnippet(data, 128))
+		return wireFailure("client received unexpected tunnel bytes %s", rawSnippet(data, 128))
 	}
 	if errors.Is(rerr, io.EOF) {
 		return errors.New("client saw an ordinary end (FIN/EOF) instead of a reset at -idle-timeout")
@@ -911,6 +912,9 @@ func ptTunnel16IdleSub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tls
 	}
 	select {
 	case res := <-farCh:
+		if len(res.data) != 0 {
+			return wireFailure("idle far side received %d unexpected bytes", len(res.data))
+		}
 		if res.timedOut || res.at.IsZero() {
 			return notMeasured("far side did not observe a reset within its T+F+1s deadline")
 		}
@@ -973,8 +977,8 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 				time.Sleep(600 * time.Millisecond)
 			}
 			stream := ptStartStream(br)
-			_, rerr, at, timedOut := stream.Wait(T + ptF + 4*time.Second)
-			farCh <- farResult{err: rerr, at: at, timedOut: timedOut}
+			data, rerr, at, timedOut := stream.Wait(T + ptF + 4*time.Second)
+			farCh <- farResult{data: data, err: rerr, at: at, timedOut: timedOut}
 			return
 		}
 		stream := ptStartStream(br)
@@ -1030,7 +1034,10 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 		}
 		lastProgress = lastRead
 		_ = conn.SetReadDeadline(time.Now().Add(lastProgress.Add(T+ptF+ptTol).Sub(time.Now()) + 2*time.Second))
-		rerr := waitOneReadErr(br)
+		_, rerr := br.ReadByte()
+		if rerr == nil {
+			return wireFailure("far->client progress: client received extra data")
+		}
 		endAt := time.Now()
 		if errors.Is(rerr, io.EOF) {
 			return errors.New("far->client progress: ordinary end instead of reset after progress stopped")
@@ -1052,6 +1059,9 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 		}
 		select {
 		case res := <-farCh:
+			if len(res.data) != 0 {
+				return wireFailure("far->client progress: far side received %d unexpected bytes", len(res.data))
+			}
 			if res.timedOut || res.at.IsZero() {
 				return notMeasured("far->client progress: far side did not end within its own deadline")
 			}
@@ -1090,7 +1100,10 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 	}
 	lastProgress = farReadAt
 	_ = conn.SetReadDeadline(time.Now().Add(lastProgress.Add(T+ptF+ptTol).Sub(time.Now()) + 2*time.Second))
-	rerr := waitOneReadErr(br)
+	_, rerr := br.ReadByte()
+	if rerr == nil {
+		return wireFailure("client->far progress: client received unexpected data")
+	}
 	endAt := time.Now()
 	if errors.Is(rerr, io.EOF) {
 		return errors.New("client->far progress: ordinary end instead of reset after progress stopped")

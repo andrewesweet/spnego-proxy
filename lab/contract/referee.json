@@ -18,6 +18,7 @@
   "not_applicable": {},
   "variants": {
     "": {},
+    "dial-first": {},
     "early-retire": {},
     "host-upper": {},
     "late-log": {},
@@ -49,12 +50,19 @@
       "rule-promise-tunnel-6-setup-timeout",
       "rule-promise-tunnel-7-challenge-retry"
     ],
+    "bare-hit": [
+      "rule-breaker-3-abandoned-login"
+    ],
     "burst-retry": [
       "rule-breaker-1-join-and-missing",
       "rule-breaker-16-empty-password",
       "rule-breaker-17-retired-tgt",
       "rule-breaker-2-silent-deadline",
       "rule-breaker-8-final-errors"
+    ],
+    "challenge-client": [
+      "rule-breaker-3-abandoned-login",
+      "rule-breaker-8-unreached"
     ],
     "connect-no-refresh": [
       "rule-breaker-10-held-ticket",
@@ -75,6 +83,9 @@
       "rule-breaker-8-refusals-count",
       "rule-breaker-9-events",
       "rule-breaker-9-failed-probe"
+    ],
+    "count-twice": [
+      "rule-breaker-8-unreached"
     ],
     "cut-end": [
       "rule-promise-tunnel-15-reset",
@@ -107,6 +118,12 @@
       "rule-promise-tunnel-16-blocked",
       "rule-promise-tunnel-16-discard"
     ],
+    "echo-down": [
+      "rule-promise-tunnel-16-progress"
+    ],
+    "echo-up": [
+      "rule-promise-tunnel-16-progress"
+    ],
     "edit-clears": [
       "rule-breaker-15-accepted-refund",
       "rule-breaker-15-alternating-pause"
@@ -118,6 +135,13 @@
     ],
     "end-early": [
       "rule-tunnel-14-tls12-client-end"
+    ],
+    "extra-up": [
+      "rule-promise-tunnel-16-idle",
+      "rule-promise-tunnel-16-progress"
+    ],
+    "fake-hit": [
+      "rule-breaker-3-abandoned-login"
     ],
     "first-fin": [
       "rule-tunnel-14-tls12-client-end"
@@ -169,8 +193,14 @@
       "rule-tunnel-5-unusable-connect-answer",
       "rule-tunnel-6-connect-answer-cause"
     ],
+    "late-login": [
+      "rule-breaker-3-abandoned-login"
+    ],
     "late-room": [
       "rule-promise-tunnel-16-discard"
+    ],
+    "leave-relogin": [
+      "rule-breaker-3-abandoned-login"
     ],
     "line-end": [
       "auth-password-file"
@@ -336,6 +366,9 @@
     "refund-lost": [
       "rule-breaker-15-lost-answers"
     ],
+    "reject-grant": [
+      "rule-breaker-3-abandoned-login"
+    ],
     "repeat-time": [
       "rule-breaker-10-held-ticket",
       "rule-breaker-16-connect-retry",
@@ -358,7 +391,8 @@
       "rule-breaker-15-tries-off",
       "rule-breaker-2-burst-rejected",
       "rule-breaker-8-refusals-count",
-      "rule-breaker-8-success-clears"
+      "rule-breaker-8-success-clears",
+      "rule-breaker-8-unreached"
     ],
     "same-authenticator": [
       "auth-cached-ticket-reuse",

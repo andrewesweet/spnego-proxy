@@ -106,20 +106,35 @@ func breakerMovedAS(ctx context.Context, k *env.KDC, before int, label string) (
 }
 
 func breakerRefusal(m *Message, up *RecordingUpstream, wantReqs int, label string) error {
+	if err := checkBreakerRefusal(m, label); err != nil {
+		return err
+	}
+	if got := len(up.Requests()); got != wantReqs {
+		return fmt.Errorf("%s: upstream requests %d, want %d", label, got, wantReqs)
+	}
+	return nil
+}
+
+func checkBreakerRefusal(m *Message, label string) error {
 	if m == nil {
 		return fmt.Errorf("%s: no response", label)
 	}
 	if m.StatusCode != 502 {
-		return fmt.Errorf("%s: status want 502, got %d %q", label, m.StatusCode, string(m.Body))
+		err := fmt.Errorf("%s: status want 502, got %d", label, m.StatusCode)
+		// An upstream success may mean a clock expired during a stall.
+		if m.StatusCode == 200 {
+			return err
+		}
+		return &wireError{err}
 	}
 	if err := checkOwnError(m.Fields, "proxy_internal_error"); err != nil {
-		return fmt.Errorf("%s: %w", label, err)
+		return wireFailure("%s: %w", label, err)
 	}
 	if len(m.Values("Retry-After")) != 0 {
-		return fmt.Errorf("%s: Retry-After present (%q), want absent", label, m.Joined("Retry-After"))
+		return wireFailure("%s: Retry-After present (%q), want absent", label, m.Joined("Retry-After"))
 	}
-	if got := len(up.Requests()); got != wantReqs {
-		return fmt.Errorf("%s: upstream requests %d, want %d", label, got, wantReqs)
+	if len(m.Values("Proxy-Authenticate")) != 0 {
+		return wireFailure("%s: Proxy-Authenticate present on a credential refusal", label)
 	}
 	return nil
 }
