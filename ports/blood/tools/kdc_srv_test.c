@@ -140,6 +140,35 @@ static void attempt(const char *config, int expected, int success) {
     assert(queries == before + expected);
 }
 
+/* Shift the grant time at the local check only. The KDC, the request
+ * timestamps and MIT's normal verification keep their real clocks. */
+static int shift;
+krb5_error_code __real_krb5_check_clockskew(krb5_context, krb5_timestamp);
+krb5_error_code __wrap_krb5_check_clockskew(krb5_context ctx, krb5_timestamp start) {
+    return __real_krb5_check_clockskew(ctx, start + shift);
+}
+
+static void skew(int login, int offset) {
+    char err[512] = {0};
+    uint64_t h = 0, s = 0, budget = 3000000000;
+    int64_t times[3] = {0};
+    assert(!proxy_krb_setup("short-skew", err, sizeof err));
+    assert(!proxy_krb_begin("alice@TEST.LOCAL", budget, &h, err, sizeof err));
+    shift = login ? offset : 0;
+    int rc = proxy_krb_login(h, (const uint8_t *)"correct-horse-1", 15, budget, times, err, sizeof err);
+    assert(times[2] == 2);
+    if (login) {
+        assert(rc == KRB5KRB_AP_ERR_SKEW && !((ticket *)(uintptr_t)h)->cc);
+    } else {
+        assert(!rc);
+        shift = offset;
+        rc = proxy_krb_service(h, "HTTP/localhost", budget, &s, times, err, sizeof err);
+        assert(rc == KRB5KRB_AP_ERR_SKEW && !s);
+    }
+    shift = 0;
+    proxy_krb_free(h);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     port = atoi(argv[1]);
@@ -169,4 +198,9 @@ int main(int argc, char **argv) {
     attempt("enabled", 1, 0);
     close(fd);
     puts("PASS KDC SRV: profile, priorities, weights, target, bounded names and deadline");
+    for (int login = 0; login <= 1; login++) {
+        skew(login, -90);
+        skew(login, 90);
+    }
+    puts("PASS clock skew: AS and TGS grants in both directions");
 }

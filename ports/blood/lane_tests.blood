@@ -1,5 +1,17 @@
 namespace proxy
 
+test "a stalled address leaves time for fallback on a short dial" {
+    let due = SECOND
+    let after_lookup = SECOND / 4
+    let first = address_deadline(after_lookup, due, NEVER, 3)
+    assert first == SECOND / 2
+    let second = address_deadline(first, due, NEVER, 2)
+    assert second == 3 * SECOND / 4
+    assert address_deadline(second, due, NEVER, 1) == due
+    assert address_deadline(after_lookup, NEVER, due, 3) == first
+    assert address_deadline(after_lookup, NEVER, NEVER, 2) == NEVER
+}
+
 /// What the tests need from C beyond what the proxy uses.
 shareable extern service TestC {
     fn method() -> u64 = "TLS_server_method";

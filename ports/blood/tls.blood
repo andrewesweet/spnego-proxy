@@ -10,11 +10,14 @@ pub shareable extern service OpenSsl {
     fn ctx_options(ctx: u64, options: u64) -> u64 = "SSL_CTX_set_options";
     fn ctx_load_file(ctx: u64, path: std.ffi.CStr) -> i32 = "SSL_CTX_load_verify_file";
     fn ctx_system_roots(ctx: u64) -> i32 = "SSL_CTX_set_default_verify_paths";
+    fn ctx_param(ctx: u64) -> u64 = "SSL_CTX_get0_param";
+    fn verify_flags(param: u64, flags: u64) -> i32 = "X509_VERIFY_PARAM_set_flags";
     fn ctx_verify(ctx: u64, mode: i32, callback: u64) = "SSL_CTX_set_verify";
     fn new(ctx: u64) -> u64 = "SSL_new";
     fn free(ssl: u64) = "SSL_free";
     fn set_fd(ssl: u64, fd: i32) -> i32 = "SSL_set_fd";
     fn ctrl_name(ssl: u64, cmd: i32, larg: i64, name: std.ffi.CStr) -> i64 = "SSL_ctrl";
+    fn host_flags(ssl: u64, flags: u32) = "SSL_set_hostflags";
     fn want_host(ssl: u64, name: std.ffi.CStr) -> i32 = "SSL_set1_host";
     fn param(ssl: u64) -> u64 = "SSL_get0_param";
     fn want_ip(param: u64, ip: std.ffi.CStr) -> i32 = "X509_VERIFY_PARAM_set1_ip_asc";
@@ -39,6 +42,9 @@ pub shareable extern service OpenSsl {
 const CTRL_MODE: i32 = 33
 const CTRL_SNI: i32 = 55
 const CTRL_MIN_VERSION: i32 = 123
+const X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS: u32 = 0x04
+const X509_CHECK_FLAG_NEVER_CHECK_SUBJECT: u32 = 0x20
+const X509_V_FLAG_PARTIAL_CHAIN: u64 = 0x80000
 const TLS_1_2: i64 = 0x0303
 /// SSL_write may take a part of the bytes, and a retry may find them elsewhere.
 const PARTIAL_WRITES: i64 = 3
@@ -85,13 +91,16 @@ pub fn Secure.open(name: str, ca: str, verify: bool) -> Secure needs { OpenSsl }
             OpenSsl.ctx_load_file(ctx, path)
         }
     }
-    if loaded != 1 {
+    // An explicitly supplied issuing CA may itself be the trust anchor.
+    if loaded != 1 || (!ca.is_empty() && OpenSsl.verify_flags(OpenSsl.ctx_param(ctx), X509_V_FLAG_PARTIAL_CHAIN) != 1) {
         let text = first_error()
         OpenSsl.ctx_free(ctx)
         fail TlsError { text }
     }
     OpenSsl.ctx_verify(ctx, if verify { 1 } else { 0 }, 0)
-    Secure { context: ctx, name: name.clone(), verify }
+    // The final dot belongs to the resolver, not to SNI or the certificate.
+    let peer = if name.ends_with(".") { name[0..name.len() - 1].clone() } else { name.clone() }
+    Secure { context: ctx, name: peer, verify }
 }
 
 pub fn Secure.free(s: Secure) needs { OpenSsl } { OpenSsl.ctx_free(s.context) }
@@ -110,12 +119,16 @@ fn Secure.start(s: Secure, fd: i32) -> u64 needs { OpenSsl } fails { TlsError } 
 
 /// Says who the peer must be. An address is not sent as a server name.
 fn Secure.set_name(s: Secure, ssl: u64) -> bool needs { OpenSsl } {
+    // OpenSSL treats an empty name as no check and a leading dot as a suffix.
+    if s.name.is_empty() || s.name.starts_with(".") { return false }
     let is_ip = (try std.sys.IpAddr.parse(s.name)).is_ok()
     provide { std.mem.Arena } {
         let name = std.ffi.CStr.from_str(s.name) catch { std.Malformed { .. } => return false }
         if !is_ip && OpenSsl.ctrl_name(ssl, CTRL_SNI, 0, name) != 1 { return false }
         if !s.verify { return true }
-        if is_ip { OpenSsl.want_ip(OpenSsl.param(ssl), name) == 1 } else { OpenSsl.want_host(ssl, name) == 1 }
+        if is_ip { return OpenSsl.want_ip(OpenSsl.param(ssl), name) == 1 }
+        OpenSsl.host_flags(ssl, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS)
+        OpenSsl.want_host(ssl, name) == 1
     }
 }
 
