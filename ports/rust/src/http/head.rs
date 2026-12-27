@@ -78,12 +78,18 @@ impl Eq for Fields {}
 impl Fields {
     /// Parses a trailer section: field lines and the empty line that ends them.
     pub fn parse(section: &Bytes) -> Option<Self> {
+        Self::parse_after(section, 0).ok()
+    }
+
+    /// Parses the field lines and the empty line that follow the first `start` bytes of a head.
+    fn parse_after(head: &Bytes, start: usize) -> Result<Self, httparse::Error> {
+        let section = &head[start..];
         with_slots(section, |slots| {
-            match httparse::parse_headers(section, slots) {
-                Ok(httparse::Status::Complete((n, parsed))) if n == section.len() => {
-                    Some(fields(section, parsed))
+            match httparse::parse_headers(section, slots)? {
+                httparse::Status::Complete((n, parsed)) if n == section.len() => {
+                    Ok(fields(head, parsed))
                 }
-                _ => None,
+                _ => Err(httparse::Error::NewLine),
             }
         })
     }
@@ -457,25 +463,55 @@ fn unfold(value: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-pub fn parse_request(head: &Bytes) -> Result<RequestHead, RequestError> {
-    with_slots(head, |slots| {
-        parse_request_with(head, httparse::Request::new(slots))
+/// `method SP target SP version CRLF`. No part can hold a control character, a space or DEL.
+struct RequestLine<'h> {
+    method: &'h [u8],
+    /// Octets and not text, because path and query may hold any above 0x7F, in UTF-8 or not.
+    target: &'h [u8],
+    version: Version,
+    /// The length of the line with its end.
+    len: usize,
+}
+
+/// Takes the first line of a head apart. SP alone separates, because octets of the target may count
+/// as white space elsewhere.
+fn request_line(head: &[u8]) -> Result<RequestLine<'_>, httparse::Error> {
+    use httparse::Error;
+
+    let to_space = |from: usize| memchr::memchr(b' ', &head[from..]).map(|n| from + n);
+    let method_end = to_space(0).ok_or(Error::Token)?;
+    let target_end = to_space(method_end + 1).ok_or(Error::Token)?;
+    let method = &head[..method_end];
+    let target = &head[method_end + 1..target_end];
+    let is_token = |b: &u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b);
+    if method.is_empty()
+        || !method.iter().all(is_token)
+        || target.is_empty()
+        || !target.iter().all(|&b| b > b' ' && b != 0x7F)
+    {
+        return Err(Error::Token);
+    }
+    let rest = &head[target_end + 1..];
+    let version = match rest.get(..8) {
+        Some(b"HTTP/1.0") => Version::Http10,
+        Some(b"HTTP/1.1") => Version::Http11,
+        _ => return Err(Error::Version),
+    };
+    if !rest[8..].starts_with(b"\r\n") {
+        return Err(Error::NewLine);
+    }
+    Ok(RequestLine {
+        method,
+        target,
+        version,
+        len: target_end + 1 + 8 + 2,
     })
 }
 
-fn parse_request_with<'h>(
-    head: &'h Bytes,
-    mut parsed: httparse::Request<'_, 'h>,
-) -> Result<RequestHead, RequestError> {
-    match parsed.parse(head) {
-        Ok(httparse::Status::Complete(n)) if n == head.len() => {}
-        Ok(_) => return Err(RequestError::Syntax(httparse::Error::NewLine)),
-        Err(error) => return Err(RequestError::Syntax(error)),
-    }
-    let method = parsed.method.unwrap_or_default();
-    let version = Version::from_minor(parsed.version);
-    let raw_target = parsed.path.unwrap_or_default();
-    let fields = fields(head, parsed.headers);
+pub fn parse_request(head: &Bytes) -> Result<RequestHead, RequestError> {
+    let line = request_line(head).map_err(RequestError::Syntax)?;
+    let version = line.version;
+    let fields = Fields::parse_after(head, line.len).map_err(RequestError::Syntax)?;
 
     let host = {
         let mut hosts = fields.get_all("Host");
@@ -493,9 +529,9 @@ fn parse_request_with<'h>(
         return Err(RequestError::Host);
     }
 
-    let (target, authority, user_info) = parse_target(head, method, raw_target, host)?;
+    let (target, authority, user_info) = parse_target(head, line.method, line.target, host)?;
     Ok(RequestHead {
-        method: head.slice_ref(method.as_bytes()),
+        method: head.slice_ref(line.method),
         target,
         authority,
         version,
@@ -506,75 +542,83 @@ fn parse_request_with<'h>(
 
 fn parse_target(
     head: &Bytes,
-    method: &str,
-    raw: &str,
+    method: &[u8],
+    raw: &[u8],
     host: Option<&str>,
 ) -> Result<(Target, Authority, Option<Range<usize>>), RequestError> {
-    if method == "CONNECT" {
-        let authority = Authority::parse(raw).ok_or(RequestError::Target)?;
+    // An authority is ASCII, so nothing is lost where it has to be text.
+    let parse_authority = |octets| {
+        let text = std::str::from_utf8(octets).ok();
+        text.and_then(Authority::parse).ok_or(RequestError::Target)
+    };
+    if method == b"CONNECT" {
+        let authority = parse_authority(raw)?;
         return match authority.port {
             Some(_) => Ok((Target::Tunnel, authority, None)),
             None => Err(RequestError::PortlessConnect),
         };
     }
-    // Visible ASCII only, and no fragment: neither may appear in a request target.
-    if !raw.bytes().all(|b| b.is_ascii_graphic() && b != b'#') {
+    // HTTP-19 leaves a choice here. No client means to send a fragment.
+    if memchr::memchr(b'#', raw).is_some() {
         return Err(RequestError::Target);
     }
-    if raw == "*" || raw.starts_with('/') {
+    if raw == b"*" || raw.starts_with(b"/") {
         let path = match (raw, method) {
-            ("*", "OPTIONS") => Bytes::new(),
-            ("*", _) => return Err(RequestError::Target),
-            _ => head.slice_ref(raw.as_bytes()),
+            (b"*", b"OPTIONS") => Bytes::new(),
+            (b"*", _) => return Err(RequestError::Target),
+            _ => head.slice_ref(raw),
         };
         let authority = host.and_then(Authority::parse).ok_or(RequestError::Host)?;
         let scheme = Bytes::from_static(b"http");
         return Ok((Target::Resource { scheme, path }, authority, None));
     }
 
-    let (scheme, rest) = raw.split_once("://").ok_or(RequestError::Target)?;
-    let scheme_ok = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+    // A scheme has no colon, so the first one ends it.
+    let colon = memchr::memchr(b':', raw).ok_or(RequestError::Target)?;
+    let (scheme, rest) = raw.split_at(colon);
+    let rest = rest.strip_prefix(b"://").ok_or(RequestError::Target)?;
+    let scheme_ok = scheme.first().is_some_and(u8::is_ascii_alphabetic)
         && scheme
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b));
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(b));
     if !scheme_ok {
         return Err(RequestError::Target);
     }
-    let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
-    let path = if path.starts_with('/') || (path.is_empty() && method == "OPTIONS") {
-        head.slice_ref(path.as_bytes())
+    let (authority, path) = rest.split_at(memchr::memchr2(b'/', b'?', rest).unwrap_or(rest.len()));
+    let path = if path.starts_with(b"/") || (path.is_empty() && method == b"OPTIONS") {
+        head.slice_ref(path)
     } else {
-        Bytes::from(format!("/{path}"))
+        Bytes::from([b"/", path].concat())
     };
-    let scheme = if scheme.eq_ignore_ascii_case("http") {
+    let scheme = if scheme.eq_ignore_ascii_case(b"http") {
         Bytes::from_static(b"http")
     } else {
         scheme.to_ascii_lowercase().into()
     };
     // RFC 9110 §4.2.4 would have this refused. Some clients send it beside an Authorization field,
     // so the request is served as if it were absent.
-    let (user_info, authority) = match authority.split_once('@') {
-        Some((user, host)) if is_user_info(user) => {
-            let start = raw.len() - rest.len();
-            let start = start + (raw.as_ptr().addr() - head.as_ptr().addr());
-            (Some(start..start + user.len() + 1), host)
+    let (user_info, authority) = match memchr::memchr(b'@', authority) {
+        Some(at) if is_user_info(&authority[..at]) => {
+            let start = rest.as_ptr().addr() - head.as_ptr().addr();
+            (Some(start..start + at + 1), &authority[at + 1..])
         }
         Some(_) => return Err(RequestError::Target),
         None => (None, authority),
     };
-    let authority = Authority::parse(authority).ok_or(RequestError::Target)?;
+    let authority = parse_authority(authority)?;
     Ok((Target::Resource { scheme, path }, authority, user_info))
 }
 
 /// RFC 3986 §3.2.1.
-fn is_user_info(text: &str) -> bool {
-    let escaped = text.split('%').skip(1).all(|rest| {
-        matches!(rest.as_bytes(), [a, b, ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit())
-    });
+fn is_user_info(octets: &[u8]) -> bool {
+    let escaped = octets
+        .split(|&b| b == b'%')
+        .skip(1)
+        .all(|rest| matches!(rest, [a, b, ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit()));
     escaped
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:".contains(&b))
+        && octets
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:".contains(b))
 }
 
 pub fn parse_response(head: &Bytes) -> Result<ResponseHead, ResponseError> {

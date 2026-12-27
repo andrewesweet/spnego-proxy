@@ -216,6 +216,8 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
 #[derive(Clone, Debug)]
 pub struct Head {
     pub line: String,
+    /// The start line as it arrived. `line` replaces what is not UTF-8.
+    pub raw_line: Vec<u8>,
     pub headers: Vec<(String, String)>,
 }
 
@@ -236,6 +238,14 @@ impl Head {
         self.line.split_whitespace().nth(1).unwrap_or("")
     }
 
+    /// The octets between the first and the last space of a request line.
+    pub fn raw_target(&self) -> &[u8] {
+        let line = &self.raw_line[..];
+        let first = line.iter().position(|&b| b == b' ').expect("a space");
+        let last = line.iter().rposition(|&b| b == b' ').expect("a space");
+        line.get(first + 1..last).expect("two spaces")
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -245,6 +255,8 @@ impl Head {
 }
 
 pub fn parse_head(bytes: &[u8]) -> Head {
+    let end = bytes.windows(2).position(|pair| pair == b"\r\n");
+    let raw_line = bytes[..end.unwrap_or(bytes.len())].to_vec();
     let text = String::from_utf8_lossy(bytes);
     let mut lines = text.split("\r\n");
     let line = lines.next().unwrap_or_default().to_owned();
@@ -257,7 +269,11 @@ pub fn parse_head(bytes: &[u8]) -> Head {
             (name.trim().to_owned(), value.trim().to_owned())
         })
         .collect();
-    Head { line, headers }
+    Head {
+        line,
+        raw_line,
+        headers,
+    }
 }
 
 pub struct Response {

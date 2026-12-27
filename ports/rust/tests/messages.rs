@@ -947,6 +947,49 @@ async fn user_information_in_the_target_goes_nowhere() {
     }
 }
 
+/// HTTP-19. The octets arrive as sent, whether or not they are text. A terminal TRACE echoes them.
+#[tokio::test]
+async fn path_and_query_arrive_octet_for_octet() {
+    let printable = b"/a%?%zz\"<>[\\]^`{|}&/../x//y%2f%2F?".to_vec();
+    let high: Vec<u8> = b"/?".iter().copied().chain(0x80..=0xFF).collect();
+    let spaces = "/\u{85}\u{a0}\u{2028}?\u{3000}".as_bytes().to_vec();
+    for direct in [false, true] {
+        let route = route(direct, ok).await;
+        let host = &route.host;
+        let absolute = format!("http://{host}").into_bytes();
+        let mut client = Wire::connect(route.proxy.addr).await;
+        let mut expected = Vec::new();
+        let end = format!(" HTTP/1.1\r\nHost: {host}\r\n");
+        for rest in [&printable, &high, &spaces] {
+            for start in [&b""[..], &absolute] {
+                let target = [start, rest].concat();
+                for method in ["GET", "OPTIONS", "PROPFIND"] {
+                    let request = [method.as_bytes(), b" ", &target, end.as_bytes(), b"\r\n"];
+                    client.write_all(&request.concat()).await.expect("send");
+                    assert_eq!(read_response(&mut client).await.status(), 200);
+                    expected.push(if direct {
+                        rest.clone()
+                    } else {
+                        [&absolute[..], rest].concat()
+                    });
+                }
+                let head = [
+                    b"TRACE ",
+                    &target[..],
+                    end.as_bytes(),
+                    b"Max-Forwards: 0\r\n\r\n",
+                ];
+                let mut client = Wire::connect(route.proxy.addr).await;
+                client.write_all(&head.concat()).await.expect("send");
+                assert_eq!(read_response(&mut client).await.body, head.concat());
+            }
+        }
+        let requests = route.server.requests();
+        let targets: Vec<_> = requests.iter().map(common::Head::raw_target).collect();
+        assert_eq!(targets, expected);
+    }
+}
+
 /// HTTP-17 with HTTP-14: an endless response line costs the server connection only.
 #[tokio::test]
 async fn a_response_head_over_the_limit_gets_502() {

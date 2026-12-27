@@ -17,6 +17,13 @@ fuzz_target!(|data: &[u8]| {
     // No CR, LF or NUL may survive anywhere that is copied to the next server.
     let clean = |bytes: &[u8]| !bytes.iter().any(|b| b"\r\n\0".contains(b));
     assert!(clean(&head.method) && clean(head.authority.as_str().as_bytes()));
+    // Path and query are the end of the received target, octet for octet.
+    let sent: Vec<_> = raw.splitn(3, |&b| b == b' ').collect();
+    assert!(sent[1].iter().all(|&b| b > b' ' && b != 0x7F));
+    if let Target::Resource { path, .. } = &head.target {
+        let made = path.strip_prefix(b"/").unwrap_or(path);
+        assert!(sent[1].ends_with(path) || (sent[1].ends_with(made) && !made.starts_with(b"/")));
+    }
     for field in head.fields.iter() {
         assert!(clean(field.name) && clean(field.value) && !field.name.is_empty());
         assert!(!field.name.iter().any(u8::is_ascii_whitespace));
@@ -48,7 +55,8 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(again.authority.as_str(), head.authority.as_str());
         assert_eq!(again.fields, head.fields);
         // The scheme is lost in origin-form.
-        if for_proxy || matches!(&head.target, Target::Resource { scheme, .. } if **scheme == *b"http")
+        if for_proxy
+            || matches!(&head.target, Target::Resource { scheme, .. } if **scheme == *b"http")
         {
             assert_eq!(again.target, head.target);
         }
