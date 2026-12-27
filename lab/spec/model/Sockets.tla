@@ -9,7 +9,7 @@ VARIABLE idx, gap, askSeen, headSeen
 rv == <<v,idx,gap,askSeen,headSeen>>
 ReplayInit == Init /\ idx=0 /\ gap=0 /\ askSeen=FALSE /\ headSeen=FALSE
 Match(a) == /\ idx<Len(Obs) /\ Obs[idx+1]=a /\ idx'=idx+1 /\ gap'=0
-Hidden == {"Admit","Contact","Ask.a","Read.200","Commit","PassHead",
+Hidden == {"Serve","Admit","Contact","Ask.a","Read.200","Commit","PassHead",
            "Receiveup","Receivedown","ReadEndup","ReadEnddown","Passup","Passdown",
            "PassEndup","PassEnddown","Close"}
 SocketStep ==
