@@ -5,8 +5,9 @@ the Go binary and follows the [version 2 rules](../../lab/spec/DECISIONS.md).
 
 This port is Linux only and uses MIT Kerberos through `libkrb5` (password mode only). Cache mode and
 native GSS-API are out of scope. Set a TCP-capable `kdc` entry for each realm in the Kerberos
-profile. The port uses the configured hosts in order, with port 88 by default. It does not use
-UDP, DNS SRV discovery or a KDC proxy. This keeps each password proof to one sending.
+profile. The port prefers the last responsive KDC and tries other configured hosts on failure.
+The default port is 88. The proxy never retries a password proof at another KDC. It does not
+use UDP, DNS SRV discovery or a KDC proxy.
 
 ## Build
 

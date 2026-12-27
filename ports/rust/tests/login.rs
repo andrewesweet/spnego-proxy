@@ -915,3 +915,22 @@ fn only_a_proven_tgt_can_trigger_an_immediate_replacement() {
     source.token().unwrap();
     assert_eq!(logins.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn provider_unwind_releases_waiters_and_future_requests() {
+    struct Crashed;
+    impl TokenSource for Crashed {
+        fn token(&mut self) -> Result<String, AuthError> {
+            panic!("provider stopped during the attempt");
+        }
+    }
+    let (tokens, worker) = queue::start(|| Crashed);
+    for _ in 0..2 {
+        let result = tokio::time::timeout(Duration::from_secs(2), tokens.get())
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(AuthError::Other(_))));
+    }
+    drop(tokens);
+    assert!(worker.join().is_err());
+}
