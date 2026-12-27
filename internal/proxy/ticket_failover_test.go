@@ -177,7 +177,7 @@ func writeLoopbackKDCReply(conn net.Conn, reply []byte) error {
 	if len(reply) > 1<<24 {
 		return errors.New("oversize reply")
 	}
-	if err := binary.Write(conn, binary.BigEndian, uint32(len(reply))); err != nil {
+	if err := binary.Write(conn, binary.BigEndian, uint32(len(reply))); err != nil { //nolint:gosec // limited to 16 MiB above
 		return err
 	}
 	_, err := conn.Write(reply)
