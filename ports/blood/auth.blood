@@ -273,18 +273,23 @@ fn Attempt.replace_tgt(mut a: Attempt) needs { Kdc, std.sys.Fs, std.sys.Clock, L
 }
 
 fn Attempt.run(mut a: Attempt) -> Ticket needs { Kdc, std.sys.Fs, std.sys.Clock, Log } fails { TokenError } {
+    let barred = false
     if a.login {
         // The second read can bar a previously admitted login. The held
         // TGT still works in that case, even if the password disappeared.
         if (try a.replace_tgt()) is .Err(e) {
             if !(e is .Credential(_)) || !a.source.usable(std.sys.Clock.wall().ns) { fail e }
+            barred = true
         }
     }
     let .Some(tgt) = a.source.ticket else { fail .Credential("missing ticket") }
     match try Kdc.fetch(tgt, a.left()) {
         .Ok(t) => t,
         .Err(e) => {
-            if e.code is 20 | 32 { a.source.forget() }
+            if e.code is 20 | 32 {
+                a.source.forget()
+                if barred { fail .Credential("no TGT and the password is unavailable") }
+            }
             if e.code is 31 | 44 { a.source.doubt = true }
             fail e.failure()
         },

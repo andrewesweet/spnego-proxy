@@ -1,6 +1,10 @@
 /* MIT owns the protocol, credentials and authenticators. Blood owns admission
  * and the password policy. A step stops between challenge and proof so that
  * Blood can re-read the file. Each output packet is sent once, over TCP. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <pthread.h>
 #include <stddef.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -21,6 +25,7 @@ typedef struct {
     krb5_principal who;
     krb5_init_creds_context login;
     krb5_get_init_creds_opt *opts;
+    int proving;
     krb5_data reply;
     krb5_creds *creds;
 } ticket;
@@ -49,6 +54,74 @@ static int transfer(int fd, int writing, void *data, size_t n, uint64_t until) {
     return 0;
 }
 
+/* A stalled resolver cannot own the attempt. It holds only a copy of
+ * the address, never tickets or passwords. The last party frees it. */
+struct lookup {
+    char host[1025], port[6];
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    int done;
+    struct addrinfo *result;
+};
+
+static void drop_lookup(struct lookup *q) {
+    pthread_mutex_destroy(&q->lock);
+    pthread_cond_destroy(&q->changed);
+    free(q);
+}
+
+static void *resolve_kdc(void *arg) {
+    struct lookup *q = arg;
+    struct addrinfo hints = {.ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICSERV};
+    struct addrinfo *result = NULL;
+    if (getaddrinfo(q->host, q->port, &hints, &result)) result = NULL;
+    pthread_mutex_lock(&q->lock);
+    if (q->done) {
+        pthread_mutex_unlock(&q->lock);
+        if (result) freeaddrinfo(result);
+        drop_lookup(q);
+    } else {
+        q->result = result;
+        q->done = 1;
+        pthread_cond_signal(&q->changed);
+        pthread_mutex_unlock(&q->lock);
+    }
+    return NULL;
+}
+
+static struct addrinfo *resolve_until(const char *host, const char *port, uint64_t until) {
+    struct addrinfo hints = {.ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICSERV | AI_NUMERICHOST};
+    struct addrinfo *result = NULL;
+    if (!getaddrinfo(host, port, &hints, &result)) return result;
+    struct lookup *q = calloc(1, sizeof *q);
+    if (!q) return NULL;
+    strcpy(q->host, host);
+    strcpy(q->port, port);
+    if (pthread_mutex_init(&q->lock, NULL)) { free(q); return NULL; }
+    if (pthread_cond_init(&q->changed, NULL)) {
+        pthread_mutex_destroy(&q->lock);
+        free(q);
+        return NULL;
+    }
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, resolve_kdc, q)) { drop_lookup(q); return NULL; }
+    pthread_detach(worker);
+    struct timespec limit = {until / 1000000000, until % 1000000000};
+    pthread_mutex_lock(&q->lock);
+    while (!q->done && !pthread_cond_clockwait(&q->changed, &q->lock, CLOCK_MONOTONIC, &limit)) {}
+    int finished = q->done;
+    result = q->result;
+    q->done = 1;
+    pthread_mutex_unlock(&q->lock);
+    if (finished) drop_lookup(q);
+    return result;
+}
+
+static uint64_t share(uint64_t until, size_t remaining) {
+    uint64_t now = now_ns();
+    return now < until ? now + (until - now) / remaining : until;
+}
+
 static int contact(const char *entry, uint64_t until) {
     char host[1025], port[6] = "88";
     if (!strncmp(entry, "tcp/", 4)) entry += 4;
@@ -65,10 +138,13 @@ static int contact(const char *entry, uint64_t until) {
         if (*end != ':' || strlen(++end) >= sizeof port) return -1;
         strcpy(port, end);
     }
-    struct addrinfo hints = {.ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICSERV}, *addrs = NULL;
-    if (getaddrinfo(host, port, &hints, &addrs)) return -1;
+    struct addrinfo *addrs = resolve_until(host, port, until);
+    if (!addrs) return -1;
+    size_t left = 0;
+    for (struct addrinfo *a = addrs; a; a = a->ai_next) left++;
     int fd = -1;
     for (struct addrinfo *a = addrs; a && now_ns() < until; a = a->ai_next) {
+        uint64_t due = share(until, left--);
         fd = socket(a->ai_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (fd < 0) continue;
         if (!connect(fd, a->ai_addr, a->ai_addrlen)) break;
@@ -77,7 +153,7 @@ static int contact(const char *entry, uint64_t until) {
             int err = 0;
             socklen_t len = sizeof err;
             uint64_t now = now_ns();
-            if (now < until && poll(&p, 1, (int)((until - now + 999999) / 1000000)) > 0 &&
+            if (now < due && poll(&p, 1, (int)((due - now + 999999) / 1000000)) > 0 &&
                 !getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) && !err) break;
         }
         close(fd);
@@ -87,27 +163,12 @@ static int contact(const char *entry, uint64_t until) {
     return fd;
 }
 
-static int send_packet(ticket *t, krb5_data *realm, krb5_data *packet,
-                       uint64_t until, int64_t *proof) {
-    profile_t profile;
-    int fd = -1;
-    if (krb5_get_profile(t->ctx, &profile)) return KRB5_REALM_UNKNOWN;
-    char *name = strndup(realm->data, realm->length);
-    const char *path[] = {"realms", name, "kdc", NULL};
-    char **values = NULL;
-    if (name && !profile_get_values(profile, path, &values)) {
-        for (size_t i = 0; fd < 0 && values[i]; i++) fd = contact(values[i], until);
-        profile_free_list(values);
-    }
-    free(name);
-    profile_release(profile);
-    if (fd < 0) return KRB5_KDC_UNREACH;
-
+static int exchange(ticket *t, int fd, krb5_data *packet, uint64_t until, int64_t *sent) {
     uint32_t len = htonl(packet->length);
     int rc = KRB5_KDC_UNREACH;
     if (transfer(fd, 1, &len, 4, until) ||
         transfer(fd, 1, packet->data, packet->length, until)) goto done;
-    if (proof) *proof = 1;
+    if (sent) *sent = 1;
     if (transfer(fd, 0, &len, 4, until)) goto done;
     len = ntohl(len);
     if (!len || len > 16 * 1024 * 1024) goto done;
@@ -117,8 +178,39 @@ static int send_packet(ticket *t, krb5_data *realm, krb5_data *packet,
     if (!transfer(fd, 0, t->reply.data, len, until) && now_ns() < until) rc = 0;
 done:
     close(fd);
+    if (rc) {
+        krb5_free_data_contents(t->ctx, &t->reply);
+        t->reply = (krb5_data){0};
+    }
     return rc;
 }
+
+static int send_packet(ticket *t, krb5_data *realm, krb5_data *packet,
+                       uint64_t until, int64_t *sent, int login_proof) {
+    profile_t profile;
+    int rc = KRB5_KDC_UNREACH;
+    if (krb5_get_profile(t->ctx, &profile)) return KRB5_REALM_UNKNOWN;
+    char *name = strndup(realm->data, realm->length);
+    const char *path[] = {"realms", name, "kdc", NULL};
+    char **values = NULL;
+    if (name && !profile_get_values(profile, path, &values)) {
+        size_t n = 0;
+        while (values[n]) n++;
+        for (size_t i = 0; i < n && now_ns() < until; i++) {
+            uint64_t due = share(until, n - i);
+            int fd = contact(values[i], due);
+            if (fd < 0) continue;
+            rc = exchange(t, fd, packet, login_proof ? until : due, sent);
+            /* Never fail over with a password proof already sent. */
+            if (!rc || (login_proof && *sent)) break;
+        }
+        profile_free_list(values);
+    }
+    free(name);
+    profile_release(profile);
+    return rc;
+}
+
 static void krb_error(krb5_context ctx, krb5_error_code rc, const char *what, char *err, size_t cap) {
     const char *msg = ctx ? krb5_get_error_message(ctx, rc) : NULL;
     snprintf(err, cap, "%s: %s", what, msg ? msg : "unknown error");
@@ -176,8 +268,7 @@ static int step(ticket *t, krb5_tkt_creds_context service, uint64_t until, int64
     t->reply = (krb5_data){0};
     *more = flags != 0;
     if (!rc && *more) {
-        if (proof && *proof) rc = KRB5KDC_ERR_PREAUTH_REQUIRED;
-        else rc = send_packet(t, &realm, &out, until, proof);
+        rc = send_packet(t, &realm, &out, until, proof, proof && t->proving);
     }
     krb5_free_data_contents(t->ctx, &out);
     krb5_free_data_contents(t->ctx, &realm);
@@ -215,13 +306,19 @@ int32_t proxy_krb_login(uint64_t handle, const uint8_t *password, size_t length,
     ticket *t = (ticket *)(uintptr_t)handle;
     char *secret = strndup((const char *)password, length);
     if (!secret) return KRB5_CC_NOMEM;
+    t->proving = 1;
     int rc = krb5_init_creds_set_password(t->ctx, t->login, secret);
     explicit_bzero(secret, length);
     free(secret);
     int more = 1;
     while (!rc && more) {
         rc = step(t, NULL, until, &times[2], &more);
-        if (!rc && more) rc = reply_error(t);
+        if (!rc && more) {
+            rc = reply_error(t);
+            /* A further round of the same pre-authentication method is
+             * one proof. Never restart it on rejection or new hints. */
+            if (rc == KRB5KDC_ERR_MORE_PREAUTH_DATA_REQUIRED) rc = 0;
+        }
     }
     krb5_creds c = {0};
     if (!rc) rc = krb5_init_creds_get_creds(t->ctx, t->login, &c);
@@ -299,10 +396,13 @@ static const uint8_t ap_req_start[] = "\x06\x09\x2a\x86\x48\x86\xf7\x12\x01\x02\
 /* NegTokenInit offers just the Kerberos mechanism, as in RFC 4178. */
 static const uint8_t mechs[] = "\xa0\x0d\x30\x0b\x06\x09\x2a\x86\x48\x86\xf7\x12\x01\x02\x02";
 
-/* Only the token task makes authenticators. Keep the upper bound across
- * ticket changes too. If wall time moves back, advance MIT's clock for
- * this context alone. Never send a token from a window that went back. */
-static int64_t last_usec;
+/* Only the token task uses these ranges. Reserve an interval around
+ * each authenticator, across ticket changes. Keep gaps after a forward
+ * jump so a corrected clock need not follow that jump indefinitely. */
+typedef struct { int64_t first, last; } interval;
+static interval used[64];
+static size_t ranges;
+
 static int64_t clock_usec(krb5_context ctx) {
     krb5_timestamp sec;
     krb5_int32 usec;
@@ -310,13 +410,43 @@ static int64_t clock_usec(krb5_context ctx) {
     return (int64_t)(uint32_t)sec * 1000000 + usec;
 }
 
-static int start_window(krb5_context ctx) {
-    int64_t now = clock_usec(ctx);
-    if (now < 0) return -1;
-    if (now > last_usec) return 0;
-    int64_t next = last_usec + 1;
-    return krb5_set_real_time(ctx, (krb5_timestamp)(next / 1000000),
-                              (krb5_int32)(next % 1000000));
+static int64_t start_window(krb5_context ctx) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts)) return -1;
+    int64_t next = (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+    for (size_t i = 0; i < ranges; i++) {
+        if (next >= used[i].first && next <= used[i].last) next = used[i].last + 1;
+    }
+    if (krb5_set_real_time(ctx, (krb5_timestamp)(next / 1000000),
+                           (krb5_int32)(next % 1000000))) return -1;
+    return clock_usec(ctx);
+}
+
+static int reserve_window(int64_t first, int64_t last) {
+    if (last < first) return 0;
+    size_t pos = 0;
+    while (pos < ranges && used[pos].last < first) pos++;
+    if (pos < ranges && last >= used[pos].first) return 0;
+    if (pos && first - used[pos - 1].last < 1000000) {
+        used[pos - 1].last = last;
+        return 1;
+    }
+    /* Keep memory bounded. Merging can skip unused times but never
+     * allows reuse. Preserve the largest gap, e.g. a clock correction. */
+    if (ranges == sizeof used / sizeof *used) {
+        size_t k = 0;
+        for (size_t i = 1; i + 1 < ranges; i++) {
+            if (used[i+1].first - used[i].last < used[k+1].first - used[k].last) k = i;
+        }
+        used[k].last = used[k+1].last;
+        ranges--;
+        memmove(used + k + 1, used + k + 2, (ranges - k - 1) * sizeof *used);
+        return reserve_window(first, last);
+    }
+    memmove(used + pos + 1, used + pos, (ranges - pos) * sizeof *used);
+    used[pos] = (interval){first, last};
+    ranges++;
+    return 1;
 }
 
 int64_t proxy_krb_token(uint64_t handle, uint8_t *out, size_t out_cap, char *err, size_t cap) {
@@ -328,15 +458,15 @@ int64_t proxy_krb_token(uint64_t handle, uint8_t *out, size_t out_cap, char *err
     krb5_auth_context auth = NULL;
     krb5_data req = {0, 0, NULL};
     int64_t n = -1;
-    if (!t->creds || start_window(t->ctx)) return -1;
+    int64_t first = start_window(t->ctx);
+    if (!t->creds || first < 0) return -1;
     if (krb5_auth_con_init(t->ctx, &auth)) return -1;
     if (krb5_auth_con_setflags(t->ctx, auth, KRB5_AUTH_CONTEXT_DO_SEQUENCE) == 0 &&
         krb5_auth_con_set_req_cksumtype(t->ctx, auth, 0x8003) == 0 &&
         krb5_mk_req_extended(t->ctx, &auth, AP_OPTS_USE_SUBKEY, &checksum, t->creds, &req) == 0) {
         size_t len = sizeof ap_req_start - 1 + req.length;
         int64_t end_usec = clock_usec(t->ctx);
-        if (end_usec > last_usec && len + (sizeof mechs - 1) + 64 <= out_cap) {
-            last_usec = end_usec;
+        if (reserve_window(first, end_usec) && len + (sizeof mechs - 1) + 64 <= out_cap) {
             uint8_t *end = out + out_cap, *p = end - req.length;
             memcpy(p, req.data, req.length);
             memcpy(p -= sizeof ap_req_start - 1, ap_req_start, sizeof ap_req_start - 1);
