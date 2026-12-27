@@ -241,7 +241,8 @@ first (TUNNEL-7).
 **Broken by:** The target accepts the connection. The proxy answers 503, closes, and does so for
 every request.
 **Undecided:** A target that aborts within the tolerance after its handshake. The proxy's TCP can
-report that as a failed attempt, so a 502 is right too. A failed connection attempt while the machine
+report that as a failed attempt, so a 502 is right too, with `error=connection_refused` or
+`error=connection_terminated`. A failed connection attempt while the machine
 has no file descriptors or memory left. Such a run is void. A test that sees only sockets cannot say
 whether the KDC was contacted for this request or for another one at the same time. It cannot say
 either whether a connection was opened before or after the admission if the two are closer than its

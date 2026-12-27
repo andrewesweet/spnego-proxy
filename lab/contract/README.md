@@ -45,8 +45,8 @@ is registered in `CodedCases`. Coded cases use the same black-box process
 interface through `lab/internal/env`; no contestant code is imported.
 
 Cases derived directly from `lab/spec/rules/tunnel.md` and
-`lab/spec/rules/breaker.md` use the marked catalogue ids `FEAT-RULE-1` to
-`FEAT-RULE-23` (the `FEAT-RULE-` prefix is reserved for this set). List them
+`lab/spec/rules/breaker.md` use the marked catalogue ids from `FEAT-RULE-1` to
+`FEAT-RULE-36` (24 to 29 are unused; the `FEAT-RULE-` prefix is reserved for this set). List them
 and their case ids with one command:
 
 ```sh
@@ -60,6 +60,12 @@ cases and `FEAT-RULE-16` to `FEAT-RULE-23` are the second batch of BREAKER
 and TUNNEL rule cases; `FEAT-RULE-10` notes that it replaces FEAT-BREAKER-1's
 sentence about refusals counting, while FEAT-BREAKER-1 is left unchanged for
 now.
+
+`FEAT-RULE-30` to `FEAT-RULE-36` test the adopted BREAKER promises. They drive
+the flags `-password-tries` and `-password-pause` and put a scripted relay
+(`lab/internal/env/kdc_script.go`) in front of the KDC. The round-one versions
+of all three ports fail each of them except `FEAT-RULE-33`, because the
+promises start with round two.
 
 ## Running
 
