@@ -23,7 +23,9 @@ Empty == [since |-> 0, starter |-> 0, sent |-> FALSE, value |-> None,
           grant |-> FALSE, fatal |-> FALSE, rejected |-> FALSE, mine |-> 0,
           \* 6. The TGT was due at the admission. The login brought none. 3. Something
           \* went wrong. 10. End of the granted ticket.
-          due |-> FALSE, over |-> FALSE, trouble |-> FALSE, end |-> 0]
+          due |-> FALSE, over |-> FALSE, trouble |-> FALSE, end |-> 0,
+          \* 3. The proxy looks for a KDC.
+          seek |-> FALSE]
 NoTgt == [expiry |-> 0, replace |-> 0, renewed |-> FALSE,
           served |-> FALSE, doubted |-> FALSE, id |-> 0]
 Life == IF Mode="long" THEN 18 ELSE 6
@@ -122,6 +124,8 @@ Observe(n,d,y) ==
         [audit EXCEPT !.retired=@ \cup {g.id}, !.bad=TRUE]
  [] n="Read" /\ d[1] \in {"20","32","31","44","decline","error"} ->
         [audit EXCEPT !.bad=TRUE, !.loginBad=@ \/ a.step \in {"as","proof"}]
+ \* 3,6. Silence is no good answer, and the way that it ended has brought none.
+ [] n="Abandon" -> [audit EXCEPT !.bad=TRUE, !.loginBad=@ \/ a.step \in {"as","proof"}]
  [] n="Tick" /\ Live -> [audit EXCEPT !.until=IF @<=t+1 THEN 0 ELSE @-(t+1-y.now)]
  [] n \in EndNames ->
         [audit EXCEPT !.out=@-1,
@@ -168,6 +172,10 @@ Check(n,d,y,b) ==
  \* 3. Every answer so far was good and none is awaited.
  [] n="Failure" /\ audit.wire /\ ~audit.bad /\ a.step="idle"
       /\ ~Barred(a.value) /\ ~Spent -> "R3 gave up"
+ \* 3. It waits for no answer and does nothing.
+ [] n="Tick" /\ a.active /\ a.step="idle" /\ a.answer=None /\ ~a.seek -> "R3 idle"
+ \* 3. An answer to a message that the proxy no longer waits for.
+ [] n="Late" /\ (y.tgt#g \/ y.marked#x.marked \/ y.proofs#x.proofs \/ y.a#a) -> "R3 late answer"
  \* 6. An answer declined one way to a new TGT, none is awaited, and the other is open.
  [] n="Failure" /\ audit.wire /\ audit.bad /\ a.step="idle" /\ ~a.fatal
       /\ audit.due /\ x.tgt.id \in {0,audit.old}
@@ -361,7 +369,7 @@ Login == /\ Mode#"cache" /\ (~Spent \/ a.proof#"none")
          /\ (~Usable \/ t>=g.replace \/ Fault="login407" \/ g.doubted \/ (a.asked /\ ~a.newTgt))
          /\ ~Barred(a.value)
 Send(n,k,v,step) ==
- Do(n,<<k,v>>,[x EXCEPT !.a.sent=TRUE, !.a.step=step, !.a.dest={k},
+ Do(n,<<k,v>>,[x EXCEPT !.a.sent=TRUE, !.a.step=step, !.a.dest={k}, !.a.seek=FALSE,
      !.a.value=IF n="Proof" THEN v ELSE @,
      !.a.proof=CASE n="Proof" -> "pending"
                  [] n="PrimaryProof" -> "primary"
@@ -440,7 +448,21 @@ Lost == \* 3,5 lab only, invisible to proxy
 Silence == \* 3 KDC absence. Tick needs no reply.
  /\ Ready /\ a.step#"idle" /\ ~Healthy /\ Do("Silence",<<>>,x)
 Late == \* 3 visible KDC, hidden discard
- /\ x.late /\ Do("Late",<<>>,[x EXCEPT !.late=FALSE])
+ /\ x.late /\ Do("Late",<<>>,[x EXCEPT !.late=FALSE,
+      !.marked=IF Fault="lateMark" THEN a.value ELSE @,
+      !.tgt=IF Fault="lateGrant" THEN NewTgt(t,x.seq+1) ELSE @])
+Seek == \* 3 hidden. The proxy looks for a KDC before its next message.
+ /\ Ready /\ a.step="idle" /\ ~a.seek /\ Do("Seek",<<>>,[x EXCEPT !.a.seek=TRUE])
+\* 3,6 hidden. The proxy has waited long enough for the answer to a login or a
+\* renewal, and the attempt goes on with what else it may do. The message stays
+\* sent: its proof is the one of this attempt and stays on the count.
+Abandon ==
+ /\ Ready /\ a.step \in {"as","proof","renew"} /\ Mode#"fast"
+ /\ Do("Abandon",<<a.step>>,[x EXCEPT !.a.step="idle", !.a.dest={}, !.a.trouble=TRUE, !.late=TRUE,
+      !.a.over=@ \/ a.step \in {"as","proof"},
+      !.a.proof=IF a.step#"proof" THEN @ ELSE IF Fault="proveAgain" THEN "none" ELSE "other",
+      !.proofs=IF a.step="proof" /\ Tries>0 /\ Fault="refundLost" THEN @-1 ELSE @,
+      !.a.mine=IF a.step="proof" /\ Tries>0 /\ Fault="refundLost" THEN @-1 ELSE @])
 \* 10. A ticket ends with the TGT that it came from, or earlier.
 From == IF a.step="foreign" THEN x.foreign ELSE g.expiry
 Ends == IF a.answer#"service" THEN {0} ELSE
@@ -546,6 +568,7 @@ Pass(delta) ==
 Tick ==
  /\ Live \/ t<Horizon
  /\ ~(Mode="fast" /\ a.active)
+ /\ ~(a.active /\ a.step="idle" /\ a.answer=None /\ ~a.seek) \/ Fault="dawdle" \* 3
  /\ Do("Tick",<<>>,Pass(IF Live /\ t=1 THEN 2 ELSE 0))
 Sleep == \* 9 lab only. A counted sleep is ordinary Tick.
  Do("Sleep",<<>>,x)
@@ -578,7 +601,7 @@ BadReplace == a.fatal /\
      (Fault="retired" /\ Send("TGS","primary",g.id,"tgs")))
 
 Ordinary == Arrive \/ Direct \/ Refresh \/ Challenge \/ Client \/ SendNext \/ Copy \/ Resend
-            \/ Answer \/ Lost \/ Silence \/ Late \/ Read \/ Failure \/ Void
+            \/ Answer \/ Lost \/ Silence \/ Seek \/ Abandon \/ Late \/ Read \/ Failure \/ Void
             \/ Withdrawal \/ Tick \/ Sleep \/ ClockStep \/ File \/ Kinit
             \/ EarlyEnd \/ Mutants
 \* 1-4,7. Urgent steps block time. Same-instant arrivals may join before an end.

@@ -1,0 +1,13 @@
+# BREAKER-5: a file that is saved again counts as a new password
+--- a/internal/proxy/auth_gokrb5.go
++++ b/internal/proxy/auth_gokrb5.go
+@@ -301,6 +301,9 @@
+ func (p *Gokrb5TokenProvider) passwordFingerprint(passwd []byte) [sha256.Size]byte {
+ 	mac := hmac.New(sha256.New, p.fingerprintKey[:])
+ 	_, _ = mac.Write(passwd)
++	if info, err := os.Stat(p.passwordFile); err == nil {
++		_, _ = mac.Write([]byte(info.ModTime().String()))
++	}
+ 	return [sha256.Size]byte(mac.Sum(nil))
+ }
+ 
