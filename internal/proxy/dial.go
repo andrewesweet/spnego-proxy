@@ -7,7 +7,22 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"time"
 )
+
+// NewTCPDialer gives the preferred address family a head start within
+// the shared connection budget. Go starts its timer after DNS.
+func NewTCPDialer(timeout time.Duration) *net.Dialer {
+	return &net.Dialer{Timeout: timeout, FallbackDelay: fallbackDelay(timeout)}
+}
+
+func fallbackDelay(limit time.Duration) time.Duration {
+	const normal = 250 * time.Millisecond
+	if limit == 0 {
+		return normal
+	}
+	return max(10*time.Millisecond, min(normal, limit/4))
+}
 
 // extractHost returns the host portion of addr, stripping any port suffix.
 // If addr has no port, it is returned unchanged.
@@ -59,7 +74,7 @@ func (c *UpstreamTLSConfig) BuildTLSConfig() error {
 func dialUpstream(addr string, tlsCfg UpstreamTLSConfig) (net.Conn, error) {
 	dialer := tlsCfg.Dialer
 	if dialer == nil {
-		dialer = &net.Dialer{}
+		dialer = NewTCPDialer(0)
 	}
 	if !tlsCfg.Enabled {
 		return dialer.Dial("tcp", addr)
