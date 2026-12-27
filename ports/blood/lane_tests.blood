@@ -87,7 +87,7 @@ fn new_rig() -> Rig
     let accepted = false
     for _ in 0..1000 {
         if done && accepted { break }
-        if !done { done = server.shake(true)? }
+        if !done { done = server.shake(secure.verify)? }
         let _ = relay(mut outer, mut inner, READ_SIZE)
         if !accepted { accepted = TestC.accept(peer.tls) == 1 }
         let _ = relay(mut inner, mut outer, READ_SIZE)
@@ -163,6 +163,10 @@ test "a TLS 1.2 upload ends without close_notify and the reply comes back whole"
         assert !r.is_live()
         let _ = read_wire(mut r.client)
         assert (r.client.rx.to_str() ?? "") == "the whole answer"
+        // The peer has sent its alert. Only now should it see the reply.
+        let _ = relay(mut r.outer, mut r.inner, READ_SIZE)
+        let _ = read_wire(mut r.peer)
+        assert r.peer.eof && !r.peer.broken
         r.end()
     }
 }
