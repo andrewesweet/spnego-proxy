@@ -325,10 +325,24 @@ func logUpstreamResponseError(proxyConn net.Conn, err error, clientAddr string) 
 	return pe
 }
 
-func typedError(base *proxyError, kind string) *proxyError {
-	pe := *base
-	pe.errorType = kind
-	return &pe
+func setupTimeoutError(kind string) *proxyError {
+	step := "waiting for the CONNECT response"
+	switch kind {
+	case errorTypeProxyInternalError:
+		step = "obtaining a token"
+	case "dns_timeout":
+		step = "looking up a name"
+	case errorTypeConnectionTimeout:
+		step = "connecting or negotiating TLS"
+	case "connection_write_timeout":
+		step = "sending CONNECT"
+	}
+	return &proxyError{
+		statusCode: http.StatusGatewayTimeout,
+		errorType:  kind,
+		message:    "Tunnel setup timed out while " + step + ".",
+		action:     "Retry the request. If setup needs longer, raise -tunnel-setup-timeout.",
+	}
 }
 
 func directError(pe *proxyError) *proxyError {
