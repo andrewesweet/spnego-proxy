@@ -5,7 +5,7 @@ of both connections. The proxy is an HTTP server to the client. In upstream mode
 client of the upstream proxy. After a 2xx it is a tunnel. All the time it is a TCP endpoint on two
 separate connections.
 
-Out of scope: how a token is obtained, how login attempts are limited, `Via` and loop detection, the
+Out of scope: how a token is obtained, how login attempts are limited, loop detection, the
 `Host` field, `-allowed-ips`, and the choice between upstream and direct mode. The rules for
 ordinary messages, written elsewhere, apply to the CONNECT, to its interim responses and to its
 refusal. This file names only what is special to CONNECT.
@@ -86,7 +86,7 @@ speaks of that.
 | T | limit for silence and for a blocked write in an open tunnel | `-idle-timeout`, default 5 minutes, 0 is off |
 | S | setting a tunnel up: from the admission of a CONNECT to its outcome | a new flag, `-tunnel-setup-timeout`, default 10 minutes, 0 is off |
 | D | time from the signal to stop to the end of the process | `-drain-timeout`, default 30 s. With 0 D has passed at the signal |
-| C | one connection attempt: name lookup, TCP and TLS together | a flag, default 30 s, which the README does not name |
+| C | one connection attempt: name lookup, TCP and TLS together | `-dial-timeout`, default 30 s, 0 is off |
 | F | a final drain, and a client that takes nothing of a refusal | 5 s |
 | B | bytes held for one direction of one exchange | fixed by the implementation, at least 1 |
 | K | client connections served at the same time | `-max-conns`, default 512, 0 or less is no limit |
@@ -205,13 +205,17 @@ stops was not "understood", and gets 400 instead.
 
 ### TUNNEL-4 An admitted request gets a 2xx exactly when its far side agrees
 
+> [RFC 9110 §5.1] A proxy MUST forward unrecognized header fields unless the field name is listed in the Connection header field [...]
+
+> [RFC 9110 §6.6.1] [...] append a corresponding Date header field [...]
+
 > [RFC 9110 §9.3.6] Any 2xx (Successful) response indicates that the sender (and all inbound proxies) will switch to tunnel mode immediately after the response header section; data received after that header section is from the server identified by the request target.
 
 > [RFC 9110 §9.3.6] A server MUST NOT send any Transfer-Encoding or Content-Length header fields in a 2xx (Successful) response to CONNECT. [...] Responses to the CONNECT method are not cacheable.
 
 > [RFC 9110 §15] A single request can have multiple associated responses: zero or more "interim" (non-final) responses with status codes in the "informational" (1xx) range, followed by exactly one "final" response with a status code in one of the other ranges.
 
-**Source:** RFC for "only when", hazard for "whenever", product promise for the new connection
+**Source:** RFC for "only when", hazard for "whenever", product promise for the new connection and field lines
 **Level:** MUST
 **Reading:** A 2xx speaks for "all inbound proxies", so the proxy cannot send it before the next hop
 has agreed. Whether the program at the target has accepted the connection is not visible and does not
@@ -237,6 +241,19 @@ target, and only that value may be used afterwards.
   far side after it is the abort of an open tunnel (TUNNEL-15), and no 502 is possible any more.
 - In the end: after the commit the proxy passes on the header section of the 2xx, all of it if the
   client makes room for it. An abort of the far side does not end this duty.
+- On the upstream route, forward the end-to-end fields of the agreement, including
+  unrecognised fields. Preserve the values and the separate lines for each name in
+  their received order. Field name case, surrounding whitespace and the relative
+  order of different names are free (RFC 9110 §5.3).
+- Remove `Connection` and every field named by any of its lines, ignoring case.
+  Also remove `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer`, `Upgrade`,
+  `Proxy-Authenticate`, `Proxy-Authentication-Info`, `Content-Length` and
+  `Transfer-Encoding`. Apply these removals before adding fields.
+- Append the proxy's own `Via` entry after the remaining entries (HTTP-9).
+  The entries may share a line or occupy separate lines.
+  Preserve a valid `Date`. A proxy with a clock adds the time of receipt if
+  `Date` is absent. It may pass on an invalid date or replace it with that time.
+  These forwarding duties do not apply to a locally generated direct agreement.
 - Released by, before the commit: client gone, S over, D over. For the decision also: stop. After it:
   client gone, F over, T over, D over.
 

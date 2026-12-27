@@ -50,6 +50,34 @@
     "udp-copy": {}
   },
   "faults": {
+    "zero-dial": [
+      "rule-zero-dial"
+    ],
+    "zero-read": [
+      "rule-zero-read"
+    ],
+    "agreement-via-first": [
+      "rule-agreement-split"
+    ],
+    "agreement-no-date": [
+      "rule-agreement-short"
+    ],
+    "agreement-framing": [
+      "rule-agreement-split"
+    ],
+    "agreement-auth": [
+      "rule-agreement-split"
+    ],
+    "agreement-option": [
+      "rule-agreement-split"
+    ],
+    "agreement-reverse": [
+      "rule-agreement-split"
+    ],
+    "agreement-empty": [
+      "rule-agreement-short",
+      "rule-agreement-split"
+    ],
     "abort-fin-direct": [
       "rule-promise-tunnel-15-reset"
     ],

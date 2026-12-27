@@ -99,7 +99,8 @@ of chunk data. Tunnel bytes are data after the agreement.
 **Source:** RFC and product decision 5.
 **Level:** MUST for the product.
 **Reading:** Silence has no request to answer. A timeout is distinct from malformed input.
-**Rule:** Start one `-read-timeout` when ready for each request. At its
+**Rule:** With a positive `-read-timeout`, start one timer when ready for
+each request. Zero disables this timer, even for the first request. At its
 expiry close silently if no request octet has arrived, including on a new
 connection. With a partial head send 408 `http_request_error` and close.
 A byte does not restart the deadline. Clear it after the head. Bodies
@@ -183,16 +184,28 @@ response use the received response version even if the client used another.
 **Broken by:** Writing `HTTP/1.1` or copying the request version into a response entry.
 **Undecided:** Nothing.
 
-### HTTP-10 Reject negative durations at startup
+### HTTP-10 Reject negative durations and honour zero
 
 **Source:** Hazard and product decision 10.
 **Level:** MUST for the product.
 **Reading:** A sign error can silently disable a timeout.
 **Rule:** A parsed duration below zero ends startup with exit status 1.
-This covers `-dial-timeout`, `-read-timeout`, `-drain-timeout`, `-keepalive`,
-`-idle-timeout`, `-response-timeout`, `-cb-timeout`, `-tunnel-setup-timeout`
-and `-password-pause`. Zero retains each flag's own meaning. Invalid duration
-syntax still exits 2. Integer flags such as `-max-conns` are unaffected.
+Invalid duration syntax still exits 2. Integer flags such as `-max-conns`
+are unaffected. Zero has the following meaning for each duration.
+Disabling one limit leaves the other limits in force.
+
+| Flag | Meaning of zero |
+| --- | --- |
+| `-dial-timeout` | No limit C on one attempt including lookup, TCP and TLS together |
+| `-read-timeout` | No deadline for the client request head on any request |
+| `-response-timeout` | No limit R on waiting for the next response bytes on either route |
+| `-tunnel-setup-timeout` | No limit S from CONNECT admission to its outcome |
+| `-idle-timeout` | No silence or blocked write limit T in an open tunnel |
+| `-keepalive` | Disable TCP keep-alive on both tunnel connections |
+| `-drain-timeout` | End the process at the stop signal |
+| `-cb-timeout` | Reject at startup with exit status 1 |
+| `-password-pause` | Reject at startup with exit status 1 |
+
 **Freedom:** Diagnostic text unless otherwise promised.
 **Broken by:** Starting with a negative drain time as if it were zero.
 **Undecided:** Nothing.
