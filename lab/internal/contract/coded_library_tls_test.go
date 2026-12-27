@@ -78,6 +78,22 @@ func TestLibraryTLSLeafVerification(t *testing.T) {
 		t.Error("expired certificate was accepted")
 	}
 
+	issued, err := makeLibraryLeaf(inter, libraryLoopbackSpec("issued"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issued.Certificate) != 1 {
+		t.Fatalf("issued chain has %d certificates, want only the leaf", len(issued.Certificate))
+	}
+	anchorRoots := x509.NewCertPool()
+	anchorRoots.AddCert(inter.cert)
+	if err := verifyLibraryLeaf(parseLibraryLeaf(t, issued.Certificate[0]), anchorRoots, nil, libraryIP); err != nil {
+		t.Errorf("issuing intermediate as trust anchor: %v", err)
+	}
+	if err := verifyLibraryLeaf(parseLibraryLeaf(t, issued.Certificate[0]), roots, nil, libraryIP); err == nil {
+		t.Error("leaf without its intermediate verified against the root alone")
+	}
+
 	wildcard, err := makeLibraryLeaf(root, libraryLeafSpec{cn: "wildcard", dns: []string{"*.tls.test"}})
 	if err != nil {
 		t.Fatal(err)
@@ -88,6 +104,13 @@ func TestLibraryTLSLeafVerification(t *testing.T) {
 	}
 	if err := verifyLibraryLeaf(wildcardLeaf, roots, nil, "a.b.tls.test"); err == nil {
 		t.Error("wildcard matched two labels")
+	}
+	partial, err := makeLibraryLeaf(root, libraryLeafSpec{cn: "partial", dns: []string{"f*.tls.test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyLibraryLeaf(parseLibraryLeaf(t, partial.Certificate[0]), roots, nil, "foo.tls.test"); err == nil {
+		t.Error("partial wildcard matched foo.tls.test")
 	}
 
 	ipCert, err := makeLibraryLeaf(root, libraryLoopbackSpec("ip"))

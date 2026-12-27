@@ -111,6 +111,11 @@ func nameCase(ctx context.Context, cc *CaseContext, kind string, direct bool) er
 	host := "localhost"
 	var err error
 	var questions sync.Map
+	dialLimit := 4 * time.Second
+	if kind == "families-short" {
+		kind = "families"
+		dialLimit = time.Second
+	}
 	switch kind {
 	case "hosts":
 		host = "proxy.hosts.test"
@@ -166,7 +171,7 @@ func nameCase(ctx context.Context, cc *CaseContext, kind string, direct bool) er
 		endpoints = append(endpoints, "::1")
 	}
 	for _, ip := range endpoints {
-		if err := nameExchange(ctx, cc, ip, host, direct, kind); err != nil {
+		if err := nameExchange(ctx, cc, ip, host, direct, kind, dialLimit); err != nil {
 			return fmt.Errorf("%s to %s: %w", kind, ip, err)
 		}
 	}
@@ -182,7 +187,7 @@ func nameCase(ctx context.Context, cc *CaseContext, kind string, direct bool) er
 }
 
 // A marker from the listener distinguishes a real dial from a local 200.
-func nameExchange(ctx context.Context, cc *CaseContext, ip, host string, direct bool, kind string) error {
+func nameExchange(ctx context.Context, cc *CaseContext, ip, host string, direct bool, kind string, dialLimit time.Duration) error {
 	port := "0"
 	if kind == "families" {
 		// Keep an unresponsive address in the other family at the same port.
@@ -212,7 +217,7 @@ func nameExchange(ctx context.Context, cc *CaseContext, ip, host string, direct 
 	}
 	address := net.JoinHostPort(host, fmt.Sprint(ln.Addr().(*net.TCPAddr).Port))
 	target := "origin.test:443"
-	flags := []string{"-dial-timeout", "4s", "-connect-ports", "*"}
+	flags := []string{"-dial-timeout", dialLimit.String(), "-connect-ports", "*"}
 	if direct {
 		flags = append(flags, "-noproxy", "*")
 		target = address
@@ -267,11 +272,11 @@ func nameExchange(ctx context.Context, cc *CaseContext, ip, host string, direct 
 	if kind == "families" {
 		select {
 		case at := <-accepted:
-			if at.Sub(start) > 5*time.Second {
+			if at.Sub(start) > dialLimit+time.Second {
 				if !direct {
 					return notMeasured("upstream dial start hidden and TCP acceptance after C plus tolerance")
 				}
-				return fmt.Errorf("fallback exceeded the shared 4 s deadline and tolerance")
+				return fmt.Errorf("fallback exceeded the shared %v deadline and tolerance", dialLimit)
 			}
 		default:
 			return errors.New("the working address received no connection")
@@ -281,7 +286,7 @@ func nameExchange(ctx context.Context, cc *CaseContext, ip, host string, direct 
 }
 
 func init() {
-	for _, kind := range []string{"localhost", "hosts", "search", "absolute", "addresses", "families"} {
+	for _, kind := range []string{"localhost", "hosts", "search", "absolute", "addresses", "families", "families-short"} {
 		for _, route := range []string{"direct", "upstream"} {
 			registerCoded(CodedCase{ID: "library-name-" + kind + "-" + route, Catalogue: "FEAT-RULE-57", Parallel: true,
 				Catches: "cannot reach a named " + route + " endpoint using " + kind,
