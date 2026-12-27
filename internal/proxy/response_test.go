@@ -135,7 +135,7 @@ func TestD3_ExpectRaceDoesNotReuseConnection(t *testing.T) {
 		return nil
 	}
 
-	resp, writeErr, clientErr, err := exchangeRequest(client, newHeadReader(client), newResponseConn(writeCancellationReleaser{Conn: upstream, release: releaseUpload}, 0), req, writeRequest, func() (*http.Response, error) {
+	resp, _, writeErr, clientErr, err := exchangeRequest(client, newHeadReader(client), newResponseConn(writeCancellationReleaser{Conn: upstream, release: releaseUpload}, 0), req, writeRequest, func() (*http.Response, error) {
 		return final, nil
 	})
 	if resp != nil {

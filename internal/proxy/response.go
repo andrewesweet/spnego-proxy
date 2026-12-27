@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"errors"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -291,101 +290,6 @@ func relayInterimResponse(client net.Conn, req *http.Request, resp *http.Respons
 	}
 	resp.Close = false // the final response decides
 	return writeResponseHead(client, resp, false)
-}
-
-// Request.Write closes its input even on a failed write. The net/http body
-// would drain unread content then, possibly waiting forever for a client.
-// Only the session owns that input. EOF includes the last chunk and trailers.
-type uploadBody struct {
-	io.Reader
-	done bool
-}
-
-func (b *uploadBody) Read(p []byte) (int, error) {
-	n, err := b.Reader.Read(p)
-	b.done = errors.Is(err, io.EOF)
-	return n, err
-}
-func (*uploadBody) Close() error { return nil }
-
-func consumed(req *http.Request) bool {
-	if b, ok := req.Body.(*uploadBody); ok {
-		return b.done
-	}
-	return req.Body == nil || req.Body == http.NoBody
-}
-
-// exchangeRequest reads responses while an Expect upload is being written, so
-// a client waiting for 100 Continue can receive it before sending its body.
-// Other requests retain the synchronous write-before-read path.
-func exchangeRequest(client net.Conn, clientReader *headReader, upstream *responseConn, req *http.Request, writeRequest func() error, readOne func() (*http.Response, error)) (resp *http.Response, requestWriteErr, clientWriteErr, err error) {
-	if !consumed(req) {
-		req.Body = &uploadBody{Reader: req.Body}
-	}
-	expectContinue := false
-	for _, value := range req.Header.Values("Expect") {
-		for token := range strings.SplitSeq(value, ",") {
-			if strings.EqualFold(strings.TrimSpace(token), "100-continue") {
-				expectContinue = true
-				break
-			}
-		}
-	}
-	if req.Body == nil || req.Body == http.NoBody || !expectContinue {
-		if requestWriteErr = writeRequest(); requestWriteErr != nil {
-			return
-		}
-		resp, clientWriteErr, err = readThroughInterim(client, req, readOne, nil)
-		return
-	}
-
-	upstream.startUpload(clientReader)
-	written := make(chan error, 1)
-	go func() {
-		writeErr := writeRequest()
-		upstream.uploadDone()
-		if writeErr != nil {
-			// Wake a response read if the upload fails without a response.
-			upstream.abortRead()
-		}
-		written <- writeErr
-	}()
-	resp, clientWriteErr, err = readThroughInterim(client, req, readOne, func() { upstream.bodyExpected.Store(true) })
-	select {
-	case requestWriteErr = <-written:
-	default:
-		// A final response (for example 417) or a read/relay failure can
-		// arrive while the client still withholds its body. Unblock both
-		// possible upload waits and join before either reader is reused.
-		_ = client.SetReadDeadline(time.Now())
-		_ = upstream.SetWriteDeadline(time.Now())
-		requestWriteErr = <-written
-		if requestWriteErr == nil {
-			// The write completed before cancellation took effect, but the
-			// response still beat the upload. The upstream may have answered
-			// without reading the body (RFC 9110 §10.1.1 allows an early 417),
-			// so any body bytes it never consumed stay ahead of the next
-			// request: the connection must not be reused.
-			_ = client.SetReadDeadline(time.Time{})
-			_ = upstream.SetWriteDeadline(time.Time{})
-			if resp != nil {
-				resp.Close = true
-			}
-		} else if resp == nil {
-			// Report the response/relay failure that caused cancellation.
-			requestWriteErr = nil
-		}
-	}
-	// A failed/cancelled upload must not prevent reading an early final body.
-	clientReader.src.received = nil
-	upstream.resumeRead()
-	if resp != nil && requestWriteErr != nil {
-		// Preserve an early final response, but never reuse its incomplete
-		// request stream, even if the upload failed before we could cancel it.
-		resp.Close = true
-		requestWriteErr = nil
-	}
-	return
 }
 
 // readThroughInterim reads responses with readOne until the final response
