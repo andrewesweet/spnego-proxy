@@ -663,13 +663,17 @@ func TestG1_MaxForwards_Table(t *testing.T) {
 				if len(reqs) != 0 {
 					t.Errorf("upstream received %d requests, want 0 (should be handled locally)", len(reqs))
 				}
-				// The local response body should be empty or minimal.
+				// TRACE echoes the received head. OPTIONS has no body.
 				body, err := io.ReadAll(resp.Body)
 				if err != nil {
 					t.Fatalf("read body: %v", err)
 				}
-				if len(body) != 0 {
-					t.Errorf("expected empty body for MF=0 local response, got %d bytes: %q", len(body), body)
+				want := ""
+				if tc.method == "TRACE" {
+					want = raw
+				}
+				if string(body) != want {
+					t.Errorf("body %q, want %q", body, want)
 				}
 				// OPTIONS MF=0: Allow header must be present per RFC 9110
 				// §9.3.7, and carry the proxy's exact advertised method set
@@ -776,6 +780,7 @@ func TestI1I2_ConnectionClosedAfterResponse(t *testing.T) {
 // proxy's hop-by-hop sanitization does not include Early-Data, so this is
 // already satisfied structurally.
 func TestN2_EarlyData_ForwardedToUpstream(t *testing.T) {
+	assertHeaderAbsent(t, proxyRoundTrip(t, http.Header{}).Header, "Early-Data")
 	upReq := proxyRoundTrip(t, http.Header{
 		"Early-Data": {"1"},
 	})

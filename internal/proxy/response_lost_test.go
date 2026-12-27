@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -44,10 +46,15 @@ func TestResponseLostBeforeFirstByte(t *testing.T) {
 				client := dialRawClient(t, addr)
 				if route == "CONNECT" {
 					writeProxyConnect(t, client, "example.test:443")
-				} else {
-					writeProxyGet(t, client, host, "/")
+					assertExactProxyError(t, readAllUntilClose(t, client), http.StatusBadGateway, responseLostProxyStatus, "219", responseLostBody)
+					return
 				}
-				assertExactProxyError(t, readAllUntilClose(t, client), http.StatusBadGateway, responseLostProxyStatus, "219", responseLostBody)
+				writeProxyGet(t, client, host, "/")
+				want := responseLostBody
+				if route == "direct noproxy" {
+					want = strings.ReplaceAll(want, "upstream proxy", "target")
+				}
+				assertExactProxyErrorKeepOpen(t, readOneRawResponse(t, bufio.NewReader(client), http.MethodGet), http.StatusBadGateway, responseLostProxyStatus, strconv.Itoa(len(want)), want)
 			})
 		}
 	}

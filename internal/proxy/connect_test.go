@@ -506,6 +506,10 @@ func TestD7_UpstreamNon2xxRelayedToClient(t *testing.T) {
 		t.Fatalf("body = %q, want %q", got, "CONNECT denied by upstream")
 	}
 
+	if !resp.Close || resp.Header.Get(headerProxyStatus) != "spnego-proxy; received-status=403" {
+		t.Errorf("refusal close=%v, headers=%v", resp.Close, resp.Header)
+	}
+	_ = client.Close()
 	waitForDone(t, done)
 }
 
@@ -1079,9 +1083,10 @@ func TestConnectTunnelOneWayDownloadOutlastsIdleTimeout(t *testing.T) {
 }
 
 // TestConnectTunnelStalledReaderCloses verifies that a tunnel whose reader
-// stops reading is closed by the idle timeout. Without a write deadline the
-// proxy blocks in dst.Write once the socket buffers fill, and nothing ends the
-// tunnel until the stalled peer closes its socket.
+// stops reading is cut at the idle timeout and closed within the final drain.
+// Without a write deadline the proxy blocks in dst.Write once the socket
+// buffers fill, and nothing ends the tunnel until the stalled peer closes its
+// socket.
 func TestConnectTunnelStalledReaderCloses(t *testing.T) {
 	const idleTimeout = 500 * time.Millisecond
 
@@ -1159,13 +1164,14 @@ func TestConnectTunnelStalledReaderCloses(t *testing.T) {
 	}()
 
 	// Never read the tunnel body again: the proxy's writes to this client must
-	// eventually stall and the idle timeout must end the session.
-	const closeBudget = 10 * idleTimeout
+	// eventually stall, the idle timeout must cut the tunnel, and the final
+	// drain must close the session.
+	closeBudget := idleTimeout + lingerTimeout + time.Second
 	select {
 	case <-sessionDone:
 	case <-time.After(closeBudget):
-		t.Fatalf("session with a stalled reader still running %v after CONNECT with idle timeout %v",
-			closeBudget, idleTimeout)
+		t.Fatalf("session with a stalled reader still running %v after CONNECT (T %v plus final drain %v)",
+			closeBudget, idleTimeout, lingerTimeout)
 	}
 	if got := uploaded.Load(); got < 2*int64(len("upload")) {
 		t.Fatalf("upstream received %d reverse-traffic bytes, want at least two uploads", got)
@@ -1358,11 +1364,12 @@ func TestForwardTunnelStalledReaderClosesBothDirections(t *testing.T) {
 					// The budget absorbs the platform ramp before the stall
 					// solidifies: darwin's receive autotuning
 					// delays the solid stall past Linux's millisecond-scale
-					// saturation. pipe has no kernel buffer, so the virtual-time
-					// budget stays tight.
+					// saturation. pipe has no kernel buffer, so its
+					// virtual-time budget only needs room for the final F
+					// drain after T.
 					closeBudget := 30 * timeout
 					if transport == "pipe" {
-						closeBudget = 2 * timeout
+						closeBudget = timeout + lingerTimeout + time.Second
 					}
 					client, conn, peer, upstream := newTunnelTestConnections(t, transport)
 					fixtureDeadline := time.Now().Add(2 * closeBudget)

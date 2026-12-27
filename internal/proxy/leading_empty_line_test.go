@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"bufio"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -51,9 +50,7 @@ func TestEmptyLineBeforeRequest(t *testing.T) {
 	}
 }
 
-// TestEmptyLineOnlyConnection checks that a new connection that sends an empty
-// line and nothing else still gets the 400 of a request that did not arrive in
-// time, and that one that ends there gets no answer.
+// A leading empty line starts no request, even on a new connection.
 func TestEmptyLineOnlyConnection(t *testing.T) {
 	cfg := defaultTestConfig("127.0.0.1:1", &stubTokenProvider{token: "test-token"})
 	cfg.ReadTimeout = 300 * time.Millisecond
@@ -69,12 +66,8 @@ func TestEmptyLineOnlyConnection(t *testing.T) {
 			}
 		}
 		raw := readAllUntilClose(t, client)
-		if halfClose {
-			if len(raw) != 0 {
-				t.Errorf("answer = %q, want none", raw)
-			}
-			continue
+		if len(raw) != 0 {
+			t.Errorf("answer = %q, want none", raw)
 		}
-		assertExactProxyError(t, raw, http.StatusBadRequest, "spnego-proxy; error=http_request_error", fmt.Sprint(len(errHTTPRequestError.body())), errHTTPRequestError.body())
 	}
 }

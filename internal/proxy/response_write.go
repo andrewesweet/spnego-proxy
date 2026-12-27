@@ -32,7 +32,7 @@ func relayResponse(conn net.Conn, resp *http.Response, server *responseConn) err
 		err = ferr
 	}
 	out.release()
-	if tc, ok := conn.(*net.TCPConn); ok && err != nil && endsWithConnection {
+	if tc, ok := transportOf(conn).(*net.TCPConn); ok && err != nil && endsWithConnection {
 		_ = tc.SetLinger(0)
 		_ = tc.Close()
 	}

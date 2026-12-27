@@ -30,17 +30,20 @@ import (
 //   - cfg is a read-only value snapshot, identical to the previous
 //     pass-by-value Config parameter.
 type ClientSession struct {
-	ctx        context.Context
-	conn       net.Conn
-	cfg        Config
-	clientAddr string
-	fast       bool // see fastPathAllowed
+	ctx         context.Context
+	conn        net.Conn
+	cfg         Config
+	clientAddr  string
+	retryClient bool // a local error left the next request boundary intact
+	interim     bool // an interim response reached this client
+	fast        bool // see fastPathAllowed
 
 	mu   sync.Mutex
 	idle bool
 
 	reqReader *headReader
 
+	grant          tokenGrant
 	proxyConn      *responseConn
 	upstreamReader *headReader
 

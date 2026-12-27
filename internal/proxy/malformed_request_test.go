@@ -12,8 +12,7 @@ import (
 )
 
 // TestMalformedLaterRequest checks that a malformed request gets a 400 when it
-// is not the first on its connection (RFC 9112 §3.2, §6.3), and that a request
-// that never arrives whole ends the connection without an answer.
+// is not the first on its connection (RFC 9112 §3.2, §6.3), and that a partial request gets 408 on timeout.
 func TestMalformedLaterRequest(t *testing.T) {
 	const post = "POST http://HOST/ HTTP/1.1\r\nHost: HOST\r\n"
 	for _, tt := range []struct {
@@ -65,6 +64,8 @@ func TestMalformedLaterRequest(t *testing.T) {
 					raw := readAllUntilClose(t, client)
 					if tt.answered {
 						assertExactProxyError(t, raw, http.StatusBadRequest, "spnego-proxy; error=http_request_error", fmt.Sprint(len(errHTTPRequestError.body())), errHTTPRequestError.body())
+					} else if tt.request != "" && !tt.halfClose {
+						assertExactProxyError(t, raw, http.StatusRequestTimeout, "spnego-proxy; error=http_request_error", fmt.Sprint(len(errHTTPRequestError.body())), errHTTPRequestError.body())
 					} else if len(raw) != 0 {
 						t.Errorf("answer = %q, want none", raw)
 					}
