@@ -181,6 +181,7 @@ pub struct Session {
     interim: bool = false
     retry_at: u64 = 0
     above: bool = false
+    connect_head: bool = false
     setup: u64 = NEVER
     retrying: bool = false
     pending: u64 = 0
@@ -360,7 +361,7 @@ pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
         .Token | .Dial => 0,
         .Exchange => if s.awaits_server() { cfg.response_timeout } else { 0 },
         .Tunnel => cfg.idle_timeout,
-        .Closing => if s.is_connect() || s.above { LINGER } else { SECOND },
+        .Closing => if s.connect_head || s.above { LINGER } else { SECOND },
         .Queue => 3 * SECOND,
         .Cut => return .Some(std.num.min(s.mark + LINGER, s.check_at)),
     }
@@ -503,6 +504,9 @@ fn Session.on_head(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Tur
         s.client.rx.consume(blank)
         s.scanned = 0
     }
+    // A malformed or forbidden CONNECT needs the same final drain as
+    // a refusal after the request has been admitted.
+    s.connect_head = std.bytes.starts_with(s.client.rx.view_of(), "CONNECT ")
     s.to_head = std.bytes.starts_with(s.client.rx.view_of(), "HEAD ")
     let complete = head_end(s.client.rx.view_of(), s.scanned)
     if (complete ?? s.client.rx.len()) > MAX_REQUEST {

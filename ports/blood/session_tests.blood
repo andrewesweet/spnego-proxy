@@ -771,3 +771,15 @@ test "CONNECT setup includes token waiting and a refusal closes even with pipeli
         assert out.starts_with("HTTP/1.1 504 ") && out.contains("Connection: close")
     }
 }
+
+test "a CONNECT refused before admission still drains for five seconds" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
+        let cfg = test_config("")
+        for extra in ["", "Content-Length: 1\r\n"] {
+            let s = client_says("CONNECT a.example:80 HTTP/1.1\r\nHost: a.example:80\r\n$extra\r\n")
+            let _ = s.drive(cfg, false, 0)
+            assert s.phase is .Closing
+            assert s.deadline(cfg) is .Some(d) && d == 5 * SECOND
+        }
+    }
+}
