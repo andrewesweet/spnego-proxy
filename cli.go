@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -139,10 +140,10 @@ func validateFlags(c *cliConfig) error {
 		return fmt.Errorf("-cb-timeout must be greater than 0, got %v", c.CBTimeout)
 	}
 	if c.PasswordTries < 0 || c.PasswordTries > passwordTriesMax {
-		return fmt.Errorf("-password-tries must be between 0 and %d, got %d", passwordTriesMax, c.PasswordTries)
+		return fmt.Errorf("-password-tries must be between 0 and %d", passwordTriesMax)
 	}
 	if c.PasswordPause <= 0 {
-		return fmt.Errorf("-password-pause must be greater than 0, got %v", c.PasswordPause)
+		return errors.New("-password-pause must be greater than 0")
 	}
 	if len(proxy.SplitCSV(c.ConnectPorts)) == 0 {
 		return fmt.Errorf("-connect-ports must contain at least one port (use %s for all ports)", proxy.ConnectPortWildcard)

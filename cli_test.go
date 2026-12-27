@@ -515,3 +515,16 @@ func TestCLIRejectsOutOfRangeThresholds(t *testing.T) {
 		})
 	}
 }
+
+func TestInvalidPasswordLimitsReportBounds(t *testing.T) {
+	cfg := validCLIConfig()
+	cfg.PasswordTries = -2
+	if err := validateFlags(&cfg); err == nil || err.Error() != "-password-tries must be between 0 and 4294967295" {
+		t.Errorf("tries diagnostic = %v", err)
+	}
+	cfg = validCLIConfig()
+	cfg.PasswordPause = -2 * time.Second
+	if err := validateFlags(&cfg); err == nil || err.Error() != "-password-pause must be greater than 0" {
+		t.Errorf("pause diagnostic = %v", err)
+	}
+}
