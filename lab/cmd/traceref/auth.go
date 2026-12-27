@@ -834,7 +834,11 @@ func (a *auth) askOnce(realm string, at *attempt, msg []byte, want byte, key []b
 	if t.start.IsZero() {
 		t.start = when(5)
 	}
-	if a.skew > 0 && time.Since(t.start).Abs() > a.skew {
+	delta := time.Until(t.start)
+	if a.fault != "future-skew" {
+		delta = delta.Abs()
+	}
+	if a.skew > 0 && delta > a.skew && !(a.fault == "as-only-skew" && want == krb.TagTGSRep) {
 		return nil, -1
 	}
 	flags := krb.Inside(krb.Field(part, 4), 0x03)

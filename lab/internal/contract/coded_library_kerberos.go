@@ -25,6 +25,9 @@ func init() {
 		{"empty-tkt-open", "54", "hides an empty login list when the breaker opens"},
 		{"empty-tgs-open", "54", "hides an empty service list when the breaker opens"},
 		{"skew", "55", "uses a fixed tolerance for KDC reply times"},
+		{"skew-behind", "55", "checks only future start times"},
+		{"skew-tgs", "55", "accepts a future service grant after an on-time login"},
+		{"skew-tgs-behind", "55", "accepts an old service grant after an on-time login"},
 		{"suffix", "56", "ignores a domain suffix for the service principal"},
 		{"exact", "56", "lets a domain suffix override an exact host mapping"},
 	} {
@@ -36,8 +39,12 @@ func init() {
 
 func libraryKerberos(ctx context.Context, cc *CaseContext, kind string) error {
 	var opts env.KDCOptions
-	if kind == "skew" {
-		opts.ClockOffset = 90
+	offset := 90
+	if strings.HasSuffix(kind, "-behind") {
+		offset = -90
+	}
+	if kind == "skew" || kind == "skew-behind" {
+		opts.ClockOffset = offset
 	}
 	if kind == "failover-budget" {
 		return libraryBudget(ctx, cc)
@@ -62,9 +69,16 @@ func libraryKerberos(ctx context.Context, cc *CaseContext, kind string) error {
 		}
 		return libraryLogin(ctx, cc, k, service, watch, kind, refuse)
 	}
-	switch kind {
-	case "suffix", "exact":
-		s, w, err := startWatchedKDC(ctx, env.KDCOptions{Realm: "SERVICE.TEST", Service: "HTTP/proxy.svc.test"})
+	granted := watch.ASGranted
+	tgsSkew := strings.HasPrefix(kind, "skew-tgs")
+	if kind == "suffix" || kind == "exact" || tgsSkew {
+		// A second realm can shift the service grant alone. The login
+		// and cross-realm tickets both come from the unshifted KDC.
+		remote := env.KDCOptions{Realm: "SERVICE.TEST", Service: "HTTP/proxy.svc.test"}
+		if tgsSkew {
+			remote.ClockOffset = offset
+		}
+		s, w, err := startWatchedKDC(ctx, remote)
 		if err != nil {
 			return err
 		}
@@ -84,13 +98,18 @@ func libraryKerberos(ctx context.Context, cc *CaseContext, kind string) error {
 		} else {
 			conf += " .test = " + k.Realm + "\n .svc.test = " + s.Realm + "\n"
 		}
-		if err := run(conf, false); err != nil {
-			return err
+		if !tgsSkew {
+			if err := run(conf, false); err != nil {
+				return err
+			}
+			if w.DistinctTGSRequests() == 0 {
+				return errors.New("no service request in the mapped realm")
+			}
+			return nil
 		}
-		if w.DistinctTGSRequests() == 0 {
-			return errors.New("no service request in the mapped realm")
-		}
-		return nil
+		granted = w.ServiceGranted
+	}
+	switch kind {
 	case "failover":
 		port, err := env.FreePort()
 		if err != nil {
@@ -109,19 +128,19 @@ func libraryKerberos(ctx context.Context, cc *CaseContext, kind string) error {
 			}
 		}
 		return nil
-	case "skew":
+	case "skew", "skew-behind", "skew-tgs", "skew-tgs-behind":
 		skew := func(seconds string) string {
 			return strings.Replace(conf, "[libdefaults]", "[libdefaults]\n clockskew = "+seconds, 1)
 		}
 		if err := run(skew("180"), false); err != nil {
 			return fmt.Errorf("inside tolerance: %w", err)
 		}
-		before := watch.ASGranted()
+		before := granted()
 		if err := run(skew("5"), true); err != nil {
 			return fmt.Errorf("outside tolerance: %w", err)
 		}
-		if watch.ASGranted() == before {
-			return errors.New("no successful AS reply to check outside the tolerance")
+		if granted() == before {
+			return errors.New("no successful shifted reply to check outside the tolerance")
 		}
 		return nil
 	default:

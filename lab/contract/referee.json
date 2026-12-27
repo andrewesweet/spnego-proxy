@@ -57,7 +57,12 @@
       "library-tls-client-only",
       "library-tls-expired",
       "library-tls-wildcard-two-labels",
-      "library-tls-cn-without-san"
+      "library-tls-cn-without-san",
+      "library-tls-partial-wildcard"
+    ],
+    "as-only-skew": [
+      "library-kdc-skew-tgs",
+      "library-kdc-skew-tgs-behind"
     ],
     "ask-missing": [
       "rule-breaker-1-join-and-missing",
@@ -259,6 +264,10 @@
     ],
     "full-type": [
       "rule-places-wait"
+    ],
+    "future-skew": [
+      "library-kdc-skew-behind",
+      "library-kdc-skew-tgs-behind"
     ],
     "half-free": [
       "rule-promise-tunnel-19-max-conns-half"
@@ -628,6 +637,9 @@
       "b3-2-upstream-407-connect",
       "rule-promise-tunnel-7-challenge-retry"
     ],
+    "self-signed-only": [
+      "library-tls-issuing-anchor"
+    ],
     "setup-407": [
       "rule-promise-tunnel-6-setup-timeout"
     ],
@@ -700,6 +712,10 @@
     "tls13-hold-end": [
       "tls-tunnel-half-close",
       "tls-tunnel-half-close-feature"
+    ],
+    "two-second-floor": [
+      "library-name-families-short-direct",
+      "library-name-families-short-upstream"
     ],
     "unreached": [
       "rule-breaker-8-unreached"

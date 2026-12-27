@@ -42,6 +42,8 @@ leaves the choice of anchors to the application.
 **Reading:** A site can restrict trust to the issuers it lists.
 **Rule:** With `-upstream-ca`, use all the CAs in the PEM bundle as the
 trust store for upstream verification. Exclude default roots outside it.
+By product choice, an issuing CA listed alone is a trust anchor even
+when it is not self-signed.
 **Freedom:** Source of the default roots, order of the bundle.
 **Broken by:** A chain valid under a default root still passes with an unrelated bundle.
 **Undecided:** If the test cannot first establish default trust it cannot judge replacement.
