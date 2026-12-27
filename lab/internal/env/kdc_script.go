@@ -96,11 +96,18 @@ func HoldPort(port int) (release func(), err error) {
 	}
 	// Old connections of others may still have the port in TIME_WAIT.
 	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
-	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}}); err != nil {
-		_ = syscall.Close(fd)
-		return nil, err
+	// A process that the lab is starting has a copy of the old listener until it
+	// runs its own program.
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		err = syscall.Bind(fd, &syscall.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}})
+		if err == nil {
+			return sync.OnceFunc(func() { _ = syscall.Close(fd) }), nil
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) || time.Now().After(deadline) {
+			_ = syscall.Close(fd)
+			return nil, err
+		}
 	}
-	return sync.OnceFunc(func() { _ = syscall.Close(fd) }), nil
 }
 
 func startKDCProxy(target, realm string, want int, opts KDCProxyOptions) (*KDCProxy, error) {
