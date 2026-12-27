@@ -1,0 +1,145 @@
+// Package trace drives a proxy as a black box. It plays the client, the
+// upstream proxy and the target, writes down what happens at their sockets,
+// and decides whether that record fits the rules in lab/spec/rules.
+//
+// A generator makes the scenarios from the environment events of the models
+// and from a seed. Two checks judge a record: TLC looks for a behaviour of the
+// model that explains it (order and safety), and Go compares its times with the
+// limits (what must happen in the end).
+package trace
+
+import (
+	"fmt"
+	"time"
+)
+
+// Limits that the lab gives to the proxy by flag, and F, which has no flag.
+const (
+	LimitR = 1 * time.Second // -response-timeout
+	LimitT = 2 * time.Second // -idle-timeout
+	LimitC = 1 * time.Second // -dial-timeout
+	LimitD = 2 * time.Second // -drain-timeout
+)
+
+// Tolerances. What must happen at once is fine up to Soft and a fault after
+// Hard. Between them a run is undecided. Early allows for the timer slack of
+// the lab's own machine: a limit that ends earlier than this is a fault.
+const (
+	Soft  = 400 * time.Millisecond
+	Hard  = 1200 * time.Millisecond
+	Early = 20 * time.Millisecond
+)
+
+// Scenario is everything that the environment does in one exchange.
+type Scenario struct {
+	Seed  uint64 `json:"seed"`
+	Index int    `json:"index"`
+
+	Mode string `json:"mode"` // direct, upstream
+	Link string `json:"link"` // plain, tls12, tls13
+	Off  bool   `json:"off"`  // R and T are off (0)
+	Far  string `json:"far"`  // accept, refuse, ignore, nxdomain; with TLS also badcert, nottls, hang
+
+	Request  string `json:"request"`             // class of the CONNECT, as in Tunnel.tla
+	Early    int    `json:"early,omitempty"`     // payload in the same write as the CONNECT
+	UpText   string `json:"up_text,omitempty"`   // the client's payload starts with this
+	Split    bool   `json:"split,omitempty"`     // the CONNECT arrives in two pieces
+	EndEarly bool   `json:"end_early,omitempty"` // the client's FIN follows at once
+
+	Steps  []Step `json:"steps"`
+	Limits bool   `json:"limits,omitempty"` // wait for the clocks at the end
+	Block  bool   `json:"block,omitempty"`  // a side stops reading
+}
+
+// Step is one act of the environment. It is done when Wait holds and Gap has
+// passed after the step before it.
+type Step struct {
+	Who  string        `json:"who"` // client, far, proxy
+	Op   string        `json:"op"`  // send, fin, rst, pause, resume, reply, rest, body, bodyend, signal
+	N    int           `json:"n,omitempty"`
+	Arg  string        `json:"arg,omitempty"` // class of the reply
+	Fin  bool          `json:"fin,omitempty"` // the end follows in the same moment
+	Wait string        `json:"wait,omitempty"`
+	Gap  time.Duration `json:"gap,omitempty"`
+}
+
+func (s Step) String() string {
+	out := s.Who + " " + s.Op
+	if s.Arg != "" {
+		out += " " + s.Arg
+	}
+	if s.N != 0 {
+		out += fmt.Sprintf(" %d", s.N)
+	}
+	if s.Fin {
+		out += "+fin"
+	}
+	if s.Wait != "" {
+		out += " when " + s.Wait
+	}
+	if s.Gap != 0 {
+		out += " after " + s.Gap.String()
+	}
+	return out
+}
+
+// Solo says that the scenario needs a proxy process of its own.
+func (s *Scenario) Solo() bool {
+	for _, st := range s.Steps {
+		if st.Op == "signal" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Scenario) clone() *Scenario {
+	c := *s
+	c.Steps = append([]Step(nil), s.Steps...)
+	return &c
+}
+
+// Event is one line of the record. T is on one monotonic clock: for an input,
+// the time just before the lab acts, and for an output the time just after the
+// lab has read it. So a cause never comes after its effect.
+type Event struct {
+	T    time.Duration `json:"t"`
+	Conn string        `json:"conn"`           // c, f1, f2: the client's connection, the far ones
+	Kind string        `json:"kind"`           // see the constants
+	Dir  string        `json:"dir,omitempty"`  // up, down
+	Off  int64         `json:"off,omitempty"`  // payload bytes of this stream so far
+	Num  int64         `json:"num,omitempty"`  // status, number of the CONNECT, passed bytes of a probe
+	Text string        `json:"text,omitempty"` // raw header section, class, digest
+	T0   time.Duration `json:"t0,omitempty"`   // of several merged writes the last time, of reads the first
+}
+
+// Kinds of events. The first group is input.
+const (
+	EvConnect = "connect" // the client sends its CONNECT, Text is the class
+	EvSend    = "send"    // payload up to Off is handed to the kernel
+	EvFin     = "fin"     // end of sending
+	EvRst     = "rst"     // reset, or a TLS link that ends without close_notify
+	EvReply   = "reply"   // the upstream sends a header section, Text is the class
+	EvRest    = "rest"    // the rest of a 407
+	EvBody    = "body"    // content of a refusal up to Off
+	EvBodyEnd = "bodyend" // the refusal is complete
+	EvPause   = "pause"
+	EvResume  = "resume"
+	EvSignal  = "signal"
+
+	EvConn    = "conn"    // the proxy has connected to the far side
+	EvAsk     = "ask"     // the upstream reads CONNECT number Num, Text is its raw head
+	EvInterim = "interim" // the client reads a 1xx
+	EvHead    = "head"    // the client reads the final header section
+	EvRefBody = "refbody" // the client has read content of a refusal up to Off
+	EvWhole   = "whole"   // the refusal is complete for the client, Text is the framing
+	EvArr     = "arr"     // payload up to Off arrived
+	EvBad     = "bad"     // a byte that nobody sent there
+	EvEnd     = "end"     // the receiver reads the end of sending
+	EvReset   = "reset"   // the receiver reads a reset
+	EvGone    = "gone"    // the proxy's socket for this connection has no owner any more
+	EvProbe   = "probe"   // the proxy has received Off bytes of a stream and passed on Num
+	EvExit    = "exit"    // the process has ended
+	EvNote    = "note"    // something went wrong in the lab
+	EvDone    = "done"    // the lab stopped watching
+)

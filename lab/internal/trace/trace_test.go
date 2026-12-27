@@ -1,0 +1,248 @@
+package trace
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+const ms = time.Millisecond
+
+func TestStreamNamesEveryByte(t *testing.T) {
+	s := stream{ex: 7, id: streamUp, text: "GET / HTTP/1.1\r\n"}
+	whole := make([]byte, 1000)
+	s.fill(0, whole)
+	if !strings.HasPrefix(string(whole), s.text) {
+		t.Fatalf("the stream does not start with its text: %q", whole[:20])
+	}
+	for _, cut := range []int{1, 15, 16, 17, 23, 500} {
+		if i := s.check(int64(cut), whole[cut:]); i != -1 {
+			t.Errorf("a part from %d on is not recognised at %d", cut, i)
+		}
+	}
+	if s.check(101, whole[100:200]) == -1 {
+		t.Error("bytes that moved by one are accepted")
+	}
+	for _, other := range []stream{{ex: 8, id: streamUp}, {ex: 7, id: streamDown}} {
+		if other.check(100, whole[100:200]) == -1 {
+			t.Errorf("bytes of another stream are accepted: %+v", other)
+		}
+	}
+}
+
+func TestGenerateDependsOnlyOnTheSeed(t *testing.T) {
+	for i := range 300 {
+		a, b := Generate(5, i, Focus{}), Generate(5, i, Focus{})
+		if !reflect.DeepEqual(a, b) {
+			t.Fatalf("number %d differs between two calls", i)
+		}
+		data, err := json.Marshal(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var c Scenario
+		if err := json.Unmarshal(data, &c); err != nil {
+			t.Fatal(err)
+		}
+		if c.describe() != a.describe() || !slices.Equal(c.Steps, a.Steps) {
+			t.Fatalf("number %d changes on its way through a file", i)
+		}
+	}
+	if reflect.DeepEqual(Generate(5, 0, Focus{}).Steps, Generate(6, 0, Focus{}).Steps) &&
+		reflect.DeepEqual(Generate(5, 1, Focus{}).Steps, Generate(6, 1, Focus{}).Steps) {
+		t.Error("two seeds give the same scenarios")
+	}
+}
+
+func TestSmallerScenariosWeighLess(t *testing.T) {
+	for i := range 100 {
+		s := Generate(1, i, Focus{})
+		before := s.describe() + fmt.Sprint(s.Steps)
+		for _, c := range smaller(s) {
+			if weight(c) >= weight(s) {
+				t.Fatalf("number %d: %v is not smaller than %v", i, c.Steps, s.Steps)
+			}
+		}
+		if s.describe()+fmt.Sprint(s.Steps) != before {
+			t.Fatalf("number %d was changed", i)
+		}
+	}
+}
+
+// direct is a record of a direct tunnel that opens after 1 ms.
+func direct(events ...Event) *Record {
+	r := &Record{Scenario: &Scenario{Mode: "direct", Link: "plain", Far: "accept", Request: "good"}}
+	r.Events = append([]Event{
+		{T: 0, Conn: "c", Kind: EvConnect, Text: "good"},
+		{T: 1 * ms, Conn: "f1", Kind: EvConn},
+		{T: 1 * ms, Conn: "c", Kind: EvHead, Num: 200, Text: "HTTP/1.1 200 OK\r\n\r\n"},
+	}, events...)
+	r.Events[0].T = 1 // 0 means that it did not happen
+	return r
+}
+
+func upstream(events ...Event) *Record {
+	r := &Record{Scenario: &Scenario{Mode: "upstream", Link: "plain", Far: "accept", Request: "good"}}
+	r.Events = append([]Event{
+		{T: 1, Conn: "c", Kind: EvConnect, Text: "good"},
+		{T: 1 * ms, Conn: "f1", Kind: EvConn},
+		{T: 1 * ms, Conn: "f1", Kind: EvAsk, Num: 1, Text: "CONNECT x token a"},
+	}, events...)
+	return r
+}
+
+func verdict(rec *Record, now time.Duration) (string, string) {
+	worst, rule := Accepted, ""
+	for _, f := range Limits(rec, now, 5*time.Second) {
+		if rank(f.Verdict) > rank(worst) {
+			worst, rule = f.Verdict, f.Rule
+		}
+	}
+	return worst, rule
+}
+
+func TestLimits(t *testing.T) {
+	sent := Event{T: 10 * ms, Conn: "c", Kind: EvSend, Dir: "up", Off: 5}
+	arrives := func(at time.Duration) Event { return Event{T: at, Conn: "f1", Kind: EvArr, Dir: "up", Off: 5} }
+	fin := Event{T: 10 * ms, Conn: "c", Kind: EvFin, Dir: "up"}
+	silent := upstream()
+	silent.Events = append(silent.Events, Event{T: LimitR + 5*ms, Conn: "c", Kind: EvHead, Num: 504,
+		Text: "HTTP/1.1 504 X\r\nProxy-Status: p; error=connection_read_timeout\r\nContent-Length: 0\r\n\r\n"},
+		Event{T: LimitR + 5*ms, Conn: "c", Kind: EvWhole}, Event{T: LimitR + 5*ms, Conn: "c", Kind: EvEnd, Dir: "down"},
+		Event{T: LimitR + 5100*ms, Conn: "c", Kind: EvGone})
+	hasty := upstream(Event{T: LimitR / 2, Conn: "c", Kind: EvHead, Num: 504,
+		Text: "HTTP/1.1 504 X\r\nProxy-Status: p; error=connection_read_timeout\r\nContent-Length: 0\r\n\r\n"})
+	for _, c := range []struct {
+		name    string
+		rec     *Record
+		now     time.Duration
+		verdict string
+		rule    string
+	}{
+		{"a byte arrives", direct(sent, arrives(12*ms)), 100 * ms, Waiting, "TUNNEL-16"},
+		{"a proxy that does nothing with a byte", direct(sent), 1500 * ms, Rejected, "TUNNEL-12"},
+		{"a byte that comes a little late", direct(sent, arrives(10*ms+Soft+100*ms)), 1200 * ms, Undecided, "TUNNEL-12"},
+		{"a proxy that does nothing with an end", direct(fin), 1500 * ms, Rejected, "TUNNEL-14"},
+		{"a tunnel that outlives T", direct(), LimitT + Hard + 10*ms, Rejected, "TUNNEL-16"},
+		{"no answer at all", upstream(), LimitR + Hard + 10*ms, Rejected, "TUNNEL-6"},
+		{"R in time", silent, LimitR + 5200*ms, Accepted, ""},
+		{"R too early", hasty, LimitR/2 + ms, Rejected, "TUNNEL-6"},
+	} {
+		got, rule := verdict(c.rec, c.now)
+		if got != c.verdict || rule != c.rule && c.rule != "" {
+			t.Errorf("%s: %s %s, want %s %s", c.name, got, rule, c.verdict, c.rule)
+		}
+	}
+}
+
+// model needs TLA2TOOLS, like the scripts in lab/spec/model.
+func model(t *testing.T) *TLC {
+	t.Helper()
+	if os.Getenv("TLA2TOOLS") == "" {
+		t.Skip("TLA2TOOLS is not set")
+	}
+	tlc, err := NewTLC(filepath.Join("..", "..", "spec", "model"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tlc
+}
+
+func at(t time.Duration, conn, kind, dir string, off int64) Event {
+	return Event{T: t, Conn: conn, Kind: kind, Dir: dir, Off: off}
+}
+
+// histories are records that TLC must explain (want is empty) or must not. The
+// rule is the one that the event breaks.
+var histories = []struct {
+	name, want string
+	rec        *Record
+}{
+	{"both directions and both ends", "", direct(
+		at(2*ms, "c", EvSend, "up", 5), at(3*ms, "f1", EvArr, "up", 5), at(4*ms, "f1", EvSend, "down", 9), at(5*ms, "c", EvArr, "down", 9),
+		at(6*ms, "c", EvFin, "up", 0), at(7*ms, "f1", EvEnd, "up", 0), at(8*ms, "f1", EvFin, "down", 0), at(9*ms, "c", EvEnd, "down", 0))},
+	{"both connections closed on the first FIN", "TUNNEL-14", direct(
+		at(6*ms, "c", EvFin, "up", 0), at(7*ms, "f1", EvEnd, "up", 0), at(8*ms, "c", EvEnd, "down", 0))},
+	{"the end before the last bytes", "TUNNEL-14", direct(
+		at(2*ms, "c", EvSend, "up", 5), at(3*ms, "f1", EvArr, "up", 3), at(4*ms, "c", EvFin, "up", 0), at(5*ms, "f1", EvEnd, "up", 0))},
+	{"an end without a cause", "TUNNEL-14", direct(at(5*ms, "f1", EvEnd, "up", 0))},
+	{"T passes", "", direct(at(LimitT+5*ms, "f1", EvEnd, "up", 0), at(LimitT+5*ms, "c", EvEnd, "down", 0))},
+	{"held bytes after an abort", "", direct(
+		at(2*ms, "c", EvSend, "up", 5), at(3*ms, "c", EvRst, "up", 0), at(4*ms, "f1", EvArr, "up", 5), at(5*ms, "f1", EvEnd, "up", 0))},
+	{"early bytes before the 200", "TUNNEL-10", upstream(
+		at(2*ms, "c", EvSend, "up", 5), at(3*ms, "f1", EvArr, "up", 5))},
+	{"an agreement answered with 502", "TUNNEL-5", upstream(
+		Event{T: 2 * ms, Conn: "f1", Kind: EvReply, Text: "200bad"}, at(3*ms, "f1", EvEnd, "up", 0),
+		Event{T: 4 * ms, Conn: "c", Kind: EvHead, Num: 502, Text: "HTTP/1.1 502 X\r\nProxy-Status: p; error=http_protocol_error\r\n\r\n"})},
+	{"a CONNECT sent again after a loss", "TUNNEL-7", upstream(
+		at(2*ms, "f1", EvFin, "down", 0), at(3*ms, "f2", EvConn, "", 0), Event{T: 3 * ms, Conn: "f2", Kind: EvAsk, Num: 2})},
+	{"a challenge and a second CONNECT", "", upstream(
+		Event{T: 2 * ms, Conn: "f1", Kind: EvReply, Text: "407"}, at(2*ms, "f1", EvRest, "", 0),
+		at(3*ms, "f2", EvConn, "", 0), Event{T: 3 * ms, Conn: "f2", Kind: EvAsk, Num: 2},
+		Event{T: 4 * ms, Conn: "f2", Kind: EvReply, Text: "200"}, Event{T: 5 * ms, Conn: "c", Kind: EvHead, Num: 200, Text: "HTTP/1.1 200 OK\r\n\r\n"},
+		at(6*ms, "f1", EvEnd, "up", 0))},
+	{"a cut refusal that looks whole", "TUNNEL-9", upstream(
+		Event{T: 2 * ms, Conn: "f1", Kind: EvReply, Text: "403close"}, Event{T: 3 * ms, Conn: "c", Kind: EvHead, Num: 403, Text: "HTTP/1.1 403 No\r\n\r\n"},
+		at(4*ms, "f1", EvRst, "down", 0), Event{T: 5 * ms, Conn: "c", Kind: EvWhole, Text: "close"})},
+	{"the signal and D", "", direct(
+		at(2*ms, "p", EvSignal, "", 0), at(2*ms+LimitD, "f1", EvEnd, "up", 0), at(3*ms+LimitD, "p", EvExit, "", 0))},
+	{"an exit before D", "TUNNEL-17", direct(at(2*ms, "p", EvSignal, "", 0), at(9*ms, "p", EvExit, "", 0))},
+}
+
+func TestModelJudgesHistories(t *testing.T) {
+	tlc := model(t)
+	for _, mode := range []string{"direct", "upstream"} {
+		var recs []recording
+		var which []int
+		for i, h := range histories {
+			if h.rec.Scenario.Mode == mode {
+				recs, which = append(recs, abstract(h.rec, 5*time.Second)), append(which, i)
+			}
+		}
+		got, err := tlc.Explain(t.Context(), mode, "plain", recs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n, i := range which {
+			h, rule := histories[i], ""
+			if !got[n].accepted() {
+				rule = unexplained(h.rec, recs[n].outs[got[n].Got]).Rule
+			}
+			if rule != h.want {
+				t.Errorf("%s: got %q, want %q (explained %d of %d)", h.name, rule, h.want, got[n].Got, got[n].Want)
+			}
+		}
+	}
+}
+
+func TestModuleIsFaithful(t *testing.T) {
+	tlc := model(t)
+	for _, mode := range []string{"direct", "upstream"} {
+		var recs []recording
+		for _, h := range histories {
+			if h.rec.Scenario.Mode == mode {
+				recs = append(recs, abstract(h.rec, 5*time.Second))
+			}
+		}
+		cfg := fmt.Sprintf(tunnelConfig, mode, "plain") + "PROPERTY Faithful\nINVARIANT SafeAll\n"
+		if _, err := tlc.run(t.Context(), tunnelModule(recs), cfg, len(recs)); err != nil {
+			t.Errorf("%s: %v", mode, err)
+		}
+	}
+}
+
+// A TLC that breaks off must never look like a verdict.
+func TestBrokenModuleIsAnError(t *testing.T) {
+	tlc := model(t)
+	good, _ := planted("direct")
+	good.outs[0].kind = "nonsense \x00"
+	if _, err := tlc.run(t.Context(), tunnelModule([]recording{good})+"garbage", fmt.Sprintf(tunnelConfig, "nowhere", "plain")+"INVARIANT Missing\n", 1); err == nil {
+		t.Fatal("no error")
+	}
+}

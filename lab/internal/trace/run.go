@@ -1,0 +1,521 @@
+package trace
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
+)
+
+// Options say which proxy is judged and how.
+type Options struct {
+	Bin     string
+	Env     map[string]string
+	Args    []string // extra flags for the proxy
+	LimitF  time.Duration
+	Jobs    int
+	TLC     *TLC
+	Log     func(format string, args ...any)
+	Verbose bool
+}
+
+// Rig is what all scenarios of a run share: a KDC and the certificates.
+type Rig struct {
+	opt  Options
+	kdc  *env.KDC
+	dir  string
+	cert tls.Certificate
+	// wrongCert is one that the proxy must not accept.
+	wrongCert tls.Certificate
+	caPath    string
+	stalls    *stalls
+
+	Leaks []string // faults that belong to a process and not to one exchange
+	mu    sync.Mutex
+}
+
+func NewRig(ctx context.Context, opt Options) (*Rig, error) {
+	if opt.Jobs <= 0 {
+		opt.Jobs = 24
+	}
+	if opt.LimitF == 0 {
+		opt.LimitF = 5 * time.Second
+	}
+	if opt.Log == nil {
+		opt.Log = func(string, ...any) {}
+	}
+	kdc, err := env.StartKDC(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("start the KDC: %w", err)
+	}
+	r := &Rig{opt: opt, kdc: kdc, stalls: watchStalls()}
+	if r.dir, err = os.MkdirTemp("", "lab-trace-"); err != nil {
+		return nil, err
+	}
+	if err := r.makeCert(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *Rig) Close() {
+	close(r.stalls.stop)
+	_ = r.kdc.Stop()
+	_ = os.RemoveAll(r.dir)
+}
+
+// makeCert makes a CA that the proxy trusts and a certificate of the upstream
+// proxy, and another one that no CA has signed.
+func (r *Rig) makeCert() error {
+	sign := func(serial int64, name string, parent *x509.Certificate, by *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey, error) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return nil, nil, err
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: name}, BasicConstraintsValid: true,
+			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		}
+		if parent == nil {
+			tmpl.IsCA, tmpl.KeyUsage = true, x509.KeyUsageCertSign
+			parent, by = tmpl, key
+		} else {
+			tmpl.KeyUsage, tmpl.ExtKeyUsage = x509.KeyUsageDigitalSignature, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+			tmpl.DNSNames, tmpl.IPAddresses = []string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, &key.PublicKey, by)
+		if err != nil {
+			return nil, nil, err
+		}
+		cert, err := x509.ParseCertificate(der)
+		return cert, key, err
+	}
+	for i, to := range []*tls.Certificate{&r.cert, &r.wrongCert} {
+		ca, caKey, err := sign(1, fmt.Sprintf("lab trace CA %d", i), nil, nil)
+		if err != nil {
+			return err
+		}
+		leaf, key, err := sign(2, "localhost", ca, caKey)
+		if err != nil {
+			return err
+		}
+		*to = tls.Certificate{Certificate: [][]byte{leaf.Raw}, PrivateKey: key}
+		if i == 0 {
+			r.caPath = filepath.Join(r.dir, "ca.pem")
+			if err := os.WriteFile(r.caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}), 0o600); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// rigKey groups the scenarios that can share one proxy process.
+func rigKey(s *Scenario) string {
+	key := s.Mode + "/" + s.Link
+	if s.Off {
+		key += "/off"
+	}
+	if s.Mode == "upstream" && s.Far != "accept" {
+		key += "/" + s.Far
+	}
+	if s.Solo() {
+		key += fmt.Sprintf("/solo-%d", s.Index)
+	}
+	return key
+}
+
+// silentAddr returns an address whose kernel drops every new connection,
+// because the queue of a listener that never accepts is full.
+func silentAddr() (string, func(), error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, err
+	}
+	sc, err := ln.(*net.TCPListener).SyscallConn()
+	if err != nil {
+		return "", nil, err
+	}
+	var lerr error
+	if err := sc.Control(func(fd uintptr) { lerr = syscall.Listen(int(fd), 0) }); err != nil || lerr != nil {
+		return "", nil, errors.Join(err, lerr)
+	}
+	var held []net.Conn
+	for range 4 {
+		c, err := net.DialTimeout("tcp", ln.Addr().String(), 100*time.Millisecond)
+		if err != nil {
+			return ln.Addr().String(), func() {
+				for _, c := range held {
+					_ = c.Close()
+				}
+				_ = ln.Close()
+			}, nil
+		}
+		held = append(held, c)
+	}
+	return "", nil, errors.New("the kernel does not let the queue of a listener fill up")
+}
+
+func (r *Rig) start(ctx context.Context, key string, s *Scenario) (*rig, func(), error) {
+	g := &rig{key: key, live: map[uint32]*exchange{}, over: map[uint32]time.Time{}}
+	var closers []func()
+	stop := func() {
+		for i := len(closers) - 1; i >= 0; i-- {
+			closers[i]()
+		}
+	}
+	port, err := env.FreePort()
+	if err != nil {
+		return nil, stop, err
+	}
+	g.closed = fmt.Sprintf("127.0.0.1:%d", port)
+	args := []string{"-dial-timeout", LimitC.String(), "-drain-timeout", LimitD.String()}
+	if s.Off {
+		args = append(args, "-response-timeout", "0", "-idle-timeout", "0")
+	} else {
+		args = append(args, "-response-timeout", LimitR.String(), "-idle-timeout", LimitT.String())
+	}
+	upstream := g.closed
+	if s.Mode == "direct" || s.Far == "ignore" {
+		dead, free, err := silentAddr()
+		if err != nil {
+			return nil, stop, err
+		}
+		closers = append(closers, free)
+		g.dead = dead
+		if s.Mode == "upstream" {
+			upstream = dead
+		}
+	}
+	if s.Mode == "direct" {
+		args = append(args, "-noproxy", "*", "-connect-ports", "*")
+	} else if s.Far == "accept" || s.Far == "badcert" || s.Far == "nottls" || s.Far == "hang" {
+		ln, err := listen(false)
+		if err != nil {
+			return nil, stop, err
+		}
+		closers = append(closers, func() { _ = ln.Close() })
+		g.upstream, upstream = ln, ln.Addr().String()
+	}
+	if s.Link != "plain" {
+		args = append(args, "-upstream-tls", "-upstream-ca", r.caPath)
+		version := uint16(tls.VersionTLS13)
+		if s.Link == "tls12" {
+			version = tls.VersionTLS12
+		}
+		g.tlsConf = &tls.Config{Certificates: []tls.Certificate{r.cert}, MinVersion: version, MaxVersion: version}
+		if s.Far == "badcert" {
+			g.tlsConf.Certificates[0] = r.wrongCert
+		}
+	}
+	args = append(args, r.opt.Args...)
+	if g.upstream != nil {
+		switch s.Far {
+		case "hang", "nottls":
+			go g.neverTLS(s.Far == "hang")
+		default:
+			go g.serve()
+		}
+	}
+	pctx := ctx
+	if len(r.opt.Env) > 0 {
+		pctx = env.WithEnv(ctx, r.opt.Env)
+	}
+	g.proxy, err = env.StartProxy(pctx, r.opt.Bin, r.kdc, upstream, env.Limits{Workers: 2}, args...)
+	if err != nil {
+		return nil, stop, err
+	}
+	closers = append(closers, func() { _ = g.proxy.Stop() })
+	if g.upstream != nil && s.Far == "accept" {
+		// The first request logs in at the KDC. It must not count against R.
+		if err := warm(g.proxy.Addr); err != nil {
+			return nil, stop, fmt.Errorf("%w\n%s", err, tail(string(g.proxy.Stderr()), 10))
+		}
+	}
+	return g, stop, nil
+}
+
+func warm(addr string) error {
+	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := c.Write([]byte(request("good", "warm.test:443", 0))); err != nil {
+		return err
+	}
+	buf := make([]byte, 512)
+	n, err := c.Read(buf)
+	if err != nil || !strings.HasPrefix(string(buf[:n]), "HTTP/1.1 403") {
+		return fmt.Errorf("the proxy did not pass on the refusal of a first CONNECT: %q, %v", buf[:n], err)
+	}
+	return nil
+}
+
+// Run plays the scenarios and returns their records in the same order.
+func (r *Rig) Run(ctx context.Context, scenarios []*Scenario) ([]*Record, error) {
+	groups := map[string][]int{}
+	var keys []string
+	for i, s := range scenarios {
+		k := rigKey(s)
+		if groups[k] == nil {
+			keys = append(keys, k)
+		}
+		groups[k] = append(groups[k], i)
+	}
+	records := make([]*Record, len(scenarios))
+	slots := make(chan struct{}, r.opt.Jobs)
+	starts := make(chan struct{}, 3)
+	errs := make(chan error, len(keys))
+	var wg sync.WaitGroup
+	for _, k := range keys {
+		wg.Go(func() {
+			// A process of its own costs more than an exchange.
+			starts <- struct{}{}
+			g, stop, err := r.start(ctx, k, scenarios[groups[k][0]])
+			solo := scenarios[groups[k][0]].Solo()
+			if !solo || err != nil {
+				<-starts
+			}
+			defer stop()
+			if err != nil {
+				errs <- fmt.Errorf("%s: %w", k, err)
+				return
+			}
+			base := descriptors(g.proxy.PID)
+			quit := make(chan struct{})
+			go g.watch(quit)
+			var each sync.WaitGroup
+			for _, i := range groups[k] {
+				slots <- struct{}{}
+				each.Go(func() {
+					defer func() { <-slots }()
+					records[i] = g.run(ctx, scenarios[i], r)
+				})
+			}
+			each.Wait()
+			if solo {
+				<-starts
+			} else {
+				r.leaks(g, base, len(groups[k]))
+			}
+			close(quit)
+		})
+	}
+	wg.Wait()
+	close(errs)
+	var all []error
+	for err := range errs {
+		all = append(all, err)
+	}
+	return records, errors.Join(all...)
+}
+
+func descriptors(pid int) int {
+	list, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
+	if err != nil {
+		return -1
+	}
+	return len(list)
+}
+
+// leaks looks at the process after all its exchanges are over (TUNNEL-18).
+func (r *Rig) leaks(g *rig, base, exchanges int) {
+	var now int
+	for deadline := time.Now().Add(r.opt.LimitF + Hard); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if now = descriptors(g.proxy.PID); now <= base+4 {
+			break
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if now > base+4 && base > 0 {
+		r.Leaks = append(r.Leaks, fmt.Sprintf("TUNNEL-18: %s: %d descriptors before and %d after %d exchanges that are over", g.key, base, now, exchanges))
+	}
+	if now < 0 && base > 0 {
+		r.Leaks = append(r.Leaks, fmt.Sprintf("%s: the process died: %s", g.key, tail(string(g.proxy.Stderr()), 5)))
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, s := range g.stray {
+		r.Leaks = append(r.Leaks, "TUNNEL-8: "+g.key+": "+s)
+	}
+}
+
+// watch records when the proxy gives up its sockets, and what it holds for a
+// side that does not read.
+func (g *rig) watch(quit chan struct{}) {
+	missing := map[*link]int{}
+	for {
+		select {
+		case <-quit:
+			return
+		case <-time.After(5 * time.Millisecond):
+		}
+		g.mu.Lock()
+		var live []*exchange
+		for _, x := range g.live {
+			live = append(live, x)
+		}
+		g.mu.Unlock()
+		for _, x := range live {
+			check := func(l *link, name string) {
+				if l == nil || l.closed.Load() || missing[l] > 1 {
+					return
+				}
+				p, err := l.peer()
+				if err != nil {
+					return
+				}
+				if !p.gone() {
+					missing[l] = 0
+					return
+				}
+				if missing[l]++; missing[l] == 2 {
+					x.rec.add(Event{Conn: name, Kind: EvGone})
+				}
+			}
+			x.mu.Lock()
+			client, far := x.client, append([]*farSide(nil), x.far...)
+			x.mu.Unlock()
+			check(client, "c")
+			for _, f := range far {
+				check(f.link, f.name)
+			}
+			if x.sc.Block {
+				for _, dir := range []string{"up", "down"} {
+					if e, ok := x.probe(dir); ok {
+						x.probed(e)
+					}
+				}
+			}
+		}
+	}
+}
+
+// probed writes a probe down if it differs from the last one of its stream.
+func (x *exchange) probed(e Event) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.last == nil {
+		x.last = map[string]Event{}
+	}
+	if o, ok := x.last[e.Dir]; ok && o.Off == e.Off && o.Num == e.Num {
+		return
+	}
+	x.last[e.Dir] = e
+	x.rec.add(e)
+}
+
+// run plays one scenario.
+func (g *rig) run(ctx context.Context, sc *Scenario, r *Rig) *Record {
+	x := newExchange(g, sc)
+	rec := x.rec
+	defer func() {
+		rec.Stall = r.stalls.worst(rec.start, time.Now())
+		x.finish()
+	}()
+	if err := x.open(); err != nil {
+		rec.Void = err.Error()
+		return rec
+	}
+	if err := x.connect(ctx); err != nil {
+		rec.Void = "connect to the proxy: " + err.Error()
+		return rec
+	}
+	exited := make(chan struct{})
+	if sc.Solo() {
+		go func() {
+			defer close(exited)
+			if _, err := g.proxy.Wait(time.Minute); err == nil || !strings.Contains(err.Error(), "still running") {
+				rec.add(Event{Conn: "p", Kind: EvExit})
+			}
+		}()
+	}
+	for i, st := range sc.Steps {
+		if st.Wait != "" && !x.await(st.Wait, LimitR+Hard) {
+			rec.add(Event{Conn: "-", Kind: EvNote, Text: fmt.Sprintf("step %d: %q did not come true", i+1, st.Wait)})
+			continue
+		}
+		pause(st.Gap)
+		if (st.Op == "rst" || st.Op == "barefin") && st.Wait != "" && sc.Link == "plain" {
+			for _, dir := range []string{"up", "down"} {
+				if e, ok := x.probe(dir); ok {
+					x.probed(e)
+				}
+			}
+		}
+		if !x.step(st) {
+			rec.add(Event{Conn: "-", Kind: EvNote, Text: fmt.Sprintf("step %d is not possible any more: %s", i+1, st)})
+		}
+	}
+	x.drained(100 * time.Millisecond)
+	x.settle(r.opt.LimitF, sc.Limits)
+	// In the end the client goes away. Then nothing of the exchange may stay.
+	if !sc.Solo() && !x.client.closed.Load() && !rec.has(EvGone, "c") {
+		x.step(Step{Who: "client", Op: "rst"})
+		x.settle(r.opt.LimitF, false)
+	}
+	if sc.Solo() {
+		select {
+		case <-exited:
+		case <-time.After(LimitD + 2*Hard):
+		}
+		time.Sleep(20 * time.Millisecond) // the readers see the last FIN
+	}
+	rec.add(Event{Conn: "-", Kind: EvDone})
+	return rec
+}
+
+// drained waits until the acts that are queued have happened. One that is stuck
+// in a full buffer may stay behind.
+func (x *exchange) drained(limit time.Duration) {
+	for deadline := time.Now().Add(limit); time.Now().Before(deadline); time.Sleep(100 * time.Microsecond) {
+		f := x.lastFar()
+		if x.client.pending.Load() == 0 && (f == nil || f.link.pending.Load() == 0) {
+			return
+		}
+	}
+}
+
+// settle waits until no demand is open, or none can be met any more.
+func (x *exchange) settle(limitF time.Duration, limits bool) {
+	for deadline := time.Now().Add(limitF + LimitT + 2*Hard); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		waiting := false
+		now := x.rec.now()
+		for _, f := range Limits(&Record{Scenario: x.sc, Events: x.rec.snapshot()}, now, limitF) {
+			if f.Verdict == Waiting && (limits || !f.Clock) {
+				waiting = true
+			}
+		}
+		if !waiting {
+			return
+		}
+	}
+}
+
+func pause(d time.Duration) {
+	if d > 2*time.Millisecond {
+		time.Sleep(d - time.Millisecond)
+		d = time.Millisecond
+	}
+	for start := time.Now(); time.Since(start) < d; {
+	}
+}

@@ -1,0 +1,683 @@
+package trace
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+// Verdicts of one demand and of a whole run.
+const (
+	Accepted  = "accepted"
+	Rejected  = "rejected"
+	Undecided = "undecided"
+	Waiting   = "waiting" // the lab must watch longer to tell
+	ToolError = "tool error"
+)
+
+// Finding is one demand of the rules that applied to a record.
+type Finding struct {
+	Rule    string        `json:"rule"`
+	Verdict string        `json:"verdict"`
+	Text    string        `json:"text"`
+	At      time.Duration `json:"at,omitempty"`    // when the demand arose
+	Clock   bool          `json:"clock,omitempty"` // a limit has to pass before it can be judged
+	Known   string        `json:"known,omitempty"` // the known difference that this may be
+}
+
+// timeline is a record sorted by meaning.
+type timeline struct {
+	sc       *Scenario
+	now      time.Duration
+	connect  time.Duration
+	asks     []Event
+	conns    map[string]time.Duration
+	replies  []Event // reply, rest, body, bodyend, and the ends of the far side
+	head     *Event
+	heads    []Event
+	send     map[string][]Event
+	arr      map[string][]Event
+	fin      map[string]time.Duration
+	rst      map[string]time.Duration // by connection
+	seenEnd  map[string]Event         // by connection, end or reset
+	gone     map[string]time.Duration
+	resumed  map[string]time.Duration // last resume, by connection
+	paused   map[string]bool          // still not reading at the end
+	pausedAt map[string]time.Duration
+	probes   []Event
+	whole    *Event
+	signal   time.Duration
+	exit     time.Duration
+	bad      []Event
+}
+
+func newTimeline(rec *Record, now time.Duration) *timeline {
+	tl := &timeline{sc: rec.Scenario, now: now, conns: map[string]time.Duration{}, send: map[string][]Event{}, arr: map[string][]Event{},
+		fin: map[string]time.Duration{}, rst: map[string]time.Duration{}, seenEnd: map[string]Event{}, gone: map[string]time.Duration{},
+		resumed: map[string]time.Duration{}, paused: map[string]bool{}, pausedAt: map[string]time.Duration{}}
+	for _, e := range rec.Events {
+		switch e.Kind {
+		case EvConnect:
+			tl.connect = e.T
+		case EvConn:
+			tl.conns[e.Conn] = e.T
+			delete(tl.fin, "down") // that was on the connection before
+		case EvAsk:
+			tl.asks = append(tl.asks, e)
+		case EvReply, EvRest, EvBody, EvBodyEnd:
+			tl.replies = append(tl.replies, e)
+		case EvInterim:
+			tl.heads = append(tl.heads, e)
+		case EvHead:
+			tl.head = &e
+			tl.heads = append(tl.heads, e)
+		case EvSend:
+			tl.send[e.Dir] = append(tl.send[e.Dir], e)
+		case EvArr:
+			tl.arr[e.Dir] = append(tl.arr[e.Dir], e)
+		case EvFin:
+			tl.fin[e.Dir] = e.T
+			if e.Dir == "down" {
+				tl.replies = append(tl.replies, e)
+			}
+		case EvRst:
+			tl.rst[e.Conn] = e.T
+			if e.Conn != "c" {
+				tl.replies = append(tl.replies, e)
+			}
+		case EvEnd, EvReset:
+			tl.seenEnd[e.Conn] = e
+		case EvGone:
+			tl.gone[e.Conn] = e.T
+		case EvPause:
+			tl.paused[e.Conn], tl.pausedAt[e.Conn] = true, e.T
+		case EvResume:
+			tl.paused[e.Conn], tl.resumed[e.Conn] = false, e.T
+		case EvProbe:
+			tl.probes = append(tl.probes, e)
+		case EvWhole:
+			tl.whole = &e
+		case EvSignal:
+			tl.signal = e.T
+		case EvExit:
+			tl.exit = e.T
+		case EvBad:
+			tl.bad = append(tl.bad, e)
+		}
+	}
+	return tl
+}
+
+func (tl *timeline) open() bool { return tl.head != nil && tl.head.Num/100 == 2 }
+
+// far is the connection that carries the tunnel or the last CONNECT.
+func (tl *timeline) far() string {
+	name := ""
+	for c := range tl.conns {
+		name = max(name, c)
+	}
+	return name
+}
+
+// receiver and sender are the connections at the two ends of a direction.
+func (tl *timeline) receiver(dir string) string {
+	if dir == "up" {
+		return tl.far()
+	}
+	return "c"
+}
+
+func (tl *timeline) sender(dir string) string {
+	if dir == "up" {
+		return "c"
+	}
+	return tl.far()
+}
+
+func earliest(list ...time.Duration) time.Duration {
+	var out time.Duration
+	for _, t := range list {
+		if t != 0 && (out == 0 || t < out) {
+			out = t
+		}
+	}
+	return out
+}
+
+// release is the first moment that ends the duties of an open tunnel. The
+// close itself is one: whether the proxy may close is for the model to say.
+func (tl *timeline) release() time.Duration {
+	list := []time.Duration{tl.exit, tl.gone["c"], tl.gone[tl.far()]}
+	for _, t := range tl.rst {
+		list = append(list, t)
+	}
+	if tl.signal != 0 {
+		list = append(list, tl.signal+LimitD-Early)
+	}
+	return earliest(append(list, tl.closing())...)
+}
+
+// closing is the first sign that the proxy has closed a connection of the
+// tunnel: a reset, or an end that is not the end of the other side.
+func (tl *timeline) closing() time.Duration {
+	var out time.Duration
+	for conn, e := range tl.seenEnd {
+		dir := "up"
+		if conn == "c" {
+			dir = "down"
+		} else if conn != tl.far() {
+			continue
+		}
+		if fin := tl.fin[dir]; e.Kind == EvReset || fin == 0 || fin > e.T {
+			out = earliest(out, e.T)
+		}
+	}
+	return out
+}
+
+// demand judges "from base on, at once". got is the time at which it was met,
+// or 0. until is the time of a release, or 0.
+func (tl *timeline) demand(rule, text string, base, got, until time.Duration, slack time.Duration) Finding {
+	f := Finding{Rule: rule, Text: text, At: base}
+	switch {
+	case got != 0 && got <= base+Soft+slack:
+		f.Verdict = Accepted
+	case until != 0 && until <= base+Soft && (got == 0 || got > until):
+		f.Verdict = Accepted // released before it could be judged
+	case got != 0 && got <= base+Hard+slack:
+		f.Verdict = Undecided
+	case got != 0:
+		f.Verdict = Rejected
+		f.Text += fmt.Sprintf(", but it came %v late", (got - base).Round(time.Millisecond))
+	case until != 0 && until <= base+Hard+slack:
+		f.Verdict = Undecided
+	case until != 0 || tl.now > base+Hard+slack:
+		f.Verdict = Rejected
+		f.Text += ", but it never came"
+	default:
+		f.Verdict = Waiting
+	}
+	return f
+}
+
+// Limits judges everything that must happen in the end, and the limits that
+// only a clock shows. now is how long the record has been watched.
+func Limits(rec *Record, now, limitF time.Duration) []Finding {
+	tl := newTimeline(rec, now)
+	var out []Finding
+	add := func(f Finding) { out = append(out, f) }
+	for _, e := range tl.bad {
+		rule := "TUNNEL-11"
+		switch {
+		case strings.Contains(e.Text, "after the signal"):
+			rule = "TUNNEL-17"
+		case strings.Contains(e.Text, "did not make"):
+			rule = "TUNNEL-8"
+		case e.Conn == "c" && e.Dir == "":
+			rule = "TUNNEL-9"
+		}
+		add(Finding{Rule: rule, Verdict: Rejected, At: e.T, Text: fmt.Sprintf("a byte that does not belong there at %d: %.80q", e.Off, e.Text)})
+	}
+	if tl.connect == 0 {
+		return out
+	}
+	out = append(out, tl.answer()...)
+	out = append(out, tl.fields()...)
+	if tl.head != nil && !tl.open() {
+		out = append(out, tl.refusal(limitF)...)
+	}
+	if tl.open() {
+		for _, dir := range []string{"up", "down"} {
+			out = append(out, tl.delivery(dir)...)
+		}
+		out = append(out, tl.idle()...)
+	}
+	out = append(out, tl.aborts(limitF)...)
+	if tl.signal != 0 {
+		f := tl.demand("TUNNEL-17", "D after the signal the process has ended", tl.signal+LimitD, tl.exit, 0, 0)
+		f.Clock = true
+		add(f)
+	}
+	for _, p := range tl.probes {
+		held := p.Off - p.Num
+		if held > 8<<20 {
+			f := Finding{Rule: "TUNNEL-13", Verdict: Undecided, At: p.T, Text: fmt.Sprintf("the proxy holds %d bytes for one direction", held)}
+			if held > 16<<20 {
+				f.Verdict = Rejected
+			}
+			add(f)
+			break
+		}
+	}
+	return out
+}
+
+// answer: every CONNECT is decided, and a cause leads to an answer at once
+// (TUNNEL-1 to 7).
+func (tl *timeline) answer() []Finding {
+	var got time.Duration
+	if tl.head != nil {
+		got = tl.head.T
+	}
+	until := earliest(tl.rst["c"], tl.signal, tl.exit)
+	base := func(t time.Duration) time.Duration { return max(t, tl.resumed["c"]) }
+	if tl.paused["c"] {
+		until = earliest(until, tl.pausedAt["c"])
+	}
+	one := func(rule, text string, due time.Duration, clock bool) []Finding {
+		f := tl.demand(rule, text, base(due), got, until, 0)
+		f.Clock = clock && f.Verdict == Waiting
+		return []Finding{f}
+	}
+	early := func(rule, name string, due time.Duration) []Finding {
+		if got != 0 && got < due-Early && strings.Contains(tl.head.Text, "error="+name) {
+			return []Finding{{Rule: rule, Verdict: Rejected, At: got, Text: fmt.Sprintf("%s was given as the cause %v before its limit", name, (due - got).Round(time.Millisecond))}}
+		}
+		return nil
+	}
+	switch tl.sc.Request {
+	case "good", "zero":
+	case "host":
+		return one("TUNNEL-1", "a CONNECT without a valid host and port is refused", tl.connect, false)
+	case "port":
+		return one("TUNNEL-3", "a CONNECT to a port outside the list is refused", tl.connect, false)
+	default:
+		return one("TUNNEL-2", "a CONNECT that declares content is refused", tl.connect, false)
+	}
+	switch tl.sc.Far {
+	case "refuse", "nxdomain", "badcert", "nottls":
+		return one("TUNNEL-6", "a far side that cannot be reached leads to a refusal at once", tl.connect, false)
+	case "ignore", "hang":
+		return append(one("TUNNEL-6", "a connection attempt that hangs is given up after C", tl.connect+LimitC, true),
+			early("TUNNEL-6", "connection_timeout", tl.connect+LimitC)...)
+	}
+	if tl.sc.Mode == "direct" {
+		return one("TUNNEL-4", "a target that accepts leads to a 2xx at once", tl.connect, false)
+	}
+	if len(tl.asks) == 0 {
+		return one("TUNNEL-4", "the CONNECT goes to the upstream proxy or is refused", tl.connect, false)
+	}
+	// The answer to the last CONNECT decides. An ask that comes late still
+	// proves that the exchange went on.
+	ask := tl.asks[len(tl.asks)-1]
+	state, last, rested := "", ask.T, false
+	for _, e := range tl.replies {
+		if e.Conn != ask.Conn || e.T < ask.T {
+			continue
+		}
+		if state != "" && state != "interim" && !(state == "challenge" && !rested) {
+			break
+		}
+		last = e.T
+		switch e.Kind {
+		case EvReply:
+			state = classOf(e.Text)
+		case EvRest:
+			rested = true
+		case EvFin, EvRst:
+			state = "lost"
+		}
+	}
+	switch state {
+	case "agreement":
+		// The loss of the far side before the commit leads to a refusal, which is an answer too.
+		return one("TUNNEL-4", "an agreement leads to a 2xx at once", last, false)
+	case "refusal":
+		return one("TUNNEL-6", "the upstream's refusal is passed on at once", last, false)
+	case "unusable":
+		return one("TUNNEL-6", "an unusable answer leads to a 502 at once", last, false)
+	case "lost":
+		return one("TUNNEL-6", "a lost connection leads to a 502 at once", last, false)
+	case "challenge":
+		if rested {
+			return one("TUNNEL-7", "a challenge leads to a second CONNECT or to a refusal", last, false)
+		}
+	}
+	if tl.sc.Off {
+		return nil
+	}
+	out := one("TUNNEL-6", "silence of the upstream proxy leads to a 504 after R", last+LimitR, true)
+	// A byte that lay in the proxy's TCP for a moment only may be missed.
+	if got > last+Soft {
+		out = append(out, early("TUNNEL-6", "connection_read_timeout", last+LimitR)...)
+	} else if got != 0 && len(tl.replies) == 0 {
+		out = append(out, early("TUNNEL-6", "connection_read_timeout", tl.connect+LimitR)...)
+	}
+	return out
+}
+
+// fields checks what the header sections say, apart from the status.
+func (tl *timeline) fields() []Finding {
+	var out []Finding
+	bad := func(rule, text string, at time.Duration) {
+		out = append(out, Finding{Rule: rule, Verdict: Rejected, Text: text, At: at})
+	}
+	for _, e := range tl.heads {
+		h := parseHead(e.Text)
+		for _, name := range []string{"Proxy-Authenticate", "Proxy-Authentication-Info"} {
+			if h.fields.Get(name) != "" {
+				bad("TUNNEL-7", "the client gets the upstream's "+name, e.T)
+			}
+		}
+		if h.status/100 == 2 && (h.fields.Get("Content-Length") != "" || h.fields.Get("Transfer-Encoding") != "") {
+			bad("TUNNEL-4", "the 2xx has a field that declares content", e.T)
+		}
+		own := h.status >= 400 && !(h.status == 403 && strings.Contains(fmt.Sprint(tl.classes()), "refusal"))
+		if own && tl.sc.Request == "good" && !errorParam.MatchString(h.fields.Get("Proxy-Status")) && !receivedParam.MatchString(h.fields.Get("Proxy-Status")) && h.status != 503 {
+			bad("TUNNEL-6", "a refusal of the proxy's own has no Proxy-Status with a cause", e.T)
+		}
+	}
+	if len(tl.asks) > 1 {
+		_, a, _ := strings.Cut(tl.asks[0].Text, " token ")
+		_, b, _ := strings.Cut(tl.asks[1].Text, " token ")
+		if a == b {
+			bad("TUNNEL-7", "the second CONNECT carries the token of the first", tl.asks[1].T)
+		}
+	}
+	return out
+}
+
+func (tl *timeline) classes() []string {
+	var out []string
+	for _, e := range tl.replies {
+		if e.Kind == EvReply {
+			out = append(out, classOf(e.Text))
+		}
+	}
+	return out
+}
+
+// refusal: it arrives whole or cut, and then the connection ends (TUNNEL-8, 9).
+func (tl *timeline) refusal(limitF time.Duration) []Finding {
+	if tl.paused["c"] {
+		return nil
+	}
+	remote := tl.head.Num == 403 && len(tl.classes()) > 0 && tl.classes()[len(tl.classes())-1] == "refusal"
+	base := max(tl.head.T, tl.resumed["c"])
+	until := earliest(tl.rst["c"], tl.exit)
+	if tl.signal != 0 {
+		until = earliest(until, tl.signal+LimitD-Early)
+	}
+	end := tl.seenEnd["c"].T
+	var out []Finding
+	if remote {
+		var last, done, cut time.Duration
+		for _, e := range tl.replies {
+			switch {
+			case done != 0:
+			case e.Kind == EvBodyEnd:
+				done = e.T
+			case (e.Kind == EvFin || e.Kind == EvRst) && cut == 0:
+				cut = e.T
+			case cut == 0:
+				last = e.T
+			}
+		}
+		switch {
+		case cut != 0 && done == 0:
+			return append(out, tl.demand("TUNNEL-9", "a refusal that the upstream cut ends visibly cut at once", max(base, cut), end, until, 0))
+		case done == 0:
+			if tl.sc.Off {
+				return nil
+			}
+			f := tl.demand("TUNNEL-9", "a refusal that stalls for R ends visibly cut", max(base, last+LimitR), end, until, 0)
+			f.Clock = f.Verdict == Waiting
+			return append(out, f)
+		}
+		base = max(base, done)
+	}
+	var whole time.Duration
+	if tl.whole != nil {
+		whole = tl.whole.T
+	}
+	f := tl.demand("TUNNEL-9", "the whole refusal reaches the client", base, whole, until, 0)
+	out = append(out, f)
+	if whole == 0 {
+		return out
+	}
+	out = append(out, tl.demand("TUNNEL-8", "the proxy ends its sending after a refusal without waiting for the client", max(whole, base), end, until, 0))
+	over := whole + limitF
+	clock := true
+	if t := tl.fin["up"]; t != 0 && t < over {
+		over, clock = max(whole, t), false
+	}
+	if t := tl.gone["c"]; clock && t != 0 && t < over-Early && (until == 0 || t < until) {
+		out = append(out, Finding{Rule: "TUNNEL-8", Verdict: Rejected, At: t, Known: "final-drain",
+			Text: fmt.Sprintf("the final drain of the client ends %v after the refusal, although the client is still there", (t - whole).Round(100*time.Millisecond))})
+	}
+	f = tl.demand("TUNNEL-8", "the connection is closed when the final drain is over", over, tl.gone["c"], until, 0)
+	f.Clock = clock && f.Verdict == Waiting
+	return append(out, f)
+}
+
+// delivery: bytes and ends come through while the receiver reads (TUNNEL-12, 14).
+func (tl *timeline) delivery(dir string) []Finding {
+	to := tl.receiver(dir)
+	if to == "" || tl.paused[to] {
+		return nil
+	}
+	open := max(tl.head.T, tl.resumed[to])
+	until := tl.release()
+	if dir == "up" && tl.sc.Link == "tls12" {
+		until = earliest(until, tl.fin["down"])
+	}
+	var out []Finding
+	arrived := func(off int64) time.Duration {
+		for _, a := range tl.arr[dir] {
+			if a.Off >= off {
+				return a.T
+			}
+		}
+		return 0
+	}
+	var worst *Finding
+	var total int64
+	var last time.Duration
+	for _, s := range tl.send[dir] {
+		sent := max(s.T, s.T0)
+		slack := time.Duration(s.Off-total) * time.Second / (32 << 20)
+		if tl.resumed[to] != 0 {
+			slack = time.Duration(s.Off) * time.Second / (32 << 20)
+		}
+		total, last = s.Off, sent
+		f := tl.demand("TUNNEL-12", fmt.Sprintf("byte %d %s arrives while its receiver reads", s.Off, dir), max(sent, open), arrived(s.Off), until, slack)
+		if worst == nil || rank(f.Verdict) > rank(worst.Verdict) {
+			worst = &f
+		}
+	}
+	if worst != nil {
+		out = append(out, *worst)
+	}
+	end, ended := tl.fin[dir]
+	if !ended || dir == "up" && tl.sc.Link == "tls12" {
+		return out
+	}
+	base := max(end, open, last)
+	if total > 0 {
+		t := arrived(total)
+		if t == 0 {
+			return out
+		}
+		base = max(base, t)
+	}
+	out = append(out, tl.demand("TUNNEL-14", "the end of sending "+dir+" is passed on", base, tl.seenEnd[to].T, until, 0))
+	other := map[string]string{"up": "down", "down": "up"}[dir]
+	if a, b := tl.seenEnd[to], tl.seenEnd[tl.receiver(other)]; dir == "up" && a.Kind == EvEnd && b.Kind == EvEnd && tl.fin[other] != 0 {
+		until := earliest(tl.exit, tl.rst["c"], tl.rst[tl.far()])
+		for _, c := range []string{"c", tl.far()} {
+			out = append(out, tl.demand("TUNNEL-14", "both ends are passed on, so connection "+c+" is closed", max(a.T, b.T), tl.gone[c], until, 0))
+		}
+	}
+	return out
+}
+
+func rank(v string) int {
+	switch v {
+	case Rejected:
+		return 3
+	case Undecided:
+		return 2
+	case Waiting:
+		return 1
+	}
+	return 0
+}
+
+// idle: T ends silence and a blocked write (TUNNEL-16).
+func (tl *timeline) idle() []Finding {
+	if tl.sc.Off {
+		return nil
+	}
+	closed := earliest(tl.gone["c"], tl.gone[tl.far()], tl.closing())
+	until := earliest(tl.exit, tl.rst["c"], tl.rst[tl.far()])
+	last := tl.head.T
+	for _, dir := range []string{"up", "down"} {
+		for _, e := range append(append([]Event(nil), tl.send[dir]...), tl.arr[dir]...) {
+			last = max(last, e.T, e.T0)
+		}
+	}
+	for _, t := range tl.resumed {
+		last = max(last, t)
+	}
+	f := tl.demand("TUNNEL-16", "a silent tunnel is closed after T", last+LimitT, closed, until, 0)
+	f.Clock = true
+	out := []Finding{f}
+	for _, dir := range []string{"up", "down"} {
+		var stuck *Event
+		for i, p := range tl.probes {
+			if p.Dir != dir {
+				continue
+			}
+			if p.Off > p.Num {
+				if stuck == nil || stuck.Num != p.Num {
+					stuck = &tl.probes[i]
+				}
+			} else {
+				stuck = nil
+			}
+		}
+		to := tl.receiver(dir)
+		if stuck == nil || !tl.paused[to] && tl.resumed[to] < stuck.T+LimitT+Hard {
+			continue
+		}
+		f := tl.demand("TUNNEL-16", "a write "+dir+" that is blocked for T closes the tunnel", stuck.T+LimitT, closed, until, 0)
+		f.Clock = true
+		out = append(out, f)
+	}
+	return out
+}
+
+// aborts: the abort of one side ends the exchange, after an attempt to deliver
+// what the proxy holds (TUNNEL-15).
+func (tl *timeline) aborts(limitF time.Duration) []Finding {
+	var out []Finding
+	far := tl.far()
+	client, lost := tl.rst["c"], tl.rst[far]
+	if client != 0 {
+		for name := range tl.conns {
+			if tl.kept(name) || tl.rst[name] != 0 {
+				continue
+			}
+			base, text := client, "the client's abort ends the connection to the far side"
+			if tl.open() && tl.paused[name] {
+				base += limitF
+				text += " after F"
+			} else {
+				base = max(base, tl.resumed[name], tl.conns[name])
+			}
+			f := tl.demand("TUNNEL-15", text, base, earliest(tl.gone[name], tl.seenEnd[name].T), tl.exit, tl.backlog("up"))
+			f.Clock = base >= client+limitF
+			out = append(out, f)
+		}
+		for _, a := range tl.asks {
+			if a.T > client+Hard {
+				out = append(out, Finding{Rule: "TUNNEL-15", Verdict: Rejected, At: a.T, Text: "a CONNECT goes out after the client's abort"})
+			}
+		}
+	}
+	if lost != 0 && client == 0 && tl.open() {
+		base, text := lost, "the far side's abort ends the client's connection"
+		if tl.paused["c"] {
+			base += limitF
+			text += " after F"
+		} else {
+			base = max(base, tl.resumed["c"], tl.head.T)
+		}
+		f := tl.demand("TUNNEL-15", text, base, earliest(tl.gone["c"], tl.seenEnd["c"].T), tl.exit, tl.backlog("down"))
+		f.Clock = base >= lost+limitF
+		out = append(out, f)
+	}
+	for _, dir := range []string{"up", "down"} {
+		out = append(out, tl.outstanding(dir, limitF)...)
+	}
+	return out
+}
+
+func (tl *timeline) backlog(dir string) time.Duration {
+	var n int64
+	for _, s := range tl.send[dir] {
+		n = max(n, s.Off)
+	}
+	return time.Duration(n) * time.Second / (32 << 20)
+}
+
+// outstanding: what the proxy had received from a side before its abort
+// arrives at the other one, if that one reads in time.
+func (tl *timeline) outstanding(dir string, limitF time.Duration) []Finding {
+	from, to := tl.sender(dir), tl.receiver(dir)
+	abort := tl.rst[from]
+	if abort == 0 || !tl.open() || tl.paused[to] || tl.rst[to] != 0 {
+		return nil
+	}
+	var last *Event
+	for i, p := range tl.probes {
+		if p.Dir == dir && p.T < abort {
+			last = &tl.probes[i]
+		}
+	}
+	if last == nil || last.Off == 0 {
+		return nil
+	}
+	resumed := max(tl.resumed[to], abort)
+	if resumed > abort+limitF-Hard {
+		return nil // F may be over
+	}
+	if tl.signal != 0 && resumed > tl.signal+LimitD-Hard {
+		return nil
+	}
+	var got time.Duration
+	for _, a := range tl.arr[dir] {
+		if a.Off >= last.Off {
+			got = a.T
+			break
+		}
+	}
+	text := fmt.Sprintf("byte %d %s, which the proxy had received before the abort, arrives", last.Off, dir)
+	f := tl.demand("TUNNEL-15", text, resumed, got, 0, tl.backlog(dir))
+	if f.Verdict == Waiting && tl.seenEnd[to].T != 0 {
+		f.Verdict = Rejected
+		f.Text += ", but the connection ended without it"
+	}
+	return []Finding{f}
+}
+
+// kept: the proxy may keep a connection whose last CONNECT got a whole refusal
+// or challenge (TUNNEL-18).
+func (tl *timeline) kept(conn string) bool {
+	class, over := "", false
+	for _, e := range tl.replies {
+		if e.Conn != conn {
+			continue
+		}
+		switch e.Kind {
+		case EvReply:
+			class, over = classOf(e.Text), false
+			if e.Text == "403close" || e.Text == "407close" {
+				class = ""
+			}
+		case EvRest, EvBodyEnd:
+			over = true
+		}
+	}
+	return over && (class == "refusal" || class == "challenge")
+}
