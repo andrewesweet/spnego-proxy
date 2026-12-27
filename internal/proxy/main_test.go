@@ -1557,3 +1557,43 @@ func TestRFC4559_ConnectionBoundAuthSingleTokenAcquisition(t *testing.T) {
 		t.Errorf("GetToken called %d times, want exactly 1 (RFC 4559 §5)", n)
 	}
 }
+
+func TestAuthenticatedConnectionSurvivesOpenBreaker(t *testing.T) {
+	upstream, requests := keepAliveUpstream(t, 2, func(_ int, _ *http.Request) string {
+		return "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+	})
+	provider := &stubTokenProvider{token: "first"}
+	breaker := NewCircuitBreakerTokenProvider(provider, 1, time.Minute)
+	addr, done := acceptOneAndHandle(t, defaultTestConfig(upstream, breaker))
+	client := dialRawClient(t, addr)
+	br := bufio.NewReader(client)
+	get := func(path string) string {
+		t.Helper()
+		writeProxyGet(t, client, "example.test", path)
+		pipelineResponse(t, br, "GET", 200, "", false)
+		return (<-requests).Header.Get(headerProxyAuthorization)
+	}
+	if auth := get("/one"); auth != "Negotiate first" {
+		t.Fatalf("initial token %q", auth)
+	}
+	// Another session needs a new token and trips the breaker.
+	breaker.mu.Lock()
+	provider.err = io.ErrUnexpectedEOF
+	breaker.mu.Unlock()
+	if _, err := breaker.GetToken(); err != io.ErrUnexpectedEOF {
+		t.Fatalf("provider error %v", err)
+	}
+	if auth := get("/two"); auth != "" {
+		t.Fatalf("unexpected token on reuse %q", auth)
+	}
+	// A CONNECT always requires a fresh authenticated connection.
+	if _, err := io.WriteString(client, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	pipelineResponse(t, br, "CONNECT", 503, errorTypeProxyInternalError, true)
+	_ = client.Close()
+	waitForDone(t, done)
+	if n := provider.calls.Load(); n != 2 {
+		t.Errorf("provider called %d times, want 2", n)
+	}
+}
