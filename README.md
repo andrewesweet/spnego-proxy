@@ -393,6 +393,14 @@ link. A custom CA can be provided with `-upstream-ca`.
 
 ### Kerberos configuration
 
+Password mode uses KDCs listed for the realm in `krb5.conf`. If none
+are listed, set `dns_lookup_kdc = true` to discover them with
+`_kerberos._tcp.<REALM>` SRV records. The default is false. The proxy
+tries lower priority numbers first and uses DNS weights within each
+priority. A target of `.` means there is no service. Discovery is part
+of the 30-second attempt and only runs on demand. A silent KDC can
+give way to the next server before a password proof has been sent.
+
 - Ensure `krb5.conf` is read-only and owned by root or the service account.
 - `KRB5_CONFIG` and `KRB5CCNAME` environment variables affect authentication
   behaviour.

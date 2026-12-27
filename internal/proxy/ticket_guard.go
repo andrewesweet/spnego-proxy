@@ -116,6 +116,7 @@ func (p *Gokrb5TokenProvider) makeGrant(ticket *serviceTicket, waited bool) (tok
 }
 
 type ticketAttempt struct {
+	lastRealm, lastKDC              string // keep the challenge and proof together
 	done                            chan struct{}
 	cancel                          context.CancelFunc
 	refresh                         bool

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"sync"
 	"time"
@@ -45,6 +46,7 @@ type Gokrb5TokenProvider struct {
 	user         string
 	realm        string
 	cfg          *config.Config
+	resolver     *net.Resolver // nil uses Go's default resolver
 	spn          string
 	passwordFile string
 	settings     []func(*client.Settings)

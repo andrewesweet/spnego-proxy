@@ -29,11 +29,22 @@ func (p *Gokrb5TokenProvider) kdcs(ctx context.Context, realm string) (int, map[
 	if n > 0 || !p.cfg.LibDefaults.DNSLookupKDC {
 		return n, addrs, err
 	}
-	_, servers, err := net.DefaultResolver.LookupSRV(ctx, "kerberos", "tcp", realm)
+	resolver := p.resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	// LookupSRV sorts by priority and randomises by weight within it.
+	_, servers, err := resolver.LookupSRV(ctx, "kerberos", "tcp", realm)
 	if err != nil {
 		return 0, nil, err
 	}
+	if len(servers) == 0 {
+		return 0, nil, errors.New("no KDC available")
+	}
 	for i, srv := range servers {
+		if srv.Target == "." {
+			return 0, nil, errors.New("realm has no Kerberos service")
+		}
 		addrs[i+1] = net.JoinHostPort(srv.Target, strconv.Itoa(int(srv.Port)))
 	}
 	return len(servers), addrs, nil
@@ -51,19 +62,53 @@ func (p *Gokrb5TokenProvider) roundTrip(ctx context.Context, a *ticketAttempt, r
 	if err != nil {
 		return nil, err
 	}
-	var conn net.Conn
-	var d net.Dialer
-	for i := 1; i <= n; i++ {
-		conn, err = d.DialContext(ctx, "tcp", addrs[i])
-		if err == nil {
-			break
+	addresses := make([]string, n)
+	for i := range addresses {
+		addresses[i] = addrs[i+1]
+	}
+	return p.sendKDC(ctx, a, realm, addresses, wire, proof)
+}
+
+func (p *Gokrb5TokenProvider) sendKDC(ctx context.Context, a *ticketAttempt, realm string, addresses []string, wire []byte, proof bool) ([]byte, error) {
+	if a.lastRealm == realm {
+		for i, addr := range addresses {
+			if addr == a.lastKDC {
+				addresses[0], addresses[i] = addr, addresses[0]
+				break
+			}
 		}
 	}
+	last := errors.New("no KDC available")
+	for i, addr := range addresses {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		serverCtx := ctx
+		cancel := func() {}
+		if i < len(addresses)-1 {
+			serverCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		}
+		reply, err := exchangeTCP(serverCtx, a, addr, wire, proof)
+		cancel()
+		var problem messages.KRBError
+		if err == nil || errors.As(err, &problem) {
+			a.lastRealm, a.lastKDC = realm, addr
+			return reply, err
+		}
+		// Once a proof might have reached a KDC it cannot be retried.
+		if proof && a.proof {
+			return nil, err
+		}
+		last = err
+	}
+	return nil, last
+}
+
+func exchangeTCP(ctx context.Context, a *ticketAttempt, addr string, wire []byte, proof bool) ([]byte, error) {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
-	}
-	if conn == nil {
-		return nil, errors.New("no KDC available")
 	}
 	defer func() { _ = conn.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -127,8 +172,13 @@ func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) er
 	defer cl.Destroy()
 	spn := types.NewPrincipalName(nametype.KRB_NT_PRINCIPAL, p.spn)
 	tgt, realm := a.tgt, p.realm
+	targetRealm := p.cfg.ResolveRealm(spn.NameString[len(spn.NameString)-1])
 	for range 6 {
-		req, err := messages.NewTGSReq(cl.Credentials.CName(), realm, p.cfg, tgt.ticket, tgt.part.Key, spn, false)
+		want := spn
+		if targetRealm != "" && targetRealm != realm {
+			want = types.PrincipalName{NameType: nametype.KRB_NT_SRV_INST, NameString: []string{"krbtgt", targetRealm}}
+		}
+		req, err := messages.NewTGSReq(cl.Credentials.CName(), realm, p.cfg, tgt.ticket, tgt.part.Key, want, false)
 		if err != nil {
 			return err
 		}
@@ -161,6 +211,9 @@ func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) er
 		}
 		names := rep.Ticket.SName.NameString
 		if len(names) == 2 && names[0] == "krbtgt" && !rep.Ticket.SName.Equal(spn) {
+			if want.Equal(spn) {
+				targetRealm = ""
+			}
 			tgt, realm = &ticket, names[1]
 			continue
 		}
@@ -182,7 +235,16 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 	types.UnsetFlag(&req.ReqBody.KDCOptions, flags.Renewable)
 	types.UnsetFlag(&req.ReqBody.KDCOptions, flags.RenewableOK)
 	req.ReqBody.RTime = time.Time{}
-	wire, err := p.roundTrip(ctx, a, p.realm, &req, false)
+	realm := p.realm
+	wire, err := p.roundTrip(ctx, a, realm, &req, false)
+	for range 5 {
+		var referral messages.KRBError
+		if !errors.As(err, &referral) || referral.ErrorCode != errorcode.KDC_ERR_WRONG_REALM || referral.CRealm == "" {
+			break
+		}
+		realm = referral.CRealm
+		wire, err = p.roundTrip(ctx, a, realm, &req, false)
+	}
 	if a.sent && a.tgt != nil {
 		a.tgt.doubt = false
 	}
@@ -207,7 +269,7 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 		if err := addPreauth(cl, &req, &challenge); err != nil {
 			return err
 		}
-		wire, err = p.roundTrip(ctx, a, p.realm, &req, true)
+		wire, err = p.roundTrip(ctx, a, realm, &req, true)
 		if err != nil {
 			a.rejected = isPasswordRejection(err)
 			return err
