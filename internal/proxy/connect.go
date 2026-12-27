@@ -1,12 +1,13 @@
 package proxy
 
 import (
+	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -185,14 +186,20 @@ type tunnelReader interface {
 
 // tunnel is an open CONNECT tunnel between two connections, which it owns.
 type tunnel struct {
-	halves [2]tunnelHalf // client to server, server to client
-	clock  *tunnelClock
-	other  sync.WaitGroup
+	halves                   [2]tunnelHalf // client to server, server to client
+	clock                    *tunnelClock
+	force                    context.Context
+	target, upstream, reason string
+	cutAt                    time.Time
+	finished                 [2]bool
+	closed                   [2]bool
 }
 
 // tunnelHalf is one direction of a tunnel. It lives in the tunnel and not on a
 // stack, because an open tunnel is mostly idle and there may be thousands.
 type tunnelHalf struct {
+	sent     int64
+	writing  bool
 	dst, src net.Conn
 	reader   tunnelReader // reads src; nil once it is used up
 }
@@ -206,56 +213,200 @@ func newTunnel(client, server net.Conn, clientReader, serverReader tunnelReader,
 	return t
 }
 
-// run copies both directions until both have ended, preserving half-close on
-// normal EOF, and closes both connections. It closes them at once if either copy
-// fails.
+// The two copies own their counters. The coordinator owns the close
+// decision, so a copy woken by a cut cannot turn it into a clean FIN.
+type halfResult struct {
+	direction int
+	err       error
+}
+
 func (t *tunnel) run() {
-	t.other.Go(t.forwardResponse)
-	t.forward(&t.halves[0])
-	t.other.Wait()
-	t.close()
-}
-
-func (t *tunnel) forwardResponse() { t.forward(&t.halves[1]) }
-
-func (t *tunnel) close() {
-	for i := range t.halves {
-		if tc, ok := t.halves[i].src.(*upstreamTLSConn); ok {
-			_ = tc.transport.Close()
-		}
-		_ = t.halves[i].src.Close()
+	if t.force == nil {
+		t.force = context.Background()
 	}
+	client := t.halves[0].src.RemoteAddr()
+	done := make(chan halfResult, 2)
+	for i := range t.halves {
+		go t.forward(i, done)
+	}
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	stop := t.force.Done()
+	for !t.finished[0] || !t.finished[1] || !t.closed[0] || !t.closed[1] {
+		select {
+		case result := <-done:
+			t.finished[result.direction] = true
+			if t.reason == "" {
+				t.ended(result)
+			}
+		case <-tick.C:
+			if t.reason == "" {
+				for i := range t.halves {
+					if socketAborted(t.halves[i].src) {
+						t.cut(abortReason(i))
+						break
+					}
+				}
+			}
+		case <-stop:
+			stop = nil
+			t.cut("shutdown")
+			for i := range t.halves {
+				t.reset(i)
+			}
+		}
+		if t.reason != "" && t.reason != "completed" {
+			t.drain()
+		}
+	}
+	attrs := []any{"client_addr", client.String(), "target", t.target, "reason", t.reason, "bytes_up", t.halves[0].sent, "bytes_down", t.halves[1].sent}
+	if t.upstream != "" {
+		attrs = append(attrs, "upstream_addr", t.upstream)
+	}
+	slog.Info("tunnel closed", attrs...)
 }
 
-// forward copies one direction. After normal EOF it ends the write side of the
-// destination, so that the reverse direction can finish.
-func (t *tunnel) forward(h *tunnelHalf) {
+func abortReason(side int) string {
+	if side == 0 {
+		return "client_aborted"
+	}
+	return "remote_aborted"
+}
+
+func (t *tunnel) forward(i int, done chan<- halfResult) {
+	h := &t.halves[i]
 	if debugLogging() {
 		slog.Debug("forward start", "from", h.src.RemoteAddr(), "to", h.dst.RemoteAddr())
 		defer slog.Debug("forward done", "from", h.src.RemoteAddr(), "to", h.dst.RemoteAddr())
 	}
 	err := h.copy(t.clock)
-	if err == nil {
-		err = closeWrite(h.dst)
-	}
 	if err != nil {
 		logForwardError(err, h.src.RemoteAddr(), h.dst.RemoteAddr())
-		t.close()
+	}
+	done <- halfResult{i, err}
+}
+
+func (t *tunnel) ended(r halfResult) {
+	i := r.direction
+	h := &t.halves[i]
+	if r.err != nil {
+		switch {
+		case errors.Is(r.err, errTunnelIdle):
+			t.cut("idle_timeout")
+		case isTimeoutError(r.err):
+			t.cut("write_timeout")
+		case h.writing || errors.Is(r.err, syscall.EPIPE):
+			t.cut(abortReason(1 - i))
+		default:
+			t.cut(abortReason(i))
+		}
+		return
+	}
+	if tc, ok := t.halves[1].src.(*upstreamTLSConn); ok && tc.ConnectionState().Version == tls.VersionTLS12 {
+		if i == 0 {
+			return
+		}
+		_ = tc.CloseWrite()
+		_ = tc.transport.Close()
+		t.closed[1] = true
+		t.reason = "completed"
+		finishClientConn(t.force, h.dst)
+		_ = h.dst.Close()
+		t.closed[0] = true
+		return
+	}
+	if err := closeWrite(h.dst); err != nil {
+		if isTimeoutError(err) {
+			t.cut("write_timeout")
+		} else {
+			t.cut(abortReason(1 - i))
+		}
+		return
+	}
+	if t.finished[1-i] {
+		t.reason = "completed"
+		for j := range t.halves {
+			_ = transportOf(t.halves[j].src).Close()
+			t.closed[j] = true
+		}
 	}
 }
 
-// copy forwards what the reader holds and then the rest of the connection. A
-// disabled clock turns idleCopy into plain io.Copy.
+func transportOf(conn net.Conn) net.Conn {
+	if tc, ok := conn.(*upstreamTLSConn); ok {
+		return tc.transport.Conn
+	}
+	if tc, ok := conn.(*tunnelConn); ok {
+		return tc.Conn
+	}
+	return conn
+}
+
+func (t *tunnel) reset(side int) {
+	if t.closed[side] {
+		return
+	}
+	conn := transportOf(t.halves[side].src)
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetLinger(0)
+	}
+	_ = conn.Close()
+	t.closed[side] = true
+}
+
+func (t *tunnel) cut(reason string) {
+	if t.reason != "" {
+		return
+	}
+	t.reason = reason
+	t.cutAt = time.Now()
+	for i := range t.halves {
+		if reason == abortReason(i) {
+			t.reset(i)
+			continue
+		}
+		c := transportOf(t.halves[i].src)
+		_ = c.SetReadDeadline(t.cutAt)
+		until := t.cutAt
+		if reason == abortReason(1-i) {
+			until = until.Add(lingerTimeout)
+		}
+		_ = c.SetWriteDeadline(until)
+	}
+}
+
+// A reset discards unacknowledged bytes. Wait for each destination
+// separately and give a blocked survivor at most F to take held bytes.
+func (t *tunnel) drain() {
+	for i := range t.halves {
+		if t.closed[i] {
+			continue
+		}
+		c := transportOf(t.halves[i].src)
+		if time.Since(t.cutAt) >= lingerTimeout || t.finished[1-i] && acknowledged(c) {
+			t.reset(i)
+			continue
+		}
+		_ = c.SetReadDeadline(t.cutAt)
+	}
+}
+
 func (h *tunnelHalf) copy(clock *tunnelClock) error {
 	sockets := newSocketCopier(h.dst, h.src, clock)
 	if sockets == nil {
-		_, err := idleCopy(h.dst, h.reader, h.src, clock)
+		n, err := idleCopy(h.dst, h.reader, h.src, clock)
+		h.sent = n
+		var op *net.OpError
+		h.writing = errors.As(err, &op) && op.Op == "write"
 		return err
 	}
 	if err := h.drainReader(); err != nil {
 		return err
 	}
-	return sockets.copy()
+	err := sockets.copy()
+	h.sent += sockets.sent
+	h.writing = sockets.writing
+	return err
 }
 
 // drainReader writes the bytes that the reader holds, and drops it.
@@ -272,7 +423,10 @@ func (h *tunnelHalf) drainReader() error {
 		if err != nil {
 			return err
 		}
-		if _, err := h.dst.Write((*bufp)[:n]); err != nil {
+		nw, err := h.dst.Write((*bufp)[:n])
+		h.sent += int64(nw)
+		if err != nil {
+			h.writing = true
 			return err
 		}
 	}

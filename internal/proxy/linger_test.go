@@ -31,7 +31,8 @@ func TestErrorAnswerSurvivesUnreadUpload(t *testing.T) {
 }
 
 // TestLingerIsLimited checks that a client that never stops sending cannot hold
-// its connection, and that shutdown does not wait for it.
+// its connection past the final drain F, that a signal to stop waits for that
+// drain, and that D forces the connection closed when it passes first.
 func TestLingerIsLimited(t *testing.T) {
 	flood := func(client net.Conn) <-chan time.Duration {
 		ended := make(chan time.Duration, 1)
@@ -47,36 +48,45 @@ func TestLingerIsLimited(t *testing.T) {
 		}()
 		return ended
 	}
-	for _, shutdown := range []bool{false, true} {
-		name := "running"
-		if shutdown {
-			name = "shutdown"
-		}
-		t.Run(name, func(t *testing.T) {
-			addr, cancel, done := startServeForTest(t, defaultTestConfig("127.0.0.1:1", &stubTokenProvider{token: "test-token"}), 10*time.Second)
+	for _, tc := range []struct {
+		name         string
+		shutdown     bool
+		drainTimeout time.Duration
+		want         time.Duration
+	}{
+		{"running", false, 10 * time.Second, lingerTimeout},
+		{"shutdown before D", true, 10 * time.Second, lingerTimeout},
+		{"D forces close", true, lingerTimeout / 2, lingerTimeout / 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, cancel, done := startServeForTest(t, defaultTestConfig("127.0.0.1:1", &stubTokenProvider{token: "test-token"}), tc.drainTimeout)
 			client := dialRawClient(t, addr)
 			if _, err := io.WriteString(client, "CONNECT nowhere HTTP/1.1\r\nHost: nowhere\r\n\r\n"); err != nil {
 				t.Fatalf("write request: %v", err)
+			}
+			// The flood must outlive the final drain, not the dial deadline.
+			if err := client.SetWriteDeadline(time.Now().Add(2*lingerTimeout + time.Second)); err != nil {
+				t.Fatalf("set write deadline: %v", err)
 			}
 			ended := flood(client)
 			if raw, err := io.ReadAll(client); len(raw) == 0 || err != nil && errors.Is(err, net.ErrClosed) {
 				t.Fatalf("answer = %q, %v", raw, err)
 			}
-			if shutdown {
+			if tc.shutdown {
 				start := time.Now()
 				cancel()
-				waitForDone(t, done)
-				if got := time.Since(start); got > lingerTimeout/2 {
-					t.Errorf("shutdown took %v", got)
+				waitServe(t, done, tc.want+time.Second)
+				if got := time.Since(start); got < tc.want-time.Second || got > tc.want+time.Second {
+					t.Errorf("shutdown returned after %v, want %v (D %v)", got, tc.want, tc.drainTimeout)
 				}
 			}
 			select {
 			case got := <-ended:
-				if got > lingerTimeout+time.Second {
-					t.Errorf("the connection stayed open for %v, limit %v", got, lingerTimeout)
+				if got < tc.want-time.Second || got > tc.want+time.Second {
+					t.Errorf("the connection ended after %v, want %v (D %v)", got, tc.want, tc.drainTimeout)
 				}
-			case <-time.After(lingerTimeout + 2*time.Second):
-				t.Error("the connection is still open")
+			case <-time.After(tc.want + time.Second):
+				t.Errorf("the connection is still open after %v", tc.want+time.Second)
 			}
 		})
 	}
