@@ -138,6 +138,14 @@ func NewGokrb5TokenProvider(user, realm, cfgFile, passwordFile, proxy, explicitS
 	if err != nil {
 		return nil, fmt.Errorf("failed to load kerberos config: %w", err)
 	}
+	// The parser drops unsupported types without reporting an empty list.
+	// Refuse before prompting for a password or starting a login.
+	if len(cfg.LibDefaults.DefaultTktEnctypeIDs) == 0 {
+		return nil, errors.New("default_tkt_enctypes has no supported encryption types (use space-separated names)")
+	}
+	if len(cfg.LibDefaults.DefaultTGSEnctypeIDs) == 0 {
+		return nil, errors.New("default_tgs_enctypes has no supported encryption types (use space-separated names)")
+	}
 
 	// Read the password once at start-up so a missing file, insecure
 	// permissions, or a non-terminal stdin fail here rather than on the first

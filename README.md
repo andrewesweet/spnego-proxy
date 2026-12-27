@@ -273,6 +273,12 @@ link. A custom CA can be provided with `-upstream-ca`.
 - Run the proxy in an environment where unauthorized modification of
   these files and variables is not possible.
 
+In password mode, use spaces between encryption type names in
+`default_tkt_enctypes` (login) and `default_tgs_enctypes` (service
+tickets) in `[libdefaults]`. If either list contains no supported
+type, the proxy names the setting and exits before reading the
+password or contacting a KDC.
+
 ### Password handling
 
 When using password-based authentication (`-user` flag), the proxy builds
