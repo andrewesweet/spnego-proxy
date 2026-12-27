@@ -357,3 +357,13 @@ CA, with the server sending just the leaf. Exact names and a full wildcard passe
 A partial wildcard failed. A separate TLS 1.2 and 1.3 fixture supplied a signed CRL
 in the bundle and a signed revoked OCSP staple. Both requests reached the upstream.
 The README records this absence of revocation checks.
+
+### Gate
+
+The release passed all 234 wire rules in the full v2.3 run. After merging the
+v2.3.1 cases, the same binary passed FEAT-RULE-50 through 59 again, including the
+new clock, CA, wildcard and short timeout checks. The other wire cases did not change.
+The toolchain, format, lint and test checks passed. Native passed 17 rules. Only
+FEAT-AUTH-10 remains uncovered on Linux. With the corrected TCP counters, seeds 23
+and 97 and `-known none`, the lab accepted 628 tunnel and 232 breaker scenarios.
+None were rejected or undecided. Part B still awaits the orchestrator's go-ahead.
