@@ -93,10 +93,17 @@ of slices `a`, `b` and `c`, for both `conform` and `native`.
 A coded case returns `notMeasured(...)` when it cannot say anything about the
 proxy: the stimulus could not be delivered, the evidence is not enough, or the
 rule calls the result Undecided. The runner then runs the case again, at most
-three times in all, and prints `NOT-MEASURED` with the last reason. It does the
-same with a `FAIL` of a run in which the lab itself stood still for more than
-0.4 s, or that did not end within 90 s. After a stall of more than 0.1 s a
-`FAIL` counts only if another run agrees: two of at most three runs decide.
+three times in all. Failures after 90 s are unmeasured. After a stall
+over 0.1 s a failure needs confirmation. Two failures or two subsequent
+passes decide. A failure after a stall over 0.4 s does not count towards
+a failure verdict, but a pass still needs confirmation. Without agreement
+the result is `NOT-MEASURED`.
+
+A case may mark forbidden bytes with `wireFailure` when no timing could
+explain them. A 403 in place of a credential refusal, for example, fails
+even during a stall. Wrapping an error in `notMeasured` discards its evidence.
+Other failures still follow the timing rule, so an intermittent timing fault
+can escape if it occurs only once during a stall.
 
 `lab referee` checks the cases themselves. It lets them judge a reference proxy
 that keeps the rules, and the same proxy with planted faults.
