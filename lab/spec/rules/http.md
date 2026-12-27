@@ -369,7 +369,7 @@ promising persistence, or reading another request after an incomplete upload.
 **Source:** RFC 9110 §§4.2.4 and 9.3.8 and product decision.
 **Level:** MUST for the product. We depart from the SHOULD for an
 untrusted reference.
-**Reading:** In the product owner's listener trial, wget with
+**Reading:** In a listener trial, wget with
 `--auth-no-challenge` sent both the user information in the target and
 an Authorization field. curl sent a clean target and the field. Refusal
 breaks the wget request. Removing the user information preserves the
