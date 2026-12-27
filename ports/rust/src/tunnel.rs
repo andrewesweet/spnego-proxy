@@ -1,5 +1,7 @@
 //! The byte relay behind a CONNECT, and its idle timeout.
 
+use std::cell::RefCell;
+use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -8,10 +10,18 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::{Buf, BytesMut};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional_with_sizes};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep_until};
 
-const COPY_BUFFER: usize = 16 * 1024;
+use crate::splice::{Socket, Splice, WORTH_SPLICING};
+
+const COPY_BUFFER: usize = 64 * 1024;
+
+thread_local! {
+    /// Where every tunnel of this thread reads to. No tunnel owns a buffer while it is idle.
+    static SCRATCH: RefCell<Box<[u8]>> = RefCell::new(vec![0; COPY_BUFFER].into());
+}
 
 /// Which connection of the tunnel a stream is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +98,18 @@ impl Activity {
     }
 }
 
+impl<S: Socket> Socket for Tracked<S> {
+    fn socket(&self) -> Option<&TcpStream> {
+        self.inner.socket()
+    }
+}
+
+impl<S: Socket> Socket for Prefixed<S> {
+    fn socket(&self) -> Option<&TcpStream> {
+        self.inner.socket().filter(|_| self.prefix.is_empty())
+    }
+}
+
 /// A stream that reports the bytes it moves to an [`Activity`].
 #[derive(Debug)]
 pub struct Tracked<S> {
@@ -107,6 +129,11 @@ impl<S> Tracked<S> {
 
     pub fn activity(&self) -> &Arc<Activity> {
         &self.activity
+    }
+
+    /// The stream itself, for uses that are not part of a tunnel.
+    pub fn untracked(&mut self) -> &mut S {
+        &mut self.inner
     }
 }
 
@@ -157,6 +184,12 @@ pub struct Prefixed<S> {
 
 impl<S> Prefixed<S> {
     pub fn new(prefix: BytesMut, inner: S) -> Self {
+        // An empty buffer can still own the memory it was filled from.
+        let prefix = if prefix.is_empty() {
+            BytesMut::new()
+        } else {
+            prefix
+        };
         Self { prefix, inner }
     }
 }
@@ -207,6 +240,156 @@ pub enum End {
     Failed(io::Error),
 }
 
+/// One direction of a tunnel.
+struct Flow {
+    /// The side that the bytes go to.
+    to: Side,
+    /// Bytes that were read, but that the other side has not taken yet.
+    waiting: BytesMut,
+    unflushed: bool,
+    stage: Stage,
+    /// Set while a lot arrives at once.
+    bulk: bool,
+    can_splice: bool,
+    splice: Splice,
+    /// How much was spliced since the reading side last had nothing.
+    burst: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Open,
+    /// The reading side has finished. The other side has yet to be told.
+    Ending,
+    Ended,
+}
+
+impl Flow {
+    fn new(to: Side) -> Self {
+        Self {
+            to,
+            waiting: BytesMut::new(),
+            unflushed: false,
+            stage: Stage::Open,
+            bulk: false,
+            can_splice: true,
+            splice: Splice::default(),
+            burst: 0,
+        }
+    }
+
+    /// Moves what it can. Completes when the reading side has finished and the other has been
+    /// told.
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        from: &mut (impl AsyncRead + AsyncWrite + Unpin + Socket),
+        to: &mut (impl AsyncRead + AsyncWrite + Unpin + Socket),
+        activity: &Activity,
+    ) -> Poll<io::Result<()>> {
+        while self.stage == Stage::Open {
+            ready!(self.poll_waiting(cx, to))?;
+            if self.bulk
+                && let (Some(from), Some(to)) = (from.socket(), to.socket())
+            {
+                ready!(self.poll_splice(cx, from, to, activity))?;
+                continue;
+            }
+            let read = SCRATCH.with_borrow_mut(|scratch| -> Poll<io::Result<()>> {
+                let mut buf = ReadBuf::new(scratch);
+                ready!(Pin::new(&mut *from).poll_read(cx, &mut buf))?;
+                let mut data = buf.filled();
+                if data.is_empty() {
+                    self.stage = Stage::Ending;
+                }
+                self.bulk = self.can_splice && data.len() >= WORTH_SPLICING;
+                while !data.is_empty() {
+                    self.unflushed = true;
+                    match Pin::new(&mut *to).poll_write(cx, data)? {
+                        Poll::Ready(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                        Poll::Ready(count) => data = &data[count..],
+                        Poll::Pending => {
+                            self.waiting = data.into();
+                            break;
+                        }
+                    }
+                }
+                Poll::Ready(Ok(()))
+            });
+            if read?.is_pending() {
+                if self.unflushed {
+                    ready!(Pin::new(&mut *to).poll_flush(cx))?;
+                    self.unflushed = false;
+                }
+                return Poll::Pending;
+            }
+        }
+        if self.stage == Stage::Ending {
+            ready!(Pin::new(to).poll_shutdown(cx))?;
+            self.stage = Stage::Ended;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// Splices until the reading side has finished, or sends too little for this to pay.
+    fn poll_splice(
+        &mut self,
+        cx: &mut Context<'_>,
+        from: &TcpStream,
+        to: &TcpStream,
+        activity: &Activity,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            while !self.splice.is_empty() {
+                let put = self.splice.poll_put(cx, to);
+                activity.wrote(self.to, &put);
+                if ready!(put)? == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                activity.touch();
+            }
+            match self.splice.poll_take(cx, from, usize::MAX) {
+                Poll::Ready(count) => {
+                    let Some(count) = count? else {
+                        (self.bulk, self.can_splice) = (false, false);
+                        return Poll::Ready(Ok(()));
+                    };
+                    if count == 0 {
+                        self.stage = Stage::Ending;
+                        return Poll::Ready(Ok(()));
+                    }
+                    self.burst += count;
+                    activity.touch();
+                }
+                Poll::Pending => {
+                    self.bulk = self.burst >= WORTH_SPLICING;
+                    self.burst = 0;
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+
+    fn poll_waiting<W: AsyncWrite + Unpin>(
+        &mut self,
+        cx: &mut Context<'_>,
+        to: &mut W,
+    ) -> Poll<io::Result<()>> {
+        if self.waiting.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        while !self.waiting.is_empty() {
+            let count = ready!(Pin::new(&mut *to).poll_write(cx, &self.waiting))?;
+            if count == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.waiting.advance(count);
+        }
+        self.waiting = BytesMut::new();
+        Poll::Ready(Ok(()))
+    }
+}
+
 /// Relays bytes both ways until both sides have finished, one fails, or the tunnel is idle.
 ///
 /// When one side finishes, the other is told and the reverse direction goes on. In every other
@@ -218,10 +401,29 @@ pub async fn relay<A, B>(
     idle: Option<Duration>,
 ) -> End
 where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
+    A: AsyncRead + AsyncWrite + Unpin + Socket,
+    B: AsyncRead + AsyncWrite + Unpin + Socket,
 {
-    let copy = copy_bidirectional_with_sizes(&mut client, &mut server, COPY_BUFFER, COPY_BUFFER);
+    let (mut up, mut down) = (Flow::new(Side::Server), Flow::new(Side::Client));
+    let mut down_first = false;
+    let copy = poll_fn(|cx| {
+        // The first direction can use up what tokio lets a task do in one go, so they take turns.
+        down_first = !down_first;
+        let mut ended = true;
+        for turn in [down_first, !down_first] {
+            let moved = if turn {
+                down.poll(cx, &mut server, &mut client, activity)
+            } else {
+                up.poll(cx, &mut client, &mut server, activity)
+            };
+            ended &= moved?.is_ready();
+        }
+        if ended {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    });
     let result = match idle {
         None => copy.await,
         Some(idle) => {
@@ -233,7 +435,7 @@ where
         }
     };
     match result {
-        Ok(_) => End::Finished,
+        Ok(()) => End::Finished,
         Err(error) => End::Failed(error),
     }
 }

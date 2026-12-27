@@ -12,7 +12,7 @@ use spnego_proxy::auth::password::{
     Login, LoginError, PasswordSource, Secret, Tickets, refresh_deadline,
 };
 use spnego_proxy::auth::queue;
-use spnego_proxy::auth::{AuthError, TokenSource};
+use spnego_proxy::auth::{AuthError, Lent, Mint, TokenSource};
 
 static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
 
@@ -617,4 +617,45 @@ fn the_password_that_was_checked_is_the_one_that_is_sent() {
     assert!(sent.len() > 1, "the change was never seen");
     let repeated = sent.windows(2).any(|pair| pair[0] == pair[1]);
     assert!(!repeated, "a rejected password was sent again");
+}
+
+#[test]
+fn a_breaker_that_counts_failures_lends_no_tickets() {
+    struct Lending {
+        tickets: Arc<Mutex<dyn Mint>>,
+        results: std::vec::IntoIter<Result<String, AuthError>>,
+    }
+    struct OneTicket;
+    impl Mint for OneTicket {
+        fn mint(&mut self) -> Option<String> {
+            Some("lent".into())
+        }
+    }
+    impl TokenSource for Lending {
+        fn token(&mut self) -> Result<String, AuthError> {
+            self.results.next().expect("one result for each call")
+        }
+        fn lend(&self) -> Option<Lent> {
+            Some(Arc::downgrade(&self.tickets))
+        }
+    }
+
+    let refused = || Err(AuthError::Credential("login refused".into()));
+    let source = Lending {
+        tickets: Arc::new(Mutex::new(OneTicket)),
+        results: vec![Ok("tok".into()), refused(), refused(), Ok("tok".into())].into_iter(),
+    };
+    let mut breaker = Breaker::new(source, 2, Duration::from_secs(10));
+    let start = Instant::now();
+    let mut lends = |at| {
+        let _ = breaker.token_at(at);
+        breaker.lend().is_some()
+    };
+    assert!(lends(start), "closed");
+    assert!(!lends(start), "one failure");
+    assert!(!lends(start), "open");
+    assert!(
+        lends(start + Duration::from_secs(11)),
+        "closed by the probe"
+    );
 }

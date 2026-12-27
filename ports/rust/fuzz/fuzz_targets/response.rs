@@ -16,7 +16,7 @@ fuzz_target!(|data: &[u8]| {
     let clean = |bytes: &[u8]| !bytes.iter().any(|b| b"\r\n\0".contains(b));
     assert!(clean(head.reason.as_bytes()));
     for field in head.fields.iter() {
-        assert!(clean(&field.name) && clean(&field.value));
+        assert!(clean(field.name) && clean(field.value));
         assert!(!field.name.iter().any(u8::is_ascii_whitespace));
     }
     let _ = response_body(&head, b"GET");

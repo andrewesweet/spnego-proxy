@@ -24,18 +24,20 @@ Needs Rust 1.101.0 (rustup reads `rust-toolchain.toml`), a C compiler, CMake and
 | `exchange` | one request and its response, which may overlap |
 | `http` | message heads (`head`), body framing (`body`) and copying (`wire`) |
 | `tunnel` | the relay behind a CONNECT and its idle timeout |
+| `splice`, `halves` | moving bulk data between sockets inside the kernel; using a connection from both sides at once |
 | `dial` | outgoing connections and TLS |
-| `auth` | `queue` (one thread owns the credentials), `breaker`, `password` (the rejection latch), `krb5` (the only calls into C) |
+| `auth` | `queue` (one thread owns the credentials), `breaker`, `password` (the rejection latch), `krb5` (all calls into libkrb5) |
 
-Every blocking Kerberos call happens on the one thread in `auth::queue`. So logins cannot overlap,
-and no worker thread waits for the KDC.
+Every Kerberos call that needs the KDC happens on the one thread in `auth::queue`. So logins cannot
+overlap, and no worker thread waits for the KDC. That thread lends its tickets to the workers, which
+make tokens from them until they are due for renewal.
 
 ## Tests
 
     cargo test
     cargo test --release --features loom --test loom
     cargo test --release --features shuttle --test shuttle
-    cargo +nightly miri test --lib
+    MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --lib
     cargo +nightly fuzz run request        # also: response, chunked, noproxy
 
 The first is part of `lab check`. The contract itself is tested with `lab conform -c rust`.

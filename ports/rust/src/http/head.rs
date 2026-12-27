@@ -4,6 +4,9 @@
 //! smuggled past this one. Responses get the two repairs RFC 9112 asks a proxy for: whitespace
 //! before a colon is removed and folded lines are joined.
 
+use std::fmt::Display;
+use std::io::Write;
+
 use bytes::{Bytes, BytesMut};
 
 use crate::net::Authority;
@@ -31,37 +34,89 @@ impl Version {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Field {
-    pub name: Bytes,
-    pub value: Bytes,
+/// One field line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Field<'a> {
+    pub name: &'a [u8],
+    pub value: &'a [u8],
+}
+
+/// Where a piece of text is. Positions count through the received head and then on through the
+/// text that this proxy added.
+#[derive(Clone, Copy, Debug)]
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Line {
+    name: Span,
+    value: Span,
 }
 
 /// The header fields of a message, in the order and spelling they arrived in.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Fields(Vec<Field>);
+///
+/// The text of a field stays where it arrived, and a message has two allocations for all of its
+/// fields together.
+#[derive(Clone, Debug, Default)]
+pub struct Fields {
+    received: Bytes,
+    added: Vec<u8>,
+    lines: Vec<Line>,
+}
+
+impl PartialEq for Fields {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for Fields {}
 
 impl Fields {
     /// Parses a trailer section: field lines and the empty line that ends them.
     pub fn parse(section: &Bytes) -> Option<Self> {
-        let mut slots = header_slots(section);
-        match httparse::parse_headers(section, &mut slots) {
-            Ok(httparse::Status::Complete((n, parsed))) if n == section.len() => {
-                Some(fields(section, parsed))
+        with_slots(section, |slots| {
+            match httparse::parse_headers(section, slots) {
+                Ok(httparse::Status::Complete((n, parsed))) if n == section.len() => {
+                    Some(fields(section, parsed))
+                }
+                _ => None,
             }
-            _ => None,
+        })
+    }
+
+    fn text(&self, span: Span) -> &[u8] {
+        match span.start.checked_sub(self.received.len()) {
+            None => &self.received[span.start..span.end],
+            Some(start) => &self.added[start..start + (span.end - span.start)],
         }
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &Field> {
-        self.0.iter()
+    fn field(&self, line: Line) -> Field<'_> {
+        Field {
+            name: self.text(line.name),
+            value: self.text(line.value),
+        }
+    }
+
+    /// Adds text, and returns where it is.
+    fn add(&mut self, write: impl FnOnce(&mut Vec<u8>)) -> Span {
+        let start = self.received.len() + self.added.len();
+        write(&mut self.added);
+        let end = self.received.len() + self.added.len();
+        Span { start, end }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Field<'_>> {
+        self.lines.iter().map(|&line| self.field(line))
     }
 
     pub fn get_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> {
-        self.0
-            .iter()
+        self.iter()
             .filter(move |field| field.name.eq_ignore_ascii_case(name.as_bytes()))
-            .map(|field| &*field.value)
+            .map(|field| field.value)
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -81,33 +136,37 @@ impl Fields {
             .any(|m| m.eq_ignore_ascii_case(member.as_bytes()))
     }
 
-    pub fn push(&mut self, name: &'static str, value: impl Into<Bytes>) {
-        self.0.push(Field {
-            name: Bytes::from_static(name.as_bytes()),
-            value: value.into(),
+    pub fn push(&mut self, name: &str, value: impl Display) {
+        let name = self.add(|out| out.extend_from_slice(name.as_bytes()));
+        let value = self.add(|out| {
+            // Writing to a vector cannot fail.
+            let _ = write!(out, "{value}");
         });
+        self.lines.push(Line { name, value });
     }
 
     /// Replaces every line of a field with one.
-    pub fn set(&mut self, name: &'static str, value: impl Into<Bytes>) {
+    pub fn set(&mut self, name: &str, value: impl Display) {
         self.remove(name);
         self.push(name, value);
     }
 
+    fn retain(&mut self, keep: impl Fn(&[u8]) -> bool) {
+        let mut lines = std::mem::take(&mut self.lines);
+        lines.retain(|line| keep(self.text(line.name)));
+        self.lines = lines;
+    }
+
     pub fn remove(&mut self, name: &str) {
-        self.0
-            .retain(|field| !field.name.eq_ignore_ascii_case(name.as_bytes()));
+        self.retain(|field| !field.eq_ignore_ascii_case(name.as_bytes()));
     }
 
     /// Removes what is meant for this connection only: `Connection`, every field it names, and
     /// the fields in `also`.
     pub fn remove_hop_by_hop(&mut self, also: &[&str]) {
-        let named: Vec<Bytes> = self
-            .list("Connection")
-            .map(Bytes::copy_from_slice)
-            .collect();
-        self.0.retain(|field| {
-            let is = |name: &[u8]| field.name.eq_ignore_ascii_case(name);
+        let named: Vec<Vec<u8>> = self.list("Connection").map(<[u8]>::to_vec).collect();
+        self.retain(|field| {
+            let is = |name: &[u8]| field.eq_ignore_ascii_case(name);
             !is(b"Connection")
                 && !named.iter().any(|name| is(name))
                 && !also.iter().any(|name| is(name.as_bytes()))
@@ -116,12 +175,17 @@ impl Fields {
 
     /// Writes every field as a header line.
     pub fn write_to(&self, out: &mut Vec<u8>) {
-        for field in &self.0 {
-            out.extend_from_slice(&field.name);
+        for field in self.iter() {
+            out.extend_from_slice(field.name);
             out.extend_from_slice(b": ");
-            out.extend_from_slice(&field.value);
+            out.extend_from_slice(field.value);
             out.extend_from_slice(b"\r\n");
         }
+    }
+
+    /// Room for the lines that `write_to` writes.
+    fn written_len(&self) -> usize {
+        self.received.len() + self.added.len() + 4 * self.lines.len()
     }
 }
 
@@ -158,7 +222,7 @@ pub enum Target {
     Tunnel,
     /// Everything else, with the origin-form of the target. The path is empty only for an OPTIONS
     /// request about the whole server.
-    Resource { scheme: String, path: Bytes },
+    Resource { scheme: Bytes, path: Bytes },
 }
 
 #[derive(Clone, Debug)]
@@ -189,13 +253,13 @@ impl RequestHead {
     /// Host field is written from the target, so `fields` should not have one.
     pub fn to_bytes(&self, for_proxy: bool) -> Vec<u8> {
         let authority = self.authority.as_str().as_bytes();
-        let mut out = Vec::with_capacity(512);
+        let mut out = Vec::with_capacity(self.fields.written_len() + 2 * authority.len() + 64);
         out.extend_from_slice(&self.method);
         out.push(b' ');
         match &self.target {
             Target::Tunnel => out.extend_from_slice(authority),
             Target::Resource { scheme, path } if for_proxy => {
-                for part in [scheme.as_bytes(), b"://", authority, path] {
+                for part in [&**scheme, b"://", authority, path] {
                     out.extend_from_slice(part);
                 }
             }
@@ -268,7 +332,7 @@ pub enum ResponseError {
 pub fn find_end(buf: &[u8], from: usize) -> Result<Option<usize>, BareLf> {
     // Step back over a line end that may have been cut in two.
     let mut at = from.saturating_sub(3);
-    while let Some(lf) = buf[at..].iter().position(|&b| b == b'\n').map(|n| at + n) {
+    while let Some(lf) = memchr::memchr(b'\n', &buf[at..]).map(|n| at + n) {
         if lf == 0 || buf[lf - 1] != b'\r' {
             return Err(BareLf);
         }
@@ -290,44 +354,73 @@ pub fn skip_empty_lines(buf: &mut BytesMut) {
     }
 }
 
-fn header_slots(head: &[u8]) -> Vec<httparse::Header<'_>> {
-    let lines = head.iter().filter(|&&b| b == b'\n').count();
-    vec![httparse::EMPTY_HEADER; lines]
+/// Lends a slot for every line of `head`. Most heads need no allocation for it.
+fn with_slots<'h, T>(head: &'h [u8], parse: impl FnOnce(&mut [httparse::Header<'h>]) -> T) -> T {
+    let lines = memchr::memchr_iter(b'\n', head).count();
+    let mut few = [httparse::EMPTY_HEADER; 24];
+    match few.get_mut(..lines) {
+        Some(slots) => parse(slots),
+        None => parse(&mut vec![httparse::EMPTY_HEADER; lines]),
+    }
 }
 
-/// Copies parsed fields out as views into `head`, joining folded lines.
+/// Notes where the parsed fields are in `head`, joining folded lines.
 fn fields(head: &Bytes, parsed: &[httparse::Header<'_>]) -> Fields {
-    Fields(
-        parsed
-            .iter()
-            .map(|field| {
-                let value = field.value.trim_ascii();
-                Field {
-                    name: head.slice_ref(field.name.as_bytes()),
-                    value: if value.contains(&b'\n') {
-                        unfold(value)
-                    } else {
-                        head.slice_ref(value)
-                    },
-                }
-            })
-            .collect(),
-    )
+    let mut fields = Fields {
+        received: head.clone(),
+        added: Vec::with_capacity(256),
+        // Room for what a proxy adds.
+        lines: Vec::with_capacity(parsed.len() + 4),
+    };
+    // Every parsed slice lies in `head`, except perhaps an empty one.
+    let span = |text: &[u8]| {
+        if text.is_empty() {
+            return Span { start: 0, end: 0 };
+        }
+        let start = text.as_ptr().addr() - head.as_ptr().addr();
+        Span {
+            start,
+            end: start + text.len(),
+        }
+    };
+    for field in parsed {
+        let value = field.value.trim_ascii();
+        let value = if value.contains(&b'\n') {
+            fields.add(|out| unfold(value, out))
+        } else {
+            span(value)
+        };
+        fields.lines.push(Line {
+            name: span(field.name.as_bytes()),
+            value,
+        });
+    }
+    fields
 }
 
-fn unfold(value: &[u8]) -> Bytes {
-    value
+fn unfold(value: &[u8], out: &mut Vec<u8>) {
+    let lines = value
         .split(|&b| b == b'\n')
         .map(<[u8]>::trim_ascii)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(&b' ')
-        .into()
+        .filter(|line| !line.is_empty());
+    for (i, line) in lines.enumerate() {
+        if i > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(line);
+    }
 }
 
 pub fn parse_request(head: &Bytes) -> Result<RequestHead, RequestError> {
-    let mut slots = header_slots(head);
-    let mut parsed = httparse::Request::new(&mut slots);
+    with_slots(head, |slots| {
+        parse_request_with(head, httparse::Request::new(slots))
+    })
+}
+
+fn parse_request_with<'h>(
+    head: &'h Bytes,
+    mut parsed: httparse::Request<'_, 'h>,
+) -> Result<RequestHead, RequestError> {
     match parsed.parse(head) {
         Ok(httparse::Status::Complete(n)) if n == head.len() => {}
         Ok(_) => return Err(RequestError::Syntax(httparse::Error::NewLine)),
@@ -388,7 +481,7 @@ fn parse_target(
             _ => head.slice_ref(raw.as_bytes()),
         };
         let authority = host.and_then(Authority::parse).ok_or(RequestError::Host)?;
-        let scheme = "http".to_owned();
+        let scheme = Bytes::from_static(b"http");
         return Ok((Target::Resource { scheme, path }, authority));
     }
 
@@ -406,7 +499,11 @@ fn parse_target(
     } else {
         Bytes::from(format!("/{path}"))
     };
-    let scheme = scheme.to_ascii_lowercase();
+    let scheme = if scheme.eq_ignore_ascii_case("http") {
+        Bytes::from_static(b"http")
+    } else {
+        scheme.to_ascii_lowercase().into()
+    };
     let authority = Authority::parse(authority).ok_or(RequestError::Target)?;
     Ok((Target::Resource { scheme, path }, authority))
 }
@@ -416,8 +513,15 @@ pub fn parse_response(head: &Bytes) -> Result<ResponseHead, ResponseError> {
     if !head.starts_with(b"HTTP/") {
         return Err(ResponseError::Syntax(httparse::Error::Version));
     }
-    let mut slots = header_slots(head);
-    let mut parsed = httparse::Response::new(&mut slots);
+    with_slots(head, |slots| {
+        parse_response_with(head, httparse::Response::new(slots))
+    })
+}
+
+fn parse_response_with<'h>(
+    head: &'h Bytes,
+    mut parsed: httparse::Response<'_, 'h>,
+) -> Result<ResponseHead, ResponseError> {
     let outcome = httparse::ParserConfig::default()
         .allow_spaces_after_header_name_in_responses(true)
         .allow_obsolete_multiline_headers_in_responses(true)

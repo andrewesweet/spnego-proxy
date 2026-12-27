@@ -1193,6 +1193,7 @@ dependencies = [
  "jiff",
  "libc",
  "loom",
+ "memchr",
  "proptest",
  "rcgen",
  "rpassword",

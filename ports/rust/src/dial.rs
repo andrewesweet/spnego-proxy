@@ -1,8 +1,9 @@
 //! Outgoing connections: plain or TLS to the upstream proxy, and plain to a direct target.
 
 use std::fs;
+use std::future::poll_fn;
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -16,10 +17,13 @@ use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::task::coop::unconstrained;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
+use crate::halves::{self, Halves, Reader, Writer};
 use crate::net::{Endpoint, host_of};
+use crate::splice::Socket;
 use crate::tunnel::{Activity, Side, Tracked};
 
 type Tcp = Tracked<TcpStream>;
@@ -68,6 +72,25 @@ impl AsyncWrite for Stream {
     }
 }
 
+impl Socket for Stream {
+    fn socket(&self) -> Option<&TcpStream> {
+        match self {
+            Stream::Plain(stream) => stream.socket(),
+            Stream::Tls(_) => None,
+        }
+    }
+}
+
+impl Halves for Stream {
+    /// Only a tunnel needs to know when bytes move.
+    fn halves(&mut self) -> (Reader<'_, Self>, Writer<'_, Self>) {
+        match self {
+            Stream::Plain(stream) => halves::socket(stream.untracked()),
+            Stream::Tls(_) => halves::shared(self),
+        }
+    }
+}
+
 /// A connection with the bytes read ahead from it.
 pub struct Conn {
     pub stream: Stream,
@@ -81,10 +104,9 @@ impl Conn {
         let mut byte = [0];
         let mut read = ReadBuf::new(&mut byte);
         let mut cx = Context::from_waker(Waker::noop());
-        let quiet = self.buf.is_empty()
-            && Pin::new(&mut self.stream)
-                .poll_read(&mut cx, &mut read)
-                .is_pending();
+        let probe = poll_fn(|cx| Pin::new(&mut self.stream).poll_read(cx, &mut read));
+        // A task that has used up its budget would be told that nothing is there.
+        let quiet = self.buf.is_empty() && pin!(unconstrained(probe)).poll(&mut cx).is_pending();
         quiet.then_some(self)
     }
 

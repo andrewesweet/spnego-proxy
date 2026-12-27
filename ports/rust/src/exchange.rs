@@ -1,23 +1,27 @@
 //! One request and its response, between a client connection and a server connection.
 
-use std::io;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::BytesMut;
 use jiff::Timestamp;
 use jiff::fmt::rfc2822::DateTimePrinter;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ProxyError;
+use crate::halves::Halves;
 use crate::http::body::{Framing, FramingError, ResponseBody, response_body};
 use crate::http::head::{
     RESPONSE_HOP_BY_HOP, ResponseError, ResponseHead, Version, parse_response,
 };
-use crate::http::wire::{Coding, CopyError, Patience, Progress, ReadError, Source, copy_body};
+use crate::http::wire::{
+    Coding, CopyError, Gather, Patience, Progress, ReadError, Source, copy_body,
+};
 use crate::log;
+use crate::splice::Socket;
 
 /// How an exchange failed, and so what the client can still be told.
 #[derive(Debug)]
@@ -46,12 +50,6 @@ pub struct Terms<'a> {
     pub shutdown: &'a CancellationToken,
 }
 
-impl Terms<'_> {
-    fn via(&self, version: Version) -> String {
-        via(version, self.pseudonym)
-    }
-}
-
 pub fn via(version: Version, pseudonym: &str) -> String {
     format!("{} {pseudonym}", version.as_str())
 }
@@ -68,17 +66,17 @@ pub async fn exchange<C, S>(
     terms: &Terms<'_>,
 ) -> Result<bool, Failure>
 where
-    C: AsyncRead + AsyncWrite + Unpin,
-    S: AsyncRead + AsyncWrite + Unpin,
+    C: Halves,
+    S: Halves,
 {
-    let (mut client_read, mut client_write) = tokio::io::split(client.0);
-    let (mut server_read, mut server_write) = tokio::io::split(server.0);
+    let (mut client_read, mut client_write) = client.0.halves();
+    let (mut server_read, mut server_write) = server.0.halves();
     let patience = Patience::new(terms.response_timeout);
     // Whether bytes of a final response may have reached the client.
     let answered = AtomicBool::new(false);
 
     let send = async {
-        let mut out = BufWriter::new(&mut server_write);
+        let mut out = Gather::new(&mut server_write);
         out.write_all(head).await.map_err(CopyError::Write)?;
         let coding = if framing == Framing::Chunked {
             Coding::Chunked { trailers: false }
@@ -191,9 +189,9 @@ where
         }
         // RFC 9110 §15.2: an HTTP/1.0 client cannot parse an interim response.
         if terms.client == Version::Http11 {
-            let out = response_head(head, None, false, terms);
-            client
-                .write_all(&out)
+            let mut out = Gather::new(&mut *client);
+            response_head(head, None, false, terms, out.head());
+            out.flush()
                 .await
                 .map_err(|e| Failure::ClientGone(e.to_string()))?;
         }
@@ -209,8 +207,8 @@ pub async fn relay_response<R, W>(
     terms: &Terms<'_>,
 ) -> Result<bool, Failure>
 where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin + Socket,
+    W: AsyncWrite + Unpin + Socket,
 {
     let body = response_body(&head, terms.method).map_err(|error| {
         let answer = match error {
@@ -238,10 +236,8 @@ where
     } else {
         Coding::Identity
     };
-    let mut out = BufWriter::new(client);
-    out.write_all(&response_head(head, Some(&body), !reusable, terms))
-        .await
-        .map_err(|e| Failure::ClientGone(e.to_string()))?;
+    let mut out = Gather::new(client);
+    response_head(head, Some(&body), !reusable, terms, out.head());
     match copy_body(source, body.framing, &mut out, coding).await {
         Ok(()) => Ok(reusable),
         Err(error @ CopyError::Write(_)) => Err(Failure::ClientGone(error.to_string())),
@@ -270,20 +266,23 @@ fn response_head(
     body: Option<&ResponseBody>,
     close: bool,
     terms: &Terms<'_>,
-) -> Vec<u8> {
+    out: &mut Vec<u8>,
+) {
     head.fields.remove_hop_by_hop(RESPONSE_HOP_BY_HOP);
     let chunked = body.is_some_and(|body| body.chunked) && terms.client == Version::Http11;
     if !chunked {
         head.fields.remove("Trailer");
     }
-    head.fields.push("Via", terms.via(head.version));
+    let version = head.version.as_str();
+    head.fields
+        .push("Via", format_args!("{version} {}", terms.pseudonym));
     // RFC 9110 §6.6.1. The head has only just arrived, so now is the time of receipt.
     if !head.fields.contains("Date") {
         head.fields.push("Date", http_date(Timestamp::now()));
     }
     if let Some(body) = body {
         if let Some(length) = body.length {
-            head.fields.push("Content-Length", length.to_string());
+            head.fields.push("Content-Length", length);
         } else if chunked {
             head.fields.push("Transfer-Encoding", "chunked");
         }
@@ -292,8 +291,8 @@ fn response_head(
         head.fields.push("Connection", "close");
     }
     // RFC 9112 §2.3: the version is this proxy's own. Via tells which one arrived.
-    let mut out = format!("HTTP/1.1 {} {}\r\n", head.status, head.reason).into_bytes();
-    head.fields.write_to(&mut out);
+    // Writing to a vector cannot fail.
+    let _ = write!(out, "HTTP/1.1 {} {}\r\n", head.status, head.reason);
+    head.fields.write_to(out);
     out.extend_from_slice(b"\r\n");
-    out
 }
