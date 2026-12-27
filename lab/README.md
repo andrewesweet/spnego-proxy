@@ -50,8 +50,14 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
 - S5 opens idle tunnels at 32 unanswered dials at a time, reads proxy memory while every tunnel is open and idle for 1 s, then after every tunnel echoes 16 KiB and all echoes are checked and the tunnels stay open for 1 s; any listen overflow or TCP timeout invalidates the row. S5burst dials 500 tunnels at once on a fresh proxy and reports last open, p99 open and listen overflows as data.
 - S3 runs closed-loop 1 MiB bodies over 16 keep-alive connections. Download and upload are
   separate fresh-proxy runs. Every body byte is verified by SHA-256. The headline metrics are
-  proxy CPU seconds per GiB for download and upload; GiB/s is reported beside them. A direction
-  whose generator or upstream is 70 % busy is marked helper-limited and its metrics are dropped.
+  proxy CPU seconds per GiB for download and upload. If the generator or upstream uses at least
+  70 % of its allotted CPU in a direction, S3 omits GiB/s for that direction and keeps CPU per GiB.
+- S4 counts both directions of a bulk tunnel. If the generator or upstream uses at least 70 %
+  of its allotted CPU, it may limit throughput. S4 then omits `gib_per_s` and keeps
+  `cpu_sec_per_gib`. Look for `metrics.helper_limited` set to 1 in `rows.jsonl`. The separate
+  top-level `helper_limited` flag is true only above 85 %. If each block lacks throughput for
+  at least one contestant, `lab report` shows `0 of 12` for `S4/gib_per_s` even when all 12 pairs
+  of rows are present.
 - S6 runs S1's fixed-rate load beside 64 slow readers. Each reader requests a large streamed body
   and reads it at 32 KiB/s. A slow reader that finishes early, errors, or is not held back
   invalidates the row. Holding back is proved by blocked writes counted at the upstream. The
