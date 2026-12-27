@@ -1,8 +1,8 @@
 # Checking the referee
 
-See [contract v2.3.2](LIBRARIES.md) for the 43 library cases, their controls
-and the limits of the observations. The table now has 377 expected failures
-and 3,087 expected passes.
+The table has 387 expected failures and 3,171 expected passes. See the
+[v2.3.3 agreements and timers](AGREEMENTS.md) and the
+[v2.3.2 library cases](LIBRARIES.md) for controls and limits.
 
 ## Authenticated connections and authenticator times
 
