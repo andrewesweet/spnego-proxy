@@ -7,6 +7,11 @@
 | `Places.tla`, `places.sh` | the clients above K in TUNNEL-19: 22 runs, 13 of them with a planted fault | 5 min 14 s |
 | `Budget.tla`, `budget.sh` | what BREAKER-15 means for the directory: 9 runs, 5 of which must find a fifth failed logon | 29 s |
 
+The breaker models start with requests that need a token. They have no state for an authenticated
+connection. In `lab trace` each GET starts a new client connection and asks for `Connection: close`.
+The tunnel models cover CONNECT only. The wire case `keepalive-2-open-breaker` checks BREAKER-10 (e)
+on a persistent connection.
+
 Set `TLA2TOOLS` to the path of `tla2tools.jar` 1.7.4, and `JAVA` if `java` is not on the path. Each script
 compares every verdict with the wanted one and ends with 1 if one differs. Run them after any change to
 a rule.

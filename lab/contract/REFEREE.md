@@ -1,5 +1,25 @@
 # Checking the referee
 
+## Authenticated connections and authenticator times
+
+The [version one audit](AUDIT.md) added five verdicts for `repeat-time`.
+It also added `keepalive-2-open-breaker` and the fault `reuse-refused`.
+The table now has 324 expected failures and 2,184 expected passes.
+
+The first GET authenticates. Both tickets expire. In another session
+one failed login opens the breaker. After the password is corrected a
+fresh session gets 503 with the remaining wait. The original session
+must still get 200 on its second GET. The upstream must see it on the
+same connection, without Proxy-Authorization. The KDC relay counts
+every message, including copies, from the fresh probe until 100 ms
+after the second answer.
+
+The old reference asked for another credential and returned 503.
+The corrected reference and all 20 variants passed. The planted
+fault returned 503 and failed. Two extra controls outside the table
+answered the GET correctly. One added a Proxy-Authorization field,
+the other sent three KDC messages. Both failed for those reasons.
+
 ## A second CONNECT and the ends of a TLS tunnel
 
 The referee used to expand its table against the coded cases alone.
@@ -8,15 +28,15 @@ new TLS 1.2 case for FEAT-RULE-9, but neither older case for the same
 end of sending. The new case passed while the older two required the
 opposite.
 
-`conform` and `referee` now load the same 421 wire cases. The table can
-select all 185 JSON cases and all 236 coded cases. Its regular run
-judges **two JSON cases** and **101 coded cases** against the reference,
+`conform` and `referee` now load the same 422 wire cases. The table can
+select all 185 JSON cases and all 237 coded cases. Its regular run
+judges **two JSON cases** and **102 coded cases** against the reference,
 its variants and named faults. The command's `-case` filters that table.
 The one-off check below took the total tried on the plain reference to
 37 JSON cases, including the GET. The remaining 148 have no such result
 from this check.
 
-The full run gave 2,163 expected passes and 318 expected failures
+The run before the audit gave 2,163 expected passes and 318 expected failures
 on 154 proxies in 7 min 6 s with 24 jobs. No case went unmeasured.
 After extending the target comparison to the older JSON cases,
 all 127 verdicts for the four corrected cases and FEAT-RULE-9

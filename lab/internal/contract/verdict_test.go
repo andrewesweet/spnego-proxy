@@ -147,6 +147,17 @@ func TestRefereeTable(t *testing.T) {
 	}
 }
 
+func TestIdleDebugIsSeparateFromTunnelSummary(t *testing.T) {
+	log := []byte(`{"level":"INFO","msg":"tunnel closed"}
+{"level":"DEBUG","msg":"tunnel closed after idle timeout","data":"` + ptMarkerUp + `"}`)
+	if got := len(ptTunnelClosedLogs(log)); got != 1 {
+		t.Fatalf("want one summary, got %d", got)
+	}
+	if err := checkIdleDebug(log); err == nil {
+		t.Fatal("accepted payload in the idle DEBUG line")
+	}
+}
+
 func TestLogLineLeak(t *testing.T) {
 	const token = "YIICeQYGKwYBBQUCoIICbTCCAmmgDTALBgkqhkiG9xIBAgKi"
 	for _, tc := range []struct {

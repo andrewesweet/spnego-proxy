@@ -281,7 +281,7 @@ func ptCheckLogLineLeak(line ptLogEntry, tokens []string) error {
 	all := strings.Join(texts, "\n")
 	for _, name := range []string{"Proxy-Authorization", "Proxy-Authenticate", "Proxy-Authentication-Info", "X-Log-Sentinel", "Negotiate "} {
 		if strings.Contains(strings.ToLower(all), strings.ToLower(name)) {
-			return fmt.Errorf("the line %q has the header field %q: %s", ptTunnel, name, rawSnippet([]byte(line.raw), 256))
+			return fmt.Errorf("the line %q has the header field %q", line.obj["msg"], name)
 		}
 	}
 	const part = 16
@@ -296,7 +296,7 @@ func ptCheckLogLineLeak(line ptLogEntry, tokens []string) error {
 	for what, secrets := range map[string][]string{"payload": {ptMarkerUp, ptMarkerDown}, "a header field": {ptHeaderSentine}, "a token": tokens} {
 		for _, secret := range secrets {
 			if leaks(secret) {
-				return fmt.Errorf("the line %q has %s in it: %s", ptTunnel, what, rawSnippet([]byte(line.raw), 256))
+				return fmt.Errorf("the line %q has %s in it", line.obj["msg"], what)
 			}
 		}
 	}
