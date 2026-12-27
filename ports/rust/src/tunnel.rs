@@ -561,7 +561,10 @@ impl Relay {
         let tls12 = server.tls12();
         let mut down_first = false;
         activity.touch();
-        let mut probe = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+        let mut probe = std::pin::pin!(
+            (client.tcp().is_some() || server.tcp().is_some())
+                .then(|| tokio::time::sleep(Duration::ZERO))
+        );
         let copy = poll_fn(|cx| {
             // Alternate which flow has first use of tokio's cooperative budget.
             down_first = !down_first;
@@ -585,7 +588,10 @@ impl Relay {
             }
             // A blocked destination or an earlier FIN can leave no read pending on
             // the other socket. Check SO_ERROR in that case, even with T disabled.
-            if (up.blocked() || down.blocked()) && probe.as_mut().poll(cx).is_ready() {
+            if (up.blocked() || down.blocked())
+                && let Some(mut probe) = probe.as_mut().as_pin_mut()
+                && probe.as_mut().poll(cx).is_ready()
+            {
                 for (side, socket) in [(Side::Client, client.tcp()), (Side::Server, server.tcp())] {
                     if let Some(error) = socket.and_then(|s| s.take_error().ok().flatten()) {
                         return Poll::Ready(Err((side, error)));

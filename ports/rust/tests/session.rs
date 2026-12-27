@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use common::{
     RunningProxy, Wire, config, error_tokens, ok_tokens, parse_head, read_response, spawn_server,
 };
-use spnego_proxy::auth::AuthError;
+use spnego_proxy::auth::{AuthError, Lent, Mint, TokenSource, queue};
 use spnego_proxy::net::NoProxy;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -983,4 +983,97 @@ async fn a_pipelined_request_after_a_complete_upload_error_is_answered_in_order(
         assert!(recorded[1].1.is_empty(), "{body}");
         drop(client);
     }
+}
+
+#[tokio::test]
+async fn the_second_connect_uses_the_same_ticket_but_a_new_authenticator() {
+    struct Ticket(u32);
+    impl Mint for Ticket {
+        fn mint(&mut self) -> Option<String> {
+            self.0 += 1;
+            Some(self.0.to_string())
+        }
+    }
+    struct Source(Lent);
+    impl TokenSource for Source {
+        fn token(&mut self) -> Result<String, AuthError> {
+            Ok(self.0.lock().unwrap().mint().unwrap())
+        }
+        fn lend(&self) -> Option<Lent> {
+            Some(Arc::clone(&self.0))
+        }
+        fn refresh(&mut self, _: bool) -> Option<Result<String, AuthError>> {
+            panic!("a request that already waited must not cause a refresh")
+        }
+    }
+    let upstream = spawn_server(|_| {
+        b"HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec()
+    }).await;
+    let (tokens, worker) = queue::start(|| Source(Arc::new(Mutex::new(Ticket(0)))));
+    let proxy = RunningProxy::start(config(upstream.addr, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    client
+        .write_all(b"CONNECT x.test:443 HTTP/1.1\r\nHost: x.test:443\r\n\r\n")
+        .await
+        .unwrap();
+    let response = read_response(&mut client).await;
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response.header("Proxy-Status"),
+        Some("spnego-proxy; error=proxy_internal_error; received-status=407")
+    );
+    assert_eq!(response.header("Connection"), Some("close"));
+    assert_eq!(upstream.connection_count(), 2);
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].header("Proxy-Authorization"),
+        Some("Negotiate 1")
+    );
+    assert_eq!(
+        requests[1].header("Proxy-Authorization"),
+        Some("Negotiate 2")
+    );
+    drop(client);
+    proxy.cancel();
+    assert!(proxy.wait().await);
+    worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn an_idle_client_occupies_a_place_and_an_excess_client_gets_an_empty_503() {
+    let upstream = spawn_server(|_| panic!("no request should reach the upstream")).await;
+    let (tokens, calls) = ok_tokens("unused");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let config = Arc::new(config(upstream.addr, tokens));
+    let run = tokio::spawn(spnego_proxy::server::run(
+        listener,
+        config,
+        Some(1),
+        Some(Duration::from_secs(2)),
+        shutdown.clone(),
+    ));
+    let idle = Wire::connect(addr).await;
+    let mut waiting = Wire::connect(addr).await;
+    let start = Instant::now();
+    waiting
+        .write_all(b"HEAD / HTTP/1.1\r\nHost: x.test\r\n\r\n")
+        .await
+        .unwrap();
+    let response = read_response(&mut waiting).await;
+    assert!(start.elapsed() >= Duration::from_millis(2900));
+    assert_eq!(response.status(), 503);
+    assert_eq!(response.header("Connection"), Some("close"));
+    assert_eq!(response.header("Content-Length"), Some("0"));
+    assert_eq!(response.header("Retry-After"), None);
+    assert_eq!(
+        response.header("Proxy-Status"),
+        Some("spnego-proxy; error=proxy_internal_response")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop((waiting, idle));
+    shutdown.cancel();
+    assert!(run.await.unwrap());
 }
