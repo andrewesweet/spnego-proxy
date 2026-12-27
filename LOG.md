@@ -7,18 +7,18 @@ with tests, documentation and reading results, and Opus reviews.
 ## Round two, part A
 
 Work began at 12:44 UTC on 27 December. The base was contract v2 and moved
-to v2.1 at 13:30. This work changes the proxy to meet the contract. No
-benchmark or part B experiment was run.
+to v2.1 at 13:30 and v2.2 at 14:10. Opus reviewed the changes at 13:39–13:47.
+No benchmark or part B experiment was run.
 
 | Area | Added | Removed | Approximate active minutes |
 | --- | ---: | ---: | ---: |
-| HTTP | 1272 | 358 | 10 |
-| TUNNEL | 958 | 153 | 11 |
-| BREAKER | 966 | 193 | 16 |
-| Shared flags, configuration, dependencies and test harness | 395 | 111 | 4 |
-| Documentation and native test registration | 422 | 199 | 5 |
+| HTTP | 1319 | 363 | 10 |
+| TUNNEL | 1404 | 157 | 24 |
+| BREAKER | 1581 | 237 | 24 |
+| Shared flags, configuration, dependencies and test harness | 397 | 112 | 4 |
+| Documentation and native test registration | 438 | 199 | 7 |
 
-Counts are from `git diff --numstat 4410f33`, including tests and excluding
+Counts are from `git diff --numstat cc5fb65`, including tests and excluding
 this log. Each file counts once. The HTTP row includes the shared head
 reader, error responses and routing. TUNNEL includes startup, shutdown,
 dialling, upstream TLS and 407 tests. BREAKER includes password input,
@@ -54,6 +54,11 @@ coordinator. Polling the socket also detects a reset behind unread bytes.
 The transmit queue tells us when resetting the other end is safe. Without
 that information the proxy allows the full five seconds for delivery.
 
+The shutdown deadline needs three different outcomes. An unanswered
+CONNECT closes quietly. A partial HTTP/1.0 refusal needs a reset because
+EOF would complete it. A committed tunnel joins shutdown before writing
+the 2xx so a stalled write cannot delay its reset or lose its log line.
+
 The Go TLS client can report an unauthenticated TCP end as EOF. The
 transport distinguishes it from a TLS close notification. Tests check
 the different orders required by TLS 1.2 and TLS 1.3.
@@ -72,14 +77,30 @@ the account guard. We use gokrb5 to make and verify messages with a
 deadline covering discovery and the TCP exchanges. Password mode requires
 a KDC reachable over TCP. The proxy asks for non-renewable tickets and
 replaces them on demand. An accepted proof and a service ticket have
-different effects on the two counters.
+different effects on the two counters. The resolver uses explicit KDCs
+first and only queries DNS when enabled. Tests use a scripted resolver
+to check priority, empty answers and the service-unavailable marker.
 
 ### Platform coverage
 
-No new `unsafe`, foreign function interface or C code. The existing
-`golang.org/x/sys` dependency is now direct for socket and terminal
-operations. On Linux FEAT-AUTH-10.native is NOT-COVERED. The macOS GSS
+No new `unsafe`, foreign function interface or C code. Existing dependencies
+`golang.org/x/sys` and `golang.org/x/net` are now direct.
+On Linux FEAT-AUTH-10 is NOT-COVERED. The macOS GSS
 provider checks credentials on the first request so startup cannot contact
-a KDC. A cross-build with CGO disabled cannot test that provider. The
-macOS trial still has to check cache error reporting (BREAKER-13 row 2)
+a KDC. A Darwin arm64 cross-build with CGO disabled passed. It neither
+type-checks nor exercises the GSS provider.
+The macOS trial still has to check cache error reporting (BREAKER-13 row 2)
 and whether a blocked native call can be ended at the attempt deadline.
+
+### Results on contract v2.2
+
+The Linux runs finished at 14:58 UTC on 27 December. The tested code is
+`bdc9c3f`. Only this log changed after the runs.
+
+- `lab check` passed the toolchain, format, lint and test steps.
+- `lab conform` passed all 224 wire demands (98 P0, 106 P1, 20 P2).
+- `lab native` passed 17 of 18, including FEAT-RULE-49. The macOS
+  exception above is the only uncovered demand.
+- `lab trace -known none` accepted 314 tunnel and 116 breaker scenarios
+  on each of seeds 1, 2, 3, 17 and 83. All 2,150 were decided. There
+  were no tool errors.
