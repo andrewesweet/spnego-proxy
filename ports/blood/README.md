@@ -264,6 +264,18 @@ with a host, or a single asterisk for OPTIONS. Anything else gets 400 with
 `http_request_error` and is not forwarded. User information in an absolute
 URI is removed first, and the request is served without it.
 
+For every method except CONNECT, on both routes and in both forms, path and
+query go on octet for octet. The proxy does not decode, encode or change case,
+and it keeps dot segments and repeated slashes. A lone percent sign, a
+printable character that RFC 3986 does not allow and an octet above 0x7F are
+served unchanged. That departs from the advice in RFC 9112 section 3.2 to
+answer 400 or 301. A `#` after the start of the path or query passes unchanged
+too. A `#` straight after the host gets 400, as do control characters. Only an
+empty path changes. It becomes `/`, except that an OPTIONS without a path stays
+as it is on the way to the upstream proxy, and without a query too becomes `*`
+for a direct target. A debug line shows each octet that is not valid UTF-8 as
+U+FFFD.
+
 The proxy reads the answer while it still sends the request. A final 4xx or
 5xx ends the upload at once. The error is passed on with its body and
 `Connection: close`, and later upload bytes are thrown away for up to F after
@@ -297,7 +309,8 @@ response carries `Connection: close` and the connection closes. A later
 shutdown, timeout or peer departure cannot change an answer already started.
 
 A terminal TRACE with `Max-Forwards: 0` returns a local 200 `message/http` echo
-of the received request-line, fields and final empty line. It omits any field
+of the received request-line, fields and final empty line. The line keeps its
+octets, also an empty path, and loses only user information. The echo omits any field
 whose name contains `auth`, `cookie`, `token`, `secret`, `password`, `session`,
 `key`, `jwt` or `signature`, ignoring ASCII case. It sets `Content-Length` to
 the remaining length and closes with `Connection: close`.

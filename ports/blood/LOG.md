@@ -616,3 +616,24 @@ exchange. The choice of a time is one look in a table instead of a short scan.
 The table takes 32 KiB from the first token on. The trial runs once for each
 service ticket. The shim is 24 lines shorter and calls no new libkrb5
 functions. No new FFI symbols. No performance work.
+
+## Contract v2.3.6, 27 December 2026
+
+The merged 1ccc75a passed all 627 cases, the 40 new ones of HTTP-19 included.
+Reading the code against the rule still found one fault that no case tries. The
+terminal TRACE echo parsed a target with an at sign again and wrote it like a
+forwarded one. So an empty path gained a slash: `http://u@a.example?q` came
+back as `http://a.example/?q`. HTTP-13 lets only the user information go. The
+echo now copies the received line and leaves out those octets.
+
+| Place | What the code does |
+| --- | --- |
+| Methods, routes, forms | One function writes every forwarded target. The path is a span of the received bytes. There is no second path for plain requests. |
+| Log lines | Only the debug line `proxy request` shows a target. It is built from the parsed parts, so user information is never in it. Invalid UTF-8 becomes U+FFFD. |
+| `#` | Passes unchanged after the start of the path or query. Straight after the host it gets 400. |
+
+Three tests are new. One sends every octet except controls and space, with
+lone percent signs, dots, slashes and `#`, for nine methods on both routes, in
+both forms and with user information. One compares the TRACE echo, one the log line.
+
+No new FFI or C, and nothing changed on the path of a forwarded request.
