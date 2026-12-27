@@ -131,14 +131,14 @@ password-based path:
 | ---- | ------- | ----------- |
 | `-addr` | `127.0.0.1:8080` | Listen address. |
 | `-proxy` | none | Upstream proxy address. Required. |
-| `-spn` | derived from `-proxy` | Service principal name. `HTTP@<proxy-host>` on macOS and `HTTP/<proxy-host>` on Linux and Windows by default. |
+| `-spn` | derived from `-proxy` | Service principal name. Native macOS GSS uses `HTTP@<proxy-host>`. Password mode uses `HTTP/<proxy-host>`, including on macOS with `-user`. |
 | `-debug` | `false` | Enable debug logging. Request targets in logs omit user information. Paths and queries remain visible. |
 | `-config` | none | Kerberos configuration file path for password mode. |
 | `-user` | none | Kerberos user name. Setting it selects password mode, including on macOS. |
 | `-realm` | none | Kerberos realm for password mode. |
-| `-password-file` | none | Password file path. The proxy prompts when omitted. See [Password handling](#password-handling) and [Kerberos account lockout protection](#kerberos-account-lockout-protection). |
-| `-password-tries` | `4` | Maximum unconfirmed password proofs before a pause. Range 0 to 4294967295. `0` disables the pause. |
-| `-password-pause` | `17m` | Wait after the proof limit is reached. Must be greater than zero. |
+| `-password-file` | none | Password mode only. If omitted, the proxy prompts on a terminal and fails with non-terminal stdin. See [Password handling](#password-handling) and [Kerberos account lockout protection](#kerberos-account-lockout-protection). |
+| `-password-tries` | `4` | Password mode only. Maximum unconfirmed password proofs before a pause. Range 0 to 4294967295. `0` disables the pause. |
+| `-password-pause` | `17m` | Password mode only. Wait after the proof limit is reached. Must be greater than zero. |
 | `-cb-threshold` | `3` | Consecutive credential acquisition failures before the breaker opens. Range 1 to 4294967295. |
 | `-cb-timeout` | `30s` | Time the breaker stays open and minimum wait after each refresh. Must be greater than zero. |
 | `-dial-timeout` | `30s` | Limit for one connection attempt, covering name lookup, TCP and TLS together. `0` disables it. |
@@ -146,14 +146,14 @@ password-based path:
 | `-response-timeout` | `5m` | Limit for the next bytes of a response from the upstream proxy or a direct target. `0` disables it. See [Response timeout](#response-timeout). |
 | `-tunnel-setup-timeout` | `10m` | Limit from CONNECT admission to its outcome. `0` disables it. See [Tunnel setup timeout](#tunnel-setup-timeout). |
 | `-idle-timeout` | `5m` | Idle limit and blocked write limit for an open CONNECT tunnel. `0` disables it. See [Idle tunnel timeout](#idle-tunnel-timeout). |
-| `-keepalive` | `30s` | TCP keep-alive period on both tunnel connections. `0` disables it. With the default, a dead peer is noticed after about five minutes. |
+| `-keepalive` | `30s` | TCP keep-alive period on both connections for HTTP and CONNECT. `0` disables it. With the default, a dead peer is noticed after about five minutes. |
 | `-drain-timeout` | `30s` | Time after SIGINT or SIGTERM before the process ends. `0` ends the process at the signal. See [Shutdown](#shutdown). |
 | `-max-conns` | `512` | Maximum client connections served at once. `0` or less means no limit. See [Connection limits](#connection-limits). |
 | `-connect-ports` | `443` | Comma-separated ports allowed for CONNECT tunnels. An explicit `*` allows all valid ports. An empty value exits with status 1. |
 | `-allowed-ips` | empty | Comma-separated allowed client IP addresses or CIDR ranges. Empty means all addresses. A non-loopback listener with an empty list logs one startup WARN line. |
 | `-noproxy` | empty | Comma-separated hosts, domains, IP addresses or CIDR ranges that bypass the upstream proxy. Also reads `NO_PROXY` and `no_proxy`. Supports `*.domain`, `.domain` and `*`. |
-| `-forwarded` | `false` | Append an RFC 7239 `Forwarded` entry with an obfuscated client identifier. Earlier entries remain in order. |
-| `-x-forwarded-for` | `false` | Send one `X-Forwarded-Proto: http`, one `X-Forwarded-Host` with the request target host and port, and append the client address to `X-Forwarded-For`. |
+| `-forwarded` | `false` | On the upstream route only, append an RFC 7239 `Forwarded` entry with an obfuscated client identifier. Earlier entries remain in order. |
+| `-x-forwarded-for` | `false` | On the upstream route only, send one `X-Forwarded-Proto: http`, one `X-Forwarded-Host` with the request target host and port, and append the client address to `X-Forwarded-For`. |
 | `-upstream-tls` | `false` | Use TLS for the upstream proxy connection. |
 | `-upstream-ca` | none | CA certificate file for upstream TLS verification. |
 | `-upstream-tls-insecure` | `false` | Skip upstream TLS certificate verification. |
@@ -209,7 +209,9 @@ serialised in full.
 
 - **Via header (RFC 9110 §7.6.3):** The proxy appends a `Via` entry to
   both forwarded requests and responses, using a randomly generated
-  pseudonym to identify each proxy instance. Incoming requests whose
+  pseudonym to identify each proxy instance. Via records the received
+  version without the `HTTP/` prefix. For example, an HTTP/1.2 request
+  gets `1.2 <pseudonym>`. Incoming requests whose
   `Via` header already contains the proxy's own pseudonym are rejected
   with `502 proxy_loop_detected` to prevent routing loops.
 
@@ -228,8 +230,7 @@ It replaces **all** X-Forwarded-Proto and X-Forwarded-Host lines with
 `http` and the request target's host, including an explicit port.
 Even a trusted proxy in front loses its values here. Use `-forwarded`
 (RFC 7239) to keep the entry of every hop. With `-x-forwarded-for` off
-the three fields pass unchanged after hop-by-hop removal. Direct
-connections keep their existing behaviour.
+the three fields pass unchanged after hop-by-hop removal. Neither flag adds fields to direct requests.
 
 A TRACE with `Max-Forwards: 0` gets a local 200 `message/http` echo of
 the received request before forwarding changes. The proxy removes user
@@ -241,6 +242,13 @@ if the name contains any of these words, ignoring ASCII case.
 Keep secrets out of TRACE. The rest of the request line, including the
 path and query, and all other fields remain visible, even when they
 repeat a value from an omitted field.
+
+### Response handling
+
+The proxy strips `Proxy-Authentication-Info` from upstream responses.
+For an HTTP/1.1 client it adds chunked framing to a CONNECT refusal
+whose body would otherwise end at connection close. This lets the
+client recognise an interrupted refusal.
 
 ### Malformed responses
 
@@ -315,7 +323,10 @@ A second 407 becomes 502 with `received-status=407`. Other methods get that
 
 The first timeout wins. Each connection attempt has one `-dial-timeout`
 (default 30 seconds) for DNS, TCP and TLS together. When setup expires
-the client gets 504. The `Proxy-Status` error identifies the unfinished step.
+the client gets 504. The body names the limit and the unfinished step.
+With the defaults, silence while waiting for the CONNECT answer usually
+triggers `-response-timeout` first, after five minutes. That gives 504
+`connection_read_timeout`. The table below covers the setup timer.
 
 When a name has both IPv4 and IPv6 addresses, the preferred family
 normally gets a 250 ms head start. If the first connection stalls, the
@@ -379,8 +390,8 @@ final drains. Upstream, target and KDC connections are separate. Zero or
 less removes the limit.
 
 Up to 64 extra clients each hold a descriptor while waiting or being
-refused. Each gets a place within three seconds or a 503 with
-`Connection: close`. With more than 64 waiting, clients in the listen
+refused. Each gets a place within three seconds or an empty 503 with
+`proxy_internal_response`, `Connection: close` and no `Retry-After`. With more than 64 waiting, clients in the listen
 queue can wait longer. The request deadline starts on admission.
 
 The proxy holds at most 1 MiB per direction for tunnel or refusal data,
@@ -401,6 +412,8 @@ waits for the next bytes of a response, from the upstream proxy or from a
 `-noproxy` target. It covers plain requests and the answer to a `CONNECT`.
 Every byte received restarts the wait, so a long download is not cut off.
 Time spent sending the request or waiting for a slow client does not count.
+For ordinary requests `-response-timeout 0` restores the unlimited wait.
+For an unlimited wait for a CONNECT answer also set `-tunnel-setup-timeout 0`.
 
 If no response head arrives in time, the client gets a `504` with
 `Proxy-Status: spnego-proxy; error=connection_read_timeout`. If the server
@@ -473,6 +486,10 @@ string may remain in memory after the request.
 The proxy refuses a password file of more than 4096 bytes, line ending
 included, and exits at startup.
 
+At startup the proxy waits for a writer if the password file is a pipe.
+Later reads treat a writerless pipe as unavailable and discard incomplete
+input on timeout. Replacing the pipe with a readable file restores access.
+
 With `-password-file`, the proxy re-reads the file before each password proof
 and before starting a login. A corrected password therefore
 takes effect without a restart. The file must stay readable with the required
@@ -512,8 +529,10 @@ the file lets a different value through. Restoring the rejected value
 leaves it stopped until the KDC accepts a proof or the process restarts.
 A terminal password can only be changed by restarting.
 
-Each proof whose acceptance the proxy cannot confirm counts towards
-`-password-tries`. After a quiet interval of `-password-pause` since the
+The pause stops password logins only. Cached tickets remain usable.
+Sending a proof adds one to the `-password-tries` count. Confirmation
+by the KDC subtracts that one and leaves earlier unconfirmed proofs
+in the count. After a quiet interval of `-password-pause` since the
 last such attempt ended, the count resets when no attempt is running.
 
 These risks remain with the limits in place:
@@ -574,7 +593,12 @@ length limits) and resource cleanup is handled in all code paths.
 
 ### Logging
 
-The proxy logs structured JSON via `slog`. Security-relevant events
+The proxy logs structured JSON via `slog`. A request carrying both
+`Transfer-Encoding` and `Content-Length` now produces a 400 and an ERROR
+(`failed to read request`). The response path still removes the length
+and logs `TE/CL conflict resolved` at WARN.
+
+Security-relevant events
 (authentication failures, CONNECT attempts, circuit breaker state
 changes, TE/CL conflicts) are logged but not classified separately from
 operational events.
