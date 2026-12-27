@@ -83,30 +83,10 @@ func TestHandleClientReadTimeout(t *testing.T) {
 		handleClient(server, cfg)
 	}()
 
-	// The proxy should respond with 400 when it can't read the client request.
-	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
-	if err != nil {
-		t.Fatalf("expected HTTP error response, got read error: %v", err)
+	// A silent client gets no response, including on the first request.
+	if raw, err := io.ReadAll(client); err != nil || len(raw) != 0 {
+		t.Errorf("idle client got %q, %v", raw, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("expected status 400, got %d", resp.StatusCode)
-	}
-	if ps := resp.Header.Get(headerProxyStatus); ps != "spnego-proxy; error=http_request_error" {
-		t.Errorf("expected Proxy-Status header %q, got %q", "spnego-proxy; error=http_request_error", ps)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(string(body), "spnego-proxy error: http_request_error") {
-		t.Errorf("expected body to contain %q, got: %q", "spnego-proxy error: http_request_error", body)
-	}
-	if !strings.Contains(string(body), "could not read or parse the HTTP request") {
-		t.Errorf("expected body to describe request read failure, got: %q", body)
-	}
-	if !strings.Contains(string(body), "Suggested action:") {
-		t.Errorf("expected body to contain suggested action, got: %q", body)
-	}
-
 	waitForDone(t, done)
 }
 
@@ -235,7 +215,7 @@ func TestShutdownDrainsInFlightConnections(t *testing.T) {
 	}
 
 	// Verify Via header was added to the relayed response.
-	wantResponseVia := "HTTP/1.1 " + testPseudonym
+	wantResponseVia := "1.1 " + testPseudonym
 	if got := resp.Header.Get(headerVia); got != wantResponseVia {
 		t.Errorf("response Via header = %q, want %q", got, wantResponseVia)
 	}
@@ -431,7 +411,7 @@ func TestHandleClientForwardsBufferedData(t *testing.T) {
 	}
 
 	// Verify Via header was added to the relayed response.
-	wantResponseVia := "HTTP/1.1 " + testPseudonym
+	wantResponseVia := "1.1 " + testPseudonym
 	if got := resp.Header.Get(headerVia); got != wantResponseVia {
 		t.Errorf("response Via header = %q, want %q", got, wantResponseVia)
 	}
@@ -450,7 +430,7 @@ func TestHandleClientForwardsBufferedData(t *testing.T) {
 	}
 
 	// Verify the Via header was added to the forwarded CONNECT request.
-	wantVia := "HTTP/1.1 " + testPseudonym
+	wantVia := "1.1 " + testPseudonym
 	select {
 	case got := <-gotVia:
 		if got != wantVia {
@@ -538,7 +518,7 @@ func TestCloseWriteCalledOnForwardCompletion(t *testing.T) {
 	}
 
 	// Verify Via header was added to the relayed response.
-	wantResponseVia := "HTTP/1.1 " + testPseudonym
+	wantResponseVia := "1.1 " + testPseudonym
 	if got := resp.Header.Get(headerVia); got != wantResponseVia {
 		t.Errorf("response Via header = %q, want %q", got, wantResponseVia)
 	}
@@ -547,7 +527,7 @@ func TestCloseWriteCalledOnForwardCompletion(t *testing.T) {
 	_ = client.Close()
 
 	// Verify the Via header was added to the forwarded request.
-	wantVia := "HTTP/1.1 " + testPseudonym
+	wantVia := "1.1 " + testPseudonym
 	select {
 	case got := <-gotVia:
 		if got != wantVia {
@@ -686,7 +666,7 @@ func TestHandleClientKeepAlive(t *testing.T) {
 	}
 
 	// Verify Via header was added to the relayed response.
-	wantResponseVia := "HTTP/1.1 " + testPseudonym
+	wantResponseVia := "1.1 " + testPseudonym
 	if got := resp.Header.Get(headerVia); got != wantResponseVia {
 		t.Errorf("response Via header = %q, want %q", got, wantResponseVia)
 	}
@@ -694,7 +674,7 @@ func TestHandleClientKeepAlive(t *testing.T) {
 	_ = client.Close()
 
 	// Verify the Via header was added to the forwarded request.
-	wantVia := "HTTP/1.1 " + testPseudonym
+	wantVia := "1.1 " + testPseudonym
 	select {
 	case got := <-gotVia:
 		if got != wantVia {
@@ -864,7 +844,7 @@ func TestHandleClientKeepAliveForwardsSecondRequest(t *testing.T) {
 		t.Fatalf("upstream received %d requests, want 2", len(reqs))
 	}
 
-	wantVia := "HTTP/1.1 " + testPseudonym
+	wantVia := "1.1 " + testPseudonym
 	for i, r := range reqs {
 		if v := r.Header.Get(headerVia); v != wantVia {
 			t.Errorf("req[%d] Via = %q, want %q", i, v, wantVia)
@@ -1177,14 +1157,23 @@ func TestSameHostCanonicalisation(t *testing.T) {
 	}
 }
 
-// TestHandleDirectHTTPRejectsSmuggledConnect verifies that a CONNECT
-// request pipelined behind a GET on the direct (noproxy) HTTP path is
-// rejected — a tunnel cannot be established on a connection already
-// committed to HTTP responses.
-func TestHandleDirectHTTPRejectsSmuggledConnect(t *testing.T) {
-	targetAddr, _ := keepAliveUpstream(t, 2, func(_ int, _ *http.Request) string {
-		return "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+// A direct CONNECT after a GET to the same host needs its own connection.
+func TestDirectConnectAfterGet(t *testing.T) {
+	var connections atomic.Int32
+	server := startRawTCPServer(t, func(conn net.Conn) {
+		if connections.Add(1) == 1 {
+			req, err := http.ReadRequest(bufio.NewReader(conn))
+			if err != nil {
+				return
+			}
+			_ = req.Body.Close()
+			_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+			_, _ = io.Copy(io.Discard, conn)
+			return
+		}
+		_, _ = io.WriteString(conn, "fresh")
 	})
+	targetAddr := server.Addr()
 	matcher := NewNoProxyMatcher("*")
 
 	provider := &stubTokenProvider{token: "tok"}
@@ -1219,11 +1208,14 @@ func TestHandleDirectHTTPRejectsSmuggledConnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resp2: %v", err)
 	}
-	_ = resp2.Body.Close()
-	if resp2.StatusCode != http.StatusBadRequest {
-		t.Errorf("resp2 status %d, want 400 (smuggled CONNECT rejected on direct HTTP path)", resp2.StatusCode)
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status %d", resp2.StatusCode)
 	}
-
+	b := make([]byte, 5)
+	if _, err := io.ReadFull(reader, b); err != nil || string(b) != "fresh" || connections.Load() != 2 || provider.calls.Load() != 0 {
+		t.Errorf("tunnel read %q, %v, connections %d, logins %d", b, err, connections.Load(), provider.calls.Load())
+	}
+	_ = resp2.Body.Close()
 	_ = client.Close()
 	waitForDone(t, done)
 }

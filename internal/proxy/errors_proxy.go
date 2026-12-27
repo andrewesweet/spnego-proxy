@@ -65,6 +65,36 @@ const (
 
 // Pre-defined proxy errors for each scenario the proxy can encounter.
 var (
+	errDNS = &proxyError{
+		statusCode: http.StatusBadGateway, errorType: "dns_error",
+		message: "The proxy could not resolve the target host name.",
+		action:  "Verify the target host name and the DNS configuration of this host.",
+	}
+	errDNSTimeout = &proxyError{
+		statusCode: http.StatusGatewayTimeout, errorType: "dns_timeout",
+		message: "The proxy timed out resolving the target host name.",
+		action:  "Verify the DNS configuration of this host and network connectivity to the DNS resolver.",
+	}
+	errNoRoute = &proxyError{
+		statusCode: http.StatusBadGateway, errorType: "destination_ip_unroutable",
+		message: "The proxy could not reach the target address because there is no route.",
+		action:  "Verify the target address and the network routes of this host.",
+	}
+	errTLSAlert = &proxyError{
+		statusCode: http.StatusBadGateway, errorType: "tls_alert_received",
+		message: "The upstream proxy sent a TLS alert.",
+		action:  "Check the upstream proxy's TLS configuration and certificate. Verify that it accepts TLS 1.2 or later from this proxy.",
+	}
+	errTLSCertificate = &proxyError{
+		statusCode: http.StatusBadGateway, errorType: "tls_certificate_error",
+		message: "The proxy rejected the upstream proxy's TLS certificate.",
+		action:  "Verify that the upstream proxy certificate is valid and issued for the configured host. Check -upstream-ca or the system trust store.",
+	}
+	errTLSProtocol = &proxyError{
+		statusCode: http.StatusBadGateway, errorType: "tls_protocol_error",
+		message: "TLS negotiation with the upstream proxy failed.",
+		action:  "Verify that the upstream proxy speaks TLS 1.2 or later on this port and that -upstream-tls is configured for it.",
+	}
 	errConnectionTimeout = &proxyError{
 		statusCode: http.StatusGatewayTimeout,
 		errorType:  errorTypeConnectionTimeout,
@@ -174,12 +204,6 @@ var (
 		message:    "Client IP is not in the allowlist.",
 		action:     "Contact the proxy administrator to add your IP to the -allowed-ips list.",
 	}
-	errMismatchedTarget = &proxyError{
-		statusCode: http.StatusBadRequest,
-		errorType:  errorTypeHTTPRequestDenied,
-		message:    "Pipelined request is incompatible with the existing direct connection.",
-		action:     "Open a new connection to the proxy and retry.",
-	}
 )
 
 // writeHTTPError sends a structured HTTP error response to the client with an
@@ -189,6 +213,19 @@ var (
 // about to be closed.
 func writeHTTPError(conn net.Conn, req *http.Request, pe *proxyError) {
 	_ = sendHTTPError(conn, req, pe, false)
+}
+
+// reject keeps only a client stream known to start at the next request.
+// Drop the upstream connection even on a complete upload: its response
+// could be incomplete or a 407 that we did not drain.
+func (s *ClientSession) reject(req *http.Request, pe *proxyError) {
+	keep := req != nil && req.Method != http.MethodConnect && req.Proto == "HTTP/1.1" &&
+		!req.Close && !s.interim && s.ctx.Err() == nil && consumed(req)
+	if s.proxyConn != nil {
+		_ = s.proxyConn.Close()
+		s.proxyConn, s.upstreamReader = nil, nil
+	}
+	s.retryClient = sendHTTPError(s.conn, req, pe, keep) == nil && keep
 }
 
 func sendHTTPError(conn net.Conn, req *http.Request, pe *proxyError, keep bool) error {
@@ -248,6 +285,9 @@ func tokenErrorToProxyError(err error) *proxyError {
 // client gets, and to the message and level it is logged with on the upstream
 // route.
 func classifyResponseError(err error) (pe *proxyError, message string, level slog.Level) {
+	if pe := tlsFailure(err); pe != nil {
+		return pe, "TLS error reading response", slog.LevelError
+	}
 	switch {
 	case errors.Is(err, errContentLengthInvalid):
 		return errInvalidContentLength, "invalid Content-Length in upstream response", slog.LevelError
@@ -259,7 +299,7 @@ func classifyResponseError(err error) (pe *proxyError, message string, level slo
 		return errUpstreamAuthRejected, "upstream proxy rejected authentication", slog.LevelError
 	case errors.Is(err, errResponseTimeout):
 		return errResponseWaitExpired, "timed out waiting for the upstream response", slog.LevelError
-	case isExpectedCloseError(err):
+	case isExpectedCloseError(err), errors.Is(err, io.ErrUnexpectedEOF):
 		return errConnectionTerminated, "upstream connection lost before a response", slog.LevelWarn
 	default:
 		return errUnparseableResponse, "unparseable upstream response", slog.LevelWarn
@@ -268,11 +308,28 @@ func classifyResponseError(err error) (pe *proxyError, message string, level slo
 
 // handleUpstreamResponseError logs an error from readUpstreamResponse and
 // sends the matching error response to the client.
-func handleUpstreamResponseError(conn, proxyConn net.Conn, req *http.Request, err error, clientAddr string) {
+func logUpstreamResponseError(proxyConn net.Conn, err error, clientAddr string) *proxyError {
 	pe, message, level := classifyResponseError(err)
 	slog.Log(context.Background(), level, message,
 		"error", err, "error_type", pe.errorType,
 		"client_addr", clientAddr,
 		"upstream_addr", proxyConn.RemoteAddr())
-	writeHTTPError(conn, req, pe)
+	return pe
+}
+
+func typedError(base *proxyError, kind string) *proxyError {
+	pe := *base
+	pe.errorType = kind
+	return &pe
+}
+
+func directError(pe *proxyError) *proxyError {
+	switch pe {
+	case errConnectionTimeout, errConnectionRefused, errConnectionTerminated, errUnparseableResponse:
+		target := *pe
+		target.message = strings.ReplaceAll(target.message, "upstream proxy", "target")
+		target.action = strings.ReplaceAll(target.action, "upstream proxy", "target")
+		return &target
+	}
+	return pe
 }

@@ -199,6 +199,8 @@ var otherRequests = []string{
 	"POST http://example.com/ HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
 	"POST http://example.com/ HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\nx",
 	"OPTIONS http://example.com/ HTTP/1.1\r\nHost: a\r\n\r\n",
+	"TRACE http://example.com/ HTTP/1.1\r\nHost: a\r\n\r\n",
+	"POST http://example.com/ HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
 	"CONNECT example.com HTTP/1.1\r\nHost: a\r\n\r\n",
 	"CONNECT example.com: HTTP/1.1\r\nHost: a\r\n\r\n",
 	"CONNECT example.com:0 HTTP/1.1\r\nHost: a\r\n\r\n",
@@ -291,4 +293,11 @@ func FuzzFastHeadsMatchGeneralPath(f *testing.F) {
 		checkFastResponse(t, message)
 		checkFastConnectReply(t, message)
 	})
+}
+
+func TestFastRequestHeadBoundFallback(t *testing.T) {
+	head := []byte("GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Pad: " + strings.Repeat("a", maxRequestHead) + "\r\n\r\n")
+	if _, _, _, ok := appendFastRequest(nil, head, testPseudonym); ok {
+		t.Error("appendFastRequest accepted a head over the 1 MiB bound")
+	}
 }

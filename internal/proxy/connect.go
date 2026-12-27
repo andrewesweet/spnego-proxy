@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"net/http"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -436,58 +435,4 @@ func (h *tunnelHalf) drainReader() error {
 // forwardTunnel runs a tunnel between the two connections.
 func forwardTunnel(conn, peerConn net.Conn, reqReader, peerReader tunnelReader, idleTimeout time.Duration) {
 	newTunnel(conn, peerConn, reqReader, peerReader, idleTimeout).run()
-}
-
-// handleConnectTunnel manages the CONNECT tunnel lifecycle per RFC 9110 §9.3.6.
-// It reads the upstream response before forwarding any client payload (D6),
-// relays the response to the client (D7), and returns the tunnel to run only
-// after a 2xx is confirmed. Without a tunnel the caller keeps proxyConn.
-func handleConnectTunnel(conn net.Conn, server *responseConn, reqReader, upstreamReader *headReader, req *http.Request, pseudonym, clientAddr string, idleTimeout time.Duration) *tunnel {
-	proxyConn := server.Conn
-	resp, clientErr, err := readThroughInterim(conn, req, func() (*http.Response, error) { //nolint:bodyclose // S3: resp.Body is the raw tunnel stream; closing it would shut down the TCP connection we forward below.
-		return readUpstreamResponse(upstreamReader, req, pseudonym)
-	}, nil)
-	if clientErr != nil {
-		logForwardError(clientErr, proxyConn.RemoteAddr(), conn.RemoteAddr())
-		return nil
-	}
-	if err != nil {
-		handleUpstreamResponseError(conn, proxyConn, req, err, clientAddr)
-		return nil
-	}
-
-	// D7 (RFC 9110 §9.3.6): relay the upstream's actual response to the
-	// client. We never synthesise our own 2xx here.
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// Upstream rejected the CONNECT — forward the full response
-		// including any rejection body (e.g. HTML error page).
-		// Non-2xx is terminal, so Content-Length/Connection are fine.
-		// Connection is cleaned up by deferred conn.Close() in
-		// handleClient (D5).
-		if err := relayResponse(conn, resp, server); err != nil {
-			logForwardError(err, proxyConn.RemoteAddr(), conn.RemoteAddr())
-		}
-		slog.Debug("upstream rejected CONNECT", "status", resp.StatusCode, "client_addr", clientAddr)
-		return nil
-	}
-
-	// For 2xx CONNECT responses, write a raw status line instead of using
-	// resp.Write, which emits Content-Length: 0 and Connection: close —
-	// headers that cause Bun/undici clients to close the connection before
-	// the TLS handshake through the tunnel can begin.
-	if err := writeConnectOK(conn, resp); err != nil {
-		logForwardError(err, proxyConn.RemoteAddr(), conn.RemoteAddr())
-		return nil
-	}
-
-	slog.Debug("CONNECT tunnel established", "client_addr", clientAddr, "upstream_addr", proxyConn.RemoteAddr())
-	return newUpstreamTunnel(conn, server, reqReader, upstreamReader, idleTimeout)
-}
-
-// newUpstreamTunnel returns a tunnel over the connection of server, on which
-// from now on only the idle timeout applies.
-func newUpstreamTunnel(conn net.Conn, server *responseConn, reqReader, upstreamReader *headReader, idleTimeout time.Duration) *tunnel {
-	upstreamReader.src.conn = server.Conn
-	_ = server.SetReadDeadline(time.Time{})
-	return newTunnel(conn, server.Conn, reqReader, upstreamReader, idleTimeout)
 }

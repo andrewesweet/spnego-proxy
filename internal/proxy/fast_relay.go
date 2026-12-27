@@ -89,7 +89,11 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 	defer relayBufferPool.Put(fr.out)
 	headLen := len(*fr.out)
 	if err := s.sendFastRequest(fr); err != nil {
-		s.rejectUnsent(parseSentRequest((*fr.out)[:headLen]), err)
+		req := parseSentRequest((*fr.out)[:headLen])
+		if int64(len(*fr.out)-headLen) == fr.bodyLen {
+			req.Body = http.NoBody
+		}
+		s.rejectUnsent(req, err)
 		return false
 	}
 
@@ -104,7 +108,9 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 			return s.sendFastResponse(rewritten, bodyLen)
 		}
 	}
-	return s.relayReply(parseSentRequest((*fr.out)[:headLen]))
+	req := parseSentRequest((*fr.out)[:headLen])
+	req.Body = http.NoBody
+	return s.relayReply(req)
 }
 
 // peekHead waits for the next message and returns its head without taking it. It
@@ -119,48 +125,11 @@ func (r *headReader) peekHead() []byte {
 	return buffered[:headEnd(buffered)]
 }
 
-// openFastTunnel sends a CONNECT from takeFastRequest on a new upstream
-// connection and answers the client. Like tunnelViaUpstream, it stores the
-// tunnel in the session if the upstream proxy opened one.
+// Reuse the rewritten head for either transmission. Both paths use one
+// setup clock and the same decision on whether a challenge permits retry.
 func (s *ClientSession) openFastTunnel(fr fastRequest) {
 	defer relayBufferPool.Put(fr.out)
-	headLen := len(*fr.out)
-	request := func() *http.Request { return parseSentRequest((*fr.out)[:headLen]) }
-	proxyConn, token := s.openUpstream(request)
-	if proxyConn == nil {
-		return
-	}
-	defer func() {
-		if s.tunnel == nil {
-			_ = proxyConn.Close()
-		}
-	}()
-
-	out := append((*fr.out)[:headLen-len(crlf)], headerProxyAuthorization+": "+negotiateScheme...)
-	out = append(append(out, token...), crlf+crlf...)
-	_, err := proxyConn.Write(out)
-	*fr.out = append(out[:headLen-len(crlf)], crlf...) // without the token again
-	if err != nil {
-		s.rejectUnsent(request(), err)
-		return
-	}
-
-	server := newResponseConn(proxyConn, s.cfg.ResponseTimeout)
-	upstreamReader := newHeadReader(server)
-	if head := upstreamReader.peekHead(); len(head) > 0 {
-		reply := relayBufferPool.Get().(*[]byte)
-		defer relayBufferPool.Put(reply)
-		if out, ok := appendFastConnectReply((*reply)[:0], head, s.cfg.Pseudonym); ok {
-			_, _ = upstreamReader.Discard(len(head))
-			if _, err := s.conn.Write(out); err != nil {
-				logForwardError(err, proxyConn.RemoteAddr(), s.conn.RemoteAddr())
-				return
-			}
-			s.tunnel = newUpstreamTunnel(s.conn, server, s.reqReader, upstreamReader, s.cfg.IdleTimeout)
-			return
-		}
-	}
-	s.tunnel = handleConnectTunnel(s.conn, server, s.reqReader, upstreamReader, request(), s.cfg.Pseudonym, s.clientAddr, s.cfg.IdleTimeout)
+	s.connect(parseSentRequest(*fr.out), false, fr.out)
 }
 
 // sendFastRequest writes the head and the body to the upstream proxy.
