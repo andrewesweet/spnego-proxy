@@ -1,5 +1,94 @@
 # Checking the referee
 
+## A second CONNECT and the ends of a TLS tunnel
+
+The referee used to expand its table against the coded cases alone.
+It could not select either JSON case for STD-B3.2. It did select the
+new TLS 1.2 case for FEAT-RULE-9, but neither older case for the same
+end of sending. The new case passed while the older two required the
+opposite.
+
+`conform` and `referee` now load the same 421 wire cases. The table can
+select all 185 JSON cases and all 236 coded cases. Its regular run
+judges **two JSON cases** and **101 coded cases** against the reference,
+its variants and named faults. The command's `-case` filters that table.
+The one-off check below took the total tried on the plain reference to
+37 JSON cases, including the GET. The remaining 148 have no such result
+from this check.
+
+The full run gave 2,163 expected passes and 318 expected failures
+on 154 proxies in 7 min 6 s with 24 jobs. No case went unmeasured.
+After extending the target comparison to the older JSON cases,
+all 127 verdicts for the four corrected cases and FEAT-RULE-9
+were right again.
+
+### Before and after
+
+The same reference binaries ran against both sets of cases. The
+reference now supplies the 247-byte 502 body and answers the local
+OPTIONS after GET. Without those two changes an unrelated failure
+would have hidden the difference between one and two CONNECTs.
+
+| Proxy | Previous STD-B3.2 CONNECT | Corrected case |
+| --- | --- | --- |
+| Plain reference | Failed on unexpected connection 2 | Passed |
+| `decline` | Passed | Failed with one connection instead of two |
+| `third-connect` | Failed on connection 2 before reaching the fault | Failed on unexpected connection 3 |
+| `same-token` | Failed on connection 2 | Failed on the repeated authenticator |
+
+The upstream answers each CONNECT with a 407 and `Connection: close`.
+TUNNEL-7 therefore requires a new connection for the second CONNECT.
+Both must name the same host and port. BREAKER-11 distinguishes the
+authenticators even when the bytes of the tokens differ. BREAKER-16
+allows only one transmission of the GET. The client gets the fixed
+502 after one challenge to GET or two to CONNECT.
+
+Both earlier TLS cases received eight chunks from the correct proxy.
+Then the proxy cut the idle tunnel while the server waited for the
+client's end. Both passed `tls12-pass-end`. The other two mutants
+failed at the same point as the correct proxy, before their faults
+could act. Both corrected cases pass the reference and reject all three
+faults for their own reasons.
+
+| Fault | What the upstream observed |
+| --- | --- |
+| `tls12-pass-end` | An end before the server sent its own alert |
+| `tls12-no-reply` | A TCP end without a reply alert |
+| `tls13-hold-end` | A reset while waiting for the client's end before sending the reply |
+
+The TLS reader distinguishes an ordinary TLS end from a bare TCP FIN
+in both versions. The client must receive every chunk, the reply and
+an ordinary end. The server must also finish its check before the case
+passes.
+
+### One-off check of the JSON cases with CONNECT
+
+Of 35 cases that send CONNECT, 11 passed. These were the corrected
+STD-B3.2 case, `d1-connect-portless-400`, both `d2-*`, both `d3-*`,
+`d4-2-connect-ports-wildcard`, `d4-connect-allowed-port`,
+`d4-connect-portless-400`, `m2-http2-connect-rejected` and
+`noproxy-4-portless-400`. The search also found
+`g1-2-options-local-exact`, which lists CONNECT in Allow and passed.
+
+The `host-upper` variant exposed a second problem. Both `d2-*`,
+`d3-connect-no-transfer-encoding`, `d4-2-connect-ports-wildcard`
+and `d4-connect-allowed-port` rejected an upper-case host and a leading
+zero in the port. TUNNEL-4 permits both. With CONNECT targets compared
+by host and port value, the 36 verdicts matched the plain reference.
+The wrong target mutant still failed.
+
+The other 24 hit limits of the reference. These observations give no
+verdict on the ports. Here is the first unmet demand in each group.
+
+| Cases | Why the reference cannot judge them |
+| --- | --- |
+| `a1-2-via-connect`, `d1-connect-port-tunnel`, `d7-upstream-connect-rejected`, `f2-5-connect-http10-suppress-interim`, `tunnel-4-fresh-connect-connection` | It omits Via. HTTP-9 and STD-A1.2 require it. |
+| `c8-connect-double-host`, `c8-connect-invalid-host`, `c8-connect-invalid-host-port`, `c8-connect-missing-host` | It dials instead of rejecting the Host field under STD-C8. |
+| `d4-connect-disallowed-port`, `d5-connect-reject-closes`, `errors-13-forbidden-port-body`, `k4-pipelined-forbidden-connect`, `noproxy-4-forbidden-port` | It gives the TUNNEL-3 refusal with a generic body. FEAT-ERRORS-13 fixes the text. |
+| `errors-16-bad-authority`, `errors-16-connect-after-direct`, `errors-16-forbidden-port`, `errors-16-route-switch-upstream`, `k4-direct-pipelined-connect`, `noproxy-4-direct-connect` | It lacks the address-specific bypass or the successful direct GET needed for these route checks under HTTP-8 and FEAT-NOPROXY-4. |
+| `f2-5-connect-interim-reject`, `f2-5-connect-interim-success` | It consumes 103. TUNNEL-5 leaves forwarding to STD-F2.5, which requires it here. |
+| `limits-4-never-answers-connect`, `noproxy-7-refused-connect` | It reports the TUNNEL-6 cause with a generic body. The contract fixes the timeout text and HTTP-7 requires the direct failure to name the target. |
+
 ## Reuse after a refusal
 
 All 2,378 verdicts on 150 proxies were right in 6 min 29 s with 24 jobs.

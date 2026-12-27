@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -91,6 +92,30 @@ func TestRefusalDuringStall(t *testing.T) {
 	})
 	if res.Verdict != VerdictFail || runs != 1 {
 		t.Fatalf("403 followed by two clean runs: got %s after %d runs", res.Verdict, runs)
+	}
+}
+
+// These older cases once contradicted their coded counterparts. Exercise
+// both kinds of case whenever the reference or the rules change.
+func TestRefereeChallengeAndHalfClose(t *testing.T) {
+	table, err := LoadRefereeTable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, faults := range map[string][]string{
+		"b3-2-upstream-407-connect":     {"decline", "third-connect", "same-token", "repeat-time"},
+		"b3-2-upstream-407-get":         {"plain-again"},
+		"tls-tunnel-half-close":         {"tls12-pass-end", "tls12-no-reply", "tls13-hold-end"},
+		"tls-tunnel-half-close-feature": {"tls12-pass-end", "tls12-no-reply", "tls13-hold-end"},
+	} {
+		if !slices.Contains(table.Cases, id) {
+			t.Errorf("missing case %s", id)
+		}
+		for _, f := range faults {
+			if !slices.Contains(table.Faults[f], id) {
+				t.Errorf("%s must reject %s", id, f)
+			}
+		}
 	}
 }
 

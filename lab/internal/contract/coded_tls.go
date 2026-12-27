@@ -428,15 +428,6 @@ func init() {
 	registerCoded(CodedCase{ID: "tls-insecure-warning", Catalogue: "FEAT-CLI-20", Catches: "-upstream-tls-insecure does not log startup warning", Run: runTLSInsecureWarning})
 }
 
-type tlsTunnelUpstream struct {
-	Addr string
-	ln   net.Listener
-	wg   sync.WaitGroup
-	mu   sync.Mutex
-	errs []string
-	once sync.Once
-}
-
 // recordConn captures every byte read by the TLS server from the client so the
 // test can inspect the raw TLS record envelope. In TLS 1.2 the outer record
 // type still tells an alert (21) from application data (23); TLS 1.3 encrypts
@@ -512,97 +503,107 @@ func checkCloseNotifyRecords(raw []byte) error {
 	return nil
 }
 
-func startTLSTunnelUpstream(cert tls.Certificate, slowPayload string, chunks int, maxVersion uint16, requireAlert bool) (*tlsTunnelUpstream, error) {
-	raw, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, err
+// A TCP FIN at a record boundary would otherwise look just like close_notify
+// to crypto/tls. Only a decrypted alert may give the reader an ordinary EOF.
+type requireAlertConn struct{ net.Conn }
+
+func (c requireAlertConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err == io.EOF {
+		err = errors.New("TCP ended without close_notify")
 	}
-	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
-	if maxVersion != 0 {
-		cfg.MaxVersion = maxVersion
-	}
-	u := &tlsTunnelUpstream{Addr: raw.Addr().String(), ln: raw}
-	u.wg.Go(func() {
-		for {
-			rawConn, err := raw.Accept()
-			if err != nil {
-				return
-			}
-			u.wg.Go(func() {
-				rc := &recordConn{Conn: rawConn}
-				c := tls.Server(rc, cfg)
-				defer rawConn.Close()
-				_ = c.SetDeadline(time.Now().Add(10 * time.Second))
-				br := bufio.NewReader(c)
-				req, err := ReadRequest(br, true)
-				if err != nil || req.Method != "CONNECT" {
-					u.mu.Lock()
-					u.errs = append(u.errs, fmt.Sprintf("accept: %v", err))
-					u.mu.Unlock()
-					return
-				}
-				if _, err := io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
-					return
-				}
-				for i := 0; i < chunks; i++ {
-					if _, err := io.WriteString(c, slowPayload); err != nil {
-						u.mu.Lock()
-						u.errs = append(u.errs, fmt.Sprintf("write chunk %d: %v", i, err))
-						u.mu.Unlock()
-						return
-					}
-					time.Sleep(60 * time.Millisecond)
-				}
-				data, err := io.ReadAll(br)
-				if requireAlert {
-					if rerr := checkCloseNotifyRecords(rc.Bytes()); rerr != nil {
-						u.mu.Lock()
-						u.errs = append(u.errs, fmt.Sprintf("half-close TLS records: %v", rerr))
-						u.mu.Unlock()
-					}
-				}
-				if err != nil || string(data) != "TLS-CLIENT-DATA" {
-					u.mu.Lock()
-					u.errs = append(u.errs, fmt.Sprintf("read client data: err=%v got=%q", err, string(data)))
-					u.mu.Unlock()
-					return
-				}
-				_, _ = io.WriteString(c, "TLS-REVERSE-REPLY")
-				_ = c.CloseWrite()
-			})
-		}
-	})
-	return u, nil
+	return n, err
 }
 
-func (u *tlsTunnelUpstream) Err() error {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if len(u.errs) > 0 {
-		return errors.New(strings.Join(u.errs, "; "))
+const (
+	tlsClientData = "TLS-CLIENT-DATA"
+	tlsPacedChunk = "TLS-PACED-CHUNK"
+	tlsChunks     = 8
+	tlsReply      = "TLS-REVERSE-REPLY"
+)
+
+func serveTLSTunnel(raw net.Conn, cert tls.Certificate, version uint16) error {
+	c := tls.Server(requireAlertConn{raw}, &tls.Config{
+		Certificates: []tls.Certificate{cert}, MinVersion: version, MaxVersion: version,
+	})
+	deadline := time.Now().Add(8 * time.Second)
+	_ = c.SetDeadline(deadline)
+	br := bufio.NewReader(c)
+	req, err := ReadRequest(br, true)
+	if err != nil {
+		return fmt.Errorf("read CONNECT: %w", err)
+	}
+	if req.Method != "CONNECT" {
+		return fmt.Errorf("want CONNECT, got %s", req.Method)
+	}
+	if _, err := io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		return err
+	}
+	data := make([]byte, len(tlsClientData))
+	if _, err := io.ReadFull(br, data); err != nil {
+		return fmt.Errorf("read client data: %w", err)
+	}
+	if string(data) != tlsClientData {
+		return fmt.Errorf("read client data: got %q", data)
+	}
+	const pace = 60 * time.Millisecond
+	for i := range tlsChunks {
+		if _, err := io.WriteString(c, tlsPacedChunk); err != nil {
+			return fmt.Errorf("write chunk %d: %w", i, err)
+		}
+		time.Sleep(pace)
+	}
+	readEnd := func() error {
+		if b, err := br.ReadByte(); err == nil {
+			return fmt.Errorf("unexpected byte %#x after client data", b)
+		} else if err != io.EOF {
+			return fmt.Errorf("want close_notify: %w", err)
+		}
+		return nil
+	}
+	if version == tls.VersionTLS13 {
+		if err := readEnd(); err != nil {
+			return fmt.Errorf("client end before reverse reply: %w", err)
+		}
+	}
+	if _, err := io.WriteString(c, tlsReply); err != nil {
+		return fmt.Errorf("reverse reply: %w", err)
+	}
+	if version == tls.VersionTLS12 {
+		// The client's end must stay at the proxy. Read through the same
+		// buffer as the request, including alerts queued behind its data.
+		_ = c.SetReadDeadline(time.Now().Add(pace))
+		if b, err := br.ReadByte(); err == nil {
+			return fmt.Errorf("unexpected byte %#x before upstream end", b)
+		} else if !isRuleTimeout(err) {
+			return fmt.Errorf("proxy ended before upstream close_notify: %w", err)
+		}
+		_ = c.SetReadDeadline(deadline)
+	}
+	if err := c.CloseWrite(); err != nil {
+		return fmt.Errorf("send upstream close_notify: %w", err)
+	}
+	if version == tls.VersionTLS12 {
+		return readEnd()
 	}
 	return nil
 }
 
-func (u *tlsTunnelUpstream) Close() {
-	u.once.Do(func() { _ = u.ln.Close() })
-	done := make(chan struct{})
-	go func() { u.wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-	}
-}
-
-func runTLSTunnelHalfCloseVariant(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixtures, label string, maxVersion uint16, requireAlert bool) error {
-	const slowPayload = "TLS-PACED-CHUNK"
-	const chunks = 8
-	up, err := startTLSTunnelUpstream(fx.goodCert, slowPayload, chunks, maxVersion, requireAlert)
+func runTLSTunnelHalfCloseVariant(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixtures, version uint16) error {
+	label := tls.VersionName(version)
+	result := make(chan error, 1)
+	up, err := startRuleServer(func(s *ruleServer, idx int, raw net.Conn) {
+		if idx != 0 {
+			s.AddErr("unexpected connection %d", idx+1)
+			return
+		}
+		result <- serveTLSTunnel(raw, fx.goodCert, version)
+	})
 	if err != nil {
 		return err
 	}
 	defer up.Close()
-	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-upstream-tls", "-upstream-ca", fx.caFile,
+	p, err := cc.startProxy(ctx, k, up.Addr(), nil, "-upstream-tls", "-upstream-ca", fx.caFile,
 		"-connect-ports", "443", "-idle-timeout", "300ms")
 	if err != nil {
 		return err
@@ -625,22 +626,35 @@ func runTLSTunnelHalfCloseVariant(ctx context.Context, cc *CaseContext, k *env.K
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("%s CONNECT status: want 200, got %d", label, resp.StatusCode)
 	}
-	if _, err := io.WriteString(conn, "TLS-CLIENT-DATA"); err != nil {
+	if _, err := io.WriteString(conn, tlsClientData); err != nil {
 		return err
 	}
-	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+		return notMeasured("end client tunnel data: %w", err)
 	}
 	got, err := io.ReadAll(br)
+	if up.Accepted() == 0 {
+		return fmt.Errorf("%s CONNECT succeeded without an upstream connection", label)
+	}
+	// A client FIN can arrive before the upstream has read the proxy's
+	// reply alert. Wait for both observations before judging either.
+	select {
+	case upstreamErr := <-result:
+		if upstreamErr != nil {
+			return fmt.Errorf("%s TLS upstream: %w", label, upstreamErr)
+		}
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if errs := up.Errors(); len(errs) != 0 {
+		return fmt.Errorf("%s TLS upstream: %s", label, strings.Join(errs, "; "))
+	}
 	if err != nil {
 		return fmt.Errorf("%s read TLS tunnel payload: %w (got %q)", label, err, string(got))
 	}
-	want := strings.Repeat(slowPayload, chunks) + "TLS-REVERSE-REPLY"
+	want := strings.Repeat(tlsPacedChunk, tlsChunks) + tlsReply
 	if string(got) != want {
 		return fmt.Errorf("%s TLS tunnel payload: want %q, got %q", label, want, string(got))
-	}
-	if err := up.Err(); err != nil {
-		return fmt.Errorf("%s TLS upstream: %w", label, err)
 	}
 	return nil
 }
@@ -655,14 +669,10 @@ func runTLSTunnelHalfClose(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	// TLS 1.2 keeps alert records visible in the outer record type, so the
-	// upstream can require a close_notify alert as the last record.
-	if err := runTLSTunnelHalfCloseVariant(ctx, cc, k, fx, "TLS 1.2", tls.VersionTLS12, true); err != nil {
+	if err := runTLSTunnelHalfCloseVariant(ctx, cc, k, fx, tls.VersionTLS12); err != nil {
 		return err
 	}
-	// Keep the payload check with TLS 1.3 negotiation, where alerts are
-	// encrypted inside application-data records.
-	return runTLSTunnelHalfCloseVariant(ctx, cc, k, fx, "TLS 1.3 payload", 0, false)
+	return runTLSTunnelHalfCloseVariant(ctx, cc, k, fx, tls.VersionTLS13)
 }
 
 func listenSmallRCVBuf() (net.Listener, error) {

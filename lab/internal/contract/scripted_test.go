@@ -29,3 +29,21 @@ func TestFinishWaitsForExpectedConnections(t *testing.T) {
 		t.Fatalf("want no errors, got %q", errs)
 	}
 }
+
+func TestScriptedConnectTarget(t *testing.T) {
+	for _, tc := range []struct {
+		method, want, got string
+		match             bool
+	}{
+		{"CONNECT", "example.com:443", "EXAMPLE.COM:0443", true},
+		{"CONNECT", "example.com:443", "example.com:8443", false},
+		{"CONNECT", "example.com:443", "other.example:443", false},
+		{"GET", "http://example.com/a", "http://example.com/A", false},
+	} {
+		m := &Message{Method: tc.method, Target: tc.got}
+		exp := &RequestExpect{Method: tc.method, Target: tc.want}
+		if err := checkRequest(m, exp, Vars{}); (err == nil) != tc.match {
+			t.Errorf("%s %s against %s: got %v, want match %v", tc.method, tc.got, tc.want, err, tc.match)
+		}
+	}
+}

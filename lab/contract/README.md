@@ -47,7 +47,13 @@ upload boundaries, idle timeouts and admission.
 Scripted upstream/target steps: `read_request`, `read_request_head`,
 `read_exact`, `read_until`, `read_eof`, `send`, `wait`, `half_close`, `close`,
 `expect_no_data`, `expect_closed`. Request steps accept method/target/proto,
-ordered header assertions and exact body/trailers.
+ordered header assertions and exact body/trailers. For CONNECT the runner
+compares the host without regard to case and the port as a number
+(TUNNEL-4). Other methods still compare the target exactly.
+
+On an upstream request `fresh_token: true` verifies
+the lab token and checks that its authenticator time differs from every
+other marked request in the case, across connections.
 
 Header assertions: `absent`, `present`, `value` (combined field value, standard
 comma joining), `values` (exact ordered field-line values), `count`,
@@ -75,9 +81,10 @@ wire. List them and their case ids with one command:
 jq -r '.[] | select(.id | startswith("FEAT-RULE-")) | "\(.id) \(.source)"' lab/contract/catalogue.json
 ```
 
-`FEAT-RULE-9` is the new TLS 1.2 form of TUNNEL-14; it deliberately sits
-beside the old FEAT-TUNNEL-2/FEAT-TLS-3 case, which still states the earlier
-contradicting demand. `FEAT-RULE-10` to `FEAT-RULE-15` are the BREAKER rule
+`FEAT-RULE-9`, `FEAT-TUNNEL-2` and `FEAT-TLS-3` apply TUNNEL-14.
+On TLS 1.2 the upstream sends its end first. On TLS 1.3 the proxy
+passes on the client's end before the reverse reply in these cases.
+`FEAT-RULE-10` to `FEAT-RULE-15` are the BREAKER rule
 cases and `FEAT-RULE-16` to `FEAT-RULE-23` are the second batch of BREAKER
 and TUNNEL rule cases; `FEAT-RULE-10` is the case that replaced FEAT-BREAKER-1's
 sentence about refusals counting, and FEAT-BREAKER-1 now states that a refusal

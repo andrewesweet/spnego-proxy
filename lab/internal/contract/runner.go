@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -79,6 +80,36 @@ func registerCoded(c CodedCase) {
 	CodedCases = append(CodedCases, c)
 }
 
+type wireCase struct {
+	ID, Catalogue, Kind string
+	Parallel            bool
+	run                 func(context.Context, *CaseContext) error
+}
+
+func (c CodedCase) wire() wireCase {
+	return wireCase{c.ID, c.Catalogue, "coded", c.Parallel, c.run}
+}
+
+// wireCases gives conform and the referee the same cases and the same way
+// to run them. Keep their order for the conform report.
+func wireCases(dir string) ([]wireCase, error) {
+	files, err := LoadCaseFiles(filepath.Join(dir, "cases"))
+	if err != nil {
+		return nil, err
+	}
+	all := make([]wireCase, 0, len(files)+len(CodedCases))
+	for _, c := range files {
+		all = append(all, wireCase{c.ID, c.Catalogue, "declarative", c.IsParallel(),
+			func(ctx context.Context, cc *CaseContext) error {
+				return ExecuteDeclarative(ctx, c, cc.KDC, cc.Bin, cc.BaseEnv)
+			}})
+	}
+	for _, c := range CodedCases {
+		all = append(all, c.wire())
+	}
+	return all, nil
+}
+
 // RunConform loads the catalogue and cases, runs everything selected, and
 // returns the per-catalogue verdicts and totals.
 func RunConform(ctx context.Context, opts RunOptions) (*RunReport, error) {
@@ -91,7 +122,7 @@ func RunConform(ctx context.Context, opts RunOptions) (*RunReport, error) {
 	if err != nil {
 		return nil, err
 	}
-	declarative, err := LoadCaseFiles(filepath.Join(contractDir, "cases"))
+	specs, err := wireCases(contractDir)
 	if err != nil {
 		return nil, err
 	}
@@ -112,50 +143,19 @@ func RunConform(ctx context.Context, opts RunOptions) (*RunReport, error) {
 		selectedCase[id] = true
 	}
 
-	type spec struct {
-		id        string
-		catalogue string
-		kind      string
-		parallel  bool
-		run       func(context.Context) error
-	}
-	var specs []spec
-	var sharedKDC *env.KDC
-
-	for _, c := range declarative {
-		if !selectedCatalogue[c.Catalogue] && !selectedCase[c.ID] {
-			continue
-		}
-		c := c
-		specs = append(specs, spec{
-			id: c.ID, catalogue: c.Catalogue, kind: "declarative", parallel: c.IsParallel(),
-			run: func(ctx context.Context) error {
-				return ExecuteDeclarative(ctx, c, sharedKDC, opts.Binary, opts.BaseEnv)
-			},
-		})
-	}
-	for _, c := range CodedCases {
-		if !selectedCatalogue[c.Catalogue] && !selectedCase[c.ID] {
-			continue
-		}
-		c := c
-		specs = append(specs, spec{
-			id: c.ID, catalogue: c.Catalogue, kind: "coded", parallel: c.Parallel,
-			run: func(ctx context.Context) error {
-				return c.run(ctx, &CaseContext{Bin: opts.Binary, KDC: sharedKDC, BaseEnv: opts.BaseEnv})
-			},
-		})
-	}
+	specs = slices.DeleteFunc(specs, func(c wireCase) bool {
+		return !selectedCatalogue[c.Catalogue] && !selectedCase[c.ID]
+	})
 	if len(opts.IDs) > 0 {
 		// Allow filtering by case id as well: if an id names a case but not
 		// a catalogue entry, include its catalogue entry in the report.
 		for _, sp := range specs {
-			selectedCatalogue[sp.catalogue] = true
+			selectedCatalogue[sp.Catalogue] = true
 		}
 	}
 
 	// Shared KDC for declarative cases and coded cases that use cc.KDC.
-	sharedKDC, err = env.StartKDC(ctx)
+	sharedKDC, err := env.StartKDC(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("start KDC: %w", err)
 	}
@@ -168,24 +168,22 @@ func RunConform(ctx context.Context, opts RunOptions) (*RunReport, error) {
 	}
 	sem := make(chan struct{}, jobs)
 	var wg sync.WaitGroup
-	runOne := func(i int, sp spec, parallel bool) {
+	runOne := func(i int, sp wireCase, parallel bool) {
 		defer wg.Done()
 		if parallel {
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
-				results[i] = CaseResult{ID: sp.id, Catalogue: sp.catalogue, Kind: sp.kind, Parallel: sp.parallel, Verdict: VerdictNotMeasured, Error: "the run ended before the case started: " + ctx.Err().Error()}
+				results[i] = CaseResult{ID: sp.ID, Catalogue: sp.Catalogue, Kind: sp.Kind, Parallel: sp.Parallel, Verdict: VerdictNotMeasured, Error: "the run ended before the case started: " + ctx.Err().Error()}
 				return
 			}
 		}
-		res := judge(ctx, sp.run)
-		res.ID, res.Catalogue, res.Kind, res.Parallel = sp.id, sp.catalogue, sp.kind, sp.parallel
-		results[i] = res
+		results[i] = sp.Judge(ctx, &CaseContext{Bin: opts.Binary, KDC: sharedKDC, BaseEnv: opts.BaseEnv})
 	}
 	// Parallel-safe cases first.
 	for i, sp := range specs {
-		if !sp.parallel {
+		if !sp.Parallel {
 			continue
 		}
 		wg.Add(1)
@@ -194,7 +192,7 @@ func RunConform(ctx context.Context, opts RunOptions) (*RunReport, error) {
 	wg.Wait()
 	// Serial cases run one at a time so KDC log counts are stable.
 	for i, sp := range specs {
-		if sp.parallel {
+		if sp.Parallel {
 			continue
 		}
 		wg.Add(1)
