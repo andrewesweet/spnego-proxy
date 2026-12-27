@@ -240,3 +240,108 @@ func TestLookupMayTakeUntilC(t *testing.T) {
 		t.Errorf("ended before C: %v", fs)
 	}
 }
+
+// Seed 9602, scenario 283, reduced to the sends around the disputed
+// byte, the kernel counters and the slow reader. The client resets
+// before reading byte 1507328. Nothing shows who had byte 2097152.
+func TestDeliveryToSlowClient(t *testing.T) {
+	const us = time.Microsecond
+	for _, tc := range []struct {
+		name           string
+		passed, next   int64
+		want, byteText string
+	}{
+		{"passed to TCP", 1617416, 1888192, Undecided, "byte 2097152 down"},
+		{"held at the proxy", 1507327, 1507327, Rejected, "byte 1507328 down"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := direct(
+				at(58618*us, "c", EvPause, "up", 0),
+				at(73781*us, "f1", EvSend, "down", 983040),
+				at(87276*us, "c", EvResume, "up", 0),
+				at(87309*us, "f1", EvSend, "down", 1507328),
+				at(95117*us, "f1", EvSend, "down", 2097152),
+				at(562118*us, "c", EvArr, "down", 1090344),
+				probed(567981*us, "down", 1702112, tc.passed),
+				at(589855*us, "c", EvArr, "down", 1191704),
+				probed(610334*us, "down", 1964256, tc.next),
+				at(1812944*us, "c", EvArr, "down", 1332160),
+				at(1814387*us, "c", EvRst, "up", 0),
+				at(1816132*us, "c", EvArr, "down", 1375600))
+			got := newTimeline(r, 1856756*us).delivery("down")
+			if len(got) != 1 || got[0].Verdict != tc.want || !strings.Contains(got[0].Text, tc.byteText) {
+				t.Fatalf("want %s for %s, got %+v", tc.want, tc.byteText, got)
+			}
+		})
+	}
+}
+
+func TestDeliveryEvidence(t *testing.T) {
+	sent := at(2*ms, "c", EvSend, "up", 5)
+	read := took(3*ms, "up", 5, "read")
+	passed := probed(4*ms, "up", 5, 5)
+	late := at(1500*ms, "f1", EvArr, "up", 5)
+	fin := at(5*ms, "c", EvFin, "up", 0)
+	for _, tc := range []struct {
+		name   string
+		events []Event
+		want   string
+	}{
+		{"late read", []Event{passed, late}, Accepted},
+		{"opposite direction", []Event{probed(4*ms, "down", 5, 5), late}, Rejected},
+		{"one byte short", []Event{probed(4*ms, "up", 5, 4), late}, Rejected},
+		{"late pass", []Event{probed(1400*ms, "up", 5, 5), late}, Rejected},
+		{"probe after release", []Event{at(1100*ms, "c", EvRst, "up", 0), probed(1400*ms, "up", 5, 5)}, Undecided},
+		{"log alone", []Event{{T: 4 * ms, Kind: EvLog, Conn: "p", Off: 5}, late}, Rejected},
+		{"receiver saw it first", []Event{at(4*ms, "f1", EvArr, "up", 5), probed(1400*ms, "up", 5, 5)}, Accepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := direct(append([]Event{sent, read}, tc.events...)...)
+			got := newTimeline(r, 1600*ms).delivery("up")
+			if len(got) != 1 || got[0].Verdict != tc.want {
+				t.Fatalf("want %s, got %+v", tc.want, got)
+			}
+		})
+	}
+	// A later sample of the input queue cannot restart the clock.
+	held := direct(sent, probed(4*ms, "up", 5, 4), took(1300*ms, "up", 5, "read"), late)
+	if got := newTimeline(held, 1600*ms).delivery("up"); got[0].Verdict != Rejected {
+		t.Errorf("later sample hid the hold: %+v", got)
+	}
+	// TUNNEL-14 waits until the reader sees the last byte. A byte
+	// counter neither starts that clock nor proves the FIN was sent.
+	r := direct(sent, read, passed, fin, late)
+	got := newTimeline(r, 1600*ms).delivery("up")
+	if len(got) != 2 || got[1].Rule != "TUNNEL-14" || got[1].At != late.T || got[1].Verdict != Waiting {
+		t.Errorf("premature FIN deadline: %+v", got)
+	}
+	got = newTimeline(r, 3000*ms).delivery("up")
+	if len(got) != 2 || got[1].Verdict != Rejected {
+		t.Errorf("missing FIN excused: %+v", got)
+	}
+}
+
+func TestPassedBytesStillNeedChecking(t *testing.T) {
+	sent := at(2*ms, "f1", EvSend, "down", 5)
+	passed := probed(3*ms, "down", 5, 5)
+	r := direct(sent, passed)
+	if got := newTimeline(r, 4*ms).delivery("down"); len(got) != 1 || got[0].Verdict != Waiting {
+		t.Fatalf("stopped watching before the client read the payload: %+v", got)
+	}
+	for _, tc := range []struct {
+		name, payload string
+	}{
+		{"corrupt", "abXde"},
+		{"lost and repeated", "abdee"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := direct(sent, passed)
+			rec.start = time.Now().Add(-1500 * ms)
+			x := exchange{rec: rec, final: &head{}, down: stream{text: "abcde"}}
+			x.fromProxy([]byte(tc.payload))
+			if got, rule := verdict(rec, rec.now()); got != Rejected || rule != "TUNNEL-11" {
+				t.Fatalf("accepted a bad stream with the right count: %s %s", got, rule)
+			}
+		})
+	}
+}

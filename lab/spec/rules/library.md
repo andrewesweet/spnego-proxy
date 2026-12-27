@@ -158,7 +158,10 @@ every address together adds needless connections to healthy servers.
 [Happy Eyeballs v2](https://www.rfc-editor.org/rfc/rfc8305.html#section-5)
 states no exception to the 10 ms floor after refusal. The product does
 not require that algorithm. It adopts the floor for overlapping attempts
-and allows immediate sequential fallback as a product choice.
+and allows immediate sequential fallback as a product choice. After a
+refusal with nothing pending, waiting only delays the next attempt.
+[Go's `net.Dialer`](https://go.dev/src/net/dial.go#L741) also starts
+the fallback immediately if the primary attempts fail before the timer fires.
 **Rule:** On the direct route resolve the target. On the upstream route
 resolve the proxy. Honour hosts entries and the configured search list
 for short names. Never append a search suffix to an absolute name.
