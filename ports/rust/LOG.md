@@ -76,7 +76,45 @@ In S3 and S4 the load generator was at its limit beside the new version, so ther
 to compare. S6 was worse in all 6 blocks of this race. A second race of 12 blocks did not repeat it:
 0.485 ms against 0.483 ms, 1.021 [0.917, 1.112]. No row of either race was invalid.
 
-@@FIN2@@
+On two cores, 6 blocks, at 7830 requests and 2280 tunnels a second:
+
+| Scenario | Metric | Baseline | Round one | Ratio and interval |
+| --- | --- | ---: | ---: | --- |
+| S1 | `cpu_per_1k` | 0.06036 | 0.05632 | 0.935 [0.850, 1.041] |
+| S1 | `p50_ms` | 0.2043 | 0.1966 | 0.969 [0.936, 1.046] |
+| S1 | `p99_ms` | 0.5514 | 0.5463 | 0.993 [0.589, 19.231] |
+| S1max | `throughput_rps` | 128 900 | 161 800 | 1.241 [1.163, 1.307] |
+| S2 | `cpu_ms_per_tunnel` | 0.385 | 0.2828 | 0.732 [0.720, 0.818] |
+| S2 | `p50_ms` | 0.5878 | 0.4598 | 0.787 [0.772, 0.909] |
+| S2 | `p99_ms` | 1.315 | 1.072 | 0.895 [0.570, 25.000] |
+| S3 | `download_cpu_sec_per_gib` | 0.6356 | 0.3186 | 0.498 [0.487, 0.520] |
+| S3 | `upload_cpu_sec_per_gib` | 0.6279 | 0.3284 | 0.522 [0.501, 0.549] |
+| S4 | `cpu_sec_per_gib` | 0.511 | 0.2717 | 0.533 [0.526, 0.541] |
+
+The wide p99 intervals come from two rows of the new version, with 242 ms and 719 ms. A second race of
+S1 and S2 on two cores, with 12 blocks, had such pauses in both versions: 448, 494 and 895 ms in the
+baseline, and 593, 673 and 799 ms in the new version. Its S2 gave 0.735 [0.718, 0.781] for
+`cpu_ms_per_tunnel` and 0.794 [0.110, 1.195] for `p99_ms`. The first of the two baseline rows of S1 is
+valid and the other is not, so S1 lacks a pair.
+
+The pauses belong to the machine. A timer there returns page cache to Windows about every 62 seconds.
+In the nine races of this round with S1 or S2, all 8 valid rows with a p99 above 100 ms had a trim that
+reclaimed memory while they ran. None of the 245 rows without a trim had such a p99. Of the 15 rows
+with a trim that reclaimed memory, 7 had no pause, all of them on one core. How a trim holds up the
+traffic was not looked into. No CPU stopped for more than 53 ms during the second race.
+
+With a round trip of 500 µs, 6 blocks on one core, at 4360 requests and 650 tunnels a second. One
+baseline row of S2 was invalid because one tunnel failed, so S2 lacks a pair:
+
+| Scenario | Metric | Baseline | Round one | Ratio and interval |
+| --- | --- | ---: | ---: | --- |
+| S1 | `cpu_per_1k` | 0.03742 | 0.02914 | 0.767 [0.659, 0.867] |
+| S1 | `p50_ms` | 1.241 | 1.233 | 0.990 [0.978, 0.997] |
+| S1 | `p99_ms` | 1.626 | 1.569 | 1.012 [0.609, 1.218] |
+| S2 | `cpu_ms_per_tunnel` | 0.223 | 0.1465 | not measured |
+| S2 | `p50_ms` | 3.629 | 3.547 | not measured |
+| S2 | `p99_ms` | 5.423 | 3.957 | not measured |
+| S8 | `startup_ms` | 46.65 | 46.49 | 0.994 [0.991, 1.008] |
 
 ### Review
 
