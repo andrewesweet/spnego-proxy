@@ -296,3 +296,63 @@ selected wire cases passed on the same binary as 5dcc192, using the 2.2
 lab on one core. These were both STD-B3.2 cases, the five authenticator
 time cases in the audit and `keepalive-2-open-breaker`. The orchestrator
 runs the full gate.
+
+## Contract 2.3
+
+Read LIBRARY-1 to 8 against the port. The wire case for a common name
+alone exposed OpenSSL's default. The port's new process test reproduced
+that acceptance and the acceptance of a partial wildcard on the 2.2
+binary. The same binary correctly refused a DNS name spelling an IP
+address but refused a valid wildcard for a DNS host with a final dot.
+
+| Group, including tests | Added | Removed | Approximate minutes of work |
+| --- | ---: | ---: | ---: |
+| TLS identity, SNI and custom anchors | 91 | 15 | 5 |
+| Address fallback | 20 | 5 | 1 |
+| Kerberos grant times and proof accounting | 83 | 4 | 4 |
+
+The table excludes documentation and time waiting for the machine.
+Blood 0.0.23 needed no unsafe code. Three more OpenSSL bindings set the
+policy. `SSL_set_hostflags` disables subject fallback and partial
+wildcards. `SSL_CTX_get0_param` and `X509_VERIFY_PARAM_set_flags` allow
+a chain to end at an explicitly supplied issuer. The system store keeps
+its defaults. OpenSSL 3.0.13 accepted the issuing CA alone only after
+this change. The test checks that the proxy returns a certificate error
+before sending a request. Wildcard tests use a private hosts file and
+report NOT-MEASURED if mount namespaces are unavailable. The TLS tunnel,
+IP and common name tests run first and need no mount.
+
+The Opus review found the issuing CA case and a clock error that the
+wire test missed. MIT 1.20.1 adjusted its exchange clock to the KDC.
+With a five-second tolerance the old shim made a token for a KDC 90
+seconds behind. At 90 seconds ahead only token creation failed. The
+revised shim refused both grants before caching them and made tokens
+in both directions with a 180-second tolerance. Only the disposable
+KDC's clock changed. The shim grew by 15 lines of C. It calls
+`krb5_check_clockskew` for each grant in a context without KDC time
+correction. For the AS grant it creates and frees a local context with
+`krb5_init_context` and `krb5_free_context`. The service context is
+already local. The six calls from Blood are unchanged. The proof field
+now distinguishes KDC acceptance from mere sending. The 34 extra C test
+lines shift AS and TGS grant times separately at the local check.
+
+The listed KDC loop still shares one deadline, stops on a KDC reply
+and never resends a complete proof. MIT handles the configured type
+lists and service host mapping. A disposable KDC logged the explicit
+AS and TGS preference orders even when they differed. With both lists
+omitted, changing permitted_enctypes changed the offers. The README
+also records a test with a revoked leaf and an explicit CRL.
+
+Both routes pass the original name to the resolver. The old two-second
+minimum could leave no time for the other family. The dialler now divides
+the earlier of the remaining dial and setup limits between the addresses.
+A private loopback test stalled each family in turn. The other listener
+delivered a byte with a one-second dial limit and again with only a
+one-second CONNECT setup limit.
+
+The final build passed all 234 wire demands (100 P0, 114 P1 and 20 P2).
+`lab check` passed. All 17 Linux native checks passed. FEAT-AUTH-10
+remains uncovered on Linux because it requires macOS GSS.framework.
+With `-known none` the trace judge accepted 314 tunnel and 116 breaker
+scenarios on each of seeds 23 and 71. That is 860 accepted, none
+rejected or undecided and no tool errors. No performance work ran.

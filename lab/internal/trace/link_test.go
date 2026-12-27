@@ -45,6 +45,7 @@ func TestEndWhileWriterIsDescheduled(t *testing.T) {
 				if err := p.Close(); err != nil {
 					t.Fatal(err)
 				}
+				awaitClosed(t, c.(*net.TCPConn))
 				if _, err := c.Write([]byte("b")); !errors.Is(err, syscall.ECONNRESET) {
 					t.Fatalf("write: %v", err)
 				}
@@ -59,4 +60,33 @@ func TestEndWhileWriterIsDescheduled(t *testing.T) {
 			}
 		})
 	}
+}
+
+// awaitClosed waits until the kernel has processed the peer's reset. Loopback
+// may deliver it after the peer's close has returned. TCP_INFO leaves the
+// pending error in place for the write.
+func awaitClosed(t *testing.T, c *net.TCPConn) {
+	t.Helper()
+	sc, err := c.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tcpClose = 7
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Microsecond) {
+		var state int
+		var infoErr error
+		if err := sc.Control(func(fd uintptr) {
+			// The first byte of struct tcp_info is the state.
+			state, infoErr = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_INFO)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if infoErr != nil {
+			t.Fatal(infoErr)
+		}
+		if state&0xff == tcpClose {
+			return
+		}
+	}
+	t.Fatal("the reset did not arrive")
 }

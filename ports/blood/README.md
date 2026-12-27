@@ -31,6 +31,20 @@ not use Kerberos over UDP, a KDC proxy or the platform cache.
 Run `sh tools/check_srv.sh` here for the scripted resolver and local KDC test.
 The Linux build links `libresolv` for DNS queries and record parsing.
 
+MIT Kerberos chooses request encryption types. In tests with MIT 1.20.1
+and a disposable KDC, `permitted_enctypes` supplied the defaults when
+`default_tkt_enctypes` (login) and `default_tgs_enctypes` (service) were
+absent. With explicit lists, the KDC saw the configured order for each
+request. **Do not rely on `permitted_enctypes` alone as a restriction.**
+With only AES128 permitted there, explicit AES256 lists still obtained
+both tickets. Set all three lists consistently.
+
+The proxy checks the start of each new TGT and service ticket against
+local time using the configured `clockskew`. With the disposable KDC
+90 seconds ahead or behind, a tolerance of 5 seconds rejected the grant
+and 180 seconds allowed it. A verified password proof still counts as
+accepted when the proxy rejects the ticket locally.
+
 The proxy requests non-renewable TGTs. The first AS request carries no proof. A
 password challenge causes a second read of the file just before the single
 proof. The proxy sends no copies to a replica or a primary.
@@ -46,6 +60,28 @@ proof or a restart clears the mark. Rejecting another value replaces it.
 Editing the file and restoring the rejected value cannot unblock it. A password typed at the terminal cannot change, so its
 mark lasts until a restart. A rejection is warned about immediately and then
 every 5 minutes while it stands, with the file rechecked at the same interval.
+
+## Upstream TLS
+
+With verification on, OpenSSL checks the chain, validity dates, server
+purpose and the host in `-proxy`. A PEM bundle supplied with `-upstream-ca`
+replaces the default roots. Include only certificates you intend to trust.
+The tests used an issuing CA alone, without its root.
+
+The proxy does not enable certificate revocation checks
+by CRL or OCSP. In a local test it accepted a revoked leaf even with
+the issuing CA's revocation list in the bundle. An explicit OpenSSL
+CRL check rejected the same leaf.
+
+The proxy sends a DNS name in SNI without a final dot, even with
+`-upstream-tls-insecure`. IP literals omit SNI. The system resolver still
+receives the final dot on both routes. For a hosts file, include the exact
+spelling used, including the dot for an absolute name.
+
+With OpenSSL 3.0.13 the local TLS tests rejected a common name alone,
+a partial wildcard and a DNS alternative name spelling an IP address.
+They accepted a wildcard covering one complete leftmost label and an
+IP alternative name matching the address.
 
 ## Flags
 
@@ -79,7 +115,7 @@ and two-dash forms are accepted.
 | `-response-timeout` | `5m` | Limit R for the next byte of a response, including an interim response or a refusal body. Zero disables it. |
 | `-spn` | derived from `-proxy` | Service principal name, as `service/host` or `service@host`. The default is `HTTP/<proxy-host>`. |
 | `-tunnel-setup-timeout` | `10m` | Limit S from admission of a valid CONNECT to its outcome. Zero disables it. |
-| `-upstream-ca` | empty | Path to a CA certificate for upstream TLS verification. |
+| `-upstream-ca` | empty | Path to a PEM bundle of CA certificates for upstream TLS verification. |
 | `-upstream-tls` | off | Use TLS for the upstream proxy connection. |
 | `-upstream-tls-insecure` | off | Skip upstream TLS certificate verification. Logs a warning and is not recommended. |
 | `-user` | empty | Kerberos user name. Required in password mode. |
