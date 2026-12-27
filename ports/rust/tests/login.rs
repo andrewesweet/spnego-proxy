@@ -868,3 +868,50 @@ fn a_ticket_stays_lent_while_the_breaker_is_open() {
         "recovered breaker lends the ticket"
     );
 }
+
+/// BREAKER-7 distinguishes a ticket that has worked from a newly granted TGT.
+#[test]
+fn only_a_proven_tgt_can_trigger_an_immediate_replacement() {
+    struct Kdc(Arc<AtomicUsize>);
+    struct Tgt {
+        generation: usize,
+        used: bool,
+    }
+
+    impl Login for Kdc {
+        type Tickets = Tgt;
+        fn login(&self, proof: &mut Proof<'_>, _: Instant) -> Result<Tgt, LoginError> {
+            proof.read()?;
+            proof.sent = true;
+            Ok(Tgt {
+                generation: self.0.fetch_add(1, Ordering::SeqCst),
+                used: false,
+            })
+        }
+    }
+    impl Tickets for Tgt {
+        fn refresh_at(&self) -> SystemTime {
+            live()
+        }
+        fn token(&mut self, _: Instant) -> Result<Vec<u8>, LoginError> {
+            if self.used || self.generation == 1 {
+                return Err(LoginError::Retired("retired by the KDC".into()));
+            }
+            self.used = true;
+            Ok(b"ticket".to_vec())
+        }
+    }
+
+    let logins = Arc::new(AtomicUsize::new(0));
+    let file = TempPassword::new("first");
+    let mut source = PasswordSource::new(
+        Kdc(Arc::clone(&logins)),
+        Secret::File(file.path().to_owned()),
+    );
+    source.token().unwrap();
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+    assert!(matches!(source.token(), Err(AuthError::Temporary { .. })));
+    assert_eq!(logins.load(Ordering::SeqCst), 2);
+    source.token().unwrap();
+    assert_eq!(logins.load(Ordering::SeqCst), 3);
+}
