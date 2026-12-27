@@ -79,7 +79,7 @@ var faults = map[string]string{
 	"count-held":    "TUNNEL-20: counts bytes that it received and not only what it passed on",
 
 	"burst-retry":        "BREAKER-2: after a failed attempt those who waited make another one",
-	"setup-kills":        "BREAKER-3: S ends the attempt of the request that it refuses",
+	"setup-kills":        "BREAKER-3: an attempt ends when one of its requests leaves or meets S",
 	"no-refresh":         "BREAKER-6, 16: no request causes a refresh",
 	"path-refresh":       "BREAKER-6: a request waits for the replacement of an old TGT",
 	"old-tgt":            "BREAKER-6: uses an old TGT and does not replace it",
@@ -146,7 +146,7 @@ type server struct {
 
 func main() {
 	c := config{auth: &auth{}}
-	fs := flag.NewFlagSet("traceref", flag.ContinueOnError)
+	fs := flag.NewFlagSet("spnego-proxy", flag.ContinueOnError)
 	fs.StringVar(&c.addr, "addr", "127.0.0.1:8080", "")
 	fs.StringVar(&c.proxy, "proxy", "", "")
 	fs.StringVar(&c.noproxy, "noproxy", "", "")
@@ -559,6 +559,16 @@ func split(head string) (string, map[string][]string) {
 		}
 	}
 	return lines[0], fields
+}
+
+// fieldLines says that every line after the first is a field with a proper name.
+func fieldLines(head string) bool {
+	for _, l := range strings.Split(strings.TrimRight(head, "\r\n"), "\r\n")[1:] {
+		if name, _, ok := strings.Cut(l, ":"); !ok || name == "" || strings.ContainsAny(name, " \t") {
+			return false
+		}
+	}
+	return true
 }
 
 func target(t string) (host, port string, ok bool) {
@@ -987,7 +997,7 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 		}
 		switch {
 		case status < 100 || status > 599 || status == 101,
-			parts[0] == "HTTP/1.0" && len(te) > 0,
+			parts[0] == "HTTP/1.0" && len(te) > 0, !fieldLines(head),
 			status/100 != 2 && badLength:
 			x.refuseFor("http_protocol_error")
 			return false
