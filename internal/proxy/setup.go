@@ -186,6 +186,16 @@ func (s *ClientSession) setupTimeout(ctx context.Context, req *http.Request, kin
 }
 
 func (s *ClientSession) commitTunnel(req *http.Request, peer net.Conn, reader *headReader, resp *http.Response, reply []byte, direct bool) {
+	if s.cfg.tunnels != nil {
+		// Join before writing the 2xx. At D even a blocked write must
+		// leave a reset on both sides and a final log line.
+		s.cfg.tunnels.RLock()
+		if !s.stopForce() || s.cfg.force.Err() != nil {
+			s.cfg.tunnels.RUnlock()
+			_ = peer.Close()
+			return
+		}
+	}
 	reader.src.conn = peer
 	_ = peer.SetReadDeadline(time.Time{})
 	t := newTunnel(s.conn, peer, s.reqReader, reader, s.cfg.IdleTimeout)
@@ -195,6 +205,8 @@ func (s *ClientSession) commitTunnel(req *http.Request, peer net.Conn, reader *h
 	}
 	t.force = s.forceContext()
 	s.tunnel = t
+	stop := context.AfterFunc(t.force, func() { resetConn(s.conn) })
+	defer stop()
 	if s.cfg.IdleTimeout > 0 {
 		_ = s.conn.SetWriteDeadline(time.Now().Add(s.cfg.IdleTimeout))
 	}

@@ -230,6 +230,10 @@ func serveClient(ctx context.Context, conn net.Conn, cfg Config) (t *tunnel) {
 		reqReader:  newHeadReader(conn),
 		fast:       fastPathAllowed(&cfg),
 	}
+	if cfg.force != nil {
+		s.stopForce = context.AfterFunc(cfg.force, func() { _ = conn.Close() })
+		defer s.stopForce()
+	}
 	// Shutdown closes a connection that is idle between requests at once: the
 	// blocked request read would otherwise hold the drain for its whole
 	// read-timeout. A busy connection is left alone so the request in flight

@@ -88,6 +88,7 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 	force, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cfg.force = force
+	cfg.tunnels = &tunnels
 	acceptDone := make(chan struct{})
 	go func() {
 		defer close(acceptDone)
@@ -121,16 +122,13 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 				if !admitClient(ctx, conn, cfg, slots, waiting, taken) {
 					return
 				}
-				stop := context.AfterFunc(force, func() { resetConn(conn) })
 				t := serveClient(ctx, conn, cfg)
-				stop()
 				if t == nil {
 					slots.release()
 					return
 				}
 				// A new goroutine starts with a small stack, and this
 				// one's goes back. wg cannot reach zero in between.
-				tunnels.RLock()
 				wg.Go(func() {
 					defer tunnels.RUnlock()
 					defer slots.release()
