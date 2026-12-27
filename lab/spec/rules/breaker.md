@@ -25,7 +25,11 @@ Each word is defined here and nowhere else. The rules use only these.
   tickets there, so no rule asks it to forget one.
 - **TGT:** the ticket-granting ticket of the user's own realm. **Service ticket:** a ticket for
   the service of the upstream proxy.
-- **Usable:** a ticket is usable from its grant to its own end time, unless BREAKER-7 retires it
+- **Usable:** a service grant whose session key cannot be used to make a
+  token is a failed service exchange under BREAKER-8. Never install it or
+  replace a usable ticket with it. An eligible later attempt can fetch a
+  new service ticket. This follows from the hazard of repeatedly refusing
+  requests until a worthless grant expires. Otherwise a ticket is usable from its grant to its own end time, unless BREAKER-7 retires it
   earlier. The proxy may stop using a ticket early, by at most 5 minutes and at most a sixth of
   its lifetime.
 - **Replacement time** of a TGT: the moment when 5/6 of its lifetime has passed. Other tickets
@@ -618,6 +622,12 @@ names, the time and the microseconds. So two tokens that look different can stil
 **Rule:** Given two messages that one process sends to the upstream, each with a token, then their
 authenticators differ in the pair of `ctime` and `cusec`. This holds also when one request is sent
 twice after a 407, and after the system clock was set back.
+By product decision, use the current wall time again after a forward
+step followed by a correction. A high water mark in the future would
+leave the upstream rejecting fresh authenticators for clock skew.
+Distinct pairs need not increase. With a frozen test clock that returns
+to a previously used second, choose unused microseconds in that second.
+The cooldown still uses elapsed time under BREAKER-9.
 **Freedom:** Everything else about the token.
 **Broken by:** A success gives one token to three waiting requests. Or three tokens are made in the
 same microsecond, from a clock that is too coarse.
@@ -818,6 +828,27 @@ or was rejected. The log is outside these rules.
 **Undecided:** A test looks for a breach with markers. It gives each secret and each name a value
 that occurs nowhere else, and searches for it in plain, base64 and percent-encoded form. A leak in
 another form is not seen.
+
+### BREAKER-18 Wait for the next complete password file value
+
+**Source:** Product decision and the README promise to read again before
+each login and password proof.
+**Level:** MUST for the product.
+**Reading:** A pipe writer closes to signal a complete value. A short
+gap before the next writer opens is normal. Using partial input risks
+a failed proof against the account.
+**Rule:** After startup each login and refresh read waits up to the
+port's documented read limit for a pipe writer to supply a complete
+value and close. Accept a value complete within 100 ms of the read
+starting. At the limit discard incomplete input and treat the value
+as unavailable. An empty regular file is unavailable immediately.
+The existing L and shutdown limits still apply. The brief 10 ms check
+during an open breaker or password pause is exempt.
+**Freedom:** The documented limits are 5 s for Go, 500 ms for Rust and
+250 ms for Blood. The number of reads can vary.
+**Broken by:** Treating the gap between successive writers as an empty file.
+**Undecided:** A scheduling delay that obscures whether the writer
+finished in time.
 
 ## What the user must be told
 

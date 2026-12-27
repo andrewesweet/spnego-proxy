@@ -26,6 +26,20 @@
     }
   ],
   "native": {
+    "FEAT-RULE-68": {
+      "run": "BLOOD_NO_VERDICT_CACHE=1 blood test --format=tty \"proxy.clock steps\"",
+      "expect": [
+        "proxy.clock steps (depth 0, Direct)",
+        "passed=1 failed=0 skipped=0 refused=0"
+      ]
+    },
+    "FEAT-RULE-69": {
+      "run": "BLOOD_NO_VERDICT_CACHE=1 blood test --format=tty \"proxy.unusable service key\"",
+      "expect": [
+        "proxy.unusable service key (depth 0, Direct)",
+        "passed=1 failed=0 skipped=0 refused=0"
+      ]
+    },
     "FEAT-ALLOWLIST-1.native": {
       "run": "BLOOD_NO_VERDICT_CACHE=1 blood test --format=tty \"proxy.the allowlist counts Go's valid entries\" \"proxy.the allowlist names the invalid entry\" \"proxy.the allowlist matches Go's ipAllowed decision table\" \"proxy.an empty allowlist allows every address\" \"proxy.an IPv4-mapped IPv6 client matches a bare IPv4 rule\" \"proxy.the allowlist agrees with a bit-by-bit reference\"",
       "expect": [

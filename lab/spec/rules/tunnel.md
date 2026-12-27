@@ -294,6 +294,7 @@ gone, a cause of TUNNEL-6, D over. Always: it takes each whole header section by
 
 | Header section | It is |
 | --- | --- |
+| Over the HTTP-17 response head limit, even before the end of a line | an unusable answer (TUNNEL-6) |
 | Not valid HTTP/1.x, or a status outside 100 to 599, or 101 | an unusable answer (TUNNEL-6) |
 | HTTP/1.0 with `Transfer-Encoding`, a 1xx included | an unusable answer (TUNNEL-6) |
 | Any status but 2xx, with an invalid or conflicting `Content-Length` | an unusable answer (TUNNEL-6) |

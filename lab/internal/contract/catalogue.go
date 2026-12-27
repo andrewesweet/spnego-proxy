@@ -11,21 +11,22 @@ import (
 
 // Entry is one row of lab/contract/catalogue.json.
 type Entry struct {
-	ID         string   `json:"id"`
-	Gate       string   `json:"gate"`
-	Kind       string   `json:"kind"`
-	Source     string   `json:"source"`
-	Level      string   `json:"level"`
-	Statement  string   `json:"statement"`
-	Stimulus   string   `json:"stimulus"`
-	Expect     string   `json:"expect"`
-	GoTests    []string `json:"go_tests"`
-	Formal     *string  `json:"formal"`
-	Blackbox   bool     `json:"blackbox"`
-	NeedsKDC   bool     `json:"needs_kdc"`
-	Priority   string   `json:"priority"`
-	GoDeviates *string  `json:"go_deviates"`
-	WhyNot     *string  `json:"why_not"`
+	ID            string            `json:"id"`
+	Gate          string            `json:"gate"`
+	Kind          string            `json:"kind"`
+	Source        string            `json:"source"`
+	Level         string            `json:"level"`
+	Statement     string            `json:"statement"`
+	Stimulus      string            `json:"stimulus"`
+	Expect        string            `json:"expect"`
+	GoTests       []string          `json:"go_tests"`
+	Formal        *string           `json:"formal"`
+	Blackbox      bool              `json:"blackbox"`
+	NeedsKDC      bool              `json:"needs_kdc"`
+	Priority      string            `json:"priority"`
+	GoDeviates    *string           `json:"go_deviates"`
+	WhyNot        *string           `json:"why_not"`
+	NotApplicable map[string]string `json:"not_applicable,omitempty"`
 }
 
 // Catalogue is the validated list of entries.

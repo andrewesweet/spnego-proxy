@@ -57,7 +57,14 @@ The decisions apply equally to Go, Rust and Blood.
 | HTTP-11 | FEAT-CLI-12 | Warn once for a non-loopback listener with no allowlist and still serve. |
 | HTTP-12 | STD-H3 and H4, FEAT-FORWARDED-3 | With `-x-forwarded-for` replace all incoming proto and host lines on the upstream route. Keep appending the address. |
 | HTTP-13 | STD-G1 and G1.2 | Terminal TRACE echoes the received head as message/http after removing fields by name. OPTIONS stays unchanged. |
-| HTTP-15 | FEAT-RULE-60, STD-G1 and G1.2 | Either reject an HTTP URI containing user information with 400 or remove it. Never forward, echo or log it. |
+| HTTP-15 | FEAT-RULE-60, STD-G1 and G1.2 | Serve an otherwise valid HTTP URI after removing user information. Never forward, echo or log it. |
+| HTTP-16 | FEAT-RULE-62 | Check target forms before use, including terminal TRACE. Preserve leading slashes in origin form. |
+| HTTP-17 | FEAT-RULE-63 | Count interim and final heads separately. Discard the server connection on an excessive head. |
+| HTTP-18 | FEAT-RULE-64 | A blocked upload cannot delay a short error. Preserve an upload after an early success or redirect. |
+| BREAKER-18 | FEAT-RULE-65 | A password pipe may have a short gap between writers. Discard an incomplete value on timeout. |
+| HTTP-10 | FEAT-RULE-66 | Observe both sockets with keep-alive enabled and disabled. |
+| BREAKER-7 to 11 | FEAT-RULE-67 to 69 | Check platform cache changes where supported, clock steps and unusable service keys in each relevant port. |
+| BREAKER-17 | FEAT-RULE-70 | Count failure to find a KDC towards opening the breaker. |
 | TUNNEL-21 | FEAT-RULE-61 | The process CPU limit for 200 idle tunnels applies separately to both routes. |
 | HTTP-14 | FEAT-ERRORS-1 to 16, STD-A2, A3, B3.2, E2, E6, F2 and L1 to L2 | Keep the connection after a local error on a fully read, valid persistent request while serving, except CONNECT or after response bytes. Announce closure exactly when closing. |
 

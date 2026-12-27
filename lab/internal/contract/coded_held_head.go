@@ -28,7 +28,7 @@ func init() {
 	}
 }
 
-const headLines = 1024
+const headLines = 120 // below HTTP-17 including field names
 const precedingBody = 4 << 20
 const lineSize = 8192
 const headT = 3 * time.Second
@@ -39,11 +39,7 @@ func headLine(i int) string { return fmt.Sprintf("%04d", i) + strings.Repeat("h"
 // A first byte at the client proves commit. The TCP queues bound how
 // much could have been passed on, independently of socket buffer sizes.
 func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
-	linesSent := headLines
-	prime := mode == "reverse" || mode == "drain"
-	if prime || mode == "large" {
-		linesSent = 120 // below 1 MiB including field names
-	}
+	prime := mode != "large"
 	ready := make(chan *ptConn, 1)
 	srv, err := ptStartServer(nil, func(pc *ptConn) {
 		br := bufio.NewReader(pc.conn)
@@ -62,7 +58,7 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 		}
 		w := bufio.NewWriterSize(pc.conn, 64<<10)
 		fmt.Fprint(w, "HTTP/1.1 200 OK\r\n")
-		for i := range linesSent {
+		for i := range headLines {
 			if _, err := fmt.Fprintf(w, "X-Sequence: %s\r\n", headLine(i)); err != nil {
 				return
 			}
@@ -171,13 +167,14 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 			b.buffered = int64(br.Buffered() - left)
 		}
 	}
+	_ = c.SetReadDeadline(time.Now().Add(15 * time.Second))
 	if mode == "clock" {
 		b.reply = ptStartStream(far.conn)
 	}
 	if err := b.watch(ctx, func() bool { return time.Since(b.still) > 220*time.Millisecond }); err != nil {
 		return err
 	}
-	held := b.passed >= lineSize && b.unacked > 0 && b.passed < int64(linesSent*lineSize) && !b.takerGone
+	held := b.passed >= lineSize && b.unacked > 0 && b.passed < int64(headLines*lineSize) && !b.takerGone
 	if mode == "clock" || mode == "reverse" || mode == "drain" {
 		if !held {
 			return notMeasured("no blocked agreement in TCP queues (%d passed, %d unacknowledged)", b.passed, b.unacked)
@@ -199,7 +196,7 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 			if err := b.look(); err != nil {
 				return err
 			}
-			if b.passed >= int64(linesSent*lineSize) || b.takerGone {
+			if b.passed >= int64(headLines*lineSize) || b.takerGone {
 				return notMeasured("agreement no longer blocked at receipt")
 			}
 			return nil
@@ -227,6 +224,9 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 	if mode == "abort" {
 		far.Reset()
 	}
+	if _, err := io.CopyN(io.Discard, br, int64(left)); err != nil {
+		return fmt.Errorf("lost preceding GET on %s: %w", mode, err)
+	}
 	m, err := ReadResponseFor(br, true, "CONNECT")
 	if err != nil {
 		if mode == "abort" && time.Since(b.looked) >= ptF-ptTol {
@@ -235,8 +235,8 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 		return fmt.Errorf("incomplete agreement on %s: %w", mode, err)
 	}
 	lines := m.Values("X-Sequence")
-	if m.StatusCode != 200 || len(lines) != linesSent {
-		return fmt.Errorf("status %d with %d of %d X-Sequence lines", m.StatusCode, len(lines), linesSent)
+	if m.StatusCode != 200 || len(lines) != headLines {
+		return fmt.Errorf("status %d with %d of %d X-Sequence lines", m.StatusCode, len(lines), headLines)
 	}
 	for i, v := range lines {
 		if v != headLine(i) {
@@ -263,18 +263,28 @@ func heldHeadClock(ctx context.Context, b *blockedTunnel) error {
 	start := time.Now()
 	br := b.taker.br
 	_ = b.taker.conn.SetReadDeadline(start.Add(900 * time.Millisecond))
-	n, err := io.CopyN(io.Discard, br, 2<<20)
-	if err != nil {
-		return notMeasured("could not reopen window within T: %w", err)
+	// The remaining GET can occupy most of the send queue. Give TCP
+	// room in steps. Aim for more than one 32 KiB step to distinguish
+	// a fresh burst from a small fluctuation in queue samples.
+	for b.passed < before+(48<<10) && !b.takerGone && time.Since(start) < 900*time.Millisecond {
+		queued := br.Buffered()
+		n, err := io.CopyN(io.Discard, br, 32<<10)
+		if err != nil {
+			return notMeasured("could not reopen window within T: %w", err)
+		}
+		b.buffered += n + int64(br.Buffered()-queued)
+		time.Sleep(4 * time.Millisecond)
+		if err := b.look(); err != nil {
+			return err
+		}
 	}
-	b.buffered = n + int64(br.Buffered())
 	if err := b.watch(ctx, func() bool {
 		return b.passed > before && time.Since(b.still) > 200*time.Millisecond || time.Since(start) > time.Second
 	}); err != nil {
 		return err
 	}
 	if b.passed <= before || b.passed >= headLines*lineSize || b.unacked == 0 {
-		return notMeasured("cannot prove renewed head progress followed by a blocked write")
+		return notMeasured("cannot prove renewed head progress followed by a blocked write (%d to %d, %d unacknowledged, %d buffered)", before, b.passed, b.unacked, b.buffered)
 	}
 	if err := b.watch(ctx, b.over(headT)); err != nil {
 		return err

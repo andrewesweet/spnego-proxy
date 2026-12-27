@@ -90,7 +90,9 @@ passed both each time. Go `7aaa64d` failed both each time. No reverse
 bytes arrived within three seconds and the client socket remained open
 six seconds after the far reset. All 18 verdicts were measured.
 
-## Remaining gaps for v2.3.5
+## Gaps recorded before v2.3.5
+
+See [the next set of cases](V235.md) for the results and remaining limits.
 
 | Rule | Evidence still needed |
 | --- | --- |

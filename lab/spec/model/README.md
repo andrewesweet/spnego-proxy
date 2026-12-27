@@ -3,6 +3,7 @@
 | Files | What they check | Time on one shared core of a quad-core from 2012 |
 | --- | --- | --- |
 | `Breaker.tla`, `Trace.tla`, `breaker.py` | BREAKER-1 to 16: 275 runs, 80 of them with a planted fault | 11 min 49 s |
+| `Credentials.tla`, `breaker.py` | BREAKER-7 to 11: 10 runs, including eight planted faults and a witness | Not timed |
 | `Tunnel.tla`, `Sockets.tla`, `cases.tsv`, `tunnel.py` | TUNNEL-1 to 20: 326 runs, 84 of them with a planted fault | 23 min 6 s |
 | `Places.tla`, `places.sh` | the clients above K in TUNNEL-19: 22 runs, 13 of them with a planted fault | 5 min 14 s |
 | `Budget.tla`, `budget.sh` | what BREAKER-15 means for the directory: 9 runs, 5 of which must find a fifth failed logon | 29 s |
@@ -11,7 +12,16 @@ The breaker models start with requests that need a token. They have no state for
 connection. In `lab trace` each GET starts a new client connection and asks for `Connection: close`.
 The tunnel models cover CONNECT only. The wire case `keepalive-2-open-breaker` checks BREAKER-10 (e)
 on a persistent connection. The models include the time and outcome of an attempt. They do
-not choose a KDC or inspect SRV queries. BREAKER-17 has a native demand, FEAT-RULE-49.
+not choose a KDC or inspect SRV queries. BREAKER-17 has a native demand, FEAT-RULE-49,
+and a failure counting case, FEAT-RULE-70.
+
+The 285 runs of `breaker.py` include the ten selected by `^credentials_`.
+In that model an unusable service grant opens a two-tick cooldown.
+A cache replacement must leave the deadline alone and supply the next
+attempt. Independently, token times follow a wall clock that steps from
+1 to 1001 and back to 1. The witness reaches a successful retry with the
+new cache and four distinct tokens. The native tests in
+[the contract](../../contract/V235.md) check the ports at those boundaries.
 
 Set `TLA2TOOLS` to the path of `tla2tools.jar` 1.7.4, and `JAVA` if `java` is not on the path. Each script
 compares every verdict with the wanted one and ends with 1 if one differs. Run them after any change to

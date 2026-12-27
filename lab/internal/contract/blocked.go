@@ -373,13 +373,21 @@ func (b *blockedTunnel) over(T time.Duration) func() bool {
 // bytesReceived is what the TCP of a connection has ever acknowledged, in the
 // field tcpi_bytes_received. It is right after a reset too.
 func bytesReceived(conn net.Conn) (int64, error) {
+	info, err := socketInfo(conn, 136)
+	if err != nil {
+		return 0, err
+	}
+	return int64(binary.NativeEndian.Uint64(info[128:])), nil
+}
+
+func socketInfo(conn net.Conn, need uint32) ([]byte, error) {
 	sc, ok := conn.(syscall.Conn)
 	if !ok {
-		return 0, notMeasured("the connection does not show its socket")
+		return nil, notMeasured("the connection does not show its socket")
 	}
 	raw, err := sc.SyscallConn()
 	if err != nil {
-		return 0, notMeasured("socket: %w", err)
+		return nil, notMeasured("socket: %w", err)
 	}
 	var info [256]byte
 	size := uint32(len(info))
@@ -388,11 +396,10 @@ func bytesReceived(conn net.Conn) (int64, error) {
 		_, _, errno = syscall.Syscall6(syscall.SYS_GETSOCKOPT, fd, syscall.IPPROTO_TCP, syscall.TCP_INFO,
 			uintptr(unsafe.Pointer(&info[0])), uintptr(unsafe.Pointer(&size)), 0)
 	})
-	const at = 128
-	if err != nil || errno != 0 || size < at+8 {
-		return 0, notMeasured("TCP_INFO: %w, %w, %d bytes", err, errno, size)
+	if err != nil || errno != 0 || size < need {
+		return nil, notMeasured("TCP_INFO: %w, %w, %d bytes", err, errno, size)
 	}
-	return int64(binary.NativeEndian.Uint64(info[at:])), nil
+	return info[:size], nil
 }
 
 // abortWhileHeld aborts the giver when the proxy holds bytes for the taker, and
