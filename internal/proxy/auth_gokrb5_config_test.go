@@ -1,0 +1,62 @@
+package proxy
+
+import (
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/jcmturner/gokrb5/v8/iana/etypeID"
+	"github.com/jcmturner/gokrb5/v8/messages"
+)
+
+func writeKrb5Defaults(t *testing.T, settings string) string {
+	t.Helper()
+	path := writeTempKrb5Conf(t)
+	conf := strings.Replace(minimalKrb5Conf, "[realms]", settings+"\n[realms]", 1)
+	if err := os.WriteFile(path, []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestRejectEmptyEnctypesBeforePassword(t *testing.T) {
+	for _, setting := range []string{"default_tkt_enctypes", "default_tgs_enctypes"} {
+		t.Run(setting, func(t *testing.T) {
+			for _, value := range []string{"", "unknown-type another-unknown"} {
+				path := writeKrb5Defaults(t, setting+" = "+value)
+				_, err := NewGokrb5TokenProvider("user", "TEST.REALM", path, path+".missing", "proxy.test:3128", "", false)
+				if err == nil || !strings.Contains(err.Error(), setting) || !strings.Contains(err.Error(), "no supported") {
+					t.Errorf("%s = %q: got %v, want a local type diagnostic before reading the password", setting, value, err)
+				}
+			}
+		})
+	}
+}
+
+func TestKerberosRequestTypeOrder(t *testing.T) {
+	path := writeKrb5Defaults(t, `
+ default_tkt_enctypes = unknown-type aes128-cts-hmac-sha1-96 aes256-cts-hmac-sha1-96
+ default_tgs_enctypes = aes256-cts-hmac-sha1-96 unknown-type aes128-cts-hmac-sha1-96
+ permitted_enctypes = aes256-cts-hmac-sha1-96`)
+	p, err := NewGokrb5TokenProvider("user", "TEST.REALM", path, writePasswordFile(t, "pass", 0o600), "proxy.test:3128", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	const aes128, aes256 = etypeID.AES128_CTS_HMAC_SHA1_96, etypeID.AES256_CTS_HMAC_SHA1_96
+	cl, ticket, key, _ := newTestTicket(t, aes256)
+	defer cl.Destroy()
+	name := cl.Credentials.CName()
+	as, err := messages.NewASReqForTGT(p.realm, p.cfg, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgs, err := messages.NewTGSReq(name, p.realm, p.cfg, ticket, key, ticket.SName, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(as.ReqBody.EType, []int32{aes128, aes256}) || !slices.Equal(tgs.ReqBody.EType, []int32{aes256, aes128}) {
+		t.Fatalf("AS types %v, TGS types %v", as.ReqBody.EType, tgs.ReqBody.EType)
+	}
+}
