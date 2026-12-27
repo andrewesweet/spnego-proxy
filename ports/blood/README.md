@@ -319,7 +319,9 @@ never used. So is a service ticket whose session key cannot make a token. A
 usable service ticket stays in place, and a later attempt can fetch a new one.
 
 Every token carries a new authenticator with the current wall time, also after
-the clock was set forward and back. Ordinary HTTP requests on an
+the clock was set forward and back. The proxy remembers the last 4096 seconds
+with tokens one by one. A correction that lands further back, among still older
+tokens, can give times that are ahead until the clock has passed them. Ordinary HTTP requests on an
 already authenticated upstream connection need no new token. They continue
 even with expired tickets or an open breaker, without starting a refresh.
 When the connection has gone away before the request starts, the normal
