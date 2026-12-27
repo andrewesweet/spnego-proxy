@@ -22,7 +22,8 @@
     "tls-bad-name",
     "tls-bad-name-mapping",
     "tls-below-1-2-refused",
-    "tls-tunnel-half-close*"
+    "tls-tunnel-half-close*",
+    "library-*"
   ],
   "not_applicable": {},
   "variants": {
@@ -51,6 +52,12 @@
   "faults": {
     "abort-fin-direct": [
       "rule-promise-tunnel-15-reset"
+    ],
+    "accept-invalid": [
+      "library-tls-client-only",
+      "library-tls-expired",
+      "library-tls-wildcard-two-labels",
+      "library-tls-cn-without-san"
     ],
     "ask-missing": [
       "rule-breaker-1-join-and-missing",
@@ -150,6 +157,9 @@
       "rule-tunnel-6-dns-error",
       "noproxy-7-get-dns-error"
     ],
+    "dns-only": [
+      "library-tls-ip-literal"
+    ],
     "dns-slow-tcp": [
       "rule-tunnel-6-dns-timeout",
       "noproxy-7-get-dns-timeout"
@@ -187,6 +197,12 @@
     "end-early": [
       "rule-tunnel-14-tls12-client-end"
     ],
+    "exact-san": [
+      "library-tls-wildcard-one-label"
+    ],
+    "extend-roots": [
+      "library-tls-custom-bundle-replaces-roots"
+    ],
     "extra-up": [
       "rule-promise-tunnel-16-idle",
       "rule-promise-tunnel-16-progress"
@@ -196,6 +212,12 @@
     ],
     "first-fin": [
       "rule-tunnel-14-tls12-client-end"
+    ],
+    "first-kdc": [
+      "library-kdc-failover"
+    ],
+    "first-root": [
+      "library-tls-multi-ca-bundle"
     ],
     "flag-limits": [
       "breaker-cli-boundaries",
@@ -280,8 +302,26 @@
     "idle-up-only": [
       "rule-promise-tunnel-16-progress"
     ],
+    "ignore-as-list": [
+      "library-kdc-empty-tkt",
+      "library-kdc-empty-tkt-open"
+    ],
+    "ignore-map": [
+      "library-kdc-exact",
+      "library-kdc-suffix"
+    ],
+    "ignore-skew": [
+      "library-kdc-skew"
+    ],
+    "ignore-tgs-list": [
+      "library-kdc-empty-tgs",
+      "library-kdc-empty-tgs-open"
+    ],
     "inject": [
       "rule-tunnel-15-abort"
+    ],
+    "ip-sni": [
+      "library-tls-sni-ip-none"
     ],
     "keep-far": [
       "rule-tunnel-15-abort",
@@ -359,6 +399,28 @@
     "mute": [
       "rule-promise-tunnel-9-passed-refusal"
     ],
+    "name-first": [
+      "library-name-addresses-direct",
+      "library-name-addresses-upstream"
+    ],
+    "name-literal": [
+      "library-name-hosts-direct",
+      "library-name-hosts-upstream",
+      "library-name-localhost-direct",
+      "library-name-localhost-upstream"
+    ],
+    "name-relative": [
+      "library-name-absolute-direct",
+      "library-name-absolute-upstream"
+    ],
+    "name-search": [
+      "library-name-search-direct",
+      "library-name-search-upstream"
+    ],
+    "name-v4": [
+      "library-name-families-direct",
+      "library-name-families-upstream"
+    ],
     "no-commit": [
       "rule-tunnel-15-abort"
     ],
@@ -399,6 +461,10 @@
     ],
     "no-setup": [
       "rule-promise-tunnel-6-setup-timeout"
+    ],
+    "no-sni": [
+      "library-tls-sni-dns-verified",
+      "library-tls-sni-dns-insecure"
     ],
     "no-ticket-again": [
       "b3-2-upstream-407-connect",
@@ -503,8 +569,14 @@
     "refund-lost": [
       "rule-breaker-15-lost-answers"
     ],
+    "reject-chain": [
+      "library-tls-trusted-intermediate"
+    ],
     "reject-grant": [
       "rule-breaker-3-abandoned-login"
+    ],
+    "repeat-config-login": [
+      "library-kdc-empty-tgs"
     ],
     "repeat-time": [
       "auth-cached-ticket-reuse",
@@ -570,6 +642,10 @@
     "short-retry": [
       "rule-breaker-13-longest-wait"
     ],
+    "silent-types": [
+      "library-kdc-empty-tgs",
+      "library-kdc-empty-tgs-open"
+    ],
     "skip-way": [
       "rule-breaker-6-declined-renewal"
     ],
@@ -579,6 +655,9 @@
     "stop-drop": [
       "rule-promise-tunnel-17-drain-reset",
       "rule-tunnel-17-stop-connect"
+    ],
+    "suffix-first": [
+      "library-kdc-exact"
     ],
     "third-connect": [
       "b3-2-upstream-407-connect"
@@ -631,6 +710,12 @@
       "rule-breaker-2-burst-rejected",
       "rule-breaker-8-refusals-count",
       "rule-breaker-8-success-clears"
+    ],
+    "wide-as": [
+      "library-kdc-types"
+    ],
+    "wide-tgs": [
+      "library-kdc-types"
     ],
     "wrong-reason": [
       "rule-promise-tunnel-20-log-line"

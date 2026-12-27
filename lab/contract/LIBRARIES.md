@@ -1,0 +1,84 @@
+# Library behaviour in contract v2.3
+
+The [eight rules](../spec/rules/library.md) turn the Demand rows of the
+[library audit](AUDIT.md#behaviour-inherited-from-libraries) into ten wire
+demands. The split keeps the security failures at P0 and positive TLS
+cases at P1. A README statement is reviewed with the port. The wire cannot
+establish what a port documents.
+
+| FEAT-RULE | New observation | What already counts elsewhere |
+| --- | --- | --- |
+| 50, 58 | Client-only, expired, common name alone, wildcard depth, intermediate chain, IP SAN | FEAT-TLS-1 and 2, FEAT-CLI-18 to 20 and FEAT-RULE-24 to 29 cover flags, protocol, mismatched names, unknown issuer and the error after rejection |
+| 51, 59 | Default trust disappears with a custom file. Both roots in one bundle work | The older TLS cases already use a single CA |
+| 52 | ClientHello SNI with verification on and off, and with an IP literal | A successful TLS connection does not show SNI |
+| 53 | Refused and live listed KDC in both orders, same attempt and proof budget | FEAT-RULE-49 concerns discovery. BREAKER-3, 8 and 15 already bound time, failures and proofs |
+| 54 | Both AS and TGS type lists, including local empty intersections | FEAT-CLI-21 and 23 cover configuration and the login realm. A KDC rejecting supported types remains a KDC error |
+| 55 | A 90 s offset on the KDC alone, accepted at 180 s and refused at 5 s | FEAT-AUTH-7.native concerns recovery. BREAKER-6 governs expiry |
+| 56 | Suffix mapping and a conflicting exact mapping, verified by the service realm | The SPN cases already check the service name. The login KDC here has neither that service nor a referral |
+| 57 | Hosts, search, absolute names, immediate refusal and a silent family on both routes | FEAT-NOPROXY-1 concerns routing. FEAT-RULE-37 to 39 concern the error when the dial fails |
+
+TUNNEL-6 and HTTP-6 now require fallback within C. The tunnel model
+hides lookup and individual addresses. Its first visible success is a
+connection. The deadline, connection count and failure outcomes are
+unchanged. No model transition changes.
+
+## Controls
+
+Run from `lab` on Linux with the normal lab prerequisites, a writable
+temporary directory and unprivileged user and mount namespaces.
+
+```sh
+d=$(mktemp -d)
+go build -o "$d/lab" ./cmd/lab
+unset LAB_NET
+"$d/lab" referee -jobs 4 -case 'library-*' -json "$d/referee.json"
+ids=$(printf 'FEAT-RULE-%s,' 50 51 52 53 54 55 56 57 58 59)
+"$d/lab" conform -jobs 4 -bin "$proxy" -id "${ids%,}" -json "$d/port.json"
+```
+
+Set `proxy` to the absolute path of the port binary. The proxy alone
+gets private bind mounts for resolver files. The DNS cases also require
+the lab's private network. To run on a host without user namespaces,
+set `LAB_NET=host` and expect NOT-MEASURED where facilities are missing.
+No case edits the machine's resolver or Kerberos configuration.
+
+The new table has 33 cases against the reference and 20 correct
+variants, plus 38 fault pairs. On the shared host 441 passed as
+expected, 26 failed as expected and none gave a wrong verdict.
+The remaining 264 pairs lacked namespaces. They cover
+`library-tls-wildcard-{one-label,two-labels}` and
+`library-name-{hosts,search,absolute,addresses,families}-{direct,upstream}`.
+The first run exposed a false failure for the correct `host-upper` variant.
+The listener now compares the host without case and the port as a number.
+
+The default-root experiment first proves trust using a temporary
+`SSL_CERT_FILE` and an empty `SSL_CERT_DIR`. If that does not work the
+experiment cannot judge replacement. The KDC list experiment detects a
+fixed first or last choice. A shuffle can pick the live server twice.
+The type case constrains requests to AES256 while policy permits AES128 too.
+It cannot distinguish a provider that only supports AES256 from one that
+happens to send just that type. The clock case changes the disposable
+KDC's time, leaving client and host clocks untouched.
+
+## Part A, for information
+
+All three binaries targeted x86-64-v2. Each ran 21 cases and had the
+same 12 namespace cases unmeasured. Counts below are cases, not demands.
+
+| Port and revision | Pass | Fail | Evidence |
+| --- | ---: | ---: | --- |
+| Go `8664e4f` | 17 | 4 | FEAT-RULE-54, both empty lists at both breaker thresholds. The login case sent an AS request with no types. Both cases logged only the KDC's type rejection as the cause |
+| Rust `7621187` | 19 | 2 | FEAT-RULE-54, both `-open` cases. At threshold one the entire first-request log contained listening, a breaker transition and a breaker-open error. At ten it named the unsupported types |
+| Blood `9122a3a` | 20 | 1 | P0 FEAT-RULE-50, `library-tls-cn-without-san`. The upstream received the GET and the client got 200 for a matching common name with no SAN |
+
+For the unsupported service list all three sent one proof and received
+one grant across two requests. A second unsupported name gave the same
+first-login result. A successful login is allowed. The second request
+tests reuse with the breaker still closed at threshold ten. At one the
+first refusal must still identify the local problem in the log.
+
+Blood's [TLS adapter](../../ports/blood/tls.blood#L118) calls OpenSSL
+directly through `SSL_set1_host`. It leaves the hostname flags at their
+defaults. [OpenSSL's documented default](https://docs.openssl.org/3.0/man3/X509_check_host/#description)
+considers the subject when there is no matching type of SAN. That explains
+the observed acceptance without involving a Blood standard library verifier.

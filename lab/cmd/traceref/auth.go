@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,7 +20,7 @@ import (
 )
 
 // This file keeps the breaker rules of lab/spec/rules/breaker.md in password
-// mode. It has a small Kerberos client of its own, for one KDC and one
+// mode. It has a small Kerberos client of its own, for the lab profiles and one
 // encryption type.
 
 const limitL = 30 * time.Second
@@ -66,7 +67,11 @@ type attempt struct {
 
 // auth is the state of BREAKER.
 type auth struct {
-	fault, variant, file, user, realm, spn, kdc string
+	emptyService                           bool
+	fault, variant, file, user, realm, spn string
+	kdcs                                   map[string][]string
+	serviceRealm                           string
+	skew                                   time.Duration
 
 	goOn bool // the variant old-tgt
 
@@ -93,7 +98,6 @@ type auth struct {
 }
 
 var (
-	kdcLine  = regexp.MustCompile(`(?m)^\s*kdc\s*=\s*(\S+)`)
 	lifeLine = regexp.MustCompile(`(?m)^\s*ticket_lifetime\s*=\s*(\d+)s`)
 )
 
@@ -103,14 +107,81 @@ func (a *auth) configure(path string) error {
 	if err != nil {
 		return err
 	}
-	m := kdcLine.FindSubmatch(conf)
-	if m == nil {
-		return errors.New("no kdc in the Kerberos configuration")
+	if err := a.profile(string(conf)); err != nil {
+		return err
 	}
-	a.kdc, a.lifetime = string(m[1]), 10*time.Hour
+	a.lifetime = 10 * time.Hour
 	if l := lifeLine.FindSubmatch(conf); l != nil {
 		n, _ := strconv.Atoi(string(l[1]))
 		a.lifetime = time.Duration(n) * time.Second
+	}
+	return nil
+}
+
+// profile reads the small subset used in disposable lab configurations.
+// In particular, the reference implements only the AES256 type it requests.
+func (a *auth) profile(conf string) error {
+	a.kdcs = make(map[string][]string)
+	domains := make(map[string]string)
+	var section, realm string
+	for _, line := range strings.Split(conf, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") {
+			section = line
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		switch section {
+		case "[libdefaults]":
+			switch k {
+			case "clockskew":
+				if a.fault != "ignore-skew" {
+					n, _ := strconv.Atoi(v)
+					a.skew = time.Duration(n) * time.Second
+				}
+			case "default_tkt_enctypes", "default_tgs_enctypes":
+				if k == "default_tkt_enctypes" && a.fault == "ignore-as-list" || k == "default_tgs_enctypes" && a.fault == "ignore-tgs-list" {
+					continue
+				}
+				if !slices.Contains(strings.Fields(v), "aes256-cts-hmac-sha1-96") {
+					if k == "default_tgs_enctypes" && (a.variant == "" || a.variant == "proof-first") {
+						a.emptyService = true
+						continue
+					}
+					return errors.New("no supported encryption type in " + k)
+				}
+			}
+		case "[realms]":
+			if v == "{" {
+				realm = k
+			}
+			if k == "kdc" && (a.fault != "first-kdc" || len(a.kdcs[realm]) == 0) {
+				a.kdcs[realm] = append(a.kdcs[realm], v)
+			}
+		case "[domain_realm]":
+			domains[strings.ToLower(k)] = v
+		}
+	}
+	a.serviceRealm = a.realm
+	if a.fault != "ignore-map" {
+		_, host, _ := strings.Cut(strings.ToLower(a.spn), "/")
+		if domains[host] != "" && a.fault != "suffix-first" {
+			a.serviceRealm = domains[host]
+		} else {
+			for i, ch := range host {
+				if ch == '.' && domains[host[i:]] != "" {
+					a.serviceRealm = domains[host[i:]]
+					break
+				}
+			}
+		}
+	}
+	if len(a.kdcs[a.realm]) == 0 {
+		return errors.New("no kdc in the Kerberos configuration")
 	}
 	return nil
 }
@@ -518,11 +589,33 @@ func (a *auth) renew(at *attempt) int64 {
 
 // serve asks for the service ticket.
 func (a *auth) serve(at *attempt) (*ticket, int64) {
+	if a.emptyService {
+		if a.fault != "silent-types" {
+			a.log.Error("no supported encryption type in default_tgs_enctypes")
+		}
+		if a.fault == "repeat-config-login" {
+			a.mu.Lock()
+			a.tgt = nil
+			a.mu.Unlock()
+		}
+		at.why = "negotiation"
+		return nil, -1
+	}
 	a.mu.Lock()
 	tgt := a.tgt
 	a.mu.Unlock()
+	issuer := tgt
+	if a.serviceRealm != a.realm {
+		body, nonce := a.body(0, []string{"krbtgt", a.serviceRealm})
+		cross, code := a.ask(at, message(krb.TagTGSReq, preauth(1, a.present(tgt, body)), body), krb.TagTGSRep, tgt.key, krb.UsageTGSRep, nonce)
+		if cross == nil {
+			at.why = "negotiation"
+			return nil, code
+		}
+		issuer = cross
+	}
 	body, nonce := a.body(0, strings.Split(a.spn, "/"))
-	service, code := a.ask(at, message(krb.TagTGSReq, preauth(1, a.present(tgt, body)), body), krb.TagTGSRep, tgt.key, krb.UsageTGSRep, nonce)
+	service, code := a.askRealm(a.serviceRealm, at, message(krb.TagTGSReq, preauth(1, a.present(issuer, body)), body), krb.TagTGSRep, issuer.key, krb.UsageTGSRep, nonce)
 	if service != nil {
 		a.mu.Lock()
 		tgt.served = true
@@ -554,16 +647,22 @@ func (a *auth) body(options uint32, server []string) ([]byte, int64) {
 	const renewable = 1 << 23
 	nonce := rand.Int64N(1 << 30)
 	now := time.Now()
+	realm := a.realm
 	kind := int64(2)
 	if server[0] == "HTTP" {
+		realm = a.serviceRealm
 		kind = 3
+	}
+	types := krb.PutInt(18)
+	if kind == 3 && a.fault == "wide-tgs" || kind == 2 && a.fault == "wide-as" {
+		types = append(types, krb.PutInt(17)...)
 	}
 	bits := binary.BigEndian.AppendUint32([]byte{0}, options|renewable)
 	return krb.Put(0x30,
 		krb.Put(0xa0, krb.Put(0x03, bits)),
-		krb.Put(0xa1, name(1, a.user)), krb.Put(0xa2, text(a.realm)), krb.Put(0xa3, name(kind, server...)),
+		krb.Put(0xa1, name(1, a.user)), krb.Put(0xa2, text(realm)), krb.Put(0xa3, name(kind, server...)),
 		krb.Put(0xa5, clock(now.Add(a.lifetime))), krb.Put(0xa6, clock(now.Add(7*24*time.Hour))),
-		krb.Put(0xa7, krb.PutInt(nonce)), krb.Put(0xa8, krb.Put(0x30, krb.PutInt(18)))), nonce
+		krb.Put(0xa7, krb.PutInt(nonce)), krb.Put(0xa8, krb.Put(0x30, types))), nonce
 }
 
 func preauth(kind int64, value []byte) []byte {
@@ -618,9 +717,13 @@ func (a *auth) token() []byte {
 // ask sends one message to the KDC and reads its answer. The code is that of an
 // error, or -1 without an answer that can be used.
 func (a *auth) ask(at *attempt, msg []byte, want byte, key []byte, usage uint32, nonce int64) (*ticket, int64) {
+	return a.askRealm(a.realm, at, msg, want, key, usage, nonce)
+}
+
+func (a *auth) askRealm(realm string, at *attempt, msg []byte, want byte, key []byte, usage uint32, nonce int64) (*ticket, int64) {
 	const patience, pause = 11 * time.Second, 700 * time.Millisecond
 	for start := time.Now(); ; time.Sleep(pause) {
-		t, code := a.askOnce(at, msg, want, key, usage, nonce)
+		t, code := a.askOnce(realm, at, msg, want, key, usage, nonce)
 		at.named = code == 6 || code == 7 || code == 23
 		if want == krb.TagASRep && a.fault == "hide-login-name" {
 			at.named = false
@@ -646,26 +749,36 @@ func (a *auth) countCopy(at *attempt) bool {
 	return true
 }
 
-func (a *auth) askOnce(at *attempt, msg []byte, want byte, key []byte, usage uint32, nonce int64) (*ticket, int64) {
+func (a *auth) askOnce(realm string, at *attempt, msg []byte, want byte, key []byte, usage uint32, nonce int64) (*ticket, int64) {
 	select {
 	case <-at.nobody:
 		return nil, -1
 	default:
 	}
 	limit := a.patience(at)
-	c, err := net.DialTimeout("tcp", a.kdc, min(limit, time.Until(at.ends)))
-	if err != nil {
+	var c net.Conn
+	var addr string
+	for _, addr = range a.kdcs[realm] {
+		if !time.Now().Before(at.ends) {
+			break
+		}
+		c, _ = net.DialTimeout("tcp", addr, min(limit, time.Until(at.ends)))
+		if c != nil {
+			break
+		}
+	}
+	if c == nil {
 		at.silent, at.sent = true, a.fault != "unreached" // BREAKER-8 counts it like a KDC that says nothing
 		return nil, -1
 	}
 	if a.variant == "udp-copy" && want == krb.TagASRep && key != nil && a.countCopy(at) {
-		if u, err := net.Dial("udp", a.kdc); err == nil {
+		if u, err := net.Dial("udp", addr); err == nil {
 			defer u.Close()
 			_, _ = u.Write(msg)
 		}
 	}
 	if a.variant == "proof-copy" && want == krb.TagASRep && key != nil {
-		a.copyProof(at, msg)
+		a.copyProof(at, msg, addr)
 	}
 	defer c.Close()
 	done := make(chan struct{})
@@ -714,6 +827,9 @@ func (a *auth) askOnce(at *attempt, msg []byte, want byte, key []byte, usage uin
 	t := &ticket{der: bytes.Clone(krb.Field(seq, 5)), key: krb.Inside(krb.Field(krb.Inside(krb.Field(part, 0), 0x30), 1), 0x04), start: when(6), end: when(7), early: a.variant == "early-retire"}
 	if t.start.IsZero() {
 		t.start = when(5)
+	}
+	if a.skew > 0 && time.Since(t.start).Abs() > a.skew {
+		return nil, -1
 	}
 	flags := krb.Inside(krb.Field(part, 4), 0x03)
 	t.renewable = len(flags) > 2 && flags[2]&0x80 != 0

@@ -73,7 +73,7 @@ the new wire outcomes.
 
 This is a source reading of `baseline/go` with gokrb5 v8.4.4 and Go 1.26.
 It covers password mode, the upstream TLS client and TCP name lookup. The proposals
-below add no requirements. Only KDC discovery has a ruling here.
+below are the original audit. [Contract v2.3](LIBRARIES.md) adopts the Demand rows.
 
 ### KDC discovery
 

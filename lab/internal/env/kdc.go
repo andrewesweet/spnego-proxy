@@ -40,6 +40,9 @@ type KDC struct {
 
 // KDCOptions customizes a disposable KDC. Zero values keep the defaults.
 type KDCOptions struct {
+	Realm          string        // an additional disposable realm for cross-realm cases
+	Service        string        // service principal for this realm
+	ClockOffset    int           // seconds on the KDC clock only
 	Password       string        // user password; empty keeps the default
 	TicketLifetime time.Duration // whole seconds; 0 keeps the default max_life
 }
@@ -102,6 +105,13 @@ func StartKDCWithOptions(ctx context.Context, opts KDCOptions) (*KDC, error) {
 		SPN:          "HTTP/localhost",
 		port:         port,
 		done:         make(chan struct{}),
+	}
+
+	if opts.Realm != "" {
+		k.Realm = opts.Realm
+	}
+	if opts.Service != "" {
+		k.SPN = opts.Service
 	}
 
 	kdcConf := fmt.Sprintf(`[kdcdefaults]
@@ -213,7 +223,11 @@ func StartKDCWithOptions(ctx context.Context, opts KDCOptions) (*KDC, error) {
 		return nil, err
 	}
 	k.stderr = stderr
-	cmd := exec.Command("krb5kdc", "-n", "-P", filepath.Join(dir, "kdc.pid"))
+	args := []string{"-n", "-P", filepath.Join(dir, "kdc.pid")}
+	if opts.ClockOffset != 0 {
+		args = append(args, "-T", fmt.Sprint(opts.ClockOffset))
+	}
+	cmd := exec.Command("krb5kdc", args...)
 	cmd.Env = env
 	cmd.Stdout = stderr
 	cmd.Stderr = stderr

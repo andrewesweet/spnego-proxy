@@ -5,8 +5,8 @@ for `lab conform`). `CONTRADICTIONS.md` lists the contradictions found in the
 research catalogue and their resolutions. `FINDINGS.md` records Go results that
 are not explained by a ruling-table row.
 
-The 242 demands split into 224 wire and 18 native checks. There are 106 P0,
-111 P1 and 25 P2 demands.
+The 252 demands split into 234 wire and 18 native checks. There are 108 P0,
+119 P1 and 25 P2 demands. See the [v2.3 cases and results](LIBRARIES.md).
 
 The [round-two controls](../mutants/round2/README.md) exercise the
 request, forwarding, response and startup changes. The wildcard listener cases need the

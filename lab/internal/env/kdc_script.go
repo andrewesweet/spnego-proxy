@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/krb"
 )
 
 // KDCProxyOptions selects the scripted behaviour of a relay placed in front of
@@ -687,4 +689,30 @@ func krbErrorPolicy(realm string) []byte {
 	fields = append(fields, derWrap(0xa9, derWrap(0x1b, []byte(realm)))...)
 	fields = append(fields, derWrap(0xaa, principal)...)
 	return derWrap(0x7e, derWrap(0x30, fields))
+}
+
+// OfferedTypes reads only the public etype lists of the recorded KDC requests.
+// An empty or malformed list cannot establish compliance.
+func (p *KDCProxy) OfferedTypes() (as, tgs [][]int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	lists := func(seen map[string]bool) (out [][]int64) {
+		for msg := range seen {
+			_, app, _, _ := krb.DER([]byte(msg))
+			body := krb.Inside(krb.Field(krb.Inside(app, 0x30), 4), 0x30)
+			var types []int64
+			for b := krb.Inside(krb.Field(body, 8), 0x30); len(b) > 0; {
+				tag, _, rest, ok := krb.DER(b)
+				if !ok || tag != 2 {
+					types = nil
+					break
+				}
+				types = append(types, krb.Number(b))
+				b = rest
+			}
+			out = append(out, types)
+		}
+		return out
+	}
+	return lists(p.asSeen), lists(p.tgsSeen)
 }

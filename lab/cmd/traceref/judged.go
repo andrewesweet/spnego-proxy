@@ -101,11 +101,11 @@ func (a *auth) patience(at *attempt) time.Duration {
 }
 
 // copyProof sends a counted copy of a proof over a connection of its own.
-func (a *auth) copyProof(at *attempt, msg []byte) {
+func (a *auth) copyProof(at *attempt, msg []byte, addr string) {
 	if !a.countCopy(at) {
 		return
 	}
-	c, err := net.DialTimeout("tcp", a.kdc, time.Second)
+	c, err := net.DialTimeout("tcp", addr, time.Second)
 	if err != nil {
 		return
 	}
