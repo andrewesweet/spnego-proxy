@@ -85,7 +85,7 @@ func TestGrantClockSkew(t *testing.T) {
 	const skew = 5 * time.Second
 	p.cfg.LibDefaults.Clockskew = skew
 	now := time.Now().UTC()
-	part := messages.EncKDCRepPart{AuthTime: now, EndTime: now.Add(time.Hour)}
+	part := messages.EncKDCRepPart{AuthTime: now, EndTime: now.Add(time.Hour), Key: types.EncryptionKey{KeyType: 17, KeyValue: make([]byte, 16)}}
 	for _, offset := range []time.Duration{-90 * time.Second, -skew - time.Second, -skew, skew, skew + time.Second, 90 * time.Second} {
 		part.StartTime = now.Add(offset)
 		if err := p.checkGrant(part, now); (err == nil) != (offset.Abs() <= skew) {
