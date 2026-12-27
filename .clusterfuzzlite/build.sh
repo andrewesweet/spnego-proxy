@@ -43,6 +43,7 @@ compile_native_go_fuzzer_v2 "$PKG" FuzzIPAllowlistChain        fuzz_ip_allowlist
 compile_native_go_fuzzer_v2 "$PKG" FuzzContentLengthValues     fuzz_content_length_values
 compile_native_go_fuzzer_v2 "$PKG" FuzzHeaderByteValidators    fuzz_header_byte_validators
 compile_native_go_fuzzer_v2 "$PKG" FuzzFastHeadsMatchGeneralPath fuzz_fast_heads_match_general_path
+compile_native_go_fuzzer_v2 "$PKG" FuzzPathOctets              fuzz_path_octets
 compile_native_go_fuzzer_v2 "$PKG" FuzzKDCReply                fuzz_kdc_reply
 
 # Carry the committed Go regression seed into the ClusterFuzzLite corpus so a

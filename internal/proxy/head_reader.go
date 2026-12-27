@@ -116,7 +116,8 @@ func requestErrorStatus(err error) int {
 	return 0
 }
 
-// readRequest parses the next request. Its error wraps errMalformedRequest if
+// readRequest parses the next request. RequestURI holds the target as received.
+// URL has no path and query of its own, see hideTargetPath. Its error wraps errMalformedRequest if
 // the request itself is at fault, and uses the size and timeout sentinels above
 // when another answer applies.
 func (r *headReader) readRequest() (*http.Request, error) {
@@ -141,7 +142,13 @@ func (r *headReader) readRequest() (*http.Request, error) {
 	if removed.method == http.MethodConnect && (len(removed.contentLength) > 1 || len(removed.transferEncoding) != 0) {
 		return nil, fmt.Errorf("%w: invalid CONNECT framing", errMalformedRequest)
 	}
+	if hasControlByte(removed.target) {
+		return nil, fmt.Errorf("%w: %w", errMalformedRequest, errRequestTarget)
+	}
 	req, err := http.ReadRequest(r.Reader)
+	if err == nil {
+		req.RequestURI = removed.target
+	}
 	// net/http accepts opaque URLs and URLs without an authority.
 	// Reject them before logging, local TRACE or routing (RFC 9112 §3.2).
 	if err == nil && !validRequestTarget(req) {
@@ -163,9 +170,9 @@ func (r *headReader) readRequest() (*http.Request, error) {
 }
 
 // removedFields holds the values of the fields that net/http may delete, and the
-// method of a request. host is not put back: net/http keeps it in Request.Host.
+// method and target of a request. host is not put back: net/http keeps it in Request.Host.
 type removedFields struct {
-	method                                            string
+	method, target                                    string
 	connection, contentLength, transferEncoding, host []string
 }
 
@@ -234,12 +241,14 @@ func (r *headReader) prepareRequest() (removed removedFields, err error) {
 			if !isStartLine(line, false) {
 				return removed, fmt.Errorf("%w: malformed request line", errMalformedRequest)
 			}
-			method, _, _ := bytes.Cut(trimEOL(line), []byte(" "))
-			removed.method = string(method)
+			method, rest, _ := bytes.Cut(line, []byte(" "))
+			target, _, _ := bytes.Cut(rest, []byte(" "))
+			removed.method, removed.target = string(method), string(target)
 			r.requestLineDone = true
 			if removed.method == http.MethodTrace {
 				r.traceHead = append(r.traceHead, line...)
 			}
+			head = hideTargetPath(head, removed.method, removed.target)
 			continue
 		}
 		rawLine := head[lineStart:]
@@ -267,7 +276,7 @@ func (r *headReader) prepareRequest() (removed removedFields, err error) {
 		}
 	}
 	fields := collectRemovedFields(head)
-	fields.method = removed.method
+	fields.method, fields.target = removed.method, removed.target
 	r.unread(head)
 	return fields, nil
 }
