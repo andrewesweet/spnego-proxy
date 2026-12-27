@@ -184,3 +184,68 @@ it returned 200 in both cases. Both routes also failed the 200 ms dial
 test. The probe omitted the newer `-password-tries` option on that
 binary. Keep these fixes for later `fix:` PRs to master, outside the
 agreed release batch. Use the revised staggered delay for that work.
+
+## Round two, contract v2.3.5
+
+Work started at 22:04 UTC on 27 December from `b17a5ce`. Opus led and
+implemented the changes. Astra reviewed the diff once. Counts include
+tests and exclude this log.
+
+| Rules | Added | Removed | Approximate active minutes |
+| --- | ---: | ---: | ---: |
+| Reading and design | 0 | 0 | 7 |
+| HTTP-17, response head limit | 156 | 5 | 2 |
+| HTTP-18, answer during an upload | 804 | 169 | 16 |
+| FEAT-RULE-67 to 69, Kerberos | 559 | 171 | 7 |
+| BREAKER-13, missing password | 44 | 6 | 5 |
+| README | 32 | 4 | 2 |
+
+No new dependency, FFI or C. One test changes a `time.Time` through
+`unsafe`. No other way steps the wall clock without the monotonic one.
+
+- **Head limit.** The reader already checked each line before the HTTP
+  parser. It now stops at 1 MiB even inside an unfinished line. Each
+  interim head starts a new budget.
+- **Uploads.** One goroutine copies the body while the session reads the
+  answer, as `Expect: 100-continue` already did. We rejected polling the
+  server between writes, because a blocked write is the very case that
+  matters. Relaying a success at once, instead of holding it until the
+  upload ends, also cures a deadlock with a server that echoes a body
+  larger than the socket buffers. A body that arrived with its head is
+  still written first, without a goroutine. On one core other uploads
+  cost 340 bytes, 7 allocations and 1 to 3 µs more than at `b17a5ce`. The
+  time for a small body and for a token did not change.
+- **TLS after a stopped upload.** Closing sends an alert behind the blocked
+  body and can wait five seconds. Close the socket underneath instead.
+- **Session keys.** gokrb5 accepts an RC4 key of any length and names a wrong
+  length for aes256-cts-hmac-sha384-192. We check the length at receipt, for
+  TGTs and referrals too, and make a sample token for a service ticket.
+- **Clock.** The microseconds are a number within the second. No second
+  returns between two backward steps, so only a backward step needs care.
+  Then numbers start above all used before, until the clock passes the last
+  used second. This needs five words. Our first version, one counter for all
+  seconds, could repeat a pair after a million tokens.
+- **Open breaker.** Trace seed 90210 found a fault that `b17a5ce` had too.
+  With an open breaker and no TGT, a missing password gave 503 and not 500.
+  The value is now read for each such request, as BREAKER-1 says. An older
+  test forbade that read. It now checks only that a blocked file does not
+  delay the answer. If the file does not answer within 10 ms, 503 remains.
+
+Astra found nine points and all were valid. Three were serious: a silent
+client kept its place after the server had answered and closed, a failed
+upload hid a 407, and an answer right after a 100 left the connection open.
+Two of the nine were tests that a fault could pass.
+
+A server that ends its side may still read, and TCP does not show the
+difference. So the upload then has five more seconds. We rejected stopping at
+once, because it would cut a body that the server still wants.
+
+Conform passed all 242 wire rules and native all its checks. Both trace areas
+accepted seeds 4177 and 90210, and the breaker area 31337 too, all with
+`-known none`. `check` passed.
+
+Each native test caught its planted faults: a kept token and a shortened
+cooldown for FEAT-RULE-67, a future high water mark, microseconds from the
+clock, a cooldown on the wall clock and a wrapping counter for 68, and an
+installed grant and an uncounted failure for 69. The other tests caught
+13 more, one or more for each change.
