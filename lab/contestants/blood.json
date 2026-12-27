@@ -135,8 +135,9 @@
       ]
     },
     "FEAT-TUNNEL-2.native": {
-      "run": "BLOOD_NO_VERDICT_CACHE=1 blood test --format=tty \"proxy.the end of one direction leaves the other one open\" \"proxy.a TLS 1.2 upload ends without close_notify and the reply comes back whole\" \"proxy.a TLS peer that never reads cannot hold the tunnel open\"",
+      "run": "OUT=$(mktemp -d)/proxy && blood build proxy.main -o \"$OUT\" >/dev/null && python3 tools/process_checks.py tls13 \"$OUT\" && BLOOD_NO_VERDICT_CACHE=1 blood test --format=tty \"proxy.the end of one direction leaves the other one open\" \"proxy.a TLS 1.2 upload ends without close_notify and the reply comes back whole\" \"proxy.a TLS peer that never reads cannot hold the tunnel open\"",
       "expect": [
+        "PASS tls13:",
         "proxy.the end of one direction leaves the other one open (depth 0, Direct)",
         "proxy.a TLS 1.2 upload ends without close_notify and the reply comes back whole (depth 0, Direct)",
         "proxy.a TLS peer that never reads cannot hold the tunnel open (depth 0, Direct)",

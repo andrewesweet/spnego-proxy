@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Checks that need the whole process. Usage: process_checks.py prompt|tunnel BINARY
+"""Checks that need the whole process. Usage: process_checks.py prompt|tunnel|tls13 BINARY
 
 prompt  FEAT-AUTH-5: the password typed at a terminal is not echoed, and it logs in.
 tunnel  FEAT-TUNNEL-3: strace counts the writes and timed waits of a 1 MiB transfer.
+tls13   FEAT-TUNNEL-2.native: a TLS 1.3 upstream passes a half-close as close_notify,
+        keeps the reverse direction open for the reply, and enforces the idle timeout.
 """
-import hashlib, os, pty, re, select, signal, socket, subprocess, sys, tempfile, threading, time
+import hashlib, os, pty, re, select, signal, socket, ssl, subprocess, sys, tempfile, threading, time
 
 here = os.path.dirname(os.path.abspath(__file__))
 kdc = os.path.join(here, "../../../spikes/kerberos/kdc.sh")
@@ -45,6 +47,168 @@ def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def tls13_context(tmp):
+    cert, key = tmp + "/cert.pem", tmp + "/key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes",
+                    "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(cert, key)
+    return cert, ctx
+
+
+def start_proxy(binary, kdc_dir, cert, upstream_port, idle):
+    port = free_port()
+    args = [binary, "-addr", f"127.0.0.1:{port}", "-proxy", f"127.0.0.1:{upstream_port}",
+            "-spn", "HTTP/localhost", "-upstream-tls", "-upstream-ca", cert,
+            "-user", "alice", "-realm", "TEST.LOCAL", "-config", kdc_dir + "/krb5.conf",
+            "-password-file", kdc_dir + "/password.txt", "-idle-timeout", idle,
+            "-dial-timeout", "5s", "-tunnel-setup-timeout", "10s", "-response-timeout", "10s"]
+    p = subprocess.Popen(args, env=dict(os.environ, BLOOD_THREADS="1"), stderr=subprocess.PIPE)
+    try:
+        read_until(p.stderr.fileno(), b"listening")
+    except Exception:
+        p.kill()
+        p.wait()
+        raise
+    return p, port
+
+
+def open_tls13_tunnel(port, listener, ctx):
+    client = socket.create_connection(("127.0.0.1", port), 15)
+    client.settimeout(15)
+    client.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+    conn, _ = listener.accept()
+    conn.settimeout(15)
+    tls = ctx.wrap_socket(conn, server_side=True, suppress_ragged_eofs=False)
+    tls.settimeout(15)
+    assert tls.version() == "TLSv1.3", tls.version()
+    head = read_head(tls)
+    assert head.startswith(b"CONNECT example.com:443 ") and re.search(rb"Proxy-Authorization: Negotiate \S+", head, re.I), head
+    tls.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+    head = read_head(client)
+    assert b" 200 " in head, head
+    return client, tls
+
+
+def read_clean_tls(tls):
+    data = bytearray()
+    while True:
+        try:
+            part = tls.recv(65536)
+        except ssl.SSLEOFError as exc:
+            raise AssertionError("the TLS peer saw EOF without close_notify") from exc
+        if not part:
+            return bytes(data)
+        data += part
+
+
+def tls13_reply(client, tls):
+    payload, reply = b"TLS-1.3-QUESTION", b"TLS-1.3-ANSWER"
+    client.sendall(payload)
+    client.shutdown(socket.SHUT_WR)
+    assert read_clean_tls(tls) == payload
+    tls.sendall(reply)
+    tls.unwrap().close()
+    client.settimeout(15)
+    answer = bytearray()
+    while part := client.recv(65536):
+        answer += part
+    assert bytes(answer) == reply, bytes(answer)
+
+
+def tls13_silent_timeout(client, tls):
+    payload = b"TLS-1.3-QUESTION"
+    client.sendall(payload)
+    client.shutdown(socket.SHUT_WR)
+    assert read_clean_tls(tls) == payload
+    client.settimeout(8)
+    try:
+        data = client.recv(4096)
+    except socket.timeout as exc:
+        raise AssertionError("a silent TLS 1.3 peer held the tunnel past the idle timeout") from exc
+    except OSError:
+        data = b""
+    assert data == b"", data
+
+
+def tls13_stopped_reader(client, tls):
+    client.setblocking(False)
+    chunk = b"x" * 65536
+    sent, blocked, closed = 0, False, False
+    deadline = time.monotonic() + 8
+    while not blocked and not closed and time.monotonic() < deadline:
+        try:
+            sent += client.send(chunk)
+        except InterruptedError:
+            continue
+        except BlockingIOError:
+            blocked = True
+        except OSError:
+            closed = True
+        if sent > 64 << 20:
+            raise AssertionError("the path to the stopped TLS reader never filled")
+    if blocked:
+        try:
+            client.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+    while not closed and time.monotonic() < deadline:
+        ready, _, _ = select.select([client], [], [], 0.05)
+        if not ready:
+            continue
+        try:
+            data = client.recv(4096)
+        except (BlockingIOError, InterruptedError):
+            continue
+        except OSError:
+            closed = True
+            break
+        if not data:
+            closed = True
+            break
+        raise AssertionError(f"unexpected tunnel data {data!r}")
+    assert blocked, "the path to the stopped TLS reader did not fill"
+    assert closed, "a TLS peer that never reads held the tunnel past the idle timeout"
+
+
+def tls13_case(tmp, binary, kdc_dir, cert, ctx, idle, body):
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.settimeout(15)
+    p = client = tls = None
+    try:
+        p, port = start_proxy(binary, kdc_dir, cert, listener.getsockname()[1], idle)
+        client, tls = open_tls13_tunnel(port, listener, ctx)
+        body(client, tls)
+    finally:
+        for s in tls, client:
+            if s is not None:
+                try:
+                    s.close()
+                except (OSError, ValueError):
+                    pass
+        if p is not None:
+            p.kill()
+            p.wait()
+            p.stderr.close()
+        listener.close()
+
+
+def tls13(tmp, binary):
+    d = tmp + "/kdc"
+    subprocess.run([kdc, "start", d], check=True, stdout=subprocess.DEVNULL)
+    try:
+        cert, ctx = tls13_context(tmp)
+        for idle, body in (("10s", tls13_reply), ("1s", tls13_silent_timeout), ("1s", tls13_stopped_reader)):
+            tls13_case(tmp, binary, d, cert, ctx, idle, body)
+        print("PASS tls13: close_notify on half-close, reverse reply whole, idle timeout on silent and non-reading peers")
+    finally:
+        subprocess.run([kdc, "stop", d], stdout=subprocess.DEVNULL)
 
 
 def prompt(tmp):
@@ -137,6 +301,8 @@ def tunnel(tmp, idle):
 with tempfile.TemporaryDirectory() as tmp:
     if what == "prompt":
         prompt(tmp)
+    elif what == "tls13":
+        tls13(tmp, binary)
     else:
         for idle in "30s", "0s":
             writes, waits, timers = tunnel(tmp, idle)
