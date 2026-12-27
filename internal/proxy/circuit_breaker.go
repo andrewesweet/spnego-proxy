@@ -62,7 +62,7 @@ func NewCircuitBreakerTokenProvider(inner TokenProvider, threshold uint32, timeo
 		ReadyToTrip: func(counts gobreaker.Counts) bool {
 			return counts.ConsecutiveFailures >= threshold
 		},
-		OnStateChange: func(name string, from gobreaker.State, to gobreaker.State) {
+		OnStateChange: func(_ string, from gobreaker.State, to gobreaker.State) {
 			if to == gobreaker.StateOpen {
 				p.openUntil = time.Now().Add(timeout)
 			}
