@@ -1074,6 +1074,16 @@ async fn an_idle_client_occupies_a_place_and_an_excess_client_gets_an_empty_503(
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     drop((waiting, idle));
+    // The listener is already waiting in accept. When the idle client leaves,
+    // the next client must get its slot without needing a further connection.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut next = Wire::connect(addr).await;
+    next.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    let response = timeout(Duration::from_secs(2), read_response(&mut next))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    drop(next);
     shutdown.cancel();
     assert!(run.await.unwrap());
 }
