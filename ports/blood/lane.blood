@@ -224,6 +224,22 @@ pub fn open_lanes(n: u64, mut boxes: Vec<Mailbox>) needs { std.sys.Poll } fails 
 /// Only this task can admit an attempt. The worker that owns the TGT
 /// returns it by the same queue as incoming requests, in completion order.
 pub fn token_task(hub: Hub, mut guard: Guard) needs { Kdc, std.sys.Fs, std.sys.Clock, Log, std.tasks.Tasks } {
+    let reader = PasswordReader.new()
+    with_reader(hub, mut guard, reader)
+    PasswordReader.release(move reader)
+    let _ = hub.finished.send(())
+}
+
+fn with_reader(hub: Hub, mut guard: Guard, reader: PasswordReader) needs { Kdc, std.sys.Fs, std.sys.Clock, Log, std.tasks.Tasks } {
+    scope {
+        let file = fork { reader.run() }
+        provide { Passwords.Live(reader) } { serve_tokens(hub, mut guard) }
+        reader.requests.close()
+        std.tasks.Task.join_ok(move file)
+    }
+}
+
+fn serve_tokens(hub: Hub, mut guard: Guard) needs { Kdc, Passwords, std.sys.Clock, Log, std.tasks.Tasks } {
     let work: std.sync.Channel<Attempt> = std.sync.Channel.unbounded()
     scope {
         let worker = fork {
@@ -262,7 +278,6 @@ pub fn token_task(hub: Hub, mut guard: Guard) needs { Kdc, std.sys.Fs, std.sys.C
     guard.close() catch {
         KdcError { text, .. } => Log.event(.Warn, "failed to close the authentication source", [attr("error", text)]),
     }
-    let _ = hub.finished.send(())
 }
 
 fn Guard.answer(g: Guard, hub: Hub, ask: TokenAsk, joined: bool, move result: Result<str, TokenError>) needs { std.sys.Clock } {
@@ -272,7 +287,7 @@ fn Guard.answer(g: Guard, hub: Hub, ask: TokenAsk, joined: bool, move result: Re
 }
 
 fn Guard.request(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, a: TokenAsk)
-    needs { Kdc, std.sys.Clock, std.sys.Fs, Log } {
+    needs { Kdc, std.sys.Clock, Passwords, Log } {
     let ready = g.ready()
     let challenge = a.retry || a.report
     if ready && !challenge {
@@ -801,11 +816,15 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         l.meet(hub, i, move need, now)
         if !l.slots[i].live { return }
         l.close_retired(i)
+        if l.slots[i].session.phase is .Cut && l.slots[i].session.check_at == NEVER {
+            l.slots[i].session.start_drain()
+        }
         let before_up = l.slots[i].session.server.passed
-        let before_down = std.num.max(l.slots[i].session.client.passed, l.slots[i].session.head_left)
+        let before_down = l.slots[i].session.client.passed
         let up = flush(mut l.slots[i].session.server)
         let down = flush(mut l.slots[i].session.client)
-        // A FIN and the 2xx are state changes, but neither is payload.
+        // Writing the agreement advances both clocks. A FIN alone does not.
+        // Only the payload count in close excludes the agreement.
         let moved = if l.slots[i].session.phase is .Tunnel {
             Taken { server: l.slots[i].session.server.passed > before_up, client: l.slots[i].session.client.passed > before_down }
         } else { Taken { server: up, client: down } }
@@ -914,6 +933,21 @@ fn Wire.reset(mut w: Wire) needs { Sockets, OpenSsl } {
         OpenSsl.free(w.tls)
         w.tls = 0
     }
+}
+
+/// A banner may have arrived with a large agreement. The read limit stops
+/// further reads, but these bytes already belong to the drain. Keep any
+/// older bytes in the pipe ahead of them. Never pass on a FIN after a cut.
+fn Session.start_drain(mut s: Session) needs { Sockets } {
+    queue_last(mut s.server, mut s.client)
+    queue_last(mut s.client, mut s.server)
+}
+
+fn queue_last(mut from: Wire, mut to: Wire) needs { Sockets } {
+    if to.broken || from.rx.is_empty() { return }
+    let _ = unpipe(mut to)
+    if !to.broken { to.tx.push_bytes(from.rx.view_of()) }
+    from.rx.clear()
 }
 
 /// After a cut each side drains separately. SIOCOUTQ includes bytes yet to

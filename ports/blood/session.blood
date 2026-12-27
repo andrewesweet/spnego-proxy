@@ -983,11 +983,9 @@ fn Session.on_tunnel(mut s: Session, now: u64) -> Turn {
     .Wait
 }
 
-/// After an abort, preserve bytes already received from the lost side.
-/// Neither direction can report a clean end after a cut.
+/// Neither direction can report a clean end after a cut. The lane moves
+/// the last received bytes into the send buffers before its first drain.
 fn Session.cut(mut s: Session, why: str, now: u64) {
-    if !s.client.broken { pass_on(mut s.server, mut s.client) }
-    if !s.server.broken { pass_on(mut s.client, mut s.server) }
     s.client.finish = false
     s.server.finish = false
     s.reason = why.clone()

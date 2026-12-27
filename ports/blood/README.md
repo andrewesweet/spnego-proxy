@@ -54,6 +54,14 @@ The password file must not be accessible by group or others, for example mode
 CR and LF bytes are removed, and a zero byte is refused. The start-up value is
 zeroed after the initial read when a password file is used.
 
+The initial read accepts a pipe. Once serving, the proxy gives each file
+read up to 250 ms, or the time left in the login attempt if shorter.
+One task reads the file. If it stalls, the proxy treats the password as
+missing until that read ends. Later requests start no further reads in the
+meantime. The proxy discards a late result and reads afresh next time.
+A usable service ticket still works. If the read never returns, restart
+the proxy after restoring the file.
+
 When the KDC rejects a proof, the rejected password value is marked and no
 further login is sent with that value. Another value can be tried. An accepted
 proof or a restart clears the mark. Rejecting another value replaces it.
@@ -179,6 +187,8 @@ its body, and a second CONNECT. It ends when the outcome settles. Expiry gives
 
 T starts at the commit. Progress in either direction resets the shared idle
 clock, and bytes passed on in a direction reset that direction's write clock.
+Each write of the CONNECT agreement resets both the idle clock and the
+client write clock. The agreement adds nothing to the tunnel byte counts.
 With T disabled, a silent tunnel can remain until D. Time spent waiting for a
 client place is covered by W, not by R, S or T.
 
