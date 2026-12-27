@@ -994,6 +994,13 @@ fn Lane.names_ready(mut l: Lane, move result: Result<Vec<str>, str>, i: u64) {
     }
 }
 
+/// Reserve time for the remaining addresses even on a short dial.
+fn address_deadline(now: u64, dial: u64, setup: u64, left: u64) -> u64 {
+    let due = std.num.min(dial, setup)
+    if left == 1 || due == NEVER || due <= now { return due }
+    now + (due - now) / left
+}
+
 /// Tries the next address, or gives up when there is none left.
 fn Lane.connect_next(mut l: Lane, hub: Hub, i: u64, now: u64)
     needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
@@ -1003,11 +1010,7 @@ fn Lane.connect_next(mut l: Lane, hub: Hub, i: u64, now: u64)
         let addr = l.slots[i].dialing.addrs[l.slots[i].dialing.next]
         l.slots[i].dialing.next += 1
         let due = l.slots[i].dialing.due
-        if due != NEVER {
-            // Every address gets a fair part of the time that is left.
-            let share = std.num.max((due - now) / left, 2 * SECOND)
-            l.slots[i].dialing.attempt_due = std.num.min(due, now + share)
-        }
+        l.slots[i].dialing.attempt_due = address_deadline(now, due, l.slots[i].session.setup, left)
         match move (try std.sys.Net.connect_start(addr)) {
             .Err(e) => l.slots[i].dialing.failed(dial_error(e.kind), "dial tcp ${addr.text()}: ${io_text(e.kind)}"),
             .Ok(started) => {
