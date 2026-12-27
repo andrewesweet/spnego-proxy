@@ -280,7 +280,7 @@ func TestA3_RFC9209_ProxyStatusOnConnectionTerminated(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		writeHTTPError(server, errConnectionTerminated)
+		writeHTTPError(server, nil, errConnectionTerminated)
 	}()
 
 	resp, err := http.ReadResponse(bufio.NewReader(client), nil)

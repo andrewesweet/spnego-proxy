@@ -20,6 +20,7 @@ const (
 	headerXForwardedProto    = "X-Forwarded-Proto" // de facto
 	headerXForwardedHost     = "X-Forwarded-Host"  // de facto
 	headerVia                = "Via"               // RFC 9110 §7.6.3
+	headerDate               = "Date"              // RFC 9110 §6.6.1
 	headerConnection         = "Connection"        // RFC 9110 §7.6.1
 	headerKeepAlive          = "Keep-Alive"
 	headerProxyConnection    = "Proxy-Connection" // non-standard hop-by-hop
@@ -32,6 +33,7 @@ const (
 	headerContentType        = "Content-Type"
 	headerAllow              = "Allow"        // RFC 9110 §10.2.1
 	headerMaxForwards        = "Max-Forwards" // RFC 9110 §7.6.2
+	headerUserAgent          = "User-Agent"   // RFC 9110 §10.1.5
 	headerProxyStatus        = "Proxy-Status" // RFC 9209
 )
 
