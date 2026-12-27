@@ -202,7 +202,11 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 - Load on neighbouring vCPUs is not neutral: keeping four otherwise idle vCPUs busy raised the
   proxy's CPU per request from about 50 to 75 us, and eight raised it to 93.
 - Discard rule, fixed in advance and blind to the result: other processes used more than 1.0
-  core, or something emptied the page cache (the laptop has a timer that does, above 3 GB).
+  core, or something emptied or reclaimed the page cache. The laptop has a timer that takes back
+  what is above 2 GB, once a minute. All 14 valid S1 and S2 rows of round one with a p99 above
+  100 ms contain such a moment, out of 34 rows that do. None of the 396 rows without one is that
+  slow. The lab saw only a full emptying until 27 December 2026, so earlier p99 figures may
+  carry these pauses.
   Other processes are added up one by one. Subtracting our own processes from the machine total
   blamed 2.4 cores of our network traffic on others when the true figure was 0.34. One disturbed
   run repeats its whole block, up to five times. Stalls over 100 ms are kept and reported on

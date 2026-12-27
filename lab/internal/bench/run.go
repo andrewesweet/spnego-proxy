@@ -360,7 +360,7 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 			order, mask := plan.Order, plan.Mask
 			for attempt := 0; ; attempt++ {
 				rows := make([]Row, 0, len(order))
-				rerun, other, drops, pressures := false, 0.0, int64(0), int64(0)
+				rerun, other, drops, freed, pressures := false, 0.0, int64(0), int64(0), int64(0)
 				for pos, name := range order {
 					rate := rates[sc]
 					if sc == "S7" {
@@ -371,6 +371,7 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 					rerun = rerun || row.disturbed()
 					other = max(other, row.OtherCPUCores)
 					drops += row.CacheDrops
+					freed += row.ReclaimedPages
 					pressures += row.TCPPressures
 					rows = append(rows, row)
 				}
@@ -386,7 +387,7 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 						}
 					}
 					if rerun {
-						status += fmt.Sprintf(" DISCARD block, other_cpu=%.2f cache_drops=%d tcp_pressures=%d", other, drops, pressures)
+						status += fmt.Sprintf(" DISCARD block, other_cpu=%.2f cache_drops=%d reclaimed_pages=%d tcp_pressures=%d", other, drops, freed, pressures)
 					}
 					allRows = append(allRows, row)
 					if err := writeJSONLine(rowsFile, row); err != nil {
@@ -475,6 +476,7 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 func (row *Row) disturbance(before, after otherCPUSample) {
 	row.OtherCPUCores = otherCores(before, after)
 	row.CacheDrops = after.drops - before.drops
+	row.ReclaimedPages = after.freed - before.freed
 	row.TCPPressures = after.tcp.pressures - before.tcp.pressures
 	row.TCPTimeouts = after.tcp.timeouts - before.tcp.timeouts
 	row.ListenOverflows = after.tcp.overflows - before.tcp.overflows
@@ -482,7 +484,7 @@ func (row *Row) disturbance(before, after otherCPUSample) {
 
 // disturbed says whether something other than the proxy may have decided the run.
 func (row *Row) disturbed() bool {
-	return row.OtherCPUCores > maxOtherCores || row.CacheDrops > 0 || row.TCPPressures > 0
+	return row.OtherCPUCores > maxOtherCores || row.CacheDrops > 0 || row.ReclaimedPages > maxReclaimedPages || row.TCPPressures > 0
 }
 
 func (r *runner) applyWindows(ctx context.Context, row *Row, t0, t1 time.Time) {
