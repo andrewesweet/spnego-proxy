@@ -171,6 +171,14 @@ func (a *auth) setUp(proxy string) error {
 
 // words are the bodies of the real proxies' answers.
 var words = map[string][2]string{
+	"dns_error":                 {"The proxy could not resolve the target host name.", "Verify the target host name and the DNS configuration of this host."},
+	"dns_timeout":               {"The proxy timed out resolving the target host name.", "Verify the DNS configuration of this host and network connectivity to the DNS resolver."},
+	"destination_ip_unroutable": {"The proxy could not reach the target address because there is no route.", "Verify the target address and the network routes of this host."},
+
+	"tls_alert_received":    {"The upstream proxy sent a TLS alert.", "Check the upstream proxy's TLS configuration and certificate. Verify that it accepts TLS 1.2 or later from this proxy."},
+	"tls_certificate_error": {"The proxy rejected the upstream proxy's TLS certificate.", "Verify that the upstream proxy certificate is valid and issued for the configured host. Check -upstream-ca or the system trust store."},
+	"tls_protocol_error":    {"TLS negotiation with the upstream proxy failed.", "Verify that the upstream proxy speaks TLS 1.2 or later on this port and that -upstream-tls is configured for it."},
+
 	"credential": {"Kerberos credentials are expired or unavailable.",
 		"Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status."},
 	"negotiation": {"SPNEGO negotiation with the KDC failed.",
@@ -181,6 +189,9 @@ var words = map[string][2]string{
 
 // say is the content of a refusal. The other causes have words of this file's own.
 func say(cause, why string) string {
+	if why == "" {
+		why = cause
+	}
 	w, ok := words[why]
 	if !ok {
 		w = [2]string{"The request was refused.", "See Proxy-Status."}

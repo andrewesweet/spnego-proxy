@@ -9,7 +9,7 @@ import (
 // the rare outcomes. A direct link has no upstream refusal.
 func TestExtraScenarios(t *testing.T) {
 	for _, seed := range []uint64{1, 2, 3} {
-		for i := tunnelDraws; i < tunnelCount; i++ {
+		for i := tunnelDraws; i < cutEnd; i++ {
 			s := Generate(seed, i, Focus{Links: []string{"tls12"}})
 			steps := s.Steps
 			if s.Mode != "upstream" || s.Link != "tls12" || len(steps) < 2 || steps[0].Arg != "403close" ||

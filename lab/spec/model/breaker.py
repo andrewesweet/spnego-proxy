@@ -20,11 +20,10 @@ def literal(obj):
 cases={}
 def case(name, menu='', route='', goal='TRUE', fault='none', mode='password',
          clients=2, horizon=0, short=False, n=2, live='', extra='TRUE', tries=0, pause=3,
-         span='shared', fixed=False, release=None, safe=True):
+         span='shared', fixed=False, safe=True):
     path=route.split()
     if short: span='none'
-    if release is None: release='Compact' in menu.split() or bool(live)
-    constants=dict(N=n,C=2,L=2,Tries=tries,Pause=pause,Clients=clients,Horizon=horizon,Span=span,Fixed=fixed,Release=release,
+    constants=dict(N=n,C=2,L=2,Tries=tries,Pause=pause,Clients=clients,Horizon=horizon,Span=span,Fixed=fixed,
                    Mode=mode,Live=bool(live),Fault=fault,Menu=menu.split())
     plan='<<'+','.join(literal(s.split('|')) for s in path)+'>>'
     mod=f'''---- MODULE Run ----
@@ -62,7 +61,7 @@ case('fair7','Admission Seek Probe Proof Tick Timeout Refuse Recycle Failure',cl
 case('f_foreverSpent','Admission Seek Probe Proof Tick Timeout Refuse Recycle Failure',clients=1,live='P7',tries=1,fault='foreverSpent',safe=False)
 
 def path(name, route, goal='TRUE', fault='none', extra='TRUE', full=False, **args):
-    menu='' if full else 'Compact '+' '.join(sorted(set(route.replace('|',' ').split())))
+    menu='' if full else ' '.join(sorted(set(route.replace('|',' ').split())))
     case(name,menu,route,goal,fault=fault,extra=extra,horizon=route.split().count('Tick'),**args)
 A='Admission '
 J='Join '
@@ -109,6 +108,11 @@ fault('noHold',A+P+Y+G)
 fault('reuse',A+J*2+P+Y+G+'Forward Forward',clients=3)
 fault('coarse',S+'Challenge ResendUpstream')
 fault('407',B+'Refuse',clients=3,full=True)
+fault('hideStop',A+P+R+D)
+fault('hideName',A+'AS NamedError Read '+D)
+fault('waitAct',A+P+R+D)
+fault('cryAct',B+'Refuse',clients=3)
+fault('noRetry',A+D)
 fault('blame',A+'AS Silence '+D,full=True)
 fault('zero',F+A+D,full=True)
 fault('identity',A+P+R+D,full=True)
@@ -117,19 +121,19 @@ fault('identity',A+P+R+D,full=True)
 case('drain1',success,clients=1,live='P1Drain')
 case('drain2',success,clients=1,live='P2Drain')
 case('drain3',cycle,clients=1,live='P3Drain')
-case('three','Compact Admission Join Failure Refuse Void Withdrawal Leave Notice',clients=3)
-case('mark','Compact Admission Proof Accept Reject Read Failure Refuse File')
-case('time','Compact Admission Seek Probe Failure Refuse Tick Timeout Void',clients=3,horizon=4)
-case('login','Compact Admission Join AS Preauth Proof PrimaryProof Copy Accept Reject Read TGS GrantService Success Failure Forward Refuse',clients=1)
-case('tickets','Compact Admission Proof Accept Read TGS GrantService Success Failure Forward Refuse Tick Refresh Renew Renewed Decline EarlyTGT EarlyTicket',clients=2,horizon=6,span='any')
-case('ticketsFixed','Compact Admission Proof Accept Reject Read TGS GrantService Success Failure Forward Refuse Tick Refresh EarlyTGT EarlyTicket',clients=2,horizon=6,span='any',fixed=True)
-case('challenge','Compact Admission Proof Accept Read TGS GrantService Success Failure Forward Refuse Challenge Plain407 Replace Refresh ResendUpstream Tick',clients=3,horizon=2)
-case('challengeLeave','Compact Admission Join Proof Accept Read TGS GrantService Success Failure Void Forward Refuse Challenge Replace ResendUpstream Leave Notice Withdrawal',clients=2)
-case('tries','Compact Admission Proof PrimaryProof Copy Accept Reject Read Failure Refuse File Tick',clients=2,horizon=4,tries=2)
-case('triesRefresh','Compact Admission Proof Copy Accept Read TGS GrantService Success Failure Forward Refuse Tick Refresh',clients=2,horizon=6,tries=1)
-case('cache','Compact Admission Join Kinit TGS GrantService Read Failure Success Void Refuse Forward',mode='cache')
-case('httpNow','Admission Join Failure Void Refuse Proof Reject Read',clients=2,release=True)
-case('http','Admission Join Failure Void Refuse Proof Reject Read',clients=2)
+case('three','Admission Join Failure Refuse Void Withdrawal Leave Notice',clients=3)
+case('mark','Admission Proof Accept Reject Read Failure Refuse File')
+case('time','Admission Seek Probe Failure Refuse Tick Timeout Void',clients=3,horizon=4)
+case('login','Admission Join AS Preauth Proof PrimaryProof Copy Accept Reject Read TGS GrantService Success Failure Forward Refuse',clients=1)
+case('tickets','Admission Proof Accept Read TGS GrantService Success Failure Forward Refuse Tick Refresh Renew Renewed Decline EarlyTGT EarlyTicket',clients=2,horizon=6,span='any')
+case('ticketsFixed','Admission Proof Accept Reject Read TGS GrantService Success Failure Forward Refuse Tick Refresh EarlyTGT EarlyTicket',clients=2,horizon=6,span='any',fixed=True)
+case('challenge','Admission Proof Accept Read TGS GrantService Success Failure Forward Refuse Challenge Plain407 Replace Refresh ResendUpstream Tick',clients=3,horizon=2)
+case('challengeLeave','Admission Join Proof Accept Read TGS GrantService Success Failure Void Forward Refuse Challenge Replace ResendUpstream Leave Notice Withdrawal',clients=2)
+case('tries','Admission Proof PrimaryProof Copy Accept Reject Read Failure Refuse File Tick',clients=2,horizon=4,tries=2)
+case('triesRefresh','Admission Proof Copy Accept Read TGS GrantService Success Failure Forward Refuse Tick Refresh',clients=2,horizon=6,tries=1)
+case('cache','Admission Join Kinit TGS GrantService Read Failure Success Void Refuse Forward',mode='cache')
+case('http','Admission Join Failure Void Refuse Proof Reject NamedError OtherError Read File Tick',clients=2,horizon=2,tries=1)
+case('httpCache','Admission Join Failure Void Refuse Kinit TGS NamedError OtherError Read Tick',clients=2,horizon=2,mode='cache')
 
 
 def answer(code): return f'event\'#"RefuseTGT" \\/ detail\'[1]="{code}"'
@@ -152,7 +156,10 @@ old=S+T*15+'Forward Refresh Failure '
 path('w_e',old+'Forward '+T*2+'Forward Refresh Failure Forward','Held /\\ Open /\\ Usable',mode='long',clients=5,n=1)
 path('w_eShort',S+T*15+F+'Refuse','~Held /\\ Open /\\ Usable',mode='long',short=True,clients=3,n=1)
 bad='TGS OtherError Read '+D
-path('w_f7',H+bad+(A+bad)*2,'Open /\\ x.seq=1',n=3,clients=3,extra='event\'#"OtherError" \\/ detail\'[1]="error"')
+named='TGS NamedError Read '+D
+said=lambda status,retry: f'detail[2].status={status} /\\ detail[2].retry={retry}'
+path('w_f7',H+named+(A+named)*2+'Refuse','Open /\\ x.seq=1 /\\ '+said(503,'C'),n=3,clients=4)
+path('w_f7last',H+named+(A+named)*2,'Open /\\ '+said(500,-1),n=3,clients=3)
 for code in ['20','32','31','44']:
     path('w_f'+code,(H+'TGS RefuseTGT Read '+D)*3,'Open /\\ x.seq=3',n=3,clients=3,extra=answer(code))
 path('w_gBefore',A+J+'Failure Refuse Refuse','~a.active')
@@ -217,8 +224,8 @@ oneOK=oneTGT+G+'Forward '
 oneProbe=(A+'AS '+D)*3+T*2+'Probe '
 oneOld=oneOK+T*15+'Forward Refresh AS OtherError Read Failure '
 walk('A',A+J*9+ask+P+R+'Failure '+'Refuse '*10,
-     'x.marked="P" /\\ x.count=1 /\\ \\A i \\in Ids : r[i].state="refused"',10,ordered)
-walk('B',(A+silent)*3+T*2+'Probe '+silent,'Open /\\ t=10 /\\ Len(audit.starts)=4',4)
+     'x.marked="P" /\\ x.count=1 /\\ \\A i \\in Ids : r[i].state="refused" /\\ '+said(500,-1),10,ordered)
+walk('B',(A+silent)*3+T*2+'Probe '+silent,'Open /\\ t=10 /\\ Len(audit.starts)=4 /\\ '+said(503,'C'),4)
 walk('CReject',oneAS+'File '+R+D+oneAS,'x.marked="P" /\\ x.count=1 /\\ a.value="Q"',2,Q)
 walk('CAccept',oneAS+'File '+Y+bad+T*6+oneAS,'~Usable /\\ a.value="Q" /\\ x.seq=1',2,Q)
 walk('CLost',oneAS+'File Lost '+T*2+'Timeout Refuse '+oneAS,'a.value="Q" /\\ x.marked=None',2,Q)
@@ -227,7 +234,7 @@ walk('DSent',oneProbe+'AS '+leave+'Preauth Read '+P+Y+G,'x.count=0 /\\ Held',4)
 walk('DJoin',oneProbe+J+leave+ask+P+R+D,'Open /\\ x.marked="P"',5,'event\'#"Leave" \\/ detail\'[1]=a.starter')
 walk('E',oneOld+'Forward '+T*2+'Forward Refresh AS OtherError Read Failure Forward','Held /\\ Open /\\ Usable',5,mode='long',n=1)
 walk('EShort',oneOK+T*15+A+'AS OtherError Read '+D+'Refuse','~Held /\\ Open',3,mode='long',short=True,n=1)
-walk('F7',oneTGT+bad+(A+bad)*2,'Open /\\ x.seq=1',3,'event\'#"OtherError" \\/ detail\'[1]="error"')
+walk('F7',oneTGT+named+(A+named)*2,'Open /\\ x.seq=1 /\\ '+said(500,-1),3)
 for code in ['20','32','31','44']:
     walk('F'+code,(oneTGT+'TGS RefuseTGT Read '+D)*3,'Open /\\ x.seq=3',3,answer(code))
 walk('GBefore',A+'AS '+J+'Failure Refuse Refuse','~a.active',2)
@@ -248,7 +255,11 @@ path('w_walkJAccept',oneAS+R+D+'File '+oneAS+R+'PrimaryProof '+Y+G+'Forward','x.
 path('w_pin',A+P+R+'File PrimaryProof '+Y+'TGS Failure','x.configured="Q" /\\ x.marked=None',extra=Q)
 path('w_voidAtL',A+'Seek '+T*2+'Void Refuse','x.count=0 /\\ t=L')
 path('w_markUntilEnd',A+P+R+D+'File '+A+P+Y,'x.marked="P"',extra=Q)
-path('w_missing','File '+A+'Void Refuse','x.count=0',extra=missing)
+path('w_missing','File '+A+'Void Refuse','x.count=0 /\\ '+said(500,-1),extra=missing)
+path('w_missingOpen',B+'File Refuse','Open /\\ '+said(500,-1),clients=3,extra=missing)
+path('w_again503',A+'AS Silence '+D,said(503,1))
+path('w_cacheActs',A+'Void Refuse',said(500,-1),mode='cache')
+path('w_cacheHides',A+'Void Refuse',said(503,1),mode='cache')
 path('w_unserved',H+bad+A+'TGS RefuseTGT Read Failure Refuse '+T*2+'Probe AS','~Open',clients=3,extra=answer('31'))
 path('w_again31',S+A+'TGS RefuseTGT Read AS OtherError Read TGS',short=True,extra=answer('31'))
 path('w_doubtBar',H+bad+T*5+A+P+R+G+'Forward '+A+'TGS RefuseTGT Read TGS',
@@ -269,8 +280,8 @@ def recording(name,rows,n):
     def seq(v):
         return '<<'+','.join(map(seq,v))+'>>' if isinstance(v,tuple) else literal(v)
     mod='---- MODULE Run ----\nEXTENDS Trace\nRoute == <<>>\nInput == '+seq(rows)+'\n====\n'
-    menu='Compact Admission Join Probe AS Preauth Proof Accept Reject PrimaryProof Read TGS GrantService Failure Void Success Forward Refuse Challenge Plain407 Replace Refresh ResendUpstream'
-    const=dict(N=n,C=2,L=2,Tries=0,Pause=3,Clients=2,Horizon=0,Span='shared',Fixed=False,Release=True,Mode='password',
+    menu='Admission Join Probe AS Preauth Proof Accept Reject PrimaryProof Read TGS GrantService Failure Void Success Forward Refuse Challenge Plain407 Replace Refresh ResendUpstream'
+    const=dict(N=n,C=2,L=2,Tries=0,Pause=3,Clients=2,Horizon=0,Span='shared',Fixed=False,Mode='password',
                Live=False,Fault='none',Menu=menu.split())
     cfg='SPECIFICATION TraceSpec\nCONSTANTS\n'+''.join(f' {k} = {literal(v)}\n' for k,v in const.items())
     cases['trace_'+name]=mod,cfg+' Plan <- Route\n Record <- Input\nCHECK_DEADLOCK FALSE\nINVARIANT Safe Unmatched\n'
@@ -278,12 +289,15 @@ arr=('Arrive',1,'connect')
 again=('Arrive',2,'connect')
 proof=('Proof',('other','P'))
 reject=('Reject',('24','other'))
-refusal=('Refuse',1,(502,'internal'))
+refusal=('Refuse',1,(503,'internal'))
+stopped=lambda i: ('Refuse',i,(500,'configuration'))
 refusal407=('Refuse',1,(502,'407'))
 recording('legal',(arr,('AS',('other','-')),('Preauth',('25','other')),proof,
     ('Accept',('accept','other')),('TGS',('primary',1)),('GrantService',('service','primary')),('Forward',1,(0,1))),3)
 recording('open',(arr,('AS',('primary','-')),refusal,again,('AS',('primary','-'))),1)
-recording('marked',(arr,proof,reject,('PrimaryProof',('primary','P')),refusal,again,proof),3)
+recording('marked',(arr,proof,reject,('PrimaryProof',('primary','P')),stopped(1),again,proof),3)
+recording('stopped',(arr,proof,('Reject',('24','other')),stopped(1),again,stopped(2)),3)
+recording('hidden',(arr,proof,('Reject',('24','other')),refusal,again,stopped(2)),3)
 
 # 16. A 407 to the first message, or to a second one from a ticket just granted.
 grant=(('AS',('other','-')),('Preauth',('25','other')),proof,('Accept',('accept','other')),
@@ -353,6 +367,9 @@ fault('login407',S+'Forward Challenge Replace AS',extra=two)
 # 15. The limit on password proofs.
 lost=A+P+D
 path('w_tired',lost+'Refuse '+T*3+A+P,'x.proofs=1 /\\ t=3',tries=1,n=3,clients=3)
+path('w_tiredRest',lost+T+'Refuse',said(503,2),tries=1,n=3)
+path('w_tiredOpen',lost+T+'Refuse','Open /\\ '+said(503,3),tries=1,n=1,pause=4)
+path('w_openLonger',lost+'Refuse','Open /\\ '+said(503,2),tries=1,n=1,pause=1)
 path('w_tiredFile',lost+'File Refuse','x.configured="Q" /\\ x.marked=None',tries=1,n=3,extra=Q)
 path('w_tiredRefresh',V+P+'Failure '+T*2+'Forward','Held /\\ ~a.active /\\ x.proofs=1',tries=1,n=3,clients=3,pause=8,mode='long')
 path('w_tiredOld',H+bad+T*5+lost+A+G+'Forward','x.proofs=1 /\\ Usable',tries=1,n=3,clients=3,fixed=True)
@@ -360,7 +377,7 @@ path('w_refund',A+P+'Copy '+Y+'TGS Failure','x.proofs=1',tries=3,n=3)
 fault('copyFree',A+P+'Copy',tries=1)
 fault('refundAll',A+P+'Copy '+Y+'TGS Failure Refuse '+T*6+A+P+'Copy',tries=2,pause=8,n=3)
 fault('shortPause',lost+T*2+A+P,tries=1,n=3)
-fault('shortRetry',A+P+D,tries=1,n=1,full=True,release=False)
+fault('shortRetry',A+P+D,tries=1,n=1)
 fault('editTries',lost+'File '+A+P,tries=1,n=3)
 
 # 3. The proxy no longer waits for an answer, and the attempt goes on or ends at once.
@@ -372,13 +389,13 @@ path('w_quitBoth',U+'Renew '+quiet+P+quiet+G,'x.seq=1 /\\ g.renewed /\\ x.marked
 path('w_quitThenRenew',U+'AS '+quiet+'Renew Renewed Read '+G,'x.seq=2')
 path('w_quitLate',A+P+quiet+'Late Failure Refuse','x.marked=None /\\ x.count=1 /\\ x.proofs=1',tries=3)
 path('w_seek',A+'AS Preauth Read Seek '+T+P+Y,'Usable /\\ t=1')
-case('quit','Compact Admission AS Preauth Proof Accept Reject Read Abandon Late Renew Renewed Decline TGS GrantService RefuseTGT Success Failure Forward Refuse Refresh Seek Tick',clients=2,horizon=6)
-case('quitTries','Compact Admission Proof PrimaryProof Copy Accept Reject Read Abandon Late Failure Refuse File Tick',clients=2,horizon=4,tries=2)
+case('quit','Admission AS Preauth Proof Accept Reject Read Abandon Late Renew Renewed Decline TGS GrantService RefuseTGT Success Failure Forward Refuse Refresh Seek Tick',clients=2,horizon=6)
+case('quitTries','Admission Proof PrimaryProof Copy Accept Reject Read Abandon Late Failure Refuse File Tick',clients=2,horizon=4,tries=2)
 case('fair1quit',cycle+' AS Abandon Late',clients=1,live='P1')
 case('fair2quit',cycle+' AS Abandon Join',live='P2')
 case('fair7quit','Admission Seek Probe Proof Abandon Tick Timeout Refuse Recycle Failure',clients=1,live='P7',tries=1)
 fault('proveAgain',A+P+quiet+P)
-fault('refundLost',A+P+quiet+D+A+P,tries=1,n=3)
+fault('refundLost',A+P+leave+quiet+'Failure '+A+P,tries=1,n=3)
 fault('lateMark',A+P+quiet+'Late')
 fault('lateGrant',A+P+quiet+'Late')
 fault('dawdle',A+ask+T)
@@ -405,6 +422,7 @@ checks = {
     "R16 sent again": "third407 plainAgain",
     "R15 proof limit": "copyFree refundAll shortPause editTries refundLost",
     "R13 false cause": "blame",
+    "R13 wait or act": "hideStop hideName waitAct cryAct noRetry",
     "S10 sent void": "cancel",
     "R12 challenge": "challenge",
     "R9 cooldown": "clock early never",
@@ -435,7 +453,7 @@ checks = {
     "temporal": "dropGrant refuseAll giveUp foreverSpent",
 }
 expected = {'f_'+f: reason for reason,names in checks.items() for f in names.split()}
-expected['trace_legal']=expected['trace_again']=expected['trace_plain']='Unmatched'
+expected['trace_legal']=expected['trace_stopped']=expected['trace_again']=expected['trace_plain']='Unmatched'
 here=Path(__file__).resolve().parent
 jar=Path(os.environ['TLA2TOOLS']).resolve()
 

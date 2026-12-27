@@ -579,15 +579,11 @@ func (r *BreakerRig) run(ctx context.Context, s *Scenario, starts chan struct{})
 	if err := l.write(s.First); err != nil {
 		return void(err)
 	}
-	port, release, err := holdPort()
+	release, err := l.startRelay(holdPort)
 	if err != nil {
 		return void(err)
 	}
 	defer release()
-	l.kdcEnd = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	if err := l.listen(l.kdcEnd); err != nil {
-		return void(err)
-	}
 	defer func() { l.hush() }()
 	defer close(l.done)
 	conf := strings.ReplaceAll(r.conf, r.real, l.kdcEnd)
@@ -695,6 +691,27 @@ func holdPort() (port int, release func(), err error) {
 		return 0, nil, err
 	}
 	return name.(*syscall.SockaddrInet4).Port, release, nil
+}
+
+// A TCP port may already be busy on UDP. Try another pair before
+// publishing the address. After that, a restart must use the same pair.
+func (l *life) startRelay(reserve func() (int, func(), error)) (func(), error) {
+	var err error
+	for range 10 {
+		port, release, e := reserve()
+		if e != nil {
+			return nil, e
+		}
+		l.kdcEnd = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		if err = l.listen(l.kdcEnd); err == nil {
+			return release, nil
+		}
+		release()
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			break
+		}
+	}
+	return nil, err
 }
 
 // listenBoth serves a held port with TCP and with UDP.
@@ -1181,6 +1198,9 @@ const markText = "mark-of-the-kdc"
 // meaning is the name that Breaker.tla has for an answer.
 func meaning(asked, said kdcMessage) string {
 	code := strconv.FormatInt(said.code, 10)
+	if code == "6" || code == "7" || code == "23" {
+		return "named"
+	}
 	switch asked.kind {
 	case "as":
 		if said.kind == "asrep" {

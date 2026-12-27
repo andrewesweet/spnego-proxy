@@ -117,8 +117,12 @@ func abstract(rec *Record, limitF time.Duration) recording {
 		out.far = "dns_error"
 	case "hang":
 		out.far = "ignore"
-	case "badcert", "nottls":
-		out.far = "tls_protocol_error" // the answer names it connection_refused
+	case "badcert":
+		out.far = "tls_certificate_error"
+	case "nottls":
+		out.far = "tls_protocol_error"
+	case "alert":
+		out.far = "tls_alert_received"
 	}
 	evs := rec.Events
 	if sc.Mode == "direct" && sc.Far == "accept" {

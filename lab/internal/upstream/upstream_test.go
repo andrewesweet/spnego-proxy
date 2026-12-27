@@ -91,6 +91,18 @@ func authReq(token, target string) string {
 	return fmt.Sprintf("GET %s HTTP/1.1\r\nHost: any\r\nProxy-Authorization: Negotiate %s\r\n\r\n", target, token)
 }
 
+// The client can read the last byte before the server returns from
+// Write and updates BytesOut. A close after the response follows both.
+func waitForResponseEnd(t *testing.T, c net.Conn, br *bufio.Reader) {
+	t.Helper()
+	if err := c.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := br.ReadByte(); err != io.EOF {
+		t.Fatalf("want EOF after the body, got %q, %v", b, err)
+	}
+}
+
 func TestGETBytesHashAndCounters(t *testing.T) {
 	s := startServer(t)
 	c, br := dial(t, s.Addr)
@@ -108,7 +120,7 @@ func TestGETBytesHashAndCounters(t *testing.T) {
 		t.Fatalf("X-Body-SHA256 = %q, want %q", h["x-body-sha256"], got)
 	}
 
-	sendReq(t, c, "GET /bytes/1024?seed=8 HTTP/1.1\r\nHost: any\r\n\r\n")
+	sendReq(t, c, "GET /bytes/1024?seed=8 HTTP/1.1\r\nHost: any\r\nConnection: close\r\n\r\n")
 	code, h2 := readHead(t, br)
 	if code != 200 {
 		t.Fatalf("second status = %d", code)
@@ -122,6 +134,7 @@ func TestGETBytesHashAndCounters(t *testing.T) {
 		t.Fatal("different seeds produced the same body")
 	}
 
+	waitForResponseEnd(t, c, br)
 	st := s.Stats()
 	if st.Conns != 1 || st.Requests != 2 || st.Connects != 0 {
 		t.Fatalf("counts = %+v", st)
@@ -144,7 +157,7 @@ func TestPOSTHash(t *testing.T) {
 	s := startServer(t)
 	c, br := dial(t, s.Addr)
 	payload := bytes.Repeat([]byte("abc123"), 1000)
-	req := fmt.Sprintf("POST http://any/hash HTTP/1.1\r\nHost: any\r\nProxy-Authorization: Negotiate tok-post\r\nContent-Length: %d\r\n\r\n", len(payload))
+	req := fmt.Sprintf("POST http://any/hash HTTP/1.1\r\nHost: any\r\nProxy-Authorization: Negotiate tok-post\r\nConnection: close\r\nContent-Length: %d\r\n\r\n", len(payload))
 	sendReq(t, c, req+string(payload))
 	code, h := readHead(t, br)
 	if code != 200 {
@@ -155,6 +168,7 @@ func TestPOSTHash(t *testing.T) {
 	if string(body) != hex.EncodeToString(sum[:]) {
 		t.Fatalf("hash body = %q, want %x", body, sum)
 	}
+	waitForResponseEnd(t, c, br)
 	st := s.Stats()
 	if st.BytesIn != int64(len(payload)) || st.BytesOut != 64 {
 		t.Fatalf("bytes in=%d out=%d", st.BytesIn, st.BytesOut)

@@ -20,9 +20,8 @@ import (
 )
 
 // Conformance cases for BREAKER rules in lab/spec/rules/breaker.md that the
-// contract did not test, or tested only partly. Until the next major version
-// a refusal is 502 with error=proxy_internal_error and no Retry-After
-// (lab/spec/DIFFERENCES.md and DECISIONS.md); refusals are checked for that.
+// contract did not test, or tested only partly. Each
+// refusal follows the table of BREAKER-13.
 
 func breakerKadmin(ctx context.Context, k *env.KDC, query string) error {
 	var envList []string
@@ -105,36 +104,12 @@ func breakerMovedAS(ctx context.Context, k *env.KDC, before int, label string) (
 	}
 }
 
-func breakerRefusal(m *Message, up *RecordingUpstream, wantReqs int, label string) error {
-	if err := checkBreakerRefusal(m, label); err != nil {
+func (cc *CaseContext) breakerRefusal(m *Message, up *RecordingUpstream, wantReqs int, label string, status int) error {
+	if err := cc.refused(m, label, status, 0, ""); err != nil {
 		return err
 	}
 	if got := len(up.Requests()); got != wantReqs {
 		return fmt.Errorf("%s: upstream requests %d, want %d", label, got, wantReqs)
-	}
-	return nil
-}
-
-func checkBreakerRefusal(m *Message, label string) error {
-	if m == nil {
-		return fmt.Errorf("%s: no response", label)
-	}
-	if m.StatusCode != 502 {
-		err := fmt.Errorf("%s: status want 502, got %d", label, m.StatusCode)
-		// An upstream success may mean a clock expired during a stall.
-		if m.StatusCode == 200 {
-			return err
-		}
-		return &wireError{err}
-	}
-	if err := checkOwnError(m.Fields, "proxy_internal_error"); err != nil {
-		return wireFailure("%s: %w", label, err)
-	}
-	if len(m.Values("Retry-After")) != 0 {
-		return wireFailure("%s: Retry-After present (%q), want absent", label, m.Joined("Retry-After"))
-	}
-	if len(m.Values("Proxy-Authenticate")) != 0 {
-		return wireFailure("%s: Proxy-Authenticate present on a credential refusal", label)
 	}
 	return nil
 }
@@ -232,7 +207,7 @@ func runRuleBreaker8Refusals(ctx context.Context, cc *CaseContext) error {
 		if err != nil {
 			return err
 		}
-		if err := breakerRefusal(m, up, 0, fmt.Sprintf("failure %d", i)); err != nil {
+		if err := cc.breakerRefusal(m, up, 0, fmt.Sprintf("failure %d", i), 500); err != nil {
 			return err
 		}
 		as, err = breakerWaitASAtLeast(ctx, k, as+1, 2*time.Second)
@@ -256,7 +231,7 @@ func runRuleBreaker8Refusals(ctx context.Context, cc *CaseContext) error {
 		if err != nil {
 			return err
 		}
-		if err := breakerRefusal(m, up, 0, fmt.Sprintf("local refusal %d", i+1)); err != nil {
+		if err := cc.breakerRefusal(m, up, 0, fmt.Sprintf("local refusal %d", i+1), 500); err != nil {
 			return err
 		}
 	}
@@ -334,7 +309,7 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 		}
 		m, err := breakerRequest(ctx, p, label+" first failure")
 		if err == nil {
-			err = breakerRefusal(m, up, 0, label+" first failure")
+			err = cc.breakerRefusal(m, up, 0, label+" first failure", 500)
 		}
 		if err == nil {
 			as, err = breakerWaitASAtLeast(ctx, k, as+1, 2*time.Second)
@@ -358,7 +333,7 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 			m, err = breakerRequest(ctx, p, label+" TGT-only attempt")
 		}
 		if err == nil {
-			err = breakerRefusal(m, up, 0, label+" TGT-only attempt")
+			err = cc.breakerRefusal(m, up, 0, label+" TGT-only attempt", 0)
 		}
 		if err == nil {
 			var as2 int
@@ -383,7 +358,7 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 			// service ticket must be refused locally.
 			m, err = breakerRequest(ctx, p, label+" after TGT-only failure")
 			if err == nil {
-				err = breakerRefusal(m, up, 0, label+" after TGT-only failure")
+				err = cc.breakerRefusal(m, up, 0, label+" after TGT-only failure", 503)
 			}
 			if err == nil {
 				err = breakerUnchangedKDC(ctx, k, as, tgsAfterFail, label+" breaker-open request")
@@ -432,7 +407,7 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 			var m *Message
 			m, taskErr = breakerRequest(ctx, p, label+" failure before")
 			if taskErr == nil {
-				taskErr = breakerRefusal(m, up, 0, label+" failure before")
+				taskErr = cc.breakerRefusal(m, up, 0, label+" failure before", 500)
 			}
 			if taskErr == nil {
 				as, taskErr = breakerWaitASAtLeast(ctx, k, as+1, 2*time.Second)
@@ -465,7 +440,7 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 				var m *Message
 				m, taskErr = breakerRequest(ctx, p, label+" failure after")
 				if taskErr == nil {
-					taskErr = breakerRefusal(m, up, 1, label+" failure after")
+					taskErr = cc.breakerRefusal(m, up, 1, label+" failure after", 500)
 				}
 				if taskErr == nil {
 					_, taskErr = breakerMovedAS(ctx, k, asBefore, label+" failure after")
@@ -510,10 +485,11 @@ func runRuleBreaker8FinalErrors(ctx context.Context, cc *CaseContext) error {
 	type sub struct {
 		label  string
 		kadmin string
+		status int
 	}
 	subs := []sub{
-		{"kdc-error-18", "modprinc -allow_tix"},
-		{"kdc-error-23", "modprinc -pwexpire yesterday"},
+		{"kdc-error-18", "modprinc -allow_tix", 503},
+		{"kdc-error-23", "modprinc -pwexpire yesterday", 500},
 	}
 	const threshold = 2
 	for _, sc := range subs {
@@ -550,7 +526,7 @@ func runRuleBreaker8FinalErrors(ctx context.Context, cc *CaseContext) error {
 			var m *Message
 			m, taskErr = breakerRequest(ctx, p, fmt.Sprintf("%s failure %d", label, i))
 			if taskErr == nil {
-				taskErr = breakerRefusal(m, up, 0, fmt.Sprintf("%s failure %d", label, i))
+				taskErr = cc.breakerRefusal(m, up, 0, fmt.Sprintf("%s failure %d", label, i), sc.status)
 			}
 			if taskErr == nil {
 				as, taskErr = breakerWaitASAtLeast(ctx, k, asBefore+1, 2*time.Second)
@@ -566,7 +542,7 @@ func runRuleBreaker8FinalErrors(ctx context.Context, cc *CaseContext) error {
 			var m *Message
 			m, taskErr = breakerRequest(ctx, p, label+" after N failures")
 			if taskErr == nil {
-				taskErr = breakerRefusal(m, up, 0, label+" after N failures")
+				taskErr = cc.breakerRefusal(m, up, 0, label+" after N failures", 503)
 			}
 			if taskErr == nil {
 				taskErr = breakerUnchangedKDC(ctx, k, max(asNow, as), max(tgsNow, tgs), label+" breaker-open request")
@@ -619,7 +595,7 @@ func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if err := breakerRefusal(m, up, 0, "trip breaker"); err != nil {
+	if err := cc.breakerRefusal(m, up, 0, "trip breaker", 500); err != nil {
 		return err
 	}
 	tEnd := time.Now()
@@ -639,7 +615,7 @@ func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if err := breakerRefusal(m, up, 0, "cool-down refusal"); err != nil {
+	if err := cc.breakerRefusal(m, up, 0, "cool-down refusal", 503); err != nil {
 		return tooEarly(err)
 	}
 	// Event 3: a client that leaves after sending a request, without waiting
@@ -667,7 +643,7 @@ func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if err := breakerRefusal(m, up, 0, "check before the end of C (breaker must still be open)"); err != nil {
+	if err := cc.breakerRefusal(m, up, 0, "check before the end of C (breaker must still be open)", 503); err != nil {
 		return tooEarly(err)
 	}
 	if err := silentKDC(ctx, relay, seen, "cool-down events must not move the breaker"); err != nil {
@@ -726,7 +702,7 @@ func runRuleBreaker9FailedProbe(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if err := breakerRefusal(m, up, 0, "trip breaker"); err != nil {
+	if err := cc.breakerRefusal(m, up, 0, "trip breaker", 500); err != nil {
 		return err
 	}
 	tTrip := time.Now()
@@ -750,7 +726,7 @@ func runRuleBreaker9FailedProbe(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	tProbe := time.Now()
-	if err := breakerRefusal(m, up, 0, "failed probe"); err != nil {
+	if err := cc.breakerRefusal(m, up, 0, "failed probe", 500); err != nil {
 		return err
 	}
 	if seen, err = oneLogin(relay, seen, "failed probe"); err != nil {
@@ -772,7 +748,7 @@ func runRuleBreaker9FailedProbe(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if err := breakerRefusal(m, up, 0, "check after failed probe (breaker must reopen for a new C)"); err != nil {
+	if err := cc.breakerRefusal(m, up, 0, "check after failed probe (breaker must reopen for a new C)", 503); err != nil {
 		return tooEarly(err)
 	}
 	if err := silentKDC(ctx, relay, seen, "check after failed probe"); err != nil {
@@ -921,7 +897,7 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 		if results[i].err != nil {
 			return fmt.Errorf("burst client %d: %w", i+1, results[i].err)
 		}
-		if err := breakerRefusal(results[i].m, up, 0, fmt.Sprintf("burst client %d", i+1)); err != nil {
+		if err := cc.breakerRefusal(results[i].m, up, 0, fmt.Sprintf("burst client %d", i+1), 0); err != nil {
 			return err
 		}
 	}
@@ -946,7 +922,7 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if err := breakerRefusal(m, up, 0, "request with the wrong password after the burst"); err != nil {
+	if err := cc.breakerRefusal(m, up, 0, "request with the wrong password after the burst", 500); err != nil {
 		return err
 	}
 	seen := countKDC(relay)
@@ -957,7 +933,7 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if err := breakerRefusal(m, up, 0, "request with the stopped password"); err != nil {
+	if err := cc.breakerRefusal(m, up, 0, "request with the stopped password", 500); err != nil {
 		return err
 	}
 	if err := silentKDC(ctx, relay, seen, "request with the stopped password"); err != nil {
@@ -981,7 +957,7 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if err := breakerRefusal(m, up, 0, "missing password file"); err != nil {
+	if err := cc.breakerRefusal(m, up, 0, "missing password file", 500); err != nil {
 		return err
 	}
 	if err := silentKDC(ctx, relay, seen, "missing password file"); err != nil {

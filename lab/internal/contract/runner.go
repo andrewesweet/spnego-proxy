@@ -56,9 +56,11 @@ type RunOptions struct {
 
 // CaseContext is handed to coded cases.
 type CaseContext struct {
-	Bin     string
-	KDC     *env.KDC
-	BaseEnv map[string]string
+	answers    *answers
+	executable string // The binary behind a referee wrapper, for process checks.
+	Bin        string
+	KDC        *env.KDC
+	BaseEnv    map[string]string
 }
 
 // CodedCase describes one coded black-box case.
@@ -140,7 +142,7 @@ func RunConform(ctx context.Context, opts RunOptions) (*RunReport, error) {
 		specs = append(specs, spec{
 			id: c.ID, catalogue: c.Catalogue, kind: "coded", parallel: c.Parallel,
 			run: func(ctx context.Context) error {
-				return c.Run(ctx, &CaseContext{Bin: opts.Binary, KDC: sharedKDC, BaseEnv: opts.BaseEnv})
+				return c.run(ctx, &CaseContext{Bin: opts.Binary, KDC: sharedKDC, BaseEnv: opts.BaseEnv})
 			},
 		})
 	}

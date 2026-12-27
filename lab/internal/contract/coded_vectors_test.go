@@ -440,3 +440,23 @@ func TestVectorUpstreamServesReusedConnectionAcrossRows(t *testing.T) {
 		t.Fatalf("second reused row failed: %v", err)
 	}
 }
+
+func TestCredentialStatusParameters(t *testing.T) {
+	const want = "proxy_configuration_error"
+	for _, tc := range []struct {
+		fields string
+		valid  bool
+	}{
+		{"details=public; error=" + want, true},
+		{"error=" + want + `; details="public"`, true},
+		{"details=public", false},
+		{`error="proxy_configuration_error"`, false},
+		{"details=public; error=proxy_internal_error", false},
+		{"received-status=407; error=" + want, false},
+	} {
+		err := validateProxyStatusValue("spnego-proxy; "+tc.fields, want)
+		if (err == nil) != tc.valid {
+			t.Errorf("%s: got %v", tc.fields, err)
+		}
+	}
+}

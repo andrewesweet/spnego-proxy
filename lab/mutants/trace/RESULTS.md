@@ -9,7 +9,51 @@ The last change before those measurements could only take one kind of report awa
 it, all runs of `traceref` without a fault and every tunnel run that had such a report were made again. The
 other tunnel runs are from one commit earlier.
 
-## Independent check
+## Major version
+
+The lab at `8dc90ef` ran the plain reference and the nine variants in
+the original table, plus these five, on seed 49384721 with `-known none`.
+All 2,826 tunnel scenarios and 812 breaker lives passed. None was
+undecided. The contract referee checks the extra choices that a generated
+scenario does not force, such as what a waiting client gets at a signal.
+The runs used the host network. No allowance was made for an old 502,
+a general TLS error or silence at a full listener.
+
+| Variant | Area | Choice |
+| --- | --- | --- |
+| `tls-details` | tunnel | Names the alert in another parameter. |
+| `tls-choices` | tunnel | Calls an early close_notify an alert and an unreadable certificate a certificate error. |
+| `full-empty` | tunnel | Sends an empty 503 when full. |
+| `full-stop` | tunnel | Refuses waiting clients on shutdown. |
+| `retry-details` | breaker | Adds a public parameter to the refusal. |
+
+The fault runs used seed 1, except for the name lookup in scenario 97
+of seed 49384721. They checked 84 pairs of a fault and an area, including
+`decline` in both areas. The short trials caught 81 of 83 pairs. The
+lookup caught `dns-as-tcp` separately. Four tries of scenario 13 missed
+`end-early`. The full seed caught it in 21 scenarios with four undecided.
+The first 36 breaker lives missed `setup-kills`. The full seed caught
+it twice. This is evidence that each fault can be found. It gives no
+lower bound on how often a race will show up.
+
+| New fault | Seed 1 scenario unless marked | Rule |
+| --- | --- | --- |
+| `full-early`, `full-late`, `full-type`, `full-retry`, `full-close` | 310 | TUNNEL-19 |
+| `tls-no-alert`, `tls-no-cert`, `tls-as-tcp` | 311, 312, 313 respectively | TUNNEL-6 |
+| `dns-as-tcp` | 49384721/97 | TUNNEL-6 |
+| `old-credential`, `retry-after` (now a zero wait) | 0 | BREAKER-13 |
+| `hide-login-name`, `hide-name`, `no-retry`, `short-retry`, `wrong-wait` | 2 | BREAKER-13 |
+| `hide-stop`, `wait-config` | 8 | BREAKER-13 |
+
+Earlier checks rejected a correct 503 timed from acceptance and four
+correct recordings of a copied proof. The new checks time W from the
+connection interval and retain the cause of a pending refusal in TLC.
+The four saved recordings passed in both timing windows. A refusal 100 ms
+after a failure could also name a wait of 99 s with C set to 2 s. The
+timing tolerance now admits only a row possible on either side of the
+change. The case with 99 s fails.
+
+## Independent check before the major version
 
 At `d1a97bf`, with `-known none`, the reference passed both areas on seeds 583017 and 810719.
 Each of the nine variants below passed one of those seeds in its area. All 2,500 scenarios ran

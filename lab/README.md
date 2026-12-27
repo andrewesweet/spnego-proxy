@@ -75,10 +75,11 @@ final race, so that no contestant can be tuned to them. The report names the var
 `lab trace -c NAME | -bin PATH [-area tunnel|breaker] [-seed N] [-count N] [-replay FILE]` drives a
 proxy as a black box and records its sockets: client, upstream proxy, target, every message to the KDC,
 and the `tunnel closed` lines on stderr. The scenarios come from the seed and hold only what an
-environment can do. A normal run has 310 scenarios for `tunnel` (`spec/rules/tunnel.md`) and 116 for
+environment can do. A normal run has 314 scenarios for `tunnel` (`spec/rules/tunnel.md`) and 116 for
 `breaker` (`spec/rules/breaker.md`). After the first 300 or 100 random draws it adds cut refusals,
-proofs across a password change and challenged CONNECTs that need a held ticket. Longer runs resume
-the random draws. It takes 30 to 75 s, and up to 70 s more to shorten what it rejects
+a full listener, three TLS failures, proofs across a password change and challenged CONNECTs that
+need a held ticket. Longer runs resume the random draws. Allow several minutes on a shared machine,
+plus time to shorten what it rejects
 (`-no-shrink` leaves that out). It needs `TLA2TOOLS`, the path of tla2tools.jar 1.7.4, and `java` on the
 path or in `JAVA`.
 
@@ -86,7 +87,9 @@ Two layers judge each record:
 
 - **order**: TLC looks for a behaviour of `Tunnel.tla` or `Breaker.tla` that explains the record, with
   the hidden steps of the proxy between the visible ones (`spec/model/TunnelTrace.tla`,
-  `BreakerTrace.tla`). Each batch carries a record that must be explained and one that must not.
+  `BreakerTrace.tla`). For the breaker the first pass checks order alone. The second checks the
+  applicable status and remaining wait. A 502 in place of a 500 or 503 cannot hide an extra login.
+  Each batch carries a record that must be explained and one that must not.
 - **limits**: Go code checks times and what has to happen in the end, so that a proxy that does nothing
   fails. Bytes that sit in the kernel are counted from outside with `tcp_info`.
 
@@ -98,8 +101,8 @@ Two layers judge each record:
 | 3 | more than 5 % undecided: the time lies in the margin that the rule leaves, or the lab stalled |
 
 What must happen at once is accepted within 1 s, the tolerance of the rules, and rejected after 1.2 s.
-Between them a run is undecided. A limit may end up to 1 s early or late, too. So the lab sets limits well
-above that: R 2.5 s, T 3 s, C 2 s, D 3 s, S 4 s, and 2 s for the breaker. The report counts how many scenarios reached each interesting state. A
+Between them a run is undecided. Most limits may end up to 1 s early or late. A full proxy has
+to wait at least W (3 s) and may be up to 1 s late. The other limits are R 2.5 s, T 3 s, C 2 s, D 3 s, S 4 s, and 2 s for the breaker. The report counts how many scenarios reached each interesting state. A
 zero there means that the run says nothing about it.
 
 ### Known differences
@@ -203,8 +206,8 @@ It prints each wrong verdict and a line with the counts.
 | 2 | the tool failed, or the table does not match the faults and variants of `traceref` |
 | 4 | no wrong verdict, but at least one case lacked enough evidence |
 
-The table has 1,406 verdicts on 118 proxies. The reference proxy and its 15 variants each face
-75 cases. Another 206 pairs check how the cases judge planted faults. See the
+The table has 2,248 verdicts on 149 proxies. The reference proxy and its 20 variants each face
+94 cases. Another 274 pairs check how the cases judge planted faults. See the
 [review of the verdicts](contract/REFEREE.md) for the runs, the limits of the evidence and the
 cost of adding more cases.
 
@@ -214,9 +217,9 @@ table first, and see `lab referee` call the old verdict wrong. A freedom that a 
 a fault.
 
 The table has the coded cases for `FEAT-RULE-*` and the older ones for the login, the breaker and their
-error bodies. It leaves out the declarative cases and those about forwarding, limits, TLS modes and the
-command line, because `traceref` does not have those features. So `tunnel-4-fresh-connect-connection` is
-not judged: it demands a `Via` header.
+error bodies. It also checks the certificate name and refusal of TLS 1.1. The declarative cases,
+forwarding, other limits, TLS configuration and the command line remain outside the table. For example,
+`tunnel-4-fresh-connect-connection` demands a `Via` header that `traceref` does not supply.
 
 ## Windows host sampler
 

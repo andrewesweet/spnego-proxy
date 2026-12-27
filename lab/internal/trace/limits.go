@@ -30,34 +30,35 @@ type Finding struct {
 
 // timeline is a record sorted by meaning.
 type timeline struct {
-	sc       *Scenario
-	now      time.Duration
-	connect  time.Duration
-	came     time.Duration // the CONNECT was sent, or a place was given back
-	asks     []Event
-	conns    map[string]time.Duration
-	replies  []Event // reply, rest, body, bodyend, and the ends of the far side
-	head     *Event
-	heads    []Event
-	send     map[string][]Event
-	arr      map[string][]Event
-	fin      map[string]time.Duration
-	rst      map[string]time.Duration // by connection
-	seenEnd  map[string]Event         // by connection, end or reset
-	gone     map[string]time.Duration
-	resumed  map[string]time.Duration // last resume, by connection
-	paused   map[string]bool          // still not reading at the end
-	pausedAt map[string]time.Duration
-	probes   []Event
-	whole    *Event
-	signal   time.Duration
-	exit     time.Duration
-	bad      []Event
-	full     time.Duration // the CONNECT was sent, but K others were served
-	logs     []Event
-	tcp      map[string]Event // by connection, at its reset
-	took     []Event
-	over     time.Duration // the process has ended after the exchange
+	sc        *Scenario
+	now       time.Duration
+	connect   time.Duration
+	came      time.Duration // the CONNECT was sent, or a place was given back
+	asks      []Event
+	conns     map[string]time.Duration
+	replies   []Event // reply, rest, body, bodyend, and the ends of the far side
+	head      *Event
+	heads     []Event
+	send      map[string][]Event
+	arr       map[string][]Event
+	fin       map[string]time.Duration
+	rst       map[string]time.Duration // by connection
+	seenEnd   map[string]Event         // by connection, end or reset
+	gone      map[string]time.Duration
+	resumed   map[string]time.Duration // last resume, by connection
+	paused    map[string]bool          // still not reading at the end
+	pausedAt  map[string]time.Duration
+	probes    []Event
+	whole     *Event
+	signal    time.Duration
+	exit      time.Duration
+	bad       []Event
+	dialStart time.Duration // lower bound on the start of W
+	full      time.Duration // the CONNECT was sent, but K others were served
+	logs      []Event
+	tcp       map[string]Event // by connection, at its reset
+	took      []Event
+	over      time.Duration // the process has ended after the exchange
 }
 
 func newTimeline(rec *Record, now time.Duration) *timeline {
@@ -117,6 +118,10 @@ func newTimeline(rec *Record, now time.Duration) *timeline {
 			tl.exit = e.T
 		case EvFull:
 			tl.full = e.T
+			tl.dialStart = e.T0
+			if tl.dialStart == 0 {
+				tl.dialStart = e.T
+			}
 		case EvLog:
 			tl.logs = append(tl.logs, e)
 		case EvTCP:
@@ -351,6 +356,9 @@ func Limits(rec *Record, now, limitF time.Duration) []Finding {
 		}
 		add(Finding{Rule: rule, Verdict: Rejected, At: e.T, Text: fmt.Sprintf("a byte that does not belong there at %d: %.80q", e.Off, e.Text)})
 	}
+	if tl.sc.Full {
+		return append(out, tl.fullListener(limitF)...)
+	}
 	if tl.full != 0 {
 		out = append(out, tl.crowd()...)
 	}
@@ -451,7 +459,11 @@ func (tl *timeline) answer() []Finding {
 		return one("TUNNEL-2", "a CONNECT that declares content is refused", tl.connect, false)
 	}
 	switch tl.sc.Far {
-	case "refuse", "nxdomain", "badcert", "nottls":
+	case "nxdomain":
+		// A negative DNS answer can take the whole dial budget. Its
+		// arrival at the proxy is not observable at the client.
+		return append(one("TUNNEL-6", "the name lookup ends by C", tl.connect+LimitC, false), early("TUNNEL-6", "dns_timeout", tl.connect+LimitC)...)
+	case "refuse", "badcert", "nottls", "alert":
 		return one("TUNNEL-6", "a far side that cannot be reached leads to a refusal at once", tl.connect, false)
 	case "ignore", "hang":
 		return append(one("TUNNEL-6", "a connection attempt that hangs is given up after C", tl.connect+LimitC, true),
@@ -1266,4 +1278,49 @@ func (tl *timeline) origin(h head, at time.Duration) []Finding {
 		return bad("TUNNEL-9", "", fmt.Sprintf("the last member of Proxy-Status names %q as the proxy", name))
 	}
 	return nil
+}
+
+// A full listener has no free place throughout W. The only permitted
+// answer is the proxy's own 503. No exchange may start in the meantime.
+func (tl *timeline) fullListener(limitF time.Duration) []Finding {
+	var out []Finding
+	bad := func(at time.Duration, text string) {
+		out = append(out, Finding{Rule: "TUNNEL-19", At: at, Text: text, Verdict: Rejected})
+	}
+	if tl.full == 0 {
+		bad(tl.now, "no waiting client recorded")
+		return out
+	}
+	if t := tl.conns["f1"]; t != 0 {
+		bad(t, "contact before a place was free")
+	}
+	due := tl.full + 3*time.Second
+	if tl.head == nil {
+		if tl.now <= due+time.Second && tl.seenEnd["c"].T == 0 {
+			return append(out, Finding{Rule: "TUNNEL-19", Verdict: Waiting})
+		}
+		bad(due, "missing or late 503 after W")
+		return out
+	}
+	h := parseHead(tl.head.Text)
+	if tl.head.T < tl.dialStart+3*time.Second {
+		bad(tl.head.T, "refusal before W")
+	}
+	if tl.head.T > due+time.Second {
+		bad(tl.head.T, "late refusal after W")
+	}
+	closes := false
+	for _, field := range h.fields.Values("Connection") {
+		for option := range strings.SplitSeq(field, ",") {
+			closes = closes || strings.EqualFold(strings.TrimSpace(option), "close")
+		}
+	}
+	if h.status != 503 || h.proxyStatus().cause != "proxy_internal_response" || !closes || len(h.fields.Values("Retry-After")) != 0 {
+		bad(tl.head.T, "want 503 proxy_internal_response, Connection close and no Retry-After")
+	}
+	out = append(out, tl.fields()...)
+	if !tl.open() {
+		out = append(out, tl.refusal(limitF)...)
+	}
+	return append(out, tl.log()...)
 }

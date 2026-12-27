@@ -13,13 +13,18 @@
     "errors-breaker-open-body",
     "errors-credential-body",
     "errors-negotiation-body",
-    "tunnel-4-get-connect-tokens"
+    "tunnel-4-get-connect-tokens",
+    "tls-bad-name",
+    "tls-bad-name-mapping",
+    "tls-below-1-2-refused"
   ],
   "not_applicable": {},
   "variants": {
     "": {},
     "dial-first": {},
     "early-retire": {},
+    "full-empty": {},
+    "full-stop": {},
     "host-upper": {},
     "late-log": {},
     "later-log": {},
@@ -29,9 +34,12 @@
     "proof-copy": {},
     "proof-first": {},
     "quick-refresh": {},
+    "retry-details": {},
     "short-kdc": {},
     "slow-kdc": {},
     "slow-relay": {},
+    "tls-choices": {},
+    "tls-details": {},
     "udp-copy": {}
   },
   "faults": {
@@ -103,6 +111,12 @@
       "rule-promise-tunnel-6-setup-timeout",
       "rule-promise-tunnel-7-challenge-retry"
     ],
+    "dns-as-tcp": [
+      "rule-tunnel-6-dns-error"
+    ],
+    "dns-slow-tcp": [
+      "rule-tunnel-6-dns-timeout"
+    ],
     "drop-members": [
       "rule-promise-tunnel-9-passed-refusal"
     ],
@@ -151,6 +165,42 @@
       "rule-breaker-15-flag-defaults",
       "rule-breaker-15-flag-range"
     ],
+    "full-allow": [
+      "rule-places-deny"
+    ],
+    "full-close": [
+      "rule-places-wait"
+    ],
+    "full-drain": [
+      "rule-places-wait"
+    ],
+    "full-early": [
+      "rule-places-wait"
+    ],
+    "full-extra": [
+      "rule-places-queue"
+    ],
+    "full-head": [
+      "rule-places-wait"
+    ],
+    "full-late": [
+      "rule-places-wait"
+    ],
+    "full-next": [
+      "rule-places-queue"
+    ],
+    "full-retry": [
+      "rule-places-wait"
+    ],
+    "full-silent": [
+      "rule-places-wait"
+    ],
+    "full-stop-early": [
+      "rule-places-signal"
+    ],
+    "full-type": [
+      "rule-places-wait"
+    ],
     "half-free": [
       "rule-promise-tunnel-19-max-conns-half"
     ],
@@ -160,6 +210,29 @@
     ],
     "half-refresh": [
       "rule-breaker-16-refresh-limit"
+    ],
+    "hide-login-name": [
+      "rule-breaker-8-final-errors",
+      "rule-breaker-13-final-error"
+    ],
+    "hide-name": [
+      "errors-negotiation-body",
+      "rule-breaker-13-final-error"
+    ],
+    "hide-stop": [
+      "auth-credential-body",
+      "auth-lockout-corrected-file",
+      "auth-lockout-logs",
+      "auth-non-preauth-retried",
+      "breaker-concurrent-burst",
+      "breaker-open",
+      "breaker-probe",
+      "breaker-probe-concurrent",
+      "errors-credential-body",
+      "rule-breaker-13-longest-wait",
+      "rule-breaker-15-tries-off",
+      "rule-breaker-8-refusals-count",
+      "rule-breaker-8-success-clears"
     ],
     "hoard": [
       "rule-promise-tunnel-16-blocked"
@@ -279,6 +352,14 @@
       "rule-breaker-6-declined-renewal",
       "rule-breaker-6-refresh-early"
     ],
+    "no-retry": [
+      "breaker-open",
+      "errors-breaker-open-body",
+      "rule-breaker-13-final-error",
+      "rule-breaker-13-longest-wait",
+      "rule-breaker-2-silent-deadline",
+      "rule-breaker-8-unreached"
+    ],
     "no-setup": [
       "rule-promise-tunnel-6-setup-timeout"
     ],
@@ -295,6 +376,22 @@
       "rule-tunnel-19-agreement-bad-cl",
       "rule-tunnel-22-interim-103",
       "rule-tunnel-23-late-client-data-tls12"
+    ],
+    "old-credential": [
+      "auth-credential-body",
+      "auth-lockout-corrected-file",
+      "auth-lockout-logs",
+      "auth-non-preauth-retried",
+      "breaker-concurrent-burst",
+      "breaker-open",
+      "breaker-probe",
+      "breaker-probe-concurrent",
+      "errors-credential-body",
+      "rule-breaker-13-longest-wait",
+      "rule-breaker-15-tries-off",
+      "rule-breaker-2-burst-rejected",
+      "rule-breaker-8-refusals-count",
+      "rule-breaker-8-success-clears"
     ],
     "old-service": [
       "rule-breaker-16-post-407",
@@ -377,22 +474,15 @@
       "rule-promise-tunnel-7-challenge-retry"
     ],
     "retry-after": [
-      "auth-credential-body",
-      "auth-lockout-corrected-file",
-      "auth-lockout-logs",
-      "auth-non-preauth-retried",
-      "breaker-concurrent-burst",
       "breaker-open",
-      "breaker-probe",
-      "breaker-probe-concurrent",
       "errors-breaker-open-body",
-      "errors-credential-body",
-      "errors-negotiation-body",
-      "rule-breaker-15-tries-off",
-      "rule-breaker-2-burst-rejected",
-      "rule-breaker-8-refusals-count",
-      "rule-breaker-8-success-clears",
+      "rule-breaker-13-final-error",
+      "rule-breaker-13-longest-wait",
+      "rule-breaker-2-silent-deadline",
       "rule-breaker-8-unreached"
+    ],
+    "route-as-tcp": [
+      "rule-tunnel-6-route-unroutable"
     ],
     "same-authenticator": [
       "auth-cached-ticket-reuse",
@@ -426,6 +516,9 @@
       "rule-breaker-15-alternating-pause",
       "rule-breaker-15-lost-answers"
     ],
+    "short-retry": [
+      "rule-breaker-13-longest-wait"
+    ],
     "skip-way": [
       "rule-breaker-6-declined-renewal"
     ],
@@ -436,11 +529,46 @@
       "rule-promise-tunnel-17-drain-reset",
       "rule-tunnel-17-stop-connect"
     ],
+    "tls-as-tcp": [
+      "rule-tunnel-6-tls-choices",
+      "rule-tunnel-6-tls-protocol-connect",
+      "rule-tunnel-6-tls-protocol-http",
+      "tls-bad-name",
+      "tls-bad-name-mapping",
+      "tls-below-1-2-refused"
+    ],
+    "tls-no-alert": [
+      "rule-tunnel-6-tls-alert-connect",
+      "rule-tunnel-6-tls-alert-http"
+    ],
+    "tls-no-cert": [
+      "rule-tunnel-6-tls-cert-connect",
+      "rule-tunnel-6-tls-cert-http"
+    ],
     "unreached": [
       "rule-breaker-8-unreached"
     ],
+    "wait-config": [
+      "auth-credential-body",
+      "auth-lockout-corrected-file",
+      "auth-lockout-logs",
+      "auth-non-preauth-retried",
+      "breaker-concurrent-burst",
+      "breaker-open",
+      "breaker-probe",
+      "breaker-probe-concurrent",
+      "errors-credential-body",
+      "rule-breaker-13-longest-wait",
+      "rule-breaker-15-tries-off",
+      "rule-breaker-2-burst-rejected",
+      "rule-breaker-8-refusals-count",
+      "rule-breaker-8-success-clears"
+    ],
     "wrong-reason": [
       "rule-promise-tunnel-20-log-line"
+    ],
+    "wrong-wait": [
+      "rule-breaker-13-longest-wait"
     ],
     "zero-drain": [
       "rule-promise-tunnel-17-drain-reset"

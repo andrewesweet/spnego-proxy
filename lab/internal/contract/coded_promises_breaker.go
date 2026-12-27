@@ -64,22 +64,6 @@ func promiseRelayProofs(ctx context.Context, relay *env.KDCProxy, label string) 
 	return relay.ProofRequests(), nil
 }
 
-func promiseCheckUsedUpRefusal(m *Message, label string) error {
-	if m == nil {
-		return fmt.Errorf("%s: no response", label)
-	}
-	if m.StatusCode != 502 {
-		return fmt.Errorf("%s: status want 502 for used-up proofs, got %d %q", label, m.StatusCode, string(m.Body))
-	}
-	if err := checkOwnError(m.Fields, "proxy_internal_error"); err != nil {
-		return fmt.Errorf("%s: %w", label, err)
-	}
-	if len(m.Values("Retry-After")) != 0 {
-		return fmt.Errorf("%s: Retry-After present (%q), want absent", label, m.Joined("Retry-After"))
-	}
-	return nil
-}
-
 func promiseCheck407Refusal(m *Message, label string) error {
 	if m == nil {
 		return fmt.Errorf("%s: no response", label)
@@ -244,7 +228,7 @@ func runPromiseBreaker2BurstRejected(ctx context.Context, cc *CaseContext) error
 		if results[i].er != nil {
 			return fmt.Errorf("request %d: %w", i+1, results[i].er)
 		}
-		if err := breakerRefusal(results[i].m, up, 0, fmt.Sprintf("burst request %d", i+1)); err != nil {
+		if err := cc.breakerRefusal(results[i].m, up, 0, fmt.Sprintf("burst request %d", i+1), 0); err != nil {
 			return err
 		}
 		if minAt.IsZero() || results[i].at.Before(minAt) {
@@ -350,7 +334,7 @@ func runPromiseBreaker2SilentDeadline(ctx context.Context, cc *CaseContext) erro
 		if results[i].er != nil {
 			return fmt.Errorf("%s: %w", label, results[i].er)
 		}
-		if err := breakerRefusal(results[i].m, up, 0, label); err != nil {
+		if err := cc.breakerRefusal(results[i].m, up, 0, label, 503); err != nil {
 			return err
 		}
 		answered := results[i].at.Sub(results[i].start)
@@ -414,7 +398,7 @@ func breakerClientLeaves(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("client that stays: %w", err)
 	}
 	if m.StatusCode != 200 {
-		if err := breakerRefusal(m, up, 0, "client that stays"); err != nil {
+		if err := cc.breakerRefusal(m, up, 0, "client that stays", 503); err != nil {
 			return err
 		}
 		return notMeasured("the proxy does not wait %s for an answer of the KDC: status %d", delay, m.StatusCode)
@@ -484,7 +468,7 @@ func breakerClientLeaves(ctx context.Context, cc *CaseContext) error {
 		}
 	}
 	if m.StatusCode != 200 {
-		if err := checkBreakerRefusal(m, "the next request"); err != nil {
+		if err := cc.refused(m, "the next request", 0, 0, ""); err != nil {
 			return err
 		}
 		if found != 0 {
@@ -524,7 +508,7 @@ func breakerOneProof(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return fmt.Errorf("request with a lost answer: %w", err)
 	}
-	if err := breakerRefusal(m, up, 0, "request with a lost answer"); err != nil {
+	if err := cc.breakerRefusal(m, up, 0, "request with a lost answer", 503); err != nil {
 		return err
 	}
 	// Keep observing past the one-second tolerance. A new login after
@@ -589,7 +573,7 @@ func runPromiseBreaker15Alternating(ctx context.Context, cc *CaseContext) error 
 		if err != nil {
 			return fmt.Errorf("alternating request %d: %w", i+1, err)
 		}
-		if err := promiseCheckUsedUpRefusal(m, fmt.Sprintf("alternating request %d", i+1)); err != nil {
+		if err := cc.refused(m, fmt.Sprintf("alternating request %d", i+1), 0, 0, ""); err != nil {
 			return err
 		}
 		if got := len(up.Requests()); got != 0 {
@@ -630,7 +614,7 @@ func runPromiseBreaker15Alternating(ctx context.Context, cc *CaseContext) error 
 	proofTooEarly := provablyEarlyAt(earlyLimit, relay.LastProof)
 	// Immediately after the counted sendings, no proof may reach the KDC
 	// whatever the file holds: wrong values and the right one alike.
-	checks := []string{"wrong-alt-c\n", k.Password + "\n", "wrong-alt-d\n", "wrong-alt-a\n"}
+	checks := []string{"wrong-alt-c\n", k.Password + "\n", "wrong-alt-d\n", "wrong-alt-e\n"}
 	for i, value := range checks {
 		if err := promiseWritePassword(pw, value); err != nil {
 			return err
@@ -639,7 +623,7 @@ func runPromiseBreaker15Alternating(ctx context.Context, cc *CaseContext) error 
 		if err != nil {
 			return fmt.Errorf("pause request %d: %w", i+1, err)
 		}
-		if err := promiseCheckUsedUpRefusal(m, fmt.Sprintf("pause request %d", i+1)); err != nil {
+		if err := cc.refused(m, fmt.Sprintf("pause request %d", i+1), 503, time.Until(lastRaiseEnd.Add(pause)), ""); err != nil {
 			return tooEarly(err)
 		}
 		if len(up.Requests()) != 0 {
@@ -668,7 +652,7 @@ func runPromiseBreaker15Alternating(ctx context.Context, cc *CaseContext) error 
 	if err != nil {
 		return fmt.Errorf("near-end pause request: %w", err)
 	}
-	if err := promiseCheckUsedUpRefusal(m, "near-end pause request"); err != nil {
+	if err := cc.refused(m, "near-end pause request", 503, time.Until(lastRaiseEnd.Add(pause)), ""); err != nil {
 		return tooEarly(err)
 	}
 	proofsProbe, err := promiseRelayProofs(ctx, relay, "near-end pause request")
@@ -747,7 +731,7 @@ func runPromiseBreaker15LostAnswers(ctx context.Context, cc *CaseContext) error 
 	if err != nil {
 		return fmt.Errorf("lost-answer request: %w", err)
 	}
-	if err := promiseCheckUsedUpRefusal(m, "lost-answer request"); err != nil {
+	if err := cc.refused(m, "lost-answer request", 503, pause, ""); err != nil {
 		return err
 	}
 	if elapsed := tEnd.Sub(tStart); elapsed > promiseL+time.Second {
@@ -785,7 +769,7 @@ func runPromiseBreaker15LostAnswers(ctx context.Context, cc *CaseContext) error 
 		if err != nil {
 			return fmt.Errorf("lost-answer pause request %d: %w", i+1, err)
 		}
-		if err := promiseCheckUsedUpRefusal(m, fmt.Sprintf("lost-answer pause request %d", i+1)); err != nil {
+		if err := cc.refused(m, fmt.Sprintf("lost-answer pause request %d", i+1), 503, time.Until(tEnd.Add(pause)), ""); err != nil {
 			return err
 		}
 		nowProofs, err := promiseRelayProofs(ctx, relay, fmt.Sprintf("lost-answer pause request %d", i+1))
@@ -810,7 +794,7 @@ func runPromiseBreaker15LostAnswers(ctx context.Context, cc *CaseContext) error 
 	if err != nil {
 		return fmt.Errorf("lost-answer near-end request: %w", err)
 	}
-	if err := promiseCheckUsedUpRefusal(m, "lost-answer near-end request"); err != nil {
+	if err := cc.refused(m, "lost-answer near-end request", 503, time.Until(tEnd.Add(pause)), ""); err != nil {
 		return err
 	}
 	probeProofs, err := promiseRelayProofs(ctx, relay, "lost-answer near-end request")
@@ -890,7 +874,7 @@ func runPromiseBreaker15AcceptedRefund(ctx context.Context, cc *CaseContext) err
 	if err != nil {
 		return fmt.Errorf("accepted-proof request: %w", err)
 	}
-	if err := promiseCheckUsedUpRefusal(m, "accepted-proof request"); err != nil {
+	if err := cc.refused(m, "accepted-proof request", 0, 0, ""); err != nil {
 		return err
 	}
 	if relay.ASGranted() < 1 {
@@ -929,7 +913,7 @@ func runPromiseBreaker15AcceptedRefund(ctx context.Context, cc *CaseContext) err
 		if err != nil {
 			return fmt.Errorf("post-accept wrong request %d: %w", i+1, err)
 		}
-		if err := promiseCheckUsedUpRefusal(m, fmt.Sprintf("post-accept wrong request %d", i+1)); err != nil {
+		if err := cc.refused(m, fmt.Sprintf("post-accept wrong request %d", i+1), 0, 0, ""); err != nil {
 			return err
 		}
 		if len(up.Requests()) != 0 {
@@ -940,6 +924,11 @@ func runPromiseBreaker15AcceptedRefund(ctx context.Context, cc *CaseContext) err
 			return err
 		}
 		delta := cur - prev
+		if delta == 0 {
+			cc.note("used up after accepted proof", checkRow(m, 503, 0, ""))
+		} else {
+			cc.note("rejection after accepted proof", checkRow(m, 500, 0, ""))
+		}
 		prev = cur
 		if delta > 0 {
 			total += delta
@@ -1004,7 +993,7 @@ func runPromiseBreaker15TriesOff(ctx context.Context, cc *CaseContext) error {
 		if err != nil {
 			return fmt.Errorf("tries-off request %d: %w", i+1, err)
 		}
-		if err := promiseCheckUsedUpRefusal(m, fmt.Sprintf("tries-off request %d", i+1)); err != nil {
+		if err := cc.refused(m, fmt.Sprintf("tries-off request %d", i+1), 500, 0, ""); err != nil {
 			return err
 		}
 		after, err := promiseRelayProofs(ctx, relay, fmt.Sprintf("tries-off request %d", i+1))
@@ -1402,7 +1391,7 @@ func runPromiseBreaker6RefreshEarly(ctx context.Context, cc *CaseContext) error 
 		if m, last, err = promiseRequest(s.p.Addr, testGET, 10*time.Second); err != nil {
 			return fmt.Errorf("TGT-only first request: %w", err)
 		}
-		if err := breakerRefusal(m, s.up, 0, "TGT-only first request"); err != nil {
+		if err := cc.breakerRefusal(m, s.up, 0, "TGT-only first request", 0); err != nil {
 			return err
 		}
 		if promiseGranted(relay).tgts == before.tgts {
@@ -1631,7 +1620,7 @@ func runPromiseBreaker8MissingFile(ctx context.Context, cc *CaseContext) error {
 		if err != nil {
 			return fmt.Errorf("missing-file request %d: %w", i+1, err)
 		}
-		if err := breakerRefusal(m, up, 0, fmt.Sprintf("missing-file request %d", i+1)); err != nil {
+		if err := cc.breakerRefusal(m, up, 0, fmt.Sprintf("missing-file request %d", i+1), 500); err != nil {
 			return err
 		}
 	}
@@ -1952,7 +1941,7 @@ func breakerUnreached(ctx context.Context, cc *CaseContext, threshold string) er
 	if err != nil {
 		return fmt.Errorf("no KDC at the port: %w", err)
 	}
-	if err := breakerRefusal(m, up, 0, "no KDC at the port"); err != nil {
+	if err := cc.breakerRefusal(m, up, 0, "no KDC at the port", 503); err != nil {
 		return err
 	}
 	release()
@@ -1976,7 +1965,7 @@ func breakerUnreached(ctx context.Context, cc *CaseContext, threshold string) er
 		// alone cannot prove it opened. The KDC may still be unreachable
 		// to the library even though the lab has restored its port.
 		if m.StatusCode != 200 {
-			if err := breakerRefusal(m, up, 0, "next request"); err != nil {
+			if err := cc.breakerRefusal(m, up, 0, "next request", 503); err != nil {
 				return err
 			}
 			if string(m.Body) == breakerErrBody {
@@ -1988,7 +1977,7 @@ func breakerUnreached(ctx context.Context, cc *CaseContext, threshold string) er
 	}
 	// BREAKER-12 permits opening the connection before obtaining a token.
 	// Neither request may have reached the upstream.
-	if err := breakerRefusal(m, up, 0, "next request, KDC there again"); err != nil {
+	if err := cc.breakerRefusal(m, up, 0, "next request, KDC there again", 503); err != nil {
 		return err
 	}
 	return silentKDC(ctx, relay, kdcCount{}, "a KDC that nobody reached must open the breaker too")
@@ -2135,7 +2124,7 @@ func init() {
 	})
 	registerCoded(CodedCase{
 		ID: "rule-breaker-15-alternating-pause", Catalogue: "FEAT-RULE-31", Parallel: true,
-		Catches: "sends more proofs than -password-tries with alternating wrong values, keeps sending proofs during -password-pause, or keeps refusing after it; wrong 502/Proxy-Status/Retry-After",
+		Catches: "sends more proofs than -password-tries with alternating wrong values, keeps sending proofs during -password-pause, or keeps refusing after it; wrong refusal or Retry-After",
 		Run:     runPromiseBreaker15Alternating,
 	})
 	registerCoded(CodedCase{

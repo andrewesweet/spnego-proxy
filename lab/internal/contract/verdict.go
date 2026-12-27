@@ -200,7 +200,7 @@ func FindCase(id string) (CodedCase, bool) {
 
 // Judge runs one coded case against a proxy, as RunConform does.
 func (c CodedCase) Judge(ctx context.Context, cc *CaseContext) CaseResult {
-	res := judge(ctx, func(ctx context.Context) error { return c.Run(ctx, cc) })
+	res := judge(ctx, func(ctx context.Context) error { return c.run(ctx, cc) })
 	res.ID, res.Catalogue, res.Kind, res.Parallel = c.ID, c.Catalogue, "coded", c.Parallel
 	return res
 }

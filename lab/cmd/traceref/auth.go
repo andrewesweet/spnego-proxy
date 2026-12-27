@@ -47,6 +47,8 @@ func (t *ticket) due() bool { return !t.usable() || t.old() }
 
 // attempt is one effort to get a service ticket.
 type attempt struct {
+	refusal refusal
+	named   bool
 	over    chan struct{}
 	ok      bool
 	refresh bool
@@ -139,10 +141,11 @@ func (a *auth) barred(value string) bool {
 
 // credential is what a request gets: a token, and the ticket that it is from.
 type credential struct {
-	token []byte
-	from  *ticket
-	was   bool // the request was in an attempt
-	why   string
+	refusal refusal
+	token   []byte
+	from    *ticket
+	was     bool // the request was in an attempt
+	why     string
 }
 
 // get serves a request that has arrived (BREAKER-1 and 10). ok is false if it is
@@ -182,10 +185,10 @@ func (a *auth) judge(halt <-chan struct{}) (credential, bool) {
 				if a.fault == "count-refusals" {
 					a.failed()
 				}
-				if time.Now().Before(a.open) {
-					return credential{why: "breaker"}, false
+				if time.Now().Before(a.open) && (a.tgt.usable() || !a.barred(value)) {
+					return credential{refusal: a.refusal(value, false), why: "breaker"}, false
 				}
-				return credential{why: "credential"}, false
+				return credential{refusal: a.refusal(value, false), why: "credential"}, false
 			}
 			a.start(false)
 		}
@@ -201,7 +204,7 @@ func (a *auth) judge(halt <-chan struct{}) (credential, bool) {
 		case a.fault == "burst-retry" && time.Now().After(a.open):
 			continue
 		}
-		return credential{was: true, why: at.why}, false
+		return credential{was: true, why: at.why, refusal: at.refusal}, false
 	}
 }
 
@@ -325,6 +328,9 @@ func (a *auth) run(at *attempt) {
 		}
 	}
 	a.now = nil
+	if !at.ok {
+		at.refusal = a.refusal(at.value, at.named)
+	}
 	close(at.over)
 	if a.fault == "leave-relogin" {
 		select {
@@ -615,6 +621,10 @@ func (a *auth) ask(at *attempt, msg []byte, want byte, key []byte, usage uint32,
 	const patience, pause = 11 * time.Second, 700 * time.Millisecond
 	for start := time.Now(); ; time.Sleep(pause) {
 		t, code := a.askOnce(at, msg, want, key, usage, nonce)
+		at.named = code == 6 || code == 7 || code == 23
+		if want == krb.TagASRep && a.fault == "hide-login-name" {
+			at.named = false
+		}
 		if a.variant != "slow-kdc" || !at.silent || time.Since(start) > patience || time.Until(at.ends) < 2*pause {
 			return t, code
 		}

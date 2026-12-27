@@ -1778,22 +1778,27 @@ func ptTunnel6KDCWaitSub(ctx context.Context, cc *CaseContext, k *env.KDC) error
 	}
 	select {
 	case got := <-contact:
-		return fmt.Errorf("upstream was contacted (%s) while the request waited for the KDC; want no contact and 504 or early 502 proxy_internal_error", got)
+		return fmt.Errorf("upstream was contacted (%s) while the request waited for the KDC; want no contact and 504 or early 503 proxy_internal_error", got)
 	default:
 	}
-	if final.status != 504 && final.status != 502 {
-		return fmt.Errorf("status while waiting for KDC: want 504 after S or an early 502 proxy_internal_error, got %d (Proxy-Status %q)",
+	if final.status != 504 && final.status != 503 {
+		return fmt.Errorf("status while waiting for KDC: want 504 after S or an early 503 proxy_internal_error, got %d (Proxy-Status %q)",
 			final.status, ruleHeaderJoined(final.fields, "Proxy-Status"))
 	}
 	if err := checkOwnError(final.fields, "proxy_internal_error"); err != nil {
 		return fmt.Errorf("waiting for a frozen KDC: %w", err)
+	}
+	if final.status == 503 {
+		cc.note("early refusal", checkRow(&Message{StatusCode: final.status, Fields: final.fields}, 503, time.Second, ""))
+	} else if len(ruleHeaderValues(final.fields, "Retry-After")) != 0 {
+		return wireFailure("504 with Retry-After")
 	}
 	if final.status == 504 {
 		if answerAt.Before(tSend.Add(S-ptTol)) || answerAt.After(tSend.Add(S+ptTol)) {
 			return fmt.Errorf("504 arrived %s after CONNECT with S=2s, want S+/-1s", answerAt.Sub(tSend).Round(time.Millisecond))
 		}
 	} else if answerAt.After(tSend.Add(S + ptTol)) {
-		return fmt.Errorf("502 arrived %s after CONNECT: S=2s clearly came first, want 504 proxy_internal_error",
+		return fmt.Errorf("503 arrived %s after CONNECT: S=2s clearly came first, want 504 proxy_internal_error",
 			answerAt.Sub(tSend).Round(time.Millisecond))
 	}
 	return nil
@@ -1879,7 +1884,7 @@ func ptTunnel6DefaultUsage(ctx context.Context, cc *CaseContext) error {
 }
 
 func ptTunnel6QueueSub(ctx context.Context, cc *CaseContext, k *env.KDC) error {
-	const S = 2 * time.Second
+	const S = time.Second
 	firstReq := make(chan struct{}, 1)
 	secondContact := make(chan time.Time, 1)
 	srv, err := ptStartServer(nil, func(pc *ptConn) {
@@ -1941,8 +1946,9 @@ func ptTunnel6QueueSub(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 	if err := ptWriteConnect(second, "second.example:443"); err != nil {
 		return fmt.Errorf("write second CONNECT: %w", err)
 	}
-	// S=2s must not run while the client waits for the max-conns place.
-	_ = second.SetReadDeadline(time.Now().Add(S + 1200*time.Millisecond))
+	// S=1s must not run while the client waits for the max-conns place.
+	// Hold past S but release before W-1s (2s) so no 503 is due yet.
+	_ = second.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
 	br2 := bufio.NewReader(second)
 	var early []byte
 	buf := make([]byte, 256)
@@ -2099,7 +2105,8 @@ func runPtRuleTunnel19(ctx context.Context, cc *CaseContext) error {
 	if err := ptWriteConnect(c, "c.example:443"); err != nil {
 		return fmt.Errorf("write C CONNECT: %w", err)
 	}
-	_ = c.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
+	// Release B before W-1s (2s), so the wait has no 503 due yet.
+	_ = c.SetReadDeadline(time.Now().Add(time.Second))
 	brC := bufio.NewReader(c)
 	cEarly := make([]byte, 64)
 	nC, errC := brC.Read(cEarly)

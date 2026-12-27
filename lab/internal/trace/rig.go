@@ -102,7 +102,7 @@ func (r *rig) serve() {
 
 // neverTLS is an upstream proxy that takes TCP connections and then says nothing
 // or something that is not TLS.
-func (r *rig) neverTLS(silent bool) {
+func (r *rig) neverTLS(mode string) {
 	for {
 		c, err := r.upstream.Accept()
 		if err != nil {
@@ -110,7 +110,9 @@ func (r *rig) neverTLS(silent bool) {
 		}
 		go func() {
 			defer c.Close()
-			if !silent {
+			if mode == "alert" {
+				_, _ = c.Write([]byte{21, 3, 3, 0, 2, 2, 40})
+			} else if mode == "nottls" {
 				_, _ = c.Write([]byte("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"))
 			}
 			_, _ = io.Copy(io.Discard, c)
@@ -367,6 +369,9 @@ func (r *rig) readLog() {
 
 // crowdKind is what client number i does that takes a place.
 func crowdKind(s *Scenario, i int) string {
+	if s.Full {
+		return "open"
+	}
 	kinds := []string{"open", "half", "idle", "refuse", "open", "wait"}
 	return kinds[(s.Index+i)%len(kinds)]
 }
@@ -526,9 +531,13 @@ func (x *exchange) open() error {
 // connect opens the client's connection and sends the CONNECT.
 func (x *exchange) connect(ctx context.Context) error {
 	d := net.Dialer{Timeout: 5 * time.Second, Control: control(x.sc.Block)}
+	started := x.rec.now()
 	c, err := d.DialContext(ctx, "tcp", x.rig.proxy.Addr)
 	if err != nil {
 		return err
+	}
+	if x.sc.Full {
+		x.rec.add(Event{Conn: "c", Kind: EvFull, Num: int64(x.sc.Crowd), T0: started})
 	}
 	raw := c.(*net.TCPConn)
 	x.mu.Lock()
@@ -566,9 +575,9 @@ func (x *exchange) connect(ctx context.Context) error {
 			time.Sleep(20 * time.Millisecond)
 			req = req[cut:]
 		}
-		if x.sc.Crowd > 0 {
+		if x.sc.Crowd > 0 && !x.sc.Full {
 			x.rec.add(Event{Conn: "c", Kind: EvFull, Num: int64(x.sc.Crowd)})
-		} else {
+		} else if !x.sc.Full {
 			x.rec.add(Event{Conn: "c", Kind: EvConnect, Text: x.sc.Request})
 		}
 		if len(early) > 0 {
@@ -582,6 +591,9 @@ func (x *exchange) connect(ctx context.Context) error {
 			x.client.endWrite()
 		}
 	})
+	if x.sc.Full {
+		return nil
+	}
 	if n := x.sc.Crowd; n > 0 {
 		time.Sleep(crowdWait)
 		x.rec.add(Event{Conn: "c", Kind: EvConnect, Text: x.sc.Request})

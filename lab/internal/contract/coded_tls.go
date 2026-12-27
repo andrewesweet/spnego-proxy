@@ -28,9 +28,10 @@ import (
 )
 
 type tlsFixtures struct {
-	caFile   string
-	goodCert tls.Certificate
-	badCert  tls.Certificate
+	caFile          string
+	untrustedCAFile string
+	goodCert        tls.Certificate
+	badCert         tls.Certificate
 }
 
 var (
@@ -122,7 +123,34 @@ func newTLSFixtures(k ...*env.KDC) (*tlsFixtures, error) {
 	if err != nil {
 		return nil, notMeasured("make the TLS fixtures: %w", err)
 	}
-	return &tlsFixtures{caFile: filepath.Join(dir, "ca.pem"), goodCert: good, badCert: bad}, nil
+	untrustedKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, notMeasured("make the TLS fixtures: %w", err)
+	}
+	untrustedTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(4),
+		Subject:               pkix.Name{CommonName: "lab untrusted test CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	untrustedDER, err := x509.CreateCertificate(rand.Reader, untrustedTmpl, untrustedTmpl, &untrustedKey.PublicKey, untrustedKey)
+	if err != nil {
+		return nil, notMeasured("make the TLS fixtures: %w", err)
+	}
+	untrustedCAFile := filepath.Join(dir, "untrusted-ca.pem")
+	untrustedPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: untrustedDER})
+	if err := os.WriteFile(untrustedCAFile, untrustedPEM, 0o600); err != nil {
+		return nil, notMeasured("make the TLS fixtures: %w", err)
+	}
+	return &tlsFixtures{
+		caFile:          filepath.Join(dir, "ca.pem"),
+		untrustedCAFile: untrustedCAFile,
+		goodCert:        good,
+		badCert:         bad,
+	}, nil
 }
 
 type tlsUpstream struct {
@@ -277,7 +305,7 @@ func runTLSBadName(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if err := expectProxyError(m, 502, "connection_refused", refusedErrBody); err != nil {
+	if err := expectProxyErrorAllowed(m, 502, map[string]string{"tls_certificate_error": tlsCertErrBody}); err != nil {
 		return fmt.Errorf("bad certificate name: %w", err)
 	}
 	if up.Requests() != 0 {
@@ -380,7 +408,10 @@ func runTLSBelow12Refused(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	if err := expectProxyError(m, 502, "connection_refused", refusedErrBody); err != nil {
+	if err := expectProxyErrorAllowed(m, 502, map[string]string{
+		"tls_alert_received": tlsAlertErrBody,
+		"tls_protocol_error": tlsProtoErrBody,
+	}); err != nil {
 		return fmt.Errorf("TLS 1.1 upstream: %w", err)
 	}
 	if got := up.Requests(); got != 0 {
@@ -392,8 +423,8 @@ func runTLSBelow12Refused(ctx context.Context, cc *CaseContext) error {
 func init() {
 	registerCoded(CodedCase{ID: "tls-upstream-modes", Catalogue: "FEAT-TLS-1", Catches: "custom CA TLS upstream fails, fails to use TLS, or insecure mode lacks warning", Run: runTLSUpstreamModes})
 	registerCoded(CodedCase{ID: "tls-bad-name", Catalogue: "FEAT-TLS-1", Catches: "accepts certificate with mismatched host name", Run: runTLSBadName})
-	registerCoded(CodedCase{ID: "tls-below-1-2-refused", Catalogue: "FEAT-TLS-1", Parallel: true, Catches: "accepts a TLS 1.1 upstream handshake and sends an HTTP request instead of failing with 502 connection_refused", Run: runTLSBelow12Refused})
-	registerCoded(CodedCase{ID: "tls-bad-name-mapping", Catalogue: "FEAT-TLS-2", Catches: "mismatched certificate host name is not mapped to 502 connection_refused", Run: runTLSBadName})
+	registerCoded(CodedCase{ID: "tls-below-1-2-refused", Catalogue: "FEAT-TLS-1", Parallel: true, Catches: "accepts a TLS 1.1 upstream handshake or does not refuse it with 502 tls_alert_received/tls_protocol_error and the exact body", Run: runTLSBelow12Refused})
+	registerCoded(CodedCase{ID: "tls-bad-name-mapping", Catalogue: "FEAT-TLS-2", Catches: "mismatched certificate host name is not mapped to 502 tls_certificate_error with the exact body", Run: runTLSBadName})
 	registerCoded(CodedCase{ID: "tls-insecure-warning", Catalogue: "FEAT-CLI-20", Catches: "-upstream-tls-insecure does not log startup warning", Run: runTLSInsecureWarning})
 }
 

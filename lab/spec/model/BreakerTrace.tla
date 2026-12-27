@@ -75,8 +75,8 @@ Store == 1000
 ASSUME Len(Recs)<Store /\ TLCSet(Store,Recs)
 Rec == TLCGet(Store)[rec]
 NoPlan == <<>>
-Answers == {"Preauth","GrantAS","Accept","Reject","GrantService","Renewed","Decline","RefuseTGT","OtherError"}
-Steps == {"Compact"} \cup StartNames \cup (EndNames \ {"Cancel"}) \cup {"AS","Proof","Copy","TGS","Renew","Resend","Abandon"}
+Answers == {"Preauth","GrantAS","Accept","Reject","GrantService","Renewed","Decline","RefuseTGT","NamedError","OtherError"}
+Steps == StartNames \cup (EndNames \ {"Cancel"}) \cup {"AS","Proof","Copy","TGS","Renew","Resend","Abandon"}
   \cup {"Join","Rejoin","Refuse","Forward","ResendUpstream","Challenge","Plain407","Leave","Notice","Read","Bar","File"}
   \cup {"EarlyTGT","EarlyTicket"} \cup Answers
 OneKdc == {"primary"}
@@ -136,6 +136,16 @@ Mute == x.wake \/ \E m \in Going : Rec.last>m
 Finished == idx=Len(Rec.evs) /\ sent=Len(Rec.ex) /\ Owing={} /\ ~Mute
 \* Is this decision for request i one that the lab saw soon after?
 Refusal(i) == Unseen(i) /\ (Rec.out[i].k="none" \/ (Rec.out[i].k="refused" /\ t<=Rec.out[i].t /\ Rec.out[i].t<=t+Sec))
+\* Refuse computes the wait in model ticks at the decision. The
+\* header may follow later. Round up at that instant, to at least 1 s.
+Row(i,d) ==
+ LET o == Rec.out[i] IN
+ IF ~Rec.rows \/ "status" \notin DOMAIN o THEN TRUE
+ ELSE /\ d.status=o.status
+      /\ IF d.status#503 THEN TRUE ELSE
+          LET rest == d.retry-(o.t-t)
+              seconds == IF rest<=First THEN 1 ELSE (rest+First-1) \div First
+          IN seconds-1<=o.retry /\ o.retry<=seconds+1
 Sending(i) == LET j == r[i].sent+1 IN
   IF Len(Up(i))<j THEN Rec.out[i].k="none" ELSE t<=Up(i)[j].t /\ Up(i)[j].t<=t+Sec /\ Carries(i)
 Reads407(i) == Denied(i) /\ LET at == Up(i)[r[i].sent].at IN at<=t /\ t<=at+Sec
@@ -143,7 +153,7 @@ Reads407(i) == Denied(i) /\ LET at == Up(i)[r[i].sent].at IN at<=t /\ t<=at+Sec
 TraceInit == /\ Init /\ rec \in 1..Len(Recs)
              /\ \A i \in Ids : r[i].method=IF i<=Rec.conn THEN "connect" ELSE "plain"
              /\ idx=0 /\ fed=0 /\ sent=0 /\ cur={} /\ tally=FALSE /\ fin=-First /\ got=0 /\ drift={}
-             /\ tkt=[id |-> 0, old |-> 0, at |-> -Sec, next |-> 0] /\ over=[t |-> -1, lead |-> 0] /\ shut=0
+             /\ tkt=[id |-> 0, old |-> 0, at |-> -Sec, next |-> 0] /\ over=[t |-> -1, lead |-> 0, named |-> FALSE] /\ shut=0
 
 (***************************************************************************
  Steps of Breaker, bound to the recording.
@@ -175,7 +185,7 @@ Bound ==
    [] e \in {"Forward","ResendUpstream"} -> Sending(d[1]) /\ Order(d[1]) /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
    [] e="Challenge" -> Reads407(d[1]) /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
    [] e="Plain407" -> Reads407(d[1]) /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
-   [] e="Refuse" -> /\ Refusal(d[1]) /\ Order(d[1]) /\ UNCHANGED <<idx,fed,sent,cur,fin,got,drift>>
+   [] e="Refuse" -> /\ Refusal(d[1]) /\ Row(d[1],d[2]) /\ Order(d[1]) /\ UNCHANGED <<idx,fed,sent,cur,fin,got,drift>>
                     /\ tally'=(Allows("breaker-counts-refusals") /\ r[d[1]].state \in {"absent","retry"} /\ ~Open)
    [] e="Leave" -> Now("leave") /\ Ev.i=d[1] /\ idx'=idx+1 /\ UNCHANGED <<fed,sent,cur,tally,fin,got,drift>>
    [] e="File" -> /\ fed<Len(Rec.files) /\ Rec.files[fed+1].t<=t /\ d[1]=Rec.files[fed+1].v
@@ -206,10 +216,21 @@ Blur == /\ ~tally /\ Open /\ (\E i \in Ids : Coming(i)) /\ UNCHANGED <<idx,fed,s
         /\ sent<Len(Rec.ex) /\ Rec.ex[sent+1].t<=t+Sec
         /\ x.openUntil-t<=Sec \div 10 \/ t-(x.openUntil-C)<Sec
         /\ Only("Blur",[x EXCEPT !.openUntil=0])
+\* A request within the tolerance may see either side of a change.
+\* The ended attempt can have a named error. An expired wait has
+\* one second left to report, unless a longer wait still applies.
+LateRow(i) ==
+ LET stopped == ~Usable /\ Barred(x.configured)
+     wait == Longest({1} \cup (IF Open THEN {x.openUntil-t} ELSE {}) \cup
+                     (IF ~Usable /\ Spent THEN {x.free-t} ELSE {}))
+ IN \/ /\ stopped \/ (t-fin<Sec /\ over.t=fin /\ over.named)
+       /\ Row(i,[status |-> 500])
+    \/ /\ ~stopped
+       /\ Row(i,[status |-> 503, retry |-> wait])
 Late1 == /\ ~tally /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
          /\ \/ t-fin<Sec \/ (~Open /\ x.openUntil#0 /\ t-x.openUntil<Sec)
             \/ (Tries>0 /\ x.free#0 /\ x.free<=t /\ t-x.free<Sec)
-         /\ \E i \in Ids : /\ Turn(i) /\ Refusal(i)
+         /\ \E i \in Ids : /\ Turn(i) /\ Refusal(i) /\ LateRow(i)
                           /\ Only("Late",[x EXCEPT !.r[i].state="refused", !.r[i].finals=1])
 Count == /\ tally /\ tally'=FALSE /\ Uses("breaker-counts-refusals") /\ UNCHANGED <<idx,fed,sent,cur,fin,got>>
          /\ Only("Count",[x EXCEPT !.count=NextCount, !.openUntil=IF NextCount=N THEN t+C ELSE @])
@@ -275,7 +296,7 @@ Jump == /\ ~Urgent /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
 Marks == /\ tkt'=CASE event'="Read" /\ a.answer="service" -> [tkt EXCEPT !.next=Rec.evs[got].g]
                    [] event'="Success" -> [id |-> tkt.next, old |-> tkt.id, at |-> t, next |-> 0]
                    [] OTHER -> tkt
-         /\ over'=IF event' \in EndNames THEN [t |-> t, lead |-> a.starter] ELSE over
+         /\ over'=IF event' \in EndNames THEN [t |-> t, lead |-> a.starter, named |-> a.named] ELSE over
          /\ shut'=IF x'.openUntil>t /\ x'.openUntil#x.openUntil THEN x'.openUntil ELSE shut
 TraceNext == ~Finished /\ (Step \/ (~AtOnce /\ (Skip \/ Blur \/ Late1 \/ Count \/ Nudge \/ Fade \/ Differ \/ Extra \/ Jump))) /\ Marks
 TraceSpec == TraceInit /\ [][TraceNext]_tv
@@ -286,6 +307,7 @@ TraceSpec == TraceInit /\ [][TraceNext]_tv
 \* - the observer, which is switched off.
 Near(u) == IF u>Rec.last+First THEN -1 ELSE IF t-u<Sec THEN u ELSE 0
 Kept(i) == [Absent EXCEPT !.state=r[i].state, !.sent=r[i].sent,
+             !.named=r[i].state="bad" /\ r[i].named, !.value=IF r[i].state="bad" THEN r[i].value ELSE None,
              !.left=r[i].state="in" /\ r[i].left, !.since=IF r[i].state="in" THEN Near(r[i].since+L) ELSE 0,
              !.was=~Quiet(i) /\ r[i].was, !.chal=r[i].chal /\ ~Decided(i),
              !.used=IF Denied(i) /\ r[i].used=x.tid THEN 1 ELSE 0]
@@ -297,7 +319,7 @@ View == <<[x EXCEPT !.r=[i \in Ids |-> Kept(i)],
                     !.openUntil=IF t-@<Sec THEN @ ELSE 0, !.resume=Near(@), !.free=Near(@),
                     !.auth=0, !.seq=0, !.tid=0, !.late=FALSE],
           [tkt EXCEPT !.old=IF t-tkt.at<Sec THEN @ ELSE 0, !.at=IF t-@<Sec THEN @ ELSE 0],
-          IF over.t<t-Soon THEN 0 ELSE over.t, IF t=fin THEN over.lead ELSE 0, IF t-shut<Sec THEN shut ELSE 0,
+          IF over.t<t-Soon THEN 0 ELSE over.t, IF t=fin THEN over.lead ELSE 0, t-fin<Sec /\ over.named, IF t-shut<Sec THEN shut ELSE 0,
           rec,idx,fed,sent,cur,tally,Near(fin),got,drift,x.wake /\ event="Plain407">>
 
 \* One worker, so that a register belongs to all states. Prints the last moment

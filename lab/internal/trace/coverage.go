@@ -24,7 +24,7 @@ var States = []string{
 	"a cut after an end that was passed on", "a paused side is reset F later",
 	"an admitted CONNECT is answered after the signal", "D = 0 ends the process at the signal",
 	"room comes after T", "a byte is sent to a tunnel that T has closed", "a reader stands still before 48 MiB", "a CONNECT long after its connection", "a target aborts right after the agreement",
-	"a client waits for a place", "the upstream's own Proxy-Status is passed on", "a line `tunnel closed`",
+	"a client waits for a place", "a full proxy refuses after W", "the upstream's own Proxy-Status is passed on", "a line `tunnel closed`",
 	"two inputs within 1 ms", "an input within 5 ms of a limit",
 }
 
@@ -109,7 +109,7 @@ func coverage(rec *Record) map[string]bool {
 		set("C passes", strings.Contains(cause, "connection_timeout"))
 		set("refused by TUNNEL-1 to 3", rec.Scenario.Request != "good" && rec.Scenario.Request != "zero")
 		set("far side cannot be reached", rec.Scenario.Far == "refuse" || rec.Scenario.Far == "nxdomain")
-		set("TLS to the upstream fails", rec.Scenario.Far == "badcert" || rec.Scenario.Far == "nottls")
+		set("TLS to the upstream fails", rec.Scenario.Far == "alert" || rec.Scenario.Far == "badcert" || rec.Scenario.Far == "nottls")
 	}
 	if tl.signal != 0 {
 		set("signal before the answer", !answered || tl.signal < tl.head.T)
@@ -155,6 +155,7 @@ func coverage(rec *Record) map[string]bool {
 	for i, e := range tl.replies {
 		set("a target aborts right after the agreement", e.Kind == EvRst && i > 0 && classOf(tl.replies[i-1].Text) == "agreement" && e.T-tl.replies[i-1].T < 6*time.Millisecond)
 	}
+	set("a full proxy refuses after W", rec.Scenario.Full && tl.head != nil && tl.head.Num == 503)
 	set("a client waits for a place", tl.full != 0 && tl.conns["f1"] > tl.connect)
 	set("the upstream's own Proxy-Status is passed on", answered && len(members(strings.Join(parseHead(tl.head.Text).fields.Values("Proxy-Status"), ","))) > 1)
 	set("a line `tunnel closed`", len(tl.logs) > 0)

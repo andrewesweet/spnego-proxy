@@ -178,6 +178,11 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 				j.Verdict, j.Layer = f.Verdict, "limits"
 			}
 		}
+		// Without admission there is no exchange for TunnelTrace.
+		// The socket, W and the final drain are judged by Limits.
+		if r.Scenario.Full {
+			continue
+		}
 		key := setting{r.Scenario.Mode, r.Scenario.Link}
 		abs := abstract(r, limitF)
 		if len(abs.outs) == 0 {
