@@ -62,6 +62,7 @@ type Config struct {
 	ReadTimeout  time.Duration
 	KeepAlive    time.Duration
 	IdleTimeout  time.Duration
+	MaxConns     int // concurrent client connections; 0 or less means no limit
 	ConnectPorts []string
 	AllowedIPs   []*net.IPNet
 	NoProxy      *NoProxyMatcher
