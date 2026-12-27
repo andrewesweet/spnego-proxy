@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -303,14 +304,19 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 	if err := rep.Unmarshal(wire); err != nil {
 		return err
 	}
-	if ok, err := rep.Verify(p.cfg, cl.Credentials, req); !ok {
+	ok, err := rep.Verify(p.cfg, cl.Credentials, req)
+	// Verify populates the decrypted reply before checking the KDC clock.
+	// A reply bound to this login confirms the proof even if local policy
+	// rejects the ticket. A missing or unrelated reply still costs a proof.
+	part := rep.DecryptedEncPart
+	a.accepted = a.proof && !part.AuthTime.IsZero() && part.Nonce == req.ReqBody.Nonce
+	if !ok {
 		return err
 	}
-	if err := p.checkGrant(rep.DecryptedEncPart, time.Now()); err != nil {
+	if err := p.checkGrant(part, time.Now()); err != nil {
 		return err
 	}
-	a.accepted = a.proof
-	a.tgt = &heldTicket{ticket: rep.Ticket, part: rep.DecryptedEncPart}
+	a.tgt = &heldTicket{ticket: rep.Ticket, part: part}
 	return nil
 }
 
@@ -341,6 +347,9 @@ func addPreauth(cl *client.Client, req *messages.ASReq, challenge *messages.KRBE
 			}
 		}
 	}
+	if !slices.Contains(req.ReqBody.EType, id) {
+		return errors.New("KDC requested a type outside default_tkt_enctypes")
+	}
 	et, err := crypto.GetEtype(id)
 	if err != nil {
 		return err
@@ -348,6 +357,10 @@ func addPreauth(cl *client.Client, req *messages.ASReq, challenge *messages.KRBE
 	key, kvno, err := cl.Key(et, 0, challenge)
 	if err != nil {
 		return err
+	}
+	// Key reads the hints again and can select a different type.
+	if !slices.Contains(req.ReqBody.EType, key.KeyType) {
+		return errors.New("proof type outside default_tkt_enctypes")
 	}
 	ts, err := types.GetPAEncTSEncAsnMarshalled()
 	if err != nil {
