@@ -390,3 +390,10 @@ BLOOD_NO_VERDICT_CACHE=1 flock /tmp/spnego-proxy-lab.lock \
 ```
 
 No new FFI calls, C or unsafe code. No race or performance measurement.
+
+### Contract 2.3.2
+
+After merging `8ba2982` I reran FEAT-RULE-50 to 59 with `LAB_NET` unset.
+All ten passed, including the two new FEAT-RULE-57 cases with both
+address families ready on the direct and upstream routes. The dialler
+tries one address at a time. No port change was needed.
