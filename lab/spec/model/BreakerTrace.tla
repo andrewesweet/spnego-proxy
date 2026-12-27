@@ -298,7 +298,7 @@ View == <<[x EXCEPT !.r=[i \in Ids |-> Kept(i)],
                     !.auth=0, !.seq=0, !.tid=0, !.late=FALSE],
           [tkt EXCEPT !.old=IF t-tkt.at<Sec THEN @ ELSE 0, !.at=IF t-@<Sec THEN @ ELSE 0],
           IF over.t<t-Soon THEN 0 ELSE over.t, IF t=fin THEN over.lead ELSE 0, IF t-shut<Sec THEN shut ELSE 0,
-          rec,idx,fed,sent,cur,tally,Near(fin),got,drift>>
+          rec,idx,fed,sent,cur,tally,Near(fin),got,drift,x.wake /\ event="Plain407">>
 
 \* One worker, so that a register belongs to all states. Prints the last moment
 \* that some behaviour reached: what was due then has no explanation. Then the

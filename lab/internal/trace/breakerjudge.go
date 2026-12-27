@@ -541,6 +541,8 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 	limit := len(rec.Events)
 	if it != nil {
 		limit = it.event
+	} else if i := slices.IndexFunc(rec.Events, func(e Event) bool { return int64(e.T/unit)+1 > at }); i > 0 {
+		limit = i // what came later says nothing about this moment
 	}
 	settled := map[int64]bool{}
 	for _, e := range rec.Events[:limit] {
@@ -599,7 +601,7 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 			delete(waiting, connNumber(e.Conn))
 			if !fromLab(e) && !settled[connNumber(e.Conn)] {
 				settled[connNumber(e.Conn)] = true
-				alone := rec.between(EvAsked, ended, e.T) == 0
+				alone := rec.between(EvAsked, max(ended, granted), e.T) == 0
 				unreached = alone && opened == 0 && rec.unreachable(max(ended, came[connNumber(e.Conn)]), e.T)
 				if alone && !unreached {
 					voids++
@@ -755,7 +757,8 @@ func breakerLimits(rec *Record) []Finding {
 		ticket string
 		at     time.Duration
 	}
-	var granted []held // service tickets
+	var granted []held        // service tickets
+	var refused time.Duration // the last refusal
 	read := map[int64]bool{}
 	for _, e := range rec.Events {
 		if e.Kind == EvRead {
@@ -804,7 +807,12 @@ func breakerLimits(rec *Record) []Finding {
 			tokens[e.Text] = e.Num
 		case EvReset:
 			over[e.Num] = true
-			bad("BREAKER-2", "a request gets no answer", e.T)
+			f := Finding{Rule: "BREAKER-2", Verdict: Rejected, Text: "a request gets no answer", At: e.T}
+			// It may wait in a further attempt, which its KDC messages show.
+			if e.T > arrived[e.Num]+LimitL && refused > arrived[e.Num] && rec.between(EvAsked, refused-Soft, e.T) > 0 {
+				f.Known = "burst-attempts"
+			}
+			out = append(out, f)
 		case EvHead:
 			i := connNumber(e.Conn)
 			over[i] = true
@@ -821,6 +829,7 @@ func breakerLimits(rec *Record) []Finding {
 			if !late && seen[i] > denied[i] {
 				bad("BREAKER-12", "a request that was refused has reached the upstream proxy", e.T)
 			}
+			refused = e.T
 			out = append(out, refusalText(e, denied[i] > 0, late)...)
 		}
 	}

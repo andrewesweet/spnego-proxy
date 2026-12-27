@@ -209,6 +209,10 @@ var lives = []struct {
 	{"no second CONNECT", "BREAKER-16", life1("right", 3).arrive(1).login("right", "accept").ask("tgs", "service").denied(1).refused407(1)},
 	{"a 407 to a held ticket fetches a new one", "", life1("right", 3).arrive(1).success(1).wait(1200*ms).arrive(2).denied(2).ask("tgs", "service").served(2)},
 	{"a 407 to a GET asks nobody", "BREAKER-16", life1("right", 3).arrive(1).success(1).wait(1200 * ms).get(2).denied(2).refused407(2).wait(3 * time.Second)},
+	{"a 407 to a GET asks nobody, and later the KDC fails", "BREAKER-16", life1("right", 3).arrive(1).success(1).wait(1200*ms).get(2).denied(2).refused407(2).wait(3*time.Second).
+		arrive(3).ask("tgs", "error").refused(3)},
+	{"a 407 to a GET asks nobody, and one failure would open the breaker", "BREAKER-16", life1("right", 1).arrive(1).success(1).wait(1200 * ms).arrive(2).denied(2).denied(2).refused407(2).
+		wait(50 * ms).get(3).denied(3).refused407(3).wait(3 * time.Second)},
 	{"a 407 to a new ticket fetches another", "BREAKER-16", life1("right", 3).arrive(1).login("right", "accept").ask("tgs", "service").denied(1).ask("tgs", "service").served(1)},
 	{"a ticket for each 407", "BREAKER-16", life1("right", 3).arrive(1).success(1).wait(1200*ms).arrive(2).denied(2).ask("tgs", "service").served(2).
 		wait(50*ms).arrive(3).denied(3).ask("tgs", "service").served(3)},
@@ -325,6 +329,30 @@ func TestFewestKnownLives(t *testing.T) {
 	}
 	if js[0].Verdict != Accepted || !slices.Equal(js[0].Known, []string{"early-refresh", "second-connect"}) {
 		t.Errorf("%s with %v, %+v", js[0].Verdict, js[0].Known, js[0].Findings)
+	}
+}
+
+// Who waits for longer than L may be in a further attempt. Who is forgotten is not.
+func TestWaitForLongerThanL(t *testing.T) {
+	burst := func() *tale {
+		return life1("right", 3).arrive(1).arrive(2).asks("as").wait(20 * time.Second).refused(1)
+	}
+	for _, c := range []struct {
+		known string
+		t     *tale
+	}{
+		{"burst-attempts", burst().asks("as").wait(LimitL)},
+		{"", burst().wait(LimitL)},
+		{"", life1("right", 3).arrive(1).asks("as").wait(LimitL + 5*time.Second)},
+	} {
+		waits := int64(2)
+		if len(c.t.rec.Events) == 2 {
+			waits = 1
+		}
+		fs := breakerLimits(c.t.add(Event{Conn: "c", Kind: EvReset, Num: waits}).rec)
+		if len(fs) != 1 || fs[0].Rule != "BREAKER-2" || fs[0].Known != c.known {
+			t.Errorf("%+v, want BREAKER-2 with %q", fs, c.known)
+		}
 	}
 }
 

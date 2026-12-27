@@ -2,7 +2,7 @@
 
 | Files | What they check | Time on a quad-core from 2012 |
 | --- | --- | --- |
-| `Breaker.tla`, `Trace.tla`, `breaker.py` | BREAKER-1 to 16: 233 runs, 64 of them with a planted fault | 6 min 53 s |
+| `Breaker.tla`, `Trace.tla`, `breaker.py` | BREAKER-1 to 16: 253 runs, 70 of them with a planted fault | 5 min 46 s |
 | `Tunnel.tla`, `Sockets.tla`, `cases.tsv`, `tunnel.py` | TUNNEL-1 to 20: 323 runs, 83 of them with a planted fault | 10 min 27 s |
 | `Budget.tla`, `budget.sh` | what BREAKER-15 means for the directory: 9 runs, 5 of which must find a fifth failed logon | 31 s |
 
@@ -23,8 +23,8 @@ caught by the check for its own reason, and `breaker.py` and `cases.tsv` name th
 
 | Promise | Checked, and the planted faults that must be caught | Not checked here |
 | --- | --- | --- |
-| B1 | a failure refuses every request in the attempt (`again`), loses none (`loseWaiter`), and does not come while the KDC answers well (`giveUp`, `giveUpNow`) | that `L` is 30 s. An answer that is good for the protocol and slow |
-| B2 | no proof once the count is used up, in any order of copies, edits and lost answers (`copyFree`, `refundAll`, `shortPause`, `editTries`). The pause ends (`foreverSpent`). The later `Retry-After` is the longest wait (`shortRetry`), and the answer of today has none. `Budget.tla`: at most four failed logons | the flag names, a real directory |
+| B1 | a failure refuses every request in the attempt (`again`), loses none (`loseWaiter`), and does not come while the KDC answers well (`giveUp`, `giveUpNow`). An attempt that waits for no answer goes on or ends at once (`dawdle`). An answer to a message that it no longer waits for grants and marks nothing (`lateMark`, `lateGrant`) | that `L` is 30 s. An answer that is good for the protocol and slow |
+| B2 | no proof once the count is used up, in any order of copies, edits and lost answers (`copyFree`, `refundAll`, `shortPause`, `editTries`). A proof whose answer the proxy no longer waits for stays on the count (`refundLost`) and stays the only one of its attempt (`proveAgain`). The pause ends (`foreverSpent`). The later `Retry-After` is the longest wait (`shortRetry`), and the answer of today has none. `Budget.tla`: at most four failed logons | the flag names, a real directory |
 | B4 | a held ticket serves every request, whatever the KDC does (`held`, `noHold`, `drop407`) | |
 | B6 | every attempt has a request as its cause (`background`) | a KDC message that a library sends by itself |
 | B7 | a request that finds the TGT due causes a refresh and is not delayed (`noRefresh`, `dropRefresh`, `noPause`). An attempt from then on, an ordinary one too, ends with a new TGT if the KDC and the login allow it (`emptyRefresh`), and does not give up while the other way to one is open (`skipWay`). Service tickets that end before the TGT, and TGTs that cannot be renewed, are in the runs | that a refresh is finished before the TGT ends. That depends on the KDC. The number of packets |
