@@ -16,6 +16,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -61,6 +62,7 @@ var faults = map[string]string{
 	"setup-restart": "TUNNEL-6: a 407 starts S anew",
 	"setup-early":   "TUNNEL-6: S counts from the connection",
 	"late-room":     "TUNNEL-16: passes held bytes on after T when room comes",
+	"loose-length":  "TUNNEL-5: does not see that a single Content-Length is no number",
 	"no-commit":     "TUNNEL-4: a target that aborts right after its agreement gets a 502",
 	"minus-drain":   "TUNNEL-17: takes a negative drain timeout for no limit",
 	"setup-407":     "TUNNEL-6: names the 407 when S has passed",
@@ -88,6 +90,8 @@ var faults = map[string]string{
 	"same-authenticator": "BREAKER-11: sends one token with every request",
 	"retry-after":        "BREAKER-13: answers with 503 and Retry-After, which is for the next major version",
 	"no-proof-limit":     "BREAKER-15: nothing limits the proofs",
+	"prove-again":        "BREAKER-4: makes a second proof when the KDC does not answer the first",
+	"refund-lost":        "BREAKER-15: a proof without an answer does not count",
 	"short-pause":        "BREAKER-15: the pause lasts a quarter of Z",
 	"count-accepted":     "BREAKER-15: accepted proofs count too",
 	"edit-clears":        "BREAKER-15: a new password clears the proof count",
@@ -124,7 +128,7 @@ type server struct {
 
 func main() {
 	c := config{auth: &auth{}}
-	fs := flag.NewFlagSet("traceref", flag.ExitOnError)
+	fs := flag.NewFlagSet("traceref", flag.ContinueOnError)
 	fs.StringVar(&c.addr, "addr", "127.0.0.1:8080", "")
 	fs.StringVar(&c.proxy, "proxy", "", "")
 	fs.StringVar(&c.noproxy, "noproxy", "", "")
@@ -147,7 +151,17 @@ func main() {
 	fs.DurationVar(&c.c, "cb-timeout", 30*time.Second, "")
 	fs.IntVar(&c.m, "password-tries", 4, "")
 	fs.DurationVar(&c.z, "password-pause", 17*time.Minute, "")
-	_ = fs.Parse(os.Args[1:])
+	fs.BoolVar(&c.auth.goOn, "go-on", false, "go on with an attempt when the KDC gives no answer to a login or a renewal")
+	switch err := fs.Parse(os.Args[1:]); {
+	case errors.Is(err, flag.ErrHelp):
+		return
+	case err != nil:
+		os.Exit(1)
+	case c.m < 0 || c.m > math.MaxUint32 || c.z <= 0: // BREAKER-15
+		fmt.Fprintln(os.Stderr, "-password-tries is 0 to 4294967295, and -password-pause is more than 0")
+		fs.Usage()
+		os.Exit(1)
+	}
 	if _, ok := faults[c.fault]; c.fault != "" && !ok {
 		fmt.Fprintln(os.Stderr, "unknown fault", c.fault)
 		os.Exit(2)
@@ -937,7 +951,10 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 			status, _ = strconv.Atoi(parts[1])
 		}
 		cl, te := fields["content-length"], fields["transfer-encoding"]
-		badLength := len(cl) > 1
+		badLength := len(cl) > 1 || len(cl) == 1 && strings.Trim(cl[0], "0123456789") != "" || len(cl) == 1 && cl[0] == ""
+		if s.fault == "loose-length" {
+			badLength = len(cl) > 1
+		}
 		switch {
 		case status < 100 || status > 599 || status == 101,
 			parts[0] == "HTTP/1.0" && len(te) > 0,

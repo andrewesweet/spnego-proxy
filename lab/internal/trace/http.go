@@ -65,6 +65,12 @@ var innerStatus = []string{`edge; details="a, b"`, `"corp proxy"; error=http_req
 func init() {
 	ps := "Proxy-Status: " + innerStatus[0] + "\r\nProxy-Status: " + innerStatus[1] + "\r\n"
 	form := "HTTP/1.1 403 Forbidden\r\n" + ps + "Content-Type: text/plain\r\nContent-Length: %d\r\n"
+	// One Content-Length that is no number. A lenient parser takes +5 for one.
+	for _, status := range []string{"103 Early Hints", "200 OK", "403 Forbidden", "407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate"} {
+		for name, value := range map[string]string{"nope": "nope", "nope+": "+5"} {
+			replies[status[:3]+name] = "HTTP/1.1 " + status + "\r\nContent-Length: " + value + "\r\n\r\n"
+		}
+	}
 	replies["403ps"] = form + "\r\n"
 	replies["403hop"] = form + "Connection: Proxy-Status\r\n\r\n"
 }
@@ -86,7 +92,7 @@ func classOf(reply string) string {
 	switch reply {
 	case "103", "103te":
 		return "interim"
-	case "200", "200cl", "200te", "200bad", "204":
+	case "200", "200cl", "200te", "200bad", "200nope", "200nope+", "204":
 		return "agreement"
 	case "407", "407close":
 		return "challenge"

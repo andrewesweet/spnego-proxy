@@ -52,13 +52,15 @@ type attempt struct {
 	due     bool
 	mark    int // 1 the KDC has rejected the value, -1 it has accepted it
 	ends    time.Time
-	silent  bool          // the KDC has given no answer, which ends the attempt
+	silent  bool          // the KDC has given no answer, which ends the attempt without -go-on
 	nobody  chan struct{} // closed when its only request has left, for setup-kills
 }
 
 // auth is the state of BREAKER.
 type auth struct {
 	fault, file, user, realm, spn, kdc string
+
+	goOn bool // BREAKER-3 and 6: silence ends only the message, and the attempt does what else it may
 
 	n, m     int
 	c, z     time.Duration
@@ -311,7 +313,7 @@ func (a *auth) seek(at *attempt) *ticket {
 			switch code := a.renew(at); {
 			case code == 0:
 				fresh = true
-			case code < 0 || retires(code) && !a.tgt.served: // no answer, or BREAKER-7 (b)
+			case code < 0 && !(a.goOn && at.silent) || retires(code) && !a.tgt.served: // no answer, or BREAKER-7 (b)
 				a.forget(code)
 				return nil
 			default:
@@ -321,7 +323,7 @@ func (a *auth) seek(at *attempt) *ticket {
 				}
 			}
 		}
-		if !fresh && !(a.fault == "old-tgt" && a.tgt.usable()) && !a.login(at) && (at.silent || !a.tgt.usable()) {
+		if !fresh && !(a.fault == "old-tgt" && a.tgt.usable()) && !a.login(at) && (at.silent && !a.goOn || !a.tgt.usable()) {
 			return nil
 		}
 	}
@@ -330,7 +332,7 @@ func (a *auth) seek(at *attempt) *ticket {
 			return nil
 		}
 		if a.tgt.doubted {
-			if a.login(at); at.silent { // if it is barred or declined, the old one may be sent again
+			if a.login(at); at.silent && !a.goOn { // if it is barred or declined, the old one may be sent again
 				return nil
 			}
 		}
@@ -370,6 +372,22 @@ func (a *auth) forget(code int64) {
 
 // login asks for a TGT with the password (BREAKER-4, 5 and 15).
 func (a *auth) login(at *attempt) bool {
+	ok := a.prove(at)
+	if !ok && at.silent && at.mine > 0 {
+		switch a.fault {
+		case "prove-again":
+			return a.prove(at)
+		case "refund-lost":
+			a.mu.Lock()
+			a.proofs--
+			at.mine--
+			a.mu.Unlock()
+		}
+	}
+	return ok
+}
+
+func (a *auth) prove(at *attempt) bool {
 	a.mu.Lock()
 	stop := a.barred(at.value) || a.spent()
 	if a.tgt != nil {

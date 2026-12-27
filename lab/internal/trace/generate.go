@@ -96,7 +96,7 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		links = focus.Links
 	}
 	s.Link = links[g.IntN(len(links))]
-	if kind >= 30 || len(focus.Modes) > 0 && focus.Modes[0] == "direct" {
+	if kind >= 34 || len(focus.Modes) > 0 && focus.Modes[0] == "direct" {
 		return nil
 	}
 	reply := func(arg string, n int, wait string, gap time.Duration) {
@@ -213,6 +213,12 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		reply("200", g.size(), first.Wait, first.Gap)
 		g.add(Step{Who: "client", Op: "send", N: g.size(), Wait: "answered"})
 		g.add(Step{Who: "proxy", Op: "signal", Gap: g.gap()})
+	case kind >= 30: // a length that is no number counts, but not in a 2xx
+		arg := []string{"103", "200", "403", "407"}[g.IntN(4)] + []string{"nope", "nope+"}[g.IntN(2)]
+		reply(arg, 0, first.Wait, first.Gap)
+		if arg[0] == '2' {
+			g.tunnel("answered")
+		}
 	case kind < 26, kind >= 28: // the agreement is the commit, whatever follows it
 		s.Link = "plain"
 		reply("200", g.IntN(100), first.Wait, first.Gap)

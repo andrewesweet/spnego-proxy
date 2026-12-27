@@ -227,6 +227,9 @@ func abstract(rec *Record, limitF time.Duration) recording {
 			if kind == "403te" || kind == "403ps" || kind == "403hop" {
 				kind = "403"
 			}
+			if status, _, ok := strings.Cut(kind, "nope"); ok { // the model has one unusable length
+				kind = status + "bad"
+			}
 			add(conn, kind)
 		case EvRest:
 			add(conn, "rest")
