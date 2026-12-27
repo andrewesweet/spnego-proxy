@@ -341,38 +341,39 @@ func TestS6NoticesCorruptStream(t *testing.T) {
 }
 
 func TestS7StepsAndRecovery(t *testing.T) {
-	srv := startSCServer(t, "", 0, false)
-	cfg := baseConfig(ModeS7, srv.addr())
-	cfg.Rate = 1000
-	cfg.Conns = 16
-	cfg.StepDuration = 50 * time.Millisecond
-	cfg.FinalDuration = 2 * time.Second
-	cfg.Timeout = 5 * time.Second
-	cfg.Drain = 300 * time.Millisecond
-	res, err := Run(context.Background(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res.Steps) != 5 {
-		t.Fatalf("steps = %d, want 5", len(res.Steps))
-	}
-	wantNames := []string{"0.5x", "1x", "1.5x", "2x", "0.5x-return"}
-	for i, st := range res.Steps {
-		if st.Name != wantNames[i] || st.Rate <= 0 || st.Scheduled == 0 || st.Success == 0 {
-			t.Errorf("step %d = %+v", i, st)
+	// A pause on the host can swallow a whole 50 ms step. Drive the
+	// scheduler and the server with the same clock as the stall cases.
+	synctest.Test(t, func(t *testing.T) {
+		srv := &scServer{delay: time.Millisecond}
+		cfg := baseConfig(ModeS7, "pipe:0")
+		cfg.dial = pipeDial(t, srv.handle)
+		cfg.waitSlot = virtualWaitSlot
+		cfg.Rate = 1000
+		cfg.Conns = 16
+		cfg.StepDuration = 50 * time.Millisecond
+		cfg.FinalDuration = 2 * time.Second
+		cfg.Timeout = 5 * time.Second
+		cfg.Drain = 300 * time.Millisecond
+		res, err := Run(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if res.Recovered && res.RecoveryMs <= 0 {
-		t.Errorf("recovered with non-positive time %g ms", res.RecoveryMs)
-	}
-	if !res.Recovered {
-		// A shared-host stall can poison a window; the deterministic recovery
-		// test below covers the window rule itself.
-		t.Logf("run was stalled on the shared host; recovered=false")
-	}
-	if res.Steps[3].GoodputRPS <= 0 {
-		t.Errorf("2x goodput = %g", res.Steps[3].GoodputRPS)
-	}
+		if len(res.Steps) != 5 {
+			t.Fatalf("steps = %d, want 5", len(res.Steps))
+		}
+		wantNames := []string{"0.5x", "1x", "1.5x", "2x", "0.5x-return"}
+		for i, st := range res.Steps {
+			if st.Name != wantNames[i] || st.Rate <= 0 || st.Scheduled == 0 || st.Success == 0 {
+				t.Errorf("step %d = %+v", i, st)
+			}
+		}
+		if !res.Recovered || res.RecoveryMs <= 0 {
+			t.Errorf("healthy server: recovered=%t after %g ms", res.Recovered, res.RecoveryMs)
+		}
+		if res.Steps[3].GoodputRPS <= 0 {
+			t.Errorf("2x goodput = %g", res.Steps[3].GoodputRPS)
+		}
+	})
 }
 
 func TestS7NoticesNeverRecovered(t *testing.T) {

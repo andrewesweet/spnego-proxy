@@ -759,6 +759,19 @@ func runLog2(ctx context.Context, cc *CaseContext) error {
 	return nil
 }
 
+const idleDebug = "tunnel closed after idle timeout"
+
+func checkIdleDebug(stderr []byte) error {
+	for _, line := range ptJSONLogEntries(stderr) {
+		if line.obj["msg"] == idleDebug {
+			if err := ptCheckLogLineLeak(line, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func runLog4(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -887,12 +900,20 @@ func runLog4(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
+	if _, err := io.WriteString(conn, ptMarkerUp); err != nil {
+		_ = conn.Close()
+		p2.Stop()
+		return fmt.Errorf("write the idle tunnel marker: %w", err)
+	}
 	time.Sleep(400 * time.Millisecond)
 	_ = conn.Close()
 	time.Sleep(100 * time.Millisecond)
-	stderr = string(p2.Stderr())
 	p2.Stop()
-	checkLog("tunnel-idle", []byte(stderr), "tunnel closed after idle timeout", "DEBUG", "from", "to")
+	output := p2.Stderr()
+	checkLog("tunnel-idle", output, idleDebug, "DEBUG", "from", "to")
+	if err := checkIdleDebug(output); err != nil {
+		fail("tunnel-idle: %v", err)
+	}
 
 	if len(failures) > 0 {
 		return errors.New(strings.Join(failures, " | "))

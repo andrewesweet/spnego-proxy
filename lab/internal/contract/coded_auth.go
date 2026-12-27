@@ -199,16 +199,12 @@ func runAuthGetConnectTokens(ctx context.Context, cc *CaseContext) error {
 	if got := up.Connections(); got != 2 {
 		return fmt.Errorf("upstream connections: want 2 (fresh CONNECT connection), got %d", got)
 	}
-	getTok, err := verifyNegotiateHeader(k, getReq.Joined("Proxy-Authorization"), "GET")
-	if err != nil {
+	book := newTokenBook(k)
+	if _, err := book.read(getReq.Joined("Proxy-Authorization"), "GET"); err != nil {
 		return err
 	}
-	connectTok, err := verifyNegotiateHeader(k, connectReq.Joined("Proxy-Authorization"), "CONNECT")
-	if err != nil {
+	if _, err := book.read(connectReq.Joined("Proxy-Authorization"), "CONNECT"); err != nil {
 		return err
-	}
-	if getTok == connectTok {
-		return errors.New("GET and CONNECT carry the same Proxy-Authorization token, want a fresh token")
 	}
 	_, err = oneLogin(relay, kdcCount{}, "GET and CONNECT")
 	return err
@@ -529,13 +525,14 @@ func runCachedTicketReuse(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("two requests with a usable TGT: %d TGS requests, want 1", seen.tgs)
 	}
 	reqs := up.Requests()
-	if len(reqs) < 2 {
+	if len(reqs) != 2 {
 		return fmt.Errorf("upstream saw %d requests, want 2", len(reqs))
 	}
-	t1 := reqs[0].Joined("Proxy-Authorization")
-	t2 := reqs[1].Joined("Proxy-Authorization")
-	if t1 == t2 || !strings.HasPrefix(t1, "Negotiate ") || !strings.HasPrefix(t2, "Negotiate ") {
-		return fmt.Errorf("tokens: want two different Negotiate tokens, got %q and %q", t1, t2)
+	book := newTokenBook(k)
+	for i, r := range reqs {
+		if _, err := book.read(r.Joined("Proxy-Authorization"), fmt.Sprintf("GET %d", i+1)); err != nil {
+			return err
+		}
 	}
 	// Change KDC password while TGT is valid; no background login may occur.
 	if err := k.SetPassword("different-password"); err != nil {
@@ -552,11 +549,18 @@ func runCachedTicketReuse(ctx context.Context, cc *CaseContext) error {
 	if m.StatusCode != 200 {
 		return fmt.Errorf("request with cached TGT after KDC password change: status %d body %q", m.StatusCode, string(m.Body))
 	}
+	reqs = up.Requests()
+	if len(reqs) != 3 {
+		return fmt.Errorf("after the password change upstream saw %d requests in all, want 3", len(reqs))
+	}
+	if _, err := book.read(reqs[2].Joined("Proxy-Authorization"), "GET after password change"); err != nil {
+		return err
+	}
 	return silentKDC(ctx, relay, seen, "a request with the held ticket after the password was changed at the KDC")
 }
 
 // runCachedTicketRefresh checks the 5/6 lifetime refresh point: a request
-// before it reuses the TGT with no AS exchange, and one after it logs in once.
+// before it reuses the TGT with no AS exchange, and one after it starts a login or renewal.
 func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 	// MIT's GSS library tries to renew a ticket that has less than 30 s left
 	// when a credential is first used, and asks the KDC twice for nothing. The
@@ -943,16 +947,11 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 	if len(reqs) != n {
 		return fmt.Errorf("concurrent half-open recovery: upstream got %d requests, want %d", len(reqs), n)
 	}
-	tokens := map[string]bool{}
+	book := newTokenBook(k)
 	for i, req := range reqs {
-		tok, err := verifyNegotiateHeader(k, req.Joined("Proxy-Authorization"), fmt.Sprintf("request %d after the probe", i+1))
-		if err != nil {
+		if _, err := book.read(req.Joined("Proxy-Authorization"), fmt.Sprintf("request %d after the probe", i+1)); err != nil {
 			return err
 		}
-		tokens[tok] = true
-	}
-	if len(tokens) != n {
-		return fmt.Errorf("concurrent half-open recovery: %d requests shared %d tokens", n, len(tokens))
 	}
 	_, err = oneLogin(relay, seen, "concurrent half-open recovery")
 	return err

@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-HEAD = re.compile(r"^\[RFC (\d+) §([\d.]+|[A-Z](?:\.\d+)*)\]\s*(.*)$")
+HEAD = re.compile(r"^\[RFC (\d+) §([\d.]+|[A-Z](?:\.\d+)*|Priority)\]\s*(.*)$")
 RULE = re.compile(r"^### ([A-Z][A-Z-]*-\d+)\b")
 FIELDS = ("Source", "Level", "Reading", "Rule", "Freedom", "Broken by", "Undecided")
 # Page breaks of the older RFCs: a footer, a form feed and a running header.
@@ -50,6 +50,10 @@ def sections(number: str) -> dict[str, str]:
     if manifest().get(name) != hashlib.sha256(raw).hexdigest():
         raise ValueError(f"{name} is not the file that rfc.sha256 names")
     text = PAGE.sub("\n\n", raw.decode("utf-8-sig"))
+    # RFC 2782 has named fields instead of numbered sections.
+    if number == "2782":
+        priority = text.split("\n   Priority\n", 1)[1].split("\n   Weight\n", 1)[0]
+        return {"Priority": squash(priority)}
     heads = [h for h in TITLE.finditer(text) if "....." not in h[0]]
     found: dict[str, str] = {}
     for head, after in zip(heads, [*heads[1:], None]):
