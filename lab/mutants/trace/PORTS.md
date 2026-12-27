@@ -9,8 +9,9 @@ lab trace -bin PROXY -seed 1 -only 20 -v                  # tunnel
 lab trace -bin PROXY -area breaker -seed 1 -only 8 -v     # breaker
 ```
 
-The numbers belong to the generator of this commit. Numbers 5, 9, 10b and 13 are races: add `-count 60` if one
-run does not show them, and `-count 400` for 3/275.
+The counts below are the original measurements. The longer runs keep these scenario numbers.
+Numbers 5, 9, 10b and 13 depend on timing. Try `-count 60` if a run misses one, or `-count 400` for 3/275.
+Even a series can miss a fault.
 
 | Rejected scenarios on seeds 1, 2, 3 | Go | Rust | Blood |
 | --- | --- | --- | --- |
@@ -23,19 +24,30 @@ The Rust run 1/174 is undecided on top of that, because its time lies in the mar
 
 | No. | Rule | Fault | Go | Rust | Blood |
 | --- | --- | --- | --- | --- | --- |
-| 1 | BREAKER-1 | asks the KDC, and sends a proof made from an empty password, although the password file is empty or missing | – | 1/8, 2/5, 3/3 | 1/8, 2/5, 3/3 |
+| 1 | BREAKER-8, 4 | contacts the KDC with an empty file and sends a proof made from an empty password | – | 1/8, 2/5, 3/3 | 1/8, 2/5, 3/3 |
 | 2 | BREAKER-7 | uses a TGT again that the KDC has refused | 1/7, 2/0, 3/46 | 1/7, 2/0, 3/46 | 1/7, 2/0, 3/46 |
-| 3 | BREAKER-8 | a missing password counts as a failed attempt and opens the breaker | 1/8, 2/21, 3/9 | 1/11, 3/52 | 1/11, 3/52 |
-| 11 | BREAKER-16 | a GET that meets a 407 causes no refresh, so the ticket that the upstream has refused stays in use | 1/3, 2/20, 3/13 | 1/3, 2/20, 3/13 | 1/3, 2/27, 3/13 |
-| 12, minor | BREAKER-6 | logs in again when its TGT has less than 30 s left, which is too early for a TGT that lives for less than three minutes | – | – | 1/1, 2/2, 3/4 |
+| 3 | BREAKER-8 | refuses without contacting the KDC after the password returns, as if missing values had opened the breaker | 1/8, 2/21, 3/9 | 1/11, 3/52 | 1/11, 3/52 |
+| 11 | BREAKER-16 | a GET using a held ticket meets a 407 and causes no refresh | 1/3, 2/20, 3/13 | 1/3, 2/20, 3/13 | 1/3, 2/27, 3/13 |
+| 12, minor | BREAKER-6 | sends another AS request while a newly granted short-lived TGT is still far from replacement | – | – | 1/1, 2/2, 3/4 |
 
-Rust and Blood show number 3 only when the file disappears after the start. Before that, number 1 hides it.
+Number 1 concerns the packet and the proof. BREAKER-1 admits the attempt. BREAKER-8 requires a
+void, with no packet, and BREAKER-4 bars the proof. In 1/7 of number 2 the KDC answered the TGS request
+with error 32. The next presentation of the same TGT after the answer was read breaks BREAKER-7.
 
-Number 12 has no effect with realistic lifetimes. BREAKER-6 lets a proxy retire a ticket in the last sixth
-of its lifetime, which is more than 30 s from three minutes on. The tickets that show it here live for 12 or 15 s.
+For number 3, Rust and Blood show the effect when the file disappears after the start. Before that,
+number 1 hides it. In Go 1/8 and in Rust and Blood 1/11, the request comes more than a second after
+the file is restored. The earlier voids cannot bar a new attempt. The internal count is hidden.
+
+For number 11, a separate replay of 1/3 used one denial and one GET, 1.5 s after the first CONNECT
+finished. All three answered 502 and sent nothing to the KDC. The missing refresh is visible without
+assuming what ticket a later request would use.
+
+In number 12, BREAKER-6(b) bars even a fresh AS request without a proof. In 1/1 it came between
+the TGT grant and the first TGS request. There was no second proof there.
+The tickets that show it here live for 12 or 15 s.
 In single lives with other lifetimes, a new TGT of 26 s brought a second AS request, and one of 34 s or 58 s
-did not. The request comes from libgssapi and not from the port: `kg_cred_time_to_refresh` in
-`src/lib/gssapi/krb5/acquire_cred.c`. With `-known all,short-ticket` Blood shows the same faults as Rust, 18
+did not. This is consistent with the refresh threshold in libgssapi
+(`kg_cred_time_to_refresh` in `src/lib/gssapi/krb5/acquire_cred.c`). With `-known all,short-ticket` Blood shows the same faults as Rust, 18
 and 19 rejected lives on seeds 1 and 2.
 
 ## Tunnel
@@ -46,26 +58,42 @@ and 19 rejected lives on seeds 1 and 2.
 | 4b | TUNNEL-15 | does not notice an abort while a write is blocked, and keeps the tunnel past F when T is off | 1/41, 2/162, 3/151 | 1/41, 2/162, 3/151 | 1/41, 2/162, 3/151 |
 | 5 | TUNNEL-15 | loses bytes that it has read when the other side resets | – | – | 1/7, 2/118, 3/274, 3/275 |
 | 6a | TUNNEL-2, 4 | admits a CONNECT that declares content | 1/76, 2/79, 3/183 | 1/76, 2/79, 3/183 | 1/76, 2/79, 3/183 |
-| 6b | TUNNEL-2 | the same with both Content-Length and Transfer-Encoding | 1/86, 2/148, 3/279 | – | 1/86, 2/148, 3/279 |
+| 6b | TUNNEL-2, 4 | the same with both Content-Length and Transfer-Encoding | 1/86, 2/148, 3/279 | – | 1/86, 2/148, 3/279 |
 | 7a | TUNNEL-5 | takes an HTTP/1.0 200 with Transfer-Encoding as an agreement | 2/299, 3/296 | 2/299, 3/296 | 2/299, 3/296 |
-| 7b | TUNNEL-7 | takes a 407 with two different Content-Length fields, or with one that is no number, as a challenge | – | 1/62, 1/192, 2/6, 3/248 | 1/62, 1/192, 2/6, 3/248 |
-| 7c | TUNNEL-5 | answers 502 to a valid 103 with Transfer-Encoding | – | – | 1/116, 2/90 |
-| 8a | TUNNEL-6 | names a FIN without a final answer `http_protocol_error` | – | – | 1/87, 2/139, 3/86 |
-| 8b | TUNNEL-6 | passes on a 103 with such a Content-Length and does not answer 502 | – | 1/92, 1/107, 2/161, 3/2 | 1/92, 1/107, 2/161, 3/2 |
-| 8c | TUNNEL-6 | the same for an HTTP/1.0 103 with Transfer-Encoding | – | – | 1/21, 3/231 |
-| 9 | TUNNEL-11 | over TLS 1.2, passes on the client's bytes after the upstream proxy has ended | 1/146, 2/263, 3/172 | 1/146, 2/263, 3/172 | 2/263, 3/172 |
-| 10a | TUNNEL-5 | answers 502 to a 200 with such a Content-Length, which a 2xx to a CONNECT makes meaningless | 1/28, 1/65, 2/44, 3/9 | – | – |
+| 7b | TUNNEL-5, 6 | reports a challenge for a 407 with conflicting or invalid Content-Length. The cause must be `http_protocol_error` | – | 1/62, 1/192, 2/6, 3/248 | 1/62, 1/192, 2/6, 3/248 |
+| 8a | TUNNEL-6 | names a FIN without a final answer `http_protocol_error` | – | – | 1/87, 1/116, 2/90, 2/139, 3/86 |
+| 8b | TUNNEL-5, 6 | fails to answer 502 to a 103 with conflicting or invalid Content-Length | – | 1/92, 1/107, 2/161, 3/2 | 1/92, 1/107, 2/161, 3/2 |
+| 8c | TUNNEL-5, 6 | the same for an HTTP/1.0 103 with Transfer-Encoding | – | – | 1/21, 3/231 |
+| 9 | TUNNEL-14 | over TLS 1.2, forwards bytes the client sent after seeing the upstream end | 1/146, 2/263, 3/172 | 1/146, 2/263, 3/172 | 2/263, 3/172 |
+| 10a | TUNNEL-5 | answers 502 to a 200 with conflicting or invalid Content-Length, which a 2xx to a CONNECT makes meaningless | 1/28, 1/65, 2/44, 3/9 | – | – |
 | 10b | TUNNEL-17 | exits at a signal while a connection is in its final drain | 1/202, 2/98, 2/196, 3/24, 3/117 | 2/196, 3/117 | 1/291, 2/196, 3/117 |
-| 13 | TUNNEL-16 | when T cuts a blocked tunnel, closes a connection whose TCP still holds bytes. The next byte of the peer turns that into a reset, and what the peer would still have read is lost | 1/57, 1/81, 2/144, 2/290, 3/67 | 1/57, 2/144, 2/290, 3/43, 3/67 | 1/81, 2/144, 2/290, 3/43, 3/72 |
+| 13 | TUNNEL-16 | after T, resets before F with bytes still unacknowledged that never reach the peer | 1/57, 1/81, 2/144, 2/290, 3/67 | 1/57, 2/144, 2/290, 3/43, 3/67 | 1/81, 2/144, 2/290, 3/43, 3/72 |
 
-The answer with a Content-Length that is no number (`nope` or `+5`) is new in the generator. A 403 with it
-is refused correctly by all three.
+In 4a the far connection survives the client abort before the answer. In 4b a blocked write gives
+the proxy until F at most. A missing log alone establishes neither fault. For 6a and 6b, contacting
+the far side already breaks TUNNEL-4. A client need not wait to see a 2xx.
+
+TUNNEL-5 takes HTTP/1.0 with Transfer-Encoding first, even for a 200 (7a) or a 103 (8c).
+Invalid Content-Length makes a 407 or 103 unusable (7b and 8b), but is ignored on a 200 (10a).
+The 502 is due at once for an unusable answer. Passing on a 103 alone proves nothing.
+
+The former 7c belongs to 8a. In Blood 1/116 and 2/90 the proxy passed on an HTTP/1.1 103,
+then waited for FIN. TUNNEL-5 says to keep reading. A 502 was due at FIN, with
+`connection_terminated`. Only the error type was wrong.
+
+For 9, late delivery alone proves nothing. In one Go 1/146 run the client had sent 156,393 bytes
+when it saw the end at 311.6 ms. It sent again at 323.0 ms. At 330.2 ms the upstream had received
+172,777 bytes. TLS 1.2 requires the proxy to close that side when it reads the upstream end.
+
+For 10b, D permits an earlier exit only once no exchange is left. In Go 1/202 the client had received
+the refusal and FIN but had kept its sending side open. The proxy exited about 0.1 s after the
+refusal, even before the 0.9 s that the known difference for a short final drain allows.
 
 In 1/57 of number 13 the client reads again 1.9 s after the cut, well before T + F. Of the 522,784 bytes that
 the TCP of the Go port had taken, 69,560 arrive. `cut-fin` excuses a FIN in place of the reset, and not this
 loss.
 
-## Number 5: who loses the bytes?
+## Who loses the bytes in number 5?
 
 Bytes that are missing after a cut prove nothing if a TCP had them last, because a receiver that gets a
 reset may throw away what it holds. Here the proxy had them last. `tcp_info` counts on both of its
@@ -87,3 +115,6 @@ Go passed both of its series on each scenario, 360 runs in all.
 3/275 is the same loss in the other direction. The client aborts while the far side does not read. 0.4 s
 later the far side reads on and gets a clean FIN, 13,464 to 124,352 bytes short of what Blood had received.
 That happened in 14 of 1200 repeats. Go, Rust and the reference proxy passed 1200 each.
+
+A further check on a shared host saw no loss in 60 repeats each of Blood 1/7, 2/118 and 3/274.
+The earlier records above remain the evidence for this race.
