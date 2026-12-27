@@ -943,7 +943,8 @@ fn Session.on_tunnel(mut s: Session, now: u64) -> Turn {
         s.server.eof = true
         if s.client.fin {
             s.reason = "completed"
-            s.begin_closing(now)
+            s.phase = .Closing
+            s.mark = now
             return .Again
         }
         return .Wait

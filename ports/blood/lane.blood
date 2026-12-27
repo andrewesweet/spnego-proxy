@@ -491,7 +491,7 @@ fn Lane.leave_listener(mut l: Lane, hub: Hub) needs { std.sys.Net, std.sys.Poll,
 /// loops go on, and the places of these sessions are theirs to use.
 fn Lane.abandon(mut l: Lane, hub: Hub) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl, Log } {
     for i in 0..l.slots.len() {
-        if l.slots[i].live { l.close(hub, i, true) }
+        if l.slots[i].live { l.close(hub, i, !hub.force.load(.SeqCst)) }
     }
     if !l.stopping { l.leave_listener(hub) }
 }
@@ -842,6 +842,7 @@ priv fn Pipes.finish_side(mut p: Pipes, mut w: Wire, discard: bool, expired: boo
     if !expired && !w.broken && !tls_end {
         if discard {
             p.drop(mut w)
+            w.broken = false
             w.tx.clear()
             w.sent = 0
         }
