@@ -442,7 +442,7 @@ func TestReadRequestDropsRequestParsedAfterShutdown(t *testing.T) {
 		r:      strings.NewReader("GET http://example.test/one HTTP/1.1\r\nHost: example.test\r\n\r\n"),
 	})
 
-	req, err := s.readRequest()
+	req, err := s.readRequest(nil)
 	if !errors.Is(err, errSessionShutdown) {
 		t.Fatalf("readRequest error = %v, want errSessionShutdown", err)
 	}
@@ -466,7 +466,7 @@ func TestRequestAdmissionDropsBufferedRequestAfterCancellation(t *testing.T) {
 			pipeline := "GET http://example.test/one HTTP/1.1\r\nHost: example.test\r\n\r\n" +
 				"GET http://" + secondHost + "/two HTTP/1.1\r\nHost: " + secondHost + "\r\n\r\n"
 			s := &ClientSession{ctx: ctx, conn: server, cfg: Config{ReadTimeout: time.Second}, reqReader: newHeadReader(strings.NewReader(pipeline))}
-			if _, err := s.readRequest(); err != nil {
+			if _, err := s.readRequest(nil); err != nil {
 				t.Fatal(err)
 			}
 			if s.reqReader.Buffered() == 0 {
@@ -474,7 +474,7 @@ func TestRequestAdmissionDropsBufferedRequestAfterCancellation(t *testing.T) {
 			}
 			cancel()
 			if path == "upstream" {
-				if req := s.readNextRequest(1); req != nil {
+				if req := s.readNextRequest(1, nil); req != nil {
 					t.Fatalf("admitted buffered request after cancellation: %s", req.URL)
 				}
 			} else if req, reroute := s.nextDirectRequest(server, newHeadReader(server), "example.test", "example.test:80", 1); req != nil || reroute {
@@ -512,7 +512,7 @@ func TestWriteResponseObservesCancellation(t *testing.T) {
 
 		response := testResponse()
 		defer func() { _ = response.Body.Close() }()
-		if err := s.writeResponse(response); err != nil {
+		if err := s.writeResponse(response, &responseConn{}); err != nil {
 			t.Fatalf("writeResponse: %v", err)
 		}
 		resp, err := http.ReadResponse(bufio.NewReader(strings.NewReader(conn.written.String())), nil)
@@ -534,7 +534,7 @@ func TestWriteResponseObservesCancellation(t *testing.T) {
 		response := testResponse()
 		defer func() { _ = response.Body.Close() }()
 		writeDone := make(chan error, 1)
-		go func() { writeDone <- s.writeResponse(response) }()
+		go func() { writeDone <- s.writeResponse(response, &responseConn{}) }()
 		<-conn.started
 		cancel()
 

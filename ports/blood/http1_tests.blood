@@ -967,3 +967,36 @@ test "the chunked output decodes to the input" {
         h1_chunk_round_trip(body.view_of(), cap, upper, extra, mut t)
     })
 }
+
+test "every octet is a token octet or not, as RFC 9110 lists them" {
+    let marks = "!#$%&'*+-.^_`|~"
+    for c in 0..256 {
+        let b = c.to_u8()
+        let listed = std.bytes.find_byte(marks, 0, marks.len(), b) < marks.len()
+        let letter = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        assert is_token_byte(b) == (listed || letter)
+    }
+}
+
+test "known names are found in any case, and near misses are not" {
+    let names: Vec<(str, u32)> = [
+        ("Host", HOST), ("Connection", CONNECTION), ("Keep-Alive", KEEP_ALIVE), ("Proxy-Connection", PROXY_CONNECTION)
+        ("TE", TE), ("Trailer", TRAILER), ("Upgrade", UPGRADE), ("Proxy-Authorization", PROXY_AUTHORIZATION)
+        ("Proxy-Authenticate", PROXY_AUTHENTICATE), ("Transfer-Encoding", TRANSFER_ENCODING)
+        ("Content-Length", CONTENT_LENGTH), ("Via", VIA), ("Max-Forwards", MAX_FORWARDS), ("Forwarded", FORWARDED)
+        ("X-Forwarded-For", X_FORWARDED_FOR), ("Date", DATE), ("Expect", EXPECT),
+    ]
+    let all: u32 = 0
+    for (name, bit) in names {
+        assert bit & all == 0
+        all |= bit
+        assert known_name(name) == bit
+        assert known_name(std.text.ascii_lower_str(name)) == bit
+        for i in 0..name.len() {
+            let other = std.bytes.Bytes.new()
+            other.push_str(name)
+            other.set(i, '~')
+            assert known_name(other.view_of()) == 0
+        }
+    }
+}

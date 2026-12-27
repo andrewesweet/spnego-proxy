@@ -20,6 +20,13 @@
 \*       connections with no data flow are closed after this duration (0 to
 \*       disable)"
 \*
+\* Since then the names have changed: a tunnel holds both directions, and
+\* tunnel.run and tunnel.forward do what forwardTunnel and forwardHalf did. The
+\* tunnel closes its connections itself. Between two plain TCP sockets
+\* socketCopier.copy (tunnel_copy_linux.go) takes the place of idleCopy and
+\* tunnelConn. It asks the same clock when a read deadline passes, and gives a
+\* destination that takes nothing one idle timeout before it ends the tunnel.
+\*
 \* Time is abstract. HalfTimesOut(d) is a read deadline of direction d passing
 \* while d's source sends nothing. otherActive[d] records whether the other
 \* direction moved data during d's current read window, which is when d's

@@ -14,7 +14,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use zeroize::Zeroizing;
 
-use super::{AuthError, TokenSource};
+use super::{AuthError, Lent, TokenSource};
 use crate::log;
 
 const RECHECK: Duration = Duration::from_mins(5);
@@ -116,6 +116,11 @@ pub trait Tickets {
 
     /// Makes a fresh SPNEGO token without the password.
     fn token(&mut self) -> Result<Vec<u8>, String>;
+
+    /// Lets others make tokens from these until they are dropped.
+    fn lend(&self) -> Option<Lent> {
+        None
+    }
 }
 
 /// When to replace a ticket: five sixths of the way through its life.
@@ -216,6 +221,10 @@ impl<L: Login> TokenSource for PasswordSource<L> {
         token
             .map(|token| STANDARD.encode(token))
             .map_err(|e| AuthError::Negotiation(format!("could not initialize context: {e}")))
+    }
+
+    fn lend(&self) -> Option<Lent> {
+        self.tickets.as_ref()?.lend()
     }
 
     fn next_check(&self) -> Option<Instant> {

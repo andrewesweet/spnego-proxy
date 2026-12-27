@@ -16,6 +16,7 @@ type otherCPUSample struct {
 	ticks int64
 	busy  int64 // the whole guest
 	drops int64 // page-cache drops since boot
+	freed int64 // pages that memory.reclaim took back since boot
 	tcp   tcpCounters
 	at    time.Time
 }
@@ -29,7 +30,7 @@ type procStat struct {
 // machine total. The kernel's network softirq work appears in the total but not
 // always in a process, so subtraction blamed our own traffic on others.
 func sampleOtherCPU() otherCPUSample {
-	return otherCPUSample{ticks: otherTicks(readProcs(), os.Getpid()), busy: busyTicks(), drops: cacheDrops(readFile("/proc/vmstat")), tcp: readTCPCounters(readFile("/proc/net/netstat")), at: time.Now()}
+	return otherCPUSample{ticks: otherTicks(readProcs(), os.Getpid()), busy: busyTicks(), drops: cacheDrops(readFile("/proc/vmstat")), freed: reclaimedPages(readFile(sharedMemoryStat)), tcp: readTCPCounters(readFile("/proc/net/netstat")), at: time.Now()}
 }
 
 // labCPUSeconds is all the CPU the guest used for this run: proxy, helpers and
@@ -44,11 +45,25 @@ func systemCPUSeconds(start, end otherCPUSample) float64 {
 	return max(0, float64(end.busy-start.busy)/userHZ)
 }
 
-// cacheDrops counts the times somebody emptied the page cache. The host has a
-// timer that does so, and the next reads then come from the disk.
-func cacheDrops(vmstat string) int64 {
-	for line := range strings.Lines(vmstat) {
-		if v, ok := strings.CutPrefix(line, "drop_pagecache "); ok {
+// sharedMemoryStat covers every process that somebody started here, the lab too.
+const sharedMemoryStat = "/sys/fs/cgroup/user.slice/memory.stat"
+
+// maxReclaimedPages is 16 MiB. The host's timer takes back 100 MiB or more at a
+// time, and proxies then stand still for up to 0.7 s.
+const maxReclaimedPages = 4096
+
+// cacheDrops counts the times somebody emptied the page cache. The next reads
+// then come from the disk.
+func cacheDrops(vmstat string) int64 { return counter(vmstat, "drop_pagecache ") }
+
+// reclaimedPages counts what was taken back through memory.reclaim. The kernel
+// counts it with the reclaim of a group that has met its limit, and not in
+// /proc/vmstat.
+func reclaimedPages(memoryStat string) int64 { return counter(memoryStat, "pgsteal_direct ") }
+
+func counter(text, name string) int64 {
+	for line := range strings.Lines(text) {
+		if v, ok := strings.CutPrefix(line, name); ok {
 			n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 			return n
 		}
@@ -56,10 +71,10 @@ func cacheDrops(vmstat string) int64 {
 	return 0
 }
 
-// tcpCounters are the network namespace's own, so they count only this run.
+// tcpCounters cover the whole network namespace, other programs included.
 type tcpCounters struct {
 	pressures int64 // times TCP reached the kernel's memory limit, which drops segments
-	timeouts  int64 // retransmission timeouts, each a pause of 200 ms or more
+	timeouts  int64 // retransmission timeouts on open connections, each a pause of 200 ms or more
 	overflows int64 // connections refused because a listener's queue was full
 }
 
@@ -75,6 +90,7 @@ func readTCPCounters(netstat string) tcpCounters {
 			continue
 		}
 		var c tcpCounters
+		var opening int64
 		for i, v := range strings.Fields(rest) {
 			if i >= len(names) {
 				break
@@ -85,10 +101,16 @@ func readTCPCounters(netstat string) tcpCounters {
 				c.pressures = n
 			case "TCPTimeouts":
 				c.timeouts = n
+			case "TCPSynRetrans":
+				opening = n
 			case "ListenOverflows":
 				c.overflows = n
 			}
 		}
+		// TCPTimeouts also counts each retry to open a connection. A program
+		// that keeps calling a port nobody serves raises it once a second. A
+		// proxy that drops an opening shows up in ListenOverflows instead.
+		c.timeouts -= opening
 		return c
 	}
 	return tcpCounters{}

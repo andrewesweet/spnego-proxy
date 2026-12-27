@@ -41,6 +41,28 @@ func TestCacheDropsReadsTheKernelCounter(t *testing.T) {
 	}
 }
 
+func TestReclaimedPagesReadsTheKernelCounter(t *testing.T) {
+	if got := reclaimedPages("pgsteal 9\npgsteal_kswapd 3\npgsteal_direct 12\npgsteal_khugepaged 1\n"); got != 12 {
+		t.Fatalf("reclaimedPages = %d, want 12", got)
+	}
+	if stat := readFile(sharedMemoryStat); stat != "" && !strings.Contains(stat, "\npgsteal_direct ") {
+		t.Fatal("this kernel does not report pgsteal_direct, so a reclaim would go unseen")
+	}
+}
+
+func TestReclaimDisturbsARun(t *testing.T) {
+	for _, tc := range []struct {
+		pages int64
+		want  bool
+	}{{0, false}, {maxReclaimedPages, false}, {maxReclaimedPages + 1, true}} {
+		var row Row
+		row.disturbance(otherCPUSample{freed: 7}, otherCPUSample{freed: 7 + tc.pages})
+		if got := row.disturbed(); got != tc.want {
+			t.Errorf("%d pages: disturbed = %v, want %v", tc.pages, got, tc.want)
+		}
+	}
+}
+
 // Our own children must not count and an unrelated burner must.
 func TestOtherCoresSeesOnlyOutsiders(t *testing.T) {
 	if _, err := exec.LookPath("setsid"); err != nil {
@@ -93,9 +115,9 @@ func TestOtherCoresSeesOnlyOutsiders(t *testing.T) {
 }
 
 func TestReadTCPCounters(t *testing.T) {
-	const netstat = "TcpExt: SyncookiesSent ListenOverflows TCPTimeouts TCPMemoryPressures TCPMemoryPressuresChrono\n" +
-		"TcpExt: 1 5244 7943 10 34656\nIpExt: InNoRoutes TCPTimeouts\nIpExt: 0 9\n"
-	want := tcpCounters{pressures: 10, timeouts: 7943, overflows: 5244}
+	const netstat = "TcpExt: SyncookiesSent ListenOverflows TCPTimeouts TCPMemoryPressures TCPMemoryPressuresChrono TCPSynRetrans\n" +
+		"TcpExt: 1 5244 7943 10 34656 7900\nIpExt: InNoRoutes TCPTimeouts\nIpExt: 0 9\n"
+	want := tcpCounters{pressures: 10, timeouts: 43, overflows: 5244}
 	if got := readTCPCounters(netstat); got != want {
 		t.Errorf("readTCPCounters = %+v, want %+v", got, want)
 	}

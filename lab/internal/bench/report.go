@@ -192,7 +192,7 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 			discardCount++
 		}
 	}
-	fmt.Fprintf(&b, "- Rows: %d valid (%d discarded for other-process CPU > 1.0 core or an emptied page cache), %d INVALID out of %d\n", validCount, discardCount, len(rows)-validCount, len(rows))
+	fmt.Fprintf(&b, "- Rows: %d valid (%d discarded for other-process CPU > 1.0 core or page cache emptied or reclaimed), %d INVALID out of %d\n", validCount, discardCount, len(rows)-validCount, len(rows))
 	if discardCount > 0 {
 		maxOther := 0.0
 		for _, r := range rows {

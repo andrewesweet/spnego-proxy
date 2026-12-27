@@ -39,6 +39,10 @@ CPU. Significance alone would give false winners, hence the margins below.
 **Emulated LAN.** `lab bench -rtt 500us` delays every packet on the private loopback by half of that,
 so client, proxy and upstream seem to sit on different machines. The delay timers run on the same
 vCPUs and cost CPU, so compare contestants within the profile and never across profiles.
+Keep S2 at 650 tunnels a second there: none of some 140,000 failed at that rate. At 1,500 and 3,000 a
+second the kernel resets about one new connection in 5,000 to 25,000, for every proxy. A packet capture
+shows the finished handshake and the first data in the same microsecond, and then a reset from a
+kernel that does not find the connection. The proxy rightly reports a lost upstream connection.
 
 Budgets are counted in guest vCPUs. WSL does not promise that a vCPU stays on one physical
 core, so no result here is a statement about cores.
@@ -202,7 +206,11 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 - Load on neighbouring vCPUs is not neutral: keeping four otherwise idle vCPUs busy raised the
   proxy's CPU per request from about 50 to 75 us, and eight raised it to 93.
 - Discard rule, fixed in advance and blind to the result: other processes used more than 1.0
-  core, or something emptied the page cache (the laptop has a timer that does, above 3 GB).
+  core, or something emptied or reclaimed the page cache. The laptop has a timer that takes back
+  what is above 2 GB, once a minute. All 14 valid S1 and S2 rows of round one with a p99 above
+  100 ms contain such a moment, out of 34 rows that do. None of the 396 rows without one is that
+  slow. The lab saw only a full emptying until 27 December 2026, so earlier p99 figures may
+  carry these pauses.
   Other processes are added up one by one. Subtracting our own processes from the machine total
   blamed 2.4 cores of our network traffic on others when the true figure was 0.34. One disturbed
   run repeats its whole block, up to five times. Stalls over 100 ms are kept and reported on

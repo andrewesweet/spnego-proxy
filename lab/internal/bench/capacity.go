@@ -30,7 +30,7 @@ func (r *runner) capacityTrial(ctx context.Context, scenario string, c Contestan
 	pass := row.Valid && !row.Discarded && p99 > 0 && p99 < 10.0
 	reason := row.InvalidReason
 	if row.Valid && row.Discarded {
-		reason = fmt.Sprintf("discarded: other processes used %.2f cores (limit 1.0), page cache emptied %d times, TCP at its memory limit %d times", row.OtherCPUCores, row.CacheDrops, row.TCPPressures)
+		reason = fmt.Sprintf("discarded: other processes used %.2f cores (limit 1.0), page cache emptied %d times, %d pages reclaimed, TCP at its memory limit %d times", row.OtherCPUCores, row.CacheDrops, row.ReclaimedPages, row.TCPPressures)
 	} else if row.Valid && !pass {
 		reason = fmt.Sprintf("p99 %.3f ms >= 10 ms", p99)
 	}
@@ -55,6 +55,7 @@ func (r *runner) capacityTrial(ctx context.Context, scenario string, c Contestan
 		ProxyCPUShare:       row.ProxyCPUShare,
 		OtherCPUCores:       row.OtherCPUCores,
 		CacheDrops:          row.CacheDrops,
+		ReclaimedPages:      row.ReclaimedPages,
 		WindowsOtherCores:   row.WindowsOtherCores,
 		WindowsMinFreeBytes: row.WindowsMinFreeBytes,
 		Discarded:           row.Discarded,
@@ -359,7 +360,7 @@ func (r *runner) waitForCalm(ctx context.Context) error {
 		if r.win != nil {
 			other += r.win.sample(ctx, start, time.Now()).otherCores
 		}
-		return other <= maxOtherCores/2 && after.drops == before.drops, nil
+		return other <= maxOtherCores/2 && after.drops == before.drops && after.freed-before.freed <= maxReclaimedPages, nil
 	})
 }
 
