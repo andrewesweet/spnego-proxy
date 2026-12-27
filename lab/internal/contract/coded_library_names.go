@@ -120,10 +120,10 @@ func nameCase(ctx context.Context, cc *CaseContext, kind string, direct bool) er
 	case "hosts":
 		host = "proxy.hosts.test"
 		cc, err = libraryHosts(ctx, cc, host)
-	case "addresses", "families":
+	case "addresses", "families", "families-ready":
 		host = "proxy.fallback.test"
 		other := net.IPv4(127, 0, 0, 2).String()
-		if kind == "families" {
+		if kind != "addresses" {
 			other = "::1"
 		}
 		cc, err = resolverFiles(ctx, cc, other+" "+host+"\n"+loop+" "+host+"\n", "")
@@ -160,6 +160,20 @@ func nameCase(ctx context.Context, cc *CaseContext, kind string, direct bool) er
 	}
 	if err != nil {
 		return err
+	}
+	if kind == "families-ready" {
+		// Give each trial its own port and proxy so a late attempt from
+		// another dial cannot be mistaken for a simultaneous connection.
+		var uncertain error
+		for range 4 {
+			if err := nameExchange(ctx, cc, loop, host, direct, kind, dialLimit); err != nil {
+				if !isNotMeasured(err) {
+					return err
+				}
+				uncertain = err
+			}
+		}
+		return uncertain
 	}
 	// Invert the working address so selecting a fixed family or the first
 	// address can never suffice. Either order is legal.
@@ -204,6 +218,15 @@ func nameExchange(ctx context.Context, cc *CaseContext, ip, host string, direct 
 		return notMeasured("listen on loopback: %w", err)
 	}
 	defer ln.Close()
+	listeners := []*net.TCPListener{ln.(*net.TCPListener)}
+	if kind == "families-ready" {
+		other, err := net.ListenTCP("tcp6", &net.TCPAddr{IP: net.IPv6loopback, Port: ln.Addr().(*net.TCPAddr).Port})
+		if err != nil {
+			return notMeasured("second loopback family: %w", err)
+		}
+		defer other.Close()
+		listeners = append(listeners, other)
+	}
 	if kind == "addresses" {
 		last := byte(2)
 		if ip == net.IPv4(127, 0, 0, 2).String() {
@@ -227,25 +250,49 @@ func nameExchange(ctx context.Context, cc *CaseContext, ip, host string, direct 
 		return err
 	}
 	defer p.Stop()
-	accepted := make(chan time.Time, 1)
-	go func() {
-		c, e := ln.Accept()
-		if e != nil {
-			return
+	err = nameTrial(listeners, p.Addr, target, direct, kind, dialLimit)
+	if errors.Is(err, errReadySpacing) {
+		// Both accepts may have followed a slow first login. Repeat
+		// with the same proxy and a warm ticket. A single accept on
+		// this retry cannot disprove the earlier ambiguous duplicate.
+		for _, ln := range listeners {
+			if e := ln.SetDeadline(time.Time{}); e != nil {
+				return err
+			}
 		}
-		defer c.Close()
-		accepted <- time.Now()
-		_ = c.SetDeadline(time.Now().Add(8 * time.Second))
-		if !direct {
-			r, e := ReadRequest(bufio.NewReader(c), true)
-			if e != nil || r.Method != "CONNECT" || !ptSameTarget(r.Target, target) {
+		if e := nameTrial(listeners, p.Addr, target, direct, kind, dialLimit); e != nil && !isNotMeasured(e) {
+			return e
+		}
+	}
+	return err
+}
+
+func nameTrial(listeners []*net.TCPListener, proxy, target string, direct bool, kind string, dialLimit time.Duration) error {
+	type observation struct {
+		at  time.Time
+		err error
+	}
+	accepted := make(chan observation, len(listeners))
+	for _, listener := range listeners {
+		go func() {
+			c, e := listener.Accept()
+			accepted <- observation{time.Now(), e}
+			if e != nil {
 				return
 			}
-			_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\n\r\n")
-		}
-		_, _ = io.WriteString(c, "connected")
-	}()
-	c, err := net.DialTimeout("tcp", p.Addr, 3*time.Second)
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(8 * time.Second))
+			if !direct {
+				r, e := ReadRequest(bufio.NewReader(c), true)
+				if e != nil || r.Method != "CONNECT" || !ptSameTarget(r.Target, target) {
+					return
+				}
+				_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\n\r\n")
+			}
+			_, _ = io.WriteString(c, "connected")
+		}()
+	}
+	c, err := net.DialTimeout("tcp", proxy, 3*time.Second)
 	if err != nil {
 		return err
 	}
@@ -267,12 +314,32 @@ func nameExchange(ctx context.Context, cc *CaseContext, ip, host string, direct 
 	if _, err = io.ReadFull(br, marker); err != nil || string(marker) != "connected" {
 		return fmt.Errorf("no marker from the destination (%v)", err)
 	}
+	if kind == "families-ready" {
+		// A losing connection may close without sending a byte. Count
+		// accepts, including any still queued when the winner sent its marker.
+		until := time.Now().Add(30 * time.Millisecond)
+		for _, listener := range listeners {
+			if err := listener.SetDeadline(until); err != nil {
+				return notMeasured("accept deadline: %w", err)
+			}
+		}
+		var times []time.Time
+		for range listeners {
+			o := <-accepted
+			if o.err == nil {
+				times = append(times, o.at)
+			} else if !errors.Is(o.err, os.ErrDeadlineExceeded) {
+				return notMeasured("accept: %w", o.err)
+			}
+		}
+		return judgeReadyFamilies(start, times)
+	}
 	// Stop at TCP acceptance. Time spent on a token after the dial is
 	// outside C. The start of the upstream dial itself may be hidden.
 	if kind == "families" {
 		select {
-		case at := <-accepted:
-			if at.Sub(start) > dialLimit+time.Second {
+		case o := <-accepted:
+			if o.at.Sub(start) > dialLimit+time.Second {
 				if !direct {
 					return notMeasured("upstream dial start hidden and TCP acceptance after C plus tolerance")
 				}
@@ -285,11 +352,34 @@ func nameExchange(ctx context.Context, cc *CaseContext, ip, host string, direct 
 	return nil
 }
 
+var errReadySpacing = errors.New("both families connected but the spacing is uncertain")
+
+// TUNNEL-4 requires a fresh connection after admission. From sending
+// CONNECT to the later accept is an upper bound on the spacing of the
+// starts. Subtracting the two accept times could hide a scheduler pause.
+func judgeReadyFamilies(start time.Time, times []time.Time) error {
+	if len(times) == 1 && !times[0].Before(start) {
+		return nil
+	}
+	if len(times) != 2 || times[0].Before(start) || times[1].Before(start) {
+		return notMeasured("cannot tie the accepts to this CONNECT")
+	}
+	elapsed := max(times[0].Sub(start), times[1].Sub(start))
+	if elapsed >= 10*time.Millisecond {
+		return notMeasured("%w (%s since CONNECT)", errReadySpacing, elapsed)
+	}
+	return fmt.Errorf("both families accepted within %s of CONNECT, below the 10 ms head start", elapsed)
+}
+
 func init() {
-	for _, kind := range []string{"localhost", "hosts", "search", "absolute", "addresses", "families", "families-short"} {
+	for _, kind := range []string{"localhost", "hosts", "search", "absolute", "addresses", "families", "families-short", "families-ready"} {
 		for _, route := range []string{"direct", "upstream"} {
+			why := "cannot reach a named " + route + " endpoint using " + kind
+			if kind == "families-ready" {
+				why = "starts both address families together on the " + route + " route"
+			}
 			registerCoded(CodedCase{ID: "library-name-" + kind + "-" + route, Catalogue: "FEAT-RULE-57", Parallel: true,
-				Catches: "cannot reach a named " + route + " endpoint using " + kind,
+				Catches: why,
 				Run:     func(ctx context.Context, cc *CaseContext) error { return nameCase(ctx, cc, kind, route == "direct") }})
 		}
 	}

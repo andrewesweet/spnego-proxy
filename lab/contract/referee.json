@@ -561,6 +561,10 @@
     "prove-again": [
       "rule-breaker-3-abandoned-login"
     ],
+    "race-families": [
+      "library-name-families-ready-direct",
+      "library-name-families-ready-upstream"
+    ],
     "rash-reset": [
       "rule-promise-tunnel-15-reset",
       "rule-promise-tunnel-16-blocked"

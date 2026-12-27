@@ -47,9 +47,10 @@ type Options struct {
 	S5Hold           time.Duration
 	FixedRates       map[string]float64 // scenario -> absolute rate, skips capacity search
 	SkipCapacity     bool
-	Workload         Workload    // zero: the published scenarios
-	OrderSeed        int64       // running order and masks; zero takes the time
-	Pairs            [][2]string // comparisons named in advance; empty means all
+	RTT              time.Duration // network delay applied by the caller
+	Workload         Workload      // zero: the published scenarios
+	OrderSeed        int64         // running order and masks; zero takes the time
+	Pairs            [][2]string   // comparisons named in advance; empty means all
 	Progress         func(string)
 }
 

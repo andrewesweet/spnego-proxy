@@ -35,13 +35,30 @@ func newScriptedDNS(t *testing.T, answers func(dnsmessage.Question) ([]testSRV, 
 }
 
 func (s *scriptedDNS) resolver() *net.Resolver {
+	return testDNSResolver(s.t, func(q dnsmessage.Question) ([]dnsmessage.Resource, bool) {
+		s.mu.Lock()
+		s.questions = append(s.questions, q)
+		s.mu.Unlock()
+		records, reply := s.answers(q)
+		var answers []dnsmessage.Resource
+		for _, r := range records {
+			answers = append(answers, dnsmessage.Resource{
+				Header: dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, Type: dnsmessage.TypeSRV, TTL: 60},
+				Body:   &dnsmessage.SRVResource{Priority: r.priority, Weight: r.weight, Port: r.port, Target: dnsmessage.MustNewName(r.target)},
+			})
+		}
+		return answers, reply
+	})
+}
+
+func testDNSResolver(t *testing.T, answer func(dnsmessage.Question) ([]dnsmessage.Resource, bool)) *net.Resolver {
 	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		client, server := net.Pipe()
 		done := make(chan struct{})
-		s.t.Cleanup(func() { _ = client.Close(); _ = server.Close(); <-done })
+		t.Cleanup(func() { _ = client.Close(); _ = server.Close(); <-done })
 		go func() {
 			defer close(done)
 			defer func() { _ = server.Close() }()
@@ -55,14 +72,10 @@ func (s *scriptedDNS) resolver() *net.Resolver {
 			}
 			var msg dnsmessage.Message
 			if err := msg.Unpack(query); err != nil || len(msg.Questions) != 1 {
-				s.t.Errorf("invalid query: %v", err)
+				t.Errorf("invalid query: %v", err)
 				return
 			}
-			q := msg.Questions[0]
-			s.mu.Lock()
-			s.questions = append(s.questions, q)
-			s.mu.Unlock()
-			records, reply := s.answers(q)
+			records, reply := answer(msg.Questions[0])
 			if !reply {
 				_, _ = io.Copy(io.Discard, server)
 				return
@@ -70,20 +83,15 @@ func (s *scriptedDNS) resolver() *net.Resolver {
 			msg.Response = true
 			msg.RecursionAvailable = true
 			msg.Additionals = nil
-			for _, r := range records {
-				msg.Answers = append(msg.Answers, dnsmessage.Resource{
-					Header: dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, Type: dnsmessage.TypeSRV, TTL: 60},
-					Body:   &dnsmessage.SRVResource{Priority: r.priority, Weight: r.weight, Port: r.port, Target: dnsmessage.MustNewName(r.target)},
-				})
-			}
+			msg.Answers = records
 			data, err := msg.Pack()
 			if err != nil || len(data) > 65535 {
-				s.t.Errorf("invalid response: %v", err)
+				t.Errorf("invalid response: %v", err)
 				return
 			}
 			frame := binary.BigEndian.AppendUint16(nil, uint16(len(data))) //nolint:gosec // checked above
 			if _, err = server.Write(append(frame, data...)); err != nil {
-				s.t.Error(err)
+				t.Error(err)
 			}
 		}()
 		return client, nil

@@ -3,6 +3,7 @@
 use std::fs;
 use std::future::poll_fn;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -156,7 +157,7 @@ impl Dialer {
 
     async fn dial(&self, address: &str, tls: Option<&Tls>) -> Result<Conn, DialError> {
         let deadline = self.timeout.map(|limit| Instant::now() + limit);
-        let stream = if let Ok(addr) = address.parse::<std::net::SocketAddr>() {
+        let stream = if let Ok(addr) = address.parse::<SocketAddr>() {
             connect(deadline, &[addr]).await?
         } else {
             let addresses = within(deadline, tokio::net::lookup_host(address))
@@ -225,22 +226,90 @@ async fn within<T>(
     }
 }
 
+/// DNS and TLS use the same deadline. A KDC gives us its share of L instead.
+pub(crate) async fn connect_tcp(
+    deadline: Option<Instant>,
+    addresses: &[SocketAddr],
+) -> io::Result<TcpStream> {
+    try_addresses(deadline, addresses, TcpStream::connect).await
+}
+
+/// Give the first address a head start, then try the other family if present.
+/// Keep at most two sockets pending. A refusal starts the next attempt at once.
+/// No application bytes go to a socket until it wins.
+async fn try_addresses<T, F: Future<Output = io::Result<T>>>(
+    deadline: Option<Instant>,
+    addresses: &[SocketAddr],
+    mut dial: impl FnMut(SocketAddr) -> F,
+) -> io::Result<T> {
+    let Some((&first, rest)) = addresses.split_first() else {
+        return Err(io::ErrorKind::NotFound.into());
+    };
+    if rest.is_empty() {
+        return within(deadline, dial(first)).await;
+    }
+    let mut order = addresses.to_vec();
+    if let Some(i) = rest.iter().position(|a| a.is_ipv4() != first.is_ipv4()) {
+        order[1..=i + 1].rotate_right(1);
+    }
+    within(deadline, async {
+        let mut pending = Vec::with_capacity(2);
+        let mut remaining = order.into_iter();
+        loop {
+            // The stagger timer and the outer timeout can wake together.
+            if deadline.is_some_and(|at| Instant::now() >= at) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if let Some(address) = remaining.next() {
+                if pending.len() == 2 {
+                    drop(pending.remove(0));
+                }
+                pending.push(Box::pin(dial(address)));
+            }
+            let ready = poll_fn(|cx| {
+                for (i, socket) in pending.iter_mut().enumerate() {
+                    if let Poll::Ready(result) = socket.as_mut().poll(cx) {
+                        return Poll::Ready((i, result));
+                    }
+                }
+                Poll::Pending
+            });
+            let (index, result) = if remaining.len() == 0 {
+                ready.await
+            } else {
+                let mut delay = Duration::from_millis(250);
+                if let Some(at) = deadline {
+                    let count = u32::try_from(remaining.len() + 1).unwrap_or(u32::MAX);
+                    delay = delay.min(at.saturating_duration_since(Instant::now()) / count);
+                }
+                let Ok(done) = tokio::time::timeout(delay, ready).await else {
+                    continue;
+                };
+                done
+            };
+            drop(pending.remove(index));
+            if result.is_ok() || (pending.is_empty() && remaining.len() == 0) {
+                return result;
+            }
+        }
+    })
+    .await
+}
+
 async fn connect(
     deadline: Option<Instant>,
-    addresses: &[std::net::SocketAddr],
+    addresses: &[SocketAddr],
 ) -> Result<TcpStream, DialError> {
-    within(deadline, TcpStream::connect(addresses))
-        .await
-        .map_err(|e| {
-            let cause = match e.kind() {
-                io::ErrorKind::TimedOut => ProxyError::ConnectionTimeout,
-                io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable => {
-                    ProxyError::Unroutable
-                }
-                _ => ProxyError::ConnectionRefused,
-            };
-            (cause, e)
-        })
+    connect_tcp(deadline, addresses).await.map_err(|e| {
+        let cause = match e.kind() {
+            io::ErrorKind::TimedOut => ProxyError::ConnectionTimeout,
+            io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable => {
+                ProxyError::Unroutable
+            }
+            _ => ProxyError::ConnectionRefused,
+        };
+        (cause, e)
+    })
 }
 
 /// The upstream proxy: its address, and how to speak TLS to it.
@@ -352,5 +421,172 @@ impl ServerCertVerifier for AcceptAnyCertificate {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn issuing_ca_alone_trusts_a_full_wildcard_but_not_a_partial_one() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use tokio_rustls::TlsAcceptor;
+
+        let ca = |name: &str| {
+            let mut params = CertificateParams::default();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.distinguished_name.push(DnType::CommonName, name);
+            params
+        };
+        let root = CertifiedIssuer::self_signed(ca("Root"), KeyPair::generate().unwrap()).unwrap();
+        let issuer =
+            CertifiedIssuer::signed_by(ca("Issuer"), KeyPair::generate().unwrap(), &root).unwrap();
+        let bundle = tempfile::NamedTempFile::new().unwrap();
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            STANDARD.encode(issuer.der())
+        );
+        fs::write(bundle.path(), pem).unwrap();
+        let tls = Tls::new(
+            "foo.example.test:443",
+            bundle.path().to_str().unwrap(),
+            false,
+        )
+        .unwrap();
+        let connector = TlsConnector::from(tls.config);
+        for (san, valid) in [
+            ("foo.example.test", true),
+            ("*.example.test", true),
+            ("f*.example.test", false),
+        ] {
+            let key = KeyPair::generate().unwrap();
+            let leaf = CertificateParams::new(vec![san.to_owned()])
+                .unwrap()
+                .signed_by(&key, &issuer)
+                .unwrap();
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+            let acceptor = TlsAcceptor::from(Arc::new(config));
+            let (client, server) = tokio::io::duplex(16384);
+            let (result, _) = tokio::join!(
+                connector.connect(tls.name.clone(), client),
+                acceptor.accept(server)
+            );
+            assert_eq!(result.is_ok(), valid, "{san}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_address_leaves_time_for_the_other_family() {
+        let v4 = SocketAddr::from(([127, 0, 0, 1], 88));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 88));
+        let second = Duration::from_secs(1);
+        for (pair, dial_limit, setup_limit) in [
+            ([v4, v6], second, None),
+            ([v6, v4], Duration::from_secs(30), Some(second)),
+        ] {
+            let start = Instant::now();
+            let mut dialer = Dialer {
+                timeout: Some(dial_limit),
+                keepalive: None,
+            };
+            dialer.cap(setup_limit.map(|limit| start + limit));
+            assert_eq!(dialer.timeout, Some(second));
+            let result = try_addresses(
+                dialer.timeout.map(|limit| start + limit),
+                &pair,
+                |addr| async move {
+                    if addr == pair[0] {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(addr)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, pair[1]);
+            assert_eq!(start.elapsed(), Duration::from_millis(250));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_spends_no_time_and_silent_addresses_share_the_deadline() {
+        let first = SocketAddr::from(([127, 0, 0, 1], 1));
+        let next = SocketAddr::from(([127, 0, 0, 1], 2));
+        let start = Instant::now();
+        let mut calls = Vec::new();
+        let result = try_addresses(
+            Some(start + Duration::from_secs(6)),
+            &[first, next, next],
+            |addr| {
+                calls.push(start.elapsed());
+                async move {
+                    if addr == first {
+                        return Err::<(), _>(io::ErrorKind::ConnectionRefused.into());
+                    }
+                    std::future::pending().await
+                }
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            calls,
+            [Duration::ZERO, Duration::ZERO, Duration::from_millis(250)]
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(6));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_first_socket_can_win_after_fallback_refuses() {
+        let first = SocketAddr::from(([127, 0, 0, 1], 80));
+        let other = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 80));
+        let start = Instant::now();
+        let mut calls = Vec::new();
+        let result = try_addresses(None, &[first, first, other], |addr| {
+            calls.push(addr);
+            async move {
+                if addr == other {
+                    return Err(io::ErrorKind::NetworkUnreachable.into());
+                }
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                Ok(addr)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, [first, other, first]);
+        assert_eq!(result, first);
+        assert_eq!(start.elapsed(), Duration::from_millis(600));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn many_silent_addresses_leave_a_share_for_the_last() {
+        let mut addresses = [SocketAddr::from(([127, 0, 0, 1], 80)); 10];
+        addresses[9].set_port(81);
+        let end = Instant::now() + Duration::from_secs(1);
+        let result = try_addresses(Some(end), &addresses, |addr| async move {
+            if addr.port() == 80 {
+                std::future::pending().await
+            } else {
+                Ok(addr)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, addresses[9]);
+        assert!(Instant::now() < end);
     }
 }

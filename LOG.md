@@ -104,3 +104,83 @@ The Linux runs finished at 14:58 UTC on 27 December. The tested code is
 - `lab trace -known none` accepted 314 tunnel and 116 breaker scenarios
   on each of seeds 1, 2, 3, 17 and 83. All 2,150 were decided. There
   were no tool errors.
+
+### Handover after part A
+
+PR #370 merged at `52633ec` with Go head `8664e4f`. The orchestrator
+independently confirmed the check, wire and native results and accepted
+all 860 scenarios on seeds 9301 and 9302. The two GSS questions above
+are on the macOS trial list.
+
+The branch took the merge back from `lab/port-comparison`. Work for
+releases from `master` stays separate.
+
+## Round two, contracts v2.3 and v2.3.1
+
+Work started at 15:47 UTC on 27 December. The base was `608af0c`.
+Astra implemented the changes. Opus reviewed `7e44bf6` once, before the
+last proof and TLS tests. Counts include tests and exclude this log.
+Times estimate hands-on work, excluding the interruption, lock waits
+and unattended runs.
+
+| Rules | Added | Removed | Active minutes |
+| --- | ---: | ---: | ---: |
+| LIBRARY-1 to 3, TLS | 54 | 0 | 2 |
+| LIBRARY-4 to 7, Kerberos | 225 | 6 | 6 |
+| LIBRARY-8, address fallback and DNS test helper | 170 | 20 | 5 |
+| README | 37 | 2 | 1 |
+
+No new unsafe code, FFI, C or dependencies. No benchmark or part B work.
+
+- The TLS client already checks SANs and uses the supplied root pool.
+  An issuing intermediate alone sufficed. A partial wildcard failed.
+  A separate Linux test with local OCSP and CRL endpoints saw no
+  lookups, with default roots or a custom bundle. A malformed OCSP
+  staple did not prevent a verified connection.
+- The configuration parser drops unsupported types. Reject an empty
+  result at startup before the password prompt, naming the setting.
+  AS and TGS request tests preserved opposite AES preference orders
+  even with only AES256 in `permitted_enctypes`. Check the challenge
+  and the resulting proof type against the login list too.
+- The verifier can accept a ticket with a recent authentication time
+  and a start outside the tolerance. Check the start separately.
+  A decrypted reply matching this login confirms the proof even if
+  local time checks refuse the grant. Disposable MIT KDCs at both
+  −90 s and +90 s confirmed refusal at 5 s for login and service
+  tickets and acceptance at 180 s. With a one-proof limit, a second
+  attempt still reached the KDC. Realm keys match without case.
+- Go starts its 300 ms fallback delay after lookup. With a 200 ms
+  connection limit and a silent first family both routes returned 504.
+  A 1 ns fallback solved that but opened a connection to each of two
+  ready listeners. The revised delay is a quarter of the tighter
+  remaining limit, bounded to 10–250 ms, or 250 ms without a limit.
+  A slow lookup can still leave too little time for fallback.
+
+### Results
+
+On the laptop, `lab check` passed all four steps. The v2.3 catalogue
+passed all 234 wire demands (100 P0, 114 P1 and 20 P2) and all 17 Linux
+native checks. FEAT-AUTH-10 still needs macOS GSS. With `-known none`,
+seeds 17 and 83 accepted 628 tunnel and 232 breaker scenarios. None
+were undecided. The direct-loop and TGT renewal model verdicts matched
+all five expected results, including the deliberately broken variants.
+
+After merging `5afed48`, the full FEAT-RULE-50 to 59 set passed again
+with `LAB_NET` unset. This includes the v2.3.1 cases for a service KDC
+alone at ±90 seconds. No product code changed between the two runs.
+
+After the dial revision in `9a09efb`, the two-listener regression and
+delay tests passed ten times under the race detector. Only one family
+received a connection. Both routes passed FEAT-RULE-57 with a 200 ms
+dial limit and again with a 200 ms setup limit. Lint found no issues.
+All ten library demands passed again with `LAB_NET` unset.
+
+### Separate release follow-up
+
+The published v1.3.11 Linux amd64 binary returned 502 in all four
+empty-list cases and sent an AS request with no login types. With
+`clockskew = 5` and the service KDC alone 90 seconds ahead or behind,
+it returned 200 in both cases. Both routes also failed the 200 ms dial
+test. The probe omitted the newer `-password-tries` option on that
+binary. Keep these fixes for later `fix:` PRs to master, outside the
+agreed release batch. Use the revised staggered delay for that work.

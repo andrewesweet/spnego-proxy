@@ -21,8 +21,8 @@ pub(super) enum Host {
 }
 
 impl Host {
-    pub(super) async fn connect(&self) -> io::Result<TcpStream> {
-        match self {
+    pub(super) async fn connect(&self, deadline: tokio::time::Instant) -> io::Result<TcpStream> {
+        let addresses: Vec<_> = match self {
             Self::Listed(host) => {
                 let address = if let Ok(ip) = host.parse::<IpAddr>() {
                     SocketAddr::new(ip, 88).to_string()
@@ -31,14 +31,14 @@ impl Host {
                 } else {
                     format!("{host}:88")
                 };
-                TcpStream::connect(address).await
+                tokio::net::lookup_host(address).await?.collect()
             }
             Self::Srv(resolver, target, port) => {
                 let answer = resolver.lookup_host(target).await?;
-                let addresses: Vec<_> = answer.port_iter(*port).collect();
-                TcpStream::connect(addresses.as_slice()).await
+                answer.port_iter(*port).collect()
             }
-        }
+        };
+        crate::dial::connect_tcp(Some(deadline), &addresses).await
     }
 }
 
@@ -167,6 +167,56 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_address_does_not_hide_a_second_address_of_the_same_srv_target() {
+        use socket2::{Domain, Socket, Type};
+        use std::net::TcpStream;
+
+        let (network, socket) = resolver();
+        let good = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = good.local_addr().unwrap().port();
+        let blocked = SocketAddr::from(([127, 0, 0, 2], port));
+        let listener = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        listener.bind(&blocked.into()).unwrap();
+        listener.listen(1).unwrap();
+        // Fill the Linux accept queue and confirm the next TCP connect stalls.
+        let mut held = Vec::new();
+        loop {
+            match TcpStream::connect_timeout(&blocked, Duration::from_millis(100)) {
+                Ok(stream) if held.len() < 8 => held.push(stream),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
+                _ => panic!("could not fill the listen queue"),
+            }
+        }
+        let dns = std::thread::spawn(move || {
+            answer(&socket, QUERY, &[srv(1, 1, port, TARGET)]);
+            answer_addresses(&socket, &[vec![127, 0, 0, 2], vec![127, 0, 0, 1]]);
+        });
+        let kdc = std::thread::spawn(move || respond(&good));
+        let result = send(
+            &network,
+            Kdcs::Dns("EXAMPLE.TEST".into()),
+            Duration::from_secs(3),
+        );
+        assert_eq!(result.unwrap(), [7]);
+        dns.join().unwrap();
+        kdc.join().unwrap();
+    }
+
+    fn answer_addresses(socket: &UdpSocket, addresses: &[Vec<u8>]) {
+        for _ in 0..2 {
+            let mut packet = [0; 1024];
+            socket.peek_from(&mut packet).unwrap();
+            let kind = packet[12 + TARGET.len() + 1];
+            let q = [TARGET, &[0, kind, 0, 1]].concat();
+            match kind {
+                1 => answer(socket, &q, addresses),
+                28 => answer(socket, &q, &[]),
+                _ => panic!("unexpected address query"),
+            }
+        }
+    }
+
+    #[test]
     fn srv_uses_lowest_reachable_priority_and_advertised_port() {
         let (network, socket) = resolver();
         let listener = || TcpListener::bind("127.0.0.1:0").unwrap();
@@ -185,17 +235,7 @@ mod tests {
         let dns = std::thread::spawn(move || {
             answer(&socket, QUERY, &records);
             for _ in 0..2 {
-                for _ in 0..2 {
-                    let mut packet = [0; 1024];
-                    socket.peek_from(&mut packet).unwrap();
-                    let kind = packet[12 + TARGET.len() + 1];
-                    let q = [TARGET, &[0, kind, 0, 1]].concat();
-                    match kind {
-                        1 => answer(&socket, &q, &[vec![127, 0, 0, 1]]),
-                        28 => answer(&socket, &q, &[]),
-                        _ => panic!("unexpected address query"),
-                    }
-                }
+                answer_addresses(&socket, &[vec![127, 0, 0, 1]]);
             }
         });
         let kdc = std::thread::spawn(move || respond(&high));
