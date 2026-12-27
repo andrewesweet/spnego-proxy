@@ -6,7 +6,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jcmturner/gokrb5/v8/client"
@@ -154,6 +156,29 @@ func exchangeTCP(ctx context.Context, a *ticketAttempt, addr string, wire []byte
 	return reply, nil
 }
 
+func (p *Gokrb5TokenProvider) serviceRealm(spn types.PrincipalName) string {
+	// The parser folds mapping keys to lower case. Preserve the SPN itself.
+	host := spn.NameString[len(spn.NameString)-1]
+	return p.cfg.ResolveRealm(strings.ToLower(host))
+}
+
+// A recent login can satisfy gokrb5's clock check even if the new
+// ticket starts outside the tolerance. Only an omitted start inherits
+// the authentication time. Skew never extends the end of a ticket.
+func (p *Gokrb5TokenProvider) checkGrant(part messages.EncKDCRepPart, now time.Time) error {
+	start := part.StartTime
+	if start.IsZero() {
+		start = part.AuthTime
+	}
+	if now.Sub(start).Abs() > p.cfg.LibDefaults.Clockskew {
+		return errors.New("ticket start exceeds configured clockskew")
+	}
+	if !now.Before(part.EndTime) {
+		return errors.New("expired ticket")
+	}
+	return nil
+}
+
 func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) error {
 	if a.tgt.due(time.Now()) || a.tgt.doubt {
 		if !a.spent && !a.missing && !a.marked {
@@ -172,7 +197,7 @@ func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) er
 	defer cl.Destroy()
 	spn := types.NewPrincipalName(nametype.KRB_NT_PRINCIPAL, p.spn)
 	tgt, realm := a.tgt, p.realm
-	targetRealm := p.cfg.ResolveRealm(spn.NameString[len(spn.NameString)-1])
+	targetRealm := p.serviceRealm(spn)
 	for range 6 {
 		want := spn
 		if targetRealm != "" && targetRealm != realm {
@@ -206,8 +231,8 @@ func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) er
 			return err
 		}
 		ticket := heldTicket{ticket: rep.Ticket, part: rep.DecryptedEncPart}
-		if !ticket.usable(time.Now()) {
-			return errors.New("expired ticket")
+		if err := p.checkGrant(ticket.part, time.Now()); err != nil {
+			return err
 		}
 		names := rep.Ticket.SName.NameString
 		if len(names) == 2 && names[0] == "krbtgt" && !rep.Ticket.SName.Equal(spn) {
@@ -279,11 +304,19 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 	if err := rep.Unmarshal(wire); err != nil {
 		return err
 	}
-	if ok, err := rep.Verify(p.cfg, cl.Credentials, req); !ok {
+	ok, err := rep.Verify(p.cfg, cl.Credentials, req)
+	// Verify populates the decrypted reply before checking the KDC clock.
+	// A reply bound to this login confirms the proof even if local policy
+	// rejects the ticket. A missing or unrelated reply still costs a proof.
+	part := rep.DecryptedEncPart
+	a.accepted = a.proof && !part.AuthTime.IsZero() && part.Nonce == req.ReqBody.Nonce
+	if !ok {
 		return err
 	}
-	a.accepted = a.proof
-	a.tgt = &heldTicket{ticket: rep.Ticket, part: rep.DecryptedEncPart}
+	if err := p.checkGrant(part, time.Now()); err != nil {
+		return err
+	}
+	a.tgt = &heldTicket{ticket: rep.Ticket, part: part}
 	return nil
 }
 
@@ -314,6 +347,9 @@ func addPreauth(cl *client.Client, req *messages.ASReq, challenge *messages.KRBE
 			}
 		}
 	}
+	if !slices.Contains(req.ReqBody.EType, id) {
+		return errors.New("KDC requested a type outside default_tkt_enctypes")
+	}
 	et, err := crypto.GetEtype(id)
 	if err != nil {
 		return err
@@ -321,6 +357,10 @@ func addPreauth(cl *client.Client, req *messages.ASReq, challenge *messages.KRBE
 	key, kvno, err := cl.Key(et, 0, challenge)
 	if err != nil {
 		return err
+	}
+	// Key reads the hints again and can select a different type.
+	if !slices.Contains(req.ReqBody.EType, key.KeyType) {
+		return errors.New("proof type outside default_tkt_enctypes")
 	}
 	ts, err := types.GetPAEncTSEncAsnMarshalled()
 	if err != nil {

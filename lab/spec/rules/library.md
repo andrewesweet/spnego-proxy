@@ -144,20 +144,34 @@ For a suffix match use the most specific matching suffix. Keep the login realm.
 
 > [RFC 1123 §2.3] SHOULD be prepared to try multiple addresses from the list
 
+> [RFC 8305 §5] connection attempts SHOULD NOT be made simultaneously.
+
+> [RFC 8305 §5] a subsequent connection MUST NOT be started within 10 milliseconds of the previous attempt.
+
 **Source:** RFC and product choice.
 **Level:** MUST for the product. It makes the [multiple address SHOULD](https://www.rfc-editor.org/rfc/rfc1123.html#section-2.3)
 binding as specified below. A [local host table](https://www.rfc-editor.org/rfc/rfc1123.html#section-6.1.1)
 is optional in the RFC.
 **Reading:** The product chooses a final dot as the [absolute name convention](https://www.rfc-editor.org/rfc/rfc1123.html#section-6.1.4.3).
-A single unavailable address can hide a working destination.
+A single unavailable address can hide a working destination. Starting
+every address together adds needless connections to healthy servers.
+[Happy Eyeballs v2](https://www.rfc-editor.org/rfc/rfc8305.html#section-5)
+states no exception to the 10 ms floor after refusal. The product does
+not require that algorithm. It adopts the floor for overlapping attempts
+and allows immediate sequential fallback as a product choice.
 **Rule:** On the direct route resolve the target. On the upstream route
 resolve the proxy. Honour hosts entries and the configured search list
 for short names. Never append a search suffix to an absolute name.
 After an immediate connection failure try the next available address.
+While an attempt is pending, start the next attempt for this dial at
+least 10 ms after the previous start. Once one succeeds, start no more.
 If both families are available, give the other family a chance even if
 the first stalls. Lookup and all attempts share one C under TUNNEL-6 and
 HTTP-6. This applies before TCP connects. A later TLS or HTTP failure is
 outside this rule.
-**Freedom:** Resolver, cache, local order, address order, parallelism and head start.
+**Freedom:** Resolver, cache, local order and address order. Try addresses
+sequentially or overlap them within the limit above. After a refusal
+with nothing pending, the next attempt may start at once.
 **Broken by:** The first address refuses TCP and the second never gets a chance.
-**Undecided:** TUNNEL-6 covers mixed failures and timing tolerance.
+**Undecided:** Two accepts alone cannot establish the gap between starts.
+TUNNEL-6 covers mixed failures and timing tolerance.

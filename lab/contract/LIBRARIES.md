@@ -1,4 +1,4 @@
-# Library behaviour in contract v2.3.1
+# Library behaviour in contract v2.3.2
 
 The [eight rules](../spec/rules/library.md) turn the Demand rows of the
 [library audit](AUDIT.md#behaviour-inherited-from-libraries) into ten wire
@@ -15,7 +15,7 @@ establish what a port documents.
 | 54 | Both AS and TGS type lists, including local empty intersections | FEAT-CLI-21 and 23 cover configuration and the login realm. A KDC rejecting supported types remains a KDC error |
 | 55 | A 90 s offset in either direction on the whole KDC or the service KDC alone, accepted at 180 s and refused at 5 s | FEAT-AUTH-7.native concerns recovery. BREAKER-6 governs expiry |
 | 56 | Suffix mapping and a conflicting exact mapping, verified by the service realm | The SPN cases already check the service name. The login KDC here has neither that service nor a referral |
-| 57 | Hosts, search, absolute names, immediate refusal and a silent family at 4 s and 1 s on both routes | FEAT-NOPROXY-1 concerns routing. FEAT-RULE-37 to 39 concern the error when the dial fails |
+| 57 | Hosts, search, absolute names, immediate refusal, a silent family at 4 s and 1 s, then both families ready on both routes | FEAT-NOPROXY-1 concerns routing. FEAT-RULE-37 to 39 concern the error when the dial fails |
 
 TUNNEL-6 and HTTP-6 now require fallback within C. The tunnel model
 hides lookup and individual addresses. Its first visible success is a
@@ -44,6 +44,39 @@ socket directory if present. The DNS cases also require
 the lab's private network. To run on a host without user namespaces,
 set `LAB_NET=host` and expect NOT-MEASURED where facilities are missing.
 No case edits the machine's resolver or Kerberos configuration.
+
+## Two ready families in v2.3.2
+
+FEAT-RULE-57 now includes `library-name-families-ready-direct` and
+`library-name-families-ready-upstream`. The same ten demands have 43 cases.
+The referee expects 903 passes and 53 failures. The new fault
+`race-families` starts IPv4 and IPv6 together.
+
+Both listeners are ready on the same port. Each of four CONNECTs gets
+a fresh proxy and listener pair. The client must receive the destination
+marker. Both listeners count accepts, including a losing connection that
+closes without writing. The lab allows another 30 ms after the marker
+to observe a queued connection.
+
+A single accept passes the trial. TUNNEL-4 requires a fresh connection
+after admission. If both listeners accept less than 10 ms after the lab
+starts sending CONNECT, both starts fit inside that interval. A scheduler
+pause can only widen this bound. Measuring between accepts alone could
+make widely spaced starts look simultaneous.
+
+At 10 ms or later a duplicate is inconclusive. A slow login can consume
+the window, so the lab tries another CONNECT on the same proxy. A
+conclusive early duplicate fails. Otherwise the ambiguity remains and
+the normal case runner retries up to three runs in total. If no run can
+settle it, the verdict is NOT-MEASURED. A pass cannot exclude attempts
+cancelled before the handshake completes.
+
+On the shared host 546 pairs passed as expected and 36 failed as
+expected. None was wrong. The other 374 needed namespaces. In a
+separate run with a local name resolving to both loopback families,
+all 42 positive controls passed and both fault pairs failed. A Go
+dialler with a 1 ns fallback delay also failed on both routes.
+These observations do not count towards the private resolver verdicts.
 
 ## Seven extra cases in v2.3.1
 

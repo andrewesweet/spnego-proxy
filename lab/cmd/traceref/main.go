@@ -60,6 +60,7 @@ var faults = map[string]string{
 	"name-relative":       "LIBRARY: strips the final dot",
 	"name-search":         "LIBRARY: forces an absolute lookup",
 	"name-v4":             "LIBRARY: dials IPv4 only",
+	"race-families":       "LIBRARY: races both address families with no head start",
 	"no-sni":              "LIBRARY: omits SNI for a DNS host",
 	"reject-chain":        "LIBRARY: rejects intermediate certificates",
 	"suffix-first":        "LIBRARY: takes a suffix over the exact mapping",
@@ -1101,6 +1102,30 @@ func (x *exchange) dialSerial(host, port string, end time.Time) (net.Conn, error
 	return nil, err
 }
 
+// dialRace starts both families together. Wait for both results so
+// the losing connection reaches its listener even on a fast loopback.
+func dialRace(d net.Dialer, address string) (net.Conn, error) {
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	results := make(chan result, 2)
+	for _, network := range []string{"tcp4", "tcp6"} {
+		go func() {
+			c, err := d.Dial(network, address)
+			results <- result{c, err}
+		}()
+	}
+	first, second := <-results, <-results
+	if first.err != nil {
+		return second.conn, second.err
+	}
+	if second.conn != nil {
+		_ = second.conn.Close()
+	}
+	return first.conn, nil
+}
+
 // dial connects to the far side. It returns nil and no cause if the client left.
 func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 	limit := x.s.dial
@@ -1130,7 +1155,9 @@ func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 	}
 	var c net.Conn
 	var err error
-	if limit > 0 && net.ParseIP(host) == nil && (x.s.variant == "dial-first" || x.s.fault == "two-second-floor") {
+	if x.s.fault == "race-families" && net.ParseIP(host) == nil {
+		c, err = dialRace(d, address)
+	} else if limit > 0 && net.ParseIP(host) == nil && (x.s.variant == "dial-first" || x.s.fault == "two-second-floor") {
 		c, err = x.dialSerial(host, port, started.Add(limit))
 	} else {
 		c, err = d.Dial(network, address)

@@ -78,7 +78,7 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 		target, path := s.cfg.Upstream, ""
 		if direct {
 			target, path = req.Host, "CONNECT"
-			dialer := net.Dialer{Timeout: s.cfg.DialTimeout}
+			dialer := setupDialer(ctx, NewTCPDialer(s.cfg.DialTimeout))
 			peer, err = dialer.DialContext(ctx, "tcp", target)
 		} else {
 			peer, err = dialUpstreamContext(ctx, target, s.cfg.UpstreamTLS)

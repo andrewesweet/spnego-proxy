@@ -10,7 +10,36 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 )
+
+// NewTCPDialer gives the preferred address family a head start within
+// the shared connection budget. Go starts its timer after DNS.
+func NewTCPDialer(timeout time.Duration) *net.Dialer {
+	return &net.Dialer{Timeout: timeout, FallbackDelay: fallbackDelay(timeout)}
+}
+
+func fallbackDelay(limit time.Duration) time.Duration {
+	const normal = 250 * time.Millisecond
+	if limit == 0 {
+		return normal
+	}
+	return max(10*time.Millisecond, min(normal, limit/4))
+}
+
+// Authentication and a previous CONNECT can consume part of the setup
+// budget. Shorten the delay for this dial only, leaving the shared dialler
+// unchanged for other clients.
+func setupDialer(ctx context.Context, d *net.Dialer) *net.Dialer {
+	if deadline, ok := ctx.Deadline(); ok {
+		if delay := fallbackDelay(time.Until(deadline)); delay < d.FallbackDelay {
+			local := *d
+			local.FallbackDelay = delay
+			return &local
+		}
+	}
+	return d
+}
 
 // extractHost returns the host portion of addr, stripping any port suffix.
 // If addr has no port, it is returned unchanged.
@@ -65,8 +94,9 @@ func dialUpstream(addr string, tlsCfg UpstreamTLSConfig) (net.Conn, error) {
 func dialUpstreamContext(ctx context.Context, addr string, tlsCfg UpstreamTLSConfig) (net.Conn, error) {
 	dialer := tlsCfg.Dialer
 	if dialer == nil {
-		dialer = &net.Dialer{}
+		dialer = NewTCPDialer(0)
 	}
+	dialer = setupDialer(ctx, dialer)
 	if !tlsCfg.Enabled {
 		return dialer.DialContext(ctx, "tcp", addr)
 	}

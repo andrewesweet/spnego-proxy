@@ -773,3 +773,63 @@ func TestGokrb5TokenProviderReusesCachedTicket(t *testing.T) {
 		t.Errorf("KDC served %d TGS exchanges across two acquisitions, want 1 (the cached service ticket should be reused)", got)
 	}
 }
+
+// The mock KDC grants directly. Ask for a proof first so that rejecting
+// its grant locally also exercises the account limit.
+func TestProofAccountingOnLocalRefusal(t *testing.T) {
+	kdc, grants := startLockoutKDC(t, 0)
+	for _, tc := range []struct {
+		name       string
+		id         int32
+		wantGrants int
+	}{
+		{"unlisted type", etypeID.AES128_CTS_HMAC_SHA1_96, 0},
+		{"accepted proof", etypeID.AES256_CTS_HMAC_SHA1_96, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newLockoutProvider(t, kdc, writePasswordFile(t, kdc.Principals[testKDCUser].Password, 0o600))
+			p.SetPasswordLimits(1, time.Minute)
+			p.cfg.LibDefaults.Clockskew = -time.Second // force local rejection of every grant
+			hint, err := asn1.Marshal(types.ETypeInfo2{{EType: tc.id}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			challenge := messages.NewKRBError(kdc.SName, kdc.Realm, errorcode.KDC_ERR_PREAUTH_REQUIRED, "")
+			challenge.EData, err = asn1.Marshal(types.PADataSequence{{PADataType: patype.PA_ETYPE_INFO2, PADataValue: hint}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, err := challenge.Marshal()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var requests atomic.Int32
+			server := startRawTCPServer(t, func(conn net.Conn) {
+				wire, err := readLoopbackKDCRequest(conn)
+				if err != nil {
+					return
+				}
+				reply := first
+				if requests.Add(1) > 1 {
+					reply, err = exchangeTCP(t.Context(), &ticketAttempt{}, kdc.TCPListener.Addr().String(), wire, false)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+				}
+				if err := writeLoopbackKDCReply(conn, reply); err != nil {
+					t.Error(err)
+				}
+			})
+			p.cfg.Realms[0].KDC = []string{server.Addr()}
+			before := grants.count()
+			token, err := p.GetToken()
+			if token != "" || err == nil || p.tgt != nil {
+				t.Fatalf("unexpected ticket or token, error %v", err)
+			}
+			if grants.count()-before != tc.wantGrants || int(requests.Load()) != 1+tc.wantGrants || p.guard.proofs != 0 {
+				t.Fatalf("requests %d, grants %d, spent proofs %d, error %v", requests.Load(), grants.count()-before, p.guard.proofs, err)
+			}
+		})
+	}
+}

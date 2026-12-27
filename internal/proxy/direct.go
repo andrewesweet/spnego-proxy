@@ -47,7 +47,7 @@ func dialDirect(host string, timeout time.Duration) (net.Conn, string, error) {
 	if _, _, err := net.SplitHostPort(target); err != nil {
 		target = net.JoinHostPort(target, "80")
 	}
-	dialer := net.Dialer{Timeout: timeout}
+	dialer := NewTCPDialer(timeout)
 	conn, err := dialer.Dial("tcp", target)
 	return conn, target, err
 }
