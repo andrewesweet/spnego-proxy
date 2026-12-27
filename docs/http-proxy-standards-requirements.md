@@ -293,11 +293,11 @@ For a request other than CONNECT, the proxy refuses it at once with 502 and `Pro
 > — RFC 9110, §6.6.1
 
 **Level**: MUST
-**Details**: The proxy adds the field to every response it forwards, interim responses included, and never changes a value the server sent. 2xx answers to CONNECT and the proxy's own errors get none.
+**Details**: The proxy adds the field to every response it forwards, interim responses included, and never changes a value the server sent. This includes upstream 2xx answers to CONNECT. Locally generated direct CONNECT agreements and the proxy's own errors get none.
 
 **Testing strategy**:
 
-- **White-box integration test**: `TestDateAddedToResponse` covers both routes.
+- **White-box integration test**: `TestDateAddedToResponse` covers both routes. `TestConnectAgreementHeaders` checks upstream CONNECT responses.
 - **Traceability**: RFC 9110 §6.6.1.
 
 ---

@@ -296,6 +296,12 @@ CONNECT with `Transfer-Encoding` or declared content is refused. A refusal is
 the last thing on that client connection, and the proxy processes no later
 request on it.
 
+On upstream success, the proxy preserves end-to-end fields, including
+separate repeated lines in their original order. It appends its Via after
+the received ones and adds Date if missing. It removes hop-by-hop fields,
+proxy authentication fields and message framing. Tunnel data starts after
+the empty line.
+
 ### Tunnel setup timeout
 
 The proxy starts a single `-tunnel-setup-timeout` (default 10 minutes) when it
