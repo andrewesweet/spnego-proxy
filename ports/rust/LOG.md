@@ -367,3 +367,13 @@ The toolchain, format, lint and test checks passed. Native passed 17 rules. Only
 FEAT-AUTH-10 remains uncovered on Linux. With the corrected TCP counters, seeds 23
 and 97 and `-known none`, the lab accepted 628 tunnel and 232 breaker scenarios.
 None were rejected or undecided. Part B still awaits the orchestrator's go-ahead.
+
+### Minimum interval between overlapping attempts
+
+Review against RFC 8305 §5 found that a short deadline could reduce the interval
+below 10 ms. With a paused clock, a silent socket, a refusal and a working address
+started at 0, 8 and 8 ms under a 24 ms limit. They now start at 0, 10 and 20 ms.
+With a 9 ms limit only the first starts and the dial times out at 9 ms. A refusal
+still advances immediately when no socket remains pending. Both new tests failed
+before the change and passed afterwards. The full Rust check and the v2.3.1
+FEAT-RULE-57 wire cases passed.
