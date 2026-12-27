@@ -33,6 +33,7 @@ pub struct Config {
     pub dialer: Dialer,
     pub read_timeout: Option<Duration>,
     pub response_timeout: Option<Duration>,
+    pub tunnel_setup_timeout: Option<Duration>,
     pub idle_timeout: Option<Duration>,
     pub connect_ports: ConnectPorts,
     pub allow_list: AllowList,
@@ -60,6 +61,7 @@ async fn linger(client: &mut (impl AsyncRead + Unpin)) {
 /// What happens to the client connection after a request.
 enum Next {
     Continue,
+    ClientOnly,
     /// The connection now belongs to a tunnel to this server.
     Tunnel(Conn, String),
     /// The client has its answer, and no more will follow.
@@ -82,6 +84,8 @@ struct Session<'a> {
     /// A connection to a target that bypasses the upstream. It only ever serves that target.
     direct: Option<(Endpoint, Conn)>,
     answered_before: bool,
+    keep_on_error: bool,
+    bypass: bool,
 }
 
 /// A client and a server that talk to each other through this proxy.
@@ -133,6 +137,8 @@ async fn converse(
         upstream: None,
         direct: None,
         answered_before: false,
+        keep_on_error: false,
+        bypass: false,
     };
     let end = if config.allow_list.allows(client_addr.ip()) {
         session.run().await
@@ -146,6 +152,8 @@ async fn converse(
 impl Session<'_> {
     async fn run(&mut self) -> Next {
         loop {
+            self.keep_on_error = false;
+            self.bypass = false;
             let (head, framing) = match self.next_request().await {
                 Ok(request) => request,
                 Err(end) => return end,
@@ -155,7 +163,7 @@ impl Session<'_> {
                 return Next::Drop;
             }
             let next = self.handle(head, framing).await;
-            let Next::Continue = next else {
+            let (Next::Continue | Next::ClientOnly) = next else {
                 return next;
             };
             self.answered_before = true;
@@ -188,7 +196,7 @@ impl Session<'_> {
                     target,
                 });
             }
-            Next::Continue | Next::Drop => {}
+            Next::ClientOnly | Next::Continue | Next::Drop => {}
         }
         None
     }
@@ -216,26 +224,32 @@ impl Session<'_> {
         let raw = match read {
             Ok(raw) => raw,
             Err(error) => {
-                // A request that did not arrive is worth an answer only if it is the first. After
-                // an answered request the client may just be done with the connection.
-                let (gone, malformed) = match &error {
-                    ReadError::Closed => (true, false),
-                    ReadError::Io(e) => (e.kind() != io::ErrorKind::TimedOut, false),
-                    ReadError::CutShort => (false, false),
-                    ReadError::BareLf => (false, true),
+                let cause = match &error {
+                    ReadError::Io(e)
+                        if e.kind() == io::ErrorKind::TimedOut && !self.buf.is_empty() =>
+                    {
+                        ProxyError::RequestTimeout
+                    }
+                    ReadError::TooLarge { request_line: true } => ProxyError::UriTooLong,
+                    ReadError::TooLarge {
+                        request_line: false,
+                    } => ProxyError::HeadersTooLarge,
+                    ReadError::Closed | ReadError::Io(_) => {
+                        log!(Debug, "client connection closed before request",
+                            "error" => error.to_string(), "client_addr" => self.client_addr);
+                        return Err(Next::Drop);
+                    }
+                    ReadError::CutShort if self.answered_before => return Err(Next::Close),
+                    ReadError::CutShort | ReadError::BareLf => {
+                        return Err(self
+                            .refuse(&error.to_string(), !asks_for_head(&self.buf))
+                            .await);
+                    }
                 };
-                if gone {
-                    log!(Debug, "client connection closed before request",
-                        "error" => error.to_string(), "client_addr" => self.client_addr);
-                    return Err(Next::Drop);
-                }
-                if self.answered_before && !malformed {
-                    log!(Debug, "keep-alive loop ended",
-                        "error" => error.to_string(), "client_addr" => self.client_addr);
-                    return Err(Next::Close);
-                }
+                log!(Error, "failed to read request", "error" => error.to_string(),
+                    "error_type" => cause.token(), "client_addr" => self.client_addr);
                 let with_body = !asks_for_head(&self.buf);
-                return Err(self.refuse(&error.to_string(), with_body).await);
+                return Err(self.answer(cause, with_body).await);
             }
         };
         let with_body = !asks_for_head(&raw);
@@ -280,13 +294,12 @@ impl Session<'_> {
         self.answer(ProxyError::BadRequest, with_body).await
     }
 
-    /// Sends one of the proxy's own errors, after which the connection closes.
+    /// Only a complete, persistent request can be followed by another after a local error.
     async fn answer(&mut self, error: ProxyError, with_body: bool) -> Next {
-        match self
-            .client
-            .write_all(error.response(with_body).as_bytes())
-            .await
-        {
+        let keep = self.keep_on_error && !self.shutdown.is_cancelled();
+        let response = error.render(with_body, keep, self.bypass);
+        match self.client.write_all(response.as_bytes()).await {
+            Ok(()) if keep => Next::Continue,
             Ok(()) => Next::Close,
             Err(_) => Next::Drop,
         }
@@ -294,6 +307,9 @@ impl Session<'_> {
 
     async fn handle(&mut self, mut head: RequestHead, framing: Framing) -> Next {
         let with_body = !head.is("HEAD");
+        self.keep_on_error = !head.is_connect()
+            && !head.closes()
+            && matches!(framing, Framing::None | Framing::Length(0));
         if let Err(error) = self.check(&head) {
             return self.answer(error, with_body).await;
         }
@@ -302,7 +318,7 @@ impl Session<'_> {
                 log!(Debug, "Max-Forwards: 0, responding locally",
                     "method" => head.method_str(), "client_addr" => self.client_addr);
                 let answer = local_answer(&head);
-                return match self.client.write_all(answer.as_bytes()).await {
+                return match self.client.write_all(&answer).await {
                     Ok(()) => Next::Close,
                     Err(_) => Next::Drop,
                 };
@@ -310,6 +326,7 @@ impl Session<'_> {
             Hops::Forward => {}
         }
         let bypass = self.config.noproxy.matching(&head.authority.host);
+        self.bypass = bypass.is_some();
         if let Some(pattern) = bypass {
             log!(Debug, "noproxy bypass",
                 "host" => head.authority.as_str(), "pattern" => pattern,
@@ -366,8 +383,7 @@ impl Session<'_> {
             .dialer
             .upstream(&self.config.upstream)
             .await
-            .map_err(|error| {
-                let answer = dial_error(&error);
+            .map_err(|(answer, error)| {
                 log!(Error, "failed to connect to proxy",
                     "error" => error.to_string(), "error_type" => answer.token(),
                     "client_addr" => self.client_addr,
@@ -378,18 +394,21 @@ impl Session<'_> {
     }
 
     async fn dial_direct(&self, target: &Endpoint, path: &str) -> Result<Conn, ProxyError> {
-        self.config.dialer.direct(target).await.map_err(|error| {
-            let answer = dial_error(&error);
-            let message = if answer == ProxyError::ConnectionTimeout {
-                "noproxy direct dial timeout"
-            } else {
-                "noproxy direct dial failed"
-            };
-            log!(Error, message,
+        self.config
+            .dialer
+            .direct(target)
+            .await
+            .map_err(|(answer, error)| {
+                let message = if answer == ProxyError::ConnectionTimeout {
+                    "noproxy direct dial timeout"
+                } else {
+                    "noproxy direct dial failed"
+                };
+                log!(Error, message,
                 "error" => error.to_string(), "error_type" => answer.token(),
                 "target" => target.to_string(), "client_addr" => self.client_addr, "path" => path);
-            answer
-        })
+                answer
+            })
     }
 
     async fn forward_upstream(&mut self, mut head: RequestHead, framing: Framing) -> Next {
@@ -429,6 +448,7 @@ impl Session<'_> {
         if !matches!(&head.target, Target::Resource { scheme, .. } if **scheme == *b"http") {
             log!(Warn, "noproxy target needs a scheme other than http",
                 "host" => head.authority.as_str(), "client_addr" => self.client_addr);
+            self.keep_on_error = false;
             return self.answer(ProxyError::BadRequest, with_body).await;
         }
         let target = head.authority.endpoint(80);
@@ -454,9 +474,8 @@ impl Session<'_> {
     /// Replaces the fields that belong to the client's connection with this proxy's own.
     fn prepare(&self, head: &mut RequestHead, framing: Framing) {
         head.fields.remove_hop_by_hop(REQUEST_HOP_BY_HOP);
-        let (version, pseudonym) = (head.version.as_str(), &self.config.pseudonym);
         head.fields
-            .push("Via", format_args!("{version} {pseudonym}"));
+            .push("Via", via(head.version, &self.config.pseudonym));
         match framing {
             Framing::Length(length) => head.fields.push("Content-Length", length),
             Framing::Chunked => head.fields.push("Transfer-Encoding", "chunked"),
@@ -477,9 +496,7 @@ impl Session<'_> {
                 ("X-Forwarded-Proto", "http"),
                 ("X-Forwarded-Host", head.authority.as_str()),
             ] {
-                if head.fields.get_all(name).all(<[u8]>::is_empty) {
-                    head.fields.set(name, value);
-                }
+                head.fields.set(name, value);
             }
         }
     }
@@ -514,14 +531,20 @@ impl Session<'_> {
         match result {
             Ok(true) => Next::Continue,
             Ok(false) => Next::Close,
-            Err(failure) => self.fail(failure, head).await,
+            Err(failure) => {
+                self.keep_on_error = matches!(failure, Failure::Reusable(..));
+                match self.fail(failure, head).await {
+                    Next::Continue => Next::ClientOnly,
+                    end => end,
+                }
+            }
         }
     }
 
     /// Ends a failed exchange in the way the client can best understand.
     async fn fail(&mut self, failure: Failure, head: &RequestHead) -> Next {
         match failure {
-            Failure::Answer(answer, error) => {
+            Failure::Reusable(answer, error) | Failure::Answer(answer, error) => {
                 self.log_failed_answer(answer, &error, head);
                 self.answer(answer, !head.is("HEAD")).await
             }
@@ -629,17 +652,7 @@ impl Session<'_> {
     }
 
     async fn tunnel_direct(&mut self, head: &RequestHead) -> Next {
-        // A client that has used a direct connection for HTTP cannot turn it into a tunnel.
         let target = head.authority.endpoint(443);
-        if self
-            .direct
-            .as_ref()
-            .is_some_and(|(bound, _)| *bound == target)
-        {
-            log!(Warn, "noproxy pipelined CONNECT on HTTP connection",
-                "client_addr" => self.client_addr);
-            return self.answer(ProxyError::MismatchedTarget, true).await;
-        }
         (self.upstream, self.direct) = (None, None);
         match self.dial_direct(&target, "CONNECT").await {
             Ok(conn) => {
@@ -710,14 +723,6 @@ fn asks_for_head(request: &[u8]) -> bool {
     request.starts_with(b"HEAD ")
 }
 
-fn dial_error(error: &io::Error) -> ProxyError {
-    if error.kind() == io::ErrorKind::TimedOut {
-        ProxyError::ConnectionTimeout
-    } else {
-        ProxyError::ConnectionRefused
-    }
-}
-
 enum Hops {
     Forward,
     Exhausted,
@@ -745,16 +750,16 @@ fn max_forwards(head: &mut RequestHead) -> Hops {
 }
 
 /// The answer to a request that may go no further.
-fn local_answer(head: &RequestHead) -> String {
-    let allow = if head.is("OPTIONS") {
-        "Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT\r\n"
-    } else {
-        ""
-    };
-    format!(
-        "HTTP/1.1 200 OK\r\n{allow}Connection: close\r\n\
-         Content-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n"
-    )
+fn local_answer(head: &RequestHead) -> Vec<u8> {
+    if head.is("TRACE") {
+        let echo = head.trace_echo();
+        let mut out = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: message/http\r\nContent-Length: {}\r\n\r\n", echo.len()).into_bytes();
+        out.extend(echo);
+        return out;
+    }
+    b"HTTP/1.1 200 OK\r\nAllow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT\r\n\
+      Connection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n"
+        .to_vec()
 }
 
 /// Eight random lower-case hexadecimal digits.

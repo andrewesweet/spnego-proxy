@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::ProxyError;
+use crate::error::{ProxyError, tls_error};
 use crate::halves::Halves;
 use crate::http::body::{Framing, FramingError, ResponseBody, response_body};
 use crate::http::head::{
@@ -28,6 +28,8 @@ use crate::splice::Socket;
 pub enum Failure {
     /// Nothing of a final response has been sent, so this one can be.
     Answer(ProxyError, String),
+    /// The request was fully consumed and no interim response was sent.
+    Reusable(ProxyError, String),
     /// The response broke off half way. The client must not take it for a complete one.
     CutShort(String),
     /// The client connection is of no more use.
@@ -51,7 +53,7 @@ pub struct Terms<'a> {
 }
 
 pub fn via(version: Version, pseudonym: &str) -> String {
-    format!("{} {pseudonym}", version.as_str())
+    format!("{} {pseudonym}", &version.as_str()[5..])
 }
 
 /// Sends `head` and the request body, and relays the response. The two overlap: a server may
@@ -74,6 +76,10 @@ where
     let patience = Patience::new(terms.response_timeout);
     // Whether bytes of a final response may have reached the client.
     let answered = AtomicBool::new(false);
+    patience.consumed.store(
+        matches!(framing, Framing::None | Framing::Length(0)),
+        Ordering::Relaxed,
+    );
 
     let send = async {
         let mut out = Gather::new(&mut server_write);
@@ -127,7 +133,12 @@ where
             }
             // Part of the request may still be unread. Then neither connection can be reused, as
             // `relay_response` has seen in the progress.
-            result = &mut answer => return result,
+            result = &mut answer => return match result {
+                Err(Failure::Answer(error, text)) if !terms.closing
+                    && patience.consumed.load(Ordering::Relaxed)
+                    && !patience.interim.load(Ordering::Relaxed) => Err(Failure::Reusable(error, text)),
+                other => other,
+            },
         }
     }
 }
@@ -146,11 +157,17 @@ where
     loop {
         let raw = source.head().await.map_err(|error| {
             let answer = match &error {
-                ReadError::CutShort | ReadError::BareLf => ProxyError::UnparseableResponse,
+                ReadError::CutShort if terms.method == b"CONNECT" => {
+                    ProxyError::ConnectionTerminated
+                }
+                ReadError::TooLarge { .. } | ReadError::CutShort | ReadError::BareLf => {
+                    ProxyError::UnparseableResponse
+                }
                 ReadError::Io(e) if e.kind() == io::ErrorKind::TimedOut => {
                     ProxyError::ResponseTimeout
                 }
-                ReadError::Closed | ReadError::Io(_) => ProxyError::ConnectionTerminated,
+                ReadError::Io(e) => tls_error(e).unwrap_or(ProxyError::ConnectionTerminated),
+                ReadError::Closed => ProxyError::ConnectionTerminated,
             };
             Failure::Answer(answer, error.to_string())
         })?;
@@ -167,6 +184,21 @@ where
                 ProxyError::UnparseableResponse,
                 "the server switched protocols without being asked".into(),
             ));
+        }
+        if terms.method == b"CONNECT" {
+            if head.status > 599
+                || (head.version == Version::Http10 && head.fields.contains("Transfer-Encoding"))
+            {
+                return Err(Failure::Answer(
+                    ProxyError::UnparseableResponse,
+                    "invalid CONNECT response".into(),
+                ));
+            }
+            if !(200..300).contains(&head.status) {
+                crate::http::body::content_length(&head.fields).map_err(|e| {
+                    Failure::Answer(ProxyError::InvalidContentLength, e.to_string())
+                })?;
+            }
         }
         if !head.is_interim() {
             if terms.authenticated && head.status == 407 {
@@ -189,6 +221,7 @@ where
         }
         // RFC 9110 §15.2: an HTTP/1.0 client cannot parse an interim response.
         if terms.client == Version::Http11 {
+            patience.interim.store(true, Ordering::Relaxed);
             let mut out = Gather::new(&mut *client);
             response_head(head, None, false, terms, out.head());
             out.flush()
@@ -273,9 +306,13 @@ fn response_head(
     if !chunked {
         head.fields.remove("Trailer");
     }
-    let version = head.version.as_str();
-    head.fields
-        .push("Via", format_args!("{version} {}", terms.pseudonym));
+    head.fields.push("Via", via(head.version, terms.pseudonym));
+    if body.is_some() && terms.method == b"CONNECT" {
+        head.fields.push(
+            "Proxy-Status",
+            format_args!("spnego-proxy; received-status={}", head.status),
+        );
+    }
     // RFC 9110 §6.6.1. The head has only just arrived, so now is the time of receipt.
     if !head.fields.contains("Date") {
         head.fields.push("Date", http_date(Timestamp::now()));

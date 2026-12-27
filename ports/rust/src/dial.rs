@@ -21,10 +21,12 @@ use tokio::task::coop::unconstrained;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
+use crate::error::{ProxyError, tls_error};
 use crate::halves::{self, Halves, Reader, Writer};
 use crate::net::{Endpoint, host_of};
 use crate::splice::Socket;
 use crate::tunnel::{Activity, Side, Tracked};
+use tokio::time::Instant;
 
 type Tcp = Tracked<TcpStream>;
 
@@ -126,57 +128,63 @@ pub struct Dialer {
     pub keepalive: Option<Duration>,
 }
 
+type DialError = (ProxyError, io::Error);
+
 impl Dialer {
-    pub async fn direct(&self, target: &Endpoint) -> io::Result<Conn> {
-        let host = target.host.to_string();
-        let stream = self
-            .within(self.connect(TcpStream::connect((host.as_str(), target.port))))
-            .await?;
-        Ok(Conn {
-            stream: Stream::Plain(stream),
-            buf: BytesMut::new(),
-        })
+    pub async fn direct(&self, target: &Endpoint) -> Result<Conn, DialError> {
+        self.dial(&target.to_string(), None).await
     }
 
-    pub async fn upstream(&self, upstream: &Upstream) -> io::Result<Conn> {
-        let stream = self.within(async {
-            let tcp = self
-                .connect(TcpStream::connect(upstream.address.as_str()))
-                .await?;
-            Ok(match &upstream.tls {
-                None => Stream::Plain(tcp),
-                Some(tls) => {
-                    let connector = TlsConnector::from(Arc::clone(&tls.config));
-                    Stream::Tls(Box::new(connector.connect(tls.name.clone(), tcp).await?))
-                }
-            })
-        });
-        Ok(Conn {
-            stream: stream.await?,
-            buf: BytesMut::new(),
-        })
+    pub async fn upstream(&self, upstream: &Upstream) -> Result<Conn, DialError> {
+        self.dial(&upstream.address, upstream.tls.as_ref()).await
     }
 
-    async fn connect(
-        &self,
-        connect: impl Future<Output = io::Result<TcpStream>>,
-    ) -> io::Result<Tcp> {
-        let stream = connect.await?;
-        self.tune(&stream);
-        Ok(Tracked::new(
-            stream,
-            Side::Server,
-            Arc::new(Activity::new()),
-        ))
-    }
-
-    async fn within<T>(&self, dial: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-        match self.timeout {
-            None => dial.await,
-            Some(limit) => tokio::time::timeout(limit, dial)
+    async fn dial(&self, address: &str, tls: Option<&Tls>) -> Result<Conn, DialError> {
+        let deadline = self.timeout.map(|limit| Instant::now() + limit);
+        let stream = if let Ok(addr) = address.parse::<std::net::SocketAddr>() {
+            connect(deadline, &[addr]).await?
+        } else {
+            let addresses = within(deadline, tokio::net::lookup_host(address))
                 .await
-                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
-        }
+                .map_err(|e| {
+                    (
+                        if e.kind() == io::ErrorKind::TimedOut {
+                            ProxyError::DnsTimeout
+                        } else {
+                            ProxyError::Dns
+                        },
+                        e,
+                    )
+                })?
+                .collect::<Vec<_>>();
+            if addresses.is_empty() {
+                return Err((ProxyError::Dns, io::ErrorKind::NotFound.into()));
+            }
+            connect(deadline, &addresses).await?
+        };
+        self.tune(&stream);
+        let tcp = Tracked::new(stream, Side::Server, Arc::new(Activity::new()));
+        let stream = match tls {
+            None => Stream::Plain(tcp),
+            Some(tls) => {
+                let connector = TlsConnector::from(Arc::clone(&tls.config));
+                let tls = within(deadline, connector.connect(tls.name.clone(), tcp))
+                    .await
+                    .map_err(|e| {
+                        let cause = if e.kind() == io::ErrorKind::TimedOut {
+                            ProxyError::ConnectionTimeout
+                        } else {
+                            tls_error(&e).unwrap_or(ProxyError::TlsProtocol)
+                        };
+                        (cause, e)
+                    })?;
+                Stream::Tls(Box::new(tls))
+            }
+        };
+        Ok(Conn {
+            stream,
+            buf: BytesMut::new(),
+        })
     }
 
     /// Sets the options every socket of the proxy has. A socket that refuses them still works.
@@ -189,6 +197,35 @@ impl Dialer {
             let _ = SockRef::from(stream).set_tcp_keepalive(&probes);
         }
     }
+}
+
+async fn within<T>(
+    deadline: Option<Instant>,
+    work: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    match deadline {
+        None => work.await,
+        Some(at) if at <= Instant::now() => Err(io::ErrorKind::TimedOut.into()),
+        Some(at) => tokio::time::timeout_at(at, work).await?,
+    }
+}
+
+async fn connect(
+    deadline: Option<Instant>,
+    addresses: &[std::net::SocketAddr],
+) -> Result<TcpStream, DialError> {
+    within(deadline, TcpStream::connect(addresses))
+        .await
+        .map_err(|e| {
+            let cause = match e.kind() {
+                io::ErrorKind::TimedOut => ProxyError::ConnectionTimeout,
+                io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable => {
+                    ProxyError::Unroutable
+                }
+                _ => ProxyError::ConnectionRefused,
+            };
+            (cause, e)
+        })
 }
 
 /// The upstream proxy: its address, and how to speak TLS to it.

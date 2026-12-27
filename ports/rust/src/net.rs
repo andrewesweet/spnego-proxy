@@ -206,6 +206,10 @@ impl AllowList {
         let client = client.to_canonical();
         self.0.is_empty() || self.0.iter().any(|range| range.contains(client))
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 #[derive(Debug)]
@@ -265,19 +269,38 @@ impl NoProxy {
     }
 }
 
-/// The ports a CONNECT may name. An empty list and `*` both allow every port.
+/// The ports a CONNECT may name. An explicit `*` allows every valid port; an empty list is refused.
 #[derive(Clone, Debug, Default)]
-pub struct ConnectPorts(Option<Vec<String>>);
+pub struct ConnectPorts(Option<Vec<u16>>);
 
 impl ConnectPorts {
-    pub fn parse(text: &str) -> Self {
-        let ports: Vec<_> = split_csv(text).map(str::to_owned).collect();
-        Self((!ports.is_empty() && !ports.iter().any(|p| p == "*")).then_some(ports))
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut wildcard = false;
+        let mut ports = Vec::new();
+        for entry in split_csv(text) {
+            if entry == "*" {
+                wildcard = true;
+                continue;
+            }
+            let port: u16 = entry
+                .parse()
+                .ok()
+                .filter(|&port| port != 0)
+                .ok_or_else(|| format!("invalid CONNECT port {entry:?}"))?;
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+        if wildcard {
+            return Ok(Self(None));
+        }
+        if ports.is_empty() {
+            return Err("the CONNECT port list is empty".into());
+        }
+        Ok(Self(Some(ports)))
     }
 
     pub fn allows(&self, port: u16) -> bool {
-        self.0
-            .as_ref()
-            .is_none_or(|ports| ports.iter().any(|p| *p == port.to_string()))
+        self.0.as_ref().is_none_or(|ports| ports.contains(&port))
     }
 }

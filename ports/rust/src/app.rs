@@ -104,6 +104,16 @@ async fn serve(options: &Options, tokens: queue::Tokens) -> Option<bool> {
             return None;
         }
     };
+    if config.allow_list.is_empty()
+        && listener
+            .local_addr()
+            .is_ok_and(|addr| !addr.ip().to_canonical().is_loopback())
+    {
+        log!(
+            Warn,
+            "unrestricted listener, use -allowed-ips to restrict access"
+        );
+    }
     let shutdown = CancellationToken::new();
     let signals = [SignalKind::interrupt(), SignalKind::terminate()].map(signal);
     for received in signals {
@@ -185,7 +195,9 @@ fn config(options: &Options, tokens: queue::Tokens) -> Result<Config, (&'static 
         read_timeout: options.read_timeout.limit(),
         response_timeout: options.response_timeout.limit(),
         idle_timeout: options.idle_timeout.limit(),
-        connect_ports: ConnectPorts::parse(&options.connect_ports),
+        tunnel_setup_timeout: options.tunnel_setup_timeout.limit(),
+        connect_ports: ConnectPorts::parse(&options.connect_ports)
+            .map_err(|e| ("invalid -connect-ports", e))?,
         allow_list,
         noproxy: NoProxy::parse(&patterns),
         forwarded: options.forwarded,

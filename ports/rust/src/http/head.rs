@@ -275,6 +275,41 @@ impl RequestHead {
         out
     }
 
+    /// The parser rejects folded requests, so every field occupies exactly one line.
+    pub fn trace_echo(&self) -> Vec<u8> {
+        let mut echo = Vec::new();
+        for (i, line) in self
+            .fields
+            .received
+            .split_inclusive(|&b| b == b'\n')
+            .enumerate()
+        {
+            if i > 0
+                && let Some(colon) = line.iter().position(|&b| b == b':')
+            {
+                let name = line[..colon].to_ascii_lowercase();
+                if [
+                    "auth",
+                    "cookie",
+                    "token",
+                    "secret",
+                    "password",
+                    "session",
+                    "key",
+                    "jwt",
+                    "signature",
+                ]
+                .iter()
+                .any(|word| memchr::memmem::find(&name, word.as_bytes()).is_some())
+                {
+                    continue;
+                }
+            }
+            echo.extend_from_slice(line);
+        }
+        echo
+    }
+
     pub fn method_str(&self) -> &str {
         std::str::from_utf8(&self.method).unwrap_or("?")
     }

@@ -75,8 +75,9 @@ pub fn config(upstream: SocketAddr, tokens: Tokens) -> Config {
         },
         read_timeout: None,
         response_timeout: Some(Duration::from_secs(3)),
+        tunnel_setup_timeout: None,
         idle_timeout: None,
-        connect_ports: ConnectPorts::parse(""),
+        connect_ports: ConnectPorts::parse("*").unwrap(),
         allow_list: AllowList::parse("").expect("empty allow list is valid"),
         noproxy: NoProxy::parse(""),
         forwarded: false,
@@ -276,6 +277,13 @@ impl Response {
 
 pub async fn read_response(wire: &mut Wire) -> Response {
     let head_bytes = wire.read_head_bytes().await.expect("read response head");
+    for (index, byte) in head_bytes.iter().enumerate() {
+        assert!(
+            *byte != b'\n' || (index > 0 && head_bytes[index - 1] == b'\r'),
+            "bare LF in response head: {:?}",
+            String::from_utf8_lossy(&head_bytes)
+        );
+    }
     let head = parse_head(&head_bytes);
     let status = head.status();
     let body = if (100..200).contains(&status) || status == 204 || status == 304 {

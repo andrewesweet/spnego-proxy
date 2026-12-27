@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use proptest::prelude::*;
-use spnego_proxy::net::{AllowList, Authority, Endpoint, Host, NoProxy};
+use spnego_proxy::net::{AllowList, Authority, ConnectPorts, Endpoint, Host, NoProxy};
 
 fn host_of(text: &str) -> Host {
     if let Ok(address) = text.parse::<IpAddr>() {
@@ -295,6 +295,54 @@ fn invalid_allowlist_entries_are_refused() {
     ] {
         let result = AllowList::parse(input);
         assert!(result.is_err(), "{input} should be refused");
+    }
+}
+
+#[test]
+fn allowlist_reports_whether_it_is_empty() {
+    assert!(
+        AllowList::parse("")
+            .expect("empty allowlist is valid")
+            .is_empty()
+    );
+    assert!(
+        AllowList::parse(" , \t , ")
+            .expect("blank allowlist is valid")
+            .is_empty()
+    );
+    assert!(
+        !AllowList::parse("127.0.0.1")
+            .expect("valid allowlist")
+            .is_empty()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// HTTP-2 and TUNNEL-3
+// ---------------------------------------------------------------------------
+
+#[test]
+fn connect_ports_refuse_an_empty_list_and_wildcard_allows_all() {
+    for text in ["", " ", ",", " , \t, "] {
+        assert!(ConnectPorts::parse(text).is_err(), "{text:?}");
+    }
+    let all = ConnectPorts::parse("*").expect("explicit wildcard");
+    for port in [1, 25, 443, 8443, 65535] {
+        assert!(all.allows(port), "{port}");
+    }
+    let mixed = ConnectPorts::parse("443, *").expect("wildcard among ports");
+    assert!(mixed.allows(25));
+}
+
+#[test]
+fn connect_ports_compare_by_port_number() {
+    let list = ConnectPorts::parse("0443, 8443").expect("valid port list");
+    assert!(list.allows(443));
+    assert!(list.allows(8443));
+    assert!(!list.allows(4430));
+    assert!(!list.allows(25));
+    for text in ["0", "65536", "not-a-port", "443, 0"] {
+        assert!(ConnectPorts::parse(text).is_err(), "{text:?}");
     }
 }
 

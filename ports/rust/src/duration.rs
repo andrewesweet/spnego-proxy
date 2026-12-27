@@ -24,6 +24,11 @@ impl Span {
             .map(Duration::from_nanos)
     }
 
+    /// Whether the span lies below zero.
+    pub const fn is_negative(self) -> bool {
+        self.0 < 0
+    }
+
     /// Reads Go's syntax: an optional sign, then decimal numbers each with a unit.
     pub fn parse(text: &str) -> Option<Self> {
         let (negative, mut rest) = match text.as_bytes().first()? {
@@ -188,6 +193,14 @@ mod tests {
         assert_eq!(Span(0).limit(), None);
         assert_eq!(Span(-1).limit(), None);
         assert_eq!(Span(5).limit(), Some(Duration::from_nanos(5)));
+    }
+
+    #[test]
+    fn recognises_spans_below_zero() {
+        assert!(Span::from_nanos(-1).is_negative());
+        assert!(Span::from_secs(-1).is_negative());
+        assert!(!Span::from_nanos(0).is_negative());
+        assert!(!Span::from_secs(1).is_negative());
     }
 
     proptest! {
