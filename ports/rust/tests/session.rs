@@ -1003,9 +1003,16 @@ async fn a_pipelined_request_after_a_loop_error_gets_its_own_answer() {
 /// HTTP-14. A complete upload followed by a local error keeps the next pipelined request clean.
 #[tokio::test]
 async fn a_pipelined_request_after_a_complete_upload_error_is_answered_in_order() {
-    for body in [
-        "Content-Length: 8\r\n\r\nbody-one",
-        "Transfer-Encoding: chunked\r\n\r\n8\r\nbody-one\r\n0\r\n\r\n",
+    const FIXED: &str = "Content-Length: 8\r\n\r\nbody-one";
+    const CHUNKED: &str = "Transfer-Encoding: chunked\r\n\r\n8\r\nbody-one\r\n0\r\n\r\n";
+    const BAD_HEAD: &[u8] = b"NOT HTTP\r\n\r\n";
+    const BAD_CHUNK: &[u8] =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\nx\r\n0\r\n\r\n";
+    for (body, reply) in [
+        (FIXED, BAD_HEAD),
+        (CHUNKED, BAD_HEAD),
+        (FIXED, BAD_CHUNK),
+        (CHUNKED, BAD_CHUNK),
     ] {
         let seen = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
         let record = Arc::clone(&seen);
@@ -1032,7 +1039,7 @@ async fn a_pipelined_request_after_a_complete_upload_error_is_answered_in_order(
                     .expect("record lock")
                     .push((head.target().to_owned(), forwarded));
                 if number == 1 {
-                    let _ = wire.write_all(b"NOT HTTP\r\n\r\n").await;
+                    let _ = wire.write_all(reply).await;
                 } else {
                     let _ = wire
                         .write_all(

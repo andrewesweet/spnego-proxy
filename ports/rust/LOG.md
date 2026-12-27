@@ -461,6 +461,11 @@ All 20 bare LF cases gave 502 when the fault arrived with the head. These covere
 ordinary and last chunk sizes with and without extensions, and the end of the data.
 Bad sizes, a wrong data terminator and a malformed trailer also gave 502.
 
+Across both routes, all 16 persistent GETs without a prior 103 kept the client
+connection after the 502. Each next request opened a new server connection.
+After a complete fixed-length or chunked POST to the upstream proxy, a bad
+chunk also gave 502 and the pipelined GET received its own 200.
+
 After the client read the 200, malformed chunks and early EOF caused a reset
 without a second status or a last chunk. The proxy flushes before reading again,
 so it has already sent the head when it learns of EOF. An in-memory test also

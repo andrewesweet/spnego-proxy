@@ -419,9 +419,11 @@ async fn malformed_chunks_before_the_first_final_write_get_a_protocol_error() {
                 assert!(std::str::from_utf8(&error.body).unwrap().contains(peer));
                 if version == "1.1" && path != "hints" {
                     assert_eq!(error.header("Connection"), None);
+                    let before = route.server.connection_count();
                     let next = format!("GET http://{host}/ok HTTP/1.1\r\nHost: {host}\r\n\r\n");
                     client.write_all(next.as_bytes()).await.unwrap();
                     assert_eq!(read_response(&mut client).await.body, b"ok");
+                    assert_eq!(route.server.connection_count(), before + 1, "{request}");
                 } else {
                     assert_eq!(error.header("Connection"), Some("close"));
                     let (rest, end) = client.read_to_eof().await;
