@@ -372,6 +372,133 @@ func runPromiseBreaker2SilentDeadline(ctx context.Context, cc *CaseContext) erro
 	return nil
 }
 
+// runPromiseBreaker3AbandonedLogin is FEAT-RULE-30 for a login whose client
+// leaves, and for one whose proof gets no answer.
+func runPromiseBreaker3AbandonedLogin(ctx context.Context, cc *CaseContext) error {
+	return together(map[string]func() error{
+		"client leaves": func() error { return breakerClientLeaves(ctx, cc) },
+		"lost answer":   func() error { return breakerOneProof(ctx, cc) },
+	})
+}
+
+// breakerClientLeaves has a KDC that takes a quarter of a second for each
+// answer. The client leaves when its proof is on the way. The login goes on
+// (BREAKER-3), so the next request finds a ticket.
+func breakerClientLeaves(ctx context.Context, cc *CaseContext) error {
+	const delay = 250 * time.Millisecond
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
+	if err != nil {
+		return err
+	}
+	defer k.Stop()
+	defer relay.Close()
+	relay.SetDelay(delay)
+	up, err := StartRecordingUpstream()
+	if err != nil {
+		return err
+	}
+	defer up.Close()
+	start := func() (*env.Proxy, error) {
+		return promiseStartProxy(ctx, cc, k, up.Addr, "-cb-threshold", "1000", "-cb-timeout", "30s")
+	}
+
+	// A proxy may give a KDC up after a time that it chooses. Only one that has
+	// waited for such answers with a client that stays is judged.
+	first, err := start()
+	if err != nil {
+		return err
+	}
+	defer first.Stop()
+	m, _, err := promiseRequest(first.Addr, testGET, promiseAttemptTimeout)
+	if err != nil {
+		return fmt.Errorf("client that stays: %w", err)
+	}
+	if m.StatusCode != 200 {
+		return notMeasured("the proxy does not wait %s for an answer of the KDC: status %d", delay, m.StatusCode)
+	}
+
+	second, err := start()
+	if err != nil {
+		return err
+	}
+	defer second.Stop()
+	before, granted, since := countKDC(relay), relay.ServiceGranted(), time.Now()
+	conn, err := dialRuleProxy(ctx, second.Addr, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, testGET); err != nil {
+		return fmt.Errorf("client that leaves: write: %w", err)
+	}
+	for countKDC(relay).proofs == before.proofs {
+		if time.Since(since) > 5*time.Second {
+			return notMeasured("no proof reached the KDC within 5s")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if relay.ServiceGranted() != granted {
+		return notMeasured("the login was over before the client could leave")
+	}
+	closeRuleReset(conn)
+	if err := sleepCtx(ctx, 2*delay+ptTol); err != nil {
+		return err
+	}
+	slow := func(err error) error {
+		if d := relay.SlowestAnswer(since); d > delay+quickKDC {
+			return notMeasured("the KDC took %s for an answer: %w", d.Round(time.Millisecond), err)
+		}
+		return err
+	}
+	if relay.ServiceGranted() == granted {
+		return slow(errors.New("the login ended when its client left: no service ticket was granted for it"))
+	}
+	after := countKDC(relay)
+	m, _, err = promiseRequest(second.Addr, testGET, promiseAttemptTimeout)
+	if err != nil {
+		return fmt.Errorf("the next request: %w", err)
+	}
+	if err := breakerSuccess(m, up, 2, "the next request"); err != nil {
+		return err
+	}
+	return slow(silentKDC(ctx, relay, after, "the request after the login of a client that left"))
+}
+
+// breakerOneProof loses the answer to a proof. The attempt has made its one
+// proof then (BREAKER-4), and it may only send copies.
+func breakerOneProof(ctx context.Context, cc *CaseContext) error {
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
+	if err != nil {
+		return err
+	}
+	defer k.Stop()
+	defer relay.Close()
+	relay.SetDropProofAnswers(true)
+	up, err := StartRecordingUpstream()
+	if err != nil {
+		return err
+	}
+	defer up.Close()
+	p, err := promiseStartProxy(ctx, cc, k, up.Addr, "-cb-threshold", "1000", "-cb-timeout", "30s")
+	if err != nil {
+		return err
+	}
+	defer p.Stop()
+	before := countKDC(relay)
+	m, _, err := promiseRequest(p.Addr, testGET, promiseAttemptTimeout)
+	if err != nil {
+		return fmt.Errorf("request with a lost answer: %w", err)
+	}
+	if err := breakerRefusal(m, up, 0, "request with a lost answer"); err != nil {
+		return err
+	}
+	if err := sleepCtx(ctx, 300*time.Millisecond); err != nil {
+		return err
+	}
+	_, err = oneLogin(relay, before, "request with a lost answer")
+	return err
+}
+
 // ---------------------------------------------------------------------------
 // FEAT-RULE-31 / BREAKER-15 (B2)
 
@@ -1267,16 +1394,14 @@ func runPromiseBreaker6RefreshEarly(ctx context.Context, cc *CaseContext) error 
 	}
 	forward := func(s *side) error {
 		label := "request past 5/6, " + s.name
-		t0 := time.Now()
-		m, _, err := promiseRequest(s.p.Addr, testGET, 5*time.Second)
+		// At once, with the tolerance. A longer wait would run into the end of
+		// the ticket.
+		m, _, err := promiseRequest(s.p.Addr, testGET, 2*time.Second)
 		if err != nil {
 			return fmt.Errorf("%s: not forwarded beside the refresh: %w", label, err)
 		}
 		if err := breakerSuccess(m, s.up, 2, label); err != nil {
 			return err
-		}
-		if elapsed := time.Since(t0); elapsed > 3*time.Second {
-			return fmt.Errorf("%s: took %s, want forwarded at once with the held service ticket", label, elapsed.Round(time.Millisecond))
 		}
 		book := newTokenBook(k)
 		for i, r := range s.up.Requests() {
@@ -1743,6 +1868,60 @@ func runPromiseBreaker16ConnectRetry(ctx context.Context, cc *CaseContext) error
 	return err
 }
 
+// runPromiseBreaker8Unreached closes the port of the KDC, so that a login finds
+// nobody there. That is a failure that counts (BREAKER-8), and with a threshold
+// of 1 it opens the breaker. Then a KDC is there again, on the same port.
+func runPromiseBreaker8Unreached(ctx context.Context, cc *CaseContext) error {
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
+	if err != nil {
+		return err
+	}
+	defer k.Stop()
+	defer func() { relay.Close() }()
+	up, err := StartRecordingUpstream()
+	if err != nil {
+		return err
+	}
+	defer up.Close()
+	// The attempt may last L = 30 s, and the breaker is open from its end.
+	p, err := promiseStartProxy(ctx, cc, k, up.Addr, "-cb-threshold", "1", "-cb-timeout", "60s")
+	if err != nil {
+		return err
+	}
+	defer p.Stop()
+	port := relay.Port()
+	relay.Close()
+	release, err := env.HoldPort(port)
+	if err != nil {
+		return notMeasured("the port of the KDC could not be kept closed: %w", err)
+	}
+	defer release()
+	m, _, err := promiseRequest(p.Addr, testGET, promiseAttemptTimeout)
+	if err != nil {
+		return fmt.Errorf("no KDC at the port: %w", err)
+	}
+	if m.StatusCode < 500 {
+		return fmt.Errorf("no KDC at the port: status %d, want a refusal", m.StatusCode)
+	}
+	release()
+	again, err := k.ScriptOn(port, env.KDCProxyOptions{})
+	if err != nil {
+		return notMeasured("the KDC could not come back to its port: %w", err)
+	}
+	relay = again
+	m, _, err = promiseRequest(p.Addr, testGET, promiseAttemptTimeout)
+	if err != nil {
+		return fmt.Errorf("next request, KDC there again: %w", err)
+	}
+	if n := relay.DistinctASRequests(); n != 0 || m.StatusCode < 500 {
+		return fmt.Errorf("next request: status %d with %d AS requests, want a refusal by the open breaker: a KDC that nobody reached is a failure too", m.StatusCode, n)
+	}
+	if n := up.Connections(); n != 0 {
+		return fmt.Errorf("%d connections went upstream without a ticket", n)
+	}
+	return nil
+}
+
 func runPromiseBreaker16POST407(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -1870,6 +2049,16 @@ func init() {
 		ID: "rule-breaker-2-silent-deadline", Catalogue: "FEAT-RULE-30", Parallel: true,
 		Catches: "leaves a silent-KDC request or a late joiner unanswered past L=30s, or sends a TGS request for it",
 		Run:     runPromiseBreaker2SilentDeadline,
+	})
+	registerCoded(CodedCase{
+		ID: "rule-breaker-3-abandoned-login", Catalogue: "FEAT-RULE-30", Parallel: true,
+		Catches: "ends a login when its client leaves, or makes a second proof when the answer to the first one is lost",
+		Run:     runPromiseBreaker3AbandonedLogin,
+	})
+	registerCoded(CodedCase{
+		ID: "rule-breaker-8-unreached", Catalogue: "FEAT-RULE-12", Parallel: true,
+		Catches: "does not count an attempt that found no KDC at the port, so that the breaker stays closed",
+		Run:     runPromiseBreaker8Unreached,
 	})
 	registerCoded(CodedCase{
 		ID: "rule-breaker-15-alternating-pause", Catalogue: "FEAT-RULE-31", Parallel: true,
