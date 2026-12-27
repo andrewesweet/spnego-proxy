@@ -1,0 +1,96 @@
+# Upgrading from v1.3.11 to v2.0.0
+
+Start with a copy of your service command. Check the startup conditions below, then update clients and alerts that assume every Kerberos failure returns 502. Before a rolling restart, make sure clients can handle both versions.
+
+The comparison below uses v1.3.11 as the baseline. A change that has already shipped in a later 1.3.x patch needs no second migration. All 25 existing flags keep their names and declared defaults. Four new flags introduce three limits. [Verification and test changes](v2-verification.md) describes the checks against contract v2.3.2. Rule names in this guide identify the relevant behaviour. Limits and configuration choices are product policy unless an RFC is cited.
+
+## Check startup first
+
+Earlier versions accepted some unusable settings, sometimes failing only on the first request. In v2 invalid settings in these areas stop startup with status 1. Correct them before deploying. No switch restores the previous interpretation.
+
+| Check | Earlier behaviour | Required action and reason |
+| --- | --- | --- |
+| Durations | Negative values could disable a timer or expire it immediately. | Use non-negative values. Keep `-cb-timeout` and `-password-pause` strictly positive. HTTP-10 prevents accidental changes of timeout policy. |
+| Password limits | There was no password pause setting. | Choose `-password-tries` between 0 and 4294967295 and a positive `-password-pause`, even when the cap is off (BREAKER-15). |
+| CONNECT ports | An explicitly empty `-connect-ports` list allowed any port. | Omit the option for 443, give a comma-separated list or explicitly use `-connect-ports '*'` for unrestricted ports. HTTP-2 and TUNNEL-3 make the choice explicit (RFC 9110 §9.3.6). |
+| Password file | Only the first 4096 bytes were read. | Keep the entire file within 4096 bytes, including the line ending. Remove group and other permissions and keep the file readable after startup. FEAT-AUTH-4 prevents a truncated login. |
+| Kerberos request types | Empty or unsupported encryption lists could reach the KDC. | Check both `default_tkt_enctypes` and `default_tgs_enctypes`. Each needs at least one supported type. Separate names with spaces. `permitted_enctypes` alone does not set either list. LIBRARY-5, RFC 4120 §5.4.1. |
+
+A malformed flag or duration still exits with status 2. A bad `-allowed-ips` entry still exits with status 1. An empty allowlist on a non-loopback listener now logs one warning, including on wildcard binds. The listener still starts. Bind to loopback or provide an allowlist to avoid the warning (HTTP-11).
+
+## Decide how long clients can wait
+
+| Limit | v1.3.11 | v2 and operator action |
+| --- | --- | --- |
+| Waiting for a response | No separate limit. | `-response-timeout 5m` limits each wait for the next response bytes on both routes, including a CONNECT answer. Upload time and client back-pressure do not count. Before the final head a timeout can yield 504. During a body it ends the transfer. Use `-response-timeout 0` for the old unlimited wait (FEAT-LIMITS-4, RFC 9110 §15.6.5). |
+| Setting up CONNECT | No total setup limit. | `-tunnel-setup-timeout 10m` runs from admission through authentication, connection and the upstream answer. A timeout returns 504 with the failed step in `Proxy-Status`. Set `-tunnel-setup-timeout 0` to remove this limit. Other timers still apply (TUNNEL-6). |
+| Unconfirmed password attempts | No separate cap across different password values. | A process pauses after `-password-tries 4` proofs without confirmation. The pause lasts `-password-pause 17m`. Choose limits for the account policy and the number of processes. `-password-tries 0` disables this cap. Values above 4294967295 or below zero fail at startup (BREAKER-15). |
+| Waiting for a request | A silent read timeout could produce 400. A zero duration set an immediate deadline. | Silence now closes without an answer. An incomplete head gets 408. The 30 s timer covers the whole head. `-read-timeout 0` disables it. Use a positive duration to bound idle clients. There is no switch for the old error (HTTP-5, RFC 9110 §15.5.9). |
+
+The earliest applicable deadline wins. For an established tunnel, `-idle-timeout` still defaults to five minutes. It also limits a blocked write. Set it to zero to disable both limits. The [flag table](../README.md#flags) lists the defaults.
+
+## Update Kerberos error handling
+
+v1.3.11 commonly returned 502 when it could not get a token. In v2, use the status and `Proxy-Status` together. A failed credential lookup is local to the proxy. The upstream has not necessarily received a request. There is no flag for the old mapping (BREAKER-13 and BREAKER-14, RFC 9110 §§10.2.3 and 15.6, RFC 9209 §2).
+
+| Client sees | What to do |
+| --- | --- |
+| 500 `proxy_configuration_error` | Check the password, file access, login principal, service principal and realm. A missing or rejected password without a usable ticket, an unknown principal or an expired password can require intervention. No `Retry-After` is sent. |
+| 503 `proxy_internal_error` | Wait at least the number of seconds in `Retry-After`. The KDC may be unavailable, a pause or breaker may be active, or the native cache failure may be ambiguous. An open breaker can temporarily hide a configuration error. |
+| 502 after upstream 407 | Check the proxy service principal and the upstream authentication policy. The proxy handles the challenge. It never repeats a plain request. For CONNECT it can make one fresh attempt. Inspect `proxy_internal_error` and `received-status=407` instead of expecting a challenge (BREAKER-16, TUNNEL-7, RFC 9110 §11.7). |
+
+### Ticket acquisition and renewal
+
+- Requests previously queued behind separate token calls. They now share an outstanding acquisition with a 30 s budget. A client leaving does not cancel it for others. One failed attempt adds one failure. Successful requests still receive distinct authenticators. Adjust `-cb-threshold` and `-cb-timeout` for the shared count. Neither flag restores per-client counting (BREAKER-1 to BREAKER-4 and BREAKER-8, RFC 4120 §3.2).
+- Password mode still contacts the KDC on demand and starts refreshing the granting ticket in its final sixth of life. Previously a failed refresh could block the request. The proxy can now continue using a valid service ticket during refresh or after a failed refresh. Keep the password file available for refresh. An upstream 407 can trigger one refresh per `-cb-timeout`. Avoid relying on background renewal or a restart to clear errors (BREAKER-6 and BREAKER-7, RFC 4120 §§3.1 and 3.3).
+- The proxy used to check the file at login. It now checks again before sending a proof. It still stops using a rejected value until the value changes. A lost reply counts towards the pause. A proof accepted by the KDC counts as confirmed even if the proxy later rejects the ticket. Replacing a password file with the same value does not clear a rejection. Counts are per process and lost at restart (BREAKER-5 and BREAKER-15).
+- On macOS the native provider used to probe credentials at startup. Now the first request triggers the lookup. Check the service account with `klist` and refresh with `kinit` when needed. A successful start alone says nothing about ticket availability. An indeterminate cache failure gives the temporary response above (FEAT-AUTH-10, BREAKER-6 and BREAKER-13).
+
+There is no compatibility flag for the previous ticket lifecycle or startup probe.
+
+### Check the network and realm configuration
+
+| Area | Change and action |
+| --- | --- |
+| KDC selection | The former library-driven exchange now uses TCP with one attempt budget. Allow TCP access to the listed KDCs. With no list, set `dns_lookup_kdc = true` to enable discovery and check the TCP SRV records and their priorities. An unreachable or silent KDC can give way to another before a password proof is sent. A lost proof reply does not cause a resend (BREAKER-4, LIBRARY-4, RFC 4120 §7.2). |
+| Time and realm | The old service-ticket path could accept a start time beyond the configured skew. Both login and service replies now respect `clockskew` and expiry. Synchronise clocks. Host mapping in `[domain_realm]` is case-insensitive and uses an exact host before the longest matching suffix. Verify the service realm separately from `-realm` (LIBRARY-6 and LIBRARY-7, RFC 4120 §§3.1.5 and 3.3.4). |
+| DNS and TCP | A short deadline could expire before the other address family had a turn. Both routes now stagger attempts by 250 ms normally, or a quarter of a short remaining budget with a 10 ms floor. DNS uses part of the same budget. Increase `-dial-timeout` if lookup is slow. Zero removes the dial limit (LIBRARY-8, RFC 8305 §5). |
+| TLS | Earlier error reporting could group a certificate or handshake problem with a refused connection. Check the reported TLS cause. Use the correct DNS name or IP and a complete trust bundle. `-upstream-ca` replaces the default roots. A trusted issuing CA suffices. Partial wildcards do not match. No revocation lookup is promised (LIBRARY-1 to LIBRARY-3, RFC 9525 §6). |
+
+No switch restores the previous selection, validation or error classification.
+
+## Update HTTP clients and monitoring
+
+There is no switch to restore the old parsing, forwarding or error responses. Test clients that compare a complete status line, header block or error body. Prefer the numeric status and structured `Proxy-Status` fields.
+
+| Area | v1.3.11 | v2 and action |
+| --- | --- | --- |
+| Request syntax | Some malformed requests were accepted or had fields dropped. A leading empty line could be rejected. | Use HTTP/1.x with CRLF on every head line. The proxy rejects HTTP/2 requests with 400 (STD-M1 and STD-M2). One preceding empty CRLF is allowed. Remove spaces before header colons. Include exactly one valid `Host` on HTTP/1.1, including absolute URLs and CONNECT. A bad head gets 400 and closes, including on reuse (STD-C8, STD-E10, HTTP-4, RFC 9112 §§2.2, 3.2 and 5.1). |
+| Sizes and framing | There was no equivalent 1 MiB head limit. The proxy could choose a framing field and continue. | Keep the request line and fields, including the final CRLF, within 1 MiB. A long request line gets 414 and a long head gets 431. Send a valid length or transfer coding. A request carrying both gets 400 and closes (HTTP-1, HTTP-3, STD-E5, RFC 9112 §6.3, RFC 6585 §5). |
+| Via | Entries used the long form, such as `HTTP/1.1 name`. | Parse `1.1 name` or `1.0 name`. Via records the version received on each hop, even when the outgoing response uses HTTP/1.1. Earlier entries remain in order. HTTP/1.0 clients must reconnect after the answer (HTTP-9, RFC 9110 §7.6.3). |
+| Forwarding | Earlier host and protocol values could survive. A missing User-Agent could acquire a Go default. | On the upstream route with `-x-forwarded-for` the proxy appends the client address and replaces the scheme and host with one value each. Omit the flag to disable this feature. Expect no invented User-Agent. Connection-specific fields and named trailers end at the hop (HTTP-12, STD-B1, RFC 9110 §§7.6.1 and 10.1.5). |
+| TRACE and OPTIONS | A local terminal TRACE could return an empty body. | TRACE at `Max-Forwards: 0` echoes a screened request as `message/http`. The request line and unfiltered fields remain visible. Keep secrets out of both. OPTIONS stays empty (HTTP-13, RFC 9110 §§7.6.2 and 9.3.8). |
+| Local errors | Errors typically ended the client connection. A HEAD error could carry a body. | HEAD errors have no body. Reuse is possible for a complete valid HTTP/1.1 request if no response bytes have been sent and neither side requested closure. Check `Connection`. CONNECT refusals, denied or excess clients and incomplete requests still close (HTTP-14, RFC 9110 §9.3.2 and RFC 9112 §9.3). |
+| Response handling | Malformed responses could cause a silent close, especially on direct routes. The proxy could pass through the server version and omit Date. | Expect HTTP/1.1 and a Date where required. A space before a response field colon is removed. Bare LF is accepted on response heads and CRLF is sent. Invalid headers or lengths, unsupported 101 upgrades and HTTP/1.0 transfer coding yield 502. A silent server close is classified separately. Update direct-route diagnostics to refer to the target (HTTP-4, HTTP-6, HTTP-7, STD-C6, STD-C10, STD-I5, STD-J2, RFC 9112 §§2.3, 5.1 and 6.1). |
+
+### Adapt error and log parsers
+
+The old generic dial and relay failures now have separate error types (HTTP-6, HTTP-7, TUNNEL-6, RFC 9209 §2.3).
+
+- Look for `dns_error`, `dns_timeout` and `destination_ip_unroutable` before treating a failed connection as a refusal.
+- Distinguish `tls_certificate_error`, `tls_alert_received` and `tls_protocol_error`. Check the trust bundle before changing TLS policy.
+- An unanswered exchange can give `connection_terminated`. Invalid server responses give `http_protocol_error`. For a response with both a transfer coding and a length, the proxy removes the length and logs a warning with the direction and action (STD-E1, RFC 9112 §6.3).
+- On a 504 during CONNECT setup, use the [step table](../README.md#tunnel-setup-timeout). A wait for a credential can give `proxy_internal_error` without the retry advice of a 503.
+
+The log format and destination remain unchanged. Match the structured fields. Monitor breaker transitions and password rejection and recovery events (FEAT-LOG-5 and FEAT-LOG-6).
+
+## Check CONNECT and shutdown
+
+- **Admission.** Older handling compared port spellings and could refuse a valid CONNECT after a direct GET. Use a valid `host:port` with a decimal port from 1 to 65535. `0443` and `443` denote the same port. Omit content or send a single zero length. Bad requests get 400 before the port policy runs. A disallowed port gets 403. A new CONNECT gets a fresh route and connection. The proxy holds up to 1 MiB of early client data until agreement (HTTP-8, TUNNEL-1 to TUNNEL-4, RFC 9110 §9.3.6).
+- **Agreement.** Earlier upstream success responses lost fields other than Via and an invalid body length could prevent the tunnel opening. A successful CONNECT now keeps the end-to-end fields and ignores body framing. Start consuming tunnel bytes immediately after the empty line. On an upstream refusal, read the body and the last `Proxy-Status` member with `received-status`. Discard an incomplete refusal. The proxy drains the client connection for up to five seconds after a complete refusal and processes no further requests (TUNNEL-4 to TUNNEL-9, RFC 9110 §9.3.6 and RFC 9209 §2.1).
+- **Capacity.** The default remains 512 active clients. Excess clients previously waited in the listen queue. Up to 64 extra clients can now wait for admission or a refusal. Each gets a place within three seconds or a 503 `proxy_internal_response` and a close. There is no `Retry-After` for this response. Clients outside `-allowed-ips` get an immediate 403 even at capacity. Further clients can still wait in the listen queue. Budget descriptors for those clients as well as server connections. Back off on 503. `-max-conns 0` removes the limit, with no switch for the old queuing policy (TUNNEL-19, RFC 9110 §15.6.4).
+- **Transfer.** A stalled peer or shutdown could previously leave work outstanding or make a truncated exchange look complete. The proxy now bounds pending relay data to 1 MiB per direction and the final drain to five seconds. Treat a reset as an interrupted transfer. Plain TCP and TLS 1.3 permit a reverse reply after half-close. With TLS 1.2 the proxy waits for the server to finish and replies to its close notification. It cannot signal the end of the client upload separately. Prefer TLS 1.3 if a target waits for upload EOF. TCP probes now apply to both connections. `-keepalive 0` disables them (TUNNEL-11 to TUNNEL-18, RFC 8446 §6.1).
+- **Shutdown.** Signal handling now starts before the listener becomes visible. The proxy stops admitting work, closes idle sessions and waits for active transfers within `-drain-timeout`. At expiry the remaining connections are cut. Allow for this in the service manager. Zero stops immediately. There is no switch for the former timing (TUNNEL-17).
+- **Logs.** Previously the two copy directions logged separately. Expect one INFO `tunnel closed` summary per opened tunnel with endpoints, reason and byte counts. A direct tunnel omits `upstream_addr`. Update dashboards to distinguish idle and write timeouts, aborts, shutdown and completion. The counts measure bytes passed to the next connection. The application may have read fewer bytes. There is no switch for the previous event set (TUNNEL-20, FEAT-LOG-4).
+
+For validation details see [the release checks](v2-verification.md).
