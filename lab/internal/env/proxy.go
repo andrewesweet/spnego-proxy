@@ -33,6 +33,7 @@ type Proxy struct {
 	Addr string
 	PID  int
 
+	port       int
 	cmd        *exec.Cmd
 	unit       string
 	cgroupPath string
@@ -203,6 +204,12 @@ func StartProxy(ctx context.Context, bin string, k *KDC, upstream string, l Limi
 	if err != nil {
 		return nil, err
 	}
+	started := false
+	defer func() {
+		if !started {
+			releasePort(port)
+		}
+	}()
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	unit := newUnit("lab-proxy")
 
@@ -275,7 +282,9 @@ func StartProxy(ctx context.Context, bin string, k *KDC, upstream string, l Limi
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start systemd-run: %w", err)
 	}
+	started = true // Stop owns the reservation from here.
 	p := &Proxy{
+		port:      port,
 		Addr:      addr,
 		PID:       cmd.Process.Pid,
 		cmd:       cmd,
@@ -516,6 +525,9 @@ func (p *Proxy) Stop() error {
 				}
 				<-p.guardianDone
 			}
+		}
+		if p.stopErr == nil {
+			releasePort(p.port)
 		}
 	})
 	return p.stopErr
