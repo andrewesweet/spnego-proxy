@@ -117,6 +117,17 @@ func getPassword(passwordFile string) ([]byte, error) {
 	return bytes.TrimRight(password, "\r\n"), nil
 }
 
+// Keep the recovery boundary around the library parser alone. Startup
+// must fail before asking for a password if the configuration is invalid.
+func loadKerberosConfig(path string) (_ *config.Config, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("invalid Kerberos configuration")
+		}
+	}()
+	return config.Load(path)
+}
+
 // NewGokrb5TokenProvider creates a token provider using gokrb5 with password-based auth.
 func NewGokrb5TokenProvider(user, realm, cfgFile, passwordFile, proxy, explicitSPN string, debug bool) (*Gokrb5TokenProvider, error) {
 	if cfgFile == "" || realm == "" {
@@ -132,7 +143,7 @@ func NewGokrb5TokenProvider(user, realm, cfgFile, passwordFile, proxy, explicitS
 		spnVal = normalizeSPN(spnVal, '/', '@')
 	}
 
-	cfg, err := config.Load(cfgFile)
+	cfg, err := loadKerberosConfig(cfgFile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load kerberos config: %w", err)
 	}
