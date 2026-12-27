@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	crand "crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -61,14 +62,8 @@ func injectForwardingHeaders(req *http.Request, clientAddr string, fwdCfg Forwar
 		clientIP := extractHost(clientAddr)
 		// H2
 		appendHeaderValue(req.Header, headerXForwardedFor, clientIP)
-		// H3
-		if req.Header.Get(headerXForwardedProto) == "" {
-			req.Header.Set(headerXForwardedProto, schemeHTTP)
-		}
-		// H4
-		if req.Header.Get(headerXForwardedHost) == "" {
-			req.Header.Set(headerXForwardedHost, req.Host)
-		}
+		req.Header.Set(headerXForwardedProto, schemeHTTP)
+		req.Header.Set(headerXForwardedHost, req.Host)
 	}
 }
 
@@ -84,7 +79,7 @@ func GenerateViaPseudonym() string {
 // RFC 9110 §7.6.3. The entry identifies this proxy instance using the
 // protocol version received and the proxy's pseudonym.
 func injectVia(header http.Header, proto, pseudonym string) {
-	appendHeaderValue(header, headerVia, proto+" "+pseudonym)
+	appendHeaderValue(header, headerVia, strings.TrimPrefix(proto, "HTTP/")+" "+pseudonym)
 }
 
 // writeConnectOK writes a raw CONNECT 2xx response to conn without using
@@ -111,8 +106,8 @@ func writeConnectOK(conn net.Conn, resp *http.Response) error {
 // share (RFC 9110 §7.6.1): every field that Connection names, Connection
 // itself, and the well-known ones, including the non-standard
 // Proxy-Connection (K3) and the unsupported Upgrade (J2).
-func removeHopByHop(header http.Header) {
-	for _, v := range header[headerConnection] {
+func removeHopByHop(header http.Header, connection []string) {
+	for _, v := range connection {
 		for name := range strings.SplitSeq(v, ",") {
 			if name = strings.TrimSpace(name); name != "" {
 				header.Del(name)
@@ -125,6 +120,32 @@ func removeHopByHop(header http.Header) {
 	} {
 		header.Del(name)
 	}
+}
+
+// net/http declares trailers before writing the head, then merges the
+// received values into the same map on the last read. Apply the original
+// Connection options at both points, including to undeclared late fields.
+func removeResponseHops(resp *http.Response) {
+	connection := resp.Header[headerConnection]
+	removeHopByHop(resp.Header, connection)
+	if resp.Trailer != nil {
+		removeHopByHop(resp.Trailer, connection)
+		resp.Body = &trailerFilter{resp.Body, resp.Trailer, connection}
+	}
+}
+
+type trailerFilter struct {
+	io.ReadCloser
+	trailer    http.Header
+	connection []string
+}
+
+func (f *trailerFilter) Read(p []byte) (int, error) {
+	n, err := f.ReadCloser.Read(p)
+	if err == io.EOF {
+		removeHopByHop(f.trailer, f.connection)
+	}
+	return n, err
 }
 
 // sanitizeHopByHop removes hop-by-hop headers from the request before
@@ -142,7 +163,7 @@ func removeHopByHop(header http.Header) {
 func sanitizeHopByHop(req *http.Request) {
 	header := req.Header
 
-	removeHopByHop(header)
+	removeHopByHop(header, header[headerConnection])
 	header.Del(headerTrailer)
 	// B2 (RFC 9110 §11.7.1): consume the client's Proxy-Authorization before
 	// the proxy injects its own SPNEGO token after this function returns.
@@ -166,13 +187,8 @@ func sanitizeHopByHop(req *http.Request) {
 // proxy is the designated final recipient for that request; it MUST NOT
 // forward it further.
 //
-// For TRACE, RFC 9110 §9.3.8 specifies the body should echo the received
-// message. For OPTIONS, RFC 9110 §9.3.7 specifies a simple 200 OK with an
-// Allow header describing the supported methods. We respond with 200 OK and
-// an empty body for both methods — this satisfies the MUST NOT
-// forward requirement without implementing full TRACE/OPTIONS semantics that
-// are irrelevant to a forwarding proxy.
-func writeMaxForwardsResponse(conn net.Conn, req *http.Request) {
+// A terminal TRACE echoes the screened original head before any rewrites.
+func writeMaxForwardsResponse(conn net.Conn, req *http.Request, trace []byte) {
 	resp := &http.Response{
 		StatusCode: http.StatusOK,
 		ProtoMajor: 1,
@@ -186,6 +202,10 @@ func writeMaxForwardsResponse(conn net.Conn, req *http.Request) {
 	// OPTIONS: advertise the request methods this proxy accepts.
 	if req.Method == http.MethodOptions {
 		resp.Header.Set(headerAllow, allowMethods)
+	} else {
+		resp.Header.Set(headerContentType, "message/http")
+		resp.Body = io.NopCloser(bytes.NewReader(trace))
+		resp.ContentLength = int64(len(trace))
 	}
 	_ = resp.Write(conn)
 }

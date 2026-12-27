@@ -93,7 +93,7 @@ func appendField(dst, name, value []byte) []byte {
 }
 
 func appendVia(dst []byte, pseudonym string) []byte {
-	dst = append(dst, "Via: HTTP/1.1 "...)
+	dst = append(dst, "Via: 1.1 "...)
 	dst = append(dst, pseudonym...)
 	return append(dst, crlf...)
 }
@@ -117,6 +117,9 @@ func parseLength(value []byte) (int64, bool) {
 // host is the authority of the target, a part of head. It reports false if the
 // general path has to handle the request; dst is then unchanged.
 func appendFastRequest(dst, head []byte, pseudonym string) (out, host []byte, bodyLen int64, ok bool) {
+	if len(head) > maxRequestHead {
+		return dst, nil, 0, false
+	}
 	line, rest, ok := nextLine(head)
 	if !ok {
 		return dst, nil, 0, false
@@ -258,7 +261,7 @@ func appendFastResponse(dst, head []byte, pseudonym string) (out []byte, bodyLen
 		}
 		switch len(name) {
 		case len("TE"), len("Via"), len("Date"), len("Pragma"), len("Trailer"), len("Connection"), len("Content-Length"),
-			len("Proxy-Connection"), len("Transfer-Encoding"), len("Proxy-Authenticate"):
+			len("Proxy-Connection"), len("Transfer-Encoding"), len("Proxy-Authenticate"), len("Proxy-Authentication-Info"):
 			switch {
 			case equalFold(name, "Via") && len(value) == 0:
 				continue
@@ -275,7 +278,7 @@ func appendFastResponse(dst, head []byte, pseudonym string) (out []byte, bodyLen
 				}
 				continue
 			case equalFold(name, "Keep-Alive"), equalFold(name, "TE"), equalFold(name, "Upgrade"),
-				equalFold(name, "Proxy-Connection"), equalFold(name, "Proxy-Authenticate"):
+				equalFold(name, "Proxy-Connection"), equalFold(name, "Proxy-Authenticate"), equalFold(name, "Proxy-Authentication-Info"):
 				continue
 			case equalFold(name, "Trailer"), equalFold(name, "Transfer-Encoding"),
 				equalFold(name, "Pragma"): // net/http derives Cache-Control from it

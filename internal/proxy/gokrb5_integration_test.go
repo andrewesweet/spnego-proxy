@@ -192,7 +192,7 @@ func TestProxyChainWithRealToken(t *testing.T) {
 	}
 
 	// Validate the Via header was added to the forwarded request.
-	wantVia := "HTTP/1.1 " + testPseudonym
+	wantVia := "1.1 " + testPseudonym
 	select {
 	case via := <-gotVia:
 		if via != wantVia {
