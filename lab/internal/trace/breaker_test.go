@@ -148,7 +148,7 @@ var lives = []struct {
 	{"the rejected password again after a save", "BREAKER-5", life1("wrong", 3).arrive(1).login("wrong", "24").refused(1).file("wrong").wait(1500*ms).arrive(2).login("wrong", "24").refused(2)},
 	{"a new password after a rejection", "", life1("wrong", 3).arrive(1).login("wrong", "24").refused(1).file("right").wait(1500 * ms).arrive(2).success(2)},
 	{"a proof from the old password", "BREAKER-4", life1("right", 3).file("wrong").wait(1500*ms).arrive(1).login("right", "accept")},
-	{"a login without a password", "BREAKER-1", life1("empty", 3).arrive(1).login("empty", "24").refused(1)},
+	{"a login without a password", "BREAKER-8", life1("empty", 3).arrive(1).login("empty", "24").refused(1)},
 	{"the breaker opens after N failures and closes after C", "", life1("right", 2).
 		arrive(1).ask("as", "error").refused(1).wait(300*ms).arrive(2).ask("as", "error").refused(2).
 		wait(1500 * ms).arrive(3).refused(3).wait(LimitCB).arrive(4).success(4)},

@@ -54,7 +54,7 @@ func GenerateBreaker(seed uint64, index int, _ Focus) *Scenario {
 	g := &generator{Rand: rand.New(rand.NewPCG(seed, uint64(index)|1<<40))}
 	s := &Scenario{Seed: seed, Index: index, Mode: "breaker", Link: "plain", Far: "accept", Request: "good"}
 	g.s = s
-	if own := rand.New(rand.NewPCG(seed, uint64(index)|1<<41)); own.IntN(100) < 45 {
+	if own := rand.New(rand.NewPCG(seed, uint64(index)|1<<41)); own.IntN(100) < 45 || index >= breakerDraws && index < breakerCount {
 		g.Rand = own
 		g.promisedLife()
 		return s
@@ -167,6 +167,26 @@ func (g *generator) promisedLife() {
 	how := func() string { return any("connect", "connect", "connect", "plain") }
 	closed := func() time.Duration { return g.between(LimitCB+1050*time.Millisecond, LimitCB+1250*time.Millisecond) }
 	switch p := g.IntN(100); {
+	case sc.Index >= breakerDraws && sc.Index < breakerDraws+8:
+		// One failed proof on either side of an edit. The third request
+		// is barred by M alone, even though the password is now right.
+		sc.Threshold, sc.First = 3, "wrong"
+		sc.Tries = tries(sc.Threshold)
+		arrive(1, how(), "", 0)
+		g.add(Step{Who: "file", Op: "write", Arg: "right", Wait: "decided"})
+		kdc("proof", any("18", "37", "23"), 0)
+		arrive(1, how(), "decided", g.between(1050*time.Millisecond, 1300*time.Millisecond))
+		kdc("proof", "ok", 0)
+		arrive(1, how(), "decided", g.between(1050*time.Millisecond, 1300*time.Millisecond))
+	case sc.Index >= breakerDraws+8 && sc.Index < breakerCount:
+		// The second CONNECT needs the held ticket. Either this request
+		// already made an attempt, or its refresh fails.
+		if sc.Index%2 != 0 {
+			arrive(1, how(), "", 0)
+			kdc("tgs", any("close", "lose", "7"), 0)
+		}
+		deny(1)
+		arrive(1, "connect", "decided", g.between(1050*time.Millisecond, 1300*time.Millisecond))
 	case p < 18: // a burst meets a failing KDC
 		sc.Threshold = 2 + g.IntN(2)
 		// The burst must have come 1 s before the end, or it may start another attempt.
@@ -827,12 +847,16 @@ func (l *life) arrive(method string) error {
 		buf := make([]byte, 16<<10)
 		_ = conn.SetReadDeadline(time.Now().Add(LimitL + 5*time.Second))
 		first := time.Duration(0)
-		for !complete(got) {
+		start := 0
+		for !complete(got[start:]) {
 			n, err := conn.Read(buf)
-			if n > 0 && len(got) == 0 {
-				first = l.rec.now()
-			}
+			read := l.rec.now()
+			prev := len(got)
 			got = append(got, buf[:n]...)
+			start = len(got) - len(skipInterim(string(got[start:])))
+			if n > 0 && start >= prev {
+				first = read
+			}
 			if err != nil {
 				break
 			}
@@ -845,7 +869,8 @@ func (l *life) arrive(method string) error {
 		c.decided = true
 		l.mend()
 		if len(got) > 0 {
-			l.rec.add(Event{Conn: name, Kind: EvHead, Num: int64(parseHead(string(got)).status), Text: string(got), T0: first})
+			h, _, _ := finalAnswer(string(got))
+			l.rec.add(Event{Conn: name, Kind: EvHead, Num: int64(h.status), Text: string(got), T0: first})
 		} else {
 			l.rec.add(Event{Conn: name, Kind: EvReset, Num: c.id, Text: "no answer"})
 		}
@@ -853,15 +878,33 @@ func (l *life) arrive(method string) error {
 	return nil
 }
 
-// complete reports whether b holds a whole answer. The lab's own have no content.
-func complete(b []byte) bool {
-	head, body, ok := strings.Cut(string(b), "\r\n\r\n")
+// finalAnswer skips any interim responses for the verdict. The record
+// retains the whole wire response for the marker check.
+func finalAnswer(raw string) (head, string, bool) {
+	section, rest, ok := strings.Cut(skipInterim(raw), "\r\n\r\n")
+	return parseHead(section), rest, ok
+}
+
+func skipInterim(raw string) string {
+	for {
+		section, rest, ok := strings.Cut(raw, "\r\n\r\n")
+		h := parseHead(section)
+		if !ok || h.status/100 != 1 || h.status == 101 {
+			return raw
+		}
+		raw = rest
+	}
+}
+
+// A persistent connection need not close after a chunked refusal.
+func complete(raw []byte) bool {
+	h, content, ok := finalAnswer(string(raw))
 	if !ok {
 		return false
 	}
-	h := parseHead(head + "\r\n\r\n")
-	n, err := strconv.Atoi(h.fields.Get("Content-Length"))
-	return h.fields.Get("X-Lab") != "" || err == nil && len(body) >= n
+	b := newBody(h)
+	b.take([]byte(content))
+	return b.whole || b.bad != ""
 }
 
 // mend ends a loss of messages once an attempt has suffered from it. Otherwise

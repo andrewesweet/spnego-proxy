@@ -276,7 +276,7 @@ func RunSuite(ctx context.Context, opt SuiteOptions) (*Report, error) {
 		opt.Shrink = false
 	default:
 		if opt.Count == 0 {
-			opt.Count = map[string]int{"tunnel": 300, "breaker": 100}[opt.Area]
+			opt.Count = map[string]int{"tunnel": tunnelCount, "breaker": breakerCount}[opt.Area]
 			if opt.Only >= 0 {
 				opt.Count = 3
 			}

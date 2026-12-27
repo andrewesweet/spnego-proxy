@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/textproto"
-	"regexp"
 	"strconv"
 	"strings"
 )
@@ -131,10 +130,41 @@ func request(class, target string, variant int) string {
 	return "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n" + extra + "\r\n"
 }
 
-var (
-	errorParam    = regexp.MustCompile(`error=([a-z_]+)`)
-	receivedParam = regexp.MustCompile(`received-status=(\d+)`)
-)
+// proxyStatus reads the last member only. Text in quoted details or in
+// another member is not a parameter of the proxy that sent the answer.
+type proxyStatus struct {
+	before                      []string
+	last, name, cause, received string
+}
+
+func (h head) proxyStatus() proxyStatus {
+	list := members(strings.Join(h.fields.Values("Proxy-Status"), ", "))
+	if len(list) == 0 {
+		return proxyStatus{}
+	}
+	p := proxyStatus{last: list[len(list)-1], before: list[:len(list)-1]}
+	parts := splitField(p.last, ';')
+	if len(parts) == 0 {
+		return p
+	}
+	p.name = parts[0]
+	if p.name == `"spnego-proxy"` {
+		p.name = ownName
+	}
+	for _, param := range parts[1:] {
+		key, value, ok := strings.Cut(param, "=")
+		if !ok || value == "" {
+			value = "?1"
+		}
+		switch key {
+		case "error":
+			p.cause = value
+		case "received-status":
+			p.received = value
+		}
+	}
+	return p
+}
 
 func digest(b string) string {
 	sum := sha256.Sum256([]byte(b))
@@ -158,7 +188,12 @@ func newBody(h head) *body {
 		b.framing = "chunks"
 	} else if v := h.fields.Get("Content-Length"); v != "" {
 		b.framing = "length"
-		b.left, _ = strconv.ParseInt(v, 10, 64)
+		n, err := strconv.ParseUint(v, 10, 63)
+		if err != nil {
+			b.bad = fmt.Sprintf("bad Content-Length %q", v)
+			return b
+		}
+		b.left = int64(n)
 		b.whole = b.left == 0
 	}
 	return b
@@ -166,6 +201,9 @@ func newBody(h head) *body {
 
 // take returns the content bytes in buf.
 func (b *body) take(buf []byte) []byte {
+	if b.bad != "" {
+		return nil
+	}
 	switch b.framing {
 	case "close":
 		b.content += int64(len(buf))
@@ -205,11 +243,11 @@ func (b *body) take(buf []byte) []byte {
 		switch b.state {
 		case 0:
 			size, _, _ := strings.Cut(line, ";")
-			n, err := strconv.ParseInt(strings.TrimSpace(size), 16, 64)
+			n, err := strconv.ParseUint(strings.TrimSpace(size), 16, 63)
 			if err != nil {
 				b.bad = fmt.Sprintf("bad chunk size %q", line)
 			}
-			b.left, b.state = n, 1
+			b.left, b.state = int64(n), 1
 			if n == 0 {
 				b.state = 3
 			}

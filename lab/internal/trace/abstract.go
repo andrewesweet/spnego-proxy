@@ -24,7 +24,8 @@ type output struct {
 	clocks []string
 
 	at    time.Duration
-	event int // index in Record.Events
+	event int // observation in Record.Events
+	slot  int // last event that can supply inputs and clocks
 }
 
 type httpItem struct {
@@ -189,6 +190,8 @@ func abstract(rec *Record, limitF time.Duration) recording {
 	out.nu, out.nd = units("up", total["up"]), units("down", total["down"])
 
 	var cur output // what the environment has done so far
+	var atLog output
+	logIndex := -1
 	var pieces []int64
 	seen := map[string]int{}
 	last := map[int]string{} // class of the last answer on a connection
@@ -253,7 +256,16 @@ func abstract(rec *Record, limitF time.Duration) recording {
 		if !keep[i] {
 			continue
 		}
+		// A FIN passed on before a cut stands. The reader can see it
+		// after the closing log, when the model's reset has overwritten
+		// the FIN. Ask TLC to explain such bytes and ends by the log,
+		// without giving it any later inputs or clocks.
+		cur.slot = i
 		o := cur
+		inFlight := logIndex >= 0 && (e.Kind == EvArr || e.Kind == EvEnd)
+		if inFlight {
+			o = atLog
+		}
 		o.at, o.event, o.dir, o.c = e.T, i, e.Dir, conn
 		switch e.Kind {
 		case EvConn:
@@ -294,12 +306,20 @@ func abstract(rec *Record, limitF time.Duration) recording {
 		case EvReset:
 			o.kind, o.n = "reset", seen[e.Dir]
 		case EvLog:
+			if logIndex < 0 {
+				logIndex, atLog = len(out.outs), cur
+			}
 			o.kind, o.e = "log", e.Text
 		case EvExit:
 			o.kind = "exit"
 		}
-		o.clocks = clocks(rec, evs, i, limitF)
-		out.outs = append(out.outs, o)
+		o.clocks = clocks(rec, evs, o.slot, limitF)
+		if inFlight {
+			out.outs = slices.Insert(out.outs, logIndex, o)
+			logIndex++
+		} else {
+			out.outs = append(out.outs, o)
+		}
 	}
 	return out
 }
@@ -307,7 +327,7 @@ func abstract(rec *Record, limitF time.Duration) recording {
 // refusalCause names the cause of a refusal as the model does.
 func refusalCause(rec *Record, e Event) string {
 	h := parseHead(e.Text)
-	status := strings.Join(h.fields.Values("Proxy-Status"), ", ")
+	p := h.proxyStatus()
 	switch {
 	case rec.Scenario.Request != "good" && rec.Scenario.Request != "zero" && (h.status == 400 || h.status == 403):
 		return fmt.Sprint(h.status)
@@ -315,13 +335,12 @@ func refusalCause(rec *Record, e Event) string {
 		return "remote"
 	case h.status == 503 && rec.has(EvSignal, ""):
 		return "stop"
-	case errorParam.MatchString(status):
-		name := errorParam.FindStringSubmatch(status)[1]
-		got := receivedParam.FindStringSubmatch(status)
+	case p.cause != "":
+		name := p.cause
 		switch {
 		case h.status == 504 && rec.Scenario.Setup && namesS(rec, name, e.T):
 			return "setup"
-		case name == "proxy_internal_error" && got != nil && got[1] == "407" && h.status != 504:
+		case name == "proxy_internal_error" && p.received == "407" && h.status != 504:
 			return "407"
 		}
 		return name
