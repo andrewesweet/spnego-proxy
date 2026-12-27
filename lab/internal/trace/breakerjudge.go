@@ -428,6 +428,7 @@ func JudgeBreaker(ctx context.Context, tlc *TLC, recs []*Record, known []Differe
 		got   []explained
 	}
 	groups := map[lifeGroup]*lives{}
+	longest := patience(recs)
 	for i, r := range recs {
 		j := &Judgement{Record: r, Verdict: Accepted}
 		out[i] = j
@@ -440,7 +441,11 @@ func JudgeBreaker(ctx context.Context, tlc *TLC, recs []*Record, known []Differe
 			j.add(Finding{Verdict: ToolError, Text: text})
 			continue
 		}
-		for _, f := range breakerLimits(r) {
+		found := breakerLimits(r)
+		if f := tooSoon(r, longest); f != nil {
+			found = append(found, *f)
+		}
+		for _, f := range found {
 			if f.Known != "" && isKnown(known, f.Known) {
 				j.also([]string{f.Known})
 				continue
@@ -526,7 +531,7 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 	var rejected, configured string
 	var ended, opened, granted time.Duration
 	var asking, lastProof int64
-	var due, badAnswer, lastArrival, pause time.Duration
+	var due, badAnswer, lastArrival, proved, pause time.Duration
 	var newest string  // the TGT that was granted last
 	var service string // and the service ticket
 	var serviceEnd time.Duration
@@ -567,7 +572,7 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 				pause = e.T + LimitZ
 			}
 			if strings.HasPrefix(e.Text, "proof") {
-				lastProof = e.Num
+				lastProof, proved = e.Num, e.T
 			}
 		case EvSaid, EvLost:
 			if e.Num == asking {
@@ -577,7 +582,7 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 			if e.Due != 0 {
 				due, newest, refused = e.Due, e.Ticket, false
 			}
-			if _, err := strconv.Atoi(e.Text); e.Kind == EvLost || err == nil && e.Text != "25" || e.Text == "error" || e.Text == "decline" {
+			if e.Kind == EvLost || isBad(e.Text) {
 				badAnswer = e.T
 			}
 			switch e.Text {
@@ -662,6 +667,8 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 			f.Rule, f.Text = "BREAKER-4", "a proof from a password that the file no longer holds"
 		case it.what == "proof":
 			f.Rule, f.Text = "BREAKER-4", "a proof that its attempt may not make"
+		case len(waiting) == 1 && proved > max(ended, granted, lastArrival):
+			f.Rule, f.Text = "BREAKER-4", "another login in an attempt that has made its proof"
 		case asking != 0:
 			f.Rule, f.Text = "BREAKER-1", "a second attempt beside the first"
 		case len(waiting) == 0:
@@ -846,6 +853,96 @@ func breakerLimits(rec *Record) []Finding {
 	return out
 }
 
+// isBad says that an answer of the KDC ends an attempt or changes its way.
+func isBad(text string) bool {
+	_, err := strconv.Atoi(text)
+	return err == nil && text != "25" || text == "error" || text == "decline"
+}
+
+// patience is how long the proxy has waited in these lives for an answer that it
+// has then read, for each kind of message.
+func patience(recs []*Record) map[string]time.Duration {
+	out := map[string]time.Duration{}
+	for _, rec := range recs {
+		if rec == nil || rec.Void != "" {
+			continue
+		}
+		type exchange struct {
+			kind        string
+			asked, said time.Duration
+		}
+		open := map[int64]*exchange{}
+		for _, e := range rec.Events {
+			switch x := open[e.Num]; {
+			case e.Kind == EvAsked:
+				kind, _, _ := strings.Cut(e.Text, " ")
+				open[e.Num] = &exchange{kind: kind, asked: e.T}
+			case x == nil:
+			case e.Kind == EvSaid:
+				x.said = e.T
+			case e.Kind == EvRead && x.said != 0:
+				out[x.kind] = max(out[x.kind], x.said-x.asked)
+			}
+		}
+	}
+	return out
+}
+
+// tooSoon finds an attempt that has ended although its KDC had only given good
+// answers and still owed one. BREAKER-3 allows that after a time that the proxy
+// chooses. So the whole attempt must have been shorter, by half a second, than
+// the wait for one answer of the same kind in another life of this run. The end
+// shows in the refusal of a request that was in the attempt before its last
+// message. Whatever else could be the reason of a refusal silences the check.
+func tooSoon(rec *Record, longest map[string]time.Duration) *Finding {
+	const margin = 500 * time.Millisecond
+	if rec.Stall > Hard/2 {
+		return nil
+	}
+	var began, asked time.Duration
+	var kind string
+	arrived, sent := map[int64]time.Duration{}, map[int64]bool{}
+	x := int64(0) // the last message, while it has no answer
+	for _, e := range rec.Events {
+		switch e.Kind {
+		case EvFile, EvNet, EvLost:
+			return nil
+		case EvArrive:
+			arrived[e.Num] = e.T
+		case EvToken:
+			sent[e.Num] = true
+		case EvAsked:
+			if began == 0 {
+				began = e.T
+			}
+			kind, _, _ = strings.Cut(e.Text, " ")
+			x, asked = e.Num, e.T
+		case EvSaid:
+			if isBad(e.Text) {
+				return nil
+			}
+			if e.Num == x {
+				x = 0
+			}
+			if e.Text == "service" {
+				began = 0
+			}
+		case EvHead:
+			i := connNumber(e.Conn)
+			if fromLab(e) || e.Num == 504 || sent[i] {
+				continue
+			}
+			if x == 0 || arrived[i] > asked || e.T-began+margin > longest[kind] {
+				return nil
+			}
+			return &Finding{Rule: "BREAKER-3", Verdict: Rejected, At: e.T, Text: fmt.Sprintf(
+				"an attempt ends %v after its message to a KDC that works, but the proxy waits %v for such an answer in another life of this run",
+				(e.T - asked).Round(time.Millisecond), longest[kind].Round(time.Millisecond))}
+		}
+	}
+	return nil
+}
+
 // refusalText judges the answer to a refused request (BREAKER-12 to 14). Until
 // the next major version it is the same for each cause. Only the 504 of S has
 // another status, and late says that it is one.
@@ -958,11 +1055,15 @@ func breakerCoverage(rec *Record) map[string]bool {
 				back = true
 			}
 		case EvAsked:
-			out["an attempt finds a KDC that comes back"] = out["an attempt finds a KDC that comes back"] || back
+			if back {
+				out["an attempt finds a KDC that comes back"] = true
+			}
 			back = false
 			asked++
 			// The next attempt could begin with a TGS request too, but not with a proof.
-			out["the attempt goes on after that"] = out["the attempt goes on after that"] || silent
+			if silent {
+				out["the attempt goes on after that"] = true
+			}
 			silent = false
 			if probing {
 				out["a probe after C"] = true

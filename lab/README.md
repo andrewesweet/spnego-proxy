@@ -150,6 +150,11 @@ scenario for each.
 
 ### What it assumes, and what it does not see
 
+- BREAKER-3 lets a proxy give up on a silent KDC after a time that it chooses. So an attempt that ends too
+  soon is rejected only if the same run shows the proxy waiting for such an answer 0.5 s longer than the
+  whole attempt took. With `-only` there is nothing to compare, and the fault does not show.
+- A second proof in an attempt is a fault (BREAKER-4). After a burst it can also belong to an attempt of
+  another request, so only a life with one request at a time shows it.
 - An attempt that waits for no answer sends its next message at once, or ends (BREAKER-3). The lab allows
   1 s for the first message too. While no KDC can be reached there is no limit but `L`.
 - An answer that the proxy had not read when it gave the exchange up has no effect. The lab takes it as

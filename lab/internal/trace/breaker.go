@@ -66,6 +66,10 @@ func GenerateBreaker(seed uint64, index int, _ Focus) *Scenario {
 		g.Rand = own
 		g.unreachableLife()
 		return s
+	} else if own := rand.New(rand.NewPCG(seed, uint64(index)|1<<44)); own.IntN(100) < 8 {
+		g.Rand = own
+		g.loneLife()
+		return s
 	}
 	s.Threshold = 1 + g.IntN(3)
 	s.First = []string{"wrong", "wrong", "wrong", "right", "right", "right", "right", "empty"}[g.IntN(8)]
@@ -367,6 +371,24 @@ func (g *generator) unreachableLife() {
 		arrive(1, "decided", g.between(0, 50*time.Millisecond))
 	}
 	arrive(1, "decided", g.between(LimitCB+1050*time.Millisecond, LimitCB+1250*time.Millisecond))
+}
+
+// loneLife writes a scenario in which M requests, each alone, lose the answer to
+// their proof. With two requests a second proof could belong to an attempt of the
+// other one. The next request may not make a proof.
+func (g *generator) loneLife() {
+	sc := g.s
+	sc.First, sc.Threshold = "right", 3
+	sc.Tries = tries(sc.Threshold)
+	gap, wait := time.Duration(0), ""
+	for range sc.Tries { // the KDC works again as soon as the request is decided
+		g.add(Step{Who: "kdc", Op: "proof", Arg: []string{"close", "lose"}[g.IntN(2)], N: g.IntN(100), Wait: wait})
+		wait = "decided"
+		g.add(Step{Who: "client", Op: "arrive", N: 1, Wait: "decided", Gap: gap})
+		gap = g.between(1050*time.Millisecond, 1300*time.Millisecond)
+	}
+	g.add(Step{Who: "kdc", Op: "proof", Arg: "ok", Wait: "decided"})
+	g.add(Step{Who: "client", Op: "arrive", N: 1, Wait: "decided", Gap: gap})
 }
 
 // tries is M for a life with this N. TLC needs one value for all lives of a run.

@@ -119,6 +119,15 @@ func (a *tale) success(i int64) *tale {
 	return a.login("right", "accept").ask("tgs", "service").served(i)
 }
 
+// lone is n lives of one request each, whose proof meets no answer.
+func (a *tale) lone(n int64) *tale {
+	for i := int64(1); i <= n; i++ {
+		a.arrive(i).ask("as", "25").asks(fmt.Sprint("proof right ", i)).wait(20 * ms)
+		a.add(Event{Conn: "k", Kind: EvLost, Num: a.x, Text: "nothing"}).refused(i).wait(1200 * ms)
+	}
+	return a
+}
+
 // inDoubt is a life whose KDC has refused the new TGT with error 44. The second
 // request has arrived.
 func inDoubt() *tale {
@@ -196,6 +205,9 @@ var lives = []struct {
 		wait(10900*ms).arrive(2).served(2).ask("renew", "decline").ask("as", "error").wait(300*ms).arrive(3).served(3).wait(300*ms).ask("as", "error")},
 	{"a message that no request has caused", "BREAKER-6", life1("right", 3).arrive(1).ends(12*time.Second).success(1).
 		wait(11200*ms).ask("renew", "renewed")},
+	{"a second proof after the first has met no answer", "BREAKER-4", life1("right", 3).arrive(1).ask("as", "25").asks("proof right 1").wait(1200*ms).ask("as", "25").ask("proof right 2", "error").refused(1)},
+	{"proofs without an answer, and no further one", "", life1("right", 3).tries(2).lone(2).wait(1200 * ms).arrive(3).refused(3)},
+	{"proofs without an answer do not count", "BREAKER-15", life1("right", 3).tries(2).lone(2).wait(1200*ms).arrive(3).login("right", "accept")},
 	{"four proofs and a pause", "", life1("right", 3).tries(2).arrive(1).login("right", "error").refused(1).wait(50*ms).arrive(2).login("right", "error").refused(2).
 		wait(1500 * ms).arrive(3).refused(3).wait(LimitZ - 200*ms).arrive(4).success(4)},
 	{"a proof too many", "BREAKER-15", life1("right", 3).tries(2).arrive(1).login("right", "error").refused(1).wait(50*ms).arrive(2).login("right", "error").refused(2).
@@ -352,6 +364,46 @@ func TestWaitForLongerThanL(t *testing.T) {
 		fs := breakerLimits(c.t.add(Event{Conn: "c", Kind: EvReset, Num: waits}).rec)
 		if len(fs) != 1 || fs[0].Rule != "BREAKER-2" || fs[0].Known != c.known {
 			t.Errorf("%+v, want BREAKER-2 with %q", fs, c.known)
+		}
+	}
+}
+
+// BREAKER-3 lets a proxy give up after a time that it chooses. Then it does not
+// give up sooner than it does in another life of the same run.
+func TestAnAttemptDiesWithItsClient(t *testing.T) {
+	waits := func(d time.Duration, answer string) *tale {
+		return life1("right", 3).arrive(1).login("right", "accept").asks("tgs").wait(d).answer(3, answer)
+	}
+	dies := func(before *tale) *tale {
+		return before.arrive(1).arrive(2).login("right", "accept").asks("tgs").leave(1).refused(2)
+	}
+	good := func() *tale { return life1("right", 3) }
+	list := []struct {
+		name string
+		want string
+		t    []*tale
+	}{
+		{"it waits longer elsewhere", "BREAKER-3", []*tale{dies(good()), waits(1200*ms, "service")}},
+		{"a bad answer shows the patience too", "BREAKER-3", []*tale{dies(good()), waits(1200*ms, "60")}},
+		{"nothing shows that it waits longer", "", []*tale{dies(good()), waits(200*ms, "service")}},
+		{"the file has changed", "", []*tale{dies(good().file("right")), waits(1200*ms, "service")}},
+		{"the KDC was down", "", []*tale{dies(good().net("down").net("up")), waits(1200*ms, "service")}},
+		{"the attempt is old", "", []*tale{good().arrive(1).login("right", "accept").wait(2 * time.Second).asks("tgs").refused(1), waits(1200*ms, "service")}},
+		{"it waits longer for a login only", "", []*tale{dies(good()), good().arrive(1).asks("as").wait(1200*ms).answer(1, "25")}},
+		{"the request that S refuses", "", []*tale{good().arrive(1).asks("as").add(Event{Conn: "c1", Kind: EvHead, Num: 504, Text: "HTTP/1.1 504 T\r\n\r\n"}), good().arrive(1).asks("as").wait(1200*ms).answer(1, "25")}},
+	}
+	for _, c := range list {
+		var recs []*Record
+		for _, l := range c.t {
+			recs = append(recs, l.rec)
+		}
+		recs[0].Scenario.Setup = true
+		var got string
+		if f := tooSoon(recs[0], patience(recs)); f != nil {
+			got = f.Rule
+		}
+		if got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
 	}
 }
