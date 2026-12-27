@@ -79,7 +79,10 @@ func TestResponseHeadLimit(t *testing.T) {
 				}
 				br := bufio.NewReader(client)
 				resp, err := http.ReadResponse(br, &http.Request{Method: method})
-				if err == nil && resp.StatusCode == http.StatusEarlyHints && tc.served {
+				if tc.served && strings.HasPrefix(tc.answer, "HTTP/1.1 103") {
+					if err != nil || resp.StatusCode != http.StatusEarlyHints || len(resp.Header.Get("X-Pad")) < maxResponseHead/2 {
+						t.Fatalf("no interim response: %v, %v", resp, err)
+					}
 					resp, err = http.ReadResponse(br, &http.Request{Method: method})
 				}
 				if err != nil {
