@@ -60,8 +60,9 @@
       ]
     },
     "FEAT-AUTH-7.native": {
-      "run": "BLOOD_NO_VERDICT_CACHE=1 blood test --format=tty \"proxy.only a refused pre-authentication proves a wrong password\" \"proxy.an unreachable KDC does not latch the password\" \"proxy.a refused password is not tried again until it changes\"",
+      "run": "sh tools/check_srv.sh && BLOOD_NO_VERDICT_CACHE=1 blood test --format=tty \"proxy.only a refused pre-authentication proves a wrong password\" \"proxy.an unreachable KDC does not latch the password\" \"proxy.a refused password is not tried again until it changes\"",
       "expect": [
+        "PASS KDC SRV:",
         "proxy.only a refused pre-authentication proves a wrong password (depth 0, Direct)",
         "proxy.an unreachable KDC does not latch the password (depth 0, Direct)",
         "proxy.a refused password is not tried again until it changes (depth 0, Direct)",
