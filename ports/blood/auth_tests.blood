@@ -13,6 +13,8 @@ enum Mood {
     Rejects
     /// Logins work, and the upstream's service is unknown.
     NoService
+    Doubt
+    LostLogin
 }
 
 /// What the scripted KDC has seen.
@@ -55,7 +57,12 @@ fn on_release(mut s: Seen) fails { KdcError } {
 
 layer Kdc.Scripted: Kdc, KdcScript {
     let state: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex<Seen>(Seen {})
-    fn begin(budget: u64) -> Ticket fails { KdcError } { Ticket { handle: 0, start: 0, end: 0 } }
+    fn begin(budget: u64) -> Ticket fails { KdcError } {
+        if std.sync.Shared.with_mutex(state, { mut s => s.mood == .LostLogin }) {
+            fail KdcError { sent: true, text: "no reply" }
+        }
+        Ticket { handle: 0, start: 0, end: 0 }
+    }
     fn login(start: Ticket, password: [u8], budget: u64) -> Ticket fails { KdcError } {
         let delay = std.sync.Shared.with_mutex(state, { mut s =>
             s.running += 1
@@ -73,6 +80,9 @@ layer Kdc.Scripted: Kdc, KdcScript {
         })
     }
     fn fetch(tgt: Ticket, budget: u64) -> Ticket fails { KdcError } {
+        if std.sync.Shared.with_mutex(state, { mut s => s.mood == .Doubt }) {
+            fail KdcError { code: 44, text: "key version unavailable" }
+        }
         if std.sync.Shared.with_mutex(state, { mut s => s.mood == .NoService }) { fail KdcError { code: 7, text: "Server not found" } }
         tgt
     }
@@ -389,6 +399,22 @@ test "a TGS failure keeps the TGT and a refresh leaves its old service ticket us
         assert g.complete(job, outcome) is .None
         assert g.generation == 2
         assert (try g.admit(true)).is_err()
+        assert KdcScript.seen().logins == 1
+        g.close()?
+    }
+}
+
+test "a lost answer still counts as the one login after a doubtful TGT" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Kdc.Scripted, Log.Live(false) } {
+        let g = guard_of("", 3)
+        KdcScript.mood(.Doubt)
+        assert (try g.token()) is .Err(.Temporary(_))
+        assert g.source.doubt
+        KdcScript.mood(.LostLogin)
+        assert (try g.token()) is .Err(.Temporary(_))
+        assert !g.source.doubt
+        KdcScript.mood(.Works)
+        assert g.token()? == "ticket-1-token-1"
         assert KdcScript.seen().logins == 1
         g.close()?
     }
