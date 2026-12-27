@@ -17,9 +17,12 @@ def literal(obj):
 
 cases={}
 def case(name, menu='', route='', goal='TRUE', fault='none', mode='password',
-         clients=2, horizon=0, short=False, n=2, live='', extra='TRUE', tries=0, pause=3):
+         clients=2, horizon=0, short=False, n=2, live='', extra='TRUE', tries=0, pause=3,
+         span='shared', fixed=False, release=None, safe=True):
     path=route.split()
-    constants=dict(N=n,C=2,L=2,Tries=tries,Pause=pause,Clients=clients,Horizon=horizon,Short=short,
+    if short: span='none'
+    if release is None: release='Compact' in menu.split() or bool(live)
+    constants=dict(N=n,C=2,L=2,Tries=tries,Pause=pause,Clients=clients,Horizon=horizon,Span=span,Fixed=fixed,Release=release,
                    Mode=mode,Live=bool(live),Fault=fault,Menu=menu.split())
     plan='<<'+','.join(literal(s.split('|')) for s in path)+'>>'
     mod=f'''---- MODULE Run ----
@@ -29,7 +32,8 @@ Miss == ~(x.pc={len(path)} /\\ ({goal}))
 RunSpec == Init /\\ [][Next /\\ ({extra})]_vars
 ====
 '''
-    config='SPECIFICATION RunSpec\nCONSTANTS\n'+'\n'.join(f' {k} = {literal(v)}' for k,v in constants.items())+'\n Plan <- Route\nCHECK_DEADLOCK FALSE\nINVARIANT Safe\n'
+    config='SPECIFICATION RunSpec\nCONSTANTS\n'+'\n'.join(f' {k} = {literal(v)}' for k,v in constants.items())+'\n Plan <- Route\nCHECK_DEADLOCK FALSE\n'
+    if safe: config+='INVARIANT Safe\n'
     if path and fault=="none": config+='INVARIANT Miss\n'
     if live: config+='PROPERTY '+live+'\n'
     cases[name]=mod,config
@@ -50,7 +54,10 @@ case('fair2grant',success,clients=1,live='P2')
 case('fair1wait',cycle+' Join',clients=2,live='P1')
 case('fair3idle','Admission Failure Refuse Tick Timeout Probe Leave Notice',clients=2,live='P3')
 case('f_hang',cycle,clients=1,live='P1',fault='hang')
-case('f_refuseAll',success,clients=1,live='P4',mode='fast',fault='refuseAll')
+case('f_refuseAll',success,clients=1,live='P6',mode='fast',fault='refuseAll',safe=False)
+case('f_giveUp',success+' Failure',clients=1,live='P6',mode='fast',fault='giveUp',safe=False)
+case('fair7','Admission Probe Proof Tick Timeout Refuse Recycle Failure',clients=1,live='P7',tries=1)
+case('f_foreverSpent','Admission Probe Proof Tick Timeout Refuse Recycle Failure',clients=1,live='P7',tries=1,fault='foreverSpent',safe=False)
 
 def path(name, route, goal='TRUE', fault='none', extra='TRUE', full=False, **args):
     menu='' if full else 'Compact '+' '.join(sorted(set(route.replace('|',' ').split())))
@@ -68,6 +75,7 @@ G='TGS GrantService Read Success '
 H=A+P+Y
 S=H+G+'Forward '
 U=S+T*5+'Forward Refresh '
+V=S+T*15+'Forward Refresh ' # with mode='long'
 def fault(f,route,**args):
     path('f_'+f,route,fault=f,**args)
 fault('stale',B+'Probe',clients=3)
@@ -80,6 +88,9 @@ fault('repeat',A+P+R+D+A+P)
 fault('configured',A+P+'File '+R+'Failure',extra='event\'#"File" \\/ x\'.configured="Q"')
 fault('background',S+T*5+'Refresh')
 fault('noRefresh',S+T*5+'Forward',full=True)
+fault('emptyRefresh',U+G)
+fault('loseWaiter',A+J+'Failure')
+path('f_giveUpNow',A+P+Y+'Failure',fault='giveUp')
 fault('dropRefresh',U+'Withdrawal')
 fault('noPause',U+'Failure Forward Refresh',clients=3,n=3)
 fault('again',A+J+'Failure Refuse Readmit')
@@ -91,7 +102,7 @@ fault('never',F+A+'Failure')
 fault('clock',B+'ClockStep')
 fault('tunnel',F+A+'Failure')
 fault('held',S+A)
-fault('noHold',S+A)
+fault('noHold',A+P+Y+G)
 fault('reuse',A+J*2+P+Y+G+'Forward Forward',clients=3)
 fault('coarse',S+'Challenge ResendUpstream')
 fault('407',B+'Refuse',clients=3,full=True)
@@ -107,12 +118,14 @@ case('three','Compact Admission Join Failure Refuse Void Withdrawal Leave Notice
 case('mark','Compact Admission Proof Accept Reject Read Failure Refuse File')
 case('time','Compact Admission Probe Failure Refuse Tick Timeout Void',clients=3,horizon=4)
 case('login','Compact Admission Join AS Preauth Proof PrimaryProof Copy Accept Reject Read TGS GrantService Success Failure Forward Refuse',clients=1)
-case('tickets','Compact Admission Proof Accept Read TGS GrantService Success Failure Forward Refuse Tick Refresh Renew Renewed Decline EarlyTGT EarlyTicket',clients=2,horizon=6)
+case('tickets','Compact Admission Proof Accept Read TGS GrantService Success Failure Forward Refuse Tick Refresh Renew Renewed Decline EarlyTGT EarlyTicket',clients=2,horizon=6,span='any')
+case('ticketsFixed','Compact Admission Proof Accept Reject Read TGS GrantService Success Failure Forward Refuse Tick Refresh EarlyTGT EarlyTicket',clients=2,horizon=6,span='any',fixed=True)
 case('challenge','Compact Admission Proof Accept Read TGS GrantService Success Failure Forward Refuse Challenge Plain407 Replace Refresh ResendUpstream Tick',clients=3,horizon=2)
 case('challengeLeave','Compact Admission Join Proof Accept Read TGS GrantService Success Failure Void Forward Refuse Challenge Replace ResendUpstream Leave Notice Withdrawal',clients=2)
 case('tries','Compact Admission Proof PrimaryProof Copy Accept Reject Read Failure Refuse File Tick',clients=2,horizon=4,tries=2)
 case('triesRefresh','Compact Admission Proof Copy Accept Read TGS GrantService Success Failure Forward Refuse Tick Refresh',clients=2,horizon=6,tries=1)
 case('cache','Compact Admission Join Kinit TGS GrantService Read Failure Success Void Refuse Forward',mode='cache')
+case('httpNow','Admission Join Failure Void Refuse Proof Reject Read',clients=2,release=True)
 case('http','Admission Join Failure Void Refuse Proof Reject Read',clients=2)
 
 
@@ -148,8 +161,12 @@ path('w_primary',A+ask+P+'Copy '+R+'PrimaryProof '+Y+G+'Forward','x.marked=None 
 path('w_told',A+J*2+'Failure Refuse Refuse Refuse','x.count=1 /\\ ~a.active',clients=3,n=3)
 path('w_deadline',A+T+J+T+'Timeout Refuse Refuse','t=L /\\ x.count=1')
 path('w_renew',U+'Renew Renewed Read '+G,'x.seq=2 /\\ Held')
-path('w_decline',U+'Renew Decline Read '+G,'g.renewed /\\ x.resume=t+C')
-path('w_early',S+T*5+'EarlyTGT '+T*5+'EarlyTicket','~Held /\\ ~Usable')
+path('w_decline',U+'Renew Decline Read '+P+Y+G,'x.seq=2 /\\ x.resume=t+C')
+path('w_oldKept',U+'Renew Decline Read '+P+R+G,'x.seq=1 /\\ g.renewed /\\ x.marked="P" /\\ x.count=0')
+path('w_earlyDue',S+T*5+'EarlyTGT Forward Refresh '+P+Y+G,'x.seq=2 /\\ Held')
+path('w_ordinaryDue',S+T*5+A+'Renew Renewed Read '+G+'Forward','x.seq=2 /\\ x.ticket=11 /\\ ~Aged',span='any')
+path('w_lateTicket',S+T*4+A+G+'Forward '+T+'Forward Refresh '+P+Y+G,'x.seq=2',clients=3,span='any')
+path('w_early',S+T*5+'EarlyTGT EarlyTicket','~Held /\\ ~Usable')
 path('w_more',A+'HalfClose AS Resend GrantAS Read '+G+'Forward Challenge ResendUpstream Complete EndpointClose Direct')
 path('w_refreshLogin',U+P+Y+G,'x.seq=2 /\\ Held')
 path('w_void',A+'File Void Refuse Sleep ClockStep',extra='event\'#"File" \\/ x\'.configured="unreadable"')
@@ -157,7 +174,7 @@ path('w_cache','Kinit '+A+G+'Forward',mode='cache')
 path('w_stopgap',A+P+R+D+'File File Refuse','x.marked="P" /\\ Stopped',extra='event\'#"File" \\/ x\'.configured=(IF x.pc=6 THEN "empty" ELSE "P")')
 path('w_recover',S+A+'TGS RefuseTGT Read '+P+Y+G+'Forward','~Held /\\ x.seq=2',extra=answer('20'),short=True)
 path('w_lostEarly',A+P+'Lost '+D+A+P,'t=0 /\\ x.count=1')
-path('w_markSuccess',H+bad+T*5+A+P+R+G+'Forward','x.marked="P" /\\ x.count=0')
+path('w_markSuccess',H+bad+T*5+A+P+R+G+'Forward','x.marked="P" /\\ x.count=0',fixed=True)
 path('w_copy',A+P+'Copy Copy Copy '+R+D,'x.marked="P" /\\ x.count=1')
 
 
@@ -168,12 +185,12 @@ path('w_cyclePassword',A+P+R+D+'File '+A+P+R+D+'File '+T*2+'Probe '+P,'a.value="
      extra='event\'#"File" \\/ x\'.configured=(IF x.pc=6 THEN "Q" ELSE "P")')
 path('w_plain',A+P+R+D+'File Refuse','Stopped',extra='event\'#"File" \\/ x\'.configured="P"')
 path('w_before',A+'File '+P,'x.configured="Q" /\\ a.value="Q"',extra=Q)
-path('w_again',A+P+R+D+'File '+A+P+Y+'Failure','x.marked=None',extra=Q)
+path('w_again',A+P+R+D+'File '+A+P+Y+'TGS Failure','x.marked=None',extra=Q)
 path('w_resume',A+P+R+D+'File '+A+P+Y+G+'Forward','Held /\\ x.marked=None',extra=Q)
 path('w_resave',A+'File AS OtherError Read Resend',extra='(event\'#"File" \\/ x\'.configured="P") /\\ (event\'#"OtherError" \\/ detail\'[1]="52")')
 
 
-case('fairFast',success,clients=1,live='P4',mode='fast')
+case('fairFast',success,clients=1,live='P6',mode='fast')
 fault('challenge',A+D,full=True)
 fault('renewAgain',U+'Renew Decline Read Renew')
 fault('retired',H+'TGS RefuseTGT Read TGS',extra=answer('20'))
@@ -185,7 +202,7 @@ path('w_repeated',A+J+P+Y+G+'Forward Forward','Cardinality(audit.seen)=2')
 path('w_close',B+T*2+'Probe '+P+Y+G+'Forward','~Open /\\ x.count=0',clients=3)
 
 # Hand walks with the default threshold, a single KDC and pre-authentication.
-# One time unit is 15 seconds for L, C and W. Calls and reads may share a tick.
+# One time unit is 15 seconds for L and C. Calls and reads may share a tick.
 def walk(name, route, goal, clients, extra="TRUE", n=3, **args):
     one = r"""(event' \in {"AS","Proof","TGS"} => detail'[1]="primary")"""
     path('w_walk'+name, route, goal, clients=clients, n=n,
@@ -220,28 +237,28 @@ walk('CMissing',A+ask+'File Bar Failure Refuse','x.count=1',1,missing)
 walk('CMarked',oneAS+R+D+'File '+A+ask+'File Bar Failure Refuse','x.marked="P" /\\ x.count=2',2,
      r"""event'#"File" \/ x'.configured=(IF x.pc=9 THEN "Q" ELSE "P")""")
 walk('I',oneTGT+bad+T*5+oneAS+R+G+'Forward '+A+G+'Forward '+T+'Refuse',
-     'x.marked="P" /\\ x.count=0 /\\ ~Usable',4,short=True)
-walk('IHeld',oneTGT+bad+T*5+oneAS+R+G+'Forward '+T+'Forward',
-     'Stopped /\\ Held /\\ ~Usable',3)
+     'x.marked="P" /\\ x.count=0 /\\ ~Usable',4,short=True,fixed=True)
+walk('IHeld',oneTGT+bad+T*5+oneAS+R+G+'Forward EarlyTGT Forward',
+     'Stopped /\\ Held /\\ ~Usable',3,fixed=True)
 path('w_walkJLost',oneAS+R+'PrimaryProof Lost '+T*2+'Timeout Refuse','x.marked="P"',clients=1,n=3)
 path('w_walkJAccept',oneAS+R+D+'File '+oneAS+R+'PrimaryProof '+Y+G+'Forward','x.marked=None',extra=Q,n=3)
-path('w_pin',A+P+R+'File PrimaryProof '+Y+'Failure','x.configured="Q" /\\ x.marked=None',extra=Q)
+path('w_pin',A+P+R+'File PrimaryProof '+Y+'TGS Failure','x.configured="Q" /\\ x.marked=None',extra=Q)
 path('w_voidAtL',A+T*2+'Void Refuse','x.count=0 /\\ t=L')
 path('w_markUntilEnd',A+P+R+D+'File '+A+P+Y,'x.marked="P"',extra=Q)
 path('w_missing','File '+A+'Void Refuse','x.count=0',extra=missing)
 path('w_unserved',H+bad+A+'TGS RefuseTGT Read Failure Refuse '+T*2+'Probe AS','~Open',clients=3,extra=answer('31'))
 path('w_again31',S+A+'TGS RefuseTGT Read AS OtherError Read TGS',short=True,extra=answer('31'))
 path('w_doubtBar',H+bad+T*5+A+P+R+G+'Forward '+A+'TGS RefuseTGT Read TGS',
-     'g.doubted /\\ Stopped',clients=3,short=True,extra=answer('31'))
+     'g.doubted /\\ Stopped',clients=3,short=True,extra=answer('31'),fixed=True)
 path('w_otherPrimary',A+P+R+'PrimaryProof OtherError Read Failure','x.marked="P"',
      extra=r"""event'#"OtherError" \/ detail'[1]="error" """)
-path('w_barOld',H+bad+T*5+A+ask+'File Bar '+G+'Forward','x.count=0',extra=missing)
+path('w_barOld',H+bad+T*5+A+ask+'File Bar '+G+'Forward','x.count=0',extra=missing,fixed=True)
 path('w_markOpen',H+bad+T*5+A+P+R+D+'Refuse','Usable /\\ Stopped /\\ Open /\\ detail[2].kind="internal"',clients=3)
 path('w_continue',A+P+'Preauth Read Copy '+Y+G+'Forward')
 fault('admissionOnly',A+ask+'File '+P,extra=Q)
 fault('setOnRead',A+P+R)
 fault('liftOnRead',A+P+R+D+'File '+A+P+Y,extra=Q)
-fault('successUnmarks',H+bad+T*5+A+P+R+G)
+fault('successUnmarks',H+bad+T*5+A+P+R+G,fixed=True)
 fault('editClears',A+P+R+D+'File',extra=Q)
 fault('replaceNew',A+'AS GrantAS Read TGS RefuseTGT Read AS',extra=answer('20'))
 
@@ -249,16 +266,16 @@ def recording(name,rows,n):
     def seq(v):
         return '<<'+','.join(map(seq,v))+'>>' if isinstance(v,tuple) else literal(v)
     mod='---- MODULE Run ----\nEXTENDS Trace\nRoute == <<>>\nInput == '+seq(rows)+'\n====\n'
-    menu='Compact Admission Join Probe AS Preauth Proof Accept Reject PrimaryProof Read TGS GrantService Failure Void Success Forward Refuse Challenge Replace Refresh ResendUpstream'
-    const=dict(N=n,C=2,L=2,Tries=0,Pause=3,Clients=2,Horizon=0,Short=False,Mode='password',
+    menu='Compact Admission Join Probe AS Preauth Proof Accept Reject PrimaryProof Read TGS GrantService Failure Void Success Forward Refuse Challenge Plain407 Replace Refresh ResendUpstream'
+    const=dict(N=n,C=2,L=2,Tries=0,Pause=3,Clients=2,Horizon=0,Span='shared',Fixed=False,Release=True,Mode='password',
                Live=False,Fault='none',Menu=menu.split())
     cfg='SPECIFICATION TraceSpec\nCONSTANTS\n'+''.join(f' {k} = {literal(v)}\n' for k,v in const.items())
     cases['trace_'+name]=mod,cfg+' Plan <- Route\n Record <- Input\nCHECK_DEADLOCK FALSE\nINVARIANT Safe Unmatched\n'
-arr=('Arrive',1)
-again=('Arrive',2)
+arr=('Arrive',1,'connect')
+again=('Arrive',2,'connect')
 proof=('Proof',('other','P'))
 reject=('Reject',('24','other'))
-refusal=('Refuse',1,503)
+refusal=('Refuse',1,502)
 recording('legal',(arr,('AS',('other','-')),('Preauth',('25','other')),proof,
     ('Accept',('accept','other')),('TGS',('primary',1)),('GrantService',('service','primary')),('Forward',1,(0,1))),3)
 recording('open',(arr,('AS',('primary','-')),refusal,again,('AS',('primary','-'))),1)
@@ -272,15 +289,18 @@ recording('again',(*first,('ResendUpstream',1,(0,2)),('Challenge',(1,)),('Refuse
 recording('lazy',(*first,('Refuse',1,502)),3)
 recording('third',(*first,('ResendUpstream',1,(0,2)),('Challenge',(1,)),('ResendUpstream',1,(0,3))),3)
 
+post=(('Arrive',1,'plain'),*grant,('Forward',1,(0,1)),('Plain407',(1,)))
+recording('plain',post,3)
+recording('plainTwice',(*post,('ResendUpstream',1,(0,2))),3)
+
 path('w_askPrimary',A+ask+P+R+ask+'PrimaryProof '+Y+G+'Forward','x.marked=None',
      extra=r"""(event'="Proof" => detail'[1]="other") /\ (event'="AS" => detail'[1]=(IF x.pc=1 THEN "other" ELSE "primary"))""")
-path('w_oldFallback',H+bad+T*5+A+'TGS OtherError Read AS Preauth Read Proof',
-     'a.value="P"',extra=r"""event'#"OtherError" \/ detail'[1]="error" """)
+path('w_oldFallback',H+bad+T*5+A+'AS OtherError Read TGS','a.value="P" /\\ g.id=1',fixed=True,extra=r"""event'#"OtherError" \/ detail'[1]="error" """)
 path('w_BothLeft',A+J+leave+leave+'Withdrawal','~a.active')
 path('w_earlierCleared',A+P+R+D+'File '+A+P+Y+'TGS '+T*2+'Timeout Refuse Late',
      'x.marked=None /\\ Usable',extra=Q)
 path('w_timeoutJoin',A+T*2+J+'Timeout Refuse Refuse','x.count=1')
-path('w_rejectLift',A+P+R+D+'File '+A+P+R+'PrimaryProof '+Y+'Failure',
+path('w_rejectLift',A+P+R+D+'File '+A+P+R+'PrimaryProof '+Y+'TGS Failure',
      'x.marked=None',extra=Q)
 
 # 6(d), 7. The home ticket can serve via a retained referral.
@@ -289,20 +309,20 @@ unsent=H+bad+T*5+A+'Renew RefuseTGT Read '
 barred=H+bad+T*5+A+P+R+G+'Forward '+A+'TGS RefuseTGT Read TGS'
 path('w_via',via+'Success Forward '+A+'TGS RefuseTGT Read '+P+Y+G+'Forward',
      'x.seq=2',short=True,extra=answer('20'))
-path('w_oldReferral',H+'TGS Referral Read '+D+T*5+H+'ForeignTGS GrantService Read Success Forward',
+path('w_oldReferral',H+'TGS Referral Read ForeignTGS '+D+T*5+H+'ForeignTGS GrantService Read Success Forward',
      '~g.served /\\ x.seq=2')
 path('w_doubtPersists',barred+' GrantService Read Success Forward File '+A+'AS',
-     '~g.doubted',short=True,clients=4,extra=f"({answer('31')}) /\\ ({Q})")
+     '~g.doubted',short=True,clients=4,extra=f"({answer('31')}) /\\ ({Q})",fixed=True)
 for code in ['20','32','31','44']:
     path('w_renew'+code,unsent+'Failure','Open',extra=answer(code))
 fault('ignoreReferral',via)
 fault('renewBypass',unsent,extra=answer('31'))
 fault('forgetDoubt',H+'TGS RefuseTGT Read Failure',extra=answer('44'))
-fault('clearOnReuse',barred,clients=3,short=True,extra=answer('31'))
+fault('clearOnReuse',barred,clients=3,short=True,extra=answer('31'),fixed=True)
 fault('typedStop',A+P+R+D+A,mode='typed')
-fault('wrongRow',H+bad+T*5+A+P+R+G)
+fault('wrongRow',H+bad+T*5+A+P+R+G,fixed=True)
 case('f_dropGrant',success.replace('Refuse',''),clients=1,short=True,
-     live='P4',mode='fast',fault='dropGrant')
+     live='P6',mode='fast',fault='dropGrant',safe=False)
 
 # 16. A held ticket that the upstream refuses. Client 1 got the ticket in its attempt.
 swap='Challenge Replace '+G+'ResendUpstream '
@@ -312,27 +332,30 @@ path('w_407newer',S+'Forward Forward '+swap+'Challenge ResendUpstream','x.tid=2 
 path('w_407pause',S+'Forward '+swap+'Forward Challenge ResendUpstream Challenge Refuse','x.tid=2 /\\ r[3].state="refused"',clients=3,
      extra=r"""event'#"Challenge" \/ detail'[1]=(IF x.pc<12 THEN 2 ELSE 3)""")
 path('w_407later',S+'Forward '+swap+T*2+'Forward '+swap,'x.tid=3',clients=3,extra=r"""event'#"Challenge" \/ detail'[1]=(IF x.pc<12 THEN 2 ELSE 3)""")
-path('w_407down',S+'Forward Challenge Replace TGS Silence Forward '+T*2+'Timeout Refuse Forward','Held /\\ x.tid=1 /\\ r[2].state="refused"',clients=4,extra=r"""event'#"Challenge" \/ detail'[1]=2""")
+path('w_407down',S+'Forward Challenge Replace TGS Silence Forward '+T*2+'Timeout ResendUpstream Forward','Held /\\ x.tid=1 /\\ r[2].sent=2 /\\ r[2].finals=0',clients=4,extra=r"""event'#"Challenge" \/ detail'[1]=2""")
 path('w_407plain',S+'Forward Plain407 Refresh '+G,'x.tid=2',extra=r"""event'#"Plain407" \/ detail'[1]=2""")
-path('w_407stopped',U+P+R+'Failure '+T*2+'Forward Challenge ResendUpstream','x.marked="P" /\\ ~Usable /\\ Held',clients=3,extra=r"""event'#"Challenge" \/ detail'[1]=3""")
-path('w_407open',S+'Forward '+T*5+'EarlyTGT Forward Challenge Replace Failure Refuse Challenge ResendUpstream','Open /\\ Held',clients=3,n=1,extra=r"""event'#"Challenge" \/ detail'[1]=(IF x.pc<18 THEN 3 ELSE 2)""")
+path('w_407stopped',V+P+R+'Failure '+T*2+'EarlyTGT Forward Challenge ResendUpstream','x.marked="P" /\\ ~Usable /\\ Held',clients=3,mode='long',fixed=True,extra=r"""event'#"Challenge" \/ detail'[1]=3""")
+path('w_407open',S+'Forward '+T*5+'EarlyTGT Forward Challenge Replace Failure ResendUpstream Challenge ResendUpstream','Open /\\ Held',clients=3,n=1,extra=r"""event'#"Challenge" \/ detail'[1]=(IF x.pc<18 THEN 3 ELSE 2)""")
 two=r"""event'#"Challenge" \/ detail'[1]=2"""
 fault('lazy407',S+'Challenge Refuse')
 fault('wait407',S+'Challenge Replace')
+fault('refuseKept',S+'Forward Challenge Replace Failure Refuse',extra=two)
+fault('plainAgain',S+'Challenge ResendUpstream Plain407')
 fault('third407',S+'Challenge ResendUpstream Challenge ResendUpstream')
-fault('drop407',S+'Forward Challenge Admission Failure Refuse '+A,clients=3,extra=two,n=3)
+fault('drop407',S+'Forward Challenge',extra=two,n=3)
 fault('login407',S+'Forward Challenge Replace AS',extra=two)
 
 # 15. The limit on password proofs.
 lost=A+P+D
 path('w_tired',lost+'Refuse '+T*3+A+P,'x.proofs=1 /\\ t=3',tries=1,n=3,clients=3)
 path('w_tiredFile',lost+'File Refuse','x.configured="Q" /\\ x.marked=None',tries=1,n=3,extra=Q)
-path('w_tiredRefresh',S+T*5+'Forward Refresh '+P+'Failure '+T*2+'Forward','Held /\\ ~a.active /\\ x.proofs=1',tries=1,n=3,clients=3,pause=8)
-path('w_tiredOld',H+bad+T*5+lost+A+G+'Forward','x.proofs=1 /\\ Usable',tries=1,n=3,clients=3)
-path('w_refund',A+P+'Copy '+Y+'Failure','x.proofs=1',tries=3,n=3)
+path('w_tiredRefresh',V+P+'Failure '+T*2+'Forward','Held /\\ ~a.active /\\ x.proofs=1',tries=1,n=3,clients=3,pause=8,mode='long')
+path('w_tiredOld',H+bad+T*5+lost+A+G+'Forward','x.proofs=1 /\\ Usable',tries=1,n=3,clients=3,fixed=True)
+path('w_refund',A+P+'Copy '+Y+'TGS Failure','x.proofs=1',tries=3,n=3)
 fault('copyFree',A+P+'Copy',tries=1)
-fault('refundAll',A+P+'Copy '+Y+'Failure Refuse '+T*6+A+P+'Copy',tries=2,pause=8,n=3)
+fault('refundAll',A+P+'Copy '+Y+'TGS Failure Refuse '+T*6+A+P+'Copy',tries=2,pause=8,n=3)
 fault('shortPause',lost+T*2+A+P,tries=1,n=3)
+fault('shortRetry',A+P+D,tries=1,n=1,full=True,release=False)
 fault('editTries',lost+'File '+A+P,tries=1,n=3)
 
 # A mutant must fail its own check. A parser or JVM error never counts.
@@ -347,9 +370,12 @@ checks = {
     "S14 refresh rate": "noPause",
     "R2 not told": "again",
     "R8 missing counted": "missingFails",
-    "R16 no second try": "lazy407",
+    "R16 no second try": "lazy407 refuseKept",
+    "R6 not replaced": "emptyRefresh",
+    "R2 waiter lost": "loseWaiter",
+    "R3 gave up": "giveUpNow",
     "R16 second wait": "wait407",
-    "R16 third try": "third407",
+    "R16 sent again": "third407 plainAgain",
     "R15 proof limit": "copyFree refundAll shortPause editTries",
     "R13 false cause": "blame",
     "S10 sent void": "cancel",
@@ -359,11 +385,11 @@ checks = {
     "S3 wrong mark": "configured editClears liftOnRead setOnRead successUnmarks",
     "S4 proof budget": "extra",
     "S9 deadline": "hang",
-    "R10 ticket ignored": "held noHold drop407",
+    "R10 ticket ignored": "held",
+    "R10 ticket dropped": "noHold drop407",
     "R14 leak": "identity",
     "R7 skipped recovery": "ignore31",
     "S1 overlap": "overlap",
-    "R1 missing admission": "refuseAll",
     "S6 renewal": "renewAgain",
     "S3 stopped proof": "repeat",
     "R7 continued": "replaceNew",
@@ -372,15 +398,15 @@ checks = {
     "R1 stale admission": "stale",
     "S7 count": "tgtReset wrongRow",
     "S13 tunnel": "tunnel",
-    "R13 retry": "zero",
+    "R13 retry": "zero shortRetry",
     "R7 referral": "ignoreReferral",
     "R7 unserved": "renewBypass",
     "R7 lost doubt": "forgetDoubt clearOnReuse",
     "R1 typed stop": "typedStop",
-    "temporal": "dropGrant",
+    "temporal": "dropGrant refuseAll giveUp foreverSpent",
 }
 expected = {'f_'+f: reason for reason,names in checks.items() for f in names.split()}
-expected['trace_legal']=expected['trace_again']='Unmatched'
+expected['trace_legal']=expected['trace_again']=expected['trace_plain']='Unmatched'
 here=Path(__file__).resolve().parent
 jar=Path(os.environ['TLA2TOOLS']).resolve()
 

@@ -1,15 +1,16 @@
 ------------------------------ MODULE Tunnel ------------------------------
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
-\* S: whether the limit for the set-up is on (6). K: client connections served
-\* at once (19), 0 is no limit.
-CONSTANTS N, B, M, R, S, T, K, Mode, Link, Features, Fault, Path, Trace
+\* S: whether the limit for the set-up is on (6), Steps: how many steps of time it
+\* is long. K: client connections served at once (19), 0 is no limit.
+CONSTANTS N, B, M, R, S, Steps, T, K, Mode, Link, Features, Fault, Path, Trace
 ASSUME B >= 1  \* 13. Even a single payload byte must fit.
 \* Features restrict the environment and select projections for small checks.
 \* Path is a finite prefix of event labels. Beyond it all enabled actions compete.
 \* 17,18. A kept hop is a historical hand-off. Pool ownership is separate.
-VARIABLES x, stop, deadline, exited, pc, last, idlePool
-v == <<x,stop,deadline,exited,pc,last,idlePool>>
+\* 19. slots is the count that the proxy keeps. Full counts the connections.
+VARIABLES x, stop, deadline, exited, pc, last, idlePool, slots
+v == <<x,stop,deadline,exited,pc,last,idlePool,slots>>
 E == 1..N
 U == "up"
 D == "down"
@@ -40,18 +41,28 @@ InitX(e) ==
   finish |-> Pair("-"), drainTo |-> "-", expired |-> "-", ignored |-> FALSE,
   idleEpoch |-> FALSE, writeEpoch |-> Pair(FALSE), pulse |-> FALSE,
   causeAtAnswer |-> "-", framed2xx |-> FALSE, authLeak |-> FALSE, extra |-> FALSE,
-  \* 4. An idle connection was used. 9. Who refused. 14-17. Why the tunnel ended.
+  \* 4. The connections that the far side accepted for this request. 6. The clock
+  \* of the proxy, and the true time since the admission. 9. Who refused. 14-17. Why the tunnel ended.
   \* 16. F has passed since T. 20. The lines written about this tunnel.
-  borrowed |-> FALSE, says |-> "-", why |-> "-", waited |-> FALSE, log |-> <<>>]
+  \* 19. The client connection has been taken from the listen queue.
+  opened |-> {}, timer |-> 0, age |-> 0, taken |-> K=0, says |-> "-", why |-> "-", waited |-> FALSE, log |-> <<>>]
 Init == /\ x=[e \in E |-> InitX(e)] /\ stop=FALSE /\ deadline="off" /\ exited=FALSE
-        /\ pc=0 /\ last="-"
+        /\ pc=0 /\ last="-" /\ slots=0
         /\ idlePool=IF On("idlePool") THEN {0} ELSE {}
 Label(e,a) == IF e=2 THEN "2." \o a ELSE a
 Record(a) ==
  /\ IF pc<Len(Path) THEN /\ Path[pc+1]=a /\ pc'=pc+1
                      ELSE /\ ~On("script") /\ pc'=pc
  /\ last'=IF Trace THEN a ELSE "-"
+\* 19. A slot is free when the client connection is closed, and not before.
+Freed(p,q) ==
+ CASE Bad("slotLeak") -> FALSE
+   [] Bad("drainFree") -> p.phase#"draining" /\ (q.phase="draining" \/ (p.clientOpen /\ ~q.clientOpen))
+   [] OTHER -> p.clientOpen /\ ~q.clientOpen
+Begun(p,q) == IF Bad("silentFree") THEN ~p.admitted /\ q.admitted ELSE ~p.taken /\ q.taken
 Put(e,a,y) ==
+ /\ slots'=IF K=0 THEN 0 ELSE slots+(IF Begun(x[e],y) THEN 1 ELSE 0)
+                              -(IF x[e].taken /\ slots>0 /\ Freed(x[e],y) THEN 1 ELSE 0)
  /\ Record(Label(e,a))
  /\ x'=[x EXCEPT ![e]=y]
  /\ idlePool'=IF y.hop="kept" /\ x[e].hop#"kept" THEN idlePool \cup {y.conn} ELSE idlePool
@@ -72,10 +83,8 @@ Dead == deadline="expired"
 \* 14. The only two normal ends: both ends passed on, or a TLS 1.2 end passed on.
 Whole(p) == Both(p.endPassed) \/ (TLS(p) /\ p.endPassed[D])
 Set(p,w) == IF p.why="-" THEN w ELSE p.why
-\* 19. A drain counts until its connection is closed.
-Serving == {e \in E : x[e].phase \notin ({"new"} \cup (IF Bad("slotLeak") THEN {} ELSE {"done"})
-                                            \cup (IF Bad("drainFree") THEN {"draining"} ELSE {}))}
-Slot(e) == K=0 \/ x[e].phase#"new" \/ Cardinality(Serving)<K
+\* 19. The clients that are served, from the state of their connections.
+Serving == {e \in E : x[e].taken /\ x[e].clientOpen}
 \* 12,16,17. Final passes use a separate guard after expiry.
 Live(p) == ~Done(p) /\ ~Dead /\ ~Timed(p) /\ p.expired#"drain"
 Ready(p) == Reach(p) /\ p.cause="-" /\ ~Either(p.gone) /\ p.expired="-"
@@ -89,22 +98,27 @@ ClientCONNECT(e,p) ==
  /\ \E q \in IF On("invalid") THEN {"good","zone","zero","host","length","te","port","both"}
                                   ELSE {"good"} :
       Put(e,"CONNECT." \o q,[p EXCEPT !.req=q,!.requestHere=~On("lag")])
+\* 19 hidden. A client can be served that has sent nothing.
+Serve(e,p) ==
+ /\ ~p.taken /\ p.phase="new" /\ ~p.gone[U] /\ ~stop /\ slots<K
+ /\ Put(e,"Serve",[p EXCEPT !.taken=TRUE])
 \* 1-4,17 hidden. A zone/future literal can instead get a 400.
 Admit(e,p) ==
- /\ p.phase="new" /\ Slot(e) /\ ~p.gone[U] /\ p.requestHere /\ Allowed(p.req) /\ (~stop \/ Bad("lateAdmit"))
+ /\ p.phase="new" /\ p.taken /\ ~p.gone[U] /\ p.requestHere /\ Allowed(p.req) /\ (~stop \/ Bad("lateAdmit"))
  /\ Put(e,"Admit",[p EXCEPT !.phase="reaching",!.admitted=TRUE])
 \* 4,6 visible far side (lookup and ownership hidden). Always a new connection.
 Contact(e,p) ==
  /\ Ready(p) /\ p.hop="none"
- /\ \E idle \in {Bad("borrow")} :
-     Put(e,IF idle THEN "Borrow" ELSE "Contact",
-         [p EXCEPT !.hop=IF idle THEN "connected" ELSE "trying",
-                   !.contacted=TRUE, !.borrowed=idle, !.conn=IF Bad("alias") /\ e=2 THEN 1 ELSE @,!.target=IF Bad("wrongTarget") THEN e+1 ELSE e])
+ /\ \/ /\ Bad("borrow") /\ \E c \in idlePool :
+          Put(e,"Borrow",[p EXCEPT !.hop="connected",!.contacted=TRUE,!.conn=c,!.target=e])
+    \/ /\ ~Bad("borrow") \/ idlePool={}
+       /\ Put(e,"Contact",[p EXCEPT !.hop="trying",
+                   !.contacted=TRUE, !.conn=IF Bad("alias") /\ e=2 THEN 1 ELSE @,!.target=IF Bad("wrongTarget") THEN e+1 ELSE e])
 \* 4,6 visible far socket at TCP, failures of lookup and routing hidden.
 Accept(e,p) ==
  /\ Ready(p) /\ p.hop="trying"
  /\ Put(e,"Accept",[p EXCEPT !.hop=IF Mode="direct" THEN "agreed" ELSE "connected",
-                              !.agreed=Mode="direct"])
+                              !.agreed=Mode="direct",!.opened=@ \cup {p.conn}])
 Fail(e,p) ==
  /\ Ready(p) /\ p.hop="trying" /\ On("fail")
  /\ \E c \in {"dns_error","connection_refused","destination_ip_unroutable"}
@@ -171,6 +185,7 @@ ReadReply(e,p) ==
         k==IF h="part" THEN p.reply ELSE Class(h)
     IN Put(e,"Read." \o h,[p EXCEPT !.wire="-",!.reply=k,!.pulse=~@,
        !.challenge=@ \/ (p.asks=1 /\ k="challenge"),
+       !.timer=IF (Bad("restart") /\ k="challenge") \/ (Bad("restartByte") /\ k="interim") THEN 0 ELSE @,
        !.tokenReady=IF k="challenge" /\ p.asks=1 THEN ~On("tokensWait") ELSE @,
        !.persistent=h \in {"407","403"},!.agreed=k="agreement",!.lengthHint=h="200cl",!.offered=IF h="204" THEN 204 ELSE 200,
        !.hop=IF k="agreement" THEN "agreed" ELSE @,
@@ -192,6 +207,9 @@ Commit(e,p) ==
 Causes == {"dns_error","connection_refused","destination_ip_unroutable","dns_timeout",
  "connection_timeout","tls_protocol_error","tls_certificate_error","tls_alert_received",
  "connection_terminated","http_protocol_error","connection_read_timeout","407","setup","token"}
+TLSCauses == {"tls_protocol_error","tls_certificate_error","tls_alert_received"}
+\* 6. The released versions name one type for all of them.
+Named(c) == IF c \in TLSCauses /\ ~Bad("tlsName") THEN "connection_refused" ELSE c
 Status(c) == CASE c \in {"dns_timeout","connection_timeout","connection_read_timeout","setup"} -> 504
                [] c="stop" -> 503 [] c="token" -> 0 [] OTHER -> 502
 Options(p) ==
@@ -201,26 +219,26 @@ Options(p) ==
      \cup (IF stop /\ p.requestHere THEN {"stop"} ELSE {})
 
  ELSE IF ~Reach(p) THEN {} ELSE
+    \* 6. The first cause counts. A later one can only come in the same instant.
     (IF p.cause#"-" /\ ~(p.cause="token" /\ p.challenge) THEN {p.cause} ELSE {})
-    \cup (IF p.gone[D] /\ p.cause \in {"http_protocol_error","connection_read_timeout"}
-           THEN {"connection_terminated"} ELSE {})
-    \* 7. A challenge is a cause only when the second CONNECT met one, or when
-    \* another cause keeps the second from being sent.
+    \* 7. A challenge is a cause only when the second CONNECT met one, or when no
+    \* token may be had for it.
     \cup (IF (p.reply="challenge" /\ (p.asks=2 \/ Bad("decline")))
-              \/ (p.challenge /\ p.asks=1 /\ p.cause#"-") THEN {"407"} ELSE {})
+              \/ (p.challenge /\ p.cause="token")
+              \/ (Bad("setup407") /\ p.challenge /\ p.cause="setup") THEN {"407"} ELSE {})
     \cup (IF p.reply="refusal" THEN {"remote"} ELSE {})
     \cup (IF (Bad("stopDrop") /\ stop) \/ (Bad("always503") /\ p.agreed) THEN {"stop"} ELSE {})
     \cup (IF On("tokenFail") /\ Mode="upstream" /\ p.hop="connected" /\ p.asks=0 /\ p.cause="-" THEN {"token"} ELSE {})
 Keepable(p) == p.hop="asked" /\ p.clean /\ p.persistent /\ ~p.gone[D] /\ p.reply \in {"challenge","refusal"}
 \* 6-9 hidden decision. A local refusal has one representative part.
 Refuse(e,p) ==
- /\ Slot(e) /\ ~(Bad("thirdWait") /\ p.asks=2 /\ p.reply="challenge")
+ /\ p.taken /\ ~(Bad("thirdWait") /\ p.asks=2 /\ p.reply="challenge")
  /\ ~p.gone[U] /\ ~(Bad("lostBefore") /\ p.asks=0 /\ p.gone[D])
  /\ \E c \in Options(p), f \in IF On("framing") THEN {"close","chunks","length"} ELSE {"close"} :
     LET remote==c="remote"
         code==CASE c="400" -> 400 [] c \in {"remote","403"} -> 403 [] OTHER -> Status(c)
     IN Put(e,"Refuse." \o c,[p EXCEPT !.phase="refusing",!.finals=@+1,
-         !.answer="refusal",!.causeAtAnswer=c,!.code=IF Bad("rewrite") /\ remote THEN 502 ELSE code,!.error=c,!.remote=remote,
+         !.answer="refusal",!.causeAtAnswer=c,!.code=IF Bad("rewrite") /\ remote THEN 502 ELSE code,!.error=Named(c),!.remote=remote,
          !.says=IF ~remote THEN "error" ELSE IF Bad("mute") THEN "-" ELSE "received",
          !.framing=f,!.body=IF remote THEN (IF p.gone[D] THEN "cut" ELSE "arriving") ELSE "whole",
          !.bodyHeld=TRUE,!.wire="-",!.expired="-",!.dropped[U]=TRUE,
@@ -294,7 +312,7 @@ Room(e,p,d) ==
  /\ Put(e,"Room" \o d,[p EXCEPT !.room[d]=TRUE])
 \* 10,12,13 hidden. FIN is read separately and consumes no B slot.
 CanRead(p,d) == (Open(p) /\ ~Either(p.gone) /\ ~TLS(p))
-                \/ (d=U /\ (Reach(p) \/ p.phase="new") /\ p.requestHere /\ ~p.gone[U] /\ On("early"))
+                \/ (d=U /\ (Reach(p) \/ (p.phase="new" /\ p.taken)) /\ p.requestHere /\ ~p.gone[U] /\ On("early"))
 Receive(e,p,d) ==
  /\ CanRead(p,d) /\ Len(p.received[d])<p.here[d]
  /\ (Held(p,d)<B \/ Bad("unbounded"))
@@ -347,13 +365,14 @@ Reset(e,p,s) ==
 \* 6,7,9,15. Only a reply read on the current request counts.
 ReadException(p) == p.reply \in {"challenge","refusal"}
              \/ (Bad("unread") /\ p.wire \in {"407","407close","403","403close"})
+Left(s) == IF (s=U)#Bad("swapAbort") THEN "client_aborted" ELSE "remote_aborted"
 Abort(e,p,s) ==
  /\ (On("abort") \/ p.reset[s]) /\ Connected(p,s) /\ ~p.gone[s]
  /\ LET open==Open(p) /\ ~Both(p.endPassed)  \* 14. Both ends passed on is the end.
         begin==open /\ Connected(p,Other(s))
     IN Put(e,"Abort" \o s,[p EXCEPT !.gone[s]=TRUE,
         !.lostOpen=@ \/ Open(p),
-        !.why=IF open THEN Set(p,IF s=U THEN "client_aborted" ELSE "remote_aborted") ELSE @,!.abortDrain=@ \/ begin,
+        !.why=IF open THEN Set(p,Left(s)) ELSE @,!.abortDrain=@ \/ begin,
         !.phase=IF begin THEN "draining" ELSE @,!.drainTo=IF begin THEN s ELSE @,
         !.cause=IF s=D /\ Reach(p) /\ p.cause="-" /\ ~ReadException(p)
                 THEN "connection_terminated" ELSE @,
@@ -366,8 +385,10 @@ Notice(e,p,s) ==
  /\ Put(e,"Notice" \o s,[p EXCEPT !.noticed[s]=TRUE,
         !.clientOpen=IF s=U THEN FALSE ELSE @,!.hop=IF s=D THEN "closed" ELSE @,
         !.dropped[Other(s)]=TRUE,!.head=IF s=U /\ @="held" THEN "none" ELSE @])
-\* 15 hidden acknowledgement, including the header. It need not mean a read.
+\* 15 hidden acknowledgement, including the header. It need not mean a read, but
+\* the bytes have arrived.
 Ack(e,p,d) ==
+ /\ (On("arrival") => p.seen[d]=p.passed[d])
  /\ (On("ack") \/ Drain(p) \/ Timed(p)) /\ p.unacked[d] /\ ~p.gone[Other(d)] /\ Connected(p,Other(d))
  /\ Put(e,"Ack" \o d,[p EXCEPT !.unacked[d]=FALSE])
 \* 8,14,15 visible living socket. A refusal ends with FIN. A cut tunnel ends with a
@@ -381,6 +402,13 @@ DrainEnd(e,p,d) ==
     ELSE p.finish[d]="-"
  /\ LET f==IF p.abortDrain /\ ~Bad("cutEnd") THEN "rst" ELSE "fin"
     IN Put(e,"DrainEnd." \o f,[p EXCEPT !.finish[d]=f,!.marked=@ \/ p.answer="refusal"])
+\* 16 visible. After T each side is reset for itself, as soon as the proxy knows
+\* that everything passed on there has been acknowledged.
+SafeReset(e,p,d) ==
+ /\ Timed(p) /\ ~Pending(p,d) /\ ~p.unacked[d]
+ /\ ~p.gone[Other(d)] /\ Connected(p,Other(d))
+ /\ Put(e,"SafeReset" \o d,[p EXCEPT !.finish[d]="rst",
+        !.clientOpen=IF d=D THEN FALSE ELSE @,!.hop=IF d=U THEN "closed" ELSE @])
 \* 8,14,15 hidden read and discard. Leave tunnel histories intact.
 Discard(e,p) ==
  /\ (Drain(p) \/ (Open(p) /\ TLS(p) /\ p.hop="closed"))
@@ -421,15 +449,20 @@ ExpireCut(e,p) ==
  /\ Timed(p) /\ ~p.waited
  /\ Put(e,"Fcut",[p EXCEPT !.waited=TRUE])
 \* 6. S runs from the admission through every phase, whatever arrives, and stops
-\* only when the far side has agreed or refused, or another cause has come.
-SetupRun(p) == S /\ Reach(p) /\ ~p.agreed /\ p.reply#"refusal" /\ p.cause="-"
+\* only when the outcome is settled: the far side has agreed, refused or challenged
+\* the second CONNECT, or another cause has come.
+Settled(p) == p.agreed \/ p.reply="refusal" \/ p.cause#"-" \/ (p.asks=2 /\ p.reply="challenge")
+Second(e,p) ==
+ /\ S /\ Reach(p) /\ ~Settled(p) /\ p.timer<Steps
+ /\ Put(e,"Second",[p EXCEPT !.timer=@+1,!.age=@+1])
+SetupRun(p) == S /\ Reach(p) /\ ~Settled(p) /\ p.timer=Steps
  /\ ~(Bad("setupGap") /\ (p.partial \/ p.hop="connected"))
 ExpireSetup(e,p) ==
  /\ SetupRun(p)
  /\ Put(e,"S",[p EXCEPT !.expired="setup",!.cause="setup"])
 ExpireIdle(e,p) ==
  /\ IdleRun(p)
- /\ Put(e,"Idle",[p EXCEPT !.expired="idle",!.why=Set(p,"idle_timeout")])
+ /\ Put(e,"Idle",[p EXCEPT !.expired="idle",!.why=Set(p,IF Bad("swapClock") THEN "write_timeout" ELSE "idle_timeout")])
 ExpireWrite(e,p,d) ==
  /\ WriteRun(p,d)
  /\ Put(e,"Write" \o d,[p EXCEPT !.expired="write" \o d,!.why=Set(p,"write_timeout")])
@@ -456,7 +489,7 @@ EndReason(p) ==
 \* 14-17. At D nothing waits, so an unacknowledged byte may be lost there.
 CloseKind(p,d) ==
  IF Tunnelled(p) /\ ~Whole(p) /\ ~p.gone[Other(d)] /\ Connected(p,Other(d)) /\ ~Bad("cutEnd")
-    THEN {IF (Bad("dFin") /\ Dead) \/ (Bad("tFin") /\ Timed(p)) THEN "fin" ELSE "rst"}
+    THEN {IF (Bad("drainD") /\ Dead /\ Drain(p)) \/ (Bad("dFin") /\ Dead) \/ (Bad("tFin") /\ Timed(p)) THEN "fin" ELSE "rst"}
  ELSE IF p.finish[d]#"-" \/ p.gone[Other(d)] \/ ~Connected(p,Other(d)) THEN {p.finish[d]}
  ELSE IF d=D /\ Ref(p) /\ p.framing="close" THEN
     IF Bad("cutFin") /\ Dead THEN {"fin"} ELSE {"rst"}
@@ -480,19 +513,19 @@ Close(e,p) ==
  /\ (\A s \in Dirs : p.gone[s] => p.noticed[s])
  /\ (Due(p) => \A d \in Dirs : Owes(p,d) => ~p.room[d])
  /\ (Timed(p) /\ ~p.waited /\ ~Bad("rashReset") => \A d \in Dirs :
-       p.gone[Other(d)] \/ ~Connected(p,Other(d)) \/ (~p.unacked[d] /\ ~Pending(p,d)))
+       p.gone[Other(d)] \/ ~Connected(p,Other(d)) \/ ~p.unacked[d])
  /\ \E a \in CloseKind(p,U), b \in CloseKind(p,D),
        k \in IF Keepable(p) /\ ~GiveUp(p) /\ p.hop#"closed" THEN BOOLEAN ELSE {FALSE} :
     Put(e,"Close",Closed(p,a,b,k))
 \* 17. Expiry is a hidden boundary. Only atomic Exit can follow it.
 Signal == /\ On("signal") /\ ~stop /\ ~exited /\ Record("Signal")
-          /\ stop'=TRUE /\ deadline'="running" /\ UNCHANGED <<x,exited,idlePool>>
+          /\ stop'=TRUE /\ deadline'="running" /\ UNCHANGED <<x,exited,idlePool,slots>>
 ExpireDeadline == /\ deadline="running" /\ Record("D") /\ deadline'="expired"
-                  /\ UNCHANGED <<x,stop,exited,idlePool>>
+                  /\ UNCHANGED <<x,stop,exited,idlePool,slots>>
 Exit ==
  /\ stop /\ ~exited /\ (Dead \/ (\A e \in E : Done(x[e])))
  /\ ~(Bad("linger") /\ Dead)
- /\ Record("Exit") /\ exited'=TRUE /\ deadline'="off" /\ UNCHANGED stop
+ /\ Record("Exit") /\ exited'=TRUE /\ deadline'="off" /\ slots'=0 /\ UNCHANGED stop
  /\ idlePool'=IF Bad("poolLeak") THEN idlePool ELSE {}
  /\ \E a,b \in [E -> {"fin","rst","-"}] :
       /\ \A e \in E : a[e] \in CloseKind(x[e],U) /\ b[e] \in CloseKind(x[e],D)
@@ -512,15 +545,15 @@ Local(e,p) ==
  \/ Close(e,p)
  \/ (~Done(p) /\ ~Dead /\
      \/ Notice(e,p,U) \/ Notice(e,p,D) \/ ExpireCut(e,p)
-     \/ (Timed(p) /\ \E d \in Dirs : Ack(e,p,d) \/ Room(e,p,d))
+     \/ (Timed(p) /\ \E d \in Dirs : Ack(e,p,d) \/ Room(e,p,d) \/ SafeReset(e,p,d))
      \/ PassHead(e,p) \/ (\E d \in Dirs : Pass(e,p,d)))
  \/ (Live(p) /\
      \/ Deliver(e,p)
-     \/ (p.phase="new" /\ (ClientCONNECT(e,p) \/ Admit(e,p)))
+     \/ (p.phase="new" /\ (ClientCONNECT(e,p) \/ Serve(e,p) \/ Admit(e,p)))
      \/ (Reach(p) /\ (Contact(e,p) \/ Accept(e,p) \/ Fail(e,p) \/ Ignore(e,p)
          \/ Ask(e,p) \/ Replace(e,p) \/ SendReply(e,p) \/ ReadReply(e,p) \/ TokenResult(e,p)
          \/ TakeRest(e,p) \/ ChallengeBody(e,p) \/ ReadChallenge(e,p) \/ NoAnswer(e,p)
-         \/ Commit(e,p) \/ ExpireConnect(e,p) \/ ExpireSetup(e,p)))
+         \/ Commit(e,p) \/ ExpireConnect(e,p) \/ Second(e,p) \/ ExpireSetup(e,p)))
      \/ Refuse(e,p) \/ ExpireWait(e,p) \/ FaultEvent(e,p)
      \/ (Ref(p) /\ (SendBody(e,p) \/ ReadBody(e,p) \/ PassRefusal(e,p) \/ ExpireBody(e,p)))
      \/ TLSReply(e,p) \/ Discard(e,p)
@@ -546,7 +579,7 @@ Admission == \A e \in E : LET p==x[e] IN
  /\ (p.answer="refusal" /\ ~p.admitted /\ ~stop => p.code=IF p.req="port" THEN 403 ELSE 400)
 Success == \A e \in E : LET p==x[e] IN
  /\ (p.answer="success" => p.agreed /\ p.admitted /\ p.code \in {200,p.offered} /\ ~p.framed2xx)
- /\ (p.head="passed" => p.answer="success") /\ p.finals<=1 /\ ~p.borrowed
+ /\ (p.head="passed" => p.answer="success") /\ p.finals<=1
 Barrier == \A e \in E : LET p==x[e] IN
  /\ (p.passed[U]# <<>> => p.answer="success")
  /\ (p.passed[D]# <<>> \/ p.seen[D]# <<>> => p.head="passed")
@@ -562,9 +595,12 @@ Refusal == \A e \in E : LET p==x[e] IN
  /\ (p.answer="refusal" /\ p.admitted /\ ~p.remote =>
       \* 17. An admitted request is never refused because of the signal.
       /\ p.error \in Causes
-      /\ (p.error="407" => p.challenge /\ (p.asks=2 \/ p.cause#"-"))
+      /\ (p.error="407" => p.challenge /\ (p.asks=2 \/ p.cause="token"))
+      \* 6. Nothing else is named once S has passed without an outcome.
+      /\ (p.cause="setup" => p.error="setup")
       /\ (p.error \notin {"407","token"} => p.error=p.cause
-          \/ (p.gone[D] /\ p.error="connection_terminated"))
+          \/ (p.cause \in TLSCauses /\ p.error="connection_refused"))
+      /\ p.error \notin TLSCauses
       /\ (p.error \in {"dns_timeout","connection_timeout","connection_read_timeout","setup"} => p.code=504)
       /\ (p.error \in Causes \ {"dns_timeout","connection_timeout","connection_read_timeout","setup","token"} => p.code=502)
       /\ (p.error="setup" => S) /\ (p.error="token" => ~p.challenge))
@@ -576,7 +612,8 @@ Buffer == \A e \in E, d \in Dirs : LET p==x[e] IN
 Ends == \A e \in E, d \in Dirs : LET p==x[e] IN
  /\ (TLS(p) => p.hop="closed" /\ p.dropped[U] /\ p.finish[U]="fin")
  /\ (p.endPassed[d] => p.endRead[d] /\ p.passed[d]=p.received[d])
- /\ (Open(p) /\ p.finish[d]#"-" => p.endPassed[d] \/ (TLS(p) /\ d=U /\ p.hop="closed"))
+ /\ (Open(p) /\ p.finish[d]="fin" => p.endPassed[d] \/ (TLS(p) /\ d=U /\ p.hop="closed"))
+ /\ (Open(p) /\ p.finish[d]="rst" => Timed(p) /\ ~Connected(p,Other(d)))
  /\ (p.endSeen[d] => p.seen[d]=p.passed[d])
  /\ (p.link="tls12" /\ Open(p) /\ p.finish[U]="fin" => p.endRead[D])
 Pool == \A e \in E : LET p==x[e] IN
@@ -585,8 +622,10 @@ Pool == \A e \in E : LET p==x[e] IN
      /\ p.head#"held" /\ p.expired="-" /\ Both(p.dropped) /\ ~ENABLED Local(e,p))
  /\ (p.hop \in {"trying","connected","asked","agreed"} =>
       \A j \in E \ {e} : p.conn#x[j].conn)
-\* 19. Counted from the phases, whatever the guard believes.
-Full == K=0 \/ Cardinality({e \in E : x[e].phase \notin {"new","done"}})<=K
+\* 19. Counted from the connections, whatever the proxy counts.
+Full == K=0 \/ Cardinality(Serving)<=K
+\* 6. True time, whatever the proxy's clock says.
+Deadline == \A e \in E : x[e].age<=Steps
 \* 20. One line, with the bytes passed on and the first cause.
 Logged == \A e \in E : LET p==x[e] IN
  /\ Len(p.log)=(IF Done(p) /\ Tunnelled(p) THEN 1 ELSE 0)
@@ -600,6 +639,13 @@ OrderStep == \A e \in E : LET p==x[e] q==x'[e] IN
       /\ (q.why="completed" <=> Both(p.endPassed) \/ (p.link="tls12" /\ p.endPassed[D] /\ ~p.abortDrain))
       /\ (q.why \in {"client_aborted","remote_aborted"} => p.lostOpen) /\ (q.why="shutdown" => Dead)
       /\ (q.why \in {"idle_timeout","write_timeout"} => Timed(p) \/ (Dead /\ T)))
+ /\ (p.why#"-" => q.why=p.why)
+ /\ (p.why="-" /\ q.why#"-" /\ ~p.gone[U] /\ q.gone[U] => q.why="client_aborted")
+ /\ (p.why="-" /\ q.why#"-" /\ ~p.gone[D] /\ q.gone[D] => q.why="remote_aborted")
+ /\ (p.expired#"idle" /\ q.expired="idle" => q.why="idle_timeout")
+ /\ (~Timed(p) /\ q.expired \in {"writeup","writedown"} => q.why="write_timeout")
+ \* 4,7. Every CONNECT goes over a connection that the far side accepted for it.
+ /\ (q.asks>p.asks => q.conn \in p.opened)
  /\ (p.answer#"-" => q.answer=p.answer)
  /\ (p.answer#"success" /\ q.answer="success" => p.agreed /\ ~p.gone[D])
  /\ (stop /\ ~p.admitted => ~q.admitted)
@@ -673,7 +719,7 @@ Fair ==
      /\ WF_v(Work(e,PassRefusal)) /\ WF_v(FinalWork(e) /\ PassHead(e,x[e]))
      /\ WF_v(Work(e,TLSReply)) /\ WF_v(Work(e,Discard)) /\ WF_v(Close(e,x[e]))
      /\ WF_v(Work(e,ExpireConnect)) /\ WF_v(Work(e,ExpireBody))
-     /\ WF_v(Work(e,ExpireSetup)) /\ WF_v(FinalWork(e) /\ ExpireCut(e,x[e]))
+     /\ WF_v(Work(e,Serve)) /\ WF_v(Work(e,Second)) /\ WF_v(Work(e,ExpireSetup)) /\ WF_v(FinalWork(e) /\ ExpireCut(e,x[e]))
      /\ WF_v(Work(e,ExpireDrain)) /\ WF_v(Work(e,ExpireIdle))
      /\ (\A b \in BOOLEAN : WF_v(x[e].pulse=b /\ Work(e,ExpireWait)))
      /\ \A d \in Dirs :
@@ -695,7 +741,11 @@ Network ==
 FairSpec == Spec /\ Fair /\ Network
 
 \* 1-4,17. Arrived whole, even if no decision yet.
-New(p) == p.requestHere /\ p.phase="new"
+\* 19. Only for a client that is served. A place in the queue is promised nothing
+\* while no slot is free.
+New(p) == p.taken /\ p.requestHere /\ p.phase="new"
+Waits(p) == ~p.taken /\ p.req#"-" /\ ~p.gone[U] /\ ~Done(p)
+Queue == \A e \in E : []<>~(Waits(x[e]) /\ ~stop /\ Cardinality(Serving)<K)
 Independent == \A e \in E : New(x[e]) ~> (x[e].admitted \/ x[e].answer="refusal" \/ Done(x[e]))
 \* 4,6,7. No additional assumption of peer delivery. Quantify over each
 \* outstanding attempt: once replaced it cannot answer for the new hop.

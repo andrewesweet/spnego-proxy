@@ -236,7 +236,7 @@ f-noDelivery	upstream	plain	1	1	2		lag	noDelivery	1	AdmissionProgress	CONNECT.go
 control-noDelivery	upstream	plain	1	1	2		lag	-	1	AdmissionProgress	CONNECT.good RequestHere Admit Contact Accept Ask.a Send.200			pass
 w-tlsDrain	upstream	tls12	1	1	2		script up ends abort	-	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.200 Read.200 Commit Sendup Receiveup Enddown Abortup TLSReply Noticeup Close	Done(x[1]) /\ x[1].endRead[D] /\ x[1].finish[U]="fin" /\ x[1].passed[U] = <<>>		witness
 w-tlsOwn	upstream	tls12	1	1	2		script ends abort	-	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.200 Read.200 Commit Abortup Noticeup DrainEnd.rst Close	Done(x[1]) /\ x[1].finish[U]="rst"		witness
-w-lateDecline	upstream	plain	1	1	2		script challenge fail	-	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.407 Read.407 Replace Contact connection_refused Refuse.407 PassRefusal	x[1].code=502 /\ x[1].asks=1		witness
+w-lateDecline	upstream	plain	1	1	2		script challenge fail	-	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.407 Read.407 Replace Contact connection_refused Refuse.connection_refused PassRefusal	x[1].code=502 /\ x[1].asks=1		witness
 w-freshF	upstream	plain	1	1	2		script body	-	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.403 Read.403 Refuse.remote Fbody PassRefusal Body.piece ReadBody Fbody PassRefusal Body.end ReadBody PassRefusal DrainEnd.fin Fdrain Close	Done(x[1]) /\ x[1].marked /\ Len(x[1].out)=1		witness
 w-gone	upstream	plain	1	1	2		script body abort	-	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.403 Read.403 Refuse.remote PassRefusal Abortup Noticeup Close	Done(x[1]) /\ x[1].finish[D]="-"		witness
 w-afterUnseen	upstream	plain	1	1	2		script body abort	-	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.403 Abortdown Refuse.connection_terminated PassRefusal	x[1].code=502		witness
@@ -252,7 +252,7 @@ w-second407	upstream	plain	1	1	2		script challenge	-	1	Order Clocks	CONNECT.good
 f-stopDrop	upstream	plain	1	1	2		signal	stopDrop	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.200 Read.200 Signal			Refusal
 control-stopDrop	upstream	plain	1	1	2		signal	-	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.200 Read.200 Signal			pass
 w-signalRetry	upstream	plain	1	1	2		script signal challenge	-	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Signal Send.407 Read.407 Replace Contact Accept Ask.b Send.200 Read.200 Commit	x[1].asks=2 /\ Open(x[1])		witness
-f-borrow	upstream	plain	1	1	2			borrow	1	Order Clocks	CONNECT.good Admit			Success
+f-borrow	upstream	plain	1	1	2		idlePool	borrow	1	Order Clocks	CONNECT.good Admit			Order
 f-bare	upstream	plain	1	1	2			bare	1	Order Clocks	CONNECT.good Admit Contact Accept			Retry
 w-retryRefused	upstream	plain	1	1	2		script challenge fail	-	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.407 Read.407 Replace Contact connection_refused Refuse.connection_refused	x[1].code=502 /\ x[1].asks=1		witness
 w-retryToken	upstream	plain	1	1	2		script challenge tokensWait	-	1	Order Clocks	CONNECT.good Admit Contact Accept Token Ask.a Send.407 Read.407 TokenFail Refuse.407	x[1].code=502 /\ x[1].asks=1		witness
@@ -279,15 +279,35 @@ control-cut	direct	plain	1	1	2	T	down abort signal ends	-	1	Order Clocks	CONNECT
 cut-progress	direct	plain	1	1	2	T	down abort blocked	-	1	IdleProgress GoneProgress	CONNECT.good Admit Contact Accept Commit			pass
 cut-progress0	direct	plain	1	1	2		down abort blocked ends	-	1	GoneProgress	CONNECT.good Admit Contact Accept Commit Senddown Receivedown Abortdown			pass
 f-mute	upstream	plain	1	1	2		body	mute	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.403 Read.403			Refusal
-limit	direct	plain	2	1	1	KT	down	-	0	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead 2.CONNECT.good			pass
-limit-progress	direct	plain	2	1	1	KT		-	1	Independent	CONNECT.good Admit Contact Accept Commit PassHead 2.CONNECT.good			pass
-w-limit	direct	plain	2	1	1	KT	script	-	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead 2.CONNECT.good Idle Ackdown Close 2.Admit 2.Contact	x[2].contacted		witness
-w-limitWait	direct	plain	2	1	1	K	script ends	-	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead 2.CONNECT.good Endup ReadEndup PassEndup	~ENABLED Admit(2,x[2])		witness
-f-drainFree	direct	plain	2	1	1	K	abort	drainFree	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead 2.CONNECT.good Abortdown 2.Admit			Full
-f-slotLeak	direct	plain	2	1	1	KT		slotLeak	1	Independent	CONNECT.good Admit Contact Accept Commit PassHead 2.CONNECT.good Idle Ackdown Close			temporal
+limit	direct	plain	2	1	1	KT	down	-	0	Order Clocks	CONNECT.good Serve Admit Contact Accept Commit PassHead 2.CONNECT.good			pass
+limit-progress	direct	plain	2	1	1	K		-	1	Independent Queue	CONNECT.good Serve Admit Contact Accept Commit PassHead 2.CONNECT.good			pass
+w-limit	direct	plain	2	1	1	KT	script	-	1	Order Clocks	CONNECT.good Serve Admit Contact Accept Commit PassHead 2.CONNECT.good Idle Ackdown Close 2.Serve 2.Admit 2.Contact	x[2].contacted		witness
+w-limitWait	direct	plain	2	1	1	K	script ends	-	1	Order Clocks	CONNECT.good Serve Admit Contact Accept Commit PassHead 2.CONNECT.good Endup ReadEndup PassEndup	~ENABLED Serve(2,x[2])		witness
+f-drainFree	direct	plain	2	1	1	K	abort	drainFree	1	Order Clocks	CONNECT.good Serve Admit Contact Accept Commit PassHead 2.CONNECT.good Abortdown 2.Serve			Full
+f-slotLeak	direct	plain	2	1	1	KT		slotLeak	1	Queue	CONNECT.good Serve Admit Contact Accept Commit PassHead 2.CONNECT.good Idle Ackdown Close			temporal
 f-noLog	direct	plain	1	1	2		signal	noLog	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead Signal D			Logged
 f-wrongWhy	direct	plain	1	1	2		abort	wrongWhy	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead Abortup			Logged
 f-countHeld	direct	plain	1	1	2	T	up blocked	countHeld	1	Order Clocks	CONNECT.good Admit Contact Accept Commit Sendup Receiveup Writeup			Logged
 w-logWrite	direct	plain	1	1	2	T	script up blocked	-	1	Order Clocks	CONNECT.good Admit Contact Accept Commit Sendup Receiveup Writeup Fcut Close	x[1].log= <<<<"write_timeout",0,0>>>>		witness
 w-logDone	direct	plain	1	1	2		script ends up	-	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead Sendup Receiveup Passup Endup Enddown ReadEndup ReadEnddown PassEndup PassEnddown Close	x[1].log= <<<<"completed",1,0>>>>		witness
 w-logTLS	upstream	tls12	1	1	2		script ends	-	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.200 Read.200 Commit PassHead Enddown TLSReply PassEnddown Fdrain Close	x[1].log= <<<<"completed",0,0>>>>		witness
+limit-silent	direct	plain	2	1	1	K	abort	-	1	Order Clocks	2.CONNECT.good			pass
+w-silent	direct	plain	2	1	1	K	script	-	1	Order Clocks	Serve 2.CONNECT.good	~ENABLED Serve(2,x[2])		witness
+f-silentFree	direct	plain	2	1	1	K		silentFree	1	Order Clocks	Serve 2.CONNECT.good			Full
+w-upstreamDrain	direct	plain	2	1	1	K	script abort	-	1	Order Clocks	CONNECT.good Serve Admit Contact Accept Commit PassHead 2.CONNECT.good Abortup Noticeup 2.Serve	Drain(x[1]) /\ ~x[1].clientOpen		witness
+w-clientDrain	direct	plain	2	1	1	K	script abort	-	1	Order Clocks	CONNECT.good Serve Admit Contact Accept Commit PassHead 2.CONNECT.good Abortdown Noticedown	Drain(x[1]) /\ ~ENABLED Serve(2,x[2])		witness
+f-borrowKept	upstream	plain	2	1	1		body	borrow	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.403 Read.403 Refuse.remote PassRefusal Body.end ReadBody PassRefusal 2.CONNECT.good 2.Admit			Pool
+setup-time	upstream	plain	1	1	2	S2	partial headers challenge	-	1	Order Clocks				pass
+w-setupTime	upstream	plain	1	1	2	S2	script challenge	-	1	Order Clocks	CONNECT.good Admit Second Contact Accept Ask.a Send.407 Read.407 Second S Refuse.setup	x[1].age=2 /\ x[1].code=504		witness
+f-restart	upstream	plain	1	1	2	S1	challenge	restart	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.407 Second Read.407			Deadline
+f-restartByte	upstream	plain	1	1	2	S1	headers	restartByte	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.103 Second Read.103			Deadline
+f-setup407	upstream	plain	1	1	2	S	challenge	setup407	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.407 Read.407 S			Refusal
+f-tlsName	upstream	tls13	1	1	2		fail	tlsName	1	Order Clocks	CONNECT.good Admit Contact			Refusal
+w-tlsName	upstream	tls13	1	1	2		script fail	-	1	Order Clocks	CONNECT.good Admit Contact tls_alert_received Refuse.tls_alert_received	x[1].error="connection_refused"		witness
+f-swapAbort	direct	plain	1	1	2		abort	swapAbort	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead			Order
+f-swapClock	direct	plain	1	1	2	T		swapClock	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead			Order
+f-drainD	direct	plain	1	1	2		down abort signal	drainD	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead Senddown Receivedown Passdown Abortdown Noticedown Signal D			Order
+w-drainD	direct	plain	1	1	2		script down abort signal	-	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead Senddown Receivedown Passdown Abortdown Noticedown Signal D Exit	x[1].finish[D]="rst" /\ x[1].unacked[D]		witness
+w-apart	direct	plain	1	1	2	T	script up	-	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead Sendup Receiveup Passup Idle Ackdown SafeResetdown Fcut Close	Both([d \in Dirs |-> x[1].finish[d]="rst"])		witness
+no-earlyAck	direct	plain	1	1	2	T	script down arrival	-	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead Senddown Receivedown Passdown Idle Ackdown			unreached
+w-ackArrived	direct	plain	1	1	2	T	script down arrival	-	1	Order Clocks	CONNECT.good Admit Contact Accept Commit PassHead Senddown Receivedown Passdown Arrivedown Idle Ackdown SafeResetdown	~x[1].clientOpen		witness

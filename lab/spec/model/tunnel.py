@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-SAFE = "Streams Admission Success Barrier Retry Refusal Buffer Ends Pool Process Full Logged"
+SAFE = "Streams Admission Success Barrier Retry Refusal Buffer Ends Pool Process Full Deadline Logged"
 
 
 def inputs(c):
@@ -28,7 +28,7 @@ def inputs(c):
     if replay:
         inv += " NoMatch"
     settings = dict(N=int(c.N), B=int(c.B), M=int(c.M), Mode=c.mode, Link=c.link,
-                    R="R" in c.clocks, S="S" in c.clocks, T="T" in c.clocks, K=int("K" in c.clocks), Fault=c.fault, Trace=c.trace=="1")
+                    R="R" in c.clocks, S="S" in c.clocks, Steps=sum(map(int, re.findall(r"\d", c.clocks))), T="T" in c.clocks, K=int("K" in c.clocks), Fault=c.fault, Trace=c.trace=="1")
     if replay:
         settings["Recording"] = c.name
     cfg = f"SPECIFICATION {spec}\nCONSTANTS\n"

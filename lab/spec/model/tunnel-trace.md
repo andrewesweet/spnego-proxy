@@ -8,6 +8,7 @@ Bind observations to exchange `e` and current `p = x[e]`. The far socket is `p.c
 
 | Evidence | Match |
 |---|---|
+| Client connects | `Serve` is hidden. It comes before `ClientCONNECT`. A connection stays in `slots` until the proxy closes it. |
 | Client CONNECT | `ClientCONNECT(e,p)` with class good, host, port, length, te, both, zero or zone. Use the complete header. |
 | New far connection | `Contact` before `Accept` or `Fail(cause)`. A first CONNECT on a connection that is older than its request matches nothing. Silence cannot establish Ignore. |
 | Upstream sees CONNECT | Earlier `Ask(token)`, or `Begin.token` for a partial write then `TakeRest`. Check target. Store only token equality classes absent, a, b. A first CONNECT without a token matches nothing. |
@@ -18,7 +19,7 @@ Bind observations to exchange `e` and current `p = x[e]`. The far socket is `p.c
 | Peer sees EOF or RST | `ArriveEnd(d)` follows a FIN from PassEnd, TLSReply, DrainEnd, Close or Exit. Match RST to finish[d] or Replace. On a TLS link a close without close_notify is `rst`. Add receipt flags for resets and retired sockets. |
 | Supervisor | Match Signal and Exit only with external evidence. |
 | Log line `tunnel closed` | Match it to the last entry of `log`, after Close or Exit. Compare `reason` with `why` and the counts with the lengths of `passed`. |
-| More clients than K | Set K and N. A client that has no answer and caused no contact is in `new`. Its handshake shows nothing. |
+| More clients than K | Set K and N. A client that has no answer and caused no contact may not be served yet. Its handshake shows nothing, and no clock runs for it. |
 
 Compare actual octets before assigning triples of exchange, stream and position. Split writes at framing, buffer, commit, FIN and timer boundaries. Collapse a span only if every relevant prefix, capacity and progress boundary survives. Scale B and M together. Refine atomic headers and refusal parts before judging a cut inside one.
 
@@ -31,10 +32,11 @@ Hidden steps include admission, lookup, tokens, inbound arrival, proxy reads, de
 For timed replay add bounded time and origins per clock. Advance to observations or relevant boundaries in a single consistent order.
 
 - C starts on attempt. R starts after the whole request, restarts on answer bytes and resumes fresh after held refusal output clears.
-- S starts at Admit and runs on through every phase until an agreement or a refusal is read. Nothing restarts it.
+- S starts at Admit and runs on through every phase until the outcome is settled: an agreement, a refusal, a 407 to the second CONNECT, or another cause. Nothing restarts it. A 407 to the first CONNECT does not stop it.
 - F starts on holding refusal output without progress. Drain F starts separately on abort report, last refusal pass, TLS downstream PassEnd, or T (`Fcut`).
 - At commit start idle and writes for existing holdings. Receive and Pass refresh idle. First holding starts its write clock. Passing there refreshes it, including header bytes. FIN refreshes neither.
-- A reset of a cut tunnel is early only if bytes were certainly unacknowledged and neither F nor D can have passed. The recorder sees the acknowledgement only in a packet capture. Without one, judge only a reset that lost bytes to a side that read all the time.
+- A reset of a cut tunnel is early only if bytes were certainly unacknowledged and neither F nor D can have passed. The recorder sees the acknowledgement only in a packet capture. Without one an early reset is inconclusive, also if bytes are missing at the receiver: its TCP may have acknowledged them and thrown them away at the RST.
+- A side that got the other's end before the cut may show the reset by an error, by a RST on the wire, or not at all. Accept each.
 - D starts on signal. Allow only Exit at D. R, S and T at zero are off.
 
 An origin in [a,b] gives earliest expiry a+L and latest b+L if uninterrupted. Include clock error. Explore ties and queued bytes at R. Never infer room or a failed attempt from a read. Ambiguous timing is inconclusive.

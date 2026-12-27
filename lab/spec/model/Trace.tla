@@ -18,7 +18,7 @@ Match ==
      record == IF decision THEN <<n,d[1],IF n#"Refuse" THEN d[2] ELSE d[2].status>>
                 ELSE <<n,d>>
  IN /\ outbox'=IF decision THEN outbox \cup {record} ELSE outbox
-    /\ CASE initial -> Consume(<<"Arrive",d[1]>>)
+    /\ CASE initial -> Consume(<<"Arrive",d[1],r[d[1]].method>>)
          [] decision \/ n \in EndNames \cup {"Read","Bar","Notice",
                                       "Refresh","Replace","EarlyTGT","EarlyTicket"} -> Hide
          [] OTHER -> Consume(record)
