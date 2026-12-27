@@ -20,12 +20,11 @@ Each word has one meaning here, and the rules use it in no other.
 - **Admit**: the proxy admits a CONNECT in one hidden step, when it has read the header section to
   its end, the request passes TUNNEL-1 to 3 and the checks that are out of scope here, and no signal
   to stop has come.
-- **Agree**: the far side agrees to an admitted request when the TCP handshake with the target is
-  complete (direct mode), or when the proxy has read an agreement as TUNNEL-5 defines it (upstream
-  mode).
-- **Commit**: the moment from which the answer to an admitted request is a 2xx. It is one hidden
-  step of the proxy. The tunnel is **open** from the commit until a final drain starts or both
-  connections are closed.
+- **Agree**: the far side agrees to an admitted request, and the proxy learns of it. In direct mode the
+  proxy's TCP reports that the handshake with the target is complete. In upstream mode the proxy has read
+  the whole header section of an agreement, as TUNNEL-5 defines it.
+- **Commit**: the agreement is the commit. It is one hidden step, and from it on the answer is a 2xx.
+  The tunnel is **open** from the commit until a final drain starts or both connections are closed.
 - **Refusal**: a final answer that is not a 2xx, made by the proxy or passed on from the upstream
   proxy. The proxy *refuses* at the moment from which the answer is a refusal.
 - **End of sending**: a side ends its sending with FIN on a plain link, and with `close_notify` on a
@@ -49,24 +48,25 @@ Each word has one meaning here, and the rules use it in no other.
   the header section of the 2xx, and TCP segments without data are not progress.
 - **Cut**: an open tunnel is cut when it ends in any way but one of these two: both ends are passed on,
   or the end of a TLS 1.2 upstream is passed on to the client. So an abort, T and D cut it.
-- **Outcome** of an admitted request: what the proxy learns first of these. It has read the agreement (in
-  direct mode the handshake is complete), the upstream's refusal, or a 407 to the second CONNECT. Or
-  another cause of TUNNEL-6 has come. The outcome is **settled** then. A 407 to the first CONNECT settles
-  nothing, unless BREAKER-16 refuses the request.
+- **Outcome** of an admitted request: the first of these. The commit, the upstream's refusal is read, a 407
+  to the second CONNECT is read, or another cause of TUNNEL-6 comes. The outcome is **settled** then, and
+  nothing changes it. A 407 to the first CONNECT settles nothing, unless BREAKER-16 refuses the request.
 - **Reset**: the proxy ends a connection with a RST. On a TLS link it sends no `close_notify` for it. A FIN
   or a `close_notify` that it sent earlier, to pass on the other side's end, stands.
-- **Safe reset**: a reset at a moment when no byte that the proxy passed on to that side can be lost on the
-  way. The proxy holds nothing more for that side, because it is passed on or because the attempt of
-  TUNNEL-12 at a limit has failed. And the proxy knows that this side's TCP has acknowledged every byte
-  passed on, or F has passed since the tunnel was cut. Each side is judged by itself.
+- **Safe reset**: a reset of a side that these conditions permit. The proxy holds nothing more for that
+  side, because it is passed on or because it was discarded at a limit after the attempt of TUNNEL-12.
+  And the proxy knows that this side's TCP has acknowledged every byte passed on, or F has passed since
+  the tunnel was cut. In the first case no byte is lost on the way. In the second one some can be. Each
+  side is judged by itself.
 - **Final drain** of a connection: its last stage. It starts at the moment that a rule names, and F
-  counts from there. The proxy passes on what it holds for that side, except after T. It reads and
-  discards what the side sends. After a refusal, or the end of a TLS 1.2 upstream, the proxy makes its
-  own end when it holds nothing more, unless it has already ended its sending there. The drain is then
-  over when both have ended their sending or the side is gone, or when F has passed. Then the proxy
-  closes the connection. In a cut tunnel the drain ends with a safe reset, at once when it is possible,
-  or when the side is gone. An upstream that ends its sending on a TLS 1.2 link gets the reply of
-  TUNNEL-14 instead, and no reset.
+  counts from there. The proxy passes on what it holds for that side. After T it holds nothing any
+  more, and the drain only waits for acknowledgements. The proxy reads and discards what the side
+  sends. After a refusal, or the end of a TLS 1.2 upstream, the proxy makes its own end when it holds
+  nothing more, unless it has already ended its sending there. The drain is then over when both have
+  ended their sending or the side is gone, or when F has passed. Then the proxy closes the connection.
+  In a cut tunnel the drain ends with a safe reset, at once when it is possible, or when the side is
+  gone. An upstream that ends its sending on a TLS 1.2 link gets the reply of TUNNEL-14 instead, and no
+  reset.
 - **Close** a connection: the proxy stops to use it and discards what it holds for it. TCP may still
   deliver what was passed on.
 - **Done**: an exchange is done when the proxy has closed both connections, or has closed the
@@ -76,7 +76,8 @@ Each word has one meaning here, and the rules use it in no other.
 **At once** means that the proxy waits for no other event and no clock. The rules do not say how
 long its own work takes.
 
-**Limits.** They are exact in the rules. A test adds its own tolerance, and only **Undecided**
+**Limits.** They are exact in the rules. A test has a tolerance of 1 s for each time that it measures,
+as in [breaker.md](breaker.md). The tolerances of several steps do not add up. Only **Undecided**
 speaks of that.
 
 | Name | Meaning | Value |
@@ -212,20 +213,22 @@ matter. An idle connection may have been closed by the upstream proxy a moment a
 would get a 502 for a fault that is not there. A tunnel uses its connection up in any case, so a new
 one costs one handshake at most. The other half is not in the RFC: a proxy that refuses every request,
 or that answers 503 after a good handshake, sends no false 2xx, but it is useless. So agreement must
-lead to a commit. The port was judged on the request target, and only that value may be used
-afterwards.
+lead to a commit. If there were a moment between the two, an abort in it would give a 502 in one proxy,
+and a 200 with a reset and a log line in another. So there is none. The port was judged on the request
+target, and only that value may be used afterwards.
 **Rule:**
 
 - Always: the proxy contacts nobody because of a CONNECT that is not admitted, neither the far side nor
   the KDC. For an admitted request it asks for, or connects to, the host and the port value of the
   request target and nothing else. The first message of the CONNECT to the upstream proxy goes over a
-  connection that was opened after the admission, for this request. It commits only after the far side
-  has agreed to this request. An exchange has at most one final answer. A 2xx has no
+  connection that was opened after the admission, for this request. It commits only when the far
+  side agrees to this request. An exchange has at most one final answer. A 2xx has no
   `Transfer-Encoding` and no `Content-Length`.
 - In the end: the proxy decides on every CONNECT that has arrived whole on a connection that it serves
   (TUNNEL-19): it admits it or refuses it. Other exchanges cannot hold that up. It contacts the far
-  side for every admitted request. When the far side agrees, it commits at once. A cause of TUNNEL-6
-  may come before either step.
+  side for every admitted request, and it reads an agreement that has arrived. A cause of TUNNEL-6 may
+  come before either step. The agreement is the commit, and nothing comes between them. An abort of the
+  far side after it is the abort of an open tunnel (TUNNEL-15), and no 502 is possible any more.
 - In the end: after the commit the proxy passes on the header section of the 2xx, all of it if the
   client makes room for it. An abort of the far side does not end this duty.
 - Released by, before the commit: client gone, S over, D over. For the decision also: stop. After it:
@@ -237,11 +240,12 @@ proxy may be kept for requests other than CONNECT. The second CONNECT may use th
 first (TUNNEL-7).
 **Broken by:** The target accepts the connection. The proxy answers 503, closes, and does so for
 every request.
-**Undecided:** A failed connection attempt while the machine has no file descriptors or memory left.
-Such a run is void. A test that sees only sockets cannot say whether the KDC was contacted for this
-request or for another one at the same time. It cannot say either whether a connection was opened
-before or after the admission if the two are closer than its tolerance. It sees a used connection, and
-one that was opened long before.
+**Undecided:** A target that aborts within the tolerance after its handshake. The proxy's TCP can
+report that as a failed attempt, so a 502 is right too. A failed connection attempt while the machine
+has no file descriptors or memory left. Such a run is void. A test that sees only sockets cannot say
+whether the KDC was contacted for this request or for another one at the same time. It cannot say
+either whether a connection was opened before or after the admission if the two are closer than its
+tolerance. It sees a used connection, and one that was opened long before.
 
 ### TUNNEL-5 The answer of the upstream proxy is read by this table
 
@@ -315,7 +319,8 @@ nothing about the wait for a place (TUNNEL-19), because an unserved client has n
   the next byte from the upstream proxy and holds no part of a refusal. It starts anew when the
   whole CONNECT is passed on, with every byte received, and when the proxy has passed on what it
   held.
-- Always: S starts at the admission. It runs through the wait for a token, the name lookup, TCP, TLS, the
+- Always: S starts at the admission of a valid CONNECT, and not when the client connects or is served. It
+  runs through the wait for a token, the name lookup, TCP, TLS, the
   sending of each CONNECT, every interim answer, a 407 and its body, and the second CONNECT. Nothing
   stops it or sets it back. It ends when the outcome is settled. S is a cause only when it has passed in
   full.
@@ -332,19 +337,19 @@ nothing about the wait for a place (TUNNEL-19), because an unserved client has n
 | There is no route to the far side | 502 | `error=destination_ip_unroutable` |
 | The connection attempt is not complete after C | 504 | `error=dns_timeout` during the name lookup, else `error=connection_timeout` |
 | TLS to the upstream proxy fails during the connection attempt | 502 | `error=tls_protocol_error`, `tls_certificate_error` or `tls_alert_received` |
-| The connection is lost after its set-up: the upstream proxy ends its sending before a whole final header section, or the far side aborts before the commit, and the proxy has read neither a challenge (TUNNEL-7) nor a refusal (TUNNEL-9) to the last CONNECT that it sent there | 502 | `error=connection_terminated` |
+| The connection is lost after its set-up: the upstream proxy ends its sending before a whole final header section, or the upstream proxy aborts before the commit, and the proxy has read neither a challenge (TUNNEL-7) nor a refusal (TUNNEL-9) to the last CONNECT that it sent there | 502 | `error=connection_terminated` |
 | The upstream proxy sends an unusable answer | 502 | `error=http_protocol_error` |
 | R > 0 passes before a whole final header section | 504 | `error=connection_read_timeout` |
 | S > 0 passes before the outcome is settled | 504 | by what the proxy waits for then: `error=dns_timeout` in the name lookup, `connection_timeout` in the TCP or TLS set-up, `proxy_internal_error` for a token, `connection_write_timeout` for the upstream's TCP to take a CONNECT, else `http_response_timeout` |
 | A 407 to the second CONNECT, or to the first when BREAKER-16 refuses the request because no usable ticket is left | 502 | `error=proxy_internal_error; received-status=407` |
 | No token can be obtained for the first CONNECT | the rules for authentication decide | the same |
 
-If a new connection for the second CONNECT fails, the row of that failure applies, and not the row of the
-407.
-**Until the next major version** every failure in the row for TLS is answered with 502 and
-`error=connection_refused`, as today ([DIFFERENCES.md](../DIFFERENCES.md)). A test demands exactly that.
-If S passes while the request waits in a Kerberos attempt, the request leaves the attempt like a client
-that left. The attempt goes on for the others (BREAKER-3).
+If a new connection for the second CONNECT fails, the row of that failure applies, and not the row of
+the 407. **Until the next major version** every failure in the row for TLS is answered with 502 and
+`error=connection_refused`, as today ([DIFFERENCES.md](../DIFFERENCES.md)). A test demands exactly
+that. If S passes while the proxy waits for two things at once, such as a token and a connection, the
+type of either is right. If S passes while the request waits in a Kerberos attempt, the request leaves
+the attempt like a client that left. The attempt goes on for the others (BREAKER-3).
 
 **Freedom:** The body, and further parameters of `Proxy-Status`. Which address of a name is tried,
 in which order, and which failure is named if they fail differently. All addresses together have one
@@ -402,7 +407,8 @@ nobody will use.
   `Proxy-Authentication-Info` field that came from the upstream proxy.
 
 **Freedom:** Whether the second CONNECT uses the connection of the first, where the rule allows it, or a
-new one. The proxy may close the first connection without reading the rest of the 407.
+new one. Whether the proxy reads the rest of the 407 before it goes on: it must for the same connection,
+and need not for a new one. So the second CONNECT can come before the end of that body or after it.
 **Broken by:** The upstream proxy reads the CONNECT and closes. The proxy silently sends it again on
 a new connection. Or the upstream proxy answers 407 to a token of a ticket that has just become invalid,
 and the client gets 502 although a new ticket was one question away.
@@ -679,19 +685,21 @@ in the proxy's hands, and the safe reset avoids it. The second is not (**Undecid
 **Rule:** In the end:
 
 - When a side aborts while the tunnel is open, the proxy closes that side's connection at once. The
-  final drain of the other connection, if it is not closed yet, starts at the abort. It ends with a
-  safe reset of the living side at once when that is possible, and never with an end of sending.
+  final drain of the other connection, if it is not closed yet, starts at the abort. It ends with a safe
+  reset of the living side at once when that is possible, and never with an end of sending. One case is
+  exempt: an upstream that ends its sending on a TLS 1.2 link in this drain gets the reply of TUNNEL-14
+  and a close, because TLS 1.2 demands them. What the proxy still holds of the upload is discarded then.
 - When the client aborts before the commit or during a refusal, the proxy stops the work for this
   exchange at once. It sends no further CONNECT. It closes a connection attempt, or closes the
   connection as soon as the attempt succeeds. It closes an upstream connection that awaits an
   answer. It does not wait for R, for C or for a word from the far side.
-- When the far side aborts before the commit, TUNNEL-6 and 7 say what follows, and during a refusal
+- When the upstream proxy aborts before the commit, TUNNEL-6 and 7 say what follows, and during a refusal
   TUNNEL-9.
 - The proxy notices an abort at any time, also while it holds B bytes or waits for the other side.
 - Released by: the abort of the other side too, D over. F over ends the drain, not the duty to reset.
 
 **Freedom:** How the proxy learns that everything is acknowledged. A proxy that cannot ask its TCP waits
-until F is over.
+until F is over. One that knows must not wait for F.
 **Broken by:** T = 0. The client does not read, and the proxy waits in a write to it. The target
 resets. The proxy never looks at the target's connection again and keeps both for ever. Or the target
 crashes in the middle of a file, the proxy ends its sending with FIN, and the client keeps half a file as
@@ -733,14 +741,15 @@ may take that for the normal end of the other.
 - Always: while the tunnel is open, no clock makes the proxy close it, except one of these that has
   reached T, and D. With T = 0 neither of them runs.
 - In the end: when one of them reaches T, the proxy makes the attempt of TUNNEL-12, discards what found
-  no room, and starts the final drain of both connections. Each ends with a safe reset of its own, and
-  waits for nothing on the other. A side is reset as soon as the proxy knows that everything passed on
-  to it is acknowledged, and at T + F at the latest. D goes before both.
+  no room, and starts the final drain of both connections, all in one step. Room that comes later
+  changes nothing: a discarded byte is never passed on, and the log line does not count it (TUNNEL-20).
+  Each ends with a safe reset of its own, and waits for nothing on the other. A side is reset as soon
+  as the proxy knows that everything passed on to it is acknowledged, and at T + F at the latest. D
+  goes before both.
 - Released by: client gone and far side gone for that side, D over.
 
-**Freedom:** Whether the proxy still passes on held bytes if room comes during that drain. How it learns
-of acknowledgements, as in TUNNEL-15. The proxy may use TCP keep-alive. A peer that TCP then reports
-as dead has aborted.
+**Freedom:** How the proxy learns of acknowledgements, as in TUNNEL-15. The proxy may use TCP
+keep-alive. A peer that TCP then reports as dead has aborted.
 **Broken by:** The client uploads without pause and never reads. The upload restarts the only clock
 each time, and the blocked download is never noticed.
 **Undecided:** The proxy's reads and writes are hidden. The last progress lies between the last send
@@ -842,12 +851,15 @@ for ever, and neither S nor any other limit runs for it.
   that has sent nothing, an idle one between two requests, a CONNECT in progress, a tunnel with one or
   both directions open, and every final drain.
 - Always: connections to the upstream proxy, to a target and to a KDC do not count.
-- In the end: when fewer than K are served, a client that waits is served, without doing
-  anything for it. Until then it gets no answer, and nothing that it sent causes a contact. The promises
-  of progress in these rules are for served connections. S and every other clock start after the wait.
+- In the end: when a place is free, a client that waits is served. A place is free when fewer than K
+  are served, and always for K <= 0. It is served without doing anything for it. Until then it gets no
+  answer, and nothing that it sent causes a contact. It may have sent its whole CONNECT already. The
+  promises of progress in these rules are for served connections. No clock runs during the wait. S
+  starts later, at the admission of a valid CONNECT.
 - Released by: stop, D over. A client that waits then gets a close or a reset.
-- The README names `-max-conns`, its default, what counts, and B. It says that a further client waits until
-  a place is free, for as long as that takes, and that `-tunnel-setup-timeout` starts only then.
+- The README names `-max-conns`, its default, what counts, and B. It says that a further client waits
+  until a place is free, for as long as that takes, and that `-tunnel-setup-timeout` starts only when
+  the proxy has read a valid CONNECT after that.
 
 **Freedom:** The order in which waiting clients are served. The length of the listen queue. How K is
 counted inside.
@@ -918,9 +930,11 @@ and D is not, so the README has to say it.
 
 **3 is settled** by TUNNEL-19.
 
-**4. Two sentences are missing in the README.** "The rule for an invalid `Content-Length` does not
+**4. Three sentences are missing in the README.** "The rule for an invalid `Content-Length` does not
 apply to a 2xx to CONNECT" (TUNNEL-5). "With TLS 1.2 to the upstream proxy, the target does not
-learn that the client has ended its sending" (TUNNEL-14). A program that sends all its input, ends
+learn that the client has ended its sending" (TUNNEL-14). "With TLS 1.2 to the upstream proxy, the end of
+the download also ends the upload: what the target has not got by then is lost, and the client sees a
+normal end" (TUNNEL-14 and 15). A program that sends all its input, ends
 its sending and only then expects an answer hangs there until T.
 
 ## State and events
@@ -941,7 +955,7 @@ repeat, a gap, a swap or a byte of another tunnel is visible in the state.
 | `phase` | `new`, `reaching`, `open`, `refusing`, `draining`, `done` |
 | `answer` | `none`, `success`, `refusal`. Set once, never changed |
 | `head` | the 2xx header section: `none`, `held`, `passed` |
-| `hop` | the current connection to the far side: `none`, `trying`, `connected`, `asked`, `agreed`, `closed`, `kept` |
+| `hop` | the current connection to the far side: `none`, `trying`, `connected`, `asked`, `agreed`, `closed`, `kept`. `agreed` only from the commit on |
 | `asks` | CONNECTs that the proxy began to send: 0, 1, 2 |
 | `cause` | none, or the first cause of TUNNEL-6 that has occurred |
 | `reply` | last whole header section read on `hop`: `none`, `interim`, `agreement`, `challenge`, `refusal`, `unusable` |
@@ -960,6 +974,7 @@ repeat, a gap, a swap or a byte of another tunnel is visible in the state.
 | `ended[d]`, `endRead[d]`, `endPassed[d]`, `endSeen[d]` | history of the end of sending: sent, seen by the proxy, passed on, arrived. True for ever once true, also after a later abort |
 | `finish[d]` | how the proxy ended its sending in `d`, for whichever reason: `none`, `fin`, `rst` |
 | `unacked[d]` | whether the receiving side's TCP has still to acknowledge something passed on |
+| `known[d]` | whether the proxy knows that nothing passed on is unacknowledged. True at the start |
 | `dropped[d]` | whether a release has discarded what was held. `held[d]` is `received[d]` without `passed[d]`, and empty if `dropped[d]` |
 
 **Variables of a side** `s`: `gone[s]` (the proxy's TCP has reported the abort), `noticed[s]` (the
@@ -977,7 +992,7 @@ and `serving`, the client connections that are taken from the listen queue and n
 | --- | --- | --- |
 | `new` | `reaching` | Admit |
 | `new`, `reaching` | `refusing` | Refuse |
-| `reaching` | `open` | Commit |
+| `reaching` | `open` | the commit: ReadReply of an agreement, or in direct mode HandshakeDone |
 | `open` | `draining` | an abort is reported and the other connection is not closed; or PassEnd(`down`) after TLSReply |
 | `refusing` | `draining` | the refusal is `whole` and no part of it is held |
 | `open` | `done` | Close: both ends passed on, or an abort with no other connection left. After T: both sides are reset or gone |
@@ -1003,7 +1018,7 @@ A phase changes in the same step as its cause, so F counts from that step and no
 | SIGINT or SIGTERM | yes, to whoever sends it. Its handling is hidden |
 
 **Events of the implementation**. No step passes anything to a side that is gone. Contact, Ask,
-Replace, Commit and Refuse need a client that is not gone.
+Replace, HandshakeDone, ReadReply and Refuse need a client that is not gone.
 
 | Event | Condition | Visible at a socket |
 | --- | --- | --- |
@@ -1011,9 +1026,9 @@ Replace, Commit and Refuse need a client that is not gone.
 | Admit | `new`, the request passes, no `stop` | hidden |
 | Contact | `reaching`, `hop` is `none`. Always a new connection | at the far side |
 | Ask | `hop` is `connected`; or `asks` is 1, the challenge was read to its end and persists | yes, a CONNECT at the upstream proxy |
-| ReadReply, ReadChallenge | `hop` is `asked`, and a header section, or the rest of a challenge, has arrived | hidden |
+| ReadReply, ReadChallenge | `hop` is `asked`, and a header section, or the rest of a challenge, has arrived | hidden. Reading an agreement is the commit in the same step: `answer`, `head`, `phase` and `hop` change together |
 | Replace | `asks` is 1, `reply` is `challenge`. Closes `hop`, which becomes `none`; `gone` and `noticed` of the far side become false | FIN or RST at the upstream proxy |
-| Commit | `hop` is `agreed`, the far side is not gone, `answer` is `none` | hidden. Shown by the first byte of the 2xx at the client, or by a client byte at the far side |
+| HandshakeDone | direct mode, `hop` is `trying`, and the handshake is complete. It is the commit | hidden. Shown by the first byte of the 2xx at the client, or by a client byte at the target |
 | Refuse | `answer` is `none`, and the request is not admitted, or there is a cause of TUNNEL-6, or `reply` is `refusal`. A challenge is a cause only if `asks` is 2 or no token can be had for the second. Drops `up` | hidden. Shown by the first byte of the refusal |
 | ReadBody | `refusing`, `body` is `arriving`, fewer than B bytes are held | hidden |
 | PassRefusal | `refusing`, `bodyHeld`, `room[down]` | yes, at the client |
@@ -1024,7 +1039,8 @@ Replace, Commit and Refuse need a client that is not gone.
 | TLSReply | `link` is `tls12`, `open` or draining to the upstream proxy, and its end has arrived. It takes the place of ReadEnd(`down`), sets `endRead[down]`, drops `up` and closes `hop` | yes, `close_notify` and FIN at the upstream proxy |
 | Notice(s) | `gone[s]`. Closes that connection and drops what is held for it | hidden |
 | DrainEnd | `draining` after a refusal or a TLS 1.2 end, nothing is held for that side, `finish` is `none` | yes, FIN or `close_notify` |
-| SafeReset(s) | the tunnel is cut, nothing is held for side `s`, and it is not `unacked` or `drain` is `expired` | yes, RST |
+| Learn(d) | `unacked[d]` is false. Sets `known[d]`. A proxy that cannot ask its TCP never does it | hidden |
+| SafeReset(s) | the tunnel is cut, nothing is held for side `s`, and `known` is true for it or `drain` is `expired`. `drain` does not expire while it is possible | yes, RST |
 | Discard | `draining`, or `up` after TLSReply; something has arrived from the living side | hidden |
 | Close | see **Phases**. For F and T only if nothing that is held has room. A cut tunnel only after a SafeReset of each side that is not gone. Writes the `line` | FIN and RST are visible. A close after FIN is not, except by a RST for later bytes. The line is on stderr |
 | Exit | `stop`, and every exchange is `done`; or `deadline` is `expired`, and then it closes in the same step every connection that is left, those of open and cut tunnels with a RST, and writes their lines | yes, all connections end, and the process |
@@ -1033,7 +1049,8 @@ Replace, Commit and Refuse need a client that is not gone.
 
 - `seen[d]` is a prefix of `passed[d]`, `passed[d]` of `received[d]`, `received[d]` of `sent[d]`.
   Every byte in them has this `e` and this `d` (11).
-- `answer` is written once. `success` implies that the far side agreed to this request before (4).
+- `answer` is written once. It becomes `success` in the same step in which the far side's agreement to this
+  request is read or reported, and in no other (4).
 - `passed["up"]` is empty unless `answer = "success"`. `passed["down"]` is empty unless `head =
   "passed"` (10, 11).
 - `asks <= 2`, and `asks = 2` implies that the first was answered by a challenge. Every CONNECT carries a
@@ -1047,9 +1064,11 @@ Replace, Commit and Refuse need a client that is not gone.
   held. Without a length and chunks FIN is such a mark, at Exit too (9).
 - `open` ends only by both ends passed on, a TLS 1.2 end, an abort, T or D (14 to 17). This rejects
   a proxy that closes both connections on the first FIN.
-- When a cut tunnel is `done`, `finish` is `rst` for every side that was not gone, at Exit too. A side
-  whose peer's end was passed on before the cut keeps `endPassed` as well. `finish` never becomes `rst`
-  while something is `unacked`, unless F or D is over (15 to 17).
+- When a cut tunnel is `done`, `finish` is `rst` for every side that was not gone, at Exit too. The one
+  exemption is an upstream that got the TLS 1.2 reply. It has `fin`. A side whose peer's end was passed
+  on before the cut keeps `endPassed` as well. `finish` never becomes `rst` while something is
+  `unacked`, unless F or D is over. F does not pass while a safe reset is possible. After T `passed`
+  grows only by the attempt at T (15 to 17).
 - A refusal of an admitted request never has the signal as its cause (17). `setup` expires only after S
   without an outcome, and then the answer is 504 (6). A 407 names the refusal only after the second
   CONNECT, or if no token can be had for it (6, 7).
@@ -1074,7 +1093,7 @@ proxy in order, or that the proxy's TCP reports an abort.
 | --- | --- |
 | A CONNECT that has arrived whole on a served connection is admitted, refused or closed, whatever other exchanges do (1 to 4, 17) | none |
 | An admitted request leads to `answer` or `done` (4, 6, 7) | direct mode: none. Upstream mode: a token is obtained or fails, the upstream's TCP takes each CONNECT whole, and to each CONNECT the upstream proxy sends a whole final answer, or aborts, or ends its sending, or R > 0 and it does not send bytes for ever without a final answer. Or S > 0, and then nothing else is needed. Or D |
-| An agreement that was read leads to `success` or `done` (4, 17) | no abort before the commit |
+| An agreement that has arrived is read, which is `success`, or `answer` or `done` comes first (4, 17) | no abort and no cause of TUNNEL-6 before the reading |
 | A challenge to the first CONNECT leads to the second, or to a refusal with another cause (7) | as for an admitted request |
 | In `open`, if nothing is held in a direction, the next byte or end that has arrived there is received, or the phase changes (12) | none. For `up` no TLS 1.2 end |
 | From the commit on, everything held is passed on or dropped, early bytes and the header section of the 2xx included (4, 12, 15) | the side makes room again and again, or T > 0, or the phase changes, or D |
@@ -1083,7 +1102,7 @@ proxy in order, or that the proxy's TCP reports an abort.
 | The client's abort leads to `done`, and so does the abort of either side in `open` (15). The abort of a challenged connection does not, because the exchange can live on over another (7) | none |
 | A refusal leads to `done` (8, 9) | none if the proxy made it. Else the upstream proxy ends the message, ends its sending or aborts, or R > 0 and it does not send content for ever. Or D |
 | An `open` tunnel in which progress ceases leads to `done` (16) | T > 0 |
-| A client that waits is served (19) | places become free again and again, and no `stop`. Nothing bounds the time |
+| A client that waits is served (19) | K <= 0, or places become free again and again, and no `stop`. Nothing bounds the time |
 | `stop` leads to `done` for every `e`, and to `exited` (17) | none |
 
 ## Walks
@@ -1118,8 +1137,8 @@ proxy in order, or that the proxy's TCP reports an abort.
   positions from 1, and FIN is the end after them. The client gets the 2xx, the banner, then the end,
   and may still send (5, 11, 14). With TLS 1.2 that leads nowhere: the proxy replies, discards the
   upload, and the client's drain starts when the end is passed on. With TLS and a bare FIN the far side
-  has aborted. Before the commit that gives 502. After it the client gets the 2xx and the received part
-  of the banner, if it makes room within F (4, 6, 15). Holds.
+  has aborted. Before the agreement is read that gives 502. After it the client gets the 2xx and the
+  received part of the banner, if it makes room within F (4, 6, 15). Holds.
 - (i) **Several 103, then a 407 with a body.** The 103s decide nothing, and each restarts R. In
   HTTP/1.0 with `Transfer-Encoding` the first would already give 502. The 407 demands one more CONNECT,
   on the same connection only after its body is read. If that connection aborts first, the proxy uses
@@ -1140,8 +1159,8 @@ proxy in order, or that the proxy's TCP reports an abort.
   would be, so a later write fails (15). The log says `remote_aborted`. Holds.
 - (n) **K tunnels are open, and one more client connects.** Its handshake succeeds and its CONNECT
   stays unread. One tunnel is cut and drains for 3 s. It still counts. When its client connection is
-  closed, the new client is served, and only now S starts for it (6, 19). If no tunnel ends, it waits
-  for ever, whatever S is. Holds.
+  closed, the new client is served, its CONNECT is admitted, and only now S starts for it (6, 19). If
+  no tunnel ends, it waits for ever, whatever S is. Holds.
 
 ## Proposed promises
 
@@ -1152,9 +1171,10 @@ for a rule.
 - **PROMISE-T1, adopted.** *A tunnel that was cut never looks like one that ended normally.* TUNNEL-15, 16
   and 17 carry it, with "safe reset" under **Words**. It holds for each direction whose normal end was not
   passed on before the cut. Half a file is no longer taken for the whole one.
-- **PROMISE-T2, adopted with a flag.** *A CONNECT is answered or refused within a time that you can set,
-  whatever the upstream proxy sends.* TUNNEL-6 carries it, with S in the table of limits. No served client
-  hangs before its tunnel exists. The time starts when the proxy serves the connection, not in the queue.
+- **PROMISE-T2, adopted with a flag.** *A CONNECT is answered or refused within a time that you can
+  set, whatever the upstream proxy sends.* TUNNEL-6 carries it, with S in the table of limits. No
+  served client hangs before its tunnel exists. The time starts at the admission of a valid CONNECT,
+  not in the queue.
 - **PROMISE-T3, adopted without the 503.** *The proxy never serves more than a documented number of
   connections.* TUNNEL-19 carries it. The rest of the promise is below.
 - **PROMISE-T4, adopted.** *After a signal to stop, open tunnels and CONNECTs in progress go on until

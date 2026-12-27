@@ -89,6 +89,7 @@ fault('configured',A+P+'File '+R+'Failure',extra='event\'#"File" \\/ x\'.configu
 fault('background',S+T*5+'Refresh')
 fault('noRefresh',S+T*5+'Forward',full=True)
 fault('emptyRefresh',U+G)
+fault('skipWay',U+'Renew Decline Read Failure',n=3)
 fault('loseWaiter',A+J+'Failure')
 path('f_giveUpNow',A+P+Y+'Failure',fault='giveUp')
 fault('dropRefresh',U+'Withdrawal')
@@ -253,7 +254,7 @@ path('w_doubtBar',H+bad+T*5+A+P+R+G+'Forward '+A+'TGS RefuseTGT Read TGS',
 path('w_otherPrimary',A+P+R+'PrimaryProof OtherError Read Failure','x.marked="P"',
      extra=r"""event'#"OtherError" \/ detail'[1]="error" """)
 path('w_barOld',H+bad+T*5+A+ask+'File Bar '+G+'Forward','x.count=0',extra=missing,fixed=True)
-path('w_markOpen',H+bad+T*5+A+P+R+D+'Refuse','Usable /\\ Stopped /\\ Open /\\ detail[2].kind="internal"',clients=3)
+path('w_markOpen',H+bad+T*5+A+P+R+D+'Refuse','Usable /\\ Stopped /\\ Open /\\ detail[2].kind="internal"',clients=3,fixed=True)
 path('w_continue',A+P+'Preauth Read Copy '+Y+G+'Forward')
 fault('admissionOnly',A+ask+'File '+P,extra=Q)
 fault('setOnRead',A+P+R)
@@ -275,7 +276,8 @@ arr=('Arrive',1,'connect')
 again=('Arrive',2,'connect')
 proof=('Proof',('other','P'))
 reject=('Reject',('24','other'))
-refusal=('Refuse',1,502)
+refusal=('Refuse',1,(502,'internal'))
+refusal407=('Refuse',1,(502,'407'))
 recording('legal',(arr,('AS',('other','-')),('Preauth',('25','other')),proof,
     ('Accept',('accept','other')),('TGS',('primary',1)),('GrantService',('service','primary')),('Forward',1,(0,1))),3)
 recording('open',(arr,('AS',('primary','-')),refusal,again,('AS',('primary','-'))),1)
@@ -285,12 +287,13 @@ recording('marked',(arr,proof,reject,('PrimaryProof',('primary','P')),refusal,ag
 grant=(('AS',('other','-')),('Preauth',('25','other')),proof,('Accept',('accept','other')),
        ('TGS',('primary',1)),('GrantService',('service','primary')))
 first=(arr,*grant,('Forward',1,(0,1)),('Challenge',(1,)))
-recording('again',(*first,('ResendUpstream',1,(0,2)),('Challenge',(1,)),('Refuse',1,502)),3)
-recording('lazy',(*first,('Refuse',1,502)),3)
+recording('again',(*first,('ResendUpstream',1,(0,2)),('Challenge',(1,)),refusal407),3)
+recording('lazy',(*first,refusal407),3)
 recording('third',(*first,('ResendUpstream',1,(0,2)),('Challenge',(1,)),('ResendUpstream',1,(0,3))),3)
 
 post=(('Arrive',1,'plain'),*grant,('Forward',1,(0,1)),('Plain407',(1,)))
-recording('plain',post,3)
+recording('plain',(*post,refusal407),3)
+recording('plainBlame',(*post,refusal),3)
 recording('plainTwice',(*post,('ResendUpstream',1,(0,2))),3)
 
 path('w_askPrimary',A+ask+P+R+ask+'PrimaryProof '+Y+G+'Forward','x.marked=None',
@@ -333,7 +336,7 @@ path('w_407pause',S+'Forward '+swap+'Forward Challenge ResendUpstream Challenge 
      extra=r"""event'#"Challenge" \/ detail'[1]=(IF x.pc<12 THEN 2 ELSE 3)""")
 path('w_407later',S+'Forward '+swap+T*2+'Forward '+swap,'x.tid=3',clients=3,extra=r"""event'#"Challenge" \/ detail'[1]=(IF x.pc<12 THEN 2 ELSE 3)""")
 path('w_407down',S+'Forward Challenge Replace TGS Silence Forward '+T*2+'Timeout ResendUpstream Forward','Held /\\ x.tid=1 /\\ r[2].sent=2 /\\ r[2].finals=0',clients=4,extra=r"""event'#"Challenge" \/ detail'[1]=2""")
-path('w_407plain',S+'Forward Plain407 Refresh '+G,'x.tid=2',extra=r"""event'#"Plain407" \/ detail'[1]=2""")
+path('w_407plain',S+'Forward Plain407 Refresh Refuse '+G,'x.tid=2',extra=r"""event'#"Plain407" \/ detail'[1]=2""")
 path('w_407stopped',V+P+R+'Failure '+T*2+'EarlyTGT Forward Challenge ResendUpstream','x.marked="P" /\\ ~Usable /\\ Held',clients=3,mode='long',fixed=True,extra=r"""event'#"Challenge" \/ detail'[1]=3""")
 path('w_407open',S+'Forward '+T*5+'EarlyTGT Forward Challenge Replace Failure ResendUpstream Challenge ResendUpstream','Open /\\ Held',clients=3,n=1,extra=r"""event'#"Challenge" \/ detail'[1]=(IF x.pc<18 THEN 3 ELSE 2)""")
 two=r"""event'#"Challenge" \/ detail'[1]=2"""
@@ -372,6 +375,7 @@ checks = {
     "R8 missing counted": "missingFails",
     "R16 no second try": "lazy407 refuseKept",
     "R6 not replaced": "emptyRefresh",
+    "R6 way skipped": "skipWay",
     "R2 waiter lost": "loseWaiter",
     "R3 gave up": "giveUpNow",
     "R16 second wait": "wait407",

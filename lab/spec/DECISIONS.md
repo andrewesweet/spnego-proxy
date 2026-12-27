@@ -31,8 +31,8 @@ product owner.
 
 ## Settled with the rules
 
-- **A request other than CONNECT gets no second try after a 407** (BREAKER-16). The next request works,
-  because the refused one causes the refresh.
+- **A request other than CONNECT gets no second try after a 407** (BREAKER-16). It causes a refresh, if
+  one is allowed then. Later requests work as soon as that refresh has brought a new ticket.
 - **Used-up password proofs are answered like every other missing credential until the next major
   version** (BREAKER-13): 502, `error=proxy_internal_error` and no `Retry-After`. BREAKER B2 is new, but
   its refusal is not a new kind of answer. The 503 comes together with BREAKER B5.
