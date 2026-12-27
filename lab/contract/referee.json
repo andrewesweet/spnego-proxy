@@ -1,0 +1,204 @@
+{
+  "cases": [
+    "rule-*",
+    "auth-3-spn",
+    "auth-cached-ticket-*",
+    "auth-credential-body",
+    "auth-get-connect-tokens",
+    "auth-lockout-*",
+    "auth-non-preauth-retried",
+    "auth-password-file",
+    "auth-token-valid",
+    "breaker-*",
+    "errors-breaker-open-body",
+    "errors-credential-body",
+    "errors-negotiation-body",
+    "tunnel-4-get-connect-tokens"
+  ],
+  "not_applicable": {},
+  "variants": {
+    "": {},
+    "early-retire": {},
+    "host-upper": {},
+    "late-log": {},
+    "later-log": {},
+    "no-ack": {},
+    "no-ack-far": {},
+    "old-tgt": {},
+    "proof-copy": {},
+    "proof-first": {},
+    "quick-refresh": {},
+    "short-kdc": {},
+    "slow-kdc": {},
+    "slow-relay": {},
+    "udp-copy": {}
+  },
+  "faults": {
+    "early-write-cut": [
+      "rule-promise-tunnel-16-blocked"
+    ],
+    "rash-write-cut": [
+      "rule-promise-tunnel-16-blocked"
+    ],
+    "repeat-time": [
+      "rule-breaker-10-held-ticket",
+      "rule-breaker-16-connect-retry",
+      "rule-breaker-16-refresh-limit",
+      "rule-promise-tunnel-7-challenge-retry"
+    ],
+    "old-service": [
+      "rule-breaker-16-refresh-limit"
+    ],
+    "other-target": [
+      "rule-breaker-10-held-ticket",
+      "rule-breaker-16-connect-retry",
+      "rule-breaker-16-refresh-limit",
+      "rule-promise-tunnel-7-challenge-retry"
+    ],
+    "no-ticket-again": [
+      "rule-promise-tunnel-7-challenge-retry"
+    ],
+    "log-token-escaped": [
+      "rule-promise-tunnel-20-log-line"
+    ],
+    "log-token": [
+      "rule-promise-tunnel-20-log-line"
+    ],
+    "log-payload": [
+      "rule-promise-tunnel-20-log-line"
+    ],
+    "ask-missing": [
+      "rule-breaker-1-join-and-missing",
+      "rule-breaker-16-empty-password",
+      "rule-breaker-8-missing-file"
+    ],
+    "pause-half": [
+      "rule-breaker-15-alternating-pause",
+      "rule-breaker-15-lost-answers"
+    ],
+    "pause-two-thirds": [
+      "rule-breaker-15-alternating-pause",
+      "rule-breaker-15-lost-answers"
+    ],
+    "half-open": [
+      "rule-breaker-9-events",
+      "rule-breaker-9-failed-probe"
+    ],
+    "half-refresh": [
+      "rule-breaker-16-refresh-limit"
+    ],
+    "abort-fin-direct": [
+      "rule-promise-tunnel-15-reset"
+    ],
+    "long-length": [
+      "rule-tunnel-2-content-declared",
+      "rule-tunnel-5-unusable-connect-answer",
+      "rule-tunnel-6-connect-answer-cause",
+      "rule-tunnel-20-unusable-407",
+      "rule-tunnel-21-reset-classification",
+      "rule-tunnel-22-interim-103",
+      "rule-promise-tunnel-6-setup-timeout",
+      "rule-promise-tunnel-7-challenge-retry"
+    ],
+    "last-member": [
+      "rule-tunnel-5-unusable-connect-answer",
+      "rule-tunnel-6-connect-answer-cause",
+      "rule-tunnel-20-unusable-407",
+      "rule-tunnel-21-reset-classification",
+      "rule-tunnel-22-interim-103",
+      "rule-promise-tunnel-6-setup-timeout"
+    ],
+    "empty-body": [
+      "rule-promise-tunnel-9-passed-refusal"
+    ],
+    "refresh-after-login": [
+      "rule-promise-tunnel-7-challenge-retry",
+      "rule-breaker-16-refresh-limit"
+    ],
+    "one-more-proof": [
+      "rule-breaker-15-alternating-pause"
+    ],
+    "refresh-as-only": [
+      "rule-breaker-6-declined-renewal"
+    ],
+    "connect-no-refresh": [
+      "rule-breaker-16-refresh-limit"
+    ],
+    "post-no-refresh": [
+      "rule-breaker-16-post-407"
+    ],
+    "count-held": [
+      "rule-promise-tunnel-20-log-line"
+    ],
+    "retry-after": [
+      "rule-breaker-8-refusals-count"
+    ],
+    "stop-drop": [
+      "rule-promise-tunnel-17-drain-reset"
+    ]
+  },
+  "not_judged": {
+    "background": "draft",
+    "bare": "draft",
+    "burst-retry": "draft",
+    "count-accepted": "draft",
+    "count-missing": "draft",
+    "count-refusals": "draft",
+    "cut-end": "draft",
+    "cut-fin": "draft",
+    "deadline-fin": "draft",
+    "decline": "draft",
+    "drop-members": "draft",
+    "drop-ticket": "draft",
+    "early-bytes": "draft",
+    "edit-clears": "draft",
+    "end-early": "draft",
+    "first-fin": "draft",
+    "half-free": "draft",
+    "hoard": "draft",
+    "idle-free": "draft",
+    "idle-up-only": "draft",
+    "inject": "draft",
+    "keep-far": "draft",
+    "keep-hop": "draft",
+    "keep-retired": "draft",
+    "late-room": "draft",
+    "log-twice": "draft",
+    "loose-length": "draft",
+    "lose-held": "draft",
+    "lost-retry": "draft",
+    "minus-drain": "draft",
+    "miss-abort": "draft",
+    "mute": "draft",
+    "no-commit": "draft",
+    "no-cut-limit": "draft",
+    "no-dial-time": "draft",
+    "no-drain": "draft",
+    "no-log": "draft",
+    "no-proof-limit": "draft",
+    "no-refresh": "draft",
+    "no-setup": "draft",
+    "nothing": "draft",
+    "old-tgt": "draft",
+    "one-loop": "draft",
+    "outlive": "draft",
+    "path-refresh": "draft",
+    "plain-again": "draft",
+    "prove-again": "draft",
+    "rash-reset": "draft",
+    "refresh-each": "draft",
+    "refund-lost": "draft",
+    "same-authenticator": "draft",
+    "same-token": "draft",
+    "setup-407": "draft",
+    "setup-early": "draft",
+    "setup-kills": "draft",
+    "setup-restart": "draft",
+    "shared-clock": "draft",
+    "short-pause": "draft",
+    "skip-way": "draft",
+    "unreached": "draft",
+    "wrong-reason": "draft",
+    "zero-drain": "draft"
+  }
+}
