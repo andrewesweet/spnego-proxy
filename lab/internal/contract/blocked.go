@@ -447,6 +447,13 @@ func abortedWhileHeld(ctx context.Context, cc *CaseContext, side string, room bo
 		}
 		// Head is what came before the tunnel, or is read already.
 		head := before - own.rx - b.buffered
+		// A proxy that would drop its bytes has to notice the abort first.
+		if err := sleepCtx(ctx, ptTol); err != nil {
+			return err
+		}
+		if d := time.Since(at); d > ptF/2 {
+			return notMeasured("%s: it could read only %s after the abort", b.name, d.Round(time.Millisecond))
+		}
 		got, err, _, timedOut := ptStartStream(b.taker.br).Wait(time.Until(last))
 		switch {
 		case timedOut:
