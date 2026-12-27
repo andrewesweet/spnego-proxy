@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestJudgeRepeatsWhatIsNotMeasured(t *testing.T) {
@@ -37,6 +38,34 @@ func TestJudgeRepeatsWhatIsNotMeasured(t *testing.T) {
 			}
 			if (res.Error == "") != (tc.verdict == VerdictPass) {
 				t.Errorf("error %q with verdict %s", res.Error, res.Verdict)
+			}
+		})
+	}
+}
+
+// TestFailureOnSlowMachine: one failure in a run with a stall is not enough.
+func TestFailureOnSlowMachine(t *testing.T) {
+	fault, void := errors.New("late"), notMeasured("no stimulus")
+	for _, tc := range []struct {
+		name    string
+		results []error // of runs in which the lab stood still for a moment
+		verdict string
+		tries   int
+	}{
+		{"pass", []error{nil}, VerdictPass, 0},
+		{"fails twice", []error{fault, fault}, VerdictFail, 2},
+		{"fails once", []error{fault, nil, nil}, VerdictPass, 3},
+		{"two of three", []error{fault, nil, fault}, VerdictFail, 3},
+		{"fails, then nothing", []error{fault, void, void}, VerdictNotMeasured, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runs := 0
+			res := repeat(t.Context(), func() (time.Duration, error) {
+				runs++
+				return smallStall + 1, tc.results[runs-1]
+			})
+			if res.Verdict != tc.verdict || res.Tries != tc.tries {
+				t.Errorf("verdict %s after %d tries, want %s after %d", res.Verdict, res.Tries, tc.verdict, tc.tries)
 			}
 		})
 	}

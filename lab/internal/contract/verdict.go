@@ -26,6 +26,8 @@ const (
 	// longestStall is how long the lab may stand still in a run. Most cases
 	// allow 1 s for a time, so a failure after a longer stall proves nothing.
 	longestStall = 400 * time.Millisecond
+	// smallStall shows a slow machine. A failure then needs a second one.
+	smallStall = 100 * time.Millisecond
 )
 
 // notMeasuredError is the error of a case that could not judge the proxy: the
@@ -63,30 +65,44 @@ func isNotMeasured(err error) bool {
 
 // judge runs a case, and repeats it while it measures nothing.
 func judge(ctx context.Context, run func(context.Context) error) CaseResult {
+	return repeat(ctx, func() (time.Duration, error) { return judgeOnce(ctx, run) })
+}
+
+// repeat makes a verdict of up to three runs. Each run says how long the lab
+// stood still in it. A failure on a slow machine counts if another run agrees,
+// and a pass after such a failure does too.
+func repeat(ctx context.Context, once func() (time.Duration, error)) CaseResult {
 	start := time.Now()
-	res := CaseResult{Verdict: VerdictPass}
+	var res CaseResult
+	failed, passed := 0, 0
 	for try := 1; ; try++ {
 		if try > 1 {
 			res.Tries = try
 		}
-		err := judgeOnce(ctx, run)
+		stall, err := once()
 		res.Duration = time.Since(start).Round(time.Millisecond).String()
+		last := try == measureTries || ctx.Err() != nil
 		switch {
 		case err == nil:
-			res.Verdict, res.Error = VerdictPass, ""
-			return res
+			passed++
+			if last || failed == 0 || passed > 1 {
+				res.Verdict, res.Error = VerdictPass, ""
+				return res
+			}
 		case !isNotMeasured(err):
-			res.Verdict, res.Error = VerdictFail, err.Error()
-			return res
-		}
-		res.Verdict, res.Error = VerdictNotMeasured, err.Error()
-		if try == measureTries || ctx.Err() != nil {
+			failed++
+			if last || stall <= smallStall || failed > 1 {
+				res.Verdict, res.Error = VerdictFail, err.Error()
+				return res
+			}
+		case last:
+			res.Verdict, res.Error = VerdictNotMeasured, err.Error()
 			return res
 		}
 	}
 }
 
-func judgeOnce(ctx context.Context, run func(context.Context) error) error {
+func judgeOnce(ctx context.Context, run func(context.Context) error) (time.Duration, error) {
 	caseCtx, cancel := context.WithTimeout(ctx, caseLimit)
 	defer cancel()
 	stall := watchStalls()
@@ -103,13 +119,13 @@ func judgeOnce(ctx context.Context, run func(context.Context) error) error {
 	longest := stall()
 	switch {
 	case err == nil || isNotMeasured(err):
-		return err
+		return longest, err
 	case caseCtx.Err() != nil:
-		return notMeasured("the case did not end within %s: %w", caseLimit, err)
+		return longest, notMeasured("the case did not end within %s: %w", caseLimit, err)
 	case longest > longestStall:
-		return notMeasured("the lab itself stood still for %s: %w", longest.Round(time.Millisecond), err)
+		return longest, notMeasured("the lab itself stood still for %s: %w", longest.Round(time.Millisecond), err)
 	}
-	return err
+	return longest, err
 }
 
 // watchStalls measures how late a timer of the lab is at worst, until the
