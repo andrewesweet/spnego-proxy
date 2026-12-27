@@ -4,9 +4,8 @@ EXTENDS Integers, Sequences, FiniteSets, TLC
 \* Tries, Pause: the limit on password proofs (15), 0 is off. Span: how long the
 \* KDC lets a service ticket last. "shared": as long as the TGT it came from.
 \* "any": that, or two ticks. "none": it ends within the tick, so that the next
-\* request needs another. Fixed: no TGT can be renewed. Release: the errors of
-\* the released versions (13), else those of the table.
-CONSTANTS N, C, L, Tries, Pause, Clients, Horizon, Span, Fixed, Release, Mode, Live, Fault, Menu, Plan
+\* request needs another. Fixed: no TGT can be renewed.
+CONSTANTS N, C, L, Tries, Pause, Clients, Horizon, Span, Fixed, Mode, Live, Fault, Menu, Plan
 VARIABLES x, event, detail, audit, violation
 vars == <<x,event,detail,audit,violation>>
 
@@ -23,13 +22,16 @@ Empty == [since |-> 0, starter |-> 0, sent |-> FALSE, value |-> None,
           grant |-> FALSE, fatal |-> FALSE, rejected |-> FALSE, mine |-> 0,
           \* 6. The TGT was due at the admission. The login brought none. 3. Something
           \* went wrong. 10. End of the granted ticket.
-          due |-> FALSE, over |-> FALSE, trouble |-> FALSE, end |-> 0]
+          due |-> FALSE, over |-> FALSE, trouble |-> FALSE, end |-> 0,
+          \* 13. The last message was answered with error 6, 7 or 23.
+          named |-> FALSE]
 NoTgt == [expiry |-> 0, replace |-> 0, renewed |-> FALSE,
           served |-> FALSE, doubted |-> FALSE, id |-> 0]
 Life == IF Mode="long" THEN 18 ELSE 6
 NewTgt(t,id) == [NoTgt EXCEPT !.expiry=t+Life, !.replace=t+5*(Life \div 6), !.id=id]
 Absent == [state |-> "absent", since |-> 0, left |-> FALSE, half |-> FALSE,
-           rejected |-> FALSE, local |-> FALSE, silent |-> FALSE, was |-> FALSE, used |-> 0, chal |-> FALSE,
+           \* 13. What its attempt read last as the value, and how that attempt ended.
+           value |-> None, named |-> FALSE, local |-> FALSE, was |-> FALSE, used |-> 0, chal |-> FALSE,
            sent |-> 0, finals |-> 0, method |-> "connect"]
 Initial == [now |-> 0, count |-> 0, openUntil |-> 0, a |-> Empty,
             configured |-> "P", marked |-> None, tgt |-> NoTgt, ticket |-> 0, tfrom |-> 0, foreign |-> 0, viaHome |-> FALSE,
@@ -51,7 +53,9 @@ Init == /\ \E k \in (IF ~Live /\ MenuHas("Plain407") THEN 0..Clients ELSE {Clien
                     starts |-> <<>>, total |-> 0, owed |-> {}, told |-> {}, ask |-> FALSE,
                     hold |-> 0, early |-> FALSE, pause |-> 0, missing |-> FALSE,
                     tries |-> 0, added |-> 0, until |-> 0, due |-> FALSE, old |-> 0,
-                    loginBad |-> FALSE, bad |-> FALSE, given |-> 0]
+                    loginBad |-> FALSE, bad |-> FALSE, given |-> 0,
+                    \* 13. The value read last and the KDC's last word, then the same at the end.
+                    val |-> None, last |-> FALSE, endVal |-> None, endLast |-> FALSE, empty |-> FALSE]
         /\ violation = "ok"
 a == x.a
 r == x.r
@@ -100,11 +104,13 @@ Observe(n,d,y) ==
            !.tries=IF t>=audit.until THEN 0 ELSE @, !.proofs=0, !.first=None, !.replica=FALSE,
            !.wire=FALSE, !.service=FALSE,
            !.due=~Live /\ Due, !.old=g.id, !.loginBad=FALSE, !.bad=FALSE, !.given=0,
+           !.val=x.configured, !.last=FALSE,
            !.total=IF Live THEN 0 ELSE @+1,
            !.starts=IF Live THEN <<>> ELSE Append(@,t)]
  [] n \in {"Join","Rejoin"} -> [audit EXCEPT !.client=TRUE]
  [] n \in Packets ->
-        [audit EXCEPT !.wire=TRUE,
+        [audit EXCEPT !.wire=TRUE, !.last=FALSE,
+          !.val=IF n="Proof" THEN d[2] ELSE @,
           !.tries=IF Tries>0 /\ n \in Proofs \cup {"Copy"} THEN @+1 ELSE @,
           !.added=IF Tries>0 /\ n \in Proofs \cup {"Copy"} THEN @+1 ELSE @,
           !.proofs=IF n \in Proofs THEN @+1 ELSE @,
@@ -120,11 +126,13 @@ Observe(n,d,y) ==
            !.tries=IF Tries>0 THEN @-1 ELSE @, !.added=IF Tries>0 THEN @-1 ELSE @]
  [] n="Read" /\ d[1] \in {"20","32"} /\ g.id#0 /\ ~Live /\ Mode # "cache" ->
         [audit EXCEPT !.retired=@ \cup {g.id}, !.bad=TRUE]
- [] n="Read" /\ d[1] \in {"20","32","31","44","decline","error"} ->
-        [audit EXCEPT !.bad=TRUE, !.loginBad=@ \/ a.step \in {"as","proof"}]
+ [] n="Bar" -> [audit EXCEPT !.val=d[1]]
+ [] n="Read" /\ d[1] \in {"20","32","31","44","decline","error","named"} ->
+        [audit EXCEPT !.last=d[1]="named", !.bad=TRUE, !.loginBad=@ \/ a.step \in {"as","proof"}]
  [] n="Tick" /\ Live -> [audit EXCEPT !.until=IF @<=t+1 THEN 0 ELSE @-(t+1-y.now)]
  [] n \in EndNames ->
-        [audit EXCEPT !.out=@-1,
+        [audit EXCEPT !.out=@-1, !.endVal=audit.val, !.endLast=audit.last, !.empty=Mode="cache" /\ n="Void",
+           !.val=None, !.last=FALSE,
            !.expected=IF audit.reject # None THEN audit.reject ELSE IF audit.accepted THEN None ELSE @,
            !.reject=None, !.accepted=FALSE,
            !.total=IF n="Success" THEN 0 ELSE @,
@@ -220,15 +228,23 @@ Check(n,d,y,b) ==
  [] n="Refuse" /\ (d[2].status \notin 500..599 \/ d[2].challenge)
       -> "R12 challenge"
  [] n="Refuse" /\ ((d[2].kind="407") # r[d[1]].chal) -> "R13 false cause"
- [] n="Refuse" /\ (d[2].kind \notin {"configuration","internal","local","407"}
-       \/ (d[2].kind="local" /\ d[2].connected)) -> "R13 false cause"
- [] n="Refuse" /\ Release /\ (d[2].status#502 \/ d[2].retry#-1 \/ d[2].kind \notin {"internal","407"})
-      -> "R13 release"
- \* 13. The longest wait that still bars this request.
- [] n="Refuse" /\ d[2].retry # -1 /\
-         LET waits == (IF Open THEN {x.openUntil-t} ELSE {}) \cup
-                      (IF ~Usable /\ Tries>0 /\ audit.tries>=Tries /\ audit.until>t THEN {audit.until-t} ELSE {})
-         IN IF waits={} THEN d[2].retry \notin 1..C ELSE d[2].retry#Longest(waits) -> "R13 retry"
+ [] n="Refuse" /\ d[2].kind \notin {"configuration","internal","407"} -> "R13 false cause"
+ [] n="Refuse" /\ r[d[1]].chal /\ (d[2].status#502 \/ d[2].retry#-1) -> "R13 after 407"
+ \* 13. From the history: somebody has to act, or time can cure it. In cache mode
+ \* the library may hide that the cache is empty.
+ [] n="Refuse" /\ ~r[d[1]].chal /\
+         LET new == r[d[1]].state="absent"
+             value == IF new THEN x.configured ELSE audit.endVal
+             act == \/ (Mode#"cache" /\ ~Usable /\ (value \notin Values \/ value=audit.expected))
+                    \/ (~new /\ audit.endLast)
+             either == ~new /\ audit.empty
+         IN /\ d[2].status#500 \/ d[2].kind#"configuration" \/ d[2].retry#-1 \/ ~(act \/ either)
+            /\ d[2].status#503 \/ d[2].kind#"internal" \/ d[2].retry=-1 \/ act -> "R13 wait or act"
+ \* 13. The longest wait that still bars this request, or 1.
+ [] n="Refuse" /\ d[2].retry # -1 /\ d[2].retry # Longest({1}
+         \cup (IF Open THEN {x.openUntil-t} ELSE {})
+         \cup (IF ~Usable /\ Tries>0 /\ audit.tries>=Tries /\ audit.until>t THEN {audit.until-t} ELSE {}))
+      -> "R13 retry"
  [] n="Refuse" /\ d[2].leak -> "R14 leak"
  [] OTHER -> "ok"
 
@@ -271,35 +287,29 @@ Forward(i,repeat) ==
        [x EXCEPT !.r[i].state="forwarded", !.r[i].sent=@+1, !.r[i].used=x.tid,
           !.wake=r[i].state="absent" /\ Aged /\ MenuHas("Refresh") /\ Fault#"noRefresh",
           !.auth=IF Live THEN 0 ELSE @+1])
-\* 2,12-14 visible client socket. Silent is an abstract KDC observation.
+\* 2,12-14 visible client socket. 13. The first row that fits.
 Refuse(i) ==
  /\ Allowed("Refuse")
- /\ LET local == r[i].local
-        stopped == ~Usable /\ (Stopped \/ r[i].rejected)
-        denied == Open /\ r[i].state \in {"absent","retry"}
+ /\ LET new == r[i].state \in {"absent","retry"}
+        value == IF new THEN x.configured ELSE r[i].value
+        act == \/ (Mode#"cache" /\ ~Usable /\ (value \notin Values \/ value=x.marked) /\ Fault#"hideStop")
+               \/ (~new /\ r[i].named /\ Fault#"hideName") \/ (Fault="cryAct" /\ Open)
         tired == ~Usable /\ Spent
-        choices == IF r[i].chal THEN {502} ELSE IF stopped \/ (~denied /\ local) THEN {500,503}
-                ELSE IF ~denied /\ r[i].silent THEN {503,504} ELSE {503}
-        types == IF r[i].chal THEN {"407"} ELSE IF stopped THEN {"configuration"}
-              ELSE IF ~denied /\ local THEN {"configuration","internal"}
-              ELSE {"internal","local"}
-        compact == Live \/ "Compact" \in Menu
-        waits == (IF Open THEN {x.openUntil-t} ELSE {}) \cup
-                 (IF tired /\ (Fault#"shortRetry" \/ ~Open) THEN {x.free-t} ELSE {})
-     IN \E status \in (IF Release THEN {502} ELSE choices),
-           kind \in (IF ~Release THEN types ELSE {IF r[i].chal THEN "407" ELSE "internal"}),
-           connected \in (IF compact THEN {FALSE} ELSE BOOLEAN),
-           retry \in (IF Release \/ r[i].chal THEN {-1}
-                      ELSE {-1} \cup (IF waits={} THEN 1..C ELSE {Longest(waits)})) :
-         /\ ~(connected /\ kind="local")
-         /\ LET reply == [status |-> IF Fault="407" /\ Open /\ r[i].state="absent" THEN 407 ELSE status,
-                           challenge |-> Fault="challenge" \/ (Fault="407" /\ Open /\ r[i].state="absent"), connected |-> connected,
-                           kind |-> IF Fault="blame" THEN "connection_timeout" ELSE kind,
-                           retry |-> IF Fault="zero" /\ Open THEN 0 ELSE retry,
-                           leak |-> Fault="identity"]
-            IN Do("Refuse",<<i,reply>>,
-                 [x EXCEPT !.r[i].state="refused", !.r[i].finals=@+1,
-                           !.r[i].sent=IF Fault="407" /\ Open /\ r[i].state="absent" THEN 1 ELSE @])
+        wait == Longest({1} \cup (IF Open THEN {x.openUntil-t} ELSE {}) \cup
+                 (IF tired /\ (Fault#"shortRetry" \/ ~Open) THEN {x.free-t} ELSE {}))
+        wrong == Fault="407" /\ Open /\ r[i].state="absent"
+        row == IF r[i].chal THEN {<<502,"407",-1>>}
+               ELSE IF act THEN {<<500,"configuration",IF Fault="waitAct" THEN 1 ELSE -1>>}
+               ELSE {<<503,"internal",IF Fault="noRetry" THEN -1 ELSE wait>>}
+                    \cup (IF ~new /\ r[i].local /\ Mode="cache" THEN {<<500,"configuration",-1>>} ELSE {})
+    IN \E w \in row :
+       LET reply == [status |-> IF wrong THEN 407 ELSE w[1], challenge |-> Fault="challenge" \/ wrong,
+                     kind |-> IF Fault="blame" THEN "connection_timeout" ELSE w[2],
+                     retry |-> IF Fault="zero" /\ Open THEN 0 ELSE w[3],
+                     leak |-> Fault="identity"]
+       IN Do("Refuse",<<i,reply>>,
+             [x EXCEPT !.r[i].state="refused", !.r[i].finals=@+1,
+                       !.r[i].sent=IF wrong THEN 1 ELSE @])
 Judge(i) == \* 1,2 hidden
  IF Fault="refuseAll" THEN Refuse(i)
  ELSE IF a.active THEN Join(i)
@@ -361,7 +371,7 @@ Login == /\ Mode#"cache" /\ (~Spent \/ a.proof#"none")
          /\ (~Usable \/ t>=g.replace \/ Fault="login407" \/ g.doubted \/ (a.asked /\ ~a.newTgt))
          /\ ~Barred(a.value)
 Send(n,k,v,step) ==
- Do(n,<<k,v>>,[x EXCEPT !.a.sent=TRUE, !.a.step=step, !.a.dest={k},
+ Do(n,<<k,v>>,[x EXCEPT !.a.sent=TRUE, !.a.named=FALSE, !.a.step=step, !.a.dest={k},
      !.a.value=IF n="Proof" THEN v ELSE @,
      !.a.proof=CASE n="Proof" -> "pending"
                  [] n="PrimaryProof" -> "primary"
@@ -428,11 +438,12 @@ ReplyName(code) ==
  [] code="renewed" -> "Renewed"
  [] code="decline" -> "Decline"
  [] code \in {"20","32","31","44"} -> "RefuseTGT"
+ [] code="named" -> "NamedError"
  [] OTHER -> "OtherError"
 Answer == \* 3-8 visible KDC socket
  /\ Ready /\ a.step#"idle"
  /\ \E k \in a.dest, code \in (IF Healthy THEN ReplySet \cap {"25","accept","service","renewed"}
-                              ELSE ReplySet \cup {"error","52"}) :
+                              ELSE ReplySet \cup {"error","named","52"}) :
       Do(ReplyName(code),<<code,k>>,[x EXCEPT !.a.answer=code, !.a.from=k])
 Lost == \* 3,5 lab only, invisible to proxy
  /\ Ready /\ a.step="proof" /\ ~Healthy
@@ -447,8 +458,8 @@ Ends == IF a.answer#"service" THEN {0} ELSE
         CASE Span="none" -> {t} [] Span="any" -> {Min(t+2,From),From} [] OTHER -> {From}
 ReadResult(code,end) ==
  LET base == [x EXCEPT !.a.answer=None, !.a.from=None, !.a.dest={}, !.a.step="idle",
-        !.a.trouble=@ \/ code \in {"24","20","32","31","44","decline","error"},
-        !.a.over=@ \/ (a.step \in {"as","proof"} /\ code \in {"24","error"})]
+        !.a.trouble=@ \/ code \in {"24","20","32","31","44","decline","error","named"}, !.a.named=code="named",
+        !.a.over=@ \/ (a.step \in {"as","proof"} /\ code \in {"24","error","named"})]
      fresh == IF Live THEN 1 ELSE x.seq+1
  IN CASE code \in {"accept","renewed","grantAS"} ->
       [base EXCEPT !.tgt=NewTgt(t,fresh), !.viaHome=FALSE, !.seq=fresh, !.a.newTgt=TRUE,
@@ -488,7 +499,7 @@ Read == \* 3-8 hidden read, retirement and grant
  ***************************************************************************)
 Disposition(i,n) ==
  IF i \notin Waiting THEN r[i] ELSE
- [r[i] EXCEPT !.rejected=a.rejected, !.local=n="Void", !.silent=n="Timeout" /\ a.sent, !.state =
+ [r[i] EXCEPT !.value=a.value, !.named=a.named, !.local=n="Void", !.state =
     CASE n="Success" /\ Fault="dropGrant" -> "gone"
       [] n="Success" -> IF Fault="serial" /\ i#a.starter THEN "retry" ELSE "ok"
       [] n \in {"Failure","Timeout"} /\ Fault="again" /\ i#a.starter -> "retry"
@@ -513,7 +524,7 @@ Finish(n) ==
       !.tid=IF n="Success" /\ ~Live THEN @+1 ELSE @,
       !.resume=IF a.refresh THEN t+C ELSE @,
       !.proofs=IF a.mine=0 /\ t>=x.free /\ Fault#"foreverSpent" THEN 0 ELSE @,
-      !.free=IF a.mine>0 THEN t+Pause-(IF Fault="shortPause" THEN 1 ELSE 0) ELSE @,
+      !.free=IF a.mine>0 THEN t+Pause ELSE @,
       !.tunnel=IF trip /\ Fault="tunnel" THEN [i \in Ids |-> FALSE] ELSE @,
       !.late=@ \/ (a.step#"idle"), !.a=Empty])
 Success == a.grant /\ Finish("Success") \* 2,8 hidden
@@ -538,7 +549,7 @@ Shift(z,delta) == IF z<=t+1 THEN 0 ELSE z-delta
 Pass(delta) ==
  [x EXCEPT !.now=t+1-delta, !.openUntil=Shift(@,delta),
     !.ticket=Shift(@,delta), !.tfrom=IF Live THEN 0 ELSE @, !.foreign=Shift(@,delta), !.resume=Shift(@,delta),
-    !.free=Shift(@,delta), !.proofs=IF ~a.active /\ x.free<=t+1 /\ Fault#"foreverSpent" THEN 0 ELSE @,
+    !.free=Shift(@,delta), !.proofs=IF ~a.active /\ x.free<=t+(IF Fault="shortPause" THEN 2 ELSE 1) /\ Fault#"foreverSpent" THEN 0 ELSE @,
     !.tgt=IF g.expiry<=t+1 THEN NoTgt
           ELSE [g EXCEPT !.expiry=@-delta, !.replace=Shift(@,delta)],
     !.a.since=IF a.active THEN @-delta ELSE 0,
