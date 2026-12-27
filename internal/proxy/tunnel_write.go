@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync/atomic"
@@ -10,16 +12,32 @@ import (
 
 type tunnelConn struct {
 	net.Conn
-	clock       atomic.Pointer[tunnelClock]
-	writeClosed atomic.Bool
+	clock        atomic.Pointer[tunnelClock]
+	writeClosed  atomic.Bool
+	tlsTransport bool
+}
+
+// crypto/tls accepts a transport FIN between records as EOF. For a proxy
+// this must remain distinguishable from the peer's authenticated close_notify.
+func (c *tunnelConn) readTransport(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if c.tlsTransport && errors.Is(err, io.EOF) {
+		// crypto/tls converts the unwrapped sentinel back into EOF
+		// when a record ends exactly at the transport boundary.
+		err = fmt.Errorf("TCP end without TLS close_notify: %w", io.ErrUnexpectedEOF)
+	}
+	return n, err
 }
 
 func (c *tunnelConn) Read(p []byte) (int, error) {
 	clock := c.clock.Load()
 	if clock == nil || clock.timeout <= 0 {
-		return c.Conn.Read(p)
+		return c.readTransport(p)
 	}
 	for {
+		if clock.stopped.Load() {
+			return 0, net.ErrClosed
+		}
 		remaining := clock.remaining()
 		if remaining <= 0 {
 			return 0, errTunnelIdle
@@ -27,7 +45,7 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 		if err := c.SetReadDeadline(time.Now().Add(remaining)); err != nil {
 			return 0, err
 		}
-		n, err := c.Conn.Read(p)
+		n, err := c.readTransport(p)
 		if n > 0 {
 			clock.touch()
 		}
@@ -43,7 +61,12 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 
 func (c *tunnelConn) Write(p []byte) (int, error) {
 	clock := c.clock.Load()
-	if clock == nil || clock.timeout <= 0 || c.writeClosed.Load() {
+	if clock != nil && clock.timeout <= 0 && !clock.stopped.Load() {
+		// crypto/tls adds its own five-second close_notify deadline.
+		// With no idle limit only the coordinator may cut this write.
+		_ = c.SetWriteDeadline(time.Time{})
+	}
+	if clock == nil || clock.timeout <= 0 || clock.stopped.Load() || c.writeClosed.Load() {
 		return c.Conn.Write(p)
 	}
 	total := 0
@@ -118,12 +141,12 @@ func (c *upstreamTLSConn) Close() error {
 }
 
 func trackTunnelActivity(conn net.Conn, clock *tunnelClock) net.Conn {
-	if clock.timeout <= 0 {
-		return conn
-	}
 	if tc, ok := conn.(*upstreamTLSConn); ok {
 		tc.transport.clock.Store(clock)
 		return tc
+	}
+	if clock.timeout <= 0 {
+		return conn
 	}
 	c := &tunnelConn{Conn: conn}
 	c.clock.Store(clock)

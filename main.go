@@ -63,22 +63,26 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Watch for signals before anyone can see the listener. Until then a signal
+	// ends the process at once, without a drain.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	l, err := listen(c.Addr)
 	if err != nil {
 		slog.Error("failed to listen", "error", err, "addr", c.Addr)
 		os.Exit(1)
 	}
+	defer stop()
+
 	pseudonym := proxy.GenerateViaPseudonym()
 	cfg := buildConfig(c, provider, pseudonym)
+
+	warnUnrestrictedListener(l, cfg.AllowedIPs)
 
 	logArgs := []any{"addr", c.Addr, "proxy", c.Proxy, "via_pseudonym", pseudonym}
 	if c.MaxConns > 0 {
 		logArgs = append(logArgs, "max_conns", c.MaxConns)
 	}
 	slog.Info("listening", logArgs...)
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	serve(ctx, l, cfg, c.DrainTimeout)
 }
@@ -90,6 +94,27 @@ func listen(addr string) (net.Listener, error) {
 	var lc net.ListenConfig
 	lc.SetMultipathTCP(false)
 	return lc.Listen(context.Background(), "tcp", addr)
+}
+
+// listenerNeedsRestrictionWarning reports whether the listener serves on a
+// non-loopback bound address while -allowed-ips is empty. The bound address is
+// used so a -addr host name is classified by the address it resolved to, and
+// wildcard binds count as non-loopback.
+func listenerNeedsRestrictionWarning(l net.Listener, allowedIPs []*net.IPNet) bool {
+	if len(allowedIPs) > 0 {
+		return false
+	}
+	addr, ok := l.Addr().(*net.TCPAddr)
+	return ok && !addr.IP.IsLoopback()
+}
+
+// warnUnrestrictedListener logs one startup warning when the proxy listens on
+// a non-loopback address without an allowlist and then lets serving continue.
+func warnUnrestrictedListener(l net.Listener, allowedIPs []*net.IPNet) {
+	if !listenerNeedsRestrictionWarning(l, allowedIPs) {
+		return
+	}
+	slog.Warn("unrestricted listener: -allowed-ips is empty, so any client IP may use the proxy", "addr", l.Addr().String())
 }
 
 // serve runs the proxy until ctx is done and then closes the token provider.

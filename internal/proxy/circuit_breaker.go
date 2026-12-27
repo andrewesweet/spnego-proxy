@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -32,14 +33,18 @@ type CircuitBreakerTokenProvider struct {
 	inner     TokenProvider
 	cb        *gobreaker.CircuitBreaker[string]
 	threshold uint32
+	openUntil time.Time
 
-	// mu serialises token acquisition. gobreaker admits every caller while the
-	// circuit is Closed and only records a result afterwards, so without this
-	// a burst of concurrent callers each reaches the credential backend before
-	// the failure count can trip the circuit, sending one failed login per
-	// caller instead of at most threshold. Both providers already serialise
-	// their own KDC exchanges, so this costs no throughput.
-	mu sync.Mutex
+	// One cache acquisition may run. Waiters share failures, but a
+	// successful token belongs only to the caller that requested it.
+	mu     sync.Mutex
+	flight *cacheFlight
+}
+
+type cacheFlight struct {
+	done  chan struct{}
+	token string
+	err   error
 }
 
 // NewCircuitBreakerTokenProvider wraps the given TokenProvider with a circuit
@@ -48,6 +53,11 @@ type CircuitBreakerTokenProvider struct {
 // single probe request is allowed through (half-open); if it succeeds the
 // circuit closes, otherwise it reopens.
 func NewCircuitBreakerTokenProvider(inner TokenProvider, threshold uint32, timeout time.Duration) *CircuitBreakerTokenProvider {
+	if p, ok := inner.(*Gokrb5TokenProvider); ok {
+		// Password mode counts KDC attempts, not token requests.
+		p.guard.threshold, p.guard.cooldown = threshold, timeout
+	}
+	p := &CircuitBreakerTokenProvider{inner: inner, threshold: threshold}
 	settings := gobreaker.Settings{
 		Name:        "spnego-token",
 		MaxRequests: 1,
@@ -55,12 +65,17 @@ func NewCircuitBreakerTokenProvider(inner TokenProvider, threshold uint32, timeo
 		ReadyToTrip: func(counts gobreaker.Counts) bool {
 			return counts.ConsecutiveFailures >= threshold
 		},
-		OnStateChange: func(name string, from gobreaker.State, to gobreaker.State) {
-			slog.Warn("circuit breaker state change", "name", name, "from", from.String(), "to", to.String())
+		OnStateChange: func(_ string, from gobreaker.State, to gobreaker.State) {
+			if to == gobreaker.StateOpen {
+				p.mu.Lock()
+				p.openUntil = time.Now().Add(timeout)
+				p.mu.Unlock()
+			}
+			logBreakerTransition(from.String(), to.String())
 		},
 	}
-	cb := gobreaker.NewCircuitBreaker[string](settings)
-	return &CircuitBreakerTokenProvider{inner: inner, cb: cb, threshold: threshold}
+	p.cb = gobreaker.NewCircuitBreaker[string](settings)
+	return p
 }
 
 // newCircuitBreakerTokenProvider is the internal constructor that accepts
@@ -75,14 +90,77 @@ func newCircuitBreakerTokenProvider(inner TokenProvider, settings gobreaker.Sett
 // further distinguish open vs half-open states with errors.Is if needed.
 type CircuitBreakerError struct{ authError }
 
-// GetToken acquires a token from the wrapped provider, subject to circuit
-// breaker policy. Concurrent callers wait for the previous result, including
-// a half-open probe. Returns a *CircuitBreakerError when the breaker rejects
-// the attempt, allowing callers to distinguish circuit breaker rejections
-// from other token acquisition failures using errors.As.
+func (p *CircuitBreakerTokenProvider) grant(ctx context.Context, old *tokenGrant) (tokenGrant, error) {
+	if provider, ok := p.inner.(grantProvider); ok {
+		return provider.grant(ctx, old)
+	}
+	token, err := p.cacheToken(ctx)
+	if ctx.Err() != nil {
+		return tokenGrant{}, ctx.Err()
+	}
+	if err != nil {
+		pe := tokenErrorToProxyError(err)
+		p.mu.Lock()
+		if p.openUntil.After(pe.retryAt) {
+			pe.retryAt = p.openUntil
+		}
+		p.mu.Unlock()
+		return tokenGrant{}, &ticketRefusal{authError{msg: err.Error(), cause: err}, *pe}
+	}
+	return tokenGrant{token: token}, nil
+}
+
+func (p *CircuitBreakerTokenProvider) rejected(old tokenGrant) {
+	refreshAfterRejection(p.inner, old)
+}
+
+// GetToken requests a fresh token subject to the credential provider’s breaker.
 func (p *CircuitBreakerTokenProvider) GetToken() (string, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	if provider, ok := p.inner.(grantProvider); ok {
+		g, err := provider.grant(context.Background(), nil)
+		return g.token, err
+	}
+	return p.cacheToken(context.Background())
+}
+
+// When a cache lookup succeeds, the followers use the now populated
+// cache to obtain their own authenticators. A waiter leaving does not
+// cancel the lookup or change the breaker count.
+func (p *CircuitBreakerTokenProvider) cacheToken(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for {
+		p.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			p.mu.Unlock()
+			return "", err
+		}
+		a := p.flight
+		leader := a == nil
+		if leader {
+			a = &cacheFlight{done: make(chan struct{})}
+			p.flight = a
+			go func() {
+				a.token, a.err = p.lookup()
+				p.mu.Lock()
+				p.flight = nil
+				close(a.done)
+				p.mu.Unlock()
+			}()
+		}
+		p.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-a.done:
+			if leader || a.err != nil {
+				return a.token, a.err
+			}
+		}
+	}
+}
+
+func (p *CircuitBreakerTokenProvider) lookup() (string, error) {
 	token, err := p.cb.Execute(func() (string, error) {
 		return p.inner.GetToken()
 	})
@@ -104,4 +182,8 @@ func (p *CircuitBreakerTokenProvider) GetToken() (string, error) {
 // Close delegates to the wrapped provider.
 func (p *CircuitBreakerTokenProvider) Close() error {
 	return p.inner.Close()
+}
+
+func logBreakerTransition(from, to string) {
+	slog.Warn("circuit breaker state change", "name", "spnego-token", "from", from, "to", to)
 }

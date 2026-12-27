@@ -201,11 +201,10 @@ func (m *tokenMint) token(now time.Time) (string, error) {
 		return "", err
 	}
 	// A service may take a second token with the same microsecond for a replay
-	// (RFC 4120 §5.5.1), so the time goes on when the clock is set back. Services
-	// allow for clocks that differ by some minutes; after a larger step the
-	// clock is right and the last time was not.
+	// (RFC 4120 §5.5.1), so never reuse a timestamp, even after a large
+	// backwards step. A peer can still reject a clock outside its skew limit.
 	now = now.UTC().Truncate(time.Microsecond)
-	if ahead := m.last.Sub(now); ahead >= 0 && ahead < time.Minute {
+	if !now.After(m.last) {
 		now = m.last.Add(time.Microsecond)
 	}
 	m.last = now

@@ -205,7 +205,7 @@ func TestForwardTunnelTLSHalfCloseTimeoutClosesBothDirections(t *testing.T) {
 				}
 				select {
 				case <-tunnelDone:
-				case <-time.After(2 * timeout):
+				case <-time.After(timeout + lingerTimeout + time.Second):
 					t.Fatal("TLS half-close timeout kept tunnel alive with reverse traffic")
 				}
 				if !transport.writeClosed.Load() {

@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -34,6 +35,32 @@ import (
 
 // Faults that -fault can plant, and the rule that each breaks.
 var faults = map[string]string{
+	"log-as-type":         "LIBRARY: logs the login encryption type but hides the empty service list",
+	"log-remote-type":     "LIBRARY: reports only a KDC type error for an empty service list",
+	"silent-types":        "LIBRARY: omits the local report for an empty service list",
+	"repeat-config-login": "LIBRARY: repeats the login on an empty service list",
+	"accept-invalid":      "LIBRARY: accepts any certificate",
+	"dns-only":            "LIBRARY: requires a DNS SAN for IP addresses",
+	"exact-san":           "LIBRARY: requires an exact DNS SAN even for a wildcard",
+	"extend-roots":        "LIBRARY: adds the bundle to the default roots",
+	"first-kdc":           "LIBRARY: abandons the list on a connection failure",
+	"first-root":          "LIBRARY: loads only the first CA",
+	"ignore-as-list":      "LIBRARY: falls back to AES256 on an empty AS list",
+	"ignore-map":          "LIBRARY: asks the login realm for every service",
+	"ignore-skew":         "LIBRARY: ignores the configured KDC tolerance",
+	"ignore-tgs-list":     "LIBRARY: falls back to AES256 on an empty TGS list",
+	"ip-sni":              "LIBRARY: sends a name for an IP address",
+	"name-first":          "LIBRARY: tries only the first address",
+	"name-literal":        "LIBRARY: requires a numeric host",
+	"name-relative":       "LIBRARY: strips the final dot",
+	"name-search":         "LIBRARY: forces an absolute lookup",
+	"name-v4":             "LIBRARY: dials IPv4 only",
+	"no-sni":              "LIBRARY: omits SNI for a DNS host",
+	"reject-chain":        "LIBRARY: rejects intermediate certificates",
+	"suffix-first":        "LIBRARY: takes a suffix over the exact mapping",
+	"wide-as":             "LIBRARY: adds AES128 to the AS list",
+	"wide-tgs":            "LIBRARY: adds AES128 to the TGS list",
+
 	"close-error":  "HTTP-14: closes after every local refusal",
 	"first-fin":    "TUNNEL-14: closes both connections on the first end of sending",
 	"lose-held":    "TUNNEL-15: discards what it holds when a side aborts",
@@ -128,7 +155,7 @@ const (
 type config struct {
 	addr, allow, proxy, noproxy, ports, ca, fault, variant string
 
-	useTLS                          bool
+	useTLS, insecure                bool
 	dial, response, idle, drainTime time.Duration
 	setup                           time.Duration
 	maxConns                        int
@@ -157,6 +184,7 @@ func main() {
 	fs.StringVar(&c.noproxy, "noproxy", "", "")
 	fs.StringVar(&c.ports, "connect-ports", "443", "")
 	fs.StringVar(&c.ca, "upstream-ca", "", "")
+	fs.BoolVar(&c.insecure, "upstream-tls-insecure", false, "")
 	fs.BoolVar(&c.useTLS, "upstream-tls", false, "")
 	fs.DurationVar(&c.dial, "dial-timeout", 30*time.Second, "")
 	fs.DurationVar(&c.response, "response-timeout", 5*time.Minute, "")
@@ -226,15 +254,49 @@ func main() {
 		s.slots = make(chan struct{}, c.maxConns+q)
 	}
 	if c.useTLS {
-		pem, err := os.ReadFile(c.ca)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		pool := x509.NewCertPool()
-		pool.AppendCertsFromPEM(pem)
 		host, _, _ := net.SplitHostPort(c.proxy)
-		s.tls = &tls.Config{RootCAs: pool, ServerName: host}
+		s.tls = &tls.Config{ServerName: host, InsecureSkipVerify: c.insecure || c.fault == "accept-invalid"}
+		if c.ca != "" {
+			data, err := os.ReadFile(c.ca)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			pool := x509.NewCertPool()
+			if c.fault == "extend-roots" {
+				pool, _ = x509.SystemCertPool()
+			}
+			if c.fault == "first-root" {
+				b, _ := pem.Decode(data)
+				if b != nil {
+					data = pem.EncodeToMemory(b)
+				}
+			}
+			if !pool.AppendCertsFromPEM(data) {
+				fmt.Fprintln(os.Stderr, "no CA certificate")
+				os.Exit(1)
+			}
+			s.tls.RootCAs = pool
+		}
+		switch c.fault {
+		case "no-sni":
+			s.tls.ServerName = ""
+			s.tls.InsecureSkipVerify = true
+		case "ip-sni":
+			if net.ParseIP(host) != nil {
+				s.tls.ServerName = "proxy.test"
+				s.tls.InsecureSkipVerify = true
+			}
+		case "reject-chain", "exact-san", "dns-only":
+			s.tls.VerifyConnection = func(cs tls.ConnectionState) error {
+				if c.fault == "reject-chain" && len(cs.PeerCertificates) > 1 ||
+					c.fault == "exact-san" && !slices.Contains(cs.PeerCertificates[0].DNSNames, host) ||
+					c.fault == "dns-only" && net.ParseIP(host) != nil {
+					return errors.New("rejected server identity")
+				}
+				return nil
+			}
+		}
 	}
 	ln, err := net.Listen("tcp", c.addr)
 	if err != nil {
@@ -999,7 +1061,30 @@ func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 	x.enter("connection_timeout")
 	started := time.Now()
 	d := net.Dialer{Timeout: limit, Cancel: x.halt} //nolint:staticcheck // the shortest way to cancel here
-	c, err := d.Dial("tcp", address)
+	if x.s.variant == "dial-first" {
+		// A sequential implementation is legal. Split the dial deadline
+		// between addresses instead of racing the two families.
+		d.FallbackDelay = -1
+	}
+	network := "tcp"
+	host, port, _ := net.SplitHostPort(address)
+	if net.ParseIP(host) == nil {
+		switch x.s.fault {
+		case "name-literal":
+			return nil, "dns_error"
+		case "name-search":
+			address = net.JoinHostPort(host+".", port)
+		case "name-relative":
+			address = net.JoinHostPort(strings.TrimSuffix(host, "."), port)
+		case "name-first":
+			if ips, e := net.LookupHost(host); e == nil && len(ips) > 0 {
+				address = net.JoinHostPort(ips[0], port)
+			}
+		case "name-v4":
+			network = "tcp4"
+		}
+	}
+	c, err := d.Dial(network, address)
 	select {
 	case <-x.halt:
 		if err == nil {

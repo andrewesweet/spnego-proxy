@@ -5,6 +5,8 @@ published standards and from the product's purpose, never from the source code o
 implementation. The models in this directory are written from the rules, and the tests of
 all three ports are generated from the models.
 
+See [library behaviour](rules/library.md) for the rules added in contract v2.3.
+
 The rules in `rules/` are drafts until a second reader has challenged them.
 
 ## Where a rule may come from

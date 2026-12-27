@@ -26,6 +26,14 @@
     }
   ],
   "native": {
+    "FEAT-RULE-49": {
+      "run": "go test -count=1 -v -run '^(TestKDCDiscoveryWithScriptedResolver|TestKDCDiscoverySharesAttemptDeadline|TestSendKDCProofFreeFailsOverFromSilentServer)$' ./internal/proxy",
+      "expect": [
+        "--- PASS: TestKDCDiscoveryWithScriptedResolver ",
+        "--- PASS: TestKDCDiscoverySharesAttemptDeadline ",
+        "--- PASS: TestSendKDCProofFreeFailsOverFromSilentServer "
+      ]
+    },
     "FEAT-AUTH-2.native": {
       "run": "go test -count=1 -v -run '^(TestA3_RFC9209_ProxyStatusOnProxyInternalError|TestGokrb5TokenProviderReadFailureLogsExcludeCredentialPath|TestGokrb5TokenProviderWrongPassword|TestGokrb5TokenProviderWrongRealm)$' . ./internal/proxy",
       "expect": [
@@ -111,6 +119,64 @@
         "--- PASS: TestIPAllowed ",
         "--- PASS: TestIPAllowedEmptyList ",
         "--- PASS: FuzzIPAllowlistChain "
+      ]
+    },
+    "STD-N1": {
+      "run": "go test -count=1 -v -run '^(TestN2_EarlyData_ForwardedToUpstream)$' ./internal/proxy",
+      "expect": [
+        "--- PASS: TestN2_EarlyData_ForwardedToUpstream "
+      ]
+    },
+    "FEAT-AUTH-3.native": {
+      "run": "go test -count=1 -v -run '^(TestNormalizeSPN|TestNewGokrb5TokenProviderNormalizesExplicitSPN)$' ./internal/proxy",
+      "expect": [
+        "--- PASS: TestNormalizeSPN ",
+        "--- PASS: TestNewGokrb5TokenProviderNormalizesExplicitSPN "
+      ]
+    },
+    "FEAT-AUTH-7.native": {
+      "run": "go test -count=1 -v -run '^(TestIsPasswordRejection|TestGokrb5TokenProviderRecoversAfterClockSkew|TestCircuitBreakerWithRealProvider)$' ./internal/proxy",
+      "expect": [
+        "--- PASS: TestIsPasswordRejection ",
+        "--- PASS: TestGokrb5TokenProviderRecoversAfterClockSkew ",
+        "--- PASS: TestCircuitBreakerWithRealProvider "
+      ]
+    },
+    "FEAT-AUTH-9": {
+      "run": "go test -count=1 -v -run '^(TestGokrb5TokenProviderCloseStopsAcquisition|TestGokrb5TokenProviderCloseIsIdempotent|TestGokrb5TokenProviderCloseZeroesTypedPassword|TestCloseDropsHeldTickets)$' ./internal/proxy",
+      "expect": [
+        "--- PASS: TestGokrb5TokenProviderCloseStopsAcquisition ",
+        "--- PASS: TestGokrb5TokenProviderCloseIsIdempotent ",
+        "--- PASS: TestGokrb5TokenProviderCloseZeroesTypedPassword ",
+        "--- PASS: TestCloseDropsHeldTickets "
+      ]
+    },
+    "FEAT-TUNNEL-3": {
+      "run": "go test -count=1 -v -run '^(TestTunnelBufferedWriteBatchesPayload|TestTunnelDisabledTimeoutPreservesOptimizedCopy)$' ./internal/proxy",
+      "expect": [
+        "--- PASS: TestTunnelBufferedWriteBatchesPayload ",
+        "--- PASS: TestTunnelDisabledTimeoutPreservesOptimizedCopy "
+      ]
+    },
+    "FEAT-TLS-3.native": {
+      "run": "go test -count=1 -v -run '^(TestTunnelTLSRecordProgressAfterHalfClose|TestForwardTunnelTLSHalfCloseTimeoutClosesBothDirections|TestTunnelBufferedWritePreservesTLSRecordWithTransportProgress)$' ./internal/proxy",
+      "expect": [
+        "--- PASS: TestTunnelTLSRecordProgressAfterHalfClose ",
+        "--- PASS: TestForwardTunnelTLSHalfCloseTimeoutClosesBothDirections ",
+        "--- PASS: TestTunnelBufferedWritePreservesTLSRecordWithTransportProgress "
+      ]
+    },
+    "FEAT-ERRORS-4": {
+      "run": "go test -count=1 -v -run '^(TestA3_RFC9209_ProxyStatusOnProxyInternalError)$' ./internal/proxy",
+      "expect": [
+        "--- PASS: TestA3_RFC9209_ProxyStatusOnProxyInternalError "
+      ]
+    },
+    "FEAT-AUTH-5": {
+      "run": "go test -count=1 -v -run '^(TestGetPasswordReadsFromTerminal|TestGetPasswordReturnsErrorForNonTerminalStdin)$' ./internal/proxy",
+      "expect": [
+        "--- PASS: TestGetPasswordReadsFromTerminal ",
+        "--- PASS: TestGetPasswordReturnsErrorForNonTerminalStdin "
       ]
     }
   }

@@ -2,24 +2,23 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/jcmturner/gokrb5/v8/client"
 	"github.com/jcmturner/gokrb5/v8/config"
-	"github.com/jcmturner/gokrb5/v8/credentials"
+	"github.com/jcmturner/gokrb5/v8/iana/errorcode"
 	"github.com/jcmturner/gokrb5/v8/messages"
-	"github.com/jcmturner/gokrb5/v8/spnego"
 	"golang.org/x/term"
 )
 
@@ -32,37 +31,33 @@ const passwordRejectWarnInterval = 5 * time.Minute
 // isPasswordRejection reports whether err is the KDC rejecting the configured
 // password, as opposed to a transient failure such as an unreachable KDC.
 func isPasswordRejection(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "KDC_ERR_PREAUTH_FAILED")
+	var problem messages.KRBError
+	return errors.As(err, &problem) && problem.ErrorCode == errorcode.KDC_ERR_PREAUTH_FAILED
 }
 
 // Gokrb5TokenProvider uses the pure-Go gokrb5 library for SPNEGO token acquisition.
 // This is the fallback path used on non-macOS platforms or when -user is specified.
 //
-// The provider keeps a ticket-cache client between acquisitions and reuses it
-// while its TGT has lifetime left, so a valid TGT costs no password login. When
-// the TGT is missing or near expiry, the password login runs inside GetToken;
-// the password client never outlives that call. The ticket-cache client holds
-// no password and starts no renewal goroutine. Go does not provide primitives
-// to scrub string-backed memory, so the library's password string cannot be
-// reliably zeroed and may remain in memory after the call. Use a keytab where
-// this is a concern.
+// A single request-driven attempt obtains tickets for all waiting clients.
+// A usable service ticket remains available throughout a refresh. The client
+// used to verify a login holds password strings that Go cannot reliably erase.
 type Gokrb5TokenProvider struct {
 	// Construction inputs for replacing a missing or near-expiry cached TGT.
 	user         string
 	realm        string
 	cfg          *config.Config
+	resolver     *net.Resolver // nil uses Go's default resolver
 	spn          string
 	passwordFile string
 	settings     []func(*client.Settings)
 
-	mu sync.Mutex
-	// ticketClient caches the TGT and service tickets between acquisitions. It
-	// is reused while ticketRefreshAt is in the future; past that point the next
-	// acquisition logs in again and replaces it. It holds no password and runs
-	// no renewal goroutine, so reusing it cannot log in outside GetToken.
-	ticketClient    *client.Client
-	ticketRefreshAt time.Time
-	mint            *tokenMint // makes tokens for the current service ticket
+	mu         sync.Mutex
+	guard      ticketGuard
+	flight     *ticketAttempt
+	tgt        *heldTicket
+	service    *serviceTicket
+	generation uint64
+	lastAuth   time.Time // high-water mark across ticket replacements
 	// stdinPassword holds the password when it was typed at a terminal
 	// (-password-file omitted): there is no file to re-read, so the provider
 	// keeps it for the lifetime of the process.
@@ -74,6 +69,7 @@ type Gokrb5TokenProvider struct {
 	// per-provider key prevents offline guessing from the fingerprint alone;
 	// this is a transient change detector, not a stored password verifier.
 	passwordRejected    bool
+	correctionLogged    bool
 	fingerprintKey      [sha256.Size]byte
 	rejectedFingerprint [sha256.Size]byte
 	rejectWarnTicker    *time.Ticker
@@ -162,6 +158,7 @@ func NewGokrb5TokenProvider(user, realm, cfgFile, passwordFile, proxy, explicitS
 		spn:          spnVal,
 		passwordFile: passwordFile,
 		settings:     settings,
+		guard:        ticketGuard{threshold: CBConsecutiveFailures, cooldown: CBTimeout, limit: 4, pause: 17 * time.Minute},
 	}
 	_, _ = rand.Read(p.fingerprintKey[:]) // Always fills the buffer and returns a nil error (Go 1.24+).
 	if passwordFile == "" {
@@ -185,121 +182,15 @@ func (p *Gokrb5TokenProvider) readPassword() ([]byte, error) {
 	return getPassword(p.passwordFile)
 }
 
-// GetToken acquires a SPNEGO credential and initializes a security context
-// via gokrb5, returning the base64-encoded SPNEGO token. It is safe for
-// concurrent use.
+// SetPasswordLimits configures the account guard before serving clients.
+func (p *Gokrb5TokenProvider) SetPasswordLimits(limit uint32, pause time.Duration) {
+	p.guard.limit, p.guard.pause = limit, pause
+}
+
+// GetToken makes a new authenticator, sharing a ticket acquisition if necessary.
 func (p *Gokrb5TokenProvider) GetToken() (string, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if p.closed {
-		return "", &CredentialError{authError{msg: "token provider is closed"}}
-	}
-	if err := p.checkPasswordRejected(); err != nil {
-		return "", err
-	}
-
-	krbClient, err := p.ticketGrantingClient()
-	if err != nil {
-		return "", err
-	}
-	ticket, key, err := krbClient.GetServiceTicket(p.spn)
-	if err != nil {
-		return "", &NegotiationError{authError{msg: fmt.Sprintf("could not initialize context: %v", err), cause: err}}
-	}
-	if len(ticket.EncPart.Cipher) > 0 {
-		if p.mint == nil || p.mint.ticket != &ticket.EncPart.Cipher[0] {
-			p.mint = newTokenMint(krbClient, ticket, key)
-		}
-		if p.mint != nil {
-			token, err := p.mint.token(time.Now())
-			if err != nil {
-				return "", &NegotiationError{authError{msg: fmt.Sprintf("could not make a token: %v", err), cause: err}}
-			}
-			return token, nil
-		}
-	}
-	spnegoClient := spnego.SPNEGOClient(krbClient, p.spn)
-	token, err := spnegoClient.InitSecContext()
-	if err != nil {
-		return "", &NegotiationError{authError{msg: fmt.Sprintf("could not initialize context: %v", err), cause: err}}
-	}
-	b, err := token.Marshal()
-	if err != nil {
-		return "", &NegotiationError{authError{msg: fmt.Sprintf("could not marshal SPNEGO token: %v", err), cause: err}}
-	}
-	return base64.StdEncoding.EncodeToString(b), nil
-}
-
-// ticketGrantingClient returns a client that mints service tickets without a
-// password login. A cached client is reused while its TGT has lifetime left;
-// otherwise the password login runs here, inside GetToken, where the circuit
-// breaker counts it.
-func (p *Gokrb5TokenProvider) ticketGrantingClient() (*client.Client, error) {
-	if p.ticketClient != nil && time.Now().Before(p.ticketRefreshAt) {
-		return p.ticketClient, nil
-	}
-	passwd, err := p.readPassword()
-	if err != nil {
-		return nil, &CredentialError{authError{msg: "failed to get password: check password input and file permissions"}}
-	}
-	fingerprint := p.passwordFingerprint(passwd)
-	krbClient, refreshAt, err := p.acquireCredential(passwd)
-	if err != nil {
-		if isPasswordRejection(err) {
-			p.rejectPassword(fingerprint)
-		}
-		return nil, &CredentialError{authError{msg: fmt.Sprintf("could not acquire client credential: %v", err), cause: err}}
-	}
-	if p.ticketClient != nil {
-		p.ticketClient.Destroy()
-	}
-	p.ticketClient = krbClient
-	p.ticketRefreshAt = refreshAt
-	return krbClient, nil
-}
-
-// acquireCredential uses ASExchange directly because Login starts automatic
-// renewal, which can retry password logins outside the counted token path.
-// The returned client has only cached tickets, so service-ticket acquisition
-// cannot fall back to a password login, even if the TGT expires during the call.
-// The returned deadline is when the cached TGT should be replaced.
-func (p *Gokrb5TokenProvider) acquireCredential(passwd []byte) (*client.Client, time.Time, error) {
-	passwordClient := client.NewWithPassword(p.user, p.realm, string(passwd), p.cfg, p.settings...)
-	clear(passwd)
-	defer passwordClient.Destroy()
-	req, err := messages.NewASReqForTGT(passwordClient.Credentials.Domain(), p.cfg, passwordClient.Credentials.CName())
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	rep, err := passwordClient.ASExchange(passwordClient.Credentials.Domain(), req, 0)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	ticket, err := rep.Ticket.Marshal()
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	cache := new(credentials.CCache)
-	cache.DefaultPrincipal.Realm = rep.CRealm
-	cache.DefaultPrincipal.PrincipalName = rep.CName
-	entry := &credentials.Credential{
-		Key:       rep.DecryptedEncPart.Key,
-		AuthTime:  rep.DecryptedEncPart.AuthTime,
-		StartTime: rep.DecryptedEncPart.StartTime,
-		EndTime:   rep.DecryptedEncPart.EndTime,
-		RenewTill: rep.DecryptedEncPart.RenewTill,
-		Ticket:    ticket,
-	}
-	entry.Client = cache.DefaultPrincipal
-	entry.Server.Realm = rep.Ticket.Realm
-	entry.Server.PrincipalName = rep.Ticket.SName
-	cache.Credentials = []*credentials.Credential{entry}
-	krbClient, err := client.NewFromCCache(cache, p.cfg, p.settings...)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	return krbClient, tgtRefreshDeadline(rep.DecryptedEncPart), nil
+	g, err := p.grant(context.Background(), nil)
+	return g.token, err
 }
 
 // tgtRefreshDeadline is when a cached TGT should be replaced: 5/6 through its
@@ -326,6 +217,7 @@ func (p *Gokrb5TokenProvider) passwordFingerprint(passwd []byte) [sha256.Size]by
 // effective password changes.
 func (p *Gokrb5TokenProvider) rejectPassword(fingerprint [sha256.Size]byte) {
 	p.passwordRejected = true
+	p.correctionLogged = false
 	p.rejectedFingerprint = fingerprint
 	p.warnPasswordRejected()
 	if p.rejectWarnTicker != nil {
@@ -351,8 +243,7 @@ func (p *Gokrb5TokenProvider) repeatPasswordRejectionWarnings(ticker *time.Ticke
 		case <-ticker.C:
 			p.mu.Lock()
 			if !p.closed && p.passwordRejected {
-				_ = p.checkPasswordRejected()
-				if p.passwordRejected {
+				if p.checkPasswordRejected() != nil {
 					p.warnPasswordRejected()
 				}
 			}
@@ -378,9 +269,11 @@ func (p *Gokrb5TokenProvider) checkPasswordRejected() error {
 	fingerprint := p.passwordFingerprint(passwd)
 	clear(passwd)
 	if fingerprint != p.rejectedFingerprint {
-		p.passwordRejected = false
-		p.rejectWarnTicker.Stop()
-		slog.Info("password changed; resuming Kerberos logins", "password_source", p.passwordSource())
+		// A file edit does not erase the mark. The old value may return.
+		if !p.correctionLogged {
+			slog.Info("password changed; resuming Kerberos logins", "password_source", p.passwordSource())
+			p.correctionLogged = true
+		}
 		return nil
 	}
 	return &CredentialError{authError{
@@ -403,11 +296,10 @@ func (p *Gokrb5TokenProvider) Close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.closed = true
-	if p.ticketClient != nil {
-		p.ticketClient.Destroy()
-		p.ticketClient = nil
+	if p.flight != nil {
+		p.flight.cancel()
 	}
-	p.mint = nil
+	p.tgt, p.service = nil, nil
 	if p.rejectWarnTicker != nil {
 		p.rejectWarnTicker.Stop()
 		close(p.rejectWarnStop)

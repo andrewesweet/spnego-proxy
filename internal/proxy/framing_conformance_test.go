@@ -332,13 +332,7 @@ func TestE1_RFC9112_TEAndCLRequestClosesConnection(t *testing.T) {
 			if err != nil {
 				t.Fatalf("connection stayed open: %v", err)
 			}
-			if n := strings.Count(string(got), "HTTP/1.1 200"); n != 1 {
-				t.Errorf("client read %d responses, want 1: %q", n, got)
-			}
-			first := singleTestRequest(t, reqs, "the server")
-			if first.URL.Path != "/first" || first.Header.Get(headerContentLength) != "" {
-				t.Errorf("server read %s with Content-Length %q, want /first without one", first.URL.Path, first.Header.Get(headerContentLength))
-			}
+			assertExactProxyError(t, got, http.StatusBadRequest, badRequestProxyStatus, "181", badRequestBody)
 			assertNoMoreRequests(t, reqs, "the server")
 		})
 	}

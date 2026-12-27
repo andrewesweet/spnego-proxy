@@ -25,7 +25,7 @@ func TestErrorForHeadHasNoBody(t *testing.T) {
 				if _, err := fmt.Fprintf(conn, "%s http://%s/ HTTP/1.1\r\nHost: %s\r\n%s\r\n", method, bad, bad, extra); err != nil {
 					t.Fatalf("write request: %v", err)
 				}
-				answers[method] = string(readAllUntilClose(t, conn))
+				answers[method] = string(readOneRawResponse(t, bufio.NewReader(conn), method))
 			}
 			head, body, _ := strings.Cut(answers["GET"], "\r\n\r\n")
 			if body == "" || !strings.Contains(head, "Proxy-Status: ") {

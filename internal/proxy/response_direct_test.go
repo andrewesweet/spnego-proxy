@@ -17,7 +17,7 @@ func TestE2E6_MalformedResponseIs502OnBothRoutes(t *testing.T) {
 		{"invalid Content-Length", "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nbody", errInvalidContentLength.body()},
 		{"differing Content-Length", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nbody", errInvalidContentLength.body()},
 		{"space inside a name", "HTTP/1.1 200 OK\r\nX Evil: v\r\nContent-Length: 9\r\n\r\nstalls", errMalformedResponseHeader.body()},
-		{"control octet", "HTTP/1.1 200 OK\r\nX-Evil: a\x07b\r\nContent-Length: 0\r\n\r\n", errUnparseableResponse.body()},
+		{"control octet", "HTTP/1.1 200 OK\r\nX-Evil: a\x07b\r\nContent-Length: 0\r\n\r\n", errMalformedResponseHeader.body()},
 	}
 	for _, tc := range tests {
 		for _, path := range interimPaths {
@@ -31,11 +31,15 @@ func TestE2E6_MalformedResponseIs502OnBothRoutes(t *testing.T) {
 				}
 				defer func() { _ = resp.Body.Close() }()
 				assertProxyStatus(t, resp, http.StatusBadGateway, errorTypeHTTPProtocolError)
-				if body, err := io.ReadAll(resp.Body); err != nil || string(body) != tc.wantBody {
-					t.Errorf("body = %q, %v; want %q", body, err, tc.wantBody)
+				want := tc.wantBody
+				if path.direct && tc.name == "not HTTP" {
+					want = strings.ReplaceAll(want, "upstream proxy", "target")
 				}
-				if rest, err := io.ReadAll(br); err != nil || len(rest) != 0 {
-					t.Errorf("after the error the client read %q, %v; want EOF", rest, err)
+				if body, err := io.ReadAll(resp.Body); err != nil || string(body) != want {
+					t.Errorf("body = %q, %v; want %q", body, err, want)
+				}
+				if resp.Close {
+					t.Error("the local error announced a close; a complete request must keep the connection reusable under HTTP-14")
 				}
 			})
 		}

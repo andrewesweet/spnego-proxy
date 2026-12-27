@@ -13,6 +13,8 @@ import (
 // It takes a buffer only once the source has bytes, so an idle tunnel holds
 // none, and it sets a deadline only when it has to wait.
 type socketCopier struct {
+	sent           int64
+	writing        bool
 	dst, src       *net.TCPConn
 	dstRaw, srcRaw syscall.RawConn
 	clock          *tunnelClock
@@ -74,6 +76,9 @@ func (c *socketCopier) copy() error {
 	}
 	armed := false
 	for {
+		if c.clock.stopped.Load() {
+			return net.ErrClosed
+		}
 		if !armed {
 			remaining := c.clock.remaining()
 			if remaining <= 0 {
@@ -115,7 +120,9 @@ func (c *socketCopier) step() (int, error) {
 	n := c.n
 	c.bulk = n == len(*c.buf) && !c.noPipe
 	c.clock.touch()
+	c.writing = true
 	err := c.flush()
+	c.writing = err != nil
 	copyBufPool.Put(c.buf)
 	c.buf = nil
 	if err == nil {
@@ -139,6 +146,7 @@ func (c *socketCopier) splice() (int, error) {
 	}
 	c.bulk = n >= spliceWorthwhile
 	c.clock.touch()
+	c.writing = true
 	for c.splicer.held > 0 {
 		c.splicer.mayWait = c.mayWait
 		given, err := c.splicer.give()
@@ -149,6 +157,7 @@ func (c *socketCopier) splice() (int, error) {
 			return 0, err
 		}
 	}
+	c.writing = false
 	return n, nil
 }
 
@@ -157,6 +166,7 @@ func (c *socketCopier) holdsPipe() bool { return c.splicer != nil && c.splicer.h
 // wrote records that the destination took n bytes. If it took none, the next
 // write waits, and the peer has the whole idle timeout to take something.
 func (c *socketCopier) wrote(n int) error {
+	c.sent += int64(n)
 	var deadline time.Time
 	switch {
 	case n == 0:

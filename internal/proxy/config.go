@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net"
@@ -56,6 +57,8 @@ type ForwardingConfig struct {
 
 // Config groups the non-connection parameters for handleClient.
 type Config struct {
+	tunnels     *sync.RWMutex   // joins committed tunnels at the drain deadline
+	force       context.Context // cancelled only at the drain deadline
 	Upstream    string
 	Provider    TokenProvider
 	Pseudonym   string
@@ -66,12 +69,15 @@ type Config struct {
 	// ResponseTimeout limits each wait for the next bytes of a response from
 	// the upstream proxy or a direct target; 0 or less means no limit.
 	ResponseTimeout time.Duration
-	MaxConns        int // concurrent client connections; 0 or less means no limit
-	ConnectPorts    []string
-	AllowedIPs      []*net.IPNet
-	NoProxy         *NoProxyMatcher
-	Forwarding      ForwardingConfig
-	UpstreamTLS     UpstreamTLSConfig
+	// TunnelSetupTimeout limits setting up a tunnel from the admission of a
+	// CONNECT to its outcome; 0 or less means no limit.
+	TunnelSetupTimeout time.Duration
+	MaxConns           int // concurrent client connections; 0 or less means no limit
+	ConnectPorts       []string
+	AllowedIPs         []*net.IPNet
+	NoProxy            *NoProxyMatcher
+	Forwarding         ForwardingConfig
+	UpstreamTLS        UpstreamTLSConfig
 }
 
 // TokenProvider acquires SPNEGO tokens for proxy authentication.
@@ -142,7 +148,9 @@ func ipAllowed(ip net.IP, allowList []*net.IPNet) bool {
 // connectPortAllowed reports whether port is in the allowed set.
 // An empty allowedPorts slice means all ports are permitted.
 func connectPortAllowed(port string, allowedPorts []string) bool {
-	return len(allowedPorts) == 0 || slices.ContainsFunc(allowedPorts, func(p string) bool { return p == ConnectPortWildcard || p == port })
+	return len(allowedPorts) == 0 || slices.ContainsFunc(allowedPorts, func(p string) bool {
+		return p == ConnectPortWildcard || strings.TrimLeft(p, "0") == strings.TrimLeft(port, "0")
+	})
 }
 
 // connectTargetPort returns the port of a CONNECT request target. It reports
@@ -151,7 +159,7 @@ func connectPortAllowed(port string, allowedPorts []string) bool {
 // be rejected.
 func connectTargetPort(target string) (port string, ok bool) {
 	host, port, err := net.SplitHostPort(target)
-	if err != nil || host == "" || strings.ContainsAny(host, "@/?#") {
+	if err != nil || host == "" || !isValidHost(target) {
 		return "", false
 	}
 	n, err := strconv.ParseUint(port, 10, 16)
