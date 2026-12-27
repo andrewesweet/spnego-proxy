@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"io"
 	"strings"
 	"testing"
 )
@@ -47,5 +48,27 @@ func TestRequestTargetLogs(t *testing.T) {
 				t.Errorf("missing diagnostic %q", tc.want)
 			}
 		})
+	}
+}
+
+func TestInvalidRequestTargetForms(t *testing.T) {
+	for _, method := range []string{"GET", "TRACE", "OPTIONS"} {
+		for _, target := range []string{"http:u:marker@host/", "u:marker@host", "http:///u:marker@host/", "http:/path", "http:opaque", "http://", "http://:8080/", "*"} {
+			if method == "OPTIONS" && target == "*" {
+				continue
+			}
+			t.Run(method+" "+target, func(t *testing.T) {
+				logs := captureSlog(t)
+				resp, requests := proxyRawRoundTrip(t, method+" "+target+" HTTP/1.1\r\nHost: example.test\r\nMax-Forwards: 0\r\nConnection: close\r\n\r\n")
+				defer func() { _ = resp.Body.Close() }()
+				body, err := io.ReadAll(resp.Body)
+				if err != nil || string(body) != badRequestBody || resp.StatusCode != 400 || resp.Header.Get("Proxy-Status") != badRequestProxyStatus || len(requests) != 0 {
+					t.Errorf("want generic 400, got %d, forwarded %d, read error %v", resp.StatusCode, len(requests), err)
+				}
+				if strings.Contains(logs.String(), "marker") {
+					t.Error("invalid target appeared in log")
+				}
+			})
+		}
 	}
 }
