@@ -68,7 +68,8 @@ type serviceTicket struct {
 	mint       *tokenMint
 }
 
-func (p *Gokrb5TokenProvider) makeGrant(ticket *serviceTicket, waited bool) (tokenGrant, error) {
+func (p *Gokrb5TokenProvider) makeGrant(ticket *serviceTicket, waited bool) (_ tokenGrant, err error) {
+	defer recoverKDCReply(&err)
 	g := tokenGrant{generation: ticket.generation, waited: waited}
 	if ticket.mint != nil {
 		ticket.mint.last = p.lastAuth
