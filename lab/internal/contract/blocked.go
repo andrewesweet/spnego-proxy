@@ -206,7 +206,12 @@ func (r *tunnelRig) openOn(conn net.Conn, target string, extra ...string) (*tunn
 	}
 }
 
-const trickleEvery = 100 * time.Millisecond
+const (
+	trickleEvery = 100 * time.Millisecond
+	// mostHeld is 16 MiB, which spec/DIFFERENCES.md allows a proxy to hold, and
+	// 12 MiB for the kernel's buffers. More breaks TUNNEL-13.
+	mostHeld = 28 << 20
+)
 
 // trickled is one chunk of the trickle. The proxy got it between the two times
 // or later.
@@ -258,9 +263,10 @@ func block(name string, opened time.Time, taker, giver *tunnelEnd) (*blockedTunn
 			_ = giver.conn.SetWriteDeadline(time.Now().Add(700 * time.Millisecond))
 			n, err := giver.conn.Write(chunk)
 			b.given += int64(n)
-			if n == 0 && isRuleTimeout(err) {
-				err = nil // everything on the way is full
-			} else if err == nil || isRuleTimeout(err) {
+			switch {
+			case n == 0 && isRuleTimeout(err), b.given > mostHeld+64<<20:
+				err = nil // everything on the way is full, or there is no bound
+			case err == nil || isRuleTimeout(err):
 				continue
 			}
 			_ = giver.conn.SetWriteDeadline(time.Time{})
@@ -332,10 +338,12 @@ func (b *blockedTunnel) full() error {
 	select {
 	case err := <-b.flood:
 		b.flood <- err
-		if err != nil {
-			return fmt.Errorf("%s: the flood broke off: %w", b.name, err)
-		}
-		if b.given+b.buffered <= b.passed {
+		switch held := b.given - b.passed; {
+		case held > mostHeld:
+			return fmt.Errorf("%s: the proxy took %d bytes that found no room, without a bound", b.name, held)
+		case err != nil:
+			return notMeasured("%s: the tunnel ended before the flood had filled everything: %w", b.name, err)
+		case held <= 0:
 			return notMeasured("%s: the proxy held nothing", b.name)
 		}
 		return nil
@@ -367,6 +375,9 @@ func (b *blockedTunnel) judgeCut(T time.Duration) error {
 	if err != nil {
 		return err
 	}
+	if b.takerGone && b.takerEnd.Before(early) {
+		return fmt.Errorf("%s: it was reset %s after its last byte, with T=%s", b.name, b.takerEnd.Sub(b.moved).Round(time.Millisecond), T)
+	}
 	if n < len(b.trickle) && b.trickle[n].after.Before(early) {
 		return fmt.Errorf("%s: the tunnel was cut early: chunk %d of the trickle, sent %s after the last byte for the silent side, never arrived, with T=%s",
 			b.name, n, b.trickle[n].after.Sub(b.moved).Round(time.Millisecond), T)
@@ -386,8 +397,6 @@ func (b *blockedTunnel) judgeTakerReset(T time.Duration) error {
 		return fmt.Errorf("%s: the silent side was not reset within T+F+1s after its last byte", b.name)
 	case b.takerFIN:
 		return fmt.Errorf("%s: the silent side saw an ordinary end instead of a reset", b.name)
-	case b.takerEnd.Before(b.moved.Add(T - ptTol)):
-		return fmt.Errorf("%s: the silent side was reset %s after its last byte, with T=%s", b.name, b.takerEnd.Sub(b.moved).Round(time.Millisecond), T)
 	case b.unacked > 0 && b.takerEnd.Before(b.moved.Add(T+ptF-ptTol)):
 		return fmt.Errorf("%s: the silent side was reset %s after its last byte, before T+F, and %d bytes were not acknowledged",
 			b.name, b.takerEnd.Sub(b.moved).Round(time.Millisecond), b.unacked)

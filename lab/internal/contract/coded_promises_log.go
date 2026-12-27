@@ -180,6 +180,9 @@ func ptLogCaseMainReasons(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 			if err := b.watch(ctx, b.over(blockedT)); err != nil {
 				return err
 			}
+			if err := b.judgeCut(blockedT); err != nil {
+				return err
+			}
 			n, err := b.arrived()
 			if err != nil {
 				return err
