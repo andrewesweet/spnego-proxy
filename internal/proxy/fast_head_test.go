@@ -215,10 +215,10 @@ var otherRequests = []string{
 
 var plainConnectReplies = []string{
 	"HTTP/1.1 200 OK\r\n\r\n",
-	"HTTP/1.1 200 Connection established\r\nProxy-Agent: x\r\nDate: Sat, 26 Dec 2026 12:00:00 GMT\r\nConnection: close\r\n\r\nhello",
 }
 
 var otherConnectReplies = []string{
+	"HTTP/1.1 200 Connection established\r\nProxy-Agent: x\r\nDate: Sat, 26 Dec 2026 12:00:00 GMT\r\nConnection: close\r\n\r\nhello",
 	"HTTP/1.0 200 OK\r\n\r\n",
 	"HTTP/1.1 200\r\n\r\n",
 	"HTTP/1.1 204 No Content\r\n\r\n",

@@ -307,20 +307,13 @@ func appendFastConnectReply(dst, head []byte, pseudonym string) (out []byte, ok 
 	if !ok || !bytes.HasPrefix(line, []byte("HTTP/1.1 200 ")) || !valueBytes.containsAll(line) {
 		return dst, false
 	}
-	for {
-		if line, rest, ok = nextLine(rest); !ok {
-			return dst, false
-		}
-		if len(line) == 0 {
-			out = append(dst, "HTTP/1.1 200 OK"+crlf...)
-			return append(appendVia(out, pseudonym), crlf...), true
-		}
-		name, _, ok := cutField(line)
-		if !ok || equalFold(name, "Via") || equalFold(name, "Trailer") || equalFold(name, "Content-Length") ||
-			equalFold(name, "Transfer-Encoding") {
-			return dst, false
-		}
+	// A response with fields needs the general hop-by-hop filter. Only
+	// an empty field section can be replaced by Via alone.
+	if !bytes.Equal(rest, []byte(crlf)) {
+		return dst, false
 	}
+	out = append(dst, "HTTP/1.1 200 OK"+crlf...)
+	return append(appendVia(out, pseudonym), crlf...), true
 }
 
 // equalFold reports whether p is s in any case. s and p hold ASCII only.
