@@ -590,7 +590,13 @@ func (a *auth) renew(at *attempt) int64 {
 // serve asks for the service ticket.
 func (a *auth) serve(at *attempt) (*ticket, int64) {
 	if a.emptyService {
-		if a.fault != "silent-types" {
+		switch a.fault {
+		case "silent-types":
+		case "log-as-type":
+			a.log.Info("login ok: AS-REP etype=18")
+		case "log-remote-type":
+			a.log.Error("KDC has no support for encryption type while getting credentials")
+		default:
 			a.log.Error("no supported encryption type in default_tgs_enctypes")
 		}
 		if a.fault == "repeat-config-login" {

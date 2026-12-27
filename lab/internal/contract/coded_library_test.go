@@ -36,11 +36,17 @@ func TestLibraryTypeReport(t *testing.T) {
 		want bool
 	}{
 		{"KDC_ERR_ETYPE_NOSUPP KDC has no support for encryption type", false},
+		{"KDC has no support for encryption type while getting credentials", false},
+		{"KDC error 14: etype not supported", false},
+		{"login ok: AS-REP etype=18", false},
+		{"unsupported default_tgs_enctypes, KDC_ERR_ETYPE_NOSUPP", true},
+		{"unsupported default_tkt_enctypes", false},
+		{"default_tgs_enctypes = aes256", false},
 		{"circuit breaker open", false},
 		{"no supported encryption types", true},
-		{"no usable default_tkt_enctypes\nKDC_ERR_ETYPE_NOSUPP", true},
+		{"no usable default_tgs_enctypes\nKDC_ERR_ETYPE_NOSUPP", true},
 	} {
-		if localTypeReport(c.log) != c.want {
+		if localTypeReport(c.log, "empty-tgs-open") != c.want {
 			t.Errorf("diagnostic %q: want %t", c.log, c.want)
 		}
 	}

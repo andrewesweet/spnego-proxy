@@ -23,6 +23,9 @@ type KDCProxyOptions struct {
 	// DropProofAnswers lets the KDC process and log AS requests that carry a
 	// password proof, but withholds their replies from the client.
 	DropProofAnswers bool
+	// ResetProofAnswers closes TCP after the KDC processes a proof. UDP
+	// has no connection to reset, so the answer is simply withheld.
+	ResetProofAnswers bool
 	// DeclineRenewal answers a TGS request with the RENEW option by a KRB-ERROR
 	// KDC_ERR_POLICY (12) instead of forwarding it. It is not one of the errors
 	// that BREAKER-7 names for a TGT.
@@ -92,6 +95,12 @@ func (k *KDC) ScriptOn(port int, opts KDCProxyOptions) (*KDCProxy, error) {
 // HoldPort keeps a closed TCP port from everybody else, so that a connection to
 // it is refused. The port is bound, but nobody listens.
 func HoldPort(port int) (release func(), err error) {
+	return HoldLoopbackPort(port, 1)
+}
+
+// HoldLoopbackPort reserves the port for a refusal on a particular IPv4
+// loopback address, whose last octet is last.
+func HoldLoopbackPort(port int, last byte) (release func(), err error) {
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -101,7 +110,7 @@ func HoldPort(port int) (release func(), err error) {
 	// A process that the lab is starting has a copy of the old listener until it
 	// runs its own program.
 	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		err = syscall.Bind(fd, &syscall.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}})
+		err = syscall.Bind(fd, &syscall.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, last}})
 		if err == nil {
 			return sync.OnceFunc(func() { _ = syscall.Close(fd) }), nil
 		}
@@ -430,6 +439,10 @@ func (p *KDCProxy) handleTCP(c net.Conn) {
 			return
 		}
 		p.noteReply(body, reply, renew)
+		if p.opts.ResetProofAnswers && proof {
+			_ = c.(*net.TCPConn).SetLinger(0)
+			return
+		}
 		if p.dropProof.Load() && proof {
 			// The KDC has seen and answered the proof; the proxy does not.
 			continue
@@ -453,7 +466,7 @@ func (p *KDCProxy) handleUDP(pkt []byte, addr net.Addr) {
 		return
 	}
 	p.noteReply(pkt, reply, renew)
-	if p.dropProof.Load() && proof {
+	if (p.dropProof.Load() || p.opts.ResetProofAnswers) && proof {
 		return
 	}
 	_, _ = p.udp.WriteTo(reply, addr)

@@ -355,8 +355,16 @@
     "line-end": [
       "auth-password-file"
     ],
+    "log-as-type": [
+      "library-kdc-empty-tgs",
+      "library-kdc-empty-tgs-open"
+    ],
     "log-payload": [
       "rule-promise-tunnel-20-log-line"
+    ],
+    "log-remote-type": [
+      "library-kdc-empty-tgs",
+      "library-kdc-empty-tgs-open"
     ],
     "log-token": [
       "rule-promise-tunnel-20-log-line"
@@ -513,7 +521,8 @@
     "one-more-proof": [
       "rule-breaker-15-accepted-refund",
       "rule-breaker-15-alternating-pause",
-      "rule-breaker-15-lost-answers"
+      "rule-breaker-15-lost-answers",
+      "library-kdc-failover-budget"
     ],
     "other-target": [
       "b3-2-upstream-407-connect",

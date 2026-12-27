@@ -69,7 +69,7 @@ func init() {
 		"post-no-refresh":     "BREAKER-16: a 407 to another request causes no refresh",
 	})
 	maps.Copy(variants, map[string]string{
-		"dial-first":    "BREAKER-12: opens the upstream connection for a GET before obtaining a token",
+		"dial-first":    "BREAKER-12 and LIBRARY-8: dials before a GET token and tries addresses sequentially",
 		"proof-first":   "BREAKER-3, 4: sends its proof with the first AS request, and gives a silent KDC up after 350 ms",
 		"proof-copy":    "BREAKER-4, 15: sends its proof first, and a copy of it over TCP that it counts",
 		"quick-refresh": "BREAKER-3, 6: a refresh gives a silent KDC up after 75 ms",

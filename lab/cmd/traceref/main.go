@@ -35,6 +35,8 @@ import (
 
 // Faults that -fault can plant, and the rule that each breaks.
 var faults = map[string]string{
+	"log-as-type":         "LIBRARY: logs the login encryption type but hides the empty service list",
+	"log-remote-type":     "LIBRARY: reports only a KDC type error for an empty service list",
 	"silent-types":        "LIBRARY: omits the local report for an empty service list",
 	"repeat-config-login": "LIBRARY: repeats the login on an empty service list",
 	"accept-invalid":      "LIBRARY: accepts any certificate",
@@ -1059,6 +1061,11 @@ func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 	x.enter("connection_timeout")
 	started := time.Now()
 	d := net.Dialer{Timeout: limit, Cancel: x.halt} //nolint:staticcheck // the shortest way to cancel here
+	if x.s.variant == "dial-first" {
+		// A sequential implementation is legal. Split the dial deadline
+		// between addresses instead of racing the two families.
+		d.FallbackDelay = -1
+	}
 	network := "tcp"
 	host, port, _ := net.SplitHostPort(address)
 	if net.ParseIP(host) == nil {

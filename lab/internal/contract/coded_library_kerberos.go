@@ -18,6 +18,7 @@ import (
 func init() {
 	for _, c := range []struct{ id, rule, why string }{
 		{"failover", "53", "abandons a list after a refused connection or starts another attempt"},
+		{"failover-budget", "53", "counts the proof budget separately for each listed KDC after a lost answer"},
 		{"types", "54", "offers extra encryption types in AS or TGS requests"},
 		{"empty-tkt", "54", "silently replaces an unsupported default_tkt_enctypes list"},
 		{"empty-tgs", "54", "ignores an empty service type list or repeats a successful proof"},
@@ -37,6 +38,9 @@ func libraryKerberos(ctx context.Context, cc *CaseContext, kind string) error {
 	var opts env.KDCOptions
 	if kind == "skew" {
 		opts.ClockOffset = 90
+	}
+	if kind == "failover-budget" {
+		return libraryBudget(ctx, cc)
 	}
 	k, watch, err := startWatchedKDC(ctx, opts)
 	if err != nil {
@@ -78,7 +82,7 @@ func libraryKerberos(ctx context.Context, cc *CaseContext, kind string) error {
 		if kind == "exact" {
 			conf += " .svc.test = " + k.Realm + "\n proxy.svc.test = " + s.Realm + "\n"
 		} else {
-			conf += " .svc.test = " + s.Realm + "\n"
+			conf += " .test = " + k.Realm + "\n .svc.test = " + s.Realm + "\n"
 		}
 		if err := run(conf, false); err != nil {
 			return err
@@ -158,14 +162,91 @@ func libraryKerberos(ctx context.Context, cc *CaseContext, kind string) error {
 	}
 }
 
-var typeExplanation = regexp.MustCompile("(?i)enctype|encryption[ _-]*type|etype|no-such-enctype")
+// Both listed endpoints take the request and lose the answer. Whichever
+// the proxy picks first, the single sending exhausts M. A second client
+// tests that this also holds across attempts with the breaker still closed.
+func libraryBudget(ctx context.Context, cc *CaseContext) error {
+	k, err := startFreshKDC(ctx)
+	if err != nil {
+		return err
+	}
+	defer k.Stop()
+	var relays []*env.KDCProxy
+	for range 2 {
+		p, err := k.Script(env.KDCProxyOptions{ResetProofAnswers: true})
+		if err != nil {
+			return notMeasured("start proof relay: %w", err)
+		}
+		defer p.Close()
+		relays = append(relays, p)
+	}
+	data, err := os.ReadFile(k.Krb5Conf)
+	if err != nil {
+		return notMeasured("read KDC profile: %w", err)
+	}
+	line := func(i int) string { return fmt.Sprintf("kdc = %s:%d", net.IPv4(127, 0, 0, 1), relays[i].Port()) }
+	conf := strings.Replace(string(data), line(1), line(0)+"\n "+line(1), 1)
+	if !strings.Contains(conf, line(0)+"\n "+line(1)) {
+		return notMeasured("missing relay pair in the test profile")
+	}
+	k.Krb5Conf = filepath.Join(k.Dir, "client.conf")
+	if err := os.WriteFile(k.Krb5Conf, []byte(conf), 0600); err != nil {
+		return notMeasured("write two KDCs: %w", err)
+	}
+	up, err := StartRecordingUpstream()
+	if err != nil {
+		return notMeasured("start upstream: %w", err)
+	}
+	defer up.Close()
+	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-tries", "1", "-cb-threshold", "10")
+	if err != nil {
+		return err
+	}
+	defer p.Stop()
+	for i := range 2 {
+		m, _, err := promiseRequest(p.Addr, testGET, 35*time.Second)
+		if err != nil {
+			return err
+		}
+		if err := libraryRefusal(m, k); err != nil {
+			return err
+		}
+		if i == 0 && relays[0].ASGranted()+relays[1].ASGranted() == 0 {
+			return notMeasured("neither relay saw a grant to withhold")
+		}
+	}
+	_ = p.Stop()
+	if n := relays[0].ProofRequests() + relays[1].ProofRequests(); n != 1 {
+		return fmt.Errorf("lost answer with two listed KDCs: %d proofs across both, want one", n)
+	}
+	if len(up.Requests()) != 0 {
+		return errors.New("forwarded without an answer to the proof")
+	}
+	return nil
+}
 
-// A report of a remote KDC error alone says nothing about the local lists.
-func localTypeReport(log string) bool {
+var (
+	typeExplanation = regexp.MustCompile("(?i)enctype|encryption[ _-]*type|\\betypes?\\b")
+	typeProblem     = regexp.MustCompile("(?i)unsupported|not supported|unknown|invalid|empty|no[ _-]|unavailable|none|disallow|no-such|cannot|missing|intersection|not permitted|unusable")
+	remoteType      = regexp.MustCompile("(?i)KDC_ERR_ETYPE_NOSUPP|KDC has no support|KDC.{0,20}\\b14\\b")
+)
+
+// Successful login detail and the KDC's own rejection are not local reports.
+// An explicit diagnosis of the setting may share a line with the KDC code.
+func localTypeReport(log, kind string) bool {
+	setting := "default_" + strings.TrimSuffix(strings.TrimPrefix(kind, "empty-"), "-open") + "_enctypes"
 	for _, line := range strings.Split(log, "\n") {
-		if typeExplanation.MatchString(line) && !strings.Contains(line, "KDC_ERR_ETYPE_NOSUPP") {
+		if !typeExplanation.MatchString(line) || !typeProblem.MatchString(line) {
+			continue
+		}
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, setting) {
 			return true
 		}
+		if strings.Contains(lower, "default_tkt_enctypes") || strings.Contains(lower, "default_tgs_enctypes") || remoteType.MatchString(line) {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -199,7 +280,7 @@ func libraryLogin(ctx context.Context, cc *CaseContext, k, service *env.KDC, wat
 	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-tries", "2", "-cb-threshold", threshold)
 	if err != nil {
 		var exit *exec.ExitError
-		if empty && errors.As(err, &exit) && exit.ExitCode() == 1 && localTypeReport(err.Error()) && len(up.Requests()) == 0 {
+		if empty && errors.As(err, &exit) && exit.ExitCode() == 1 && localTypeReport(err.Error(), kind) && len(up.Requests()) == 0 {
 			return nil
 		}
 		return err
@@ -234,7 +315,7 @@ func libraryLogin(ctx context.Context, cc *CaseContext, k, service *env.KDC, wat
 		if len(up.Requests()) != 0 {
 			return errors.New("forwarded a request despite the refusal")
 		}
-		if empty && !localTypeReport(string(p.Stderr())) {
+		if empty && !localTypeReport(string(p.Stderr()), kind) {
 			return errors.New("no local encryption type diagnostic")
 		}
 		return nil
