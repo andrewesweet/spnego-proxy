@@ -5,7 +5,13 @@
 
 static const char owner[] = "_kerberos._tcp.TEST.LOCAL";
 static int queries, port, unavailable;
-static enum { GOOD, ROOT, EMPTY, SILENT } mode;
+static enum { GOOD, UNREACHABLE, ROOT, EMPTY, SILENT } mode;
+static int cancelled;
+
+static void mark_cancelled(void *unused) {
+    (void)unused;
+    cancelled = 1;
+}
 
 static unsigned char *name(unsigned char *p, const char *text) {
     int n = dn_comp(text, p, NS_MAXCDNAME, NULL, NULL);
@@ -32,7 +38,11 @@ int __wrap_res_nquery(res_state state, const char *query, int cls, int type,
     assert(!strcmp(query, owner) && cls == ns_c_in && type == ns_t_srv);
     assert(cap >= 1024);
     queries++;
-    if (mode == SILENT) sleep(5);
+    if (mode == SILENT) {
+        pthread_cleanup_push(mark_cancelled, NULL);
+        sleep(5);
+        pthread_cleanup_pop(0);
+    }
     memset(buf, 0, NS_HFIXEDSZ);
     buf[2] = 0x80;
     ns_put16(1, buf + 4);
@@ -43,10 +53,14 @@ int __wrap_res_nquery(res_state state, const char *query, int cls, int type,
     if (mode == ROOT) {
         ns_put16(1, buf + 6);
         p = answer(p, 0, 0, 0, ".");
+    } else if (mode == UNREACHABLE) {
+        ns_put16(1, buf + 6);
+        p = answer(p, 10, 0, unavailable, "localhost");
     } else if (mode == GOOD) {
-        ns_put16(3, buf + 6);
+        ns_put16(4, buf + 6);
         p = answer(p, 30, 0, port, "localhost");
-        p = answer(p, 20, 0, port, "localhost");
+        p = answer(p, 20, 1, port, "localhost");
+        p = answer(p, 20, 9, port, "other.test");
         p = answer(p, 10, 0, unavailable, "localhost");
     }
     return p - buf;
@@ -57,7 +71,7 @@ int __wrap_res_nquery(res_state state, const char *query, int cls, int type,
 int __real_getaddrinfo(const char *, const char *, const struct addrinfo *, struct addrinfo **);
 int __wrap_getaddrinfo(const char *host, const char *service, const struct addrinfo *hints,
                        struct addrinfo **result) {
-    assert(!strcmp(host, "localhost.") || !strcmp(host, "127.0.0.1"));
+    assert(!strcmp(host, "localhost.") || !strcmp(host, "other.test.") || !strcmp(host, "127.0.0.1"));
     return __real_getaddrinfo("127.0.0.1", service, hints, result);
 }
 
@@ -68,8 +82,9 @@ static void packets(void) {
     unsigned char buf[1024];
     int n = __wrap_res_nquery(NULL, owner, ns_c_in, ns_t_srv, buf, sizeof buf);
     struct srv_list *list = parse_srv(owner, buf, n);
-    assert(list && list->count == 3);
-    for (int i = 0; i < 3; i++) assert(list->records[i].priority == 10u * (i + 1));
+    assert(list && list->count == 4);
+    assert(list->records[0].priority == 10 && list->records[3].priority == 30);
+    assert(list->records[1].priority == 20 && list->records[2].priority == 20);
     free(list);
     for (int i = 0; i < n; i++) assert(!parse_srv(owner, buf, i));
     assert(!parse_srv(owner, buf, NS_MAXMSG + 1));
@@ -111,7 +126,7 @@ static void attempt(const char *config, int expected, int success) {
     uint64_t start = now_ns();
     int rc = proxy_krb_begin("alice@TEST.LOCAL", budget, &h, err, sizeof err);
     uint64_t elapsed = now_ns() - start;
-    if (mode == SILENT) assert(elapsed >= budget && elapsed < budget + 1000000000);
+    if (mode == SILENT) assert(cancelled && elapsed >= budget && elapsed < budget + 1000000000);
     if (success) {
         assert(!rc);
         ticket *t = (ticket *)(uintptr_t)h;
@@ -138,7 +153,10 @@ int main(int argc, char **argv) {
     assert(!getsockname(fd, (struct sockaddr *)&addr, &len));
     unavailable = ntohs(addr.sin_port);
     packets();
+    mode = UNREACHABLE;
     attempt("listed", 0, 1);
+    attempt("enabled", 1, 0);
+    mode = GOOD;
     attempt("disabled", 0, 0);
     attempt("enabled", 1, 1);
     attempt("default", 1, 1);
