@@ -91,3 +91,29 @@ func TestResponseReaderRejectsMalformedHeadAtOnce(t *testing.T) {
 		})
 	}
 }
+
+// The second read brings the end of the first response and the whole next
+// one. Replaying the head fills bufio exactly through the first body, so
+// only the pushback reader knows that the connection is not silent.
+func TestResponseReaderCountsUnsolicitedResponse(t *testing.T) {
+	const status = "HTTP/1.1 200 A sufficiently long reason phrase here\r\n"
+	const start = status + "X-Pad: "
+	const end = "\r\nContent-Length: 3\r\n\r\none"
+	const next = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo"
+	first := start + strings.Repeat("x", 4096-len(start)-len(end)) + end
+	r := newResponseReader(io.MultiReader(strings.NewReader(status), strings.NewReader(first[len(status):]+next)))
+	for _, want := range []string{"one", "two"} {
+		resp, err := r.readResponse(&http.Request{Method: http.MethodGet})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || string(body) != want {
+			t.Fatalf("body = %q, %v, want %q", body, err, want)
+		}
+		if want == "one" && r.Buffered() != len(next) {
+			t.Errorf("reader reports %d bytes after first reply, want %d", r.Buffered(), len(next))
+		}
+	}
+}

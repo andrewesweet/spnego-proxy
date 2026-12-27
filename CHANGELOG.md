@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [1.3.11] - 2026-12-27
+
+
+### Fixed
+- End tunnels when a connection limit is set (#319)
+- Keep every Via and forwarding header line (#323)
+- Log the error type of a failed direct dial (#325)
+- Log an error of closing the token provider at shutdown (#355)
+- Reject a CONNECT target without a valid port (#324)
+- End bodiless responses at the header section (#335)
+
+## [1.3.10] - 2026-12-26
+
+
+### Security
+- Do not reuse a server connection with unread bytes (#322)
+
 ## [1.3.9] - 2026-11-08
 
 
@@ -185,6 +202,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Default -connect-ports to 443 instead of allowing all ports
 - Return 502 instead of raw relay when upstream response is unparseable
 - Zero password bytes after Kerberos client initialization
+[1.3.11]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.10...v1.3.11
+[1.3.10]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.9...v1.3.10
 [1.3.9]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.8...v1.3.9
 [1.3.8]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.7...v1.3.8
 [1.3.7]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.6...v1.3.7

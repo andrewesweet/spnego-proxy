@@ -11,6 +11,7 @@ m3-connect-tunnel/TunnelSabotagePerDirection breaks=IdleCutOnlyWhenIdle,NoDataDr
 m4-serve-shutdown/Serve breaks=- unchecked=-
 m4-serve-shutdown/ServeSabotageNoAcceptDone breaks=NoAddAfterWait unchecked=-
 m4-serve-shutdown/ServeSabotageNoIdleClose breaks=DrainSkipsIdle unchecked=-
+m4-serve-shutdown/ServeSabotageSlotIgnoresShutdown breaks=ShutdownNotHeldBySlots unchecked=-
 m5-direct-loop/DirectLoop breaks=- unchecked=-
 m5-direct-loop/DirectLoopSabotageNoCheck breaks=BoundHostOnly,PolicyRouting unchecked=-
 m5-direct-loop/DirectLoopSabotageRefuse breaks=MixedHostsServed unchecked=-

@@ -477,7 +477,7 @@ func TestRequestAdmissionDropsBufferedRequestAfterCancellation(t *testing.T) {
 				if req := s.readNextRequest(1); req != nil {
 					t.Fatalf("admitted buffered request after cancellation: %s", req.URL)
 				}
-			} else if req, reroute := s.nextDirectRequest("example.test", "example.test:80", 1); req != nil || reroute {
+			} else if req, reroute := s.nextDirectRequest(server, bufio.NewReader(server), "example.test", "example.test:80", 1); req != nil || reroute {
 				t.Fatalf("admitted buffered direct request after cancellation: request=%v, reroute=%v", req, reroute)
 			}
 		})
@@ -573,6 +573,7 @@ func TestWriteResponseObservesCancellation(t *testing.T) {
 func testResponse() *http.Response {
 	const body = "ok"
 	return &http.Response{
+		Request:       &http.Request{Method: http.MethodGet, ProtoMajor: 1, ProtoMinor: 1},
 		StatusCode:    http.StatusOK,
 		ProtoMajor:    1,
 		ProtoMinor:    1,
@@ -580,4 +581,100 @@ func testResponse() *http.Response {
 		Body:          io.NopCloser(strings.NewReader(body)),
 		ContentLength: int64(len(body)),
 	}
+}
+
+// TestServeMaxConnsKeepsTunnelHalfClose verifies that a connection limit does
+// not hide the client connection's CloseWrite: when the upstream ends the
+// tunnel, a client that keeps its own side open must still read EOF.
+func TestServeMaxConnsKeepsTunnelHalfClose(t *testing.T) {
+	const payload = "tunnel data"
+	upstream := newMockConnectUpstream(t, func(_ context.Context, conn net.Conn) {
+		_, _ = io.WriteString(conn, payload)
+	})
+	cfg := defaultTestConfig(upstream.Addr().String(), &stubTokenProvider{token: "tok"})
+	cfg.MaxConns = 1
+	addr, _, _ := startServeForTest(t, cfg, time.Second)
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(conn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	got, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("tunnel did not end with EOF: %v (read %q)", err, got)
+	}
+	if !strings.HasSuffix(string(got), "\r\n\r\n"+payload) {
+		t.Errorf("client read %q, want it to end with the tunnel payload %q", got, payload)
+	}
+}
+
+// TestServeMaxConnsBlocksAtCapacity verifies that a client beyond the limit
+// waits, and is served as soon as a session ends.
+func TestServeMaxConnsBlocksAtCapacity(t *testing.T) {
+	origin := startShutdownOrigin(t, nil)
+	cfg := defaultTestConfig(origin, &stubTokenProvider{token: "tok"})
+	cfg.MaxConns = 2
+	addr, _, _ := startServeForTest(t, cfg, time.Second)
+
+	conns := make([]net.Conn, cfg.MaxConns+1)
+	for i := range conns {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		defer func() { _ = conn.Close() }()
+		conns[i] = conn
+		bodyRequest(t, conn, "/"+strconv.Itoa(i))
+		if i == cfg.MaxConns {
+			break
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("response %d: %v", i, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	waiting := conns[cfg.MaxConns]
+	_ = waiting.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if n, err := waiting.Read(make([]byte, 1)); !isTimeoutError(err) {
+		t.Fatalf("connection beyond the limit read %d bytes, err %v; want it to wait", n, err)
+	}
+
+	_ = conns[0].Close()
+	_ = waiting.SetReadDeadline(time.Now().Add(5 * time.Second))
+	resp, err := http.ReadResponse(bufio.NewReader(waiting), nil)
+	if err != nil {
+		t.Fatalf("waiting connection was not served after a slot was freed: %v", err)
+	}
+	_ = resp.Body.Close()
+}
+
+// TestServeStopsAtCapacity verifies that shutdown ends an accept loop that is
+// waiting for a free slot.
+func TestServeStopsAtCapacity(t *testing.T) {
+	origin := startShutdownOrigin(t, nil)
+	cfg := defaultTestConfig(origin, &stubTokenProvider{token: "tok"})
+	cfg.MaxConns = 1
+	addr, shutdown, served := startServeForTest(t, cfg, 5*time.Second)
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	bodyRequest(t, conn, "/one")
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("response: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	shutdown()
+	waitServe(t, served, 2*time.Second)
 }

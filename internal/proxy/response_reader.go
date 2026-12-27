@@ -91,7 +91,7 @@ func (r *responseReader) readLine() ([]byte, error) {
 
 // unread puts p in front of the bytes not yet read.
 func (r *responseReader) unread(p []byte) {
-	buffered, _ := r.Peek(r.Buffered())
+	buffered, _ := r.Peek(r.Reader.Buffered())
 	p = append(p, buffered...)
 	r.src.pushed = append(p, r.src.pushed...)
 	r.Reset(&r.src)
@@ -144,4 +144,10 @@ func (p *pushbackReader) WriteTo(w io.Writer) (int64, error) {
 	p.pushed = nil // release the memory for the life of the tunnel
 	rest, err := io.Copy(w, p.conn)
 	return int64(n) + rest, err
+}
+
+// Buffered includes bytes read ahead while inspecting the response head.
+// Neither layer may hold an answer when the connection is reused.
+func (r *responseReader) Buffered() int {
+	return r.Reader.Buffered() + len(r.src.pushed)
 }

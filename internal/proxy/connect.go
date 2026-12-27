@@ -249,7 +249,7 @@ func handleConnectTunnel(conn, proxyConn net.Conn, reqReader *bufio.Reader, req 
 		// Non-2xx is terminal, so Content-Length/Connection are fine.
 		// Connection is cleaned up by deferred conn.Close() in
 		// handleClient (D5).
-		if err := resp.Write(conn); err != nil {
+		if err := relayResponse(conn, resp); err != nil {
 			logForwardError(err, proxyConn.RemoteAddr(), conn.RemoteAddr())
 		}
 		slog.Debug("upstream rejected CONNECT", "status", resp.StatusCode, "client_addr", clientAddr)

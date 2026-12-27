@@ -23,6 +23,7 @@ const connections = (v) => {
 };
 
 const loop = (v) => {
+  if (v.loop === "acquiring") return "Waiting for a session slot";
   if (v.loop === "spawning") return "Starting a handler";
   if (v.loop === "stopped") return "Stopped";
   return v.listener === "open" ? "Accepting" : "Accept fails on the closed listener";
@@ -38,6 +39,10 @@ export const step = (action, from, to) => {
   switch (action) {
     case "ClientDials":
       return "a client connects";
+    case "LoopAcquires":
+      return "the accept loop takes a free session slot";
+    case "LoopGivesUpSlot":
+      return "the accept loop sees the shutdown and stops waiting for a slot";
     case "LoopAccepts":
       return "Accept returns the connection";
     case "LoopSpawns":
