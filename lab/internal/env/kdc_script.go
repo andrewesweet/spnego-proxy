@@ -254,6 +254,13 @@ func (p *KDCProxy) ServiceGranted() int {
 // kdcExchange is one message to the KDC. It has no end while the KDC is silent.
 type kdcExchange struct{ start, end time.Time }
 
+// Requests counts all messages sent on to the KDC, including copies.
+func (p *KDCProxy) Requests() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.asked)
+}
+
 // SlowestAnswer is the longest time that the KDC took for a message that was
 // not answered at the time since. A proxy may give up on a silent KDC after a
 // time that it chooses, so a missing login proves something only if the KDC was

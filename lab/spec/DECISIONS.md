@@ -55,6 +55,9 @@ product owner.
 
 ## Settled with the rules
 
+- **Configured KDCs take precedence over DNS** (BREAKER-17). With no listed KDC an explicit
+  `dns_lookup_kdc = true` requires discovery. False rules out KDC SRV queries. Each port
+  documents its default. The order among equal priorities is outside the verdict.
 - **A request other than CONNECT gets no second try after a 407** (BREAKER-16). It causes a refresh, if
   one is allowed then. Later requests work as soon as that refresh has brought a new ticket.
 - **A refusal for lack of a Kerberos ticket is a 503 with `Retry-After`, or a 500 with

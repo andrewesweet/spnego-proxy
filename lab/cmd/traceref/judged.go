@@ -261,13 +261,16 @@ func (x *exchange) content(fields map[string][]string) (body []byte, ok bool) {
 }
 
 // plainHead is the header section of a request that is no CONNECT.
-func (x *exchange) plainHead(line string, fields map[string][]string, body []byte) string {
+func (x *exchange) plainHead(line string, fields map[string][]string, body []byte, reused bool) string {
 	var b strings.Builder
-	b.WriteString(line + "\r\nHost: " + strings.Join(fields["host"], "") + "\r\nConnection: close\r\n")
+	b.WriteString(line + "\r\nHost: " + strings.Join(fields["host"], "") + "\r\n")
+	if !x.canReuse {
+		b.WriteString("Connection: close\r\n")
+	}
 	if len(body) > 0 || len(fields["content-length"]) > 0 {
 		fmt.Fprintf(&b, "Content-Length: %d\r\n", len(body))
 	}
-	if x.s.fault == "bare-hit" && !x.had.was {
+	if reused || x.s.fault == "bare-hit" && !x.had.was {
 		return b.String() + "\r\n"
 	}
 	b.WriteString("Proxy-Authorization: Negotiate " + base64.StdEncoding.EncodeToString(x.had.token) + "\r\n\r\n")
@@ -279,9 +282,9 @@ func plain(parts []string) bool {
 	return len(parts) == 3 && (parts[0] == "GET" || parts[0] == "POST") && strings.HasPrefix(parts[1], "http://")
 }
 
-// persists reports whether the client's connection may carry a further request.
+// persists reports whether the connection may carry a further request.
 func persists(line string, fields map[string][]string) bool {
-	if !strings.HasSuffix(line, " HTTP/1.1") {
+	if !strings.HasSuffix(line, " HTTP/1.1") && !strings.HasPrefix(line, "HTTP/1.1 ") {
 		return false
 	}
 	for _, v := range fields["connection"] {
