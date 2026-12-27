@@ -613,6 +613,12 @@ func ptTunnel15Sub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixt
 	}
 	defer p.Stop()
 	conn, err := ptDialProxy(ctx, p.Addr)
+	// A reset during dial precedes the CONNECT and says nothing about
+	// the scripted abort. Retry the handshake once. Never replay a request
+	// or ignore a proxy that keeps rejecting connections.
+	if ptIsReset(err) {
+		conn, err = ptDialProxy(ctx, p.Addr)
+	}
 	if err != nil {
 		return fmt.Errorf("dial proxy: %w", err)
 	}
