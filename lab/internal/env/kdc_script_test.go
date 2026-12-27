@@ -308,15 +308,45 @@ func TestRelayClosesEveryConnection(t *testing.T) {
 					return // it came after the end of the listener
 				}
 				defer c.Close()
-				_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
-				if _, err := c.Read(make([]byte, 1)); err != nil && err != io.EOF {
-					if ne, ok := err.(net.Error); ok && ne.Timeout() {
-						t.Error("a connection stayed open after Close")
-					}
+				// If a reset was lost, a byte sent to the closed socket
+				// elicits another. One byte cannot complete the four-byte
+				// frame length, so a leaked handler still waits for input.
+				end := time.Now().Add(3 * time.Second)
+				_ = c.SetReadDeadline(end.Add(-2 * time.Second))
+				var buf [1]byte
+				_, err = c.Read(buf[:])
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					_ = c.SetDeadline(end)
+					_, _ = c.Write([]byte{0})
+					_, err = c.Read(buf[:])
+				}
+				if err == nil {
+					t.Error("unexpected reply from a closed relay")
+				}
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					t.Error("a connection stayed open after Close")
 				}
 			})
 		}
 		relay.Close()
+		relay.mu.Lock()
+		if n := len(relay.conns); n != 0 {
+			t.Errorf("%d connections still registered after Close", n)
+		}
+		relay.mu.Unlock()
 		wg.Wait()
+	}
+}
+
+// A copy of the replica proof at the primary and one distinct primary
+// retry are both allowed under BREAKER-4.
+func TestPrimaryProofCount(t *testing.T) {
+	replica := &KDCProxy{proofSeen: map[string]bool{"first": true}, proofDistinct: 1}
+	if replica.DistinctProofRequests() != 1 {
+		t.Fatal("need one replica proof")
+	}
+	primary := &KDCProxy{proofSeen: map[string]bool{"first": true, "retry": true}, proofDistinct: 2}
+	if n := primary.ProofsOnlyHere(replica); n != 1 {
+		t.Errorf("counted %d primary retries, want one", n)
 	}
 }

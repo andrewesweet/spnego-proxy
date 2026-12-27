@@ -1,6 +1,6 @@
 # Requests and startup
 
-These fourteen product decisions apply from round two. The proxy first checks
+These rules apply to the product. The proxy first checks
 the client address and grants a place under TUNNEL-19. Only a served
 connection reaches the request rules. They apply afresh on each exchange.
 A request head includes the request line, the field lines and the empty
@@ -63,7 +63,9 @@ status 1. An explicit `*` allows every valid port under TUNNEL-3.
 **Rule:** Both fields in a request mean 400 `http_request_error`, no
 forwarding and a closed connection. Order, case, method and a length of zero
 make no difference. For CONNECT apply TUNNEL-2 and TUNNEL-4 before making
-contact with the far side or the KDC.
+contact with the far side or the KDC. Under RFC 9112 §6.1 an HTTP/1.0
+request with Transfer-Encoding has faulty framing even without a length.
+Give it the same local 400 and close.
 **Freedom:** HTTP-1 for excessive heads. Responses keep their existing rules.
 **Broken by:** Stripping Content-Length and forwarding a chunked POST.
 **Undecided:** Nothing.
@@ -83,12 +85,23 @@ Accept CRLF and bare LF independently on the status line, each field
 line and the empty line of every interim and final response from an
 upstream proxy or a direct target. This includes the responses to
 CONNECT. End every line sent to the client with CRLF. A bare CR remains
-an error. The rule changes neither chunk-size lines nor the terminator
-of chunk data. Tunnel bytes are data after the agreement.
+an error and requires a 502 before the final head goes out. Tunnel
+bytes are data after the agreement.
+
+RFC 9112 §7.1 requires CRLF on each chunk-size line, with or without
+extensions, on the last chunk line and after each chunk's data. If one
+of these boundaries is malformed, send a 502 if no final response byte
+has gone out. A streaming proxy may already have started the response.
+In that case end it visibly incomplete. Send no last chunk and close
+or reset the chunked connection. Reset an HTTP/1.0 connection. Data
+before the fault may arrive. Nothing after it may arrive as body or as
+another response. Never reuse the server connection. After a complete
+local 502 before any response bytes from the server, HTTP-14 decides
+client reuse. A subsequent request must use a fresh server connection.
 **Freedom:** HTTP-1 for excessive heads.
 **Broken by:** Accepting LF after Host in a request, refusing an upstream
 103 for its LF line ends or copying those line ends to the client.
-**Undecided:** Nothing.
+**Undecided:** Bare LF on a trailer field line.
 
 ### HTTP-5 Only a partial request gets 408
 
@@ -259,11 +272,15 @@ leave all three fields as they were after hop removal. Independently,
 **Level:** SHOULD in the RFC, MUST for the product.
 **Reading:** TRACE diagnoses what arrived. Rewriting fields before the
 echo hides the changes made upstream. Omit fields likely to carry credentials.
+Extending the RFC's guidance on fields to the request target is our own
+reading, as HTTP-15 explains.
 **Rule:** For a valid TRACE ending here with Max-Forwards zero, return
 200 with Content-Type `message/http`. Do not forward it. Echo the received
 request line, field lines and final empty line with their original octets,
-order, spacing, case and CRLF, before local changes. Existing validation
-and treatment of user information in the target still apply.
+order, spacing, case and CRLF, before local changes. Validate the target
+first. For a target containing user information, HTTP-15 allows a local
+400 instead. Otherwise remove the user information and its delimiter
+from the echoed request line. This is the only change to that line.
 
 Omit an entire field, including any continuation lines, when its name
 contains any of `auth`, `cookie`, `token`, `secret`, `password`, `session`,
@@ -338,4 +355,25 @@ trailer and the end of the message. The end of the outgoing body alone
 does not prove that the proxy read the incoming trailers.
 **Broken by:** Always closing on a failed lookup, silently closing after
 promising persistence, or reading another request after an incomplete upload.
+**Undecided:** Nothing.
+
+### HTTP-15 Keep user information in the target private
+
+> [RFC 9110 §4.2.4] [...] a recipient SHOULD parse for userinfo and treat its presence as an error [...]
+
+**Source:** RFC 9110 §§4.2.4 and 9.3.8 and product decision.
+**Level:** SHOULD for rejection in the RFC. MUST for the product alternatives below.
+**Reading:** The authority may contain a password. The recipient of the
+request, an echo and the diagnostic log must never receive it.
+RFC 9110 §9.3.8 discusses sensitive fields in TRACE. Extending that
+protection to the request target is our product decision.
+**Rule:** For every method and route, given an otherwise valid HTTP URI
+with user information in the request target, either answer 400
+`http_request_error` locally or serve the request as if the user information
+and its delimiter were absent. Never forward or echo the user information.
+Never write it to a log at any level, including debug. This also holds
+for error text and malformed targets. User information in a CONNECT
+authority or a malformed absolute target requires 400 `http_request_error`.
+**Freedom:** The choice above.
+**Broken by:** Echoing the original target in a terminal TRACE.
 **Undecided:** Nothing.

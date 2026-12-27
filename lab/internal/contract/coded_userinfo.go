@@ -1,0 +1,141 @@
+package contract
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	uriUser     = "labUserMarker"
+	uriPassword = "labValueMarker"
+	uriInfo     = uriUser + ":" + uriPassword
+)
+
+func init() {
+	for _, route := range []string{"direct", "upstream", "trace", "connect", "connect-no-port", "malformed"} {
+		registerCoded(CodedCase{ID: "userinfo-" + route, Catalogue: "FEAT-RULE-60", Parallel: true,
+			Catches: "passes user information from an HTTP URI to a peer, a terminal echo or a log",
+			Run:     func(ctx context.Context, cc *CaseContext) error { return uriTrial(ctx, cc, route) }})
+	}
+}
+
+func uriTrial(ctx context.Context, cc *CaseContext, route string) error {
+	up, err := StartRecordingUpstream()
+	if err != nil {
+		return err
+	}
+	defer up.Close()
+	flags := []string{"-debug"}
+	host, method := "example.com", "GET"
+	extra := ""
+	switch route {
+	case "connect", "connect-no-port", "malformed":
+		flags = nil
+	case "direct":
+		host = up.Addr
+		flags = append(flags, "-noproxy", "*")
+	case "trace":
+		method = "TRACE"
+		extra = "Max-Forwards: 0\r\n"
+	}
+	p, err := cc.startProxy(ctx, cc.KDC, up.Addr, nil, flags...)
+	if err != nil {
+		return err
+	}
+	defer p.Stop()
+	c, err := dialRuleProxy(ctx, p.Addr, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	clean := method + " http://" + host + "/test?q=1 HTTP/1.1\r\nHost: " + host + "\r\n" + extra + "Connection: close\r\n\r\n"
+	request := strings.Replace(clean, "http://", "http://"+uriInfo+"@", 1)
+	switch route {
+	case "connect":
+		request = "CONNECT " + uriInfo + "@" + host + ":443 HTTP/1.1\r\nHost: " + host + ":443\r\nConnection: close\r\n\r\n"
+	case "connect-no-port":
+		request = "CONNECT " + uriInfo + "@" + host + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n"
+	case "malformed":
+		request = strings.Replace(request, host+"/test", host+":bad/test", 1)
+	}
+	if _, err := io.WriteString(c, request); err != nil {
+		return err
+	}
+	raw, _, timeout := readAllClient(c, 8*time.Second)
+	_ = c.Close() // Release the final drain before stopping the process.
+	if timeout {
+		return errors.New("client did not close after Connection: close")
+	}
+	// Include buffered and shutdown log lines. Stderr includes stdout too.
+	if err := p.Signal(syscall.SIGTERM); err != nil {
+		return err
+	}
+	if _, err := p.Wait(5 * time.Second); err != nil {
+		return err
+	}
+	return judgeURI(route, clean, raw, up.Requests(), p.Stderr())
+}
+
+func judgeURI(route, clean string, raw []byte, requests []*Message, logs []byte) error {
+	marked := func(b []byte) bool {
+		for _, v := range []string{uriUser, uriPassword, base64.StdEncoding.EncodeToString([]byte(uriInfo))} {
+			if bytes.Contains(b, []byte(v)) {
+				return true
+			}
+		}
+		return false
+	}
+	var leaks []error
+	if marked(raw) {
+		leaks = append(leaks, errors.New("user information in client answer"))
+	}
+	if marked(logs) {
+		leaks = append(leaks, errors.New("user information in process log"))
+	}
+	for _, r := range requests {
+		if marked(r.RawHead) || marked(r.Body) {
+			leaks = append(leaks, errors.New("user information forwarded to peer"))
+		}
+	}
+	if len(leaks) > 0 {
+		return errors.Join(leaks...)
+	}
+	m, err := ReadResponse(bufio.NewReader(bytes.NewReader(raw)), false)
+	if err != nil {
+		return err
+	}
+	if m.StatusCode == 400 {
+		if len(requests) != 0 {
+			return errors.New("forwarded the refused request")
+		}
+		return checkOwnError(m.Fields, "http_request_error")
+	}
+	if strings.HasPrefix(route, "connect") || route == "malformed" {
+		return fmt.Errorf("want 400 for invalid target, got %d", m.StatusCode)
+	}
+	if m.StatusCode != 200 {
+		return fmt.Errorf("want 400 or a sanitised 200, got %d", m.StatusCode)
+	}
+	if route == "trace" {
+		if len(requests) != 0 || string(m.Body) != clean || !strings.EqualFold(m.Joined("Content-Type"), "message/http") {
+			return errors.New("terminal TRACE must echo only the cleaned request locally")
+		}
+		return nil
+	}
+	target := "/test?q=1"
+	if route == "upstream" {
+		target = "http://example.com" + target
+	}
+	if len(requests) != 1 || requests[0].Method != "GET" || requests[0].Target != target || string(m.Body) != "OK" {
+		return errors.New("expected one GET for the cleaned target and its answer")
+	}
+	return nil
+}

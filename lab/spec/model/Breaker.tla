@@ -219,6 +219,7 @@ Check(n,d,y,b) ==
  [] n \in {"Readmit","Rejoin"} /\ d[1] \in audit.told -> "R2 not told"
  [] n \in {"Failure","Timeout"} /\ audit.missing /\ ~audit.wire -> "R8 missing counted"
  [] n \in Early /\ audit.pause>t -> "S14 refresh rate"
+ [] n="Read" /\ a.answer="error" /\ y.proofs<x.proofs -> "R15 unearned refund"
  [] n \in Proofs \cup {"Copy"} /\ Tries>0 /\ audit.tries>=Tries -> "R15 proof limit"
  [] n \in {"Join","Replace"} /\ r[d[1]].was -> "R16 second wait"
  [] n="Read" /\ d[1]="service" /\ a.step="foreign" /\ g.id#0 /\
@@ -402,10 +403,11 @@ Proof == \* 4,5,6 visible KDC. Omitting the initial AS is a SHOULD departure.
        ELSE \E k \in Kdcs : Send("Proof",k,v,"proof")
 PrimaryProof == \* 4(b) visible KDC
  /\ Ready /\ Login /\ ~Spent /\ a.step="idle" /\ a.proof="replica"
- /\ Send("PrimaryProof","primary",a.value,"proof")
+ /\ Send("PrimaryProof",IF Fault="retryReplica" THEN "other" ELSE "primary",
+         IF Fault="retryValue" THEN (IF a.value="P" THEN "Q" ELSE "P") ELSE a.value,"proof")
 Copy == \* 3,4 visible KDC
  /\ Ready /\ a.step="proof" /\ (~Spent \/ Fault="copyFree")
- /\ \E k \in (IF a.proof="primary" THEN {"primary"} ELSE Kdcs) :
+ /\ \E k \in (IF a.proof="primary" /\ Fault#"copyReplica" THEN {"primary"} ELSE Kdcs) :
        Do("Copy",<<k,a.value>>,[x EXCEPT !.a.dest=@ \cup {k},
           !.proofs=IF Tries>0 /\ Fault#"copyFree" THEN @+1 ELSE @,
           !.a.mine=IF Tries>0 /\ Fault#"copyFree" THEN @+1 ELSE @])
@@ -509,6 +511,8 @@ ReadResult(code,end) ==
  [] a.step="foreign" -> [base EXCEPT !.foreign=0]
  [] code="52" \/ (code="25" /\ a.step="proof") -> [x EXCEPT !.a.answer=None, !.a.from=None]
  [] code="25" -> base
+ [] code="error" /\ a.step="proof" /\ Fault="refundBad" ->
+      [base EXCEPT !.a.proof="other", !.proofs=@-1, !.a.mine=@-1]
  [] OTHER -> [base EXCEPT !.a.proof=IF a.step="proof" THEN "other" ELSE @]
 Read == \* 3-8 hidden read, retirement and grant
  /\ a.answer#None /\ ~Expired
@@ -535,7 +539,7 @@ Finish(n) ==
      stop == IF Fault="configured" THEN x.configured ELSE a.value
  IN Do(n,<<>>,[x EXCEPT
       !.r=[i \in Ids |-> Disposition(i,n)],
-      !.count=IF failure \/ (Fault="wrongRow" /\ a.rejected) THEN NextCount ELSE IF n="Success" THEN 0 ELSE @,
+      !.count=IF (failure /\ Fault#"skipBad") \/ (Fault="wrongRow" /\ a.rejected) THEN NextCount ELSE IF n="Success" THEN 0 ELSE @,
       !.openUntil=IF trip THEN t+C ELSE @,
       !.marked=CASE a.rejected -> IF Fault="successUnmarks" /\ n="Success" THEN @ ELSE stop
                    [] a.proof="accepted" -> None

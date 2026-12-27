@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -21,6 +22,7 @@ type agreementCase struct {
 
 func init() {
 	for _, a := range []agreementCase{
+		{"rule-agreement-empty", "FEAT-RULE-19", "omits Via or Date when the agreement has no fields, with or without a banner", []string{"HTTP/1.1 200 OK\r\n\r\n"}},
 		{"rule-agreement-short", "FEAT-RULE-19", "loses an unknown field or omits Date on a short 200", []string{
 			"HTTP/1.1 200 OK\r\nX-Route: north\r\n\r\n",
 		}},
@@ -40,7 +42,13 @@ func init() {
 // The zero cases require a working tunnel but make no judgement about fields.
 // A field failure must not be reported as a failure of a timer too.
 func (a agreementCase) run(ctx context.Context, cc *CaseContext) error {
-	const banner = "ready\r\n"
+	if a.id == "rule-agreement-empty" {
+		return errors.Join(a.exchange(ctx, cc, ""), a.exchange(ctx, cc, "ready\r\n"))
+	}
+	return a.exchange(ctx, cc, "ready\r\n")
+}
+
+func (a agreementCase) exchange(ctx context.Context, cc *CaseContext, banner string) error {
 	var flags []string
 	var cfg *tls.Config
 	switch a.id {
@@ -129,10 +137,10 @@ func (a agreementCase) run(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	return checkAgreement(m, pseudo, a.id == "rule-agreement-split", start, end)
+	return checkAgreement(m, pseudo, a.id, start, end)
 }
 
-func checkAgreement(m *Message, pseudo string, split bool, start, end time.Time) error {
+func checkAgreement(m *Message, pseudo, id string, start, end time.Time) error {
 	for _, name := range []string{"Connection", "Keep-Alive", "Proxy-Connection", "TE", "Trailer", "Upgrade", "Proxy-Authenticate", "Proxy-Authentication-Info", "Content-Length", "Transfer-Encoding", "X-Local", "X-Next"} {
 		if len(m.Values(name)) != 0 {
 			return fmt.Errorf("agreement forwarded %s", name)
@@ -140,7 +148,10 @@ func checkAgreement(m *Message, pseudo string, split bool, start, end time.Time)
 	}
 	routes := []string{"north"}
 	via := []string{"1.1 " + pseudo}
-	if split {
+	if id == "rule-agreement-empty" {
+		routes = nil
+	}
+	if id == "rule-agreement-split" {
 		routes = append(routes, "south")
 		via = append([]string{"1.0 edge", "1.1 relay"}, via...)
 		if got := m.Values("Set-Cookie"); !slices.Equal(got, []string{"a=1", "b=2"}) {

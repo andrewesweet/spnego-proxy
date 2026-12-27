@@ -273,8 +273,8 @@ It prints each wrong verdict and a line with the counts.
 | 2 | the tool failed, or the table does not match the faults and variants of `traceref` |
 | 4 | no wrong verdict, but at least one case lacked enough evidence |
 
-The table has 3,558 verdicts on 194 proxies. The reference proxy and its 20 variants each face
-151 cases. Another 387 pairs check how the cases judge planted faults. See the
+The table has 4,216 verdicts on 211 proxies. The reference proxy and its 21 variants each face
+173 cases. Another 410 pairs check how the cases judge planted faults. See the
 [review of the verdicts](contract/REFEREE.md) for the runs, the limits of the evidence and the
 cost of adding more cases.
 

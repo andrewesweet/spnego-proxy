@@ -302,6 +302,10 @@ func runLibraryTLS(ctx context.Context, cc *CaseContext, kind string) error {
 		spec.notBefore = time.Now().Add(-48 * time.Hour)
 		spec.notAfter = time.Now().Add(-time.Hour)
 		ok = false
+	case "not-yet-valid":
+		spec.notBefore = time.Now().Add(time.Hour)
+		spec.notAfter = time.Now().Add(48 * time.Hour)
+		ok = false
 	case "wildcard-one-label", "wildcard-two-labels", "partial-wildcard":
 		host = "one.tls.test"
 		spec = libraryLeafSpec{dns: []string{"*.tls.test"}}
@@ -373,6 +377,7 @@ func init() {
 		{"issuing-anchor", "59", "rejects a server leaf whose issuing intermediate is the only trust anchor"},
 		{"client-only", "50", "accepts a server certificate valid only for client authentication"},
 		{"expired", "50", "accepts an expired server certificate from a trusted chain"},
+		{"not-yet-valid", "50", "accepts a not-yet-valid server certificate from a trusted chain"},
 		{"wildcard-one-label", "58", "rejects a DNS wildcard that matches one label"},
 		{"wildcard-two-labels", "50", "accepts a DNS wildcard for a name with two labels"},
 		{"partial-wildcard", "50", "accepts a partial-label DNS wildcard for a matching name"},
