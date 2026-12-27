@@ -269,7 +269,7 @@ draws within each priority. The order lasts only for the attempt so the
 proof can follow the challenge to the same KDC. A monotonic timed join
 cancels a stalled SRV query at the remaining attempt deadline.
 
-`sh tools/check_srv.sh` runs as part of FEAT-AUTH-7.native. It scripts the
+`sh tools/check_srv.sh` first ran under FEAT-AUTH-7.native. It scripts the
 resolver at link time and uses a disposable MIT KDC. Priority 10 refuses
 the connection and priority 20 serves the login and the service ticket.
 The test also checks the two ends of the weighted draw, listed KDCs,
@@ -280,3 +280,19 @@ run with the full 30 seconds passed under AddressSanitizer and
 UndefinedBehaviorSanitizer. The five wire demands STD-B3.2, FEAT-AUTH-1,
 FEAT-RULE-15, FEAT-TUNNEL-2.wire and FEAT-TLS-3.wire passed on the updated
 binary. The full 2.1 trace and wire totals above refer to the first submission.
+
+### Contract 2.2
+
+FEAT-RULE-49 now runs the resolver check on its own. Two targets at
+priority 20 carry weights 1 and 9. Either can serve the login. When a KDC
+is listed, the scripted alternative is unreachable. The silent case also
+checks that cancellation finished before the attempt returned. This took
+about two minutes of editing (+33/−10 in the manifest and fixture, including
++26/−8 in test C). No production or Blood FFI changes.
+
+The native runner has no single-rule filter. I ran the FEAT-RULE-49
+manifest command and checked its expected output. It passed. All eight
+selected wire cases passed on the same binary as 5dcc192, using the 2.2
+lab on one core. These were both STD-B3.2 cases, the five authenticator
+time cases in the audit and `keepalive-2-open-breaker`. The orchestrator
+runs the full gate.
