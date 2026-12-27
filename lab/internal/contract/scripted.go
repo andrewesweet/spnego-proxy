@@ -32,6 +32,7 @@ type UpstreamStep struct {
 }
 
 type RequestExpect struct {
+	FreshToken  bool           `json:"fresh_token,omitempty"` // check the authenticator against earlier marked requests
 	Method      string         `json:"method,omitempty"`
 	Target      string         `json:"target,omitempty"`
 	TargetOneOf []string       `json:"target_one_of,omitempty"`
@@ -233,7 +234,13 @@ func checkRequest(m *Message, exp *RequestExpect, vars Vars) error {
 	if exp.Method != "" && m.Method != vars.expand(exp.Method) {
 		return fmt.Errorf("request method: want %q, got %q (line %q)", vars.expand(exp.Method), m.Method, m.RequestLine)
 	}
-	if exp.Target != "" && m.Target != vars.expand(exp.Target) {
+	matchesTarget := func(want string) bool {
+		if m.Method == "CONNECT" {
+			return ptSameTarget(m.Target, want)
+		}
+		return m.Target == want
+	}
+	if exp.Target != "" && !matchesTarget(vars.expand(exp.Target)) {
 		return fmt.Errorf("request target: want %q, got %q (line %q)", vars.expand(exp.Target), m.Target, m.RequestLine)
 	}
 	if len(exp.TargetOneOf) > 0 {
@@ -242,7 +249,7 @@ func checkRequest(m *Message, exp *RequestExpect, vars Vars) error {
 		for _, cand := range exp.TargetOneOf {
 			cand = vars.expand(cand)
 			wants = append(wants, cand)
-			if m.Target == cand {
+			if matchesTarget(cand) {
 				ok = true
 			}
 		}
@@ -279,6 +286,7 @@ type ScriptedServer struct {
 
 	mu        sync.Mutex
 	accepted  int
+	tokens    []string // marked requests, checked once all scripts finish
 	errs      []string
 	conns     map[net.Conn]struct{}
 	wg        sync.WaitGroup
@@ -401,6 +409,11 @@ func (s *ScriptedServer) runStep(conn net.Conn, br *bufio.Reader, st UpstreamSte
 		if err := checkRequest(m, st.Expect, vars); err != nil {
 			return err
 		}
+		if st.Expect != nil && st.Expect.FreshToken {
+			s.mu.Lock()
+			s.tokens = append(s.tokens, m.Joined("Proxy-Authorization"))
+			s.mu.Unlock()
+		}
 	case "read_exact":
 		if st.N <= 0 {
 			return fmt.Errorf("read_exact needs n > 0")
@@ -496,7 +509,7 @@ func (s *ScriptedServer) runStep(conn net.Conn, br *bufio.Reader, st UpstreamSte
 		buf := make([]byte, 256)
 		n, err := br.Read(buf)
 		if n > 0 {
-			return fmt.Errorf("expected closed connection, got %d byte(s): %q", n, string(buf[:n]))
+			return fmt.Errorf("expected closed connection, got %d byte(s)", n)
 		}
 		if err == nil {
 			return fmt.Errorf("read returned no data and no error")

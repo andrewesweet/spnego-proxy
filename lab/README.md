@@ -206,8 +206,8 @@ It prints each wrong verdict and a line with the counts.
 | 2 | the tool failed, or the table does not match the faults and variants of `traceref` |
 | 4 | no wrong verdict, but at least one case lacked enough evidence |
 
-The table has 2,378 verdicts on 150 proxies. The reference proxy and its 20 variants each face
-99 cases. Another 299 pairs check how the cases judge planted faults. See the
+The table has 2,481 verdicts on 154 proxies. The reference proxy and its 20 variants each face
+103 cases. Another 318 pairs check how the cases judge planted faults. See the
 [review of the verdicts](contract/REFEREE.md) for the runs, the limits of the evidence and the
 cost of adding more cases.
 
@@ -216,7 +216,8 @@ to `cmd/traceref` and the table first, and see `lab referee` call the old verdic
 `TestRefereeTable` holds that every fault has a case or a reason under `not_judged`, and that every case has
 a fault.
 
-The table has the coded cases for `FEAT-RULE-*` and the older ones for the login, the breaker and their
+The table can name any wire case that `lab conform` can run. It includes both JSON
+cases for STD-B3.2 and both paced TLS half-close cases. It also has the coded cases for `FEAT-RULE-*` and the older ones for the login, the breaker and their
 error bodies. It also checks the certificate name, refusal of TLS 1.1, direct GET failures for DNS
 and routing, reuse after a credential refusal and rejection of a negative drain timeout. The [round-two controls](mutants/round2/README.md)
 cover changes to declarative cases, forwarding, limits and startup outside the table. For example,
