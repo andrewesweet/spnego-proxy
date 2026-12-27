@@ -13,6 +13,7 @@ go run ./cmd/lab bench    -c go -scenarios S3,S6,S7 -blocks 2 -quick
 go run ./cmd/lab build    -c go,rust,blood
 go run ./cmd/lab mutants                   # broken Go builds the contract must catch
 go run ./cmd/lab selftest [-quick]         # proves the measurements
+go run ./cmd/lab trace    -c go [-area breaker] [-seed N] # generated scenarios against the formal rules
 ```
 
 Every command but `build` and `upstream` runs in a private network namespace, because this laptop's
@@ -67,6 +68,115 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
 `-workload FILE` reshapes the scenarios: connections, body sizes, tunnels and extra request headers,
 as in `internal/bench/workload.go`. The orchestrator keeps variants outside the repository for the
 final race, so that no contestant can be tuned to them. The report names the variant.
+
+## Generated scenarios against the formal rules
+
+`lab trace -c NAME | -bin PATH [-area tunnel|breaker] [-seed N] [-count N] [-replay FILE]` drives a
+proxy as a black box and records its sockets: client, upstream proxy, target, every message to the KDC,
+and the `tunnel closed` lines on stderr. The scenarios come from the seed and hold only what an
+environment can do. A normal run has 300 scenarios for `tunnel` (`spec/rules/tunnel.md`) and 100 for
+`breaker` (`spec/rules/breaker.md`). It takes 30 to 75 s, and up to 70 s more to shorten what it rejects
+(`-no-shrink` leaves that out). It needs `TLA2TOOLS`, the path of tla2tools.jar 1.7.4, and `java` on the
+path or in `JAVA`.
+
+Two layers judge each record:
+
+- **order**: TLC looks for a behaviour of `Tunnel.tla` or `Breaker.tla` that explains the record, with
+  the hidden steps of the proxy between the visible ones (`spec/model/TunnelTrace.tla`,
+  `BreakerTrace.tla`). Each batch carries a record that must be explained and one that must not.
+- **limits**: Go code checks times and what has to happen in the end, so that a proxy that does nothing
+  fails. Bytes that sit in the kernel are counted from outside with `tcp_info`.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | all accepted |
+| 1 | a scenario is rejected, with the rule, the event and the shortest scenario that still shows it |
+| 2 | the tool failed. TLC ending in any other way than a finished search is such a failure |
+| 3 | more than 5 % undecided: the time lies in the margin that the rule leaves, or the lab stalled |
+
+What must happen at once is accepted within 1 s, the tolerance of the rules, and rejected after 1.2 s.
+Between them a run is undecided. A limit may end up to 1 s early or late, too. So the lab sets limits well
+above that: R 2.5 s, T 3 s, C 2 s, D 3 s, S 4 s, and 2 s for the breaker. The report counts how many scenarios reached each interesting state. A
+zero there means that the run says nothing about it.
+
+### Known differences
+
+What today's proxies cannot do yet has a name. A record is judged strictly first. Only one that fails is
+judged again with the differences that touch it, and the report names a smallest set of them that explains
+it. All but `short-ticket` are on by default. `-known none` makes them faults again, and `-known ID,ID`
+keeps only those. `-known all,short-ticket` has them all.
+
+| ID | Rule | What today's proxies do |
+| --- | --- | --- |
+| `tls12-client-end` | TUNNEL-14 | over TLS 1.2 the client's end of sending is passed on to the upstream proxy, after its last byte |
+| `final-drain` | TUNNEL-8 | after a refusal the client's connection is drained for less than F = 5 s, but for 0.9 s at least |
+| `cut-fin` | TUNNEL-15, 16, 17 | a tunnel that is cut ends with FIN. Bytes that are lost with it stay a fault |
+| `second-connect` | TUNNEL-7, BREAKER-16 | a 407 to a CONNECT is answered with a refusal and not with a second CONNECT. A 407 to another request still has to cause a refresh |
+| `received-status` | TUNNEL-9 | a refusal that is passed on has no `spnego-proxy; received-status=` |
+| `tunnel-log` | TUNNEL-20 | no line `tunnel closed` is written |
+| `setup-limit` | TUNNEL-6 | nothing limits the set-up of a tunnel as a whole (no flag `-tunnel-setup-timeout`) |
+| `breaker-counts-refusals` | BREAKER-8 | a refusal after a rejected password counts as a failure and can open the breaker |
+| `burst-attempts` | BREAKER-2 | after a failed attempt the requests that waited for it make another one. The request that made the first does not |
+| `early-refresh` | BREAKER-6 | an old TGT is replaced in the path of a request or not at all |
+| `short-ticket` | BREAKER-6 | with a TGT that lives for less than 30 s more, a library sends another AS request without a proof. A fault of one port, so it is off by default |
+| `proof-limit` | BREAKER-15 | nothing limits the number of proofs (no flag `-password-tries`) |
+
+`TestSwitchesOfTheTunnel`, `TestSwitchesOfTheBreaker` and `TestSwitchesInTheLimits` have a neighbouring
+fault for each switch that it must not excuse.
+
+A flag that the proxy does not have is never passed to it. The report then says that nothing here tests
+what the flag limits. With the difference switched off, the missing flag is a fault.
+
+`-final-drain` sets F, which is 5 s.
+
+### One scenario
+
+```sh
+lab trace -bin P -seed 1 -only 41 -count 5 -v  # number 41 of seed 1, five times, with the records
+lab trace -bin P -seed 1 -out DIR              # writes the record of each rejected run and its short form
+lab trace -bin P -replay DIR/tunnel-1-41.json  # runs the same steps again
+```
+
+The seed fixes what the lab does, and not how the machine schedules it. A race may need several repeats.
+
+`cmd/traceref` is a small proxy that keeps all the rules, or breaks one of them with `-fault`. With
+`-variant` it keeps them in another way: it waits for F, for example, because it cannot ask its TCP for
+acknowledgements. The tool must accept each variant without any known difference. A change of the judge
+needs both: a fault that it finds, and all variants accepted. `traceref` knows CONNECT and GET
+only and answers a POST with 400, so it fails the contract case FEAT-RULE-36.
+[`mutants/trace/RESULTS.md`](mutants/trace/RESULTS.md) says which planted faults the tool found, and
+[`mutants/trace/PORTS.md`](mutants/trace/PORTS.md) lists the faults of the three ports with a seed and a
+scenario for each.
+
+### What it assumes, and what it does not see
+
+- BREAKER-3 lets a proxy give up on a silent KDC after a time that it chooses. So an attempt that ends too
+  soon is rejected only if the same run shows the proxy waiting for such an answer 0.5 s longer than the
+  whole attempt took. With `-only` there is nothing to compare, and the fault does not show.
+- A second proof in an attempt is a fault (BREAKER-4). After a burst it can also belong to an attempt of
+  another request, so only a life with one request at a time shows it.
+- An attempt that waits for no answer sends its next message at once, or ends (BREAKER-3). The lab allows
+  1 s for the first message too. While no KDC can be reached there is no limit but `L`.
+- An answer that the proxy had not read when it gave the exchange up has no effect. The lab takes it as
+  unread if the proxy had closed the connection before the KDC answered.
+- A request that was sent up to 1 s before an attempt ends, or before the password file changes, may count
+  as one after it. The breaker itself has 0.1 s for a request near its closing (BREAKER-9).
+- TUNNEL-13 leaves the bound of the buffer free. Clearly more than 16 MiB, the product's own limit in
+  [`spec/DIFFERENCES.md`](spec/DIFFERENCES.md), and 12 MiB for the kernel's buffers is a breach of that
+  promise. Between 16 and 28 MiB a run is undecided.
+- A byte is late only if the proxy, or its TCP, had it. A send that the lab cannot follow proves nothing.
+- The line `tunnel closed` has no time of its own (TUNNEL-20). The lab ends every process with a signal and
+  reads its last lines before it says that one is missing.
+- Tickets live for 12 or 15 s in the lives that let them grow old. A sixth of that is 2 to 2.5 s, which is
+  also how early BREAKER-10 lets a proxy drop its service ticket. So only a life whose service ticket is
+  much younger than its TGT shows that a refresh runs beside the traffic.
+- `Z` is 5 s by `-password-pause`. The 17 minutes of the product are not waited for.
+- Bytes that are missing after a cut prove nothing if the receiver's own TCP may have thrown them away.
+  Such a run is undecided. It is a fault if the proxy's TCP had never sent them, or if it reset the
+  connection while it still held them.
+- An agreement counts as read by the proxy when its socket had nothing left before the abort.
+- Not seen: held bytes over TLS, where the kernel's counters include the records; cache mode and steps of
+  the clock, which need root; more than one KDC.
 
 ## Windows host sampler
 
