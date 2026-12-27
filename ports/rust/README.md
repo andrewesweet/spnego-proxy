@@ -26,6 +26,14 @@ offered AES256 alone for each unset list. For each list explicitly set to AES128
 then AES256, it offered both in that order. With only AES128 permitted and both
 lists explicitly set to AES256, both requests offered AES256 and succeeded.
 
+### Kerberos time checks
+
+Before storing a new TGT or using a new service ticket, the proxy compares its start
+time with the local system clock. The allowed difference is `clockskew` seconds in
+`[libdefaults]` (default 300). A KDC clock ahead or behind by more than this
+causes a refusal. This check does not extend the ticket's lifetime. If the KDC
+accepted the password proof, a local time refusal does not spend a password try.
+
 ## Build
 
 Needs Rust 1.101.0 (rustup reads `rust-toolchain.toml`), a C compiler, CMake and the MIT Kerberos
@@ -101,6 +109,8 @@ non-loopback. Loopback and explicit allowlists do not warn.
 
 With `-upstream-tls`, the proxy checks the trust chain, validity period, server
 purpose and proxy host against the certificate's subject alternative names.
+An issuing CA alone can be a trust anchor. A DNS wildcard must be the entire
+leftmost label and matches exactly one label.
 `-upstream-ca` replaces the default roots. `-upstream-tls-insecure` disables
 certificate verification.
 
@@ -283,7 +293,7 @@ With M = 0 nothing is counted and there is no pause.
   `Retry-After` means the proxy tries again after that time. It does not promise the KDC is back
   then. The wait is the rest of C, or the rest of Z when that is longer and proofs are used up.
   Otherwise it is 1 second. With a wrong `-user`, answers can alternate between the two because an
-  open breaker hides the cause for `-cb-timeout`.
+  open breaker hides the cause from the client for `-cb-timeout`. The log retains it.
 - **A stop that is not the password's fault.** A forged error, or a new password that has not
   reached the KDC, can stop a good value. A restart clears the mark.
 

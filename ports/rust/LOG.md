@@ -293,3 +293,67 @@ suspects a laptop stall. If it recurs, keep the trace and report it to the orche
 
 Wait for the orchestrator to confirm the v2.3 wording before starting the six library
 requirements. Part B needs a separate go-ahead. Run one lab command per lock acquisition.
+
+## Library rules before part B, 27 December 2026
+
+Contract v2.3 added LIBRARY-1 to 8. The two initial failures were FEAT-RULE-54 and
+FEAT-RULE-57. The follow-up checks also exposed a clock error under LIBRARY-6.
+No race or optimisation was part of this step.
+
+| Group | Added | Removed | Approximate minutes |
+| --- | ---: | ---: | ---: |
+| Address fallback including KDCs | 247 | 31 | 4 |
+| Breaker cause and encryption type checks | 74 | 7 | 2 |
+| Ticket times and proof accounting | 126 | 3 | 3 |
+| TLS policy checks | 60 | 0 | 2 |
+
+Counts are net source and test changes since part A. Times exclude the interruption,
+lab queue and full checks. Astra implemented the step. Opus reviewed the first dial change.
+
+### Address fallback
+
+Tokio's slice connect tries addresses in order. A silent first address could spend all
+of C, or the KDC host's entire share of L. Dividing time equally fixed the wire cases.
+Opus pointed out that it also discarded slow sockets too soon and repeated the delay at
+each KDC exchange. Instead, give the first address up to 250 ms, shorten this delay
+when time is scarce, and try the other family next. Keep two pending sockets at most.
+A third replaces the oldest, so a particularly slow address can still lose its turn.
+A refusal advances immediately. Once TCP connects only the winner carries application
+bytes. There is no replay after a TLS failure or after sending a password proof.
+
+The resolver still uses the system host table and search policy on both proxy routes.
+A paused Tokio clock tests stagger, refusal and total time including a one-second cap.
+A real SRV test fills a TCP accept queue and uses the second address of the same target.
+For a further wire check, a temporary launcher passed FEAT-RULE-57 first with
+`-dial-timeout 1s`, then with `-tunnel-setup-timeout 1s`. Both runs passed.
+
+### Kerberos
+
+Log the original failure on transitions to open, before mapping a temporary error to
+the public breaker response. A subprocess test reads JSON for opening and reopening.
+A disposable MIT 1.20.1 KDC recorded six configurations. Each explicit AS or TGS
+list overrode `permitted_enctypes` independently, preserving order. The service
+principal still uses MIT's host-to-realm mapping, independently of the login realm.
+
+With a KDC 90 s behind and a 5 s tolerance the previous binary forwarded two requests.
+With the KDC ahead it refused, but only after asking for service tickets. MIT can
+adjust the context's clock. Compare each new grant with local wall time before
+caching or use. The only new unsafe block gets and releases the MIT profile and calls
+the new FFI binding `profile_get_integer` for `clockskew`. Its output is a live
+integer and the keys are static C strings. No C source was added.
+
+Tested both signs of 90 s, first on the login KDC and then on a separate service
+realm. Two requests were refused at 5 s and both passed at 180 s in each configuration.
+With a one-proof budget, two locally refused TGTs produced two accepted proofs and
+no TGS request. Refused service tickets kept the good TGT and needed only one proof.
+With `kdc_timesync = 0`, MIT itself rejected the decrypted AS grant for skew. Counting
+that as an accepted proof required handling its local KDCREP_SKEW result too.
+
+### TLS
+
+The verifier uses a fresh root store for a custom bundle. The handshake uses the proxy
+host for identity and sends DNS SNI even in insecure mode. Tests trust only an issuing
+CA, with the server sending just the leaf. Exact names and a full wildcard passed.
+A partial wildcard failed. A separate TLS 1.2 and 1.3 fixture supplied a signed CRL
+in the bundle and a signed revoked OCSP staple. Both requests reached the upstream.
+The README records this absence of revocation checks.
