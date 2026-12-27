@@ -476,3 +476,37 @@ impl<L: Login> TokenSource for PasswordSource<L> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::krb5::KerberosTickets;
+
+    struct LocalRefusal;
+
+    impl Login for LocalRefusal {
+        type Tickets = KerberosTickets;
+
+        fn login(&self, proof: &mut Proof<'_>, _: Instant) -> Result<Self::Tickets, LoginError> {
+            proof.read()?;
+            proof.sent = true;
+            proof.accepted = true;
+            Err(LoginError::Failed("ticket outside clockskew".into()))
+        }
+    }
+
+    #[test]
+    fn locally_refused_grant_does_not_spend_a_password_try() {
+        let mut source = PasswordSource::with_limits(
+            LocalRefusal,
+            Secret::Typed(Zeroizing::new(b"test".to_vec())),
+            1,
+            Duration::from_secs(60),
+        );
+        for _ in 0..2 {
+            assert!(matches!(source.token(), Err(AuthError::Temporary { .. })));
+            assert!(source.barred(Instant::now()).is_none());
+            assert!(source.tickets.is_none());
+        }
+    }
+}
