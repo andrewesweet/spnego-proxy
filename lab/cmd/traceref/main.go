@@ -18,7 +18,6 @@ import (
 	"io"
 	"log/slog"
 	"maps"
-	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -172,8 +171,17 @@ func main() {
 	fs.IntVar(&c.m, "password-tries", 4, "")
 	fs.DurationVar(&c.z, "password-pause", 17*time.Minute, "")
 	fs.BoolVar(new(bool), "debug", false, "")
+	fs.Usage = func() {
+		if c.fault == "flag-limits" {
+			fs.Lookup("password-tries").DefValue = "5"
+		}
+		fmt.Fprintln(os.Stderr, "Usage of spnego-proxy:")
+		fs.PrintDefaults()
+	}
 	names := fs.Bool("names", false, "print the faults and the variants, and end")
-	switch err := fs.Parse(os.Args[1:]); {
+	err := fs.Parse(os.Args[1:])
+	c.auth.fault, c.auth.variant = c.fault, c.variant
+	switch {
 	case errors.Is(err, flag.ErrHelp):
 		return
 	case err != nil:
@@ -181,7 +189,7 @@ func main() {
 	case *names:
 		printNames()
 		return
-	case c.m < 0 || c.m > math.MaxUint32 || c.z <= 0: // BREAKER-15
+	case c.badLimits():
 		fmt.Fprintln(os.Stderr, "-password-tries is 0 to 4294967295, and -password-pause is more than 0")
 		fs.Usage()
 		os.Exit(1)
@@ -194,7 +202,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, "unknown variant", c.variant)
 		os.Exit(2)
 	}
-	c.auth.fault, c.auth.variant = c.fault, c.variant
 	c.log = slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	if err := errors.Join(c.setUp(c.proxy), c.configure(*conf)); err != nil && c.noproxy != "*" {
 		fmt.Fprintln(os.Stderr, err)

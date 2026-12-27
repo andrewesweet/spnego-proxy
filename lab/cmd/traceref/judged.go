@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/textproto"
 	"os"
@@ -24,6 +25,10 @@ import (
 
 func init() {
 	maps.Copy(faults, map[string]string{
+		"raw-token":       "FEAT-AUTH-1: sends a Kerberos token without the wrapping of SPNEGO",
+		"spn-given":       "FEAT-AUTH-3: does not know that service@host is service/host",
+		"line-end":        "FEAT-AUTH-4: takes the end of the line for a part of the password",
+		"flag-limits":     "BREAKER-9, 15: other defaults and other ranges for the flags of the limits",
 		"early-write-cut": "TUNNEL-16: cuts a blocked write at T/4 and then waits for F",
 		"rash-write-cut":  "TUNNEL-16: cuts a blocked write at T/4 and resets at once",
 		"abort-fin-direct": "TUNNEL-15: ends the other side with FIN after an abort, but only in " +
@@ -111,6 +116,14 @@ func (a *auth) span(d time.Duration, fault string, num, den time.Duration) time.
 	return d
 }
 
+// badLimits checks the ranges of the flags (BREAKER-9 and 15).
+func (a *auth) badLimits() bool {
+	if a.fault == "flag-limits" {
+		return a.n > math.MaxInt32
+	}
+	return a.m < 0 || a.m > math.MaxUint32 || a.z <= 0
+}
+
 // setUp reads the flags of the login as the real proxies do.
 func (a *auth) setUp(proxy string) error {
 	if a.spn == "" {
@@ -118,7 +131,9 @@ func (a *auth) setUp(proxy string) error {
 		a.spn = "HTTP/" + host
 		a.log.Info("inferred service principal name", "spn", a.spn)
 	}
-	a.spn = strings.Replace(a.spn, "@", "/", 1)
+	if a.fault != "spn-given" {
+		a.spn = strings.Replace(a.spn, "@", "/", 1)
+	}
 	if a.user == "" {
 		return nil
 	}

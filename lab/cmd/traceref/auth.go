@@ -115,6 +115,9 @@ func (a *auth) configure(path string) error {
 // password reads the value, which is empty if it is missing.
 func (a *auth) password() string {
 	b, _ := os.ReadFile(a.file)
+	if a.fault == "line-end" {
+		return string(b)
+	}
 	return strings.TrimRight(string(b), "\r\n")
 }
 
@@ -578,6 +581,9 @@ func (a *auth) token() []byte {
 	kerberos := []byte{0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02}
 	spnego := []byte{0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02}
 	inner := krb.Put(0x60, kerberos, []byte{1, 0}, a.apReq(a.service, sum, krb.UsageAuthenticator, now))
+	if a.fault == "raw-token" {
+		return inner
+	}
 	a.first = krb.Put(0x60, spnego, krb.Put(0xa0, krb.Put(0x30,
 		krb.Put(0xa0, krb.Put(0x30, kerberos)), krb.Put(0xa2, krb.Put(0x04, inner)))))
 	return a.first
