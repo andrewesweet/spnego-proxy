@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"sync/atomic"
@@ -10,14 +11,25 @@ import (
 
 type tunnelConn struct {
 	net.Conn
-	clock       atomic.Pointer[tunnelClock]
-	writeClosed atomic.Bool
+	clock        atomic.Pointer[tunnelClock]
+	writeClosed  atomic.Bool
+	tlsTransport bool
+}
+
+// crypto/tls accepts a transport FIN between records as EOF. For a proxy
+// this must remain distinguishable from the peer's authenticated close_notify.
+func (c *tunnelConn) readTransport(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if c.tlsTransport && errors.Is(err, io.EOF) {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 func (c *tunnelConn) Read(p []byte) (int, error) {
 	clock := c.clock.Load()
 	if clock == nil || clock.timeout <= 0 {
-		return c.Conn.Read(p)
+		return c.readTransport(p)
 	}
 	for {
 		remaining := clock.remaining()
@@ -27,7 +39,7 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 		if err := c.SetReadDeadline(time.Now().Add(remaining)); err != nil {
 			return 0, err
 		}
-		n, err := c.Conn.Read(p)
+		n, err := c.readTransport(p)
 		if n > 0 {
 			clock.touch()
 		}

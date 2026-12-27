@@ -8,7 +8,7 @@ import (
 )
 
 // lingerTimeout limits how long a finished client connection stays half-open.
-const lingerTimeout = 2 * time.Second
+const lingerTimeout = 5 * time.Second
 
 // finishClientConn ends the response stream and then discards what the client
 // still sends, until the client closes, lingerTimeout has passed in all, or ctx
