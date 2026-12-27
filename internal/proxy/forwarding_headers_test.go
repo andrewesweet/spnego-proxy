@@ -162,16 +162,14 @@ func TestXForwardedProtoAddedWithXFF(t *testing.T) {
 	}
 }
 
-// TestXForwardedProtoNotOverwritten verifies that a pre-existing
-// X-Forwarded-Proto value is not replaced.
-func TestXForwardedProtoNotOverwritten(t *testing.T) {
+func TestXForwardedProtoReplaced(t *testing.T) {
 	rec := proxyRoundTrip(t,
-		http.Header{headerXForwardedProto: {"https"}},
+		http.Header{headerXForwardedProto: {"https", "untrusted"}},
 		withForwardingConfig(ForwardingConfig{XForwardedForEnabled: true}),
 	)
 
-	if got := rec.Header.Get(headerXForwardedProto); got != "https" {
-		t.Errorf("X-Forwarded-Proto: want existing %q preserved, got %q", "https", got)
+	if got := rec.Header.Get(headerXForwardedProto); got != "http" || len(rec.Header.Values(headerXForwardedProto)) != 1 {
+		t.Errorf("X-Forwarded-Proto: want %q, got %q", "http", got)
 	}
 }
 
@@ -196,16 +194,14 @@ func TestXForwardedHostAddedWithXFF(t *testing.T) {
 	}
 }
 
-// TestXForwardedHostNotOverwritten verifies that a pre-existing
-// X-Forwarded-Host value is not replaced.
-func TestXForwardedHostNotOverwritten(t *testing.T) {
+func TestXForwardedHostReplaced(t *testing.T) {
 	rec := proxyRoundTrip(t,
-		http.Header{headerXForwardedHost: {"original.example.com"}},
+		http.Header{headerXForwardedHost: {"original.example.com", "untrusted"}},
 		withForwardingConfig(ForwardingConfig{XForwardedForEnabled: true}),
 	)
 
-	if got := rec.Header.Get(headerXForwardedHost); got != "original.example.com" {
-		t.Errorf("X-Forwarded-Host: want existing %q preserved, got %q", "original.example.com", got)
+	if got := rec.Header.Get(headerXForwardedHost); got != "example.com" || len(rec.Header.Values(headerXForwardedHost)) != 1 {
+		t.Errorf("X-Forwarded-Host: want %q, got %q", "example.com", got)
 	}
 }
 
@@ -307,7 +303,7 @@ func TestAppendedHeadersKeepEveryFieldLine(t *testing.T) {
 		p.SetForwardingConfig(ForwardingConfig{ForwardedEnabled: true, XForwardedForEnabled: true})
 	})
 
-	assertHeaderPresent(t, req.Header, headerVia, "1.1 a, 1.0 b, 1.1 c, HTTP/1.1 "+testPseudonym)
+	assertHeaderPresent(t, req.Header, headerVia, "1.1 a, 1.0 b, 1.1 c, 1.1 "+testPseudonym)
 	assertHeaderPresent(t, req.Header, headerXForwardedFor, "10.0.0.1, 10.0.0.2, 127.0.0.1")
 	if got := req.Header.Get(headerForwarded); !strings.HasPrefix(got, "for=_a, for=_b, for=_") {
 		t.Errorf("Forwarded = %q, want both existing elements before the proxy's", got)
@@ -339,7 +335,7 @@ func TestResponseViaKeepsEveryFieldLine(t *testing.T) {
 				t.Fatalf("read response: %v", err)
 			}
 			_ = resp.Body.Close()
-			assertHeaderPresent(t, resp.Header, headerVia, "1.1 a, 1.1 b, HTTP/1.1 "+testPseudonym)
+			assertHeaderPresent(t, resp.Header, headerVia, "1.1 a, 1.1 b, 1.1 "+testPseudonym)
 		})
 	}
 }

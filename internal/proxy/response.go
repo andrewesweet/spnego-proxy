@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -192,6 +193,9 @@ func readForwardableResponse(upstreamReader *headReader, req *http.Request, pseu
 		return nil, err
 	}
 
+	if resp.ProtoMajor != 1 || resp.StatusCode < 100 || resp.StatusCode > 599 {
+		return nil, errMalformedResponse
+	}
 	if resp.StatusCode == http.StatusSwitchingProtocols {
 		return nil, errSwitchedProtocols
 	}
@@ -226,12 +230,13 @@ func readForwardableResponse(upstreamReader *headReader, req *http.Request, pseu
 
 	// B1 (RFC 9110 §7.6.1): ReadResponse has already turned Connection: close
 	// into resp.Close, so removing the header does not lose the signal.
-	removeHopByHop(resp.Header)
+	removeResponseHops(resp)
 
 	// B3 (RFC 9110 §11.7.2): Proxy-Authenticate is hop-by-hop — it applies
 	// only between the client and the next inbound proxy. Strip it before
 	// relaying the response downstream.
 	resp.Header.Del(headerProxyAuthenticate)
+	resp.Header.Del("Proxy-Authentication-Info")
 
 	// RFC 9110 §7.6.3: a forward proxy MUST add Via to responses.
 	injectVia(resp.Header, resp.Proto, pseudonym)
@@ -283,10 +288,35 @@ func relayInterimResponse(client net.Conn, req *http.Request, resp *http.Respons
 	return writeResponseHead(client, resp, false)
 }
 
+// Request.Write closes its input even on a failed write. The net/http body
+// would drain unread content then, possibly waiting forever for a client.
+// Only the session owns that input. EOF includes the last chunk and trailers.
+type uploadBody struct {
+	io.Reader
+	done bool
+}
+
+func (b *uploadBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	b.done = errors.Is(err, io.EOF)
+	return n, err
+}
+func (*uploadBody) Close() error { return nil }
+
+func consumed(req *http.Request) bool {
+	if b, ok := req.Body.(*uploadBody); ok {
+		return b.done
+	}
+	return req.Body == nil || req.Body == http.NoBody
+}
+
 // exchangeRequest reads responses while an Expect upload is being written, so
 // a client waiting for 100 Continue can receive it before sending its body.
 // Other requests retain the synchronous write-before-read path.
 func exchangeRequest(client net.Conn, clientReader *headReader, upstream *responseConn, req *http.Request, writeRequest func() error, readOne func() (*http.Response, error)) (resp *http.Response, requestWriteErr, clientWriteErr, err error) {
+	if !consumed(req) {
+		req.Body = &uploadBody{Reader: req.Body}
+	}
 	expectContinue := false
 	for _, value := range req.Header.Values("Expect") {
 		for token := range strings.SplitSeq(value, ",") {

@@ -104,7 +104,8 @@ func TestTunnelBulkBothWays(t *testing.T) {
 }
 
 // TestTunnelBulkStalledReader checks that a tunnel whose reader takes nothing
-// ends after the idle timeout, with bytes on their way inside the kernel.
+// is cut at the T limit and closes within the final F drain, with bytes on
+// their way inside the kernel.
 func TestTunnelBulkStalledReader(t *testing.T) {
 	client, conn, peer, upstream := newTunnelTestConnections(t, "tcp")
 	const idleTimeout = 300 * time.Millisecond
@@ -122,7 +123,13 @@ func TestTunnelBulkStalledReader(t *testing.T) {
 		t.Fatal(err)
 	}
 	stalled := time.Now()
-	waitForDone(t, done)
+	closeBudget := idleTimeout + lingerTimeout + time.Second
+	select {
+	case <-done:
+	case <-time.After(closeBudget):
+		t.Fatalf("stalled tunnel still open after %v (T %v plus final drain %v)",
+			closeBudget, idleTimeout, lingerTimeout)
+	}
 	if waited := time.Since(stalled); waited < idleTimeout*9/10 {
 		t.Errorf("the tunnel ended after %v, before the idle timeout", waited)
 	}

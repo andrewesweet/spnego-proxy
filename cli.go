@@ -19,18 +19,19 @@ type cliConfig struct {
 	SPN   string
 	Debug bool
 
-	DialTimeout     time.Duration
-	ReadTimeout     time.Duration
-	DrainTimeout    time.Duration
-	KeepAlive       time.Duration
-	IdleTimeout     time.Duration
-	ResponseTimeout time.Duration
-	MaxConns        int
-	ConnectPorts    string
-	AllowedIPs      string
-	NoProxy         string
-	CBThreshold     int64
-	CBTimeout       time.Duration
+	DialTimeout        time.Duration
+	ReadTimeout        time.Duration
+	DrainTimeout       time.Duration
+	KeepAlive          time.Duration
+	IdleTimeout        time.Duration
+	ResponseTimeout    time.Duration
+	TunnelSetupTimeout time.Duration
+	MaxConns           int
+	ConnectPorts       string
+	AllowedIPs         string
+	NoProxy            string
+	CBThreshold        int64
+	CBTimeout          time.Duration
 
 	Forwarded     bool
 	XForwardedFor bool
@@ -39,11 +40,13 @@ type cliConfig struct {
 	UpstreamCA          string
 	UpstreamTLSInsecure bool
 
-	CfgFile      string
-	User         string
-	Realm        string
-	PasswordFile string
-	ShowVersion  bool
+	CfgFile       string
+	User          string
+	Realm         string
+	PasswordFile  string
+	PasswordTries int64
+	PasswordPause time.Duration
+	ShowVersion   bool
 }
 
 // parseFlags defines the CLI flags, parses args, and returns the populated
@@ -67,6 +70,8 @@ func parseFlags(args []string) (*cliConfig, *flag.FlagSet, error) {
 		"idle timeout for CONNECT tunnels; connections with no data flow are closed after this duration (0 to disable)")
 	fs.DurationVar(&c.ResponseTimeout, "response-timeout", 5*time.Minute,
 		"timeout for the next bytes of a response from the upstream proxy or a -noproxy target (0 to disable)")
+	fs.DurationVar(&c.TunnelSetupTimeout, "tunnel-setup-timeout", 10*time.Minute,
+		"timeout for setting up a CONNECT tunnel from admission to its outcome (0 to disable)")
 	fs.IntVar(&c.MaxConns, "max-conns", 512, "maximum number of concurrent connections (0 for unlimited)")
 	fs.StringVar(&c.ConnectPorts, "connect-ports", "443", "comma-separated list of ports allowed for CONNECT tunneling (default: 443; use "+proxy.ConnectPortWildcard+" for all)")
 	fs.StringVar(&c.AllowedIPs, "allowed-ips", "",
@@ -93,6 +98,10 @@ func parseFlags(args []string) (*cliConfig, *flag.FlagSet, error) {
 	fs.StringVar(&c.User, "user", "", "kerberos user name")
 	fs.StringVar(&c.Realm, "realm", "", "kerberos realm")
 	fs.StringVar(&c.PasswordFile, "password-file", "", "password file path (re-read for each login; logins stop after a KDC password rejection until the password value changes; trailing CR/LF ignored)")
+	fs.Int64Var(&c.PasswordTries, "password-tries", 4,
+		"password proofs the KDC did not accept before the pause (0 to 4294967295; 0 disables the limit)")
+	fs.DurationVar(&c.PasswordPause, "password-pause", 17*time.Minute,
+		"wait after -password-tries proofs that the KDC did not accept (must be greater than 0)")
 	fs.BoolVar(&c.ShowVersion, "version", false, "print version information and exit")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "%s\n\n", versionString())
@@ -108,19 +117,52 @@ func parseFlags(args []string) (*cliConfig, *flag.FlagSet, error) {
 
 // cbThresholdMax is the largest value -cb-threshold accepts: the threshold is
 // stored as a uint32 by the circuit breaker, so a larger value would wrap.
-const cbThresholdMax = 1<<32 - 1
+// passwordTriesMax is the largest value -password-tries accepts: the proof
+// count is stored as a uint32, so a larger value would wrap.
+const (
+	cbThresholdMax   = 1<<32 - 1
+	passwordTriesMax = 1<<32 - 1
+)
 
 // validateFlags rejects flag values that would silently change the behaviour of
-// the component they configure. The circuit breaker is the only such component
-// today: gobreaker replaces a Timeout of zero or less with its 60s default, and
-// the breaker opens on the first failure when the threshold is 0 because
-// ConsecutiveFailures >= 0 always holds.
+// the component they configure. The circuit breaker needs a positive threshold
+// (the breaker opens on the first failure when it is 0 because
+// ConsecutiveFailures >= 0 always holds) and a positive timeout (gobreaker
+// replaces a Timeout of zero or less with its 60s default). Round two also
+// rejects an empty CONNECT port list (HTTP-2), negative durations (HTTP-10),
+// and out-of-range password proof limits (BREAKER-15); zero keeps each flag's
+// documented meaning.
 func validateFlags(c *cliConfig) error {
 	if c.CBThreshold <= 0 || c.CBThreshold > cbThresholdMax {
 		return fmt.Errorf("-cb-threshold must be between 1 and %d, got %d", cbThresholdMax, c.CBThreshold)
 	}
 	if c.CBTimeout <= 0 {
 		return fmt.Errorf("-cb-timeout must be greater than 0, got %v", c.CBTimeout)
+	}
+	if c.PasswordTries < 0 || c.PasswordTries > passwordTriesMax {
+		return fmt.Errorf("-password-tries must be between 0 and %d, got %d", passwordTriesMax, c.PasswordTries)
+	}
+	if c.PasswordPause <= 0 {
+		return fmt.Errorf("-password-pause must be greater than 0, got %v", c.PasswordPause)
+	}
+	if len(proxy.SplitCSV(c.ConnectPorts)) == 0 {
+		return fmt.Errorf("-connect-ports must contain at least one port (use %s for all ports)", proxy.ConnectPortWildcard)
+	}
+	for _, d := range []struct {
+		name  string
+		value time.Duration
+	}{
+		{"dial-timeout", c.DialTimeout},
+		{"read-timeout", c.ReadTimeout},
+		{"drain-timeout", c.DrainTimeout},
+		{"keepalive", c.KeepAlive},
+		{"idle-timeout", c.IdleTimeout},
+		{"response-timeout", c.ResponseTimeout},
+		{"tunnel-setup-timeout", c.TunnelSetupTimeout},
+	} {
+		if d.value < 0 {
+			return fmt.Errorf("-%s must not be negative, got %v", d.name, d.value)
+		}
 	}
 	return nil
 }
@@ -134,8 +176,12 @@ func buildProvider(c *cliConfig) (proxy.TokenProvider, error) {
 	var err error
 
 	if c.User != "" {
-		// Explicit user provided — use gokrb5 password-based auth on any platform
-		provider, err = proxy.NewGokrb5TokenProvider(c.User, c.Realm, c.CfgFile, c.PasswordFile, c.Proxy, c.SPN, c.Debug)
+		var password *proxy.Gokrb5TokenProvider
+		password, err = proxy.NewGokrb5TokenProvider(c.User, c.Realm, c.CfgFile, c.PasswordFile, c.Proxy, c.SPN, c.Debug)
+		if err == nil {
+			password.SetPasswordLimits(uint32(c.PasswordTries), c.PasswordPause) //nolint:gosec // validated in validateFlags
+			provider = password
+		}
 	} else {
 		// Try platform-native GSS-API (macOS) or error on other platforms
 		provider, err = proxy.NewNativeTokenProvider(c.Proxy, c.SPN)
@@ -184,18 +230,19 @@ func buildConfig(c *cliConfig, provider proxy.TokenProvider, pseudonym string) p
 	}
 
 	return proxy.Config{
-		Upstream:        c.Proxy,
-		Provider:        provider,
-		Pseudonym:       pseudonym,
-		DialTimeout:     c.DialTimeout,
-		ReadTimeout:     c.ReadTimeout,
-		KeepAlive:       c.KeepAlive,
-		IdleTimeout:     c.IdleTimeout,
-		ResponseTimeout: c.ResponseTimeout,
-		MaxConns:        c.MaxConns,
-		ConnectPorts:    proxy.SplitCSV(c.ConnectPorts),
-		AllowedIPs:      allowList,
-		NoProxy:         noProxy,
+		Upstream:           c.Proxy,
+		Provider:           provider,
+		Pseudonym:          pseudonym,
+		DialTimeout:        c.DialTimeout,
+		ReadTimeout:        c.ReadTimeout,
+		KeepAlive:          c.KeepAlive,
+		IdleTimeout:        c.IdleTimeout,
+		ResponseTimeout:    c.ResponseTimeout,
+		TunnelSetupTimeout: c.TunnelSetupTimeout,
+		MaxConns:           c.MaxConns,
+		ConnectPorts:       proxy.SplitCSV(c.ConnectPorts),
+		AllowedIPs:         allowList,
+		NoProxy:            noProxy,
 		Forwarding: proxy.ForwardingConfig{
 			ForwardedEnabled:     c.Forwarded,
 			XForwardedForEnabled: c.XForwardedFor,

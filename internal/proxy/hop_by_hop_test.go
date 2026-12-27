@@ -87,10 +87,10 @@ func TestB2_RFC9110_ClientProxyAuthorizationConsumed(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// E1 — RFC 9112 §6.1: TE + CL conflict resolved by removing CL
+// E1 — RFC 9112 §6.1: Reject conflicting request framing
 // ---------------------------------------------------------------------------
 
-func TestE1_RFC9112_TEAndCLConflictRemovesCL(t *testing.T) {
+func TestE1_RFC9112_TEAndCLRequestRefused(t *testing.T) {
 	upstream := NewMockUpstreamProxy(t, nil)
 	defer upstream.Close()
 
@@ -121,20 +121,12 @@ func TestE1_RFC9112_TEAndCLConflictRemovesCL(t *testing.T) {
 		t.Fatalf("read response: %v", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	assertStatusCode(t, resp, http.StatusOK)
-
-	reqs := upstream.Requests()
-	if len(reqs) != 1 {
-		t.Fatalf("upstream received %d requests, want 1", len(reqs))
+	assertStatusCode(t, resp, http.StatusBadRequest)
+	if !resp.Close || resp.Header.Get(headerProxyStatus) != "spnego-proxy; error=http_request_error" {
+		t.Errorf("error close=%v headers=%v", resp.Close, resp.Header)
 	}
-
-	// Content-Length must be absent.
-	assertHeaderAbsent(t, reqs[0].Header, headerContentLength)
-
-	// Transfer-Encoding (chunked framing) must still be present so the
-	// upstream can correctly decode the body.
-	if len(reqs[0].TransferEncoding) == 0 || reqs[0].TransferEncoding[0] != "chunked" {
-		t.Errorf("expected Transfer-Encoding: chunked to be preserved, got %v", reqs[0].TransferEncoding)
+	if n := len(upstream.Requests()); n != 0 {
+		t.Errorf("upstream received %d requests", n)
 	}
 }
 
@@ -683,7 +675,7 @@ func TestA1_RFC9110_ViaAppendedOnForwardedRequest(t *testing.T) {
 	upReq := proxyRoundTrip(t, nil)
 
 	via := upReq.Header.Get(headerVia)
-	want := "HTTP/1.1 " + testPseudonym
+	want := "1.1 " + testPseudonym
 	if via != want {
 		t.Errorf("Via header: want %q, got %q", want, via)
 	}
@@ -697,7 +689,7 @@ func TestA1_RFC9110_ViaPreservesExistingEntries(t *testing.T) {
 	})
 
 	via := upReq.Header.Get(headerVia)
-	want := "1.1 other-proxy, HTTP/1.1 " + testPseudonym
+	want := "1.1 other-proxy, 1.1 " + testPseudonym
 	if via != want {
 		t.Errorf("Via header: want %q, got %q", want, via)
 	}
@@ -732,7 +724,7 @@ func TestA1_RFC9110_ViaAppendedOnResponse(t *testing.T) {
 	assertStatusCode(t, resp, http.StatusOK)
 
 	via := resp.Header.Get(headerVia)
-	want := "HTTP/1.1 " + testPseudonym
+	want := "1.1 " + testPseudonym
 	if via != want {
 		t.Errorf("response Via header: want %q, got %q", want, via)
 	}
@@ -839,7 +831,7 @@ func TestA2_RFC9110_DifferentPseudonymNotDetectedAsLoop(t *testing.T) {
 	})
 
 	via := upReq.Header.Get(headerVia)
-	want := "1.1 some-other-proxy, HTTP/1.1 " + testPseudonym
+	want := "1.1 some-other-proxy, 1.1 " + testPseudonym
 	if via != want {
 		t.Errorf("Via header: want %q, got %q", want, via)
 	}
@@ -892,8 +884,8 @@ func TestInjectVia_EmptyHeader(t *testing.T) {
 	h := make(http.Header)
 	injectVia(h, "HTTP/1.1", "test-proxy")
 
-	if got := h.Get(headerVia); got != "HTTP/1.1 test-proxy" {
-		t.Errorf("Via: want %q, got %q", "HTTP/1.1 test-proxy", got)
+	if got := h.Get(headerVia); got != "1.1 test-proxy" {
+		t.Errorf("Via: want %q, got %q", "1.1 test-proxy", got)
 	}
 }
 
@@ -901,7 +893,7 @@ func TestInjectVia_AppendsToExisting(t *testing.T) {
 	h := http.Header{headerVia: {"1.0 first-proxy"}}
 	injectVia(h, "HTTP/1.1", "second-proxy")
 
-	want := "1.0 first-proxy, HTTP/1.1 second-proxy"
+	want := "1.0 first-proxy, 1.1 second-proxy"
 	if got := h.Get(headerVia); got != want {
 		t.Errorf("Via: want %q, got %q", want, got)
 	}
@@ -984,7 +976,7 @@ func TestHandleClientAppendsToExistingResponseVia(t *testing.T) {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
 	}
 
-	want := "1.0 upstream-proxy, HTTP/1.1 " + testPseudonym
+	want := "1.0 upstream-proxy, 1.1 " + testPseudonym
 	if got := resp.Header.Get(headerVia); got != want {
 		t.Errorf("response Via header = %q, want %q", got, want)
 	}
@@ -1096,7 +1088,7 @@ func TestHandleClientAddsViaToConnectResponse(t *testing.T) {
 	}
 
 	// Verify Via header on the CONNECT response.
-	want := "HTTP/1.1 " + testPseudonym
+	want := "1.1 " + testPseudonym
 	if got := resp.Header.Get(headerVia); got != want {
 		t.Errorf("response Via header = %q, want %q", got, want)
 	}

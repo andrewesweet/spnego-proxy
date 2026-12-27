@@ -506,6 +506,10 @@ func TestD7_UpstreamNon2xxRelayedToClient(t *testing.T) {
 		t.Fatalf("body = %q, want %q", got, "CONNECT denied by upstream")
 	}
 
+	if !resp.Close || resp.Header.Get(headerProxyStatus) != "spnego-proxy; received-status=403" {
+		t.Errorf("refusal close=%v, headers=%v", resp.Close, resp.Header)
+	}
+	_ = client.Close()
 	waitForDone(t, done)
 }
 
@@ -1079,9 +1083,10 @@ func TestConnectTunnelOneWayDownloadOutlastsIdleTimeout(t *testing.T) {
 }
 
 // TestConnectTunnelStalledReaderCloses verifies that a tunnel whose reader
-// stops reading is closed by the idle timeout. Without a write deadline the
-// proxy blocks in dst.Write once the socket buffers fill, and nothing ends the
-// tunnel until the stalled peer closes its socket.
+// stops reading is cut at the idle timeout and closed within the final drain.
+// Without a write deadline the proxy blocks in dst.Write once the socket
+// buffers fill, and nothing ends the tunnel until the stalled peer closes its
+// socket.
 func TestConnectTunnelStalledReaderCloses(t *testing.T) {
 	const idleTimeout = 500 * time.Millisecond
 
@@ -1159,13 +1164,14 @@ func TestConnectTunnelStalledReaderCloses(t *testing.T) {
 	}()
 
 	// Never read the tunnel body again: the proxy's writes to this client must
-	// eventually stall and the idle timeout must end the session.
-	const closeBudget = 10 * idleTimeout
+	// eventually stall, the idle timeout must cut the tunnel, and the final
+	// drain must close the session.
+	closeBudget := idleTimeout + lingerTimeout + time.Second
 	select {
 	case <-sessionDone:
 	case <-time.After(closeBudget):
-		t.Fatalf("session with a stalled reader still running %v after CONNECT with idle timeout %v",
-			closeBudget, idleTimeout)
+		t.Fatalf("session with a stalled reader still running %v after CONNECT (T %v plus final drain %v)",
+			closeBudget, idleTimeout, lingerTimeout)
 	}
 	if got := uploaded.Load(); got < 2*int64(len("upload")) {
 		t.Fatalf("upstream received %d reverse-traffic bytes, want at least two uploads", got)
@@ -1223,7 +1229,7 @@ func newTunnelTestConnections(t *testing.T, transport string) (client, conn, pee
 			t.Fatal(err)
 		}
 	}
-	if transport == "tls" {
+	if transport == "tls" || transport == "tls12" {
 		certPEM, keyPEM := generateTestCert(t)
 		cert, err := tls.X509KeyPair(certPEM, keyPEM)
 		if err != nil {
@@ -1233,9 +1239,15 @@ func newTunnelTestConnections(t *testing.T, transport string) (client, conn, pee
 		if !roots.AppendCertsFromPEM(certPEM) {
 			t.Fatal("add test TLS root")
 		}
-		raw := &tunnelConn{Conn: peer}
+		version := uint16(tls.VersionTLS13)
+		if transport == "tls12" {
+			version = tls.VersionTLS12
+			// A bare TCP FIN must not look like a close_notify.
+			upstream = &tunnelConn{Conn: upstream, tlsTransport: true}
+		}
+		raw := &tunnelConn{Conn: peer, tlsTransport: true}
 		tlsClient := tls.Client(raw, &tls.Config{RootCAs: roots, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12})
-		tlsServer := tls.Server(upstream, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+		tlsServer := tls.Server(upstream, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, MaxVersion: version})
 		handshakeDone := make(chan error, 1)
 		go func() { handshakeDone <- tlsServer.Handshake() }()
 		if err := tlsClient.Handshake(); err != nil {
@@ -1358,11 +1370,12 @@ func TestForwardTunnelStalledReaderClosesBothDirections(t *testing.T) {
 					// The budget absorbs the platform ramp before the stall
 					// solidifies: darwin's receive autotuning
 					// delays the solid stall past Linux's millisecond-scale
-					// saturation. pipe has no kernel buffer, so the virtual-time
-					// budget stays tight.
+					// saturation. pipe has no kernel buffer, so its
+					// virtual-time budget only needs room for the final F
+					// drain after T.
 					closeBudget := 30 * timeout
 					if transport == "pipe" {
-						closeBudget = 2 * timeout
+						closeBudget = timeout + lingerTimeout + time.Second
 					}
 					client, conn, peer, upstream := newTunnelTestConnections(t, transport)
 					fixtureDeadline := time.Now().Add(2 * closeBudget)
@@ -1440,7 +1453,7 @@ func TestForwardTunnelStalledReaderClosesBothDirections(t *testing.T) {
 }
 
 func TestForwardTunnelEOFAllowsReverseReply(t *testing.T) {
-	for _, transport := range []string{"tcp", "tls"} {
+	for _, transport := range []string{"tcp", "tls12", "tls"} {
 		for _, timeout := range []time.Duration{0, time.Second} {
 			t.Run(fmt.Sprintf("%s/%v", transport, timeout), func(t *testing.T) {
 				client, conn, peer, upstream := newTunnelTestConnections(t, transport)
@@ -1455,7 +1468,17 @@ func TestForwardTunnelEOFAllowsReverseReply(t *testing.T) {
 				if err := closeWrite(client); err != nil {
 					t.Fatalf("half-close client: %v", err)
 				}
+				if transport == "tls12" {
+					_ = upstream.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+				}
 				request, err := io.ReadAll(upstream)
+				if transport == "tls12" {
+					if !isTimeoutError(err) {
+						t.Fatalf("client end passed on before TLS 1.2 reply: %v", err)
+					}
+					_ = upstream.SetReadDeadline(time.Now().Add(2 * time.Second))
+					err = nil
+				}
 				if err != nil || string(request) != "request" {
 					t.Fatalf("half-closed request: %q, %v", request, err)
 				}
@@ -1464,6 +1487,11 @@ func TestForwardTunnelEOFAllowsReverseReply(t *testing.T) {
 				}
 				if err := closeWrite(upstream); err != nil {
 					t.Fatalf("half-close upstream: %v", err)
+				}
+				if transport == "tls12" {
+					if extra, err := io.ReadAll(upstream); err != nil || len(extra) != 0 {
+						t.Fatalf("expected TLS 1.2 close_notify, got %q, %v", extra, err)
+					}
 				}
 				reply, err := io.ReadAll(client)
 				if err != nil || string(reply) != "reply" {

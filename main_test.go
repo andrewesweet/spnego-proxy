@@ -26,6 +26,68 @@ func (p *closingProvider) Close() error {
 	return p.closeErr
 }
 
+// staticListener exposes a fixed net.Addr for listener classification tests.
+type staticListener struct {
+	addr net.Addr
+}
+
+func (l staticListener) Accept() (net.Conn, error) { return nil, errors.New("not implemented") }
+func (l staticListener) Close() error              { return nil }
+func (l staticListener) Addr() net.Addr            { return l.addr }
+
+// TestListenerNeedsRestrictionWarning pins HTTP-11 address classification:
+// loopback listeners never warn, wildcard and other non-loopback bound
+// addresses warn unless an allowlist is configured.
+func TestListenerNeedsRestrictionWarning(t *testing.T) {
+	allowed := []*net.IPNet{{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(32, 32)}}
+	tests := []struct {
+		name    string
+		ip      net.IP
+		allowed []*net.IPNet
+		want    bool
+	}{
+		{"ipv4 loopback", net.ParseIP("127.0.0.1"), nil, false},
+		{"ipv4 loopback other", net.ParseIP("127.0.0.2"), nil, false},
+		{"ipv6 loopback", net.ParseIP("::1"), nil, false},
+		{"ipv4 wildcard", net.ParseIP("0.0.0.0"), nil, true},
+		{"ipv6 wildcard", net.ParseIP("::"), nil, true},
+		{"non-loopback", net.ParseIP("192.0.2.10"), nil, true},
+		{"wildcard with allowlist", net.ParseIP("0.0.0.0"), allowed, false},
+		{"loopback with allowlist", net.ParseIP("127.0.0.1"), allowed, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l := staticListener{addr: &net.TCPAddr{IP: tt.ip, Port: 8080}}
+			if got := listenerNeedsRestrictionWarning(l, tt.allowed); got != tt.want {
+				t.Errorf("listenerNeedsRestrictionWarning(%v, %v) = %v, want %v", tt.ip, tt.allowed, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestWarnUnrestrictedListenerLogsOnce pins that an unrestricted non-loopback
+// listener emits exactly one JSON WARN line mentioning -allowed-ips, and that
+// loopback or an explicit allowlist emits none.
+func TestWarnUnrestrictedListenerLogsOnce(t *testing.T) {
+	var log bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&log, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	allowed := []*net.IPNet{{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(32, 32)}}
+	warnUnrestrictedListener(staticListener{addr: &net.TCPAddr{IP: net.ParseIP("0.0.0.0"), Port: 8080}}, nil)
+	warnUnrestrictedListener(staticListener{addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8080}}, nil)
+	warnUnrestrictedListener(staticListener{addr: &net.TCPAddr{IP: net.ParseIP("0.0.0.0"), Port: 8080}}, allowed)
+
+	lines := strings.Split(strings.TrimSpace(log.String()), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("warning lines = %d, want 1; log:\n%s", len(lines), log.String())
+	}
+	if !strings.Contains(lines[0], `"level":"WARN"`) || !strings.Contains(lines[0], "-allowed-ips") {
+		t.Errorf("warning line = %s, want WARN mentioning -allowed-ips", lines[0])
+	}
+}
+
 // TestShutdownClosesProvider checks that shutdown closes the authentication
 // source once through the circuit breaker and logs an error of that call.
 func TestShutdownClosesProvider(t *testing.T) {

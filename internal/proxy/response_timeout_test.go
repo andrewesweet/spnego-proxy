@@ -158,7 +158,7 @@ func readResponseHead(t *testing.T, br *bufio.Reader) (int, http.Header) {
 }
 
 // TestResponseTimeoutSilentServerGet checks that a GET with no answer from a
-// silent server or upstream gets the contract 504 and both connections close.
+// silent server or upstream gets 504 and keeps the client connection open.
 func TestResponseTimeoutSilentServerGet(t *testing.T) {
 	for _, route := range timeoutRoutes() {
 		t.Run(route.name, func(t *testing.T) {
@@ -167,14 +167,14 @@ func TestResponseTimeoutSilentServerGet(t *testing.T) {
 			client := dialRawClient(t, proxy.addr)
 
 			writeProxyGet(t, client, requestHost(serverAddr, route.direct), "/")
-			assertResponseTimeout504(t, readAllUntilClose(t, client))
+			assertExactProxyErrorKeepOpen(t, readOneRawResponse(t, bufio.NewReader(client), http.MethodGet), http.StatusGatewayTimeout, "spnego-proxy; error=connection_read_timeout", "197", responseTimeoutBody)
 			waitForServerClosure(t, events)
 		})
 	}
 }
 
 // TestResponseTimeoutSilentUpstreamConnect checks that a silent upstream on
-// CONNECT gets the contract 504 and both connections close.
+// CONNECT gets 504 and keeps the client connection open.
 func TestResponseTimeoutSilentUpstreamConnect(t *testing.T) {
 	serverAddr, events := startProbeTCPServer(t, nil)
 	proxy := startTimeoutTestProxy(t, serverAddr, responseTimeoutTest, false)
@@ -651,7 +651,7 @@ func TestResponseTimeoutKeepAliveIdle(t *testing.T) {
 }
 
 // TestResponseTimeoutPartialStatusLine checks that a partial status line
-// followed by a stall gets the contract 504 and closes both connections.
+// followed by a stall gets 504 and closes the server connection.
 func TestResponseTimeoutPartialStatusLine(t *testing.T) {
 	for _, route := range timeoutRoutes() {
 		t.Run(route.name, func(t *testing.T) {
@@ -663,7 +663,7 @@ func TestResponseTimeoutPartialStatusLine(t *testing.T) {
 			client := dialRawClient(t, proxy.addr)
 
 			writeProxyGet(t, client, requestHost(serverAddr, route.direct), "/")
-			assertResponseTimeout504(t, readAllUntilClose(t, client))
+			assertExactProxyErrorKeepOpen(t, readOneRawResponse(t, bufio.NewReader(client), http.MethodGet), http.StatusGatewayTimeout, "spnego-proxy; error=connection_read_timeout", "197", responseTimeoutBody)
 			waitForServerClosure(t, events)
 		})
 	}
