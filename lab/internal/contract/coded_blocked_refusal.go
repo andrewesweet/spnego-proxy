@@ -64,7 +64,7 @@ func blockedRefusal(ctx context.Context, cc *CaseContext) error {
 		return notMeasured("client refusal is not close-delimited")
 	}
 	now := time.Now()
-	b := &blockedTunnel{name: "blocked refusal", taker: &tunnelEnd{c, br}, here: c.LocalAddr().(*net.TCPAddr).Port, there: c.RemoteAddr().(*net.TCPAddr).Port, buffered: int64(br.Buffered()), passed: -1, quiet: true, moved: now, still: now, sampled: now}
+	b := &blockedTunnel{name: "blocked refusal", taker: &tunnelEnd{conn: c, br: br}, here: c.LocalAddr().(*net.TCPAddr).Port, there: c.RemoteAddr().(*net.TCPAddr).Port, buffered: int64(br.Buffered()), passed: -1, quiet: true, moved: now, still: now, sampled: now}
 	if err = b.watch(ctx, func() bool { return time.Since(b.still) > 2400*time.Millisecond }); err != nil {
 		return err
 	}

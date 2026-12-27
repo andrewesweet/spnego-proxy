@@ -140,7 +140,7 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 		}
 	}
 	opened := time.Now()
-	b := &blockedTunnel{name: "held agreement", taker: &tunnelEnd{c, br}, here: c.LocalAddr().(*net.TCPAddr).Port, there: c.RemoteAddr().(*net.TCPAddr).Port, buffered: int64(br.Buffered() - left), passed: -1, moved: opened, still: opened, sampled: opened, quiet: mode != "clock"}
+	b := &blockedTunnel{name: "held agreement", taker: &tunnelEnd{conn: c, br: br}, here: c.LocalAddr().(*net.TCPAddr).Port, there: c.RemoteAddr().(*net.TCPAddr).Port, buffered: int64(br.Buffered() - left), passed: -1, moved: opened, still: opened, sampled: opened, quiet: mode != "clock"}
 	// ready only says the server finished writing. The proxy may still
 	// hold the tail of the GET in user space. Open the window a little at
 	// a time until a line of the agreement has entered TCP. Never read
