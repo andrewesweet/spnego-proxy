@@ -6,6 +6,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jcmturner/gokrb5/v8/client"
@@ -19,6 +22,36 @@ import (
 	"github.com/jcmturner/gokrb5/v8/types"
 )
 
+// Use the configured servers first. gokrb5's fallback SRV lookup has
+// no context, so perform that lookup within the same budget as the dial.
+func (p *Gokrb5TokenProvider) kdcs(ctx context.Context, realm string) (int, map[int]string, error) {
+	cfg := *p.cfg
+	cfg.LibDefaults.DNSLookupKDC = false
+	n, addrs, err := cfg.GetKDCs(realm, true)
+	if n > 0 || !p.cfg.LibDefaults.DNSLookupKDC {
+		return n, addrs, err
+	}
+	resolver := p.resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	// LookupSRV sorts by priority and randomises by weight within it.
+	_, servers, err := resolver.LookupSRV(ctx, "kerberos", "tcp", realm)
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(servers) == 0 {
+		return 0, nil, errors.New("no KDC available")
+	}
+	for i, srv := range servers {
+		if srv.Target == "." {
+			return 0, nil, errors.New("realm has no Kerberos service")
+		}
+		addrs[i+1] = net.JoinHostPort(srv.Target, strconv.Itoa(int(srv.Port)))
+	}
+	return len(servers), addrs, nil
+}
+
 // gokrb5's client transport can retry an authenticated AS request without
 // consulting the account guard. Use its message creation and verification
 // with a single TCP send and a shared deadline for the entire attempt.
@@ -27,23 +60,57 @@ func (p *Gokrb5TokenProvider) roundTrip(ctx context.Context, a *ticketAttempt, r
 	if err != nil {
 		return nil, err
 	}
-	n, addrs, err := p.cfg.GetKDCs(realm, true)
+	n, addrs, err := p.kdcs(ctx, realm)
 	if err != nil {
 		return nil, err
 	}
-	var conn net.Conn
-	var d net.Dialer
-	for i := 1; i <= n; i++ {
-		conn, err = d.DialContext(ctx, "tcp", addrs[i])
-		if err == nil {
-			break
+	addresses := make([]string, n)
+	for i := range addresses {
+		addresses[i] = addrs[i+1]
+	}
+	return p.sendKDC(ctx, a, realm, addresses, wire, proof)
+}
+
+func (p *Gokrb5TokenProvider) sendKDC(ctx context.Context, a *ticketAttempt, realm string, addresses []string, wire []byte, proof bool) ([]byte, error) {
+	if a.lastRealm == realm {
+		for i, addr := range addresses {
+			if addr == a.lastKDC {
+				addresses[0], addresses[i] = addr, addresses[0]
+				break
+			}
 		}
 	}
+	last := errors.New("no KDC available")
+	for i, addr := range addresses {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		serverCtx := ctx
+		cancel := func() {}
+		if i < len(addresses)-1 {
+			serverCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		}
+		reply, err := exchangeTCP(serverCtx, a, addr, wire, proof)
+		cancel()
+		var problem messages.KRBError
+		if err == nil || errors.As(err, &problem) {
+			a.lastRealm, a.lastKDC = realm, addr
+			return reply, err
+		}
+		// Once a proof might have reached a KDC it cannot be retried.
+		if proof && a.proof {
+			return nil, err
+		}
+		last = err
+	}
+	return nil, last
+}
+
+func exchangeTCP(ctx context.Context, a *ticketAttempt, addr string, wire []byte, proof bool) ([]byte, error) {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
-	}
-	if conn == nil {
-		return nil, errors.New("no KDC available")
 	}
 	defer func() { _ = conn.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -89,6 +156,29 @@ func (p *Gokrb5TokenProvider) roundTrip(ctx context.Context, a *ticketAttempt, r
 	return reply, nil
 }
 
+func (p *Gokrb5TokenProvider) serviceRealm(spn types.PrincipalName) string {
+	// The parser folds mapping keys to lower case. Preserve the SPN itself.
+	host := spn.NameString[len(spn.NameString)-1]
+	return p.cfg.ResolveRealm(strings.ToLower(host))
+}
+
+// A recent login can satisfy gokrb5's clock check even if the new
+// ticket starts outside the tolerance. Only an omitted start inherits
+// the authentication time. Skew never extends the end of a ticket.
+func (p *Gokrb5TokenProvider) checkGrant(part messages.EncKDCRepPart, now time.Time) error {
+	start := part.StartTime
+	if start.IsZero() {
+		start = part.AuthTime
+	}
+	if now.Sub(start).Abs() > p.cfg.LibDefaults.Clockskew {
+		return errors.New("ticket start exceeds configured clockskew")
+	}
+	if !now.Before(part.EndTime) {
+		return errors.New("expired ticket")
+	}
+	return nil
+}
+
 func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) error {
 	if a.tgt.due(time.Now()) || a.tgt.doubt {
 		if !a.spent && !a.missing && !a.marked {
@@ -107,8 +197,13 @@ func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) er
 	defer cl.Destroy()
 	spn := types.NewPrincipalName(nametype.KRB_NT_PRINCIPAL, p.spn)
 	tgt, realm := a.tgt, p.realm
+	targetRealm := p.serviceRealm(spn)
 	for range 6 {
-		req, err := messages.NewTGSReq(cl.Credentials.CName(), realm, p.cfg, tgt.ticket, tgt.part.Key, spn, false)
+		want := spn
+		if targetRealm != "" && targetRealm != realm {
+			want = types.PrincipalName{NameType: nametype.KRB_NT_SRV_INST, NameString: []string{"krbtgt", targetRealm}}
+		}
+		req, err := messages.NewTGSReq(cl.Credentials.CName(), realm, p.cfg, tgt.ticket, tgt.part.Key, want, false)
 		if err != nil {
 			return err
 		}
@@ -136,11 +231,14 @@ func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) er
 			return err
 		}
 		ticket := heldTicket{ticket: rep.Ticket, part: rep.DecryptedEncPart}
-		if !ticket.usable(time.Now()) {
-			return errors.New("expired ticket")
+		if err := p.checkGrant(ticket.part, time.Now()); err != nil {
+			return err
 		}
 		names := rep.Ticket.SName.NameString
 		if len(names) == 2 && names[0] == "krbtgt" && !rep.Ticket.SName.Equal(spn) {
+			if want.Equal(spn) {
+				targetRealm = ""
+			}
 			tgt, realm = &ticket, names[1]
 			continue
 		}
@@ -162,7 +260,16 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 	types.UnsetFlag(&req.ReqBody.KDCOptions, flags.Renewable)
 	types.UnsetFlag(&req.ReqBody.KDCOptions, flags.RenewableOK)
 	req.ReqBody.RTime = time.Time{}
-	wire, err := p.roundTrip(ctx, a, p.realm, &req, false)
+	realm := p.realm
+	wire, err := p.roundTrip(ctx, a, realm, &req, false)
+	for range 5 {
+		var referral messages.KRBError
+		if !errors.As(err, &referral) || referral.ErrorCode != errorcode.KDC_ERR_WRONG_REALM || referral.CRealm == "" {
+			break
+		}
+		realm = referral.CRealm
+		wire, err = p.roundTrip(ctx, a, realm, &req, false)
+	}
 	if a.sent && a.tgt != nil {
 		a.tgt.doubt = false
 	}
@@ -187,10 +294,9 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 		if err := addPreauth(cl, &req, &challenge); err != nil {
 			return err
 		}
-		wire, err = p.roundTrip(ctx, a, p.realm, &req, true)
+		wire, err = p.roundTrip(ctx, a, realm, &req, true)
 		if err != nil {
-			var problem messages.KRBError
-			a.rejected = errors.As(err, &problem) && problem.ErrorCode == errorcode.KDC_ERR_PREAUTH_FAILED
+			a.rejected = isPasswordRejection(err)
 			return err
 		}
 	}
@@ -198,11 +304,19 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 	if err := rep.Unmarshal(wire); err != nil {
 		return err
 	}
-	if ok, err := rep.Verify(p.cfg, cl.Credentials, req); !ok {
+	ok, err := rep.Verify(p.cfg, cl.Credentials, req)
+	// Verify populates the decrypted reply before checking the KDC clock.
+	// A reply bound to this login confirms the proof even if local policy
+	// rejects the ticket. A missing or unrelated reply still costs a proof.
+	part := rep.DecryptedEncPart
+	a.accepted = a.proof && !part.AuthTime.IsZero() && part.Nonce == req.ReqBody.Nonce
+	if !ok {
 		return err
 	}
-	a.accepted = a.proof
-	a.tgt = &heldTicket{ticket: rep.Ticket, part: rep.DecryptedEncPart}
+	if err := p.checkGrant(part, time.Now()); err != nil {
+		return err
+	}
+	a.tgt = &heldTicket{ticket: rep.Ticket, part: part}
 	return nil
 }
 
@@ -233,6 +347,9 @@ func addPreauth(cl *client.Client, req *messages.ASReq, challenge *messages.KRBE
 			}
 		}
 	}
+	if !slices.Contains(req.ReqBody.EType, id) {
+		return errors.New("KDC requested a type outside default_tkt_enctypes")
+	}
 	et, err := crypto.GetEtype(id)
 	if err != nil {
 		return err
@@ -240,6 +357,10 @@ func addPreauth(cl *client.Client, req *messages.ASReq, challenge *messages.KRBE
 	key, kvno, err := cl.Key(et, 0, challenge)
 	if err != nil {
 		return err
+	}
+	// Key reads the hints again and can select a different type.
+	if !slices.Contains(req.ReqBody.EType, key.KeyType) {
+		return errors.New("proof type outside default_tkt_enctypes")
 	}
 	ts, err := types.GetPAEncTSEncAsnMarshalled()
 	if err != nil {

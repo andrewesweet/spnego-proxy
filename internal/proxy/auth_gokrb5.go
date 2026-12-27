@@ -10,13 +10,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/jcmturner/gokrb5/v8/client"
 	"github.com/jcmturner/gokrb5/v8/config"
+	"github.com/jcmturner/gokrb5/v8/iana/errorcode"
 	"github.com/jcmturner/gokrb5/v8/messages"
 	"golang.org/x/term"
 )
@@ -30,7 +31,8 @@ const passwordRejectWarnInterval = 5 * time.Minute
 // isPasswordRejection reports whether err is the KDC rejecting the configured
 // password, as opposed to a transient failure such as an unreachable KDC.
 func isPasswordRejection(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "KDC_ERR_PREAUTH_FAILED")
+	var problem messages.KRBError
+	return errors.As(err, &problem) && problem.ErrorCode == errorcode.KDC_ERR_PREAUTH_FAILED
 }
 
 // Gokrb5TokenProvider uses the pure-Go gokrb5 library for SPNEGO token acquisition.
@@ -44,6 +46,7 @@ type Gokrb5TokenProvider struct {
 	user         string
 	realm        string
 	cfg          *config.Config
+	resolver     *net.Resolver // nil uses Go's default resolver
 	spn          string
 	passwordFile string
 	settings     []func(*client.Settings)
@@ -54,6 +57,7 @@ type Gokrb5TokenProvider struct {
 	tgt        *heldTicket
 	service    *serviceTicket
 	generation uint64
+	lastAuth   time.Time // high-water mark across ticket replacements
 	// stdinPassword holds the password when it was typed at a terminal
 	// (-password-file omitted): there is no file to re-read, so the provider
 	// keeps it for the lifetime of the process.
@@ -130,6 +134,14 @@ func NewGokrb5TokenProvider(user, realm, cfgFile, passwordFile, proxy, explicitS
 	cfg, err := config.Load(cfgFile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load kerberos config: %w", err)
+	}
+	// The parser drops unsupported types without reporting an empty list.
+	// Refuse before prompting for a password or starting a login.
+	if len(cfg.LibDefaults.DefaultTktEnctypeIDs) == 0 {
+		return nil, errors.New("default_tkt_enctypes has no supported encryption types (use space-separated names)")
+	}
+	if len(cfg.LibDefaults.DefaultTGSEnctypeIDs) == 0 {
+		return nil, errors.New("default_tgs_enctypes has no supported encryption types (use space-separated names)")
 	}
 
 	// Read the password once at start-up so a missing file, insecure

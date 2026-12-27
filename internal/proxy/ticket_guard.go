@@ -71,7 +71,9 @@ type serviceTicket struct {
 func (p *Gokrb5TokenProvider) makeGrant(ticket *serviceTicket, waited bool) (tokenGrant, error) {
 	g := tokenGrant{generation: ticket.generation, waited: waited}
 	if ticket.mint != nil {
+		ticket.mint.last = p.lastAuth
 		token, err := ticket.mint.token(time.Now())
+		p.lastAuth = ticket.mint.last
 		g.token = token
 		return g, err
 	}
@@ -81,6 +83,32 @@ func (p *Gokrb5TokenProvider) makeGrant(ticket *serviceTicket, waited bool) (tok
 	if err != nil {
 		return g, err
 	}
+	// The library chooses its own timestamp on the fallback path. Check
+	// our newly created token before publication. Only the library handles
+	// the authenticator format and its encryption.
+	var mech spnego.KRB5Token
+	if err := mech.Unmarshal(init.MechTokenBytes); err != nil {
+		return g, err
+	}
+	if err := mech.APReq.DecryptAuthenticator(ticket.part.Key); err != nil {
+		return g, err
+	}
+	auth := mech.APReq.Authenticator
+	stamp := auth.CTime.Truncate(time.Second).Add(time.Duration(auth.Cusec) * time.Microsecond)
+	if !stamp.After(p.lastAuth) {
+		stamp = p.lastAuth.Add(time.Microsecond)
+		auth.CTime = stamp.Truncate(time.Second)
+		auth.Cusec = stamp.Nanosecond() / 1000
+		mech.APReq, err = messages.NewAPReq(ticket.ticket, ticket.part.Key, auth)
+		if err != nil {
+			return g, err
+		}
+		init.MechTokenBytes, err = mech.Marshal()
+		if err != nil {
+			return g, err
+		}
+	}
+	p.lastAuth = stamp
 	token := spnego.SPNEGOToken{Init: true, NegTokenInit: init}
 	b, err := token.Marshal()
 	g.token = base64.StdEncoding.EncodeToString(b)
@@ -88,6 +116,7 @@ func (p *Gokrb5TokenProvider) makeGrant(ticket *serviceTicket, waited bool) (tok
 }
 
 type ticketAttempt struct {
+	lastRealm, lastKDC              string // keep the challenge and proof together
 	done                            chan struct{}
 	cancel                          context.CancelFunc
 	refresh                         bool
@@ -104,11 +133,15 @@ type ticketRefusal struct {
 	response proxyError
 }
 
+func kdcConfigurationError(err error) bool {
+	var kdc messages.KRBError
+	return errors.As(err, &kdc) && (kdc.ErrorCode == 6 || kdc.ErrorCode == 7 || kdc.ErrorCode == 23)
+}
+
 func (p *Gokrb5TokenProvider) refusal(now time.Time, local bool, err error) error {
 	g := &p.guard
 	pe := *errNegotiationFailure
-	var kdc messages.KRBError
-	config := errors.As(err, &kdc) && (kdc.ErrorCode == 6 || kdc.ErrorCode == 7 || kdc.ErrorCode == 23)
+	config := kdcConfigurationError(err)
 	switch {
 	case local || config:
 		if local || !p.tgt.usable(now) {
@@ -285,7 +318,7 @@ func (p *Gokrb5TokenProvider) acquire(ctx context.Context, a *ticketAttempt) {
 		g.expire(now)
 	}
 	if err != nil {
-		if a.sent || !a.missing && !a.marked {
+		if a.sent || a.tgt != nil || !a.missing && !a.marked {
 			from := "half-open"
 			if g.failures < g.threshold {
 				from = "closed"
@@ -305,8 +338,5 @@ func (p *Gokrb5TokenProvider) acquire(ctx context.Context, a *ticketAttempt) {
 	g.failures, g.openUntil = 0, time.Time{}
 	p.generation++
 	a.service.generation = p.generation
-	if p.service != nil && p.service.mint != nil && a.service.mint != nil {
-		a.service.mint.last = p.service.mint.last
-	}
 	p.service = a.service
 }

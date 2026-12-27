@@ -255,6 +255,10 @@ func sendHTTPError(conn net.Conn, req *http.Request, pe *proxyError, keep bool) 
 	return resp.Write(conn)
 }
 
+// The GSS library does not always distinguish an empty cache from an
+// unreachable KDC. Preserve CredentialError for callers and the local hint.
+var errCacheUnknown = errors.New("native credential cache status unknown")
+
 // tokenErrorToProxyError maps a GetToken error to the most specific proxyError
 // sentinel, falling back to errTokenAcquisition for unrecognised errors.
 func tokenErrorToProxyError(err error) *proxyError {
@@ -275,6 +279,10 @@ func tokenErrorToProxyError(err error) *proxyError {
 		pe = *errCredentialFailure
 	case errors.As(err, &negErr):
 		pe = *errNegotiationFailure
+	}
+	if credErr != nil && !errors.Is(err, errCacheUnknown) || negErr != nil && kdcConfigurationError(err) {
+		pe.statusCode, pe.errorType = http.StatusInternalServerError, "proxy_configuration_error"
+		return &pe
 	}
 	pe.statusCode = http.StatusServiceUnavailable
 	pe.retryAt = time.Now()

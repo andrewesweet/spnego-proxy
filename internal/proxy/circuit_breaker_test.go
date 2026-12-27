@@ -1,11 +1,12 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	gobreaker "github.com/sony/gobreaker/v2"
@@ -126,42 +127,49 @@ func TestCircuitBreakerOpenRejectsWithoutCallingInner(t *testing.T) {
 	}
 }
 
-// TestCircuitBreakerSerialisesConcurrentCallersWhileClosed pins the guarantee
-// the breaker exists for: while the circuit is Closed, a burst of callers must
-// not each reach the credential backend. gobreaker admits every caller in the
-// Closed state and only records a result afterwards, so without serialisation
-// a burst of N callers sends N failed logins even when the threshold is far
-// smaller than N.
 func TestCircuitBreakerSerialisesConcurrentCallersWhileClosed(t *testing.T) {
-	const concurrency = 10
-	inner := &stubTokenProvider{
-		err:   errors.New("KDC rejected pre-authentication"),
-		delay: 20 * time.Millisecond,
-	}
-	cb := NewCircuitBreakerTokenProvider(inner, CBConsecutiveFailures, CBTimeout)
-
-	var wg sync.WaitGroup
-	start := make(chan struct{})
-	var rejected atomic.Int64
-	for range concurrency {
-		wg.Go(func() {
-			<-start
-			_, err := cb.GetToken()
-			var cbErr *CircuitBreakerError
-			if errors.As(err, &cbErr) {
-				rejected.Add(1)
+	synctest.Test(t, func(t *testing.T) {
+		inner := &stubTokenProvider{err: errors.New("KDC unavailable"), delay: time.Second}
+		cb := NewCircuitBreakerTokenProvider(inner, CBConsecutiveFailures, CBTimeout)
+		const clients = 10
+		results := make(chan error, clients)
+		for range clients {
+			go func() { _, err := cb.GetToken(); results <- err }()
+		}
+		synctest.Wait()
+		if inner.calls.Load() != 1 || len(results) != 0 {
+			t.Fatal("clients did not join a single pending attempt")
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if inner.calls.Load() != 1 || len(results) != clients {
+			t.Fatalf("%d attempts and %d results, want one attempt and %d results", inner.calls.Load(), len(results), clients)
+		}
+		for range clients {
+			if err := <-results; !errors.Is(err, inner.err) {
+				t.Errorf("wrong shared error: %v", err)
 			}
-		})
-	}
-	close(start)
-	wg.Wait()
+		}
+	})
+}
 
-	if got := inner.calls.Load(); got != int64(CBConsecutiveFailures) {
-		t.Errorf("credential backend saw %d login attempts, want %d (the breaker threshold)", got, CBConsecutiveFailures)
-	}
-	if got := rejected.Load(); got != concurrency-CBConsecutiveFailures {
-		t.Errorf("breaker rejected %d of %d callers, want %d", got, concurrency, concurrency-CBConsecutiveFailures)
-	}
+func TestCacheWaiterCanLeaveBeforeLoginEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		inner := &stubTokenProvider{err: errors.New("cache unavailable"), delay: time.Second}
+		cb := NewCircuitBreakerTokenProvider(inner, 1, time.Minute)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		if _, err := cb.grant(ctx, nil); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("setup timeout: %v", err)
+		}
+		if _, err := cb.GetToken(); !errors.Is(err, inner.err) {
+			t.Fatalf("shared login: %v", err)
+		}
+		var open *CircuitBreakerError
+		if _, err := cb.GetToken(); !errors.As(err, &open) || inner.calls.Load() != 1 {
+			t.Fatalf("login lost after client left: %v", err)
+		}
+	})
 }
 
 func TestCircuitBreakerSerialisesConcurrentCallersWhileHalfOpen(t *testing.T) {

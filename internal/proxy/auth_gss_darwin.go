@@ -58,7 +58,9 @@ func (g *GSSTokenProvider) GetToken() (string, error) {
 		} else {
 			hint = " (try 'klist' to check credentials or 'kinit' to refresh)"
 		}
-		return "", &CredentialError{authError{msg: fmt.Sprintf("GSS-API error: %s%s", msg, hint)}}
+		// GSS does not yet tell us whether the cache is empty. Keep
+		// the diagnostic hint local and return the transient refusal.
+		return "", &CredentialError{authError{msg: fmt.Sprintf("GSS-API error: %s%s", msg, hint), cause: errCacheUnknown}}
 	}
 	if result.data == nil || result.length == 0 {
 		return "", &NegotiationError{authError{msg: "GSS-API returned empty token"}}
