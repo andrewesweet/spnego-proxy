@@ -150,3 +150,90 @@ Not counted is the `unsafe extern` block that declares the C functions, one befo
 One is `unsafe impl Send for Press`: a set of tickets with its context may move between threads,
 because a mutex lets one thread use it at a time. In `splice.rs` they are `pipe2`, taking ownership
 of the two descriptors, and `splice`. In `main.rs` it is `set_var` before any other thread exists.
+
+## Round two, part A, 27 December 2026
+
+Astra led this round, DeepSeek wrote tests and drafted documentation, and Opus reviewed it.
+Round one had Opus leading and Astra reviewing. This part changes behaviour for contract v2.
+There was no race and no new optimisation.
+
+### Cost and choices
+
+These are approximate minutes of implementation and local diagnosis, excluding waits for the
+shared machine. The line counts are additions and deletions including tests, by group of commits.
+HTTP includes the common flags and error mapping. Authentication includes the native check
+manifest and the refresh trigger on an existing connection. CONNECT includes transport and scheduling.
+The counts include review changes on top of the first pass, so the net diff is smaller. The README and this log are separate.
+
+| Group | Lines added | Lines removed | Minutes |
+| --- | ---: | ---: | ---: |
+| HTTP, CLI and routing | 1154 | 209 | 7 |
+| Breaker, proofs and Kerberos | 1713 | 479 | 14 |
+| CONNECT, relay and shutdown | 1089 | 167 | 10 |
+
+**HTTP.** Keep the raw request head until the parser has ruled on it. This lets TRACE preserve
+octets and remove entire sensitive fields. Check for the head limit while looking for the empty
+line, so a body or pipelined request already in the buffer does not count. Record request
+consumption and interim responses separately to decide whether a local error allows another
+request. The wire cases caught changes to public error text. Tests exposed an interim response
+left unread and the host timing out connections to unused ports. The wording test now renders
+that error directly and still drives malformed replies through real sockets.
+
+**Breaker.** One thread owns the KDC exchange. All callers waiting for it share one outcome.
+The current service ticket lives separately under a mutex so minting an authenticator never
+waits for a network response. Keep the old service ticket across a failed refresh. Choose
+non-renewable TGTs and log in again at five sixths of their lifetime. A proof is made from
+the value checked immediately before use. Its keyed digest survives a file edit. A monotonic
+clock measures pauses. An atomic microsecond counter disambiguates authenticator times across
+wall-clock steps.
+
+MIT's high-level calls hide retries and their deadlines. Its step API lets the proxy control
+TCP framing, proof sendings and a single 30 s deadline while MIT builds and validates the
+messages. This needs explicit TCP KDC entries in the profile. UDP, DNS SRV and KDC proxies
+are outside this transport. The held-ticket and error cases exposed a second TGS exchange
+after a definitive KDC error. Decoding that error before the next step keeps the original
+cause and prevents reuse of a retired TGT.
+
+**CONNECT.** A fresh connection on a 407 avoids draining an arbitrary challenge body before
+retrying. Separate semaphores bound service and waiting places. Two independent flows include
+the agreement head in the download queue, so an upload can start while the client is slow.
+Arm abortive close at commitment and disarm it on clean completion. A drop guard records the
+first cause and byte counts even when the shutdown deadline cancels the session. The first
+generated tunnel run rejected two TLS 1.2 half-closes. Rust method resolution had selected a
+default on a mutable reference, losing the negotiated version. Delegating that method fixed
+both. The shutdown cases caught the five-second CONNECT drain being applied to ordinary HTTP.
+Shuttle exercised 2,000 schedules with an in-memory relay. Only TCP peers need an abort probe.
+
+### Unsafe code and foreign interfaces
+
+No C source was added. New unsafe operations in `auth/krb5.rs` call MIT's profile reader and
+release the profile and string list, allocate and free options for non-renewable credentials,
+supply the checked password, drive AS and TGS steps, decode and free KDC errors, initialise
+and free the TGS handle, zero the plain credential output structure, copy the service ticket
+and set the clock of its private context. `Send` on `Ticket` replaces the previous wrapper.
+A ticket owns the only reference to its independent MIT context and a mutex serialises access.
+In `tunnel.rs`, Linux `ioctl(TIOCOUTQ)` reads one integer from a live borrowed socket to tell
+when a reset can no longer discard unacknowledged bytes. Each call has its safety argument
+beside it.
+
+### Review and evidence
+
+Opus found that a silent first KDC could consume the entire deadline. The transport now
+apportions time among configured hosts, prefers the last responsive one and never repeats a
+password proof on failover. A local two-server test covers a dropped first reply. Error 91
+continues one pre-authentication exchange. Error 24 after a proof stops it before MIT can
+switch methods. Other service errors allow MIT's referral fallback, except when the ticket
+must be retired or treated as suspect. The pause now starts at the end of the whole attempt.
+A blocked worker can be cancelled before the runtime stops. An unwinding worker releases its
+waiters. The HTTP keep-alive test proves that a due refresh starts without holding up the reply.
+
+A TLS 1.2 peer may stop reading while it closes. Attempt the reply immediately and complete
+the download even if buffered ciphertext cannot flush. Tests cover a blocked upload, normal
+half-close and an upstream reset. The native runner combines stderr and stdout. Buffering
+Cargo's stdout until each affected command returns keeps JSON diagnostics from splitting a
+test name from its verdict. Both streams and the command's exit status are preserved.
+
+Linux exercises the password provider, including missing credentials, and rejects an attempt
+to use native login here. FEAT-AUTH-10 remains NOT-COVERED. This port has no macOS GSS-API
+provider. Linux cannot verify the default macOS cache or the errors it reports. BREAKER-6
+rules out probing it at startup. The orchestrator will arrange the separate macOS trial.
