@@ -115,9 +115,9 @@ func TestOtherCoresSeesOnlyOutsiders(t *testing.T) {
 }
 
 func TestReadTCPCounters(t *testing.T) {
-	const netstat = "TcpExt: SyncookiesSent ListenOverflows TCPTimeouts TCPMemoryPressures TCPMemoryPressuresChrono\n" +
-		"TcpExt: 1 5244 7943 10 34656\nIpExt: InNoRoutes TCPTimeouts\nIpExt: 0 9\n"
-	want := tcpCounters{pressures: 10, timeouts: 7943, overflows: 5244}
+	const netstat = "TcpExt: SyncookiesSent ListenOverflows TCPTimeouts TCPMemoryPressures TCPMemoryPressuresChrono TCPSynRetrans\n" +
+		"TcpExt: 1 5244 7943 10 34656 7900\nIpExt: InNoRoutes TCPTimeouts\nIpExt: 0 9\n"
+	want := tcpCounters{pressures: 10, timeouts: 43, overflows: 5244}
 	if got := readTCPCounters(netstat); got != want {
 		t.Errorf("readTCPCounters = %+v, want %+v", got, want)
 	}

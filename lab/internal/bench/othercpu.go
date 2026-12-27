@@ -71,10 +71,10 @@ func counter(text, name string) int64 {
 	return 0
 }
 
-// tcpCounters are the network namespace's own, so they count only this run.
+// tcpCounters cover the whole network namespace, other programs included.
 type tcpCounters struct {
 	pressures int64 // times TCP reached the kernel's memory limit, which drops segments
-	timeouts  int64 // retransmission timeouts, each a pause of 200 ms or more
+	timeouts  int64 // retransmission timeouts on open connections, each a pause of 200 ms or more
 	overflows int64 // connections refused because a listener's queue was full
 }
 
@@ -90,6 +90,7 @@ func readTCPCounters(netstat string) tcpCounters {
 			continue
 		}
 		var c tcpCounters
+		var opening int64
 		for i, v := range strings.Fields(rest) {
 			if i >= len(names) {
 				break
@@ -100,10 +101,16 @@ func readTCPCounters(netstat string) tcpCounters {
 				c.pressures = n
 			case "TCPTimeouts":
 				c.timeouts = n
+			case "TCPSynRetrans":
+				opening = n
 			case "ListenOverflows":
 				c.overflows = n
 			}
 		}
+		// TCPTimeouts also counts each retry to open a connection. A program
+		// that keeps calling a port nobody serves raises it once a second. A
+		// proxy that drops an opening shows up in ListenOverflows instead.
+		c.timeouts -= opening
 		return c
 	}
 	return tcpCounters{}
