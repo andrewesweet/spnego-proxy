@@ -343,7 +343,11 @@ var errSessionShutdown = errors.New("proxy: shutdown")
 // nil and the request can go the short way, readRequest stores it there and
 // returns no request.
 func (s *ClientSession) readRequest(fast *fastRequest) (*http.Request, error) {
-	_ = s.conn.SetReadDeadline(time.Now().Add(s.cfg.ReadTimeout))
+	var deadline time.Time
+	if s.cfg.ReadTimeout > 0 {
+		deadline = time.Now().Add(s.cfg.ReadTimeout)
+	}
+	_ = s.conn.SetReadDeadline(deadline)
 	s.mu.Lock()
 	select {
 	case <-s.ctx.Done():
