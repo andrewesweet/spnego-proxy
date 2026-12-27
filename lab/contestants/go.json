@@ -26,6 +26,14 @@
     }
   ],
   "native": {
+    "FEAT-RULE-49": {
+      "run": "go test -count=1 -v -run '^(TestKDCDiscoveryWithScriptedResolver|TestKDCDiscoverySharesAttemptDeadline|TestSendKDCProofFreeFailsOverFromSilentServer)$' ./internal/proxy",
+      "expect": [
+        "--- PASS: TestKDCDiscoveryWithScriptedResolver ",
+        "--- PASS: TestKDCDiscoverySharesAttemptDeadline ",
+        "--- PASS: TestSendKDCProofFreeFailsOverFromSilentServer "
+      ]
+    },
     "FEAT-AUTH-2.native": {
       "run": "go test -count=1 -v -run '^(TestA3_RFC9209_ProxyStatusOnProxyInternalError|TestGokrb5TokenProviderReadFailureLogsExcludeCredentialPath|TestGokrb5TokenProviderWrongPassword|TestGokrb5TokenProviderWrongRealm)$' . ./internal/proxy",
       "expect": [

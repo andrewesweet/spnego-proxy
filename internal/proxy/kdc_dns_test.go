@@ -20,138 +20,74 @@ type testSRV struct {
 	target                 string
 }
 
+// The resolver treats net.Pipe as a stream, so the DNS message has a
+// two-byte length prefix. All query decoding and reply encoding belongs
+// to dnsmessage. No packet goes to the machine's configured resolver.
 type scriptedDNS struct {
 	t         *testing.T
 	answers   func(dnsmessage.Question) ([]testSRV, bool)
 	mu        sync.Mutex
-	dials     int
 	questions []dnsmessage.Question
-	conns     []net.Conn
-	wg        sync.WaitGroup
 }
 
 func newScriptedDNS(t *testing.T, answers func(dnsmessage.Question) ([]testSRV, bool)) *scriptedDNS {
-	s := &scriptedDNS{t: t, answers: answers}
-	t.Cleanup(func() {
-		s.mu.Lock()
-		for _, c := range s.conns {
-			_ = c.Close()
-		}
-		s.mu.Unlock()
-		s.wg.Wait()
-	})
-	return s
+	return &scriptedDNS{t: t, answers: answers}
 }
 
 func (s *scriptedDNS) resolver() *net.Resolver {
-	return &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		client, server := net.Pipe()
+		done := make(chan struct{})
+		s.t.Cleanup(func() { _ = client.Close(); _ = server.Close(); <-done })
+		go func() {
+			defer close(done)
+			defer func() { _ = server.Close() }()
+			var length uint16
+			if err := binary.Read(server, binary.BigEndian, &length); err != nil {
+				return
 			}
+			query := make([]byte, length)
+			if _, err := io.ReadFull(server, query); err != nil {
+				return
+			}
+			var msg dnsmessage.Message
+			if err := msg.Unpack(query); err != nil || len(msg.Questions) != 1 {
+				s.t.Errorf("invalid query: %v", err)
+				return
+			}
+			q := msg.Questions[0]
 			s.mu.Lock()
-			s.dials++
+			s.questions = append(s.questions, q)
 			s.mu.Unlock()
-			client, server := net.Pipe()
-			s.mu.Lock()
-			s.conns = append(s.conns, client, server)
-			s.mu.Unlock()
-			s.wg.Go(func() {
-				defer func() { _ = server.Close() }()
-				var length [2]byte
-				if _, err := io.ReadFull(server, length[:]); err != nil {
-					return
-				}
-				query := make([]byte, int(binary.BigEndian.Uint16(length[:])))
-				if _, err := io.ReadFull(server, query); err != nil {
-					return
-				}
-				var p dnsmessage.Parser
-				hdr, err := p.Start(query)
-				if err != nil {
-					s.t.Errorf("parse scripted DNS query: %v", err)
-					return
-				}
-				q, err := p.Question()
-				if err != nil {
-					s.t.Errorf("parse scripted DNS question: %v", err)
-					return
-				}
-				s.mu.Lock()
-				s.questions = append(s.questions, q)
-				s.mu.Unlock()
-				records, reply := s.answers(q)
-				if !reply {
-					var b [1]byte
-					_, _ = server.Read(b[:])
-					return
-				}
-				resp, err := buildSRVResponse(hdr, q, records)
-				if err != nil {
-					s.t.Errorf("build scripted DNS response: %v", err)
-					return
-				}
-				if len(resp) > 65535 {
-					s.t.Error("oversized scripted DNS response")
-					return
-				}
-				frame := make([]byte, 2+len(resp))
-				binary.BigEndian.PutUint16(frame, uint16(len(resp))) //nolint:gosec // checked above
-				copy(frame[2:], resp)
-				if _, err := server.Write(frame); err != nil {
-					s.t.Errorf("write scripted DNS response: %v", err)
-				}
-			})
-			return client, nil
-		},
-	}
-}
-
-func buildSRVResponse(hdr dnsmessage.Header, q dnsmessage.Question, records []testSRV) ([]byte, error) {
-	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
-		ID:                 hdr.ID,
-		Response:           true,
-		Authoritative:      true,
-		RecursionDesired:   hdr.RecursionDesired,
-		RecursionAvailable: true,
-	})
-	if err := b.StartQuestions(); err != nil {
-		return nil, err
-	}
-	if err := b.Question(q); err != nil {
-		return nil, err
-	}
-	if err := b.StartAnswers(); err != nil {
-		return nil, err
-	}
-	for _, rec := range records {
-		target, err := dnsmessage.NewName(rec.target)
-		if err != nil {
-			return nil, err
-		}
-		err = b.SRVResource(dnsmessage.ResourceHeader{
-			Name:  q.Name,
-			Type:  dnsmessage.TypeSRV,
-			Class: dnsmessage.ClassINET,
-			TTL:   60,
-		}, dnsmessage.SRVResource{
-			Priority: rec.priority,
-			Weight:   rec.weight,
-			Port:     rec.port,
-			Target:   target,
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-	return b.Finish()
-}
-
-func (s *scriptedDNS) dialCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.dials
+			records, reply := s.answers(q)
+			if !reply {
+				_, _ = io.Copy(io.Discard, server)
+				return
+			}
+			msg.Response = true
+			msg.RecursionAvailable = true
+			msg.Additionals = nil
+			for _, r := range records {
+				msg.Answers = append(msg.Answers, dnsmessage.Resource{
+					Header: dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, Type: dnsmessage.TypeSRV, TTL: 60},
+					Body:   &dnsmessage.SRVResource{Priority: r.priority, Weight: r.weight, Port: r.port, Target: dnsmessage.MustNewName(r.target)},
+				})
+			}
+			data, err := msg.Pack()
+			if err != nil || len(data) > 65535 {
+				s.t.Errorf("invalid response: %v", err)
+				return
+			}
+			frame := binary.BigEndian.AppendUint16(nil, uint16(len(data))) //nolint:gosec // checked above
+			if _, err = server.Write(append(frame, data...)); err != nil {
+				s.t.Error(err)
+			}
+		}()
+		return client, nil
+	}}
 }
 
 func (s *scriptedDNS) questionList() []dnsmessage.Question {
@@ -211,8 +147,8 @@ func TestKDCDiscoveryWithScriptedResolver(t *testing.T) {
 						t.Fatalf("kdcs() = %d, %v, %v; want %d, %v, nil", n, addrs, err, tc.wantCount, want)
 					}
 				}
-				if got := srv.dialCount(); got != 0 {
-					t.Fatalf("resolver dialed %d times, want 0", got)
+				if got := len(srv.questionList()); got != 0 {
+					t.Fatalf("resolver queried %d times, want 0", got)
 				}
 			})
 		}
@@ -256,6 +192,25 @@ func TestKDCDiscoveryWithScriptedResolver(t *testing.T) {
 		}
 	})
 
+	t.Run("no SRV records", func(t *testing.T) {
+		srv := newScriptedDNS(t, func(dnsmessage.Question) ([]testSRV, bool) { return nil, true })
+		provider := newProvider(srv.resolver(), true, true)
+		provider.user, provider.spn = "user", "HTTP/proxy.example"
+		provider.stdinPassword = []byte("test")
+		provider.guard = ticketGuard{threshold: 1, cooldown: time.Minute}
+		defer func() { _ = provider.Close() }()
+		if len(srv.questionList()) != 0 {
+			t.Fatal("query before login")
+		}
+		if _, err := provider.GetToken(); err == nil || provider.guard.failures != 1 || len(srv.questionList()) == 0 {
+			t.Fatalf("empty discovery: %v, failures %d", err, provider.guard.failures)
+		}
+		n := len(srv.questionList())
+		if _, err := provider.GetToken(); err == nil || len(srv.questionList()) != n {
+			t.Fatal("open breaker caused another lookup")
+		}
+	})
+
 	t.Run("root SRV target", func(t *testing.T) {
 		srv := newScriptedDNS(t, func(dnsmessage.Question) ([]testSRV, bool) {
 			return []testSRV{{priority: 0, weight: 0, port: 88, target: "."}}, true
@@ -287,7 +242,7 @@ func TestKDCDiscoveryWithScriptedResolver(t *testing.T) {
 		if elapsed > 2*time.Second {
 			t.Fatalf("silent DNS took %v, want bounded by short attempt context", elapsed)
 		}
-		if srv.dialCount() == 0 {
+		if len(srv.questionList()) == 0 {
 			t.Fatal("silent DNS case never queried the scripted resolver")
 		}
 	})
