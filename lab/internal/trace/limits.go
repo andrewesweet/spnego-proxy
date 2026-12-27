@@ -1104,6 +1104,9 @@ func (tl *timeline) lost(limitF time.Duration) []Finding {
 		if cut == 0 && !tl.sc.Off {
 			cut = tl.head.T + LimitT
 		}
+		if over := tl.overT(); over != 0 && over < cut {
+			cut = over + Soft // T came before the abort, which may only answer the proxy's own reset
+		}
 		if tl.rst[conn] != 0 || cut != 0 && at >= cut+limitF-Soft || tl.signal != 0 && at >= tl.signal+tl.sc.drain()-Soft {
 			continue
 		}

@@ -67,6 +67,12 @@ func TestLimitsOfTheRules(t *testing.T) {
 		slices.SortStableFunc(evs, func(a, b Event) int { return cmp.Compare(a.T, b.T) })
 		return direct(evs...)
 	}
+	// The far side reads nothing, and the proxy resets both connections at end.
+	unread := func(end time.Duration) *Record {
+		return direct(at(2*ms, "f1", EvPause, "down", 0), at(3*ms, "c", EvSend, "up", 9), took(4*ms, "up", 9, "read"),
+			at(end, "c", EvReset, "down", 0), at(end+ms, "c", EvGone, "", 0), at(end+2*ms, "c", EvRst, "up", 0),
+			Event{T: end + 3*ms, Conn: "f1", Kind: EvTCP, Off: 4, Num: 9}, at(end+3*ms, "f1", EvReset, "up", 4), at(end+3*ms, "f1", EvGone, "", 0))
+	}
 	for _, c := range []struct {
 		name    string
 		rec     *Record
@@ -93,6 +99,8 @@ func TestLimitsOfTheRules(t *testing.T) {
 		{"over TLS, held bytes that are lost although later ones prove that T has not passed", stalled(100*ms, LimitT+Hard), LimitT + 2*Hard + 400*ms, Rejected, "TUNNEL-12"},
 		{"counters that the kernel gives after the reset", direct(at(2*ms, "f1", EvSend, "down", 9), at(2*ms, "c", EvPause, "up", 0), probed(3*ms, "down", 9, 4),
 			at(LimitT+5*ms, "f1", EvReset, "up", 0), at(LimitT+6*ms, "f1", EvGone, "", 0), probed(LimitT+Hard+50*ms, "down", 0, 4)), LimitT + Hard + 60*ms, Waiting, "TUNNEL-16"},
+		{"bytes that the proxy's TCP still has F after T, when the client answers the proxy's reset with its own", unread(LimitT + limitF + 5*ms), LimitT + limitF + 20*ms, Waiting, "TUNNEL-20"},
+		{"the same before F has passed", unread(LimitT + limitF - 2*Hard), LimitT + limitF, Rejected, "TUNNEL-15"},
 		{"held bytes when the client leaves after T", direct(at(LimitT-500*ms, "c", EvSend, "up", 5), probed(LimitT-400*ms, "up", 5, 0), at(LimitT-300*ms, "c", EvRst, "up", 0),
 			at(LimitT+limitF, "f1", EvReset, "up", 0), at(LimitT+limitF, "f1", EvGone, "", 0)), LimitT + limitF + 20*ms, Accepted, ""},
 
