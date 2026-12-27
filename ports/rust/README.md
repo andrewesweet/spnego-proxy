@@ -14,6 +14,18 @@ The `domain` resolver orders targets by priority and weight. A target of `.` or 
 means no KDC. Resolution shares the attempt's 30 s deadline. The proxy never retries a
 password proof at another KDC. It does not use UDP for Kerberos or support KDC proxies.
 
+### Kerberos encryption types
+
+With MIT Kerberos 1.20.1, `permitted_enctypes` supplies the default list for each of
+`default_tkt_enctypes` (login) and `default_tgs_enctypes` (service) independently.
+An explicit list overrides that default. To restrict the types offered, check all
+three settings.
+
+We recorded the offers to a disposable KDC. With only AES256 permitted, the proxy
+offered AES256 alone for each unset list. For each list explicitly set to AES128
+then AES256, it offered both in that order. With only AES128 permitted and both
+lists explicitly set to AES256, both requests offered AES256 and succeeded.
+
 ## Build
 
 Needs Rust 1.101.0 (rustup reads `rust-toolchain.toml`), a C compiler, CMake and the MIT Kerberos
@@ -85,6 +97,18 @@ With a non-loopback listener and an empty `-allowed-ips`, the proxy logs one JSO
 mentioning `-allowed-ips` by the first exchange and continues serving. Wildcard binds count as
 non-loopback. Loopback and explicit allowlists do not warn.
 
+### Upstream certificate verification
+
+With `-upstream-tls`, the proxy checks the trust chain, validity period, server
+purpose and proxy host against the certificate's subject alternative names.
+`-upstream-ca` replaces the default roots. `-upstream-tls-insecure` disables
+certificate verification.
+
+**The proxy does not check revocation.** In local tests with rustls 0.23.49,
+the CA bundle included a signed revocation list naming the server certificate.
+The server also stapled a signed OCSP response reporting it as revoked. With
+verification enabled, the proxy forwarded the request on both TLS 1.2 and TLS 1.3.
+
 ## Limits
 
 ### Connections, places and 503
@@ -112,6 +136,11 @@ The copy path takes 64 KiB at a time and HTTP reads ahead by at most 16 KiB.
 ### Timeouts and drain
 
 - `-dial-timeout` covers lookup, TCP and TLS across all addresses for a single dial.
+  A refusal starts the next address immediately. If a connection stalls, the next
+  starts after at most 250 ms, sooner if the remaining time is short. The second
+  address uses the other IP family if available. At most two TCP connections are
+  pending per dial. A third replaces the oldest. This fallback also runs when
+  `-dial-timeout` is zero. KDC addresses share the time left for their host within L.
 - `-response-timeout` starts again at each response byte. Sending the request and waiting for
   room at the client do not use up this time.
 - `-tunnel-setup-timeout` runs from admission of a valid CONNECT to its outcome. It includes
@@ -206,7 +235,8 @@ value is free, and an accepted proof clears the mark. A missing or unreadable pa
 a rejected password and does not itself add a failure, but with no usable TGT requests are refused
 with 500 configuration error. Other KDC failures count towards the breaker without requiring a
 password change. After N (`-cb-threshold`) consecutive failures, the breaker opens for C
-(`-cb-timeout`). It admits one probe
+(`-cb-timeout`). The log entry for each transition to open includes the original
+failure in the `error` field. It admits one probe
 when C has passed. A failed probe opens it for another C. Refusals, new passwords and clock steps do
 not move its end.
 
