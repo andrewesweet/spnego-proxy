@@ -66,7 +66,7 @@ func (s *ClientSession) handleDialError(err error, target, path string) {
 	if path == "" {
 		slog.Error("failed to connect to proxy", "error", err, "error_type", pe.errorType, "client_addr", s.clientAddr, "upstream_addr", target)
 	} else {
-		slog.Error(message, "error", err, "target", target, "client_addr", s.clientAddr, "path", path)
+		slog.Error(message, "error", err, "error_type", pe.errorType, "target", target, "client_addr", s.clientAddr, "path", path)
 	}
 	writeHTTPError(s.conn, pe)
 }
