@@ -8,7 +8,7 @@ the same moment and in the same words. Until then no contestant is judged by the
 | --- | --- |
 | BREAKER B1, B4, B6, B7 | adopted, no flag |
 | BREAKER B8 | adopted, on macOS only after a trial has shown that the library can tell the cause |
-| BREAKER B2, the limit on password proofs | open |
+| BREAKER B2, the limit on password proofs | adopted, with two flags: 4 proofs, 17 minutes. 0 for the number is off |
 | BREAKER B5, separate codes for "wait" and "fix the configuration" | next major version |
 | TUNNEL T1, T3, T4, T5, T6, T7, T8 | adopted, no flag |
 | TUNNEL T2, a limit on the time to set up a tunnel | adopted, with a flag, 10 minutes by default, 0 is off |
