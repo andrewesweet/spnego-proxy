@@ -277,3 +277,19 @@ The v2.2 toolchain, formatting, lint and test checks passed. The native runner p
 17 rules, including FEAT-RULE-49. Only the macOS rule described above remains uncovered.
 All 224 v2.2 wire rules passed, including authenticated reuse with an open breaker and
 the checks of authenticator times. There were no unmeasured wire verdicts.
+
+### Handover after part A
+
+PR #369 merged Rust head `7621187` into `lab/port-comparison` at `b80f6ac`. The merge
+left the Rust sources and contestant manifest unchanged. The orchestrator independently
+confirmed the v2.2 check, 224 wire passes and 17 native passes. FEAT-AUTH-10 remains
+uncovered on Linux. Seeds 9201 and 9202 gave 859 accepted, one undecided and no rejections.
+
+The undecided trace was tunnel seed 9201, scenario 176. A TLS 1.2 client paused with
+about 6 MB held, then resumed. One byte arrived 1.3 s late. The trace could not tell
+where it waited. Nine of the first 100 repeats were undecided, all in the first batch
+of 24. Another 200 repeats and three full runs of the seed were clean. The orchestrator
+suspects a laptop stall. If it recurs, keep the trace and report it to the orchestrator.
+
+Wait for the orchestrator to confirm the v2.3 wording before starting the six library
+requirements. Part B needs a separate go-ahead. Run one lab command per lock acquisition.
