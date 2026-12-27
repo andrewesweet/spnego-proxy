@@ -1040,7 +1040,10 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 				return false
 			}
 			if s.fault == "no-commit" {
-				time.Sleep(100 * time.Millisecond) // long enough to see the abort on a busy machine
+				// Long enough to see the abort on a busy machine.
+				for end := time.Now().Add(time.Second); !aborted(far.raw) && time.Now().Before(end); {
+					time.Sleep(10 * time.Millisecond)
+				}
 				if aborted(far.raw) {
 					x.refuseFor("connection_terminated")
 					return false
