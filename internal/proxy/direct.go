@@ -104,10 +104,8 @@ func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
 	}
 	defer func() { _ = conn.Close() }()
 
-	if s.cfg.KeepAlive > 0 {
-		enableKeepAlive(s.conn, s.cfg.KeepAlive)
-		enableKeepAlive(conn, s.cfg.KeepAlive)
-	}
+	configureKeepAlive(s.conn, s.cfg.KeepAlive)
+	configureKeepAlive(conn, s.cfg.KeepAlive)
 
 	boundHost := req.Host
 	targetConn := newResponseConn(conn, s.cfg.ResponseTimeout)

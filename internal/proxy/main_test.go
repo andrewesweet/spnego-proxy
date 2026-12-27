@@ -562,7 +562,7 @@ func TestRandomHexUniqueness(t *testing.T) {
 }
 
 func TestEnableKeepAlive(t *testing.T) {
-	// enableKeepAlive should configure keepalive on real TCP connections
+	// configureKeepAlive should configure keepalive on real TCP connections
 	// without error.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -589,18 +589,18 @@ func TestEnableKeepAlive(t *testing.T) {
 	case serverConn := <-accepted:
 		defer func() { _ = serverConn.Close() }()
 		// Should succeed on TCP connections without panic.
-		enableKeepAlive(serverConn, 30*time.Second)
+		configureKeepAlive(serverConn, 30*time.Second)
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for accept")
 	}
-	enableKeepAlive(clientConn, 30*time.Second)
+	configureKeepAlive(clientConn, 30*time.Second)
 
 	// Should be a silent no-op on non-TCP connections (e.g. net.Pipe).
 	a, b := net.Pipe()
 	defer func() { _ = a.Close() }()
 	defer func() { _ = b.Close() }()
-	enableKeepAlive(a, 30*time.Second)
-	enableKeepAlive(b, 30*time.Second)
+	configureKeepAlive(a, 30*time.Second)
+	configureKeepAlive(b, 30*time.Second)
 }
 
 // TestHandleClientKeepAlive verifies that handleClient works correctly

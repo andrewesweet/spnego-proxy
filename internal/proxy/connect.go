@@ -12,12 +12,17 @@ import (
 	"time"
 )
 
-// enableKeepAlive enables TCP keepalive on conn with the given period.
+// configureKeepAlive applies the requested idle period to each probe too.
 // Non-TCP connections (e.g. net.Pipe in tests) are silently skipped.
-func enableKeepAlive(conn net.Conn, period time.Duration) {
-	if tc, ok := conn.(*net.TCPConn); ok {
-		_ = tc.SetKeepAlive(true)
-		_ = tc.SetKeepAlivePeriod(period)
+func configureKeepAlive(conn net.Conn, period time.Duration) {
+	if tc, ok := transportOf(conn).(*net.TCPConn); ok {
+		if period <= 0 {
+			_ = tc.SetKeepAlive(false)
+			return
+		}
+		_ = tc.SetKeepAliveConfig(net.KeepAliveConfig{
+			Enable: true, Idle: period, Interval: period, Count: 9,
+		})
 	}
 }
 

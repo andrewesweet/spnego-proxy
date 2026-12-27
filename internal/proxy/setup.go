@@ -89,10 +89,8 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 			}
 			return
 		}
-		if s.cfg.KeepAlive > 0 {
-			enableKeepAlive(s.conn, s.cfg.KeepAlive)
-			enableKeepAlive(peer, s.cfg.KeepAlive)
-		}
+		configureKeepAlive(s.conn, s.cfg.KeepAlive)
+		configureKeepAlive(peer, s.cfg.KeepAlive)
 		reader := newHeadReader(peer)
 		if direct {
 			resp := &http.Response{StatusCode: http.StatusOK, ProtoMajor: 1, ProtoMinor: 1, Header: make(http.Header)}
