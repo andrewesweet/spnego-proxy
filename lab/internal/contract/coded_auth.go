@@ -37,6 +37,9 @@ func expectProxyError(m *Message, status int, token, body string) error {
 	if m.StatusCode != status {
 		return fmt.Errorf("status: want %d, got %d", status, m.StatusCode)
 	}
+	if len(m.Values("Retry-After")) != 0 {
+		return fmt.Errorf("Retry-After: want absent, got %q", m.Joined("Retry-After"))
+	}
 	if got := m.Joined("Proxy-Status"); got != "spnego-proxy; error="+token {
 		return fmt.Errorf("Proxy-Status: want %q, got %q", "spnego-proxy; error="+token, got)
 	}
@@ -226,7 +229,7 @@ func runCredentialFailure(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer up.Close()
-	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw)
+	p, err := cc.startProxyNoProofLimit(ctx, k, up.Addr, "-password-file", pw)
 	if err != nil {
 		return err
 	}
@@ -420,7 +423,7 @@ func runLockoutAndCorrectedFile(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw, "-cb-threshold", "1000", "-cb-timeout", "30s")
+	p, err := cc.startProxyNoProofLimit(ctx, k, up.Addr, "-password-file", pw, "-cb-threshold", "1000", "-cb-timeout", "30s")
 	if err != nil {
 		return err
 	}
@@ -680,7 +683,7 @@ func runBreakerOpen(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw, "-cb-threshold", "3", "-cb-timeout", "30s")
+	p, err := cc.startProxyNoProofLimit(ctx, k, up.Addr, "-password-file", pw, "-cb-threshold", "3", "-cb-timeout", "30s")
 	if err != nil {
 		return err
 	}
@@ -737,7 +740,7 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw, "-cb-threshold", "1", "-cb-timeout", "2s")
+	p, err := cc.startProxyNoProofLimit(ctx, k, up.Addr, "-password-file", pw, "-cb-threshold", "1", "-cb-timeout", "2s")
 	if err != nil {
 		return err
 	}
@@ -796,7 +799,7 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	p2, err := cc.startProxy(ctx, k2, up2.Addr, nil, "-password-file", pw2, "-cb-threshold", "1", "-cb-timeout", "2s")
+	p2, err := cc.startProxyNoProofLimit(ctx, k2, up2.Addr, "-password-file", pw2, "-cb-threshold", "1", "-cb-timeout", "2s")
 	if err != nil {
 		return err
 	}
@@ -853,7 +856,7 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 	if err != nil {
 		return err
 	}
-	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw, "-cb-threshold", "3", "-cb-timeout", "2s")
+	p, err := cc.startProxyNoProofLimit(ctx, k, up.Addr, "-password-file", pw, "-cb-threshold", "3", "-cb-timeout", "2s")
 	if err != nil {
 		return err
 	}
@@ -1002,7 +1005,7 @@ func runBreakerProbeConcurrent(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw, "-cb-threshold", "1", "-cb-timeout", "2s")
+	p, err := cc.startProxyNoProofLimit(ctx, k, up.Addr, "-password-file", pw, "-cb-threshold", "1", "-cb-timeout", "2s")
 	if err != nil {
 		return err
 	}
@@ -1078,7 +1081,7 @@ func runBreakerBurst(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw, "-cb-threshold", "3", "-cb-timeout", "30s")
+	p, err := cc.startProxyNoProofLimit(ctx, k, up.Addr, "-password-file", pw, "-cb-threshold", "3", "-cb-timeout", "30s")
 	if err != nil {
 		return err
 	}

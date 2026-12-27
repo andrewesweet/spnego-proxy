@@ -1231,7 +1231,7 @@ func runRuleTunnel23NoLateClientData(ctx context.Context, cc *CaseContext) error
 		return err
 	}
 	defer k.Stop()
-	fx, err := newTLSFixtures()
+	fx, err := newTLSFixtures(k)
 	if err != nil {
 		return err
 	}

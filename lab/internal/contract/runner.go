@@ -79,6 +79,7 @@ func registerCoded(c CodedCase) {
 // RunConform loads the catalogue and cases, runs everything selected, and
 // returns the per-catalogue verdicts and totals.
 func RunConform(ctx context.Context, opts RunOptions) (*RunReport, error) {
+	defer cleanupTLSFallbackDirs()
 	cat, err := LoadCatalogue()
 	if err != nil {
 		return nil, err

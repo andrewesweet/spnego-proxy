@@ -941,7 +941,7 @@ func runLog5(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw, "-cb-threshold", "3", "-cb-timeout", "250ms")
+	p, err := cc.startProxyNoProofLimit(ctx, k, up.Addr, "-password-file", pw, "-cb-threshold", "3", "-cb-timeout", "250ms")
 	if err != nil {
 		return err
 	}

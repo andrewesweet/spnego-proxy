@@ -20,9 +20,9 @@ import (
 )
 
 // Conformance cases for BREAKER rules in lab/spec/rules/breaker.md that the
-// contract did not test, or tested only partly. Statuses and Proxy-Status
-// error types of refusals belong to BREAKER-13 and are deliberately not
-// judged here; only whether the request was forwarded or refused is observed.
+// contract did not test, or tested only partly. Until the next major version
+// a refusal is 502 with error=proxy_internal_error and no Retry-After
+// (lab/spec/DIFFERENCES.md and DECISIONS.md); refusals are checked for that.
 
 func breakerKadmin(ctx context.Context, k *env.KDC, query string) error {
 	var envList []string
@@ -109,8 +109,21 @@ func breakerRefusal(m *Message, up *RecordingUpstream, wantReqs int, label strin
 	if m == nil {
 		return fmt.Errorf("%s: no response", label)
 	}
-	if m.StatusCode >= 200 && m.StatusCode < 300 {
-		return fmt.Errorf("%s: request was forwarded/answered %d %q, want refused (status not judged)", label, m.StatusCode, string(m.Body))
+	if m.StatusCode != 502 {
+		return fmt.Errorf("%s: status want 502, got %d %q", label, m.StatusCode, string(m.Body))
+	}
+	ok := false
+	for _, e := range proxyStatusErrors(m.Fields) {
+		if e == "proxy_internal_error" {
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		return fmt.Errorf("%s: Proxy-Status errors %v, want proxy_internal_error (header %q)", label, proxyStatusErrors(m.Fields), m.Joined("Proxy-Status"))
+	}
+	if len(m.Values("Retry-After")) != 0 {
+		return fmt.Errorf("%s: Retry-After present (%q), want absent", label, m.Joined("Retry-After"))
 	}
 	if got := len(up.Requests()); got != wantReqs {
 		return fmt.Errorf("%s: upstream requests %d, want %d", label, got, wantReqs)
@@ -137,6 +150,14 @@ func breakerRequest(ctx context.Context, p *env.Proxy, label string) (*Message, 
 		return nil, fmt.Errorf("%s: %w", label, err)
 	}
 	return m, nil
+}
+
+func breakerRejectionSeen(k *env.KDC) bool {
+	data, err := os.ReadFile(filepath.Join(k.Dir, "kdc.log"))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(data), "PREAUTH_FAILED")
 }
 
 func breakerUnchangedKDC(ctx context.Context, k *env.KDC, as, tgs int, label string) error {
@@ -186,7 +207,7 @@ func runRuleBreaker8Refusals(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	p, err := cc.startProxy(ctx, k, up.Addr, nil,
+	p, err := cc.startProxyNoProofLimit(ctx, k, up.Addr,
 		"-password-file", pw,
 		"-cb-threshold", fmt.Sprint(threshold),
 		"-cb-timeout", cooldown.String())
@@ -297,7 +318,7 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 			_ = k.Stop()
 			return err
 		}
-		p, err := cc.startProxy(ctx, k, up.Addr, nil,
+		p, err := cc.startProxyNoProofLimit(ctx, k, up.Addr,
 			"-password-file", pw, "-cb-threshold", "2", "-cb-timeout", "4s")
 		if err != nil {
 			up.Close()
@@ -397,7 +418,7 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 				_ = k.Stop()
 				return errors.Join(append(failures, err)...)
 			}
-			p, err := cc.startProxy(ctx, k, up.Addr, nil,
+			p, err := cc.startProxyNoProofLimit(ctx, k, up.Addr,
 				"-password-file", pw, "-cb-threshold", "2", "-cb-timeout", "5s")
 			if err != nil {
 				up.Close()
@@ -512,7 +533,7 @@ func runRuleBreaker8FinalErrors(ctx context.Context, cc *CaseContext) error {
 			_ = k.Stop()
 			return err
 		}
-		p, err := cc.startProxy(ctx, k, up.Addr, nil,
+		p, err := cc.startProxyNoProofLimit(ctx, k, up.Addr,
 			"-password-file", pw, "-cb-threshold", fmt.Sprint(threshold), "-cb-timeout", "4s")
 		if err != nil {
 			up.Close()
@@ -584,7 +605,7 @@ func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	p, err := cc.startProxy(ctx, k, up.Addr, nil,
+	p, err := cc.startProxyNoProofLimit(ctx, k, up.Addr,
 		"-password-file", pw, "-cb-threshold", "1", "-cb-timeout", cooldown.String())
 	if err != nil {
 		return err
@@ -693,7 +714,7 @@ func runRuleBreaker9FailedProbe(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	p, err := cc.startProxy(ctx, k, up.Addr, nil,
+	p, err := cc.startProxyNoProofLimit(ctx, k, up.Addr,
 		"-password-file", pw, "-cb-threshold", "1", "-cb-timeout", cooldown.String())
 	if err != nil {
 		return err
@@ -784,16 +805,19 @@ func runRuleBreaker9FailedProbe(ctx context.Context, cc *CaseContext) error {
 //	"The value is read anew in this step. If it is missing, case 2 does not
 //	 fit."
 //
-// BREAKER-2 (c): "after a failure, the request that started the attempt is
-//
-//	refused, and each other one is refused or is judged by BREAKER-1 as if it
-//	arrived now."
+// BREAKER-2 (b): "after a failure or a void, each is refused, with one
+// exception: a CONNECT that has met a 407 ..."
 func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	relay, err := k.Script(env.KDCProxyOptions{})
+	if err != nil {
+		return err
+	}
+	defer relay.Close()
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return err
@@ -803,7 +827,7 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	p, err := cc.startProxy(ctx, k, up.Addr, nil,
+	p, err := cc.startProxyNoProofLimit(ctx, k, up.Addr,
 		"-password-file", pw, "-cb-threshold", "1000", "-cb-timeout", "30s")
 	if err != nil {
 		return err
@@ -812,9 +836,8 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 
 	// Part A: a burst of simultaneous requests while the KDC refuses. Freeze
 	// the KDC while all requests arrive so they are in flight together, then
-	// resume it to answer the single attempt. One login attempt produces one
-	// or two AS requests (proof first is a SHOULD departure, no fault); one
-	// admission per request produces at least ten.
+	// resume it to answer the single attempt. Count distinct exchanges at the
+	// relay, so repeated packets of one exchange are not counted twice.
 	pid, err := breakerReadPID(k)
 	if err != nil {
 		return err
@@ -831,8 +854,6 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 		}
 		conns[i] = c
 	}
-	asBefore, _ := k.ASReqs()
-	tgsBefore, _ := k.TGSReqs()
 	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
 		for _, c := range conns {
 			_ = c.Close()
@@ -911,23 +932,43 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 	if err := sleepCtx(ctx, 250*time.Millisecond); err != nil {
 		return err
 	}
-	asAfterBurst, err := k.ASReqs()
+	distinctAS := relay.DistinctASRequests()
+	if distinctAS < 1 || distinctAS > 2 {
+		return fmt.Errorf("burst: %d distinct AS exchanges, want one attempt (1 or 2 distinct AS requests, allowing repeated packets)", distinctAS)
+	}
+	if tgs := relay.DistinctTGSRequests(); tgs != 0 {
+		return fmt.Errorf("burst: %d distinct TGS exchange(s), want none", tgs)
+	}
+
+	// A rejection must have been read from the KDC before the mark can stop a
+	// later login. A proxy that ended the frozen attempt early read no answer,
+	// so one healthy wrong request reads the rejection first.
+	if !breakerRejectionSeen(k) {
+		m, err := breakerRequest(ctx, p, "healthy request to read rejection")
+		if err != nil {
+			return err
+		}
+		if err := breakerRefusal(m, up, 0, "healthy request to read rejection"); err != nil {
+			return err
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for !breakerRejectionSeen(k) && time.Now().Before(deadline) {
+			if err := sleepCtx(ctx, 10*time.Millisecond); err != nil {
+				return err
+			}
+		}
+		if !breakerRejectionSeen(k) {
+			return errors.New("healthy wrong-password request did not produce a KDC rejection to read")
+		}
+	}
+	asBefore, err := k.ASReqs()
 	if err != nil {
 		return err
 	}
-	delta := asAfterBurst - asBefore
-	if delta < 1 {
-		return fmt.Errorf("burst: no login attempt reached KDC (AS_REQ delta %d)", delta)
+	tgsBefore, err := k.TGSReqs()
+	if err != nil {
+		return err
 	}
-	if delta > 2 {
-		return fmt.Errorf("burst: %d AS_REQ lines for one login attempt; want one attempt (1 or 2 lines), got one per joined request", delta)
-	}
-	if tgsNow, _ := k.TGSReqs(); tgsNow != tgsBefore {
-		return fmt.Errorf("burst: TGS_REQ count changed %d->%d", tgsBefore, tgsNow)
-	}
-
-	// A later request with the now marked password is refused locally by
-	// case 2 and must not try another login.
 	m, err := breakerRequest(ctx, p, "after failed burst with same password")
 	if err != nil {
 		return err
@@ -935,7 +976,7 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 	if err := breakerRefusal(m, up, 0, "after failed burst with same password"); err != nil {
 		return err
 	}
-	if err := breakerUnchangedKDC(ctx, k, asAfterBurst, tgsBefore, "later request with marked password"); err != nil {
+	if err := breakerUnchangedKDC(ctx, k, asBefore, tgsBefore, "later request with marked password"); err != nil {
 		return err
 	}
 
@@ -945,8 +986,8 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 	if err := os.Remove(pw); err != nil {
 		return fmt.Errorf("remove password file: %w", err)
 	}
-	asBeforeMissing, _ := k.ASReqs()
-	tgsBeforeMissing, _ := k.TGSReqs()
+	asBeforeMissing := relay.DistinctASRequests()
+	tgsBeforeMissing := relay.DistinctTGSRequests()
 	m, err = breakerRequest(ctx, p, "missing password file")
 	if err != nil {
 		return err
@@ -957,18 +998,16 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 	if err := sleepCtx(ctx, 100*time.Millisecond); err != nil {
 		return err
 	}
-	asAfterMissing, _ := k.ASReqs()
-	tgsAfterMissing, _ := k.TGSReqs()
-	if asAfterMissing-asBeforeMissing > 1 {
-		return fmt.Errorf("missing password file: %d AS_REQ lines, want no proof (at most one AS request without a proof)", asAfterMissing-asBeforeMissing)
+	if d := relay.DistinctASRequests() - asBeforeMissing; d > 1 {
+		return fmt.Errorf("missing password file: %d distinct AS request(s), want no proof (at most one AS request without a proof)", d)
 	}
-	if tgsAfterMissing != tgsBeforeMissing {
-		return fmt.Errorf("missing password file: TGS_REQ count changed %d->%d", tgsBeforeMissing, tgsAfterMissing)
+	if tgsAfterMissing := relay.DistinctTGSRequests(); tgsAfterMissing != tgsBeforeMissing {
+		return fmt.Errorf("missing password file: distinct TGS count changed %d->%d", tgsBeforeMissing, tgsAfterMissing)
 	}
 	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0o600); err != nil {
 		return err
 	}
-	asBeforeRestore, _ := k.ASReqs()
+	asBeforeRestore := relay.DistinctASRequests()
 	m, err = breakerRequest(ctx, p, "restored password file")
 	if err != nil {
 		return err
@@ -976,12 +1015,11 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 	if err := breakerSuccess(m, up, 1, "restored password file"); err != nil {
 		return err
 	}
-	if _, err := breakerMovedAS(ctx, k, asBeforeRestore, "restored password file login"); err != nil {
-		return err
+	if relay.DistinctASRequests() <= asBeforeRestore {
+		return fmt.Errorf("restored password file did not reach KDC with a new AS exchange (distinct AS stayed %d)", asBeforeRestore)
 	}
 	return nil
 }
-
 func init() {
 	registerCoded(CodedCase{
 		ID: "rule-breaker-8-refusals-count", Catalogue: "FEAT-RULE-10", Parallel: true,

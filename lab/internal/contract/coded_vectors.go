@@ -917,7 +917,7 @@ func runStructuredFieldVectors(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	p4, err := cc.startProxy(ctx, k, up.Addr, nil, "-password-file", pw)
+	p4, err := cc.startProxyNoProofLimit(ctx, k, up.Addr, "-password-file", pw)
 	if err != nil {
 		return err
 	}

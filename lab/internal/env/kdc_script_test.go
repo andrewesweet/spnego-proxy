@@ -260,3 +260,33 @@ func TestScriptedKDCDeclinesAndCountsRenewal(t *testing.T) {
 		t.Fatalf("forwarded renew counts = %d/%d, want 1/1", p2.RenewRequests(), p2.RenewGranted())
 	}
 }
+
+func TestScriptedKDCCloseClosesAcceptedSockets(t *testing.T) {
+	fake := startScriptFakeKDC(t, []byte{0x6a, 0x00})
+	k := scriptTestKDC(t, fake)
+	p, err := k.Script(KDCProxyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", p.Port()), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	time.Sleep(50 * time.Millisecond)
+	closed := make(chan struct{})
+	go func() {
+		p.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return while an accepted socket was open")
+	}
+	_ = c.SetReadDeadline(time.Now().Add(time.Second))
+	var b [1]byte
+	if _, err := c.Read(b[:]); err == nil {
+		t.Fatal("accepted socket stayed open after Close")
+	}
+}
