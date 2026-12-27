@@ -309,6 +309,14 @@ The first timeout wins. Each connection attempt has one `-dial-timeout`
 (default 30 seconds) for DNS, TCP and TLS together. When setup expires
 the client gets 504. The `Proxy-Status` error identifies the unfinished step.
 
+When a name has both IPv4 and IPv6 addresses, the preferred family
+normally gets a 250 ms head start. If the first connection stalls, the
+delay before trying the other family is a quarter of the shorter of
+`-dial-timeout` and the remaining CONNECT setup time, bounded to 10–250 ms.
+Disabled limits are ignored. With neither limit the delay is 250 ms.
+The timer starts after DNS, so a slow lookup can leave too little time
+for a second attempt.
+
 | Step | Error |
 | --- | --- |
 | Obtaining a token | `proxy_internal_error` |
@@ -388,8 +396,16 @@ sees an incomplete message. An established tunnel is governed by
 
 ### Upstream TLS
 
-By default, proxy-to-upstream connections use plain TCP. Use `-upstream-tls` to encrypt the upstream
-link. A custom CA can be provided with `-upstream-ca`.
+By default, proxy-to-upstream connections use plain TCP. Use `-upstream-tls`
+to encrypt the link. The proxy verifies the certificate chain and the
+proxy host unless you set `-upstream-tls-insecure`. A PEM bundle supplied
+with `-upstream-ca` replaces the default roots.
+
+The proxy does not require a revocation check. In Linux tests with both
+default roots and a custom bundle, it fetched neither a certificate
+revocation list nor an OCSP response. It accepted a valid chain with
+no stapled OCSP response and with a malformed one. Other platforms may
+apply their own trust policies.
 
 ### Kerberos configuration
 
@@ -400,6 +416,25 @@ tries lower priority numbers first and uses DNS weights within each
 priority. A target of `.` means there is no service. Discovery is part
 of the 30-second attempt and only runs on demand. A silent KDC can
 give way to the next server before a password proof has been sent.
+
+In password mode, set `default_tkt_enctypes` for login requests and
+`default_tgs_enctypes` for service ticket requests in `[libdefaults]`.
+Separate names with spaces. Commas are not separators. Each list
+keeps the supported types in the order you give them. If
+either list has no supported type, the proxy names the setting and
+exits with status 1 before reading the password or contacting a KDC.
+
+`permitted_enctypes` does not restrict these two request lists. In a
+test with only AES256 permitted there, both requests still offered
+AES128 and AES256 in their respective configured orders. To restrict
+what the proxy offers, set both request lists explicitly.
+
+The proxy uses the service host to look up `[domain_realm]` without
+regard to case. An exact host takes precedence over the longest matching
+domain suffix. The login realm stays as given by `-realm`. The
+`clockskew` tolerance applies to new ticket start times and never
+extends a ticket's expiry. If the KDC accepted the password proof,
+rejecting the ticket locally for clock skew does not use up a password try.
 
 - Ensure `krb5.conf` is read-only and owned by root or the service account.
 - `KRB5_CONFIG` and `KRB5CCNAME` environment variables affect authentication
