@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -57,6 +58,7 @@ type attempt struct {
 	ends    time.Time
 	silent  bool          // the KDC has given no answer, which ends the attempt but in the variant old-tgt
 	nobody  chan struct{} // closed when its only request has left, for setup-kills
+	why     string        // what the refusal of its requests says
 }
 
 // auth is the state of BREAKER.
@@ -83,6 +85,8 @@ type auth struct {
 	seen     string    // the value of the last proof, for edit-clears
 	first    []byte    // the first token, for same-authenticator
 	watching bool
+	log      *slog.Logger
+	warned   bool // the log says that the password is marked
 }
 
 var (
@@ -118,7 +122,11 @@ func (a *auth) spent() bool {
 	if a.now == nil && a.proofs > 0 && !time.Now().Before(a.free) {
 		a.proofs = 0
 	}
-	return a.m > 0 && a.proofs >= a.m && a.fault != "no-proof-limit"
+	m := a.m
+	if a.fault == "one-more-proof" {
+		m++
+	}
+	return a.m > 0 && a.proofs >= m && a.fault != "no-proof-limit"
 }
 
 func (a *auth) barred(value string) bool {
@@ -130,6 +138,7 @@ type credential struct {
 	token []byte
 	from  *ticket
 	was   bool // the request was in an attempt
+	why   string
 }
 
 // get serves a request that has arrived (BREAKER-1 and 10). ok is false if it is
@@ -169,10 +178,14 @@ func (a *auth) judge(halt <-chan struct{}) (credential, bool) {
 				if a.fault == "count-refusals" {
 					a.failed()
 				}
-				return credential{}, false
+				if time.Now().Before(a.open) {
+					return credential{why: "breaker"}, false
+				}
+				return credential{why: "credential"}, false
 			}
 			a.start(false)
 		}
+		at := a.now
 		ok, left := a.wait(halt)
 		switch {
 		case left:
@@ -184,7 +197,7 @@ func (a *auth) judge(halt <-chan struct{}) (credential, bool) {
 		case a.fault == "burst-retry" && time.Now().After(a.open):
 			continue
 		}
-		return credential{was: true}, false
+		return credential{was: true, why: at.why}, false
 	}
 }
 
@@ -218,7 +231,7 @@ func (a *auth) again(had credential, halt <-chan struct{}) (credential, bool) {
 			return credential{}, false
 		}
 		return a.judge(halt)
-	case had.was && a.fault != "refresh-each", a.service != had.from:
+	case had.was && a.fault != "refresh-each" && a.fault != "refresh-after-login", a.service != had.from, a.fault == "connect-no-refresh":
 	case a.now != nil, a.replaceable():
 		if a.now == nil {
 			a.start(true)
@@ -240,7 +253,7 @@ func (a *auth) replaceable() bool {
 func (a *auth) denied(had credential) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !had.was && a.service.usable() && a.service == had.from && a.replaceable() {
+	if a.fault != "post-no-refresh" && !had.was && a.service.usable() && a.service == had.from && a.replaceable() {
 		a.start(true)
 	}
 }
@@ -260,7 +273,11 @@ func (a *auth) watch() {
 // start admits an attempt. The lock is held.
 func (a *auth) start(refresh bool) {
 	a.now = &attempt{over: make(chan struct{}), refresh: refresh, value: a.password(), due: a.tgt.due(),
-		ends: time.Now().Add(limitL), nobody: make(chan struct{})}
+		ends: time.Now().Add(limitL), nobody: make(chan struct{}), why: "credential"}
+	if a.warned && a.now.value != a.marked {
+		a.warned = false
+		a.log.Info("password changed; resuming Kerberos logins")
+	}
 	go a.run(a.now)
 }
 
@@ -286,15 +303,16 @@ func (a *auth) run(at *attempt) {
 	}
 	switch {
 	case at.mark > 0:
-		a.marked = at.value
+		a.marked, a.warned = at.value, true
+		a.log.Warn("KDC rejected the configured password; refusing Kerberos logins until the password changes")
 	case at.mark < 0:
 		a.marked = ""
 	}
 	if at.refresh {
-		a.resume = time.Now().Add(a.c)
+		a.resume = time.Now().Add(a.span(a.c, "half-refresh", 1, 2))
 	}
 	if at.mine > 0 {
-		a.free = time.Now().Add(a.z)
+		a.free = time.Now().Add(a.span(a.span(a.z, "pause-half", 1, 2), "pause-two-thirds", 2, 3))
 		if a.fault == "short-pause" {
 			a.free = time.Now().Add(a.z / 4)
 		}
@@ -305,13 +323,17 @@ func (a *auth) run(at *attempt) {
 
 func (a *auth) failed() {
 	if a.count++; a.count >= a.n {
-		a.open = time.Now().Add(a.c)
+		a.open = time.Now().Add(a.span(a.c, "half-open", 1, 2))
 	}
 }
 
 // seek is the attempt itself: a TGT that is not due, and then the service ticket.
 func (a *auth) seek(at *attempt) *ticket {
 	if at.due {
+		if a.fault == "refresh-as-only" && at.refresh {
+			a.askBare(at)
+			return nil
+		}
 		fresh := false
 		if a.tgt.usable() && a.tgt.renewable && !a.tgt.renewed && a.fault != "old-tgt" {
 			switch code := a.renew(at); {
@@ -399,12 +421,17 @@ func (a *auth) prove(at *attempt) bool {
 	}
 	a.mu.Unlock()
 	if stop {
+		if a.fault == "ask-missing" && at.value == "" {
+			a.askBare(at)
+			at.sent = false // it does not count, so that only the request is wrong
+		}
 		return false
 	}
 	body, nonce := a.body(0, []string{"krbtgt", a.realm})
-	_, code := a.ask(at, message(krb.TagASReq, nil, body), krb.TagASRep, nil, 0, nonce)
-	if code != errPreauth {
-		return false
+	if !a.proofFirst() {
+		if _, code := a.ask(at, message(krb.TagASReq, nil, body), krb.TagASRep, nil, 0, nonce); code != errPreauth {
+			return false
+		}
 	}
 	a.mu.Lock()
 	value := a.password()
@@ -471,6 +498,8 @@ func (a *auth) serve(at *attempt) (*ticket, int64) {
 		a.mu.Lock()
 		tgt.served = true
 		a.mu.Unlock()
+	} else {
+		at.why = "negotiation"
 	}
 	return service, code
 }
@@ -537,6 +566,9 @@ func (a *auth) token() []byte {
 	if !now.After(a.last) {
 		now = a.last.Add(time.Microsecond)
 	}
+	if a.fault == "repeat-time" && !a.last.IsZero() {
+		now = a.last
+	}
 	a.last = now
 	if a.fault == "same-authenticator" && a.first != nil {
 		return a.first
@@ -584,10 +616,7 @@ func (a *auth) askOnce(at *attempt, msg []byte, want byte, key []byte, usage uin
 		return nil, -1
 	default:
 	}
-	limit := 5 * time.Second
-	if a.variant == "short-kdc" {
-		limit = 350 * time.Millisecond
-	}
+	limit := a.patience(at)
 	c, err := net.DialTimeout("tcp", a.kdc, min(limit, time.Until(at.ends)))
 	if err != nil {
 		at.silent, at.sent = true, a.fault != "unreached" // BREAKER-8 counts it like a KDC that says nothing
@@ -598,6 +627,9 @@ func (a *auth) askOnce(at *attempt, msg []byte, want byte, key []byte, usage uin
 			defer u.Close()
 			_, _ = u.Write(msg)
 		}
+	}
+	if a.variant == "proof-copy" && want == krb.TagASRep && key != nil {
+		a.copyProof(at, msg)
 	}
 	defer c.Close()
 	done := make(chan struct{})
