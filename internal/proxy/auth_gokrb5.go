@@ -54,7 +54,7 @@ type Gokrb5TokenProvider struct {
 	mu         sync.Mutex
 	guard      ticketGuard
 	flight     *ticketAttempt
-	fileDone   chan struct{} // owned by the single acquisition, including across timeouts
+	fileDone   chan struct{} // one file read shared by attempts and the warning timer
 	tgt        *heldTicket
 	service    *serviceTicket
 	generation uint64
@@ -192,16 +192,6 @@ func NewGokrb5TokenProvider(user, realm, cfgFile, passwordFile, proxy, explicitS
 	return p, nil
 }
 
-// readPassword returns the password for a login or rejection check: the current
-// content of -password-file, or the password typed at start-up when no file
-// was given. The caller owns the returned bytes and must zero them.
-func (p *Gokrb5TokenProvider) readPassword() ([]byte, error) {
-	if p.passwordFile == "" {
-		return bytes.Clone(p.stdinPassword), nil
-	}
-	return getPassword(p.passwordFile)
-}
-
 // SetPasswordLimits configures the account guard before serving clients.
 func (p *Gokrb5TokenProvider) SetPasswordLimits(limit uint32, pause time.Duration) {
 	p.guard.limit, p.guard.pause = limit, pause
@@ -261,44 +251,29 @@ func (p *Gokrb5TokenProvider) repeatPasswordRejectionWarnings(ticker *time.Ticke
 		case <-stop:
 			return
 		case <-ticker.C:
+			// The file can block. Recheck the mark under the lock once
+			// the read has finished, including after Close.
+			pass := p.attemptPassword(context.Background())
 			p.mu.Lock()
 			if !p.closed && p.passwordRejected {
-				if p.checkPasswordRejected() != nil {
+				if len(pass) == 0 || p.passwordFingerprint(pass) == p.rejectedFingerprint {
 					p.warnPasswordRejected()
+				} else {
+					p.logCorrection()
 				}
 			}
+			clear(pass)
 			p.mu.Unlock()
 		}
 	}
 }
 
-// checkPasswordRejected enforces the lockout guard: once the KDC has rejected
-// the configured password, no further login is sent until the password
-// changes. It checks for a correction both on refused attempts and on the
-// warning timer, so detection does not depend on traffic or breaker state.
-func (p *Gokrb5TokenProvider) checkPasswordRejected() error {
-	if !p.passwordRejected {
-		return nil
+// A file edit does not erase the mark. The old value may return.
+func (p *Gokrb5TokenProvider) logCorrection() {
+	if !p.correctionLogged {
+		slog.Info("password changed; resuming Kerberos logins", "password_source", p.passwordSource())
+		p.correctionLogged = true
 	}
-	passwd, err := p.readPassword()
-	if err != nil {
-		return &CredentialError{authError{
-			msg: "KDC rejected the configured password and the password cannot be re-read to check for a correction; check password input and file permissions",
-		}}
-	}
-	fingerprint := p.passwordFingerprint(passwd)
-	clear(passwd)
-	if fingerprint != p.rejectedFingerprint {
-		// A file edit does not erase the mark. The old value may return.
-		if !p.correctionLogged {
-			slog.Info("password changed; resuming Kerberos logins", "password_source", p.passwordSource())
-			p.correctionLogged = true
-		}
-		return nil
-	}
-	return &CredentialError{authError{
-		msg: fmt.Sprintf("KDC rejected the configured password; refusing Kerberos logins until the password changes (source: %s)", p.passwordSource()),
-	}}
 }
 
 // passwordSource names where the password comes from, for logs and errors.
