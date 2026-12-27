@@ -415,9 +415,9 @@ var traceOmittedFieldNames = [...]string{
 }
 
 // filterTraceHead returns the message/http echo body for a received TRACE
-// request head. It preserves the request line, retained field lines (including
-// continuation lines) and final empty line with their original octets, order,
-// spacing, case and CRLF. A field is omitted, with its continuation lines, when
+// request head. It omits target user information and preserves the rest of the
+// request line, retained fields and final empty line with their original
+// octets, order, spacing, case and CRLF. A field and its continuations go when
 // its name contains one of traceOmittedFieldNames ignoring ASCII case. Only
 // field names are tested; values and the request line never omit a field. The
 // input is not modified. The returned slice's length is the Content-Length for
@@ -438,7 +438,7 @@ func filterTraceHead(head []byte) []byte {
 		content := trimEOL(line)
 		switch {
 		case first:
-			out = append(out, line...)
+			out = appendTraceRequestLine(out, line)
 			first = false
 		case len(content) == 0:
 			out = append(out, line...) // final empty line
@@ -455,6 +455,23 @@ func filterTraceHead(head []byte) []byte {
 		}
 	}
 	return out
+}
+
+// appendTraceRequestLine omits user information from the TRACE echo
+// (RFC 9110 §9.3.8) without reserialising the target. Like net/url, use
+// the last @ in the authority. Ignore URLs embedded in paths or queries.
+func appendTraceRequestLine(dst, line []byte) []byte {
+	prefix, rest, ok := bytes.Cut(line, []byte("://"))
+	if !ok || bytes.ContainsAny(prefix, ":/?#") {
+		return append(dst, line...)
+	}
+	end := bytes.IndexAny(rest, "/?# ")
+	if end < 0 {
+		return append(dst, line...)
+	}
+	at := bytes.LastIndexByte(rest[:end], '@')
+	dst = append(dst, line[:len(prefix)+len("://")]...)
+	return append(dst, rest[at+1:]...)
 }
 
 func traceFieldOmitted(name []byte) bool {
