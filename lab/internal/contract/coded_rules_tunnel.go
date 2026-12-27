@@ -1155,6 +1155,7 @@ func runTunnelAbort(ctx context.Context, cc *CaseContext, k *env.KDC, direct boo
 		}
 		_ = c.SetDeadline(time.Now().Add(8 * time.Second))
 		br := bufio.NewReader(c)
+		rest := payload
 		if !direct {
 			req, err := ReadRequest(br, true)
 			if err != nil {
@@ -1165,13 +1166,19 @@ func runTunnelAbort(ctx context.Context, cc *CaseContext, k *env.KDC, direct boo
 				resCh <- serverResult{err: fmt.Errorf("far side method %q, want CONNECT", req.Method)}
 				return
 			}
-			if _, err := io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			first := []byte("HTTP/1.1 200 Connection Established\r\n\r\n")
+			if abortSide == "far" {
+				// In one write, so that the proxy has the payload when it has the
+				// agreement, and need not read again before the abort.
+				first, rest = append(first, payload...), nil
+			}
+			if _, err := c.Write(first); err != nil {
 				resCh <- serverResult{err: fmt.Errorf("write 200: %w", err)}
 				return
 			}
 		}
 		if abortSide != "client" {
-			if _, err := c.Write(payload); err != nil {
+			if _, err := c.Write(rest); err != nil {
 				resCh <- serverResult{err: fmt.Errorf("write payload: %w", err)}
 				return
 			}
