@@ -11,16 +11,18 @@ body = """
 {%- else %}
 ## [Unreleased]
 {%- endif %}
-{% if breaking -%}
+{%- set breaking = commits | filter(attribute="breaking", value=true) %}
+{% if breaking %}
 ### Breaking
 {% for commit in breaking -%}
 - {{ commit.message | split(pat="\n") | first | upper_first | trim }}
 {% endfor -%}
 {%- endif %}
-{% for group, commits in commits | group_by(attribute="group") %}
+{% for group, commits in commits
+    | filter(attribute="breaking", value=false)
+    | group_by(attribute="group") %}
 ### {{ group | upper_first }}
-{% for commit in commits
-    | filter(attribute="breaking", value=false) -%}
+{% for commit in commits -%}
 - {{ commit.message | split(pat="\n") | first | upper_first | trim }}
 {% endfor %}
 {%- endfor %}
