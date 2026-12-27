@@ -399,3 +399,19 @@ With a 9 ms limit only the first starts and the dial times out at 9 ms. A refusa
 still advances immediately when no socket remains pending. Both new tests failed
 before the change and passed afterwards. The full Rust check and the v2.3.1
 FEAT-RULE-57 wire cases passed.
+
+### Shared Linux host, 27 December 2026
+
+The host reported Ubuntu 24.04.5 LTS, Linux 6.8.0-163-generic, eight logical CPUs
+and an AMD EPYC 9375F. The tools were Rust 1.101.0, Go 1.27.5 and MIT Kerberos
+1.20.1. We fetched the locked crates before running the lab in its private network
+with `LAB_NET` unset. The release build targeted x86-64-v3.
+
+With the 10 ms change in `61c58eb` and the lab at `5b98570` (contract v2.3.1),
+the toolchain, format, lint and test checks passed. All 234 wire demands passed,
+including FEAT-RULE-50 to 59. None were unmeasured. Native checks passed 17 demands.
+Only FEAT-AUTH-10 was NOT-COVERED. It needs macOS.
+
+With `-known none`, seeds 431 and 829 each gave 314 accepted tunnel scenarios
+and 116 accepted breaker scenarios. There were no rejections, undecided verdicts
+or tool errors. The change added no `unsafe`, FFI calls or C. We ran no races.
