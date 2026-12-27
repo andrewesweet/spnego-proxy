@@ -1,0 +1,6 @@
+--- a/internal/proxy/errors_proxy.go
++++ b/internal/proxy/errors_proxy.go
+@@ -199,0 +200,3 @@
++		if body != nil && req.URL.Path == "/available" {
++			_, _ = io.Copy(io.Discard, body)
++		}

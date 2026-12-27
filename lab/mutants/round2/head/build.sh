@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage: build.sh output [large|small|connect|target|memory|partial|silent|lf|both]
+# Usage: build.sh output [large|small|connect|target|memory|partial|late-partial|early-idle|head-body|silent|lf|both]
 set -eu
 dir=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$dir/../../../.." && pwd)

@@ -7,11 +7,18 @@ import (
 	"errors"
 	"net/http"
 	"runtime"
+	"time"
 )
 
 var headFault string
 
 func (s *ClientSession) trialHead() bool {
+	if headFault == "early-idle" {
+		_ = s.conn.SetReadDeadline(time.Now().Add(650 * time.Millisecond))
+	}
+	if headFault == "late-partial" {
+		_ = s.conn.SetReadDeadline(time.Now().Add(3500 * time.Millisecond))
+	}
 	limit := 1 << 20
 	if headFault == "large" {
 		limit *= 2
@@ -19,10 +26,11 @@ func (s *ClientSession) trialHead() bool {
 	if headFault == "small" {
 		limit /= 2
 	}
+	req := new(http.Request)
 	refuse := func(code int) bool {
 		pe := *errHTTPRequestError
 		pe.statusCode = code
-		writeHTTPError(s.conn, &http.Request{}, &pe)
+		writeHTTPError(s.conn, req, &pe)
 		return false
 	}
 	var held []byte
@@ -32,7 +40,7 @@ func (s *ClientSession) trialHead() bool {
 	}
 	b := make([]byte, 0, limit)
 	start := 0
-	te, cl, connect := false, false, false
+	te, cl, connect, skipped := false, false, false, false
 	for {
 		c, err := s.reqReader.ReadByte()
 		if err != nil {
@@ -66,6 +74,14 @@ func (s *ClientSession) trialHead() bool {
 		}
 		line = bytes.TrimSuffix(line, []byte("\r"))
 		if start == 0 {
+			if len(line) == 0 && !skipped {
+				skipped = true
+				b = b[:0]
+				continue
+			}
+			if bytes.HasPrefix(line, []byte("HEAD ")) && headFault != "head-body" {
+				req.Method = "HEAD"
+			}
 			connect = bytes.HasPrefix(line, []byte("CONNECT "))
 			if connect && headFault == "connect" {
 				limit *= 2

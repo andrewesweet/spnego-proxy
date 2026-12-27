@@ -46,7 +46,7 @@ def patched(group, *names):
         shutil.copy(f, src)
     shutil.copytree(ROOT / "internal", src / "internal")
     for name in names:
-        patch = HERE / group / (name + ".patch")
+        patch = (HERE if "/" in name else HERE / group) / (name + ".patch")
         subprocess.run(["patch", "-p1", "--quiet", "-i", patch], cwd=src, check=True)
     if group == "cli":
         # Only this copy treats a second loopback address as non-loopback.
@@ -67,6 +67,9 @@ def head():
         "small": {"limits-2-head-memory"},
         "memory": {"limits-2-head-memory"},
         "partial": {"limits-2-read-timeout-streaming", "keepalive-4-partial-header", "keepalive-4-first-timeout"},
+        "head-body": {"e1-te-cl"},
+        "early-idle": {"keepalive-3-first-timeout"},
+        "late-partial": {"limits-2-read-timeout-streaming"},
         "silent": {"keepalive-3-first-timeout", "keepalive-4-timeout-window"},
         "both": {"e1-te-cl", "rule-tunnel-2-content-declared"},
         "lf": {"request-bare-lf"},
@@ -86,8 +89,8 @@ def direct():
                 "noproxy-6-malformed-direct", "noproxy-7-direct-dial-timeout"}
     cases = failures | {"errors-connection-terminated", "errors-14-unparseable-body",
                         "errors-connection-refused-body", "errors-connection-timeout-body"}
-    check("direct-old-text", baseline, cases, failures)
-    check("direct-control", patched("direct", "target"), cases)
+    check("direct-old-text", patched("direct", "reuse/fixed"), cases, failures)
+    check("direct-control", patched("direct", "target", "reuse/fixed"), cases)
 
 
 def reroute():
@@ -148,9 +151,76 @@ def cli():
         check(fault, patched("cli", "fixed", fault), cases, failures)
 
 
+def lf():
+    cases = {"response-lf-" + route for route in ("direct", "upstream", "connect")}
+    check("lf-control", baseline, cases)
+    for fault in ("reject", "relay"):
+        check("lf-" + fault, patched("lf", fault), cases, cases)
+
+
+def forwarded():
+    off = {"h3-xfp-disabled", "h4-xfh-disabled"}
+    combo = {"forwarded-3-xff-combos"}
+    host = combo | {"h4-xfh-enabled"}
+    on = host | {"h3-xfp-enabled"}
+    cases = on | off
+    check("forwarded-old", baseline, cases, on)
+    check("forwarded-control", patched("forwarded", "fixed"), cases)
+    for fault, failures in {"drop-when-off": off, "add-xfp-xfh": on,
+                            "nominate-after-replace": on - combo, "strip-host-port": host, "set-xff": combo}.items():
+        check(fault, patched("forwarded", "fixed", fault), cases, failures)
+
+
+def trace():
+    screened = {"g1-2-trace-echo-screening"}
+    echo = screened | {"g1-2-trace-local"}
+    local = echo | {"g1-max-forwards-zero-local"}
+    options = {"g1-2-options-local-exact", "g1-max-forwards-options-zero-local"}
+    cases = local | options | {"g1-max-forwards-forwarded"}
+    check("trace-old", baseline, cases, local)
+    check("trace-control", patched("trace", "fixed"), cases)
+    for fault, failures in {"case-sensitive-screening": local, "filter-by-value": echo,
+                            "omit-nominated": screened, "leak-header": screened, "keep-continuation": screened,
+                            "bad-content-length": local, "forwards-trace": local,
+                            "echo-options": options}.items():
+        check(fault, patched("trace", "fixed", fault), cases, failures)
+
+
+def reuse():
+    # Each selected case actually sends a second request on the socket.
+    cases = set("""
+        a2-loop-connection-via a2-loop-first-line a2-loop-later-via-line
+        a3-proxy-status-error-format b3-2-upstream-407-get
+        e2-conflicting-cl-lines-direct e2-conflicting-cl-lines-upstream
+        e2-conflicting-cl-list-direct e2-conflicting-cl-list-upstream
+        e2-invalid-cl-direct e2-invalid-cl-upstream
+        e6-malformed-header-direct e6-malformed-header-upstream
+        errors-1-format-loop errors-1-head errors-10-loop-body
+        errors-11-invalid-cl-body errors-12-malformed-header-body errors-14-unparseable-body
+        f2-unsolicited-101-direct f2-unsolicited-101-upstream j1-http11-status-line
+        l1-2-unparseable-upstream limits-4-never-answers-get-direct limits-4-never-answers-get
+        noproxy-6-invalid-cl-direct noproxy-6-malformed-direct noproxy-7-refused-http
+    """.split())
+    boundary = {"errors-1-boundaries"}
+    interim = {"errors-1-interim", "errors-1-mid-chunk"}
+    place = {"errors-1-place"}
+    persistent = cases | place | {"errors-1-pipeline"}
+    closing = boundary | interim
+    check("reuse-old", patched("reuse", "direct/target"), persistent | closing, persistent)
+    unread = {"errors-1-unread-dial", "errors-1-unread-login", "errors-1-partial-chunk"}
+    shutdown = {"errors-1-shutdown"}
+    check("reuse-control", patched("reuse", "direct/target", "fixed"), persistent | closing | unread | shutdown)
+    check("reuse-consumed", patched("reuse", "direct/target", "fixed", "consume"), boundary)
+    for fault, failures in {"false-open": persistent, "ignore-close": boundary,
+                            "omit-close": closing, "linger": closing,
+                            "after-interim": {"errors-1-interim"}, "unread": unread,
+                            "shutdown": shutdown, "free-slot": place, "no-deadline": place}.items():
+        check(fault, patched("reuse", "direct/target", "fixed", fault), failures, failures)
+
+
 if __name__ == "__main__":
     os.environ["CGO_ENABLED"] = "0"
-    groups = (head, direct, reroute, via, cli)
+    groups = (head, direct, reroute, via, lf, forwarded, trace, reuse, cli)
     unknown = set(sys.argv[1:]) - {group.__name__ for group in groups}
     if unknown:
         raise SystemExit(f"Unknown groups: {sorted(unknown)}")

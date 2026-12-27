@@ -546,7 +546,7 @@ func runNoProxyDirectTimeout(ctx context.Context, cc *CaseContext) error {
 		_ = p.Stop()
 		return fmt.Errorf("direct HTTP timeout response took %s, expected within generous bound", time.Since(start))
 	}
-	if err := expectProxyErrorAllowed(m, 504, map[string]string{"connection_timeout": targetBody(timeoutErrBody)}); err != nil {
+	if err := expectProxyErrorAllowed(m, false, 504, map[string]string{"connection_timeout": targetBody(timeoutErrBody)}); err != nil {
 		_ = p.Stop()
 		return fmt.Errorf("direct HTTP timeout: %w", err)
 	}
@@ -571,7 +571,7 @@ func runNoProxyDirectTimeout(ctx context.Context, cc *CaseContext) error {
 		_ = p2.Stop()
 		return fmt.Errorf("direct CONNECT timeout response took %s, expected within generous bound", time.Since(start))
 	}
-	if err := expectProxyErrorAllowed(m, 504, map[string]string{"connection_timeout": targetBody(timeoutErrBody)}); err != nil {
+	if err := expectProxyErrorAllowed(m, true, 504, map[string]string{"connection_timeout": targetBody(timeoutErrBody)}); err != nil {
 		_ = p2.Stop()
 		return fmt.Errorf("direct CONNECT timeout: %w", err)
 	}
@@ -771,7 +771,7 @@ func connectionTerminated(direct bool) func(context.Context, *CaseContext) error
 		default:
 			return fmt.Errorf("got %d without contacting the destination", m.StatusCode)
 		}
-		return expectProxyErrorAllowed(m, 502, map[string]string{"connection_terminated": body})
+		return expectProxyErrorAllowed(m, false, 502, map[string]string{"connection_terminated": body})
 	}
 }
 

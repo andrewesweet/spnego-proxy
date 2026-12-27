@@ -2,7 +2,7 @@
 
 Run `nice -n 19 python3 lab/mutants/round2/run.py` from a checkout
 with the lab's Kerberos tools. Optional arguments are `head`, `direct`,
-`reroute`, `via` and `cli`. The script builds the Go proxy in temporary
+`reroute`, `via`, `lf`, `forwarded`, `trace`, `reuse` and `cli`. The script builds the Go proxy in temporary
 copies or with an overlay. It never edits a contestant. It compares
 the complete set of case IDs and verdicts with the expected result.
 A missing case or an unmeasured verdict fails the trial.
@@ -14,8 +14,8 @@ control. It must pass every case in that group.
 
 ## Measurements
 
-The trials on a shared Linux host gave 292 expected verdicts, 185 passes
-and 107 failures. Each control passed all its cases.
+The trials on a shared Linux host gave 514 expected verdicts, 292 passes
+and 222 failures. Each control passed all its cases.
 
 | Group | Cases | What the cases caught |
 | --- | ---: | --- |
@@ -23,6 +23,10 @@ and 107 failures. Each control passed all its cases.
 | Direct | 9 | The upstream text on five direct failures. Four checks keep the upstream text on the upstream route. |
 | Reroute | 5 | Rejecting a sequential or pipelined CONNECT to the same destination, dropping a change to the upstream, allowing a forbidden port or a portless target |
 | Via | 27 | The HTTP prefix in all 27 cases. A fixed 1.1 failed four and a fixed 1.0 failed 25. |
+| Response LF | 3 | Refusing a bare LF, or sending LF without CR to the client |
+| Forwarding | 5 | Keeping or appending scheme and host, dropping them with the flag off, losing a port, removing a replacement as hop-by-hop or replacing the address chain |
+| TRACE | 6 | Empty echo, case-sensitive or value-based filtering, an omitted safe field, a retained continuation, a marker in the response head, a wrong length, forwarding or changing OPTIONS |
+| Reuse | 37 | Unconditional or silent closure, incorrect close options, unread content, ignoring an interim answer or shutdown, releasing a place early or losing the read deadline |
 | CLI | 16 | Empty and white-space-only lists, negative durations and missing, duplicate or unconditional warnings |
 
 The old log case required a conflict resolution event even on a
@@ -34,6 +38,14 @@ to trigger a premature dial. The trial now waits for the INFO event.
 A proxy with a separate 8 KiB request line limit passed the large-field
 trial. A second case uses the same 1 MiB budget for a long request
 target. It caught the premature 414 and checked every octet at the receiver.
+A preceding empty CRLF is outside the budget. A complete HEAD with both
+framing fields exposed a body in the control's own 400. The revised
+scanner remembers HEAD and the case rejects a body on that response.
+
+The old timeout checks passed a silent close at 650 ms with a 1 s limit
+and a partial-head response at 3.5 s with a 2 s limit. The first now
+requires silence and an open socket for 800 ms. The second uses the
+same 1.8 to 2.8 s observation window as a later partial request.
 
 The first memory check sometimes passed a proxy that reserved its
 buffers at accept, before the first sample. The revised check samples
@@ -56,13 +68,48 @@ duration at startup. Separately a Go test plants a 409 for conflicting
 framing and bare LF. Both vector rows passed that proxy before HTTP-3
 and HTTP-4 were applied to the imported vectors. Both now reject it.
 
-## Upstream line endings, observation only
+## Response line endings
 
-On both the baseline and round-one binaries, the lab sent an upstream
-200 with bare LF on the status line, a field, the empty line or all
-lines. It did so for GET and CONNECT. In the 48 exchanges Go and Blood
-returned 200 throughout and Rust returned 502 throughout. No case or
-rule selects between these behaviours. RFC 9112 §2.2 allows recognition
-of LF. TUNNEL-5 rejects an unusable response but does not resolve that
-choice. A possible rule would require 502 `http_protocol_error` before
-commit for either method.
+The first 48 observations used a 200 with bare LF on the status line,
+one field line, the empty line or all lines. Both the baseline and
+round-one binaries gave 200 in Go and Blood and 502 in Rust, for GET
+and CONNECT. HTTP-4 now requires acceptance on responses.
+
+The three coded cases each run those four edits on a 200 alone and
+on a 103 before a 200. They cover the upstream and direct GET routes
+and upstream CONNECT. The lab checks raw CRLF before parsing the
+client head. A proxy can make its own agreement to CONNECT. The first
+trial wrongly required an upstream field on that agreement and rejected
+Go and Blood. The corrected trial passed both, and caught both faults.
+
+## Forwarding and TRACE
+
+The earlier cases missed removal of a replacement after a client
+nominated the old field in Connection. They also missed a TRACE echo
+made after removing a nominated field. The two forwarding cases and
+the coded TRACE case now catch these faults. The TRACE trial uses
+synthetic markers. It checks the whole answer for a misplaced marker
+and requires an unrelated field with the same value as a removed field.
+
+## Reuse after an error
+
+The old proxy failed 30 of 33 initial trials. In 28 of them the lab
+now follows the refusal with a local OPTIONS on the same socket.
+The other two require a clean pipelined GET and a client that keeps
+its place until the idle timeout. A control that silently closed
+without announcing it failed all 30 too. Separate controls pass both
+ways of handling an upload whose consumption the client cannot see.
+
+The first positive control noticed unread content only on a loop
+refusal. It passed all 33. It failed four further trials on a refused
+dial, an unavailable credential, shutdown and a reset during a chunk.
+The revised control counts consumed bytes and watches for shutdown.
+It passed all 37. Ignoring unread content alone failed the dial, login
+and partial chunk trials. Ignoring shutdown alone failed the fourth.
+
+In the partial chunk trial the server resets during the upload without
+sending a 1xx. If the lab cannot observe an error head, the choice of
+connection header is unmeasured. Two other cases send a 100 during
+an upload or a 103 before a malformed answer. Both require closure.
+The idle trial closes its own socket on seeing the proxy's end so
+that a final drain can release the place before the waiting deadline.

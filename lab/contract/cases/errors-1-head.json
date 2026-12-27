@@ -19,10 +19,6 @@
             "value": "spnego-proxy; error=proxy_loop_detected"
           },
           {
-            "name": "Connection",
-            "value": "close"
-          },
-          {
             "name": "Content-Type",
             "value": "text/plain; charset=utf-8"
           },
@@ -31,7 +27,8 @@
             "value": "269"
           }
         ],
-        "method": "HEAD"
+        "method": "HEAD",
+        "probe_reuse": true
       }
     },
     {

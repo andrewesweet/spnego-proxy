@@ -1,0 +1,10 @@
+--- a/internal/proxy/forward.go
++++ b/internal/proxy/forward.go
+@@ -71,0 +72,2 @@
++	injectForwardingHeaders(req, s.clientAddr, s.cfg.Forwarding)
++
+@@ -412 +413,0 @@
+-	injectForwardingHeaders(req, s.clientAddr, s.cfg.Forwarding)
+@@ -492,2 +492,0 @@
+-	injectForwardingHeaders(req, s.clientAddr, s.cfg.Forwarding)
+-

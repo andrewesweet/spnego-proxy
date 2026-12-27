@@ -978,6 +978,9 @@ func checkRequestTimeout(m *Message) error {
 	if m.StatusCode != 408 {
 		return fmt.Errorf("want 408, got %d", m.StatusCode)
 	}
+	if err := errorConnection(m, true); err != nil {
+		return err
+	}
 	return checkOwnError(m.Fields, "http_request_error")
 }
 

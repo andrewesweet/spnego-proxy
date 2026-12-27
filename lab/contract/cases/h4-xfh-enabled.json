@@ -1,7 +1,7 @@
 {
   "id": "h4-xfh-enabled",
   "catalogue": "STD-H4",
-  "catches": "X-Forwarded-Host not set from request Host when absent or overwrites existing value",
+  "catches": "X-Forwarded-Host not replaced by a single request-target authority with its port, or uses the Host field",
   "flags": [
     "-x-forwarded-for"
   ],
@@ -16,6 +16,7 @@
             "headers": [
               {
                 "name": "X-Forwarded-Host",
+                "count": 1,
                 "value": "example.com"
               }
             ]
@@ -29,11 +30,30 @@
           "op": "read_request",
           "expect": {
             "method": "GET",
-            "target": "http://example.com/test2",
+            "target": "http://example.com:8080/test2",
             "headers": [
               {
                 "name": "X-Forwarded-Host",
-                "value": "original.example.com"
+                "count": 1,
+                "value": "example.com:8080"
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com:8080/test3",
+            "headers": [
+              {
+                "name": "X-Forwarded-Host",
+                "count": 1,
+                "value": "example.com:8080"
               }
             ]
           }
@@ -58,7 +78,17 @@
     },
     {
       "op": "send",
-      "text": "GET http://example.com/test2 HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-Host: original.example.com\r\n\r\n"
+      "text": "GET http://example.com:8080/test2 HTTP/1.1\r\nHost: other.example\r\nX-Forwarded-Host: original.example\r\nx-forwarded-host: second.example\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://example.com:8080/test3 HTTP/1.1\r\nHost: other.example\r\nConnection: X-Forwarded-Host\r\nX-Forwarded-Host: original.example\r\n\r\n"
     },
     {
       "op": "expect",

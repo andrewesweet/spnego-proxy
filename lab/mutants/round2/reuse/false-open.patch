@@ -1,0 +1,4 @@
+--- a/internal/proxy/errors_proxy.go
++++ b/internal/proxy/errors_proxy.go
+@@ -203,0 +204 @@
++			c.again = false

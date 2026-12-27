@@ -10,7 +10,7 @@
   "client": [
     {
       "op": "expect_no_data",
-      "wait_ms": 500
+      "wait_ms": 800
     },
     {
       "op": "expect_closed"

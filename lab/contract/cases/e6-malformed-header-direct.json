@@ -37,7 +37,8 @@
             "name": "Proxy-Status",
             "value": "spnego-proxy; error=http_protocol_error"
           }
-        ]
+        ],
+        "probe_reuse": true
       }
     }
   ]

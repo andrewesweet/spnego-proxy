@@ -1,6 +1,6 @@
 # Requests and startup
 
-These eleven product decisions apply from round two. The proxy first checks
+These fourteen product decisions apply from round two. The proxy first checks
 the client address and grants a place under TUNNEL-19. Only a served
 connection reaches the request rules. They apply afresh on each exchange.
 A request head includes the request line, the field lines and the empty
@@ -28,7 +28,7 @@ line ends, send 414. Otherwise send 431. Use `http_request_error`, forward
 nothing and close. There is one budget. No separate target limit applies.
 
 Storage for an unfinished head must stay bounded. On Linux, eight live
-clients each one final CRLF pair short of 1 MiB may add at most 40 MiB of
+clients each four octets short of 1 MiB may add at most 40 MiB of
 anonymous resident memory to the proxy process. Sample the idle proxy before
 the clients connect and again once all eight prefixes have left the TCP
 queues. This allows 4 MiB per reader for the input, work space and allocation
@@ -68,20 +68,27 @@ contact with the far side or the KDC.
 **Broken by:** Stripping Content-Length and forwarding a chunked POST.
 **Undecided:** Nothing.
 
-### HTTP-4 Require CRLF on requests
+### HTTP-4 Require CRLF from clients and accept LF in response heads
 
 > [RFC 9112 §2.2] Although the line terminator for the start-line and fields is the sequence CRLF, a recipient MAY recognize a single LF as a line terminator and ignore any preceding CR.
 
 **Source:** RFC, hazard and product decision 4.
-**Level:** MUST for the product.
+**Level:** MAY in the RFC. The two directions below are MUST for the product.
 **Reading:** Different line boundaries can turn a field into a second request.
 **Rule:** A bare LF ending the request line, a field line or the empty
 line gets 400 `http_request_error` without forwarding. Close as for a
 malformed request. A preceding empty CRLF remains allowed under STD-E10.
+
+Accept CRLF and bare LF independently on the status line, each field
+line and the empty line of every interim and final response from an
+upstream proxy or a direct target. This includes the responses to
+CONNECT. End every line sent to the client with CRLF. A bare CR remains
+an error. The rule changes neither chunk-size lines nor the terminator
+of chunk data. Tunnel bytes are data after the agreement.
 **Freedom:** HTTP-1 for excessive heads.
-**Broken by:** Accepting LF after Host when the other lines use CRLF.
-**Undecided:** Whether to narrow the RFC choice for upstream replies.
-This rule leaves them alone.
+**Broken by:** Accepting LF after Host in a request, refusing an upstream
+103 for its LF line ends or copying those line ends to the client.
+**Undecided:** Nothing.
 
 ### HTTP-5 Only a partial request gets 408
 
@@ -201,4 +208,120 @@ exchange. Wildcard binds count as non-loopback. Use the bound address for
 a host name. Omit this warning on loopback or with an explicit allowlist.
 **Freedom:** Wording. Other warnings are independent.
 **Broken by:** Binding all interfaces silently or exiting after the warning.
+**Undecided:** Nothing.
+
+### HTTP-12 Replace the forwarded scheme and host
+
+> [RFC 7239 §4] A proxy server that wants to add a new "Forwarded" header field value can either append it to the last existing "Forwarded" header field after a comma separator or add a new field at the end of the header block.
+
+> [RFC 9110 §7.6.1] Intermediaries MUST parse a received Connection header field before a message is forwarded and, for each connection-option in this field, remove any header or trailer field(s) from the message with the same name as the connection-option, and then remove the Connection header field itself (or replace it with the intermediary's own control options for the forwarded message).
+
+**Source:** Product decision 12 and hazard. RFC 7239 defines Forwarded.
+The X-Forwarded fields are a product choice.
+**Level:** MUST for the product.
+**Reading:** A recipient relying on this proxy for the scheme or host
+must get the answer this proxy saw. A client must not choose it by
+sending an earlier field line.
+**Rule:** On the upstream route, remove hop-by-hop fields first. With
+`-x-forwarded-for` on, send exactly one X-Forwarded-Proto with value
+`http` and one X-Forwarded-Host with the host of the request target,
+including an explicit port. Replace every prior line regardless of case.
+Still append the client address to X-Forwarded-For. With the flag off,
+leave all three fields as they were after hop removal. Independently,
+`-forwarded` appends a Forwarded entry and keeps earlier entries in order.
+**Freedom:** No change to the bypass route or to field combination rules.
+**Broken by:** Keeping the scheme supplied by an earlier proxy.
+**Undecided:** Nothing.
+
+### HTTP-13 Reflect a terminal TRACE without sensitive fields
+
+> [RFC 9110 §9.3.8] The final recipient of the request SHOULD reflect the message received, excluding some fields described below, back to the client as the content of a 200 (OK) response.
+
+> [RFC 9110 §9.3.8] The final recipient of the request SHOULD exclude any request fields that are likely to contain sensitive data when that recipient generates the response content.
+
+> [RFC 9110 §9.3.8] A client MUST NOT send content in a TRACE request.
+
+**Source:** RFC, hazard and product decision 13.
+**Level:** SHOULD in the RFC, MUST for the product.
+**Reading:** TRACE diagnoses what arrived. Rewriting fields before the
+echo hides the changes made upstream. Omit fields likely to carry credentials.
+**Rule:** For a valid TRACE ending here with Max-Forwards zero, return
+200 with Content-Type `message/http`. Do not forward it. Echo the received
+request line, field lines and final empty line with their original octets,
+order, spacing, case and CRLF, before local changes. Existing validation
+and treatment of user information in the target still apply.
+
+Omit an entire field, including any continuation lines, when its name
+contains any of `auth`, `cookie`, `token`, `secret`, `password`, `session`,
+`key`, `jwt` or `signature`, ignoring ASCII case. Do not copy it to any
+other part of the answer. Test names only. A value shared with a retained
+field or the request line does not remove it. Set Content-Length to the
+remaining octet count. Close with `Connection: close`. No Allow, Via or
+Proxy-Status in the response head. A received Via stays in the echo.
+**Freedom:** The existing choice to reject obsolete folding before
+reflection. OPTIONS and non-terminal TRACE keep their previous rules.
+**Broken by:** Returning an empty body or moving an excluded value to
+a response header.
+**Undecided:** Nothing.
+
+### HTTP-14 Reuse the client connection after a local error
+
+> [RFC 9112 §9.3] A server MUST read the entire request message body or close the connection after sending its response; otherwise, the remaining data on a persistent connection would be misinterpreted as the next request.
+
+> [RFC 9112 §9.3] A proxy server MUST NOT maintain a persistent connection with an HTTP/1.0 client (see Appendix C.2.2 for information and discussion of the problems with the Keep-Alive header field implemented by many HTTP/1.0 clients).
+
+> [RFC 9112 §9.6] A server that sends a "close" connection option MUST initiate closure of the connection (see below) after it sends the response containing the "close" connection option. The server MUST NOT process any further requests received on that connection.
+
+**Source:** RFC, TUNNEL-8, hazard and product decision 14.
+**Level:** MUST for the product.
+**Reading:** A failed dial does not spoil the client stream. An unread
+body does. Mistaking its bytes for another request would cross a message
+boundary. After CONNECT the next bytes could belong to a tunnel.
+**Rule:** Decide at the start of the final error response made by this
+proxy. Keep the client connection open **if and only if** all these hold.
+
+1. This is a valid non-CONNECT request from an admitted client. Its
+   transfer coding is supported under STD-E4.
+2. The proxy has consumed the entire request. With no declared content
+   or a single zero length, the end of a valid head suffices. Otherwise
+   consume the declared octets or validate the complete chunked coding
+   through the last chunk, trailers and final empty line. Bytes waiting
+   in a socket or an input buffer do not by themselves count.
+3. No response byte for this request has gone to the client, including
+   any 1xx. Bytes answering an earlier request do not count.
+4. The request is HTTP/1.1 with no `close` option in any Connection
+   field line, ignoring case. The proxy is still serving.
+
+| Catalogue error | Decision |
+| --- | --- |
+| FEAT-ERRORS-2, 3 and 9, HTTP-6, FEAT-LIMITS-4. Dial, name, route, TLS, write or response failure | Keep when the four conditions hold. Otherwise close. |
+| FEAT-ERRORS-4 to 7 and BREAKER-12 to 16. Local login, credential, breaker or replacement of 407 | Keep under the same conditions, even on 500 or 503. Otherwise close. |
+| FEAT-ERRORS-10. Loop | Keep under the same conditions. Otherwise close. |
+| FEAT-ERRORS-11, 12 and 14, STD-F2. Invalid length, field, response or unexpected upgrade | Keep under the same conditions. Otherwise close. |
+| FEAT-ERRORS-8 and STD-E4. Bad, partial or excessive request or unsupported transfer coding (400, 408, 414, 431 or 501) | Close. |
+| FEAT-ERRORS-13 and 16, TUNNEL-8. Any CONNECT refusal | Close, even without early bytes. |
+| FEAT-ERRORS-15 and TUNNEL-19. Address denial or no place | Close. |
+| Shutdown before the error head, or a prior 1xx for this request | Close. |
+
+Send the `close` option exactly when closing. A later shutdown, timeout
+or peer departure cannot change an answer already started. If the final
+answer has already begun, never send a second status. Terminate an
+incomplete answer under its existing framing rules. A forwarded response
+keeps its own rules.
+
+On reuse, start the usual next-request deadline, keep the place under
+`-max-conns` and answer the next request in order, even if pipelined.
+No part of the previous request may enter it. Recheck routing and
+admission as after a success. On close, process no further request.
+**Freedom:** The proxy need not read on solely to enable reuse. If valid
+content was sent in full but the observer cannot tell whether the proxy
+consumed it before deciding, the observer accepts either announcement
+and checks it. With `close`, the client must see the end. Without it, a
+timely second request must get its own answer. When the server received
+the complete fixed-length body before causing the error, consumption
+is established. For chunked input the server can witness a unique last
+trailer and the end of the message. The end of the outgoing body alone
+does not prove that the proxy read the incoming trailers.
+**Broken by:** Always closing on a failed lookup, silently closing after
+promising persistence, or reading another request after an incomplete upload.
 **Undecided:** Nothing.

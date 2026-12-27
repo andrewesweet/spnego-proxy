@@ -1,5 +1,23 @@
 # Checking the referee
 
+## Reuse after a refusal
+
+All 2,378 verdicts on 150 proxies were right in 6 min 29 s with 24 jobs.
+The 99 cases passed all 21 correct configurations. The 299 expected
+failures all failed. No case lacked a measurement.
+
+The old reference always closed after a credential refusal. The new
+two-request case rejected it. The reference now keeps the client after
+eligible errors on the plain requests it handles. The `close-error`
+fault restores the old behaviour. Twenty-two cases reject it. The
+[Go controls](../mutants/round2/README.md) cover the remaining exchanges,
+including a failure during an upload and after a 103.
+
+The direct DNS case now omits the default HTTP port on GET.
+The reference misclassified that failure as an unreachable address.
+After supplying port 80 at dial time it passed the 69 verdicts on 25
+proxies for the three direct GET cases.
+
 ## Request and startup decisions
 
 All 2,335 verdicts on 149 proxies were right in 7 min 32 s with 24 jobs.

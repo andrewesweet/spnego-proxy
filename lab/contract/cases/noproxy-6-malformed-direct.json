@@ -42,7 +42,8 @@
             "value": "203"
           }
         ],
-        "body": "spnego-proxy error: http_protocol_error\n\nThe target sent a response that could not be parsed as valid HTTP.\n\nSuggested action: This may indicate a misconfigured target. Contact the target administrator.\n"
+        "body": "spnego-proxy error: http_protocol_error\n\nThe target sent a response that could not be parsed as valid HTTP.\n\nSuggested action: This may indicate a misconfigured target. Contact the target administrator.\n",
+        "probe_reuse": true
       }
     }
   ]

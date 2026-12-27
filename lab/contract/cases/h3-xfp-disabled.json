@@ -1,7 +1,7 @@
 {
   "id": "h3-xfp-disabled",
   "catalogue": "STD-H3",
-  "catches": "injects X-Forwarded-Proto when -x-forwarded-for is disabled",
+  "catches": "injects X-Forwarded-Proto when -x-forwarded-for is disabled or alters duplicate inbound field lines",
   "flags": [],
   "upstream": [
     {
@@ -10,7 +10,64 @@
           "op": "read_request",
           "expect": {
             "method": "GET",
-            "target": "http://example.com/",
+            "target": "http://example.com/one",
+            "headers": [
+              {
+                "name": "X-Forwarded-Proto",
+                "values": [
+                  "https",
+                  "ws"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/two",
+            "headers": [
+              {
+                "name": "X-Forwarded-Proto",
+                "absent": true
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/three",
+            "headers": [
+              {
+                "name": "X-Forwarded-Proto",
+                "values": [
+                  "https",
+                  "ws"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        },
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "http://example.com/four",
             "headers": [
               {
                 "name": "X-Forwarded-Proto",
@@ -29,7 +86,37 @@
   "client": [
     {
       "op": "send",
-      "text": "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+      "text": "GET http://example.com/one HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-Proto: https\r\nx-forwarded-proto: ws\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://example.com/two HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://example.com/three HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-Proto: https\r\nx-forwarded-proto: ws\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "op": "send",
+      "text": "GET http://example.com/four HTTP/1.1\r\nHost: example.com\r\nConnection: X-Forwarded-Proto\r\nX-Forwarded-Proto: https\r\n\r\n"
     },
     {
       "op": "expect",

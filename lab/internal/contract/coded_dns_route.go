@@ -39,11 +39,15 @@ func runDirectFailure(ctx context.Context, cc *CaseContext, method, target strin
 	if err != nil {
 		return fmt.Errorf("read response: %w (proxy stderr: %s)", err, tailLines(string(p.Stderr()), 8))
 	}
-	return expectProxyErrorAllowed(m, wantStatus, bodies)
+	return expectProxyErrorAllowed(m, method == "CONNECT", wantStatus, bodies)
 }
 
 func checkDNSError(ctx context.Context, cc *CaseContext, method string) error {
-	return runDirectFailure(ctx, cc, method, "does-not-resolve.invalid:443", nil, 502,
+	target := "does-not-resolve.invalid:443"
+	if method == "GET" {
+		target = "does-not-resolve.invalid" // the default HTTP port
+	}
+	return runDirectFailure(ctx, cc, method, target, nil, 502,
 		map[string]string{"dns_error": dnsErrBody})
 }
 

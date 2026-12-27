@@ -1,0 +1,4 @@
+--- a/internal/proxy/forward.go
++++ b/internal/proxy/forward.go
+@@ -242,0 +243 @@
++		s.cfg.ReadTimeout = time.Minute

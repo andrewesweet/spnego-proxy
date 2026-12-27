@@ -1,0 +1,9 @@
+--- a/internal/proxy/forward.go
++++ b/internal/proxy/forward.go
+@@ -104,3 +104 @@
+-			writeTraceResponse(s.conn, s.reqReader.requestHead)
+-		} else {
+-			writeMaxForwardsResponse(s.conn, req)
++			return true
+@@ -107,0 +106 @@
++		writeMaxForwardsResponse(s.conn, req)

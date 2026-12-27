@@ -21,6 +21,7 @@ import (
 
 // ResponseExpect is the assertion for one HTTP response read from the proxy.
 type ResponseExpect struct {
+	ProbeReuse  bool           `json:"probe_reuse,omitempty"`
 	Status      *int           `json:"status,omitempty"`
 	StatusOneOf []int          `json:"status_one_of,omitempty"`
 	StatusLine  string         `json:"status_line,omitempty"`
@@ -165,6 +166,14 @@ func runClientStep(conn net.Conn, br *bufio.Reader, st ClientStep, vars Vars, re
 		}
 		if err := checkResponse(m, st.Expect, vars); err != nil {
 			return err
+		}
+		if st.Expect.ProbeReuse {
+			if err := errorConnection(m, false); err != nil {
+				return err
+			}
+			writeTimeout()
+			readTimeout()
+			return probeReuse(conn, br)
 		}
 		return nil
 	case "expect_raw":

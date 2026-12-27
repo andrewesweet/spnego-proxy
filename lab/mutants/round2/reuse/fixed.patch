@@ -1,0 +1,77 @@
+--- a/internal/proxy/forward.go
++++ b/internal/proxy/forward.go
+@@ -238 +238,15 @@
+-	s.run()
++	// A test control for the named HTTP-14 exchanges only.
++	trial := &trialConnection{Conn: conn, ctx: ctx}
++	s.conn = trial
++	s.fast = false
++	for start := 0; ; start++ {
++		trial.again = false
++		s.run(start)
++		if !trial.again {
++			break
++		}
++		if s.proxyConn != nil {
++			_ = s.proxyConn.Close()
++			s.proxyConn = nil
++		}
++	}
+@@ -247 +261 @@
+-func (s *ClientSession) run() {
++func (s *ClientSession) run(start int) {
+@@ -252 +266 @@
+-	for iter := 0; ; iter++ {
++	for iter := start; ; iter++ {
+@@ -271,0 +286,3 @@
++		if req.Body != nil && req.Body != http.NoBody {
++			req.Body = &trialBody{Reader: req.Body, left: req.ContentLength}
++		}
+--- a/internal/proxy/errors_proxy.go
++++ b/internal/proxy/errors_proxy.go
+@@ -187,0 +188,3 @@
++	if pe == errCredentialFailure || pe == errTokenAcquisition {
++		pe = &proxyError{statusCode: 500, errorType: "proxy_configuration_error", message: pe.message, action: pe.action}
++	}
+@@ -194,0 +198,8 @@
++	if c, ok := conn.(*trialConnection); ok && req != nil {
++		body, _ := req.Body.(*trialBody)
++		unread := body != nil && body.left != 0
++		c.again = req.Method != "CONNECT" && req.Proto == "HTTP/1.1" && !req.Close && pe.statusCode >= 500 && !unread && !c.interim && c.ctx.Err() == nil
++		if c.again {
++			header.Del("Connection")
++		}
++	}
+@@ -256,0 +268,32 @@
++
++type trialConnection struct {
++	net.Conn
++	ctx context.Context
++	again, interim bool
++}
++
++func (c *trialConnection) Write(p []byte) (int, error) {
++	if strings.HasPrefix(string(p), "HTTP/1.1 1") {
++		c.interim = true
++	}
++	return c.Conn.Write(p)
++}
++
++// Observe framing consumption. Do not let Request.Write drain an
++// unfinished upload on Close after the server has gone away.
++type trialBody struct {
++	io.Reader
++	left int64
++}
++
++func (b *trialBody) Read(p []byte) (int, error) {
++	n, err := b.Reader.Read(p)
++	if b.left > 0 {
++		b.left -= int64(n)
++	} else if b.left < 0 && err == io.EOF {
++		b.left = 0
++	}
++	return n, err
++}
++
++func (b *trialBody) Close() error { return nil }

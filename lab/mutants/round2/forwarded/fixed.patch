@@ -1,0 +1,14 @@
+--- a/internal/proxy/headers.go
++++ b/internal/proxy/headers.go
+@@ -64,8 +64,3 @@
+-		// H3
+-		if req.Header.Get(headerXForwardedProto) == "" {
+-			req.Header.Set(headerXForwardedProto, schemeHTTP)
+-		}
+-		// H4
+-		if req.Header.Get(headerXForwardedHost) == "" {
+-			req.Header.Set(headerXForwardedHost, req.Host)
+-		}
++		// H3/H4
++		req.Header.Set(headerXForwardedProto, schemeHTTP)
++		req.Header.Set(headerXForwardedHost, req.Host)

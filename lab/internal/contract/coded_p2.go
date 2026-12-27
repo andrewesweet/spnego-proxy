@@ -335,7 +335,8 @@ func runLimits2(ctx context.Context, cc *CaseContext) error {
 	}
 	defer p.Stop()
 
-	// A partial first request times out with 408.
+	// Use the same window as for a partial subsequent head.
+	start := time.Now()
 	conn, err := net.DialTimeout("tcp", p.Addr, 5*time.Second)
 	if err != nil {
 		return err
@@ -345,13 +346,14 @@ func runLimits2(ctx context.Context, cc *CaseContext) error {
 		_ = conn.Close()
 		return err
 	}
-	start := time.Now()
 	br := bufio.NewReader(conn)
+	_ = conn.SetReadDeadline(time.Now().Add(2800 * time.Millisecond))
 	m, err := ReadResponse(br, false)
-	if err == nil && time.Since(start) < time.Second {
+	if err == nil && time.Since(start) < 1800*time.Millisecond {
 		err = fmt.Errorf("premature answer after %s", time.Since(start))
 	}
 	if err == nil {
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 		err = endOfAnswer(br)
 	}
 	_ = conn.Close()

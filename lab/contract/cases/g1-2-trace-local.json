@@ -1,13 +1,13 @@
 {
   "id": "g1-2-trace-local",
   "catalogue": "STD-G1.2",
-  "catches": "TRACE local response includes Allow or wrong framing",
+  "catches": "TRACE local response lacks 200 message/http with the exact screened received head, exact framing, close, or clean answer headers",
   "flags": [],
   "upstream": [],
   "client": [
     {
       "op": "send",
-      "text": "TRACE http://example.com/ HTTP/1.1\r\nHost: example.com\r\nMax-Forwards: 0\r\n\r\n"
+      "text": "TRACE http://example.com/echo HTTP/1.1\r\nhOsT:  example.com\r\nMax-Forwards: 0\r\nx-mixed-case:   alpha  beta\r\nX-Duplicate: synthetic-g12trace-dup-one\r\nx-duplicate: synthetic-g12trace-dup-two\r\nX-Safe-Value: auth cookie token secret password session key jwt signature synthetic-g12trace-keywords\r\nVia: 1.1 synthetic-g12trace-via\r\nAuthorization: synthetic-g12trace-auth-upper\r\naUtHoRiZaTiOn: synthetic-g12trace-auth-mixed\r\nCookie: synthetic-g12trace-cookie\r\nSet-Cookie: synthetic-g12trace-set-cookie\r\nX-Monkey: synthetic-g12trace-key-monkey\r\nX-API-KEY: synthetic-g12trace-key-api\r\nX-Session-Id: synthetic-g12trace-session\r\nX-Password-Hint: synthetic-g12trace-password\r\nX-Secret: synthetic-g12trace-secret\r\nX-Token: synthetic-g12trace-token\r\nX-JWT: synthetic-g12trace-jwt\r\nX-Signature: synthetic-g12trace-signature\r\n\r\n"
     },
     {
       "op": "expect",
@@ -16,23 +16,31 @@
         "status_line": "HTTP/1.1 200 OK",
         "headers": [
           {
-            "name": "Allow",
-            "absent": true
+            "name": "Content-Type",
+            "value": "message/http"
           },
           {
             "name": "Connection",
             "value": "close"
           },
           {
-            "name": "Content-Type",
-            "value": "text/plain; charset=utf-8"
+            "name": "Content-Length",
+            "value": "326"
           },
           {
-            "name": "Content-Length",
-            "value": "0"
+            "name": "Allow",
+            "absent": true
+          },
+          {
+            "name": "Via",
+            "absent": true
+          },
+          {
+            "name": "Proxy-Status",
+            "absent": true
           }
         ],
-        "body": ""
+        "body": "TRACE http://example.com/echo HTTP/1.1\r\nhOsT:  example.com\r\nMax-Forwards: 0\r\nx-mixed-case:   alpha  beta\r\nX-Duplicate: synthetic-g12trace-dup-one\r\nx-duplicate: synthetic-g12trace-dup-two\r\nX-Safe-Value: auth cookie token secret password session key jwt signature synthetic-g12trace-keywords\r\nVia: 1.1 synthetic-g12trace-via\r\n\r\n"
       }
     },
     {

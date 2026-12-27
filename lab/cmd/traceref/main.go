@@ -34,6 +34,7 @@ import (
 
 // Faults that -fault can plant, and the rule that each breaks.
 var faults = map[string]string{
+	"close-error":  "HTTP-14: closes after every local refusal",
 	"first-fin":    "TUNNEL-14: closes both connections on the first end of sending",
 	"lose-held":    "TUNNEL-15: discards what it holds when a side aborts",
 	"early-bytes":  "TUNNEL-10: sends the client's early bytes before the 200",
@@ -463,6 +464,10 @@ type exchange struct {
 	wrote  [2]time.Time  // start of the write clocks: up, down
 	left   chan struct{} // closed when the client has aborted
 
+	// Set only while processing a complete non-CONNECT request.
+	canReuse         bool
+	reusedAfterError bool
+
 	had     credential    // of the last transmission
 	halt    chan struct{} // closed with left, and when S has passed
 	halted  bool
@@ -561,36 +566,27 @@ func (s *server) serve(x *exchange) {
 	go x.readClient()
 	line, fields := split(head)
 	parts := strings.Fields(line)
-	for plain(parts) && s.noproxy != "*" {
+	for plain(parts) {
 		body, ok := x.content(fields)
 		if !ok {
 			x.refuse(400, "http_request_error", "")
 			return
 		}
-		if !x.get(line, fields, body) {
+		x.canReuse = persists(line, fields)
+		x.reusedAfterError = false
+		keep := x.get(line, fields, body)
+		x.canReuse = false
+		if !keep && !x.reusedAfterError {
 			return
 		}
-		if head, ok = x.nextHead(); !ok {
+		if head, ok = x.nextHead(); !ok || s.stopped() {
 			return
 		}
+		x.mu.Lock()
+		x.settled = false
+		x.mu.Unlock()
 		line, fields = split(head)
 		parts = strings.Fields(line)
-	}
-	// The direct GET cases exercise only a failed dial. A reachable
-	// target cannot supply evidence for any of those cases.
-	if plain(parts) && s.noproxy == "*" {
-		u, err := url.ParseRequestURI(parts[1])
-		if err != nil {
-			x.refuse(400, "http_request_error", "")
-			return
-		}
-		far, cause := x.dial(u.Host, nil)
-		if far != nil {
-			far.close()
-		} else {
-			x.refuseFor(cause)
-		}
-		return
 	}
 	if len(parts) != 3 || parts[0] != "CONNECT" {
 		x.refuse(400, "http_request_error", "")
@@ -874,6 +870,26 @@ func (x *exchange) gone() bool {
 // connection may carry another one.
 func (x *exchange) get(line string, fields map[string][]string, body []byte) bool {
 	s := x.s
+	// Only failed direct dials are in the referee table.
+	if s.noproxy == "*" {
+		parts := strings.Fields(line)
+		u, err := url.ParseRequestURI(parts[1])
+		if err != nil {
+			x.refuse(400, "http_request_error", "")
+			return false
+		}
+		address := u.Host
+		if u.Port() == "" {
+			address = net.JoinHostPort(u.Hostname(), "80")
+		}
+		far, cause := x.dial(address, nil)
+		if far != nil {
+			far.close()
+		} else {
+			x.refuseFor(cause)
+		}
+		return false
+	}
 	for ask := 1; ; ask++ {
 		var far *peer
 		var cause string
@@ -1204,10 +1220,19 @@ func (x *exchange) refuseWith(status int, cause, extra, field, why string) {
 	case "last-member":
 		extra += ", spnego-proxy; error=destination_unavailable"
 	}
-	msg := fmt.Sprintf("HTTP/1.1 %d Refused\r\nProxy-Status: spnego-proxy%s\r\n%sConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s", status, extra, field, length, body)
+	keep := x.canReuse && status >= 500 && !x.s.stopped() && x.s.fault != "close-error"
+	if !keep {
+		field += "Connection: close\r\n"
+	}
+	msg := fmt.Sprintf("HTTP/1.1 %d Refused\r\nProxy-Status: spnego-proxy%s\r\n%sContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s", status, extra, field, length, body)
 	_ = x.client.raw.SetWriteDeadline(time.Now().Add(limitF))
 	if _, err := io.WriteString(x.client.conn, msg); err != nil {
 		x.client.reset()
+		return
+	}
+	if keep {
+		_ = x.client.raw.SetWriteDeadline(time.Time{})
+		x.reusedAfterError = true
 		return
 	}
 	x.drainClient()

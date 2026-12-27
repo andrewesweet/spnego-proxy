@@ -39,10 +39,6 @@
             "value": "text/plain; charset=utf-8"
           },
           {
-            "name": "Connection",
-            "value": "close"
-          },
-          {
             "name": "Content-Length",
             "value": "262"
           },
@@ -55,7 +51,8 @@
             "absent": true
           }
         ],
-        "body": "spnego-proxy error: http_protocol_error\n\nThe upstream proxy sent a response with an invalid Content-Length header.\n\nSuggested action: This may indicate a misconfigured upstream proxy or an attempt at response splitting. Contact the upstream proxy administrator.\n"
+        "body": "spnego-proxy error: http_protocol_error\n\nThe upstream proxy sent a response with an invalid Content-Length header.\n\nSuggested action: This may indicate a misconfigured upstream proxy or an attempt at response splitting. Contact the upstream proxy administrator.\n",
+        "probe_reuse": true
       }
     }
   ]

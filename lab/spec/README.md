@@ -33,6 +33,7 @@ informational, or addresses another role.
 | --- | --- | --- |
 | 9110, 9112 | Internet Standard | HTTP. Say whether the words address a client, a server, a proxy or a tunnel. |
 | 6585 | Proposed Standard | 431 for excessive request fields |
+| 7239 | Proposed Standard | Forwarded field lines |
 | 9931 | Proposed Standard, updates 9112 | Refused CONNECT, data sent early |
 | 9209, 9457 | Proposed Standard | `Proxy-Status`, problem details. Optional fields: a rule needs a product promise too. |
 | 9293 | Internet Standard | TCP. It replaces the TCP requirements of 1122, so do not quote 1122 for TCP. |

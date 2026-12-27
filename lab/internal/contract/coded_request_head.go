@@ -80,12 +80,15 @@ func (r headRefusal) exchange(c net.Conn, br *bufio.Reader) error {
 	if err != nil && n <= headLimit {
 		return err
 	}
-	m, err := ReadResponse(br, false)
+	m, err := ReadResponseFor(br, false, strings.SplitN(r.request, " ", 2)[0])
 	if err != nil {
 		return fmt.Errorf("want %d before the read timeout: %w", r.status, err)
 	}
 	if m.StatusCode != r.status {
 		return fmt.Errorf("want %d, got %d", r.status, m.StatusCode)
+	}
+	if err := errorConnection(m, true); err != nil {
+		return err
 	}
 	if err := checkOwnError(m.Fields, "http_request_error"); err != nil {
 		return err
@@ -239,7 +242,7 @@ func runLargeTarget(ctx context.Context, cc *CaseContext) error {
 	const start = "GET http://example.com/"
 	const end = " HTTP/1.1\r\nHost: example.com\r\n\r\n"
 	head := start + strings.Repeat("x", headLimit-len(start)-len(end)) + end
-	m, err := sendRequestAndRead(p.Addr, head)
+	m, err := sendRequestAndRead(p.Addr, "\r\n"+head)
 	if err != nil {
 		return err
 	}
@@ -300,6 +303,7 @@ func init() {
 	registerCoded(CodedCase{ID: "limits-2-head-memory", Catalogue: "FEAT-LIMITS-2", Catches: "holds excessive memory for unfinished heads or loses a field at 1 MiB", Run: runHeadMemory})
 	registerCoded(CodedCase{ID: "e1-te-cl", Catalogue: "STD-E1", Catches: "accepts both length signals, forwards bytes or keeps the client open", Run: refusedHeads(
 		headRefusal{"chunked first", getStart + "Transfer-Encoding: chunked\r\nContent-Length: 100\r\n\r\n0\r\n\r\n", 400},
+		headRefusal{"complete HEAD", "HEAD http://example.com/ HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", 400},
 		headRefusal{"length first", getStart + "Content-Length: 0\r\ntRaNsFeR-EnCoDiNg: chunked\r\n\r\n0\r\n\r\n", 400},
 		headRefusal{"CONNECT", "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", 400},
 	)})

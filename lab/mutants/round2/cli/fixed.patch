@@ -39,16 +39,9 @@
 +		slog.Warn("binding to a non-loopback address without -allowed-ips allows all clients", "addr", c.Addr)
 +	}
 +
-@@ -83,0 +89,12 @@
+@@ -83,0 +89,5 @@
 +}
 +
 +func isLoopbackAddr(addr string) bool {
-+	host, _, err := net.SplitHostPort(addr)
-+	if err != nil {
-+		host = addr
-+	}
-+	if strings.EqualFold(host, "localhost") {
-+		return true
-+	}
-+	ip := net.ParseIP(host)
-+	return ip != nil && ip.IsLoopback()
++	bind, err := net.ResolveTCPAddr("tcp", strings.TrimSpace(addr))
++	return err == nil && bind.IP.IsLoopback()

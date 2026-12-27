@@ -1,29 +1,46 @@
 {
   "id": "g1-max-forwards-zero-local",
   "catalogue": "STD-G1",
-  "catches": "forwards TRACE/OPTIONS with Max-Forwards: 0 instead of answering locally",
+  "catches": "forwards TRACE with Max-Forwards: 0, or does not answer locally with the exact screened received head",
   "flags": [],
   "upstream": [],
   "client": [
     {
       "op": "send",
-      "text": "TRACE http://example.com/ HTTP/1.1\r\nHost: example.com\r\nMax-Forwards: 0\r\n\r\n"
+      "text": "TRACE http://example.com/zero HTTP/1.1\r\nHost: example.com\r\nMax-Forwards: 0\r\nX-Safe-Marker: synthetic-g1mf0-safe\r\nAuthorization: synthetic-g1mf0-auth\r\n\r\n"
     },
     {
       "op": "expect",
       "expect": {
         "status": 200,
+        "status_line": "HTTP/1.1 200 OK",
         "headers": [
+          {
+            "name": "Content-Type",
+            "value": "message/http"
+          },
           {
             "name": "Connection",
             "value": "close"
           },
           {
             "name": "Content-Length",
-            "value": "0"
+            "value": "115"
+          },
+          {
+            "name": "Allow",
+            "absent": true
+          },
+          {
+            "name": "Via",
+            "absent": true
+          },
+          {
+            "name": "Proxy-Status",
+            "absent": true
           }
         ],
-        "body": ""
+        "body": "TRACE http://example.com/zero HTTP/1.1\r\nHost: example.com\r\nMax-Forwards: 0\r\nX-Safe-Marker: synthetic-g1mf0-safe\r\n\r\n"
       }
     },
     {

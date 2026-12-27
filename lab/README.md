@@ -206,8 +206,8 @@ It prints each wrong verdict and a line with the counts.
 | 2 | the tool failed, or the table does not match the faults and variants of `traceref` |
 | 4 | no wrong verdict, but at least one case lacked enough evidence |
 
-The table has 2,335 verdicts on 149 proxies. The reference proxy and its 20 variants each face
-98 cases. Another 277 pairs check how the cases judge planted faults. See the
+The table has 2,378 verdicts on 150 proxies. The reference proxy and its 20 variants each face
+99 cases. Another 299 pairs check how the cases judge planted faults. See the
 [review of the verdicts](contract/REFEREE.md) for the runs, the limits of the evidence and the
 cost of adding more cases.
 
@@ -218,7 +218,7 @@ a fault.
 
 The table has the coded cases for `FEAT-RULE-*` and the older ones for the login, the breaker and their
 error bodies. It also checks the certificate name, refusal of TLS 1.1, direct GET failures for DNS
-and routing, and rejection of a negative drain timeout. The [round-two controls](mutants/round2/README.md)
+and routing, reuse after a credential refusal and rejection of a negative drain timeout. The [round-two controls](mutants/round2/README.md)
 cover changes to declarative cases, forwarding, limits and startup outside the table. For example,
 `tunnel-4-fresh-connect-connection` demands a `Via` header that `traceref` does not supply.
 

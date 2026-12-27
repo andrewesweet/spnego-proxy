@@ -146,11 +146,18 @@ password-based path instead of the native GSS-API:
 ### HTTP connection reuse and shutdown
 
 HTTP/1.1 client connections can carry successive requests, including after
-responses with bodies. Reuse ends when either peer signals close or an error
-occurs; HTTP/1.0 client connections close after each response. A malformed
-request gets a `400`, first or later on its connection. A connection that ends
-or times out between requests, or part-way through a later one, closes without
-an answer.
+responses with bodies. HTTP/1.0 connections close after each response.
+The current release closes after a local error.
+
+In the next major version a local error keeps the HTTP/1.1 connection
+open if the proxy has admitted the client, read a valid non-CONNECT
+request in full, sent no response bytes for it (even a 1xx), received
+no `close` option and is still serving. It need not finish reading a
+body to allow reuse. The usual read timeout and `-max-conns` still apply.
+Otherwise it sends `Connection: close` and closes. This includes a bad or
+incomplete request, any CONNECT refusal, an address denial and a full
+proxy. Silence between requests closes the connection without an answer.
+A partial head at the deadline gets 408. See [HTTP-14](lab/spec/rules/http.md#http-14-reuse-the-client-connection-after-a-local-error).
 
 An HTTP/1.1 request, `CONNECT` included, needs exactly one valid `Host` field.
 Without it the proxy answers `400` and forwards nothing (RFC 9112 §3.2).
@@ -190,7 +197,31 @@ serialized in full.
 - **Informational responses:** See [interim response handling](docs/http-proxy-standards-requirements.md#f2-interim-responses)
   for the HTTP version rules on upstream and `-noproxy` routes.
 
+### Forwarding and TRACE in the next major version
+
+On the upstream route, `-x-forwarded-for` still appends the client address.
+It replaces **all** X-Forwarded-Proto and X-Forwarded-Host lines with
+`http` and the request target's host, including an explicit port.
+Even a trusted proxy in front loses its values here. Use `-forwarded`
+(RFC 7239) to keep the entry of every hop. With `-x-forwarded-for` off
+the three fields pass unchanged after hop-by-hop removal. Direct
+connections keep their existing behaviour.
+
+A TRACE with `Max-Forwards: 0` gets a local 200 `message/http` echo of
+the received request before forwarding changes. The proxy omits each
+field and its continuations if the name contains any of these words,
+ignoring ASCII case.
+
+`auth`, `cookie`, `token`, `secret`, `password`, `session`, `key`, `jwt`, `signature`
+
+Keep secrets out of TRACE. The request line and all other fields remain
+visible, even when they repeat a value from an omitted field.
+
 ### Malformed responses
+
+The next major version accepts LF alone as a line ending in interim and
+final response heads on both routes, including CONNECT. The proxy sends
+CRLF to clients. Request heads require CRLF. Chunk framing is unchanged.
 
 A response the proxy cannot relay safely becomes a `502` with
 `error=http_protocol_error`: one that is not valid HTTP, one with an invalid

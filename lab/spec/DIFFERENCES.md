@@ -45,7 +45,7 @@ The decisions apply equally to Go, Rust and Blood.
 | HTTP-1 | FEAT-LIMITS-2 | Replace the unbounded head with a 1 MiB budget and 8 KiB tolerance. Check 414, 431, close and the memory held before the head ends. Bodies still stream. |
 | HTTP-2 | STD-D4.2, FEAT-CLI-11 | An empty port list exits 1. Only an explicit wildcard opens all ports. |
 | HTTP-3 | STD-E1, FEAT-LOG-4, TUNNEL-2 and 4 | Remove the option of forwarding by Transfer-Encoding alone. Require 400, no forwarding and close, including CONNECT. Only a response needs the conflict resolution log. |
-| HTTP-4 | STD-E11 | Require 400 for bare LF in a request head. The response choice stays open. |
+| HTTP-4 | STD-E11 | Require 400 for bare LF in a request head. Accept bare LF in interim and final response heads on both routes. Send CRLF to the client. |
 | HTTP-5 | FEAT-KEEPALIVE-3 and 4, FEAT-ERRORS-8, FEAT-CLI-6 | A partial head gets 408 on the first and later exchanges. Silence gets no response. Neither restarts the deadline. |
 | HTTP-6 | FEAT-ERRORS-2 and 3, FEAT-NOPROXY-7, FEAT-RULE-24 to 29 and 37 to 39 | GET now shares the three DNS and route checks with CONNECT. Both already have TLS checks. |
 | HTTP-7 | FEAT-ERRORS-2, 3, 9 and 14, FEAT-NOPROXY-6 and 7 | A direct timeout, refusal, reset or unparseable response names the target. The upstream texts stay. FEAT-ERRORS-11 keeps its separate invalid Content-Length text on both routes. |
@@ -53,9 +53,12 @@ The decisions apply equally to Go, Rust and Blood.
 | HTTP-9 | STD-A1 and A1.2, FEAT-KEEPALIVE-7 | Omit the HTTP name from the proxy's Via entry. Use the version received in each direction. |
 | HTTP-10 | Duration flags including FEAT-RULE-31, 42 and 43 | Negative durations exit 1. Zero keeps its meaning. The recorder uses zero for immediate shutdown. The referee checks the negative value at startup. |
 | HTTP-11 | FEAT-CLI-12 | Warn once for a non-loopback listener with no allowlist and still serve. |
+| HTTP-12 | STD-H3 and H4, FEAT-FORWARDED-3 | With `-x-forwarded-for` replace all incoming proto and host lines on the upstream route. Keep appending the address. |
+| HTTP-13 | STD-G1 and G1.2 | Terminal TRACE echoes the received head as message/http after removing fields by name. OPTIONS stays unchanged. |
+| HTTP-14 | FEAT-ERRORS-1 to 16, STD-A2, A3, B3.2, E2, E6, F2 and L1 to L2 | Keep the connection after a local error on a fully read, valid persistent request while serving, except CONNECT or after response bytes. Announce closure exactly when closing. |
 
 ## The contract is narrower than the rule, on purpose
 
 A rule leaves a choice free, and the product has made it: exact error bodies, `Connection: close` on
-refusals, no second try of a plain request after a 407, and at most 16 MiB of growth under a stalled
+CONNECT refusals, no second try of a plain request after a 407, and at most 16 MiB of growth under a stalled
 reader.

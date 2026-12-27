@@ -1,0 +1,5 @@
+--- a/internal/proxy/headers.go
++++ b/internal/proxy/headers.go
+@@ -63 +63 @@
+-		appendHeaderValue(req.Header, headerXForwardedFor, clientIP)
++		req.Header.Set(headerXForwardedFor, clientIP)
