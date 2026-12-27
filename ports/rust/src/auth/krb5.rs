@@ -83,6 +83,7 @@ mod ffi {
     const _: () = assert!(std::mem::offset_of!(Creds, times) == 48);
 
     pub const PREAUTH_FAILED: Code = -1_765_328_360;
+    pub const KDCREP_SKEW: Code = -1_765_328_236;
     /// No host name lookups: the name in the flag is the name of the service.
     pub const NT_UNKNOWN: i32 = 0;
     pub const AP_OPTS_USE_SUBKEY: i32 = 1;
@@ -149,6 +150,14 @@ mod ffi {
             out: *mut *mut *mut c_char,
         ) -> std::ffi::c_long;
         pub fn profile_get_boolean(
+            profile: *mut c_void,
+            section: *const c_char,
+            key: *const c_char,
+            subkey: *const c_char,
+            default: i32,
+            value: *mut i32,
+        ) -> std::ffi::c_long;
+        pub fn profile_get_integer(
             profile: *mut c_void,
             section: *const c_char,
             key: *const c_char,
@@ -359,6 +368,43 @@ impl Context {
         }
     }
 
+    /// MIT can adjust the exchange clock to the KDC. Compare each new grant
+    /// with the local clock before storing a TGT or using a service ticket.
+    fn check_start(&self, times: ffi::TicketTimes) -> Result<(), LoginError> {
+        let mut profile = ptr::null_mut();
+        let mut skew = 0;
+        // SAFETY: the profile belongs to this live context. The strings are
+        // terminated and the integer output lives through the call.
+        let result = unsafe {
+            self.check(ffi::krb5_get_profile(self.0, &raw mut profile))?;
+            let result = ffi::profile_get_integer(
+                profile,
+                c"libdefaults".as_ptr(),
+                c"clockskew".as_ptr(),
+                ptr::null(),
+                300,
+                &raw mut skew,
+            );
+            ffi::profile_release(profile);
+            result
+        };
+        if result != 0 || skew < 0 {
+            return Err(LoginError::Configuration(
+                "invalid Kerberos clockskew".into(),
+            ));
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if !within_skew(times, now, skew.cast_unsigned()) {
+            return Err(LoginError::Failed(
+                "ticket start time outside configured clockskew".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// MIT builds and checks every message. We own the transport so that it can
     /// neither retransmit a proof nor outlive the one deadline for AS and TGS.
     fn exchange(
@@ -440,6 +486,14 @@ impl Context {
                 && let Some(n @ 1..=127) = protocol
             {
                 self.check(kdc_code(n))?;
+            }
+            // With kdc_timesync off, MIT may reject a decrypted AS reply
+            // for skew itself. A KDC error or an unreadable reply is different.
+            if code == ffi::KDCREP_SKEW
+                && reply.first() == Some(&0x6b)
+                && let Some(p) = proof.as_deref_mut()
+            {
+                p.accepted = true;
             }
             self.check(code)?;
             if flags & 1 == 0 {
@@ -696,6 +750,7 @@ impl Cache {
         // SAFETY: tgs is complete and creds has the krb5_creds layout and owns the copy.
         let code = unsafe { ffi::krb5_tkt_creds_get_creds(context.0, tgs.0, &raw mut creds.0) };
         context.check(code)?;
+        context.check_start(creds.0.times)?;
         Ok(Ticket(creds))
     }
 }
@@ -938,6 +993,8 @@ impl Login for Kerberos {
         })?;
         let login = InitCreds(raw, Rc::clone(&context));
         context.exchange(&Exchange::Login(&login), Some(proof), deadline)?;
+        // The AS exchange succeeded even if local policy rejects the grant.
+        proof.accepted = true;
         // SAFETY: `Creds` is plain integers and pointers, for which zero is a valid value.
         let mut creds = Creds(unsafe { std::mem::zeroed() }, Rc::clone(&context));
         // SAFETY: context and login are live, and `creds` has the layout of `krb5_creds`.
@@ -946,6 +1003,7 @@ impl Login for Kerberos {
         })?;
 
         let times = creds.0.times;
+        context.check_start(times)?;
         let refresh_at = refresh_deadline(timestamp(times.auth), timestamp(times.end));
         Ok(KerberosTickets {
             cache: Cache::holding(&mut creds, &client)?,
@@ -956,6 +1014,16 @@ impl Login for Kerberos {
             expires: timestamp(times.end),
         })
     }
+}
+
+fn within_skew(times: ffi::TicketTimes, now: u64, skew: u32) -> bool {
+    // A ticket without a separate start time starts at authentication.
+    let start = if times.start == 0 {
+        times.auth
+    } else {
+        times.start
+    };
+    now.abs_diff(u64::from(start.cast_unsigned())) <= u64::from(skew)
 }
 
 /// libkrb5 keeps times in 32 bits and reads them as unsigned, which lasts until 2106.
@@ -998,6 +1066,23 @@ impl Tickets for KerberosTickets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticket_start_uses_local_time_in_both_directions() {
+        let mut times = ffi::TicketTimes {
+            auth: 1000,
+            ..Default::default()
+        };
+        for now in [910, 1090] {
+            assert!(!within_skew(times, now, 5));
+            assert!(within_skew(times, now, 180));
+        }
+        // A service ticket can start long after the initial login.
+        times.start = 5000;
+        assert!(within_skew(times, 5005, 5));
+        assert!(!within_skew(times, 4994, 5));
+        assert!(!within_skew(times, 1000, 5));
+    }
 
     #[tokio::test]
     async fn fail_over_before_a_proof_and_remember_the_working_kdc() {

@@ -152,6 +152,7 @@ pub struct Proof<'a> {
     rejection: Option<&'a Rejection>,
     fingerprint: Option<hmac::Tag>,
     pub sent: bool,
+    pub(super) accepted: bool,
     pub(super) tried: bool,
 }
 
@@ -274,6 +275,7 @@ impl<L: Login> PasswordSource<L> {
             rejection: self.rejection.as_ref(),
             fingerprint: None,
             sent: false,
+            accepted: false,
             tried: false,
         };
         let outcome = self.login.login(&mut proof, deadline);
@@ -281,7 +283,8 @@ impl<L: Login> PasswordSource<L> {
             self.doubtful = false;
         }
         if proof.sent {
-            if outcome.is_err() {
+            let accepted = proof.accepted || outcome.is_ok();
+            if !accepted {
                 self.budget.charge();
             }
             if matches!(outcome, Err(LoginError::Rejected(_))) {
@@ -290,7 +293,7 @@ impl<L: Login> PasswordSource<L> {
                     warn_at: Instant::now() + RECHECK,
                 });
                 self.warn_rejected();
-            } else if outcome.is_ok() && self.rejection.take().is_some() {
+            } else if accepted && self.rejection.take().is_some() {
                 log!(Info, "password changed; resuming Kerberos logins", "password_source" => self.secret.describe());
             }
         }
