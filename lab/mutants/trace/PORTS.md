@@ -1,5 +1,62 @@
 # Faults of the three ports, with a scenario for each
 
+## Major version, seed 1
+
+The lab ran each supplied Linux binary once through `lab conform -jobs 4`
+and once per area through `lab trace -seed 1 -known all -no-shrink`.
+The host network was shared. These runs measure conformance only.
+The earlier three-seed findings below retain their numbers.
+
+Each cell counts failures. The wire column counts catalogue demands.
+Several of the 383 cases can fail one demand. The last two columns are
+subsets of the rejected breaker recordings. The last counts a wrong
+credential status and at least one independent fault in the same recording.
+
+| Binary | Wire / 223 | Cases / 383 | Tunnel / 314 | Breaker / 116 | BREAKER-13 | With another fault |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `go-v2` | 53 | 76 | 42 | 72 | 69 | 10 |
+| `rust-v2` | 54 | 77 | 39 | 72 | 69 | 15 |
+| `blood-x86-64-v2` | 54 | 77 | 49 | 79 | 69 | 19 |
+| `go-r1` | 53 | 76 | 43 | 72 | 69 | 10 |
+| `rust-r1` | 54 | 77 | 38 | 72 | 69 | 15 |
+| `blood-r1` | 54 | 77 | 47 | 79 | 69 | 19 |
+
+Each binary failed nine P0 wire demands. The cases left none unmeasured.
+The trace runs had no tool errors or undecided verdicts. They allow the
+known differences enabled by `all`. They do not excuse the new demands. The counts alone do not
+show a change between rounds. For example, the reset in number 13 can
+come before or after the last acknowledgement.
+
+### New findings common to all six binaries
+
+The numbers in the last column are scenarios of seed 1 or case ids.
+Use `lab conform -bin PROXY -id CASE` for the latter.
+
+| No. | Rule | What the lab saw | Witness |
+| --- | --- | --- | --- |
+| 14a | BREAKER-13 | A 502 for a missing or marked password, which needs 500 `proxy_configuration_error` | breaker 8, `auth-credential-body` |
+| 14b | BREAKER-13 | A 502 for a final KDC error 6, 7 or 23, which needs the same 500 | `rule-breaker-13-final-error` |
+| 14c | BREAKER-13 | A 502 while open, where the password is unmarked and the client needs 503 with the remaining wait | breaker 0, `breaker-open` |
+| 15a | TUNNEL-6 | `connection_refused` for a TLS alert, a certificate failure and a protocol error. The three causes are `tls_alert_received`, `tls_certificate_error` and `tls_protocol_error` | tunnel 311, 312, 313 and FEAT-RULE-24 to 29 |
+| 15b | TUNNEL-6 | `connection_refused` for an unresolved name and for no route. The causes are `dns_error` and `destination_ip_unroutable` | `rule-tunnel-6-dns-error`, `rule-tunnel-6-route-unroutable` |
+| 15c | TUNNEL-6 | `connection_timeout` on a name lookup with a 1 ns dial limit. The case expects `dns_timeout` | `rule-tunnel-6-dns-timeout` |
+| 16a | TUNNEL-19 | No 503 by W + 1 s while K stays full, including for a silent client | tunnel 310, `rule-places-wait` |
+| 16b | TUNNEL-19 | Only the served socket above baseline with 65 more clients connected. No group of 64 gets the refusal | `rule-places-queue` |
+| 16c | TUNNEL-19 | An excluded client does not get the 403 within 1 s while K is full | `rule-places-deny` |
+
+The missing 503 also blocks the signal case from establishing how its
+drain would end. Missing proof-limit flags prevent measurement of the
+longer wait in the combined C and Z case. Neither is counted as evidence
+of a further fault in the drain or the calculation.
+
+In breaker scenario 7 the 502 and the reuse of a refused ticket are
+reported separately. In scenario 68 the recorder initially attributed a
+refusal to a later attempt after error 7. Rechecking the stored recordings
+with `2be92e4` removed the unsupported BREAKER-3 finding. The 502 still
+fails BREAKER-13. The correction left the rejection totals unchanged.
+
+## Earlier three-seed runs
+
 Found by `lab trace` on 2026-12-27 in the Go, Rust and Blood builds for x86-64-v2, with the known
 differences on that are on by default. Seeds 1, 2 and 3, 300 scenarios each for the tunnel and 100 for the
 breaker. `1/20` is scenario 20 of seed 1. Repeat it with

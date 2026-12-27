@@ -1,8 +1,60 @@
 # Checking the referee
 
+## Major version
+
+At `8dc90ef` the full run with 24 jobs took 7 min 34 s on a shared
+four-core Linux host alongside the recorder. All 2,248 verdicts on 149
+proxies were right. There were 1,974 passes, 274 failures and no
+unmeasured cases.
+
+The same rule sources passed 268 breaker checks, 326 tunnel checks,
+22 checks of Places and nine of Budget. The quotation check found
+no mismatch in 93 quotations across 36 rules. The trace results
+are in [RESULTS.md](../mutants/trace/RESULTS.md).
+
+The table now checks 94 cases against the reference and 20 variants.
+There are 274 pairs of a case and a planted fault, covering 128 faults.
+This includes three earlier checks on certificate names and TLS 1.1.
+The DNS timeout case sets the dial timeout to 1 ns. The route case first
+checks that the test host reports no route. A different result there
+leaves the case unmeasured.
+
+The cases distinguish the 500 and 503 of BREAKER-13 from a 502 after
+a 407 and a 504 at S. They check the error type and a single positive
+wait on the 503. The relay checks a new password during a pause with
+C shorter than Z, C longer than Z and no open breaker. It checks again
+after 2.2 s to distinguish a remaining wait from a constant one.
+An old 502 is recorded alongside the result of the next login check.
+The cache exception on macOS is modelled. These Linux runs cannot test it.
+
+| Trial | Earlier verdict | Revised verdict |
+| --- | --- | --- |
+| Refuse after 2.5 s with K full throughout | Pass | Fail. The earliest refusal is at W. |
+| Refuse client 65 immediately after taking it from the listen queue | Pass | Fail. It must wait W of its own after the first drain. |
+| Apply errors 6, 7 and 23 only to service tickets | Both cases passed | Both fail. They check the unknown user and expired password during login. |
+| A valid 500 instead of a 503 expected just before the pause ends | Conclusive even after a stall | The timing checks still apply. |
+| Old status and extra login | The first failure could end the case | The report names both. |
+
+A full run of an earlier table with 32 jobs alongside the recorder left
+two verdicts unmeasured after stalls. Neither was counted as a pass.
+
+Two older cases exercise features outside the referee table. Temporary
+Go builds changed the credential status to 500 and put a public parameter
+before the error. The structured-field case rejected the correct type
+until `2be92e4`. Then that case and the breaker state log case both passed
+the correct build and failed one that sent `proxy_internal_error`.
+
+The shared run exposed a separate race in two tests of the lab upstream.
+The client could read the last byte before the server counted it. In 500
+runs each the GET test failed 24 times and the POST test 23 times. Both
+passed all 500 after waiting for EOF on the last response at `427bcf0`.
+This changed only the tests.
+
+## Before the major version
+
 The review started from the cases at a2808c9 with the recorder at 24032ff.
 The runs used a shared four-core Linux machine and the host network.
-The table still applies the 502 rule in force for this revision.
+That table applied the 502 rule then in force.
 
 The final run took 3 min 11 s with the default 40 jobs. All 1,406
 verdicts on 118 proxies were right. There were 1,200 passes, 206 failures
@@ -104,9 +156,9 @@ Patches 13, 15 and 18 no longer applied there. I used the frozen source
 for those three instead of changing the faults. The unchanged comparison
 branch already failed 24 catalogue IDs in both baseline runs.
 
-## What more coverage would cost
+## Earlier estimates for further coverage
 
-Of 184 coded cases, 75 are in the table. All 183 declarative files are outside
+At that point the table covered 75 of 184 coded cases. All 183 declarative files were outside
 it. The person-day estimates include faults and checks.
 
 | Addition | Work on the reference proxy and runner | Estimate |
