@@ -356,61 +356,77 @@ fn pattern(n: u64) -> std.bytes.Bytes {
     b
 }
 
-test "bulk data goes through a pipe in order, and the end of the stream after it" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
-        let r = new_rig()?
-        let far = r.without_tls()
-        let sent = pattern(1_000_000)
-        r.client.tx.push_bytes(sent)
-        r.client.finish = true
-        let most_held: u64 = 0
-        for step in 0..20_000 {
-            if far.eof { break }
-            let _ = flush(mut r.client)
-            r.go_on()
-            most_held = std.num.max(most_held, r.l.slots[0].session.server.piped)
-            // A slow reader leaves bytes in the pipe between two turns.
-            if step % 7 == 6 { let _ = read_wire(mut far) }
-        }
-        assert far.eof
-        assert far.rx.view_of() == sent.view_of()
-        assert most_held > 0
-        assert r.is_live() && r.l.slots[0].session.server.pipe is .None
-        assert r.l.pipes.open == 1 && r.l.pipes.empty.len() == 1
-        // The other direction is still open.
-        say(mut far, "bye")
-        far.finish = true
-        for _ in 0..RIG_TURNS {
-            if !r.is_live() { break }
-            let _ = flush(mut far)
-            r.go_on()
-        }
-        let _ = read_wire(mut r.client)
-        assert (r.client.rx.to_str() ?? "") == "bye"
-        assert !r.is_live()
-        close_wire(far)
-        r.end()
+test "a lane that cannot splice lends no pipe even with a spare" {
+    provide { Sockets } {
+        let spare = Pipe { out: -1, into: -1 }
+        let p = Pipes { empty: [spare], open: 1, refused: true }
+        assert p.lend() is .None
+        assert p.empty.len() == 1
     }
 }
 
-test "a lost connection takes the bytes in its pipe with it" {
+test "bulk data arrives in order before the end of the stream with or without splice" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
+        for refused in [false, true] {
+            let r = new_rig()?
+            let far = r.without_tls()
+            r.l.pipes.refused = refused
+            let sent = pattern(1_000_000)
+            r.client.tx.push_bytes(sent)
+            r.client.finish = true
+            let most_held: u64 = 0
+            for step in 0..20_000 {
+                if far.eof { break }
+                let _ = flush(mut r.client)
+                r.go_on()
+                most_held = std.num.max(most_held, r.l.slots[0].session.server.piped)
+                // A slow reader leaves bytes in the pipe between two turns.
+                if step % 7 == 6 { let _ = read_wire(mut far) }
+            }
+            assert far.eof
+            assert far.rx.view_of() == sent.view_of()
+            assert r.is_live() && r.l.slots[0].session.server.pipe is .None
+            assert r.l.pipes.empty.len() == r.l.pipes.open
+            if refused { assert r.l.pipes.open == 0 }
+            if !r.l.pipes.refused { assert most_held > 0 && r.l.pipes.open == 1 }
+            // The other direction is still open.
+            say(mut far, "bye")
+            far.finish = true
+            for _ in 0..RIG_TURNS {
+                if !r.is_live() { break }
+                let _ = flush(mut far)
+                r.go_on()
+            }
+            let _ = read_wire(mut r.client)
+            assert (r.client.rx.to_str() ?? "") == "bye"
+            assert !r.is_live()
+            close_wire(far)
+            r.end()
+        }
+    }
+}
+
+test "a lost connection discards its pending bytes" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
         let r = new_rig()?
         let far = r.without_tls()
         r.client.tx.push_bytes(pattern(4_000_000))
         for _ in 0..RIG_TURNS {
             if r.l.slots[0].session.server.piped > 0 { break }
+            if r.l.pipes.refused && r.l.slots[0].session.server.waiting() > 0 { break }
             let _ = flush(mut r.client)
             r.go_on()
         }
-        assert r.l.slots[0].session.server.piped > 0 && r.l.pipes.open == 1
+        assert r.l.slots[0].session.server.waiting() > 0
+        if !r.l.pipes.refused { assert r.l.slots[0].session.server.piped > 0 && r.l.pipes.open == 1 }
         close_wire(far)
         for _ in 0..RIG_TURNS {
             if !r.is_live() { break }
             r.go_on()
         }
         assert !r.is_live()
-        assert r.l.pipes.open == 0 && r.l.pipes.empty.is_empty()
+        assert r.l.pipes.open == r.l.pipes.empty.len()
+        if !r.l.pipes.refused { assert r.l.pipes.open == 0 }
         r.end()
     }
 }
