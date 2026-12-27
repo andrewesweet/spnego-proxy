@@ -611,7 +611,7 @@ func (x *exchange) read(p *peer) {
 		if x.open {
 			x.got[x.index(p)] += int64(n)
 		}
-		if p.closed {
+		if p.closed && !(p.gone && n > 0) { // what was read before an abort is still passed on
 			x.mu.Unlock()
 			return
 		}
@@ -633,7 +633,7 @@ func (x *exchange) read(p *peer) {
 				if x.s.fault == "half-free" && x.open {
 					x.free()
 				}
-				if p == x.far && p.tls12() {
+				if p == x.far && p.tls12() && !x.timed() { // after T it is only discarded
 					// Reply, discard and close in one step.
 					p.endWrite()
 					p.close()
@@ -1355,7 +1355,8 @@ func (x *exchange) watch() {
 		x.mu.Lock()
 		now := time.Now()
 		for _, p := range []*peer{c, f} {
-			if !p.closed && !(s.fault == "miss-abort" && (full(c) || full(f))) && aborted(p.raw) {
+			// While the buffer has room, the reader sees the abort, after the last bytes.
+			if !p.closed && (full(p) || p.ended) && s.fault != "miss-abort" && aborted(p.raw) {
 				x.abort(p)
 			}
 		}
