@@ -60,9 +60,9 @@ type Gokrb5TokenProvider struct {
 	tgt        *heldTicket
 	service    *serviceTicket
 	generation uint64
-	// microsecond numbers the authenticators across ticket replacements.
-	microsecond int
-	clock       func() time.Time // nil uses the system clock
+	// stamps numbers the authenticators across ticket replacements.
+	stamps stampSequence
+	clock  func() time.Time // nil uses the system clock
 	// stdinPassword holds the password when it was typed at a terminal
 	// (-password-file omitted): there is no file to re-read, so the provider
 	// keeps it for the lifetime of the process.
@@ -204,7 +204,7 @@ func NewGokrb5TokenProvider(user, realm, cfgFile, passwordFile, proxy, explicitS
 	_, _ = rand.Read(p.fingerprintKey[:]) // Always fills the buffer and returns a nil error (Go 1.24+).
 	var start [4]byte
 	_, _ = rand.Read(start[:])
-	p.microsecond = int(binary.BigEndian.Uint32(start[:]) % microsecondsPerSecond)
+	p.stamps.start = int(binary.BigEndian.Uint32(start[:]) % microsecondsPerSecond)
 	if passwordFile == "" {
 		// Nothing to re-read: keep the typed password for future logins.
 		p.stdinPassword = passwd

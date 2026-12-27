@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"sync"
@@ -156,6 +157,40 @@ func TestContractClockSteps(t *testing.T) {
 				}
 				seen[at] = true
 			}
+		}
+	})
+
+	// A long time with a wrong clock uses many numbers. None may return with
+	// a second that was used before, in any order of steps.
+	t.Run("sequence", func(t *testing.T) {
+		type pair struct {
+			second int64
+			number int
+		}
+		s := stampSequence{start: microsecondsPerSecond - 3}
+		seen := map[pair]bool{}
+		draw := func(second int64) {
+			at := pair{second, s.next(second)}
+			if seen[at] || at.number < 0 || at.number >= microsecondsPerSecond {
+				t.Fatalf("the pair %v is not new and valid", at)
+			}
+			seen[at] = true
+		}
+		draw(1000)
+		for i := range int64(microsecondsPerSecond - 1) {
+			draw(5000 + i/1000)
+		}
+		draw(1000)
+		random := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // a repeatable test
+		second := int64(1000)
+		for range 200_000 {
+			switch random.IntN(100) {
+			case 0:
+				second = 1000 + random.Int64N(5000)
+			case 1, 2, 3, 4, 5:
+				second++
+			}
+			draw(second)
 		}
 	})
 

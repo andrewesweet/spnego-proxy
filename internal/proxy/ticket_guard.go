@@ -67,22 +67,44 @@ type serviceTicket struct {
 
 func (p *Gokrb5TokenProvider) makeGrant(ticket *serviceTicket, waited bool) (_ tokenGrant, err error) {
 	defer recoverKDCReply(&err)
-	token, err := ticket.mint.token(p.now(), p.nextMicrosecond())
+	now := p.now()
+	token, err := ticket.mint.token(now, p.stamps.next(now.Unix()))
 	return tokenGrant{token: token, generation: ticket.generation, waited: waited}, err
 }
 
 const microsecondsPerSecond = 1_000_000
 
-// nextMicrosecond returns the microseconds for the next authenticator. A
-// service may take a second one with the same second and microsecond for a
-// replay (RFC 4120 §3.2.3). The second always follows the wall clock, or the
-// service would refuse the token for clock skew once a wrong clock is set
-// right. So the microseconds are a counter and not the time: they stay
-// different for a million tokens whatever the clock does. A random start keeps
-// processes that share an account apart.
-func (p *Gokrb5TokenProvider) nextMicrosecond() int {
-	p.microsecond = (p.microsecond + 1) % microsecondsPerSecond
-	return p.microsecond
+// stampSequence chooses the microseconds of each authenticator. A service may
+// take a second one with the same second and microsecond for a replay (RFC 4120
+// §3.2.3). The second always follows the wall clock, or the service would
+// refuse the token for clock skew once a wrong clock is set right. So the
+// microseconds are a number and not the time. Between two backward steps of the
+// clock no second returns, so each second starts from the same number. After a
+// backward step a second may return, and numbers start above all that were used
+// before, until the clock has passed the last second that was used before.
+type stampSequence struct {
+	start   int   // random, to keep processes that share an account apart
+	second  int64 // of the last authenticator
+	latest  int64 // second up to which numbers below base may be in use
+	base    int   // first number for a second up to latest
+	number  int   // of the next authenticator in this second
+	highest int   // above all numbers used so far
+}
+
+func (s *stampSequence) next(second int64) int {
+	if second < s.second {
+		s.latest, s.base = max(s.latest, s.second), s.highest
+	}
+	if second != s.second {
+		s.second, s.number = second, 0
+		if second <= s.latest {
+			s.number = s.base
+		}
+	}
+	number := s.number
+	s.number++
+	s.highest = max(s.highest, s.number)
+	return (s.start + number) % microsecondsPerSecond
 }
 
 // now reads the system clock. Differences between two readings follow the
