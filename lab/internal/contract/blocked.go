@@ -24,8 +24,9 @@ import (
 
 // tunnelEnd is one of the two programs at the ends of a tunnel.
 type tunnelEnd struct {
-	conn net.Conn
-	br   *bufio.Reader
+	conn     net.Conn
+	br       *bufio.Reader
+	accepted bool // the proxy dialled this connection
 }
 
 func (e *tunnelEnd) closeWrite() error {
@@ -101,7 +102,7 @@ func (r *tunnelRig) answer(pc *ptConn) {
 		return
 	}
 	select {
-	case wanted <- &tunnelEnd{conn: pc.raw, br: br}:
+	case wanted <- &tunnelEnd{conn: pc.raw, br: br, accepted: true}:
 	default:
 		pc.srv.AddErr("a second CONNECT for %s", req.Target)
 	}
@@ -131,7 +132,7 @@ func (r *tunnelRig) openOn(conn net.Conn, target string, extra ...string) (*tunn
 		_ = conn.Close()
 		return nil, fmt.Errorf("CONNECT %s: want 200, got %d", target, resp.StatusCode)
 	}
-	t := &tunnel{target: target, clientAddr: conn.LocalAddr().String(), opened: time.Now(), client: &tunnelEnd{conn, br}}
+	t := &tunnel{target: target, clientAddr: conn.LocalAddr().String(), opened: time.Now(), client: &tunnelEnd{conn: conn, br: br}}
 	select {
 	case t.far = <-ch:
 		return t, nil
@@ -219,24 +220,8 @@ func (b *blockedTunnel) look() error {
 	if err != nil {
 		return notMeasured("%s: %w", b.name, err)
 	}
-	b.looked = time.Now()
-	switch {
-	case own == nil || own.state != tcpEstablished && own.state != tcpCloseWait:
-		b.takerGone, b.takerEnd = true, b.looked
-		return nil
-	case own.state == tcpCloseWait:
-		b.takerFIN, b.takerGone, b.takerEnd = true, true, b.looked
-		return nil
-	}
-	if peer != nil {
-		// Behind the end of sending there is only the FIN, which tx counts too.
-		sends := peer.state == tcpEstablished || peer.state == tcpCloseWait
-		if passed := own.rx + peer.tx + b.buffered; sends && passed != b.passed {
-			b.passed, b.moved, b.still = passed, b.sampled, b.looked
-		}
-		b.sampled, b.unacked = before, peer.tx
-	}
-	if n := len(b.trickle); !b.quiet && (n == 0 || before.Sub(b.trickle[n-1].before) >= trickleEvery) {
+	b.sample(before, time.Now(), own, peer)
+	if n := len(b.trickle); !b.takerGone && !b.quiet && (n == 0 || before.Sub(b.trickle[n-1].before) >= trickleEvery) {
 		sent := trickled{before: time.Now()}
 		_ = b.taker.conn.SetWriteDeadline(sent.before.Add(200 * time.Millisecond))
 		_, err := b.taker.conn.Write(trickleText(n))
@@ -250,6 +235,34 @@ func (b *blockedTunnel) look() error {
 		}
 	}
 	return nil
+}
+
+// sample records what the kernel said about both sockets between two times.
+func (b *blockedTunnel) sample(before, looked time.Time, own, peer *tcpRow) {
+	b.looked = looked
+	switch {
+	case own == nil || own.state != tcpEstablished && own.state != tcpCloseWait:
+		b.takerGone, b.takerEnd = true, b.looked
+		return
+	case own.state == tcpCloseWait:
+		b.takerFIN, b.takerGone, b.takerEnd = true, true, b.looked
+		return
+	}
+	if peer != nil {
+		// Behind the end of sending there is only the FIN, which tx counts too.
+		sends := peer.state == tcpEstablished || peer.state == tcpCloseWait
+		// Bytes that have arrived stay in the proxy's queue until their
+		// acknowledgement does, up to 40 ms later. A probe of the closed window
+		// moves such bytes long after the proxy wrote them. They count once.
+		twice := own.got - peer.acked
+		if b.taker.accepted {
+			twice++ // for the SYN
+		}
+		if passed := own.rx + peer.tx - twice + b.buffered; sends && passed != b.passed {
+			b.passed, b.moved, b.still = passed, b.sampled, b.looked
+		}
+		b.sampled, b.unacked = before, peer.tx
+	}
 }
 
 // watch looks until the case has seen enough.
