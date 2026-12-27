@@ -119,6 +119,11 @@ func TestA3_RFC9209_ProxyStatusOnProxyInternalError(t *testing.T) {
 			},
 		},
 		{
+			name:             "unknown_native_cache",
+			providerErr:      &CredentialError{authError{msg: "GSS-API error: check klist", cause: errCacheUnknown}},
+			wantBodyContains: []string{"proxy_internal_error", "Kerberos credentials are expired or unavailable"},
+		},
+		{
 			name:          "credential_failure",
 			configuration: true,
 			providerErr: &CredentialError{authError{

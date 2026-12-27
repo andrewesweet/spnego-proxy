@@ -60,7 +60,7 @@ func (g *GSSTokenProvider) GetToken() (string, error) {
 		}
 		// GSS does not yet tell us whether the cache is empty. Keep
 		// the diagnostic hint local and return the transient refusal.
-		return "", fmt.Errorf("GSS-API error: %s%s", msg, hint)
+		return "", &CredentialError{authError{msg: fmt.Sprintf("GSS-API error: %s%s", msg, hint), cause: errCacheUnknown}}
 	}
 	if result.data == nil || result.length == 0 {
 		return "", &NegotiationError{authError{msg: "GSS-API returned empty token"}}
