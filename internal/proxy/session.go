@@ -42,5 +42,5 @@ type ClientSession struct {
 	reqReader *bufio.Reader
 
 	proxyConn      net.Conn
-	upstreamReader *bufio.Reader
+	upstreamReader *responseReader
 }

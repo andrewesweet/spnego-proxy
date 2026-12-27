@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bufio"
 	"errors"
 	"log/slog"
 	"net"
@@ -140,8 +139,8 @@ var errMalformedResponse = errors.New("malformed upstream response header")
 
 // readUpstreamResponse reads and validates one upstream HTTP response. It
 // performs: ReadResponse, Content-Length error detection, content-length
-// validation, Transfer-Encoding / Content-Length conflict resolution, and
-// Via header injection.
+// validation, Transfer-Encoding / Content-Length conflict resolution,
+// hop-by-hop header removal, and Via header injection.
 //
 // The response it returns may be a 1xx interim response: http.ReadResponse
 // does not read past one (only http.Transport does), so relay loops that must
@@ -151,8 +150,8 @@ var errMalformedResponse = errors.New("malformed upstream response header")
 // On Content-Length errors it returns errContentLengthInvalid so the caller
 // can send a 502. Other parse failures are returned unchanged for callers to
 // pass to handleUpstreamResponseError.
-func readUpstreamResponse(upstreamReader *bufio.Reader, req *http.Request, pseudonym string) (*http.Response, error) {
-	resp, err := http.ReadResponse(upstreamReader, req)
+func readUpstreamResponse(upstreamReader *responseReader, req *http.Request, pseudonym string) (*http.Response, error) {
+	resp, err := upstreamReader.readResponse(req)
 	if err != nil {
 		// E2 (RFC 9112 §6.1): Go's ReadResponse rejects responses
 		// with invalid Content-Length (e.g. non-numeric values,
@@ -198,6 +197,10 @@ func readUpstreamResponse(upstreamReader *bufio.Reader, req *http.Request, pseud
 		// of a fixed-length body derived from the removed header.
 		resp.ContentLength = -1
 	}
+
+	// B1 (RFC 9110 §7.6.1): ReadResponse has already turned Connection: close
+	// into resp.Close, so removing the header does not lose the signal.
+	removeResponseHops(resp)
 
 	// B3 (RFC 9110 §11.7.2): Proxy-Authenticate is hop-by-hop — it applies
 	// only between the client and the next inbound proxy. Strip it before

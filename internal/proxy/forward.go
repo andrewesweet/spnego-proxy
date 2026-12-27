@@ -365,7 +365,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 		if s.proxyConn == nil {
 			return false
 		}
-		s.upstreamReader = bufio.NewReader(s.proxyConn)
+		s.upstreamReader = newResponseReader(s.proxyConn)
 	}
 	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
 
