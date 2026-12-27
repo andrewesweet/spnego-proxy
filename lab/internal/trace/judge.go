@@ -339,12 +339,15 @@ func unexplained(rec *Record, o output) Finding {
 		rule, why = "TUNNEL-6", fmt.Sprintf("a refusal %d with the cause %q, which did not occur", o.n, o.e)
 		if o.e == "407" {
 			rule, why = "TUNNEL-7", "a refusal because of a 407, without a second CONNECT that met one too"
+			if rec.Scenario.Setup && o.at > tl.connect+LimitS-Soft {
+				rule, why = "TUNNEL-6", "a refusal because of a 407 although S has passed"
+			}
 		} else if o.e == "stop" {
 			rule, why = "TUNNEL-17", "the signal refuses a CONNECT that was admitted before it"
 		} else if o.e == "?" {
 			why = fmt.Sprintf("a refusal %d that names no known cause", o.n)
 		}
-		if reply != "" && o.e != "remote" && rule == "TUNNEL-6" {
+		if reply != "" && o.e != "remote" && o.e != "407" && rule == "TUNNEL-6" {
 			rule = "TUNNEL-5"
 		}
 	case "part", "whole":

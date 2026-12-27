@@ -538,8 +538,8 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 	var refused bool   // the KDC has refused the newest TGT
 	var unreached bool // the last failure found no KDC
 	came := map[int64]time.Duration{}
-	var proofs int    // sendings that count
-	var declined bool // the last answer refused a renewal, and nothing has followed
+	var proofs, all int // sendings that count, and with the accepted ones
+	var declined bool   // the last answer refused a renewal, and nothing has followed
 	waiting := map[int64]bool{}
 	sent, denied, plain := map[int64]int{}, map[int64]int{}, map[int64]bool{}
 	configured = rec.Scenario.First
@@ -565,10 +565,10 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 		case EvAsked:
 			asking, declined = e.Num, false
 			if strings.HasPrefix(e.Text, "proof") && rec.Tries > 0 {
-				if proofs == 0 || e.T > pause {
-					proofs = 0
+				if e.T > pause {
+					proofs, all = 0, 0
 				}
-				proofs++
+				proofs, all = proofs+1, all+1
 				pause = e.T + LimitZ
 			}
 			if strings.HasPrefix(e.Text, "proof") {
@@ -634,6 +634,17 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 		}
 		f.Text = unexplainedText + f.Text
 		return f, limit - 1
+	}
+	// BREAKER-6 (e) and 10 (d): the request that finds a held ticket is not in the refresh.
+	if it != nil && it.what != "refused" && granted != 0 && service != "" {
+		young := serviceEnd - (serviceEnd-granted)/6
+		for i := range waiting {
+			if came[i] > granted && came[i] < young && denied[i] == 0 && sent[i] == 0 && rec.between(EvAsked, came[i], f.At) > 0 &&
+				(it.what == "ok" && it.i == i || rec.never(i)) {
+				f.Rule, f.Text = "BREAKER-6", unexplainedText+"a request waits for a refresh although a service ticket is held"
+				return f, it.event
+			}
+		}
 	}
 	if it == nil && opened != 0 && lastArrival > opened && lastArrival < opened+LimitCB && len(waiting) > 0 {
 		f.Rule, f.Text = "BREAKER-9", unexplainedText+"a request that came while the breaker was open is not refused"
@@ -708,6 +719,8 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 			f.Rule, f.Text = "BREAKER-15", "a refusal after the pause for proofs"
 		case granted != 0 && ended < granted:
 			f.Rule, f.Text = "BREAKER-2", "a refusal although the KDC has granted a ticket"
+		case rec.Tries > 0 && all >= rec.Tries && proofs < all && f.At < pause:
+			f.Rule, f.Text = "BREAKER-15", fmt.Sprintf("a refusal after %d proofs, of which the KDC has accepted %d, M is %d", all, all-proofs, rec.Tries)
 		case opened != 0 && failures >= rec.Scenario.Threshold && f.At >= opened+LimitCB:
 			f.Rule, f.Text = "BREAKER-9", "a refusal after the breaker has closed"
 		case failures < rec.Scenario.Threshold && voids > 0:
@@ -737,6 +750,11 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 	}
 	f.Text = unexplainedText + f.Text
 	return f, it.event
+}
+
+// never says that request i does not reach the upstream proxy.
+func (r *Record) never(i int64) bool {
+	return !slices.ContainsFunc(r.Events, func(e Event) bool { return e.Kind == EvToken && e.Num == i })
 }
 
 // asked returns the text of a KDC exchange.

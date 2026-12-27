@@ -216,6 +216,10 @@ var lives = []struct {
 		wait(LimitZ + 1500*ms).arrive(3).refused(3)},
 	{"an accepted proof does not count", "", life1("right", 3).tries(2).arrive(1).login("right", "accept").ask("tgs", "32").refused(1).
 		arrive(2).login("right", "accept").ask("tgs", "32").refused(2).wait(1200 * ms).arrive(3).success(3)},
+	{"accepted proofs count", "BREAKER-15", life1("right", 2).tries(2).arrive(1).login("right", "accept").ask("tgs", "32").refused(1).
+		arrive(2).login("right", "accept").ask("tgs", "32").refused(2).wait(LimitCB + 1500*ms).arrive(3).refused(3)},
+	{"a request waits for the refresh that it causes", "BREAKER-6", life1("right", 3).arrive(1).ends(12*time.Second).success(1).
+		wait(11200*ms-time.Second).arrive(2).ask("renew", "decline").ask("as", "error").wait(1500 * ms).served(2)},
 	{"a second CONNECT after a 407", "", life1("right", 3).arrive(1).login("right", "accept").ask("tgs", "service").denied(1).served(1)},
 	{"two 407", "", life1("right", 3).arrive(1).login("right", "accept").ask("tgs", "service").denied(1).denied(1).refused407(1)},
 	{"no second CONNECT", "BREAKER-16", life1("right", 3).arrive(1).login("right", "accept").ask("tgs", "service").denied(1).refused407(1)},

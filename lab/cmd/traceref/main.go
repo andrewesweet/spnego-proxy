@@ -88,7 +88,7 @@ var faults = map[string]string{
 	"keep-retired":       "BREAKER-7: sends a TGT again that the KDC has refused",
 	"unreached":          "BREAKER-8: does not count an attempt that reached no KDC",
 	"count-missing":      "BREAKER-8: a missing password is a failure",
-	"count-refusals":     "BREAKER-8: a refusal is a failure",
+	"count-refusals":     "BREAKER-8, 9: a refusal is a failure",
 	"old-service":        "BREAKER-10: keeps the old service ticket when a new one is granted",
 	"same-authenticator": "BREAKER-11: sends one token with every request",
 	"retry-after":        "BREAKER-13: answers with 503 and Retry-After, which is for the next major version",
