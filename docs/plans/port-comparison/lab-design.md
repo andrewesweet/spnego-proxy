@@ -39,6 +39,10 @@ CPU. Significance alone would give false winners, hence the margins below.
 **Emulated LAN.** `lab bench -rtt 500us` delays every packet on the private loopback by half of that,
 so client, proxy and upstream seem to sit on different machines. The delay timers run on the same
 vCPUs and cost CPU, so compare contestants within the profile and never across profiles.
+Keep S2 at 650 tunnels a second there: none of some 140,000 failed at that rate. At 1,500 and 3,000 a
+second the kernel resets about one new connection in 5,000 to 25,000, for every proxy. A packet capture
+shows the finished handshake and the first data in the same microsecond, and then a reset from a
+kernel that does not find the connection. The proxy rightly reports a lost upstream connection.
 
 Budgets are counted in guest vCPUs. WSL does not promise that a vCPU stays on one physical
 core, so no result here is a statement about cores.
