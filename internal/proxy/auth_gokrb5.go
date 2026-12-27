@@ -117,13 +117,13 @@ func readPasswordFile(passwordFile string, deadline time.Time) ([]byte, error) {
 		return nil, fmt.Errorf("password file %s has insecure permissions %04o; must not be accessible by group or others (e.g. 0600)", passwordFile, mode)
 	}
 
-	if !deadline.IsZero() && info.Mode()&os.ModeNamedPipe != 0 {
-		if err := f.SetReadDeadline(deadline); err != nil {
-			return nil, err
-		}
-	}
 	const maxPasswordFileSize = 4096
-	password, err := io.ReadAll(io.LimitReader(f, maxPasswordFileSize+1))
+	var password []byte
+	if !deadline.IsZero() && info.Mode()&os.ModeNamedPipe != 0 {
+		password, err = readPasswordPipe(f, deadline, maxPasswordFileSize+1)
+	} else {
+		password, err = io.ReadAll(io.LimitReader(f, maxPasswordFileSize+1))
+	}
 	if err != nil {
 		clear(password)
 		return nil, fmt.Errorf("failed to read password file: %w", err)
