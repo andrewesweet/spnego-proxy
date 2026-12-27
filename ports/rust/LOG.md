@@ -415,3 +415,14 @@ Only FEAT-AUTH-10 was NOT-COVERED. It needs macOS.
 With `-known none`, seeds 431 and 829 each gave 314 accepted tunnel scenarios
 and 116 accepted breaker scenarios. There were no rejections, undecided verdicts
 or tool errors. The change added no `unsafe`, FFI calls or C. We ran no races.
+
+### Contract v2.3.2 on the same host
+
+After merging `8ba2982`, we repeated the checks without changing the Rust code.
+All 234 wire demands passed. None were unmeasured. All 43 library cases passed,
+including `library-name-families-ready-direct` and `library-name-families-ready-upstream`
+under FEAT-RULE-57. Both exercise CONNECT with IPv4 and IPv6 ready at the same time.
+
+The toolchain, format, lint and test checks passed. Native checks passed 17 demands.
+Only FEAT-AUTH-10 remained NOT-COVERED. With `-known none` on seeds 431 and 829,
+the lab again accepted all 628 tunnel and 232 breaker scenarios without tool errors.
