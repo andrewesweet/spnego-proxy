@@ -206,6 +206,7 @@ var lives = []struct {
 	{"a message that no request has caused", "BREAKER-6", life1("right", 3).arrive(1).ends(12*time.Second).success(1).
 		wait(11200*ms).ask("renew", "renewed")},
 	{"a second proof after the first has met no answer", "BREAKER-4", life1("right", 3).arrive(1).ask("as", "25").asks("proof right 1").wait(1200*ms).ask("as", "25").ask("proof right 2", "error").refused(1)},
+	{"another login after an accepted proof", "BREAKER-6", life1("right", 3).arrive(1).login("right", "accept").ask("as", "25").ask("tgs", "service").served(1)},
 	{"proofs without an answer, and no further one", "", life1("right", 3).tries(2).lone(2).wait(1200 * ms).arrive(3).refused(3)},
 	{"proofs without an answer do not count", "BREAKER-15", life1("right", 3).tries(2).lone(2).wait(1200*ms).arrive(3).login("right", "accept")},
 	{"four proofs and a pause", "", life1("right", 3).tries(2).arrive(1).login("right", "error").refused(1).wait(50*ms).arrive(2).login("right", "error").refused(2).

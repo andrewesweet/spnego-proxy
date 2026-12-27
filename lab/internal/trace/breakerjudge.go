@@ -594,7 +594,7 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 				}
 			case "accept":
 				if e.Kind == EvSaid {
-					rejected, proofs = "", proofs-1
+					rejected, proofs, proved = "", proofs-1, 0
 				}
 			case "service":
 				if e.Kind == EvSaid {
