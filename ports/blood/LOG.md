@@ -451,3 +451,34 @@ At `f6ed61a` the port checks, all 234 wire demands and all 17 Linux
 native checks passed. FEAT-RULE-36 covered refresh on a challenged
 POST and the CONNECT retry. The new tokenless case was not yet in
 the lab. No new FFI calls, C or unsafe code.
+
+## A bad response body before the first write, 27 December 2026
+
+The session treated a queued final head as sent. A bare LF in the first
+chunk size made it close before the client got a single byte. Two new
+tests failed. One expected a 502. The other expected an earlier reply
+and a 103 to survive ahead of that 502.
+
+The session now records the byte offset where the final response starts.
+Until a write passes that offset, it can discard just that response and
+give 502 with `error=http_protocol_error`. HTTP-14 decides reuse from the
+request. Once even one final byte has gone out, the session still cuts
+the response without a last chunk. CONNECT refusals still follow TUNNEL-9.
+
+Session tests cover both routes and HTTP/1.0 and HTTP/1.1. They check a
+bare LF after a chunk size or the last chunk size, with and without an
+extension, and after chunk data. They also check a non-hex size, early EOF
+with chunks or Content-Length. A separate HTTP/1.1 test sends a bad
+trailer after a 103 and a partly written earlier response.
+
+On loopback in a private network namespace, all 24 replies with the head
+and malformed chunks in one write gave 502 with `http_protocol_error`.
+When the client read the 200 head first, all 28 replies, including four
+early ends, stopped without another status or a last chunk. All 14
+HTTP/1.0 connections in that group reset.
+
+With contract v2.3.3 (`59dd4c1`) and `LAB_NET` unset, the port checks,
+234 wire demands and 17 Linux native checks passed. This includes both
+new CONNECT agreements and the zero read and dial cases. FEAT-AUTH-10
+needs macOS. The v2.3.4 cases were not in this run. No new FFI calls,
+C or unsafe code. No performance work.
