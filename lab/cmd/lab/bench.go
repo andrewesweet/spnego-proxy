@@ -34,6 +34,7 @@ func runBench(args []string) int {
 	rateS2 := fs.Float64("rate-s2", 0, "S2 tunnels per second; 0 finds half the slowest capacity")
 	rtt := fs.Duration("rtt", 0, "emulated round trip between every pair of processes, e.g. 500us for a LAN")
 	workload := fs.String("workload", "", "JSON file that reshapes the scenarios (held-out variants)")
+	between := fs.String("between", "", "make this file before each block and wait until somebody has removed it, so that upkeep of the machine runs between measurements")
 	out := fs.String("out", "", "results directory (default lab/results/<time>)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -176,6 +177,7 @@ func runBench(args []string) int {
 		Scenarios:   scens,
 		Budget:      *budget,
 		Blocks:      *blocks,
+		Between:     *between,
 		Root:        root,
 		WorkDir:     *out,
 		Quick:       *quick,

@@ -3,6 +3,7 @@ package bench
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -359,6 +360,9 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 		for block, plan := range planBlocks(names, opts.Blocks, rng) {
 			order, mask := plan.Order, plan.Mask
 			for attempt := 0; ; attempt++ {
+				if err := handOver(ctx, opts.Between, handOverWait); err != nil {
+					return nil, err
+				}
 				rows := make([]Row, 0, len(order))
 				rerun, other, drops, freed, pressures := false, 0.0, int64(0), int64(0), int64(0)
 				for pos, name := range order {
@@ -425,6 +429,31 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 		RowsPath:   rowsPath,
 		Invalid:    invalid,
 	}, nil
+}
+
+const handOverWait = 2 * time.Minute
+
+// handOver makes the file and waits until somebody has removed it.
+func handOver(ctx context.Context, path string, limit time.Duration) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		return err
+	}
+	for end := time.Now().Add(limit); ; {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if time.Now().After(end) {
+			return fmt.Errorf("nobody removed %s within %s", path, limit)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 const (

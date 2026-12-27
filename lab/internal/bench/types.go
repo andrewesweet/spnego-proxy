@@ -26,6 +26,11 @@ type Options struct {
 	Budget      int // 1 or 2 vCPUs for the proxy
 	Blocks      int
 
+	// Between names a file that is made before each attempt at a block. The
+	// block starts when somebody outside has removed it, so that upkeep such
+	// as a cache trim runs between measurements. Empty is no pause.
+	Between string
+
 	Root         string // repository root; discovered when empty
 	WorkDir      string // results directory; default lab/results/<time>
 	LoadgenBin   string // built when empty
