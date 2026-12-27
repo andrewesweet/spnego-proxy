@@ -49,7 +49,7 @@ distinguishes those gaps from a check that asked for the wrong behaviour.
 | HTTP-13 | `g1-*`, `c4-2-*`, `b1-*`, `b2-*` | The terminal TRACE case requires the screened head. OPTIONS remains local at zero. Forwarding and sanitising a non-terminal request remain separate. |
 | HTTP-14 | `errors-*`, `a2-*`, `a3-*`, `b3-2-*`, `c8-*`, `d1-*`, `d4-*`, `d5-*`, `d7-*`, `e2-*`, `e4-*` to `e6-*`, `f2-*`, `i1-*`, `i2-*`, `j1-*`, `l1-*`, `l2-*`, `m1-*`, `m2-*`, `limits-4-*`, `limits-5-*`, `allowlist-2-*`, `noproxy-6-*`, `noproxy-7-*`, `guardian-*`, `structured-fields-proxy-status` and the credential refusals above | The reuse probe follows a complete persistent request. CONNECT refusals, unread content, earlier response bytes, address denial and shutdown require closure. Clarified the close announcement in FEAT-ALLOWLIST-2 and FEAT-ERRORS-16. Some older status and EOF checks, including `d5-connect-reject-closes`, cannot alone detect a missing Connection field. |
 
-## All 17 native demands
+## All 17 earlier native demands
 
 | Demands | Reading |
 | --- | --- |
@@ -68,6 +68,67 @@ Go examples for a single CONNECT after 407, three burst attempts, 502
 for every credential error, an empty port list and 400 on silence
 describe earlier behaviour. Passing those examples cannot establish
 the new wire outcomes.
+
+## Behaviour inherited from libraries
+
+This is a source reading of `baseline/go` with gokrb5 v8.4.4 and Go 1.26.
+It covers password mode, the upstream TLS client and TCP name lookup. The proposals
+below add no requirements. Only KDC discovery has a ruling here.
+
+### KDC discovery
+
+BREAKER-17 and FEAT-RULE-49 add a P1 native demand. The switch and
+the precedence of listed KDCs are product choices. [RFC 4120
+§7.2.2](https://www.rfc-editor.org/rfc/rfc4120.html#section-7.2.2)
+requires TCP support. [Section 7.2.3.2](https://www.rfc-editor.org/rfc/rfc4120.html#section-7.2.3.2)
+describes what the realm publishes. [RFC 2782](https://www.rfc-editor.org/rfc/rfc2782.html)
+requires the lowest reachable priority and recommends weighting ties.
+The script accepts either order within a tie. [MIT Kerberos 1.21.3,
+`place_srv_entry`](https://github.com/krb5/krb5/blob/krb5-1.21.3-final/src/lib/krb5/os/dnssrv.c#L73-L96)
+orders by priority alone.
+
+In the released Go code `dns_lookup_kdc` defaults to false. When true,
+`config/hosts.go` looks up the transport requested by `client/network.go`.
+A successful first exchange over UDP can therefore use only the UDP
+record. The lab's usual configuration lists a server and selects TCP.
+That setup cannot establish discovery behaviour.
+
+On Linux the Go manifest has no check for FEAT-RULE-49. The native
+runner reported `NOT-COVERED P1`. That is a gap in evidence. The scripted
+resolver belongs to each port.
+
+### Password mode
+
+The provider loads the file once in `internal/proxy/auth_gokrb5.go`,
+uses the supplied realm for the login and passes the same configuration
+to the client that asks for a service ticket. FEAT-CLI-21 and 23 cover
+the file and the login realm. The following paths are in gokrb5.
+
+| Behaviour and evidence | Proposal |
+| --- | --- |
+| `messages/KDCReq.go` builds AS and TGS requests with `default_tkt_enctypes` and `default_tgs_enctypes`. `config/krb5conf.go` also parses `permitted_enctypes`, but these two request lists do not come from it. | **Demand** respect for explicit ticket and service key type lists within the library's supported policy. Report an empty intersection. **Documented freedom** for library defaults. State whether the provider enforces `permitted_enctypes`. |
+| `messages/KDCRep.go` checks reply times against `clockskew` (default five minutes). FEAT-AUTH-7.native checks recovery after skew, without specifying how the setting affects acceptance. | **Demand** the configured tolerance for KDC replies. A site with synchronised clocks may deliberately tighten it. Keep the ticket end and breaker clocks separate. |
+| `client/TGSExchange.go` calls `spnRealm` in `client/session.go`. `ResolveRealm` checks the exact service host and then domain suffixes. Without a match the client uses its own realm. | **Demand** explicit `[domain_realm]` mappings for the proxy host. A site can have the login and service in different realms. **Documented freedom** for the libraries' referral mechanisms. |
+| `config/hosts.go` shuffles a realm's configured servers. `client/network.go` tries further addresses on transport failure. Picking one at startup loses failover. | **Demand** trying another listed KDC on connection failure within the same attempt and proof budget. **Not worth specifying** the shuffle or the delay per server. |
+| `messages/KDCReq.go` uses `ticket_lifetime`. For non-zero `renew_lifetime` the AS request overwrites the requested renewal time with 48 hours. The TGS request uses the configured interval. BREAKER-6 concerns the granted lifetime. | **Documented freedom** for requested lifetimes. State which options work. **Not worth specifying** the 48-hour overwrite. |
+| Password mode takes the login realm from `-realm`. In this path I found parsing but no use of `dns_lookup_realm`, `rdns` or `dns_canonicalize_hostname`. | **Not worth specifying** an unused switch. **Documented freedom** for additional library settings, subject to the existing SPN rules. |
+| The same request constructors set options including `forwardable`, `proxiable`, `canonicalize` and address inclusion. `client/network.go` uses `udp_preference_limit` to choose transport. | **Documented freedom** for supported options and transport preferences. A port can be TCP only. **Not worth specifying** packet size thresholds or library-specific parsing quirks. |
+
+### Upstream TLS and name lookup
+
+`internal/proxy/dial.go` builds the TLS configuration and sets the upstream
+host as the server name. FEAT-CLI-18 to 20, FEAT-TLS-1 and 2 and TUNNEL-6
+already cover the minimum version, flags, defaults, a name mismatch and
+error reporting. A rule about the error after rejection does not itself
+say which certificates to reject.
+
+| Behaviour and evidence | Proposal |
+| --- | --- |
+| `BuildTLSConfig` starts a fresh pool for `-upstream-ca`. An operator can restrict trust to a private bundle. | **Demand** that an explicit bundle replaces the default roots and accepts more than one CA. **Documented freedom** for the platform source of the default roots. |
+| [Go's TLS client](https://github.com/golang/go/blob/go1.26.0/src/crypto/tls/handshake_client.go#L1099-L1186) uses [X.509 verification](https://github.com/golang/go/blob/go1.26.0/src/crypto/x509/verify.go#L537-L624) for the chain, time and server use. `VerifyHostname` matches a DNS name or an IP address to the corresponding subject alternative name. A common name alone does not suffice. Go’s verifier performs no revocation check. TUNNEL-6 classifies a rejection if one occurs. | **Demand** a trusted chain valid for server use at the time, and the correct identity. Include an intermediate, a certificate for client use only, a DNS wildcard covering one label and an IP literal. **Documented freedom** for platform revocation policy. |
+| `crypto/tls/handshake_client.go` sends the DNS host in SNI and omits SNI for IP literals. Virtual hosts may present a different certificate without it. | **Demand** DNS SNI even when the certificate check is disabled, and no SNI for IP literals. **Not worth specifying** the TLS library's handshake layout. |
+| Both `dialUpstream` and `dialDirect` use [Go's TCP dialler](https://github.com/golang/go/blob/go1.26.0/src/net/dial.go#L655-L760). Resolution and attempts at several returned addresses share a timeout. A working second address or other address family can save the request. | **Demand** narrowing the address choice allowed by TUNNEL-6 and HTTP-6 to provide fallback after an immediate failure and a chance for the other family within the same deadline. **Not worth specifying** address order, parallelism or the exact head start. |
+| The Unix resolver in `net/dnsclient_unix.go` consults local host entries and can try search domains for short names. An absolute name ending in a dot avoids the search list. This is separate from matching `-noproxy` against the request host. | **Demand** support for local host entries, short names and absolute names through the configured resolver. Start with a successful `localhost` dial on each route. **Documented freedom** for native or built-in resolution, cache policy and local resolver order. |
 
 ## Controls
 

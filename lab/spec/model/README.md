@@ -10,7 +10,8 @@
 The breaker models start with requests that need a token. They have no state for an authenticated
 connection. In `lab trace` each GET starts a new client connection and asks for `Connection: close`.
 The tunnel models cover CONNECT only. The wire case `keepalive-2-open-breaker` checks BREAKER-10 (e)
-on a persistent connection.
+on a persistent connection. The models include the time and outcome of an attempt. They do
+not choose a KDC or inspect SRV queries. BREAKER-17 has a native demand, FEAT-RULE-49.
 
 Set `TLA2TOOLS` to the path of `tla2tools.jar` 1.7.4, and `JAVA` if `java` is not on the path. Each script
 compares every verdict with the wanted one and ends with 1 if one differs. Run them after any change to

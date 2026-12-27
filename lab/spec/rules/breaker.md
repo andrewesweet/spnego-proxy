@@ -376,6 +376,39 @@ minutes: the early end that "usable" allows can then cover the whole last sixth.
 fully never holds a usable TGT that is due, so its login can come with a service ticket that has ended
 too. A test sees a missing refresh only where the service ticket is clearly younger than its TGT.
 
+### BREAKER-17 The proxy finds the KDCs of the realm within the attempt
+
+> [RFC 4120 §7.2.2] Kerberos servers (KDCs) supporting IP transports MUST accept TCP requests
+
+> [RFC 4120 §7.2.3.2] The Service name for Kerberos is always "kerberos".
+
+> [RFC 2782 §Priority] A client MUST attempt to contact the target host with the lowest-numbered priority it can reach
+
+**Source:** RFC 4120 §§7.2.2 and 7.2.3.2, RFC 2782 and the product promise to honour the realm's
+KDC list and an explicit `dns_lookup_kdc` setting.
+**Level:** MUST, except for the SHOULD on weight.
+**Reading:** The proxy is a Kerberos client. RFC 4120 requires TCP support. It recommends discovery
+and requires deployments using SRV to publish both TCP and UDP records for a domain-style realm.
+It does not say when a client must consult DNS. The product gives the operator's KDC list precedence
+and makes the explicit switch binding. The service record supplies the port as well as the host.
+A lookup that takes longer than the attempt would strand callers (H3).
+**Rule:** Given an attempt that needs to locate a KDC, the proxy uses the KDCs listed for the realm
+in `krb5.conf` if there are any. It needs no SRV query then. With no listed KDC and
+`dns_lookup_kdc = true`, it asks for SRV records for `_kerberos._tcp.<REALM>` and uses the
+advertised ports. It MUST try the lowest numbered priority it can reach. Within one priority it
+SHOULD select by weight as in RFC 2782. A sole target of `.` means there is no service.
+With `dns_lookup_kdc = false` it sends no KDC SRV query.
+Discovery is part of the attempt. It never runs outside one (BREAKER-6 (a)) and ends by that
+attempt's limit `L` (BREAKER-3). Finding no KDC counts as a failure just like an unreachable KDC
+(BREAKER-8).
+**Freedom:** With the setting absent the port chooses the default and names it in its README.
+A port may use its library's choice among equal priorities. For example, MIT Kerberos orders by
+priority alone. It may also use UDP or a KDC proxy.
+**Broken by:** The operator enables discovery and lists no KDC. A proxy refuses every login
+without asking DNS. Or a resolver that never answers keeps an attempt alive past `L`.
+**Undecided:** A wire test cannot tell a cached answer from a missing lookup. The native check
+uses a scripted resolver and judges priority, never the order among equal priorities.
+
 ### BREAKER-7 A TGT that the KDC refuses is replaced
 
 > [RFC 4120 §7.5.9] KDC_ERR_TGT_REVOKED 20 TGT has been revoked

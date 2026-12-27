@@ -20,6 +20,11 @@ fault returned 503 and failed. Two extra controls outside the table
 answered the GET correctly. One added a Proxy-Authorization field,
 the other sent three KDC messages. Both failed for those reasons.
 
+The full run with 24 jobs alongside the model checks gave 2,184 right
+passes, 311 right failures and 13 unmeasured pairs after stalls. Rerunning
+just those pairs, at most four at once, gave the 13 expected failures.
+There were no wrong verdicts in either run.
+
 ## A second CONNECT and the ends of a TLS tunnel
 
 The referee used to expand its table against the coded cases alone.

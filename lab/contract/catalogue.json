@@ -4540,5 +4540,22 @@
  "needs_kdc": true,
  "priority": "P1",
  "go_deviates": "Reports a direct no-route failure as connection_refused instead of destination_ip_unroutable."
+ },
+ {
+  "id": "FEAT-RULE-49",
+  "gate": "native",
+  "kind": "feature",
+  "source": "lab/spec/rules/breaker.md BREAKER-17, BREAKER-3, BREAKER-6 (a), BREAKER-8, RFC 4120 §§7.2.2 and 7.2.3.2, RFC 2782",
+  "level": "MUST",
+  "statement": "Use the KDCs listed for the realm. Otherwise an explicit dns_lookup_kdc = true requires TCP SRV discovery and false forbids KDC SRV queries. Discovery belongs to the attempt and shares its deadline.",
+  "stimulus": "Use a scripted resolver and a clock. With no listed KDC and true, return SRV records out of order at three priorities, with different weights at one priority and non-default ports. Make the lowest priority number unreachable. Repeat with a sole dot target, no records and a resolver silent through L. Compare false with true. With true, list a KDC for the realm and offer a different one through DNS. Observe startup, the attempt and the time after it.",
+  "expect": "The listed KDC wins over DNS. With no list and true, query _kerberos._tcp.<REALM> and use the advertised port at the lowest reachable priority number. Do not judge the order within one priority. A sole dot or no records gives the same failure as an unreachable KDC. No KDC SRV query with false or outside an attempt. The silent lookup ends by L from admission. The port README states the default when the setting is absent.",
+  "go_tests": [],
+  "formal": null,
+  "blackbox": false,
+  "needs_kdc": false,
+  "priority": "P1",
+  "go_deviates": "The released Go library can complete a UDP exchange after looking up only the UDP record. Its SRV resolver has no deadline from the attempt.",
+  "why_not": "A scripted resolver and clock expose the query, the choice of server and the end of the lookup without changing the host resolver."
  }
 ]
