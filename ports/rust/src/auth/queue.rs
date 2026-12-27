@@ -1,27 +1,73 @@
 //! The thread that owns the credentials, and the queue in front of it.
 //!
 //! Kerberos calls block, and logins must be made one at a time. Giving the token source to one
-//! thread answers both: requests queue, and no lock is needed. A request that the current tickets
+//! thread answers both: requests join the same attempt. A request that the current tickets
 //! can answer does not go there at all.
 
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::sync::{Arc, PoisonError};
+use std::time::{Instant, SystemTime};
 
+#[cfg(feature = "loom")]
+use loom::sync::Mutex;
+#[cfg(not(feature = "loom"))]
+use std::sync::Mutex;
 use tokio::sync::oneshot;
 
 use super::{AuthError, Lent, TokenSource};
 use crate::sync::{mpsc, thread};
 
-type Reply = Box<dyn FnOnce(Result<String, AuthError>) + Send>;
-
-/// Asks for tokens. Clones share one queue.
-#[derive(Clone)]
-pub struct Tokens {
-    queue: mpsc::Sender<Reply>,
-    lent: Arc<Mutex<Option<Lent>>>,
+/// Which ticket authenticated a connection and whether that request already waited.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stamp {
+    generation: u64,
+    waited: bool,
 }
 
-/// The thread behind the queue. It ends when every [`Tokens`] is gone.
+impl Stamp {
+    pub fn reused(&mut self) {
+        self.waited = false;
+    }
+}
+
+type Answer = Result<(String, Stamp), AuthError>;
+type Reply = Box<dyn FnOnce(Answer) + Send>;
+
+#[derive(Default)]
+struct State {
+    ticket: Option<Lent>,
+    due: Option<SystemTime>,
+    generation: u64,
+    /// Some, even when empty, from admission through publication of the result.
+    waiters: Option<Vec<Reply>>,
+}
+
+impl State {
+    fn usable(&self) -> bool {
+        self.ticket
+            .as_ref()
+            .is_some_and(|t| t.lock().unwrap_or_else(PoisonError::into_inner).usable())
+    }
+
+    fn mint(&self) -> Result<String, AuthError> {
+        self.ticket
+            .as_ref()
+            .and_then(|t| t.lock().unwrap_or_else(PoisonError::into_inner).mint())
+            .ok_or_else(|| AuthError::Other("cannot make a token from the current ticket".into()))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Job {
+    Acquire,
+    Refresh { challenge: bool },
+}
+
+#[derive(Clone)]
+pub struct Tokens {
+    queue: mpsc::Sender<Job>,
+    state: Arc<Mutex<State>>,
+}
+
 pub struct Worker(thread::JoinHandle<Result<(), AuthError>>);
 
 fn stopped() -> AuthError {
@@ -30,30 +76,79 @@ fn stopped() -> AuthError {
 
 impl Tokens {
     pub async fn get(&self) -> Result<String, AuthError> {
-        if let Some(token) = self.mint() {
-            return Ok(token);
-        }
+        self.issue(None).await.map(|t| t.0)
+    }
+
+    pub async fn issue(&self, retry: Option<Stamp>) -> Answer {
         let (reply, answer) = oneshot::channel();
-        self.request(move |result| {
-            // The client may have left while its request was queued.
-            let _ = reply.send(result);
-        });
+        self.submit(
+            retry,
+            Some(Box::new(move |result| {
+                let _ = reply.send(result);
+            })),
+        );
         answer.await.unwrap_or_else(|_| Err(stopped()))
     }
 
-    /// Makes a token on this thread, if that needs no waiting.
-    fn mint(&self) -> Option<String> {
-        let lent = self.lent.lock().unwrap_or_else(PoisonError::into_inner);
-        let mint = lent.as_ref()?.upgrade()?;
-        drop(lent);
-        // The owner holds the lock for as long as it talks to the KDC.
-        mint.try_lock().ok()?.mint()
+    /// A plain request never waits after a challenge.
+    pub fn rejected(&self, stamp: Stamp) {
+        self.submit(Some(stamp), None);
     }
 
-    /// Queues a request, whose answer `reply` receives on the authentication thread.
     pub fn request(&self, reply: impl FnOnce(Result<String, AuthError>) + Send + 'static) {
-        if let Err(mpsc::SendError(reply)) = self.queue.send(Box::new(reply)) {
-            reply(Err(stopped()));
+        self.submit(
+            None,
+            Some(Box::new(move |result| reply(result.map(|t| t.0)))),
+        );
+    }
+
+    fn submit(&self, retry: Option<Stamp>, mut reply: Option<Reply>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let usable = state.usable();
+        let fresh = retry.is_some_and(|s| s.waited || s.generation != state.generation);
+        let must_wait = if usable {
+            retry.is_some() && !fresh
+        } else {
+            !retry.is_some_and(|s| s.waited)
+        };
+        let refresh = usable
+            && !fresh
+            && (retry.is_some() || state.due.is_some_and(|at| SystemTime::now() >= at));
+        if state.waiters.is_none() && (refresh || (!usable && must_wait && reply.is_some())) {
+            let job = if refresh {
+                Job::Refresh {
+                    challenge: retry.is_some(),
+                }
+            } else {
+                Job::Acquire
+            };
+            if self.queue.send(job).is_err() {
+                drop(state);
+                if let Some(reply) = reply {
+                    reply(Err(stopped()));
+                }
+                return;
+            }
+            state.waiters = Some(Vec::new());
+        }
+        if must_wait
+            && let Some(waiters) = &mut state.waiters
+            && let Some(done) = reply.take()
+        {
+            waiters.push(done);
+        }
+        if let Some(done) = reply {
+            let answer = state.mint().map(|token| {
+                (
+                    token,
+                    Stamp {
+                        generation: state.generation,
+                        waited: false,
+                    },
+                )
+            });
+            drop(state);
+            done(answer);
         }
     }
 }
@@ -71,43 +166,73 @@ where
     S: TokenSource,
     F: FnOnce() -> S + Send + 'static,
 {
-    let (sender, requests) = mpsc::channel::<Reply>();
-    let lent = Arc::new(Mutex::new(None));
-    let on_loan = Arc::clone(&lent);
+    let (sender, requests) = mpsc::channel::<Job>();
+    let state = Arc::new(Mutex::new(State::default()));
+    let shared = Arc::clone(&state);
+    let runtime = tokio::runtime::Handle::try_current().ok();
     let worker = thread::spawn(move || {
+        let _guard = runtime.as_ref().map(tokio::runtime::Handle::enter);
         let mut source = make();
         while let Some(event) = next(&requests, source.next_check()) {
-            match event {
-                Event::Request(reply) => {
-                    // Only a success closes the breaker, so nothing is on loan before the next.
-                    let set = |loan| *on_loan.lock().unwrap_or_else(PoisonError::into_inner) = loan;
-                    set(None);
-                    let result = source.token();
-                    if result.is_ok() {
-                        set(source.lend());
+            let Event::Request(job) = event else {
+                source.check();
+                continue;
+            };
+            let result = match job {
+                Job::Acquire => Some(source.token()),
+                Job::Refresh { challenge } => source.refresh(challenge),
+            };
+            let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            state.due = source.due();
+            state.ticket = source.lend();
+            if matches!(result, Some(Ok(_))) {
+                state.generation += 1;
+            }
+            let stamp = Stamp {
+                generation: state.generation,
+                waited: true,
+            };
+            let mut first = result.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+            let waiters = state.waiters.take().unwrap_or_default();
+            drop(state);
+            for reply in waiters {
+                let state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                let answer = if let Some(token) = first.take() {
+                    Ok(token)
+                } else if state.usable() {
+                    state.mint()
+                } else {
+                    match &result {
+                        Some(Err(error)) => Err(error.clone()),
+                        // A source without a ticket makes its tokens individually.
+                        Some(Ok(_)) if state.ticket.is_none() => source.token(),
+                        Some(Ok(_)) => state.mint(),
+                        None => Err(stopped()),
                     }
-                    reply(result);
-                }
-                Event::CheckDue => source.check(),
+                };
+                drop(state);
+                reply(answer.map(|token| (token, stamp)));
             }
         }
         source.close()
     });
-    let tokens = Tokens {
-        queue: sender,
-        lent,
-    };
-    (tokens, Worker(worker))
+    (
+        Tokens {
+            queue: sender,
+            state,
+        },
+        Worker(worker),
+    )
 }
 
 enum Event {
-    Request(Reply),
+    Request(Job),
     CheckDue,
 }
 
 /// Waits for a request, or for a check to fall due. `None` means nobody can ask any more.
 #[cfg(not(any(feature = "loom", feature = "shuttle")))]
-fn next(requests: &mpsc::Receiver<Reply>, check: Option<Instant>) -> Option<Event> {
+fn next(requests: &mpsc::Receiver<Job>, check: Option<Instant>) -> Option<Event> {
     let Some(due) = check else {
         return requests.recv().ok().map(Event::Request);
     };
@@ -125,6 +250,6 @@ fn next(requests: &mpsc::Receiver<Reply>, check: Option<Instant>) -> Option<Even
 
 /// Model checkers have no clock, so no check ever falls due.
 #[cfg(any(feature = "loom", feature = "shuttle"))]
-fn next(requests: &mpsc::Receiver<Reply>, _check: Option<Instant>) -> Option<Event> {
+fn next(requests: &mpsc::Receiver<Job>, _check: Option<Instant>) -> Option<Event> {
     requests.recv().ok().map(Event::Request)
 }

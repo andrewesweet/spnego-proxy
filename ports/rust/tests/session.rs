@@ -13,8 +13,8 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-const CREDENTIAL_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nKerberos credentials are expired or unavailable.\n\nSuggested action: Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status.\n";
-const NEGOTIATION_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nSPNEGO negotiation with the KDC failed.\n\nSuggested action: Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable.\n";
+const CREDENTIAL_BODY: &str = "spnego-proxy error: proxy_configuration_error\n\nKerberos credentials are expired or unavailable.\n\nSuggested action: Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status.\n";
+const NEGOTIATION_BODY: &str = "spnego-proxy error: proxy_configuration_error\n\nSPNEGO negotiation with the KDC failed.\n\nSuggested action: Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable.\n";
 const BREAKER_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nToken acquisition is temporarily disabled after repeated failures (circuit breaker open).\n\nSuggested action: The proxy will automatically retry after a cooldown period. Check Kerberos credentials and the KDC. Run 'klist' to verify ticket status.\n";
 const OTHER_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nThe proxy failed to acquire a SPNEGO authentication token.\n\nSuggested action: Check Kerberos credentials. Run 'klist' to verify a valid ticket exists, or 'kinit' to obtain a new one.\n";
 const REJECTED_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nThe upstream proxy rejected this proxy's Kerberos authentication.\n\nSuggested action: Check that this account may use the upstream proxy and that -spn names its Kerberos service. The upstream answered 407.\n";
@@ -34,17 +34,34 @@ async fn assert_auth_error_answers(error: AuthError, expected_body: &str) {
         .expect("send request");
 
     let response = read_response(&mut client).await;
-    assert_eq!(response.status(), 502);
-    assert_eq!(
-        response.header("Proxy-Status"),
-        Some("spnego-proxy; error=proxy_internal_error")
-    );
+    if expected_body.starts_with("spnego-proxy error: proxy_configuration_error") {
+        assert_eq!(response.status(), 500);
+        assert_eq!(
+            response.header("Proxy-Status"),
+            Some("spnego-proxy; error=proxy_configuration_error")
+        );
+        assert_eq!(response.header("Retry-After"), None);
+    } else {
+        assert_eq!(response.status(), 503);
+        assert_eq!(
+            response.header("Proxy-Status"),
+            Some("spnego-proxy; error=proxy_internal_error")
+        );
+        let retry = if expected_body == BREAKER_BODY {
+            "30"
+        } else {
+            "1"
+        };
+        assert_eq!(response.header("Retry-After"), Some(retry));
+    }
+    assert_eq!(response.header("Via"), None);
+    assert_eq!(response.header("Date"), None);
     let expected_length = expected_body.len().to_string();
     assert_eq!(
         response.header("Content-Length"),
         Some(expected_length.as_str())
     );
-    assert_eq!(response.header("Connection"), Some("close"));
+    assert_eq!(response.header("Connection"), None);
     assert_eq!(
         String::from_utf8(response.body).expect("error body is UTF-8"),
         expected_body
@@ -56,7 +73,7 @@ async fn assert_auth_error_answers(error: AuthError, expected_body: &str) {
 }
 
 #[tokio::test]
-async fn credential_auth_error_answers_502_with_fixed_body() {
+async fn credential_auth_error_answers_with_fixed_body() {
     assert_auth_error_answers(
         AuthError::Credential("KDC_ERR_PREAUTH_FAILED".into()),
         CREDENTIAL_BODY,
@@ -65,21 +82,37 @@ async fn credential_auth_error_answers_502_with_fixed_body() {
 }
 
 #[tokio::test]
-async fn negotiation_auth_error_answers_502_with_fixed_body() {
+async fn negotiation_auth_error_answers_with_fixed_body() {
     assert_auth_error_answers(
         AuthError::Negotiation("SPN mismatch".into()),
         NEGOTIATION_BODY,
     )
     .await;
+    assert_auth_error_answers(
+        AuthError::Temporary {
+            message: "KDC unavailable".into(),
+            negotiation: true,
+            until: Instant::now(),
+        },
+        &NEGOTIATION_BODY.replace("proxy_configuration_error", "proxy_internal_error"),
+    )
+    .await;
 }
 
 #[tokio::test]
-async fn breaker_open_auth_error_answers_502_with_fixed_body() {
-    assert_auth_error_answers(AuthError::BreakerOpen { threshold: 3 }, BREAKER_BODY).await;
+async fn breaker_open_auth_error_answers_with_fixed_body() {
+    assert_auth_error_answers(
+        AuthError::BreakerOpen {
+            threshold: 3,
+            until: Instant::now() + Duration::from_secs(30),
+        },
+        BREAKER_BODY,
+    )
+    .await;
 }
 
 #[tokio::test]
-async fn other_auth_error_answers_502_with_fixed_body() {
+async fn other_auth_error_answers_with_fixed_body() {
     assert_auth_error_answers(
         AuthError::Other("generic GSS-API failure".into()),
         OTHER_BODY,

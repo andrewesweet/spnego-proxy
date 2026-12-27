@@ -12,8 +12,8 @@ pub mod krb5;
 pub mod password;
 pub mod queue;
 
-use std::sync::{Mutex, Weak};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
 
 /// Why there is no token. The text goes to the log, never to the client.
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
@@ -25,7 +25,13 @@ pub enum AuthError {
     #[error(
         "circuit breaker open: token acquisition disabled after {threshold} consecutive failures"
     )]
-    BreakerOpen { threshold: u32 },
+    BreakerOpen { threshold: u32, until: Instant },
+    #[error("{message}")]
+    Temporary {
+        message: String,
+        negotiation: bool,
+        until: Instant,
+    },
     #[error("{0}")]
     Other(String),
 }
@@ -35,10 +41,13 @@ pub trait Mint: Send {
     /// `None` means that the owner of the tickets has to look at this: they are due for renewal,
     /// or something went wrong.
     fn mint(&mut self) -> Option<String>;
+    fn usable(&self) -> bool {
+        true
+    }
 }
 
-/// Tickets on loan. They are gone when their owner replaces or destroys them.
-pub type Lent = Weak<Mutex<dyn Mint>>;
+/// A ticket stays alive for the duration of a refresh, even if its TGT is replaced.
+pub type Lent = Arc<Mutex<dyn Mint>>;
 
 /// Something that makes base64 SPNEGO tokens.
 ///
@@ -49,6 +58,20 @@ pub trait TokenSource {
     /// Tickets that others may use until this source replaces them.
     fn lend(&self) -> Option<Lent> {
         None
+    }
+
+    /// A local refusal does not count as an attempt.
+    fn barred(&mut self, _now: Instant) -> Option<AuthError> {
+        None
+    }
+
+    fn due(&self) -> Option<SystemTime> {
+        None
+    }
+
+    /// None when a refresh cannot replace anything.
+    fn refresh(&mut self, _challenge: bool) -> Option<Result<String, AuthError>> {
+        Some(self.token())
     }
 
     /// When [`TokenSource::check`] next wants to run without a request asking for a token.

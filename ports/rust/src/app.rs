@@ -50,8 +50,17 @@ pub fn run(options: &Options) -> ExitCode {
         }
     };
     let cooldown = options.cb_timeout.limit().unwrap_or_default();
-    let (tokens, worker) =
-        queue::start(move || Breaker::new(PasswordSource::new(login, secret), threshold, cooldown));
+    let tries = u32::try_from(options.password_tries).expect("validated");
+    let pause = options.password_pause.limit().expect("validated");
+    let guard = runtime.enter();
+    let (tokens, worker) = queue::start(move || {
+        Breaker::new(
+            PasswordSource::with_limits(login, secret, tries, pause),
+            threshold,
+            cooldown,
+        )
+    });
+    drop(guard);
     let end = runtime.block_on(serve(options, tokens));
     let Some(drained) = end else {
         return ExitCode::FAILURE;

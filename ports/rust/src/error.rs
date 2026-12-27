@@ -13,7 +13,8 @@ pub enum ProxyError {
     TokenAcquisition,
     CredentialFailure,
     NegotiationFailure,
-    BreakerOpen,
+    BreakerOpen(std::time::Instant),
+    Temporary(bool, std::time::Instant),
     AuthenticationRejected,
     BadRequest,
     LoopDetected,
@@ -46,7 +47,10 @@ impl ProxyError {
             Self::RequestTimeout => (408, "Request Timeout"),
             Self::UriTooLong => (414, "URI Too Long"),
             Self::HeadersTooLarge => (431, "Request Header Fields Too Large"),
-            Self::Full => (503, "Service Unavailable"),
+            Self::CredentialFailure | Self::NegotiationFailure => (500, "Internal Server Error"),
+            Self::TokenAcquisition | Self::BreakerOpen(_) | Self::Temporary(..) | Self::Full => {
+                (503, "Service Unavailable")
+            }
             Self::ForbiddenPort | Self::ClientDenied => (403, "Forbidden"),
             _ => (502, "Bad Gateway"),
         }
@@ -59,10 +63,10 @@ impl ProxyError {
             Self::ConnectionRefused => "connection_refused",
             Self::ConnectionTerminated => "connection_terminated",
             Self::ResponseTimeout => "connection_read_timeout",
-            Self::TokenAcquisition
-            | Self::CredentialFailure
-            | Self::NegotiationFailure
-            | Self::BreakerOpen
+            Self::CredentialFailure | Self::NegotiationFailure => "proxy_configuration_error",
+            Self::Temporary(..)
+            | Self::TokenAcquisition
+            | Self::BreakerOpen(_)
             | Self::AuthenticationRejected => "proxy_internal_error",
             Self::Dns => "dns_error",
             Self::DnsTimeout => "dns_timeout",
@@ -106,15 +110,15 @@ impl ProxyError {
                 "The proxy failed to acquire a SPNEGO authentication token.",
                 "Check Kerberos credentials. Run 'klist' to verify a valid ticket exists, or 'kinit' to obtain a new one.",
             ),
-            Self::CredentialFailure => (
+            Self::Temporary(false, _) | Self::CredentialFailure => (
                 "Kerberos credentials are expired or unavailable.",
                 "Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status.",
             ),
-            Self::NegotiationFailure => (
+            Self::Temporary(true, _) | Self::NegotiationFailure => (
                 "SPNEGO negotiation with the KDC failed.",
                 "Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable.",
             ),
-            Self::BreakerOpen => (
+            Self::BreakerOpen(_) => (
                 "Token acquisition is temporarily disabled after repeated failures (circuit breaker open).",
                 "The proxy will automatically retry after a cooldown period. Check Kerberos credentials and the KDC. Run 'klist' to verify ticket status.",
             ),
@@ -212,7 +216,19 @@ impl ProxyError {
         {
             body = body.replace("upstream proxy", "target");
         }
+        if self == Self::Full {
+            body.clear();
+        }
         let connection = if keep { "" } else { "Connection: close\r\n" };
+        let retry = match self {
+            Self::Temporary(_, until) | Self::BreakerOpen(until) => {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                let seconds = (left.as_secs() + u64::from(left.subsec_nanos() > 0)).max(1);
+                format!("Retry-After: {seconds}\r\n")
+            }
+            Self::TokenAcquisition => "Retry-After: 1\r\n".into(),
+            _ => String::new(),
+        };
         let detail = if self == Self::AuthenticationRejected {
             "; received-status=407"
         } else {
@@ -221,7 +237,7 @@ impl ProxyError {
         format!(
             "HTTP/1.1 {code} {reason}\r\n\
              Content-Length: {}\r\n\
-             {connection}\
+             {connection}{retry}\
              Content-Type: text/plain; charset=utf-8\r\n\
              Proxy-Status: spnego-proxy; error={token}{detail}\r\n\r\n{}",
             body.len(),
@@ -245,7 +261,10 @@ impl From<&AuthError> for ProxyError {
         match error {
             AuthError::Credential(_) => Self::CredentialFailure,
             AuthError::Negotiation(_) => Self::NegotiationFailure,
-            AuthError::BreakerOpen { .. } => Self::BreakerOpen,
+            AuthError::BreakerOpen { until, .. } => Self::BreakerOpen(*until),
+            AuthError::Temporary {
+                negotiation, until, ..
+            } => Self::Temporary(*negotiation, *until),
             AuthError::Other(_) => Self::TokenAcquisition,
         }
     }
@@ -254,47 +273,6 @@ impl From<&AuthError> for ProxyError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn auth_errors_map_to_distinct_502_bodies() {
-        let cases = [
-            (
-                AuthError::Other("x".into()),
-                "failed to acquire a SPNEGO authentication token",
-                225,
-            ),
-            (
-                AuthError::Credential("x".into()),
-                "Kerberos credentials are expired or unavailable",
-                221,
-            ),
-            (
-                AuthError::Negotiation("x".into()),
-                "SPNEGO negotiation with the KDC failed",
-                209,
-            ),
-            (
-                AuthError::BreakerOpen { threshold: 3 },
-                "Token acquisition is temporarily disabled",
-                288,
-            ),
-        ];
-        for (error, message, length) in cases {
-            let response = ProxyError::from(&error).response(true);
-            let (head, body) = response.split_once("\r\n\r\n").unwrap();
-            assert!(head.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{head}");
-            assert!(
-                head.ends_with("\r\nProxy-Status: spnego-proxy; error=proxy_internal_error"),
-                "{head}"
-            );
-            assert!(
-                head.contains(&format!("\r\nContent-Length: {length}\r\n")),
-                "{head}"
-            );
-            assert_eq!(body.len(), length);
-            assert!(body.contains(message), "{body}");
-        }
-    }
 
     #[test]
     fn an_answer_to_head_has_the_length_but_no_body() {

@@ -27,12 +27,12 @@
   ],
   "native": {
     "FEAT-AUTH-2.native": {
-      "run": "cargo test --locked --test session -- --exact credential_auth_error_answers_502_with_fixed_body negotiation_auth_error_answers_502_with_fixed_body breaker_open_auth_error_answers_502_with_fixed_body other_auth_error_answers_502_with_fixed_body",
+      "run": "cargo test --locked --test session -- --exact credential_auth_error_answers_with_fixed_body negotiation_auth_error_answers_with_fixed_body breaker_open_auth_error_answers_with_fixed_body other_auth_error_answers_with_fixed_body",
       "expect": [
-        "test credential_auth_error_answers_502_with_fixed_body ... ok",
-        "test negotiation_auth_error_answers_502_with_fixed_body ... ok",
-        "test breaker_open_auth_error_answers_502_with_fixed_body ... ok",
-        "test other_auth_error_answers_502_with_fixed_body ... ok"
+        "test credential_auth_error_answers_with_fixed_body ... ok",
+        "test negotiation_auth_error_answers_with_fixed_body ... ok",
+        "test breaker_open_auth_error_answers_with_fixed_body ... ok",
+        "test other_auth_error_answers_with_fixed_body ... ok"
       ]
     },
     "FEAT-AUTH-3.native": {
@@ -62,10 +62,10 @@
       ]
     },
     "FEAT-BREAKER-3.native": {
-      "run": "cargo test --locked --test login -- --exact fifty_concurrent_requests_through_the_queue_stop_at_the_breaker_threshold when_the_source_has_recovered_every_caller_succeeds_one_at_a_time after_the_cooldown_exactly_one_probe_is_made_and_its_failure_reopens && cargo test --locked --release --features loom --test loom -- --exact a_burst_stops_at_the_threshold_and_everyone_gets_an_answer",
+      "run": "cargo test --locked --test login -- --exact a_delayed_failure_is_shared_by_every_waiting_caller a_delayed_half_open_success_gives_every_caller_a_distinct_minted_token after_the_cooldown_exactly_one_probe_is_made_and_its_failure_reopens && cargo test --locked --release --features loom --test loom -- --exact a_burst_stops_at_the_threshold_and_everyone_gets_an_answer",
       "expect": [
-        "test fifty_concurrent_requests_through_the_queue_stop_at_the_breaker_threshold ... ok",
-        "test when_the_source_has_recovered_every_caller_succeeds_one_at_a_time ... ok",
+        "test a_delayed_failure_is_shared_by_every_waiting_caller ... ok",
+        "test a_delayed_half_open_success_gives_every_caller_a_distinct_minted_token ... ok",
         "test after_the_cooldown_exactly_one_probe_is_made_and_its_failure_reopens ... ok",
         "test result: ok. 1 passed"
       ]
@@ -148,9 +148,9 @@
       ]
     },
     "FEAT-ERRORS-4": {
-      "run": "cargo test --locked --test session -- --exact other_auth_error_answers_502_with_fixed_body",
+      "run": "cargo test --locked --test session -- --exact other_auth_error_answers_with_fixed_body",
       "expect": [
-        "test other_auth_error_answers_502_with_fixed_body ... ok"
+        "test other_auth_error_answers_with_fixed_body ... ok"
       ]
     },
     "STD-N1": {
