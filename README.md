@@ -63,14 +63,15 @@ For development setup including formatting, linting, and testing, see
 
 ## Usage
 
-### macOS (GSS-API mode — passwordless)
+### macOS (GSS-API mode, passwordless)
 
 On macOS, `spnego-proxy` uses the native GSS-API framework (Heimdal) to
-acquire SPNEGO tokens from the default Kerberos credential cache. This
-works with tickets obtained via `kinit` or the macOS Kerberos SSO
-extension automatically.
+acquire SPNEGO tokens from the default Kerberos credential cache. This works
+with tickets obtained through `kinit` or the macOS Kerberos SSO extension.
+The proxy first checks credentials when a request needs a token. A missing
+ticket therefore shows up on that request. Startup makes no KDC request.
 
-Only two flags are required:
+For example, to listen on port 3128, run the following commands.
 
 ```bash
 # Ensure you have a valid Kerberos ticket
@@ -88,13 +89,14 @@ curl -x http://127.0.0.1:3128 https://example.com
 
 Optional flags for macOS GSS-API mode:
 
-- `-spn` — Override the service principal name (default: `HTTP@<proxy-hostname>`)
-- `-debug` — Enable debug logging
+- `-spn` sets the service principal name. The default is derived from the
+  upstream proxy host as `HTTP@<proxy-host>`.
+- `-debug` enables debug logging.
 
-### Linux/Windows (password-based mode)
+### Linux and Windows (password-based mode)
 
-On non-macOS platforms, or when `-user` is specified on macOS, the proxy
-uses the pure-Go `gokrb5` library with password-based authentication.
+On non-macOS platforms, or when `-user` is specified on macOS, the proxy uses
+the pure-Go `gokrb5` library with password-based authentication.
 
 Required flags:
 
@@ -108,30 +110,10 @@ Required flags:
     -password-file /path/to/password
 ```
 
-All flags:
-
-| Flag | Description | Required |
-| ---- | ----------- | -------- |
-| `-addr` | Listen address (default: `127.0.0.1:8080`) | No |
-| `-proxy` | Upstream proxy address | Yes |
-| `-spn` | Service principal name (default: `HTTP@<proxy-host>` on macOS, `HTTP/<proxy-host>` on Linux) | No |
-| `-debug` | Enable debug logging | No |
-| `-config` | Kerberos config file path | Password mode only |
-| `-user` | Kerberos username (triggers password-based auth on macOS) | Password mode only |
-| `-realm` | Kerberos realm | Password mode only |
-| `-password-file` | Path to password file (prompts if omitted); see [Password handling](#password-handling) and [Kerberos account lockout protection](#kerberos-account-lockout-protection) | No |
-| `-response-timeout` | Longest wait for the next bytes of a response; `0` disables it (default: `5m`); see [Response timeout](#response-timeout) | No |
-| `-cb-threshold` | Consecutive token acquisition failures before the circuit breaker opens; 1–4294967295 (default: `3`) | No |
-| `-cb-timeout` | Circuit breaker cooldown; must be greater than zero (default: `30s`) | No |
-
-The circuit-breaker limits apply to both authentication modes. The proxy
-validates them before creating the token provider. Validation errors print
-an error and usage to stderr and exit with status 1.
-
 ### macOS with explicit password
 
-If you provide `-user` on macOS, the proxy will use the `gokrb5`
-password-based path instead of the native GSS-API:
+When `-user` is provided on macOS, the proxy uses the `gokrb5`
+password-based path:
 
 ```bash
 ./spnego-proxy \
@@ -143,20 +125,61 @@ password-based path instead of the native GSS-API:
     -password-file /path/to/password
 ```
 
+### Flags
+
+| Flag | Default | Description |
+| ---- | ------- | ----------- |
+| `-addr` | `127.0.0.1:8080` | Listen address. |
+| `-proxy` | none | Upstream proxy address. Required. |
+| `-spn` | derived from `-proxy` | Service principal name. `HTTP@<proxy-host>` on macOS and `HTTP/<proxy-host>` on Linux and Windows by default. |
+| `-debug` | `false` | Enable debug logging. |
+| `-config` | none | Kerberos configuration file path for password mode. |
+| `-user` | none | Kerberos user name. Setting it selects password mode, including on macOS. |
+| `-realm` | none | Kerberos realm for password mode. |
+| `-password-file` | none | Password file path. The proxy prompts when omitted. See [Password handling](#password-handling) and [Kerberos account lockout protection](#kerberos-account-lockout-protection). |
+| `-password-tries` | `4` | Maximum unconfirmed password proofs before a pause. Range 0 to 4294967295. `0` disables the pause. |
+| `-password-pause` | `17m` | Wait after the proof limit is reached. Must be greater than zero. |
+| `-cb-threshold` | `3` | Consecutive credential acquisition failures before the breaker opens. Range 1 to 4294967295. |
+| `-cb-timeout` | `30s` | Time the breaker stays open and minimum wait after each refresh. Must be greater than zero. |
+| `-dial-timeout` | `30s` | Limit for one connection attempt, covering name lookup, TCP and TLS together. `0` disables it. |
+| `-read-timeout` | `30s` | Time to receive a client request head. `0` disables it. |
+| `-response-timeout` | `5m` | Limit for the next bytes of a response from the upstream proxy or a direct target. `0` disables it. See [Response timeout](#response-timeout). |
+| `-tunnel-setup-timeout` | `10m` | Limit from CONNECT admission to its outcome. `0` disables it. See [Tunnel setup timeout](#tunnel-setup-timeout). |
+| `-idle-timeout` | `5m` | Idle limit and blocked write limit for an open CONNECT tunnel. `0` disables it. See [Idle tunnel timeout](#idle-tunnel-timeout). |
+| `-keepalive` | `30s` | TCP keep-alive period on both tunnel connections. `0` disables it. With the default, a dead peer is noticed after about five minutes. |
+| `-drain-timeout` | `30s` | Time after SIGINT or SIGTERM before the process ends. `0` ends the process at the signal. See [Shutdown](#shutdown). |
+| `-max-conns` | `512` | Maximum client connections served at once. `0` or less means no limit. See [Connection limits](#connection-limits). |
+| `-connect-ports` | `443` | Comma-separated ports allowed for CONNECT tunnels. An explicit `*` allows all valid ports. An empty value exits with status 1. |
+| `-allowed-ips` | empty | Comma-separated allowed client IP addresses or CIDR ranges. Empty means all addresses. A non-loopback listener with an empty list logs one startup WARN line. |
+| `-noproxy` | empty | Comma-separated hosts, domains, IP addresses or CIDR ranges that bypass the upstream proxy. Also reads `NO_PROXY` and `no_proxy`. Supports `*.domain`, `.domain` and `*`. |
+| `-forwarded` | `false` | Append an RFC 7239 `Forwarded` entry with an obfuscated client identifier. Earlier entries remain in order. |
+| `-x-forwarded-for` | `false` | Send one `X-Forwarded-Proto: http`, one `X-Forwarded-Host` with the request target host and port, and append the client address to `X-Forwarded-For`. |
+| `-upstream-tls` | `false` | Use TLS for the upstream proxy connection. |
+| `-upstream-ca` | none | CA certificate file for upstream TLS verification. |
+| `-upstream-tls-insecure` | `false` | Skip upstream TLS certificate verification. |
+| `-version` | `false` | Print version information and exit. |
+
+Negative durations, an empty port list or a limit outside its range stop
+startup with status 1. Unknown flags or invalid flag syntax exit with status 2.
+
 ### HTTP connection reuse and shutdown
+
+The proxy accepts one empty line before a request and requires CRLF in
+request heads. The 1 MiB limit counts the request line, fields and final
+CRLF. A longer request line gets 414 and a longer head gets 431. A request
+with both `Transfer-Encoding` and `Content-Length` gets 400.
 
 HTTP/1.1 client connections can carry successive requests, including after
 responses with bodies. HTTP/1.0 connections close after each response.
-The current release closes after a local error.
 
-In the next major version a local error keeps the HTTP/1.1 connection
-open if the proxy has admitted the client, read a valid non-CONNECT
+A local error keeps the HTTP/1.1 connection open if the proxy has
+admitted the client, read a valid non-CONNECT
 request in full, sent no response bytes for it (even a 1xx), received
-no `close` option and is still serving. It need not finish reading a
-body to allow reuse. The usual read timeout and `-max-conns` still apply.
+no `close` option and is still serving. The proxy never drains a body just
+to allow reuse. The usual read timeout and `-max-conns` still apply.
 Otherwise it sends `Connection: close` and closes. This includes a bad or
 incomplete request, any CONNECT refusal, an address denial and a full
-proxy. Silence between requests closes the connection without an answer.
+proxy. Silence before a request closes the connection without an answer.
 A partial head at the deadline gets 408. See [HTTP-14](lab/spec/rules/http.md#http-14-reuse-the-client-connection-after-a-local-error).
 
 An HTTP/1.1 request, `CONNECT` included, needs exactly one valid `Host` field.
@@ -174,9 +197,9 @@ HTTP keep-alive connections immediately. Requests in flight can finish within
 `-drain-timeout`. Shutdown stops request admission while existing exchanges drain, so
 requests read after shutdown starts are not routed, including requests buffered
 on the client connection. A connection that is already sending a response ends
-after it: the response carries `Connection: close` when its header is serialized
+after it: the response carries `Connection: close` when its header is serialised
 after shutdown starts, and a response already past that check may still be
-serialized in full.
+serialised in full.
 
 ## Standards compliance
 
@@ -197,7 +220,7 @@ serialized in full.
 - **Informational responses:** See [interim response handling](docs/http-proxy-standards-requirements.md#f2-interim-responses)
   for the HTTP version rules on upstream and `-noproxy` routes.
 
-### Forwarding and TRACE in the next major version
+### Forwarding and TRACE
 
 On the upstream route, `-x-forwarded-for` still appends the client address.
 It replaces **all** X-Forwarded-Proto and X-Forwarded-Host lines with
@@ -219,16 +242,15 @@ visible, even when they repeat a value from an omitted field.
 
 ### Malformed responses
 
-The next major version accepts LF alone as a line ending in interim and
-final response heads on both routes, including CONNECT. The proxy sends
+The proxy accepts LF alone as a line ending in interim and final
+response heads on both routes, including CONNECT. The proxy sends
 CRLF to clients. Request heads require CRLF. Chunk framing is unchanged.
 
-A response the proxy cannot relay safely becomes a `502` with
-`error=http_protocol_error`: one that is not valid HTTP, one with an invalid
-or conflicting `Content-Length`, one with a forbidden octet in a header field,
-an HTTP/1.0 response with `Transfer-Encoding`, or a `101 Switching Protocols`,
-which the proxy never asks for. This holds for the upstream proxy and for `-noproxy` targets, and
-nothing of the malformed response reaches the client.
+Invalid HTTP, forbidden octets in a field, an invalid or conflicting
+`Content-Length`, an HTTP/1.0 response with `Transfer-Encoding` and a
+`101 Switching Protocols` all lead to 502 with `error=http_protocol_error`
+on either route. The proxy ignores `Content-Length` on a 2xx to CONNECT,
+even if the value is invalid.
 
 A server that closes the connection without answering gives
 `error=connection_terminated` instead.
@@ -241,28 +263,59 @@ without `Date` gets one with the time of receipt.
 
 The project uses Go build tags to separate platform-specific authentication:
 
-- `main.go` — Shared proxy logic, `TokenProvider` interface, CLI flags
-- `auth_gss_darwin.go` — macOS: CGO-based GSS-API token acquisition
-- `gss_darwin.c` / `gss_darwin.h` — C helpers for GSS-API calls
-- `auth_gokrb5.go` — Pure-Go gokrb5 password-based auth (all platforms)
-- `auth_notdarwin.go` — Non-macOS: returns error when native GSS is unavailable
+- `main.go` handles startup, listener warnings and shutdown.
+- `cli.go` defines the flags, validation and configuration wiring.
+- `internal/proxy` contains request handling, forwarding, tunnels, limits and
+  authentication providers.
+- `auth_gss_darwin.go` handles macOS CGO-based GSS-API token acquisition.
+- `gss_darwin.c` and `gss_darwin.h` contain C helpers for GSS-API calls.
+- `auth_gokrb5.go` handles pure-Go `gokrb5` password authentication on all
+  platforms.
+- `auth_notdarwin.go` handles platforms without native GSS-API support.
 
 ## Security considerations
 
 ### Deployment model
 
-This proxy is designed to run as a per-user localhost tool, similar to
+This proxy is designed as a per-user localhost tool, similar to
 [cntlm](https://cntlm.sourceforge.net/) and
-[px-proxy](https://github.com/genotrance/px). It accepts connections
-from any process that can reach its listener (default `127.0.0.1:8080`).
-When binding to a non-loopback address, use `-allowed-ips` to restrict
-access.
+[px-proxy](https://github.com/genotrance/px). It accepts connections from any
+process that can reach its listener (default `127.0.0.1:8080`). When binding
+to a non-loopback address, use `-allowed-ips` to restrict access. A client
+outside a configured allowlist gets 403 `http_request_denied`. A non-loopback
+listener with an empty `-allowed-ips` logs one startup WARN and continues
+serving.
 
 ### CONNECT tunneling
 
 CONNECT tunnels are restricted to port 443 by default. Use
-`-connect-ports` with a comma-separated list to allow additional ports,
-or `-connect-ports '*'` to allow all ports.
+`-connect-ports` with a comma-separated list to allow other ports, or
+`-connect-ports '*'` to allow all valid ports. An empty list stops startup.
+A CONNECT target must be `host:port` with a port value from 1 to 65535. A
+CONNECT with `Transfer-Encoding` or declared content is refused. A refusal is
+the last thing on that client connection, and the proxy processes no later
+request on it.
+
+### Tunnel setup timeout
+
+The proxy starts a single `-tunnel-setup-timeout` (default 10 minutes) when it
+admits a valid CONNECT. This covers authentication, DNS, TCP, TLS, the
+upstream request, interim answers and any retry. A 407 on CONNECT causes
+one retry on a new connection with a fresh token if a ticket is available.
+A second 407 becomes 502 with `received-status=407`. Other methods get that
+502 immediately and are never replayed.
+
+The first timeout wins. Each connection attempt has one `-dial-timeout`
+(default 30 seconds) for DNS, TCP and TLS together. When setup expires
+the client gets 504. The `Proxy-Status` error identifies the unfinished step.
+
+| Step | Error |
+| --- | --- |
+| Obtaining a token | `proxy_internal_error` |
+| Looking up a name | `dns_timeout` |
+| Connecting or negotiating TLS | `connection_timeout` |
+| Sending CONNECT | `connection_write_timeout` |
+| Waiting for the answer | `http_response_timeout` |
 
 ### Idle tunnel timeout
 
@@ -284,6 +337,41 @@ If this prevents the kernel from accepting more bytes for longer than
 `-idle-timeout`, the proxy treats it as inactivity and closes the tunnel,
 even if the remote application continues reading.
 
+With plain TCP or TLS 1.3 to the upstream, either side can finish sending
+while the other keeps sending. With **TLS 1.2** the target never learns
+that the client finished sending. A target waiting for that signal can
+stall until the idle limit. Ending the download ends the upload too. Data
+the target has yet to receive is lost and the client sees a normal end.
+
+The default `-keepalive 30s` requests a probe on each TCP connection after
+30 seconds of silence, then every 30 seconds. Nine unanswered probes detect
+a dead peer in about five minutes where the OS supports these settings.
+Each established tunnel logs its target, client, upstream if used, bytes
+sent each way and the reason it closed.
+
+### Connection limits
+
+`-max-conns` defaults to 512. A client counts from admission until close,
+including idle HTTP connections, CONNECT setup, half-closed tunnels and
+final drains. Upstream, target and KDC connections are separate. Zero or
+less removes the limit.
+
+Up to 64 extra clients each hold a descriptor while waiting or being
+refused. Each gets a place within three seconds or a 503 with
+`Connection: close`. With more than 64 waiting, clients in the listen
+queue can wait longer. The request deadline starts on admission.
+
+The proxy holds at most 1 MiB per direction for tunnel or refusal data,
+excluding headers and socket buffers. A final drain lasts at most five
+seconds. At that limit the receiver can lose both held bytes and bytes
+accepted by TCP but still unacknowledged.
+
+### Shutdown
+
+`-drain-timeout` defaults to 30 seconds. When it expires the proxy cuts
+remaining connections, including tunnels in their final drain.
+**`-drain-timeout 0` ends the process at the signal.**
+
 ### Response timeout
 
 `-response-timeout` (default `5m`, `0` disables it) limits how long the proxy
@@ -300,76 +388,113 @@ sees an incomplete message. An established tunnel is governed by
 
 ### Upstream TLS
 
-By default, proxy-to-upstream connections use plain TCP (matching cntlm
-and px-proxy behavior). Use `-upstream-tls` to encrypt the upstream
+By default, proxy-to-upstream connections use plain TCP. Use `-upstream-tls` to encrypt the upstream
 link. A custom CA can be provided with `-upstream-ca`.
 
 ### Kerberos configuration
 
-- Ensure `krb5.conf` is read-only and owned by root or the service
-  account.
-- Be aware that `KRB5_CONFIG` and `KRB5CCNAME` environment variables
-  affect authentication behavior.
-- Run the proxy in an environment where unauthorized modification of
-  these files and variables is not possible.
+- Ensure `krb5.conf` is read-only and owned by root or the service account.
+- `KRB5_CONFIG` and `KRB5CCNAME` environment variables affect authentication
+  behaviour.
+- Run the proxy in an environment where unauthorised modification of these
+  files and variables is not possible.
 
 ### Password handling
 
-When using password-based authentication (`-user` flag), the proxy builds
-a temporary Kerberos client for each password login and destroys it before
-token acquisition returns. For ticket reuse and login timing, see
+With password-based authentication (`-user`), the proxy builds a temporary
+Kerberos client for each password login and destroys it before token
+acquisition returns. For ticket reuse and login timing, see
 [Kerberos account lockout protection](#kerberos-account-lockout-protection).
-Go cannot reliably scrub string-backed memory, so the
-library's password string may remain in memory after the request.
+Go cannot reliably scrub string-backed memory, so the library's password
+string may remain in memory after the request.
 
 The proxy refuses a password file of more than 4096 bytes, line ending
 included, and exits at startup.
 
-With `-password-file`, the file is re-read before each password login and the
-copy read at start-up is zeroed
-immediately; a corrected password therefore takes effect without a
-restart, and the file must stay readable with the required permissions
-(0600, or 0400) while the proxy runs. A password typed at the terminal (no `-password-file`) has no
-file to re-read, so the proxy keeps one copy in memory for the lifetime
-of the process. Use a keytab in environments where this is a concern.
+With `-password-file`, the proxy re-reads the file before each password proof
+and before starting a login. A corrected password therefore
+takes effect without a restart. The file must stay readable with the required
+permissions (0600 or 0400) while the proxy runs. The copy read at start-up is
+zeroed immediately. Trailing CR and LF characters are stripped before
+comparison and use. A password typed at the terminal when `-password-file` is
+omitted has no file to re-read, so the proxy keeps one copy in memory for the
+lifetime of the process. Use the macOS credential cache where available to avoid storing a password.
 
 ### Kerberos account lockout protection
 
-A wrong or stale password can make the proxy send failed logins to the
-KDC, and enough of them can lock the directory account. Three rules bound
-that:
+Password mode requires a KDC reachable over TCP. The first login request
+has no password proof. If challenged, the proxy reads the password again
+and sends one proof, even if the reply is lost. Each request that needs a
+ticket joins the current attempt or starts one. The attempt has 30 seconds
+in total and continues if a client leaves. No request means no KDC traffic.
 
-- **Serialised attempts.** Token acquisition is serialised, so a burst of
-  concurrent client requests cannot send more logins than `-cb-threshold`
-  (default 3) before the circuit breaker opens. While the circuit is open
-  no login is attempted; after `-cb-timeout` (default 30s) a single probe
-  is allowed. Concurrent callers wait for the preceding result, including
-  during the probe.
-- **Every login is counted.** The proxy never lets the Kerberos library
-  renew a ticket with the password in the background. A password exchange
-  runs inside the request path only when no usable TGT is cached; it hands
-  the ticket to a client with no password, which is kept and reused until
-  5/6 of the TGT's lifetime has passed. That client starts no renewal
-  goroutine, so a login can only happen inside the request path, where the
-  circuit breaker counts it. A login that fails is therefore counted, and
-  no login happens without client traffic. The alternative, letting the
-  library renew tickets with the password in the background, is what
-  allowed failed logins to escape the breaker.
-- **A rejected password stops logins.** When the KDC returns
-  `KDC_ERR_PREAUTH_FAILED` for the configured password, the proxy sends no
-  further logins until the password value in the file changes.
-  Trailing CR/LF characters are stripped
-  before comparing passwords. It re-reads the file on each refused
-  attempt and every 5 minutes while rejected. It warns immediately, then
-  every 5 minutes while the rejection stands, including without client
-  traffic or while the circuit breaker is open. The warnings stop when the
-  effective password changes or the proxy shuts down. Logins resume on
-  their own when the effective password differs.
-  Re-saving the same password or adding or removing trailing CR/LF characters
-  does not allow a retry. A password typed at the terminal cannot change, so
-  logins stay refused until the proxy restarts.
-  Other acquisition failures, such as clock skew, count toward the circuit
-  breaker but do not require a password change before retrying.
+After three failed attempts (`-cb-threshold`), the breaker opens for 30
+seconds (`-cb-timeout`). The next attempt after that interval is a probe.
+Success clears the failure count. A failed probe starts another interval.
+A missing password alone does not count as a failed attempt. Cached tickets
+can still serve traffic while the breaker is open or a login is in progress.
+The proxy requests non-renewable TGTs and replaces them on demand.
+
+A KDC rejection (error 24) stops login with that password value.
+The proxy warns immediately and checks again every five minutes while
+the value remains rejected. Editing
+the file lets a different value through. Restoring the rejected value
+leaves it stopped until the KDC accepts a proof or the process restarts.
+A terminal password can only be changed by restarting.
+
+Each proof whose acceptance the proxy cannot confirm counts towards
+`-password-tries`. After a quiet interval of `-password-pause` since the
+last such attempt ended, the count resets when no attempt is running.
+
+These risks remain with the limits in place:
+
+- **Failed logons.** With the defaults, one proxy process causes at most four
+  failed logons before each pause of 17 minutes. A directory that locks at 10
+  failures and forgets them after 15 minutes never locks because of this
+  process alone. This holds under four conditions:
+  - The directory counts each sending at most once and never counts the proof
+    that was accepted. The directory counts the failure within one minute of
+    the end of the attempt or never.
+  - The directory forgets after 15 quiet minutes. For a longer time,
+    `-password-pause` must be that time plus 2 minutes. For a lock at four
+    failures or fewer, `-password-tries` must be lower than that.
+  - The proxy is not restarted and no second process uses the account. Each
+    restart and each further process adds up to `-password-tries` failed
+    logons.
+  - The directory counter is clear when the proxy starts and nobody else
+    fails to log in. Failures elsewhere add to the four. A failure that falls
+    into the pause also keeps the directory from forgetting them.
+- **With `-password-tries 0`** no such bound exists. If KDC answers are lost,
+  a wrong password can cost a failed logon in each attempt. The first
+  `-cb-threshold` attempts can follow each other as fast as they fail, and
+  after them one can start each `-cb-timeout`. With defaults that allows up to
+  33 attempts in 15 minutes. Two wrong values that alternate in the file can
+  then lock the account.
+- **A wait with a good password.** After four wrong passwords in a row, the
+  correct password must wait or the proxy must restart. The same happens
+  after four logins whose answers were lost.
+- **Logins beside traffic.** The proxy logs in when 5/6 of its TGT lifetime
+  has passed while requests continue. A wrong password can therefore be
+  reported while everything still works.
+- **Tickets in memory.** The proxy holds the TGT and service ticket until
+  they end. Anyone who can read the process memory can use them until then.
+- **An upstream that refuses everything** causes at most one refresh in each
+  `-cb-timeout` period while clients ask. That adds to attempts that fetch a
+  ticket when none is held, at the start and after each ticket ends. An
+  attempt can take several messages and up to 30 seconds. On macOS the proxy
+  cannot replace a refused ticket in the cache, and a new `kinit` is needed.
+- **Several processes and restarts.** Each proxy process spends its own
+  failed logons. A restart forgets the mark and the count, so a supervisor that
+  restarts the proxy repeatedly removes the protection.
+- **500 and 503 responses.** A 500 with `proxy_configuration_error` means
+  somebody must correct the password, its file, `-user`, `-realm` or `-spn`.
+  A 503 with `Retry-After` means a client can try again after that time. It
+  does not promise that the KDC is back then. With a wrong `-user` the
+  answers can change between the two because an open breaker hides the cause
+  for `-cb-timeout`.
+- **A stop that is not the password's fault.** A forged error, or a new
+  password that has not reached the KDC, can stop a good value. A restart
+  clears it.
 
 ### CGo boundary (macOS)
 
