@@ -19,7 +19,7 @@ No module version changed. The DNS fixtures in `dial_test.go` and
 `golang.org/x/sys/unix`. The Go toolchain includes its own vendored text
 packages. The proxy adds no external `golang.org/x/text` package.
 
-## Comparison with v1.3.11
+## Comparison with v1.3.11 on contract v2.3.3
 
 I built both binaries with Go 1.27.5 on Linux amd64 and CGO disabled.
 I ran the same v2.3.3 wire cases with the same options against each.
@@ -75,16 +75,18 @@ that case. It does not imply identical bytes.
 | FEAT-RULE- | 10–17, 30–32, 34–36 | Ticket acquisition, password policy, breaker recovery and 407 |
 | FEAT-RULE- | 24–29, 37–39, 50, 51, 53–56 | TLS and dial errors, trust, KDC selection, request types, time and realm |
 
-## Linux checks
+## Linux checks on contract v2.3.4
 
-- The wire run passed 100 P0, 114 P1 and 20 P2 rules. This includes all
-  43 library cases in FEAT-RULE-50 to FEAT-RULE-59.
+- The wire run passed 101 P0, 115 P1 and 20 P2 rules. All 510 cases
+  passed, including 47 library cases in FEAT-RULE-50 to FEAT-RULE-59.
+  The comparison above retains the earlier suite common to both versions.
 - All 17 applicable native checks passed, including KDC discovery
   (FEAT-RULE-49). FEAT-AUTH-10 requires macOS.
 - `go mod tidy -diff`, `gofmt`, `go vet ./...` and golangci-lint 2.9.0
   passed. The linter used Go 1.26.0.
-- `go test -count=1 -run '^Fuzz' ./...` passed 176 seed cases across
-  nine fuzz targets. This checks the saved corpus only.
+- `go test -count=1 -run '^Fuzz' ./...` passed 178 seed cases across
+  ten fuzz targets. All ten have ClusterFuzzLite entries. A separate
+  one-minute run of the offline KDC reply target passed.
 - The six unmodified state machine models passed. All eleven negative
   controls produced the expected counterexamples. The edits to the models are comments only. These checks cover the abstract transitions described in each
   model, including the assumptions in its header.
@@ -96,6 +98,16 @@ that case. It does not imply identical bytes.
   `TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses`.
   The isolated run included all three. The host-specific cause remains
   unconfirmed.
+- One comparison run of `TestLingerIsLimited/shutdown_before_D` exceeded
+  the six-second test wait. Three isolated race runs finished in 5.03,
+  5.01 and 5.01 seconds. The cause of the first timeout is unknown.
+  The release race run took 5.02 seconds. Neither the test wait nor the
+  five-second drain limit changed.
+- One comparison run of `TestTunnelBulkStalledReader` exceeded its
+  6.3-second wait. Three instrumented repeats took 5.557–5.560 seconds
+  from the last client read. The final drains took 5.004–5.006 seconds.
+  The release race run took 5.59 seconds. The original cause is unknown.
+  The committed limits are unchanged.
 - One run of `TestTunnelTLS12EndWithBlockedUploadReachesClient` exceeded
   the original six-second wait. In six timed race runs, setup and waiting
   for the upload to block took 225–298 ms before the shutdown check.
@@ -122,6 +134,9 @@ and runs the unit and integration tests on arm64. Check the verbose
 output for the subprocess results. A parent test can pass when its child
 reports a skip.
 
+- Check that `TestTunnelResetConsumedBeforeEOF`, `TestTunnelSocketFINIsNotReset`,
+  `TestTunnelSocketResetBehindData` and `TestTunnelShutdownBeforeCommit`
+  run and pass on arm64. These tests now cover Darwin as well as Linux.
 - For FEAT-AUTH-10 check service name selection, token creation with the
   runner's temporary KDC and forwarding through the native GSS provider.
   The removed-cache test checks the credential error and both recovery

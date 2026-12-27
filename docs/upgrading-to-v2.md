@@ -41,6 +41,8 @@ v1.3.11 commonly returned 502 when it could not get a token. In v2, use the stat
 | 503 `proxy_internal_error` | Wait at least the number of seconds in `Retry-After`. The KDC may be unavailable, a pause or breaker may be active, or the native cache failure may be ambiguous. An open breaker can temporarily hide a configuration error. |
 | 502 after upstream 407 | Check the proxy service principal and the upstream authentication policy. The proxy handles the challenge. It never repeats a plain request. For CONNECT it can make one fresh attempt. Inspect `proxy_internal_error` and `received-status=407` instead of expecting a challenge (BREAKER-16, TUNNEL-7, RFC 9110 §11.7). |
 
+With the breaker open and no usable TGT, the proxy gives a previously rejected password file up to 10 ms to show a correction. A changed value gives 503 until the breaker admits a login. A still rejected or unavailable value gives 500, including if the read takes longer. A later request can detect the correction (BREAKER-1 and BREAKER-13).
+
 ### Ticket acquisition and renewal
 
 - Requests previously queued behind separate token calls. They now share an outstanding acquisition with a 30 s budget. A client leaving does not cancel it for others. One failed attempt adds one failure. Successful requests still receive distinct authenticators. Adjust `-cb-threshold` and `-cb-timeout` for the shared count. Neither flag restores per-client counting (BREAKER-1 to BREAKER-4 and BREAKER-8, RFC 4120 §3.2).
