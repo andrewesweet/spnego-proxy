@@ -104,3 +104,14 @@ The Linux runs finished at 14:58 UTC on 27 December. The tested code is
 - `lab trace -known none` accepted 314 tunnel and 116 breaker scenarios
   on each of seeds 1, 2, 3, 17 and 83. All 2,150 were decided. There
   were no tool errors.
+
+### Handover after part A
+
+PR #370 merged at `52633ec` with Go head `8664e4f`. The orchestrator
+independently confirmed the check, wire and native results and accepted
+all 860 scenarios on seeds 9301 and 9302. The two GSS questions above
+are on the macOS trial list.
+
+The branch has taken the merge back from `lab/port-comparison`. Wait for
+the agreed v2.3 text before implementing the six library demands. Part B
+has not started. Work for releases from `master` stays separate.
