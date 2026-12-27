@@ -445,7 +445,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
 
 	slog.Debug("proxy request", "method", req.Method, "uri", targetWithoutUserinfo(req.Method, req.RequestURI), "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia), "iter", iter)
-	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, s.proxyConn, req, func() error { //nolint:bodyclose // finishReply closes it
+	resp, up, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, s.proxyConn, req, func() error { //nolint:bodyclose // finishReply closes it
 		keepEmptyOptionsPath(req, true)
 		return req.WriteProxy(s.proxyConn)
 	}, func() (*http.Response, error) {
@@ -455,7 +455,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 		s.rejectUnsent(req, requestErr)
 		return false
 	}
-	return s.finishReply(req, resp, clientErr, rerr)
+	return s.finishReply(req, up, resp, clientErr, rerr)
 }
 
 // dropUnlessReusable closes the kept upstream connection unless it is open and
@@ -475,17 +475,22 @@ func (s *ClientSession) rejectUnsent(req *http.Request, err error) {
 	s.reject(req, errConnectionTerminated)
 }
 
-// relayReply reads the response to req, which has been sent, and relays it. It
-// reports whether the client connection may carry a further request.
-func (s *ClientSession) relayReply(req *http.Request) bool {
+// relayReply reads the response to req, whose body is sent or on its way in up,
+// and relays it. It reports whether the client connection may carry a further
+// request.
+func (s *ClientSession) relayReply(req *http.Request, up *upload) bool {
 	resp, clientErr, err := readThroughInterim(s.conn, req, func() (*http.Response, error) { //nolint:bodyclose // finishReply closes it
 		return s.observeInterim(readUpstreamResponse(s.upstreamReader, req, s.cfg.Pseudonym))
-	}, nil)
-	return s.finishReply(req, resp, clientErr, err)
+	}, up.continued)
+	if requestErr := up.settle(resp, err); requestErr != nil {
+		s.rejectUnsent(req, requestErr)
+		return false
+	}
+	return s.finishReply(req, up, resp, clientErr, err)
 }
 
 // finishReply relays the final response, or reports the failure to get it.
-func (s *ClientSession) finishReply(req *http.Request, resp *http.Response, clientErr, err error) bool {
+func (s *ClientSession) finishReply(req *http.Request, up *upload, resp *http.Response, clientErr, err error) bool {
 	if clientErr != nil {
 		logForwardError(clientErr, s.proxyConn.RemoteAddr(), s.conn.RemoteAddr())
 		return false
@@ -497,11 +502,13 @@ func (s *ClientSession) finishReply(req *http.Request, resp *http.Response, clie
 		s.reject(req, logUpstreamResponseError(s.proxyConn, err, s.clientAddr))
 		return false
 	}
-	if err := s.writeResponse(resp, s.proxyConn); err != nil {
+	err = s.writeResponse(resp, s.proxyConn)
+	complete := s.finishUpload(up, req, resp, err)
+	if err != nil {
 		logForwardError(err, s.proxyConn.RemoteAddr(), s.conn.RemoteAddr())
 		return false
 	}
-	return !connectionWillClose(req, resp)
+	return complete && !connectionWillClose(req, resp)
 }
 
 // writeResponse relays one response to the client. relayResponse reads the body

@@ -19,10 +19,10 @@ var errResponseTimeout = errors.New("timed out waiting for the response")
 // covers only the time spent in Read, so an idle connection, a slow client and
 // a request that is still being written before the first read do not count.
 //
-// With Expect: 100-continue the proxy reads the response while the request
-// body is still on its way. From the first byte of the body, or a 100 (Continue), the
-// proxy waits for the client and not for the server, so the limit starts again
-// when the request has been sent.
+// The proxy may read the response while the request body is still on its way.
+// Then it waits for the client and not for the server, so the limit starts
+// again when the request has been sent. With Expect: 100-continue this holds
+// from the first byte of the body or a 100 (Continue).
 type responseConn struct {
 	net.Conn
 	timeout time.Duration // 0 or less means no limit
@@ -32,7 +32,8 @@ type responseConn struct {
 	// expired, it belongs to the reading goroutine.
 	beforeWait func() error
 
-	bodyExpected atomic.Bool               // the client may send, or is sending, the body
+	bodyExpected atomic.Bool               // the client may send the body
+	bodyBegun    atomic.Bool               // the first bytes of the body have arrived
 	sentAt       atomic.Pointer[time.Time] // when the request had been sent; nil before that
 	aborted      atomic.Bool               // abortRead was called
 }
@@ -88,20 +89,23 @@ func (c *responseConn) waitingSince(start time.Time) time.Time {
 		}
 		return start
 	}
-	if c.bodyExpected.Load() {
+	if c.bodyExpected.Load() || c.bodyBegun.Load() {
 		return time.Now()
 	}
 	return start
 }
 
 // startUpload prepares for a response that is read while a request body is
-// copied from client. It watches the bytes that arrive and not the body that
-// net/http decodes from them, because a decoder may wait in the middle of a
-// chunk without returning anything.
-func (c *responseConn) startUpload(client *headReader) {
+// copied from client. If the client waits for permission, it watches the bytes
+// that arrive and not the body that net/http decodes from them, because a
+// decoder may wait in the middle of a chunk without returning anything.
+func (c *responseConn) startUpload(client *headReader, expect bool) {
 	c.sentAt.Store(nil)
-	c.bodyExpected.Store(client.Buffered() > 0)
-	client.src.received = &c.bodyExpected
+	c.bodyExpected.Store(!expect)
+	c.bodyBegun.Store(client.Buffered() > 0)
+	if expect {
+		client.src.received = &c.bodyBegun
+	}
 }
 
 // uploadDone records that the request has been sent.

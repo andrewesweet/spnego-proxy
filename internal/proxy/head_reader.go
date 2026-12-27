@@ -21,6 +21,10 @@ import (
 // size; rejecting as soon as the head exceeds 1 MiB lies in that band.
 const maxRequestHead = 1 << 20
 
+// maxResponseHead bounds each response head, interim or final, from the first
+// octet of the status line through the empty line (HTTP-17).
+const maxResponseHead = 1 << 20
+
 // headReader reads HTTP messages from one connection. It looks at each message
 // head before net/http parses it, for three reasons:
 //
@@ -329,9 +333,14 @@ func foldContinuation(head []byte, lineStart int) []byte {
 func (r *headReader) prepareResponse(connect bool) (removed removedFields, err error) {
 	var tunnel, oldHTTP, skip bool
 	var head []byte
+	budget := maxResponseHead
 	for n := 0; ; n++ {
 		var line []byte
-		line, err = r.readLine()
+		line, err = r.readLine(budget)
+		if errors.Is(err, errResponseHeadTooLarge) {
+			return removed, err
+		}
+		budget -= len(line)
 		value := trimEOL(line)
 		if err != nil || len(value) == 0 {
 			head = append(head, line...)
@@ -384,12 +393,19 @@ func (r *headReader) prepareResponse(connect bool) (removed removedFields, err e
 	return removed, err
 }
 
+// errResponseHeadTooLarge reports a response head above maxResponseHead.
+var errResponseHeadTooLarge = errors.New("response head too large")
+
 // readLine returns a copy of the next line with its line ending, or the bytes
-// before the error.
-func (r *headReader) readLine() ([]byte, error) {
+// before the error. It gives up on a line longer than budget without waiting
+// for its end.
+func (r *headReader) readLine(budget int) ([]byte, error) {
 	var line []byte
 	for {
 		part, err := r.ReadSlice('\n')
+		if len(line)+len(part) > budget {
+			return nil, errResponseHeadTooLarge
+		}
 		line = append(line, part...)
 		if !errors.Is(err, bufio.ErrBufferFull) {
 			return line, err

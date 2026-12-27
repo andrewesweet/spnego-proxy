@@ -254,14 +254,31 @@ For an HTTP/1.1 client it adds chunked framing to a CONNECT refusal
 whose body would otherwise end at connection close. This lets the
 client recognise an interrupted refusal.
 
+The proxy reads the answer while a request body is on its way. If the
+server refuses the body with a 4xx or 5xx, the proxy stops the upload and
+closes the server connection. The client gets the refusal with
+`Connection: close` and up to five seconds to end its upload. A 2xx or 3xx
+is relayed beside the upload, and both connections stay usable if the
+body arrives in full. If the server ends its side after such an answer, the
+rest of the upload has five seconds. If the client ends the body early, the
+server learns it and may complete its answer. If the server closes without
+an answer, the client gets a 502. A warning in the log names each answered request whose body
+was not sent in full. With `Expect: 100-continue`, a final answer before
+the body starts ends the exchange.
+
 ### Malformed responses
+
+A response head may have at most 1 MiB, from the status line through the
+empty line. Each interim and final head counts afresh, and content does
+not count. The proxy refuses a larger head on both routes and for CONNECT.
+It checks as data arrives, and does not wait for the end of a line.
 
 The proxy accepts LF alone as a line ending in interim and final
 response heads on both routes, including CONNECT. The proxy sends
 CRLF to clients. Request heads require CRLF. Chunk framing is unchanged.
 
-Invalid HTTP, forbidden octets in a field, an invalid or conflicting
-`Content-Length`, an HTTP/1.0 response with `Transfer-Encoding` and a
+An excessive head, invalid HTTP, forbidden octets in a field, an invalid
+or conflicting `Content-Length`, an HTTP/1.0 response with `Transfer-Encoding` and a
 `101 Switching Protocols` all lead to 502 with `error=http_protocol_error`
 on either route. The proxy ignores `Content-Length` on a 2xx to CONNECT,
 even if the value is invalid.
@@ -472,6 +489,15 @@ pause password logins for up to 17 minutes. Correcting the clock does
 not end the pause early. If the KDC accepts the proof and the proxy then
 rejects the ticket locally for clock skew, the proof costs no try.
 
+A ticket whose session key cannot be used counts as a failed attempt. The
+proxy never keeps it and goes on using a ticket that it already holds.
+The next eligible attempt asks for another one.
+
+Each token carries the current second of the system clock, also after the
+clock was set back. The microseconds are a number, chosen so that no pair of
+second and microsecond returns and a service takes no token for a replay. The
+`-cb-timeout` and `-password-pause` intervals follow the elapsed time.
+
 - Ensure `krb5.conf` is read-only and owned by root or the service account.
 - `KRB5_CONFIG` and `KRB5CCNAME` environment variables affect authentication
   behaviour.
@@ -493,7 +519,8 @@ included, and exits at startup.
 At startup the proxy waits for a writer if the password file is a pipe.
 Later reads wait within the read deadline for a writer to supply data and
 close the pipe. Supply a fresh value for each read, including the second
-read during login. A timeout discards incomplete input. An empty regular
+read during login and one for each request refused while the breaker is
+open or logins are paused. A timeout discards incomplete input. An empty regular
 file is unavailable immediately. Replacing the pipe with a readable file
 restores access on the next read.
 
@@ -527,7 +554,8 @@ This timeout does not count towards the circuit breaker.
 After three failed attempts (`-cb-threshold`), the breaker opens for 30
 seconds (`-cb-timeout`). The next attempt after that interval is a probe.
 Success clears the failure count. A failed probe starts another interval.
-A missing password alone does not count as a failed attempt. Cached tickets
+A missing password alone does not count as a failed attempt. If no TGT is
+held, it gives 500 even while the breaker is open, because waiting does not help. Cached tickets
 can still serve traffic while the breaker is open or a login is in progress.
 The proxy requests non-renewable TGTs and replaces them on demand.
 
