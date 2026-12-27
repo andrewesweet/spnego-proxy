@@ -15,7 +15,8 @@ before the product owner's promises became rules. What they add is in the second
 
 ## The adopted promises change the contract, with round two
 
-Each row takes effect when all three ports are judged by the new rules, and not before.
+Each row takes effect when all three ports are judged by the new rules, and not before. The last four
+change what a released version sends, so they come with a major version ([DECISIONS.md](DECISIONS.md)).
 
 | Rule | Contract today | Change |
 | --- | --- | --- |
@@ -28,17 +29,11 @@ Each row takes effect when all three ports are judged by the new rules, and not 
 | TUNNEL-15 to 17: a cut tunnel ends with a reset | FEAT-TUNNEL-1 says when a tunnel closes at `-idle-timeout`, and not how | FIN is wrong, unless it passed on the other side's end before the cut. A side that acknowledges nothing may take F longer |
 | TUNNEL-6: 504 after `-tunnel-setup-timeout` | nothing | A new flag, a case with 1xx responses without end, and one where the limit passes after a 407 |
 | TUNNEL-17: an admitted CONNECT outlives the signal | FEAT-SHUTDOWN-1 speaks of requests in flight | The case has a CONNECT without an answer |
-| TUNNEL-19: `-max-conns` | FEAT-LIMITS-1 | The same behaviour. Half-closed tunnels are added |
 | TUNNEL-20: one `INFO` line for each tunnel | FEAT-LOG-1 to 8 have none | The line and its fields |
-
-## The contract stays until the next major version
-
-The status and the error type of a refusal are public behaviour.
-
-| Rule | Contract |
-| --- | --- |
-| BREAKER-13: 500 or 503 for a missing credential (a SHOULD), and 503 with a longest wait when the proofs are used up | 502 with `proxy_internal_error` and no `Retry-After` |
-| TUNNEL-6: `tls_protocol_error`, `tls_certificate_error` or `tls_alert_received` when TLS to the upstream proxy fails | `connection_refused` for all of them |
+| TUNNEL-19: a client above `-max-conns` waits for 3 s at most and then gets a 503 with `proxy_internal_response`. At most 64 such clients are held | FEAT-LIMITS-1 and FEAT-RULE-44: no answer until a place is free. FEAT-RULE-43: the queued client gets no answer | The case has K connections, half-closed tunnels among them, and one more client: served if a place is free within 3 s, else the 503. A silent client gets it too. A new error text beside FEAT-ERRORS-1 to 16. FEAT-ALLOWLIST-2 holds in a full proxy too |
+| BREAKER-13: 500 with `proxy_configuration_error`, or 503 with `Retry-After`, for a missing credential | FEAT-AUTH-2, FEAT-ERRORS-4 to 7, FEAT-BREAKER-1 and 3, FEAT-RULE-15, 30 and 31: 502 with `proxy_internal_error` and no `Retry-After`. FEAT-ERRORS-1 lists the header fields without it | Status, type and `Retry-After` by the table of the rule. The four error texts stay apart, and those of a 500 and a 503 differ. STD-B3.2 stays: a 407 of the upstream proxy is a 502 |
+| TUNNEL-6: `tls_alert_received`, `tls_certificate_error` or `tls_protocol_error` when TLS to the upstream proxy fails | FEAT-TLS-2 and FEAT-ERRORS-3: `connection_refused` for all of them | One case for each type, for a CONNECT and for another request. FEAT-ERRORS-3 keeps the refused TCP connection |
+| TUNNEL-6: `dns_error`, `dns_timeout` and `destination_ip_unroutable` for a CONNECT whose far side has no address or no route | FEAT-ERRORS-2 and 3, FEAT-NOPROXY-7: `connection_refused` for every failure that is not a timeout, `connection_timeout` for every timeout. No case looks at a name without an address | One case with a name that does not resolve. For other requests the contract stays as it is, because the rule speaks of a CONNECT only |
 
 ## The contract is narrower than the rule, on purpose
 

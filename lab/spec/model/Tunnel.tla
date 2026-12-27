@@ -8,7 +8,8 @@ ASSUME B >= 1  \* 13. Even a single payload byte must fit.
 \* Features restrict the environment and select projections for small checks.
 \* Path is a finite prefix of event labels. Beyond it all enabled actions compete.
 \* 17,18. A kept hop is a historical hand-off. Pool ownership is separate.
-\* 19. slots is the count that the proxy keeps. Full counts the connections.
+\* 19. slots is the count that the proxy keeps. Full counts the connections. What a
+\* client meets that gets no place is in Places.tla. Here it just has none yet.
 VARIABLES x, stop, deadline, exited, pc, last, idlePool, slots
 v == <<x,stop,deadline,exited,pc,last,idlePool,slots>>
 E == 1..N
@@ -44,10 +45,11 @@ InitX(e) ==
   idleEpoch |-> FALSE, writeEpoch |-> Pair(FALSE), pulse |-> FALSE,
   causeAtAnswer |-> "-", framed2xx |-> FALSE, authLeak |-> FALSE, extra |-> FALSE,
   \* 4. The connections that the far side accepted for this request. 6. The clock
-  \* of the proxy, and the true time since the admission. 9. Who refused. 14-17. Why the tunnel ended.
+  \* of the proxy, and the true time since the admission. How TLS failed. 9. Who refused.
+  \* 14-17. Why the tunnel ended.
   \* 16. F has passed since T. 20. The lines written about this tunnel.
   \* 19. The client connection has been taken from the listen queue.
-  opened |-> {}, timer |-> 0, age |-> 0, taken |-> K=0, says |-> "-", why |-> "-", waited |-> FALSE, log |-> <<>>]
+  opened |-> {}, broke |-> "-", timer |-> 0, age |-> 0, taken |-> K=0, says |-> "-", why |-> "-", waited |-> FALSE, log |-> <<>>]
 Init == /\ x=[e \in E |-> InitX(e)] /\ stop=FALSE /\ deadline="off" /\ exited=FALSE
         /\ pc=0 /\ last="-" /\ slots=0
         /\ idlePool=IF On("idlePool") THEN {0} ELSE {}
@@ -130,9 +132,20 @@ Accept(e,p) ==
     IN Put(e,"Accept",IF Mode="direct" THEN Committed(q,200) ELSE q)
 Fail(e,p) ==
  /\ Ready(p) /\ p.hop="trying" /\ On("fail")
- /\ \E c \in {"dns_error","connection_refused","destination_ip_unroutable"}
-              \cup (IF Link#"plain" THEN {"tls_protocol_error","tls_certificate_error","tls_alert_received"} ELSE {}) :
+ /\ \E c \in {"dns_error","connection_refused","destination_ip_unroutable"} :
       Put(e,c,[p EXCEPT !.cause=c,!.hop="closed"])
+\* 6 visible upstream. How TLS fails names the type: an alert, a certificate that is
+\* rejected, or anything else. After the handshake no certificate is judged.
+TLSName(b) == CASE Bad("tlsName") -> "connection_refused"
+                [] Bad("tlsAlert") /\ b="alert" -> "tls_protocol_error"
+                [] b="alert" -> "tls_alert_received"
+                [] b="certificate" -> "tls_certificate_error"
+                [] OTHER -> "tls_protocol_error"
+TLSFail(e,p) ==
+ /\ Ready(p) /\ Link#"plain" /\ On("fail")
+ /\ p.hop="trying" \/ (p.hop \in {"connected","asked"} /\ p.reply \in {"-","interim"} /\ p.wire="-")
+ /\ \E b \in {"alert","other"} \cup (IF p.hop="trying" THEN {"certificate"} ELSE {}) :
+      Put(e,"TLS." \o b,[p EXCEPT !.broke=b,!.cause=TLSName(b),!.hop="closed"])
 \* 6 hidden. Silence can also just stutter.
 Ignore(e,p) ==
  /\ Ready(p) /\ p.hop="trying" /\ On("ignore") /\ ~p.ignored
@@ -212,8 +225,6 @@ Causes == {"dns_error","connection_refused","destination_ip_unroutable","dns_tim
  "connection_timeout","tls_protocol_error","tls_certificate_error","tls_alert_received",
  "connection_terminated","http_protocol_error","connection_read_timeout","407","setup","token"}
 TLSCauses == {"tls_protocol_error","tls_certificate_error","tls_alert_received"}
-\* 6. The released versions name one type for all of them.
-Named(c) == IF c \in TLSCauses /\ ~Bad("tlsName") THEN "connection_refused" ELSE c
 Status(c) == CASE c \in {"dns_timeout","connection_timeout","connection_read_timeout","setup"} -> 504
                [] c="stop" -> 503 [] c="token" -> 0 [] OTHER -> 502
 Options(p) ==
@@ -242,7 +253,7 @@ Refuse(e,p) ==
     LET remote==c="remote"
         code==CASE c="400" -> 400 [] c \in {"remote","403"} -> 403 [] OTHER -> Status(c)
     IN Put(e,"Refuse." \o c,[p EXCEPT !.phase="refusing",!.finals=@+1,
-         !.answer="refusal",!.causeAtAnswer=c,!.code=IF Bad("rewrite") /\ remote THEN 502 ELSE code,!.error=Named(c),!.remote=remote,
+         !.answer="refusal",!.causeAtAnswer=c,!.code=IF Bad("rewrite") /\ remote THEN 502 ELSE code,!.error=c,!.remote=remote,
          !.says=IF ~remote THEN "error" ELSE IF Bad("mute") THEN "-" ELSE "received",
          !.framing=f,!.body=IF remote THEN (IF p.gone[D] THEN "cut" ELSE "arriving") ELSE "whole",
          !.bodyHeld=TRUE,!.wire="-",!.expired="-",!.dropped[U]=TRUE,
@@ -567,7 +578,7 @@ Local(e,p) ==
  \/ (Live(p) /\
      \/ Deliver(e,p)
      \/ (p.phase="new" /\ (ClientCONNECT(e,p) \/ Serve(e,p) \/ Admit(e,p)))
-     \/ (Reach(p) /\ (Contact(e,p) \/ Accept(e,p) \/ Fail(e,p) \/ Ignore(e,p)
+     \/ (Reach(p) /\ (Contact(e,p) \/ Accept(e,p) \/ Fail(e,p) \/ TLSFail(e,p) \/ Ignore(e,p)
          \/ Ask(e,p) \/ Replace(e,p) \/ SendReply(e,p) \/ ReadReply(e,p) \/ TokenResult(e,p)
          \/ TakeRest(e,p) \/ ChallengeBody(e,p) \/ ReadChallenge(e,p) \/ NoAnswer(e,p)
          \/ ExpireConnect(e,p) \/ Second(e,p) \/ ExpireSetup(e,p)))
@@ -615,9 +626,11 @@ Refusal == \A e \in E : LET p==x[e] IN
       /\ (p.error="407" => p.challenge /\ (p.asks=2 \/ p.cause="token"))
       \* 6. Nothing else is named once S has passed without an outcome.
       /\ (p.cause="setup" => p.error="setup")
-      /\ (p.error \notin {"407","token"} => p.error=p.cause
-          \/ (p.cause \in TLSCauses /\ p.error="connection_refused"))
-      /\ p.error \notin TLSCauses
+      /\ (p.error \notin {"407","token"} => p.error=p.cause)
+      /\ (p.broke="-" => p.error \notin TLSCauses)
+      /\ (p.broke="alert" => p.error="tls_alert_received")
+      /\ (p.broke="certificate" => p.error="tls_certificate_error")
+      /\ (p.broke="other" => p.error="tls_protocol_error")
       /\ (p.error \in {"dns_timeout","connection_timeout","connection_read_timeout","setup"} => p.code=504)
       /\ (p.error \in Causes \ {"dns_timeout","connection_timeout","connection_read_timeout","setup","token"} => p.code=502)
       /\ (p.error="setup" => S) /\ (p.error="token" => ~p.challenge))

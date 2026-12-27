@@ -602,7 +602,7 @@ stands under the mark, the breaker and the proof count.
 **Rule:** The method decides first.
 Given a request that is not a CONNECT, when the proxy has read the header section of a 407 to it, then it
 is refused at once, with 502 and `error=proxy_internal_error; received-status=407`, as the public contract
-says today. It is never sent again, whatever tickets are held. If case 4 below is the first that
+says. It is never sent again, whatever tickets are held. If case 4 below is the first that
 fits it, it causes the refresh in the same step, without being in it.
 Given the first 407 to a CONNECT, whose token was made from service ticket T, when the proxy
 has read the header section of the 407, then in one step the first case that fits applies:
@@ -666,7 +666,7 @@ proxy does with a 407 is said in BREAKER-16 and TUNNEL-7.
 upstream's `407` with `Proxy-Authenticate: Negotiate`.
 **Undecided:** Nothing.
 
-### BREAKER-13 The error names the cause that prevented this request, and does not blame the upstream
+### BREAKER-13 The error says whether to wait or to act, and does not blame the upstream
 
 > [RFC 9110 §15.6.4] The 503 (Service Unavailable) status code indicates that the server is currently unable to handle the request due to a temporary overload or scheduled maintenance, which will likely be alleviated after some delay.
 
@@ -680,54 +680,67 @@ upstream's `407` with `Proxy-Authenticate: Negotiate`.
 
 > [RFC 9209 §2.3.31] The intermediary encountered an error regarding its configuration.
 
-**Source:** hazard, and the product promise of `Proxy-Status` on all error responses
-**Level:** SHOULD for the choice in the table, MUST for the truth of the fields
-**Reading:** The RFCs give the meaning of the fields. They know neither a breaker nor its `C`. 503
-fits what time will cure. A stopped password is not cured by time, so 500 fits better. But a stop
-prevents nothing while a usable TGT is held, and an error that names it then sends the user to the
-wrong cure. 502 fits nothing here, because a KDC error is a valid answer from a server that is not
-on the route. 504 can be defended when the KDC was silent.
+> [RFC 4120 §7.5.9] KDC_ERR_C_PRINCIPAL_UNKNOWN 6 Client not found in Kerberos database
+
+> [RFC 4120 §7.5.9] KDC_ERR_S_PRINCIPAL_UNKNOWN 7 Server not found in Kerberos database
+
+> [RFC 4120 §7.5.9] KDC_ERR_KEY_EXPIRED 23 Password has expired; change password to reset
+
+**Source:** hazard, and the product promises of `Proxy-Status` on all error responses and of an error that
+tells the user whether to wait or to act
+**Level:** MUST
+**Reading:** The RFCs give the meaning of the fields. They know neither a breaker nor its `C`. The user, a
+script and the help desk have one question, and it has two answers. Either time can cure the fault, or
+somebody has to correct something. 503 is the first answer, and its `Retry-After` says when the next try
+can end differently. 500 with `proxy_configuration_error` is the second.
+A stopped password is not cured by time. But a stop prevents nothing while a usable TGT is held, and an
+error that names it then sends the user to the wrong cure. The KDC can name a wrong configuration too:
+error 6 (`-user` is unknown), 7 (the service in `-spn` or the realm in `-realm` is unknown) and 23 (the
+password has expired). Without a row for them the proxy would tell a user with a typing error in `-user`
+to wait. Error 18 can be a lock that ends by itself, and 37 ends when the clock is right, so
+they say "wait". An open breaker says it too, whatever opened it. The proxy does not ask the KDC then, so
+it does not know whether the fault is still there. 502 fits nothing here, because a KDC error is a valid
+answer from a server that is not on the route. 504 can be defended when the KDC was silent, but it would
+be a third answer with the cure of the first.
 In `Proxy-Status` the next hop is the upstream proxy. The KDC is no hop. A type such as
 `connection_timeout` or `destination_unavailable` sends the user to the wrong team. The type
-`proxy_internal_response` says that no connection to the next hop was tried, so it is false if
-the proxy connected first.
-The 503 for proofs that are used up says "wait", because time cures it. The mark comes first in the
-table, because no wait cures that.
+`proxy_internal_response` says that no connection to the next hop was tried, so it is false in a proxy
+that connects first. `proxy_internal_error` is true in each case. RFC 9209 recommends the status 500 with
+it. That is a SHOULD, and this rule departs from it, because only 503 gives `Retry-After` its meaning.
 A `Retry-After` that is too short makes a polite client return in a loop (H2), and one that is too
 long prolongs the outage (H4). A date would depend on two clocks, and a wrong clock is one of
-the failures that this field reports.
-**Rule:** Given a refusal, then the cause is one that did prevent this request from getting its
-credential, as things stood when the refusal became ready. If several did, the first row SHOULD be
-used. The status and the error type SHOULD be those of the row:
+the failures that this field reports. After a failure with the breaker closed no clock bars the next
+request. So the value is 1, the shortest wait that is no loop, and the breaker bounds how often that can
+happen.
+**Rule:** Given a refusal, then the first row that fits, as things stand when the refusal becomes ready,
+gives the status, the error type and `Retry-After`:
 
-| Cause | Status | Error type | `Retry-After` |
-| --- | --- | --- | --- |
-| No usable TGT, and the password is stopped or was rejected in this attempt | 500, or 503 | `proxy_configuration_error` | SHOULD NOT be sent |
-| The breaker was open (case 3) | 503 | `proxy_internal_response` or `proxy_internal_error` | MAY be sent |
-| No usable TGT, and the proofs are used up | 503 | `proxy_internal_response` or `proxy_internal_error` | MAY be sent |
-| A local cause, such as a missing value | 500 or 503 | `proxy_configuration_error` or `proxy_internal_error` | MAY be sent |
-| Any other failure | 503, or 504 if the KDC was silent | `proxy_internal_response` or `proxy_internal_error` | MAY be sent |
+| | State | Status | Error type | `Retry-After` |
+| --- | --- | --- | --- | --- |
+| 1 | password mode, no usable TGT is held, and the value that was read last for this request is missing or marked | 500 | `proxy_configuration_error` | none |
+| 2 | cache mode, and the library has reported to this attempt that the cache holds no usable TGT | 500 | `proxy_configuration_error` | none |
+| 3 | the last message of this request's attempt was answered with error 6, 7 or 23 | 500 | `proxy_configuration_error` | none |
+| 4 | the breaker is open | 503 | `proxy_internal_error` | the rest of `C`, or the rest of `Z` if row 5 fits too and that is longer |
+| 5 | no usable TGT is held, and the proofs are used up | 503 | `proxy_internal_error` | the rest of `Z` |
+| 6 | anything else, such as a silent KDC, another error of it, or none found | 503 | `proxy_internal_error` | 1 |
 
-The response MUST have a `Proxy-Status` field with an `error` that is true. It MUST NOT name a type
-that says that the upstream failed, or `proxy_internal_response` after a connection to the upstream was
-tried. Truth goes before the table. If `Retry-After` is sent, it MUST be a number of seconds, and it is
-computed when the header is written. It is the longest wait that still bars this request then: the rest
-of `C` if the breaker is open, and the rest of `Z` if no usable TGT is held and the proofs are used up,
-each rounded up. If no wait bars it any more, it is from 1 to `C` rounded up. After a 407 this table
-does not apply. TUNNEL-6 has a row for a CONNECT, and BREAKER-16 gives the same answer to any other
-request.
-
-**Until the next major version** the table is not in force. A proxy answers in every row, the one for
-the used-up proofs included, with 502, `error=proxy_internal_error` and no `Retry-After`, as for every
-other missing credential today ([DECISIONS.md](../DECISIONS.md), and PROMISE-B5). A test demands
-exactly that. This departs from two SHOULDs and from no MUST.
-**Freedom:** The two values in a cell. Other parameters of `Proxy-Status`, within BREAKER-14.
+`Retry-After` is a number of seconds. It is computed when the header is written, and a rest is rounded up.
+If the wait of row 4 or 5 has ended by then, the value is 1. "None" means that the field is absent. So a
+client that waits for that time meets no wait of this proxy that was running when it was refused.
+The response has one `Proxy-Status` member of this proxy, with that `error`. No refusal of these rules
+has another status, with two exceptions that belong to other causes. After a 407 this table does not
+apply: TUNNEL-6 has a row for a CONNECT, and BREAKER-16 gives the same 502 to any other request. A CONNECT
+whose set-up limit passes while it waits for a token gets the 504 of TUNNEL-6.
+**Freedom:** Other parameters of `Proxy-Status`, within BREAKER-14. As long as no trial has shown that the
+library on macOS can tell an empty cache from other causes, row 6 is right in place of row 2.
 **Broken by:** The KDC is down and the client reads `error=connection_timeout`. The user reports a
 fault in the upstream proxy, which works. Or the breaker has 25 s to go, the proxy sends `Retry-After:
 0`, and the client returns in a tight loop. Or the breaker opens for 30 s while the proofs are used up
-for 17 minutes, and the proxy tells the client to return after 30 s.
+for 17 minutes, and the proxy tells the client to return after 30 s. Or the password is stopped, and the
+503 makes a script wait for ever.
 **Undecided:** `Retry-After` may differ by 1 s from the value that the record gives. Within 1 s of
-a change of state both rows are accepted. A departure from a SHOULD is reported and is no fault.
+a change of state both rows are accepted. A KDC that answers copies of one message differently: the test
+does not know which answer was read first.
 
 ### BREAKER-14 The error is built from public text only
 
@@ -793,6 +806,10 @@ These risks remain with every rule kept. They belong in the README, beside the t
 - **Several processes.** Each proxy process spends its own failed logons. A restart forgets the
   mark and the count, so a supervisor that restarts the proxy again and again removes the
   protection.
+- **500 or 503.** 500 with `proxy_configuration_error` means that somebody has to correct the password,
+  its file, `-user`, `-realm` or `-spn`. 503 with `Retry-After` means that the proxy tries again after that
+  time. It does not promise that the KDC is back then. With a wrong `-user` the answers change between
+  the two, because an open breaker hides the cause for `-cb-timeout`.
 - **A stop that is not the password's fault.** A forged error, or a new password that has not
   reached the KDC, can stop a good value. A restart clears it.
 
@@ -936,8 +953,10 @@ its time. The proxy learns of a KDC event only when it reads the reply.
 20. Every request that is in an attempt when it fails is refused, or is sent a second time under
     BREAKER-16. None is lost (2).
 21. A usable service ticket is held until it ends, at the early end that BREAKER-10 allows at the
-    soonest, or
-    until a newer one replaces it (10).
+    soonest, or until a newer one replaces it (10).
+22. A refusal has status 500 with `proxy_configuration_error` and no `Retry-After` exactly if row 1, 2 or
+    3 of BREAKER-13 fits, and else 503 with `proxy_internal_error` and the longest wait that bars the
+    request, or 1. After a 407 it is 502 (13, 16).
 
 #### Progress properties
 
@@ -982,15 +1001,16 @@ by hand from the rules named.
 
 - **(a) Ten requests at once with a wrong password.** The first starts an attempt and nine join (1).
   The KDC gets one proof and rejects it. The count is 1, the value is marked, and all ten are refused
-  at once (2, 5). Cost: one failed logon, or one for each copy if the proof is sent more than once (4).
+  at once, with 500 and no `Retry-After` (2, 5, 13). Cost: one failed logon, or one for each copy if the
+  proof is sent more than once (4).
 - **(b) The KDC is silent for an hour, and one client retries every second.** If each attempt lasts
   `L`, attempts start at about 0, 30 and 60 s, the breaker opens at 90 s, and then a probe starts every
   60 s. That makes 61 attempts in the hour. If each attempt gives up at once, they start at 0, 1, 2,
   32, 62 s and so on, which makes 122. Both are under the bound of 3 + 120 (9). None sends a proof if
-  the proxy follows 4 (c). Every request is refused within 30 s of its arrival (2). If instead only the
-  answers to the proofs are lost, each of the first four attempts sends one proof (4). Then the proofs
-  are used up. Each request is refused at once by case 2, until 17 minutes after the end of the fourth
-  attempt (15).
+  the proxy follows 4 (c). Every request is refused within 30 s of its arrival (2), with 503. If
+  instead only the answers to the proofs are lost, each of the first four attempts sends one proof (4).
+  Then the proofs are used up. Each request is refused at once by case 2, with 503 and the rest of the
+  wait, until 17 minutes after the end of the fourth attempt (13, 15).
 - **(c) The password file changes from P to Q.** Before the proof: the second reading finds Q, and the
   proof is made from Q (4 (a)). If it finds a marked or missing value, no proof is made. Without a
   usable TGT the attempt then ends, as a failure because the AS request has gone out. While the proof
@@ -1006,14 +1026,16 @@ by hand from the rules named.
   credential and is forwarded at once (10 (d)). No refresh is admitted before the breaker closes (6
   (e)). Then the next request is forwarded too, and causes a refresh, which is a probe. If it fails,
   the breaker opens again, and requests are still forwarded until the service ticket ends. After that
-  they are refused by case 3. The error names the breaker, also when the password is stopped, as long
+  they are refused by case 3, with 503 and the rest of `C`, also when the password is stopped, as long
   as the TGT is usable (13).
 - **(f) The AS exchange works and the TGS exchange fails three times.** With an error such as 7,
   attempt 1 logs in and fails, and attempts 2 and 3 use the TGT that is held (6 (b)). There is one
-  login, the count is 3 and the breaker opens, because a TGT clears nothing (8). With error 20, 32, 31
-  or 44, no service ticket was ever granted for the new TGT, so each attempt ends and leaves the login
-  to the next (7 (b)). That makes three logins, one in each attempt, and the breaker opens just the
-  same. Their proofs are accepted, so they cost no failed logon.
+  login, the count is 3 and the breaker opens, because a TGT clears nothing (8). The three refusals are
+  500, because error 7 names the service. The next request meets the open breaker and gets 503 with the
+  rest of `C` (13). With error 20, 32, 31 or 44, no service ticket was ever granted for the new TGT, so
+  each attempt ends and leaves the login to the next (7 (b)). That makes three logins, one in each
+  attempt, and the breaker opens just the same. Their proofs are accepted, so they cost no failed logon.
+  The first two refusals are 503 with `Retry-After: 1`, and the third has the rest of `C`.
 - **(g) A request that needs a credential arrives in the instant in which an attempt ends.** Arrival
   and end are single steps, so one of them comes first. If the arrival does, the request is in the
   attempt and is settled with it, also when it fails. If the end does, BREAKER-1 judges the request by
@@ -1029,7 +1051,7 @@ by hand from the rules named.
   is rejected. The attempt goes on with the old TGT and gets a service ticket (6). It ends in success,
   the request is forwarded, the count is zero and P is marked (5, 8). Later attempts use the old TGT
   and send no AS request. When it ends, a request that needs a credential is refused by case 2, with
-  the configuration error (1, 13). A service ticket that is still held goes on to work (10).
+  500 and the configuration error (1, 13). A service ticket that is still held goes on to work (10).
 - **(j) Two KDCs. A replica rejects P, and the primary does not answer.** The proxy waits, and the
   attempt fails at `L`. The rejection was read, so P is marked (5 (a)). Cost: up to two failed logons.
   If the primary accepts in time, P is not marked, and an earlier mark on another value ends (5 (b)).
@@ -1073,6 +1095,10 @@ now, and only the pointer is left here.
 - **PROMISE-B4, adopted.** *While the proxy holds a valid ticket for the upstream, a KDC outage does not
   stop requests.* BREAKER-10 carries it. BREAKER-16 says what happens when the upstream no longer
   accepts the ticket.
+- **PROMISE-B5, adopted.** *503 with `Retry-After` means "wait this long". 500 with
+  `error=proxy_configuration_error` means "correct the password or the configuration".* BREAKER-13 carries
+  it. A user, a script and a help desk can act without the log. It changes a status that a released version
+  sends, so it comes with a major version.
 - **PROMISE-B6, adopted.** *The proxy contacts the KDC only when a client asks for something.* BREAKER-6
   (a) carries it. An idle proxy is silent, and nothing fails in the background overnight.
 - **PROMISE-B7, adopted.** *An active proxy replaces its login ticket before it runs out.* BREAKER-6 (e)
@@ -1081,18 +1107,6 @@ now, and only the pointer is left here.
   arrives never opens the breaker.* BREAKER-8 carries it for the password file: the missing file alone
   adds no failure, but a KDC exchange that fails is counted. For the cache on macOS it waits for a trial
   that shows whether the library can tell the cause.
-
-#### PROMISE-B5 The error tells you whether to wait or to act
-
-**Status:** next major version, because it changes the status that a released version sends.
-**Today:** Every row of BREAKER-13 is answered with 502 and no `Retry-After`. Its table accepts two
-statuses in most rows and makes `Retry-After` optional.
-**Gain:** 503 with `Retry-After` always means "wait this long". 500 with
-`error=proxy_configuration_error` always means "correct the password or the configuration". A
-user, a script and a help desk can act without the log.
-**Cost:** Status and headers belong to the public contract. If a released version answers
-otherwise, this may be a breaking change and must wait for a major version. No flag.
-**Advice:** adopt, with the next major version if the check finds a difference.
 
 PROMISE-B3 and B9 of an earlier draft are withdrawn. B3 made the proxy wait after three lost logins with
 one value, and B9 made it remember every rejected value. The model found ways round both. BREAKER-15

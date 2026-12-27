@@ -8,9 +8,9 @@ Bind observations to exchange `e` and current `p = x[e]`. The far socket is `p.c
 
 | Evidence | Match |
 |---|---|
-| Client connects | `Serve` is hidden, and a client that waits may have sent its whole CONNECT before it. With K = 0 every client is served from the start. A connection stays in `slots` until the proxy closes it. |
+| Client connects | `Serve` is hidden, and a client without a place may have sent its whole CONNECT before it. With K = 0 every client is served from the start. A connection stays in `slots` until the proxy closes it. |
 | Client CONNECT | `ClientCONNECT(e,p)` with class good, host, port, length, te, both, zero or zone. Use the complete header. |
-| New far connection | `Contact` before `Accept` or `Fail(cause)`. In direct mode `Accept` is the commit: the moment when the proxy learns of the handshake. A target that resets within the tolerance after it may also match `Fail`. A first CONNECT on a connection that is older than its request matches nothing. Silence cannot establish Ignore. |
+| New far connection | `Contact` before `Accept` or `Fail(cause)`. `TLSFail` takes alert, certificate or other from what the upstream sent, also after the handshake. In direct mode `Accept` is the commit: the moment when the proxy learns of the handshake. A target that resets within the tolerance after it may also match `Fail`. A first CONNECT on a connection that is older than its request matches nothing. Silence cannot establish Ignore. |
 | Upstream sees CONNECT | Earlier `Ask(token)`, or `Begin.token` for a partial write then `TakeRest`. Check target. Store only token equality classes absent, a, b. A first CONNECT without a token matches nothing. |
 | Upstream sends HTTP | `SendReply(h)` per classified header or part, `ChallengeBody` for a 407 remainder, `SendBody(piece/end/cut)` for refusal content. Normal EOF completes an unframed body. |
 | Client sees HTTP | Queue earlier `PassHead` or `PassRefusal`. Check status, framing, fields and content prefix. Map the last member of `Proxy-Status` to `says`: `error`, `received`, or none. Track optional interim forwarding separately. |
@@ -19,7 +19,7 @@ Bind observations to exchange `e` and current `p = x[e]`. The far socket is `p.c
 | Peer sees EOF or RST | `ArriveEnd(d)` follows a FIN from PassEnd, TLSReply, DrainEnd, Close or Exit. Match RST to finish[d] or Replace. On a TLS link a close without close_notify is `rst`. Add receipt flags for resets and retired sockets. |
 | Supervisor | Match Signal and Exit only with external evidence. |
 | Log line `tunnel closed` | Match it to the last entry of `log`, after Close or Exit. Compare `reason` with `why` and the counts with the lengths of `passed`. |
-| More clients than K | Set K and N. A client that has no answer and caused no contact may not be served yet. Its handshake shows nothing, and no clock runs for it. |
+| More clients than K | Set K and N. A client that has no answer and caused no contact may not be served yet. Its handshake shows nothing, and only W runs for it. A 503 with `proxy_internal_response` to such a client is no event of this model. Match it with [Places.tla](Places.tla): `Take` is hidden and at the connect while fewer than Q clients are above K, `TurnAway` is the 503, `LetGo` the close. |
 
 Compare actual octets before assigning triples of exchange, stream and position. Split writes at framing, buffer, commit, FIN and timer boundaries. Collapse a span only if every relevant prefix, capacity and progress boundary survives. Scale B and M together. Refine atomic headers and refusal parts before judging a cut inside one.
 

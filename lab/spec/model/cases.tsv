@@ -303,7 +303,10 @@ f-restart	upstream	plain	1	1	2	S1	challenge	restart	1	Order Clocks	CONNECT.good 
 f-restartByte	upstream	plain	1	1	2	S1	headers	restartByte	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.103 Second Read.103			Deadline
 f-setup407	upstream	plain	1	1	2	S	challenge	setup407	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a Send.407 Read.407 S			Refusal
 f-tlsName	upstream	tls13	1	1	2		fail	tlsName	1	Order Clocks	CONNECT.good Admit Contact			Refusal
-w-tlsName	upstream	tls13	1	1	2		script fail	-	1	Order Clocks	CONNECT.good Admit Contact tls_alert_received Refuse.tls_alert_received	x[1].error="connection_refused"		witness
+w-tlsName	upstream	tls13	1	1	2		script fail	-	1	Order Clocks	CONNECT.good Admit Contact TLS.alert Refuse.tls_alert_received	x[1].error="tls_alert_received" /\ x[1].code=502		witness
+w-tlsCertificate	upstream	tls13	1	1	2		script fail	-	1	Order Clocks	CONNECT.good Admit Contact TLS.certificate Refuse.tls_certificate_error	x[1].error="tls_certificate_error"		witness
+w-tlsLate	upstream	tls13	1	1	2		script fail	-	1	Order Clocks	CONNECT.good Admit Contact Accept Ask.a TLS.alert Refuse.tls_alert_received	x[1].asks=1 /\ x[1].error="tls_alert_received"		witness
+f-tlsAlert	upstream	tls13	1	1	2		fail	tlsAlert	1	Order Clocks	CONNECT.good Admit Contact Accept			Refusal
 f-swapAbort	direct	plain	1	1	2		abort	swapAbort	1	Order Clocks	CONNECT.good Admit Contact Accept PassHead			Order
 f-swapClock	direct	plain	1	1	2	T		swapClock	1	Order Clocks	CONNECT.good Admit Contact Accept PassHead			Order
 f-drainD	direct	plain	1	1	2		down abort signal	drainD	1	Order Clocks	CONNECT.good Admit Contact Accept PassHead Senddown Receivedown Passdown Abortdown Noticedown Signal D			Order
