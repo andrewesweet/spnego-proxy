@@ -113,6 +113,14 @@ fn serve(move hub: Hub, move guard: Guard, opts: Options, signals: std.sys.Signa
             Log.event(.Info, "all connections drained", [])
         } else {
             Log.event(.Warn, "drain timeout exceeded, forcing exit", [])
+            hub.force.store(true, .SeqCst)
+            for b in hub.boxes {
+                b.waker.wake()
+            }
+            // The loops reset cut tunnels and write their last log lines.
+            for _ in 0..hub.lanes - hub.ended.load(.SeqCst) {
+                let _ = hub.finished.recv_timeout(100_000_000)
+            }
             std.os.exit(0)
         }
         hub.dismiss()
@@ -265,6 +273,7 @@ fn build_config(opts: Options) -> Config
     Config {
         upstream: opts.proxy.clone()
         pseudonym: "spnego-proxy-${random_hex(4)}"
+        tunnel_setup_timeout: nanos(opts.tunnel_setup_timeout)
         dial_timeout: nanos(opts.dial_timeout)
         read_timeout: nanos(opts.read_timeout)
         response_timeout: nanos(opts.response_timeout)

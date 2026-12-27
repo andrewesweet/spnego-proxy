@@ -213,6 +213,7 @@ fn Wire.flush_tls(mut w: Wire) -> bool needs { OpenSsl } {
             return true
         }
         w.sent += n.to_u64()
+        w.passed += n.to_u64()
     }
     w.forget_sent()
     if w.finish && !w.fin && w.tx.is_empty() {

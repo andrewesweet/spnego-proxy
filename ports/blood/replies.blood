@@ -216,7 +216,7 @@ fn Reply.answer(r: Reply, how: Answer, mut out: std.bytes.Bytes) {
         t.message = t.message.replace("upstream proxy", "target")
         t.action = t.action.replace("upstream proxy", "target")
     }
-    let body = "spnego-proxy error: ${t.token}\n\n${t.message}\n\nSuggested action: ${t.action}\n"
+    let body = if r is .Full { "" } else { "spnego-proxy error: ${t.token}\n\n${t.message}\n\nSuggested action: ${t.action}\n" }
     let detail = if r is .UpstreamRejectedAuth { "; received-status=407" } else { "" }
     out.push_str("HTTP/1.1 ${t.status}\r\nContent-Length: ${body.len()}\r\n")
     if close { out.push_str("Connection: close\r\n") }
