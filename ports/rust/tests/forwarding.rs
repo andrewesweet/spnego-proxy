@@ -70,7 +70,7 @@ async fn each_flag_adds_its_own_fields_and_nothing_is_added_by_default() {
 #[tokio::test]
 async fn forwarded_stays_in_order_and_the_scheme_and_host_are_replaced() {
     let fields = "Forwarded: for=a\r\nForwarded: for=b\r\n\
-                  X-Forwarded-For: 10.0.0.1\r\nX-Forwarded-For: 10.0.0.2\r\n\
+                  X-Forwarded-For: 192.0.2.1\r\nX-Forwarded-For: 192.0.2.2\r\n\
                   X-Forwarded-Proto: https\r\nx-forwarded-proto: ftp\r\n\
                   X-Forwarded-Host: first.test\r\nx-forwarded-host: second.test\r\n";
     let head = &forwarded((true, true), false, fields, 1).await[0];
@@ -79,7 +79,7 @@ async fn forwarded_stays_in_order_and_the_scheme_and_host_are_replaced() {
     assert_eq!(entries.len(), 3);
     assert_eq!(
         values(head, "X-Forwarded-For"),
-        ["10.0.0.1", "10.0.0.2", "127.0.0.1"]
+        ["192.0.2.1", "192.0.2.2", "127.0.0.1"]
     );
     assert_eq!(values(head, "X-Forwarded-Proto"), ["http"]);
     assert_eq!(values(head, "X-Forwarded-Host"), ["a.test"]);
@@ -87,7 +87,7 @@ async fn forwarded_stays_in_order_and_the_scheme_and_host_are_replaced() {
     let unchanged = &forwarded((true, false), false, fields, 1).await[0];
     assert_eq!(
         values(unchanged, "X-Forwarded-For"),
-        ["10.0.0.1", "10.0.0.2"]
+        ["192.0.2.1", "192.0.2.2"]
     );
     assert_eq!(values(unchanged, "X-Forwarded-Proto"), ["https", "ftp"]);
     assert_eq!(
