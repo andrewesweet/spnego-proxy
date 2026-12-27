@@ -90,6 +90,9 @@ Hold the lock for one command at a time and never while thinking. Wait for the l
 
 ## Measuring an idea
 
+From round two on, the orchestrator runs these races in batches: see part B of
+[round-two.md](round-two.md). The text below still says how a race works.
+
 Build the binary before and after the change, then race the two:
 
     lab bench -c <language> -bins old=/path/a,new=/path/b -blocks 6 \

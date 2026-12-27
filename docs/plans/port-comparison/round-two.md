@@ -68,7 +68,29 @@ itself and does not hide a gain or a loss of an idea.
 ## Part B: optimise
 
 The rules of [optimise.md](optimise.md) hold: eight measured ideas, one pull request, a gate and a race.
-Before it starts, every thread gets the shared list of round-one ideas and the machine to measure on.
+The shared list is [ideas-round-one.md](ideas-round-one.md). Only the way of measuring is new, because
+timing on the VPS is not steady enough: identical binaries differed by 11 to 19 % in S1max there, against
+1 to 2 % between runs on the laptop.
+
+1. **Profile and choose, on the VPS.** Counts are steady there: instructions, system calls, allocations,
+   memory with open tunnels. Use them to choose ideas and to reject bad ones for free. A time from the VPS
+   is no evidence.
+2. **Prepare one batch.** One commit per idea, each on top of the reference commit. An idea that needs
+   another one stands on top of it. Every idea passes the port's own tests and `lab conform`.
+3. **Hand over the batch.** Build the reference and every idea with the settings of the contestant file.
+   Put them in one directory with `SHA256SUMS` and a table: name, commit, what it is compared with, the
+   technique, the metric it should move and by how much, and the counts that suggest it. Shared ideas that you
+   want to measure go in the same table, marked as shared. End your turn with the path.
+4. **The orchestrator races the batch on the laptop.** Six paired blocks of S1, S1max, S2, S3, S4 and S5 on
+   one core, and other scenarios if the table names them. You get every comparison back, unedited. A started
+   batch uses up one of the eight for each idea of your own. Fewer than eight may stay for a second and last
+   batch.
+5. **Combine the ideas that pass** rule 3 of optimise.md, run every check again and open the pull request with the
+   table of all ideas and your answer to every shared idea. The combination has not been timed until then.
+   The race for the round judges it.
+
+The reference is the merged commit that passes the newest contract. Name the headline metrics of the round
+in the pull request, before the race.
 
 ## Who does the work
 
