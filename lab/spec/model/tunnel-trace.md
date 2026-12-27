@@ -37,7 +37,7 @@ For timed replay add bounded time and origins per clock. Advance to observations
 - At commit start idle and writes for existing holdings. Receive and Pass refresh idle. First holding starts its write clock. Passing there refreshes it, including header bytes. FIN refreshes neither.
 - A reset of a cut tunnel is early only if bytes were certainly unacknowledged and neither F nor D can have passed. The recorder sees the acknowledgement only in a packet capture. Without one an early reset is inconclusive, also if bytes are missing at the receiver: its TCP may have acknowledged them and thrown them away at the RST.
 - A side that got the other's end before the cut may show the reset by an error, by a RST on the wire, or not at all. Accept each.
-- D starts on signal. Allow only Exit at D. R, S and T at zero are off.
+- D starts on signal. Allow only Exit at D. With D at zero it has passed in the step of the signal. R, S and T at zero are off.
 
 An origin in [a,b] gives earliest expiry a+L and latest b+L if uninterrupted. Include clock error. Explore ties and queued bytes at R. Never infer room or a failed attempt from a read. Ambiguous timing is inconclusive.
 

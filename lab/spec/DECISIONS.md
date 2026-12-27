@@ -38,11 +38,8 @@ product owner.
   its refusal is not a new kind of answer. The 503 comes together with BREAKER B5.
 - **Every failure of TLS to the upstream proxy keeps `error=connection_refused` until the next major
   version** (TUNNEL-6).
-
-## Open
-
-`-drain-timeout 0`. The README and the help of the flag do not say what it means, so the rules do not
-either, and no test judges it.
+- **`-drain-timeout 0` ends the process at the signal** (TUNNEL-17). The released version and all three
+  ports do that today, also with a negative value, so it is public behaviour. The README has to say it.
 
 ## How it is released
 
