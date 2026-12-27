@@ -62,17 +62,41 @@ fn text_of(r: Reply) -> ReplyText {
             message: "Tunnel setup timed out."
             action: "Check the network and the tunnel setup timeout."
         },
-        .DnsError | .DnsTimeout | .NoRoute => ReplyText {
-            status: if r is .DnsTimeout { "504 Gateway Timeout" } else { "502 Bad Gateway" }
-            token: if r is .DnsError { "dns_error" } else if r is .DnsTimeout { "dns_timeout" } else { "destination_ip_unroutable" }
-            message: "The proxy could not resolve or reach the next hop."
-            action: "Check name resolution and network routing."
-        },
-        .TlsAlert | .TlsCertificate | .TlsProtocol => ReplyText {
+        .DnsError => ReplyText {
             status: "502 Bad Gateway"
-            token: if r is .TlsAlert { "tls_alert_received" } else if r is .TlsCertificate { "tls_certificate_error" } else { "tls_protocol_error" }
-            message: "TLS to the upstream proxy failed."
-            action: "Check the TLS configuration and certificates."
+            token: "dns_error"
+            message: "The proxy could not resolve the target host name."
+            action: "Verify the target host name and the DNS configuration of this host."
+        },
+        .DnsTimeout => ReplyText {
+            status: "504 Gateway Timeout"
+            token: "dns_timeout"
+            message: "The proxy timed out resolving the target host name."
+            action: "Verify the DNS configuration of this host and network connectivity to the DNS resolver."
+        },
+        .NoRoute => ReplyText {
+            status: "502 Bad Gateway"
+            token: "destination_ip_unroutable"
+            message: "The proxy could not reach the target address because there is no route."
+            action: "Verify the target address and the network routes of this host."
+        },
+        .TlsAlert => ReplyText {
+            status: "502 Bad Gateway"
+            token: "tls_alert_received"
+            message: "The upstream proxy sent a TLS alert."
+            action: "Check the upstream proxy's TLS configuration and certificate. Verify that it accepts TLS 1.2 or later from this proxy."
+        },
+        .TlsCertificate => ReplyText {
+            status: "502 Bad Gateway"
+            token: "tls_certificate_error"
+            message: "The proxy rejected the upstream proxy's TLS certificate."
+            action: "Verify that the upstream proxy certificate is valid and issued for the configured host. Check -upstream-ca or the system trust store."
+        },
+        .TlsProtocol => ReplyText {
+            status: "502 Bad Gateway"
+            token: "tls_protocol_error"
+            message: "TLS negotiation with the upstream proxy failed."
+            action: "Verify that the upstream proxy speaks TLS 1.2 or later on this port and that -upstream-tls is configured for it."
         },
         .ConnectionTimeout => ReplyText {
             status: "504 Gateway Timeout"
@@ -182,7 +206,11 @@ fn text_of(r: Reply) -> ReplyText {
 /// The RFC 9209 error type that a log line and Proxy-Status carry.
 pub fn Reply.token(r: Reply) -> str { text_of(r).token.clone() }
 
-priv fn Reply.answer(r: Reply, to_head: bool, close: bool, direct: bool, retry: u64, mut out: std.bytes.Bytes) {
+@derive(Copy)
+struct Answer { to_head: bool, close: bool, direct: bool = false, retry: u64 = 1 }
+
+fn Reply.answer(r: Reply, how: Answer, mut out: std.bytes.Bytes) {
+    let Answer { to_head, close, direct, retry } = how
     let t = text_of(r)
     if direct && r is .ConnectionTimeout | .ConnectionRefused | .ConnectionTerminated | .UnparseableResponse {
         t.message = t.message.replace("upstream proxy", "target")

@@ -394,7 +394,7 @@ fn Session.begin_closing(mut s: Session, now: u64) {
 pub fn Session.refuse(mut s: Session, reply: Reply, now: u64) {
     let reuse = s.keep && s.upload.done && !s.interim && !s.stopping && !s.answered && !(reply is .BadRequest)
     let retry = if s.retry_at > now { (s.retry_at - now + SECOND - 1) / SECOND } else { 1 }
-    reply.answer(s.to_head, !reuse, s.direct, retry, mut s.client.tx)
+    reply.answer(Answer { to_head: s.to_head, close: !reuse, direct: s.direct, retry }, mut s.client.tx)
     if reuse {
         s.retire_server()
         s.next_request(now)

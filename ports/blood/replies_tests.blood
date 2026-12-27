@@ -3,7 +3,7 @@ namespace proxy
 /// Appends a closing response. The answer to a HEAD
 /// request announces the body and leaves it out.
 pub fn Reply.write(r: Reply, to_head: bool, mut out: std.bytes.Bytes) {
-    r.answer(to_head, true, false, 1, mut out)
+    r.answer(Answer { to_head, close: true }, mut out)
 }
 
 struct ReplyCase {
