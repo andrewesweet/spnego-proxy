@@ -769,16 +769,27 @@ func validateProxyStatusValue(value string, wantToken string) error {
 		return fmt.Errorf("Proxy-Status %q: proxy name want token spnego-proxy, got %#v", value, item[0])
 	}
 	params, ok := item[1].([]any)
-	if !ok || len(params) != 1 {
-		return fmt.Errorf("Proxy-Status %q: want exactly one error parameter, got %#v", value, item[1])
+	if !ok || (len(params) != 1 && wantToken != "proxy_configuration_error") {
+		return fmt.Errorf("Proxy-Status %q: want one error parameter, got %#v", value, item[1])
 	}
-	pair, ok := params[0].([]any)
-	if !ok || len(pair) != 2 || pair[0] != "error" {
-		return fmt.Errorf("Proxy-Status %q: want error parameter, got %#v", value, params[0])
+	// BREAKER-13 allows public parameters on either side of error.
+	found := false
+	for _, param := range params {
+		pair, ok := param.([]any)
+		if !ok || len(pair) != 2 || pair[0] == "received-status" {
+			return fmt.Errorf("Proxy-Status %q: unexpected parameter %#v", value, param)
+		}
+		if pair[0] != "error" {
+			continue
+		}
+		tok, ok := pair[1].(map[string]any)
+		if found || !ok || tok["__type"] != "token" || tok["value"] != wantToken {
+			return fmt.Errorf("Proxy-Status %q: want one error token %s", value, wantToken)
+		}
+		found = true
 	}
-	tok, ok := pair[1].(map[string]any)
-	if !ok || tok["__type"] != "token" || tok["value"] != wantToken {
-		return fmt.Errorf("Proxy-Status %q: error want token %s, got %#v", value, wantToken, pair[1])
+	if !found {
+		return fmt.Errorf("Proxy-Status %q: missing error parameter", value)
 	}
 	return nil
 }
@@ -924,7 +935,7 @@ func runStructuredFieldVectors(ctx context.Context, cc *CaseContext) error {
 	m, err = sendRequestAndRead(p4.Addr, testGET)
 	_ = p4.Stop()
 	if err != nil {
-		scenFailures = append(scenFailures, fmt.Sprintf("proxy_internal_error request: %v", err))
+		scenFailures = append(scenFailures, fmt.Sprintf("proxy_configuration_error request: %v", err))
 	} else {
 		check("proxy_configuration_error", m, 500, "proxy_configuration_error")
 	}

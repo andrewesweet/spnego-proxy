@@ -404,6 +404,7 @@ func TestAnAttemptDiesWithItsClient(t *testing.T) {
 	}{
 		{"it waits longer elsewhere", "BREAKER-3", []*tale{dies(good()), waits(1200*ms, "service")}},
 		{"a bad answer shows the patience too", "BREAKER-3", []*tale{dies(good()), waits(1200*ms, "60")}},
+		{"a named error ended the earlier attempt", "", []*tale{good().arrive(1).arrive(2).login("right", "accept").ask("tgs", "named").asks("tgs").refused(1), waits(1200*ms, "service")}},
 		{"nothing shows that it waits longer", "", []*tale{dies(good()), waits(200*ms, "service")}},
 		{"the file has changed", "", []*tale{dies(good().file("right")), waits(1200*ms, "service")}},
 		{"the KDC was down", "", []*tale{dies(good().net("down").net("up")), waits(1200*ms, "service")}},

@@ -916,7 +916,7 @@ func breakerLimits(rec *Record) []Finding {
 // isBad says that an answer of the KDC ends an attempt or changes its way.
 func isBad(text string) bool {
 	_, err := strconv.Atoi(text)
-	return err == nil && text != "25" || text == "error" || text == "decline"
+	return err == nil && text != "25" || text == "error" || text == "named" || text == "decline"
 }
 
 // patience is how long the proxy has waited in these lives for an answer that it
@@ -1259,7 +1259,7 @@ func promiseCoverage(rec *Record, out map[string]bool) {
 					out["a new service ticket after a 407"] = true
 					refreshed = e.T
 				}
-			case "18", "37", "23", "60", "7", "error":
+			case "18", "37", "23", "60", "7", "error", "named":
 				if len(waiting) > 1 {
 					out["a burst meets a failing KDC"] = true
 				}
