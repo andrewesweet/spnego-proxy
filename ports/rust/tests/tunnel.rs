@@ -3,7 +3,7 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -11,12 +11,14 @@ use bytes::BytesMut;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use socket2::SockRef;
 use spnego_proxy::dial::Stream;
 use spnego_proxy::splice::Socket;
 use spnego_proxy::tunnel::{Activity, End, Prefixed, Side, Tracked, relay};
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,
 };
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -379,6 +381,13 @@ async fn a_tls_connection_that_breaks_releases_the_client() {
     assert!(matches!(relay.await.unwrap(), End::Failed(_)));
 }
 
+async fn pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let far = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+    let (far, near) = tokio::join!(far, listener.accept());
+    (far.unwrap(), near.unwrap().0)
+}
+
 /// A relay between two real sockets, which uses `splice` when a lot arrives at once.
 async fn socket_tunnel(
     idle: Option<Duration>,
@@ -387,12 +396,6 @@ async fn socket_tunnel(
     tokio::net::TcpStream,
     JoinHandle<End>,
 ) {
-    async fn pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let far = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
-        let (far, near) = tokio::join!(far, listener.accept());
-        (far.unwrap(), near.unwrap().0)
-    }
     let (client, client_inner) = pair().await;
     let (server, server_inner) = pair().await;
     let relay = tokio::spawn(async move {
@@ -534,10 +537,7 @@ async fn an_abort_on_tcp_resets_the_surviving_peer_promptly() {
     assert!(matches!(relay.await.unwrap(), End::Failed(_)));
 }
 
-/// TUNNEL-14: with TLS 1.2 to the upstream, the client's end is not passed on, the answer
-/// still flows, and the upstream's `close_notify` gets a `close_notify` reply and a clean client end.
-#[tokio::test]
-async fn tls12_keeps_the_client_half_close_and_replies_to_upstream_close_notify() {
+fn tls12_configs() -> (ClientConfig, ServerConfig) {
     let CertifiedKey { cert, signing_key } =
         generate_simple_self_signed(["proxy.test".to_owned()]).unwrap();
     let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
@@ -556,12 +556,16 @@ async fn tls12_keeps_the_client_half_close_and_replies_to_upstream_close_notify(
         .with_root_certificates(roots)
         .with_no_client_auth();
 
+    (client_config, server_config)
+}
+
+/// TUNNEL-14: with TLS 1.2 to the upstream, the client's end is not passed on, the answer
+/// still flows, and the upstream's `close_notify` gets a `close_notify` reply and a clean client end.
+#[tokio::test]
+async fn tls12_keeps_the_client_half_close_and_replies_to_upstream_close_notify() {
+    let (client_config, server_config) = tls12_configs();
     let (mut client, client_inner) = duplex(1 << 16);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let far = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
-    let (far, near) = tokio::join!(far, listener.accept());
-    let far = far.unwrap();
-    let near = near.unwrap().0;
+    let (far, near) = pair().await;
     let activity = Arc::new(Activity::new());
     let connect = TlsConnector::from(Arc::new(client_config)).connect(
         ServerName::try_from("proxy.test").unwrap(),
@@ -592,4 +596,221 @@ async fn tls12_keeps_the_client_half_close_and_replies_to_upstream_close_notify(
     assert_ended(&mut server).await;
     assert_ended(&mut client).await;
     assert!(matches!(relay.await.unwrap(), End::Finished));
+}
+
+/// Reports when an armed write to the underlying stream has blocked.
+struct BlockingWire<S> {
+    inner: S,
+    armed: Arc<AtomicBool>,
+    blocked: Arc<Notify>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for BlockingWire<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for BlockingWire<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let armed = self.armed.load(Ordering::Relaxed);
+        let result = Pin::new(&mut self.inner).poll_write(cx, data);
+        if armed && result.is_pending() {
+            self.blocked.notify_one();
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl<S: Socket> Socket for BlockingWire<S> {
+    fn tcp(&self) -> Option<&tokio::net::TcpStream> {
+        self.inner.tcp()
+    }
+
+    fn tls12(&self) -> bool {
+        self.inner.tls12()
+    }
+
+    fn socket(&self) -> Option<&tokio::net::TcpStream> {
+        self.inner.socket()
+    }
+}
+
+/// Counts shutdown calls on a stream, to see that a `close_notify` was attempted.
+struct ShutdownProbe<S> {
+    inner: S,
+    shutdowns: Arc<AtomicUsize>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ShutdownProbe<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ShutdownProbe<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.shutdowns.fetch_add(1, Ordering::Relaxed);
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl<S: Socket> Socket for ShutdownProbe<S> {
+    fn tcp(&self) -> Option<&tokio::net::TcpStream> {
+        self.inner.tcp()
+    }
+
+    fn tls12(&self) -> bool {
+        self.inner.tls12()
+    }
+
+    fn socket(&self) -> Option<&tokio::net::TcpStream> {
+        self.inner.socket()
+    }
+}
+
+/// TUNNEL-14: a TLS 1.2 upstream that sends `close_notify` and stops reading must not hold a
+/// blocked upload or the client's download open, and must still see a `close_notify` attempt.
+#[tokio::test]
+async fn tls12_blocked_upload_does_not_hold_the_client_download_open() {
+    let (client_config, server_config) = tls12_configs();
+    let (client, client_inner) = duplex(1 << 16);
+    let (far, near) = pair().await;
+    SockRef::from(&near).set_send_buffer_size(4096).unwrap();
+    SockRef::from(&far).set_recv_buffer_size(4096).unwrap();
+
+    let activity = Arc::new(Activity::new());
+    let armed = Arc::new(AtomicBool::new(false));
+    let blocked = Arc::new(Notify::new());
+    let connect = TlsConnector::from(Arc::new(client_config)).connect(
+        ServerName::try_from("proxy.test").unwrap(),
+        BlockingWire {
+            inner: Tracked::new(near, Side::Server, Arc::clone(&activity)),
+            armed: Arc::clone(&armed),
+            blocked: Arc::clone(&blocked),
+        },
+    );
+    let accept = TlsAcceptor::from(Arc::new(server_config)).accept(far);
+    let (near, server) = tokio::join!(connect, accept);
+    let near = near.expect("the handshake works");
+    let mut upstream = server.expect("the handshake works");
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let proxy = ShutdownProbe {
+        inner: near,
+        shutdowns: Arc::clone(&shutdowns),
+    };
+    let relay = tokio::spawn(async move {
+        let client = Tracked::new(client_inner, Side::Client, Arc::clone(&activity));
+        relay(client, proxy, &activity, None).await
+    });
+
+    armed.store(true, Ordering::SeqCst);
+    let (mut download, mut upload) = tokio::io::split(client);
+    let uploader = tokio::spawn(async move {
+        upload
+            .write_all(&vec![7; 1 << 20])
+            .await
+            .expect("the tunnel takes the upload");
+        upload.shutdown().await.expect("the upload ends");
+    });
+    tokio::time::timeout(Duration::from_secs(2), blocked.notified())
+        .await
+        .expect("the upload blocks the upstream write");
+    upstream
+        .shutdown()
+        .await
+        .expect("the upstream sends close_notify");
+
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), download.read_to_end(&mut rest))
+        .await
+        .expect("the download ends promptly")
+        .expect("the download ends cleanly");
+    assert!(rest.is_empty());
+    let end = tokio::time::timeout(Duration::from_secs(2), relay)
+        .await
+        .expect("the relay finishes promptly")
+        .expect("the relay task does not panic");
+    assert!(matches!(end, End::Finished));
+    tokio::time::timeout(Duration::from_secs(2), uploader)
+        .await
+        .expect("the client's sending ends promptly")
+        .expect("the upload task does not panic");
+    assert!(
+        shutdowns.load(Ordering::SeqCst) > 0,
+        "the proxy did not try to reply with close_notify"
+    );
+}
+
+/// TUNNEL-14: a TLS 1.2 upstream reset before `close_notify` fails the tunnel and resets the client.
+#[tokio::test]
+async fn tls12_reset_before_close_notify_fails_the_tunnel() {
+    let (client_config, server_config) = tls12_configs();
+    let (mut client, client_inner) = pair().await;
+    let (far, near) = pair().await;
+
+    let activity = Arc::new(Activity::new());
+    let connect = TlsConnector::from(Arc::new(client_config)).connect(
+        ServerName::try_from("proxy.test").unwrap(),
+        Tracked::new(near, Side::Server, Arc::clone(&activity)),
+    );
+    let accept = TlsAcceptor::from(Arc::new(server_config)).accept(far);
+    let (near, server) = tokio::join!(connect, accept);
+    let near = near.expect("the handshake works");
+    let mut server = server.expect("the handshake works");
+    let relay = tokio::spawn(async move {
+        let client = Tracked::new(client_inner, Side::Client, Arc::clone(&activity));
+        let server = Stream::Tls(Box::new(near));
+        relay(client, server, &activity, None).await
+    });
+
+    pass(&mut client, &mut server, b"question").await;
+    client.shutdown().await.unwrap();
+    server.get_ref().0.set_zero_linger().unwrap();
+    drop(server);
+
+    let mut rest = Vec::new();
+    let error = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut rest))
+        .await
+        .expect("the client is reset promptly")
+        .expect_err("the reset is not reported as a clean end");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    assert!(rest.is_empty());
+    let end = tokio::time::timeout(Duration::from_secs(2), relay)
+        .await
+        .expect("the relay finishes promptly")
+        .expect("the relay task does not panic");
+    assert!(matches!(end, End::Failed(_)));
 }

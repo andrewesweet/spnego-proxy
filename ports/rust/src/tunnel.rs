@@ -500,7 +500,7 @@ async fn drain(mut peer: impl Peer, flow: &mut Flow, deliver: bool) {
             }
         }
         if eof && peer.tls12() {
-            ready!(Pin::new(&mut peer).poll_shutdown(cx))?;
+            let _ = Pin::new(&mut peer).poll_shutdown(cx);
             abortive(&peer, false);
             return Poll::Ready(Ok(()));
         }
@@ -580,7 +580,10 @@ impl Relay {
                 }
             }
             if tls12 && down.stage != Stage::Open {
-                ready!(Pin::new(&mut server).poll_shutdown(cx)).map_err(|e| (Side::Server, e))?;
+                // TLS 1.2 closes both directions. Reply now if the transport
+                // accepts it. Buffered upload ciphertext must never delay the
+                // client end or turn a received close_notify into an abort.
+                let _ = Pin::new(&mut server).poll_shutdown(cx);
                 up.stage = Stage::Ended;
             }
             if down.stage == Stage::Ended && up.stage == Stage::Ended {
