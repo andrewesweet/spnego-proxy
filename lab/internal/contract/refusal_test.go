@@ -41,7 +41,7 @@ func TestOldStatusAndFurtherFailure(t *testing.T) {
 		}
 		return errors.New("second login while open")
 	}}
-	if res := c.Judge(t.Context(), &CaseContext{}); res.Verdict != VerdictFail || !strings.Contains(res.Error, "BREAKER-13") || !strings.Contains(res.Error, "second login") {
+	if res := c.wire().Judge(t.Context(), &CaseContext{}); res.Verdict != VerdictFail || !strings.Contains(res.Error, "BREAKER-13") || !strings.Contains(res.Error, "second login") {
 		t.Errorf("missing failure: %+v", res)
 	}
 }
