@@ -27,7 +27,7 @@ func watchAbort(ctx context.Context, client net.Conn, cancel context.CancelFunc)
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if socketAborted(client) {
+			if socketAborted(client, true) {
 				cancel()
 				return
 			}

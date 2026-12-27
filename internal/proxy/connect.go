@@ -102,9 +102,13 @@ func (c *tunnelClock) remaining() time.Duration { return c.timeout - c.quietFor(
 // withholding beyond the timeout counts as inactivity even if the remote
 // application continues reading. A zero timeout disables the idle check and
 // falls back to plain io.Copy.
-func idleCopy(dst net.Conn, src io.Reader, srcConn net.Conn, clock *tunnelClock) (int64, error) {
+func (h *tunnelHalf) idleCopy(clock *tunnelClock) (int64, error) {
+	dst, src, srcConn := h.dst, h.reader, h.src
 	if clock.timeout <= 0 {
-		return io.Copy(dst, src)
+		n, err := io.Copy(dst, src)
+		var op *net.OpError
+		h.writing = errors.As(err, &op) && op.Op == "write"
+		return n, err
 	}
 	bufp := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bufp)
@@ -122,6 +126,7 @@ func idleCopy(dst net.Conn, src io.Reader, srcConn net.Conn, clock *tunnelClock)
 			nw, writeErr := dst.Write(buf[:n])
 			total += int64(nw)
 			if writeErr != nil {
+				h.writing = true
 				return total, writeErr
 			}
 		}
@@ -246,7 +251,7 @@ func (t *tunnel) run() {
 		case <-tick.C:
 			if t.reason == "" {
 				for i := range t.halves {
-					if socketAborted(t.halves[i].src) {
+					if socketAborted(t.halves[i].src, !t.finished[1-i]) {
 						t.cut(abortReason(i))
 						break
 					}
@@ -293,6 +298,12 @@ func (t *tunnel) forward(i int, done chan<- halfResult) {
 func (t *tunnel) ended(r halfResult) {
 	i := r.direction
 	h := &t.halves[i]
+	// A simultaneous write can consume the reset, leaving an apparent
+	// EOF on this side. Check before passing a normal end to the peer.
+	if socketAborted(h.src, !t.finished[1-i]) {
+		t.cut(abortReason(i))
+		return
+	}
 	if r.err != nil {
 		switch {
 		case errors.Is(r.err, errTunnelIdle):
@@ -398,10 +409,8 @@ func (t *tunnel) drain() {
 func (h *tunnelHalf) copy(clock *tunnelClock) error {
 	sockets := newSocketCopier(h.dst, h.src, clock)
 	if sockets == nil {
-		n, err := idleCopy(h.dst, h.reader, h.src, clock)
+		n, err := h.idleCopy(clock)
 		h.sent = n
-		var op *net.OpError
-		h.writing = errors.As(err, &op) && op.Op == "write"
 		return err
 	}
 	if err := h.drainReader(); err != nil {
