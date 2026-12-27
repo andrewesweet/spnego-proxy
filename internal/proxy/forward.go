@@ -365,6 +365,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 
 	slog.Debug("proxy request", "method", req.Method, "uri", req.RequestURI, "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia), "iter", iter)
 	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.proxyConn, req, func() error {
+		keepEmptyOptionsPath(req, true)
 		return req.WriteProxy(s.proxyConn)
 	}, func() (*http.Response, error) {
 		return readUpstreamResponse(s.upstreamReader, req, s.cfg.Pseudonym)
@@ -419,11 +420,10 @@ func (s *ClientSession) tunnelViaUpstream(req *http.Request) {
 	handleConnectTunnel(s.conn, proxyConn, s.reqReader, req, s.cfg.Pseudonym, s.clientAddr, s.cfg.IdleTimeout)
 }
 
-// writeResponse relays one response to the client.
-// Response.Write reads the body to its end and closes
-// it, so no separate drain follows: a read or close failure on the body comes
-// back from Write as the error, and callers treat it as fatal because a failed
-// write leaves the client stream misaligned (D2).
+// writeResponse relays one response to the client. relayResponse reads the body
+// to its end, so no separate drain follows: a read or close failure on the body
+// comes back as the error, and callers treat it as fatal because a failed write
+// leaves the client stream misaligned (D2).
 // Shutdown is checked against the context before serialization, independently
 // of the idle-connection watcher. Do not hold s.mu across Write: cancellation
 // must not block on or alter a response whose serialization has already begun.
@@ -433,7 +433,7 @@ func (s *ClientSession) writeResponse(resp *http.Response) error {
 		resp.Close = true
 	default:
 	}
-	err := resp.Write(s.conn)
+	err := relayResponse(s.conn, resp)
 	// Write has already closed the body when it succeeded; this close only
 	// releases it on the error path.
 	_ = resp.Body.Close()
