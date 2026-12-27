@@ -1,0 +1,12 @@
+# BREAKER-9: the breaker closes after half of its time
+--- a/internal/proxy/circuit_breaker.go
++++ b/internal/proxy/circuit_breaker.go
+@@ -51,7 +51,7 @@
+ 	settings := gobreaker.Settings{
+ 		Name:        "spnego-token",
+ 		MaxRequests: 1,
+-		Timeout:     timeout,
++		Timeout:     timeout / 2,
+ 		ReadyToTrip: func(counts gobreaker.Counts) bool {
+ 			return counts.ConsecutiveFailures >= threshold
+ 		},
