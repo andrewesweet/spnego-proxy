@@ -61,9 +61,9 @@ func parseFlags(args []string) (*cliConfig, *flag.FlagSet, error) {
 	fs.StringVar(&c.SPN, "spn", "", "service principal name; accepts service@host or service/host (default: derived from -proxy)")
 	fs.BoolVar(&c.Debug, "debug", false, "turn on debugging")
 
-	fs.DurationVar(&c.DialTimeout, "dial-timeout", 30*time.Second, "timeout for connecting to upstream proxy")
-	fs.DurationVar(&c.ReadTimeout, "read-timeout", 30*time.Second, "timeout for reading client HTTP request")
-	fs.DurationVar(&c.DrainTimeout, "drain-timeout", 30*time.Second, "timeout for draining in-flight connections on shutdown")
+	fs.DurationVar(&c.DialTimeout, "dial-timeout", 30*time.Second, "time for DNS, TCP and TLS to the upstream proxy or a direct target (0 to disable)")
+	fs.DurationVar(&c.ReadTimeout, "read-timeout", 30*time.Second, "time to receive the client request head (0 to disable)")
+	fs.DurationVar(&c.DrainTimeout, "drain-timeout", 30*time.Second, "time to drain connections on shutdown (0 to stop immediately)")
 	fs.DurationVar(&c.KeepAlive, "keepalive", 30*time.Second, "TCP keepalive period for idle connection detection (0 to disable)")
 	fs.DurationVar(&c.IdleTimeout, "idle-timeout", 5*time.Minute,
 		"idle timeout for CONNECT tunnels; connections with no data flow are closed after this duration (0 to disable)")
@@ -71,7 +71,7 @@ func parseFlags(args []string) (*cliConfig, *flag.FlagSet, error) {
 		"timeout for the next bytes of a response from the upstream proxy or a -noproxy target (0 to disable)")
 	fs.DurationVar(&c.TunnelSetupTimeout, "tunnel-setup-timeout", 10*time.Minute,
 		"timeout for setting up a CONNECT tunnel from admission to its outcome (0 to disable)")
-	fs.IntVar(&c.MaxConns, "max-conns", 512, "maximum number of concurrent connections (0 for unlimited)")
+	fs.IntVar(&c.MaxConns, "max-conns", 512, "concurrent client limit (503 when full, 0 for unlimited)")
 	fs.StringVar(&c.ConnectPorts, "connect-ports", "443", "comma-separated list of ports allowed for CONNECT tunneling (default: 443; use "+proxy.ConnectPortWildcard+" for all)")
 	fs.StringVar(&c.AllowedIPs, "allowed-ips", "",
 		"comma-separated list of allowed client IPs or CIDR ranges (empty = allow all; recommended when binding to non-loopback)")
@@ -83,7 +83,7 @@ func parseFlags(args []string) (*cliConfig, *flag.FlagSet, error) {
 		"circuit breaker cooldown duration")
 
 	fs.BoolVar(&c.Forwarded, "forwarded", false, "inject RFC 7239 Forwarded header with obfuscated client identifier")
-	fs.BoolVar(&c.XForwardedFor, "x-forwarded-for", false, "inject X-Forwarded-For, X-Forwarded-Proto, and X-Forwarded-Host headers")
+	fs.BoolVar(&c.XForwardedFor, "x-forwarded-for", false, "append X-Forwarded-For and replace X-Forwarded-Proto and X-Forwarded-Host")
 
 	fs.BoolVar(&c.UpstreamTLS, "upstream-tls", false,
 		"use TLS for upstream proxy connection")
@@ -96,7 +96,7 @@ func parseFlags(args []string) (*cliConfig, *flag.FlagSet, error) {
 	fs.StringVar(&c.CfgFile, "config", "", "kerberos config file")
 	fs.StringVar(&c.User, "user", "", "kerberos user name")
 	fs.StringVar(&c.Realm, "realm", "", "kerberos realm")
-	fs.StringVar(&c.PasswordFile, "password-file", "", "password file path (re-read for each login; logins stop after a KDC password rejection until the password value changes; trailing CR/LF ignored)")
+	fs.StringVar(&c.PasswordFile, "password-file", "", "password file path (4096 bytes maximum, re-read for each login; logins stop after a KDC password rejection until the password value changes; trailing CR/LF ignored)")
 	fs.Int64Var(&c.PasswordTries, "password-tries", 4,
 		"password proofs the KDC did not accept before the pause (0 to 4294967295; 0 disables the limit)")
 	fs.DurationVar(&c.PasswordPause, "password-pause", 17*time.Minute,
