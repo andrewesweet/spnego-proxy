@@ -677,44 +677,18 @@ func runPtRuleTunnel15(ctx context.Context, cc *CaseContext) error {
 	return errors.Join(failures...)
 }
 
-type ptNotMeasuredError struct{ err error }
-
-func (e *ptNotMeasuredError) Error() string { return "not measured: " + e.err.Error() }
-func (e *ptNotMeasuredError) Unwrap() error { return e.err }
-
-func ptNotMeasured(format string, args ...any) error {
-	return &ptNotMeasuredError{err: fmt.Errorf(format, args...)}
-}
-
 func ptPayloadEvidence(label string, got, want []byte) error {
 	if !bytes.HasPrefix(want, got) {
 		return fmt.Errorf("%s: received bytes are not a prefix of what was sent: got %s, want a prefix of %s",
 			label, rawSnippet(got, 128), rawSnippet(want, 128))
 	}
 	if len(got) != len(want) {
-		return ptNotMeasured("%s: receiver saw %d of %d provably sent bytes before the reset", label, len(got), len(want))
+		return notMeasured("%s: receiver saw %d of %d provably sent bytes before the reset", label, len(got), len(want))
 	}
 	return nil
 }
 
 func ptTunnel15Sub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixtures, link, dir string) error {
-	var last error
-	for attempt := 1; attempt <= 3; attempt++ {
-		err := ptTunnel15Attempt(ctx, cc, k, fx, link, dir)
-		if err == nil {
-			return nil
-		}
-		var nm *ptNotMeasuredError
-		if errors.As(err, &nm) {
-			last = err
-			continue
-		}
-		return err
-	}
-	return fmt.Errorf("not measured after 3 tries: %w", last)
-}
-
-func ptTunnel15Attempt(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixtures, link, dir string) error {
 	var tlsConf *tls.Config
 	if link == "tls13" {
 		tlsConf = ptNewTLS13Server(fx)
@@ -819,31 +793,31 @@ func ptTunnel15Attempt(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tls
 		case rAt = <-resetCh:
 		case <-time.After(time.Second):
 			if errs := srv.Errors(); len(errs) > 0 {
-				return ptNotMeasured("far side script: %s", strings.Join(errs, "; "))
+				return notMeasured("far side script: %s", strings.Join(errs, "; "))
 			}
-			return ptNotMeasured("far side recorded no reset time before the client reset")
+			return notMeasured("far side recorded no reset time before the client reset")
 		}
 		if rAt.IsZero() {
-			return ptNotMeasured("far side recorded no reset time before the client reset")
+			return notMeasured("far side recorded no reset time before the client reset")
 		}
 		if at.Sub(rAt) > ptF+ptTol {
 			return fmt.Errorf("client reset came %s after far-side reset, want at once or within F=5s", at.Sub(rAt).Round(time.Millisecond))
 		}
 		if errs := srv.Errors(); len(errs) > 0 {
-			return ptNotMeasured("far side script: %s", strings.Join(errs, "; "))
+			return notMeasured("far side script: %s", strings.Join(errs, "; "))
 		}
 		return nil
 	}
 	// Client aborts: far side reads all the time.
 	if _, err := conn.Write(payload); err != nil {
-		return ptNotMeasured("write client payload: %v", err)
+		return notMeasured("write client payload: %v", err)
 	}
 	local, ok := conn.LocalAddr().(*net.TCPAddr)
 	if !ok {
 		return errors.New("client has no local TCP address")
 	}
 	if err := ptWaitProxyReceived(conn, ptAddrPort(p.Addr), local.Port, 3*time.Second); err != nil {
-		return ptNotMeasured("proxy did not receive client payload: %v", err)
+		return notMeasured("proxy did not receive client payload: %v", err)
 	}
 	abortAt := time.Now()
 	closeRuleReset(conn)
@@ -851,13 +825,13 @@ func ptTunnel15Attempt(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tls
 	select {
 	case res = <-farCh:
 	case <-time.After(8 * time.Second):
-		return ptNotMeasured("far side did not observe an end after the client reset")
+		return notMeasured("far side did not observe an end after the client reset")
 	}
 	if res.timedOut {
-		return ptNotMeasured("far side stayed open after the client reset")
+		return notMeasured("far side stayed open after the client reset")
 	}
 	if res.script != "" {
-		return ptNotMeasured("far side script: %s", res.script)
+		return notMeasured("far side script: %s", res.script)
 	}
 	if err := ptPayloadEvidence("far side after client reset", res.data, payload); err != nil {
 		return err
@@ -870,13 +844,13 @@ func ptTunnel15Attempt(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tls
 		return fmt.Errorf("far side connection ended with %v, want ECONNRESET (reset) after client reset", res.endErr)
 	}
 	if res.at.IsZero() {
-		return ptNotMeasured("far side recorded no reset time")
+		return notMeasured("far side recorded no reset time")
 	}
 	if res.at.Sub(abortAt) > ptF+ptTol {
 		return fmt.Errorf("far side reset came %s after client reset, want at once or within F=5s", res.at.Sub(abortAt).Round(time.Millisecond))
 	}
 	if errs := srv.Errors(); len(errs) > 0 {
-		return ptNotMeasured("far side script: %s", strings.Join(errs, "; "))
+		return notMeasured("far side script: %s", strings.Join(errs, "; "))
 	}
 	return nil
 }
@@ -1116,7 +1090,7 @@ func ptTunnel16IdleSub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tls
 	select {
 	case res := <-farCh:
 		if res.timedOut || res.at.IsZero() {
-			return ptNotMeasured("far side did not observe a reset within its T+F+1s deadline")
+			return notMeasured("far side did not observe a reset within its T+F+1s deadline")
 		}
 		if errors.Is(res.err, io.EOF) {
 			return errors.New("far side saw an ordinary end (FIN/EOF) instead of a reset at -idle-timeout")
@@ -1257,7 +1231,7 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 		select {
 		case res := <-farCh:
 			if res.timedOut || res.at.IsZero() {
-				return ptNotMeasured("far->client progress: far side did not end within its own deadline")
+				return notMeasured("far->client progress: far side did not end within its own deadline")
 			}
 			if !ptIsReset(res.err) {
 				return fmt.Errorf("far->client progress: far side ended with %v, want reset", res.err)
@@ -1290,7 +1264,7 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 	select {
 	case farReadAt = <-gotCh:
 	case <-time.After(T + ptF + 4*time.Second):
-		return ptNotMeasured("client->far progress: far side did not receive all upload progress")
+		return notMeasured("client->far progress: far side did not receive all upload progress")
 	}
 	lastProgress = farReadAt
 	_ = conn.SetReadDeadline(time.Now().Add(lastProgress.Add(T+ptF+ptTol).Sub(time.Now()) + 2*time.Second))
@@ -1317,7 +1291,7 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 	select {
 	case res := <-farCh:
 		if res.timedOut || res.at.IsZero() {
-			return ptNotMeasured("client->far progress: far side did not end within its own deadline")
+			return notMeasured("client->far progress: far side did not end within its own deadline")
 		}
 		if !bytes.Equal(res.data, bytes.Repeat([]byte(chunk), 7)) {
 			return fmt.Errorf("client->far progress: far side received %q, want 7 copies of %q", string(res.data), chunk)
