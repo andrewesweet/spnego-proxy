@@ -12,9 +12,9 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/andrewesweet/spnego-proxy/internal/proxy"
-	"golang.org/x/net/netutil"
 )
 
 func init() {
@@ -73,7 +73,6 @@ func main() {
 
 	logArgs := []any{"addr", c.Addr, "proxy", c.Proxy, "via_pseudonym", pseudonym}
 	if c.MaxConns > 0 {
-		l = netutil.LimitListener(l, c.MaxConns)
 		logArgs = append(logArgs, "max_conns", c.MaxConns)
 	}
 	slog.Info("listening", logArgs...)
@@ -81,6 +80,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	proxy.Serve(ctx, l, cfg, c.DrainTimeout)
-	_ = provider.Close()
+	serve(ctx, l, cfg, c.DrainTimeout)
+}
+
+// serve runs the proxy until ctx is done and then closes the token provider.
+func serve(ctx context.Context, l net.Listener, cfg proxy.Config, drainTimeout time.Duration) {
+	proxy.Serve(ctx, l, cfg, drainTimeout)
+	if err := cfg.Provider.Close(); err != nil {
+		slog.Error("failed to close token provider", "error", err)
+	}
 }

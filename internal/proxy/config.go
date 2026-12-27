@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +63,7 @@ type Config struct {
 	ReadTimeout  time.Duration
 	KeepAlive    time.Duration
 	IdleTimeout  time.Duration
+	MaxConns     int // concurrent client connections; 0 or less means no limit
 	ConnectPorts []string
 	AllowedIPs   []*net.IPNet
 	NoProxy      *NoProxyMatcher
@@ -138,4 +140,17 @@ func ipAllowed(ip net.IP, allowList []*net.IPNet) bool {
 // An empty allowedPorts slice means all ports are permitted.
 func connectPortAllowed(port string, allowedPorts []string) bool {
 	return len(allowedPorts) == 0 || slices.ContainsFunc(allowedPorts, func(p string) bool { return p == ConnectPortWildcard || p == port })
+}
+
+// connectTargetPort returns the port of a CONNECT request target. It reports
+// false unless the target is host:port with a port from 1 to 65535: RFC 9110
+// §9.3.6 gives CONNECT no default port and requires an empty or invalid one to
+// be rejected.
+func connectTargetPort(target string) (port string, ok bool) {
+	host, port, err := net.SplitHostPort(target)
+	if err != nil || host == "" || strings.ContainsAny(host, "@/?#") {
+		return "", false
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	return port, err == nil && n > 0
 }
