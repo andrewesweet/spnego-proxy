@@ -1,23 +1,23 @@
 mod common;
 
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use common::{
     RunningProxy, Wire, config, error_tokens, ok_tokens, parse_head, read_response, spawn_server,
 };
-use spnego_proxy::auth::AuthError;
+use spnego_proxy::auth::{AuthError, Lent, Mint, TokenSource, queue};
 use spnego_proxy::net::NoProxy;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-const CREDENTIAL_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nKerberos credentials are expired or unavailable.\n\nSuggested action: Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status.\n";
-const NEGOTIATION_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nSPNEGO negotiation with the KDC failed.\n\nSuggested action: Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable.\n";
+const CREDENTIAL_BODY: &str = "spnego-proxy error: proxy_configuration_error\n\nKerberos credentials are expired or unavailable.\n\nSuggested action: Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status.\n";
+const NEGOTIATION_BODY: &str = "spnego-proxy error: proxy_configuration_error\n\nSPNEGO negotiation with the KDC failed.\n\nSuggested action: Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable.\n";
 const BREAKER_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nToken acquisition is temporarily disabled after repeated failures (circuit breaker open).\n\nSuggested action: The proxy will automatically retry after a cooldown period. Check Kerberos credentials and the KDC. Run 'klist' to verify ticket status.\n";
 const OTHER_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nThe proxy failed to acquire a SPNEGO authentication token.\n\nSuggested action: Check Kerberos credentials. Run 'klist' to verify a valid ticket exists, or 'kinit' to obtain a new one.\n";
 const REJECTED_BODY: &str = "spnego-proxy error: proxy_internal_error\n\nThe upstream proxy rejected this proxy's Kerberos authentication.\n\nSuggested action: Check that this account may use the upstream proxy and that -spn names its Kerberos service. The upstream answered 407.\n";
-const MISMATCHED_TARGET_BODY: &str = "spnego-proxy error: http_request_denied\n\nPipelined request is incompatible with the existing direct connection.\n\nSuggested action: Open a new connection to the proxy and retry.\n";
 
 fn empty_ok() -> Vec<u8> {
     b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()
@@ -34,17 +34,34 @@ async fn assert_auth_error_answers(error: AuthError, expected_body: &str) {
         .expect("send request");
 
     let response = read_response(&mut client).await;
-    assert_eq!(response.status(), 502);
-    assert_eq!(
-        response.header("Proxy-Status"),
-        Some("spnego-proxy; error=proxy_internal_error")
-    );
+    if expected_body.starts_with("spnego-proxy error: proxy_configuration_error") {
+        assert_eq!(response.status(), 500);
+        assert_eq!(
+            response.header("Proxy-Status"),
+            Some("spnego-proxy; error=proxy_configuration_error")
+        );
+        assert_eq!(response.header("Retry-After"), None);
+    } else {
+        assert_eq!(response.status(), 503);
+        assert_eq!(
+            response.header("Proxy-Status"),
+            Some("spnego-proxy; error=proxy_internal_error")
+        );
+        let retry = if expected_body == BREAKER_BODY {
+            "30"
+        } else {
+            "1"
+        };
+        assert_eq!(response.header("Retry-After"), Some(retry));
+    }
+    assert_eq!(response.header("Via"), None);
+    assert_eq!(response.header("Date"), None);
     let expected_length = expected_body.len().to_string();
     assert_eq!(
         response.header("Content-Length"),
         Some(expected_length.as_str())
     );
-    assert_eq!(response.header("Connection"), Some("close"));
+    assert_eq!(response.header("Connection"), None);
     assert_eq!(
         String::from_utf8(response.body).expect("error body is UTF-8"),
         expected_body
@@ -56,7 +73,7 @@ async fn assert_auth_error_answers(error: AuthError, expected_body: &str) {
 }
 
 #[tokio::test]
-async fn credential_auth_error_answers_502_with_fixed_body() {
+async fn credential_auth_error_answers_with_fixed_body() {
     assert_auth_error_answers(
         AuthError::Credential("KDC_ERR_PREAUTH_FAILED".into()),
         CREDENTIAL_BODY,
@@ -65,21 +82,37 @@ async fn credential_auth_error_answers_502_with_fixed_body() {
 }
 
 #[tokio::test]
-async fn negotiation_auth_error_answers_502_with_fixed_body() {
+async fn negotiation_auth_error_answers_with_fixed_body() {
     assert_auth_error_answers(
         AuthError::Negotiation("SPN mismatch".into()),
         NEGOTIATION_BODY,
     )
     .await;
+    assert_auth_error_answers(
+        AuthError::Temporary {
+            message: "KDC unavailable".into(),
+            negotiation: true,
+            until: Instant::now(),
+        },
+        &NEGOTIATION_BODY.replace("proxy_configuration_error", "proxy_internal_error"),
+    )
+    .await;
 }
 
 #[tokio::test]
-async fn breaker_open_auth_error_answers_502_with_fixed_body() {
-    assert_auth_error_answers(AuthError::BreakerOpen { threshold: 3 }, BREAKER_BODY).await;
+async fn breaker_open_auth_error_answers_with_fixed_body() {
+    assert_auth_error_answers(
+        AuthError::BreakerOpen {
+            threshold: 3,
+            until: Instant::now() + Duration::from_secs(30),
+        },
+        BREAKER_BODY,
+    )
+    .await;
 }
 
 #[tokio::test]
-async fn other_auth_error_answers_502_with_fixed_body() {
+async fn other_auth_error_answers_with_fixed_body() {
     assert_auth_error_answers(
         AuthError::Other("generic GSS-API failure".into()),
         OTHER_BODY,
@@ -192,8 +225,10 @@ async fn second_request_for_unmatched_host_after_direct_goes_upstream() {
     drop(client);
 }
 
+/// HTTP-8. A CONNECT after a direct exchange chooses its route afresh and opens a new connection,
+/// even when it names the same destination.
 #[tokio::test]
-async fn connect_for_same_host_on_used_direct_connection_is_refused() {
+async fn connect_after_a_direct_request_opens_a_fresh_connection_for_the_tunnel() {
     let target = spawn_server(|_| empty_ok()).await;
     let upstream = spawn_server(|_| empty_ok()).await;
     let (tokens, _) = ok_tokens("tok");
@@ -202,31 +237,35 @@ async fn connect_for_same_host_on_used_direct_connection_is_refused() {
     let proxy = RunningProxy::start(cfg).await;
     let mut client = Wire::connect(proxy.addr).await;
     let authority = target.addr.to_string();
-    let get = format!("GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    let pipeline = format!(
+        "GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\n\r\n\
+         CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"
+    );
     client
-        .write_all(get.as_bytes())
+        .write_all(pipeline.as_bytes())
         .await
-        .expect("send direct GET");
+        .expect("send pipelined GET and CONNECT");
     let first = read_response(&mut client).await;
     assert_eq!(first.status(), 200);
-
-    let connect = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
-    client
-        .write_all(connect.as_bytes())
+    let tunnel_head = client
+        .read_head_bytes()
         .await
-        .expect("send CONNECT on used direct connection");
-    let second = read_response(&mut client).await;
-    assert_eq!(second.status(), 400);
-    assert_eq!(
-        second.header("Proxy-Status"),
-        Some("spnego-proxy; error=http_request_denied")
-    );
-    assert_eq!(
-        String::from_utf8(second.body).expect("error body is UTF-8"),
-        MISMATCHED_TARGET_BODY
-    );
-    assert_eq!(target.connection_count(), 1);
-    assert_eq!(target.request_count(), 1);
+        .expect("read CONNECT response head");
+    let tunnel_head = parse_head(&tunnel_head);
+    assert_eq!(tunnel_head.status(), 200);
+
+    let through = format!("GET /through-tunnel HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    client
+        .write_all(through.as_bytes())
+        .await
+        .expect("send request through tunnel");
+    let response = read_response(&mut client).await;
+    assert_eq!(response.status(), 200);
+
+    assert_eq!(target.connection_count(), 2);
+    assert_eq!(target.request_count(), 2);
+    assert_eq!(target.requests()[0].target(), "/");
+    assert_eq!(target.requests()[1].target(), "/through-tunnel");
     assert_eq!(upstream.connection_count(), 0);
     drop(client);
 }
@@ -827,4 +866,309 @@ async fn bytes_after_a_large_response_never_answer_the_next_request() {
             .expect("send request");
         assert_eq!(read_response(&mut client).await.body.len(), expected);
     }
+}
+
+/// HTTP-14. A loop error does not spoil the pipelined request behind it.
+#[tokio::test]
+async fn a_pipelined_request_after_a_loop_error_gets_its_own_answer() {
+    let upstream = spawn_server(|_| empty_ok()).await;
+    let (tokens, _) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(upstream.addr, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    let pipeline = concat!(
+        "GET http://a.example.test/one HTTP/1.1\r\nHost: a.example.test\r\n\
+         Via: 1.1 spnego-proxy-test\r\n\r\n",
+        "GET http://b.example.test/two HTTP/1.1\r\nHost: b.example.test\r\n\r\n",
+    );
+    client
+        .write_all(pipeline.as_bytes())
+        .await
+        .expect("send pipelined requests");
+    let first = read_response(&mut client).await;
+    assert_eq!(first.status(), 502);
+    assert_eq!(
+        first.header("Proxy-Status"),
+        Some("spnego-proxy; error=proxy_loop_detected")
+    );
+    assert_eq!(first.header("Connection"), None);
+    let second = read_response(&mut client).await;
+    assert_eq!(second.status(), 200);
+    assert_eq!(upstream.request_count(), 1);
+    assert_eq!(upstream.requests()[0].target(), "http://b.example.test/two");
+    drop(client);
+}
+
+/// HTTP-14. A complete upload followed by a local error keeps the next pipelined request clean.
+#[tokio::test]
+async fn a_pipelined_request_after_a_complete_upload_error_is_answered_in_order() {
+    for body in [
+        "Content-Length: 8\r\n\r\nbody-one",
+        "Transfer-Encoding: chunked\r\n\r\n8\r\nbody-one\r\n0\r\n\r\n",
+    ] {
+        let seen = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let record = Arc::clone(&seen);
+        let upstream = scripted(move |number, mut wire| {
+            let record = Arc::clone(&record);
+            async move {
+                let head_bytes = wire.read_head_bytes().await.expect("upstream head");
+                let head = parse_head(&head_bytes);
+                let mut forwarded = Vec::new();
+                if let Some(length) = head.header("Content-Length") {
+                    let length: usize = length.parse().expect("numeric length");
+                    forwarded = wire.read_exact(length).await.expect("fixed body");
+                } else if head.header("Transfer-Encoding").is_some() {
+                    loop {
+                        let byte = wire.read_exact(1).await.expect("chunk byte");
+                        forwarded.push(byte[0]);
+                        if forwarded.ends_with(b"0\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+                record
+                    .lock()
+                    .expect("record lock")
+                    .push((head.target().to_owned(), forwarded));
+                if number == 1 {
+                    let _ = wire.write_all(b"NOT HTTP\r\n\r\n").await;
+                } else {
+                    let _ = wire
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecond",
+                        )
+                        .await;
+                }
+            }
+        })
+        .await;
+        let (tokens, _) = ok_tokens("tok");
+        let proxy = RunningProxy::start(config(upstream, tokens)).await;
+        let mut client = Wire::connect(proxy.addr).await;
+        let pipeline = format!(
+            "POST http://example.test/first HTTP/1.1\r\nHost: example.test\r\n{body}\
+             GET http://example.test/second HTTP/1.1\r\nHost: example.test\r\n\r\n"
+        );
+        client
+            .write_all(pipeline.as_bytes())
+            .await
+            .expect("send pipeline");
+        let first = read_response(&mut client).await;
+        assert_eq!(first.status(), 502, "{body}");
+        assert_eq!(
+            first.header("Proxy-Status"),
+            Some("spnego-proxy; error=http_protocol_error"),
+            "{body}"
+        );
+        assert_eq!(first.header("Connection"), None, "{body}");
+        let second = read_response(&mut client).await;
+        assert_eq!(second.status(), 200, "{body}");
+        assert_eq!(second.body, b"second", "{body}");
+
+        let recorded = seen.lock().expect("record lock").clone();
+        assert_eq!(recorded.len(), 2, "{body}");
+        assert_eq!(recorded[0].0, "http://example.test/first", "{body}");
+        assert!(
+            recorded[0]
+                .1
+                .windows(b"body-one".len())
+                .any(|window| window == b"body-one"),
+            "{body}: {:?}",
+            String::from_utf8_lossy(&recorded[0].1)
+        );
+        assert!(
+            !recorded[0].1.windows(4).any(|window| window == b"GET "),
+            "{body}"
+        );
+        assert_eq!(recorded[1].0, "http://example.test/second", "{body}");
+        assert!(recorded[1].1.is_empty(), "{body}");
+        drop(client);
+    }
+}
+
+#[tokio::test]
+async fn the_second_connect_uses_the_same_ticket_but_a_new_authenticator() {
+    struct Ticket(u32);
+    impl Mint for Ticket {
+        fn mint(&mut self) -> Option<String> {
+            self.0 += 1;
+            Some(self.0.to_string())
+        }
+    }
+    struct Source(Lent);
+    impl TokenSource for Source {
+        fn token(&mut self) -> Result<String, AuthError> {
+            Ok(self.0.lock().unwrap().mint().unwrap())
+        }
+        fn lend(&self) -> Option<Lent> {
+            Some(Arc::clone(&self.0))
+        }
+        fn refresh(&mut self, _: bool) -> Option<Result<String, AuthError>> {
+            panic!("a request that already waited must not cause a refresh")
+        }
+    }
+    let upstream = spawn_server(|_| {
+        b"HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec()
+    }).await;
+    let (tokens, worker) = queue::start(|| Source(Arc::new(Mutex::new(Ticket(0)))));
+    let proxy = RunningProxy::start(config(upstream.addr, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    client
+        .write_all(b"CONNECT x.test:443 HTTP/1.1\r\nHost: x.test:443\r\n\r\n")
+        .await
+        .unwrap();
+    let response = read_response(&mut client).await;
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response.header("Proxy-Status"),
+        Some("spnego-proxy; error=proxy_internal_error; received-status=407")
+    );
+    assert_eq!(response.header("Connection"), Some("close"));
+    assert_eq!(upstream.connection_count(), 2);
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].header("Proxy-Authorization"),
+        Some("Negotiate 1")
+    );
+    assert_eq!(
+        requests[1].header("Proxy-Authorization"),
+        Some("Negotiate 2")
+    );
+    drop(client);
+    proxy.cancel();
+    assert!(proxy.wait().await);
+    worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn an_idle_client_occupies_a_place_and_an_excess_client_gets_an_empty_503() {
+    let upstream = spawn_server(|_| panic!("no request should reach the upstream")).await;
+    let (tokens, calls) = ok_tokens("unused");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let config = Arc::new(config(upstream.addr, tokens));
+    let run = tokio::spawn(spnego_proxy::server::run(
+        listener,
+        config,
+        Some(1),
+        Some(Duration::from_secs(2)),
+        shutdown.clone(),
+    ));
+    let idle = Wire::connect(addr).await;
+    let mut waiting = Wire::connect(addr).await;
+    let start = Instant::now();
+    waiting
+        .write_all(b"HEAD / HTTP/1.1\r\nHost: x.test\r\n\r\n")
+        .await
+        .unwrap();
+    let response = read_response(&mut waiting).await;
+    assert!(start.elapsed() >= Duration::from_millis(2900));
+    assert_eq!(response.status(), 503);
+    assert_eq!(response.header("Connection"), Some("close"));
+    assert_eq!(response.header("Content-Length"), Some("0"));
+    assert_eq!(response.header("Retry-After"), None);
+    assert_eq!(
+        response.header("Proxy-Status"),
+        Some("spnego-proxy; error=proxy_internal_response")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop((waiting, idle));
+    // The listener is already waiting in accept. When the idle client leaves,
+    // the next client must get its slot without needing a further connection.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut next = Wire::connect(addr).await;
+    next.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    let response = timeout(Duration::from_secs(2), read_response(&mut next))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    drop(next);
+    shutdown.cancel();
+    assert!(run.await.unwrap());
+}
+
+/// A plain request on an authenticated connection needs no token. Expiry and
+/// even an open breaker must leave that connection alone.
+#[tokio::test]
+async fn authenticated_keep_alive_skips_due_refresh_and_an_open_breaker() {
+    use spnego_proxy::auth::breaker::Breaker;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct Ticket(Arc<AtomicBool>);
+    impl Mint for Ticket {
+        fn mint(&mut self) -> Option<String> {
+            panic!("must reuse the connection")
+        }
+        fn usable(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    struct Source {
+        ticket: Lent,
+        calls: Arc<AtomicUsize>,
+    }
+    impl TokenSource for Source {
+        fn token(&mut self) -> Result<String, AuthError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok("first-token".into())
+            } else {
+                Err(AuthError::Credential("login refused".into()))
+            }
+        }
+        fn lend(&self) -> Option<Lent> {
+            Some(Arc::clone(&self.ticket))
+        }
+        fn due(&self) -> Option<SystemTime> {
+            Some(SystemTime::UNIX_EPOCH)
+        }
+        fn refresh(&mut self, _: bool) -> Option<Result<String, AuthError>> {
+            panic!("reuse must not trigger a refresh")
+        }
+    }
+    let valid = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let source = Source {
+        ticket: Arc::new(Mutex::new(Ticket(Arc::clone(&valid)))),
+        calls: Arc::clone(&calls),
+    };
+    let (tokens, worker) = queue::start(move || Breaker::new(source, 1, Duration::from_secs(60)));
+    let upstream = spawn_server(|_| empty_ok()).await;
+    let proxy = RunningProxy::start(config(upstream.addr, tokens.clone())).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    for path in ["first", "due", "open"] {
+        if path == "open" {
+            valid.store(false, Ordering::SeqCst);
+            assert!(matches!(tokens.get().await, Err(AuthError::Credential(_))));
+            assert!(matches!(
+                tokens.get().await,
+                Err(AuthError::BreakerOpen { .. })
+            ));
+        }
+        client
+            .write_all(
+                format!("GET http://example.test/{path} HTTP/1.1\r\nHost: example.test\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_response(&mut client).await.status(), 200);
+    }
+    drop((client, tokens));
+    proxy.cancel();
+    assert!(proxy.wait().await);
+    worker.join().unwrap();
+    assert_eq!(upstream.connection_count(), 1);
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[0].header("Proxy-Authorization"),
+        Some("Negotiate first-token")
+    );
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|r| r.header("Proxy-Authorization").is_none())
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

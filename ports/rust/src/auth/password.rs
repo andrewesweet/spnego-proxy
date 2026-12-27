@@ -99,6 +99,11 @@ pub enum LoginError {
     Rejected(String),
     /// Anything else, such as a KDC that cannot be reached. The password may be right.
     Failed(String),
+    Declined(String),
+    Configuration(String),
+    Retired(String),
+    Doubt(String),
+    Barred(String),
 }
 
 /// Kerberos as this module needs it.
@@ -106,7 +111,7 @@ pub trait Login {
     type Tickets: Tickets;
 
     /// Makes exactly one login.
-    fn login(&self, password: &[u8]) -> Result<Self::Tickets, LoginError>;
+    fn login(&self, proof: &mut Proof, deadline: Instant) -> Result<Self::Tickets, LoginError>;
 }
 
 /// The tickets one login brought.
@@ -115,7 +120,11 @@ pub trait Tickets {
     fn refresh_at(&self) -> SystemTime;
 
     /// Makes a fresh SPNEGO token without the password.
-    fn token(&mut self) -> Result<Vec<u8>, String>;
+    fn expires(&self) -> SystemTime {
+        self.refresh_at()
+    }
+
+    fn token(&mut self, deadline: Instant) -> Result<Vec<u8>, LoginError>;
 
     /// Lets others make tokens from these until they are dropped.
     fn lend(&self) -> Option<Lent> {
@@ -136,17 +145,89 @@ struct Rejection {
     warn_at: Instant,
 }
 
+/// The value used for pre-authentication and whether the request left the process.
+pub struct Proof<'a> {
+    secret: &'a Secret,
+    key: &'a hmac::Key,
+    rejection: Option<&'a Rejection>,
+    fingerprint: Option<hmac::Tag>,
+    pub sent: bool,
+    pub(super) tried: bool,
+}
+
+impl Proof<'_> {
+    pub fn read(&mut self) -> Result<Password, LoginError> {
+        let password =
+            checked(self.secret, self.key, self.rejection).map_err(LoginError::Barred)?;
+        self.fingerprint = Some(hmac::sign(self.key, &password));
+        Ok(password)
+    }
+}
+
+fn checked(
+    secret: &Secret,
+    key: &hmac::Key,
+    rejection: Option<&Rejection>,
+) -> Result<Password, String> {
+    let password = secret
+        .read()
+        .map_err(|_| "failed to get password: check password input and file permissions")?;
+    if password.is_empty() || password.contains(&0) {
+        return Err("missing or invalid password".into());
+    }
+    if rejection.is_some_and(|r| hmac::verify(key, &password, r.fingerprint.as_ref()).is_ok()) {
+        return Err(format!(
+            "KDC rejected the configured password; refusing Kerberos logins until the password changes (source: {})",
+            secret.describe()
+        ));
+    }
+    Ok(password)
+}
+
+struct Budget {
+    limit: u32,
+    pause: Duration,
+    spent: u32,
+    reset: Option<Instant>,
+    raised: bool,
+}
+
+impl Budget {
+    fn blocked(&mut self, now: Instant) -> Option<Instant> {
+        if !self.raised && self.reset.is_some_and(|at| now >= at) {
+            self.spent = 0;
+            self.reset = None;
+        }
+        self.reset.filter(|_| self.spent >= self.limit)
+    }
+
+    fn charge(&mut self) {
+        if self.limit != 0 {
+            self.spent += 1;
+            self.raised = true;
+        }
+    }
+}
+
 pub struct PasswordSource<L: Login> {
     login: L,
     secret: Secret,
     key: hmac::Key,
     tickets: Option<L::Tickets>,
+    doubtful: bool,
+    proven: bool,
+    service: Option<Lent>,
     rejection: Option<Rejection>,
+    budget: Budget,
     closed: bool,
 }
 
 impl<L: Login> PasswordSource<L> {
     pub fn new(login: L, secret: Secret) -> Self {
+        Self::with_limits(login, secret, 4, Duration::from_mins(17))
+    }
+
+    pub fn with_limits(login: L, secret: Secret, limit: u32, pause: Duration) -> Self {
         let key = hmac::Key::generate(hmac::HMAC_SHA256, &rand::SystemRandom::new())
             .expect("the operating system provides random numbers");
         Self {
@@ -154,35 +235,19 @@ impl<L: Login> PasswordSource<L> {
             secret,
             key,
             tickets: None,
+            service: None,
+            doubtful: false,
+            proven: false,
             rejection: None,
             closed: false,
+            budget: Budget {
+                limit,
+                pause,
+                spent: 0,
+                reset: None,
+                raised: false,
+            },
         }
-    }
-
-    /// Reads the password to log in with. It is refused while it is the one the KDC rejected.
-    ///
-    /// The caller must use this copy: the file may change back before another read.
-    fn usable_password(&mut self) -> Result<Password, AuthError> {
-        let Some(rejection) = &self.rejection else {
-            return self.secret.read().map_err(|_| {
-                AuthError::Credential(
-                    "failed to get password: check password input and file permissions".into(),
-                )
-            });
-        };
-        let password = self.secret.read().map_err(|_| {
-            AuthError::Credential("KDC rejected the configured password and the password cannot be re-read to check for a correction; check password input and file permissions".into())
-        })?;
-        if hmac::verify(&self.key, &password, rejection.fingerprint.as_ref()).is_ok() {
-            return Err(AuthError::Credential(format!(
-                "KDC rejected the configured password; refusing Kerberos logins until the password changes (source: {})",
-                self.secret.describe()
-            )));
-        }
-        self.rejection = None;
-        log!(Info, "password changed; resuming Kerberos logins",
-            "password_source" => self.secret.describe());
-        Ok(password)
     }
 
     fn warn_rejected(&self) {
@@ -190,59 +255,217 @@ impl<L: Login> PasswordSource<L> {
             "password_source" => self.secret.describe(), "recheck_interval" => "5m0s");
     }
 
-    fn log_in(&mut self) -> Result<L::Tickets, AuthError> {
-        let password = self.usable_password()?;
-        self.login.login(&password).map_err(|error| {
-            let (LoginError::Rejected(message) | LoginError::Failed(message)) = &error;
-            let message = format!("could not acquire client credential: {message}");
-            if matches!(error, LoginError::Rejected(_)) {
-                self.rejection = Some(Rejection {
-                    fingerprint: hmac::sign(&self.key, &password),
+    fn login_bar(&mut self, now: Instant) -> Option<AuthError> {
+        let paused = self.budget.blocked(now);
+        if let Err(message) = checked(&self.secret, &self.key, self.rejection.as_ref()) {
+            return Some(AuthError::Credential(message));
+        }
+        paused.map(|until| AuthError::Temporary {
+            message: "password proofs exhausted".into(),
+            negotiation: false,
+            until,
+        })
+    }
+
+    fn log_in(&mut self, deadline: Instant) -> Result<(), AuthError> {
+        let mut proof = Proof {
+            secret: &self.secret,
+            key: &self.key,
+            rejection: self.rejection.as_ref(),
+            fingerprint: None,
+            sent: false,
+            tried: false,
+        };
+        let outcome = self.login.login(&mut proof, deadline);
+        if proof.tried || proof.sent {
+            self.doubtful = false;
+        }
+        if proof.sent {
+            if outcome.is_err() {
+                self.budget.charge();
+            }
+            if matches!(outcome, Err(LoginError::Rejected(_))) {
+                self.rejection = proof.fingerprint.map(|fingerprint| Rejection {
+                    fingerprint,
                     warn_at: Instant::now() + RECHECK,
                 });
                 self.warn_rejected();
+            } else if outcome.is_ok() && self.rejection.take().is_some() {
+                log!(Info, "password changed; resuming Kerberos logins", "password_source" => self.secret.describe());
             }
-            AuthError::Credential(message)
-        })
+        }
+        match outcome {
+            Ok(tickets) => {
+                self.tickets = Some(tickets);
+                self.proven = false;
+                Ok(())
+            }
+            // A declined replacement does not invalidate a still usable TGT.
+            Err(
+                LoginError::Rejected(_)
+                | LoginError::Barred(_)
+                | LoginError::Configuration(_)
+                | LoginError::Declined(_),
+            ) if self
+                .tickets
+                .as_ref()
+                .is_some_and(|t| SystemTime::now() < t.expires()) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(self.failure(error, false)),
+        }
+    }
+
+    fn attempt(&mut self) -> Result<String, AuthError> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        if let Some(error) = self.barred(Instant::now()) {
+            return Err(error);
+        }
+        let login = self.tickets.is_none()
+            || ((self.doubtful || self.due().is_some_and(|at| SystemTime::now() >= at))
+                && self.login_bar(Instant::now()).is_none());
+        if login {
+            self.log_in(deadline)?;
+        }
+        loop {
+            let tickets = self
+                .tickets
+                .as_mut()
+                .expect("admitted with a TGT or logged in");
+            match tickets.token(deadline) {
+                Ok(token) => {
+                    self.proven = true;
+                    self.service = tickets.lend();
+                    return Ok(STANDARD.encode(token));
+                }
+                Err(error @ (LoginError::Retired(_) | LoginError::Doubt(_)))
+                    if self.proven && !login =>
+                {
+                    // A TGT that worked before can be replaced once in this attempt.
+                    // A refusal of the new TGT must wait for another request.
+                    let failure = self.failure(error, true);
+                    if self.login_bar(Instant::now()).is_some() {
+                        return Err(failure);
+                    }
+                    self.log_in(deadline)?;
+                    if self.proven {
+                        return Err(failure);
+                    }
+                }
+                Err(error) => return Err(self.failure(error, true)),
+            }
+        }
+    }
+
+    fn failure(&mut self, error: LoginError, negotiation: bool) -> AuthError {
+        let message = match error {
+            LoginError::Configuration(m) => {
+                return if negotiation {
+                    AuthError::Negotiation(m)
+                } else {
+                    AuthError::Credential(m)
+                };
+            }
+            LoginError::Barred(m) | LoginError::Rejected(m) if self.tickets.is_none() => {
+                return AuthError::Credential(m);
+            }
+            LoginError::Retired(m) => {
+                self.tickets = None;
+                m
+            }
+            LoginError::Doubt(m) => {
+                self.doubtful = true;
+                m
+            }
+            LoginError::Failed(m)
+            | LoginError::Declined(m)
+            | LoginError::Rejected(m)
+            | LoginError::Barred(m) => m,
+        };
+        let now = Instant::now();
+        // A file edit after the proof does not change this attempt's value.
+        let until = if self.tickets.is_none() {
+            self.budget.blocked(now).unwrap_or(now)
+        } else {
+            now
+        };
+        AuthError::Temporary {
+            message,
+            negotiation,
+            until,
+        }
     }
 }
 
 impl<L: Login> TokenSource for PasswordSource<L> {
-    fn token(&mut self) -> Result<String, AuthError> {
+    fn barred(&mut self, now: Instant) -> Option<AuthError> {
         if self.closed {
-            return Err(AuthError::Credential("token provider is closed".into()));
+            return Some(AuthError::Credential("token provider is closed".into()));
         }
-        let mut tickets = match self.tickets.take() {
-            Some(tickets) if SystemTime::now() < tickets.refresh_at() => tickets,
-            _ => self.log_in()?,
-        };
-        let token = tickets.token();
-        self.tickets = Some(tickets);
-        token
-            .map(|token| STANDARD.encode(token))
-            .map_err(|e| AuthError::Negotiation(format!("could not initialize context: {e}")))
+        if self
+            .tickets
+            .as_ref()
+            .is_some_and(|t| SystemTime::now() < t.expires())
+        {
+            return None;
+        }
+        self.tickets = None;
+        self.login_bar(now)
+    }
+
+    fn token(&mut self) -> Result<String, AuthError> {
+        let mut result = self.attempt();
+        if std::mem::take(&mut self.budget.raised) {
+            // Z starts after any fallback TGS using the previous ticket.
+            let reset = Instant::now() + self.budget.pause;
+            self.budget.reset = Some(reset);
+            if self.budget.spent >= self.budget.limit
+                && self.tickets.is_none()
+                && let Err(AuthError::Temporary { until, .. }) = &mut result
+            {
+                *until = reset;
+            }
+        }
+        result
+    }
+
+    fn refresh(&mut self, challenge: bool) -> Option<Result<String, AuthError>> {
+        if !challenge && self.login_bar(Instant::now()).is_some() {
+            return None;
+        }
+        Some(self.token())
+    }
+
+    fn due(&self) -> Option<SystemTime> {
+        Some(
+            self.tickets
+                .as_ref()
+                .map_or(SystemTime::UNIX_EPOCH, Tickets::refresh_at),
+        )
     }
 
     fn lend(&self) -> Option<Lent> {
-        self.tickets.as_ref()?.lend()
+        self.service.clone()
     }
 
     fn next_check(&self) -> Option<Instant> {
         self.rejection.as_ref().map(|rejection| rejection.warn_at)
     }
 
-    /// Looks for a corrected password without waiting for traffic, and repeats the warning.
     fn check(&mut self) {
-        let _ = self.usable_password();
         if let Some(rejection) = &mut self.rejection {
             rejection.warn_at = Instant::now() + RECHECK;
-            self.warn_rejected();
+            if checked(&self.secret, &self.key, Some(rejection)).is_err() {
+                self.warn_rejected();
+            }
         }
     }
 
     fn close(&mut self) -> Result<(), AuthError> {
         self.closed = true;
         self.tickets = None;
+        self.service = None;
         self.rejection = None;
         if let Secret::Typed(password) = &mut self.secret {
             *password = Zeroizing::default();

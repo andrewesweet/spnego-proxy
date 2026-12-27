@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -37,6 +38,8 @@ pub enum Progress {
 pub struct Patience {
     limit: Option<Duration>,
     progress: Mutex<Progress>,
+    pub consumed: AtomicBool,
+    pub interim: AtomicBool,
 }
 
 impl Patience {
@@ -44,6 +47,8 @@ impl Patience {
         Self {
             limit,
             progress: Mutex::new(Progress::Sending),
+            consumed: AtomicBool::new(false),
+            interim: AtomicBool::new(false),
         }
     }
 
@@ -121,6 +126,8 @@ pub enum ReadError {
     Closed,
     #[error("connection closed in the middle of a message head")]
     CutShort,
+    #[error("request head too large")]
+    TooLarge { request_line: bool },
     #[error("line ends in a bare LF")]
     BareLf,
     #[error("{0}")]
@@ -155,7 +162,8 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
     /// Reads whatever is available, returning how much. Zero means the peer has finished.
     async fn fill(&mut self) -> io::Result<usize> {
         self.buf.reserve(READ_SIZE);
-        let read = self.io.read_buf(self.buf);
+        let mut reader = (&mut *self.io).take(READ_SIZE as u64);
+        let read = reader.read_buf(self.buf);
         let count = match self.patience {
             Some(patience) => patience.wait(read).await?,
             None => read.await?,
@@ -176,25 +184,42 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
 
     /// Reads a request head, skipping the empty lines some clients send before it.
     pub async fn request_head(&mut self) -> Result<Bytes, ReadError> {
+        const LIMIT: usize = 1024 * 1024;
         loop {
             super::head::skip_empty_lines(self.buf);
             // A lone CR may be half of an empty line.
             if !self.buf.is_empty() && self.buf[..] != *b"\r" {
-                return self.head().await;
+                break;
             }
+            self.fill_head().await?;
+        }
+        let mut searched = 0;
+        loop {
+            let end = find_end(self.buf, searched).map_err(|BareLf| ReadError::BareLf)?;
+            if end.unwrap_or(self.buf.len()) > LIMIT {
+                return Err(ReadError::TooLarge {
+                    request_line: !self.buf[..LIMIT].contains(&b'\n'),
+                });
+            }
+            if let Some(end) = end {
+                return Ok(self.buf.split_to(end).freeze());
+            }
+            searched = self.buf.len();
             self.fill_head().await?;
         }
     }
 
-    /// Reads one message head, up to and including its empty line.
+    /// Reads a response. Each line may end in CRLF or LF. Leave all following bytes untouched.
     pub async fn head(&mut self) -> Result<Bytes, ReadError> {
-        let mut searched = 0;
+        let mut searched: usize = 0;
         loop {
-            match find_end(self.buf, searched) {
-                Ok(Some(end)) => return Ok(self.buf.split_to(end).freeze()),
-                Err(BareLf) => return Err(ReadError::BareLf),
-                Ok(None) => searched = self.buf.len(),
+            let start = searched.saturating_sub(2);
+            for lf in memchr::memchr_iter(b'\n', &self.buf[start..]).map(|n| n + start) {
+                if self.buf[..lf].ends_with(b"\n") || self.buf[..lf].ends_with(b"\n\r") {
+                    return Ok(self.buf.split_to(lf + 1).freeze());
+                }
             }
+            searched = self.buf.len();
             self.fill_head().await?;
         }
     }
@@ -326,7 +351,13 @@ where
     let mut arrived = 0;
     let mut can_splice = true;
     loop {
-        match decoder.next(source.buf).map_err(|_| CopyError::Malformed)? {
+        let piece = decoder.next(source.buf).map_err(|_| CopyError::Malformed)?;
+        if (matches!(piece, Piece::End(_)) || decoder.plain() == Some(0))
+            && let Some(listener) = source.listener
+        {
+            listener.consumed.store(true, Ordering::Relaxed);
+        }
+        match piece {
             Piece::Data(data) => write_data(out, &data, coding)
                 .await
                 .map_err(CopyError::Write)?,
@@ -405,6 +436,11 @@ where
             listener.request_moved();
         }
         decoder.passed(count as u64);
+        if decoder.plain() == Some(0)
+            && let Some(listener) = source.listener
+        {
+            listener.consumed.store(true, Ordering::Relaxed);
+        }
         while !splice.is_empty() {
             let to = out.socket().ok_or_else(unsupported);
             let to = to.map_err(CopyError::Write)?;

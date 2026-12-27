@@ -30,6 +30,7 @@ pub struct Breaker<S> {
     state: State,
     threshold: u32,
     cooldown: Duration,
+    refresh_after: Option<Instant>,
 }
 
 impl<S: TokenSource> Breaker<S> {
@@ -39,6 +40,7 @@ impl<S: TokenSource> Breaker<S> {
             state: State::Closed { failures: 0 },
             threshold,
             cooldown,
+            refresh_after: None,
         }
     }
 
@@ -56,15 +58,28 @@ impl<S: TokenSource> Breaker<S> {
 
     /// Asks the source for a token if the breaker allows it at `now`.
     pub fn token_at(&mut self, now: Instant) -> Result<String, AuthError> {
+        let barred = self.source.barred(now);
         if let State::Open { until } = self.state {
             if now < until {
-                return Err(AuthError::BreakerOpen {
-                    threshold: self.threshold,
-                });
+                if let Some(error @ AuthError::Credential(_)) = barred {
+                    return Err(error);
+                }
+                return Err(self.open_error(barred.as_ref(), until));
             }
             self.enter(State::HalfOpen);
         }
+        if let Some(error) = barred {
+            return Err(error);
+        }
         let result = self.source.token();
+        self.finish(now, result)
+    }
+
+    fn finish(
+        &mut self,
+        now: Instant,
+        result: Result<String, AuthError>,
+    ) -> Result<String, AuthError> {
         let next = match (&result, self.state) {
             (Ok(_), _) => State::Closed { failures: 0 },
             (Err(_), State::Closed { failures }) if failures + 1 < self.threshold => {
@@ -78,7 +93,21 @@ impl<S: TokenSource> Breaker<S> {
             },
         };
         self.enter(next);
+        if let (State::Open { until }, Err(error @ AuthError::Temporary { .. })) = (next, &result) {
+            return Err(self.open_error(Some(error), until));
+        }
         result
+    }
+
+    fn open_error(&self, other: Option<&AuthError>, until: Instant) -> AuthError {
+        let until = match other {
+            Some(AuthError::Temporary { until: pause, .. }) => until.max(*pause),
+            _ => until,
+        };
+        AuthError::BreakerOpen {
+            threshold: self.threshold,
+            until,
+        }
     }
 }
 
@@ -87,12 +116,28 @@ impl<S: TokenSource> TokenSource for Breaker<S> {
         self.token_at(Instant::now())
     }
 
-    /// Lent tickets get past the breaker, so there are none while it counts failures.
     fn lend(&self) -> Option<Lent> {
-        match self.state {
-            State::Closed { failures: 0 } => self.source.lend(),
-            _ => None,
+        self.source.lend()
+    }
+
+    fn due(&self) -> Option<std::time::SystemTime> {
+        self.source.due()
+    }
+
+    fn refresh(&mut self, challenge: bool) -> Option<Result<String, AuthError>> {
+        let now = Instant::now();
+        if self.refresh_after.is_some_and(|at| now < at)
+            || matches!(self.state, State::Open{until} if now < until)
+            || self.source.barred(now).is_some()
+        {
+            return None;
         }
+        let result = self.source.refresh(challenge)?;
+        if matches!(self.state, State::Open { .. }) {
+            self.enter(State::HalfOpen);
+        }
+        self.refresh_after = Some(Instant::now() + self.cooldown);
+        Some(self.finish(now, result))
     }
 
     fn next_check(&self) -> Option<Instant> {

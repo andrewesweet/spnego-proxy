@@ -66,22 +66,53 @@ async fn each_flag_adds_its_own_fields_and_nothing_is_added_by_default() {
     }
 }
 
-/// FEAT-FORWARDED-3 and FEAT-FORWARDED-5.
+/// FEAT-FORWARDED-3, FEAT-FORWARDED-5 and HTTP-12.
 #[tokio::test]
-async fn what_an_earlier_proxy_wrote_stays_in_front() {
-    let fields = "Forwarded: for=a\r\nForwarded: for=b\r\nX-Forwarded-For: 10.0.0.1\r\n\
-                  X-Forwarded-For: 10.0.0.2\r\nX-Forwarded-Proto: https\r\n\
-                  X-Forwarded-Host: first.test\r\n";
+async fn forwarded_stays_in_order_and_the_scheme_and_host_are_replaced() {
+    let fields = "Forwarded: for=a\r\nForwarded: for=b\r\n\
+                  X-Forwarded-For: 192.0.2.1\r\nX-Forwarded-For: 192.0.2.2\r\n\
+                  X-Forwarded-Proto: https\r\nx-forwarded-proto: ftp\r\n\
+                  X-Forwarded-Host: first.test\r\nx-forwarded-host: second.test\r\n";
     let head = &forwarded((true, true), false, fields, 1).await[0];
     let entries = values(head, "Forwarded");
     assert_eq!(entries[..2], ["for=a", "for=b"]);
     assert_eq!(entries.len(), 3);
     assert_eq!(
         values(head, "X-Forwarded-For"),
-        ["10.0.0.1", "10.0.0.2", "127.0.0.1"]
+        ["192.0.2.1", "192.0.2.2", "127.0.0.1"]
     );
-    assert_eq!(values(head, "X-Forwarded-Proto"), ["https"]);
-    assert_eq!(values(head, "X-Forwarded-Host"), ["first.test"]);
+    assert_eq!(values(head, "X-Forwarded-Proto"), ["http"]);
+    assert_eq!(values(head, "X-Forwarded-Host"), ["a.test"]);
+
+    let unchanged = &forwarded((true, false), false, fields, 1).await[0];
+    assert_eq!(
+        values(unchanged, "X-Forwarded-For"),
+        ["192.0.2.1", "192.0.2.2"]
+    );
+    assert_eq!(values(unchanged, "X-Forwarded-Proto"), ["https", "ftp"]);
+    assert_eq!(
+        values(unchanged, "X-Forwarded-Host"),
+        ["first.test", "second.test"]
+    );
+}
+
+/// HTTP-12: the host is the authority of the request target, with an explicit port.
+#[tokio::test]
+async fn forwarded_host_keeps_an_explicit_port_from_the_target() {
+    let server = spawn_server(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()).await;
+    let (tokens, _) = ok_tokens("tok");
+    let mut config = config(server.addr, tokens);
+    config.x_forwarded_for = true;
+    let proxy = RunningProxy::start(config).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    client
+        .write_all(b"GET http://a.test:8080/x HTTP/1.1\r\nHost: a.test:8080\r\n\r\n")
+        .await
+        .expect("send");
+    assert_eq!(read_response(&mut client).await.status(), 200);
+    let head = &server.requests()[0];
+    assert_eq!(values(head, "X-Forwarded-Proto"), ["http"]);
+    assert_eq!(values(head, "X-Forwarded-Host"), ["a.test:8080"]);
 }
 
 /// FEAT-FORWARDED-2.

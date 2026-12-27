@@ -19,6 +19,14 @@ const SPARE: usize = 16;
 
 /// Part of a stream that may be a plain socket.
 pub trait Socket {
+    /// The transport, even when TLS or read-ahead prevents splicing.
+    fn tcp(&self) -> Option<&TcpStream> {
+        self.socket()
+    }
+    fn tls12(&self) -> bool {
+        false
+    }
+
     /// The socket, if the bytes of the stream are the bytes on the socket and none were read
     /// ahead.
     fn socket(&self) -> Option<&TcpStream> {
@@ -45,12 +53,26 @@ impl Socket for tcp::WriteHalf<'_> {
 }
 
 impl<S: Socket> Socket for &mut S {
+    fn tcp(&self) -> Option<&TcpStream> {
+        (**self).tcp()
+    }
+    fn tls12(&self) -> bool {
+        (**self).tls12()
+    }
+
     fn socket(&self) -> Option<&TcpStream> {
         (**self).socket()
     }
 }
 
-impl<S> Socket for TlsStream<S> {}
+impl<S: Socket> Socket for TlsStream<S> {
+    fn tcp(&self) -> Option<&TcpStream> {
+        self.get_ref().0.tcp()
+    }
+    fn tls12(&self) -> bool {
+        self.get_ref().1.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2)
+    }
+}
 impl Socket for DuplexStream {}
 impl Socket for Vec<u8> {}
 

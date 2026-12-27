@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::log;
-use crate::session::{Config, serve};
+use crate::session::{Config, refuse_full, serve};
 
 const RETRY_MIN: Duration = Duration::from_millis(5);
 const RETRY_MAX: Duration = Duration::from_secs(1);
@@ -51,7 +51,7 @@ impl Backoff {
 }
 
 /// Serves connections until `shutdown`, then waits up to `drain` for those in progress.
-/// `max_conns` limits how many are served at once; further clients wait in the listen queue.
+/// Up to 64 clients beyond the service limit wait here before the listen queue takes over.
 /// Returns whether every session ended in time.
 pub async fn run(
     listener: TcpListener,
@@ -61,9 +61,10 @@ pub async fn run(
     shutdown: CancellationToken,
 ) -> bool {
     let sessions = TaskTracker::new();
+    let force = CancellationToken::new();
     tokio::select! {
         () = shutdown.cancelled() => {}
-        () = accept(&listener, &config, max_conns, &sessions, &shutdown) => {}
+        () = accept(&listener, &config, max_conns, &sessions, &shutdown, &force) => {}
     }
     log!(Info, "shutting down, draining connections...");
     drop(listener);
@@ -75,6 +76,9 @@ pub async fn run(
         log!(Info, "all connections drained");
     } else {
         log!(Warn, "drain timeout exceeded, forcing exit");
+        force.cancel();
+        // Dropping the session futures resets open tunnels and emits their final records.
+        sessions.wait().await;
     }
     drained
 }
@@ -85,22 +89,63 @@ async fn accept(
     max_conns: Option<usize>,
     sessions: &TaskTracker,
     shutdown: &CancellationToken,
+    force: &CancellationToken,
 ) {
     let slots = max_conns.map(|n| Arc::new(Semaphore::new(n.min(Semaphore::MAX_PERMITS))));
+    // Reserve only the combined capacity before accept. Reserving a service
+    // slot here can strand it in accept while a client already waits for it.
+    let capacity = max_conns.map(|n| {
+        Arc::new(Semaphore::new(
+            n.saturating_add(64).min(Semaphore::MAX_PERMITS),
+        ))
+    });
     let mut backoff = Backoff::default();
     loop {
-        let slot = match &slots {
-            // The semaphore is never closed, so this cannot fail.
-            Some(slots) => Arc::clone(slots).acquire_owned().await.ok(),
+        let place = match &capacity {
+            Some(limit) => Arc::clone(limit).acquire_owned().await.ok(),
             None => None,
         };
         match listener.accept().await {
             Ok((client, address)) => {
                 backoff.reset();
-                let session = serve(client, address, Arc::clone(config), shutdown.clone());
-                sessions.spawn(async move {
-                    session.await;
+                let (config, shutdown, force, slots) = (
+                    Arc::clone(config),
+                    shutdown.clone(),
+                    force.clone(),
+                    slots.clone(),
+                );
+                let reserved = slots
+                    .as_ref()
+                    .and_then(|s| Arc::clone(s).try_acquire_owned().ok());
+                let serve_client = async move {
+                    let _place = place;
+                    let slot = if let Some(slot) = reserved {
+                        Some(slot)
+                    } else if let Some(slots) = slots {
+                        if !config.allow_list.allows(address.ip().to_canonical()) {
+                            serve(client, address, config, shutdown).await;
+                            return;
+                        }
+                        match wait(&shutdown, slots).await {
+                            Some(permit) => Some(permit),
+                            None if shutdown.is_cancelled() => return,
+                            None => {
+                                refuse_full(client).await;
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    serve(client, address, config, shutdown).await;
                     drop(slot);
+                };
+                sessions.spawn(async move {
+                    tokio::select! {
+                        biased;
+                        () = force.cancelled() => {}
+                        () = serve_client => {}
+                    }
                 });
             }
             Err(error) => {
@@ -110,6 +155,18 @@ async fn accept(
                 tokio::time::sleep(delay).await;
             }
         }
+    }
+}
+
+async fn wait(
+    shutdown: &CancellationToken,
+    slots: Arc<Semaphore>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => None,
+        slot = slots.acquire_owned() => slot.ok(),
+        () = tokio::time::sleep(Duration::from_secs(3)) => None,
     }
 }
 

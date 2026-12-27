@@ -2,8 +2,11 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::AsyncWrite;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use bytes::BytesMut;
@@ -12,7 +15,7 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::queue::Tokens;
+use crate::auth::queue::{Stamp, Tokens};
 use crate::dial::{Conn, Dialer, Upstream};
 use crate::error::ProxyError;
 use crate::exchange::{Failure, Terms, exchange, final_head, relay_response, via};
@@ -23,7 +26,7 @@ use crate::http::head::{
 use crate::http::wire::{Patience, Progress, ReadError, Source};
 use crate::log;
 use crate::net::{AllowList, ConnectPorts, Endpoint, NoProxy};
-use crate::tunnel::{End, Prefixed, Side, Tracked, relay};
+use crate::tunnel::{End, Prefixed, Relay, Side, Tracked};
 
 /// Everything the sessions share.
 pub struct Config {
@@ -33,6 +36,7 @@ pub struct Config {
     pub dialer: Dialer,
     pub read_timeout: Option<Duration>,
     pub response_timeout: Option<Duration>,
+    pub tunnel_setup_timeout: Option<Duration>,
     pub idle_timeout: Option<Duration>,
     pub connect_ports: ConnectPorts,
     pub allow_list: AllowList,
@@ -43,13 +47,13 @@ pub struct Config {
 
 /// How long to keep reading from a client that has been told the connection is over. Closing with
 /// unread data would send a reset, which can destroy the response before the client reads it.
-const LINGER: Duration = Duration::from_secs(1);
+const LINGER: Duration = Duration::from_secs(5);
 
 /// Reads what the client still sends, for at most [`LINGER`].
 ///
 /// The limit goes round the whole loop. A new timer for each read would never fire while data is
 /// always ready: tokio makes such a task yield without looking at a timer it has just made.
-async fn linger(client: &mut (impl AsyncRead + Unpin)) {
+pub(crate) async fn linger(client: &mut (impl AsyncRead + Unpin)) {
     let rest = async {
         let mut sink = [0; 1024];
         while let Ok(1..) = client.read(&mut sink).await {}
@@ -57,11 +61,72 @@ async fn linger(client: &mut (impl AsyncRead + Unpin)) {
     let _ = tokio::time::timeout(LINGER, rest).await;
 }
 
+/// Restart F on every successful write. Route refusal bodies through this
+/// writer even when both ends are TCP, so a blocked splice cannot escape F.
+struct Refusal<W> {
+    inner: W,
+    blocked: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<W> Refusal<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            blocked: None,
+        }
+    }
+}
+
+impl<W> crate::splice::Socket for Refusal<W> {}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for Refusal<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write(cx, data);
+        if result.is_ready() {
+            self.blocked = None;
+        } else if self
+            .blocked
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(LINGER)))
+            .as_mut()
+            .poll(cx)
+            .is_ready()
+        {
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+pub(crate) async fn refuse_full(mut client: TcpStream) {
+    let response = ProxyError::Full.response(false);
+    if Refusal::new(&mut client)
+        .write_all(response.as_bytes())
+        .await
+        .is_ok()
+    {
+        let _ = client.shutdown().await;
+        linger(&mut client).await;
+    }
+}
+
 /// What happens to the client connection after a request.
 enum Next {
     Continue,
+    ClientOnly,
     /// The connection now belongs to a tunnel to this server.
-    Tunnel(Conn, String),
+    Tunnel(Box<Conn>, String, String),
     /// The client has its answer, and no more will follow.
     Close,
     /// Close with a reset, as a clean end would make a broken-off response look complete.
@@ -79,9 +144,13 @@ struct Session<'a> {
     client_addr: SocketAddr,
     /// The authenticated connection to the upstream proxy, once a request has needed it.
     upstream: Option<Conn>,
+    stamp: Option<Stamp>,
     /// A connection to a target that bypasses the upstream. It only ever serves that target.
     direct: Option<(Endpoint, Conn)>,
     answered_before: bool,
+    keep_on_error: bool,
+    bypass: bool,
+    connect: bool,
 }
 
 /// A client and a server that talk to each other through this proxy.
@@ -92,6 +161,7 @@ struct Tunnel {
     server: Conn,
     /// The server's name in the request.
     target: String,
+    relay: Relay,
 }
 
 /// Serves one client connection until it ends.
@@ -109,7 +179,7 @@ pub fn serve(
     let conversation = Box::pin(converse(client, client_addr, config, shutdown));
     async move {
         if let Some(tunnel) = conversation.await {
-            tunnel.run(client_addr, idle).await;
+            Box::pin(tunnel.run(client_addr, idle)).await;
         }
         log!(Debug, "stop processing request", "client_addr" => client_addr);
     }
@@ -131,8 +201,12 @@ async fn converse(
         buf: BytesMut::new(),
         client_addr,
         upstream: None,
+        stamp: None,
         direct: None,
         answered_before: false,
+        keep_on_error: false,
+        bypass: false,
+        connect: false,
     };
     let end = if config.allow_list.allows(client_addr.ip()) {
         session.run().await
@@ -146,6 +220,9 @@ async fn converse(
 impl Session<'_> {
     async fn run(&mut self) -> Next {
         loop {
+            self.keep_on_error = false;
+            self.bypass = false;
+            self.connect = false;
             let (head, framing) = match self.next_request().await {
                 Ok(request) => request,
                 Err(end) => return end,
@@ -155,7 +232,7 @@ impl Session<'_> {
                 return Next::Drop;
             }
             let next = self.handle(head, framing).await;
-            let Next::Continue = next else {
+            let (Next::Continue | Next::ClientOnly) = next else {
                 return next;
             };
             self.answered_before = true;
@@ -174,21 +251,33 @@ impl Session<'_> {
         match end {
             Next::Close => {
                 if client.shutdown().await.is_ok() {
-                    linger(&mut client).await;
+                    if self.connect || buf.starts_with(b"CONNECT ") {
+                        linger(&mut client).await;
+                    } else {
+                        // Ordinary HTTP keeps its short close, including at shutdown.
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(1), linger(&mut client)).await;
+                    }
                 }
             }
             Next::Reset => {
                 let _ = client.set_zero_linger();
             }
-            Next::Tunnel(server, target) => {
+            Next::Tunnel(server, target, answer) => {
+                let upstream = (!self.bypass).then(|| self.config.upstream.address.clone());
+                let relay = Relay::new(
+                    answer.as_bytes(),
+                    Some((self.client_addr, target.clone(), upstream)),
+                );
                 return Some(Tunnel {
                     client,
                     buf,
-                    server,
+                    server: *server,
                     target,
+                    relay,
                 });
             }
-            Next::Continue | Next::Drop => {}
+            Next::ClientOnly | Next::Continue | Next::Drop => {}
         }
         None
     }
@@ -216,28 +305,35 @@ impl Session<'_> {
         let raw = match read {
             Ok(raw) => raw,
             Err(error) => {
-                // A request that did not arrive is worth an answer only if it is the first. After
-                // an answered request the client may just be done with the connection.
-                let (gone, malformed) = match &error {
-                    ReadError::Closed => (true, false),
-                    ReadError::Io(e) => (e.kind() != io::ErrorKind::TimedOut, false),
-                    ReadError::CutShort => (false, false),
-                    ReadError::BareLf => (false, true),
+                let cause = match &error {
+                    ReadError::Io(e)
+                        if e.kind() == io::ErrorKind::TimedOut && !self.buf.is_empty() =>
+                    {
+                        ProxyError::RequestTimeout
+                    }
+                    ReadError::TooLarge { request_line: true } => ProxyError::UriTooLong,
+                    ReadError::TooLarge {
+                        request_line: false,
+                    } => ProxyError::HeadersTooLarge,
+                    ReadError::Closed | ReadError::Io(_) => {
+                        log!(Debug, "client connection closed before request",
+                            "error" => error.to_string(), "client_addr" => self.client_addr);
+                        return Err(Next::Drop);
+                    }
+                    ReadError::CutShort if self.answered_before => return Err(Next::Close),
+                    ReadError::CutShort | ReadError::BareLf => {
+                        return Err(self
+                            .refuse(&error.to_string(), !asks_for_head(&self.buf))
+                            .await);
+                    }
                 };
-                if gone {
-                    log!(Debug, "client connection closed before request",
-                        "error" => error.to_string(), "client_addr" => self.client_addr);
-                    return Err(Next::Drop);
-                }
-                if self.answered_before && !malformed {
-                    log!(Debug, "keep-alive loop ended",
-                        "error" => error.to_string(), "client_addr" => self.client_addr);
-                    return Err(Next::Close);
-                }
+                log!(Error, "failed to read request", "error" => error.to_string(),
+                    "error_type" => cause.token(), "client_addr" => self.client_addr);
                 let with_body = !asks_for_head(&self.buf);
-                return Err(self.refuse(&error.to_string(), with_body).await);
+                return Err(self.answer(cause, with_body).await);
             }
         };
+        self.connect = raw.starts_with(b"CONNECT ");
         let with_body = !asks_for_head(&raw);
         let head = match parse_request(&raw) {
             Ok(head) => head,
@@ -280,20 +376,25 @@ impl Session<'_> {
         self.answer(ProxyError::BadRequest, with_body).await
     }
 
-    /// Sends one of the proxy's own errors, after which the connection closes.
+    /// Only a complete, persistent request can be followed by another after a local error.
     async fn answer(&mut self, error: ProxyError, with_body: bool) -> Next {
-        match self
-            .client
-            .write_all(error.response(with_body).as_bytes())
+        let keep = self.keep_on_error && !self.shutdown.is_cancelled();
+        let response = error.render(with_body, keep, self.bypass);
+        match Refusal::new(&mut self.client)
+            .write_all(response.as_bytes())
             .await
         {
+            Ok(()) if keep => Next::Continue,
             Ok(()) => Next::Close,
-            Err(_) => Next::Drop,
+            _ => Next::Drop,
         }
     }
 
     async fn handle(&mut self, mut head: RequestHead, framing: Framing) -> Next {
         let with_body = !head.is("HEAD");
+        self.keep_on_error = !head.is_connect()
+            && !head.closes()
+            && matches!(framing, Framing::None | Framing::Length(0));
         if let Err(error) = self.check(&head) {
             return self.answer(error, with_body).await;
         }
@@ -302,7 +403,7 @@ impl Session<'_> {
                 log!(Debug, "Max-Forwards: 0, responding locally",
                     "method" => head.method_str(), "client_addr" => self.client_addr);
                 let answer = local_answer(&head);
-                return match self.client.write_all(answer.as_bytes()).await {
+                return match self.client.write_all(&answer).await {
                     Ok(()) => Next::Close,
                     Err(_) => Next::Drop,
                 };
@@ -310,6 +411,7 @@ impl Session<'_> {
             Hops::Forward => {}
         }
         let bypass = self.config.noproxy.matching(&head.authority.host);
+        self.bypass = bypass.is_some();
         if let Some(pattern) = bypass {
             log!(Debug, "noproxy bypass",
                 "host" => head.authority.as_str(), "pattern" => pattern,
@@ -352,34 +454,51 @@ impl Session<'_> {
 
     /// Logs in and connects to the upstream proxy. Returns the token to send, or the answer for
     /// the client.
-    async fn dial_upstream(&self, head: &RequestHead) -> Result<(Conn, String), ProxyError> {
-        let token = self.config.tokens.get().await.map_err(|error| {
-            let answer = ProxyError::from(&error);
-            log!(Error, "failed to get SPNEGO token",
+    async fn dial_upstream(
+        &self,
+        head: &RequestHead,
+        retry: Option<Stamp>,
+        deadline: Option<Instant>,
+    ) -> Result<(Conn, String, Stamp), ProxyError> {
+        let issue = self.config.tokens.issue(retry);
+        let (token, stamp) = setup(deadline, "proxy_internal_error", issue)
+            .await?
+            .map_err(|error| {
+                let answer = ProxyError::from(&error);
+                log!(Error, "failed to get SPNEGO token",
                 "error" => error.to_string(), "error_type" => answer.token(),
                 "client_addr" => self.client_addr, "upstream_addr" => self.config.upstream.address,
                 "method" => head.method_str(), "host" => head.authority.as_str());
-            answer
-        })?;
-        let conn = self
-            .config
-            .dialer
+                if retry.is_some() {
+                    ProxyError::AuthenticationRejected
+                } else {
+                    answer
+                }
+            })?;
+        let mut dialer = self.config.dialer;
+        dialer.cap(deadline);
+        let conn = dialer
             .upstream(&self.config.upstream)
             .await
-            .map_err(|error| {
-                let answer = dial_error(&error);
+            .map_err(|(answer, error)| {
                 log!(Error, "failed to connect to proxy",
                     "error" => error.to_string(), "error_type" => answer.token(),
                     "client_addr" => self.client_addr,
                     "upstream_addr" => self.config.upstream.address);
                 answer
             })?;
-        Ok((conn, token))
+        Ok((conn, token, stamp))
     }
 
-    async fn dial_direct(&self, target: &Endpoint, path: &str) -> Result<Conn, ProxyError> {
-        self.config.dialer.direct(target).await.map_err(|error| {
-            let answer = dial_error(&error);
+    async fn dial_direct(
+        &self,
+        target: &Endpoint,
+        path: &str,
+        deadline: Option<Instant>,
+    ) -> Result<Conn, ProxyError> {
+        let mut dialer = self.config.dialer;
+        dialer.cap(deadline);
+        dialer.direct(target).await.map_err(|(answer, error)| {
             let message = if answer == ProxyError::ConnectionTimeout {
                 "noproxy direct dial timeout"
             } else {
@@ -399,14 +518,27 @@ impl Session<'_> {
         let closing = head.closes();
         self.prepare(&mut head, framing);
         self.add_forwarding_fields(&mut head);
-        let mut conn = match self.upstream.take().and_then(Conn::if_quiet) {
-            Some(conn) => conn,
-            // The token authenticates the connection, so only its first request carries one.
-            None => match self.dial_upstream(&head).await {
-                Ok((conn, token)) => {
+        // A retained upstream is already authenticated. If its first write
+        // fails before accepting anything, the request (including its body)
+        // is still untouched and can start afresh. Never replay a partial write.
+        self.stamp = None;
+        let reused = if let Some(mut conn) = self.upstream.take().and_then(Conn::if_quiet) {
+            let request = head.to_bytes(true);
+            match conn.stream.write(&request).await {
+                Ok(n @ 1..) => Some((conn, request, n)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (mut conn, request, sent) = match reused {
+            Some(parts) => parts,
+            None => match self.dial_upstream(&head, None, None).await {
+                Ok((conn, token, stamp)) => {
+                    self.stamp = Some(stamp);
                     head.fields
                         .push("Proxy-Authorization", format_args!("Negotiate {token}"));
-                    conn
+                    (conn, head.to_bytes(true), 0)
                 }
                 Err(error) => return self.answer(error, with_body).await,
             },
@@ -416,7 +548,7 @@ impl Session<'_> {
             "proto" => head.version.as_str(), "client_addr" => self.client_addr,
             "upstream_addr" => self.config.upstream.address);
         let next = self
-            .run_exchange(&mut conn, &head, framing, closing, true)
+            .run_exchange(&mut conn, &head, framing, closing, true, &request[sent..])
             .await;
         if matches!(next, Next::Continue) {
             self.upstream = Some(conn);
@@ -429,6 +561,7 @@ impl Session<'_> {
         if !matches!(&head.target, Target::Resource { scheme, .. } if **scheme == *b"http") {
             log!(Warn, "noproxy target needs a scheme other than http",
                 "host" => head.authority.as_str(), "client_addr" => self.client_addr);
+            self.keep_on_error = false;
             return self.answer(ProxyError::BadRequest, with_body).await;
         }
         let target = head.authority.endpoint(80);
@@ -437,13 +570,20 @@ impl Session<'_> {
         let kept = self.direct.take().filter(|(bound, _)| *bound == target);
         let mut conn = match kept.and_then(|(_, conn)| conn.if_quiet()) {
             Some(conn) => conn,
-            None => match self.dial_direct(&target, "HTTP").await {
+            None => match self.dial_direct(&target, "HTTP", None).await {
                 Ok(conn) => conn,
                 Err(error) => return self.answer(error, with_body).await,
             },
         };
         let next = self
-            .run_exchange(&mut conn, &head, framing, closing, false)
+            .run_exchange(
+                &mut conn,
+                &head,
+                framing,
+                closing,
+                false,
+                &head.to_bytes(false),
+            )
             .await;
         if matches!(next, Next::Continue) {
             self.direct = Some((target, conn));
@@ -454,9 +594,8 @@ impl Session<'_> {
     /// Replaces the fields that belong to the client's connection with this proxy's own.
     fn prepare(&self, head: &mut RequestHead, framing: Framing) {
         head.fields.remove_hop_by_hop(REQUEST_HOP_BY_HOP);
-        let (version, pseudonym) = (head.version.as_str(), &self.config.pseudonym);
         head.fields
-            .push("Via", format_args!("{version} {pseudonym}"));
+            .push("Via", via(head.version, &self.config.pseudonym));
         match framing {
             Framing::Length(length) => head.fields.push("Content-Length", length),
             Framing::Chunked => head.fields.push("Transfer-Encoding", "chunked"),
@@ -477,9 +616,7 @@ impl Session<'_> {
                 ("X-Forwarded-Proto", "http"),
                 ("X-Forwarded-Host", head.authority.as_str()),
             ] {
-                if head.fields.get_all(name).all(<[u8]>::is_empty) {
-                    head.fields.set(name, value);
-                }
+                head.fields.set(name, value);
             }
         }
     }
@@ -491,8 +628,8 @@ impl Session<'_> {
         framing: Framing,
         closing: bool,
         through_upstream: bool,
+        request: &[u8],
     ) -> Next {
-        let request = head.to_bytes(through_upstream);
         let terms = Terms {
             method: &head.method,
             client: head.version,
@@ -506,7 +643,7 @@ impl Session<'_> {
         let result = exchange(
             (&mut self.client, &mut self.buf),
             (&mut conn.stream, &mut conn.buf),
-            &request,
+            request,
             framing,
             &terms,
         )
@@ -514,14 +651,26 @@ impl Session<'_> {
         match result {
             Ok(true) => Next::Continue,
             Ok(false) => Next::Close,
-            Err(failure) => self.fail(failure, head).await,
+            Err(failure) => {
+                self.keep_on_error = matches!(failure, Failure::Reusable(..));
+                match self.fail(failure, head).await {
+                    Next::Continue => Next::ClientOnly,
+                    end => end,
+                }
+            }
         }
     }
 
     /// Ends a failed exchange in the way the client can best understand.
     async fn fail(&mut self, failure: Failure, head: &RequestHead) -> Next {
         match failure {
-            Failure::Answer(answer, error) => {
+            Failure::Reusable(answer, error) | Failure::Answer(answer, error) => {
+                if answer == ProxyError::AuthenticationRejected
+                    && !head.is_connect()
+                    && let Some(stamp) = self.stamp.take()
+                {
+                    self.config.tokens.rejected(stamp);
+                }
                 self.log_failed_answer(answer, &error, head);
                 self.answer(answer, !head.is("HEAD")).await
             }
@@ -575,21 +724,33 @@ impl Session<'_> {
         (self.upstream, self.direct) = (None, None);
         self.prepare(&mut head, Framing::None);
         self.add_forwarding_fields(&mut head);
-        let mut conn = match self.dial_upstream(&head).await {
-            Ok((conn, token)) => {
-                head.fields
-                    .push("Proxy-Authorization", format_args!("Negotiate {token}"));
-                conn
+        let deadline = self
+            .config
+            .tunnel_setup_timeout
+            .map(|limit| Instant::now() + limit);
+        let mut retry = None;
+        loop {
+            let dial = self.dial_upstream(&head, retry, deadline);
+            let result = tokio::select! {
+                biased;
+                _ = self.client.ready(tokio::io::Interest::ERROR) => return Next::Drop,
+                result = dial => result,
+            };
+            let (mut conn, token, stamp) = match result {
+                Ok(parts) => parts,
+                Err(error) => return self.answer(error, true).await,
+            };
+            head.fields
+                .set("Proxy-Authorization", format_args!("Negotiate {token}"));
+            match self.connect_upstream(&mut conn, &head, deadline).await {
+                Ok(Some(response)) => return self.open_tunnel(conn, &response, &head),
+                Ok(None) => return Next::Close,
+                Err(Failure::Answer(ProxyError::AuthenticationRejected, _)) if retry.is_none() => {
+                    log!(Info, "upstream challenged CONNECT, retrying", "client_addr" => self.client_addr);
+                    retry = Some(stamp);
+                }
+                Err(failure) => return self.fail(failure, &head).await,
             }
-            Err(error) => return self.answer(error, true).await,
-        };
-        let result = match self.connect_upstream(&mut conn, &head).await {
-            Ok(established) => established,
-            Err(failure) => return self.fail(failure, &head).await,
-        };
-        match result {
-            Some(response) => self.open_tunnel(conn, &response, &head).await,
-            None => Next::Close,
         }
     }
 
@@ -598,50 +759,85 @@ impl Session<'_> {
         &mut self,
         conn: &mut Conn,
         head: &RequestHead,
+        deadline: Option<Instant>,
     ) -> Result<Option<ResponseHead>, Failure> {
-        let lost = |e: io::Error| Failure::Answer(ProxyError::ConnectionTerminated, e.to_string());
-        conn.stream
-            .write_all(&head.to_bytes(true))
+        let (watch, mut client) = self.client.split();
+        let talk = async {
+            let setup_failed = |error| Failure::Answer(error, "tunnel setup timed out".into());
+            setup(deadline, "connection_write_timeout", async {
+                conn.stream.write_all(&head.to_bytes(true)).await?;
+                conn.stream.flush().await
+            })
             .await
-            .map_err(lost)?;
-        conn.stream.flush().await.map_err(lost)?;
-        let patience = Patience::new(self.config.response_timeout);
-        patience.set(Progress::Sent(Instant::now()));
-        let mut source = Source::with_patience(&mut conn.stream, &mut conn.buf, &patience);
-        let terms = Terms {
-            method: &head.method,
-            client: head.version,
-            expects_continue: head.fields.list_has("Expect", "100-continue"),
-            closing: true,
-            authenticated: true,
-            pseudonym: &self.config.pseudonym,
-            response_timeout: self.config.response_timeout,
-            shutdown: self.shutdown,
-        };
-        let response = final_head(&mut source, &mut self.client, &patience, &terms).await?;
-        if (200..300).contains(&response.status) {
-            return Ok(Some(response));
-        }
-        log!(Debug, "upstream rejected CONNECT",
+            .map_err(setup_failed)?
+            .map_err(|e| {
+                Failure::Answer(
+                    crate::error::tls_error(&e).unwrap_or(ProxyError::ConnectionTerminated),
+                    e.to_string(),
+                )
+            })?;
+            let patience = Patience::new(self.config.response_timeout);
+            patience.set(Progress::Sent(Instant::now()));
+            let mut source = Source::with_patience(&mut conn.stream, &mut conn.buf, &patience);
+            let terms = Terms {
+                method: &head.method,
+                client: head.version,
+                expects_continue: head.fields.list_has("Expect", "100-continue"),
+                closing: true,
+                authenticated: true,
+                pseudonym: &self.config.pseudonym,
+                response_timeout: self.config.response_timeout,
+                shutdown: self.shutdown,
+            };
+            let response = setup(
+                deadline,
+                "http_response_timeout",
+                final_head(&mut source, &mut client, &patience, &terms),
+            )
+            .await
+            .map_err(setup_failed)??;
+            if (200..300).contains(&response.status) {
+                return Ok(Some(response));
+            }
+            log!(Debug, "upstream rejected CONNECT",
             "status" => response.status, "client_addr" => self.client_addr);
-        relay_response(response, &mut source, &mut self.client, &patience, &terms).await?;
-        Ok(None)
+            // An incomplete close-delimited refusal must not look complete at D.
+            let socket = socket2::SockRef::from(watch.as_ref());
+            let _ = socket.set_linger(Some(Duration::ZERO));
+            let result = relay_response(
+                response,
+                &mut source,
+                &mut Refusal::new(&mut client),
+                &patience,
+                &terms,
+            )
+            .await;
+            if result.is_ok() || matches!(result, Err(Failure::Answer(..))) {
+                let _ = socket.set_linger(None);
+            }
+            result?;
+            Ok(None)
+        };
+        tokio::select! {
+            biased;
+            _ = watch.as_ref().ready(tokio::io::Interest::ERROR) => Err(Failure::ClientGone("client aborted".into())),
+            result = talk => result,
+        }
     }
 
     async fn tunnel_direct(&mut self, head: &RequestHead) -> Next {
-        // A client that has used a direct connection for HTTP cannot turn it into a tunnel.
         let target = head.authority.endpoint(443);
-        if self
-            .direct
-            .as_ref()
-            .is_some_and(|(bound, _)| *bound == target)
-        {
-            log!(Warn, "noproxy pipelined CONNECT on HTTP connection",
-                "client_addr" => self.client_addr);
-            return self.answer(ProxyError::MismatchedTarget, true).await;
-        }
         (self.upstream, self.direct) = (None, None);
-        match self.dial_direct(&target, "CONNECT").await {
+        let deadline = self
+            .config
+            .tunnel_setup_timeout
+            .map(|limit| Instant::now() + limit);
+        let result = tokio::select! {
+            biased;
+            _ = self.client.ready(tokio::io::Interest::ERROR) => return Next::Drop,
+            result = self.dial_direct(&target, "CONNECT", deadline) => result,
+        };
+        match result {
             Ok(conn) => {
                 let established = ResponseHead {
                     version: Version::Http11,
@@ -649,19 +845,14 @@ impl Session<'_> {
                     reason: String::new(),
                     fields: crate::http::head::Fields::default(),
                 };
-                self.open_tunnel(conn, &established, head).await
+                self.open_tunnel(conn, &established, head)
             }
             Err(error) => self.answer(error, true).await,
         }
     }
 
     /// Tells the client the tunnel is there.
-    async fn open_tunnel(
-        &mut self,
-        conn: Conn,
-        response: &ResponseHead,
-        head: &RequestHead,
-    ) -> Next {
+    fn open_tunnel(&mut self, conn: Conn, response: &ResponseHead, head: &RequestHead) -> Next {
         // Only Via: a length would make some clients think that the tunnel is over already.
         let mut answer = format!("HTTP/1.1 {} OK\r\n", response.status);
         for via in response.fields.get_all("Via") {
@@ -672,25 +863,22 @@ impl Session<'_> {
         answer.push_str("Via: ");
         answer.push_str(&via(response.version, &self.config.pseudonym));
         answer.push_str("\r\n\r\n");
-        if self.client.write_all(answer.as_bytes()).await.is_err() {
-            return Next::Drop;
-        }
         log!(Debug, "CONNECT tunnel established",
             "client_addr" => self.client_addr, "target" => head.authority.as_str());
-        Next::Tunnel(conn, head.authority.as_str().to_owned())
+        Next::Tunnel(Box::new(conn), head.authority.as_str().to_owned(), answer)
     }
 }
 
 impl Tunnel {
     /// Relays until the tunnel ends.
-    async fn run(self, from: SocketAddr, idle: Option<Duration>) {
+    async fn run(mut self, from: SocketAddr, idle: Option<Duration>) {
         let activity = self.server.activity();
         let client = Prefixed::new(
             self.buf,
             Tracked::new(self.client, Side::Client, Arc::clone(&activity)),
         );
         let server = Prefixed::new(self.server.buf, self.server.stream);
-        let end = relay(client, server, &activity, idle).await;
+        let end = self.relay.run(client, server, &activity, idle).await;
         let to = self.target;
         match end {
             End::Finished => log!(Debug, "forward done", "from" => from, "to" => to),
@@ -710,12 +898,20 @@ fn asks_for_head(request: &[u8]) -> bool {
     request.starts_with(b"HEAD ")
 }
 
-fn dial_error(error: &io::Error) -> ProxyError {
-    if error.kind() == io::ErrorKind::TimedOut {
-        ProxyError::ConnectionTimeout
-    } else {
-        ProxyError::ConnectionRefused
+async fn setup<T>(
+    deadline: Option<Instant>,
+    stage: &'static str,
+    work: impl Future<Output = T>,
+) -> Result<T, ProxyError> {
+    let Some(at) = deadline else {
+        return Ok(work.await);
+    };
+    if at <= Instant::now() {
+        return Err(ProxyError::SetupTimeout(stage));
     }
+    tokio::time::timeout_at(at, work)
+        .await
+        .map_err(|_| ProxyError::SetupTimeout(stage))
 }
 
 enum Hops {
@@ -745,16 +941,16 @@ fn max_forwards(head: &mut RequestHead) -> Hops {
 }
 
 /// The answer to a request that may go no further.
-fn local_answer(head: &RequestHead) -> String {
-    let allow = if head.is("OPTIONS") {
-        "Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT\r\n"
-    } else {
-        ""
-    };
-    format!(
-        "HTTP/1.1 200 OK\r\n{allow}Connection: close\r\n\
-         Content-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n"
-    )
+fn local_answer(head: &RequestHead) -> Vec<u8> {
+    if head.is("TRACE") {
+        let echo = head.trace_echo();
+        let mut out = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: message/http\r\nContent-Length: {}\r\n\r\n", echo.len()).into_bytes();
+        out.extend(echo);
+        return out;
+    }
+    b"HTTP/1.1 200 OK\r\nAllow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT\r\n\
+      Connection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n"
+        .to_vec()
 }
 
 /// Eight random lower-case hexadecimal digits.

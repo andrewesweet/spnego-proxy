@@ -25,7 +25,7 @@ pub enum FramingError {
 }
 
 /// The one length that all `Content-Length` values agree on.
-fn content_length(fields: &Fields) -> Result<Option<u64>, FramingError> {
+pub(crate) fn content_length(fields: &Fields) -> Result<Option<u64>, FramingError> {
     let mut length = None;
     for value in fields.get_all("Content-Length") {
         for member in value.split(|&b| b == b',').map(<[u8]>::trim_ascii) {
@@ -66,6 +66,16 @@ fn is_chunked(fields: &Fields, version: Version) -> Result<bool, FramingError> {
 pub fn request_framing(head: &RequestHead) -> Result<Framing, FramingError> {
     let chunked = is_chunked(&head.fields, head.version)?;
     let length = content_length(&head.fields)?;
+    if head.is_connect() {
+        let mut values = head.fields.get_all("Content-Length");
+        if chunked
+            || length.is_some_and(|n| n != 0)
+            || values.next().is_some_and(|v| v.contains(&b','))
+            || values.next().is_some()
+        {
+            return Err(FramingError::ContentLength);
+        }
+    }
     match (chunked, length) {
         // RFC 9112 §6.1 allows a proxy to refuse this, which leaves no room for a disagreement
         // with the next server about where the request ends.

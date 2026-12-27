@@ -1,15 +1,15 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use spnego_proxy::auth::breaker::{Breaker, State};
 use spnego_proxy::auth::password::{
-    Login, LoginError, PasswordSource, Secret, Tickets, refresh_deadline,
+    Login, LoginError, PasswordSource, Proof, Secret, Tickets, refresh_deadline,
 };
 use spnego_proxy::auth::queue;
 use spnego_proxy::auth::{AuthError, Lent, Mint, TokenSource};
@@ -47,7 +47,9 @@ impl TempPassword {
     fn write(&self, contents: &str) {
         let mut file = OpenOptions::new()
             .write(true)
+            .create(true)
             .truncate(true)
+            .mode(0o600)
             .open(&self.path)
             .expect("open temporary password file");
         file.write_all(contents.as_bytes())
@@ -80,7 +82,7 @@ impl Tickets for FakeTickets {
         self.refresh_at
     }
 
-    fn token(&mut self) -> Result<Vec<u8>, String> {
+    fn token(&mut self, _deadline: Instant) -> Result<Vec<u8>, LoginError> {
         self.token_calls.fetch_add(1, Ordering::SeqCst);
         Ok(b"ticket".to_vec())
     }
@@ -110,7 +112,13 @@ impl FakeLogin {
 impl Login for FakeLogin {
     type Tickets = FakeTickets;
 
-    fn login(&self, _password: &[u8]) -> Result<Self::Tickets, LoginError> {
+    fn login(
+        &self,
+        proof: &mut Proof<'_>,
+        _deadline: Instant,
+    ) -> Result<Self::Tickets, LoginError> {
+        proof.read()?;
+        proof.sent = true;
         self.logins.fetch_add(1, Ordering::SeqCst);
         let next = self
             .script
@@ -330,49 +338,52 @@ impl TokenSource for CountingSource {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fifty_concurrent_requests_through_the_queue_stop_at_the_breaker_threshold() {
+#[test]
+fn a_delayed_failure_is_shared_by_every_waiting_caller() {
     const CALLERS: usize = 50;
-    const THRESHOLD: u32 = 3;
-    let threshold = usize::try_from(THRESHOLD).expect("threshold fits usize");
 
-    let (source, calls, in_flight, max_in_flight) = CountingSource::failing();
-    let (tokens, worker) =
-        queue::start(move || Breaker::new(source, THRESHOLD, Duration::from_secs(60)));
-    let barrier = Arc::new(tokio::sync::Barrier::new(CALLERS));
-    let mut tasks = tokio::task::JoinSet::new();
-    for _ in 0..CALLERS {
-        let tokens = tokens.clone();
-        let barrier = Arc::clone(&barrier);
-        tasks.spawn(async move {
-            barrier.wait().await;
-            tokens.get().await
-        });
+    struct DelayedFailure {
+        calls: Arc<AtomicUsize>,
+        release: Arc<Barrier>,
     }
 
-    let mut failures = 0_usize;
-    let mut breaker_open = 0_usize;
-    while let Some(joined) = tasks.join_next().await {
-        let result = joined.expect("request task panicked");
-        let error = result.expect_err("failing source must not produce a token");
-        failures += 1;
-        if matches!(error, AuthError::BreakerOpen { threshold: t } if t == THRESHOLD) {
-            breaker_open += 1;
+    impl TokenSource for DelayedFailure {
+        fn token(&mut self) -> Result<String, AuthError> {
+            let attempt = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            assert_eq!(attempt, 1, "more than one attempt was admitted");
+            self.release.wait();
+            Err(AuthError::Credential("login refused".into()))
         }
     }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Barrier::new(2));
+    let source = DelayedFailure {
+        calls: Arc::clone(&calls),
+        release: Arc::clone(&release),
+    };
+    let (tokens, worker) = queue::start(move || Breaker::new(source, 3, Duration::from_secs(60)));
+    let (answers, received) = std::sync::mpsc::channel();
+    for _ in 0..CALLERS {
+        let answers = answers.clone();
+        tokens.request(move |answer| {
+            answers.send(answer).expect("collect the answer");
+        });
+    }
+    drop(answers);
+    release.wait();
+    for _ in 0..CALLERS {
+        let answer = received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("every caller is answered");
+        assert!(
+            matches!(&answer, Err(AuthError::Credential(_))),
+            "unexpected answer: {answer:?}"
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     drop(tokens);
     let closed = worker.join();
-    let attempts = calls.load(Ordering::SeqCst);
-
-    assert_eq!(failures, CALLERS);
-    assert_eq!(attempts, threshold);
-    assert_eq!(breaker_open, CALLERS - attempts);
-    assert_eq!(
-        max_in_flight.load(Ordering::SeqCst),
-        1,
-        "two logins ran at once"
-    );
-    assert_eq!(in_flight.load(Ordering::SeqCst), 0);
     assert!(closed.is_ok(), "worker close failed: {closed:?}");
 }
 
@@ -399,7 +410,7 @@ fn after_the_cooldown_exactly_one_probe_is_made_and_its_failure_reopens() {
         .token_at(before)
         .expect_err("before cooldown a call is refused");
     assert!(
-        matches!(error, AuthError::BreakerOpen { threshold: 3 }),
+        matches!(error, AuthError::BreakerOpen { threshold: 3, .. }),
         "unexpected error: {error}"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -421,7 +432,7 @@ fn after_the_cooldown_exactly_one_probe_is_made_and_its_failure_reopens() {
         .token_at(until)
         .expect_err("after a failed probe calls are refused again");
     assert!(
-        matches!(error, AuthError::BreakerOpen { threshold: 3 }),
+        matches!(error, AuthError::BreakerOpen { threshold: 3, .. }),
         "unexpected error: {error}"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 4);
@@ -480,34 +491,103 @@ fn a_close_error_from_the_source_reaches_worker_join() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn when_the_source_has_recovered_every_caller_succeeds_one_at_a_time() {
-    struct Recovering(CountingSource);
-    impl TokenSource for Recovering {
-        fn token(&mut self) -> Result<String, AuthError> {
-            if self.0.calls.load(Ordering::SeqCst) == 1 {
-                self.0.result = Ok("tok".into());
-            }
-            self.0.token()
+#[test]
+fn a_delayed_half_open_success_gives_every_caller_a_distinct_minted_token() {
+    const CALLERS: usize = 8;
+
+    struct CountingMint(Arc<AtomicUsize>);
+
+    impl Mint for CountingMint {
+        fn mint(&mut self) -> Option<String> {
+            let serial = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            Some(format!("minted-{serial}"))
         }
     }
 
-    let (source, calls, _, max_in_flight) = CountingSource::failing();
-    let cooldown = Duration::from_millis(1);
-    let (tokens, _worker) = queue::start(move || Breaker::new(Recovering(source), 1, cooldown));
-    tokens.get().await.expect_err("the first login fails");
-    // The breaker is open now. The first caller after the cooldown is the probe.
-    std::thread::sleep(cooldown * 2);
-    let mut callers = tokio::task::JoinSet::new();
-    for _ in 0..5 {
-        let tokens = tokens.clone();
-        callers.spawn(async move { tokens.get().await });
+    struct HalfOpen {
+        attempts: Arc<AtomicUsize>,
+        release: Arc<Barrier>,
+        ready: AtomicBool,
+        ticket: Arc<Mutex<dyn Mint>>,
     }
-    for result in callers.join_all().await {
-        assert_eq!(result.expect("the source works again"), "tok");
+
+    impl TokenSource for HalfOpen {
+        fn token(&mut self) -> Result<String, AuthError> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt == 1 {
+                return Err(AuthError::Credential("the first login fails".into()));
+            }
+            assert_eq!(attempt, 2, "more than one half-open attempt was admitted");
+            self.release.wait();
+            self.ready.store(true, Ordering::SeqCst);
+            self.ticket
+                .lock()
+                .expect("ticket lock")
+                .mint()
+                .ok_or_else(|| AuthError::Other("the ticket made no token".into()))
+        }
+
+        fn lend(&self) -> Option<Lent> {
+            if self.ready.load(Ordering::SeqCst) {
+                Some(Arc::clone(&self.ticket))
+            } else {
+                None
+            }
+        }
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 6);
-    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Barrier::new(2));
+    let mints = Arc::new(AtomicUsize::new(0));
+    let ticket: Arc<Mutex<dyn Mint>> = Arc::new(Mutex::new(CountingMint(Arc::clone(&mints))));
+    let source = HalfOpen {
+        attempts: Arc::clone(&attempts),
+        release: Arc::clone(&release),
+        ready: AtomicBool::new(false),
+        ticket: Arc::clone(&ticket),
+    };
+    let (tokens, worker) = queue::start(move || Breaker::new(source, 1, Duration::ZERO));
+    let (answers, received) = std::sync::mpsc::channel();
+    {
+        let answers = answers.clone();
+        tokens.request(move |answer| {
+            answers.send(answer).expect("collect the first answer");
+        });
+    }
+    let first = received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the first caller is answered");
+    assert!(
+        matches!(&first, Err(AuthError::Credential(_))),
+        "unexpected first answer: {first:?}"
+    );
+
+    for _ in 0..CALLERS {
+        let answers = answers.clone();
+        tokens.request(move |answer| {
+            answers.send(answer).expect("collect a recovered answer");
+        });
+    }
+    drop(answers);
+    release.wait();
+    let mut seen = HashSet::new();
+    for _ in 0..CALLERS {
+        let answer = received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("every caller is answered");
+        let token = answer.expect("the half-open attempt succeeds");
+        assert!(
+            token.starts_with("minted-"),
+            "the token was not minted from the ticket: {token}"
+        );
+        assert!(seen.insert(token), "a token was handed out twice");
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(mints.load(Ordering::SeqCst), CALLERS);
+    assert_eq!(seen.len(), CALLERS);
+    drop(tokens);
+    let closed = worker.join();
+    assert!(closed.is_ok(), "worker close failed: {closed:?}");
 }
 
 #[test]
@@ -517,9 +597,111 @@ fn a_login_that_failed_for_another_reason_is_tried_again_with_the_same_password(
     let (login, logins, _) = FakeLogin::new([Err(skew), Ok(live())]);
     let mut source = PasswordSource::new(login, Secret::File(file.path().to_path_buf()));
     let error = source.token().expect_err("the clocks disagree");
-    assert!(matches!(error, AuthError::Credential(_)), "{error}");
+    assert!(matches!(&error, AuthError::Temporary { .. }), "{error}");
     source.token().expect("the password was never refused");
     assert_eq!(logins.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_proof_pause_survives_a_password_file_change() {
+    let file = TempPassword::new("wrong-secret");
+    let (login, logins, _) = FakeLogin::new([Err(rejected("KDC_ERR_PREAUTH_FAILED")), Ok(live())]);
+    let pause = Duration::from_millis(40);
+    let mut source =
+        PasswordSource::with_limits(login, Secret::File(file.path().to_path_buf()), 1, pause);
+    let error = source.token().expect_err("the first proof is rejected");
+    assert!(
+        matches!(&error, AuthError::Credential(_)),
+        "unexpected error: {error}"
+    );
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+
+    file.write("right-secret");
+    let error = source
+        .token()
+        .expect_err("the pause survives changing the password file");
+    let until = match error {
+        AuthError::Temporary { until, .. } => until,
+        other => panic!("expected a proof pause, got {other:?}"),
+    };
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+
+    let remaining = until.saturating_duration_since(Instant::now());
+    std::thread::sleep(remaining + Duration::from_millis(5));
+    let token = source
+        .token()
+        .expect("the changed password is used once the pause ends");
+    assert_eq!(token, "dGlja2V0");
+    assert_eq!(logins.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_mark_survives_a_non_rejected_failure() {
+    let file = TempPassword::new("marked-secret");
+    let (login, logins, _) = FakeLogin::new([
+        Err(rejected("KDC_ERR_PREAUTH_FAILED")),
+        Err(LoginError::Failed("KDC unreachable".into())),
+        Ok(live()),
+    ]);
+    let mut source = PasswordSource::new(login, Secret::File(file.path().to_path_buf()));
+
+    let error = source
+        .token()
+        .expect_err("the KDC rejects the first password");
+    assert!(
+        matches!(&error, AuthError::Credential(_)),
+        "unexpected error: {error}"
+    );
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+
+    file.write("other-secret");
+    let error = source
+        .token()
+        .expect_err("the changed password fails for another reason");
+    assert!(
+        matches!(&error, AuthError::Temporary { .. }),
+        "unexpected error: {error}"
+    );
+    assert_eq!(logins.load(Ordering::SeqCst), 2);
+
+    file.write("marked-secret");
+    let error = source
+        .token()
+        .expect_err("the marked password stays refused");
+    assert!(
+        matches!(&error, AuthError::Credential(_)),
+        "unexpected error: {error}"
+    );
+    assert_eq!(logins.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_void_attempt_does_not_count_towards_opening_the_breaker() {
+    let file = TempPassword::new("right-secret");
+    let (login, logins, _) = FakeLogin::new([Ok(live())]);
+    let source = PasswordSource::new(login, Secret::File(file.path().to_path_buf()));
+    let mut breaker = Breaker::new(source, 2, Duration::from_secs(60));
+    let now = Instant::now();
+    file.remove();
+    for _ in 0..4 {
+        let error = breaker
+            .token_at(now)
+            .expect_err("a missing password file cannot make a token");
+        assert!(
+            matches!(&error, AuthError::Credential(_)),
+            "unexpected error: {error}"
+        );
+        assert_eq!(breaker.state(), State::Closed { failures: 0 });
+    }
+    assert_eq!(logins.load(Ordering::SeqCst), 0);
+
+    file.write("right-secret");
+    let token = breaker
+        .token_at(now)
+        .expect("a void attempt leaves the breaker closed");
+    assert_eq!(token, "dGlja2V0");
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+    assert_eq!(breaker.state(), State::Closed { failures: 0 });
 }
 
 #[test]
@@ -581,7 +763,13 @@ fn the_password_that_was_checked_is_the_one_that_is_sent() {
     impl Login for Recorder {
         type Tickets = FakeTickets;
 
-        fn login(&self, password: &[u8]) -> Result<FakeTickets, LoginError> {
+        fn login(
+            &self,
+            proof: &mut Proof<'_>,
+            _deadline: Instant,
+        ) -> Result<FakeTickets, LoginError> {
+            let password = proof.read()?;
+            proof.sent = true;
             self.0.lock().unwrap().push(password.to_vec());
             Err(rejected("KDC_ERR_PREAUTH_FAILED"))
         }
@@ -620,7 +808,7 @@ fn the_password_that_was_checked_is_the_one_that_is_sent() {
 }
 
 #[test]
-fn a_breaker_that_counts_failures_lends_no_tickets() {
+fn a_ticket_stays_lent_while_the_breaker_is_open() {
     struct Lending {
         tickets: Arc<Mutex<dyn Mint>>,
         results: std::vec::IntoIter<Result<String, AuthError>>,
@@ -636,7 +824,7 @@ fn a_breaker_that_counts_failures_lends_no_tickets() {
             self.results.next().expect("one result for each call")
         }
         fn lend(&self) -> Option<Lent> {
-            Some(Arc::downgrade(&self.tickets))
+            Some(Arc::clone(&self.tickets))
         }
     }
 
@@ -647,15 +835,102 @@ fn a_breaker_that_counts_failures_lends_no_tickets() {
     };
     let mut breaker = Breaker::new(source, 2, Duration::from_secs(10));
     let start = Instant::now();
-    let mut lends = |at| {
-        let _ = breaker.token_at(at);
-        breaker.lend().is_some()
-    };
-    assert!(lends(start), "closed");
-    assert!(!lends(start), "one failure");
-    assert!(!lends(start), "open");
+
+    let token = breaker.token_at(start).expect("closed");
+    assert_eq!(token, "tok");
+    assert!(breaker.lend().is_some(), "closed breaker lends the ticket");
+
+    let error = breaker.token_at(start).expect_err("one failure");
+    assert!(matches!(&error, AuthError::Credential(_)), "{error}");
     assert!(
-        lends(start + Duration::from_secs(11)),
-        "closed by the probe"
+        breaker.lend().is_some(),
+        "one failure still lends the ticket"
     );
+
+    let error = breaker.token_at(start).expect_err("second failure");
+    assert!(matches!(&error, AuthError::Credential(_)), "{error}");
+    let until = match breaker.state() {
+        State::Open { until } => until,
+        other => panic!("expected open breaker, got {other:?}"),
+    };
+    let lent = breaker
+        .lend()
+        .expect("an open breaker keeps lending the held ticket");
+    assert_eq!(
+        lent.lock().expect("ticket lock").mint().as_deref(),
+        Some("lent")
+    );
+
+    let token = breaker.token_at(until).expect("closed by the probe");
+    assert_eq!(token, "tok");
+    assert!(
+        breaker.lend().is_some(),
+        "recovered breaker lends the ticket"
+    );
+}
+
+/// BREAKER-7 distinguishes a ticket that has worked from a newly granted TGT.
+#[test]
+fn only_a_proven_tgt_can_trigger_an_immediate_replacement() {
+    struct Kdc(Arc<AtomicUsize>);
+    struct Tgt {
+        generation: usize,
+        used: bool,
+    }
+
+    impl Login for Kdc {
+        type Tickets = Tgt;
+        fn login(&self, proof: &mut Proof<'_>, _: Instant) -> Result<Tgt, LoginError> {
+            proof.read()?;
+            proof.sent = true;
+            Ok(Tgt {
+                generation: self.0.fetch_add(1, Ordering::SeqCst),
+                used: false,
+            })
+        }
+    }
+    impl Tickets for Tgt {
+        fn refresh_at(&self) -> SystemTime {
+            live()
+        }
+        fn token(&mut self, _: Instant) -> Result<Vec<u8>, LoginError> {
+            if self.used || self.generation == 1 {
+                return Err(LoginError::Retired("retired by the KDC".into()));
+            }
+            self.used = true;
+            Ok(b"ticket".to_vec())
+        }
+    }
+
+    let logins = Arc::new(AtomicUsize::new(0));
+    let file = TempPassword::new("first");
+    let mut source = PasswordSource::new(
+        Kdc(Arc::clone(&logins)),
+        Secret::File(file.path().to_owned()),
+    );
+    source.token().unwrap();
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+    assert!(matches!(source.token(), Err(AuthError::Temporary { .. })));
+    assert_eq!(logins.load(Ordering::SeqCst), 2);
+    source.token().unwrap();
+    assert_eq!(logins.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn provider_unwind_releases_waiters_and_future_requests() {
+    struct Crashed;
+    impl TokenSource for Crashed {
+        fn token(&mut self) -> Result<String, AuthError> {
+            panic!("provider stopped during the attempt");
+        }
+    }
+    let (tokens, worker) = queue::start(|| Crashed);
+    for _ in 0..2 {
+        let result = tokio::time::timeout(Duration::from_secs(2), tokens.get())
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(AuthError::Other(_))));
+    }
+    drop(tokens);
+    assert!(worker.join().is_err());
 }

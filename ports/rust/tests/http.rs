@@ -201,6 +201,21 @@ fn a_response_is_repaired_where_rfc_9112_asks_for_it() {
 }
 
 #[test]
+fn response_heads_accept_bare_lf_line_ends_but_not_bare_cr() {
+    for head in [
+        "HTTP/1.1 200 OK\nX-Test: yes\n\n",
+        "HTTP/1.1 200 OK\r\nX-Test: yes\n\n",
+        "HTTP/1.1 200 OK\nX-Test: yes\r\n\n",
+    ] {
+        let parsed = parse_response(&head.into()).expect(head);
+        assert_eq!(parsed.status, 200);
+        assert_eq!(parsed.fields.get_all("X-Test").next(), Some(&b"yes"[..]));
+    }
+    let bare_cr: Bytes = "HTTP/1.1 200 OK\r\nX-Test: a\rb\r\n\r\n".into();
+    assert!(parse_response(&bare_cr).is_err());
+}
+
+#[test]
 fn the_method_and_status_decide_whether_a_response_has_a_body() {
     let framing = |status: u16, fields: &str, method: &str| {
         let head = format!("HTTP/1.1 {status} X\r\n{fields}\r\n").into();

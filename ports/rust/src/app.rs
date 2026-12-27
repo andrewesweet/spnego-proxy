@@ -50,17 +50,28 @@ pub fn run(options: &Options) -> ExitCode {
         }
     };
     let cooldown = options.cb_timeout.limit().unwrap_or_default();
-    let (tokens, worker) =
-        queue::start(move || Breaker::new(PasswordSource::new(login, secret), threshold, cooldown));
+    let tries = u32::try_from(options.password_tries).expect("validated");
+    let pause = options.password_pause.limit().expect("validated");
+    let stop = login.cancellation();
+    let guard = runtime.enter();
+    let (tokens, worker) = queue::start(move || {
+        Breaker::new(
+            PasswordSource::with_limits(login, secret, tries, pause),
+            threshold,
+            cooldown,
+        )
+    });
+    drop(guard);
     let end = runtime.block_on(serve(options, tokens));
-    let Some(drained) = end else {
+    let Some(_) = end else {
         return ExitCode::FAILURE;
     };
-    // Sessions left behind may still be waiting for a login, which nothing can hurry.
-    runtime.shutdown_background();
-    if drained && let Err(error) = worker.join() {
+    // Cancel the worker's KDC wait while its runtime can still drive timers.
+    stop.cancel();
+    if let Err(error) = worker.join() {
         log!(Error, "failed to close the token provider", "error" => error.to_string());
     }
+    runtime.shutdown_background();
     ExitCode::SUCCESS
 }
 
@@ -104,6 +115,16 @@ async fn serve(options: &Options, tokens: queue::Tokens) -> Option<bool> {
             return None;
         }
     };
+    if config.allow_list.is_empty()
+        && listener
+            .local_addr()
+            .is_ok_and(|addr| !addr.ip().to_canonical().is_loopback())
+    {
+        log!(
+            Warn,
+            "unrestricted listener, use -allowed-ips to restrict access"
+        );
+    }
     let shutdown = CancellationToken::new();
     let signals = [SignalKind::interrupt(), SignalKind::terminate()].map(signal);
     for received in signals {
@@ -185,7 +206,9 @@ fn config(options: &Options, tokens: queue::Tokens) -> Result<Config, (&'static 
         read_timeout: options.read_timeout.limit(),
         response_timeout: options.response_timeout.limit(),
         idle_timeout: options.idle_timeout.limit(),
-        connect_ports: ConnectPorts::parse(&options.connect_ports),
+        tunnel_setup_timeout: options.tunnel_setup_timeout.limit(),
+        connect_ports: ConnectPorts::parse(&options.connect_ports)
+            .map_err(|e| ("invalid -connect-ports", e))?,
         allow_list,
         noproxy: NoProxy::parse(&patterns),
         forwarded: options.forwarded,

@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 
 use crate::duration::Span;
+use crate::net::ConnectPorts;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
@@ -17,6 +18,7 @@ pub struct Options {
     pub drain_timeout: Span,
     pub keepalive: Span,
     pub idle_timeout: Span,
+    pub tunnel_setup_timeout: Span,
     pub max_conns: i64,
     pub connect_ports: String,
     pub allowed_ips: String,
@@ -32,6 +34,8 @@ pub struct Options {
     pub user: String,
     pub realm: String,
     pub password_file: String,
+    pub password_tries: i64,
+    pub password_pause: Span,
     pub version: bool,
 }
 
@@ -48,6 +52,7 @@ impl Default for Options {
             drain_timeout: Span::from_secs(30),
             keepalive: Span::from_secs(30),
             idle_timeout: Span::from_secs(300),
+            tunnel_setup_timeout: Span::from_secs(600),
             max_conns: 512,
             connect_ports: "443".into(),
             allowed_ips: String::new(),
@@ -63,6 +68,8 @@ impl Default for Options {
             user: String::new(),
             realm: String::new(),
             password_file: String::new(),
+            password_tries: 4,
+            password_pause: Span::from_secs(17 * 60),
             version: false,
         }
     }
@@ -193,6 +200,16 @@ fn flags(o: &mut Options) -> Vec<(&'static str, Slot<'_>, &'static str)> {
             Text(&mut o.password_file),
             "password file path (re-read for each login; logins stop after a KDC password rejection until the password value changes; trailing CR/LF ignored)",
         ),
+        (
+            "password-pause",
+            Time(&mut o.password_pause),
+            "wait after the password proof limit is reached",
+        ),
+        (
+            "password-tries",
+            Integer(&mut o.password_tries),
+            "password proof sendings before a pause (0 to disable)",
+        ),
         ("proxy", Text(&mut o.proxy), "proxy address"),
         (
             "read-timeout",
@@ -209,6 +226,11 @@ fn flags(o: &mut Options) -> Vec<(&'static str, Slot<'_>, &'static str)> {
             "spn",
             Text(&mut o.spn),
             "service principal name; accepts service@host or service/host (default: derived from -proxy)",
+        ),
+        (
+            "tunnel-setup-timeout",
+            Time(&mut o.tunnel_setup_timeout),
+            "timeout for setting up a CONNECT tunnel (0 to disable)",
         ),
         (
             "upstream-ca",
@@ -334,6 +356,33 @@ pub fn validate(options: &Options) -> Result<u32, String> {
             options.cb_timeout
         ));
     }
+    if options.password_pause.limit().is_none() {
+        return Err(format!(
+            "-password-pause must be greater than 0, got {}",
+            options.password_pause
+        ));
+    }
+    if !(0..=THRESHOLD_MAX).contains(&options.password_tries) {
+        return Err(format!(
+            "-password-tries must be between 0 and {THRESHOLD_MAX}, got {}",
+            options.password_tries
+        ));
+    }
+    for (name, span) in [
+        ("dial-timeout", options.dial_timeout),
+        ("read-timeout", options.read_timeout),
+        ("drain-timeout", options.drain_timeout),
+        ("keepalive", options.keepalive),
+        ("idle-timeout", options.idle_timeout),
+        ("response-timeout", options.response_timeout),
+        ("tunnel-setup-timeout", options.tunnel_setup_timeout),
+    ] {
+        if span.is_negative() {
+            return Err(format!("-{name} must not be negative, got {span}"));
+        }
+    }
+    ConnectPorts::parse(&options.connect_ports)
+        .map_err(|error| format!("invalid -connect-ports: {error}"))?;
     Ok(threshold)
 }
 
@@ -469,6 +518,93 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_new_flags_with_their_defaults() {
+        let defaults = Options::default();
+        assert_eq!(defaults.password_tries, 4);
+        assert_eq!(defaults.password_pause, Span::from_secs(17 * 60));
+        assert_eq!(defaults.tunnel_setup_timeout, Span::from_secs(600));
+        let options = parse_args(&[
+            "-password-tries",
+            "0",
+            "-password-pause=8s",
+            "--tunnel-setup-timeout",
+            "2m",
+        ])
+        .unwrap();
+        assert_eq!(options.password_tries, 0);
+        assert_eq!(options.password_pause, Span::from_secs(8));
+        assert_eq!(options.tunnel_setup_timeout, Span::from_secs(120));
+    }
+
+    #[test]
+    fn validates_password_limits_and_tunnel_setup_timeout() {
+        for (tries, ok) in [
+            (-1, false),
+            (0, true),
+            (4, true),
+            (4_294_967_295, true),
+            (4_294_967_296, false),
+        ] {
+            let options = Options {
+                password_tries: tries,
+                ..Options::default()
+            };
+            assert_eq!(validate(&options).is_ok(), ok, "{tries}");
+        }
+        for (span, ok) in [(0, false), (1, true), (17 * 60, true), (-1, false)] {
+            let options = Options {
+                password_pause: Span::from_secs(span),
+                ..Options::default()
+            };
+            assert_eq!(validate(&options).is_ok(), ok, "{span}");
+        }
+        for (span, ok) in [(-1, false), (0, true), (600, true)] {
+            let options = Options {
+                tunnel_setup_timeout: Span::from_secs(span),
+                ..Options::default()
+            };
+            assert_eq!(validate(&options).is_ok(), ok, "{span}");
+        }
+    }
+
+    #[test]
+    fn rejects_every_negative_duration_flag() {
+        for name in [
+            "dial-timeout",
+            "read-timeout",
+            "drain-timeout",
+            "keepalive",
+            "idle-timeout",
+            "response-timeout",
+            "cb-timeout",
+            "password-pause",
+            "tunnel-setup-timeout",
+        ] {
+            let options = parse_args(&[&format!("-{name}"), "-1s"]).unwrap();
+            let error = validate(&options).expect_err(name);
+            assert!(error.contains(name), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_or_malformed_connect_port_lists() {
+        for text in ["", ",", " , \t, "] {
+            let options = Options {
+                connect_ports: text.into(),
+                ..Options::default()
+            };
+            assert!(validate(&options).is_err(), "{text:?}");
+        }
+        for text in ["443", "0443,8443", "*", "443,*"] {
+            let options = Options {
+                connect_ports: text.into(),
+                ..Options::default()
+            };
+            assert!(validate(&options).is_ok(), "{text:?}");
+        }
+    }
+
+    #[test]
     fn formats_versions() {
         assert_eq!(format_version("", "abc"), "spnego-proxy version (devel)");
         assert_eq!(format_version("v0.1.0", ""), "spnego-proxy version v0.1.0");
@@ -496,6 +632,12 @@ mod tests {
         assert!(text.contains("  -debug\n    \tturn on debugging\n"));
         assert!(text.contains("(default 5m0s)"));
         assert!(text.contains("(default 512)"));
+        assert!(text.contains("  -password-pause duration\n"));
+        assert!(text.contains("(default 17m0s)"));
+        assert!(text.contains("  -password-tries int\n"));
+        assert!(text.contains("(default 4)"));
+        assert!(text.contains("  -tunnel-setup-timeout duration\n"));
+        assert!(text.contains("(default 10m0s)"));
     }
 
     #[test]

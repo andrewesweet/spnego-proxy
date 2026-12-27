@@ -72,9 +72,16 @@ fn a_burst_stops_at_the_threshold_and_everyone_gets_an_answer() {
         }
         assert!(worker.join().is_ok());
 
-        assert_eq!(counts.attempts.load(SeqCst), 2);
-        assert_eq!(counts.failed.load(SeqCst), 2);
-        assert_eq!(counts.refused.load(SeqCst), CLIENTS - 2);
+        let attempts = counts.attempts.load(SeqCst);
+        assert!(
+            (1..=usize::try_from(THRESHOLD).expect("threshold fits usize")).contains(&attempts),
+            "expected one or two attempts, got {attempts}"
+        );
+        assert_eq!(
+            counts.failed.load(SeqCst) + counts.refused.load(SeqCst),
+            CLIENTS,
+            "a caller was not answered"
+        );
         assert_eq!(counts.closed.load(SeqCst), 1);
     });
 }
