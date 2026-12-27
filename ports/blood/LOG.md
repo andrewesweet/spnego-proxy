@@ -135,3 +135,69 @@ that was doing other work, with a Python client that is itself a large part of e
 | 2, no delay | 129 ms | 2.9 ms | 29.1 ms | 22.7 ms |
 
 With two loops the CPU time split 500 ms to 440 ms. All four runs ended with exit status 0.
+
+## Round two, part A, 27 December 2026
+
+The model roles changed between rounds. Claude Opus 5.6 led round one and
+GPT-6.3 Astra reviewed it. Astra led part A at high effort. DeepSeek V4.1
+Flash drafted the flags and their tests, the README and a TLS 1.3 process
+test. Opus had one review at high effort. Treat this as mixed-model work.
+
+### Implementation cost
+
+Counts are Git additions and deletions between successive milestones, including
+tests and contestant entries. Changes to shared code count with the group that
+introduced them. Durations are approximate elapsed minutes from the working
+log. The first three minutes covered the merge and reading. Tests and helper
+work overlapped implementation.
+
+| Group | Revisions | Added | Removed | Minutes |
+| --- | --- | ---: | ---: | ---: |
+| HTTP and all flags, including the new limits | d9e711c to e4725c7 | 438 | 134 | 5 |
+| Tunnel, admission and TLS tests | e4725c7 to a306883 | 469 | 47 | 7 |
+| Kerberos, breaker, 407 and integration, including ordinary HTTP close timing | a306883 to d4dc8a5 | 761 | 325 | 20 |
+| Atomic reservation and model | d4dc8a5 to d4a8687 | 29 | 13 | 1 |
+
+No race or new performance idea. Request parsing keeps the existing incremental
+scan. A raw byte count lets the reader reject an unterminated request before
+allocating more. Local replies use the same framing state as forwarding so a
+persistent client can reuse a connection only at a known request boundary.
+
+The poll loops still own both ends of a tunnel. Each direction keeps its own
+write clock, byte count and final drain. A cut uses the existing timer queue
+to check acknowledgements only while needed. The normal path does not poll
+TCP for acknowledgements. Compare-exchange reserves a place without briefly
+taking the count above the limit. Otherwise a concurrent release can miss
+the transition from full to free.
+
+One task admits attempts and serves tokens. One worker owns the TGT during
+an attempt. The token task keeps its own service ticket and can serve a
+request while a refresh waits. Moving the login state through Blood channels
+made the single owner explicit. A scripted KDC and clock made it easy to
+exercise a pause without waiting 17 minutes. The live KDC caught a lifetime
+error in the C login options between calls that the scripted layer could
+not see. The options now live as long as the login context.
+
+### Foreign calls
+
+No Blood `unsafe`. The MIT shim changed by +248 and -190 lines, to 359 lines.
+The previous C and FFI table describes round one. In part A the six Blood
+entry points are setup, begin, login, service, token and free. Setup still
+selects the configuration before threads start. Begin and service are new.
+Begin sends the initial request and returns at the challenge. Login takes
+the password read there. Service asks for a ticket separately. Token uses
+MIT to make the authenticator and wraps the result in SPNEGO. Free destroys
+either handle. The separate contexts avoid sharing mutable MIT state between
+tasks. The shim no longer links GSSAPI.
+
+MIT's automatic exchanges can retry a proof without asking Blood. The C
+code drives the MIT step APIs, reads configured KDC entries, uses a bounded
+TCP transfer per packet, reports whether it sent the AS request and proof,
+and preserves the KDC's numeric error. This gives Blood control of the
+second file read, the mark, proof count and ticket replacement. The port
+requires explicit KDC entries and uses no UDP or DNS SRV discovery.
+
+Three more bindings expose state that the standard library lacks.
+`SSL_version` selects half-close behaviour. `ERR_peek_error` distinguishes
+a TLS alert without consuming the diagnostic. Linux `ioctl(SIOCOUTQ)` tells
+the loop when a cut side has acknowledged its last byte before a reset.
