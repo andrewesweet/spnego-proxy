@@ -254,14 +254,29 @@ For an HTTP/1.1 client it adds chunked framing to a CONNECT refusal
 whose body would otherwise end at connection close. This lets the
 client recognise an interrupted refusal.
 
+The proxy reads the answer while a request body is on its way. If the
+server refuses the body with a 4xx or 5xx, the proxy stops the upload and
+closes the server connection. The client gets the refusal with
+`Connection: close` and up to five seconds to end its upload. A 2xx or 3xx
+is relayed beside the upload, and both connections stay usable if the
+body arrives in full. If the server closes without an answer, the client
+gets a 502. A warning in the log names each answered request whose body
+was not sent in full. With `Expect: 100-continue`, a final answer before
+the body starts ends the exchange.
+
 ### Malformed responses
+
+A response head may have at most 1 MiB, from the status line through the
+empty line. Each interim and final head counts afresh, and content does
+not count. The proxy refuses a larger head as soon as it exceeds the
+limit, on both routes and for CONNECT.
 
 The proxy accepts LF alone as a line ending in interim and final
 response heads on both routes, including CONNECT. The proxy sends
 CRLF to clients. Request heads require CRLF. Chunk framing is unchanged.
 
-Invalid HTTP, forbidden octets in a field, an invalid or conflicting
-`Content-Length`, an HTTP/1.0 response with `Transfer-Encoding` and a
+An excessive head, invalid HTTP, forbidden octets in a field, an invalid
+or conflicting `Content-Length`, an HTTP/1.0 response with `Transfer-Encoding` and a
 `101 Switching Protocols` all lead to 502 with `error=http_protocol_error`
 on either route. The proxy ignores `Content-Length` on a 2xx to CONNECT,
 even if the value is invalid.
@@ -471,6 +486,15 @@ counts towards `-password-tries`. With the defaults, four such replies
 pause password logins for up to 17 minutes. Correcting the clock does
 not end the pause early. If the KDC accepts the proof and the proxy then
 rejects the ticket locally for clock skew, the proof costs no try.
+
+A ticket whose session key cannot be used counts as a failed attempt. The
+proxy never keeps it and goes on using a ticket that it already holds.
+The next eligible attempt asks for another one.
+
+Each token carries the current second of the system clock, also after the
+clock was set back. The microseconds are a counter, so that a service does
+not take a token for a replay. They repeat after a million tokens. The
+`-cb-timeout` and `-password-pause` intervals follow the elapsed time.
 
 - Ensure `krb5.conf` is read-only and owned by root or the service account.
 - `KRB5_CONFIG` and `KRB5CCNAME` environment variables affect authentication
