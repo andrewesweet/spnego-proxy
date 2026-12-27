@@ -138,6 +138,10 @@ func TestLimits(t *testing.T) {
 			Event{T: 5 * ms, Conn: "p", Kind: EvProbe, Dir: "down", Off: 9, Num: 4}, Event{T: 900 * ms, Conn: "p", Kind: EvProbe, Dir: "down", Off: 9, Num: 9}),
 			950 * ms, Waiting, "TUNNEL-16"},
 		{"no answer at all", upstream(), LimitR + Hard + 10*ms, Rejected, "TUNNEL-6"},
+		{"a refusal that the upstream cuts at once", upstream(
+			Event{T: 5 * ms, Conn: "f1", Kind: EvReply, Text: "403te"}, at(6*ms, "f1", EvFin, "down", 0), at(8*ms, "c", EvReset, "down", 0)),
+			LimitR + Hard, Accepted, ""},
+		{"a refusal that is not passed on", upstream(Event{T: 5 * ms, Conn: "f1", Kind: EvReply, Text: "403te"}), LimitR, Rejected, "TUNNEL-6"},
 		{"R in time", silent, LimitR + 5200*ms, Accepted, ""},
 		{"R too early", hasty, LimitR/2 + ms, Rejected, "TUNNEL-6"},
 	} {
@@ -197,6 +201,11 @@ var histories = []struct {
 	{"a cut refusal that looks whole", "TUNNEL-9", upstream(
 		Event{T: 2 * ms, Conn: "f1", Kind: EvReply, Text: "403close"}, Event{T: 3 * ms, Conn: "c", Kind: EvHead, Num: 403, Text: "HTTP/1.1 403 No\r\n\r\n"},
 		at(4*ms, "f1", EvRst, "down", 0), Event{T: 5 * ms, Conn: "c", Kind: EvWhole, Text: "close"})},
+	{"a 504 beside a refusal that comes just then", "", upstream(
+		Event{T: LimitR + 9*ms, Conn: "f1", Kind: EvReply, Text: "403close"}, Event{T: LimitR + 9*ms, Conn: "f1", Kind: EvBody, Off: 15},
+		Event{T: LimitR + 10*ms, Conn: "c", Kind: EvHead, Num: 504, Text: "HTTP/1.1 504 X\r\nContent-Length: 197\r\nProxy-Status: p; error=connection_read_timeout\r\n\r\n"},
+		at(LimitR+10*ms, "f1", EvEnd, "up", 0),
+		Event{T: LimitR + 11*ms, Conn: "c", Kind: EvRefBody, Off: 197}, Event{T: LimitR + 11*ms, Conn: "c", Kind: EvWhole, Text: "length"})},
 	{"the signal and D", "", direct(
 		at(2*ms, "p", EvSignal, "", 0), at(2*ms+LimitD, "f1", EvEnd, "up", 0), at(3*ms+LimitD, "p", EvExit, "", 0))},
 	{"an exit before D", "TUNNEL-17", direct(at(2*ms, "p", EvSignal, "", 0), at(9*ms, "p", EvExit, "", 0))},

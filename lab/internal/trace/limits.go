@@ -326,6 +326,9 @@ func (tl *timeline) answer() []Finding {
 		// The loss of the far side before the commit leads to a refusal, which is an answer too.
 		return one("TUNNEL-4", "an agreement leads to a 2xx at once", last, false)
 	case "refusal":
+		if tl.seenEnd["c"].T != 0 && tl.cutShort(ask.Conn, last) {
+			return nil // given up before anything was passed on (TUNNEL-9)
+		}
 		return one("TUNNEL-6", "the upstream's refusal is passed on at once", last, false)
 	case "unusable":
 		return one("TUNNEL-6", "an unusable answer leads to a 502 at once", last, false)
@@ -388,6 +391,23 @@ func (tl *timeline) classes() []string {
 		}
 	}
 	return out
+}
+
+// cutShort reports whether the upstream ended or aborted before the end of its
+// refusal, and before the proxy had to have passed it on.
+func (tl *timeline) cutShort(conn string, since time.Duration) bool {
+	for _, e := range tl.replies {
+		if e.Conn != conn || e.T < since || e.T > since+Soft {
+			continue
+		}
+		switch e.Kind {
+		case EvBodyEnd:
+			return false
+		case EvFin, EvRst:
+			return true
+		}
+	}
+	return false
 }
 
 // refusal: it arrives whole or cut, and then the connection ends (TUNNEL-8, 9).

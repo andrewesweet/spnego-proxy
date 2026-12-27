@@ -190,6 +190,7 @@ func abstract(rec *Record, limitF time.Duration) recording {
 	seen := map[string]int{}
 	last := map[int]string{} // class of the last answer on a connection
 	ended := map[int]bool{}  // a refusal was sent to its end
+	remote := false          // the client was given the upstream's refusal
 	add := func(conn int, kind string) { out.http = append(out.http, httpItem{conn, kind}); cur.h++ }
 	for i, e := range evs {
 		conn := connIndex(e.Conn)
@@ -249,9 +250,10 @@ func abstract(rec *Record, limitF time.Duration) recording {
 			o.kind, o.n = "ok", int(e.Num)
 			if e.Num/100 != 2 {
 				o.kind, o.e = "ref", refusalCause(rec, e)
+				remote = o.e == "remote"
 			}
 		case EvRefBody:
-			if last[max(1, conn)] != "refusal" && last[2] != "refusal" {
+			if !remote {
 				continue // the content of a refusal of the proxy's own
 			}
 			o.kind = "part"
