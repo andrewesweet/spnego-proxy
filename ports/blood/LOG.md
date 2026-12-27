@@ -160,6 +160,7 @@ work overlapped implementation.
 | Dropped login regression and early CONNECT refusal | b6f17d0 to 4cd1923 | 44 | 2 | 1 |
 | Review of tunnel endings, TLS errors, admission and name resolution | 4cd1923 to e6fd99e | 42 | 23 | 2 |
 | Review of KDC deadlines, proof and timestamp handling | e6fd99e to 93bbd84 | 173 | 38 | 2 |
+| TLS alert, open-breaker reuse and documentation-address fixtures | after the 2.1 merge | 68 | 8 | 1 |
 
 No race or new performance idea. Request parsing keeps the existing incremental
 scan. A raw byte count lets the reader reject an unterminated request before
@@ -229,3 +230,22 @@ The native macOS GSS.framework case FEAT-AUTH-10 cannot run on Linux.
 Linux exercises password mode with MIT Kerberos. It cannot establish
 anything about the default macOS credential cache. The ruling on this
 case removes the startup probe under BREAKER-6. A macOS trial is separate.
+
+### Contract 2.1 results
+
+From the start of part A to the wire result took about 68 minutes, including
+the review, the contract correction, waiting for the shared machine and
+the test runs. There was no benchmark.
+
+- `lab check -c blood` passed. Blood ran 164 tests. The keep-alive test
+  expires both tickets, opens the breaker and checks three paths. A live
+  authenticated connection carries the GET without a token. A lost
+  connection and a CONNECT both need a token and get a refusal.
+- `lab conform -c blood` passed all 224 wire demands, 98 P0, 106 P1 and 20 P2.
+  Version 2.1 corrected the one-407 script and the order of the TLS 1.2
+  alerts. All three corrected cases also passed separately.
+- `lab native -c blood` passed all 16 checks available on Linux. The only
+  uncovered demand was FEAT-AUTH-10, as above.
+- `lab trace` with `-known none` accepted all 314 tunnel and 116 breaker
+  scenarios on each of seeds 1, 2, 3, 17 and 42. That is 2,150 accepted,
+  none rejected, none undecided and no tool errors.
