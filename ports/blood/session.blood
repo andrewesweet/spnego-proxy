@@ -844,7 +844,7 @@ fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, st
 }
 
 fn Session.on_exchange(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Turn needs { Log, std.sys.Clock } {
-    if s.upload.stopped {
+    if s.upload.stopped && !s.upload.done {
         s.client.rx.clear()
     } else if !s.upload.done && !s.server.broken {
         if !s.client.rx.is_empty() && s.server.has_room() {

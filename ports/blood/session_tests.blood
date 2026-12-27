@@ -119,6 +119,23 @@ test "only OPTIONS may ask about the whole server" {
     }
 }
 
+test "a pipelined request survives a write that failed before it" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let s = sent("$GET_ONE$GET_TWO", cfg, true)
+        // As the event loop leaves it after a failed write.
+        s.server.deaf = true
+        s.server.broken = true
+        s.server_deaf()
+        assert s.drive(cfg, false, 0) is .Nothing
+        s.server.eof = true
+        assert s.drive(cfg, false, 0) is .Token
+        let answer = drain(mut s.client)
+        assert answer.starts_with("HTTP/1.1 502 ") && answer.contains("error=connection_terminated")
+        assert !answer.contains("Connection: close")
+    }
+}
+
 const UPLOAD_HEAD: str = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\n"
 
 test "an early 2xx or 3xx leaves the upload whole" {

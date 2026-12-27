@@ -584,6 +584,32 @@ test "an answer from a server that has closed arrives whole" {
     }
 }
 
+test "an answer over TLS survives a write that failed before it was read" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
+        let r = new_rig()?
+        r.l.slots[0].session.phase = .Head
+        say(mut r.client, "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: 100\r\n\r\nabc")
+        r.go_on()
+        let _ = relay(mut r.outer, mut r.inner, READ_SIZE)
+        let _ = read_wire(mut r.peer)
+        assert std.bytes.starts_with(r.peer.rx.view_of(), "POST ")
+        say(mut r.peer, "HTTP/1.1 413 Content Too Large\r\nContent-Length: 4\r\n\r\nfull")
+        let _ = relay(mut r.inner, mut r.outer, READ_SIZE)
+        close_wire(std.mem.replace(mut r.outer, Wire.new()))
+        say(mut r.client, "def")
+        let _ = r.l.read_client(0)
+        r.l.serve(r.hub, 0, 0)
+        for _ in 0..RIG_TURNS {
+            if r.client.eof || r.client.broken { break }
+            r.go_on()
+            let _ = read_wire(mut r.client)
+        }
+        let answer = std.text.from_utf8_lossy(r.client.rx.view_of())
+        assert answer.starts_with("HTTP/1.1 413 ") && answer.ends_with("full")
+        r.end()
+    }
+}
+
 test "a client that is quiet stays watched, and one that sends too early does not spin the loop" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
         let r = new_rig()?
