@@ -23,10 +23,10 @@ Each row takes effect when all three ports are judged by the new rules, and not 
 | BREAKER-15: 4 sendings of a password proof, then 17 minutes without one | nothing | Two new flags, and a case with a KDC that loses its answers |
 | BREAKER-6 (e): a refresh runs beside the traffic | FEAT-AUTH-8: one login after the deadline, in the path of the request | The request that finds an old TGT is forwarded before the KDC answers |
 | BREAKER-6 (a): only a request leads to the KDC | FEAT-AUTH-8 has an idle wait before 5/6 of the lifetime, and none after it or at the start | The wait covers the start and the last sixth |
-| TUNNEL-7 and BREAKER-16: a 407 to a CONNECT is answered with a second CONNECT | STD-B3.2: "The request is not retried" | The sentence holds for other requests only. The final 502 keeps its fields |
-| TUNNEL-9: `spnego-proxy; received-status=<code>` on a refusal that is passed on | nothing | The field is demanded |
-| TUNNEL-15 to 17: a cut tunnel ends with a reset | FEAT-TUNNEL-1 says when a tunnel closes at `-idle-timeout`, and not how | FIN is wrong. A side that acknowledges nothing may take F longer |
-| TUNNEL-6: 504 after `-tunnel-setup-timeout` | nothing | A new flag, and a case with 1xx responses without end |
+| TUNNEL-7 and BREAKER-16: a 407 to a CONNECT is answered with a second CONNECT, also while the KDC is down | STD-B3.2: "The request is not retried" | The sentence holds for other requests only. The final 502 keeps its fields |
+| TUNNEL-9: `spnego-proxy; received-status=<code>` on a refusal that is passed on | nothing | The member is demanded as the last one, after the members that `Connection` leaves |
+| TUNNEL-15 to 17: a cut tunnel ends with a reset | FEAT-TUNNEL-1 says when a tunnel closes at `-idle-timeout`, and not how | FIN is wrong, unless it passed on the other side's end before the cut. A side that acknowledges nothing may take F longer |
+| TUNNEL-6: 504 after `-tunnel-setup-timeout` | nothing | A new flag, a case with 1xx responses without end, and one where the limit passes after a 407 |
 | TUNNEL-17: an admitted CONNECT outlives the signal | FEAT-SHUTDOWN-1 speaks of requests in flight | The case has a CONNECT without an answer |
 | TUNNEL-19: `-max-conns` | FEAT-LIMITS-1 | The same behaviour. Half-closed tunnels are added |
 | TUNNEL-20: one `INFO` line for each tunnel | FEAT-LOG-1 to 8 have none | The line and its fields |
@@ -37,8 +37,8 @@ The status and the error type of a refusal are public behaviour.
 
 | Rule | Contract |
 | --- | --- |
-| BREAKER-13: 500 or 503 for a missing credential (a SHOULD), also when the proofs are used up | 502 with `proxy_internal_error` and no `Retry-After` |
-| TUNNEL-6: `tls_protocol_error`, `tls_certificate_error` or `tls_alert_received` when TLS to the upstream proxy fails | `connection_refused` |
+| BREAKER-13: 500 or 503 for a missing credential (a SHOULD), and 503 with a longest wait when the proofs are used up | 502 with `proxy_internal_error` and no `Retry-After` |
+| TUNNEL-6: `tls_protocol_error`, `tls_certificate_error` or `tls_alert_received` when TLS to the upstream proxy fails | `connection_refused` for all of them |
 
 ## The contract is narrower than the rule, on purpose
 

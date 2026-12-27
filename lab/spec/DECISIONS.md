@@ -18,5 +18,33 @@ names the rule that carries each of them.
 | TUNNEL T3, the 503 when the proxy is full | next major version. The number and what counts towards it are documented now |
 | TUNNEL T9, how soon a vanished peer is noticed | documented only |
 
+## Adopted until the product owner objects
+
+The coordinator of the work has set these, so that the rules are complete. They change with one word of the
+product owner.
+
+| Point | Value |
+| --- | --- |
+| F, the time for a last drain (tunnel.md, **Limits**) | 5 s |
+| The flags of BREAKER B2 | `-password-tries`, default 4, and `-password-pause`, default 17 minutes |
+| The flag of TUNNEL T2 | `-tunnel-setup-timeout`, default 10 minutes |
+
+## Settled with the rules
+
+- **A request other than CONNECT gets no second try after a 407** (BREAKER-16). The next request works,
+  because the refused one causes the refresh.
+- **Used-up password proofs are answered like every other missing credential until the next major
+  version** (BREAKER-13): 502, `error=proxy_internal_error` and no `Retry-After`. BREAKER B2 is new, but
+  its refusal is not a new kind of answer. The 503 comes together with BREAKER B5.
+- **Every failure of TLS to the upstream proxy keeps `error=connection_refused` until the next major
+  version** (TUNNEL-6).
+
+## Open
+
+`-drain-timeout 0`. The README and the help of the flag do not say what it means, so the rules do not
+either, and no test judges it.
+
+## How it is released
+
 T1 changes what a client sees after a cut: a reset in place of an ordinary end. It is released as a
 fix, because the ordinary end told the client that a cut stream was whole.
