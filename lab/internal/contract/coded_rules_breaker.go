@@ -398,7 +398,7 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 				return errors.Join(append(failures, err)...)
 			}
 			p, err := cc.startProxy(ctx, k, up.Addr, nil,
-				"-password-file", pw, "-cb-threshold", "3", "-cb-timeout", "5s")
+				"-password-file", pw, "-cb-threshold", "2", "-cb-timeout", "5s")
 			if err != nil {
 				up.Close()
 				_ = k.Stop()
@@ -406,20 +406,15 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 			}
 			var taskErr error
 			as, _ := k.ASReqs()
-			for i := 1; i <= 2 && taskErr == nil; i++ {
-				if i > 1 {
-					if taskErr = os.WriteFile(pw, []byte(fmt.Sprintf("wrong-password-%d\n", i)), 0o600); taskErr != nil {
-						break
-					}
-				}
-				var m *Message
-				m, taskErr = breakerRequest(ctx, p, fmt.Sprintf("%s failure %d", label, i))
-				if taskErr == nil {
-					taskErr = breakerRefusal(m, up, 0, fmt.Sprintf("%s failure %d", label, i))
-				}
-				if taskErr == nil {
-					as, taskErr = breakerWaitASAtLeast(ctx, k, as+1, 2*time.Second)
-				}
+			// One failure on each side of the success. More wrong values
+			// would use up the four proofs of BREAKER-15.
+			var m *Message
+			m, taskErr = breakerRequest(ctx, p, label+" failure before")
+			if taskErr == nil {
+				taskErr = breakerRefusal(m, up, 0, label+" failure before")
+			}
+			if taskErr == nil {
+				as, taskErr = breakerWaitASAtLeast(ctx, k, as+1, 2*time.Second)
 			}
 			// Real success.
 			if taskErr == nil {
@@ -432,43 +427,30 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 					taskErr = breakerSuccess(m, up, 1, label+" success")
 				}
 				if taskErr == nil {
-					as, taskErr = breakerWaitASAtLeast(ctx, k, as+1, 2*time.Second)
+					_, taskErr = breakerWaitASAtLeast(ctx, k, as+1, 2*time.Second)
 				}
 			}
 			// Wait beyond the end of both the TGT and the service ticket.
 			if taskErr == nil {
 				taskErr = sleepCtx(ctx, lifetime+time.Second)
 			}
-			// Two failures after the success. Both must reach the KDC: if
-			// the success had not cleared the old count, the first would open
-			// the breaker and the second would be refused locally.
+			// One failure after the success. If the success had not cleared the
+			// old count, this one would open the breaker.
 			if taskErr == nil {
-				if taskErr = os.WriteFile(pw, []byte("wrong-password-3\n"), 0o600); taskErr != nil {
-					_ = taskErr
-				}
+				taskErr = os.WriteFile(pw, []byte("wrong-password-2\n"), 0o600)
 			}
-			for i := 3; i <= 4 && taskErr == nil; i++ {
-				if i > 3 {
-					if taskErr = os.WriteFile(pw, []byte(fmt.Sprintf("wrong-password-%d\n", i)), 0o600); taskErr != nil {
-						break
-					}
-				}
+			if taskErr == nil {
 				asBefore, _ := k.ASReqs()
 				var m *Message
-				m, taskErr = breakerRequest(ctx, p, fmt.Sprintf("%s post-success failure %d", label, i))
+				m, taskErr = breakerRequest(ctx, p, label+" failure after")
 				if taskErr == nil {
-					taskErr = breakerRefusal(m, up, 1, fmt.Sprintf("%s post-success failure %d", label, i))
+					taskErr = breakerRefusal(m, up, 1, label+" failure after")
 				}
 				if taskErr == nil {
-					if _, err := breakerMovedAS(ctx, k, asBefore, fmt.Sprintf("%s post-success failure %d", label, i)); err != nil {
-						taskErr = err
-					}
-				}
-				if taskErr == nil {
-					as, _ = k.ASReqs()
+					_, taskErr = breakerMovedAS(ctx, k, asBefore, label+" failure after")
 				}
 			}
-			// With the count cleared by the success, 2 failures leave the
+			// With the count cleared by the success, one failure leaves the
 			// breaker closed and the corrected password succeeds at once.
 			if taskErr == nil {
 				taskErr = os.WriteFile(pw, []byte(k.Password+"\n"), 0o600)

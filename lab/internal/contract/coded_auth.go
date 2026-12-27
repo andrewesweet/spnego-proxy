@@ -1011,6 +1011,10 @@ func runBreakerProbeConcurrent(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("trip breaker: err=%v m=%v", err, m)
 	}
 	time.Sleep(2300 * time.Millisecond)
+	base, err := k.ASReqs()
+	if err != nil {
+		return err
+	}
 	// A new wrong password gets past the rejected-password latch.
 	if err := os.WriteFile(pw, []byte("wrong-password-2\n"), 0o600); err != nil {
 		return err
@@ -1044,8 +1048,17 @@ func runBreakerProbeConcurrent(ctx context.Context, cc *CaseContext) error {
 			open++
 		}
 	}
-	if probes != 1 || open != n-1 {
-		return fmt.Errorf("half-open: want 1 login attempt and %d breaker-open replies, got %d and %d", n-1, probes, open)
+	// The requests that waited for the probe may be refused for its failure or
+	// for the breaker that it opened again. The KDC shows how many logins ran.
+	if probes < 1 || probes+open != n {
+		return fmt.Errorf("half-open: want %d refusals with the credential or the breaker-open body, got %d and %d", n, probes, open)
+	}
+	as, err := k.ASReqs()
+	if err != nil {
+		return err
+	}
+	if as-base != 2 {
+		return fmt.Errorf("half-open: want one login (2 AS_REQ lines) for %d requests, got %d lines", n, as-base)
 	}
 	return nil
 }
