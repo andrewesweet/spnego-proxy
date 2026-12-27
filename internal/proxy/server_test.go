@@ -678,3 +678,18 @@ func TestServeStopsAtCapacity(t *testing.T) {
 	shutdown()
 	waitServe(t, served, 2*time.Second)
 }
+
+func TestReadRequestWithoutDeadline(t *testing.T) {
+	client, server := net.Pipe()
+	defer func() { _ = client.Close() }()
+	defer func() { _ = server.Close() }()
+	s := &ClientSession{ctx: t.Context(), conn: server, reqReader: newHeadReader(server)}
+	go func() {
+		_, _ = io.WriteString(client, "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+	}()
+	req, err := s.readRequest(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = req.Body.Close()
+}

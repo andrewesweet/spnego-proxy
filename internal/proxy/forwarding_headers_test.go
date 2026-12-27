@@ -335,6 +335,13 @@ func TestResponseViaKeepsEveryFieldLine(t *testing.T) {
 				t.Fatalf("read response: %v", err)
 			}
 			_ = resp.Body.Close()
+			if tc.method == http.MethodConnect {
+				want := []string{"1.1 a", "1.1 b", "1.1 " + testPseudonym}
+				if got := resp.Header.Values(headerVia); !slices.Equal(got, want) {
+					t.Errorf("CONNECT Via lines = %q, want %q", got, want)
+				}
+				return
+			}
 			assertHeaderPresent(t, resp.Header, headerVia, "1.1 a, 1.1 b, 1.1 "+testPseudonym)
 		})
 	}

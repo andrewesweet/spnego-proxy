@@ -415,9 +415,9 @@ var traceOmittedFieldNames = [...]string{
 }
 
 // filterTraceHead returns the message/http echo body for a received TRACE
-// request head. It preserves the request line, retained field lines (including
-// continuation lines) and final empty line with their original octets, order,
-// spacing, case and CRLF. A field is omitted, with its continuation lines, when
+// request head. It omits target user information and preserves the rest of the
+// request line, retained fields and final empty line with their original
+// octets, order, spacing, case and CRLF. A field and its continuations go when
 // its name contains one of traceOmittedFieldNames ignoring ASCII case. Only
 // field names are tested; values and the request line never omit a field. The
 // input is not modified. The returned slice's length is the Content-Length for
@@ -438,7 +438,7 @@ func filterTraceHead(head []byte) []byte {
 		content := trimEOL(line)
 		switch {
 		case first:
-			out = append(out, line...)
+			out = appendTraceRequestLine(out, line)
 			first = false
 		case len(content) == 0:
 			out = append(out, line...) // final empty line
@@ -455,6 +455,18 @@ func filterTraceHead(head []byte) []byte {
 		}
 	}
 	return out
+}
+
+// Keep the method, separators and HTTP version exactly as received.
+func appendTraceRequestLine(dst, line []byte) []byte {
+	first, last := bytes.IndexByte(line, ' '), bytes.LastIndexByte(line, ' ')
+	if first < 0 || first == last {
+		return append(dst, line...)
+	}
+	target := targetWithoutUserinfo(http.MethodTrace, string(line[first+1:last]))
+	dst = append(dst, line[:first+1]...)
+	dst = append(dst, target...)
+	return append(dst, line[last:]...)
 }
 
 func traceFieldOmitted(name []byte) bool {

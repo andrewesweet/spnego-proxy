@@ -132,7 +132,7 @@ password-based path:
 | `-addr` | `127.0.0.1:8080` | Listen address. |
 | `-proxy` | none | Upstream proxy address. Required. |
 | `-spn` | derived from `-proxy` | Service principal name. `HTTP@<proxy-host>` on macOS and `HTTP/<proxy-host>` on Linux and Windows by default. |
-| `-debug` | `false` | Enable debug logging. |
+| `-debug` | `false` | Enable debug logging. Request targets in logs omit user information. Paths and queries remain visible. |
 | `-config` | none | Kerberos configuration file path for password mode. |
 | `-user` | none | Kerberos user name. Setting it selects password mode, including on macOS. |
 | `-realm` | none | Kerberos realm for password mode. |
@@ -231,14 +231,15 @@ the three fields pass unchanged after hop-by-hop removal. Direct
 connections keep their existing behaviour.
 
 A TRACE with `Max-Forwards: 0` gets a local 200 `message/http` echo of
-the received request before forwarding changes. The proxy omits each
-field and its continuations if the name contains any of these words,
-ignoring ASCII case.
+the received request before forwarding changes. The proxy removes user
+information from the target URL. It omits each field and its continuations
+if the name contains any of these words, ignoring ASCII case.
 
 `auth`, `cookie`, `token`, `secret`, `password`, `session`, `key`, `jwt`, `signature`
 
-Keep secrets out of TRACE. The request line and all other fields remain
-visible, even when they repeat a value from an omitted field.
+Keep secrets out of TRACE. The rest of the request line, including the
+path and query, and all other fields remain visible, even when they
+repeat a value from an omitted field.
 
 ### Malformed responses
 
@@ -295,6 +296,12 @@ A CONNECT target must be `host:port` with a port value from 1 to 65535. A
 CONNECT with `Transfer-Encoding` or declared content is refused. A refusal is
 the last thing on that client connection, and the proxy processes no later
 request on it.
+
+On upstream success, the proxy preserves end-to-end fields, including
+separate repeated lines in their original order. It appends its Via after
+the received ones and adds Date if missing. It removes hop-by-hop fields,
+proxy authentication fields and message framing. Tunnel data starts after
+the empty line.
 
 ### Tunnel setup timeout
 

@@ -94,8 +94,12 @@ func writeConnectOK(conn net.Conn, resp *http.Response) error {
 	fmt.Fprintf(&buf, "HTTP/%d.%d %d %s\r\n",
 		resp.ProtoMajor, resp.ProtoMinor,
 		resp.StatusCode, http.StatusText(resp.StatusCode))
-	if via := resp.Header.Get(headerVia); via != "" {
-		fmt.Fprintf(&buf, "Via: %s\r\n", via)
+	// The response reader already removed hop-by-hop fields. Preserve
+	// the remaining fields, including repeats, without framing the tunnel.
+	if err := resp.Header.WriteSubset(&buf, map[string]bool{
+		headerContentLength: true, "Transfer-Encoding": true, headerTrailer: true,
+	}); err != nil {
+		return err
 	}
 	buf.WriteString("\r\n")
 	_, err := io.WriteString(conn, buf.String())

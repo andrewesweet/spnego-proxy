@@ -57,7 +57,7 @@ func (s *ClientSession) validateRequest(req *http.Request) (proceed bool, pe *pr
 		}
 		port, ok := connectTargetPort(req.RequestURI)
 		if !ok {
-			slog.Warn("CONNECT target is not host:port", "target", req.RequestURI, "client_addr", s.clientAddr)
+			slog.Warn("CONNECT target is not host:port", "target", targetWithoutUserinfo(req.Method, req.RequestURI), "client_addr", s.clientAddr)
 			return false, errConnectTargetInvalid
 		}
 		// D4 (RFC 9110 §9.3.6): restrict CONNECT to allowed ports.
@@ -343,7 +343,11 @@ var errSessionShutdown = errors.New("proxy: shutdown")
 // nil and the request can go the short way, readRequest stores it there and
 // returns no request.
 func (s *ClientSession) readRequest(fast *fastRequest) (*http.Request, error) {
-	_ = s.conn.SetReadDeadline(time.Now().Add(s.cfg.ReadTimeout))
+	var deadline time.Time
+	if s.cfg.ReadTimeout > 0 {
+		deadline = time.Now().Add(s.cfg.ReadTimeout)
+	}
+	_ = s.conn.SetReadDeadline(deadline)
 	s.mu.Lock()
 	select {
 	case <-s.ctx.Done():
@@ -399,9 +403,9 @@ func (s *ClientSession) readNextRequest(iter int, fast *fastRequest) *http.Reque
 	case requestErrorStatus(err) != 0:
 		s.rejectUnreadable(err)
 	case isTimeoutError(err), iter > 0:
-		slog.Debug("keep-alive loop ended", "error", err, "iter", iter, "client_addr", s.clientAddr)
+		slog.Debug("keep-alive loop ended", "error", requestReadLogError(err), "iter", iter, "client_addr", s.clientAddr)
 	case isExpectedCloseError(err):
-		slog.Debug("client connection closed before request", "error", err, "client_addr", s.clientAddr)
+		slog.Debug("client connection closed before request", "error", requestReadLogError(err), "client_addr", s.clientAddr)
 	default:
 		s.rejectUnreadable(err)
 	}
@@ -414,7 +418,7 @@ func (s *ClientSession) rejectUnreadable(err error) {
 	if status := requestErrorStatus(err); status != 0 {
 		pe.statusCode = status
 	}
-	slog.Error("failed to read request", "error", err, "error_type", errHTTPRequestError.errorType, "client_addr", s.clientAddr)
+	slog.Error("failed to read request", "error", requestReadLogError(err), "error_type", errHTTPRequestError.errorType, "client_addr", s.clientAddr)
 	writeHTTPError(s.conn, &http.Request{Method: s.reqReader.method}, &pe)
 }
 
@@ -440,7 +444,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 	}
 	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
 
-	slog.Debug("proxy request", "method", req.Method, "uri", req.RequestURI, "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia), "iter", iter)
+	slog.Debug("proxy request", "method", req.Method, "uri", targetWithoutUserinfo(req.Method, req.RequestURI), "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia), "iter", iter)
 	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, s.proxyConn, req, func() error { //nolint:bodyclose // finishReply closes it
 		keepEmptyOptionsPath(req, true)
 		return req.WriteProxy(s.proxyConn)

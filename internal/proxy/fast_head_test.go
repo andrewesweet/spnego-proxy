@@ -149,6 +149,21 @@ func checkFastConnectReply(t *testing.T, message string) (accepted bool) {
 	if err != nil {
 		t.Fatalf("the general path refuses %q: %v", message, err)
 	}
+	// The two readers can see different seconds. Check the generated date
+	// before using it for the byte comparison below.
+	r := textproto.NewReader(bufio.NewReader(bytes.NewReader(got)))
+	if _, err := r.ReadLine(); err != nil {
+		t.Fatal(err)
+	}
+	fields, err := r.ReadMIMEHeader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	date := fields.Get(headerDate)
+	if _, err := http.ParseTime(date); err != nil {
+		t.Fatalf("fast CONNECT Date %q: %v", date, err)
+	}
+	resp.Header.Set(headerDate, date)
 	client, conn := net.Pipe()
 	go func() {
 		_ = writeConnectOK(conn, resp)
@@ -215,10 +230,10 @@ var otherRequests = []string{
 
 var plainConnectReplies = []string{
 	"HTTP/1.1 200 OK\r\n\r\n",
-	"HTTP/1.1 200 Connection established\r\nProxy-Agent: x\r\nDate: Sat, 26 Dec 2026 12:00:00 GMT\r\nConnection: close\r\n\r\nhello",
 }
 
 var otherConnectReplies = []string{
+	"HTTP/1.1 200 Connection established\r\nProxy-Agent: x\r\nDate: Sat, 26 Dec 2026 12:00:00 GMT\r\nConnection: close\r\n\r\nhello",
 	"HTTP/1.0 200 OK\r\n\r\n",
 	"HTTP/1.1 200\r\n\r\n",
 	"HTTP/1.1 204 No Content\r\n\r\n",

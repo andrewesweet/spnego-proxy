@@ -376,3 +376,36 @@ func TestConnectFraming(t *testing.T) {
 		t.Errorf("duplicate zero length: %v", err)
 	}
 }
+
+func TestTerminalTraceUserinfo(t *testing.T) {
+	const host = "Example.test:8080"
+	const path = "/a%2fb/@segment?q=@value"
+	const fields = " HTTP/1.1\r\nhOsT: " + host + "\r\nMax-Forwards: 0\r\nX-Keep:\t@text  \r\n\r\n"
+	for _, tc := range []struct {
+		name, target, want string
+	}{
+		{"user and password", "http://user:sample@" + host + path, "http://" + host + path},
+		{"embedded at sign", "HtTp://user:s@mpl@e@" + host + "?q=@value", "HtTp://" + host + "?q=@value"},
+		{"escaped at sign", "http://user%40name@" + host + path, "http://" + host + path},
+		{"user only", "http://user@" + host, "http://" + host},
+		{"no userinfo", "http://" + host + path, "http://" + host + path},
+		{"no at sign", "http://" + host + "/plain", "http://" + host + "/plain"},
+		{"origin form", "/p?url=http://a@b", "/p?url=http://a@b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, requests := proxyRawRoundTrip(t, "TRACE "+tc.target+fields)
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusOK || len(requests) != 0 {
+				t.Fatalf("status %d, forwarded %d requests", resp.StatusCode, len(requests))
+			}
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "TRACE " + tc.want + fields
+			if string(body) != want || resp.ContentLength != int64(len(want)) {
+				t.Errorf("unexpected TRACE echo or length, want %q (%d bytes)", want, len(want))
+			}
+		})
+	}
+}

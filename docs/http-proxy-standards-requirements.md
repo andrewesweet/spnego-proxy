@@ -293,11 +293,11 @@ For a request other than CONNECT, the proxy refuses it at once with 502 and `Pro
 > — RFC 9110, §6.6.1
 
 **Level**: MUST
-**Details**: The proxy adds the field to every response it forwards, interim responses included, and never changes a value the server sent. 2xx answers to CONNECT and the proxy's own errors get none.
+**Details**: The proxy adds the field to every response it forwards, interim responses included, and never changes a value the server sent. This includes upstream 2xx answers to CONNECT. Locally generated direct CONNECT agreements and the proxy's own errors get none.
 
 **Testing strategy**:
 
-- **White-box integration test**: `TestDateAddedToResponse` covers both routes.
+- **White-box integration test**: `TestDateAddedToResponse` covers both routes. `TestConnectAgreementHeaders` checks upstream CONNECT responses.
 - **Traceability**: RFC 9110 §6.6.1.
 
 ---
@@ -633,13 +633,14 @@ This behavior applies to plain HTTP and CONNECT through the upstream proxy, and 
 > — RFC 9110, §7.6.2
 
 **Level**: MUST / SHOULD
-**Details**: For TRACE and OPTIONS requests that include `Max-Forwards`, the proxy decrements the value and stops forwarding at zero. For OPTIONS a zero value gets a local 200. For a valid TRACE with zero value the proxy returns 200 with `Content-Type: message/http` and echoes the received request line, field lines and final empty line with their original octets, order, spacing, case and CRLF. It omits each field whose name contains any of `auth`, `cookie`, `token`, `secret`, `password`, `session`, `key`, `jwt` or `signature`, ignoring ASCII case, together with any continuation lines. It tests names only. The response has `Connection: close`, a recomputed `Content-Length`, and no `Allow`, `Via` or `Proxy-Status`. A received `Via` in the echoed request stays.
+**Details**: For TRACE and OPTIONS requests that include `Max-Forwards`, the proxy decrements the value and stops forwarding at zero. For OPTIONS a zero value gets a local 200. For a valid TRACE with zero value the proxy returns 200 with `Content-Type: message/http` and echoes the received request line, field lines and final empty line with their original octets, order, spacing, case and CRLF. It removes user information from the target URL. It omits each field whose name contains any of `auth`, `cookie`, `token`, `secret`, `password`, `session`, `key`, `jwt` or `signature`, ignoring ASCII case, together with any continuation lines. The field filter tests names only. The response has `Connection: close`, a recomputed `Content-Length`, and no `Allow`, `Via` or `Proxy-Status`. A received `Via` in the echoed request stays.
 
 **Testing strategy**:
 
 - **White-box integration test**: Send `OPTIONS * HTTP/1.1` with `Max-Forwards: 1`. Assert the proxy decrements to 0 and generates a 200 response itself.
 - **Send with Max-Forwards: 2**: Assert the upstream receives `Max-Forwards: 1`.
 - **TRACE reflection test**: Send a TRACE with `Max-Forwards: 0` and sensitive field names plus a retained field sharing a value. Assert the sensitive fields are absent and all other octets are echoed.
+- **TRACE target test**: Send absolute URLs with and without user information, including an embedded `@`. Check that the proxy removes only the user information and its separator, preserving any `@` in the path or query.
 - **Traceability**: RFC 9110 §7.6.2, RFC 9110 §9.3.8.
 
 ---
