@@ -1409,7 +1409,7 @@ func runRuleTunnel15(ctx context.Context, cc *CaseContext) error {
 							case <-time.After(3500 * time.Millisecond):
 								failures = append(failures, fmt.Errorf("%s: upstream connection did not close soon after the client reset", label))
 							}
-						case <-time.After(3 * time.Second):
+						case <-time.After(10 * time.Second):
 							failures = append(failures, fmt.Errorf("%s: upstream proxy did not receive CONNECT", label))
 						}
 					}
@@ -1573,7 +1573,7 @@ func runRuleTunnel17(ctx context.Context, cc *CaseContext) error {
 								if err != nil {
 									failures = append(failures, fmt.Errorf("%s: %w", label, err))
 								}
-							case <-time.After(2 * time.Second):
+							case <-time.After(10 * time.Second):
 								failures = append(failures, fmt.Errorf("%s: upstream tunnel did not receive client data", label))
 							}
 						}

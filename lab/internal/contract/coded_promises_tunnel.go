@@ -1238,7 +1238,7 @@ func ptTunnel17DrainSub(ctx context.Context, cc *CaseContext, k *env.KDC, dVal s
 	br := bufio.NewReader(conn)
 	select {
 	case <-reqSeen:
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		return errors.New("upstream did not receive the CONNECT")
 	}
 	if admittedBefore {

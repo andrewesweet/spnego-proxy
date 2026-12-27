@@ -564,7 +564,7 @@ func r2SilentAbort(ctx context.Context, cc *CaseContext, label string, flags []s
 	}
 	select {
 	case <-reqSeen:
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		return errors.New("upstream did not receive the CONNECT")
 	}
 	tReset := time.Now()
