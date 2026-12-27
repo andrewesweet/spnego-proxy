@@ -197,7 +197,14 @@ func (p *Gokrb5TokenProvider) readPassword() ([]byte, error) {
 // GetToken acquires a SPNEGO credential and initializes a security context
 // via gokrb5, returning the base64-encoded SPNEGO token. It is safe for
 // concurrent use.
-func (p *Gokrb5TokenProvider) GetToken() (string, error) {
+func (p *Gokrb5TokenProvider) GetToken() (_ string, err error) {
+	// Treat a library panic as an acquisition failure. Keep the reply
+	// and the panic value out of errors and logs.
+	defer func() {
+		if recover() != nil {
+			err = &NegotiationError{authError{msg: "invalid Kerberos reply"}}
+		}
+	}()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
