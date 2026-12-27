@@ -590,10 +590,12 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     let can_read = ev.readable || ev.hangup || ev.error
     l.slots[i].session.touch(now)
     if serial == l.slots[i].session.client.serial {
+        if can_read { l.slots[i].session.client.nagged = !l.slots[i].session.reads_client() }
         if can_read && l.slots[i].session.reads_client() {
             if l.read_client(i) && l.slots[i].session.phase is .Tunnel { l.slots[i].session.progress(now) }
         }
     } else if serial == l.slots[i].session.server.serial {
+        if can_read { l.slots[i].session.server.nagged = !l.slots[i].session.reads_server() }
         if l.slots[i].session.phase is .Dial {
             l.connected(hub, i, now)
         } else if (can_read || l.slots[i].session.server.read_waits == WRITE) && l.slots[i].session.reads_server() && l.read_server(i) {
@@ -862,8 +864,7 @@ fn Lane.server_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Ran
     l.slots[i].session.server_ready(hub.config, now)
 }
 
-/// Asks the poller for what the session waits for, and for nothing else: a
-/// connection that nobody reads would be reported again and again.
+/// Asks the poller for what the session waits for.
 fn Lane.watch(mut l: Lane, i: u64) needs { std.sys.Poll, Log } {
     let reads_client = l.slots[i].session.reads_client()
     let reads_server = l.slots[i].session.reads_server()
@@ -886,6 +887,9 @@ priv fn watch_wire(mut p: std.sys.Poller, slot: u64, mut w: Wire, read: bool, co
     if !w.is_open() { return }
     let want = w.wanted((if read { READ } else { 0 }) | (if connecting { WRITE } else { 0 }))
     if want == w.watched { return }
+    // Most peers stay silent until they have their answer. So reading is only
+    // given up once bytes have come too early, which saves two calls a request.
+    if want & READ != 0 { w.nagged = false } else if w.watched == want | READ && !w.nagged && w.tls == 0 { return }
     let token = std.sys.Token { raw: (w.serial << SLOT_BITS) | slot }
     let interest = match want {
         READ => std.sys.Interest.of(.Readable),

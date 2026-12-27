@@ -450,3 +450,37 @@ test "a server that stops in the middle of a body runs into the timeout while th
         r.end()
     }
 }
+
+test "a client that is quiet stays watched, and one that sends too early does not spin the loop" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.l.slots[0].session.phase = .Head
+        for _ in 0..2 {
+            say(mut r.client, GET_ONE)
+            r.go_on()
+            assert r.l.slots[0].session.phase is .Exchange
+            assert r.l.slots[0].session.client.watched == READ
+            assert r.woken() == 0
+            say(mut far, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            r.go_on()
+            assert r.l.slots[0].session.phase is .Head
+        }
+        // The second of these two has to wait, and is reported once at most.
+        say(mut r.client, "$GET_ONE$GET_ONE")
+        r.go_on()
+        say(mut r.client, GET_ONE)
+        r.go_on()
+        assert r.l.slots[0].session.client.watched == 0
+        assert r.woken() == 0
+        for _ in 0..3 {
+            say(mut far, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            r.go_on()
+            r.go_on()
+        }
+        assert r.l.slots[0].session.phase is .Head
+        assert r.l.slots[0].session.served == 5
+        close_wire(far)
+        r.end()
+    }
+}
