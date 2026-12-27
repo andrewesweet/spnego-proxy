@@ -46,7 +46,37 @@ against 8.5 MiB. What I infer, and have not measured, is that the sessions then 
 main heap, which shrinks only from its end. Ideas 7 and 8 were raced on top of idea 6 and not again
 without it. The race of the whole round below covers the combination that is kept.
 
-@@FINAL@@
+### The whole round against `baseline/rust`
+
+This race checks the combination that is kept. It chose nothing. 6 blocks, one core, all with the lab
+as it was before 136a873. The ratio is new over old. S5 and S7 have since changed in the lab, so
+their figures here are old and cannot be compared with later ones.
+
+| Scenario | Metric | Baseline | Round one | Ratio and interval |
+| --- | --- | ---: | ---: | --- |
+| S1 | `cpu_per_1k` | 0.05144 | 0.04533 | 0.873 [0.837, 0.946] |
+| S1 | `p50_ms` | 0.1946 | 0.19 | 0.974 [0.971, 0.989] |
+| S1 | `p99_ms` | 0.3953 | 0.4004 | 0.920 [0.709, 1.724] |
+| S1max | `throughput_rps` | 84 910 | 106 600 | 1.255 [1.235, 1.287] |
+| S2 | `cpu_ms_per_tunnel` | 0.2634 | 0.1971 | 0.750 [0.710, 0.806] |
+| S2 | `p50_ms` | 0.4864 | 0.4413 | 0.910 [0.899, 0.924] |
+| S2 | `p99_ms` | 1.389 | 0.8878 | 0.688 [0.205, 0.973] |
+| S3 | `download_cpu_sec_per_gib` | 0.4983 | 0.2609 | 0.525 [0.519, 0.526] |
+| S3 | `upload_cpu_sec_per_gib` | 0.5062 | 0.264 | 0.522 [0.518, 0.526] |
+| S4 | `cpu_sec_per_gib` | 0.421 | 0.1791 | 0.425 [0.423, 0.429] |
+| S5 | `idle_pss_mib` | 4.304 | 3.921 | 0.888 [0.858, 0.938] |
+| S5 | `loaded_cgroup_mib` | 56.38 | 15.83 | 0.281 [0.262, 0.305] |
+| S5 | `loaded_pss_mib` | 53.46 | 12.58 | 0.236 [0.224, 0.256] |
+| S6 | `p99_ms` | 0.3379 | 0.427 | 1.120 [1.078, 1.372] |
+| S7 | `goodput_2x_share` | 0.9814 | 0.9973 | 1.007 [1.000, 1.025] |
+| S7 | `recovery_ms` | 1 000 | 1 000 | 1.000 [1.000, 1.000] |
+| S8 | `startup_ms` | 44.35 | 44.26 | 0.990 [0.983, 1.017] |
+
+In S3 and S4 the load generator was at its limit beside the new version, so there is no throughput
+to compare. S6 was worse in all 6 blocks of this race. A second race of 12 blocks did not repeat it:
+0.485 ms against 0.483 ms, 1.021 [0.917, 1.112]. No row of either race was invalid.
+
+@@FIN2@@
 
 ### Review
 
@@ -80,5 +110,5 @@ spliced body failed. Both the session and the tunnel tests pass with `strace` in
 Not counted is the `unsafe extern` block that declares the C functions, one before and after. In
 `krb5.rs`, 24 are calls into libkrb5, views of what it returned and zeroed structures for it to fill.
 One is `unsafe impl Send for Press`: a set of tickets with its context may move between threads,
-because a mutex lets one thread use it at a time. In `splice.rs` they are `pipe2`, taking ownership of the two
-descriptors, and `splice`. In `main.rs` it is `set_var` before any other thread exists.
+because a mutex lets one thread use it at a time. In `splice.rs` they are `pipe2`, taking ownership
+of the two descriptors, and `splice`. In `main.rs` it is `set_var` before any other thread exists.

@@ -37,7 +37,7 @@ make tokens from them until they are due for renewal.
     cargo test
     cargo test --release --features loom --test loom
     cargo test --release --features shuttle --test shuttle
-    cargo +nightly miri test --lib
+    MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --lib
     cargo +nightly fuzz run request        # also: response, chunked, noproxy
 
 The first is part of `lab check`. The contract itself is tested with `lab conform -c rust`.
