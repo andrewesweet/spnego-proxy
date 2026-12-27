@@ -251,3 +251,21 @@ func TestTunnelCutReasons(t *testing.T) {
 		})
 	}
 }
+
+func TestTunnelTimeoutDiscardsHeldBytesBeforeDrain(t *testing.T) {
+	_, conn, peer, upstream := newTunnelTestConnections(t, "pipe")
+	tunnel := newTunnel(conn, peer, bufio.NewReader(conn), bufio.NewReader(peer), time.Second)
+	// A write has already tried to deliver the held byte and found no room.
+	waiting := make(chan error, 1)
+	go func() { _, err := peer.Write([]byte("x")); waiting <- err }()
+	tunnel.cut("idle_timeout")
+	select {
+	case err := <-waiting:
+		if !isTimeoutError(err) {
+			t.Fatalf("blocked write at cut: %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		_ = upstream.Close()
+		t.Fatal("held byte was still waiting for room during the final drain")
+	}
+}

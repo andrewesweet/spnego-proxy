@@ -446,7 +446,14 @@ func (t *tunnel) cut(reason string) {
 		}
 		c := transportOf(t.halves[i].src)
 		_ = c.SetReadDeadline(t.cutAt)
-		_ = c.SetWriteDeadline(t.cutAt.Add(lingerTimeout))
+		// An abort allows F to deliver held bytes to the survivor.
+		// At T a blocked write has already tried. Only acknowledgements
+		// of bytes accepted before the cut may still be pending.
+		until := t.cutAt
+		if reason == abortReason(1-i) {
+			until = until.Add(lingerTimeout)
+		}
+		_ = c.SetWriteDeadline(until)
 	}
 }
 
