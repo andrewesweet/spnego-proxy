@@ -46,10 +46,10 @@ Each requirement is tagged with:
 > — RFC 9110, §7.6.3
 
 **Level**: MUST
-**Details**: Each intermediary MUST append its own Via entry indicating the received protocol version and a `received-by` identifier (hostname, IP, or pseudonym). The protocol name "HTTP" MAY be omitted. Existing Via entries MUST NOT be removed.
+**Details**: Each intermediary appends its own Via entry using the protocol version received in that direction and a `received-by` identifier (hostname, IP or pseudonym). For HTTP/1.1 the entry is `1.1 <pseudonym>` and for HTTP/1.0 it is `1.0 <pseudonym>`. The protocol name `HTTP` is omitted. A response entry uses the received response version even when the client used another version. Existing Via entries stay in order.
 
 **Format**: `Via: <received-protocol> <received-by> [<comment>]`
-**Example**: `Via: 1.1 spnego-proxy` or `Via: 1.1 pseudonym`
+**Example**: `Via: 1.1 pseudonym`
 
 **Privacy note**: An intermediary used as a portal through a network firewall SHOULD NOT forward the names and ports of hosts within the firewall region unless explicitly enabled to do so. An intermediary MAY replace the received-by with a pseudonym (RFC 9110, §7.6.3).
 
@@ -83,21 +83,28 @@ Each requirement is tagged with:
 **Level**: MAY (proxy decides when to add it)
 **Details**: When the proxy generates an error response (e.g., upstream connection failure, auth failure, timeout), it SHOULD include a `Proxy-Status` header with a structured value identifying the proxy and the error type. The intermediary identifier MUST have a type of either String or Token (RFC 9209, §2).
 
-Defined error types relevant to spnego-proxy:
+Defined error types used by spnego-proxy:
 
-| Error Type | Description | HTTP Status | RFC 9209 Section |
-| --- | --- | --- | --- |
-| `destination_not_found` | Cannot determine next hop | 502 | §2.3.2.1 |
-| `destination_unavailable` | Next hop refuses connection | 502 | §2.3.2.2 |
-| `connection_timeout` | Connecting to next hop timed out | 504 | §2.3.2.4 |
-| `connection_refused` | Next hop refused TCP connection | 502 | §2.3.2.5 |
-| `connection_terminated` | Connection closed prematurely | 502 | §2.3.2.6 |
-| `dns_error` | DNS resolution failure | 502 | §2.3.2.9 |
-| `dns_timeout` | DNS resolution timed out | 504 | §2.3.2.10 |
-| `proxy_internal_error` | Internal proxy error | 500 | §2.3.2.12 |
-| `proxy_loop_detected` | Request loop detected | 502 | §2.3.2.8 |
-| `proxy_configuration_error` | Proxy misconfigured | 500 | §2.3.2.13 |
-| `http_request_error` | Malformed request | 400 | §2.3.2.16 |
+| Error Type | Description | HTTP Status |
+| --- | --- | --- |
+| `destination_ip_unroutable` | No route to the next hop | 502 |
+| `connection_timeout` | Connecting to the next hop timed out | 504 |
+| `connection_refused` | Next hop refuses the TCP connection | 502 |
+| `connection_terminated` | Connection closed or lost prematurely | 502 |
+| `connection_read_timeout` | Next response bytes did not arrive in time | 504 |
+| `connection_write_timeout` | Next hop did not accept a request in time | 504 |
+| `dns_error` | DNS resolution failure | 502 |
+| `dns_timeout` | DNS resolution timed out | 504 |
+| `http_protocol_error` | Unusable or malformed HTTP response | 502 |
+| `http_request_error` | Malformed, incomplete or excessive request | 400, 408, 414 or 431 |
+| `http_request_denied` | Client address or CONNECT port not allowed | 403 |
+| `proxy_internal_error` | Internal proxy, breaker or credential failure | 500, 502, 503 or 504 |
+| `proxy_internal_response` | Refusal made without contacting the next hop | 503 |
+| `proxy_loop_detected` | Request loop detected | 502 |
+| `proxy_configuration_error` | Password, cache or proxy configuration needs correction | 500 |
+| `tls_alert_received` | TLS alert from the upstream proxy | 502 |
+| `tls_certificate_error` | Upstream certificate rejected | 502 |
+| `tls_protocol_error` | TLS handshake or record failure | 502 |
 
 **Testing strategy**:
 
@@ -150,12 +157,15 @@ Defined error types relevant to spnego-proxy:
 > — RFC 9110, §11.7.2 (implied by hop-by-hop semantics)
 
 **Level**: MUST NOT (implied)
-**Details**: If the upstream proxy returns `407 Proxy Authentication Required` with a `Proxy-Authenticate` header, spnego-proxy must consume this for its own SPNEGO negotiation and NOT forward the 407/Proxy-Authenticate to the downstream client. The client should not see the upstream's authentication challenges.
+**Details**: If the upstream proxy returns `407 Proxy Authentication Required` with a `Proxy-Authenticate` header, the upstream has rejected spnego-proxy's own credentials. The client cannot act on that. No answer to the client, including a 2xx, carries `Proxy-Authenticate` or `Proxy-Authentication-Info` from the upstream proxy.
+
+For a request other than CONNECT, the proxy refuses it at once with 502 and `Proxy-Status: spnego-proxy; error=proxy_internal_error; received-status=407`. The request is never sent again. For a CONNECT, the proxy reads the whole 407 header section, then retries once on a fresh connection with a new token if a ticket is available. A second 407 to the same CONNECT is refused with the same 502 and never reaches the client.
 
 **Testing strategy**:
 
-- **White-box integration test**: Configure a mock upstream that returns 407 with `Proxy-Authenticate: Negotiate`. Assert spnego-proxy handles this internally and does not forward the 407 to the client.
-- **Traceability**: RFC 9110 §11.7.2.
+- **White-box integration test**: Configure a mock upstream that returns 407 with `Proxy-Authenticate: Negotiate` to a GET. Assert the client gets the 502, no challenge field, and the upstream sees one request.
+- **CONNECT retry test**: Return 407 once to a CONNECT, then accept. Assert the upstream sees two CONNECTs with different token bytes and the client gets the 2xx.
+- **Traceability**: RFC 9110 §11.7.2, RFC 9110 §9.2.2.
 
 ---
 
@@ -261,6 +271,35 @@ Defined error types relevant to spnego-proxy:
 - **White-box integration test**: Send a request with `Cache-Control: no-transform`. Assert the response body arrives at the client byte-for-byte identical to what the upstream sent.
 - **Traceability**: RFC 9110 §7.7.
 
+#### C8. Exactly One Valid Host Field
+
+> "A server MUST respond with a 400 (Bad Request) status code to any HTTP/1.1 request message that lacks a Host header field and to any request message that contains more than one Host header field line or a Host header field with an invalid field value."
+>
+> — RFC 9112, §3.2
+
+**Level**: MUST
+**Details**: The check covers absolute-form requests and CONNECT, although the proxy routes them by the request target. An empty value is accepted if the target names the host. A request that names no host at all gets 400 in HTTP/1.0 too.
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestHostFieldRequired` and `TestOriginFormNeedsHost` cover both routes, GET and CONNECT, as first and as later request.
+- **Unit test**: `TestIsValidHost`.
+- **Traceability**: RFC 9112 §3.2; RFC 9110 §7.2.
+
+#### C10. Date on Responses Without One
+
+> "A recipient with a clock that receives a response message without a Date header field MUST record the time it was received and append a corresponding Date header field to the message's header section if it is cached or forwarded downstream."
+>
+> — RFC 9110, §6.6.1
+
+**Level**: MUST
+**Details**: The proxy adds the field to every response it forwards, interim responses included, and never changes a value the server sent. 2xx answers to CONNECT and the proxy's own errors get none.
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestDateAddedToResponse` covers both routes.
+- **Traceability**: RFC 9110 §6.6.1.
+
 ---
 
 ### Group D: CONNECT Tunnel Handling
@@ -272,13 +311,14 @@ Defined error types relevant to spnego-proxy:
 > — RFC 9110, §9.3.6
 
 **Level**: MUST (implicit in method definition)
-**Details**: spnego-proxy already implements CONNECT tunneling. The request-target MUST be `host:port` only — no path, no query. A 2xx response indicates tunnel mode is active.
+**Details**: spnego-proxy implements CONNECT tunneling. The request-target MUST be a non-empty `host:port` authority with a decimal port value from 1 to 65535. `0443` means 443. A target with no port, an empty host, a scheme, user information, a path or a query gets 400 `http_request_error`. A CONNECT with `Transfer-Encoding` or with any `Content-Length` field other than one field line holding a single value 0 gets 400 `http_request_error`. No contact with the far side or the KDC is made for a refused CONNECT. A 2xx response indicates tunnel mode is active.
 
 **Testing strategy**:
 
-- **Existing tests** already cover basic CONNECT tunneling.
-- **Additional test**: Assert that a CONNECT request without a port is rejected (RFC 9110 §9.3.6 ¶2: "There is no default port; a client MUST send the port number").
-- **Traceability**: RFC 9110 §9.3.6 ¶1–3.
+- **Existing tests** cover basic CONNECT tunneling.
+- **Additional test**: Assert that a CONNECT request without a port is rejected with 400 (RFC 9110 §9.3.6).
+- **Content declaration test**: Assert that a CONNECT with `Transfer-Encoding` or a non-zero or repeated `Content-Length` gets 400 without forwarding.
+- **Traceability**: RFC 9110 §9.3.6.
 
 #### D2. CONNECT — Tunnel Closure and Data Draining
 
@@ -287,13 +327,16 @@ Defined error types relevant to spnego-proxy:
 > — RFC 9110, §9.3.6
 
 **Level**: MUST
-**Details**: When one side of the tunnel closes, the proxy must drain buffered data to the other side before closing. spnego-proxy already implements half-close support via `CloseWrite()`.
+**Details**: Each direction of a tunnel closes independently. When a side ends its sending, the proxy passes on that end after the last held byte for that side, and the other direction continues. Both connections close when both ends have been passed on. An abort ends an open tunnel with a reset after one attempt to deliver held bytes. A cut tunnel resets each side whose normal end was not passed on before the cut, once that reset is safe or at most five seconds later. A side that satisfies the conditions for a safe reset is reset as soon as the proxy knows its TCP acknowledged everything passed on. A tunnel that was cut never looks like one that ended normally.
+
+With TLS 1.2 to the upstream proxy, the client's end of sending is never passed on, so the target does not learn that the client ended its sending. When the proxy reads the upstream's end, it replies with `close_notify`, closes the upstream connection, discards remaining upload bytes and drains that connection. The tunnel stays open until the upstream's end is passed on to the client, and the client connection then enters its final drain. The end of the download also ends the upload, and the client sees a normal end.
 
 **Testing strategy**:
 
-- **Existing tests** (`TestHandleClientForwardsBufferedData`) partially cover this.
+- **Existing tests** (`TestHandleClientForwardsBufferedData`) cover part of this.
 - **Additional test**: Close the upstream side with pending data. Assert all pending bytes are delivered to the client before the client connection is closed.
-- **Traceability**: RFC 9110 §9.3.6 ¶8.
+- **Cut test**: Abort the target in the middle of a download. Assert the client connection is reset and does not read a normal end.
+- **Traceability**: RFC 9110 §9.3.6, RFC 9293 §3.6.1.
 
 #### D3. CONNECT — No Transfer-Encoding in 2xx Response
 
@@ -302,12 +345,13 @@ Defined error types relevant to spnego-proxy:
 > — RFC 9112, §6.1
 
 **Level**: MUST NOT
-**Details**: When generating the 200 response to a CONNECT request, spnego-proxy must not include Transfer-Encoding.
+**Details**: When generating the 200 response to a CONNECT request, spnego-proxy must not include `Content-Length` or `Transfer-Encoding`. A 2xx response to CONNECT ignores any `Content-Length` and `Transfer-Encoding` received from the upstream proxy, including an invalid or conflicting `Content-Length`. An HTTP/1.0 upstream response with `Transfer-Encoding` remains unusable and gives 502 `http_protocol_error`.
 
 **Testing strategy**:
 
-- **White-box integration test**: Perform a CONNECT request. Assert the 200 response contains no `Transfer-Encoding` header.
-- **Traceability**: RFC 9112 §6.1.
+- **White-box integration test**: Perform a CONNECT request. Assert the 200 response contains no `Transfer-Encoding` and no `Content-Length`.
+- **Upstream 2xx test**: Return 200 with `Content-Length: 5` followed by tunnel bytes. Assert the client receives all tunnel bytes from the first byte.
+- **Traceability**: RFC 9110 §9.3.6, RFC 9112 §6.1.
 
 #### D4. CONNECT — Restrict to Safe Ports
 
@@ -315,14 +359,15 @@ Defined error types relevant to spnego-proxy:
 >
 > — RFC 9110, §9.3.6
 
-**Level**: SHOULD
-**Details**: To prevent abuse, the proxy should allow CONNECT only to commonly expected ports (e.g., 443 for HTTPS, 80). This is a security hardening measure.
+**Level**: SHOULD in the RFC, MUST for spnego-proxy
+**Details**: The default CONNECT port list is 443. An omitted `-connect-ports` uses 443. An explicit comma-separated list allows the named ports and `*` allows every valid port. An explicitly empty value, or one with only separators and white space, ends startup with status 1. A CONNECT whose port is outside the list gets 403 with `error=http_request_denied`.
 
 **Testing strategy**:
 
-- **White-box integration test**: Attempt CONNECT to a disallowed port (e.g., 25/SMTP). Assert the proxy returns 403 Forbidden.
+- **White-box integration test**: Attempt CONNECT to a disallowed port (for example port 25). Assert the proxy returns 403.
 - **Test allowed ports**: CONNECT to 443. Assert tunnel is established.
-- **Traceability**: RFC 9110 §9.3.6 ¶10.
+- **Empty list test**: Start with `-connect-ports ""` or `-connect-ports " , "`. Assert exit status 1.
+- **Traceability**: RFC 9110 §9.3.6.
 
 #### D5. CONNECT — Close Connection on Rejection
 
@@ -331,7 +376,7 @@ Defined error types relevant to spnego-proxy:
 > — RFC 9112, §11.2
 
 **Level**: MUST
-**Details**: When the proxy rejects a CONNECT request (e.g., forbidden port, auth failure), it must close the TCP connection after sending the error response. It must not attempt to read further requests on the same connection.
+**Details**: When the proxy rejects a CONNECT request (for example a forbidden port or declared content), it must close the TCP connection after sending the error response and its final drain. It must not process further requests on the same connection.
 
 **Testing strategy**:
 
@@ -345,12 +390,12 @@ Defined error types relevant to spnego-proxy:
 > — RFC 9112, §11.2
 
 **Level**: MUST
-**Details**: When spnego-proxy sends a CONNECT request to the upstream proxy, it must not forward any client data until it has received a 2xx response from the upstream. Premature forwarding can lead to request smuggling.
+**Details**: For each admitted CONNECT, the proxy waits for the commit before passing on any byte that follows the CONNECT header section. In direct mode the commit is the completed TCP handshake with the target. In upstream mode the commit is the complete header section of the upstream proxy's 2xx. The proxy holds at most 1 MiB of early client data before the commit. After a refusal it never passes on any early byte.
 
 **Testing strategy**:
 
-- **White-box integration test**: Client sends CONNECT followed immediately by payload data. Assert that spnego-proxy holds the payload and only forwards it after receiving 200 from upstream.
-- **Traceability**: RFC 9112 §11.2.
+- **White-box integration test**: Client sends CONNECT followed immediately by payload data. Assert that spnego-proxy holds the payload and only forwards it after the commit.
+- **Traceability**: RFC 9110 §9.3.6, RFC 9931 §8.
 
 #### D7. CONNECT — No 2xx Without Established Connection
 
@@ -359,13 +404,13 @@ Defined error types relevant to spnego-proxy:
 > — RFC 9110, §9.3.6
 
 **Level**: MUST NOT
-**Details**: The proxy must not send 200 to the client until the upstream TCP connection (or upstream tunnel) is actually established.
+**Details**: The proxy sends the 2xx to the client only after the far side agrees to this request. In direct mode agreement is the completed TCP handshake with the target. In upstream mode agreement is the complete header section of the upstream proxy's 2xx. The proxy opens an upstream connection after admission for the first CONNECT to the upstream proxy. A CONNECT on a persistent client connection after a direct exchange is checked afresh and opens a new connection.
 
 **Testing strategy**:
 
-- **White-box integration test**: Mock upstream that delays TCP connection acceptance. Assert the client does not receive 200 until the upstream connection is established.
-- **Test upstream refusal**: Mock upstream that refuses connection. Assert the client receives an error (not 200).
-- **Traceability**: RFC 9110 §9.3.6 + RFC 2817 §5.2.
+- **White-box integration test**: Mock upstream that delays its response or connection acceptance. Assert the client receives no 2xx before the upstream agrees.
+- **Test upstream refusal**: Mock upstream that refuses connection or returns non-2xx. Assert the client receives an error.
+- **Traceability**: RFC 9110 §9.3.6, RFC 9112 §9.3.
 
 ---
 
@@ -377,14 +422,18 @@ Defined error types relevant to spnego-proxy:
 >
 > "An intermediary that chooses to forward the message MUST first remove the received Content-Length field prior to forwarding it downstream."
 >
+> "A server MAY reject a request that contains both Content-Length and Transfer-Encoding or process such a request in accordance with the Transfer-Encoding alone. Regardless, the server MUST close the connection after responding to such a request to avoid the potential attacks."
+>
 > — RFC 9112, §6.1
 
 **Level**: MUST
-**Details**: When both `Transfer-Encoding` and `Content-Length` are present, the proxy MUST remove `Content-Length` before forwarding to prevent request smuggling attacks.
+**Details**: A request that contains both `Transfer-Encoding` and `Content-Length` is refused with 400 `http_request_error`. The proxy forwards nothing and closes the connection. Field order, case, method and a zero length make no difference. For CONNECT the target and declared content checks apply before any contact with the far side or the KDC.
+
+A response with both fields keeps the response framing rules. The proxy removes `Content-Length` before forwarding the response.
 
 **Testing strategy**:
 
-- **White-box integration test**: Send a request with both `Transfer-Encoding: chunked` and `Content-Length: 100`. Assert the upstream receives `Transfer-Encoding: chunked` but NOT `Content-Length`.
+- **Request conflict test**: Send a request with both `Transfer-Encoding: chunked` and `Content-Length: 100`. Assert the client gets 400 `http_request_error`, nothing reaches the upstream and the connection closes.
 - **Test response direction**: Mock an upstream response with both headers. Assert the client receives only `Transfer-Encoding`.
 - **Traceability**: RFC 9112 §6.1, RFC 9112 §11.2 (request smuggling).
 
@@ -395,12 +444,13 @@ Defined error types relevant to spnego-proxy:
 > — RFC 9112, §6.1
 
 **Level**: MUST
-**Details**: If the upstream sends a response with an invalid Content-Length (and no Transfer-Encoding), the proxy must reject it with 502.
+**Details**: If the upstream or direct target sends a response with an invalid or conflicting Content-Length without Transfer-Encoding, the proxy rejects it with 502 `http_protocol_error`. A 2xx response to CONNECT ignores `Content-Length` and `Transfer-Encoding`, including invalid lengths. An HTTP/1.0 response with `Transfer-Encoding` remains unusable and gets 502.
 
 **Testing strategy**:
 
 - **White-box integration test**: Mock upstream sends a response with `Content-Length: abc` (non-numeric). Assert the proxy returns 502 to the client.
-- **Traceability**: RFC 9112 §6.1.
+- **CONNECT 2xx exception test**: Mock upstream sends 200 to CONNECT with `Content-Length: abc` followed by tunnel bytes. Assert the client receives the bytes as tunnel data.
+- **Traceability**: RFC 9112 §6.1, RFC 9110 §9.3.6.
 
 #### E3. obs-fold Handling
 
@@ -423,11 +473,11 @@ Defined error types relevant to spnego-proxy:
 > — RFC 9112, §6.1
 
 **Level**: MUST
-**Details**: A request whose `Transfer-Encoding` does not end in `chunked` (e.g. `gzip` alone, or `chunked, gzip`) has unknown framing. The proxy MUST reject it and MUST NOT forward.
+**Details**: A request whose `Transfer-Encoding` does not end in `chunked` (for example `gzip` alone or `chunked, gzip`) has unknown framing. The proxy MUST reject it with 400 `http_request_error`, MUST NOT forward it and closes the connection.
 
 **Testing strategy**:
 
-- **White-box integration test** (`TestE3_RFC9112_NonChunkedTransferEncoding_Request` in `framing_conformance_test.go`): raw request lines with `Transfer-Encoding: gzip` and `Transfer-Encoding: chunked, gzip` → assert 400/502 response and zero forwarded requests at the upstream.
+- **White-box integration test** (`TestE3_RFC9112_NonChunkedTransferEncoding_Request` in `framing_conformance_test.go`): raw request lines with `Transfer-Encoding: gzip` and `Transfer-Encoding: chunked, gzip` assert 400 `http_request_error` and zero forwarded requests at the upstream.
 - **Traceability**: RFC 9112 §6.1.
 
 #### E5. Request-side Content-Length Anomalies
@@ -437,11 +487,11 @@ Defined error types relevant to spnego-proxy:
 > — RFC 9112, §6.1
 
 **Level**: MUST
-**Details**: Request-side `Content-Length` values that are negative, hex-prefixed, non-numeric, prefixed with `+`, OWS-only, or supplied as multiple differing values must all be rejected before the request is forwarded.
+**Details**: Request-side `Content-Length` values that are negative, hex-prefixed, non-numeric, prefixed with `+`, OWS-only or supplied as multiple differing values must all be rejected with 400 `http_request_error` before the request is forwarded.
 
 **Testing strategy**:
 
-- **White-box integration test** (`TestE4_RFC9112_RequestContentLengthAnomalies`): matrix of malformed CL values via raw socket → assert 400/502 response and zero forwarded requests.
+- **White-box integration test** (`TestE4_RFC9112_RequestContentLengthAnomalies`): matrix of malformed CL values via raw socket asserts 400 and zero forwarded requests.
 - **Traceability**: RFC 9112 §6.1.
 
 #### E6. Forbidden Control Octets in Upstream Response Headers
@@ -503,6 +553,35 @@ Defined error types relevant to spnego-proxy:
 - **White-box integration test**: `TestResponseWithoutBodyEndsAtHead` sends each kind with and without framing fields on both routes and asserts that the next response on the client connection is read correctly.
 - **Traceability**: RFC 9112 §6.3.
 
+#### E10. Empty Line Before a Request
+
+> "In the interest of robustness, a server that is expecting to receive and parse a request-line SHOULD ignore at least one empty line (CRLF) received prior to the request-line."
+>
+> — RFC 9112, §2.2
+
+**Level**: SHOULD
+**Details**: The proxy ignores one empty line before a request, on a new connection and between two requests. A second one is a malformed request.
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestEmptyLineBeforeRequest` covers both routes; `TestEmptyLineOnlyConnection` covers a connection that sends nothing else.
+- **Traceability**: RFC 9112 §2.2.
+
+#### E11. Request and Response Line Endings
+
+> "Although the line terminator for the start-line and fields is the sequence CRLF, a recipient MAY recognize a single LF as a line terminator and ignore any preceding CR."
+>
+> — RFC 9112, §2.2
+
+**Level**: MUST for spnego-proxy
+**Details**: A bare LF ending the request line, a field line or the empty line of a request gets 400 `http_request_error`, with no forwarding and a closed connection. One preceding empty CRLF remains allowed. On every interim and final response from the upstream proxy or a direct target, including responses to CONNECT, the proxy accepts CRLF and bare LF independently on the status line, each field line and the empty line. Every line sent to the client ends with CRLF. A bare CR is an error. Chunk-size lines, chunk terminators and tunnel bytes keep their existing handling.
+
+**Testing strategy**:
+
+- **Request line-ending test**: Send a request whose request line, field line or empty line ends with bare LF. Assert 400 and no forwarding.
+- **Response line-ending test**: Return an interim and a final response using CRLF and bare LF independently on both routes. Assert the client receives CRLF line endings and the same field content.
+- **Traceability**: RFC 9112 §2.2, RFC 9110 §7.6.
+
 ---
 
 ### Group F: Expect / 100-Continue Handling
@@ -530,7 +609,7 @@ For plain HTTP on both upstream and `-noproxy` routes, the proxy reads responses
 **Source**: RFC 9110 §15.2.
 
 **Level**: MUST / MUST NOT
-**Details**: For each request, the proxy keeps reading after every 1xx response other than `101 Switching Protocols` until the final response arrives. It relays interim responses to HTTP/1.1 clients and suppresses them for HTTP/1.0 clients, regardless of whether the request includes `Expect`. Each relayed response carries the proxy's `Via` entry. The interim loop stops at 101 because the HTTP message stream ends at a protocol switch.
+**Details**: For each request, the proxy keeps reading after every 1xx response until the final response arrives, except after `101 Switching Protocols`. It relays interim responses to HTTP/1.1 clients and suppresses them for HTTP/1.0 clients, regardless of whether the request includes `Expect`. Each relayed response carries the proxy's `Via` entry. The proxy never forwards `Upgrade`, so a 101 is a fault of the server (RFC 9110 §7.8): the client gets a 502 with `http_protocol_error`, and both connections close.
 
 Relayed interim responses have no body and omit `Content-Length`, `Transfer-Encoding`, and `Trailer` headers. Header names and values are validated before serialization on both routes.
 
@@ -540,7 +619,7 @@ This behavior applies to plain HTTP and CONNECT through the upstream proxy, and 
 
 - **HTTP regression tests**: The `TestF2_*` tests in [protocol_edge_cases_test.go](../internal/proxy/protocol_edge_cases_test.go) cover ordered interim and final responses, version-dependent suppression, bodyless interim framing, and request/response alignment on both routes.
 - **CONNECT regression test**: `TestD6D7_ConnectInterimResponsesBeforeFinal` in [connect_test.go](../internal/proxy/connect_test.go) covers 103 followed by success or rejection for HTTP/1.1 and HTTP/1.0 clients, including tunnel payload preservation.
-- **Fuzz target**: `FuzzReadThroughInterim` in [response_fuzz_test.go](../internal/proxy/response_fuzz_test.go) checks interim sequences, the 101 stopping point, and unread bytes after the final response.
+- **Fuzz target**: `FuzzReadThroughInterim` in [response_fuzz_test.go](../internal/proxy/response_fuzz_test.go) checks interim sequences, that a 101 is refused, and unread bytes after the final response.
 - **Traceability**: RFC 9110 §15.2; RFC 9112 §6.3.
 
 ---
@@ -554,13 +633,14 @@ This behavior applies to plain HTTP and CONNECT through the upstream proxy, and 
 > — RFC 9110, §7.6.2
 
 **Level**: MUST / SHOULD
-**Details**: For TRACE and OPTIONS requests that include `Max-Forwards`, the proxy must decrement and stop forwarding at zero.
+**Details**: For TRACE and OPTIONS requests that include `Max-Forwards`, the proxy decrements the value and stops forwarding at zero. For OPTIONS a zero value gets a local 200. For a valid TRACE with zero value the proxy returns 200 with `Content-Type: message/http` and echoes the received request line, field lines and final empty line with their original octets, order, spacing, case and CRLF. It omits each field whose name contains any of `auth`, `cookie`, `token`, `secret`, `password`, `session`, `key`, `jwt` or `signature`, ignoring ASCII case, together with any continuation lines. It tests names only. The response has `Connection: close`, a recomputed `Content-Length`, and no `Allow`, `Via` or `Proxy-Status`. A received `Via` in the echoed request stays.
 
 **Testing strategy**:
 
-- **White-box integration test**: Send `OPTIONS * HTTP/1.1` with `Max-Forwards: 1`. Assert the proxy decrements to 0 and generates a 200 response itself (not forwarded).
+- **White-box integration test**: Send `OPTIONS * HTTP/1.1` with `Max-Forwards: 1`. Assert the proxy decrements to 0 and generates a 200 response itself.
 - **Send with Max-Forwards: 2**: Assert the upstream receives `Max-Forwards: 1`.
-- **Traceability**: RFC 9110 §7.6.2.
+- **TRACE reflection test**: Send a TRACE with `Max-Forwards: 0` and sensitive field names plus a retained field sharing a value. Assert the sensitive fields are absent and all other octets are echoed.
+- **Traceability**: RFC 9110 §7.6.2, RFC 9110 §9.3.8.
 
 ---
 
@@ -573,12 +653,12 @@ This behavior applies to plain HTTP and CONNECT through the upstream proxy, and 
 > — RFC 7239, §4
 
 **Level**: MAY (optional but standardized)
-**Details**: If configured, the proxy SHOULD add a `Forwarded` header with these parameters:
+**Details**: With `-forwarded`, the proxy appends a `Forwarded` header entry with these parameters and keeps earlier entries in order:
 
-- `for=<client-ip>` — the client's IP address (SHOULD be obfuscated by default, §6.3)
-- `by=<proxy-ip>` — the proxy's receiving interface (SHOULD be obfuscated by default, §5.1)
-- `host=<original-host>` — the Host header value from the client
-- `proto=<scheme>` — the protocol used (http or https)
+- `for=<client-ip>` — the client's IP address, obfuscated by default (§6.3)
+- `by=<proxy-ip>` — the proxy's receiving interface, obfuscated by default (§5.1)
+- `host=<original-host>` — the request target host
+- `proto=<scheme>` — `http`
 
 Syntax constraints:
 
@@ -588,41 +668,43 @@ Syntax constraints:
 
 **Testing strategy**:
 
-- **White-box integration test**: Enable Forwarded header support. Assert the upstream receives `Forwarded: for="<client-ip>";by=_obfuscated;proto=http`.
+- **White-box integration test**: Enable `-forwarded`. Assert the upstream receives a `Forwarded` entry with obfuscated identifiers.
 - **Test IPv6 quoting**: Connect from an IPv6 address. Assert the `for` parameter is properly quoted.
-- **Test obfuscation**: Assert that by default, identifiers are obfuscated (not raw IPs).
-- **Test chaining**: Send a request that already has a `Forwarded` header. Assert the proxy appends rather than replaces.
+- **Test obfuscation**: Assert identifiers are obfuscated and do not contain raw IP addresses.
+- **Test chaining**: Send a request that already has a `Forwarded` header. Assert the proxy appends its entry after the earlier entries.
 - **Traceability**: RFC 7239 §§4–6.
 
 #### H2. X-Forwarded-For (De Facto)
 
-**Level**: MAY (no RFC; de facto convention)
-**Details**: Widely expected by upstream servers and proxies. Contains the client's IP address. Multiple proxies append to a comma-separated list.
+**Level**: MAY (no RFC, de facto convention)
+**Details**: On the upstream route with `-x-forwarded-for` enabled, the proxy appends the client address to `X-Forwarded-For`. It also sends exactly one `X-Forwarded-Proto` with value `http` and exactly one `X-Forwarded-Host` with the request target host including an explicit port. It replaces every earlier line of those two fields regardless of case. With the flag disabled, all three fields stay as they were after hop-by-hop removal. Direct connections keep their existing forwarding behaviour.
 
 **Testing strategy**:
 
-- **White-box integration test**: Enable X-Forwarded-For. Assert the upstream receives `X-Forwarded-For: <client-ip>`.
-- **Test chaining**: Send with existing `X-Forwarded-For: 1.2.3.4`. Assert upstream gets `X-Forwarded-For: 1.2.3.4, <client-ip>`.
-- **Traceability**: De facto convention; documented in MDN, Apache, nginx docs.
+- **White-box integration test**: Enable `-x-forwarded-for`. Assert the upstream receives `X-Forwarded-For: <client-ip>`, one `X-Forwarded-Proto: http` and one `X-Forwarded-Host`.
+- **Test chaining**: Send an existing `X-Forwarded-For: 1.2.3.4`, repeated `X-Forwarded-Proto: https` and `X-Forwarded-Host: old.example`. Assert the upstream gets `X-Forwarded-For: 1.2.3.4, <client-ip>`, one `X-Forwarded-Proto: http` and one `X-Forwarded-Host` for the request target.
+- **Traceability**: RFC 9110 §7.6, de facto convention.
 
 #### H3. X-Forwarded-Proto (De Facto)
 
 **Level**: MAY
-**Details**: Records the protocol used between the client and proxy.
+**Details**: With `-x-forwarded-for` enabled, the upstream route sends exactly one `X-Forwarded-Proto: http` and replaces all earlier lines regardless of case. With the flag disabled, earlier lines stay as they were after hop-by-hop removal.
 
 **Testing strategy**:
 
-- **White-box integration test**: Enable X-Forwarded-Proto. Assert upstream receives `X-Forwarded-Proto: http` (or `https` if TLS is used on the client-facing side).
+- **White-box integration test**: Enable `-x-forwarded-for`. Assert the upstream receives one `X-Forwarded-Proto: http`.
+- **Replacement test**: Send repeated `X-Forwarded-Proto` lines with mixed case. Assert only one line remains with value `http`.
 - **Traceability**: De facto convention.
 
 #### H4. X-Forwarded-Host (De Facto)
 
 **Level**: MAY
-**Details**: Records the original Host header from the client.
+**Details**: With `-x-forwarded-for` enabled, the upstream route sends exactly one `X-Forwarded-Host` with the host and explicit port of the request target and replaces all earlier lines regardless of case. With the flag disabled, earlier lines stay as they were after hop-by-hop removal.
 
 **Testing strategy**:
 
-- **White-box integration test**: Enable X-Forwarded-Host. Client sends `Host: example.com`. Assert upstream receives `X-Forwarded-Host: example.com`.
+- **White-box integration test**: Enable `-x-forwarded-for`. Send a request for `http://example.com:8080/path`. Assert the upstream receives one `X-Forwarded-Host: example.com:8080`.
+- **Replacement test**: Send repeated `X-Forwarded-Host` lines with mixed case. Assert only one line remains.
 - **Traceability**: De facto convention.
 
 ---
@@ -672,6 +754,20 @@ Syntax constraints:
 - **White-box integration test**: `TestHTTP10ClientGetsNoTransferEncoding` covers both routes, HEAD and a malformed chunk.
 - **Traceability**: RFC 9112 §6.1.
 
+#### I5. Transfer-Encoding in an HTTP/1.0 Response
+
+> "A server or client that receives an HTTP/1.0 message containing a Transfer-Encoding header field MUST treat the message as if the framing is faulty, even if a Content-Length is present, and close the connection after processing the message."
+>
+> — RFC 9112, §6.1
+
+**Level**: MUST
+**Details**: The client gets a 502 with `http_protocol_error`, and both connections close.
+
+**Testing strategy**:
+
+- **White-box integration test**: `TestHTTP10TransferEncodingRefused` covers both routes.
+- **Traceability**: RFC 9112 §6.1.
+
 ---
 
 ### Group J: Protocol Version and Upgrade
@@ -683,11 +779,12 @@ Syntax constraints:
 > — RFC 9112, §2.1 (paraphrased from version negotiation rules)
 
 **Level**: MUST
-**Details**: The proxy should use `HTTP/1.1` in its response status line, even when communicating with HTTP/1.0 clients, as long as it implements HTTP/1.1 correctly (especially chunked encoding).
+**Details**: The proxy should use `HTTP/1.1` in its response status line, even when communicating with HTTP/1.0 clients, as long as it implements HTTP/1.1 correctly (especially chunked encoding). The same holds for a message it forwards: an intermediary sends its own version, not the one it received (RFC 9112 §2.3). `Via` names the received version.
 
 **Testing strategy**:
 
 - **White-box integration test**: Send an HTTP/1.0 request. Assert the proxy's own error responses (e.g., 502) use `HTTP/1.1` in the status line.
+- **Forwarded responses**: `TestResponseCarriesOwnVersion` sends HTTP/1.0 responses on both routes.
 - **Traceability**: RFC 9112 §2.1.
 
 #### J2. Upgrade Header Handling
@@ -724,18 +821,18 @@ Syntax constraints:
 > — RFC 9112, §11.2 (in spirit; framing rules in §6 apply per request)
 
 **Level**: MUST
-**Details**: When a client sends HTTP requests on a persistent connection (HTTP/1.1 keep-alive), the proxy MUST parse and validate every request independently. Bytes pipelined behind a validated first request MUST NOT be raw-copied onto an already-authenticated upstream connection; they MUST be re-parsed and run through the full hop-by-hop sanitisation and per-request policy pipeline (Via loop, connect-ports, Max-Forwards, forwarding-header injection).
+**Details**: When a client sends HTTP requests on a persistent connection (HTTP/1.1 keep-alive), the proxy MUST parse and validate every request independently. Bytes pipelined behind a validated first request MUST NOT be raw-copied onto an already-authenticated upstream connection. They MUST be re-parsed and run through the full hop-by-hop sanitisation and per-request policy pipeline (Via loop, connect-ports, Max-Forwards, forwarding-header injection). A CONNECT after a direct exchange is processed afresh. It runs the authority, port and `-noproxy` checks and opens a new upstream connection. The previous plain HTTP connection never becomes a tunnel.
 
-Implemented in `ClientSession.run` and `ClientSession.nextDirectRequest`. Hop-by-hop sanitisation runs every iteration so a smuggled `Proxy-Authorization` cannot ride an already-authenticated upstream connection (RFC 4559 §5 connection-bound auth context). `ClientSession.forwardDirect` binds each direct TCP connection to the host and port it was dialled for. A request for another target closes that direct connection and returns to the normal validation and routing pipeline; it must never be sent over the connection bound to the previous target.
+A local error on an HTTP/1.1 connection keeps it open only when the request was valid, not CONNECT, fully consumed, had no response bytes sent and was HTTP/1.1 without a `close` option while the proxy is serving. The `close` option is sent exactly when the proxy closes. Otherwise the proxy closes and processes no further request.
 
 **Testing strategy**:
 
 - **PoC reproduction**: `TestHandleClientRejectsSmuggledRequest` — client pipelines a forbidden CONNECT behind a valid GET; assert upstream receives only the GET.
 - **Header stripping**: `TestRFC4559_ConnectionBoundAuthSingleTokenAcquisition` — pipelined request with attacker `Proxy-Authorization` is stripped; SPNEGO token acquired once.
 - **Host binding and rerouting**: `TestHandleDirectHTTPReroutesSecondHost` checks both direct and upstream routing and asserts that the second request never reaches the first target.
-- **CONNECT smuggle**: `TestHandleDirectHTTPRejectsSmuggledConnect`.
+- **CONNECT smuggle**: `TestDirectConnectAfterGet`.
 - **Loop exit signals**: `TestHandleClientConnectionCloseTerminatesLoop`, `TestI2_RFC9112_RequestConnectionCloseTerminatesKeepAliveLoop`, `TestI1I2_ConnectionClosedAfterResponse`.
-- **Traceability**: RFC 9112 §11.2, RFC 4559 §5, RFC 9110 §11.7.1.
+- **Traceability**: RFC 9112 §11.2, RFC 9112 §9.3, RFC 4559 §5, RFC 9110 §11.7.1.
 
 #### K2. CONNECT Port Restriction
 
@@ -766,23 +863,24 @@ Per RFC 9113, §8.2.2: "intermediaries SHOULD also remove other connection-speci
 > — RFC 9112, §6.1
 
 **Level**: MUST
-**Details**: When the upstream proxy is unreachable, returns malformed responses, or the connection fails, spnego-proxy must return 502. Currently, spnego-proxy generates plain-text error responses but doesn't consistently use 502.
+**Details**: A malformed or unusable upstream response, an upstream connection refusal or loss or a TLS failure gets 502 with the matching `Proxy-Status` error. Examples are `dns_error`, `destination_ip_unroutable`, `connection_refused`, `connection_terminated`, `http_protocol_error`, `tls_alert_received`, `tls_certificate_error` and `tls_protocol_error`. The proxy closes the upstream connection and discards the unusable response. For a direct target, the error message and advice name the target.
 
 **Testing strategy**:
 
-- **White-box integration test**: Mock upstream that closes the connection immediately. Assert the proxy returns 502.
-- **Test with malformed response**: Mock upstream sends invalid HTTP. Assert 502.
-- **Traceability**: RFC 9112 §6.1.
+- **White-box integration test**: Mock upstream that closes the connection immediately. Assert the proxy returns 502 with `connection_terminated`.
+- **Test with malformed response**: Mock upstream sends invalid HTTP. Assert 502 with `http_protocol_error`.
+- **Traceability**: RFC 9112 §6.1, RFC 9209 §2.3.
 
 #### L2. 504 Gateway Timeout for Upstream Timeouts
 
 **Level**: SHOULD (implied by HTTP status code semantics)
-**Details**: When the upstream connection times out, the proxy should return 504 rather than a generic error. RFC 9110, §15.6.5 defines 504.
+**Details**: A timeout waiting for the upstream proxy or direct target gets 504 with a specific `Proxy-Status` type. A name lookup timeout gives `dns_timeout`. A connection attempt timeout gives `connection_timeout`. A wait for the next response bytes gives `connection_read_timeout`. A write that the upstream transport does not accept gives `connection_write_timeout`. A tunnel setup limit gives the type for the step that is waiting, as listed in the README. A full proxy gives 503 with `proxy_internal_response`.
 
 **Testing strategy**:
 
-- **White-box integration test**: Set a very short dial timeout. Mock upstream that delays beyond it. Assert the proxy returns 504.
-- **Traceability**: RFC 9110 §15.6.5.
+- **White-box integration test**: Set a very short dial timeout. Mock upstream that delays beyond it. Assert the proxy returns 504 with `connection_timeout`.
+- **Response timeout test**: Delay the response beyond `-response-timeout`. Assert 504 with `connection_read_timeout`.
+- **Traceability**: RFC 9110 §15.6.5, RFC 9209 §2.3.
 
 ---
 
@@ -858,8 +956,10 @@ Per RFC 9113, §8.2.2: "intermediaries SHOULD also remove other connection-speci
 | C5 | Pass through Authorization header unmodified | MUST NOT modify |
 | C6 | Remove whitespace between header name and colon | MUST |
 | C7 | No-transform content integrity | MUST NOT transform |
-| D1 | CONNECT tunnel establishment | Already implemented |
-| D2 | CONNECT tunnel closure / data draining | Partially implemented |
+| C8 | Exactly one valid Host field | MUST |
+| C10 | Add Date to a response without one | MUST |
+| D1 | CONNECT tunnel establishment | Implemented |
+| D2 | CONNECT tunnel closure / data draining | MUST |
 | D3 | No Transfer-Encoding in CONNECT 2xx | MUST NOT |
 | D4 | CONNECT port restriction | SHOULD |
 | D5 | Close connection on CONNECT rejection | MUST |
@@ -874,12 +974,14 @@ Per RFC 9113, §8.2.2: "intermediaries SHOULD also remove other connection-speci
 | E7 | Chunk-extensions forwarded without misframing | MUST |
 | E8 | Chunked trailer consistency | MUST |
 | E9 | Responses to HEAD, 204 and 304 end at the header section | MUST |
+| E10 | Ignore one empty line before a request | SHOULD |
 | F1 | Forward Expect: 100-continue | MUST |
 | F2 | [Interim responses](#f2-interim-responses) | MUST / MUST NOT |
 | G1 | Max-Forwards for TRACE/OPTIONS | MUST |
 | I1 | No persistent connection with HTTP/1.0 clients | MUST NOT |
 | I2 | Honor Connection: close | MUST |
 | I4 | No Transfer-Encoding to HTTP/1.0 clients | MUST NOT |
+| I5 | HTTP/1.0 response with Transfer-Encoding is faulty | MUST |
 | J1 | Advertise HTTP/1.1 | MUST |
 | J2 | Strip Upgrade unless supported | MUST NOT forward |
 | K3 | Strip Proxy-Connection | SHOULD |
@@ -966,7 +1068,7 @@ This harness will be reused by all subsequent requirement implementations and it
 | 22 | D5 | Close connection on CONNECT rejection | **Security**: MUST close to prevent smuggling |
 | 23 | D6 | Wait for 2xx before forwarding CONNECT payload | **Security**: MUST prevent premature forwarding |
 | 24 | D7 | No 2xx without established upstream connection | **Correctness**: MUST NOT send premature 200 |
-| 25 | D2 | CONNECT data draining on close | **Correctness**: partially implemented, needs hardening |
+| 25 | D2 | CONNECT data draining on close | **Correctness**: normal end and cut resets follow the tunnel rules |
 | 26 | D4 | CONNECT port restriction | **Security**: SHOULD restrict |
 
 ### Phase 6: Correctness — Protocol Edge Cases
