@@ -86,6 +86,7 @@ var faults = map[string]string{
 	"skip-way":           "BREAKER-6: a declined renewal ends the attempt",
 	"background":         "BREAKER-6: a clock replaces the TGT",
 	"keep-retired":       "BREAKER-7: sends a TGT again that the KDC has refused",
+	"unreached":          "BREAKER-8: does not count an attempt that reached no KDC",
 	"count-missing":      "BREAKER-8: a missing password is a failure",
 	"count-refusals":     "BREAKER-8: a refusal is a failure",
 	"old-service":        "BREAKER-10: keeps the old service ticket when a new one is granted",

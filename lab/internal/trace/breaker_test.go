@@ -17,6 +17,7 @@ type tale struct {
 	end time.Duration // of the tickets that are granted from now on, 0 is a day later
 
 	tgt, service string // the names of the newest tickets
+	before       string // the service ticket before
 }
 
 func life1(first string, n int) *tale {
@@ -57,6 +58,12 @@ func (a *tale) sent(i int64) *tale {
 
 func (a *tale) denied(i int64) *tale { return a.sent(i).add(Event{Conn: "u", Kind: EvDeny, Num: i}) }
 
+// old makes the next transmissions carry the service ticket before the newest
+// one, and renewed the newest one again.
+func (a *tale) old() *tale { a.service, a.before = a.before, a.service; return a }
+
+func (a *tale) renewed() *tale { return a.old() }
+
 func (a *tale) get(i int64) *tale {
 	return a.add(Event{Conn: fmt.Sprintf("c%d", i), Kind: EvArrive, Num: i, Text: "plain"})
 }
@@ -69,6 +76,8 @@ func (a *tale) tries(m int) *tale { a.rec.Tries = m; return a }
 func (a *tale) served(i int64) *tale {
 	return a.sent(i).add(Event{Conn: fmt.Sprintf("c%d", i), Kind: EvHead, Num: 200, Text: "HTTP/1.1 200 OK\r\nX-Lab: 1\r\n\r\n"})
 }
+
+func (a *tale) net(what string) *tale { return a.add(Event{Conn: "k", Kind: EvNet, Text: what}) }
 
 func (a *tale) file(what string) *tale { return a.add(Event{Conn: "p", Kind: EvFile, Text: what}) }
 
@@ -95,7 +104,7 @@ func (a *tale) answer(x int64, text string) *tale {
 		a.tgt = e.Ticket
 	case "service":
 		e.Ticket, e.End = fmt.Sprint("service", x), end
-		a.service = e.Ticket
+		a.before, a.service = a.service, e.Ticket
 	}
 	return a.add(e).add(Event{Conn: "k", Kind: EvRead, Num: x})
 }
@@ -156,6 +165,18 @@ var lives = []struct {
 		wait(11*time.Second).arrive(2).served(2).asks("renew").wait(500*ms).ask("tgs", "service")},
 	{"a client that leaves ends no attempt", "", life1("right", 2).arrive(1).ask("as", "25").leave(1).ask("proof right a", "accept").ask("tgs", "service").
 		wait(1500 * ms).arrive(2).served(2)},
+	{"500 ms before a failed attempt ends, and then the next one", "", life1("right", 3).arrive(1).asks("as").wait(800*ms).arrive(2).wait(500*ms).answer(1, "error").refused(1).success(2)},
+	{"500 ms before the empty file becomes valid", "", life1("empty", 3).arrive(1).wait(500 * ms).file("right").success(1)},
+	{"2.5 s after its arrival without a reason", "BREAKER-3", life1("empty", 3).arrive(1).wait(2500 * ms).file("right").success(1)},
+	{"500 ms before the breaker closes, and then a probe", "BREAKER-9", life1("right", 1).arrive(1).ask("as", "error").refused(1).wait(LimitCB - 500*ms).arrive(2).wait(510 * ms).success(2)},
+	{"50 ms before the breaker closes, and then a probe", "", life1("right", 1).arrive(1).ask("as", "error").refused(1).wait(LimitCB - 50*ms).arrive(2).wait(60 * ms).success(2)},
+	{"a second try with the old ticket after the new grant", "BREAKER-10", life1("right", 3).arrive(1).success(1).wait(1200*ms).arrive(2).denied(2).ask("tgs", "service").old().served(2)},
+	{"a request beside the attempt with the old ticket", "", life1("right", 3).arrive(1).success(1).wait(1200*ms).arrive(2).denied(2).arrive(3).ask("tgs", "service").old().served(3).renewed().served(2)},
+
+	{"no KDC can be reached, which is a failure", "", life1("right", 1).net("down").arrive(1).refused(1).net("up").wait(1200 * ms).arrive(2).refused(2).wait(LimitCB).arrive(3).success(3)},
+	{"no KDC can be reached, which is no failure", "BREAKER-8", life1("right", 1).net("down").arrive(1).refused(1).net("up").wait(1200 * ms).arrive(2).success(2)},
+	{"a search for the KDC for 3 s", "", life1("right", 1).net("down").arrive(1).wait(3 * time.Second).net("up").wait(500 * ms).success(1)},
+	{"a failure without a packet although the KDC can be reached", "BREAKER-1", life1("right", 1).net("down").net("up").wait(10 * ms).arrive(1).refused(1)},
 
 	{"a failed attempt refuses a burst", "", life1("right", 3).arrive(1).arrive(2).ask("as", "error").refused(1).refused(2)},
 	{"a burst goes on to another attempt", "BREAKER-2", life1("right", 3).arrive(1).arrive(2).asks("as").wait(1100*ms).answer(1, "error").refused(1).wait(300*ms).ask("as", "error").refused(2)},
@@ -187,7 +208,7 @@ var lives = []struct {
 	{"two 407", "", life1("right", 3).arrive(1).login("right", "accept").ask("tgs", "service").denied(1).denied(1).refused407(1)},
 	{"no second CONNECT", "BREAKER-16", life1("right", 3).arrive(1).login("right", "accept").ask("tgs", "service").denied(1).refused407(1)},
 	{"a 407 to a held ticket fetches a new one", "", life1("right", 3).arrive(1).success(1).wait(1200*ms).arrive(2).denied(2).ask("tgs", "service").served(2)},
-	{"a 407 to a held ticket asks nobody", "BREAKER-16", life1("right", 3).arrive(1).success(1).wait(1200 * ms).get(2).denied(2).refused407(2).wait(3 * time.Second)},
+	{"a 407 to a GET asks nobody", "BREAKER-16", life1("right", 3).arrive(1).success(1).wait(1200 * ms).get(2).denied(2).refused407(2).wait(3 * time.Second)},
 	{"a 407 to a new ticket fetches another", "BREAKER-16", life1("right", 3).arrive(1).login("right", "accept").ask("tgs", "service").denied(1).ask("tgs", "service").served(1)},
 	{"a ticket for each 407", "BREAKER-16", life1("right", 3).arrive(1).success(1).wait(1200*ms).arrive(2).denied(2).ask("tgs", "service").served(2).
 		wait(50*ms).arrive(3).denied(3).ask("tgs", "service").served(3)},
@@ -234,7 +255,6 @@ func TestKnownLives(t *testing.T) {
 	}{
 		{"burst-attempts", life1("right", 3).arrive(1).arrive(2).asks("as").wait(1100*ms).answer(1, "error").refused(1).wait(300*ms).ask("as", "error").refused(2)},
 		{"second-connect", life1("right", 3).arrive(1).success(1).wait(1200 * ms).arrive(2).denied(2).refused407(2).wait(3 * time.Second)},
-		{"second-connect", life1("right", 3).arrive(1).success(1).wait(1200 * ms).get(2).denied(2).refused407(2).wait(3 * time.Second)},
 		{"short-ticket", life1("right", 3).arrive(1).ends(12*time.Second).login("right", "accept").ask("as", "25").ask("tgs", "service").served(1)},
 		{"early-refresh", life1("right", 3).arrive(1).ends(12 * time.Second).success(1).wait(11200 * ms).arrive(2).served(2).wait(3 * time.Second)},
 		{"early-refresh", life1("right", 3).arrive(1).ends(12*time.Second).success(1).wait(11200*ms).
@@ -254,6 +274,85 @@ func TestKnownLives(t *testing.T) {
 		}
 		if len(js[i].Known) > 1 || len(js[i].Known) == 1 && js[i].Known[0] != l.id {
 			t.Errorf("%d: known differences %v, want %s", i, js[i].Known, l.id)
+		}
+	}
+}
+
+// Beside what a switch excuses there is a fault that it must not excuse. All
+// switches are on, those included that are off by default.
+func TestSwitchesOfTheBreaker(t *testing.T) {
+	tlc := model(t)
+	old := func(d time.Duration) *tale { // a TGT that is due from 10 s on and ends at 12 s
+		return life1("right", 3).arrive(1).ends(12 * time.Second).success(1).wait(d)
+	}
+	list := []struct {
+		name, want string
+		t          *tale
+	}{
+		{"second-connect: a GET meets 407, and no new ticket is fetched", "BREAKER-16", life1("right", 3).arrive(1).success(1).wait(1200 * ms).get(2).denied(2).refused407(2).wait(3 * time.Second)},
+		{"second-connect: a CONNECT is sent a third time", "BREAKER-16", life1("right", 3).arrive(1).success(1).wait(1200 * ms).arrive(2).denied(2).denied(2).served(2)},
+		{"breaker-counts-refusals: a missing password counts", "BREAKER-8", life1("empty", 1).arrive(1).refused(1).file("right").wait(1500 * ms).arrive(2).refused(2)},
+		{"breaker-counts-refusals: the breaker opens a refusal early", "BREAKER-8", life1("wrong", 3).arrive(1).login("wrong", "24").refused(1).wait(100 * ms).arrive(2).refused(2).
+			file("right").wait(1300 * ms).arrive(3).refused(3)},
+		{"burst-attempts: the request that made the attempt makes another", "BREAKER-2", life1("right", 3).arrive(1).asks("as").wait(500*ms).arrive(2).wait(1100*ms).
+			answer(1, "error").refused(2).wait(300*ms).ask("as", "error").refused(1)},
+		{"early-refresh: a refresh before its time", "BREAKER-6", old(8*time.Second).arrive(2).served(2).ask("renew", "renewed")},
+		{"early-refresh: a ticket is used after its end", "BREAKER-10", old(13500 * ms).arrive(2).served(2)},
+		{"short-ticket: another login with a long ticket", "BREAKER-6", life1("right", 3).arrive(1).login("right", "accept").ask("as", "25").ask("tgs", "service").served(1)},
+		{"short-ticket: a second proof", "BREAKER-4", life1("right", 3).arrive(1).ends(12*time.Second).login("right", "accept").login("right", "accept").ask("tgs", "service").served(1)},
+	}
+	recs := make([]*Record, len(list))
+	for i, l := range list {
+		recs[i] = l.t.wait(time.Second).add(Event{Conn: "-", Kind: EvDone}).rec
+	}
+	js, err := JudgeBreaker(t.Context(), tlc, recs, slices.Concat(Differences, BreakerDifferences), wide)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, l := range list {
+		if js[i].Verdict != Rejected || !slices.Contains(js[i].Rules(), l.want) {
+			t.Errorf("%s: %s %v %+v, want %s", l.name, js[i].Verdict, js[i].Known, js[i].Findings, l.want)
+		}
+	}
+}
+
+// The report names the fewest differences that explain a life.
+func TestFewestKnownLives(t *testing.T) {
+	both := life1("right", 3).arrive(1).ends(12 * time.Second).success(1).wait(11200 * ms).arrive(2).denied(2).refused407(2).wait(3 * time.Second).add(Event{Conn: "-", Kind: EvDone}).rec
+	js, err := JudgeBreaker(t.Context(), model(t), []*Record{both}, slices.Concat(Differences, BreakerDifferences), wide)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if js[0].Verdict != Accepted || !slices.Equal(js[0].Known, []string{"early-refresh", "second-connect"}) {
+		t.Errorf("%s with %v, %+v", js[0].Verdict, js[0].Known, js[0].Findings)
+	}
+}
+
+// The 504 of S is a refusal like the others for what it may not say.
+func TestTheAnswerOfS(t *testing.T) {
+	answer := func(status string) []string {
+		rec := life1("right", 3).arrive(1).ask("as", "25").wait(LimitS).add(Event{Conn: "c1", Kind: EvHead, Num: 504,
+			Text: "HTTP/1.1 504 Gateway Timeout\r\n" + status + "\r\n\r\n"}).add(Event{Conn: "-", Kind: EvDone}).rec
+		rec.Scenario.Setup = true
+		var rules []string
+		for _, f := range breakerLimits(rec) {
+			rules = append(rules, f.Rule)
+		}
+		return rules
+	}
+	good := "Proxy-Status: p; error=proxy_internal_error"
+	for _, c := range []struct {
+		status string
+		want   []string
+	}{
+		{good, nil},
+		{"Proxy-Status: p; error=http_response_timeout", []string{"BREAKER-13"}},
+		{good + "\r\nX-Note: correct-horse-1", []string{"BREAKER-14"}},
+		{good + "\r\nProxy-Authenticate: Negotiate", []string{"BREAKER-12"}},
+		{good + "\r\nRetry-After: 5", []string{"BREAKER-13"}},
+	} {
+		if got := answer(c.status); !slices.Equal(got, c.want) {
+			t.Errorf("%q: %v, want %v", c.status, got, c.want)
 		}
 	}
 }

@@ -38,6 +38,7 @@ type lifeRecording struct {
 	arr      [maxClients]int64
 	evs      []string
 	files    []string
+	down     []string
 	ex       []string
 	up       [maxClients][]string
 	out      [maxClients]string
@@ -74,13 +75,15 @@ func abstractLife(rec *Record) lifeRecording {
 	}
 	type sending struct {
 		t, denied int64
+		from      int64 // the exchange that granted its ticket
 	}
 	fates := map[int64]fate{}
 	ups := map[int64][]sending{}
 	last, bodies := "", map[string]bool{}
 	read := map[int64]bool{}
-	granted := map[string]int64{} // the exchange that granted a TGT
+	granted := map[string]int64{} // the exchange that granted a ticket
 	said := map[int64]int64{}
+	var down int64 // no KDC can be reached since then
 	for _, e := range rec.Events {
 		switch e.Kind {
 		case EvRead:
@@ -97,7 +100,7 @@ func abstractLife(rec *Record) lifeRecording {
 		case EvLeave:
 			out.evs = append(out.evs, fmt.Sprintf(`[k |-> "leave", i |-> %d, t |-> %d]`, number[e.Num], t))
 		case EvSaid:
-			if e.Text != "service" && e.Ticket != "" {
+			if e.Ticket != "" && granted[e.Ticket] == 0 {
 				granted[e.Ticket] = e.Num
 			}
 			end, due := int64(all), int64(all) // later than any recording
@@ -107,10 +110,16 @@ func abstractLife(rec *Record) lifeRecording {
 			if e.Due != 0 && e.Due < 24*time.Hour/2 {
 				due = at(e.Due)
 			}
-			out.evs = append(out.evs, fmt.Sprintf(`[k |-> "answer", c |-> %q, x |-> %d, t |-> %d, read |-> %s, end |-> %d, due |-> %d, renew |-> %s]`,
-				e.Text, e.Num, t, yes(read[e.Num]), end, due, yes(e.Renew)))
+			out.evs = append(out.evs, fmt.Sprintf(`[k |-> "answer", c |-> %q, x |-> %d, g |-> %d, t |-> %d, read |-> %s, end |-> %d, due |-> %d, renew |-> %s]`,
+				e.Text, e.Num, granted[e.Ticket], t, yes(read[e.Num]), end, due, yes(e.Renew)))
 		case EvFile:
 			out.files = append(out.files, fmt.Sprintf(`[v |-> %q, t |-> %d, slack |-> 10000]`, values[e.Text], t))
+		case EvNet:
+			if e.Text == "down" {
+				down = t
+			} else {
+				out.down, down = append(out.down, fmt.Sprintf("<<%d,%d>>", down, t)), 0
+			}
 		case EvAsked:
 			kind, proof, _ := strings.Cut(e.Text, " ")
 			value, _, _ := strings.Cut(proof, " ")
@@ -122,7 +131,7 @@ func abstractLife(rec *Record) lifeRecording {
 			bodies[e.ID] = true
 			out.items = append(out.items, item{t, kind, e.Num, value, n})
 		case EvToken:
-			ups[e.Num] = append(ups[e.Num], sending{t: t})
+			ups[e.Num] = append(ups[e.Num], sending{t: t, from: granted[e.Ticket]})
 			out.items = append(out.items, item{t, "ok", e.Num, "", n})
 		case EvDeny:
 			if l := ups[e.Num]; len(l) > 0 {
@@ -149,6 +158,9 @@ func abstractLife(rec *Record) lifeRecording {
 	}
 	if n := len(rec.Events); n > 0 {
 		out.last = at(rec.Events[n-1].T)
+		if down != 0 {
+			out.down = append(out.down, fmt.Sprintf("<<%d,%d>>", down, out.last))
+		}
 	}
 	for i := range out.out {
 		out.out[i] = `[k |-> "none", t |-> 0]`
@@ -158,7 +170,7 @@ func abstractLife(rec *Record) lifeRecording {
 			out.out[i-1] = fmt.Sprintf(`[k |-> %q, t |-> %d]`, f.kind, f.t)
 		}
 		for _, u := range ups[client] {
-			out.up[i-1] = append(out.up[i-1], fmt.Sprintf(`[t |-> %d, no |-> %s, at |-> %d]`, u.t, yes(u.denied != 0), u.denied))
+			out.up[i-1] = append(out.up[i-1], fmt.Sprintf(`[t |-> %d, no |-> %s, at |-> %d, from |-> %d]`, u.t, yes(u.denied != 0), u.denied, u.from))
 		}
 	}
 	return out
@@ -188,9 +200,9 @@ func (r lifeRecording) tla() string {
 	for _, id := range r.known {
 		known = append(known, strconv.Quote(id))
 	}
-	return fmt.Sprintf("[known |-> {%s}, last |-> %d, conn |-> %d, arr |-> <<%s>>,\n  evs |-> %s,\n  files |-> %s,\n  ex |-> %s,\n  up |-> %s,\n  out |-> %s]",
+	return fmt.Sprintf("[known |-> {%s}, last |-> %d, conn |-> %d, arr |-> <<%s>>,\n  evs |-> %s,\n  files |-> %s,\n  down |-> %s,\n  ex |-> %s,\n  up |-> %s,\n  out |-> %s]",
 		strings.Join(known, ","), r.last, r.conn, strings.Trim(strings.ReplaceAll(fmt.Sprint(r.arr), " ", ","), "[]"),
-		list(r.evs), list(r.files), list(r.ex), list(ups), list(r.out[:]))
+		list(r.evs), list(r.files), list(r.down), list(r.ex), list(ups), list(r.out[:]))
 }
 
 const breakerConfig = `SPECIFICATION TraceSpec
@@ -272,7 +284,7 @@ type window struct{ sec, soon int64 }
 var (
 	narrow = window{30, 10}
 	middle = window{200, 20} // for the search for shorter scenarios, whose result is judged again
-	wide   = window{10000, 1000}
+	wide   = window{10000, 10000}
 )
 
 // lifeGroup is what the lives of one TLC run share: N and M.
@@ -314,7 +326,41 @@ func (t *TLC) ExplainLives(ctx context.Context, group lifeGroup, last window, re
 			got[i] = e
 		}
 	}
-	return got, nil
+	return got, t.fewestLives(ctx, group, last, recs, known, got)
+}
+
+// fewestLives tries smaller choices of differences for the lives that needed more
+// than one. TLC stops at the first way that explains a life, and that way may use
+// more than another one.
+func (t *TLC) fewestLives(ctx context.Context, group lifeGroup, last window, recs []lifeRecording, known [][]string, got []explained) error {
+	var tries []lifeRecording
+	var owner []int
+	for i, e := range got {
+		if !e.accepted() || len(e.Used) < 2 {
+			continue
+		}
+		for _, ids := range subsets(known[i], len(e.Used)) {
+			if len(ids) == 0 {
+				continue
+			}
+			r := recs[i]
+			r.known = ids
+			tries, owner = append(tries, r), append(owner, i)
+		}
+	}
+	if len(tries) == 0 {
+		return nil
+	}
+	again, err := t.explainLives(ctx, group, last, tries)
+	if err != nil {
+		return err
+	}
+	for k, e := range again {
+		if i := owner[k]; e.accepted() && len(tries[k].known) < len(got[i].Used) {
+			got[i].Used = tries[k].known
+		}
+	}
+	return nil
 }
 
 func (t *TLC) explainLives(ctx context.Context, group lifeGroup, w window, recs []lifeRecording) ([]explained, error) {
@@ -396,9 +442,7 @@ func JudgeBreaker(ctx context.Context, tlc *TLC, recs []*Record, known []Differe
 		}
 		for _, f := range breakerLimits(r) {
 			if f.Known != "" && isKnown(known, f.Known) {
-				if !slices.Contains(j.Known, f.Known) {
-					j.Known = append(j.Known, f.Known)
-				}
+				j.also([]string{f.Known})
 				continue
 			}
 			j.add(f)
@@ -442,11 +486,8 @@ func JudgeBreaker(ctx context.Context, tlc *TLC, recs []*Record, known []Differe
 		for k, rec := range g.recs {
 			j := out[g.owner[k]]
 			if g.got[k].accepted() {
-				for _, id := range g.got[k].Used {
-					if !slices.Contains(j.Known, id) {
-						j.Known = append(j.Known, id)
-					}
-				}
+				slices.Sort(g.got[k].Used)
+				j.also(g.got[k].Used)
 				continue
 			}
 			f, event := unexplainedLife(j.Record, rec, int64(g.got[k].Got))
@@ -486,7 +527,12 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 	var ended, opened, granted time.Duration
 	var asking, lastProof int64
 	var due, badAnswer, lastArrival, pause time.Duration
-	var newest string // the TGT that was granted last
+	var newest string  // the TGT that was granted last
+	var service string // and the service ticket
+	var serviceEnd time.Duration
+	var refused bool   // the KDC has refused the newest TGT
+	var unreached bool // the last failure found no KDC
+	came := map[int64]time.Duration{}
 	var proofs int    // sendings that count
 	var declined bool // the last answer refused a renewal, and nothing has followed
 	waiting := map[int64]bool{}
@@ -500,7 +546,7 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 	for _, e := range rec.Events[:limit] {
 		switch e.Kind {
 		case EvArrive:
-			lastArrival, waiting[e.Num], plain[e.Num] = e.T, true, e.plain()
+			lastArrival, waiting[e.Num], plain[e.Num], came[e.Num] = e.T, true, e.plain(), e.T
 		case EvLeave:
 			delete(waiting, e.Num)
 		case EvToken:
@@ -527,12 +573,14 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 			}
 			declined = e.Text == "decline"
 			if e.Due != 0 {
-				due, newest = e.Due, e.Ticket
+				due, newest, refused = e.Due, e.Ticket, false
 			}
 			if _, err := strconv.Atoi(e.Text); e.Kind == EvLost || err == nil && e.Text != "25" || e.Text == "error" || e.Text == "decline" {
 				badAnswer = e.T
 			}
 			switch e.Text {
+			case "20", "31", "32", "44":
+				refused = true
 			case "24":
 				if e.Kind == EvSaid && e.Num == lastProof {
 					rejected = strings.Fields(rec.asked(e.Num))[1]
@@ -543,7 +591,7 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 				}
 			case "service":
 				if e.Kind == EvSaid {
-					failures, voids, opened, granted = 0, 0, 0, e.T
+					failures, voids, opened, granted, service, serviceEnd = 0, 0, 0, e.T, e.Ticket, e.End
 					successes++
 				}
 			}
@@ -551,7 +599,9 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 			delete(waiting, connNumber(e.Conn))
 			if !fromLab(e) && !settled[connNumber(e.Conn)] {
 				settled[connNumber(e.Conn)] = true
-				if rec.between(EvAsked, ended, e.T) == 0 {
+				alone := rec.between(EvAsked, ended, e.T) == 0
+				unreached = alone && opened == 0 && rec.unreachable(max(ended, came[connNumber(e.Conn)]), e.T)
+				if alone && !unreached {
 					voids++
 				} else {
 					failures++
@@ -578,6 +628,10 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 		f.Text = unexplainedText + f.Text
 		return f, limit - 1
 	}
+	if it == nil && opened != 0 && lastArrival > opened && lastArrival < opened+LimitCB && len(waiting) > 0 {
+		f.Rule, f.Text = "BREAKER-9", unexplainedText+"a request that came while the breaker was open is not refused"
+		return f, limit - 1
+	}
 	if it == nil {
 		f.Rule = "BREAKER-3"
 		f.Text = unexplainedText + "an attempt or a request is over its limit at this moment"
@@ -596,8 +650,12 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 			f.Rule, f.Text = "BREAKER-5", "a login with the password that the KDC has rejected"
 		case spent:
 			f.Rule, f.Text = "BREAKER-15", fmt.Sprintf("a login after %d proofs that the KDC did not accept, M is %d", proofs, rec.Tries)
+		case open && unreached:
+			f.Rule, f.Text = "BREAKER-8", "a login although an attempt that reached no KDC was the failure that opens the breaker"
 		case open:
 			f.Rule, f.Text = "BREAKER-9", "a login while the breaker is open"
+		case opened != 0 && lastArrival > opened && lastArrival < opened+LimitCB:
+			f.Rule, f.Text = "BREAKER-9", "a login for a request that came while the breaker was open"
 		case it.what == "proof" && value != configured:
 			f.Rule, f.Text = "BREAKER-4", "a proof from a password that the file no longer holds"
 		case it.what == "proof":
@@ -610,6 +668,8 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 			f.Rule, f.Text = "BREAKER-2", "another login for requests whose attempt has failed"
 		case successes > 0:
 			f.Rule, f.Text = "BREAKER-6", "a login although a ticket is held"
+		case newest != "" && !old && !refused:
+			f.Rule, f.Text = "BREAKER-6", "a login although the TGT that is held is not due"
 		default:
 			f.Rule, f.Text = "BREAKER-1", "a login that no attempt allows now"
 		}
@@ -649,6 +709,14 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 			f.Rule, f.Text = "BREAKER-1", "a refusal although nothing forbids an attempt"
 		}
 	case "ok":
+		if ticket := rec.Events[it.event].Ticket; ticket != "" && service != "" && ticket != service {
+			f.Rule, f.Text = "BREAKER-10", unexplainedText+"a request is forwarded with a service ticket that a newer one has replaced"
+			return f, it.event
+		}
+		if serviceEnd != 0 && f.At > serviceEnd {
+			f.Rule, f.Text = "BREAKER-10", unexplainedText+"a request is forwarded with a service ticket that has ended"
+			return f, it.event
+		}
 		if sent[it.i] > 0 {
 			f.Rule, f.Text = "BREAKER-16", unexplainedText+"a request is sent again, but not in the way that a 407 allows"
 			return f, it.event
@@ -746,19 +814,14 @@ func breakerLimits(rec *Record) []Finding {
 				}
 				continue
 			}
-			if e.Num == 504 && rec.Scenario.Setup && !plain[i] {
-				if e.T < arrived[i]+LimitS-Soft {
-					bad("BREAKER-13", "a 504 before S has passed", e.T)
-				}
-				if status := parseHead(headOf(e.Text)).fields.Get("Proxy-Status"); !internalError.MatchString(status) {
-					bad("BREAKER-13", "S has passed during the wait for a token, and the error is "+status, e.T)
-				}
-				continue
+			late := e.Num == 504 && rec.Scenario.Setup && !plain[i]
+			if late && e.T < arrived[i]+LimitS-Soft {
+				bad("BREAKER-13", "a 504 before S has passed", e.T)
 			}
-			if seen[i] > denied[i] {
+			if !late && seen[i] > denied[i] {
 				bad("BREAKER-12", "a request that was refused has reached the upstream proxy", e.T)
 			}
-			out = append(out, refusalText(rec, e, denied[i] > 0)...)
+			out = append(out, refusalText(e, denied[i] > 0, late)...)
 		}
 	}
 	end := rec.Events[len(rec.Events)-1].T
@@ -775,8 +838,9 @@ func breakerLimits(rec *Record) []Finding {
 }
 
 // refusalText judges the answer to a refused request (BREAKER-12 to 14). Until
-// the next major version it is the same for each cause.
-func refusalText(rec *Record, e Event, met407 bool) []Finding {
+// the next major version it is the same for each cause. Only the 504 of S has
+// another status, and late says that it is one.
+func refusalText(e Event, met407, late bool) []Finding {
 	var out []Finding
 	bad := func(rule, text string) {
 		out = append(out, Finding{Rule: rule, Verdict: Rejected, Text: text, At: e.T})
@@ -784,7 +848,7 @@ func refusalText(rec *Record, e Event, met407 bool) []Finding {
 	h := parseHead(headOf(e.Text))
 	if h.status/100 != 5 {
 		bad("BREAKER-12", fmt.Sprintf("a missing credential is answered with %d", h.status))
-	} else if h.status != 502 {
+	} else if h.status != 502 && !late {
 		bad("BREAKER-13", fmt.Sprintf("a missing credential is a %d, not a 502", h.status))
 	}
 	if h.fields.Get("Proxy-Authenticate") != "" {
@@ -796,7 +860,7 @@ func refusalText(rec *Record, e Event, met407 bool) []Finding {
 	} else if !internalError.MatchString(status) {
 		bad("BREAKER-13", "the error is not proxy_internal_error: "+status)
 	}
-	if met407 != strings.Contains(status, "received-status=407") {
+	if !late && met407 != strings.Contains(status, "received-status=407") {
 		bad("BREAKER-13", "the error is wrong about a 407: "+status)
 	}
 	if after := h.fields.Get("Retry-After"); after != "" {
@@ -832,6 +896,7 @@ var BreakerStates = []string{
 	"a 407 to a CONNECT", "a 407 to another request", "a second CONNECT", "two 407 to one CONNECT", "a new service ticket after a 407", "a 407 within C of a refresh",
 	"more than N requests without a password", "S passes during an attempt",
 	"the KDC gives no answer to a login or a renewal", "the attempt goes on after that",
+	"no KDC can be reached", "an attempt finds a KDC that comes back",
 }
 
 func breakerCoverage(rec *Record) map[string]bool {
@@ -839,7 +904,7 @@ func breakerCoverage(rec *Record) map[string]bool {
 	promiseCoverage(rec, out)
 	var asked, failures int
 	var open, began, granted time.Duration
-	var rejected, probing bool
+	var rejected, probing, missed, back bool
 	busy := map[int64]bool{}
 	silent := false // the last message had no answer, and nobody was refused since
 	for _, e := range rec.Events {
@@ -877,7 +942,15 @@ func breakerCoverage(rec *Record) map[string]bool {
 			if e.Text == "empty" || e.Text == "gone" {
 				out["the password is missing"] = true
 			}
+		case EvNet:
+			if missed = e.Text == "down"; missed {
+				out["no KDC can be reached"] = true
+			} else if len(busy) > 0 {
+				back = true
+			}
 		case EvAsked:
+			out["an attempt finds a KDC that comes back"] = out["an attempt finds a KDC that comes back"] || back
+			back = false
 			asked++
 			// The next attempt could begin with a TGS request too, but not with a proof.
 			out["the attempt goes on after that"] = out["the attempt goes on after that"] || silent
@@ -911,7 +984,10 @@ func breakerCoverage(rec *Record) map[string]bool {
 			if fromLab(e) {
 				continue
 			}
-			silent = false
+			silent, back = false, false
+			if missed {
+				asked++ // it is a failure too
+			}
 			if e.T-began > 5*time.Second {
 				out["an attempt of more than 5 s"] = true
 			}

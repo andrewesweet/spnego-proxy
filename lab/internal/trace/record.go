@@ -134,6 +134,23 @@ func (r *Record) between(kind string, from, to time.Duration) int {
 	return n
 }
 
+// unreachable reports whether the lab's KDC was out of reach at a time in between.
+func (r *Record) unreachable(from, to time.Duration) bool {
+	down := false
+	for _, e := range r.Events {
+		if e.T > to {
+			break
+		}
+		if e.Kind == EvNet {
+			if down && e.T >= from {
+				return true
+			}
+			down = e.Text == "down"
+		}
+	}
+	return down
+}
+
 func (r *Record) count(kind string) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()

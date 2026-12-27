@@ -590,7 +590,7 @@ func (a *auth) askOnce(at *attempt, msg []byte, want byte, key []byte, usage uin
 	}
 	c, err := net.DialTimeout("tcp", a.kdc, min(limit, time.Until(at.ends)))
 	if err != nil {
-		at.silent, at.sent = true, true // BREAKER-8 counts it like a KDC that says nothing
+		at.silent, at.sent = true, a.fault != "unreached" // BREAKER-8 counts it like a KDC that says nothing
 		return nil, -1
 	}
 	if a.variant == "udp-copy" && want == krb.TagASRep && key != nil && a.countCopy(at) {

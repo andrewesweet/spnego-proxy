@@ -8,18 +8,24 @@
 
    conn   the requests 1..conn are CONNECTs, the others are plain
    arr    when request i was sent, 0 if never. The proxy judges it at most
-          Soon later, because requests of one instant have no order
+          Brief later, because requests of one instant have no order. It is at
+          most Soon later if an attempt has ended or the file has changed since:
+          that is the 1 s of BREAKER-1 and 2. BREAKER-9 has only Brief, see Fresh
    evs    what the environment did, at its exact time: "leave" i, and "answer"
           c to KDC exchange x. `read` says that the kernel showed that the proxy
           has read it. An answer with a ticket has its `end`. That of a TGT has
-          the replacement time `due` too, and says if the ticket can be renewed
+          the replacement time `due` too, and says if the ticket can be renewed.
+          `g` is the first exchange that granted this ticket: a KDC answers the
+          copy of a message with the same one
+   down   the times <<from,to>> in which no KDC could be reached
    files  changes of the password file. A proxy may see one up to `slack` late
    ex     requests to the KDC, at the time when the lab read them. `again` says
           that the same request, or for a proof the same proof, came before.
           `read` is that of the answer, which left at `said`, 0 if never. `from`
           is the exchange that granted the TGT in it
    up     the transmissions of request i to the upstream: when each was seen, if
-          its answer was a 407 (`no`), and when that was sent (`at`)
+          its answer was a 407 (`no`), when that was sent (`at`), and the exchange
+          that granted the service ticket in it (`from`, 0 if the lab cannot tell)
    last   the last moment of the recording
    out    what became of request i: "ok" (the answer of the upstream),
           "refused" or "none", and when the lab saw it
@@ -34,7 +40,9 @@
  The clock does not tick. It jumps to the next moment at which something is
  due. Every other step is a step of Breaker, except these:
 
-   Skip      an answer that nobody waits for, or a departure after the decision
+   Skip      an answer that nobody waits for, or a departure after the decision.
+             Also one that nothing shows as read, while the answer to a copy of
+             the same message is still to come
    Blur      the tolerance of BREAKER-1 and 9 for a request near an opening or
              a closing: it may be let in just after the one or before the other
    Late1     and it may be refused just after the end of a failed attempt, just
@@ -45,15 +53,23 @@
    Differ    steps that only a known difference explains, and Extra
 
  There is one KDC. The proxy cannot know that it is not the primary, so it is.
- The lab's KDC can always be reached. So an attempt fails only after a packet,
- and one without a packet ends only as a withdrawal or for want of a password.
+ While it can be reached, an attempt fails only after a packet, and one without
+ a packet ends only as a withdrawal or for want of a password. An attempt that
+ has met a time in which it could not be reached may fail without a packet, or
+ go on with its search up to L.
  An answer that the proxy has read counts as read before the end, except at L.
  A proxy that gives up and then still empties the socket would be wronged.
  ***************************************************************************)
 EXTENDS Breaker
 CONSTANTS Recs, Sec, Soon, First
 VARIABLES rec, idx, fed, sent, cur, tally, fin, got, drift
-own == <<rec,idx,fed,sent,cur,tally,fin,got,drift>>
+\* tkt    the exchanges that granted the service ticket that is held, the one before
+\*        (`old`, replaced at `at`), and the one that the attempt has read (`next`)
+\* over   when the last attempt ended, and `lead`, the request that had started it
+\* shut   when the breaker closes, or has closed last
+VARIABLES tkt, over, shut
+seen == <<tkt,over,shut>>
+own == <<rec,idx,fed,sent,cur,tally,fin,got,drift,seen>>
 tv == <<vars,own>>
 Store == 1000
 ASSUME Len(Recs)<Store /\ TLCSet(Store,Recs)
@@ -71,7 +87,7 @@ Uses(id) == Allows(id) /\ drift'=drift \cup {id}
 \* it, and the name of the exchange that granted it. A TGT that cannot be renewed
 \* is one that was presented for renewal.
 RecTgt(u,id) == LET e == Rec.evs[got] IN
-  [NoTgt EXCEPT !.expiry=e.end, !.replace=e.due, !.renewed=~e.renew, !.id=e.x]
+  [NoTgt EXCEPT !.expiry=e.end, !.replace=e.due, !.renewed=~e.renew, !.id=e.g]
 RecEnds == IF a.answer#"service" THEN {0} ELSE {Rec.evs[got].end}
 RecOld == \/ /\ a.over \/ Barred(a.value) \/ (Spent /\ a.proof="none")
              /\ g.renewed \/ Fixed
@@ -88,6 +104,10 @@ Up(i) == Rec.up[i]
 Unseen(i) == r[i].sent=Len(Up(i))
 \* The upstream has refused the last transmission, and the proxy does not know it yet.
 Denied(i) == r[i].state="forwarded" /\ r[i].finals=0 /\ r[i].sent \in 1..Len(Up(i)) /\ Up(i)[r[i].sent].no
+\* 5. The ticket in the next transmission is the held one. The one before it can
+\* only be in a transmission that did not wait for the attempt that replaced it.
+Carries(i) == LET f == Up(i)[r[i].sent+1].from IN
+  f \in {0,tkt.id} \/ (f=tkt.old /\ t-tkt.at<Sec /\ r[i].state \in {"absent","again"})
 Decided(i) == r[i].state \in {"forwarded","refused","gone"}
 Owing == {i \in Ids : Rec.arr[i]#0 /\ (r[i].sent<Len(Up(i)) \/ (Rec.out[i].k="refused" /\ r[i].state#"refused")
                                         \/ (Rec.out[i].k="ok" /\ ~Decided(i)))}
@@ -98,12 +118,18 @@ Moment(i) == IF Len(Up(i))>0 THEN Up(i)[1].t ELSE Rec.out[i].t
 Before(i,j) == Moment(i)<Moment(j) \/ (Moment(i)=Moment(j) /\ i<j)
 Quiet(i) == \A j \in 1..Len(Up(i)) : ~Up(i)[j].no
 Like(i,j) == /\ Rec.out[i].k#"none" /\ Rec.out[i].k=Rec.out[j].k /\ Len(Up(i))=Len(Up(j)) /\ Quiet(i) /\ Quiet(j)
-Turn(i) == Coming(i) /\ \A j \in Ids \ {i} : Coming(j) /\ Like(i,j) => Before(i,j)
+Brief == IF Soon<1000 THEN Soon ELSE 1000
+\* Something has happened since request i came that may come before it.
+Moved(i) == over.t>=Rec.arr[i] \/ \E f \in 1..fed : Rec.files[f].t>=Rec.arr[i]
+\* 9. A request that came while the breaker was open meets it open.
+Fresh(i) == r[i].state="absent" => ~(Rec.arr[i]>shut-C+Sec /\ Rec.arr[i]<shut-Brief)
+Turn(i) == Coming(i) /\ (t<=Rec.arr[i]+Brief \/ Moved(i)) /\ \A j \in Ids \ {i} : Coming(j) /\ Like(i,j) => Before(i,j)
 Next1(i) == \A j \in Pending \ {i} : IF r[i].state="retry" THEN r[j].state="retry" /\ (Like(i,j) => Before(i,j))
                                     ELSE r[j].state="retry" \/ i<j
 Order(i) == IF r[i].state="absent" THEN Turn(i) ELSE Next1(i)
+Missed == \E k \in 1..Len(Rec.down) : Rec.down[k][1]<=t /\ a.since<=Rec.down[k][2]
 \* When the attempt must have gone on: it has begun, or it has read an answer.
-Going == IF ~a.active THEN {} ELSE IF ~a.sent THEN {a.since+First}
+Going == IF ~a.active THEN {} ELSE IF ~a.sent THEN (IF Missed THEN {} ELSE {a.since+First})
          ELSE IF cur={} /\ sent>0 /\ Rec.ex[sent].read /\ Rec.ex[sent].said#0 THEN {Rec.ex[sent].said+First} ELSE {}
 \* Something is left that must still leave a trace.
 Mute == x.wake \/ \E m \in Going : Rec.last>m
@@ -111,12 +137,13 @@ Finished == idx=Len(Rec.evs) /\ sent=Len(Rec.ex) /\ Owing={} /\ ~Mute
 \* Is this decision for request i one that the lab saw soon after?
 Refusal(i) == Unseen(i) /\ (Rec.out[i].k="none" \/ (Rec.out[i].k="refused" /\ t<=Rec.out[i].t /\ Rec.out[i].t<=t+Sec))
 Sending(i) == LET j == r[i].sent+1 IN
-  IF Len(Up(i))<j THEN Rec.out[i].k="none" ELSE t<=Up(i)[j].t /\ Up(i)[j].t<=t+Sec
+  IF Len(Up(i))<j THEN Rec.out[i].k="none" ELSE t<=Up(i)[j].t /\ Up(i)[j].t<=t+Sec /\ Carries(i)
 Reads407(i) == Denied(i) /\ LET at == Up(i)[r[i].sent].at IN at<=t /\ t<=at+Sec
 
 TraceInit == /\ Init /\ rec \in 1..Len(Recs)
              /\ \A i \in Ids : r[i].method=IF i<=Rec.conn THEN "connect" ELSE "plain"
              /\ idx=0 /\ fed=0 /\ sent=0 /\ cur={} /\ tally=FALSE /\ fin=-First /\ got=0 /\ drift={}
+             /\ tkt=[id |-> 0, old |-> 0, at |-> -Sec, next |-> 0] /\ over=[t |-> -1, lead |-> 0] /\ shut=0
 
 (***************************************************************************
  Steps of Breaker, bound to the recording.
@@ -124,7 +151,7 @@ TraceInit == /\ Init /\ rec \in 1..Len(Recs)
 Sends(e,d) ==
  /\ sent<Len(Rec.ex) /\ d[1]="primary"
  /\ LET p == Rec.ex[sent+1] IN
-    /\ t<=p.t /\ p.t<=t+Sec /\ (~a.sent => p.t<=a.since+First)
+    /\ t<=p.t /\ p.t<=t+Sec /\ (~a.sent => p.t<=a.since+First \/ Missed)
     /\ CASE e="AS" -> p.k="as"
          [] e="Proof" -> p.k="proof" /\ d[2]=p.v
          [] e="Copy" -> p.k="proof" /\ p.again
@@ -139,7 +166,7 @@ Asked == \E i \in Ids : Coming(i) \/ Denied(i)
 Bound ==
  LET e == event' d == detail' IN
  CASE e \in StartNames \cup {"Join","Rejoin"} ->
-                     (IF e="Refresh" THEN TRUE ELSE Order(d[1])) /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
+                     (IF e="Refresh" THEN TRUE ELSE Order(d[1]) /\ Fresh(d[1])) /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
    [] e="Bar" -> UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
    [] e="Read" -> /\ got'=0 /\ drift'=(IF a.answer \in {"accept","renewed","grantAS"} THEN drift \ {"due"} ELSE drift)
                   /\ UNCHANGED <<idx,fed,sent,cur,tally,fin>>
@@ -157,7 +184,7 @@ Bound ==
    [] e="Abandon" -> /\ sent<Len(Rec.ex) /\ Rec.ex[sent+1].t<=t+Sec /\ (\A n \in cur : ~Rec.ex[n].read)
                      /\ cur'={} /\ UNCHANGED <<idx,fed,sent,tally,fin,got,drift>>
    [] e \in Packets -> Sends(e,d) /\ UNCHANGED <<idx,fed,tally,fin,got,drift>>
-   [] e \in EndNames -> /\ (e="Failure" => a.sent /\ ~MustRead /\ \A n \in cur : ~Rec.ex[n].read) /\ (e="Void" => MustStop \/ Expired)
+   [] e \in EndNames -> /\ (e="Failure" => (a.sent \/ Missed) /\ ~MustRead /\ \A n \in cur : ~Rec.ex[n].read) /\ (e="Void" => MustStop \/ Expired)
                         /\ cur'={} /\ got'=0 /\ fin'=IF e \in {"Failure","Timeout"} THEN t ELSE fin
                         /\ drift'=drift \ ((IF a.refresh THEN {"resume"} ELSE {}) \cup (IF a.mine>0 THEN {"free"} ELSE {}) \cup (IF e="Success" THEN {"ticket"} ELSE {}))
                         /\ UNCHANGED <<idx,fed,sent,tally>>
@@ -173,8 +200,8 @@ Step == /\ ~tally /\ IF AtOnce THEN Read ELSE Next
  ***************************************************************************)
 Only(e,y) == event'=e /\ detail'= <<>> /\ x'=y /\ UNCHANGED <<audit,violation,rec>>
 Skip == /\ ~tally
-        /\ (Now("answer") /\ Ev.x \notin cur) \/ (Now("leave") /\ r[Ev.i].state#"in")
-        /\ Only("Skip",x) /\ idx'=idx+1 /\ UNCHANGED <<fed,sent,cur,tally,fin,got,drift>>
+        /\ (Now("answer") /\ (Ev.x \notin cur \/ (~Ev.read /\ cur#{Ev.x}))) \/ (Now("leave") /\ r[Ev.i].state#"in")
+        /\ Only("Skip",x) /\ idx'=idx+1 /\ cur'=(IF Now("answer") THEN cur \ {Ev.x} ELSE cur) /\ UNCHANGED <<fed,sent,tally,fin,got,drift>>
 Blur == /\ ~tally /\ Open /\ (\E i \in Ids : Coming(i)) /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
         /\ sent<Len(Rec.ex) /\ Rec.ex[sent+1].t<=t+Sec
         /\ x.openUntil-t<=Sec \div 10 \/ t-(x.openUntil-C)<Sec
@@ -207,17 +234,16 @@ Fade == /\ ~tally /\ Asked /\ Pending={} /\ ~x.wake /\ UNCHANGED <<idx,fed,sent,
  ***************************************************************************)
 Differ ==
  /\ ~tally /\ UNCHANGED <<rec,idx,fed,sent,cur,tally,fin,got>>
- \* A 407 to a CONNECT leads to a refusal at once, and no 407 to a refresh.
+ \* A 407 to a CONNECT leads to a refusal at once.
  /\ \/ Uses("second-connect") /\ \E i \in Ids : r[i].state="again" /\ Refusal(i) /\ Refuse(i)
-    \/ x.wake /\ event="Plain407" /\ Uses("second-connect") /\ Only("Asleep",[x EXCEPT !.wake=FALSE])
     \* An old TGT is replaced in the path of a request, or not at all. If that
     \* brings nothing, the old tickets serve on.
     \/ x.wake /\ event#"Plain407" /\ Uses("early-refresh") /\ Only("Asleep",[x EXCEPT !.wake=FALSE])
     \/ /\ Uses("early-refresh") /\ ~x.wake /\ Pending={} /\ Held /\ (~Usable \/ g.replace<=t+Sec)
-       /\ \E i \in Ids : Turn(i) /\ IF a.active THEN Join(i) ELSE ~Open /\ CanLogin /\ Admit(i)
+       /\ \E i \in Ids : Turn(i) /\ Fresh(i) /\ IF a.active THEN Join(i) ELSE ~Open /\ CanLogin /\ Admit(i)
     \/ Uses("early-refresh") /\ Held /\ \E i \in Ids : r[i].state="bad" /\ ~r[i].chal /\ Next1(i) /\ Sending(i) /\ Forward(i,FALSE)
-    \* The others of a failed attempt go on to the next one.
-    \/ Uses("burst-attempts") /\ t=fin /\ \E i \in Ids : /\ r[i].state="bad" /\ ~r[i].chal /\ Next1(i)
+    \* The others of a failed attempt go on to the next one, but not its starter.
+    \/ Uses("burst-attempts") /\ t=fin /\ \E i \in Ids \ {over.lead} : /\ r[i].state="bad" /\ ~r[i].chal /\ Next1(i)
                                                        /\ Only("Retry",[x EXCEPT !.r[i].state="retry"])
 
 \* An AS request that nobody needs. No proof follows, and its answer is skipped.
@@ -236,7 +262,8 @@ Deadlines ==
  {Rec.out[i].t : i \in {j \in Owing : Rec.out[j].k="refused"}} \cup
  (IF a.active THEN {a.since+L} ELSE {}) \cup Going
 \* At these something changes.
-Changes == {m \in {g.expiry,g.replace,x.ticket,x.resume,x.free} : m>t /\ m<=Rec.last} \cup
+Changes == {m \in {Rec.arr[i]+Brief : i \in {j \in Ids : r[j].state="absent" /\ Rec.arr[j]#0}} : m>t} \cup {m \in {g.expiry,g.replace,x.ticket,x.resume,x.free} : m>t /\ m<=Rec.last} \cup
+ {m \in {Rec.down[k][1] : k \in 1..Len(Rec.down)} : m>t} \cup
  {m \in {Up(i)[r[i].sent].at : i \in {j \in Ids : Denied(j)}} : m>t}
 \* Time ends tickets and the pause for proofs, as Pass does in Breaker.
 Jump == /\ ~Urgent /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
@@ -245,7 +272,12 @@ Jump == /\ ~Urgent /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
            IN all#{} /\ u>t /\ Only("Jump",[x EXCEPT !.now=u, !.tgt=IF @.expiry<=u THEN NoTgt ELSE @,
                                     !.proofs=IF ~a.active /\ x.free<=u THEN 0 ELSE @])
 
-TraceNext == ~Finished /\ (Step \/ (~AtOnce /\ (Skip \/ Blur \/ Late1 \/ Count \/ Nudge \/ Fade \/ Differ \/ Extra \/ Jump)))
+Marks == /\ tkt'=CASE event'="Read" /\ a.answer="service" -> [tkt EXCEPT !.next=Rec.evs[got].g]
+                   [] event'="Success" -> [id |-> tkt.next, old |-> tkt.id, at |-> t, next |-> 0]
+                   [] OTHER -> tkt
+         /\ over'=IF event' \in EndNames THEN [t |-> t, lead |-> a.starter] ELSE over
+         /\ shut'=IF x'.openUntil>t /\ x'.openUntil#x.openUntil THEN x'.openUntil ELSE shut
+TraceNext == ~Finished /\ (Step \/ (~AtOnce /\ (Skip \/ Blur \/ Late1 \/ Count \/ Nudge \/ Fade \/ Differ \/ Extra \/ Jump))) /\ Marks
 TraceSpec == TraceInit /\ [][TraceNext]_tv
 \* What can no longer matter must not keep two states apart:
 \* - times after the recording, or so long ago that no tolerance reaches them,
@@ -259,12 +291,14 @@ Kept(i) == [Absent EXCEPT !.state=r[i].state, !.sent=r[i].sent,
              !.used=IF Denied(i) /\ r[i].used=x.tid THEN 1 ELSE 0]
 View == <<[x EXCEPT !.r=[i \in Ids |-> Kept(i)],
                     !.a.since=IF ~a.active THEN 0 ELSE IF a.sent THEN Near(@+L) ELSE @,
-                    !.a.healthyStart=FALSE, !.a.starter=0, !.a.end=Near(@),
+                    !.a.healthyStart=FALSE, !.a.starter=IF Allows("burst-attempts") THEN @ ELSE 0, !.a.end=Near(@),
                     !.tgt=[g EXCEPT !.expiry=Near(@), !.replace=Near(@)],
                     !.ticket=Near(@), !.tfrom=IF x.ticket>t /\ x.ticket<=Rec.last+First THEN @ ELSE 0,
                     !.openUntil=IF t-@<Sec THEN @ ELSE 0, !.resume=Near(@), !.free=Near(@),
                     !.auth=0, !.seq=0, !.tid=0, !.late=FALSE],
-          rec,idx,fed,sent,cur,tally,Near(fin),got,drift,event="Plain407">>
+          [tkt EXCEPT !.old=IF t-tkt.at<Sec THEN @ ELSE 0, !.at=IF t-@<Sec THEN @ ELSE 0],
+          IF over.t<t-Soon THEN 0 ELSE over.t, IF t=fin THEN over.lead ELSE 0, IF t-shut<Sec THEN shut ELSE 0,
+          rec,idx,fed,sent,cur,tally,Near(fin),got,drift>>
 
 \* One worker, so that a register belongs to all states. Prints the last moment
 \* that some behaviour reached: what was due then has no explanation. Then the

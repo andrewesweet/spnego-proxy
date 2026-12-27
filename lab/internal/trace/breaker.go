@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
@@ -42,6 +43,7 @@ const (
 	EvRead   = "read"   // the proxy has read the answer
 	EvLost   = "lost"   // the lab keeps the answer Text back, or closes without one
 
+	EvNet   = "net"   // from now on no KDC can be reached ("down"), or it can again ("up")
 	EvAsked = "asked" // a message of the proxy reaches the KDC, Text is its kind and value
 	EvToken = "token" // a request reaches the upstream proxy, Text is its authenticator
 	EvDeny  = "deny"  // the upstream proxy answers it with a 407
@@ -59,6 +61,10 @@ func GenerateBreaker(seed uint64, index int, _ Focus) *Scenario {
 	} else if own := rand.New(rand.NewPCG(seed, uint64(index)|1<<42)); own.IntN(100) < 12 {
 		g.Rand = own
 		g.silentLife()
+		return s
+	} else if own := rand.New(rand.NewPCG(seed, uint64(index)|1<<43)); own.IntN(100) < 10 {
+		g.Rand = own
+		g.unreachableLife()
 		return s
 	}
 	s.Threshold = 1 + g.IntN(3)
@@ -339,6 +345,30 @@ func (g *generator) silentLife() {
 	arrive("decided", g.between(1050*time.Millisecond, 2200*time.Millisecond))
 }
 
+// unreachableLife writes a scenario whose KDC cannot be reached for a while. The
+// attempt fails without a packet, or it goes on with its search.
+func (g *generator) unreachableLife() {
+	sc := g.s
+	sc.First, sc.Threshold = "right", 1
+	net := func(arg, wait string, gap time.Duration) {
+		g.add(Step{Who: "kdc", Op: "net", Arg: arg, Wait: wait, Gap: gap})
+	}
+	arrive := func(n int, wait string, gap time.Duration) {
+		g.add(Step{Who: "client", Op: "arrive", N: n, Wait: wait, Gap: gap})
+	}
+	net("down", "", 0)
+	arrive(1+g.IntN(2), "", 0)
+	if g.chance(50) { // it is a failure like any other
+		net("up", "decided", 0)
+		arrive(1, "decided", g.between(1050*time.Millisecond, 1500*time.Millisecond))
+	} else { // it comes back during the search of a patient proxy
+		sc.Threshold = 1 + g.IntN(3)
+		net("up", "", g.between(1200*time.Millisecond, 2000*time.Millisecond))
+		arrive(1, "decided", g.between(0, 50*time.Millisecond))
+	}
+	arrive(1, "decided", g.between(LimitCB+1050*time.Millisecond, LimitCB+1250*time.Millisecond))
+}
+
 // tries is M for a life with this N. TLC needs one value for all lives of a run.
 func tries(threshold int) int { return map[int]int{2: 3, 3: 2}[threshold] }
 
@@ -469,6 +499,9 @@ type life struct {
 	kdcEnd string // address that the proxy knows as its KDC
 	done   chan struct{}
 
+	stream    net.Listener // the KDC as the proxy sees it
+	datagrams net.PacketConn
+
 	mu        sync.Mutex
 	policy    map[string]Step
 	exchanges int64
@@ -504,16 +537,17 @@ func (r *BreakerRig) run(ctx context.Context, s *Scenario, starts chan struct{})
 	if err := l.write(s.First); err != nil {
 		return void(err)
 	}
-	kdc, datagrams, err := listenBoth()
+	port, release, err := holdPort()
 	if err != nil {
 		return void(err)
 	}
-	defer kdc.Close()
-	l.kdcEnd = kdc.Addr().String()
-	defer datagrams.Close()
+	defer release()
+	l.kdcEnd = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	if err := l.listen(l.kdcEnd); err != nil {
+		return void(err)
+	}
+	defer func() { l.hush() }()
 	defer close(l.done)
-	go l.serveStreams(kdc)
-	go l.serveDatagrams(datagrams)
 	conf := strings.ReplaceAll(r.conf, r.real, l.kdcEnd)
 	if s.Life > 0 {
 		conf = strings.Replace(conf, "[libdefaults]\n", fmt.Sprintf("[libdefaults]\n ticket_lifetime = %ds\n", s.Life), 1)
@@ -598,16 +632,40 @@ func (l *life) beforeEnd(d time.Duration) bool {
 	return true
 }
 
-// listenBoth finds a port that is free for TCP and for UDP.
-func listenBoth() (stream net.Listener, datagrams net.PacketConn, err error) {
+// holdPort takes a TCP port with a socket that never listens. So nobody else gets
+// the port while the KDC is out of reach, and whoever connects is refused.
+func holdPort() (port int, release func(), err error) {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return 0, nil, err
+	}
+	release = func() { _ = syscall.Close(fd) }
+	if err = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err == nil {
+		err = syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}})
+	}
+	if err != nil {
+		release()
+		return 0, nil, err
+	}
+	name, err := syscall.Getsockname(fd)
+	if err != nil {
+		release()
+		return 0, nil, err
+	}
+	return name.(*syscall.SockaddrInet4).Port, release, nil
+}
+
+// listenBoth serves a held port with TCP and with UDP.
+func listenBoth(addr string) (stream net.Listener, datagrams net.PacketConn, err error) {
 	for range 10 {
-		if stream, err = net.Listen("tcp", "127.0.0.1:0"); err != nil {
+		if stream, err = net.Listen("tcp", addr); err != nil {
 			return nil, nil, err
 		}
 		if datagrams, err = net.ListenPacket("udp", stream.Addr().String()); err == nil {
 			return stream, datagrams, nil
 		}
 		_ = stream.Close()
+		time.Sleep(20 * time.Millisecond)
 	}
 	return nil, nil, err
 }
@@ -632,6 +690,9 @@ func (l *life) step(st Step) error {
 		l.deny = st.N
 		l.mu.Unlock()
 	case "kdc":
+		if st.Op == "net" {
+			return l.net(st.Arg)
+		}
 		l.mu.Lock()
 		l.policy[st.Op] = st
 		delete(l.lossy, st.Op)
@@ -639,6 +700,37 @@ func (l *life) step(st Step) error {
 		l.rec.add(Event{Conn: "k", Kind: EvPolicy, Num: int64(st.N), Text: st.Op + " " + st.Arg})
 	}
 	return nil
+}
+
+// net closes the port of the KDC, or opens it again.
+func (l *life) net(what string) error {
+	if what == "down" {
+		l.rec.add(Event{Conn: "k", Kind: EvNet, Text: what})
+		l.hush()
+		return nil
+	}
+	if err := l.listen(l.kdcEnd); err != nil {
+		return fmt.Errorf("open the port of the KDC again: %w", err)
+	}
+	l.rec.add(Event{Conn: "k", Kind: EvNet, Text: what})
+	return nil
+}
+
+// listen serves the KDC at this address, for TCP and for UDP.
+func (l *life) listen(addr string) error {
+	stream, datagrams, err := listenBoth(addr)
+	if err != nil {
+		return err
+	}
+	l.stream, l.datagrams = stream, datagrams
+	go l.serveStreams(stream)
+	go l.serveDatagrams(datagrams)
+	return nil
+}
+
+func (l *life) hush() {
+	_ = l.stream.Close()
+	_ = l.datagrams.Close()
 }
 
 // write replaces the password file in one step.
@@ -825,6 +917,9 @@ func (l *life) serveStreams(ln net.Listener) {
 				if !ok {
 					return
 				}
+				if !awaited(c) {
+					return // the proxy has given up, so it cannot read this answer
+				}
 				if _, err := c.Write(append(binary.BigEndian.AppendUint32(nil, uint32(len(reply))), reply...)); err != nil {
 					return
 				}
@@ -850,6 +945,16 @@ func (l *life) serveDatagrams(pc net.PacketConn) {
 			}
 		}()
 	}
+}
+
+// awaited reports whether the proxy still has its end of c open.
+func awaited(c net.Conn) bool {
+	k, err := kernel()
+	if err != nil {
+		return true
+	}
+	s, err := k.ask(c.RemoteAddr().(*net.TCPAddr), c.LocalAddr().(*net.TCPAddr))
+	return err != nil || s.found && s.state == 1
 }
 
 // readBy waits until the proxy has read the answer to exchange x, and says so
