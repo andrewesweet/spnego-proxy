@@ -508,7 +508,7 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
         return .Again
     }
     if r.target.host.is_empty() { return s.bad_request("missing Host", now) }
-    if r.framing is .Chunked && r.head.count("content-length") > 0 { log_conflict("request", r.head) }
+    if r.framing is .Chunked && r.head.has(CONTENT_LENGTH) { log_conflict("request", r.head) }
 
     let host = r.target.host.clone()
     let bypass = cfg.noproxy.matched(host)
@@ -671,7 +671,7 @@ fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, st
         forwarded_id: if cfg.forwarded && !s.direct { "_${random_hex(4)}" } else { "" }
         client_ip: if cfg.x_forwarded_for && !s.direct { s.client_ip.clone() } else { "" }
     }
-    let conflict = r.framing is .Chunked && r.head.count("content-length") > 0
+    let conflict = r.framing is .Chunked && r.head.has(CONTENT_LENGTH)
     s.keep = !r.head.wants_close() && !conflict && !(r.target.form is .Authority)
     let how = Onward {
         pseudonym: cfg.pseudonym.clone()
@@ -766,7 +766,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
         FramingError.BadLength => return s.bad_response(.BadContentLength, "invalid Content-Length in upstream response", cfg, now),
         FramingError.BadCoding => return s.bad_response(.UnparseableResponse, "unsupported transfer encoding", cfg, now),
     }
-    if framing is .Chunked && head.count("content-length") > 0 { log_conflict("response", head) }
+    if framing is .Chunked && head.has(CONTENT_LENGTH) { log_conflict("response", head) }
     // An answer that overtakes its request may leave the rest of it unread.
     let early = !s.upload.done || s.server.waiting() > 0
     if head.wants_close() || framing is .UntilClose || early || stopping { s.keep = false }

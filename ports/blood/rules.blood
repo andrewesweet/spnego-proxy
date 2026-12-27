@@ -53,15 +53,15 @@ pub fn Target.of(h: Head) -> Target fails { HeadError } {
     let at = h.second.off.to_u64()
     let end = at + raw.len
     // RFC 9112 section 3.2 wants a 400 for these, whatever the target says.
-    let hosts = h.count("host")
-    if hosts > 1 || (hosts == 0 && h.minor > 0) { fail .Malformed }
-    if h.find("host") is .Some(f) && !valid_host(h.bytes(f.value)) { fail .Malformed }
+    let named = h.first_known(HOST)
+    if h.count("host") > 1 || (named is .None && h.minor > 0) { fail .Malformed }
+    if named is .Some(f) && !valid_host(h.bytes(f.value)) { fail .Malformed }
     if h.method_is("CONNECT") {
         if raw.len == 0 || !valid_host(raw) { fail .Malformed }
         return Target { form: .Authority, scheme: "", host: h.text(h.second), path: span(end, end) }
     }
     if raw[0] == '/' || raw.eq("*") {
-        let host = match h.find("host") {
+        let host = match named {
             .Some(f) => h.text(f.value),
             .None => "",
         }
@@ -97,7 +97,7 @@ pub enum Hops {
 
 pub fn Head.hops(h: Head) -> Hops {
     if !h.method_is("TRACE") && !h.method_is("OPTIONS") { return .Unlimited }
-    let .Some(f) = h.find("max-forwards") else { return .Unlimited }
+    let .Some(f) = h.first_known(MAX_FORWARDS) else { return .Unlimited }
     let text = h.text(f.value)
     // A number below zero has no hops left either.
     let digits = if text.starts_with("-") { text[1..text.len()].clone() } else { text.clone() }
@@ -108,8 +108,9 @@ pub fn Head.hops(h: Head) -> Hops {
 
 /// Whether any Via line already names this proxy.
 pub fn Head.passed_through(h: Head, pseudonym: str) -> bool {
+    if !h.has(VIA) { return false }
     for f in h.fields {
-        if h.named(f, "via") {
+        if f.known == VIA {
             let v = h.bytes(f.value)
             if std.bytes.find(v, 0, v.len, pseudonym) < v.len { return true }
         }
@@ -118,12 +119,13 @@ pub fn Head.passed_through(h: Head, pseudonym: str) -> bool {
 }
 
 /// Whether the sender asked for the connection to close after this message.
-pub fn Head.wants_close(h: Head) -> bool { h.minor == 0 || h.members("connection").contains("close") }
+pub fn Head.wants_close(h: Head) -> bool { h.minor == 0 || (h.has(CONNECTION) && h.members("connection").contains("close")) }
 
-pub fn Head.expects_continue(h: Head) -> bool { h.members("expect").contains("100-continue") }
+pub fn Head.expects_continue(h: Head) -> bool { h.has(EXPECT) && h.members("expect").contains("100-continue") }
 
 /// The field names that end at this hop because Connection lists them, sorted.
 fn listed_names(h: Head) -> Vec<str> {
+    if !h.has(CONNECTION) { return [] }
     let names = h.members("connection")
     names.sort()
     names
@@ -141,12 +143,9 @@ fn is_listed(h: Head, f: Field, names: Vec<str>) -> bool {
     lo < names.len() && names[lo] == name
 }
 
-fn is_any(h: Head, f: Field, names: [str]) -> bool {
-    for n in names {
-        if h.named(f, n) { return true }
-    }
-    false
-}
+/// The fields that never go on as they came, in either direction: those of one
+/// hop, and those that the proxy writes itself.
+const OWN: u32 = CONNECTION | KEEP_ALIVE | PROXY_CONNECTION | TE | TRAILER | UPGRADE | TRANSFER_ENCODING | CONTENT_LENGTH | VIA
 
 fn push_field(h: Head, f: Field, mut out: std.bytes.Bytes) {
     out.push_bytes(h.bytes(f.name))
@@ -159,18 +158,26 @@ fn push_field(h: Head, f: Field, mut out: std.bytes.Bytes) {
 fn push_joined(h: Head, name: str, own: str, listed: Vec<str>, mut out: std.bytes.Bytes) {
     out.push_str(name)
     out.push_str(": ")
+    push_received(h, name, listed, mut out)
+    out.push_str(own)
+    out.push_str("\r\n")
+}
+
+fn push_received(h: Head, name: str, listed: Vec<str>, mut out: std.bytes.Bytes) {
     for f in h.fields {
         if h.named(f, name) && f.value.len > 0 && !is_listed(h, f, listed) {
             out.push_bytes(h.bytes(f.value))
             out.push_str(", ")
         }
     }
-    out.push_str(own)
-    out.push_str("\r\n")
 }
 
 fn push_via(h: Head, pseudonym: str, listed: Vec<str>, mut out: std.bytes.Bytes) {
-    push_joined(h, "Via", "HTTP/1.${h.minor} $pseudonym", listed, mut out)
+    out.push_str("Via: ")
+    if h.has(VIA) { push_received(h, "Via", listed, mut out) }
+    out.push_str(if h.minor == 0 { "HTTP/1.0 " } else { "HTTP/1.1 " })
+    out.push_str(pseudonym)
+    out.push_str("\r\n")
 }
 
 /// What the forwarding options add to a request for the upstream proxy.
@@ -200,17 +207,16 @@ pub fn write_request(h: Head, t: Target, how: Onward, mut out: std.bytes.Bytes) 
     out.push_bytes(h.bytes(h.first))
     out.push_byte(' ')
     push_target(h, t, how.direct, mut out)
-    out.push_str(" HTTP/1.1\r\nHost: ${t.host}\r\n")
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(t.host)
+    out.push_str("\r\n")
     let hops = h.hops()
     let ours = how.forwarding.client_ip
     for f in h.fields {
-        if is_any(h, f, [
-            "host", "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade",
-            "proxy-authorization", "transfer-encoding", "content-length", "via",
-        ]) { continue }
-        if hops is .Left(_) && h.named(f, "max-forwards") { continue }
-        if !how.forwarding.forwarded_id.is_empty() && h.named(f, "forwarded") { continue }
-        if !ours.is_empty() && h.named(f, "x-forwarded-for") { continue }
+        if f.known & (OWN | HOST | PROXY_AUTHORIZATION) != 0 { continue }
+        if hops is .Left(_) && f.known == MAX_FORWARDS { continue }
+        if !how.forwarding.forwarded_id.is_empty() && f.known == FORWARDED { continue }
+        if !ours.is_empty() && f.known == X_FORWARDED_FOR { continue }
         if is_listed(h, f, listed) { continue }
         push_field(h, f, mut out)
     }
@@ -260,10 +266,16 @@ fn push_target(h: Head, t: Target, direct: bool, mut out: std.bytes.Bytes) {
 fn push_framing(h: Head, framing: Framing, mut out: std.bytes.Bytes) {
     match framing {
         .Chunked => out.push_str("Transfer-Encoding: chunked\r\n"),
-        .Length(n) => out.push_str("Content-Length: $n\r\n"),
-        .Empty => if h.count("content-length") > 0 && h.count("transfer-encoding") == 0 { out.push_str("Content-Length: 0\r\n") },
+        .Length(n) => push_length(n, mut out),
+        .Empty => if h.has(CONTENT_LENGTH) && !h.has(TRANSFER_ENCODING) { out.push_str("Content-Length: 0\r\n") },
         .UntilClose => (),
     }
+}
+
+fn push_length(n: u64, mut out: std.bytes.Bytes) {
+    out.push_str("Content-Length: ")
+    out.push_u64(n)
+    out.push_str("\r\n")
 }
 
 /// How a response goes back to the client.
@@ -278,9 +290,30 @@ pub struct Homeward {
     pub received: Option<std.time.Timestamp> = .None
 }
 
+fn push_two(n: u64, mut out: std.bytes.Bytes) {
+    out.push_byte('0' + (n / 10 % 10).to_u8())
+    out.push_byte('0' + (n % 10).to_u8())
+}
+
 /// A time as RFC 9110 section 5.6.7 wants it in a Date field.
-fn http_date(at: std.time.Timestamp) -> str {
-    std.time.format_civil(std.time.at_offset(at, 0), "%a, %d %b %Y %H:%M:%S GMT")
+fn push_http_date(at: std.time.Timestamp, mut out: std.bytes.Bytes) {
+    let t = std.time.at_offset(at, 0)
+    let year = t.date.year.to_u64()
+    out.push_str(std.time.weekday_short(std.time.weekday(t.date)))
+    out.push_str(", ")
+    push_two(t.date.day.to_u64(), mut out)
+    out.push_byte(' ')
+    out.push_str(std.time.month_short(t.date.month))
+    out.push_byte(' ')
+    push_two(year / 100, mut out)
+    push_two(year, mut out)
+    out.push_byte(' ')
+    push_two(t.time.hour.to_u64(), mut out)
+    out.push_byte(':')
+    push_two(t.time.minute.to_u64(), mut out)
+    out.push_byte(':')
+    push_two(t.time.second.to_u64(), mut out)
+    out.push_str(" GMT")
 }
 
 /// Appends the head of a final response that carries `how.framing`.
@@ -290,8 +323,8 @@ pub fn write_response(h: Head, how: Homeward, mut out: std.bytes.Bytes) {
     push_response_fields(h, listed, mut out)
     if how.received is .Some(at) { push_date(h, listed, at, mut out) }
     push_via(h, how.pseudonym, listed, mut out)
-    if h.count("transfer-encoding") == 0 && how.framing is .Empty && (how.to_head || h.status == 304) {
-        if (h.content_length() ?? .None) is .Some(n) { out.push_str("Content-Length: $n\r\n") }
+    if !h.has(TRANSFER_ENCODING) && how.framing is .Empty && (how.to_head || h.status == 304) {
+        if (h.content_length() ?? .None) is .Some(n) { push_length(n, mut out) }
     } else if how.framing is .Chunked {
         if how.rechunk {
             push_trailer_names(h, listed, mut out)
@@ -320,7 +353,10 @@ fn push_trailer_names(h: Head, listed: Vec<str>, mut out: std.bytes.Bytes) {
 
 /// Appends a Date for a response that goes on without one from the server.
 fn push_date(h: Head, listed: Vec<str>, at: std.time.Timestamp, mut out: std.bytes.Bytes) {
-    if h.count("date") == 0 || listed.contains("date") { out.push_str("Date: ${http_date(at)}\r\n") }
+    if h.has(DATE) && !listed.contains("date") { return }
+    out.push_str("Date: ")
+    push_http_date(at, mut out)
+    out.push_str("\r\n")
 }
 
 /// Appends an interim response, which never has a body. It arrived at `received`.
@@ -347,17 +383,16 @@ pub fn write_direct_open(request_minor: u8, pseudonym: str, mut out: std.bytes.B
 }
 
 fn push_status(h: Head, mut out: std.bytes.Bytes) {
-    out.push_str("HTTP/1.1 ${h.status} ")
+    out.push_str("HTTP/1.1 ")
+    out.push_bytes(h.bytes(h.second))
+    out.push_byte(' ')
     out.push_bytes(h.bytes(h.third))
     out.push_str("\r\n")
 }
 
 fn push_response_fields(h: Head, listed: Vec<str>, mut out: std.bytes.Bytes) {
     for f in h.fields {
-        if is_any(h, f, [
-            "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade", "proxy-authenticate",
-            "transfer-encoding", "content-length", "via",
-        ]) { continue }
+        if f.known & (OWN | PROXY_AUTHENTICATE) != 0 { continue }
         if !is_listed(h, f, listed) { push_field(h, f, mut out) }
     }
 }
@@ -372,13 +407,10 @@ pub fn write_trailers(h: Head, trailers: [u8], mut out: std.bytes.Bytes) fails {
     let announced = h.members("trailer")
     announced.sort()
     let listed = listed_names(h)
-    let t = Head { raw, fields, first: span(0, 0), second: span(0, 0), third: span(0, 0), minor: 1, status: 0 }
+    let t = Head { raw, seen: all_known(fields), fields, first: span(0, 0), second: span(0, 0), third: span(0, 0), minor: 1, status: 0 }
     for f in t.fields {
         if !is_listed(t, f, announced) || is_listed(t, f, listed) { continue }
-        if is_any(t, f, [
-            "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade", "proxy-authenticate",
-            "transfer-encoding", "content-length", "via", "host",
-        ]) { continue }
+        if f.known & (OWN | PROXY_AUTHENTICATE | HOST) != 0 { continue }
         push_field(t, f, mut out)
     }
 }
