@@ -184,7 +184,7 @@ not see. The options now live as long as the login context.
 
 ### Foreign calls
 
-No Blood `unsafe`. The MIT shim changed by +378 and -190 lines, to 489 lines.
+No Blood `unsafe`. The MIT shim changed by +518 and -191 lines, to 628 lines.
 The previous C and FFI table describes round one. In part A the six Blood
 entry points are setup, begin, login, service, token and free. Setup still
 selects the configuration before threads start. Begin and service are new.
@@ -199,7 +199,7 @@ code drives the MIT step APIs, reads configured KDC entries, uses a bounded
 TCP transfer per packet, reports whether it sent the AS request and proof,
 and preserves the KDC's numeric error. This gives Blood control of the
 second file read, the mark, proof count and ticket replacement. The port
-requires explicit KDC entries and uses no UDP or DNS SRV discovery.
+uses TCP with listed KDCs or DNS SRV discovery.
 
 Three more bindings expose state that the standard library lacks.
 `SSL_version` selects half-close behaviour. `ERR_peek_error` distinguishes
@@ -249,3 +249,34 @@ the test runs. There was no benchmark.
 - `lab trace` with `-known none` accepted all 314 tunnel and 116 breaker
   scenarios on each of seeds 1, 2, 3, 17 and 42. That is 2,150 accepted,
   none rejected, none undecided and no tool errors.
+
+### BREAKER-17 follow-up
+
+The review after the first submission found that moving away from MIT’s
+automatic exchanges had removed discovery for realms without a listed KDC.
+The follow-up took about six minutes to implement and test locally. The
+shim changed by +149 and −10 lines. There are two build and native runner
+changes, a 154-line C test and a 20-line fixture script.
+
+The six Blood calls are unchanged. The C shim now links `libresolv`.
+`profile_get_boolean` reads `dns_lookup_kdc` only if no KDC is listed.
+The default is true. `res_ninit`, `res_nquery` and `res_nclose` handle one
+SRV query. `ns_initparse`, `ns_msg_getflag`, `ns_parserr`, `ns_get16`,
+`ns_name_uncompress` and `res_hnok` parse and validate the answer. DNS
+messages are limited to 65,535 bytes. The record length bounds target
+decoding. The resolver rejects compression loops. `arc4random_uniform`
+draws within each priority. The order lasts only for the attempt so the
+proof can follow the challenge to the same KDC. A monotonic timed join
+cancels a stalled SRV query at the remaining attempt deadline.
+
+`sh tools/check_srv.sh` runs as part of FEAT-AUTH-7.native. It scripts the
+resolver at link time and uses a disposable MIT KDC. Priority 10 refuses
+the connection and priority 20 serves the login and the service ticket.
+The test also checks the two ends of the weighted draw, listed KDCs,
+explicit true and false, the default, an absent realms section, a root
+target, an empty answer, a cut at each byte, looping names and a silent
+resolver. The normal test passes 100 ms of remaining budget. A separate
+run with the full 30 seconds passed under AddressSanitizer and
+UndefinedBehaviorSanitizer. The five wire demands STD-B3.2, FEAT-AUTH-1,
+FEAT-RULE-15, FEAT-TUNNEL-2.wire and FEAT-TLS-3.wire passed on the updated
+binary. The full 2.1 trace and wire totals above refer to the first submission.

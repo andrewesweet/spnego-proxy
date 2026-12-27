@@ -17,10 +17,21 @@ This port uses password mode. `-user`, `-realm` and `-config` are required.
 Without it, the proxy prompts on a terminal at start-up and keeps one copy in
 memory until the process exits.
 
-List the KDCs as `kdc = host[:port]` in each realm of the supplied configuration.
-The proxy uses Kerberos over TCP, with port 88 by default. It does not discover
-KDCs through DNS SRV records or use UDP, a KDC proxy or the platform cache.
-It requests non-renewable TGTs. The first AS request carries no proof. A
+The proxy uses the realm’s `kdc = host[:port]` entries in `krb5.conf` when
+present. These take precedence even if none can be reached. Port 88 is the
+default. With no entries, `dns_lookup_kdc = true` in `[libdefaults]` enables
+a DNS SRV lookup of `_kerberos._tcp.<REALM>`. **Blood defaults to true** when
+the setting is absent. Set it to `false` to disable discovery.
+
+Lower numbered priorities come first. Weight determines the draw among peers
+at the same priority. A target of `.` means no service. An empty or unusable
+answer is a failed attempt. Discovery shares the attempt’s 30-second deadline
+and runs only when the proxy needs a KDC. Kerberos uses TCP. This port does
+not use Kerberos over UDP, a KDC proxy or the platform cache.
+Run `sh tools/check_srv.sh` here for the scripted resolver and local KDC test.
+The Linux build links `libresolv` for DNS queries and record parsing.
+
+The proxy requests non-renewable TGTs. The first AS request carries no proof. A
 password challenge causes a second read of the file just before the single
 proof. The proxy sends no copies to a replica or a primary.
 
