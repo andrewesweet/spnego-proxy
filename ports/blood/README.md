@@ -273,8 +273,8 @@ answer 400 or 301. A `#` after the start of the path or query passes unchanged
 too. A `#` straight after the host gets 400, as do control characters. Only an
 empty path changes. It becomes `/`, except that an OPTIONS without a path stays
 as it is on the way to the upstream proxy, and without a query too becomes `*`
-for a direct target. A debug line shows each octet that is not valid UTF-8 as
-U+FFFD.
+for a direct target. A debug line shows U+FFFD in place of octets that
+are not valid UTF-8.
 
 The proxy reads the answer while it still sends the request. A final 4xx or
 5xx ends the upload at once. The error is passed on with its body and

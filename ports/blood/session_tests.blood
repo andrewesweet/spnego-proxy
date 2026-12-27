@@ -1057,10 +1057,11 @@ fn target_of(before: str, octets: [u8]) -> std.bytes.Bytes {
 
 /// The octets of every kind that a path or query may hold: each one that is
 /// neither a control nor a space, dots, doubled slashes, escapes and lone percent signs.
+/// All but the question mark come before the query and again in it.
 fn odd_octets() -> std.bytes.Bytes {
     let b = target_of("//a/./../%41%7e%2F%zz|%", [])
     for c in 33..=255 {
-        if c != 127 { b.push_byte(c.to_u8()) }
+        if c != 127 && c != 63 { b.push_byte(c.to_u8()) }
     }
     b.push_str("?")
     b.push_bytes(b.clone().view_of())

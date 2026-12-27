@@ -106,6 +106,8 @@ test "request target refusals reject malformed forms and hosts" {
         "GET ://example.com/x HTTP/1.1\r\nHost: x\r\n\r\n",
         "GET http:///path HTTP/1.1\r\nHost: x\r\n\r\n",
         "GET http://user@/path HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET http://:80/path HTTP/1.1\r\nHost: x\r\n\r\n",
+        "TRACE http://user@: HTTP/1.1\r\nHost: x\r\n\r\n",
         "GET http://example.com,evil/path HTTP/1.1\r\nHost: x\r\n\r\n",
         "GET foo HTTP/1.1\r\nHost: x\r\n\r\n",
         "GET *x HTTP/1.1\r\nHost: x\r\n\r\n",

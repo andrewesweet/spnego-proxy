@@ -632,8 +632,12 @@ echo now copies the received line and leaves out those octets.
 | Log lines | Only the debug line `proxy request` shows a target. It is built from the parsed parts, so user information is never in it. Invalid UTF-8 becomes U+FFFD. |
 | `#` | Passes unchanged after the start of the path or query. Straight after the host it gets 400. |
 
+Astra reviewed the change and found an older fault: `http://:80/` passed as an
+absolute target, although HTTP-16 demands a host. It gets 400 now. The review
+also showed that a first version of the test had the high octets in the query only.
+
 Three tests are new. One sends every octet except controls and space, with
 lone percent signs, dots, slashes and `#`, for nine methods on both routes, in
 both forms and with user information. One compares the TRACE echo, one the log line.
 
-No new FFI or C, and nothing changed on the path of a forwarded request.
+No new FFI or C. A forwarded request in absolute form costs one more comparison.
