@@ -44,7 +44,6 @@ type recording struct {
 
 func (r recording) tla() string {
 	var b strings.Builder
-	yes := func(v bool) string { return strings.ToUpper(fmt.Sprint(v)) }
 	fmt.Fprintf(&b, "[far |-> %q, req |-> %q, block |-> %s, nu |-> %d, nd |-> %d, http |-> <<", r.far, r.req, yes(r.block), r.nu, r.nd)
 	for i, h := range r.http {
 		if i > 0 {

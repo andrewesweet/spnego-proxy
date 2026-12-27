@@ -88,6 +88,17 @@ func (r *Record) has(kind, conn string) bool {
 	return false
 }
 
+// between counts the events of a kind from one moment to another.
+func (r *Record) between(kind string, from, to time.Duration) int {
+	n := 0
+	for _, e := range r.Events {
+		if e.Kind == kind && e.T > from && e.T <= to {
+			n++
+		}
+	}
+	return n
+}
+
 func (r *Record) count(kind string) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()

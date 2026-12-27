@@ -35,7 +35,7 @@ type Scenario struct {
 	Seed  uint64 `json:"seed"`
 	Index int    `json:"index"`
 
-	Mode string `json:"mode"` // direct, upstream
+	Mode string `json:"mode"` // direct, upstream, or breaker
 	Link string `json:"link"` // plain, tls12, tls13
 	Off  bool   `json:"off"`  // R and T are off (0)
 	Far  string `json:"far"`  // accept, refuse, ignore, nxdomain; with TLS also badcert, nottls, hang
@@ -46,16 +46,20 @@ type Scenario struct {
 	Split    bool   `json:"split,omitempty"`     // the CONNECT arrives in two pieces
 	EndEarly bool   `json:"end_early,omitempty"` // the client's FIN follows at once
 
-	Steps  []Step `json:"steps"`
-	Limits bool   `json:"limits,omitempty"` // wait for the clocks at the end
-	Block  bool   `json:"block,omitempty"`  // a side stops reading
+	Steps []Step `json:"steps"`
+	// Of the area breaker, whose mode is "breaker".
+	Threshold int    `json:"threshold,omitempty"` // N
+	First     string `json:"first,omitempty"`     // what the password file holds at the start
+
+	Limits bool `json:"limits,omitempty"` // wait for the clocks at the end
+	Block  bool `json:"block,omitempty"`  // a side stops reading
 }
 
 // Step is one act of the environment. It is done when Wait holds and Gap has
 // passed after the step before it.
 type Step struct {
-	Who  string        `json:"who"` // client, far, proxy
-	Op   string        `json:"op"`  // send, fin, rst, pause, resume, reply, rest, body, bodyend, signal
+	Who  string        `json:"who"` // client, far, proxy, file, kdc
+	Op   string        `json:"op"`  // send, fin, rst, pause, resume, reply, rest, body, bodyend, signal, arrive, leave, write, or a kind of KDC message
 	N    int           `json:"n,omitempty"`
 	Arg  string        `json:"arg,omitempty"` // class of the reply
 	Fin  bool          `json:"fin,omitempty"` // the end follows in the same moment
@@ -110,6 +114,7 @@ type Event struct {
 	Off  int64         `json:"off,omitempty"`  // payload bytes of this stream so far
 	Num  int64         `json:"num,omitempty"`  // status, number of the CONNECT, passed bytes of a probe
 	Text string        `json:"text,omitempty"` // raw header section, class, digest
+	ID   string        `json:"id,omitempty"`   // of a message to the KDC, the same if it is sent again
 	T0   time.Duration `json:"t0,omitempty"`   // of several merged writes the last time, of reads the first
 }
 

@@ -9,7 +9,7 @@ import (
 // shrinkAll looks for a shorter scenario for each fault. Every round plays all
 // candidates of all faults at once, each three times, because a race need not
 // show every time, and gives them to TLC together.
-func shrinkAll(ctx context.Context, rig *Rig, opt SuiteOptions, faults []*Fault) error {
+func shrinkAll(ctx context.Context, rig player, opt SuiteOptions, faults []*Fault) error {
 	const maxFaults, rounds, tries = 8, 6, 3
 	const budget = 25 * time.Second
 	started := time.Now()
@@ -77,12 +77,12 @@ func shrinkAll(ctx context.Context, rig *Rig, opt SuiteOptions, faults []*Fault)
 	return nil
 }
 
-func playAndJudge(ctx context.Context, rig *Rig, opt SuiteOptions, list []*Scenario) ([]*Judgement, error) {
+func playAndJudge(ctx context.Context, rig player, opt SuiteOptions, list []*Scenario) ([]*Judgement, error) {
 	recs, err := rig.Run(ctx, list)
 	if err != nil {
 		return nil, err
 	}
-	return Judge(ctx, opt.TLC, recs, opt.LimitF, opt.Known)
+	return opt.judge(ctx, recs)
 }
 
 // same reports whether a run shows this fault and not another one.

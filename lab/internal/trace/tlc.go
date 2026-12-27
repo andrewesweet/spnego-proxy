@@ -83,7 +83,7 @@ func (t *TLC) run(ctx context.Context, module, cfg string, n int) ([]explained, 
 		}
 		if t.Keep != "" {
 			_ = os.MkdirAll(t.Keep, 0o755)
-			_ = os.WriteFile(filepath.Join(t.Keep, fmt.Sprintf("%d-%s", os.Getpid(), name)), []byte(text), 0o600)
+			_ = os.WriteFile(filepath.Join(t.Keep, filepath.Base(dir)+"-"+name), []byte(text), 0o600)
 		}
 	}
 	started := time.Now()
@@ -94,6 +94,9 @@ func (t *TLC) run(ctx context.Context, module, cfg string, n int) ([]explained, 
 	cmd.Dir = dir
 	log, err := cmd.CombinedOutput()
 	out := string(log)
+	if t.Keep != "" {
+		_ = os.WriteFile(filepath.Join(t.Keep, filepath.Base(dir)+"-Run.out"), fmt.Appendf(log, "%v\n", time.Since(started)), 0o600)
+	}
 	states := statesLine.FindStringSubmatch(out)
 	if err != nil || !strings.Contains(out, "Model checking completed. No error has been found.") || states == nil {
 		return nil, fmt.Errorf("TLC did not finish its search: %v\n%s", err, tail(out, 30))

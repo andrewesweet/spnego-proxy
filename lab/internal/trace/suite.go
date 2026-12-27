@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -35,20 +36,21 @@ type SuiteOptions struct {
 
 // SetKnown chooses the known differences by id.
 func (o *SuiteOptions) SetKnown(list string) error {
+	all := slices.Concat(Differences, BreakerDifferences)
 	switch list {
 	case "all":
-		o.Known = Differences
+		o.Known = all
 		return nil
 	case "none", "":
 		o.Known = nil
 		return nil
 	}
 	for _, id := range strings.Split(list, ",") {
-		i := slices.IndexFunc(Differences, func(d Difference) bool { return d.ID == id })
+		i := slices.IndexFunc(all, func(d Difference) bool { return d.ID == id })
 		if i < 0 {
 			return fmt.Errorf("unknown difference %q", id)
 		}
-		o.Known = append(o.Known, Differences[i])
+		o.Known = append(o.Known, all[i])
 	}
 	return nil
 }
@@ -71,6 +73,7 @@ type Report struct {
 
 	order   []string
 	verbose bool
+	long    []lasted
 	shown   []*Judgement // accepted, but asked for alone
 }
 
@@ -85,6 +88,11 @@ type Fault struct {
 	Shrunk int        `json:"shrunk"` // steps that shrinking took away
 
 	key string // the signature
+}
+
+type lasted struct {
+	index int
+	took  time.Duration
 }
 
 // maxUndecided is the share of undecided runs that a run may have.
@@ -103,17 +111,27 @@ func (r *Report) ExitCode() int {
 	return 0
 }
 
+// slowest names the scenarios that took longest, because the run waits for them.
+func (r *Report) slowest() string {
+	var words []string
+	for _, l := range r.long[:min(3, len(r.long))] {
+		words = append(words, fmt.Sprintf("number %d %.1f s", l.index, l.took.Seconds()))
+	}
+	return strings.Join(words, ", ")
+}
+
 func (r *Report) String() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s: %d scenarios, seed %d: %d accepted, %d rejected, %d undecided, %d tool errors\n",
 		r.Area, r.Total, r.Seed, r.Counts[Accepted], r.Counts[Rejected], r.Counts[Undecided], r.Counts[ToolError])
 	fmt.Fprintf(&b, "time: record %.1f s, judge %.1f s, shrink %.1f s; TLC: %d runs, %d states\n",
 		float64(r.Times["record"])/1000, float64(r.Times["judge"])/1000, float64(r.Times["shrink"])/1000, r.TLCRuns, r.Distinct)
+	fmt.Fprintf(&b, "longest scenarios: %s\n", r.slowest())
 	b.WriteString("\nscenarios that reached a state:\n")
 	for _, s := range r.order {
 		fmt.Fprintf(&b, "  %5d  %s\n", r.States[s], s)
 	}
-	for _, d := range Differences {
+	for _, d := range slices.Concat(Differences, BreakerDifferences) {
 		if n := r.KnownIDs[d.ID]; n > 0 {
 			fmt.Fprintf(&b, "\nknown difference %s in %d scenarios: %s, %s\n", d.ID, n, d.Rule, d.Text)
 		}
@@ -155,6 +173,9 @@ func (r *Report) String() string {
 }
 
 func (s *Scenario) describe() string {
+	if s.Mode == "breaker" {
+		return fmt.Sprintf("N = %d, the password file holds: %s", s.Threshold, s.First)
+	}
 	out := s.Mode + " " + s.Link + ", request " + s.Request + ", far side: " + s.Far
 	if s.Off {
 		out += ", R and T off"
@@ -190,7 +211,12 @@ func (j *Judgement) events() string {
 
 // RunSuite plays and judges the scenarios.
 func RunSuite(ctx context.Context, opt SuiteOptions) (*Report, error) {
-	if opt.Area != "tunnel" {
+	generate, states, reached := Generate, States, coverage
+	switch opt.Area {
+	case "tunnel":
+	case "breaker":
+		generate, states, reached = GenerateBreaker, BreakerStates, breakerCoverage
+	default:
 		return nil, fmt.Errorf("unknown area %q", opt.Area)
 	}
 	if opt.Out != "" {
@@ -214,38 +240,46 @@ func RunSuite(ctx context.Context, opt SuiteOptions) (*Report, error) {
 		opt.Shrink = false
 	default:
 		if opt.Count == 0 {
-			opt.Count = 300
+			opt.Count = map[string]int{"tunnel": 300, "breaker": 100}[opt.Area]
 		}
 		for i := range opt.Count {
 			if opt.Only < 0 {
-				list = append(list, Generate(opt.Seed, i, opt.focus()))
+				list = append(list, generate(opt.Seed, i, opt.focus()))
 			}
 		}
 		if opt.Only >= 0 {
 			for range opt.Count {
-				list = append(list, Generate(opt.Seed, opt.Only, opt.focus()))
+				list = append(list, generate(opt.Seed, opt.Only, opt.focus()))
 			}
 		}
 	}
-	rig, err := NewRig(ctx, Options{Bin: opt.Bin, Env: opt.Env, Args: opt.Args, LimitF: opt.LimitF, Jobs: opt.Jobs})
+	rig, err := opt.start(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer rig.Close()
 	r := &Report{Area: opt.Area, Seed: opt.Seed, Total: len(list), Counts: map[string]int{}, KnownIDs: map[string]int{},
-		States: map[string]int{}, Times: map[string]int64{}, order: States, verbose: opt.Verbose}
+		States: map[string]int{}, Times: map[string]int64{}, order: states, verbose: opt.Verbose}
 	started := time.Now()
 	recs, err := rig.Run(ctx, list)
 	r.Times["record"] = time.Since(started).Milliseconds()
 	if err != nil {
 		r.Errors = append(r.Errors, err.Error())
 	}
+	for _, rec := range recs {
+		if rec != nil && len(rec.Events) > 0 {
+			r.long = append(r.long, lasted{rec.Scenario.Index, rec.Events[len(rec.Events)-1].T})
+		}
+	}
+	slices.SortFunc(r.long, func(a, b lasted) int { return cmp.Compare(b.took, a.took) })
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	r.Leaks = rig.Leaks
+	if g, ok := rig.(*Rig); ok {
+		r.Leaks = g.Leaks
+	}
 	started = time.Now()
-	js, err := Judge(ctx, opt.TLC, recs, opt.LimitF, opt.Known)
+	js, err := opt.judge(ctx, recs)
 	r.Times["judge"] = time.Since(started).Milliseconds()
 	if err != nil {
 		r.Errors = append(r.Errors, err.Error())
@@ -258,7 +292,7 @@ func RunSuite(ctx context.Context, opt SuiteOptions) (*Report, error) {
 			r.KnownIDs[k]++
 		}
 		if j.Record != nil && j.Record.Void == "" {
-			for s := range coverage(j.Record) {
+			for s := range reached(j.Record) {
 				r.States[s]++
 			}
 		}
@@ -271,7 +305,11 @@ func RunSuite(ctx context.Context, opt SuiteOptions) (*Report, error) {
 			r.Unsure = append(r.Unsure, j)
 		case ToolError:
 			if len(r.Errors) < 10 { // the first ones say enough
-				r.Errors = append(r.Errors, fmt.Sprintf("scenario %d: %s", i, j.Findings[len(j.Findings)-1].Text))
+				text := fmt.Sprintf("scenario %d: %s", i, j.Findings[len(j.Findings)-1].Text)
+				if opt.Verbose && j.Record != nil {
+					text += "\n" + j.events()
+				}
+				r.Errors = append(r.Errors, text)
 			}
 		case Rejected:
 			key, text := j.signature()
@@ -308,6 +346,27 @@ func RunSuite(ctx context.Context, opt SuiteOptions) (*Report, error) {
 	}
 	r.TLCRuns, r.Distinct = opt.TLC.Runs, opt.TLC.States
 	return r, nil
+}
+
+// player plays scenarios. There is one for each area.
+type player interface {
+	Run(context.Context, []*Scenario) ([]*Record, error)
+	Close()
+}
+
+func (o SuiteOptions) start(ctx context.Context) (player, error) {
+	opt := Options{Bin: o.Bin, Env: o.Env, Args: o.Args, LimitF: o.LimitF, Jobs: o.Jobs}
+	if o.Area == "breaker" {
+		return NewBreakerRig(ctx, opt)
+	}
+	return NewRig(ctx, opt)
+}
+
+func (o SuiteOptions) judge(ctx context.Context, recs []*Record) ([]*Judgement, error) {
+	if o.Area == "breaker" {
+		return JudgeBreaker(ctx, o.TLC, recs, o.Known)
+	}
+	return Judge(ctx, o.TLC, recs, o.LimitF, o.Known)
 }
 
 func (o SuiteOptions) focus() Focus {

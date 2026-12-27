@@ -147,6 +147,9 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 		}
 		groups[key] = append(groups[key], job{i, "", abs})
 		for _, d := range known {
+			if d.change == nil {
+				continue // of the other area
+			}
 			if alt, ok := d.change(r, abs); ok {
 				groups[key] = append(groups[key], job{i, d.ID, alt})
 			}
