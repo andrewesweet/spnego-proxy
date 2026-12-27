@@ -444,45 +444,72 @@ async fn truncated_content_length_upstream_body_never_looks_complete() {
         .expect("upstream task panicked");
 }
 
+/// Once the client sees the head, not even a fault in the first chunk
+/// can replace it. A reset makes a close-delimited HTTP/1.0 body visibly cut.
 #[tokio::test]
-async fn truncated_chunked_upstream_body_never_looks_complete() {
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("bind truncated upstream");
-    let upstream_addr = listener.local_addr().expect("truncated upstream address");
-    let upstream_task = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept proxy connection");
-        let mut wire = Wire::new(stream);
-        let _ = wire.read_head_bytes().await.expect("read request head");
-        wire.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
-            .await
-            .expect("write partial chunked response");
-    });
-    let (tokens, _) = ok_tokens("tok");
-    let proxy = RunningProxy::start(config(upstream_addr, tokens)).await;
-    let mut client = Wire::connect(proxy.addr).await;
-    client
-        .write_all(b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n")
-        .await
-        .expect("send request");
+async fn broken_chunks_after_the_first_final_write_cut_the_response() {
+    for direct in [false, true] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tokens, _) = ok_tokens("tok");
+        let mut cfg = config(addr, tokens);
+        if direct {
+            cfg.noproxy = NoProxy::parse("127.0.0.1");
+        }
+        let proxy = RunningProxy::start(cfg).await;
+        for version in ["1.1", "1.0"] {
+            for (prefix, fault) in [
+                ("", "1\nx\r\n"),
+                ("", "z\r\n"),
+                ("", "1\r\nx!"),
+                ("", "0\n\r\n"),
+                ("", ""),
+                ("", "2\r\nx"),
+                ("1\r\na\r\n", ""),
+                ("1\r\na\r\n", "0\n\r\n"),
+            ] {
+                let mut client = Wire::connect(proxy.addr).await;
+                let request = format!("GET http://{addr}/ HTTP/{version}\r\nHost: {addr}\r\n\r\n");
+                client.write_all(request.as_bytes()).await.unwrap();
+                let (stream, _) = timeout(Duration::from_secs(10), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut server = Wire::new(stream);
+                let request = parse_head(&server.read_head_bytes().await.unwrap());
+                assert_eq!(request.target() == "/", direct);
+                let reply =
+                    format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{prefix}");
+                server.write_all(reply.as_bytes()).await.unwrap();
+                let head = parse_head(&client.read_head_bytes().await.unwrap());
+                assert_eq!(head.status(), 200);
+                let chunked = version == "1.1";
+                assert_eq!(
+                    head.header("Transfer-Encoding"),
+                    chunked.then_some("chunked")
+                );
+                if !prefix.is_empty() {
+                    let first = if chunked { prefix } else { "a" };
+                    assert_eq!(
+                        client.read_exact(first.len()).await.unwrap(),
+                        first.as_bytes()
+                    );
+                }
 
-    let head = parse_head(&client.read_head_bytes().await.expect("read response head"));
-    assert_eq!(head.status(), 200);
-    assert_eq!(head.header("Transfer-Encoding"), Some("chunked"));
-    let (partial, error) = client.read_to_eof().await;
-    assert!(
-        !partial.windows(5).any(|window| window == b"0\r\n\r\n"),
-        "client received a complete chunked body: {:?}",
-        String::from_utf8_lossy(&partial)
-    );
-    assert!(
-        error.is_some(),
-        "proxy closed cleanly after a truncated chunked body"
-    );
-    timeout(Duration::from_secs(10), upstream_task)
-        .await
-        .expect("upstream task timed out")
-        .expect("upstream task panicked");
+                server.write_all(fault.as_bytes()).await.unwrap();
+                drop(server);
+                let (rest, error) = client.read_to_eof().await;
+                let context = format!("HTTP/{version} direct={direct} {prefix:?} then {fault:?}");
+                assert!(!rest.windows(5).any(|w| w == b"0\r\n\r\n"), "{context}");
+                assert!(!rest.windows(5).any(|w| w == b"HTTP/"), "{context}");
+                assert_eq!(
+                    error.map(|e| e.kind()),
+                    Some(std::io::ErrorKind::ConnectionReset),
+                    "{context}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]

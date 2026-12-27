@@ -185,6 +185,11 @@ Client heads require CRLF. Response heads may use LF. A request with both Transf
 and Content-Length gets 400. A terminal TRACE omits fields whose names indicate credentials
 or other sensitive content.
 
+Chunk sizes and chunk data require CRLF on both routes. If the proxy detects a malformed
+chunk while the final response is still buffered, it sends 502 with `http_protocol_error`.
+Once the final response has started, a malformed or truncated chunked body causes a reset.
+The proxy sends neither a second status nor a final chunk.
+
 A local error keeps an HTTP/1.1 client connection open when the proxy is still serving,
 the request was valid and fully consumed, no response has started and the request allows reuse.
 A CONNECT refusal always closes. The proxy chooses the route afresh for each request and

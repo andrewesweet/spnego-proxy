@@ -74,8 +74,9 @@ where
     let (mut client_read, mut client_write) = client.0.halves();
     let (mut server_read, mut server_write) = server.0.halves();
     let patience = Patience::new(terms.response_timeout);
-    // Whether bytes of a final response may have reached the client.
-    let answered = AtomicBool::new(false);
+    // A server can answer before the upload finishes. The final head may
+    // still be buffered when the client stops sending the request.
+    let server_answered = AtomicBool::new(false);
     patience.consumed.store(
         matches!(framing, Framing::None | Framing::Length(0)),
         Ordering::Relaxed,
@@ -102,7 +103,7 @@ where
     let answer = async {
         let mut source = Source::with_patience(&mut server_read, server.1, &patience);
         let head = final_head(&mut source, &mut client_write, &patience, terms).await?;
-        answered.store(true, Ordering::Relaxed);
+        server_answered.store(true, Ordering::Relaxed);
         patience.answer_begins();
         relay_response(head, &mut source, &mut client_write, &patience, terms).await
     };
@@ -119,7 +120,7 @@ where
                     Ok(()) => patience.set(Progress::Sent(Instant::now())),
                     Err(CopyError::Write(_)) => patience.set(Progress::Refused(Instant::now())),
                     // The answer has begun and does not depend on the rest of the request.
-                    Err(_) if answered.load(Ordering::Relaxed) => {
+                    Err(_) if server_answered.load(Ordering::Relaxed) => {
                         patience.set(Progress::Refused(Instant::now()));
                     }
                     Err(CopyError::Malformed) => {
@@ -274,6 +275,12 @@ where
     match copy_body(source, body.framing, &mut out, coding).await {
         Ok(()) => Ok(reusable),
         Err(error @ CopyError::Write(_)) => Err(Failure::ClientGone(error.to_string())),
+        // A bad chunk can arrive with the head. Discard both while they
+        // are still buffered. Reading more (including EOF) flushes them first.
+        Err(error @ CopyError::Malformed) if !out.started() => Err(Failure::Answer(
+            ProxyError::UnparseableResponse,
+            error.to_string(),
+        )),
         Err(error) => Err(Failure::CutShort(error.to_string())),
     }
 }

@@ -186,6 +186,24 @@ async fn a_client_that_breaks_off_its_upload_still_gets_the_whole_answer() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_full_output_buffer_commits_the_head_before_a_bad_chunk_end() {
+    let ((mut client, near), (mut far, server)) = (duplex(64 * 1024), duplex(64 * 1024));
+    // The first data byte forces out the oversized head, even though
+    // the invalid chunk terminator is already in the same input buffer.
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Pad: {}\r\n\r\n1\r\na!",
+        "x".repeat(16 * 1024)
+    );
+    far.write_all(reply.as_bytes()).await.unwrap();
+    let result = post(0, false, near, server).await;
+    assert!(matches!(result, Err(Failure::CutShort(_))), "{result:?}");
+    let mut sent = String::new();
+    client.read_to_string(&mut sent).await.unwrap();
+    assert!(sent.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(!sent.contains("0\r\n\r\n"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_early_answer_that_stalls_is_given_up_on() {
     let ((_client, near), (mut far, server)) = (duplex(4096), duplex(4096));
     far.write_all(b"HTTP/1.1 413 No\r\nContent-Length: 4\r\n\r\n")
