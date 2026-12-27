@@ -425,3 +425,29 @@ With the lab at `f6ed61a` and `LAB_NET` unset, `lab check` passed. All
 234 wire demands and all 17 Linux native checks passed. FEAT-AUTH-10
 needs macOS. These results precede the new v2.3.3 cases. No new FFI
 calls, C or unsafe code. No performance work.
+
+## BREAKER-16 and a 407 on a reused connection, 27 December 2026
+
+The session reported a 407 on every upstream GET to the token task.
+On a reused connection the ticket generation could still match even
+though that GET sent no token. The new two-GET test failed after
+checking the tokenless head and the correct 502. It caught the unexpected
+report. Each request now records whether its writer included a token.
+The session reports a 407 on a plain request only if it sent a token.
+A separate test checks that CONNECT still retries once with a new token.
+
+I compared `a5e2d32` and the repair with a disposable MIT KDC. After a
+200 I sent a second GET and answered it with 407. The counts below
+start after the 200 and end at proxy exit. All six runs gave 502 and
+sent no further AS request.
+
+| Second GET | Token | TGS requests before | TGS requests after |
+| --- | --- | ---: | ---: |
+| Same upstream connection | No | 1 | 0 |
+| Same client after the upstream closed | Yes | 1 | 1 |
+| New client and upstream connection | Yes | 1 | 1 |
+
+At `f6ed61a` the port checks, all 234 wire demands and all 17 Linux
+native checks passed. FEAT-RULE-36 covered refresh on a challenged
+POST and the CONNECT retry. The new tokenless case was not yet in
+the lab. No new FFI calls, C or unsafe code.

@@ -770,6 +770,62 @@ test "CONNECT only allows one decimal zero and no transfer coding" {
     assert (try read_request("${prefix}Content-Length: 000\r\n\r\n")).is_ok()
 }
 
+const CHALLENGE: str = "HTTP/1.1 407 Authentication Required\r\nContent-Length: 0\r\n\r\n"
+
+test "a 407 on a second GET reports only a token sent on that GET" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        for idle in [true, false] {
+            let s = client_says(GET_ONE)
+            forward(mut s, cfg)
+            s.generation = 1
+            assert drain(mut s.server).contains("Proxy-Authorization: Negotiate ")
+            s.server.rx.push_str(OK_ONE)
+            assert s.drive(cfg, false, 0) is .Nothing
+            assert drain(mut s.client).ends_with("one")
+
+            s.client.rx.push_str(GET_TWO)
+            assert s.drive(cfg, false, 1) is .Probe
+            if idle {
+                assert s.reuse(true, cfg, 1) is .Nothing
+            } else {
+                assert s.reuse(false, cfg, 1) is .Token
+                assert s.token_ready(.Ok("second"), cfg, 1) is .Dial(_)
+                connect_server(mut s, cfg)
+            }
+            let sent = drain(mut s.server)
+            assert sent.starts_with("GET http://a.example/2 ")
+            assert sent.contains("Proxy-Authorization:") == !idle
+            s.server.rx.push_str(CHALLENGE)
+            let need = s.drive(cfg, false, 2)
+            let reply = drain(mut s.client)
+            assert reply.starts_with("HTTP/1.1 502 ")
+            assert reply.contains("error=proxy_internal_error; received-status=407")
+            assert s.phase is .Head && !s.server.is_open()
+            if idle { assert need is .Nothing } else { assert need is .Report }
+        }
+    }
+}
+
+test "a 407 on a CONNECT calls for a second token only once" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let s = client_says("CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n")
+        forward(mut s, cfg)
+        assert drain(mut s.server).contains("Proxy-Authorization: Negotiate dG9rZW4=")
+        s.server.rx.push_str(CHALLENGE)
+        assert s.drive(cfg, false, 1) is .Token && s.retrying
+        assert s.client.tx.is_empty()
+        assert s.token_ready(.Ok("second"), cfg, 1) is .Dial(_)
+        connect_server(mut s, cfg)
+        assert drain(mut s.server).contains("Proxy-Authorization: Negotiate second")
+        s.server.rx.push_str(CHALLENGE)
+        assert s.drive(cfg, false, 2) is .Nothing
+        assert drain(mut s.client).starts_with("HTTP/1.1 502 ")
+        assert s.phase is .Closing
+    }
+}
+
 test "a 407 reports the ticket of the failed GET before accepting the next request" {
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
         let cfg = test_config("")
@@ -778,7 +834,7 @@ test "a 407 reports the ticket of the failed GET before accepting the next reque
         s.joined = true
         s.generation = 3
         let _ = drain(mut s.server)
-        s.server.rx.push_str("HTTP/1.1 407 Authentication Required\r\nContent-Length: 0\r\n\r\n")
+        s.server.rx.push_str(CHALLENGE)
         assert s.drive(cfg, false, 1) is .Report
         assert s.joined && s.generation == 3
         assert s.phase is .Head

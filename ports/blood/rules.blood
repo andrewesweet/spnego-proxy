@@ -207,7 +207,8 @@ pub struct Onward {
 
 /// Appends the head of the request to forward. Everything that belongs to the
 /// client's own hop is left out, and the message framing is written afresh.
-pub fn write_request(h: Head, t: Target, how: Onward, mut out: std.bytes.Bytes) {
+/// Returns whether this head carried a token for the upstream proxy.
+pub fn write_request(h: Head, t: Target, how: Onward, mut out: std.bytes.Bytes) -> bool {
     let listed = listed_names(h)
     out.push_bytes(h.bytes(h.first))
     out.push_byte(' ')
@@ -234,10 +235,12 @@ pub fn write_request(h: Head, t: Target, how: Onward, mut out: std.bytes.Bytes) 
         push_joined(h, "X-Forwarded-For", ours, listed, mut out)
         out.push_str("X-Forwarded-Proto: http\r\nX-Forwarded-Host: ${t.host}\r\n")
     }
-    if !how.token.is_empty() { out.push_str("Proxy-Authorization: Negotiate ${how.token}\r\n") }
+    let sent_token = !how.token.is_empty()
+    if sent_token { out.push_str("Proxy-Authorization: Negotiate ${how.token}\r\n") }
     if t.form != .Authority { push_framing(h, how.framing, mut out) }
     if how.close && t.form != .Authority { out.push_str("Connection: close\r\n") }
     out.push_str("\r\n")
+    sent_token
 }
 
 fn push_target(h: Head, t: Target, direct: bool, mut out: std.bytes.Bytes) {

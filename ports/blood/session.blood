@@ -140,6 +140,7 @@ struct Request {
     head: Head
     target: Target
     framing: Framing
+    sent_token: bool = false
 }
 
 /// The request target for a log, without any user name and password.
@@ -780,7 +781,7 @@ fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, st
             attr("upstream_addr", if s.direct { s.bound } else { cfg.upstream })
         ])
     }
-    write_request(r.head, r.target, how, mut s.server.tx)
+    r.sent_token = write_request(r.head, r.target, how, mut s.server.tx)
     s.request = .Some(r)
     s.response = .None
     s.answered = false
@@ -853,17 +854,17 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
         return .Again
     }
     if head.status == 407 && !s.direct {
-        if !s.retrying {
-            if connect {
-                s.retire_server()
-                s.retrying = true
-                s.phase = .Token
-                return .Ask(.Token)
-            }
-            let _ = s.bad_response(.UpstreamRejectedAuth, "upstream answered 407", cfg, now)
-            return .Ask(.Report)
+        if connect && !s.retrying {
+            s.retire_server()
+            s.retrying = true
+            s.phase = .Token
+            return .Ask(.Token)
         }
-        return s.bad_response(.UpstreamRejectedAuth, "upstream answered 407", cfg, now)
+        // A 407 on a reused connection says nothing about the previous token.
+        // Decide before the refusal clears the request.
+        let report = !connect && s.request is .Some(r) && r.sent_token
+        let refused = s.bad_response(.UpstreamRejectedAuth, "upstream answered 407", cfg, now)
+        return if report { .Ask(.Report) } else { refused }
     }
     if connect && head.status >= 200 && head.status < 300 {
         write_tunnel_open(head, cfg.pseudonym, std.sys.Clock.wall(), mut s.client.tx)
