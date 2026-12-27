@@ -130,6 +130,13 @@ func TestLimits(t *testing.T) {
 		{"a byte that comes a little late", direct(sent, arrives(10*ms+Soft+100*ms)), 1200 * ms, Undecided, "TUNNEL-12"},
 		{"a proxy that does nothing with an end", direct(fin), 1500 * ms, Rejected, "TUNNEL-14"},
 		{"a tunnel that outlives T", direct(), LimitT + Hard + 10*ms, Rejected, "TUNNEL-16"},
+		{"a blocked write hidden by reverse traffic", direct(
+			Event{T: 5 * ms, Conn: "p", Kind: EvProbe, Dir: "down", Off: 9, Num: 4}, Event{T: LimitT, Conn: "c", Kind: EvSend, Dir: "up", Off: 1},
+			Event{T: LimitT + ms, Conn: "f1", Kind: EvArr, Dir: "up", Off: 1}, Event{T: LimitT + Hard + 9*ms, Conn: "p", Kind: EvProbe, Dir: "down", Off: 9, Num: 9}),
+			LimitT + Hard + 10*ms, Rejected, "TUNNEL-16"},
+		{"a write that was blocked for less than T", direct(
+			Event{T: 5 * ms, Conn: "p", Kind: EvProbe, Dir: "down", Off: 9, Num: 4}, Event{T: 900 * ms, Conn: "p", Kind: EvProbe, Dir: "down", Off: 9, Num: 9}),
+			950 * ms, Waiting, "TUNNEL-16"},
 		{"no answer at all", upstream(), LimitR + Hard + 10*ms, Rejected, "TUNNEL-6"},
 		{"R in time", silent, LimitR + 5200*ms, Accepted, ""},
 		{"R too early", hasty, LimitR/2 + ms, Rejected, "TUNNEL-6"},
@@ -171,7 +178,7 @@ var histories = []struct {
 		at(6*ms, "c", EvFin, "up", 0), at(7*ms, "f1", EvEnd, "up", 0), at(8*ms, "c", EvEnd, "down", 0))},
 	{"the end before the last bytes", "TUNNEL-14", direct(
 		at(2*ms, "c", EvSend, "up", 5), at(3*ms, "f1", EvArr, "up", 3), at(4*ms, "c", EvFin, "up", 0), at(5*ms, "f1", EvEnd, "up", 0))},
-	{"an end without a cause", "TUNNEL-14", direct(at(5*ms, "f1", EvEnd, "up", 0))},
+	{"an end without a cause", "TUNNEL-16", direct(at(5*ms, "f1", EvEnd, "up", 0))},
 	{"T passes", "", direct(at(LimitT+5*ms, "f1", EvEnd, "up", 0), at(LimitT+5*ms, "c", EvEnd, "down", 0))},
 	{"held bytes after an abort", "", direct(
 		at(2*ms, "c", EvSend, "up", 5), at(3*ms, "c", EvRst, "up", 0), at(4*ms, "f1", EvArr, "up", 5), at(5*ms, "f1", EvEnd, "up", 0))},

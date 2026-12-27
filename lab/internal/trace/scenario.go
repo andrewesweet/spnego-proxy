@@ -15,10 +15,10 @@ import (
 
 // Limits that the lab gives to the proxy by flag, and F, which has no flag.
 const (
-	LimitR = 1 * time.Second // -response-timeout
-	LimitT = 2 * time.Second // -idle-timeout
-	LimitC = 1 * time.Second // -dial-timeout
-	LimitD = 2 * time.Second // -drain-timeout
+	LimitR = 1500 * time.Millisecond // -response-timeout, more than Hard
+	LimitT = 2 * time.Second         // -idle-timeout
+	LimitC = 1 * time.Second         // -dial-timeout
+	LimitD = 2 * time.Second         // -drain-timeout
 )
 
 // Tolerances. What must happen at once is fine up to Soft and a fault after

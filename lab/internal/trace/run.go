@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -299,7 +300,7 @@ func (r *Rig) Run(ctx context.Context, scenarios []*Scenario) ([]*Record, error)
 				errs <- fmt.Errorf("%s: %w", k, err)
 				return
 			}
-			base := descriptors(g.proxy.PID)
+			base := openSockets(g.proxy.PID)
 			quit := make(chan struct{})
 			go g.watch(quit)
 			var each sync.WaitGroup
@@ -328,26 +329,60 @@ func (r *Rig) Run(ctx context.Context, scenarios []*Scenario) ([]*Record, error)
 	return records, errors.Join(all...)
 }
 
-func descriptors(pid int) int {
-	list, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
+// openSockets counts the sockets of a process. Other descriptors say nothing:
+// the Go runtime keeps pipes for splice(2) until the next garbage collection.
+func openSockets(pid int) int {
+	dir := fmt.Sprintf("/proc/%d/fd", pid)
+	list, err := os.ReadDir(dir)
 	if err != nil {
 		return -1
 	}
-	return len(list)
+	n := 0
+	for _, e := range list {
+		if target, _ := os.Readlink(filepath.Join(dir, e.Name())); strings.HasPrefix(target, "socket:") {
+			n++
+		}
+	}
+	return n
+}
+
+// leftSockets counts the TCP sockets of a process by state.
+func leftSockets(pid int) string {
+	names := map[string]string{"01": "established", "04": "FIN-WAIT-1", "05": "FIN-WAIT-2", "07": "closed", "08": "CLOSE-WAIT", "09": "LAST-ACK", "0A": "listening"}
+	states := map[string]string{} // by inode
+	for _, file := range []string{"tcp", "tcp6"} {
+		data, _ := os.ReadFile(fmt.Sprintf("/proc/%d/net/%s", pid, file))
+		for line := range strings.Lines(string(data)) {
+			if f := strings.Fields(line); len(f) > 9 && f[0] != "sl" {
+				states["socket:["+f[9]+"]"] = cmp.Or(names[f[3]], "state "+f[3])
+			}
+		}
+	}
+	list, _ := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
+	count := map[string]int{}
+	for _, e := range list {
+		target, _ := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", pid, e.Name()))
+		if s := states[target]; s != "" {
+			count[s]++
+		} else if strings.HasPrefix(target, "socket:") {
+			count["closed or not TCP"]++
+		}
+	}
+	return strings.TrimPrefix(fmt.Sprint(count), "map")
 }
 
 // leaks looks at the process after all its exchanges are over (TUNNEL-18).
 func (r *Rig) leaks(g *rig, base, exchanges int) {
 	var now int
 	for deadline := time.Now().Add(r.opt.LimitF + Hard); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-		if now = descriptors(g.proxy.PID); now <= base+4 {
+		if now = openSockets(g.proxy.PID); now <= base+4 {
 			break
 		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if now > base+4 && base > 0 {
-		r.Leaks = append(r.Leaks, fmt.Sprintf("TUNNEL-18: %s: %d descriptors before and %d after %d exchanges that are over", g.key, base, now, exchanges))
+		r.Leaks = append(r.Leaks, fmt.Sprintf("TUNNEL-18: %s: %d sockets before and %d after %d exchanges that are over; TCP: %s", g.key, base, now, exchanges, leftSockets(g.proxy.PID)))
 	}
 	if now < 0 && base > 0 {
 		r.Leaks = append(r.Leaks, fmt.Sprintf("%s: the process died: %s", g.key, tail(string(g.proxy.Stderr()), 5)))

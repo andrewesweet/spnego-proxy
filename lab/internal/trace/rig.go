@@ -217,7 +217,8 @@ func (x *exchange) addFar(l *link) *farSide {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if x.sc.Block {
-		_ = l.raw.SetReadBuffer(32 << 10)
+		// The read buffer stays as it is. Made smaller after the handshake, the
+		// kernel would not announce the room that a reader makes.
 		_ = l.raw.SetWriteBuffer(64 << 10)
 	}
 	f := &farSide{x: x, link: l, name: fmt.Sprintf("f%d", len(x.far)+1)}

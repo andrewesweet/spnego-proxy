@@ -543,24 +543,35 @@ func (tl *timeline) idle() []Finding {
 	f.Clock = true
 	out := []Finding{f}
 	for _, dir := range []string{"up", "down"} {
-		var stuck *Event
-		for i, p := range tl.probes {
+		// The longest time in which the proxy held something and passed on nothing.
+		var start, end, from time.Duration
+		passed := int64(-1)
+		over := func(t time.Duration) {
+			if from != 0 && t-from > end-start {
+				start, end = from, t
+			}
+		}
+		for _, p := range tl.probes {
 			if p.Dir != dir {
 				continue
 			}
+			if p.Off > p.Num && p.Num == passed {
+				continue
+			}
+			over(p.T)
+			from, passed = 0, -1
 			if p.Off > p.Num {
-				if stuck == nil || stuck.Num != p.Num {
-					stuck = &tl.probes[i]
-				}
-			} else {
-				stuck = nil
+				from, passed = p.T, p.Num
 			}
 		}
-		to := tl.receiver(dir)
-		if stuck == nil || !tl.paused[to] && tl.resumed[to] < stuck.T+LimitT+Hard {
+		over(earliest(closed, until, tl.now))
+		if start == 0 {
 			continue
 		}
-		f := tl.demand("TUNNEL-16", "a write "+dir+" that is blocked for T closes the tunnel", stuck.T+LimitT, closed, until, 0)
+		f := tl.demand("TUNNEL-16", "a write "+dir+" that is blocked for T closes the tunnel", start+LimitT, closed, until, 0)
+		if f.Verdict != Accepted && end < start+LimitT+Hard && end != earliest(closed, until, tl.now) {
+			continue // the receiver made room again in time
+		}
 		f.Clock = true
 		out = append(out, f)
 	}

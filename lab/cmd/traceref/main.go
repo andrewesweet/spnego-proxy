@@ -255,6 +255,7 @@ func (s *server) serve(c *net.TCPConn) {
 	if s.stopped() {
 		return
 	}
+	go x.readClient()
 	line, fields := split(head)
 	parts := strings.Fields(line)
 	if len(parts) != 3 || parts[0] != "CONNECT" {
@@ -271,7 +272,6 @@ func (s *server) serve(c *net.TCPConn) {
 		x.refuse(403, "http_request_denied", "")
 		return
 	}
-	go x.readClient()
 	x.route(net.JoinHostPort(host, port), parts[1])
 }
 

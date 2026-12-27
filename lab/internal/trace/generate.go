@@ -51,7 +51,7 @@ func Generate(seed uint64, index int, focus Focus) *Scenario {
 		s.Request = classes[g.IntN(len(classes))]
 	case g.chance(6) && s.Link != "plain" && !signal:
 		s.Far = []string{"badcert", "nottls", "hang"}[g.IntN(3)]
-	case g.chance(4) && s.Link == "plain" && !signal:
+	case g.chance(8) && s.Link == "plain" && !signal:
 		s.Far = "refuse"
 		if g.chance(50) {
 			s.Far = "ignore"
@@ -72,7 +72,10 @@ func Generate(seed uint64, index int, focus Focus) *Scenario {
 	if signal {
 		g.signal()
 	}
-	s.Limits = g.chance(12)
+	// Only a clock ends a far side that never answers.
+	if g.chance(12) || s.Far == "ignore" || s.Far == "hang" {
+		s.Limits = true
+	}
 	return s
 }
 
@@ -268,7 +271,7 @@ func (g *generator) refusal(next func(Step)) {
 // tunnel is what both sides do from the agreement on.
 func (g *generator) tunnel(wait string) {
 	from := len(g.s.Steps)
-	if g.chance(18) {
+	if g.chance(25) {
 		g.blocked(wait)
 	} else {
 		for range 1 + g.IntN(6) {
@@ -315,12 +318,15 @@ func (g *generator) blocked(wait string) {
 	act := Step{Who: sender, Op: "rst", Wait: "blocked", Gap: g.gap()}
 	resume := Step{Who: receiver, Op: "resume", Gap: g.gap()}
 	switch n := g.IntN(100); {
-	case n < 35: // the abort comes while the proxy is stuck in a write
+	case n < 40: // the abort comes while the proxy is stuck in a write
 		g.add(act)
-		if g.chance(75) {
+		if g.chance(60) {
 			g.add(resume)
+		} else {
+			// Without R and T only the abort itself can end this.
+			g.s.Off, g.s.Limits = true, true
 		}
-	case n < 50:
+	case n < 52:
 		act.Op = "fin"
 		g.add(act)
 		g.add(resume)
@@ -333,7 +339,7 @@ func (g *generator) blocked(wait string) {
 			g.add(Step{Who: receiver, Op: "send", N: 1 + g.IntN(5000), Wait: "blocked", Gap: g.gap()})
 		}
 		g.add(resume)
-	case n < 80:
+	case n < 75:
 		act.Who = receiver
 		g.add(act)
 	default: // reverse traffic must not hide the blocked write

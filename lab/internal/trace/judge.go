@@ -276,7 +276,12 @@ func unexplained(rec *Record, o output) Finding {
 			rule, why = "TUNNEL-10", "client bytes before the commit, or after a refusal"
 		}
 	case "end", "reset":
-		rule, why = "TUNNEL-14", "an end towards the receiver of "+o.dir+" that nothing explains"
+		rule, why = "TUNNEL-14", "one side has ended its sending, and the proxy ends the other direction too"
+		if !o.eu && !o.ed {
+			rule, why = "TUNNEL-16", "the proxy ends a tunnel that no side has ended, and T has not passed"
+		} else if o.dir == "up" && o.eu || o.dir == "down" && o.ed {
+			why = "the end of sending " + o.dir + " is passed on before the last bytes"
+		}
 		switch {
 		case o.dir == "down" && !open:
 			rule, why = "TUNNEL-8", "the client's connection ends without cause or before the refusal is whole"
@@ -285,6 +290,8 @@ func unexplained(rec *Record, o output) Finding {
 			}
 		case !open:
 			rule, why = "TUNNEL-4", "the connection to the far side ends without cause"
+		case tl.exit != 0 && tl.exit <= o.at && (o.ru || o.rd != 0):
+			rule, why = "TUNNEL-17", "the process ends in the final drain after an abort, before D and before F"
 		case o.ru || o.rd != 0:
 			rule = "TUNNEL-15"
 		case o.s:
@@ -292,6 +299,12 @@ func unexplained(rec *Record, o output) Finding {
 		}
 	case "exit":
 		rule, why = "TUNNEL-17", "the process ends although an exchange goes on and D has not passed"
+		switch {
+		case tl.head != nil && !tl.open():
+			why = "the process ends in the final drain after a refusal, before D and before F"
+		case o.ru || o.rd != 0:
+			why = "the process ends in the final drain after an abort, before D and before F"
+		}
 	}
 	if reply != "" && (o.kind == "ok" || o.kind == "ref") {
 		why += ", after the upstream's answer <" + reply + ">"
