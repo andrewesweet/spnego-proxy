@@ -463,11 +463,8 @@ func TestGokrb5TokenProviderDoesNotReloginDuringAcquisition(t *testing.T) {
 			close(release)
 			select {
 			case err := <-result:
-				if phase == msgtype.KRB_TGS_REQ && err != nil {
-					t.Fatalf("delayed service-ticket acquisition failed: %v", err)
-				}
-				if phase == msgtype.KRB_AS_REQ && err == nil {
-					t.Fatal("expected the expired TGT to fail without a password refresh")
+				if err == nil {
+					t.Fatal("accepted an expired ticket after the delayed reply")
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("GetToken did not complete after releasing the KDC")
@@ -476,10 +473,7 @@ func TestGokrb5TokenProviderDoesNotReloginDuringAcquisition(t *testing.T) {
 				t.Errorf("KDC served %d AS exchanges including foreground refresh, want 1", got)
 			}
 			counts := cb.cb.Counts()
-			if phase == msgtype.KRB_TGS_REQ && counts.TotalSuccesses != 1 {
-				t.Errorf("breaker successes = %d, want 1", counts.TotalSuccesses)
-			}
-			if phase == msgtype.KRB_AS_REQ && counts.TotalFailures != 1 {
+			if counts.TotalFailures != 1 {
 				t.Errorf("breaker failures = %d, want 1", counts.TotalFailures)
 			}
 		})

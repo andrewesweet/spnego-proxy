@@ -279,6 +279,12 @@ tickets) in `[libdefaults]`. If either list contains no supported
 type, the proxy names the setting and exits before reading the
 password or contacting a KDC.
 
+For each new service ticket, the start time must be within
+`clockskew` of the proxy clock. A recent login cannot excuse a
+different service clock. If the reply omits the start time, the
+authentication time applies. The proxy never extends the ticket's
+expiry by the clock tolerance.
+
 ### Password handling
 
 When using password-based authentication (`-user` flag), the proxy builds
