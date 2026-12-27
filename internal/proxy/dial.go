@@ -10,7 +10,15 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 )
+
+// NewTCPDialer lets both address families try within one connection budget.
+// Go starts the fallback timer after DNS. Even a short delay can use up
+// the remaining time. Zero selects 300 ms, so use the shortest positive delay.
+func NewTCPDialer(timeout time.Duration) *net.Dialer {
+	return &net.Dialer{Timeout: timeout, FallbackDelay: time.Nanosecond}
+}
 
 // extractHost returns the host portion of addr, stripping any port suffix.
 // If addr has no port, it is returned unchanged.
@@ -65,7 +73,7 @@ func dialUpstream(addr string, tlsCfg UpstreamTLSConfig) (net.Conn, error) {
 func dialUpstreamContext(ctx context.Context, addr string, tlsCfg UpstreamTLSConfig) (net.Conn, error) {
 	dialer := tlsCfg.Dialer
 	if dialer == nil {
-		dialer = &net.Dialer{}
+		dialer = NewTCPDialer(0)
 	}
 	if !tlsCfg.Enabled {
 		return dialer.DialContext(ctx, "tcp", addr)
