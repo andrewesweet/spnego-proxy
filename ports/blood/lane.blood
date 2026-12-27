@@ -619,10 +619,7 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
         return
     }
     let took = hub.take_place()
-    if !took && hub.extra.fetch_add(1, .SeqCst) >= 64 {
-        let _ = hub.extra.fetch_sub(1, .SeqCst)
-        return
-    }
+    if !took && !reserve(hub.extra, 64) { return }
     let outcome = hub.backoff.with { mut b => b.accept(hub.listener, now) }
     if !(outcome is .Client { .. }) {
         if took { l.give_back(hub) } else { hub.free_extra() }
@@ -654,12 +651,19 @@ fn Lane.give_back(l: Lane, hub: Hub) {
     }
 }
 
-fn Hub.take_place(h: Hub) -> bool {
-    let before = h.active.fetch_add(1, .SeqCst)
-    if h.config.max_conns == 0 || before < h.config.max_conns { return true }
-    let _ = h.active.fetch_sub(1, .SeqCst)
+/// A failed reservation must never hide the transition from full to
+/// available from the loop returning a place.
+fn reserve(counter: Atomic<u64>, limit: u64) -> bool {
+    let used = counter.load(.SeqCst)
+    while limit == 0 || used < limit {
+        let (old, taken) = counter.compare_exchange(used, used + 1, .SeqCst, .SeqCst)
+        if taken { return true }
+        used = old
+    }
     false
 }
+
+fn Hub.take_place(h: Hub) -> bool { reserve(h.active, h.config.max_conns) }
 
 fn Hub.free_extra(h: Hub) {
     if h.extra.fetch_sub(1, .SeqCst) == 64 {
