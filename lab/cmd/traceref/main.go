@@ -168,6 +168,7 @@ var faults = map[string]string{
 
 // Variants that -variant can choose, and the freedom that each uses.
 var variants = map[string]string{
+	"buffer-get":   "TUNNEL-4: queues the last 256 KiB of a GET ahead of a pipelined CONNECT answer",
 	"no-ack":       "TUNNEL-15, 16: cannot ask its TCP for acknowledgements, and waits for F",
 	"no-ack-far":   "TUNNEL-15, 16: the same, but only towards the far side",
 	"early-retire": "BREAKER-6: stops to use each ticket at 5/6 of its lifetime",
@@ -572,7 +573,8 @@ type exchange struct {
 	left   chan struct{} // closed when the client has aborted
 
 	// Set only while processing a complete non-CONNECT request.
-	idlePlain        *peer // authenticated upstream, only used by serve
+	pendingGET       string // unread by the client, queued before the next response
+	idlePlain        *peer  // authenticated upstream, only used by serve
 	canReuse         bool
 	reusedAfterError bool
 
@@ -1477,7 +1479,7 @@ func (x *exchange) refuseWith(status int, cause, extra, field, why string) {
 	}
 	msg := fmt.Sprintf("HTTP/1.1 %d Refused\r\nProxy-Status: spnego-proxy%s\r\n%sContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s", status, extra, field, length, body)
 	_ = x.client.raw.SetWriteDeadline(time.Now().Add(limitF))
-	if _, err := io.WriteString(x.client.conn, msg); err != nil {
+	if _, err := io.WriteString(x.client.conn, x.withPendingGET(msg)); err != nil {
 		x.client.reset()
 		return
 	}
@@ -1514,7 +1516,7 @@ func (x *exchange) drainClient() {
 // true if the client's connection stays open, which keep asks for.
 func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[string][]string, keep bool) bool {
 	var b strings.Builder
-	b.WriteString(line + "\r\n")
+	b.WriteString(x.withPendingGET(line) + "\r\n")
 	keep = keep && (len(fields["transfer-encoding"]) > 0 || len(fields["content-length"]) == 1)
 	if !keep {
 		b.WriteString("Connection: close\r\n")
@@ -1565,8 +1567,28 @@ func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[str
 	case chunked:
 		whole = passChunks(br, send)
 	default:
+		const tail = 256 << 10
+		buffer := keep && left > tail && x.s.variant == "buffer-get"
+		if buffer {
+			// Leave most of the queue in the proxy, not in TCP.
+			_ = x.client.raw.SetWriteBuffer(64 << 10)
+		}
 		buf := make([]byte, 16<<10)
 		for left != 0 {
+			if buffer && left <= tail {
+				x.mu.Lock()
+				pipeline := bytes.HasPrefix(x.client.held, []byte("CONNECT ")) && bytes.Contains(x.client.held, []byte("\r\n\r\n"))
+				x.mu.Unlock()
+				if pipeline {
+					rest := make([]byte, left)
+					if _, err := io.ReadFull(br, rest); err == nil {
+						x.pendingGET = string(rest)
+						left = 0
+					}
+					break
+				}
+				buffer = false
+			}
 			n := len(buf)
 			if left > 0 {
 				n = int(min(left, int64(n)))
@@ -1625,8 +1647,20 @@ func passChunks(br *bufio.Reader, send func([]byte) bool) bool {
 	}
 }
 
+// withPendingGET keeps response order for a pipelined CONNECT, including
+// a local error or an upstream refusal. The GET does not count as payload.
+func (x *exchange) withPendingGET(answer string) string {
+	if x.pendingGET == "" {
+		return answer
+	}
+	answer = x.pendingGET + answer
+	x.pendingGET = ""
+	return answer
+}
+
 // tunnel relays both directions until a rule ends it.
 func (x *exchange) tunnel(far *peer, head string) {
+	head = x.withPendingGET(head)
 	if x.s.fault == "extra-up" {
 		_, _ = far.conn.Write([]byte("!"))
 	}

@@ -145,6 +145,32 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 	}
 	opened := time.Now()
 	b := &blockedTunnel{name: "held agreement", taker: &tunnelEnd{c, br}, here: c.LocalAddr().(*net.TCPAddr).Port, there: c.RemoteAddr().(*net.TCPAddr).Port, buffered: int64(br.Buffered() - left), passed: -1, moved: opened, still: opened, sampled: opened, quiet: mode != "clock"}
+	// ready only says the server finished writing. The proxy may still
+	// hold the tail of the GET in user space. Open the window a little at
+	// a time until a line of the agreement has entered TCP. Never read
+	// past the GET, even if the proxy has yet to pass on any of the head.
+	if left > 0 {
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for left > 0 {
+			if err := b.look(); err != nil {
+				return err
+			}
+			if b.takerGone || b.passed >= lineSize {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return notMeasured("drain preceding GET: %w", ctx.Err())
+			case <-time.After(4 * time.Millisecond):
+			}
+			n, err := io.CopyN(io.Discard, br, int64(min(left, 16<<10)))
+			if err != nil {
+				return notMeasured("drain buffered GET: %w", err)
+			}
+			left -= int(n)
+			b.buffered = int64(br.Buffered() - left)
+		}
+	}
 	if mode == "clock" {
 		b.reply = ptStartStream(far.conn)
 	}

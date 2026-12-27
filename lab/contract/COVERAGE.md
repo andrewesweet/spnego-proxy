@@ -2,8 +2,8 @@
 
 The 41 new cases below extend the [v2.3.3 checks](AGREEMENTS.md).
 Counts here are individual cases. A catalogue entry can have several.
-The 22 new cases in the referee table gave 462 expected passes and
-23 expected failures across three runs. None was wrong or unmeasured.
+The first three runs of the 22 new referee cases gave 462 expected passes
+and 23 expected failures. None was wrong or unmeasured.
 The other 19 cases use planted observations in Go tests.
 
 | Rule | Cases | Evidence and control |
@@ -44,13 +44,21 @@ NOT-MEASURED. The deadline case cannot force a particular address order
 or oblige a proxy to spend all of L. The count case observes the two
 Retry-After values at threshold two.
 
-For the smaller head, leave part of a preceding GET in the socket queues.
-Subtract its unread body from the sum of the client receive queue, the
-proxy send queue and the reader buffer. Require evidence of a partial
-write, unacknowledged bytes and a pause in progress. If the whole head
-fits, report NOT-MEASURED. The independent field checks still reject a
-bare 200. The larger trials predate a response head limit. HTTP-1 limits
-requests only.
+For the smaller head, the proxy may still hold part of the preceding
+GET when the server finishes writing the agreement. Subtract the unread
+GET body from the sum of the client receive queue, the proxy send queue
+and the reader buffer. Until at least 8 KiB of the agreement has reached
+TCP, drain the remaining GET in steps of at most 16 KiB for up to three
+seconds. Then stop reading. Require a partial write, unacknowledged bytes
+and a pause in progress. If the whole head fits, report NOT-MEASURED.
+The independent field checks still reject a bare 200. The larger trials
+predate a response head limit. HTTP-1 limits requests only.
+
+The `buffer-get` variant queues about 256 KiB of a GET in the proxy ahead
+of a pipelined CONNECT answer. Stopping at the server's last write left
+224,880 bytes of the GET outside TCP and both cases unmeasured. With the
+extra reads, the reverse and drain cases gave 44 expected passes and two
+expected failures across 24 proxies. None was unmeasured.
 
 ## Linux results
 
@@ -75,6 +83,12 @@ could not provide one. No wildcard listener was opened on the host.
 | Go `863f9cc` | TUNNEL-16 | With T set to three seconds the far side reset 1.43 s after renewed progress and the client reset after 6.43 s with over 3 MiB unacknowledged. |
 | Blood `8a490cf` | TUNNEL-16 | At the same T the far side reset after 1.34 s and the client after 6.35 s with over 3 MiB unacknowledged. |
 | Go `863f9cc` | TUNNEL-21 | Process CPU was 540 ms direct and 550 ms upstream. All tunnels still worked. The limit is less than 100 ms per route. |
+
+After the change to drain the buffered GET, three runs of both smaller
+head cases gave the same results. Rust `a536c43` and Blood `8a490cf`
+passed both each time. Go `7aaa64d` failed both each time. No reverse
+bytes arrived within three seconds and the client socket remained open
+six seconds after the far reset. All 18 verdicts were measured.
 
 ## Remaining gaps for v2.3.5
 

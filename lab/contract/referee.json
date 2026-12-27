@@ -28,6 +28,7 @@
   "not_applicable": {},
   "variants": {
     "": {},
+    "buffer-get": {},
     "dial-first": {},
     "early-retire": {},
     "full-empty": {},
