@@ -55,13 +55,19 @@ pub type Lent = Arc<Mutex<dyn Mint>>;
 pub trait TokenSource {
     fn token(&mut self) -> Result<String, AuthError>;
 
+    /// The budget starts at admission, before local checks and any KDC traffic.
+    fn token_at(&mut self, _start: Instant) -> Result<String, AuthError> {
+        self.token()
+    }
+
     /// Tickets that others may use until this source replaces them.
     fn lend(&self) -> Option<Lent> {
         None
     }
 
     /// A local refusal does not count as an attempt.
-    fn barred(&mut self, _now: Instant) -> Option<AuthError> {
+    /// A due refresh needs a replacement even if the TGT is still usable.
+    fn barred(&mut self, _now: Instant, _due_refresh: bool) -> Option<AuthError> {
         None
     }
 
@@ -70,8 +76,8 @@ pub trait TokenSource {
     }
 
     /// None when a refresh cannot replace anything.
-    fn refresh(&mut self, _challenge: bool) -> Option<Result<String, AuthError>> {
-        Some(self.token())
+    fn refresh(&mut self, _challenge: bool, start: Instant) -> Option<Result<String, AuthError>> {
+        Some(self.token_at(start))
     }
 
     /// When [`TokenSource::check`] next wants to run without a request asking for a token.

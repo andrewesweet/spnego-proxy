@@ -59,7 +59,7 @@ enum Job {
 
 #[derive(Clone)]
 pub struct Tokens {
-    queue: mpsc::Sender<Job>,
+    queue: mpsc::Sender<(Job, Instant)>,
     state: Arc<Mutex<State>>,
 }
 
@@ -124,7 +124,7 @@ impl Tokens {
             } else {
                 Job::Acquire
             };
-            if self.queue.send(job).is_err() {
+            if self.queue.send((job, Instant::now())).is_err() {
                 drop(state);
                 if let Some(reply) = reply {
                     reply(Err(stopped()));
@@ -182,7 +182,7 @@ where
     S: TokenSource,
     F: FnOnce() -> S + Send + 'static,
 {
-    let (sender, requests) = mpsc::channel::<Job>();
+    let (sender, requests) = mpsc::channel::<(Job, Instant)>();
     let state = Arc::new(Mutex::new(State::default()));
     let shared = Arc::clone(&state);
     let runtime = tokio::runtime::Handle::try_current().ok();
@@ -191,13 +191,13 @@ where
         let _on_stop = OnStop(Arc::clone(&shared));
         let mut source = make();
         while let Some(event) = next(&requests, source.next_check()) {
-            let Event::Request(job) = event else {
+            let Event::Request((job, start)) = event else {
                 source.check();
                 continue;
             };
             let result = match job {
-                Job::Acquire => Some(source.token()),
-                Job::Refresh { challenge } => source.refresh(challenge),
+                Job::Acquire => Some(source.token_at(start)),
+                Job::Refresh { challenge } => source.refresh(challenge, start),
             };
             let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
             state.due = source.due();
@@ -243,13 +243,13 @@ where
 }
 
 enum Event {
-    Request(Job),
+    Request((Job, Instant)),
     CheckDue,
 }
 
 /// Waits for a request, or for a check to fall due. `None` means nobody can ask any more.
 #[cfg(not(any(feature = "loom", feature = "shuttle")))]
-fn next(requests: &mpsc::Receiver<Job>, check: Option<Instant>) -> Option<Event> {
+fn next(requests: &mpsc::Receiver<(Job, Instant)>, check: Option<Instant>) -> Option<Event> {
     let Some(due) = check else {
         return requests.recv().ok().map(Event::Request);
     };
@@ -267,6 +267,6 @@ fn next(requests: &mpsc::Receiver<Job>, check: Option<Instant>) -> Option<Event>
 
 /// Model checkers have no clock, so no check ever falls due.
 #[cfg(any(feature = "loom", feature = "shuttle"))]
-fn next(requests: &mpsc::Receiver<Job>, _check: Option<Instant>) -> Option<Event> {
+fn next(requests: &mpsc::Receiver<(Job, Instant)>, _check: Option<Instant>) -> Option<Event> {
     requests.recv().ok().map(Event::Request)
 }

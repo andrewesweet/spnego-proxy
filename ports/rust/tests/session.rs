@@ -1111,7 +1111,7 @@ async fn the_second_connect_uses_the_same_ticket_but_a_new_authenticator() {
         fn lend(&self) -> Option<Lent> {
             Some(Arc::clone(&self.0))
         }
-        fn refresh(&mut self, _: bool) -> Option<Result<String, AuthError>> {
+        fn refresh(&mut self, _: bool, _: Instant) -> Option<Result<String, AuthError>> {
             panic!("a request that already waited must not cause a refresh")
         }
     }
@@ -1231,7 +1231,7 @@ async fn authenticated_keep_alive_skips_due_refresh_and_an_open_breaker() {
         fn due(&self) -> Option<SystemTime> {
             Some(SystemTime::UNIX_EPOCH)
         }
-        fn refresh(&mut self, _: bool) -> Option<Result<String, AuthError>> {
+        fn refresh(&mut self, _: bool, _: Instant) -> Option<Result<String, AuthError>> {
             panic!("reuse must not trigger a refresh")
         }
     }

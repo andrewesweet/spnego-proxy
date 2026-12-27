@@ -53,10 +53,11 @@ pub fn run(options: &Options) -> ExitCode {
     let tries = u32::try_from(options.password_tries).expect("validated");
     let pause = options.password_pause.limit().expect("validated");
     let stop = login.cancellation();
+    let stop_file = stop.clone();
     let guard = runtime.enter();
     let (tokens, worker) = queue::start(move || {
         Breaker::new(
-            PasswordSource::with_limits(login, secret, tries, pause),
+            PasswordSource::with_limits(login, secret, tries, pause).with_stop(stop_file),
             threshold,
             cooldown,
         )
@@ -66,7 +67,7 @@ pub fn run(options: &Options) -> ExitCode {
     let Some(_) = end else {
         return ExitCode::FAILURE;
     };
-    // Cancel the worker's KDC wait while its runtime can still drive timers.
+    // Cancel the worker's file and KDC waits while its runtime can still drive timers.
     stop.cancel();
     if let Err(error) = worker.join() {
         log!(Error, "failed to close the token provider", "error" => error.to_string());

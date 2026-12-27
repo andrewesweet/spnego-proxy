@@ -64,7 +64,7 @@ impl<S: TokenSource> Breaker<S> {
 
     /// Asks the source for a token if the breaker allows it at `now`.
     pub fn token_at(&mut self, now: Instant) -> Result<String, AuthError> {
-        let barred = self.source.barred(now);
+        let barred = self.source.barred(now, false);
         if let State::Open { until } = self.state {
             if now < until {
                 if let Some(error @ AuthError::Credential(_)) = barred {
@@ -77,7 +77,7 @@ impl<S: TokenSource> Breaker<S> {
         if let Some(error) = barred {
             return Err(error);
         }
-        let result = self.source.token();
+        let result = self.source.token_at(now);
         self.finish(now, result)
     }
 
@@ -123,6 +123,10 @@ impl<S: TokenSource> TokenSource for Breaker<S> {
         self.token_at(Instant::now())
     }
 
+    fn token_at(&mut self, now: Instant) -> Result<String, AuthError> {
+        Self::token_at(self, now)
+    }
+
     fn lend(&self) -> Option<Lent> {
         self.source.lend()
     }
@@ -131,15 +135,18 @@ impl<S: TokenSource> TokenSource for Breaker<S> {
         self.source.due()
     }
 
-    fn refresh(&mut self, challenge: bool) -> Option<Result<String, AuthError>> {
-        let now = Instant::now();
+    fn refresh(&mut self, challenge: bool, now: Instant) -> Option<Result<String, AuthError>> {
         if self.refresh_after.is_some_and(|at| now < at)
             || matches!(self.state, State::Open{until} if now < until)
-            || self.source.barred(now).is_some()
         {
             return None;
         }
-        let result = self.source.refresh(challenge)?;
+        // A request can join a refresh if the ticket expires during the
+        // file read. Give it the local refusal without charging the breaker.
+        if let Some(error) = self.source.barred(now, !challenge) {
+            return Some(Err(error));
+        }
+        let result = self.source.refresh(challenge, now)?;
         if matches!(self.state, State::Open { .. }) {
             self.enter(State::HalfOpen, None);
         }

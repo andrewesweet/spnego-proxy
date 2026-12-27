@@ -58,10 +58,11 @@ Needs Rust 1.101.0 (rustup reads `rust-toolchain.toml`), a C compiler, CMake and
 service principal defaults to `HTTP/<proxy-host>` and can be set with `-spn`.
 
 With `-password-file`, the file must not be accessible by group or others (for example mode `0600`),
-must be at most 4096 bytes including any line ending, and has trailing CR/LF stripped. It is
-re-read before each password login and while a rejected password stands. Without `-password-file`,
-the proxy prompts on a terminal at startup. A typed password cannot change and its rejection lasts
-until a restart.
+must be at most 4096 bytes including any line ending, and has trailing CR/LF stripped.
+The proxy reads a regular file again before each password login and while a rejection stands.
+A pipe supplied at start-up, including process substitution, supplies its value once.
+Without `-password-file` the proxy prompts on a terminal. A value from a pipe or terminal
+cannot change and its rejection lasts until a restart.
 
 ## Flags
 
@@ -240,7 +241,11 @@ line. A CONNECT that was never committed, or a client refused without a place, g
 
 Token acquisition runs on one thread, so attempts never overlap. Requests needing a credential join
 the attempt in progress. A failure or success settles every request in it at once. A request never
-waits longer than L = 30 s in an attempt. The proxy holds a service ticket until it is no longer
+waits longer than L = 30 s in an attempt. This includes waiting for the password file.
+One separate thread reads the file. After start-up each read has at most 500 ms, so
+a usable TGT still has time to obtain a service ticket. If the read blocks in the kernel,
+later callers share the wait. The proxy discards a late result before reading afresh.
+Shutdown never joins the file reader. The proxy holds a service ticket until it is no longer
 usable or replaced. A 407 leaves it available while the KDC is down. The proxy requests a
 non-renewable TGT and logs in again at 5/6 of its lifetime while traffic is flowing.
 Only a request triggers KDC traffic. Each new upstream connection gets a fresh
