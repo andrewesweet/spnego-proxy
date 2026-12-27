@@ -215,3 +215,45 @@ fn config(options: &Options, tokens: queue::Tokens) -> Result<Config, (&'static 
         x_forwarded_for: options.x_forwarded_for,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{AuthError, TokenSource};
+
+    struct Unused;
+
+    impl TokenSource for Unused {
+        fn token(&mut self) -> Result<String, AuthError> {
+            panic!("building the session configuration must not request a token")
+        }
+    }
+
+    #[test]
+    fn zero_disables_only_the_named_session_limit() {
+        let (tokens, worker) = queue::start(|| Unused);
+        let limits = |cfg: Config| {
+            [
+                ("dial-timeout", cfg.dialer.timeout),
+                ("keepalive", cfg.dialer.keepalive),
+                ("read-timeout", cfg.read_timeout),
+                ("response-timeout", cfg.response_timeout),
+                ("idle-timeout", cfg.idle_timeout),
+                ("tunnel-setup-timeout", cfg.tunnel_setup_timeout),
+            ]
+        };
+        let defaults = limits(config(&Options::default(), tokens.clone()).unwrap());
+        for (flag, default) in defaults {
+            assert!(default.is_some(), "{flag}");
+            let options = crate::cli::parse([format!("-{flag}"), "0".into()]).unwrap();
+            validate(&options).unwrap();
+            let actual = limits(config(&options, tokens.clone()).unwrap());
+            for ((name, value), (_, original)) in actual.into_iter().zip(defaults) {
+                let expected = if name == flag { None } else { original };
+                assert_eq!(value, expected, "-{flag} 0 changed {name} incorrectly");
+            }
+        }
+        drop(tokens);
+        worker.join().unwrap();
+    }
+}
