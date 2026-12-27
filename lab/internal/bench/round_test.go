@@ -170,3 +170,42 @@ func startupRows() []Row {
 	}
 	return rows
 }
+
+func TestLostPairInExtension(t *testing.T) {
+	// The incomplete p99 would have the smallest p-value in the first
+	// 12 blocks. It must stay in the family at p=1 for the whole round.
+	rows := append(plantedRows(12), startupRows()...)
+	for i := range rows {
+		r := &rows[i]
+		if r.Scenario == "S8" && r.Contestant == "old" && r.Block != 0 {
+			r.Metrics["startup_ms"] = 1.1
+		}
+		if r.Scenario == "S1" && r.Block == 0 {
+			r.Metrics["p50_ms"] = 1
+		}
+	}
+	first := plantedSession(t, rows)
+	delete(rows[0].Metrics, "p99_ms")
+	second := plantedSession(t, rows)
+	cfg := ReportOptions{Metrics: []string{"S1/p99_ms", "S1/p50_ms", "S8/startup_ms"}}
+	out, err := Report([]string{first, second}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "| S1/p99_ms | lower | 23 of 24 | not measured | - | - | - | not measured | not measured |") ||
+		!strings.Contains(out, "S1/p99_ms new/old lost 12 (new)") {
+		t.Errorf("missing p99 pair in the extension: %s", out)
+	}
+	// Eleven improvements and one tie give p=1/1024. Both complete
+	// metrics still get the factor of three, including the lost p99.
+	for _, key := range []string{"S1/p50_ms", "S8/startup_ms"} {
+		line := comparisonLine(t, out, key, "lower")
+		if !strings.Contains(line, "| 12 |") || !strings.Contains(line, "| 0.000976562 | 0.00292969 | yes | see 24 blocks |") {
+			t.Errorf("unexpected gain decision: %s", line)
+		}
+		full := comparisonLine(t, out, key, "lower | 24")
+		if !strings.HasSuffix(full, "| - | - | - | yes |") {
+			t.Errorf("unexpected no-harm decision: %s", full)
+		}
+	}
+}
