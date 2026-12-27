@@ -1286,38 +1286,41 @@ func runTunnelAbort(ctx context.Context, cc *CaseContext, k *env.KDC, direct boo
 			if res.err != nil && !isRuleReset(res.err) && !errors.Is(res.err, io.EOF) {
 				return fmt.Errorf("%s: far side read: %w", label, res.err)
 			}
-			if !bytes.Equal(res.got, payload) {
-				return fmt.Errorf("%s: far side received %s, want the provably received payload %q delivered first",
+			if !bytes.HasPrefix(payload, res.got) {
+				return fmt.Errorf("%s: far side received %s, want a prefix of the provably received payload %q",
 					label, rawSnippet(res.got, 256), string(payload))
 			}
-			if !res.end.IsZero() && res.end.Sub(abortAt) > 3*time.Second {
-				return fmt.Errorf("%s: far-side connection ended %s after the client abort, want soon",
+			if !res.end.IsZero() && res.end.Sub(abortAt) > 6*time.Second {
+				return fmt.Errorf("%s: far-side connection ended %s after the client abort, want within F+1s",
 					label, res.end.Sub(abortAt).Round(time.Millisecond))
 			}
-		case <-time.After(3500 * time.Millisecond):
-			return fmt.Errorf("%s: far-side connection did not end soon after the client reset", label)
+		case <-time.After(6500 * time.Millisecond):
+			return fmt.Errorf("%s: far-side connection did not end within F+1s after the client reset", label)
 		}
 	} else {
-		raw, endErr, timedOut := readAllFrom(conn, br, 4*time.Second)
+		raw, endErr, timedOut := readAllFrom(conn, br, 6*time.Second)
 		endAt := time.Now()
 		if timedOut {
 			return fmt.Errorf("%s: client connection stayed open %s after the far side reset; raw bytes %s",
-				label, 4*time.Second, rawSnippet(raw, 512))
+				label, 6*time.Second, rawSnippet(raw, 512))
+		}
+		if !errors.Is(endErr, io.EOF) && !isRuleReset(endErr) {
+			return fmt.Errorf("%s: client connection ended with %v, want FIN or reset", label, endErr)
 		}
 		select {
 		case res := <-resCh:
 			if res.err != nil {
 				return fmt.Errorf("%s: far side: %w", label, res.err)
 			}
-			if !bytes.Equal(raw, payload) {
-				return fmt.Errorf("%s: client received %s (end %v), want the provably received payload %q delivered first",
+			if !bytes.HasPrefix(payload, raw) {
+				return fmt.Errorf("%s: client received %s (end %v), want a prefix of the provably received payload %q",
 					label, rawSnippet(raw, 512), endErr, string(payload))
 			}
-			if !res.end.IsZero() && endAt.Sub(res.end) > 3*time.Second {
-				return fmt.Errorf("%s: client connection ended %s after the far-side reset, want soon",
+			if !res.end.IsZero() && endAt.Sub(res.end) > 6*time.Second {
+				return fmt.Errorf("%s: client connection ended %s after the far-side reset, want within F+1s",
 					label, endAt.Sub(res.end).Round(time.Millisecond))
 			}
-		case <-time.After(time.Second):
+		case <-time.After(3 * time.Second):
 			return fmt.Errorf("%s: far side did not finish its abort setup", label)
 		}
 	}
@@ -1452,11 +1455,11 @@ func farSideErrorName(token string) bool {
 
 // TUNNEL-17 rule sentences enforced here:
 //   - "Always: after SIGINT or SIGTERM no request is admitted."
-//   - "In the end: a CONNECT admitted before the signal either goes on as if
-//     there were no signal, or is refused with 503. The proxy may choose the
-//     refusal until the commit, also when it has read an agreement."
-//   - "Freedom: A request that is not admitted gets a refusal or a close
-//     without an answer."
+//   - "Always: a CONNECT admitted before the signal goes on until D as if there
+//     were no signal, with its commit, its second try and its limits. The
+//     signal is no cause of a refusal for it."
+//   - "Freedom: A request that is not admitted gets a 503 or a close without an
+//     answer." (No other 4xx.)
 func runRuleTunnel17(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -1465,8 +1468,8 @@ func runRuleTunnel17(ctx context.Context, cc *CaseContext) error {
 	defer k.Stop()
 	var failures []error
 
-	// Part A: a CONNECT admitted before SIGTERM waits upstream. It must
-	// become a tunnel or a 503 after the upstream answers 200.
+	// Part A: a CONNECT demonstrably admitted before SIGTERM (the upstream
+	// received it) waits upstream and must get its 200 before D, never a 503.
 	{
 		label := "signal-while-waiting-upstream"
 		admitted := make(chan struct{}, 1)
@@ -1540,6 +1543,7 @@ func runRuleTunnel17(ctx context.Context, cc *CaseContext) error {
 						failures = append(failures, fmt.Errorf("%s: upstream did not receive the admitted CONNECT", label))
 						goto partB
 					}
+					signalAt := time.Now()
 					if err := p.Signal(syscall.SIGTERM); err != nil {
 						failures = append(failures, fmt.Errorf("%s: signal: %w", label, err))
 					}
@@ -1547,12 +1551,17 @@ func runRuleTunnel17(ctx context.Context, cc *CaseContext) error {
 					close(answerNow)
 					rc := &recordConn{Conn: conn}
 					br := bufio.NewReader(rc)
-					_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+					_ = conn.SetReadDeadline(time.Now().Add(6 * time.Second))
 					resp, rerr := ReadResponseFor(br, true, "CONNECT")
+					answerAt := time.Now()
 					if rerr != nil {
-						failures = append(failures, fmt.Errorf("%s: no tunnel or 503 answer: %v; raw bytes %s",
+						failures = append(failures, fmt.Errorf("%s: admitted CONNECT got no 200 before D: %v; raw bytes %s",
 							label, rerr, rawSnippet(rc.Bytes(), 1024)))
 					} else if resp.StatusCode == 200 {
+						if answerAt.Sub(signalAt) > 5*time.Second+time.Second {
+							failures = append(failures, fmt.Errorf("%s: admitted tunnel 200 arrived %s after the signal, want before D=5s (+1s tolerance)",
+								label, answerAt.Sub(signalAt).Round(time.Millisecond)))
+						}
 						if resp.Joined("Content-Length") != "" || resp.Joined("Transfer-Encoding") != "" {
 							failures = append(failures, fmt.Errorf("%s: tunnel 2xx has framing headers CL=%q TE=%q; raw bytes %s",
 								label, resp.Joined("Content-Length"), resp.Joined("Transfer-Encoding"), rawSnippet(rc.Bytes(), 1024)))
@@ -1576,15 +1585,9 @@ func runRuleTunnel17(ctx context.Context, cc *CaseContext) error {
 								failures = append(failures, fmt.Errorf("%s: upstream tunnel did not receive client data", label))
 							}
 						}
-					} else if resp.StatusCode == 503 {
-						for _, tok := range proxyStatusErrors(resp.Fields) {
-							if farSideErrorName(tok) {
-								failures = append(failures, fmt.Errorf("%s: 503 Proxy-Status names the far side: error=%s", label, tok))
-							}
-						}
 					} else {
-						failures = append(failures, fmt.Errorf("%s: want tunnel 200 or refusal 503, got status %d; raw bytes %s",
-							label, resp.StatusCode, rawSnippet(rc.Bytes(), 1024)))
+						failures = append(failures, fmt.Errorf("%s: admitted CONNECT before SIGTERM must get a 200 tunnel before D, never a refusal; got status %d Proxy-Status %q; raw bytes %s",
+							label, resp.StatusCode, resp.Joined("Proxy-Status"), rawSnippet(rc.Bytes(), 1024)))
 					}
 					_ = conn.Close()
 					_ = p.Stop()
@@ -1731,9 +1734,14 @@ partB:
 							label, which, herr, rawSnippet(rc.Bytes(), 512)))
 						return
 					}
-					if code < 400 {
-						failures = append(failures, fmt.Errorf("%s/%s: CONNECT after signal admitted with status %d; raw bytes %s",
-							label, which, code, rawSnippet(rc.Bytes(), 512)))
+					if code != 503 {
+						if code < 400 {
+							failures = append(failures, fmt.Errorf("%s/%s: CONNECT after signal admitted with status %d; raw bytes %s",
+								label, which, code, rawSnippet(rc.Bytes(), 512)))
+						} else {
+							failures = append(failures, fmt.Errorf("%s/%s: unadmitted CONNECT after signal got status %d, want only 503 or a closed connection (no other 4xx); raw bytes %s",
+								label, which, code, rawSnippet(rc.Bytes(), 512)))
+						}
 					}
 				}
 

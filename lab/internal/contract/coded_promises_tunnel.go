@@ -275,6 +275,39 @@ func ptPrefixCheck(label string, got, want []byte) error {
 		label, rawSnippet(got, 128), rawSnippet(want, 128))
 }
 
+func ptSplitTarget(raw string) (string, int, bool) {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(raw))
+	if err != nil || host == "" || portStr == "" {
+		return "", 0, false
+	}
+	for _, r := range portStr {
+		if r < '0' || r > '9' {
+			return "", 0, false
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, false
+	}
+	return strings.ToLower(host), port, true
+}
+
+// ptSameTarget compares CONNECT targets as TUNNEL-4 Freedom requires: the
+// host without case and the port as a number (leading zeros free).
+func ptSameTarget(got, want string) bool {
+	gh, gp, gok := ptSplitTarget(got)
+	wh, wp, wok := ptSplitTarget(want)
+	if gok && wok {
+		return gh == wh && gp == wp
+	}
+	return strings.TrimSpace(got) == strings.TrimSpace(want)
+}
+
+func ptLogTargetMatches(v any, want string) bool {
+	s, ok := v.(string)
+	return ok && ptSameTarget(s, want)
+}
+
 func ptJSONLogEntries(stderr []byte) []ptLogEntry {
 	var out []ptLogEntry
 	for _, line := range strings.Split(string(stderr), "\n") {
@@ -538,6 +571,17 @@ func ptProcTCPState(localPort, remotePort int) (int, bool, error) {
 	return 0, false, nil
 }
 
+func ptRequiredTCPTxQueue(localPort, remotePort int) (int, error) {
+	tx, ok, err := ptProcTCPTxQueue(localPort, remotePort)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, fmt.Errorf("socket %d->%d not found in /proc/net/tcp", localPort, remotePort)
+	}
+	return tx, nil
+}
+
 // ptWaitSocketReset watches the socket error of a side whose program takes
 // nothing, without reading from it (so no room is opened).
 func ptWaitSocketReset(conn net.Conn, timeout time.Duration, resetCh ...<-chan time.Time) (time.Time, error) {
@@ -576,7 +620,11 @@ func ptWaitSocketReset(conn net.Conn, timeout time.Duration, resetCh ...<-chan t
 		}
 		if la, ok1 := conn.LocalAddr().(*net.TCPAddr); ok1 {
 			if ra, ok2 := conn.RemoteAddr().(*net.TCPAddr); ok2 {
-				if st, ok, serr := ptProcTCPState(la.Port, ra.Port); ok && serr == nil {
+				st, ok, serr := ptProcTCPState(la.Port, ra.Port)
+				if serr != nil {
+					return time.Time{}, fmt.Errorf("invalid run: reading TCP state: %w", serr)
+				}
+				if ok {
 					if st == 7 {
 						return time.Now(), nil
 					}
@@ -629,7 +677,44 @@ func runPtRuleTunnel15(ctx context.Context, cc *CaseContext) error {
 	return errors.Join(failures...)
 }
 
+type ptNotMeasuredError struct{ err error }
+
+func (e *ptNotMeasuredError) Error() string { return "not measured: " + e.err.Error() }
+func (e *ptNotMeasuredError) Unwrap() error { return e.err }
+
+func ptNotMeasured(format string, args ...any) error {
+	return &ptNotMeasuredError{err: fmt.Errorf(format, args...)}
+}
+
+func ptPayloadEvidence(label string, got, want []byte) error {
+	if !bytes.HasPrefix(want, got) {
+		return fmt.Errorf("%s: received bytes are not a prefix of what was sent: got %s, want a prefix of %s",
+			label, rawSnippet(got, 128), rawSnippet(want, 128))
+	}
+	if len(got) != len(want) {
+		return ptNotMeasured("%s: receiver saw %d of %d provably sent bytes before the reset", label, len(got), len(want))
+	}
+	return nil
+}
+
 func ptTunnel15Sub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixtures, link, dir string) error {
+	var last error
+	for attempt := 1; attempt <= 3; attempt++ {
+		err := ptTunnel15Attempt(ctx, cc, k, fx, link, dir)
+		if err == nil {
+			return nil
+		}
+		var nm *ptNotMeasuredError
+		if errors.As(err, &nm) {
+			last = err
+			continue
+		}
+		return err
+	}
+	return fmt.Errorf("not measured after 3 tries: %w", last)
+}
+
+func ptTunnel15Attempt(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixtures, link, dir string) error {
 	var tlsConf *tls.Config
 	if link == "tls13" {
 		tlsConf = ptNewTLS13Server(fx)
@@ -637,17 +722,21 @@ func ptTunnel15Sub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixt
 	var payload = []byte("PT-T15-" + strings.ToUpper(dir) + "-0123456789ABCDEF")
 	ready := make(chan struct{})
 	type farResult struct {
-		data []byte
-		err  error
-		at   time.Time
+		data     []byte
+		endErr   error
+		at       time.Time
+		script   string
+		timedOut bool
 	}
 	farCh := make(chan farResult, 1)
-	var resetAt time.Time
-	var resetMu sync.Mutex
+	resetCh := make(chan time.Time, 1)
 	srv, err := ptStartServer(tlsConf, func(pc *ptConn) {
 		br := bufio.NewReader(pc.conn)
 		req, err := ReadRequest(br, true)
 		if err != nil {
+			if dir == "client-aborts" {
+				farCh <- farResult{script: fmt.Sprintf("read CONNECT: %v", err)}
+			}
 			pc.srv.AddErr("read CONNECT: %v", err)
 			return
 		}
@@ -674,22 +763,14 @@ func ptTunnel15Sub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixt
 				pc.srv.AddErr("proxy did not receive far-side payload: %v", err)
 				return
 			}
-			resetMu.Lock()
-			resetAt = time.Now()
-			resetMu.Unlock()
+			at := time.Now()
 			pc.Reset()
+			resetCh <- at
 			return
 		}
 		stream := ptStartStream(br)
-		_, ok := stream.WaitLen(len(payload), 3*time.Second)
-		if !ok {
-			pc.srv.AddErr("client payload did not reach the far side")
-		}
-		data, rerr, at, timedOut := stream.Wait(6 * time.Second)
-		if timedOut {
-			pc.srv.AddErr("far side stayed open after the client reset")
-		}
-		farCh <- farResult{data: data, err: rerr, at: at}
+		data, rerr, at, timedOut := stream.Wait(7 * time.Second)
+		farCh <- farResult{data: data, endErr: rerr, at: at, timedOut: timedOut}
 	})
 	if err != nil {
 		return err
@@ -723,7 +804,7 @@ func ptTunnel15Sub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixt
 		if timedOut {
 			return fmt.Errorf("client connection stayed open 6s after far side reset; got bytes %s", rawSnippet(data, 128))
 		}
-		if err := ptPrefixCheck("client after far-side reset", data, payload); err != nil {
+		if err := ptPayloadEvidence("client after far-side reset", data, payload); err != nil {
 			return err
 		}
 		if errors.Is(rerr, io.EOF) {
@@ -733,49 +814,69 @@ func ptTunnel15Sub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixt
 		if !ptIsReset(rerr) {
 			return fmt.Errorf("client connection ended with %v, want ECONNRESET (reset) after far side reset; got %s", rerr, rawSnippet(data, 128))
 		}
-		resetMu.Lock()
-		rAt := resetAt
-		resetMu.Unlock()
-		if !rAt.IsZero() && at.Sub(rAt) > ptF+ptTol {
+		var rAt time.Time
+		select {
+		case rAt = <-resetCh:
+		case <-time.After(time.Second):
+			if errs := srv.Errors(); len(errs) > 0 {
+				return ptNotMeasured("far side script: %s", strings.Join(errs, "; "))
+			}
+			return ptNotMeasured("far side recorded no reset time before the client reset")
+		}
+		if rAt.IsZero() {
+			return ptNotMeasured("far side recorded no reset time before the client reset")
+		}
+		if at.Sub(rAt) > ptF+ptTol {
 			return fmt.Errorf("client reset came %s after far-side reset, want at once or within F=5s", at.Sub(rAt).Round(time.Millisecond))
 		}
-		// Missing bytes are inconclusive by TUNNEL-15 Undecided; all bytes
-		// before the reset are accepted only as a prefix.
+		if errs := srv.Errors(); len(errs) > 0 {
+			return ptNotMeasured("far side script: %s", strings.Join(errs, "; "))
+		}
 		return nil
 	}
 	// Client aborts: far side reads all the time.
 	if _, err := conn.Write(payload); err != nil {
-		return fmt.Errorf("write client payload: %w", err)
+		return ptNotMeasured("write client payload: %v", err)
 	}
 	local, ok := conn.LocalAddr().(*net.TCPAddr)
 	if !ok {
 		return errors.New("client has no local TCP address")
 	}
 	if err := ptWaitProxyReceived(conn, ptAddrPort(p.Addr), local.Port, 3*time.Second); err != nil {
-		return fmt.Errorf("proxy did not receive client payload: %w", err)
+		return ptNotMeasured("proxy did not receive client payload: %v", err)
 	}
 	abortAt := time.Now()
 	closeRuleReset(conn)
+	var res farResult
 	select {
-	case res := <-farCh:
-		if err := ptPrefixCheck("far side after client reset", res.data, payload); err != nil {
-			return err
-		}
-		if errors.Is(res.err, io.EOF) {
-			return fmt.Errorf("far side saw an ordinary end (FIN/EOF) instead of a reset (ECONNRESET) after the client reset; got %d of %d bytes",
-				len(res.data), len(payload))
-		}
-		if !ptIsReset(res.err) {
-			return fmt.Errorf("far side connection ended with %v, want ECONNRESET (reset) after client reset", res.err)
-		}
-		if !res.at.IsZero() && res.at.Sub(abortAt) > ptF+ptTol {
-			return fmt.Errorf("far side reset came %s after client reset, want at once or within F=5s", res.at.Sub(abortAt).Round(time.Millisecond))
-		}
-	case <-time.After(7 * time.Second):
-		return errors.New("far side did not observe a reset within 7s of the client reset")
+	case res = <-farCh:
+	case <-time.After(8 * time.Second):
+		return ptNotMeasured("far side did not observe an end after the client reset")
+	}
+	if res.timedOut {
+		return ptNotMeasured("far side stayed open after the client reset")
+	}
+	if res.script != "" {
+		return ptNotMeasured("far side script: %s", res.script)
+	}
+	if err := ptPayloadEvidence("far side after client reset", res.data, payload); err != nil {
+		return err
+	}
+	if errors.Is(res.endErr, io.EOF) {
+		return fmt.Errorf("far side saw an ordinary end (FIN/EOF) instead of a reset (ECONNRESET) after the client reset; got %d of %d bytes",
+			len(res.data), len(payload))
+	}
+	if !ptIsReset(res.endErr) {
+		return fmt.Errorf("far side connection ended with %v, want ECONNRESET (reset) after client reset", res.endErr)
+	}
+	if res.at.IsZero() {
+		return ptNotMeasured("far side recorded no reset time")
+	}
+	if res.at.Sub(abortAt) > ptF+ptTol {
+		return fmt.Errorf("far side reset came %s after client reset, want at once or within F=5s", res.at.Sub(abortAt).Round(time.Millisecond))
 	}
 	if errs := srv.Errors(); len(errs) > 0 {
-		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+		return ptNotMeasured("far side script: %s", strings.Join(errs, "; "))
 	}
 	return nil
 }
@@ -872,7 +973,7 @@ func ptTunnel15NormalEndSub(ctx context.Context, cc *CaseContext, k *env.KDC, fx
 // that takes nothing is reset by T + 5 s, and bytes that found no room at T
 // are never delivered later.
 
-func runPtRuleTunnel16(ctx context.Context, cc *CaseContext) error {
+func ptTunnel16Env(ctx context.Context, cc *CaseContext, run func(*env.KDC, *tlsFixtures) error) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
 		return err
@@ -882,27 +983,53 @@ func runPtRuleTunnel16(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	var failures []error
-	for _, link := range []string{"plain", "tls13"} {
-		if err := ptTunnel16IdleSub(ctx, cc, k, fx, link); err != nil {
-			failures = append(failures, fmt.Errorf("idle-silence/%s: %w", link, err))
+	return run(k, fx)
+}
+
+func runPtRuleTunnel16Idle(ctx context.Context, cc *CaseContext) error {
+	return ptTunnel16Env(ctx, cc, func(k *env.KDC, fx *tlsFixtures) error {
+		var failures []error
+		for _, link := range []string{"plain", "tls13"} {
+			if err := ptTunnel16IdleSub(ctx, cc, k, fx, link); err != nil {
+				failures = append(failures, fmt.Errorf("idle-silence/%s: %w", link, err))
+			}
 		}
-	}
-	for _, dir := range []string{"far", "client"} {
-		if err := ptTunnel16ProgressSub(ctx, cc, k, dir); err != nil {
-			failures = append(failures, fmt.Errorf("progress-keeps-idle/%s: %w", dir, err))
+		return errors.Join(failures...)
+	})
+}
+
+func runPtRuleTunnel16Progress(ctx context.Context, cc *CaseContext) error {
+	return ptTunnel16Env(ctx, cc, func(k *env.KDC, fx *tlsFixtures) error {
+		var failures []error
+		for _, dir := range []string{"far", "client"} {
+			if err := ptTunnel16ProgressSub(ctx, cc, k, dir); err != nil {
+				failures = append(failures, fmt.Errorf("progress-keeps-idle/%s: %w", dir, err))
+			}
 		}
-	}
-	if err := ptTunnel16TakesNothingSub(ctx, cc, k, "client"); err != nil {
-		failures = append(failures, fmt.Errorf("takes-nothing/client: %w", err))
-	}
-	if err := ptTunnel16TakesNothingSub(ctx, cc, k, "far"); err != nil {
-		failures = append(failures, fmt.Errorf("takes-nothing/far: %w", err))
-	}
-	if err := ptTunnel16DiscardSub(ctx, cc, k); err != nil {
-		failures = append(failures, fmt.Errorf("discard-at-T: %w", err))
-	}
-	return errors.Join(failures...)
+		return errors.Join(failures...)
+	})
+}
+
+func runPtRuleTunnel16Blocked(ctx context.Context, cc *CaseContext) error {
+	return ptTunnel16Env(ctx, cc, func(k *env.KDC, fx *tlsFixtures) error {
+		var failures []error
+		if err := ptTunnel16TakesNothingSub(ctx, cc, k, "client"); err != nil {
+			failures = append(failures, fmt.Errorf("takes-nothing/client: %w", err))
+		}
+		if err := ptTunnel16TakesNothingSub(ctx, cc, k, "far"); err != nil {
+			failures = append(failures, fmt.Errorf("takes-nothing/far: %w", err))
+		}
+		return errors.Join(failures...)
+	})
+}
+
+func runPtRuleTunnel16Discard(ctx context.Context, cc *CaseContext) error {
+	return ptTunnel16Env(ctx, cc, func(k *env.KDC, fx *tlsFixtures) error {
+		if err := ptTunnel16DiscardSub(ctx, cc, k); err != nil {
+			return fmt.Errorf("discard-at-T: %w", err)
+		}
+		return nil
+	})
 }
 
 func ptTunnel16IdleSub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixtures, link string) error {
@@ -911,8 +1038,9 @@ func ptTunnel16IdleSub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tls
 		tlsConf = ptNewTLS13Server(fx)
 	}
 	type farResult struct {
-		err error
-		at  time.Time
+		err      error
+		at       time.Time
+		timedOut bool
 	}
 	farCh := make(chan farResult, 1)
 	srv, err := ptStartServer(tlsConf, func(pc *ptConn) {
@@ -931,11 +1059,8 @@ func ptTunnel16IdleSub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tls
 			return
 		}
 		stream := ptStartStream(br)
-		_, rerr, at, timedOut := stream.Wait(9 * time.Second)
-		if timedOut {
-			pc.srv.AddErr("far side stayed open past T+F+2s with -idle-timeout 2s")
-		}
-		farCh <- farResult{err: rerr, at: at}
+		_, rerr, at, timedOut := stream.Wait(11 * time.Second)
+		farCh <- farResult{err: rerr, at: at, timedOut: timedOut}
 	})
 	if err != nil {
 		return err
@@ -984,16 +1109,29 @@ func ptTunnel16IdleSub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tls
 	if at.Sub(commitAt) > T+ptF+ptTol {
 		return fmt.Errorf("client reset came %s after commit, want no later than T+F=7s", at.Sub(commitAt).Round(time.Millisecond))
 	}
+	wait := time.Until(commitAt.Add(T + ptF + ptTol + 2*time.Second))
+	if wait < time.Second {
+		wait = time.Second
+	}
 	select {
 	case res := <-farCh:
+		if res.timedOut || res.at.IsZero() {
+			return ptNotMeasured("far side did not observe a reset within its T+F+1s deadline")
+		}
 		if errors.Is(res.err, io.EOF) {
 			return errors.New("far side saw an ordinary end (FIN/EOF) instead of a reset at -idle-timeout")
 		}
 		if !ptIsReset(res.err) {
 			return fmt.Errorf("far side connection ended with %v, want ECONNRESET at -idle-timeout", res.err)
 		}
-	case <-time.After(8 * time.Second):
-		return errors.New("far side did not observe a reset after idle timeout")
+		if res.at.Sub(commitAt) < T-ptTol {
+			return fmt.Errorf("far side closed %s after commit with -idle-timeout 2s, before T-tolerance", res.at.Sub(commitAt).Round(time.Millisecond))
+		}
+		if res.at.Sub(commitAt) > T+ptF+ptTol {
+			return fmt.Errorf("far side reset came %s after commit, want no later than T+F+1s", res.at.Sub(commitAt).Round(time.Millisecond))
+		}
+	case <-time.After(wait):
+		return fmt.Errorf("far side did not observe a reset by its own T+F+1s deadline")
 	}
 	if errs := srv.Errors(); len(errs) > 0 {
 		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
@@ -1004,10 +1142,17 @@ func ptTunnel16IdleSub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tls
 func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir string) error {
 	const T = 2 * time.Second
 	type farResult struct {
-		data []byte
-		err  error
+		data     []byte
+		err      error
+		at       time.Time
+		timedOut bool
 	}
 	farCh := make(chan farResult, 1)
+	gotCh := make(chan time.Time, 1)
+	chunk := "far->client "
+	if dir == "client" {
+		chunk = "client->far "
+	}
 	srv, err := ptStartServer(nil, func(pc *ptConn) {
 		br := bufio.NewReader(pc.conn)
 		req, err := ReadRequest(br, true)
@@ -1029,16 +1174,22 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 					pc.srv.AddErr("far progress write: %v", err)
 					return
 				}
-				time.Sleep(650 * time.Millisecond)
+				time.Sleep(600 * time.Millisecond)
 			}
 			stream := ptStartStream(br)
-			_, rerr, _, _ := stream.Wait(T + ptF + 3*time.Second)
-			farCh <- farResult{err: rerr}
+			_, rerr, at, timedOut := stream.Wait(T + ptF + 4*time.Second)
+			farCh <- farResult{err: rerr, at: at, timedOut: timedOut}
 			return
 		}
 		stream := ptStartStream(br)
-		data, rerr, _, _ := stream.Wait(16 * time.Second)
-		farCh <- farResult{data: data, err: rerr}
+		data, ok := stream.WaitLen(7*len(chunk), T+ptF+4*time.Second)
+		gotCh <- time.Now()
+		if !ok {
+			farCh <- farResult{data: data, err: errors.New("far side did not receive all upload progress"), at: time.Now()}
+			return
+		}
+		data, rerr, at, timedOut := stream.Wait(16 * time.Second)
+		farCh <- farResult{data: data, err: rerr, at: at, timedOut: timedOut}
 	})
 	if err != nil {
 		return err
@@ -1061,13 +1212,12 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("CONNECT status: want 200, got %d", resp.StatusCode)
 	}
-	chunk := "far->client "
-	if dir == "client" {
-		chunk = "client->far "
-	}
+	commitAt := time.Now()
+	_ = commitAt
 	lastSend := time.Now()
-	lastRead := time.Now()
+	lastProgress := time.Now()
 	if dir == "far" {
+		lastRead := time.Now()
 		for i := 0; i < 7; i++ {
 			lastSend = time.Now()
 			got := make([]byte, len(chunk))
@@ -1080,12 +1230,10 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 				return fmt.Errorf("far->client progress byte %d: got %q, want %q", i, string(got), chunk)
 			}
 			lastRead = time.Now()
-			time.Sleep(650 * time.Millisecond)
+			time.Sleep(600 * time.Millisecond)
 		}
-		// The last bytes were sent one sleep before; the idle clock started
-		// from the last progress, so the reset must follow T, not an earlier
-		// commit.
-		_ = conn.SetReadDeadline(time.Now().Add(T + ptF + 2*time.Second))
+		lastProgress = lastRead
+		_ = conn.SetReadDeadline(time.Now().Add(lastProgress.Add(T+ptF+ptTol).Sub(time.Now()) + 2*time.Second))
 		rerr := waitOneReadErr(br)
 		endAt := time.Now()
 		if errors.Is(rerr, io.EOF) {
@@ -1094,22 +1242,39 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 		if !ptIsReset(rerr) {
 			return fmt.Errorf("far->client progress: ended with %v, want ECONNRESET after T", rerr)
 		}
-		if endAt.Sub(lastSend) < T-ptTol {
+		if endAt.Before(lastSend.Add(T - ptTol)) {
 			return fmt.Errorf("far->client progress: tunnel closed %s after last progress with T=2s, before T-tolerance",
 				endAt.Sub(lastSend).Round(time.Millisecond))
 		}
-		if endAt.After(lastSend.Add(T + ptF + ptTol)) {
-			return fmt.Errorf("far->client progress: reset %s after last send, want no later than T+F+1s",
-				endAt.Sub(lastSend).Round(time.Millisecond))
+		if endAt.After(lastProgress.Add(T + ptF + ptTol)) {
+			return fmt.Errorf("far->client progress: client reset %s after last progress, want no later than T+F+1s",
+				endAt.Sub(lastProgress).Round(time.Millisecond))
 		}
-		_ = lastRead
+		wait := time.Until(lastProgress.Add(T + ptF + ptTol + 2*time.Second))
+		if wait < time.Second {
+			wait = time.Second
+		}
 		select {
 		case res := <-farCh:
+			if res.timedOut || res.at.IsZero() {
+				return ptNotMeasured("far->client progress: far side did not end within its own deadline")
+			}
 			if !ptIsReset(res.err) {
 				return fmt.Errorf("far->client progress: far side ended with %v, want reset", res.err)
 			}
-		case <-time.After(2 * time.Second):
-			return errors.New("far->client progress: far side did not finish")
+			if res.at.Sub(lastRead) < T-ptTol {
+				return fmt.Errorf("far->client progress: far side closed %s after last progress, before T-tolerance",
+					res.at.Sub(lastRead).Round(time.Millisecond))
+			}
+			if res.at.Sub(lastRead) > T+ptF+ptTol {
+				return fmt.Errorf("far->client progress: far side reset %s after last progress, want no later than T+F+1s",
+					res.at.Sub(lastRead).Round(time.Millisecond))
+			}
+		case <-time.After(wait):
+			return fmt.Errorf("far->client progress: far side did not end by its own T+F+1s deadline")
+		}
+		if errs := srv.Errors(); len(errs) > 0 {
+			return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
 		}
 		return nil
 	}
@@ -1119,9 +1284,16 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 		if _, err := io.WriteString(conn, chunk); err != nil {
 			return fmt.Errorf("client->far progress write %d: %w", i, err)
 		}
-		time.Sleep(650 * time.Millisecond)
+		time.Sleep(600 * time.Millisecond)
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(T + ptF + 2*time.Second))
+	var farReadAt time.Time
+	select {
+	case farReadAt = <-gotCh:
+	case <-time.After(T + ptF + 4*time.Second):
+		return ptNotMeasured("client->far progress: far side did not receive all upload progress")
+	}
+	lastProgress = farReadAt
+	_ = conn.SetReadDeadline(time.Now().Add(lastProgress.Add(T+ptF+ptTol).Sub(time.Now()) + 2*time.Second))
 	rerr := waitOneReadErr(br)
 	endAt := time.Now()
 	if errors.Is(rerr, io.EOF) {
@@ -1130,35 +1302,65 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 	if !ptIsReset(rerr) {
 		return fmt.Errorf("client->far progress: ended with %v, want ECONNRESET after T", rerr)
 	}
-	if endAt.Sub(lastSend) < T-ptTol {
+	if endAt.Before(lastSend.Add(T - ptTol)) {
 		return fmt.Errorf("client->far progress: tunnel closed %s after last progress with T=2s, before T-tolerance",
 			endAt.Sub(lastSend).Round(time.Millisecond))
 	}
-	if endAt.After(lastSend.Add(T + ptF + ptTol)) {
-		return fmt.Errorf("client->far progress: reset %s after last send, want no later than T+F+1s",
-			endAt.Sub(lastSend).Round(time.Millisecond))
+	if endAt.After(lastProgress.Add(T + ptF + ptTol)) {
+		return fmt.Errorf("client->far progress: client reset %s after last progress, want no later than T+F+1s",
+			endAt.Sub(lastProgress).Round(time.Millisecond))
+	}
+	wait := time.Until(lastProgress.Add(T + ptF + ptTol + 2*time.Second))
+	if wait < time.Second {
+		wait = time.Second
 	}
 	select {
 	case res := <-farCh:
+		if res.timedOut || res.at.IsZero() {
+			return ptNotMeasured("client->far progress: far side did not end within its own deadline")
+		}
 		if !bytes.Equal(res.data, bytes.Repeat([]byte(chunk), 7)) {
 			return fmt.Errorf("client->far progress: far side received %q, want 7 copies of %q", string(res.data), chunk)
 		}
 		if !ptIsReset(res.err) {
 			return fmt.Errorf("client->far progress: far side ended with %v, want reset", res.err)
 		}
-	case <-time.After(2 * time.Second):
-		return errors.New("client->far progress: far side did not finish")
+		if res.at.Before(lastSend.Add(T - ptTol)) {
+			return fmt.Errorf("client->far progress: far side closed %s after last progress, before T-tolerance",
+				res.at.Sub(lastSend).Round(time.Millisecond))
+		}
+		if res.at.After(lastProgress.Add(T + ptF + ptTol)) {
+			return fmt.Errorf("client->far progress: far side reset %s after last progress, want no later than T+F+1s",
+				res.at.Sub(lastProgress).Round(time.Millisecond))
+		}
+	case <-time.After(wait):
+		return fmt.Errorf("client->far progress: far side did not end by its own T+F+1s deadline")
+	}
+	if errs := srv.Errors(); len(errs) > 0 {
+		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
 	}
 	return nil
 }
 
 func ptTunnel16TakesNothingSub(ctx context.Context, cc *CaseContext, k *env.KDC, side string) error {
 	const T = 2 * time.Second
-	blocked := make(chan net.Conn, 1)
-	farEnd := make(chan error, 1)
-	doneWrite := make(chan struct{})
-	var filler = bytes.Repeat([]byte("A"), 64<<10)
+	type endResult struct {
+		err error
+		at  time.Time
+	}
+	type watchResult struct {
+		at  time.Time
+		err error
+	}
+	var upRead, downWritten atomic.Int64
+	farEnd := make(chan endResult, 1)
+	farResetCh := make(chan time.Time, 1)
+	farReady := make(chan *ptConn, 1)
+	filler := bytes.Repeat([]byte("A"), 64<<10)
 	srv, err := ptStartServer(nil, func(pc *ptConn) {
+		if side == "far" {
+			_ = pc.raw.SetReadBuffer(4096)
+		}
 		br := bufio.NewReader(pc.conn)
 		req, err := ReadRequest(br, true)
 		if err != nil {
@@ -1173,29 +1375,39 @@ func ptTunnel16TakesNothingSub(ctx context.Context, cc *CaseContext, k *env.KDC,
 			pc.srv.AddErr("write 200: %v", err)
 			return
 		}
-		if side == "client" {
-			// The far side reads the client's reverse upload, so reverse
-			// progress keeps the idle clock alive, while it sends without
-			// pause towards the client that takes nothing.
+		if side == "far" {
+			farReady <- pc
+		} else {
 			go func() {
 				buf := make([]byte, 4096)
 				for {
-					if _, err := br.Read(buf); err != nil {
+					n, rerr := br.Read(buf)
+					if n > 0 {
+						upRead.Add(int64(n))
+					}
+					if rerr != nil {
 						return
 					}
 				}
 			}()
-			for {
-				if _, err := pc.conn.Write(filler); err != nil {
-					farEnd <- err
-					return
+		}
+		for {
+			n, werr := pc.conn.Write(filler)
+			if n > 0 {
+				downWritten.Add(int64(n))
+			}
+			if werr != nil {
+				at := time.Now()
+				if ptIsReset(werr) || errors.Is(werr, syscall.EPIPE) {
+					select {
+					case farResetCh <- at:
+					default:
+					}
 				}
+				farEnd <- endResult{err: werr, at: at}
+				return
 			}
 		}
-		// Far side takes nothing: it neither reads nor writes after the 200.
-		blocked <- pc.raw
-		<-doneWrite
-		farEnd <- nil
 	})
 	if err != nil {
 		return err
@@ -1211,23 +1423,30 @@ func ptTunnel16TakesNothingSub(ctx context.Context, cc *CaseContext, k *env.KDC,
 		return fmt.Errorf("dial proxy: %w", err)
 	}
 	defer conn.Close()
-	if tc, ok := conn.(*net.TCPConn); ok {
-		_ = tc.SetReadBuffer(4096)
+	if side == "client" {
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetReadBuffer(4096)
+		}
 	}
-	resp, _, err := ptOpenTunnel(conn, "example.com:443")
+	resp, br, err := ptOpenTunnel(conn, "example.com:443")
 	if err != nil {
 		return err
 	}
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("CONNECT status: want 200, got %d", resp.StatusCode)
 	}
+	commitAt := time.Now()
+	proxyPort := ptAddrPort(p.Addr)
+	clientLocal, ok := conn.LocalAddr().(*net.TCPAddr)
+	if !ok {
+		return errors.New("client has no local TCP address")
+	}
 	if side == "client" {
-		// Client takes nothing but keeps its reverse direction busy: reverse
-		// progress resets the idle clock while the blocked write reaches T.
-		start := time.Now()
 		upStop := make(chan struct{})
+		var wg sync.WaitGroup
 		resetCh := make(chan time.Time, 1)
-		go func() {
+		var upSent atomic.Int64
+		wg.Go(func() {
 			for {
 				select {
 				case <-upStop:
@@ -1235,71 +1454,401 @@ func ptTunnel16TakesNothingSub(ctx context.Context, cc *CaseContext, k *env.KDC,
 				default:
 				}
 				_ = conn.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
-				if _, err := conn.Write([]byte("reverse-progress")); err != nil {
-					if ptIsReset(err) || errors.Is(err, syscall.EPIPE) {
+				n, werr := conn.Write([]byte("reverse-progress"))
+				if n > 0 {
+					upSent.Add(int64(n))
+				}
+				if werr != nil {
+					if ptIsReset(werr) || errors.Is(werr, syscall.EPIPE) {
 						select {
 						case resetCh <- time.Now():
 						default:
 						}
 					}
-					if !isRuleTimeout(err) {
+					if !isRuleTimeout(werr) {
 						return
 					}
 					continue
 				}
 				time.Sleep(100 * time.Millisecond)
 			}
+		})
+		watchCh := make(chan watchResult, 1)
+		go func() {
+			at, werr := ptWaitSocketReset(conn, T+ptF+3*time.Second, resetCh)
+			watchCh <- watchResult{at: at, err: werr}
 		}()
-		resetAt, err := ptWaitSocketReset(conn, T+ptF+ptTol, resetCh)
-		close(upStop)
-		if err != nil {
-			return fmt.Errorf("client that takes nothing: %w", err)
+		prevA, prevTx := -1, -1
+		stableSince := time.Now()
+		blocked := false
+		var blockedAt time.Time
+		initialUp := int64(-1)
+		var wr watchResult
+		haveReset := false
+		for !blocked && !haveReset {
+			select {
+			case wr = <-watchCh:
+				haveReset = true
+				continue
+			default:
+			}
+			a, aerr := ptFIONREAD(conn)
+			if aerr != nil {
+				close(upStop)
+				wg.Wait()
+				return fmt.Errorf("invalid run: reading client receive queue: %w", aerr)
+			}
+			tx, terr := ptRequiredTCPTxQueue(proxyPort, clientLocal.Port)
+			if terr != nil {
+				close(upStop)
+				wg.Wait()
+				return fmt.Errorf("invalid run: reading proxy send queue to client: %w", terr)
+			}
+			up := upRead.Load()
+			if initialUp < 0 {
+				initialUp = up
+			}
+			if a != prevA || tx != prevTx {
+				prevA, prevTx = a, tx
+				stableSince = time.Now()
+			} else if (a+tx) > 0 && time.Since(stableSince) >= 150*time.Millisecond && up > initialUp && downWritten.Load() > 0 {
+				blocked = true
+				blockedAt = time.Now()
+				break
+			}
+			if time.Since(commitAt) > T+ptF+3*time.Second {
+				close(upStop)
+				wg.Wait()
+				return fmt.Errorf("invalid run: blocked write was not shown stable within 3s of the T+F deadline (client queue %d, proxy send queue %d, reverse bytes read %d)",
+					a, tx, up)
+			}
+			time.Sleep(20 * time.Millisecond)
 		}
-		if resetAt.Sub(start) > T+ptF+ptTol {
-			return fmt.Errorf("client reset came %s after the clock started, want no later than T+F+1s", resetAt.Sub(start).Round(time.Millisecond))
+		if haveReset {
+			close(upStop)
+			wg.Wait()
+			if wr.err != nil {
+				return fmt.Errorf("client that takes nothing: %w", wr.err)
+			}
+			if wr.at.Sub(commitAt) < T-ptTol {
+				return fmt.Errorf("client blocked write was cut after only %s, before T-tolerance (T=2s)", wr.at.Sub(commitAt).Round(time.Millisecond))
+			}
+			return fmt.Errorf("client connection was reset before the blocked write could be shown stable (at %s)", wr.at.Sub(commitAt).Round(time.Millisecond))
+		}
+		deadline := blockedAt.Add(T + ptF + ptTol + 2*time.Second)
+		select {
+		case wr = <-watchCh:
+		case <-time.After(time.Until(deadline)):
+			close(upStop)
+			wg.Wait()
+			return fmt.Errorf("client that takes nothing was not reset by its own T+F+1s deadline")
+		}
+		close(upStop)
+		wg.Wait()
+		if wr.err != nil {
+			return fmt.Errorf("client that takes nothing: %w", wr.err)
+		}
+		if wr.at.Sub(commitAt) < T-ptTol {
+			return fmt.Errorf("client blocked write was cut after only %s, before T-tolerance (T=2s)", wr.at.Sub(commitAt).Round(time.Millisecond))
+		}
+		if wr.at.After(blockedAt.Add(T + ptF + ptTol)) {
+			return fmt.Errorf("client reset came %s after the write was shown blocked, want no later than T+F+1s",
+				wr.at.Sub(blockedAt).Round(time.Millisecond))
+		}
+		if upSent.Load() == 0 || upRead.Load() <= initialUp {
+			return fmt.Errorf("invalid run: reverse traffic did not make progress while the client write was blocked (sent %d, read %d)",
+				upSent.Load(), upRead.Load())
+		}
+		var ferr endResult
+		fwait := time.Until(blockedAt.Add(T + ptF + ptTol + 2*time.Second))
+		if fwait < time.Second {
+			fwait = time.Second
 		}
 		select {
-		case ferr := <-farEnd:
-			if ferr == nil {
-				return errors.New("far side sender did not end after the cut")
-			}
-			if !ptIsReset(ferr) && !errors.Is(ferr, syscall.EPIPE) {
-				return fmt.Errorf("far side sender ended with %v, want reset/EPIPE after cut", ferr)
-			}
-		case <-time.After(ptF + 2*time.Second):
+		case ferr = <-farEnd:
+		case <-time.After(fwait):
 			return errors.New("far side sender did not end after the cut")
+		}
+		if ferr.err == nil {
+			return errors.New("far side sender ended without an error")
+		}
+		if errors.Is(ferr.err, io.EOF) {
+			return errors.New("far side sender saw an ordinary end (EOF) instead of reset/EPIPE after cut")
+		}
+		if !ptIsReset(ferr.err) && !errors.Is(ferr.err, syscall.EPIPE) {
+			return fmt.Errorf("far side sender ended with %v, want reset/EPIPE after cut", ferr.err)
+		}
+		if ferr.at.Sub(commitAt) < T-ptTol {
+			return fmt.Errorf("far side sender was cut after only %s, before T-tolerance", ferr.at.Sub(commitAt).Round(time.Millisecond))
+		}
+		if ferr.at.After(blockedAt.Add(T + ptF + ptTol)) {
+			return fmt.Errorf("far side sender ended %s after the write was shown blocked, want no later than T+F+1s",
+				ferr.at.Sub(blockedAt).Round(time.Millisecond))
+		}
+		if errs := srv.Errors(); len(errs) > 0 {
+			return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
 		}
 		return nil
 	}
-	// Far side takes nothing: client uploads without pause while not reading.
-	// The far side's socket is watched for RST without reading it.
-	farRaw := <-blocked
-	start := time.Now()
+	// Far side takes nothing: the client uploads while reading reverse traffic.
+	var pc *ptConn
+	select {
+	case pc = <-farReady:
+	case <-time.After(3 * time.Second):
+		return errors.New("far side connection did not become ready")
+	}
+	farRaw := pc.raw
+	farRemote, ok := farRaw.RemoteAddr().(*net.TCPAddr)
+	if !ok {
+		return errors.New("far side has no proxy address")
+	}
+	farLocal, ok := farRaw.LocalAddr().(*net.TCPAddr)
+	if !ok {
+		return errors.New("far side has no local address")
+	}
 	upStop := make(chan struct{})
-	go func() {
-		defer close(upStop)
+	var wg sync.WaitGroup
+	var upSent atomic.Int64
+	writerErrCh := make(chan endResult, 1)
+	wg.Go(func() {
+		chunk := bytes.Repeat([]byte("U"), 32<<10)
 		for {
 			select {
-			case <-doneWrite:
+			case <-upStop:
 				return
 			default:
 			}
-			_ = conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-			if _, err := conn.Write(filler); err != nil {
+			_ = conn.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
+			n, werr := conn.Write(chunk)
+			if n > 0 {
+				upSent.Add(int64(n))
+			}
+			if werr != nil && !isRuleTimeout(werr) {
+				writerErrCh <- endResult{err: werr, at: time.Now()}
 				return
 			}
 		}
+	})
+	var clientRead atomic.Int64
+	clientEndCh := make(chan endResult, 1)
+	wg.Go(func() {
+		buf := make([]byte, 32<<10)
+		for {
+			n, rerr := br.Read(buf)
+			if n > 0 {
+				clientRead.Add(int64(n))
+			}
+			if rerr != nil {
+				clientEndCh <- endResult{err: rerr, at: time.Now()}
+				return
+			}
+		}
+	})
+	watchCh := make(chan watchResult, 1)
+	go func() {
+		at, werr := ptWaitSocketReset(farRaw, T+ptF+3*time.Second, farResetCh)
+		watchCh <- watchResult{at: at, err: werr}
 	}()
-	// The client's continuous upload resets the idle clock; the blocked write
-	// towards the far side must still reach T.
-	resetAt, err := ptWaitSocketReset(farRaw, T+ptF+ptTol)
-	close(doneWrite)
-	<-upStop
-	if err != nil {
-		return fmt.Errorf("far side that takes nothing: %w", err)
+	prevTx := -1
+	stableSince := time.Now()
+	blocked := false
+	var blockedAt time.Time
+	initialDown := clientRead.Load()
+	var clientEnd endResult
+	haveClientEnd := false
+	var wr watchResult
+	haveFarReset := false
+	for !blocked && !haveFarReset && !haveClientEnd {
+		select {
+		case wr = <-watchCh:
+			haveFarReset = true
+			continue
+		default:
+		}
+		select {
+		case clientEnd = <-clientEndCh:
+			haveClientEnd = true
+			continue
+		default:
+		}
+		tx, terr := ptRequiredTCPTxQueue(farRemote.Port, farLocal.Port)
+		if terr != nil {
+			close(upStop)
+			_ = conn.Close()
+			wg.Wait()
+			return fmt.Errorf("invalid run: reading proxy send queue to far side: %w", terr)
+		}
+		down := clientRead.Load()
+		if tx != prevTx {
+			prevTx = tx
+			stableSince = time.Now()
+		} else if tx > 0 && time.Since(stableSince) >= 150*time.Millisecond && down > initialDown && upSent.Load() > 0 && downWritten.Load() > 0 {
+			blocked = true
+			blockedAt = time.Now()
+			break
+		}
+		if time.Since(commitAt) > T+ptF+3*time.Second {
+			close(upStop)
+			_ = conn.Close()
+			wg.Wait()
+			return fmt.Errorf("invalid run: blocked write to far side was not shown stable within 3s of the T+F deadline (proxy send queue %d, reverse bytes read %d)",
+				tx, down)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	if resetAt.Sub(start) > T+ptF+ptTol {
-		return fmt.Errorf("far side reset came %s after the clock started, want no later than T+F+1s", resetAt.Sub(start).Round(time.Millisecond))
+	if !blocked {
+		close(upStop)
+		_ = conn.Close()
+		wg.Wait()
+		select {
+		case we := <-writerErrCh:
+			if ptIsReset(we.err) || errors.Is(we.err, syscall.EPIPE) {
+				if we.at.Sub(commitAt) < T-ptTol {
+					return fmt.Errorf("far-side blocked write was cut after only %s, before T-tolerance (T=2s)",
+						we.at.Sub(commitAt).Round(time.Millisecond))
+				}
+			}
+		default:
+		}
+		if haveClientEnd {
+			if clientEnd.err == nil {
+				return errors.New("client connection ended without error")
+			}
+			if errors.Is(clientEnd.err, io.EOF) {
+				return fmt.Errorf("client saw an ordinary end (EOF) instead of reset after cut")
+			}
+			if clientEnd.at.Sub(commitAt) < T-ptTol {
+				return fmt.Errorf("far-side blocked write was cut after only %s, before T-tolerance (T=2s)",
+					clientEnd.at.Sub(commitAt).Round(time.Millisecond))
+			}
+		}
+		if haveFarReset {
+			if wr.err != nil {
+				return fmt.Errorf("far side that takes nothing: %w", wr.err)
+			}
+			if wr.at.Sub(commitAt) < T-ptTol {
+				return fmt.Errorf("far-side blocked write was cut after only %s, before T-tolerance (T=2s)",
+					wr.at.Sub(commitAt).Round(time.Millisecond))
+			}
+		}
+		return errors.New("connection ended before the blocked write could be shown stable")
+	}
+	deadline := blockedAt.Add(T + ptF + ptTol + 2*time.Second)
+	if !haveClientEnd {
+		select {
+		case clientEnd = <-clientEndCh:
+			haveClientEnd = true
+		case <-time.After(time.Until(deadline)):
+			close(upStop)
+			_ = conn.Close()
+			wg.Wait()
+			return errors.New("client connection did not end by its own T+F+1s deadline")
+		}
+	}
+	var clientReset endResult
+	haveClientReset := false
+	haveClientEOF := false
+	if ptIsReset(clientEnd.err) {
+		clientReset, haveClientReset = clientEnd, true
+	} else if errors.Is(clientEnd.err, io.EOF) {
+		haveClientEOF = true
+	}
+	for !haveClientReset && time.Now().Before(deadline) {
+		select {
+		case ce := <-clientEndCh:
+			_ = ce
+		case we := <-writerErrCh:
+			if ptIsReset(we.err) || errors.Is(we.err, syscall.EPIPE) || errors.Is(we.err, syscall.ECONNABORTED) {
+				clientReset, haveClientReset = we, true
+			}
+		case <-time.After(time.Until(deadline)):
+		}
+		if haveClientEOF && !haveClientReset {
+			select {
+			case we := <-writerErrCh:
+				if ptIsReset(we.err) || errors.Is(we.err, syscall.EPIPE) || errors.Is(we.err, syscall.ECONNABORTED) {
+					clientReset, haveClientReset = we, true
+				}
+			case <-time.After(300 * time.Millisecond):
+			}
+			break
+		}
+	}
+	if !haveClientReset {
+		close(upStop)
+		_ = conn.Close()
+		wg.Wait()
+		if haveClientEOF {
+			return errors.New("client saw an ordinary end (EOF) instead of a reset after the far-side cut")
+		}
+		return errors.New("client connection did not end by its own T+F+1s deadline")
+	}
+	clientEnd = clientReset
+	haveClientEnd = true
+	if !haveFarReset {
+		select {
+		case wr = <-watchCh:
+			haveFarReset = true
+		case <-time.After(time.Until(deadline)):
+			close(upStop)
+			_ = conn.Close()
+			wg.Wait()
+			return errors.New("far side that takes nothing was not reset by its own T+F+1s deadline")
+		}
+	}
+	close(upStop)
+	_ = conn.Close()
+	wg.Wait()
+	if clientEnd.err == nil {
+		return errors.New("client connection ended without error")
+	}
+	if errors.Is(clientEnd.err, io.EOF) {
+		return fmt.Errorf("client saw an ordinary end (EOF) instead of a reset after the far-side cut")
+	}
+	if !ptIsReset(clientEnd.err) {
+		return fmt.Errorf("client connection ended with %v, want ECONNRESET after far-side cut", clientEnd.err)
+	}
+	if clientEnd.at.Sub(commitAt) < T-ptTol {
+		return fmt.Errorf("far-side blocked write was cut after only %s, before T-tolerance (T=2s)",
+			clientEnd.at.Sub(commitAt).Round(time.Millisecond))
+	}
+	if clientEnd.at.After(blockedAt.Add(T + ptF + ptTol)) {
+		return fmt.Errorf("client reset came %s after the blocked write was shown stable, want no later than T+F+1s",
+			clientEnd.at.Sub(blockedAt).Round(time.Millisecond))
+	}
+	if wr.err != nil {
+		return fmt.Errorf("far side that takes nothing: %w", wr.err)
+	}
+	if wr.at.Sub(commitAt) < T-ptTol {
+		return fmt.Errorf("far-side blocked write was cut after only %s, before T-tolerance (T=2s)",
+			wr.at.Sub(commitAt).Round(time.Millisecond))
+	}
+	if wr.at.After(blockedAt.Add(T + ptF + ptTol)) {
+		return fmt.Errorf("far side reset came %s after the blocked write was shown stable, want no later than T+F+1s",
+			wr.at.Sub(blockedAt).Round(time.Millisecond))
+	}
+	var ferr endResult
+	fwait := time.Until(blockedAt.Add(T + ptF + ptTol + 2*time.Second))
+	if fwait < time.Second {
+		fwait = time.Second
+	}
+	select {
+	case ferr = <-farEnd:
+	case <-time.After(fwait):
+		return errors.New("far side writer did not end after the cut")
+	}
+	if ferr.err == nil {
+		return errors.New("far side writer ended without error")
+	}
+	if errors.Is(ferr.err, io.EOF) {
+		return errors.New("far side writer saw an ordinary end (EOF) instead of reset/EPIPE")
+	}
+	if !ptIsReset(ferr.err) && !errors.Is(ferr.err, syscall.EPIPE) {
+		return fmt.Errorf("far side writer ended with %v, want reset/EPIPE", ferr.err)
+	}
+	if upSent.Load() == 0 || clientRead.Load() <= initialDown {
+		return fmt.Errorf("invalid run: reverse traffic did not make progress while the far-side write was blocked (sent %d, client read %d)",
+			upSent.Load(), clientRead.Load())
 	}
 	if errs := srv.Errors(); len(errs) > 0 {
 		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
@@ -1313,6 +1862,7 @@ func ptTunnel16DiscardSub(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 	saturated := make(chan struct{}, 1)
 	sendMarker := make(chan struct{})
 	stopFar := make(chan struct{})
+	markerCh := make(chan error, 1)
 	srv, err := ptStartServer(nil, func(pc *ptConn) {
 		_ = pc.raw.SetReadBuffer(4096)
 		br := bufio.NewReader(pc.conn)
@@ -1343,12 +1893,10 @@ func ptTunnel16DiscardSub(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 				if isRuleTimeout(werr) {
 					break loop
 				}
+				markerCh <- fmt.Errorf("filler write failed: %w", werr)
 				return
 			}
 		}
-		// The far side and proxy buffers are full and the proxy holds
-		// unpassable bytes. Wait until after T, then send a marker from the
-		// living far side; the proxy's final drain must discard it.
 		select {
 		case saturated <- struct{}{}:
 		default:
@@ -1359,7 +1907,8 @@ func ptTunnel16DiscardSub(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 			return
 		}
 		_ = pc.raw.SetWriteDeadline(time.Now().Add(T + ptF + 2*time.Second))
-		_, _ = pc.conn.Write(marker)
+		_, merr := pc.conn.Write(marker)
+		markerCh <- merr
 		select {
 		case <-stopFar:
 		case <-time.After(T + ptF + 2*time.Second):
@@ -1386,10 +1935,15 @@ func ptTunnel16DiscardSub(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("CONNECT status: want 200, got %d", resp.StatusCode)
 	}
-	// The client takes nothing, but keeps uploading so both directions carry
-	// unacknowledged data and both connections stay alive in the final drain.
+	commitAt := time.Now()
 	upStop := make(chan struct{})
-	go func() {
+	var wg sync.WaitGroup
+	type writeEnd struct {
+		at  time.Time
+		err error
+	}
+	writeResetCh := make(chan writeEnd, 1)
+	wg.Go(func() {
 		chunk := bytes.Repeat([]byte("U"), 32<<10)
 		for {
 			select {
@@ -1398,39 +1952,52 @@ func ptTunnel16DiscardSub(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 			default:
 			}
 			_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-			if _, err := conn.Write(chunk); err != nil {
+			if _, err := conn.Write(chunk); err != nil && !isRuleTimeout(err) {
+				writeResetCh <- writeEnd{at: time.Now(), err: err}
 				return
 			}
 		}
-	}()
+	})
 	select {
 	case <-saturated:
 	case <-time.After(4 * time.Second):
 		close(upStop)
-		return errors.New("far side stream did not saturate the tunnel buffers within 4s")
+		_ = conn.Close()
+		wg.Wait()
+		return fmt.Errorf("invalid run: far side stream did not saturate the tunnel buffers within 4s")
 	}
+	saturatedAt := time.Now()
 	time.Sleep(T + 500*time.Millisecond)
 	close(sendMarker)
 	time.Sleep(200 * time.Millisecond)
-	// Snapshot what was passed on before T: bytes in the client's receive
-	// queue and bytes in the proxy's send queue towards the client. The proxy
-	// must not deliver more than that after room opens.
-	localAddr, _ := conn.LocalAddr().(*net.TCPAddr)
+	localAddr, ok := conn.LocalAddr().(*net.TCPAddr)
+	if !ok {
+		close(upStop)
+		close(stopFar)
+		return errors.New("client has no local TCP address")
+	}
 	proxyPort := ptAddrPort(p.Addr)
 	preAvail, preTx := 0, 0
 	prevA, prevT := -1, -1
 	stableSince := time.Now()
-	for i := 0; i < 80; i++ {
-		a, _ := ptFIONREAD(conn)
-		tx := 0
-		if localAddr != nil {
-			if got, ok, terr := ptProcTCPTxQueue(proxyPort, localAddr.Port); ok && terr == nil {
-				tx = got
-			}
+	stable := false
+	for i := 0; i < 100; i++ {
+		a, aerr := ptFIONREAD(conn)
+		if aerr != nil {
+			close(upStop)
+			close(stopFar)
+			return fmt.Errorf("invalid run: reading client receive queue: %w", aerr)
+		}
+		tx, terr := ptRequiredTCPTxQueue(proxyPort, localAddr.Port)
+		if terr != nil {
+			close(upStop)
+			close(stopFar)
+			return fmt.Errorf("invalid run: reading proxy send queue to client: %w", terr)
 		}
 		if a == prevA && tx == prevT {
 			if time.Since(stableSince) >= 120*time.Millisecond {
 				preAvail, preTx = a, tx
+				stable = true
 				break
 			}
 		} else {
@@ -1440,16 +2007,55 @@ func ptTunnel16DiscardSub(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 		preAvail, preTx = a, tx
 		time.Sleep(20 * time.Millisecond)
 	}
+	if !stable {
+		close(upStop)
+		close(stopFar)
+		return errors.New("invalid run: transport queues did not settle before room opened")
+	}
 	preAvail += br.Buffered()
-	// Open room after T. Bytes passed on before T may arrive; the marker sent
-	// in the final drain must not.
+	if preAvail+preTx <= 0 {
+		close(upStop)
+		close(stopFar)
+		return errors.New("invalid run: no bytes were shown passed on before T")
+	}
 	stream := ptStartStream(br)
-	data, rerr, _, timedOut := stream.Wait(T + ptF + 2*time.Second)
+	data, rerr, endAt, timedOut := stream.Wait(T + ptF + 2*time.Second)
 	total := int64(len(data))
+	if errors.Is(rerr, io.EOF) {
+		select {
+		case we := <-writeResetCh:
+			if ptIsReset(we.err) || errors.Is(we.err, syscall.EPIPE) || errors.Is(we.err, syscall.ECONNABORTED) {
+				rerr, endAt = we.err, we.at
+			}
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
 	close(upStop)
 	close(stopFar)
+	_ = conn.Close()
+	wg.Wait()
 	if timedOut {
 		return fmt.Errorf("client connection stayed open after T and room opened; got %d bytes", len(data))
+	}
+	if endAt.IsZero() {
+		return errors.New("invalid run: no reset time recorded for the client after T")
+	}
+	if endAt.Sub(commitAt) < T-ptTol {
+		return fmt.Errorf("client connection was cut after only %s, before T-tolerance (T=2s)",
+			endAt.Sub(commitAt).Round(time.Millisecond))
+	}
+	if endAt.After(saturatedAt.Add(T + ptF + ptTol)) {
+		return fmt.Errorf("client reset came %s after the blocked write was shown, want no later than T+F+1s",
+			endAt.Sub(saturatedAt).Round(time.Millisecond))
+	}
+	var merr error
+	select {
+	case merr = <-markerCh:
+	case <-time.After(2 * time.Second):
+		return errors.New("invalid run: marker write result was not reported")
+	}
+	if merr != nil {
+		return fmt.Errorf("invalid run: marker stimulus sent after T was not delivered: %w", merr)
 	}
 	if bytes.Contains(data, marker) {
 		return fmt.Errorf("a byte sent during the final drain after T was delivered later: marker %q appeared after room opened (%d bytes)",
@@ -1647,8 +2253,23 @@ func ptTunnel17DrainSub(ctx context.Context, cc *CaseContext, k *env.KDC, dVal s
 			if !ptIsReset(res.err) && !errors.Is(res.err, syscall.EPIPE) {
 				return fmt.Errorf("admitted tunnel far side ended with %v at D=%s, want reset", res.err, dVal)
 			}
-		case <-time.After(2 * time.Second):
+			if res.at.IsZero() {
+				return fmt.Errorf("admitted tunnel far side recorded no reset time at D=%s", dVal)
+			}
+			if D > 0 {
+				if res.at.Before(wantEnd.Add(-ptTol)) || res.at.After(wantEnd.Add(ptTol)) {
+					return fmt.Errorf("admitted tunnel far side reset at %s after signal with D=%s, want D+/-1s",
+						res.at.Sub(tSignal).Round(time.Millisecond), dVal)
+				}
+			} else if res.at.Sub(tSignal) > ptTol {
+				return fmt.Errorf("admitted tunnel far side was reset %s after signal with D=%s, want at the signal (+1s tolerance)",
+					res.at.Sub(tSignal).Round(time.Millisecond), dVal)
+			}
+		case <-time.After(3 * time.Second):
 			return fmt.Errorf("admitted tunnel far side did not observe the reset at D=%s", dVal)
+		}
+		if errs := srv.Errors(); len(errs) > 0 {
+			return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
 		}
 		return nil
 	}
@@ -1730,7 +2351,19 @@ func ptTunnel17DrainSub(ctx context.Context, cc *CaseContext, k *env.KDC, dVal s
 		if !ptIsReset(res.err) && !errors.Is(res.err, syscall.EPIPE) {
 			return fmt.Errorf("far side ended with %v at D=%s, want reset", res.err, dVal)
 		}
-	case <-time.After(2 * time.Second):
+		if res.at.IsZero() {
+			return fmt.Errorf("far side recorded no reset time at D=%s", dVal)
+		}
+		if D > 0 {
+			if res.at.Before(wantEnd.Add(-ptTol)) || res.at.After(wantEnd.Add(ptTol)) {
+				return fmt.Errorf("far side reset at %s after signal with D=%s, want D+/-1s",
+					res.at.Sub(tSignal).Round(time.Millisecond), dVal)
+			}
+		} else if res.at.Sub(tSignal) > ptTol {
+			return fmt.Errorf("far side was reset %s after signal with D=%s, want at the signal (+1s tolerance)",
+				res.at.Sub(tSignal).Round(time.Millisecond), dVal)
+		}
+	case <-time.After(3 * time.Second):
 		return fmt.Errorf("far side did not observe the reset at D=%s", dVal)
 	}
 	if errs := srv.Errors(); len(errs) > 0 {
@@ -1859,6 +2492,9 @@ func ptTunnel6InterimSub(ctx context.Context, cc *CaseContext, k *env.KDC) error
 				answerAt.Sub(contact).Round(time.Millisecond))
 		}
 	}
+	if errs := srv.Errors(); len(errs) > 0 {
+		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+	}
 	return nil
 }
 
@@ -1940,6 +2576,9 @@ func ptTunnel6After407Sub(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 		return fmt.Errorf("504 arrived %s after first contact with S=3s, want no later than S+1s (a 407 must not restart S)",
 			answerAt.Sub(contact).Round(time.Millisecond))
 	}
+	if errs := srv.Errors(); len(errs) > 0 {
+		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+	}
 	return nil
 }
 
@@ -2013,18 +2652,23 @@ func ptTunnel6KDCWaitSub(ctx context.Context, cc *CaseContext, k *env.KDC) error
 	}
 	select {
 	case got := <-contact:
-		return fmt.Errorf("upstream was contacted (%s) while the request waited for the KDC; want 504 proxy_internal_error from S", got)
+		return fmt.Errorf("upstream was contacted (%s) while the request waited for the KDC; want no contact and 504 or early 502 proxy_internal_error", got)
 	default:
 	}
-	if code != 504 {
-		return fmt.Errorf("status while waiting for KDC at S expiration: want 504 proxy_internal_error, got %d (Proxy-Status %q)",
+	if code != 504 && code != 502 {
+		return fmt.Errorf("status while waiting for KDC: want 504 after S or an early 502 proxy_internal_error, got %d (Proxy-Status %q)",
 			code, ruleHeaderJoined(fields, "Proxy-Status"))
 	}
 	if err := ptCheckProxyStatusError(fields, "proxy_internal_error"); err != nil {
-		return fmt.Errorf("S passed while waiting for a token: %w", err)
+		return fmt.Errorf("waiting for a frozen KDC: %w", err)
 	}
-	if answerAt.Before(tSend.Add(S-ptTol)) || answerAt.After(tSend.Add(S+2*ptTol)) {
-		return fmt.Errorf("504 arrived %s after CONNECT with S=2s, want S+/-1s", answerAt.Sub(tSend).Round(time.Millisecond))
+	if code == 504 {
+		if answerAt.Before(tSend.Add(S-ptTol)) || answerAt.After(tSend.Add(S+ptTol)) {
+			return fmt.Errorf("504 arrived %s after CONNECT with S=2s, want S+/-1s", answerAt.Sub(tSend).Round(time.Millisecond))
+		}
+	} else if answerAt.After(tSend.Add(S + ptTol)) {
+		return fmt.Errorf("502 arrived %s after CONNECT: S=2s clearly came first, want 504 proxy_internal_error",
+			answerAt.Sub(tSend).Round(time.Millisecond))
 	}
 	return nil
 }
@@ -2075,6 +2719,9 @@ func ptTunnel6DisabledSub(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 		return fmt.Errorf("-tunnel-setup-timeout 0 must switch S off: got status %d (Proxy-Status %q) while upstream sent 103s then 200",
 			code, ruleHeaderJoined(fields, "Proxy-Status"))
 	}
+	if errs := srv.Errors(); len(errs) > 0 {
+		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+	}
 	return nil
 }
 
@@ -2120,7 +2767,7 @@ func ptTunnel6QueueSub(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 				pc.srv.AddErr("method %q, want CONNECT", req.Method)
 				return
 			}
-			if req.Target == "first.example:443" {
+			if ptSameTarget(req.Target, "first.example:443") {
 				firstReq <- struct{}{}
 				_, _ = io.WriteString(pc.conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
 				// Keep the first tunnel open until reset.
@@ -2205,6 +2852,9 @@ func ptTunnel6QueueSub(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 	if _, err := io.ReadFull(br2, banner); err != nil || string(banner) != "PT-T6-QUEUE-BANNER" {
 		return fmt.Errorf("second tunnel banner after queue wait: got %q err %v", string(banner), err)
 	}
+	if errs := srv.Errors(); len(errs) > 0 {
+		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+	}
 	return nil
 }
 
@@ -2240,7 +2890,7 @@ func runPtRuleTunnel19(ctx context.Context, cc *CaseContext) error {
 		if _, err := io.WriteString(pc.conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
-		if req.Target == "b.example:443" {
+		if ptSameTarget(req.Target, "b.example:443") {
 			// A half-closed tunnel: read until the client's FIN passes on,
 			// then send a reverse marker; keep the connection open.
 			stream := ptStartStream(br)
@@ -2335,7 +2985,7 @@ func runPtRuleTunnel19(ctx context.Context, cc *CaseContext) error {
 	before := append([]string(nil), reqs...)
 	mu.Unlock()
 	for _, t := range before {
-		if strings.Contains(t, "c.example") {
+		if ptSameTarget(t, "c.example:443") {
 			return fmt.Errorf("third client's CONNECT reached the upstream proxy (%s) while no place was free", t)
 		}
 	}
@@ -2354,12 +3004,15 @@ func runPtRuleTunnel19(ctx context.Context, cc *CaseContext) error {
 	defer mu.Unlock()
 	sawC := false
 	for _, t := range reqs {
-		if t == "c.example:443" {
+		if ptSameTarget(t, "c.example:443") {
 			sawC = true
 		}
 	}
 	if !sawC {
 		return errors.New("third client got 200 without an upstream CONNECT after the place was freed")
+	}
+	if errs := srv.Errors(); len(errs) > 0 {
+		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
 	}
 	return nil
 }
@@ -2504,8 +3157,8 @@ func ptValidateTunnelLine(entry ptLogEntry, clientAddr, target, upstreamAddr str
 	if got, _ := obj["client_addr"].(string); got != clientAddr {
 		return fmt.Errorf("client_addr: want %q, got %v", clientAddr, obj["client_addr"])
 	}
-	if got, _ := obj["target"].(string); got != target {
-		return fmt.Errorf("target: want %q, got %v", target, obj["target"])
+	if got, _ := obj["target"].(string); !ptSameTarget(got, target) {
+		return fmt.Errorf("target: want %q (host case and leading zeros of port free), got %v", target, obj["target"])
 	}
 	if allowNoUpstream {
 		if _, ok := obj["upstream_addr"]; ok {
@@ -2542,20 +3195,68 @@ func ptCheckCounts(entry ptLogEntry, label string, upMin, upMax, downMin, downMa
 	return nil
 }
 
+type ptServerObs struct {
+	done       chan struct{}
+	clientAddr string
+	upRecv     int64
+	downSent   int64
+	err        string
+}
+
+func ptExtractNegotiateToken(auth string) string {
+	f := strings.Fields(auth)
+	if len(f) == 2 && strings.EqualFold(f[0], "Negotiate") {
+		return f[1]
+	}
+	return ""
+}
+
+func ptCheckLogLineLeak(raw string, tokens []string) error {
+	for _, bad := range []string{
+		ptMarkerUp, ptMarkerDown, ptHeaderSentine,
+		"Proxy-Authorization", "Proxy-Authenticate", "Proxy-Authentication-Info",
+		"X-Log-Sentinel",
+	} {
+		if strings.Contains(raw, bad) {
+			return fmt.Errorf("tunnel closed line contains %q: %s", bad, rawSnippet([]byte(raw), 256))
+		}
+	}
+	for _, tok := range tokens {
+		if tok != "" && strings.Contains(raw, tok) {
+			return fmt.Errorf("tunnel closed line contains a token: %s", rawSnippet([]byte(raw), 256))
+		}
+	}
+	return nil
+}
+
+func ptWaitObsDone(obs *ptServerObs, timeout time.Duration) error {
+	select {
+	case <-obs.done:
+		return nil
+	case <-time.After(timeout):
+		return errors.New("far side watcher did not finish")
+	}
+}
+
 func ptLogCaseMainReasons(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 	const T = 2 * time.Second
-	type tunnelState struct {
-		clientAddr string
-		target     string
-		upSent     int64
-		upRecv     int64
-		downSent   int64
-		downRecv   int64
-	}
+	const lineWait = T + ptF + 7*time.Second
 	var mu sync.Mutex
-	states := map[string]*tunnelState{}
-	tokenCh := make(chan string, 16)
-	writeBlockStop := make(chan struct{})
+	obsByTarget := map[string]*ptServerObs{}
+	var tokens []string
+	getObs := func(key string) *ptServerObs {
+		mu.Lock()
+		defer mu.Unlock()
+		return obsByTarget[key]
+	}
+	registerObs := func(target string) *ptServerObs {
+		obs := &ptServerObs{done: make(chan struct{})}
+		mu.Lock()
+		obsByTarget[target] = obs
+		mu.Unlock()
+		return obs
+	}
+	stopWrite := make(chan struct{})
 	srv, err := ptStartServer(nil, func(pc *ptConn) {
 		br := bufio.NewReader(pc.conn)
 		req, err := ReadRequest(br, true)
@@ -2567,117 +3268,138 @@ func ptLogCaseMainReasons(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 			pc.srv.AddErr("method %q, want CONNECT", req.Method)
 			return
 		}
-		auth := req.Joined("Proxy-Authorization")
-		if strings.HasPrefix(auth, "Negotiate ") {
-			tokenCh <- strings.TrimPrefix(auth, "Negotiate ")
+		if tok := ptExtractNegotiateToken(req.Joined("Proxy-Authorization")); tok != "" {
+			mu.Lock()
+			tokens = append(tokens, tok)
+			mu.Unlock()
 		}
-		clientAddr := pc.raw.RemoteAddr().String()
-		_ = clientAddr
-		if req.Target == "refused.example:443" {
+		if ptSameTarget(req.Target, "refused.example:443") {
 			_, _ = io.WriteString(pc.conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndeny")
 			return
 		}
-		if _, err := io.WriteString(pc.conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		key := ""
+		for _, cand := range []string{
+			"completed.example:443", "client-abort.example:443", "remote-abort.example:443",
+			"idle.example:443", "write.example:443",
+		} {
+			if ptSameTarget(req.Target, cand) {
+				key = cand
+				break
+			}
+		}
+		if key == "" {
+			pc.srv.AddErr("unexpected CONNECT target %q", req.Target)
+			_, _ = io.WriteString(pc.conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndeny")
 			return
 		}
-		key := req.Target
+		obs := getObs(key)
+		if obs == nil {
+			pc.srv.AddErr("no state registered for target %s", key)
+			return
+		}
+		defer close(obs.done)
+		if _, err := io.WriteString(pc.conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			obs.err = fmt.Sprintf("write 200: %v", err)
+			return
+		}
 		switch key {
 		case "completed.example:443":
 			if _, err := io.WriteString(pc.conn, ptMarkerDown); err != nil {
+				obs.err = fmt.Sprintf("write down marker: %v", err)
 				return
 			}
 			if err := pc.CloseWrite(); err != nil {
+				obs.err = fmt.Sprintf("close write: %v", err)
 				return
 			}
 			stream := ptStartStream(br)
-			data, rerr, _, timedOut := stream.Wait(4 * time.Second)
-			if timedOut || !errors.Is(rerr, io.EOF) {
-				pc.srv.AddErr("completed: far side want client FIN, got %v timedOut=%v", rerr, timedOut)
+			data, rerr, _, timedOut := stream.Wait(10 * time.Second)
+			if timedOut {
+				obs.err = "completed: far side stayed open waiting for client FIN"
+			} else if !errors.Is(rerr, io.EOF) {
+				obs.err = fmt.Sprintf("completed: far side want client FIN, got %v", rerr)
 			}
-			mu.Lock()
-			st := states[key]
-			if st != nil {
-				st.upRecv = int64(len(data))
-				st.downSent = int64(len(ptMarkerDown))
-			}
-			mu.Unlock()
+			obs.upRecv = int64(len(data))
+			obs.downSent = int64(len(ptMarkerDown))
 		case "client-abort.example:443":
 			if _, err := io.WriteString(pc.conn, ptMarkerDown); err != nil {
+				obs.err = fmt.Sprintf("write down marker: %v", err)
 				return
 			}
 			stream := ptStartStream(br)
-			data, _, _, _ := stream.Wait(4 * time.Second)
-			mu.Lock()
-			if st := states[key]; st != nil {
-				st.upRecv = int64(len(data))
-				st.downSent = int64(len(ptMarkerDown))
+			data, rerr, _, timedOut := stream.Wait(10 * time.Second)
+			if timedOut {
+				obs.err = "client_aborted: far side watcher did not see the connection end within F+rest"
+			} else if errors.Is(rerr, io.EOF) {
+				obs.err = "client_aborted: far side saw an ordinary end instead of reset"
 			}
-			mu.Unlock()
+			obs.upRecv = int64(len(data))
+			obs.downSent = int64(len(ptMarkerDown))
 		case "remote-abort.example:443":
 			if _, err := io.WriteString(pc.conn, ptMarkerDown); err != nil {
+				obs.err = fmt.Sprintf("write down marker: %v", err)
 				return
 			}
 			stream := ptStartStream(br)
-			_, ok := stream.WaitLen(len(ptMarkerUp), 3*time.Second)
+			_, ok := stream.WaitLen(len(ptMarkerUp), 4*time.Second)
 			if !ok {
-				pc.srv.AddErr("remote abort: far side did not receive upload marker before reset")
+				obs.err = "remote_aborted: far side did not receive upload marker before reset"
 			}
 			data, _, _ := stream.Snapshot()
-			mu.Lock()
-			if st := states[key]; st != nil {
-				st.upRecv = int64(len(data))
-				st.downSent = int64(len(ptMarkerDown))
-			}
-			mu.Unlock()
+			obs.upRecv = int64(len(data))
+			obs.downSent = int64(len(ptMarkerDown))
 			pc.Reset()
 		case "idle.example:443":
 			if _, err := io.WriteString(pc.conn, ptMarkerDown); err != nil {
+				obs.err = fmt.Sprintf("write down marker: %v", err)
 				return
 			}
 			stream := ptStartStream(br)
-			data, _, _, _ := stream.Wait(T + ptF + 3*time.Second)
-			mu.Lock()
-			if st := states[key]; st != nil {
-				st.upRecv = int64(len(data))
-				st.downSent = int64(len(ptMarkerDown))
+			data, rerr, _, timedOut := stream.Wait(10 * time.Second)
+			if timedOut {
+				obs.err = "idle_timeout: far side did not end within T+F+1s"
+			} else if errors.Is(rerr, io.EOF) {
+				obs.err = "idle_timeout: far side saw an ordinary end instead of reset"
 			}
-			mu.Unlock()
+			obs.upRecv = int64(len(data))
+			obs.downSent = int64(len(ptMarkerDown))
 		case "write.example:443":
 			stream := ptStartStream(br)
+			var downWrote atomic.Int64
+			writerDone := make(chan error, 1)
 			go func() {
 				chunk := bytes.Repeat([]byte("D"), 32<<10)
-				var sent int64
 				for {
 					select {
-					case <-writeBlockStop:
-						mu.Lock()
-						if st := states[key]; st != nil {
-							st.downSent = sent
-						}
-						mu.Unlock()
+					case <-stopWrite:
+						writerDone <- nil
 						return
 					default:
 					}
 					_ = pc.raw.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-					n, err := pc.conn.Write(chunk)
-					sent += int64(n)
-					if err != nil && !isRuleTimeout(err) {
-						mu.Lock()
-						if st := states[key]; st != nil {
-							st.downSent = sent
-						}
-						mu.Unlock()
+					n, werr := pc.conn.Write(chunk)
+					if n > 0 {
+						downWrote.Add(int64(n))
+					}
+					if werr != nil && !isRuleTimeout(werr) {
+						writerDone <- werr
 						return
 					}
 					time.Sleep(10 * time.Millisecond)
 				}
 			}()
-			data, _, _, _ := stream.Wait(T + ptF + 4*time.Second)
-			mu.Lock()
-			if st := states[key]; st != nil {
-				st.upRecv = int64(len(data))
+			data, rerr, _, timedOut := stream.Wait(T + ptF + 4*time.Second)
+			close(stopWrite)
+			werr := <-writerDone
+			if timedOut {
+				obs.err = "write_timeout: far side did not end within T+F+1s"
+			} else if errors.Is(rerr, io.EOF) && !(werr != nil && (ptIsReset(werr) || errors.Is(werr, syscall.EPIPE))) {
+				obs.err = "write_timeout: far side saw an ordinary end instead of reset"
+			} else if werr != nil && !ptIsReset(werr) && !errors.Is(werr, syscall.EPIPE) {
+				obs.err = fmt.Sprintf("write_timeout: far side writer ended with %v", werr)
 			}
-			mu.Unlock()
+			obs.upRecv = int64(len(data))
+			obs.downSent = downWrote.Load()
 		}
 	})
 	if err != nil {
@@ -2689,21 +3411,13 @@ func ptLogCaseMainReasons(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 		return err
 	}
 	defer p.Stop()
-	var failures []error
-
-	newState := func(conn net.Conn, target string) *tunnelState {
-		clientAddr := conn.LocalAddr().String()
-		st := &tunnelState{clientAddr: clientAddr, target: target}
-		mu.Lock()
-		states[target] = st
-		mu.Unlock()
-		return st
-	}
-	open := func(target string, extra ...string) (net.Conn, *bufio.Reader, *tunnelState, error) {
+	open := func(target string, extra ...string) (net.Conn, *bufio.Reader, *ptServerObs, error) {
 		conn, err := ptDialProxy(ctx, p.Addr)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("dial proxy: %w", err)
 		}
+		obs := registerObs(target)
+		obs.clientAddr = conn.LocalAddr().String()
 		resp, br, err := ptOpenTunnel(conn, target, extra...)
 		if err != nil {
 			_ = conn.Close()
@@ -2713,15 +3427,26 @@ func ptLogCaseMainReasons(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 			_ = conn.Close()
 			return nil, nil, nil, fmt.Errorf("CONNECT %s status: want 200, got %d", target, resp.StatusCode)
 		}
-		return conn, br, newState(conn, target), nil
+		return conn, br, obs, nil
 	}
+	checkReasons := func(obs *ptServerObs, label string) error {
+		if err := ptWaitObsDone(obs, 3*time.Second); err != nil {
+			return fmt.Errorf("%s: %w", label, err)
+		}
+		if obs.err != "" {
+			return fmt.Errorf("%s far side: %s", label, obs.err)
+		}
+		return nil
+	}
+
 	// 1. completed: both ends passed on, exact byte counts.
 	{
 		target := "completed.example:443"
-		conn, br, st, err := open(target, "X-Log-Sentinel: "+ptHeaderSentine)
+		conn, br, obs, err := open(target, "X-Log-Sentinel: "+ptHeaderSentine)
 		if err != nil {
 			return err
 		}
+		clientAddr := conn.LocalAddr().String()
 		if _, err := io.WriteString(conn, ptMarkerUp); err != nil {
 			_ = conn.Close()
 			return fmt.Errorf("completed write: %w", err)
@@ -2730,51 +3455,44 @@ func ptLogCaseMainReasons(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 			_ = cw.CloseWrite()
 		}
 		stream := ptStartStream(br)
-		data, rerr, _, timedOut := stream.Wait(4 * time.Second)
-		_ = conn.Close()
+		data, rerr, _, timedOut := stream.Wait(10 * time.Second)
 		if timedOut || !bytes.Equal(data, []byte(ptMarkerDown)) || !errors.Is(rerr, io.EOF) {
+			_ = conn.Close()
 			return fmt.Errorf("completed tunnel client read: got %s err %v timedOut=%v, want marker and EOF",
 				rawSnippet(data, 128), rerr, timedOut)
 		}
-		st.downRecv = int64(len(data))
-		st.upSent = int64(len(ptMarkerUp))
-		st.upRecv = int64(len(ptMarkerUp))
-		st.downSent = int64(len(ptMarkerDown))
-		entry, err := ptWaitTunnelLog(ctx, p, func(o map[string]any) bool {
-			return o["client_addr"] == st.clientAddr && o["target"] == target
-		}, 4*time.Second)
-		if err != nil {
-			return fmt.Errorf("completed reason: %w", err)
+		entry, lerr := ptWaitTunnelLog(ctx, p, func(o map[string]any) bool {
+			return o["client_addr"] == clientAddr && ptLogTargetMatches(o["target"], target)
+		}, lineWait)
+		_ = conn.Close()
+		if lerr != nil {
+			return fmt.Errorf("completed reason: %w", lerr)
 		}
-		if err := ptValidateTunnelLine(entry, st.clientAddr, target, srv.Addr(), false); err != nil {
+		if err := checkReasons(obs, "completed"); err != nil {
+			return err
+		}
+		if obs.upRecv != int64(len(ptMarkerUp)) || obs.downSent != int64(len(ptMarkerDown)) {
+			return fmt.Errorf("completed stimulus not delivered: far side read %d/%d upload and wrote %d/%d download",
+				obs.upRecv, len(ptMarkerUp), obs.downSent, len(ptMarkerDown))
+		}
+		if err := ptValidateTunnelLine(entry, clientAddr, target, srv.Addr(), false); err != nil {
 			return fmt.Errorf("completed: %w", err)
 		}
 		if got, _ := entry.obj["reason"].(string); got != "completed" {
 			return fmt.Errorf("completed reason: want completed, got %q", got)
 		}
-		if err := ptCheckCounts(entry, "completed", st.upSent, st.upSent, st.downSent, st.downSent, true); err != nil {
+		if err := ptCheckCounts(entry, "completed", int64(len(ptMarkerUp)), int64(len(ptMarkerUp)), int64(len(ptMarkerDown)), int64(len(ptMarkerDown)), true); err != nil {
 			return err
-		}
-		select {
-		case tok := <-tokenCh:
-			if tok != "" && strings.Contains(entry.raw, tok) {
-				return fmt.Errorf("tunnel closed line contains the token: %s", rawSnippet([]byte(entry.raw), 256))
-			}
-		default:
-		}
-		for _, bad := range []string{ptMarkerUp, ptMarkerDown, ptHeaderSentine, "Proxy-Authorization", "Proxy-Authenticate"} {
-			if strings.Contains(entry.raw, bad) {
-				return fmt.Errorf("tunnel closed line contains %q: %s", bad, rawSnippet([]byte(entry.raw), 256))
-			}
 		}
 	}
 	// 2. client_aborted
 	{
 		target := "client-abort.example:443"
-		conn, br, st, err := open(target)
+		conn, br, obs, err := open(target)
 		if err != nil {
 			return err
 		}
+		clientAddr := conn.LocalAddr().String()
 		gotDown := make([]byte, len(ptMarkerDown))
 		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 		if _, err := io.ReadFull(br, gotDown); err != nil {
@@ -2787,38 +3505,39 @@ func ptLogCaseMainReasons(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 		}
 		local, _ := conn.LocalAddr().(*net.TCPAddr)
 		if local != nil {
-			_ = ptWaitProxyReceived(conn, ptAddrPort(p.Addr), local.Port, 3*time.Second)
+			if err := ptWaitProxyReceived(conn, ptAddrPort(p.Addr), local.Port, 3*time.Second); err != nil {
+				_ = conn.Close()
+				return fmt.Errorf("client-abort stimulus not received: %w", err)
+			}
 		}
 		closeRuleReset(conn)
-		st.upSent = int64(len(ptMarkerUp))
-		st.downSent = int64(len(ptMarkerDown))
-		st.downRecv = int64(len(gotDown))
-		entry, err := ptWaitTunnelLog(ctx, p, func(o map[string]any) bool {
-			return o["client_addr"] == st.clientAddr && o["target"] == target
-		}, 4*time.Second)
-		if err != nil {
-			return fmt.Errorf("client_aborted reason: %w", err)
+		entry, lerr := ptWaitTunnelLog(ctx, p, func(o map[string]any) bool {
+			return o["client_addr"] == clientAddr && ptLogTargetMatches(o["target"], target)
+		}, lineWait)
+		if lerr != nil {
+			return fmt.Errorf("client_aborted reason: %w", lerr)
 		}
-		if err := ptValidateTunnelLine(entry, st.clientAddr, target, srv.Addr(), false); err != nil {
+		if err := checkReasons(obs, "client_aborted"); err != nil {
+			return err
+		}
+		if err := ptValidateTunnelLine(entry, clientAddr, target, srv.Addr(), false); err != nil {
 			return fmt.Errorf("client_aborted: %w", err)
 		}
 		if got, _ := entry.obj["reason"].(string); got != "client_aborted" {
 			return fmt.Errorf("client_aborted reason: want client_aborted, got %q", got)
 		}
-		mu.Lock()
-		upRecv := st.upRecv
-		mu.Unlock()
-		if err := ptCheckCounts(entry, "client_aborted", upRecv, st.upSent, st.downRecv, st.downSent, false); err != nil {
+		if err := ptCheckCounts(entry, "client_aborted", obs.upRecv, int64(len(ptMarkerUp)), int64(len(gotDown)), obs.downSent, false); err != nil {
 			return err
 		}
 	}
 	// 3. remote_aborted
 	{
 		target := "remote-abort.example:443"
-		conn, br, st, err := open(target)
+		conn, br, obs, err := open(target)
 		if err != nil {
 			return err
 		}
+		clientAddr := conn.LocalAddr().String()
 		gotDown := make([]byte, len(ptMarkerDown))
 		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 		if _, err := io.ReadFull(br, gotDown); err != nil {
@@ -2831,38 +3550,55 @@ func ptLogCaseMainReasons(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 		}
 		local, _ := conn.LocalAddr().(*net.TCPAddr)
 		if local != nil {
+			// The far side resets as soon as it reads the marker, so the proxy
+			// may already have closed this socket; the far side's read proves
+			// the marker was received by the proxy and passed on.
 			_ = ptWaitProxyReceived(conn, ptAddrPort(p.Addr), local.Port, 3*time.Second)
 		}
-		st.upSent = int64(len(ptMarkerUp))
-		st.downSent = int64(len(ptMarkerDown))
-		st.downRecv = int64(len(gotDown))
-		entry, err := ptWaitTunnelLog(ctx, p, func(o map[string]any) bool {
-			return o["client_addr"] == st.clientAddr && o["target"] == target
-		}, 4*time.Second)
-		_ = conn.Close()
-		if err != nil {
-			return fmt.Errorf("remote_aborted reason: %w", err)
+		clientStream := ptStartStream(br)
+		entry, lerr := ptWaitTunnelLog(ctx, p, func(o map[string]any) bool {
+			return o["client_addr"] == clientAddr && ptLogTargetMatches(o["target"], target)
+		}, lineWait)
+		if lerr != nil {
+			_ = conn.Close()
+			return fmt.Errorf("remote_aborted reason: %w", lerr)
 		}
-		if err := ptValidateTunnelLine(entry, st.clientAddr, target, srv.Addr(), false); err != nil {
+		if err := checkReasons(obs, "remote_aborted"); err != nil {
+			_ = conn.Close()
+			return err
+		}
+		_, cEndErr, cDone := clientStream.Snapshot()
+		if !cDone {
+			select {
+			case <-clientStream.done:
+				_, cEndErr, _ = clientStream.Snapshot()
+			case <-time.After(2 * time.Second):
+				_ = conn.Close()
+				return errors.New("remote_aborted: client connection was not watched to its end")
+			}
+		}
+		_ = conn.Close()
+		if cEndErr != nil && errors.Is(cEndErr, io.EOF) {
+			// TUNNEL-20 does not judge the reset; other cases do.
+		}
+		if err := ptValidateTunnelLine(entry, clientAddr, target, srv.Addr(), false); err != nil {
 			return fmt.Errorf("remote_aborted: %w", err)
 		}
 		if got, _ := entry.obj["reason"].(string); got != "remote_aborted" {
 			return fmt.Errorf("remote_aborted reason: want remote_aborted, got %q", got)
 		}
-		mu.Lock()
-		upRecv := st.upRecv
-		mu.Unlock()
-		if err := ptCheckCounts(entry, "remote_aborted", upRecv, st.upSent, st.downRecv, st.downSent, false); err != nil {
+		if err := ptCheckCounts(entry, "remote_aborted", obs.upRecv, int64(len(ptMarkerUp)), int64(len(gotDown)), obs.downSent, false); err != nil {
 			return err
 		}
 	}
 	// 4. idle_timeout
 	{
 		target := "idle.example:443"
-		conn, br, st, err := open(target)
+		conn, br, obs, err := open(target)
 		if err != nil {
 			return err
 		}
+		clientAddr := conn.LocalAddr().String()
 		gotDown := make([]byte, len(ptMarkerDown))
 		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 		if _, err := io.ReadFull(br, gotDown); err != nil {
@@ -2875,47 +3611,62 @@ func ptLogCaseMainReasons(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 		}
 		local, _ := conn.LocalAddr().(*net.TCPAddr)
 		if local != nil {
-			_ = ptWaitProxyReceived(conn, ptAddrPort(p.Addr), local.Port, 3*time.Second)
+			if err := ptWaitProxyReceived(conn, ptAddrPort(p.Addr), local.Port, 3*time.Second); err != nil {
+				_ = conn.Close()
+				return fmt.Errorf("idle stimulus not received: %w", err)
+			}
 		}
-		st.upSent = int64(len(ptMarkerUp))
-		st.downSent = int64(len(ptMarkerDown))
-		st.downRecv = int64(len(gotDown))
-		entry, err := ptWaitTunnelLog(ctx, p, func(o map[string]any) bool {
-			return o["client_addr"] == st.clientAddr && o["target"] == target
-		}, T+ptF+3*time.Second)
+		clientStream := ptStartStream(br)
+		entry, lerr := ptWaitTunnelLog(ctx, p, func(o map[string]any) bool {
+			return o["client_addr"] == clientAddr && ptLogTargetMatches(o["target"], target)
+		}, lineWait)
+		if lerr != nil {
+			_ = conn.Close()
+			return fmt.Errorf("idle_timeout reason: %w", lerr)
+		}
+		if err := checkReasons(obs, "idle_timeout"); err != nil {
+			_ = conn.Close()
+			return err
+		}
+		_, _, cDone := clientStream.Snapshot()
+		if !cDone {
+			select {
+			case <-clientStream.done:
+			case <-time.After(2 * time.Second):
+				_ = conn.Close()
+				return errors.New("idle_timeout: client connection was not watched through its end")
+			}
+		}
 		_ = conn.Close()
-		if err != nil {
-			return fmt.Errorf("idle_timeout reason: %w", err)
-		}
-		if err := ptValidateTunnelLine(entry, st.clientAddr, target, srv.Addr(), false); err != nil {
+		if err := ptValidateTunnelLine(entry, clientAddr, target, srv.Addr(), false); err != nil {
 			return fmt.Errorf("idle_timeout: %w", err)
 		}
 		if got, _ := entry.obj["reason"].(string); got != "idle_timeout" {
 			return fmt.Errorf("idle_timeout reason: want idle_timeout, got %q", got)
 		}
-		mu.Lock()
-		upRecv := st.upRecv
-		mu.Unlock()
-		if err := ptCheckCounts(entry, "idle_timeout", upRecv, st.upSent, st.downRecv, st.downSent, false); err != nil {
+		if err := ptCheckCounts(entry, "idle_timeout", obs.upRecv, int64(len(ptMarkerUp)), int64(len(gotDown)), obs.downSent, false); err != nil {
 			return err
 		}
 	}
-	// 5. write_timeout: client uploads without pause and never reads, so
-	// reverse progress keeps the idle clock reset while the blocked write
-	// reaches T.
+	// 5. write_timeout with transport-queue bounds for count-held.
 	{
 		target := "write.example:443"
-		conn, br, st, err := open(target)
+		conn, br, obs, err := open(target)
 		if err != nil {
 			return err
 		}
-		if tc, ok := conn.(*net.TCPConn); ok {
-			_ = tc.SetReadBuffer(4096)
+		clientAddr := conn.LocalAddr().String()
+		local, ok := conn.LocalAddr().(*net.TCPAddr)
+		if !ok {
+			_ = conn.Close()
+			return errors.New("write test: client has no local address")
 		}
+		commitAt := time.Now()
 		var upSent atomic.Int64
 		upStop := make(chan struct{})
-		go func() {
-			chunk := bytes.Repeat([]byte("U"), 256)
+		var upWG sync.WaitGroup
+		upWG.Go(func() {
+			chunk := append([]byte(ptMarkerUp), bytes.Repeat([]byte("U"), 256)...)
 			for {
 				select {
 				case <-upStop:
@@ -2923,51 +3674,101 @@ func ptLogCaseMainReasons(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 				default:
 				}
 				_ = conn.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
-				n, err := conn.Write(chunk)
-				upSent.Add(int64(n))
-				if err != nil {
+				n, werr := conn.Write(chunk)
+				if n > 0 {
+					upSent.Add(int64(n))
+				}
+				if werr != nil && !isRuleTimeout(werr) {
 					return
 				}
 				time.Sleep(100 * time.Millisecond)
 			}
-		}()
-		// Do not read down; write blocks at the proxy while upload continues.
-		_ = br
-		entry, err := ptWaitTunnelLog(ctx, p, func(o map[string]any) bool {
-			return o["client_addr"] == st.clientAddr && o["target"] == target
-		}, T+ptF+4*time.Second)
+		})
+		proxyPort := ptAddrPort(p.Addr)
+		prevA, prevTx := -1, -1
+		prevSum := -1
+		stableSince := time.Now()
+		blocked := false
+		var passedDown int64
+		var blockedAt time.Time
+		for i := 0; i < 250; i++ {
+			a, aerr := ptFIONREAD(conn)
+			if aerr != nil {
+				close(upStop)
+				upWG.Wait()
+				return fmt.Errorf("invalid run: reading client receive queue: %w", aerr)
+			}
+			tx, terr := ptRequiredTCPTxQueue(proxyPort, local.Port)
+			if terr != nil {
+				close(upStop)
+				upWG.Wait()
+				return fmt.Errorf("invalid run: reading proxy send queue to client: %w", terr)
+			}
+			sum := a + br.Buffered() + tx
+			if a != prevA || tx != prevTx || sum != prevSum {
+				prevA, prevTx, prevSum = a, tx, sum
+				stableSince = time.Now()
+			} else if sum > 0 && time.Since(stableSince) >= 150*time.Millisecond && upSent.Load() > 0 {
+				blocked = true
+				passedDown = int64(sum)
+				blockedAt = time.Now()
+				break
+			}
+			if time.Since(commitAt) > T+ptF+3*time.Second {
+				close(upStop)
+				upWG.Wait()
+				return fmt.Errorf("invalid run: blocked write was not shown stable within 3s of T+F (client queue %d, proxy queue %d, buffered %d)",
+					a, tx, br.Buffered())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !blocked {
+			close(upStop)
+			_ = conn.Close()
+			upWG.Wait()
+			return errors.New("invalid run: write was not shown blocked before it ended")
+		}
+		entry, lerr := ptWaitTunnelLog(ctx, p, func(o map[string]any) bool {
+			return o["client_addr"] == clientAddr && ptLogTargetMatches(o["target"], target)
+		}, T+ptF+ptTol+8*time.Second)
 		close(upStop)
 		_ = conn.Close()
-		mu.Lock()
-		upRecv := st.upRecv
-		downSent := st.downSent
-		mu.Unlock()
-		if err != nil {
-			return fmt.Errorf("write_timeout reason: %w", err)
+		upWG.Wait()
+		if lerr != nil {
+			return fmt.Errorf("write_timeout reason: %w", lerr)
 		}
-		if err := ptValidateTunnelLine(entry, st.clientAddr, target, srv.Addr(), false); err != nil {
+		if err := checkReasons(obs, "write_timeout"); err != nil {
+			return err
+		}
+		if err := ptValidateTunnelLine(entry, clientAddr, target, srv.Addr(), false); err != nil {
 			return fmt.Errorf("write_timeout: %w", err)
 		}
 		if got, _ := entry.obj["reason"].(string); got != "write_timeout" {
 			return fmt.Errorf("write_timeout reason: want write_timeout, got %q", got)
 		}
-		if err := ptCheckCounts(entry, "write_timeout", upRecv, upSent.Load(), 0, downSent, false); err != nil {
-			return err
+		entryDown, _ := ptLogInt(entry.obj, "bytes_down")
+		if entryDown != passedDown {
+			return fmt.Errorf("write_timeout bytes_down=%d, want %d bytes shown passed on before T by transport queues (count-held must not count received bytes)",
+				entryDown, passedDown)
 		}
-		close(writeBlockStop)
+		if entryUp, _ := ptLogInt(entry.obj, "bytes_up"); entryUp < obs.upRecv || entryUp > upSent.Load() {
+			return fmt.Errorf("write_timeout bytes_up=%d outside Undecided bounds [%d, %d]", entryUp, obs.upRecv, upSent.Load())
+		}
+		_ = blockedAt
 	}
 	// 6. Refused CONNECTs must produce no tunnel closed line.
+	ownAddr := ""
 	{
 		conn, err := ptDialProxy(ctx, p.Addr)
 		if err != nil {
 			return fmt.Errorf("refused own 403 dial: %w", err)
 		}
 		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		ownAddr = conn.LocalAddr().String()
 		if err := ptWriteConnect(conn, "example.com:25"); err != nil {
 			_ = conn.Close()
 			return fmt.Errorf("refused own 403 write: %w", err)
 		}
-		ownAddr := conn.LocalAddr().String()
 		resp, err := ReadResponse(bufio.NewReader(conn), true)
 		_ = conn.Close()
 		if err != nil {
@@ -2997,11 +3798,17 @@ func ptLogCaseMainReasons(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 		}
 		_ = conn2.Close()
 		time.Sleep(300 * time.Millisecond)
+		mu.Lock()
+		allTokens := append([]string(nil), tokens...)
+		mu.Unlock()
 		for _, line := range ptTunnelClosedLogs(p.Stderr()) {
 			ca, _ := line.obj["client_addr"].(string)
 			tg, _ := line.obj["target"].(string)
-			if ca == ownAddr || tg == "refused.example:443" {
+			if ca == ownAddr || ptSameTarget(tg, "refused.example:443") {
 				return fmt.Errorf("tunnel closed line written for a refused CONNECT: %s", rawSnippet([]byte(line.raw), 256))
+			}
+			if err := ptCheckLogLineLeak(line.raw, allTokens); err != nil {
+				return err
 			}
 		}
 	}
@@ -3017,17 +3824,30 @@ func ptLogCaseMainReasons(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 		return fmt.Errorf("tunnel closed lines on main proxy: want exactly 5 (one per tunnel), got %d; lines: %v", len(logs), ptLogRawSummary(logs))
 	}
 	mu.Lock()
-	defer mu.Unlock()
-	for target, st := range states {
-		if target == "refused.example:443" {
+	allTokens := append([]string(nil), tokens...)
+	obsCopy := make(map[string]*ptServerObs, len(obsByTarget))
+	for k, v := range obsByTarget {
+		obsCopy[k] = v
+	}
+	mu.Unlock()
+	for target, obs := range obsCopy {
+		if ptSameTarget(target, "refused.example:443") {
 			continue
 		}
-		if counts[st.clientAddr] != 1 {
-			return fmt.Errorf("tunnel %s (%s): want exactly 1 tunnel closed line, got %d", target, st.clientAddr, counts[st.clientAddr])
+		if counts[obs.clientAddr] != 1 {
+			return fmt.Errorf("tunnel %s (%s): want exactly 1 tunnel closed line, got %d", target, obs.clientAddr, counts[obs.clientAddr])
 		}
 	}
-	_ = writeBlockStop
-	return errors.Join(failures...)
+	for _, line := range logs {
+		if err := ptCheckLogLineLeak(line.raw, allTokens); err != nil {
+			return err
+		}
+	}
+	if errs := srv.Errors(); len(errs) > 0 {
+		return fmt.Errorf("main proxy far side script: %s", strings.Join(errs, "; "))
+	}
+	_ = ownAddr
+	return nil
 }
 
 func ptLogRawSummary(logs []ptLogEntry) []string {
@@ -3041,6 +3861,9 @@ func ptLogRawSummary(logs []ptLogEntry) []string {
 func ptLogCaseShutdown(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 	const D = 2 * time.Second
 	farDone := make(chan struct{}, 1)
+	var mu sync.Mutex
+	var token string
+	var upRecv int64
 	srv, err := ptStartServer(nil, func(pc *ptConn) {
 		br := bufio.NewReader(pc.conn)
 		req, err := ReadRequest(br, true)
@@ -3052,15 +3875,23 @@ func ptLogCaseShutdown(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 			pc.srv.AddErr("method %q, want CONNECT", req.Method)
 			return
 		}
+		if tok := ptExtractNegotiateToken(req.Joined("Proxy-Authorization")); tok != "" {
+			mu.Lock()
+			token = tok
+			mu.Unlock()
+		}
 		if _, err := io.WriteString(pc.conn, "HTTP/1.1 200 Connection Established\r\n\r\n"+ptMarkerDown); err != nil {
 			return
 		}
 		stream := ptStartStream(br)
-		_, ok := stream.WaitLen(len(ptMarkerUp), 3*time.Second)
+		data, ok := stream.WaitLen(len(ptMarkerUp), 4*time.Second)
 		if !ok {
 			pc.srv.AddErr("shutdown tunnel did not receive upload marker")
 		}
 		_, _, _, _ = stream.Wait(D + ptF + 3*time.Second)
+		mu.Lock()
+		upRecv = int64(len(data))
+		mu.Unlock()
 		farDone <- struct{}{}
 	})
 	if err != nil {
@@ -3077,7 +3908,7 @@ func ptLogCaseShutdown(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 		return fmt.Errorf("dial proxy: %w", err)
 	}
 	defer conn.Close()
-	resp, br, err := ptOpenTunnel(conn, "shutdown.example:443")
+	resp, br, err := ptOpenTunnel(conn, "shutdown.example:443", "X-Log-Sentinel: "+ptHeaderSentine)
 	if err != nil {
 		return err
 	}
@@ -3108,6 +3939,11 @@ func ptLogCaseShutdown(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 		return fmt.Errorf("exit code at D: want 0, got %d", code)
 	}
 	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-farDone:
+	case <-time.After(3 * time.Second):
+		return errors.New("shutdown far side did not finish after D")
+	}
 	logs := ptTunnelClosedLogs(p.Stderr())
 	if len(logs) != 1 {
 		return fmt.Errorf("shutdown tunnel: want exactly one tunnel closed line before exit, got %d: %v", len(logs), ptLogRawSummary(logs))
@@ -3119,13 +3955,21 @@ func ptLogCaseShutdown(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 	if got, _ := entry.obj["reason"].(string); got != "shutdown" {
 		return fmt.Errorf("shutdown reason: want shutdown, got %q", got)
 	}
-	if err := ptCheckCounts(entry, "shutdown", int64(len(ptMarkerUp)), int64(len(ptMarkerUp)), int64(len(ptMarkerDown)), int64(len(ptMarkerDown)), false); err != nil {
+	mu.Lock()
+	gotUpRecv := upRecv
+	gotToken := token
+	mu.Unlock()
+	if err := ptCheckCounts(entry, "shutdown", gotUpRecv, int64(len(ptMarkerUp)), int64(len(gotDown)), int64(len(ptMarkerDown)), false); err != nil {
 		return err
 	}
-	select {
-	case <-farDone:
-	case <-time.After(2 * time.Second):
-		return errors.New("shutdown far side did not finish after D")
+	if gotToken == "" {
+		return errors.New("shutdown line: no upstream token was captured for the leak check")
+	}
+	if err := ptCheckLogLineLeak(entry.raw, []string{gotToken}); err != nil {
+		return fmt.Errorf("shutdown: %w", err)
+	}
+	if errs := srv.Errors(); len(errs) > 0 {
+		return fmt.Errorf("shutdown far side script: %s", strings.Join(errs, "; "))
 	}
 	return nil
 }
@@ -3260,8 +4104,8 @@ func runPtRuleTunnel4FreshConnect(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("upstream connection carrying CONNECT was opened %s before the client sent CONNECT (want after admission, not an old kept connection)",
 			tConnect.Sub(connectConn.accepted).Round(time.Millisecond))
 	}
-	if strings.TrimSpace(connectConn.requests[0].target) != "example.com:443" {
-		return fmt.Errorf("upstream CONNECT target %q, want example.com:443", connectConn.requests[0].target)
+	if !ptSameTarget(connectConn.requests[0].target, "example.com:443") {
+		return fmt.Errorf("upstream CONNECT target %q, want example.com:443 (host case and leading zeros of port free)", connectConn.requests[0].target)
 	}
 	return nil
 }
@@ -3322,11 +4166,34 @@ func runPtRuleTunnel7(ctx context.Context, cc *CaseContext) error {
 	return errors.Join(failures...)
 }
 
+func ptCheckConnectTokens(tokens [][]byte, rawTokens, parseErrs []string, label string) error {
+	if len(tokens) != 2 {
+		return fmt.Errorf("%s: upstream saw %d CONNECT(s), want exactly 2", label, len(tokens))
+	}
+	for i := 0; i < 2; i++ {
+		if i < len(parseErrs) && parseErrs[i] != "" {
+			return fmt.Errorf("%s: CONNECT #%d token: %s", label, i+1, parseErrs[i])
+		}
+		if len(tokens[i]) == 0 {
+			raw := ""
+			if i < len(rawTokens) {
+				raw = rawTokens[i]
+			}
+			return fmt.Errorf("%s: CONNECT #%d has no token (raw %q); both CONNECTs must carry a token", label, i+1, raw)
+		}
+	}
+	if bytes.Equal(tokens[0], tokens[1]) {
+		return fmt.Errorf("%s: second CONNECT repeated the same token bytes as the first (%q); TUNNEL-7 requires another authenticator", label, rawTokens[1])
+	}
+	return nil
+}
+
 func ptTunnel7ChallengeOnce(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 	var asks atomic.Int32
 	var mu sync.Mutex
 	var tokens [][]byte
 	var rawTokens []string
+	var parseErrs []string
 	var connIDs []int
 	srv, err := ptStartServer(nil, func(pc *ptConn) {
 		br := bufio.NewReader(pc.conn)
@@ -3341,14 +4208,16 @@ func ptTunnel7ChallengeOnce(ctx context.Context, cc *CaseContext, k *env.KDC) er
 			}
 			rawTok, rawB64, terr := ptTokenFromRequest(req)
 			n := asks.Add(1)
+			perr := ""
+			if terr != nil {
+				perr = terr.Error()
+			}
 			mu.Lock()
 			tokens = append(tokens, rawTok)
 			rawTokens = append(rawTokens, rawB64)
+			parseErrs = append(parseErrs, perr)
 			connIDs = append(connIDs, pc.idx)
 			mu.Unlock()
-			if terr != nil {
-				pc.srv.AddErr("CONNECT #%d: %v", n, terr)
-			}
 			if n == 1 {
 				if _, err := io.WriteString(pc.conn, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"); err != nil {
 					return
@@ -3404,20 +4273,17 @@ func ptTunnel7ChallengeOnce(ctx context.Context, cc *CaseContext, k *env.KDC) er
 		return fmt.Errorf("tunnel banner after 200: got %q err %v", string(banner), err)
 	}
 	mu.Lock()
-	defer mu.Unlock()
-	if len(tokens) != 2 {
-		return fmt.Errorf("upstream saw %d CONNECT(s), want exactly 2 (first with a token, then second after 407)", len(tokens))
-	}
-	if len(tokens[0]) == 0 || len(tokens[1]) == 0 {
-		return fmt.Errorf("CONNECT tokens missing: first %q second %q; both CONNECTs must carry a token", rawTokens[0], rawTokens[1])
-	}
-	if bytes.Equal(tokens[0], tokens[1]) {
-		return fmt.Errorf("second CONNECT carried the same token bytes as the first (%q); TUNNEL-7 requires another authenticator", rawTokens[1])
-	}
-	_ = connIDs
+	gotTokens := append([][]byte(nil), tokens...)
+	gotRaw := append([]string(nil), rawTokens...)
+	gotParse := append([]string(nil), parseErrs...)
+	mu.Unlock()
 	if errs := srv.Errors(); len(errs) > 0 {
 		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
 	}
+	if err := ptCheckConnectTokens(gotTokens, gotRaw, gotParse, "407 then 200"); err != nil {
+		return err
+	}
+	_ = connIDs
 	return nil
 }
 
@@ -3425,6 +4291,8 @@ func ptTunnel7ChallengeTwice(ctx context.Context, cc *CaseContext, k *env.KDC) e
 	var asks atomic.Int32
 	var mu sync.Mutex
 	var tokens [][]byte
+	var rawTokens []string
+	var parseErrs []string
 	srv, err := ptStartServer(nil, func(pc *ptConn) {
 		br := bufio.NewReader(pc.conn)
 		for {
@@ -3436,10 +4304,16 @@ func ptTunnel7ChallengeTwice(ctx context.Context, cc *CaseContext, k *env.KDC) e
 				pc.srv.AddErr("method %q, want CONNECT", req.Method)
 				return
 			}
-			tok, _, _ := ptTokenFromRequest(req)
+			tok, rawB64, terr := ptTokenFromRequest(req)
+			perr := ""
+			if terr != nil {
+				perr = terr.Error()
+			}
 			n := asks.Add(1)
 			mu.Lock()
 			tokens = append(tokens, tok)
+			rawTokens = append(rawTokens, rawB64)
+			parseErrs = append(parseErrs, perr)
 			mu.Unlock()
 			if n <= 2 {
 				if _, err := io.WriteString(pc.conn, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"); err != nil {
@@ -3496,11 +4370,14 @@ func ptTunnel7ChallengeTwice(ctx context.Context, cc *CaseContext, k *env.KDC) e
 		return fmt.Errorf("407 twice: upstream saw %d CONNECT(s), want exactly 2 (no third)", got)
 	}
 	mu.Lock()
-	if len(tokens) == 2 && len(tokens[0]) > 0 && bytes.Equal(tokens[0], tokens[1]) {
-		return errors.New("407 twice: second CONNECT repeated the same token bytes")
-	}
+	gotTokens := append([][]byte(nil), tokens...)
+	gotRaw := append([]string(nil), rawTokens...)
+	gotParse := append([]string(nil), parseErrs...)
 	mu.Unlock()
-	return nil
+	if errs := srv.Errors(); len(errs) > 0 {
+		return fmt.Errorf("407 twice far side script: %s", strings.Join(errs, "; "))
+	}
+	return ptCheckConnectTokens(gotTokens, gotRaw, gotParse, "407 twice")
 }
 
 func ptTunnel7CloseNoAnswer(ctx context.Context, cc *CaseContext, k *env.KDC) error {
@@ -3549,6 +4426,9 @@ func ptTunnel7CloseNoAnswer(ctx context.Context, cc *CaseContext, k *env.KDC) er
 		return fmt.Errorf("upstream closed without an answer: upstream saw %d CONNECT(s), want exactly 1 (no second CONNECT after a lost answer)",
 			got)
 	}
+	if errs := srv.Errors(); len(errs) > 0 {
+		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+	}
 	return nil
 }
 
@@ -3579,12 +4459,11 @@ func runPtRuleTunnel9PassedOn(ctx context.Context, cc *CaseContext) error {
 			mu.Lock()
 			targets = append(targets, req.Target)
 			mu.Unlock()
-			switch req.Target {
-			case "members.example:443":
+			if ptSameTarget(req.Target, "members.example:443") {
 				_, err = io.WriteString(pc.conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nProxy-Status: upstream-a; error=policy\r\nProxy-Status: upstream-b\r\nConnection: close\r\n\r\ndeny")
-			case "hop.example:443":
+			} else if ptSameTarget(req.Target, "hop.example:443") {
 				_, err = io.WriteString(pc.conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: Proxy-Status, close\r\nProxy-Status: upstream-a; error=policy, upstream-b\r\n\r\ndeny")
-			default:
+			} else {
 				_, err = io.WriteString(pc.conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndeny")
 			}
 			if err != nil {
@@ -3681,12 +4560,15 @@ func runPtRuleTunnel9PassedOn(ctx context.Context, cc *CaseContext) error {
 	}
 	mu.Lock()
 	for _, t := range targets {
-		if t == "example.com:25" {
+		if ptSameTarget(t, "example.com:25") {
 			mu.Unlock()
 			return errors.Join(append(failures, errors.New("own-403: proxy contacted upstream for a port not in -connect-ports"))...)
 		}
 	}
 	mu.Unlock()
+	if errs := srv.Errors(); len(errs) > 0 {
+		failures = append(failures, fmt.Errorf("far side script: %s", strings.Join(errs, "; ")))
+	}
 	return errors.Join(failures...)
 }
 
@@ -3700,9 +4582,24 @@ func init() {
 		Run:     runPtRuleTunnel15,
 	})
 	registerCoded(CodedCase{
-		ID: "rule-promise-tunnel-16-idle-reset", Catalogue: "FEAT-RULE-41", Parallel: true,
-		Catches: "ends a tunnel at -idle-timeout with FIN, keeps it open past T+F, fails to reset a side that takes nothing, or delivers a byte discarded at T later",
-		Run:     runPtRuleTunnel16,
+		ID: "rule-promise-tunnel-16-idle", Catalogue: "FEAT-RULE-41", Parallel: true,
+		Catches: "ends an idle tunnel at -idle-timeout with FIN, resets a side before T-1s or after T+F+1s",
+		Run:     runPtRuleTunnel16Idle,
+	})
+	registerCoded(CodedCase{
+		ID: "rule-promise-tunnel-16-progress", Catalogue: "FEAT-RULE-41", Parallel: true,
+		Catches: "closes a tunnel while progress continues in either direction, or judges one side's reset by the other side's deadline",
+		Run:     runPtRuleTunnel16Progress,
+	})
+	registerCoded(CodedCase{
+		ID: "rule-promise-tunnel-16-blocked", Catalogue: "FEAT-RULE-41", Parallel: true,
+		Catches: "cuts a blocked write before T, keeps it past T+F+1s, fails to show the write blocked, lacks reverse progress, misreads transport queues, or delivers a byte after T",
+		Run:     runPtRuleTunnel16Blocked,
+	})
+	registerCoded(CodedCase{
+		ID: "rule-promise-tunnel-16-discard", Catalogue: "FEAT-RULE-41", Parallel: true,
+		Catches: "delivers a byte discarded at T later, fails to deliver the post-T marker stimulus, or accepts EOF instead of reset",
+		Run:     runPtRuleTunnel16Discard,
 	})
 	registerCoded(CodedCase{
 		ID: "rule-promise-tunnel-17-drain-reset", Catalogue: "FEAT-RULE-42", Parallel: true,

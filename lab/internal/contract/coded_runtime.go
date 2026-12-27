@@ -117,12 +117,13 @@ func runTunnelIdleTimeout(ctx context.Context, cc *CaseContext) error {
 	}
 	defer stopTarget()
 
-	// 1. Idle tunnel closes within generous bound.
+	// 1. Idle tunnel closes within generous bound: T + F + 1 s.
 	p, conn, br, err := directTunnel(ctx, cc, k, targetAddr, "200ms")
 	if err != nil {
 		return err
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+	const idleDeadline = 200*time.Millisecond + 5*time.Second + time.Second
+	_ = conn.SetReadDeadline(time.Now().Add(idleDeadline))
 	t0 := time.Now()
 	one := make([]byte, 1)
 	n, rerr := br.Read(one)
@@ -136,7 +137,7 @@ func runTunnelIdleTimeout(ctx context.Context, cc *CaseContext) error {
 		return errors.New("idle tunnel read returned no data and no error")
 	}
 	if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
-		return fmt.Errorf("idle tunnel stayed open >4s despite -idle-timeout 200ms")
+		return fmt.Errorf("idle tunnel stayed open >%s despite -idle-timeout 200ms (want T+F+1s)", idleDeadline)
 	}
 	if elapsed < 100*time.Millisecond {
 		return fmt.Errorf("idle tunnel closed after only %s, before idle-timeout 200ms", elapsed)
