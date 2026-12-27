@@ -91,6 +91,11 @@ func runSelftest(args []string) int {
 		fmt.Fprintln(os.Stderr, "selftest:", err)
 		return 1
 	}
+	// The timed runs must never print the evidence from the preflight.
+	if goContestant.Env == nil {
+		goContestant.Env = make(map[string]string)
+	}
+	goContestant.Env["LAB_CHECK_HANDICAP"] = "0"
 	goEntry := bench.Contestant{Name: "go", Bin: goBin, Env: goContestant.Env}
 
 	allPass = true
@@ -212,21 +217,24 @@ func runSelftest(args []string) int {
 		if perr == nil {
 			base, perr = medianMetric(sumAAA.Rows, "S1", "cpu_per_1k")
 		}
-		var p25, p60 string
-		if perr == nil {
-			p25, perr = sizedHandicap(patch, baseDir, 25, base, perRound)
-		}
-		if perr == nil {
-			p60, perr = sizedHandicap(patch, baseDir, 60, base, perRound)
-		}
 		if perr != nil {
 			emit("handicap +60%", false, "calibration: %v", perr)
 			emit("handicap +25%", false, "calibration: %v", perr)
 		} else {
-			buildErr25 := buildHandicap(ctx, root, goContestant, p25, h25Bin)
-			buildErr60 := buildHandicap(ctx, root, goContestant, p60, h60Bin)
-			if buildErr25 != nil || buildErr60 != nil {
-				emit("handicap", false, "build failed: +25%%: %v; +60%%: %v", buildErr25, buildErr60)
+			prepare := func(pct int, bin string) error {
+				path, rounds, err := sizedHandicap(patch, baseDir, pct, base, perRound)
+				if err != nil {
+					return err
+				}
+				if err := buildHandicap(ctx, root, goContestant, path, bin); err != nil {
+					return err
+				}
+				return checkHandicap(ctx, bin, goContestant.Env, rounds)
+			}
+			if err := prepare(25, h25Bin); err != nil {
+				emit("handicap +25%", false, "before comparison: %v", err)
+			} else if err := prepare(60, h60Bin); err != nil {
+				emit("handicap +60%", false, "before comparison: %v", err)
 			} else {
 				hBlocks := 12
 				hDur := 1500 * time.Millisecond

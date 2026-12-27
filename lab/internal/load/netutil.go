@@ -394,6 +394,12 @@ const defaultHeaders = "Accept: */*\r\nAccept-Encoding: gzip, compress, deflate,
 
 var clientHeaders = defaultHeaders
 
+// S1Request builds the GET used by the load generator through a proxy.
+// The self-test sends several on the same connection before it measures.
+func S1Request(host string, bodySize int, seed uint64) []byte {
+	return buildS1Request(nil, host, bodySize, seed, "")
+}
+
 func buildS1Request(dst []byte, host string, bodySize int, seed uint64, token string) []byte {
 	dst = dst[:0]
 	dst = append(dst, "GET http://"...)

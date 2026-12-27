@@ -1,20 +1,34 @@
 --- a/internal/proxy/forward.go
 +++ b/internal/proxy/forward.go
-@@ -345,6 +345,17 @@
- // the client connection may carry a further request; false means it must be
- // closed, either because of an error or because a side signalled close.
- func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
-+	{
+@@ -6,6 +6,7 @@
+ 	"log/slog"
+ 	"net"
+ 	"net/http"
++	"os"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -370,3 +371,5 @@
++var reportHandicap = os.Getenv("LAB_CHECK_HANDICAP") == "1"
++
+ // readNextRequest reads the next request from the client connection under
+ // the read timeout. It returns nil when no further request will arrive. A
+ // malformed request gets a 400 on every iteration. A connection that fails or
+@@ -378,6 +381,17 @@
+ func (s *ClientSession) readNextRequest(iter int, fast *fastRequest) *http.Request {
+ 	req, err := s.readRequest(fast)
+ 	if err == nil {
 +		burn := uint64(0x9e3779b97f4a7c15)
-+		rounds := HANDICAP_ROUNDS + len(req.Method)
-+		for i := 0; i < rounds; i++ {
++		for range HANDICAP_ROUNDS {
 +			burn = burn*6364136223846793005 + 1442695040888963407
 +			burn ^= burn >> 29
++		}
++		if reportHandicap {
++			println("lab-burn", burn)
 +		}
 +		if burn == 0xdeadbeefdeadbeef {
 +			panic("handicap burn")
 +		}
-+	}
- 	injectForwardingHeaders(req, s.clientAddr, s.cfg.Forwarding)
- 	if s.proxyConn == nil {
- 		s.proxyConn = s.dialAndAuthUpstream(req)
+ 		return req
+ 	}
+ 	switch {
