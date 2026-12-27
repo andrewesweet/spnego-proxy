@@ -23,12 +23,6 @@ pub struct Stamp {
     waited: bool,
 }
 
-impl Stamp {
-    pub fn reused(&mut self) {
-        self.waited = false;
-    }
-}
-
 type Answer = Result<(String, Stamp), AuthError>;
 type Reply = Box<dyn FnOnce(Answer) + Send>;
 
@@ -89,11 +83,6 @@ impl Tokens {
             })),
         );
         answer.await.unwrap_or_else(|_| Err(stopped()))
-    }
-
-    /// A reused HTTP connection needs no new token, but still triggers a due refresh.
-    pub fn arrived(&self) {
-        self.submit(None, None);
     }
 
     /// A plain request never waits after a challenge.

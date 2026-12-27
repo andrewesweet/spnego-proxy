@@ -162,14 +162,14 @@ There was no race and no new optimisation.
 These are approximate minutes of implementation and local diagnosis, excluding waits for the
 shared machine. The line counts are additions and deletions including tests, by group of commits.
 HTTP includes the common flags and error mapping. Authentication includes the native check
-manifest and the refresh trigger on an existing connection. CONNECT includes transport and scheduling.
+manifest and the authenticated connection exemption. CONNECT includes transport and scheduling.
 The counts include review changes on top of the first pass, so the net diff is smaller. The README and this log are separate.
 
 | Group | Lines added | Lines removed | Minutes |
 | --- | ---: | ---: | ---: |
 | HTTP, CLI and routing | 1154 | 209 | 7 |
-| Breaker, proofs and Kerberos | 1713 | 479 | 14 |
-| CONNECT, relay and shutdown | 1089 | 167 | 10 |
+| Breaker, proofs and Kerberos | 1797 | 574 | 16 |
+| CONNECT, relay and shutdown | 1094 | 169 | 10 |
 
 **HTTP.** Keep the raw request head until the parser has ruled on it. This lets TRACE preserve
 octets and remove entire sensitive fields. Check for the head limit while looking for the empty
@@ -225,7 +225,12 @@ continues one pre-authentication exchange. Error 24 after a proof stops it befor
 switch methods. Other service errors allow MIT's referral fallback, except when the ticket
 must be retired or treated as suspect. The pause now starts at the end of the whole attempt.
 A blocked worker can be cancelled before the runtime stops. An unwinding worker releases its
-waiters. The HTTP keep-alive test proves that a due refresh starts without holding up the reply.
+waiters.
+
+The review originally recommended a refresh on a reused connection. The subsequent
+FEAT-KEEPALIVE-2 ruling exempts an authenticated plain connection. Its test now checks
+both a due ticket and an open breaker after expiry. A first write accepting no bytes can
+fall back to a fresh authenticated connection. No partially sent request is replayed.
 
 A TLS 1.2 peer may stop reading while it closes. Attempt the reply immediately and complete
 the download even if buffered ciphertext cannot flush. Tests cover a blocked upload, normal

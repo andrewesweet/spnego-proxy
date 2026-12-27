@@ -189,7 +189,10 @@ waits longer than L = 30 s in an attempt. The proxy holds a service ticket until
 usable or replaced. A 407 leaves it available while the KDC is down. The proxy requests a
 non-renewable TGT and logs in again at 5/6 of its lifetime while traffic is flowing.
 Only a request triggers KDC traffic. Each new upstream connection gets a fresh
-authenticator. Plain HTTP can reuse an authenticated connection. All state below belongs to one
+authenticator. Plain HTTP reuses a live authenticated connection without a token or a
+refresh, even after ticket expiry or while the breaker is open. If that connection fails
+before accepting a byte of the next request, the proxy obtains a token for a new one.
+All state below belongs to one
 process and is lost on restart. Two proxies with the same account spend failed logons separately.
 
 A KDC answer of 24 (`KDC_ERR_PREAUTH_FAILED`) marks the password value used for the proof at the

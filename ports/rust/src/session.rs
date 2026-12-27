@@ -144,7 +144,7 @@ struct Session<'a> {
     client_addr: SocketAddr,
     /// The authenticated connection to the upstream proxy, once a request has needed it.
     upstream: Option<Conn>,
-    stamp: Stamp,
+    stamp: Option<Stamp>,
     /// A connection to a target that bypasses the upstream. It only ever serves that target.
     direct: Option<(Endpoint, Conn)>,
     answered_before: bool,
@@ -201,7 +201,7 @@ async fn converse(
         buf: BytesMut::new(),
         client_addr,
         upstream: None,
-        stamp: Stamp::default(),
+        stamp: None,
         direct: None,
         answered_before: false,
         keep_on_error: false,
@@ -518,18 +518,27 @@ impl Session<'_> {
         let closing = head.closes();
         self.prepare(&mut head, framing);
         self.add_forwarding_fields(&mut head);
-        let mut conn = match self.upstream.take().and_then(Conn::if_quiet) {
-            Some(conn) => {
-                self.config.tokens.arrived();
-                conn
+        // A retained upstream is already authenticated. If its first write
+        // fails before accepting anything, the request (including its body)
+        // is still untouched and can start afresh. Never replay a partial write.
+        self.stamp = None;
+        let reused = if let Some(mut conn) = self.upstream.take().and_then(Conn::if_quiet) {
+            let request = head.to_bytes(true);
+            match conn.stream.write(&request).await {
+                Ok(n @ 1..) => Some((conn, request, n)),
+                _ => None,
             }
-            // The token authenticates the connection, so only its first request carries one.
+        } else {
+            None
+        };
+        let (mut conn, request, sent) = match reused {
+            Some(parts) => parts,
             None => match self.dial_upstream(&head, None, None).await {
                 Ok((conn, token, stamp)) => {
-                    self.stamp = stamp;
+                    self.stamp = Some(stamp);
                     head.fields
                         .push("Proxy-Authorization", format_args!("Negotiate {token}"));
-                    conn
+                    (conn, head.to_bytes(true), 0)
                 }
                 Err(error) => return self.answer(error, with_body).await,
             },
@@ -539,10 +548,9 @@ impl Session<'_> {
             "proto" => head.version.as_str(), "client_addr" => self.client_addr,
             "upstream_addr" => self.config.upstream.address);
         let next = self
-            .run_exchange(&mut conn, &head, framing, closing, true)
+            .run_exchange(&mut conn, &head, framing, closing, true, &request[sent..])
             .await;
         if matches!(next, Next::Continue) {
-            self.stamp.reused();
             self.upstream = Some(conn);
         }
         next
@@ -568,7 +576,14 @@ impl Session<'_> {
             },
         };
         let next = self
-            .run_exchange(&mut conn, &head, framing, closing, false)
+            .run_exchange(
+                &mut conn,
+                &head,
+                framing,
+                closing,
+                false,
+                &head.to_bytes(false),
+            )
             .await;
         if matches!(next, Next::Continue) {
             self.direct = Some((target, conn));
@@ -613,8 +628,8 @@ impl Session<'_> {
         framing: Framing,
         closing: bool,
         through_upstream: bool,
+        request: &[u8],
     ) -> Next {
-        let request = head.to_bytes(through_upstream);
         let terms = Terms {
             method: &head.method,
             client: head.version,
@@ -628,7 +643,7 @@ impl Session<'_> {
         let result = exchange(
             (&mut self.client, &mut self.buf),
             (&mut conn.stream, &mut conn.buf),
-            &request,
+            request,
             framing,
             &terms,
         )
@@ -650,8 +665,11 @@ impl Session<'_> {
     async fn fail(&mut self, failure: Failure, head: &RequestHead) -> Next {
         match failure {
             Failure::Reusable(answer, error) | Failure::Answer(answer, error) => {
-                if answer == ProxyError::AuthenticationRejected && !head.is_connect() {
-                    self.config.tokens.rejected(self.stamp);
+                if answer == ProxyError::AuthenticationRejected
+                    && !head.is_connect()
+                    && let Some(stamp) = self.stamp.take()
+                {
+                    self.config.tokens.rejected(stamp);
                 }
                 self.log_failed_answer(answer, &error, head);
                 self.answer(answer, !head.is("HEAD")).await
