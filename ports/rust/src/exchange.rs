@@ -293,8 +293,9 @@ fn http_date(time: Timestamp) -> String {
         .expect("only a year before 0 has no such form")
 }
 
-/// Writes a response head for the client. `body` is absent for an interim response.
-fn response_head(
+/// Writes a response head for the client. Interim responses and successful
+/// CONNECTs have no HTTP body and must carry no framing fields.
+pub(crate) fn response_head(
     mut head: ResponseHead,
     body: Option<&ResponseBody>,
     close: bool,

@@ -18,10 +18,10 @@ use tokio_util::sync::CancellationToken;
 use crate::auth::queue::{Stamp, Tokens};
 use crate::dial::{Conn, Dialer, Upstream};
 use crate::error::ProxyError;
-use crate::exchange::{Failure, Terms, exchange, final_head, relay_response, via};
+use crate::exchange::{Failure, Terms, exchange, final_head, relay_response, response_head, via};
 use crate::http::body::{Framing, FramingError, request_framing};
 use crate::http::head::{
-    REQUEST_HOP_BY_HOP, RequestError, RequestHead, ResponseHead, Target, Version, parse_request,
+    REQUEST_HOP_BY_HOP, RequestError, RequestHead, Target, Version, parse_request,
 };
 use crate::http::wire::{Patience, Progress, ReadError, Source};
 use crate::log;
@@ -126,7 +126,7 @@ enum Next {
     Continue,
     ClientOnly,
     /// The connection now belongs to a tunnel to this server.
-    Tunnel(Box<Conn>, String, String),
+    Tunnel(Box<Conn>, String, Vec<u8>),
     /// The client has its answer, and no more will follow.
     Close,
     /// Close with a reset, as a clean end would make a broken-off response look complete.
@@ -265,10 +265,7 @@ impl Session<'_> {
             }
             Next::Tunnel(server, target, answer) => {
                 let upstream = (!self.bypass).then(|| self.config.upstream.address.clone());
-                let relay = Relay::new(
-                    answer.as_bytes(),
-                    Some((self.client_addr, target.clone(), upstream)),
-                );
+                let relay = Relay::new(&answer, Some((self.client_addr, target.clone(), upstream)));
                 return Some(Tunnel {
                     client,
                     buf,
@@ -743,7 +740,7 @@ impl Session<'_> {
             head.fields
                 .set("Proxy-Authorization", format_args!("Negotiate {token}"));
             match self.connect_upstream(&mut conn, &head, deadline).await {
-                Ok(Some(response)) => return self.open_tunnel(conn, &response, &head),
+                Ok(Some(answer)) => return self.open_tunnel(conn, answer, &head),
                 Ok(None) => return Next::Close,
                 Err(Failure::Answer(ProxyError::AuthenticationRejected, _)) if retry.is_none() => {
                     log!(Info, "upstream challenged CONNECT, retrying", "client_addr" => self.client_addr);
@@ -760,7 +757,7 @@ impl Session<'_> {
         conn: &mut Conn,
         head: &RequestHead,
         deadline: Option<Instant>,
-    ) -> Result<Option<ResponseHead>, Failure> {
+    ) -> Result<Option<Vec<u8>>, Failure> {
         let (watch, mut client) = self.client.split();
         let talk = async {
             let setup_failed = |error| Failure::Answer(error, "tunnel setup timed out".into());
@@ -797,7 +794,10 @@ impl Session<'_> {
             .await
             .map_err(setup_failed)??;
             if (200..300).contains(&response.status) {
-                return Ok(Some(response));
+                // Queue the complete head ahead of any tunnel bytes already read.
+                let mut answer = Vec::new();
+                response_head(response, None, false, &terms, &mut answer);
+                return Ok(Some(answer));
             }
             log!(Debug, "upstream rejected CONNECT",
             "status" => response.status, "client_addr" => self.client_addr);
@@ -839,30 +839,16 @@ impl Session<'_> {
         };
         match result {
             Ok(conn) => {
-                let established = ResponseHead {
-                    version: Version::Http11,
-                    status: 200,
-                    reason: String::new(),
-                    fields: crate::http::head::Fields::default(),
-                };
-                self.open_tunnel(conn, &established, head)
+                let via = via(Version::Http11, &self.config.pseudonym);
+                let answer = format!("HTTP/1.1 200 OK\r\nVia: {via}\r\n\r\n");
+                self.open_tunnel(conn, answer.into_bytes(), head)
             }
             Err(error) => self.answer(error, true).await,
         }
     }
 
     /// Tells the client the tunnel is there.
-    fn open_tunnel(&mut self, conn: Conn, response: &ResponseHead, head: &RequestHead) -> Next {
-        // Only Via: a length would make some clients think that the tunnel is over already.
-        let mut answer = format!("HTTP/1.1 {} OK\r\n", response.status);
-        for via in response.fields.get_all("Via") {
-            answer.push_str("Via: ");
-            answer.push_str(&String::from_utf8_lossy(via));
-            answer.push_str("\r\n");
-        }
-        answer.push_str("Via: ");
-        answer.push_str(&via(response.version, &self.config.pseudonym));
-        answer.push_str("\r\n\r\n");
+    fn open_tunnel(&self, conn: Conn, answer: Vec<u8>, head: &RequestHead) -> Next {
         log!(Debug, "CONNECT tunnel established",
             "client_addr" => self.client_addr, "target" => head.authority.as_str());
         Next::Tunnel(Box::new(conn), head.authority.as_str().to_owned(), answer)

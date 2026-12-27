@@ -426,3 +426,24 @@ under FEAT-RULE-57. Both exercise CONNECT with IPv4 and IPv6 ready at the same t
 The toolchain, format, lint and test checks passed. Native checks passed 17 demands.
 Only FEAT-AUTH-10 remained NOT-COVERED. With `-known none` on seeds 431 and 829,
 the lab again accepted all 628 tunnel and 232 breaker scenarios without tool errors.
+
+### TUNNEL-4, 27 December 2026
+
+Two new session tests failed before `ce1c731`. A successful upstream CONNECT lost
+end-to-end fields. In a received `Via`, the byte `ff` became `ef bf bd`. A `Via`
+named by `Connection` survived. The proxy also omitted the receipt date.
+
+The ordinary response writer now prepares the agreement without HTTP body framing.
+It keeps the upstream reason phrase, filters the fields and appends our `Via`.
+It supplies a missing `Date` at receipt. Both tests passed, including repeated
+fields, a supplied date and the first two tunnel bytes. The direct 200 matched
+its previous bytes exactly. No new `unsafe`, FFI calls or C were needed.
+
+The test in `99bdb98` parses and validates zero for each of `-dial-timeout`,
+`-keepalive`, `-read-timeout`, `-response-timeout`, `-idle-timeout` and
+`-tunnel-setup-timeout` separately. Each cleared only its own session setting.
+
+On contract v2.3.2 the Rust checks and all 234 wire demands passed. None were
+unmeasured. Native checks passed 17 demands. Only FEAT-AUTH-10 remained uncovered.
+Tunnel seed 431 with `-known none` gave 314 accepts and no undecided verdicts.
+This catalogue did not yet test the missing agreement fields.

@@ -203,6 +203,11 @@ the direct connection succeeds or the upstream agrees. The rule for an invalid
 `Content-Length` does not apply to a 2xx to CONNECT. The first byte after the agreement
 belongs to the tunnel. Transfer-Encoding on an HTTP/1.0 response remains an error.
 
+For an upstream 2xx, the proxy forwards end-to-end fields in order, including repeated
+lines. It removes connection-specific fields, proxy authentication fields, framing and
+`Trailer`. It appends its own `Via` and adds the receipt time as `Date` if absent.
+On the direct route the proxy still sends its own 200 with only `Via`.
+
 The proxy retries a challenged CONNECT once on a new connection with a new token.
 A second 407 or a 407 to a plain request becomes a 502 with `received-status=407`.
 Other refusals retain the upstream status and content and append this proxy's status.
