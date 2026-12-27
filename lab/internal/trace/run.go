@@ -128,7 +128,7 @@ func (r *Rig) makeCert() error {
 }
 
 // rigKey groups the scenarios that can share one proxy process.
-func rigKey(s *Scenario) string {
+func rigKey(s *Scenario, place int) string {
 	key := s.Mode + "/" + s.Link
 	if s.Off {
 		key += "/off"
@@ -137,7 +137,7 @@ func rigKey(s *Scenario) string {
 		key += "/" + s.Far
 	}
 	if s.Solo() {
-		key += fmt.Sprintf("/solo-%d", s.Index)
+		key += fmt.Sprintf("/solo-%d", place)
 	}
 	return key
 }
@@ -275,7 +275,7 @@ func (r *Rig) Run(ctx context.Context, scenarios []*Scenario) ([]*Record, error)
 	groups := map[string][]int{}
 	var keys []string
 	for i, s := range scenarios {
-		k := rigKey(s)
+		k := rigKey(s, i)
 		if groups[k] == nil {
 			keys = append(keys, k)
 		}
@@ -283,18 +283,20 @@ func (r *Rig) Run(ctx context.Context, scenarios []*Scenario) ([]*Record, error)
 	}
 	records := make([]*Record, len(scenarios))
 	slots := make(chan struct{}, r.opt.Jobs)
-	starts := make(chan struct{}, 3)
+	starts, solos := make(chan struct{}, 3), make(chan struct{}, 8)
 	errs := make(chan error, len(keys))
 	var wg sync.WaitGroup
 	for _, k := range keys {
 		wg.Go(func() {
-			// A process of its own costs more than an exchange.
+			solo := scenarios[groups[k][0]].Solo()
+			if solo {
+				solos <- struct{}{}
+				defer func() { <-solos }()
+			}
+			// The start of a process costs more than an exchange.
 			starts <- struct{}{}
 			g, stop, err := r.start(ctx, k, scenarios[groups[k][0]])
-			solo := scenarios[groups[k][0]].Solo()
-			if !solo || err != nil {
-				<-starts
-			}
+			<-starts
 			defer stop()
 			if err != nil {
 				errs <- fmt.Errorf("%s: %w", k, err)
@@ -312,9 +314,7 @@ func (r *Rig) Run(ctx context.Context, scenarios []*Scenario) ([]*Record, error)
 				})
 			}
 			each.Wait()
-			if solo {
-				<-starts
-			} else {
+			if !solo {
 				r.leaks(g, base, len(groups[k]))
 			}
 			close(quit)

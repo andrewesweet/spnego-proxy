@@ -83,6 +83,8 @@ type Fault struct {
 	First  int        `json:"first"` // index of the first scenario that shows it
 	Best   *Judgement `json:"best"`
 	Shrunk int        `json:"shrunk"` // steps that shrinking took away
+
+	key string // the signature
 }
 
 // maxUndecided is the share of undecided runs that a run may have.
@@ -275,7 +277,7 @@ func RunSuite(ctx context.Context, opt SuiteOptions) (*Report, error) {
 			key, text := j.signature()
 			f := faults[key]
 			if f == nil {
-				f = &Fault{Rule: strings.Join(j.Rules(), ", "), Layer: j.Layer, Text: text, First: i, Best: j}
+				f = &Fault{Rule: strings.Join(j.Rules(), ", "), Layer: j.Layer, Text: text, First: i, Best: j, key: key}
 				faults[key] = f
 				r.Faults = append(r.Faults, f)
 			}

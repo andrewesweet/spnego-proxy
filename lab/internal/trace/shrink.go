@@ -3,20 +3,22 @@ package trace
 import (
 	"context"
 	"slices"
-	"strings"
+	"time"
 )
 
 // shrinkAll looks for a shorter scenario for each fault. Every round plays all
 // candidates of all faults at once, each three times, because a race need not
 // show every time, and gives them to TLC together.
 func shrinkAll(ctx context.Context, rig *Rig, opt SuiteOptions, faults []*Fault) error {
-	const maxFaults, rounds, tries = 6, 6, 3
+	const maxFaults, rounds, tries = 8, 6, 3
+	const budget = 25 * time.Second
+	started := time.Now()
 	todo := faults[:min(len(faults), maxFaults)]
 	busy := make([]bool, len(todo))
 	for i := range busy {
 		busy[i] = true
 	}
-	for range rounds {
+	for round := 0; round < rounds && time.Since(started) < budget; round++ {
 		var list []*Scenario
 		var owner []int
 		for i, f := range todo {
@@ -41,7 +43,7 @@ func shrinkAll(ctx context.Context, rig *Rig, opt SuiteOptions, faults []*Fault)
 		}
 		for n, j := range js {
 			f := todo[owner[n]]
-			if j.Verdict != Rejected || !shares(j.Rules(), strings.Split(f.Rule, ", ")) {
+			if !f.same(j) {
 				continue
 			}
 			if weight(j.Record.Scenario) < weight(f.Best.Record.Scenario) {
@@ -68,7 +70,7 @@ func shrinkAll(ctx context.Context, rig *Rig, opt SuiteOptions, faults []*Fault)
 	for n, j := range js {
 		f := todo[n/again]
 		f.Best.Attempts++
-		if j.Verdict == Rejected && shares(j.Rules(), strings.Split(f.Rule, ", ")) {
+		if f.same(j) {
 			f.Best.Again++
 		}
 	}
@@ -83,8 +85,13 @@ func playAndJudge(ctx context.Context, rig *Rig, opt SuiteOptions, list []*Scena
 	return Judge(ctx, opt.TLC, recs, opt.LimitF, opt.Known)
 }
 
-func shares(a, b []string) bool {
-	return slices.ContainsFunc(a, func(s string) bool { return slices.Contains(b, s) })
+// same reports whether a run shows this fault and not another one.
+func (f *Fault) same(j *Judgement) bool {
+	if j.Verdict != Rejected {
+		return false
+	}
+	key, _ := j.signature()
+	return key == f.key
 }
 
 // weight orders scenarios by how much a reader has to take in.

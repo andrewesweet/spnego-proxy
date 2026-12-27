@@ -87,7 +87,9 @@ func (t *TLC) run(ctx context.Context, module, cfg string, n int) ([]explained, 
 		}
 	}
 	started := time.Now()
-	cmd := exec.CommandContext(ctx, t.Java, "-XX:+UseSerialGC", "-Xss8m", "-Xmx1500m", "-cp", t.Jar, "tlc2.TLC",
+	// TLC unpacks its standard modules into the temporary directory, and two of
+	// them in one directory read each other's half-written files.
+	cmd := exec.CommandContext(ctx, t.Java, "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-Xss8m", "-Xmx1500m", "-Djava.io.tmpdir="+dir, "-cp", t.Jar, "tlc2.TLC",
 		"-workers", "1", "-metadir", filepath.Join(dir, "states"), "-config", "Run.cfg", "Run.tla")
 	cmd.Dir = dir
 	log, err := cmd.CombinedOutput()
