@@ -204,6 +204,9 @@ the proxy has read it before that instant. After the end of any attempt, the pro
 message for it. A reply that is read after the end grants nothing and marks nothing. What was read
 before the end keeps its effect: a TGT stays held as long as it is usable, and BREAKER-5
 decides about the mark from the answers that were read.
+No input from a KDC ends the proxy process. Treat an unusable reply
+as a failure under BREAKER-8 if the attempt ends without a service ticket.
+Only a confirmed acceptance refunds a proof under BREAKER-15.
 Given an attempt whose KDC has given only good answers and which waits for none, and whose login is not
 barred, then it goes on. It does not end as a failure before `L`. A good answer is one that grants, renews,
 refers or names the next step.

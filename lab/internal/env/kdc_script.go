@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"strings"
@@ -42,10 +43,12 @@ type KDCProxy struct {
 	tcp net.Listener
 	udp net.PacketConn
 
-	proofReqs atomic.Int64
-	renewReqs atomic.Int64
-	dropProof atomic.Bool
-	delay     atomic.Int64
+	proofReqs    atomic.Int64
+	renewReqs    atomic.Int64
+	dropProof    atomic.Bool
+	serviceError atomic.Int32
+	proofError   atomic.Int32
+	delay        atomic.Int64
 
 	mu              sync.Mutex
 	closed          bool // no connection is registered any more
@@ -65,6 +68,7 @@ type KDCProxy struct {
 	renewGrantCnt   int
 	serviceGrantCnt int
 
+	done      chan struct{}
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 }
@@ -142,7 +146,7 @@ func startKDCProxy(target, realm string, want int, opts KDCProxyOptions) (*KDCPr
 		return nil, errors.New("could not bind KDC relay on one TCP/UDP port")
 	}
 	p := &KDCProxy{
-		target: target, realm: realm, opts: opts, tcp: tcp, udp: udp,
+		target: target, realm: realm, opts: opts, tcp: tcp, udp: udp, done: make(chan struct{}),
 		conns:  make(map[net.Conn]struct{}),
 		asSeen: make(map[string]bool), tgsSeen: make(map[string]bool), proofSeen: make(map[string]bool),
 		asGranted: make(map[string]bool), renewGranted: make(map[string]bool),
@@ -239,6 +243,23 @@ func (p *KDCProxy) DistinctProofRequests() int {
 	return p.proofDistinct
 }
 
+// ProofsOnlyHere excludes transport copies also seen by the other
+// relay. Compare the sets after the attempt has ended.
+func (p *KDCProxy) ProofsOnlyHere(other *KDCProxy) int {
+	other.mu.Lock()
+	shared := maps.Clone(other.proofSeen)
+	other.mu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for key := range p.proofSeen {
+		if !shared[key] {
+			n++
+		}
+	}
+	return n
+}
+
 // DistinctTGSRequests is the number of different KRB_TGS_REQ messages seen.
 // Identical copies count once.
 func (p *KDCProxy) DistinctTGSRequests() int {
@@ -263,7 +284,27 @@ func (p *KDCProxy) ServiceGranted() int {
 }
 
 // kdcExchange is one message to the KDC. It has no end while the KDC is silent.
-type kdcExchange struct{ start, end time.Time }
+type kdcExchange struct {
+	start, end time.Time
+	as         bool
+	unknown    bool
+}
+
+// FirstAS reports the first AS request and the first release of error 6.
+// The second time is zero while the relay is withholding the answer.
+func (p *KDCProxy) FirstAS() (start, released time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, x := range p.asked {
+		if x.as && start.IsZero() {
+			start = x.start
+		}
+		if x.unknown && (released.IsZero() || x.end.Before(released)) {
+			released = x.end
+		}
+	}
+	return
+}
 
 // Requests counts all messages sent on to the KDC, including copies.
 func (p *KDCProxy) Requests() int {
@@ -292,15 +333,41 @@ func (p *KDCProxy) SlowestAnswer(since time.Time) time.Duration {
 }
 
 // ask passes a message to the KDC and measures the answer.
+// SetServiceError and SetProofError select the reply for the next phase of
+// a case. Zero restores forwarding to the disposable KDC.
+func (p *KDCProxy) SetServiceError(code int) { p.serviceError.Store(int32(code)) }
+func (p *KDCProxy) SetProofError(code int)   { p.proofError.Store(int32(code)) }
+
 func (p *KDCProxy) ask(roundTrip func(target string, req []byte) ([]byte, error), req []byte) ([]byte, error) {
 	p.mu.Lock()
 	n := len(p.asked)
-	p.asked = append(p.asked, kdcExchange{start: time.Now()})
+	p.asked = append(p.asked, kdcExchange{start: time.Now(), as: len(req) > 0 && req[0] == krb.TagASReq})
 	p.mu.Unlock()
-	reply, err := roundTrip(p.target, req)
-	time.Sleep(time.Duration(p.delay.Load()))
+	var reply []byte
+	var err error
+	proof, service := p.proofError.Load(), p.serviceError.Load()
+	switch {
+	case proof != 0 && p.isProofAS(req):
+		reply = scriptedKDCError(p.realm, int(proof))
+	case service != 0 && len(req) > 0 && req[0] == 0x6c && !p.isRenew(req):
+		reply = scriptedKDCError(p.realm, int(service))
+	default:
+		reply, err = roundTrip(p.target, req)
+	}
+	if delay := time.Duration(p.delay.Load()); delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-p.done:
+			return nil, net.ErrClosed
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.asked[n].as {
+		if tag, content, _, ok := krb.DER(reply); ok && tag == krb.TagError {
+			p.asked[n].unknown = krb.Number(krb.Field(krb.Inside(content, 0x30), 6)) == 6
+		}
+	}
 	p.asked[n].end = time.Now()
 	return reply, err
 }
@@ -308,6 +375,7 @@ func (p *KDCProxy) ask(roundTrip func(target string, req []byte) ([]byte, error)
 // Close stops the relay. It is idempotent.
 func (p *KDCProxy) Close() {
 	p.closeOnce.Do(func() {
+		close(p.done)
 		_ = p.tcp.Close()
 		_ = p.udp.Close()
 		p.mu.Lock()
@@ -429,7 +497,7 @@ func (p *KDCProxy) handleTCP(c net.Conn) {
 		proof := p.isProofAS(body)
 		p.noteRequest(body, renew, proof)
 		if renew && p.opts.DeclineRenewal {
-			if err := writeKDCFrame(c, krbErrorPolicy(p.realm)); err != nil {
+			if err := writeKDCFrame(c, scriptedKDCError(p.realm, 12)); err != nil {
 				return
 			}
 			continue
@@ -458,7 +526,7 @@ func (p *KDCProxy) handleUDP(pkt []byte, addr net.Addr) {
 	proof := p.isProofAS(pkt)
 	p.noteRequest(pkt, renew, proof)
 	if renew && p.opts.DeclineRenewal {
-		_, _ = p.udp.WriteTo(krbErrorPolicy(p.realm), addr)
+		_, _ = p.udp.WriteTo(scriptedKDCError(p.realm, 12), addr)
 		return
 	}
 	reply, err := p.ask(kdcRoundTripUDP, pkt)
@@ -686,7 +754,7 @@ func derInt(tag byte, v int) []byte {
 	return derWrap(tag, b)
 }
 
-func krbErrorPolicy(realm string) []byte {
+func scriptedKDCError(realm string, code int) []byte {
 	now := time.Now().UTC()
 	usec := now.Nanosecond() / 1000
 	principalBody := append(derWrap(0xa0, derInt(0x02, 2)),
@@ -698,7 +766,7 @@ func krbErrorPolicy(realm string) []byte {
 	fields = append(fields, derWrap(0xa1, derInt(0x02, 30))...)
 	fields = append(fields, derWrap(0xa4, derWrap(0x18, []byte(now.Format("20060102150405Z"))))...)
 	fields = append(fields, derWrap(0xa5, derInt(0x02, usec))...)
-	fields = append(fields, derWrap(0xa6, derInt(0x02, 12))...) // KDC_ERR_POLICY
+	fields = append(fields, derWrap(0xa6, derInt(0x02, code))...)
 	fields = append(fields, derWrap(0xa9, derWrap(0x1b, []byte(realm)))...)
 	fields = append(fields, derWrap(0xaa, principal)...)
 	return derWrap(0x7e, derWrap(0x30, fields))

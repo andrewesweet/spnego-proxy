@@ -78,7 +78,9 @@ remains and the attempt still permits it. Keep the original deadline L
 Each sending of a proof counts. A KDC error reply is no connection failure.
 **Freedom:** Order, shuffle and time per server within L.
 **Broken by:** One refused TCP connection opens the breaker despite a working second KDC.
-**Undecided:** The timing tolerance of BREAKER-3 applies.
+**Undecided:** The timing tolerance of BREAKER-3 applies. An AS request
+without a proof to a named primary after error 6 is outside this ruling.
+Timed copies already on their way when an error arrives are allowed.
 
 ### LIBRARY-5 Honour explicit encryption type lists
 

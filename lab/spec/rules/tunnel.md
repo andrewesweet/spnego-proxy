@@ -1014,6 +1014,20 @@ that the test cannot fix: after a cut it knows only that `bytes_up` is at least 
 and at most what the client sent. After `completed` both counts are exact, but with TLS 1.2 `bytes_up`
 is not, because the upstream's end discards the rest of the upload.
 
+### TUNNEL-21 Idle tunnels use less than two per cent of one core
+
+**Source:** Product decision.
+**Level:** MUST for the product.
+**Reading:** Keeping idle connections open should leave CPU time for active ones.
+**Rule:** Hold 200 established CONNECT tunnels open without traffic for
+five seconds. The proxy must use less than 100 ms of process CPU time
+in that interval. Each tunnel must still pass data in both directions.
+Test the direct and upstream routes separately.
+**Freedom:** Scheduling, polling and notification mechanisms.
+**Broken by:** Waking each tunnel on a short timer to check for work.
+**Undecided:** If process accounting, clock resolution, scheduling or
+descriptor limits prevent a reliable trial, report NOT-MEASURED.
+
 ## Open questions
 
 **1. F is 5 s,** adopted until the product owner objects. F has a price: a side that has not

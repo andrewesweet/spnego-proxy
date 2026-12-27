@@ -36,6 +36,22 @@ import (
 
 // Faults that -fault can plant, and the rule that each breaks.
 var faults = map[string]string{
+	"fifo-stop":           "TUNNEL-17: waits for a password pipe beyond shutdown",
+	"fifo-block":          "BREAKER-10: waits for a password pipe with a usable ticket",
+	"reset-deadline":      "LIBRARY-4: gives a second server a fresh L",
+	"count-failover":      "LIBRARY-4: counts the first failed dial as another attempt",
+	"error-failover":      "LIBRARY-4: treats a KDC error reply as a connection failure",
+	"head-no-clock":       "TUNNEL-16: ignores the write clock for the agreement",
+	"head-stale":          "TUNNEL-16: passing part of the agreement does not restart the write clock",
+	"head-abort":          "TUNNEL-4: abandons the held agreement on far abort",
+	"empty-refresh":       "BREAKER-6: starts a refresh that can replace nothing",
+	"expiry-again":        "BREAKER-16: gives a cold request a second attempt after expiry",
+	"refresh-replaced":    "BREAKER-16: refreshes a ticket already replaced",
+	"refresh-tokenless":   "BREAKER-16: refreshes on a tokenless GET",
+	"extend-pause":        "BREAKER-15: restarts the pause at a void",
+	"missing-void":        "BREAKER-8: counts no failure without the file",
+	"forget-doubt":        "BREAKER-7: drops doubt when login is barred",
+	"forget-rejection":    "BREAKER-5: forgets the rejected value",
 	"agreement-empty":     "TUNNEL-4: drops the received fields",
 	"agreement-reverse":   "TUNNEL-4: reverses the received field lines",
 	"agreement-option":    "TUNNEL-4: ignores Connection options",
@@ -340,7 +356,7 @@ func main() {
 		}
 		close(s.stop)
 		_ = ln.Close()
-		if c.fault == "outlive" || c.fault == "zero-drain" && c.drainTime == 0 {
+		if c.fault == "outlive" || c.fault == "fifo-stop" || c.fault == "zero-drain" && c.drainTime == 0 {
 			return
 		}
 		time.AfterFunc(max(c.drainTime, 0), s.deadline)
@@ -1044,7 +1060,11 @@ func (x *exchange) get(line string, fields map[string][]string, body []byte) boo
 		if s.fault == "plain-again" && ask == 1 {
 			continue
 		}
-		if !reused {
+		if reused && s.fault == "refresh-tokenless" {
+			s.auth.mu.Lock()
+			s.auth.start(true)
+			s.auth.mu.Unlock()
+		} else if !reused {
 			s.auth.denied(x.had)
 		}
 		x.refuse(502, "proxy_internal_error", "; received-status=407")
@@ -1700,7 +1720,12 @@ func (x *exchange) write(from, to *peer, first string) {
 			x.mu.Unlock()
 			return
 		}
-		chunk := []byte(first)
+		if first != "" && x.s.fault == "head-abort" && from.gone {
+			to.reset()
+			x.mu.Unlock()
+			return
+		}
+		chunk := []byte(first[:min(len(first), 64<<10)])
 		if first == "" {
 			n := len(from.held)
 			if saveLast && n > 1 {
@@ -1730,7 +1755,9 @@ func (x *exchange) write(from, to *peer, first string) {
 					x.last = time.Now()
 				}
 			}
-			x.wrote[dir] = time.Now()
+			if x.s.fault != "head-stale" || !x.head {
+				x.wrote[dir] = time.Now()
+			}
 		}
 		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) && !to.closed {
 			x.abort(to)
@@ -1802,7 +1829,7 @@ func (x *exchange) watch() {
 		}
 		if x.reason == "" && s.idle > 0 {
 			switch {
-			case (len(c.held) > 0 && now.Sub(x.wrote[0]) >= patience) || (len(f.held) > 0 || x.head) && now.Sub(x.wrote[1]) >= patience:
+			case (len(c.held) > 0 && now.Sub(x.wrote[0]) >= patience) || (len(f.held) > 0 || x.head && s.fault != "head-no-clock") && now.Sub(x.wrote[1]) >= patience:
 				x.end("write_timeout")
 			case now.Sub(x.last) >= s.idle:
 				x.end("idle_timeout")

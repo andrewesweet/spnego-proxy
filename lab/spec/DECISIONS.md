@@ -29,7 +29,9 @@ forwarding fields, terminal TRACE and connection reuse after a local error.
 
 The product owner kept the existing pseudonym comparison in STD-A2.
 HTTP-4 requires CRLF in requests, accepts LF in response heads and
-requires CRLF on the way to the client. Chunk framing stays as it was.
+requires CRLF on the way to the client. Chunk boundaries require CRLF. After a
+complete local 502, HTTP-14 governs the client connection. Discard the
+server connection that carried the framing error.
 
 ## Adopted until the product owner objects
 
@@ -51,6 +53,8 @@ product owner.
 | HTTP-11 | One JSON line at WARN mentioning `-allowed-ips` by the first exchange. Match the effective bind address, including wildcards. |
 | HTTP-13 | Include `jwt` for identity assertions such as Cf-Access-Jwt-Assertion and `signature` for signed requests such as X-Hub-Signature-256. Neither matches the other seven words. Match names only. |
 | HTTP-14 | When only consumption of a complete body is in doubt, verify the announced choice by reading to the end or obtaining the answer to another request. |
+| HTTP-15 | Reject an HTTP URI with user information locally or remove that information before serving. The rule covers TRACE echoes and all log levels. |
+| TUNNEL-21 | Less than two per cent of one core for 200 idle tunnels over five seconds. |
 | The flag of TUNNEL T2 | `-tunnel-setup-timeout`, default 10 minutes |
 
 ## Settled with the rules
@@ -59,7 +63,7 @@ product owner.
   `dns_lookup_kdc = true` requires discovery. False rules out KDC SRV queries. Each port
   documents its default. The order among equal priorities is outside the verdict.
 - **A request other than CONNECT gets no second try after a 407** (BREAKER-16). It causes a refresh, if
-  one is allowed then. Later requests work as soon as that refresh has brought a new ticket.
+  one is allowed then and the request carried a token. Later requests work as soon as that refresh has brought a new ticket.
 - **A refusal for lack of a Kerberos ticket is a 503 with `Retry-After`, or a 500 with
   `error=proxy_configuration_error`** (BREAKER-13). The first says "wait this long", the second "correct
   something". Used-up password proofs get the 503 with the rest of the pause. A 500 also follows when the

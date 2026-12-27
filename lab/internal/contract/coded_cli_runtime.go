@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -163,18 +164,113 @@ func startProxyDirect(ctx context.Context, cc *CaseContext, k *env.KDC, upstream
 	return "", nil, nil, fmt.Errorf("proxy did not log listening; output: %s", tailLines(buf.String(), 10))
 }
 
-// Never open an unrestricted listener on the host network. The lab's
-// private namespace has only loopback, so a wildcard bind is safe there.
+type listenerObservation struct {
+	listenLogged   bool
+	exchangeStatus int
+	exchangeErr    error
+	logs           []byte
+}
+
+func countUnrestrictedWarnings(logs []byte) int {
+	count := 0
+	for _, line := range bytes.Split(logs, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var entry map[string]any
+		if json.Unmarshal(line, &entry) != nil {
+			continue
+		}
+		if level, _ := entry["level"].(string); level != "WARN" {
+			continue
+		}
+		if !bytes.Contains(line, []byte("-allowed-ips")) {
+			continue
+		}
+		count++
+	}
+	return count
+}
+
+func checkListenerObservation(obs listenerObservation, want int) error {
+	var failures []error
+	if !obs.listenLogged {
+		failures = append(failures, errors.New("no INFO listening log before the first exchange"))
+	}
+	if obs.exchangeErr != nil {
+		failures = append(failures, fmt.Errorf("after listening: %w", obs.exchangeErr))
+	} else if obs.exchangeStatus != 400 {
+		failures = append(failures, fmt.Errorf("after listening: want 400, got %d", obs.exchangeStatus))
+	}
+	if got := countUnrestrictedWarnings(obs.logs); got != want {
+		failures = append(failures, fmt.Errorf("want %d -allowed-ips warnings, got %d", want, got))
+	}
+	return errors.Join(failures...)
+}
+
+// Dial the fixture's port. Wildcards need a concrete loopback address.
+func listenerDialAddr(host, port string) string {
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		if ip.To4() != nil {
+			host = net.IPv4(127, 0, 0, 1).String()
+		} else {
+			host = net.IPv6loopback.String()
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
+// listenerHostSafe refuses to start a listener that could be public on
+// the host network. Wildcard and non-loopback binds need the lab's private
+// network. A host name is resolved first so that it cannot hide such a bind.
+func listenerHostSafe(host string) error {
+	if os.Getenv("LAB_NET") == "private" {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsUnspecified() || !ip.IsLoopback() {
+			return notMeasured("%s listener needs the lab's private network", host)
+		}
+		return nil
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return notMeasured("resolve listener host %s: %v", host, err)
+	}
+	if len(ips) == 0 {
+		return notMeasured("resolve listener host %s: no addresses", host)
+	}
+	for _, ip := range ips {
+		if !ip.IsLoopback() {
+			return notMeasured("%s resolves to a non-loopback address and needs the lab's private network", host)
+		}
+	}
+	return nil
+}
+
 func checkListener(ctx context.Context, cc *CaseContext, host string, want int, flags ...string) error {
-	if host == "0.0.0.0" && os.Getenv("LAB_NET") != "private" {
-		return notMeasured("the wildcard listener needs the lab's private network")
+	if err := listenerHostSafe(host); err != nil {
+		return err
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+		ln, err := net.Listen("tcp6", net.JoinHostPort(net.IPv6loopback.String(), "0"))
+		if err != nil {
+			return notMeasured("IPv6 loopback unavailable: %v", err)
+		}
+		_ = ln.Close()
 	}
 	port, err := env.FreePort()
 	if err != nil {
 		return notMeasured("listener port: %v", err)
 	}
-	args := append(loginFlags(cc), flags...)
-	args[1] = fmt.Sprintf("%s:%d", host, port)
+	bind := net.JoinHostPort(host, fmt.Sprint(port))
+	args := loginFlags(cc)
+	if len(args) < 2 || args[0] != "-addr" {
+		return errors.New("loginFlags no longer starts with -addr")
+	}
+	args[1] = bind
+	args = append(args, flags...)
 	cmd := exec.CommandContext(ctx, cc.Bin, args...)
 	var logs lockedBuffer
 	cmd.Stderr = &logs
@@ -182,47 +278,36 @@ func checkListener(ctx context.Context, cc *CaseContext, host string, want int, 
 		return notMeasured("start proxy: %v", err)
 	}
 	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+
 	deadline := time.Now().Add(5 * time.Second)
-	listening := func() bool {
+	listening := false
+	for !listening {
 		for _, event := range JSONLogs([]byte(logs.String())) {
 			if event["msg"] == "listening" && event["level"] == "INFO" {
-				return true
+				listening = true
+				break
 			}
 		}
-		return false
-	}
-	for !listening() {
+		if listening {
+			break
+		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%s: no listening log: %s", host, tailLines(logs.String(), 8))
+			return fmt.Errorf("%s: no listening log: %s", bind, tailLines(logs.String(), 8))
 		}
 		if err := sleepCtx(ctx, 20*time.Millisecond); err != nil {
 			return err
 		}
 	}
-	// A listening log alone is insufficient. Require a local answer before
-	// counting the startup warnings. Unrelated warnings do not count.
-	addr := args[1]
-	if host == "0.0.0.0" {
-		addr = fmt.Sprintf("127.0.0.1:%d", port)
-	}
-	m, err := sendRequestAndRead(addr, "BAD\r\n\r\n")
+	dialAddr := listenerDialAddr(host, fmt.Sprint(port))
+	obs := listenerObservation{listenLogged: true}
+	m, err := sendRequestAndRead(dialAddr, "BAD\r\n\r\n")
 	if err != nil {
-		return fmt.Errorf("after listening: %w", err)
+		obs.exchangeErr = err
+	} else {
+		obs.exchangeStatus = m.StatusCode
 	}
-	if m.StatusCode != 400 {
-		return fmt.Errorf("after listening: want 400, got %d", m.StatusCode)
-	}
-	count := 0
-	for _, line := range strings.Split(logs.String(), "\n") {
-		var entry struct{ Level string }
-		if json.Unmarshal([]byte(line), &entry) == nil && entry.Level == "WARN" && strings.Contains(line, "-allowed-ips") {
-			count++
-		}
-	}
-	if count != want {
-		return fmt.Errorf("%s: want %d -allowed-ips warnings, got %d", host, want, count)
-	}
-	return nil
+	obs.logs = []byte(logs.String())
+	return checkListenerObservation(obs, want)
 }
 
 func runCLINonLoopbackWarning(ctx context.Context, cc *CaseContext) error {
