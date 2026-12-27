@@ -211,3 +211,43 @@ func TestTunnelTLSBareFINIsAnAbort(t *testing.T) {
 		t.Fatalf("reason %q, want remote_aborted", tunnel.reason)
 	}
 }
+
+func TestTunnelCutReasons(t *testing.T) {
+	for _, reason := range []string{"shutdown", "write_timeout"} {
+		t.Run(reason, func(t *testing.T) {
+			client, conn, peer, upstream := newTunnelTestConnections(t, "pipe")
+			force, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			tunnel := newTunnel(conn, peer, bufio.NewReader(conn), bufio.NewReader(peer), 200*time.Millisecond)
+			tunnel.force = force
+			done := make(chan struct{})
+			go func() { defer close(done); tunnel.run() }()
+			// The upload is blocked on the unread upstream. A download continues
+			// to advance the shared idle clock, isolating the write deadline.
+			if _, err := client.Write([]byte("held")); err != nil {
+				t.Fatal(err)
+			}
+			if reason == "shutdown" {
+				cancel()
+			} else {
+				go func() { _, _ = io.Copy(io.Discard, client) }()
+				go func() {
+					for {
+						if _, err := upstream.Write([]byte("reply")); err != nil {
+							return
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+				}()
+			}
+			select {
+			case <-done:
+				if tunnel.reason != reason {
+					t.Errorf("reason %q, want %s", tunnel.reason, reason)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("tunnel did not reset promptly")
+			}
+		})
+	}
+}

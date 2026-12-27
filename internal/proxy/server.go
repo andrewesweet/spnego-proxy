@@ -76,6 +76,10 @@ func (s sessionSlots) release() {
 // promotion to a served session, or after the refusal has drained.
 func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Duration) {
 	var wg sync.WaitGroup
+	// A committed tunnel holds a read lock through its final log line.
+	// At D wait only for these coordinators to apply the forced close,
+	// never for an unrelated HTTP handler still waiting on an origin.
+	var tunnels sync.RWMutex
 	slots := newSessionSlots(cfg.MaxConns)
 	var waiting sessionSlots
 	if slots != nil {
@@ -118,15 +122,17 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 					return
 				}
 				stop := context.AfterFunc(force, func() { resetConn(conn) })
-				defer stop()
 				t := serveClient(ctx, conn, cfg)
+				stop()
 				if t == nil {
 					slots.release()
 					return
 				}
 				// A new goroutine starts with a small stack, and this
 				// one's goes back. wg cannot reach zero in between.
+				tunnels.RLock()
 				wg.Go(func() {
+					defer tunnels.RUnlock()
 					defer slots.release()
 					t.run()
 				})
@@ -152,11 +158,8 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 	case <-deadline.C:
 		cancel()
 		slog.Warn("drain timeout exceeded, forcing exit")
-		// Give the relay coordinators a scheduling turn to reset and log.
-		select {
-		case <-done:
-		case <-time.After(100 * time.Millisecond):
-		}
+		tunnels.Lock()
+		tunnels.Unlock()
 	}
 }
 

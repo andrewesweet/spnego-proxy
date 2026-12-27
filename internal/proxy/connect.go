@@ -275,6 +275,9 @@ func (t *tunnel) run() {
 		case <-stop:
 			stop = nil
 			t.cut("shutdown")
+			if t.reason == "completed" {
+				continue
+			}
 			for i := range t.halves {
 				t.reset(i)
 			}
