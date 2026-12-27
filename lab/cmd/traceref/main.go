@@ -36,6 +36,16 @@ import (
 
 // Faults that -fault can plant, and the rule that each breaks.
 var faults = map[string]string{
+	"agreement-empty":     "TUNNEL-4: drops the received fields",
+	"agreement-reverse":   "TUNNEL-4: reverses the received field lines",
+	"agreement-option":    "TUNNEL-4: ignores Connection options",
+	"agreement-auth":      "TUNNEL-4: forwards Proxy-Authentication-Info",
+	"agreement-framing":   "TUNNEL-4: forwards Transfer-Encoding",
+	"agreement-no-date":   "TUNNEL-4: leaves out the missing Date",
+	"agreement-via-first": "TUNNEL-4: puts its Via first",
+	"zero-read":           "HTTP-10: zero expires at the start of the request",
+	"zero-dial":           "HTTP-10: zero expires at the start of the handshake",
+
 	"log-as-type":         "LIBRARY: logs the login encryption type but hides the empty service list",
 	"log-remote-type":     "LIBRARY: reports only a KDC type error for an empty service list",
 	"silent-types":        "LIBRARY: omits the local report for an empty service list",
@@ -161,10 +171,10 @@ const (
 type config struct {
 	addr, allow, proxy, noproxy, ports, ca, fault, variant string
 
-	useTLS, insecure                bool
-	dial, response, idle, drainTime time.Duration
-	setup                           time.Duration
-	maxConns                        int
+	useTLS, insecure                      bool
+	read, dial, response, idle, drainTime time.Duration
+	setup                                 time.Duration
+	maxConns                              int
 	*auth
 }
 
@@ -192,6 +202,7 @@ func main() {
 	fs.StringVar(&c.ca, "upstream-ca", "", "")
 	fs.BoolVar(&c.insecure, "upstream-tls-insecure", false, "")
 	fs.BoolVar(&c.useTLS, "upstream-tls", false, "")
+	fs.DurationVar(&c.read, "read-timeout", 30*time.Second, "")
 	fs.DurationVar(&c.dial, "dial-timeout", 30*time.Second, "")
 	fs.DurationVar(&c.response, "response-timeout", 5*time.Minute, "")
 	fs.DurationVar(&c.idle, "idle-timeout", 5*time.Minute, "")
@@ -229,7 +240,7 @@ func main() {
 	case *names:
 		printNames()
 		return
-	case c.drainTime < 0 && c.fault != "minus-drain", c.dial < 0, c.response < 0, c.idle < 0, c.setup < 0, c.c < 0:
+	case c.drainTime < 0 && c.fault != "minus-drain", c.read < 0, c.dial < 0, c.response < 0, c.idle < 0, c.setup < 0, c.c < 0:
 		fmt.Fprintln(os.Stderr, "negative duration")
 		os.Exit(1)
 	case c.badLimits():
@@ -625,6 +636,9 @@ func (s *server) serve(x *exchange) {
 	if s.fault == "setup-early" {
 		x.admit()
 	}
+	if s.read > 0 || s.fault == "zero-read" {
+		_ = c.SetReadDeadline(time.Now().Add(s.read))
+	}
 	// Stop also wakes an idle client whose place was granted just
 	// before the signal. An admitted exchange keeps its own clocks.
 	ready := make(chan struct{})
@@ -643,6 +657,7 @@ func (s *server) serve(x *exchange) {
 	br := bufio.NewReaderSize(c, 8<<10)
 	head, err := readHead(br)
 	close(ready)
+	_ = c.SetReadDeadline(time.Time{})
 	if err != nil {
 		return
 	}
@@ -1199,7 +1214,9 @@ func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 	if conf != nil {
 		below := &eofConn{Conn: raw}
 		tc := tls.Client(below, conf)
-		_ = raw.SetDeadline(started.Add(limit))
+		if limit > 0 || x.s.fault == "zero-dial" {
+			_ = raw.SetDeadline(started.Add(limit))
+		}
 		shaken := make(chan struct{})
 		go func() {
 			select {
@@ -1368,7 +1385,7 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 			rest, _ := br.Peek(br.Buffered())
 			far.r = io.MultiReader(bytes.NewReader(slices.Clone(rest)), far.conn)
 			settled() // from here on an abort starts a final drain
-			x.tunnel(far, "HTTP/1.1 "+strings.Join(parts[1:], " ")+"\r\n\r\n")
+			x.tunnel(far, s.agreement("HTTP/1.1 "+strings.Join(parts[1:], " "), head, fields))
 			return false
 		case status == 407 && (number == 1 || number == 2 && s.fault == "third-connect"):
 			return true
