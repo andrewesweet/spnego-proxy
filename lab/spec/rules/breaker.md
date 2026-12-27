@@ -202,6 +202,8 @@ decides about the mark from the answers that were read.
 Given an attempt whose KDC has given only good answers and which waits for none, and whose login is not
 barred, then it goes on. It does not end as a failure before `L`. A good answer is one that grants, renews,
 refers or names the next step.
+Given an attempt that has not ended and waits for no answer, neither from a KDC nor in the search for one,
+then at once it sends its next message or ends. This holds for its first message too.
 Given an attempt that has sent a packet to a KDC, when any or all of its clients leave, then it
 goes on as if they had stayed. Its end has its full effect.
 Given a refresh in which no request ever was, then it is not withdrawn.
@@ -213,7 +215,8 @@ bound attempts and proofs, and no rule bounds the number of packets.
 **Broken by:** The KDC takes 2 s and the password is wrong. `curl --max-time 1` runs in a loop.
 Each run cancels its login unseen. The account is locked within a minute.
 **Undecided:** An answer that the KDC sends within 1 s of `L`. A message that reaches the KDC up
-to 1 s after `L`. The admission itself is hidden. It lies between the arrival of the request and
+to 1 s after `L`. A message that follows the answer before it, or the admission, by less than 1 s. The
+admission itself is hidden. It lies between the arrival of the request and
 the first packet to the KDC.
 
 ## Protecting the account
@@ -363,7 +366,10 @@ KDC declines the renewal, and the proxy gives up although the password is good.
 1 s of the end of the pause. A test cannot tell a KDC message that a clock caused from one that a
 request in the same second caused, so it leaves the proxy idle for a while and then looks. A proxy
 that gets no request in the last sixth does not replace its TGT, and that is right. A test sees the
-replacement at the KDC: an AS exchange, or a renewal that was granted.
+replacement at the KDC: an AS exchange, or a renewal that was granted. A TGT with a lifetime below 30
+minutes: the early end that "usable" allows can then cover the whole last sixth. A proxy that uses it
+fully never holds a usable TGT that is due, so its login can come with a service ticket that has ended
+too. A test sees a missing refresh only where the service ticket is clearly younger than its TGT.
 
 ### BREAKER-7 A TGT that the KDC refuses is replaced
 
