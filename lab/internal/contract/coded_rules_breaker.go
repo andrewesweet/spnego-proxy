@@ -112,15 +112,8 @@ func breakerRefusal(m *Message, up *RecordingUpstream, wantReqs int, label strin
 	if m.StatusCode != 502 {
 		return fmt.Errorf("%s: status want 502, got %d %q", label, m.StatusCode, string(m.Body))
 	}
-	ok := false
-	for _, e := range proxyStatusErrors(m.Fields) {
-		if e == "proxy_internal_error" {
-			ok = true
-			break
-		}
-	}
-	if !ok {
-		return fmt.Errorf("%s: Proxy-Status errors %v, want proxy_internal_error (header %q)", label, proxyStatusErrors(m.Fields), m.Joined("Proxy-Status"))
+	if err := checkOwnError(m.Fields, "proxy_internal_error"); err != nil {
+		return fmt.Errorf("%s: %w", label, err)
 	}
 	if len(m.Values("Retry-After")) != 0 {
 		return fmt.Errorf("%s: Retry-After present (%q), want absent", label, m.Joined("Retry-After"))

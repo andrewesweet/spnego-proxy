@@ -905,9 +905,12 @@ func r2ResetClassificationVariant(ctx context.Context, cc *CaseContext, label st
 		if _, err := io.WriteString(conn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"); err != nil {
 			return fmt.Errorf("write CONNECT: %w", err)
 		}
+		if tl, ok := ln.(*net.TCPListener); ok {
+			_ = tl.SetDeadline(time.Now().Add(5 * time.Second))
+		}
 		accepted, err := ln.Accept()
 		if err != nil {
-			return err
+			return fmt.Errorf("the proxy opened no connection to the upstream for a CONNECT: %w", err)
 		}
 		if tc, ok := accepted.(*net.TCPConn); ok {
 			_ = tc.SetLinger(0)

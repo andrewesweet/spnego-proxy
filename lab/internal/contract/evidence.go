@@ -117,6 +117,10 @@ func newTicketGranted(ctx context.Context, relay *env.KDCProxy, since time.Time,
 // case judges by it. Within 1 s both values are accepted (BREAKER-1, 5).
 const fileSettled = 1200 * time.Millisecond
 
+// attemptSettled is how long after an attempt a case waits before it judges by
+// its end. Within 1 s both sides of the end are accepted (BREAKER-1, 16).
+const attemptSettled = 1200 * time.Millisecond
+
 // probeRoom is how long before the last moment that is provably too early a
 // case sends its probe.
 const probeRoom = 300 * time.Millisecond

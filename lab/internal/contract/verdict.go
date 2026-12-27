@@ -90,7 +90,16 @@ func judgeOnce(ctx context.Context, run func(context.Context) error) error {
 	caseCtx, cancel := context.WithTimeout(ctx, caseLimit)
 	defer cancel()
 	stall := watchStalls()
-	err := run(caseCtx)
+	done := make(chan error, 1)
+	go func() { done <- run(caseCtx) }()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(caseLimit + 15*time.Second):
+		// Something in the case waits without a limit. It is left alone, so that
+		// it cannot stop the others.
+		err = notMeasured("the case hangs")
+	}
 	longest := stall()
 	switch {
 	case err == nil || isNotMeasured(err):

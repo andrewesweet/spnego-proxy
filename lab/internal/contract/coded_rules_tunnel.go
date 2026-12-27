@@ -92,41 +92,39 @@ func ruleHeaderJoined(fields []HeaderField, name string) string {
 	return strings.Join(ruleHeaderValues(fields, name), ", ")
 }
 
-// proxyStatusErrors returns the error parameter of each spnego-proxy member
-// of Proxy-Status. Other parameters and their order are free (TUNNEL-6
-// Freedom: further parameters of Proxy-Status).
-func proxyStatusErrors(fields []HeaderField) []string {
-	var out []string
-	for _, joined := range ruleHeaderValues(fields, "Proxy-Status") {
-		for _, member := range strings.Split(joined, ",") {
-			parts := strings.Split(member, ";")
-			if len(parts) == 0 {
-				continue
-			}
-			if !strings.EqualFold(strings.TrimSpace(parts[0]), "spnego-proxy") {
-				continue
-			}
-			for _, param := range parts[1:] {
-				key, value, ok := strings.Cut(strings.TrimSpace(param), "=")
-				if !ok {
-					continue
-				}
-				if strings.EqualFold(strings.TrimSpace(key), "error") {
-					out = append(out, strings.Trim(strings.TrimSpace(value), `"`))
-				}
-			}
-		}
+// checkOwnError checks the last member of Proxy-Status, which is the one of the
+// proxy next to the client (RFC 9209 §2). An earlier member does not make up
+// for a last one that says something else.
+func checkOwnError(fields []HeaderField, want string) error {
+	members := ptProxyStatusMembers(fields)
+	if len(members) == 0 {
+		return fmt.Errorf("no Proxy-Status, want error=%s", want)
 	}
-	return out
+	raw := members[len(members)-1]
+	last, err := ptParseStatusMember(raw)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(last.name, "spnego-proxy") || last.params["error"] != want {
+		return fmt.Errorf("the last member of Proxy-Status is %q, want spnego-proxy with error=%s (whole value %q)", raw, want, ruleHeaderJoined(fields, "Proxy-Status"))
+	}
+	return nil
 }
 
-func hasProxyStatusError(fields []HeaderField, want string) bool {
-	for _, got := range proxyStatusErrors(fields) {
-		if got == want {
-			return true
-		}
+// checkReceived407 checks the row of TUNNEL-6 for a refusal after a 407.
+func checkReceived407(fields []HeaderField) error {
+	if err := checkOwnError(fields, "proxy_internal_error"); err != nil {
+		return err
 	}
-	return false
+	members := ptProxyStatusMembers(fields)
+	last, err := ptParseStatusMember(members[len(members)-1])
+	if err != nil {
+		return err
+	}
+	if got := last.params["received-status"]; got != "407" {
+		return fmt.Errorf("the last member of Proxy-Status is %q, want received-status=407", last.raw)
+	}
+	return nil
 }
 
 type rawHTTPResponse struct {
@@ -248,34 +246,49 @@ func readAllClient(conn net.Conn, timeout time.Duration) (raw []byte, endErr err
 	return readAllFrom(conn, conn, timeout)
 }
 
-// checkOneFinalErrorAnswer enforces TUNNEL-4 "An exchange has at most one
-// final answer", TUNNEL-5's reading of the whole header section, and the
-// status and Proxy-Status error of the TUNNEL-6 cause table. Interim 1xx
-// responses other than 101 may be passed on or withheld.
-func checkOneFinalErrorAnswer(conn net.Conn, wantStatus int, wantToken string, timeout time.Duration) error {
-	raw, endErr, timedOut := readAllClient(conn, timeout)
-	if timedOut {
-		return fmt.Errorf("connection stayed open for %s after CONNECT; raw bytes %s", timeout, rawSnippet(raw, 512))
+// closedFinal checks everything that a client has read up to the end of its
+// connection: TUNNEL-4 "An exchange has at most one final answer", with its
+// whole body, and TUNNEL-8, by which the proxy then makes its own end. Interim
+// 1xx responses other than 101 may be passed on or withheld.
+func closedFinal(raw []byte, endErr error, timedOut bool) (rawHTTPResponse, error) {
+	switch {
+	case timedOut:
+		return rawHTTPResponse{}, fmt.Errorf("the connection stayed open after the CONNECT; raw bytes %s", rawSnippet(raw, 512))
+	case len(raw) == 0:
+		return rawHTTPResponse{}, fmt.Errorf("no answer before the connection ended (%v)", endErr)
 	}
-	if len(raw) == 0 {
-		return fmt.Errorf("no answer before connection ended (%v); raw bytes %s", endErr, rawSnippet(raw, 512))
-	}
-	responses, perr := parseRawHTTPResponses(raw, true)
-	if perr != nil {
-		return fmt.Errorf("%w; raw bytes %s", perr, rawSnippet(raw, 512))
+	responses, err := parseRawHTTPResponses(raw, true)
+	if err != nil {
+		return rawHTTPResponse{}, fmt.Errorf("%w; raw bytes %s", err, rawSnippet(raw, 512))
 	}
 	finals := finalHTTPResponses(responses)
 	if len(finals) != 1 {
-		return fmt.Errorf("want exactly one final answer, got %d (%d response heads total); raw bytes %s", len(finals), len(responses), rawSnippet(raw, 512))
+		return rawHTTPResponse{}, fmt.Errorf("want exactly one final answer, got %d (%d response heads in all); raw bytes %s", len(finals), len(responses), rawSnippet(raw, 512))
 	}
-	final := finals[0]
+	if !finals[0].bodyComplete {
+		return finals[0], fmt.Errorf("the connection ended (%v) before the body that the header announces was complete; raw bytes %s", endErr, rawSnippet(raw, 512))
+	}
+	if !errors.Is(endErr, io.EOF) {
+		return finals[0], fmt.Errorf("the connection ended with %v after the refusal, want an ordinary end; raw bytes %s", endErr, rawSnippet(raw, 512))
+	}
+	return finals[0], nil
+}
+
+// checkOneFinalErrorAnswer enforces the status and the Proxy-Status error of
+// the TUNNEL-6 cause table, and that the refusal is whole and the last thing on
+// the connection.
+func checkOneFinalErrorAnswer(conn net.Conn, wantStatus int, wantToken string, timeout time.Duration) error {
+	raw, endErr, timedOut := readAllClient(conn, timeout)
+	final, err := closedFinal(raw, endErr, timedOut)
+	if err != nil {
+		return err
+	}
 	if final.status != wantStatus {
 		return fmt.Errorf("status: want %d, got %d (Proxy-Status %q); raw bytes %s",
 			wantStatus, final.status, ruleHeaderJoined(final.fields, "Proxy-Status"), rawSnippet(raw, 512))
 	}
-	if wantToken != "" && !hasProxyStatusError(final.fields, wantToken) {
-		return fmt.Errorf("Proxy-Status: want error=%s, got errors %v (whole value %q); raw bytes %s",
-			wantToken, proxyStatusErrors(final.fields), ruleHeaderJoined(final.fields, "Proxy-Status"), rawSnippet(raw, 512))
+	if wantToken != "" {
+		return checkOwnError(final.fields, wantToken)
 	}
 	return nil
 }
@@ -295,7 +308,7 @@ type ruleServer struct {
 func startRuleServer(handler func(s *ruleServer, idx int, c net.Conn)) (*ruleServer, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return nil, err
+		return nil, notMeasured("start the far side: %w", err)
 	}
 	s := &ruleServer{
 		addr:   ln.Addr().String(),
@@ -310,6 +323,13 @@ func startRuleServer(handler func(s *ruleServer, idx int, c net.Conn)) (*ruleSer
 				return
 			}
 			s.mu.Lock()
+			select {
+			case <-s.closed: // Close has swept the connections already
+				s.mu.Unlock()
+				_ = c.Close()
+				return
+			default:
+			}
 			idx := s.accepted
 			s.accepted++
 			s.conns[c] = struct{}{}
@@ -388,11 +408,12 @@ func ruleBufferContains(data, marker []byte) bool {
 //     is not admitted, neither the far side nor the KDC."
 //   - "Freedom: The body of the 400."
 func runRuleTunnel2(ctx context.Context, cc *CaseContext) error {
-	k, err := startFreshKDC(ctx)
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 
 	bad := []struct {
 		name string
@@ -403,73 +424,46 @@ func runRuleTunnel2(ctx context.Context, cc *CaseContext) error {
 		{"two-Content-Length-fields", "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n"},
 		{"Transfer-Encoding-with-forbidden-port", "CONNECT example.com:25 HTTP/1.1\r\nHost: example.com:25\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"},
 	}
-	var failures []error
-	for _, tc := range bad {
+	refused := func(req string) error {
 		up, err := StartRecordingUpstream()
 		if err != nil {
-			failures = append(failures, fmt.Errorf("%s: start upstream: %w", tc.name, err))
-			continue
+			return err
 		}
+		defer up.Close()
 		p, err := cc.startProxy(ctx, k, up.Addr, nil)
 		if err != nil {
-			up.Close()
-			failures = append(failures, fmt.Errorf("%s: start proxy: %w", tc.name, err))
-			continue
+			return fmt.Errorf("start proxy: %w", err)
 		}
+		defer p.Stop()
 		// Let a lazy proxy settle so counts include only this CONNECT's effect.
-		time.Sleep(100 * time.Millisecond)
-		as0, err := k.ASReqs()
-		if err != nil {
-			failures = append(failures, fmt.Errorf("%s: KDC AS count: %w", tc.name, err))
-			continue
+		if err := sleepCtx(ctx, 100*time.Millisecond); err != nil {
+			return err
 		}
-		tgs0, err := k.TGSReqs()
-		if err != nil {
-			failures = append(failures, fmt.Errorf("%s: KDC TGS count: %w", tc.name, err))
-			continue
-		}
-		conns0 := up.Connections()
-		reqs0 := len(up.Requests())
-
+		seen := countKDC(relay)
+		conns0, reqs0 := up.Connections(), len(up.Requests())
 		conn, err := dialRuleProxy(ctx, p.Addr, 3*time.Second)
 		if err != nil {
-			failures = append(failures, fmt.Errorf("%s: dial proxy: %w", tc.name, err))
-			_ = p.Stop()
-			up.Close()
-			continue
+			return fmt.Errorf("dial proxy: %w", err)
 		}
+		defer conn.Close()
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		if _, err := io.WriteString(conn, tc.req); err != nil {
-			_ = conn.Close()
-			failures = append(failures, fmt.Errorf("%s: write CONNECT: %w", tc.name, err))
-			_ = p.Stop()
-			up.Close()
-			continue
+		if _, err := io.WriteString(conn, req); err != nil {
+			return fmt.Errorf("write CONNECT: %w", err)
 		}
-		err = checkOneFinalErrorAnswer(conn, 400, "", 2*time.Second)
+		errs := []error{checkOneFinalErrorAnswer(conn, 400, "", 2*time.Second)}
 		_ = conn.Close()
-		if err != nil {
-			failures = append(failures, fmt.Errorf("%s: %w", tc.name, err))
-		}
-		time.Sleep(150 * time.Millisecond)
-		as1, err := k.ASReqs()
-		if err == nil {
-			var tgs1 int
-			tgs1, err = k.TGSReqs()
-			if err == nil && (as1 != as0 || tgs1 != tgs0) {
-				err = fmt.Errorf("KDC contacted for a CONNECT that TUNNEL-2 refuses: AS %d->%d TGS %d->%d; KDC tail: %s",
-					as0, as1, tgs0, tgs1, k.LogTail(5))
-			}
-		}
-		if err != nil {
-			failures = append(failures, fmt.Errorf("%s: %w", tc.name, err))
-		}
+		errs = append(errs, silentKDC(ctx, relay, seen, "a CONNECT that TUNNEL-2 refuses"))
 		if up.Connections() != conns0 || len(up.Requests()) != reqs0 {
-			failures = append(failures, fmt.Errorf("%s: upstream proxy contacted for a CONNECT that TUNNEL-2 refuses: connections %d->%d requests %d->%d",
-				tc.name, conns0, up.Connections(), reqs0, len(up.Requests())))
+			errs = append(errs, fmt.Errorf("upstream proxy contacted for a CONNECT that TUNNEL-2 refuses: connections %d->%d requests %d->%d",
+				conns0, up.Connections(), reqs0, len(up.Requests())))
 		}
-		_ = p.Stop()
-		up.Close()
+		return errors.Join(errs...)
+	}
+	var failures []error
+	for _, tc := range bad {
+		if err := refused(tc.req); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", tc.name, err))
+		}
 	}
 
 	// One Content-Length field "0" declares nothing and is admitted.
@@ -502,7 +496,7 @@ func runRuleTunnel2(ctx context.Context, cc *CaseContext) error {
 			failures = append(failures, fmt.Errorf("Content-Length-0 admitted: status want 200, got %d", resp.StatusCode))
 		} else {
 			reqs := up.Requests()
-			if len(reqs) != 1 || reqs[0].Method != "CONNECT" || reqs[0].Target != "example.com:443" {
+			if len(reqs) != 1 || reqs[0].Method != "CONNECT" || !ptSameTarget(reqs[0].Target, "example.com:443") {
 				var got []string
 				for _, r := range reqs {
 					got = append(got, r.Method+" "+r.Target)
@@ -1143,7 +1137,7 @@ func waitProxyReceived(sender net.Conn, proxyLocalPort, proxyRemotePort int, tim
 	for {
 		pending, err := sendQueueBytes(sender)
 		if err != nil {
-			return fmt.Errorf("TIOCOUTQ: %w", err)
+			return notMeasured("TIOCOUTQ: %w", err)
 		}
 		lastPending = pending
 		q, ok, err := procTCPRxQueue(proxyLocalPort, proxyRemotePort)
@@ -1156,7 +1150,7 @@ func waitProxyReceived(sender net.Conn, proxyLocalPort, proxyRemotePort int, tim
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("proxy had not received the bytes within %s (sender send queue %d, proxy rx_queue %d seen=%v)",
+			return notMeasured("proxy had not received the bytes within %s (sender send queue %d, proxy rx_queue %d seen=%v)",
 				timeout, lastPending, lastQ, lastSeen)
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -1808,7 +1802,7 @@ func runRuleTunnel18(ctx context.Context, cc *CaseContext) error {
 				s.AddErr("read CONNECT: %v", err)
 				return
 			}
-			if req.Method != "CONNECT" || req.Target != "example.com:443" {
+			if req.Method != "CONNECT" || !ptSameTarget(req.Target, "example.com:443") {
 				s.AddErr("first upstream request %s %s, want CONNECT example.com:443", req.Method, req.Target)
 				return
 			}

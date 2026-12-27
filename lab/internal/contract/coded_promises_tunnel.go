@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,7 +81,7 @@ type ptServer struct {
 func ptStartServer(tlsConf *tls.Config, handler func(*ptConn)) (*ptServer, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return nil, err
+		return nil, notMeasured("start the far side: %w", err)
 	}
 	s := &ptServer{
 		addr:    ln.Addr().String(),
@@ -104,6 +103,13 @@ func ptStartServer(tlsConf *tls.Config, handler func(*ptConn)) (*ptServer, error
 			}
 			pc := &ptConn{srv: s, raw: tc, conn: tc, accepted: time.Now()}
 			s.mu.Lock()
+			select {
+			case <-s.closed: // Close has swept the connections already
+				s.mu.Unlock()
+				_ = tc.Close()
+				return
+			default:
+			}
 			pc.idx = s.accepted
 			s.accepted++
 			s.conns[pc] = struct{}{}
@@ -416,21 +422,21 @@ func ptReadFinalHead(conn net.Conn, timeout time.Duration) (int, []HeaderField, 
 
 func ptReadClosedFinal(conn net.Conn, timeout time.Duration) (rawHTTPResponse, []byte, error) {
 	raw, endErr, timedOut := readAllClient(conn, timeout)
-	if timedOut {
-		return rawHTTPResponse{}, raw, fmt.Errorf("connection stayed open %s after CONNECT; raw bytes %s", timeout, rawSnippet(raw, 512))
-	}
-	if len(raw) == 0 {
-		return rawHTTPResponse{}, raw, fmt.Errorf("no answer before connection ended (%v)", endErr)
-	}
-	responses, err := parseRawHTTPResponses(raw, true)
+	final, err := closedFinal(raw, endErr, timedOut)
+	return final, raw, err
+}
+
+// ptReadRefusal reads a refusal and the end of the connection behind it, and
+// returns when its header section was complete.
+func ptReadRefusal(conn net.Conn, timeout time.Duration) (rawHTTPResponse, time.Time, error) {
+	rc := &recordConn{Conn: conn}
+	_, _, at, err := ptReadFinalHead(rc, timeout)
 	if err != nil {
-		return rawHTTPResponse{}, raw, fmt.Errorf("%w; raw bytes %s", err, rawSnippet(raw, 512))
+		return rawHTTPResponse{}, at, err
 	}
-	finals := finalHTTPResponses(responses)
-	if len(finals) != 1 {
-		return rawHTTPResponse{}, raw, fmt.Errorf("want exactly one final answer, got %d (raw bytes %s)", len(finals), rawSnippet(raw, 512))
-	}
-	return finals[0], raw, nil
+	_, endErr, timedOut := readAllFrom(conn, rc, 3*time.Second)
+	final, err := closedFinal(rc.Bytes(), endErr, timedOut)
+	return final, at, err
 }
 
 func ptDialProxy(ctx context.Context, addr string) (net.Conn, error) {
@@ -2396,13 +2402,6 @@ func runPtRuleTunnel6Setup(ctx context.Context, cc *CaseContext) error {
 	return errors.Join(failures...)
 }
 
-func ptCheckProxyStatusError(fields []HeaderField, want string) error {
-	if hasProxyStatusError(fields, want) {
-		return nil
-	}
-	return fmt.Errorf("Proxy-Status: want error=%s, got errors %v (whole value %q)", want, proxyStatusErrors(fields), ruleHeaderJoined(fields, "Proxy-Status"))
-}
-
 func ptTunnel6InterimSub(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 	const S = 2 * time.Second
 	var contactAt atomic.Int64
@@ -2444,15 +2443,15 @@ func ptTunnel6InterimSub(ctx context.Context, cc *CaseContext, k *env.KDC) error
 	if err := ptWriteConnect(conn, "example.com:443"); err != nil {
 		return fmt.Errorf("write CONNECT: %w", err)
 	}
-	code, fields, answerAt, err := ptReadFinalHead(conn, S+3*time.Second)
+	final, answerAt, err := ptReadRefusal(conn, S+3*time.Second)
 	if err != nil {
 		return fmt.Errorf("no final answer to CONNECT with 103 every 0.8s after S=2s and R=4s: %w", err)
 	}
-	if code != 504 {
+	if final.status != 504 {
 		return fmt.Errorf("status: want 504 after -tunnel-setup-timeout 2s (R=4s, 103 keeps resetting R), got %d; Proxy-Status %q",
-			code, ruleHeaderJoined(fields, "Proxy-Status"))
+			final.status, ruleHeaderJoined(final.fields, "Proxy-Status"))
 	}
-	if err := ptCheckProxyStatusError(fields, "http_response_timeout"); err != nil {
+	if err := checkOwnError(final.fields, "http_response_timeout"); err != nil {
 		return fmt.Errorf("setup timeout while waiting for upstream answer: %w", err)
 	}
 	contact := time.Unix(0, contactAt.Load())
@@ -2528,15 +2527,15 @@ func ptTunnel6After407Sub(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 	if err := ptWriteConnect(conn, "example.com:443"); err != nil {
 		return fmt.Errorf("write CONNECT: %w", err)
 	}
-	code, fields, answerAt, err := ptReadFinalHead(conn, S+5*time.Second)
+	final, answerAt, err := ptReadRefusal(conn, S+5*time.Second)
 	if err != nil {
 		return fmt.Errorf("no final answer after first 407 and stalled second CONNECT: %w", err)
 	}
-	if code != 504 {
+	if final.status != 504 {
 		return fmt.Errorf("status after first 407 then S expiry: want 504, got %d (Proxy-Status %q)",
-			code, ruleHeaderJoined(fields, "Proxy-Status"))
+			final.status, ruleHeaderJoined(final.fields, "Proxy-Status"))
 	}
-	if err := ptCheckProxyStatusError(fields, "http_response_timeout"); err != nil {
+	if err := checkOwnError(final.fields, "http_response_timeout"); err != nil {
 		return fmt.Errorf("S passed after first 407: %w (must be the S timeout, not the 407 row)", err)
 	}
 	if asks.Load() < 2 {
@@ -2619,7 +2618,7 @@ func ptTunnel6KDCWaitSub(ctx context.Context, cc *CaseContext, k *env.KDC) error
 		resume()
 		return fmt.Errorf("write CONNECT: %w", err)
 	}
-	code, fields, answerAt, err := ptReadFinalHead(conn, S+4*time.Second)
+	final, answerAt, err := ptReadRefusal(conn, S+4*time.Second)
 	resume()
 	if err != nil {
 		return fmt.Errorf("no final answer while waiting for frozen KDC with S=2s: %w", err)
@@ -2629,14 +2628,14 @@ func ptTunnel6KDCWaitSub(ctx context.Context, cc *CaseContext, k *env.KDC) error
 		return fmt.Errorf("upstream was contacted (%s) while the request waited for the KDC; want no contact and 504 or early 502 proxy_internal_error", got)
 	default:
 	}
-	if code != 504 && code != 502 {
+	if final.status != 504 && final.status != 502 {
 		return fmt.Errorf("status while waiting for KDC: want 504 after S or an early 502 proxy_internal_error, got %d (Proxy-Status %q)",
-			code, ruleHeaderJoined(fields, "Proxy-Status"))
+			final.status, ruleHeaderJoined(final.fields, "Proxy-Status"))
 	}
-	if err := ptCheckProxyStatusError(fields, "proxy_internal_error"); err != nil {
+	if err := checkOwnError(final.fields, "proxy_internal_error"); err != nil {
 		return fmt.Errorf("waiting for a frozen KDC: %w", err)
 	}
-	if code == 504 {
+	if final.status == 504 {
 		if answerAt.Before(tSend.Add(S-ptTol)) || answerAt.After(tSend.Add(S+ptTol)) {
 			return fmt.Errorf("504 arrived %s after CONNECT with S=2s, want S+/-1s", answerAt.Sub(tSend).Round(time.Millisecond))
 		}
@@ -4102,36 +4101,18 @@ func (c *ptCountingReader) Read(p []byte) (int, error) {
 // FEAT-RULE-47 / TUNNEL-7 (T7): at most two CONNECTs, the second with another
 // token, 407 twice refused with the 407 row, and no retry after a close.
 
-func ptTokenFromRequest(req *Message) ([]byte, string, error) {
-	h := req.Joined("Proxy-Authorization")
-	if h == "" {
-		return nil, "", errors.New("CONNECT has no Proxy-Authorization token")
-	}
-	parts := strings.Fields(h)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Negotiate") {
-		return nil, "", fmt.Errorf("Proxy-Authorization %q, want Negotiate <base64>", h)
-	}
-	raw, err := base64.StdEncoding.DecodeString(parts[1])
-	if err != nil {
-		return nil, parts[1], fmt.Errorf("token base64: %w", err)
-	}
-	if len(raw) == 0 {
-		return nil, parts[1], errors.New("token is empty")
-	}
-	return raw, parts[1], nil
-}
-
 func runPtRuleTunnel7(ctx context.Context, cc *CaseContext) error {
-	k, err := startFreshKDC(ctx)
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
+	defer relay.Close()
 	var failures []error
-	if err := ptTunnel7ChallengeOnce(ctx, cc, k); err != nil {
+	if err := ptTunnel7ChallengeOnce(ctx, cc, k, relay); err != nil {
 		failures = append(failures, fmt.Errorf("407-then-200: %w", err))
 	}
-	if err := ptTunnel7ChallengeTwice(ctx, cc, k); err != nil {
+	if err := ptTunnel7ChallengeTwice(ctx, cc, k, relay); err != nil {
 		failures = append(failures, fmt.Errorf("407-twice: %w", err))
 	}
 	if err := ptTunnel7CloseNoAnswer(ctx, cc, k); err != nil {
@@ -4140,35 +4121,24 @@ func runPtRuleTunnel7(ctx context.Context, cc *CaseContext) error {
 	return errors.Join(failures...)
 }
 
-func ptCheckConnectTokens(tokens [][]byte, rawTokens, parseErrs []string, label string) error {
-	if len(tokens) != 2 {
-		return fmt.Errorf("%s: upstream saw %d CONNECT(s), want exactly 2", label, len(tokens))
-	}
-	for i := 0; i < 2; i++ {
-		if i < len(parseErrs) && parseErrs[i] != "" {
-			return fmt.Errorf("%s: CONNECT #%d token: %s", label, i+1, parseErrs[i])
-		}
-		if len(tokens[i]) == 0 {
-			raw := ""
-			if i < len(rawTokens) {
-				raw = rawTokens[i]
-			}
-			return fmt.Errorf("%s: CONNECT #%d has no token (raw %q); both CONNECTs must carry a token", label, i+1, raw)
-		}
-	}
-	if bytes.Equal(tokens[0], tokens[1]) {
-		return fmt.Errorf("%s: second CONNECT repeated the same token bytes as the first (%q); TUNNEL-7 requires another authenticator", label, rawTokens[1])
-	}
-	return nil
+// ptChallenger is an upstream proxy that answers the first CONNECTs with a 407.
+type ptChallenger struct {
+	*ptServer
+	mu   sync.Mutex
+	reqs []*Message
 }
 
-func ptTunnel7ChallengeOnce(ctx context.Context, cc *CaseContext, k *env.KDC) error {
-	var asks atomic.Int32
-	var mu sync.Mutex
-	var tokens [][]byte
-	var rawTokens []string
-	var parseErrs []string
-	var connIDs []int
+func (c *ptChallenger) Requests() []*Message {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]*Message(nil), c.reqs...)
+}
+
+// ptStartChallenger sends its answers in order. The 407 to the first CONNECT
+// comes when the login that this CONNECT waited for is over for certain: within
+// 1 s of the end of an attempt nothing is decided (BREAKER-16).
+func ptStartChallenger(answers ...string) (*ptChallenger, error) {
+	c := &ptChallenger{}
 	srv, err := ptStartServer(nil, func(pc *ptConn) {
 		br := bufio.NewReader(pc.conn)
 		for {
@@ -4176,40 +4146,67 @@ func ptTunnel7ChallengeOnce(ctx context.Context, cc *CaseContext, k *env.KDC) er
 			if err != nil {
 				return
 			}
-			if req.Method != "CONNECT" {
-				pc.srv.AddErr("method %q, want CONNECT", req.Method)
+			c.mu.Lock()
+			n := len(c.reqs)
+			c.reqs = append(c.reqs, req)
+			c.mu.Unlock()
+			answer := "HTTP/1.1 500 Third\r\nContent-Length: 0\r\n\r\n"
+			if n < len(answers) {
+				answer = answers[n]
+			}
+			if n == 0 {
+				select {
+				case <-pc.srv.closed:
+					return
+				case <-time.After(attemptSettled):
+				}
+			}
+			if _, err := io.WriteString(pc.conn, answer); err != nil {
 				return
 			}
-			rawTok, rawB64, terr := ptTokenFromRequest(req)
-			n := asks.Add(1)
-			perr := ""
-			if terr != nil {
-				perr = terr.Error()
-			}
-			mu.Lock()
-			tokens = append(tokens, rawTok)
-			rawTokens = append(rawTokens, rawB64)
-			parseErrs = append(parseErrs, perr)
-			connIDs = append(connIDs, pc.idx)
-			mu.Unlock()
-			if n == 1 {
-				if _, err := io.WriteString(pc.conn, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"); err != nil {
-					return
-				}
-				continue
-			}
-			if n == 2 {
-				if _, err := io.WriteString(pc.conn, "HTTP/1.1 200 Connection Established\r\n\r\nPT-T7-TUNNEL-BANNER"); err != nil {
-					return
-				}
+			if strings.HasPrefix(answer, "HTTP/1.1 200") {
 				_, _ = io.Copy(io.Discard, br)
 				return
 			}
-			pc.srv.AddErr("third CONNECT sent (TUNNEL-7 allows at most two)")
-			_, _ = io.WriteString(pc.conn, "HTTP/1.1 500 Third\r\nContent-Length: 0\r\n\r\n")
-			return
 		}
 	})
+	if err != nil {
+		return nil, err
+	}
+	c.ptServer = srv
+	return c, nil
+}
+
+const ptChallenge = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+
+// ptCheckSecondTry checks both transmissions of a CONNECT that waited for a
+// login. The ticket of that login is as new as a ticket can be, so the second
+// token is made from the same one, and the 407 sends nothing to the KDC
+// (BREAKER-16, case 2).
+func ptCheckSecondTry(ctx context.Context, k *env.KDC, relay *env.KDCProxy, before kdcCount, up *ptChallenger, label string) error {
+	seen, err := oneLogin(relay, before, label)
+	if err != nil {
+		return err
+	}
+	if n := seen.tgs - before.tgs; n != 1 {
+		return fmt.Errorf("%s: %d different TGS requests, want the 1 of the login that the CONNECT waited for and none for the 407", label, n)
+	}
+	if err := silentKDC(ctx, relay, seen, label); err != nil {
+		return err
+	}
+	tokens, err := twoTransmissions(newTokenBook(k), up.Requests(), "example.com:443", label)
+	if err != nil {
+		return err
+	}
+	if tokens[0].Ticket != tokens[1].Ticket {
+		return fmt.Errorf("%s: the two tokens were made from two tickets, want the ticket that the CONNECT waited for in both", label)
+	}
+	return nil
+}
+
+func ptTunnel7ChallengeOnce(ctx context.Context, cc *CaseContext, k *env.KDC, relay *env.KDCProxy) error {
+	const bannerText = "PT-T7-TUNNEL-BANNER"
+	srv, err := ptStartChallenger(ptChallenge, "HTTP/1.1 200 Connection Established\r\n\r\n"+bannerText)
 	if err != nil {
 		return err
 	}
@@ -4224,7 +4221,8 @@ func ptTunnel7ChallengeOnce(ctx context.Context, cc *CaseContext, k *env.KDC) er
 		return fmt.Errorf("dial proxy: %w", err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(6 * time.Second))
+	before := countKDC(relay)
+	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
 	if err := ptWriteConnect(conn, "example.com:443"); err != nil {
 		return fmt.Errorf("write CONNECT: %w", err)
 	}
@@ -4241,64 +4239,16 @@ func ptTunnel7ChallengeOnce(ctx context.Context, cc *CaseContext, k *env.KDC) er
 		return fmt.Errorf("client 200 contains upstream auth field: %q %q",
 			resp.Joined("Proxy-Authenticate"), resp.Joined("Proxy-Authentication-Info"))
 	}
-	banner := make([]byte, len("PT-T7-TUNNEL-BANNER"))
+	banner := make([]byte, len(bannerText))
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := io.ReadFull(br, banner); err != nil || string(banner) != "PT-T7-TUNNEL-BANNER" {
+	if _, err := io.ReadFull(br, banner); err != nil || string(banner) != bannerText {
 		return fmt.Errorf("tunnel banner after 200: got %q err %v", string(banner), err)
 	}
-	mu.Lock()
-	gotTokens := append([][]byte(nil), tokens...)
-	gotRaw := append([]string(nil), rawTokens...)
-	gotParse := append([]string(nil), parseErrs...)
-	mu.Unlock()
-	if errs := srv.Errors(); len(errs) > 0 {
-		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
-	}
-	if err := ptCheckConnectTokens(gotTokens, gotRaw, gotParse, "407 then 200"); err != nil {
-		return err
-	}
-	_ = connIDs
-	return nil
+	return ptCheckSecondTry(ctx, k, relay, before, srv, "407 then 200")
 }
 
-func ptTunnel7ChallengeTwice(ctx context.Context, cc *CaseContext, k *env.KDC) error {
-	var asks atomic.Int32
-	var mu sync.Mutex
-	var tokens [][]byte
-	var rawTokens []string
-	var parseErrs []string
-	srv, err := ptStartServer(nil, func(pc *ptConn) {
-		br := bufio.NewReader(pc.conn)
-		for {
-			req, err := ReadRequest(br, true)
-			if err != nil {
-				return
-			}
-			if req.Method != "CONNECT" {
-				pc.srv.AddErr("method %q, want CONNECT", req.Method)
-				return
-			}
-			tok, rawB64, terr := ptTokenFromRequest(req)
-			perr := ""
-			if terr != nil {
-				perr = terr.Error()
-			}
-			n := asks.Add(1)
-			mu.Lock()
-			tokens = append(tokens, tok)
-			rawTokens = append(rawTokens, rawB64)
-			parseErrs = append(parseErrs, perr)
-			mu.Unlock()
-			if n <= 2 {
-				if _, err := io.WriteString(pc.conn, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"); err != nil {
-					return
-				}
-				continue
-			}
-			_, _ = io.WriteString(pc.conn, "HTTP/1.1 500 Third\r\nContent-Length: 0\r\n\r\n")
-			return
-		}
-	})
+func ptTunnel7ChallengeTwice(ctx context.Context, cc *CaseContext, k *env.KDC, relay *env.KDCProxy) error {
+	srv, err := ptStartChallenger(ptChallenge, ptChallenge)
 	if err != nil {
 		return err
 	}
@@ -4313,45 +4263,29 @@ func ptTunnel7ChallengeTwice(ctx context.Context, cc *CaseContext, k *env.KDC) e
 		return fmt.Errorf("dial proxy: %w", err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(6 * time.Second))
+	before := countKDC(relay)
 	if err := ptWriteConnect(conn, "example.com:443"); err != nil {
 		return fmt.Errorf("write CONNECT: %w", err)
 	}
-	final, raw, err := ptReadClosedFinal(conn, 5*time.Second)
+	final, raw, err := ptReadClosedFinal(conn, 8*time.Second)
 	if err != nil {
 		return err
 	}
 	if final.status != 502 {
 		return fmt.Errorf("407 twice: status want 502, got %d; raw %s", final.status, rawSnippet(raw, 512))
 	}
-	members := ptProxyStatusMembers(final.fields)
-	if len(members) == 0 {
-		return fmt.Errorf("407 twice: 502 has no Proxy-Status; raw %s", rawSnippet(raw, 512))
-	}
-	last, perr := ptParseStatusMember(members[len(members)-1])
-	if perr != nil || !strings.EqualFold(last.name, "spnego-proxy") {
-		return fmt.Errorf("407 twice: last Proxy-Status member %q is not spnego-proxy", members[len(members)-1])
-	}
-	if last.params["error"] != "proxy_internal_error" || last.params["received-status"] != "407" {
-		return fmt.Errorf("407 twice: last Proxy-Status member %q, want error=proxy_internal_error and received-status=407", members[len(members)-1])
+	if err := checkReceived407(final.fields); err != nil {
+		return fmt.Errorf("407 twice: %w", err)
 	}
 	if len(ruleHeaderValues(final.fields, "Proxy-Authenticate")) > 0 || len(ruleHeaderValues(final.fields, "Proxy-Authentication-Info")) > 0 {
 		return fmt.Errorf("407 twice: client 502 carries Proxy-Authenticate/Proxy-Authentication-Info %q %q",
 			ruleHeaderJoined(final.fields, "Proxy-Authenticate"), ruleHeaderJoined(final.fields, "Proxy-Authentication-Info"))
 	}
-	time.Sleep(400 * time.Millisecond)
-	if got := asks.Load(); got != 2 {
-		return fmt.Errorf("407 twice: upstream saw %d CONNECT(s), want exactly 2 (no third)", got)
+	// A third CONNECT would come soon.
+	if err := sleepCtx(ctx, 400*time.Millisecond); err != nil {
+		return err
 	}
-	mu.Lock()
-	gotTokens := append([][]byte(nil), tokens...)
-	gotRaw := append([]string(nil), rawTokens...)
-	gotParse := append([]string(nil), parseErrs...)
-	mu.Unlock()
-	if errs := srv.Errors(); len(errs) > 0 {
-		return fmt.Errorf("407 twice far side script: %s", strings.Join(errs, "; "))
-	}
-	return ptCheckConnectTokens(gotTokens, gotRaw, gotParse, "407 twice")
+	return ptCheckSecondTry(ctx, k, relay, before, srv, "407 twice")
 }
 
 func ptTunnel7CloseNoAnswer(ctx context.Context, cc *CaseContext, k *env.KDC) error {
@@ -4391,9 +4325,11 @@ func ptTunnel7CloseNoAnswer(ctx context.Context, cc *CaseContext, k *env.KDC) er
 	if err != nil {
 		return err
 	}
-	if final.status != 502 || !hasProxyStatusError(final.fields, "connection_terminated") {
-		return fmt.Errorf("upstream closed without an answer: want 502 connection_terminated, got status %d Proxy-Status %q; raw %s",
-			final.status, ruleHeaderJoined(final.fields, "Proxy-Status"), rawSnippet(raw, 512))
+	if final.status != 502 {
+		return fmt.Errorf("upstream closed without an answer: status want 502, got %d; raw %s", final.status, rawSnippet(raw, 512))
+	}
+	if err := checkOwnError(final.fields, "connection_terminated"); err != nil {
+		return fmt.Errorf("upstream closed without an answer: %w", err)
 	}
 	time.Sleep(400 * time.Millisecond)
 	if got := asks.Load(); got != 1 {
@@ -4455,31 +4391,37 @@ func runPtRuleTunnel9PassedOn(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer p.Stop()
-	request := func(target string) (*Message, error) {
+	request := func(target string) (final rawHTTPResponse, err error) {
 		conn, err := ptDialProxy(ctx, p.Addr)
 		if err != nil {
-			return nil, fmt.Errorf("dial proxy: %w", err)
+			return final, fmt.Errorf("dial proxy: %w", err)
 		}
 		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 		if err := ptWriteConnect(conn, target); err != nil {
-			return nil, fmt.Errorf("write CONNECT: %w", err)
+			return final, fmt.Errorf("write CONNECT: %w", err)
 		}
-		resp, err := ReadResponse(bufio.NewReader(conn), true)
-		if err != nil {
-			return nil, fmt.Errorf("read CONNECT response: %w", err)
+		final, _, err = ptReadClosedFinal(conn, 5*time.Second)
+		return final, err
+	}
+	// The upstream's content reaches the client whole, in whatever framing.
+	checkBody := func(resp rawHTTPResponse) error {
+		if got := string(resp.body); got != "deny" {
+			return fmt.Errorf("the body of the passed refusal is %q, want the upstream's %q", got, "deny")
 		}
-		return resp, nil
+		return nil
 	}
 	var failures []error
 	{
 		resp, err := request("members.example:443")
 		if err != nil {
 			failures = append(failures, fmt.Errorf("members: %w", err))
-		} else if resp.StatusCode != 403 {
-			failures = append(failures, fmt.Errorf("members: status want 403, got %d", resp.StatusCode))
+		} else if resp.status != 403 {
+			failures = append(failures, fmt.Errorf("members: status want 403, got %d", resp.status))
 		} else {
-			members := ptProxyStatusMembers(resp.Fields)
+			if err := checkBody(resp); err != nil {
+				failures = append(failures, fmt.Errorf("members: %w", err))
+			}
+			members := ptProxyStatusMembers(resp.fields)
 			if len(members) != 3 {
 				failures = append(failures, fmt.Errorf("members: want 2 upstream Proxy-Status members + own last member, got %v", members))
 			} else {
@@ -4498,10 +4440,13 @@ func runPtRuleTunnel9PassedOn(ctx context.Context, cc *CaseContext) error {
 		resp, err := request("hop.example:443")
 		if err != nil {
 			failures = append(failures, fmt.Errorf("hop: %w", err))
-		} else if resp.StatusCode != 403 {
-			failures = append(failures, fmt.Errorf("hop: status want 403, got %d", resp.StatusCode))
+		} else if resp.status != 403 {
+			failures = append(failures, fmt.Errorf("hop: status want 403, got %d", resp.status))
 		} else {
-			members := ptProxyStatusMembers(resp.Fields)
+			if err := checkBody(resp); err != nil {
+				failures = append(failures, fmt.Errorf("hop: %w", err))
+			}
+			members := ptProxyStatusMembers(resp.fields)
 			if len(members) != 1 {
 				failures = append(failures, fmt.Errorf("hop: Connection named Proxy-Status, so upstream members must be removed; got %v", members))
 			} else {
@@ -4516,10 +4461,10 @@ func runPtRuleTunnel9PassedOn(ctx context.Context, cc *CaseContext) error {
 		resp, err := request("example.com:25")
 		if err != nil {
 			failures = append(failures, fmt.Errorf("own-403: %w", err))
-		} else if resp.StatusCode != 403 {
-			failures = append(failures, fmt.Errorf("own-403: status want 403, got %d", resp.StatusCode))
+		} else if resp.status != 403 {
+			failures = append(failures, fmt.Errorf("own-403: status want 403, got %d", resp.status))
 		} else {
-			members := ptProxyStatusMembers(resp.Fields)
+			members := ptProxyStatusMembers(resp.fields)
 			if len(members) == 0 {
 				failures = append(failures, errors.New("own-403: no Proxy-Status member"))
 			} else {

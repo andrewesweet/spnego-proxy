@@ -71,15 +71,8 @@ func promiseCheckUsedUpRefusal(m *Message, label string) error {
 	if m.StatusCode != 502 {
 		return fmt.Errorf("%s: status want 502 for used-up proofs, got %d %q", label, m.StatusCode, string(m.Body))
 	}
-	ok := false
-	for _, e := range proxyStatusErrors(m.Fields) {
-		if e == "proxy_internal_error" {
-			ok = true
-			break
-		}
-	}
-	if !ok {
-		return fmt.Errorf("%s: Proxy-Status errors %v, want proxy_internal_error (header %q)", label, proxyStatusErrors(m.Fields), m.Joined("Proxy-Status"))
+	if err := checkOwnError(m.Fields, "proxy_internal_error"); err != nil {
+		return fmt.Errorf("%s: %w", label, err)
 	}
 	if len(m.Values("Retry-After")) != 0 {
 		return fmt.Errorf("%s: Retry-After present (%q), want absent", label, m.Joined("Retry-After"))
@@ -97,32 +90,10 @@ func promiseCheck407Refusal(m *Message, label string) error {
 	if len(m.Values("Retry-After")) != 0 {
 		return fmt.Errorf("%s: Retry-After present (%q), want absent", label, m.Joined("Retry-After"))
 	}
-	for _, joined := range m.Values("Proxy-Status") {
-		for _, member := range strings.Split(joined, ",") {
-			parts := strings.Split(member, ";")
-			if len(parts) < 3 || !strings.EqualFold(strings.TrimSpace(parts[0]), "spnego-proxy") {
-				continue
-			}
-			errVal, recvVal := "", ""
-			for _, p := range parts[1:] {
-				key, value, ok := strings.Cut(strings.TrimSpace(p), "=")
-				if !ok {
-					continue
-				}
-				value = strings.Trim(strings.TrimSpace(value), `"`)
-				switch strings.ToLower(strings.TrimSpace(key)) {
-				case "error":
-					errVal = value
-				case "received-status":
-					recvVal = value
-				}
-			}
-			if errVal == "proxy_internal_error" && recvVal == "407" {
-				return nil
-			}
-		}
+	if err := checkReceived407(m.Fields); err != nil {
+		return fmt.Errorf("%s: %w", label, err)
 	}
-	return fmt.Errorf("%s: Proxy-Status %q, want spnego-proxy error=proxy_internal_error and received-status=407", label, m.Joined("Proxy-Status"))
+	return nil
 }
 
 func promiseFreezeKDC(k *env.KDC) (func(), error) {
@@ -1036,6 +1007,10 @@ func runPromiseBreaker10HeldTicket(ctx context.Context, cc *CaseContext) error {
 	if _, err := book.read(initialReqs[0].Joined("Proxy-Authorization"), "initial request"); err != nil {
 		return err
 	}
+	// Within 1 s of the end of the login nothing is decided for a 407.
+	if err := sleepCtx(ctx, attemptSettled); err != nil {
+		return err
+	}
 	if err := promiseKillKDC(k); err != nil {
 		return err
 	}
@@ -1585,6 +1560,10 @@ func runPromiseBreaker16RefreshLimit(ctx context.Context, cc *CaseContext) error
 	baseASGranted := relay.ASGranted()
 	baseTGS := relay.DistinctTGSRequests()
 	baseService := relay.ServiceGranted()
+	// Within 1 s of the end of the login nothing is decided for a 407.
+	if err := sleepCtx(ctx, attemptSettled); err != nil {
+		return err
+	}
 	challenge.Store(true)
 	book := newTokenBook(k)
 	first, err := book.read(up.Requests()[0].Joined("Proxy-Authorization"), "initial GET")
@@ -1759,6 +1738,10 @@ func runPromiseBreaker16ConnectRetry(ctx context.Context, cc *CaseContext) error
 	if _, err := book.read(reqs[0].Joined("Proxy-Authorization"), "initial GET"); err != nil {
 		return err
 	}
+	// Within 1 s of the end of the login nothing is decided for a 407.
+	if err := sleepCtx(ctx, attemptSettled); err != nil {
+		return err
+	}
 	if err := promiseKillKDC(k); err != nil {
 		return err
 	}
@@ -1829,6 +1812,10 @@ func runPromiseBreaker16POST407(ctx context.Context, cc *CaseContext) error {
 	baseTGS := relay.DistinctTGSRequests()
 	baseService := relay.ServiceGranted()
 	baseReqs := len(up.Requests())
+	// Within 1 s of the end of the login nothing is decided for a 407.
+	if err := sleepCtx(ctx, attemptSettled); err != nil {
+		return err
+	}
 	challenged.Store(true)
 	tPost := time.Now()
 	const body = "post-body-407"

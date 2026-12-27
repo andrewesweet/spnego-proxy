@@ -47,7 +47,8 @@
       "rule-promise-tunnel-7-challenge-retry"
     ],
     "old-service": [
-      "rule-breaker-16-refresh-limit"
+      "rule-breaker-16-refresh-limit",
+      "rule-breaker-16-post-407"
     ],
     "other-target": [
       "rule-breaker-10-held-ticket",
@@ -112,8 +113,7 @@
       "rule-promise-tunnel-9-passed-refusal"
     ],
     "refresh-after-login": [
-      "rule-promise-tunnel-7-challenge-retry",
-      "rule-breaker-16-refresh-limit"
+      "rule-promise-tunnel-7-challenge-retry"
     ],
     "one-more-proof": [
       "rule-breaker-15-alternating-pause"
