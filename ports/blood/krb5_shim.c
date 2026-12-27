@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <stddef.h>
 #include <arpa/inet.h>
+#include <resolv.h>
 #include <errno.h>
 #include <netdb.h>
 #include <poll.h>
@@ -20,6 +21,7 @@
 #include <profile.h>
 
 typedef struct {
+    struct srv_list *discovered;
     krb5_context ctx;
     krb5_ccache cc;
     krb5_principal who;
@@ -185,6 +187,125 @@ done:
     return rc;
 }
 
+/* One SRV order per realm during an attempt. The proof follows the
+ * challenge to the same KDC, even if the first server was unreachable. */
+struct srv {
+    unsigned priority, weight;
+    char entry[NS_MAXCDNAME + 8];
+};
+
+struct srv_list {
+    char realm[NS_MAXCDNAME];
+    size_t count, first;
+    struct srv records[];
+};
+
+static int compare_srv(const void *a, const void *b) {
+    const struct srv *x = a, *y = b;
+    if (x->priority != y->priority) return (int)x->priority - (int)y->priority;
+    return (x->weight != 0) - (y->weight != 0);
+}
+
+/* RFC 2782: zero weights first, inclusive draw, remove the winner.
+ * The 16-bit DNS packet length bounds both the count and the weight sum. */
+static void order_srv(struct srv_list *list) {
+    struct srv *v = list->records;
+    qsort(v, list->count, sizeof *v, compare_srv);
+    for (size_t i = 0; i < list->count; i++) {
+        size_t end = i;
+        uint32_t sum = 0;
+        while (end < list->count && v[end].priority == v[i].priority)
+            sum += v[end++].weight;
+        if (end == i + 1) continue;
+        size_t k = i;
+        uint32_t draw = arc4random_uniform(sum + 1);
+        while (draw > v[k].weight) draw -= v[k++].weight;
+        struct srv chosen = v[k];
+        memmove(v + i + 1, v + i, (k - i) * sizeof *v);
+        v[i] = chosen;
+    }
+}
+
+static struct srv_list *parse_srv(const char *owner, const unsigned char *data, int len) {
+    ns_msg msg;
+    if (len < NS_HFIXEDSZ || len > NS_MAXMSG || ns_initparse(data, len, &msg) ||
+        !ns_msg_getflag(msg, ns_f_qr) || ns_msg_getflag(msg, ns_f_tc) ||
+        ns_msg_getflag(msg, ns_f_rcode) != ns_r_noerror) return NULL;
+    size_t count = ns_msg_count(msg, ns_s_an);
+    if (!count || count > (size_t)len / NS_RRFIXEDSZ) return NULL;
+    struct srv_list *list = calloc(1, sizeof *list + count * sizeof(struct srv));
+    if (!list) return NULL;
+    for (size_t i = 0; i < count; i++) {
+        ns_rr rr;
+        if (ns_parserr(&msg, ns_s_an, i, &rr)) goto failed;
+        if (ns_rr_type(rr) != ns_t_srv || ns_rr_class(rr) != ns_c_in ||
+            strcasecmp(ns_rr_name(rr), owner)) continue;
+        const unsigned char *p = ns_rr_rdata(rr);
+        int n = ns_rr_rdlen(rr);
+        char host[NS_MAXCDNAME];
+        if (n < 7 || ns_name_uncompress(data, p + n, p + 6, host, sizeof host) != n - 6 ||
+            !strcmp(host, ".") || !*host || !res_hnok(host)) goto failed;
+        uint16_t port = ns_get16(p + 4);
+        if (!port) goto failed;
+        struct srv *record = &list->records[list->count++];
+        record->priority = ns_get16(p);
+        record->weight = ns_get16(p + 2);
+        /* An absolute target must not acquire a resolver search suffix. */
+        snprintf(record->entry, sizeof record->entry, "%s.:%u", host, port);
+    }
+    if (list->count) {
+        order_srv(list);
+        return list;
+    }
+failed:
+    free(list);
+    return NULL;
+}
+
+struct srv_query {
+    char owner[NS_MAXCDNAME];
+    uint64_t until;
+    int len;
+    unsigned char data[NS_MAXMSG];
+};
+
+static void close_resolver(void *state) { res_nclose(state); }
+
+static void *query_srv(void *arg) {
+    struct srv_query *q = arg;
+    struct __res_state state = {0};
+    if (res_ninit(&state)) return NULL;
+    pthread_cleanup_push(close_resolver, &state);
+    if (now_ns() < q->until)
+        q->len = res_nquery(&state, q->owner, ns_c_in, ns_t_srv, q->data, sizeof q->data);
+    pthread_cleanup_pop(1);
+    return NULL;
+}
+
+static struct srv_list *discover(const char *realm, uint64_t until) {
+    if (now_ns() >= until) return NULL;
+    struct srv_query *q = calloc(1, sizeof *q);
+    if (!q) return NULL;
+    struct srv_list *list = NULL;
+    q->until = until;
+    int n = snprintf(q->owner, sizeof q->owner, "_kerberos._tcp.%s", realm);
+    if (n <= 0 || (size_t)n >= sizeof q->owner) goto done;
+    if (q->owner[n-1] == '.') q->owner[n-1] = 0;
+    pthread_t resolver;
+    if (pthread_create(&resolver, NULL, query_srv, q)) goto done;
+    struct timespec limit = {until / 1000000000, until % 1000000000};
+    if (pthread_clockjoin_np(resolver, NULL, CLOCK_MONOTONIC, &limit)) {
+        pthread_cancel(resolver);
+        pthread_join(resolver, NULL);
+    } else if (now_ns() < until) {
+        list = parse_srv(q->owner, q->data, q->len);
+        if (list) strcpy(list->realm, realm);
+    }
+done:
+    free(q);
+    return list;
+}
+
 static int send_packet(ticket *t, krb5_data *realm, krb5_data *packet,
                        uint64_t until, int64_t *sent, int login_proof) {
     profile_t profile;
@@ -193,19 +314,34 @@ static int send_packet(ticket *t, krb5_data *realm, krb5_data *packet,
     char *name = strndup(realm->data, realm->length);
     const char *path[] = {"realms", name, "kdc", NULL};
     char **values = NULL;
-    if (name && !profile_get_values(profile, path, &values)) {
-        size_t n = 0;
+    size_t n = 0, first = 0;
+    if (!name || strlen(name) != realm->length) goto done;
+    long status = profile_get_values(profile, path, &values);
+    if (!status) {
         while (values[n]) n++;
-        for (size_t i = 0; i < n && now_ns() < until; i++) {
-            uint64_t due = share(until, n - i);
-            int fd = contact(values[i], due);
-            if (fd < 0) continue;
-            rc = exchange(t, fd, packet, login_proof ? until : due, sent);
-            /* Never fail over with a password proof already sent. */
-            if (!rc || (login_proof && *sent)) break;
+    } else if (status == PROF_NO_RELATION || status == PROF_NO_SECTION) {
+        int enabled;
+        if (profile_get_boolean(profile, "libdefaults", "dns_lookup_kdc", NULL, 1, &enabled)
+            || !enabled) goto done;
+        if (!t->discovered || strcmp(name, t->discovered->realm)) {
+            free(t->discovered);
+            t->discovered = discover(name, until);
         }
-        profile_free_list(values);
+        if (!t->discovered) goto done;
+        first = t->discovered->first;
+        n = t->discovered->count;
     }
+    for (size_t i = first; i < n && now_ns() < until; i++) {
+        uint64_t due = share(until, n - i);
+        int fd = contact(values ? values[i] : t->discovered->records[i].entry, due);
+        if (fd < 0) continue;
+        rc = exchange(t, fd, packet, login_proof ? until : due, sent);
+        if (!rc && !values) t->discovered->first = i;
+        /* Never fail over with a password proof already sent. */
+        if (!rc || (login_proof && *sent)) break;
+    }
+done:
+    if (values) profile_free_list(values);
     free(name);
     profile_release(profile);
     return rc;
@@ -237,6 +373,7 @@ int32_t proxy_krb_setup(const char *config, char *err, size_t cap) {
 int32_t proxy_krb_free(uint64_t handle) {
     ticket *t = (ticket *)(uintptr_t)handle;
     if (!t) return 0;
+    free(t->discovered);
     if (t->login) krb5_init_creds_free(t->ctx, t->login);
     if (t->opts) krb5_get_init_creds_opt_free(t->ctx, t->opts);
     if (t->reply.data) krb5_free_data_contents(t->ctx, &t->reply);
@@ -362,6 +499,8 @@ int32_t proxy_krb_service(uint64_t handle, const char *spn, uint64_t budget,
     }
     if (!rc && !(s->creds = calloc(1, sizeof *s->creds))) rc = KRB5_CC_NOMEM;
     if (!rc) rc = krb5_tkt_creds_get_creds(t->ctx, service, s->creds);
+    free(t->discovered);
+    t->discovered = NULL;
     if (service) krb5_tkt_creds_free(t->ctx, service);
     if (want.server) krb5_free_principal(t->ctx, want.server);
     krb5_free_data_contents(t->ctx, &t->reply);
