@@ -102,8 +102,8 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 	if rest > 0 {
 		body = new(uploadBody)
 		up = startUpload(s.conn, s.reqReader, s.proxyConn, false, func() error {
-			err := s.sendFastBody(rest)
-			body.done = err == nil
+			unread, err := s.sendFastBody(rest)
+			body.done = unread == 0
 			return err
 		})
 	}
@@ -162,11 +162,12 @@ func (s *ClientSession) sendFastRequest(fr fastRequest) (int64, error) {
 	return fr.bodyLen - int64(len(part)), err
 }
 
-// sendFastBody copies the last rest bytes of the body to the upstream proxy.
-func (s *ClientSession) sendFastBody(rest int64) error {
+// sendFastBody copies the last rest bytes of the body to the upstream proxy. It
+// returns how many of them it did not take from the client.
+func (s *ClientSession) sendFastBody(rest int64) (int64, error) {
 	rest, err := spliceBody(s.proxyConn.Conn, s.conn, rest, 0)
 	if err != nil {
-		return err
+		return rest, err
 	}
 	return copyExactly(s.proxyConn.Conn, s.reqReader, rest)
 }
@@ -189,7 +190,7 @@ func (s *ClientSession) sendFastResponse(out []byte, bodyLen int64) bool {
 		rest, err = spliceBody(s.conn, s.proxyConn.Conn, rest, s.cfg.ResponseTimeout)
 	}
 	if err == nil {
-		err = copyExactly(s.conn, s.upstreamReader, rest)
+		_, err = copyExactly(s.conn, s.upstreamReader, rest)
 	}
 	if err != nil {
 		logForwardError(err, s.proxyConn.RemoteAddr(), s.conn.RemoteAddr())
@@ -199,9 +200,9 @@ func (s *ClientSession) sendFastResponse(out []byte, bodyLen int64) bool {
 }
 
 // copyExactly copies n bytes. A shorter source is an error.
-func copyExactly(dst io.Writer, src io.Reader, n int64) error {
+func copyExactly(dst io.Writer, src io.Reader, n int64) (int64, error) {
 	if n <= 0 {
-		return nil
+		return 0, nil
 	}
 	buf := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(buf)
@@ -210,17 +211,17 @@ func copyExactly(dst io.Writer, src io.Reader, n int64) error {
 		if k > 0 {
 			n -= int64(k)
 			if _, werr := dst.Write((*buf)[:k]); werr != nil {
-				return werr
+				return n, werr
 			}
 		}
 		if err != nil && n > 0 {
 			if err == io.EOF {
 				err = io.ErrUnexpectedEOF
 			}
-			return err
+			return n, err
 		}
 	}
-	return nil
+	return 0, nil
 }
 
 // parseSentRequest returns the request whose rewritten head is given, for the

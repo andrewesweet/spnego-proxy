@@ -482,7 +482,7 @@ func (s *ClientSession) relayReply(req *http.Request, up *upload) bool {
 	resp, clientErr, err := readThroughInterim(s.conn, req, func() (*http.Response, error) { //nolint:bodyclose // finishReply closes it
 		return s.observeInterim(readUpstreamResponse(s.upstreamReader, req, s.cfg.Pseudonym))
 	}, up.continued)
-	if requestErr := up.settle(resp); requestErr != nil {
+	if requestErr := up.settle(resp, err); requestErr != nil {
 		s.rejectUnsent(req, requestErr)
 		return false
 	}

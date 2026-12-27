@@ -32,7 +32,8 @@ type responseConn struct {
 	// expired, it belongs to the reading goroutine.
 	beforeWait func() error
 
-	bodyExpected atomic.Bool               // the client may send, or is sending, the body
+	bodyExpected atomic.Bool               // the client may send the body
+	bodyBegun    atomic.Bool               // the first bytes of the body have arrived
 	sentAt       atomic.Pointer[time.Time] // when the request had been sent; nil before that
 	aborted      atomic.Bool               // abortRead was called
 }
@@ -88,7 +89,7 @@ func (c *responseConn) waitingSince(start time.Time) time.Time {
 		}
 		return start
 	}
-	if c.bodyExpected.Load() {
+	if c.bodyExpected.Load() || c.bodyBegun.Load() {
 		return time.Now()
 	}
 	return start
@@ -100,9 +101,10 @@ func (c *responseConn) waitingSince(start time.Time) time.Time {
 // decoder may wait in the middle of a chunk without returning anything.
 func (c *responseConn) startUpload(client *headReader, expect bool) {
 	c.sentAt.Store(nil)
-	c.bodyExpected.Store(!expect || client.Buffered() > 0)
+	c.bodyExpected.Store(!expect)
+	c.bodyBegun.Store(client.Buffered() > 0)
 	if expect {
-		client.src.received = &c.bodyExpected
+		client.src.received = &c.bodyBegun
 	}
 }
 

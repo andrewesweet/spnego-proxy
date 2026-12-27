@@ -86,14 +86,14 @@ func writePostHead(t *testing.T, client net.Conn, host string, length int) {
 // without the answer, or without the time to read it (HTTP-18).
 func TestUploadStopsAtAnEarlyError(t *testing.T) {
 	const size = 16 << 20
-	upload := make(chan struct{})
-	serve := func(conn net.Conn, _ *bufio.Reader, _ *http.Request) bool {
-		<-upload // the client's writer has stalled, so ours has too
+	upload := make(chan int64)
+	serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
+		stalled := <-upload // the client's writer has stalled, so ours has too
 		_, _ = io.WriteString(conn, "HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\n\r\nrefused")
 		time.Sleep(200 * time.Millisecond)
-		n, _ := io.Copy(io.Discard, conn) // ends when the proxy closes
-		if n >= size {
-			t.Errorf("the server got all %d octets", n)
+		n, _ := io.Copy(io.Discard, br) // ends when the proxy closes
+		if n > stalled {
+			t.Errorf("the server got %d octets, but the client had sent only %d before the answer", n, stalled)
 		}
 		return false
 	}
@@ -116,7 +116,7 @@ func TestUploadStopsAtAnEarlyError(t *testing.T) {
 		for last := int64(-1); written.Load() != last; time.Sleep(100 * time.Millisecond) {
 			last = written.Load()
 		}
-		upload <- struct{}{}
+		upload <- written.Load()
 		answered := time.Now()
 		if body, _ := pipelineResponse(t, br, http.MethodPost, 413, "", true); body != "refused" {
 			t.Errorf("body %q", body)
@@ -249,4 +249,175 @@ func TestUploadErrorBodyTimesOut(t *testing.T) {
 			t.Fatalf("status %d, body %q, %v", resp.StatusCode, body, err)
 		}
 	})
+}
+
+// A server may end its own side after a success and still read. When it has
+// gone, the upload of a silent client ends too and gives its place back.
+func TestUploadAfterTheServerEndsASuccess(t *testing.T) {
+	const body = "the rest of the body"
+	for _, reads := range []bool{true, false} {
+		t.Run(fmt.Sprintf("reads=%t", reads), func(t *testing.T) {
+			received := make(chan string, 5)
+			serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ndone")
+				_ = closeWrite(conn)
+				got := make([]byte, len(body))
+				n, _ := io.ReadFull(br, got)
+				received <- string(got[:n])
+				return false
+			}
+			forEachUpload(t, 0, serve, func(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
+				t.Parallel()
+				writePostHead(t, client, host, len(body))
+				_, _ = io.WriteString(client, body[:1])
+				resp, err := http.ReadResponse(br, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if err != nil || string(got) != "done" {
+					t.Fatalf("answer %q, %v", got, err)
+				}
+				want, limit := body[:1], lingerTimeout+2*time.Second
+				if reads {
+					want, limit = body, time.Second
+					_, _ = io.WriteString(client, body[1:])
+				}
+				select {
+				case got := <-received:
+					if got != want {
+						t.Errorf("the server got %q, want %q", got, want)
+					}
+				case <-time.After(limit):
+					t.Error("the upload goes on without a server")
+				}
+			})
+		})
+	}
+}
+
+// A client may end its side in the middle of the body and still read. The
+// server must learn that no more will come, and the client gets all it sends.
+func TestUploadCutByTheClientKeepsTheAnswer(t *testing.T) {
+	serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc")
+		_, _ = io.Copy(io.Discard, br) // ends with the upload
+		_, _ = io.WriteString(conn, "def")
+		return false
+	}
+	forEachUpload(t, 0, serve, func(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
+		writePostHead(t, client, host, 1<<20)
+		_, _ = client.Write(make([]byte, 8<<10))
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		got := make([]byte, 6)
+		if _, err := io.ReadFull(resp.Body, got[:3]); err != nil {
+			t.Fatal(err)
+		}
+		if err := closeWrite(client); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(resp.Body, got[3:]); err != nil || string(got) != "abcdef" {
+			t.Fatalf("answer %q, %v", got, err)
+		}
+		if _, err := br.ReadByte(); err != io.EOF {
+			t.Fatalf("the connection stays open after half a request: %v", err)
+		}
+	})
+}
+
+// A 407 decides the outcome even if the server closed during the upload.
+func TestUploadCutByA407(t *testing.T) {
+	serve := func(conn net.Conn, _ *bufio.Reader, _ *http.Request) bool {
+		_, _ = io.WriteString(conn, "HTTP/1.1 407 Proxy Authentication Required\r\nX-Pad: "+strings.Repeat("p", 32<<10)+"\r\nContent-Length: 0\r\n\r\n")
+		return false
+	}
+	for range 5 {
+		forEachUpload(t, 0, serve, func(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
+			if strings.Contains(t.Name(), "/direct") {
+				t.Skip("no proxy authentication on this route")
+			}
+			go func() {
+				writePostHead(t, client, host, 8<<20)
+				_, _ = client.Write(make([]byte, 8<<20))
+			}()
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if status := resp.Header.Get(headerProxyStatus); resp.StatusCode != 502 || !strings.Contains(status, "received-status=407") {
+				t.Fatalf("status %d, Proxy-Status %q", resp.StatusCode, status)
+			}
+		})
+	}
+}
+
+// A final answer before the first octet of the body ends an exchange with an
+// expectation, whether or not the server has asked for the body.
+func TestUploadNotBegunAfterContinue(t *testing.T) {
+	serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
+		_, _ = io.WriteString(conn, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 5\r\n\r\nmoved")
+		_, _ = io.Copy(io.Discard, br)
+		return false
+	}
+	forEachUpload(t, 0, serve, func(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
+		_, _ = fmt.Fprintf(client, "POST http://%s/ HTTP/1.1\r\nHost: %s\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n", host, host)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil || resp.StatusCode != 100 {
+			t.Fatalf("no 100 (Continue): %v, %v", resp, err)
+		}
+		_ = resp.Body.Close()
+		if got, _ := pipelineResponse(t, br, http.MethodPost, 302, "", true); got != "moved" {
+			t.Fatalf("answer %q", got)
+		}
+	})
+}
+
+// HTTP-14 asks what the proxy has taken from the client, whether or not the
+// server took it too.
+func TestFastBodyCountsWhatTheClientSent(t *testing.T) {
+	pair := func() (net.Conn, net.Conn) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = listener.Close() }()
+		a, err := net.Dial("tcp", listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = a.Close(), b.Close() })
+		return a, b
+	}
+	for _, size := range []int{5, 32 << 20} { // the larger one is spliced
+		client, clientSide := pair()
+		_, serverSide := pair()
+		server := newResponseConn(serverSide, 0)
+		if size == 5 {
+			_ = server.SetWriteDeadline(time.Now())
+		} else {
+			_ = server.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
+		}
+		go func() {
+			_, _ = client.Write(make([]byte, size))
+			_ = client.Close()
+		}()
+		s := &ClientSession{conn: clientSide, reqReader: newHeadReader(clientSide), proxyConn: server}
+		unread, err := s.sendFastBody(int64(size))
+		if err == nil {
+			t.Fatal("the server took a body that it does not read")
+		}
+		if left, err := io.Copy(io.Discard, s.reqReader); err != nil || left != unread || size == 5 && left != 0 {
+			t.Errorf("%d of %d octets unread, %d reported, %v", left, size, unread, err)
+		}
+	}
 }

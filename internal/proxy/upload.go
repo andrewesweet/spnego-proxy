@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -48,6 +49,10 @@ type upload struct {
 	sent  chan error
 	ended bool
 	err   error // why the server did not get the whole body, once ended is set
+
+	mu       sync.Mutex
+	answered bool // settle has left the upload running beside the answer
+	surplus  bool // the server sent more than its answer
 }
 
 // startUpload runs send, which copies the body from the client to the server.
@@ -58,14 +63,66 @@ func startUpload(client net.Conn, reader *headReader, server *responseConn, expe
 		err := send()
 		server.uploadDone()
 		if err != nil && !socketAborted(server.Conn, true) {
-			// The server still waits for the body and may never answer, so wake
-			// the read. If the server has gone instead, that read ends by itself,
-			// after what the server sent before.
-			server.abortRead()
+			u.failed()
 		}
 		u.sent <- err
 	}()
 	return u
+}
+
+// failed tells the other side of the exchange that the rest of the body will
+// not come. If the server has gone instead, the session's read ends by itself,
+// after what the server sent before.
+func (u *upload) failed() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.answered {
+		// The rest of the answer may still come. The server must not wait for
+		// the body before that.
+		_ = closeWrite(u.server.Conn)
+		return
+	}
+	// The server still waits for the body and may never answer.
+	u.server.abortRead()
+}
+
+// goOn leaves the upload running beside the answer. It reports false if the
+// upload has already failed.
+func (u *upload) goOn() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.answered = !u.server.aborted.Load()
+	return u.answered
+}
+
+// wait lets the upload run to its end after the answer. The server is silent
+// now, but it may close while the client is silent too. A server that has only
+// ended its own side may still read, so the upload gets a last period then.
+func (u *upload) wait() {
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		n, err := io.Copy(io.Discard, u.server)
+		if n > 0 {
+			u.surplus = true
+		}
+		if u.server.aborted.Load() {
+			return
+		}
+		limit := time.Now()
+		if err == nil {
+			limit = limit.Add(lingerTimeout)
+		}
+		_ = u.client.SetReadDeadline(limit)
+		_ = u.server.SetWriteDeadline(limit)
+	}()
+	err := <-u.sent
+	u.server.abortRead()
+	<-watched
+	u.server.resumeRead()
+	_ = u.client.SetReadDeadline(time.Time{})
+	_ = u.server.SetWriteDeadline(time.Time{})
+	u.end(err)
 }
 
 // continued records that the client may start the body now.
@@ -112,16 +169,26 @@ func (u *upload) stop() error {
 // alert behind a body that the server does not read.
 func (u *upload) abandon() { _ = transportOf(u.server.Conn).Close() }
 
-// settle decides on the upload when the final response has arrived, or with
-// nil when none did. A successful answer leaves it running, because the server
-// may read on: finishUpload waits for it. Anything else stops it. settle
-// returns an error if the upload failed first and left no response to relay.
-func (u *upload) settle(resp *http.Response) error {
+// refusedAnswer reports whether err is about the content of a final response,
+// and not about a failure to receive one.
+func refusedAnswer(err error) bool {
+	return errors.Is(err, errUpstreamRejectedAuth) || errors.Is(err, errContentLengthInvalid) ||
+		errors.Is(err, errMalformedResponse) || errors.Is(err, errResponseHeadTooLarge) || errors.Is(err, errSwitchedProtocols)
+}
+
+// settle decides on the upload when the final response has arrived, or when
+// readErr says why there is none to relay. A successful answer leaves the
+// upload running, because the server may read on: finishUpload waits for it.
+// Anything else stops it, and so does an answer to an expectation before the
+// client has begun the body. settle returns an error if the upload failed
+// first and that is why there is no response.
+func (u *upload) settle(resp *http.Response, readErr error) error {
 	if u == nil {
 		return nil
 	}
 	early := !u.finished()
-	if early && resp != nil && resp.StatusCode < http.StatusBadRequest && u.server.bodyExpected.Load() {
+	if early && resp != nil && resp.StatusCode < http.StatusBadRequest &&
+		(!u.expect || u.server.bodyBegun.Load()) && u.goOn() {
 		return nil
 	}
 	failed := !early || u.server.aborted.Load()
@@ -138,7 +205,7 @@ func (u *upload) settle(resp *http.Response) error {
 	if err != nil {
 		u.abandon()
 	}
-	if failed {
+	if failed && !refusedAnswer(readErr) {
 		return err
 	}
 	return nil // report why there is no response, not the stop that followed
@@ -155,14 +222,17 @@ func (s *ClientSession) finishUpload(u *upload, req *http.Request, resp *http.Re
 			// The end of the connection may be what ends the response.
 			_ = closeWrite(s.conn)
 		}
-		u.end(<-u.sent)
+		u.wait()
 	}
 	err := u.stop()
 	if err == nil {
+		if u.surplus {
+			u.abandon() // not to be used again
+		}
 		return true
 	}
 	u.abandon()
-	if relayErr == nil {
+	if relayErr == nil && (!u.expect || u.server.bodyBegun.Load()) {
 		slog.Warn("request body not sent in full, the server answered first", "status", resp.StatusCode, "error", err, "client_addr", s.clientAddr, "server_addr", u.server.RemoteAddr(), "method", req.Method, "host", req.Host)
 	}
 	return false
@@ -197,6 +267,6 @@ func exchangeRequest(client net.Conn, clientReader *headReader, server *response
 		u = startUpload(client, clientReader, server, expect, writeRequest)
 	}
 	resp, clientWriteErr, err = readThroughInterim(client, req, readOne, u.continued)
-	requestWriteErr = u.settle(resp)
+	requestWriteErr = u.settle(resp, err)
 	return
 }
