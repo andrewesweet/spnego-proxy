@@ -747,7 +747,7 @@ func breakerLimits(rec *Record) []Finding {
 				continue
 			}
 			if e.Num == 504 && rec.Scenario.Setup && !plain[i] {
-				if e.T < arrived[i]+LimitS-Early {
+				if e.T < arrived[i]+LimitS-Soft {
 					bad("BREAKER-13", "a 504 before S has passed", e.T)
 				}
 				if status := parseHead(headOf(e.Text)).fields.Get("Proxy-Status"); !internalError.MatchString(status) {

@@ -13,23 +13,22 @@ import (
 	"time"
 )
 
-// Limits that the lab gives to the proxy by flag, and F, which has no flag.
+// Limits that the lab gives to the proxy by flag. F has no flag. Each is well
+// above Soft, so that a clock which is really too short is seen.
 const (
-	LimitR = 1500 * time.Millisecond // -response-timeout, more than Hard
-	LimitT = 2 * time.Second         // -idle-timeout
-	LimitC = 1 * time.Second         // -dial-timeout
-	LimitD = 2 * time.Second         // -drain-timeout
-	LimitS = 2500 * time.Millisecond // -tunnel-setup-timeout, where a scenario wants it
+	LimitR = 2500 * time.Millisecond // -response-timeout
+	LimitT = 3 * time.Second         // -idle-timeout
+	LimitC = 2 * time.Second         // -dial-timeout
+	LimitD = 3 * time.Second         // -drain-timeout
+	LimitS = 4 * time.Second         // -tunnel-setup-timeout, where a scenario wants it
 )
 
 // Tolerances. What must happen at once is fine up to Soft, the 1 s of the
-// rules, and a fault after Hard. Between them a run is undecided. Early allows
-// for the timer slack of the lab's own machine: a limit that ends earlier than
-// this is a fault.
+// rules, and a fault after Hard. Between them a run is undecided. A limit may
+// end up to Soft too early.
 const (
-	Soft  = time.Second
-	Hard  = 1200 * time.Millisecond
-	Early = 20 * time.Millisecond
+	Soft = time.Second
+	Hard = 1200 * time.Millisecond
 )
 
 // Scenario is everything that the environment does in one exchange.
@@ -171,7 +170,10 @@ const (
 	EvTCP     = "tcp"     // at a reset: the lab's TCP had received Off bytes of the Num that the proxy had written
 	EvLook    = "look"    // the lab reads again what a paused side has got, after the proxy closed it
 	EvLog     = "log"     // the line `tunnel closed`, Text is the reason, Off and Num the bytes up and down
+	EvTook    = "took"    // the proxy's TCP has every byte up to Off: Text is "arrived", or "read" if the proxy has read them
+	EvOver    = "over"    // the process ended in order after the exchange, and all its lines were read
 	EvFull    = "full"    // the CONNECT was sent while K other clients are served
+	EvFree    = "free"    // the proxy has closed the tunnel that held the place, as its far side shows
 	EvExit    = "exit"    // the process has ended
 	EvNote    = "note"    // something went wrong in the lab
 	EvDone    = "done"    // the lab stopped watching

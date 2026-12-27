@@ -2,6 +2,7 @@ package trace
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -22,7 +23,7 @@ var States = []string{
 	"an abort cuts a tunnel, the living side is reset", "T cuts a tunnel, both sides are reset", "D cuts a tunnel with a reset",
 	"a cut after an end that was passed on", "a paused side is reset F later",
 	"an admitted CONNECT is answered after the signal", "D = 0 ends the process at the signal",
-	"room comes after T", "a CONNECT long after its connection", "a target aborts right after the agreement",
+	"room comes after T", "a byte is sent to a tunnel that T has closed", "a reader stands still before 48 MiB", "a CONNECT long after its connection", "a target aborts right after the agreement",
 	"a client waits for a place", "the upstream's own Proxy-Status is passed on", "a line `tunnel closed`",
 	"two inputs within 1 ms", "an input within 5 ms of a limit",
 }
@@ -84,7 +85,7 @@ func coverage(rec *Record) map[string]bool {
 		}
 		for _, f := range tl.idle(0) {
 			gone := earliest(tl.gone["c"], tl.gone[tl.far()])
-			if gone != 0 && gone >= f.At-Early && (client == 0 || gone < client) && far == 0 && tl.exit == 0 {
+			if gone != 0 && gone >= f.At-timer && (client == 0 || gone < client) && far == 0 && tl.exit == 0 {
 				set("T ends a silent tunnel", strings.Contains(f.Text, "silent"))
 				set("T ends a blocked write", strings.Contains(f.Text, "blocked"))
 			}
@@ -113,7 +114,7 @@ func coverage(rec *Record) map[string]bool {
 	if tl.signal != 0 {
 		set("signal before the answer", !answered || tl.signal < tl.head.T)
 		set("signal in an open tunnel", open && tl.head.T < tl.signal)
-		set("D ends the process", tl.exit > tl.signal+rec.Scenario.drain()-Early)
+		set("D ends the process", tl.exit > tl.signal+rec.Scenario.drain()-timer)
 		set("a request after the signal", hasStep(rec.Scenario, "client", "late"))
 	}
 	reset := func(conn string) bool { return tl.seenEnd[conn].Kind == EvReset }
@@ -130,9 +131,15 @@ func coverage(rec *Record) map[string]bool {
 			}
 			set("a paused side is reset F later", tl.paused[conn] && e.Kind == EvReset && tl.gone[conn] > max(other, tl.head.T)+4*time.Second)
 		}
+		for _, st := range rec.Scenario.Steps {
+			set("a reader stands still before 48 MiB", st.N == flood)
+		}
+		for _, s := range slices.Concat(tl.send["up"], tl.send["down"]) {
+			set("a byte is sent to a tunnel that T has closed", client == 0 && far == 0 && tl.gone["c"] != 0 && s.T > tl.gone["c"])
+		}
 		set("an admitted CONNECT is answered after the signal", tl.signal != 0 && tl.signal < tl.head.T)
 	}
-	if answered && tl.head.T >= tl.connect+LimitS-Early && rec.Scenario.Setup && tl.head.Num == 504 {
+	if answered && tl.head.T >= tl.connect+LimitS-timer && rec.Scenario.Setup && tl.head.Num == 504 {
 		set("S passes", true)
 		set("S passes after a 407", len(tl.asks) > 1)
 	}
@@ -170,6 +177,9 @@ func coverage(rec *Record) map[string]bool {
 	}
 	return out
 }
+
+// timer is the slack of the lab's own timers.
+const timer = 20 * time.Millisecond
 
 func hasStep(s *Scenario, who, op string) bool {
 	for _, st := range s.Steps {

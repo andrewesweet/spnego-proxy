@@ -23,6 +23,7 @@ type Finding struct {
 	Text    string        `json:"text"`
 	At      time.Duration `json:"at,omitempty"`    // when the demand arose
 	Clock   bool          `json:"clock,omitempty"` // a limit has to pass before it can be judged
+	Watch   time.Duration `json:"-"`               // and yet most proxies need no longer than this
 	Known   string        `json:"known,omitempty"` // the known difference that this may be
 }
 
@@ -31,6 +32,7 @@ type timeline struct {
 	sc       *Scenario
 	now      time.Duration
 	connect  time.Duration
+	came     time.Duration // the CONNECT was sent, or a place was given back
 	asks     []Event
 	conns    map[string]time.Duration
 	replies  []Event // reply, rest, body, bodyend, and the ends of the far side
@@ -53,6 +55,8 @@ type timeline struct {
 	full     time.Duration // the CONNECT was sent, but K others were served
 	logs     []Event
 	tcp      map[string]Event // by connection, at its reset
+	took     []Event
+	over     time.Duration // the process has ended after the exchange
 }
 
 func newTimeline(rec *Record, now time.Duration) *timeline {
@@ -62,7 +66,9 @@ func newTimeline(rec *Record, now time.Duration) *timeline {
 	for _, e := range rec.Events {
 		switch e.Kind {
 		case EvConnect:
-			tl.connect = e.T
+			tl.connect, tl.came = e.T, e.T
+		case EvFree:
+			tl.connect = e.T // what it asks for counts from here
 		case EvConn:
 			tl.conns[e.Conn] = e.T
 			delete(tl.fin, "down") // that was on the connection before
@@ -114,6 +120,10 @@ func newTimeline(rec *Record, now time.Duration) *timeline {
 			tl.logs = append(tl.logs, e)
 		case EvTCP:
 			tl.tcp[e.Conn] = e
+		case EvTook:
+			tl.took = append(tl.took, e)
+		case EvOver:
+			tl.over = e.T
 		case EvBad:
 			tl.bad = append(tl.bad, e)
 		}
@@ -165,9 +175,74 @@ func (tl *timeline) release() time.Duration {
 		list = append(list, t)
 	}
 	if tl.signal != 0 {
-		list = append(list, tl.signal+tl.sc.drain()-Early)
+		list = append(list, tl.signal+tl.sc.drain()-Soft)
 	}
-	return earliest(append(list, tl.closing())...)
+	return earliest(append(list, tl.closing(), tl.overT())...)
+}
+
+// overT is the first moment at which T can have ended the open tunnel, 0 if there
+// is none. A proxy that waits for F after it shows nothing until then.
+func (tl *timeline) overT() time.Duration {
+	if tl.sc.Off || !tl.open() {
+		return 0
+	}
+	var over time.Duration
+	// ends takes a gap in which nothing moved, unless later bytes prove that the
+	// tunnel lived on: those of dir beyond off.
+	ends := func(from, to time.Duration, beyond map[string]int64) {
+		if to-from < LimitT-Soft {
+			return
+		}
+		for dir, off := range beyond {
+			if slices.ContainsFunc(tl.arr[dir], func(a Event) bool { return a.T >= to && a.Off > off }) {
+				return
+			}
+		}
+		over = earliest(over, from+LimitT-Soft)
+	}
+	moves := []time.Duration{tl.now}
+	for _, dir := range []string{"up", "down"} {
+		for _, e := range append(slices.Clone(tl.send[dir]), tl.arr[dir]...) {
+			moves = append(moves, e.T, e.T0)
+		}
+	}
+	for _, t := range tl.resumed {
+		moves = append(moves, t)
+	}
+	slices.Sort(moves)
+	last := tl.head.T
+	for _, t := range moves {
+		if t <= last {
+			continue
+		}
+		sent := map[string]int64{"up": 0, "down": 0}
+		for _, dir := range []string{"up", "down"} {
+			for _, s := range tl.send[dir] {
+				if s.T < t {
+					sent[dir] = s.Off
+				}
+			}
+		}
+		ends(last, t, sent)
+		last = t
+	}
+	for _, dir := range []string{"up", "down"} {
+		var from time.Duration
+		var passed int64
+		for _, p := range append(slices.Clone(tl.probes), Event{T: tl.now, Dir: dir}) {
+			if p.Dir != dir {
+				continue
+			}
+			if from != 0 && (p.Num > passed || p.Off <= p.Num) {
+				ends(from, p.T, map[string]int64{dir: passed})
+				from = 0
+			}
+			if from == 0 && p.Off > p.Num {
+				from, passed = p.T, p.Num
+			}
+		}
+	}
+	return over
 }
 
 // closing is the first sign that the proxy has closed a connection of the
@@ -261,19 +336,30 @@ func Limits(rec *Record, now, limitF time.Duration) []Finding {
 		f.Clock = true
 		add(f)
 	}
+	var most Event
 	for _, p := range tl.probes {
-		held := p.Off - p.Num
-		if held > 8<<20 {
-			f := Finding{Rule: "TUNNEL-13", Verdict: Undecided, At: p.T, Text: fmt.Sprintf("the proxy holds %d bytes for one direction", held)}
-			if held > 16<<20 {
-				f.Verdict = Rejected
-			}
-			add(f)
-			break
+		if p.Off-p.Num > most.Off-most.Num {
+			most = p
 		}
+	}
+	if held := most.Off - most.Num; held > productB {
+		f := Finding{Rule: "TUNNEL-13", Verdict: Undecided, At: most.T,
+			Text: fmt.Sprintf("the proxy holds %d bytes for one direction, and the product's own limit is 16 MiB (lab/spec/DIFFERENCES.md)", held)}
+		if held > productB+kernelB {
+			f.Verdict = Rejected
+		}
+		add(f)
 	}
 	return out
 }
+
+// The rule leaves the value of B free. The product has promised at most 16 MiB of
+// growth under a stalled reader. The kernel can hold about 10 MiB more on the two
+// connections. So only what is clearly above both is a fault.
+const (
+	productB = 16 << 20
+	kernelB  = 12 << 20
+)
 
 // answer: every CONNECT is decided, and a cause leads to an answer at once
 // (TUNNEL-1 to 7).
@@ -286,7 +372,7 @@ func (tl *timeline) answer() []Finding {
 	if tl.signal != 0 {
 		// The signal ends nothing that was admitted before it.
 		if first := tl.conns["f1"]; first != 0 && first < tl.signal || tl.connect+Soft < tl.signal {
-			until = earliest(until, tl.signal+tl.sc.drain()-Early)
+			until = earliest(until, tl.signal+tl.sc.drain()-Soft)
 		} else {
 			until = earliest(until, tl.signal)
 		}
@@ -301,7 +387,7 @@ func (tl *timeline) answer() []Finding {
 		return []Finding{f}
 	}
 	early := func(rule, name string, due time.Duration) []Finding {
-		if got != 0 && got < due-Early && strings.Contains(tl.head.Text, "error="+name) {
+		if got != 0 && got < due-Soft && strings.Contains(tl.head.Text, "error="+name) {
 			return []Finding{{Rule: rule, Verdict: Rejected, At: got, Text: fmt.Sprintf("%s was given as the cause %v before its limit", name, (due - got).Round(time.Millisecond))}}
 		}
 		return nil
@@ -428,10 +514,12 @@ func (tl *timeline) fields() []Finding {
 			out = append(out, tl.origin(h, e.T)...)
 		}
 	}
-	if len(tl.asks) > 0 && !strings.Contains(tl.asks[0].Text, " token ") {
-		bad("TUNNEL-7", "the first CONNECT carries no token", tl.asks[0].T)
+	for i, a := range tl.asks {
+		if !strings.Contains(a.Text, " token ") {
+			bad("TUNNEL-7", fmt.Sprintf("CONNECT number %d carries no token", i+1), a.T)
+		}
 	}
-	if len(tl.asks) > 1 {
+	if len(tl.asks) > 1 && strings.Contains(tl.asks[1].Text, " token ") {
 		_, a, _ := strings.Cut(tl.asks[0].Text, " token ")
 		_, b, _ := strings.Cut(tl.asks[1].Text, " token ")
 		if a == b {
@@ -477,7 +565,7 @@ func (tl *timeline) refusal(limitF time.Duration) []Finding {
 	base := max(tl.head.T, tl.resumed["c"])
 	until := earliest(tl.rst["c"], tl.exit)
 	if tl.signal != 0 {
-		until = earliest(until, tl.signal+tl.sc.drain()-Early)
+		until = earliest(until, tl.signal+tl.sc.drain()-Soft)
 	}
 	end := tl.seenEnd["c"].T
 	var out []Finding
@@ -513,6 +601,18 @@ func (tl *timeline) refusal(limitF time.Duration) []Finding {
 	}
 	f := tl.demand("TUNNEL-9", "the whole refusal reaches the client", base, whole, until, 0)
 	out = append(out, f)
+	if remote && whole != 0 {
+		var sent int64
+		for _, e := range tl.replies {
+			if e.Kind == EvBody {
+				sent = e.Off
+			}
+		}
+		if tl.whole.Off != sent {
+			out = append(out, Finding{Rule: "TUNNEL-9", Verdict: Rejected, At: whole,
+				Text: fmt.Sprintf("the refusal looks complete with %d bytes of content, and the upstream sent %d", tl.whole.Off, sent)})
+		}
+	}
 	if whole == 0 {
 		return out
 	}
@@ -522,9 +622,13 @@ func (tl *timeline) refusal(limitF time.Duration) []Finding {
 	if t := tl.fin["up"]; t != 0 && t < over {
 		over, clock = max(whole, t), false
 	}
-	if t := tl.gone["c"]; clock && t != 0 && t < over-Early && (until == 0 || t < until) {
-		out = append(out, Finding{Rule: "TUNNEL-8", Verdict: Rejected, At: t, Known: "final-drain",
-			Text: fmt.Sprintf("the final drain of the client ends %v after the refusal, although the client is still there", (t - whole).Round(100*time.Millisecond))})
+	if t := tl.gone["c"]; clock && t != 0 && t < over-Soft && (until == 0 || t < until) {
+		f := Finding{Rule: "TUNNEL-8", Verdict: Rejected, At: t,
+			Text: fmt.Sprintf("the final drain of the client ends %v after the refusal, although the client is still there", (t - whole).Round(100*time.Millisecond))}
+		if t >= whole+shortF {
+			f.Known = "final-drain" // it is short, but there is one
+		}
+		out = append(out, f)
 	}
 	f = tl.demand("TUNNEL-8", "the connection is closed when the final drain is over", over, tl.gone["c"], until, 0)
 	f.Clock = clock && f.Verdict == Waiting
@@ -561,7 +665,21 @@ func (tl *timeline) delivery(dir string) []Finding {
 			slack = time.Duration(s.Off) * time.Second / (32 << 20)
 		}
 		total, last = s.Off, sent
-		f := tl.demand("TUNNEL-12", fmt.Sprintf("byte %d %s arrives while its receiver reads", s.Off, dir), max(sent, open), arrived(s.Off), until, slack)
+		text, got := fmt.Sprintf("byte %d %s arrives while its receiver reads", s.Off, dir), arrived(s.Off)
+		// Only what the proxy has received can be late. A byte that lies in its TCP
+		// must be received some time.
+		base, shown := max(sent, open), false
+		if t := tl.taken(dir, s.Off, "read"); t != 0 {
+			base, shown = max(t, open), true
+		} else if t := tl.taken(dir, s.Off, "arrived"); t != 0 && got == 0 {
+			base, shown = max(t, open), true
+			text += ", for it lies in the proxy's TCP"
+		}
+		f := tl.demand("TUNNEL-12", text, base, got, until, slack)
+		if f.Verdict == Rejected && !shown {
+			f.Verdict = Undecided
+			f.Text += ", and nothing shows when the proxy had it"
+		}
 		if worst == nil || rank(f.Verdict) > rank(worst.Verdict) {
 			worst = &f
 		}
@@ -590,6 +708,23 @@ func (tl *timeline) delivery(dir string) []Finding {
 		}
 	}
 	return out
+}
+
+// taken returns when the proxy's TCP, or the proxy itself, surely had a byte.
+func (tl *timeline) taken(dir string, off int64, how string) time.Duration {
+	for _, e := range tl.took {
+		if e.Dir == dir && e.Off >= off && e.Text == how {
+			return e.T
+		}
+	}
+	if how == "read" {
+		for _, p := range tl.probes {
+			if p.Dir == dir && p.Off >= off {
+				return p.T
+			}
+		}
+	}
+	return 0
 }
 
 func rank(v string) int {
@@ -624,21 +759,17 @@ func (tl *timeline) idle(limitF time.Duration) []Finding {
 			last = max(last, t)
 		}
 	}
-	f := tl.demand("TUNNEL-16", "a silent tunnel is closed after T", last+LimitT, closed, until, 0)
+	// A proxy that cannot ask its TCP for acknowledgements resets F after T.
+	f := tl.demand("TUNNEL-16", "a silent tunnel is closed after T, and F later at the latest", last+LimitT+limitF, closed, until, 0)
 	f.Clock = true
-	out := []Finding{f}
-	if closed != 0 && until == 0 && closed >= last+LimitT-Early {
-		// Each side is reset for itself. One that takes nothing can take F longer.
+	out := append(tl.passedAfterT(), f)
+	if cut := last + LimitT; closed != 0 && until == 0 && closed >= cut-Soft {
 		for _, conn := range []string{"c", tl.far()} {
-			base, text := closed, "after T the connection "+conn+" is closed too"
-			if tl.paused[conn] {
-				base += limitF
-				text += ", F later at the latest"
-			} else {
-				base = max(base, min(tl.resumed[conn], closed+limitF))
+			f := tl.demand("TUNNEL-16", "after T the connection "+conn+" is closed too, F later at the latest", max(cut, closed)+limitF, earliest(tl.gone[conn], tl.seenEnd[conn].T), 0, 0)
+			f.Clock = true
+			if !tl.paused[conn] {
+				f.Watch = max(cut, closed) + Soft
 			}
-			f := tl.demand("TUNNEL-16", text, base, earliest(tl.gone[conn], tl.seenEnd[conn].T), 0, 0)
-			f.Clock = tl.paused[conn]
 			out = append(out, f)
 		}
 	}
@@ -655,7 +786,7 @@ func (tl *timeline) idle(limitF time.Duration) []Finding {
 			if p.Dir != dir {
 				continue
 			}
-			if p.Off > p.Num && p.Num == passed {
+			if p.Off > p.Num && p.Num <= passed {
 				continue
 			}
 			over(p.T)
@@ -668,14 +799,52 @@ func (tl *timeline) idle(limitF time.Duration) []Finding {
 		if start == 0 {
 			continue
 		}
-		f := tl.demand("TUNNEL-16", "a write "+dir+" that is blocked for T closes the tunnel", start+LimitT, closed, until, 0)
-		if f.Verdict != Accepted && end < start+LimitT+Hard && end != earliest(closed, until, tl.now) {
-			continue // the receiver made room again in time
+		f := tl.demand("TUNNEL-16", "a write "+dir+" that is blocked for T closes the tunnel, F later at the latest", start+LimitT+limitF, closed, until, 0)
+		if end != earliest(closed, until, tl.now) { // the receiver made room again
+			if end > start+LimitT+Hard {
+				out = append(out, Finding{Rule: "TUNNEL-16", Verdict: Rejected, At: end,
+					Text: fmt.Sprintf("a write %s was blocked for %v, and then the proxy passes on what it held", dir, (end - start).Round(time.Millisecond))})
+			}
+			continue
 		}
 		f.Clock = true
 		out = append(out, f)
 	}
 	return out
+}
+
+// passedAfterT: what is sent to a tunnel that was silent for T goes nowhere.
+func (tl *timeline) passedAfterT() []Finding {
+	moves := []time.Duration{tl.head.T}
+	for _, dir := range []string{"up", "down"} {
+		for _, e := range append(slices.Clone(tl.send[dir]), tl.arr[dir]...) {
+			moves = append(moves, e.T, e.T0)
+		}
+	}
+	for _, e := range tl.probes {
+		moves = append(moves, e.T)
+	}
+	for _, t := range tl.resumed {
+		moves = append(moves, t)
+	}
+	for _, dir := range []string{"up", "down"} {
+		var from int64
+		for _, s := range tl.send[dir] {
+			var before time.Duration
+			for _, t := range moves {
+				if t < s.T {
+					before = max(before, t)
+				}
+			}
+			came := slices.IndexFunc(tl.arr[dir], func(a Event) bool { return a.Off > from })
+			from = s.Off
+			if gap := s.T - before; came >= 0 && gap > LimitT+Hard {
+				return []Finding{{Rule: "TUNNEL-16", Verdict: Rejected, At: tl.arr[dir][came].T,
+					Text: fmt.Sprintf("the tunnel was silent for %v, and a byte %s that was sent then still goes through", gap.Round(time.Millisecond), dir)}}
+			}
+		}
+	}
+	return nil
 }
 
 // stuck says how many bytes of a direction the proxy had passed on when T cut the
@@ -745,15 +914,17 @@ func (tl *timeline) aborts(limitF time.Duration) []Finding {
 			if tl.kept(name) || tl.rst[name] != 0 {
 				continue
 			}
-			base, text := client, "the client's abort ends the connection to the far side"
-			if tl.open() && tl.paused[name] {
+			base, text, tunnel := client, "the client's abort ends the connection to the far side", tl.committing(name)
+			if tunnel { // a proxy that cannot ask its TCP for acknowledgements waits for F
 				base += limitF
-				text += " after F"
+				text += ", F later at the latest"
 			} else {
 				base = max(base, tl.resumed[name], tl.conns[name])
 			}
 			f := tl.demand("TUNNEL-15", text, base, earliest(tl.gone[name], tl.seenEnd[name].T), tl.exit, tl.backlog("up"))
-			f.Clock = base >= client+limitF
+			if f.Clock = tunnel; tunnel && !tl.paused[name] {
+				f.Watch = client + Soft
+			}
 			out = append(out, f)
 		}
 		for _, a := range tl.asks {
@@ -763,21 +934,35 @@ func (tl *timeline) aborts(limitF time.Duration) []Finding {
 		}
 	}
 	if lost != 0 && client == 0 && tl.open() {
-		base, text := lost, "the far side's abort ends the client's connection"
-		if tl.paused["c"] {
-			base += limitF
-			text += " after F"
-		} else {
-			base = max(base, tl.resumed["c"], tl.head.T)
+		f := tl.demand("TUNNEL-15", "the far side's abort ends the client's connection, F later at the latest", lost+limitF,
+			earliest(tl.gone["c"], tl.seenEnd["c"].T), tl.exit, tl.backlog("down"))
+		if f.Clock = true; !tl.paused["c"] {
+			f.Watch = max(lost, tl.head.T) + Soft
 		}
-		f := tl.demand("TUNNEL-15", text, base, earliest(tl.gone["c"], tl.seenEnd["c"].T), tl.exit, tl.backlog("down"))
-		f.Clock = base >= lost+limitF
 		out = append(out, f)
 	}
 	for _, dir := range []string{"up", "down"} {
 		out = append(out, tl.outstanding(dir, limitF)...)
 	}
 	return out
+}
+
+// committing reports whether the tunnel over this connection may be open. The
+// client may have left before it read the 2xx.
+func (tl *timeline) committing(conn string) bool {
+	if conn != tl.far() {
+		return false
+	}
+	if tl.sc.Mode == "direct" {
+		return true
+	}
+	last := ""
+	for _, e := range tl.replies {
+		if e.Kind == EvReply && e.Conn == conn {
+			last = classOf(e.Text)
+		}
+	}
+	return last == "agreement"
 }
 
 func (tl *timeline) backlog(dir string) time.Duration {
@@ -805,6 +990,9 @@ func (tl *timeline) outstanding(dir string, limitF time.Duration) []Finding {
 	if last == nil || last.Off == 0 {
 		return nil
 	}
+	if over := tl.overT(); over != 0 && over < abort {
+		return nil // T may have cut the tunnel before
+	}
 	resumed := max(tl.resumed[to], abort)
 	if resumed > abort+limitF-Hard {
 		return nil // F may be over
@@ -819,8 +1007,9 @@ func (tl *timeline) outstanding(dir string, limitF time.Duration) []Finding {
 			break
 		}
 	}
-	if t, ok := tl.tcp[to]; ok && got == 0 && t.Text != "" {
-		return []Finding{{Rule: "TUNNEL-15", Verdict: Undecided, At: t.T, Text: "the receiver's own TCP threw bytes away after the reset"}}
+	// A loss is proven if the lab has read all that came to its TCP, or if FIN is the end.
+	if t, ok := tl.tcp[to]; got == 0 && tl.seenEnd[to].Kind == EvReset && (!ok || t.Text != "") {
+		return []Finding{{Rule: "TUNNEL-15", Verdict: Undecided, At: tl.seenEnd[to].T, Text: "the receiver's own TCP may have thrown bytes away at the reset"}}
 	}
 	text := fmt.Sprintf("byte %d %s, which the proxy had received before the abort, arrives", last.Off, dir)
 	f := tl.demand("TUNNEL-15", text, resumed, got, 0, tl.backlog(dir))
@@ -873,14 +1062,14 @@ func (tl *timeline) lost(limitF time.Duration) []Finding {
 		if cut == 0 && !tl.sc.Off {
 			cut = tl.head.T + LimitT
 		}
-		if tl.rst[conn] != 0 || cut != 0 && at >= cut+limitF-Early || tl.signal != 0 && at >= tl.signal+tl.sc.drain()-Early {
+		if tl.rst[conn] != 0 || cut != 0 && at >= cut+limitF-Soft || tl.signal != 0 && at >= tl.signal+tl.sc.drain()-Soft {
 			continue
 		}
-		rule, known := "TUNNEL-16", "cut-fin"
+		rule := "TUNNEL-16"
 		if tl.rst[other] != 0 {
-			rule, known = "TUNNEL-15", "" // the loss of held bytes was a fault before the promise too
+			rule = "TUNNEL-15"
 		}
-		out = append(out, Finding{Rule: rule, Verdict: Rejected, At: at, Known: known,
+		out = append(out, Finding{Rule: rule, Verdict: Rejected, At: at,
 			Text: fmt.Sprintf("connection %s is reset while the proxy's TCP still has %d bytes that never arrived", conn, t.Num-t.Off)})
 	}
 	return out
@@ -900,12 +1089,16 @@ func (tl *timeline) log() []Finding {
 		if !tl.open() || over == 0 {
 			return nil
 		}
-		f := tl.demand("TUNNEL-20", "a line `tunnel closed` follows the end of the tunnel", over, 0, 0, 0)
-		if tl.exit != 0 {
+		// The rule names no time for it, except at D.
+		f := Finding{Rule: "TUNNEL-20", Verdict: Waiting, At: over, Known: "tunnel-log", Clock: true, Watch: over + Soft,
+			Text: "a line `tunnel closed` follows the end of the tunnel"}
+		if tl.exit != 0 || tl.over != 0 {
 			f.Verdict = Rejected
 			f.Text += ", but the process has ended without it"
+		} else if tl.now > f.Watch {
+			f.Verdict = Undecided
+			f.Text += ", but it has not come yet"
 		}
-		f.Known = "tunnel-log"
 		return []Finding{f}
 	}
 	if len(tl.logs) > 1 {
@@ -940,7 +1133,7 @@ func (tl *timeline) log() []Finding {
 // when a place is free (TUNNEL-19). What follows is judged like any CONNECT.
 func (tl *timeline) crowd() []Finding {
 	for _, e := range []time.Duration{tl.conns["f1"], tl.whenHead()} {
-		if e != 0 && (tl.connect == 0 || e < tl.connect) {
+		if e != 0 && (tl.came == 0 || e < tl.came) {
 			return []Finding{{Rule: "TUNNEL-19", Verdict: Rejected, At: e, Text: "a client is served although K others are"}}
 		}
 	}
@@ -1001,14 +1194,19 @@ func (tl *timeline) origin(h head, at time.Duration) []Finding {
 				reply = e.Text
 			}
 		}
-		got := receivedParam.FindStringSubmatch(last)
-		if name != ownName || errName != "" || got == nil || got[1] != "403" {
-			return bad("TUNNEL-9", "received-status", fmt.Sprintf("the last member of Proxy-Status is %q and does not say that the refusal was received", last))
+		var out []Finding
+		if name != ownName {
+			out = bad("TUNNEL-9", "received-status", fmt.Sprintf("the last member of Proxy-Status is %q and not the proxy's own", last))
+		} else {
+			list = list[:len(list)-1]
+			if got := receivedParam.FindStringSubmatch(last); errName != "" || got == nil || got[1] != "403" {
+				out = bad("TUNNEL-9", "", fmt.Sprintf("the last member of Proxy-Status is %q and does not say that a 403 was received", last))
+			}
 		}
-		if want := passedMembers(reply); !slices.Equal(list[:len(list)-1], want) {
-			return bad("TUNNEL-9", "received-status", fmt.Sprintf("before its own member the proxy leaves %q in Proxy-Status, and not %q", list[:len(list)-1], want))
+		if want := passedMembers(reply); !slices.Equal(list, want) {
+			out = append(out, bad("TUNNEL-9", "", fmt.Sprintf("the proxy leaves %q of the upstream in Proxy-Status, and not %q", list, want))...)
 		}
-		return nil
+		return out
 	}
 	want := ""
 	switch {

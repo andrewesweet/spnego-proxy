@@ -37,10 +37,10 @@ func (r *Record) at(wall time.Time) time.Duration { return r.now() + time.Until(
 func (r *Record) add(e Event) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.over {
-		return
+	if r.over && e.Kind != EvLog && e.Kind != EvBad && e.Kind != EvOver {
+		return // the lab has stopped watching. Lines of the log may still come
 	}
-	r.over = e.Kind == EvDone
+	r.over = r.over || e.Kind == EvDone
 	e.T = r.now()
 	if n := len(r.Events); n > 0 {
 		last := &r.Events[n-1]
@@ -90,6 +90,25 @@ func (r *Record) snapshot() []Event {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]Event(nil), r.Events...)
+}
+
+// owed returns the last byte of a stream that has not arrived, and when it was
+// sent. It returns 0 if none is on its way.
+func (r *Record) owed(dir string) (off int64, since time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := len(r.Events) - 1; i >= 0; i-- {
+		switch e := r.Events[i]; {
+		case e.Dir != dir:
+		case e.Kind == EvArr && off == 0, e.Kind == EvArr && e.Off >= off:
+			return 0, since
+		case e.Kind == EvArr:
+			return off, since
+		case e.Kind == EvSend && off == 0:
+			off, since = e.Off, r.start.Add(max(e.T, e.T0))
+		}
+	}
+	return off, since
 }
 
 // has reports whether an event of the kind is on a connection ("" is any).

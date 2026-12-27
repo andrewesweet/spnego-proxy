@@ -96,7 +96,7 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		links = focus.Links
 	}
 	s.Link = links[g.IntN(len(links))]
-	if kind >= 34 || len(focus.Modes) > 0 && focus.Modes[0] == "direct" {
+	if kind >= 36 || len(focus.Modes) > 0 && focus.Modes[0] == "direct" {
 		return nil
 	}
 	reply := func(arg string, n int, wait string, gap time.Duration) {
@@ -115,7 +115,7 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 			s.Off = true // with R off, silence is enough
 			break
 		}
-		for range 5 {
+		for range 8 {
 			reply("103", 0, wait, time.Duration(500+g.IntN(600))*time.Millisecond)
 			wait = ""
 		}
@@ -128,7 +128,7 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 			g.add(Step{Who: "client", Op: "send", N: g.size(), Fin: g.chance(70)})
 		}
 		reply("200", 1+g.IntN(100), first.Wait, first.Gap)
-		for range 4 {
+		for range 6 {
 			g.add(Step{Who: "far", Op: "send", N: g.size(), Gap: 900 * time.Millisecond})
 		}
 	case kind < 9:
@@ -213,6 +213,16 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		reply("200", g.size(), first.Wait, first.Gap)
 		g.add(Step{Who: "client", Op: "send", N: g.size(), Wait: "answered"})
 		g.add(Step{Who: "proxy", Op: "signal", Gap: g.gap()})
+	case kind == 35: // more than the kernel and the product's 16 MiB can hold
+		s.Block, s.Link = true, "plain"
+		reply("200", 0, first.Wait, first.Gap)
+		g.add(Step{Who: "client", Op: "pause", Wait: "answered"})
+		g.add(Step{Who: "far", Op: "send", N: flood})
+		g.add(Step{Who: "client", Op: "rst", Gap: 2200 * time.Millisecond})
+	case kind == 34: // what is sent to a tunnel after T goes nowhere
+		reply("200", g.size(), first.Wait, first.Gap)
+		who := []string{"client", "far"}[g.IntN(2)]
+		g.add(Step{Who: who, Op: "send", N: 1 + g.IntN(100), Wait: "answered", Gap: LimitT + Hard + time.Duration(100+g.IntN(400))*time.Millisecond})
 	case kind >= 30: // a length that is no number counts, but not in a 2xx
 		arg := []string{"103", "200", "403", "407"}[g.IntN(4)] + []string{"nope", "nope+"}[g.IntN(2)]
 		reply(arg, 0, first.Wait, first.Gap)
@@ -237,6 +247,9 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 	}
 	return s
 }
+
+// flood is what a proxy without a bound would take from a sender.
+const flood = 48 << 20
 
 func (g *generator) chance(percent int) bool { return g.IntN(100) < percent }
 
@@ -524,7 +537,7 @@ func (g *generator) blocked(wait string) {
 		if receiver == "far" {
 			over = g.farOver
 		}
-		for i := range 5 {
+		for i := range 7 {
 			if over {
 				break
 			}

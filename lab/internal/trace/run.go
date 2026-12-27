@@ -233,7 +233,7 @@ func silentAddr() (string, func(), error) {
 }
 
 func (r *Rig) start(ctx context.Context, key string, s *Scenario) (*rig, func(), error) {
-	g := &rig{key: key, live: map[uint32]*exchange{}, over: map[uint32]time.Time{}, clients: map[string]*exchange{}, own: r}
+	g := &rig{key: key, live: map[uint32]*exchange{}, over: map[uint32]time.Time{}, clients: map[string][]*exchange{}, own: r, freed: make(chan struct{}, 16)}
 	var closers []func()
 	stop := func() {
 		for i := len(closers) - 1; i >= 0; i-- {
@@ -394,6 +394,9 @@ func (r *Rig) Run(ctx context.Context, scenarios []*Scenario) ([]*Record, error)
 				r.leaks(g, base, len(groups[k]))
 			}
 			close(quit)
+			if !solo {
+				r.end(g)
+			}
 		})
 	}
 	wg.Wait()
@@ -473,6 +476,26 @@ func (r *Rig) leaks(g *rig, base, exchanges int) {
 	}
 }
 
+// end stops a process whose exchanges are over, and reads its last lines. The
+// rules name no time for them before the end of the process.
+func (r *Rig) end(g *rig) {
+	_ = g.proxy.Signal(syscall.SIGTERM)
+	if _, err := g.proxy.Wait(LimitD + Hard); err != nil && strings.Contains(err.Error(), "still running") {
+		r.mu.Lock()
+		r.Leaks = append(r.Leaks, fmt.Sprintf("TUNNEL-17: %s: the process runs on for more than D after the signal, and no exchange is left", g.key))
+		r.mu.Unlock()
+		return
+	}
+	g.readLog()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, list := range g.clients {
+		for _, x := range list {
+			x.rec.add(Event{Conn: "p", Kind: EvOver})
+		}
+	}
+}
+
 // watch records when the proxy gives up its sockets, and what it holds for a
 // side that does not read.
 func (g *rig) watch(quit chan struct{}) {
@@ -514,6 +537,8 @@ func (g *rig) watch(quit chan struct{}) {
 			check(client, "c")
 			for _, f := range far {
 				check(f.link, f.name)
+				x.took("up", client, client)
+				x.took("down", f.link, client)
 			}
 			if x.sc.Block {
 				for _, dir := range []string{"up", "down"} {
@@ -523,6 +548,32 @@ func (g *rig) watch(quit chan struct{}) {
 				}
 			}
 		}
+	}
+}
+
+// took writes down that the proxy has received a byte that does not come out.
+// The kernel tells: nothing is left on the way, and nothing in the proxy's TCP.
+func (x *exchange) took(dir string, from, client *link) {
+	off, since := x.rec.owed(dir)
+	if off == 0 || client == nil || time.Since(since) < 150*time.Millisecond || x.status.Load()/100 != 2 || from.closed.Load() || from.pending.Load() > 0 {
+		return
+	}
+	if _, out := from.queued(); out > 0 {
+		return
+	}
+	text := "arrived"
+	if p, err := from.peer(); err == nil && p.found && p.rx == 0 {
+		text = "read"
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	e := Event{Conn: "p", Kind: EvTook, Dir: dir, Off: off, Text: text}
+	if x.taken == nil {
+		x.taken = map[string]Event{}
+	}
+	if o := x.taken[dir]; o.Off != off || o.Text != text {
+		x.taken[dir] = e
+		x.rec.add(e)
 	}
 }
 
@@ -596,6 +647,11 @@ func (g *rig) run(ctx context.Context, sc *Scenario, r *Rig) *Record {
 	if !sc.Solo() && !x.client.closed.Load() && !rec.has(EvGone, "c") {
 		x.step(Step{Who: "client", Op: "rst"})
 		x.settle(false)
+		// Its log line is worth more before the lab closes the far side too.
+		open := newTimeline(&Record{Scenario: sc, Events: rec.snapshot()}, rec.now()).open()
+		for end := time.Now().Add(200 * time.Millisecond); open && !rec.has(EvLog, "") && time.Now().Before(end); {
+			time.Sleep(time.Millisecond)
+		}
 	}
 	x.look()
 	if sc.Solo() {
@@ -649,7 +705,7 @@ func (x *exchange) settle(limits bool) {
 		waiting := false
 		now := x.rec.now()
 		for _, f := range Limits(&Record{Scenario: x.sc, Events: x.rec.snapshot()}, now, limitF) {
-			if f.Verdict == Waiting && (limits || !f.Clock) && !isKnown(known, f.Known) {
+			if f.Verdict == Waiting && (limits || !f.Clock || now < f.Watch) && !isKnown(known, f.Known) {
 				waiting = true
 			}
 		}

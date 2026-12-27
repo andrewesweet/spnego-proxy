@@ -35,7 +35,8 @@ type rig struct {
 
 	own          *Rig
 	upstreamAddr string
-	clients      map[string]*exchange // by the address that the proxy sees
+	freed        chan struct{}          // a filling tunnel was reset
+	clients      map[string][]*exchange // by the address that the proxy sees
 	logMu        sync.Mutex
 	logged       int    // bytes of the output that were read
 	rest         []byte // an unfinished line
@@ -62,10 +63,11 @@ type exchange struct {
 	downGot int64
 	status  atomic.Int64 // of the final header section
 
-	mu   sync.Mutex
-	far  []*farSide
-	last map[string]Event // the last probe of each stream
-	ln   net.Listener     // direct mode
+	mu    sync.Mutex
+	far   []*farSide
+	last  map[string]Event // the last probe of each stream
+	taken map[string]Event // the last EvTook
+	ln    net.Listener     // direct mode
 
 	crowd []*net.TCPConn // the clients that take all places
 }
@@ -153,18 +155,18 @@ func (r *rig) handle(raw *net.TCPConn) {
 			}
 			raw, rest := string(buf[:end+4]), buf[end+4:]
 			buf = nil
-			x := r.owner(raw)
+			x, asked := r.owner(raw), strings.ToLower(raw)
 			switch {
-			case x == nil && strings.Contains(raw, "warm.test"):
+			case x == nil && strings.Contains(asked, "warm.test"):
 				_ = l.write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
 				l.endWrite()
 				return
-			case x == nil && strings.Contains(raw, ".fill.test"):
+			case x == nil && strings.Contains(asked, ".fill.test"):
 				filler = true
 				switch {
-				case strings.Contains(raw, "open.fill"):
+				case strings.Contains(asked, "open.fill"):
 					_ = l.write([]byte(replies["200"]))
-				case strings.Contains(raw, "refuse.fill"):
+				case strings.Contains(asked, "refuse.fill"):
 					_ = l.write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
 				}
 				return
@@ -193,6 +195,12 @@ func (r *rig) handle(raw *net.TCPConn) {
 	if filler && kind == EvEnd {
 		return // it stays half-closed as long as the client's place is taken
 	}
+	if filler {
+		select {
+		case r.freed <- struct{}{}:
+		default:
+		}
+	}
 	if cur == nil || kind == "" {
 		l.close()
 	}
@@ -201,7 +209,7 @@ func (r *rig) handle(raw *net.TCPConn) {
 func (r *rig) owner(raw string) *exchange {
 	id, ok := exchangeID(raw)
 	if !ok {
-		return nil
+		return nil // whose target it is not says ask
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -220,6 +228,7 @@ func (r *rig) late(raw string) bool {
 
 func exchangeID(raw string) (uint32, bool) {
 	line, _, _ := strings.Cut(raw, "\r\n")
+	line = strings.ToLower(line)
 	i := strings.Index(line, "x")
 	if i < 0 {
 		return 0, false
@@ -233,6 +242,23 @@ func exchangeID(raw string) (uint32, bool) {
 		return 0, false
 	}
 	return uint32(n), true
+}
+
+// authority splits a request target. The case of the host and the spelling of
+// the port are the proxy's to choose.
+func authority(target string) (host string, port uint64, ok bool) {
+	i := strings.LastIndexByte(target, ':')
+	if i < 0 {
+		return "", 0, false
+	}
+	port, err := strconv.ParseUint(target[i+1:], 10, 64)
+	return strings.ToLower(target[:i]), port, err == nil
+}
+
+func sameTarget(a, b string) bool {
+	h1, p1, ok1 := authority(a)
+	h2, p2, ok2 := authority(b)
+	return ok1 && ok2 && h1 == h2 && p1 == p2
 }
 
 func (x *exchange) addFar(l *link) *farSide {
@@ -257,7 +283,7 @@ func (x *exchange) addFar(l *link) *farSide {
 // ended writes down how a connection ended. A reset comes with the bytes that
 // the lab's TCP got before it.
 func (x *exchange) ended(l *link, name, kind, dir string, off int64, text string) {
-	if got, ok := l.arrived(); ok && kind == EvReset && l.written.Load() > 0 {
+	if got, ok := l.arrived(); ok && kind == EvReset {
 		e := Event{Conn: name, Kind: EvTCP, Off: got, Num: l.written.Load()}
 		if !l.tls() && l.read.Load() < got {
 			e.Text = "unread"
@@ -295,7 +321,12 @@ func (r *rig) readLog() {
 			continue
 		}
 		r.mu.Lock()
-		x := r.clients[f.Client]
+		var x *exchange
+		for _, c := range r.clients[f.Client] { // an address can come again
+			if x == nil || sameTarget(f.Target, c.target) {
+				x = c
+			}
+		}
 		r.mu.Unlock()
 		if x == nil {
 			continue // of a client that is no exchange
@@ -308,7 +339,7 @@ func (r *rig) readLog() {
 		switch {
 		case f.Level != "INFO":
 			bad = "its level is " + f.Level
-		case f.Target != x.target:
+		case !sameTarget(f.Target, x.target):
 			bad = "its target is " + f.Target
 		case f.Upstream != want || x.sc.Mode == "direct" && bytes.Contains(line, []byte(`"upstream_addr"`)):
 			bad = "its upstream_addr is " + f.Upstream
@@ -403,7 +434,7 @@ func (f *farSide) set(reply string, over bool) {
 
 func (f *farSide) ask(raw string) {
 	h := parseHead(raw)
-	if !strings.HasPrefix(raw, "CONNECT ") || strings.Contains(h.start, ".late.") {
+	if line := strings.Fields(h.start); len(line) != 3 || line[0] != "CONNECT" || !sameTarget(line[1], f.x.target) {
 		f.x.rec.add(Event{Conn: f.name, Kind: EvBad, Text: "a request that the client did not make: " + h.start})
 		return
 	}
@@ -504,7 +535,8 @@ func (x *exchange) connect(ctx context.Context) error {
 	x.client = newLink(raw, raw)
 	x.mu.Unlock()
 	x.rig.mu.Lock()
-	x.rig.clients[raw.LocalAddr().String()] = x
+	name := raw.LocalAddr().String()
+	x.rig.clients[name] = append(x.rig.clients[name], x)
 	x.rig.mu.Unlock()
 	go func() {
 		if kind, detail := x.client.readLoop(x.fromProxy); kind != "" {
@@ -553,15 +585,26 @@ func (x *exchange) connect(ctx context.Context) error {
 	if n := x.sc.Crowd; n > 0 {
 		time.Sleep(crowdWait)
 		x.rec.add(Event{Conn: "c", Kind: EvConnect, Text: x.sc.Request})
-		one := x.crowd[0]
+		one, tunnel := x.crowd[0], crowdKind(x.sc, 0) == "half"
 		for i := range x.crowd {
 			// Its reset is surely seen, also by a proxy that has TUNNEL-15 wrong.
 			if k := crowdKind(x.sc, i); k == "open" || k == "idle" {
-				one = x.crowd[i]
+				one, tunnel = x.crowd[i], k == "open"
 			}
+		}
+		for len(x.rig.freed) > 0 {
+			<-x.rig.freed
 		}
 		_ = one.SetLinger(0)
 		_ = one.Close()
+		// A tunnel holds its place until the proxy has closed it, F later at the latest.
+		if tunnel {
+			select {
+			case <-x.rig.freed:
+			case <-time.After(x.rig.own.opt.LimitF + Hard):
+			}
+			x.rec.add(Event{Conn: "c", Kind: EvFree})
+		}
 	}
 	return nil
 }

@@ -128,7 +128,7 @@ Seen(o) ==
    [] o.k="ref"   -> HeadOut /\ p1.code=o.n /\ p1.error=o.e
    [] o.k="part"  -> Len(p1.out)>=o.n
    [] o.k="whole" -> p1.answer="refusal" /\ p1.body="whole" /\ ~p1.bodyHeld /\ ~p1.cutClose
-                     /\ (o.e="close" => p1.finish[D]="fin")
+                     /\ (o.e="close" => p1.finish[D]="fin") /\ (p1.remote => Len(p1.out)=o.n)
    [] o.k="arr"   -> Len(p1.passed[o.d])>=o.n
    \* FIN comes after every byte that was passed on.
    [] o.k="end"   -> \/ p1.finish[o.d]="fin" /\ Len(p1.passed[o.d])=o.n /\ (o.e="cut" => p1.cutClose)

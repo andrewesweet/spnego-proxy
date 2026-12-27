@@ -1,0 +1,188 @@
+package trace
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+const limitF = 5 * time.Second
+
+func reply(t time.Duration, conn, class string) Event {
+	return Event{T: t, Conn: conn, Kind: EvReply, Text: class}
+}
+
+func ask(t time.Duration, conn string, n int64, token string) Event {
+	text := "CONNECT x"
+	if token != "" {
+		text += " token " + token
+	}
+	return Event{T: t, Conn: conn, Kind: EvAsk, Num: n, Text: text}
+}
+
+// says is the final header section that the client gets.
+func says(t time.Duration, status int, fields ...string) Event {
+	text := fmt.Sprintf("HTTP/1.1 %d X\r\n", status)
+	for _, f := range fields {
+		text += f + "\r\n"
+	}
+	return Event{T: t, Conn: "c", Kind: EvHead, Num: int64(status), Text: text + "\r\n"}
+}
+
+func probed(t time.Duration, dir string, received, passed int64) Event {
+	return Event{T: t, Conn: "p", Kind: EvProbe, Dir: dir, Off: received, Num: passed}
+}
+
+func took(t time.Duration, dir string, off int64, how string) Event {
+	return Event{T: t, Conn: "p", Kind: EvTook, Dir: dir, Off: off, Text: how}
+}
+
+// The limits allow what the rules leave open, and see what they forbid.
+func TestLimitsOfTheRules(t *testing.T) {
+	const own = "Proxy-Status: spnego-proxy; received-status=403"
+	mib := func(n int64) int64 { return n << 20 }
+	reset := func(t time.Duration) []Event {
+		return []Event{at(t, "f1", EvReset, "up", 0), at(t, "f1", EvGone, "", 0), at(t, "c", EvReset, "down", 0), at(t, "c", EvGone, "", 0)}
+	}
+	refused := func(evs ...Event) *Record {
+		r := upstream(append([]Event{reply(2*ms, "f1", "403"), at(2*ms, "f1", EvBody, "", 10), at(2*ms, "f1", EvBodyEnd, "", 0), says(3*ms, 403, own)}, evs...)...)
+		return r
+	}
+	held := func(evs ...Event) *Record { // the proxy has read bytes up to 9 from the target, which then aborts
+		return direct(append([]Event{at(2*ms, "f1", EvSend, "down", 9), at(3*ms, "c", EvArr, "down", 4), probed(4*ms, "down", 9, 9), at(5*ms, "f1", EvRst, "down", 0)}, evs...)...)
+	}
+	for _, c := range []struct {
+		name    string
+		rec     *Record
+		now     time.Duration
+		verdict string
+		rule    string
+	}{
+		{"a second CONNECT without a token", upstream(reply(2*ms, "f1", "407"), at(2*ms, "f1", EvRest, "", 0), ask(3*ms, "f1", 2, "")), 4 * ms, Rejected, "TUNNEL-7"},
+
+		{"F after the client's abort", direct(append([]Event{at(2*ms, "c", EvRst, "up", 0)}, at(limitF+3*ms, "f1", EvReset, "up", 0), at(limitF+3*ms, "f1", EvGone, "", 0))...), limitF + 5*ms, Accepted, ""},
+		{"more than F after the client's abort", direct(at(2*ms, "c", EvRst, "up", 0)), limitF + Hard + 10*ms, Rejected, "TUNNEL-15"},
+		{"F after the target's abort", direct(at(2*ms, "f1", EvRst, "down", 0), at(limitF+3*ms, "c", EvReset, "down", 0), at(limitF+3*ms, "c", EvGone, "", 0)), limitF + 5*ms, Accepted, ""},
+		{"the client's abort before the commit", upstream(at(2*ms, "c", EvRst, "up", 0)), Hard + 10*ms, Rejected, "TUNNEL-15"},
+		{"T and F", direct(reset(LimitT + limitF + 5*ms)...), LimitT + limitF + 6*ms, Waiting, "TUNNEL-20"},
+		{"more than T and F", direct(), LimitT + limitF + Hard + 10*ms, Rejected, "TUNNEL-16"},
+		{"a byte after T", direct(at(LimitT+Hard+10*ms, "c", EvSend, "up", 5), at(LimitT+Hard+11*ms, "f1", EvArr, "up", 5)), LimitT + Hard + 20*ms, Rejected, "TUNNEL-16"},
+		{"a byte that is sent when T may have passed", direct(at(LimitT-500*ms, "c", EvSend, "up", 5), took(LimitT-400*ms, "up", 5, "read")), LimitT + Hard + 20*ms, Waiting, "TUNNEL-16"},
+		{"a byte that is lost although a later one proves that T has not passed", direct(at(LimitT-500*ms, "c", EvSend, "up", 5), took(LimitT-400*ms, "up", 5, "read"),
+			at(LimitT-300*ms, "f1", EvSend, "down", 5), at(LimitT-299*ms, "c", EvArr, "down", 5)), LimitT + Hard + 20*ms, Rejected, "TUNNEL-12"},
+		{"held bytes when the client leaves after T", direct(at(LimitT-500*ms, "c", EvSend, "up", 5), probed(LimitT-400*ms, "up", 5, 0), at(LimitT-300*ms, "c", EvRst, "up", 0),
+			at(LimitT+limitF, "f1", EvReset, "up", 0), at(LimitT+limitF, "f1", EvGone, "", 0)), LimitT + limitF + 20*ms, Accepted, ""},
+
+		{"a refusal without its last bytes", refused(at(4*ms, "c", EvRefBody, "", 5), at(4*ms, "c", EvWhole, "", 5), at(5*ms, "c", EvEnd, "down", 0)), 6 * ms, Rejected, "TUNNEL-9"},
+		{"a whole refusal", refused(at(4*ms, "c", EvRefBody, "", 10), at(4*ms, "c", EvWhole, "", 10), at(5*ms, "c", EvEnd, "down", 0)), 6 * ms, Waiting, "TUNNEL-8"},
+
+		{"held bytes that the receiver's TCP may have thrown away", held(at(6*ms, "c", EvReset, "down", 0)), 7 * ms, Undecided, "TUNNEL-15"},
+		{"held bytes that never came to the receiver's TCP", held(Event{T: 6 * ms, Conn: "c", Kind: EvTCP, Off: 4, Num: 9}, at(6*ms, "c", EvReset, "down", 0)), 7 * ms, Rejected, "TUNNEL-15"},
+		{"held bytes before a clean FIN", held(at(6*ms, "c", EvEnd, "down", 0)), 7 * ms, Rejected, "TUNNEL-15"},
+
+		{"no line, and the process runs on", direct(append(reset(LimitT+5*ms), at(LimitT+2*time.Second, "-", EvDone, "", 0))...), LimitT + 2*time.Second, Undecided, "TUNNEL-20"},
+		{"no line, and the process has ended", direct(append(reset(LimitT+5*ms), at(LimitT+2*time.Second, "-", EvDone, "", 0), at(LimitT+3*time.Second, "p", EvOver, "", 0))...), LimitT + 2*time.Second, Rejected, "TUNNEL-20"},
+
+		{"15 MiB for a reader that stands still", direct(probed(5*ms, "down", mib(15), 0)), 6 * ms, Waiting, ""},
+		{"a little more than 16 MiB", direct(probed(5*ms, "down", mib(18), 0)), 6 * ms, Undecided, "TUNNEL-13"},
+		{"far more than 16 MiB", direct(probed(4*ms, "down", mib(18), 0), probed(5*ms, "down", mib(32), 0)), 6 * ms, Rejected, "TUNNEL-13"},
+		{"a late byte that nobody saw at the proxy", direct(at(2*ms, "c", EvSend, "up", 5), at(1500*ms, "f1", EvArr, "up", 5)), 1510 * ms, Undecided, "TUNNEL-12"},
+		{"a late byte that the proxy had read", direct(at(2*ms, "c", EvSend, "up", 5), took(200*ms, "up", 5, "read"), at(1500*ms, "f1", EvArr, "up", 5)), 1510 * ms, Rejected, "TUNNEL-12"},
+		{"a byte that lies in the proxy's TCP for ever", direct(at(2*ms, "c", EvSend, "up", 5), took(200*ms, "up", 5, "arrived")), 1500 * ms, Rejected, "TUNNEL-12"},
+	} {
+		got, rule := verdict(c.rec, c.now)
+		if got != c.verdict || rule != c.rule && c.rule != "" {
+			t.Errorf("%s: %s %s, want %s %s: %+v", c.name, got, rule, c.verdict, c.rule, Limits(c.rec, c.now, limitF))
+		}
+	}
+}
+
+// A target is compared as an authority: the host without case, the port as a number.
+func TestTheProxyMayWriteTheTargetInItsOwnWay(t *testing.T) {
+	for _, c := range []struct {
+		line string
+		ok   bool
+	}{
+		{"CONNECT x1.test:443 HTTP/1.1", true},
+		{"CONNECT X1.TEST:443 HTTP/1.1", true},
+		{"CONNECT x1.Test:00443 HTTP/1.1", true},
+		{"CONNECT x1.other:444 HTTP/1.1", false},
+		{"CONNECT x1.test:444 HTTP/1.1", false},
+		{"CONNECT x1.other:443 HTTP/1.1", false},
+		{"CONNECT x1.test HTTP/1.1", false},
+		{"GET http://x1.test:443/ HTTP/1.1", false},
+	} {
+		r := &rig{live: map[uint32]*exchange{}, over: map[uint32]time.Time{}}
+		x := &exchange{rig: r, id: 1, target: "x1.test:443", sc: &Scenario{}}
+		x.rec = newRecord(x.sc, 1)
+		r.live[1] = x
+		raw := c.line + "\r\nHost: x1.test:443\r\nProxy-Authorization: Negotiate YQ==\r\n\r\n"
+		if r.owner(raw) != x {
+			t.Errorf("%s: the exchange is not found", c.line)
+			continue
+		}
+		f := &farSide{x: x, link: &link{}, name: "f1"}
+		x.far = []*farSide{f}
+		f.ask(raw)
+		if ok := !x.rec.has(EvBad, ""); ok != c.ok {
+			t.Errorf("%s: accepted is %v, want %v", c.line, ok, c.ok)
+		}
+	}
+}
+
+// What a switch excuses in the limits is one thing, and not its neighbour.
+func TestSwitchesInTheLimits(t *testing.T) {
+	refusal := func(class string, fields ...string) *Record {
+		return upstream(reply(2*ms, "f1", class), at(2*ms, "f1", EvBodyEnd, "", 0), says(3*ms, 403, fields...),
+			at(3*ms, "c", EvWhole, "", 0), at(3*ms, "c", EvEnd, "down", 0))
+	}
+	edge, corp := "Proxy-Status: "+innerStatus[0], "Proxy-Status: "+innerStatus[1]
+	own := "Proxy-Status: spnego-proxy; received-status=403"
+	lostAtT := direct(at(2*ms, "f1", EvSend, "down", 9000), at(3*ms, "c", EvArr, "down", 4000),
+		Event{T: LimitT + 5*ms, Conn: "c", Kind: EvTCP, Off: 4000, Num: 9000}, at(LimitT+5*ms, "c", EvReset, "down", 0), at(LimitT+5*ms, "c", EvGone, "", 0))
+	drained := func(d time.Duration) *Record {
+		r := refusal("403", own)
+		r.Events = append(r.Events, at(3*ms+d, "c", EvGone, "", 0))
+		return r
+	}
+	for _, c := range []struct {
+		name, known string
+		rec         *Record
+	}{
+		{"no own member", "received-status", refusal("403")},
+		{"no own member after those of the upstream", "received-status", refusal("403ps", edge, corp)},
+		{"the upstream's members are gone", "", refusal("403ps", own)},
+		{"the upstream's members are gone, and the own one too", "", refusal("403ps")},
+		{"a Proxy-Status for this hop is passed on", "", refusal("403hop", edge, corp, own)},
+		{"and there is no own member either", "", refusal("403hop", edge, corp)},
+		{"an own member with another status", "", refusal("403", "Proxy-Status: spnego-proxy; received-status=502")},
+		{"bytes are lost when T cuts the tunnel", "", lostAtT},
+		{"a final drain of 1 s", "final-drain", drained(time.Second)},
+		{"no final drain", "", drained(ms)},
+	} {
+		var known []string
+		for _, f := range Limits(c.rec, LimitT+10*ms, limitF) {
+			if f.Verdict == Rejected {
+				known = append(known, f.Known)
+			}
+		}
+		slices.Sort(known)
+		if known = slices.Compact(known); len(known) == 0 || known[0] != c.known || c.known != "" && len(known) > 1 || slices.Contains(known, "cut-fin") {
+			t.Errorf("%s: %q, want %q", c.name, known, c.known)
+		}
+	}
+	for _, d := range slices.Concat(Differences, BreakerDifferences) {
+		if d.Flag == "" {
+			continue
+		}
+		list := slices.Concat(Differences, BreakerDifferences)
+		if faults, notes := missingFlags(map[string]bool{}, list, []Difference{d}); len(faults) > 0 || len(notes) != 1 {
+			t.Errorf("%s: a missing flag is %v %v", d.ID, faults, notes)
+		}
+		if faults, notes := missingFlags(map[string]bool{d.Flag: true}, list, []Difference{d}); len(faults)+len(notes) > 0 {
+			t.Errorf("%s: a flag that is there is %v %v", d.ID, faults, strings.Join(notes, ", "))
+		}
+	}
+}

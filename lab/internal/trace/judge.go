@@ -53,7 +53,7 @@ var Differences = []Difference{
 				return false
 			}
 			for i, o := range r.outs {
-				r.outs[i].clocks = clocks(rec, rec.Events, o.event, shortF)
+				r.outs[i].clocks = clocks(rec, rec.Events, o.event, shortF+Soft)
 			}
 			return true
 		},
@@ -152,9 +152,11 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 			j.add(Finding{Verdict: ToolError, Text: r.Void})
 			continue
 		}
-		end := time.Duration(0)
-		if n := len(r.Events); n > 0 {
-			end = r.Events[n-1].T
+		end := time.Duration(0) // of the lab's watching. A line of the log may come later
+		for _, e := range r.Events {
+			if end = e.T; e.Kind == EvDone {
+				break
+			}
 		}
 		for _, f := range Limits(r, end, limitF) {
 			if f.Verdict == Waiting {

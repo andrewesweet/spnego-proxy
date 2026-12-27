@@ -241,6 +241,14 @@ func abstract(rec *Record, limitF time.Duration) recording {
 			add(conn, "end")
 		case EvSignal:
 			cur.s = true
+		case EvDone: // the lab closes the far side. The proxy may see that before the client's reset
+			for c := range last {
+				cur.rd = max(cur.rd, c)
+			}
+			if sc.Mode == "direct" {
+				cur.rd = 1
+			}
+			cur.ed = true
 		}
 		if !keep[i] {
 			continue
@@ -270,6 +278,11 @@ func abstract(rec *Record, limitF time.Duration) recording {
 			}
 		case EvWhole:
 			o.kind, o.e = "whole", e.Text
+			for _, p := range pieces {
+				if p <= e.Off {
+					o.n++
+				}
+			}
 		case EvArr:
 			o.kind, o.n = "arr", units(e.Dir, e.Off)
 			seen[e.Dir] = o.n
@@ -300,28 +313,64 @@ func refusalCause(rec *Record, e Event) string {
 		return fmt.Sprint(h.status)
 	case h.status == 403 && upstreamRefused(rec, e.T):
 		return "remote"
-	case receivedParam.MatchString(status) && receivedParam.FindStringSubmatch(status)[1] == "407":
-		return "407"
 	case h.status == 503 && rec.has(EvSignal, ""):
 		return "stop"
 	case errorParam.MatchString(status):
 		name := errorParam.FindStringSubmatch(status)[1]
-		if h.status == 504 && rec.Scenario.Setup {
-			switch name {
-			case "http_response_timeout", "connection_write_timeout", "proxy_internal_error":
-				return "setup"
-			case "connection_timeout", "dns_timeout":
-				// C is shorter. So it is S that ends an attempt then.
-				for _, c := range rec.Events {
-					if c.Kind == EvConnect && e.T >= c.T+LimitS-Early {
-						return "setup"
-					}
-				}
-			}
+		got := receivedParam.FindStringSubmatch(status)
+		switch {
+		case h.status == 504 && rec.Scenario.Setup && namesS(rec, name, e.T):
+			return "setup"
+		case name == "proxy_internal_error" && got != nil && got[1] == "407" && h.status != 504:
+			return "407"
 		}
 		return name
 	}
 	return "?"
+}
+
+// namesS reports whether the 504 of S may have this error at t. The error says
+// what the proxy waits for when S passes. Which of two waits it was is open if
+// they are closer than the tolerance.
+func namesS(rec *Record, name string, t time.Duration) bool {
+	var due time.Duration
+	for _, e := range rec.Events {
+		if e.Kind == EvConnect {
+			due = e.T + LimitS
+		}
+	}
+	if name == "connection_timeout" && t < due-Soft {
+		return false // C is shorter
+	}
+	from := min(due, t) - Soft
+	reaching := []string{"connection_timeout", "proxy_internal_error"} // a connection, and a token
+	if rec.Scenario.Mode == "direct" {
+		reaching = append(reaching, "dns_timeout")
+	}
+	waits, ok := reaching, false
+	for _, e := range rec.Events {
+		if e.T > t {
+			break
+		}
+		next := waits
+		switch {
+		case e.Kind == EvConn:
+			next = []string{"proxy_internal_error", "connection_write_timeout"}
+			if rec.Scenario.Link != "plain" {
+				next = append(next, "connection_timeout")
+			}
+		case e.Kind == EvAsk:
+			next = []string{"http_response_timeout"}
+		case e.Kind == EvReply && classOf(e.Text) == "challenge":
+			// The rest of the 407, a new token, a new connection, or the second CONNECT.
+			next = append([]string{"http_response_timeout", "connection_write_timeout"}, reaching...)
+		default:
+			continue
+		}
+		ok = ok || e.T > from && slices.Contains(waits, name)
+		waits = next
+	}
+	return ok || slices.Contains(waits, name)
 }
 
 func upstreamRefused(rec *Record, before time.Duration) bool {
@@ -335,11 +384,11 @@ func upstreamRefused(rec *Record, before time.Duration) bool {
 
 // clocks returns the clocks that can have expired between the output before
 // event i and event i. A clock starts at the earliest at the last moment that
-// its origin cannot precede, so no clock is left out that the proxy could have
-// seen expire.
+// its origin cannot precede, and it may end up to Soft too early. So no clock is
+// left out that the proxy could have seen expire.
 func clocks(rec *Record, evs []Event, i int, limitF time.Duration) []string {
 	sc := rec.Scenario
-	t := evs[i].T + Early
+	t := evs[i].T + Soft
 	var out []string
 	var c0, open, signal, replied, whole, drain time.Duration
 	var refused bool
@@ -472,13 +521,14 @@ func quiet(evs []Event, i int, dir string, open, t time.Duration) bool {
 		starts = append(starts, s.from)
 	}
 	for _, a := range starts {
-		end := a + LimitT
-		if a < open || end > t || end < from {
+		// The first moment at which this clock may end, in the time after the last output.
+		end := max(a+LimitT-Soft, from)
+		if a < open || end > evs[i].T {
 			continue
 		}
 		ok := true
 		for _, s := range all {
-			if s.from > a && s.to < end-Early {
+			if s.from > a && s.to < end {
 				ok = false
 				break
 			}
