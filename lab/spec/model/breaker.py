@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Run the breaker checks with TLA2TOOLS set to the jar and optional JAVA."""
+"""Run the breaker checks with TLA2TOOLS set to the jar and optional JAVA.
+
+An argument is a regular expression for the names of the checks to run."""
 import json
 import os
 import re
@@ -41,10 +43,10 @@ RunSpec == Init /\\ [][Next /\\ ({extra})]_vars
         cases["premise_"+name]=mod,config.replace("PROPERTY "+live,"PROPERTY Reach"+live[1])
 
 case('smoke','Admission AS Preauth Read Proof Reject Failure Refuse',clients=1)
-case("fair1","Admission Tick Timeout Refuse Recycle Failure Probe",clients=1,live="P1")
+case("fair1","Admission Seek Tick Timeout Refuse Recycle Failure Probe",clients=1,live="P1")
 
-cycle='Admission Tick Timeout Refuse Recycle Failure Probe'
-success=' Admission Probe Proof Accept Read TGS GrantService Success Forward Refuse Recycle Tick Timeout'
+cycle='Admission Seek Tick Timeout Refuse Recycle Failure Probe'
+success=' Admission Seek Probe Proof Accept Read TGS GrantService Success Forward Refuse Recycle Tick Timeout'
 case('fair2',cycle+' Join Leave Notice Withdrawal',live='P2')
 case('fair3',cycle,clients=1,live='P3')
 case('fair4',success+' Failure',clients=1,live='P4',mode='good')
@@ -52,12 +54,12 @@ case('fair5',success+' File Reject Failure',clients=1,live='P5',mode='repair')
 case('fair1grant',success,clients=1,live='P1')
 case('fair2grant',success,clients=1,live='P2')
 case('fair1wait',cycle+' Join',clients=2,live='P1')
-case('fair3idle','Admission Failure Refuse Tick Timeout Probe Leave Notice',clients=2,live='P3')
+case('fair3idle','Admission Seek Failure Refuse Tick Timeout Probe Leave Notice',clients=2,live='P3')
 case('f_hang',cycle,clients=1,live='P1',fault='hang')
 case('f_refuseAll',success,clients=1,live='P6',mode='fast',fault='refuseAll',safe=False)
 case('f_giveUp',success+' Failure',clients=1,live='P6',mode='fast',fault='giveUp',safe=False)
-case('fair7','Admission Probe Proof Tick Timeout Refuse Recycle Failure',clients=1,live='P7',tries=1)
-case('f_foreverSpent','Admission Probe Proof Tick Timeout Refuse Recycle Failure',clients=1,live='P7',tries=1,fault='foreverSpent',safe=False)
+case('fair7','Admission Seek Probe Proof Tick Timeout Refuse Recycle Failure',clients=1,live='P7',tries=1)
+case('f_foreverSpent','Admission Seek Probe Proof Tick Timeout Refuse Recycle Failure',clients=1,live='P7',tries=1,fault='foreverSpent',safe=False)
 
 def path(name, route, goal='TRUE', fault='none', extra='TRUE', full=False, **args):
     menu='' if full else 'Compact '+' '.join(sorted(set(route.replace('|',' ').split())))
@@ -117,7 +119,7 @@ case('drain2',success,clients=1,live='P2Drain')
 case('drain3',cycle,clients=1,live='P3Drain')
 case('three','Compact Admission Join Failure Refuse Void Withdrawal Leave Notice',clients=3)
 case('mark','Compact Admission Proof Accept Reject Read Failure Refuse File')
-case('time','Compact Admission Probe Failure Refuse Tick Timeout Void',clients=3,horizon=4)
+case('time','Compact Admission Seek Probe Failure Refuse Tick Timeout Void',clients=3,horizon=4)
 case('login','Compact Admission Join AS Preauth Proof PrimaryProof Copy Accept Reject Read TGS GrantService Success Failure Forward Refuse',clients=1)
 case('tickets','Compact Admission Proof Accept Read TGS GrantService Success Failure Forward Refuse Tick Refresh Renew Renewed Decline EarlyTGT EarlyTicket',clients=2,horizon=6,span='any')
 case('ticketsFixed','Compact Admission Proof Accept Reject Read TGS GrantService Success Failure Forward Refuse Tick Refresh EarlyTGT EarlyTicket',clients=2,horizon=6,span='any',fixed=True)
@@ -160,7 +162,7 @@ path('w_hTgt',H+'TGS '+T*2+'Timeout Refuse Late','Usable /\\ x.count=1')
 path('w_move',A+P+R+D+'File '+A+P+R+'Failure','x.marked="Q"',extra=Q)
 path('w_primary',A+ask+P+'Copy '+R+'PrimaryProof '+Y+G+'Forward','x.marked=None /\\ Held')
 path('w_told',A+J*2+'Failure Refuse Refuse Refuse','x.count=1 /\\ ~a.active',clients=3,n=3)
-path('w_deadline',A+T+J+T+'Timeout Refuse Refuse','t=L /\\ x.count=1')
+path('w_deadline',A+'Seek '+T+J+T+'Timeout Refuse Refuse','t=L /\\ x.count=1')
 path('w_renew',U+'Renew Renewed Read '+G,'x.seq=2 /\\ Held')
 path('w_decline',U+'Renew Decline Read '+P+Y+G,'x.seq=2 /\\ x.resume=t+C')
 path('w_oldKept',U+'Renew Decline Read '+P+R+G,'x.seq=1 /\\ g.renewed /\\ x.marked="P" /\\ x.count=0')
@@ -244,7 +246,7 @@ walk('IHeld',oneTGT+bad+T*5+oneAS+R+G+'Forward EarlyTGT Forward',
 path('w_walkJLost',oneAS+R+'PrimaryProof Lost '+T*2+'Timeout Refuse','x.marked="P"',clients=1,n=3)
 path('w_walkJAccept',oneAS+R+D+'File '+oneAS+R+'PrimaryProof '+Y+G+'Forward','x.marked=None',extra=Q,n=3)
 path('w_pin',A+P+R+'File PrimaryProof '+Y+'TGS Failure','x.configured="Q" /\\ x.marked=None',extra=Q)
-path('w_voidAtL',A+T*2+'Void Refuse','x.count=0 /\\ t=L')
+path('w_voidAtL',A+'Seek '+T*2+'Void Refuse','x.count=0 /\\ t=L')
 path('w_markUntilEnd',A+P+R+D+'File '+A+P+Y,'x.marked="P"',extra=Q)
 path('w_missing','File '+A+'Void Refuse','x.count=0',extra=missing)
 path('w_unserved',H+bad+A+'TGS RefuseTGT Read Failure Refuse '+T*2+'Probe AS','~Open',clients=3,extra=answer('31'))
@@ -302,7 +304,7 @@ path('w_oldFallback',H+bad+T*5+A+'AS OtherError Read TGS','a.value="P" /\\ g.id=
 path('w_BothLeft',A+J+leave+leave+'Withdrawal','~a.active')
 path('w_earlierCleared',A+P+R+D+'File '+A+P+Y+'TGS '+T*2+'Timeout Refuse Late',
      'x.marked=None /\\ Usable',extra=Q)
-path('w_timeoutJoin',A+T*2+J+'Timeout Refuse Refuse','x.count=1')
+path('w_timeoutJoin',A+'Seek '+T*2+J+'Timeout Refuse Refuse','x.count=1')
 path('w_rejectLift',A+P+R+D+'File '+A+P+R+'PrimaryProof '+Y+'TGS Failure',
      'x.marked=None',extra=Q)
 
@@ -361,6 +363,27 @@ fault('shortPause',lost+T*2+A+P,tries=1,n=3)
 fault('shortRetry',A+P+D,tries=1,n=1,full=True,release=False)
 fault('editTries',lost+'File '+A+P,tries=1,n=3)
 
+# 3. The proxy no longer waits for an answer, and the attempt goes on or ends at once.
+quiet='Abandon '
+doubt=H+'TGS RefuseTGT Read '+D+A
+path('w_quitDoubt',doubt+'AS '+quiet+G+'Forward','x.seq=1 /\\ Held /\\ x.count=0',n=3,extra=answer('44'))
+path('w_quitRenew',U+'Renew '+quiet+P+Y+G,'x.seq=2 /\\ Held')
+path('w_quitBoth',U+'Renew '+quiet+P+quiet+G,'x.seq=1 /\\ g.renewed /\\ x.marked=None /\\ x.proofs=1',tries=3)
+path('w_quitThenRenew',U+'AS '+quiet+'Renew Renewed Read '+G,'x.seq=2')
+path('w_quitLate',A+P+quiet+'Late Failure Refuse','x.marked=None /\\ x.count=1 /\\ x.proofs=1',tries=3)
+path('w_seek',A+'AS Preauth Read Seek '+T+P+Y,'Usable /\\ t=1')
+case('quit','Compact Admission AS Preauth Proof Accept Reject Read Abandon Late Renew Renewed Decline TGS GrantService RefuseTGT Success Failure Forward Refuse Refresh Seek Tick',clients=2,horizon=6)
+case('quitTries','Compact Admission Proof PrimaryProof Copy Accept Reject Read Abandon Late Failure Refuse File Tick',clients=2,horizon=4,tries=2)
+case('fair1quit',cycle+' AS Abandon Late',clients=1,live='P1')
+case('fair2quit',cycle+' AS Abandon Join',live='P2')
+case('fair7quit','Admission Seek Probe Proof Abandon Tick Timeout Refuse Recycle Failure',clients=1,live='P7',tries=1)
+fault('proveAgain',A+P+quiet+P)
+fault('refundLost',A+P+quiet+D+A+P,tries=1,n=3)
+fault('lateMark',A+P+quiet+'Late')
+fault('lateGrant',A+P+quiet+'Late')
+fault('dawdle',A+ask+T)
+path('f_quitEmpty',U+'Renew '+quiet+G,fault='emptyRefresh')
+
 # A mutant must fail its own check. A parser or JVM error never counts.
 checks = {
     "S11 refusal or duplicate": "407",
@@ -374,20 +397,22 @@ checks = {
     "R2 not told": "again",
     "R8 missing counted": "missingFails",
     "R16 no second try": "lazy407 refuseKept",
-    "R6 not replaced": "emptyRefresh",
+    "R6 not replaced": "emptyRefresh quitEmpty",
     "R6 way skipped": "skipWay",
     "R2 waiter lost": "loseWaiter",
     "R3 gave up": "giveUpNow",
     "R16 second wait": "wait407",
     "R16 sent again": "third407 plainAgain",
-    "R15 proof limit": "copyFree refundAll shortPause editTries",
+    "R15 proof limit": "copyFree refundAll shortPause editTries refundLost",
     "R13 false cause": "blame",
     "S10 sent void": "cancel",
     "R12 challenge": "challenge",
     "R9 cooldown": "clock early never",
     "S12 replay": "coarse reuse",
-    "S3 wrong mark": "configured editClears liftOnRead setOnRead successUnmarks",
-    "S4 proof budget": "extra",
+    "S3 wrong mark": "configured editClears liftOnRead setOnRead successUnmarks lateMark",
+    "S4 proof budget": "extra proveAgain",
+    "R3 idle": "dawdle",
+    "R3 late answer": "lateGrant",
     "S9 deadline": "hang",
     "R10 ticket ignored": "held",
     "R10 ticket dropped": "noHold drop407",
@@ -446,7 +471,8 @@ def run(name):
     return got==want
 
 if __name__=='__main__':
+    chosen=[name for name in cases if not sys.argv[1:] or re.search(sys.argv[1],name)]
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results=list(pool.map(run,cases))
+        results=list(pool.map(run,chosen))
     print(sum(results),'of',len(results),'as expected')
     sys.exit(0 if all(results) else 1)
