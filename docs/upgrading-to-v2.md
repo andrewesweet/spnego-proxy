@@ -82,6 +82,8 @@ The old generic dial and relay failures now have separate error types (HTTP-6, H
 - An unanswered exchange can give `connection_terminated`. Invalid server responses give `http_protocol_error`. For a response with both a transfer coding and a length, the proxy removes the length and logs a warning with the direction and action (STD-E1, RFC 9112 §6.3).
 - On a 504 during CONNECT setup, use the [step table](../README.md#tunnel-setup-timeout). A wait for a credential can give `proxy_internal_error` without the retry advice of a 503.
 
+Request targets in logs now omit user information. Paths and queries remain visible. Keep secrets out of both. A malformed request can produce a short diagnostic without the original input (RFC 9110 §4.2.4).
+
 The log format and destination remain unchanged. Match the structured fields. Monitor breaker transitions and password rejection and recovery events (FEAT-LOG-5 and FEAT-LOG-6).
 
 ## Check CONNECT and shutdown

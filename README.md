@@ -134,7 +134,7 @@ password-based path:
 | `-addr` | `127.0.0.1:8080` | Listen address. |
 | `-proxy` | none | Upstream proxy address. Required. |
 | `-spn` | derived from `-proxy` | Service principal name. `HTTP@<proxy-host>` on macOS and `HTTP/<proxy-host>` on Linux and Windows by default. |
-| `-debug` | `false` | Enable debug logging. |
+| `-debug` | `false` | Enable debug logging. Request targets in logs omit user information. Paths and queries remain visible. |
 | `-config` | none | Kerberos configuration file path for password mode. |
 | `-user` | none | Kerberos user name. Setting it selects password mode, including on macOS. |
 | `-realm` | none | Kerberos realm for password mode. |

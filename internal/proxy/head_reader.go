@@ -457,21 +457,16 @@ func filterTraceHead(head []byte) []byte {
 	return out
 }
 
-// appendTraceRequestLine omits user information from the TRACE echo
-// (RFC 9110 §9.3.8) without reserialising the target. Like net/url, use
-// the last @ in the authority. Ignore URLs embedded in paths or queries.
+// Keep the method, separators and HTTP version exactly as received.
 func appendTraceRequestLine(dst, line []byte) []byte {
-	prefix, rest, ok := bytes.Cut(line, []byte("://"))
-	if !ok || bytes.ContainsAny(prefix, ":/?#") {
+	first, last := bytes.IndexByte(line, ' '), bytes.LastIndexByte(line, ' ')
+	if first < 0 || first == last {
 		return append(dst, line...)
 	}
-	end := bytes.IndexAny(rest, "/?# ")
-	if end < 0 {
-		return append(dst, line...)
-	}
-	at := bytes.LastIndexByte(rest[:end], '@')
-	dst = append(dst, line[:len(prefix)+len("://")]...)
-	return append(dst, rest[at+1:]...)
+	target := targetWithoutUserinfo(http.MethodTrace, string(line[first+1:last]))
+	dst = append(dst, line[:first+1]...)
+	dst = append(dst, target...)
+	return append(dst, line[last:]...)
 }
 
 func traceFieldOmitted(name []byte) bool {
