@@ -447,3 +447,25 @@ On contract v2.3.2 the Rust checks and all 234 wire demands passed. None were
 unmeasured. Native checks passed 17 demands. Only FEAT-AUTH-10 remained uncovered.
 Tunnel seed 431 with `-known none` gave 314 accepts and no undecided verdicts.
 This catalogue did not yet test the missing agreement fields.
+
+### Malformed chunked responses, 27 December 2026
+
+Before `2f4ceab` the first bare LF test got a reset while reading the response
+head. The proxy had parsed the 200 but had written none of it. The output buffer
+now records whether it has written to the client. A malformed chunk before that
+point replaces the buffered response with 502 `http_protocol_error`. The usual
+HTTP-14 rules decide reuse. A prior 103 allows the 502 but prevents reuse.
+
+The Rust socket tests covered both routes with HTTP/1.1 and HTTP/1.0 clients.
+All 20 bare LF cases gave 502 when the fault arrived with the head. These covered
+ordinary and last chunk sizes with and without extensions, and the end of the data.
+Bad sizes, a wrong data terminator and a malformed trailer also gave 502.
+
+After the client read the 200, malformed chunks and early EOF caused a reset
+without a second status or a last chunk. The proxy flushes before reading again,
+so it has already sent the head when it learns of EOF. An in-memory test also
+forced the head out by filling the buffer before a bad chunk end.
+
+The Rust checks and all 234 v2.3.3 wire demands passed. None were unmeasured.
+Native checks passed 17 demands. Only FEAT-AUTH-10 remained uncovered.
+The chunk cases above were local tests. No new `unsafe`, FFI calls or C were needed.
