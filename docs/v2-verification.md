@@ -96,8 +96,10 @@ that case. It does not imply identical bytes.
   `TestHTTP14PipelinedReuseAfterDialFailure`,
   `TestL1_RFC9112_BadGatewayOnConnectionRefused` and
   `TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses`.
-  The isolated run included all three. The host-specific cause remains
-  unconfirmed.
+  The isolated run included all three. On the host a dial to a closed
+  loopback port timed out instead of returning a refusal. The same delay
+  affected `TestBreakerTripsOnConnectionRefusedWithDueTGTAndMissingPassword`.
+  All four passed in isolation and on Linux CI.
 - One comparison run of `TestLingerIsLimited/shutdown_before_D` exceeded
   the six-second test wait. Three isolated race runs finished in 5.03,
   5.01 and 5.01 seconds. The cause of the first timeout is unknown.
@@ -106,8 +108,11 @@ that case. It does not imply identical bytes.
 - One comparison run of `TestTunnelBulkStalledReader` exceeded its
   6.3-second wait. Three instrumented repeats took 5.557–5.560 seconds
   from the last client read. The final drains took 5.004–5.006 seconds.
-  The release race run took 5.59 seconds. The original cause is unknown.
-  The committed limits are unchanged.
+  The earlier release race run took 5.59 seconds. The original cause is
+  unknown. Socket buffers can still accept data after the last client read.
+  The test now checks the idle interval and drain separately, with one
+  second of slack each and an 8.3-second overall wait. The proxy limits
+  are unchanged.
 - One run of `TestTunnelTLS12EndWithBlockedUploadReachesClient` exceeded
   the original six-second wait. In six timed race runs, setup and waiting
   for the upload to block took 225–298 ms before the shutdown check.
@@ -134,6 +139,12 @@ and runs the unit and integration tests on arm64. Check the verbose
 output for the subprocess results. A parent test can pass when its child
 reports a skip.
 
+- Check that `TestPasswordPipeBetweenWrites` completes both reads of
+  one login and `TestPasswordPipeDiscardsIncompleteRead` drops a partial value.
+- Check that `TestTunnelBulkStalledReader` measures the idle interval
+  from the last transport progress and the final drain from the cut.
+  `TestTunnelWriteDeadlineAfterBufferedBytes` must receive all bytes in
+  both directions before the peers close.
 - Check that `TestTunnelResetConsumedBeforeEOF`, `TestTunnelSocketFINIsNotReset`,
   `TestTunnelSocketResetBehindData` and `TestTunnelShutdownBeforeCommit`
   run and pass on arm64. These tests now cover Darwin as well as Linux.
@@ -169,6 +180,8 @@ to a new API. The rule in each row identifies the behaviour under test.
 | HTTP-6, HTTP-7, HTTP-14 | `TestA3_RFC9209_ProxyStatusOnConnectionTerminated`, `TestD3_ExpectRaceDoesNotReuseConnection`, `TestDirectDialErrorLogHasErrorType`, `TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses`, `TestL1_RFC9112_BadGatewayOnConnectionRefused`, `TestL2_RFC9110_GatewayTimeoutOnDialTimeout` | Update the reader and error writer calls. Use an expired deadline to test dial timeout independently of host routing. Keep refusal and log checks. |
 | STD-N2 | `TestN2_EarlyData_ForwardedToUpstream` | Also check that Early-Data stays absent if the client omits it. |
 | TUNNEL-1, TUNNEL-3 | `FuzzConnectPortChain` | Compare allowed ports by decimal value. Syntax, range and allowlist checks still apply. |
+| STD-D6 | `TestD6_ClientPayloadNotSentBeforeUpstream2xx` | Check the socket as well as buffered data before the 2xx. Verify the entire payload afterwards before closing the peer. |
+| FEAT-CLI-9 | `TestConnectTunnelIdleTimeout` | Fail if the client's read deadline expires before the tunnel closes. |
 | TUNNEL-8, TUNNEL-9 | `TestD7_UpstreamNon2xxRelayedToClient` | Check closure and the received status on upstream refusals. |
 | TUNNEL-14 to TUNNEL-17 | `TestConnectTunnelStalledReaderCloses`, `TestEnableKeepAlive`, `TestForwardTunnelEOFAllowsReverseReply`, `TestForwardTunnelStalledReaderClosesBothDirections`, `TestForwardTunnelTLSHalfCloseTimeoutClosesBothDirections` | Cover TCP keep-alive and TLS half-close. Allow for the final drain before checking a stalled reader closes. |
 | TUNNEL-17, HTTP-14 | `TestReadRequestDropsRequestParsedAfterShutdown`, `TestRequestAdmissionDropsBufferedRequestAfterCancellation`, `TestSessionBusyResponseObservesCancellationWithoutWatcher`, `TestWriteResponseObservesCancellation` | Pass the new session reader and response connection through the same shutdown tests. |
