@@ -1,4 +1,4 @@
-# Library behaviour in contract v2.3
+# Library behaviour in contract v2.3.1
 
 The [eight rules](../spec/rules/library.md) turn the Demand rows of the
 [library audit](AUDIT.md#behaviour-inherited-from-libraries) into ten wire
@@ -8,14 +8,14 @@ establish what a port documents.
 
 | FEAT-RULE | New observation | What already counts elsewhere |
 | --- | --- | --- |
-| 50, 58 | Client-only, expired, common name alone, wildcard depth, intermediate chain, IP SAN | FEAT-TLS-1 and 2, FEAT-CLI-18 to 20 and FEAT-RULE-24 to 29 cover flags, protocol, mismatched names, unknown issuer and the error after rejection |
-| 51, 59 | Default trust disappears with a custom file. Both roots in one bundle work | The older TLS cases already use a single CA |
+| 50, 58 | Client-only, expired, common name alone, wildcard depth and partial labels, intermediate chain, IP SAN | FEAT-TLS-1 and 2, FEAT-CLI-18 to 20 and FEAT-RULE-24 to 29 cover flags, protocol, mismatched names, unknown issuer and the error after rejection |
+| 51, 59 | Default trust disappears with a custom file. Both roots in one bundle work, as does an issuing CA alone | The older TLS cases already use a single CA |
 | 52 | ClientHello SNI with verification on and off, and with an IP literal | A successful TLS connection does not show SNI |
 | 53 | Refused and live listed KDC in both orders, then two relays losing the answer with a shared proof limit of one | FEAT-RULE-49 concerns discovery. BREAKER-3, 8 and 15 already bound time, failures and proofs |
 | 54 | Both AS and TGS type lists, including local empty intersections | FEAT-CLI-21 and 23 cover configuration and the login realm. A KDC rejecting supported types remains a KDC error |
-| 55 | A 90 s offset on the KDC alone, accepted at 180 s and refused at 5 s | FEAT-AUTH-7.native concerns recovery. BREAKER-6 governs expiry |
+| 55 | A 90 s offset in either direction on the whole KDC or the service KDC alone, accepted at 180 s and refused at 5 s | FEAT-AUTH-7.native concerns recovery. BREAKER-6 governs expiry |
 | 56 | Suffix mapping and a conflicting exact mapping, verified by the service realm | The SPN cases already check the service name. The login KDC here has neither that service nor a referral |
-| 57 | Hosts, search, absolute names, immediate refusal and a silent family on both routes | FEAT-NOPROXY-1 concerns routing. FEAT-RULE-37 to 39 concern the error when the dial fails |
+| 57 | Hosts, search, absolute names, immediate refusal and a silent family at 4 s and 1 s on both routes | FEAT-NOPROXY-1 concerns routing. FEAT-RULE-37 to 39 concern the error when the dial fails |
 
 TUNNEL-6 and HTTP-6 now require fallback within C. The tunnel model
 hides lookup and individual addresses. Its first visible success is a
@@ -45,7 +45,34 @@ the lab's private network. To run on a host without user namespaces,
 set `LAB_NET=host` and expect NOT-MEASURED where facilities are missing.
 No case edits the machine's resolver or Kerberos configuration.
 
-The new table has 34 cases against the reference and 20 correct
+## Seven extra cases in v2.3.1
+
+The same ten demands now have 41 cases. With 21 correct proxies and
+51 fault pairs the referee expects 912 verdicts. On the shared host
+546 passed as expected and 36 failed as expected. None was wrong.
+The remaining 330 pairs need namespaces. The three new cases among
+them are the partial wildcard and both short dials.
+
+The service-only cases shift the second realm. Login and the cross-realm
+ticket stay on time. The relay must see a fresh service grant at the tight
+setting. This catches a check confined to login. A check confined to
+future grants fails both cases with the KDC behind.
+
+The same Part A binaries as below each ran 26 cases here. All accepted
+the 90 s offsets at 180 s. At 5 s Go returned 200 for both shifts of the
+service KDC alone. Rust and Blood returned 200 with the whole KDC behind.
+Only Blood rejected the issuing CA alone, with a certificate error.
+A separate build of Go release v1.3.11 also accepted it.
+
+In a separate check with a local name resolving to both loopback families,
+Go passed both short dials. Rust and Blood returned 504 on both routes.
+The old sequential control did too. Dividing the time left after lookup
+let it pass at both limits. The two-second minimum still failed at 1 s.
+These observations do not count towards the private resolver verdicts.
+
+## Controls in v2.3
+
+The v2.3 table had 34 cases against the reference and 20 correct
 variants, plus 43 fault pairs. On the shared host 462 passed as
 expected, 31 failed as expected and none gave a wrong verdict.
 The remaining 264 pairs lacked namespaces. They cover
@@ -77,7 +104,7 @@ It cannot distinguish a provider that only supports AES256 from one that
 happens to send just that type. The clock case changes the disposable
 KDC's time, leaving client and host clocks untouched.
 
-## Part A, for information
+## Part A in v2.3, for information
 
 All three binaries targeted x86-64-v2. Each ran 22 cases and had the
 same 12 namespace cases unmeasured. Counts below are cases, not demands.

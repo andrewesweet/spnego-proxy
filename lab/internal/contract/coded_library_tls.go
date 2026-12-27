@@ -284,12 +284,17 @@ func runLibraryTLS(ctx context.Context, cc *CaseContext, kind string) error {
 	flags := libraryRootFlags(fx)
 	ok := true
 	switch kind {
-	case "trusted-intermediate":
+	case "trusted-intermediate", "issuing-anchor":
 		issuer, err = newLibraryCA("lab intermediate", 10, fx.root)
 		if err != nil {
 			return notMeasured("make intermediate: %w", err)
 		}
-		chain = []*libraryCA{issuer}
+		// With the issuer as anchor, only the client gets the intermediate.
+		if kind == "trusted-intermediate" {
+			chain = []*libraryCA{issuer}
+		} else if err := os.WriteFile(fx.rootFile, issuer.pem, 0o600); err != nil {
+			return notMeasured("write issuing anchor: %w", err)
+		}
 	case "client-only":
 		spec.eku = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
 		ok = false
@@ -297,17 +302,22 @@ func runLibraryTLS(ctx context.Context, cc *CaseContext, kind string) error {
 		spec.notBefore = time.Now().Add(-48 * time.Hour)
 		spec.notAfter = time.Now().Add(-time.Hour)
 		ok = false
-	case "wildcard-one-label", "wildcard-two-labels":
+	case "wildcard-one-label", "wildcard-two-labels", "partial-wildcard":
 		host = "one.tls.test"
+		spec = libraryLeafSpec{dns: []string{"*.tls.test"}}
 		if kind == "wildcard-two-labels" {
 			host = "a.b.tls.test"
+			ok = false
+		}
+		if kind == "partial-wildcard" {
+			host = "foo.tls.test"
+			spec = libraryLeafSpec{dns: []string{"f*.tls.test"}}
 			ok = false
 		}
 		cc, err = libraryHosts(ctx, cc, host)
 		if err != nil {
 			return err
 		}
-		spec = libraryLeafSpec{dns: []string{"*.tls.test"}}
 	case "cn-without-san":
 		host = "localhost"
 		spec = libraryLeafSpec{cn: host}
@@ -360,10 +370,12 @@ func runLibraryTLS(ctx context.Context, cc *CaseContext, kind string) error {
 func init() {
 	for _, c := range []struct{ id, rule, why string }{
 		{"trusted-intermediate", "58", "rejects a server chain that includes a trusted intermediate CA"},
+		{"issuing-anchor", "59", "rejects a server leaf whose issuing intermediate is the only trust anchor"},
 		{"client-only", "50", "accepts a server certificate valid only for client authentication"},
 		{"expired", "50", "accepts an expired server certificate from a trusted chain"},
 		{"wildcard-one-label", "58", "rejects a DNS wildcard that matches one label"},
 		{"wildcard-two-labels", "50", "accepts a DNS wildcard for a name with two labels"},
+		{"partial-wildcard", "50", "accepts a partial-label DNS wildcard for a matching name"},
 		{"ip-literal", "58", "rejects a trusted certificate with a matching IP address SAN"},
 		{"cn-without-san", "50", "accepts a matching common name without a subject alternative name"},
 		{"multi-ca-bundle", "59", "trusts only one CA from a bundle with two CAs"},

@@ -15,6 +15,7 @@ enum Mood {
     NoService
     Doubt
     LostLogin
+    Skew
 }
 
 /// What the scripted KDC has seen.
@@ -41,6 +42,7 @@ fn on_login(mut s: Seen) -> Ticket fails { KdcError } {
     s.logins += 1
     if s.mood is .Down { fail KdcError { text: "Cannot contact any KDC" } }
     if s.mood is .Rejects { fail KdcError { proof: true, rejected: true, text: "Preauthentication failed" } }
+    if s.mood is .Skew { fail KdcError { proof: true, accepted: true, text: "Clock skew too great" } }
     Ticket { handle: s.logins, start: 0, end: 6 * KDC_HOUR, proof: true }
 }
 
@@ -381,6 +383,23 @@ test "a change permits a proof but cannot erase a rejection or spend another pro
         std.sys.Clock.Test.advance(seconds(1))
         assert (try g.token()).is_ok()
         assert g.proofs == 0 && g.source.refused is .None
+        g.close()?
+    }
+}
+
+test "an accepted proof clears the mark even if the grant fails the local clock check" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Kdc.Scripted, Log.Live(false) } {
+        let path = "/example"
+        let g = guard_of(path, 10)
+        KdcScript.mood(.Rejects)
+        write_secret(path, "one")?
+        assert (try g.token()) is .Err(.Credential(_))
+        assert g.proofs == 1 && g.source.refused is .Some(_)
+        KdcScript.mood(.Skew)
+        write_secret(path, "two")?
+        assert (try g.token()) is .Err(.Temporary(_))
+        assert g.proofs == 1 && g.source.refused is .None
+        assert g.source.ticket is .None
         g.close()?
     }
 }

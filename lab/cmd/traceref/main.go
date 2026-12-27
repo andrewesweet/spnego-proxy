@@ -8,6 +8,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -47,6 +48,10 @@ var faults = map[string]string{
 	"first-root":          "LIBRARY: loads only the first CA",
 	"ignore-as-list":      "LIBRARY: falls back to AES256 on an empty AS list",
 	"ignore-map":          "LIBRARY: asks the login realm for every service",
+	"future-skew":         "LIBRARY: checks only future grant times",
+	"as-only-skew":        "LIBRARY: checks only login grant times",
+	"self-signed-only":    "LIBRARY: requires a self-signed anchor",
+	"two-second-floor":    "LIBRARY: gives the first address at least two seconds if available",
 	"ignore-skew":         "LIBRARY: ignores the configured KDC tolerance",
 	"ignore-tgs-list":     "LIBRARY: falls back to AES256 on an empty TGS list",
 	"ip-sni":              "LIBRARY: sends a name for an IP address",
@@ -286,6 +291,16 @@ func main() {
 			if net.ParseIP(host) != nil {
 				s.tls.ServerName = "proxy.test"
 				s.tls.InsecureSkipVerify = true
+			}
+		case "self-signed-only":
+			s.tls.VerifyConnection = func(cs tls.ConnectionState) error {
+				for _, chain := range cs.VerifiedChains {
+					root := chain[len(chain)-1]
+					if root.CheckSignatureFrom(root) == nil {
+						return nil
+					}
+				}
+				return errors.New("no self-signed anchor")
 			}
 		case "reject-chain", "exact-san", "dns-only":
 			s.tls.VerifyConnection = func(cs tls.ConnectionState) error {
@@ -1052,6 +1067,40 @@ func (x *exchange) plainDial(ask int) *peer {
 	return far
 }
 
+// dialSerial gives each remaining address a share of the time left after
+// lookup. Go's serial dialler can spend the whole of a short limit on one.
+func (x *exchange) dialSerial(host, port string, end time.Time) (net.Conn, error) {
+	ctx, cancel := context.WithDeadline(context.Background(), end)
+	defer cancel()
+	go func() {
+		select {
+		case <-x.halt:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, &net.DNSError{Name: host, Err: "no addresses"}
+	}
+	for i, ip := range ips {
+		share := time.Until(end) / time.Duration(len(ips)-i)
+		if x.s.fault == "two-second-floor" {
+			share = max(share, 2*time.Second)
+		}
+		d := net.Dialer{Timeout: share}
+		var conn net.Conn
+		conn, err = d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+	}
+	return nil, err
+}
+
 // dial connects to the far side. It returns nil and no cause if the client left.
 func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 	limit := x.s.dial
@@ -1061,11 +1110,6 @@ func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 	x.enter("connection_timeout")
 	started := time.Now()
 	d := net.Dialer{Timeout: limit, Cancel: x.halt} //nolint:staticcheck // the shortest way to cancel here
-	if x.s.variant == "dial-first" {
-		// A sequential implementation is legal. Split the dial deadline
-		// between addresses instead of racing the two families.
-		d.FallbackDelay = -1
-	}
 	network := "tcp"
 	host, port, _ := net.SplitHostPort(address)
 	if net.ParseIP(host) == nil {
@@ -1084,7 +1128,13 @@ func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 			network = "tcp4"
 		}
 	}
-	c, err := d.Dial(network, address)
+	var c net.Conn
+	var err error
+	if limit > 0 && net.ParseIP(host) == nil && (x.s.variant == "dial-first" || x.s.fault == "two-second-floor") {
+		c, err = x.dialSerial(host, port, started.Add(limit))
+	} else {
+		c, err = d.Dial(network, address)
+	}
 	select {
 	case <-x.halt:
 		if err == nil {

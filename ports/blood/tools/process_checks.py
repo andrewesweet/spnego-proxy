@@ -49,27 +49,41 @@ def free_port():
         return s.getsockname()[1]
 
 
-def tls13_context(tmp):
-    cert, key = tmp + "/cert.pem", tmp + "/key.pem"
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes",
-                    "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost",
-                    "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"],
+def certificate(tmp, name, issuer=None, san=None):
+    cert, key = tmp + "/" + name + ".pem", tmp + "/" + name + ".key"
+    subprocess.run(["openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                    "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=" + name,
+                    *(["-CA", issuer[0], "-CAkey", issuer[1]] if issuer else ["-x509"]),
+                    "-addext", "basicConstraints=critical,CA:" + ("TRUE" if san is None else "FALSE"),
+                    *(["-addext", "subjectAltName=" + san] if san else [])],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return cert, key
+
+
+def tls13_context(tmp, issuer, san):
+    cert, key = certificate(tmp, "localhost", issuer, san)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.maximum_version = ssl.TLSVersion.TLSv1_3
     ctx.load_cert_chain(cert, key)
-    return cert, ctx
+    return ctx
 
 
-def start_proxy(binary, kdc_dir, cert, upstream_port, idle):
+def start_proxy(binary, kdc_dir, cert, upstream_port, idle, host="127.0.0.1"):
     port = free_port()
-    args = [binary, "-addr", f"127.0.0.1:{port}", "-proxy", f"127.0.0.1:{upstream_port}",
+    args = [binary, "-addr", f"127.0.0.1:{port}", "-proxy", f"{host}:{upstream_port}",
             "-spn", "HTTP/localhost", "-upstream-tls", "-upstream-ca", cert,
             "-user", "alice", "-realm", "TEST.LOCAL", "-config", kdc_dir + "/krb5.conf",
             "-password-file", kdc_dir + "/password.txt", "-idle-timeout", idle,
             "-dial-timeout", "5s", "-tunnel-setup-timeout", "10s", "-response-timeout", "10s"]
-    p = subprocess.Popen(args, env=dict(os.environ, BLOOD_THREADS="1"), stderr=subprocess.PIPE)
+    if host.rstrip(".").endswith(".test"):
+        # Only this proxy sees the test name. The host's files stay untouched.
+        hosts = kdc_dir + "/hosts"
+        with open(hosts, "w") as f:
+            f.write("127.0.0.1 localhost foo.tls.test foo.tls.test.\n")
+        args = ["unshare", "-Ur", "-m", "--propagation", "private", "sh", "-ec",
+                'mount --bind "$0" /etc/hosts && exec "$@"', hosts, *args]
+    p = subprocess.Popen(args, env=dict(os.environ, BLOOD_THREADS="1", NO_PROXY="", no_proxy=""), stderr=subprocess.PIPE)
     try:
         read_until(p.stderr.fileno(), b"listening")
     except Exception:
@@ -198,14 +212,62 @@ def tls13_case(tmp, binary, kdc_dir, cert, ctx, idle, body):
         listener.close()
 
 
+def tls_identity(tmp, binary, d, issuer):
+    cases = [
+        ("localhost", "", False),
+        ("127.0.0.1", "DNS:127.0.0.1", False),
+        ("127.0.0.1", "IP:127.0.0.1", True),
+    ]
+    namespaces = subprocess.run(["sh", "-c", "unshare -Ur -m --propagation private true"]).returncode == 0
+    if namespaces:
+        cases.extend([("foo.tls.test", "DNS:f*.tls.test", False), ("foo.tls.test.", "DNS:*.tls.test", True)])
+    else:
+        print("NOT-MEASURED TLS wildcard and absolute SNI: no private mount namespace")
+    for host, san, accept in cases:
+        ctx = tls13_context(tmp, issuer, san)
+        names = []
+        ctx.set_servername_callback(lambda sock, name, context: names.append(name))
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            listener.settimeout(10)
+            p, port = start_proxy(binary, d, issuer[0], listener.getsockname()[1], "10s", host)
+            try:
+                with socket.create_connection(("127.0.0.1", port), 10) as client:
+                    client.sendall(b"GET http://example.org/ HTTP/1.1\r\nHost: example.org\r\n\r\n")
+                    conn, _ = listener.accept()
+                    conn.settimeout(10)
+                    try:
+                        with ctx.wrap_socket(conn, server_side=True) as peer:
+                            assert accept, (host, san, "unexpected handshake")
+                            assert read_head(peer).startswith(b"GET ")
+                            peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    except ssl.SSLError:
+                        if accept:
+                            raise
+                    assert names == [None if host == "127.0.0.1" else host.rstrip(".")], names
+                    head = read_head(client)
+                    assert (b" 200 " if accept else b" 502 ") in head, (host, san, head)
+                    if not accept:
+                        assert b"error=tls_certificate_error" in head, head
+            finally:
+                p.kill()
+                p.wait()
+                p.stderr.close()
+    print("PASS TLS identity: issuing CA, SAN only and IP address")
+    if namespaces:
+        print("PASS TLS wildcard and absolute SNI")
+
+
 def tls13(tmp, binary):
     d = tmp + "/kdc"
     subprocess.run([kdc, "start", d], check=True, stdout=subprocess.DEVNULL)
     try:
-        cert, ctx = tls13_context(tmp)
+        root = certificate(tmp, "root")
+        ctx = tls13_context(tmp, root, "IP:127.0.0.1")
         for idle, body in (("10s", tls13_reply), ("1s", tls13_silent_timeout), ("1s", tls13_stopped_reader)):
-            tls13_case(tmp, binary, d, cert, ctx, idle, body)
+            tls13_case(tmp, binary, d, root[0], ctx, idle, body)
         print("PASS tls13: close_notify on half-close, reverse reply whole, idle timeout on silent and non-reading peers")
+        # Supply the issuing CA alone, with no root on either side.
+        tls_identity(tmp, binary, d, certificate(tmp, "issuer", root))
     finally:
         subprocess.run([kdc, "stop", d], stdout=subprocess.DEVNULL)
 
