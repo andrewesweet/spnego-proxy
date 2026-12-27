@@ -37,6 +37,7 @@ type recording struct {
 	far    string
 	req    string
 	block  bool
+	soon   bool // the target has aborted right after its handshake
 	nu, nd int
 	http   []httpItem
 	outs   []output
@@ -46,8 +47,8 @@ type recording struct {
 func (r recording) tla() string {
 	var b strings.Builder
 	logged := slices.ContainsFunc(r.outs, func(o output) bool { return o.kind == "log" })
-	fmt.Fprintf(&b, "[far |-> %q, req |-> %q, block |-> %s, logged |-> %s, known |-> %s, nu |-> %d, nd |-> %d, http |-> <<",
-		r.far, r.req, yes(r.block), yes(logged), set(r.known), r.nu, r.nd)
+	fmt.Fprintf(&b, "[far |-> %q, req |-> %q, block |-> %s, soon |-> %s, logged |-> %s, known |-> %s, nu |-> %d, nd |-> %d, http |-> <<",
+		r.far, r.req, yes(r.block), yes(r.soon), yes(logged), set(r.known), r.nu, r.nd)
 	for i, h := range r.http {
 		if i > 0 {
 			b.WriteString(", ")
@@ -119,6 +120,11 @@ func abstract(rec *Record, limitF time.Duration) recording {
 		out.far = "tls_protocol_error" // the answer names it connection_refused
 	}
 	evs := rec.Events
+	if sc.Mode == "direct" && sc.Far == "accept" {
+		conn := slices.IndexFunc(evs, func(e Event) bool { return e.Kind == EvConn })
+		rst := slices.IndexFunc(evs, func(e Event) bool { return e.Kind == EvRst && strings.HasPrefix(e.Conn, "f") })
+		out.soon = conn >= 0 && rst >= 0 && evs[rst].T-evs[conn].T < time.Second
+	}
 	keep := map[int]bool{}
 	arrivals := map[string][]int{}
 	for i, e := range evs {

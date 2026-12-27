@@ -13,6 +13,7 @@
    h        entries of http that the upstream proxy has sent
    s        the signal to stop was sent
    f        clocks that can have expired by then, from the times in Go
+   soon     the target has aborted within 1 s after its handshake (TUNNEL-4, Undecided)
    known    the known differences that may explain this copy of the recording. They
             are planted faults of Tunnel. A recording is first judged with none
 
@@ -86,13 +87,14 @@ Hidden(p) ==
  /\ Keep
  /\ \/ Close(1,p)
     \/ (~Done(p) /\ ~Dead /\ (Notice(1,p,U) \/ Notice(1,p,D) \/ PassHead(1,p) \/ (\E d \in Dirs : Pass(1,p,d))
-                              \/ (Timed(p) /\ \E d \in Dirs : Ack(1,p,d) \/ SafeReset(1,p,d))))
+                              \/ (Timed(p) /\ \E d \in Dirs : Ack(1,p,d) \/ Know(1,p,d) \/ SafeReset(1,p,d))))
     \/ (Live(p) /\
          \/ (p.phase="new" /\ Admit(1,p))
          \/ (Reach(p) /\
-              \/ Contact(1,p) \/ Ask(1,p) \/ Replace(1,p) \/ Commit(1,p)
+              \/ Contact(1,p) \/ Ask(1,p) \/ Replace(1,p)
               \/ (Rec.far="accept" /\ Accept(1,p))
               \/ (Rec.far \notin {"accept","ignore"} /\ Fail(1,p) /\ last'=Rec.far)
+              \/ (Rec.soon /\ Out.rd#0 /\ Fail(1,p) /\ last'="connection_refused")
               \/ (May("S") /\ ExpireSetup(1,p))
               \/ (May("C") /\ ExpireConnect(1,p)))
          \/ Refuse(1,p)
@@ -102,7 +104,7 @@ Hidden(p) ==
          \/ (May("idle") /\ ExpireIdle(1,p))
          \/ \E d \in Dirs :
               \/ (Rec.block /\ Room(1,p,d)) \/ PassEnd(1,p,d) \/ DrainEnd(1,p,d)
-              \/ (Drain(p) /\ p.abortDrain /\ Ack(1,p,d))
+              \/ (Drain(p) /\ p.abortDrain /\ (Ack(1,p,d) \/ Know(1,p,d)))
               \/ (May("write" \o d) /\ ExpireWrite(1,p,d)))
     \/ (May("D") /\ ExpireDeadline)
     \/ (stop /\ Exit)
@@ -148,7 +150,7 @@ TraceNext ==
 TraceSpec == TraceInit /\ [][TraceNext]_tv
 
 \* These parts of the state enable nothing. They are for properties of Tunnel.
-Forget(p) == [p EXCEPT !.idleEpoch=FALSE,!.writeEpoch=Pair(FALSE),!.pulse=FALSE,!.tried=Pair(FALSE),
+Forget(p) == [p EXCEPT !.idleEpoch=FALSE,!.late=Pair(FALSE),!.writeEpoch=Pair(FALSE),!.pulse=FALSE,!.tried=Pair(FALSE),
                        !.lengthHint=FALSE,!.causeAtAnswer="-",!.target=0,!.says="-",
                        !.why=IF Rec.logged THEN p.why ELSE "-",!.log=IF Rec.logged THEN p.log ELSE <<>>]
 View == <<rec,idx,fed,Forget(x[1]),stop,deadline,exited>>

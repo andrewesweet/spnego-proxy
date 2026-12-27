@@ -155,13 +155,15 @@ func (g *generator) promisedLife() {
 	switch p := g.IntN(100); {
 	case p < 18: // a burst meets a failing KDC
 		sc.Threshold = 2 + g.IntN(2)
+		// The burst must have come 1 s before the end, or it may start another attempt.
+		long := 1050 + g.IntN(150)
 		switch g.IntN(3) {
 		case 0:
-			kdc("as", any("18", "37", "60"), 20+g.IntN(200))
+			kdc("as", any("18", "37", "60"), long)
 		case 1:
-			kdc("proof", any("18", "37", "23"), 20+g.IntN(200))
+			kdc("proof", any("18", "37", "23"), long)
 		default:
-			kdc("tgs", any("7", "60"), 20+g.IntN(200))
+			kdc("tgs", any("7", "60"), long)
 		}
 		arrive(2+g.IntN(3), "", "decided", 0)
 		arrive(1, "", "decided", g.between(1050*time.Millisecond, 1500*time.Millisecond))
@@ -270,9 +272,15 @@ func (g *generator) promisedLife() {
 		}
 	case p < 96: // more requests than N find no password
 		sc.Threshold = 1 + g.IntN(2)
-		sc.First = any("empty", "gone")
+		gap := time.Duration(0)
+		if sc.First = "empty"; g.chance(50) { // a proxy may refuse to start without the file
+			sc.First = "right"
+			g.add(Step{Who: "file", Op: "write", Arg: "gone"})
+			gap = g.between(1050*time.Millisecond, 1100*time.Millisecond)
+		}
 		for range sc.Threshold + 1 {
-			arrive(1, "", "decided", g.between(0, 30*time.Millisecond))
+			arrive(1, "", "decided", gap)
+			gap = g.between(0, 30*time.Millisecond)
 		}
 		g.add(Step{Who: "file", Op: "write", Arg: "right", Wait: "decided"})
 		arrive(1, "", "decided", g.between(1050*time.Millisecond, 1500*time.Millisecond))

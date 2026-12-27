@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"cmp"
 	"fmt"
 	"reflect"
 	"slices"
@@ -14,6 +15,8 @@ type tale struct {
 	now time.Duration
 	x   int64
 	end time.Duration // of the tickets that are granted from now on, 0 is a day later
+
+	tgt, service string // the names of the newest tickets
 }
 
 func life1(first string, n int) *tale {
@@ -49,7 +52,7 @@ func (a *tale) refused407(i int64) *tale {
 
 // sent is a transmission to the upstream proxy, and denied its 407.
 func (a *tale) sent(i int64) *tale {
-	return a.add(Event{Conn: "u", Kind: EvToken, Num: i, Text: fmt.Sprint("token ", len(a.rec.Events))})
+	return a.add(Event{Conn: "u", Kind: EvToken, Num: i, Text: fmt.Sprint("token ", len(a.rec.Events)), Ticket: a.service})
 }
 
 func (a *tale) denied(i int64) *tale { return a.sent(i).add(Event{Conn: "u", Kind: EvDeny, Num: i}) }
@@ -71,7 +74,11 @@ func (a *tale) file(what string) *tale { return a.add(Event{Conn: "p", Kind: EvF
 
 func (a *tale) asks(text string) *tale {
 	a.x++
-	return a.add(Event{Conn: "k", Kind: EvAsked, Num: a.x, Text: text})
+	e := Event{Conn: "k", Kind: EvAsked, Num: a.x, Text: text}
+	if text == "tgs" || text == "renew" {
+		e.Ticket = a.tgt
+	}
+	return a.add(e)
 }
 
 // ask is a message to the KDC and its answer, which the proxy reads.
@@ -82,11 +89,13 @@ func (a *tale) ask(text, answer string) *tale {
 
 func (a *tale) answer(x int64, text string) *tale {
 	e := Event{Conn: "k", Kind: EvSaid, Num: x, Text: text}
-	if a.end != 0 && (text == "accept" || text == "renewed" || text == "service") {
-		e.End = a.end
-		if text != "service" {
-			e.Due, e.Renew = a.end-(a.end-a.now)/6, true
-		}
+	switch end := cmp.Or(a.end, a.now+24*time.Hour); text {
+	case "accept", "renewed":
+		e.Ticket, e.End, e.Due, e.Renew = fmt.Sprint("tgt", x), end, end-(end-a.now)/6, true
+		a.tgt = e.Ticket
+	case "service":
+		e.Ticket, e.End = fmt.Sprint("service", x), end
+		a.service = e.Ticket
 	}
 	return a.add(e).add(Event{Conn: "k", Kind: EvRead, Num: x})
 }
@@ -134,9 +143,11 @@ var lives = []struct {
 		wait(1500 * ms).arrive(2).served(2)},
 
 	{"a failed attempt refuses a burst", "", life1("right", 3).arrive(1).arrive(2).ask("as", "error").refused(1).refused(2)},
-	{"a burst goes on to another attempt", "BREAKER-2", life1("right", 3).arrive(1).arrive(2).ask("as", "error").refused(1).wait(300*ms).ask("as", "error").refused(2)},
+	{"a burst goes on to another attempt", "BREAKER-2", life1("right", 3).arrive(1).arrive(2).asks("as").wait(1100*ms).answer(1, "error").refused(1).wait(300*ms).ask("as", "error").refused(2)},
 	{"a refresh beside the traffic", "", life1("right", 3).arrive(1).ends(12*time.Second).success(1).
 		wait(11*time.Second).arrive(2).served(2).ends(12*time.Second).ask("renew", "renewed").ask("tgs", "service").wait(1500 * ms).arrive(3).served(3)},
+	{"a declined renewal and no login", "BREAKER-6", life1("right", 3).arrive(1).ends(12*time.Second).success(1).
+		wait(11*time.Second).arrive(2).served(2).ask("renew", "decline").wait(3 * time.Second)},
 	{"a login beside the traffic after a declined renewal", "", life1("right", 3).arrive(1).ends(12*time.Second).success(1).
 		wait(11*time.Second).arrive(2).served(2).ends(12*time.Second).ask("renew", "decline").login("right", "accept").ask("tgs", "service")},
 	{"nothing replaces an old TGT", "BREAKER-6", life1("right", 3).arrive(1).ends(12 * time.Second).success(1).
@@ -206,7 +217,7 @@ func TestKnownLives(t *testing.T) {
 		id string
 		t  *tale
 	}{
-		{"burst-attempts", life1("right", 3).arrive(1).arrive(2).ask("as", "error").refused(1).wait(300*ms).ask("as", "error").refused(2)},
+		{"burst-attempts", life1("right", 3).arrive(1).arrive(2).asks("as").wait(1100*ms).answer(1, "error").refused(1).wait(300*ms).ask("as", "error").refused(2)},
 		{"second-connect", life1("right", 3).arrive(1).success(1).wait(1200 * ms).arrive(2).denied(2).refused407(2).wait(3 * time.Second)},
 		{"second-connect", life1("right", 3).arrive(1).success(1).wait(1200 * ms).get(2).denied(2).refused407(2).wait(3 * time.Second)},
 		{"early-refresh", life1("right", 3).arrive(1).ends(12 * time.Second).success(1).wait(11200 * ms).arrive(2).served(2).wait(3 * time.Second)},

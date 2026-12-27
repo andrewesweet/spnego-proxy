@@ -16,8 +16,8 @@
    files  changes of the password file. A proxy may see one up to `slack` late
    ex     requests to the KDC, at the time when the lab read them. `again` says
           that the same request, or for a proof the same proof, came before.
-          `read` is that of the answer. `from` is the exchange that granted the
-          TGT in it
+          `read` is that of the answer, which left at `said`, 0 if never. `from`
+          is the exchange that granted the TGT in it
    up     the transmissions of request i to the upstream: when each was seen, if
           its answer was a 407 (`no`), and when that was sent (`at`)
    last   the last moment of the recording
@@ -29,8 +29,9 @@
  request to the KDC or a decision happens at most Sec before it is seen. So
  the lab's own delay is no contradiction, and "at once" is at most 1 s.
  The rules do not say how soon after its admission an attempt sends its first
- packet. Without a limit no recording could show that a refresh is missing. So
- the lab allows First, which is 1 s too.
+ packet, nor how soon after an answer the next one or its end. Without a limit no
+ recording could show that a refresh or a second way to a TGT is missing. So the
+ lab allows First for each, which is 1 s too.
 
  The clock does not tick. It jumps to the next moment at which something is
  due. Every other step is a step of Breaker, except these:
@@ -77,6 +78,8 @@ RecEnds == IF a.answer#"service" THEN {0} ELSE {Rec.evs[got].end}
 RecOld == \/ /\ a.over \/ Barred(a.value) \/ (Spent /\ a.proof="none")
              /\ g.renewed \/ Fixed
           \/ Allows("early-refresh")
+RecWay == a.due /\ ~a.newTgt /\ ~Allows("early-refresh")
+          /\ ((~a.over /\ ~Barred(a.value) /\ (~Spent \/ a.proof#"none")) \/ CanRenew)
 \* Breaker keeps its rules in every behaviour, so nobody has to watch it.
 Unwatched(n,d,y) == audit
 Unchecked(n,d,y,b) == "ok"
@@ -101,8 +104,11 @@ Turn(i) == Coming(i) /\ \A j \in Ids \ {i} : Coming(j) /\ Like(i,j) => Before(i,
 Next1(i) == \A j \in Pending \ {i} : IF r[i].state="retry" THEN r[j].state="retry" /\ (Like(i,j) => Before(i,j))
                                     ELSE r[j].state="retry" \/ i<j
 Order(i) == IF r[i].state="absent" THEN Turn(i) ELSE Next1(i)
+\* When the attempt must have gone on: it has begun, or it has read an answer.
+Going == IF ~a.active THEN {} ELSE IF ~a.sent THEN {a.since+First}
+         ELSE IF cur={} /\ sent>0 /\ Rec.ex[sent].read /\ Rec.ex[sent].said#0 THEN {Rec.ex[sent].said+First} ELSE {}
 \* Something is left that must still leave a trace.
-Mute == x.wake \/ (a.active /\ ~a.sent /\ Rec.last>a.since+First)
+Mute == x.wake \/ \E m \in Going : Rec.last>m
 Finished == idx=Len(Rec.evs) /\ sent=Len(Rec.ex) /\ Owing={} /\ ~Mute
 \* Is this decision for request i one that the lab saw soon after?
 Refusal(i) == Unseen(i) /\ (Rec.out[i].k="none" \/ (Rec.out[i].k="refused" /\ t<=Rec.out[i].t /\ Rec.out[i].t<=t+Sec))
@@ -143,7 +149,7 @@ Bound ==
    [] e="Notice" -> Rec.out[d[1]].k="none" /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
    [] e \in {"Forward","ResendUpstream"} -> Sending(d[1]) /\ Order(d[1]) /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
    [] e="Challenge" -> Reads407(d[1]) /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
-   [] e="Plain407" -> Reads407(d[1]) /\ Refusal(d[1]) /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
+   [] e="Plain407" -> Reads407(d[1]) /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
    [] e="Refuse" -> /\ Refusal(d[1]) /\ Order(d[1]) /\ UNCHANGED <<idx,fed,sent,cur,fin,got,drift>>
                     /\ tally'=(Allows("breaker-counts-refusals") /\ r[d[1]].state \in {"absent","retry"} /\ ~Open)
    [] e="Leave" -> Now("leave") /\ Ev.i=d[1] /\ idx'=idx+1 /\ UNCHANGED <<fed,sent,cur,tally,fin,got,drift>>
@@ -152,7 +158,7 @@ Bound ==
    [] e \in Packets -> Sends(e,d) /\ UNCHANGED <<idx,fed,tally,fin,got,drift>>
    [] e \in EndNames -> /\ (e="Failure" => a.sent /\ ~MustRead /\ \A n \in cur : ~Rec.ex[n].read) /\ (e="Void" => MustStop \/ Expired)
                         /\ cur'={} /\ got'=0 /\ fin'=IF e \in {"Failure","Timeout"} THEN t ELSE fin
-                        /\ drift'=drift \ ((IF a.refresh THEN {"resume"} ELSE {}) \cup (IF a.mine>0 THEN {"free"} ELSE {}))
+                        /\ drift'=drift \ ((IF a.refresh THEN {"resume"} ELSE {}) \cup (IF a.mine>0 THEN {"free"} ELSE {}) \cup (IF e="Success" THEN {"ticket"} ELSE {}))
                         /\ UNCHANGED <<idx,fed,sent,tally>>
    [] OTHER -> /\ Now("answer") /\ Ev.x \in cur /\ d= <<Ev.c,"primary">>
                /\ idx'=idx+1 /\ got'=idx+1 /\ cur'={} /\ UNCHANGED <<fed,sent,tally,fin,drift>>
@@ -189,10 +195,10 @@ Nudge == /\ ~tally /\ (IF a.active THEN TRUE ELSE Asked) /\ Pending={} /\ ~x.wak
             \* A refresh that waits for the end of the pause for proofs is late with it.
             \/ x.resume<=t /\ Tries>0 /\ x.free#0 /\ x.free<=t /\ t-x.free<Sec /\ Moves("resume") /\ Only("Nudge",[x EXCEPT !.resume=x.free+Sec])
             \/ ~a.active /\ x.proofs>0 /\ x.free>t /\ x.free-t<=Sec /\ Moves("free") /\ Only("Nudge",[x EXCEPT !.proofs=0])
-Fade == /\ ~tally /\ Asked /\ Pending={} /\ ~x.wake /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
-        /\ \/ Held /\ x.ticket-t<=Sec /\ Only("Fade",[x EXCEPT !.ticket=0])
-           \/ ~Held /\ x.ticket#0 /\ t-x.ticket<Sec /\ Only("Fade",[x EXCEPT !.ticket=t+1])
-           \/ ~a.active /\ Usable /\ g.expiry-t<=Sec /\ Only("Fade",[x EXCEPT !.tgt=NoTgt])
+Fade == /\ ~tally /\ Asked /\ Pending={} /\ ~x.wake /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got>>
+        /\ \/ Held /\ x.ticket-t<=Sec /\ Moves("ticket") /\ Only("Fade",[x EXCEPT !.ticket=0])
+           \/ ~Held /\ x.ticket#0 /\ t-x.ticket<Sec /\ Moves("ticket") /\ Only("Fade",[x EXCEPT !.ticket=@+Sec])
+           \/ UNCHANGED drift /\ ~a.active /\ Usable /\ g.expiry-t<=Sec /\ Only("Fade",[x EXCEPT !.tgt=NoTgt])
 
 (***************************************************************************
  Known differences, see lab/spec/DIFFERENCES.md. Each does one thing that the
@@ -208,28 +214,29 @@ Differ ==
     \/ x.wake /\ event#"Plain407" /\ Uses("early-refresh") /\ Only("Asleep",[x EXCEPT !.wake=FALSE])
     \/ /\ Uses("early-refresh") /\ ~x.wake /\ Pending={} /\ Held /\ (~Usable \/ g.replace<=t+Sec)
        /\ \E i \in Ids : Turn(i) /\ IF a.active THEN Join(i) ELSE ~Open /\ CanLogin /\ Admit(i)
-    \/ Uses("early-refresh") /\ Held /\ \E i \in Ids : r[i].state="bad" /\ Next1(i) /\ Sending(i) /\ Forward(i,FALSE)
+    \/ Uses("early-refresh") /\ Held /\ \E i \in Ids : r[i].state="bad" /\ ~r[i].chal /\ Next1(i) /\ Sending(i) /\ Forward(i,FALSE)
     \* The others of a failed attempt go on to the next one.
     \/ Uses("burst-attempts") /\ t=fin /\ \E i \in Ids : /\ r[i].state="bad" /\ ~r[i].chal /\ Next1(i)
                                                        /\ Only("Retry",[x EXCEPT !.r[i].state="retry"])
 
 Urgent == tally \/ x.wake \/ Pending#{} \/ Expired \/ a.grant \/ a.fatal \/ MustStop
-Moments ==
+\* These moments must not pass unused. The clock stops at the first one.
+Deadlines ==
  (IF idx<Len(Rec.evs) THEN {Ev.t} ELSE {}) \cup
  (IF sent<Len(Rec.ex) THEN {Rec.ex[sent+1].t} ELSE {}) \cup
  (IF fed<Len(Rec.files) THEN {Rec.files[fed+1].t+Rec.files[fed+1].slack} ELSE {}) \cup
  {Rec.arr[i]+Soon : i \in {j \in Ids : r[j].state="absent" /\ Rec.arr[j]#0}} \cup
  {Up(i)[r[i].sent+1].t : i \in {j \in Ids : r[j].sent<Len(Up(j))}} \cup
- {Up(i)[r[i].sent].at : i \in {j \in Ids : Denied(j)}} \cup
  {Rec.out[i].t : i \in {j \in Owing : Rec.out[j].k="refused"}} \cup
- {m \in {g.expiry,g.replace,x.ticket,x.resume,x.free} : m<=Rec.last} \cup
- (IF a.active THEN {a.since+L} \cup (IF a.sent THEN {} ELSE {a.since+First}) ELSE {})
-Future == {m \in Moments : m>t}
+ (IF a.active THEN {a.since+L} ELSE {}) \cup Going
+\* At these something changes.
+Changes == {m \in {g.expiry,g.replace,x.ticket,x.resume,x.free} : m>t /\ m<=Rec.last} \cup
+ {m \in {Up(i)[r[i].sent].at : i \in {j \in Ids : Denied(j)}} : m>t}
 \* Time ends tickets and the pause for proofs, as Pass does in Breaker.
 Jump == /\ ~Urgent /\ UNCHANGED <<idx,fed,sent,cur,tally,fin,got,drift>>
-        /\ ~(a.active /\ ~a.sent /\ t>=a.since+First) /\ Future#{}
-        /\ LET u == CHOOSE m \in Future : \A n \in Future : m<=n
-           IN Only("Jump",[x EXCEPT !.now=u, !.tgt=IF @.expiry<=u THEN NoTgt ELSE @,
+        /\ LET all == Deadlines \cup Changes
+               u == CHOOSE m \in all : \A n \in all : m<=n
+           IN all#{} /\ u>t /\ Only("Jump",[x EXCEPT !.now=u, !.tgt=IF @.expiry<=u THEN NoTgt ELSE @,
                                     !.proofs=IF ~a.active /\ x.free<=u THEN 0 ELSE @])
 
 TraceNext == ~Finished /\ (Step \/ (~AtOnce /\ (Skip \/ Blur \/ Late1 \/ Count \/ Nudge \/ Fade \/ Differ \/ Jump)))

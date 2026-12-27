@@ -80,9 +80,13 @@ func abstractLife(rec *Record) lifeRecording {
 	last, bodies := "", map[string]bool{}
 	read := map[int64]bool{}
 	granted := map[string]int64{} // the exchange that granted a TGT
+	said := map[int64]int64{}
 	for _, e := range rec.Events {
-		if e.Kind == EvRead {
+		switch e.Kind {
+		case EvRead:
 			read[e.Num] = true
+		case EvSaid:
+			said[e.Num] = at(e.T)
 		}
 	}
 	for n, e := range rec.Events {
@@ -93,7 +97,7 @@ func abstractLife(rec *Record) lifeRecording {
 		case EvLeave:
 			out.evs = append(out.evs, fmt.Sprintf(`[k |-> "leave", i |-> %d, t |-> %d]`, number[e.Num], t))
 		case EvSaid:
-			if e.Due != 0 {
+			if e.Text != "service" && e.Ticket != "" {
 				granted[e.Ticket] = e.Num
 			}
 			end, due := int64(all), int64(all) // later than any recording
@@ -110,8 +114,8 @@ func abstractLife(rec *Record) lifeRecording {
 		case EvAsked:
 			kind, proof, _ := strings.Cut(e.Text, " ")
 			value, _, _ := strings.Cut(proof, " ")
-			out.ex = append(out.ex, fmt.Sprintf(`[k |-> %q, v |-> %q, t |-> %d, again |-> %s, read |-> %s, from |-> %d]`,
-				kind, values[value], t, yes(proof != "" && proof == last || proof == "" && e.ID != "" && bodies[e.ID]), yes(read[e.Num]), granted[e.Ticket]))
+			out.ex = append(out.ex, fmt.Sprintf(`[k |-> %q, v |-> %q, t |-> %d, again |-> %s, read |-> %s, said |-> %d, from |-> %d]`,
+				kind, values[value], t, yes(proof != "" && proof == last || proof == "" && e.ID != "" && bodies[e.ID]), yes(read[e.Num]), said[e.Num], granted[e.Ticket]))
 			if proof != "" {
 				last = proof
 			}
@@ -213,6 +217,7 @@ CONSTANTS
   NewTgt <- RecTgt
   Ends <- RecEnds
   OldAllowed <- RecOld
+  WayOpen <- RecWay
   Observe <- Unwatched
   Check <- Unchecked
   Recs <- Recordings
@@ -481,6 +486,7 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 	var due, badAnswer, lastArrival, pause time.Duration
 	var newest string // the TGT that was granted last
 	var proofs int    // sendings that count
+	var declined bool // the last answer refused a renewal, and nothing has followed
 	waiting := map[int64]bool{}
 	sent, denied, plain := map[int64]int{}, map[int64]int{}, map[int64]bool{}
 	configured = rec.Scenario.First
@@ -502,7 +508,7 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 		case EvFile:
 			configured = e.Text
 		case EvAsked:
-			asking = e.Num
+			asking, declined = e.Num, false
 			if strings.HasPrefix(e.Text, "proof") && rec.Tries > 0 {
 				if proofs == 0 || e.T > pause {
 					proofs = 0
@@ -557,7 +563,11 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 	open := opened != 0 && f.At < opened+LimitCB
 	old := due != 0 && f.At > due-time.Second
 	spent := rec.Tries > 0 && proofs >= rec.Tries
-	if it == nil && open == false && (old || len(denied) > 0) {
+	if it == nil && declined {
+		f.Rule, f.Text = "BREAKER-6", unexplainedText+"the KDC has declined the renewal, and no login follows"
+		return f, limit - 1
+	}
+	if it == nil && !open && (old || len(denied) > 0) {
 		f.Rule, f.Text = "BREAKER-6", "a request has found an old TGT, and no message to the KDC follows"
 		if !old {
 			f.Rule, f.Text = "BREAKER-16", "a 407 asks for a new service ticket, and no message to the KDC follows"
@@ -605,6 +615,8 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 		switch ticket := rec.Events[it.event].Ticket; {
 		case open:
 			f.Rule, f.Text = "BREAKER-9", "a request to the KDC while the breaker is open"
+		case len(waiting) == 0 && rec.Events[it.event].T > lastArrival+2*time.Second:
+			f.Rule, f.Text = "BREAKER-6", "a message to the KDC that no request has caused"
 		case newest != "" && ticket != newest:
 			f.Text = "a TGT is presented that a newer one has replaced"
 		case it.what == "renew" && !old:
@@ -734,6 +746,9 @@ func breakerLimits(rec *Record) []Finding {
 			if e.Num == 504 && rec.Scenario.Setup && !plain[i] {
 				if e.T < arrived[i]+LimitS-Early {
 					bad("BREAKER-13", "a 504 before S has passed", e.T)
+				}
+				if status := parseHead(headOf(e.Text)).fields.Get("Proxy-Status"); !internalError.MatchString(status) {
+					bad("BREAKER-13", "S has passed during the wait for a token, and the error is "+status, e.T)
 				}
 				continue
 			}

@@ -1,14 +1,12 @@
-// Command traceref is a small proxy that keeps the tunnel rules of
-// lab/spec/rules/tunnel.md, and with -fault breaks one of them on purpose. It
-// exists only to test `lab trace`: the tool must accept it without a fault and
-// reject it with one. It takes the flags of the real proxies, knows CONNECT
-// only, and its tokens are random bytes and no Kerberos.
+// Command traceref is a small proxy that keeps the rules of lab/spec/rules, and
+// with -fault breaks one of them on purpose. It exists only to test `lab trace`:
+// the tool must accept it without a fault and reject it with one. It takes the
+// flags of the real proxies. It knows CONNECT, and other requests without content.
 package main
 
 import (
 	"bufio"
 	"bytes"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -17,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"os/signal"
@@ -70,6 +69,27 @@ var faults = map[string]string{
 	"log-twice":     "TUNNEL-20: writes two lines",
 	"wrong-reason":  "TUNNEL-20: every tunnel is completed",
 	"count-held":    "TUNNEL-20: counts bytes that it received and not only what it passed on",
+
+	"burst-retry":        "BREAKER-2: after a failed attempt those who waited make another one",
+	"setup-kills":        "BREAKER-3: S ends the attempt of the request that it refuses",
+	"no-refresh":         "BREAKER-6, 16: no request causes a refresh",
+	"path-refresh":       "BREAKER-6: a request waits for the replacement of an old TGT",
+	"old-tgt":            "BREAKER-6: uses an old TGT and does not replace it",
+	"skip-way":           "BREAKER-6: a declined renewal ends the attempt",
+	"background":         "BREAKER-6: a clock replaces the TGT",
+	"keep-retired":       "BREAKER-7: sends a TGT again that the KDC has refused",
+	"count-missing":      "BREAKER-8: a missing password is a failure",
+	"count-refusals":     "BREAKER-8: a refusal is a failure",
+	"old-service":        "BREAKER-10: keeps the old service ticket when a new one is granted",
+	"same-authenticator": "BREAKER-11: sends one token with every request",
+	"retry-after":        "BREAKER-13: answers with 503 and Retry-After, which is for the next major version",
+	"no-proof-limit":     "BREAKER-15: nothing limits the proofs",
+	"short-pause":        "BREAKER-15: the pause lasts a quarter of Z",
+	"count-accepted":     "BREAKER-15: accepted proofs count too",
+	"edit-clears":        "BREAKER-15: a new password clears the proof count",
+	"refresh-each":       "BREAKER-16: each 407 asks for a new service ticket",
+	"drop-ticket":        "BREAKER-16: a 407 drops the service ticket",
+	"plain-again":        "BREAKER-16: sends a GET again after a 407",
 }
 
 const (
@@ -83,6 +103,7 @@ type config struct {
 	readTimeout, dial, response, idle, drainTime time.Duration
 	setup                                        time.Duration
 	maxConns                                     int
+	*auth
 }
 
 type server struct {
@@ -98,7 +119,7 @@ type server struct {
 }
 
 func main() {
-	var c config
+	c := config{auth: &auth{}}
 	fs := flag.NewFlagSet("traceref", flag.ExitOnError)
 	fs.StringVar(&c.addr, "addr", "127.0.0.1:8080", "")
 	fs.StringVar(&c.proxy, "proxy", "", "")
@@ -113,13 +134,24 @@ func main() {
 	fs.DurationVar(&c.setup, "tunnel-setup-timeout", 10*time.Minute, "")
 	fs.IntVar(&c.maxConns, "max-conns", 1024, "")
 	fs.StringVar(&c.fault, "fault", "", "plant this fault")
-	for _, name := range []string{"config", "user", "realm", "password-file", "spn"} {
-		fs.String(name, "", "ignored")
-	}
+	fs.StringVar(&c.user, "user", "", "")
+	fs.StringVar(&c.realm, "realm", "", "")
+	fs.StringVar(&c.file, "password-file", "", "")
+	fs.StringVar(&c.spn, "spn", "", "")
+	conf := fs.String("config", "", "")
+	fs.IntVar(&c.n, "cb-threshold", 3, "")
+	fs.DurationVar(&c.c, "cb-timeout", 30*time.Second, "")
+	fs.IntVar(&c.m, "password-tries", 4, "")
+	fs.DurationVar(&c.z, "password-pause", 17*time.Minute, "")
 	_ = fs.Parse(os.Args[1:])
 	if _, ok := faults[c.fault]; c.fault != "" && !ok {
 		fmt.Fprintln(os.Stderr, "unknown fault", c.fault)
 		os.Exit(2)
+	}
+	c.auth.fault = c.fault
+	if err := c.configure(*conf); err != nil && c.noproxy != "*" {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 	s := &server{config: c, stop: make(chan struct{}), log: slog.New(slog.NewJSONHandler(os.Stderr, nil))}
 	if c.maxConns > 0 {
@@ -318,6 +350,23 @@ func (p *peer) reset() {
 	}
 }
 
+// dead reports whether an end that was read is what a reset leaves. A write that
+// fails takes the error away, and the next read then says EOF.
+func (p *peer) dead() bool {
+	sc, err := p.raw.SyscallConn()
+	if err != nil {
+		return true
+	}
+	var info [8]byte
+	size := uint32(len(info))
+	_ = sc.Control(func(fd uintptr) {
+		_, _, _ = syscall.Syscall6(syscall.SYS_GETSOCKOPT, fd, syscall.IPPROTO_TCP, syscall.TCP_INFO,
+			uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&size)), 0)
+	})
+	const closed = 7
+	return info[0] == closed && !p.finished
+}
+
 // unsent returns the bytes that the peer's TCP has not acknowledged.
 func (p *peer) unsent() int {
 	sc, err := p.raw.SyscallConn()
@@ -344,7 +393,7 @@ type exchange struct {
 	wrote  [2]time.Time  // start of the write clocks: up, down
 	left   chan struct{} // closed when the client has aborted
 
-	token   []byte
+	had     credential    // of the last transmission
 	halt    chan struct{} // closed with left, and when S has passed
 	halted  bool
 	late    bool   // S has passed before the outcome
@@ -420,6 +469,10 @@ func (s *server) serve(x *exchange) {
 	go x.readClient()
 	line, fields := split(head)
 	parts := strings.Fields(line)
+	if len(parts) == 3 && parts[0] == "GET" && strings.HasPrefix(parts[1], "http://") && s.noproxy != "*" {
+		x.get(line, fields)
+		return
+	}
 	if len(parts) != 3 || parts[0] != "CONNECT" {
 		x.refuse(400, "http_request_error", "")
 		return
@@ -518,7 +571,7 @@ func (x *exchange) read(p *peer) {
 			}
 		}
 		if err != nil {
-			if errors.Is(err, io.EOF) && !(p.below != nil && p.below.eof.Load()) {
+			if errors.Is(err, io.EOF) && !(p.below != nil && p.below.eof.Load()) && !p.dead() {
 				p.ended = true
 				if x.s.fault == "half-free" && x.open {
 					x.free()
@@ -612,6 +665,9 @@ func (x *exchange) route(address, asked string) {
 		return
 	}
 	for ask := 1; ; ask++ {
+		if s.fault != "bare" && !x.credential(ask) {
+			return
+		}
 		far, cause := x.dial(s.proxy, s.tls)
 		if cause != "" {
 			x.refuseFor(cause)
@@ -631,6 +687,93 @@ func (x *exchange) route(address, asked string) {
 		if s.fault == "setup-restart" && x.setup != nil {
 			x.setup.Reset(s.setup)
 		}
+	}
+}
+
+// credential gets the token for a transmission. If there is none, it refuses the
+// request and returns false.
+func (x *exchange) credential(number int) bool {
+	s := x.s
+	x.enter("proxy_internal_error")
+	var c credential
+	var ok bool
+	switch {
+	case number == 1:
+		c, ok = s.auth.get(x.halt)
+	case s.fault == "same-token":
+		return true
+	default:
+		c, ok = s.auth.again(x.had, x.halt)
+	}
+	if ok {
+		x.had = c
+		return true
+	}
+	if x.lateCause() != "" {
+		x.refuseFor("")
+		return false
+	}
+	extra := ""
+	if number > 1 {
+		extra = "; received-status=407"
+	}
+	x.settle()
+	if x.gone() {
+		return false
+	}
+	if s.fault == "retry-after" {
+		x.refuseWith(503, "proxy_internal_error", extra, "Retry-After: 2\r\n")
+		return false
+	}
+	x.refuse(502, "proxy_internal_error", extra)
+	return false
+}
+
+func (x *exchange) gone() bool {
+	select {
+	case <-x.left:
+		return true
+	default:
+		return false
+	}
+}
+
+// get serves a request that is no CONNECT and has no content.
+func (x *exchange) get(line string, fields map[string][]string) {
+	s := x.s
+	for ask := 1; ; ask++ {
+		if !x.credential(ask) {
+			return
+		}
+		far, cause := x.dial(s.proxy, s.tls)
+		if far == nil {
+			x.refuseFor(cause)
+			return
+		}
+		defer far.close()
+		req := line + "\r\nHost: " + strings.Join(fields["host"], "") + "\r\nConnection: close\r\nProxy-Authorization: Negotiate " +
+			base64.StdEncoding.EncodeToString(x.had.token) + "\r\n\r\n"
+		if _, err := io.WriteString(far.conn, req); err != nil {
+			x.refuseFor("connection_terminated")
+			return
+		}
+		br := bufio.NewReaderSize(deadlined{far.conn, s.response}, 8<<10)
+		head, err := readHead(br)
+		if err != nil {
+			x.refuseFor("connection_terminated")
+			return
+		}
+		answer, got := split(head)
+		if parts := strings.Fields(answer); len(parts) < 2 || parts[1] != "407" {
+			x.pass(far, br, answer, got)
+			return
+		}
+		if s.fault == "plain-again" && ask == 1 {
+			continue
+		}
+		s.auth.denied(x.had)
+		x.refuse(502, "proxy_internal_error", "; received-status=407")
+		return
 	}
 }
 
@@ -664,10 +807,8 @@ func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 			return nil, "dns_error"
 		case errors.As(err, &t) && t.Timeout():
 			return nil, "connection_timeout"
-		case errors.Is(err, syscall.ECONNREFUSED):
+		case errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.ECONNRESET): // the second right after the handshake
 			return nil, "connection_refused"
-		case errors.Is(err, syscall.ECONNRESET):
-			return nil, "connection_terminated" // lost after the handshake
 		}
 		return nil, "destination_ip_unroutable"
 	}
@@ -754,14 +895,10 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 		case <-quit:
 		}
 	}()
-	if number == 1 || s.fault != "same-token" {
-		x.token = make([]byte, 48)
-		_, _ = rand.Read(x.token)
-	}
 	x.enter("http_response_timeout")
 	req := "CONNECT " + asked + " HTTP/1.1\r\nHost: " + asked + "\r\n"
-	if number > 1 || s.fault != "bare" {
-		req += "Proxy-Authorization: Negotiate " + base64.StdEncoding.EncodeToString(x.token) + "\r\n"
+	if s.fault != "bare" {
+		req += "Proxy-Authorization: Negotiate " + base64.StdEncoding.EncodeToString(x.had.token) + "\r\n"
 	}
 	req += "\r\n"
 	if s.fault == "early-bytes" {
@@ -847,7 +984,7 @@ func (x *exchange) refuseFor(cause string) {
 	status := 502
 	if late := x.lateCause(); late != "" {
 		cause, status = late, 504
-		if x.s.fault == "setup-407" && x.token != nil {
+		if x.s.fault == "setup-407" && x.had.token != nil {
 			x.refuse(502, "proxy_internal_error", "; received-status=407")
 			return
 		}
@@ -860,12 +997,14 @@ func (x *exchange) refuseFor(cause string) {
 }
 
 // refuse answers with an error of the proxy's own.
-func (x *exchange) refuse(status int, cause, extra string) {
+func (x *exchange) refuse(status int, cause, extra string) { x.refuseWith(status, cause, extra, "") }
+
+func (x *exchange) refuseWith(status int, cause, extra, field string) {
 	if cause != "" {
 		extra = "; error=" + cause + extra
 	}
 	body := "refused\n"
-	msg := fmt.Sprintf("HTTP/1.1 %d Refused\r\nProxy-Status: spnego-proxy%s\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", status, extra, len(body), body)
+	msg := fmt.Sprintf("HTTP/1.1 %d Refused\r\nProxy-Status: spnego-proxy%s\r\n%sConnection: close\r\nContent-Length: %d\r\n\r\n%s", status, extra, field, len(body), body)
 	_ = x.client.raw.SetWriteDeadline(time.Now().Add(limitF))
 	if _, err := io.WriteString(x.client.conn, msg); err != nil {
 		x.client.reset()
@@ -899,6 +1038,11 @@ func (x *exchange) drainClient() {
 func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[string][]string) {
 	var b strings.Builder
 	b.WriteString(line + "\r\nConnection: close\r\n")
+	for _, k := range slices.Sorted(maps.Keys(fields)) {
+		if strings.HasPrefix(k, "x-") {
+			b.WriteString(k + ": " + strings.Join(fields[k], ", ") + "\r\n")
+		}
+	}
 	status := fields["proxy-status"]
 	if slices.ContainsFunc(fields["connection"], func(v string) bool { return strings.Contains(strings.ToLower(v), "proxy-status") }) && x.s.fault != "keep-hop" ||
 		x.s.fault == "drop-members" {
