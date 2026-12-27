@@ -79,6 +79,58 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
 as in `internal/bench/workload.go`. The orchestrator keeps variants outside the repository for the
 final race, so that no contestant can be tuned to them. The report names the variant.
 
+## Reporting an optimisation round
+
+`lab report` reads saved results. It starts no measurements. With no
+`-metrics` it compares all pairs and applies Holm's correction across
+all headline metrics and pairs, using the ordinary race margins.
+
+For [round acceptance](../docs/plans/port-comparison/optimise.md#accepting-a-round),
+record the planned improvements and their directions before taking data.
+Pass the exact headline keys to `-metrics`. The report takes the direction
+from the scenario. For example, CPU per request must fall and throughput
+must rise. Diagnostic, duplicate and unknown keys are errors.
+
+```sh
+lab report -metrics S1/cpu_per_1k,S2/p99_ms results/first
+lab report -metrics one/S1max/throughput_rps,lan/S2/p99_ms \
+  one=results/single two=results/dual lan=results/delayed
+```
+
+The default pair is `new/old`. Use `-pair candidate/baseline` for other
+names. Each profile has its own sessions, rates and blocks. Repeat a
+profile label to pool extra sessions in chronological order. Give all profiles in one command
+so the correction covers every planned improvement together. Use
+`-scenarios` only for a partial report. The table covers the selected
+headlines and never certifies the whole round or its conformance checks.
+
+- The median paired ratio and its 95% interval use the candidate divided
+  by the baseline. A gain requires a change of at least 5% in the right
+  direction (12.5% for p99), an interval excluding parity and a Holm
+  p-value below 0.05. Unplanned improvements show only the raw p-value.
+- Every headline must rule out a loss of 10% (25% for p99). An interval
+  straddling the limit at 12 blocks calls for 12 more once. A loss still
+  possible at 24 blocks needs explanation. The extra 12 can cover just
+  the affected scenarios. Only the first 12 decide gain. A loss of data
+  anywhere in the planned 24 still withholds both conclusions for that
+  comparison. Other block counts are exploratory.
+- A pair needs a valid value on both sides in the same session, scenario,
+  block, attempt and mask. Zero counts. A whole discarded attempt may be
+  replaced. Two retained rows for one slot are an error. Any missing pair
+  leaves that metric for that pair unmeasured, with no estimate of gain
+  or safety. A planned test keeps its place in Holm at p = 1. The report
+  lists missing sides by pooled block and keeps valid partners in the
+  descriptive medians and row table.
+- Each new session writes `plan.json` before the first row. It records
+  scenarios, contestants, planned blocks, order seed, delay, quick mode
+  and hashes of the workload and binaries. Sessions within a profile must
+  agree on revision, budget, binaries, mode, delay, workload and offered
+  rates (within 1%, except S7). Separate profiles can use different budgets,
+  workloads, delays and rates. For older results
+  give `-blocks N` per session to detect a missing final block. Otherwise
+  the report infers the count from the largest block number. Entirely
+  absent scenarios or contestants cannot be inferred from old rows.
+
 ## Generated scenarios against the formal rules
 
 `lab trace -c NAME | -bin PATH [-area tunnel|breaker] [-seed N] [-count N] [-replay FILE]` drives a
