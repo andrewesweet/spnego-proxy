@@ -248,6 +248,7 @@ thread_local! {
 pub struct Gather<W> {
     inner: W,
     buf: Vec<u8>,
+    started: bool,
 }
 
 impl<W> Gather<W> {
@@ -256,7 +257,13 @@ impl<W> Gather<W> {
         Self {
             inner,
             buf: buf.unwrap_or_else(|| Vec::with_capacity(GATHER)),
+            started: false,
         }
+    }
+
+    /// Has any part of this message left the buffer for the writer?
+    pub(crate) fn started(&self) -> bool {
+        self.started
     }
 
     pub fn get_ref(&self) -> &W {
@@ -296,12 +303,15 @@ impl<W: AsyncWrite + Unpin> Gather<W> {
             self.buf.extend_from_slice(data);
             return Ok(());
         }
-        self.inner.write_all(data).await
+        self.inner.write_all(data).await?;
+        self.started = true;
+        Ok(())
     }
 
     async fn write_gathered(&mut self) -> io::Result<()> {
         if !self.buf.is_empty() {
             self.inner.write_all(&self.buf).await?;
+            self.started = true;
             self.buf.clear();
         }
         Ok(())

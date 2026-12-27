@@ -370,6 +370,70 @@ async fn an_http_10_client_gets_a_chunked_body_decoded() {
     }
 }
 
+/// A bad chunk in the same read as the head can still be replaced by a 502.
+#[tokio::test]
+async fn malformed_chunks_before_the_first_final_write_get_a_protocol_error() {
+    const CASES: &[(&str, &str)] = &[
+        ("lf", "1\na\r\n0\r\n\r\n"),
+        ("lf-extension", "1;x=y\na\r\n0\r\n\r\n"),
+        ("lf-last", "1\r\na\r\n0\n\r\n"),
+        ("lf-last-extension", "1\r\na\r\n0;x=y\n\r\n"),
+        ("lf-data", "1\r\na\n0\r\n\r\n"),
+        ("size", "z\r\n"),
+        ("end", "1\r\naX\r\n"),
+        ("trailer", "0\r\nbad trailer\r\n\r\n"),
+        ("hints", "z\r\n"),
+    ];
+    for direct in [false, true] {
+        let route = route(direct, |head| {
+            let path = head.target().rsplit('/').next().unwrap();
+            let Some((_, body)) = CASES.iter().find(|(name, _)| *name == path) else {
+                return ok(head);
+            };
+            let interim = if path == "hints" {
+                "HTTP/1.1 103 Early Hints\r\n\r\n"
+            } else {
+                ""
+            };
+            format!("{interim}HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body}")
+                .into_bytes()
+        })
+        .await;
+        let host = &route.host;
+        for version in ["1.1", "1.0"] {
+            for &(path, _) in CASES {
+                let mut client = Wire::connect(route.proxy.addr).await;
+                let request =
+                    format!("GET http://{host}/{path} HTTP/{version}\r\nHost: {host}\r\n\r\n");
+                client.write_all(request.as_bytes()).await.unwrap();
+                if path == "hints" && version == "1.1" {
+                    assert_eq!(read_response(&mut client).await.status(), 103);
+                }
+                let error = read_response(&mut client).await;
+                assert_eq!(error.status(), 502, "{request}");
+                assert_eq!(
+                    error.header("Proxy-Status"),
+                    Some("spnego-proxy; error=http_protocol_error")
+                );
+                let peer = if direct { "target" } else { "upstream proxy" };
+                assert!(std::str::from_utf8(&error.body).unwrap().contains(peer));
+                if version == "1.1" && path != "hints" {
+                    assert_eq!(error.header("Connection"), None);
+                    let before = route.server.connection_count();
+                    let next = format!("GET http://{host}/ok HTTP/1.1\r\nHost: {host}\r\n\r\n");
+                    client.write_all(next.as_bytes()).await.unwrap();
+                    assert_eq!(read_response(&mut client).await.body, b"ok");
+                    assert_eq!(route.server.connection_count(), before + 1, "{request}");
+                } else {
+                    assert_eq!(error.header("Connection"), Some("close"));
+                    let (rest, end) = client.read_to_eof().await;
+                    assert!(rest.is_empty() && end.is_none(), "{request}: {end:?}");
+                }
+            }
+        }
+    }
+}
+
 /// STD-E4.
 #[tokio::test]
 async fn a_coding_that_cannot_be_decoded_is_refused_with_its_body() {
