@@ -487,6 +487,13 @@ int32_t proxy_krb_login(uint64_t handle, const uint8_t *password, size_t length,
     return rc;
 }
 
+static int ap_req(ticket *t, krb5_data *req);
+
+/* The caller's buffer for a token, and a bound on what goes around the
+ * AP-REQ. TOKEN_ROOM is the same in krb5.blood. */
+#define TOKEN_ROOM 65536
+#define TOKEN_WRAP 96
+
 /* The cache holds just the TGT. A different context owns the service
  * ticket, so the token task can use it while this task gets another. */
 int32_t proxy_krb_service(uint64_t handle, const char *spn, uint64_t budget,
@@ -514,6 +521,12 @@ int32_t proxy_krb_service(uint64_t handle, const char *spn, uint64_t budget,
     if (!rc && !(s->creds = calloc(1, sizeof *s->creds))) rc = KRB5_CC_NOMEM;
     if (!rc) rc = krb5_tkt_creds_get_creds(t->ctx, service, s->creds);
     if (!rc) rc = check_start(s->ctx, s->creds);
+    /* A grant that makes no token would refuse every request until it
+     * ends. The trial stays here and needs no unique time. */
+    krb5_data trial = {0};
+    if (!rc) rc = ap_req(s, &trial);
+    if (!rc && trial.length > TOKEN_ROOM - TOKEN_WRAP) rc = KRB5KRB_ERR_FIELD_TOOLONG;
+    if (s) krb5_free_data_contents(s->ctx, &trial);
     free(t->discovered);
     t->discovered = NULL;
     if (service) krb5_tkt_creds_free(t->ctx, service);
@@ -550,13 +563,6 @@ static const uint8_t ap_req_start[] = "\x06\x09\x2a\x86\x48\x86\xf7\x12\x01\x02\
 /* NegTokenInit offers just the Kerberos mechanism, as in RFC 4178. */
 static const uint8_t mechs[] = "\xa0\x0d\x30\x0b\x06\x09\x2a\x86\x48\x86\xf7\x12\x01\x02\x02";
 
-/* Only the token task uses these ranges. Reserve an interval around
- * each authenticator, across ticket changes. Keep gaps after a forward
- * jump so a corrected clock need not follow that jump indefinitely. */
-typedef struct { int64_t first, last; } interval;
-static interval used[64];
-static size_t ranges;
-
 static int64_t clock_usec(krb5_context ctx) {
     krb5_timestamp sec;
     krb5_int32 usec;
@@ -564,63 +570,33 @@ static int64_t clock_usec(krb5_context ctx) {
     return (int64_t)(uint32_t)sec * 1000000 + usec;
 }
 
-static int64_t start_window(krb5_context ctx) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_REALTIME, &ts)) return -1;
-    int64_t next = (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
-    for (size_t i = 0; i < ranges; i++) {
-        if (next >= used[i].first && next <= used[i].last) next = used[i].last + 1;
-    }
-    if (krb5_set_real_time(ctx, (krb5_timestamp)(next / 1000000),
-                           (krb5_int32)(next % 1000000))) return -1;
-    return clock_usec(ctx);
-}
-
-static int reserve_window(int64_t first, int64_t last) {
-    if (last < first) return 0;
-    size_t pos = 0;
-    while (pos < ranges && used[pos].last < first) pos++;
-    if (pos < ranges && last >= used[pos].first) return 0;
-    if (pos && first - used[pos - 1].last < 1000000) {
-        used[pos - 1].last = last;
-        return 1;
-    }
-    /* Keep memory bounded. Merging can skip unused times but never
-     * allows reuse. Preserve the largest gap, e.g. a clock correction. */
-    if (ranges == sizeof used / sizeof *used) {
-        size_t k = 0;
-        for (size_t i = 1; i + 1 < ranges; i++) {
-            if (used[i+1].first - used[i].last < used[k+1].first - used[k].last) k = i;
-        }
-        used[k].last = used[k+1].last;
-        ranges--;
-        memmove(used + k + 1, used + k + 2, (ranges - k - 1) * sizeof *used);
-        return reserve_window(first, last);
-    }
-    memmove(used + pos + 1, used + pos, (ranges - pos) * sizeof *used);
-    used[pos] = (interval){first, last};
-    ranges++;
-    return 1;
-}
-
-int64_t proxy_krb_token(uint64_t handle, uint8_t *out, size_t out_cap, char *err, size_t cap) {
-    ticket *t = (ticket *)(uintptr_t)handle;
+/* An AP-REQ for the ticket. The caller owns req, also after an error. */
+static int ap_req(ticket *t, krb5_data *req) {
     /* RFC 4121, 4.1.1: 16 bytes for channel bindings, of which there are none,
      * and the flags: confidentiality, integrity and transferable. */
     static char bindings_and_flags[24] = {16, [20] = 0x30, [21] = 0x01};
     krb5_data checksum = {0, sizeof bindings_and_flags, bindings_and_flags};
     krb5_auth_context auth = NULL;
-    krb5_data req = {0, 0, NULL};
+    int rc = krb5_auth_con_init(t->ctx, &auth);
+    if (!rc) rc = krb5_auth_con_setflags(t->ctx, auth, KRB5_AUTH_CONTEXT_DO_SEQUENCE);
+    if (!rc) rc = krb5_auth_con_set_req_cksumtype(t->ctx, auth, 0x8003);
+    if (!rc) rc = krb5_mk_req_extended(t->ctx, &auth, AP_OPTS_USE_SUBKEY, &checksum, t->creds, req);
+    if (auth) krb5_auth_con_free(t->ctx, auth);
+    return rc;
+}
+
+/* Blood chooses the time of the authenticator. It lies between first and
+ * last in Unix microseconds. */
+int64_t proxy_krb_token(uint64_t handle, int64_t first, int64_t *last,
+                        uint8_t *out, size_t out_cap, char *err, size_t cap) {
+    ticket *t = (ticket *)(uintptr_t)handle;
+    krb5_data req = {0};
     int64_t n = -1;
-    int64_t first = start_window(t->ctx);
-    if (!t->creds || first < 0) return -1;
-    if (krb5_auth_con_init(t->ctx, &auth)) return -1;
-    if (krb5_auth_con_setflags(t->ctx, auth, KRB5_AUTH_CONTEXT_DO_SEQUENCE) == 0 &&
-        krb5_auth_con_set_req_cksumtype(t->ctx, auth, 0x8003) == 0 &&
-        krb5_mk_req_extended(t->ctx, &auth, AP_OPTS_USE_SUBKEY, &checksum, t->creds, &req) == 0) {
-        size_t len = sizeof ap_req_start - 1 + req.length;
-        int64_t end_usec = clock_usec(t->ctx);
-        if (reserve_window(first, end_usec) && len + (sizeof mechs - 1) + 64 <= out_cap) {
+    if (!t->creds || krb5_set_real_time(t->ctx, (krb5_timestamp)(first / 1000000),
+                                        (krb5_int32)(first % 1000000))) goto done;
+    if (!ap_req(t, &req)) {
+        *last = clock_usec(t->ctx);
+        if (*last >= first && (size_t)req.length + TOKEN_WRAP <= out_cap) {
             uint8_t *end = out + out_cap, *p = end - req.length;
             memcpy(p, req.data, req.length);
             memcpy(p -= sizeof ap_req_start - 1, ap_req_start, sizeof ap_req_start - 1);
@@ -636,8 +612,8 @@ int64_t proxy_krb_token(uint64_t handle, uint8_t *out, size_t out_cap, char *err
             memmove(out, p, (size_t)n);
         }
     }
+done:
     krb5_free_data_contents(t->ctx, &req);
-    krb5_auth_con_free(t->ctx, auth);
     if (n < 0) snprintf(err, cap, "cannot make a Kerberos token");
     return n;
 }

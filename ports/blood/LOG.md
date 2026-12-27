@@ -543,3 +543,76 @@ With the lab at `006ef05` (contract v2.3.3) and `LAB_NET` unset, the
 port checks, all 234 wire demands and all 17 Linux native checks passed
 after both repairs. Nothing on the wire went unmeasured. FEAT-AUTH-10
 requires macOS. The new v2.3.4 cases were not in this run.
+
+## Contract v2.3.5, 27 December 2026
+
+The new cases failed 20 of 587 at `235cc82`. The lead was Claude Opus 5.6
+in a fresh session. Lines are added and removed in the port without tests,
+README and log.
+
+| Group | Lines | Design |
+| --- | ---: | --- |
+| HTTP-16 | +2 -1 | The target parser takes an asterisk for OPTIONS only. TRACE is answered after parsing, so it needed nothing more. |
+| HTTP-17 | +2 -2 | The limit already covered each head and unfinished lines. It fell from 16 MiB to 1 MiB. |
+| HTTP-18 | +74 -12 | An early 4xx or 5xx drops the unsent upload. An early 2xx or 3xx keeps the exchange open until the upload is out. |
+| LIBRARY-6 and key | about +45 -5 | Both grants are judged by local wall time before they are kept. The shim makes one trial AP-REQ for each new service ticket. |
+| Clock steps | about +135 -65 | The times of the authenticators are chosen in Blood instead of C, second by second. |
+
+The work took about 20 minutes with tests, one review and the lab runs up to
+it: about three for the Kerberos groups, four for the HTTP groups and four
+for the review.
+
+**Early answers.** The server's FIN after an early 2xx does not stop the
+upload, since a server may close one direction and read on. The next write
+to a closed server fails and ends it. If the server takes nothing for R after
+its whole answer, the exchange ends too. A client that stalls its upload has
+no limit, as before.
+
+A write can fail while the server's answer waits unread. The proxy used to
+read 64 KiB more and give up. It now marks the connection as `deaf` and reads
+on to the end or the reset. A reset never counts as the end of a response
+delimited by close. The mark also keeps a pipe with stale bytes out of the
+pool. A first version threw away a pipelined request when the write of a GET
+failed. It never left this branch and has a test now.
+
+**Clock steps.** The code in C already gave unique times, but only a real
+clock step could show the rest. Now `std.sys.Clock` supplies the wall time,
+`Stamps` in Blood picks unused microseconds and the shim sets them with
+`krb5_set_real_time`.
+The C function returns the latest possible time of the authenticator.
+`tools/check_srv.sh` opens three real tokens with the service key and
+finds each time in its range, across a step of 1000 s and back.
+
+The C code joined times less than a second apart into one stretch. After an
+hour of traffic on a fast clock, a correction by ten minutes would have put
+each token up to ten minutes ahead, which BREAKER-11 now forbids. The table
+holds the last 4096 seconds with tokens and the first free microsecond in
+each. Older seconds count as full, in at most 64 stretches. So a correction
+beyond the table can still move times ahead. Following every second for ever
+would grow without bound.
+
+**Unusable key.** With a session key of one byte libkrb5 gave
+KRB5_CRYPTO_INTERNAL, with an unknown type KRB5_BAD_ENCTYPE. The old
+shim installed such a ticket, and every token would have failed until its end.
+
+Planted faults, each caught by the test named for it:
+
+| Test | Fault |
+| --- | --- |
+| `clock steps` | A high water mark, reuse of the wall time, a cooldown one nanosecond short |
+| `unusable service key` | The failure not counted, the working ticket dropped |
+| `tools/check_srv.sh` | No trial at receipt, no size check |
+| The test of each | Asterisk for all methods, head limit one byte higher, early 2xx not waited for, early error not stopping the upload, no reading after a failed write, no limit on half a head, no expiry check for a waiting request, old seconds not remembered |
+
+**Review.** Astra reported six faults. Two were already repaired after the
+commit it read: the lost pipelined request, and TLS without the `deaf` mark.
+The others were a response head that stops halfway during a blocked upload
+without a timeout, the joined stretches above, a ticket that ends while a
+request waits for the token task, and a grant too large for the token buffer.
+All are repaired, each with a test.
+
+**Cost on the hot path.** One more branch for each write and for each
+exchange. The choice of a time is one look in a table instead of a short scan.
+The table takes 32 KiB from the first token on. The trial runs once for each
+service ticket. The shim is 24 lines shorter and calls no new libkrb5
+functions. No new FFI symbols. No performance work.

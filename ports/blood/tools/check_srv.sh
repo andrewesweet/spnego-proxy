@@ -5,7 +5,7 @@ tmp=$(mktemp -d)
 kdc="$PWD"/../../spikes/kerberos/kdc.sh
 trap 'if test -f "$tmp/kdc/kdc.pid"; then "$kdc" stop "$tmp/kdc" >/dev/null; fi; rm -rf "$tmp"' EXIT
 cc -O2 -Wall -Wextra -Werror -pthread tools/kdc_srv_test.c \
-    -Wl,--wrap=res_nquery,--wrap=arc4random_uniform,--wrap=getaddrinfo,--wrap=krb5_check_clockskew \
+    -Wl,--wrap=res_nquery,--wrap=arc4random_uniform,--wrap=getaddrinfo,--wrap=krb5_check_clockskew,--wrap=krb5_tkt_creds_get_creds,--wrap=krb5_mk_req_extended \
     -lkrb5 -lresolv -o "$tmp/test"
 "$kdc" start "$tmp/kdc" >/dev/null
 config="$tmp/kdc/krb5.conf"
@@ -18,5 +18,5 @@ sed '/^ *kdc = /d' "$config" >"$tmp/disabled"
 sed '/^\[libdefaults\]/a\ clockskew = 5' "$config" >"$tmp/short-skew"
 (
     cd "$tmp"
-    ./test "$port"
+    KRB5_KTNAME="$tmp/kdc/http.keytab" ./test "$port"
 )

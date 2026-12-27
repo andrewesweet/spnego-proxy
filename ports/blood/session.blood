@@ -45,6 +45,8 @@ pub struct Wire {
     pub fin: bool = false
     /// Reading or writing failed.
     pub broken: bool = false
+    /// Writing failed. What the peer sent before that may still be read.
+    pub deaf: bool = false
     /// The interest that the poller holds: 1 for reading and 2 for writing.
     pub watched: u8 = 0
     /// Bytes came although nobody was to read them, and the poller would say so
@@ -306,8 +308,52 @@ pub fn Session.piped_down(mut s: Session, n: u64) {
 /// it was sent or has begun its answer, and the client is not what holds it up.
 fn Session.awaits_server(s: Session) -> bool {
     if s.phase != .Exchange || !s.client.has_room() { return false }
-    if s.answered { return !s.is_connect() || s.client.waiting() == 0 }
-    s.server.waiting() == 0 && (s.upload.done || (s.upload.untouched() && s.expects_continue() && !s.invited))
+    if s.answered {
+        if s.is_connect() { return s.client.waiting() == 0 }
+        // After the whole answer only the rest of the upload can be late.
+        return !s.fully_answered() || s.server.waiting() > 0
+    }
+    // Part of a head: the rest must come, whatever the upload does.
+    if !s.server.rx.is_empty() { return true }
+    s.server.waiting() == 0 && (s.upload.done || s.upload.stopped || (s.upload.untouched() && s.expects_continue() && !s.invited))
+}
+
+/// The last byte of the final response has come in.
+fn Session.fully_answered(s: Session) -> bool {
+    s.answered && (s.download.done || (s.download.may_end() && s.server.eof && s.server.rx.is_empty()))
+}
+
+/// Whether the server still has to get the rest of the upload after its whole
+/// answer. A server may end its own stream and go on reading.
+fn Session.still_uploading(s: Session) -> bool {
+    if s.upload.framing is .Empty || s.upload.stopped || s.server.broken || (s.server.tls12 && s.server.eof) { return false }
+    if s.server.waiting() > 0 { return true }
+    // Without a 100 the client may never send the body.
+    !s.upload.done && !(s.upload.untouched() && s.expects_continue() && !s.invited)
+}
+
+/// The server has refused the request, so it gets nothing more.
+fn Session.stop_upload(mut s: Session) {
+    s.upload.stopped = true
+    s.server.tx.clear()
+    s.server.sent = 0
+    s.server.write_waits = 0
+}
+
+/// The event loop could not write to a server that may have answered first.
+/// Its answer still counts, up to the end that its reset left us.
+pub fn Session.server_deaf(mut s: Session) {
+    if !s.server.deaf || !(s.phase is .Exchange) || s.is_connect() { return }
+    s.server.broken = false
+    s.upload.stopped = true
+}
+
+/// The rest of the upload will never come. An answer that is complete still
+/// goes out in full.
+fn Session.lose_upload(mut s: Session, move need: Need, now: u64) -> Turn {
+    if !s.fully_answered() { return .Ask(need) }
+    s.begin_closing(now)
+    .Again
 }
 
 fn Session.expects_continue(s: Session) -> bool {
@@ -364,7 +410,8 @@ pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
         .Token | .Dial => 0,
         .Exchange => if s.awaits_server() { cfg.response_timeout } else { 0 },
         .Tunnel => cfg.idle_timeout,
-        .Closing => if s.connect_head || s.above { LINGER } else { SECOND },
+        // More of an upload may be on its way, and must not reset the answer.
+        .Closing => if s.connect_head || s.above || s.upload.stopped || (s.answered && !s.upload.done) { LINGER } else { SECOND },
         .Queue => 3 * SECOND,
         .Cut => return .Some(std.num.min(s.mark + LINGER, s.check_at)),
     }
@@ -395,6 +442,11 @@ pub fn Session.expire(mut s: Session, now: u64) -> Need needs { Log } {
         },
         .Exchange => {
             if s.client.stuck_since is .Some(start) && now >= start + LINGER { return s.cut_short() }
+            if s.fully_answered() {
+                Log.event(.Warn, "timed out sending the rest of the request", [attr("error_type", "connection_write_timeout"), attr("client_addr", s.peer)])
+                s.begin_closing(now)
+                return .Nothing
+            }
             Log.event(.Warn, "timed out waiting for a response", [attr("error_type", Reply.ReadTimeout.token()), attr("client_addr", s.peer)])
             if s.answered { return s.cut_short() }
             s.refuse(.ReadTimeout, now)
@@ -794,11 +846,13 @@ fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, st
 }
 
 fn Session.on_exchange(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Turn needs { Log, std.sys.Clock } {
-    if !s.upload.done && !s.server.broken {
+    if s.upload.stopped && !s.upload.done {
+        s.client.rx.clear()
+    } else if !s.upload.done && !s.server.broken {
         if !s.client.rx.is_empty() && s.server.has_room() {
             let taken = s.upload.relay(s.client.rx.view_of(), mut s.server.tx) catch {
                 BadBody {} => {
-                    if s.answered { return .Ask(s.cut_short()) }
+                    if s.answered { return s.lose_upload(s.cut_short(), now) }
                     s.refuse_request("malformed chunked encoding", now)
                     return .Again
                 },
@@ -807,7 +861,7 @@ fn Session.on_exchange(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
             if s.upload.done && s.upload.framing is .Chunked { s.server.tx.push_str("0\r\n\r\n") }
         }
         // The client left in the middle of its request.
-        if !s.upload.done && s.client.eof && s.client.rx.is_empty() { return .Ask(.Close { reset: false }) }
+        if !s.upload.done && s.client.eof && s.client.rx.is_empty() { return s.lose_upload(.Close { reset: false }, now) }
     }
     if s.answered { s.relay_body(cfg, now) } else { s.read_answer(cfg, stopping, now) }
 }
@@ -827,7 +881,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
                 return s.bad_response(.UnparseableResponse, "malformed HTTP response", cfg, now)
             }
             let cause = s.server.tls_failure
-            if s.server.broken { return s.bad_response(cause, "connection lost", cfg, now) }
+            if s.server.broken || (s.server.eof && s.server.deaf) { return s.bad_response(cause, "connection lost", cfg, now) }
             if s.server.eof { return s.bad_response(if s.is_connect() { .ConnectionTerminated } else { .UnparseableResponse }, "unexpected EOF", cfg, now) }
             return .Wait
         },
@@ -882,7 +936,8 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
     if framing is .Chunked && head.has(CONTENT_LENGTH) { log_conflict("response", head) }
     // An answer that overtakes its request may leave the rest of it unread.
     let early = !s.upload.done || s.server.waiting() > 0
-    if head.wants_close() || framing is .UntilClose || early || stopping { s.keep = false }
+    if head.wants_close() || framing is .UntilClose || early || stopping || s.server.deaf { s.keep = false }
+    if early && head.status >= 400 { s.stop_upload() }
     let how = Homeward {
         refusal: connect
         pseudonym: cfg.pseudonym.clone(), framing, to_head: s.to_head, rechunk: minor == 1, close: !s.keep
@@ -942,9 +997,11 @@ fn Session.relay_body(mut s: Session, cfg: Config, now: u64) -> Turn needs { Log
         }
         if !s.download.done {
             if !s.server.rx.is_empty() || !(s.server.eof || s.server.broken) { return .Wait }
-            if s.server.broken || !s.download.may_end() { return s.bad_body(cfg, now) }
+            if s.server.broken || s.server.deaf || !s.download.may_end() { return s.bad_body(cfg, now) }
         }
     }
+    // A 2xx or a 3xx alone does not end the upload.
+    if s.still_uploading() { return .Wait }
     if !s.keep { s.begin_closing(now) } else { s.next_request(now) }
     .Again
 }

@@ -60,7 +60,8 @@ pub fn Target.of(h: Head) -> Target fails { HeadError } {
         if raw.len == 0 || !valid_host(raw) { fail .Malformed }
         return Target { form: .Authority, scheme: "", host: h.text(h.second), path: span(end, end) }
     }
-    if raw[0] == '/' || raw.eq("*") {
+    // An asterisk stands for the whole server, which only OPTIONS can ask about.
+    if raw[0] == '/' || (raw.eq("*") && h.method_is("OPTIONS")) {
         let host = match named {
             .Some(f) => h.text(f.value),
             .None => "",

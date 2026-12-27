@@ -434,7 +434,7 @@ fn Pipes.take_back(mut p: Pipes, mut w: Wire) needs { std.sys.Net } {
     let .Some(ends) = w.pipe else { return }
     if w.piped > 0 && !w.broken { return }
     w.pipe = .None
-    if w.broken || p.empty.len() >= SPARE_PIPES {
+    if w.broken || w.deaf || p.empty.len() >= SPARE_PIPES {
         p.open -= 1
         close_pipe(ends)
     } else {
@@ -822,6 +822,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         let before_up = l.slots[i].session.server.passed
         let before_down = l.slots[i].session.client.passed
         let up = flush(mut l.slots[i].session.server)
+        if up { l.slots[i].session.server_deaf() }
         let down = flush(mut l.slots[i].session.client)
         // Writing the agreement advances both clocks. A FIN alone does not.
         // Only the payload count in close excludes the agreement.
@@ -1259,7 +1260,7 @@ fn still_idle(mut w: Wire) -> bool needs { std.sys.Net, OpenSsl } {
 /// Writes what the socket takes, and ends the stream after the last byte when
 /// that was asked for. Answers whether anything changed.
 fn flush(mut w: Wire) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
-    if !w.is_open() || w.broken { return false }
+    if !w.is_open() || w.broken || w.deaf { return false }
     if w.tls != 0 { return w.flush_tls() }
     let moved = false
     let f = std.os.from_raw(w.fd)
@@ -1292,6 +1293,7 @@ fn flush(mut w: Wire) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
 fn Wire.give_up(mut w: Wire, f: std.os.Fd) needs { std.sys.Net } {
     let _ = std.sys.Net.recv_upto(f, mut w.rx, READ_SIZE) ?? 0
     w.lose()
+    w.deaf = true
 }
 
 /// Takes the bytes that the socket did not accept out of the pipe again.

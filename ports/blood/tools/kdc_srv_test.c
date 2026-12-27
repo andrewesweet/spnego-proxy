@@ -169,6 +169,78 @@ static void skew(int login, int offset) {
     proxy_krb_free(h);
 }
 
+/* Replace the session key of a service grant that is otherwise good. */
+static enum { WHOLE, SHORT, UNKNOWN, HUGE_TICKET } key;
+krb5_error_code __real_krb5_tkt_creds_get_creds(krb5_context, krb5_tkt_creds_context, krb5_creds *);
+krb5_error_code __wrap_krb5_tkt_creds_get_creds(krb5_context ctx, krb5_tkt_creds_context c, krb5_creds *out) {
+    krb5_error_code rc = __real_krb5_tkt_creds_get_creds(ctx, c, out);
+    if (!rc && key == SHORT) out->keyblock.length = 1;
+    if (!rc && key == UNKNOWN) out->keyblock.enctype = ENCTYPE_UNKNOWN;
+    return rc;
+}
+
+/* A ticket too large for the token buffer, of which only the size counts. */
+krb5_error_code __real_krb5_mk_req_extended(krb5_context, krb5_auth_context *, krb5_flags,
+                                            krb5_data *, krb5_creds *, krb5_data *);
+krb5_error_code __wrap_krb5_mk_req_extended(krb5_context ctx, krb5_auth_context *auth, krb5_flags flags,
+                                            krb5_data *in, krb5_creds *creds, krb5_data *out) {
+    krb5_error_code rc = __real_krb5_mk_req_extended(ctx, auth, flags, in, creds, out);
+    if (!rc && key == HUGE_TICKET) out->length = TOKEN_ROOM - 40;
+    return rc;
+}
+
+/* The time that the service finds in the authenticator, in microseconds. */
+static int64_t opened(const uint8_t *token, int64_t n, int64_t wall) {
+    const uint8_t *req = memmem(token, n, ap_req_start, sizeof ap_req_start - 1);
+    assert(req);
+    req += sizeof ap_req_start - 1;
+    krb5_data in = {0, (unsigned)(token + n - req), (char *)req};
+    krb5_context ctx;
+    krb5_auth_context auth = NULL;
+    krb5_authenticator *a = NULL;
+    assert(!krb5_init_context(&ctx) && !krb5_auth_con_init(ctx, &auth));
+    assert(!krb5_auth_con_setflags(ctx, auth, 0));
+    assert(!krb5_set_real_time(ctx, wall / 1000000, 0));
+    assert(!krb5_rd_req(ctx, &auth, &in, NULL, NULL, NULL, NULL));
+    assert(!krb5_auth_con_getauthenticator(ctx, auth, &a));
+    int64_t at = (int64_t)(uint32_t)a->ctime * 1000000 + a->cusec;
+    krb5_free_authenticator(ctx, a);
+    krb5_auth_con_free(ctx, auth);
+    krb5_free_context(ctx);
+    return at;
+}
+
+static void service_keys(void) {
+    static uint8_t token[65536];
+    char err[512] = {0};
+    uint64_t h = 0, s = 0, budget = 3000000000;
+    int64_t times[3] = {0}, last = 0;
+    assert(!proxy_krb_setup("listed", err, sizeof err));
+    assert(!proxy_krb_begin("alice@TEST.LOCAL", budget, &h, err, sizeof err));
+    assert(!proxy_krb_login(h, (const uint8_t *)"correct-horse-1", 15, budget, times, err, sizeof err));
+    key = SHORT;
+    assert(proxy_krb_service(h, "HTTP/localhost", budget, &s, times, err, sizeof err) == KRB5_CRYPTO_INTERNAL && !s);
+    key = UNKNOWN;
+    assert(proxy_krb_service(h, "HTTP/localhost", budget, &s, times, err, sizeof err) == KRB5_BAD_ENCTYPE && !s);
+    key = HUGE_TICKET;
+    assert(proxy_krb_service(h, "HTTP/localhost", budget, &s, times, err, sizeof err) == KRB5KRB_ERR_FIELD_TOOLONG && !s);
+    key = WHOLE;
+    assert(!proxy_krb_service(h, "HTTP/localhost", budget, &s, times, err, sizeof err) && s);
+    puts("PASS service key: unusable grants are refused and the next one works");
+    int64_t wall = (int64_t)time(NULL) * 1000000;
+    /* A forward step of 1000 s and its correction. */
+    int64_t firsts[] = {wall, wall + 1000000000, wall + 500000};
+    for (size_t i = 0; i < 3; i++) {
+        int64_t n = proxy_krb_token(s, firsts[i], &last, token, sizeof token, err, sizeof err);
+        assert(n > 0);
+        int64_t at = opened(token, n, firsts[i]);
+        assert(at >= firsts[i] && at <= last && last - at < 400000);
+    }
+    puts("PASS token time: the authenticator follows the requested time both ways");
+    proxy_krb_free(s);
+    proxy_krb_free(h);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     port = atoi(argv[1]);
@@ -203,4 +275,5 @@ int main(int argc, char **argv) {
         skew(login, 90);
     }
     puts("PASS clock skew: AS and TGS grants in both directions");
+    service_keys();
 }

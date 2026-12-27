@@ -25,12 +25,20 @@ pub struct KdcError {
     pub text: str
 }
 
+pub struct Token {
+    pub text: str
+    /// The authenticator's time is between the one asked for and this one, in
+    /// Unix microseconds.
+    pub last: i64
+}
+
 /// The Kerberos library. The live layer calls MIT Kerberos through the shim.
 pub shareable service Kdc {
     fn begin(budget: u64) -> Ticket fails { KdcError };
     fn login(start: Ticket, password: [u8], budget: u64) -> Ticket fails { KdcError };
     fn fetch(tgt: Ticket, budget: u64) -> Ticket fails { KdcError };
-    fn token(ticket: Ticket) -> str fails { KdcError };
+    /// `first` is the earliest time for the authenticator, in Unix microseconds.
+    fn token(ticket: Ticket, first: i64) -> Token fails { KdcError };
     fn release(ticket: Ticket) fails { KdcError };
 }
 
@@ -333,6 +341,10 @@ fn Attempt.replace_tgt(mut a: Attempt) needs { Kdc, Passwords, std.sys.Clock, Lo
     match result {
         .Ok(t) => {
             if t.proof { a.source.refused = .None }
+            if t.ended() {
+                release_ticket(t)
+                fail .Temporary("the KDC granted a TGT that has already ended")
+            }
             a.source.forget()
             a.source.ticket = .Some(t)
             a.source.refresh_at = refresh_time(t)
@@ -365,7 +377,14 @@ fn Attempt.run(mut a: Attempt) -> Ticket needs { Kdc, Passwords, std.sys.Clock, 
     }
     let .Some(tgt) = a.source.ticket else { fail .Credential("missing ticket") }
     match try Kdc.fetch(tgt, a.left()) {
-        .Ok(t) => t,
+        .Ok(t) => {
+            // The clock skew judges when a ticket starts and never extends its end.
+            if t.ended() {
+                release_ticket(t)
+                fail .Temporary("the KDC granted a service ticket that has already ended")
+            }
+            t
+        },
         .Err(e) => {
             if e.code is 20 | 32 {
                 a.source.forget()
@@ -376,6 +395,8 @@ fn Attempt.run(mut a: Attempt) -> Ticket needs { Kdc, Passwords, std.sys.Clock, 
         },
     }
 }
+
+fn Ticket.ended(t: Ticket) -> bool needs { std.sys.Clock } { t.end <= std.sys.Clock.wall().ns / 1_000_000_000 }
 
 /// Five sixths of the way through the lifetime, in Unix nanoseconds.
 pub fn refresh_time(t: Ticket) -> i64 {
@@ -414,6 +435,7 @@ pub struct Guard {
     clear_at: u64 = 0
     busy: bool = false
     joined: Vec<TokenAsk> = []
+    stamps: Stamps = Stamps {}
 }
 
 pub fn Guard.new(move source: Source, threshold: u64, cooldown: u64) -> Guard {
@@ -426,7 +448,7 @@ fn log_change(from: Circuit, to: Circuit) needs { Log } {
 }
 
 fn Guard.ready(g: Guard) -> bool needs { std.sys.Clock } {
-    g.service_ticket is .Some(t) && t.end > std.sys.Clock.wall().ns / 1_000_000_000
+    g.service_ticket is .Some(t) && !t.ended()
 }
 
 fn Guard.paused(g: Guard) -> bool { g.proof_limit != 0 && g.proofs >= g.proof_limit }
@@ -489,9 +511,117 @@ fn Guard.complete(mut g: Guard, move a: Attempt, move outcome: Result<Ticket, To
     }
 }
 
-fn Guard.issue(g: Guard) -> str needs { Kdc } fails { TokenError } {
+fn Guard.issue(mut g: Guard) -> str needs { Kdc, std.sys.Clock } fails { TokenError } {
     let .Some(t) = g.service_ticket else { fail .Unavailable }
-    Kdc.token(t) catch { KdcError { text, .. } => fail .Temporary(text) }
+    // The ticket may have ended while the answer to this request waited.
+    if t.ended() { fail .Temporary("the service ticket has ended") }
+    // The second try is for a token that ran into a second with other tokens,
+    // or a clock that moved under it.
+    for _ in 0..2 {
+        let first = g.stamps.next(std.sys.Clock.wall().ns / 1000)
+        let token = Kdc.token(t, first) catch { KdcError { text, .. } => fail .Temporary(text) }
+        if g.stamps.reserve(first, token.last) { return token.text.clone() }
+    }
+    fail .Temporary("the clock moved while a token was made")
+}
+
+/// A second of wall time, and the first microsecond in it after all its
+/// tokens. `free` is 0 in an empty place.
+@derive(Copy)
+struct Used { second: u32 = 0, free: u32 = 0 }
+
+/// Consecutive seconds, both ends included.
+@derive(Copy)
+struct Stretch { first: i64, last: i64 }
+
+/// The times of all authenticators, across ticket changes (BREAKER-11). Each
+/// second is kept by itself, so that a corrected clock is followed even into
+/// seconds with tokens and not only into the gap after a jump.
+struct Stamps {
+    /// Each second has one place, so a run of `WINDOW` seconds fits.
+    recent: Vec<Used> = []
+    /// Seconds that lost their place. They count as full.
+    forgotten: Vec<Stretch> = []
+}
+
+const WINDOW: u64 = 4096
+const STRETCHES: u64 = 64
+const MICROS: i64 = 1_000_000
+
+fn Stamps.free_in(s: Stamps, second: i64) -> i64 {
+    if s.recent.len() > 0 {
+        let u = s.recent[second.to_u64() % WINDOW]
+        if u.free > 0 && u.second.to_i64() == second { return u.free.to_i64() }
+    }
+    for f in s.forgotten {
+        if second >= f.first && second <= f.last { return MICROS }
+    }
+    0
+}
+
+/// The first time from `wall` on that comes after all tokens of its second,
+/// in Unix microseconds.
+fn Stamps.next(s: Stamps, wall: i64) -> i64 {
+    let second = wall / MICROS
+    let at = std.num.max(wall % MICROS, s.free_in(second))
+    while at >= MICROS {
+        second += 1
+        for f in s.forgotten {
+            if second >= f.first && second <= f.last { second = f.last + 1 }
+        }
+        at = s.free_in(second)
+    }
+    second * MICROS + at
+}
+
+/// Notes that a token has a time from `first` to `last`. Fails if another
+/// token may have the same one.
+fn Stamps.reserve(mut s: Stamps, first: i64, last: i64) -> bool {
+    let from = first / MICROS
+    let to = last / MICROS
+    // Nothing takes a minute. The clock has jumped in between.
+    if last < first || to - from > 60 || first % MICROS < s.free_in(from) { return false }
+    for i in 1..(to - from + 1).to_u64() {
+        if s.free_in(from + i.to_i64()) > 0 {
+            s.fill(from, MICROS)
+            return false
+        }
+    }
+    for i in 0..(to - from).to_u64() {
+        s.fill(from + i.to_i64(), MICROS)
+    }
+    s.fill(to, last % MICROS + 1)
+    true
+}
+
+fn Stamps.fill(mut s: Stamps, second: i64, free: i64) {
+    if s.recent.len() == 0 { s.recent = Vec.filled(WINDOW, Used {}) }
+    let place = second.to_u64() % WINDOW
+    let old = s.recent[place]
+    if old.free > 0 && old.second.to_i64() != second { s.forget(old.second.to_i64()) }
+    s.recent[place] = Used { second: second.to_u32(), free: free.to_u32() }
+}
+
+fn Stamps.forget(mut s: Stamps, second: i64) {
+    let at: u64 = 0
+    while at < s.forgotten.len() && s.forgotten[at].first <= second {
+        at += 1
+    }
+    if at > 0 && s.forgotten[at - 1].last + 1 >= second {
+        s.forgotten[at - 1].last = std.num.max(second, s.forgotten[at - 1].last)
+        return
+    }
+    s.forgotten.insert(at, Stretch { first: second, last: second }) ?? ()
+    // Closing the smallest gap can skip unused times but never allows reuse.
+    // The largest gap, such as a clock correction, stays.
+    if s.forgotten.len() > STRETCHES {
+        let k: u64 = 0
+        for i in 1..s.forgotten.len() - 1 {
+            if s.forgotten[i + 1].first - s.forgotten[i].last < s.forgotten[k + 1].first - s.forgotten[k].last { k = i }
+        }
+        s.forgotten[k].last = s.forgotten[k + 1].last
+        let _ = s.forgotten.remove(k + 1) ?? Stretch { first: 0, last: 0 }
+    }
 }
 
 pub fn Guard.recheck_in(g: Guard, now: u64) -> Option<u64> { g.source.recheck_in(now) }
