@@ -72,6 +72,12 @@ func NewRig(ctx context.Context, opt Options) (*Rig, error) {
 		return nil, fmt.Errorf("start the KDC: %w", err)
 	}
 	r := &Rig{opt: opt, kdc: kdc, stalls: watchStalls()}
+	whole := false
+	defer func() {
+		if !whole {
+			r.Close()
+		}
+	}()
 	if r.dir, err = os.MkdirTemp("", "lab-trace-"); err != nil {
 		return nil, err
 	}
@@ -82,6 +88,7 @@ func NewRig(ctx context.Context, opt Options) (*Rig, error) {
 		return nil, err
 	}
 	r.Leaks, r.Notes = missingFlags(r.flags, opt.Known, Differences)
+	whole = true
 	return r, nil
 }
 

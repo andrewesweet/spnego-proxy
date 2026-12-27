@@ -403,6 +403,12 @@ func NewBreakerRig(ctx context.Context, opt Options) (*BreakerRig, error) {
 		return nil, fmt.Errorf("start the KDC: %w", err)
 	}
 	r := &BreakerRig{opt: opt, kdc: kdc, wrong: "battery-staple-2", keys: map[string][]byte{}, stalls: watchStalls()}
+	whole := false
+	defer func() {
+		if !whole {
+			r.Close()
+		}
+	}()
 	conf, err := os.ReadFile(kdc.Krb5Conf)
 	if err != nil {
 		return nil, err
@@ -427,6 +433,7 @@ func NewBreakerRig(ctx context.Context, opt Options) (*BreakerRig, error) {
 		return nil, err
 	}
 	r.Leaks, r.Notes = missingFlags(r.flags, opt.Known, BreakerDifferences)
+	whole = true
 	return r, nil
 }
 
