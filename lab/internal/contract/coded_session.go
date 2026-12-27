@@ -201,16 +201,7 @@ func runTunnelMemory(ctx context.Context, cc *CaseContext) error {
 	defer p.Stop()
 	// Segments and a window as on Ethernet. With the 64 KiB segments of loopback
 	// the proxy's socket takes all that is waiting at once, which hides the fault.
-	d := net.Dialer{Timeout: 5 * time.Second, Control: func(_, _ string, rc syscall.RawConn) error {
-		var serr error
-		err := rc.Control(func(fd uintptr) {
-			serr = errors.Join(
-				syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_MAXSEG, 1460),
-				syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 16<<10))
-		})
-		return errors.Join(err, serr)
-	}}
-	conn, err := d.DialContext(ctx, "tcp", p.Addr)
+	conn, err := dialSmallWindow(ctx, p.Addr)
 	if err != nil {
 		return err
 	}
@@ -402,4 +393,18 @@ func runOpenBreakerReuse(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("%d messages to the KDC with the breaker open, want none", delta)
 	}
 	return nil
+}
+
+// Negotiate a small window and segment size before the TCP handshake.
+func dialSmallWindow(ctx context.Context, addr string) (net.Conn, error) {
+	d := net.Dialer{Timeout: 5 * time.Second, Control: func(_, _ string, rc syscall.RawConn) error {
+		var serr error
+		err := rc.Control(func(fd uintptr) {
+			serr = errors.Join(
+				syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_MAXSEG, 1460),
+				syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 16<<10))
+		})
+		return errors.Join(err, serr)
+	}}
+	return d.DialContext(ctx, "tcp", addr)
 }

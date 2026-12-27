@@ -188,6 +188,11 @@ func (a *auth) profile(conf string) error {
 
 // password reads the value, which is empty if it is missing.
 func (a *auth) password() string {
+	if a.fault != "fifo-block" && a.fault != "fifo-stop" {
+		if info, err := os.Stat(a.file); err != nil || !info.Mode().IsRegular() {
+			return ""
+		}
+	}
 	b, _ := os.ReadFile(a.file)
 	if a.fault == "line-end" {
 		return string(b)
@@ -241,7 +246,7 @@ func (a *auth) get(halt <-chan struct{}) (c credential, ok bool) {
 // mayRefresh reports whether a refresh is allowed now and could replace something.
 func (a *auth) mayRefresh() bool {
 	return a.now == nil && !time.Now().Before(a.open) && (!time.Now().Before(a.resume) || a.fault == "refresh-each") &&
-		(a.canLogin() || a.tgt.usable() && a.tgt.renewable && !a.tgt.renewed)
+		(a.fault == "empty-refresh" || a.canLogin() || a.tgt.usable() && a.tgt.renewable && !a.tgt.renewed)
 }
 
 func (a *auth) canLogin() bool { return !a.barred(a.password()) && !a.spent() }
@@ -305,11 +310,11 @@ func (a *auth) again(had credential, halt <-chan struct{}) (credential, bool) {
 	}
 	switch {
 	case !a.service.usable():
-		if had.was {
+		if had.was && a.fault != "expiry-again" {
 			return credential{}, false
 		}
 		return a.judge(halt)
-	case had.was && a.fault != "refresh-each" && a.fault != "refresh-after-login", a.service != had.from, a.fault == "connect-no-refresh":
+	case had.was && a.fault != "refresh-each" && a.fault != "refresh-after-login", a.service != had.from && a.fault != "refresh-replaced", a.fault == "connect-no-refresh":
 	case a.now != nil, a.replaceable():
 		if a.now == nil {
 			a.start(true)
@@ -376,14 +381,14 @@ func (a *auth) run(at *attempt) {
 	switch {
 	case at.ok:
 		a.count = 0
-	case at.sent || a.fault == "count-missing":
+	case at.sent && (at.value != "" || a.fault != "missing-void") || a.fault == "count-missing":
 		a.failed()
 		if a.fault == "count-twice" && at.silent {
 			a.failed()
 		}
 	}
 	switch {
-	case at.mark > 0:
+	case at.mark > 0 && a.fault != "forget-rejection":
 		a.marked, a.warned = at.value, true
 		a.log.Warn("KDC rejected the configured password; refusing Kerberos logins until the password changes")
 	case at.mark < 0:
@@ -392,7 +397,7 @@ func (a *auth) run(at *attempt) {
 	if at.refresh {
 		a.resume = time.Now().Add(a.span(a.c, "half-refresh", 1, 2))
 	}
-	if at.mine > 0 {
+	if at.mine > 0 || a.fault == "extend-pause" && at.value == "" {
 		a.free = time.Now().Add(a.span(a.span(a.z, "pause-half", 1, 2), "pause-two-thirds", 2, 3))
 		if a.fault == "short-pause" {
 			a.free = time.Now().Add(a.z / 4)
@@ -517,7 +522,7 @@ func (a *auth) prove(at *attempt) bool {
 	a.mu.Lock()
 	stop := a.barred(at.value) || a.spent()
 	if a.tgt != nil {
-		a.tgt.doubted = a.tgt.doubted && stop
+		a.tgt.doubted = a.tgt.doubted && stop && a.fault != "forget-doubt"
 	}
 	a.mu.Unlock()
 	if stop {
@@ -762,21 +767,34 @@ func (a *auth) askOnce(realm string, at *attempt, msg []byte, want byte, key []b
 	default:
 	}
 	limit := a.patience(at)
-	var c net.Conn
-	var addr string
-	for _, addr = range a.kdcs[realm] {
+	for i, addr := range a.kdcs[realm] {
 		if !time.Now().Before(at.ends) {
 			break
 		}
-		c, _ = net.DialTimeout("tcp", addr, min(limit, time.Until(at.ends)))
-		if c != nil {
-			break
+		if i > 0 && a.fault == "reset-deadline" {
+			at.ends = time.Now().Add(limitL)
+			limit = limitL
 		}
+		c, err := net.DialTimeout("tcp", addr, min(limit, time.Until(at.ends)))
+		if err != nil {
+			if a.fault == "count-failover" && i+1 < len(a.kdcs[realm]) {
+				a.mu.Lock()
+				a.failed()
+				a.mu.Unlock()
+			}
+			continue
+		}
+		t, code := a.exchangeKDC(c, addr, limit, at, msg, want, key, usage, nonce)
+		if a.fault == "error-failover" && code == 6 && i+1 < len(a.kdcs[realm]) {
+			continue
+		}
+		return t, code
 	}
-	if c == nil {
-		at.silent, at.sent = true, a.fault != "unreached" // BREAKER-8 counts it like a KDC that says nothing
-		return nil, -1
-	}
+	at.silent, at.sent = true, a.fault != "unreached" // BREAKER-8 counts it like a KDC that says nothing
+	return nil, -1
+}
+
+func (a *auth) exchangeKDC(c net.Conn, addr string, limit time.Duration, at *attempt, msg []byte, want byte, key []byte, usage uint32, nonce int64) (*ticket, int64) {
 	if a.variant == "udp-copy" && want == krb.TagASRep && key != nil && a.countCopy(at) {
 		if u, err := net.Dial("udp", addr); err == nil {
 			defer u.Close()

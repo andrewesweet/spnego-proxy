@@ -28,6 +28,7 @@
   "not_applicable": {},
   "variants": {
     "": {},
+    "buffer-get": {},
     "dial-first": {},
     "early-retire": {},
     "full-empty": {},
@@ -50,6 +51,55 @@
     "udp-copy": {}
   },
   "faults": {
+    "fifo-stop": [
+      "rule-breaker-fifo-stop"
+    ],
+    "fifo-block": [
+      "rule-breaker-fifo-deadline",
+      "rule-breaker-fifo-refresh"
+    ],
+    "reset-deadline": [
+      "library-kdc-failover-deadline"
+    ],
+    "count-failover": [
+      "library-kdc-failover-count"
+    ],
+    "error-failover": [
+      "library-kdc-error-reply"
+    ],
+    "head-no-clock": [
+      "rule-held-head-clock"
+    ],
+    "head-stale": [
+      "rule-held-head-clock"
+    ],
+    "head-abort": [
+      "rule-held-head-abort"
+    ],
+    "empty-refresh": [
+      "rule-breaker-no-replacement"
+    ],
+    "expiry-again": [
+      "rule-breaker-late-expiry"
+    ],
+    "refresh-replaced": [
+      "rule-breaker-late-change"
+    ],
+    "refresh-tokenless": [
+      "rule-breaker-tokenless"
+    ],
+    "extend-pause": [
+      "rule-breaker-pause-origin"
+    ],
+    "missing-void": [
+      "rule-breaker-missing-count"
+    ],
+    "forget-doubt": [
+      "rule-breaker-doubt"
+    ],
+    "forget-rejection": [
+      "rule-breaker-replica"
+    ],
     "zero-dial": [
       "rule-zero-dial"
     ],
@@ -60,6 +110,7 @@
       "rule-agreement-split"
     ],
     "agreement-no-date": [
+      "rule-agreement-empty",
       "rule-agreement-short"
     ],
     "agreement-framing": [
@@ -75,6 +126,8 @@
       "rule-agreement-split"
     ],
     "agreement-empty": [
+      "rule-agreement-large",
+      "rule-held-head-resume",
       "rule-agreement-short",
       "rule-agreement-split"
     ],
@@ -82,6 +135,7 @@
       "rule-promise-tunnel-15-reset"
     ],
     "accept-invalid": [
+      "library-tls-not-yet-valid",
       "library-tls-client-only",
       "library-tls-expired",
       "library-tls-wildcard-two-labels",
@@ -470,6 +524,7 @@
       "rule-tunnel-15-abort"
     ],
     "no-cut-limit": [
+      "rule-held-head-drain",
       "rule-promise-tunnel-15-reset",
       "rule-promise-tunnel-16-blocked"
     ],
@@ -553,6 +608,7 @@
       "rule-breaker-6-refresh-early"
     ],
     "one-loop": [
+      "rule-held-head-reverse",
       "rule-promise-tunnel-16-blocked"
     ],
     "one-more-proof": [

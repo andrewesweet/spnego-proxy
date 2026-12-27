@@ -190,28 +190,11 @@ func libraryBudget(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer k.Stop()
-	var relays []*env.KDCProxy
-	for range 2 {
-		p, err := k.Script(env.KDCProxyOptions{ResetProofAnswers: true})
-		if err != nil {
-			return notMeasured("start proof relay: %w", err)
-		}
-		defer p.Close()
-		relays = append(relays, p)
-	}
-	data, err := os.ReadFile(k.Krb5Conf)
+	relays, err := libraryTwoRelays(k, env.KDCProxyOptions{ResetProofAnswers: true})
 	if err != nil {
-		return notMeasured("read KDC profile: %w", err)
+		return err
 	}
-	line := func(i int) string { return fmt.Sprintf("kdc = %s:%d", net.IPv4(127, 0, 0, 1), relays[i].Port()) }
-	conf := strings.Replace(string(data), line(1), line(0)+"\n "+line(1), 1)
-	if !strings.Contains(conf, line(0)+"\n "+line(1)) {
-		return notMeasured("missing relay pair in the test profile")
-	}
-	k.Krb5Conf = filepath.Join(k.Dir, "client.conf")
-	if err := os.WriteFile(k.Krb5Conf, []byte(conf), 0600); err != nil {
-		return notMeasured("write two KDCs: %w", err)
-	}
+	defer libraryCloseRelays(relays)
 	up, err := StartRecordingUpstream()
 	if err != nil {
 		return notMeasured("start upstream: %w", err)

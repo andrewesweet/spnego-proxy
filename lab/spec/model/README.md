@@ -2,7 +2,7 @@
 
 | Files | What they check | Time on one shared core of a quad-core from 2012 |
 | --- | --- | --- |
-| `Breaker.tla`, `Trace.tla`, `breaker.py` | BREAKER-1 to 16: 268 runs, 75 of them with a planted fault | 11 min 49 s |
+| `Breaker.tla`, `Trace.tla`, `breaker.py` | BREAKER-1 to 16: 275 runs, 80 of them with a planted fault | 11 min 49 s |
 | `Tunnel.tla`, `Sockets.tla`, `cases.tsv`, `tunnel.py` | TUNNEL-1 to 20: 326 runs, 84 of them with a planted fault | 23 min 6 s |
 | `Places.tla`, `places.sh` | the clients above K in TUNNEL-19: 22 runs, 13 of them with a planted fault | 5 min 14 s |
 | `Budget.tla`, `budget.sh` | what BREAKER-15 means for the directory: 9 runs, 5 of which must find a fifth failed logon | 29 s |

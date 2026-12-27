@@ -85,6 +85,9 @@ fault('serial',A+J+P+Y+G+'Forward Readmit',short=True)
 fault('cancel',A+P+'Leave Notice Cancel')
 fault('after',A+P+D+'AfterEnd')
 fault('extra',A+P+R+'ExtraProof')
+fault('retryReplica',A+P+R+'PrimaryProof')
+fault('retryValue',A+P+R+'PrimaryProof')
+fault('copyReplica',A+P+R+'PrimaryProof Copy')
 fault('repeat',A+P+R+D+A+P)
 fault('configured',A+P+'File '+R+'Failure',extra='event\'#"File" \\/ x\'.configured="Q"')
 fault('background',S+T*5+'Refresh')
@@ -158,6 +161,13 @@ path('w_eShort',S+T*15+F+'Refuse','~Held /\\ Open /\\ Usable',mode='long',short=
 bad='TGS OtherError Read '+D
 named='TGS NamedError Read '+D
 said=lambda status,retry: f'detail[2].status={status} /\\ detail[2].retry={retry}'
+# An unusable reply has the same disposition as an unnamed final error.
+unusable = r"""event'#"OtherError" \/ detail'[1]="error" """
+badProof=A+P+'OtherError Read '+D
+path('w_unusableProof',badProof,r'x.proofs=1 /\ x.count=1 /\ x.marked=None /\ '+said(503,1),tries=2,extra=unusable)
+path('w_unusableService',H+bad,r'x.proofs=0 /\ x.count=1 /\ Usable /\ '+said(503,1),tries=2,extra=unusable)
+fault('skipBad',H+bad,tries=2,extra=unusable)
+fault('refundBad',badProof,tries=2,extra=unusable)
 path('w_f7',H+named+(A+named)*2+'Refuse','Open /\\ x.seq=1 /\\ '+said(503,'C'),n=3,clients=4)
 path('w_f7last',H+named+(A+named)*2,'Open /\\ '+said(500,-1),n=3,clients=3)
 for code in ['20','32','31','44']:
@@ -421,6 +431,7 @@ checks = {
     "R16 second wait": "wait407",
     "R16 sent again": "third407 plainAgain",
     "R15 proof limit": "copyFree refundAll shortPause editTries refundLost",
+    "R15 unearned refund": "refundBad",
     "R13 false cause": "blame",
     "R13 wait or act": "hideStop hideName waitAct cryAct noRetry",
     "S10 sent void": "cancel",
@@ -428,7 +439,8 @@ checks = {
     "R9 cooldown": "clock early never",
     "S12 replay": "coarse reuse",
     "S3 wrong mark": "configured editClears liftOnRead setOnRead successUnmarks lateMark",
-    "S4 proof budget": "extra proveAgain",
+    "S4 proof budget": "extra proveAgain retryReplica retryValue",
+    "S4 copy": "copyReplica",
     "R3 idle": "dawdle",
     "R3 late answer": "lateGrant",
     "S9 deadline": "hang",
@@ -443,7 +455,7 @@ checks = {
     "S6 retired": "retired",
     "R2 lost success": "serial",
     "R1 stale admission": "stale",
-    "S7 count": "tgtReset wrongRow",
+    "S7 count": "tgtReset wrongRow skipBad",
     "S13 tunnel": "tunnel",
     "R13 retry": "zero shortRetry",
     "R7 referral": "ignoreReferral",
