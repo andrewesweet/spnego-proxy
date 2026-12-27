@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/jcmturner/gokrb5/v8/messages"
 )
 
 func holdPasswordRead(t *testing.T, file string) *os.File {
@@ -88,7 +90,7 @@ func TestPasswordReadSharesAttemptDeadline(t *testing.T) {
 	}
 }
 
-func TestOpenBreakerSkipsBlockedFile(t *testing.T) {
+func TestOpenBreakerDoesNotWaitForBlockedFile(t *testing.T) {
 	file := t.TempDir() + "/password"
 	holdPasswordRead(t, file)
 	p := &Gokrb5TokenProvider{passwordFile: file}
@@ -100,10 +102,41 @@ func TestOpenBreakerSkipsBlockedFile(t *testing.T) {
 	if ctx.Err() != nil || err == nil || tokenErrorToProxyError(err).statusCode != 503 {
 		t.Fatalf("open breaker should return a prompt 503, got %v", err)
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.fileDone != nil {
-		t.Fatal("opened the password file during cooldown")
+}
+
+// An open breaker says "wait", but waiting does not bring a password. The
+// first row of BREAKER-13 comes first, unless a TGT is held.
+func TestOpenBreakerNamesMissingPassword(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		held          bool
+		status        int
+	}{
+		{"good", "password", false, 503}, {"gone", "", false, 500}, {"empty", "\n", false, 500}, {"gone beside a TGT", "", true, 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := t.TempDir() + "/password"
+			if tc.content != "" {
+				file = writePasswordFile(t, tc.content, 0o600)
+			}
+			p := &Gokrb5TokenProvider{passwordFile: file}
+			defer func() { _ = p.Close() }()
+			p.guard.openUntil = time.Now().Add(time.Minute)
+			if tc.held {
+				p.tgt = &heldTicket{part: messages.EncKDCRepPart{EndTime: time.Now().Add(time.Hour)}}
+			}
+			_, err := p.grant(t.Context(), nil)
+			if err == nil {
+				t.Fatal("a token during the cooldown")
+			}
+			pe := tokenErrorToProxyError(err)
+			if pe.statusCode != tc.status || pe.retryAt.IsZero() != (tc.status == 500) {
+				t.Fatalf("status %d, retry at %v, want %d", pe.statusCode, pe.retryAt, tc.status)
+			}
+			if p.guard.failures != 0 || !p.guard.openUntil.After(time.Now()) {
+				t.Fatal("the refusal changed the breaker")
+			}
+		})
 	}
 }
 

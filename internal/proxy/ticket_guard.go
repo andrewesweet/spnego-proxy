@@ -311,16 +311,21 @@ func (p *Gokrb5TokenProvider) admit(ctx context.Context, a *ticketAttempt) error
 	now := p.now()
 	open := now.Before(p.guard.openUntil)
 	if open || a.spent && a.tgt == nil {
-		if open && (a.tgt != nil || !p.passwordRejected) {
+		if a.tgt != nil {
 			defer p.mu.Unlock()
 			return p.refusal(now, false, nil)
 		}
 		// Login is already blocked. A missing or rejected password
 		// takes precedence, but only check a readily available value.
+		wait := open && !p.passwordRejected
 		p.mu.Unlock()
 		quick, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
 		defer cancel()
 		clear(p.passwordFor(quick, a))
+		if wait && quick.Err() != nil {
+			// A slow file may still hold a good value, so waiting can help.
+			a.missing = false
+		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		return p.refusal(p.now(), a.missing || a.marked, nil)
