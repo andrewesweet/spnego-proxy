@@ -172,12 +172,14 @@ mod tests {
         let listener = || TcpListener::bind("127.0.0.1:0").unwrap();
         let high = listener();
         let low = listener();
+        let other = listener();
         let unavailable = listener();
         let port = |s: &TcpListener| s.local_addr().unwrap().port();
         let records = [
             srv(30, 100, port(&low), TARGET),
             srv(20, 1, port(&high), TARGET),
             srv(10, 1, port(&unavailable), TARGET),
+            srv(30, 5, port(&other), TARGET),
         ];
         drop(unavailable);
         let dns = std::thread::spawn(move || {
@@ -208,8 +210,13 @@ mod tests {
         );
         dns.join().unwrap();
         kdc.join().unwrap();
-        low.set_nonblocking(true).unwrap();
-        assert_eq!(low.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        for unused in [low, other] {
+            unused.set_nonblocking(true).unwrap();
+            assert_eq!(
+                unused.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
     }
 
     #[test]
@@ -237,10 +244,27 @@ mod tests {
             Duration::from_millis(150),
         );
         assert!(matches!(result, Err(LoginError::Failed(ref s)) if s == "KDC timeout"));
-        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(
+            (Duration::from_millis(140)..Duration::from_millis(500)).contains(&start.elapsed())
+        );
         let mut packet = [0; 1024];
         socket.recv_from(&mut packet).unwrap();
         assert!(packet[12..12 + QUERY.len()].eq_ignore_ascii_case(QUERY));
+        // Even the resolver's transport tasks must have stopped by now.
+        assert_quiet(&socket);
+    }
+
+    fn assert_quiet(socket: &UdpSocket) {
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        assert_eq!(
+            socket.peek_from(&mut [0; 1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
     }
 
     #[test]
@@ -248,12 +272,15 @@ mod tests {
         // Isolate KRB5_CONFIG from the process running other tests.
         if let Ok(setting) = std::env::var("PROXY_TEST_DNS_SETTING") {
             let (network, socket) = resolver();
-            let context = Context::new().unwrap();
+            let network = Arc::new(network);
+            let context = Context::with_network(Arc::clone(&network)).unwrap();
             let kdcs = context.kdcs(b"EXAMPLE.TEST").unwrap();
+            assert_quiet(&socket);
             if setting == "true" {
-                let dns = std::thread::spawn(move || answer(&socket, QUERY, &[]));
+                let dns = socket.try_clone().unwrap();
+                let reply = std::thread::spawn(move || answer(&dns, QUERY, &[]));
                 assert!(send(&network, kdcs, Duration::from_secs(2)).is_err());
-                dns.join().unwrap();
+                reply.join().unwrap();
             } else {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(1)
@@ -267,12 +294,8 @@ mod tests {
                 } else {
                     assert!(result.is_err());
                 }
-                socket.set_nonblocking(true).unwrap();
-                assert_eq!(
-                    socket.recv_from(&mut [0; 1]).unwrap_err().kind(),
-                    io::ErrorKind::WouldBlock
-                );
             }
+            assert_quiet(&socket);
             return;
         }
         let kdc = TcpListener::bind("127.0.0.1:0").unwrap();

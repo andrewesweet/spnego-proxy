@@ -161,6 +161,15 @@
       "expect": [
         "test end_to_end_fields_are_neither_invented_nor_changed ... ok"
       ]
+    },
+    "FEAT-RULE-49": {
+      "run": "cargo test --locked --lib -- --exact auth::krb5::discovery::tests::profile_controls_srv_and_listed_kdc_wins auth::krb5::discovery::tests::silent_resolver_ends_at_the_attempt_deadline auth::krb5::discovery::tests::srv_root_or_empty_answer_finds_no_kdc auth::krb5::discovery::tests::srv_uses_lowest_reachable_priority_and_advertised_port",
+      "expect": [
+        "test auth::krb5::discovery::tests::profile_controls_srv_and_listed_kdc_wins ... ok",
+        "test auth::krb5::discovery::tests::silent_resolver_ends_at_the_attempt_deadline ... ok",
+        "test auth::krb5::discovery::tests::srv_root_or_empty_answer_finds_no_kdc ... ok",
+        "test auth::krb5::discovery::tests::srv_uses_lowest_reachable_priority_and_advertised_port ... ok"
+      ]
     }
   }
 }
