@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -130,7 +131,7 @@ func TestTunnelTLS12EndWithBlockedUploadReachesClient(t *testing.T) {
 // timeout ends a silent upstream wait with 504 http_response_timeout.
 func TestTunnelSetupTimeoutSilentUpstream(t *testing.T) {
 	const setupTimeout = 200 * time.Millisecond
-	const body = "spnego-proxy error: http_response_timeout\n\nThe proxy timed out waiting for a response.\n\nSuggested action: Retry the request. If the server is known to be slow to answer, raise -response-timeout.\n"
+	const body = "spnego-proxy error: http_response_timeout\n\nTunnel setup timed out while waiting for the CONNECT response.\n\nSuggested action: Retry the request. If setup needs longer, raise -tunnel-setup-timeout.\n"
 
 	serverAddr, events := startProbeTCPServer(t, nil)
 	cfg := defaultTestConfig(serverAddr, &stubTokenProvider{token: "test-token"})
@@ -277,5 +278,29 @@ func TestTunnelTimeoutDiscardsHeldBytesBeforeDrain(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 		_ = upstream.Close()
 		t.Fatal("held byte was still waiting for room during the final drain")
+	}
+}
+
+func TestSetupTimeoutNamesStep(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	for kind, step := range map[string]string{
+		"proxy_internal_error":     "obtaining a token",
+		"dns_timeout":              "looking up a name",
+		"connection_timeout":       "connecting or negotiating TLS",
+		"connection_write_timeout": "sending CONNECT",
+		"http_response_timeout":    "waiting for the CONNECT response",
+	} {
+		t.Run(kind, func(t *testing.T) {
+			conn := &recordingConn{}
+			s := ClientSession{conn: conn}
+			s.setupTimeout(ctx, &http.Request{Method: http.MethodConnect}, kind)
+			raw := strings.Join(conn.writes, "")
+			for _, want := range []string{"HTTP/1.1 504", "error=" + kind, "-tunnel-setup-timeout", step} {
+				if !strings.Contains(raw, want) || strings.Contains(raw, "-response-timeout") {
+					t.Errorf("setup error missing %q or names the wrong flag: %s", want, raw)
+				}
+			}
+		})
 	}
 }

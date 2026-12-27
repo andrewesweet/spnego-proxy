@@ -55,7 +55,10 @@ func dialDirect(host string, timeout time.Duration) (net.Conn, string, error) {
 // handleDialError logs and responds to a failed dial attempt. An empty path
 // identifies an upstream dial; direct dials use "HTTP" or "CONNECT".
 func (s *ClientSession) handleDialError(req *http.Request, err error, target, path string) {
-	pe := dialError(err, target)
+	s.reportDialError(req, err, target, path, dialError(err, target))
+}
+
+func (s *ClientSession) reportDialError(req *http.Request, err error, target, path string, pe *proxyError) {
 	message := "noproxy direct dial failed"
 	if pe.statusCode == http.StatusGatewayTimeout {
 		message = "noproxy direct dial timeout"

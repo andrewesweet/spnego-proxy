@@ -85,7 +85,11 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 		}
 		if err != nil {
 			if life.Err() == nil {
-				s.handleDialError(req, err, target, path)
+				pe := dialError(err, target)
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) && pe.statusCode == http.StatusGatewayTimeout {
+					pe = setupTimeoutError(pe.errorType)
+				}
+				s.reportDialError(req, err, target, path, pe)
 			}
 			return
 		}
@@ -181,7 +185,7 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 
 func (s *ClientSession) setupTimeout(ctx context.Context, req *http.Request, kind string) {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		writeHTTPError(s.conn, req, typedError(errResponseWaitExpired, kind))
+		writeHTTPError(s.conn, req, setupTimeoutError(kind))
 	}
 }
 
