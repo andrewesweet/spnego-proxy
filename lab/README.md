@@ -33,6 +33,15 @@ GOTOOLCHAIN=go1.26.0 go version
 A contestant is one file, `contestants/<name>.json`. Every contestant accepts the flags of the
 Go binary. Contestants never import lab code, and the lab never imports theirs.
 
+## Checking the CPU handicap
+
+`lab selftest -only compare` sizes the extra work for +25% and +60% from the baseline.
+Before comparing the builds, it sends four S1 GETs on one connection through each patched proxy.
+Each GET must produce the expected result of the CPU loop. If the loop only runs on the first
+request, the check reports `handicap count 1 for 4 S1 requests on one connection` and stops the
+comparison. A missing loop, an extra result or a wrong result also fails the check.
+Only this check enables `LAB_CHECK_HANDICAP`. The timed runs turn it off.
+
 ## Load scenarios
 
 The first set is chosen by default. S3, S6 and S7 are off by default and selected with

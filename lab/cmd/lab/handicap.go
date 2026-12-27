@@ -53,7 +53,7 @@ func affinity(call uintptr, mask *[16]uint64) error {
 	return nil
 }
 
-func burn(rounds int) {
+func burn(rounds int) uint64 {
 	burn := uint64(0x9e3779b97f4a7c15)
 	for range rounds {
 		burn = burn*6364136223846793005 + 1442695040888963407
@@ -62,6 +62,7 @@ func burn(rounds int) {
 	if burn == 0xdeadbeefdeadbeef {
 		panic("handicap burn")
 	}
+	return burn
 }
 
 // medianMetric is the median over a scenario's usable rows.
@@ -81,12 +82,15 @@ func medianMetric(rows []bench.Row, scenario, metric string) (float64, error) {
 
 // sizedHandicap writes the patch with a loop long enough to add pct per cent
 // to a request that costs cpuPer1k seconds per thousand.
-func sizedHandicap(patch, dir string, pct int, cpuPer1k, secondsPerRound float64) (string, error) {
+func sizedHandicap(patch, dir string, pct int, cpuPer1k, secondsPerRound float64) (string, int, error) {
 	tmpl, err := os.ReadFile(patch)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	rounds := int(math.Round(float64(pct) / 100 * cpuPer1k / 1000 / secondsPerRound))
+	if rounds < 1 {
+		return "", 0, fmt.Errorf("calibration gave %d burn rounds for +%d%%", rounds, pct)
+	}
 	out := filepath.Join(dir, fmt.Sprintf("cpu-%d.patch", pct))
-	return out, os.WriteFile(out, bytes.ReplaceAll(tmpl, []byte("HANDICAP_ROUNDS"), []byte(strconv.Itoa(rounds))), 0o644)
+	return out, rounds, os.WriteFile(out, bytes.ReplaceAll(tmpl, []byte("HANDICAP_ROUNDS"), []byte(strconv.Itoa(rounds))), 0o644)
 }
