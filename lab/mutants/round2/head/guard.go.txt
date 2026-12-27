@@ -5,6 +5,7 @@ package proxy
 import (
 	"bytes"
 	"errors"
+	"net"
 	"net/http"
 	"runtime"
 	"time"
@@ -14,7 +15,7 @@ var headFault string
 
 func (s *ClientSession) trialHead() bool {
 	if headFault == "early-idle" {
-		_ = s.conn.SetReadDeadline(time.Now().Add(650 * time.Millisecond))
+		_ = s.conn.SetReadDeadline(time.Now().Add(900 * time.Millisecond))
 	}
 	if headFault == "late-partial" {
 		_ = s.conn.SetReadDeadline(time.Now().Add(3500 * time.Millisecond))
@@ -22,6 +23,9 @@ func (s *ClientSession) trialHead() bool {
 	limit := 1 << 20
 	if headFault == "large" {
 		limit *= 2
+	}
+	if headFault == "edge" {
+		limit--
 	}
 	if headFault == "small" {
 		limit /= 2
@@ -59,6 +63,12 @@ func (s *ClientSession) trialHead() bool {
 			return refuse(414)
 		}
 		if len(b) == limit {
+			if connect && headFault == "contact" {
+				// A failed dial must not fake detection by crashing the control.
+				if extra, err := net.DialTimeout("tcp", s.cfg.Upstream, time.Second); err == nil {
+					_ = extra.Close()
+				}
+			}
 			if start == 0 {
 				return refuse(414)
 			}

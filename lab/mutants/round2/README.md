@@ -14,12 +14,12 @@ control. It must pass every case in that group.
 
 ## Measurements
 
-The trials on a shared Linux host gave 514 expected verdicts, 292 passes
-and 222 failures. Each control passed all its cases.
+The trials on a shared Linux host gave 517 expected verdicts, 292 passes
+and 225 failures. Each control passed all its cases.
 
 | Group | Cases | What the cases caught |
 | --- | ---: | --- |
-| Head | 13 | Twice and half the budget, a CONNECT exemption, a separate 8 KiB request line limit, 8 MiB of extra storage per client, silent partial timeouts, an answer on an idle connection, both framing fields, bare LF and a missing response log |
+| Head | 13 | Twice and half the budget, one byte below it, a CONNECT exemption, a dial without a request, a separate 8 KiB request line limit, 8 MiB of extra storage per client, silent partial timeouts, an answer on an idle connection, both framing fields, bare LF and a missing response log |
 | Direct | 9 | The upstream text on five direct failures. Four checks keep the upstream text on the upstream route. |
 | Reroute | 5 | Rejecting a sequential or pipelined CONNECT to the same destination, dropping a change to the upstream, allowing a forbidden port or a portless target |
 | Via | 27 | The HTTP prefix in all 27 cases. A fixed 1.1 failed four and a fixed 1.0 failed 25. |
@@ -42,10 +42,18 @@ A preceding empty CRLF is outside the budget. A complete HEAD with both
 framing fields exposed a body in the control's own 400. The revised
 scanner remembers HEAD and the case rejects a body on that response.
 
+Both exact-size cases passed at 1 MiB and caught a control whose
+budget was one octet smaller. The later CONNECT case used to miss
+a second upstream connection that sent no bytes. It now compares
+the connection count before and after the refused CONNECT as well
+as checking that only the preceding GET arrived.
+
 The old timeout checks passed a silent close at 650 ms with a 1 s limit
-and a partial-head response at 3.5 s with a 2 s limit. The first now
-requires silence and an open socket for 800 ms. The second uses the
-same 1.8 to 2.8 s observation window as a later partial request.
+and a partial-head response at 3.5 s with a 2 s limit. An 800 ms silence
+check still missed a close at 900 ms. The client now measures to EOF
+from just before dial and rejects any observed end before 1 s. The
+second case uses the same 1.8 to 2.8 s observation window as a later
+partial request.
 
 The first memory check sometimes passed a proxy that reserved its
 buffers at accept, before the first sample. The revised check samples

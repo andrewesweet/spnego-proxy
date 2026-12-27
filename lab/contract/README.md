@@ -33,6 +33,10 @@ HTTP body), `expect_raw` (`until`/`n`/`eof` + exact `text`/`base64`; `until` alo
 `read_exact`, `read_until_eof`, `half_close`, `close`, `wait`, `expect_closed`,
 `expect_no_data`.
 
+For a silent first connection, set `min_elapsed_ms` on `expect_closed`
+to require the socket to last at least that long from the start of the
+client dial. The step fails on any answer byte or an early end.
+
 On an `expect` step, `"probe_reuse": true` checks that a local error
 did not announce closure, then sends OPTIONS with Max-Forwards zero
 and a close option on the same connection. It requires the local

@@ -63,6 +63,8 @@ def head():
     tests = {
         "large": {"limits-2-large-heads"},
         "connect": {"limits-2-later-connect"},
+        "contact": {"limits-2-later-connect"},
+        "edge": {"limits-2-head-memory", "limits-2-long-target"},
         "target": {"limits-2-long-target"},
         "small": {"limits-2-head-memory"},
         "memory": {"limits-2-head-memory"},

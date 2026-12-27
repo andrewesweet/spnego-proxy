@@ -285,10 +285,20 @@ func runLaterLargeConnect(ctx context.Context, cc *CaseContext) error {
 	if m.StatusCode != 200 {
 		return fmt.Errorf("first GET: want 200, got %d", m.StatusCode)
 	}
+	// TUNNEL-4 forbids even a dial caused by a refused CONNECT.
+	// Exclude connections already made for the preceding GET.
+	before := up.Connections()
 	const prefix = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nX-Large: "
 	head := prefix + strings.Repeat("x", headLimit+headSlack+1-len(prefix)-4) + "\r\n\r\n"
 	if err := (headRefusal{request: head, status: 431}).exchange(c, br); err != nil {
 		return err
+	}
+	// The accept loop can still be catching up when the client sees EOF.
+	if err := sleepCtx(ctx, vectorRefusalWindow); err != nil {
+		return err
+	}
+	if n := up.Connections(); n != before {
+		return fmt.Errorf("upstream connections increased from %d to %d on a refused CONNECT", before, n)
 	}
 	if got := up.Requests(); len(got) != 1 || got[0].Method != "GET" {
 		return errors.New("only the first GET should have reached the upstream")
@@ -297,7 +307,7 @@ func runLaterLargeConnect(ctx context.Context, cc *CaseContext) error {
 }
 
 func init() {
-	registerCoded(CodedCase{ID: "limits-2-later-connect", Catalogue: "FEAT-LIMITS-2", Catches: "exempts a later request or CONNECT from the head budget", Run: runLaterLargeConnect})
+	registerCoded(CodedCase{ID: "limits-2-later-connect", Catalogue: "FEAT-LIMITS-2", Catches: "exempts a later CONNECT from the head budget or contacts the upstream before refusing it", Run: runLaterLargeConnect})
 	registerCoded(CodedCase{ID: "limits-2-long-target", Catalogue: "FEAT-LIMITS-2", Catches: "imposes a separate request target limit within the head budget", Run: runLargeTarget})
 	registerCoded(CodedCase{ID: "limits-2-large-heads", Catalogue: "FEAT-LIMITS-2", Catches: "waits for the end or accepts an excessive request line, field or aggregate", Run: runLargeHeads})
 	registerCoded(CodedCase{ID: "limits-2-head-memory", Catalogue: "FEAT-LIMITS-2", Catches: "holds excessive memory for unfinished heads or loses a field at 1 MiB", Run: runHeadMemory})

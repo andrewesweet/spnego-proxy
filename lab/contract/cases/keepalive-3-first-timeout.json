@@ -1,7 +1,7 @@
 {
   "id": "keepalive-3-first-timeout",
   "catalogue": "FEAT-KEEPALIVE-3",
-  "catches": "answers a silent first client or does not close after the read timeout",
+  "catches": "answers a silent first client, closes before the read timeout or fails to close",
   "flags": [
     "-read-timeout",
     "1s"
@@ -9,11 +9,8 @@
   "upstream": [],
   "client": [
     {
-      "op": "expect_no_data",
-      "wait_ms": 800
-    },
-    {
-      "op": "expect_closed"
+      "op": "expect_closed",
+      "min_elapsed_ms": 1000
     }
   ]
 }
