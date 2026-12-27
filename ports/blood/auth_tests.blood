@@ -607,20 +607,66 @@ test "clock steps" {
     }
 }
 
-test "times of authenticators stay unique when old stretches merge" {
+test "a corrected clock is followed into seconds that already have tokens" {
     let s = Stamps {}
-    // Every other second is taken, from the last to the first.
-    for n in 0..200 {
-        let at = (1000 - 2 * n.to_i64()) * 1_000_000
-        assert s.next(at) == at && s.reserve(at, at + 10)
-        assert s.used.len() <= STRETCHES
-        assert !s.reserve(at + 10, at + 20) && !s.reserve(at - 5, at)
+    let start: i64 = 5000 * 1_000_000
+    let taken: Vec<i64> = []
+    // Two tokens in each second for an hour, and then the clock goes back by
+    // 100 seconds, by 40 minutes and by most of a second.
+    for n in 0..7200 {
+        let wall = start + n.to_i64() * 500_000
+        assert s.next(wall) == wall && s.reserve(wall, wall + 90)
     }
-    for n in 0..200 {
-        let at = (1000 - 2 * n.to_i64()) * 1_000_000
+    let steps: Vec<i64> = [100 * 1_000_000, 2400 * 1_000_000, 750_000]
+    for back in steps {
+        let wall: i64 = start + 3600 * 1_000_000 - back
+        for _ in 0..50 {
+            let at = s.next(wall)
+            assert at >= wall && at < wall + 1_000_000
+            assert at % 500_000 > 90
+            for t in taken {
+                assert at > t + 90 || at + 90 < t
+            }
+            assert s.reserve(at, at + 90)
+            taken.push(at)
+        }
+    }
+}
+
+test "times of authenticators stay unique when old seconds are forgotten" {
+    let s = Stamps {}
+    // Every third second for longer than the window, and one far ahead.
+    let far: i64 = 9_000_000 * 1_000_000
+    assert s.reserve(far + 5, far + 10)
+    for n in 0..3 * WINDOW {
+        let at = (1000 + 3 * n.to_i64()) * 1_000_000
+        assert s.next(at) == at && s.reserve(at, at + 10)
+        assert s.forgotten.len() <= STRETCHES
+    }
+    for n in 0..3 * WINDOW {
+        let at = (1000 + 3 * n.to_i64()) * 1_000_000
         assert s.next(at) > at + 10
     }
-    assert !s.reserve(5, 4)
+    assert s.next(far + 5) > far + 10
+    // A token that runs into the next second takes both, and fails if that
+    // one has a token. The next choice is after it.
+    let edge: i64 = 20_000_000 * 1_000_000
+    assert s.reserve(edge - 5, edge + 5) && s.next(edge) == edge + 6 && s.next(edge - 9) == edge + 6
+    assert s.reserve(edge + 1_000_000, edge + 1_000_009)
+    assert !s.reserve(edge + 999_990, edge + 1_000_002)
+    assert s.next(edge + 999_990) == edge + 1_000_010
+    assert !s.reserve(edge, edge + 7) && !s.reserve(5, 4)
+}
+
+test "a service ticket that ends while its answer waits makes no token" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Kdc.Scripted, Log.Live(false) } {
+        let g = guard_of("", 3)
+        let _ = g.token()?
+        std.sys.Clock.Test.advance(seconds(6 * KDC_HOUR))
+        assert (try g.issue()) is .Err(.Temporary(_))
+        assert KdcScript.seen().tokens == 1
+        g.close()?
+    }
 }
 
 test "unusable service key" {

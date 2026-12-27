@@ -313,6 +313,8 @@ fn Session.awaits_server(s: Session) -> bool {
         // After the whole answer only the rest of the upload can be late.
         return !s.fully_answered() || s.server.waiting() > 0
     }
+    // Part of a head: the rest must come, whatever the upload does.
+    if !s.server.rx.is_empty() { return true }
     s.server.waiting() == 0 && (s.upload.done || s.upload.stopped || (s.upload.untouched() && s.expects_continue() && !s.invited))
 }
 

@@ -170,12 +170,22 @@ static void skew(int login, int offset) {
 }
 
 /* Replace the session key of a service grant that is otherwise good. */
-static enum { WHOLE, SHORT, UNKNOWN } key;
+static enum { WHOLE, SHORT, UNKNOWN, HUGE_TICKET } key;
 krb5_error_code __real_krb5_tkt_creds_get_creds(krb5_context, krb5_tkt_creds_context, krb5_creds *);
 krb5_error_code __wrap_krb5_tkt_creds_get_creds(krb5_context ctx, krb5_tkt_creds_context c, krb5_creds *out) {
     krb5_error_code rc = __real_krb5_tkt_creds_get_creds(ctx, c, out);
     if (!rc && key == SHORT) out->keyblock.length = 1;
     if (!rc && key == UNKNOWN) out->keyblock.enctype = ENCTYPE_UNKNOWN;
+    return rc;
+}
+
+/* A ticket too large for the token buffer, of which only the size counts. */
+krb5_error_code __real_krb5_mk_req_extended(krb5_context, krb5_auth_context *, krb5_flags,
+                                            krb5_data *, krb5_creds *, krb5_data *);
+krb5_error_code __wrap_krb5_mk_req_extended(krb5_context ctx, krb5_auth_context *auth, krb5_flags flags,
+                                            krb5_data *in, krb5_creds *creds, krb5_data *out) {
+    krb5_error_code rc = __real_krb5_mk_req_extended(ctx, auth, flags, in, creds, out);
+    if (!rc && key == HUGE_TICKET) out->length = TOKEN_ROOM - 40;
     return rc;
 }
 
@@ -212,6 +222,8 @@ static void service_keys(void) {
     assert(proxy_krb_service(h, "HTTP/localhost", budget, &s, times, err, sizeof err) == KRB5_CRYPTO_INTERNAL && !s);
     key = UNKNOWN;
     assert(proxy_krb_service(h, "HTTP/localhost", budget, &s, times, err, sizeof err) == KRB5_BAD_ENCTYPE && !s);
+    key = HUGE_TICKET;
+    assert(proxy_krb_service(h, "HTTP/localhost", budget, &s, times, err, sizeof err) == KRB5KRB_ERR_FIELD_TOOLONG && !s);
     key = WHOLE;
     assert(!proxy_krb_service(h, "HTTP/localhost", budget, &s, times, err, sizeof err) && s);
     puts("PASS service key: unusable grants are refused and the next one works");

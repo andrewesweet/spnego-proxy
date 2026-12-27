@@ -489,6 +489,11 @@ int32_t proxy_krb_login(uint64_t handle, const uint8_t *password, size_t length,
 
 static int ap_req(ticket *t, krb5_data *req);
 
+/* The caller's buffer for a token, and a bound on what goes around the
+ * AP-REQ. TOKEN_ROOM is the same in krb5.blood. */
+#define TOKEN_ROOM 65536
+#define TOKEN_WRAP 96
+
 /* The cache holds just the TGT. A different context owns the service
  * ticket, so the token task can use it while this task gets another. */
 int32_t proxy_krb_service(uint64_t handle, const char *spn, uint64_t budget,
@@ -520,6 +525,7 @@ int32_t proxy_krb_service(uint64_t handle, const char *spn, uint64_t budget,
      * ends. The trial stays here and needs no unique time. */
     krb5_data trial = {0};
     if (!rc) rc = ap_req(s, &trial);
+    if (!rc && trial.length > TOKEN_ROOM - TOKEN_WRAP) rc = KRB5KRB_ERR_FIELD_TOOLONG;
     if (s) krb5_free_data_contents(s->ctx, &trial);
     free(t->discovered);
     t->discovered = NULL;
@@ -589,9 +595,8 @@ int64_t proxy_krb_token(uint64_t handle, int64_t first, int64_t *last,
     if (!t->creds || krb5_set_real_time(t->ctx, (krb5_timestamp)(first / 1000000),
                                         (krb5_int32)(first % 1000000))) goto done;
     if (!ap_req(t, &req)) {
-        size_t len = sizeof ap_req_start - 1 + req.length;
         *last = clock_usec(t->ctx);
-        if (*last >= first && len + (sizeof mechs - 1) + 64 <= out_cap) {
+        if (*last >= first && (size_t)req.length + TOKEN_WRAP <= out_cap) {
             uint8_t *end = out + out_cap, *p = end - req.length;
             memcpy(p, req.data, req.length);
             memcpy(p -= sizeof ap_req_start - 1, ap_req_start, sizeof ap_req_start - 1);

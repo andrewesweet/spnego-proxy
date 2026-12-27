@@ -207,6 +207,22 @@ test "the rest of an upload that nobody takes does not hold up the end" {
     }
 }
 
+test "a response head that stops halfway runs into the timeout during a blocked upload" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let s = client_says("${UPLOAD_HEAD}Content-Length: 900\r\n\r\nabc")
+        forward(mut s, cfg)
+        assert s.drive(cfg, false, 0) is .Nothing
+        s.touch(3)
+        assert s.server.waiting() > 0 && s.deadline(cfg) is .None
+        s.server.rx.push_str("HTTP/1.1 413 Content")
+        assert s.drive(cfg, false, 3) is .Nothing
+        assert s.deadline(cfg) is .Some(at) && at == 3 + cfg.response_timeout
+        assert s.expire(3 + cfg.response_timeout) is .Nothing
+        assert drain(mut s.client).starts_with("HTTP/1.1 504 ") && s.phase is .Closing
+    }
+}
+
 test "an early error ends the upload at once and is passed on whole" {
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
         let cfg = test_config("")
