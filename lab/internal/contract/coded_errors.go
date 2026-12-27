@@ -206,6 +206,7 @@ func runD6PayloadGating(ctx context.Context, cc *CaseContext) error {
 		err   error
 	}
 	done := make(chan result, 1)
+	_ = ln.(*net.TCPListener).SetDeadline(time.Now().Add(15 * time.Second)) // a proxy may never connect
 	go func() {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -302,6 +303,7 @@ func runD6PayloadGating(ctx context.Context, cc *CaseContext) error {
 		err   error
 	}
 	refDone := make(chan refusalResult, 1)
+	_ = ln403.(*net.TCPListener).SetDeadline(time.Now().Add(15 * time.Second))
 	go func() {
 		conn, err := ln403.Accept()
 		if err != nil {

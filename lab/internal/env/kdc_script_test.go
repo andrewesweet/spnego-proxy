@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -288,5 +289,34 @@ func TestScriptedKDCCloseClosesAcceptedSockets(t *testing.T) {
 	var b [1]byte
 	if _, err := c.Read(b[:]); err == nil {
 		t.Fatal("accepted socket stayed open after Close")
+	}
+}
+
+// TestRelayClosesEveryConnection closes a relay while clients connect. A
+// connection that is accepted after Close has swept must not stay open.
+func TestRelayClosesEveryConnection(t *testing.T) {
+	for range 50 {
+		relay, err := startKDCProxy("127.0.0.1:1", "TEST.LOCAL", 0, KDCProxyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", relay.Port()), time.Second)
+				if err != nil {
+					return // it came after the end of the listener
+				}
+				defer c.Close()
+				_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+				if _, err := c.Read(make([]byte, 1)); err != nil && err != io.EOF {
+					if ne, ok := err.(net.Error); ok && ne.Timeout() {
+						t.Error("a connection stayed open after Close")
+					}
+				}
+			})
+		}
+		relay.Close()
+		wg.Wait()
 	}
 }

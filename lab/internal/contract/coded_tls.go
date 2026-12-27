@@ -59,7 +59,7 @@ func newTLSFixtures(k ...*env.KDC) (*tlsFixtures, error) {
 	}
 	dir, err := os.MkdirTemp(parent, "tls-")
 	if err != nil {
-		return nil, err
+		return nil, notMeasured("make the TLS fixtures: %w", err)
 	}
 	if parent == "" {
 		tlsFallbackMu.Lock()
@@ -68,7 +68,7 @@ func newTLSFixtures(k ...*env.KDC) (*tlsFixtures, error) {
 	}
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return nil, err
+		return nil, notMeasured("make the TLS fixtures: %w", err)
 	}
 	caTmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
@@ -81,11 +81,11 @@ func newTLSFixtures(k ...*env.KDC) (*tlsFixtures, error) {
 	}
 	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
 	if err != nil {
-		return nil, err
+		return nil, notMeasured("make the TLS fixtures: %w", err)
 	}
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
 	if err := os.WriteFile(filepath.Join(dir, "ca.pem"), caPEM, 0o600); err != nil {
-		return nil, err
+		return nil, notMeasured("make the TLS fixtures: %w", err)
 	}
 	makeLeaf := func(serial int64, dns []string, ips []net.IP) (tls.Certificate, error) {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -116,11 +116,11 @@ func newTLSFixtures(k ...*env.KDC) (*tlsFixtures, error) {
 	}
 	good, err := makeLeaf(2, []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
 	if err != nil {
-		return nil, err
+		return nil, notMeasured("make the TLS fixtures: %w", err)
 	}
 	bad, err := makeLeaf(3, []string{"wrong.example"}, nil)
 	if err != nil {
-		return nil, err
+		return nil, notMeasured("make the TLS fixtures: %w", err)
 	}
 	return &tlsFixtures{caFile: filepath.Join(dir, "ca.pem"), goodCert: good, badCert: bad}, nil
 }

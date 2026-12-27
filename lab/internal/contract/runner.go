@@ -7,12 +7,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// CaseResult is the verdict of one case (declarative or coded).
+// CaseResult is the verdict of one case (declarative or coded). Error says why
+// it is not PASS. Tries is the number of runs that it took, if more than one.
 type CaseResult struct {
 	ID        string `json:"id"`
 	Catalogue string `json:"catalogue"`
@@ -21,6 +21,7 @@ type CaseResult struct {
 	Verdict   string `json:"verdict"`
 	Error     string `json:"error,omitempty"`
 	Duration  string `json:"duration,omitempty"`
+	Tries     int    `json:"tries,omitempty"`
 }
 
 // CatalogueResult is one line of the contract report.
@@ -172,19 +173,12 @@ func RunConform(ctx context.Context, opts RunOptions) (*RunReport, error) {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
-				results[i] = CaseResult{ID: sp.id, Catalogue: sp.catalogue, Kind: sp.kind, Parallel: sp.parallel, Verdict: "FAIL", Error: ctx.Err().Error()}
+				results[i] = CaseResult{ID: sp.id, Catalogue: sp.catalogue, Kind: sp.kind, Parallel: sp.parallel, Verdict: VerdictNotMeasured, Error: "the run ended before the case started: " + ctx.Err().Error()}
 				return
 			}
 		}
-		t0 := time.Now()
-		caseCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		err := sp.run(caseCtx)
-		cancel()
-		res := CaseResult{ID: sp.id, Catalogue: sp.catalogue, Kind: sp.kind, Parallel: sp.parallel, Verdict: "PASS", Duration: time.Since(t0).Round(time.Millisecond).String()}
-		if err != nil {
-			res.Verdict = "FAIL"
-			res.Error = err.Error()
-		}
+		res := judge(ctx, sp.run)
+		res.ID, res.Catalogue, res.Kind, res.Parallel = sp.id, sp.catalogue, sp.kind, sp.parallel
 		results[i] = res
 	}
 	// Parallel-safe cases first.
@@ -237,19 +231,24 @@ func RunConform(ctx context.Context, opts RunOptions) (*RunReport, error) {
 			cr.CaseIDs = append(cr.CaseIDs, c.ID)
 		}
 		if len(cases) == 0 {
-			cr.Verdict = "NOT-COVERED"
+			cr.Verdict = VerdictNotCovered
 		} else {
-			cr.Verdict = "PASS"
-			var fails []string
+			cr.Verdict = VerdictPass
+			var words []string
 			for _, c := range cases {
-				if c.Verdict != "PASS" {
-					fails = append(fails, fmt.Sprintf("%s: %s", c.ID, c.Error))
+				if c.Verdict == VerdictPass {
+					continue
 				}
+				if cr.Verdict != VerdictFail {
+					cr.Verdict = c.Verdict
+				}
+				word := c.ID + ": "
+				if c.Verdict == VerdictNotMeasured {
+					word += "not measured: "
+				}
+				words = append(words, word+c.Error)
 			}
-			if len(fails) > 0 {
-				cr.Verdict = "FAIL"
-				cr.Failure = strings.Join(fails, " | ")
-			}
+			cr.Failure = strings.Join(words, " | ")
 		}
 		report.Results = append(report.Results, cr)
 	}
@@ -285,18 +284,20 @@ func computeTotals(results []CatalogueResult) Totals {
 }
 
 // ExitCode returns 3 when a P0 wire id has no case, 1 when a P0 wire id
-// fails, and 0 otherwise.
+// fails, 4 when an id of any priority was not measured, and 0 otherwise.
 func (r *RunReport) ExitCode() int {
 	missingP0Wire := false
 	failedP0Wire := false
+	notMeasured := false
 	for _, res := range r.Results {
+		notMeasured = notMeasured || res.Verdict == VerdictNotMeasured
 		if res.Priority != "P0" || res.Gate != "wire" {
 			continue
 		}
 		switch res.Verdict {
-		case "NOT-COVERED":
+		case VerdictNotCovered:
 			missingP0Wire = true
-		case "FAIL":
+		case VerdictFail:
 			failedP0Wire = true
 		}
 	}
@@ -306,6 +307,9 @@ func (r *RunReport) ExitCode() int {
 	if failedP0Wire {
 		return 1
 	}
+	if notMeasured {
+		return ExitNotMeasured
+	}
 	return 0
 }
 
@@ -313,15 +317,15 @@ func (r *RunReport) ExitCode() int {
 func FormatReport(r *RunReport) string {
 	var b strings.Builder
 	for _, res := range r.Results {
-		line := fmt.Sprintf("%-22s %-4s %-6s %-11s", res.ID, res.Priority, res.Gate, res.Verdict)
+		line := fmt.Sprintf("%-22s %-4s %-6s %-12s", res.ID, res.Priority, res.Gate, res.Verdict)
 		switch res.Verdict {
-		case "FAIL":
+		case VerdictFail, VerdictNotMeasured:
 			fail := strings.ReplaceAll(res.Failure, "\n", " | ")
 			if len(fail) > 1600 {
 				fail = fail[:1600] + "..."
 			}
 			line += " " + fail
-		case "NOT-COVERED":
+		case VerdictNotCovered:
 			line += " (no case)"
 		}
 		b.WriteString(line + "\n")

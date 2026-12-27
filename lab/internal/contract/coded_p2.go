@@ -1015,6 +1015,12 @@ func runLog7(ctx context.Context, cc *CaseContext) error {
 		_ = p.Stop()
 		return err
 	}
+	// The proxies write their first line before they handle signals, and serve
+	// after that. So an answer shows that the signal starts the drain.
+	if _, err := sendRequestAndRead(p.Addr, testGET); err != nil {
+		_ = p.Stop()
+		return fmt.Errorf("a request before the signal: %w", err)
+	}
 	if err := p.Signal(syscall.SIGTERM); err != nil {
 		_ = p.Stop()
 		return err

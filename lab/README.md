@@ -12,6 +12,7 @@ go run ./cmd/lab bench    -c go,rust,blood -scenarios S1,S1max,S2 -blocks 6
 go run ./cmd/lab bench    -c go -scenarios S3,S6,S7 -blocks 2 -quick
 go run ./cmd/lab build    -c go,rust,blood
 go run ./cmd/lab mutants                   # broken Go builds the contract must catch
+go run ./cmd/lab referee                   # judges the contract cases by a reference proxy
 go run ./cmd/lab selftest [-quick]         # proves the measurements
 go run ./cmd/lab trace    -c go [-area breaker] [-seed N] # generated scenarios against the formal rules
 ```
@@ -19,7 +20,7 @@ go run ./cmd/lab trace    -c go [-area breaker] [-seed N] # generated scenarios 
 Every command but `build` and `upstream` runs in a private network namespace, because this laptop's
 `127.0.0.1` crosses a Hyper-V adapter. Builds inside it cannot download anything: run
 `cargo fetch` or `blood pkg lock` first. `bench -rtt 500us` emulates a LAN inside the namespace. `LAB_NET=host` measures over the host's network instead,
-for comparison only. `LAB_NO_LOCK=1` lets `lab conform`, and nothing else, share the machine. A lab command
+for comparison only. `LAB_NO_LOCK=1` lets `lab conform` and `lab referee`, and nothing else, share the machine. A lab command
 started inside `flock /tmp/spnego-proxy-lab.lock` sees that its caller holds the lock and does not wait.
 
 `lab check -c go` wants the linter and the Go version that CI lints with, fetched once:
@@ -142,8 +143,8 @@ The seed fixes what the lab does, and not how the machine schedules it. A race m
 `cmd/traceref` is a small proxy that keeps all the rules, or breaks one of them with `-fault`. With
 `-variant` it keeps them in another way: it waits for F, for example, because it cannot ask its TCP for
 acknowledgements. The tool must accept each variant without any known difference. A change of the judge
-needs both: a fault that it finds, and all variants accepted. `traceref` knows CONNECT and GET
-only and answers a POST with 400, so it fails the contract case FEAT-RULE-36.
+needs both: a fault that it finds, and all variants accepted. The contract cases are judged by the same
+proxy, with [`lab referee`](#the-referee-of-the-contract-cases).
 [`mutants/trace/RESULTS.md`](mutants/trace/RESULTS.md) says which planted faults the tool found, and
 [`mutants/trace/PORTS.md`](mutants/trace/PORTS.md) lists the faults of the three ports with a seed and a
 scenario for each.
@@ -177,6 +178,43 @@ scenario for each.
 - An agreement counts as read by the proxy when its socket had nothing left before the abort.
 - Not seen: held bytes over TLS, where the kernel's counters include the records; cache mode and steps of
   the clock, which need root; more than one KDC.
+
+## The referee of the contract cases
+
+`lab referee` tests the cases and not a proxy. Each case about a tunnel, a login or the breaker judges
+`cmd/traceref`, which is correct, or correct in another way (`-variant`), or has one planted fault
+(`-fault`). A correct proxy must pass every case. A fault must fail the cases that
+[`contract/referee.json`](contract/referee.json) names for it, and the other cases need not judge it.
+
+```sh
+lab referee                                  # the whole table
+lab referee -only no-drain,udp-copy -v       # these faults and variants, and the right verdicts too
+lab referee -case 'rule-breaker-*' -json F   # these cases, every verdict as JSON
+```
+
+It prints each wrong verdict and a line with the counts.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | every verdict is right |
+| 1 | a case passed a fault that it has to fail, or failed a correct proxy |
+| 2 | the tool failed, or the table does not match the faults and variants of `traceref` |
+| 4 | nothing is wrong, but a case could not be measured three times in a row |
+
+The table has 1,318 verdicts on 107 proxies: 75 cases for the correct proxy and its 14 variants, and 193
+pairs of a fault and a case. On two cores of a machine with other work, and with four more busy
+processes on the same two cores, it took 5 min 24 s and every verdict was right. Most of the time is
+waiting. A quiet machine with four cores has not been measured with this table.
+
+A new or changed case needs a planted fault that it fails. Add the fault to `cmd/traceref` and to the
+table first, and see `lab referee` call the old verdict wrong. A freedom that a rule gives becomes a variant.
+`TestRefereeTable` holds that every fault has a case or a reason under `not_judged`, and that every case has
+a fault.
+
+The table has the coded cases for `FEAT-RULE-*` and the older ones for the login, the breaker and their
+error bodies. It leaves out the declarative cases and those about forwarding, limits, TLS modes and the
+command line, because `traceref` does not have those features. So `tunnel-4-fresh-connect-connection` is
+not judged: it demands a `Via` header.
 
 ## Windows host sampler
 

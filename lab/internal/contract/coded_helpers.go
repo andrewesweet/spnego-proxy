@@ -155,7 +155,7 @@ type RecordingUpstream struct {
 func StartRecordingUpstream() (*RecordingUpstream, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return nil, err
+		return nil, notMeasured("start the upstream: %w", err)
 	}
 	u := &RecordingUpstream{Addr: ln.Addr().String(), ln: ln, closed: make(chan struct{})}
 	u.wg.Go(u.acceptLoop)

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -39,8 +40,12 @@ type KDCProxy struct {
 	proofReqs atomic.Int64
 	renewReqs atomic.Int64
 	dropProof atomic.Bool
+	delay     atomic.Int64
 
 	mu              sync.Mutex
+	closed          bool // no connection is registered any more
+	asked           []kdcExchange
+	lastProof       time.Time
 	conns           map[net.Conn]struct{}
 	asSeen          map[string]bool
 	tgsSeen         map[string]bool
@@ -62,10 +67,16 @@ type KDCProxy struct {
 // Script starts a relay in front of k, rewrites k.Krb5Conf to point at it, and
 // returns the relay. Close it when done.
 func (k *KDC) Script(opts KDCProxyOptions) (*KDCProxy, error) {
+	return k.ScriptOn(0, opts)
+}
+
+// ScriptOn is Script on a port that a closed relay has left, so that a proxy
+// that knows the port meets a KDC again. With 0 the port is free.
+func (k *KDC) ScriptOn(port int, opts KDCProxyOptions) (*KDCProxy, error) {
 	if k == nil || k.port <= 0 {
 		return nil, errors.New("scripted KDC relay needs a started KDC")
 	}
-	p, err := startKDCProxy(fmt.Sprintf("127.0.0.1:%d", k.port), k.Realm, opts)
+	p, err := startKDCProxy(fmt.Sprintf("127.0.0.1:%d", k.port), k.Realm, port, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -76,11 +87,34 @@ func (k *KDC) Script(opts KDCProxyOptions) (*KDCProxy, error) {
 	return p, nil
 }
 
-func startKDCProxy(target, realm string, opts KDCProxyOptions) (*KDCProxy, error) {
+// HoldPort keeps a closed TCP port from everybody else, so that a connection to
+// it is refused. The port is bound, but nobody listens.
+func HoldPort(port int) (release func(), err error) {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	// Old connections of others may still have the port in TIME_WAIT.
+	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
+	// A process that the lab is starting has a copy of the old listener until it
+	// runs its own program.
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		err = syscall.Bind(fd, &syscall.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}})
+		if err == nil {
+			return sync.OnceFunc(func() { _ = syscall.Close(fd) }), nil
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) || time.Now().After(deadline) {
+			_ = syscall.Close(fd)
+			return nil, err
+		}
+	}
+}
+
+func startKDCProxy(target, realm string, want int, opts KDCProxyOptions) (*KDCProxy, error) {
 	var tcp net.Listener
 	var udp net.PacketConn
 	for range 30 {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", want))
 		if err != nil {
 			return nil, err
 		}
@@ -110,9 +144,18 @@ func startKDCProxy(target, realm string, opts KDCProxyOptions) (*KDCProxy, error
 			if err != nil {
 				return
 			}
+			// Close sweeps the connections once. One that is accepted at that
+			// moment must not be registered after the sweep.
 			p.mu.Lock()
-			p.conns[c] = struct{}{}
+			closed := p.closed
+			if !closed {
+				p.conns[c] = struct{}{}
+			}
 			p.mu.Unlock()
+			if closed {
+				_ = c.Close()
+				return
+			}
 			p.wg.Go(func() {
 				defer func() {
 					p.mu.Lock()
@@ -145,8 +188,18 @@ func (p *KDCProxy) Port() int {
 // SetDropProofAnswers switches the behaviour of DropProofAnswers at runtime.
 func (p *KDCProxy) SetDropProofAnswers(on bool) { p.dropProof.Store(on) }
 
+// SetDelay holds each answer of the KDC back for this long.
+func (p *KDCProxy) SetDelay(d time.Duration) { p.delay.Store(int64(d)) }
+
 // ProofRequests is the number of AS requests carrying a proof seen so far.
 func (p *KDCProxy) ProofRequests() int { return int(p.proofReqs.Load()) }
+
+// LastProof is when the last AS request with a proof arrived.
+func (p *KDCProxy) LastProof() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastProof
+}
 
 // RenewRequests is the number of TGS renewal requests seen so far.
 func (p *KDCProxy) RenewRequests() int { return int(p.renewReqs.Load()) }
@@ -198,12 +251,49 @@ func (p *KDCProxy) ServiceGranted() int {
 	return p.serviceGrantCnt
 }
 
+// kdcExchange is one message to the KDC. It has no end while the KDC is silent.
+type kdcExchange struct{ start, end time.Time }
+
+// SlowestAnswer is the longest time that the KDC took for a message that was
+// not answered at the time since. A proxy may give up on a silent KDC after a
+// time that it chooses, so a missing login proves something only if the KDC was
+// quick.
+func (p *KDCProxy) SlowestAnswer(since time.Time) time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var slowest time.Duration
+	for _, x := range p.asked {
+		switch {
+		case x.end.IsZero():
+			slowest = max(slowest, time.Since(x.start))
+		case x.end.After(since):
+			slowest = max(slowest, x.end.Sub(x.start))
+		}
+	}
+	return slowest
+}
+
+// ask passes a message to the KDC and measures the answer.
+func (p *KDCProxy) ask(roundTrip func(target string, req []byte) ([]byte, error), req []byte) ([]byte, error) {
+	p.mu.Lock()
+	n := len(p.asked)
+	p.asked = append(p.asked, kdcExchange{start: time.Now()})
+	p.mu.Unlock()
+	reply, err := roundTrip(p.target, req)
+	time.Sleep(time.Duration(p.delay.Load()))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.asked[n].end = time.Now()
+	return reply, err
+}
+
 // Close stops the relay. It is idempotent.
 func (p *KDCProxy) Close() {
 	p.closeOnce.Do(func() {
 		_ = p.tcp.Close()
 		_ = p.udp.Close()
 		p.mu.Lock()
+		p.closed = true
 		for c := range p.conns {
 			_ = c.Close()
 		}
@@ -254,6 +344,9 @@ func (p *KDCProxy) noteRequest(body []byte, renew, proof bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	key := string(body)
+	if proof {
+		p.lastProof = time.Now()
+	}
 	if proof && !p.proofSeen[key] {
 		p.proofSeen[key] = true
 		p.proofDistinct++
@@ -323,7 +416,7 @@ func (p *KDCProxy) handleTCP(c net.Conn) {
 			}
 			continue
 		}
-		reply, err := kdcRoundTripTCP(p.target, body)
+		reply, err := p.ask(kdcRoundTripTCP, body)
 		if err != nil {
 			return
 		}
@@ -346,7 +439,7 @@ func (p *KDCProxy) handleUDP(pkt []byte, addr net.Addr) {
 		_, _ = p.udp.WriteTo(krbErrorPolicy(p.realm), addr)
 		return
 	}
-	reply, err := kdcRoundTripUDP(p.target, pkt)
+	reply, err := p.ask(kdcRoundTripUDP, pkt)
 	if err != nil {
 		return
 	}

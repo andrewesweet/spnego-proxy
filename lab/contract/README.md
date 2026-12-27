@@ -79,10 +79,26 @@ go run ./cmd/lab conform -c go -id STD-A1,STD-D2 -json report.json
 go run ./cmd/lab conform -c go -bin /path/to/binary
 ```
 
-Each catalogue id gets one verdict line (`PASS`, `FAIL` with a readable diff,
-or `NOT-COVERED`). Exit status is 3 if a P0 wire id has no case, 1 if any P0
-wire id fails, and 0 otherwise. `LAB_NO_LOCK=1` skips the machine-wide flock
+Each catalogue id gets one verdict line: `PASS`, `FAIL` with a readable diff,
+`NOT-MEASURED` with a reason, or `NOT-COVERED`. Exit status is 3 if a P0 wire
+id has no case, 1 if any P0 wire id fails, 4 if none does but any id was not
+measured, and 0 otherwise. `LAB_NO_LOCK=1` skips the machine-wide flock
 for local development only.
 
 `slices.json` gives every required rule to one build slice, `a` to `e`. `-slice c` checks the rules
 of slices `a`, `b` and `c`, for both `conform` and `native`.
+
+## A verdict is about the proxy
+
+A coded case returns `notMeasured(...)` when it cannot say anything about the
+proxy: the stimulus could not be delivered, the evidence is not enough, or the
+rule calls the result Undecided. The runner then runs the case again, at most
+three times in all, and prints `NOT-MEASURED` with the last reason. It does the
+same with a `FAIL` of a run in which the lab itself stood still for more than
+0.4 s, or that did not end within 90 s. After a stall of more than 0.1 s a
+`FAIL` counts only if another run agrees: two of at most three runs decide.
+
+`lab referee` checks the cases themselves. It lets them judge a reference proxy
+that keeps the rules, and the same proxy with planted faults.
+[`referee.json`](referee.json) says which case has to find which fault. See
+[the lab's README](../README.md#the-referee-of-the-contract-cases).

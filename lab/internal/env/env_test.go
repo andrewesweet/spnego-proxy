@@ -266,6 +266,25 @@ func TestGoProxyTokenVerifyAndFlippedByte(t *testing.T) {
 	if _, err := VerifyToken(k, flipped); err == nil {
 		t.Fatal("flipped token was accepted")
 	}
+
+	// The next request has the same ticket and another authenticator.
+	if code, _, _ := proxyGET(t, p.Addr, "http://any/bytes/256?seed=4"); code != 200 {
+		t.Fatalf("second GET status=%d", code)
+	}
+	one, err := InspectToken(k, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := InspectToken(k, waitTokenCount(t, up, 2)[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if one.Ticket == "" || one.Ticket != two.Ticket {
+		t.Fatalf("tickets %q and %q, want the same one", one.Ticket, two.Ticket)
+	}
+	if one.CTime == two.CTime && one.CUSec == two.CUSec {
+		t.Fatalf("both authenticators have the time %s and %d µs", one.CTime, one.CUSec)
+	}
 	waitASReqs(t, k, 2)
 }
 

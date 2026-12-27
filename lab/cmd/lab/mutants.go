@@ -191,7 +191,7 @@ func runMutants(args []string) int {
 	}
 	baseFailed := map[string]bool{}
 	for _, r := range baseReport.Results {
-		if r.Verdict == "FAIL" {
+		if r.Verdict == contract.VerdictFail {
 			baseFailed[r.ID] = true
 		}
 	}
@@ -241,9 +241,12 @@ func runMutants(args []string) int {
 			for _, id := range p.Expected {
 				expected[id] = true
 			}
-			var expectedHits, unexpected []string
+			var expectedHits, unexpected, unmeasured []string
 			for _, r := range report.Results {
-				if r.Verdict != "FAIL" || baseFailed[r.ID] {
+				if r.Verdict == contract.VerdictNotMeasured && expected[r.ID] {
+					unmeasured = append(unmeasured, r.ID)
+				}
+				if r.Verdict != contract.VerdictFail || baseFailed[r.ID] {
 					continue
 				}
 				if expected[r.ID] {
@@ -291,6 +294,9 @@ func runMutants(args []string) int {
 			out.Unexpected = append(out.Unexpected, confirmedUnexpected...)
 			sort.Strings(out.Unexpected)
 			switch {
+			case len(expectedHits) == 0 && len(unmeasured) > 0:
+				out.Verdict = contract.VerdictNotMeasured
+				out.Err = fmt.Errorf("not measured: %s", strings.Join(unmeasured, ","))
 			case len(out.NewFailed) == 0:
 				out.Verdict = "MISSED"
 			case len(expectedHits) > 0:
@@ -321,7 +327,7 @@ func runMutants(args []string) int {
 		switch out.Verdict {
 		case "MISSED":
 			missed++
-		case "BUILD-FAIL", "ERROR":
+		case "BUILD-FAIL", "ERROR", contract.VerdictNotMeasured:
 			failedRun = true
 		}
 	}
@@ -362,7 +368,7 @@ func runMutantConformIDs(ctx context.Context, bin string, baseEnv map[string]str
 	}
 	failed := map[string]bool{}
 	for _, r := range report.Results {
-		if r.Verdict == "FAIL" {
+		if r.Verdict == contract.VerdictFail {
 			failed[r.ID] = true
 		}
 	}
