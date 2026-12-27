@@ -2,7 +2,7 @@
 
 Start with a copy of your service command. Check the startup conditions below, then update clients and alerts that assume every Kerberos failure returns 502. Before a rolling restart, make sure clients can handle both versions.
 
-The comparison below uses v1.3.11 as the baseline. A change that has already shipped in a later 1.3.x patch needs no second migration. All 25 existing flags keep their names and declared defaults. Four new flags introduce three limits. [Verification and test changes](v2-verification.md) describes the checks against contract v2.3.2. Rule names in this guide identify the relevant behaviour. Limits and configuration choices are product policy unless an RFC is cited.
+The comparison below uses v1.3.11 as the baseline. A change that has already shipped in a later 1.3.x patch needs no second migration. All 25 existing flags keep their names and declared defaults. Four new flags introduce three limits. [Verification and test changes](v2-verification.md) describes the checks against contract v2.3.3. Rule names in this guide identify the relevant behaviour. Limits and configuration choices are product policy unless an RFC is cited.
 
 ## Check startup first
 

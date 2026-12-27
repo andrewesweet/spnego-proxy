@@ -22,19 +22,23 @@ packages. The proxy adds no external `golang.org/x/text` package.
 ## Comparison with v1.3.11
 
 I built both binaries with Go 1.27.5 on Linux amd64 and CGO disabled.
-I ran the same v2.3.2 wire cases with the same options against each.
-Each run used fresh local fixtures. The [upgrade guide](upgrading-to-v2.md)
+I ran the same v2.3.3 wire cases with the same options against each.
+Each run used fresh local fixtures. The v1.3.11 total combines the 465
+unchanged cases with a separate run of the four new cases. The new
+cases check two upstream CONNECT responses, a delayed request with
+`-read-timeout 0` and a delayed TLS handshake with `-dial-timeout 0`.
+Only the last of these four passed on v1.3.11. The [upgrade guide](upgrading-to-v2.md)
 explains the changes and how to adjust a deployment.
 
 | Result | v1.3.11 | v2 |
 | --- | ---: | ---: |
 | Rules passed | 101 | 234 |
 | Rules failed | 133 | 0 |
-| Cases passed | 221 | 465 |
-| Cases failed | 243 | 0 |
+| Cases passed | 222 | 469 |
+| Cases failed | 246 | 0 |
 | Cases without a measurement | 1 | 0 |
 
-Of the 243 failures, 35 reported at least one unknown flag. Those cases
+Of the 246 failures, 35 reported at least one unknown flag. Those cases
 show a CLI difference and cannot establish how v1.3.11 would handle the
 subsequent request. One FEAT-ERRORS-1 case saw no error head before its
 observation limit. All 25 existing flags kept their names and declared
@@ -56,7 +60,7 @@ that case. It does not imply identical bytes.
 | STD- | D1, D4.2, D7, K4 | CONNECT admission, port policy, refusals and routing on reuse |
 | STD- | F2, F2.3, F2.5, G1, G1.2, H3, H4, J1 | Interim responses, TRACE, forwarding and HTTP versions |
 | STD- | L1, L1.2, L2.wire | Failed dials and malformed answers on persistent connections |
-| FEAT-CLI- | 5–9, 11, 12 | Durations, empty port lists and listener warnings |
+| FEAT-CLI- | 5–9, 11, 12 | Durations, zero read timeout, empty port lists and listener warnings |
 | FEAT-LOG- | 4–6 | Framing warnings, breaker and password events |
 | FEAT-AUTH- | 2.wire, 4, 6, 7.wire | Refusals, password size and rejection handling |
 | FEAT-BREAKER- | 1.wire, 2.wire, 3.wire | Shared attempts, failures and recovery |
@@ -92,6 +96,11 @@ that case. It does not imply identical bytes.
   `TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses`.
   The isolated run included all three. The host-specific cause remains
   unconfirmed.
+- One full Linux run exceeded the six-second test allowance for shutdown in
+  `TestTunnelTLS12EndWithBlockedUploadReachesClient`. Three isolated
+  repeats with the race detector passed in 5.23 to 5.26 seconds.
+  The full suite then passed on the same code. The test and the five-second
+  drain limit are unchanged.
 - Two fresh seeds each produced 314 tunnel scenarios and 116 breaker
   scenarios. All 860 were accepted, with no rejections, undecided results
   or tool errors. Both runs excluded previously known examples.
@@ -99,7 +108,7 @@ that case. It does not imply identical bytes.
 ## Release preview
 
 With git-cliff 2.14.2, `git cliff --bumped-version` gives `v2.0.0`.
-The branch preview lists eight breaking changes. The previous release
+The branch preview lists nine breaking changes. The previous release
 sections are unchanged. A local trial squash with the proposed `feat!:`
 title gives the same version and one breaking entry. Keep the migration
 guide available to readers of the release notes.
@@ -131,7 +140,7 @@ to a new API. The rule in each row identifies the behaviour under test.
 
 | Contract rule | Tests in v1.3.11 | Change |
 | --- | --- | --- |
-| HTTP-9, STD-A1 | `TestA1_RFC9110_ViaAppendedOnForwardedRequest`, `TestA1_RFC9110_ViaAppendedOnResponse`, `TestA1_RFC9110_ViaPreservesExistingEntries`, `TestA2_RFC9110_DifferentPseudonymNotDetectedAsLoop`, `TestAppendedHeadersKeepEveryFieldLine`, `TestCloseWriteCalledOnForwardCompletion`, `TestGSSProxyChainWithEphemeralKDC`, `TestHandleClientAddsViaToConnectResponse`, `TestHandleClientAppendsToExistingResponseVia`, `TestHandleClientForwardsBufferedData`, `TestHandleClientKeepAlive`, `TestHandleClientKeepAliveForwardsSecondRequest`, `TestInjectVia_AppendsToExisting`, `TestInjectVia_EmptyHeader`, `TestProxyChainWithRealToken`, `TestResponseViaKeepsEveryFieldLine`, `TestShutdownDrainsInFlightConnections` | Use the received HTTP version in short form in Via. Still check the order of repeated fields. |
+| HTTP-9, STD-A1 | `TestA1_RFC9110_ViaAppendedOnForwardedRequest`, `TestA1_RFC9110_ViaAppendedOnResponse`, `TestA1_RFC9110_ViaPreservesExistingEntries`, `TestA2_RFC9110_DifferentPseudonymNotDetectedAsLoop`, `TestAppendedHeadersKeepEveryFieldLine`, `TestCloseWriteCalledOnForwardCompletion`, `TestGSSProxyChainWithEphemeralKDC`, `TestHandleClientAddsViaToConnectResponse`, `TestHandleClientAppendsToExistingResponseVia`, `TestHandleClientForwardsBufferedData`, `TestHandleClientKeepAlive`, `TestHandleClientKeepAliveForwardsSecondRequest`, `TestInjectVia_AppendsToExisting`, `TestInjectVia_EmptyHeader`, `TestProxyChainWithRealToken`, `TestResponseViaKeepsEveryFieldLine`, `TestShutdownDrainsInFlightConnections` | Use the received HTTP version in short form in Via. For a successful upstream CONNECT, check each received Via line separately, followed by the proxy entry (TUNNEL-4). |
 | HTTP-12 | `TestXForwardedHostNotOverwritten`, `TestXForwardedProtoNotOverwritten` | Renamed to `TestXForwardedHostReplaced` and `TestXForwardedProtoReplaced`. Each field gets one proxy-generated value when forwarding is enabled. |
 | HTTP-3, STD-E1 | `TestE1_RFC9112_TEAndCLConflictRemovesCL` | Renamed to `TestE1_RFC9112_TEAndCLRequestRefused`. Reject a request with both framing fields. Response filtering has its own test. |
 | HTTP-8, STD-K4 | `TestHandleDirectHTTPRejectsSmuggledConnect` | Renamed to `TestDirectConnectAfterGet`. A valid direct CONNECT after a GET opens a fresh connection and leaves the first connection in HTTP mode. |
