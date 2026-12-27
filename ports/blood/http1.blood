@@ -1,6 +1,8 @@
 namespace proxy
 
-/// The largest message head and the largest trailer section the proxy accepts.
+pub const MAX_REQUEST: u64 = 1_048_576
+
+/// The largest response head and the largest trailer section the proxy accepts.
 pub const MAX_HEAD: u64 = 16_777_216
 const MAX_TRAILERS: u64 = 65_536
 const MAX_CHUNK_LINE: u64 = 16_384

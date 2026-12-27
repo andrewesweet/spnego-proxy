@@ -1,5 +1,11 @@
 namespace proxy
 
+/// Appends a closing response. The answer to a HEAD
+/// request announces the body and leaves it out.
+pub fn Reply.write(r: Reply, to_head: bool, mut out: std.bytes.Bytes) {
+    r.answer(Answer { to_head, close: true }, mut out)
+}
+
 struct ReplyCase {
     reply: Reply
     status: str
@@ -45,7 +51,7 @@ test "every reply writes its exact contract bytes" {
         },
         ReplyCase {
             reply: .TokenFailure
-            status: "502 Bad Gateway"
+            status: "503 Service Unavailable"
             token: "proxy_internal_error"
             detail: ""
             message: "The proxy failed to acquire a SPNEGO authentication token."
@@ -53,23 +59,23 @@ test "every reply writes its exact contract bytes" {
         },
         ReplyCase {
             reply: .CredentialFailure
-            status: "502 Bad Gateway"
-            token: "proxy_internal_error"
+            status: "500 Internal Server Error"
+            token: "proxy_configuration_error"
             detail: ""
             message: "Kerberos credentials are expired or unavailable."
             action: "Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status."
         },
         ReplyCase {
             reply: .NegotiationFailure
-            status: "502 Bad Gateway"
-            token: "proxy_internal_error"
+            status: "500 Internal Server Error"
+            token: "proxy_configuration_error"
             detail: ""
             message: "SPNEGO negotiation with the KDC failed."
             action: "Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable."
         },
         ReplyCase {
             reply: .BreakerOpen
-            status: "502 Bad Gateway"
+            status: "503 Service Unavailable"
             token: "proxy_internal_error"
             detail: ""
             message: "Token acquisition is temporarily disabled after repeated failures (circuit breaker open)."
@@ -151,7 +157,8 @@ test "every reply writes its exact contract bytes" {
     for c in cases {
         assert c.reply.token() == c.token
         let body = "spnego-proxy error: ${c.token}\n\n${c.message}\n\nSuggested action: ${c.action}\n"
-        let expected = "HTTP/1.1 ${c.status}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=${c.token}${c.detail}\r\n\r\n${body}"
+        let retry = if c.status.starts_with("503") { "Retry-After: 1\r\n" } else { "" }
+        let expected = "HTTP/1.1 ${c.status}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n${retry}Content-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=${c.token}${c.detail}\r\n\r\n${body}"
         let out = std.bytes.Bytes.new()
         c.reply.write(false, mut out)
         let got = out.to_str()?

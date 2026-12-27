@@ -1,0 +1,172 @@
+/* Link-time substitutes keep the production profile, parser, timeout,
+ * failover, AS and TGS code in this test. No public DNS is involved. */
+#include "../krb5_shim.c"
+#include <assert.h>
+
+static const char owner[] = "_kerberos._tcp.TEST.LOCAL";
+static int queries, port, unavailable;
+static enum { GOOD, UNREACHABLE, ROOT, EMPTY, SILENT } mode;
+static int cancelled;
+
+static void mark_cancelled(void *unused) {
+    (void)unused;
+    cancelled = 1;
+}
+
+static unsigned char *name(unsigned char *p, const char *text) {
+    int n = dn_comp(text, p, NS_MAXCDNAME, NULL, NULL);
+    assert(n > 0);
+    return p + n;
+}
+
+static unsigned char *answer(unsigned char *p, int priority, int weight, int service, const char *host) {
+    ns_put16(0xc00c, p); /* Owner points to the question. */
+    ns_put16(ns_t_srv, p + 2);
+    ns_put16(ns_c_in, p + 4);
+    ns_put32(30, p + 6);
+    ns_put16(priority, p + 12);
+    ns_put16(weight, p + 14);
+    ns_put16(service, p + 16);
+    unsigned char *end = name(p + 18, host);
+    ns_put16(end - p - 12, p + 10);
+    return end;
+}
+
+int __wrap_res_nquery(res_state state, const char *query, int cls, int type,
+                      unsigned char *buf, int cap) {
+    (void)state;
+    assert(!strcmp(query, owner) && cls == ns_c_in && type == ns_t_srv);
+    assert(cap >= 1024);
+    queries++;
+    if (mode == SILENT) {
+        pthread_cleanup_push(mark_cancelled, NULL);
+        sleep(5);
+        pthread_cleanup_pop(0);
+    }
+    memset(buf, 0, NS_HFIXEDSZ);
+    buf[2] = 0x80;
+    ns_put16(1, buf + 4);
+    unsigned char *p = name(buf + NS_HFIXEDSZ, query);
+    ns_put16(type, p);
+    ns_put16(cls, p + 2);
+    p += 4;
+    if (mode == ROOT) {
+        ns_put16(1, buf + 6);
+        p = answer(p, 0, 0, 0, ".");
+    } else if (mode == UNREACHABLE) {
+        ns_put16(1, buf + 6);
+        p = answer(p, 10, 0, unavailable, "localhost");
+    } else if (mode == GOOD) {
+        ns_put16(4, buf + 6);
+        p = answer(p, 30, 0, port, "localhost");
+        p = answer(p, 20, 1, port, "localhost");
+        p = answer(p, 20, 9, port, "other.test");
+        p = answer(p, 10, 0, unavailable, "localhost");
+    }
+    return p - buf;
+}
+
+/* Keep the address lookup local even when the host resolver does not
+ * recognise an absolute localhost name in its hosts file. */
+int __real_getaddrinfo(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+int __wrap_getaddrinfo(const char *host, const char *service, const struct addrinfo *hints,
+                       struct addrinfo **result) {
+    assert(!strcmp(host, "localhost.") || !strcmp(host, "other.test.") || !strcmp(host, "127.0.0.1"));
+    return __real_getaddrinfo("127.0.0.1", service, hints, result);
+}
+
+static int high;
+uint32_t __wrap_arc4random_uniform(uint32_t limit) { return high ? limit - 1 : 0; }
+
+static void packets(void) {
+    unsigned char buf[1024];
+    int n = __wrap_res_nquery(NULL, owner, ns_c_in, ns_t_srv, buf, sizeof buf);
+    struct srv_list *list = parse_srv(owner, buf, n);
+    assert(list && list->count == 4);
+    assert(list->records[0].priority == 10 && list->records[3].priority == 30);
+    assert(list->records[1].priority == 20 && list->records[2].priority == 20);
+    free(list);
+    for (int i = 0; i < n; i++) assert(!parse_srv(owner, buf, i));
+    assert(!parse_srv(owner, buf, NS_MAXMSG + 1));
+    buf[2] |= 2; /* TC */
+    assert(!parse_srv(owner, buf, n));
+    buf[2] &= ~2;
+    int target = n - 11; /* 9-byte label, its length and root. */
+    ns_put16(8, buf + target - 8);
+    ns_put16(0xc000 | target, buf + target);
+    assert(!parse_srv(owner, buf, target + 2));
+    ns_put16(7, buf + target - 8);
+    assert(!parse_srv(owner, buf, target + 1));
+    n = __wrap_res_nquery(NULL, owner, ns_c_in, ns_t_srv, buf, sizeof buf);
+    ns_put16(0xc00c, buf + NS_HFIXEDSZ);
+    assert(!parse_srv(owner, buf, n));
+
+    list = calloc(1, sizeof *list + 3 * sizeof(struct srv));
+    assert(list);
+    list->count = 3;
+    list->records[0].weight = 1;
+    list->records[1].weight = 9;
+    high = 1;
+    order_srv(list);
+    assert(list->records[0].weight == 9 && list->records[1].weight == 1);
+    high = 0;
+    order_srv(list);
+    assert(list->records[0].weight == 0);
+    free(list);
+}
+
+static void attempt(const char *config, int expected, int success) {
+    char err[512] = {0};
+    uint64_t h = 0, s = 0;
+    int64_t times[3] = {0};
+    int before = queries;
+    assert(!proxy_krb_setup(config, err, sizeof err));
+    assert(queries == before);
+    uint64_t budget = mode == SILENT ? 100000000 : 3000000000;
+    uint64_t start = now_ns();
+    int rc = proxy_krb_begin("alice@TEST.LOCAL", budget, &h, err, sizeof err);
+    uint64_t elapsed = now_ns() - start;
+    if (mode == SILENT) assert(cancelled && elapsed >= budget && elapsed < budget + 1000000000);
+    if (success) {
+        assert(!rc);
+        ticket *t = (ticket *)(uintptr_t)h;
+        if (expected) assert(t->discovered && t->discovered->first == 1);
+        assert(!proxy_krb_login(h, (const uint8_t *)"correct-horse-1", 15, budget, times, err, sizeof err));
+        assert(!proxy_krb_service(h, "HTTP/localhost", budget, &s, times, err, sizeof err));
+        assert(!t->discovered);
+        proxy_krb_free(s);
+        proxy_krb_free(h);
+    } else assert(rc == KRB5_KDC_UNREACH && !h);
+    assert(queries == before + expected);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    port = atoi(argv[1]);
+    assert(port > 0 && port <= 65535);
+    /* Reserve a loopback port without listening. Priority 10 fails
+     * and priority 20 must carry both the login and the TGS request. */
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof addr;
+    assert(fd >= 0 && !bind(fd, (struct sockaddr *)&addr, len));
+    assert(!getsockname(fd, (struct sockaddr *)&addr, &len));
+    unavailable = ntohs(addr.sin_port);
+    packets();
+    mode = UNREACHABLE;
+    attempt("listed", 0, 1);
+    attempt("enabled", 1, 0);
+    mode = GOOD;
+    attempt("disabled", 0, 0);
+    attempt("enabled", 1, 1);
+    attempt("default", 1, 1);
+    attempt("no-realms", 1, 1);
+    mode = ROOT;
+    attempt("enabled", 1, 0);
+    mode = EMPTY;
+    attempt("enabled", 1, 0);
+    mode = SILENT;
+    attempt("enabled", 1, 0);
+    close(fd);
+    puts("PASS KDC SRV: profile, priorities, weights, target, bounded names and deadline");
+}

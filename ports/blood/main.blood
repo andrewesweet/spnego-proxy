@@ -54,7 +54,7 @@ fn run(opts: Options)
         fail Refusal { msg: "invalid flag value", attrs: [attr("error", why)], show_usage: true }
     }
     let guard = open_source(opts)?
-    let listener = listen(opts.addr) catch {
+    let listener = listen(opts.addr, split_csv(opts.allowed_ips).is_empty()) catch {
         Refusal { msg, attrs, .. } => {
             guard.source.typed.zeroize()
             fail Refusal { msg, attrs }
@@ -99,8 +99,9 @@ fn serve(move hub: Hub, move guard: Guard, opts: Options, signals: std.sys.Signa
         tasks.push_linear(fork {
             provide { Kdc.Mit(principal, spn) } { desk.with { mut g => token_task(hub, mut g) } }
         })
+        tasks.push_linear(fork { name_task(hub, hub.upstream_names) })
         for _ in 0..NAME_TASKS {
-            tasks.push_linear(fork { name_task(hub) })
+            tasks.push_linear(fork { name_task(hub, hub.names) })
         }
         for id in 0..hub.lanes {
             tasks.push_linear(fork { run_lane(hub, id) })
@@ -113,11 +114,21 @@ fn serve(move hub: Hub, move guard: Guard, opts: Options, signals: std.sys.Signa
             Log.event(.Info, "all connections drained", [])
         } else {
             Log.event(.Warn, "drain timeout exceeded, forcing exit", [])
+            hub.force.store(true, .SeqCst)
+            for b in hub.boxes {
+                b.waker.wake()
+            }
+            // The loops reset cut tunnels and write their last log lines.
+            let limit = std.sys.Clock.now() + 500_000_000
+            while hub.ended.load(.SeqCst) < hub.lanes {
+                let now = std.sys.Clock.now()
+                if now >= limit || hub.finished.recv_timeout(limit - now).is_err() { break }
+            }
             std.os.exit(0)
         }
         hub.dismiss()
         // A name server or a KDC may still keep a task that no client waits for.
-        if !ended(hub, NAME_TASKS + 1, end) {
+        if !ended(hub, NAME_TASKS + 2, end) {
             Log.event(.Warn, "a lookup or login did not stop in time, forcing exit", [])
             std.os.exit(0)
         }
@@ -177,7 +188,10 @@ fn open_source(opts: Options) -> Guard
         password = std.bytes.Bytes.new()
     }
     let source = Source.new(opts.password_file, move password, move key)
-    Guard.new(move source, opts.cb_threshold.to_u64(), opts.cb_timeout.to_u64())
+    let guard = Guard.new(move source, opts.cb_threshold.to_u64(), opts.cb_timeout.to_u64())
+    guard.proof_limit = opts.password_tries.to_u64()
+    guard.pause = opts.password_pause.to_u64()
+    guard
 }
 
 fn first_password(path: str) -> std.bytes.Bytes
@@ -196,7 +210,7 @@ fn first_password(path: str) -> std.bytes.Bytes
 }
 
 /// Binds the listening socket. An address without a host means every address.
-fn listen(addr: str) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Refusal } {
+fn listen(addr: str, unrestricted: bool) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, Log } fails { Refusal } {
     let why = "address $addr: missing or invalid port"
     let parts = split_host_port(addr)
     // Port 0 lets the system choose, which only a listener may ask for.
@@ -218,6 +232,10 @@ fn listen(addr: str) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Ref
                     why = "listen tcp $addr: ${io_text(kind)}"
                     continue
                 },
+            }
+            let ip = at.ip().text()
+            if unrestricted && !ip.starts_with("127.") && ip != "::1" && !ip.starts_with("::ffff:127.") {
+                Log.event(.Warn, "unrestricted listener without -allowed-ips", [])
             }
             return move fd
         }
@@ -261,6 +279,7 @@ fn build_config(opts: Options) -> Config
     Config {
         upstream: opts.proxy.clone()
         pseudonym: "spnego-proxy-${random_hex(4)}"
+        tunnel_setup_timeout: nanos(opts.tunnel_setup_timeout)
         dial_timeout: nanos(opts.dial_timeout)
         read_timeout: nanos(opts.read_timeout)
         response_timeout: nanos(opts.response_timeout)

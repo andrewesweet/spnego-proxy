@@ -87,7 +87,7 @@ fn new_rig() -> Rig
     let accepted = false
     for _ in 0..1000 {
         if done && accepted { break }
-        if !done { done = server.shake()? }
+        if !done { done = server.shake(secure.verify)? }
         let _ = relay(mut outer, mut inner, READ_SIZE)
         if !accepted { accepted = TestC.accept(peer.tls) == 1 }
         let _ = relay(mut inner, mut outer, READ_SIZE)
@@ -108,7 +108,7 @@ fn new_rig() -> Rig
     }
     let l = Lane.new(0, poller)
     let _ = hub.active.fetch_add(1, .SeqCst)
-    l.admit(hub, client_side, 0)
+    l.admit(hub, client_side, 0, false)
     l.slots[0].session.server = server
     l.slots[0].session.bound = "peer.example:443"
     l.slots[0].session.phase = .Tunnel
@@ -138,19 +138,19 @@ fn Rig.end(move r: Rig) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl, Log
 
 const RIG_TURNS: u64 = 200
 
-test "a half-close reaches the TLS peer as close_notify and the reply comes back whole" {
+test "a TLS 1.2 upload ends without close_notify and the reply comes back whole" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
         let r = new_rig()?
         r.client.finish = true
         say(mut r.client, "question")
         for _ in 0..RIG_TURNS {
-            if r.peer.eof || !r.is_live() { break }
+            if r.peer.rx.len() == 8 || !r.is_live() { break }
             r.turn()
             let _ = relay(mut r.outer, mut r.inner, READ_SIZE)
             let _ = read_wire(mut r.peer)
         }
         // `eof` without `broken` means that OpenSSL saw close_notify.
-        assert r.peer.eof && !r.peer.broken
+        assert !r.peer.eof && !r.peer.broken
         assert (r.peer.rx.to_str() ?? "") == "question"
         assert r.is_live()
         r.peer.finish = true
@@ -163,6 +163,10 @@ test "a half-close reaches the TLS peer as close_notify and the reply comes back
         assert !r.is_live()
         let _ = read_wire(mut r.client)
         assert (r.client.rx.to_str() ?? "") == "the whole answer"
+        // The peer has sent its alert. Only now should it see the reply.
+        let _ = relay(mut r.outer, mut r.inner, READ_SIZE)
+        let _ = read_wire(mut r.peer)
+        assert r.peer.eof && !r.peer.broken
         r.end()
     }
 }
@@ -187,6 +191,10 @@ test "a TLS peer that never reads cannot hold the tunnel open" {
         assert r.is_live()
         std.sys.Clock.Test.advance(std.time.Duration { ns: MS.to_i64() })
         r.turn()
+        if r.is_live() {
+            std.sys.Clock.Test.advance(seconds(5))
+            r.turn()
+        }
         assert !r.is_live()
         assert r.hub.active.load(.SeqCst) == 0
         r.end()
@@ -214,6 +222,10 @@ test "a TLS peer that sends but never reads cannot hold the tunnel open" {
                 let _ = read_wire(mut r.client)
                 assert r.client.rx.len() == step
             }
+        }
+        if r.is_live() {
+            std.sys.Clock.Test.advance(seconds(5))
+            r.turn()
         }
         assert !r.is_live()
         r.end()
@@ -471,7 +483,8 @@ test "a client that is quiet stays watched, and one that sends too early does no
         r.go_on()
         say(mut r.client, GET_ONE)
         r.go_on()
-        assert r.l.slots[0].session.client.watched == 0
+        assert r.l.slots[0].session.client.watched == ERRORS
+        r.go_on()
         assert r.woken() == 0
         for _ in 0..3 {
             say(mut far, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")

@@ -212,11 +212,11 @@ pub fn NoProxy.matched(m: NoProxy, target: str) -> Option<str> {
     .None
 }
 
-/// Whether CONNECT may reach `port`. An empty list and `*` allow every port.
+/// Whether CONNECT may reach `port`. Only `*` allow every port.
 pub fn port_allowed(port: str, allowed: Vec<str>) -> bool {
-    if allowed.len() == 0 { return true }
+    let .Some(n) = parse_port(port) else { return false }
     for p in allowed {
-        if p == "*" || p == port { return true }
+        if p == "*" || (parse_port(p) ?? 0) == n { return true }
     }
     false
 }

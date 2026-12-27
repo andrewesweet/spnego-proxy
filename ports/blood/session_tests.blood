@@ -53,7 +53,7 @@ test "a complete response head above the limit is refused" {
         s.server.rx.push_str("\r\n\r\n")
         assert s.drive(cfg, false, 0) is .Nothing
         assert drain(mut s.client).starts_with("HTTP/1.1 502 ")
-        assert s.phase is .Closing
+        assert s.phase is .Head
     }
 }
 
@@ -226,7 +226,7 @@ test "a stalled reader stops the other side and then ends both directions" {
         }
         assert s.client.waiting() >= HIGH_WATER && s.client.waiting() <= HIGH_WATER + READ_SIZE
         assert s.deadline(cfg) is .Some(due) && due == 300 * MS
-        assert s.expire(300 * MS) is .Close(false)
+        assert s.expire(300 * MS) is .Nothing && s.phase is .Cut
         assert std.sys.Stdio.Capture.stderr_text()?.contains("tunnel closed after idle timeout")
     }
 }
@@ -394,7 +394,7 @@ impl verify.Model<Ways, Act> for RelayModel {
         }
         if a.up { next.up = way } else { next.down = way }
         let after = tunnel_in(next)
-        let turn = after.on_tunnel()
+        let turn = after.on_tunnel(0)
         next.closed = turn is .Ask || (m.hasty && (next.up.ended || next.down.ended))
         next.up.rx = bytes_of(after.client.rx)
         next.up.tx = bytes_of(after.server.tx)
@@ -617,8 +617,12 @@ test "a malformed later request is answered and an unfinished one is not" {
             late.touch(20 * SECOND)
             assert late.drive(cfg, false, 20 * SECOND) is .Nothing
             assert late.deadline(cfg) is .Some(due) && due == cfg.read_timeout
-            assert late.expire(cfg.read_timeout) is .Close(_)
-            assert late.client.tx.is_empty()
+            let expired = late.expire(cfg.read_timeout)
+            if text.is_empty() {
+                assert expired is .Close(_) && late.client.tx.is_empty()
+            } else {
+                assert drain(mut late.client).starts_with("HTTP/1.1 408 ")
+            }
         }
     }
 }
@@ -633,7 +637,7 @@ fn after_one_exchange(cfg: Config) -> Session needs { Log, std.sys.Random, std.s
     s
 }
 
-test "an unsolicited 101 is refused and ends both connections" {
+test "an unsolicited 101 retires the server and only ends CONNECT clients" {
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
         let cfg = test_config("")
         for request in [GET_ONE, "CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n"] {
@@ -643,7 +647,7 @@ test "an unsolicited 101 is refused and ends both connections" {
             assert s.drive(cfg, false, 0) is .Nothing
             let got = drain(mut s.client)
             assert got.starts_with("HTTP/1.1 502 ") && got.contains("error=http_protocol_error\r\n") && !got.contains("raw bytes")
-            assert s.client.fin && s.retired.len() == 1
+            assert s.client.fin == request.starts_with("CONNECT") && s.retired.len() == 1
         }
     }
 }
@@ -714,6 +718,68 @@ test "a refused HEAD request gets no body" {
                 assert got.ends_with("\r\n\r\n") == (method == "HEAD")
                 assert s.client.fin
             }
+        }
+    }
+}
+
+test "a terminal TRACE keeps line octets and strips sensitive names" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
+        let prefix = "TRACE / HTTP/1.1\r\nHost: a.test\r\nMax-Forwards: 0\r\n"
+        let s = client_says("${prefix}X-Key: hidden\r\nCooKie: hidden\r\nVia:\t1.1 a  \r\n\r\n")
+        assert s.drive(test_config(""), false, 0) is .Nothing
+        let reply = drain(mut s.client)
+        assert reply.contains("Content-Type: message/http") && reply.ends_with("\r\n\r\n${prefix}Via:\t1.1 a  \r\n\r\n")
+    }
+}
+
+test "CONNECT only allows one decimal zero and no transfer coding" {
+    let prefix = "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test\r\n"
+    for field in ["Content-Length: 0,0", "Content-Length: 1", "Content-Length: 0\r\nContent-Length: 0", "Transfer-Encoding: chunked"] {
+        assert (try read_request("$prefix$field\r\n\r\n")).is_err()
+    }
+    assert (try read_request("${prefix}Content-Length: 000\r\n\r\n")).is_ok()
+}
+
+test "a 407 reports the ticket of the failed GET before accepting the next request" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let s = client_says(GET_ONE)
+        forward(mut s, cfg)
+        s.joined = true
+        s.generation = 3
+        let _ = drain(mut s.server)
+        s.server.rx.push_str("HTTP/1.1 407 Authentication Required\r\nContent-Length: 0\r\n\r\n")
+        assert s.drive(cfg, false, 1) is .Report
+        assert s.joined && s.generation == 3
+        assert s.phase is .Head
+        assert drain(mut s.client).starts_with("HTTP/1.1 502 ")
+        s.client.rx.push_str(GET_TWO)
+        assert s.drive(cfg, false, 2) is .Token
+    }
+}
+
+test "CONNECT setup includes token waiting and a refusal closes even with pipelined bytes" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
+        let cfg = test_config("")
+        cfg.tunnel_setup_timeout = 2 * SECOND
+        let s = client_says("CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n$GET_TWO")
+        assert s.drive(cfg, false, 0) is .Token
+        assert s.deadline(cfg) is .Some(d) && d == 2 * SECOND
+        assert s.expire(2 * SECOND) is .Nothing
+        assert s.phase is .Closing
+        let out = drain(mut s.client)
+        assert out.starts_with("HTTP/1.1 504 ") && out.contains("Connection: close")
+    }
+}
+
+test "a CONNECT refused before admission still drains for five seconds" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
+        let cfg = test_config("")
+        for extra in ["", "Content-Length: 1\r\n"] {
+            let s = client_says("CONNECT a.example:80 HTTP/1.1\r\nHost: a.example:80\r\n$extra\r\n")
+            let _ = s.drive(cfg, false, 0)
+            assert s.phase is .Closing
+            assert s.deadline(cfg) is .Some(d) && d == 5 * SECOND
         }
     }
 }

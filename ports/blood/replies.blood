@@ -11,9 +11,23 @@ pub enum Reply {
     TokenFailure
     CredentialFailure
     NegotiationFailure
+    TemporaryNegotiation
     BreakerOpen
     UpstreamRejectedAuth
     BadRequest
+    RequestTimeout
+    LongTarget
+    LongFields
+    Full
+    DnsError
+    DnsTimeout
+    NoRoute
+    TlsAlert
+    TlsCertificate
+    TlsProtocol
+    SetupToken
+    SetupWrite
+    SetupResponse
     LoopDetected
     BadContentLength
     BadResponseHeader
@@ -32,6 +46,59 @@ struct ReplyText {
 
 fn text_of(r: Reply) -> ReplyText {
     match r {
+        .RequestTimeout | .LongTarget | .LongFields => {
+            let t = text_of(.BadRequest)
+            t.status = if r is .RequestTimeout { "408 Request Timeout" } else if r is .LongTarget { "414 URI Too Long" } else { "431 Request Header Fields Too Large" }
+            t
+        },
+        .Full => ReplyText {
+            status: "503 Service Unavailable"
+            token: "proxy_internal_response"
+            message: "The proxy has no free connection."
+            action: "Try again later."
+        },
+        .SetupToken | .SetupWrite | .SetupResponse => ReplyText {
+            status: "504 Gateway Timeout"
+            token: if r is .SetupToken { "proxy_internal_error" } else if r is .SetupWrite { "connection_write_timeout" } else { "http_response_timeout" }
+            message: "Tunnel setup timed out."
+            action: "Check the network and the tunnel setup timeout."
+        },
+        .DnsError => ReplyText {
+            status: "502 Bad Gateway"
+            token: "dns_error"
+            message: "The proxy could not resolve the target host name."
+            action: "Verify the target host name and the DNS configuration of this host."
+        },
+        .DnsTimeout => ReplyText {
+            status: "504 Gateway Timeout"
+            token: "dns_timeout"
+            message: "The proxy timed out resolving the target host name."
+            action: "Verify the DNS configuration of this host and network connectivity to the DNS resolver."
+        },
+        .NoRoute => ReplyText {
+            status: "502 Bad Gateway"
+            token: "destination_ip_unroutable"
+            message: "The proxy could not reach the target address because there is no route."
+            action: "Verify the target address and the network routes of this host."
+        },
+        .TlsAlert => ReplyText {
+            status: "502 Bad Gateway"
+            token: "tls_alert_received"
+            message: "The upstream proxy sent a TLS alert."
+            action: "Check the upstream proxy's TLS configuration and certificate. Verify that it accepts TLS 1.2 or later from this proxy."
+        },
+        .TlsCertificate => ReplyText {
+            status: "502 Bad Gateway"
+            token: "tls_certificate_error"
+            message: "The proxy rejected the upstream proxy's TLS certificate."
+            action: "Verify that the upstream proxy certificate is valid and issued for the configured host. Check -upstream-ca or the system trust store."
+        },
+        .TlsProtocol => ReplyText {
+            status: "502 Bad Gateway"
+            token: "tls_protocol_error"
+            message: "TLS negotiation with the upstream proxy failed."
+            action: "Verify that the upstream proxy speaks TLS 1.2 or later on this port and that -upstream-tls is configured for it."
+        },
         .ConnectionTimeout => ReplyText {
             status: "504 Gateway Timeout"
             token: "connection_timeout"
@@ -57,25 +124,31 @@ fn text_of(r: Reply) -> ReplyText {
             action: "Retry the request. If the server is known to be slow to answer, raise -response-timeout."
         },
         .TokenFailure => ReplyText {
-            status: "502 Bad Gateway"
+            status: "503 Service Unavailable"
             token: "proxy_internal_error"
             message: "The proxy failed to acquire a SPNEGO authentication token."
             action: "Check Kerberos credentials. Run 'klist' to verify a valid ticket exists, or 'kinit' to obtain a new one."
         },
         .CredentialFailure => ReplyText {
-            status: "502 Bad Gateway"
-            token: "proxy_internal_error"
+            status: "500 Internal Server Error"
+            token: "proxy_configuration_error"
             message: "Kerberos credentials are expired or unavailable."
             action: "Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status."
         },
+        .TemporaryNegotiation => {
+            let t = text_of(.NegotiationFailure)
+            t.status = "503 Service Unavailable"
+            t.token = "proxy_internal_error"
+            t
+        },
         .NegotiationFailure => ReplyText {
-            status: "502 Bad Gateway"
-            token: "proxy_internal_error"
+            status: "500 Internal Server Error"
+            token: "proxy_configuration_error"
             message: "SPNEGO negotiation with the KDC failed."
             action: "Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable."
         },
         .BreakerOpen => ReplyText {
-            status: "502 Bad Gateway"
+            status: "503 Service Unavailable"
             token: "proxy_internal_error"
             message: "Token acquisition is temporarily disabled after repeated failures (circuit breaker open)."
             action: "The proxy will automatically retry after a cooldown period. Check Kerberos credentials and the KDC. Run 'klist' to verify ticket status."
@@ -140,13 +213,21 @@ fn text_of(r: Reply) -> ReplyText {
 /// The RFC 9209 error type that a log line and Proxy-Status carry.
 pub fn Reply.token(r: Reply) -> str { text_of(r).token.clone() }
 
-/// Appends the response, which ends the client connection. The answer to a HEAD
-/// request announces the body and leaves it out.
-pub fn Reply.write(r: Reply, to_head: bool, mut out: std.bytes.Bytes) {
+@derive(Copy)
+struct Answer { to_head: bool, close: bool, direct: bool = false, retry: u64 = 1 }
+
+fn Reply.answer(r: Reply, how: Answer, mut out: std.bytes.Bytes) {
+    let Answer { to_head, close, direct, retry } = how
     let t = text_of(r)
-    let body = "spnego-proxy error: ${t.token}\n\n${t.message}\n\nSuggested action: ${t.action}\n"
+    if direct && r is .ConnectionTimeout | .ConnectionRefused | .ConnectionTerminated | .UnparseableResponse {
+        t.message = t.message.replace("upstream proxy", "target")
+        t.action = t.action.replace("upstream proxy", "target")
+    }
+    let body = if r is .Full { "" } else { "spnego-proxy error: ${t.token}\n\n${t.message}\n\nSuggested action: ${t.action}\n" }
     let detail = if r is .UpstreamRejectedAuth { "; received-status=407" } else { "" }
-    out.push_str("HTTP/1.1 ${t.status}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n")
+    out.push_str("HTTP/1.1 ${t.status}\r\nContent-Length: ${body.len()}\r\n")
+    if close { out.push_str("Connection: close\r\n") }
+    if t.status.starts_with("503") && !(r is .Full) { out.push_str("Retry-After: $retry\r\n") }
     out.push_str("Content-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=${t.token}$detail\r\n\r\n")
     if !to_head { out.push_str(body) }
 }
@@ -156,4 +237,34 @@ pub fn write_terminal_reply(is_options: bool, mut out: std.bytes.Bytes) {
     out.push_str("HTTP/1.1 200 OK\r\n")
     if is_options { out.push_str("Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT\r\n") }
     out.push_str("Connection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n")
+}
+
+/// Keep the exact received lines. Request parsing has already refused folding.
+fn write_trace(h: Head, mut out: std.bytes.Bytes) {
+    let echo = std.bytes.Bytes.new()
+    let (_, first) = line_at(h.raw.view_of(), 0)
+    if std.bytes.find_byte(h.bytes(h.second), 0, h.second.len.to_u64(), '@') < h.second.len.to_u64() {
+        let target = Target.of(h) catch { HeadError.Malformed | HeadError.BadField => return }
+        echo.push_str("TRACE ")
+        push_target(h, target, false, mut echo)
+        echo.push_bytes(h.raw.view_range(h.third.off.to_u64() - 1, first))
+    } else {
+        echo.push_bytes(h.raw.view_range(0, first))
+    }
+    for f in h.fields {
+        let name = std.text.ascii_lower_str(h.text(f.name))
+        let hide = false
+        for word in ["auth", "cookie", "token", "secret", "password", "session", "key", "jwt", "signature"] {
+            if name.contains(word) { hide = true }
+        }
+        if hide { continue }
+        let at = f.name.off.to_u64()
+        let (_, next) = line_at(h.raw.view_of(), at)
+        echo.push_bytes(h.raw.view_range(at, next))
+    }
+    echo.push_str("\r\n")
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: message/http\r\nConnection: close\r\n")
+    push_length(echo.len(), mut out)
+    out.push_str("\r\n")
+    out.push_bytes(echo.view_of())
 }

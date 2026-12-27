@@ -1,7 +1,8 @@
 /// A model of the two promises that the event loops make to each other in
 /// `lane.blood`: with `-max-conns` a free place is always noticed, and a
 /// shutdown closes the shared listener once, after the last loop has left it.
-/// Each step is one atomic access or one system call of the real code.
+/// Model one bounded counter at a time, with other capacity exhausted.
+/// An unsuccessful compare-exchange leaves no state change.
 namespace proxy
 
 const DOORS: u64 = 2
@@ -12,7 +13,7 @@ enum At {
     Idle
     /// It has counted itself in and will accept now.
     Counted
-    /// It counted itself in and found the house full.
+    /// It has found the house full and is about to stop listening.
     Full
     /// It has to give a place back.
     Leaving
@@ -79,7 +80,7 @@ fn go(m: HouseModel, s: House, i: u64) -> Option<House> {
         .Idle => {
             if !d.listening || s.queue == 0 { return .None }
             d.at = if s.active >= m.places { .Full } else { .Counted }
-            next.active += 1
+            if d.at == .Counted || m.wakes == .AnyFull { next.active += 1 }
         },
         .Counted => {
             next.misused = s.misused || s.closed > 0
@@ -91,8 +92,10 @@ fn go(m: HouseModel, s: House, i: u64) -> Option<House> {
             }
         },
         .Full => {
-            d.at = .Leaving
-            d.listening = false
+            d.at = .Idle
+            d.listening = s.active < m.places
+            // Negative control: the old increment followed by a rollback.
+            if m.wakes == .AnyFull { d.at = .Leaving }
         },
         .Leaving => {
             let wakes = match m.wakes {
@@ -201,4 +204,13 @@ test "the model notices a wake-up too many and one too few" {
         let found = verify.spec<HouseModel, House, HouseMove>(m).try_explore(.{ name: "broken-house" })
         assert found.verdict is verify.Proof.Violated
     }
+}
+
+test "a failed reservation leaves the last occupied place visible to its owner" {
+    let occupied: Atomic<u64> = Atomic.new(0)
+    assert reserve(occupied, 1)
+    assert !reserve(occupied, 1)
+    assert occupied.fetch_sub(1, .SeqCst) == 1
+    assert reserve(occupied, 1)
+    assert reserve(occupied, 0)
 }

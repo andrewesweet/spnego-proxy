@@ -135,3 +135,164 @@ that was doing other work, with a Python client that is itself a large part of e
 | 2, no delay | 129 ms | 2.9 ms | 29.1 ms | 22.7 ms |
 
 With two loops the CPU time split 500 ms to 440 ms. All four runs ended with exit status 0.
+
+## Round two, part A, 27 December 2026
+
+The model roles changed between rounds. Claude Opus 5.6 led round one and
+GPT-6.3 Astra reviewed it. Astra led part A at high effort. DeepSeek V4.1
+Flash drafted the flags and their tests, the README and a TLS 1.3 process
+test. Opus had one review at high effort. Treat this as mixed-model work.
+
+### Implementation cost
+
+Counts are Git additions and deletions between successive milestones, including
+tests and contestant entries. Changes to shared code count with the group that
+introduced them. Durations are approximate elapsed minutes from the working
+log. The first three minutes covered the merge and reading. Tests and helper
+work overlapped implementation.
+
+| Group | Revisions | Added | Removed | Minutes |
+| --- | --- | ---: | ---: | ---: |
+| HTTP and all flags, including the new limits | d9e711c to e4725c7 | 438 | 134 | 5 |
+| Tunnel, admission and TLS tests | e4725c7 to a306883 | 469 | 47 | 7 |
+| Kerberos, breaker, 407 and integration, including ordinary HTTP close timing | a306883 to d4dc8a5 | 761 | 325 | 20 |
+| Atomic reservation and model | d4dc8a5 to d4a8687 | 29 | 13 | 1 |
+| Dropped login regression and early CONNECT refusal | b6f17d0 to 4cd1923 | 44 | 2 | 1 |
+| Review of tunnel endings, TLS errors, admission and name resolution | 4cd1923 to e6fd99e | 42 | 23 | 2 |
+| Review of KDC deadlines, proof and timestamp handling | e6fd99e to 93bbd84 | 173 | 38 | 2 |
+| TLS alert, open-breaker reuse and documentation-address fixtures | after the 2.1 merge | 68 | 8 | 1 |
+
+No race or new performance idea. Request parsing keeps the existing incremental
+scan. A raw byte count lets the reader reject an unterminated request before
+allocating more. Local replies use the same framing state as forwarding so a
+persistent client can reuse a connection only at a known request boundary.
+
+The poll loops still own both ends of a tunnel. Each direction keeps its own
+write clock, byte count and final drain. A cut uses the existing timer queue
+to check acknowledgements only while needed. The normal path does not poll
+TCP for acknowledgements. Compare-exchange reserves a place without briefly
+taking the count above the limit. Otherwise a concurrent release can miss
+the transition from full to free.
+
+One task admits attempts and serves tokens. One worker owns the TGT during
+an attempt. The token task keeps its own service ticket and can serve a
+request while a refresh waits. Moving the login state through Blood channels
+made the single owner explicit. A scripted KDC and clock made it easy to
+exercise a pause without waiting 17 minutes. The live KDC caught a lifetime
+error in the C login options between calls that the scripted layer could
+not see. The options now live as long as the login context.
+
+### Foreign calls
+
+No Blood `unsafe`. The MIT shim changed by +518 and -191 lines, to 628 lines.
+The previous C and FFI table describes round one. In part A the six Blood
+entry points are setup, begin, login, service, token and free. Setup still
+selects the configuration before threads start. Begin and service are new.
+Begin sends the initial request and returns at the challenge. Login takes
+the password read there. Service asks for a ticket separately. Token uses
+MIT to make the authenticator and wraps the result in SPNEGO. Free destroys
+either handle. The separate contexts avoid sharing mutable MIT state between
+tasks. The shim no longer links GSSAPI.
+
+MIT's automatic exchanges can retry a proof without asking Blood. The C
+code drives the MIT step APIs, reads configured KDC entries, uses a bounded
+TCP transfer per packet, reports whether it sent the AS request and proof,
+and preserves the KDC's numeric error. This gives Blood control of the
+second file read, the mark, proof count and ticket replacement. The port
+uses TCP with listed KDCs or DNS SRV discovery.
+
+Three more bindings expose state that the standard library lacks.
+`SSL_version` selects half-close behaviour. `ERR_peek_error` distinguishes
+a TLS alert without consuming the diagnostic. Linux `ioctl(SIOCOUTQ)` tells
+the loop when a cut side has acknowledged its last byte before a reset.
+
+
+### Review and checks
+
+The review found that `getaddrinfo` could outlive the KDC deadline. For a
+non-numeric KDC address a detached resolver owns only a copy of the name
+and port. A timed condition wait releases the caller. Late results are
+freed by the resolver. Connection attempts share the time left between
+KDCs and addresses. A challenge can continue with error 91. After a proof
+is sent there is no fallback transmission. A bounded set of time intervals
+keeps a corrected clock from following a temporary jump into the future.
+A disposable C harness under AddressSanitizer and UndefinedBehaviorSanitizer
+checked a delayed resolver, late cleanup and disjoint timestamp ranges.
+This did not move the host clock. A disposable MIT KDC also worked by name.
+
+Seed 1 caught a second login after error 44 and a lost AS answer. The
+shim now distinguishes a lost answer from an unsent request. The wire
+shutdown cases caught an HTTP close delayed by the CONNECT drain. The
+trace checker then caught the opposite error on a CONNECT refused before
+admission. The port now remembers the method before validation.
+
+The native macOS GSS.framework case FEAT-AUTH-10 cannot run on Linux.
+Linux exercises password mode with MIT Kerberos. It cannot establish
+anything about the default macOS credential cache. The ruling on this
+case removes the startup probe under BREAKER-6. A macOS trial is separate.
+
+### Contract 2.1 results
+
+From the start of part A to the wire result took about 68 minutes, including
+the review, the contract correction, waiting for the shared machine and
+the test runs. There was no benchmark.
+
+- `lab check -c blood` passed. Blood ran 164 tests. The keep-alive test
+  expires both tickets, opens the breaker and checks three paths. A live
+  authenticated connection carries the GET without a token. A lost
+  connection and a CONNECT both need a token and get a refusal.
+- `lab conform -c blood` passed all 224 wire demands, 98 P0, 106 P1 and 20 P2.
+  Version 2.1 corrected the one-407 script and the order of the TLS 1.2
+  alerts. All three corrected cases also passed separately.
+- `lab native -c blood` passed all 16 checks available on Linux. The only
+  uncovered demand was FEAT-AUTH-10, as above.
+- `lab trace` with `-known none` accepted all 314 tunnel and 116 breaker
+  scenarios on each of seeds 1, 2, 3, 17 and 42. That is 2,150 accepted,
+  none rejected, none undecided and no tool errors.
+
+### BREAKER-17 follow-up
+
+The review after the first submission found that moving away from MIT’s
+automatic exchanges had removed discovery for realms without a listed KDC.
+The follow-up took about six minutes to implement and test locally. The
+shim changed by +149 and −10 lines. There are two build and native runner
+changes, a 154-line C test and a 20-line fixture script.
+
+The six Blood calls are unchanged. The C shim now links `libresolv`.
+`profile_get_boolean` reads `dns_lookup_kdc` only if no KDC is listed.
+The default is true. `res_ninit`, `res_nquery` and `res_nclose` handle one
+SRV query. `ns_initparse`, `ns_msg_getflag`, `ns_parserr`, `ns_get16`,
+`ns_name_uncompress` and `res_hnok` parse and validate the answer. DNS
+messages are limited to 65,535 bytes. The record length bounds target
+decoding. The resolver rejects compression loops. `arc4random_uniform`
+draws within each priority. The order lasts only for the attempt so the
+proof can follow the challenge to the same KDC. A monotonic timed join
+cancels a stalled SRV query at the remaining attempt deadline.
+
+`sh tools/check_srv.sh` first ran under FEAT-AUTH-7.native. It scripts the
+resolver at link time and uses a disposable MIT KDC. Priority 10 refuses
+the connection and priority 20 serves the login and the service ticket.
+The test also checks the two ends of the weighted draw, listed KDCs,
+explicit true and false, the default, an absent realms section, a root
+target, an empty answer, a cut at each byte, looping names and a silent
+resolver. The normal test passes 100 ms of remaining budget. A separate
+run with the full 30 seconds passed under AddressSanitizer and
+UndefinedBehaviorSanitizer. The five wire demands STD-B3.2, FEAT-AUTH-1,
+FEAT-RULE-15, FEAT-TUNNEL-2.wire and FEAT-TLS-3.wire passed on the updated
+binary. The full 2.1 trace and wire totals above refer to the first submission.
+
+### Contract 2.2
+
+FEAT-RULE-49 now runs the resolver check on its own. Two targets at
+priority 20 carry weights 1 and 9. Either can serve the login. When a KDC
+is listed, the scripted alternative is unreachable. The silent case also
+checks that cancellation finished before the attempt returned. This took
+about two minutes of editing (+33/−10 in the manifest and fixture, including
++26/−8 in test C). No production or Blood FFI changes.
+
+The native runner has no single-rule filter. I ran the FEAT-RULE-49
+manifest command and checked its expected output. It passed. All eight
+selected wire cases passed on the same binary as 5dcc192, using the 2.2
+lab on one core. These were both STD-B3.2 cases, the five authenticator
+time cases in the audit and `keepalive-2-open-breaker`. The orchestrator
+runs the full gate.
