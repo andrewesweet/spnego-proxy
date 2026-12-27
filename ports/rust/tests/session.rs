@@ -1281,3 +1281,32 @@ async fn authenticated_keep_alive_skips_due_refresh_and_an_open_breaker() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+/// HTTP-18. The client learns of the error before it has sent its body, and goes on sending for
+/// longer than an ordinary close would wait.
+#[tokio::test]
+async fn an_early_error_survives_a_client_that_keeps_sending() {
+    let upstream = scripted(|_, mut wire| async move {
+        let _ = wire.read_head_bytes().await;
+        let _ = wire
+            .write_all(b"HTTP/1.1 413 Too Large\r\nContent-Length: 4\r\n\r\nstop")
+            .await;
+        let (rest, _) = wire.read_to_eof().await;
+        assert!(rest.len() < 2000, "the upload goes on");
+    })
+    .await;
+    let (tokens, _) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(upstream, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    let head = "POST http://example.test/ HTTP/1.1\r\nHost: example.test\r\nContent-Length: 9000000\r\n\r\n";
+    client.write_all(head.as_bytes()).await.expect("send head");
+    let answer = read_response(&mut client).await;
+    assert_eq!((answer.status(), &answer.body[..]), (413, &b"stop"[..]));
+    assert_eq!(answer.header("Connection"), Some("close"));
+    for _ in 0..20 {
+        client.write_all(&[b'x'; 1000]).await.expect("send on");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (rest, error) = client.read_to_eof().await;
+    assert!(rest.is_empty() && error.is_none(), "{error:?}");
+}

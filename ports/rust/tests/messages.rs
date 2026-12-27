@@ -911,3 +911,74 @@ async fn via_records_the_version_received_in_each_direction() {
         }
     }
 }
+
+/// HTTP-15. The server gets the request as if the user information had been absent.
+#[tokio::test]
+async fn user_information_in_the_target_goes_nowhere() {
+    for direct in [false, true] {
+        let route = route(direct, ok).await;
+        let host = &route.host;
+        for field in ["", "Authorization: Basic  dTpw\r\n"] {
+            let mut client = Wire::connect(route.proxy.addr).await;
+            let request = format!(
+                "GET http://us%20er:hunter2@{host}/p@q HTTP/1.1\r\nHost: {host}\r\n{field}\r\n"
+            );
+            client.write_all(request.as_bytes()).await.expect("send");
+            assert_eq!(read_response(&mut client).await.status(), 200);
+        }
+        let requests = route.server.requests();
+        for (request, authorization) in requests.iter().zip([None, Some("Basic  dTpw")]) {
+            let target = if direct {
+                "/p@q".to_owned()
+            } else {
+                format!("http://{host}/p@q")
+            };
+            assert_eq!(request.target(), target);
+            assert_eq!(request.header("Host"), Some(host.as_str()));
+            assert_eq!(request.header("Authorization"), authorization);
+            assert!(!format!("{request:?}").contains("hunter2"));
+        }
+        assert_eq!(requests.len(), 2);
+    }
+}
+
+/// HTTP-17 with HTTP-14: an endless response line costs the server connection only.
+#[tokio::test]
+async fn a_response_head_over_the_limit_gets_502() {
+    for direct in [false, true] {
+        let route = route(direct, |head| match head.target() {
+            target if target.ends_with("/next") => ok(head),
+            _ => [
+                b"HTTP/1.1 200 OK\r\nX: ",
+                &vec![b'p'; (1 << 20) + (8 << 10)][..],
+            ]
+            .concat(),
+        })
+        .await;
+        let host = &route.host;
+        let mut client = Wire::connect(route.proxy.addr).await;
+        for (path, status) in [("long", 502), ("next", 200)] {
+            let request = format!("GET http://{host}/{path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            client.write_all(request.as_bytes()).await.expect("send");
+            let answer = read_response(&mut client).await;
+            assert_eq!(answer.status(), status);
+            if status == 502 {
+                assert_eq!(
+                    answer.header("Proxy-Status"),
+                    Some("spnego-proxy; error=http_protocol_error")
+                );
+                assert_eq!(answer.header("Connection"), None);
+            }
+        }
+        assert_eq!(route.server.connection_count(), 2);
+
+        if !direct {
+            let mut client = Wire::connect(route.proxy.addr).await;
+            let request = b"CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n\r\n";
+            client.write_all(request).await.expect("send");
+            let answer = read_response(&mut client).await;
+            assert_eq!(answer.status(), 502);
+            assert_eq!(answer.header("Connection"), Some("close"));
+        }
+    }
+}

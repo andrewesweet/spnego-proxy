@@ -18,7 +18,9 @@ use tokio_util::sync::CancellationToken;
 use crate::auth::queue::{Stamp, Tokens};
 use crate::dial::{Conn, Dialer, Upstream};
 use crate::error::ProxyError;
-use crate::exchange::{Failure, Terms, exchange, final_head, relay_response, response_head, via};
+use crate::exchange::{
+    Done, Failure, LINGER, Terms, exchange, final_head, relay_response, response_head, via,
+};
 use crate::http::body::{Framing, FramingError, request_framing};
 use crate::http::head::{
     REQUEST_HOP_BY_HOP, RequestError, RequestHead, Target, Version, parse_request,
@@ -44,10 +46,6 @@ pub struct Config {
     pub forwarded: bool,
     pub x_forwarded_for: bool,
 }
-
-/// How long to keep reading from a client that has been told the connection is over. Closing with
-/// unread data would send a reset, which can destroy the response before the client reads it.
-const LINGER: Duration = Duration::from_secs(5);
 
 /// Reads what the client still sends, for at most [`LINGER`].
 ///
@@ -151,6 +149,8 @@ struct Session<'a> {
     keep_on_error: bool,
     bypass: bool,
     connect: bool,
+    /// Part of the current request may still be on its way from the client.
+    unread: bool,
 }
 
 /// A client and a server that talk to each other through this proxy.
@@ -207,6 +207,7 @@ async fn converse(
         keep_on_error: false,
         bypass: false,
         connect: false,
+        unread: false,
     };
     let end = if config.allow_list.allows(client_addr.ip()) {
         session.run().await
@@ -251,7 +252,7 @@ impl Session<'_> {
         match end {
             Next::Close => {
                 if client.shutdown().await.is_ok() {
-                    if self.connect || buf.starts_with(b"CONNECT ") {
+                    if self.connect || self.unread || buf.starts_with(b"CONNECT ") {
                         linger(&mut client).await;
                     } else {
                         // Ordinary HTTP keeps its short close, including at shutdown.
@@ -389,9 +390,8 @@ impl Session<'_> {
 
     async fn handle(&mut self, mut head: RequestHead, framing: Framing) -> Next {
         let with_body = !head.is("HEAD");
-        self.keep_on_error = !head.is_connect()
-            && !head.closes()
-            && matches!(framing, Framing::None | Framing::Length(0));
+        self.unread = !matches!(framing, Framing::None | Framing::Length(0));
+        self.keep_on_error = !head.is_connect() && !head.closes() && !self.unread;
         if let Err(error) = self.check(&head) {
             return self.answer(error, with_body).await;
         }
@@ -645,9 +645,13 @@ impl Session<'_> {
             &terms,
         )
         .await;
+        self.unread &= !matches!(
+            result,
+            Ok(Done::Reusable | Done::Closing) | Err(Failure::Reusable(..))
+        );
         match result {
-            Ok(true) => Next::Continue,
-            Ok(false) => Next::Close,
+            Ok(Done::Reusable) => Next::Continue,
+            Ok(Done::Closing | Done::Unread) => Next::Close,
             Err(failure) => {
                 self.keep_on_error = matches!(failure, Failure::Reusable(..));
                 match self.fail(failure, head).await {

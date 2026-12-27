@@ -6,6 +6,7 @@
 
 use std::fmt::Display;
 use std::io::Write;
+use std::ops::Range;
 
 use bytes::{Bytes, BytesMut};
 
@@ -233,6 +234,8 @@ pub struct RequestHead {
     pub authority: Authority,
     pub version: Version,
     pub fields: Fields,
+    /// Where the received head has user information, with the `@` after it. Nothing else keeps it.
+    user_info: Option<Range<usize>>,
 }
 
 impl RequestHead {
@@ -275,7 +278,8 @@ impl RequestHead {
         out
     }
 
-    /// The parser rejects folded requests, so every field occupies exactly one line.
+    /// The received head, without user information and the fields that may hold a secret. The
+    /// parser rejects folded requests, so every field occupies exactly one line.
     pub fn trace_echo(&self) -> Vec<u8> {
         let mut echo = Vec::new();
         for (i, line) in self
@@ -305,7 +309,14 @@ impl RequestHead {
                     continue;
                 }
             }
-            echo.extend_from_slice(line);
+            match &self.user_info {
+                // Its line is the first, so positions in the head are positions in the line.
+                Some(secret) if i == 0 => {
+                    echo.extend_from_slice(&line[..secret.start]);
+                    echo.extend_from_slice(&line[secret.end..]);
+                }
+                _ => echo.extend_from_slice(line),
+            }
         }
         echo
     }
@@ -482,13 +493,14 @@ fn parse_request_with<'h>(
         return Err(RequestError::Host);
     }
 
-    let (target, authority) = parse_target(head, method, raw_target, host)?;
+    let (target, authority, user_info) = parse_target(head, method, raw_target, host)?;
     Ok(RequestHead {
         method: head.slice_ref(method.as_bytes()),
         target,
         authority,
         version,
         fields,
+        user_info,
     })
 }
 
@@ -497,11 +509,11 @@ fn parse_target(
     method: &str,
     raw: &str,
     host: Option<&str>,
-) -> Result<(Target, Authority), RequestError> {
+) -> Result<(Target, Authority, Option<Range<usize>>), RequestError> {
     if method == "CONNECT" {
         let authority = Authority::parse(raw).ok_or(RequestError::Target)?;
         return match authority.port {
-            Some(_) => Ok((Target::Tunnel, authority)),
+            Some(_) => Ok((Target::Tunnel, authority, None)),
             None => Err(RequestError::PortlessConnect),
         };
     }
@@ -517,7 +529,7 @@ fn parse_target(
         };
         let authority = host.and_then(Authority::parse).ok_or(RequestError::Host)?;
         let scheme = Bytes::from_static(b"http");
-        return Ok((Target::Resource { scheme, path }, authority));
+        return Ok((Target::Resource { scheme, path }, authority, None));
     }
 
     let (scheme, rest) = raw.split_once("://").ok_or(RequestError::Target)?;
@@ -539,8 +551,30 @@ fn parse_target(
     } else {
         scheme.to_ascii_lowercase().into()
     };
+    // RFC 9110 §4.2.4 would have this refused. Some clients send it beside an Authorization field,
+    // so the request is served as if it were absent.
+    let (user_info, authority) = match authority.split_once('@') {
+        Some((user, host)) if is_user_info(user) => {
+            let start = raw.len() - rest.len();
+            let start = start + (raw.as_ptr().addr() - head.as_ptr().addr());
+            (Some(start..start + user.len() + 1), host)
+        }
+        Some(_) => return Err(RequestError::Target),
+        None => (None, authority),
+    };
     let authority = Authority::parse(authority).ok_or(RequestError::Target)?;
-    Ok((Target::Resource { scheme, path }, authority))
+    Ok((Target::Resource { scheme, path }, authority, user_info))
+}
+
+/// RFC 3986 §3.2.1.
+fn is_user_info(text: &str) -> bool {
+    let escaped = text.split('%').skip(1).all(|rest| {
+        matches!(rest.as_bytes(), [a, b, ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit())
+    });
+    escaped
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:".contains(&b))
 }
 
 pub fn parse_response(head: &Bytes) -> Result<ResponseHead, ResponseError> {
