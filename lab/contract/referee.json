@@ -4,6 +4,7 @@
     "b3-2-upstream-407-*",
     "cli-drain-timeout-negative",
     "errors-1-credential-reuse",
+    "keepalive-2-open-breaker",
     "noproxy-7-get-*",
     "auth-3-spn",
     "auth-cached-ticket-*",
@@ -506,12 +507,17 @@
       "rule-breaker-3-abandoned-login"
     ],
     "repeat-time": [
+      "auth-cached-ticket-reuse",
+      "auth-get-connect-tokens",
       "b3-2-upstream-407-connect",
+      "breaker-concurrent-probe-success",
+      "breaker-probe-success-concurrent",
       "rule-breaker-10-held-ticket",
       "rule-breaker-16-connect-retry",
       "rule-breaker-16-post-407",
       "rule-breaker-16-refresh-limit",
-      "rule-promise-tunnel-7-challenge-retry"
+      "rule-promise-tunnel-7-challenge-retry",
+      "tunnel-4-get-connect-tokens"
     ],
     "retry-after": [
       "breaker-open",
@@ -520,6 +526,9 @@
       "rule-breaker-13-longest-wait",
       "rule-breaker-2-silent-deadline",
       "rule-breaker-8-unreached"
+    ],
+    "reuse-refused": [
+      "keepalive-2-open-breaker"
     ],
     "route-as-tcp": [
       "rule-tunnel-6-route-unroutable",

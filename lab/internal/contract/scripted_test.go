@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -45,5 +46,35 @@ func TestScriptedConnectTarget(t *testing.T) {
 		if err := checkRequest(m, exp, Vars{}); (err == nil) != tc.match {
 			t.Errorf("%s %s against %s: got %v, want match %v", tc.method, tc.got, tc.want, err, tc.match)
 		}
+	}
+}
+
+// The proxy can close with the 407 body unread. Its reset may arrive
+// before the script ends its writing side.
+func TestChallengeResetBeforeHalfClose(t *testing.T) {
+	const head = "HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\nContent-Length: 6\r\n\r\n"
+	s, err := StartScripted("upstream", []ConnScript{{Steps: []UpstreamStep{
+		{Op: "send", Text: head + "denied"},
+		{Op: "wait", WaitMS: 50},
+		{Op: "half_close"},
+		{Op: "expect_closed"},
+	}}}, Vars{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	c, err := net.DialTimeout("tcp", s.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(c, make([]byte, len(head))); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.(*net.TCPConn).SetLinger(0)
+	_ = c.Close()
+	if errs := s.Finish(time.Second); len(errs) > 0 {
+		t.Fatalf("valid reset: %v", errs)
 	}
 }

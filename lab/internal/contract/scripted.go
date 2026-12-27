@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -387,6 +389,12 @@ func (s *ScriptedServer) runConn(conn net.Conn, idx int, script ConnScript) {
 	br := bufio.NewReader(conn)
 	for stepIdx, st := range script.Steps {
 		if err := s.runStep(conn, br, st); err != nil {
+			// A proxy may reset a 407 connection with the body unread. If
+			// the reset won the race, still check for buffered extra bytes.
+			if st.Op == "half_close" && errors.Is(err, syscall.ENOTCONN) &&
+				stepIdx+1 < len(script.Steps) && script.Steps[stepIdx+1].Op == "expect_closed" {
+				continue
+			}
 			s.addErr("%s connection #%d step %d (%s): %v", s.name, idx+1, stepIdx+1, st.Op, err)
 			return
 		}

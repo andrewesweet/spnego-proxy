@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
 // runLaterRequests checks what follows a good exchange on the same connection:
@@ -254,6 +257,9 @@ func runTunnelMemory(ctx context.Context, cc *CaseContext) error {
 }
 
 func init() {
+	registerCoded(CodedCase{ID: "keepalive-2-open-breaker", Catalogue: "FEAT-KEEPALIVE-2", Parallel: true,
+		Catches: "refuses a later GET on an authenticated connection or asks for another token when the breaker opens",
+		Run:     runOpenBreakerReuse})
 	registerCoded(CodedCase{ID: "keepalive-3-later-requests", Catalogue: "FEAT-KEEPALIVE-3", Parallel: true,
 		Catches: "drops a malformed later request without the 400 it is owed, or answers when no request came",
 		Run:     runLaterRequests})
@@ -263,4 +269,137 @@ func init() {
 	registerCoded(CodedCase{ID: "tunnel-5-memory", Catalogue: "FEAT-TUNNEL-5",
 		Catches: "keeps the bytes that a busy tunnel has already sent",
 		Run:     runTunnelMemory})
+}
+
+// runOpenBreakerReuse separates the life of an authenticated connection
+// from that of the ticket which opened it (BREAKER-10 (e)).
+func runOpenBreakerReuse(ctx context.Context, cc *CaseContext) error {
+	const lifetime = 5 * time.Second
+	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{TicketLifetime: lifetime})
+	if err != nil {
+		return err
+	}
+	defer k.Stop()
+	defer relay.Close()
+	// A proxy may dial before it has a credential. Count requests, not dials.
+	type received struct {
+		index int
+		req   *Message
+	}
+	seen := make(chan received, 3)
+	up, err := startRuleServer(func(s *ruleServer, index int, c net.Conn) {
+		br := bufio.NewReader(c)
+		for i := 0; i < 2; i++ {
+			r, err := ReadRequest(br, false)
+			if err != nil {
+				return
+			}
+			select {
+			case seen <- received{index, r}:
+			case <-s.Done():
+				return
+			}
+			if _, err := io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"); err != nil {
+				return
+			}
+		}
+	})
+	if err != nil {
+		return err
+	}
+	defer up.Close()
+	pw, err := copyPasswordFile(k, k.Password+"\n", 0o600)
+	if err != nil {
+		return err
+	}
+	const pause = 30 * time.Second
+	p, err := cc.startProxyNoProofLimit(ctx, k, up.Addr(), "-password-file", pw, "-cb-threshold", "1", "-cb-timeout", pause.String())
+	if err != nil {
+		return err
+	}
+	defer p.Stop()
+	c, err := net.DialTimeout("tcp", p.Addr, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	br := bufio.NewReader(c)
+	get := func(path string) (received, error) {
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		target := "http://example.com/" + path
+		if _, err := fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: example.com\r\n\r\n", target); err != nil {
+			return received{}, err
+		}
+		m, err := ReadResponse(br, false)
+		if err != nil {
+			return received{}, err
+		}
+		if m.StatusCode != 200 || string(m.Body) != "OK" {
+			return received{}, fmt.Errorf("GET %s: want 200 with OK, got status %d and %d bytes", path, m.StatusCode, len(m.Body))
+		}
+		select {
+		case got := <-seen:
+			if got.req.Method != "GET" || got.req.Target != target {
+				return received{}, fmt.Errorf("GET %s: wrong request at the upstream", path)
+			}
+			return got, nil
+		default:
+			return received{}, fmt.Errorf("GET %s: answered without forwarding", path)
+		}
+	}
+	first, err := get("first")
+	if err != nil {
+		return err
+	}
+	if _, err := newTokenBook(k).read(first.req.Joined("Proxy-Authorization"), "first GET"); err != nil {
+		return err
+	}
+	// Let both tickets end, then fail one login in another session.
+	if err := sleepCtx(ctx, lifetime+2*time.Second); err != nil {
+		return err
+	}
+	if err := os.WriteFile(pw, []byte("wrong-password\n"), 0o600); err != nil {
+		return err
+	}
+	before := countKDC(relay)
+	start := time.Now()
+	m, err := sendRequestAndRead(p.Addr, testGET)
+	if err != nil {
+		return err
+	}
+	if err := cc.refused(m, "wrong password", 500, 0, credentialErrBody); err != nil {
+		return err
+	}
+	if _, err := oneLogin(relay, before, "wrong password"); err != nil {
+		return err
+	}
+	// With a good password only the open breaker can bar a new login.
+	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0o600); err != nil {
+		return err
+	}
+	n := relay.Requests()
+	m, err = sendRequestAndRead(p.Addr, testGET)
+	if err != nil {
+		return err
+	}
+	if time.Since(start) > time.Second {
+		return notMeasured("the opening and probe took too long to judge Retry-After")
+	}
+	if err := cc.refused(m, "new session", 503, pause, ""); err != nil {
+		return err
+	}
+	second, err := get("second")
+	if err != nil {
+		return err
+	}
+	if first.index != second.index || len(second.req.Values("Proxy-Authorization")) != 0 {
+		return errors.New("second GET: want the same upstream connection without Proxy-Authorization")
+	}
+	if err := sleepCtx(ctx, 100*time.Millisecond); err != nil {
+		return err
+	}
+	if delta := relay.Requests() - n; delta != 0 {
+		return fmt.Errorf("%d messages to the KDC with the breaker open, want none", delta)
+	}
+	return nil
 }

@@ -37,13 +37,18 @@ Each word is defined here and nowhere else. The rules use only these.
 
 **Requests**
 
-- **Request that needs a credential:** a request whose route is the upstream proxy with a token,
-  while no usable service ticket is held. That it is refused in the end does not change this. It
-  needs one from the moment when the proxy has its complete header, until it is sent or refused or
-  its client has left. A request whose token the upstream has refused can come to need one too
-  (BREAKER-16).
-- **Send, forward:** the proxy hands the request with a token to the upstream path. Each time is one
-  **transmission**. A CONNECT has at most two, any other request at most one (BREAKER-16).
+- **Request that needs a token:** every CONNECT to the upstream proxy, and every plain request
+  to it except one that uses a connection on which this client session is already authenticated.
+  If that connection proves unusable before any byte of the request has been sent, the request
+  needs a new connection and a token. All these rules apply as if it had just arrived.
+- **Request that needs a credential:** a request that needs a token while no usable service ticket
+  is held. That it is refused in the end does not change this. It needs a credential from the
+  moment when the proxy has its complete header and it needs a token, until it is sent or refused
+  or its client has left. A request whose token the upstream has refused can come to need a
+  credential too (BREAKER-16).
+- **Send, forward:** the proxy hands the request to the upstream path, with a token if and only
+  if it needs one. Each time is one **transmission**. A CONNECT has at most two, any other request
+  at most one (BREAKER-16).
 - **Refuse:** an error of the proxy's own is ready to be sent (BREAKER-12 to 14).
 - **Final outcome:** a request is refused, or the upstream's answer to its last transmission is
   taken. A 407 is no such answer: it leads to a second transmission or to a refusal. Each request has
@@ -126,10 +131,10 @@ its failed logons separately.
 **Source:** hazard, and the product promise that concurrent callers wait
 **Level:** MUST
 **Reading:** The proxy is a Kerberos client with one identity and one target service. All its
-requests need the same ticket, so a second attempt beside the first gains nothing. With a wrong
-password, 20 parallel attempts cost 20 failed logons before the first answer arrives (H1). So there
-is one place, and whoever finds it taken joins. The four cases below are complete. They are judged
-in one step, because a check that is made before a wait is stale after it.
+requests that need a token can use the same ticket, so a second attempt beside the first gains
+nothing. With a wrong password, 20 parallel attempts cost 20 failed logons before the first answer
+arrives (H1). So there is one place, and whoever finds it taken joins. The four cases below are
+complete. They are judged in one step, because a check made before a wait is stale after it.
 **Rule:** Given a request that needs a credential, when it arrives, then in one step the first
 case that fits applies:
 
@@ -325,7 +330,7 @@ good, so the next attempt uses it. Renewal costs no password, but a proxy that r
 a healthy KDC. So it gets a time and a number. The only time that the product names is the replacement
 time.
 **Rule:** In both modes:
-(a) an attempt is admitted only in the step in which a request whose route is the upstream arrives,
+(a) an attempt is admitted only in the step in which a request that needs a token arrives,
 or in which the proxy reads a 407 to one (BREAKER-16). Outside an attempt the proxy sends nothing to
 a KDC and does not look for one. This holds at the start of the process, when a clock runs
 out, and when the password file or the cache changes.
@@ -335,7 +340,7 @@ except under BREAKER-7;
 (c) a TGS request with the RENEW option is sent only from the replacement time of the TGT on;
 (d) each TGT is presented for renewal at most once, copies of that one request apart, and when the
 KDC declines with an error that BREAKER-7 does not name, the attempt goes on with what else it may do;
-(e) given a request for the upstream that arrives while a usable service ticket is held and the TGT is
+(e) given a request that needs a token and arrives while a usable service ticket is held and the TGT is
 due, then this request causes a refresh in the same step. It is not in the refresh, and BREAKER-10 (d)
 forwards it at once. There are four exceptions:
 
@@ -370,6 +375,39 @@ replacement at the KDC: an AS exchange, or a renewal that was granted. A TGT wit
 minutes: the early end that "usable" allows can then cover the whole last sixth. A proxy that uses it
 fully never holds a usable TGT that is due, so its login can come with a service ticket that has ended
 too. A test sees a missing refresh only where the service ticket is clearly younger than its TGT.
+
+### BREAKER-17 The proxy finds the KDCs of the realm within the attempt
+
+> [RFC 4120 §7.2.2] Kerberos servers (KDCs) supporting IP transports MUST accept TCP requests
+
+> [RFC 4120 §7.2.3.2] The Service name for Kerberos is always "kerberos".
+
+> [RFC 2782 §Priority] A client MUST attempt to contact the target host with the lowest-numbered priority it can reach
+
+**Source:** RFC 4120 §§7.2.2 and 7.2.3.2, RFC 2782 and the product promise to honour the realm's
+KDC list and an explicit `dns_lookup_kdc` setting.
+**Level:** MUST, except for the SHOULD on weight.
+**Reading:** The proxy is a Kerberos client. RFC 4120 requires TCP support. It recommends discovery
+and requires deployments using SRV to publish both TCP and UDP records for a domain-style realm.
+It does not say when a client must consult DNS. The product gives the operator's KDC list precedence
+and makes the explicit switch binding. The service record supplies the port as well as the host.
+A lookup that takes longer than the attempt would strand callers (H3).
+**Rule:** Given an attempt that needs to locate a KDC, the proxy uses the KDCs listed for the realm
+in `krb5.conf` if there are any. It needs no SRV query then. With no listed KDC and
+`dns_lookup_kdc = true`, it asks for SRV records for `_kerberos._tcp.<REALM>` and uses the
+advertised ports. It MUST try the lowest numbered priority it can reach. Within one priority it
+SHOULD select by weight as in RFC 2782. A sole target of `.` means there is no service.
+With `dns_lookup_kdc = false` it sends no KDC SRV query.
+Discovery is part of the attempt. It never runs outside one (BREAKER-6 (a)) and ends by that
+attempt's limit `L` (BREAKER-3). Finding no KDC counts as a failure just like an unreachable KDC
+(BREAKER-8).
+**Freedom:** With the setting absent the port chooses the default and names it in its README.
+A port may use its library's choice among equal priorities. For example, MIT Kerberos orders by
+priority alone. It may also use UDP or a KDC proxy.
+**Broken by:** The operator enables discovery and lists no KDC. A proxy refuses every login
+without asking DNS. Or a resolver that never answers keeps an attempt alive past `L`.
+**Undecided:** A wire test cannot tell a cached answer from a missing lookup. The native check
+uses a scripted resolver and judges priority, never the order among equal priorities.
 
 ### BREAKER-7 A TGT that the KDC refuses is replaced
 
@@ -546,8 +584,12 @@ then none of them delays, changes or ends:
 (b) a request that was already forwarded. For a CONNECT that ends when its 407 has been read. From then on
 BREAKER-16 decides, and the request can wait for an attempt. Other requests keep this protection;
 (c) a request that goes direct under `-noproxy`;
-(d) a request for the upstream that arrives while a usable service ticket is held. It is forwarded
-with a token at once, and does not wait for a refresh.
+(d) a request that needs a token and arrives while a usable service ticket is held. It is forwarded
+with a token at once, and does not wait for a refresh;
+(e) a plain request on a connection on which this client session is already authenticated. It is
+forwarded on that connection at once, without a token, even after the ticket has ended. Nothing in
+BREAKER delays or refuses it. It causes no attempt and no refresh. Neither (d) nor BREAKER-6 (e)
+applies to it.
 **Freedom:** Where the ticket is kept, but never outside the memory of the process in password mode.
 The early end that "usable" allows.
 **Broken by:** The KDC goes down for an hour. The proxy opens its breaker and closes a working SSH
@@ -556,7 +598,7 @@ tunnel, or refuses requests while it holds a service ticket for eight more hours
 may stop using it early. In that time a KDC message proves nothing. A tunnel that ends within 1 s of an
 action of its endpoints.
 
-### BREAKER-11 Each request to the upstream carries a new authenticator
+### BREAKER-11 Each token for the upstream carries a new authenticator
 
 > [RFC 4120 §3.2.2] Authenticators MUST NOT be re-used and SHOULD be rejected if replayed to a server.
 
@@ -565,7 +607,9 @@ action of its endpoints.
 **Source:** RFC
 **Level:** MUST
 **Reading:** The proxy is the client of the Kerberos AP exchange, and the upstream is the server.
-Requests share the service ticket. They must not share the authenticator inside the token, or the
+A later plain request on an authenticated connection carries no token (STD-B2).
+Every CONNECT to the upstream carries one, including the second after a 407 (TUNNEL-7).
+Tokens can share the service ticket. They must not share an authenticator, or the
 upstream may reject all but one. The second quotation says what the server compares: the
 names, the time and the microseconds. So two tokens that look different can still be a replay.
 **Rule:** Given two messages that one process sends to the upstream, each with a token, then their
@@ -602,8 +646,9 @@ stands under the mark, the breaker and the proof count.
 **Rule:** The method decides first.
 Given a request that is not a CONNECT, when the proxy has read the header section of a 407 to it, then it
 is refused at once, with 502 and `error=proxy_internal_error; received-status=407`, as the public contract
-says. It is never sent again, whatever tickets are held. If case 4 below is the first that
-fits it, it causes the refresh in the same step, without being in it.
+says. It is never sent again, whatever tickets are held. If it carried a token and case 4 below is
+the first that fits it, it causes the refresh in the same step, without being in it. A request
+that carried no token causes no refresh.
 Given the first 407 to a CONNECT, whose token was made from service ticket T, when the proxy
 has read the header section of the 407, then in one step the first case that fits applies:
 
@@ -624,7 +669,7 @@ A second 407 to the same CONNECT leads to a refusal and to nothing else.
 In cache mode cases 3 and 4 do not fit, because the proxy cannot make the cache replace a ticket. The
 new token comes from what the cache supplies then.
 So in any time t at most 1 + floor(t / `C`) refreshes start, whatever the upstream and the clients do.
-Ordinary attempts come on top: one starts whenever a request comes and no usable service ticket is held.
+Ordinary attempts come on top: one starts whenever a request needs a credential and BREAKER-1 admits it.
 This bounds attempts, not packets.
 **Freedom:** Whether the second message uses the same connection (TUNNEL-7).
 **Broken by:** The upstream's key is changed at noon, and the proxy offers the old ticket until the
@@ -656,9 +701,9 @@ user for a password that nobody needs. If the proxy forwarded the request withou
 **Rule:** Given a request that is refused, then its error has a 5xx status and no
 `Proxy-Authenticate` field, and after the refusal the proxy hands no further byte of the request to the
 transport of the upstream connection. What it handed over before may still arrive. The upstream never
-receives a request without a token. For CONNECT there is no tunnel.
-So a request that never had a credential never reaches the upstream, and one that is refused after a 407
-was there once or twice before.
+receives a request that needed a token and got none. A later plain request on an
+authenticated connection needs no token (BREAKER-10 (e)). For a refused CONNECT there is no tunnel.
+A request refused after a 407 reached the upstream once or twice before the refusal.
 **Freedom:** Which 5xx (BREAKER-13). The proxy may already have opened a connection to the
 upstream. HTTP-14 decides whether the client connection stays open. What the
 proxy does with a 407 is said in BREAKER-16 and TUNNEL-7.
@@ -831,6 +876,10 @@ BREAKER-16 allows one. Later requests work as soon as that refresh has brought a
 
 ## State and events
 
+The breaker models and the invariants below cover requests that need a token. A plain request
+on an already authenticated connection does not enter this model. If that connection fails
+before the first byte, the request enters at arrival as defined above.
+
 #### The state
 
 | Variable | Values | Rules |
@@ -933,7 +982,7 @@ its time. The proxy learns of a KDC event only when it reads the reply.
 8. In any time t within a run, at most `N` + floor(t / `C`) of its attempts start (9).
 9. No attempt is older than `L`. No request is in two attempts, so none waits longer than `L` (2, 3, 16).
 10. A void attempt has sent nothing (3, 8).
-11. A request reaches the upstream only with a token. No byte is handed over after its refusal. A
+11. Every transmission in this model carries a token. No byte is handed over after a refusal. A
     CONNECT is sent at most twice, and the second time only after a 407. Any other request is sent at
     most once. No request has two final outcomes (2, 12, 16).
 12. No two messages of one process to the upstream share an authenticator (11).
