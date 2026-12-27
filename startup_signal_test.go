@@ -51,7 +51,10 @@ func TestSignalDuringStartDrains(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = cmd.Process.Kill() }()
+	defer func() { // for a test that fails early
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
 	_ = stderr.Close() // the proxy has its own copy
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond) // some systems drop what others refuse
