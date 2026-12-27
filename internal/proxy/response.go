@@ -137,6 +137,12 @@ var errContentLengthInvalid = errors.New("invalid Content-Length in upstream res
 // forbidden control octet in a header value (RFC 9110 §5.5 / RFC 9112 §11.1).
 var errMalformedResponse = errors.New("malformed upstream response header")
 
+// errUpstreamRejectedAuth is a sentinel error returned by readUpstreamResponse
+// when the upstream proxy answers 407: it refused this proxy's credentials
+// (RFC 9110 §11.7.2), so the client could not act on it. The body is not
+// closed, because Close reads it to its end; the caller closes the connection.
+var errUpstreamRejectedAuth = errors.New("upstream proxy answered 407 Proxy Authentication Required")
+
 // readUpstreamResponse reads and validates one upstream HTTP response. It
 // performs: ReadResponse, Content-Length error detection, content-length
 // validation, Transfer-Encoding / Content-Length conflict resolution,
@@ -167,6 +173,10 @@ func readUpstreamResponse(upstreamReader *responseReader, req *http.Request, pse
 			return nil, errContentLengthInvalid
 		}
 		return nil, err
+	}
+
+	if resp.StatusCode == http.StatusProxyAuthRequired {
+		return nil, errUpstreamRejectedAuth
 	}
 
 	// E2 (RFC 9112 §6.1): reject responses with invalid Content-Length.
