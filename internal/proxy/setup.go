@@ -205,28 +205,15 @@ func (s *ClientSession) commitTunnel(req *http.Request, peer net.Conn, reader *h
 	}
 	t.force = s.forceContext()
 	s.tunnel = t
-	stop := context.AfterFunc(t.force, func() { resetConn(s.conn) })
-	defer stop()
-	if s.cfg.IdleTimeout > 0 {
-		_ = s.conn.SetWriteDeadline(time.Now().Add(s.cfg.IdleTimeout))
-	}
-	var err error
-	if reply != nil {
-		_, err = s.conn.Write(reply)
-	} else {
-		err = writeConnectOK(s.conn, resp)
-	}
-	_ = s.conn.SetWriteDeadline(time.Time{})
-	if err != nil {
-		logForwardError(err, peer.RemoteAddr(), s.conn.RemoteAddr())
-		switch {
-		case t.force.Err() != nil:
-			t.cut("shutdown")
-		case isTimeoutError(err):
-			t.cut("write_timeout")
-		default:
-			t.cut("client_aborted")
+	// The agreement is the first write towards the client. It must
+	// share the tunnel's progress clocks and abort handling, without
+	// blocking the upload or counting the head as tunnel payload.
+	t.halves[1].agreement = func(client net.Conn) error {
+		if reply != nil {
+			_, err := client.Write(reply)
+			return err
 		}
+		return writeConnectOK(client, resp)
 	}
 	slog.Debug("CONNECT tunnel established", "target", req.Host, "client_addr", s.clientAddr)
 }

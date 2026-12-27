@@ -258,10 +258,11 @@ type tunnel struct {
 // tunnelHalf is one direction of a tunnel. It lives in the tunnel and not on a
 // stack, because an open tunnel is mostly idle and there may be thousands.
 type tunnelHalf struct {
-	sent     int64
-	writing  bool
-	dst, src net.Conn
-	reader   tunnelReader // reads src; nil once it is used up
+	agreement func(net.Conn) error
+	sent      int64
+	writing   bool
+	dst, src  net.Conn
+	reader    tunnelReader // reads src; nil once it is used up
 }
 
 func newTunnel(client, server net.Conn, clientReader, serverReader tunnelReader, idleTimeout time.Duration) *tunnel {
@@ -530,6 +531,16 @@ func (t *tunnel) drain() {
 }
 
 func (h *tunnelHalf) copy(clock *tunnelClock) error {
+	if h.agreement != nil {
+		clock.watchWrite()
+		err := h.agreement(h.dst)
+		clock.writeDone()
+		h.agreement = nil
+		if err != nil {
+			h.writing = true
+			return err
+		}
+	}
 	sockets := newSocketCopier(h.dst, h.src, clock)
 	if sockets == nil {
 		n, err := h.idleCopy(clock)
