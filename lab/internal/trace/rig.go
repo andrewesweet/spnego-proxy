@@ -755,7 +755,7 @@ func (x *exchange) act(st Step, l *link, name, dir string, s stream, off *int64)
 		}
 		e := Event{Conn: name, Kind: EvRst, Dir: dir}
 		// A reply that still waits in the queue has not been sent, whatever the record says.
-		if p, err := l.peer(); err == nil && p.found && !l.tls() && l.pending.Load() == 0 && p.rx == 0 && p.received >= l.accepted.Load() && l.accepted.Load() > 0 {
+		if p, err := l.peer(); err == nil && p.counters && !l.tls() && l.pending.Load() == 0 && p.rx == 0 && p.received >= l.accepted.Load() && l.accepted.Load() > 0 {
 			e.Text = "read" // the proxy has read all that was sent
 		}
 		x.rec.add(e)
@@ -929,7 +929,7 @@ func (x *exchange) probe(dir string) (Event, bool) {
 		}
 		in, err1 := src.peer()
 		outSock, err2 := dst.peer()
-		if err1 != nil || err2 != nil || !in.found || !outSock.found {
+		if err1 != nil || err2 != nil || !in.counters || !outSock.counters {
 			return 0, 0, false
 		}
 		// The counters of the kernel are exact. What waits for an
@@ -977,7 +977,7 @@ func (x *exchange) ready(cond string) bool {
 	case "quiet": // everything that was sent is received by the proxy
 		empty := func(l *link) bool {
 			p, err := l.peer()
-			return l.closed.Load() || err == nil && p.rx == 0
+			return l.closed.Load() || err == nil && p.counters && p.rx == 0
 		}
 		f := x.lastFar()
 		return empty(x.client) && (f == nil || empty(f.link))
@@ -1009,19 +1009,23 @@ func (x *exchange) blocked(dir string) bool {
 // still is what blocked can tell about a TLS link, whose bytes it cannot count:
 // bytes wait in front of the proxy and nothing moves.
 func (x *exchange) still(f *farSide) bool {
-	sample := func() (out [6]int64) {
+	sample := func() ([6]int64, bool) {
 		a, _ := x.client.peer()
 		b, _ := f.link.peer()
+		if !a.counters || !b.counters {
+			return [6]int64{}, false
+		}
 		_, m := x.client.queued()
 		_, n := f.link.queued()
-		return [6]int64{a.rx + m, b.rx + n, a.tx, b.tx, x.client.read.Load(), f.link.read.Load()}
+		return [6]int64{a.rx + m, b.rx + n, a.tx, b.tx, x.client.read.Load(), f.link.read.Load()}, true
 	}
-	first := sample()
-	if first[0]+first[1] == 0 {
+	first, ok := sample()
+	if !ok || first[0]+first[1] == 0 {
 		return false
 	}
 	time.Sleep(60 * time.Millisecond)
-	return first == sample()
+	second, ok := sample()
+	return ok && first == second
 }
 
 func (x *exchange) await(cond string, limit time.Duration) bool {

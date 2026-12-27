@@ -830,7 +830,7 @@ A local error on an HTTP/1.1 connection keeps it open only when the request was 
 - **PoC reproduction**: `TestHandleClientRejectsSmuggledRequest` — client pipelines a forbidden CONNECT behind a valid GET; assert upstream receives only the GET.
 - **Header stripping**: `TestRFC4559_ConnectionBoundAuthSingleTokenAcquisition` — pipelined request with attacker `Proxy-Authorization` is stripped; SPNEGO token acquired once.
 - **Host binding and rerouting**: `TestHandleDirectHTTPReroutesSecondHost` checks both direct and upstream routing and asserts that the second request never reaches the first target.
-- **CONNECT smuggle**: `TestHandleDirectHTTPRejectsSmuggledConnect`.
+- **CONNECT smuggle**: `TestDirectConnectAfterGet`.
 - **Loop exit signals**: `TestHandleClientConnectionCloseTerminatesLoop`, `TestI2_RFC9112_RequestConnectionCloseTerminatesKeepAliveLoop`, `TestI1I2_ConnectionClosedAfterResponse`.
 - **Traceability**: RFC 9112 §11.2, RFC 9112 §9.3, RFC 4559 §5, RFC 9110 §11.7.1.
 
