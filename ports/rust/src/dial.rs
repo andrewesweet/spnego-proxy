@@ -235,13 +235,14 @@ pub(crate) async fn connect_tcp(
 }
 
 /// Give the first address a head start, then try the other family if present.
-/// Keep at most two sockets pending. A refusal starts the next attempt at once.
+/// Keep at most two sockets pending. Only retry immediately if none remain.
 /// No application bytes go to a socket until it wins.
 async fn try_addresses<T, F: Future<Output = io::Result<T>>>(
     deadline: Option<Instant>,
     addresses: &[SocketAddr],
     mut dial: impl FnMut(SocketAddr) -> F,
 ) -> io::Result<T> {
+    const MIN_STAGGER: Duration = Duration::from_millis(10);
     let Some((&first, rest)) = addresses.split_first() else {
         return Err(io::ErrorKind::NotFound.into());
     };
@@ -255,16 +256,30 @@ async fn try_addresses<T, F: Future<Output = io::Result<T>>>(
     within(deadline, async {
         let mut pending = Vec::with_capacity(2);
         let mut remaining = order.into_iter();
+        let mut earliest = Instant::now();
         loop {
+            let now = Instant::now();
             // The stagger timer and the outer timeout can wake together.
-            if deadline.is_some_and(|at| Instant::now() >= at) {
+            if deadline.is_some_and(|at| now >= at) {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            if let Some(address) = remaining.next() {
+            // RFC 8305 §5. A refusal can shorten the head start, but while
+            // another socket is pending the last launch still sets the floor.
+            let mut next_at = earliest;
+            if (pending.is_empty() || now >= earliest)
+                && let Some(address) = remaining.next()
+            {
                 if pending.len() == 2 {
                     drop(pending.remove(0));
                 }
                 pending.push(Box::pin(dial(address)));
+                earliest = now + MIN_STAGGER;
+                let mut delay = Duration::from_millis(250);
+                if let Some(at) = deadline {
+                    let count = u32::try_from(remaining.len() + 1).unwrap_or(u32::MAX);
+                    delay = delay.min(at.saturating_duration_since(now) / count);
+                }
+                next_at = earliest.max(now + delay);
             }
             let ready = poll_fn(|cx| {
                 for (i, socket) in pending.iter_mut().enumerate() {
@@ -277,12 +292,7 @@ async fn try_addresses<T, F: Future<Output = io::Result<T>>>(
             let (index, result) = if remaining.len() == 0 {
                 ready.await
             } else {
-                let mut delay = Duration::from_millis(250);
-                if let Some(at) = deadline {
-                    let count = u32::try_from(remaining.len() + 1).unwrap_or(u32::MAX);
-                    delay = delay.min(at.saturating_duration_since(Instant::now()) / count);
-                }
-                let Ok(done) = tokio::time::timeout(delay, ready).await else {
+                let Ok(done) = tokio::time::timeout_at(next_at, ready).await else {
                     continue;
                 };
                 done
@@ -519,6 +529,50 @@ mod tests {
             assert_eq!(result, pair[1]);
             assert_eq!(start.elapsed(), Duration::from_millis(250));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_attempts_stay_ten_ms_apart_even_after_a_refusal() {
+        let first = SocketAddr::from(([127, 0, 0, 1], 1));
+        let refused = SocketAddr::from(([127, 0, 0, 1], 2));
+        let last = SocketAddr::from(([127, 0, 0, 1], 3));
+        let start = Instant::now();
+        let mut starts = Vec::new();
+        let result = try_addresses(
+            Some(start + Duration::from_millis(24)),
+            &[first, refused, last],
+            |addr| {
+                starts.push(start.elapsed());
+                async move {
+                    if addr == first {
+                        std::future::pending().await
+                    } else if addr == refused {
+                        Err(io::ErrorKind::ConnectionRefused.into())
+                    } else {
+                        Ok(addr)
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, last);
+        assert_eq!(starts, [0, 10, 20].map(Duration::from_millis));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_can_expire_before_the_next_address_is_due() {
+        let addresses = [SocketAddr::from(([127, 0, 0, 1], 80)); 2];
+        let deadline = Instant::now() + Duration::from_millis(9);
+        let mut attempts = 0;
+        let result = try_addresses(Some(deadline), &addresses, |_| {
+            attempts += 1;
+            std::future::pending::<io::Result<()>>()
+        })
+        .await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(attempts, 1);
+        assert_eq!(Instant::now(), deadline);
     }
 
     #[tokio::test(start_paused = true)]

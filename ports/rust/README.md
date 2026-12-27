@@ -146,8 +146,9 @@ The copy path takes 64 KiB at a time and HTTP reads ahead by at most 16 KiB.
 ### Timeouts and drain
 
 - `-dial-timeout` covers lookup, TCP and TLS across all addresses for a single dial.
-  A refusal starts the next address immediately. If a connection stalls, the next
-  starts after at most 250 ms, sooner if the remaining time is short. The second
+  A refusal starts the next attempt immediately if no other attempt is pending.
+  Otherwise the proxy spaces starts by 10 to 250 ms, sharing the time left among
+  the addresses. The deadline can expire before the next attempt is due. The second
   address uses the other IP family if available. At most two TCP connections are
   pending per dial. A third replaces the oldest. This fallback also runs when
   `-dial-timeout` is zero. KDC addresses share the time left for their host within L.

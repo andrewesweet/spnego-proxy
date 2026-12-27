@@ -38,8 +38,30 @@ one race of three binaries, and so did 7 and 8. Six blocks cover all six orders 
 | 8 | Header fields as offsets, one output buffer for each thread | S1max requests/s | 102 300 | 114 500 | 1.131 [1.086, 1.144] | nothing | with 7 | +301 −120 | kept |
 | | | S1 CPU s/1000 | 0.0467 | 0.0446 | 0.964 [0.927, 0.986] | | | | |
 
-The lines are those of the port without its tests and lock files. All eight ideas were written in the
-first 27 minutes of the round, before most of the races, so the time to write each one is not known.
+### Time and lines per idea
+
+All eight ideas were written in the first 27 minutes of the round. The log records the race
+times above. Count the 9 minutes for ideas 5 and 6 once, and the 16 minutes for 7 and 8 once.
+The commits give no start times. Ideas 1 and 2 have the same author timestamp, and all eight
+have the same committer timestamp.
+
+| Idea | Commit | Implementation time | Lines in `tests/` | All lines |
+| --- | --- | --- | ---: | ---: |
+| 1 | `b1f0bd7` | not recorded | +0 −0 | +4 −0 |
+| 2 | `2fb2a36` | not recorded | +0 −0 | +185 −25 |
+| 3 | `51df305` | not recorded | +0 −0 | +213 −294 |
+| 4 | `300e89c` | not recorded | +111 −1 | +366 −16 |
+| 5 | `b739995` | not recorded | +0 −0 | +120 −19 |
+| 6 | `503e4df` | not recorded | +10 −1 | +158 −10 |
+| 7 | `74e2bca` | not recorded | +8 −2 | +278 −44 |
+| 8 | `c43c0eb` | not recorded | +7 −5 | +309 −125 |
+
+Each count compares the idea commit with its parent under `ports/rust/`. The race table
+excludes `tests/` and lock files. The totals here include both. Only idea 8 changed
+`Cargo.lock` (+1). Both tables count its changes to the fuzz targets (+3 −3).
+The counts exclude the later review changes in `a30f9bf` and the reversal of idea 6 in `087b5ad`.
+
+### Why idea 6 was reverted
 
 Idea 6 gained in S1max and S2, but the process kept its memory after the tunnels had closed: 20.9 MiB
 against 8.5 MiB. What I infer, and have not measured, is that the sessions then allocate from glibc's
@@ -367,3 +389,40 @@ The toolchain, format, lint and test checks passed. Native passed 17 rules. Only
 FEAT-AUTH-10 remains uncovered on Linux. With the corrected TCP counters, seeds 23
 and 97 and `-known none`, the lab accepted 628 tunnel and 232 breaker scenarios.
 None were rejected or undecided. Part B still awaits the orchestrator's go-ahead.
+
+### Minimum interval between overlapping attempts
+
+Review against RFC 8305 §5 found that a short deadline could reduce the interval
+below 10 ms. With a paused clock, a silent socket, a refusal and a working address
+started at 0, 8 and 8 ms under a 24 ms limit. They now start at 0, 10 and 20 ms.
+With a 9 ms limit only the first starts and the dial times out at 9 ms. A refusal
+still advances immediately when no socket remains pending. Both new tests failed
+before the change and passed afterwards. The full Rust check and the v2.3.1
+FEAT-RULE-57 wire cases passed.
+
+### Shared Linux host, 27 December 2026
+
+The host reported Ubuntu 24.04.5 LTS, Linux 6.8.0-163-generic, eight logical CPUs
+and an AMD EPYC 9375F. The tools were Rust 1.101.0, Go 1.27.5 and MIT Kerberos
+1.20.1. We fetched the locked crates before running the lab in its private network
+with `LAB_NET` unset. The release build targeted x86-64-v3.
+
+With the 10 ms change in `61c58eb` and the lab at `5b98570` (contract v2.3.1),
+the toolchain, format, lint and test checks passed. All 234 wire demands passed,
+including FEAT-RULE-50 to 59. None were unmeasured. Native checks passed 17 demands.
+Only FEAT-AUTH-10 was NOT-COVERED. It needs macOS.
+
+With `-known none`, seeds 431 and 829 each gave 314 accepted tunnel scenarios
+and 116 accepted breaker scenarios. There were no rejections, undecided verdicts
+or tool errors. The change added no `unsafe`, FFI calls or C. We ran no races.
+
+### Contract v2.3.2 on the same host
+
+After merging `8ba2982`, we repeated the checks without changing the Rust code.
+All 234 wire demands passed. None were unmeasured. All 43 library cases passed,
+including `library-name-families-ready-direct` and `library-name-families-ready-upstream`
+under FEAT-RULE-57. Both exercise CONNECT with IPv4 and IPv6 ready at the same time.
+
+The toolchain, format, lint and test checks passed. Native checks passed 17 demands.
+Only FEAT-AUTH-10 remained NOT-COVERED. With `-known none` on seeds 431 and 829,
+the lab again accepted all 628 tunnel and 232 breaker scenarios without tool errors.
