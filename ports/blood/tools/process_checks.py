@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Checks that need the whole process. Usage: process_checks.py prompt|tunnel|tls13 BINARY
+"""Checks that need the whole process. Usage: process_checks.py prompt|password|tunnel|tls13 BINARY
 
 prompt  FEAT-AUTH-5: the password typed at a terminal is not echoed, and it logs in.
+password  BREAKER-3 and 10: a hung password file cannot strand clients or shutdown.
 tunnel  FEAT-TUNNEL-3: strace checks TCP keep-alive and counts the writes and timed waits of a 1 MiB transfer.
 tls13   FEAT-TUNNEL-2.native: a TLS 1.3 upstream passes a half-close as close_notify,
         keeps the reverse direction open for the reply, and enforces the idle timeout.
@@ -311,6 +312,95 @@ def prompt(tmp):
         subprocess.run([kdc, "stop", d], stdout=subprocess.DEVNULL)
 
 
+def password_wait(tmp):
+    d = tmp + "/kdc"
+    subprocess.run([kdc, "start", d], check=True, stdout=subprocess.DEVNULL)
+    try:
+        # Give the last sixth three seconds, including the KDC's rounding.
+        config = d + "/krb5.conf"
+        with open(config) as f:
+            text = f.read().replace("[libdefaults]", "[libdefaults]\n ticket_lifetime = 18s")
+        with open(config, "w") as f:
+            f.write(text)
+        with socket.create_server(("127.0.0.1", 0)) as upstream:
+            upstream.settimeout(2)
+            port = free_port()
+            path = d + "/password.txt"
+            args = [binary, "-addr", f"127.0.0.1:{port}", "-proxy", f"127.0.0.1:{upstream.getsockname()[1]}",
+                    "-spn", "HTTP/localhost", "-user", "alice", "-realm", "TEST.LOCAL",
+                    "-config", config, "-drain-timeout", "1s", "-password-file"]
+            env = dict(os.environ, BLOOD_THREADS="1", NO_PROXY="", no_proxy="")
+            # A pipe with a writer is valid input at start-up, as in process substitution.
+            r, w = os.pipe()
+            with os.fdopen(w, "wb") as writer:
+                writer.write(PASSWORD)
+            with os.fdopen(r, "rb"):
+                p = subprocess.Popen([*args, f"/dev/fd/{r}"], pass_fds=(r,),
+                                     stderr=subprocess.PIPE, env=env)
+                try:
+                    read_until(p.stderr.fileno(), b"listening")
+                finally:
+                    p.kill()
+                    p.wait()
+            print("PASS password: start-up accepts a pipe with a value", flush=True)
+            p = subprocess.Popen([*args, path], stderr=subprocess.PIPE, env=env)
+
+            def get(held):
+                with socket.create_connection(("127.0.0.1", port), 31) as client:
+                    client.sendall(b"GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\nConnection: close\r\n\r\n")
+                    if held:
+                        with upstream.accept()[0] as server:
+                            server.settimeout(2)
+                            assert b"Proxy-Authorization: Negotiate " in read_head(server)
+                            server.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        assert read_head(client).startswith(b"HTTP/1.1 200 ")
+                    else:
+                        head = read_head(client)
+                        assert head.startswith(b"HTTP/1.1 500 ") and b"error=proxy_configuration_error" in head
+
+            try:
+                read_until(p.stderr.fileno(), b"listening")
+                # With no tickets, the first reader must time out on its own.
+                os.rename(path, path + ".saved")
+                os.mkfifo(path, 0o600)
+                start = time.monotonic()
+                get(False)
+                assert time.monotonic() - start < 1
+                # A writer can open only if a reader is still waiting. End the
+                # old read empty, with the regular file already back in place.
+                with os.fdopen(os.open(path, os.O_WRONLY | os.O_NONBLOCK), "wb"):
+                    os.replace(path + ".saved", path)
+                time.sleep(0.1)
+                get(True)
+                print("PASS password: a first read times out and a fresh login recovers", flush=True)
+                login = time.monotonic()
+                os.unlink(path)
+                os.mkfifo(path, 0o600)
+                time.sleep(15.1)
+                start = time.monotonic()
+                get(True)
+                get(True)
+                assert time.monotonic() - start < 1
+                print("PASS password: a due refresh leaves the held ticket usable", flush=True)
+                time.sleep(max(0, login + 19 - time.monotonic()))
+                start = time.monotonic()
+                get(False)
+                assert time.monotonic() - start < 1
+                assert not select.select([upstream], [], [], 0)[0]
+                print("PASS password: expired tickets give a bounded configuration error", flush=True)
+            finally:
+                p.terminate()
+                try:
+                    assert p.wait(timeout=2) == 0
+                    print("PASS password: shutdown with a blocked read", flush=True)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+                    raise
+    finally:
+        subprocess.run([kdc, "stop", d], check=True)
+
+
 def tunnel(tmp, idle, keepalive):
     trace, secret = tmp + "/trace", tmp + "/password"
     with open(os.open(secret, os.O_CREAT | os.O_WRONLY, 0o600), "w") as f:
@@ -367,6 +457,8 @@ def tunnel(tmp, idle, keepalive):
 with tempfile.TemporaryDirectory() as tmp:
     if what == "prompt":
         prompt(tmp)
+    elif what == "password":
+        password_wait(tmp)
     elif what == "tls13":
         tls13(tmp, binary)
     else:

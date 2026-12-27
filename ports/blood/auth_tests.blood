@@ -57,7 +57,8 @@ fn on_release(mut s: Seen) fails { KdcError } {
     if s.close_fails { fail KdcError { text: "cannot destroy the cache" } }
 }
 
-layer Kdc.Scripted: Kdc, KdcScript {
+layer Kdc.Scripted: Kdc, KdcScript, Passwords needs { std.sys.Fs } {
+    fn read(path: str, budget: u64) -> std.bytes.Bytes fails { PasswordError } { read_password(path)? }
     let state: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex<Seen>(Seen {})
     fn begin(budget: u64) -> Ticket fails { KdcError } {
         if std.sync.Shared.with_mutex(state, { mut s => s.mood == .LostLogin }) {
@@ -101,7 +102,38 @@ fn guard_of(password_file: str, threshold: u64) -> Guard {
     Guard.new(Source.new(password_file, move typed, [1, 2, 3]), threshold, 1_000_000_000)
 }
 
-fn Guard.token(mut g: Guard) -> str needs { Kdc, std.sys.Clock, std.sys.Fs, Log } fails { TokenError } {
+test "a stalled password read stays single and its late value cannot answer a fresh request" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.tasks.PoolTasks } {
+        let reader = PasswordReader.new()
+        defer PasswordReader.release(move reader)
+        check_late_read(reader)?
+    }
+}
+
+fn check_late_read(reader: PasswordReader) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, PasswordError } {
+    provide { Passwords.Live(reader) } {
+        // Take the request but hold its answer past the first caller's wait.
+        assert (try Passwords.read("/old", 1_000_000)).is_err()
+        assert reader.requests.try_recv() is .Ok(req) && req.path == "/old"
+        for _ in 0..10 {
+            assert (try Passwords.read("/new", 1_000_000)).is_err()
+            assert reader.requests.try_recv().is_err()
+        }
+        let _ = reader.answers.send(.Ok(std.bytes.Bytes.from_vec(std.bytes.of_str("late"))))
+        write_secret("/new", "current")?
+        scope {
+            let file = fork { reader.run() }
+            let answer = try Passwords.read("/new", FILE_WAIT)
+            reader.requests.close()
+            std.tasks.Task.join_ok(move file)
+            let value = answer?
+            assert value.view_of() == std.bytes.of_str("current").view_of()
+            value.zeroize()
+        }
+    }
+}
+
+fn Guard.token(mut g: Guard) -> str needs { Kdc, std.sys.Clock, Passwords, Log } fails { TokenError } {
     let ready = g.ready()
     if !ready || std.sys.Clock.wall().ns >= g.source.refresh_at {
         let job = g.admit(false)?
@@ -112,6 +144,15 @@ fn Guard.token(mut g: Guard) -> str needs { Kdc, std.sys.Clock, std.sys.Fs, Log 
 }
 
 fn seconds(n: i64) -> std.time.Duration { std.time.Duration { ns: n * 1_000_000_000 } }
+
+test "a challenge at the login deadline is a temporary failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Kdc.Scripted, Log.Live(false) } {
+        let g = guard_of("/missing", 3)
+        let a = Attempt { source: g.source, login: true, refresh: false, until: std.sys.Clock.now() }
+        assert (try a.replace_tgt()) is .Err(.Temporary(_))
+        assert KdcScript.seen().logins == 0 && KdcScript.seen().releases == 1
+    }
+}
 
 test "a ticket is used until five sixths of its lifetime have passed" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Kdc.Scripted, Log.Live(false) } {
@@ -222,7 +263,7 @@ test "a refused password is not tried again until it changes" {
 }
 
 fn refuse_then_correct(path: str)
-    needs { Kdc, KdcScript, Log, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    needs { Kdc, KdcScript, Passwords, Log, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     write_secret(path, "wrong-horse\n")?
     KdcScript.mood(.Rejects)
     let g = guard_of(path, 100)

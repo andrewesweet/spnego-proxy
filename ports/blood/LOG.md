@@ -482,3 +482,34 @@ With contract v2.3.3 (`59dd4c1`) and `LAB_NET` unset, the port checks,
 new CONNECT agreements and the zero read and dial cases. FEAT-AUTH-10
 needs macOS. The v2.3.4 cases were not in this run. No new FFI calls,
 C or unsafe code. No performance work.
+
+## BREAKER-3 and a password read that never returns, 27 December 2026
+
+I replaced the password file with a named pipe without a writer after
+the first login. The disposable KDC issued 18-second tickets. On
+`8a490cf` a GET during the last sixth succeeded, but a fresh GET after
+expiry got no response in 31 seconds. Shutdown with a one-second drain
+still finished within two seconds.
+
+The authentication task used to open the file itself before admission.
+One reader now handles that read, the second read before a proof and
+the periodic recheck. Each wait lasts at most 250 ms, less if the
+attempt has less time left. This leaves room within the one-second
+tolerance for an immediate answer. The socket loops never join that
+wait. While the read is stuck the file counts as missing. Ten further
+calls in the unit test queued no more work. A late value was discarded
+and the next call read the new value.
+
+With the change, both GETs during the last sixth finished within one
+second in total. After expiry the client got 500 with
+`proxy_configuration_error` within one second and the upstream got no
+connection. Shutdown passed as before. With no ticket, the first read
+also timed out and a fresh login worked once the blocked read ended
+and the regular file was back. A separate start-up with a pipe
+containing a value reached the listening state.
+
+The review raised two other waits. During refresh cooldown the proxy
+can now skip the file check if the service ticket still works. A login
+that runs out of time at the challenge reports a temporary failure.
+Run `python3 tools/process_checks.py password ./proxy` to repeat these
+checks. No new FFI calls, C or unsafe code.

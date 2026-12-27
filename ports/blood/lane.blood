@@ -224,6 +224,22 @@ pub fn open_lanes(n: u64, mut boxes: Vec<Mailbox>) needs { std.sys.Poll } fails 
 /// Only this task can admit an attempt. The worker that owns the TGT
 /// returns it by the same queue as incoming requests, in completion order.
 pub fn token_task(hub: Hub, mut guard: Guard) needs { Kdc, std.sys.Fs, std.sys.Clock, Log, std.tasks.Tasks } {
+    let reader = PasswordReader.new()
+    with_reader(hub, mut guard, reader)
+    PasswordReader.release(move reader)
+    let _ = hub.finished.send(())
+}
+
+fn with_reader(hub: Hub, mut guard: Guard, reader: PasswordReader) needs { Kdc, std.sys.Fs, std.sys.Clock, Log, std.tasks.Tasks } {
+    scope {
+        let file = fork { reader.run() }
+        provide { Passwords.Live(reader) } { serve_tokens(hub, mut guard) }
+        reader.requests.close()
+        std.tasks.Task.join_ok(move file)
+    }
+}
+
+fn serve_tokens(hub: Hub, mut guard: Guard) needs { Kdc, Passwords, std.sys.Clock, Log, std.tasks.Tasks } {
     let work: std.sync.Channel<Attempt> = std.sync.Channel.unbounded()
     scope {
         let worker = fork {
@@ -262,7 +278,6 @@ pub fn token_task(hub: Hub, mut guard: Guard) needs { Kdc, std.sys.Fs, std.sys.C
     guard.close() catch {
         KdcError { text, .. } => Log.event(.Warn, "failed to close the authentication source", [attr("error", text)]),
     }
-    let _ = hub.finished.send(())
 }
 
 fn Guard.answer(g: Guard, hub: Hub, ask: TokenAsk, joined: bool, move result: Result<str, TokenError>) needs { std.sys.Clock } {
@@ -272,7 +287,7 @@ fn Guard.answer(g: Guard, hub: Hub, ask: TokenAsk, joined: bool, move result: Re
 }
 
 fn Guard.request(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, a: TokenAsk)
-    needs { Kdc, std.sys.Clock, std.sys.Fs, Log } {
+    needs { Kdc, std.sys.Clock, Passwords, Log } {
     let ready = g.ready()
     let challenge = a.retry || a.report
     if ready && !challenge {
