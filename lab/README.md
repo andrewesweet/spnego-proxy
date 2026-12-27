@@ -13,6 +13,7 @@ go run ./cmd/lab bench    -c go -scenarios S3,S6,S7 -blocks 2 -quick
 go run ./cmd/lab build    -c go,rust,blood
 go run ./cmd/lab mutants                   # broken Go builds the contract must catch
 go run ./cmd/lab selftest [-quick]         # proves the measurements
+go run ./cmd/lab trace    -c go [-area breaker] [-seed N] # generated scenarios against the formal rules
 ```
 
 Every command but `build` and `upstream` runs in a private network namespace, because this laptop's
@@ -67,6 +68,55 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
 `-workload FILE` reshapes the scenarios: connections, body sizes, tunnels and extra request headers,
 as in `internal/bench/workload.go`. The orchestrator keeps variants outside the repository for the
 final race, so that no contestant can be tuned to them. The report names the variant.
+
+## Generated scenarios against the formal rules
+
+`lab trace -c NAME | -bin PATH [-area tunnel|breaker] [-seed N] [-count N] [-replay FILE]` drives a
+proxy as a black box and records its sockets: client, upstream proxy, target, and every message to the
+KDC. The scenarios come from the seed and hold only what an environment can do. A normal run has 300
+scenarios for `tunnel` (`spec/rules/tunnel.md`) and 100 for `breaker` (`spec/rules/breaker.md`).
+It takes 25 to 75 s, and up to 70 s more to shorten what it rejects (`-no-shrink` leaves that out).
+It needs `TLA2TOOLS`, the path of tla2tools.jar 1.7.4, and `java` on the path or in `JAVA`.
+
+Two layers judge each record:
+
+- **order**: TLC looks for a behaviour of `Tunnel.tla` or `Breaker.tla` that explains the record, with
+  the hidden steps of the proxy between the visible ones (`spec/model/TunnelTrace.tla`,
+  `BreakerTrace.tla`). Each batch carries a record that must be explained and one that must not.
+- **limits**: Go code checks times and what has to happen in the end, so that a proxy that does nothing
+  fails. Bytes that sit in the kernel are counted from outside with `tcp_info`.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | all accepted |
+| 1 | a scenario is rejected, with the rule, the event and the shortest scenario that still shows it |
+| 2 | the tool failed. TLC ending in any other way than a finished search is such a failure |
+| 3 | more than 5 % undecided: the time lies in the margin that the rule leaves, or the lab stalled |
+
+The report counts how many scenarios reached each interesting state. A zero there means that the run
+says nothing about it.
+
+Differences between rules and ports that are already settled (`spec/DIFFERENCES.md`) are counted apart
+and reject nothing. `-known none` makes them faults again, `-known ID,ID` keeps only those.
+`final-drain` is the one that is not in that file: a drain at the end that is shorter than the F = 5 s
+proposed by the rules. `-final-drain` sets F.
+
+To look at one scenario:
+
+```sh
+lab trace -bin P -seed 1 -only 41 -count 5 -v  # number 41 of seed 1, five times, with the records
+lab trace -bin P -seed 1 -out DIR              # writes the record of each rejected run and its short form
+lab trace -bin P -replay DIR/tunnel-1-41.json  # runs the same steps again
+```
+
+The seed fixes what the lab does, and not how the machine schedules it. A race may need several repeats.
+
+`cmd/traceref` is a small proxy that keeps the tunnel rules, or breaks one of them with `-fault`.
+[`mutants/trace/RESULTS.md`](mutants/trace/RESULTS.md) says which planted faults the tool found.
+
+What it does not see: held bytes over TLS, where the kernel's counters include the records; tickets that
+grow old, renewal, cache mode and steps of the clock, which last hours or need root; more than one KDC;
+and plain HTTP requests, which are the matter of `lab conform`.
 
 ## Windows host sampler
 
