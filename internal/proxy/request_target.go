@@ -26,21 +26,20 @@ func keepEmptyOptionsPath(req *http.Request, toProxy bool) {
 	}
 }
 
-// targetWithoutUserinfo keeps the raw spelling of the target for diagnostics
-// and TRACE. Like net/url, split at the last @ in the authority. A CONNECT
-// target can be just an authority, even when validation will reject it.
+// A CONNECT target is one authority. On malformed input even a slash
+// may precede user information. For other methods preserve path and query.
 func targetWithoutUserinfo(method, target string) string {
+	if method == http.MethodConnect {
+		return target[strings.LastIndexByte(target, '@')+1:]
+	}
 	if !strings.Contains(target, "@") {
 		return target
 	}
-	start := 0
-	if scheme, _, ok := strings.Cut(target, "://"); ok && !strings.ContainsAny(scheme, ":/?#") {
-		start = len(scheme) + len("://")
-	} else if method != http.MethodConnect {
+	scheme, _, ok := strings.Cut(target, "://")
+	if !ok || strings.ContainsAny(scheme, ":/?#") {
 		return target
-	} else if strings.HasPrefix(target, "//") {
-		start = len("//")
 	}
+	start := len(scheme) + len("://")
 	authority := target[start:]
 	if end := strings.IndexAny(authority, "/?#"); end >= 0 {
 		authority = authority[:end]
