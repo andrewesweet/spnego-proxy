@@ -20,9 +20,13 @@
           {
             "name": "Proxy-Status",
             "value": "spnego-proxy; error=connection_refused"
+          },
+          {
+            "name": "Content-Length",
+            "value": "211"
           }
         ],
-        "body": "spnego-proxy error: connection_refused\n\nThe upstream proxy refused the connection.\n\nSuggested action: Verify the upstream proxy is running and listening on the configured address. Check firewall rules and network connectivity.\n"
+        "body": "spnego-proxy error: connection_refused\n\nThe target refused the connection.\n\nSuggested action: Verify the target is running and listening on the configured address. Check firewall rules and network connectivity.\n"
       }
     }
   ]

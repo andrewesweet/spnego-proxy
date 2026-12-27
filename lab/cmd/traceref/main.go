@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"maps"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"slices"
@@ -66,7 +67,7 @@ var faults = map[string]string{
 	"late-room":     "TUNNEL-16: passes held bytes on after T when room comes",
 	"loose-length":  "TUNNEL-5: does not see that a single Content-Length is no number",
 	"no-commit":     "TUNNEL-4: a target that aborts right after its agreement gets a 502",
-	"minus-drain":   "TUNNEL-17: takes a negative drain timeout for no limit",
+	"minus-drain":   "HTTP-10: starts with a negative drain timeout",
 	"setup-407":     "TUNNEL-6: names the 407 when S has passed",
 	"mute":          "TUNNEL-9: says nothing about the origin of a refusal",
 	"drop-members":  "TUNNEL-9: removes the upstream's members of Proxy-Status",
@@ -191,6 +192,9 @@ func main() {
 	case *names:
 		printNames()
 		return
+	case c.drainTime < 0 && c.fault != "minus-drain", c.dial < 0, c.response < 0, c.idle < 0, c.setup < 0, c.c < 0:
+		fmt.Fprintln(os.Stderr, "negative duration")
+		os.Exit(1)
 	case c.badLimits():
 		fmt.Fprintln(os.Stderr, "-password-tries is 0 to 4294967295, and -password-pause is more than 0")
 		fs.Usage()
@@ -244,7 +248,7 @@ func main() {
 		}
 		close(s.stop)
 		_ = ln.Close()
-		if c.fault == "outlive" || c.fault == "zero-drain" && c.drainTime == 0 || c.fault == "minus-drain" && c.drainTime < 0 {
+		if c.fault == "outlive" || c.fault == "zero-drain" && c.drainTime == 0 {
 			return
 		}
 		time.AfterFunc(max(c.drainTime, 0), s.deadline)
@@ -571,6 +575,22 @@ func (s *server) serve(x *exchange) {
 		}
 		line, fields = split(head)
 		parts = strings.Fields(line)
+	}
+	// The direct GET cases exercise only a failed dial. A reachable
+	// target cannot supply evidence for any of those cases.
+	if plain(parts) && s.noproxy == "*" {
+		u, err := url.ParseRequestURI(parts[1])
+		if err != nil {
+			x.refuse(400, "http_request_error", "")
+			return
+		}
+		far, cause := x.dial(u.Host, nil)
+		if far != nil {
+			far.close()
+		} else {
+			x.refuseFor(cause)
+		}
+		return
 	}
 	if len(parts) != 3 || parts[0] != "CONNECT" {
 		x.refuse(400, "http_request_error", "")

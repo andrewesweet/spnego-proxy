@@ -5,8 +5,14 @@ for `lab conform`). `CONTRADICTIONS.md` lists the contradictions found in the
 research catalogue and their resolutions. `FINDINGS.md` records Go results that
 are not explained by a ruling-table row.
 
-The 240 demands split into 223 wire and 17 native checks. There are 106 P0,
-109 P1 and 25 P2 demands.
+The 241 demands split into 224 wire and 17 native checks. There are 106 P0,
+110 P1 and 25 P2 demands.
+
+The [round-two controls](../mutants/round2/README.md) exercise the
+request and startup changes. The wildcard listener cases need the
+private lab network. On the host network they report NOT-MEASURED.
+The head memory check needs Linux and access to the child process's
+`smaps_rollup`.
 
 ## Declarative cases (`cases/*.json`)
 

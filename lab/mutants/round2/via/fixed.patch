@@ -1,0 +1,10 @@
+--- a/internal/proxy/headers.go
++++ b/internal/proxy/headers.go
+@@ -87 +87 @@
+-	appendHeaderValue(header, headerVia, proto+" "+pseudonym)
++	appendHeaderValue(header, headerVia, strings.TrimPrefix(proto, "HTTP/")+" "+pseudonym)
+--- a/internal/proxy/fast_head.go
++++ b/internal/proxy/fast_head.go
+@@ -96 +96 @@
+-	dst = append(dst, "Via: HTTP/1.1 "...)
++	dst = append(dst, "Via: 1.1 "...)

@@ -1,25 +1,16 @@
 {
   "id": "keepalive-3-first-timeout",
   "catalogue": "FEAT-KEEPALIVE-3",
-  "catches": "first-request read timeout does not return 400 http_request_error or leaves connection open",
+  "catches": "answers a silent first client or does not close after the read timeout",
   "flags": [
     "-read-timeout",
-    "150ms"
+    "1s"
   ],
   "upstream": [],
   "client": [
     {
-      "op": "expect",
-      "expect": {
-        "status": 400,
-        "headers": [
-          {
-            "name": "Proxy-Status",
-            "value": "spnego-proxy; error=http_request_error"
-          }
-        ],
-        "body": "spnego-proxy error: http_request_error\n\nThe proxy could not read or parse the HTTP request.\n\nSuggested action: Verify the client is sending a well-formed HTTP request to the proxy.\n"
-      }
+      "op": "expect_no_data",
+      "wait_ms": 500
     },
     {
       "op": "expect_closed"

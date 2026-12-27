@@ -10,9 +10,10 @@ Licence: Apache License 2.0 (`http-desync-guardian/LICENSE`); copyright notice
 in `http-desync-guardian/NOTICE`.
 
 Copied files: the ten `tests/*.yaml` files. All 162 rows are sent to the proxy
-by `coded_vectors.go`. Every row is judged only by the RFC 9112 message
+by `coded_vectors.go`. Every row is judged by the RFC 9112 message
 boundary assertion (upstream receives exactly one unambiguous request or the
-proxy returns 4xx); the upstream `expected.tier` and `expected.reason` labels
+proxy returns 4xx or 501). HTTP-3 and HTTP-4 additionally require 400 for
+both actual framing fields or a bare LF in the head. The upstream `expected.tier` and `expected.reason` labels
 are never used as verdicts.
 
 Rows are assigned by request header shape to the matching STD-E id:

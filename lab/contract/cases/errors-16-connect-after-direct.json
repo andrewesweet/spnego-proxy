@@ -1,0 +1,82 @@
+{
+  "id": "errors-16-connect-after-direct",
+  "catalogue": "FEAT-ERRORS-16",
+  "catches": "rejects, reuses or corrupts a same-host CONNECT after a direct GET",
+  "flags": [
+    "-noproxy",
+    "127.0.0.1",
+    "-connect-ports",
+    "*"
+  ],
+  "target": [
+    {
+      "steps": [
+        {
+          "op": "read_request",
+          "expect": {
+            "method": "GET",
+            "target": "/a"
+          }
+        },
+        {
+          "op": "send",
+          "text": "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+        },
+        {
+          "op": "expect_closed"
+        }
+      ]
+    },
+    {
+      "steps": [
+        {
+          "op": "read_exact",
+          "n": 4,
+          "bytes": "ping"
+        },
+        {
+          "op": "send",
+          "text": "pong"
+        },
+        {
+          "op": "wait",
+          "wait_ms": 150
+        }
+      ]
+    }
+  ],
+  "upstream": [],
+  "client": [
+    {
+      "op": "send",
+      "text": "GET http://127.0.0.1:{{target_port}}/a HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "body": "OK"
+      }
+    },
+    {
+      "op": "send",
+      "text": "CONNECT 127.0.0.1:{{target_port}} HTTP/1.1\r\nHost: 127.0.0.1:{{target_port}}\r\n\r\n"
+    },
+    {
+      "op": "expect",
+      "expect": {
+        "status": 200,
+        "connect": true
+      }
+    },
+    {
+      "op": "send",
+      "text": "ping"
+    },
+    {
+      "op": "read_exact",
+      "n": 4,
+      "text": "pong"
+    }
+  ]
+}

@@ -214,9 +214,7 @@ func (s *Scenario) describe() string {
 	if s.Setup {
 		out += ", S on"
 	}
-	if s.Minus {
-		out += ", D < 0"
-	} else if s.Now {
+	if s.Now {
 		out += ", D = 0"
 	}
 	if s.Hold > 0 {
@@ -467,12 +465,15 @@ func loadScenario(path string) (*Scenario, error) {
 	if err := json.Unmarshal(data, &j); err != nil {
 		return nil, err
 	}
-	if j.Record.Scenario != nil {
-		return j.Record.Scenario, nil
+	s := j.Record.Scenario
+	if s == nil {
+		s = &Scenario{}
+		if err := json.Unmarshal(data, s); err != nil {
+			return nil, err
+		}
 	}
-	s := &Scenario{}
-	if err := json.Unmarshal(data, s); err != nil {
-		return nil, err
+	if s.Minus {
+		return nil, errors.New("negative drain time is now a startup error (HTTP-10), not a tunnel scenario")
 	}
 	if s.Mode == "" || s.Request == "" {
 		return nil, errors.New("no scenario in " + path)

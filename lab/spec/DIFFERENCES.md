@@ -33,7 +33,26 @@ change what a released version sends, so they come with a major version ([DECISI
 | TUNNEL-19: a client above `-max-conns` waits for 3 s at most and then gets a 503 with `proxy_internal_response`. At most 64 such clients are held | FEAT-LIMITS-1 and FEAT-RULE-44: no answer until a place is free. FEAT-RULE-43: the queued client gets no answer | The case has K connections, half-closed tunnels among them, and one more client: served if a place is free within 3 s, else the 503. A silent client gets it too. The body is free, except that HEAD gets no content. FEAT-ALLOWLIST-2 holds in a full proxy too |
 | BREAKER-13: 500 with `proxy_configuration_error`, or 503 with `Retry-After`, for a missing credential | FEAT-AUTH-2, FEAT-ERRORS-4 to 7, FEAT-BREAKER-1 and 3, FEAT-RULE-15, 30 and 31: 502 with `proxy_internal_error` and no `Retry-After`. FEAT-ERRORS-1 lists the header fields without it | Status, type and `Retry-After` by the table of the rule. The four error texts stay apart, and those of a 500 and a 503 differ. STD-B3.2 stays: a 407 of the upstream proxy is a 502 |
 | TUNNEL-6: `tls_alert_received`, `tls_certificate_error` or `tls_protocol_error` when TLS to the upstream proxy fails | FEAT-TLS-2 and FEAT-ERRORS-3: `connection_refused` for all of them | FEAT-RULE-24 to 29 cover each type for a CONNECT and for another request. FEAT-ERRORS-3 keeps the refused TCP connection |
-| TUNNEL-6: `dns_error`, `dns_timeout` and `destination_ip_unroutable` for a CONNECT whose far side has no address or no route | FEAT-ERRORS-2 and 3, FEAT-NOPROXY-7: `connection_refused` for every failure that is not a timeout, `connection_timeout` for every timeout. No case looks at a name without an address | FEAT-RULE-37 to 39 cover these three failures. For other requests the contract stays as it is, because the rule speaks of a CONNECT only |
+| TUNNEL-6: `dns_error`, `dns_timeout` and `destination_ip_unroutable` for a CONNECT whose far side has no address or no route | FEAT-ERRORS-2 and 3, FEAT-NOPROXY-7: `connection_refused` for every failure that is not a timeout, `connection_timeout` for every timeout. No case looks at a name without an address | FEAT-RULE-37 to 39 cover these three failures. HTTP-6 now applies the same types to other methods |
+
+## Request and startup changes for the same major version
+
+The sources and exact obligations are in [http.md](rules/http.md).
+The decisions apply equally to Go, Rust and Blood.
+
+| Rule | Catalogue | Change from the previous contract |
+| --- | --- | --- |
+| HTTP-1 | FEAT-LIMITS-2 | Replace the unbounded head with a 1 MiB budget and 8 KiB tolerance. Check 414, 431, close and the memory held before the head ends. Bodies still stream. |
+| HTTP-2 | STD-D4.2, FEAT-CLI-11 | An empty port list exits 1. Only an explicit wildcard opens all ports. |
+| HTTP-3 | STD-E1, FEAT-LOG-4, TUNNEL-2 and 4 | Remove the option of forwarding by Transfer-Encoding alone. Require 400, no forwarding and close, including CONNECT. Only a response needs the conflict resolution log. |
+| HTTP-4 | STD-E11 | Require 400 for bare LF in a request head. The response choice stays open. |
+| HTTP-5 | FEAT-KEEPALIVE-3 and 4, FEAT-ERRORS-8, FEAT-CLI-6 | A partial head gets 408 on the first and later exchanges. Silence gets no response. Neither restarts the deadline. |
+| HTTP-6 | FEAT-ERRORS-2 and 3, FEAT-NOPROXY-7, FEAT-RULE-24 to 29 and 37 to 39 | GET now shares the three DNS and route checks with CONNECT. Both already have TLS checks. |
+| HTTP-7 | FEAT-ERRORS-2, 3, 9 and 14, FEAT-NOPROXY-6 and 7 | A direct timeout, refusal, reset or unparseable response names the target. The upstream texts stay. FEAT-ERRORS-11 keeps its separate invalid Content-Length text on both routes. |
+| HTTP-8 | STD-K4 and FEAT-ERRORS-16 | Replace the blanket refusal after direct HTTP with a fresh route, authority and port checks and a new connection. |
+| HTTP-9 | STD-A1 and A1.2, FEAT-KEEPALIVE-7 | Omit the HTTP name from the proxy's Via entry. Use the version received in each direction. |
+| HTTP-10 | Duration flags including FEAT-RULE-31, 42 and 43 | Negative durations exit 1. Zero keeps its meaning. The recorder uses zero for immediate shutdown. The referee checks the negative value at startup. |
+| HTTP-11 | FEAT-CLI-12 | Warn once for a non-loopback listener with no allowlist and still serve. |
 
 ## The contract is narrower than the rule, on purpose
 

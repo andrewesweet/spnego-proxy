@@ -92,7 +92,7 @@ Both are read from the code. Nobody has triggered them.
 
 - **STD-E1 (TE+CL, request)**: settled. RFC 9112 §6.1 lets a server reject such a request or
   process it by Transfer-Encoding alone, and adds that "the server MUST close the connection after
-  responding to such a request". So the close is required for both branches.
+  responding to such a request". HTTP-3 now chooses rejection and close.
 - **Portless CONNECT (STD-D1, STD-D4, FEAT-NOPROXY-4)**: the ruling requires
   400 but does not specify a Proxy-Status token or body; the cases assert
   status 400 and no forward only.

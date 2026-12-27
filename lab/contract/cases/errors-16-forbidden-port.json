@@ -1,12 +1,12 @@
 {
-  "id": "errors-16-mismatched-target",
+  "id": "errors-16-forbidden-port",
   "catalogue": "FEAT-ERRORS-16",
-  "catches": "pipelined CONNECT on direct HTTP connection not rejected with 400 body",
+  "catches": "admits a same-host CONNECT to a forbidden port after a direct GET",
   "flags": [
     "-noproxy",
-    "*",
+    "127.0.0.1",
     "-connect-ports",
-    "*"
+    "443"
   ],
   "target": [
     {
@@ -28,6 +28,7 @@
       ]
     }
   ],
+  "upstream": [],
   "client": [
     {
       "op": "send",
@@ -43,14 +44,17 @@
     {
       "op": "expect",
       "expect": {
-        "status": 400,
+        "status": 403,
         "headers": [
           {
             "name": "Proxy-Status",
             "value": "spnego-proxy; error=http_request_denied"
+          },
+          {
+            "name": "Connection",
+            "value": "close"
           }
-        ],
-        "body": "spnego-proxy error: http_request_denied\n\nPipelined request is incompatible with the existing direct connection.\n\nSuggested action: Open a new connection to the proxy and retry.\n"
+        ]
       }
     },
     {

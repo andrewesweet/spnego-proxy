@@ -1159,8 +1159,9 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 
 // ---------------------------------------------------------------------------
 // FEAT-RULE-42 / TUNNEL-17 (T1, T4): D resets open tunnels and ends the
-// process; D = 0 or negative ends it at the signal; an admitted CONNECT before
-// SIGTERM that gets its 200 afterwards opens and works until D.
+// process; D = 0 ends it at the signal (a negative D is a startup error by
+// FEAT-CLI-7); an admitted CONNECT before SIGTERM that gets its 200 afterwards
+// opens and works until D.
 
 func runPtRuleTunnel17(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
@@ -1171,7 +1172,6 @@ func runPtRuleTunnel17(ctx context.Context, cc *CaseContext) error {
 	return together(map[string]func() error{
 		"open-tunnel/D=2s":               func() error { return ptTunnel17OpenTunnelDrain(ctx, cc, k) },
 		"open-tunnel/D=0":                func() error { return ptTunnel17ZeroDrain(ctx, cc, k, "0") },
-		"open-tunnel/D=-1s":              func() error { return ptTunnel17ZeroDrain(ctx, cc, k, "-1s") },
 		"admitted-CONNECT-before-signal": func() error { return ptTunnel17AdmittedConnect(ctx, cc, k) },
 	})
 }
@@ -3007,7 +3007,7 @@ func init() {
 	})
 	registerCoded(CodedCase{
 		ID: "rule-promise-tunnel-17-drain-reset", Catalogue: "FEAT-RULE-42", Parallel: true,
-		Catches: "does not reset open tunnels and exit at -drain-timeout, treats drain-timeout 0/negative as no limit, or refuses a CONNECT admitted before SIGTERM",
+		Catches: "does not reset open tunnels and exit at -drain-timeout, treats drain-timeout 0 as no limit, or refuses a CONNECT admitted before SIGTERM",
 		Run:     runPtRuleTunnel17,
 	})
 	registerCoded(CodedCase{

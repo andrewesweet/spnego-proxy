@@ -1,0 +1,91 @@
+// Only the request-head trials use this overlay. It leaves the real parser,
+// forwarding and response writer in the Go proxy.
+package proxy
+
+import (
+	"bytes"
+	"errors"
+	"net/http"
+	"runtime"
+)
+
+var headFault string
+
+func (s *ClientSession) trialHead() bool {
+	limit := 1 << 20
+	if headFault == "large" {
+		limit *= 2
+	}
+	if headFault == "small" {
+		limit /= 2
+	}
+	refuse := func(code int) bool {
+		pe := *errHTTPRequestError
+		pe.statusCode = code
+		writeHTTPError(s.conn, &http.Request{}, &pe)
+		return false
+	}
+	var held []byte
+	if headFault == "memory" {
+		held = bytes.Repeat([]byte{'M'}, 8<<20)
+		defer func() { runtime.KeepAlive(held) }()
+	}
+	b := make([]byte, 0, limit)
+	start := 0
+	te, cl, connect := false, false, false
+	for {
+		c, err := s.reqReader.ReadByte()
+		if err != nil {
+			var timed interface{ Timeout() bool }
+			if errors.As(err, &timed) && timed.Timeout() {
+				if len(b) > 0 && headFault != "partial" {
+					return refuse(408)
+				}
+				if len(b) == 0 && headFault == "silent" {
+					return refuse(400)
+				}
+			}
+			return false
+		}
+		if headFault == "target" && start == 0 && len(b) >= 8192 {
+			return refuse(414)
+		}
+		if len(b) == limit {
+			if start == 0 {
+				return refuse(414)
+			}
+			return refuse(431)
+		}
+		b = append(b, c)
+		if c != '\n' {
+			continue
+		}
+		line := b[start : len(b)-1]
+		if headFault != "lf" && !bytes.HasSuffix(line, []byte("\r")) {
+			return refuse(400)
+		}
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if start == 0 {
+			connect = bytes.HasPrefix(line, []byte("CONNECT "))
+			if connect && headFault == "connect" {
+				limit *= 2
+			}
+		}
+		if len(line) == 0 {
+			if te && (cl || connect) && headFault != "both" {
+				return refuse(400)
+			}
+			s.reqReader.unread(b)
+			return true
+		}
+		name, value, _ := bytes.Cut(line, []byte(":"))
+		te = te || bytes.EqualFold(name, []byte("Transfer-Encoding"))
+		if bytes.EqualFold(name, []byte("Content-Length")) {
+			if connect && (cl || string(bytes.TrimSpace(value)) != "0") {
+				return refuse(400)
+			}
+			cl = true
+		}
+		start = len(b)
+	}
+}

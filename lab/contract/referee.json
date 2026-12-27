@@ -1,6 +1,8 @@
 {
   "cases": [
     "rule-*",
+    "cli-drain-timeout-negative",
+    "noproxy-7-get-*",
     "auth-3-spn",
     "auth-cached-ticket-*",
     "auth-credential-body",
@@ -112,10 +114,12 @@
       "rule-promise-tunnel-7-challenge-retry"
     ],
     "dns-as-tcp": [
-      "rule-tunnel-6-dns-error"
+      "rule-tunnel-6-dns-error",
+      "noproxy-7-get-dns-error"
     ],
     "dns-slow-tcp": [
-      "rule-tunnel-6-dns-timeout"
+      "rule-tunnel-6-dns-timeout",
+      "noproxy-7-get-dns-timeout"
     ],
     "drop-members": [
       "rule-promise-tunnel-9-passed-refusal"
@@ -314,7 +318,7 @@
       "rule-tunnel-6-connect-answer-cause"
     ],
     "minus-drain": [
-      "rule-promise-tunnel-17-drain-reset"
+      "cli-drain-timeout-negative"
     ],
     "miss-abort": [
       "rule-promise-tunnel-15-reset"
@@ -482,7 +486,8 @@
       "rule-breaker-8-unreached"
     ],
     "route-as-tcp": [
-      "rule-tunnel-6-route-unroutable"
+      "rule-tunnel-6-route-unroutable",
+      "noproxy-7-get-route-unroutable"
     ],
     "same-authenticator": [
       "auth-cached-ticket-reuse",

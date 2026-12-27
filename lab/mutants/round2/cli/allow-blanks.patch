@@ -1,0 +1,5 @@
+--- a/cli.go
++++ b/cli.go
+@@ -149 +149 @@
+-	if len(proxy.SplitCSV(c.ConnectPorts)) == 0 {
++	if c.ConnectPorts == "" || c.ConnectPorts == "," {

@@ -1,0 +1,4 @@
+--- a/main.go
++++ b/main.go
+@@ -61,0 +62 @@
++		slog.Warn("binding to a non-loopback address without -allowed-ips allows all clients", "addr", c.Addr)

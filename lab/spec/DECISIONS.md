@@ -18,6 +18,18 @@ names the rule that carries each of them.
 | TUNNEL T3, the 503 when the proxy is full | in force with round two, released as a major version. The client waits 3 s for a place before it |
 | TUNNEL T9, how soon a vanished peer is noticed | documented only |
 
+## Eleven more decisions for the major version
+
+[HTTP-1 to 11](rules/http.md) apply to all three ports from round two.
+They cover the head limit, the CONNECT port list, conflicting framing,
+request line ends, timeouts, error types, direct error messages, routing
+after a direct request, Via, negative durations and a listener warning.
+[DIFFERENCES.md](DIFFERENCES.md) maps each to its catalogue entries.
+
+The treatment of client-supplied X-Forwarded-Proto and X-Forwarded-Host,
+TRACE response content, pseudonym comparison and closing after every
+error have no new decision. Neither does bare LF in upstream responses.
+
 ## Adopted until the product owner objects
 
 The coordinator of the work has set these, so that the rules are complete. They change with one word of the
@@ -29,6 +41,13 @@ product owner.
 | W, how long a client waits for a place in a full proxy before its 503 (TUNNEL-19) | 3 s |
 | Q, how many clients may wait or be refused at once above `-max-conns` (TUNNEL-19) | 64, no flag |
 | The flags of BREAKER B2 | `-password-tries`, default 4, and `-password-pause`, default 17 minutes |
+| HTTP-1 | Count the request line, fields and every CRLF, including the last. Allow 8 KiB above 1 MiB. Use 414 on the unfinished request line and 431 thereafter. A syntax error and excess size together allow either applicable answer. |
+| HTTP-1 memory trial | At most 40 MiB of extra anonymous resident memory for eight clients with 1 MiB less four octets each. Allow four times the input for copies and allocation, plus 8 MiB shared. |
+| HTTP-2 | A list with no port, including a comma alone, is empty. |
+| HTTP-5 | A new connection that sends nothing closes silently, as between requests. The 408 body is free. |
+| HTTP-1, 3, 4 and 5 | Use the existing `http_request_error` type. |
+| HTTP-7 | Use “target” wherever the four upstream texts use “upstream proxy”. This identifies the role without echoing input. |
+| HTTP-11 | One JSON line at WARN mentioning `-allowed-ips` by the first exchange. Match the effective bind address, including wildcards. |
 | The flag of TUNNEL T2 | `-tunnel-setup-timeout`, default 10 minutes |
 
 ## Settled with the rules
@@ -45,8 +64,8 @@ product owner.
   as a major version.
 - **A full proxy lets a further client wait for 3 s and then answers 503** (TUNNEL-19). An answer at once
   was weighed and dropped: it would refuse clients in a short burst that today get a place a moment later.
-- **`-drain-timeout 0` ends the process at the signal** (TUNNEL-17). The released version and all three
-  ports do that today, also with a negative value, so it is public behaviour. The README has to say it.
+- **`-drain-timeout 0` ends the process at the signal** (TUNNEL-17). HTTP-10 supersedes
+  the old treatment of negative durations. A negative value now prevents startup.
 
 ## How it is released
 

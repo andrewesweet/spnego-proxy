@@ -9,6 +9,15 @@ The last change before those measurements could only take one kind of report awa
 it, all runs of `traceref` without a fault and every tunnel run that had such a report were made again. The
 other tunnel runs are from one commit earlier.
 
+## Request and startup decisions
+
+HTTP-10 moves `minus-drain` from the historical table below to the
+contract referee. Negative durations prevent startup. Scenario 145 of
+seed 1 now uses zero for an immediate drain. Against the updated reference
+the previous recorder got a startup error and the revised one accepted all
+three repeats with `-known none`. The same strict run on seed 82457191
+accepted all 314 tunnel scenarios with no undecided verdict or tool error.
+
 ## Major version
 
 The lab at `8dc90ef` ran the plain reference and the nine variants in

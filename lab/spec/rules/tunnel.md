@@ -85,7 +85,7 @@ speaks of that.
 | R | wait for the next byte of an answer | `-response-timeout`, default 5 minutes, 0 is off |
 | T | limit for silence and for a blocked write in an open tunnel | `-idle-timeout`, default 5 minutes, 0 is off |
 | S | setting a tunnel up: from the admission of a CONNECT to its outcome | a new flag, `-tunnel-setup-timeout`, default 10 minutes, 0 is off |
-| D | time from the signal to stop to the end of the process | `-drain-timeout`, default 30 s. With 0 or less D has passed at the signal |
+| D | time from the signal to stop to the end of the process | `-drain-timeout`, default 30 s. With 0 D has passed at the signal |
 | C | one connection attempt: name lookup, TCP and TLS together | a flag, default 30 s, which the README does not name |
 | F | a final drain, and a client that takes nothing of a refusal | 5 s |
 | B | bytes held for one direction of one exchange | fixed by the implementation, at least 1 |
@@ -144,7 +144,7 @@ value counts and not the spelling.
 
 - Always: a CONNECT is not admitted unless its request target is a non-empty `uri-host`, a colon and
   a decimal number whose value is from 1 to 65535.
-- In the end: a CONNECT that fails this is refused with 400, whatever else is wrong with it.
+- In the end: a CONNECT that fails this is refused with 400, subject to the size exception in HTTP-1.
 - Released by: client gone, stop, D over.
 
 **Freedom:** The body of the 400. A zone identifier in an IPv6 address and an IP literal of a future
@@ -172,7 +172,7 @@ of zero declares nothing.
 
 - Always: a CONNECT is not admitted if it has a `Transfer-Encoding` field, or a `Content-Length`
   field other than one field line that holds one number with the value 0.
-- In the end: a CONNECT that fails this is refused with 400, whatever else is wrong with it.
+- In the end: a CONNECT that fails this is refused with 400, subject to the size exception in HTTP-1.
 - Released by: client gone, stop, D over.
 
 **Freedom:** The body of the 400.
@@ -378,8 +378,8 @@ type of either is right. If S passes while the request waits in a Kerberos attem
 the attempt like a client that left. The attempt goes on for the others (BREAKER-3).
 
 **Freedom:** The body, and further parameters of `Proxy-Status`. Which address of a name is tried, in
-which order, and which failure is named if they fail differently. All addresses together have one C. A
-negative S is handled like 0. `alert-id` and `alert-message` beside `tls_alert_received`. Two types are
+which order, and which failure is named if they fail differently. All addresses together have one C.
+`alert-id` and `alert-message` beside `tls_alert_received`. Two types are
 right in these cases. A certificate that cannot be decoded, one that is missing, and a signature in the
 handshake that does not fit the certificate: `tls_certificate_error` or `tls_protocol_error`. A
 `close_notify` before the handshake is complete: `tls_alert_received` or `tls_protocol_error`.
@@ -819,7 +819,7 @@ between.
   tunnel or of a cut one is reset, one in its final drain included, whether its TCP has acknowledged
   everything or not. Two kinds of tunnel were not cut: both ends were passed on, or the end of a TLS 1.2
   upstream was. What is left of them is closed without a reset. A CONNECT without an answer gets none.
-- With D = 0, or a negative value, D has passed at the signal. The step at D follows at once, for open
+- With D = 0, D has passed at the signal. The step at D follows at once, for open
   tunnels and for CONNECTs without an answer too.
 - Nothing releases the step at D.
 

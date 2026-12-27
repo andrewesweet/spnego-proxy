@@ -10,7 +10,13 @@
           "op": "read_request_head",
           "expect": {
             "method": "CONNECT",
-            "target": "example.com:443"
+            "target": "example.com:443",
+            "headers": [
+              {
+                "name": "Via",
+                "value": "1.0 {{pseudonym}}"
+              }
+            ]
           }
         },
         {
@@ -40,7 +46,7 @@
         "headers": [
           {
             "name": "Via",
-            "value_contains": "{{pseudonym}}"
+            "value": "1.1 {{pseudonym}}"
           }
         ],
         "connect": true

@@ -49,7 +49,7 @@
         "headers": [
           {
             "name": "Via",
-            "value_contains": "{{pseudonym}}"
+            "value": "1.1 {{pseudonym}}"
           },
           {
             "name": "Link",
@@ -65,7 +65,7 @@
         "headers": [
           {
             "name": "Via",
-            "value_contains": "{{pseudonym}}"
+            "value": "1.1 {{pseudonym}}"
           },
           {
             "name": "Content-Length",

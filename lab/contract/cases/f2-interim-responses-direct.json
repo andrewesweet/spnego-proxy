@@ -35,7 +35,7 @@
         "headers": [
           {
             "name": "Via",
-            "value_contains": "{{pseudonym}}"
+            "value": "1.1 {{pseudonym}}"
           },
           {
             "name": "Content-Length",
@@ -55,7 +55,7 @@
         "headers": [
           {
             "name": "Via",
-            "value_contains": "{{pseudonym}}"
+            "value": "1.1 {{pseudonym}}"
           },
           {
             "name": "Content-Length",
@@ -75,7 +75,7 @@
         "headers": [
           {
             "name": "Via",
-            "value_contains": "{{pseudonym}}"
+            "value": "1.1 {{pseudonym}}"
           },
           {
             "name": "Link",
@@ -87,7 +87,13 @@
     {
       "op": "expect",
       "expect": {
-        "status": 199
+        "status": 199,
+        "headers": [
+          {
+            "name": "Via",
+            "value": "1.1 {{pseudonym}}"
+          }
+        ]
       }
     },
     {

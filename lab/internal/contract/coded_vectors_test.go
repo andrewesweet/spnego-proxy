@@ -460,3 +460,23 @@ func TestCredentialStatusParameters(t *testing.T) {
 		}
 	}
 }
+
+func TestGuardianRequires400ForBothFieldsAndBareLF(t *testing.T) {
+	up, err := startVectorUpstream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	addr, stop := startTestProxy(t, func(c net.Conn) {
+		_, _ = io.ReadAll(c)
+		_, _ = io.WriteString(c, "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n")
+	})
+	defer stop()
+	lf := plainGuardianRow()
+	lf.Headers = []guardianHeader{{Name: "X-Test", Value: "abc\nX-Other: def"}}
+	for _, row := range []guardianCase{ambiguousGuardianRow(), lf} {
+		if err := runGuardianRow(addr, up, row); err == nil || !strings.Contains(err.Error(), "want 400") {
+			t.Errorf("%s: 409 must fail the 400 rule, got %v", row.Name, err)
+		}
+	}
+}
