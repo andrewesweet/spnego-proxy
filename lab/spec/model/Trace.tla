@@ -15,7 +15,7 @@ Match ==
      initial == n \in {"Admission","Probe","Join","Forward","Refuse"}
                 /\ r[d[1]].state="absent"
      decision == n \in {"Forward","ResendUpstream","Refuse"}
-     record == IF decision THEN <<n,d[1],IF n#"Refuse" THEN d[2] ELSE d[2].status>>
+     record == IF decision THEN <<n,d[1],IF n#"Refuse" THEN d[2] ELSE <<d[2].status,d[2].kind>> >>
                 ELSE <<n,d>>
  IN /\ outbox'=IF decision THEN outbox \cup {record} ELSE outbox
     /\ CASE initial -> Consume(<<"Arrive",d[1],r[d[1]].method>>)

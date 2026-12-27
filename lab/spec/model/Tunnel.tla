@@ -24,11 +24,13 @@ InitX(e) ==
  [\* 4-7,12,14. Distinguish sent, queued, read and part-written.
   requestHere |-> FALSE, wireHere |-> FALSE, here |-> Pair(0), finHere |-> Pair(FALSE),
   partial |-> FALSE, tokenReady |-> ~On("tokensWait"), lostOpen |-> FALSE,
+  \* 15,16. known: the proxy knows that everything passed on is acknowledged. late:
+  \* room came after T had found none.
   \* 9,12,15. Ghost evidence of a failed final write, and drain origin.
   tried |-> Pair(FALSE), abortDrain |-> FALSE, cutClose |-> FALSE,
   mode |-> Mode, link |-> Link, phase |-> "new", req |-> "-", admitted |-> FALSE,
   answer |-> "-", code |-> 0, error |-> "-", finals |-> 0, head |-> "none",
-  hop |-> "none", asks |-> 0, reply |-> "-", wire |-> "-", agreed |-> FALSE, lengthHint |-> FALSE, offered |-> 200, unacked |-> Pair(FALSE),
+  hop |-> "none", asks |-> 0, reply |-> "-", wire |-> "-", agreed |-> FALSE, lengthHint |-> FALSE, offered |-> 200, unacked |-> Pair(FALSE), known |-> Pair(TRUE), late |-> Pair(FALSE),
   contacted |-> FALSE, target |-> 0, cause |-> "-", conn |-> e, clean |-> FALSE,
   challenge |-> FALSE, token |-> "-", reuseOK |-> TRUE, retry |-> FALSE,
   body |-> "none", bodyHeld |-> FALSE, content |-> <<>>, out |-> <<>>,
@@ -114,11 +116,18 @@ Contact(e,p) ==
     \/ /\ ~Bad("borrow") \/ idlePool={}
        /\ Put(e,"Contact",[p EXCEPT !.hop="trying",
                    !.contacted=TRUE, !.conn=IF Bad("alias") /\ e=2 THEN 1 ELSE @,!.target=IF Bad("wrongTarget") THEN e+1 ELSE e])
-\* 4,6 visible far socket at TCP, failures of lookup and routing hidden.
+\* 4. The commit is one step with the agreement. The offered status or a 200.
+Committed(p,c) ==
+ IF Bad("always503") \/ Bad("splitCommit") THEN p ELSE
+ [p EXCEPT !.phase="open",!.answer="success",!.finals=@+1,!.head="held",!.code=c,
+           !.framed2xx=Bad("framed"),!.authLeak=Bad("auth")]
+\* 4,6 visible far socket at TCP, failures of lookup and routing hidden. In direct
+\* mode this is the moment when the proxy learns of the handshake.
 Accept(e,p) ==
  /\ Ready(p) /\ p.hop="trying"
- /\ Put(e,"Accept",[p EXCEPT !.hop=IF Mode="direct" THEN "agreed" ELSE "connected",
-                              !.agreed=Mode="direct",!.opened=@ \cup {p.conn}])
+ /\ LET q==[p EXCEPT !.hop=IF Mode="direct" THEN "agreed" ELSE "connected",
+                     !.agreed=Mode="direct",!.opened=@ \cup {p.conn}]
+    IN Put(e,"Accept",IF Mode="direct" THEN Committed(q,200) ELSE q)
 Fail(e,p) ==
  /\ Ready(p) /\ p.hop="trying" /\ On("fail")
  /\ \E c \in {"dns_error","connection_refused","destination_ip_unroutable"}
@@ -183,13 +192,14 @@ ReadReply(e,p) ==
  /\ Ready(p) /\ p.wire \notin {"-","rest"} /\ p.wireHere
  /\ LET h==p.wire
         k==IF h="part" THEN p.reply ELSE Class(h)
-    IN Put(e,"Read." \o h,[p EXCEPT !.wire="-",!.reply=k,!.pulse=~@,
+        q==[p EXCEPT !.wire="-",!.reply=k,!.pulse=~@,
        !.challenge=@ \/ (p.asks=1 /\ k="challenge"),
        !.timer=IF (Bad("restart") /\ k="challenge") \/ (Bad("restartByte") /\ k="interim") THEN 0 ELSE @,
        !.tokenReady=IF k="challenge" /\ p.asks=1 THEN ~On("tokensWait") ELSE @,
        !.persistent=h \in {"407","403"},!.agreed=k="agreement",!.lengthHint=h="200cl",!.offered=IF h="204" THEN 204 ELSE 200,
        !.hop=IF k="agreement" THEN "agreed" ELSE @,
-       !.cause=IF k="unusable" THEN "http_protocol_error" ELSE @])
+       !.cause=IF k="unusable" THEN "http_protocol_error" ELSE @]
+    IN \E c \in {200,q.offered} : Put(e,"Read." \o h,IF k="agreement" THEN Committed(q,c) ELSE q)
 \* 7 hidden read to end, including any body.
 ReadChallenge(e,p) ==
  /\ Ready(p) /\ p.reply="challenge" /\ ~p.clean /\ p.wire="rest" /\ p.wireHere
@@ -198,12 +208,6 @@ ReadChallenge(e,p) ==
 ChallengeBody(e,p) ==
  /\ Ready(p) /\ p.reply="challenge" /\ ~p.clean /\ p.wire="-"
  /\ Put(e,"ChallengeBody",[p EXCEPT !.wire="rest",!.wireHere=~On("lag")])
-\* 4 hidden. The flag for a CL-bearing agreement exercises the parser fault.
-Commit(e,p) ==
- /\ Ready(p) /\ (p.agreed \/ (Bad("false2xx") /\ p.hop="trying"))
- /\ ~Bad("always503")
- /\ \E c \in {200,p.offered} : Put(e,"Commit",[p EXCEPT !.phase="open",!.answer="success",!.finals=@+1,
-             !.head="held",!.code=c,!.framed2xx=Bad("framed"),!.authLeak=Bad("auth")])
 Causes == {"dns_error","connection_refused","destination_ip_unroutable","dns_timeout",
  "connection_timeout","tls_protocol_error","tls_certificate_error","tls_alert_received",
  "connection_terminated","http_protocol_error","connection_read_timeout","407","setup","token"}
@@ -276,7 +280,7 @@ PassRefusal(e,p) ==
 PassHead(e,p) ==
  /\ ~Bad("skipHead")
  /\ (Open(p) \/ (Drain(p) /\ p.drainTo=D)) /\ p.head="held" /\ p.room[D] /\ ~p.gone[U]
- /\ \E r \in Choice : Put(e,"PassHead",[p EXCEPT !.head="passed",!.unacked[D]=TRUE,!.room[D]=r,
+ /\ \E r \in Choice : Put(e,"PassHead",[p EXCEPT !.head="passed",!.unacked[D]=TRUE,!.known[D]=FALSE,!.room[D]=r,
         !.writeEpoch[D]=~@])
 \* 10-14 visible sender. A banner may queue behind a still unread agreement.
 Stream(p,d) ==
@@ -308,8 +312,8 @@ ReadToggle(e,p,d) ==
  /\ Put(e,(IF p.reading[d] THEN "Pause" ELSE "Read") \o d,[p EXCEPT !.reading[d]=~@])
 \* 12 hidden transport event. Room persists until used or released.
 Room(e,p,d) ==
- /\ p.expired#"bodyWait" /\ ~p.room[d] /\ ~p.gone[Other(d)] /\ (Pending(p,d) \/ (d=D /\ p.bodyHeld) \/ On("room"))
- /\ Put(e,"Room" \o d,[p EXCEPT !.room[d]=TRUE])
+ /\ p.expired#"bodyWait" /\ (~Timed(p) \/ Bad("lateRoom")) /\ ~p.room[d] /\ ~p.gone[Other(d)] /\ (Pending(p,d) \/ (d=D /\ p.bodyHeld) \/ On("room"))
+ /\ Put(e,"Room" \o d,[p EXCEPT !.room[d]=TRUE,!.late[d]=@ \/ Timed(p)])
 \* 10,12,13 hidden. FIN is read separately and consumes no B slot.
 CanRead(p,d) == (Open(p) /\ ~Either(p.gone) /\ ~TLS(p))
                 \/ (d=U /\ (Reach(p) \/ (p.phase="new" /\ p.taken)) /\ p.requestHere /\ ~p.gone[U] /\ On("early"))
@@ -336,7 +340,7 @@ Pass(e,p,d) ==
     LET i==Len(p.passed[d])+1
         b==IF Bad("mix") /\ e=2 /\ Len(x[1].received[d])>=i
            THEN x[1].received[d][i] ELSE p.received[d][i]
-    IN Put(e,"Pass" \o d,[p EXCEPT !.passed[d]=Append(@,b),!.unacked[d]=TRUE,!.room[d]=r,
+    IN Put(e,"Pass" \o d,[p EXCEPT !.passed[d]=Append(@,b),!.unacked[d]=TRUE,!.known[d]=FALSE,!.room[d]=r,
        !.idleEpoch=IF Open(p) THEN ~@ ELSE @,!.writeEpoch[d]=~@])
 \* 14 visible destination FIN or close_notify.
 PassEnd(e,p,d) ==
@@ -391,6 +395,13 @@ Ack(e,p,d) ==
  /\ (On("arrival") => p.seen[d]=p.passed[d])
  /\ (On("ack") \/ Drain(p) \/ Timed(p)) /\ p.unacked[d] /\ ~p.gone[Other(d)] /\ Connected(p,Other(d))
  /\ Put(e,"Ack" \o d,[p EXCEPT !.unacked[d]=FALSE])
+\* 15,16 hidden. The proxy asks its TCP. It may never be able to.
+Know(e,p,d) ==
+ /\ (On("ack") \/ Drain(p) \/ Timed(p)) /\ ~p.unacked[d] /\ ~p.known[d] /\ ~p.gone[Other(d)] /\ Connected(p,Other(d))
+ /\ Put(e,"Know" \o d,[p EXCEPT !.known[d]=TRUE])
+\* 15,16. Nothing is in the way of a reset of the side that gets d.
+Asked(p,d) == p.known[d] /\ ~p.gone[Other(d)] /\ Connected(p,Other(d))
+Clear(p,d) == Asked(p,d) /\ ~Pending(p,d)
 \* 8,14,15 visible living socket. A refusal ends with FIN. A cut tunnel ends with a
 \* reset, also after an end that was passed on earlier, and only once everything
 \* passed on there is acknowledged. On a TLS link "rst" means no close_notify.
@@ -398,16 +409,18 @@ DrainEnd(e,p,d) ==
  /\ ~(Bad("awaitClient") /\ p.answer="refusal" /\ ~p.endRead[U])
  /\ Drain(p) /\ p.drainTo=d /\ ~Pending(p,d) /\ ~p.gone[Other(d)]
  /\ IF p.abortDrain /\ ~Bad("cutEnd")
-    THEN p.finish[d]#"rst" /\ Connected(p,Other(d)) /\ (~p.unacked[d] \/ Bad("rashReset"))
+    THEN p.finish[d]#"rst" /\ Connected(p,Other(d)) /\ (p.known[d] \/ Bad("rashReset"))
     ELSE p.finish[d]="-"
  /\ LET f==IF p.abortDrain /\ ~Bad("cutEnd") THEN "rst" ELSE "fin"
     IN Put(e,"DrainEnd." \o f,[p EXCEPT !.finish[d]=f,!.marked=@ \/ p.answer="refusal"])
 \* 16 visible. After T each side is reset for itself, as soon as the proxy knows
 \* that everything passed on there has been acknowledged.
+\* 12. What found no room at T is discarded in the same step.
 SafeReset(e,p,d) ==
- /\ Timed(p) /\ ~Pending(p,d) /\ ~p.unacked[d]
+ /\ Timed(p) /\ (Pending(p,d) => ~p.room[d]) /\ (p.known[d] \/ p.waited)
  /\ ~p.gone[Other(d)] /\ Connected(p,Other(d))
- /\ Put(e,"SafeReset" \o d,[p EXCEPT !.finish[d]="rst",
+ /\ Put(e,"SafeReset" \o d,[p EXCEPT !.finish[d]="rst",!.dropped[d]=TRUE,
+        !.head=IF d=D /\ @="held" THEN "none" ELSE @,!.tried[d]=@ \/ Pending(p,d),
         !.clientOpen=IF d=D THEN FALSE ELSE @,!.hop=IF d=U THEN "closed" ELSE @])
 \* 8,14,15 hidden read and discard. Leave tunnel histories intact.
 Discard(e,p) ==
@@ -425,7 +438,9 @@ WaitRun(p) == R /\ p.expired="-" /\
   ((Ready(p) /\ ~p.partial /\ p.hop="asked" /\ (p.reply \in {"-","interim"} \/ (p.reply="challenge" /\ ~p.clean)))
    \/ (Ref(p) /\ p.body="arriving" /\ ~p.bodyHeld))
 BodyRun(p) == Ref(p) /\ p.bodyHeld /\ p.body#"cut" /\ p.expired="-"
+\* 15. F is no reason to wait once the reset is possible.
 DrainRun(p) == Drain(p) /\ p.expired="-"
+ /\ (p.abortDrain => ~Clear(p,p.drainTo) \/ Bad("lazyReset") \/ Bad("cutEnd"))
  /\ ~(Bad("awaitClient") /\ p.answer="refusal" /\ ~p.endRead[U])
 IdleRun(p) == T /\ Open(p) /\ ~Both(p.endPassed) /\ ~Either(p.gone) /\ ~Timed(p)
 WriteRun(p,d) == IdleRun(p) /\ Pending(p,d)
@@ -446,12 +461,12 @@ ExpireDrain(e,p) ==
  /\ Put(e,"Fdrain",[p EXCEPT !.expired="drain"])
 \* 16. At T the reset still waits for acknowledgements, for F at most.
 ExpireCut(e,p) ==
- /\ Timed(p) /\ ~p.waited
+ /\ Timed(p) /\ ~p.waited /\ (Bad("lazyReset") \/ \A d \in Dirs : ~Clear(p,d) /\ ~(Asked(p,d) /\ ~p.room[d]))
  /\ Put(e,"Fcut",[p EXCEPT !.waited=TRUE])
 \* 6. S runs from the admission through every phase, whatever arrives, and stops
 \* only when the outcome is settled: the far side has agreed, refused or challenged
 \* the second CONNECT, or another cause has come.
-Settled(p) == p.agreed \/ p.reply="refusal" \/ p.cause#"-" \/ (p.asks=2 /\ p.reply="challenge")
+Settled(p) == p.reply="refusal" \/ p.cause#"-" \/ (p.asks=2 /\ p.reply="challenge")
 Second(e,p) ==
  /\ S /\ Reach(p) /\ ~Settled(p) /\ p.timer<Steps
  /\ Put(e,"Second",[p EXCEPT !.timer=@+1,!.age=@+1])
@@ -513,7 +528,7 @@ Close(e,p) ==
  /\ (\A s \in Dirs : p.gone[s] => p.noticed[s])
  /\ (Due(p) => \A d \in Dirs : Owes(p,d) => ~p.room[d])
  /\ (Timed(p) /\ ~p.waited /\ ~Bad("rashReset") => \A d \in Dirs :
-       p.gone[Other(d)] \/ ~Connected(p,Other(d)) \/ ~p.unacked[d])
+       p.gone[Other(d)] \/ ~Connected(p,Other(d)) \/ p.known[d])
  /\ \E a \in CloseKind(p,U), b \in CloseKind(p,D),
        k \in IF Keepable(p) /\ ~GiveUp(p) /\ p.hop#"closed" THEN BOOLEAN ELSE {FALSE} :
     Put(e,"Close",Closed(p,a,b,k))
@@ -533,6 +548,7 @@ Exit ==
       /\ x'=[e \in E |-> IF Done(x[e]) THEN x[e] ELSE Closed(x[e],a[e],b[e],FALSE)]
 \* Mutations with no matching legal action, visible far request or client bytes.
 FaultEvent(e,p) ==
+ \/ (Bad("false2xx") /\ Ready(p) /\ p.hop="trying" /\ Put(e,"Commit",Committed(p,200)))
  \/ (Bad("lateRead") /\ p.expired="answerWait" /\ p.wire="200" /\ Reach(p)
      /\ Put(e,"ReadLate",[p EXCEPT !.agreed=TRUE,!.reply="agreement",!.pulse=~@,!.wire="-"]))
  \/ (Bad("loseHead") /\ p.head="held" /\ p.room[D] /\ Put(e,"LoseHead",[p EXCEPT !.head="none"]))
@@ -546,7 +562,7 @@ Local(e,p) ==
  \/ Close(e,p)
  \/ (~Done(p) /\ ~Dead /\
      \/ Notice(e,p,U) \/ Notice(e,p,D) \/ ExpireCut(e,p)
-     \/ (Timed(p) /\ \E d \in Dirs : Ack(e,p,d) \/ Room(e,p,d) \/ SafeReset(e,p,d))
+     \/ (Timed(p) /\ \E d \in Dirs : Ack(e,p,d) \/ Know(e,p,d) \/ Room(e,p,d) \/ SafeReset(e,p,d))
      \/ PassHead(e,p) \/ (\E d \in Dirs : Pass(e,p,d)))
  \/ (Live(p) /\
      \/ Deliver(e,p)
@@ -554,7 +570,7 @@ Local(e,p) ==
      \/ (Reach(p) /\ (Contact(e,p) \/ Accept(e,p) \/ Fail(e,p) \/ Ignore(e,p)
          \/ Ask(e,p) \/ Replace(e,p) \/ SendReply(e,p) \/ ReadReply(e,p) \/ TokenResult(e,p)
          \/ TakeRest(e,p) \/ ChallengeBody(e,p) \/ ReadChallenge(e,p) \/ NoAnswer(e,p)
-         \/ Commit(e,p) \/ ExpireConnect(e,p) \/ Second(e,p) \/ ExpireSetup(e,p)))
+         \/ ExpireConnect(e,p) \/ Second(e,p) \/ ExpireSetup(e,p)))
      \/ Refuse(e,p) \/ ExpireWait(e,p) \/ FaultEvent(e,p)
      \/ (Ref(p) /\ (SendBody(e,p) \/ ReadBody(e,p) \/ PassRefusal(e,p) \/ ExpireBody(e,p)))
      \/ TLSReply(e,p) \/ Discard(e,p)
@@ -562,7 +578,7 @@ Local(e,p) ==
      \/ \E d \in Dirs : Send(e,p,d) \/ End(e,p,d)
            \/ ReadToggle(e,p,d) \/ Room(e,p,d) \/ Reset(e,p,d) \/ Abort(e,p,d)
            \/ Receive(e,p,d) \/ ReadEnd(e,p,d) \/ PassEnd(e,p,d)
-           \/ Ack(e,p,d) \/ DrainEnd(e,p,d) \/ ExpireWrite(e,p,d))
+           \/ Ack(e,p,d) \/ Know(e,p,d) \/ DrainEnd(e,p,d) \/ ExpireWrite(e,p,d))
 Next == Signal \/ ExpireDeadline \/ Exit \/ \E e \in E :
     Local(e,x[e]) \/ (~Dead /\ \E d \in Dirs : Arrive(e,x[e],d) \/ ArriveEnd(e,x[e],d))
 \* A chosen test prefix must finish. This adds no constraint when Path is empty.
@@ -648,7 +664,9 @@ OrderStep == \A e \in E : LET p==x[e] q==x'[e] IN
  \* 4,7. Every CONNECT goes over a connection that the far side accepted for it.
  /\ (q.asks>p.asks => q.conn \in p.opened)
  /\ (p.answer#"-" => q.answer=p.answer)
- /\ (p.answer#"success" /\ q.answer="success" => p.agreed /\ ~p.gone[D])
+ /\ (p.answer#"success" /\ q.answer="success" => ~p.agreed /\ q.agreed /\ ~p.gone[D])
+ \* 4. The agreement is the commit. Nothing fits between them.
+ /\ (~p.agreed /\ q.agreed => q.answer="success")
  /\ (stop /\ ~p.admitted => ~q.admitted)
  /\ (p.gone[U] => q.asks=p.asks /\ q.finish[D]=p.finish[D])
  /\ (p.asks<q.asks => q.asks=p.asks+1 /\ Reach(p) /\ ~p.gone[D])
@@ -662,6 +680,14 @@ OrderStep == \A e \in E : LET p==x[e] q==x'[e] IN
  /\ (Tunnelled(p) => \A d \in Dirs :
       /\ (p.finish[d]#"rst" /\ q.finish[d]="rst" =>
            ~Whole(p) /\ (Dead \/ p.waited \/ p.expired="drain" \/ ~p.unacked[d]))
+      \* 15,16. F does not pass while a reset is possible.
+      /\ ((~p.waited /\ q.waited) \/ (p.abortDrain /\ p.drainTo=d /\ p.expired#"drain" /\ q.expired="drain") =>
+           ~(p.known[d] /\ Connected(p,Other(d)) /\ ~p.gone[Other(d)]
+             /\ ((Len(p.passed[d])=Len(p.received[d]) /\ (d=D => p.head="passed"))
+                 \/ (Timed(p) /\ ~p.room[d]))))
+      \* 16. What found no room at T is never passed on.
+      /\ (p.late[d] => q.passed[d]=p.passed[d] /\ q.head=p.head)
+      /\ (Timed(p) /\ ~p.dropped[d] /\ q.dropped[d] /\ Pending(p,d) /\ ~p.gone[Other(d)] /\ ~Dead => ~p.room[d])
       /\ (p.finish[d]="-" /\ q.finish[d]="fin" => q.endPassed[d] \/ (d=U /\ q.link="tls12" /\ q.endRead[D]))
       /\ (~Done(p) /\ Done(q) /\ ~Whole(p) /\ ~p.gone[Other(d)] /\ Connected(p,Other(d)) => q.finish[d]="rst"))
  /\ (p.expired="answerWait" /\ Reach(p) /\ p.reply#"challenge" => R /\ p.cause="connection_read_timeout")
@@ -716,7 +742,7 @@ Fair ==
  /\ \A e \in E :
      /\ WF_v(Work(e,Admit)) /\ WF_v(Work(e,Contact)) /\ WF_v(Work(e,Ask))
      /\ WF_v(Work(e,ReadReply)) /\ WF_v(Work(e,ReadChallenge)) /\ WF_v(Work(e,Replace))
-     /\ WF_v(Work(e,Commit)) /\ WF_v(Work(e,Refuse)) /\ WF_v(Work(e,ReadBody))
+     /\ WF_v(Work(e,Refuse)) /\ WF_v(Work(e,ReadBody))
      /\ WF_v(Work(e,PassRefusal)) /\ WF_v(FinalWork(e) /\ PassHead(e,x[e]))
      /\ WF_v(Work(e,TLSReply)) /\ WF_v(Work(e,Discard)) /\ WF_v(Close(e,x[e]))
      /\ WF_v(Work(e,ExpireConnect)) /\ WF_v(Work(e,ExpireBody))
@@ -728,6 +754,7 @@ Fair ==
          /\ WF_v(FinalWork(e) /\ Pass(e,x[e],d))
          /\ WF_v(Relay(e,d,Receive)) /\ WF_v(Relay(e,d,ReadEnd))
          /\ WF_v(Relay(e,d,PassEnd)) /\ WF_v(Relay(e,d,DrainEnd))
+         /\ WF_v(FinalWork(e) /\ SafeReset(e,x[e],d))
          /\ WF_v(Relay(e,d,ExpireWrite))
 \* Progress. One input slot for the HTTP stream. Each item must
 \* arrive or lose its connection. Finite payload bounds make catching
@@ -766,10 +793,11 @@ AnswerCondition(e) ==
     /\ ((R /\ Quiet(e)) \/ (Outstanding(x[e]) ~> ~Outstanding(x[e])))
 AdmissionProgress == \A e \in E :
  AnswerCondition(e) => (Reach(x[e]) ~> (x[e].answer#"-" \/ Done(x[e])))
-\* 4,17. Only an abort or D discharges it before the commit. The signal does not.
-Agreed(p) == Reach(p) /\ p.agreed /\ ~Either(p.gone)
+\* 4,17. An agreement that has arrived is read, and that is the commit. A cause that
+\* comes before the read, an abort or D discharges it. The signal does not.
+Agreed(p) == Ready(p) /\ p.wireHere /\ p.wire \in {"200","200cl","200te","204","200bad"}
 AgreementProgress == \A e \in E : Agreed(x[e]) ~>
- (x[e].answer="success" \/ Done(x[e]) \/ (Reach(x[e]) /\ Either(x[e].gone)))
+ (x[e].answer="success" \/ Done(x[e]) \/ x[e].cause#"-" \/ Either(x[e].gone))
 \* 12. FIN waits behind earlier bytes. The exception concerns up only.
 Readable(p,d) == Open(p) /\ ~Pending(p,d) /\ ~(d=U /\ TLS(p))
 ReadGoal(e,d) ==

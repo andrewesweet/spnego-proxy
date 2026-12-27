@@ -206,10 +206,10 @@ Given an attempt that has sent a packet to a KDC, when any or all of its clients
 goes on as if they had stayed. Its end has its full effect.
 Given a refresh in which no request ever was, then it is not withdrawn.
 **Freedom:** Whether an attempt that has sent nothing to a KDC, and whose last request has left, is
-withdrawn or goes on. An attempt may end in failure earlier than `L`, when no KDC is
-found, when an answer does not come for a time that the proxy chooses, or after an answer that is not
-good. How often a message is sent again. So the rules bound attempts and proofs, and no rule bounds the
-number of packets.
+withdrawn or goes on. An attempt may end in failure earlier than `L`, when no KDC is found, when an
+answer does not come for a time that the proxy chooses, or after an answer that is not good, unless
+BREAKER-6 (f) names another way that is still open. How often a message is sent again. So the rules
+bound attempts and proofs, and no rule bounds the number of packets.
 **Broken by:** The KDC takes 2 s and the password is wrong. `curl --max-time 1` runs in a loop.
 Each run cancels its login unseen. The account is locked within a minute.
 **Undecided:** An answer that the KDC sends within 1 s of `L`. A message that reaches the KDC up
@@ -344,7 +344,9 @@ forwards it at once. There are four exceptions:
   cannot be renewed, or it has been presented for renewal);
 
 (f) given any attempt that is admitted while the TGT is due, a refresh or not, then it renews the TGT or
-logs in. When one of them brings no TGT, it tries the other, as far as (d) and BREAKER-4, 5 and 15 allow.
+logs in. When an answer declines one of them, it MUST try the other in the same attempt, as far as (d) and
+BREAKER-4, 5 and 15 allow, and it does not end in failure before that. Only three things end it earlier:
+`L`, a KDC that cannot be reached or stays silent, and BREAKER-7.
 With the new TGT it asks for the service ticket. It uses the old TGT for that only when renewal and login
 have both brought none or were not allowed.
 So with a KDC that answers well and a login that is not barred, every success of such an attempt leaves a
@@ -355,7 +357,8 @@ use the old TGT until its end.
 **Broken by:** A library renews the TGT in the background, falls back to the stored password, and
 retries on its own schedule. The account is locked while no client is connected. Or the TGT ends at
 17:00, the KDC is restarted at 16:59, and a proxy that has been busy all day refuses every request. Or a
-proxy with service tickets of ten minutes asks for each new one with the old TGT until that ends.
+proxy with service tickets of ten minutes asks for each new one with the old TGT until that ends. Or the
+KDC declines the renewal, and the proxy gives up although the password is good.
 **Undecided:** An AS request or a refresh within 1 s of the replacement time, and a refresh within
 1 s of the end of the pause. A test cannot tell a KDC message that a clock caused from one that a
 request in the same second caused, so it leaves the proxy idle for a while and then looks. A proxy
@@ -534,7 +537,8 @@ A 407 is no reason to drop it (BREAKER-16).
 Given an open breaker, a stopped password, proofs that are used up, or an attempt that has not ended,
 then none of them delays, changes or ends:
 (a) an established tunnel;
-(b) a request that was already forwarded;
+(b) a request that was already forwarded. For a CONNECT that ends when its 407 has been read. From then on
+BREAKER-16 decides, and the request can wait for an attempt. Other requests keep this protection;
 (c) a request that goes direct under `-noproxy`;
 (d) a request for the upstream that arrives while a usable service ticket is held. It is forwarded
 with a token at once, and does not wait for a refresh.
@@ -591,7 +595,8 @@ and not in doubt, it needs a TGS exchange and no login (BREAKER-6 (b)). If it ne
 stands under the mark, the breaker and the proof count.
 **Rule:** The method decides first.
 Given a request that is not a CONNECT, when the proxy has read the header section of a 407 to it, then it
-is refused at once. It is never sent again, whatever tickets are held. If case 4 below is the first that
+is refused at once, with 502 and `error=proxy_internal_error; received-status=407`, as the public contract
+says today. It is never sent again, whatever tickets are held. If case 4 below is the first that
 fits it, it causes the refresh in the same step, without being in it.
 Given the first 407 to a CONNECT, whose token was made from service ticket T, when the proxy
 has read the header section of the 407, then in one step the first case that fits applies:
@@ -601,7 +606,7 @@ has read the header section of the 407, then in one step the first case that fit
 | 1 | no usable service ticket is held | if the request was in an attempt, it is refused. Otherwise BREAKER-1 judges it as if it arrived now |
 | 2 | the request was in an attempt, or the held ticket is not T | it gets a new token from the held ticket at once |
 | 3 | an attempt has not ended | it joins the attempt |
-| 4 | the breaker is closed, no refresh has ended less than `C` ago, and a usable TGT is held or the login is not barred | a refresh is admitted at once, and the request is in it |
+| 4 | the breaker is closed, no refresh has ended less than `C` ago, and (a usable TGT is held or the login is not barred) | a refresh is admitted at once, and the request is in it |
 | 5 | none of these | it gets a new token from T at once |
 
 The refresh of case 4 asks the KDC for a new service ticket, and BREAKER-6 (f) applies to it if the TGT is
@@ -612,8 +617,9 @@ for the set-up of a tunnel (TUNNEL-6).
 A second 407 to the same CONNECT leads to a refusal and to nothing else.
 In cache mode cases 3 and 4 do not fit, because the proxy cannot make the cache replace a ticket. The
 new token comes from what the cache supplies then.
-So in any time t at most 1 + floor(t / `C`) refreshes start, whatever the upstream and the clients do. This
-bounds attempts, not packets.
+So in any time t at most 1 + floor(t / `C`) refreshes start, whatever the upstream and the clients do.
+Ordinary attempts come on top: one starts whenever a request comes and no usable service ticket is held.
+This bounds attempts, not packets.
 **Freedom:** Whether the second message uses the same connection (TUNNEL-7).
 **Broken by:** The upstream's key is changed at noon, and the proxy offers the old ticket until the
 evening. Or the upstream refuses everybody, and the proxy fetches a new ticket for each of 500 requests
@@ -642,8 +648,9 @@ is the proxy's own. A 407 would state something false. It would also do harm: a 
 user for a password that nobody needs. If the proxy forwarded the request without a token, the
 407 of the upstream would reach the client with the same effect.
 **Rule:** Given a request that is refused, then its error has a 5xx status and no
-`Proxy-Authenticate` field, and from the refusal on the upstream receives no byte of the request. The
-upstream never receives a request without a token. For CONNECT there is no tunnel.
+`Proxy-Authenticate` field, and after the refusal the proxy hands no further byte of the request to the
+transport of the upstream connection. What it handed over before may still arrive. The upstream never
+receives a request without a token. For CONNECT there is no tunnel.
 So a request that never had a credential never reaches the upstream, and one that is refused after a 407
 was there once or twice before.
 **Freedom:** Which 5xx (BREAKER-13). The proxy may already have opened a connection to the
@@ -701,11 +708,13 @@ tried. Truth goes before the table. If `Retry-After` is sent, it MUST be a numbe
 computed when the header is written. It is the longest wait that still bars this request then: the rest
 of `C` if the breaker is open, and the rest of `Z` if no usable TGT is held and the proofs are used up,
 each rounded up. If no wait bars it any more, it is from 1 to `C` rounded up. After a 407 this table
-does not apply. TUNNEL-6 has a row for it. **Until the next major version** the table is not in force.
-A proxy answers in every row, the one for the used-up proofs included, with 502,
-`error=proxy_internal_error` and no `Retry-After`, as for every other missing credential today
-([DECISIONS.md](../DECISIONS.md), and PROMISE-B5). A test demands exactly that. This departs from two
-SHOULDs and from no MUST.
+does not apply. TUNNEL-6 has a row for a CONNECT, and BREAKER-16 gives the same answer to any other
+request.
+
+**Until the next major version** the table is not in force. A proxy answers in every row, the one for
+the used-up proofs included, with 502, `error=proxy_internal_error` and no `Retry-After`, as for every
+other missing credential today ([DECISIONS.md](../DECISIONS.md), and PROMISE-B5). A test demands
+exactly that. This departs from two SHOULDs and from no MUST.
 **Freedom:** The two values in a cell. Other parameters of `Proxy-Status`, within BREAKER-14.
 **Broken by:** The KDC is down and the client reads `error=connection_timeout`. The user reports a
 fault in the upstream proxy, which works. Or the breaker has 25 s to go, the proxy sends `Retry-After:
@@ -771,9 +780,10 @@ These risks remain with every rule kept. They belong in the README, beside the t
   requests go on. A wrong password can therefore be reported while everything still works.
 - **Tickets in memory.** The proxy holds the TGT and the service ticket until they end. Whoever can
   read the memory of the process can use them until then.
-- **An upstream that refuses everything** costs one attempt at the KDC in each `-cb-timeout`, as long
-  as clients ask. An attempt can take several messages, and up to 30 seconds. On macOS the proxy cannot
-  replace a refused ticket in the cache. That takes a new `kinit`.
+- **An upstream that refuses everything** causes at most one refresh in each `-cb-timeout`, as long as
+  clients ask. That comes on top of the attempts that get a ticket when none is held, at the start and
+  after each ticket has ended. An attempt can take several messages, and up to 30 seconds. On macOS the
+  proxy cannot replace a refused ticket in the cache. That takes a new `kinit`.
 - **Several processes.** Each proxy process spends its own failed logons. A restart forgets the
   mark and the count, so a supervisor that restarts the proxy again and again removes the
   protection.
@@ -792,9 +802,9 @@ on macOS.
 
 **OQ-4 is settled** by BREAKER-16.
 
-**OQ-5 is settled.** A request other than CONNECT gets no second try after a 407 (BREAKER-16). A GET that
-meets a ticket which became invalid fails once, and the next request works, because the refused GET
-causes the refresh.
+**OQ-5 is settled.** A request other than CONNECT gets no second try after a 407 (BREAKER-16). A GET
+that meets a ticket which became invalid fails once, and the refused GET causes the refresh, if
+BREAKER-16 allows one. Later requests work as soon as that refresh has brought a new ticket.
 
 ## State and events
 
@@ -900,9 +910,9 @@ its time. The proxy learns of a KDC event only when it reads the reply.
 8. In any time t within a run, at most `N` + floor(t / `C`) of its attempts start (9).
 9. No attempt is older than `L`. No request is in two attempts, so none waits longer than `L` (2, 3, 16).
 10. A void attempt has sent nothing (3, 8).
-11. A request reaches the upstream only with a token. None is sent after its refusal. A CONNECT is sent
-    at most twice, and the second time only after a 407. Any other request is sent at most once. No
-    request has two final outcomes (2, 12, 16).
+11. A request reaches the upstream only with a token. No byte is handed over after its refusal. A
+    CONNECT is sent at most twice, and the second time only after a 407. Any other request is sent at
+    most once. No request has two final outcomes (2, 12, 16).
 12. No two messages of one process to the upstream share an authenticator (11).
 13. A tunnel goes down only through its endpoints or its own rules, and never through `attempt`,
     `openUntil`, `marked` or `proofs` (10).
@@ -910,8 +920,11 @@ its time. The proxy learns of a KDC event only when it reads the reply.
 15. No proof and no copy is sent while `proofs` is `M` or more, for `M` > 0 (15).
 16. A refresh starts at least `C` after the end of the one before (6, 16).
 17. A request that arrives while a refresh under BREAKER-6 (e) is due causes it (6).
-18. An attempt that was admitted while the TGT was due ends in success with a new TGT, unless the login
-    failed or was barred and the renewal failed or was not possible (6).
+18. If an attempt that was admitted while the TGT was due ends in success, it has a new TGT, unless the
+    login failed or was barred and the renewal failed or was not possible. If it ends in failure after an
+    answer that declined one way to a new TGT, and it waits for none, then the other way was tried or not
+    open, or BREAKER-7 ended it. With a new TGT it can still fail, if the KDC refuses the service ticket (6,
+    7, 8).
 19. An attempt that got only good answers and waits for none does not end as a failure before `L`, unless
     its login is barred (3).
 20. Every request that is in an attempt when it fails is refused, or is sent a second time under
@@ -938,8 +951,10 @@ due. A model forbids a tick while a limit is reached or an outcome is due.
 - If a marked value is replaced by the right one and the same four hold from then on, some request
   is forwarded without a restart.
 - Proofs that are used up become free again.
-- If the KDC answers everything well before the clock moves, the value is right and requests keep coming,
-  some request is forwarded. Here nothing is assumed of the proxy.
+- Some request is forwarded, if requests keep coming, the KDC answers everything well before the clock
+  moves, and from then on the value is right, unmarked and readable and the proofs are not used up. Here
+  nothing is assumed of the proxy. A right value that is marked stays marked (5), so nothing is promised
+  for it.
 
 Condition 4 binds the proxy itself. Prompt answers alone are not enough: a proxy that spends `L`
 between two messages, or gives up early, fails each time. In a test the KDC answers at once and
@@ -1020,8 +1035,8 @@ by hand from the rules named.
   gets 407, tries again with a new token from the same ticket, and is refused (16, case 2). The next
   one causes a refresh and is refused after its second 407. For `C` after the end of that refresh, each
   request sends two CONNECTs and nothing goes to the KDC (case 5, or case 2 if the ticket is newer than
-  its token). With the defaults that is at most one attempt in 30 s, and no failed logon while the
-  password is good.
+  its token). With the defaults that is at most one refresh in 30 s, after the attempt of the start, and no
+  failed logon while the password is good.
 - **(m) The upstream answers 407 to one forbidden target while the KDC is down.** The CONNECT causes a
   refresh and waits for at most `L`. The refresh fails. Ticket T is still held, so the CONNECT goes out a
   second time with a new token from T, gets its second 407 and is refused (16). Requests for other

@@ -168,6 +168,11 @@ Check(n,d,y,b) ==
  \* 3. Every answer so far was good and none is awaited.
  [] n="Failure" /\ audit.wire /\ ~audit.bad /\ a.step="idle"
       /\ ~Barred(a.value) /\ ~Spent -> "R3 gave up"
+ \* 6. An answer declined one way to a new TGT, none is awaited, and the other is open.
+ [] n="Failure" /\ audit.wire /\ audit.bad /\ a.step="idle" /\ ~a.fatal
+      /\ audit.due /\ x.tgt.id \in {0,audit.old}
+      /\ (~(audit.loginBad \/ Barred(a.value) \/ (Tries>0 /\ audit.tries>=Tries))
+          \/ ~(Fixed \/ ~Usable \/ audit.old \in audit.renew)) -> "R6 way skipped"
  [] \E i \in b.told : y.r[i].state \in {"gone","absent","forwarded"} -> "R2 waiter lost"
  [] \E i \in Ids : y.r[i].sent>(IF y.r[i].method="connect" THEN 2 ELSE 1) -> "R16 sent again"
  [] b.hold>y.now /\ y.ticket<=y.now -> "R10 ticket dropped"
@@ -321,8 +326,8 @@ Challenge == \* 16 visible upstream socket. The upstream answers 407.
              !.r[i].state=IF r[i].sent=1 \/ Fault="third407" THEN "again" ELSE "bad",
              !.ticket=IF Fault="drop407" THEN 0 ELSE @])
       \/ /\ r[i].method="plain" \* refused at once and not sent again
-         /\ Do("Plain407",<<i>>,[x EXCEPT !.r[i].chal=TRUE, !.r[i].state="refused",
-                !.r[i].finals=1, !.wake=Refused(i) /\ MenuHas("Refresh")])
+         /\ Do("Plain407",<<i>>,[x EXCEPT !.r[i].chal=TRUE, !.r[i].state="bad",
+                !.wake=Refused(i) /\ MenuHas("Refresh")])
 Direct == \* 10 visible client and direct target, bypasses upstream
  \E i \in Ids : /\ r[i].state="absent"
                  /\ Do("Direct",<<i>>,[x EXCEPT !.r[i].state="direct"])
@@ -512,10 +517,13 @@ Finish(n) ==
       !.tunnel=IF trip /\ Fault="tunnel" THEN [i \in Ids |-> FALSE] ELSE @,
       !.late=@ \/ (a.step#"idle"), !.a=Empty])
 Success == a.grant /\ Finish("Success") \* 2,8 hidden
+\* 6. A way to a new TGT that this attempt has not tried and may try.
+WayOpen == a.due /\ ~a.newTgt /\
+  ((~a.over /\ ~Barred(a.value) /\ (~Spent \/ a.proof#"none")) \/ (CanRenew /\ Mode#"cache"))
 Failure == \* 3,7,8 hidden. Discovery, an error, or giving up on an answer.
  \* An attempt that got only good answers goes on.
  /\ a.active /\ ~a.grant /\ (Mode#"fast" \/ Fault="giveUp")
- /\ (~a.sent \/ a.step#"idle" \/ a.trouble \/ Barred(a.value) \/ Spent \/ Fault="giveUp")
+ /\ (~a.sent \/ a.step#"idle" \/ (a.trouble /\ (~WayOpen \/ Fault="skipWay")) \/ Barred(a.value) \/ Spent \/ Fault="giveUp")
  /\ Finish("Failure")
 Void == \* 3,8 hidden known local or opaque cause
  /\ a.active /\ ~a.sent /\ ~Healthy /\ Finish("Void")
