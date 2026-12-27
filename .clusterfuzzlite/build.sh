@@ -2,7 +2,7 @@
 #
 # ClusterFuzzLite build script for spnego-proxy.
 #
-# Compiles the repo's 8 native `testing.F` fuzz targets into libFuzzer
+# Compiles the repo's native `testing.F` fuzz targets into libFuzzer
 # binaries via OSS-Fuzz's `compile_native_go_fuzzer_v2` helper.
 #
 # go.mod invariant: `compile_native_go_fuzzer_v2` rewrites native targets through
@@ -42,6 +42,8 @@ compile_native_go_fuzzer_v2 "$PKG" FuzzSameHost                fuzz_same_host
 compile_native_go_fuzzer_v2 "$PKG" FuzzIPAllowlistChain        fuzz_ip_allowlist_chain
 compile_native_go_fuzzer_v2 "$PKG" FuzzContentLengthValues     fuzz_content_length_values
 compile_native_go_fuzzer_v2 "$PKG" FuzzHeaderByteValidators    fuzz_header_byte_validators
+compile_native_go_fuzzer_v2 "$PKG" FuzzFastHeadsMatchGeneralPath fuzz_fast_heads_match_general_path
+compile_native_go_fuzzer_v2 "$PKG" FuzzKDCReply                fuzz_kdc_reply
 
 # Carry the committed Go regression seed into the ClusterFuzzLite corpus so a
 # fresh storage repo starts from the known FuzzNoProxyMatch reproducer.

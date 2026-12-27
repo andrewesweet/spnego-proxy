@@ -179,7 +179,18 @@ func (p *Gokrb5TokenProvider) checkGrant(part messages.EncKDCRepPart, now time.T
 	return nil
 }
 
-func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) error {
+var errKDCReply = errors.New("invalid Kerberos reply")
+
+// A library panic must follow the same settlement path as a rejected
+// reply. Never log a panic value, which may contain private input.
+func recoverKDCReply(err *error) {
+	if recover() != nil {
+		*err = errKDCReply
+	}
+}
+
+func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) (err error) {
+	defer recoverKDCReply(&err)
 	if a.tgt.due(time.Now()) || a.tgt.doubt {
 		if !a.spent && !a.missing && !a.marked {
 			if err := p.login(ctx, a); err != nil {
