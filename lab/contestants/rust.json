@@ -104,11 +104,14 @@
       ]
     },
     "FEAT-TUNNEL-2.native": {
-      "run": "cargo test --locked --test tunnel -- --exact after_one_side_ends_the_reply_still_arrives over_tls_the_end_of_one_side_is_a_close_notify a_tls_peer_that_stopped_reading_cannot_hold_the_tunnel_open",
+      "run": "cargo test --locked --test tunnel -- --exact after_one_side_ends_the_reply_still_arrives over_tls_the_end_of_one_side_is_a_close_notify a_tls_peer_that_stopped_reading_cannot_hold_the_tunnel_open tls12_keeps_the_client_half_close_and_replies_to_upstream_close_notify tls12_blocked_upload_does_not_hold_the_client_download_open tls12_reset_before_close_notify_fails_the_tunnel",
       "expect": [
         "test after_one_side_ends_the_reply_still_arrives ... ok",
         "test over_tls_the_end_of_one_side_is_a_close_notify ... ok",
-        "test a_tls_peer_that_stopped_reading_cannot_hold_the_tunnel_open ... ok"
+        "test a_tls_peer_that_stopped_reading_cannot_hold_the_tunnel_open ... ok",
+        "test tls12_keeps_the_client_half_close_and_replies_to_upstream_close_notify ... ok",
+        "test tls12_blocked_upload_does_not_hold_the_client_download_open ... ok",
+        "test tls12_reset_before_close_notify_fails_the_tunnel ... ok"
       ]
     },
     "FEAT-TUNNEL-3": {
