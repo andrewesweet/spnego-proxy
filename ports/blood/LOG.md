@@ -157,6 +157,9 @@ work overlapped implementation.
 | Tunnel, admission and TLS tests | e4725c7 to a306883 | 469 | 47 | 7 |
 | Kerberos, breaker, 407 and integration, including ordinary HTTP close timing | a306883 to d4dc8a5 | 761 | 325 | 20 |
 | Atomic reservation and model | d4dc8a5 to d4a8687 | 29 | 13 | 1 |
+| Dropped login regression and early CONNECT refusal | b6f17d0 to 4cd1923 | 44 | 2 | 1 |
+| Review of tunnel endings, TLS errors, admission and name resolution | 4cd1923 to e6fd99e | 42 | 23 | 2 |
+| Review of KDC deadlines, proof and timestamp handling | e6fd99e to 93bbd84 | 173 | 38 | 2 |
 
 No race or new performance idea. Request parsing keeps the existing incremental
 scan. A raw byte count lets the reader reject an unterminated request before
@@ -180,7 +183,7 @@ not see. The options now live as long as the login context.
 
 ### Foreign calls
 
-No Blood `unsafe`. The MIT shim changed by +248 and -190 lines, to 359 lines.
+No Blood `unsafe`. The MIT shim changed by +378 and -190 lines, to 489 lines.
 The previous C and FFI table describes round one. In part A the six Blood
 entry points are setup, begin, login, service, token and free. Setup still
 selects the configuration before threads start. Begin and service are new.
@@ -201,3 +204,28 @@ Three more bindings expose state that the standard library lacks.
 `SSL_version` selects half-close behaviour. `ERR_peek_error` distinguishes
 a TLS alert without consuming the diagnostic. Linux `ioctl(SIOCOUTQ)` tells
 the loop when a cut side has acknowledged its last byte before a reset.
+
+
+### Review and checks
+
+The review found that `getaddrinfo` could outlive the KDC deadline. For a
+non-numeric KDC address a detached resolver owns only a copy of the name
+and port. A timed condition wait releases the caller. Late results are
+freed by the resolver. Connection attempts share the time left between
+KDCs and addresses. A challenge can continue with error 91. After a proof
+is sent there is no fallback transmission. A bounded set of time intervals
+keeps a corrected clock from following a temporary jump into the future.
+A disposable C harness under AddressSanitizer and UndefinedBehaviorSanitizer
+checked a delayed resolver, late cleanup and disjoint timestamp ranges.
+This did not move the host clock. A disposable MIT KDC also worked by name.
+
+Seed 1 caught a second login after error 44 and a lost AS answer. The
+shim now distinguishes a lost answer from an unsent request. The wire
+shutdown cases caught an HTTP close delayed by the CONNECT drain. The
+trace checker then caught the opposite error on a CONNECT refused before
+admission. The port now remembers the method before validation.
+
+The native macOS GSS.framework case FEAT-AUTH-10 cannot run on Linux.
+Linux exercises password mode with MIT Kerberos. It cannot establish
+anything about the default macOS credential cache. The ruling on this
+case removes the startup probe under BREAKER-6. A macOS trial is separate.
