@@ -273,6 +273,8 @@ func (g *generator) tunnel(wait string) {
 	from := len(g.s.Steps)
 	if g.chance(25) {
 		g.blocked(wait)
+	} else if g.chance(8) && !g.s.Off && !(g.clientOver && g.farOver) {
+		g.steady()
 	} else {
 		for range 1 + g.IntN(6) {
 			if g.chance(50) {
@@ -297,6 +299,18 @@ func (g *generator) tunnel(wait string) {
 	}
 	if from < len(g.s.Steps) && g.chance(65) && g.s.Steps[from].Wait == "" {
 		g.s.Steps[from].Wait = wait
+	}
+}
+
+// steady lets one side send a little now and then for longer than T, while the
+// other one is silent. That must keep the tunnel open.
+func (g *generator) steady() {
+	who := "far"
+	if g.farOver || g.chance(50) && !g.clientOver {
+		who = "client"
+	}
+	for range 4 {
+		g.add(Step{Who: who, Op: "send", N: 1 + g.IntN(100), Gap: LimitT/4 + time.Duration(g.Int64N(int64(LimitT/2)))})
 	}
 }
 

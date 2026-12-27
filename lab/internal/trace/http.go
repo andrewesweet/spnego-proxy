@@ -36,7 +36,7 @@ func parseHead(raw string) head {
 // are those of Headers in Tunnel.tla. rest is the content of a 407.
 var replies = map[string]string{
 	"200":      "HTTP/1.1 200 Connection established\r\n\r\n",
-	"200cl":    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
+	"200cl":    "HTTP/1.1 200 OK\r\nProxy-Authenticate: Negotiate\r\nContent-Length: 5\r\n\r\n",
 	"200te":    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
 	"200bad":   "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
 	"204":      "HTTP/1.1 204 No Content\r\n\r\n",
@@ -52,8 +52,9 @@ var replies = map[string]string{
 	"407bad":   "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
 	"403":      "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n",
 	"403bad":   "HTTP/1.1 403 Forbidden\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
-	// The end of the connection is the end of this one.
-	"403close": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n",
+	// The end of the connection is the end of this one. No client may see its
+	// Proxy-Authenticate, nor the one of 200cl.
+	"403close": "HTTP/1.1 403 Forbidden\r\nProxy-Authenticate: Negotiate\r\nContent-Type: text/plain\r\n\r\n",
 	// The model has no name of its own for a chunked refusal. It is a 403.
 	"403te": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
 }
