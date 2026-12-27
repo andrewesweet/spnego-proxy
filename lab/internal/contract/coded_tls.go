@@ -33,10 +33,38 @@ type tlsFixtures struct {
 	badCert  tls.Certificate
 }
 
-func newTLSFixtures() (*tlsFixtures, error) {
-	dir, err := os.MkdirTemp("", "lab-tls-")
+var (
+	tlsFallbackMu   sync.Mutex
+	tlsFallbackDirs []string
+)
+
+func cleanupTLSFallbackDirs() {
+	tlsFallbackMu.Lock()
+	dirs := append([]string(nil), tlsFallbackDirs...)
+	tlsFallbackDirs = nil
+	tlsFallbackMu.Unlock()
+	for _, d := range dirs {
+		_ = os.RemoveAll(d)
+	}
+}
+
+func newTLSFixtures(k ...*env.KDC) (*tlsFixtures, error) {
+	parent := ""
+	var owner *env.KDC
+	if len(k) > 0 {
+		owner = k[0]
+	}
+	if owner != nil && owner.Dir != "" {
+		parent = owner.Dir
+	}
+	dir, err := os.MkdirTemp(parent, "tls-")
 	if err != nil {
 		return nil, err
+	}
+	if parent == "" {
+		tlsFallbackMu.Lock()
+		tlsFallbackDirs = append(tlsFallbackDirs, dir)
+		tlsFallbackMu.Unlock()
 	}
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -172,7 +200,7 @@ func runTLSUpstreamModes(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer k.Stop()
-	fx, err := newTLSFixtures()
+	fx, err := newTLSFixtures(k)
 	if err != nil {
 		return err
 	}
@@ -231,7 +259,7 @@ func runTLSBadName(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer k.Stop()
-	fx, err := newTLSFixtures()
+	fx, err := newTLSFixtures(k)
 	if err != nil {
 		return err
 	}
@@ -300,7 +328,7 @@ func runTLSBelow12Refused(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer k.Stop()
-	fx, err := newTLSFixtures()
+	fx, err := newTLSFixtures(k)
 	if err != nil {
 		return err
 	}
@@ -592,7 +620,7 @@ func runTLSTunnelHalfClose(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer k.Stop()
-	fx, err := newTLSFixtures()
+	fx, err := newTLSFixtures(k)
 	if err != nil {
 		return err
 	}
@@ -747,7 +775,7 @@ func runTLSTunnelStalledReader(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer k.Stop()
-	fx, err := newTLSFixtures()
+	fx, err := newTLSFixtures(k)
 	if err != nil {
 		return err
 	}

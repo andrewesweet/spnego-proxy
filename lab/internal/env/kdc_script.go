@@ -36,10 +36,24 @@ type KDCProxy struct {
 	tcp net.Listener
 	udp net.PacketConn
 
-	proofReqs    atomic.Int64
-	renewReqs    atomic.Int64
-	renewGranted atomic.Int64
-	dropProof    atomic.Bool
+	proofReqs atomic.Int64
+	renewReqs atomic.Int64
+	dropProof atomic.Bool
+
+	mu              sync.Mutex
+	conns           map[net.Conn]struct{}
+	asSeen          map[string]bool
+	tgsSeen         map[string]bool
+	proofSeen       map[string]bool
+	asGranted       map[string]bool
+	renewGranted    map[string]bool
+	serviceGranted  map[string]bool
+	asDistinct      int
+	tgsDistinct     int
+	proofDistinct   int
+	asGrantCount    int
+	renewGrantCnt   int
+	serviceGrantCnt int
 
 	closeOnce sync.Once
 	wg        sync.WaitGroup
@@ -82,7 +96,13 @@ func startKDCProxy(target, realm string, opts KDCProxyOptions) (*KDCProxy, error
 	if tcp == nil || udp == nil {
 		return nil, errors.New("could not bind KDC relay on one TCP/UDP port")
 	}
-	p := &KDCProxy{target: target, realm: realm, opts: opts, tcp: tcp, udp: udp}
+	p := &KDCProxy{
+		target: target, realm: realm, opts: opts, tcp: tcp, udp: udp,
+		conns:  make(map[net.Conn]struct{}),
+		asSeen: make(map[string]bool), tgsSeen: make(map[string]bool), proofSeen: make(map[string]bool),
+		asGranted: make(map[string]bool), renewGranted: make(map[string]bool),
+		serviceGranted: make(map[string]bool),
+	}
 	p.dropProof.Store(opts.DropProofAnswers)
 	p.wg.Go(func() {
 		for {
@@ -90,7 +110,17 @@ func startKDCProxy(target, realm string, opts KDCProxyOptions) (*KDCProxy, error
 			if err != nil {
 				return
 			}
-			p.wg.Go(func() { p.handleTCP(c) })
+			p.mu.Lock()
+			p.conns[c] = struct{}{}
+			p.mu.Unlock()
+			p.wg.Go(func() {
+				defer func() {
+					p.mu.Lock()
+					delete(p.conns, c)
+					p.mu.Unlock()
+				}()
+				p.handleTCP(c)
+			})
 		}
 	})
 	p.wg.Go(func() {
@@ -121,15 +151,63 @@ func (p *KDCProxy) ProofRequests() int { return int(p.proofReqs.Load()) }
 // RenewRequests is the number of TGS renewal requests seen so far.
 func (p *KDCProxy) RenewRequests() int { return int(p.renewReqs.Load()) }
 
-// RenewGranted is the number of forwarded renewal requests answered by a
-// TGS_REP rather than a KRB_ERROR.
-func (p *KDCProxy) RenewGranted() int { return int(p.renewGranted.Load()) }
+// RenewGranted is the number of distinct forwarded renewal requests answered
+// by a TGS_REP rather than a KRB_ERROR.
+func (p *KDCProxy) RenewGranted() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.renewGrantCnt
+}
+
+// DistinctASRequests is the number of different KRB_AS_REQ messages seen.
+// Identical copies count once.
+func (p *KDCProxy) DistinctASRequests() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.asDistinct
+}
+
+// DistinctProofRequests is the number of different AS requests carrying a
+// password proof seen. Identical copies count once.
+func (p *KDCProxy) DistinctProofRequests() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.proofDistinct
+}
+
+// DistinctTGSRequests is the number of different KRB_TGS_REQ messages seen.
+// Identical copies count once.
+func (p *KDCProxy) DistinctTGSRequests() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.tgsDistinct
+}
+
+// ASGranted is the number of distinct AS requests answered by an AS_REP.
+func (p *KDCProxy) ASGranted() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.asGrantCount
+}
+
+// ServiceGranted is the number of distinct non-renewal TGS requests answered
+// by a TGS_REP.
+func (p *KDCProxy) ServiceGranted() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.serviceGrantCnt
+}
 
 // Close stops the relay. It is idempotent.
 func (p *KDCProxy) Close() {
 	p.closeOnce.Do(func() {
 		_ = p.tcp.Close()
 		_ = p.udp.Close()
+		p.mu.Lock()
+		for c := range p.conns {
+			_ = c.Close()
+		}
+		p.mu.Unlock()
 	})
 	done := make(chan struct{})
 	go func() {
@@ -166,6 +244,60 @@ func rewriteKrb5KDC(path string, port int) error {
 	return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600)
 }
 
+func (p *KDCProxy) noteRequest(body []byte, renew, proof bool) {
+	if proof {
+		p.proofReqs.Add(1)
+	}
+	if renew {
+		p.renewReqs.Add(1)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := string(body)
+	if proof && !p.proofSeen[key] {
+		p.proofSeen[key] = true
+		p.proofDistinct++
+	}
+	switch {
+	case len(body) > 0 && body[0] == 0x6a:
+		if !p.asSeen[key] {
+			p.asSeen[key] = true
+			p.asDistinct++
+		}
+	case len(body) > 0 && body[0] == 0x6c:
+		if !p.tgsSeen[key] {
+			p.tgsSeen[key] = true
+			p.tgsDistinct++
+		}
+	}
+}
+
+func (p *KDCProxy) noteReply(req, body []byte, renew bool) {
+	if len(body) == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := string(req)
+	switch body[0] {
+	case 0x6b: // AS_REP
+		if !p.asGranted[key] {
+			p.asGranted[key] = true
+			p.asGrantCount++
+		}
+	case 0x6d: // TGS_REP
+		if renew {
+			if !p.renewGranted[key] {
+				p.renewGranted[key] = true
+				p.renewGrantCnt++
+			}
+		} else if !p.serviceGranted[key] {
+			p.serviceGranted[key] = true
+			p.serviceGrantCnt++
+		}
+	}
+}
+
 func (p *KDCProxy) handleTCP(c net.Conn) {
 	defer c.Close()
 	br := bufio.NewReader(c)
@@ -184,25 +316,18 @@ func (p *KDCProxy) handleTCP(c net.Conn) {
 		}
 		renew := p.isRenew(body)
 		proof := p.isProofAS(body)
-		if proof {
-			p.proofReqs.Add(1)
-		}
-		if renew {
-			p.renewReqs.Add(1)
-			if p.opts.DeclineRenewal {
-				if err := writeKDCFrame(c, krbErrorPolicy(p.realm)); err != nil {
-					return
-				}
-				continue
+		p.noteRequest(body, renew, proof)
+		if renew && p.opts.DeclineRenewal {
+			if err := writeKDCFrame(c, krbErrorPolicy(p.realm)); err != nil {
+				return
 			}
+			continue
 		}
 		reply, err := kdcRoundTripTCP(p.target, body)
 		if err != nil {
 			return
 		}
-		if renew && len(reply) > 0 && reply[0] == 0x6d {
-			p.renewGranted.Add(1)
-		}
+		p.noteReply(body, reply, renew)
 		if p.dropProof.Load() && proof {
 			// The KDC has seen and answered the proof; the proxy does not.
 			continue
@@ -216,23 +341,16 @@ func (p *KDCProxy) handleTCP(c net.Conn) {
 func (p *KDCProxy) handleUDP(pkt []byte, addr net.Addr) {
 	renew := p.isRenew(pkt)
 	proof := p.isProofAS(pkt)
-	if proof {
-		p.proofReqs.Add(1)
-	}
-	if renew {
-		p.renewReqs.Add(1)
-		if p.opts.DeclineRenewal {
-			_, _ = p.udp.WriteTo(krbErrorPolicy(p.realm), addr)
-			return
-		}
+	p.noteRequest(pkt, renew, proof)
+	if renew && p.opts.DeclineRenewal {
+		_, _ = p.udp.WriteTo(krbErrorPolicy(p.realm), addr)
+		return
 	}
 	reply, err := kdcRoundTripUDP(p.target, pkt)
 	if err != nil {
 		return
 	}
-	if renew && len(reply) > 0 && reply[0] == 0x6d {
-		p.renewGranted.Add(1)
-	}
+	p.noteReply(pkt, reply, renew)
 	if p.dropProof.Load() && proof {
 		return
 	}

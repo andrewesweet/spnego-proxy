@@ -78,11 +78,61 @@ func writePasswordTemp(dir, content string, mode os.FileMode) (string, error) {
 }
 
 func copyPasswordFile(k *env.KDC, content string, mode os.FileMode) (string, error) {
-	dir, err := os.MkdirTemp("", "lab-pw-")
+	parent := ""
+	if k != nil {
+		parent = k.Dir
+	}
+	dir, err := os.MkdirTemp(parent, "pw-")
 	if err != nil {
 		return "", err
 	}
 	return writePasswordTemp(dir, content, mode)
+}
+
+type binaryUsage struct {
+	once  sync.Once
+	flags map[string]bool
+}
+
+var binaryUsageCache sync.Map // binary path -> *binaryUsage
+
+// hasFlag asks a binary for its usage once and reports whether -name is
+// listed. The answer is cached for the run.
+func (cc *CaseContext) hasFlag(ctx context.Context, name string) bool {
+	v, _ := binaryUsageCache.LoadOrStore(cc.Bin, &binaryUsage{})
+	u := v.(*binaryUsage)
+	u.once.Do(func() {
+		u.flags = map[string]bool{}
+		code, _, errText, err := runBinary(ctx, cc.Bin, nil, "-h")
+		if err != nil || code != 0 {
+			return
+		}
+		for flagName := range splitHelpFlags(errText) {
+			u.flags[flagName] = true
+		}
+	})
+	return u.flags[name]
+}
+
+// proofLimitOffFlags adds -password-tries 0 only when the binary lists the
+// flag, so cases about another promise are not stopped by BREAKER-15 when a
+// correct proxy sends counted copies.
+func (cc *CaseContext) proofLimitOffFlags(ctx context.Context, flags []string) []string {
+	for _, f := range flags {
+		if f == "-password-tries" || strings.HasPrefix(f, "-password-tries=") {
+			return flags
+		}
+	}
+	if !cc.hasFlag(ctx, "password-tries") {
+		return flags
+	}
+	out := append([]string{}, flags...)
+	out = append(out, "-password-tries", "0")
+	return out
+}
+
+func (cc *CaseContext) startProxyNoProofLimit(ctx context.Context, k *env.KDC, upstream string, flags ...string) (*env.Proxy, error) {
+	return cc.startProxy(ctx, k, upstream, nil, cc.proofLimitOffFlags(ctx, flags)...)
 }
 
 // RecordingUpstream accepts HTTP requests (including CONNECT as an ordinary
