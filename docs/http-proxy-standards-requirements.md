@@ -500,7 +500,7 @@ Defined error types relevant to spnego-proxy:
 
 **Testing strategy**:
 
-- **White-box integration test**: `TestResponseWithoutBodyEndsAtHead` sends each kind with and without framing fields on both routes and asserts that the next response on the client connection is read correctly.
+- **White-box integration test**: `TestResponseWithoutBodyEndsAtHead` sends a response to HEAD, a 204 and a 304, with and without framing fields, on both routes and asserts that the next response on the client connection is read correctly. The `TestF2_*` tests cover the framing of 1xx responses.
 - **Traceability**: RFC 9112 §6.3.
 
 ---
