@@ -129,6 +129,15 @@ func newTimeline(rec *Record, now time.Duration) *timeline {
 			tl.bad = append(tl.bad, e)
 		}
 	}
+	// Once the proxy has closed one of the sockets, the kernel's counters say nothing.
+	tl.probes = slices.DeleteFunc(tl.probes, func(p Event) bool {
+		for _, conn := range []string{"c", tl.far()} {
+			if t := tl.gone[conn]; t != 0 && t <= p.T || tl.seenEnd[conn].Kind == EvReset && tl.seenEnd[conn].T <= p.T {
+				return true
+			}
+		}
+		return false
+	})
 	return tl
 }
 

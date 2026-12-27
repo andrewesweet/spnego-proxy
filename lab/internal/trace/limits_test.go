@@ -91,6 +91,8 @@ func TestLimitsOfTheRules(t *testing.T) {
 		{"over TLS, held bytes of a write that T may have ended", stalled(LimitT+500*ms, LimitT+time.Second), LimitT + time.Second + Hard + 20*ms, Waiting, "TUNNEL-16"},
 		{"over TLS, held bytes that are lost before T", stalled(100*ms, time.Second), time.Second + Hard + 400*ms, Rejected, "TUNNEL-12"},
 		{"over TLS, held bytes that are lost although later ones prove that T has not passed", stalled(100*ms, LimitT+Hard), LimitT + 2*Hard + 400*ms, Rejected, "TUNNEL-12"},
+		{"counters that the kernel gives after the reset", direct(at(2*ms, "f1", EvSend, "down", 9), at(2*ms, "c", EvPause, "up", 0), probed(3*ms, "down", 9, 4),
+			at(LimitT+5*ms, "f1", EvReset, "up", 0), at(LimitT+6*ms, "f1", EvGone, "", 0), probed(LimitT+Hard+50*ms, "down", 0, 4)), LimitT + Hard + 60*ms, Waiting, "TUNNEL-16"},
 		{"held bytes when the client leaves after T", direct(at(LimitT-500*ms, "c", EvSend, "up", 5), probed(LimitT-400*ms, "up", 5, 0), at(LimitT-300*ms, "c", EvRst, "up", 0),
 			at(LimitT+limitF, "f1", EvReset, "up", 0), at(LimitT+limitF, "f1", EvGone, "", 0)), LimitT + limitF + 20*ms, Accepted, ""},
 
