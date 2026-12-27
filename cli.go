@@ -188,6 +188,7 @@ func buildConfig(c *cliConfig, provider proxy.TokenProvider, pseudonym string) p
 		ReadTimeout:  c.ReadTimeout,
 		KeepAlive:    c.KeepAlive,
 		IdleTimeout:  c.IdleTimeout,
+		MaxConns:     c.MaxConns,
 		ConnectPorts: proxy.SplitCSV(c.ConnectPorts),
 		AllowedIPs:   allowList,
 		NoProxy:      noProxy,

@@ -1,13 +1,17 @@
 ---- MODULE Serve ----
 \* Shutdown of the accept loop and of the keep-alive connections it started.
 \*
-\* Code (spnego-proxy at 52034ab):
-\*   internal/proxy/server.go  Serve (44-92). The accept goroutine (45-77)
-\*       loops on l.Accept(): an error returns when ctx is done and otherwise
-\*       logs, waits out an exponential backoff while watching ctx, and
-\*       retries; a connection starts wg.Go(handleClientCtx). The main path
-\*       waits for ctx.Done(), closes the listener, waits for acceptDone,
-\*       then races wg.Wait() against time.After(drainTimeout).
+\* Code (spnego-proxy at 52034ab, server.go and main.go at the change that
+\* moved the connection limit into Serve):
+\*   internal/proxy/server.go  Serve (79-133) and sessionSlots (44-73). The
+\*       accept goroutine takes a session slot, giving up when ctx is done,
+\*       and then calls l.Accept(). An error releases the slot; the loop
+\*       returns when ctx is done and otherwise logs, waits out an
+\*       exponential backoff while watching ctx, and retries. A connection
+\*       starts wg.Go(handleClientCtx), which releases the slot when the
+\*       session ends. The main path waits for ctx.Done(), closes the
+\*       listener, waits for acceptDone, then races wg.Wait() against
+\*       time.After(drainTimeout).
 \*   internal/proxy/forward.go  handleClientCtx (152-216) starts a watcher
 \*       goroutine that closes the connection at once while it is idle
 \*       between requests (beginShutdown, 309-320). readRequest (285-307)
@@ -16,7 +20,7 @@
 \*       (422-436) sends Connection: close when shutdown began before the
 \*       header was serialized, so a busy connection ends after the response
 \*       it is sending.
-\*   main.go (81-84): SIGINT or SIGTERM cancels ctx; when Serve returns,
+\*   main.go (79-83): SIGINT or SIGTERM cancels ctx; when Serve returns,
 \*       provider.Close() runs and the process ends.
 \*
 \* Time is abstract, except that the code's urgent step (closing idle
@@ -27,6 +31,8 @@ EXTENDS Naturals
 CONSTANTS
   K,              \* client connections
   R,              \* requests each client sends at most
+  M,              \* -max-conns: sessions that may run at once
+  AcquireWatchesCtx,    \* TRUE: the code. FALSE: sabotage, the wait for a slot ignores ctx.
   WaitAcceptDone,       \* TRUE: the code (<-acceptDone before wg.Wait). FALSE: sabotage.
   DrainCloses           \* TRUE: the code: at shutdown the proxy closes connections
                         \* idle between requests. FALSE: sabotage, the ecd1990
@@ -38,7 +44,7 @@ None == 0
 VARIABLES
   ctxDone,       \* SIGINT or SIGTERM arrived
   listener,      \* "open", "closed"
-  loop,          \* accept goroutine: "accepting", "spawning", "stopped"
+  loop,          \* accept goroutine: "acquiring", "accepting", "spawning", "stopped"
   cur,           \* the connection Accept returned, before wg.Go
   phase,         \* Serve: "serving", "closing", "awaiting_loop", "draining", "drained", "forced"
   conn,          \* per connection: "none", "backlog", "accepted", "waiting", "busy", "closed"
@@ -56,14 +62,14 @@ Running == phase \notin {"drained", "forced"}
 
 TypeOK ==
   /\ phase \in {"serving", "closing", "awaiting_loop", "draining", "drained", "forced"}
-  /\ loop \in {"accepting", "spawning", "stopped"}
+  /\ loop \in {"acquiring", "accepting", "spawning", "stopped"}
   /\ conn \in [Conns -> {"none", "backlog", "accepted", "waiting", "busy", "closed"}]
   /\ wg \in 0..K
 
 Init ==
   /\ ctxDone = FALSE
   /\ listener = "open"
-  /\ loop = "accepting"
+  /\ loop = "acquiring"
   /\ cur = None
   /\ phase = "serving"
   /\ conn = [i \in Conns |-> "none"]
@@ -89,6 +95,25 @@ ClientDials(i) ==
   /\ conn' = [conn EXCEPT ![i] = "backlog"]
   /\ UNCHANGED <<ctxDone, listener, loop, cur, phase, served, wg, waitStarted, addAfterWait, waitedOnIdle>>
 
+\* slots.acquire takes a free slot. Every session in wg holds one.
+\* M is a positive -max-conns. With 0 there is no limit and nothing to wait for,
+\* which is the behaviour of M = K.
+LoopAcquires ==
+  /\ Running
+  /\ loop = "acquiring"
+  /\ wg < M
+  /\ loop' = "accepting"
+  /\ UNCHANGED <<ctxDone, listener, cur, phase, conn, served, wg, waitStarted, addAfterWait, waitedOnIdle>>
+
+\* slots.acquire reports that ctx is done: close(acceptDone).
+LoopGivesUpSlot ==
+  /\ Running
+  /\ AcquireWatchesCtx
+  /\ loop = "acquiring"
+  /\ ctxDone
+  /\ loop' = "stopped"
+  /\ UNCHANGED <<ctxDone, listener, cur, phase, conn, served, wg, waitStarted, addAfterWait, waitedOnIdle>>
+
 LoopAccepts(i) ==
   /\ Running
   /\ loop = "accepting"
@@ -106,7 +131,7 @@ LoopSpawns ==
   /\ wg' = wg + 1
   /\ addAfterWait' = (addAfterWait \/ waitStarted)
   /\ conn' = [conn EXCEPT ![cur] = "waiting"]
-  /\ loop' = "accepting"
+  /\ loop' = "acquiring"
   /\ cur' = None
   /\ UNCHANGED <<ctxDone, listener, phase, served, waitStarted, waitedOnIdle>>
 
@@ -234,14 +259,22 @@ Next ==
   \/ \E i \in Conns :
        \/ ClientDials(i) \/ LoopAccepts(i) \/ ClientSendsRequest(i) \/ RequestDone(i)
        \/ ClientCloses(i) \/ ReadTimeoutPasses(i) \/ CloseIdle(i) \/ ShutdownDiscardsRequest(i)
-  \/ LoopSpawns \/ LoopStops \/ Signal \/ CloseListener \/ StartDrain
+  \/ LoopAcquires \/ LoopGivesUpSlot \/ LoopSpawns \/ LoopStops \/ Signal \/ CloseListener \/ StartDrain
   \/ Drained \/ DrainTimesOut \/ Done
 
 Spec == Init /\ [][Next]_vars
 
 \* ---- Promises.
 
-\* No wg.Go runs after wg.Wait has started (server.go 80-86).
+\* -max-conns bounds the sessions that run at once.
+SessionsBounded == wg <= M
+
+\* An accept loop waiting for a slot never holds shutdown: it can stop although
+\* no session ends, so the drain timeout starts.
+ShutdownNotHeldBySlots ==
+  (phase = "awaiting_loop" /\ loop = "acquiring") => ENABLED LoopGivesUpSlot
+
+\* No wg.Go runs after wg.Wait has started (server.go 116-125).
 NoAddAfterWait == ~addAfterWait
 
 \* Shutdown waits only for requests in flight: it never waits for a read

@@ -15,7 +15,7 @@ import (
 
 // validateRequest runs the per-request validation pipeline shared by
 // every iteration of the client-facing keep-alive loop (issue #215). It
-// performs, in order: Via loop detection, CONNECT port allowlist,
+// performs, in order: Via loop detection, CONNECT target and port allowlist,
 // Max-Forwards decrement (with local response for the terminal case), and
 // hop-by-hop header sanitisation.
 //
@@ -32,18 +32,18 @@ func (s *ClientSession) validateRequest(req *http.Request) (proceed bool, pe *pr
 	// RFC 9110 §7.6.3: loop detection must run BEFORE sanitizeHopByHop so
 	// that a client sending "Connection: Via" cannot strip Via and bypass
 	// the check.
-	if prior := req.Header.Get(headerVia); prior != "" && strings.Contains(prior, s.cfg.Pseudonym) {
+	if prior := strings.Join(req.Header.Values(headerVia), ", "); strings.Contains(prior, s.cfg.Pseudonym) {
 		slog.Warn("proxy loop detected", "via", prior, "pseudonym", s.cfg.Pseudonym, "client_addr", s.clientAddr, "method", req.Method, "host", req.Host)
 		return false, errProxyLoopDetected
 	}
 
-	// D4 (RFC 9110 §9.3.6): restrict CONNECT to allowed ports.
-	if req.Method == http.MethodConnect && len(s.cfg.ConnectPorts) > 0 {
-		_, port, err := net.SplitHostPort(req.Host)
-		if err != nil {
-			slog.Debug("CONNECT host has no explicit port, defaulting to 443", "host", req.Host, "error", err, "client_addr", s.clientAddr)
-			port = "443"
+	if req.Method == http.MethodConnect {
+		port, ok := connectTargetPort(req.RequestURI)
+		if !ok {
+			slog.Warn("CONNECT target is not host:port", "target", req.RequestURI, "client_addr", s.clientAddr)
+			return false, errConnectTargetInvalid
 		}
+		// D4 (RFC 9110 §9.3.6): restrict CONNECT to allowed ports.
 		if !connectPortAllowed(port, s.cfg.ConnectPorts) {
 			slog.Warn("CONNECT port not allowed", "host", req.Host, "port", port, "client_addr", s.clientAddr)
 			return false, errForbiddenPort
@@ -365,6 +365,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 
 	slog.Debug("proxy request", "method", req.Method, "uri", req.RequestURI, "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia), "iter", iter)
 	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.proxyConn, req, func() error {
+		keepEmptyOptionsPath(req, true)
 		return req.WriteProxy(s.proxyConn)
 	}, func() (*http.Response, error) {
 		return readUpstreamResponse(s.upstreamReader, req, s.cfg.Pseudonym)
@@ -419,11 +420,10 @@ func (s *ClientSession) tunnelViaUpstream(req *http.Request) {
 	handleConnectTunnel(s.conn, proxyConn, s.reqReader, req, s.cfg.Pseudonym, s.clientAddr, s.cfg.IdleTimeout)
 }
 
-// writeResponse relays one response to the client.
-// Response.Write reads the body to its end and closes
-// it, so no separate drain follows: a read or close failure on the body comes
-// back from Write as the error, and callers treat it as fatal because a failed
-// write leaves the client stream misaligned (D2).
+// writeResponse relays one response to the client. relayResponse reads the body
+// to its end, so no separate drain follows: a read or close failure on the body
+// comes back as the error, and callers treat it as fatal because a failed write
+// leaves the client stream misaligned (D2).
 // Shutdown is checked against the context before serialization, independently
 // of the idle-connection watcher. Do not hold s.mu across Write: cancellation
 // must not block on or alter a response whose serialization has already begun.
@@ -433,7 +433,7 @@ func (s *ClientSession) writeResponse(resp *http.Response) error {
 		resp.Close = true
 	default:
 	}
-	err := resp.Write(s.conn)
+	err := relayResponse(s.conn, resp)
 	// Write has already closed the body when it succeeded; this close only
 	// releases it on the error path.
 	_ = resp.Body.Close()

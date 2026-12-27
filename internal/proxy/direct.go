@@ -41,12 +41,13 @@ func sameHost(a, b, defaultPort string) bool {
 	return canon(a) == canon(b)
 }
 
-// dialDirect dials a target host directly, defaulting to defaultPort when
-// the host has no explicit port. Used by both noproxy bypass paths.
-func dialDirect(host, defaultPort string, timeout time.Duration) (net.Conn, string, error) {
+// dialDirect dials a target host directly, on port 80 when the host has no
+// explicit port. Used by both noproxy bypass paths; a CONNECT target always
+// has a port (validateRequest).
+func dialDirect(host string, timeout time.Duration) (net.Conn, string, error) {
 	target := host
 	if _, _, err := net.SplitHostPort(target); err != nil {
-		target = net.JoinHostPort(target, defaultPort)
+		target = net.JoinHostPort(target, "80")
 	}
 	dialer := net.Dialer{Timeout: timeout}
 	conn, err := dialer.Dial("tcp", target)
@@ -66,7 +67,7 @@ func (s *ClientSession) handleDialError(err error, target, path string) {
 	if path == "" {
 		slog.Error("failed to connect to proxy", "error", err, "error_type", pe.errorType, "client_addr", s.clientAddr, "upstream_addr", target)
 	} else {
-		slog.Error(message, "error", err, "target", target, "client_addr", s.clientAddr, "path", path)
+		slog.Error(message, "error", err, "error_type", pe.errorType, "target", target, "client_addr", s.clientAddr, "path", path)
 	}
 	writeHTTPError(s.conn, pe)
 }
@@ -97,7 +98,7 @@ func (s *ClientSession) logDirectError(what string, err error, target string) {
 // not authorised for while letting one client connection carry requests for
 // many hosts.
 func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
-	targetConn, target, err := dialDirect(req.Host, "80", s.cfg.DialTimeout)
+	targetConn, target, err := dialDirect(req.Host, s.cfg.DialTimeout)
 	if err != nil {
 		s.handleDialError(err, target, "HTTP")
 		return nil, false
@@ -187,6 +188,7 @@ func (s *ClientSession) relayDirect(req *http.Request, targetConn net.Conn, upst
 	slog.Debug("noproxy HTTP response forwarding start", "target", target, "client_addr", s.clientAddr, "iter", iter)
 	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, targetConn, req, func() error {
 		// Write request in origin form (not proxy form).
+		keepEmptyOptionsPath(req, false)
 		return req.Write(targetConn)
 	}, func() (*http.Response, error) {
 		resp, readErr := http.ReadResponse(upstreamReader, req)
@@ -223,7 +225,7 @@ func (s *ClientSession) relayDirect(req *http.Request, targetConn net.Conn, upst
 // forwarded for CONNECT tunnels). targetConn is method-local (the noproxy
 // connection is single-target and never reused as s.proxyConn).
 func (s *ClientSession) tunnelDirect(req *http.Request) {
-	targetConn, target, err := dialDirect(req.Host, "443", s.cfg.DialTimeout)
+	targetConn, target, err := dialDirect(req.Host, s.cfg.DialTimeout)
 	if err != nil {
 		s.handleDialError(err, target, "CONNECT")
 		return
