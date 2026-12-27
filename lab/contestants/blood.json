@@ -76,9 +76,9 @@
       ]
     },
     "FEAT-BREAKER-3.native": {
-      "run": "BLOOD_NO_VERDICT_CACHE=1 blood test --format=tty \"proxy.a burst sends no more failing logins than the threshold\" \"proxy.a burst on a half-open circuit logs in once\" \"proxy.no order of events gets past the breaker\" \"proxy.the model notices a breaker without a cooldown\"",
+      "run": "BLOOD_NO_VERDICT_CACHE=1 blood test --format=tty \"proxy.ten callers join one delayed failure\" \"proxy.a burst on a half-open circuit logs in once\" \"proxy.no order of events gets past the breaker\" \"proxy.the model notices a breaker without a cooldown\"",
       "expect": [
-        "proxy.a burst sends no more failing logins than the threshold (depth 0, Direct)",
+        "proxy.ten callers join one delayed failure (depth 0, Direct)",
         "proxy.a burst on a half-open circuit logs in once (depth 0, Direct)",
         "proxy.no order of events gets past the breaker (depth 0, Direct)",
         "proxy.the model notices a breaker without a cooldown (depth 0, Direct)",

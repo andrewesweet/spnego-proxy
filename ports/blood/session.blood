@@ -126,6 +126,7 @@ pub enum Phase {
 pub enum Need {
     Nothing
     Token
+    Report
     Dial { host: str }
     /// Look whether the idle server connection has anything to say, and answer
     /// with [[Session.reuse]].
@@ -182,7 +183,9 @@ pub struct Session {
     above: bool = false
     setup: u64 = NEVER
     retrying: bool = false
-    challenged: bool = false
+    pending: u64 = 0
+    generation: u64 = 0
+    joined: bool = false
     target: str = ""
     reason: str = ""
     head_left: u64 = 0
@@ -357,7 +360,7 @@ pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
         .Token | .Dial => 0,
         .Exchange => if s.awaits_server() { cfg.response_timeout } else { 0 },
         .Tunnel => cfg.idle_timeout,
-        .Closing => LINGER,
+        .Closing => if s.is_connect() || s.above { LINGER } else { SECOND },
         .Queue => 3 * SECOND,
         .Cut => return .Some(std.num.min(s.mark + LINGER, s.check_at)),
     }
@@ -445,7 +448,6 @@ pub fn Session.refuse(mut s: Session, reply: Reply, now: u64) {
 fn Session.next_request(mut s: Session, now: u64) {
     s.setup = NEVER
     s.retrying = false
-    s.challenged = false
     s.request = .None
     s.response = .None
     s.keep = false
@@ -628,6 +630,7 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
 /// that no request asked for may never pass for the answer to this one.
 pub fn Session.reuse(mut s: Session, idle: bool, cfg: Config, now: u64) -> Need needs { Log, std.sys.Random } {
     if idle {
+        s.joined = false
         s.begin_exchange(cfg, now)
         return .Nothing
     }
@@ -847,13 +850,14 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
     }
     if head.status == 407 && !s.direct {
         if !s.retrying {
-            s.challenged = true
             if connect {
                 s.retire_server()
                 s.retrying = true
                 s.phase = .Token
                 return .Ask(.Token)
             }
+            let _ = s.bad_response(.UpstreamRejectedAuth, "upstream answered 407", cfg, now)
+            return .Ask(.Report)
         }
         return s.bad_response(.UpstreamRejectedAuth, "upstream answered 407", cfg, now)
     }

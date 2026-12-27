@@ -4,13 +4,15 @@ namespace proxy
 struct HandleOut { value: u64 }
 
 @repr(C) @derive(Copy)
-struct TimesOut { start: i64, end: i64 }
+struct TimesOut { start: i64 = 0, end: i64 = 0, proof: i64 = 0 }
 
 /// The functions of krb5_shim.c. Only the authentication task calls them; it
 /// is `shareable` because that task does not run on the main thread.
 pub shareable extern service Krb5 {
     fn setup(config: std.ffi.CStr, mut err: [u8]) -> i32 = "proxy_krb_setup";
-    fn login(principal: std.ffi.CStr, password: [u8], spn: std.ffi.CStr, mut out: HandleOut, mut times: TimesOut, mut err: [u8]) -> i32 = "proxy_krb_login";
+    fn begin(principal: std.ffi.CStr, budget: u64, mut out: HandleOut, mut err: [u8]) -> i32 = "proxy_krb_begin";
+    fn login(handle: u64, password: [u8], budget: u64, mut times: TimesOut, mut err: [u8]) -> i32 = "proxy_krb_login";
+    fn fetch(handle: u64, spn: std.ffi.CStr, budget: u64, mut out: HandleOut, mut times: TimesOut, mut err: [u8]) -> i32 = "proxy_krb_service";
     fn token(handle: u64, mut out: [u8], mut err: [u8]) -> i64 = "proxy_krb_token";
     fn free(handle: u64) -> i32 = "proxy_krb_free";
 }
@@ -22,7 +24,9 @@ const ERROR_ROOM: u64 = 512
 const TOKEN_ROOM: u64 = 65536
 
 pub layer Kdc.Mit(principal: str, spn: str): Kdc needs { Krb5 } {
-    fn login(password: [u8]) -> Ticket fails { KdcError } { mit_login(principal, spn, password)? }
+    fn begin(budget: u64) -> Ticket fails { KdcError } { mit_begin(principal, budget)? }
+    fn login(start: Ticket, password: [u8], budget: u64) -> Ticket fails { KdcError } { mit_login(start, password, budget)? }
+    fn fetch(tgt: Ticket, budget: u64) -> Ticket fails { KdcError } { mit_service(tgt, spn, budget)? }
     fn token(ticket: Ticket) -> str fails { KdcError } { mit_token(ticket)? }
     fn release(ticket: Ticket) fails { KdcError } {
         let rc = Krb5.free(ticket.handle)
@@ -32,16 +36,43 @@ pub layer Kdc.Mit(principal: str, spn: str): Kdc needs { Krb5 } {
 
 pub fn is_rejection(code: i32) -> bool { code == PREAUTH_FAILED }
 
-fn mit_login(principal: str, spn: str, password: [u8]) -> Ticket needs { Krb5 } fails { KdcError } {
+fn problem_from(rc: i32, proof: bool, err: std.bytes.Bytes) -> KdcError {
+    let code = rc.to_i64() + 1765328384
+    KdcError { code, proof, rejected: proof && is_rejection(rc), text: c_text(err) }
+}
+
+fn mit_begin(principal: str, budget: u64) -> Ticket needs { Krb5 } fails { KdcError } {
     let err = std.bytes.Bytes.zeroed(ERROR_ROOM)
     let out = HandleOut { value: 0 }
-    let times = TimesOut { start: 0, end: 0 }
     let rc: i32 = provide { std.mem.Arena } {
         let who = std.ffi.CStr.from_str(principal) catch { std.Malformed { .. } => fail KdcError { text: "invalid user or realm" } }
-        let service = std.ffi.CStr.from_str(spn) catch { std.Malformed { .. } => fail KdcError { text: "invalid service principal name" } }
-        Krb5.login(who, password, service, mut out, mut times, mut err.slice_mut(0, ERROR_ROOM))
+        Krb5.begin(who, budget, mut out, mut err.slice_mut(0, ERROR_ROOM))
     }
-    if rc != 0 { fail KdcError { rejected: is_rejection(rc), text: c_text(err) } }
+    if rc != 0 {
+        let e = problem_from(rc, false, err)
+        e.sent = out.value != 0
+        fail e
+    }
+    Ticket { handle: out.value, start: 0, end: 0 }
+}
+
+fn mit_login(start: Ticket, password: [u8], budget: u64) -> Ticket needs { Krb5 } fails { KdcError } {
+    let err = std.bytes.Bytes.zeroed(ERROR_ROOM)
+    let times = TimesOut {}
+    let rc = Krb5.login(start.handle, password, budget, mut times, mut err.slice_mut(0, ERROR_ROOM))
+    if rc != 0 { fail problem_from(rc, times.proof != 0, err) }
+    Ticket { handle: start.handle, start: times.start, end: times.end, proof: times.proof != 0 }
+}
+
+fn mit_service(tgt: Ticket, spn: str, budget: u64) -> Ticket needs { Krb5 } fails { KdcError } {
+    let err = std.bytes.Bytes.zeroed(ERROR_ROOM)
+    let out = HandleOut { value: 0 }
+    let times = TimesOut {}
+    let rc: i32 = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(spn) catch { std.Malformed { .. } => fail KdcError { text: "invalid service principal name" } }
+        Krb5.fetch(tgt.handle, name, budget, mut out, mut times, mut err.slice_mut(0, ERROR_ROOM))
+    }
+    if rc != 0 { fail problem_from(rc, false, err) }
     Ticket { handle: out.value, start: times.start, end: times.end }
 }
 

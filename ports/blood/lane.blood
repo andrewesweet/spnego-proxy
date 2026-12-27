@@ -54,7 +54,7 @@ const EOPNOTSUPP: i32 = 95
 
 /// An answer for a session, from a task that may block.
 pub enum Mail {
-    Token { slot: u64, serial: u64, result: Result<str, TokenError> }
+    Token { slot: u64, serial: u64, result: Result<str, TokenError>, generation: u64, joined: bool, retry_at: u64 }
     Names { slot: u64, serial: u64, result: Result<Vec<str>, str> }
 }
 
@@ -76,6 +76,16 @@ pub struct TokenAsk {
     lane: u64
     slot: u64
     serial: u64
+    generation: u64 = 0
+    joined: bool = false
+    retry: bool = false
+    report: bool = false
+}
+
+enum TokenEvent {
+    Stop
+    Ask(TokenAsk)
+    Done { attempt: Attempt, result: Result<Ticket, TokenError> }
 }
 
 pub struct NameAsk {
@@ -128,7 +138,7 @@ pub struct Hub {
     listener: i32
     lanes: u64
     boxes: Vec<Mailbox>
-    tokens: std.sync.Channel<TokenAsk>
+    tokens: std.sync.Channel<TokenEvent>
     names: std.sync.Channel<NameAsk>
     /// One letter from every loop, and after [[Hub.dismiss]] one from every other task.
     pub finished: std.sync.Channel<()>
@@ -173,7 +183,7 @@ pub fn Hub.stop(h: Hub) {
 
 /// Lets the tasks that wait for work return.
 pub fn Hub.dismiss(h: Hub) {
-    h.tokens.close()
+    let _ = h.tokens.send(.Stop)
     h.names.close()
 }
 
@@ -206,33 +216,83 @@ pub fn open_lanes(n: u64, mut boxes: Vec<Mailbox>) needs { std.sys.Poll } fails 
     }
 }
 
-/// Answers token requests, one at a time and in order.
-pub fn token_task(hub: Hub, mut guard: Guard) needs { Kdc, std.sys.Fs, std.sys.Clock, Log } {
-    loop {
-        let wait = guard.recheck_in(std.sys.Clock.now())
-        let ask: Option<TokenAsk> = match wait {
-            .None => match try hub.tokens.recv() {
-                .Ok(a) => .Some(a),
-                .Err(_) => break,
-            },
-            .Some(ns) => match hub.tokens.recv_timeout(ns) {
-                .Ok(a) => .Some(a),
-                .Err(.Timeout) => .None,
-                .Err(.Closed) => break,
-            },
+/// Only this task can admit an attempt. The worker that owns the TGT
+/// returns it by the same queue as incoming requests, in completion order.
+pub fn token_task(hub: Hub, mut guard: Guard) needs { Kdc, std.sys.Fs, std.sys.Clock, Log, std.tasks.Tasks } {
+    let work: std.sync.Channel<Attempt> = std.sync.Channel.unbounded()
+    scope {
+        let worker = fork {
+            while (try work.recv()).ok() is .Some(job) {
+                let result = try job.run()
+                let _ = hub.tokens.send(.Done { attempt: job, result })
+            }
         }
-        match ask {
-            .Some(a) => {
-                let result = try guard.token()
-                hub.boxes[a.lane].post(.Token { slot: a.slot, serial: a.serial, result })
-            },
-            .None => guard.recheck(),
+        let stopping = false
+        while !stopping || guard.busy {
+            let wait = guard.recheck_in(std.sys.Clock.now()) ?? RECHECK
+            let .Ok(event) = hub.tokens.recv_timeout(wait) else {
+                if guard.recheck_in(std.sys.Clock.now()) is .Some(0) {
+                    guard.recheck()
+                }
+                continue
+            }
+            match move event {
+                .Stop => { stopping = true },
+                .Ask(ask) => guard.request(hub, work, ask),
+                .Done { attempt, result } => {
+                    let failure = guard.complete(attempt, result)
+                    let joined = std.mem.take(mut guard.joined)
+                    for a in joined {
+                        if failure is .Some(e) && !(a.retry && guard.ready()) {
+                            guard.answer(hub, a, true, .Err(e.clone()))
+                        } else { guard.answer(hub, a, true, try guard.issue()) }
+                    }
+                },
+            }
         }
+        work.close()
+        std.tasks.Task.join_ok(move worker)
     }
+    std.sync.Channel.release(move work)
     guard.close() catch {
         KdcError { text, .. } => Log.event(.Warn, "failed to close the authentication source", [attr("error", text)]),
     }
     let _ = hub.finished.send(())
+}
+
+fn Guard.answer(g: Guard, hub: Hub, ask: TokenAsk, joined: bool, move result: Result<str, TokenError>) needs { std.sys.Clock } {
+    hub.boxes[ask.lane].post(.Token {
+        slot: ask.slot, serial: ask.serial, result, generation: g.generation, joined, retry_at: g.retry_at()
+    })
+}
+
+fn Guard.request(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, a: TokenAsk)
+    needs { Kdc, std.sys.Clock, std.sys.Fs, Log } {
+    let ready = g.ready()
+    let challenge = a.retry || a.report
+    if ready && !challenge {
+        g.answer(hub, a, false, try g.issue())
+        if !g.busy && std.sys.Clock.wall().ns >= g.source.refresh_at {
+            if (try g.admit(false)).ok() is .Some(job) { let _ = work.send(job) }
+        }
+        return
+    }
+    // A challenge cannot send one request through two attempts.
+    if challenge && (a.joined || (ready && a.generation != g.generation)) {
+        if a.retry { g.answer(hub, a, false, if ready { try g.issue() } else { .Err(.Unavailable) }) }
+        return
+    }
+    if a.report && (!ready || g.busy) { return }
+    if !g.busy {
+        match move (try g.admit(challenge)) {
+            .Ok(job) => { let _ = work.send(job) },
+            .Err(e) => {
+                if !a.report { g.answer(hub, a, false, if ready { try g.issue() } else { .Err(e) }) }
+                return
+            },
+        }
+    }
+    if !a.report { g.joined.push(a) }
 }
 
 /// Resolves host names, which can block for as long as a name server likes.
@@ -517,8 +577,12 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
     if !l.stopping && l.accept_at == NEVER && hub.extra.load(.SeqCst) < 64 { l.watch_listener(hub, true) }
     while hub.boxes[l.id].letters.try_recv() is .Ok(mail) {
         match move mail {
-            .Token { slot, serial, result } => {
+            .Token { slot, serial, result, generation, joined, retry_at } => {
                 if !l.is_waiting(slot, serial, .Token) { continue }
+                l.slots[slot].session.generation = generation
+                l.slots[slot].session.joined = joined
+                l.slots[slot].session.retry_at = retry_at
+                l.slots[slot].session.stopping = hub.stopping.load(.SeqCst)
                 let need = l.slots[slot].session.token_ready(result, hub.config, now)
                 l.meet(hub, slot, move need, now)
                 l.serve(hub, slot, now)
@@ -538,7 +602,7 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
 }
 
 fn Lane.is_waiting(l: Lane, slot: u64, serial: u64, phase: Phase) -> bool {
-    l.slots[slot].live && l.slots[slot].session.client.serial == serial && l.slots[slot].session.phase == phase
+    l.slots[slot].live && l.slots[slot].session.pending == serial && l.slots[slot].session.phase == phase
 }
 
 /// Takes one connection. The other loops see the listener as readable too, so
@@ -756,10 +820,17 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
 /// Does what a session asked for.
 fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
     needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
+    let report = need is .Report
     match move need {
         .Nothing => (),
-        .Token => {
-            let _ = hub.tokens.send(TokenAsk { lane: l.id, slot: i, serial: l.slots[i].session.client.serial })
+        .Token | .Report => {
+            let serial = l.next_serial()
+            l.slots[i].session.pending = serial
+            let _ = hub.tokens.send(.Ask(TokenAsk {
+                lane: l.id, slot: i, serial
+                generation: l.slots[i].session.generation, joined: l.slots[i].session.joined
+                retry: l.slots[i].session.retrying, report
+            }))
         },
         .Dial(host) => {
             l.close_retired(i)
@@ -881,7 +952,8 @@ fn Lane.dial(mut l: Lane, hub: Hub, i: u64, target: str, now: u64)
     if ip.is_ok() {
         l.connect_next(hub, i, now)
     } else {
-        let serial = l.slots[i].session.client.serial
+        let serial = l.next_serial()
+        l.slots[i].session.pending = serial
         let _ = hub.names.send(NameAsk { lane: l.id, slot: i, serial, host: hp.host.clone() })
     }
 }

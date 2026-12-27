@@ -118,8 +118,10 @@ fn serve(move hub: Hub, move guard: Guard, opts: Options, signals: std.sys.Signa
                 b.waker.wake()
             }
             // The loops reset cut tunnels and write their last log lines.
-            for _ in 0..hub.lanes - hub.ended.load(.SeqCst) {
-                let _ = hub.finished.recv_timeout(100_000_000)
+            let limit = std.sys.Clock.now() + 100_000_000
+            while hub.ended.load(.SeqCst) < hub.lanes {
+                let now = std.sys.Clock.now()
+                if now >= limit || hub.finished.recv_timeout(limit - now).is_err() { break }
             }
             std.os.exit(0)
         }
@@ -185,7 +187,10 @@ fn open_source(opts: Options) -> Guard
         password = std.bytes.Bytes.new()
     }
     let source = Source.new(opts.password_file, move password, move key)
-    Guard.new(move source, opts.cb_threshold.to_u64(), opts.cb_timeout.to_u64())
+    let guard = Guard.new(move source, opts.cb_threshold.to_u64(), opts.cb_timeout.to_u64())
+    guard.proof_limit = opts.password_tries.to_u64()
+    guard.pause = opts.password_pause.to_u64()
+    guard
 }
 
 fn first_password(path: str) -> std.bytes.Bytes
