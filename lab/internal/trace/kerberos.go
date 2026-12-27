@@ -188,14 +188,18 @@ func serviceKey(path string) ([]byte, error) {
 	return nil, errors.New("the keytab has no aes256 key")
 }
 
+func negotiateToken(header string) ([]byte, error) {
+	scheme, value, _ := strings.Cut(header, " ")
+	if !strings.EqualFold(scheme, "Negotiate") {
+		return nil, fmt.Errorf("the scheme %q", scheme)
+	}
+	return base64.StdEncoding.DecodeString(strings.TrimSpace(value))
+}
+
 // authenticator returns the pair of ctime and cusec inside a token, and the
 // name of its ticket.
 func authenticator(key []byte, header string) (pair, ticket string, err error) {
-	scheme, value, _ := strings.Cut(header, " ")
-	if !strings.EqualFold(scheme, "Negotiate") {
-		return "", "", fmt.Errorf("the scheme %q", scheme)
-	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(value))
+	raw, err := negotiateToken(header)
 	if err != nil {
 		return "", "", err
 	}

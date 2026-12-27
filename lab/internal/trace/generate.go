@@ -12,6 +12,15 @@ type Focus struct {
 	Links []string
 }
 
+// Keep the published seed numbers. A normal run adds a short series for
+// each rare outcome. Longer runs then resume the ordinary random draws.
+const (
+	tunnelDraws  = 300
+	breakerDraws = 100
+	tunnelCount  = tunnelDraws + 10
+	breakerCount = breakerDraws + 16
+)
+
 // generator writes one scenario. It only chooses events of the environment, and
 // it prefers to put two of them close together or next to a limit.
 type generator struct {
@@ -96,6 +105,16 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		links = focus.Links
 	}
 	s.Link = links[g.IntN(len(links))]
+	// Only a reset distinguishes this cut from a whole refusal.
+	if index >= tunnelDraws && index < tunnelCount && (len(focus.Modes) == 0 || slices.Contains(focus.Modes, "upstream")) {
+		s.Off = g.chance(30)
+		g.add(Step{Who: "far", Op: "reply", Arg: "403close", Wait: "asked"})
+		if index%2 == 1 {
+			g.add(Step{Who: "far", Op: "body", N: 1 + g.IntN(30), Gap: g.gap()})
+		}
+		g.add(Step{Who: "far", Op: "rst", Wait: "answered", Gap: g.between(15*time.Millisecond, 35*time.Millisecond)})
+		return s
+	}
 	if kind >= 36 || len(focus.Modes) > 0 && focus.Modes[0] == "direct" {
 		return nil
 	}

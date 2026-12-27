@@ -37,7 +37,7 @@ func TestStreamNamesEveryByte(t *testing.T) {
 }
 
 func TestGenerateDependsOnlyOnTheSeed(t *testing.T) {
-	for i := range 300 {
+	for i := range tunnelCount {
 		a, b := Generate(5, i, Focus{}), Generate(5, i, Focus{})
 		if !reflect.DeepEqual(a, b) {
 			t.Fatalf("number %d differs between two calls", i)
@@ -177,6 +177,17 @@ func at(t time.Duration, conn, kind, dir string, off int64) Event {
 	return Event{T: t, Conn: conn, Kind: kind, Dir: dir, Off: off}
 }
 
+func lateEnd(between Event) *Record {
+	r := direct()
+	if between.Kind == EvExit {
+		r.Events = append(r.Events, at(2*ms, "p", EvSignal, "", 0))
+	}
+	r.Events = append(r.Events, at(3*ms, "c", EvSend, "up", 5), at(4*ms, "c", EvFin, "up", 0),
+		at(5*ms, "c", EvRst, "up", 0), Event{T: 5*ms + ms/2, Conn: "p", Kind: EvLog, Text: "client_aborted"},
+		between, at(7*ms, "f1", EvArr, "up", 5), at(8*ms, "f1", EvEnd, "up", 5))
+	return r
+}
+
 // histories are records that TLC must explain (want is empty) or must not. The
 // rule is the one that the event breaks.
 var histories = []struct {
@@ -207,12 +218,22 @@ var histories = []struct {
 		Event{T: 6 * ms, Conn: "p", Kind: EvLog, Text: "remote_aborted"})},
 	{"held bytes after an abort", "", direct(
 		at(2*ms, "c", EvSend, "up", 5), at(3*ms, "c", EvRst, "up", 0), at(4*ms, "f1", EvArr, "up", 5), at(5*ms, "f1", EvReset, "up", 0))},
+	{"an end in flight when the client aborts", "", direct(
+		at(2*ms, "c", EvSend, "up", 5), at(3*ms, "c", EvFin, "up", 0), at(4*ms, "c", EvRst, "up", 0),
+		Event{T: 5 * ms, Conn: "p", Kind: EvLog, Text: "client_aborted"}, at(6*ms, "f1", EvArr, "up", 5), at(7*ms, "f1", EvEnd, "up", 5))},
+	{"a send while the end is in flight", "", lateEnd(at(6*ms, "f1", EvSend, "down", 5))},
+	{"a signal while the end is in flight", "", lateEnd(at(6*ms, "p", EvSignal, "", 0))},
+	{"an exit while the end is in flight", "", lateEnd(at(6*ms, "p", EvExit, "", 0))},
+	{"no end to pass on before the log", "TUNNEL-15", direct(at(4*ms, "c", EvRst, "up", 0),
+		Event{T: 5 * ms, Conn: "p", Kind: EvLog, Text: "client_aborted"}, at(7*ms, "f1", EvEnd, "up", 0))},
 	{"an abort passed on as an end", "TUNNEL-15", direct(at(3*ms, "c", EvRst, "up", 0), at(5*ms, "f1", EvEnd, "up", 0))},
 	{"early bytes before the 200", "TUNNEL-10", upstream(
 		at(2*ms, "c", EvSend, "up", 5), at(3*ms, "f1", EvArr, "up", 5))},
 	{"an agreement answered with 502", "TUNNEL-5", upstream(
 		Event{T: 2 * ms, Conn: "f1", Kind: EvReply, Text: "200bad"}, at(3*ms, "f1", EvEnd, "up", 0),
 		Event{T: 4 * ms, Conn: "c", Kind: EvHead, Num: 502, Text: "HTTP/1.1 502 X\r\nProxy-Status: spnego-proxy; error=http_protocol_error\r\n\r\n"})},
+	{"wrong cause after interim and FIN", "TUNNEL-6", upstream(reply(2*ms, "f1", "103te"),
+		at(3*ms, "f1", EvFin, "down", 0), says(4*ms, 502, "Proxy-Status: spnego-proxy; error=http_protocol_error"))},
 	{"a CONNECT sent again after a loss", "TUNNEL-7", upstream(
 		at(2*ms, "f1", EvFin, "down", 0), at(3*ms, "f2", EvConn, "", 0), Event{T: 3 * ms, Conn: "f2", Kind: EvAsk, Num: 2})},
 	{"a challenge and a second CONNECT", "", upstream(
@@ -227,7 +248,7 @@ var histories = []struct {
 	{"two challenges", "", challenged("proxy_internal_error; received-status=407")},
 	{"S passes while the upstream sends 103", "", withSetup(upstream(reply(2*time.Second, "f1", "103"),
 		says(LimitS+2*ms, 504, "Proxy-Status: spnego-proxy; error=http_response_timeout")))},
-	{"S passes while the upstream sends 103, and a token is named", "TUNNEL-5", withSetup(upstream(reply(2*time.Second, "f1", "103"),
+	{"S passes while the upstream sends 103, and a token is named", "TUNNEL-6", withSetup(upstream(reply(2*time.Second, "f1", "103"),
 		says(LimitS+2*ms, 504, "Proxy-Status: spnego-proxy; error=proxy_internal_error")))},
 	{"S passes, and the refusal names the 407", "TUNNEL-6", withSetup(upstream(reply(2*time.Second, "f1", "407"), at(2*time.Second, "f1", EvRest, "", 0),
 		at(2*time.Second+ms, "f2", EvConn, "", 0), Event{T: 2*time.Second + ms, Conn: "f2", Kind: EvAsk, Num: 2},
@@ -327,11 +348,20 @@ func TestSwitchesOfTheTunnel(t *testing.T) {
 		known []string // nil: rejected
 		rule  string
 	}{
+		{"TLS 1.2: sent after the client saw the end", tls12(at(4*ms, "f1", EvFin, "down", 0), at(5*ms, "c", EvEnd, "down", 0), at(6*ms, "c", EvSend, "up", 5), at(7*ms, "f1", EvArr, "up", 5)), nil, "TUNNEL-14"},
+		{"TLS 1.2: already in flight", tls12(at(3*ms, "c", EvSend, "up", 5), at(4*ms, "f1", EvFin, "down", 0), at(5*ms, "c", EvEnd, "down", 0), at(7*ms, "f1", EvArr, "up", 5)), []string{}, ""},
+		{"unusable 407", upstream(reply(2*ms, "f1", "407bad"), says(3*ms, 502, met407)), nil, "TUNNEL-5"},
 		{"tls12-client-end", tls12(upEnd(7*ms, 5)...), []string{"tls12-client-end"}, ""},
 		{"tls12-client-end: the end overtakes bytes", tls12(upEnd(7*ms, 3)...), nil, "TUNNEL-14"},
 		{"tls12-client-end: the end is passed on before it came", tls12(at(4*ms, "f1", EvEnd, "up", 0), at(8*ms, "c", EvFin, "up", 0)), nil, "TUNNEL-16"},
 		{"two switches fit, and one is enough", tls12(upEnd(LimitT+20*ms, 5)...), []string{"tls12-client-end"}, ""},
 		{"cut-fin", direct(at(3*ms, "c", EvRst, "up", 0), at(5*ms, "f1", EvEnd, "up", 0)), []string{"cut-fin"}, ""},
+		{"final-drain: late FIN cannot explain an early idle log", direct(
+			at(2*ms, "p", EvSignal, "", 0), at(2*ms, "f1", EvPause, "down", 0), at(3*ms, "c", EvFin, "up", 0),
+			line(4*ms, "idle_timeout"), at(LimitT+3*ms, "f1", EvResume, "down", 0),
+			at(LimitT+4*ms, "f1", EvEnd, "up", 0), at(LimitD+5*ms, "p", EvExit, "", 0)), nil, "TUNNEL-20"},
+		{"cut and exit need no shorter refusal drain", direct(at(3*ms, "c", EvRst, "up", 0), at(5*ms, "f1", EvEnd, "up", 0), at(8*ms, "p", EvSignal, "", 0), at(10*ms+LimitD, "p", EvExit, "", 0)), []string{"tunnel-log", "cut-fin"}, ""},
+		{"cut-fin: a reset loses bytes", direct(at(ms, "c", EvPause, "up", 0), at(2*ms, "f1", EvSend, "down", 9000), at(3*ms, "c", EvArr, "down", 4000), Event{T: LimitT + 5*ms, Conn: "c", Kind: EvTCP, Off: 4000, Num: 9000}, at(LimitT+5*ms, "c", EvReset, "down", 0), at(LimitT+5*ms, "c", EvGone, "", 0)), nil, "TUNNEL-16"},
 		{"cut-fin: a FIN before T", direct(at(1500*ms, "f1", EvEnd, "up", 0)), nil, "TUNNEL-16"},
 		{"second-connect", upstream(reply(2*ms, "f1", "407"), at(2*ms, "f1", EvRest, "", 0), says(3*ms, 502, met407)), []string{"second-connect"}, ""},
 		{"second-connect: a third CONNECT", upstream(reply(2*ms, "f1", "407"), at(2*ms, "f1", EvRest, "", 0), ask(3*ms, "f1", 2, "b"), reply(4*ms, "f1", "407"),

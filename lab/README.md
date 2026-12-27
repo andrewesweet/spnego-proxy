@@ -75,8 +75,10 @@ final race, so that no contestant can be tuned to them. The report names the var
 `lab trace -c NAME | -bin PATH [-area tunnel|breaker] [-seed N] [-count N] [-replay FILE]` drives a
 proxy as a black box and records its sockets: client, upstream proxy, target, every message to the KDC,
 and the `tunnel closed` lines on stderr. The scenarios come from the seed and hold only what an
-environment can do. A normal run has 300 scenarios for `tunnel` (`spec/rules/tunnel.md`) and 100 for
-`breaker` (`spec/rules/breaker.md`). It takes 30 to 75 s, and up to 70 s more to shorten what it rejects
+environment can do. A normal run has 310 scenarios for `tunnel` (`spec/rules/tunnel.md`) and 116 for
+`breaker` (`spec/rules/breaker.md`). After the first 300 or 100 random draws it adds cut refusals,
+proofs across a password change and challenged CONNECTs that need a held ticket. Longer runs resume
+the random draws. It takes 30 to 75 s, and up to 70 s more to shorten what it rejects
 (`-no-shrink` leaves that out). It needs `TLA2TOOLS`, the path of tla2tools.jar 1.7.4, and `java` on the
 path or in `JAVA`.
 

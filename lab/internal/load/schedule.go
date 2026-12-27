@@ -53,6 +53,10 @@ func scheduleSlots(ctx context.Context, cfg *Config, base time.Time, chans []cha
 	if scheduled < 1 {
 		scheduled = 1
 	}
+	wait := cfg.waitSlot
+	if wait == nil {
+		wait = waitUntil
+	}
 	spinNanos := float64(time.Second) / cfg.Rate
 	workers := int64(len(chans))
 	for i := int64(0); i < scheduled; i++ {
@@ -62,7 +66,7 @@ func scheduleSlots(ctx context.Context, cfg *Config, base time.Time, chans []cha
 		}
 		offset := time.Duration(math.Round(float64(i) * spinNanos))
 		target := base.Add(offset)
-		waitUntil(target)
+		wait(target)
 		if cfg.MaxLateness > 0 && time.Since(target) > cfg.MaxLateness {
 			missed++
 			continue

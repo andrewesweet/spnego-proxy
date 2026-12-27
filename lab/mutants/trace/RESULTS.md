@@ -1,18 +1,60 @@
 # Which planted faults does `lab trace` find?
 
-Measured on 2026-12-27 on a quad-core machine that other work shared, two runs at a time. A tunnel run has
-300 scenarios and a breaker run 100. "Count" is the number of rejected scenarios, "first" the number of the
+The original tables were measured on 2026-12-27 on a shared quad-core machine, two runs at a time. They use
+300 tunnel scenarios and 100 breaker lives. "Count" is the number of rejected scenarios, "first" the number of the
 first one, counted from 0. `order` is TLC against the model. `limits` is the check of times, of kernel
 counters and of what must happen in the end. The faults of the three ports are in [PORTS.md](PORTS.md).
 
-The last change of the judge can only take one kind of report away, a TUNNEL-15 reset with bytes left. With
+The last change before those measurements could only take one kind of report away, a TUNNEL-15 reset with bytes left. With
 it, all runs of `traceref` without a fault and every tunnel run that had such a report were made again. The
 other tunnel runs are from one commit earlier.
+
+## Independent check
+
+At `d1a97bf`, with `-known none`, the reference passed both areas on seeds 583017 and 810719.
+Each of the nine variants below passed one of those seeds in its area. All 2,500 scenarios ran
+alongside other work. No verdict was undecided. Each of the 67 planted faults was caught on seed 1.
+This checked individual witnesses. The counts in the tables are historical. A single replay missed `no-commit`,
+`end-early` and `rash-reset`. Each showed in a full tunnel run. The full breaker run also caught
+`setup-kills`, which needs a second life for comparison.
+
+Four records that failed on `293b442` passed at `d1a97bf` with the expected verdicts.
+
+| Record | Earlier result | Required result |
+| --- | --- | --- |
+| 7. Reset before F, 5,000 bytes still outstanding | `cut-fin` excuses it | reject under TUNNEL-16 |
+| 9. No refresh after a GET meets a 407 | `second-connect` excuses it | reject under BREAKER-16 |
+| 14. A marker in the body of a 504 | missed | reject under BREAKER-14 |
+| 16. Abort, FIN, signal, exit at D | also needs `final-drain` | only `cut-fin` and `tunnel-log` |
+
+Temporary builds of the reference tried three more freedoms and six more faults. The earlier judge
+rejected a correct error with quoted details and accepted all six faults. The revised judge accepts
+the details, a chunked refusal and mixed case in the authentication scheme. It detects an empty
+Negotiate value, a repeated token with different spacing and case, an error or a 407 mentioned only
+in details, and a marker split across chunks or partly percent-encoded.
+
+Two further controls cover a reset reported to a stalled writer and a FIN already in flight at the
+closing log. The latter came from seed 642118, number 167. Its saved record now passes unaltered.
+
+The default run adds ten cut refusals after tunnel number 299 and sixteen breaker lives after
+number 99. The old ranges generated identical scenarios on seeds 1, 2 and 3. In the longer runs
+on seed 1, `cut-fin` showed in 11 of 310, `edit-clears` and `drop-ticket` in 9 of 116 each.
+The reference passed all 426 scenarios on seeds 583017, 642118 and 8270143 during the recheck.
+With the longer runs and no allowances, the four tunnel variants passed 1,240 scenarios and
+the five breaker variants passed 580 lives, split between seeds 642118 and 8270143.
+All 67 faults were caught again. In particular, 1/37 missed `no-commit` six times, but 1/225
+showed it in 10 of 12 repeats. Timing can change which fault a run exercises.
+
+The check used loopback sockets on Linux. The tests also hold a writer after it has received a
+reset and delay the reader of a FIN until after a send, a signal or an exit. A delayed read
+cannot give an earlier log line the time it needs to claim an idle timeout, even with
+`final-drain` allowed.
 
 ## The reference proxy keeps the rules
 
 ```sh
-lab trace -bin traceref -known none -seed N [-area breaker] [-proxy-args=-variant=NAME]
+lab trace -bin traceref -known none -seed N -count 300 [-proxy-args=-variant=NAME]
+lab trace -bin traceref -known none -seed N -count 100 -area breaker [-proxy-args=-variant=NAME]
 ```
 
 `traceref` without a fault is accepted on seeds 1, 2 and 3: 300 of 300 tunnel scenarios and 100 of 100
@@ -34,8 +76,8 @@ uses a freedom that the rules leave:
 ## Faults in the reference proxy
 
 ```sh
-lab trace -bin traceref -known none -no-shrink -proxy-args=-fault=NAME                 # tunnel
-lab trace -bin traceref -known none -no-shrink -area breaker -proxy-args=-fault=NAME   # breaker
+lab trace -bin traceref -known none -no-shrink -count 300 -proxy-args=-fault=NAME                 # tunnel
+lab trace -bin traceref -known none -no-shrink -count 100 -area breaker -proxy-args=-fault=NAME   # breaker
 ```
 
 On seed 1, all 43 tunnel faults and all 24 breaker faults are caught, each with a report that
@@ -115,7 +157,7 @@ the rules of other reports: the same fault can break them too, later in a scenar
 | `plain-again` sends a GET again after a 407 | BREAKER-16 | 4 | 3 | order: a request that is no CONNECT is sent 2 times |  |
 | `refresh-each` each 407 asks for a new service ticket | BREAKER-16 | 3 | 6 | order: a further request for a service ticket that no 407 allows now | 2 |
 
-`cut-fin`, `edit-clears` and `drop-ticket` show in one scenario only. A shorter run, or a later change of
+`cut-fin`, `edit-clears` and `drop-ticket` show in one scenario each in this table. A shorter run, or a later change of
 the generator, can miss them. An attempt that dies with a client (`setup-kills`) shows only next to a life in
 which the proxy waits longer, so not with `-only`.
 

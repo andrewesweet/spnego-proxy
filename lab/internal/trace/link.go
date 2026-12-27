@@ -28,9 +28,6 @@ type link struct {
 	cond   *sync.Cond
 	paused bool
 
-	writes atomic.Int32 // writes that run now
-	broken atomic.Bool  // a write has failed
-
 	accepted atomic.Int64 // bytes that the kernel took from the lab
 	read     atomic.Int64 // bytes that the lab has read
 
@@ -111,26 +108,6 @@ func (l *link) do(job func()) {
 // write hands buf to the kernel. It counts every partial write, so a probe can
 // tell how much was taken while the write is still blocked.
 func (l *link) write(buf []byte) error {
-	l.writes.Add(1)
-	defer l.writes.Add(-1)
-	err := l.put(buf)
-	if err != nil {
-		l.broken.Store(true)
-	}
-	return err
-}
-
-// lost reports whether the end that a read has just seen was a reset. The
-// kernel reports a reset once. If a write gets the report, the read after it
-// looks like a proper end.
-func (l *link) lost() bool {
-	for start := time.Now(); l.writes.Load() > 0 && time.Since(start) < 5*time.Millisecond; {
-		time.Sleep(50 * time.Microsecond)
-	}
-	return l.broken.Load()
-}
-
-func (l *link) put(buf []byte) error {
 	if l.tls() {
 		_, err := l.conn.Write(buf)
 		return err
@@ -196,9 +173,15 @@ func (l *link) readLoop(got func([]byte)) (kind, detail string) {
 			return "", ""
 		case errors.Is(err, io.EOF) && bareEnd(l.conn):
 			return EvReset, errText(io.ErrUnexpectedEOF)
-		case errors.Is(err, io.EOF) && l.lost():
-			return EvReset, "reported to a write"
 		case errors.Is(err, io.EOF):
+			// A concurrent write can consume ECONNRESET before its
+			// goroutine runs again. Linux counts FIN as one extra
+			// byte in TCP_INFO. TLS has its own end above the TCP.
+			if !l.tls() {
+				if n, ok := l.arrived(); ok && n == l.read.Load() {
+					return EvReset, "reported to a write"
+				}
+			}
 			return EvEnd, ""
 		default:
 			return EvReset, errText(err)

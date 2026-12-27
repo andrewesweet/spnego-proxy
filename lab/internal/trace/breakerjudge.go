@@ -184,11 +184,9 @@ func connNumber(name string) int64 {
 }
 
 // fromLab reports whether an answer comes from the lab's upstream proxy.
-func fromLab(e Event) bool { return parseHead(headOf(e.Text)).fields.Get("X-Lab") != "" }
-
-func headOf(raw string) string {
-	head, _, _ := strings.Cut(raw, "\r\n\r\n")
-	return head
+func fromLab(e Event) bool {
+	h, _, _ := finalAnswer(e.Text)
+	return (h.status == 200 || h.status == 403 || h.status == 407) && h.fields.Get("X-Lab") == "1"
 }
 
 func (r lifeRecording) tla() string {
@@ -663,7 +661,7 @@ func unexplainedLife(rec *Record, r lifeRecording, at int64) (Finding, int) {
 		}
 		switch {
 		case value == "empty" || value == "gone":
-			f.Rule, f.Text = "BREAKER-1", "a login although the password is missing"
+			f.Rule, f.Text = "BREAKER-8", "a missing password with no usable TGT must end the attempt as a void"
 		case value == rejected:
 			f.Rule, f.Text = "BREAKER-5", "a login with the password that the KDC has rejected"
 		case spent:
@@ -767,8 +765,6 @@ func (r *Record) asked(x int64) string {
 	return "? ?"
 }
 
-var internalError = regexp.MustCompile(`error="?proxy_internal_error`)
-
 // breakerLimits judges what needs no model: that every request gets one answer,
 // what the answer says, and that no token is a repetition.
 func breakerLimits(rec *Record) []Finding {
@@ -782,7 +778,8 @@ func breakerLimits(rec *Record) []Finding {
 		ticket string
 		at     time.Duration
 	}
-	var granted []held        // service tickets
+	var granted []held // service tickets
+	tickets := map[string]bool{}
 	var refused time.Duration // the last refusal
 	read := map[int64]bool{}
 	for _, e := range rec.Events {
@@ -795,7 +792,8 @@ func breakerLimits(rec *Record) []Finding {
 		case EvArrive:
 			arrived[e.Num], plain[e.Num] = e.T, e.plain()
 		case EvSaid:
-			if e.Text == "service" && read[e.Num] {
+			if e.Text == "service" && read[e.Num] && !tickets[e.Ticket] {
+				tickets[e.Ticket] = true
 				granted = append(granted, held{e.Ticket, e.T})
 			}
 			if e.Ticket != "" && e.End < e.T {
@@ -848,8 +846,12 @@ func breakerLimits(rec *Record) []Finding {
 				continue
 			}
 			late := e.Num == 504 && rec.Scenario.Setup && !plain[i]
-			if late && e.T < arrived[i]+LimitS-Soft {
-				bad("BREAKER-13", "a 504 before S has passed", e.T)
+			first := e.T0
+			if first == 0 {
+				first = e.T
+			}
+			if late && first < arrived[i]+LimitS-Soft {
+				bad("BREAKER-13", "a 504 before S has passed", first)
 			}
 			if !late && seen[i] > denied[i] {
 				bad("BREAKER-12", "a request that was refused has reached the upstream proxy", e.T)
@@ -969,31 +971,50 @@ func refusalText(e Event, met407, late bool) []Finding {
 	bad := func(rule, text string) {
 		out = append(out, Finding{Rule: rule, Verdict: Rejected, Text: text, At: e.T})
 	}
-	h := parseHead(headOf(e.Text))
+	h, _, _ := finalAnswer(e.Text)
 	if h.status/100 != 5 {
 		bad("BREAKER-12", fmt.Sprintf("a missing credential is answered with %d", h.status))
 	} else if h.status != 502 && !late {
 		bad("BREAKER-13", fmt.Sprintf("a missing credential is a %d, not a 502", h.status))
 	}
-	if h.fields.Get("Proxy-Authenticate") != "" {
+	if len(h.fields.Values("Proxy-Authenticate")) != 0 {
 		bad("BREAKER-12", "the client is asked to authenticate")
 	}
-	status := strings.Join(h.fields.Values("Proxy-Status"), ", ")
-	if m := errorParam.FindString(status); m == "" {
+	p := h.proxyStatus()
+	if p.cause == "" {
 		bad("BREAKER-13", "a refusal has no Proxy-Status with an error")
-	} else if !internalError.MatchString(status) {
-		bad("BREAKER-13", "the error is not proxy_internal_error: "+status)
+	} else if p.cause != "proxy_internal_error" {
+		bad("BREAKER-13", "the error is not proxy_internal_error: "+p.last)
 	}
-	if !late && met407 != strings.Contains(status, "received-status=407") {
-		bad("BREAKER-13", "the error is wrong about a 407: "+status)
+	if !late && (met407 && p.received != "407" || !met407 && p.received != "") {
+		bad("BREAKER-13", "the error is wrong about a 407: "+p.last)
 	}
-	if after := h.fields.Get("Retry-After"); after != "" {
-		bad("BREAKER-13", "Retry-After is "+after)
+	if len(h.fields.Values("Retry-After")) != 0 {
+		bad("BREAKER-13", "the refusal has a Retry-After field")
 	}
+	return append(out, markers(e)...)
+}
+
+var escapedOctet = regexp.MustCompile(`%[0-9a-fA-F]{2}`)
+
+// Markers can cross chunk boundaries. Keep the wire text too, including
+// the reason phrase, interim fields and trailers.
+func markers(e Event) []Finding {
+	var out []Finding
+	raw := e.Text
+	h, content, _ := finalAnswer(raw)
+	if b := newBody(h); b.framing == "chunks" {
+		raw += "\n" + string(b.take([]byte(content)))
+	}
+	// An unrelated literal percent sign must not prevent decoding.
+	decoded := escapedOctet.ReplaceAllStringFunc(raw, func(v string) string {
+		s, _ := url.PathUnescape(v)
+		return s
+	})
 	for name, secret := range secrets {
-		for _, form := range []string{secret, base64.StdEncoding.EncodeToString([]byte(secret)), url.QueryEscape(secret)} {
-			if strings.Contains(e.Text, form) {
-				bad("BREAKER-14", "the answer shows "+name)
+		for _, form := range []string{secret, base64.StdEncoding.EncodeToString([]byte(secret))} {
+			if strings.Contains(raw, form) || strings.Contains(decoded, form) {
+				out = append(out, Finding{Rule: "BREAKER-14", Verdict: Rejected, Text: "the answer shows " + name, At: e.T})
 				break
 			}
 		}

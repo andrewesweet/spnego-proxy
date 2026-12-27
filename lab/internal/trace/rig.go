@@ -447,10 +447,10 @@ func (f *farSide) ask(raw string) {
 		n += o.asks
 	}
 	f.x.mu.Unlock()
-	token := h.fields.Get("Proxy-Authorization")
+	token, err := negotiateToken(h.fields.Get("Proxy-Authorization"))
 	text := h.start
-	if token != "" {
-		text += " token " + digest(token)
+	if err == nil && len(token) > 0 {
+		text += " token " + digest(string(token))
 	}
 	f.x.rec.add(Event{Conn: f.name, Kind: EvAsk, Num: int64(n), Text: text})
 }
@@ -636,6 +636,9 @@ func (x *exchange) fromProxy(data []byte) {
 				x.cBody = newBody(h)
 			}
 			x.rec.add(Event{Conn: "c", Kind: EvHead, Num: int64(h.status), Text: raw})
+			if x.cBody != nil && x.cBody.bad != "" {
+				x.rec.add(Event{Conn: "c", Kind: EvBad, Text: x.cBody.bad})
+			}
 			if x.cBody != nil && x.cBody.whole {
 				x.rec.add(Event{Conn: "c", Kind: EvWhole, Text: x.cBody.framing})
 			}

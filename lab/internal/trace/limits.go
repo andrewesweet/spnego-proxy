@@ -428,7 +428,7 @@ func (tl *timeline) answer() []Finding {
 		return []Finding{f}
 	}
 	early := func(rule, name string, due time.Duration) []Finding {
-		if got != 0 && got < due-Soft && strings.Contains(tl.head.Text, "error="+name) {
+		if got != 0 && got < due-Soft && parseHead(tl.head.Text).proxyStatus().cause == name {
 			return []Finding{{Rule: rule, Verdict: Rejected, At: got, Text: fmt.Sprintf("%s was given as the cause %v before its limit", name, (due - got).Round(time.Millisecond))}}
 		}
 		return nil
@@ -544,11 +544,11 @@ func (tl *timeline) fields() []Finding {
 	for _, e := range tl.heads {
 		h := parseHead(e.Text)
 		for _, name := range []string{"Proxy-Authenticate", "Proxy-Authentication-Info"} {
-			if h.fields.Get(name) != "" {
+			if len(h.fields.Values(name)) != 0 {
 				bad("TUNNEL-7", "the client gets the upstream's "+name, e.T)
 			}
 		}
-		if h.status/100 == 2 && (h.fields.Get("Content-Length") != "" || h.fields.Get("Transfer-Encoding") != "") {
+		if h.status/100 == 2 && (len(h.fields.Values("Content-Length")) != 0 || len(h.fields.Values("Transfer-Encoding")) != 0) {
 			bad("TUNNEL-4", "the 2xx has a field that declares content", e.T)
 		}
 		if h.status >= 300 {
@@ -1196,12 +1196,14 @@ func (tl *timeline) whenHead() time.Duration {
 const ownName = "spnego-proxy"
 
 // members splits a field value into the members of its list.
-func members(value string) []string {
+func members(value string) []string { return splitField(value, ',') }
+
+func splitField(value string, sep byte) []string {
 	var out []string
 	quoted, from := false, 0
 	for i := 0; i <= len(value); i++ {
 		switch {
-		case i == len(value) || value[i] == ',' && !quoted:
+		case i == len(value) || value[i] == sep && !quoted:
 			if m := strings.TrimSpace(value[from:i]); m != "" {
 				out = append(out, m)
 			}
@@ -1221,16 +1223,8 @@ func (tl *timeline) origin(h head, at time.Duration) []Finding {
 	bad := func(rule, known, text string) []Finding {
 		return []Finding{{Rule: rule, Verdict: Rejected, At: at, Known: known, Text: text}}
 	}
-	list := members(strings.Join(h.fields.Values("Proxy-Status"), ", "))
-	last := ""
-	if len(list) > 0 {
-		last = list[len(list)-1]
-	}
-	name, _, _ := strings.Cut(last, ";")
-	errName := ""
-	if m := errorParam.FindStringSubmatch(last); m != nil {
-		errName = m[1]
-	}
+	p := h.proxyStatus()
+	last, name, errName := p.last, p.name, p.cause
 	classes := tl.classes()
 	if len(classes) > 0 && classes[len(classes)-1] == "refusal" && h.status == 403 {
 		reply := ""
@@ -1240,11 +1234,14 @@ func (tl *timeline) origin(h head, at time.Duration) []Finding {
 			}
 		}
 		var out []Finding
+		list := p.before
 		if name != ownName {
+			if last != "" {
+				list = append(list, last)
+			}
 			out = bad("TUNNEL-9", "received-status", fmt.Sprintf("the last member of Proxy-Status is %q and not the proxy's own", last))
 		} else {
-			list = list[:len(list)-1]
-			if got := receivedParam.FindStringSubmatch(last); errName != "" || got == nil || got[1] != "403" {
+			if errName != "" || p.received != "403" {
 				out = bad("TUNNEL-9", "", fmt.Sprintf("the last member of Proxy-Status is %q and does not say that a 403 was received", last))
 			}
 		}

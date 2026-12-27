@@ -35,11 +35,15 @@ func s1Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 	}
 	defer closeConn()
 
+	dial := cfg.dialS1
+	if dial == nil {
+		dial = dialTCP
+	}
 	ensureConn := func() bool {
 		if conn != nil {
 			return true
 		}
-		c, err := dialTCP(ctx, cfg.Target, cfg.Timeout)
+		c, err := dial(ctx, cfg.Target, cfg.Timeout)
 		if err != nil {
 			return false
 		}

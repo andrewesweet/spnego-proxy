@@ -52,7 +52,7 @@ var Differences = []Difference{
 				return false
 			}
 			for i, o := range r.outs {
-				r.outs[i].clocks = clocks(rec, rec.Events, o.event, shortF+Soft)
+				r.outs[i].clocks = clocks(rec, rec.Events, o.slot, shortF+Soft)
 			}
 			return true
 		},
@@ -339,7 +339,9 @@ func unexplained(rec *Record, o output) Finding {
 		rule, why = "TUNNEL-6", fmt.Sprintf("a refusal %d with the cause %q, which did not occur", o.n, o.e)
 		if o.e == "407" {
 			rule, why = "TUNNEL-7", "a refusal because of a 407, without a second CONNECT that met one too"
-			if rec.Scenario.Setup && o.at > tl.connect+LimitS-Soft {
+			if strings.HasPrefix(reply, "407") && classOf(reply) == "unusable" {
+				rule, why = "TUNNEL-5", "an unusable 407 treated as a challenge"
+			} else if rec.Scenario.Setup && o.at > tl.connect+LimitS-Soft {
 				rule, why = "TUNNEL-6", "a refusal because of a 407 although S has passed"
 			}
 		} else if o.e == "stop" {
@@ -347,7 +349,7 @@ func unexplained(rec *Record, o output) Finding {
 		} else if o.e == "?" {
 			why = fmt.Sprintf("a refusal %d that names no known cause", o.n)
 		}
-		if reply != "" && o.e != "remote" && o.e != "407" && rule == "TUNNEL-6" {
+		if reply != "" && classOf(reply) != "interim" && o.e != "remote" && o.e != "407" && rule == "TUNNEL-6" {
 			rule = "TUNNEL-5"
 		}
 	case "part", "whole":
@@ -356,6 +358,20 @@ func unexplained(rec *Record, o output) Finding {
 		rule, why = "TUNNEL-11", "payload that the proxy cannot have passed on"
 		if o.dir == "up" && !open {
 			rule, why = "TUNNEL-10", "client bytes before the commit, or after a refusal"
+		} else if o.dir == "up" && rec.Scenario.Link == "tls12" {
+			// Only a later send proves the bytes were not already in flight.
+			ended := false
+			for _, e := range rec.Events[:o.event] {
+				if e.Kind == EvSend && e.Dir == "up" && e.Off >= rec.Events[o.event].Off {
+					if ended {
+						rule, why = "TUNNEL-14", "the upstream receives bytes sent after the client saw the TLS 1.2 end"
+					}
+					break
+				}
+				if e.Kind == EvEnd && e.Conn == "c" {
+					ended = true
+				}
+			}
 		}
 	case "log":
 		rule, why = "TUNNEL-20", fmt.Sprintf("a line that names %q, which did not happen first in an open tunnel that is over", o.e)
