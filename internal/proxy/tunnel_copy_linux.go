@@ -34,11 +34,10 @@ type socketCopier struct {
 	noPipe  bool     // splicing failed
 }
 
-// newSocketCopier returns nil if the connections are not both plain TCP or the
-// tunnel has no idle timeout.
+// newSocketCopier returns nil if the connections are not both plain TCP sockets.
 func newSocketCopier(dst, src net.Conn, clock *tunnelClock) *socketCopier {
 	dstTCP, srcTCP := tcpConn(dst), tcpConn(src)
-	if dstTCP == nil || srcTCP == nil || clock.timeout <= 0 {
+	if dstTCP == nil || srcTCP == nil {
 		return nil
 	}
 	c := &socketCopier{dst: dstTCP, src: srcTCP, clock: clock}
@@ -65,21 +64,26 @@ func tcpConn(conn net.Conn) *net.TCPConn {
 // copy runs until the source ends, a connection fails or the tunnel is idle.
 func (c *socketCopier) copy() error {
 	defer func() {
+		if c.mayWait {
+			c.clock.writeDone()
+		}
 		if c.splicer != nil {
 			c.splicer.discard()
 		}
 	}()
 	// Bytes that were written before may have left a write deadline, and wrote
 	// sets one only when it has to wait.
-	if err := c.dst.SetWriteDeadline(time.Time{}); err != nil {
-		return err
+	if c.clock.timeout > 0 {
+		if err := c.dst.SetWriteDeadline(time.Time{}); err != nil {
+			return err
+		}
 	}
 	armed := false
 	for {
 		if c.clock.stopped.Load() {
 			return net.ErrClosed
 		}
-		if !armed {
+		if !armed && c.clock.timeout > 0 {
 			remaining := c.clock.remaining()
 			if remaining <= 0 {
 				return errTunnelIdle
@@ -170,14 +174,21 @@ func (c *socketCopier) wrote(n int) error {
 	var deadline time.Time
 	switch {
 	case n == 0:
+		if !c.mayWait {
+			c.clock.watchWrite()
+		}
 		deadline = time.Now().Add(c.clock.timeout)
 	case !c.mayWait:
 		c.clock.touch()
 		return nil
 	default:
+		c.clock.writeDone()
 		c.clock.touch()
 	}
 	c.mayWait = n == 0
+	if c.clock.timeout <= 0 {
+		return nil
+	}
 	return c.dst.SetWriteDeadline(deadline)
 }
 

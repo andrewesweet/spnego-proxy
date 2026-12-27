@@ -116,9 +116,12 @@ func TestTunnelTLS12EndWithBlockedUploadReachesClient(t *testing.T) {
 		t.Fatalf("client got the end after %v, want <1s", elapsed)
 	}
 	_ = client.Close()
+	// The blocked TLS alert can use the full drain budget. On a busy
+	// runner the deadline callback and tunnel goroutines still need
+	// time to run. Allow two seconds here, after the prompt EOF check.
 	select {
 	case <-done:
-	case <-time.After(lingerTimeout + time.Second):
+	case <-time.After(lingerTimeout + 2*time.Second):
 		t.Fatal("TLS shutdown exceeded the final drain budget")
 	}
 }

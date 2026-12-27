@@ -51,16 +51,22 @@ func targetWithoutUserinfo(method, target string) string {
 	return target
 }
 
-// requestReadLogError avoids quoting an unparsed target. net/url can wrap
-// the input and net/http can include the entire malformed request line.
+// net/http can quote the request line. Even the inner error of a
+// *url.Error can quote part of the target, such as a port or escape.
 func requestReadLogError(err error) string {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		return "invalid request target"
 	}
-	message := err.Error()
-	if strings.Contains(message, "@") {
-		return "malformed request"
+	// readRequest marks all net/http parse errors as malformed. Keep
+	// our own framing diagnostics and transport errors separate.
+	if !errors.Is(err, errMalformedRequest) {
+		return err.Error()
 	}
-	return message
+	for _, reason := range []error{errBareRequestLF, errBareRequestCR, errConflictingRequestFraming, errHostField} {
+		if errors.Is(err, reason) {
+			return reason.Error()
+		}
+	}
+	return errMalformedRequest.Error()
 }

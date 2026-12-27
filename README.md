@@ -167,7 +167,8 @@ startup with status 1. Unknown flags or invalid flag syntax exit with status 2.
 The proxy accepts one empty line before a request and requires CRLF in
 request heads. The 1 MiB limit counts the request line, fields and final
 CRLF. A longer request line gets 414 and a longer head gets 431. A request
-with both `Transfer-Encoding` and `Content-Length` gets 400.
+with both `Transfer-Encoding` and `Content-Length` gets 400. An HTTP/1.0
+request with any `Transfer-Encoding` gets 400 and closes.
 
 HTTP/1.1 client connections can carry successive requests, including after
 responses with bodies. HTTP/1.0 connections close after each response.
@@ -358,6 +359,12 @@ that the client finished sending. A target waiting for that signal can
 stall until the idle limit. Ending the download ends the upload too. Data
 the target has yet to receive is lost and the client sees a normal end.
 
+If a TLS upstream closes TCP without sending `close_notify`, the proxy
+relays the bytes it has received and resets the client connection.
+This applies to tunnels and to HTTP responses whose body ends when the
+connection closes. The tunnel log gives `remote_aborted` as the reason.
+v1.3.11 reported a clean end in both cases.
+
 The default `-keepalive 30s` requests a probe on each TCP connection after
 30 seconds of silence, then every 30 seconds. Nine unanswered probes detect
 a dead peer in about five minutes where the OS supports these settings.
@@ -440,8 +447,13 @@ The proxy uses the service host to look up `[domain_realm]` without
 regard to case. An exact host takes precedence over the longest matching
 domain suffix. The login realm stays as given by `-realm`. The
 `clockskew` tolerance applies to new ticket start times and never
-extends a ticket's expiry. If the KDC accepted the password proof,
-rejecting the ticket locally for clock skew does not use up a password try.
+extends a ticket's expiry.
+
+If the KDC answers a password proof with error 37 (clock skew), the proof
+counts towards `-password-tries`. With the defaults, four such replies
+pause password logins for up to 17 minutes. Correcting the clock does
+not end the pause early. If the KDC accepts the proof and the proxy then
+rejects the ticket locally for clock skew, the proof costs no try.
 
 - Ensure `krb5.conf` is read-only and owned by root or the service account.
 - `KRB5_CONFIG` and `KRB5CCNAME` environment variables affect authentication
@@ -477,6 +489,10 @@ has no password proof. If challenged, the proxy reads the password again
 and sends one proof, even if the reply is lost. Each request that needs a
 ticket joins the current attempt or starts one. The attempt has 30 seconds
 in total and continues if a client leaves. No request means no KDC traffic.
+
+On macOS a stuck native GSS call blocks new logins until it returns.
+Requests waiting for that login get 503 at the 30-second deadline.
+This timeout does not count towards the circuit breaker.
 
 After three failed attempts (`-cb-threshold`), the breaker opens for 30
 seconds (`-cb-timeout`). The next attempt after that interval is a probe.
