@@ -79,7 +79,11 @@ func runBench(args []string) int {
 		return 2
 	}
 	scens := splitList(*scenarios)
-	for _, sc := range scens {
+	for i, sc := range scens {
+		if slices.Contains(scens[:i], sc) {
+			fmt.Fprintf(os.Stderr, "bench: duplicate scenario %q\n", sc)
+			return 2
+		}
 		if _, ok := map[string]bool{"S1": true, "S1max": true, "S1wrk": true, "S2": true, "S3": true, "S4": true, "S5": true, "S5burst": true, "S6": true, "S7": true, "S8": true}[sc]; !ok {
 			fmt.Fprintf(os.Stderr, "bench: unknown scenario %q\n", sc)
 			return 2
@@ -181,6 +185,7 @@ func runBench(args []string) int {
 		Root:        root,
 		WorkDir:     *out,
 		Quick:       *quick,
+		RTT:         *rtt,
 		Workload:    shape,
 		FixedRates:  map[string]float64{"S1": *rateS1, "S2": *rateS2},
 		Progress: func(msg string) {

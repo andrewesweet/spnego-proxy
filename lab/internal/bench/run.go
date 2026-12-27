@@ -11,12 +11,10 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
-	"github.com/andrewesweet/spnego-proxy/lab/internal/stats"
 )
 
 // scenarioMetrics are the metrics a contestant can win. Rows carry more, such
@@ -196,6 +194,11 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 		opts.WorkDir = dir
 	}
 	if err := os.MkdirAll(opts.WorkDir, 0o755); err != nil {
+		return nil, err
+	}
+	// Save the denominator before the first row. Even a truncated last
+	// block or a contestant with no surviving rows must stay in the report.
+	if err := writePlan(opts); err != nil {
 		return nil, err
 	}
 	rowsPath := filepath.Join(opts.WorkDir, "rows.jsonl")
@@ -415,7 +418,10 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	if r.win != nil {
 		winInfo.SamplerCPU, winInfo.SamplerWall = r.win.totalCPU()
 	}
-	comparison := compareRows(allRows, opts, names)
+	comparison, err := (&pool{rows: allRows, opts: opts}).compare()
+	if err != nil {
+		return nil, err
+	}
 	md := renderReport(opts, root, revision, versions, rates, capacities, allTrials, allRows, comparison, winInfo)
 	if err := os.WriteFile(reportPath, []byte(md), 0o644); err != nil {
 		return nil, err
@@ -537,54 +543,6 @@ func rowSummary(row Row) string {
 	}
 	parts = append(parts, fmt.Sprintf("up=%d/gen=%d", row.UpstreamCount, row.GeneratorCount))
 	return strings.Join(parts, " ")
-}
-
-func compareRows(rows []Row, opts Options, names []string) *stats.Comparison {
-	var samples []stats.Sample
-	for _, row := range rows {
-		if !row.Valid || row.Discarded {
-			continue
-		}
-		metrics := map[string]float64{}
-		for _, metric := range scenarioMetrics[row.Scenario] {
-			v, ok := row.Metrics[metric]
-			if !ok || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
-				continue
-			}
-			metrics[row.Scenario+"/"+metric] = v
-		}
-		if len(metrics) == 0 {
-			continue
-		}
-		samples = append(samples, stats.Sample{
-			Block:      strconv.Itoa(row.Block),
-			Contestant: row.Contestant,
-			Metrics:    metrics,
-		})
-	}
-	margins := map[string]float64{}
-	higher := map[string]bool{}
-	for sc, ms := range scenarioMetrics {
-		for _, m := range ms {
-			key := sc + "/" + m
-			margins[key] = metricMargin(m)
-			higher[key] = higherBetterMetric(m)
-		}
-	}
-	cmp, err := stats.Compare(samples, stats.Options{
-		Alpha:        0.05,
-		Resamples:    3000,
-		Seed:         1,
-		Margin:       0.10,
-		Margins:      margins,
-		HigherBetter: higher,
-		MinBlocks:    max(2, opts.Blocks), // a lost pair is never quietly dropped
-		Pairs:        opts.Pairs,
-	})
-	if err != nil {
-		return &stats.Comparison{Options: stats.Options{Margin: 0.10}}
-	}
-	return cmp
 }
 
 // ScenarioDefaults returns the headline metric names for a scenario.

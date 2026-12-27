@@ -41,8 +41,13 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 	fmt.Fprintf(&b, "- Git revision: `%s`\n", revision)
 	fmt.Fprintf(&b, "- Budget: %d vCPU per proxy; mask A = `%s`, mask B = `%s`; generator pinned %s; upstream pinned %s\n", opts.Budget, maskCPUs(opts.Budget, "A"), maskCPUs(opts.Budget, "B"), generatorCPUs(), upstreamCPUs())
 	fmt.Fprintf(&b, "- Blocks: %d; scenarios: %s; contestants: %s\n", opts.Blocks, strings.Join(opts.Scenarios, ", "), strings.Join(contestantNames(opts.Contestants), ", "))
-	fmt.Fprintf(&b, "- Order seed: %d\n", opts.OrderSeed)
+	if opts.OrderSeed != 0 {
+		fmt.Fprintf(&b, "- Order seed: %d\n", opts.OrderSeed)
+	}
 	for _, c := range opts.Contestants {
+		if c.Bin == "" {
+			continue
+		}
 		fmt.Fprintf(&b, "- Binary of %s: sha256 `%s`\n", c.Name, fileHash(c.Bin))
 	}
 	if opts.Workload.Name != "" {
@@ -166,10 +171,10 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 					metric := strings.TrimPrefix(res.Metric, sc+"/")
 					ratio := fmt.Sprintf("%.3f (%+.1f%%)", res.MedianRatio, stats.Percent(res.MedianRatio))
 					ci := fmt.Sprintf("[%.3f, %.3f]", res.CILow, res.CIHigh)
-					if res.Blocks < opts.Blocks {
+					if res.Blocks < res.Expected {
 						// An estimate from the pairs that are left could come from what was lost.
 						fmt.Fprintf(&b, "| %s | %s/%s | %d of %d | not measured | - | - | - | %.0f%% | %s | - |\n",
-							metric, res.Pair[0], res.Pair[1], res.Blocks, opts.Blocks, res.Margin*100, res.Verdict)
+							metric, res.Pair[0], res.Pair[1], res.Blocks, res.Expected, res.Margin*100, res.Verdict)
 						continue
 					}
 					winner := "-"
@@ -184,6 +189,7 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 		}
 	}
 
+	renderLosses(&b, cmp)
 	fmt.Fprintf(&b, "## Validation\n\n")
 	validCount := len(rows) - countInvalid(rows)
 	discardCount := 0
@@ -400,4 +406,26 @@ func filepathBase(p string) string {
 
 func nowUTC() string {
 	return time.Now().UTC().Format(time.RFC3339)
+}
+
+// The raw rows and descriptive medians retain a surviving partner. None of
+// these incomplete comparisons contributes an estimate to the paired table.
+func renderLosses(b *strings.Builder, cmp *stats.Comparison) {
+	if cmp == nil {
+		return
+	}
+	first := true
+	for _, r := range cmp.Results {
+		if len(r.Missing) == 0 {
+			continue
+		}
+		if first {
+			b.WriteString("## Missing pairs\n\nEach entry gives the block and the missing side. Valid partners remain in the descriptive medians. An incomplete metric proves neither gain nor no harm. Its place in the Holm family, if named, counts at p = 1.\n\n")
+			first = false
+		}
+		fmt.Fprintf(b, "- %s %s/%s lost %s\n", r.Metric, r.Pair[0], r.Pair[1], strings.Join(r.Missing, ", "))
+	}
+	if !first {
+		b.WriteString("\n")
+	}
 }
