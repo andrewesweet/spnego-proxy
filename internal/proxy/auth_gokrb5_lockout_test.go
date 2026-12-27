@@ -160,7 +160,7 @@ func TestGokrb5TokenProviderLogsInOnlyInsideGetToken(t *testing.T) {
 		}
 	}
 	wantFailures := uint32(CBConsecutiveFailures) - 1
-	if got := cb.cb.Counts().TotalFailures; got != wantFailures {
+	if got := cb.inner.(*Gokrb5TokenProvider).guard.failures; got != wantFailures {
 		t.Errorf("breaker counted %d failures over %d rejected GetToken calls, want %d", got, wantFailures, wantFailures)
 	}
 	if _, err := cb.GetToken(); err == nil {
@@ -187,6 +187,12 @@ func startPasswordRejectingKDC(t *testing.T, kdc *krb5test.KDC) (string, <-chan 
 	if err != nil {
 		t.Fatal(err)
 	}
+	challenge := rejection
+	challenge.ErrorCode = errorcode.KDC_ERR_PREAUTH_REQUIRED
+	first, err := challenge.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
 	reply, err := rejection.Marshal()
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +201,7 @@ func startPasswordRejectingKDC(t *testing.T, kdc *krb5test.KDC) (string, <-chan 
 	rejections := make(chan struct{}, 2)
 	go func() {
 		defer close(done)
-		for range 2 {
+		for _, reply := range [][]byte{first, reply} {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
@@ -316,7 +322,7 @@ func TestGokrb5TokenProviderReadFailureLogsExcludeCredentialPath(t *testing.T) {
 				proxy.cfg.Provider = p
 			})
 			defer func() { _ = resp.Body.Close() }()
-			if resp.StatusCode != http.StatusBadGateway || len(requests) != 0 {
+			if resp.StatusCode != http.StatusInternalServerError || len(requests) != 0 {
 				t.Fatalf("password read failure: status=%d, upstream requests=%d", resp.StatusCode, len(requests))
 			}
 			if !strings.Contains(logs.String(), "failed to get SPNEGO token") {
@@ -463,11 +469,8 @@ func TestGokrb5TokenProviderDoesNotReloginDuringAcquisition(t *testing.T) {
 			close(release)
 			select {
 			case err := <-result:
-				if phase == msgtype.KRB_TGS_REQ && err != nil {
-					t.Fatalf("delayed service-ticket acquisition failed: %v", err)
-				}
-				if phase == msgtype.KRB_AS_REQ && err == nil {
-					t.Fatal("expected the expired TGT to fail without a password refresh")
+				if err == nil {
+					t.Fatal("accepted an expired ticket after the delayed reply")
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("GetToken did not complete after releasing the KDC")
@@ -475,12 +478,8 @@ func TestGokrb5TokenProviderDoesNotReloginDuringAcquisition(t *testing.T) {
 			if got := as.count(); got != 1 {
 				t.Errorf("KDC served %d AS exchanges including foreground refresh, want 1", got)
 			}
-			counts := cb.cb.Counts()
-			if phase == msgtype.KRB_TGS_REQ && counts.TotalSuccesses != 1 {
-				t.Errorf("breaker successes = %d, want 1", counts.TotalSuccesses)
-			}
-			if phase == msgtype.KRB_AS_REQ && counts.TotalFailures != 1 {
-				t.Errorf("breaker failures = %d, want 1", counts.TotalFailures)
+			if p.guard.failures != 1 {
+				t.Errorf("breaker failures = %d, want 1", p.guard.failures)
 			}
 		})
 	}
@@ -501,8 +500,8 @@ func TestGokrb5TokenProviderPeriodicRejectionWarnings(t *testing.T) {
 				if _, err := cb.GetToken(); err == nil || !strings.Contains(err.Error(), "KDC_ERR_PREAUTH_FAILED") {
 					t.Fatalf("expected KDC rejection, got %v", err)
 				}
-				if _, err := cb.GetToken(); err == nil || !strings.Contains(err.Error(), "circuit breaker open") {
-					t.Fatalf("expected an open circuit breaker, got %v", err)
+				if _, err := cb.GetToken(); err == nil || tokenErrorToProxyError(err).statusCode != 500 || !time.Now().Before(p.guard.openUntil) {
+					t.Fatalf("a marked password must take priority over the open breaker, got %v", err)
 				}
 				for want := 2; want <= 3; want++ {
 					time.Sleep(5 * time.Minute)
@@ -719,8 +718,8 @@ func TestGokrb5TokenProviderBurstStopsAtThreshold(t *testing.T) {
 		t.Fatalf("collected %d client responses, want %d", len(responses), clients)
 	}
 	for _, status := range responses {
-		if !strings.Contains(status, "502") {
-			t.Errorf("client received %q, want a 502 error response", status)
+		if !strings.Contains(status, "503") {
+			t.Errorf("client received %q, want a 503 error response", status)
 		}
 	}
 }

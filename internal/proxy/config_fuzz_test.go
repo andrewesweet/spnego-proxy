@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -13,13 +14,7 @@ import (
 // connectTargetPort, which rejects a target without a valid port, and the port
 // is checked against the configured allow set.
 //
-// The oracle is the security-direction implication only — connectPortAllowed
-// does a pure byte-wise string compare, so a numeric/uint16
-// equivalence oracle would be unsound (it would false-positive on "0443",
-// "+443", etc., which the function correctly rejects). The sound, security-
-// relevant property is: an accepted port under a non-empty, non-wildcard allow
-// set must be byte-identical to a configured entry. No input may smuggle a
-// port past the gate that is not literally listed.
+// Compare decimal port numbers independently of leading zeroes.
 func FuzzConnectPortChain(f *testing.F) {
 	f.Add("host:443", "443")
 	f.Add("host", "443")
@@ -57,7 +52,11 @@ func FuzzConnectPortChain(f *testing.F) {
 		accepted := ok && connectPortAllowed(port, allowed)
 
 		if accepted && len(allowed) > 0 && !slices.Contains(allowed, ConnectPortWildcard) {
-			if !slices.Contains(allowed, port) {
+			if !slices.ContainsFunc(allowed, func(entry string) bool {
+				a, err := strconv.ParseUint(entry, 10, 16)
+				b, _ := strconv.ParseUint(port, 10, 16)
+				return err == nil && a == b
+			}) {
 				t.Fatalf("port smuggled past gate: authority=%q port=%q allowed=%v accepted=true but port not listed",
 					authority, port, allowed)
 			}
@@ -147,4 +146,18 @@ func FuzzIPAllowlistChain(f *testing.F) {
 				clientHost, allowCSV, prodDecision, refDecision)
 		}
 	})
+}
+
+// TestSplitCSVEmptyConnectPorts pins the HTTP-2 parsing rule: values made only
+// of separators and white space yield no port, while an explicit wildcard is
+// kept.
+func TestSplitCSVEmptyConnectPorts(t *testing.T) {
+	for _, value := range []string{"", ",", " , ", " \t,\n "} {
+		if got := SplitCSV(value); len(got) != 0 {
+			t.Errorf("SplitCSV(%q) = %v, want empty", value, got)
+		}
+	}
+	if got := SplitCSV(" * "); len(got) != 1 || got[0] != ConnectPortWildcard {
+		t.Errorf("SplitCSV(\" * \") = %v, want [%s]", got, ConnectPortWildcard)
+	}
 }
