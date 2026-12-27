@@ -237,3 +237,25 @@ func TestPasswordPipeBetweenWrites(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+func TestPasswordPauseWithoutTicket(t *testing.T) {
+	for _, blocked := range []bool{true, false} {
+		file := t.TempDir() + "/password"
+		want := 503
+		if blocked {
+			holdPasswordRead(t, file)
+			want = 500
+		} else {
+			file = writePasswordFile(t, "available", 0o600)
+		}
+		p := &Gokrb5TokenProvider{passwordFile: file}
+		p.guard.limit, p.guard.proofs = 1, 1
+		p.guard.clearProofs = time.Now().Add(time.Minute)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		_, err := p.grant(ctx, nil)
+		cancel()
+		_ = p.Close()
+		if err == nil || errors.Is(err, context.DeadlineExceeded) || tokenErrorToProxyError(err).statusCode != want {
+			t.Fatalf("blocked=%t, want prompt %d, got %v", blocked, want, err)
+		}
+	}
+}

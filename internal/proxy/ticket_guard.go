@@ -331,13 +331,14 @@ func (p *Gokrb5TokenProvider) passwordFor(ctx context.Context, a *ticketAttempt)
 func (p *Gokrb5TokenProvider) admit(ctx context.Context, a *ticketAttempt) error {
 	p.mu.Lock()
 	now := time.Now()
-	if now.Before(p.guard.openUntil) {
-		if a.tgt != nil || !p.passwordRejected {
+	open := now.Before(p.guard.openUntil)
+	if open || a.spent && a.tgt == nil {
+		if open && (a.tgt != nil || !p.passwordRejected) {
 			defer p.mu.Unlock()
 			return p.refusal(now, false, nil)
 		}
-		// A marked value has priority over the breaker. Only an
-		// immediately available correction can change the refusal.
+		// Login is already blocked. A missing or rejected password
+		// takes precedence, but only check a readily available value.
 		p.mu.Unlock()
 		quick, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
 		defer cancel()
