@@ -32,11 +32,15 @@ func TestSignalDuringStartDrains(t *testing.T) {
 	}
 	defer func() { _ = logs.Close() }()
 	defer func() { _ = stderr.Close() }()
-	if err := stderr.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := stderr.Write(make([]byte, 1<<20)); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("filling the pipe: %v, want a timeout", err)
+	// A write that starts after its deadline writes nothing. One that starts in
+	// time ends only when the pipe is full.
+	for n := 0; n == 0; {
+		if err := stderr.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if n, err = stderr.Write(make([]byte, 1<<20)); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("filling the pipe: %v, want a timeout", err)
+		}
 	}
 
 	free, err := net.Listen("tcp", "127.0.0.1:0")
