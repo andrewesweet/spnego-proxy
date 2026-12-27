@@ -63,11 +63,16 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Watch for signals before anyone can see the listener. Until then a signal
+	// ends the process at once, without a drain.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	l, err := listen(c.Addr)
 	if err != nil {
 		slog.Error("failed to listen", "error", err, "addr", c.Addr)
 		os.Exit(1)
 	}
+	defer stop()
+
 	pseudonym := proxy.GenerateViaPseudonym()
 	cfg := buildConfig(c, provider, pseudonym)
 
@@ -76,9 +81,6 @@ func main() {
 		logArgs = append(logArgs, "max_conns", c.MaxConns)
 	}
 	slog.Info("listening", logArgs...)
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	serve(ctx, l, cfg, c.DrainTimeout)
 }
