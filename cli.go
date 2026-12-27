@@ -4,7 +4,6 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
-	"net"
 	"os"
 	"time"
 
@@ -219,7 +218,7 @@ func buildConfig(c *cliConfig, provider proxy.TokenProvider, pseudonym string) p
 		Enabled:            c.UpstreamTLS,
 		CAFile:             c.UpstreamCA,
 		InsecureSkipVerify: c.UpstreamTLSInsecure,
-		Dialer:             &net.Dialer{Timeout: c.DialTimeout},
+		Dialer:             proxy.NewTCPDialer(c.DialTimeout),
 	}
 	if err := upstreamTLSCfg.BuildTLSConfig(); err != nil {
 		slog.Error("failed to build upstream TLS config", "error", err)
