@@ -238,8 +238,9 @@ A path may start with `//` and contain `@`.
 
 Path and query reach the next server octet for octet, for every method
 except CONNECT. This includes a lone percent sign, characters outside
-RFC 3986 such as `|`, octets above 0x7F, dot segments and a `#`. The
-proxy adds only the `/` of an empty path, except for OPTIONS. This
+RFC 3986 such as `|`, octets above 0x7F, dot segments and a `#`. An
+empty path becomes `/`. For OPTIONS it stays empty towards the upstream
+proxy, and a direct target gets `*` if there is no query. Serving such octets
 departs from RFC 9112 §3.2, which advises to refuse invalid targets.
 Control characters, DEL and spaces get 400. So does a `#` directly after the host.
 

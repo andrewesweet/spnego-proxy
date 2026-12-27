@@ -112,9 +112,7 @@ func TestInvalidTargetOctets(t *testing.T) {
 		"http://HOST#f", "http://HOST#f/", "http://HOST#@other.example/", "http://marker#x@HOST/", "http://marker%zz@HOST/",
 		"http://HOST\x80/", "http://HOST|/", "http://HOST\\@other.example/", "http?x://HOST/", "*", "a%")
 	server, heads := startAnsweringServer(t, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-	forEachRoute(t, server, func(t *testing.T, client net.Conn, _ bool) {
-		logs := captureSlog(t)
-		addr := client.RemoteAddr().String()
+	check := func(t *testing.T, addr string) {
 		for _, target := range targets {
 			client := dialRawClient(t, addr)
 			line := "GET " + strings.Replace(target, "HOST", server, 1) + " HTTP/1.1" + crlf
@@ -132,6 +130,12 @@ func TestInvalidTargetOctets(t *testing.T) {
 				t.Errorf("%q: the server got %q", line, <-heads)
 			}
 		}
+	}
+	forEachRoute(t, server, func(t *testing.T, client net.Conn, _ bool) {
+		addr := client.RemoteAddr().String()
+		check(t, addr)
+		logs := captureSlog(t) // debug logging turns the short way off
+		check(t, addr)
 		if strings.Contains(logs.String(), "marker") {
 			t.Error("a malformed target is in the log")
 		}
@@ -148,8 +152,8 @@ func FuzzPathOctets(f *testing.F) {
 	f.Add("/a\tb", true, false)
 	f.Add("/a\x7f", false, true)
 	f.Fuzz(func(t *testing.T, path string, absolute, toProxy bool) {
-		if strings.ContainsAny(path, " \n") {
-			return // another request line
+		if strings.ContainsAny(path, " \n") || len(path) > maxRequestHead/2 {
+			return // another request line, or one that is too long
 		}
 		path = "/" + path
 		prefix, want := "", path

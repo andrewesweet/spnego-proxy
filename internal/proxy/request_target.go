@@ -117,8 +117,8 @@ func (w *targetWriter) Write(p []byte) (int, error) {
 	out := append((*buf)[:0], p[:at]...)
 	out = append(out, w.path...)
 	out = append(out, p[at+1:]...)
-	if n, err := w.conn.Write(out); err != nil {
-		return min(n, len(p)), err
+	if _, err := w.conn.Write(out); err != nil {
+		return 0, err // the count would be about other bytes than p
 	}
 	return len(p), nil
 }
