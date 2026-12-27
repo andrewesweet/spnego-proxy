@@ -1,5 +1,23 @@
 namespace proxy
 
+test "zero disables the dial deadline in the resolver and the event loop" {
+    provide { std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
+        for limit in ["0", "2s"] {
+            let opts = Options.parse(["-dial-timeout", limit.clone()])?
+            assert opts.problem() is .None
+            let cfg = build_config(opts)?
+            let r = new_rig()?
+            r.hub.config.dial_timeout = cfg.dial_timeout
+            r.l.slots[0].session.phase = .Dial
+            r.l.dial(r.hub, 0, "up.example:3128", SECOND)
+            let expected = if limit == "0" { NEVER } else { 3 * SECOND }
+            assert r.hub.upstream_names.try_recv() is .Ok(ask) && ask.due == expected
+            assert r.l.due_of(r.hub, 0) == expected
+            r.end()
+        }
+    }
+}
+
 test "a stalled address leaves time for fallback on a short dial" {
     let due = SECOND
     let after_lookup = SECOND / 4

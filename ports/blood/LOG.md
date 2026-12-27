@@ -397,3 +397,88 @@ After merging `8ba2982` I reran FEAT-RULE-50 to 59 with `LAB_NET` unset.
 All ten passed, including the two new FEAT-RULE-57 cases with both
 address families ready on the direct and upstream routes. The dialler
 tries one address at a time. No port change was needed.
+
+## TUNNEL-4 and zero durations, 27 December 2026
+
+The old test required the proxy to discard a field on an upstream 2xx
+to CONNECT. Three new tests failed before the change. The output lost
+end-to-end fields, joined the Via lines and supplied no Date.
+In the session test the proxy counted 47 bytes of response head instead
+of 96. This count separates the response from the tunnel payload.
+
+The proxy now uses the ordinary response filter. It keeps field lines
+in order, including repeated Via lines, and copies the bytes after the
+colon without decoding them. The tests cover a non-UTF-8 byte, a banner
+in the same read, mixed line endings, two Connection lines, proxy
+authentication fields and misleading framing. The proxy keeps a received
+Date or supplies the time of receipt after filtering. Its own Via comes
+last. The direct answer is unchanged.
+
+Each zero flag went through the command-line parser. Zero removed the
+read, response, CONNECT setup and idle deadlines one at a time. The
+idle check included a blocked write. With a zero dial timeout both the
+resolver request and event loop had no deadline. With two seconds both
+had the same deadline. On a direct tunnel, strace saw the proxy enable
+SO_KEEPALIVE on two descriptors at 30s and none at zero.
+
+With the lab at `f6ed61a` and `LAB_NET` unset, `lab check` passed. All
+234 wire demands and all 17 Linux native checks passed. FEAT-AUTH-10
+needs macOS. These results precede the new v2.3.3 cases. No new FFI
+calls, C or unsafe code. No performance work.
+
+## BREAKER-16 and a 407 on a reused connection, 27 December 2026
+
+The session reported a 407 on every upstream GET to the token task.
+On a reused connection the ticket generation could still match even
+though that GET sent no token. The new two-GET test failed after
+checking the tokenless head and the correct 502. It caught the unexpected
+report. Each request now records whether its writer included a token.
+The session reports a 407 on a plain request only if it sent a token.
+A separate test checks that CONNECT still retries once with a new token.
+
+I compared `a5e2d32` and the repair with a disposable MIT KDC. After a
+200 I sent a second GET and answered it with 407. The counts below
+start after the 200 and end at proxy exit. All six runs gave 502 and
+sent no further AS request.
+
+| Second GET | Token | TGS requests before | TGS requests after |
+| --- | --- | ---: | ---: |
+| Same upstream connection | No | 1 | 0 |
+| Same client after the upstream closed | Yes | 1 | 1 |
+| New client and upstream connection | Yes | 1 | 1 |
+
+At `f6ed61a` the port checks, all 234 wire demands and all 17 Linux
+native checks passed. FEAT-RULE-36 covered refresh on a challenged
+POST and the CONNECT retry. The new tokenless case was not yet in
+the lab. No new FFI calls, C or unsafe code.
+
+## A bad response body before the first write, 27 December 2026
+
+The session treated a queued final head as sent. A bare LF in the first
+chunk size made it close before the client got a single byte. Two new
+tests failed. One expected a 502. The other expected an earlier reply
+and a 103 to survive ahead of that 502.
+
+The session now records the byte offset where the final response starts.
+Until a write passes that offset, it can discard just that response and
+give 502 with `error=http_protocol_error`. HTTP-14 decides reuse from the
+request. Once even one final byte has gone out, the session still cuts
+the response without a last chunk. CONNECT refusals still follow TUNNEL-9.
+
+Session tests cover both routes and HTTP/1.0 and HTTP/1.1. They check a
+bare LF after a chunk size or the last chunk size, with and without an
+extension, and after chunk data. They also check a non-hex size, early EOF
+with chunks or Content-Length. A separate HTTP/1.1 test sends a bad
+trailer after a 103 and a partly written earlier response.
+
+On loopback in a private network namespace, all 24 replies with the head
+and malformed chunks in one write gave 502 with `http_protocol_error`.
+When the client read the 200 head first, all 28 replies, including four
+early ends, stopped without another status or a last chunk. All 14
+HTTP/1.0 connections in that group reset.
+
+With contract v2.3.3 (`59dd4c1`) and `LAB_NET` unset, the port checks,
+234 wire demands and 17 Linux native checks passed. This includes both
+new CONNECT agreements and the zero read and dial cases. FEAT-AUTH-10
+needs macOS. The v2.3.4 cases were not in this run. No new FFI calls,
+C or unsafe code. No performance work.

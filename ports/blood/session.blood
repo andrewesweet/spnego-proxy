@@ -140,6 +140,7 @@ struct Request {
     head: Head
     target: Target
     framing: Framing
+    sent_token: bool = false
 }
 
 /// The request target for a log, without any user name and password.
@@ -172,6 +173,8 @@ pub struct Session {
     upload: Body
     download: Body
     answered: bool = false
+    /// Bytes sent or queued before this final response, including interim replies.
+    final_start: u64 = 0
     /// The server has asked for the body with a 100 response.
     invited: bool = false
     keep: bool = false
@@ -780,7 +783,7 @@ fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, st
             attr("upstream_addr", if s.direct { s.bound } else { cfg.upstream })
         ])
     }
-    write_request(r.head, r.target, how, mut s.server.tx)
+    r.sent_token = write_request(r.head, r.target, how, mut s.server.tx)
     s.request = .Some(r)
     s.response = .None
     s.answered = false
@@ -806,7 +809,7 @@ fn Session.on_exchange(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
         // The client left in the middle of its request.
         if !s.upload.done && s.client.eof && s.client.rx.is_empty() { return .Ask(.Close { reset: false }) }
     }
-    if s.answered { s.relay_body(now) } else { s.read_answer(cfg, stopping, now) }
+    if s.answered { s.relay_body(cfg, now) } else { s.read_answer(cfg, stopping, now) }
 }
 
 /// Reads one interim or final response head from the server.
@@ -853,20 +856,20 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
         return .Again
     }
     if head.status == 407 && !s.direct {
-        if !s.retrying {
-            if connect {
-                s.retire_server()
-                s.retrying = true
-                s.phase = .Token
-                return .Ask(.Token)
-            }
-            let _ = s.bad_response(.UpstreamRejectedAuth, "upstream answered 407", cfg, now)
-            return .Ask(.Report)
+        if connect && !s.retrying {
+            s.retire_server()
+            s.retrying = true
+            s.phase = .Token
+            return .Ask(.Token)
         }
-        return s.bad_response(.UpstreamRejectedAuth, "upstream answered 407", cfg, now)
+        // A 407 on a reused connection says nothing about the previous token.
+        // Decide before the refusal clears the request.
+        let report = !connect && s.request is .Some(r) && r.sent_token
+        let refused = s.bad_response(.UpstreamRejectedAuth, "upstream answered 407", cfg, now)
+        return if report { .Ask(.Report) } else { refused }
     }
     if connect && head.status >= 200 && head.status < 300 {
-        write_tunnel_open(head, cfg.pseudonym, mut s.client.tx)
+        write_tunnel_open(head, cfg.pseudonym, std.sys.Clock.wall(), mut s.client.tx)
         if !s.direct { s.bound = cfg.upstream.clone() }
         Log.event(.Debug, "CONNECT tunnel established", [attr("client_addr", s.peer), attr("upstream_addr", cfg.upstream)])
         s.commit(now)
@@ -885,6 +888,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
         pseudonym: cfg.pseudonym.clone(), framing, to_head: s.to_head, rechunk: minor == 1, close: !s.keep
         received: .Some(std.sys.Clock.wall())
     }
+    s.final_start = s.client.passed + s.client.waiting()
     write_response(head, how, mut s.client.tx)
     s.download = Body.new(framing, minor == 1)
     s.response = .Some(head)
@@ -908,10 +912,23 @@ fn Session.bad_response(mut s: Session, reply: Reply, why: str, cfg: Config, now
     .Again
 }
 
-fn Session.relay_body(mut s: Session, now: u64) -> Turn {
+/// A CONNECT refusal is settled by its head (TUNNEL-9). For ordinary HTTP
+/// we can replace a queued response up to the first write of its status.
+fn Session.bad_body(mut s: Session, cfg: Config, now: u64) -> Turn needs { Log } {
+    if s.client.passed > s.final_start || s.is_connect() { return .Ask(s.cut_short()) }
+    // The buffer may have dropped a sent prefix since we queued the head.
+    let earlier = s.final_start - s.client.passed
+    s.client.tx.truncate(s.client.sent + earlier)
+    s.answered = false
+    // The discarded response's Connection field no longer governs reuse.
+    s.keep = s.request is .Some(r) && !r.head.wants_close()
+    s.bad_response(.UnparseableResponse, "malformed or incomplete response body", cfg, now)
+}
+
+fn Session.relay_body(mut s: Session, cfg: Config, now: u64) -> Turn needs { Log } {
     if !s.download.done {
         if !s.server.rx.is_empty() && s.client.has_room() {
-            let taken = s.download.relay(s.server.rx.view_of(), mut s.client.tx) catch { BadBody {} => return .Ask(s.cut_short()) }
+            let taken = s.download.relay(s.server.rx.view_of(), mut s.client.tx) catch { BadBody {} => return s.bad_body(cfg, now) }
             s.server.rx.consume(taken)
             if s.download.done && s.download.framing is .Chunked && s.download.rechunk {
                 s.client.tx.push_str("0\r\n")
@@ -919,13 +936,13 @@ fn Session.relay_body(mut s: Session, now: u64) -> Turn {
                     .Some(h) => (try write_trailers(h, s.download.trailer_bytes(), mut s.client.tx)).is_ok(),
                     .None => true,
                 }
-                if !ok { return .Ask(s.cut_short()) }
+                if !ok { return s.bad_body(cfg, now) }
                 s.client.tx.push_str("\r\n")
             }
         }
         if !s.download.done {
             if !s.server.rx.is_empty() || !(s.server.eof || s.server.broken) { return .Wait }
-            if s.server.broken || !s.download.may_end() { return .Ask(s.cut_short()) }
+            if s.server.broken || !s.download.may_end() { return s.bad_body(cfg, now) }
         }
     }
     if !s.keep { s.begin_closing(now) } else { s.next_request(now) }

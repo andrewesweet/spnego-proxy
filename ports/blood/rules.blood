@@ -145,7 +145,8 @@ fn is_listed(h: Head, f: Field, names: Vec<str>) -> bool {
 
 /// The fields that never go on as they came, in either direction: those of one
 /// hop, and those that the proxy writes itself.
-const OWN: u32 = CONNECTION | KEEP_ALIVE | PROXY_CONNECTION | TE | TRAILER | UPGRADE | TRANSFER_ENCODING | CONTENT_LENGTH | VIA
+const HOP_AND_FRAMING: u32 = CONNECTION | KEEP_ALIVE | PROXY_CONNECTION | TE | TRAILER | UPGRADE | TRANSFER_ENCODING | CONTENT_LENGTH
+const OWN: u32 = HOP_AND_FRAMING | VIA
 
 fn push_field(h: Head, f: Field, mut out: std.bytes.Bytes) {
     out.push_bytes(h.bytes(f.name))
@@ -175,6 +176,10 @@ fn push_received(h: Head, name: str, listed: Vec<str>, mut out: std.bytes.Bytes)
 fn push_via(h: Head, pseudonym: str, listed: Vec<str>, mut out: std.bytes.Bytes) {
     out.push_str("Via: ")
     if h.has(VIA) { push_received(h, "Via", listed, mut out) }
+    push_own_via(h, pseudonym, mut out)
+}
+
+fn push_own_via(h: Head, pseudonym: str, mut out: std.bytes.Bytes) {
     out.push_str(if h.minor == 0 { "1.0 " } else { "1.1 " })
     out.push_str(pseudonym)
     out.push_str("\r\n")
@@ -202,7 +207,8 @@ pub struct Onward {
 
 /// Appends the head of the request to forward. Everything that belongs to the
 /// client's own hop is left out, and the message framing is written afresh.
-pub fn write_request(h: Head, t: Target, how: Onward, mut out: std.bytes.Bytes) {
+/// Returns whether this head carried a token for the upstream proxy.
+pub fn write_request(h: Head, t: Target, how: Onward, mut out: std.bytes.Bytes) -> bool {
     let listed = listed_names(h)
     out.push_bytes(h.bytes(h.first))
     out.push_byte(' ')
@@ -229,10 +235,12 @@ pub fn write_request(h: Head, t: Target, how: Onward, mut out: std.bytes.Bytes) 
         push_joined(h, "X-Forwarded-For", ours, listed, mut out)
         out.push_str("X-Forwarded-Proto: http\r\nX-Forwarded-Host: ${t.host}\r\n")
     }
-    if !how.token.is_empty() { out.push_str("Proxy-Authorization: Negotiate ${how.token}\r\n") }
+    let sent_token = !how.token.is_empty()
+    if sent_token { out.push_str("Proxy-Authorization: Negotiate ${how.token}\r\n") }
     if t.form != .Authority { push_framing(h, how.framing, mut out) }
     if how.close && t.form != .Authority { out.push_str("Connection: close\r\n") }
     out.push_str("\r\n")
+    sent_token
 }
 
 fn push_target(h: Head, t: Target, direct: bool, mut out: std.bytes.Bytes) {
@@ -363,11 +371,24 @@ pub fn write_interim(h: Head, pseudonym: str, received: std.time.Timestamp, mut 
     out.push_str("\r\n")
 }
 
-/// Appends the answer that opens a tunnel: a status line and Via, and nothing
-/// that could be taken for a message body.
-pub fn write_tunnel_open(h: Head, pseudonym: str, mut out: std.bytes.Bytes) {
+/// Forward the agreement without framing. The next byte belongs to the tunnel.
+pub fn write_tunnel_open(h: Head, pseudonym: str, received: std.time.Timestamp, mut out: std.bytes.Bytes) {
     if h.status == 200 { out.push_str("HTTP/1.1 200 OK\r\n") } else { push_status(h, mut out) }
-    push_via(h, pseudonym, listed_names(h), mut out)
+    let listed = listed_names(h)
+    for f in h.fields {
+        if !keep_response_field(h, f, listed) { continue }
+        // Keep even repeated Via lines in place. Preserve the bytes after the
+        // colon, but remove whitespace before it and always end with CRLF.
+        let start = (f.name.off + f.name.len).to_u64()
+        let colon = std.bytes.find_byte(h.raw.view_of(), start, f.value.off.to_u64(), ':')
+        let (end, _) = line_at(h.raw.view_of(), colon)
+        out.push_bytes(h.bytes(f.name))
+        out.push_bytes(h.raw.view_range(colon, end))
+        out.push_str("\r\n")
+    }
+    push_date(h, listed, received, mut out)
+    out.push_str("Via: ")
+    push_own_via(h, pseudonym, mut out)
     out.push_str("\r\n")
 }
 
@@ -384,10 +405,14 @@ fn push_status(h: Head, mut out: std.bytes.Bytes) {
     out.push_str("\r\n")
 }
 
+fn keep_response_field(h: Head, f: Field, listed: Vec<str>) -> bool {
+    f.known & (HOP_AND_FRAMING | PROXY_AUTHENTICATE) == 0 &&
+        !h.named(f, "proxy-authentication-info") && !is_listed(h, f, listed)
+}
+
 fn push_response_fields(h: Head, listed: Vec<str>, mut out: std.bytes.Bytes) {
     for f in h.fields {
-        if h.named(f, "proxy-authentication-info") || f.known & (OWN | PROXY_AUTHENTICATE) != 0 { continue }
-        if !is_listed(h, f, listed) { push_field(h, f, mut out) }
+        if f.known != VIA && keep_response_field(h, f, listed) { push_field(h, f, mut out) }
     }
 }
 

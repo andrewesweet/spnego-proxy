@@ -19,6 +19,7 @@ fn client_says(text: str) -> Session {
 /// Takes what a connection was given to send, as the event loop does.
 fn drain(mut w: Wire) -> str {
     let out = std.text.from_utf8_lossy(w.tx.view_range(w.sent, w.tx.len()))
+    w.passed += w.tx.len() - w.sent
     w.sent = w.tx.len()
     w.forget_sent()
     if w.finish { w.fin = true }
@@ -175,6 +176,36 @@ fn open_tunnel() -> Session {
     s.bound = "a.example:443"
     s.phase = .Tunnel
     s
+}
+
+test "zero disables each request, response, setup and tunnel deadline" {
+    provide { std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, OpenSsl, Log.Live(false) } {
+        for flag in ["-read-timeout", "-response-timeout", "-tunnel-setup-timeout", "-idle-timeout"] {
+            let opts = Options.parse(["-proxy", "up.example:3128", flag.clone(), "0"])?
+            assert opts.problem() is .None
+            let cfg = build_config(opts)?
+            let partial = client_says("GET /")
+            assert partial.drive(cfg, false, 0) is .Nothing
+            assert partial.deadline(cfg).is_none() == (flag == "-read-timeout")
+
+            let response = client_says(GET_ONE)
+            forward(mut response, cfg)
+            let _ = drain(mut response.server)
+            assert response.deadline(cfg).is_none() == (flag == "-response-timeout")
+
+            let setup = client_says("CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n")
+            assert setup.drive(cfg, false, 0) is .Token
+            assert setup.deadline(cfg).is_none() == (flag == "-tunnel-setup-timeout")
+
+            let tunnel = open_tunnel()
+            assert tunnel.deadline(cfg).is_none() == (flag == "-idle-timeout")
+            tunnel.server.tx.push_str("blocked")
+            tunnel.wrote(Taken { client: false, server: false }, 0)
+            assert tunnel.server.stuck_since.is_some()
+            tunnel.progress(SECOND)
+            assert tunnel.deadline(cfg).is_none() == (flag == "-idle-timeout")
+        }
+    }
 }
 
 test "a tunnel without an idle timeout sets no timer and survives any pause" {
@@ -570,6 +601,96 @@ test "a response without a body ends after its head and the next one follows" {
     }
 }
 
+const CHUNKED_OK: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+test "a bad body gives 502 until the first final byte and a visible cut afterwards" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cases: Vec<(str, str, bool)> = [
+            (CHUNKED_OK, "3\none\r\n0\r\n\r\n", false),
+            (CHUNKED_OK, "3;x=y\none\r\n0\r\n\r\n", false),
+            (CHUNKED_OK, "zz\r\n", false),
+            (CHUNKED_OK, "3\r\none\n0\r\n\r\n", false),
+            (CHUNKED_OK, "3\r\none\r\n0\n\r\n", false),
+            (CHUNKED_OK, "3\r\none\r\n0;x=y\n\r\n", false),
+            (CHUNKED_OK, "3\r\non", true),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n", "on", true),
+        ]
+        for route in ["", "*"] {
+            let cfg = test_config(route)
+            for minor in ["0", "1"] {
+                for (head, body, eof) in cases {
+                    for started in [false, true] {
+                        let s = client_says("GET http://a.example/ HTTP/1.$minor\r\nHost: a.example\r\n\r\n")
+                        if route.is_empty() { forward(mut s, cfg) } else {
+                            assert s.drive(cfg, false, 0) is .Dial(_)
+                            connect_server(mut s, cfg)
+                        }
+                        let _ = drain(mut s.server)
+                        s.server.rx.push_str(head)
+                        if started {
+                            assert s.drive(cfg, false, 0) is .Nothing
+                            assert drain(mut s.client).starts_with("HTTP/1.1 200 ")
+                        }
+                        s.server.rx.push_str(body)
+                        s.server.eof = eof
+                        let need = s.drive(cfg, false, 1)
+                        if started {
+                            assert need is .Close(reset) && reset == (minor == "0")
+                            let tail = drain(mut s.client)
+                            assert !tail.contains("HTTP/") && !tail.contains("0\r\n\r\n")
+                        } else {
+                            let expected = std.bytes.Bytes.new()
+                            Reply.UnparseableResponse.answer(Answer { to_head: false, close: minor == "0", direct: route == "*" }, mut expected)
+                            assert s.client.tx.view_of() == expected.view_of()
+                            assert need is .Nothing && !s.server.is_open()
+                            assert (s.phase is .Head) == (minor == "1")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a bad body cannot replace even one byte of the final status" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let s = client_says(GET_ONE)
+        forward(mut s, cfg)
+        let _ = drain(mut s.server)
+        s.server.rx.push_str(CHUNKED_OK)
+        assert s.drive(cfg, false, 0) is .Nothing
+        s.client.sent = 1
+        s.client.passed = 1
+        s.server.rx.push_str("3\none\r\n")
+        assert s.drive(cfg, false, 1) is .Close(false)
+        assert !drain(mut s.client).contains("502")
+    }
+}
+
+test "a bad body preserves queued earlier answers and an interim response" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let s = client_says("$GET_ONE$GET_TWO")
+        forward(mut s, cfg)
+        let _ = drain(mut s.server)
+        s.server.rx.push_str(OK_ONE)
+        assert s.drive(cfg, false, 0) is .Probe
+        assert s.reuse(true, cfg, 0) is .Nothing
+        let _ = drain(mut s.server)
+        s.server.rx.push_str("HTTP/1.1 103 Early Hints\r\n\r\n$CHUNKED_OK")
+        assert s.drive(cfg, false, 0) is .Nothing
+        // A short write stops in the earlier response. The final head is still queued.
+        s.client.sent = 8
+        s.client.passed = 8
+        s.server.rx.push_str("3\r\none\r\n0\r\nbad trailer\r\n\r\n")
+        assert s.drive(cfg, false, 1) is .Nothing
+        let rest = drain(mut s.client)
+        assert rest.contains("oneHTTP/1.1 103 ") && rest.contains("\r\n\r\nHTTP/1.1 502 ")
+        assert !rest.contains("Transfer-Encoding") && rest.contains("Connection: close")
+    }
+}
+
 test "an HTTP/1.0 client gets a chunked body decoded and then the end" {
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
         for noproxy in ["", "*"] {
@@ -740,6 +861,62 @@ test "CONNECT only allows one decimal zero and no transfer coding" {
     assert (try read_request("${prefix}Content-Length: 000\r\n\r\n")).is_ok()
 }
 
+const CHALLENGE: str = "HTTP/1.1 407 Authentication Required\r\nContent-Length: 0\r\n\r\n"
+
+test "a 407 on a second GET reports only a token sent on that GET" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        for idle in [true, false] {
+            let s = client_says(GET_ONE)
+            forward(mut s, cfg)
+            s.generation = 1
+            assert drain(mut s.server).contains("Proxy-Authorization: Negotiate ")
+            s.server.rx.push_str(OK_ONE)
+            assert s.drive(cfg, false, 0) is .Nothing
+            assert drain(mut s.client).ends_with("one")
+
+            s.client.rx.push_str(GET_TWO)
+            assert s.drive(cfg, false, 1) is .Probe
+            if idle {
+                assert s.reuse(true, cfg, 1) is .Nothing
+            } else {
+                assert s.reuse(false, cfg, 1) is .Token
+                assert s.token_ready(.Ok("second"), cfg, 1) is .Dial(_)
+                connect_server(mut s, cfg)
+            }
+            let sent = drain(mut s.server)
+            assert sent.starts_with("GET http://a.example/2 ")
+            assert sent.contains("Proxy-Authorization:") == !idle
+            s.server.rx.push_str(CHALLENGE)
+            let need = s.drive(cfg, false, 2)
+            let reply = drain(mut s.client)
+            assert reply.starts_with("HTTP/1.1 502 ")
+            assert reply.contains("error=proxy_internal_error; received-status=407")
+            assert s.phase is .Head && !s.server.is_open()
+            if idle { assert need is .Nothing } else { assert need is .Report }
+        }
+    }
+}
+
+test "a 407 on a CONNECT calls for a second token only once" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let s = client_says("CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n")
+        forward(mut s, cfg)
+        assert drain(mut s.server).contains("Proxy-Authorization: Negotiate dG9rZW4=")
+        s.server.rx.push_str(CHALLENGE)
+        assert s.drive(cfg, false, 1) is .Token && s.retrying
+        assert s.client.tx.is_empty()
+        assert s.token_ready(.Ok("second"), cfg, 1) is .Dial(_)
+        connect_server(mut s, cfg)
+        assert drain(mut s.server).contains("Proxy-Authorization: Negotiate second")
+        s.server.rx.push_str(CHALLENGE)
+        assert s.drive(cfg, false, 2) is .Nothing
+        assert drain(mut s.client).starts_with("HTTP/1.1 502 ")
+        assert s.phase is .Closing
+    }
+}
+
 test "a 407 reports the ticket of the failed GET before accepting the next request" {
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
         let cfg = test_config("")
@@ -748,13 +925,34 @@ test "a 407 reports the ticket of the failed GET before accepting the next reque
         s.joined = true
         s.generation = 3
         let _ = drain(mut s.server)
-        s.server.rx.push_str("HTTP/1.1 407 Authentication Required\r\nContent-Length: 0\r\n\r\n")
+        s.server.rx.push_str(CHALLENGE)
         assert s.drive(cfg, false, 1) is .Report
         assert s.joined && s.generation == 3
         assert s.phase is .Head
         assert drain(mut s.client).starts_with("HTTP/1.1 502 ")
         s.client.rx.push_str(GET_TWO)
         assert s.drive(cfg, false, 2) is .Token
+    }
+}
+
+test "a tunnel open leaves the first payload byte after the complete head" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let s = client_says("CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n")
+        forward(mut s, cfg)
+        let _ = drain(mut s.server)
+        s.server.rx.push_str("HTTP/1.1 200 OK\r\nX-Bytes: ")
+        s.server.rx.push_byte(255)
+        s.server.rx.push_str("\r\nContent-Length: 8\r\n\r\nbanner")
+        assert s.drive(cfg, false, 0) is .Nothing
+        assert s.phase is .Tunnel
+        let expected = std.bytes.Bytes.new()
+        expected.push_str("HTTP/1.1 200 OK\r\nX-Bytes: ")
+        expected.push_byte(255)
+        expected.push_str("\r\nDate: ${http_date(std.sys.Clock.wall())}\r\nVia: 1.1 ${cfg.pseudonym}\r\n\r\n")
+        assert s.head_left == expected.len()
+        expected.push_str("banner")
+        assert s.client.tx.view_of() == expected.view_of()
     }
 }
 

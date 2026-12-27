@@ -215,6 +215,12 @@ next byte is tunnel data. An HTTP/1.0 response with `Transfer-Encoding` is
 unusable and gives 502. Any other status with an invalid or conflicting
 `Content-Length` is also unusable.
 
+On an upstream 2xx the proxy forwards end-to-end fields in order, keeping
+repeated lines separate. It removes hop-by-hop fields, proxy authentication
+fields and body framing. If no `Date` remains, it adds the time it received
+the response. It appends its own `Via` after the received lines. A direct
+tunnel still opens with only the status line and the proxy's `Via`.
+
 With TLS 1.2 to the upstream proxy, the target does not learn that the client
 has ended its sending. With TLS 1.2 to the upstream proxy, the end of the
 download also ends the upload. What the target has not got by then is lost, and
@@ -286,9 +292,10 @@ Every token carries a new authenticator. Ordinary HTTP requests on an
 already authenticated upstream connection need no new token. They continue
 even with expired tickets or an open breaker, without starting a refresh.
 When the connection has gone away before the request starts, the normal
-token checks apply again. A CONNECT always uses a fresh upstream connection. An upstream 407 may
-replace the service ticket at most once per `-cb-timeout`, while requests with a
-usable service ticket continue. A CONNECT that meets a 407 gets a second
+token checks apply again. A CONNECT always uses a fresh upstream connection.
+A 407 can trigger a service ticket refresh only if that request carried
+a token. The proxy limits refreshes to one per `-cb-timeout`, while requests
+with a usable service ticket continue. A CONNECT that meets a 407 gets a second
 attempt with a new token. Any other request that meets a 407 gets 502 and is not
 sent again.
 
