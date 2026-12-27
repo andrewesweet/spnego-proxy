@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Checks that need the whole process. Usage: process_checks.py prompt|password|tunnel|tls13 BINARY
+"""Checks that need the whole process. Usage: process_checks.py prompt|password|agreement|tunnel|tls13 BINARY
 
 prompt  FEAT-AUTH-5: the password typed at a terminal is not echoed, and it logs in.
 password  BREAKER-3 and 10: a hung password file cannot strand clients or shutdown.
+agreement  TUNNEL-12, 15 and 16: a blocked or slowly draining 2xx head.
 tunnel  FEAT-TUNNEL-3: strace checks TCP keep-alive and counts the writes and timed waits of a 1 MiB transfer.
 tls13   FEAT-TUNNEL-2.native: a TLS 1.3 upstream passes a half-close as close_notify,
         keeps the reverse direction open for the reply, and enforces the idle timeout.
 """
-import hashlib, os, pty, re, select, signal, socket, ssl, subprocess, sys, tempfile, threading, time
+import hashlib, os, pty, re, select, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
 
 here = os.path.dirname(os.path.abspath(__file__))
 kdc = os.path.join(here, "../../../spikes/kerberos/kdc.sh")
@@ -24,6 +25,16 @@ def read_head(s):
             raise ConnectionError(f"closed after {head!r}")
         head += data
     return head
+
+
+def read_exact(s, size):
+    data = bytearray()
+    while len(data) < size:
+        part = s.recv(size - len(data))
+        if not part:
+            raise ConnectionError(f"closed after {len(data)} of {size} bytes")
+        data.extend(part)
+    return data
 
 
 def connect(port, target):
@@ -401,6 +412,58 @@ def password_wait(tmp):
         subprocess.run([kdc, "stop", d], check=True)
 
 
+def agreement(tmp):
+    d = tmp + "/kdc"
+    subprocess.run([kdc, "start", d], check=True, stdout=subprocess.DEVNULL)
+    try:
+        for idle in ("0", "3s"):
+            with socket.create_server(("127.0.0.1", 0)) as upstream:
+                upstream.settimeout(5)
+                port = free_port()
+                args = [binary, "-addr", f"127.0.0.1:{port}", "-proxy", f"127.0.0.1:{upstream.getsockname()[1]}",
+                        "-spn", "HTTP/localhost", "-user", "alice", "-realm", "TEST.LOCAL",
+                        "-config", d + "/krb5.conf", "-password-file", d + "/password.txt", "-idle-timeout", idle]
+                p = subprocess.Popen(args, stderr=subprocess.PIPE,
+                                     env=dict(os.environ, BLOOD_THREADS="1", NO_PROXY="", no_proxy=""))
+                try:
+                    read_until(p.stderr.fileno(), b"listening")
+                    with socket.socket() as client:
+                        client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+                        client.settimeout(5)
+                        client.connect(("127.0.0.1", port))
+                        client.sendall(b"CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n")
+                        with upstream.accept()[0] as server:
+                            server.settimeout(5)
+                            assert b"Proxy-Authorization: Negotiate " in read_head(server)
+                            server.sendall(b"HTTP/1.1 200 OK\r\nX-Large: " + b"a" * (8 * MIB) + b"\r\n\r\n")
+                            assert client.recv(1) == b"H"
+                            if idle == "0":
+                                client.sendall(b"ping")
+                                assert read_exact(server, 4) == b"ping"
+                                print("PASS agreement: upload during blocked head", flush=True)
+                                server.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                                start = time.monotonic()
+                                server.close()
+                                log = read_until(p.stderr.fileno(), b'"reason":"remote_aborted"', 6)
+                                assert 4 <= time.monotonic() - start <= 6
+                                assert b'"bytes_up":4,"bytes_down":0' in log
+                                print("PASS agreement: reset starts the five-second drain", flush=True)
+                            else:
+                                # Drain enough to wake a writer, for longer than T.
+                                # Leave part of the head outstanding throughout.
+                                for _ in range(5):
+                                    time.sleep(0.75)
+                                    assert read_exact(client, MIB).endswith(b"a")
+                                client.sendall(b"live")
+                                assert read_exact(server, 4) == b"live"
+                                print("PASS agreement: head writes restart the idle limit", flush=True)
+                finally:
+                    p.kill()
+                    p.wait()
+    finally:
+        subprocess.run([kdc, "stop", d], check=True)
+
+
 def tunnel(tmp, idle, keepalive):
     trace, secret = tmp + "/trace", tmp + "/password"
     with open(os.open(secret, os.O_CREAT | os.O_WRONLY, 0o600), "w") as f:
@@ -459,6 +522,8 @@ with tempfile.TemporaryDirectory() as tmp:
         prompt(tmp)
     elif what == "password":
         password_wait(tmp)
+    elif what == "agreement":
+        agreement(tmp)
     elif what == "tls13":
         tls13(tmp, binary)
     else:

@@ -513,3 +513,33 @@ can now skip the file check if the service ticket still works. A login
 that runs out of time at the challenge reports a temporary failure.
 Run `python3 tools/process_checks.py password ./proxy` to repeat these
 checks. No new FFI calls, C or unsafe code.
+
+## Large CONNECT agreements, 27 December 2026
+
+The loop subtracted the whole agreement before deciding whether a write
+had made progress. With T at three seconds the upstream saw a reset
+while the client was reading an 8 MiB head in 1 MiB pieces every 750 ms.
+Under the new TUNNEL-16 instruction, each write of the agreement restarts
+the idle clock and the client write clock. FIN alone restarts neither.
+The test now sends a marker through after 3.75 seconds. A separate
+socket test checks the exact deadline after a partial write.
+
+With T disabled, four client bytes arrived upstream with the agreement
+blocked (TUNNEL-12). An upstream reset then ended the exchange within
+one second of the five-second drain limit (TUNNEL-15). The log counted
+four bytes up and zero down. These checks passed before and after the
+clock change. Run `python3 tools/process_checks.py agreement ./proxy`.
+
+The review suggested trying a banner in the same read as the head.
+With a reset and a client that resumed reading, the socket test received
+8,388,608 bytes instead of 8,388,614. The normal read limit had kept the
+six received bytes out of the send queue. The final drain now takes
+those bytes once, behind anything already queued. It uses the existing
+`unpipe` helper and its `Sockets.read` call if older bytes are in a pipe.
+The test now receives the whole head followed by the banner.
+No new FFI calls, C or unsafe code. No performance work.
+
+With the lab at `006ef05` (contract v2.3.3) and `LAB_NET` unset, the
+port checks, all 234 wire demands and all 17 Linux native checks passed
+after both repairs. Nothing on the wire went unmeasured. FEAT-AUTH-10
+requires macOS. The new v2.3.4 cases were not in this run.

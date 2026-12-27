@@ -262,6 +262,45 @@ test "a TLS peer that sends but never reads cannot hold the tunnel open" {
     }
 }
 
+test "a reset preserves a banner read with a blocked agreement" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
+        let r = new_rig()?
+        r.l.slots[0].session.client.tx.resize(8 * 1024 * 1024, 'a')
+        r.l.slots[0].session.server.rx.push_str("banner")
+        r.l.slots[0].session.commit(0)
+        r.l.serve(r.hub, 0, 0)
+        assert r.l.slots[0].session.client.waiting() > HIGH_WATER
+        r.l.slots[0].session.server.broken = true
+        r.l.serve(r.hub, 0, MS)
+        assert r.l.slots[0].session.phase is .Cut
+        for _ in 0..200 {
+            while read_wire(mut r.client) {}
+            if !r.is_live() { break }
+            r.l.serve(r.hub, 0, 2 * MS)
+        }
+        assert r.client.rx.len() == 8 * 1024 * 1024 + 6
+        assert std.bytes.ends_with(r.client.rx.view_of(), "banner")
+        r.end()
+    }
+}
+
+test "a partial agreement write restarts the idle and client write clocks" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
+        let r = new_rig()?
+        r.l.slots[0].session.client.tx.resize(8 * 1024 * 1024, 'a')
+        r.l.slots[0].session.commit(0)
+        r.l.serve(r.hub, 0, 0)
+        let first = r.l.slots[0].session.client.passed
+        assert first > 0 && first < r.l.slots[0].session.head_left
+        while read_wire(mut r.client) {}
+        r.l.serve(r.hub, 0, 200 * MS)
+        let s = r.l.slots[0].session
+        assert s.client.passed > first && s.client.passed < s.head_left
+        assert s.deadline(r.hub.config) is .Some(due) && due == 500 * MS
+        r.end()
+    }
+}
+
 test "bytes in the middle of a TLS record keep the tunnel open" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
         let r = new_rig()?
