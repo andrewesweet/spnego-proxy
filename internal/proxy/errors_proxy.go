@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // proxyError describes a structured error response that the proxy sends to
@@ -27,6 +29,7 @@ type proxyError struct {
 
 	// receivedStatus is the upstream status code behind this error, reported in
 	// the RFC 9209 §2.3.4 received-status parameter. 0 omits the parameter.
+	retryAt        time.Time
 	receivedStatus int
 }
 
@@ -185,6 +188,10 @@ var (
 // to HEAD has no body. It is best-effort; write failures are silently ignored because the connection is
 // about to be closed.
 func writeHTTPError(conn net.Conn, req *http.Request, pe *proxyError) {
+	_ = sendHTTPError(conn, req, pe, false)
+}
+
+func sendHTTPError(conn net.Conn, req *http.Request, pe *proxyError, keep bool) error {
 	body := pe.body()
 	header := http.Header{
 		headerContentType: {contentTypeTextUTF8},
@@ -192,6 +199,13 @@ func writeHTTPError(conn net.Conn, req *http.Request, pe *proxyError) {
 		headerProxyStatus: {pe.proxyStatus()},
 	}
 
+	if keep {
+		header.Del(headerConnection)
+	}
+	if !pe.retryAt.IsZero() {
+		wait := max(time.Until(pe.retryAt), 1)
+		header.Set("Retry-After", strconv.FormatInt(int64((wait-1)/time.Second)+1, 10))
+	}
 	resp := &http.Response{
 		Request:       req,
 		StatusCode:    pe.statusCode,
@@ -201,25 +215,33 @@ func writeHTTPError(conn net.Conn, req *http.Request, pe *proxyError) {
 		Body:          io.NopCloser(strings.NewReader(body)),
 		ContentLength: int64(len(body)),
 	}
-	_ = resp.Write(conn)
+	return resp.Write(conn)
 }
 
 // tokenErrorToProxyError maps a GetToken error to the most specific proxyError
 // sentinel, falling back to errTokenAcquisition for unrecognised errors.
 func tokenErrorToProxyError(err error) *proxyError {
+	var refusal *ticketRefusal
 	var cbErr *CircuitBreakerError
 	var credErr *CredentialError
 	var negErr *NegotiationError
+	if errors.As(err, &refusal) {
+		return &refusal.response
+	}
+	// Native GSS may hide the cause. Until it can distinguish an empty
+	// cache, report a temporary failure (BREAKER-13, row 6).
+	pe := *errTokenAcquisition
 	switch {
 	case errors.As(err, &cbErr):
-		return errCircuitBreakerOpen
+		pe = *errCircuitBreakerOpen
 	case errors.As(err, &credErr):
-		return errCredentialFailure
+		pe = *errCredentialFailure
 	case errors.As(err, &negErr):
-		return errNegotiationFailure
-	default:
-		return errTokenAcquisition
+		pe = *errNegotiationFailure
 	}
+	pe.statusCode = http.StatusServiceUnavailable
+	pe.retryAt = time.Now()
+	return &pe
 }
 
 // classifyResponseError maps an error from reading a response to the error the

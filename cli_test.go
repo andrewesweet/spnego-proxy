@@ -67,6 +67,7 @@ func TestParseFlagsDefaults(t *testing.T) {
 		{"keepalive", c.KeepAlive, 30 * time.Second},
 		{"idle-timeout", c.IdleTimeout, 5 * time.Minute},
 		{"response-timeout", c.ResponseTimeout, 5 * time.Minute},
+		{"tunnel-setup-timeout", c.TunnelSetupTimeout, 10 * time.Minute},
 		{"max-conns", c.MaxConns, 512},
 		{"connect-ports", c.ConnectPorts, "443"},
 		{"allowed-ips", c.AllowedIPs, ""},
@@ -78,6 +79,8 @@ func TestParseFlagsDefaults(t *testing.T) {
 		{"upstream-tls", c.UpstreamTLS, false},
 		{"upstream-ca", c.UpstreamCA, ""},
 		{"upstream-tls-insecure", c.UpstreamTLSInsecure, false},
+		{"password-tries", c.PasswordTries, int64(4)},
+		{"password-pause", c.PasswordPause, 17 * time.Minute},
 		{"version", c.ShowVersion, false},
 	}
 	for _, ch := range checks {
@@ -95,6 +98,9 @@ func TestParseFlagsOverrides(t *testing.T) {
 		"-connect-ports", "443,8443",
 		"-cb-threshold", "7",
 		"-forwarded",
+		"-password-tries", "7",
+		"-password-pause", "5s",
+		"-tunnel-setup-timeout", "2m",
 	})
 	if err != nil {
 		t.Fatalf("parseFlags error: %v", err)
@@ -113,6 +119,15 @@ func TestParseFlagsOverrides(t *testing.T) {
 	}
 	if !c.Forwarded {
 		t.Error("forwarded not set")
+	}
+	if c.PasswordTries != 7 {
+		t.Errorf("password-tries = %d, want 7", c.PasswordTries)
+	}
+	if c.PasswordPause != 5*time.Second {
+		t.Errorf("password-pause = %v, want 5s", c.PasswordPause)
+	}
+	if c.TunnelSetupTimeout != 2*time.Minute {
+		t.Errorf("tunnel-setup-timeout = %v, want 2m", c.TunnelSetupTimeout)
 	}
 }
 
@@ -239,6 +254,18 @@ func TestBuildProviderNativeUnsupportedPlatform(t *testing.T) {
 	}
 }
 
+// validCLIConfig returns a cliConfig that passes validateFlags so a test can
+// change one field and assert on that change alone.
+func validCLIConfig() cliConfig {
+	return cliConfig{
+		CBThreshold:   1,
+		CBTimeout:     time.Second,
+		PasswordTries: 4,
+		PasswordPause: 17 * time.Minute,
+		ConnectPorts:  "443",
+	}
+}
+
 // TestValidateFlagsRejectsCircuitBreakerValues pins the start-up validation of
 // the circuit-breaker flags. Without it each value below starts the proxy and
 // silently changes the breaker: gobreaker replaces a Timeout of zero or less
@@ -248,20 +275,22 @@ func TestBuildProviderNativeUnsupportedPlatform(t *testing.T) {
 func TestValidateFlagsRejectsCircuitBreakerValues(t *testing.T) {
 	tests := []struct {
 		name     string
-		cfg      cliConfig
+		mutate   func(*cliConfig)
 		wantFlag string
 	}{
-		{"threshold negative", cliConfig{CBThreshold: -1, CBTimeout: time.Second}, "-cb-threshold"},
-		{"threshold zero", cliConfig{CBThreshold: 0, CBTimeout: time.Second}, "-cb-threshold"},
-		{"threshold above uint32", cliConfig{CBThreshold: 1 << 32, CBTimeout: time.Second}, "-cb-threshold"},
-		{"timeout zero", cliConfig{CBThreshold: 1, CBTimeout: 0}, "-cb-timeout"},
-		{"timeout negative", cliConfig{CBThreshold: 1, CBTimeout: -time.Second}, "-cb-timeout"},
+		{"threshold negative", func(c *cliConfig) { c.CBThreshold = -1 }, "-cb-threshold"},
+		{"threshold zero", func(c *cliConfig) { c.CBThreshold = 0 }, "-cb-threshold"},
+		{"threshold above uint32", func(c *cliConfig) { c.CBThreshold = 1 << 32 }, "-cb-threshold"},
+		{"timeout zero", func(c *cliConfig) { c.CBTimeout = 0 }, "-cb-timeout"},
+		{"timeout negative", func(c *cliConfig) { c.CBTimeout = -time.Second }, "-cb-timeout"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateFlags(&tt.cfg)
+			cfg := validCLIConfig()
+			tt.mutate(&cfg)
+			err := validateFlags(&cfg)
 			if err == nil {
-				t.Fatalf("validateFlags(%+v) = nil, want an error naming %s", tt.cfg, tt.wantFlag)
+				t.Fatalf("validateFlags(%+v) = nil, want an error naming %s", cfg, tt.wantFlag)
 			}
 			if !strings.Contains(err.Error(), tt.wantFlag) {
 				t.Errorf("error = %v, want it to name %s", err, tt.wantFlag)
@@ -274,13 +303,168 @@ func TestValidateFlagsRejectsCircuitBreakerValues(t *testing.T) {
 // values that change the breaker's behaviour: the smallest and largest usable
 // threshold and the smallest positive timeout still start.
 func TestValidateFlagsAcceptsBoundaryValues(t *testing.T) {
-	for _, cfg := range []cliConfig{
-		{CBThreshold: 1, CBTimeout: time.Nanosecond},
-		{CBThreshold: 1<<32 - 1, CBTimeout: time.Second},
+	for _, mutate := range []func(*cliConfig){
+		func(c *cliConfig) {
+			c.CBThreshold = 1
+			c.CBTimeout = time.Nanosecond
+		},
+		func(c *cliConfig) {
+			c.CBThreshold = 1<<32 - 1
+			c.CBTimeout = time.Second
+		},
 	} {
+		cfg := validCLIConfig()
+		mutate(&cfg)
 		if err := validateFlags(&cfg); err != nil {
 			t.Errorf("validateFlags(%+v) = %v, want nil", cfg, err)
 		}
+	}
+}
+
+// TestValidateFlagsConnectPorts pins HTTP-2 startup handling: an empty value,
+// or a list with no port token, is rejected; an explicit wildcard is accepted.
+func TestValidateFlagsConnectPorts(t *testing.T) {
+	for _, value := range []string{"443", "443,8443", "*", " * ", "443, , "} {
+		cfg := validCLIConfig()
+		cfg.ConnectPorts = value
+		if err := validateFlags(&cfg); err != nil {
+			t.Errorf("validateFlags(connect-ports=%q) = %v, want nil", value, err)
+		}
+	}
+	for _, value := range []string{"", ",", " , ", "   ", "\t,\n"} {
+		cfg := validCLIConfig()
+		cfg.ConnectPorts = value
+		err := validateFlags(&cfg)
+		if err == nil {
+			t.Errorf("validateFlags(connect-ports=%q) = nil, want an error naming -connect-ports", value)
+			continue
+		}
+		if !strings.Contains(err.Error(), "-connect-ports") {
+			t.Errorf("validateFlags(connect-ports=%q) = %v, want it to name -connect-ports", value, err)
+		}
+	}
+}
+
+// setCLIDuration changes the named duration flag on c.
+func setCLIDuration(c *cliConfig, name string, value time.Duration) {
+	switch name {
+	case "dial-timeout":
+		c.DialTimeout = value
+	case "read-timeout":
+		c.ReadTimeout = value
+	case "drain-timeout":
+		c.DrainTimeout = value
+	case "keepalive":
+		c.KeepAlive = value
+	case "idle-timeout":
+		c.IdleTimeout = value
+	case "response-timeout":
+		c.ResponseTimeout = value
+	case "tunnel-setup-timeout":
+		c.TunnelSetupTimeout = value
+	case "cb-timeout":
+		c.CBTimeout = value
+	case "password-pause":
+		c.PasswordPause = value
+	}
+}
+
+// TestValidateFlagsDurations pins HTTP-10: negative durations are rejected at
+// startup, while zero keeps its meaning where the flag allows zero.
+func TestValidateFlagsDurations(t *testing.T) {
+	names := []string{
+		"dial-timeout",
+		"read-timeout",
+		"drain-timeout",
+		"keepalive",
+		"idle-timeout",
+		"response-timeout",
+		"tunnel-setup-timeout",
+		"cb-timeout",
+		"password-pause",
+	}
+	for _, name := range names {
+		t.Run(name+" negative", func(t *testing.T) {
+			cfg := validCLIConfig()
+			setCLIDuration(&cfg, name, -time.Second)
+			err := validateFlags(&cfg)
+			if err == nil {
+				t.Fatalf("validateFlags(-%s=-1s) = nil, want an error naming -%s", name, name)
+			}
+			if !strings.Contains(err.Error(), "-"+name) {
+				t.Errorf("error = %v, want it to name -%s", err, name)
+			}
+		})
+	}
+	for _, name := range []string{
+		"dial-timeout",
+		"read-timeout",
+		"drain-timeout",
+		"keepalive",
+		"idle-timeout",
+		"response-timeout",
+		"tunnel-setup-timeout",
+	} {
+		t.Run(name+" zero allowed", func(t *testing.T) {
+			cfg := validCLIConfig()
+			setCLIDuration(&cfg, name, 0)
+			if err := validateFlags(&cfg); err != nil {
+				t.Errorf("validateFlags(-%s=0) = %v, want nil", name, err)
+			}
+		})
+	}
+	for _, name := range []string{"cb-timeout", "password-pause"} {
+		t.Run(name+" zero rejected", func(t *testing.T) {
+			cfg := validCLIConfig()
+			setCLIDuration(&cfg, name, 0)
+			err := validateFlags(&cfg)
+			if err == nil {
+				t.Fatalf("validateFlags(-%s=0) = nil, want an error naming -%s", name, name)
+			}
+			if !strings.Contains(err.Error(), "-"+name) {
+				t.Errorf("error = %v, want it to name -%s", err, name)
+			}
+		})
+	}
+}
+
+// TestValidateFlagsPasswordTries pins the BREAKER-15 range: 0 switches the
+// proof limit off, values above uint32 are rejected.
+func TestValidateFlagsPasswordTries(t *testing.T) {
+	for _, value := range []int64{0, 1, passwordTriesMax} {
+		cfg := validCLIConfig()
+		cfg.PasswordTries = value
+		if err := validateFlags(&cfg); err != nil {
+			t.Errorf("validateFlags(password-tries=%d) = %v, want nil", value, err)
+		}
+	}
+	for _, value := range []int64{-1, passwordTriesMax + 1} {
+		cfg := validCLIConfig()
+		cfg.PasswordTries = value
+		err := validateFlags(&cfg)
+		if err == nil {
+			t.Errorf("validateFlags(password-tries=%d) = nil, want an error naming -password-tries", value)
+			continue
+		}
+		if !strings.Contains(err.Error(), "-password-tries") {
+			t.Errorf("validateFlags(password-tries=%d) = %v, want it to name -password-tries", value, err)
+		}
+	}
+}
+
+// TestBuildConfigWiresTunnelSetupTimeout pins that the parsed flag reaches the
+// proxy configuration.
+func TestBuildConfigWiresTunnelSetupTimeout(t *testing.T) {
+	c, _, err := parseFlags([]string{
+		"-proxy", "proxy.example:3128",
+		"-tunnel-setup-timeout", "3m",
+	})
+	if err != nil {
+		t.Fatalf("parseFlags error: %v", err)
+	}
+	cfg := buildConfig(c, nil, "test-pseudonym")
+	if cfg.TunnelSetupTimeout != 3*time.Minute {
+		t.Errorf("Config.TunnelSetupTimeout = %v, want 3m", cfg.TunnelSetupTimeout)
 	}
 }
 
