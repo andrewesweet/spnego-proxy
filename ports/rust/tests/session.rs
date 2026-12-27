@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use common::{
     RunningProxy, Wire, config, error_tokens, ok_tokens, parse_head, read_response, spawn_server,
 };
+use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
 use spnego_proxy::auth::{AuthError, Lent, Mint, TokenSource, queue};
 use spnego_proxy::net::NoProxy;
 use tokio::net::TcpListener;
@@ -514,13 +515,13 @@ async fn connect_forwards_client_bytes_sent_with_the_head_to_the_target() {
         .write_all(request.as_bytes())
         .await
         .expect("send CONNECT with early bytes");
-    let head = parse_head(
-        &client
+    assert_eq!(
+        client
             .read_head_bytes()
             .await
-            .expect("read CONNECT response"),
+            .expect("read direct agreement"),
+        b"HTTP/1.1 200 OK\r\nVia: 1.1 spnego-proxy-test\r\n\r\n"
     );
-    assert_eq!(head.status(), 200);
     let early = timeout(Duration::from_secs(10), early_rx)
         .await
         .expect("target early bytes timed out")
@@ -532,6 +533,80 @@ async fn connect_forwards_client_bytes_sent_with_the_head_to_the_target() {
         .expect("target task panicked");
     assert_eq!(upstream.connection_count(), 0);
     drop(client);
+}
+
+#[tokio::test]
+async fn connect_passes_end_to_end_fields_in_order_before_the_first_tunnel_byte() {
+    let upstream = spawn_server(|_| {
+        b"HTTP/1.1 201 OK\r\n\
+          Set-Cookie: a=1\r\n\
+          Date: Tue, 15 Nov 1994 08:12:31 GMT\r\n\
+          Via: 1.0 first (\xff)\r\n\
+          X-Private: remove\r\n\
+          Connection: keep-alive, x-private\r\n\
+          Keep-Alive: timeout=5\r\n\
+          Proxy-Connection: close\r\n\
+          Proxy-Authenticate: Negotiate\r\n\
+          Proxy-Authentication-Info: remove\r\n\
+          TE: trailers\r\n\
+          Trailer: X-End\r\n\
+          Upgrade: test\r\n\
+          Content-Length: invalid\r\n\
+          Transfer-Encoding: chunked\r\n\
+          X-Bytes: a\x80\tb\r\n\
+          Set-Cookie: b=2\r\n\
+          Connection: X-Other\r\n\
+          X-Other: remove\r\n\
+          Via: 1.1 second\r\n\
+          \r\n\x00\xff"
+            .to_vec()
+    })
+    .await;
+    let (tokens, _) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(upstream.addr, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    client
+        .write_all(b"CONNECT target.test:443 HTTP/1.1\r\nHost: target.test:443\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        client.read_head_bytes().await.unwrap(),
+        b"HTTP/1.1 201 OK\r\n\
+          Set-Cookie: a=1\r\n\
+          Date: Tue, 15 Nov 1994 08:12:31 GMT\r\n\
+          Via: 1.0 first (\xff)\r\n\
+          X-Bytes: a\x80\tb\r\n\
+          Set-Cookie: b=2\r\n\
+          Via: 1.1 second\r\n\
+          Via: 1.1 spnego-proxy-test\r\n\r\n"
+    );
+    assert_eq!(client.read_exact(2).await.unwrap(), b"\x00\xff");
+}
+
+#[tokio::test]
+async fn connect_removes_connection_named_via_before_adding_its_own() {
+    let upstream = spawn_server(|_| {
+        b"HTTP/1.0 200 OK\r\nVia: 1.0 private\r\nConnection: vIa\r\nX-Relay: ok\r\n\r\n".to_vec()
+    })
+    .await;
+    let (tokens, _) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(upstream.addr, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    let before = Timestamp::now().as_second();
+    client
+        .write_all(b"CONNECT target.test:443 HTTP/1.1\r\nHost: target.test:443\r\n\r\n")
+        .await
+        .unwrap();
+    let head = parse_head(&client.read_head_bytes().await.unwrap());
+    let after = Timestamp::now().as_second();
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers.len(), 3);
+    assert_eq!(head.header("X-Relay"), Some("ok"));
+    assert_eq!(head.header("Via"), Some("1.0 spnego-proxy-test"));
+    let date = head.header("Date").expect("date of receipt");
+    assert!(date.ends_with(" GMT"));
+    let received = DateTimeParser::new().parse_timestamp(date).unwrap();
+    assert!((before..=after).contains(&received.as_second()));
 }
 
 #[tokio::test]
