@@ -182,6 +182,8 @@ var words = map[string][2]string{
 	"tls_certificate_error": {"The proxy rejected the upstream proxy's TLS certificate.", "Verify that the upstream proxy certificate is valid and issued for the configured host. Check -upstream-ca or the system trust store."},
 	"tls_protocol_error":    {"TLS negotiation with the upstream proxy failed.", "Verify that the upstream proxy speaks TLS 1.2 or later on this port and that -upstream-tls is configured for it."},
 
+	"http_request_error": {"The proxy could not read or parse the HTTP request.", "Verify the client is sending a well-formed HTTP request to the proxy."},
+
 	"challenge": {"The upstream proxy rejected this proxy's Kerberos authentication.",
 		"Check that this account may use the upstream proxy and that -spn names its Kerberos service. The upstream answered 407."},
 	"credential": {"Kerberos credentials are expired or unavailable.",
@@ -261,9 +263,16 @@ func (x *exchange) content(fields map[string][]string) (body []byte, ok bool) {
 }
 
 // plainHead is the header section of a request that is no CONNECT.
-func (x *exchange) plainHead(line string, fields map[string][]string, body []byte, reused bool) string {
+func (x *exchange) plainHead(method, line string, u uri, fields map[string][]string, body []byte, reused bool) string {
 	var b strings.Builder
-	b.WriteString(line + "\r\nHost: " + strings.Join(fields["host"], "") + "\r\n")
+	t := x.s.spoil(method, u, false)
+	if !u.origin || x.s.variant != "keep-origin" {
+		t = "http://" + u.leak + u.host + t
+	}
+	if !u.origin && x.s.variant == "target-upper" {
+		t = "HTTP://" + strings.ToUpper(u.host) + t[len("http://"+u.leak+u.host):]
+	}
+	b.WriteString(method + " " + t + line[strings.LastIndexByte(line, ' '):] + "\r\nHost: " + u.host + "\r\n")
 	if !x.canReuse {
 		b.WriteString("Connection: close\r\n")
 	}
@@ -277,9 +286,16 @@ func (x *exchange) plainHead(line string, fields map[string][]string, body []byt
 	return b.String()
 }
 
-// plain reports whether a request line is one that get serves.
-func plain(parts []string) bool {
-	return len(parts) == 3 && (parts[0] == "GET" || parts[0] == "POST") && strings.HasPrefix(parts[1], "http://")
+// plain reports whether a request line is one that get or echo serves, and what
+// its target is. A target can hold any octet but SP and controls, so the line
+// is not split at other white space.
+func (s *server) plain(line string, fields map[string][]string) (method string, u uri, ok bool) {
+	parts := strings.Split(line, " ")
+	if len(parts) != 3 || parts[0] == "CONNECT" || parts[0] == "OPTIONS" && terminal(fields) {
+		return "", u, false
+	}
+	u, ok = s.parseURI(parts[1], strings.Join(fields["host"], ""))
+	return parts[0], u, ok
 }
 
 // persists reports whether the connection may carry a further request.

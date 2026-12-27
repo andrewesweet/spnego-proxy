@@ -130,7 +130,8 @@ func checkSuppliedAuth(r *Message, supplied bool) error {
 	return nil
 }
 
-func judgeURI(route, clean string, raw []byte, requests []*Message, logs []byte) error {
+// uriLeaks looks for the user information wherever HTTP-15 forbids it.
+func uriLeaks(raw []byte, requests []*Message, logs []byte) error {
 	marked := func(b []byte) bool {
 		for _, v := range []string{uriUser, uriPassword, base64.StdEncoding.EncodeToString([]byte(uriInfo))} {
 			if bytes.Contains(b, []byte(v)) {
@@ -151,8 +152,12 @@ func judgeURI(route, clean string, raw []byte, requests []*Message, logs []byte)
 			leaks = append(leaks, errors.New("user information forwarded to peer"))
 		}
 	}
-	if len(leaks) > 0 {
-		return errors.Join(leaks...)
+	return errors.Join(leaks...)
+}
+
+func judgeURI(route, clean string, raw []byte, requests []*Message, logs []byte) error {
+	if err := uriLeaks(raw, requests, logs); err != nil {
+		return err
 	}
 	m, err := ReadResponse(bufio.NewReader(bytes.NewReader(raw)), false)
 	if err != nil {

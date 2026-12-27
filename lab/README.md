@@ -253,7 +253,7 @@ scenario for each.
 
 ## The referee of the contract cases
 
-`lab referee` tests the cases and not a proxy. Each case about a tunnel, a login or the breaker judges
+`lab referee` tests the cases and not a proxy. Each case about a tunnel, a login, the breaker or the octets of a target judges
 `cmd/traceref`, which is correct, or correct in another way (`-variant`), or has one planted fault
 (`-fault`). A correct proxy must pass every case. A fault must fail the cases that
 [`contract/referee.json`](contract/referee.json) names for it, and the other cases need not judge it.
@@ -273,8 +273,8 @@ It prints each wrong verdict and a line with the counts.
 | 2 | the tool failed, or the table does not match the faults and variants of `traceref` |
 | 4 | no wrong verdict, but at least one case lacked enough evidence |
 
-The table has 4,241 verdicts on 213 proxies. The reference proxy and its 21 variants each face
-174 cases. Another 413 pairs check how the cases judge planted faults. See the
+The table has 5,908 verdicts on 234 proxies. The reference proxy and its 24 variants each face
+214 cases, less four that do not apply to `target-upper`. Another 562 pairs check how the cases judge planted faults. See the
 [review of the verdicts](contract/REFEREE.md) for the runs, the limits of the evidence and the
 cost of adding more cases.
 

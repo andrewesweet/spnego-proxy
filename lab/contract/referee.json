@@ -23,7 +23,8 @@
     "tls-bad-name-mapping",
     "tls-below-1-2-refused",
     "tls-tunnel-half-close*",
-    "library-*"
+    "library-*",
+    "octets-*"
   ],
   "not_applicable": {},
   "variants": {
@@ -48,9 +49,202 @@
     "slow-relay": {},
     "tls-choices": {},
     "tls-details": {},
-    "udp-copy": {}
+    "udp-copy": {},
+    "refuse-fragment": {},
+    "keep-origin": {},
+    "target-upper": {
+      "b3-2-upstream-407-get": "compares the whole absolute target with case, which a proxy may change in scheme and host",
+      "keepalive-2-open-breaker": "compares the whole absolute target with case, which a proxy may change in scheme and host",
+      "rule-breaker-3-abandoned-login": "compares the whole absolute target with case, which a proxy may change in scheme and host",
+      "rule-tunnel-18-no-reuse": "compares the whole absolute target with case, which a proxy may change in scheme and host"
+    }
   },
   "faults": {
+    "octets-wrong-route": [
+      "octets-direct-absolute-dots",
+      "octets-direct-absolute-escapes",
+      "octets-direct-absolute-fragment",
+      "octets-direct-absolute-high",
+      "octets-direct-absolute-percent",
+      "octets-direct-absolute-printable",
+      "octets-direct-absolute-slashes",
+      "octets-direct-methods",
+      "octets-direct-origin-dots",
+      "octets-direct-origin-escapes",
+      "octets-direct-origin-fragment",
+      "octets-direct-origin-high",
+      "octets-direct-origin-percent",
+      "octets-direct-origin-printable",
+      "octets-direct-origin-slashes",
+      "octets-direct-userinfo"
+    ],
+    "octets-empty-query": [
+      "octets-direct-absolute-escapes",
+      "octets-direct-origin-escapes",
+      "octets-trace-escapes",
+      "octets-upstream-absolute-escapes",
+      "octets-upstream-origin-escapes"
+    ],
+    "octets-encode": [
+      "octets-direct-absolute-high",
+      "octets-direct-absolute-printable",
+      "octets-direct-methods",
+      "octets-direct-origin-high",
+      "octets-direct-origin-printable",
+      "octets-direct-userinfo",
+      "octets-trace-high",
+      "octets-trace-printable",
+      "octets-trace-userinfo",
+      "octets-upstream-absolute-high",
+      "octets-upstream-absolute-printable",
+      "octets-upstream-methods",
+      "octets-upstream-origin-high",
+      "octets-upstream-origin-printable",
+      "octets-upstream-userinfo"
+    ],
+    "octets-encode-query": [
+      "octets-direct-absolute-high",
+      "octets-direct-absolute-printable",
+      "octets-direct-methods",
+      "octets-direct-origin-high",
+      "octets-direct-origin-printable",
+      "octets-trace-high",
+      "octets-trace-printable",
+      "octets-upstream-absolute-high",
+      "octets-upstream-absolute-printable",
+      "octets-upstream-methods",
+      "octets-upstream-origin-high",
+      "octets-upstream-origin-printable"
+    ],
+    "octets-encode-direct": [
+      "octets-direct-absolute-high",
+      "octets-direct-absolute-printable",
+      "octets-direct-methods",
+      "octets-direct-origin-high",
+      "octets-direct-origin-printable",
+      "octets-direct-userinfo"
+    ],
+    "octets-encode-origin": [
+      "octets-direct-methods",
+      "octets-direct-origin-high",
+      "octets-direct-origin-printable",
+      "octets-trace-high",
+      "octets-trace-printable",
+      "octets-upstream-methods",
+      "octets-upstream-origin-high",
+      "octets-upstream-origin-printable"
+    ],
+    "octets-encode-method": [
+      "octets-direct-methods",
+      "octets-upstream-methods"
+    ],
+    "octets-encode-trace": [
+      "octets-trace-high",
+      "octets-trace-printable",
+      "octets-trace-userinfo"
+    ],
+    "octets-encode-percent": [
+      "octets-direct-absolute-percent",
+      "octets-direct-methods",
+      "octets-direct-origin-percent",
+      "octets-direct-userinfo",
+      "octets-trace-percent",
+      "octets-trace-userinfo",
+      "octets-upstream-absolute-percent",
+      "octets-upstream-methods",
+      "octets-upstream-origin-percent",
+      "octets-upstream-userinfo"
+    ],
+    "octets-encode-fragment": [
+      "octets-direct-absolute-fragment",
+      "octets-direct-origin-fragment",
+      "octets-trace-fragment",
+      "octets-upstream-absolute-fragment",
+      "octets-upstream-origin-fragment"
+    ],
+    "octets-drop-fragment": [
+      "octets-direct-absolute-fragment",
+      "octets-direct-origin-fragment",
+      "octets-trace-fragment",
+      "octets-upstream-absolute-fragment",
+      "octets-upstream-origin-fragment"
+    ],
+    "octets-refuse": [
+      "octets-direct-absolute-high",
+      "octets-direct-absolute-percent",
+      "octets-direct-absolute-printable",
+      "octets-direct-methods",
+      "octets-direct-origin-high",
+      "octets-direct-origin-percent",
+      "octets-direct-origin-printable",
+      "octets-direct-userinfo",
+      "octets-trace-high",
+      "octets-trace-percent",
+      "octets-trace-printable",
+      "octets-trace-userinfo",
+      "octets-upstream-absolute-high",
+      "octets-upstream-absolute-percent",
+      "octets-upstream-absolute-printable",
+      "octets-upstream-methods",
+      "octets-upstream-origin-high",
+      "octets-upstream-origin-percent",
+      "octets-upstream-origin-printable",
+      "octets-upstream-userinfo"
+    ],
+    "octets-refuse-userinfo": [
+      "octets-direct-userinfo",
+      "octets-trace-userinfo",
+      "octets-upstream-userinfo"
+    ],
+    "octets-leak-userinfo": [
+      "octets-direct-userinfo",
+      "octets-trace-userinfo",
+      "octets-upstream-userinfo"
+    ],
+    "octets-decode": [
+      "octets-direct-absolute-dots",
+      "octets-direct-absolute-escapes",
+      "octets-direct-methods",
+      "octets-direct-origin-dots",
+      "octets-direct-origin-escapes",
+      "octets-trace-dots",
+      "octets-trace-escapes",
+      "octets-upstream-absolute-dots",
+      "octets-upstream-absolute-escapes",
+      "octets-upstream-methods",
+      "octets-upstream-origin-dots",
+      "octets-upstream-origin-escapes"
+    ],
+    "octets-case": [
+      "octets-direct-absolute-dots",
+      "octets-direct-absolute-escapes",
+      "octets-direct-origin-dots",
+      "octets-direct-origin-escapes",
+      "octets-trace-dots",
+      "octets-trace-escapes",
+      "octets-upstream-absolute-dots",
+      "octets-upstream-absolute-escapes",
+      "octets-upstream-origin-dots",
+      "octets-upstream-origin-escapes"
+    ],
+    "octets-dots": [
+      "octets-direct-absolute-dots",
+      "octets-direct-methods",
+      "octets-direct-origin-dots",
+      "octets-trace-dots",
+      "octets-upstream-absolute-dots",
+      "octets-upstream-methods",
+      "octets-upstream-origin-dots"
+    ],
+    "octets-slashes": [
+      "octets-direct-absolute-slashes",
+      "octets-direct-methods",
+      "octets-direct-origin-slashes",
+      "octets-trace-slashes",
+      "octets-upstream-absolute-slashes",
+      "octets-upstream-methods",
+      "octets-upstream-origin-slashes"
+    ],
     "fifo-stop": [
       "rule-breaker-fifo-stop"
     ],

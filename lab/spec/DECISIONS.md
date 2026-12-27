@@ -57,6 +57,7 @@ product owner.
 | HTTP-16 | Check the request target before forwarding, logging or local TRACE. Preserve paths that start with two slashes. |
 | HTTP-17 | Apply a separate 1 MiB limit and 8 KiB tolerance to each response head, including an agreement. |
 | HTTP-18 | Relay a short error within one second during a blocked upload. Preserve both bodies after an early success or redirect. |
+| HTTP-19 | Serve a lone percent sign, printable characters outside RFC 3986 and octets above 0x7F in path and query unchanged, because common clients send such targets. This departs from the advice in RFC 9112 §3.2 to answer 400 or 301. A target with `#` may get 400. |
 | BREAKER-18 | After startup wait for a complete pipe value across short gaps between writers. Discard partial input at the read limit. |
 | BREAKER-7 to 11 | Test cache replacement where applicable, unusable service grants and clock changes at the native boundaries. |
 | TUNNEL-21 | Less than two per cent of one core for 200 idle tunnels over five seconds. |
