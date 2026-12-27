@@ -171,14 +171,19 @@ func (r *tunnelRig) answer(pc *ptConn) {
 }
 
 func (r *tunnelRig) open(ctx context.Context, target string, extra ...string) (*tunnel, error) {
-	ch := make(chan *tunnelEnd, 1)
-	r.mu.Lock()
-	r.wanted[target] = ch
-	r.mu.Unlock()
 	conn, err := ptDialProxy(ctx, r.p.Addr)
 	if err != nil {
 		return nil, fmt.Errorf("dial proxy: %w", err)
 	}
+	return r.openOn(conn, target, extra...)
+}
+
+// openOn opens a tunnel for a client that is connected already.
+func (r *tunnelRig) openOn(conn net.Conn, target string, extra ...string) (*tunnel, error) {
+	ch := make(chan *tunnelEnd, 1)
+	r.mu.Lock()
+	r.wanted[target] = ch
+	r.mu.Unlock()
 	resp, br, err := ptOpenTunnel(conn, target, extra...)
 	if err != nil {
 		_ = conn.Close()
@@ -445,10 +450,7 @@ func runBlocked(ctx context.Context, cc *CaseContext, side string, judge func(*b
 	if err := judge(b); err != nil {
 		return err
 	}
-	if errs := rig.srv.Errors(); len(errs) > 0 {
-		return fmt.Errorf("upstream proxy: %s", strings.Join(errs, "; "))
-	}
-	return nil
+	return rig.srv.verdict()
 }
 
 // runPtRuleTunnel16Blocked is FEAT-RULE-41 for a write that finds no room: the

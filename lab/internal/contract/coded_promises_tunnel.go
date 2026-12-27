@@ -76,7 +76,8 @@ type ptServer struct {
 	mu        sync.Mutex
 	conns     map[*ptConn]struct{}
 	accepted  int
-	errs      []string
+	errs      []string // about the proxy
+	voids     []string // about the script
 }
 
 func ptStartServer(tlsConf *tls.Config, handler func(*ptConn)) (*ptServer, error) {
@@ -152,10 +153,25 @@ func (s *ptServer) AddErr(format string, args ...any) {
 	s.mu.Unlock()
 }
 
-func (s *ptServer) Errors() []string {
+// AddVoid records a failure of the script itself, which says nothing about the
+// proxy.
+func (s *ptServer) AddVoid(format string, args ...any) {
+	s.mu.Lock()
+	s.voids = append(s.voids, fmt.Sprintf(format, args...))
+	s.mu.Unlock()
+}
+
+// verdict is the error of what the script saw.
+func (s *ptServer) verdict() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]string(nil), s.errs...)
+	switch {
+	case len(s.errs) > 0:
+		return fmt.Errorf("far side: %s", strings.Join(s.errs, "; "))
+	case len(s.voids) > 0:
+		return notMeasured("far side: %s", strings.Join(s.voids, "; "))
+	}
+	return nil
 }
 
 func (s *ptServer) Accepted() int {
@@ -556,7 +572,7 @@ func ptTunnel15Sub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixt
 			select {
 			case <-ready:
 			case <-time.After(3 * time.Second):
-				pc.srv.AddErr("client did not become ready")
+				pc.srv.AddVoid("client did not become ready")
 				return
 			}
 			if _, err := pc.conn.Write(payload); err != nil {
@@ -564,7 +580,7 @@ func ptTunnel15Sub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixt
 				return
 			}
 			if err := ptWaitFarProxyReceived(pc, 3*time.Second); err != nil {
-				pc.srv.AddErr("proxy did not receive far-side payload: %v", err)
+				pc.srv.AddVoid("proxy did not receive far-side payload: %v", err)
 				return
 			}
 			at := time.Now()
@@ -627,8 +643,8 @@ func ptTunnel15Sub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixt
 		select {
 		case rAt = <-resetCh:
 		case <-time.After(time.Second):
-			if errs := srv.Errors(); len(errs) > 0 {
-				return notMeasured("far side script: %s", strings.Join(errs, "; "))
+			if err := srv.verdict(); err != nil {
+				return err
 			}
 			return notMeasured("far side recorded no reset time before the client reset")
 		}
@@ -638,8 +654,8 @@ func ptTunnel15Sub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixt
 		if at.Sub(rAt) > ptF+ptTol {
 			return fmt.Errorf("client reset came %s after far-side reset, want at once or within F=5s", at.Sub(rAt).Round(time.Millisecond))
 		}
-		if errs := srv.Errors(); len(errs) > 0 {
-			return notMeasured("far side script: %s", strings.Join(errs, "; "))
+		if err := srv.verdict(); err != nil {
+			return err
 		}
 		return nil
 	}
@@ -681,8 +697,8 @@ func ptTunnel15Sub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixt
 	if res.at.Sub(abortAt) > ptF+ptTol {
 		return fmt.Errorf("far side reset came %s after client reset, want at once or within F=5s", res.at.Sub(abortAt).Round(time.Millisecond))
 	}
-	if errs := srv.Errors(); len(errs) > 0 {
-		return notMeasured("far side script: %s", strings.Join(errs, "; "))
+	if err := srv.verdict(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -720,7 +736,7 @@ func ptTunnel15NormalEndSub(ctx context.Context, cc *CaseContext, k *env.KDC, fx
 		select {
 		case <-trigger:
 		case <-time.After(3 * time.Second):
-			pc.srv.AddErr("client did not trigger abort after normal end")
+			pc.srv.AddVoid("client did not trigger abort after normal end")
 			return
 		}
 		pc.Reset()
@@ -768,8 +784,8 @@ func ptTunnel15NormalEndSub(ctx context.Context, cc *CaseContext, k *env.KDC, fx
 	buf := make([]byte, 1)
 	_, _ = conn.Read(buf)
 	_ = conn.SetDeadline(time.Time{})
-	if errs := srv.Errors(); len(errs) > 0 {
-		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+	if err := srv.verdict(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -794,25 +810,19 @@ func ptTunnel16Env(ctx context.Context, cc *CaseContext, run func(*env.KDC, *tls
 
 func runPtRuleTunnel16Idle(ctx context.Context, cc *CaseContext) error {
 	return ptTunnel16Env(ctx, cc, func(k *env.KDC, fx *tlsFixtures) error {
-		var failures []error
-		for _, link := range []string{"plain", "tls13"} {
-			if err := ptTunnel16IdleSub(ctx, cc, k, fx, link); err != nil {
-				failures = append(failures, fmt.Errorf("idle-silence/%s: %w", link, err))
-			}
-		}
-		return errors.Join(failures...)
+		return together(map[string]func() error{
+			"idle-silence/plain": func() error { return ptTunnel16IdleSub(ctx, cc, k, fx, "plain") },
+			"idle-silence/tls13": func() error { return ptTunnel16IdleSub(ctx, cc, k, fx, "tls13") },
+		})
 	})
 }
 
 func runPtRuleTunnel16Progress(ctx context.Context, cc *CaseContext) error {
 	return ptTunnel16Env(ctx, cc, func(k *env.KDC, fx *tlsFixtures) error {
-		var failures []error
-		for _, dir := range []string{"far", "client"} {
-			if err := ptTunnel16ProgressSub(ctx, cc, k, dir); err != nil {
-				failures = append(failures, fmt.Errorf("progress-keeps-idle/%s: %w", dir, err))
-			}
-		}
-		return errors.Join(failures...)
+		return together(map[string]func() error{
+			"progress-keeps-idle/far":    func() error { return ptTunnel16ProgressSub(ctx, cc, k, "far") },
+			"progress-keeps-idle/client": func() error { return ptTunnel16ProgressSub(ctx, cc, k, "client") },
+		})
 	})
 }
 
@@ -917,8 +927,8 @@ func ptTunnel16IdleSub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tls
 	case <-time.After(wait):
 		return fmt.Errorf("far side did not observe a reset by its own T+F+1s deadline")
 	}
-	if errs := srv.Errors(); len(errs) > 0 {
-		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+	if err := srv.verdict(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1057,8 +1067,8 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 		case <-time.After(wait):
 			return fmt.Errorf("far->client progress: far side did not end by its own T+F+1s deadline")
 		}
-		if errs := srv.Errors(); len(errs) > 0 {
-			return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+		if err := srv.verdict(); err != nil {
+			return err
 		}
 		return nil
 	}
@@ -1120,8 +1130,8 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 	case <-time.After(wait):
 		return fmt.Errorf("client->far progress: far side did not end by its own T+F+1s deadline")
 	}
-	if errs := srv.Errors(); len(errs) > 0 {
-		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+	if err := srv.verdict(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1137,19 +1147,12 @@ func runPtRuleTunnel17(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer k.Stop()
-	var failures []error
-	if err := ptTunnel17OpenTunnelDrain(ctx, cc, k); err != nil {
-		failures = append(failures, fmt.Errorf("open-tunnel/D=2s: %w", err))
-	}
-	for _, d := range []string{"0", "-1s"} {
-		if err := ptTunnel17ZeroDrain(ctx, cc, k, d); err != nil {
-			failures = append(failures, fmt.Errorf("open-tunnel/D=%s: %w", d, err))
-		}
-	}
-	if err := ptTunnel17AdmittedConnect(ctx, cc, k); err != nil {
-		failures = append(failures, fmt.Errorf("admitted-CONNECT-before-signal: %w", err))
-	}
-	return errors.Join(failures...)
+	return together(map[string]func() error{
+		"open-tunnel/D=2s":               func() error { return ptTunnel17OpenTunnelDrain(ctx, cc, k) },
+		"open-tunnel/D=0":                func() error { return ptTunnel17ZeroDrain(ctx, cc, k, "0") },
+		"open-tunnel/D=-1s":              func() error { return ptTunnel17ZeroDrain(ctx, cc, k, "-1s") },
+		"admitted-CONNECT-before-signal": func() error { return ptTunnel17AdmittedConnect(ctx, cc, k) },
+	})
 }
 
 func ptTunnel17OpenTunnelDrain(ctx context.Context, cc *CaseContext, k *env.KDC) error {
@@ -1184,7 +1187,7 @@ func ptTunnel17DrainSub(ctx context.Context, cc *CaseContext, k *env.KDC, dVal s
 			select {
 			case <-answerNow:
 			case <-time.After(3 * time.Second):
-				pc.srv.AddErr("test did not release 200")
+				pc.srv.AddVoid("test did not release 200")
 				return
 			}
 		}
@@ -1317,8 +1320,8 @@ func ptTunnel17DrainSub(ctx context.Context, cc *CaseContext, k *env.KDC, dVal s
 		case <-time.After(3 * time.Second):
 			return fmt.Errorf("admitted tunnel far side did not observe the reset at D=%s", dVal)
 		}
-		if errs := srv.Errors(); len(errs) > 0 {
-			return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+		if err := srv.verdict(); err != nil {
+			return err
 		}
 		return nil
 	}
@@ -1415,8 +1418,8 @@ func ptTunnel17DrainSub(ctx context.Context, cc *CaseContext, k *env.KDC, dVal s
 	case <-time.After(3 * time.Second):
 		return fmt.Errorf("far side did not observe the reset at D=%s", dVal)
 	}
-	if errs := srv.Errors(); len(errs) > 0 {
-		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+	if err := srv.verdict(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1449,26 +1452,86 @@ func runPtRuleTunnel6Setup(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer k.Stop()
-	var failures []error
-	if err := ptTunnel6InterimSub(ctx, cc, k); err != nil {
-		failures = append(failures, fmt.Errorf("interim-103s-forever: %w", err))
+	return together(map[string]func() error{
+		"interim-103s-forever": func() error { return ptTunnel6InterimSub(ctx, cc, k) },
+		"after-first-407":      func() error { return ptTunnel6After407Sub(ctx, cc, k) },
+		"while-waiting-for-KDC": func() error {
+			frozen, err := startFreshKDC(ctx) // it stands still in between
+			if err != nil {
+				return err
+			}
+			defer frozen.Stop()
+			return ptTunnel6KDCWaitSub(ctx, cc, frozen)
+		},
+		"idle-before-CONNECT":  func() error { return ptTunnel6IdleSub(ctx, cc, k) },
+		"connection-attempt":   func() error { return ptTunnel6DialSub(ctx, cc, k) },
+		"disabled-by-0":        func() error { return ptTunnel6DisabledSub(ctx, cc, k) },
+		"default-10m-usage":    func() error { return ptTunnel6DefaultUsage(ctx, cc) },
+		"max-conns-queue-time": func() error { return ptTunnel6QueueSub(ctx, cc, k) },
+	})
+}
+
+// ptTunnel6IdleSub sends its CONNECT when more than S has passed since the
+// client connected. S starts at the admission.
+func ptTunnel6IdleSub(ctx context.Context, cc *CaseContext, k *env.KDC) error {
+	const S = 2 * time.Second
+	rig, err := newTunnelRig()
+	if err != nil {
+		return err
 	}
-	if err := ptTunnel6After407Sub(ctx, cc, k); err != nil {
-		failures = append(failures, fmt.Errorf("after-first-407: %w", err))
+	defer rig.close()
+	rig.p, err = cc.startProxy(ctx, k, rig.srv.Addr(), nil, "-connect-ports", "443", "-tunnel-setup-timeout", S.String())
+	if err != nil {
+		return err
 	}
-	if err := ptTunnel6KDCWaitSub(ctx, cc, k); err != nil {
-		failures = append(failures, fmt.Errorf("while-waiting-for-KDC: %w", err))
+	conn, err := ptDialProxy(ctx, rig.p.Addr)
+	if err != nil {
+		return fmt.Errorf("dial proxy: %w", err)
 	}
-	if err := ptTunnel6DisabledSub(ctx, cc, k); err != nil {
-		failures = append(failures, fmt.Errorf("disabled-by-0: %w", err))
+	defer conn.Close()
+	if err := sleepCtx(ctx, S+ptTol+300*time.Millisecond); err != nil {
+		return err
 	}
-	if err := ptTunnel6DefaultUsage(ctx, cc); err != nil {
-		failures = append(failures, fmt.Errorf("default-10m-usage: %w", err))
+	if _, err := rig.openOn(conn, "example.com:443"); err != nil {
+		return fmt.Errorf("%s after the client connected, with S=%s: %w", S+ptTol+300*time.Millisecond, S, err)
 	}
-	if err := ptTunnel6QueueSub(ctx, cc, k); err != nil {
-		failures = append(failures, fmt.Errorf("max-conns-queue-time: %w", err))
+	return rig.srv.verdict()
+}
+
+// ptTunnel6DialSub has an upstream proxy that never completes the handshake of
+// TCP. C ends the attempt.
+func ptTunnel6DialSub(ctx context.Context, cc *CaseContext, k *env.KDC) error {
+	const C = time.Second
+	silent, err := startConnectTimeoutAddr()
+	if err != nil {
+		return notMeasured("an address that does not answer: %w", err)
 	}
-	return errors.Join(failures...)
+	defer silent.Close()
+	p, err := cc.startProxy(ctx, k, silent.Addr(), nil, "-connect-ports", "443", "-dial-timeout", C.String())
+	if err != nil {
+		return err
+	}
+	defer p.Stop()
+	conn, err := ptDialProxy(ctx, p.Addr)
+	if err != nil {
+		return fmt.Errorf("dial proxy: %w", err)
+	}
+	defer conn.Close()
+	sent := time.Now()
+	if err := ptWriteConnect(conn, "example.com:443"); err != nil {
+		return fmt.Errorf("write CONNECT: %w", err)
+	}
+	final, at, err := ptReadRefusal(conn, C+3*time.Second)
+	if err != nil {
+		return fmt.Errorf("no refusal after C=%s: %w", C, err)
+	}
+	if final.status != 504 {
+		return fmt.Errorf("status after C=%s: want 504, got %d", C, final.status)
+	}
+	if took := at.Sub(sent); took > C+ptTol {
+		return fmt.Errorf("the 504 came %s after the CONNECT, with C=%s", took.Round(time.Millisecond), C)
+	}
+	return checkOwnError(final.fields, "connection_timeout")
 }
 
 func ptTunnel6InterimSub(ctx context.Context, cc *CaseContext, k *env.KDC) error {
@@ -1534,8 +1597,8 @@ func ptTunnel6InterimSub(ctx context.Context, cc *CaseContext, k *env.KDC) error
 				answerAt.Sub(contact).Round(time.Millisecond))
 		}
 	}
-	if errs := srv.Errors(); len(errs) > 0 {
-		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+	if err := srv.verdict(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1618,8 +1681,8 @@ func ptTunnel6After407Sub(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 		return fmt.Errorf("504 arrived %s after first contact with S=3s, want no later than S+1s (a 407 must not restart S)",
 			answerAt.Sub(contact).Round(time.Millisecond))
 	}
-	if errs := srv.Errors(); len(errs) > 0 {
-		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+	if err := srv.verdict(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1663,10 +1726,10 @@ func ptTunnel6KDCWaitSub(ctx context.Context, cc *CaseContext, k *env.KDC) error
 	defer p.Stop()
 	pid, err := ptReadKDCPID(k)
 	if err != nil {
-		return err
+		return notMeasured("pid of the KDC: %w", err)
 	}
 	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
-		return fmt.Errorf("freeze lab KDC: %w", err)
+		return notMeasured("freeze lab KDC: %w", err)
 	}
 	resumed := false
 	resume := func() {
@@ -1761,8 +1824,8 @@ func ptTunnel6DisabledSub(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 		return fmt.Errorf("-tunnel-setup-timeout 0 must switch S off: got status %d (Proxy-Status %q) while upstream sent 103s then 200",
 			code, ruleHeaderJoined(fields, "Proxy-Status"))
 	}
-	if errs := srv.Errors(); len(errs) > 0 {
-		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+	if err := srv.verdict(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1894,8 +1957,8 @@ func ptTunnel6QueueSub(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 	if _, err := io.ReadFull(br2, banner); err != nil || string(banner) != "PT-T6-QUEUE-BANNER" {
 		return fmt.Errorf("second tunnel banner after queue wait: got %q err %v", string(banner), err)
 	}
-	if errs := srv.Errors(); len(errs) > 0 {
-		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+	if err := srv.verdict(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -2053,8 +2116,8 @@ func runPtRuleTunnel19(ctx context.Context, cc *CaseContext) error {
 	if !sawC {
 		return errors.New("third client got 200 without an upstream CONNECT after the place was freed")
 	}
-	if errs := srv.Errors(); len(errs) > 0 {
-		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+	if err := srv.verdict(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -2336,8 +2399,8 @@ func ptLogCaseShutdown(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 	if err := ptCheckLogLineLeak(entry, []string{gotToken}); err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}
-	if errs := srv.Errors(); len(errs) > 0 {
-		return fmt.Errorf("shutdown far side script: %s", strings.Join(errs, "; "))
+	if err := srv.verdict(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -2356,7 +2419,6 @@ type ptRecordRequest struct {
 type ptRecordConn struct {
 	idx       int
 	accepted  time.Time
-	mu        sync.Mutex
 	requests  []ptRecordRequest
 	bytesRead int64
 }
@@ -2731,8 +2793,8 @@ func ptTunnel7CloseNoAnswer(ctx context.Context, cc *CaseContext, k *env.KDC) er
 		return fmt.Errorf("upstream closed without an answer: upstream saw %d CONNECT(s), want exactly 1 (no second CONNECT after a lost answer)",
 			got)
 	}
-	if errs := srv.Errors(); len(errs) > 0 {
-		return fmt.Errorf("far side script: %s", strings.Join(errs, "; "))
+	if err := srv.verdict(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -2880,8 +2942,8 @@ func runPtRuleTunnel9PassedOn(ctx context.Context, cc *CaseContext) error {
 		}
 	}
 	mu.Unlock()
-	if errs := srv.Errors(); len(errs) > 0 {
-		failures = append(failures, fmt.Errorf("far side script: %s", strings.Join(errs, "; ")))
+	if err := srv.verdict(); err != nil {
+		failures = append(failures, err)
 	}
 	return errors.Join(failures...)
 }

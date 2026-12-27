@@ -229,10 +229,7 @@ func ptLogCaseMainReasons(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 	for _, line := range lines {
 		errs = append(errs, ptCheckLogLineLeak(line, tokens))
 	}
-	for _, text := range rig.srv.Errors() {
-		errs = append(errs, fmt.Errorf("upstream proxy: %s", text))
-	}
-	return errors.Join(errs...)
+	return errors.Join(append(errs, rig.srv.verdict())...)
 }
 
 // ptRefused sends a CONNECT that gets a 403.

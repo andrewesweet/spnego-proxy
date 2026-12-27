@@ -141,25 +141,6 @@ func promiseMethodCount(reqs []*Message, method string) int {
 	return n
 }
 
-func promiseWaitFor(ctx context.Context, timeout time.Duration, what string, fn func() (bool, error)) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		ok, err := fn()
-		if err != nil {
-			return err
-		}
-		if ok {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timeout after %s waiting for %s", timeout, what)
-		}
-		if err := sleepCtx(ctx, 20*time.Millisecond); err != nil {
-			return err
-		}
-	}
-}
-
 // ---------------------------------------------------------------------------
 // FEAT-RULE-30 / BREAKER-2 (B1)
 

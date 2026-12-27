@@ -225,7 +225,7 @@ func startR2KDCErrorRelay(k *env.KDC, code byte) (*r2KDCErrorRelay, error) {
 		break
 	}
 	if tcp == nil || udp == nil {
-		return nil, errors.New("could not bind TCP and UDP relay on one port")
+		return nil, notMeasured("could not bind TCP and UDP relay on one port")
 	}
 	r := &r2KDCErrorRelay{target: target, code: code, tcp: tcp, udp: udp, port: port}
 	r.wg.Go(func() {
