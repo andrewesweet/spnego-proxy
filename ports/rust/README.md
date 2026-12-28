@@ -220,6 +220,13 @@ The proxy reads the server's answer while it sends the request body. A final 4xx
 the upload. The client gets the whole error with `Connection: close`, and the proxy reads on for
 at most 5 s (F) so that the rest of the body cannot destroy the answer.
 
+A server may read the request to its end before it finishes the error. So the proxy ends its
+sending to the server once the answer has paused for 5 s, or for half of R (`-response-timeout`)
+if that is shorter. Each part of the answer starts the pause again. An earlier end would make some
+servers drop the rest of their answer. The same holds when a client breaks off its upload after
+the answer has begun. A TLS upstream gets `close_notify` and FIN, or FIN alone if a TLS record is
+stuck half sent, because no alert fits there.
+
 After any other final answer the server gets the rest of the body, also when the answer is
 complete first. The client may pause as before. The upload ends early when the server closes the
 connection or takes nothing for R (`-response-timeout`). A client that never got its

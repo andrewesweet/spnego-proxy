@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::future::poll_fn;
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ProxyError, tls_error};
-use crate::halves::Halves;
+use crate::halves::{Halves, Writer};
 use crate::http::body::{Framing, FramingError, ResponseBody, response_body};
 use crate::http::head::{
     Digits, RESPONSE_HOP_BY_HOP, ResponseError, ResponseHead, Version, parse_response,
@@ -80,7 +80,8 @@ pub fn version_digits(version: Version) -> &'static [u8] {
 /// Sends `head` and the request body, and relays the response. The two overlap: a server may
 /// answer before it has the whole body, and a client may wait for `100 Continue` to send it.
 ///
-/// An error answer ends the upload. After any other the server gets the rest of it.
+/// An error answer ends the upload. After any other the server gets the rest of it. A server whose
+/// upload has stopped learns of that end only when its answer pauses.
 pub async fn exchange<C, S>(
     client: (&mut C, &mut BytesMut),
     server: (&mut S, &mut BytesMut),
@@ -95,48 +96,37 @@ where
     let (mut client_read, mut client_write) = client.0.halves();
     let (mut server_read, mut server_write) = server.0.halves();
     let patience = Patience::new(terms.response_timeout);
-    // A server can answer before the upload finishes. The final head may
-    // still be buffered when the client stops sending the request.
-    let server_answered = AtomicBool::new(false);
-    let upload_ends = AtomicBool::new(false);
-    // Without this a client that waited to be asked for its body will not send it any more.
-    let uploading = AtomicBool::new(!terms.expects_continue);
+    let course = Course {
+        uploading: AtomicBool::new(!terms.expects_continue),
+        ..Course::default()
+    };
     patience.consumed.store(
         matches!(framing, Framing::None | Framing::Length(0)),
         Ordering::Relaxed,
     );
 
-    let send = async {
-        let mut out = Gather::new(Noted::new(&mut server_write, &patience));
-        out.write_all(head).await.map_err(CopyError::Write)?;
-        let coding = if framing == Framing::Chunked {
-            Coding::Chunked { trailers: false }
-        } else {
-            Coding::Identity
-        };
-        let mut source = Source::heard_by(&mut client_read, client.1, &patience);
-        if terms.expects_continue && !matches!(framing, Framing::None | Framing::Length(0)) {
-            // The server's turn: it may not keep the client waiting for longer than the limit.
-            out.flush().await.map_err(CopyError::Write)?;
-            patience.set(Progress::AwaitingContinue(Instant::now()));
-            source.arrival().await.map_err(CopyError::Read)?;
-            patience.may_send();
-            uploading.store(true, Ordering::Relaxed);
-        }
-        copy_body(&mut source, framing, &mut out, coding).await
-    };
+    let client = (&mut client_read, client.1);
+    let send = send_request(
+        client,
+        &mut server_write,
+        head,
+        framing,
+        terms,
+        &patience,
+        &course,
+    );
     tokio::pin!(send);
     let mut sending = true;
     let result = {
         let answer = async {
             let mut source = Source::with_patience(&mut server_read, server.1, &patience);
             let head = final_head(&mut source, &mut client_write, &patience, terms).await?;
-            server_answered.store(true, Ordering::Relaxed);
+            course.server_answered.store(true, Ordering::Relaxed);
             if head.status >= 400 {
-                upload_ends.store(true, Ordering::Relaxed);
+                course.upload_ends.store(true, Ordering::Relaxed);
             }
             if patience.answer_begins() {
-                uploading.store(true, Ordering::Relaxed);
+                course.uploading.store(true, Ordering::Relaxed);
             }
             relay_response(head, &mut source, &mut client_write, &patience, terms).await
         };
@@ -147,25 +137,29 @@ where
             // go, each time, and the other would then never see that its socket is ready.
             let event = poll_fn(|cx| {
                 answer_first = !answer_first;
+                let ended = course.upload_ends.load(Ordering::Relaxed);
                 for turn in [answer_first, !answer_first] {
                     if turn {
                         if let Poll::Ready(result) = answer.as_mut().poll(cx) {
                             return Poll::Ready(Event::Answered(result));
                         }
-                    } else if sending
-                        && !upload_ends.load(Ordering::Relaxed)
-                        && let Poll::Ready(outcome) = send.as_mut().poll(cx)
-                    {
+                    } else if sending && let Poll::Ready(outcome) = send.as_mut().poll(cx) {
                         return Poll::Ready(Event::Uploaded(outcome));
                     }
+                }
+                // The upload may have had its turn before the answer ended it.
+                if course.upload_ends.load(Ordering::Relaxed) != ended {
+                    cx.waker().wake_by_ref();
                 }
                 Poll::Pending
             });
             match event.await {
                 Event::Uploaded(outcome) => {
                     sending = false;
-                    let answered = server_answered.load(Ordering::Relaxed);
-                    patience.set(after_upload(outcome, answered)?);
+                    // There is none if the upload stopped after the answer had begun.
+                    if let Some(outcome) = outcome {
+                        patience.set(after_upload(outcome)?);
+                    }
                 }
                 // Part of the request may still be unread. Then neither connection can be reused, as
                 // `relay_response` has seen in the progress.
@@ -173,11 +167,14 @@ where
             }
         }
     };
+    course.answer_over.store(true, Ordering::Relaxed);
     let consumed = || patience.consumed.load(Ordering::Relaxed);
     match result {
         Ok(true) => Ok(Done::Reusable),
         Ok(false) => {
-            if sending && uploading.load(Ordering::Relaxed) && !upload_ends.load(Ordering::Relaxed)
+            if sending
+                && course.uploading.load(Ordering::Relaxed)
+                && !course.upload_ends.load(Ordering::Relaxed)
             {
                 finish_upload(send, &mut server_read, &patience).await;
             }
@@ -196,14 +193,102 @@ where
     }
 }
 
+/// What the two directions of an exchange tell each other.
+#[derive(Default)]
+struct Course {
+    /// A server can answer before the upload finishes. The final head may still be buffered when
+    /// the client stops sending the request.
+    server_answered: AtomicBool,
+    /// All of the answer has been relayed, or it failed.
+    answer_over: AtomicBool,
+    /// No more of the request goes out, although it is not whole.
+    upload_ends: AtomicBool,
+    /// Without this a client that waited to be asked for its body will not send it any more.
+    uploading: AtomicBool,
+}
+
+/// Sends the request until it is whole or refused. An upload that stops after the answer has begun
+/// has no outcome: this then goes on until the server has been told, if the answer needs that.
+async fn send_request<R, S>(
+    client: (&mut R, &mut BytesMut),
+    server: &mut Writer<'_, S>,
+    head: &[u8],
+    framing: Framing,
+    terms: &Terms<'_>,
+    patience: &Patience,
+    course: &Course,
+) -> Option<Result<(), CopyError>>
+where
+    R: AsyncRead + Unpin + Socket,
+    S: Halves,
+{
+    let outcome = {
+        let mut upload = pin!(upload(
+            client, server, head, framing, terms, patience, course
+        ));
+        poll_fn(|cx| {
+            if course.upload_ends.load(Ordering::Relaxed) {
+                return Poll::Ready(None);
+            }
+            upload.as_mut().poll(cx).map(Some)
+        })
+        .await
+    };
+    match outcome {
+        // The answer has begun and does not depend on the rest of the request.
+        Some(Err(_)) if course.server_answered.load(Ordering::Relaxed) => {
+            course.upload_ends.store(true, Ordering::Relaxed);
+            patience.set(Progress::Refused(Instant::now()));
+        }
+        Some(outcome) => return Some(outcome),
+        None => {}
+    }
+    if !course.answer_over.load(Ordering::Relaxed) {
+        patience.answer_pauses().await;
+        server.end_sending();
+    }
+    None
+}
+
+/// Sends `head` and the whole body.
+async fn upload<R, W>(
+    client: (&mut R, &mut BytesMut),
+    server: &mut W,
+    head: &[u8],
+    framing: Framing,
+    terms: &Terms<'_>,
+    patience: &Patience,
+    course: &Course,
+) -> Result<(), CopyError>
+where
+    R: AsyncRead + Unpin + Socket,
+    W: AsyncWrite + Unpin + Socket,
+{
+    let mut out = Gather::new(Noted::new(server, patience));
+    out.write_all(head).await.map_err(CopyError::Write)?;
+    let coding = if framing == Framing::Chunked {
+        Coding::Chunked { trailers: false }
+    } else {
+        Coding::Identity
+    };
+    let mut source = Source::heard_by(client.0, client.1, patience);
+    if terms.expects_continue && !matches!(framing, Framing::None | Framing::Length(0)) {
+        // The server's turn: it may not keep the client waiting for longer than the limit.
+        out.flush().await.map_err(CopyError::Write)?;
+        patience.set(Progress::AwaitingContinue(Instant::now()));
+        source.arrival().await.map_err(CopyError::Read)?;
+        patience.may_send();
+        course.uploading.store(true, Ordering::Relaxed);
+    }
+    copy_body(&mut source, framing, &mut out, coding).await
+}
+
 /// How far the request has got when nothing more of it will be sent.
-fn after_upload(outcome: Result<(), CopyError>, answered: bool) -> Result<Progress, Failure> {
+fn after_upload(outcome: Result<(), CopyError>) -> Result<Progress, Failure> {
     match outcome {
         Ok(()) => Ok(Progress::Sent(Instant::now())),
         // A server that stopped listening may still have answered, so keep reading.
         Err(CopyError::Write(_)) => Ok(Progress::Refused(Instant::now())),
-        // The answer has begun and does not depend on the rest of the request.
-        Err(_) if answered => Ok(Progress::Refused(Instant::now())),
         Err(CopyError::Malformed) => Err(Failure::Answer(
             ProxyError::BadRequest,
             CopyError::Malformed.to_string(),

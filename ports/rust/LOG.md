@@ -755,6 +755,30 @@ the code. All three are repaired, with tests.
 The review found no fault in the pipes, the tokens or the handling of heads. It did not check every encryption
 type and was no security assessment.
 
+### A refused upload whose end nobody announced
+
+The review of the Go release found a deadlock, and this port had it too. A server refuses an upload with a 4xx
+or 5xx, sends part of the body, and reads the request to its end before it sends the rest. The proxy stopped the
+upload but never said so. Both sides waited until R, or for ever with `-response-timeout 0`.
+
+- The test came first and failed. It covers a direct target, a plain upstream, and TLS 1.2 and 1.3. The client
+  stalls after 8 KiB of 16 MiB, or it sends without pause.
+- The first repair ended the proxy's side as soon as the upload stopped. It was dropped before it was committed.
+  Some servers throw away the rest of their answer at that end, so it would have cost answers that arrive whole
+  without any repair.
+- The proxy now ends its side when the answer has paused for 5 s, or for half of R if that is shorter. Only time
+  spent waiting for the server counts, not the time that a slow client needs. A second test has a server that
+  answers in parts and gives up at an early end.
+- The same holds when a client breaks off its upload after the answer has begun. That case had the same gap.
+- With TLS, `close_notify` goes out if that needs no waiting. Otherwise a record is stuck half sent, and only the
+  transport ends.
+- TLS 1.2 lets a peer drop what it still had to send when it gets `close_notify` (RFC 5246 §7.2.1). A tunnel
+  therefore keeps quiet there. Here the alert goes out all the same, because the answer has already paused.
+- With TLS the pause counts whole records, as R does. A record that takes longer than the pause to arrive looks
+  like silence.
+- TLS connections have their own lock around the two halves now, in place of tokio's `split`. It is also one
+  allocation for each exchange and a lock without contention.
+
 ### Answers to the shared ideas
 
 | Idea | Answer | Evidence |
