@@ -19,7 +19,7 @@ def build(src, out, *options):
 
 
 def check(label, binary, cases, failures=()):
-    """Demand a verdict for every case. The exit status only covers P0."""
+    """Demand a verdict for every case. An expected failure makes the exit status 1."""
     report = tmp / (label + ".json")
     result = subprocess.run(
         [lab, "conform", "-bin", binary, "-jobs", "4", "-id", ",".join(sorted(cases)), "-json", report],

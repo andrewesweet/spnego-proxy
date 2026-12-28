@@ -122,8 +122,8 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 		}
 		// Per-contestant medians.
 		fmt.Fprintf(&b, "### %s medians (valid rows)\n\n", sc)
-		fmt.Fprintf(&b, "| Contestant | Valid rows | %s |\n", strings.Join(reportMetrics(sc), " | "))
-		fmt.Fprintf(&b, "|---|---:|%s\n", strings.Repeat("---:|", len(reportMetrics(sc))))
+		fmt.Fprintf(&b, "| Contestant | Valid rows | %s |\n", strings.Join(reportMetrics(sc, opts.Budget), " | "))
+		fmt.Fprintf(&b, "|---|---:|%s\n", strings.Repeat("---:|", len(reportMetrics(sc, opts.Budget))))
 		for _, c := range opts.Contestants {
 			n := 0
 			vals := map[string][]float64{}
@@ -135,14 +135,14 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 					continue
 				}
 				n++
-				for _, m := range reportMetrics(sc) {
+				for _, m := range reportMetrics(sc, opts.Budget) {
 					if v, ok := row.Metrics[m]; ok {
 						vals[m] = append(vals[m], v)
 					}
 				}
 			}
 			var cells []string
-			for _, m := range reportMetrics(sc) {
+			for _, m := range reportMetrics(sc, opts.Budget) {
 				med, mn, mx := medianValues(vals[m])
 				if math.IsNaN(med) {
 					cells = append(cells, "-")
@@ -195,7 +195,10 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 				b.WriteString("\n")
 			}
 		}
-		renderDiagnostics(&b, sc, diagnostics, rows)
+		renderDiagnostics(&b, sc, diagnostics)
+		if sc == "S4" {
+			renderLimits(&b, limitNotes(opts, rows))
+		}
 	}
 
 	b.WriteString(failures)
@@ -301,45 +304,71 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 }
 
 // renderDiagnostics compares pairs without a verdict.
-func renderDiagnostics(b *strings.Builder, sc string, diagnostics *stats.Comparison, rows []Row) {
-	if diagnostics == nil || len(pairedDiagnostics[sc]) == 0 {
+func renderDiagnostics(b *strings.Builder, sc string, diagnostics *stats.Comparison) {
+	if diagnostics == nil {
 		return
 	}
-	timed := slices.Contains(pairedDiagnostics[sc], transferSeconds)
-	fmt.Fprintf(b, "### %s paired diagnostics (no winner)\n\n", sc)
-	if timed {
-		fmt.Fprintf(b, "`%s` is the time for the fixed bytes. It is limited by a helper that used %.0f%% or more of its CPUs, and then it is an upper bound for the time of the proxy.\n\n", transferSeconds, helperLimit*100)
-	}
-	b.WriteString("| Metric | Pair (A/B) | Blocks | Median A/B | 95% CI |")
-	if timed {
-		b.WriteString(" Limited |")
-	}
-	b.WriteString("\n|---|---|---:|---:|---|")
-	if timed {
-		b.WriteString("---|")
-	}
-	b.WriteString("\n")
+	header := false
 	for _, res := range diagnostics.Results {
 		metric, ok := strings.CutPrefix(res.Metric, sc+"/")
 		if !ok {
 			continue
 		}
+		if !header {
+			fmt.Fprintf(b, "### %s paired diagnostics (no winner)\n\n| Metric | Pair (A/B) | Blocks | Median A/B | 95%% CI |\n|---|---|---:|---:|---|\n", sc)
+			header = true
+		}
 		if res.Blocks < res.Expected {
-			fmt.Fprintf(b, "| %s | %s/%s | %d of %d | not measured | - |", metric, res.Pair[0], res.Pair[1], res.Blocks, res.Expected)
-		} else {
-			fmt.Fprintf(b, "| %s | %s/%s | %d | %.3f (%+.1f%%) | [%.3f, %.3f] |", metric, res.Pair[0], res.Pair[1], res.Blocks,
-				res.MedianRatio, stats.Percent(res.MedianRatio), res.CILow, res.CIHigh)
+			fmt.Fprintf(b, "| %s | %s/%s | %d of %d | not measured | - |\n", metric, res.Pair[0], res.Pair[1], res.Blocks, res.Expected)
+			continue
 		}
-		if timed {
-			var limits []string
-			for _, name := range res.Pair {
-				if s := limitedBy(sc, name, rows); s != "" {
-					limits = append(limits, name+" "+s)
-				}
-			}
-			fmt.Fprintf(b, " %s |", cmp.Or(strings.Join(limits, "; "), "-"))
-		}
+		fmt.Fprintf(b, "| %s | %s/%s | %d | %.3f (%+.1f%%) | [%.3f, %.3f] |\n", metric, res.Pair[0], res.Pair[1], res.Blocks,
+			res.MedianRatio, stats.Percent(res.MedianRatio), res.CILow, res.CIHigh)
+	}
+	if header {
 		b.WriteString("\n")
+	}
+}
+
+// limitNotes says for each pair what a busy helper leaves of the time of S4.
+func limitNotes(opts Options, rows []Row) []string {
+	pairs := opts.Pairs
+	if len(pairs) == 0 {
+		names := contestantNames(opts.Contestants)
+		slices.Sort(names)
+		for i, a := range names {
+			for _, b := range names[i+1:] {
+				pairs = append(pairs, [2]string{a, b})
+			}
+		}
+	}
+	var notes []string
+	for _, pair := range pairs {
+		a, b := pair[0], pair[1]
+		byA, byB := limitedBy("S4", a, rows), limitedBy("S4", b, rows)
+		if byA == "" && byB == "" {
+			continue
+		}
+		if byA != "" && byB != "" {
+			notes = append(notes, fmt.Sprintf("%s/%s: %s was %s, and %s was %s. A tie between them says nothing about the proxies, and the size of a difference is uncertain.", a, b, a, byA, b, byB))
+			continue
+		}
+		limited, other, by := a, b, byA
+		if byA == "" {
+			limited, other, by = b, a, byB
+		}
+		notes = append(notes, fmt.Sprintf("%s/%s: %s was %s, so its time is an upper bound. A gain of %s is at least as large as shown. A tie, or a gain of %s, may come from the limit.", a, b, limited, by, limited, other))
+	}
+	return notes
+}
+
+func renderLimits(b *strings.Builder, notes []string) {
+	if len(notes) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "`S4/%s` with a helper at %.0f%% or more of its CPUs:\n\n", transferSeconds, helperLimit*100)
+	for _, note := range notes {
+		fmt.Fprintf(b, "- %s\n", note)
 	}
 	b.WriteString("\n")
 }

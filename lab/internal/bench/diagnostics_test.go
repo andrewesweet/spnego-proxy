@@ -8,51 +8,85 @@ import (
 	"testing"
 )
 
-func diagnosticSession(t *testing.T, scenario string, generatorShare float64, metrics func(name string) map[string]float64) string {
+func diagnosticSession(t *testing.T, scenario string, metrics func(name string) map[string]float64) string {
 	t.Helper()
-	dir := t.TempDir()
-	f, err := os.Create(filepath.Join(dir, "rows.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
+	var rows []Row
 	for block := range 6 {
 		for _, name := range []string{"quick", "slow"} {
-			row := Row{Scenario: scenario, Version: scenarioVersions[scenario], Block: block, Contestant: name, Budget: 1, GitRevision: "r1", Valid: true,
-				WallSeconds: 4, GenCPUShare: 0.5, Metrics: metrics(name)}
-			if name == "quick" {
-				row.WallSeconds, row.GenCPUShare = 3, generatorShare
-			}
-			if err := writeJSONLine(f, row); err != nil {
-				t.Fatal(err)
-			}
+			rows = append(rows, Row{Scenario: scenario, Version: scenarioVersions[scenario], Block: block, Contestant: name, Budget: 1, GitRevision: "r1", Valid: true, Metrics: metrics(name)})
 		}
 	}
-	return dir
+	return plantedSession(t, rows)
 }
 
 // The time comes from the wall clock of the row, so sessions from before the
 // metric have it too, and a busy generator marks it without removing it.
-func TestTransferTimeSurvivesABusyGenerator(t *testing.T) {
-	cpu := func(string) map[string]float64 { return map[string]float64{"cpu_sec_per_gib": 1} }
-	for share, mark := range map[float64]string{
-		0.5: "| - |",
-		0.8: "| quick limited by the generator in 6 of 6 rows |",
+func TestTransferTime(t *testing.T) {
+	const ratio = "| transfer_s | quick/slow | 6 | 0.750 (-25.0%) | [0.750, 0.750] |"
+	for _, c := range []struct {
+		name        string
+		budget      int
+		quick, slow float64
+		judged      bool
+		note        string
+	}{
+		{"one core", 1, 0.5, 0.5, false, ""},
+		{"one core, limited", 1, 0.8, 0.5, false, "quick was limited by the generator in 6 of 6 rows, so its time is an upper bound. A gain of quick is at least"},
+		{"two cores", 2, 0.5, 0.5, true, ""},
+		{"two cores, limited", 2, 0.5, 0.8, true, "slow was limited by the generator in 6 of 6 rows, so its time is an upper bound. A gain of slow is at least"},
+		{"two cores, both limited", 2, 0.8, 0.8, true, "A tie between them says nothing"},
 	} {
-		dir := diagnosticSession(t, "S4", share, cpu)
+		rows := plantedS4(c.budget, c.quick, c.slow)
+		dir := plantedSession(t, rows)
 		report, err := PoolReport([]string{dir}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := "| transfer_s | quick/slow | 6 | 0.750 (-25.0%) | [0.750, 0.750] " + mark
-		if !strings.Contains(report, want) {
-			t.Errorf("generator at %.0f%%: no %q in\n%s", share*100, want, report)
+		claims, diagnostics, ok := strings.Cut(report, "### S4 paired diagnostics (no winner)")
+		if !ok {
+			t.Fatalf("%s: no paired diagnostics", c.name)
+		}
+		judged, shown := diagnostics, claims
+		if c.judged {
+			judged, shown = claims, diagnostics
+		}
+		if !strings.Contains(judged, ratio) || strings.Contains(shown, "| transfer_s | quick/slow |") {
+			t.Errorf("%s: the time is in the wrong table\n%s", c.name, report)
+		}
+		if strings.Contains(claims, "| cpu_sec_per_gib | quick/slow |") == c.judged || strings.Contains(report, "| gib_per_s | quick/slow |") == c.judged {
+			t.Errorf("%s: wrong claims beside the time\n%s", c.name, report)
+		}
+		round, err := Report([]string{"p=" + dir}, ReportOptions{Pair: [2]string{"quick", "slow"}, Metrics: []string{"p/S4/" + claimMetrics("S4", c.budget)[0]}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, text := range map[string]string{"race": report, "round": round} {
+			if c.note == "" && strings.Contains(text, "with a helper at") || !strings.Contains(text, c.note) {
+				t.Errorf("%s, %s: want the note %q in\n%s", c.name, name, c.note, text)
+			}
+		}
+		if got := strings.Contains(round, "| p/S4/transfer_s | lower |"); got != c.judged {
+			t.Errorf("%s: the round judges the time: %t", c.name, got)
 		}
 	}
 }
 
+func plantedS4(budget int, quickShare, slowShare float64) (rows []Row) {
+	for block := range 6 {
+		for _, name := range []string{"quick", "slow"} {
+			row := Row{Scenario: "S4", Version: scenarioVersions["S4"], Block: block, Contestant: name, Budget: budget, GitRevision: "r1", Valid: true,
+				WallSeconds: 4, GenCPUShare: slowShare, Metrics: map[string]float64{"cpu_sec_per_gib": 1, "gib_per_s": 16}}
+			if name == "quick" {
+				row.WallSeconds, row.GenCPUShare = 3, quickShare
+			}
+			rows = append(rows, row)
+		}
+	}
+	return rows
+}
+
 func TestPSSHasNoWinner(t *testing.T) {
-	dir := diagnosticSession(t, "S5", 0.5, func(name string) map[string]float64 {
+	dir := diagnosticSession(t, "S5", func(name string) map[string]float64 {
 		pss := 10.0
 		if name == "slow" {
 			pss = 40
@@ -99,7 +133,7 @@ func TestLabRevision(t *testing.T) {
 // One lab program can start helpers from two checkouts.
 func TestPoolRefusesOtherHelpers(t *testing.T) {
 	session := func(helper string) string {
-		dir := diagnosticSession(t, "S8", 0.5, func(string) map[string]float64 { return map[string]float64{"startup_ms": 1} })
+		dir := diagnosticSession(t, "S8", func(string) map[string]float64 { return map[string]float64{"startup_ms": 1} })
 		if helper == "" {
 			return dir
 		}

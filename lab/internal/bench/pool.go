@@ -306,7 +306,7 @@ func (p *pool) blockIDs(scenario string) []string {
 
 func (p *pool) compare() (*stats.Comparison, error) {
 	input := comparisonInput{}
-	if err := input.add("", p, scenarioMetrics); err != nil {
+	if err := input.add("", p, claimMetrics); err != nil {
 		return nil, err
 	}
 	return input.compare(p.opts.Pairs, nil)
@@ -315,7 +315,7 @@ func (p *pool) compare() (*stats.Comparison, error) {
 // compareDiagnostics is apart from compare, so that no claim shares its correction with them.
 func (p *pool) compareDiagnostics() (*stats.Comparison, error) {
 	input := comparisonInput{}
-	if err := input.add("", p, pairedDiagnostics); err != nil {
+	if err := input.add("", p, pairedMetrics); err != nil {
 		return nil, err
 	}
 	if len(input.options.Plan) == 0 {
@@ -331,7 +331,7 @@ type comparisonInput struct {
 	options stats.Options
 }
 
-func (in *comparisonInput) add(prefix string, p *pool, compared map[string][]string) error {
+func (in *comparisonInput) add(prefix string, p *pool, compared func(scenario string, budget int) []string) error {
 	o := &in.options
 	if o.Plan == nil {
 		o.Plan = map[string][]string{}
@@ -340,7 +340,7 @@ func (in *comparisonInput) add(prefix string, p *pool, compared map[string][]str
 	}
 	for _, sc := range p.opts.Scenarios {
 		ids := p.blockIDs(sc)
-		for _, metric := range compared[sc] {
+		for _, metric := range compared(sc, p.opts.Budget) {
 			key := prefix + sc + "/" + metric
 			o.Plan[key] = ids
 			o.Margins[key] = metricMargin(metric)
@@ -373,7 +373,7 @@ func (in *comparisonInput) add(prefix string, p *pool, compared map[string][]str
 			continue
 		}
 		metrics := map[string]float64{}
-		for _, metric := range compared[row.Scenario] {
+		for _, metric := range compared(row.Scenario, p.opts.Budget) {
 			if v, ok := row.Metrics[metric]; ok {
 				metrics[prefix+row.Scenario+"/"+metric] = v
 			}

@@ -77,17 +77,42 @@ var pairedDiagnostics = map[string][]string{
 	"S5": {"idle_pss_mib", "active_pss_mib", "echo_p50_ms"},
 }
 
-// ClaimCount is how many metrics the scenarios can win between them.
+// A proxy with a second core should use it. So with two of them the time of S4
+// is judged, and its CPU is the price. The throughput is the same claim as the
+// time and is not made twice.
+var (
+	twoCoreClaims      = map[string][]string{"S4": {transferSeconds}}
+	twoCoreDiagnostics = map[string][]string{"S4": {"cpu_sec_per_gib", "gib_per_s", "lab_cpu_sec_per_gib"}}
+	twoCorePaired      = map[string][]string{"S4": {"cpu_sec_per_gib"}}
+)
+
+func metricsFor(scenario string, budget int, always, twoCores map[string][]string) []string {
+	if other, ok := twoCores[scenario]; ok && budget == 2 {
+		return other
+	}
+	return always[scenario]
+}
+
+// claimMetrics are the metrics a contestant can win with that many CPUs.
+func claimMetrics(scenario string, budget int) []string {
+	return metricsFor(scenario, budget, scenarioMetrics, twoCoreClaims)
+}
+
+func pairedMetrics(scenario string, budget int) []string {
+	return metricsFor(scenario, budget, pairedDiagnostics, twoCorePaired)
+}
+
+// ClaimCount is how many metrics the scenarios can win between them on one CPU.
 func ClaimCount(scenarios ...string) int {
 	n := 0
 	for _, sc := range scenarios {
-		n += len(scenarioMetrics[sc])
+		n += len(claimMetrics(sc, 1))
 	}
 	return n
 }
 
-func reportMetrics(scenario string) []string {
-	return slices.Concat(scenarioMetrics[scenario], diagnosticMetrics[scenario])
+func reportMetrics(scenario string, budget int) []string {
+	return slices.Concat(claimMetrics(scenario, budget), metricsFor(scenario, budget, diagnosticMetrics, twoCoreDiagnostics))
 }
 
 func higherBetterMetric(metric string) bool {
@@ -597,18 +622,13 @@ func (r *runner) applyWindows(ctx context.Context, row *Row, t0, t1 time.Time) {
 
 func rowSummary(row Row) string {
 	parts := []string{}
-	for _, m := range scenarioMetrics[row.Scenario] {
+	for _, m := range claimMetrics(row.Scenario, row.Budget) {
 		if v, ok := row.Metrics[m]; ok {
 			parts = append(parts, fmt.Sprintf("%s=%.3g", m, v))
 		}
 	}
 	parts = append(parts, fmt.Sprintf("up=%d/gen=%d", row.UpstreamCount, row.GeneratorCount))
 	return strings.Join(parts, " ")
-}
-
-// ScenarioDefaults returns the headline metric names for a scenario.
-func ScenarioDefaults(scenario string) []string {
-	return append([]string(nil), scenarioMetrics[scenario]...)
 }
 
 // SortRows returns a copy sorted by scenario, block and order.

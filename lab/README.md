@@ -5,7 +5,7 @@ Design and reasons: `docs/plans/port-comparison/lab-design.md`.
 ```sh
 cd lab
 go run ./cmd/lab check    -c go            # the gate for every change: pinned toolchain, format, lint, tests
-go run ./cmd/lab conform  -c go            # contract check, exit 1 on a failed P0
+go run ./cmd/lab conform  -c go            # contract check, exit 1 on any failed rule
 go run ./cmd/lab conform  -c rust -slice b # only the required rules due by build slice b
 go run ./cmd/lab conform  -c go -workers 1 # one worker thread, as in the races on one core; the default is 2
 go run ./cmd/lab native   -c go            # each language's own tests for rules not seen on the wire
@@ -84,9 +84,10 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   top-level `helper_limited` flag is true only above 85 %. If each block lacks throughput for
   at least one contestant, `lab report` shows `0 of 12` for `S4/gib_per_s` even when all 12 pairs
   of rows are present.
-- `transfer_s` is the time S4 takes for its fixed bytes. It has paired ratios and no winner, because `gib_per_s` says the
-  same as long as no helper is busy. A busy helper never removes it. The report then marks it as limited by the generator
-  or the upstream, and it is an upper bound for the time of the proxy. For older rows it comes from `wall_seconds`.
+- `transfer_s` is the time S4 takes for its fixed bytes. With `-budget 2` it is the only judged metric of S4, and
+  `cpu_sec_per_gib` has paired ratios without a winner, as the price. With `-budget 1` it is the other way round, and
+  `gib_per_s` is judged too. A busy helper never removes the time. It is then an upper bound for the time of the proxy, and
+  the report says for each pair what that leaves of a gain or a tie. For older rows it comes from `wall_seconds`.
 - S4 sends 32 GiB each way, about 5 s for the fastest proxy, so that the start of the tunnels
   hardly counts. Its generator does more work than the upstream, so it gets the CPUs 6-11 and the
   upstream 4-5 (5-7 and 4 on 8 CPUs). In all other scenarios they have 8-11 and 4-7. `LAB_GENERATOR_CPUS` or

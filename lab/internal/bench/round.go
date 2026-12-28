@@ -73,7 +73,7 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 	var first *pool
 	var input comparisonInput
 	var details strings.Builder
-	var labels []string
+	var labels, notes []string
 	for label := range profiles {
 		labels = append(labels, label)
 	}
@@ -101,13 +101,16 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 		if !slices.Contains(names, pair[0]) || !slices.Contains(names, pair[1]) {
 			return "", fmt.Errorf("expected %s/%s, got %v (use -pair candidate/baseline)", pair[0], pair[1], names)
 		}
-		if err := input.add(label, p, scenarioMetrics); err != nil {
+		if err := input.add(label, p, claimMetrics); err != nil {
 			return "", err
 		}
 		if label != "" {
 			fmt.Fprintf(&details, "## Profile %s\n\n", strings.TrimSuffix(label, "/"))
 		}
 		p.opts.Pairs = [][2]string{pair}
+		for _, note := range limitNotes(p.opts, p.rows) {
+			notes = append(notes, label+note)
+		}
 		text, err := p.render(nil)
 		if err != nil {
 			return "", err
@@ -137,7 +140,9 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 			return "", err
 		}
 	}
-	return renderRound(gains, cmp, pair) + details.String(), nil
+	var limits strings.Builder
+	renderLimits(&limits, notes)
+	return renderRound(gains, cmp, pair) + limits.String() + details.String(), nil
 }
 
 // roundDecision implements "Accepting a round" in optimise.md. Both

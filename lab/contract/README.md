@@ -122,7 +122,7 @@ go run ./cmd/lab conform -c go -bin /path/to/binary
 
 Each catalogue id gets one verdict line: `PASS`, `FAIL` with a readable diff,
 `NOT-MEASURED` with a reason, or `NOT-COVERED`. Exit status is 3 if a P0 wire
-id has no case, 1 if any P0 wire id fails, 4 if none does but any id was not
+id has no case, 1 if any id fails, of whatever priority, 4 if none does but any id was not
 measured, and 0 otherwise. `LAB_NO_LOCK=1` skips the machine-wide flock
 for local development only.
 
