@@ -115,12 +115,12 @@ func (r *runner) runOhaS1Once(ctx context.Context, ohaBin string, c Contestant, 
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
-	defer func() { _ = proxy.Stop() }()
+	defer r.end(proxy)
 	if err := warmupProxy(ctx, proxy.Addr, 20); err != nil {
 		return 0, 0, 0, 0, fmt.Errorf("oha warm-up: %w", err)
 	}
 	args := []string{
-		"-c", generatorCPUs(), ohaBin,
+		"-c", r.cpus.generator, ohaBin,
 		"-z", duration.String(),
 		"-c", strconv.Itoa(conns),
 		"--no-tui",
@@ -173,7 +173,11 @@ func CheckS1Oha(ctx context.Context, root string, c Contestant, loadgenBin, upst
 	if err != nil {
 		return nil, err
 	}
-	up, err := startUpstreamd(ctx, upstreamdBin, upstreamCPUs())
+	cpus, err := findHelperCPUs()
+	if err != nil {
+		return nil, err
+	}
+	up, err := startUpstreamd(ctx, upstreamdBin, cpus.upstream)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +189,7 @@ func CheckS1Oha(ctx context.Context, root string, c Contestant, loadgenBin, upst
 	defer func() { _ = kdc.Stop() }()
 	revision, versions := collectVersions(ctx, root)
 	r := &runner{
-		kdc: kdc, up: up, loadgenBin: loadgenBin, upstreamdBin: upstreamdBin,
+		kdc: kdc, cpus: cpus, up: up, loadgenBin: loadgenBin, upstreamdBin: upstreamdBin,
 		root: root, revision: revision, versions: versions,
 		opts: Options{Budget: budget},
 	}

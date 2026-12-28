@@ -35,6 +35,7 @@ func runBench(args []string) int {
 	rtt := fs.Duration("rtt", 0, "emulated round trip between every pair of processes, e.g. 500us for a LAN")
 	workload := fs.String("workload", "", "JSON file that reshapes the scenarios (held-out variants)")
 	between := fs.String("between", "", "make this file before each block and wait until somebody has removed it, so that upkeep of the machine runs between measurements")
+	sigterm := fs.Bool("sigterm", false, "end each proxy with SIGTERM and wait for it, so that a profiler can write its file; otherwise it is killed")
 	out := fs.String("out", "", "results directory (default lab/results/<time>)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -103,12 +104,37 @@ func runBench(args []string) int {
 		}
 	}
 
-	unlock, err := env.Lock()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "bench:", err)
-		return 1
+	opts := bench.Options{
+		OrderSeed:  *seed,
+		Pairs:      contrasts,
+		Scenarios:  scens,
+		Budget:     *budget,
+		Blocks:     *blocks,
+		Between:    *between,
+		Terminate:  *sigterm,
+		Unlocked:   os.Getenv("LAB_NO_LOCK") != "",
+		WorkDir:    *out,
+		Quick:      *quick,
+		RTT:        *rtt,
+		Workload:   shape,
+		FixedRates: map[string]float64{"S1": *rateS1, "S2": *rateS2},
+		Progress: func(msg string) {
+			fmt.Fprintf(os.Stderr, "[%s] %s\n", time.Now().Format("15:04:05"), msg)
+		},
 	}
-	defer unlock()
+	// Before the builds, which take a while.
+	if err := bench.Check(opts); err != nil {
+		fmt.Fprintln(os.Stderr, "bench:", err)
+		return 2
+	}
+	if !opts.Unlocked {
+		unlock, err := env.Lock()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bench:", err)
+			return 1
+		}
+		defer unlock()
+	}
 
 	if err := limitSocketBuffers(); err != nil {
 		fmt.Fprintln(os.Stderr, "bench:", err)
@@ -174,24 +200,7 @@ func runBench(args []string) int {
 			}
 		}
 	}
-	opts := bench.Options{
-		OrderSeed:   *seed,
-		Pairs:       contrasts,
-		Contestants: entries,
-		Scenarios:   scens,
-		Budget:      *budget,
-		Blocks:      *blocks,
-		Between:     *between,
-		Root:        root,
-		WorkDir:     *out,
-		Quick:       *quick,
-		RTT:         *rtt,
-		Workload:    shape,
-		FixedRates:  map[string]float64{"S1": *rateS1, "S2": *rateS2},
-		Progress: func(msg string) {
-			fmt.Fprintf(os.Stderr, "[%s] %s\n", time.Now().Format("15:04:05"), msg)
-		},
-	}
+	opts.Contestants, opts.Root = entries, root
 	sum, err := bench.Run(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "bench:", err)

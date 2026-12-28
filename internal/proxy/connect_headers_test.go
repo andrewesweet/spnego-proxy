@@ -28,7 +28,7 @@ func TestConnectAgreementHeaders(t *testing.T) {
 			}
 			conn := &gatedConn{started: make(chan struct{}), release: make(chan struct{})}
 			close(conn.release)
-			err = writeConnectOK(conn, resp)
+			_, err = conn.Write(connectOK(resp))
 			_ = resp.Body.Close()
 			if err != nil {
 				t.Fatal(err)

@@ -5,26 +5,76 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
+// lateDeadline holds back the read deadline that a copy sets for its idle time
+// until a cut has set its own. So the later one replaces it each time.
+type lateDeadline struct {
+	*net.TCPConn
+	cut  chan struct{}
+	once sync.Once
+}
+
+func (c *lateDeadline) SetReadDeadline(at time.Time) error {
+	if time.Until(at) > 0 {
+		<-c.cut
+		return c.TCPConn.SetReadDeadline(at)
+	}
+	err := c.TCPConn.SetReadDeadline(at)
+	c.once.Do(func() { close(c.cut) })
+	return err
+}
+
 // TestTunnelTLS12EndForceInterruptsClientDrain covers a TLS 1.2 upstream end
 // while the client stays open: the end reaches the client, and cancelling the
-// force context (shutdown D) ends the final drain well before F.
+// force context (shutdown D) ends the final drain well before F. This also holds
+// if the upload sets its idle deadline just after the end has set another one.
 func TestTunnelTLS12EndForceInterruptsClientDrain(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late=%t", late), func(t *testing.T) { testTLS12EndForce(t, late) })
+	}
+}
+
+// TestCommittedTunnelTLS12EndForce is the same for a tunnel that a session has
+// set up. Its client reader began on the connection that the session used, and
+// a cut sets its deadline on the one below.
+func TestCommittedTunnelTLS12EndForce(t *testing.T) {
 	client, conn, peer, upstream := newTunnelTestConnections(t, "tls12")
+	force, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	conn = newDirectConn(conn)
+	_ = conn.SetReadDeadline(time.Time{})
+	s := &ClientSession{conn: conn, reqReader: newHeadReader(conn), cfg: Config{IdleTimeout: time.Minute, force: force}}
+	req := &http.Request{Method: http.MethodConnect, Host: "example.test:443", ProtoMajor: 1, ProtoMinor: 1}
+	s.commitTunnel(req, peer, newHeadReader(peer), nil, []byte("agreed "), false)
+	expectTLS12EndForce(t, s.tunnel, client, upstream, cancel, "agreed end")
+}
+
+func testTLS12EndForce(t *testing.T, late bool) {
+	client, conn, peer, upstream := newTunnelTestConnections(t, "tls12")
+	if late {
+		conn = &lateDeadline{TCPConn: conn.(*net.TCPConn), cut: make(chan struct{})}
+	}
 	force, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	tunnel := newTunnel(conn, peer, bufio.NewReader(conn), bufio.NewReader(peer), time.Minute)
 	tunnel.force = force
+	expectTLS12EndForce(t, tunnel, client, upstream, cancel, "end")
+}
+
+func expectTLS12EndForce(t *testing.T, tunnel *tunnel, client, upstream net.Conn, cancel context.CancelFunc, want string) {
+	t.Helper()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -41,8 +91,8 @@ func TestTunnelTLS12EndForceInterruptsClientDrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := io.ReadAll(client)
-	if err != nil || string(got) != "end" {
-		t.Fatalf("client read %q, %v; want end and EOF", got, err)
+	if err != nil || string(got) != want {
+		t.Fatalf("client read %q, %v; want %q and EOF", got, err, want)
 	}
 
 	start := time.Now()
@@ -54,6 +104,44 @@ func TestTunnelTLS12EndForceInterruptsClientDrain(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("force context did not interrupt final drain within 1s")
+	}
+}
+
+// cutConn is cut while a read of the tunnel sets its deadline.
+type cutConn struct {
+	net.Conn
+	clock *tunnelClock
+}
+
+func (c cutConn) SetReadDeadline(at time.Time) error {
+	c.clock.stopped.Store(true)
+	if err := c.Conn.SetReadDeadline(time.Now()); err != nil {
+		return err
+	}
+	return c.Conn.SetReadDeadline(at)
+}
+
+// TestTunnelReadNoticesCutAfterDeadline checks that a read does not wait with
+// the deadline that has replaced the one of a cut.
+func TestTunnelReadNoticesCutAfterDeadline(t *testing.T) {
+	local, remote := net.Pipe()
+	defer func() { _ = local.Close() }()
+	defer func() { _ = remote.Close() }()
+	clock := newTunnelClock(time.Minute)
+	c := &tunnelConn{Conn: cutConn{local, clock}}
+	c.clock.Store(clock)
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Read(make([]byte, 1))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Errorf("read gave %v, want %v", err, net.ErrClosed)
+		}
+	case <-time.After(time.Second):
+		t.Error("the read did not notice the cut")
 	}
 }
 

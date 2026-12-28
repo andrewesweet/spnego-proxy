@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sync"
 )
 
@@ -24,6 +25,7 @@ var relayBufferPool = sync.Pool{New: func() any {
 // head.
 type fastRequest struct {
 	out       *[]byte
+	headLen   int // of the head that still waits in the client's reader
 	bodyLen   int64
 	isConnect bool
 }
@@ -49,7 +51,8 @@ func debugLogging() bool { return slog.Default().Enabled(context.Background(), s
 // takeFastRequest takes the next request from the client's reader if it is
 // plain, has arrived in full up to its body, and either can go out on the
 // upstream connection that is already open or is a CONNECT, which needs a new
-// one. Otherwise it takes nothing.
+// one. Otherwise it takes nothing. The reader keeps a request that is not a
+// CONNECT until sendFastRequest.
 func (s *ClientSession) takeFastRequest(fr *fastRequest) bool {
 	if !s.fast || len(s.reqReader.src.pushed) > 0 {
 		return false
@@ -69,7 +72,7 @@ func (s *ClientSession) takeFastRequest(fr *fastRequest) bool {
 	if ok && isConnect {
 		_, port, _ := bytes.Cut(host, []byte(":"))
 		ok = connectPortAllowed(string(port), s.cfg.ConnectPorts)
-	} else if ok {
+	} else if ok && !s.sendsIfSilent(len(head), bodyLen) {
 		s.dropUnlessReusable()
 		ok = s.proxyConn != nil
 	}
@@ -78,9 +81,19 @@ func (s *ClientSession) takeFastRequest(fr *fastRequest) bool {
 		return false
 	}
 	*buf = out
-	_, _ = s.reqReader.Discard(len(head))
-	fr.out, fr.bodyLen, fr.isConnect = buf, bodyLen, isConnect
+	fr.out, fr.headLen, fr.bodyLen, fr.isConnect = buf, len(head), bodyLen, isConnect
+	if isConnect {
+		_, _ = s.reqReader.Discard(len(head))
+	}
 	return true
+}
+
+// sendsIfSilent reports whether sendFastRequest can look at the upstream
+// connection in the same step in which it sends the request. For that the
+// request has to be complete.
+func (s *ClientSession) sendsIfSilent(headLen int, bodyLen int64) bool {
+	_, direct := s.proxyConn.Conn.(*directConn)
+	return direct && s.upstreamReader.Buffered() == 0 && int64(headLen)+bodyLen <= int64(s.reqReader.Reader.Buffered())
 }
 
 // relayFast forwards a request from takeFastRequest and relays the response. It
@@ -88,7 +101,11 @@ func (s *ClientSession) takeFastRequest(fr *fastRequest) bool {
 func (s *ClientSession) relayFast(fr fastRequest) bool {
 	defer relayBufferPool.Put(fr.out)
 	headLen := len(*fr.out)
-	rest, err := s.sendFastRequest(fr)
+	rest, sent, err := s.sendFastRequest(fr)
+	if !sent {
+		s.dropProxyConn(err)
+		return true // the reader still has the request, and it needs a new connection
+	}
 	if err != nil {
 		req := parseSentRequest((*fr.out)[:headLen])
 		if rest == 0 {
@@ -147,19 +164,41 @@ func (r *headReader) peekHead() []byte {
 // setup clock and the same decision on whether a challenge permits retry.
 func (s *ClientSession) openFastTunnel(fr fastRequest) {
 	defer relayBufferPool.Put(fr.out)
-	s.connect(parseSentRequest(*fr.out), false, fr.out)
+	s.connect(connectRequest(*fr.out), false, fr.out)
+}
+
+// connectRequest returns the request of a rewritten CONNECT head, as far as
+// answers and log lines need it.
+func connectRequest(head []byte) *http.Request {
+	_, rest, _ := bytes.Cut(head, []byte(" "))
+	target, _, _ := bytes.Cut(rest, []byte(" "))
+	host := string(target)
+	return &http.Request{
+		Method: http.MethodConnect, URL: &url.URL{Host: host}, Host: host, RequestURI: host,
+		Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{}, Body: http.NoBody,
+	}
 }
 
 // sendFastRequest writes the head and what has arrived of the body to the
-// upstream proxy. It returns the length of the rest.
-func (s *ClientSession) sendFastRequest(fr fastRequest) (int64, error) {
-	out := *fr.out
-	part, _ := s.reqReader.Peek(int(min(fr.bodyLen, int64(s.reqReader.Reader.Buffered()))))
-	out = append(out, part...)
-	_, _ = s.reqReader.Discard(len(part))
+// upstream proxy. It returns the length of the rest. If sent is false, the
+// connection cannot be used again and nothing has happened.
+func (s *ClientSession) sendFastRequest(fr fastRequest) (rest int64, sent bool, err error) {
+	atOnce := s.sendsIfSilent(fr.headLen, fr.bodyLen)
+	buffered, _ := s.reqReader.Peek(s.reqReader.Reader.Buffered())
+	part := buffered[fr.headLen:]
+	part = part[:min(fr.bodyLen, int64(len(part)))]
+	out := append(*fr.out, part...)
+	if atOnce {
+		if sent, err = s.proxyConn.sendIfSilent(out); !sent {
+			return 0, false, err
+		}
+	}
+	_, _ = s.reqReader.Discard(fr.headLen + len(part))
 	*fr.out = out
-	_, err := s.proxyConn.Write(out)
-	return fr.bodyLen - int64(len(part)), err
+	if !atOnce {
+		_, err = s.proxyConn.Write(out)
+	}
+	return fr.bodyLen - int64(len(part)), true, err
 }
 
 // sendFastBody copies the last rest bytes of the body to the upstream proxy. It
