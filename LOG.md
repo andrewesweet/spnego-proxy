@@ -295,3 +295,27 @@ another test.
 Conform passed all 243 wire rules. Native had 0 failed and 0 without a check.
 Both trace areas accepted seeds 7741 and 120361 with `-known none`. `check`
 and the tests with the race detector passed.
+
+### Deadlines seen by two clocks
+
+With an open breaker, a password pipe without a writer sometimes gave 500
+in place of 503. The pipe read compares the time with the deadline by itself
+and ended before the timer of the context had fired. Its reason was thrown
+away, and the context, asked in its place, had no error yet. So the slow file
+counted as missing. The fault is there since `8fdba1b`.
+
+The read now reports why it has no value, and that alone decides. We looked
+at each place that reads a context's error after a deadline and found two
+more. A dial that ended at the limit for the tunnel setup could name the dial
+limit in the text of its 504. A good password could count as missing if the
+attempt ended right after the read.
+
+| 300 runs with the race detector | Alone | Beside 16 busy loops |
+| --- | ---: | ---: |
+| Before | 16 failed | 38 failed |
+| After | 0 failed | 0 failed |
+
+New tests force the order with a context whose deadline has passed and whose
+timer never fires. They fail on the old code. Code 44 lines added and 21
+removed, tests 92 and 4, about 10 active minutes. Both trace areas accepted
+seeds 5023 and 88117. All other checks passed as before.
