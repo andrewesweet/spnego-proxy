@@ -4,15 +4,15 @@
 #
 # It builds a proxy that counts, puts it under the load of the lab, one core and
 # one scenario after the other, and merges what they counted. The run needs what
-# the lab needs, and also clang 19 with its runtime and llvm-profdata 19 (Debian
-# and Ubuntu: clang-19, libclang-rt-19-dev and llvm-19). LLVM_PROFDATA names
+# the lab needs, and also clang 20 with its runtime and llvm-profdata 20 (Debian
+# and Ubuntu: clang-20, libclang-rt-20-dev and llvm-20). LLVM_PROFDATA names
 # another llvm-profdata. LAB_GENERATOR_CPUS and LAB_UPSTREAM_CPUS choose the
 # CPUs of the helpers on a machine with fewer than 12.
 set -eu
 cd "$(dirname "$0")/.."
-# With this set, blood 0.0.23 ignores --pgo without a word.
+# So blood takes the newest clang that it finds, as the lab does.
 unset BLOOD_CC
-merge=${LLVM_PROFDATA:-llvm-profdata-19}
+merge=${LLVM_PROFDATA:-llvm-profdata-20}
 command -v "$merge" >/dev/null || { echo "no $merge" >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

@@ -641,6 +641,7 @@ pub fn io_text(kind: std.sys.IoKind) -> str {
     match kind {
         .NotFound => "no such file or directory",
         .Denied => "permission denied",
+        .NotPermitted => "operation not permitted",
         .Exists => "already exists",
         .NotDir => "not a directory",
         .IsDir => "is a directory",
