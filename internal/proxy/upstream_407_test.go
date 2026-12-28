@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"regexp"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -65,6 +66,84 @@ func TestUpstream407Get(t *testing.T) {
 	}
 	if got := provider.calls.Load(); got != 1 {
 		t.Errorf("GetToken called %d time(s), want 1", got)
+	}
+}
+
+// TestUpstream407RefreshesOnlyAfterAToken checks that a 407 makes the proxy
+// fetch a new service ticket only if the request carried a token. Later requests
+// on a kept connection carry none, so their 407 says nothing about the ticket
+// (BREAKER-16).
+func TestUpstream407RefreshesOnlyAfterAToken(t *testing.T) {
+	const get = "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+	for _, tc := range []struct {
+		name     string
+		accepted int // requests that get a 200 before the 407
+		last     string
+		tickets  int
+	}{
+		{"with a token", 0, get, 2},
+		{"without a token, fast path", 1, get, 1},
+		{"without a token, general path", 1, "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kdc, as := startLockoutKDC(t, 10*time.Minute)
+			tgs := &asExchangeCounter{re: regexp.MustCompile(`TGS_REQ from=[^ ]+: selected enctype`)}
+			kdc.Logger.SetOutput(io.MultiWriter(as, tgs))
+			provider := newLockoutProvider(t, kdc, writePasswordFile(t, kdc.Principals[testKDCUser].Password, 0o600))
+			// The first token of a new ticket never causes a refresh.
+			if _, err := provider.GetToken(); err != nil {
+				t.Fatal(err)
+			}
+			tokens := make(chan bool, tc.accepted+1)
+			upstream := startRawTCPServer(t, func(conn net.Conn) {
+				br := bufio.NewReader(conn)
+				for i := 0; ; i++ {
+					req, err := http.ReadRequest(br)
+					if err != nil {
+						return
+					}
+					_, _ = io.Copy(io.Discard, req.Body)
+					tokens <- req.Header.Get(headerProxyAuthorization) != ""
+					answer := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+					if i == tc.accepted {
+						answer = upstream407WireResponse
+					}
+					_, _ = io.WriteString(conn, answer)
+				}
+			})
+			addr, _, _ := startServeForTest(t, defaultTestConfig(upstream.Addr(), provider), time.Second)
+			client := dialRawClient(t, addr)
+			br := bufio.NewReader(client)
+			for range tc.accepted {
+				_, _ = io.WriteString(client, get)
+				pipelineResponse(t, br, http.MethodGet, http.StatusOK, "", false)
+				if !<-tokens {
+					t.Fatal("the first request on a connection carries no token")
+				}
+			}
+			_, _ = io.WriteString(client, tc.last)
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusBadGateway || resp.Header.Get(headerProxyStatus) != upstream407ProxyStatus {
+				t.Fatalf("status %d, Proxy-Status %q", resp.StatusCode, resp.Header.Get(headerProxyStatus))
+			}
+			if carried := <-tokens; carried != (tc.accepted == 0) {
+				t.Fatalf("the refused request carried a token: %t", carried)
+			}
+			// A refresh starts before the answer and runs beside it.
+			provider.mu.Lock()
+			flight := provider.flight
+			provider.mu.Unlock()
+			if flight != nil {
+				<-flight.done
+			}
+			if got := tgs.count(); got != tc.tickets {
+				t.Errorf("the KDC gave %d service tickets, want %d", got, tc.tickets)
+			}
+		})
 	}
 }
 
