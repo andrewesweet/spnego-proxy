@@ -898,3 +898,57 @@ had four points, and all are repaired:
   second size is tried.
 - The tests for `pipe` and `ack` passed with the old code too. The new ones fail
   when the pipe size, the bound or the choice of the connect call is put back.
+
+## Round four, 28 December 2026
+
+### Repairs before the ideas
+
+| Fault | Repair | Proof |
+| --- | --- | --- |
+| A session ticket, a key update or another TLS message without data set the idle clock of a tunnel back | Only data counts, and octets of a record that is not complete yet. The end was already no progress | A test with a TLS message of OpenSSL's own. It fails with the old rule. The test with a record in pieces fails without the second half |
+| A byte that waited in a socket when the idle limit ran out was lost if the loop had not had its event | The loop looks at both sockets before it ends a silent tunnel | A test for each side, which failed before |
+
+### Answers to the ideas of round three
+
+All counts are from the VPS and from the program at the end of round three.
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| One lazy timer for a connection | Had it | A slot has at most one entry in the timer heap that counts, and a later limit adds none |
+| No two-way exchange for a request without a body | Had it in effect | A request of S1 takes two `recv` and two `send`, like in the list |
+| One pass for the lines of a usual head | Had it | Round two, `heads` |
+| A profile under the lab's own load | Had it | Round two, `pgo` |
+| A runtime for each thread | Had it | Each loop is one |
+| Changes and not states, groups of 16, spare buffers, a look ahead | Ours, dropped | Round three |
+| The start of a body leaves with the head, and splicing begins at once | Had it | 1 MiB of S3 takes one read of 16 KiB and then two pairs of `splice` |
+| Pipes of 1 MiB for tunnels | Had it | Round three, `pipe` |
+| Quiet tunnels rest in a table, without a task or a timer | Had it in part | A tunnel has no task, but keeps 792 bytes in the table and about 240 on the heap |
+| The memory of a burst goes back | No gain | `malloc_trim` in every pause: S5 3.62 MiB, and 3.51 without |
+| A small task for each open tunnel | Not for this design | There are no tasks for connections |
+| Random bytes without waking a watcher thread | Had it | `getrandom` is called directly |
+| Give up the pages of the program file after a burst | Worth a race | Tried from outside the program: S5 3.51 to 2.33 MiB. The control group does not change, because the pages stay in the page cache |
+| One processor while it is enough | Not for this language | The loops are threads without a scheduler above them |
+| Half the record of an open tunnel | Worth a race | About 340 of the 792 bytes serve only an exchange |
+| Tunnels are set up, and clients taken, in the event loop | Had it | The loop accepts a client and sets up its tunnel itself |
+| Write the closing log lines in one place | Had it | One `write` for a tunnel, from the loop |
+| Tokens from the fixed parts, fewer calls, the last ACK | Had them, or dropped | Round three |
+| TLS: count data and not octets | Repaired | See above |
+| Look at the sockets before the clock | Repaired | See above |
+
+### Where the kernel memory of S5 is
+
+With 1,000 open tunnels the control group holds 8.3 MiB on the VPS: 2.3 MiB of the
+process and 6.0 MiB of the kernel. Of that, 5.7 MiB are objects of 2,000 sockets,
+2.9 KiB for each, and any proxy with two sockets for a tunnel pays them. The eight
+threads take 128 KiB of stacks. So what we can save here is the memory of the
+process, not of the kernel. 780 KiB of it are the slots of the tunnels, and about
+600 KiB the relocated tables of the libraries.
+
+### Candidates of our own
+
+| Candidate | Metric | Evidence | Verdict |
+| --- | --- | --- | --- |
+| Make the Kerberos key from the password with the block function of libcrypto | S8 | libk5crypto takes 2.4 ms of a start of 10.5 ms on the VPS. The same key takes 0.6 ms with `SHA1_Transform`, which needs no set-up of OpenSSL | To race |
+| State that only an exchange needs leaves the slot when a tunnel opens | S5 | About 340 of 792 bytes for each tunnel, 9 % of S5 and 4 % of the control group | To race, as our answer to the shared idea |
+| Read into one buffer that is never cleared, and copy the few bytes of a head | S1max | std clears 16 KiB before each `recv`: 42 % of the instructions of S1 in the process, but about 0.1 µs each time, so 3 % of S1max | Below 5 % |
+| Start the threads for name lookups when the first name comes | S5 | At most 0.2 MiB of 8.3 | Below 5 % |
