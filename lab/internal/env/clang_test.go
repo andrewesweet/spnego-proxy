@@ -61,16 +61,16 @@ func TestCheckClang(t *testing.T) {
 	}
 }
 
-// Every way to build Blood asks first, and the file names the version.
+// The pin reaches a build. Its number is for lab/toolchains.json to say.
 func TestBloodNeedsItsClang(t *testing.T) {
 	c, err := LoadContestant("blood")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Clang != 19 {
-		t.Errorf("clang = %d, want 19", c.Clang)
+	if c.Clang == 0 {
+		t.Error("lab/toolchains.json has no clang for blood")
 	}
-	t.Setenv("BLOOD_CC", "clang-19")
+	t.Setenv("BLOOD_CC", fmt.Sprintf("clang-%d", c.Clang))
 	out := filepath.Join(t.TempDir(), "proxy")
 	if err := c.BuildTo(t.Context(), "release", out); err == nil || !strings.Contains(err.Error(), "BLOOD_CC") {
 		t.Errorf("a release build with BLOOD_CC: %v", err)

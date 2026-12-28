@@ -34,9 +34,10 @@ GOTOOLCHAIN=go1.26.0 go version
 A contestant is one file, `contestants/<name>.json`. Every contestant accepts the flags of the
 Go binary. Contestants never import lab code, and the lab never imports theirs.
 
-Blood 0.0.23 takes the newest `clang-NN` on PATH, and with `BLOOD_CC` set it ignores `--pgo` without a
-word. So every lab command that builds or checks Blood refuses to if that clang is not 19, or if
-`BLOOD_CC` is set and a build line has `--pgo`. The lab cannot tell this for a finished binary (`-bin`, `-bins`).
+Blood takes the newest `clang-NN` on PATH, and with `BLOOD_CC` set it ignores `--pgo` without a word. So
+every lab command that builds or checks Blood refuses to if that clang has another major version than
+`lab/toolchains.json` names, or if `BLOOD_CC` is set and a build line has `--pgo`. The lab cannot tell which
+clang made a finished binary (`-bin`, `-bins`) or took a profile. Take the profile again when the clang changes.
 
 ## Counts without the lock
 
@@ -360,7 +361,7 @@ type Contestant struct {
 	Build      map[string]string // "release", "dev": shell command run in Dir, $OUT is the binary
 	Env        map[string]string // added to the process environment
 	EditFile, EditFrom, EditTo string // the real one-line change for build timing
-	Clang  int    // the major version that Blood must take, 0 for the others
+	Clang  int    // from toolchains.json: the major version that Blood must take, 0 for the others
 	Check  []Step // named shell commands: format, lint, test
 	Native map[string]NativeCheck // catalogue id -> command, and the lines proving its tests ran
 }

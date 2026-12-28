@@ -2,6 +2,7 @@ package env
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -20,10 +21,12 @@ var (
 )
 
 // CheckClang refuses a machine on which the commands would not give the build that
-// the contestant names. Blood 0.0.23 takes $BLOOD_CC, else the newest clang-NN on
-// PATH, else clang. With $BLOOD_CC it ignores --pgo without a word. Another clang
-// than the one that took the profile may not be able to read it. It does nothing
-// for a contestant without a "clang" entry.
+// the lab pins. Blood takes $BLOOD_CC, else the newest clang-NN on PATH, else clang.
+// With $BLOOD_CC it ignores --pgo without a word. It does nothing for a contestant
+// without a clang in lab/toolchains.json.
+//
+// It cannot tell which clang took a profile. The file has only the version of its
+// format, and that is 12 for LLVM 19, 20 and 21.
 func (c Contestant) CheckClang(ctx context.Context, commands ...string) error {
 	if c.Clang == 0 {
 		return nil
@@ -50,6 +53,27 @@ func (c Contestant) CheckClang(ctx context.Context, commands ...string) error {
 		return fmt.Errorf("contestant %s: the wrong C compiler: %w", c.Name, err)
 	}
 	return nil
+}
+
+// pinnedClang returns the "clang" entry of the named toolchain, or 0.
+func pinnedClang(file, name string) (int, error) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return 0, err
+	}
+	var pins []struct {
+		Name  string `json:"name"`
+		Clang int    `json:"clang"`
+	}
+	if err := json.Unmarshal(data, &pins); err != nil {
+		return 0, fmt.Errorf("%s: %w", file, err)
+	}
+	for _, p := range pins {
+		if p.Name == name {
+			return p.Clang, nil
+		}
+	}
+	return 0, nil
 }
 
 // Commands returns every command line of the contestant.

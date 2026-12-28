@@ -22,7 +22,10 @@ type Contestant struct {
 	EditFile string            `json:"edit_file"`
 	EditFrom string            `json:"edit_from"`
 	EditTo   string            `json:"edit_to"`
-	Clang    int               `json:"clang"` // the major version that Blood must take, see CheckClang
+
+	// Clang is the major version that Blood must take, from lab/toolchains.json.
+	// See CheckClang.
+	Clang int `json:"-"`
 
 	// Check is the gate that every change passes: format, lint and test, in
 	// the language's own tools.
@@ -69,6 +72,9 @@ func LoadContestant(name string) (Contestant, error) {
 	}
 	if len(c.Build) == 0 {
 		return c, fmt.Errorf("contestant %s: no build profiles", name)
+	}
+	if c.Clang, err = pinnedClang(filepath.Join(root, "lab", "toolchains.json"), name); err != nil {
+		return c, err
 	}
 	return c, nil
 }
