@@ -42,6 +42,9 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 	fmt.Fprintf(&b, "- Git revision: `%s`\n", revision)
 	fmt.Fprintf(&b, "- Budget: %d vCPU per proxy; mask A = `%s`, mask B = `%s`; the CPUs of the helpers are in the rows\n", opts.Budget, maskCPUs(opts.Budget, "A"), maskCPUs(opts.Budget, "B"))
 	fmt.Fprintf(&b, "- Blocks: %d; scenarios: %s; contestants: %s\n", opts.Blocks, strings.Join(opts.Scenarios, ", "), strings.Join(contestantNames(opts.Contestants), ", "))
+	if opts.Unlocked {
+		fmt.Fprintf(&b, "- Taken without the lock, beside other runs: counts only, no comparison\n")
+	}
 	if opts.OrderSeed != 0 {
 		fmt.Fprintf(&b, "- Order seed: %d\n", opts.OrderSeed)
 	}

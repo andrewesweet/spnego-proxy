@@ -44,6 +44,7 @@ func runConform(args []string) int {
 	jsonPath := fs.String("json", "", "write the full report as JSON to this file")
 	jobs := fs.Int("jobs", 8, "number of parallel declarative cases")
 	profile := fs.String("profile", "dev", "contestant build profile (default dev)")
+	workers := fs.Int("workers", 0, "worker threads of the proxy (default 2); with -bin it also needs -c, whose settings it takes")
 	slice := fs.String("slice", "", "check only the P0 rules due by this build slice (a to e)")
 	var ids stringList
 	fs.Var(&ids, "id", "catalogue id (or case id) to run; repeatable or comma-separated")
@@ -56,6 +57,18 @@ func runConform(args []string) int {
 	if *contestant == "" && *binPath == "" {
 		fmt.Fprintln(os.Stderr, "conform: need -c NAME or -bin PATH")
 		return 2
+	}
+	given := false
+	fs.Visit(func(f *flag.Flag) { given = given || f.Name == "workers" })
+	switch {
+	case given && *workers < 1:
+		fmt.Fprintln(os.Stderr, "conform: -workers must be at least 1")
+		return 2
+	case given && *contestant == "":
+		fmt.Fprintln(os.Stderr, "conform: -workers with -bin needs -c NAME: each contestant has a setting of its own for the number of workers")
+		return 2
+	case !given:
+		*workers = 2
 	}
 	if *slice != "" {
 		cat, err := contract.LoadCatalogue()
@@ -88,12 +101,15 @@ func runConform(args []string) int {
 	bin := *binPath
 	var baseEnv map[string]string
 	var cleanup func()
-	if bin == "" {
-		cand, err := env.LoadContestant(*contestant)
-		if err != nil {
+	var cand env.Contestant
+	if bin == "" || given {
+		if cand, err = env.LoadContestant(*contestant); err != nil {
 			fmt.Fprintln(os.Stderr, "conform:", err)
 			return 2
 		}
+		baseEnv = cand.EnvFor(env.Limits{Workers: *workers})
+	}
+	if bin == "" {
 		dir, err := os.MkdirTemp("", "lab-conform-")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "conform:", err)
@@ -106,7 +122,6 @@ func runConform(args []string) int {
 			fmt.Fprintln(os.Stderr, "conform:", err)
 			return 2
 		}
-		baseEnv = cand.EnvFor(env.Limits{Workers: 2})
 	}
 	if cleanup != nil {
 		defer cleanup()

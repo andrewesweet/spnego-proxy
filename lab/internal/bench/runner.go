@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
@@ -111,6 +112,16 @@ func commandVersion(ctx context.Context, root, name string, args ...string) stri
 	return line
 }
 
+// compilerVersion asks in the directory of the contestant. Its files choose the
+// compiler that builds it, and that need not be the default one of the machine.
+func compilerVersion(ctx context.Context, root, contestant, name string, args ...string) string {
+	c, err := env.LoadContestant(contestant)
+	if err != nil {
+		return "absent"
+	}
+	return commandVersion(ctx, filepath.Join(root, c.Dir), name, args...)
+}
+
 func collectVersions(ctx context.Context, root string) (string, map[string]string) {
 	revision := "unknown"
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -122,9 +133,9 @@ func collectVersions(ctx context.Context, root string) (string, map[string]strin
 	}
 	cancel()
 	versions := map[string]string{
-		"go":     commandVersion(ctx, root, "go", "version"),
-		"rustc":  commandVersion(ctx, root, "rustc", "--version"),
-		"blood":  commandVersion(ctx, root, "blood", "version"),
+		"go":     compilerVersion(ctx, root, "go", "go", "version"),
+		"rustc":  compilerVersion(ctx, root, "rust", "rustc", "--version"),
+		"blood":  compilerVersion(ctx, root, "blood", "blood", "--version"),
 		"oha":    commandVersion(ctx, root, "oha", "--version"),
 		"kernel": commandVersion(ctx, root, "uname", "-sr"),
 		"git":    commandVersion(ctx, root, "git", "--version"),
@@ -309,6 +320,7 @@ func (u *upstreamProc) snapshot(ctx context.Context) (upSnapshot, error) {
 type runner struct {
 	kdc          *env.KDC
 	genPID       int
+	cpus         helperCPUs
 	up           *upstreamProc
 	upBulk       *upstreamProc // the one for S4, if that has CPUs of its own
 	genCPUList   string        // the CPUs that the helpers of the last run had
@@ -323,6 +335,22 @@ type runner struct {
 	win          *winSampler
 	winNote      string
 }
+
+// end ends a proxy. With Options.Terminate it gets the signal to stop first and time
+// to end by itself, so that a profiler can write its file.
+func (r *runner) end(proxy *env.Proxy) {
+	if r.opts.Terminate {
+		if err := proxy.Signal(syscall.SIGTERM); err == nil {
+			if code, err := proxy.Wait(terminateWait); code == -1 {
+				r.progressf("ended by force after SIGTERM: %v", err)
+			}
+		}
+	}
+	_ = proxy.Stop()
+}
+
+// terminateWait is longer than the drain timeout, which is 30 s by default.
+const terminateWait = 40 * time.Second
 
 func (r *runner) progressf(format string, args ...any) {
 	r.opts.Progress(fmt.Sprintf(format, args...))
@@ -390,8 +418,7 @@ func (r *runner) runLoadgen(ctx context.Context, cfg load.Config, onEvent func(l
 	}
 	lctx, cancel := context.WithTimeout(ctx, maxDur)
 	defer cancel()
-	cpus, _ := helperCPUs(string(cfg.Mode))
-	args := append([]string{"-c", cpus, r.loadgenBin}, loadgenArgs(cfg)...)
+	args := append([]string{"-c", r.cpus.of(cfg.Mode), r.loadgenBin}, loadgenArgs(cfg)...)
 	cmd := exec.CommandContext(lctx, "taskset", args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -532,7 +559,7 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = proxy.Stop() }()
+	defer r.end(proxy)
 	if mo.warmup > 0 {
 		if err := warmupProxy(ctx, proxy.Addr, mo.warmup); err != nil {
 			return nil, fmt.Errorf("warm-up: %w", err)

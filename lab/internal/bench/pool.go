@@ -234,6 +234,9 @@ func readRows(path string) (rows []Row, err error) {
 		if entry.Block == nil {
 			return nil, fmt.Errorf("%s: row %d: missing block number", path, len(rows)+1)
 		}
+		if entry.Unlocked {
+			return nil, fmt.Errorf("%s: row %d comes from a run with LAB_NO_LOCK=1. It holds counts and cannot be compared", path, len(rows)+1)
+		}
 		row := entry.Row
 		row.Block = *entry.Block
 		row.Metrics = make(map[string]float64, len(entry.Metrics))

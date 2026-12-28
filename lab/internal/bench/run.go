@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
+	"github.com/andrewesweet/spnego-proxy/lab/internal/stats"
 )
 
 // scenarioMetrics are the metrics a contestant can win. Rows carry more, such
@@ -148,6 +149,13 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	if len(opts.Contestants) == 0 {
 		return nil, fmt.Errorf("bench: no contestants")
 	}
+	if err := Check(opts); err != nil {
+		return nil, fmt.Errorf("bench: %w", err)
+	}
+	cpus, err := findHelperCPUs()
+	if err != nil {
+		return nil, fmt.Errorf("bench: %w", err)
+	}
 	seenNames := map[string]bool{}
 	for _, c := range opts.Contestants {
 		if c.Name == "" || c.Bin == "" {
@@ -232,6 +240,7 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	revision, versions := collectVersions(ctx, root)
 	r := &runner{
 		root:         root,
+		cpus:         cpus,
 		revision:     revision,
 		versions:     versions,
 		opts:         opts,
@@ -239,14 +248,14 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 		upstreamdBin: opts.UpstreamdBin,
 		wrkScript:    wrkFile,
 	}
-	up, err := startUpstreamd(ctx, opts.UpstreamdBin, upstreamCPUs())
+	up, err := startUpstreamd(ctx, opts.UpstreamdBin, cpus.upstream)
 	if err != nil {
 		return nil, err
 	}
 	r.up = up
 	defer func() { _ = up.stop() }()
-	if _, cpus := helperCPUs("S4"); cpus != upstreamCPUs() && slices.Contains(opts.Scenarios, "S4") {
-		r.upBulk, err = startUpstreamd(ctx, opts.UpstreamdBin, cpus)
+	if cpus.bulkUpstream != cpus.upstream && slices.Contains(opts.Scenarios, "S4") {
+		r.upBulk, err = startUpstreamd(ctx, opts.UpstreamdBin, cpus.bulkUpstream)
 		if err != nil {
 			return nil, err
 		}
@@ -391,7 +400,7 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 					}
 					row := r.runScenario(ctx, sc, byName[name], opts, mask, rate, block, pos)
 					row.Attempt = attempt
-					rerun = rerun || row.disturbed()
+					rerun = rerun || row.disturbed() && !opts.Unlocked // nothing would get calmer
 					other = max(other, row.OtherCPUCores)
 					drops += row.CacheDrops
 					freed += row.ReclaimedPages
@@ -434,9 +443,11 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	if r.win != nil {
 		winInfo.SamplerCPU, winInfo.SamplerWall = r.win.totalCPU()
 	}
-	comparison, err := (&pool{rows: allRows, opts: opts}).compare()
-	if err != nil {
-		return nil, err
+	var comparison *stats.Comparison
+	if !opts.Unlocked {
+		if comparison, err = (&pool{rows: allRows, opts: opts}).compare(); err != nil {
+			return nil, err
+		}
 	}
 	md := renderReport(opts, root, revision, versions, rates, capacities, allTrials, allRows, comparison, winInfo)
 	if err := os.WriteFile(reportPath, []byte(md), 0o644); err != nil {
@@ -527,6 +538,9 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 	row.GenCPUList, row.UpstreamCPUList = r.genCPUList, r.upCPUList
 	after := sampleOtherCPU()
 	row.disturbance(before, after)
+	if opts.Unlocked {
+		row.markUnlocked()
+	}
 	r.applyWindows(ctx, &row, winStart, time.Now())
 	return row
 }
