@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks that need the whole process. Usage: process_checks.py prompt|password|agreement|tunnel|tls13 BINARY
+"""Checks that need the whole process. Usage: process_checks.py prompt|password|agreement|tunnel|tls13|clocks|slow BINARY
 
 prompt  FEAT-AUTH-5: the password typed at a terminal is not echoed, and it logs in.
 password  BREAKER-3 and 10: a hung password file cannot strand clients or shutdown.
@@ -7,8 +7,11 @@ agreement  TUNNEL-12, 15 and 16: a blocked or slowly draining 2xx head.
 tunnel  FEAT-TUNNEL-3: strace checks TCP keep-alive and counts the writes and timed waits of a 1 MiB transfer.
 tls13   FEAT-TUNNEL-2.native: a TLS 1.3 upstream passes a half-close as close_notify,
         keeps the reverse direction open for the reply, and enforces the idle timeout.
+clocks  the limits and the end of a TLS 1.2 upstream come on time while bulk tunnels keep the
+        only event loop busy. It loads several cores for some seconds.
+slow    the time in which a server takes a request slowly does not count for -response-timeout.
 """
-import hashlib, os, pty, re, select, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
+import hashlib, multiprocessing, os, pty, re, select, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
 
 here = os.path.dirname(os.path.abspath(__file__))
 kdc = os.path.join(here, "../../../spikes/kerberos/kdc.sh")
@@ -81,13 +84,13 @@ def tls13_context(tmp, issuer, san):
     return ctx
 
 
-def start_proxy(binary, kdc_dir, cert, upstream_port, idle, host="127.0.0.1"):
+def start_proxy(binary, kdc_dir, cert, upstream_port, idle, host="127.0.0.1", more=()):
     port = free_port()
     args = [binary, "-addr", f"127.0.0.1:{port}", "-proxy", f"{host}:{upstream_port}",
             "-spn", "HTTP/localhost", "-upstream-tls", "-upstream-ca", cert,
             "-user", "alice", "-realm", "TEST.LOCAL", "-config", kdc_dir + "/krb5.conf",
             "-password-file", kdc_dir + "/password.txt", "-idle-timeout", idle,
-            "-dial-timeout", "5s", "-tunnel-setup-timeout", "10s", "-response-timeout", "10s"]
+            "-dial-timeout", "5s", "-tunnel-setup-timeout", "10s", "-response-timeout", "10s", *more]
     if host.rstrip(".").endswith(".test"):
         # Only this proxy sees the test name. The host's files stay untouched.
         hosts = kdc_dir + "/hosts"
@@ -517,6 +520,218 @@ def tunnel(tmp, idle, keepalive):
     return writes, waits, timers
 
 
+def swallow(ls):
+    c, _ = ls.accept()
+    try:
+        while c.recv(MIB, socket.MSG_TRUNC):
+            pass
+    except OSError:
+        pass
+
+
+def pour(port, target):
+    s = connect(port, target)
+    data = b"x" * MIB
+    try:
+        while True:
+            s.sendall(data)
+    except OSError:
+        pass
+
+
+class Load:
+    """Tunnels that send all the time, to servers that take everything."""
+
+    def __init__(self, p, port, tunnels=4):
+        cores = sorted(os.sched_getaffinity(0))
+        for task in os.listdir(f"/proc/{p.pid}/task"):
+            os.sched_setaffinity(int(task), cores[:1])
+        self.p, self.tasks = p, []
+        for _ in range(tunnels):
+            ls = socket.create_server(("127.0.0.1", 0))
+            for job in (swallow, (ls,)), (pour, (port, f"127.0.0.1:{ls.getsockname()[1]}")):
+                t = multiprocessing.Process(target=job[0], args=job[1], daemon=True)
+                t.start()
+                os.sched_setaffinity(t.pid, cores[1:] or cores)
+                self.tasks.append(t)
+            ls.close()
+        time.sleep(0.5)
+        self.start = self.used()
+
+    def used(self):
+        with open(f"/proc/{self.p.pid}/stat") as f:
+            ticks = f.read().rsplit(")", 1)[1].split()[11:13]
+        return time.monotonic(), sum(map(int, ticks)) / os.sysconf("SC_CLK_TCK")
+
+    def share(self):
+        (t0, c0), (t1, c1) = self.start, self.used()
+        return (c1 - c0) / (t1 - t0)
+
+    def end(self):
+        for t in self.tasks:
+            t.kill()
+            t.join()
+
+
+def tls12_context(tmp, issuer):
+    cert, key = certificate(tmp, "localhost", issuer, "IP:127.0.0.1")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert, key)
+    return ctx
+
+
+def tls12_tunnel(port, listener, ctx):
+    client = socket.create_connection(("127.0.0.1", port), 15)
+    client.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+    conn, _ = listener.accept()
+    conn.settimeout(15)
+    tls = ctx.wrap_socket(conn, server_side=True)
+    assert tls.version() == "TLSv1.2", tls.version()
+    read_head(tls)
+    tls.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+    assert b" 200 " in read_head(client)
+    return client, tls
+
+
+def close_notify(tls):
+    """Sends the alert alone. The connection stays open, without a FIN."""
+    tls.setblocking(False)
+    try:
+        tls.unwrap()
+    except (ssl.SSLWantReadError, BlockingIOError):
+        pass
+
+
+def answer_end(client, size, pause):
+    """How long the end of the stream took after the pause, with all bytes."""
+    time.sleep(pause)
+    start, got = time.monotonic(), 0
+    while data := client.recv(MIB):
+        got += len(data)
+    assert got == size, (got, size)
+    return time.monotonic() - start
+
+
+def clocks_case(binary, d, root, ctx, loaded):
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.settimeout(15)
+    p, port = start_proxy(binary, d, root, listener.getsockname()[1], "1s", more=(
+        "-noproxy", "127.0.0.1", "-connect-ports", "*", "-response-timeout", "1s", "-drain-timeout", "1s"))
+    # The proxy logs to a pipe, which must not fill up.
+    threading.Thread(target=p.stderr.read, daemon=True).start()
+    load = None
+    try:
+        if loaded:
+            load = Load(p, port)
+        took = {}
+        silent = socket.create_server(("127.0.0.1", 0))
+        at = f"127.0.0.1:{silent.getsockname()[1]}"
+        idle, start = connect(port, at), time.monotonic()
+        try:
+            assert idle.recv(1) == b"", "data in an idle tunnel"
+        except ConnectionResetError:
+            pass
+        took["idle"] = time.monotonic() - start - 1
+        asks = socket.create_connection(("127.0.0.1", port), 15)
+        start = time.monotonic()
+        asks.sendall(f"GET http://{at}/ HTTP/1.1\r\nHost: {at}\r\n\r\n".encode())
+        assert b" 504 " in read_head(asks)
+        took["response"] = time.monotonic() - start - 1
+        for name, size, pause in ("tls12 end", 100, 0), ("tls12 late reader", 300_000, 0.5):
+            client, tls = tls12_tunnel(port, listener, ctx)
+            tls.sendall(b"y" * size)
+            close_notify(tls)
+            took[name] = answer_end(client, size, pause)
+        # At the signal one such tunnel is open, and one has ended on the far
+        # side while its client reads nothing.
+        still = tls12_tunnel(port, listener, ctx)
+        half = tls12_tunnel(port, listener, ctx)
+        half[1].setblocking(False)
+        try:
+            while True:
+                half[1].send(b"z" * 16384)
+        except (ssl.SSLWantWriteError, BlockingIOError):
+            pass
+        busy = load.share() if load else 0
+        start = time.monotonic()
+        p.send_signal(signal.SIGTERM)
+        p.wait(10)
+        took["drain"] = time.monotonic() - start - 1
+        for s in still + half:
+            s.close()
+    finally:
+        if load:
+            load.end()
+        p.kill()
+        p.wait()
+        listener.close()
+    print(f"loaded={loaded} cpu={busy:.0%} late by", {k: f"{v * 1000:.0f} ms" for k, v in took.items()})
+    assert not loaded or busy > 0.9, "the load did not fill the event loop"
+    assert all(-0.05 < v < 0.6 for v in took.values()), took
+
+
+def clocks(tmp):
+    d = tmp + "/kdc"
+    subprocess.run([kdc, "start", d], check=True, stdout=subprocess.DEVNULL)
+    try:
+        root = certificate(tmp, "root")
+        ctx = tls12_context(tmp, root)
+        for loaded in False, True:
+            clocks_case(binary, d, root[0], ctx, loaded)
+        print("PASS clocks: the limits, the end of a TLS 1.2 upstream and the end of the drain come on time under load")
+    finally:
+        subprocess.run([kdc, "stop", d], stdout=subprocess.DEVNULL)
+
+
+def slow(tmp):
+    size, rate = 12_000_000, 2_000_000
+    with open(os.open(tmp + "/password", os.O_CREAT | os.O_WRONLY, 0o600), "w") as f:
+        f.write("unused")
+    with open(tmp + "/krb5.conf", "w") as f:
+        f.write("[libdefaults]\n default_realm = X\n[realms]\n X = {\n  kdc = 127.0.0.1:1\n }\n")
+    ls = socket.socket()
+    # What lies in the server's own buffer is invisible to the proxy.
+    ls.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+    ls.bind(("127.0.0.1", 0))
+    ls.listen()
+
+    def serve():
+        c, _ = ls.accept()
+        read_head(c)
+        got, start = 0, time.monotonic()
+        while got < size and (data := c.recv(65536)):
+            got += len(data)
+            time.sleep(max(0, start + got / rate - time.monotonic()))
+        if got == size:
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        # The second request gets no answer.
+        while c.recv(65536):
+            pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    port = free_port()
+    p = subprocess.Popen([binary, "-addr", f"127.0.0.1:{port}", "-proxy", "127.0.0.1:1", "-user", "a", "-realm", "X",
+                          "-config", tmp + "/krb5.conf", "-password-file", tmp + "/password", "-noproxy", "*",
+                          "-response-timeout", "1s"], env=dict(os.environ, BLOOD_THREADS="1"), stderr=subprocess.PIPE)
+    try:
+        read_until(p.stderr.fileno(), b"listening")
+        at = f"127.0.0.1:{ls.getsockname()[1]}"
+        s = socket.create_connection(("127.0.0.1", port), 20)
+        s.sendall(f"POST http://{at}/ HTTP/1.1\r\nHost: {at}\r\nContent-Length: {size}\r\n\r\n".encode())
+        s.sendall(b"x" * size)
+        head = read_head(s)
+        assert b" 200 " in head, head
+        start = time.monotonic()
+        s.sendall(f"GET http://{at}/ HTTP/1.1\r\nHost: {at}\r\n\r\n".encode())
+        head, took = read_head(s), time.monotonic() - start
+        assert b" 504 " in head and 0.9 < took < 1.5, (head, took)
+        print(f"PASS slow: an upload of 6 s passes a limit of 1 s, and silence ends after {took:.2f} s")
+    finally:
+        p.kill()
+        p.wait()
+
+
 with tempfile.TemporaryDirectory() as tmp:
     if what == "prompt":
         prompt(tmp)
@@ -524,6 +739,10 @@ with tempfile.TemporaryDirectory() as tmp:
         password_wait(tmp)
     elif what == "agreement":
         agreement(tmp)
+    elif what == "clocks":
+        clocks(tmp)
+    elif what == "slow":
+        slow(tmp)
     elif what == "tls13":
         tls13(tmp, binary)
     else:
