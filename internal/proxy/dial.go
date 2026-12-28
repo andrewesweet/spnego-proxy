@@ -97,7 +97,7 @@ func dialUpstreamContext(ctx context.Context, addr string, tlsCfg UpstreamTLSCon
 	if dialer == nil {
 		dialer = NewTCPDialer(0)
 	}
-	dialer = setupDialer(ctx, dialer)
+	dialer = holdFirstAck(setupDialer(ctx, dialer))
 	if !tlsCfg.Enabled {
 		return dialPlain(ctx, dialer, addr)
 	}

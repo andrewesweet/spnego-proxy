@@ -64,6 +64,7 @@ func newLoopSocket(to netip.AddrPort, keepAlive time.Duration) (*loopSocket, err
 		return nil, os.NewSyscallError("socket", err)
 	}
 	s := &loopSocket{fd: fd, remote: to}
+	_ = socketOption(fd, syscall.IPPROTO_TCP, syscall.TCP_QUICKACK, 0) // see holdFirstAck
 	errno := socketOption(fd, syscall.IPPROTO_TCP, syscall.TCP_NODELAY, 1)
 	if keepAlive > 0 {
 		seconds := int32(min((keepAlive+time.Second-1)/time.Second, math.MaxInt32)) //nolint:gosec // as in inheritKeepAlive
