@@ -53,20 +53,19 @@ func (s *loopSocket) Close() error {
 	}
 	fd := s.fd
 	s.fd = -1
-	return s.result("close", syscall.SYS_CLOSE, fd, 0)
+	// It does not block, see socketRead.
+	if _, _, errno := syscall.RawSyscall(syscall.SYS_CLOSE, uintptr(fd), 0, 0); errno != 0 {
+		return os.NewSyscallError("close", errno)
+	}
+	return nil
 }
 
 func (s *loopSocket) CloseWrite() error {
 	if s.fd < 0 {
 		return net.ErrClosed
 	}
-	return s.result("shutdown", syscall.SYS_SHUTDOWN, s.fd, syscall.SHUT_WR)
-}
-
-// result makes a call that does not block, see socketRead.
-func (s *loopSocket) result(name string, call uintptr, fd, arg int) error {
-	if _, _, errno := syscall.RawSyscall(call, uintptr(fd), uintptr(arg), 0); errno != 0 {
-		return os.NewSyscallError(name, errno)
+	if errno := socketEndWrite(uintptr(s.fd)); errno != 0 {
+		return os.NewSyscallError("shutdown", errno)
 	}
 	return nil
 }

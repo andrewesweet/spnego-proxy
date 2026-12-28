@@ -8,7 +8,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unsafe"
 )
 
 // directConn is a TCP connection whose socket calls go straight to the kernel.
@@ -221,8 +220,7 @@ func (c *directConn) exchange(fd uintptr) bool {
 func peekSocket(fd uintptr) error {
 	var b [1]byte
 	for {
-		n, _, errno := syscall.RawSyscall6(syscall.SYS_RECVFROM, fd, uintptr(unsafe.Pointer(&b[0])), 1, //nolint:gosec // b outlives the call
-			syscall.MSG_PEEK|syscall.MSG_DONTWAIT, 0, 0)
+		n, errno := socketPeek(fd, b[:])
 		switch {
 		case errno == syscall.EINTR:
 		case errno == syscall.EAGAIN:
