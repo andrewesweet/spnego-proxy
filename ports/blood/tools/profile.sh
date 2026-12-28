@@ -29,10 +29,15 @@ exec '$tmp/proxy' "\$@"
 END
 chmod +x "$tmp/counted"
 
+# A crowded loop takes another way, which S1max with its 64 connections misses.
+echo '{"name":"crowd","conns":512}' >"$tmp/crowd.json"
+
 had=0
-for scenario in S1max S2 S3 S4; do
+for scenario in S1max crowd S2 S3 S4; do
+    set -- -scenarios "$scenario"
+    [ "$scenario" = crowd ] && set -- -scenarios S1max -workload "$tmp/crowd.json"
     (cd ../../lab && go run ./cmd/lab bench -c blood -bins "counted=$tmp/counted" \
-        -scenarios "$scenario" -rate-s2 200 -out "$tmp/$scenario") >"$tmp/log" 2>&1 || :
+        "$@" -rate-s2 200 -out "$tmp/$scenario") >"$tmp/log" 2>&1 || :
     now=$(find "$tmp/raw" -name '*.profraw' | wc -l)
     if [ "$now" -le "$had" ]; then
         cat "$tmp/log" >&2

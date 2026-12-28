@@ -19,8 +19,8 @@ profile. Blood uses the newest `clang-NN` it finds, or the one in `BLOOD_CC`. It
 refuses `--pgo` if that name does not begin with `clang`.
 
 `tools/profile.sh` takes the profile. It builds a proxy that counts, runs the
-lab's scenarios S1max, S2, S3 and S4 on it for about four seconds each, and
-merges the counts. The script names what it needs. Two runs never give the same
+lab's scenarios S1max, S2, S3 and S4 on it for about four seconds each, S1max
+also with 512 connections, and merges the counts. The script names what it needs. Two runs never give the same
 file, because each counts what its machine managed in that time. The compiler
 uses the proportions, and those stay about the same.
 
