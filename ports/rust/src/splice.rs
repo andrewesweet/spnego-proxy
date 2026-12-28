@@ -13,13 +13,14 @@ use tokio_rustls::client::TlsStream;
 
 /// A flow that brings less than this each time is cheaper to copy than to splice.
 pub const WORTH_SPLICING: usize = 16 * 1024;
-/// How much to ask for at once, and the size of a pipe. A new pipe holds an eighth of it.
-const MOST: libc::c_int = 512 * 1024;
+/// How much to ask for at once, and the size of a pipe, which is the most that Linux allows a user
+/// by default. A new pipe holds a sixteenth of it.
+const MOST: libc::c_int = 1024 * 1024;
 /// How many unused pipes a thread keeps.
 const SPARE: usize = 16;
 /// How many pipes of the process may be larger than a new one. Linux lets the pipes of a user have
 /// 64 MiB together. Above that it makes each new one tiny, so half of it stays for the others.
-const LARGE: usize = 64;
+const LARGE: usize = 32;
 /// How much one flow may take before the other tasks of its thread get their turn.
 const TURN: usize = 4 << 20;
 

@@ -48,6 +48,11 @@ Needs Rust 1.101.0 (rustup reads `rust-toolchain.toml`), a C compiler, CMake and
 
 `TOKIO_WORKER_THREADS` sets the number of worker threads. The default is one per CPU. With one, the
 main thread is the worker.
+
+The lab builds with `-C profile-use=$PWD/proxy.profdata`, which tells the compiler what code is hot.
+`./profile.sh` renews that file. Do that after a change of a dependency or of a hot path, because the
+compiler ignores a profile that does not fit without a word. `./profile.sh check` tells if it fits.
+
 `SPNEGO_PROXY_VERSION` and `SPNEGO_PROXY_COMMIT` at build time set what `-version` prints.
 
 ## Run
@@ -147,8 +152,8 @@ taken from the listen queue without waiting for a place, and counts towards Q un
 ### Bytes held (B)
 
 The proxy holds at most 1 MiB of tunnel or refusal body bytes per direction (B), excluding
-headers and the transport's own buffers. The Linux splice path takes at most 512 KiB into a pipe.
-At most 64 pipes have that size, and the others hold 64 KiB, because Linux limits the pipes of a user
+headers and the transport's own buffers. The Linux splice path takes at most 1 MiB into a pipe.
+At most 32 pipes have that size, and the others hold 64 KiB, because Linux limits the pipes of a user
 to 64 MiB together.
 The copy path takes 64 KiB at a time and HTTP reads ahead by at most 16 KiB.
 
@@ -166,6 +171,7 @@ The copy path takes 64 KiB at a time and HTTP reads ahead by at most 16 KiB.
 - `-tunnel-setup-timeout` runs from admission of a valid CONNECT to its outcome. It includes
   waiting for a token, both connection attempts, interim responses and any 407 retry.
 - `-idle-timeout` starts at the commit. Traffic in either direction resets the idle clock.
+  Only bytes of the tunnel count, not a FIN, a TLS alert or a session ticket.
   A blocked write has a separate clock for its direction. At the limit, the proxy tries once
   more to deliver held bytes, then discards any left and waits for TCP acknowledgements.
   Each side resets independently as soon as its data is acknowledged.
@@ -224,8 +230,8 @@ A server may read the request to its end before it finishes the error. So the pr
 sending to the server once the answer has paused for 5 s, or for half of R (`-response-timeout`)
 if that is shorter. Each part of the answer starts the pause again. An earlier end would make some
 servers drop the rest of their answer. The same holds when a client breaks off its upload after
-the answer has begun. A TLS upstream gets `close_notify` and FIN, or FIN alone if a TLS record is
-stuck half sent, because no alert fits there.
+the answer has begun. A TLS upstream gets the rest of a record that was cut in half, `close_notify`
+and FIN.
 
 An answer without a length and without chunks gets no such early end. Only the end of the
 connection ends it, so if the server dropped the rest, the client would take the cut text for the
@@ -382,6 +388,8 @@ changes and framing conflicts.
 | `exchange` | one request and its response, which may overlap |
 | `http` | message heads (`head`), body framing (`body`) and copying (`wire`) |
 | `tunnel` | the relay behind a CONNECT and its idle timeout |
+| `rest` | tunnels that have been quiet for 500 ms: no task and no timer, only an entry in a table |
+| `alarm` | one timer for all time limits of a connection |
 | `splice`, `halves` | moving bulk data between sockets inside the kernel. Using a connection from both sides at once |
 | `random` | random bytes from the kernel |
 | `dial` | outgoing connections and TLS |

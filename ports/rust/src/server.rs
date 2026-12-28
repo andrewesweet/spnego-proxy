@@ -1,6 +1,7 @@
 //! Accepting connections, and draining them on shutdown.
 
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::log;
+use crate::rest::Lot;
 use crate::session::{Config, refuse_full, serve};
 
 const RETRY_MIN: Duration = Duration::from_millis(5);
@@ -80,6 +82,8 @@ pub async fn run(
         // Dropping the session futures resets open tunnels and emits their final records.
         sessions.wait().await;
     }
+    // Nothing is left to cut off, but the table of resting tunnels ends with this too.
+    force.cancel();
     drained
 }
 
@@ -99,6 +103,7 @@ async fn accept(
             n.saturating_add(64).min(Semaphore::MAX_PERMITS),
         ))
     });
+    let lot = Lot::new(sessions.clone(), force.clone());
     let mut backoff = Backoff::default();
     loop {
         let place = match &capacity {
@@ -117,32 +122,34 @@ async fn accept(
                 let reserved = slots
                     .as_ref()
                     .and_then(|s| Arc::clone(s).try_acquire_owned().ok());
-                // An idle tunnel keeps the task, so rare paths have their own memory. The task would
-                // have room twice for a future that is made outside.
+                let lot = Arc::clone(&lot);
+                // Rare paths have their own memory. The task would have room twice for a future that
+                // is made outside.
                 sessions.spawn(async move {
-                    let serve_client = async {
-                        let _place = place;
-                        let _slot = match (reserved, slots) {
+                    let serve_client = std::pin::pin!(async {
+                        let slot = match (reserved, slots) {
                             (None, Some(slots))
                                 if config.allow_list.allows(address.ip().to_canonical()) =>
                             {
                                 match Box::pin(wait(&shutdown, slots)).await {
                                     Some(slot) => Some(slot),
-                                    None if shutdown.is_cancelled() => return,
+                                    None if shutdown.is_cancelled() => return None,
                                     None => {
                                         Box::pin(refuse_full(client)).await;
-                                        return;
+                                        return None;
                                     }
                                 }
                             }
                             (reserved, _) => reserved,
                         };
-                        serve(client, address, config, shutdown).await;
-                    };
-                    tokio::select! {
-                        biased;
-                        () = force.cancelled() => {}
-                        () = serve_client => {}
+                        let tunnel = serve(client, address, config, shutdown).await?;
+                        Some((tunnel, slot))
+                    });
+                    let end = until_cut(&force, serve_client).await;
+                    // This task has room for all that a request may need. A tunnel lives long and
+                    // needs little, so it gets one of its own.
+                    if let Some(Some((tunnel, slot))) = end {
+                        lot.run(tunnel, (place, slot));
                     }
                 });
             }
@@ -153,6 +160,19 @@ async fn accept(
                 tokio::time::sleep(delay).await;
             }
         }
+    }
+}
+
+/// Runs `work` until it is done or cut off. A cut may come at any moment, also from within a step of
+/// `work`. The work sits elsewhere, as a future has room for each argument twice.
+pub(crate) async fn until_cut<T>(
+    force: &CancellationToken,
+    work: Pin<&mut impl Future<Output = T>>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = force.cancelled() => None,
+        end = work => Some(end),
     }
 }
 
@@ -170,7 +190,61 @@ async fn wait(
 
 #[cfg(test)]
 mod tests {
+    use std::task::{Context, Poll};
+
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
     use super::*;
+    use crate::splice::Socket;
+    use crate::tunnel::{Activity, relay};
+
+    /// Cuts the tunnel from within a read, after the cut has been looked for, and never wakes again.
+    struct Cutting(CancellationToken);
+
+    impl AsyncRead for Cutting {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.0.cancel();
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Cutting {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Socket for Cutting {}
+
+    /// TUNNEL-17. No timer runs here, so only the cut can end the read.
+    #[tokio::test]
+    async fn a_cut_in_the_middle_of_a_read_ends_the_tunnel() {
+        let force = CancellationToken::new();
+        let (_client, near) = tokio::io::duplex(64);
+        let server = Cutting(force.clone());
+        let work = std::pin::pin!(async {
+            relay(near, server, &Activity::new(), None).await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), until_cut(&force, work))
+            .await
+            .expect("the cut counts");
+    }
 
     #[test]
     fn accept_errors_wait_longer_each_time_up_to_a_second() {

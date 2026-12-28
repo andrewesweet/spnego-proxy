@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use proptest::prelude::*;
+use spnego_proxy::alarm::Alarm;
 use spnego_proxy::http::body::{Framing, FramingError, request_framing, response_body};
 use spnego_proxy::http::head::{
     REQUEST_HOP_BY_HOP, RequestError, ResponseError, Target, parse_request, parse_response,
@@ -631,7 +632,8 @@ async fn the_wait_for_a_response_starts_when_the_request_has_gone() {
     let mut buf = BytesMut::new();
     let patience = Patience::new(Some(LIMIT));
     let start = Instant::now();
-    let mut source = Source::with_patience(&mut near, &mut buf, &patience);
+    let mut alarm = Alarm::default();
+    let mut source = Source::with_patience(&mut near, &mut buf, &patience, &mut alarm);
     let send = async {
         sleep(LIMIT * 10).await;
         patience.set(Progress::Sent(Instant::now()));
@@ -655,7 +657,7 @@ async fn every_byte_of_a_response_restarts_the_wait() {
             far.write_all(&[*byte]).await.unwrap();
         }
     });
-    let head = Source::with_patience(&mut near, &mut buf, &patience)
+    let head = Source::with_patience(&mut near, &mut buf, &patience, &mut Alarm::default())
         .head()
         .await;
     assert_eq!(head.unwrap(), "HTTP/1.1 200 OK\r\n\r\n");
