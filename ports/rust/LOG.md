@@ -864,22 +864,65 @@ as one from before it.
   room for steps that a tunnel never takes again.
 - **S3.** The first 32 KiB of each body were copied, and left in three writes, before splicing began.
 
+### Own ideas
+
+Six of eight so far. Races on the measuring machine are still to come. Lines count `src` only.
+
+| # | Idea | Metric | Counted on the development machine | Lines |
+| --- | --- | --- | --- | --- |
+| 1 | A runtime for each thread. A connection stays on one | S4, S1 and S2 CPU on two cores | | +146 −23 |
+| 2 | One lazy timer for a connection, and no two-way exchange without a body | S1max, S1 CPU | S1max: 7 % fewer user instructions | +257 −45 |
+| 3 | One pass that finds the lines of a usual head | S1max, S1 CPU | S1max: 8 % fewer user instructions | +263 −10 |
+| 4 | A small task of its own for each tunnel | S5 memory | about 5 % less | +85 −71 |
+| 5 | The start of a body leaves with the head, and splicing begins at once | S3 CPU | | +29 −7 |
+| 6 | Quiet tunnels rest in a table | S5 memory | with the return of the memory of a burst: 6.9 to 4.6 MiB | +700 −50 |
+
+- **Together** S1max takes 17,500 user instructions for each request instead of 20,900, and 15,400 with the
+  profile-guided build.
+- **How idea 6 works.** After 500 ms without a byte a tunnel gives up its task, its timer and its two
+  registrations with tokio. Its entry has 224 bytes at most. One poll instance for each thread watches the sockets of
+  all resting tunnels, and the first event starts the tunnel again. The idle limit still counts from the last
+  byte. A tunnel over TLS does not rest, because its state is in the program.
+- **What idea 6 costs.** A rest and a new start take about ten system calls. The worst case is a tunnel that sends
+  one byte every 600 ms. With 400 of them a message took 10 to 30 µs more processor time in most runs, on a busy
+  machine.
+- **S5 and the 500 ms.** S5 reads the memory after 1 s without a byte, so it sees tunnels at rest. A tunnel
+  that is quiet for a shorter time needs as much memory as with idea 4.
+- **Table instead of blocks.** The first version of idea 6 saved nothing. Each resting tunnel had kept a block of 20 bytes
+  for its name, in the middle of a page. Now short names are part of the entry, and the free pages can go back.
+
+### The profile-guided build
+
+- The first profile of this round had no effect. rustc finds the counts of a function by its symbol, and a
+  symbol holds a hash of the features and settings of its crate. The counting build had no debug information and the
+  other one had. The compiler says nothing about that. The trial in round two may have had the same fault.
+- `profile.sh` makes the profile and then compares the crate names in the profile and in the program.
+  `profile.sh check` only compares.
+- The load has no TLS. `llvm-profdata merge -sparse` leaves functions without counts out, so the compiler treats them as
+  usual ones and not as cold ones. A relay over TLS took as much processor time as before, with 2 GiB at a time
+  and with 60,000 short messages.
+
+### Dependencies, `unsafe` and C
+
+`mio` is now a direct dependency, in the version that tokio uses, so nothing new is built. There are two more
+`unsafe` blocks: the registration of the poll instance with tokio, and `malloc_trim` of glibc.
+
 ### Answers to the shared ideas of round two
 
 | Idea | Answer | Evidence |
 | --- | --- | --- |
 | Direct system calls that cannot block (Go) | had it | tokio calls `recv` and `send` itself, 2.0 of each for a request |
 | Everything on the main thread (Rust) | had it | round two |
-| Profile-guided build (Blood) | open | |
+| Profile-guided build (Blood) | adopted | S1max: 12 % fewer user instructions |
 | Fewer passes over a head (Blood) | adopted | idea 3 |
 | Heads without the formatter, fields as bits (Rust) | had it | round two |
 | Plain heads with fewer steps (Go) | had it | lines that follow each other go out in one copy since round one |
 | Pipes of 256 and 512 KiB (Rust, Blood) | had it | round two |
-| Pipes of 1 MiB (Go) | open | |
+| Pipes of 1 MiB (Go) | adopted | race to come |
 | 16 KiB with the first read (Blood) | had it | every read of a head or a body asks for 16 KiB |
 | All open tunnels in one event loop (Go) | had it | a tunnel is one task of its thread's loop |
-| Only the descriptors of an open tunnel (Go) | not practical | tokio keeps 256 bytes for each socket that it watches |
-| Return the memory of a burst (Go) | open | |
+| Only the descriptors of an open tunnel (Go) | adopted | idea 6 |
+| Return the memory of a burst (Go) | adopted | `malloc_trim` after many tunnels came to rest |
 | State only while a step runs (Rust, Blood) | had it, extended | idea 4 |
 | Tunnel setup with fewer allocations and inherited options (Go) | had it, tried | options on the listener gained nothing in round two |
 | Tokens from fixed parts, made in the event loop (Rust, Blood) | had it | round two |
@@ -888,4 +931,4 @@ as one from before it.
 | Random bytes from the kernel (Rust) | had it | round two |
 | The loop with the fewest connections (Blood) | adopted | part of idea 1 |
 | A runtime for each thread (Rust, open since round one) | adopted | idea 1 |
-| No separate ACK for a new connection (`TCP_QUICKACK`) | open | |
+| No separate ACK for a new connection (`TCP_QUICKACK`) | adopted for the upstream and the KDC | 8 segments for a short connection instead of 10. A direct connection keeps the ACK, since its server may speak first |
