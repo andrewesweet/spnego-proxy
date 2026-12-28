@@ -555,7 +555,7 @@ struct Asked { slot: u64, serial: u64 }
 
 /// How many requests the loop finishes together. See [[Lane.expect]].
 const GROUP: u64 = 16
-const LONGEST_PAUSE: u64 = 255
+const LONGEST_PAUSE: u64 = 15
 
 fn Lane.new(id: u64, move poller: std.sys.Poller) -> Lane {
     Lane {
