@@ -422,6 +422,31 @@ test "a lane that cannot splice lends no pipe even with a spare" {
     }
 }
 
+test "one transfer through a pipe fills the bound and never passes it" {
+    provide { std.sys.Net.Live, std.sys.Stdio.Null, Sockets, TestC } {
+        for waiting in [0u64, 1, 200_000] {
+            let (far, near) = socket_pair()
+            let grown = IntOption { value: 4 * 1024 * 1024 }
+            // SO_SNDBUF, so that the peer has more on its way than B.
+            let _ = Sockets.set_int(far, SOL_SOCKET, 7, grown, 4)
+            let source = wire_on(far)
+            source.tx.resize(2 * 1024 * 1024, 'x')
+            let f = std.os.from_raw(far)
+            let _ = std.sys.Net.send_from(f, source.tx, 0) ?? 0
+            let _ = std.os.into_raw(move f)
+            let (from, to) = (wire_on(near), Wire.new())
+            to.tx.resize(waiting, 'y')
+            let pipes = Pipes { empty: [], open: 0 }
+            let ends = pipes.lend() ?? Pipe { out: -1, into: -1 }
+            to.piped = pipes.fill(mut from, mut to, ends, std.u64.MAX)
+            assert to.piped > READ_SIZE && to.waiting() <= MOST_HELD
+            pipes.drop(mut to)
+            close_raw(far)
+            close_raw(near)
+        }
+    }
+}
+
 test "bulk data arrives in order before the end of the stream with or without splice" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
         for refused in [false, true] {
