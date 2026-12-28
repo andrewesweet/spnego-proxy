@@ -25,6 +25,7 @@ func init() {
 		{ID: "rule-breaker-missing-count", Catalogue: "FEAT-RULE-35", Catches: "treats a failed service request with a TGT but no password as a void", Run: missingCount},
 		{ID: "rule-breaker-pause-origin", Catalogue: "FEAT-RULE-31", Catches: "restarts the proof pause after an attempt that adds nothing", Run: pauseOrigin},
 		{ID: "rule-breaker-tokenless", Catalogue: "FEAT-RULE-36", Catches: "refreshes after a 407 on a reused connection without a token", Run: tokenlessChallenge},
+		{ID: "rule-breaker-tokenless-held", Catalogue: "FEAT-RULE-36", Catches: "charges a 407 without a token to the ticket that an earlier request on the connection used", Run: tokenlessHeld},
 	} {
 		c.Parallel = true
 		registerCoded(c)
@@ -282,7 +283,19 @@ func pauseOrigin(ctx context.Context, cc *CaseContext) error {
 	return b.get("proof after the original count expired", true)
 }
 
+// The connection's first request causes the login.
 func tokenlessChallenge(ctx context.Context, cc *CaseContext) error {
+	return challengeWithoutToken(ctx, cc, false)
+}
+
+// Another client has caused the login, so the connection's first request takes
+// a ticket that is already held. A 407 to that request itself would cause a
+// refresh.
+func tokenlessHeld(ctx context.Context, cc *CaseContext) error {
+	return challengeWithoutToken(ctx, cc, true)
+}
+
+func challengeWithoutToken(ctx context.Context, cc *CaseContext, held bool) error {
 	b, err := newBreakerTrial(ctx, 0)
 	if err != nil {
 		return err
@@ -298,6 +311,17 @@ func tokenlessChallenge(ctx context.Context, cc *CaseContext) error {
 	if err := b.start(ctx, cc); err != nil {
 		return err
 	}
+	earlier := 0
+	if held {
+		if err := b.get("login for another client", true); err != nil {
+			return err
+		}
+		earlier = 1
+		// Within 1 s of the end of the login nothing is decided for a 407.
+		if err := sleepCtx(ctx, attemptSettled); err != nil {
+			return err
+		}
+	}
 	c, err := dialRuleProxy(ctx, b.p.Addr, 5*time.Second)
 	if err != nil {
 		return err
@@ -306,6 +330,7 @@ func tokenlessChallenge(ctx context.Context, cc *CaseContext) error {
 	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 	br := bufio.NewReader(c)
 	var before kdcCount
+	var conns int
 	for i := 0; i < 2; i++ {
 		if _, err := io.WriteString(c, testGET); err != nil {
 			return err
@@ -315,10 +340,10 @@ func tokenlessChallenge(ctx context.Context, cc *CaseContext) error {
 			return err
 		}
 		if i == 0 {
-			if err := breakerSuccess(m, b.up, 1, "warm connection"); err != nil {
+			if err := breakerSuccess(m, b.up, earlier+1, "warm connection"); err != nil {
 				return err
 			}
-			before = countKDC(b.relay)
+			before, conns = countKDC(b.relay), b.up.Connections()
 			if err := sleepCtx(ctx, 1250*time.Millisecond); err != nil {
 				return err
 			}
@@ -327,8 +352,8 @@ func tokenlessChallenge(ctx context.Context, cc *CaseContext) error {
 			return err
 		}
 	}
-	reqs := b.up.Requests()
-	if len(reqs) != 2 || b.up.Connections() != 1 || len(reqs[1].Values("Proxy-Authorization")) != 0 {
+	reqs := b.up.Requests()[earlier:]
+	if len(reqs) != 2 || b.up.Connections() != conns || len(reqs[0].Values("Proxy-Authorization")) != 1 || len(reqs[1].Values("Proxy-Authorization")) != 0 {
 		return fmt.Errorf("second GET must reuse the authenticated connection without a token")
 	}
 	return silentKDC(ctx, b.relay, before, "407 on tokenless GET")

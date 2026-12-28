@@ -73,6 +73,14 @@ func TestLimitsOfTheRules(t *testing.T) {
 			at(end, "c", EvReset, "down", 0), at(end+ms, "c", EvGone, "", 0), at(end+2*ms, "c", EvRst, "up", 0),
 			Event{T: end + 3*ms, Conn: "f1", Kind: EvTCP, Off: 4, Num: 9}, at(end+3*ms, "f1", EvReset, "up", 4), at(end+3*ms, "f1", EvGone, "", 0))
 	}
+	// The client sends 5 bytes with its CONNECT, and the upstream agrees later than T.
+	const late = 2 * LimitT
+	early := func(evs ...Event) *Record {
+		r := upstreamAt(late-4*ms, append([]Event{reply(late-3*ms, "f1", "200"), at(late-ms, "f1", EvArr, "up", 5)}, evs...)...)
+		r.Events = slices.Insert(r.Events, 1, at(ms, "c", EvSend, "up", 5))
+		slices.SortStableFunc(r.Events, func(a, b Event) int { return cmp.Compare(a.T, b.T) })
+		return r
+	}
 	for _, c := range []struct {
 		name    string
 		rec     *Record
@@ -91,6 +99,9 @@ func TestLimitsOfTheRules(t *testing.T) {
 		{"a byte after T", direct(at(LimitT+Hard+10*ms, "c", EvSend, "up", 5), at(LimitT+Hard+11*ms, "f1", EvArr, "up", 5)), LimitT + Hard + 20*ms, Rejected, "TUNNEL-16"},
 		{"a byte that comes right behind a late agreement", upstreamAt(2*LimitT, at(2*LimitT-ms/10, "f1", EvSend, "down", 5), reply(2*LimitT-ms/5, "f1", "200"),
 			says(2*LimitT, 200), at(2*LimitT+ms, "c", EvArr, "down", 5)), 2*LimitT + 2*ms, Waiting, ""},
+		{"the same, after a byte that came with the CONNECT", early(at(late-2*ms, "f1", EvSend, "down", 5), says(late, 200), at(late+ms, "c", EvArr, "down", 5)), late + 2*ms, Waiting, ""},
+		{"a byte after T, after one that came with the CONNECT", early(says(late, 200), at(late+LimitT+Hard+10*ms, "f1", EvSend, "down", 5), at(late+LimitT+Hard+11*ms, "c", EvArr, "down", 5)),
+			late + LimitT + Hard + 20*ms, Rejected, "TUNNEL-16"},
 		{"a byte that is sent when T may have passed", direct(at(LimitT-500*ms, "c", EvSend, "up", 5), took(LimitT-400*ms, "up", 5, "read")), LimitT + Hard + 20*ms, Waiting, "TUNNEL-16"},
 		{"a byte that is lost although a later one proves that T has not passed", direct(at(LimitT-500*ms, "c", EvSend, "up", 5), took(LimitT-400*ms, "up", 5, "read"),
 			at(LimitT-300*ms, "f1", EvSend, "down", 5), at(LimitT-299*ms, "c", EvArr, "down", 5)), LimitT + Hard + 20*ms, Rejected, "TUNNEL-12"},
