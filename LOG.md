@@ -629,3 +629,26 @@ server of the case waits for that end all the same. A planted delay of 5 ms give
 the same failure each time, on all three routes with 100 ms. This is the likely
 cause of the one failure, not a proven one. `forEachRefusedUpload` had the same
 limit. It now sends without an end, and passes with a delay of 100 ms.
+
+### Repairs before the acceptance race
+
+- **A 407 to a request without a token (BREAKER-16).** Only the first request on
+  a connection to the upstream proxy carries the token. A 407 to a later one still
+  fetched a new service ticket, because the session kept the grant of the first.
+  Now the rejected request itself decides. The event loop never had the fault:
+  each CONNECT carries a token and has a grant of its own. The new test failed for
+  each request without a token, on the short and on the general path.
+- **A 502 for the request after an error, with TLS to the upstream proxy.** A
+  fault of this round, from the repair that sends no TLS record behind the cut
+  one. If the error came when the whole body had gone out but the upload had not
+  said so yet, the connection stayed in use and refused each further record.
+  `TestUploadErrorAfterTheBodyKeepsConnections` failed in 377 of 3,200 runs with
+  TLS and now in none of 800. The new test forces the order.
+- **`TestUploadCutByA407` on a network with packets of 1,500 bytes.** The server of
+  the test closes with unread data, so its kernel drops what it has not sent. The
+  head of 32 KiB did not fit the first ten segments, 14,480 bytes. It has 8 KiB
+  now. No other test has this assumption: the whole suite passes in a private
+  network with that packet size, once with the race detector and five times without.
+- **A test that opened one tunnel too many.** The watcher that gives memory back
+  could start inside a `synctest` bubble and stop the run with a panic. It is off in
+  the tests now, and has a test of its own.
