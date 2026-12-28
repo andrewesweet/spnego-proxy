@@ -23,7 +23,7 @@ use crate::exchange::{
 };
 use crate::http::body::{Framing, FramingError, request_framing};
 use crate::http::head::{
-    Digits, REQUEST_HOP_BY_HOP, RequestError, RequestHead, Target, parse_request,
+    Digits, REQUEST_HOP_BY_HOP, RequestError, RequestHead, Target, parse_outlined_request,
 };
 use crate::http::name;
 use crate::http::wire::{Patience, Progress, ReadError, Source};
@@ -329,9 +329,10 @@ impl Session<'_> {
                 return Err(self.answer(cause, with_body).await);
             }
         };
+        let outline = source.outline();
         self.connect = raw.starts_with(b"CONNECT ");
         let with_body = !asks_for_head(&raw);
-        let head = match parse_request(&raw) {
+        let head = match parse_outlined_request(&raw, outline) {
             Ok(head) => head,
             Err(error @ RequestError::PortlessConnect) => {
                 log!(Warn, "CONNECT target has no port",
