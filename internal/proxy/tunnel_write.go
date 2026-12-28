@@ -16,6 +16,8 @@ type tunnelConn struct {
 	clock        atomic.Pointer[tunnelClock]
 	writeClosed  atomic.Bool
 	tlsTransport bool
+	records      tlsRecords  // read so far; for the reading goroutine only
+	passesOn     atomic.Bool // what TLS writes now holds bytes of the tunnel
 
 	// After keepRecords a write that its deadline stops has the rest here, and
 	// so has every write after it. See keepRecords.
@@ -74,6 +76,9 @@ func (c *tunnelConn) sendKept() error {
 // this must remain distinguishable from the peer's authenticated close_notify.
 func (c *tunnelConn) readTransport(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
+	if c.tlsTransport {
+		c.records.follow(p[:n])
+	}
 	if c.tlsTransport && errors.Is(err, io.EOF) {
 		// crypto/tls converts the unwrapped sentinel back into EOF
 		// when a record ends exactly at the transport boundary.
@@ -86,6 +91,9 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 	clock := c.clock.Load()
 	if clock == nil || clock.timeout <= 0 {
 		return c.readTransport(p)
+	}
+	if c.tlsTransport && c.records.whole() {
+		clock.arriving.Store(0) // TLS has used all of them, and asks for the next
 	}
 	for {
 		if clock.stopped.Load() {
@@ -102,7 +110,10 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 			return 0, net.ErrClosed
 		}
 		n, err := c.readTransport(p)
-		if n > 0 {
+		switch {
+		case n > 0 && c.tlsTransport:
+			clock.arriving.Store(int64(time.Since(clock.origin)))
+		case n > 0:
 			clock.touch()
 		}
 		if isTimeoutError(err) && !clock.idle() {
@@ -139,7 +150,9 @@ func (c *tunnelConn) Write(p []byte) (int, error) {
 		}
 		n, err := writeTunnelChunk(c.Conn, p, clock.timeout)
 		if n > 0 {
-			clock.touch()
+			if !c.tlsTransport || c.passesOn.Load() {
+				clock.touch()
+			}
 			total += n
 			p = p[n:]
 		}
@@ -188,6 +201,44 @@ type upstreamTLSConn struct {
 	transport *tunnelConn
 }
 
+// tlsRecords follows the boundaries of the TLS records in a stream.
+type tlsRecords struct {
+	head [5]byte
+	have int // of head
+	left int // of the content
+}
+
+func (r *tlsRecords) follow(p []byte) {
+	for len(p) > 0 {
+		if r.left > 0 {
+			n := min(r.left, len(p))
+			r.left, p = r.left-n, p[n:]
+			continue
+		}
+		n := copy(r.head[r.have:], p)
+		r.have, p = r.have+n, p[n:]
+		if r.have == len(r.head) {
+			r.have, r.left = 0, int(r.head[3])<<8|int(r.head[4])
+		}
+	}
+}
+
+// whole reports whether the last record has arrived in full.
+func (r *tlsRecords) whole() bool { return r.have == 0 && r.left == 0 }
+
+// Read sets the idle clock back for bytes of the tunnel only. An alert, a session
+// ticket or a new key is no progress.
+func (c *upstreamTLSConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if clock := c.transport.clock.Load(); clock != nil {
+		if n > 0 {
+			clock.touch()
+		}
+		clock.arriving.Store(0)
+	}
+	return n, err
+}
+
 // tlsRecordSize is the most that one TLS record holds.
 const tlsRecordSize = 16 << 10
 
@@ -201,6 +252,8 @@ func wholeRecords(transport *tunnelConn, cfg *tls.Config) *tls.Conn {
 // Write gives TLS the bytes for one record at a time, so that it begins no other
 // one after keepRecords.
 func (c *upstreamTLSConn) Write(p []byte) (int, error) {
+	c.transport.passesOn.Store(true)
+	defer c.transport.passesOn.Store(false)
 	for total := 0; ; {
 		if c.transport.keeps.Load() {
 			return total, errUploadStopped

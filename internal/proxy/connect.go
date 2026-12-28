@@ -59,10 +59,14 @@ var errTunnelIdle = errors.New("tunnel idle timeout")
 type tunnelClock struct {
 	probe   *time.Timer
 	watches atomic.Int32 // outstanding writes and finished halves
+	stopped atomic.Bool  // stop reading at a cut, even if the reverse direction made progress
 	timeout time.Duration
 	origin  time.Time
-	stopped atomic.Bool  // stop reading at a cut, even if the reverse direction made progress
 	last    atomic.Int64 // Nanoseconds since origin of the latest observed transport progress
+
+	// arriving is the same for a TLS record that is not whole yet, or 0. It may
+	// carry bytes of the tunnel, and nobody can know before its end.
+	arriving atomic.Int64
 }
 
 // newTunnelClock returns a clock measuring idleness against timeout. A timeout
@@ -127,11 +131,20 @@ func (c *tunnelClock) quietFor() time.Duration {
 	return c.quietForSince(time.Since)
 }
 
+// latest returns when the last progress was, in nanoseconds since origin.
+func (c *tunnelClock) latest() int64 {
+	last := c.last.Load()
+	if arriving := c.arriving.Load(); arriving != 0 {
+		last = max(last, arriving)
+	}
+	return last
+}
+
 func (c *tunnelClock) quietForSince(since func(time.Time) time.Duration) time.Duration {
 	for {
-		last := c.last.Load()
+		last := c.latest()
 		elapsed := since(c.origin)
-		if c.last.Load() == last {
+		if c.latest() == last {
 			return elapsed - time.Duration(last)
 		}
 	}
