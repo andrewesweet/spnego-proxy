@@ -120,6 +120,9 @@ var faults = map[string]string{
 	"deadline-fin":  "TUNNEL-17: ends open tunnels with FIN at D",
 	"stop-drop":     "TUNNEL-17: the signal refuses admitted CONNECTs",
 	"zero-drain":    "TUNNEL-17: takes a drain timeout of 0 for no limit",
+	"busy-clocks":   "TUNNEL-16, 17: looks at T and D only when no tunnel moves a byte",
+	"tls12-outlive": "TUNNEL-17: D waits for the final drain after the end of a TLS 1.2 upstream",
+	"count-sending": "HTTP-10: R runs while the server takes the request",
 	"third-connect": "TUNNEL-7: tries again after a second 407",
 	"decline":       "TUNNEL-7: answers a 407 with a refusal",
 	"same-token":    "TUNNEL-7: sends the first token again",
@@ -205,7 +208,9 @@ type server struct {
 	busy sync.WaitGroup
 	cuts sync.Map // clients whose refusal is not whole yet
 
-	tunnels       sync.Map // the open ones, by exchange
+	tunnels       sync.Map     // the open ones, by exchange
+	watched       atomic.Int64 // how many of them there are
+	moved         atomic.Int64 // when one of them passed on a byte, for the busy-clocks fault
 	places, slots chan struct{}
 	turned        atomic.Bool // for the full-next fault
 	log           *slog.Logger
@@ -403,38 +408,76 @@ func (x *exchange) free() {
 	}
 }
 
+// overlooksClocks reports whether a proxy with the busy-clocks fault is too busy
+// for its clocks.
+func (s *server) overlooksClocks() bool {
+	return s.fault == "busy-clocks" && time.Since(time.Unix(0, s.moved.Load())) < 100*time.Millisecond
+}
+
+// drainsTLS12 reports whether a client connection is left of a tunnel that a
+// TLS 1.2 upstream has ended.
+func (s *server) drainsTLS12() bool {
+	var found bool
+	s.tunnels.Range(func(key, _ any) bool {
+		x := key.(*exchange)
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		found = found || x.reason == "completed" && x.far.tls12() && !x.client.closed
+		return !found
+	})
+	return found
+}
+
 // deadline is D: every connection that is left is closed, and that of a cut
 // tunnel is reset.
 func (s *server) deadline() {
+	for s.overlooksClocks() || s.fault == "tls12-outlive" && s.drainsTLS12() {
+		time.Sleep(5 * time.Millisecond)
+	}
 	close(s.dead)
 	s.cuts.Range(func(conn, _ any) bool {
 		_ = conn.(*net.TCPConn).SetLinger(0)
 		return true
 	})
+	// The copies of a busy tunnel hold its lock most of the time, so each tunnel
+	// waits for its own.
+	var ending sync.WaitGroup
 	s.tunnels.Range(func(key, _ any) bool {
-		x := key.(*exchange)
-		x.mu.Lock()
-		if x.reason == "" {
-			x.reason = "shutdown"
-		}
-		for _, p := range []*peer{x.client, x.far} {
-			if x.reason != "completed" && s.fault != "deadline-fin" {
-				p.reset()
-			}
-			p.close()
-		}
-		x.cond.Broadcast()
-		x.mu.Unlock()
+		ending.Go(func() { s.cutAtD(key.(*exchange)) })
 		return true
 	})
-	s.tunnels.Range(func(key, _ any) bool {
-		select {
-		case <-key.(*exchange).logged:
-		case <-time.After(100 * time.Millisecond):
-		}
-		return true
-	})
+	ending.Wait()
 	os.Exit(0)
+}
+
+// over reports whether D has passed. The copies stop then: with hundreds of busy
+// tunnels each cut would wait for all of them.
+func (s *server) over() bool {
+	select {
+	case <-s.dead:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *server) cutAtD(x *exchange) {
+	x.mu.Lock()
+	if x.reason == "" {
+		x.reason = "shutdown"
+	}
+	for _, p := range []*peer{x.client, x.far} {
+		if x.reason != "completed" && s.fault != "deadline-fin" {
+			p.reset()
+		}
+		p.close()
+	}
+	x.cond.Broadcast()
+	x.mu.Unlock()
+	select {
+	case <-x.logged:
+	case <-time.After(100 * time.Millisecond):
+	}
 }
 
 func (s *server) stopped() bool {
@@ -807,7 +850,7 @@ func (x *exchange) readClient() { x.read(x.client) }
 // read moves bytes from a side into its buffer, up to B.
 func (x *exchange) read(p *peer) {
 	buf := make([]byte, 32<<10)
-	for {
+	for !x.s.over() {
 		x.mu.Lock()
 		for len(p.held) >= limitB && !p.closed && !(x.s.fault == "hoard" && p == x.far) {
 			x.cond.Wait()
@@ -1034,6 +1077,7 @@ func (x *exchange) get(method, line string, u uri, fields map[string][]string, b
 				far.close()
 			}
 		}()
+		began := time.Now()
 		n, err := io.WriteString(far.conn, x.plainHead(method, line, u, fields, body, reused)+string(body))
 		if err != nil {
 			if reused && n == 0 {
@@ -1042,6 +1086,10 @@ func (x *exchange) get(method, line string, u uri, fields map[string][]string, b
 				continue
 			}
 			x.lost(far, err)
+			return false
+		}
+		if s.fault == "count-sending" && s.response > 0 && time.Since(began) > s.response {
+			x.refuse(504, "connection_read_timeout", "")
 			return false
 		}
 		br := bufio.NewReaderSize(deadlined{far.conn, s.response}, 8<<10)
@@ -1734,7 +1782,8 @@ func (x *exchange) write(from, to *peer, first string) {
 	saveLast := x.s.fault == "end-early" && from.tls12()
 	holdEnd := to.tls12() && x.s.fault != "tls12-pass-end" ||
 		to.below != nil && !to.tls12() && x.s.fault == "tls13-hold-end"
-	for {
+	var buf []byte // one for all pieces, or a busy proxy would mostly collect garbage
+	for !x.s.over() {
 		x.mu.Lock()
 		// TLS 1.2 would turn the client's end into the end of the answer, so that
 		// end stays here.
@@ -1771,7 +1820,8 @@ func (x *exchange) write(from, to *peer, first string) {
 			if saveLast && n > 1 {
 				n--
 			}
-			chunk = slices.Clone(from.held[:min(n, 16<<10)])
+			buf = append(buf[:0], from.held[:n]...)
+			chunk = buf
 		}
 		x.busy[dir] = true
 		x.mu.Unlock()
@@ -1782,15 +1832,18 @@ func (x *exchange) write(from, to *peer, first string) {
 		x.mu.Lock()
 		x.busy[dir] = false
 		if n > 0 {
+			if x.s.fault == "busy-clocks" {
+				x.s.moved.Store(time.Now().UnixNano())
+			}
 			if first != "" {
 				first = first[n:]
 				x.head = first != ""
 			} else {
 				x.passed[dir] += int64(n)
 				if x.sample == nil {
-					x.sample = chunk[:min(n, 32)]
+					x.sample = slices.Clone(chunk[:min(n, 32)])
 				}
-				from.held = from.held[min(n, len(from.held)):]
+				from.held = append(from.held[:0], from.held[min(n, len(from.held)):]...)
 				if x.s.fault != "idle-up-only" || from == x.client {
 					x.last = time.Now()
 				}
@@ -1851,11 +1904,14 @@ func (x *exchange) watch() {
 	s, c, f := x.s, x.client, x.far
 	full := func(p *peer) bool { return len(p.held) >= limitB }
 	patience := s.idle
+	s.watched.Add(1)
+	defer s.watched.Add(-1)
 	if s.fault == "early-write-cut" || s.fault == "rash-write-cut" {
 		patience /= 4
 	}
 	for {
-		time.Sleep(2 * time.Millisecond)
+		// With hundreds of tunnels the looks alone would keep a CPU busy.
+		time.Sleep(max(2*time.Millisecond, time.Duration(s.watched.Load())*100*time.Microsecond))
 		x.mu.Lock()
 		now := time.Now()
 		for _, p := range []*peer{c, f} {
@@ -1867,7 +1923,7 @@ func (x *exchange) watch() {
 		if s.fault == "first-fin" && (c.ended || f.ended) {
 			x.end("completed")
 		}
-		if x.reason == "" && s.idle > 0 {
+		if x.reason == "" && s.idle > 0 && !s.overlooksClocks() {
 			switch {
 			case (len(c.held) > 0 && now.Sub(x.wrote[0]) >= patience) || (len(f.held) > 0 || x.head && s.fault != "head-no-clock") && now.Sub(x.wrote[1]) >= patience:
 				x.end("write_timeout")

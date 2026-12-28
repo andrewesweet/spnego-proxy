@@ -32,10 +32,10 @@ func mergeEnv(base, extra map[string]string) map[string]string {
 }
 
 func (cc *CaseContext) startProxy(ctx context.Context, k *env.KDC, upstream string, extraEnv map[string]string, flags ...string) (*env.Proxy, error) {
-	return startProxyRetry(ctx, cc.Bin, k, upstream, mergeEnv(cc.BaseEnv, extraEnv), flags...)
+	return startProxyRetry(ctx, cc.Bin, k, upstream, env.Limits{Workers: 2, CPUQuota: cc.cpuQuota}, mergeEnv(cc.BaseEnv, extraEnv), flags...)
 }
 
-func startProxyRetry(ctx context.Context, bin string, k *env.KDC, upstream string, envMap map[string]string, flags ...string) (*env.Proxy, error) {
+func startProxyRetry(ctx context.Context, bin string, k *env.KDC, upstream string, limits env.Limits, envMap map[string]string, flags ...string) (*env.Proxy, error) {
 	var last error
 	for attempt := 0; attempt < 4; attempt++ {
 		pctx := ctx
@@ -43,7 +43,7 @@ func startProxyRetry(ctx context.Context, bin string, k *env.KDC, upstream strin
 			pctx = env.WithEnv(ctx, envMap)
 		}
 		setupMu.Lock()
-		p, err := env.StartProxy(pctx, bin, k, upstream, env.Limits{Workers: 2}, flags...)
+		p, err := env.StartProxy(pctx, bin, k, upstream, limits, flags...)
 		setupMu.Unlock()
 		if err == nil {
 			return p, nil

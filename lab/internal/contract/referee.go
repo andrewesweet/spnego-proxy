@@ -27,7 +27,8 @@ type RefereeTable struct {
 	// NotApplicable names cases about the same rules that cannot, and why.
 	NotApplicable map[string]string `json:"not_applicable"`
 	// Variants keep the rules, so every case must pass. The value names the
-	// cases that do not apply to a variant, and why. "" is the plain proxy.
+	// cases that do not apply to a variant, and why. "" is the plain proxy. A case
+	// that needs the machine for itself judges only that one and the faults.
 	Variants map[string]map[string]string `json:"variants"`
 	// Faults lists the cases that must fail. The others need not judge.
 	Faults map[string][]string `json:"faults"`
@@ -216,7 +217,9 @@ func Referee(ctx context.Context, t *RefereeTable, opts RefereeOptions) ([]Rulin
 		return slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return !matchesOne(opts.Cases, id) })
 	}
 	for _, name := range slices.Sorted(maps.Keys(t.Variants)) {
-		ids := slices.DeleteFunc(slices.Clone(t.Cases), func(id string) bool { return t.Variants[name][id] != "" })
+		ids := slices.DeleteFunc(slices.Clone(t.Cases), func(id string) bool {
+			return t.Variants[name][id] != "" || name != "" && !t.available[id].Parallel
+		})
 		kind := "variant"
 		if name == "" {
 			kind = "plain"
@@ -240,22 +243,34 @@ func Referee(ctx context.Context, t *RefereeTable, opts RefereeOptions) ([]Rulin
 	slots := make(chan struct{}, max(opts.Jobs, 1))
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	judge := func(i int) {
+		j := jobs[i]
+		j.ruling.Result = j.run.Judge(ctx, &CaseContext{Bin: j.bin, executable: opts.Binary, KDC: shared})
+		rulings[i] = j.ruling
+		if opts.Report != nil {
+			mu.Lock()
+			defer mu.Unlock()
+			opts.Report(j.ruling)
+		}
+	}
+	var alone []int
 	for i, j := range jobs {
+		if !j.run.Parallel {
+			alone = append(alone, i)
+			continue
+		}
 		slots <- struct{}{}
 		// Starting everything at once would only measure the start of 40 KDCs.
 		time.Sleep(20 * time.Millisecond)
 		wg.Go(func() {
 			defer func() { <-slots }()
-			j.ruling.Result = j.run.Judge(ctx, &CaseContext{Bin: j.bin, executable: opts.Binary, KDC: shared})
-			rulings[i] = j.ruling
-			if opts.Report != nil {
-				mu.Lock()
-				defer mu.Unlock()
-				opts.Report(j.ruling)
-			}
+			judge(i)
 		})
 	}
 	wg.Wait()
+	for _, i := range alone {
+		judge(i)
+	}
 	return rulings, ctx.Err()
 }
 
