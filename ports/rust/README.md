@@ -147,8 +147,8 @@ taken from the listen queue without waiting for a place, and counts towards Q un
 ### Bytes held (B)
 
 The proxy holds at most 1 MiB of tunnel or refusal body bytes per direction (B), excluding
-headers and the transport's own buffers. The Linux splice path takes at most 256 KiB into a pipe.
-At most 128 pipes have that size, and the others hold 64 KiB, because Linux limits the pipes of a user
+headers and the transport's own buffers. The Linux splice path takes at most 512 KiB into a pipe.
+At most 64 pipes have that size, and the others hold 64 KiB, because Linux limits the pipes of a user
 to 64 MiB together.
 The copy path takes 64 KiB at a time and HTTP reads ahead by at most 16 KiB.
 
