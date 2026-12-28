@@ -2,7 +2,7 @@
   "name": "blood",
   "dir": "ports/blood",
   "build": {
-    "release": "blood build proxy.main -o \"$OUT\"",
+    "release": "blood build proxy.main --pgo use=proxy.profdata -o \"$OUT\"",
     "dev": "blood build proxy.main --dev -o \"$OUT\""
   },
   "env": {
