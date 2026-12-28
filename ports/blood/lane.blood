@@ -27,6 +27,7 @@ pub shareable extern service Sockets {
     fn pipe(mut ends: Pipe, flags: i32) -> i32 = "pipe2";
     fn splice(from: i32, from_at: u64, to: i32, to_at: u64, most: u64, flags: u32) -> i64 fails { std.os.Errno } = "splice";
     fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn peek(fd: i32, mut into: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
     fn on_signal(signal: i32, action: u64) -> u64 = "signal";
     fn peer(fd: i32, @ptr mut addr: [u8], mut len: AddrLen) -> i32 = "getpeername";
 }
@@ -44,6 +45,8 @@ const TCP_KEEPINTVL: i32 = 5
 const PIPE_FLAGS: i32 = 0o4000 | 0o2000000
 /// SPLICE_F_MOVE with SPLICE_F_NONBLOCK.
 const SPLICE_FLAGS: u32 = 3
+/// MSG_PEEK with MSG_DONTWAIT.
+const PEEK_FLAGS: i32 = 0x02 | 0x40
 const EPERM: i32 = 1
 const EAGAIN: i32 = 11
 const ENOMEM: i32 = 12
@@ -877,7 +880,6 @@ fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
             l.dial(hub, i, host, now)
         },
         .Probe => {
-            l.spares.lend(mut l.slots[i].session.server.rx)
             let idle = still_idle(mut l.slots[i].session.server)
             let next = l.slots[i].session.reuse(idle, hub.config, now)
             l.meet(hub, i, move next, now)
@@ -1249,12 +1251,19 @@ fn read_wire(mut w: Wire) -> bool needs { std.sys.Net, OpenSsl } {
     }
 }
 
-/// Reads an idle connection, and says whether it is still open with nothing
+/// Looks at an idle connection, and says whether it is still open with nothing
 /// received that nobody asked for.
-fn still_idle(mut w: Wire) -> bool needs { std.sys.Net, OpenSsl } {
-    if !w.eof && !w.broken { let _ = read_wire(mut w) }
-    if w.tls != 0 && OpenSsl.has_pending(w.tls) != 0 { return false }
-    !w.eof && !w.broken && w.rx.is_empty()
+fn still_idle(mut w: Wire) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
+    if w.eof || w.broken || !w.rx.is_empty() { return false }
+    if w.tls == 0 {
+        // Silence is the usual answer. One octet shows it, and std would ask
+        // for the mode of the descriptor after it.
+        let one: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
+        let seen = try Sockets.peek(w.fd, mut one.slice_mut(0, 1), PEEK_FLAGS)
+        return seen is .Err(e) && e.code == EAGAIN
+    }
+    let _ = read_wire(mut w)
+    OpenSsl.has_pending(w.tls) == 0 && !w.eof && !w.broken && w.rx.is_empty()
 }
 
 /// Writes what the socket takes, and ends the stream after the last byte when
