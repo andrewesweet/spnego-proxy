@@ -1056,3 +1056,74 @@ nothing changes here.
 | The loop with the fewest connections (Blood) | tried, dropped | part of idea 1 |
 | A runtime for each thread (Rust, open since round one) | tried, dropped | idea 1 |
 | No separate ACK for a new connection (`TCP_QUICKACK`) | adopted for the upstream and the KDC | it avoids a reset by the kernel. 8 segments for a short connection instead of 10. A direct connection keeps the ACK, since its server may speak first |
+
+## Round four, 28 December 2026
+
+The reference is `b467648`, the program of round three. The commits of the ideas are on branches of their own.
+
+### What the counts of the reference said
+
+| Scenario | Finding |
+| --- | --- |
+| S1max | 1.97 `recv`, 1.97 `send` and 0.04 `epoll_wait` for each request. 15,500 user instructions in many places. A gain of 5 % needs about a quarter of them, and no idea promises that |
+| S2, two cores | 2.9 wake-ups of a thread for each tunnel, and none on one core. Each comes from a timer that would ring before all others |
+| S3, upload | 4.0 `recv`, 3.0 `send` and 32 KiB copied for each MiB, where a download copies 17 KiB |
+| S4, two cores | One worker takes 0.077 CPU seconds for each GiB and two take 0.118. But one needs about 5.0 s for the bytes and two 4.2 s. That is a trade, so nothing changes |
+| S5, the echo | 8.0 `epoll_ctl` and three allocations for each message to a tunnel at rest, beside 2 `recv` and 2 `send` |
+
+### Own ideas
+
+Three of eight. The lab has not raced them yet, so there are only counts and times of the development machine here.
+
+| # | Idea | Metric | Count before | Count after |
+| --- | --- | --- | --- | --- |
+| 1 | The table passes messages on | echo of S5 | 8.0 `epoll_ctl` for each echo | none |
+| 2 | A timer that rings before all limits | S2 CPU, two cores | 2.9 wake-ups for each tunnel | 0.7 |
+| 3 | An upload splices at once | S3 upload CPU | 4.0 `recv`, 3.0 `send`, 32 KiB copied for each upload | 3.0, 2.0 and 16 KiB |
+
+- **The table passes messages on.** A tunnel at rest gets no task for a message. The table reads it and writes it to the
+  other side. The tunnel starts for an end, an error, a write that blocks, more than 64 KiB at once, or
+  more than 8 messages without a pause of 500 ms. A read hears of a reset only once, so the tunnel takes such an error
+  along, and also the bytes that did not go out. The table takes 64 events at a time, and then the other
+  tasks of its thread get their turn.
+- **A fault on the way there.** At first the table asked for more events before it looked at the clocks. With 600 busy
+  tunnels and little processor time its queue was never empty, and a silent tunnel outlived T. Conform found it
+  (rule-promise-tunnel-16-busy). Now the table looks at the limits after each batch. When a limit has ended, it asks
+  the two sockets of that tunnel first, so a byte that came in time still counts.
+- **What idea 1 costs.** On one core the median echo of 1,600 tunnels fell from about 20 to 14 ms. On two cores it rose from
+  about 9 to 13 ms, because one thread passes everything on, with about a fifth less processor time for the
+  whole run. The memory of the control group did not change.
+- **A timer that rings before all limits.** tokio wakes the thread that waits for events when a new timer would ring
+  before all others. Now one timer rings every 200 ms while connections arrive, so no limit of a new connection is the
+  next to ring. No limit goes through it, and none has changed. With one worker, or when nobody comes, it does not run.
+- **An upload splices at once.** Round three began to splice only if the first read was nearly full. A client
+  that sends the head with a small part of the body did not meet that. Now the first wait for more of a
+  body splices if at least 16 KiB are missing. If little comes, the rest is copied as before.
+
+### Ideas without code
+
+- **Functions in the order of their use.** 2,504 of 4,800 KiB in S5 are mapped pages of the program, and 1,136 KiB of
+  them are used after the start. The order would lower the PSS, but the pages stay in the page cache.
+  S5 is judged by the control group, so the idea was left out.
+
+### Answers to the shared ideas of round three
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| The four ideas for requests that Rust brought | had them | round three |
+| The poller reports changes and not states (Blood) | had it | tokio registers every socket with `EPOLLET` |
+| A busy loop finishes requests in groups of 16 (Blood) | not practical | tokio decides which task runs next. It gained nothing for Blood |
+| Keep only spare buffers that take a whole read (Blood) | had it, in another form | an idle connection has no buffer, and a read asks for 16 KiB |
+| Look at the next connections before their turn (Blood) | not practical | the same reason as for groups |
+| The start of a body leaves with the head (Rust) | extended | idea 3 of this round, for uploads |
+| Pipes of 1 MiB | had it | round three |
+| Rest in a table, and a small task for each tunnel (Rust) | extended | idea 1 of this round |
+| Random bytes without waking a watcher thread (Go) | had it | `getrandom`, and there is no such thread |
+| Give up the pages of the program file after a burst (Go) | not adopted | they only move to the page cache |
+| One processor while it is enough (Go) | not practical | tokio cannot tie a task to a worker. For bulk data it would cost time, see S4 above |
+| Half the record of an open tunnel (Go) | had it | 224 bytes at rest |
+| Tunnels in the event loop, from the accept on (Go) | had it | round one |
+| Closing log lines in one place (Go) | not adopted | 1.0 `write` for each tunnel in S2, of about 170 µs of work |
+| Tokens from fixed parts | had it | round two |
+| Fewer system calls for the start and end of a tunnel (Blood) | tried in round two | `setsockopt` from 11.9 to 4.0 gave 0.990 |
+| The last ACK leaves with the first data | had it | round three |
