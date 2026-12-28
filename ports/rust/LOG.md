@@ -649,3 +649,114 @@ were unmeasured. Native had 0 failed and 0 without a check. FEAT-AUTH-10 needs m
 FEAT-RULE-67 does not apply. With `-known none`, seeds 6151 and 90217 each gave 314 accepted
 tunnel and 116 accepted breaker scenarios, with none rejected or undecided. The toolchain, format,
 lint and test checks passed.
+
+## Round two, part B, 28 December 2026
+
+The reference is `2701969`. The lab's own race on the laptop judged every idea: six paired blocks on
+one core, S1, S1max, S2, S3, S4 and S5, at 5545 requests and 1300 tunnels a second. 450 rows were valid
+and 42 were repeated. S8 and the race on two cores were separate runs.
+
+### What the profile of the reference said
+
+Counts for one unit of work, from callgrind and a library that counts calls. Times on the shared
+host are no evidence, so none are here.
+
+| Scenario | Finding |
+| --- | --- |
+| S1max | 2.0 `recv` and 2.0 `send` for each request, so no call is left to save. 27,300 user instructions: field lookups, parsing and formatting |
+| S1 | 1.94 `epoll_wait` for each request. Waking up dominates at a fixed rate |
+| S2 | 161,000 user instructions for each tunnel, of which the token takes 90,000. Then wake-ups between two threads (4.0 `write`, 2.0 `futex`) and 11.9 `setsockopt`. All parsing and writing of CONNECT is about 7 % |
+| S3 | 17,200 and 17,100 `splice` calls for each GiB, each of at most 64 KiB |
+| S4 | 17,100 and 17,400 `splice` calls for each GiB, and nearly nothing else |
+| S5 | About 6.9 kB of heap for each tunnel, mostly room for steps that never run at the same time |
+| Start | About 430 M instructions, in which aws-lc collects entropy from CPU jitter |
+
+### The ideas
+
+The ratio is new over old with its 95 % interval, and before and after are medians.
+
+| Technique | Compared with | Metric | Before | After | Ratio and interval | Counts | |
+| --- | --- | --- | ---: | ---: | --- | --- | --- |
+| Pipes of 256 KiB, at most 128, and a yield after 4 MiB | reference | S4 CPU s/GiB | 0.1144 | 0.0853 | 0.742 [0.721, 0.754] | `splice` per GiB 17,100 and 17,400 to 4,700 and 5,500 | kept |
+| | | S3 CPU s/GiB, download | 0.1278 | 0.1022 | 0.801 [0.778, 0.823] | 17,200 and 17,100 to 4,800 and 4,600 | |
+| | | S3 CPU s/GiB, upload | 0.1288 | 0.1043 | 0.807 [0.794, 0.817] | | |
+| Less state for each open tunnel | reference | S5 memory, MiB | 11.47 | 7.39 | 0.649 [0.638, 0.661] | task of a tunnel 3,016 to 976 bytes | kept |
+| The main thread is the only worker | reference | S1max requests/s | 103,200 | 111,400 | 1.081 [1.054, 1.093] | `write` per tunnel 4.0 to 1.0, `futex` 2.0 to 0.07 | kept |
+| The accept loop runs on a worker | reference | S2 CPU ms/tunnel | 0.2113 | 0.2030 | 0.962 [0.902, 0.999] | `futex` per tunnel 2.0 to 0.06 | kept |
+| | the same on two cores | S2 CPU ms/tunnel | 0.2622 | 0.2049 | 0.789 [0.746, 0.811] | | |
+| Known field names compared by a bit, Date once a second (shared, Blood) | reference | S1max requests/s | 103,200 | 105,700 | 1.027 [1.014, 1.034] | instructions per request 27,300 to 24,200 | kept for the next row |
+| Heads written without the formatter | the row above | S1max requests/s | 105,700 | 110,000 | 1.039 [1.020, 1.062] | 24,200 to 20,700, `malloc` 12.1 to 8.1 | kept |
+| Tokens built from the fixed parts of the first (shared, Go) | reference | S2 CPU ms/tunnel | 0.2113 | 0.2002 | 0.946 [0.885, 0.968] | instructions per tunnel 161,000 to 104,000 | kept |
+| Random bytes from the kernel | reference | S8 start-up, ms | 30.2 | 19.4 | 0.643 [0.629, 0.652] | 495 M instructions to 75 M | kept |
+| Socket options set on the listener | less state | S2 CPU ms/tunnel | 0.2061 | 0.2055 | 0.990 [0.965, 1.028] | `setsockopt` per tunnel 11.9 to 4.0 | no gain, left out |
+
+- **Known field names** gain less than 3 % alone. The next idea stands on them, and the two together gave
+  1.067 for S1max, with the six blocks between 1.036 and 1.089.
+- **One worker** showed no gain for S2: 0.936 [0.902, 1.033]. It counts for S1max only.
+- **Other changes** whose interval excludes 1 stay below 3 %. The larger pipes and the field names
+  cost 1.5 % of the memory in S5.
+- **No p99** was conclusive.
+
+### How the ideas fit together
+
+The merge had two small conflicts, and both sides of each were kept. No idea had to change for another.
+With one worker the main thread is that worker, so moving the accept loop to a worker does nothing
+there. With more workers it takes the main thread out of each new connection. So both stay, each for its case.
+
+### What the other ideas needed
+
+- **Pipes.** Linux gives the pipes of a user 64 MiB together and makes new ones tiny above that. So
+  only 128 pipes of the process are large. An atomic counter limits them, and dropping a pipe gives its place back.
+- **Tokens.** libkrb5 makes the first token of each ticket. The port takes it apart, decrypts
+  its authenticator once and keeps the fixed parts. Later tokens get a new time, subkey, sequence number and
+  confounder. Every encryption type of the library works, as `krb5_k_encrypt` does the work. If anything
+  has another form than expected, libkrb5 makes that token too.
+- **State.** A compile-time size test guards the future of a session at 640 bytes.
+
+### `unsafe`, C and lines of part B
+
+Eleven new `unsafe` blocks outside tests. Nine in `auth/krb5.rs` call libkrb5 and libk5crypto to make a
+key object, a subkey and random octets, to encrypt and decrypt with the key, and to free
+both, and read the bytes of the subkey. One is `getrandom`, and one is `fcntl(F_SETPIPE_SZ)`. Eight C functions are newly declared and
+`libk5crypto`, which libkrb5 always loads, is linked directly. No C source and no dependency was added.
+
+| Idea | Lines, all files |
+| --- | --- |
+| Pipes of 256 KiB | +118 -6 |
+| Less state | +123 -105 |
+| Known field names | +306 -88 |
+| Heads without the formatter | +164 -33 |
+| Tokens from fixed parts | +576 -13 |
+| Random bytes from the kernel | +56 -16 |
+| Accept on a worker | +8 -4 |
+| One worker | +30 -5 |
+
+### A fault found beside the ideas
+
+A tunnel could be granted shortly after its setup limit. tokio's timeout asks the work before the clock, so
+a task that got its turn late took an agreement that came too late. The clock now has the last word. A
+test blocks the only thread past the limit and failed before the change. Three other cases needed no
+change and have tests now: clocks beside tunnels that are always busy, a server that takes the request
+slowly, and the end of a TLS 1.2 upstream behind unread data.
+
+### Answers to the shared ideas
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| One buffer and one write for a response (Go) | had it | 2.0 `send` for each request |
+| Plain messages without the general parser (Go) | had it | no general HTTP library is used |
+| Fields as offsets (Rust) | had it | round one, idea 8 |
+| Bits for known fields, token table, Date (Blood) | adopted | race above |
+| Silent connections stay in epoll (Blood) | had it | 0.004 `epoll_ctl` for each request |
+| Splice (all three) | had it | round one, ideas 4 and 7 |
+| No buffer for an idle tunnel (all three) | had it | round one, idea 2 |
+| Token from fixed parts (Go) | adopted | race above |
+| AP-REQ from libkrb5 with own framing (Rust, Blood) | had it | round one, idea 3 |
+| Plain CONNECT and 200 without the general parser (Go) | not practical | there is no general parser to go around |
+| Token on the serving thread or in the event loop (Rust, Blood) | had it | round one, idea 5 |
+| A runtime for each thread (Rust) | tried in round one | memory in S5. Its form for one core is adopted above |
+| New connections to the loop with the fewest (Blood) | not practical | tokio moves tasks between threads itself |
+| No Multipath TCP (Go) | had it | strace shows plain TCP sockets |
+| Fat link-time optimisation, one unit (Rust) | had it | round one, idea 1 |
+| Level 3 and thin link-time optimisation (Blood) | had it | level 3 with fat optimisation |
+| Profile-guided build (Go) | not adopted | a trial on the combination saved 1.7 % of the instructions of S1max. It needs a committed profile and a flag in the lab's build line |
