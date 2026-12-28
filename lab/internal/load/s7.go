@@ -7,7 +7,6 @@ import (
 	"net"
 	"runtime"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -71,29 +70,25 @@ func runS7(ctx context.Context, cfg *Config, res *Result) error {
 		probes = runS7Probes(runCtx, cfg, base, totalDur)
 	}()
 
-	free := make(chan int, maxConns)
-	chans := make([]chan slot, maxConns)
+	queue := newS7Queue(maxConns, len(phaseDur))
 	stats := make([]s7WorkerStat, maxConns)
 	for i := range maxConns {
-		free <- i
-		chans[i] = make(chan slot, 1)
 		stats[i].phase = make([]workerStat, len(phaseDur))
 		for p := range stats[i].phase {
 			stats[i].phase[p].Worker = i
 		}
 	}
-	notOffered := make([]atomic.Int64, len(phaseDur))
 	cs := newConnSet()
 	var wg sync.WaitGroup
 	for i := range maxConns {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			s7Worker(runCtx, cfg, cs, id, chans[id], free, &stats[id])
+			s7Worker(runCtx, cfg, cs, id, queue, &stats[id])
 		}(i)
 	}
 
-	scheduled, missed, winScheduled, schedCPU := scheduleS7(runCtx, cfg, phaseDur, base, chans, free, notOffered)
+	scheduled, missed, winScheduled, schedCPU := scheduleS7(runCtx, cfg, phaseDur, base, queue)
 
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
@@ -108,6 +103,7 @@ func runS7(ctx context.Context, cfg *Config, res *Result) error {
 		}
 	}
 	probeWG.Wait()
+	notOffered := queue.drop()
 
 	phaseStarted := make([]int64, len(phaseDur))
 	phaseSent := make([]int64, len(phaseDur))
@@ -155,7 +151,7 @@ func runS7(ctx context.Context, cfg *Config, res *Result) error {
 	totalDur = 4*cfg.StepDuration + cfg.FinalDuration
 	res.DurationSeconds = totalDur.Seconds()
 	for p := range phaseDur {
-		no := notOffered[p].Load()
+		no := notOffered[p]
 		queuedUnstarted := scheduled[p] - no - phaseStarted[p]
 		if queuedUnstarted > 0 {
 			missed[p] += queuedUnstarted
@@ -320,7 +316,7 @@ func s7Recovery(probes []s7Probe, start, baselineEnd, overloadEnd time.Time, fin
 	return false, float64(finalDur) / float64(time.Millisecond)
 }
 
-func scheduleS7(ctx context.Context, cfg *Config, phaseDur []time.Duration, base time.Time, chans []chan slot, free chan int, notOffered []atomic.Int64) (scheduled, missed, winScheduled []int64, cpuSeconds float64) {
+func scheduleS7(ctx context.Context, cfg *Config, phaseDur []time.Duration, base time.Time, queue *s7Queue) (scheduled, missed, winScheduled []int64, cpuSeconds float64) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	cpu0, _ := threadCPUSeconds()
@@ -332,33 +328,6 @@ func scheduleS7(ctx context.Context, cfg *Config, phaseDur []time.Duration, base
 	finalStart := base
 	for _, d := range phaseDur[:len(phaseDur)-1] {
 		finalStart = finalStart.Add(d)
-	}
-	var offers sync.WaitGroup
-	dispatch := func(s slot) {
-		select {
-		case w := <-free:
-			chans[w] <- s
-			return
-		default:
-		}
-		offers.Add(1)
-		go func() {
-			defer offers.Done()
-			timer := time.NewTimer(s7OfferWait)
-			defer timer.Stop()
-			select {
-			case w := <-free:
-				select {
-				case chans[w] <- s:
-				case <-ctx.Done():
-					notOffered[s.phase].Add(1)
-				}
-			case <-timer.C:
-				notOffered[s.phase].Add(1)
-			case <-ctx.Done():
-				notOffered[s.phase].Add(1)
-			}
-		}()
 	}
 	for p, mult := range s7Multipliers {
 		dur := phaseDur[p]
@@ -381,19 +350,16 @@ func scheduleS7(ctx context.Context, cfg *Config, phaseDur []time.Duration, base
 			if p == len(s7Multipliers)-1 && !target.Before(finalStart) {
 				winScheduled[0]++
 			}
-			dispatch(s)
+			queue.offer(s)
 		}
 		phaseStart = phaseStart.Add(dur)
 	}
-	offers.Wait()
-	for _, ch := range chans {
-		close(ch)
-	}
+	queue.close()
 	cpu1, _ := threadCPUSeconds()
 	return scheduled, missed, winScheduled, cpu1 - cpu0
 }
 
-func s7Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan slot, free chan<- int, ws *s7WorkerStat) {
+func s7Worker(ctx context.Context, cfg *Config, cs *connSet, id int, queue *s7Queue, ws *s7WorkerStat) {
 	var conn net.Conn
 	bufSize := cfg.BodySize + 8192
 	if bufSize < 64*1024 {
@@ -429,8 +395,9 @@ func s7Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		return true
 	}
 
-	for task := range ch {
-		if ctx.Err() != nil {
+	for ctx.Err() == nil {
+		task, ok := queue.take(id)
+		if !ok || ctx.Err() != nil {
 			break
 		}
 		st := &ws.phase[task.phase]
@@ -438,7 +405,6 @@ func s7Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		if !ensureConn() {
 			st.Errors.add("connect")
 			st.Completed++
-			free <- id
 			continue
 		}
 		setDeadline(conn, cfg.Timeout)
@@ -447,7 +413,6 @@ func s7Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 			st.Errors.add(errorKind(err, "write"))
 			closeConn()
 			st.Completed++
-			free <- id
 			continue
 		}
 		st.Sent++
@@ -457,7 +422,6 @@ func s7Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 			st.Errors.add(kind)
 			closeConn()
 			st.Completed++
-			free <- id
 			continue
 		}
 		lat := time.Since(task.at)
@@ -470,6 +434,5 @@ func s7Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 			st.Stalls++
 		}
 		st.Completed++
-		free <- id
 	}
 }
