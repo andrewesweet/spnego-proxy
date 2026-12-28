@@ -558,6 +558,51 @@ test "a lane that cannot splice lends no pipe even with a spare" {
     }
 }
 
+test "the loops share the large pipes and never have more of them" {
+    for (lanes, all) in [(1u64, 16u64), (2, 32), (3, 48), (5, 48), (48, 48), (64, 48), (500, 48)] {
+        let sum: u64 = 0
+        for id in 0..lanes { sum += large_pipes(id, lanes) }
+        assert sum == all
+    }
+}
+
+test "a large pipe is as large as the system allows" {
+    provide { std.sys.Net.Live, Sockets } {
+        let own = Pipe { out: -1, into: -1 }
+        assert Sockets.pipe(mut own, PIPE_FLAGS) == 0
+        let usual = Sockets.control(own.into, F_GETPIPE_SZ, 0)
+        for size in [MOST_TUNNELLED, MOST_HELD] {
+            if Sockets.control(own.into, F_SETPIPE_SZ, size) >= 0 { break }
+        }
+        let allowed = Sockets.control(own.into, F_GETPIPE_SZ, 0)
+        close_pipe(own)
+        for (large, size) in [(1u64, allowed), (0u64, usual)] {
+            let pipes = Pipes { empty: [], open: 0, large }
+            let ends = pipes.lend() ?? Pipe { out: -1, into: -1 }
+            assert Sockets.control(ends.into, F_GETPIPE_SZ, 0) == size
+            close_pipe(ends)
+        }
+    }
+}
+
+test "a tunnel may hold more than an answer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.client.tx.push_bytes(pattern(100_000))
+        let _ = flush(mut r.client)
+        r.l.slots[0].session.server.tx.resize(MOST_HELD - 1000, 'y')
+        r.l.slots[0].session.client.bulky = true
+        assert r.l.read_client(0)
+        let got = r.l.slots[0].session.server.piped
+        assert r.l.pipes.refused || got > 1000
+        r.l.slots[0].session.phase = .Head
+        assert r.l.slots[0].session.most_held() == MOST_HELD
+        close_wire(far)
+        r.end()
+    }
+}
+
 test "one transfer through a pipe fills the bound and never passes it" {
     provide { std.sys.Net.Live, std.sys.Stdio.Null, Sockets, TestC } {
         for (bound, waiting) in [(MOST_HELD, 0u64), (MOST_HELD, 1u64), (MOST_HELD, 200_000u64), (MOST_TUNNELLED, 0u64), (MOST_TUNNELLED, 200_000u64)] {
@@ -921,18 +966,21 @@ fn Rig.exchange_with(mut r: Rig, mut far: Wire)
     }
 }
 
-/// Whether a connection waits at this listener.
-fn has_guest(door: Wire) -> bool needs { std.sys.Net } {
+/// The next connection that waits at this listener.
+fn guest_at(door: Wire) -> Option<Wire> needs { std.sys.Net } {
     let f = std.os.from_raw(door.fd)
     let guest = try std.sys.Net.accept_nonblocking(f)
     let _ = std.os.into_raw(move f)
     match move guest {
-        .Ok(fd) => {
-            std.sys.Net.close_quiet(move fd)
-            true
-        },
-        .Err(_) => false,
+        .Ok(fd) => .Some(wire_on(std.os.into_raw(move fd))),
+        .Err(_) => .None,
     }
+}
+
+fn has_guest(door: Wire) -> bool needs { std.sys.Net, OpenSsl } {
+    let .Some(guest) = guest_at(door) else { return false }
+    close_wire(guest)
+    true
 }
 
 test "the first bytes to a server carry the last ACK of the handshake" {
@@ -967,5 +1015,53 @@ test "the first bytes to a server carry the last ACK of the handshake" {
             assert held
             close_wire(door)
         }
+    }
+}
+
+test "only a server that hears from us first waits for its ACK" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
+        let port = try std.sys.Net.local_port(listener)
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let door = wire_on(std.os.into_raw(move listener))
+        let here = "127.0.0.1:${port.ok() ?? 0}"
+        for direct in [true, false] {
+            // As above, a busy machine can miss it, but not every time.
+            let right = false
+            for _ in 0..20 {
+                let r = new_rig()?
+                r.hub.config.connect_ports = ["*"]
+                r.hub.config.upstream = here.clone()
+                if direct { r.hub.config.noproxy = NoProxy.parse("127.0.0.1") }
+                r.l.slots[0].session.phase = .Head
+                say(mut r.client, "CONNECT $here HTTP/1.1\r\nHost: $here\r\n\r\n")
+                r.go_on()
+                if !direct {
+                    let serial = r.l.slots[0].session.pending
+                    r.hub.boxes[0].post(.Token { slot: 0, serial, result: .Ok("token"), generation: 1, joined: false, retry_at: 0 })
+                    r.turn()
+                }
+                assert r.l.slots[0].session.phase is .Dial
+                let early = guest_at(door)
+                if early.is_some() == direct { right = true }
+                r.go_on()
+                let guest = early ?? guest_at(door) ?? Wire.new()
+                assert guest.fd >= 0
+                if direct {
+                    say(mut guest, "banner")
+                    r.go_on()
+                    let _ = read_wire(mut r.client)
+                    assert (r.client.rx.to_str() ?? "").ends_with("\r\n\r\nbanner")
+                } else {
+                    let _ = read_wire(mut guest)
+                    assert std.bytes.starts_with(guest.rx.view_of(), "CONNECT $here ")
+                }
+                close_wire(guest)
+                r.end()
+                if right { break }
+            }
+            assert right
+        }
+        close_wire(door)
     }
 }

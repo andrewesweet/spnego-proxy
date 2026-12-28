@@ -887,3 +887,14 @@ against 20 of 1,824,130 in the next run with the ACK. A CONNECT straight to its
 target keeps the ACK, because there the server may have to speak first. The
 connections of clients to the proxy stay exposed. Only the clients could
 change that.
+
+**The review** by Astra read the whole difference of the round. It named no fault in
+the tokens, but says that it did not look for weaknesses in their cryptography. It
+had four points, and all are repaired:
+
+- With more than 48 loops each still got one large pipe, so 64 loops could reach
+  the 64 MiB of a user. Now the loops share exactly 48, and some get none.
+- A system that refuses 1 MiB for a pipe but allows 512 KiB got neither. Now the
+  second size is tried.
+- The tests for `pipe` and `ack` passed with the old code too. The new ones fail
+  when the pipe size, the bound or the choice of the connect call is put back.

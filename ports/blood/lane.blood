@@ -469,6 +469,12 @@ struct Pipes {
     refused: bool = false
 }
 
+/// The share of loop `id` in the large pipes, which is none for some of more
+/// than 48 loops.
+fn large_pipes(id: u64, lanes: u64) -> u64 {
+    std.num.min((LARGE_PIPES + lanes - 1 - id) / lanes, LARGE_PIPES_EACH)
+}
+
 fn Pipes.close(mut p: Pipes) needs { std.sys.Net } {
     while (try p.empty.pop()).ok() is .Some(ends) {
         p.open -= 1
@@ -483,7 +489,10 @@ fn Pipes.lend(mut p: Pipes) -> Option<Pipe> needs { Sockets } {
     let ends = Pipe { out: -1, into: -1 }
     if Sockets.pipe(mut ends, PIPE_FLAGS) != 0 { return .None }
     p.open += 1
-    if p.open <= p.large { let _ = Sockets.control(ends.into, F_SETPIPE_SZ, MOST_TUNNELLED) }
+    // A system may refuse the first size and still allow the second.
+    if p.open <= p.large && Sockets.control(ends.into, F_SETPIPE_SZ, MOST_TUNNELLED) < 0 {
+        let _ = Sockets.control(ends.into, F_SETPIPE_SZ, MOST_HELD)
+    }
     .Some(ends)
 }
 
@@ -569,7 +578,7 @@ pub fn run_lane(hub: Hub, id: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let .Ok(poller) = hub.boxes[id].home.try_recv() else { return }
     let l = Lane.new(id, poller)
-    l.pipes.large = std.num.clamp(LARGE_PIPES / hub.lanes, 1, LARGE_PIPES_EACH)
+    l.pipes.large = large_pipes(id, hub.lanes)
     l.watch_listener(hub, true)
     let ready: Vec<std.sys.PollEvent> = []
     while !l.stopping || l.live > 0 {
