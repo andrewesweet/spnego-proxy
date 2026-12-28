@@ -396,3 +396,27 @@ tests had checked the parts alone, and not a busy loop or a session's reader.
 On the repaired code, conform passed all 243 wire rules. Native had 0 failed and
 0 without a check. The tunnel area accepted seed 322706381 and the breaker area
 seed 385795289, both with `-known none`. `check` passed.
+
+### A server that refuses and reads on
+
+Astra found this in the release code, and this version had it too. A server
+answered an upload with an error, sent part of the answer and read the request to
+its end before it sent the rest. The proxy had stopped the upload and did not
+tell the server. So all sides waited until `-response-timeout`. The new test
+failed on all five routes, with a silent and with a busy client.
+
+The first repair ended the request at once and was withdrawn. Many servers drop
+the rest of their answer then. Now the proxy ends its side only when the answer
+has paused for five seconds, or for half of a shorter `-response-timeout`. Each
+part that arrives starts the pause again. A second test sends the answer in
+parts and fails on the first repair.
+
+An answer without a length, which only the end of the connection ends, is left
+alone. If the server dropped its rest, the client would take the part for the
+whole. A third test showed that. Such an exchange still waits for
+`-response-timeout`.
+
+With TLS the end is an alert, or only the end of the transport if the stop cut
+off a record. An alert can wait five seconds for room, so the reading does not
+wait for it. Code 64 lines added and 6 removed, tests 141 added, about 20 active
+minutes.
