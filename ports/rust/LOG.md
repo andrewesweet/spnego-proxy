@@ -697,6 +697,37 @@ The ratio is new over old with its 95 % interval, and before and after are media
   cost 1.5 % of the memory in S5.
 - **No p99** was conclusive.
 
+### The combination against the reference
+
+Six paired blocks on one core, on the laptop. The combination is `251a57e` and the reference is `2701969`. The
+repair for refused uploads, the pipes of 512 KiB and the lab's newer branch came after this race.
+
+| Metric | Reference | Combination | Ratio and interval |
+| --- | ---: | ---: | --- |
+| S1max requests/s | 102,900 | 119,700 | 1.166 [1.139, 1.175] |
+| S1 CPU s per 1,000 | 0.0510 | 0.0447 | 0.899 [0.851, 1.012], not shown |
+| S2 CPU ms/tunnel | 0.2182 | 0.1913 | 0.885 [0.845, 0.937] |
+| S2 p50, ms | 0.435 | 0.426 | 0.974 [0.958, 0.998] |
+| S2 p99, ms | 1.393 | 0.782 | 0.650 [0.439, 0.995] |
+| S3 CPU s/GiB, download | 0.1307 | 0.1023 | 0.776 [0.764, 0.809] |
+| S3 CPU s/GiB, upload | 0.1303 | 0.1020 | 0.783 [0.760, 0.817] |
+| S4 CPU s/GiB | 0.1153 | 0.0873 | 0.757 [0.743, 0.765] |
+| S4 GiB/s | 8.56 | 11.26 | 1.313 [1.302, 1.341] |
+| S5 memory, MiB | 11.58 | 7.11 | 0.616 [0.611, 0.619] |
+| S8 start-up, ms | 30.2 | 19.1 | 0.633 [0.624, 0.640] |
+
+Pipes of 512 KiB, at most 64 of them, then ran in the same race as `eda75a3` against `251a57e`:
+
+| Metric | 256 KiB | 512 KiB | Ratio and interval |
+| --- | ---: | ---: | --- |
+| S4 CPU s/GiB | 0.0873 | 0.0823 | 0.942 [0.929, 0.962] |
+| S4 GiB/s | 11.26 | 11.94 | 1.059 [1.040, 1.076] |
+| S3 CPU s/GiB, download | 0.1023 | 0.0981 | 0.950 [0.930, 0.999] |
+| S3 CPU s/GiB, upload | 0.1020 | 0.1017 | 0.989, not shown |
+| S5 memory, MiB | 7.11 | 7.19 | 1.010 [1.000, 1.013], not shown |
+
+The other metrics did not change, so the change was kept.
+
 ### How the ideas fit together
 
 The merge had two small conflicts, and both sides of each were kept. No idea had to change for another.
@@ -706,7 +737,7 @@ there. With more workers it takes the main thread out of each new connection. So
 ### What the other ideas needed
 
 - **Pipes.** Linux gives the pipes of a user 64 MiB together and makes new ones tiny above that. So
-  only 128 pipes of the process are large. An atomic counter limits them, and dropping a pipe gives its place back.
+  only 64 pipes of the process are large (128 while they held 256 KiB). An atomic counter limits them, and dropping a pipe gives its place back.
 - **Tokens.** libkrb5 makes the first token of each ticket. The port takes it apart, decrypts
   its authenticator once and keeps the fixed parts. Later tokens get a new time, subkey, sequence number and
   confounder. Every encryption type of the library works, as `krb5_k_encrypt` does the work. If anything
