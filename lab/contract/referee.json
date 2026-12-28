@@ -24,7 +24,11 @@
     "tls-below-1-2-refused",
     "tls-tunnel-half-close*",
     "library-*",
-    "octets-*"
+    "octets-*",
+    "target-get-no-host",
+    "target-trace-no-host",
+    "userinfo-trace-empty-path",
+    "userinfo-trace-query-at"
   ],
   "not_applicable": {},
   "variants": {
@@ -195,6 +199,12 @@
       "octets-direct-userinfo",
       "octets-trace-userinfo",
       "octets-upstream-userinfo"
+    ],
+    "trace-slash": ["userinfo-trace-empty-path"],
+    "trace-slash-query": ["userinfo-trace-query-at"],
+    "port-no-host": [
+      "target-get-no-host",
+      "target-trace-no-host"
     ],
     "octets-leak-userinfo": [
       "octets-direct-userinfo",

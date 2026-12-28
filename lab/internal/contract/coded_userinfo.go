@@ -49,6 +49,66 @@ func init() {
 	}
 }
 
+// The echo of a terminal TRACE loses the user information and nothing else
+// (HTTP-13), so an empty path stays empty.
+func init() {
+	const host = "example.com"
+	for _, v := range []struct {
+		name, catches string
+		targets       map[string]string // what is sent, and what comes back
+	}{
+		{"empty-path", "adds a slash to an empty path when it removes user information from a terminal echo", map[string]string{
+			"http://" + uriUser + "@" + host + "?q": "http://" + host + "?q",
+			"http://" + uriInfo + "@" + host:        "http://" + host,
+		}},
+		{"query-at", "takes an at sign in the query for the end of user information and changes a terminal echo", map[string]string{
+			"http://" + host + "?x=@": "http://" + host + "?x=@",
+		}},
+	} {
+		registerCoded(CodedCase{ID: "userinfo-trace-" + v.name, Catalogue: "FEAT-RULE-60", Parallel: true, Catches: v.catches, Run: func(ctx context.Context, cc *CaseContext) error {
+			runs := map[string]func() error{}
+			for sent, clean := range v.targets {
+				runs[clean] = func() error { return traceTargetTrial(ctx, cc, sent, clean) }
+			}
+			return together(runs)
+		}})
+	}
+}
+
+func traceTargetTrial(ctx context.Context, cc *CaseContext, sent, clean string) error {
+	up, err := StartRecordingUpstream()
+	if err != nil {
+		return err
+	}
+	defer up.Close()
+	p, err := cc.startProxy(ctx, cc.KDC, up.Addr, nil, "-debug")
+	if err != nil {
+		return err
+	}
+	defer p.Stop()
+	c, err := dialRuleProxy(ctx, p.Addr, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	const rest = " HTTP/1.1\r\nHost: example.com\r\nMax-Forwards: 0\r\nConnection: close\r\n\r\n"
+	if _, err := io.WriteString(c, "TRACE "+sent+rest); err != nil {
+		return err
+	}
+	raw, _, timeout := readAllClient(c, 8*time.Second)
+	_ = c.Close()
+	if timeout {
+		return errors.New("client did not close after Connection: close")
+	}
+	if err := p.Signal(syscall.SIGTERM); err != nil {
+		return err
+	}
+	if _, err := p.Wait(5 * time.Second); err != nil {
+		return err
+	}
+	return judgeURI("trace", "TRACE "+clean+rest, raw, up.Requests(), p.Stderr())
+}
+
 func uriTrial(ctx context.Context, cc *CaseContext, route, info string, auth bool) error {
 	up, err := StartRecordingUpstream()
 	if err != nil {

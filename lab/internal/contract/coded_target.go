@@ -37,6 +37,19 @@ func init() {
 	}
 }
 
+// A port is no host, with or without user information before it.
+func init() {
+	for _, method := range []string{"GET", "TRACE"} {
+		registerCoded(CodedCase{ID: "target-" + strings.ToLower(method) + "-no-host", Catalogue: "FEAT-RULE-62", Parallel: true, Catches: "accepts an absolute target that has a port but no host, because Host is valid", Run: func(ctx context.Context, cc *CaseContext) error {
+			runs := map[string]func() error{}
+			for _, target := range []string{"http://:80/", "http://:/", "http://" + uriUser + "@:80/"} {
+				runs[target] = func() error { return targetTrial(ctx, cc, method, target, false) }
+			}
+			return together(runs)
+		}})
+	}
+}
+
 func targetTrial(ctx context.Context, cc *CaseContext, method, target string, direct bool) error {
 	up, err := StartRecordingUpstream()
 	if err != nil {
