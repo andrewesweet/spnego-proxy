@@ -185,10 +185,7 @@ func earliest(list ...time.Duration) time.Duration {
 // release is the first moment that ends the duties of an open tunnel. The
 // close itself is one: whether the proxy may close is for the model to say.
 func (tl *timeline) release() time.Duration {
-	list := []time.Duration{tl.exit, tl.gone["c"], tl.gone[tl.far()]}
-	for _, t := range tl.rst {
-		list = append(list, t)
-	}
+	list := []time.Duration{tl.exit, tl.gone["c"], tl.gone[tl.far()], tl.aborted()}
 	if tl.signal != 0 {
 		list = append(list, tl.signal+tl.sc.drain()-Soft)
 	}
@@ -539,10 +536,8 @@ func (tl *timeline) answer() []Finding {
 // committed returns the abort of the far side, if the proxy had read an agreement
 // before it. The kernel tells: nothing was left at the proxy's socket.
 func (tl *timeline) committed() (Event, bool) {
-	for i, e := range tl.replies {
-		if e.Kind == EvRst && e.Text == "read" && i > 0 && e.Conn == tl.replies[i-1].Conn && classOf(tl.replies[i-1].Text) == "agreement" {
-			return e, true
-		}
+	if a := tl.lastReply(); len(a) > 1 && classOf(a[0].Text) == "agreement" && a[1].Kind == EvRst && a[1].Text == "read" {
+		return a[1], true
 	}
 	return Event{}, false
 }
@@ -592,6 +587,20 @@ func (tl *timeline) classes() []string {
 	return out
 }
 
+// lastReply returns the last reply of the far side and what follows it on the same
+// connection. What happens to the connection of an earlier 407 does not belong to it.
+func (tl *timeline) lastReply() []Event {
+	var out []Event
+	for _, e := range tl.replies {
+		if e.Kind == EvReply {
+			out = []Event{e}
+		} else if len(out) > 0 && e.Conn == out[0].Conn {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 // cutShort reports whether the upstream ended or aborted before the end of its
 // refusal, and before the proxy had to have passed it on.
 func (tl *timeline) cutShort(conn string, since time.Duration) bool {
@@ -624,7 +633,7 @@ func (tl *timeline) refusal(limitF time.Duration) []Finding {
 	var out []Finding
 	if remote {
 		var last, done, cut time.Duration
-		for _, e := range tl.replies {
+		for _, e := range tl.lastReply() {
 			switch {
 			case done != 0:
 			case e.Kind == EvBodyEnd:
@@ -656,7 +665,7 @@ func (tl *timeline) refusal(limitF time.Duration) []Finding {
 	out = append(out, f)
 	if remote && whole != 0 {
 		var sent int64
-		for _, e := range tl.replies {
+		for _, e := range tl.lastReply() {
 			if e.Kind == EvBody {
 				sent = e.Off
 			}
@@ -956,7 +965,8 @@ func (tl *timeline) stuck(dir string) (passed int64, cut time.Duration, ok bool)
 	return 0, 0, false
 }
 
-// aborted is the first abort of a side of the tunnel.
+// aborted is the first abort of a side of the tunnel. The connection of an earlier
+// 407 is no side of it.
 func (tl *timeline) aborted() time.Duration { return earliest(tl.rst["c"], tl.rst[tl.far()]) }
 
 // lateRoom: T discards what found no room, and room that comes later changes
@@ -1257,12 +1267,7 @@ func (tl *timeline) origin(h head, at time.Duration) []Finding {
 	last, name, errName := p.last, p.name, p.cause
 	classes := tl.classes()
 	if len(classes) > 0 && classes[len(classes)-1] == "refusal" && h.status == 403 {
-		reply := ""
-		for _, e := range tl.replies {
-			if e.Kind == EvReply {
-				reply = e.Text
-			}
-		}
+		reply := tl.lastReply()[0].Text
 		var out []Finding
 		list := p.before
 		if name != ownName {

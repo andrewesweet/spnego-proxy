@@ -34,9 +34,9 @@ GOTOOLCHAIN=go1.26.0 go version
 A contestant is one file, `contestants/<name>.json`. Every contestant accepts the flags of the
 Go binary. Contestants never import lab code, and the lab never imports theirs.
 
-Blood takes the newest `clang-NN` on PATH, and with `BLOOD_CC` set it ignores `--pgo` without a word. So
-every lab command that builds or checks Blood refuses to if that clang has another major version than
-`lab/toolchains.json` names, or if `BLOOD_CC` is set and a build line has `--pgo`. The lab cannot tell which
+Blood takes the clang that `BLOOD_CC` names, or else the newest `clang-NN` on PATH. So every lab command that
+builds or checks Blood refuses to if that clang has another major version than `lab/toolchains.json` names.
+Blood 0.0.25 uses the profile of `--pgo` in both cases. 0.0.23 ignored it with `BLOOD_CC`. The lab cannot tell which
 clang made a finished binary (`-bin`, `-bins`) or took a profile. Take the profile again when the clang changes.
 
 ## Counts without the lock

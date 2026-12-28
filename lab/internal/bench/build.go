@@ -271,7 +271,7 @@ func Build(ctx context.Context, opts BuildOptions) ([]BuildRow, error) {
 		opts.Progress = func(string) {}
 	}
 	for _, c := range opts.Contestants {
-		if err := c.CheckClang(ctx, c.Commands()...); err != nil {
+		if err := c.CheckClang(ctx); err != nil {
 			return nil, err
 		}
 	}

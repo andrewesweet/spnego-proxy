@@ -73,7 +73,7 @@ func runCheck(args []string) int {
 	dir := filepath.Join(root, c.Dir)
 	start := time.Now()
 	report("toolchain", start, errors.Join(checkToolchain(filepath.Join(root, "lab", "toolchains.json"), *name, dir),
-		c.CheckClang(context.Background(), c.Commands()...)))
+		c.CheckClang(context.Background())))
 	for _, s := range c.Check {
 		start := time.Now()
 		_, err := runStep(dir, s.Run, *timeout)
