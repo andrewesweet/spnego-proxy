@@ -45,6 +45,9 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 		if err := c.SetReadDeadline(time.Now().Add(remaining)); err != nil {
 			return 0, err
 		}
+		if clock.stopped.Load() { // see idleCopy
+			return 0, net.ErrClosed
+		}
 		n, err := c.readTransport(p)
 		if n > 0 {
 			clock.touch()

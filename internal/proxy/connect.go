@@ -169,6 +169,11 @@ func (h *tunnelHalf) idleCopy(clock *tunnelClock) (int64, error) {
 			return total, errTunnelIdle
 		}
 		_ = srcConn.SetReadDeadline(time.Now().Add(remaining))
+		// This deadline may have replaced the one that a cut set just now. The
+		// cut stops the clock first, so a second look finds out.
+		if clock.stopped.Load() {
+			return total, net.ErrClosed
+		}
 		n, readErr := src.Read(buf)
 		if n > 0 {
 			clock.touch()
