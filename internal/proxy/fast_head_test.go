@@ -174,7 +174,7 @@ func checkFastConnectReply(t *testing.T, message string) (accepted bool) {
 	resp.Header.Set(headerDate, date)
 	client, conn := net.Pipe()
 	go func() {
-		_ = writeConnectOK(conn, resp)
+		_, _ = conn.Write(connectOK(resp))
 		_ = conn.Close()
 	}()
 	if want, _ := io.ReadAll(client); !bytes.Equal(got, want) {

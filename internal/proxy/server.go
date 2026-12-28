@@ -127,13 +127,18 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 					slots.release()
 					return
 				}
-				// A new goroutine starts with a small stack, and this
-				// one's goes back. wg cannot reach zero in between.
-				wg.Go(func() {
-					defer tunnels.RUnlock()
-					defer slots.release()
-					t.run()
-				})
+				// A tunnel that an event loop takes needs no goroutine. For
+				// another one a new goroutine starts with a small stack, and
+				// this one's goes back. wg cannot reach zero in between.
+				wg.Add(1)
+				done := func() {
+					slots.release()
+					tunnels.RUnlock()
+					wg.Done()
+				}
+				if !t.joinLoop(done) {
+					go t.serveAlone(done)
+				}
 			})
 		}
 	}()
