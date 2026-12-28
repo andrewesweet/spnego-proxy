@@ -62,7 +62,8 @@ Medians, end of round two. Bold is the best where the paired interval against bo
 | S8, start-up in ms | **18.5** | 19.3 | 19.1 |
 
 At twice the load Blood still answers more requests than the others, 76,600 a second against 59,800 and 61,300.
-It loses more of its own best throughput. No p99 time separates the three proxies on one core.
+It loses more of its own best throughput. Round three showed that the load generator limited these figures of S7;
+[its results](results-round-three.md) replace them. No p99 time separates the three proxies on one core.
 The table holds the first 12 blocks. The S1 and S2 medians over 24 blocks differ from it by 8 % at most and change no
 order.
 
