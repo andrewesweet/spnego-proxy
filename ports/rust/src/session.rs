@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::queue::{Stamp, Tokens};
-use crate::dial::{Conn, Dialer, Upstream};
+use crate::dial::{Conn, Dialer, Stream, Upstream};
 use crate::error::ProxyError;
 use crate::exchange::{
     Done, Failure, LINGER, Terms, exchange, final_head, relay_response, response_head, via,
@@ -28,7 +28,7 @@ use crate::http::head::{
 use crate::http::wire::{Patience, Progress, ReadError, Source};
 use crate::log;
 use crate::net::{AllowList, ConnectPorts, Endpoint, NoProxy};
-use crate::tunnel::{End, Prefixed, Relay, Side, Tracked};
+use crate::tunnel::{Activity, End, Prefixed, Relay, Side, Tracked};
 
 /// Everything the sessions share.
 pub struct Config {
@@ -155,12 +155,9 @@ struct Session<'a> {
 
 /// A client and a server that talk to each other through this proxy.
 struct Tunnel {
-    client: TcpStream,
-    /// Bytes read ahead from the client.
-    buf: BytesMut,
-    server: Conn,
-    /// The server's name in the request.
-    target: String,
+    client: Option<Prefixed<Tracked<TcpStream>>>,
+    server: Option<Prefixed<Stream>>,
+    activity: Arc<Activity>,
     relay: Relay,
 }
 
@@ -178,8 +175,8 @@ pub fn serve(
     let client_addr = SocketAddr::new(client_addr.ip().to_canonical(), client_addr.port());
     let conversation = Box::pin(converse(client, client_addr, config, shutdown));
     async move {
-        if let Some(tunnel) = conversation.await {
-            Box::pin(tunnel.run(client_addr, idle)).await;
+        if let Some(mut tunnel) = conversation.await {
+            tunnel.run(idle).await;
         }
         log!(Debug, "stop processing request", "client_addr" => client_addr);
     }
@@ -191,7 +188,7 @@ async fn converse(
     client_addr: SocketAddr,
     config: Arc<Config>,
     shutdown: CancellationToken,
-) -> Option<Tunnel> {
+) -> Option<Box<Tunnel>> {
     config.dialer.tune(&client);
     log!(Debug, "new client", "client_addr" => client_addr);
     let mut session = Session {
@@ -240,7 +237,7 @@ impl Session<'_> {
         }
     }
 
-    async fn finish(self, end: Next) -> Option<Tunnel> {
+    async fn finish(self, end: Next) -> Option<Box<Tunnel>> {
         let Self {
             mut client,
             buf,
@@ -266,14 +263,14 @@ impl Session<'_> {
             }
             Next::Tunnel(server, target, answer) => {
                 let upstream = (!self.bypass).then(|| self.config.upstream.address.clone());
-                let relay = Relay::new(&answer, Some((self.client_addr, target.clone(), upstream)));
-                return Some(Tunnel {
-                    client,
-                    buf,
-                    server: *server,
-                    target,
-                    relay,
-                });
+                let activity = server.activity();
+                let client = Tracked::new(client, Side::Client, Arc::clone(&activity));
+                return Some(Box::new(Tunnel {
+                    client: Some(Prefixed::new(buf, client)),
+                    server: Some(Prefixed::new(server.buf, server.stream)),
+                    activity,
+                    relay: Relay::new(&answer, Some((self.client_addr, target, upstream))),
+                }));
             }
             Next::ClientOnly | Next::Continue | Next::Drop => {}
         }
@@ -861,15 +858,15 @@ impl Session<'_> {
 
 impl Tunnel {
     /// Relays until the tunnel ends.
-    async fn run(mut self, from: SocketAddr, idle: Option<Duration>) {
-        let activity = self.server.activity();
-        let client = Prefixed::new(
-            self.buf,
-            Tracked::new(self.client, Side::Client, Arc::clone(&activity)),
-        );
-        let server = Prefixed::new(self.server.buf, self.server.stream);
-        let end = self.relay.run(client, server, &activity, idle).await;
-        let to = self.target;
+    async fn run(&mut self, idle: Option<Duration>) {
+        let end = self
+            .relay
+            .run(&mut self.client, &mut self.server, &self.activity, idle)
+            .await;
+        let (from, to) = match self.relay.names() {
+            Some((from, to, _)) => (*from, to.as_str()),
+            None => return,
+        };
         match end {
             End::Finished => log!(Debug, "forward done", "from" => from, "to" => to),
             End::Idle => {
@@ -964,7 +961,7 @@ mod tests {
     #[test]
     fn a_tunnel_needs_little_memory() {
         let size = size_of_output(serve);
-        assert!(size <= 1536, "{size} bytes");
+        assert!(size <= 640, "{size} bytes");
     }
 
     #[tokio::test]

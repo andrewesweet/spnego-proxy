@@ -439,8 +439,11 @@ pub(crate) struct Relay {
     down: Flow,
     header: u64,
     reason: &'static str,
-    peer: Option<(std::net::SocketAddr, String, Option<String>)>,
+    peer: Option<Names>,
 }
+
+/// What the logs call a tunnel: the client, the target and the upstream proxy.
+pub(crate) type Names = (std::net::SocketAddr, String, Option<String>);
 
 impl Drop for Relay {
     fn drop(&mut self) {
@@ -477,12 +480,24 @@ fn acknowledged(tcp: &TcpStream) -> bool {
     result == 0 && pending == 0
 }
 
+/// The side whose TCP reports its connection as dead, and why.
+fn dead(client: Option<&TcpStream>, server: Option<&TcpStream>) -> Option<(Side, io::Error)> {
+    [(Side::Client, client), (Side::Server, server)]
+        .into_iter()
+        .find_map(|(side, socket)| Some((side, socket?.take_error().ok()??)))
+}
+
 trait Peer: AsyncRead + AsyncWrite + Unpin + Socket {}
 impl<S: AsyncRead + AsyncWrite + Unpin + Socket> Peer for S {}
 
 /// Each surviving socket has its own F. After an abort its remaining bytes still
 /// count. After T the only remaining work is to wait for acknowledgements.
-async fn drain(mut peer: impl Peer, flow: &mut Flow, deliver: bool) {
+async fn drain(peer: &mut Option<impl Peer>, flow: &mut Flow, deliver: bool) {
+    drain_open(peer.as_mut().expect("open"), flow, deliver).await;
+    *peer = None;
+}
+
+async fn drain_open(peer: &mut impl Peer, flow: &mut Flow, deliver: bool) {
     if peer.tcp().is_none() {
         return;
     }
@@ -492,7 +507,7 @@ async fn drain(mut peer: impl Peer, flow: &mut Flow, deliver: bool) {
         if !eof {
             let mut scratch = [0; 8192];
             let mut buf = ReadBuf::new(&mut scratch);
-            if let Poll::Ready(()) = Pin::new(&mut peer).poll_read(cx, &mut buf)? {
+            if let Poll::Ready(()) = Pin::new(&mut *peer).poll_read(cx, &mut buf)? {
                 eof = buf.filled().is_empty();
                 if !eof {
                     cx.waker().wake_by_ref();
@@ -500,12 +515,12 @@ async fn drain(mut peer: impl Peer, flow: &mut Flow, deliver: bool) {
             }
         }
         if eof && peer.tls12() {
-            let _ = Pin::new(&mut peer).poll_shutdown(cx);
-            abortive(&peer, false);
+            let _ = Pin::new(&mut *peer).poll_shutdown(cx);
+            abortive(peer, false);
             return Poll::Ready(Ok(()));
         }
         if deliver {
-            ready!(flow.poll_waiting(cx, &mut peer))?;
+            ready!(flow.poll_waiting(cx, peer))?;
             while !flow.splice.is_empty() {
                 let n = ready!(flow.splice.poll_put(cx, peer.tcp().expect("TCP")))?;
                 if n == 0 {
@@ -513,7 +528,7 @@ async fn drain(mut peer: impl Peer, flow: &mut Flow, deliver: bool) {
                 }
                 flow.sent += n as u64;
             }
-            ready!(Pin::new(&mut peer).poll_flush(cx))?;
+            ready!(Pin::new(&mut *peer).poll_flush(cx))?;
         }
         if acknowledged(peer.tcp().expect("TCP")) {
             return Poll::Ready(Ok(()));
@@ -529,10 +544,7 @@ async fn drain(mut peer: impl Peer, flow: &mut Flow, deliver: bool) {
 }
 
 impl Relay {
-    pub(crate) fn new(
-        answer: &[u8],
-        peer: Option<(std::net::SocketAddr, String, Option<String>)>,
-    ) -> Self {
+    pub(crate) fn new(answer: &[u8], peer: Option<Names>) -> Self {
         let mut down = Flow::new(Side::Client);
         down.waiting = BytesMut::from(answer);
         Self {
@@ -544,10 +556,18 @@ impl Relay {
         }
     }
 
+    pub(crate) fn names(&self) -> Option<&Names> {
+        self.peer.as_ref()
+    }
+
+    /// Relays until the tunnel ends, and closes both connections.
+    ///
+    /// Thousands of these may wait at a time. So the streams stay with the caller, as a future
+    /// has room for each argument twice, and what follows the relay has its own allocations.
     pub(crate) async fn run<A, B>(
         &mut self,
-        mut client: A,
-        mut server: B,
+        client: &mut Option<A>,
+        server: &mut Option<B>,
         activity: &Activity,
         idle: Option<Duration>,
     ) -> End
@@ -556,34 +576,30 @@ impl Relay {
         B: AsyncRead + AsyncWrite + Unpin + Socket,
     {
         let (up, down) = (&mut self.up, &mut self.down);
-        abortive(&client, true);
-        abortive(&server, true);
-        let tls12 = server.tls12();
+        let (Some(a), Some(b)) = (client.as_mut(), server.as_mut()) else {
+            return End::Finished;
+        };
+        abortive(a, true);
+        abortive(b, true);
+        let tls12 = b.tls12();
         let mut down_first = false;
         activity.touch();
-        let mut probe = std::pin::pin!(
-            (client.tcp().is_some() || server.tcp().is_some())
-                .then(|| tokio::time::sleep(Duration::ZERO))
-        );
+        let mut probe: Option<Pin<Box<tokio::time::Sleep>>> = None;
         let copy = poll_fn(|cx| {
             // Alternate which flow has first use of tokio's cooperative budget.
             down_first = !down_first;
             for turn in [down_first, !down_first] {
                 if turn {
-                    let _ = down
-                        .poll(cx, &mut server, &mut client, activity)
-                        .map_err(|e| (down.fault, e))?;
+                    let _ = down.poll(cx, b, a, activity).map_err(|e| (down.fault, e))?;
                 } else if !tls12 || down.stage == Stage::Open {
-                    let _ = up
-                        .poll(cx, &mut client, &mut server, activity)
-                        .map_err(|e| (up.fault, e))?;
+                    let _ = up.poll(cx, a, b, activity).map_err(|e| (up.fault, e))?;
                 }
             }
             if tls12 && down.stage != Stage::Open {
                 // TLS 1.2 closes both directions. Reply now if the transport
                 // accepts it. Buffered upload ciphertext must never delay the
                 // client end or turn a received close_notify into an abort.
-                let _ = Pin::new(&mut server).poll_shutdown(cx);
+                let _ = Pin::new(&mut *b).poll_shutdown(cx);
                 up.stage = Stage::Ended;
             }
             if down.stage == Stage::Ended && up.stage == Stage::Ended {
@@ -592,51 +608,55 @@ impl Relay {
             // A blocked destination or an earlier FIN can leave no read pending on
             // the other socket. Check SO_ERROR in that case, even with T disabled.
             if (up.blocked() || down.blocked())
-                && let Some(mut probe) = probe.as_mut().as_pin_mut()
-                && probe.as_mut().poll(cx).is_ready()
-            {
-                for (side, socket) in [(Side::Client, client.tcp()), (Side::Server, server.tcp())] {
-                    if let Some(error) = socket.and_then(|s| s.take_error().ok().flatten()) {
-                        return Poll::Ready(Err((side, error)));
-                    }
-                }
-                probe
+                && (a.tcp().is_some() || b.tcp().is_some())
+                && probe
                     .as_mut()
-                    .reset(Instant::now() + Duration::from_millis(25));
+                    .is_none_or(|p| p.as_mut().poll(cx).is_ready())
+            {
+                if let Some(dead) = dead(a.tcp(), b.tcp()) {
+                    return Poll::Ready(Err(dead));
+                }
+                let next = Instant::now() + Duration::from_millis(25);
+                let probe = probe.get_or_insert_with(|| Box::pin(sleep_until(next)));
+                probe.as_mut().reset(next);
                 let _ = probe.as_mut().poll(cx);
             }
             Poll::Pending
         });
-        let result = match idle {
-            None => Some(copy.await),
-            Some(idle) => tokio::select! {
-                biased;
-                result = copy => Some(result),
-                () = activity.wait_until_idle(idle) => None,
-            },
+        let silence = async {
+            match idle {
+                Some(idle) => activity.wait_until_idle(idle).await,
+                None => std::future::pending().await,
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            result = copy => Some(result),
+            () = silence => None,
         };
         match result {
             Some(Ok(())) => {
                 self.reason = "completed";
-                abortive(&client, false);
-                abortive(&server, false);
-                drop(server);
+                abortive(a, false);
+                abortive(b, false);
+                *server = None;
                 if tls12 {
-                    crate::session::linger(&mut client).await;
+                    Box::pin(crate::session::linger(a)).await;
                 }
+                *client = None;
                 End::Finished
             }
             Some(Err((side, error))) => {
                 match side {
                     Side::Client => {
                         self.reason = "client_aborted";
-                        drop(client);
-                        drain(server, up, true).await;
+                        *client = None;
+                        Box::pin(drain(server, up, true)).await;
                     }
                     Side::Server => {
                         self.reason = "remote_aborted";
-                        drop(server);
-                        drain(client, down, true).await;
+                        *server = None;
+                        Box::pin(drain(client, down, true)).await;
                     }
                 }
                 End::Failed(error)
@@ -651,7 +671,10 @@ impl Relay {
                 } else {
                     "idle_timeout"
                 };
-                tokio::join!(drain(server, up, false), drain(client, down, false));
+                tokio::join!(
+                    Box::pin(drain(server, up, false)),
+                    Box::pin(drain(client, down, false))
+                );
                 End::Idle
             }
         }
@@ -674,6 +697,6 @@ where
     B: AsyncRead + AsyncWrite + Unpin + Socket,
 {
     Relay::new(&[], None)
-        .run(client, server, activity, idle)
+        .run(&mut Some(client), &mut Some(server), activity, idle)
         .await
 }

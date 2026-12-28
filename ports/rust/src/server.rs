@@ -117,30 +117,28 @@ async fn accept(
                 let reserved = slots
                     .as_ref()
                     .and_then(|s| Arc::clone(s).try_acquire_owned().ok());
-                let serve_client = async move {
-                    let _place = place;
-                    let slot = if let Some(slot) = reserved {
-                        Some(slot)
-                    } else if let Some(slots) = slots {
-                        if !config.allow_list.allows(address.ip().to_canonical()) {
-                            serve(client, address, config, shutdown).await;
-                            return;
-                        }
-                        match wait(&shutdown, slots).await {
-                            Some(permit) => Some(permit),
-                            None if shutdown.is_cancelled() => return,
-                            None => {
-                                refuse_full(client).await;
-                                return;
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    serve(client, address, config, shutdown).await;
-                    drop(slot);
-                };
+                // An idle tunnel keeps the task, so rare paths have their own memory. The task would
+                // have room twice for a future that is made outside.
                 sessions.spawn(async move {
+                    let serve_client = async {
+                        let _place = place;
+                        let _slot = match (reserved, slots) {
+                            (None, Some(slots))
+                                if config.allow_list.allows(address.ip().to_canonical()) =>
+                            {
+                                match Box::pin(wait(&shutdown, slots)).await {
+                                    Some(slot) => Some(slot),
+                                    None if shutdown.is_cancelled() => return,
+                                    None => {
+                                        Box::pin(refuse_full(client)).await;
+                                        return;
+                                    }
+                                }
+                            }
+                            (reserved, _) => reserved,
+                        };
+                        serve(client, address, config, shutdown).await;
+                    };
                     tokio::select! {
                         biased;
                         () = force.cancelled() => {}
