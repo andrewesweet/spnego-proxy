@@ -296,6 +296,29 @@ func TestUploadRefusedWithoutRoomForAnAlert(t *testing.T) {
 	}
 }
 
+// An error can come when the whole body has gone out and the upload has not said so
+// yet. The stop then changes nothing, and TLS must send the next request.
+func TestStopOfACompleteUploadKeepsTheConnection(t *testing.T) {
+	client, _, peer, upstream := newTunnelTestConnections(t, "tls")
+	transport := peer.(*upstreamTLSConn).transport
+	u := startUpload(client, newHeadReader(client), newResponseConn(peer, 0), false, func() error {
+		for !transport.keeps.Load() { // the stop has begun
+			time.Sleep(time.Millisecond)
+		}
+		return nil
+	})
+	if err := u.stop(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(peer, "next"); err != nil {
+		t.Fatalf("the next request: %v", err)
+	}
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(upstream, got); err != nil || string(got) != "next" {
+		t.Errorf("the server got %q, %v", got, err)
+	}
+}
+
 // blockedEnd is a connection whose end of the request blocks until release.
 type blockedEnd struct {
 	net.Conn
@@ -542,7 +565,9 @@ func TestUploadCutByTheClientKeepsTheAnswer(t *testing.T) {
 // A 407 decides the outcome even if the server closed during the upload.
 func TestUploadCutByA407(t *testing.T) {
 	serve := func(conn net.Conn, _ *bufio.Reader, _ *http.Request) bool {
-		_, _ = io.WriteString(conn, "HTTP/1.1 407 Proxy Authentication Required\r\nX-Pad: "+strings.Repeat("p", 32<<10)+"\r\nContent-Length: 0\r\n\r\n")
+		// The head needs more than one read. But it has to fit the first ten
+		// segments, 14,480 octets: a close with unread data drops what waits.
+		_, _ = io.WriteString(conn, "HTTP/1.1 407 Proxy Authentication Required\r\nX-Pad: "+strings.Repeat("p", 8<<10)+"\r\nContent-Length: 0\r\n\r\n")
 		return false
 	}
 	for range 5 {
