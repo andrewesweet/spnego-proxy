@@ -920,3 +920,52 @@ fn Rig.exchange_with(mut r: Rig, mut far: Wire)
         if !far.eof { let _ = read_wire(mut far) }
     }
 }
+
+/// Whether a connection waits at this listener.
+fn has_guest(door: Wire) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(door.fd)
+    let guest = try std.sys.Net.accept_nonblocking(f)
+    let _ = std.os.into_raw(move f)
+    match move guest {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+test "the first bytes to a server carry the last ACK of the handshake" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for at in ["127.0.0.1", "::1"] {
+            let any = std.sys.SocketAddr.parse_ip(at, 0)?
+            let listener = std.sys.Net.listen(any, std.sys.ListenOptions {}) catch {
+                // Not every machine has IPv6.
+                std.sys.IoError { .. } => continue,
+            }
+            let port = try std.sys.Net.local_port(listener)
+            let _ = try std.sys.Net.set_nonblocking(listener, true)
+            let door = wire_on(std.os.into_raw(move listener))
+            let to = std.sys.SocketAddr.parse_ip(at, port.ok() ?? 0)?
+            // On the loopback device the handshake is over when the call returns.
+            // The kernel holds the ACK back for 40 ms at least, which a busy
+            // machine can miss, but not every time.
+            let held = false
+            for _ in 0..20 {
+                let fd = match move connect_quietly(to)? { .InProgress { fd } | .Connected { fd } => std.os.into_raw(move fd) }
+                let w = wire_on(fd)
+                let early = has_guest(door)
+                w.tx.push_str("hello")
+                assert flush(mut w) && w.waiting() == 0
+                if !early {
+                    assert has_guest(door)
+                    held = true
+                }
+                close_wire(w)
+                if held { break }
+            }
+            assert held
+            close_wire(door)
+        }
+    }
+}
