@@ -5,6 +5,7 @@
     "release": "blood build proxy.main --pgo use=proxy.profdata -o \"$OUT\"",
     "dev": "blood build proxy.main --dev -o \"$OUT\""
   },
+  "clang": 19,
   "env": {
     "BLOOD_THREADS": "$WORKERS"
   },

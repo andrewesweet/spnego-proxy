@@ -22,6 +22,7 @@ type Contestant struct {
 	EditFile string            `json:"edit_file"`
 	EditFrom string            `json:"edit_from"`
 	EditTo   string            `json:"edit_to"`
+	Clang    int               `json:"clang"` // the major version that Blood must take, see CheckClang
 
 	// Check is the gate that every change passes: format, lint and test, in
 	// the language's own tools.
@@ -81,6 +82,9 @@ func (c Contestant) BuildTo(ctx context.Context, profile, out string) error {
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := c.CheckClang(ctx, cmdStr); err != nil {
+		return err
 	}
 	root, err := repoRoot()
 	if err != nil {
