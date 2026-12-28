@@ -197,8 +197,7 @@ With T disabled, a silent tunnel can remain until D. Time spent waiting for a
 client place is covered by W, not by R, S or T.
 
 B is 512 KiB per direction of one exchange. The proxy stops reading at
-256 KiB pending. The bound allows for one last transfer of up to 256 KiB
-through a pipe. Header sections do not count. The bound is independent of
+256 KiB pending. One last transfer through a pipe may fill the rest of B. Header sections do not count. The bound is independent of
 traffic and duration.
 
 F applies to a final drain after a cut or refusal and to a client that takes

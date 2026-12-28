@@ -2,6 +2,9 @@ namespace proxy
 
 /// A wire stops taking more to send once this much is waiting.
 pub const HIGH_WATER: u64 = 262_144
+/// The most that is held for one direction, with the last transfer on top of
+/// what was waiting. This is the bound B of the contract.
+pub const MOST_HELD: u64 = 524_288
 /// How long a closing connection waits for the client to finish, so that the
 /// kernel does not reset it and destroy the last reply.
 const LINGER: u64 = 5_000_000_000

@@ -25,6 +25,7 @@ pub shareable extern service Sockets {
     fn set_int(fd: i32, level: i32, name: i32, value: IntOption, len: u32) -> i32 = "setsockopt";
     fn set_linger(fd: i32, level: i32, name: i32, value: Linger, len: u32) -> i32 = "setsockopt";
     fn pipe(mut ends: Pipe, flags: i32) -> i32 = "pipe2";
+    fn control(fd: i32, command: i32, value: u64) -> i32 = "fcntl";
     fn splice(from: i32, from_at: u64, to: i32, to_at: u64, most: u64, flags: u32) -> i64 fails { std.os.Errno } = "splice";
     fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read";
     fn on_signal(signal: i32, action: u64) -> u64 = "signal";
@@ -42,6 +43,7 @@ const TCP_KEEPINTVL: i32 = 5
 
 /// O_NONBLOCK with O_CLOEXEC.
 const PIPE_FLAGS: i32 = 0o4000 | 0o2000000
+const F_SETPIPE_SZ: i32 = 1031
 /// SPLICE_F_MOVE with SPLICE_F_NONBLOCK.
 const SPLICE_FLAGS: u32 = 3
 const EPERM: i32 = 1
@@ -399,6 +401,10 @@ fn Spares.take_back(mut p: Spares, mut b: std.bytes.Bytes) {
 
 /// The most pipes that one loop opens. Connections beyond that copy their bytes.
 const PIPES: u64 = 64
+/// The first pipes of a loop hold as much as one direction may. The usual size,
+/// 64 KiB, costs a pair of calls each time. Later pipes keep it, because the
+/// system limits the pages that all pipes of one user take together.
+const LARGE_PIPES: u64 = 16
 /// Moving less than this at once costs more than copying it.
 const WORTH_A_PIPE: u64 = 16384
 /// Empty pipes beyond this are closed, so that they do not use up descriptors.
@@ -425,6 +431,7 @@ fn Pipes.lend(mut p: Pipes) -> Option<Pipe> needs { Sockets } {
     let ends = Pipe { out: -1, into: -1 }
     if Sockets.pipe(mut ends, PIPE_FLAGS) != 0 { return .None }
     p.open += 1
+    if p.open <= LARGE_PIPES { let _ = Sockets.control(ends.into, F_SETPIPE_SZ, MOST_HELD) }
     .Some(ends)
 }
 
@@ -457,7 +464,7 @@ fn close_pipe(ends: Pipe) needs { std.sys.Net } {
 /// Fills the empty pipe of `to` from `from`. Answers how many bytes went in.
 fn Pipes.fill(mut p: Pipes, mut from: Wire, mut to: Wire, ends: Pipe, most: u64) -> u64 needs { Sockets } {
     to.pipe = .Some(ends)
-    let n = Sockets.splice(from.fd, 0, ends.into, 0, std.num.min(most, HIGH_WATER), SPLICE_FLAGS) catch {
+    let n = Sockets.splice(from.fd, 0, ends.into, 0, std.num.min(most, MOST_HELD - to.waiting()), SPLICE_FLAGS) catch {
         std.os.Errno { code } => {
             // The pipe is empty, so it is the socket that has nothing.
             from.bulky = false
