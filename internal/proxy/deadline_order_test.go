@@ -11,14 +11,46 @@ import (
 	"time"
 )
 
-// slowTimer is a context whose deadline has come but whose own timer never
-// fires. It forces the order in which a dial sees the deadline first.
+// slowTimer is a context whose deadline comes but whose own timer never fires.
+// It forces the order in which others that watch the deadline are first. A
+// context derived from it with a later deadline behaves the same way.
 type slowTimer struct {
 	context.Context
 	deadline time.Time
 }
 
 func (c slowTimer) Deadline() (time.Time, bool) { return c.deadline, true }
+
+// TestSlowPasswordFileInEitherOrder checks that an open breaker says "wait"
+// about a file that gives no answer, whichever clock shows the limit first, and
+// "act" about a file that is gone.
+func TestSlowPasswordFileInEitherOrder(t *testing.T) {
+	slow, gone := t.TempDir()+"/password", t.TempDir()+"/password"
+	holdPasswordRead(t, slow)
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	// No timer runs below late, because its deadline is the earliest.
+	late := slowTimer{t.Context(), time.Now().Add(-time.Second)}
+	for _, tc := range []struct {
+		name, file string
+		ctx        context.Context
+		status     int
+	}{
+		{"the read is first", slow, late, 503},
+		{"the context is first", slow, expired, 503},
+		{"no file", gone, late, 500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Gokrb5TokenProvider{passwordFile: tc.file}
+			defer func() { _ = p.Close() }()
+			p.guard.openUntil = time.Now().Add(time.Minute)
+			err := p.admit(tc.ctx, &ticketAttempt{})
+			if err == nil || tokenErrorToProxyError(err).statusCode != tc.status {
+				t.Fatalf("want %d, got %v", tc.status, err)
+			}
+		})
+	}
+}
 
 // TestPasswordInTimeIsNotMissing checks that an attempt which ends right after
 // it got its password does not blame the password, also with no login try left.

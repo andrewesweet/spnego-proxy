@@ -510,7 +510,8 @@ included, and exits at startup.
 At startup the proxy waits for a writer if the password file is a pipe.
 Later reads wait within the read deadline for a writer to supply data and
 close the pipe. Supply a fresh value for each read, including the second
-read during login. A timeout discards incomplete input. An empty regular
+read during login and one for each request refused while the breaker is
+open or logins are paused. A timeout discards incomplete input. An empty regular
 file is unavailable immediately. Replacing the pipe with a readable file
 restores access on the next read.
 
@@ -544,7 +545,9 @@ This timeout does not count towards the circuit breaker.
 After three failed attempts (`-cb-threshold`), the breaker opens for 30
 seconds (`-cb-timeout`). The next attempt after that interval is a probe.
 Success clears the failure count. A failed probe starts another interval.
-A missing password alone does not count as a failed attempt. Cached tickets
+A missing password alone does not count as a failed attempt. If no TGT is
+held, a missing or empty file gives 500 even while the breaker is open,
+because waiting does not help. Cached tickets
 can still serve traffic while the breaker is open or a login is in progress.
 The proxy requests non-renewable TGTs and replaces them on demand.
 

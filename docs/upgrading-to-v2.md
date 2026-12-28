@@ -38,10 +38,10 @@ v1.3.11 commonly returned 502 when it could not get a token. In v2, use the stat
 | Client sees | What to do |
 | --- | --- |
 | 500 `proxy_configuration_error` | Check the password, file access, login principal, service principal and realm. A missing or rejected password without a usable ticket, an unknown principal or an expired password can require intervention. No `Retry-After` is sent. |
-| 503 `proxy_internal_error` | Wait at least the number of seconds in `Retry-After`. The KDC may be unavailable, a pause or breaker may be active, or the native cache failure may be ambiguous. An open breaker can temporarily hide a configuration error. |
+| 503 `proxy_internal_error` | Wait at least the number of seconds in `Retry-After`. The KDC may be unavailable, a pause or breaker may be active, or the native cache failure may be ambiguous. While the breaker is open, no TGT is held and no password was rejected, a password file that does not answer within 10 ms also gives this status. |
 | 502 after upstream 407 | Check the proxy service principal and the upstream authentication policy. The proxy handles the challenge. It never repeats a plain request. For CONNECT it can make one fresh attempt. Inspect `proxy_internal_error` and `received-status=407` instead of expecting a challenge (BREAKER-16, TUNNEL-7, RFC 9110 §11.7). |
 
-With the breaker open and no usable TGT, the proxy gives a previously rejected password file up to 10 ms to show a correction. A changed value gives 503 until the breaker admits a login. A still rejected or unavailable value gives 500, including if the read takes longer. A later request can detect the correction. During a password pause without a usable TGT, the same 10 ms limit applies when checking whether to return 500 for an unavailable or rejected password or 503 for the pause (BREAKER-1, BREAKER-13 and BREAKER-15).
+With the breaker open and no usable TGT, the proxy reads the password file for up to 10 ms. A missing or empty file gives 500. After a rejected password, a changed value gives 503 until the breaker admits a login. A still rejected or unavailable value gives 500, including if the read takes longer. A later request can detect the correction. During a password pause without a usable TGT, the same 10 ms limit applies when checking whether to return 500 for an unavailable or rejected password or 503 for the pause (BREAKER-1, BREAKER-13 and BREAKER-15).
 
 ### Ticket acquisition and renewal
 
