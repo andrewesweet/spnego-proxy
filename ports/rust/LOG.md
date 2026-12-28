@@ -891,6 +891,32 @@ Six of eight so far. Races on the measuring machine are still to come. Lines cou
 - **Table instead of blocks.** The first version of idea 6 saved nothing. Each resting tunnel had kept a block of 20 bytes
   for its name, in the middle of a page. Now short names are part of the entry, and the free pages can go back.
 
+### States and clocks of a resting tunnel
+
+A tunnel rests only if it is open in both directions, holds nothing and has no write that waits. So these clocks
+never run at rest: the write clocks of TUNNEL-16, the final drain F, and the 25 ms look at a blocked side's
+connection. Two clocks do run: the idle limit T and the stop limit D.
+
+| At rest comes | What happens | Rule | Test |
+| --- | --- | --- | --- |
+| a byte from either side | it runs again and passes the byte on | TUNNEL-12 | `a_quiet_tunnel_rests_until_a_byte_comes_from_either_side` |
+| the end of one side | it runs, passes the end on, and does not rest again | TUNNEL-14 | the same test |
+| the ends of both sides | it runs and finishes | TUNNEL-14 | `two_ends_at_rest_finish_the_tunnel` |
+| the end of one side, then nothing | T still counts from the last byte | TUNNEL-16 | `an_end_at_rest_does_not_move_the_idle_limit` |
+| an abort of one side | the poll instance reports it. It runs, and resets the other side | TUNNEL-15 | `a_reset_ends_a_tunnel_that_rests` |
+| T | it runs, finds the limit reached, and ends as always | TUNNEL-16 | `the_idle_limit_counts_from_the_last_byte_also_at_rest` |
+| a byte just before T, on a busy thread | it runs, and tokio looks at the sockets before the tunnel looks at T | TUNNEL-16 | `a_byte_before_the_idle_limit_counts_although_it_is_seen_late` |
+| the signal to stop | nothing. The entry counts as an open connection, and the process waits for it | TUNNEL-17 | conform and traces of the hasty variant |
+| D | the table closes. Every entry is reset and writes its line | TUNNEL-17, 20 | `a_cut_resets_tunnels_that_rest` |
+| D while it comes to rest | the closed table gives it back, and the cut ends it | TUNNEL-17 | `a_cut_resets_tunnels_that_rest` |
+| a client above K | the entry keeps its place | TUNNEL-19 | conform of the hasty variant |
+
+- **A fault that this table found.** A tunnel that started again looked at its clock before tokio had looked
+  at its sockets. If the thread was busy when T ended, a byte that had arrived before T did not count, and the
+  tunnel was reset. The byte now counts. The test failed before the change.
+- **The hasty variant** is this program with 1 ms in place of 500 ms. Nearly every pause of a tunnel becomes a
+  rest there. RESULTS
+
 ### The profile-guided build
 
 - The first profile of this round had no effect. rustc finds the counts of a function by its symbol, and a

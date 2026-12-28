@@ -399,8 +399,11 @@ mod tests {
     async fn two_ends_at_rest_finish_the_tunnel() {
         let mut f = Fixture::new(None).await;
         f.comes_to_rest().await;
-        let (client, server) = (f.client.shutdown().await, f.server.shutdown().await);
-        (client.unwrap(), server.unwrap());
+        f.client.shutdown().await.unwrap();
+        // Both have to be there before the proxy looks.
+        socket2::SockRef::from(&f.server)
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
         for socket in [&mut f.client, &mut f.server] {
             assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
         }
@@ -477,5 +480,12 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
         }
         f.is_over().await;
+        // One that wanted to rest at that moment has to notice the cut itself.
+        let ((_client, near), (_server, far)) = (pair().await, pair().await);
+        let late = Resting::new(near, far, None).wake().unwrap();
+        let seat = Workers::new(1, &f.lot.sessions, &f.lot.force).seat(0);
+        let table = f.lot.table().unwrap();
+        let back = table.add(late, (seat, None, None), f.lot.sessions.token());
+        assert!(back.is_err());
     }
 }
