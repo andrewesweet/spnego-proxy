@@ -179,6 +179,8 @@ func (p *Gokrb5TokenProvider) checkGrant(part messages.EncKDCRepPart, now time.T
 	return nil
 }
 
+var errUnusableKey = errors.New("ticket has an unusable session key")
+
 var errKDCReply = errors.New("invalid Kerberos reply")
 
 // A library panic must follow the same settlement path as a rejected
@@ -191,17 +193,17 @@ func recoverKDCReply(err *error) {
 
 func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) (err error) {
 	defer recoverKDCReply(&err)
-	if a.tgt.due(time.Now()) || a.tgt.doubt {
+	if a.tgt.due(p.now()) || a.tgt.doubt {
 		if !a.spent && !a.missing && !a.marked {
 			if err := p.login(ctx, a); err != nil {
 				var problem messages.KRBError
-				if !a.tgt.usable(time.Now()) || (!errors.As(err, &problem) && !a.missing && !a.marked) {
+				if !a.tgt.usable(p.now()) || (!errors.As(err, &problem) && !a.missing && !a.marked) {
 					return err
 				}
 			}
 		}
 	}
-	if !a.tgt.usable(time.Now()) {
+	if !a.tgt.usable(p.now()) {
 		return errors.New("no usable TGT")
 	}
 	cl := client.NewWithPassword(p.user, p.realm, "", p.cfg, p.settings...)
@@ -242,7 +244,7 @@ func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) (e
 			return err
 		}
 		ticket := heldTicket{ticket: rep.Ticket, part: rep.DecryptedEncPart}
-		if err := p.checkGrant(ticket.part, time.Now()); err != nil {
+		if err := p.checkGrant(ticket.part, p.now()); err != nil {
 			return err
 		}
 		names := rep.Ticket.SName.NameString
@@ -253,7 +255,11 @@ func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) (e
 			tgt, realm = &ticket, names[1]
 			continue
 		}
-		a.service = &serviceTicket{heldTicket: ticket, mint: newTokenMint(cl, rep.Ticket, ticket.part.Key)}
+		mint, err := newTokenMint(cl, rep.Ticket, ticket.part.Key)
+		if err != nil {
+			return errUnusableKey
+		}
+		a.service = &serviceTicket{heldTicket: ticket, mint: mint}
 		return nil
 	}
 	return errors.New("too many service referrals")
@@ -322,7 +328,7 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 	if !ok {
 		return err
 	}
-	if err := p.checkGrant(part, time.Now()); err != nil {
+	if err := p.checkGrant(part, p.now()); err != nil {
 		return err
 	}
 	a.tgt = &heldTicket{ticket: rep.Ticket, part: part}

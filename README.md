@@ -481,6 +481,14 @@ pause password logins for up to 17 minutes. Correcting the clock does
 not end the pause early. If the KDC accepts the proof and the proxy then
 rejects the ticket locally for clock skew, the proof costs no try.
 
+Each token carries the current second of the system clock, also after the
+clock was set back. The microseconds are a number and not the time. After a
+backward step the numbers continue above those already used, so that a service
+does not take a token for a replay. There are a million numbers. Some would
+repeat after more tokens than that in one second, or after many backward steps
+under load. The
+`-cb-timeout` and `-password-pause` intervals follow the elapsed time.
+
 - Ensure `krb5.conf` is read-only and owned by root or the service account.
 - `KRB5_CONFIG` and `KRB5CCNAME` environment variables affect authentication
   behaviour.

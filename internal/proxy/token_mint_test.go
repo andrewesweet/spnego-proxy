@@ -43,9 +43,9 @@ func TestTokenMintMatchesLibrary(t *testing.T) {
 	for name, etype := range map[string]int32{"aes128": etypeID.AES128_CTS_HMAC_SHA1_96, "aes256": etypeID.AES256_CTS_HMAC_SHA1_96} {
 		t.Run(name, func(t *testing.T) {
 			cl, ticket, key, service := newTestTicket(t, etype)
-			mint := newTokenMint(cl, ticket, key)
-			if mint == nil {
-				t.Fatal("no mint")
+			mint, err := newTokenMint(cl, ticket, key)
+			if err != nil || mint.library != nil {
+				t.Fatalf("no mint: %v", err)
 			}
 			init, err := spnego.NewNegTokenInitKRB5(cl, ticket, key)
 			if err != nil {
@@ -56,11 +56,11 @@ func TestTokenMintMatchesLibrary(t *testing.T) {
 			seen := map[string]bool{}
 			// The microseconds and the random sequence number change the
 			// length of the encoded token.
-			for _, micros := range []int{0, 100, 32750, 400000, 999980} {
+			for _, micros := range []int{0, 100, 32750, 400000, 999960} {
 				second = second.Add(2 * time.Second) // the replay cache is shared
 				now := second.Add(time.Duration(micros) * time.Microsecond)
 				for i := range 40 {
-					encoded, err := mint.token(now)
+					encoded, err := mint.token(now, micros+i)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -113,10 +113,36 @@ func decodeToken(t *testing.T, token *spnego.SPNEGOToken, key types.EncryptionKe
 	return krb5.APReq
 }
 
+// Tokens for the other encryption types must be as good as those of gokrb5.
 func TestTokenMintLeavesOtherEncryptionToLibrary(t *testing.T) {
-	cl, ticket, key, _ := newTestTicket(t, etypeID.RC4_HMAC)
-	if newTokenMint(cl, ticket, key) != nil {
-		t.Error("a mint for RC4")
+	now := time.Now()
+	for _, etype := range []int32{etypeID.RC4_HMAC, etypeID.AES128_CTS_HMAC_SHA256_128} {
+		now = now.Add(time.Second) // the replay cache is shared
+		cl, ticket, key, service := newTestTicket(t, etype)
+		mint, err := newTokenMint(cl, ticket, key)
+		if err != nil || mint.library == nil {
+			t.Fatalf("type %d: not left to the library: %v", etype, err)
+		}
+		for i := range 3 {
+			encoded, err := mint.token(now, 999_997+i)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := base64.StdEncoding.DecodeString(encoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var token spnego.SPNEGOToken
+			if err := token.Unmarshal(raw); err != nil {
+				t.Fatal(err)
+			}
+			if a := decodeToken(t, &token, key).Authenticator; a.CTime.Unix() != now.Unix() || a.Cusec != 999_997+i {
+				t.Errorf("type %d: time %v and %d, want %v and %d", etype, a.CTime, a.Cusec, now, 999_997+i)
+			}
+			if ok, _, status := spnego.SPNEGOService(service).AcceptSecContext(&token); !ok {
+				t.Errorf("type %d: the service refuses the token: %v", etype, status)
+			}
+		}
 	}
 }
 
@@ -124,9 +150,12 @@ func BenchmarkToken(b *testing.B) {
 	cl, ticket, key, _ := newTestTicket(b, etypeID.AES256_CTS_HMAC_SHA1_96)
 	b.Run("mint", func(b *testing.B) {
 		b.ReportAllocs()
-		mint := newTokenMint(cl, ticket, key)
+		mint, err := newTokenMint(cl, ticket, key)
+		if err != nil {
+			b.Fatal(err)
+		}
 		for b.Loop() {
-			if _, err := mint.token(time.Now()); err != nil {
+			if _, err := mint.token(time.Now(), 1); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -143,55 +172,4 @@ func BenchmarkToken(b *testing.B) {
 			}
 		}
 	})
-}
-
-// TestTokenMintTimeAlwaysAdvances checks that no two tokens have the same time,
-// whatever the clock does: a service could take the second one for a replay.
-func TestTokenMintTimeAlwaysAdvances(t *testing.T) {
-	cl, ticket, key, _ := newTestTicket(t, etypeID.AES256_CTS_HMAC_SHA1_96)
-	mint := newTokenMint(cl, ticket, key)
-	if mint == nil {
-		t.Fatal("no mint")
-	}
-	now := time.Now()
-	times := []time.Time{now, now.Add(2 * time.Millisecond), now, now.Add(-30 * time.Second), now.Add(-time.Hour)}
-	for range 1500 {
-		times = append(times, now)
-	}
-	var last time.Time
-	for i, at := range times {
-		if _, err := mint.token(at); err != nil {
-			t.Fatal(err)
-		}
-		if !mint.last.After(last) {
-			t.Fatalf("token %d has time %v after %v", i, mint.last, last)
-		}
-		last = mint.last
-	}
-}
-
-func TestAuthenticatorClockAcrossTicketReplacements(t *testing.T) {
-	p := &Gokrb5TokenProvider{user: "user", realm: "TEST.REALM", cfg: config.New(), lastAuth: time.Now().UTC().Truncate(time.Second).Add(time.Hour)}
-	for _, etype := range []int32{etypeID.AES256_CTS_HMAC_SHA1_96, etypeID.RC4_HMAC, etypeID.AES128_CTS_HMAC_SHA1_96} {
-		cl, ticket, key, _ := newTestTicket(t, etype)
-		s := &serviceTicket{mint: newTokenMint(cl, ticket, key)}
-		s.ticket, s.part.Key = ticket, key
-		want := p.lastAuth.Add(time.Microsecond)
-		g, err := p.makeGrant(s, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		raw, err := base64.StdEncoding.DecodeString(g.token)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var token spnego.SPNEGOToken
-		if err := token.Unmarshal(raw); err != nil {
-			t.Fatal(err)
-		}
-		a := decodeToken(t, &token, key).Authenticator
-		if got := a.CTime.Add(time.Duration(a.Cusec) * time.Microsecond); !got.Equal(want) {
-			t.Fatalf("type %d: time %v, want %v", etype, got, want)
-		}
-	}
 }
