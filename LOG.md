@@ -660,3 +660,147 @@ limit. It now sends without an end, and passes with a delay of 100 ms.
 - **A test that opened one tunnel too many.** The watcher that gives memory back
   could start inside a `synctest` bubble and stop the run with a panic. It is off in
   the tests now, and has a test of its own.
+
+## Round four
+
+Work began at 21:06 UTC on 28 December, from the merged round three. Opus led and
+implemented the changes. DeepSeek had no part in it.
+
+### Repairs
+
+| Part | Added | Removed | Tests added |
+| --- | ---: | ---: | ---: |
+| The 2xx of a tunnel is no progress (TUNNEL-16) | 19 | 8 | 62 |
+| Pages of the program file stay after a burst | 1 | 68 | -55 |
+| A TLS key update leaves the idle clock alone (test only) | 0 | 0 | 70 |
+
+- **2xx.** If the client's receive buffer is full, the proxy writes a part of the
+  2xx late. That counted as a byte of the tunnel. Both paths now know which octets
+  are the 2xx. Two cases failed before.
+- **Page release.** The control group shows 0 bytes of file pages with and without
+  it, so it is gone.
+- **p99 of S1.** The orchestrator raced round three against round two again, and
+  once without each of five suspects. The loss did not come back, 1.003 [0.891, 1.032]
+  over 24 blocks, and no step explains it. No change had to go.
+- **TLS and the idle clock.** Tests now cover the end of either side, a late
+  session ticket and a key update.
+
+### Ideas
+
+The counts before any code, on one core of the VPS:
+
+| Cost in S1max | Share of the CPU |
+| --- | ---: |
+| Scheduler | 5 % |
+| Go's layers for connections and buffers | about 3 % |
+| 0.62 reads for each request that find nothing | about 2 % |
+| One look at the upstream connection for each request | 2 % |
+| Reading the clock | 2 % |
+
+With a delay of 500 µs to the upstream, finding work took 17 % of the CPU, 14 % of
+it in Go's poller.
+
+| Idea | Added | Removed | New `unsafe` calls |
+| --- | ---: | ---: | ---: |
+| Plain requests in the event loop, with the repairs after the review | 502 | 15 | 0 |
+
+No FFI, C or new dependency. The VPS is noisy, so these figures only show the
+direction. They are medians with the lowest and highest block, without and with
+the idea:
+
+| Metric | Blocks | Without | With |
+| --- | ---: | --- | --- |
+| S1max, CPU for 1,000 requests, ms | 5 | 15.2 [14.6, 16.9] | 12.6 [12.2, 13.8] |
+| S1max, requests a second | 5 | 65,800 [58,800, 68,400] | 79,300 [72,200, 81,300] |
+| S1 with a delay of 500 µs, CPU for 1,000 requests, ms | 4 | 22.3 [20.9, 25.4] | 20.8 [19.3, 21.6] |
+| S1 without it | 4 | 23.1 [22.2, 26.7] | 20.9 [18.7, 24.3] |
+| S1 on two cores | 3 | 25.3 [19.6, 29.1] | 25.9 [25.5, 26.3] |
+| S2, CPU for a tunnel, ms | 5 | 0.158 [0.152, 0.167] | 0.163 [0.139, 0.183] |
+| S5, active control group, MiB | 1 | 2.88 | 2.88 |
+
+S2 and S5 do not pass through the new code, and S5 ran in the short form with few
+tunnels. S1 on two cores shows nothing in these blocks. The p99 of S1 moved both
+ways, 3.4 to 4.1 ms with the delay and 2.0 to 1.4 ms without, over blocks that
+differ by more than that. Only the laptop can judge it.
+
+- **How plain requests get into the loop.** A client starts in the general path.
+  After four plain requests in a row its two sockets move to an event loop. The
+  loop knows a request that has arrived whole and an answer with a plain head and
+  a short body of known length. Everything else goes back to a goroutine with
+  every byte that the loop has read, and the general path goes on from there. So
+  HEAD, CONNECT, chunked bodies, uploads in parts, pipelined requests, interim
+  answers, 204, 304, 407, long answers, failures and passed limits have one
+  implementation, as before.
+- **What it costs.** A move costs about as much as one request. Each move back
+  doubles the number of plain requests before the next one, up to 4,096, unless
+  the loop has served sixteen. A client of an upstream proxy with TLS never moves.
+- **A client that waits in the loop** has no goroutine and no buffers.
+- **How it is checked.** `TestLoopRelayMatchesGeneralPath` runs the same requests
+  and answers through both paths: 49 written scripts, a request and an answer cut at
+  every octet, and 60 random mixes. It compares the octets that the client and the
+  server get, the log lines and the state of the breaker.
+  `TestLoopRelayClocks` has a case for `-read-timeout`, `-response-timeout` before
+  and in the middle of an answer, and both steps of a shutdown, each on both paths.
+  The whole suite also passed with a build in which every client moves after its
+  first request, and that build passed `lab conform`.
+- **What the checks found.** The general path could skip bytes at the start of a
+  long answer that the loop had read already. The build that moves early found it
+  before the first commit. An old fault came up too: if the upstream proxy reset the
+  connection in place of an answer, the log said `EOF` on the short way, because a
+  socket tells a reset only once. It now says `connection reset by peer` on both.
+- **The look at the upstream connection stays.** It is 2.6 % of S1max now. The
+  loop would hear of an early end by itself, but one batch of events later. That
+  is below the rule and would let more requests meet a dead connection.
+- **Fewer wake-ups between two loops, for S4 on two cores.** A trial cut the
+  switches between threads from about 28,000 to 11,600 in a row. The CPU stayed
+  level, 0.1155 and 0.1159 s/GiB. Dropped.
+- **Empty the buffer pools after a burst.** It saved 0.14 to 0.28 MiB of about 9.1
+  in S5, 2 %. Dropped.
+- **Kernel memory in S5.** 6.0 MiB with 1,000 tunnels, about 3 KiB for each
+  socket. Nothing in the program changes that.
+
+### Answers to the shared ideas
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| One lazy timer for a connection | Had it | `directConn` keeps the limit itself and moves the timer only when it fires too early. In the loop one timer serves all clients |
+| No two-way exchange for a request without a body | Had it | An upload starts only if a part of the body is missing (`relayFast`) |
+| One pass that finds the lines of a usual head | No gain expected | Parsing and rewriting take 4 % of the CPU of S1max, so the best case is below the rule |
+| Build with a profile | Tried without a gain | Raced in round three at 1.012 [0.980, 1.021] |
+| A runtime for each thread | Not practical | Go has one scheduler. The event loops are one for each processor already |
+| The poller reports changes and not states | Had it | `EPOLLET` in the event loop and in Go's own poller |
+| A busy loop finishes requests in groups of 16 | Not taken | The loop takes up to 128 events for each wait and serves each at once. Blood saw no gain |
+| Keep only spare buffers that take a whole read | Had it | A loop has one buffer of 32 KiB for all its clients |
+| Look at the next connections before their turn | Not taken | No gain in S7 for Blood |
+| The start of a body leaves with the head, and splicing begins at once | Had it | `sendFastRequest` and `finishFastResponse` do both |
+| Pipes of 1 MiB for tunnels | Had it | Round two |
+| Resting tunnels in a table without a task or a timer | Had it | An open tunnel has no goroutine and no timer, and a record of 320 bytes |
+| The memory of a burst goes back | Had it | Round two. Emptying the pools as well saved 2 %, see above |
+| A small task for each open tunnel | Had it | There is none |
+| Go's four steps | Had it | Without the page release now |
+| Set-up and accept in the event loop, closing log lines in one place | Had it | Go's own ideas of round three |
+| Tokens from fixed parts | Had it | Round three |
+| Fewer system calls at the start and the end of a tunnel | Had it | 13 `nanosleep`, 5 `futex` and 6 `epoll_ctl` for each tunnel became 3, 1.3 and 2.2 in round three |
+| Last ACK with the first data | Had it | Round three |
+
+### Repairs after the review
+
+One review by Astra, limited to the code of this round, found four faults and
+three weak tests. All faults were in the new loop for requests. Each now has a test
+that failed before.
+
+| Fault | Seen by |
+| --- | --- |
+| The upstream socket took only a part of a request, and the goroutine wrote the rest before it looked for an answer. A server that refused early and read no more left the client waiting | uploads of up to 32 KiB that arrive in one piece |
+| A shutdown in the middle of an answer passed over the client, which then waited for its next request until the drain limit | users who stop the proxy |
+| The first idle limit after the move ran twice, because a quiet loop took the client in only when that limit woke it | `-read-timeout` |
+| A head of more than 4 KiB in an answer came out with its fields in another order | nobody by meaning, but the paths have to agree |
+
+- **Weak tests.** The test for short writes never had one. Now the peers have small
+  buffers, and the tests wait until the loop has given the client back, which only a
+  short write can cause. The clock tests allowed four times the limit, and two of the
+  shutdown cases trusted a pause. The key update test needs AES in hardware and
+  is skipped without it.
+- **Why the comparison had not found them.** It had no limits of this kind, no
+  small buffers and no head of that size in an answer. The three sizes around 4 KiB
+  are in it now.
