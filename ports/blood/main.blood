@@ -77,7 +77,7 @@ fn run(opts: Options)
         },
     }
     announce(opts, config)
-    serve(Hub.new(move config, move listener, move boxes), move guard, opts, signals)
+    serve(Hub.new(move config, move listener, move boxes, move guard), opts, signals)
     signals.close() ?? ()
 }
 
@@ -88,23 +88,21 @@ fn announce(opts: Options, config: Config) needs { Log } {
 }
 
 /// Runs the tasks of the proxy until they have all ended.
-fn serve(move hub: Hub, move guard: Guard, opts: Options, signals: std.sys.SignalWatcher)
+fn serve(move hub: Hub, opts: Options, signals: std.sys.SignalWatcher)
     needs { std.sys.Host, std.os.Libc, Krb5, Sockets, OpenSsl, Log, std.tasks.Tasks } {
     let principal = "${opts.user}@${opts.realm}"
     let spn = service_name(opts)
-    // A task may only borrow from this one, so the lock is how it gets to write.
-    let desk = std.sync.Mutex.new(move guard)
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         tasks.push_linear(fork {
-            provide { Kdc.Mit(principal, spn) } { desk.with { mut g => token_task(hub, mut g) } }
+            provide { Kdc.Mit(principal, spn) } { token_task(hub) }
         })
         tasks.push_linear(fork { name_task(hub, hub.upstream_names) })
         for _ in 0..NAME_TASKS {
             tasks.push_linear(fork { name_task(hub, hub.names) })
         }
         for id in 0..hub.lanes {
-            tasks.push_linear(fork { run_lane(hub, id) })
+            tasks.push_linear(fork { provide { Kdc.Mit(principal, spn) } { run_lane(hub, id) } })
         }
         while (std.sys.Signals.wait(signals, .None) ?? .None) is .None {}
         Log.event(.Info, "shutting down, draining connections...", [])
@@ -134,7 +132,6 @@ fn serve(move hub: Hub, move guard: Guard, opts: Options, signals: std.sys.Signa
         }
         tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
-    let _ = std.sync.Mutex.into_inner(move desk)
     Hub.free(move hub)
 }
 

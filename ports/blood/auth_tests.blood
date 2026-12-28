@@ -318,15 +318,14 @@ fn burst(n: u64, move g: Guard) -> Vec<Result<str, TokenError>>
         free_boxes(move boxes)
         fail std.sys.IoError { kind, path }
     } }
-    let desk = std.sync.Mutex.new(move g)
     let config = Config { upstream: "", pseudonym: "", connect_ports: [], allowed: AllowList { blocks: [] }, noproxy: NoProxy.parse("") }
-    let hub = Hub.new(move config, std.os.from_raw(-1), move boxes)
+    let hub = Hub.new(move config, std.os.from_raw(-1), move boxes, move g)
     let results: Vec<Result<str, TokenError>> = []
     scope {
         std.tasks.for_n_unordered(n, n, { i =>
             let _ = hub.tokens.send(.Ask(TokenAsk { lane: 0, slot: i, serial: 0 }))
         })
-        let auth = fork { desk.with { mut held => token_task(hub, mut held) } }
+        let auth = fork { token_task(hub) }
         while results.len() < n {
             match hub.boxes[0].letters.recv_timeout(10 * SECOND) {
                 .Ok(.Token { result, joined, .. }) => {
@@ -339,9 +338,27 @@ fn burst(n: u64, move g: Guard) -> Vec<Result<str, TokenError>>
         hub.dismiss()
         std.tasks.Task.join_ok(move auth)
     }
-    let _ = std.sync.Mutex.into_inner(move desk)
     Hub.free(move hub)
     results
+}
+
+test "a loop gets a token only from a good ticket that needs no refresh" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Kdc.Scripted, Log.Live(false) } {
+        let g = guard_of("", 1)
+        assert g.at_once() is .None
+        assert KdcScript.seen().logins == 0
+        assert (try g.token()).is_ok()
+        assert g.at_once() is .Some(t) && !t.token.is_empty() && t.generation == g.generation
+        // The refresh is admitted by the authentication task alone.
+        g.source.refresh_at = std.sys.Clock.wall().ns
+        assert g.at_once() is .None
+        // While one runs, the ticket still serves.
+        g.busy = true
+        assert g.at_once() is .Some(_)
+        std.sys.Clock.Test.advance(seconds(7 * KDC_HOUR))
+        assert g.at_once() is .None
+        assert KdcScript.seen().logins == 1
+    }
 }
 
 test "ten callers join one delayed failure" {

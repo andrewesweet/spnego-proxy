@@ -585,6 +585,13 @@ static int ap_req(ticket *t, krb5_data *req) {
     return rc;
 }
 
+/* How much space a token for this ticket needs at most. All of the rest,
+ * the authenticator above all, stays far below 1024 bytes. */
+size_t proxy_krb_room(uint64_t handle) {
+    ticket *t = (ticket *)(uintptr_t)handle;
+    return t->creds ? t->creds->ticket.length + 1024 : 0;
+}
+
 /* Blood chooses the time of the authenticator. It lies between first and
  * last in Unix microseconds. */
 int64_t proxy_krb_token(uint64_t handle, int64_t first, int64_t *last,
