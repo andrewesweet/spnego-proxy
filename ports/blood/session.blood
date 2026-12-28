@@ -73,6 +73,8 @@ pub struct Wire {
     /// before they are gone. Only a tunnel keeps some from one event to the next.
     pub piped: u64 = 0
     pub pipe: Option<Pipe> = .None
+    /// The socket took only a part of what the pipe holds, and has shown no room since.
+    pub full: bool = false
     /// Since when the peer has taken nothing of what a tunnel holds for it, or NEVER.
     stuck_since: u64 = NEVER
 }

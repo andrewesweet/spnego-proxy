@@ -611,7 +611,7 @@ test "a lane that cannot splice lends no pipe even with a spare" {
 }
 
 test "the loops share the large pipes and never have more of them" {
-    for (lanes, all) in [(1u64, 16u64), (2, 32), (3, 48), (5, 48), (48, 48), (64, 48), (500, 48)] {
+    for (lanes, all) in [(1u64, 32u64), (2, 48), (3, 48), (5, 48), (48, 48), (64, 48), (500, 48)] {
         let sum: u64 = 0
         for id in 0..lanes { sum += large_pipes(id, lanes) }
         assert sum == all
@@ -671,7 +671,10 @@ test "one transfer through a pipe fills the bound and never passes it" {
             to.tx.resize(waiting, 'y')
             let pipes = Pipes { empty: [], open: 0 }
             let ends = pipes.lend() ?? Pipe { out: -1, into: -1 }
+            // A mark from the pipe before must not hold this one up.
+            to.full = true
             to.piped = pipes.fill(mut from, mut to, ends, std.u64.MAX, bound)
+            assert !to.full
             assert to.piped > 0 && to.waiting() <= bound
             // A user with many pipes gets small ones from the kernel.
             let granted = std.num.min(Sockets.control(ends.into, F_GETPIPE_SZ, 0).to_u64(), bound - waiting)
@@ -1225,6 +1228,8 @@ test "a busy loop gives half of a flood to one that sleeps" {
         p.flood(5, true)
         p.flood(8, false)
         assert p.one.pipes.open > p.one.pipes.empty.len()
+        // Each of them waits for the poller to report room.
+        for s in p.one.slots { assert s.session.server.full && s.session.server.piped > 0 }
         p.one.share(p.hub, 101 * LOOK, 100 * LOOK)
         assert p.one.live == 2 && p.hub.expects_tunnels(1)
         assert !p.one.load.counting && p.one.load.flows.is_empty()

@@ -476,7 +476,7 @@ const PIPES: u64 = 64
 /// because Linux lets all pipes of one user take 64 MiB together, and makes new
 /// ones tiny after that. So the loops of the process share this many.
 const LARGE_PIPES: u64 = 48
-const LARGE_PIPES_EACH: u64 = 16
+const LARGE_PIPES_EACH: u64 = 32
 /// Moving less than this at once costs more than copying it.
 const WORTH_A_PIPE: u64 = 16384
 /// Empty pipes beyond this are closed, so that they do not use up descriptors.
@@ -548,6 +548,8 @@ fn close_pipe(ends: Pipe) needs { std.sys.Net } {
 /// `to`. Answers how many bytes went in.
 fn Pipes.fill(mut p: Pipes, mut from: Wire, mut to: Wire, ends: Pipe, most: u64, bound: u64) -> u64 needs { Sockets } {
     to.pipe = .Some(ends)
+    // All before this has gone out, so an old mark says nothing any more.
+    to.full = false
     let n = Sockets.splice(from.fd, 0, ends.into, 0, std.num.min(most, bound - to.waiting()), SPLICE_FLAGS) catch {
         std.os.Errno { code } => {
             // The pipe is empty, so it is the socket that has nothing.
@@ -980,13 +982,16 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     if i >= l.slots.len() || !l.slots[i].live { return }
     let can_read = ev.readable || ev.hangup || ev.error
     l.slots[i].session.touch(now)
+    let has_room = ev.writable || ev.hangup || ev.error
     if serial == l.slots[i].session.client.serial {
+        if has_room { l.slots[i].session.client.full = false }
         if ev.error { l.slots[i].session.client.broken = true }
         if can_read { l.slots[i].session.client.nagged = !l.slots[i].session.reads_client() }
         if can_read && l.slots[i].session.reads_client() {
             if l.read_client(i) && l.slots[i].session.phase is .Tunnel { l.slots[i].session.progress(now) }
         }
     } else if serial == l.slots[i].session.server.serial {
+        if has_room { l.slots[i].session.server.full = false }
         if l.slots[i].session.is_late() { return }
         if ev.error && l.slots[i].session.phase is .Tunnel { l.slots[i].session.server.broken = true }
         if can_read { l.slots[i].session.server.nagged = !l.slots[i].session.reads_server() }
@@ -1637,26 +1642,25 @@ fn unpipe(mut w: Wire) -> bool needs { Sockets } {
 }
 
 /// Sends what the pipe holds, as far as the socket takes it. Answers whether
-/// anything changed.
+/// anything changed. A rest means that the socket is full, and then the poller
+/// watches for room, so there is no other try before it has found some.
 fn drain_pipe(mut w: Wire) -> bool needs { Sockets } {
     let .Some(ends) = w.pipe else { return false }
-    let moved = false
-    while w.piped > 0 {
-        let n = Sockets.splice(ends.out, 0, w.fd, 0, w.piped, SPLICE_FLAGS) catch {
-            std.os.Errno { code } => {
-                if code != EAGAIN {
-                    w.give_up()
-                    moved = true
-                }
-                break
-            },
-        }
-        if n == 0 { break }
-        w.piped -= n.to_u64()
-        w.passed += n.to_u64()
-        moved = true
+    if w.full { return false }
+    let n = Sockets.splice(ends.out, 0, w.fd, 0, w.piped, SPLICE_FLAGS) catch {
+        std.os.Errno { code } => {
+            if code == EAGAIN {
+                w.full = true
+                return false
+            }
+            w.give_up()
+            return true
+        },
     }
-    moved
+    w.piped -= n.to_u64()
+    w.passed += n.to_u64()
+    w.full = w.piped > 0
+    n > 0
 }
 
 fn close_wire(move w: Wire) needs { std.sys.Net, OpenSsl } {
