@@ -264,6 +264,7 @@ client recognise an interrupted refusal.
 
 The proxy reads the answer while a request body is on its way. If the
 server refuses the body with a 4xx or 5xx, the proxy stops the upload and
+tells the server that no more will come. It relays the whole refusal and
 closes the server connection. The client gets the refusal with
 `Connection: close` and up to five seconds to end its upload. A 2xx or 3xx
 is relayed beside the upload, and both connections stay usable if the

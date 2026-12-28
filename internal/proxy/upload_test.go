@@ -131,6 +131,81 @@ func TestUploadStopsAtAnEarlyError(t *testing.T) {
 	})
 }
 
+// A server may refuse an upload and still read the request to its end before it
+// sends the rest of its answer. The proxy has stopped the upload, so it must end
+// the request too. Otherwise all three wait for each other.
+func TestUploadRefusedByAServerThatReadsOn(t *testing.T) {
+	const size, limit = 16 << 20, 3 * time.Second
+	for _, stalls := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stalls=%t", stalls), func(t *testing.T) {
+			serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
+				if !stalls {
+					time.Sleep(500 * time.Millisecond) // the proxy's writer blocks by then
+				}
+				_, _ = io.WriteString(conn, "HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\n\r\nref")
+				_, _ = io.Copy(io.Discard, br)
+				_, _ = io.WriteString(conn, "used")
+				return false
+			}
+			forEachUpload(t, 0, serve, func(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
+				t.Parallel()
+				writePostHead(t, client, host, size)
+				start, sent := time.Now(), make(chan struct{})
+				go func() {
+					defer close(sent)
+					if stalls {
+						_, _ = client.Write(make([]byte, 8<<10))
+					} else {
+						_, _ = client.Write(make([]byte, size))
+					}
+				}()
+				_ = client.SetReadDeadline(start.Add(limit))
+				resp, err := http.ReadResponse(br, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = resp.Body.Close() }()
+				if body, err := io.ReadAll(resp.Body); resp.StatusCode != 413 || string(body) != "refused" || err != nil {
+					t.Errorf("after %v: status %d, body %q, %v", time.Since(start), resp.StatusCode, body, err)
+				}
+				_ = client.Close()
+				<-sent
+			})
+		})
+	}
+}
+
+// fullConn takes nothing more until the deadline, like a full socket.
+type fullConn struct {
+	net.Conn
+	ended chan struct{}
+}
+
+func (c fullConn) CloseWrite() error { close(c.ended); return nil }
+
+// The end of a stopped request must not hold up the answer. With TLS it is an
+// alert, and a server that reads nothing may leave no room for one. Then the
+// transport ends without it.
+func TestUploadRefusedWithoutRoomForAnAlert(t *testing.T) {
+	_, _, peer, _ := newTunnelTestConnections(t, "tls")
+	stuck, far := net.Pipe() // nobody reads it
+	defer func() { _, _ = stuck.Close(), far.Close() }()
+	ended := make(chan struct{})
+	transport := peer.(*upstreamTLSConn).transport
+	transport.Conn = fullConn{stuck, ended}
+	u := &upload{server: newResponseConn(peer, 0)}
+	start := time.Now()
+	u.endRequest()
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("the answer waited %v for the alert", took)
+	}
+	select {
+	case <-ended:
+	case <-time.After(rawIOTimeout + lingerTimeout):
+		t.Error("the server never learns that the request has ended")
+	}
+}
+
 // A server may answer with success before it has read the body, and may need
 // its answer read to read on. An echo of a body larger than all the socket
 // buffers shows both. The connections stay usable.
