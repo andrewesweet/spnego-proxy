@@ -271,6 +271,13 @@ type tunnel struct {
 	tlsReply                 chan struct{}
 	clientEndSent            atomic.Bool
 	loop                     loopTunnel
+	place                    sessionSlots // where the tunnel holds a place until release
+}
+
+// release gives back the place of the tunnel. The sockets are closed by then.
+func (t *tunnel) release() {
+	t.place.release()
+	t.place = nil
 }
 
 // tunnelHalf is one direction of a tunnel. It lives in the tunnel and not on a
@@ -312,6 +319,7 @@ func (t *tunnel) run() {
 func (t *tunnel) serveAlone(done func()) {
 	t.coordinate()
 	t.logClosed()
+	t.release()
 	done()
 }
 

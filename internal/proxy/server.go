@@ -133,9 +133,9 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 				// this one's goes back. wg cannot reach zero in between.
 				wg.Add(1)
 				tunnelMemory.changed()
+				t.place = slots
 				done := func() {
 					tunnelMemory.changed()
-					slots.release()
 					tunnels.RUnlock()
 					wg.Done()
 				}

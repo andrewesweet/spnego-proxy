@@ -114,12 +114,14 @@ const (
 
 var tunnelLoops struct {
 	once sync.Once
+	log  *closingLog
 	all  []*tunnelLoop
 	next atomic.Uint32
 }
 
 // startTunnelLoops makes a loop for each processor that Go may use.
 func startTunnelLoops() {
+	tunnelLoops.log = newClosingLog()
 	for range runtime.GOMAXPROCS(0) {
 		l, err := newTunnelLoop()
 		if err != nil {
@@ -567,10 +569,7 @@ func (l *tunnelLoop) leave(t *tunnel) {
 	l.slots[t.loop.slot] = nil
 	l.free = append(l.free, t.loop.slot)
 	l.mu.Unlock()
-	go func() {
-		t.logClosed()
-		t.loop.done()
-	}()
+	tunnelLoops.log.add(t)
 }
 
 // pump moves bytes in one direction until a socket has nothing more to give or
