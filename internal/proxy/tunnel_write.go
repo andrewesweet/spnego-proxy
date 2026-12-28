@@ -27,7 +27,7 @@ type tunnelConn struct {
 // keepRecords makes the TLS connection above survive a write that is stopped. TLS
 // cannot go on after half a record. So the connection takes the whole record and
 // sendKept passes the rest on later. The caller sets a write deadline in the past
-// after this and lets TLS write no more than what it has begun.
+// after this. The TLS connection then begins no other record but an alert.
 func (c *tunnelConn) keepRecords() { c.keeps.Store(true) }
 
 func (c *tunnelConn) hasKept() bool {
@@ -186,6 +186,30 @@ func (c *tunnelConn) CloseWrite() error {
 type upstreamTLSConn struct {
 	*tls.Conn
 	transport *tunnelConn
+}
+
+// tlsRecordSize is the most that one TLS record holds.
+const tlsRecordSize = 16 << 10
+
+// wholeRecords returns a TLS client that puts each write of up to tlsRecordSize
+// into one record. By default the first records are smaller.
+func wholeRecords(transport *tunnelConn, cfg *tls.Config) *tls.Conn {
+	cfg.DynamicRecordSizingDisabled = true
+	return tls.Client(transport, cfg)
+}
+
+// Write gives TLS the bytes for one record at a time, so that it begins no other
+// one after keepRecords.
+func (c *upstreamTLSConn) Write(p []byte) (int, error) {
+	for total := 0; ; {
+		if c.transport.keeps.Load() {
+			return total, errUploadStopped
+		}
+		n, err := c.Conn.Write(p[total:min(total+tlsRecordSize, len(p))])
+		if total += n; err != nil || total == len(p) {
+			return total, err
+		}
+	}
 }
 
 // CloseWrite half-closes the TLS connection. The close_notify alert is sent

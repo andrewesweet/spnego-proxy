@@ -276,7 +276,7 @@ func TestUploadRefusedWithoutRoomForAnAlert(t *testing.T) {
 	}
 	tc.transport.keepRecords()
 	_ = peer.SetWriteDeadline(time.Now())
-	if err := <-written; err != nil || !tc.transport.hasKept() {
+	if err := <-written; err != errUploadStopped || !tc.transport.hasKept() { //nolint:errorlint // it is not wrapped
 		t.Fatalf("the stopped write gave %v", err)
 	}
 	_ = peer.SetWriteDeadline(time.Time{})
@@ -288,7 +288,8 @@ func TestUploadRefusedWithoutRoomForAnAlert(t *testing.T) {
 	}
 	time.Sleep(20 * time.Millisecond)
 	go func() { _, _ = io.Copy(socket, far) }()
-	if n, err := io.Copy(io.Discard, upstream); n != 32<<10 || err != nil {
+	// The record that had begun, and nothing of the next one.
+	if n, err := io.Copy(io.Discard, upstream); n != tlsRecordSize || err != nil {
 		t.Errorf("the server read %d octets and then %v", n, err)
 	}
 }
