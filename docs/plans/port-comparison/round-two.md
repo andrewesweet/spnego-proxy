@@ -77,10 +77,11 @@ timing on the VPS is not steady enough: identical binaries differed by 11 to 19 
    is no evidence.
 2. **Prepare one batch.** One commit per idea, each on top of the reference commit. An idea that needs
    another one stands on top of it. Every idea passes the port's own tests and `lab conform`.
-3. **Hand over the batch.** Build the reference and every idea with the settings of the contestant file.
-   Put them in one directory with `SHA256SUMS` and a table: name, commit, what it is compared with, the
-   technique, the metric it should move and by how much, and the counts that suggest it. Shared ideas that you
-   want to measure go in the same table, marked as shared. End your turn with the path.
+3. **Hand over the batch.** Push every idea as a branch `compete/<language>-r2-<name>`, and end your turn
+   with a table: name, commit, what it is compared with, the technique, the metric it should move and by how
+   much, and the counts that suggest it. Shared ideas that you want to measure go in the same table, marked as
+   shared. The orchestrator builds the reference and every idea on the laptop from these commits, with one
+   toolchain and the settings of the contestant file. A binary from the VPS may need other system libraries.
 4. **The orchestrator races the batch on the laptop.** Six paired blocks of S1, S1max, S2, S3, S4 and S5 on
    one core, and other scenarios if the table names them. You get every comparison back, unedited. A started
    batch uses up one of the eight for each idea of your own. Fewer than eight may stay for a second and last
@@ -88,6 +89,40 @@ timing on the VPS is not steady enough: identical binaries differed by 11 to 19 
 5. **Combine the ideas that pass** rule 3 of optimise.md, run every check again and open the pull request with the
    table of all ideas and your answer to every shared idea. The combination has not been timed until then.
    The race for the round judges it.
+
+### State at the start, 28 December 2026
+
+All three proxies meet contract v2.3.6. The references are Go `2c84a63`, Rust `2701969` and Blood `3df07db`.
+Merge the head of `lab/port-comparison` first: it holds all three, the newest lab and this text.
+
+- **S3 and S4 are at version 2.** The old load generator worked at 88 to 97 % of its CPUs and hid differences
+  between proxies. The new one stays at or below 68 %, and the proxy uses 98 to 99 % of its
+  core. S3 and S4 figures from round one cannot be compared with new ones.
+- **First figures of the references** on the laptop, one core, medians of three runs, not a race. Go is
+  `aaf3116` here, before its last repair of the breaker:
+
+  | Metric | Go | Rust | Blood |
+  | --- | ---: | ---: | ---: |
+  | S3 CPU, s/GiB, download | 0.090 to 0.094 | 0.129 to 0.130 | 0.129 to 0.130 |
+  | S3 CPU, s/GiB, upload | 0.093 | 0.132 to 0.133 | 0.134 to 0.142 |
+  | S4 CPU, s/GiB | 0.081 | 0.117 | 0.110 |
+  | S4 throughput, GiB/s | 12.05 | 8.46 | 8.98 |
+  | S1max, requests/s | 103,000 | 103,000 | 125,000 |
+
+- **What the rules of part A cost**, up to v2.3.4, six blocks against the end of round one:
+
+  | Metric | Go | Rust | Blood |
+  | --- | ---: | ---: | ---: |
+  | Memory with 1,600 tunnels, MiB | 23.1 to 30.6 | 8.2 to 11.6 | 4.4 to 4.4 |
+  | CPU for each new tunnel | +24 % | +7 % | +7 % |
+  | S1max | equal | -4 % | -2 % |
+
+- **Compiler versions stay frozen**, as the plan says: Go 1.27.5, Rust 1.101.0, Blood 0.0.23. Blood 0.0.25 is now the
+  default on the VPS and refuses a package that names 0.0.23. `~/.local/share/spnego-lab/env` sets
+  `BLOOD_TOOLCHAIN=0.0.23` there, so load that file before any Blood command.
+- **Blood measures B4 and B7 again**, the two ideas of round one that failed on a p99 that may have been noise:
+  the event loop with the fewest connections, and the token made in the event loop. They count as shared ideas
+  and need no profile.
 
 The reference is the merged commit that passes the newest contract. Name the headline metrics of the round
 in the pull request, before the race.
