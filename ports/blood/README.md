@@ -10,6 +10,24 @@ headers and libraries. From this directory run `blood build proxy.main -o proxy`
 then `./proxy -help`. Run the port tests with `blood test`. The lab runs
 additional process checks with Python 3 and a disposable MIT KDC.
 
+### Release build with a profile
+
+The release build of the lab adds `--pgo use=proxy.profdata`. The profile tells
+the compiler which code runs often. It changes speed and size, never what the
+proxy does, and a build without it is complete. Leave `BLOOD_CC` unset: with
+it, Blood 0.0.23 ignores `--pgo` and says nothing.
+
+`tools/profile.sh` takes the profile. It builds a proxy that counts, runs the
+lab's scenarios S1max, S2, S3 and S4 on it for about four seconds each, and
+merges the counts. The script names what it needs. Two runs never give the same
+file, because each counts what its machine managed in that time. The compiler
+uses the proportions, and those stay about the same.
+
+Take the profile again after every change of the code, and commit it last.
+Nothing breaks if you don't. The compiler finds the functions that changed, warns
+with `stale fn(s)` and their names, and builds them without a profile. So the
+gain shrinks with each change, and the warning is the only sign of it.
+
 ## Authentication
 
 This port uses password mode. `-user`, `-realm` and `-config` are required.
@@ -144,7 +162,7 @@ A negative duration fails start-up with status 1. This covers `-dial-timeout`,
 | D | `-drain-timeout`, default `30s` | Time from SIGINT or SIGTERM to process exit. `0` exits at the signal. |
 | K | `-max-conns`, default `512` | Client connections served at once. Zero or less is no limit. |
 | S | `-tunnel-setup-timeout`, default `10m` | Admission of a valid CONNECT to its outcome. Zero disables it. |
-| R | `-response-timeout`, default `5m` | Wait for the next response byte. Zero disables it. |
+| R | `-response-timeout`, default `5m` | Wait for the next response byte. The time in which the kernel still sends the request does not count, but bytes in the server's own receive buffer are sent. The limit does not run while the proxy itself still holds a part of the request. Once the kernel holds the rest, a server that reads nothing is given up after twice this time at most. Zero disables it. |
 | T | `-idle-timeout`, default `5m` | Shared tunnel silence clock and each direction's blocked-write clock. Zero disables it. |
 | B | `524288` bytes | Bytes held for one direction of one exchange, including refusal data and excluding header sections. Fixed before the exchange starts. |
 | F | `5s` | Final drain, and a client that takes nothing of a refusal. Fixed, no flag. |
@@ -154,6 +172,14 @@ A negative duration fails start-up with status 1. This covers `-dial-timeout`,
 | L | `30s` | Longest Kerberos attempt. Fixed, no flag. |
 | M | `-password-tries`, default `4` | Unaccepted proof sendings before a pause. Zero switches it off. |
 | Z | `-password-pause`, default `17m` | Pause after M unaccepted proof sendings. |
+
+A server that answers an upload with a 4xx or 5xx gets no more of it. Some servers
+go on with their answer only after the end of the request. So once the answer has
+paused for 5 s, or for half of R if that is shorter, the proxy ends its side of
+the connection and goes on reading the answer. An answer with neither
+Content-Length nor chunked coding gets no such early end, because a server that
+drops the rest there would leave a cut text that looks complete. That exchange
+waits for the server, and R limits it.
 
 The request head budget is 1 MiB (`1048576` octets) from the first request-line
 octet through the final CRLF. An otherwise valid head up to that limit is
@@ -197,8 +223,7 @@ With T disabled, a silent tunnel can remain until D. Time spent waiting for a
 client place is covered by W, not by R, S or T.
 
 B is 512 KiB per direction of one exchange. The proxy stops reading at
-256 KiB pending. The bound allows for one last transfer of up to 256 KiB
-through a pipe. Header sections do not count. The bound is independent of
+256 KiB pending. One last transfer through a pipe may fill the rest of B. Header sections do not count. The bound is independent of
 traffic and duration.
 
 F applies to a final drain after a cut or refusal and to a client that takes

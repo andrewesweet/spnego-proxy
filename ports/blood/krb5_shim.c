@@ -30,6 +30,8 @@ typedef struct {
     int proving;
     krb5_data reply;
     krb5_creds *creds;
+    /* How much space a token for this ticket needs at most. */
+    size_t room;
 } ticket;
 
 static uint64_t now_ns(void) {
@@ -493,6 +495,9 @@ static int ap_req(ticket *t, krb5_data *req);
  * AP-REQ. TOKEN_ROOM is the same in krb5.blood. */
 #define TOKEN_ROOM 65536
 #define TOKEN_WRAP 96
+/* Tokens for one ticket differ by a few bytes: DER shortens the numbers in the
+ * authenticator, and a cipher may pad it. */
+#define TOKEN_SPREAD 256
 
 /* The cache holds just the TGT. A different context owns the service
  * ticket, so the token task can use it while this task gets another. */
@@ -526,6 +531,7 @@ int32_t proxy_krb_service(uint64_t handle, const char *spn, uint64_t budget,
     krb5_data trial = {0};
     if (!rc) rc = ap_req(s, &trial);
     if (!rc && trial.length > TOKEN_ROOM - TOKEN_WRAP) rc = KRB5KRB_ERR_FIELD_TOOLONG;
+    if (!rc) s->room = trial.length + TOKEN_WRAP + TOKEN_SPREAD;
     if (s) krb5_free_data_contents(s->ctx, &trial);
     free(t->discovered);
     t->discovered = NULL;
@@ -584,6 +590,8 @@ static int ap_req(ticket *t, krb5_data *req) {
     if (auth) krb5_auth_con_free(t->ctx, auth);
     return rc;
 }
+
+size_t proxy_krb_room(uint64_t handle) { return ((ticket *)(uintptr_t)handle)->room; }
 
 /* Blood chooses the time of the authenticator. It lies between first and
  * last in Unix microseconds. */

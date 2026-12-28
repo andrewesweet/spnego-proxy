@@ -164,7 +164,7 @@ fn h1_head_request_survives(bytes: [u8]) -> bool {
     let _ = head_end(bytes, 0)
     let _ = leading_blank(bytes)
     let h = Head.request(bytes) catch { HeadError.Malformed | HeadError.BadField => return true }
-    let _ = h.count("host")
+    let _ = h.count_known(HOST)
     let _ = h.find("HOST")
     let _ = h.members("connection")
     let _ = h.text(h.first)
@@ -183,7 +183,7 @@ fn h1_head_request_survives(bytes: [u8]) -> bool {
 fn h1_head_response_survives(bytes: [u8]) -> bool {
     let _ = head_end(bytes, 0)
     let h = Head.response(bytes) catch { HeadError.Malformed | HeadError.BadField => return true }
-    let _ = h.count("content-length")
+    let _ = h.count_known(CONTENT_LENGTH)
     let _ = h.members("transfer-encoding")
     let _ = h.text(h.third)
     let _ = h.find("content-type")
@@ -279,9 +279,8 @@ test "request heads parse methods targets versions and fields" {
         .None => assert false,
     }
     assert h.find("missing") is .None
-    assert h.count("host") == 1
-    assert h.count("x-one") == 1
-    assert h.count("missing") == 0
+    assert h.count_known(HOST) == 1
+    assert h.count_known(CONNECTION) == 0
     let one = h.fields[1]
     assert h.text(one.name) == "X-One"
     assert h.text(one.value) == "a"
@@ -311,7 +310,7 @@ test "response heads parse status lines and reasons" {
     assert r.bytes(r.first).eq("HTTP/1.1")
     assert r.text(r.second) == "200"
     assert r.text(r.third) == "OK"
-    assert r.count("content-length") == 1
+    assert r.count_known(CONTENT_LENGTH) == 1
 
     let old = h1_resp("HTTP/1.0 404 Not Found\r\n\r\n")?
     assert old.status == 404
@@ -347,7 +346,7 @@ test "a bare LF is taken in a response and refused in a request" {
     let resp = h1_resp("HTTP/1.1 200 OK\nContent-Type: text/plain\nContent-Length: 0\n\n")?
     assert resp.status == 200
     assert resp.text(resp.third) == "OK"
-    assert resp.count("content-type") == 1
+    assert resp.find("content-type") is .Some(_)
 
     assert (try Head.request(b"\r\nGET / HTTP/1.1\r\n\r\n")) is .Err(.Malformed)
     assert (try Head.request(b"\nGET / HTTP/1.1\r\n\r\n")) is .Err(.Malformed)

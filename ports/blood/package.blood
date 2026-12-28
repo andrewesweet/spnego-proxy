@@ -4,7 +4,7 @@ Package {
     toolchain: "0.0.23"
     test_deps: [Dep { name: "verify", source: .Blood }]
     ffi: Ffi {
-        symbols: ["proxy_krb_*", "setsockopt", "getpeername", "ioctl", "splice", "pipe2", "read", "socketpair", "signal", "TLS_client_method", "TLS_server_method", "SSL_*", "X509_VERIFY_PARAM_set1_ip_asc", "X509_VERIFY_PARAM_set_flags", "BIO_number_*", "ERR_*"]
+        symbols: ["proxy_krb_*", "setsockopt", "getsockopt", "getpeername", "ioctl", "splice", "fcntl", "recv", "pipe2", "read", "socketpair", "signal", "TLS_client_method", "TLS_server_method", "SSL_*", "X509_VERIFY_PARAM_set1_ip_asc", "X509_VERIFY_PARAM_set_flags", "BIO_number_*", "ERR_*"]
         common: Link { c_sources: ["krb5_shim.c"], libs: ["krb5", "resolv", "ssl", "crypto"] }
     }
 }

@@ -241,6 +241,26 @@ static void service_keys(void) {
     proxy_krb_free(h);
 }
 
+/* The name of the user stands in the ticket and again in every authenticator. */
+static void long_name(void) {
+    static uint8_t token[65536];
+    char user[1536], err[512] = {0};
+    memset(user, 'u', 1500);
+    strcpy(user + 1500, "@TEST.LOCAL");
+    uint64_t h = 0, s = 0, budget = 3000000000;
+    int64_t times[3] = {0}, last = 0;
+    assert(!proxy_krb_begin(user, budget, &h, err, sizeof err));
+    assert(!proxy_krb_login(h, (const uint8_t *)"correct-horse-1", 15, budget, times, err, sizeof err));
+    assert(!proxy_krb_service(h, "HTTP/localhost", budget, &s, times, err, sizeof err) && s);
+    size_t room = proxy_krb_room(s);
+    assert(room <= sizeof token);
+    int64_t wall = (int64_t)time(NULL) * 1000000;
+    for (int i = 0; i < 100; i++) assert(proxy_krb_token(s, wall + i, &last, token, room, err, sizeof err) > 0);
+    puts("PASS token room: a user with a long name gets tokens");
+    proxy_krb_free(s);
+    proxy_krb_free(h);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     port = atoi(argv[1]);
@@ -276,4 +296,5 @@ int main(int argc, char **argv) {
     }
     puts("PASS clock skew: AS and TGS grants in both directions");
     service_keys();
+    long_name();
 }

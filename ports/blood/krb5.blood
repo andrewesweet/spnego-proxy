@@ -18,6 +18,7 @@ pub shareable extern service Krb5 {
     fn login(handle: u64, password: [u8], budget: u64, mut times: TimesOut, mut err: [u8]) -> i32 = "proxy_krb_login";
     fn fetch(handle: u64, spn: std.ffi.CStr, budget: u64, mut out: HandleOut, mut times: TimesOut, mut err: [u8]) -> i32 = "proxy_krb_service";
     fn token(handle: u64, first: i64, mut last: StampOut, mut out: [u8], mut err: [u8]) -> i64 = "proxy_krb_token";
+    fn room(handle: u64) -> u64 = "proxy_krb_room";
     fn free(handle: u64) -> i32 = "proxy_krb_free";
 }
 
@@ -86,9 +87,10 @@ fn mit_service(tgt: Ticket, spn: str, budget: u64) -> Ticket needs { Krb5 } fail
 
 fn mit_token(ticket: Ticket, first: i64) -> Token needs { Krb5 } fails { KdcError } {
     let err = std.bytes.Bytes.zeroed(ERROR_ROOM)
-    let out = std.bytes.Bytes.zeroed(TOKEN_ROOM)
+    let room = std.num.min(Krb5.room(ticket.handle), TOKEN_ROOM)
+    let out = std.bytes.Bytes.zeroed(room)
     let last = StampOut { value: 0 }
-    let n = Krb5.token(ticket.handle, first, mut last, mut out.slice_mut(0, TOKEN_ROOM), mut err.slice_mut(0, ERROR_ROOM))
+    let n = Krb5.token(ticket.handle, first, mut last, mut out.slice_mut(0, room), mut err.slice_mut(0, ERROR_ROOM))
     if n < 0 { fail KdcError { text: c_text(err) } }
     Token { text: std.enc.base64_str(out.view_range(0, n.to_u64()), .Standard), last: last.value }
 }
