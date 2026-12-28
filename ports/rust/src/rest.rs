@@ -59,6 +59,8 @@ struct Entries {
     /// When the idle limit of an entry ends. Some of these belong to tunnels that have left.
     due: BinaryHeap<Reverse<(Instant, usize)>>,
     closed: bool,
+    /// How many came to rest since the memory they left was given back.
+    fresh: usize,
 }
 
 struct Entry {
@@ -81,7 +83,13 @@ impl Entries {
         None
     }
 
+    /// Whether enough have come to rest to look for free pages. That takes longer the more there are.
+    fn left_much(&self) -> bool {
+        self.fresh >= 64.max((self.all.len() - self.free.len()) / 8)
+    }
+
     fn put(&mut self, key: usize, entry: Entry) {
+        self.fresh += 1;
         let due = entry.tunnel.due();
         if self.free.pop().is_some() {
             self.all[key] = Some(entry);
@@ -159,6 +167,15 @@ impl Table {
     }
 }
 
+/// Gives free pages back to the system. By itself glibc only does so at the end of the heap.
+fn give_back() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: it takes no pointers, and glibc allows it at any time on any thread.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 impl Lot {
     pub fn new(sessions: TaskTracker, force: CancellationToken) -> Arc<Self> {
         Arc::new(Self {
@@ -207,8 +224,17 @@ impl Lot {
         let Some(table) = self.table() else { return };
         let mut events = Events::with_capacity(64);
         let mut cut = pin!(self.force.cancelled());
+        let mut trim = None;
         loop {
-            let due = table.entries().due().map(|due| due.0);
+            let (due, much) = {
+                let mut entries = table.entries();
+                (entries.due().map(|due| due.0), entries.left_much())
+            };
+            if much && trim.is_none() {
+                // Others of the same burst come to rest soon.
+                trim = Some(Instant::now() + QUIET / 4);
+            }
+            let next = due.into_iter().chain(trim).min();
             tokio::select! {
                 biased;
                 () = cut.as_mut() => break,
@@ -224,8 +250,12 @@ impl Lot {
                     }
                 }
                 () = table.changed.notified() => {}
-                () = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
+                () = sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
                     let now = Instant::now();
+                    if trim.take_if(|at| *at <= now).is_some() {
+                        table.entries().fresh = 0;
+                        give_back();
+                    }
                     loop {
                         let due = table.entries().due();
                         match due {
