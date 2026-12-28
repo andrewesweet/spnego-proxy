@@ -218,6 +218,9 @@ func (l *tunnelLoop) join(t *tunnel, client, server *loopSocket, done func()) bo
 		}
 		h.held = append(h.agreement, takeBuffered(h.reader)...)
 		h.uncounted = len(h.agreement)
+		if r, ok := h.reader.(*headReader); ok {
+			r.release()
+		}
 		h.agreement, h.reader = nil, nil
 		h.writable = true
 		// Most often the socket takes all of it now, and the loop has nothing

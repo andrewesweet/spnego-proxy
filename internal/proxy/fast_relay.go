@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sync"
 )
 
@@ -147,7 +148,19 @@ func (r *headReader) peekHead() []byte {
 // setup clock and the same decision on whether a challenge permits retry.
 func (s *ClientSession) openFastTunnel(fr fastRequest) {
 	defer relayBufferPool.Put(fr.out)
-	s.connect(parseSentRequest(*fr.out), false, fr.out)
+	s.connect(connectRequest(*fr.out), false, fr.out)
+}
+
+// connectRequest returns the request of a rewritten CONNECT head, as far as
+// answers and log lines need it.
+func connectRequest(head []byte) *http.Request {
+	_, rest, _ := bytes.Cut(head, []byte(" "))
+	target, _, _ := bytes.Cut(rest, []byte(" "))
+	host := string(target)
+	return &http.Request{
+		Method: http.MethodConnect, URL: &url.URL{Host: host}, Host: host, RequestURI: host,
+		Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{}, Body: http.NoBody,
+	}
 }
 
 // sendFastRequest writes the head and what has arrived of the body to the

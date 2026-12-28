@@ -12,6 +12,18 @@ import (
 	"time"
 )
 
+// keepAliveProbes is the number of unanswered probes that end a connection.
+const keepAliveProbes = 9
+
+// configureKeepAlives sets up the client connection, unless it has inherited its
+// settings, and the connection behind it.
+func (s *ClientSession) configureKeepAlives(server net.Conn) {
+	if !s.cfg.clientKeepAlive {
+		configureKeepAlive(s.conn, s.cfg.KeepAlive)
+	}
+	configureKeepAlive(server, s.cfg.KeepAlive)
+}
+
 // configureKeepAlive applies the requested idle period to each probe too.
 // Non-TCP connections (e.g. net.Pipe in tests) are silently skipped.
 func configureKeepAlive(conn net.Conn, period time.Duration) {
@@ -21,7 +33,7 @@ func configureKeepAlive(conn net.Conn, period time.Duration) {
 			return
 		}
 		_ = tc.SetKeepAliveConfig(net.KeepAliveConfig{
-			Enable: true, Idle: period, Interval: period, Count: 9,
+			Enable: true, Idle: period, Interval: period, Count: keepAliveProbes,
 		})
 	}
 }

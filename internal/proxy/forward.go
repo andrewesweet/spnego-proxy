@@ -159,8 +159,7 @@ func (s *ClientSession) openUpstream(request func() *http.Request) (net.Conn, st
 		s.handleDialError(request(), derr, s.cfg.Upstream, "")
 		return nil, ""
 	}
-	configureKeepAlive(s.conn, s.cfg.KeepAlive)
-	configureKeepAlive(proxyConn, s.cfg.KeepAlive)
+	s.configureKeepAlives(proxyConn)
 	return proxyConn, token
 }
 
