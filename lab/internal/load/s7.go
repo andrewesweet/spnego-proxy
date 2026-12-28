@@ -23,6 +23,7 @@ const (
 )
 
 type s7WorkerStat struct {
+	place s7Place
 	phase []workerStat
 }
 
@@ -88,7 +89,7 @@ func runS7(ctx context.Context, cfg *Config, res *Result) error {
 		}(i)
 	}
 
-	scheduled, missed, winScheduled, schedCPU := scheduleS7(runCtx, cfg, phaseDur, base, queue)
+	scheduled, missed, winScheduled, where, schedCPU := scheduleS7(runCtx, cfg, phaseDur, base, queue, stats)
 
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
@@ -194,6 +195,7 @@ func runS7(ctx context.Context, cfg *Config, res *Result) error {
 			GoodputRPS:      goodput,
 			Errors:          phaseErrors[p],
 			Latency:         summary,
+			AtEnd:           where[p],
 		}
 	}
 	_ = winScheduled
@@ -316,7 +318,7 @@ func s7Recovery(probes []s7Probe, start, baselineEnd, overloadEnd time.Time, fin
 	return false, float64(finalDur) / float64(time.Millisecond)
 }
 
-func scheduleS7(ctx context.Context, cfg *Config, phaseDur []time.Duration, base time.Time, queue *s7Queue) (scheduled, missed, winScheduled []int64, cpuSeconds float64) {
+func scheduleS7(ctx context.Context, cfg *Config, phaseDur []time.Duration, base time.Time, queue *s7Queue, stats []s7WorkerStat) (scheduled, missed, winScheduled []int64, where []S7Where, cpuSeconds float64) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	cpu0, _ := threadCPUSeconds()
@@ -352,11 +354,12 @@ func scheduleS7(ctx context.Context, cfg *Config, phaseDur []time.Duration, base
 			}
 			queue.offer(s)
 		}
+		where = append(where, s7Look(queue, stats))
 		phaseStart = phaseStart.Add(dur)
 	}
 	queue.close()
 	cpu1, _ := threadCPUSeconds()
-	return scheduled, missed, winScheduled, cpu1 - cpu0
+	return scheduled, missed, winScheduled, where, cpu1 - cpu0
 }
 
 func s7Worker(ctx context.Context, cfg *Config, cs *connSet, id int, queue *s7Queue, ws *s7WorkerStat) {
@@ -387,6 +390,8 @@ func s7Worker(ctx context.Context, cfg *Config, cs *connSet, id int, queue *s7Qu
 		}
 		conn = c
 		cs.add(conn)
+		tcp, _ := conn.(*net.TCPConn)
+		ws.place.conn.Store(tcp)
 		if cr == nil {
 			cr = newConnReader(conn, bufSize)
 		} else {
@@ -396,10 +401,12 @@ func s7Worker(ctx context.Context, cfg *Config, cs *connSet, id int, queue *s7Qu
 	}
 
 	for ctx.Err() == nil {
+		ws.place.state.Store(s7Idle)
 		task, ok := queue.take(id)
 		if !ok || ctx.Err() != nil {
 			break
 		}
+		ws.place.state.Store(s7Unsent)
 		st := &ws.phase[task.phase]
 		st.Started++
 		if !ensureConn() {
@@ -416,6 +423,7 @@ func s7Worker(ctx context.Context, cfg *Config, cs *connSet, id int, queue *s7Qu
 			continue
 		}
 		st.Sent++
+		ws.place.state.Store(s7Sent)
 		kind, sb, _ := readFullResponse(cr, h, sumBuf, true)
 		sumBuf = sb
 		if kind != "" {

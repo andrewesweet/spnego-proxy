@@ -174,6 +174,7 @@ type StepResult struct {
 	GoodputRPS      float64        `json:"goodput_rps"`
 	Errors          Errors         `json:"errors"`
 	Latency         LatencySummary `json:"latency"`
+	AtEnd           S7Where        `json:"at_end"`
 }
 
 // Result is the complete JSON record of one generator run.

@@ -109,6 +109,9 @@ func TestS7CountsAddUp(t *testing.T) {
 				t.Errorf("%s: scheduled %d, started %d, not offered %d, missed %d, good answers %d",
 					st.Name, st.Scheduled, st.Started, st.NotOffered, st.Missed, st.Success)
 			}
+			if w := st.AtEnd; w.Idle+w.Unsent+w.Unanswered+w.Unread != cfg.Conns || w.Unanswered == 0 || w.Waiting == 0 {
+				t.Errorf("%s: at the end %+v, want %d busy connections and a queue", st.Name, w, cfg.Conns)
+			}
 			// 50 ms in the queue and 20 ms at the server.
 			if st.Latency.MaxMs > 71 {
 				t.Errorf("%s: the slowest answer took %.1f ms, want at most 70", st.Name, st.Latency.MaxMs)

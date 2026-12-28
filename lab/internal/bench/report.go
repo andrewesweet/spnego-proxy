@@ -417,6 +417,28 @@ func renderS7Steps(b *strings.Builder, opts Options, rows []Row) {
 		}
 	}
 	b.WriteString("\n")
+	writeS7Where(b, rows)
+}
+
+// writeS7Where shows each row by itself, so that a poor one explains itself.
+func writeS7Where(b *strings.Builder, rows []Row) {
+	fmt.Fprintf(b, "### S7, where the arrivals were at the end of the 2x step (valid rows)\n\n")
+	fmt.Fprintf(b, "The first four counts are connections. Unanswered: the request is sent, and no answer is here. Unread: the kernel has the answer, and the generator has not read it. Unsent: the generator has not written the request. Idle: no request. Waiting arrivals have no connection yet. Dropped ones got none in 50 ms, over the whole step.\n\n")
+	fmt.Fprintf(b, "| Contestant | Block | Goodput req/s | Proxy CPU %% | Unanswered | Unread | Unsent | Idle | Waiting | Dropped |\n")
+	fmt.Fprintf(b, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+	for _, r := range rows {
+		if r.Scenario != "S7" || !r.Valid || r.Discarded {
+			continue
+		}
+		for _, st := range r.Steps {
+			if st.Multiplier == 2 {
+				w := st.AtEnd
+				fmt.Fprintf(b, "| %s | %d | %.0f | %.0f | %d | %d | %d | %d | %d | %d |\n",
+					r.Contestant, r.Block, st.GoodputRPS, 100*st.ProxyCPUShare, w.Unanswered, w.Unread, w.Unsent, w.Idle, w.Waiting, st.NotOffered)
+			}
+		}
+	}
+	b.WriteString("\n")
 }
 
 func maskCPUs(budget int, mask string) string {

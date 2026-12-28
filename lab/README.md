@@ -135,7 +135,10 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   Recovery stays, because the probe client measures it. The generator's scheduler spins on one core at more
   than about 500 requests per second. With two CPUs for the generator that is 50 % before any work. Until
   version 2 each arrival that waited had a goroutine and a timer, which could leave the proxy idle in the
-  overload. Rows of versions 1 and 2 cannot be pooled with it.
+  overload. The proxy runs with `-max-conns 1024`. The default of 512 left no place for one of the 513
+  connections, and it was refused every 3 s. Rows of versions 1 and 2 cannot be pooled with it.
+- `at_end` of an S7 step says where its arrivals are at that moment: sent and unanswered, answered but not yet
+  read by the generator, not yet sent, or waiting for a connection. The report shows it for the 2x step of each row.
 
 `-workload FILE` reshapes the scenarios: connections, body sizes, tunnels and extra request headers,
 as in `internal/bench/workload.go`. The orchestrator keeps variants outside the repository for the
