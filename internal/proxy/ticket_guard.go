@@ -261,11 +261,15 @@ const passwordReadLimit = 5 * time.Second
 
 // A filesystem call may not be cancellable. Leave at most one outstanding
 // read per provider. A late result belongs only to its original attempt.
-func (p *Gokrb5TokenProvider) attemptPassword(ctx context.Context) []byte {
+//
+// The error says why there is no value. The read watches the deadline of ctx by
+// itself and can be done before the timer of ctx has fired. So ask the error
+// and not ctx whether the file was too slow.
+func (p *Gokrb5TokenProvider) attemptPassword(ctx context.Context) ([]byte, error) {
 	if p.passwordFile == "" {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		return bytes.Clone(p.stdinPassword)
+		return bytes.Clone(p.stdinPassword), nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, passwordReadLimit)
 	defer cancel()
@@ -276,46 +280,52 @@ func (p *Gokrb5TokenProvider) attemptPassword(ctx context.Context) []byte {
 		select {
 		case <-prior:
 		case <-ctx.Done():
-			return nil
+			return nil, ctx.Err()
 		}
 		p.mu.Lock()
 	}
 	if p.closed || ctx.Err() != nil {
 		p.mu.Unlock()
-		return nil
+		return nil, ctx.Err()
 	}
 	p.fileDone = make(chan struct{})
 	p.mu.Unlock()
-	result := make(chan []byte)
+	type outcome struct {
+		pass []byte
+		err  error
+	}
+	result := make(chan outcome)
 	go func(path string) {
 		deadline, _ := ctx.Deadline()
-		pass, _ := readPasswordFile(path, deadline)
+		pass, err := readPasswordFile(path, deadline)
 		p.mu.Lock()
 		close(p.fileDone)
 		p.fileDone = nil
 		p.mu.Unlock()
 		select {
-		case result <- pass:
+		case result <- outcome{pass, err}:
 		case <-ctx.Done():
 			clear(pass)
 		}
 	}(p.passwordFile)
 	select {
-	case pass := <-result:
-		return pass
+	case r := <-result:
+		return r.pass, r.err
 	case <-ctx.Done():
-		return nil
+		return nil, ctx.Err()
 	}
 }
 
-func (p *Gokrb5TokenProvider) passwordFor(ctx context.Context, a *ticketAttempt) []byte {
-	pass := p.attemptPassword(ctx)
+// passwordFor records what the password value means for a. A value that came
+// in time counts even if ctx has ended since: the caller checks ctx.
+func (p *Gokrb5TokenProvider) passwordFor(ctx context.Context, a *ticketAttempt) ([]byte, error) {
+	pass, err := p.attemptPassword(ctx)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed || ctx.Err() != nil {
+	if p.closed {
 		clear(pass)
 		a.missing = true
-		return nil
+		return nil, err
 	}
 	a.missing = len(pass) == 0
 	a.fingerprint = p.passwordFingerprint(pass)
@@ -323,7 +333,7 @@ func (p *Gokrb5TokenProvider) passwordFor(ctx context.Context, a *ticketAttempt)
 	if p.passwordRejected && !a.marked && !a.missing {
 		p.logCorrection()
 	}
-	return pass
+	return pass, err
 }
 
 // Check local refusals before the breaker. No proof or breaker failure
@@ -343,8 +353,9 @@ func (p *Gokrb5TokenProvider) admit(ctx context.Context, a *ticketAttempt) error
 		p.mu.Unlock()
 		quick, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
 		defer cancel()
-		clear(p.passwordFor(quick, a))
-		if wait && quick.Err() != nil {
+		pass, err := p.passwordFor(quick, a)
+		clear(pass)
+		if wait && isTimeoutError(err) {
 			// A slow file may still hold a good value, so waiting can help.
 			a.missing = false
 		}
@@ -354,7 +365,8 @@ func (p *Gokrb5TokenProvider) admit(ctx context.Context, a *ticketAttempt) error
 	}
 	p.mu.Unlock()
 	if a.tgt.due(p.now()) || a.tgt.doubt {
-		clear(p.passwordFor(ctx, a))
+		pass, _ := p.passwordFor(ctx, a)
+		clear(pass)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
