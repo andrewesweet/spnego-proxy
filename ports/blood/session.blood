@@ -410,6 +410,14 @@ fn Session.quiet_since(s: Session) -> u64 {
     since
 }
 
+/// Whether the limit for setting a tunnel up has passed without an outcome. Then
+/// nothing that comes from the other side counts any more, and the timer, which
+/// is due as well, gives the answer. The clock is read anew, because a turn of
+/// the event loop may take a while.
+pub fn Session.is_late(s: Session) -> bool needs { std.sys.Clock } {
+    s.setup != NEVER && s.setup <= std.sys.Clock.now()
+}
+
 /// When [[Session.expire]] is due, if at all. The event loop times a dial itself.
 pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
     let limit = match s.phase {

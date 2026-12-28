@@ -646,7 +646,7 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
     while hub.boxes[l.id].letters.try_recv() is .Ok(mail) {
         match move mail {
             .Token { slot, serial, result, generation, joined, retry_at } => {
-                if !l.is_waiting(slot, serial, .Token) { continue }
+                if !l.is_waiting(slot, serial, .Token) || l.slots[slot].session.is_late() { continue }
                 l.slots[slot].session.generation = generation
                 l.slots[slot].session.joined = joined
                 l.slots[slot].session.retry_at = retry_at
@@ -656,7 +656,7 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
                 l.serve(hub, slot, now)
             },
             .Names { slot, serial, result } => {
-                if !l.is_waiting(slot, serial, .Dial) { continue }
+                if !l.is_waiting(slot, serial, .Dial) || l.slots[slot].session.is_late() { continue }
                 if now >= l.slots[slot].dialing[0].due {
                     l.slots[slot].session.dial_failed(hub.config, .DnsTimeout, "lookup timed out", now)
                 } else {
@@ -797,6 +797,7 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
             if l.read_client(i) && l.slots[i].session.phase is .Tunnel { l.slots[i].session.progress(now) }
         }
     } else if serial == l.slots[i].session.server.serial {
+        if l.slots[i].session.is_late() { return }
         if ev.error && l.slots[i].session.phase is .Tunnel { l.slots[i].session.server.broken = true }
         if can_read { l.slots[i].session.server.nagged = !l.slots[i].session.reads_server() }
         if l.slots[i].session.phase is .Dial {

@@ -380,6 +380,49 @@ test "a loop with a good ticket makes the token itself" {
     }
 }
 
+test "an agreement that comes after the setup limit does not open the tunnel" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for late in [false, true] {
+            let r = new_rig()?
+            r.hub.config.tunnel_setup_timeout = SECOND
+            r.l.slots[0].session.phase = .Head
+            say(mut r.client, "CONNECT peer.example:443 HTTP/1.1\r\nHost: peer.example:443\r\n\r\n")
+            r.go_on()
+            assert r.l.slots[0].session.phase is .Token
+            let far = r.without_tls()
+            r.l.slots[0].session.server_ready(r.hub.config, 0)
+            r.l.serve(r.hub, 0, 0)
+            assert read_wire(mut far)
+            say(mut far, "HTTP/1.1 200 OK\r\n\r\n")
+            // The answer and the end of the limit wait for the same turn.
+            std.sys.Clock.Test.advance(std.time.Duration { ns: (if late { SECOND } else { SECOND - MS }).to_i64() })
+            r.turn()
+            assert read_wire(mut r.client)
+            assert std.bytes.starts_with(r.client.rx.view_of(), if late { "HTTP/1.1 504 " } else { "HTTP/1.1 200 " })
+            close_wire(far)
+            r.end()
+        }
+    }
+}
+
+test "a token that comes after the setup limit starts no dial" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        r.hub.config.tunnel_setup_timeout = SECOND
+        r.l.slots[0].session.phase = .Head
+        say(mut r.client, "CONNECT peer.example:443 HTTP/1.1\r\nHost: peer.example:443\r\n\r\n")
+        r.go_on()
+        let serial = r.l.slots[0].session.pending
+        assert r.l.is_waiting(0, serial, .Token)
+        r.hub.boxes[0].post(.Token { slot: 0, serial, result: .Ok("token"), generation: 1, joined: false, retry_at: 0 })
+        std.sys.Clock.Test.advance(std.time.Duration { ns: SECOND.to_i64() })
+        r.turn()
+        assert read_wire(mut r.client) && std.bytes.starts_with(r.client.rx.view_of(), "HTTP/1.1 504 ")
+        assert r.hub.upstream_names.try_recv().is_err()
+        r.end()
+    }
+}
+
 test "only the first free place wakes the loops" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
