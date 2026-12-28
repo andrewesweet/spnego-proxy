@@ -379,7 +379,7 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 		invalidate(&row, "start proxy: "+err.Error())
 		return row
 	}
-	defer func() { _ = proxy.Stop() }()
+	defer r.end(proxy)
 	if err := warmupProxy(ctx, proxy.Addr, 20); err != nil {
 		invalidate(&row, "warm-up: "+err.Error())
 		return row
@@ -648,7 +648,7 @@ func (r *runner) runS5burst(ctx context.Context, c Contestant, budget int, mask 
 		invalidate(&row, "start proxy: "+err.Error())
 		return row
 	}
-	defer func() { _ = proxy.Stop() }()
+	defer r.end(proxy)
 	beforeSnap, err := r.snapshotCounters(ctx, proxy)
 	if err != nil {
 		invalidate(&row, "baseline counters: "+err.Error())

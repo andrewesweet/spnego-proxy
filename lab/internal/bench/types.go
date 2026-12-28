@@ -31,6 +31,14 @@ type Options struct {
 	// as a cache trim runs between measurements. Empty is no pause.
 	Between string
 
+	// Terminate ends each proxy with SIGTERM and waits for it. Otherwise it is
+	// killed.
+	Terminate bool
+
+	// Unlocked says that the run shares the machine with other runs of the lab.
+	// It gives counts only. Its rows are marked and are not compared.
+	Unlocked bool
+
 	Root         string // repository root; discovered when empty
 	WorkDir      string // results directory; default lab/results/<time>
 	LoadgenBin   string // built when empty
@@ -157,13 +165,14 @@ type Row struct {
 	Budget              int                `json:"budget"`
 	Valid               bool               `json:"valid"`
 	InvalidReason       string             `json:"invalid_reason,omitempty"`
-	Discarded           bool               `json:"discarded"`       // its block was disturbed and rerun
-	Attempt             int                `json:"attempt"`         // 0 for the block's first run
-	OtherCPUCores       float64            `json:"other_cpu_cores"` // Linux other processes plus Windows other work
-	CacheDrops          int64              `json:"cache_drops"`     // times the page cache was emptied during the run
-	ReclaimedPages      int64              `json:"reclaimed_pages"` // pages taken back through memory.reclaim during the run
-	TCPPressures        int64              `json:"tcp_pressures"`   // times TCP reached the kernel's memory limit
-	TCPTimeouts         int64              `json:"tcp_timeouts"`    // retransmission timeouts
+	Unlocked            bool               `json:"unlocked,omitempty"` // taken beside other runs of the lab; counts only
+	Discarded           bool               `json:"discarded"`          // its block was disturbed and rerun
+	Attempt             int                `json:"attempt"`            // 0 for the block's first run
+	OtherCPUCores       float64            `json:"other_cpu_cores"`    // Linux other processes plus Windows other work
+	CacheDrops          int64              `json:"cache_drops"`        // times the page cache was emptied during the run
+	ReclaimedPages      int64              `json:"reclaimed_pages"`    // pages taken back through memory.reclaim during the run
+	TCPPressures        int64              `json:"tcp_pressures"`      // times TCP reached the kernel's memory limit
+	TCPTimeouts         int64              `json:"tcp_timeouts"`       // retransmission timeouts
 	ListenOverflows     int64              `json:"listen_overflows"`
 	WindowsWatched      bool               `json:"windows_watched"`
 	WindowsOtherCores   float64            `json:"windows_other_cores"`

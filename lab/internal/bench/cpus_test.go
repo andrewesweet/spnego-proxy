@@ -1,19 +1,44 @@
 package bench
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
-func TestHelperCPUs(t *testing.T) {
-	for _, c := range []struct{ gen, up, scenario, wantGen, wantUp string }{
-		{"", "", "S3", "8-11", "4-7"},
-		{"", "", "S4", "6-11", "4-5"},
-		{"1,3", "0", "S4", "1,3", "0"},
-		{"9-11", "", "S4", "9-11", "4-7"}, // half a split could overlap
-		{"", "4", "S4", "8-11", "4"},
+func TestChooseHelperCPUs(t *testing.T) {
+	for _, c := range []struct {
+		online, gen, up string
+		want            helperCPUs
+		refused         string
+	}{
+		{online: "0-11", want: helperCPUs{"8-11", "4-7", "6-11", "4-5"}},
+		{online: "0-31", want: helperCPUs{"8-11", "4-7", "6-11", "4-5"}},
+		{online: "0-7", want: helperCPUs{"6-7", "4-5", "5-7", "4"}},
+		{online: "0-6", want: helperCPUs{"5-6", "4", "5-6", "4"}},
+		{online: "0-5", want: helperCPUs{"5", "4", "5", "4"}},
+		{online: "0-4,6,8-9", want: helperCPUs{"8-9", "4,6", "6,8-9", "4"}},
+		{online: "0-4", refused: "only 0-4"},
+		{online: "0-3", refused: "both LAB_GENERATOR_CPUS and LAB_UPSTREAM_CPUS"},
+		{online: "0-3", gen: "1", refused: "both LAB_GENERATOR_CPUS and LAB_UPSTREAM_CPUS"},
+		{online: "0-3", gen: "1,3", up: "0", want: helperCPUs{"1,3", "0", "1,3", "0"}},
+		{online: "0-11", gen: "9-11", want: helperCPUs{"9-11", "4-7", "9-11", "4-7"}},
+		{online: "0-11", up: "4", want: helperCPUs{"8-11", "4", "8-11", "4"}},
+		{online: "0-7", gen: "8-11", up: "4-7", refused: "LAB_GENERATOR_CPUS: the list 8-11 has the CPU 8, but this machine has only 0-7"},
+		{online: "0-7", up: "four", refused: "is not a list of CPUs"},
 	} {
-		t.Setenv("LAB_GENERATOR_CPUS", c.gen)
-		t.Setenv("LAB_UPSTREAM_CPUS", c.up)
-		if gen, up := helperCPUs(c.scenario); gen != c.wantGen || up != c.wantUp {
-			t.Errorf("%+v: got %s and %s", c, gen, up)
+		online, err := parseCPUs(c.online)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := chooseHelperCPUs(online, c.gen, c.up)
+		if c.refused != "" {
+			if err == nil || !strings.Contains(err.Error(), c.refused) {
+				t.Errorf("%+v: got %+v and %v", c, got, err)
+			}
+			continue
+		}
+		if err != nil || got != c.want {
+			t.Errorf("%+v: got %+v and %v", c, got, err)
 		}
 	}
 }

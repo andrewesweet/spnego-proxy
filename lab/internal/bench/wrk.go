@@ -36,7 +36,7 @@ func (r *runner) runS1wrk(ctx context.Context, c Contestant, budget int, mask st
 		invalidate(&row, "start proxy: "+err.Error())
 		return row
 	}
-	defer func() { _ = proxy.Stop() }()
+	defer r.end(proxy)
 	if err := warmupProxy(ctx, proxy.Addr, 20); err != nil {
 		invalidate(&row, "warm-up: "+err.Error())
 		return row
@@ -49,7 +49,7 @@ func (r *runner) runS1wrk(ctx context.Context, c Contestant, budget int, mask st
 	secs := max(1, int(duration.Round(time.Second).Seconds()))
 	wctx, cancel := context.WithTimeout(ctx, time.Duration(secs+20)*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(wctx, "taskset", "-c", generatorCPUs(), "wrk", "-t4", "-c"+strconv.Itoa(conns),
+	out, err := exec.CommandContext(wctx, "taskset", "-c", r.cpus.generator, "wrk", "-t4", "-c"+strconv.Itoa(conns),
 		"-d"+strconv.Itoa(secs)+"s", "-s", r.wrkScript, "http://"+proxy.Addr).CombinedOutput()
 	if err != nil {
 		invalidate(&row, fmt.Sprintf("wrk: %v: %s", err, strings.TrimSpace(string(out))))

@@ -7,6 +7,7 @@ cd lab
 go run ./cmd/lab check    -c go            # the gate for every change: pinned toolchain, format, lint, tests
 go run ./cmd/lab conform  -c go            # contract check, exit 1 on a failed P0
 go run ./cmd/lab conform  -c rust -slice b # only the required rules due by build slice b
+go run ./cmd/lab conform  -c go -workers 1 # one worker thread, as in the races on one core; the default is 2
 go run ./cmd/lab native   -c go            # each language's own tests for rules not seen on the wire
 go run ./cmd/lab bench    -c go,rust,blood -scenarios S1,S1max,S2 -blocks 6
 go run ./cmd/lab bench    -c go -scenarios S3,S6,S7 -blocks 2 -quick
@@ -20,8 +21,8 @@ go run ./cmd/lab trace    -c go [-area breaker] [-seed N] # generated scenarios 
 Every command but `build` and `upstream` runs in a private network namespace, because this laptop's
 `127.0.0.1` crosses a Hyper-V adapter. Builds inside it cannot download anything: run
 `cargo fetch` or `blood pkg lock` first. `bench -rtt 500us` emulates a LAN inside the namespace. `LAB_NET=host` measures over the host's network instead,
-for comparison only. `LAB_NO_LOCK=1` lets `lab conform` and `lab referee`, and nothing else, share the machine. A lab command
-started inside `flock /tmp/spnego-proxy-lab.lock` sees that its caller holds the lock and does not wait.
+for comparison only. `LAB_NO_LOCK=1` lets `lab conform`, `lab referee` and `lab trace` share the machine, and `lab bench`
+for [counts](#counts-without-the-lock). A lab command started inside `flock /tmp/spnego-proxy-lab.lock` sees that its caller holds the lock and does not wait.
 
 `lab check -c go` wants the linter and the Go version that CI lints with, fetched once:
 
@@ -32,6 +33,26 @@ GOTOOLCHAIN=go1.26.0 go version
 
 A contestant is one file, `contestants/<name>.json`. Every contestant accepts the flags of the
 Go binary. Contestants never import lab code, and the lab never imports theirs.
+
+## Counts without the lock
+
+`LAB_NO_LOCK=1 lab bench` is for counts, such as system calls or CPU time per request, while others
+use the machine. It takes S1, S2 and S6 at a fixed rate (`-rate-s1`, `-rate-s2`), S5 and S8, and refuses
+the rest. A row whose proxy, generator and upstream together use more than one core is invalid. All rows carry
+`"unlocked": true`, the report has no comparison, and `lab report` refuses them. Give ready binaries with
+`-bins`, because a build uses every core.
+
+A profiler in front of the proxy writes its file only if the proxy ends in an orderly way. With
+`-sigterm` the bench sends each proxy SIGTERM and waits up to 40 s for its end. By default it kills it. A wrapper
+script has to `exec` the proxy or the profiler, so that the signal gets there.
+
+## CPUs
+
+With `-budget 1` the proxy has the CPU 0, or 2 in the other half of the blocks. With `-budget 2` it has 0 and 2, or
+1 and 3. The generator and the upstream share the
+CPUs from 4 to 11 that exist: 8-11 and 4-7 on 12 CPUs or more, 6-7 and 4-5 on 8. With fewer than two of them
+the bench refuses to start. `LAB_GENERATOR_CPUS` and `LAB_UPSTREAM_CPUS` name other lists. On 4 CPUs
+that can be 3 and 1 with `-budget 1`.
 
 ## Checking the CPU handicap
 
@@ -60,7 +81,7 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   of rows are present.
 - S4 sends 32 GiB each way, about 5 s for the fastest proxy, so that the start of the tunnels
   hardly counts. Its generator does more work than the upstream, so it gets the CPUs 6-11 and the
-  upstream 4-5. In all other scenarios they have 8-11 and 4-7. `LAB_GENERATOR_CPUS` or
+  upstream 4-5 (5-7 and 4 on 8 CPUs). In all other scenarios they have 8-11 and 4-7. `LAB_GENERATOR_CPUS` or
   `LAB_UPSTREAM_CPUS` turns this split off. `generator_cpus` and `upstream_cpus` in a row are what
   the kernel let each helper use, and the shares are of these.
 - S3 and S4 compare every byte that arrives with the one that was sent. The bytes are made
