@@ -131,7 +131,9 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 				// another one a new goroutine starts with a small stack, and
 				// this one's goes back. wg cannot reach zero in between.
 				wg.Add(1)
+				tunnelMemory.changed()
 				done := func() {
+					tunnelMemory.changed()
 					slots.release()
 					tunnels.RUnlock()
 					wg.Done()
