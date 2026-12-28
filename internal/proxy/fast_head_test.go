@@ -29,10 +29,15 @@ func generalRequest(message string) (sent *http.Request, raw []byte) {
 	var out bytes.Buffer
 	length := req.ContentLength
 	req.ContentLength = 0
-	if err := req.WriteProxy(&out); err != nil {
+	if req.Method == http.MethodConnect {
+		err = req.WriteProxy(&out)
+	} else {
+		err = writeRequest(&out, req, true)
+	}
+	if err != nil {
 		return nil, nil
 	}
-	sent, err = http.ReadRequest(bufio.NewReader(bytes.NewReader(out.Bytes())))
+	sent, err = newHeadReader(bytes.NewReader(out.Bytes())).readRequest()
 	if err != nil {
 		return nil, nil
 	}
@@ -81,9 +86,12 @@ func checkFastRequest(t *testing.T, message string) (accepted bool) {
 	if want == nil {
 		t.Fatalf("the general path refuses %q", message)
 	}
-	got, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(out)))
+	got, err := newHeadReader(bytes.NewReader(out)).readRequest()
 	if err != nil {
 		t.Fatalf("%q was forwarded as %q: %v", message, out, err)
+	}
+	if line, _, _ := strings.Cut(message, crlf); !bytes.HasPrefix(out, []byte(line+crlf)) {
+		t.Errorf("%q was forwarded as %q", message, out)
 	}
 	delete(got.Header, headerContentLength)
 	if got.Method != want.Method || got.RequestURI != want.RequestURI || got.Host != want.Host || string(host) != want.Host ||
@@ -180,6 +188,8 @@ var plainRequests = []string{
 	"GET http://example.com:8080/a/b?q=1&r=a:b HTTP/1.1\r\nhost: other.example\r\nAccept: */*\r\naccept: text/html\r\nConnection: Keep-Alive\r\nProxy-Connection: keep-alive\r\nKeep-Alive: 5\r\nTE: gzip\r\nUpgrade: h2c\r\nProxy-Authorization: Basic x\r\n\r\n",
 	"HEAD http://192.0.2.1/ HTTP/1.1\r\nHost: 192.0.2.1\r\nUser-Agent: \t t \r\nVia: 1.1 other\r\nX-Empty:\r\nMax-Forwards: 0\r\nCookie: a=b; c=d\r\n\r\n",
 	"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia:\r\n\r\n",
+	"GET http://example.com/%41%zz%?a=%#f HTTP/1.1\r\nHost: example.com\r\n\r\n",
+	"GET http://example.com//a/../\"<>[\\]^`{|}\x80\x85\xa0\xff\u2028?\"<>[\\]^`{|}\xff HTTP/1.1\r\nHost: example.com\r\n\r\n",
 	"POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello",
 	"PUT http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
 	"CONNECT example.com:443 HTTP/1.1\r\nHost: a\r\n\r\n",
@@ -187,11 +197,13 @@ var plainRequests = []string{
 }
 
 var otherRequests = []string{
+	"GET http://example.com/a\tb HTTP/1.1\r\nHost: example.com\r\n\r\n",
+	"GET http://example.com/a\x7f HTTP/1.1\r\nHost: example.com\r\n\r\n",
+	"GET http://example.com#f HTTP/1.1\r\nHost: example.com\r\n\r\n",
+	"GET http://example.com?q=/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
 	"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
 	"GET http://example.com HTTP/1.1\r\nHost: example.com\r\n\r\n",
 	"GET http://user@example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
-	"GET http://example.com/%41 HTTP/1.1\r\nHost: example.com\r\n\r\n",
-	"GET http://example.com/#f HTTP/1.1\r\nHost: example.com\r\n\r\n",
 	"GET http://example.com:99999/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
 	"GET http://example.com/ HTTP/1.0\r\nHost: example.com\r\n\r\n",
 	"GET http://example.com/  HTTP/1.1\r\nHost: example.com\r\n\r\n",

@@ -238,6 +238,14 @@ Use a path starting with `/` or an absolute URL with a host. Only OPTIONS
 accepts `*`. CONNECT requires `host:port`. Other target forms get 400.
 A path may start with `//` and contain `@`.
 
+Path and query reach the next server octet for octet, for every method
+except CONNECT. This includes a lone percent sign, characters outside
+RFC 3986 such as `|`, octets above 0x7F, dot segments and a `#`. An
+empty path becomes `/`. For OPTIONS it stays empty towards the upstream
+proxy, and a direct target gets `*` if there is no query. Serving such octets
+departs from RFC 9112 §3.2, which advises to refuse invalid targets.
+Control characters, DEL and spaces get 400. So does a `#` directly after the host.
+
 A TRACE with `Max-Forwards: 0` gets a local 200 `message/http` echo of
 the received request before forwarding changes. The proxy removes user
 information from the authority of the target URL. It omits each field

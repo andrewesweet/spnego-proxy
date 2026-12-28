@@ -28,7 +28,7 @@ func TestRequestTargetLogs(t *testing.T) {
 		{"no user information", "GET http://" + host + path + " HTTP/1.1", "uri=http://" + host + path, 200},
 		{"origin form", "GET //path" + path + " HTTP/1.1", "uri=//path" + path, 200},
 		{"invalid port", "GET http://" + user + "Example.test:bad/ HTTP/1.1", `error="invalid request target"`, 400},
-		{"invalid URL", "GET http://" + user + host + "/%zz HTTP/1.1", `error="invalid request target"`, 400},
+		{"invalid URL", "GET http://" + user + host + "/a\x01b HTTP/1.1", `error="invalid request target"`, 400},
 		{"missing version", "GET http://" + host + "/plain", `error="malformed request"`, 400},
 		{"invalid request line", "GET http://" + user + host, "failed to read request", 400},
 	} {
