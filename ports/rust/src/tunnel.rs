@@ -298,6 +298,8 @@ struct Flow {
     sent: u64,
     /// Bytes that were read, but that the other side has not taken yet.
     waiting: BytesMut,
+    /// They are the head of the answer to the CONNECT, which belongs to no tunnel.
+    answering: bool,
     unflushed: bool,
     stage: Stage,
     /// Set while a lot arrives at once.
@@ -330,6 +332,7 @@ impl Flow {
             fault: to,
             sent: 0,
             waiting: BytesMut::new(),
+            answering: false,
             unflushed: false,
             stage: Stage::Open,
             bulk: false,
@@ -350,7 +353,7 @@ impl Flow {
     ) -> Poll<io::Result<()>> {
         while self.stage == Stage::Open {
             self.fault = self.to;
-            ready!(self.poll_waiting(cx, to))?;
+            ready!(self.poll_waiting(cx, to, activity))?;
             if self.bulk
                 && let (Some(from), Some(to)) = (from.socket(), to.socket())
             {
@@ -453,19 +456,26 @@ impl Flow {
         &mut self,
         cx: &mut Context<'_>,
         to: &mut W,
+        activity: &Activity,
     ) -> Poll<io::Result<()>> {
         if self.waiting.is_empty() {
             return Poll::Ready(Ok(()));
         }
         while !self.waiting.is_empty() {
+            let last = activity.last.load(Ordering::Relaxed);
             let count = ready!(Pin::new(&mut *to).poll_write(cx, &self.waiting))?;
             if count == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
             self.sent += count as u64;
+            if self.answering {
+                // The idle limit counts from the commit, and the head is no progress of the tunnel.
+                activity.last.store(last, Ordering::Relaxed);
+            }
             self.waiting.advance(count);
         }
         self.waiting = BytesMut::new();
+        self.answering = false;
         Poll::Ready(Ok(()))
     }
 }
@@ -547,6 +557,14 @@ fn abortive(s: &impl Socket, arm: bool) {
     }
 }
 
+/// The tunnel begins. From here on its idle limit counts, and whatever drops it resets both sides,
+/// also if no task has run it yet.
+pub(crate) fn committed(client: &impl Socket, server: &impl Socket, activity: &Activity) {
+    abortive(client, true);
+    abortive(server, true);
+    activity.start();
+}
+
 fn acknowledged(tcp: &TcpStream) -> bool {
     let mut pending: libc::c_int = 0;
     // SAFETY: TIOCOUTQ writes one int, and tcp is borrowed for the call.
@@ -575,6 +593,8 @@ async fn drain_open(peer: &mut impl Peer, flow: &mut Flow, deliver: bool) {
     if peer.tcp().is_none() {
         return;
     }
+    // The clocks of the tunnel count no more.
+    let over = Activity::new();
     let mut eof = false;
     let mut tick = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
     let finish = poll_fn(|cx| -> Poll<io::Result<()>> {
@@ -594,7 +614,7 @@ async fn drain_open(peer: &mut impl Peer, flow: &mut Flow, deliver: bool) {
             return Poll::Ready(Ok(()));
         }
         if deliver {
-            ready!(flow.poll_waiting(cx, peer))?;
+            ready!(flow.poll_waiting(cx, peer, &over))?;
             while !flow.splice.is_empty() {
                 let n = ready!(flow.splice.poll_put(cx, peer.tcp().expect("TCP")))?;
                 if n == 0 {
@@ -654,6 +674,7 @@ impl Relay {
     pub(crate) fn new(answer: &[u8], peer: Option<Names>) -> Self {
         let mut down = Flow::new(Side::Client);
         down.waiting = BytesMut::from(answer);
+        down.answering = !answer.is_empty();
         Self {
             up: Flow::new(Side::Server),
             down,
@@ -685,7 +706,7 @@ impl Relay {
         self.peer.as_ref()
     }
 
-    /// Relays until the tunnel ends, and closes both connections.
+    /// Relays until the tunnel ends, and closes both connections. For a tunnel that is [`committed`].
     ///
     /// Thousands of these may wait at a time. So the streams stay with the caller, as a future
     /// has room for each argument twice, and what follows the relay has its own allocations.
@@ -705,11 +726,8 @@ impl Relay {
         let (Some(a), Some(b)) = (client.as_mut(), server.as_mut()) else {
             return End::Finished;
         };
-        abortive(a, true);
-        abortive(b, true);
         let tls12 = b.tls12();
         let mut down_first = false;
-        activity.start();
         // A tunnel may just have rested, and tokio has not looked at its sockets yet.
         let rest = rest.map(|rest| (Instant::now(), rest));
         let first = idle.map(|idle| activity.idle_at(idle));
@@ -821,6 +839,7 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Socket,
     B: AsyncRead + AsyncWrite + Unpin + Socket,
 {
+    committed(&client, &server, activity);
     Relay::new(&[], None)
         .run(&mut Some(client), &mut Some(server), activity, idle, None)
         .await

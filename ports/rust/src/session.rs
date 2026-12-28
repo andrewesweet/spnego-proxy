@@ -32,7 +32,7 @@ use crate::http::wire::{Patience, Progress, ReadError, Source};
 use crate::log;
 use crate::net::{AllowList, ConnectPorts, Endpoint, NoProxy};
 use crate::splice::Socket;
-use crate::tunnel::{Activity, End, Paused, Prefixed, Relay, Side, Tracked};
+use crate::tunnel::{Activity, End, Paused, Prefixed, Relay, Side, Tracked, committed};
 
 /// Everything the sessions share.
 pub struct Config {
@@ -271,6 +271,7 @@ impl Session<'_, '_> {
                 let upstream = (!self.bypass).then(|| Arc::clone(&self.config.upstream.address));
                 let activity = server.activity();
                 let client = Tracked::new(client, Side::Client, Arc::clone(&activity));
+                committed(&client, &server.stream, &activity);
                 return Some(Box::new(Tunnel {
                     client: Some(Prefixed::new(buf, client)),
                     server: Some(Prefixed::new(server.buf, server.stream)),
@@ -981,6 +982,7 @@ pub(crate) struct Resting {
 impl Resting {
     #[cfg(test)]
     pub(crate) fn new(client: TcpStream, server: TcpStream, idle: Option<Duration>) -> Self {
+        committed(&client, &server, &Activity::new());
         Self {
             client: client.into_std().unwrap(),
             server: server.into_std().unwrap(),

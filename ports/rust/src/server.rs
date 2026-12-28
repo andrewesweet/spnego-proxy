@@ -82,6 +82,8 @@ pub async fn run(
         // Dropping the session futures resets open tunnels and emits their final records.
         sessions.wait().await;
     }
+    // Nothing is left to cut off, but the table of resting tunnels ends with this too.
+    force.cancel();
     drained
 }
 
