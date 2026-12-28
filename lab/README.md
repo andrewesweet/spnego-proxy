@@ -235,8 +235,8 @@ scenario for each.
 - A request that was sent up to 1 s before an attempt ends, or before the password file changes, may count
   as one after it. The breaker itself has 0.1 s for a request near its closing (BREAKER-9).
 - TUNNEL-13 leaves the bound of the buffer free. Clearly more than 16 MiB, the product's own limit in
-  [`spec/DIFFERENCES.md`](spec/DIFFERENCES.md), and 12 MiB for the kernel's buffers is a breach of that
-  promise. Between 16 and 28 MiB a run is undecided.
+  [`spec/DIFFERENCES.md`](spec/DIFFERENCES.md), is a breach of that promise. The lab fails a proxy that
+  holds more than 28 MiB itself. What the kernel holds is counted apart, because `tcp_rmem` decides it.
 - A byte is late only if the proxy, or its TCP, had it. A send that the lab cannot follow proves nothing.
 - The line `tunnel closed` has no time of its own (TUNNEL-20). The lab ends every process with a signal and
   reads its last lines before it says that one is missing.
