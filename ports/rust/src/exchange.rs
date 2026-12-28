@@ -1,11 +1,12 @@
 //! One request and its response, between a client connection and a server connection.
 
+use std::cell::Cell;
 use std::future::poll_fn;
-use std::io::{self, Write};
-use std::pin::Pin;
+use std::io;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
 use jiff::Timestamp;
@@ -15,11 +16,12 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ProxyError, tls_error};
-use crate::halves::Halves;
+use crate::halves::{Halves, Writer};
 use crate::http::body::{Framing, FramingError, ResponseBody, response_body};
 use crate::http::head::{
-    RESPONSE_HOP_BY_HOP, ResponseError, ResponseHead, Version, parse_response,
+    Digits, RESPONSE_HOP_BY_HOP, ResponseError, ResponseHead, Version, parse_response,
 };
+use crate::http::name::{self, Name};
 use crate::http::wire::{
     Coding, CopyError, Gather, Noted, Patience, Progress, ReadError, Source, copy_body,
 };
@@ -70,14 +72,16 @@ pub struct Terms<'a> {
     pub shutdown: &'a CancellationToken,
 }
 
-pub fn via(version: Version, pseudonym: &str) -> String {
-    format!("{} {pseudonym}", &version.as_str()[5..])
+/// The version of a message as Via writes it.
+pub fn version_digits(version: Version) -> &'static [u8] {
+    &version.as_str().as_bytes()[5..]
 }
 
 /// Sends `head` and the request body, and relays the response. The two overlap: a server may
 /// answer before it has the whole body, and a client may wait for `100 Continue` to send it.
 ///
-/// An error answer ends the upload. After any other the server gets the rest of it.
+/// An error answer ends the upload. After any other the server gets the rest of it. A server whose
+/// upload has stopped learns of that end only when its answer pauses.
 pub async fn exchange<C, S>(
     client: (&mut C, &mut BytesMut),
     server: (&mut S, &mut BytesMut),
@@ -92,48 +96,37 @@ where
     let (mut client_read, mut client_write) = client.0.halves();
     let (mut server_read, mut server_write) = server.0.halves();
     let patience = Patience::new(terms.response_timeout);
-    // A server can answer before the upload finishes. The final head may
-    // still be buffered when the client stops sending the request.
-    let server_answered = AtomicBool::new(false);
-    let upload_ends = AtomicBool::new(false);
-    // Without this a client that waited to be asked for its body will not send it any more.
-    let uploading = AtomicBool::new(!terms.expects_continue);
+    let course = Course {
+        uploading: AtomicBool::new(!terms.expects_continue),
+        ..Course::default()
+    };
     patience.consumed.store(
         matches!(framing, Framing::None | Framing::Length(0)),
         Ordering::Relaxed,
     );
 
-    let send = async {
-        let mut out = Gather::new(Noted::new(&mut server_write, &patience));
-        out.write_all(head).await.map_err(CopyError::Write)?;
-        let coding = if framing == Framing::Chunked {
-            Coding::Chunked { trailers: false }
-        } else {
-            Coding::Identity
-        };
-        let mut source = Source::heard_by(&mut client_read, client.1, &patience);
-        if terms.expects_continue && !matches!(framing, Framing::None | Framing::Length(0)) {
-            // The server's turn: it may not keep the client waiting for longer than the limit.
-            out.flush().await.map_err(CopyError::Write)?;
-            patience.set(Progress::AwaitingContinue(Instant::now()));
-            source.arrival().await.map_err(CopyError::Read)?;
-            patience.may_send();
-            uploading.store(true, Ordering::Relaxed);
-        }
-        copy_body(&mut source, framing, &mut out, coding).await
-    };
+    let client = (&mut client_read, client.1);
+    let send = send_request(
+        client,
+        &mut server_write,
+        head,
+        framing,
+        terms,
+        &patience,
+        &course,
+    );
     tokio::pin!(send);
     let mut sending = true;
     let result = {
         let answer = async {
             let mut source = Source::with_patience(&mut server_read, server.1, &patience);
             let head = final_head(&mut source, &mut client_write, &patience, terms).await?;
-            server_answered.store(true, Ordering::Relaxed);
+            course.server_answered.store(true, Ordering::Relaxed);
             if head.status >= 400 {
-                upload_ends.store(true, Ordering::Relaxed);
+                course.upload_ends.store(true, Ordering::Relaxed);
             }
             if patience.answer_begins() {
-                uploading.store(true, Ordering::Relaxed);
+                course.uploading.store(true, Ordering::Relaxed);
             }
             relay_response(head, &mut source, &mut client_write, &patience, terms).await
         };
@@ -144,25 +137,29 @@ where
             // go, each time, and the other would then never see that its socket is ready.
             let event = poll_fn(|cx| {
                 answer_first = !answer_first;
+                let ended = course.upload_ends.load(Ordering::Relaxed);
                 for turn in [answer_first, !answer_first] {
                     if turn {
                         if let Poll::Ready(result) = answer.as_mut().poll(cx) {
                             return Poll::Ready(Event::Answered(result));
                         }
-                    } else if sending
-                        && !upload_ends.load(Ordering::Relaxed)
-                        && let Poll::Ready(outcome) = send.as_mut().poll(cx)
-                    {
+                    } else if sending && let Poll::Ready(outcome) = send.as_mut().poll(cx) {
                         return Poll::Ready(Event::Uploaded(outcome));
                     }
+                }
+                // The upload may have had its turn before the answer ended it.
+                if course.upload_ends.load(Ordering::Relaxed) != ended {
+                    cx.waker().wake_by_ref();
                 }
                 Poll::Pending
             });
             match event.await {
                 Event::Uploaded(outcome) => {
                     sending = false;
-                    let answered = server_answered.load(Ordering::Relaxed);
-                    patience.set(after_upload(outcome, answered)?);
+                    // There is none if the upload stopped after the answer had begun.
+                    if let Some(outcome) = outcome {
+                        patience.set(after_upload(outcome)?);
+                    }
                 }
                 // Part of the request may still be unread. Then neither connection can be reused, as
                 // `relay_response` has seen in the progress.
@@ -170,11 +167,14 @@ where
             }
         }
     };
+    course.answer_over.store(true, Ordering::Relaxed);
     let consumed = || patience.consumed.load(Ordering::Relaxed);
     match result {
         Ok(true) => Ok(Done::Reusable),
         Ok(false) => {
-            if sending && uploading.load(Ordering::Relaxed) && !upload_ends.load(Ordering::Relaxed)
+            if sending
+                && course.uploading.load(Ordering::Relaxed)
+                && !course.upload_ends.load(Ordering::Relaxed)
             {
                 finish_upload(send, &mut server_read, &patience).await;
             }
@@ -193,14 +193,102 @@ where
     }
 }
 
+/// What the two directions of an exchange tell each other.
+#[derive(Default)]
+struct Course {
+    /// A server can answer before the upload finishes. The final head may still be buffered when
+    /// the client stops sending the request.
+    server_answered: AtomicBool,
+    /// All of the answer has been relayed, or it failed.
+    answer_over: AtomicBool,
+    /// No more of the request goes out, although it is not whole.
+    upload_ends: AtomicBool,
+    /// Without this a client that waited to be asked for its body will not send it any more.
+    uploading: AtomicBool,
+}
+
+/// Sends the request until it is whole or refused. An upload that stops after the answer has begun
+/// has no outcome: this then goes on until the server has been told, if the answer needs that.
+async fn send_request<R, S>(
+    client: (&mut R, &mut BytesMut),
+    server: &mut Writer<'_, S>,
+    head: &[u8],
+    framing: Framing,
+    terms: &Terms<'_>,
+    patience: &Patience,
+    course: &Course,
+) -> Option<Result<(), CopyError>>
+where
+    R: AsyncRead + Unpin + Socket,
+    S: Halves,
+{
+    let outcome = {
+        let mut upload = pin!(upload(
+            client, server, head, framing, terms, patience, course
+        ));
+        poll_fn(|cx| {
+            if course.upload_ends.load(Ordering::Relaxed) {
+                return Poll::Ready(None);
+            }
+            upload.as_mut().poll(cx).map(Some)
+        })
+        .await
+    };
+    match outcome {
+        // The answer has begun and does not depend on the rest of the request.
+        Some(Err(_)) if course.server_answered.load(Ordering::Relaxed) => {
+            course.upload_ends.store(true, Ordering::Relaxed);
+            patience.set(Progress::Refused(Instant::now()));
+        }
+        Some(outcome) => return Some(outcome),
+        None => {}
+    }
+    if !course.answer_over.load(Ordering::Relaxed) {
+        patience.answer_pauses().await;
+        server.end_sending();
+    }
+    None
+}
+
+/// Sends `head` and the whole body.
+async fn upload<R, W>(
+    client: (&mut R, &mut BytesMut),
+    server: &mut W,
+    head: &[u8],
+    framing: Framing,
+    terms: &Terms<'_>,
+    patience: &Patience,
+    course: &Course,
+) -> Result<(), CopyError>
+where
+    R: AsyncRead + Unpin + Socket,
+    W: AsyncWrite + Unpin + Socket,
+{
+    let mut out = Gather::new(Noted::new(server, patience));
+    out.write_all(head).await.map_err(CopyError::Write)?;
+    let coding = if framing == Framing::Chunked {
+        Coding::Chunked { trailers: false }
+    } else {
+        Coding::Identity
+    };
+    let mut source = Source::heard_by(client.0, client.1, patience);
+    if terms.expects_continue && !matches!(framing, Framing::None | Framing::Length(0)) {
+        // The server's turn: it may not keep the client waiting for longer than the limit.
+        out.flush().await.map_err(CopyError::Write)?;
+        patience.set(Progress::AwaitingContinue(Instant::now()));
+        source.arrival().await.map_err(CopyError::Read)?;
+        patience.may_send();
+        course.uploading.store(true, Ordering::Relaxed);
+    }
+    copy_body(&mut source, framing, &mut out, coding).await
+}
+
 /// How far the request has got when nothing more of it will be sent.
-fn after_upload(outcome: Result<(), CopyError>, answered: bool) -> Result<Progress, Failure> {
+fn after_upload(outcome: Result<(), CopyError>) -> Result<Progress, Failure> {
     match outcome {
         Ok(()) => Ok(Progress::Sent(Instant::now())),
         // A server that stopped listening may still have answered, so keep reading.
         Err(CopyError::Write(_)) => Ok(Progress::Refused(Instant::now())),
-        // The answer has begun and does not depend on the rest of the request.
-        Err(_) if answered => Ok(Progress::Refused(Instant::now())),
         Err(CopyError::Malformed) => Err(Failure::Answer(
             ProxyError::BadRequest,
             CopyError::Malformed.to_string(),
@@ -280,7 +368,8 @@ where
         }
         if terms.method == b"CONNECT" {
             if head.status > 599
-                || (head.version == Version::Http10 && head.fields.contains("Transfer-Encoding"))
+                || (head.version == Version::Http10
+                    && head.fields.contains(name::TRANSFER_ENCODING))
             {
                 return Err(Failure::Answer(
                     ProxyError::UnparseableResponse,
@@ -303,7 +392,7 @@ where
             return Ok(head);
         }
         // RFC 9112 §6.1. Such a server connection must end, whatever the final response says.
-        if head.version == Version::Http10 && head.fields.contains("Transfer-Encoding") {
+        if head.version == Version::Http10 && head.fields.contains(name::TRANSFER_ENCODING) {
             return Err(Failure::Answer(
                 ProxyError::UnparseableResponse,
                 "an HTTP/1.0 interim response has a Transfer-Encoding".into(),
@@ -343,12 +432,15 @@ where
         };
         Failure::Answer(answer, error.to_string())
     })?;
-    if body.chunked && head.fields.contains("Content-Length") {
+    if body.framing == Framing::UntilClose {
+        patience.until_close.store(true, Ordering::Relaxed);
+    }
+    if body.chunked && head.fields.contains(name::CONTENT_LENGTH) {
         log!(Warn, "TE/CL conflict resolved",
             "direction" => "response",
             "action" => "removed Content-Length per RFC 9112 §6.3",
-            "transfer_encoding" => join(&head, "Transfer-Encoding"),
-            "content_length" => join(&head, "Content-Length"));
+            "transfer_encoding" => join(&head, name::TRANSFER_ENCODING),
+            "content_length" => join(&head, name::CONTENT_LENGTH));
     }
     let reusable = !terms.closing
         && !head.closes()
@@ -386,7 +478,7 @@ where
     }
 }
 
-fn join(head: &ResponseHead, name: &str) -> String {
+fn join(head: &ResponseHead, name: Name<'_>) -> String {
     let values: Vec<_> = head
         .fields
         .get_all(name)
@@ -395,10 +487,34 @@ fn join(head: &ResponseHead, name: &str) -> String {
     values.join(", ")
 }
 
-fn http_date(time: Timestamp) -> String {
+thread_local! {
+    /// The second of the last date, and that date as text.
+    static DATE: Cell<(u64, [u8; 29])> = const { Cell::new((u64::MAX, [0; 29])) };
+}
+
+/// The time now, as in `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn http_date() -> [u8; 29] {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (second, text) = DATE.get();
+    if second == now {
+        return text;
+    }
+    let text = date_text(now);
+    DATE.set((now, text));
+    text
+}
+
+fn date_text(second: u64) -> [u8; 29] {
+    let time = i64::try_from(second).ok();
+    let time = time.and_then(|second| Timestamp::from_second(second).ok());
     DateTimePrinter::new()
-        .timestamp_to_rfc9110_string(&time)
-        .expect("only a year before 0 has no such form")
+        .timestamp_to_rfc9110_string(&time.unwrap_or(Timestamp::MAX))
+        .ok()
+        .and_then(|text| text.as_bytes().try_into().ok())
+        .expect("every year from 1970 to 9999 has this form")
 }
 
 /// Writes a response head for the client. Interim responses and successful
@@ -413,32 +529,60 @@ pub(crate) fn response_head(
     head.fields.remove_hop_by_hop(RESPONSE_HOP_BY_HOP);
     let chunked = body.is_some_and(|body| body.chunked) && terms.client == Version::Http11;
     if !chunked {
-        head.fields.remove("Trailer");
+        head.fields.remove(name::TRAILER);
     }
-    head.fields.push("Via", via(head.version, terms.pseudonym));
+    head.fields.push_parts(
+        name::VIA,
+        &[
+            version_digits(head.version),
+            b" ",
+            terms.pseudonym.as_bytes(),
+        ],
+    );
+    let status = Digits::new(head.status.into());
     if body.is_some() && terms.method == b"CONNECT" {
-        head.fields.push(
-            "Proxy-Status",
-            format_args!("spnego-proxy; received-status={}", head.status),
+        head.fields.push_parts(
+            name::PROXY_STATUS,
+            &[b"spnego-proxy; received-status=", status.as_bytes()],
         );
     }
     // RFC 9110 §6.6.1. The head has only just arrived, so now is the time of receipt.
-    if !head.fields.contains("Date") {
-        head.fields.push("Date", http_date(Timestamp::now()));
+    if !head.fields.contains(name::DATE) {
+        head.fields.push_parts(name::DATE, &[&http_date()]);
     }
     if let Some(body) = body {
         if let Some(length) = body.length {
-            head.fields.push("Content-Length", length);
+            let length = Digits::new(length);
+            head.fields
+                .push_parts(name::CONTENT_LENGTH, &[length.as_bytes()]);
         } else if chunked {
-            head.fields.push("Transfer-Encoding", "chunked");
+            head.fields
+                .push_parts(name::TRANSFER_ENCODING, &[b"chunked"]);
         }
     }
     if close {
-        head.fields.push("Connection", "close");
+        head.fields.push_parts(name::CONNECTION, &[b"close"]);
     }
     // RFC 9112 §2.3: the version is this proxy's own. Via tells which one arrived.
-    // Writing to a vector cannot fail.
-    let _ = write!(out, "HTTP/1.1 {} {}\r\n", head.status, head.reason);
+    for part in [b"HTTP/1.1 ", status.as_bytes(), b" ", &head.reason, b"\r\n"] {
+        out.extend_from_slice(part);
+    }
     head.fields.write_to(out);
     out.extend_from_slice(b"\r\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_have_the_form_of_http() {
+        assert_eq!(&date_text(784_111_777), b"Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(&date_text(u64::MAX), b"Thu, 30 Dec 9999 22:00:00 GMT");
+        // The remembered text goes with its second.
+        let before = date_text(0);
+        DATE.set((0, before));
+        assert_ne!(http_date(), before);
+        assert_eq!(DATE.get().1, http_date());
+    }
 }

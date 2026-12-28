@@ -46,7 +46,8 @@ Needs Rust 1.101.0 (rustup reads `rust-toolchain.toml`), a C compiler, CMake and
 
     cargo build --release
 
-`TOKIO_WORKER_THREADS` sets the number of worker threads. The default is one per CPU.
+`TOKIO_WORKER_THREADS` sets the number of worker threads. The default is one per CPU. With one, the
+main thread is the worker.
 `SPNEGO_PROXY_VERSION` and `SPNEGO_PROXY_COMMIT` at build time set what `-version` prints.
 
 ## Run
@@ -146,7 +147,9 @@ taken from the listen queue without waiting for a place, and counts towards Q un
 ### Bytes held (B)
 
 The proxy holds at most 1 MiB of tunnel or refusal body bytes per direction (B), excluding
-headers and the transport's own buffers. The Linux splice path takes at most 1 MiB into a pipe.
+headers and the transport's own buffers. The Linux splice path takes at most 512 KiB into a pipe.
+At most 64 pipes have that size, and the others hold 64 KiB, because Linux limits the pipes of a user
+to 64 MiB together.
 The copy path takes 64 KiB at a time and HTTP reads ahead by at most 16 KiB.
 
 ### Timeouts and drain
@@ -216,6 +219,17 @@ In a CONNECT target, a `Host` field or a malformed target it gets 400.
 The proxy reads the server's answer while it sends the request body. A final 4xx or 5xx ends
 the upload. The client gets the whole error with `Connection: close`, and the proxy reads on for
 at most 5 s (F) so that the rest of the body cannot destroy the answer.
+
+A server may read the request to its end before it finishes the error. So the proxy ends its
+sending to the server once the answer has paused for 5 s, or for half of R (`-response-timeout`)
+if that is shorter. Each part of the answer starts the pause again. An earlier end would make some
+servers drop the rest of their answer. The same holds when a client breaks off its upload after
+the answer has begun. A TLS upstream gets `close_notify` and FIN, or FIN alone if a TLS record is
+stuck half sent, because no alert fits there.
+
+An answer without a length and without chunks gets no such early end. Only the end of the
+connection ends it, so if the server dropped the rest, the client would take the cut text for the
+whole. If that server waits for the end of the request, the exchange ends when R has passed.
 
 After any other final answer the server gets the rest of the body, also when the answer is
 complete first. The client may pause as before. The upload ends early when the server closes the
@@ -369,6 +383,7 @@ changes and framing conflicts.
 | `http` | message heads (`head`), body framing (`body`) and copying (`wire`) |
 | `tunnel` | the relay behind a CONNECT and its idle timeout |
 | `splice`, `halves` | moving bulk data between sockets inside the kernel. Using a connection from both sides at once |
+| `random` | random bytes from the kernel |
 | `dial` | outgoing connections and TLS |
 | `auth` | `queue` (one thread owns the credentials), `breaker`, `password` (password source, rejection mark and proof limit), `krb5` (all calls into libkrb5) |
 

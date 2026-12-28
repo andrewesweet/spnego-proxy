@@ -226,8 +226,15 @@ impl Drop for Proxy {
 }
 
 /// TUNNEL-17. Use the real shutdown path, including the credential worker join.
+/// One worker is the main thread itself, and more are threads beside it.
 #[test]
 fn sigterm_ends_the_process_at_d_even_during_a_password_read() {
+    for workers in ["1", "2"] {
+        sigterm_during_a_password_read(workers);
+    }
+}
+
+fn sigterm_during_a_password_read(workers: &str) {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("krb5.conf");
     fs::write(&config, "[libdefaults]\n default_realm = A.TEST\n").unwrap();
@@ -255,7 +262,7 @@ fn sigterm_ends_the_process_at_d_even_during_a_password_read() {
             .arg(&config)
             .arg("-password-file")
             .arg(file.path())
-            .env("TOKIO_WORKER_THREADS", "1")
+            .env("TOKIO_WORKER_THREADS", workers)
             .env_remove("NO_PROXY")
             .env_remove("no_proxy")
             .stderr(Stdio::piped())

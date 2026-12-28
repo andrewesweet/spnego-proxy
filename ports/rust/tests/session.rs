@@ -8,11 +8,17 @@ use common::{
     RunningProxy, Wire, config, error_tokens, ok_tokens, parse_head, read_response, spawn_server,
 };
 use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
+use rcgen::{CertifiedKey, generate_simple_self_signed};
+use rustls::pki_types::PrivatePkcs8KeyDer;
+use rustls::{ServerConfig, SupportedProtocolVersion};
 use spnego_proxy::auth::{AuthError, Lent, Mint, TokenSource, queue};
+use spnego_proxy::dial::Tls;
 use spnego_proxy::net::NoProxy;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
 
 const CREDENTIAL_BODY: &str = "spnego-proxy error: proxy_configuration_error\n\nKerberos credentials are expired or unavailable.\n\nSuggested action: Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status.\n";
 const NEGOTIATION_BODY: &str = "spnego-proxy error: proxy_configuration_error\n\nSPNEGO negotiation with the KDC failed.\n\nSuggested action: Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable.\n";
@@ -1282,6 +1288,225 @@ async fn authenticated_keep_alive_skips_due_refresh_and_an_open_breaker() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
+/// How the client behaves whose upload is refused.
+#[derive(Clone, Copy, Debug)]
+enum Upload {
+    /// It sends 8 KiB and then waits, so nothing that the proxy writes is ever blocked.
+    Stalls,
+    /// It never pauses, and the server reads nothing for so long that a write gets stuck.
+    Floods,
+}
+
+/// How the server gives its answer of `refused`.
+#[derive(Clone, Copy, Debug)]
+enum Refusal {
+    /// It sends `ref`, reads nothing for a while, and sends the rest when the request has ended.
+    WaitsForTheEnd(Duration),
+    /// It sends four parts with this much time between them. It gives up if the request ends.
+    InParts(Duration),
+    /// It names no length, waits for this long after `ref`, and closes after the rest. It gives up
+    /// if the request ends.
+    WithoutLength(Duration),
+}
+
+/// Reads until the peer ends its sending. Returns whether that was in good order.
+async fn drain(stream: &mut (impl AsyncRead + Unpin)) -> bool {
+    let mut rest = vec![0; 65536];
+    loop {
+        match stream.read(&mut rest).await {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(stream: S, upload: Upload, refusal: Refusal) {
+    let (mut read, mut write) = tokio::io::split(stream);
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(read.read_u8().await.expect("read the head"));
+    }
+    if let Upload::Floods = upload {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let head = match refusal {
+        Refusal::WithoutLength(_) => &b"HTTP/1.1 413 Content Too Large\r\n\r\n"[..],
+        _ => b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\n\r\n",
+    };
+    write.write_all(head).await.expect("send the head");
+    let (parts, gap) = match refusal {
+        Refusal::WaitsForTheEnd(idle) => {
+            write.write_all(b"ref").await.expect("start the body");
+            write.flush().await.expect("start the body");
+            tokio::time::sleep(idle).await;
+            let clean = drain(&mut read).await;
+            // Only a TLS record that was cut off excuses an end without `close_notify`.
+            assert!(clean || matches!(upload, Upload::Floods), "no clean end");
+            write.write_all(b"used").await.expect("finish the body");
+            write.flush().await.expect("finish the body");
+            return;
+        }
+        Refusal::InParts(gap) => (&["re", "fu", "se", "d"][..], gap),
+        Refusal::WithoutLength(gap) => (&["ref", "used"][..], gap),
+    };
+    let send = async {
+        for (number, part) in parts.iter().enumerate() {
+            if number > 0 {
+                tokio::time::sleep(gap).await;
+            }
+            write.write_all(part.as_bytes()).await.expect("send a part");
+            write.flush().await.expect("send a part");
+        }
+        let _ = write.shutdown().await;
+    };
+    tokio::select! {
+        () = send => {}
+        _ = drain(&mut read) => {}
+    }
+}
+
+/// Runs a refused upload of 16 MiB. Returns how long the client waited for the whole answer.
+async fn refused_upload(
+    upload: Upload,
+    refusal: Refusal,
+    limit: Option<Duration>,
+    direct: bool,
+    tls: Option<&'static SupportedProtocolVersion>,
+) -> Duration {
+    const BODY: usize = 16 << 20;
+    let acceptor = tls.map(|version| {
+        let CertifiedKey { cert, signing_key } =
+            generate_simple_self_signed(["proxy.test".to_owned()]).unwrap();
+        let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)
+            .unwrap();
+        TlsAcceptor::from(Arc::new(config))
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let server = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        match acceptor {
+            None => refuse(stream, upload, refusal).await,
+            Some(tls) => {
+                let stream = tls.accept(stream).await.expect("handshake");
+                refuse(stream, upload, refusal).await;
+            }
+        }
+    });
+
+    let (tokens, _) = ok_tokens("tok");
+    let mut config = config(server, tokens);
+    config.response_timeout = limit;
+    if direct {
+        config.noproxy = NoProxy::parse("127.0.0.1");
+    }
+    if tls.is_some() {
+        config.upstream.tls = Some(Tls::new(&server.to_string(), "", true).unwrap());
+    }
+    let proxy = RunningProxy::start(config).await;
+    let mut client = TcpStream::connect(proxy.addr).await.expect("connect");
+    let begin = Instant::now();
+    let head = format!(
+        "POST http://{server}/ HTTP/1.1\r\nHost: {server}\r\nContent-Length: {BODY}\r\n\r\n"
+    );
+    client.write_all(head.as_bytes()).await.expect("send head");
+    let (mut read, mut write) = client.split();
+    let send = async {
+        let size = match upload {
+            Upload::Stalls => 8 << 10,
+            Upload::Floods => BODY,
+        };
+        // The proxy closes the connection at some point, whether or not all of it was sent.
+        let _ = write.write_all(&vec![b'x'; size]).await;
+        std::future::pending::<()>().await;
+    };
+    let case = format!("{upload:?}, {refusal:?}, {limit:?}, direct: {direct}, TLS: {tls:?}");
+    let mut answer = Vec::new();
+    let receive = async {
+        while !answer.ends_with(b"\r\n\r\nrefused") {
+            let n = read.read_buf(&mut answer).await.expect(&case);
+            assert!(n > 0, "{case}: cut: {}", String::from_utf8_lossy(&answer));
+        }
+    };
+    tokio::select! {
+        done = timeout(Duration::from_secs(8), receive) => done.expect(&case),
+        () = send => unreachable!(),
+    }
+    assert!(answer.starts_with(b"HTTP/1.1 413 "), "{case}");
+    begin.elapsed()
+}
+
+/// Runs a refused upload on every route and with both clients, all at the same time.
+async fn refused_uploads(refusal: Refusal, limit: Option<Duration>) -> Duration {
+    let mut runs = tokio::task::JoinSet::new();
+    for upload in [Upload::Stalls, Upload::Floods] {
+        for (direct, tls) in [
+            (true, None),
+            (false, None),
+            (false, Some(&rustls::version::TLS12)),
+            (false, Some(&rustls::version::TLS13)),
+        ] {
+            runs.spawn(refused_upload(upload, refusal, limit, direct, tls));
+        }
+    }
+    runs.join_all().await.into_iter().min().expect("some runs")
+}
+
+/// HTTP-18. A server may read a request that it refused to its end before it finishes the answer.
+/// It gets that end when it has been silent for 5 s, or for half the response limit.
+#[tokio::test]
+async fn a_server_that_waits_for_the_end_of_a_refused_upload_gets_it() {
+    let seconds = Duration::from_secs;
+    // The proxy ends its side while a flooded server still reads nothing, in the first two.
+    let late = Refusal::WaitsForTheEnd(Duration::from_millis(5500));
+    let ready = Refusal::WaitsForTheEnd(Duration::ZERO);
+    let (default, unlimited, short, prompt) = tokio::join!(
+        refused_uploads(late, Some(seconds(300))),
+        refused_uploads(late, None),
+        refused_uploads(ready, Some(seconds(2))),
+        refused_uploads(ready, Some(seconds(300))),
+    );
+    for (waited, pause) in [(default, 5), (unlimited, 5), (short, 1), (prompt, 5)] {
+        assert!(waited >= seconds(pause), "{waited:?} for {pause} s");
+    }
+}
+
+/// HTTP-18. Some servers drop the rest of their answer when the request ends too early. As long as
+/// parts of it keep coming, they must not see an end, however long the whole takes.
+#[tokio::test]
+async fn a_server_that_still_answers_a_refused_upload_sees_no_end() {
+    tokio::join!(
+        refused_uploads(
+            Refusal::InParts(Duration::from_secs(2)),
+            Some(Duration::from_secs(300)),
+        ),
+        refused_uploads(Refusal::InParts(Duration::from_secs(2)), None),
+        refused_uploads(
+            Refusal::InParts(Duration::from_millis(400)),
+            Some(Duration::from_secs(2)),
+        ),
+    );
+}
+
+/// HTTP-18. If only the end of the connection ends the answer, a server that drops the rest leaves a
+/// cut text that looks complete. So the request does not end before that answer, even in a pause.
+#[tokio::test]
+async fn a_refused_upload_does_not_end_before_an_answer_without_a_length() {
+    let seconds = Duration::from_secs;
+    tokio::join!(
+        refused_uploads(Refusal::WithoutLength(seconds(6)), Some(seconds(300))),
+        refused_uploads(Refusal::WithoutLength(seconds(6)), None),
+        refused_uploads(Refusal::WithoutLength(seconds(2)), Some(seconds(3))),
+    );
+}
+
 /// HTTP-18. The client learns of the error before it has sent its body, and goes on sending for
 /// longer than an ordinary close would wait.
 #[tokio::test]
@@ -1313,4 +1538,124 @@ async fn an_early_error_survives_a_client_that_keeps_sending() {
     let (rest, error) = client.read_to_eof().await;
     assert!(rest.is_empty() && error.is_none(), "{error:?}");
     assert_eq!(uploaded.recv().await, Some(0), "the upload went on");
+}
+
+/// TUNNEL-6. The agreement arrives within the limit of the setup, but the only thread is busy until
+/// after it. Then the limit was first, and the client may not hear of a tunnel.
+#[tokio::test]
+async fn an_agreement_that_is_seen_after_the_setup_limit_opens_no_tunnel() {
+    use std::io::{Read, Write};
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = upstream.local_addr().unwrap();
+    let agreed = std::thread::spawn(move || {
+        let (mut stream, _) = upstream.accept().unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            head.extend(byte);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        let _ = stream.read(&mut [0]);
+    });
+    let (tokens, _) = ok_tokens("tok");
+    let mut config = config(address, tokens);
+    config.tunnel_setup_timeout = Some(Duration::from_millis(300));
+    let proxy = RunningProxy::start(config).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    client
+        .write_all(b"CONNECT x.test:443 HTTP/1.1\r\nHost: x.test:443\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    std::thread::sleep(Duration::from_millis(500));
+    let response = read_response(&mut client).await;
+    assert_eq!(response.status(), 504);
+    assert_eq!(
+        response.header("Proxy-Status"),
+        Some("spnego-proxy; error=http_response_timeout")
+    );
+    drop(client);
+    agreed.join().unwrap();
+}
+
+/// TUNNEL-6. The first limit counts, also when both have passed before the only thread looks again.
+#[tokio::test]
+async fn the_first_of_two_limits_names_the_failure_even_when_both_are_seen_late() {
+    for (response, setup, expected) in [
+        (200, 500, "connection_read_timeout"),
+        (500, 200, "http_response_timeout"),
+    ] {
+        let upstream = scripted(|_, mut wire| async move {
+            let _ = wire.read_head_bytes().await;
+            let _ = wire.read_to_eof().await;
+        })
+        .await;
+        let (tokens, _) = ok_tokens("tok");
+        let mut config = config(upstream, tokens);
+        config.response_timeout = Some(Duration::from_millis(response));
+        config.tunnel_setup_timeout = Some(Duration::from_millis(setup));
+        let proxy = RunningProxy::start(config).await;
+        let mut client = Wire::connect(proxy.addr).await;
+        client
+            .write_all(b"CONNECT x.test:443 HTTP/1.1\r\nHost: x.test:443\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::thread::sleep(Duration::from_millis(700));
+        let answer = read_response(&mut client).await;
+        assert_eq!(answer.status(), 504);
+        let status = format!("spnego-proxy; error={expected}");
+        assert_eq!(answer.header("Proxy-Status"), Some(status.as_str()));
+    }
+}
+
+/// TUNNEL-17. Tunnels that always have bytes to move may not delay the end at D.
+#[tokio::test]
+async fn busy_tunnels_do_not_delay_the_end_of_the_drain() {
+    use std::io::{Read, Write};
+    const DRAIN: Duration = Duration::from_millis(400);
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = upstream.local_addr().unwrap();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = upstream.accept() {
+            std::thread::spawn(move || {
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+                while stream.write_all(&vec![1; 1 << 18]).is_ok() {}
+            });
+        }
+    });
+    let (tokens, _) = ok_tokens("tok");
+    let proxy = RunningProxy::start_with_drain(config(address, tokens), Some(DRAIN)).await;
+    let clients: Vec<_> = (0..3)
+        .map(|_| {
+            let address = proxy.addr;
+            std::thread::spawn(move || {
+                let mut stream = std::net::TcpStream::connect(address).unwrap();
+                stream
+                    .write_all(b"CONNECT x.test:443 HTTP/1.1\r\nHost: x.test:443\r\n\r\n")
+                    .unwrap();
+                let (mut buffer, mut total) = (vec![0; 1 << 18], 0);
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(count @ 1..) => total += count,
+                        end => return (total, end),
+                    }
+                }
+            })
+        })
+        .collect();
+    tokio::time::sleep(DRAIN).await;
+    let start = Instant::now();
+    proxy.cancel();
+    assert!(!proxy.wait().await);
+    let taken = start.elapsed();
+    assert!(taken >= DRAIN && taken < DRAIN * 2, "{taken:?}");
+    for client in clients {
+        let (total, end) = client.join().unwrap();
+        assert!(total > 10 << 20, "{total} bytes");
+        assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+    }
 }

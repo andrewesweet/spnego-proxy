@@ -8,7 +8,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::AsyncWrite;
 
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -16,19 +15,21 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::queue::{Stamp, Tokens};
-use crate::dial::{Conn, Dialer, Upstream};
+use crate::dial::{Conn, Dialer, Stream, Upstream, by};
 use crate::error::ProxyError;
 use crate::exchange::{
-    Done, Failure, LINGER, Terms, exchange, final_head, relay_response, response_head, via,
+    Done, Failure, LINGER, Terms, exchange, final_head, relay_response, response_head,
+    version_digits,
 };
 use crate::http::body::{Framing, FramingError, request_framing};
 use crate::http::head::{
-    REQUEST_HOP_BY_HOP, RequestError, RequestHead, Target, Version, parse_request,
+    Digits, REQUEST_HOP_BY_HOP, RequestError, RequestHead, Target, parse_request,
 };
+use crate::http::name;
 use crate::http::wire::{Patience, Progress, ReadError, Source};
 use crate::log;
 use crate::net::{AllowList, ConnectPorts, Endpoint, NoProxy};
-use crate::tunnel::{End, Prefixed, Relay, Side, Tracked};
+use crate::tunnel::{Activity, End, Prefixed, Relay, Side, Tracked};
 
 /// Everything the sessions share.
 pub struct Config {
@@ -155,12 +156,9 @@ struct Session<'a> {
 
 /// A client and a server that talk to each other through this proxy.
 struct Tunnel {
-    client: TcpStream,
-    /// Bytes read ahead from the client.
-    buf: BytesMut,
-    server: Conn,
-    /// The server's name in the request.
-    target: String,
+    client: Option<Prefixed<Tracked<TcpStream>>>,
+    server: Option<Prefixed<Stream>>,
+    activity: Arc<Activity>,
     relay: Relay,
 }
 
@@ -178,8 +176,8 @@ pub fn serve(
     let client_addr = SocketAddr::new(client_addr.ip().to_canonical(), client_addr.port());
     let conversation = Box::pin(converse(client, client_addr, config, shutdown));
     async move {
-        if let Some(tunnel) = conversation.await {
-            Box::pin(tunnel.run(client_addr, idle)).await;
+        if let Some(mut tunnel) = conversation.await {
+            tunnel.run(idle).await;
         }
         log!(Debug, "stop processing request", "client_addr" => client_addr);
     }
@@ -191,7 +189,7 @@ async fn converse(
     client_addr: SocketAddr,
     config: Arc<Config>,
     shutdown: CancellationToken,
-) -> Option<Tunnel> {
+) -> Option<Box<Tunnel>> {
     config.dialer.tune(&client);
     log!(Debug, "new client", "client_addr" => client_addr);
     let mut session = Session {
@@ -240,7 +238,7 @@ impl Session<'_> {
         }
     }
 
-    async fn finish(self, end: Next) -> Option<Tunnel> {
+    async fn finish(self, end: Next) -> Option<Box<Tunnel>> {
         let Self {
             mut client,
             buf,
@@ -266,14 +264,14 @@ impl Session<'_> {
             }
             Next::Tunnel(server, target, answer) => {
                 let upstream = (!self.bypass).then(|| self.config.upstream.address.clone());
-                let relay = Relay::new(&answer, Some((self.client_addr, target.clone(), upstream)));
-                return Some(Tunnel {
-                    client,
-                    buf,
-                    server: *server,
-                    target,
-                    relay,
-                });
+                let activity = server.activity();
+                let client = Tracked::new(client, Side::Client, Arc::clone(&activity));
+                return Some(Box::new(Tunnel {
+                    client: Some(Prefixed::new(buf, client)),
+                    server: Some(Prefixed::new(server.buf, server.stream)),
+                    activity,
+                    relay: Relay::new(&answer, Some((self.client_addr, target, upstream))),
+                }));
             }
             Next::ClientOnly | Next::Continue | Next::Drop => {}
         }
@@ -357,8 +355,8 @@ impl Session<'_> {
                     log!(Warn, "TE/CL conflict resolved",
                         "direction" => "request",
                         "action" => "rejected per RFC 9112 §6.1",
-                        "transfer_encoding" => list("Transfer-Encoding"),
-                        "content_length" => list("Content-Length"));
+                        "transfer_encoding" => list(name::TRANSFER_ENCODING),
+                        "content_length" => list(name::CONTENT_LENGTH));
                 }
                 Err(self.refuse(&error.to_string(), with_body).await)
             }
@@ -428,7 +426,7 @@ impl Session<'_> {
         let pseudonym = &self.config.pseudonym;
         let seen = head
             .fields
-            .get_all("Via")
+            .get_all(name::VIA)
             .map(String::from_utf8_lossy)
             .find(|via| via.contains(pseudonym.as_str()));
         if let Some(via) = seen {
@@ -472,10 +470,10 @@ impl Session<'_> {
                     answer
                 }
             })?;
-        let mut dialer = self.config.dialer;
-        dialer.cap(deadline);
-        let conn = dialer
-            .upstream(&self.config.upstream)
+        let conn = self
+            .config
+            .dialer
+            .upstream(&self.config.upstream, deadline)
             .await
             .map_err(|(answer, error)| {
                 log!(Error, "failed to connect to proxy",
@@ -493,9 +491,8 @@ impl Session<'_> {
         path: &str,
         deadline: Option<Instant>,
     ) -> Result<Conn, ProxyError> {
-        let mut dialer = self.config.dialer;
-        dialer.cap(deadline);
-        dialer.direct(target).await.map_err(|(answer, error)| {
+        let dial = self.config.dialer.direct(target, deadline);
+        dial.await.map_err(|(answer, error)| {
             let message = if answer == ProxyError::ConnectionTimeout {
                 "noproxy direct dial timeout"
             } else {
@@ -534,7 +531,7 @@ impl Session<'_> {
                 Ok((conn, token, stamp)) => {
                     self.stamp = Some(stamp);
                     head.fields
-                        .push("Proxy-Authorization", format_args!("Negotiate {token}"));
+                        .push(name::PROXY_AUTHORIZATION, format_args!("Negotiate {token}"));
                     (conn, head.to_bytes(true), 0)
                 }
                 Err(error) => return self.answer(error, with_body).await,
@@ -591,11 +588,19 @@ impl Session<'_> {
     /// Replaces the fields that belong to the client's connection with this proxy's own.
     fn prepare(&self, head: &mut RequestHead, framing: Framing) {
         head.fields.remove_hop_by_hop(REQUEST_HOP_BY_HOP);
+        let pseudonym = self.config.pseudonym.as_bytes();
+        let version = version_digits(head.version);
         head.fields
-            .push("Via", via(head.version, &self.config.pseudonym));
+            .push_parts(name::VIA, &[version, b" ", pseudonym]);
         match framing {
-            Framing::Length(length) => head.fields.push("Content-Length", length),
-            Framing::Chunked => head.fields.push("Transfer-Encoding", "chunked"),
+            Framing::Length(length) => {
+                let length = Digits::new(length);
+                head.fields
+                    .push_parts(name::CONTENT_LENGTH, &[length.as_bytes()]);
+            }
+            Framing::Chunked => head
+                .fields
+                .push_parts(name::TRANSFER_ENCODING, &[b"chunked"]),
             Framing::None | Framing::UntilClose => {}
         }
     }
@@ -603,15 +608,16 @@ impl Session<'_> {
     fn add_forwarding_fields(&self, head: &mut RequestHead) {
         if self.config.forwarded {
             head.fields.push(
-                "Forwarded",
-                format_args!("for=_{};proto=http", random_hex()),
+                name::FORWARDED,
+                format_args!("for=_{};proto=http", crate::random::hex()),
             );
         }
         if self.config.x_forwarded_for {
-            head.fields.push("X-Forwarded-For", self.client_addr.ip());
+            head.fields
+                .push(name::X_FORWARDED_FOR, self.client_addr.ip());
             for (name, value) in [
-                ("X-Forwarded-Proto", "http"),
-                ("X-Forwarded-Host", head.authority.as_str()),
+                (name::X_FORWARDED_PROTO, "http"),
+                (name::X_FORWARDED_HOST, head.authority.as_str()),
             ] {
                 head.fields.set(name, value);
             }
@@ -630,7 +636,7 @@ impl Session<'_> {
         let terms = Terms {
             method: &head.method,
             client: head.version,
-            expects_continue: head.fields.list_has("Expect", "100-continue"),
+            expects_continue: head.fields.list_has(name::EXPECT, "100-continue"),
             closing,
             authenticated: through_upstream,
             pseudonym: &self.config.pseudonym,
@@ -742,7 +748,7 @@ impl Session<'_> {
                 Err(error) => return self.answer(error, true).await,
             };
             head.fields
-                .set("Proxy-Authorization", format_args!("Negotiate {token}"));
+                .set(name::PROXY_AUTHORIZATION, format_args!("Negotiate {token}"));
             match self.connect_upstream(&mut conn, &head, deadline).await {
                 Ok(Some(answer)) => return self.open_tunnel(conn, answer, &head),
                 Ok(None) => return Next::Close,
@@ -783,20 +789,25 @@ impl Session<'_> {
             let terms = Terms {
                 method: &head.method,
                 client: head.version,
-                expects_continue: head.fields.list_has("Expect", "100-continue"),
+                expects_continue: head.fields.list_has(name::EXPECT, "100-continue"),
                 closing: true,
                 authenticated: true,
                 pseudonym: &self.config.pseudonym,
                 response_timeout: self.config.response_timeout,
                 shutdown: self.shutdown,
             };
-            let response = setup(
-                deadline,
-                "http_response_timeout",
-                final_head(&mut source, &mut client, &patience, &terms),
-            )
-            .await
-            .map_err(setup_failed)??;
+            let answer = final_head(&mut source, &mut client, &patience, &terms);
+            let response = match setup(deadline, "http_response_timeout", answer).await {
+                Ok(response) => response?,
+                // Both limits may have passed before this task got its turn. The first one counts.
+                Err(_) if patience.ran_out_before(deadline) => {
+                    return Err(Failure::Answer(
+                        ProxyError::ResponseTimeout,
+                        "timed out".into(),
+                    ));
+                }
+                Err(error) => return Err(setup_failed(error)),
+            };
             if (200..300).contains(&response.status) {
                 // Queue the complete head ahead of any tunnel bytes already read.
                 let mut answer = Vec::new();
@@ -843,8 +854,8 @@ impl Session<'_> {
         };
         match result {
             Ok(conn) => {
-                let via = via(Version::Http11, &self.config.pseudonym);
-                let answer = format!("HTTP/1.1 200 OK\r\nVia: {via}\r\n\r\n");
+                let pseudonym = &self.config.pseudonym;
+                let answer = format!("HTTP/1.1 200 OK\r\nVia: 1.1 {pseudonym}\r\n\r\n");
                 self.open_tunnel(conn, answer.into_bytes(), head)
             }
             Err(error) => self.answer(error, true).await,
@@ -861,15 +872,15 @@ impl Session<'_> {
 
 impl Tunnel {
     /// Relays until the tunnel ends.
-    async fn run(mut self, from: SocketAddr, idle: Option<Duration>) {
-        let activity = self.server.activity();
-        let client = Prefixed::new(
-            self.buf,
-            Tracked::new(self.client, Side::Client, Arc::clone(&activity)),
-        );
-        let server = Prefixed::new(self.server.buf, self.server.stream);
-        let end = self.relay.run(client, server, &activity, idle).await;
-        let to = self.target;
+    async fn run(&mut self, idle: Option<Duration>) {
+        let end = self
+            .relay
+            .run(&mut self.client, &mut self.server, &self.activity, idle)
+            .await;
+        let (from, to) = match self.relay.names() {
+            Some((from, to, _)) => (*from, to.as_str()),
+            None => return,
+        };
         match end {
             End::Finished => log!(Debug, "forward done", "from" => from, "to" => to),
             End::Idle => {
@@ -896,12 +907,7 @@ async fn setup<T>(
     let Some(at) = deadline else {
         return Ok(work.await);
     };
-    if at <= Instant::now() {
-        return Err(ProxyError::SetupTimeout(stage));
-    }
-    tokio::time::timeout_at(at, work)
-        .await
-        .map_err(|_| ProxyError::SetupTimeout(stage))
+    by(at, work).await.ok_or(ProxyError::SetupTimeout(stage))
 }
 
 enum Hops {
@@ -917,14 +923,14 @@ fn max_forwards(head: &mut RequestHead) -> Hops {
     }
     let left = head
         .fields
-        .get_all("Max-Forwards")
+        .get_all(name::MAX_FORWARDS)
         .next()
         .and_then(|value| std::str::from_utf8(value).ok()?.parse::<i64>().ok());
     match left {
         None => Hops::Forward,
         Some(..=0) => Hops::Exhausted,
         Some(left) => {
-            head.fields.set("Max-Forwards", left - 1);
+            head.fields.set(name::MAX_FORWARDS, left - 1);
             Hops::Forward
         }
     }
@@ -943,15 +949,6 @@ fn local_answer(head: &RequestHead) -> Vec<u8> {
         .to_vec()
 }
 
-/// Eight random lower-case hexadecimal digits.
-pub fn random_hex() -> String {
-    let mut bytes = [0; 4];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .expect("the operating system provides random numbers");
-    format!("{:08x}", u32::from_be_bytes(bytes))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -964,7 +961,7 @@ mod tests {
     #[test]
     fn a_tunnel_needs_little_memory() {
         let size = size_of_output(serve);
-        assert!(size <= 1536, "{size} bytes");
+        assert!(size <= 640, "{size} bytes");
     }
 
     #[tokio::test]

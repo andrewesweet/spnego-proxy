@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
-use aws_lc_rs::{hmac, rand};
+use aws_lc_rs::hmac;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use tokio_util::sync::CancellationToken;
@@ -347,8 +347,9 @@ impl<L: Login> PasswordSource<L> {
     }
 
     pub fn with_limits(login: L, secret: Secret, limit: u32, pause: Duration) -> Self {
-        let key = hmac::Key::generate(hmac::HMAC_SHA256, &rand::SystemRandom::new())
-            .expect("the operating system provides random numbers");
+        let mut key = Zeroizing::new([0; 32]);
+        crate::random::fill(&mut *key);
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &*key);
         Self {
             login,
             input: Input {

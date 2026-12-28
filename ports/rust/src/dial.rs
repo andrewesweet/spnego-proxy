@@ -3,7 +3,7 @@
 use std::fs;
 use std::future::poll_fn;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Shutdown, SocketAddr};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -101,6 +101,16 @@ impl Halves for Stream {
             Stream::Tls(_) => halves::shared(self),
         }
     }
+
+    /// `close_notify` fits only behind a whole record. If the server's window is full in the
+    /// middle of one, only the transport ends.
+    fn end_sending(&mut self) {
+        if !halves::shut_down_now(self)
+            && let Some(tcp) = self.tcp()
+        {
+            let _ = SockRef::from(tcp).shutdown(Shutdown::Write);
+        }
+    }
 }
 
 /// A connection with the bytes read ahead from it.
@@ -141,22 +151,32 @@ pub struct Dialer {
 type DialError = (ProxyError, io::Error);
 
 impl Dialer {
-    pub fn cap(&mut self, deadline: Option<Instant>) {
-        if let Some(at) = deadline {
-            let left = at.saturating_duration_since(Instant::now());
-            self.timeout = Some(self.timeout.map_or(left, |limit| limit.min(left)));
-        }
-    }
-    pub async fn direct(&self, target: &Endpoint) -> Result<Conn, DialError> {
-        self.dial(&target.to_string(), None).await
+    /// When an attempt that begins now has to be over: after its own time, and never past `end`.
+    fn deadline(&self, end: Option<Instant>) -> Option<Instant> {
+        let own = self.timeout.map(|limit| Instant::now() + limit);
+        own.into_iter().chain(end).min()
     }
 
-    pub async fn upstream(&self, upstream: &Upstream) -> Result<Conn, DialError> {
-        self.dial(&upstream.address, upstream.tls.as_ref()).await
+    pub async fn direct(&self, target: &Endpoint, end: Option<Instant>) -> Result<Conn, DialError> {
+        self.dial(&target.to_string(), None, end).await
     }
 
-    async fn dial(&self, address: &str, tls: Option<&Tls>) -> Result<Conn, DialError> {
-        let deadline = self.timeout.map(|limit| Instant::now() + limit);
+    pub async fn upstream(
+        &self,
+        upstream: &Upstream,
+        end: Option<Instant>,
+    ) -> Result<Conn, DialError> {
+        self.dial(&upstream.address, upstream.tls.as_ref(), end)
+            .await
+    }
+
+    async fn dial(
+        &self,
+        address: &str,
+        tls: Option<&Tls>,
+        end: Option<Instant>,
+    ) -> Result<Conn, DialError> {
+        let deadline = self.deadline(end);
         let stream = if let Ok(addr) = address.parse::<SocketAddr>() {
             connect(deadline, &[addr]).await?
         } else {
@@ -221,9 +241,20 @@ async fn within<T>(
 ) -> io::Result<T> {
     match deadline {
         None => work.await,
-        Some(at) if at <= Instant::now() => Err(io::ErrorKind::TimedOut.into()),
-        Some(at) => tokio::time::timeout_at(at, work).await?,
+        Some(at) => by(at, work)
+            .await
+            .unwrap_or_else(|| Err(io::ErrorKind::TimedOut.into())),
     }
+}
+
+/// The result of `work`, if it is there before `at`. tokio's `timeout_at` asks the work first, so
+/// a task that gets its turn late would take a result that came after the limit.
+pub(crate) async fn by<T>(at: Instant, work: impl Future<Output = T>) -> Option<T> {
+    if at <= Instant::now() {
+        return None;
+    }
+    let result = tokio::time::timeout_at(at, work).await.ok()?;
+    (Instant::now() < at).then_some(result)
 }
 
 /// DNS and TLS use the same deadline. A KDC gives us its share of L instead.
@@ -508,22 +539,20 @@ mod tests {
             ([v6, v4], Duration::from_secs(30), Some(second)),
         ] {
             let start = Instant::now();
-            let mut dialer = Dialer {
+            let dialer = Dialer {
                 timeout: Some(dial_limit),
                 keepalive: None,
             };
-            dialer.cap(setup_limit.map(|limit| start + limit));
-            assert_eq!(dialer.timeout, Some(second));
-            let result = try_addresses(
-                dialer.timeout.map(|limit| start + limit),
-                &pair,
-                |addr| async move {
-                    if addr == pair[0] {
-                        std::future::pending::<()>().await;
-                    }
-                    Ok(addr)
-                },
-            )
+            let deadline = dialer.deadline(setup_limit.map(|limit| start + limit));
+            assert_eq!(deadline, Some(start + second));
+            // The end of the setup stays where it is, however late the attempt begins.
+            assert_eq!(dialer.deadline(Some(start)), Some(start));
+            let result = try_addresses(deadline, &pair, |addr| async move {
+                if addr == pair[0] {
+                    std::future::pending::<()>().await;
+                }
+                Ok(addr)
+            })
             .await
             .unwrap();
             assert_eq!(result, pair[1]);

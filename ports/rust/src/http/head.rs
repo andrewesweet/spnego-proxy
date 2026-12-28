@@ -10,6 +10,7 @@ use std::ops::Range;
 
 use bytes::{Bytes, BytesMut};
 
+use super::name::{self, Name};
 use crate::net::Authority;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,6 +55,8 @@ struct Span {
 struct Line {
     name: Span,
     value: Span,
+    /// Which known name it has, as a bit, or zero.
+    known: u32,
 }
 
 /// The header fields of a message, in the order and spelling they arrived in.
@@ -65,6 +68,8 @@ pub struct Fields {
     received: Bytes,
     added: Vec<u8>,
     lines: Vec<Line>,
+    /// The bits of the known names among the lines. Some may be gone.
+    known: u32,
 }
 
 impl PartialEq for Fields {
@@ -120,74 +125,140 @@ impl Fields {
         self.lines.iter().map(|&line| self.field(line))
     }
 
-    pub fn get_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> {
-        self.iter()
-            .filter(move |field| field.name.eq_ignore_ascii_case(name.as_bytes()))
-            .map(|field| field.value)
+    fn is(&self, line: &Line, name: Name<'_>) -> bool {
+        line.known == name.bit
+            && (name.bit != 0
+                || self
+                    .text(line.name)
+                    .eq_ignore_ascii_case(name.text.as_bytes()))
     }
 
-    pub fn contains(&self, name: &str) -> bool {
+    pub fn get_all<'a>(&'a self, name: impl Into<Name<'a>>) -> impl Iterator<Item = &'a [u8]> {
+        let name = name.into();
+        let lines = if name.bit == 0 || self.known & name.bit != 0 {
+            &self.lines[..]
+        } else {
+            &[]
+        };
+        lines
+            .iter()
+            .filter(move |line| self.is(line, name))
+            .map(|line| self.text(line.value))
+    }
+
+    pub fn contains<'a>(&'a self, name: impl Into<Name<'a>>) -> bool {
         self.get_all(name).next().is_some()
     }
 
     /// The members of a comma-separated list field, across all of its lines.
-    pub fn list<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> {
+    pub fn list<'a>(&'a self, name: impl Into<Name<'a>>) -> impl Iterator<Item = &'a [u8]> {
         self.get_all(name)
             .flat_map(|value| value.split(|&b| b == b','))
             .map(<[u8]>::trim_ascii)
             .filter(|member| !member.is_empty())
     }
 
-    pub fn list_has(&self, name: &str, member: &str) -> bool {
+    pub fn list_has<'a>(&'a self, name: impl Into<Name<'a>>, member: &str) -> bool {
         self.list(name)
             .any(|m| m.eq_ignore_ascii_case(member.as_bytes()))
     }
 
-    pub fn push(&mut self, name: &str, value: impl Display) {
-        let name = self.add(|out| out.extend_from_slice(name.as_bytes()));
+    pub fn push<'a>(&mut self, name: impl Into<Name<'a>>, value: impl Display) {
+        let Name { text, bit: known } = name.into();
+        let name = self.add(|out| out.extend_from_slice(text.as_bytes()));
         let value = self.add(|out| {
             // Writing to a vector cannot fail.
             let _ = write!(out, "{value}");
         });
-        self.lines.push(Line { name, value });
+        self.known |= known;
+        self.lines.push(Line { name, value, known });
+    }
+
+    /// The same as [`Self::push`] for a value in pieces, without the formatter.
+    pub fn push_parts<'a>(&mut self, name: impl Into<Name<'a>>, value: &[&[u8]]) {
+        let Name { text, bit: known } = name.into();
+        let name = self.add(|out| out.extend_from_slice(text.as_bytes()));
+        let value = self.add(|out| {
+            for part in value {
+                out.extend_from_slice(part);
+            }
+        });
+        self.known |= known;
+        self.lines.push(Line { name, value, known });
     }
 
     /// Replaces every line of a field with one.
-    pub fn set(&mut self, name: &str, value: impl Display) {
+    pub fn set<'a>(&mut self, name: impl Into<Name<'a>>, value: impl Display) {
+        let name = name.into();
         self.remove(name);
         self.push(name, value);
     }
 
-    fn retain(&mut self, keep: impl Fn(&[u8]) -> bool) {
+    fn retain(&mut self, keep: impl Fn(&Self, &Line) -> bool) {
         let mut lines = std::mem::take(&mut self.lines);
-        lines.retain(|line| keep(self.text(line.name)));
+        lines.retain(|line| keep(self, line));
         self.lines = lines;
     }
 
-    pub fn remove(&mut self, name: &str) {
-        self.retain(|field| !field.eq_ignore_ascii_case(name.as_bytes()));
+    pub fn remove<'a>(&mut self, name: impl Into<Name<'a>>) {
+        let name = name.into();
+        if name.bit == 0 || self.known & name.bit != 0 {
+            self.retain(|fields, line| !fields.is(line, name));
+        }
     }
 
     /// Removes what is meant for this connection only: `Connection`, every field it names, and
     /// the fields in `also`.
-    pub fn remove_hop_by_hop(&mut self, also: &[&str]) {
-        let named: Vec<Vec<u8>> = self.list("Connection").map(<[u8]>::to_vec).collect();
-        self.retain(|field| {
-            let is = |name: &[u8]| field.eq_ignore_ascii_case(name);
-            !is(b"Connection")
-                && !named.iter().any(|name| is(name))
-                && !also.iter().any(|name| is(name.as_bytes()))
+    pub fn remove_hop_by_hop(&mut self, also: &[Name<'_>]) {
+        let mut known = name::CONNECTION.bit | also.iter().fold(0, |bits, name| bits | name.bit);
+        let mut named: Vec<Vec<u8>> = Vec::new();
+        for member in self.list(name::CONNECTION) {
+            match name::bit(member) {
+                0 => named.push(member.to_vec()),
+                bit => known |= bit,
+            }
+        }
+        if self.known & known == 0 && named.is_empty() {
+            return;
+        }
+        self.retain(|fields, line| {
+            line.known & known == 0
+                && (named.is_empty() || {
+                    let name = fields.text(line.name);
+                    !named.iter().any(|other| name.eq_ignore_ascii_case(other))
+                })
         });
+        self.known &= !known;
     }
 
     /// Writes every field as a header line.
     pub fn write_to(&self, out: &mut Vec<u8>) {
-        for field in self.iter() {
-            out.extend_from_slice(field.name);
+        let mut lines = self.lines.iter().peekable();
+        while let Some(line) = lines.next() {
+            if let Some(mut end) = self.as_written(line) {
+                // Lines that follow each other in the received head go out together.
+                while let Some(next) =
+                    lines.next_if(|next| next.name.start == end && self.as_written(next).is_some())
+                {
+                    end = next.value.end + 2;
+                }
+                out.extend_from_slice(&self.received[line.name.start..end]);
+                continue;
+            }
+            out.extend_from_slice(self.text(line.name));
             out.extend_from_slice(b": ");
-            out.extend_from_slice(field.value);
+            out.extend_from_slice(self.text(line.value));
             out.extend_from_slice(b"\r\n");
         }
+    }
+
+    /// Where a line ends in the received head, if it has the form there that this proxy writes.
+    fn as_written(&self, line: &Line) -> Option<usize> {
+        let end = line.value.end + 2;
+        (line.value.start == line.name.end + 2
+            && self.received.get(line.name.end..line.value.start) == Some(b": ")
+            && self.received.get(line.value.end..end) == Some(b"\r\n"))
+        .then_some(end)
     }
 
     /// Room for the lines that `write_to` writes.
@@ -196,30 +267,51 @@ impl Fields {
     }
 }
 
+/// A number in decimal digits.
+pub struct Digits([u8; 20], usize);
+
+impl Digits {
+    pub fn new(mut number: u64) -> Self {
+        let mut out = Self([0; 20], 20);
+        loop {
+            out.1 -= 1;
+            out.0[out.1] = b'0' + (number % 10) as u8;
+            number /= 10;
+            if number == 0 {
+                return out;
+            }
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0[self.1..]
+    }
+}
+
 /// Request fields that end at this proxy (RFC 9110 §7.6.1 and §11.7.1). The framing fields are
 /// written again from what the framing was understood to be.
-pub const REQUEST_HOP_BY_HOP: &[&str] = &[
-    "Keep-Alive",
-    "Proxy-Connection",
-    "TE",
-    "Trailer",
-    "Upgrade",
-    "Proxy-Authorization",
-    "Transfer-Encoding",
-    "Content-Length",
-    "Host",
+pub const REQUEST_HOP_BY_HOP: &[Name<'static>] = &[
+    name::KEEP_ALIVE,
+    name::PROXY_CONNECTION,
+    name::TE,
+    name::TRAILER,
+    name::UPGRADE,
+    name::PROXY_AUTHORIZATION,
+    name::TRANSFER_ENCODING,
+    name::CONTENT_LENGTH,
+    name::HOST,
 ];
 
 /// Response fields that end at this proxy (RFC 9110 §7.6.1 and §11.7.2).
-pub const RESPONSE_HOP_BY_HOP: &[&str] = &[
-    "Keep-Alive",
-    "Proxy-Connection",
-    "TE",
-    "Upgrade",
-    "Proxy-Authenticate",
-    "Proxy-Authentication-Info",
-    "Transfer-Encoding",
-    "Content-Length",
+pub const RESPONSE_HOP_BY_HOP: &[Name<'static>] = &[
+    name::KEEP_ALIVE,
+    name::PROXY_CONNECTION,
+    name::TE,
+    name::UPGRADE,
+    name::PROXY_AUTHENTICATE,
+    name::PROXY_AUTHENTICATION_INFO,
+    name::TRANSFER_ENCODING,
+    name::CONTENT_LENGTH,
 ];
 
 /// What a request asks for.
@@ -255,7 +347,7 @@ impl RequestHead {
 
     /// The client will not send another request, or must not be allowed to.
     pub fn closes(&self) -> bool {
-        self.version == Version::Http10 || self.fields.list_has("Connection", "close")
+        self.version == Version::Http10 || self.fields.list_has(name::CONNECTION, "close")
     }
 
     /// The head to send on: absolute-form for a proxy, origin-form for the target itself. The
@@ -336,7 +428,7 @@ impl RequestHead {
 pub struct ResponseHead {
     pub version: Version,
     pub status: u16,
-    pub reason: String,
+    pub reason: Bytes,
     pub fields: Fields,
 }
 
@@ -347,9 +439,9 @@ impl ResponseHead {
     }
 
     pub fn closes(&self) -> bool {
-        self.fields.list_has("Connection", "close")
+        self.fields.list_has(name::CONNECTION, "close")
             || (self.version == Version::Http10
-                && !self.fields.list_has("Connection", "keep-alive"))
+                && !self.fields.list_has(name::CONNECTION, "keep-alive"))
     }
 }
 
@@ -423,6 +515,7 @@ fn fields(head: &Bytes, parsed: &[httparse::Header<'_>]) -> Fields {
         added: Vec::with_capacity(256),
         // Room for what a proxy adds.
         lines: Vec::with_capacity(parsed.len() + 4),
+        known: 0,
     };
     // Every parsed slice lies in `head`, except perhaps an empty one.
     let span = |text: &[u8]| {
@@ -442,9 +535,12 @@ fn fields(head: &Bytes, parsed: &[httparse::Header<'_>]) -> Fields {
         } else {
             span(value)
         };
+        let known = name::bit(field.name.as_bytes());
+        fields.known |= known;
         fields.lines.push(Line {
             name: span(field.name.as_bytes()),
             value,
+            known,
         });
     }
     fields
@@ -473,6 +569,23 @@ struct RequestLine<'h> {
     len: usize,
 }
 
+/// The octets that a method may have (RFC 9110 §5.6.2).
+static TOKEN: [bool; 256] = {
+    let mut table = [false; 256];
+    let marks = b"!#$%&'*+-.^_`|~";
+    let mut at = 0;
+    while at < marks.len() {
+        table[marks[at] as usize] = true;
+        at += 1;
+    }
+    let mut octet = 0_u8;
+    while octet < 128 {
+        table[octet as usize] |= octet.is_ascii_alphanumeric();
+        octet += 1;
+    }
+    table
+};
+
 /// Takes the first line of a head apart. SP alone separates, because octets of the target may count
 /// as white space elsewhere.
 fn request_line(head: &[u8]) -> Result<RequestLine<'_>, httparse::Error> {
@@ -483,9 +596,8 @@ fn request_line(head: &[u8]) -> Result<RequestLine<'_>, httparse::Error> {
     let target_end = to_space(method_end + 1).ok_or(Error::Token)?;
     let method = &head[..method_end];
     let target = &head[method_end + 1..target_end];
-    let is_token = |b: &u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b);
     if method.is_empty()
-        || !method.iter().all(is_token)
+        || !method.iter().all(|&b| TOKEN[usize::from(b)])
         || target.is_empty()
         || !target.iter().all(|&b| b > b' ' && b != 0x7F)
     {
@@ -514,7 +626,7 @@ pub fn parse_request(head: &Bytes) -> Result<RequestHead, RequestError> {
     let fields = Fields::parse_after(head, line.len).map_err(RequestError::Syntax)?;
 
     let host = {
-        let mut hosts = fields.get_all("Host");
+        let mut hosts = fields.get_all(name::HOST);
         let first = hosts.next();
         if hosts.next().is_some() || (first.is_none() && version == Version::Http11) {
             return Err(RequestError::Host);
@@ -654,7 +766,54 @@ fn parse_response_with<'h>(
     Ok(ResponseHead {
         version: Version::from_minor(parsed.version),
         status,
-        reason: parsed.reason.unwrap_or_default().to_owned(),
+        reason: match parsed.reason {
+            Some(reason) if !reason.is_empty() => head.slice_ref(reason.as_bytes()),
+            _ => Bytes::new(),
+        },
         fields: fields(head, parsed.headers),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lines that go out as they came share a copy, and all others are written anew.
+    #[test]
+    fn fields_are_written_the_same_way_whatever_their_form() {
+        let head =
+            b"A: 1\r\nB:2\r\nC: 3 \r\nD:\r\nE: \r\nF: 6\r\nG: 7\r\nH: 8\nI: 9\r\nJ : 10\r\n \
+                     more\r\nK: 11\r\nK: 12\r\nL: \t13\r\n\r\n";
+        let head = Bytes::from([&b"HTTP/1.1 200 \r\n"[..], head].concat());
+        let names = ["A", "B", "F", "G", "I", "K", "L"];
+        for gone in 0..1 << names.len() {
+            let mut fields = parse_response(&head).unwrap().fields;
+            for (bit, name) in names.into_iter().enumerate() {
+                if gone >> bit & 1 == 1 {
+                    fields.remove(name);
+                }
+            }
+            fields.push("M", 14);
+            fields.push_parts("N", &[b"1", b"5"]);
+            let mut expected = Vec::new();
+            for field in fields.iter() {
+                for part in [field.name, b": ", field.value, b"\r\n"] {
+                    expected.extend_from_slice(part);
+                }
+            }
+            let mut written = Vec::new();
+            fields.write_to(&mut written);
+            assert_eq!(written, expected);
+        }
+    }
+
+    #[test]
+    fn digits_are_those_of_the_formatter() {
+        for number in [0, 9, 10, 200, 65_536, u64::MAX] {
+            assert_eq!(
+                Digits::new(number).as_bytes(),
+                number.to_string().as_bytes()
+            );
+        }
+    }
 }

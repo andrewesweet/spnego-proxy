@@ -14,14 +14,16 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let clean = |bytes: &[u8]| !bytes.iter().any(|b| b"\r\n\0".contains(b));
-    assert!(clean(head.reason.as_bytes()));
+    assert!(clean(&head.reason));
     for field in head.fields.iter() {
         assert!(clean(field.name) && clean(field.value));
         assert!(!field.name.iter().any(u8::is_ascii_whitespace));
     }
     let _ = response_body(&head, b"GET");
 
-    let mut written = format!("HTTP/1.1 {} {}\r\n", head.status, head.reason).into_bytes();
+    let mut written = format!("HTTP/1.1 {} ", head.status).into_bytes();
+    written.extend_from_slice(&head.reason);
+    written.extend_from_slice(b"\r\n");
     head.fields.write_to(&mut written);
     written.extend_from_slice(b"\r\n");
     let again = parse_response(&written.into()).expect("written fields can be read");

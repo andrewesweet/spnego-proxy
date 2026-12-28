@@ -185,6 +185,29 @@ async fn a_client_that_breaks_off_its_upload_still_gets_the_whole_answer() {
     assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
 }
 
+/// The server may wait for the end of the request with any answer, not only with an error.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_has_answered_learns_that_the_client_broke_off() {
+    let ((mut client, near), (mut far, server)) = (duplex(4096), duplex(4096));
+    let peers = async {
+        far.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+            .await
+            .unwrap();
+        client.read_exact(&mut [0; 12]).await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        client.shutdown().await.unwrap();
+        far.read_to_end(&mut Vec::new()).await.unwrap();
+        far.write_all(b"done").await.unwrap();
+        let mut rest = String::new();
+        client.read_to_string(&mut rest).await.unwrap();
+        assert!(rest.ends_with("done"), "{rest}");
+    };
+    // The connections close when the exchange is over, as in a session.
+    let post = async { post(4, false, near, server).await };
+    let (result, ()) = tokio::join!(post, peers);
+    assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_full_output_buffer_commits_the_head_before_a_bad_chunk_end() {
     let ((mut client, near), (mut far, server)) = (duplex(64 * 1024), duplex(64 * 1024));
@@ -337,6 +360,27 @@ async fn an_upload_after_an_answer_goes_on_for_a_slow_server() {
     };
     let (result, ()) = tokio::join!(post(4000, false, near, server), peers);
     assert!(matches!(result, Ok(Done::Closing)), "{result:?}");
+}
+
+/// The limit starts only once the server has the whole request, however long it took over that.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_takes_the_request_slowly_has_the_whole_limit_for_its_answer() {
+    let ((mut client, near), (mut far, server)) = (duplex(8192), duplex(64));
+    let peers = async {
+        client.write_all(&[b'x'; 1000]).await.unwrap();
+        let mut left = REQUEST + 1000;
+        while left > 0 {
+            sleep(LIMIT * 5 / 10).await;
+            left -= far.read(&mut [0; 64]).await.unwrap();
+        }
+        // The last piece was sent when it had left the proxy, not when it was read.
+        sleep(LIMIT * 4 / 10).await;
+        far.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(post(1000, false, near, server), peers);
+    assert!(matches!(result, Ok(Done::Reusable)), "{result:?}");
 }
 
 /// Always ready, so that only tokio's budget for a task interrupts it. Reads give `answer` first.

@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use tokio::runtime::{Builder, Runtime};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
@@ -15,8 +16,9 @@ use crate::cli::{Options, usage, validate};
 use crate::dial::{Dialer, Tls, Upstream, check_ca_file};
 use crate::log;
 use crate::net::{AllowList, ConnectPorts, NoProxy, host_of};
+use crate::random;
 use crate::server;
-use crate::session::{Config, random_hex};
+use crate::session::Config;
 
 const NO_NATIVE_LOGIN: &str = "native GSS-API is only available on macOS; use -user, -realm, -config, and -password-file for password-based authentication";
 
@@ -42,7 +44,7 @@ pub fn run(options: &Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let runtime = match tokio::runtime::Runtime::new() {
+    let runtime = match runtime() {
         Ok(runtime) => runtime,
         Err(error) => {
             log!(Error, "failed to start the runtime", "error" => error.to_string());
@@ -67,13 +69,45 @@ pub fn run(options: &Options) -> ExitCode {
     let Some(_) = end else {
         return ExitCode::FAILURE;
     };
-    // Cancel the worker's file and KDC waits while its runtime can still drive timers.
+    // Cancel the worker's file and KDC waits while its runtime can still drive timers. A runtime
+    // without workers does that only inside `block_on`.
     stop.cancel();
-    if let Err(error) = worker.join() {
-        log!(Error, "failed to close the token provider", "error" => error.to_string());
+    if let Err(error) = runtime.block_on(join(move || worker.join())) {
+        log!(Error, "failed to close the token provider", "error" => error);
     }
     runtime.shutdown_background();
     ExitCode::SUCCESS
+}
+
+/// Waits for the end of a thread that may still need the timers of this runtime. That takes a
+/// thread of its own: name lookups can hold all threads that tokio keeps for blocking work, and
+/// nothing can cancel them.
+async fn join<E>(wait: impl FnOnce() -> Result<(), E> + Send + 'static) -> Result<(), String>
+where
+    E: std::fmt::Display + Send + 'static,
+{
+    let (done, closed) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("join".into())
+        .spawn(move || {
+            let _ = done.send(wait().map_err(|error| error.to_string()));
+        })
+        .map_err(|error| error.to_string())?;
+    closed.await.map_err(|error| error.to_string())?
+}
+
+/// With one worker there is nobody to share work with. Then the main thread does all of it, and
+/// needs neither the queues between threads nor a second thread that wakes the first.
+fn runtime() -> std::io::Result<Runtime> {
+    let one = match std::env::var("TOKIO_WORKER_THREADS") {
+        Ok(count) => count.trim() == "1",
+        Err(_) => std::thread::available_parallelism().is_ok_and(|count| count.get() == 1),
+    };
+    if one {
+        Builder::new_current_thread().enable_all().build()
+    } else {
+        Runtime::new()
+    }
 }
 
 fn credentials(options: &Options) -> Result<(Kerberos, Secret), String> {
@@ -152,15 +186,19 @@ async fn serve(options: &Options, tokens: queue::Tokens) -> Option<bool> {
         log!(Info, "listening", "addr" => options.addr, "proxy" => options.proxy,
             "via_pseudonym" => config.pseudonym);
     }
-    let drained = server::run(
+    // This function runs on the main thread, outside the runtime's workers. There, each new
+    // connection would wake that thread, which would then have to wake a worker.
+    let accepting = tokio::spawn(server::run(
         listener,
         config,
         max_conns,
         options.drain_timeout.limit(),
         shutdown,
-    )
-    .await;
-    Some(drained)
+    ));
+    match accepting.await {
+        Ok(drained) => Some(drained),
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
 }
 
 /// Builds what the sessions share. The error is a log message and its cause.
@@ -199,7 +237,7 @@ fn config(options: &Options, tokens: queue::Tokens) -> Result<Config, (&'static 
             tls,
         },
         tokens,
-        pseudonym: format!("spnego-proxy-{}", random_hex()),
+        pseudonym: format!("spnego-proxy-{}", random::hex()),
         dialer: Dialer {
             timeout: options.dial_timeout.limit(),
             keepalive: options.keepalive.limit(),
@@ -221,6 +259,29 @@ fn config(options: &Options, tokens: queue::Tokens) -> Result<Config, (&'static 
 mod tests {
     use super::*;
     use crate::auth::{AuthError, TokenSource};
+
+    /// TUNNEL-17. Name lookups may hold every thread that tokio has for blocking work.
+    #[test]
+    fn the_end_of_the_credential_thread_does_not_wait_for_blocking_work() {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, running) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = held.recv();
+        });
+        running.recv().unwrap();
+        let end = runtime.block_on(async {
+            let limit = std::time::Duration::from_secs(5);
+            tokio::time::timeout(limit, join(|| Err("closing failed"))).await
+        });
+        assert_eq!(end.unwrap(), Err("closing failed".to_owned()));
+        drop(release);
+    }
 
     struct Unused;
 

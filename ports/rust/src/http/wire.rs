@@ -5,7 +5,7 @@ use std::future::poll_fn;
 use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -21,6 +21,9 @@ use crate::splice::{Socket, Splice, WORTH_SPLICING};
 const READ_SIZE: usize = 16 * 1024;
 /// The largest message head, with its empty line. Every interim response has this much to itself.
 const MAX_HEAD: usize = 1024 * 1024;
+
+/// How long an answer may pause before the server is told that the rest of its request will not come.
+const PAUSE: Duration = Duration::from_secs(5);
 
 /// How far the request has got, which decides whether a silent server is late.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +50,16 @@ pub struct Patience {
     pub interim: AtomicBool,
     /// The upload waits for the client rather than for the server.
     starved: AtomicBool,
+    /// A read of the response is waiting.
+    listening: AtomicBool,
+    /// Set when the upload has stopped before its end. From then on `heard` is kept.
+    stopped: AtomicBool,
+    /// Only the end of the connection ends the answer.
+    pub until_close: AtomicBool,
+    /// When the latest read of the response began.
+    heard: Mutex<Option<Instant>>,
+    /// The moment at which the limit passed, however much later that was noticed.
+    ran_out: OnceLock<Instant>,
 }
 
 impl Patience {
@@ -57,7 +70,19 @@ impl Patience {
             consumed: AtomicBool::new(false),
             interim: AtomicBool::new(false),
             starved: AtomicBool::new(false),
+            listening: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            until_close: AtomicBool::new(false),
+            heard: Mutex::new(None),
+            ran_out: OnceLock::new(),
         }
+    }
+
+    /// Whether the limit passed, and did so before `end`.
+    pub fn ran_out_before(&self, end: Option<Instant>) -> bool {
+        self.ran_out
+            .get()
+            .is_some_and(|at| end.is_none_or(|end| *at < end))
     }
 
     pub fn progress(&self) -> Progress {
@@ -116,6 +141,38 @@ impl Patience {
         }
     }
 
+    /// Ends when the server has sent nothing for a while, now that its upload has stopped. It may
+    /// wait for the end of the request then. Telling it any earlier could cost the client the
+    /// answer, since some servers drop what they still have to send at that end.
+    ///
+    /// Only silence counts: while the client is slow to take the answer nobody listens.
+    ///
+    /// Never ends for an answer without a length. If the server dropped the rest of that one, the
+    /// client would take the cut text for the whole.
+    pub async fn answer_pauses(&self) {
+        let pause = self.limit.map_or(PAUSE, |limit| PAUSE.min(limit / 2));
+        let pause = pause.max(Duration::from_millis(1));
+        self.stopped.store(true, Ordering::Relaxed);
+        let stop = Instant::now();
+        let mut since = stop;
+        loop {
+            sleep_until(since + pause).await;
+            let now = Instant::now();
+            since = if self.listening.load(Ordering::Relaxed) {
+                let heard = *self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+                heard.unwrap_or(stop)
+            } else {
+                now
+            };
+            if since + pause <= now {
+                break;
+            }
+        }
+        if self.until_close.load(Ordering::Relaxed) {
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// Runs one read of the request, noting that it is the client's turn.
     async fn hear<T>(&self, read: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         self.starved.store(true, Ordering::Relaxed);
@@ -125,12 +182,25 @@ impl Patience {
         result
     }
 
-    /// Runs one read under the limit.
+    /// Runs one read of the response under the limit.
     async fn wait<T>(&self, read: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        tokio::pin!(read);
+        self.listening.store(true, Ordering::Relaxed);
+        if self.stopped.load(Ordering::Relaxed) {
+            *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        }
+        let result = self.limited(read).await;
+        self.listening.store(false, Ordering::Relaxed);
+        result
+    }
+
+    async fn limited<T>(
+        &self,
+        mut read: Pin<&mut impl Future<Output = io::Result<T>>>,
+    ) -> io::Result<T> {
         let Some(limit) = self.limit else {
             return read.await;
         };
-        tokio::pin!(read);
         let start = Instant::now();
         let mut deadline = start + limit;
         loop {
@@ -145,6 +215,7 @@ impl Patience {
                 | Progress::Refused(at) => at.max(start),
             };
             if since + limit <= Instant::now() {
+                let _ = self.ran_out.set(since + limit);
                 return Err(io::ErrorKind::TimedOut.into());
             }
             deadline = since + limit;
