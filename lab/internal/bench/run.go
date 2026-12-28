@@ -34,6 +34,14 @@ var scenarioMetrics = map[string][]string{
 	"S8":      {"startup_ms"},
 }
 
+// scenarioVersions go up when a scenario shows the proxy something else than
+// before. Results of two versions must not be compared. None means the first.
+//
+// Version 2 of S3 and S4 compares bytes in place of hashing them. S3 asks for
+// /block and /bulk, and S4 for a tunnel to bulk:443, which returns pieces of up
+// to 64 KiB. Both helpers take up to 256 KiB with one read.
+var scenarioVersions = map[string]int{"S3": 2, "S4": 2}
+
 // diagnosticMetrics are shown beside scenarioMetrics and never win.
 var diagnosticMetrics = map[string][]string{
 	"S1":      {"lab_cpu_per_1k"},

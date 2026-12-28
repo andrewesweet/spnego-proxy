@@ -323,7 +323,6 @@ func (s *Server) handle(c net.Conn) {
 	br := bufio.NewReaderSize(c, 64*1024)
 	buf := make([]byte, 0, 4096)
 	ioBuf := make([]byte, 32*1024)
-	hasher := sha256.New()
 	var blocks bulk.Writer
 	var bulkBuf []byte
 
@@ -478,31 +477,6 @@ func (s *Server) handle(c net.Conn) {
 			if !s.serveBytes(c, &buf, int(n), state, closeAfter) {
 				return
 			}
-			if closeAfter {
-				return
-			}
-			continue
-		}
-		if bytes.Equal(path, []byte("/hash")) && bytes.Equal(method, []byte("POST")) {
-			sum, ok := s.readBodyHash(br, ioBuf, hasher, contentLength, hasCL)
-			if !ok {
-				return
-			}
-			var hexbuf [64]byte
-			hex.Encode(hexbuf[:], sum[:])
-			prefix := "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 64\r\n\r\n"
-			if closeAfter {
-				prefix = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 64\r\nConnection: close\r\n\r\n"
-			}
-			if len(buf) < len(prefix)+64 {
-				buf = make([]byte, len(prefix)+64)
-			}
-			msg := append(buf[:0], prefix...)
-			msg = append(msg, hexbuf[:]...)
-			if !writeAll(c, msg) {
-				return
-			}
-			s.bytesOut.Add(64)
 			if closeAfter {
 				return
 			}
@@ -722,45 +696,6 @@ func (s *Server) writeMonitored(c net.Conn, b []byte, body *atomic.Bool) (int, e
 	n, err := writeCount(c, b)
 	close(done)
 	return n, err
-}
-
-func (s *Server) readBodyHash(br *bufio.Reader, ioBuf []byte, hasher hashWriter, length int64, hasCL bool) (*[32]byte, bool) {
-	if !hasCL {
-		length = 0
-	}
-	hasher.Reset()
-	remaining := length
-	for remaining > 0 {
-		want := int64(len(ioBuf))
-		if remaining < want {
-			want = remaining
-		}
-		n, err := br.Read(ioBuf[:want])
-		if n > 0 {
-			_, _ = hasher.Write(ioBuf[:n])
-			s.bytesIn.Add(int64(n))
-			remaining -= int64(n)
-		}
-		if err != nil {
-			if remaining == 0 {
-				break
-			}
-			if err == io.EOF && remaining > 0 {
-				return nil, false
-			}
-			var zero *[32]byte
-			return zero, false
-		}
-	}
-	var digest [32]byte
-	hasher.Sum(digest[:0])
-	return &digest, true
-}
-
-type hashWriter interface {
-	io.Writer
-	Reset()
-	Sum([]byte) []byte
 }
 
 func discardBody(br *bufio.Reader, ioBuf []byte, length int64) bool {

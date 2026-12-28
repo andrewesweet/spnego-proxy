@@ -149,6 +149,7 @@ type StepRow struct {
 // Row is one measurement row, written as a JSON line to rows.jsonl.
 type Row struct {
 	Scenario            string             `json:"scenario"`
+	Version             int                `json:"version,omitempty"` // of the scenario, see scenarioVersions
 	Block               int                `json:"block"`
 	Order               int                `json:"order"`
 	Contestant          string             `json:"contestant"`
@@ -180,6 +181,8 @@ type Row struct {
 	Violations          int64              `json:"violations"`
 	GenCPUShare         float64            `json:"generator_cpu_share"`
 	UpstreamShare       float64            `json:"upstream_cpu_share"`
+	GenPeakShare        float64            `json:"generator_cpu_peak_share,omitempty"` // busiest interval of S3 and S4
+	UpstreamPeakShare   float64            `json:"upstream_cpu_peak_share,omitempty"`
 	ProxyCPUShare       float64            `json:"proxy_cpu_share"`
 	ProxyThreads        int                `json:"proxy_threads"`
 	GenThreads          int                `json:"generator_threads"`

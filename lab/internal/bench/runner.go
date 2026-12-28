@@ -497,12 +497,15 @@ type measurement struct {
 	systemCPU     float64
 	unassignedCPU float64
 	counterRead   time.Duration
+	genPeak       float64 // cores in the busiest interval, if measureOpts.peaks
+	upPeak        float64
 }
 
 type measureOpts struct {
 	cfg       load.Config
 	extraArgs []string
 	warmup    int
+	peaks     bool
 	onEvent   func(load.Event, *env.Proxy)
 }
 
@@ -532,6 +535,14 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 	var midSnap, endSnap counterSnapshot
 	var snapAtErr error
 	haveMid, haveEnd := false, false
+	var genPeak, upPeak float64
+	var stopGen, stopUp func() float64
+	stopPeaks := func() {
+		if stopGen != nil {
+			genPeak, upPeak = stopGen(), stopUp()
+			stopGen, stopUp = nil, nil
+		}
+	}
 	gen, err := r.runLoadgen(ctx, cfg, func(ev load.Event) {
 		switch ev.Phase {
 		case "measure_start":
@@ -542,8 +553,13 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 				} else if snapAtErr == nil {
 					snapAtErr = serr
 				}
+				if mo.peaks {
+					stopGen = watchPeak(processCPU(r.genPID), peakInterval)
+					stopUp = watchPeak(processCPU(r.up.cmd.Process.Pid), peakInterval)
+				}
 			}
 		case "measure_end":
+			stopPeaks()
 			if !haveEnd {
 				if s, serr := r.snapshotCounters(ctx, proxy); serr == nil {
 					endSnap = s
@@ -558,6 +574,7 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 		}
 	})
 	elapsed := time.Since(start)
+	stopPeaks()
 	if err != nil && gen == nil {
 		return nil, err
 	}
@@ -600,6 +617,7 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 		wall: wall, elapsed: elapsed, labCPU: labCPU,
 		genCPU: genCPU, systemCPU: systemCPU, unassignedCPU: unassigned,
 		counterRead: counterRead,
+		genPeak:     genPeak, upPeak: upPeak,
 	}, err
 }
 

@@ -2,7 +2,6 @@ package load
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"hash"
@@ -517,8 +516,6 @@ func readHeaderOnly(cr *connReader) (responseMeta, string, error) {
 	}
 	return meta, "", nil
 }
-
-func newSHA256() hash.Hash { return sha256.New() }
 
 func setDeadline(c net.Conn, timeout time.Duration) {
 	if timeout > 0 {

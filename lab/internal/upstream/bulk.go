@@ -38,15 +38,13 @@ func (s *Server) serveBlock(c net.Conn, w *bulk.Writer, length, query []byte) bo
 	hdr = append(hdr, proof[:]...)
 	hdr = append(hdr, "\r\n\r\n"...)
 	stream := bulk.NewStream(seed, bulk.Chunk)
-	if w.Write(c, hdr, &stream, 0, int(n)) != nil {
-		return false
-	}
+	// Counted first, because the client may have it all before Write returns.
 	s.bytesOut.Add(n)
-	return true
+	return w.Write(c, hdr, &stream, 0, int(n)) == nil
 }
 
 // takeBulk reads the body of a POST to /bulk. Its first bytes name the stream
-// that the rest has to follow. The answer is as long as the one from /hash. A
+// that the rest has to follow. The answer is as long as a SHA-256 sum. A
 // wrong body is counted as a violation, and its answer is no proof.
 func (s *Server) takeBulk(c net.Conn, br *bufio.Reader, bufp *[]byte, n int64) bool {
 	if n < bulk.TagSize || n > maxBulk {
@@ -84,11 +82,8 @@ func (s *Server) takeBulk(c net.Conn, br *bufio.Reader, bufp *[]byte, n int64) b
 		s.vBody.Add(1)
 		copy(proof[:], strings.Repeat("0", len(proof)))
 	}
-	if !writeSimple(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 64\r\n\r\n"+string(proof[:])) {
-		return false
-	}
 	s.bytesOut.Add(int64(len(proof)))
-	return true
+	return writeSimple(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 64\r\n\r\n"+string(proof[:]))
 }
 
 // spliceEcho sends everything back without copying it into this process. The
@@ -124,6 +119,7 @@ func (s *Server) spliceEcho(c net.Conn, br *bufio.Reader) {
 			return
 		}
 		s.bytesIn.Add(n)
+		s.bytesOut.Add(n)
 		for n > 0 {
 			m, err := splice(raw.Write, func(fd int) (int64, error) {
 				return syscall.Splice(pipe[0], nil, fd, nil, int(n), spliceFlags)
@@ -131,7 +127,6 @@ func (s *Server) spliceEcho(c net.Conn, br *bufio.Reader) {
 			if err != nil {
 				return
 			}
-			s.bytesOut.Add(m)
 			n -= m
 		}
 	}

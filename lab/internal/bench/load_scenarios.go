@@ -45,7 +45,7 @@ func (r *runner) runS3(ctx context.Context, c Contestant, opts Options, mask str
 			GCPercent:      -1,
 		}
 		r.opts.Workload.apply(&cfg)
-		m, err := r.measure(ctx, c, opts.Budget, mask, measureOpts{cfg: cfg, warmup: 20})
+		m, err := r.measure(ctx, c, opts.Budget, mask, measureOpts{cfg: cfg, warmup: 20, peaks: true})
 		if m == nil || m.gen == nil {
 			if err != nil {
 				invalidate(&row, d.name+": measure: "+err.Error())
@@ -129,6 +129,8 @@ func (r *runner) runS3(ctx context.Context, c Contestant, opts Options, mask str
 		if upShare > maxUpShare {
 			maxUpShare = upShare
 		}
+		row.GenPeakShare = max(row.GenPeakShare, m.genPeak/float64(genCPUs))
+		row.UpstreamPeakShare = max(row.UpstreamPeakShare, m.upPeak/float64(upCPUs))
 		gib := float64(rowBodyBytes) / float64(1<<30)
 		if gib > 0 {
 			cpuPerGiB := proxyCPU / gib

@@ -45,3 +45,34 @@ func TestPoolReport(t *testing.T) {
 		t.Error("reported a scenario that has no rows")
 	}
 }
+
+// Two versions of a scenario show the proxy different things.
+func TestPoolRefusesAnotherVersion(t *testing.T) {
+	session := func(version int) string {
+		dir := t.TempDir()
+		f, err := os.Create(filepath.Join(dir, "rows.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		for _, name := range []string{"a", "b"} {
+			row := Row{Scenario: "S4", Version: version, Contestant: name, Budget: 1, GitRevision: "r1", Valid: true, GenCPUShare: 0.5, GenPeakShare: 0.625,
+				Metrics: map[string]float64{"cpu_sec_per_gib": 1, "gib_per_s": 1}}
+			if err := writeJSONLine(f, row); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	now := scenarioVersions["S4"]
+	text, err := PoolReport([]string{session(now), session(now)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "| a | 2 | 0% | 50% | 0% | 62% | - |"; !strings.Contains(text, want) {
+		t.Errorf("the report lacks %q:\n%s", want, text)
+	}
+	if _, err := PoolReport([]string{session(0), session(now)}, nil); err == nil || !strings.Contains(err.Error(), "version") {
+		t.Errorf("old and new S4 were pooled: %v", err)
+	}
+}
