@@ -37,7 +37,7 @@ from an earlier list.
 | --- | --- | --- | --- |
 | Tunnels without a byte for 500 ms rest in a table, without a task or a timer, and the memory of a burst goes back | Rust | S5 memory 0.713 [0.697, 0.720] | yes |
 | A small task of its own for each open tunnel | Rust | S5 memory 0.959 [0.949, 0.985] | yes |
-| Four steps together: random bytes without waking the runtime's watcher thread, give up the pages of the program file after a burst, one processor while it is enough, and half the record of an open tunnel | Go | S5 memory 0.506 [0.485, 0.514], S2 CPU 0.929 [0.911, 0.980] | yes |
+| Four steps together: random bytes without waking the runtime's watcher thread, give up the pages of the program file after a burst, one processor while it is enough, and half the record of an open tunnel | Go | S5 memory 0.506 [0.485, 0.514], S2 CPU 0.929 [0.911, 0.980]. Giving up pages frees nothing on the machine, so do not adopt that step | yes |
 
 ## New tunnels and tokens
 
