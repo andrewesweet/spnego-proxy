@@ -3,6 +3,7 @@
 use bytes::{Buf, Bytes, BytesMut};
 
 use super::head::{Fields, RequestHead, ResponseHead, Version, find_end};
+use super::name;
 
 /// How the end of a body is found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +28,7 @@ pub enum FramingError {
 /// The one length that all `Content-Length` values agree on.
 pub(crate) fn content_length(fields: &Fields) -> Result<Option<u64>, FramingError> {
     let mut length = None;
-    for value in fields.get_all("Content-Length") {
+    for value in fields.get_all(name::CONTENT_LENGTH) {
         for member in value.split(|&b| b == b',').map(<[u8]>::trim_ascii) {
             if member.is_empty() || !member.iter().all(u8::is_ascii_digit) {
                 return Err(FramingError::ContentLength);
@@ -47,10 +48,10 @@ pub(crate) fn content_length(fields: &Fields) -> Result<Option<u64>, FramingErro
 
 /// Whether the body is chunked. `chunked` alone is the only coding understood here.
 fn is_chunked(fields: &Fields, version: Version) -> Result<bool, FramingError> {
-    if !fields.contains("Transfer-Encoding") {
+    if !fields.contains(name::TRANSFER_ENCODING) {
         return Ok(false);
     }
-    let mut codings = fields.list("Transfer-Encoding");
+    let mut codings = fields.list(name::TRANSFER_ENCODING);
     let only_chunked = codings
         .next()
         .is_some_and(|coding| coding.eq_ignore_ascii_case(b"chunked"))
@@ -67,7 +68,7 @@ pub fn request_framing(head: &RequestHead) -> Result<Framing, FramingError> {
     let chunked = is_chunked(&head.fields, head.version)?;
     let length = content_length(&head.fields)?;
     if head.is_connect() {
-        let mut values = head.fields.get_all("Content-Length");
+        let mut values = head.fields.get_all(name::CONTENT_LENGTH);
         if chunked
             || length.is_some_and(|n| n != 0)
             || values.next().is_some_and(|v| v.contains(&b','))
@@ -99,8 +100,8 @@ pub struct ResponseBody {
 }
 
 pub fn response_body(head: &ResponseHead, method: &[u8]) -> Result<ResponseBody, FramingError> {
-    let suspect = head.fields.contains("Transfer-Encoding")
-        && (head.fields.contains("Content-Length") || head.version == Version::Http10);
+    let suspect = head.fields.contains(name::TRANSFER_ENCODING)
+        && (head.fields.contains(name::CONTENT_LENGTH) || head.version == Version::Http10);
     if matches!(head.status, 100..200 | 204) {
         // These have no body, whatever their fields say.
         return Ok(ResponseBody {
@@ -117,7 +118,7 @@ pub fn response_body(head: &ResponseHead, method: &[u8]) -> Result<ResponseBody,
         chunked => chunked?,
     };
     // Transfer-Encoding overrides Content-Length, so then its value does not matter.
-    let length = if head.fields.contains("Transfer-Encoding") {
+    let length = if head.fields.contains(name::TRANSFER_ENCODING) {
         None
     } else {
         content_length(&head.fields)?

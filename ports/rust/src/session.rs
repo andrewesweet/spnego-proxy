@@ -25,6 +25,7 @@ use crate::http::body::{Framing, FramingError, request_framing};
 use crate::http::head::{
     REQUEST_HOP_BY_HOP, RequestError, RequestHead, Target, Version, parse_request,
 };
+use crate::http::name;
 use crate::http::wire::{Patience, Progress, ReadError, Source};
 use crate::log;
 use crate::net::{AllowList, ConnectPorts, Endpoint, NoProxy};
@@ -354,8 +355,8 @@ impl Session<'_> {
                     log!(Warn, "TE/CL conflict resolved",
                         "direction" => "request",
                         "action" => "rejected per RFC 9112 §6.1",
-                        "transfer_encoding" => list("Transfer-Encoding"),
-                        "content_length" => list("Content-Length"));
+                        "transfer_encoding" => list(name::TRANSFER_ENCODING),
+                        "content_length" => list(name::CONTENT_LENGTH));
                 }
                 Err(self.refuse(&error.to_string(), with_body).await)
             }
@@ -425,7 +426,7 @@ impl Session<'_> {
         let pseudonym = &self.config.pseudonym;
         let seen = head
             .fields
-            .get_all("Via")
+            .get_all(name::VIA)
             .map(String::from_utf8_lossy)
             .find(|via| via.contains(pseudonym.as_str()));
         if let Some(via) = seen {
@@ -531,7 +532,7 @@ impl Session<'_> {
                 Ok((conn, token, stamp)) => {
                     self.stamp = Some(stamp);
                     head.fields
-                        .push("Proxy-Authorization", format_args!("Negotiate {token}"));
+                        .push(name::PROXY_AUTHORIZATION, format_args!("Negotiate {token}"));
                     (conn, head.to_bytes(true), 0)
                 }
                 Err(error) => return self.answer(error, with_body).await,
@@ -589,10 +590,10 @@ impl Session<'_> {
     fn prepare(&self, head: &mut RequestHead, framing: Framing) {
         head.fields.remove_hop_by_hop(REQUEST_HOP_BY_HOP);
         head.fields
-            .push("Via", via(head.version, &self.config.pseudonym));
+            .push(name::VIA, via(head.version, &self.config.pseudonym));
         match framing {
-            Framing::Length(length) => head.fields.push("Content-Length", length),
-            Framing::Chunked => head.fields.push("Transfer-Encoding", "chunked"),
+            Framing::Length(length) => head.fields.push(name::CONTENT_LENGTH, length),
+            Framing::Chunked => head.fields.push(name::TRANSFER_ENCODING, "chunked"),
             Framing::None | Framing::UntilClose => {}
         }
     }
@@ -600,15 +601,16 @@ impl Session<'_> {
     fn add_forwarding_fields(&self, head: &mut RequestHead) {
         if self.config.forwarded {
             head.fields.push(
-                "Forwarded",
+                name::FORWARDED,
                 format_args!("for=_{};proto=http", random_hex()),
             );
         }
         if self.config.x_forwarded_for {
-            head.fields.push("X-Forwarded-For", self.client_addr.ip());
+            head.fields
+                .push(name::X_FORWARDED_FOR, self.client_addr.ip());
             for (name, value) in [
-                ("X-Forwarded-Proto", "http"),
-                ("X-Forwarded-Host", head.authority.as_str()),
+                (name::X_FORWARDED_PROTO, "http"),
+                (name::X_FORWARDED_HOST, head.authority.as_str()),
             ] {
                 head.fields.set(name, value);
             }
@@ -627,7 +629,7 @@ impl Session<'_> {
         let terms = Terms {
             method: &head.method,
             client: head.version,
-            expects_continue: head.fields.list_has("Expect", "100-continue"),
+            expects_continue: head.fields.list_has(name::EXPECT, "100-continue"),
             closing,
             authenticated: through_upstream,
             pseudonym: &self.config.pseudonym,
@@ -739,7 +741,7 @@ impl Session<'_> {
                 Err(error) => return self.answer(error, true).await,
             };
             head.fields
-                .set("Proxy-Authorization", format_args!("Negotiate {token}"));
+                .set(name::PROXY_AUTHORIZATION, format_args!("Negotiate {token}"));
             match self.connect_upstream(&mut conn, &head, deadline).await {
                 Ok(Some(answer)) => return self.open_tunnel(conn, answer, &head),
                 Ok(None) => return Next::Close,
@@ -780,7 +782,7 @@ impl Session<'_> {
             let terms = Terms {
                 method: &head.method,
                 client: head.version,
-                expects_continue: head.fields.list_has("Expect", "100-continue"),
+                expects_continue: head.fields.list_has(name::EXPECT, "100-continue"),
                 closing: true,
                 authenticated: true,
                 pseudonym: &self.config.pseudonym,
@@ -914,14 +916,14 @@ fn max_forwards(head: &mut RequestHead) -> Hops {
     }
     let left = head
         .fields
-        .get_all("Max-Forwards")
+        .get_all(name::MAX_FORWARDS)
         .next()
         .and_then(|value| std::str::from_utf8(value).ok()?.parse::<i64>().ok());
     match left {
         None => Hops::Forward,
         Some(..=0) => Hops::Exhausted,
         Some(left) => {
-            head.fields.set("Max-Forwards", left - 1);
+            head.fields.set(name::MAX_FORWARDS, left - 1);
             Hops::Forward
         }
     }

@@ -1,11 +1,12 @@
 //! One request and its response, between a client connection and a server connection.
 
+use std::cell::Cell;
 use std::future::poll_fn;
 use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
 use jiff::Timestamp;
@@ -20,6 +21,7 @@ use crate::http::body::{Framing, FramingError, ResponseBody, response_body};
 use crate::http::head::{
     RESPONSE_HOP_BY_HOP, ResponseError, ResponseHead, Version, parse_response,
 };
+use crate::http::name::{self, Name};
 use crate::http::wire::{
     Coding, CopyError, Gather, Noted, Patience, Progress, ReadError, Source, copy_body,
 };
@@ -280,7 +282,8 @@ where
         }
         if terms.method == b"CONNECT" {
             if head.status > 599
-                || (head.version == Version::Http10 && head.fields.contains("Transfer-Encoding"))
+                || (head.version == Version::Http10
+                    && head.fields.contains(name::TRANSFER_ENCODING))
             {
                 return Err(Failure::Answer(
                     ProxyError::UnparseableResponse,
@@ -303,7 +306,7 @@ where
             return Ok(head);
         }
         // RFC 9112 §6.1. Such a server connection must end, whatever the final response says.
-        if head.version == Version::Http10 && head.fields.contains("Transfer-Encoding") {
+        if head.version == Version::Http10 && head.fields.contains(name::TRANSFER_ENCODING) {
             return Err(Failure::Answer(
                 ProxyError::UnparseableResponse,
                 "an HTTP/1.0 interim response has a Transfer-Encoding".into(),
@@ -343,12 +346,12 @@ where
         };
         Failure::Answer(answer, error.to_string())
     })?;
-    if body.chunked && head.fields.contains("Content-Length") {
+    if body.chunked && head.fields.contains(name::CONTENT_LENGTH) {
         log!(Warn, "TE/CL conflict resolved",
             "direction" => "response",
             "action" => "removed Content-Length per RFC 9112 §6.3",
-            "transfer_encoding" => join(&head, "Transfer-Encoding"),
-            "content_length" => join(&head, "Content-Length"));
+            "transfer_encoding" => join(&head, name::TRANSFER_ENCODING),
+            "content_length" => join(&head, name::CONTENT_LENGTH));
     }
     let reusable = !terms.closing
         && !head.closes()
@@ -386,7 +389,7 @@ where
     }
 }
 
-fn join(head: &ResponseHead, name: &str) -> String {
+fn join(head: &ResponseHead, name: Name<'_>) -> String {
     let values: Vec<_> = head
         .fields
         .get_all(name)
@@ -395,10 +398,34 @@ fn join(head: &ResponseHead, name: &str) -> String {
     values.join(", ")
 }
 
-fn http_date(time: Timestamp) -> String {
+thread_local! {
+    /// The second of the last date, and that date as text.
+    static DATE: Cell<(u64, [u8; 29])> = const { Cell::new((u64::MAX, [0; 29])) };
+}
+
+/// The time now, as in `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn http_date() -> [u8; 29] {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (second, text) = DATE.get();
+    if second == now {
+        return text;
+    }
+    let text = date_text(now);
+    DATE.set((now, text));
+    text
+}
+
+fn date_text(second: u64) -> [u8; 29] {
+    let time = i64::try_from(second).ok();
+    let time = time.and_then(|second| Timestamp::from_second(second).ok());
     DateTimePrinter::new()
-        .timestamp_to_rfc9110_string(&time)
-        .expect("only a year before 0 has no such form")
+        .timestamp_to_rfc9110_string(&time.unwrap_or(Timestamp::MAX))
+        .ok()
+        .and_then(|text| text.as_bytes().try_into().ok())
+        .expect("every year from 1970 to 9999 has this form")
 }
 
 /// Writes a response head for the client. Interim responses and successful
@@ -413,32 +440,51 @@ pub(crate) fn response_head(
     head.fields.remove_hop_by_hop(RESPONSE_HOP_BY_HOP);
     let chunked = body.is_some_and(|body| body.chunked) && terms.client == Version::Http11;
     if !chunked {
-        head.fields.remove("Trailer");
+        head.fields.remove(name::TRAILER);
     }
-    head.fields.push("Via", via(head.version, terms.pseudonym));
+    head.fields
+        .push(name::VIA, via(head.version, terms.pseudonym));
     if body.is_some() && terms.method == b"CONNECT" {
         head.fields.push(
-            "Proxy-Status",
+            name::PROXY_STATUS,
             format_args!("spnego-proxy; received-status={}", head.status),
         );
     }
     // RFC 9110 §6.6.1. The head has only just arrived, so now is the time of receipt.
-    if !head.fields.contains("Date") {
-        head.fields.push("Date", http_date(Timestamp::now()));
+    if !head.fields.contains(name::DATE) {
+        let date = http_date();
+        let date = std::str::from_utf8(&date).expect("ASCII");
+        head.fields.push(name::DATE, date);
     }
     if let Some(body) = body {
         if let Some(length) = body.length {
-            head.fields.push("Content-Length", length);
+            head.fields.push(name::CONTENT_LENGTH, length);
         } else if chunked {
-            head.fields.push("Transfer-Encoding", "chunked");
+            head.fields.push(name::TRANSFER_ENCODING, "chunked");
         }
     }
     if close {
-        head.fields.push("Connection", "close");
+        head.fields.push(name::CONNECTION, "close");
     }
     // RFC 9112 §2.3: the version is this proxy's own. Via tells which one arrived.
     // Writing to a vector cannot fail.
     let _ = write!(out, "HTTP/1.1 {} {}\r\n", head.status, head.reason);
     head.fields.write_to(out);
     out.extend_from_slice(b"\r\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_have_the_form_of_http() {
+        assert_eq!(&date_text(784_111_777), b"Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(&date_text(u64::MAX), b"Thu, 30 Dec 9999 22:00:00 GMT");
+        // The remembered text goes with its second.
+        let before = date_text(0);
+        DATE.set((0, before));
+        assert_ne!(http_date(), before);
+        assert_eq!(DATE.get().1, http_date());
+    }
 }
