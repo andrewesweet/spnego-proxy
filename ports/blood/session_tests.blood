@@ -355,7 +355,7 @@ test "an answer that overtakes its upload ends both connections" {
             s.server.rx.push_str("HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n")
             let need = s.drive(cfg, false, 0)
             assert drain(mut s.client).contains("\r\nConnection: close\r\n")
-            assert s.phase is .Closing && !s.parked.is_open() && !s.server.is_open()
+            assert s.phase is .Closing && s.parked.is_empty() && !s.server.is_open()
             s.client.rx.push_str("rest $GET_ONE")
             let _ = s.drive(cfg, false, 0)
             assert drain(mut s.client) == "" && !s.server.is_open()

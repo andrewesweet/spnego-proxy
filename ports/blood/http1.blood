@@ -438,10 +438,10 @@ pub struct Body {
     rechunk: bool
     left: u64 = 0
     state: ChunkState = .Size
-    digits: u64 = 0
-    line: u64 = 0
+    digits: u8 = 0
+    line: u32 = 0
     touched: bool = false
-    trailers: std.bytes.Bytes
+    trailers: Vec<u8> = []
     pub done: bool = false
     /// The receiver takes no more of it. What still comes in is thrown away.
     pub stopped: bool = false
@@ -452,7 +452,7 @@ pub fn Body.new(framing: Framing, rechunk: bool) -> Body {
         .Length(n) => n,
         _ => 0,
     }
-    Body { framing, rechunk, left, trailers: std.bytes.Bytes.new(), done: framing is .Empty }
+    Body { framing, rechunk, left, done: framing is .Empty }
 }
 
 pub fn Body.framing(b: Body) -> Framing { b.framing }
@@ -550,7 +550,7 @@ fn copy_chunks(mut b: Body, input: [u8], mut out: std.bytes.Bytes) -> u64 fails 
             },
             .Extension => {
                 b.line += 1
-                if b.line > MAX_CHUNK_LINE { fail BadBody {} }
+                if b.line.to_u64() > MAX_CHUNK_LINE { fail BadBody {} }
                 if c == '\r' {
                     b.state = .SizeEnd
                 } else if is_control(c) {
@@ -572,12 +572,12 @@ fn copy_chunks(mut b: Body, input: [u8], mut out: std.bytes.Bytes) -> u64 fails 
                 b.state = .Size
             },
             .Trailer => {
-                b.trailers.push_byte(c)
+                b.trailers.push(c)
                 let n = b.trailers.len()
                 if n > MAX_TRAILERS { fail BadBody {} }
                 if c == '\n' {
-                    if n < 2 || b.trailers.byte(n - 2) != '\r' { fail BadBody {} }
-                    b.done = n == 2 || (n >= 4 && b.trailers.byte(n - 3) == '\n')
+                    if n < 2 || b.trailers[n - 2] != '\r' { fail BadBody {} }
+                    b.done = n == 2 || (n >= 4 && b.trailers[n - 3] == '\n')
                 }
             },
             .Data => (),
