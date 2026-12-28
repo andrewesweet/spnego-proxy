@@ -424,10 +424,13 @@ test "a loop with a good ticket makes the token itself" {
         r.l.meet(r.hub, 0, .Token, 0)
         assert r.l.slots[0].session.phase is .Dial && r.hub.tokens.try_recv().is_err()
         // An answer to a 407 is the business of the authentication task.
-        r.go_back(.Token)
+        // It has to hear which ticket was refused.
+        let lent = r.l.slots[0].session.work[0].generation
+        assert lent > 0
+        r.l.slots[0].session.phase = .Token
         r.l.slots[0].session.retrying = true
         r.l.meet(r.hub, 0, .Token, 0)
-        assert r.l.slots[0].session.phase is .Token && r.hub.tokens.try_recv() is .Ok(.Ask(a)) && a.retry
+        assert r.l.slots[0].session.phase is .Token && r.hub.tokens.try_recv() is .Ok(.Ask(a)) && a.retry && a.generation == lent
         r.end()
     }
 }
@@ -1161,6 +1164,13 @@ fn new_pair(tunnels: u64) -> Pair
     p
 }
 
+/// Puts the first tunnel in the letter box of the second loop.
+fn Pair.hand_over(mut p: Pair) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl } {
+    assert p.hub.sleeper(0, 100 * LOOK) is .Some(1)
+    let slot = p.one.lift(0)
+    p.hub.boxes[1].post(.Tunnels { slots: [slot] })
+}
+
 /// Lets both loops handle what is there.
 fn Pair.go_on(mut p: Pair)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
@@ -1207,7 +1217,7 @@ fn Pair.end(move p: Pair) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl, L
 fn chosen_of(sizes: Vec<u64>) -> Vec<u64> {
     let flows: Vec<Flow> = []
     for part in [1u64, 3] {
-        for i in 0..sizes.len() { flows.push(Flow { slot: i, bytes: sizes[i] * 262_144 * part }) }
+        for i in 0..sizes.len() { flows.push(Flow { slot: i, serial: 1, bytes: sizes[i] * 262_144 * part }) }
     }
     half_of(flows)
 }
@@ -1215,7 +1225,7 @@ fn chosen_of(sizes: Vec<u64>) -> Vec<u64> {
 test "half of a flood is chosen, and never all of it" {
     assert chosen_of([]) == [] && chosen_of([8]) == [] && chosen_of([8, 8]) == [0] && chosen_of([9, 8]) == [0]
     assert chosen_of([8, 8, 8, 8]) == [0, 1] && chosen_of([90, 1, 1]) == [1, 2]
-    assert half_of([Flow { slot: 3, bytes: 100_000 }, Flow { slot: 4, bytes: 100_000 }]) == []
+    assert half_of([Flow { slot: 3, serial: 1, bytes: 100_000 }, Flow { slot: 4, serial: 1, bytes: 100_000 }]) == []
 }
 
 test "a busy loop gives half of a flood to one that sleeps" {
@@ -1264,11 +1274,22 @@ test "a busy loop gives half of a flood to one that sleeps" {
         assert p.one.pipes.open == p.one.pipes.empty.len() && p.two.pipes.open == p.two.pipes.empty.len()
         for i in 0..p.clients.len() {
             p.clients[i].finish = true
+            let _ = flush(mut p.clients[i])
+        }
+        p.go_on()
+        for i in 0..p.servers.len() {
+            let _ = read_wire(mut p.servers[i])
+            assert p.servers[i].eof && !p.servers[i].broken
+            // The other direction goes on.
             p.servers[i].finish = true
-            let _ = (flush(mut p.clients[i]), flush(mut p.servers[i]))
+            say(mut p.servers[i], " again")
         }
         p.go_on()
         assert p.one.live == 0 && p.two.live == 0
+        for i in 0..p.clients.len() {
+            while read_wire(mut p.clients[i]) {}
+            assert std.bytes.eq(p.clients[i].rx.view_of(), "back again") && p.clients[i].eof
+        }
         p.end()
     }
 }
@@ -1301,9 +1322,146 @@ test "a loop that has to end waits for the tunnels that were promised to it" {
         assert p.hub.sleeper(0, 101 * LOOK) is .None
         p.two.leave_listener(p.hub)
         assert p.two.live == 0 && p.hub.expects_tunnels(1) && p.hub.sleeper(0, 200 * LOOK) is .None
+        assert p.two.is_needed(p.hub)
         let slot = p.one.lift(0)
         p.hub.boxes[1].post(.Tunnels { slots: [slot] })
+        p.go_on()
+        assert p.two.live == 1 && !p.hub.expects_tunnels(1) && p.two.is_needed(p.hub)
+        p.two.close(p.hub, 0, false)
+        assert !p.two.is_needed(p.hub)
         // The end of the pair counts the open connections and the letters.
         p.end()
+    }
+}
+
+test "a tunnel that changes its loop while one side is only watched for errors still notices an abort" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(1)?
+        p.clients[0].finish = true
+        say(mut p.clients[0], "question")
+        p.go_on()
+        say(mut p.servers[0], "answer")
+        p.go_on()
+        assert p.one.slots[0].session.client.eof && !p.one.slots[0].session.reads_client()
+        p.hand_over()
+        p.go_on()
+        assert p.two.live == 1 && p.two.slots[0].session.client.watched == ERRORS
+        // It leaves with the answer unread, which is an abort.
+        close_wire(std.mem.replace(mut p.clients[0], Wire.new()))
+        p.go_on()
+        assert p.two.live == 0 || p.two.slots[0].session.phase is .Cut
+        assert p.two.live == 0 || p.two.slots[0].session.ending is .ClientAborted
+        p.end()
+    }
+}
+
+test "a limit that passes while a tunnel changes its loop still ends it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(1)?
+        p.flood(9, false)
+        assert p.one.slots[0].session.server.waiting() > 0
+        p.hand_over()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 500 * MS.to_i64() })
+        // There is room again, but only after the limit.
+        while read_wire(mut p.servers[0]) {}
+        p.go_on()
+        assert p.two.live == 0 || p.two.slots[0].session.phase is .Cut
+        p.end()
+    }
+}
+
+test "a tunnel that the poller of its new loop refuses ends" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(1)?
+        let fd = p.one.slots[0].session.server.fd
+        p.hand_over()
+        // The poller has the socket already, so it does not take it again.
+        let done = try std.sys.Poll.register(mut p.two.poller, fd, std.sys.Token { raw: WAKE }, std.sys.Interest.of(.Readable))
+        assert done.is_ok()
+        p.go_on()
+        assert p.two.live == 0 && p.hub.active.load(.SeqCst) == 0
+        p.end()
+    }
+}
+
+test "a new tunnel does not answer for the bytes of the last one in its slot" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(2)?
+        p.one.share(p.hub, 100 * LOOK, 99 * LOOK)
+        p.flood(9, true)
+        p.one.slots[0].session.client.serial = p.one.next_serial()
+        p.one.share(p.hub, 101 * LOOK, 100 * LOOK)
+        assert p.one.live == 2 && !p.hub.expects_tunnels(1)
+        p.end()
+    }
+}
+
+test "bytes in a pipe go out at the idle limit if there is room that the loop has not heard of" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        for _ in 0..1000 {
+            if r.l.slots[0].session.server.full { break }
+            if r.client.waiting() == 0 { r.client.tx.resize(256 * 1024, 'x') }
+            let _ = flush(mut r.client)
+            r.go_on()
+        }
+        assert r.l.slots[0].session.server.full && r.l.slots[0].session.server.piped > 0
+        while read_wire(mut far) {}
+        let before = far.rx.len()
+        let held = r.l.slots[0].session.server.waiting()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 300 * MS.to_i64() })
+        r.l.fire_timers(r.hub, std.sys.Clock.now())
+        while read_wire(mut far) {}
+        // All of it, or as much as the socket takes at once.
+        let got = far.rx.len() - before
+        assert got == held || got > 65_536
+        close_wire(far)
+        r.end()
+    }
+}
+
+test "the end of TLS 1.2 found at the idle limit lets no more of the upload out" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        r.client.tx.resize(32 * 1024 * 1024, 'x')
+        let quiet: u64 = 0
+        for _ in 0..100_000 {
+            quiet = if flush(mut r.client) { 0 } else { quiet + 1 }
+            if quiet == 3 { break }
+            r.turn()
+        }
+        assert r.l.slots[0].session.server.waiting() > 4 * RECORD
+        r.peer.finish = true
+        let _ = flush(mut r.peer)
+        assert relay(mut r.inner, mut r.outer, READ_SIZE) > 0
+        while read_wire(mut r.outer) {}
+        r.outer.rx.clear()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 300 * MS.to_i64() })
+        r.l.fire_timers(r.hub, std.sys.Clock.now())
+        // The rest of a record that was out in part, and the reply.
+        while read_wire(mut r.outer) {}
+        assert r.outer.rx.len() < 2 * RECORD
+        r.end()
+    }
+}
+
+test "OpenSSL keeps no data back that no event would announce" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        r.peer.tx.resize(8 * READ_SIZE, 'x')
+        let full: u64 = 0
+        for _ in 0..RIG_TURNS {
+            let _ = flush(mut r.peer)
+            let _ = relay(mut r.inner, mut r.outer, 2 * READ_SIZE)
+            let before = r.l.slots[0].session.server.rx.len()
+            if !read_wire(mut r.l.slots[0].session.server) { continue }
+            if r.l.slots[0].session.server.rx.len() - before >= READ_SIZE {
+                full += 1
+                assert OpenSsl.has_pending(r.l.slots[0].session.server.tls) == 0
+            }
+        }
+        assert full > 0 && r.l.slots[0].session.server.rx.len() == 8 * READ_SIZE
+        r.end()
     }
 }

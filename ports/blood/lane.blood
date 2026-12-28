@@ -573,9 +573,10 @@ const LOOK: u64 = 10_000_000
 /// A tunnel that moves less than this between two looks stays where it is.
 const WORTH_A_MOVE: u64 = 262_144
 
-/// Bytes that one step of an open tunnel moved.
+/// Bytes that one step of an open tunnel moved. The number of its client tells
+/// it from a later one in the same slot.
 @derive(Copy)
-struct Flow { slot: u64, bytes: u64 }
+struct Flow { slot: u64, serial: u64, bytes: u64 }
 
 /// The load of a loop since the last look, in nanoseconds of its thread.
 struct Load {
@@ -624,7 +625,7 @@ pub fn run_lane(hub: Hub, id: u64)
     l.pipes.large = large_pipes(id, hub.lanes)
     l.watch_listener(hub, true)
     let ready: Vec<std.sys.PollEvent> = []
-    while !l.stopping || l.live > 0 || hub.expects_tunnels(id) {
+    while l.is_needed(hub) {
         l.turn(hub, mut ready) catch {
             std.sys.IoError { kind, .. } => {
                 Log.event(.Error, "event loop failed", [attr("error", io_text(kind))])
@@ -638,6 +639,9 @@ pub fn run_lane(hub: Hub, id: u64)
     let _ = hub.ended.fetch_add(1, .SeqCst)
     let _ = hub.finished.send(())
 }
+
+/// Whether this loop accepts, has a session, or was promised one by another loop.
+fn Lane.is_needed(l: Lane, hub: Hub) -> bool { !l.stopping || l.live > 0 || hub.expects_tunnels(l.id) }
 
 /// Waits for events once, and handles them and the timers that are due.
 fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
@@ -719,6 +723,7 @@ fn Lane.share(mut l: Lane, hub: Hub, now: u64, cpu: u64) needs { std.sys.Net, st
         l.load.counting = true
         return
     }
+    flows.retain { f => l.slots[f.slot].live && l.slots[f.slot].session.client.serial == f.serial }
     let chosen = half_of(flows)
     if chosen.is_empty() { return }
     let .Some(id) = hub.sleeper(l.id, now) else { return }
@@ -849,8 +854,11 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
                 l.serve(hub, slot, now)
             },
             .Tunnels { slots } => {
+                // A limit may have passed on the way, and room that came later
+                // must not hide that.
+                let arrived = std.sys.Clock.now()
                 for i in l.settle(hub, slots) {
-                    l.serve(hub, i, now)
+                    if l.due_of(hub, i) <= arrived { l.overdue(hub, i, arrived) } else { l.serve(hub, i, arrived) }
                 }
             },
         }
@@ -1058,6 +1066,12 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         if l.slots[i].session.phase is .Cut && l.slots[i].session.check_at == NEVER {
             l.slots[i].session.start_drain()
         }
+        if l.slots[i].session.phase is .Cut {
+            // The attempt before a limit discards bytes must not rely on an event
+            // that may still wait to be handled.
+            l.slots[i].session.client.full = false
+            l.slots[i].session.server.full = false
+        }
         let before_up = l.slots[i].session.server.passed
         let before_down = l.slots[i].session.client.passed
         let up = flush(mut l.slots[i].session.server)
@@ -1077,7 +1091,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         l.slots[i].session.wrote(moved, now)
         if l.load.counting && l.slots[i].session.phase is .Tunnel && (moved.server || moved.client) {
             let bytes = l.slots[i].session.server.passed - before_up + l.slots[i].session.client.passed - before_down
-            l.load.flows.push(Flow { slot: i, bytes })
+            l.load.flows.push(Flow { slot: i, serial: l.slots[i].session.client.serial, bytes })
         }
         if l.slots[i].session.phase is .Cut {
             if l.finish_cut(i, now) {
@@ -1102,8 +1116,8 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
     l.spares.take_back(mut l.slots[i].session.server.tx)
     l.pipes.take_back(mut l.slots[i].session.client)
     l.pipes.take_back(mut l.slots[i].session.server)
-    l.watch(i)
-    l.arm(hub, i)
+    // Without events nothing might ever end this session.
+    if l.watch(i) { l.arm(hub, i) } else { l.close(hub, i, true) }
 }
 
 /// Does what a session asked for.
@@ -1416,14 +1430,15 @@ fn Lane.server_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Ran
     l.slots[i].session.server_ready(hub.config, now)
 }
 
-/// Asks the poller for what the session waits for.
-fn Lane.watch(mut l: Lane, i: u64) needs { std.sys.Poll, Log } {
+/// Asks the poller for what the session waits for. Answers whether it will tell.
+fn Lane.watch(mut l: Lane, i: u64) -> bool needs { std.sys.Poll, Log } {
     let reads_client = l.slots[i].session.reads_client()
     let reads_server = l.slots[i].session.reads_server()
     let connecting = l.slots[i].session.phase is .Dial && l.slots[i].session.server.tls == 0
-    watch_wire(mut l.poller, i, mut l.slots[i].session.client, reads_client, false)
-    watch_wire(mut l.poller, i, mut l.slots[i].session.server, reads_server, connecting)
-    if l.slots[i].session.has_parked() { watch_wire(mut l.poller, i, mut l.slots[i].session.work[0].parked[0], true, false) }
+    let client = watch_wire(mut l.poller, i, mut l.slots[i].session.client, reads_client, false)
+    let server = watch_wire(mut l.poller, i, mut l.slots[i].session.server, reads_server, connecting)
+    let parked = !l.slots[i].session.has_parked() || watch_wire(mut l.poller, i, mut l.slots[i].session.work[0].parked[0], true, false)
+    client && server && parked
 }
 
 /// The events that let this connection go on, given those that the session
@@ -1435,16 +1450,17 @@ fn Wire.wanted(w: Wire, asked: u8) -> u8 {
     to_read | to_write
 }
 
-priv fn watch_wire(mut p: std.sys.Poller, slot: u64, mut w: Wire, read: bool, connecting: bool) needs { std.sys.Poll, Log } {
-    if !w.is_open() { return }
+/// Answers whether the poller now reports what is asked for, and an abort always.
+priv fn watch_wire(mut p: std.sys.Poller, slot: u64, mut w: Wire, read: bool, connecting: bool) -> bool needs { std.sys.Poll, Log } {
+    if !w.is_open() { return true }
     let want = w.wanted((if read { READ } else { 0 }) | (if connecting { WRITE } else { 0 }))
-    if want == w.watched { return }
+    if want == w.watched && want != 0 { return true }
     // Most peers stay silent until they have their answer. So reading is only
     // given up once bytes have come too early, which saves two calls a request.
-    if want & READ != 0 { w.nagged = false } else if w.watched == want | READ && !w.nagged && w.tls == 0 { return }
+    if want & READ != 0 { w.nagged = false } else if w.watched == want | READ && !w.nagged && w.tls == 0 { return true }
     // With ordinary input paused, keep edge-triggered error reports.
     if want == 0 { want = ERRORS }
-    if want == w.watched { return }
+    if want == w.watched { return true }
     let token = std.sys.Token { raw: (w.serial << SLOT_BITS) | slot }
     let interest = match want {
         ERRORS => std.sys.Interest.of(.Readable).with(.Edge),
@@ -1461,6 +1477,7 @@ priv fn watch_wire(mut p: std.sys.Poller, slot: u64, mut w: Wire, read: bool, co
         .Ok(_) => { w.watched = want },
         .Err(e) => Log.event(.Error, "cannot watch a connection", [attr("error", io_text(e.kind))]),
     }
+    done.is_ok()
 }
 
 /// Makes sure that the timer heap has an entry no later than the slot's deadline.
@@ -1492,37 +1509,54 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
             l.arm(hub, i)
             continue
         }
-        if l.slots[i].session.phase is .Queue && l.promote(hub, i, now) {
-            l.serve(hub, i, now)
-            continue
-        }
-        if l.slots[i].session.phase is .Dial && l.slots[i].session.setup > now {
-            if l.slots[i].session.work[0].dialing[0].next == 0 {
-                l.slots[i].session.dial_failed(hub.config, .DnsTimeout, "lookup timed out", now)
-            } else { l.attempt_failed(hub, i, .ConnectionTimeout, "i/o timeout", now) }
-        } else if l.slots[i].session.still_sending(now) {
-            l.arm(hub, i)
-            continue
-        } else if l.hears(i, now) {
-            l.serve(hub, i, now)
-            continue
-        } else if !l.slots[i].session.hang_up(hub.config, now) {
-            let need = l.slots[i].session.expire(hub.config, now)
-            l.meet(hub, i, move need, now)
-            if !l.slots[i].live { continue }
-        }
-        l.serve(hub, i, now)
+        l.overdue(hub, i, now)
     }
 }
 
+/// The deadline of a session has come.
+fn Lane.overdue(mut l: Lane, hub: Hub, i: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    if l.slots[i].session.phase is .Queue && l.promote(hub, i, now) {
+        l.serve(hub, i, now)
+        return
+    }
+    if l.slots[i].session.phase is .Dial && l.slots[i].session.setup > now {
+        if l.slots[i].session.work[0].dialing[0].next == 0 {
+            l.slots[i].session.dial_failed(hub.config, .DnsTimeout, "lookup timed out", now)
+        } else { l.attempt_failed(hub, i, .ConnectionTimeout, "i/o timeout", now) }
+    } else if l.slots[i].session.still_sending(now) {
+        l.arm(hub, i)
+        return
+    } else if l.hears(i, now) {
+        l.serve(hub, i, now)
+        return
+    } else if !l.slots[i].session.hang_up(hub.config, now) {
+        if l.slots[i].session.phase is .Tunnel {
+            // The look may have found an end or an abort instead of bytes. That
+            // comes first: after the end of TLS 1.2 no more of the upload may go.
+            let need = l.slots[i].session.drive(hub.config, l.stopping, now)
+            l.meet(hub, i, move need, now)
+            if !l.slots[i].live { return }
+        }
+        if l.due_of(hub, i) <= now {
+            let need = l.slots[i].session.expire(hub.config, now)
+            l.meet(hub, i, move need, now)
+            if !l.slots[i].live { return }
+        }
+    }
+    l.serve(hub, i, now)
+}
+
 /// Looks for bytes of a tunnel that came before its idle limit and whose event
-/// this loop has not seen, because it was busy. A blocked side ends it all the same.
+/// this loop has not seen, because it was busy. They save the tunnel from its idle
+/// clock, but not from the clock of a side that takes nothing.
 fn Lane.hears(mut l: Lane, i: u64, now: u64) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
-    if !(l.slots[i].session.phase is .Tunnel) || l.slots[i].session.is_stuck() { return false }
+    if !(l.slots[i].session.phase is .Tunnel) { return false }
     let up = l.slots[i].session.reads_client() && l.read_client(i)
     let down = l.slots[i].session.reads_server() && l.read_server(i)
-    if up || down { l.slots[i].session.progress(now) }
-    up || down
+    if !(up || down) || l.slots[i].session.is_blocked() { return false }
+    l.slots[i].session.progress(now)
+    true
 }
 
 /// Reads once. Answers whether any bytes arrived.

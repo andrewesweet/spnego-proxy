@@ -180,6 +180,8 @@ fn Wire.shake(mut w: Wire, verify: bool) -> bool needs { OpenSsl } fails { TlsEr
 /// Reads what has arrived, up to `READ_SIZE`. Answers whether data came in, or
 /// octets of a record that is not complete yet. A record without data, such as a
 /// session ticket, a key update or the end, is no progress of a tunnel.
+/// Each read has room for a whole record and OpenSSL does not read ahead, so no
+/// plain text stays behind that no event would announce.
 fn Wire.read_tls(mut w: Wire) -> bool needs { OpenSsl } {
     let bio = OpenSsl.read_bio(w.tls)
     let before = OpenSsl.bytes_read(bio)

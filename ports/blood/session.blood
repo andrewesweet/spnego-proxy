@@ -483,6 +483,9 @@ fn Session.quiet_since(s: Session) -> u64 {
 /// Whether a side has taken nothing for longer than the tunnel was silent.
 pub fn Session.is_stuck(s: Session) -> bool { s.quiet_since() < s.mark }
 
+/// Whether a side has taken nothing for at least as long as the tunnel was silent.
+pub fn Session.is_blocked(s: Session) -> bool { std.num.min(s.server.stuck_since, s.client.stuck_since) <= s.mark }
+
 /// Whether the limit for setting a tunnel up has passed without an outcome. Then
 /// nothing that comes from the other side counts any more, and the timer, which
 /// is due as well, gives the answer. The clock is read anew, because a turn of

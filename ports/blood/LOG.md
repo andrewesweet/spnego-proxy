@@ -1051,3 +1051,24 @@ laptop, 12 blocks, new against old:
 | S5, PSS for each tunnel | 0.782 [0.742, 0.812] |
 | S1max on one core | 0.993 [0.986, 1.004] |
 | S1 and S2 on one and two cores, S3 both ways, S4 on one core, S8 | Within 1.5 %, and every interval includes 1 |
+
+### The review of round four
+
+Astra read the diff and built tests for what it found. Most of it was about a
+tunnel that changes its loop.
+
+| Fault | Repair |
+| --- | --- |
+| A tunnel with a side that is only watched for errors lost that watch on the new loop. With `-idle-timeout 0` an abort there could go unnoticed for ever | The new loop always registers a socket, for errors at least |
+| `full` also held back the last attempt before a limit discards bytes, although there could be room | After a cut every attempt goes to the socket |
+| If the idle limit passed while a tunnel changed its loop, room that came later hid that | The new loop looks at the limits first |
+| The look at the sockets when the idle limit runs out could find the end of a TLS 1.2 upstream, and then more of the upload went out | What the look finds is handled before the limit |
+| The same look took new bytes as a reason to go on, although the other side had taken nothing for the whole limit. We found this one with the test for the third | New bytes set back the idle clock, and not the clock of a blocked side |
+| If a poller refused a socket, the session stayed without events | The session ends |
+| A new tunnel in a slot could be moved for the bytes of the one before it | A sample names its client too |
+| Three tests passed with the fault that they were for | The number of the refused ticket, the end of one direction and the end of a loop are now tested |
+
+One point stays as it is: plain text that waits inside OpenSSL after a hand-over.
+Astra made that state with a read of one octet. The port cannot reach it, because
+each read has room for a whole record and OpenSSL does not read ahead. A test now
+says so.
