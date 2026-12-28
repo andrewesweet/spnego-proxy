@@ -127,8 +127,12 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   the end of the overload until 10 probes in a row are below twice the p99 before it, at 20 ms
   resolution. A proxy that never recovers scores the whole phase and is counted under
   `never_recovered`. Overload errors and late requests are data, not invalid reasons. A generator
-  or upstream above 70 % busy invalidates the row. `-rate-s1 R` freezes the load: the capacity is
-  then taken as 2R.
+  or upstream above 70 % busy over the whole run invalidates the row. `-rate-s1 R` freezes the load:
+  the capacity is then taken as 2R.
+- S7 is at version 2. It records the CPU of proxy, generator and upstream in each step. A step in which the
+  generator used more than 70 % of its CPUs is NOT MEASURED, and so is one whose counters could not be read.
+  The row then has no figures of that step. It has `goodput_2x_share` only if every step was measured.
+  Recovery stays, because the probe client measures it. Rows of version 1 cannot be pooled with it.
 
 `-workload FILE` reshapes the scenarios: connections, body sizes, tunnels and extra request headers,
 as in `internal/bench/workload.go`. The orchestrator keeps variants outside the repository for the

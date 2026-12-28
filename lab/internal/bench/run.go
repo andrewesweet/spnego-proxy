@@ -45,7 +45,9 @@ var scenarioMetrics = map[string][]string{
 //
 // Version 2 of S2 opens its connections without a separate ACK, counts a failed tunnel
 // with the time limit, and with a delay it can excuse a reset by the kernel.
-var scenarioVersions = map[string]int{"S2": 2, "S3": 2, "S4": 2}
+//
+// Version 2 of S7 drops the figures of a step in which the generator was too busy.
+var scenarioVersions = map[string]int{"S2": 2, "S3": 2, "S4": 2, "S7": 2}
 
 // diagnosticMetrics are shown beside scenarioMetrics and never win.
 var diagnosticMetrics = map[string][]string{

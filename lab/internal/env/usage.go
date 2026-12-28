@@ -38,20 +38,9 @@ func (p *Proxy) Usage() (Usage, error) {
 	}
 	u.CgroupPeak, _ = readIntFile(filepath.Join(p.cgroupPath, "memory.peak"))
 
-	cpuData, err := os.ReadFile(filepath.Join(p.cgroupPath, "cpu.stat"))
-	if err != nil {
+	var err error
+	if u.CPU, err = p.CPU(); err != nil {
 		return u, err
-	}
-	for _, line := range strings.Split(string(cpuData), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 2 && fields[0] == "usage_usec" {
-			usec, err := strconv.ParseInt(fields[1], 10, 64)
-			if err != nil {
-				return u, err
-			}
-			u.CPU = time.Duration(usec) * time.Microsecond
-			break
-		}
 	}
 
 	for _, pid := range readCgroupProcs(p.cgroupPath) {
@@ -62,6 +51,22 @@ func (p *Proxy) Usage() (Usage, error) {
 		u.FDs += procFDs(pid)
 	}
 	return u, nil
+}
+
+// CPU reads what the proxy has used so far, and nothing else. Usage also walks the
+// memory of the proxy, which costs time in the middle of a run.
+func (p *Proxy) CPU() (time.Duration, error) {
+	data, err := os.ReadFile(filepath.Join(p.cgroupPath, "cpu.stat"))
+	if err != nil {
+		return 0, err
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if text, ok := strings.CutPrefix(line, "usage_usec "); ok {
+			usec, err := strconv.ParseInt(text, 10, 64)
+			return time.Duration(usec) * time.Microsecond, err
+		}
+	}
+	return 0, errors.New("cpu.stat has no usage_usec")
 }
 
 func readIntFile(path string) (int64, error) {

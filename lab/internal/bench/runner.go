@@ -539,6 +539,7 @@ type measurement struct {
 	counterRead   time.Duration
 	genPeak       float64 // cores in the busiest interval, if measureOpts.peaks
 	upPeak        float64
+	steps         []stepCPU // for measureOpts.steps
 }
 
 type measureOpts struct {
@@ -546,6 +547,7 @@ type measureOpts struct {
 	extraArgs []string
 	warmup    int
 	peaks     bool
+	steps     []time.Duration // the lengths of the steps, to read the CPU of each
 	onEvent   func(load.Event, *env.Proxy)
 }
 
@@ -577,10 +579,15 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 	haveMid, haveEnd := false, false
 	var genPeak, upPeak float64
 	var stopGen, stopUp func() float64
+	var stopSteps func() []stepCPU
+	var steps []stepCPU
 	stopPeaks := func() {
 		if stopGen != nil {
 			genPeak, upPeak = stopGen(), stopUp()
 			stopGen, stopUp = nil, nil
+		}
+		if stopSteps != nil {
+			steps, stopSteps = stopSteps(), nil
 		}
 	}
 	gen, err := r.runLoadgen(ctx, cfg, func(ev load.Event) {
@@ -596,6 +603,9 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 				if mo.peaks {
 					stopGen = watchPeak(processCPU(r.genPID), peakInterval)
 					stopUp = watchPeak(processCPU(r.up.cmd.Process.Pid), peakInterval)
+				}
+				if mo.steps != nil {
+					stopSteps = watchSteps(stepBounds(time.Unix(0, ev.UnixNano).Add(cfg.Lead), mo.steps), r.cpuReader(proxy))
 				}
 			}
 		case "measure_end":
@@ -657,7 +667,7 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 		wall: wall, elapsed: elapsed, labCPU: labCPU,
 		genCPU: genCPU, systemCPU: systemCPU, unassignedCPU: unassigned,
 		counterRead: counterRead,
-		genPeak:     genPeak, upPeak: upPeak,
+		genPeak:     genPeak, upPeak: upPeak, steps: steps,
 	}, err
 }
 
