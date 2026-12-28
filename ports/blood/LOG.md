@@ -928,7 +928,7 @@ All counts are from the VPS and from the program at the end of round three.
 | Random bytes without waking a watcher thread | Had it | `getrandom` is called directly |
 | Give up the pages of the program file after a burst | Dropped | Tried from outside the program: S5 3.51 to 2.33 MiB. The control group does not change, because the pages stay in the page cache, so it frees nothing |
 | One processor while it is enough | Not for this language | The loops are threads without a scheduler above them |
-| Half the record of an open tunnel | In the race as `slim` | About 340 of the 792 bytes serve only an exchange |
+| Half the record of an open tunnel | Taken as `slim` | About 340 of the 792 bytes serve only an exchange |
 | Tunnels are set up, and clients taken, in the event loop | Had it | The loop accepts a client and sets up its tunnel itself |
 | Write the closing log lines in one place | Had it | One `write` for a tunnel, from the loop |
 | Tokens from the fixed parts, fewer calls, the last ACK | Had them, or dropped | Round three |
@@ -946,15 +946,33 @@ process, not of the kernel. 780 KiB of it are the slots of the tunnels, and abou
 
 ### Candidates of our own
 
-All figures are from the VPS and only support the choice. The race decides.
+The figures under "Evidence" are from the VPS and only support the choice. The race on
+the laptop decides, and its results follow the table.
 
 | Name | Step | Metric | Evidence | State |
 | --- | --- | --- | --- | --- |
-| `share` | On two or more cores a loop at 90 % of its CPU hands the tunnels with about half of the bytes to a loop that sleeps | S4 on two cores, with its time | One loop had all 16 tunnels and needed 5.1 s. With two loops, 3.6 s, and 0.090 s for each GiB against 0.101 | In the race |
-| `slim` | What only the exchange needs leaves the slot when the tunnel opens | S5, control group | A slot has 448 bytes and not 792. Median of three: 8.28 to 7.96 MiB | In the race |
-| `key` | PBKDF2 and AES from the public API of OpenSSL, for AES with SHA-1 and 4096 rounds. All else goes to the library | S8 | Median of 12: 9.97 to 9.18 ms, with much noise | In the race, dropped below 5 % |
+| `share` | On two or more cores a loop at 90 % of its CPU hands the tunnels with about half of the bytes to a loop that sleeps | S4 on two cores, with its time | One loop had all 16 tunnels and needed 5.1 s. With two loops, 3.6 s, and 0.090 s for each GiB against 0.101 | Stays |
+| `slim` | What only the exchange needs leaves the slot when the tunnel opens | S5, control group | A slot has 448 bytes and not 792. Median of three: 8.28 to 7.96 MiB | Stays |
+| `key` | PBKDF2 and AES from the public API of OpenSSL, for AES with SHA-1 and 4096 rounds. All else goes to the library | S8 | Median of 12: 9.97 to 9.18 ms, with much noise | Dropped after the race |
 | `fill` | Read into one buffer that is cleared once | S1max | The evidence was wrong, see below | Dropped before the race |
 | Threads for name lookups start with the first name | | S5 | At most 0.2 MiB of 8.3 | Below 5 % |
+
+Results of the filter race, new against old, with the 95 % interval:
+
+| Name | Metric | Result |
+| --- | --- | --- |
+| `share` | S4 on two cores, time | 0.733 [0.720, 0.879], 4.99 to 3.67 s |
+| `share` | S4 on two cores, CPU for each GiB | 1.363 [1.189, 1.382], 0.078 to 0.105 s |
+| `share` | S4 on one core, time and CPU | 1.007 and 1.007 |
+| `share` | S1max on one core | 0.972 [0.961, 0.980], repaired since, see below |
+| `slim` | S5, control group | 0.959 [0.955, 0.967] |
+| `slim` | S5, PSS for each tunnel | 0.780 |
+| `slim` | S1max on two cores | 0.993 [0.980, 1.001] |
+| `key` | S8 | 0.967 [0.958, 0.989], below the 5 % it needed |
+| `key` | S5, control group and PSS | 1.031 [1.024, 1.033] and 1.318 |
+| `key` | Shutdown while idle | 1.365, 0.61 to 0.83 ms |
+
+So `share` and `slim` stay and `key` goes.
 
 `fill` rested on a count: 42 % of the instructions of S1 clear memory. We took
 that for the room of each `recv`. With `fill` the count was the same, so we looked
@@ -974,3 +992,48 @@ between two loops, at a stop, a forced end or a failed poller.
 rounds are what the library read in the answer of the KDC, and the checks of that
 answer do not change. A test compares both functions for nine types with usual,
 unusual and malformed parameters.
+
+### What the second loop costs
+
+On the VPS `share` seemed to cost no extra CPU. That was wrong: the laptop shows
+36 % more for each GiB, and counts on the VPS then showed why. Counts for each GiB
+of S4 on two cores, before the two steps below:
+
+| Count | One loop | Two loops |
+| --- | --- | --- |
+| `splice` that moved data | 3,643 | 3,000 |
+| `splice` to a full socket | 637 | 6,234 |
+| `epoll_pwait` | 343 | 2,944 |
+| Waits that slept | 49 | 882 |
+| Changes of interest | 235 | 1,800 |
+
+The batches are not smaller: 350 KiB with two loops and 288 with one. But two loops
+are faster than the load generator, which is at 92 to 94 % of its cores. So they
+run dry, sleep and wake more often. The kernel also gets shorter segments, about
+43 KiB and not 56, and sends about 2,200 bare ACKs and not 1,250. About 95 of the
+105 ms for a GiB are spent inside `splice`.
+
+| Step | Result on the VPS | State |
+| --- | --- | --- |
+| After a full socket, send only when it reports room | No failed `splice` is left | In |
+| 32 of the 48 lent pipes are large, not 16 | One loop: 1,278 to 1,604 reads for a GiB, not 1,650 to 2,809 | In |
+| A bulk loop pauses 50 µs before it waits | 14 % fewer waits, the same CPU | Dropped |
+
+With both steps the CPU for a GiB was 0.070 to 0.082 s with one loop and 0.083 to
+0.114 with two. The runs scatter too much to say that the second loop became
+cheaper. The larger part of its price is in the kernel.
+
+`share` moves nothing outside bulk load. Tunnels that moved, with two loops:
+
+| S1 | S1max | S2 | S3 | S4 | S5 | S7 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 0 | 0 | 0 | 4 to 16 for each run | 0 | 0 |
+
+### The loss of S1max on one core
+
+With one loop `share` does no work: it looks at the load only if there are two or
+more. The loss came with the build. In the program with `share` the compiler no
+longer inlined the test for control characters. A request then took 72 calls of it,
+and the check of header values took 1,225 instructions. The function is now
+always inlined, and the calls are gone from the profile. Whether that brings S1max
+back is for the next race to say.
