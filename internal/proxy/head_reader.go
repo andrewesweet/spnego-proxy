@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -57,8 +58,20 @@ type headReader struct {
 
 func newHeadReader(conn io.Reader) *headReader {
 	r := &headReader{src: pushbackReader{conn: conn}}
-	r.Reader = bufio.NewReader(&r.src)
+	r.Reader = readerPool.Get().(*bufio.Reader)
+	r.Reset(&r.src)
 	return r
+}
+
+var readerPool = sync.Pool{New: func() any { return bufio.NewReader(nil) }}
+
+// release gives the buffer back. Nobody may use r after that.
+func (r *headReader) release() {
+	if r.Reader != nil {
+		r.Reset(nil)
+		readerPool.Put(r.Reader)
+		r.Reader = nil
+	}
 }
 
 // errOldTransferEncoding reports an HTTP/1.0 response with Transfer-Encoding,

@@ -17,35 +17,10 @@ func (s *ClientSession) forceContext() context.Context {
 	return context.Background()
 }
 
-// A FIN can be followed by a long download. Watch only for an abort,
-// without taking any of the early tunnel bytes from the client.
-func watchAbort(ctx context.Context, client net.Conn, cancel context.CancelFunc) {
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if socketAborted(client, true) {
-				cancel()
-				return
-			}
-		}
-	}
-}
-
 func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 	s.reqReader.method = http.MethodConnect
-	life, stop := context.WithCancel(s.forceContext())
-	defer stop()
-	ctx := life
-	if s.cfg.TunnelSetupTimeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(life, s.cfg.TunnelSetupTimeout)
-		defer cancel()
-	}
-	go watchAbort(life, s.conn, stop)
+	ctx := newSetupContext(s.forceContext(), s.conn, s.cfg.TunnelSetupTimeout)
+	defer ctx.end()
 	if s.proxyConn != nil {
 		_ = s.proxyConn.Close()
 		s.proxyConn = nil
@@ -84,7 +59,7 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 			peer, err = dialUpstreamContext(ctx, target, s.cfg.UpstreamTLS)
 		}
 		if err != nil {
-			if life.Err() == nil {
+			if !ctx.gone() {
 				pe := dialError(err, target)
 				if deadlinePassed(ctx) && pe.statusCode == http.StatusGatewayTimeout {
 					pe = setupTimeoutError(pe.errorType)
@@ -93,8 +68,7 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 			}
 			return
 		}
-		configureKeepAlive(s.conn, s.cfg.KeepAlive)
-		configureKeepAlive(peer, s.cfg.KeepAlive)
+		s.configureKeepAlives(peer)
 		reader := newHeadReader(peer)
 		if direct {
 			resp := &http.Response{StatusCode: http.StatusOK, ProtoMajor: 1, ProtoMinor: 1, Header: make(http.Header)}
@@ -104,7 +78,7 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 		}
 		server := newResponseConn(peer, s.cfg.ResponseTimeout)
 		reader.src.conn = server
-		interrupt := context.AfterFunc(ctx, func() { _ = peer.Close() })
+		interrupt := ctx.AfterFunc(func() { _ = peer.Close() })
 		slog.Debug("proxy request", "method", req.Method, "host", req.Host, "client_addr", s.clientAddr, "upstream_addr", target)
 		if fast == nil {
 			req.Header.Set(headerProxyAuthorization, negotiateScheme+grant.token)
@@ -163,7 +137,8 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 			s.commitTunnel(req, peer, reader, resp, nil, false)
 			return
 		}
-		closePeer := context.AfterFunc(life, func() { _ = peer.Close() })
+		ctx.answered()
+		closePeer := ctx.AfterFunc(func() { _ = peer.Close() })
 		resp.Close = true
 		appendHeaderValue(resp.Header, headerProxyStatus, "spnego-proxy; received-status="+strconv.Itoa(resp.StatusCode))
 		// Chunk a close-delimited refusal where possible. A cut during
