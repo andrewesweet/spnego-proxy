@@ -193,12 +193,9 @@ pub fn NoProxy.parse(s: str) -> NoProxy {
     NoProxy { patterns }
 }
 
-/// Without a pattern every host is reached through the upstream proxy.
-pub fn NoProxy.is_empty(m: NoProxy) -> bool { m.patterns.is_empty() }
-
 /// The pattern that matches `target`, which may carry a port.
 pub fn NoProxy.matched(m: NoProxy, target: str) -> Option<str> {
-    if m.is_empty() { return .None }
+    if m.patterns.len() == 0 { return .None }
     let host = std.text.ascii_lower_str(host_of(target))
     let ip: Option<Block> = try {
         .Some(Block.address(std.sys.IpAddr.parse(host)?))
