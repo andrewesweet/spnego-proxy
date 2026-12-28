@@ -210,6 +210,77 @@ static int64_t opened(const uint8_t *token, int64_t n, int64_t wall) {
     return at;
 }
 
+/* The AP-REQ in a token. learn() decrypts it with the library, and accepts it
+ * only if it has the same form as those of the library, to the last byte. */
+static struct pattern *form(ticket *t, const uint8_t *token, int64_t n) {
+    const uint8_t *req = memmem(token, n, ap_req_start, sizeof ap_req_start - 1);
+    assert(req);
+    req += sizeof ap_req_start - 1;
+    krb5_data in = {0, (unsigned)(token + n - req), (char *)req};
+    return learn(t, &in);
+}
+
+static void repeated(ticket *t, int64_t wall) {
+    static uint8_t token[65536];
+    uint64_t handle = (uintptr_t)t;
+    char err[512] = {0};
+    int64_t last;
+    /* The service opens tokens made from the pattern. The microseconds
+     * have one to three bytes, with and without a leading zero byte. */
+    int64_t usec[] = {0, 1, 127, 128, 255, 256, 32767, 32768, 65535, 65536, 999999};
+    assert(t->pattern);
+    for (size_t i = 0; i < sizeof usec / sizeof *usec; i++) {
+        int64_t n = proxy_krb_token(handle, wall + usec[i], &last, token, proxy_krb_room(handle), err, sizeof err);
+        assert(n > 0 && last == wall + usec[i] && opened(token, n, wall) == last);
+    }
+    /* Every encryption type of the library, with a new key. */
+    krb5_enctype types[] = {ENCTYPE_AES128_CTS_HMAC_SHA1_96, ENCTYPE_AES256_CTS_HMAC_SHA1_96,
+                            ENCTYPE_AES128_CTS_HMAC_SHA256_128, ENCTYPE_AES256_CTS_HMAC_SHA384_192,
+                            ENCTYPE_DES3_CBC_SHA1, ENCTYPE_ARCFOUR_HMAC, ENCTYPE_CAMELLIA128_CTS_CMAC,
+                            ENCTYPE_CAMELLIA256_CTS_CMAC};
+    struct pattern *own = t->pattern;
+    krb5_keyblock real = t->creds->keyblock;
+    for (size_t i = 0; i < sizeof types / sizeof *types; i++) {
+        krb5_data trial = {0};
+        assert(!krb5_c_make_random_key(t->ctx, types[i], &t->creds->keyblock));
+        assert(!ap_req(t, &trial));
+        t->pattern = learn(t, &trial);
+        assert(t->pattern);
+        uint8_t keys[2][64];
+        for (int k = 0; k < 200; k++) {
+            int64_t n = proxy_krb_token(handle, wall + k * 4999, &last, token, sizeof token, err, sizeof err);
+            assert(n > 0 && last == wall + k * 4999);
+            struct pattern *seen = form(t, token, n);
+            assert(seen && seen->who.len == t->pattern->who.len && !memcmp(seen->who.at, t->pattern->who.at, seen->who.len));
+            memcpy(keys[k & 1], seen->subkey.at + seen->subkey.len - seen->key_len, seen->key_len);
+            assert(!k || memcmp(keys[0], keys[1], seen->key_len));
+            krb5_k_free_key(t->ctx, seen->key);
+            free(seen);
+        }
+        krb5_k_free_key(t->ctx, t->pattern->key);
+        free(t->pattern);
+        /* One wrong byte anywhere, and there is no pattern or the same one. */
+        for (unsigned k = 0; k < trial.length; k++) {
+            trial.data[k] ^= 1;
+            struct pattern *odd = learn(t, &trial);
+            if (odd) {
+                krb5_k_free_key(t->ctx, odd->key);
+                free(odd);
+            }
+            trial.data[k] ^= 1;
+        }
+        krb5_free_data_contents(t->ctx, &trial);
+        krb5_free_keyblock_contents(t->ctx, &t->creds->keyblock);
+    }
+    /* Without a pattern the library makes the token. */
+    t->creds->keyblock = real;
+    t->pattern = NULL;
+    int64_t n = proxy_krb_token(handle, wall + 2000000, &last, token, sizeof token, err, sizeof err);
+    assert(n > 0 && opened(token, n, wall) >= wall + 2000000);
+    t->pattern = own;
+    puts("PASS token pattern: eight encryption types, and the form is that of the library");
+}
+
 static void service_keys(void) {
     static uint8_t token[65536];
     char err[512] = {0};
@@ -237,6 +308,7 @@ static void service_keys(void) {
         assert(at >= firsts[i] && at <= last && last - at < 400000);
     }
     puts("PASS token time: the authenticator follows the requested time both ways");
+    repeated((ticket *)(uintptr_t)s, wall);
     proxy_krb_free(s);
     proxy_krb_free(h);
 }
