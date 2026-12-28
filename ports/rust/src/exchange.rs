@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::future::poll_fn;
-use std::io::{self, Write};
+use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
@@ -19,7 +19,7 @@ use crate::error::{ProxyError, tls_error};
 use crate::halves::Halves;
 use crate::http::body::{Framing, FramingError, ResponseBody, response_body};
 use crate::http::head::{
-    RESPONSE_HOP_BY_HOP, ResponseError, ResponseHead, Version, parse_response,
+    Digits, RESPONSE_HOP_BY_HOP, ResponseError, ResponseHead, Version, parse_response,
 };
 use crate::http::name::{self, Name};
 use crate::http::wire::{
@@ -72,8 +72,9 @@ pub struct Terms<'a> {
     pub shutdown: &'a CancellationToken,
 }
 
-pub fn via(version: Version, pseudonym: &str) -> String {
-    format!("{} {pseudonym}", &version.as_str()[5..])
+/// The version of a message as Via writes it.
+pub fn version_digits(version: Version) -> &'static [u8] {
+    &version.as_str().as_bytes()[5..]
 }
 
 /// Sends `head` and the request body, and relays the response. The two overlap: a server may
@@ -442,33 +443,42 @@ pub(crate) fn response_head(
     if !chunked {
         head.fields.remove(name::TRAILER);
     }
-    head.fields
-        .push(name::VIA, via(head.version, terms.pseudonym));
+    head.fields.push_parts(
+        name::VIA,
+        &[
+            version_digits(head.version),
+            b" ",
+            terms.pseudonym.as_bytes(),
+        ],
+    );
+    let status = Digits::new(head.status.into());
     if body.is_some() && terms.method == b"CONNECT" {
-        head.fields.push(
+        head.fields.push_parts(
             name::PROXY_STATUS,
-            format_args!("spnego-proxy; received-status={}", head.status),
+            &[b"spnego-proxy; received-status=", status.as_bytes()],
         );
     }
     // RFC 9110 §6.6.1. The head has only just arrived, so now is the time of receipt.
     if !head.fields.contains(name::DATE) {
-        let date = http_date();
-        let date = std::str::from_utf8(&date).expect("ASCII");
-        head.fields.push(name::DATE, date);
+        head.fields.push_parts(name::DATE, &[&http_date()]);
     }
     if let Some(body) = body {
         if let Some(length) = body.length {
-            head.fields.push(name::CONTENT_LENGTH, length);
+            let length = Digits::new(length);
+            head.fields
+                .push_parts(name::CONTENT_LENGTH, &[length.as_bytes()]);
         } else if chunked {
-            head.fields.push(name::TRANSFER_ENCODING, "chunked");
+            head.fields
+                .push_parts(name::TRANSFER_ENCODING, &[b"chunked"]);
         }
     }
     if close {
-        head.fields.push(name::CONNECTION, "close");
+        head.fields.push_parts(name::CONNECTION, &[b"close"]);
     }
     // RFC 9112 §2.3: the version is this proxy's own. Via tells which one arrived.
-    // Writing to a vector cannot fail.
-    let _ = write!(out, "HTTP/1.1 {} {}\r\n", head.status, head.reason);
+    for part in [b"HTTP/1.1 ", status.as_bytes(), b" ", &head.reason, b"\r\n"] {
+        out.extend_from_slice(part);
+    }
     head.fields.write_to(out);
     out.extend_from_slice(b"\r\n");
 }
