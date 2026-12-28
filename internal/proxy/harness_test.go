@@ -623,6 +623,15 @@ func (s *stubTokenProvider) GetToken() (string, error) {
 	return s.token, nil
 }
 
+// readyGrant lets an event loop set up the tunnels of most tests.
+func (s *stubTokenProvider) readyGrant() (tokenGrant, bool) {
+	if s.err != nil || s.delay > 0 {
+		return tokenGrant{}, false
+	}
+	token, err := s.GetToken()
+	return tokenGrant{token: token}, err == nil
+}
+
 func (s *stubTokenProvider) Close() error {
 	s.closed.Store(true)
 	return nil

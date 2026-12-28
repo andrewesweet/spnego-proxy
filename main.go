@@ -84,6 +84,7 @@ func main() {
 	}
 	slog.Info("listening", logArgs...)
 
+	proxy.SpareProcessors()
 	serve(ctx, l, cfg, c.DrainTimeout)
 }
 

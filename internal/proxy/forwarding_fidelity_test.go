@@ -192,6 +192,50 @@ func TestForwardingC5_AuthorizationPassedThrough(t *testing.T) {
 	assertHeaderPresent(t, upReq.Header, "Authorization", "Bearer token123")
 }
 
+// Some clients send both URL user information and Authorization. Use
+// different values so replacing the client's field cannot pass unnoticed.
+func TestForwardingC5_AuthorizationWithUserinfo(t *testing.T) {
+	const auth = "Basic dXNlcjpwYXNz"
+	const path = "/a@b?q=@value"
+	for _, route := range []string{"upstream", "direct"} {
+		t.Run(route, func(t *testing.T) {
+			server := NewMockUpstreamProxy(t, nil)
+			t.Cleanup(server.Close)
+			host := server.Addr()
+			proxy := NewProxyUnderTest(t, host)
+			t.Cleanup(proxy.Close)
+			want := "http://" + host + path
+			if route == "direct" {
+				proxy.SetNoProxy(NewNoProxyMatcher("*"))
+				want = path
+			}
+			client := dialRawClient(t, proxy.Addr())
+			raw := "GET http://other:sample@" + host + path + " HTTP/1.1\r\nHost: " + host +
+				"\r\nAuthorization: " + auth + "\r\nConnection: close\r\n\r\n"
+			if _, err := io.WriteString(client, raw); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			assertStatusCode(t, resp, http.StatusOK)
+			requests := server.Requests()
+			if len(requests) != 1 {
+				t.Fatalf("received %d requests, want one", len(requests))
+			}
+			req := requests[0]
+			if req.RequestURI != want || req.Host != host {
+				t.Errorf("target %q, host %q, want %q and %q", req.RequestURI, req.Host, want, host)
+			}
+			if values := req.Header.Values("Authorization"); len(values) != 1 || values[0] != auth {
+				t.Error("expected exactly the client's Authorization field")
+			}
+		})
+	}
+}
+
 // TestForwardingC5_AuthorizationNotModifiedForDifferentSchemes verifies that
 // Basic and other Authorization schemes are also forwarded intact.
 func TestForwardingC5_AuthorizationNotModifiedForDifferentSchemes(t *testing.T) {

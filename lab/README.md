@@ -36,8 +36,8 @@ Go binary. Contestants never import lab code, and the lab never imports theirs.
 
 Blood takes the clang that `BLOOD_CC` names, or else the newest `clang-NN` on PATH. So every lab command that
 builds or checks Blood refuses to if that clang has another major version than `lab/toolchains.json` names.
-Blood 0.0.25 uses the profile of `--pgo` in both cases. 0.0.23 ignored it with `BLOOD_CC`. The lab cannot tell which
-clang made a finished binary (`-bin`, `-bins`) or took a profile. Take the profile again when the clang changes.
+A clang in `BLOOD_CC` needs a file name that begins with `clang`. With another name and `--pgo` Blood 0.0.25 stops with an
+error, and 0.0.23 ignored the profile without a word. The lab cannot tell which clang made a finished binary (`-bin`, `-bins`) or took a profile. Take the profile again when the clang changes.
 
 ## Counts without the lock
 
@@ -113,6 +113,10 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   that failed twice; after a failed confirmation it steps down, then searches up again once a
   lower rate is confirmed. No untried rate is reported as a limit. `capacity.jsonl` keeps every
   error class beside totals.
+- S2 is at version 2. Its generator completes each handshake with the first data (`TCP_QUICKACK` 0) and not
+  with an ACK of its own. A failed tunnel counts with the time limit in p50 and p99. Rows of version 1 cannot
+  be pooled with it.
+- With `-rtt`, S2 can excuse a [reset by the kernel](#resets-by-the-kernel).
 - S1 and S2 record gaps over 100 ms without a completed request, and S4 records gaps over 100 ms without any byte moved; every row carries `stalls_over_100ms`.
 - S7 steps open-loop S1 load through 0.5x, 1x, 1.5x and 2x the slowest contestant's S1
   capacity, then back to 0.5x. Arrivals use up to 512 connections; one that finds no free
@@ -129,6 +133,39 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
 `-workload FILE` reshapes the scenarios: connections, body sizes, tunnels and extra request headers,
 as in `internal/bench/workload.go`. The orchestrator keeps variants outside the repository for the
 final race, so that no contestant can be tuned to them. The report names the variant.
+
+## Resets by the kernel
+
+Linux can reset a new connection by itself if the last ACK of the handshake and the first data arrive together
+and two CPUs handle them. No program did anything wrong then. S2 with `-rtt` meets it between the proxy and the
+upstream, some 1 in 300,000 connections on a kernel 6.8. One such failure used to cost the proxy the row.
+
+The lab now excuses it, but only with proof from its own records. It takes the time of each failed tunnel from the
+generator, and it records each packet with SYN, FIN or RST between the proxy and the upstream. A failure is
+excused if all of this holds:
+
+1. The generator got a 502 with `connection_terminated`.
+2. While that tunnel ran, the first end of a connection to the upstream was a bare RST from the upstream's
+   side. A program cannot send one: a close gives FIN, or RST with ACK.
+3. The proxy's side sent no FIN and no RST with ACK on that connection afterwards. If it did, its socket was still alive, and
+   the reset came too late to do harm.
+4. No other failure uses the same reset.
+5. The packet record is complete.
+
+The proxy's log plays no part. If the lab cannot tell who reset a connection, the row is invalid. All failures of a
+row are excused or none.
+
+| Limit | Excused failures |
+|---|---:|
+| One row | 1 |
+| One contestant, fewer than 6 blocks | 1 |
+| 6 to 11 blocks | 2 |
+| 12 to 23 blocks | 3 |
+| 24 blocks or more, and at most 3 of them in the first 12 | 4 |
+
+The limits are constants in `internal/bench/resets.go`. A contestant above the limit of its race has no S2 result.
+The report prints the limits beside the failed tunnels of every contestant, excused or not, and the number of
+resets by the kernel that it saw.
 
 ## Reporting an optimisation round
 

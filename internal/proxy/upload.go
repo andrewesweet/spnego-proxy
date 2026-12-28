@@ -33,6 +33,8 @@ func consumed(req *http.Request) bool {
 	return req.Body == nil || req.Body == http.NoBody
 }
 
+var errUploadStopped = errors.New("the upload was stopped")
+
 // upload is a request body that travels to the server while the session waits
 // for the answer (HTTP-18). A server may answer and stop reading, so waiting
 // for the end of the body first could hide the answer forever. A nil *upload
@@ -153,9 +155,16 @@ func (u *upload) end(err error) {
 // server. The client's stream is in an unknown place after an error.
 func (u *upload) stop() error {
 	if !u.finished() {
+		tc, overTLS := u.server.Conn.(*upstreamTLSConn)
+		if overTLS {
+			tc.transport.keepRecords()
+		}
 		_ = u.client.SetReadDeadline(time.Now())
 		_ = u.server.SetWriteDeadline(time.Now())
 		u.end(<-u.sent)
+		if overTLS && u.err == nil && tc.transport.hasKept() {
+			u.err = errUploadStopped // all of the body, but only in our memory
+		}
 		_ = u.client.SetReadDeadline(time.Time{})
 		_ = u.server.SetWriteDeadline(time.Time{})
 	}
@@ -178,11 +187,11 @@ func (u *upload) abandon() { _ = transportOf(u.server.Conn).Close() }
 func (u *upload) endRequest() {
 	conn := u.server.Conn
 	go func() {
-		// The stop may have cut off a TLS record. TLS reports that at the next
-		// write and can send no alert then, so only the transport ends.
-		_, err := conn.Write(nil)
-		if err == nil {
-			err = closeWrite(conn)
+		err := closeWrite(conn)
+		if tc, ok := conn.(*upstreamTLSConn); ok && err == nil {
+			// The stop may have cut off a TLS record. The server needs its rest
+			// before the alert.
+			err = tc.transport.sendKept()
 		}
 		if err != nil {
 			_ = closeWrite(transportOf(conn))

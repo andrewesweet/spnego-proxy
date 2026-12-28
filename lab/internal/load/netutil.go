@@ -246,6 +246,7 @@ type responseMeta struct {
 	Hash          [32]byte
 	HasHash       bool
 	BlockCheck    []byte // of a prepared body, valid until the next read
+	Terminated    bool   // Proxy-Status has error=connection_terminated
 }
 
 func parseResponseHeader(hdr []byte) (responseMeta, error) {
@@ -317,6 +318,10 @@ func parseResponseHeader(hdr []byte) (responseMeta, error) {
 			if b, ok := decodeHashValue(val); ok {
 				meta.Hash = b
 				meta.HasHash = true
+			}
+		case asciiEqualFold(name, "proxy-status"):
+			for part := range bytes.SplitSeq(val, []byte(";")) {
+				meta.Terminated = meta.Terminated || string(bytes.TrimSpace(part)) == "error=connection_terminated"
 			}
 		case asciiEqualFold(name, "x-block-check"):
 			meta.BlockCheck = val

@@ -420,3 +420,194 @@ With TLS the end is an alert, or only the end of the transport if the stop cut
 off a record. An alert can wait five seconds for room, so the reading does not
 wait for it. Code 64 lines added and 6 removed, tests 141 added, about 20 active
 minutes.
+
+
+## Round three
+
+Work ran from 10:19 to 13:52 UTC on 28 December, from `8633922`. Opus led and implemented
+the changes. Reference of the round is `919381f`.
+
+### Repairs
+
+| Part | Added | Removed | Tests added |
+| --- | ---: | ---: | ---: |
+| Setup limit with a controlled clock (test only) | 0 | 0 | 73 |
+| Name of the limit that ended a dial | 14 | 1 | 28 |
+| TLS record of a refused upload | 75 | 6 | 30 |
+
+- **Cut between a look at the clock and the deadline.** Round two has the test
+  for it already.
+- **Setup clock.** A setup with an earlier limit arrives while the watch sleeps,
+  and a server agrees only after the limit. Neither gets a 200. Both tests
+  fail with planted faults.
+- **Two limits at once.** The error text named the setup limit even when the
+  dial limit was the earlier one.
+- **TLS record.** A stopped upload could cut a record in half. The rest of the
+  record now waits in memory and goes out before the alert, so an OpenSSL server
+  can finish its answer.
+
+### Ideas
+
+The gains are from races on the laptop: 6 blocks, the ratio of the medians for each
+block against the commit before, one core unless stated. Less is better. Lines
+exclude tests. Four ideas were raced as
+one step.
+
+| Idea | Gain | Added | Removed | New `unsafe` calls |
+| --- | --- | ---: | ---: | ---: |
+| Set up plain tunnels in the event loop | S2 CPU 0.944 [0.896, 1.003] | 746 | 84 | 3 |
+| Take clients into the event loop from the accept on | S2 CPU 0.866 [0.816, 0.956], S5 0.947 [0.934, 0.962] | 505 | 209 | 1 |
+| Write closing log lines in one goroutine | S2 CPU 0.892 [0.855, 0.918] | 106 | 41 | 0 |
+| Random bytes without waking the watcher | see below | 37 | 1 | 1 |
+| Give up the pages of the program after a burst | see below | 71 | 2 | 0 |
+| Use one processor while it is enough | see below | 104 | 2 | 0 |
+| Keep less for an open tunnel (shared) | see below | 77 | 42 | 0 |
+| The four above together | S5 0.506 [0.485, 0.514], S2 CPU 0.929 [0.911, 0.980] | | | |
+| Last ACK of the handshake with the request (shared) | none, S2 CPU 1.000 [0.946, 1.036] | 35 | 1 | 0 |
+| Build with a profile (shared) | none, S1max 1.012 [0.980, 1.021]. Dropped | | | |
+
+| Whole stack against `919381f` | One core | Two cores |
+| --- | --- | --- |
+| S2 CPU | 0.675 [0.653, 0.739] | 0.504 [0.496, 0.514] |
+| S5 active memory | 0.472 [0.458, 0.482] | not run |
+| S1 CPU | 1.003 [0.986, 1.051] | 0.986 [0.955, 1.019] |
+| S1max | 1.019 [0.997, 1.056] | not run |
+| S4 CPU | 1.000 [0.963, 1.019] | 0.989 [0.972, 1.024] |
+| S3 CPU down | 0.987 [0.965, 1.052] | not run |
+| S3 CPU up | 0.992 [0.962, 1.035] | not run |
+| S7 share | 0.987 [0.963, 1.052] | not run |
+
+For S1max and S7 more is better. No p99 got worse.
+
+The set-up in the event loop does not meet the rule alone, but the next idea
+builds on it. The held ACK stays for another reason than speed: Linux can reset
+a new connection by itself if two processors handle that ACK and the first data at
+the same time, and a client would see a 502.
+
+No FFI, C or new dependency.
+
+- **What a new tunnel cost.** The profile of S2 had 62 % of the CPU in system
+  calls. The count for each tunnel showed 16 `epoll_pwait`, 13 `nanosleep`,
+  5 `futex` and 6 `epoll_ctl`. Most came from Go's poller, which got to know two
+  sockets only to forget them again, and from Go's watcher thread. An ordinary
+  system call wakes that thread, and it then looks around every 20 µs until it
+  finds nothing to do.
+- **Now.** A plain tunnel is accepted, set up and carried in the event loop.
+  There are 3 `nanosleep`, 1.3 `futex` and 2.2 `epoll_ctl` left for each tunnel.
+  Whatever is not plain goes to the general path with what has arrived.
+- **Memory.** 6.4 of 10.7 MiB with 1,000 open tunnels were pages of the program
+  file, and few of them serve open tunnels. The control group does not count
+  them less, because the kernel keeps the file in its cache until it needs the
+  room. The record of an open tunnel fell from 640 to 320 bytes.
+- **Processors.** The number follows the CPU time of the process. The limit
+  stays what `GOMAXPROCS` or the control group allow.
+
+Three faults in the new code came up before the first hand-in:
+
+- After a reset, Go's connection made from the bare socket has no address and
+  tells its error only once. The log had `<nil>` in place of the address. The
+  test that compares both ways found it.
+- A refusal just before `-response-timeout` lost its body, because the wait for
+  the answer went on although its head had arrived. The trace seed 563942636
+  found it. The comparison has a case for it now.
+- A log line released the place of its tunnel while another goroutine wrote it.
+
+Two tests compare the event loop with the general path: 18 kinds of upstream
+proxy and 17 kinds of client.
+
+### Answers to the shared ideas
+
+"Had it" names where the proxy does the same already. Counts and shares of the
+CPU are from S1max or S2 on one core of the VPS.
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| Direct socket calls, plain heads with fewer steps, one event loop, only descriptors, memory given back, setup with less work, pipes of 1 MiB | Had it | Go's own ideas of round two |
+| All work on the main thread with one core | Not practical | Go starts its watcher thread itself. Its wake-ups fell from 13 to 3 for each tunnel instead |
+| Build with a profile | Tried without a gain | 89 % of the samples of S1max, S2 and S3 are in system calls, so a tenth off the rest is about 1 %. Round one raced it at 1.017 [0.982, 1.041]. A new profile raced at 1.012 [0.980, 1.021], so it is dropped. |
+| Read a head with fewer passes, one call less for each request | No gain expected | Parsing and rewriting take 4 % of the CPU of S1max. Two calls for each request find nothing: the read after an answer and the look at the upstream connection, 2.5 % each. Go's poller forgets events that arrive between two waits, so they stay |
+| Leave a silent connection registered with epoll | Had it | Go registers a connection once. With plain requests in our own loop each event would cost three `epoll_pwait` instead of two, which uses up what the two calls above cost |
+| Offsets into the received bytes, heads without the general formatter, field names as bits, Date once a second | Had it | `fast_head.go` since round one and two |
+| Larger pipes, limited number | Had it | 1 MiB, at most four spare ones |
+| First read of 16 KiB in place of 64 | Had it | The first read takes 4 KiB |
+| Splice for tunnels and bodies, no buffer for an idle tunnel | Had it | Round one |
+| State of rare steps only while they run | Adopted | Record of an open tunnel 640 to 320 bytes |
+| Tokens from fixed parts, on the serving thread or in the event loop | Adopted | The loop makes the token if the ticket is there. Ciphers other than AES with SHA-1 use the library |
+| Accept on a worker thread | Adopted | The event loop has the client from `accept4` on |
+| Socket options inherited from the listener | Had it | `TCP_NODELAY` too, now |
+| `accept4` without a second wake-up, first read right after the accept | Half adopted | `accept4` yes. The first read is not practical: the goroutine that accepts is not the one that owns the client afterwards. Blood saw no gain |
+| Random bytes from the kernel | Had it | `crypto/rand` does that |
+| New connection to the loop with the fewest | Not taken | The loops take turns. Blood saw no gain twice |
+| A runtime for each thread | Not practical | Go has one scheduler |
+| No Multipath TCP on the listener | Had it | Go's own idea |
+| Link-time optimisation, optimisation levels | Not practical | The Go compiler has no such switch |
+| Last ACK of the handshake with the request | Adopted | A test counts one segment in place of two |
+
+### S4 on two cores, tried and not adopted
+
+Two cores move the data in smaller pieces. For 24 GiB on the VPS, the loops woke
+33,600 times instead of 1,500, and 33,100 moves had less than 256 KiB instead of
+9,000. That costs about 8 % there. Nothing that gathers more or wakes for less
+gave a reliable gain. The ratios are the program before to the trial, so more
+than 1 is better.
+
+| Trial, two cores | S4 CPU |
+| --- | --- |
+| Look again at once | 1.033 [0.969, 1.176] |
+| Pause of 100 µs | 1.054 [0.898, 1.090] |
+| Pause of 300 µs | 1.064 [0.853, 1.147] |
+| Wait in the own epoll set, without a limit | 1.061 [1.006, 1.113], one core 0.931 [0.828, 1.031] |
+| The same for 1 ms at most, with a second processor only | 0.976 [0.918, 1.047] |
+
+The fourth keeps Go's poller waiting for as long as bulk data flows, so ordinary
+requests would wait too. The fifth repairs that and gains nothing.
+
+### The profile of the build, dropped
+
+- **Load:** `lab bench` with its public scenarios S1max, S2 (1,300 tunnels a
+  second) and S3, on one core of the VPS. The build command stayed the same.
+- **A profile that no longer fits:** Go ignores entries that match nothing. So the
+  program stays correct and loses the gain. A profile of the round two program
+  still added 44 KiB to the executable, the current one 52 KiB.
+
+### Tests of the release line
+
+The tests of a52e63a, 2ebc20c and 4a8fe42 are here, or tests of the same rules
+with more cases. None needed a change to the program. The upload tests that run
+at the same time failed on two processors, because the time limits of their
+connections began before their turn. That was a fault of the tests.
+
+### What is left
+
+Go is still behind Blood in three metrics. Two ideas of the allowance were not
+used, because none promised enough.
+
+- **S1max.** 81 % of the CPU is in system calls, and parsing and rewriting take
+  4 %. Requests in the event loop would save the scheduler (5 %) and two calls
+  that find nothing (2.5 % each). That is about 10 %, for a second copy of the
+  whole HTTP path. Below full load, the three `epoll_pwait` for each event of our
+  loop would use that up. This is a count and not a trial.
+- **S5 memory.** Of about 4.8 MiB, 1.6 are pages of the program in use, 1.5 are
+  records of the Go runtime and 1.6 are the heap.
+- **S4 on two cores.** See the trials above.
+
+### Repairs after the review
+
+One review by Astra found nine faults, eight of them with a test. All were in
+code of this round. Each repair has a test. The tests of the event loop failed on
+the reviewed commit. The one for the quota calls a function that is new.
+
+| Fault | Seen by |
+| --- | --- |
+| With `-drain-timeout 0` a waiting client could end twice, and the process stopped with a panic | users who stop the proxy |
+| A reset in the same event as the CONNECT was lost, and the tunnel kept its place | users with `-max-conns` |
+| A CONNECT right after the signal could still be admitted | TUNNEL-17 |
+| With `-dial-timeout 0` the limit for the request also ended the dial | users of that setting |
+| A stopped TLS upload sent later records too, and not only the one cut off | HTTP-18 |
+| If the loop came late, a request went on after `-read-timeout` or `-tunnel-setup-timeout` | a machine under load |
+| If epoll refused the upstream socket, a part of the CONNECT went out twice | a machine without memory for it |
+| A new processor quota was not seen under full load or after a cut | containers |
+
+The scripts that compare the loop with the general path could not find the first
+ones, because the order of events decides there. The new tests drive one loop by
+hand and set that order.

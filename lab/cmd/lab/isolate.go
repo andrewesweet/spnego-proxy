@@ -28,6 +28,7 @@ const (
 	netEnv         = "LAB_NET" // "host" skips isolation; the lab sets "private" for the inner process
 	capBindService = 10
 	capNetAdm      = 12
+	capNetRaw      = 13
 	siocgflags     = 0x8913
 	siocsflags     = 0x8914
 )
@@ -64,7 +65,7 @@ func isolate(args []string) (code int, done bool) {
 		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET,
 		UidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getuid(), HostID: os.Getuid(), Size: 1}},
 		GidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getgid(), HostID: os.Getgid(), Size: 1}},
-		AmbientCaps: []uintptr{capNetAdm, capBindService}, // private DNS on port 53
+		AmbientCaps: []uintptr{capNetAdm, capNetRaw, capBindService}, // delay, packet record, private DNS on port 53
 		Pdeathsig:   syscall.SIGTERM,
 	}
 	// A terminal's Ctrl-C reaches the inner process directly.

@@ -116,6 +116,7 @@ type workerStat struct {
 	Sent          int64
 	Success       int64
 	Errors        Errors
+	Lost          []LostTunnel
 	WarmupErrors  int64
 	Hist          Histogram
 	Stalls        int64
@@ -237,6 +238,7 @@ func executeScheduled(ctx context.Context, cfg *Config, res *Result, workers int
 		st := &stats[i]
 		res.Success += st.Success
 		res.Errors.merge(st.Errors)
+		res.LostTunnels = append(res.LostTunnels, st.Lost...)
 		res.WarmupErrors += st.WarmupErrors
 		workerStalls += st.Stalls
 		res.BytesSent += st.BytesSent
