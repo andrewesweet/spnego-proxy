@@ -277,7 +277,7 @@ func (p *Gokrb5TokenProvider) repeatPasswordRejectionWarnings(ticker *time.Ticke
 		case <-ticker.C:
 			// The file can block. Recheck the mark under the lock once
 			// the read has finished, including after Close.
-			pass := p.attemptPassword(context.Background())
+			pass, _ := p.attemptPassword(context.Background())
 			p.mu.Lock()
 			if !p.closed && p.passwordRejected {
 				if len(pass) == 0 || p.passwordFingerprint(pass) == p.rejectedFingerprint {

@@ -180,7 +180,7 @@ func TestPasswordPipeStartupAndRecovery(t *testing.T) {
 	p := &Gokrb5TokenProvider{passwordFile: file}
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	if pass := p.attemptPassword(ctx); len(pass) != 0 {
+	if pass, err := p.attemptPassword(ctx); len(pass) != 0 || !isTimeoutError(err) {
 		t.Fatal("accepted a writerless pipe")
 	}
 	if err := os.Remove(file); err != nil {
@@ -191,7 +191,7 @@ func TestPasswordPipeStartupAndRecovery(t *testing.T) {
 	}
 	again, stop := context.WithTimeout(t.Context(), time.Second)
 	defer stop()
-	if string(p.attemptPassword(again)) != "updated" {
+	if pass, err := p.attemptPassword(again); string(pass) != "updated" || err != nil {
 		t.Fatal("did not recover after file replacement")
 	}
 }
@@ -205,7 +205,7 @@ func TestPasswordPipeDiscardsIncompleteRead(t *testing.T) {
 	p := &Gokrb5TokenProvider{passwordFile: file}
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	if pass := p.attemptPassword(ctx); len(pass) != 0 {
+	if pass, err := p.attemptPassword(ctx); len(pass) != 0 || !isTimeoutError(err) {
 		t.Fatal("accepted incomplete password")
 	}
 	if err := os.Remove(file); err != nil {
@@ -216,7 +216,7 @@ func TestPasswordPipeDiscardsIncompleteRead(t *testing.T) {
 	}
 	again, stop := context.WithTimeout(t.Context(), time.Second)
 	defer stop()
-	if string(p.attemptPassword(again)) != "updated" {
+	if pass, err := p.attemptPassword(again); string(pass) != "updated" || err != nil {
 		t.Fatal("previous read blocked recovery")
 	}
 }
