@@ -27,6 +27,7 @@ type statsResponse struct {
 	CPUSeconds  float64        `json:"cpu_seconds"`
 	Threads     int            `json:"threads"`
 	CPUsAllowed int            `json:"cpus_allowed"`
+	CPUList     string         `json:"cpu_list"`
 	VMRSSBytes  int64          `json:"vm_rss_bytes"`
 }
 
@@ -97,6 +98,7 @@ func main() {
 			CPUSeconds:  processCPUSeconds(),
 			Threads:     threads,
 			CPUsAllowed: countList(procStatusValue("Cpus_allowed_list")),
+			CPUList:     procStatusValue("Cpus_allowed_list"),
 		}
 		if fields := strings.Fields(procStatusValue("VmRSS")); len(fields) > 0 {
 			if kb, err := strconv.ParseInt(fields[0], 10, 64); err == nil {

@@ -154,6 +154,7 @@ type upstreamStats struct {
 	CPUSeconds  float64           `json:"cpu_seconds"`
 	Threads     int               `json:"threads"`
 	CPUsAllowed int               `json:"cpus_allowed"`
+	CPUList     string            `json:"cpu_list"`
 }
 
 type upstreamStatsData struct {
@@ -181,6 +182,7 @@ type upSnapshot struct {
 	CPUSeconds    float64
 	Threads       int
 	CPUsAllowed   int
+	CPUList       string
 	Tokens        []string // the newest first tokens seen
 }
 
@@ -194,9 +196,9 @@ type upstreamProc struct {
 	done   chan struct{}
 }
 
-func startUpstreamd(ctx context.Context, bin string) (*upstreamProc, error) {
+func startUpstreamd(ctx context.Context, bin, cpus string) (*upstreamProc, error) {
 	pctx, cancel := context.WithCancel(ctx)
-	cmd := exec.CommandContext(pctx, "taskset", "-c", upstreamCPUs(), bin, "-addr", "127.0.0.1:0", "-admin", "127.0.0.1:0")
+	cmd := exec.CommandContext(pctx, "taskset", "-c", cpus, bin, "-addr", "127.0.0.1:0", "-admin", "127.0.0.1:0")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
@@ -299,6 +301,7 @@ func (u *upstreamProc) snapshot(ctx context.Context) (upSnapshot, error) {
 		CPUSeconds:    body.CPUSeconds,
 		Threads:       body.Threads,
 		CPUsAllowed:   body.CPUsAllowed,
+		CPUList:       body.CPUList,
 		Tokens:        body.Stats.TokenSample,
 	}, nil
 }
@@ -307,6 +310,9 @@ type runner struct {
 	kdc          *env.KDC
 	genPID       int
 	up           *upstreamProc
+	upBulk       *upstreamProc // the one for S4, if that has CPUs of its own
+	genCPUList   string        // the CPUs that the helpers of the last run had
+	upCPUList    string
 	loadgenBin   string
 	upstreamdBin string
 	wrkScript    string
@@ -323,6 +329,10 @@ func (r *runner) progressf(format string, args ...any) {
 }
 
 func loadgenArgs(cfg load.Config) []string {
+	procs := "4"
+	if cfg.Mode == load.ModeS4 {
+		procs = "0" // one for each of its CPUs, or its share would hide a full generator
+	}
 	args := []string{
 		"-mode", string(cfg.Mode),
 		"-target", cfg.Target,
@@ -340,7 +350,7 @@ func loadgenArgs(cfg load.Config) []string {
 		"-warmup", strconv.Itoa(cfg.WarmupRequests),
 		"-seed", strconv.FormatUint(cfg.Seed, 10),
 		"-gc", strconv.Itoa(cfg.GCPercent),
-		"-gomaxprocs", "4",
+		"-gomaxprocs", procs,
 		"-tunnels", strconv.Itoa(cfg.Tunnels),
 		"-bytes", strconv.FormatInt(cfg.Bytes, 10),
 		"-chunk", strconv.Itoa(cfg.Chunk),
@@ -376,11 +386,12 @@ func (r *runner) runLoadgen(ctx context.Context, cfg load.Config, onEvent func(l
 		}
 	}
 	if cfg.Bytes > 0 {
-		maxDur = 60 * time.Second
+		maxDur = 3 * time.Minute
 	}
 	lctx, cancel := context.WithTimeout(ctx, maxDur)
 	defer cancel()
-	args := append([]string{"-c", generatorCPUs(), r.loadgenBin}, loadgenArgs(cfg)...)
+	cpus, _ := helperCPUs(string(cfg.Mode))
+	args := append([]string{"-c", cpus, r.loadgenBin}, loadgenArgs(cfg)...)
 	cmd := exec.CommandContext(lctx, "taskset", args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -433,6 +444,7 @@ func (r *runner) runLoadgen(ctx context.Context, cfg load.Config, onEvent func(l
 				return nil, fmt.Errorf("decode loadgen result: %w", err)
 			}
 			result = &res
+			r.genCPUList = res.CPUList
 		}
 	}
 	if err := cmd.Wait(); err != nil {
@@ -470,6 +482,7 @@ func (r *runner) snapshotCounters(ctx context.Context, proxy *env.Proxy) (counte
 		s.took = time.Since(start)
 		return s, err
 	}
+	r.upCPUList = s.upstream.CPUList
 	if r.genPID > 0 {
 		s.genCPU, err = env.ProcessCPUSeconds(r.genPID)
 		if err != nil {

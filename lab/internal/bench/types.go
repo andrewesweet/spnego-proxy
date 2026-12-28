@@ -92,7 +92,7 @@ func (o *Options) defaults() {
 		if o.Quick {
 			o.S4Bytes = 1 << 30
 		} else {
-			o.S4Bytes = 8 << 30
+			o.S4Bytes = 32 << 30 // about 5 s for the fastest proxy
 		}
 	}
 	if len(o.S5Stages) == 0 {
@@ -183,6 +183,8 @@ type Row struct {
 	UpstreamShare       float64            `json:"upstream_cpu_share"`
 	GenPeakShare        float64            `json:"generator_cpu_peak_share,omitempty"` // busiest interval of S3 and S4
 	UpstreamPeakShare   float64            `json:"upstream_cpu_peak_share,omitempty"`
+	GenCPUList          string             `json:"generator_cpus,omitempty"` // that the kernel let it use
+	UpstreamCPUList     string             `json:"upstream_cpus,omitempty"`
 	ProxyCPUShare       float64            `json:"proxy_cpu_share"`
 	ProxyThreads        int                `json:"proxy_threads"`
 	GenThreads          int                `json:"generator_threads"`

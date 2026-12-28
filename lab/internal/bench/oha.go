@@ -173,7 +173,7 @@ func CheckS1Oha(ctx context.Context, root string, c Contestant, loadgenBin, upst
 	if err != nil {
 		return nil, err
 	}
-	up, err := startUpstreamd(ctx, upstreamdBin)
+	up, err := startUpstreamd(ctx, upstreamdBin, upstreamCPUs())
 	if err != nil {
 		return nil, err
 	}
