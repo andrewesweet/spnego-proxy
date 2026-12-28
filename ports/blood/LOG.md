@@ -1,6 +1,6 @@
 # Running log of the Blood port
 
-Blood 0.0.23. Newest entries last. The final report compares this log with the ones for Go and Rust.
+Blood 0.0.25. Newest entries last. The final report compares this log with the ones for Go and Rust.
 
 ## C and FFI
 
