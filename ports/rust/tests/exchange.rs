@@ -6,6 +6,7 @@ use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
 use bytes::BytesMut;
+use spnego_proxy::alarm::Alarm;
 use spnego_proxy::error::ProxyError;
 use spnego_proxy::exchange::{Done, Failure, Terms, exchange};
 use spnego_proxy::halves::Halves;
@@ -100,6 +101,7 @@ async fn a_refused_upload_ends_the_connection_even_if_the_answer_would_keep_it()
         b"POST http://a.test/ HTTP/1.1\r\n\r\n",
         Framing::Length(1_000_000),
         &terms,
+        &mut Alarm::default(),
     )
     .await
     .expect("the answer is relayed");
@@ -136,6 +138,7 @@ async fn post(
         b"POST http://a.test/ HTTP/1.1\r\n\r\n",
         Framing::Length(length),
         &terms,
+        &mut Alarm::default(),
     )
     .await
 }
@@ -451,6 +454,7 @@ async fn a_fast_upload_does_not_hide_the_error_that_ends_it() {
         b"POST http://a.test/ HTTP/1.1\r\n\r\n",
         Framing::Length(1 << 28),
         &terms,
+        &mut Alarm::default(),
     )
     .await;
     assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
@@ -480,4 +484,74 @@ async fn an_error_ends_the_upload_before_its_own_body_is_complete() {
     let both = async { tokio::join!(post, peers) };
     let (result, ()) = tokio::time::timeout(LIMIT * 60, both).await.unwrap();
     assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
+}
+
+/// Runs a GET towards a server that takes `room` bytes of it at a time.
+async fn get(room: usize, answer: &'static [u8]) -> (Result<Done, Failure>, String, String) {
+    let ((mut client, mut near), (mut far, mut server)) = (duplex(4096), duplex(room));
+    let terms = Terms {
+        method: b"GET",
+        client: Version::Http11,
+        expects_continue: false,
+        closing: false,
+        authenticated: true,
+        pseudonym: "p",
+        response_timeout: Some(LIMIT),
+        shutdown: &CancellationToken::new(),
+    };
+    let request = b"GET http://a.test/ HTTP/1.1\r\n\r\n";
+    let serve = async {
+        let mut seen = vec![0; request.len()];
+        far.read_exact(&mut seen).await.unwrap();
+        far.write_all(answer).await.unwrap();
+        (far, String::from_utf8(seen).unwrap())
+    };
+    let (mut client_buf, mut server_buf, mut alarm) = Default::default();
+    let (result, (_far, seen)) = tokio::join!(
+        exchange(
+            (&mut near, &mut client_buf),
+            (&mut server, &mut server_buf),
+            request,
+            Framing::None,
+            &terms,
+            &mut alarm,
+        ),
+        serve
+    );
+    drop(near);
+    let mut relayed = String::new();
+    client.read_to_string(&mut relayed).await.unwrap();
+    (result, seen, relayed)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_without_a_body_goes_out_at_once_or_in_parts() {
+    for room in [1, 16, 4096] {
+        let (result, seen, relayed) =
+            get(room, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi").await;
+        assert!(matches!(result, Ok(Done::Reusable)), "{room}: {result:?}");
+        assert_eq!(seen, "GET http://a.test/ HTTP/1.1\r\n\r\n");
+        assert!(relayed.ends_with("\r\n\r\nhi"), "{room}: {relayed}");
+
+        // The client is told of these, and can go on.
+        let (result, ..) = get(room, b"").await;
+        let late = matches!(
+            result,
+            Err(Failure::Reusable(ProxyError::ResponseTimeout, _))
+        );
+        assert!(late, "{room}: {result:?}");
+        let (result, ..) = get(room, b"nonsense\r\n\r\n").await;
+        let bad = matches!(
+            result,
+            Err(Failure::Reusable(ProxyError::UnparseableResponse, _))
+        );
+        assert!(bad, "{room}: {result:?}");
+
+        // The answer has begun, so nothing else can be said.
+        let (result, ..) = get(room, b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhi").await;
+        assert!(
+            matches!(result, Err(Failure::CutShort(_))),
+            "{room}: {result:?}"
+        );
+    }
 }

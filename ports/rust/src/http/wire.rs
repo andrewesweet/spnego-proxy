@@ -6,16 +6,17 @@ use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::{Instant, sleep_until, timeout_at};
+use tokio::time::{Instant, sleep_until};
 
 use super::body::{Decoder, Framing, Piece, may_trail};
 use super::head::{BareLf, find_end};
+use crate::alarm::Alarm;
 use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
 const READ_SIZE: usize = 16 * 1024;
@@ -183,43 +184,56 @@ impl Patience {
     }
 
     /// Runs one read of the response under the limit.
-    async fn wait<T>(&self, read: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    async fn wait<T>(
+        &self,
+        alarm: &mut Alarm,
+        read: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
         tokio::pin!(read);
         self.listening.store(true, Ordering::Relaxed);
         if self.stopped.load(Ordering::Relaxed) {
             *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
         }
-        let result = self.limited(read).await;
+        let result = self.limited(alarm, read).await;
         self.listening.store(false, Ordering::Relaxed);
         result
     }
 
     async fn limited<T>(
         &self,
+        alarm: &mut Alarm,
         mut read: Pin<&mut impl Future<Output = io::Result<T>>>,
     ) -> io::Result<T> {
         let Some(limit) = self.limit else {
             return read.await;
         };
-        let start = Instant::now();
-        let mut deadline = start + limit;
-        loop {
-            if let Ok(result) = timeout_at(deadline, &mut read).await {
-                return result;
+        // What is there already needs no clock.
+        let mut wait = None;
+        poll_fn(|cx| {
+            if let Poll::Ready(result) = read.as_mut().poll(cx) {
+                return Poll::Ready(result);
             }
-            let since = match self.progress() {
-                Progress::Sending => Instant::now(),
-                Progress::AwaitingContinue(at)
-                | Progress::Overlapping(at)
-                | Progress::Sent(at)
-                | Progress::Refused(at) => at.max(start),
-            };
-            if since + limit <= Instant::now() {
-                let _ = self.ran_out.set(since + limit);
-                return Err(io::ErrorKind::TimedOut.into());
+            let (start, deadline) = wait.get_or_insert_with(|| {
+                let now = Instant::now();
+                (now, now + limit)
+            });
+            loop {
+                ready!(alarm.poll_until(cx, *deadline));
+                let since = match self.progress() {
+                    Progress::Sending => Instant::now(),
+                    Progress::AwaitingContinue(at)
+                    | Progress::Overlapping(at)
+                    | Progress::Sent(at)
+                    | Progress::Refused(at) => at.max(*start),
+                };
+                if since + limit <= Instant::now() {
+                    let _ = self.ran_out.set(since + limit);
+                    return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+                }
+                *deadline = since + limit;
             }
-            deadline = since + limit;
-        }
+        })
+        .await
     }
 }
 
@@ -227,7 +241,8 @@ impl Patience {
 pub struct Source<'a, R> {
     io: &'a mut R,
     buf: &'a mut BytesMut,
-    patience: Option<&'a Patience>,
+    /// The limit on each wait, when this is a response.
+    patience: Option<(&'a Patience, &'a mut Alarm)>,
     /// Hears of every arrival, when this is the request that an answer waits for.
     listener: Option<&'a Patience>,
 }
@@ -265,9 +280,14 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
         }
     }
 
-    pub fn with_patience(io: &'a mut R, buf: &'a mut BytesMut, patience: &'a Patience) -> Self {
+    pub fn with_patience(
+        io: &'a mut R,
+        buf: &'a mut BytesMut,
+        patience: &'a Patience,
+        alarm: &'a mut Alarm,
+    ) -> Self {
         Self {
-            patience: Some(patience),
+            patience: Some((patience, alarm)),
             ..Self::new(io, buf)
         }
     }
@@ -277,8 +297,8 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
         self.buf.reserve(READ_SIZE);
         let mut reader = (&mut *self.io).take(READ_SIZE as u64);
         let read = reader.read_buf(self.buf);
-        match (self.patience, self.listener) {
-            (Some(patience), _) => patience.wait(read).await,
+        match (&mut self.patience, self.listener) {
+            (Some((patience, alarm)), _) => patience.wait(alarm, read).await,
             (None, Some(listener)) => listener.hear(read).await,
             (None, None) => read.await,
         }
@@ -601,8 +621,8 @@ where
         let from = from.map_err(CopyError::Read)?;
         let left = usize::try_from(decoder.plain().unwrap_or(0)).unwrap_or(usize::MAX);
         let take = poll_fn(|cx| splice.poll_take(cx, from, left));
-        let count = match (source.patience, source.listener) {
-            (Some(patience), _) => patience.wait(take).await,
+        let count = match (&mut source.patience, source.listener) {
+            (Some((patience, alarm)), _) => patience.wait(alarm, take).await,
             (None, Some(listener)) => listener.hear(take).await,
             (None, None) => take.await,
         };

@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::alarm::Alarm;
 use crate::error::{ProxyError, tls_error};
 use crate::halves::Halves;
 use crate::http::body::{Framing, FramingError, ResponseBody, response_body};
@@ -82,12 +83,15 @@ pub fn version_digits(version: Version) -> &'static [u8] {
 ///
 /// An error answer ends the upload. After any other the server gets the rest of it. A server whose
 /// upload has stopped learns of that end only when its answer pauses.
+///
+/// `alarm` keeps the limits on the waits for the server.
 pub async fn exchange<C, S>(
     client: (&mut C, &mut BytesMut),
     server: (&mut S, &mut BytesMut),
     head: &[u8],
     framing: Framing,
     terms: &Terms<'_>,
+    alarm: &mut Alarm,
 ) -> Result<Done, Failure>
 where
     C: Halves,
@@ -96,14 +100,27 @@ where
     let (mut client_read, mut client_write) = client.0.halves();
     let (mut server_read, mut server_write) = server.0.halves();
     let patience = Patience::new(terms.response_timeout);
+    let bodiless = matches!(framing, Framing::None | Framing::Length(0));
+    patience.consumed.store(bodiless, Ordering::Relaxed);
+    let mut head = head;
+    if bodiless && sent_at_once(&mut server_write, &mut head).await {
+        // Nothing is left that could overlap with the answer.
+        patience.set(Progress::Sent(Instant::now()));
+        let mut source = Source::with_patience(&mut server_read, server.1, &patience, alarm);
+        let result = async {
+            let head = final_head(&mut source, &mut client_write, &patience, terms).await?;
+            relay_response(head, &mut source, &mut client_write, &patience, terms).await
+        };
+        return match result.await {
+            Ok(true) => Ok(Done::Reusable),
+            Ok(false) => Ok(Done::Closing),
+            Err(failure) => Err(softened(failure, &patience, terms)),
+        };
+    }
     let course = Course {
         uploading: AtomicBool::new(!terms.expects_continue),
         ..Course::default()
     };
-    patience.consumed.store(
-        matches!(framing, Framing::None | Framing::Length(0)),
-        Ordering::Relaxed,
-    );
 
     let client = (&mut client_read, client.1);
     let send = send_request(
@@ -119,7 +136,7 @@ where
     let mut sending = true;
     let result = {
         let answer = async {
-            let mut source = Source::with_patience(&mut server_read, server.1, &patience);
+            let mut source = Source::with_patience(&mut server_read, server.1, &patience, alarm);
             let head = final_head(&mut source, &mut client_write, &patience, terms).await?;
             course.server_answered.store(true, Ordering::Relaxed);
             if head.status >= 400 {
@@ -184,12 +201,37 @@ where
                 Done::Unread
             })
         }
-        Err(Failure::Answer(error, text))
-            if !terms.closing && consumed() && !patience.interim.load(Ordering::Relaxed) =>
-        {
-            Err(Failure::Reusable(error, text))
+        Err(failure) => Err(softened(failure, &patience, terms)),
+    }
+}
+
+/// Sends as much of `head` as the server takes now. Returns whether that was all of it.
+async fn sent_at_once<W: AsyncWrite + Unpin>(server: &mut W, head: &mut &[u8]) -> bool {
+    poll_fn(|cx| {
+        if !head.is_empty() {
+            // An error comes back with the next write.
+            let Poll::Ready(Ok(sent)) = Pin::new(&mut *server).poll_write(cx, head) else {
+                return Poll::Ready(false);
+            };
+            *head = &head[sent..];
         }
-        Err(failure) => Err(failure),
+        let flushed = Pin::new(&mut *server).poll_flush(cx);
+        Poll::Ready(head.is_empty() && matches!(flushed, Poll::Ready(Ok(()))))
+    })
+    .await
+}
+
+/// The client can go on after a failure if its request is over and no answer to it has begun.
+fn softened(failure: Failure, patience: &Patience, terms: &Terms<'_>) -> Failure {
+    match failure {
+        Failure::Answer(error, text)
+            if !terms.closing
+                && patience.consumed.load(Ordering::Relaxed)
+                && !patience.interim.load(Ordering::Relaxed) =>
+        {
+            Failure::Reusable(error, text)
+        }
+        failure => failure,
     }
 }
 
