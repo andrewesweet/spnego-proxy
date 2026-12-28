@@ -76,7 +76,8 @@ pub fn Target.of(h: Head) -> Target fails { HeadError } {
     let stop = std.bytes.find_byte3(raw, from, raw.len, '/', '?', '#')
     if stop < raw.len && raw[stop] == '#' { fail .Malformed }
     if std.bytes.rfind_byte(raw[from..stop], '@') is .Some(i) { from += i + 1 }
-    if from == stop || !valid_host(raw[from..stop]) { fail .Malformed }
+    // A port alone names no host.
+    if from == stop || raw[from] == ':' || !valid_host(raw[from..stop]) { fail .Malformed }
     Target {
         form: .Absolute
         scheme: h.text(span(at, at + colon))

@@ -645,7 +645,7 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
         }
     }
     if r.head.hops() is .Last {
-        if r.head.method_is("OPTIONS") { write_terminal_reply(true, mut s.client.tx) } else { write_trace(r.head, mut s.client.tx) }
+        if r.head.method_is("OPTIONS") { write_terminal_reply(true, mut s.client.tx) } else { write_trace(r.head, r.target, mut s.client.tx) }
         s.begin_closing(now)
         return .Again
     }

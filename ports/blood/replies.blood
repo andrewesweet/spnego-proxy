@@ -239,18 +239,18 @@ pub fn write_terminal_reply(is_options: bool, mut out: std.bytes.Bytes) {
     out.push_str("Connection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n")
 }
 
-/// Keep the exact received lines. Request parsing has already refused folding.
-fn write_trace(h: Head, mut out: std.bytes.Bytes) {
+/// Keep the exact received lines, without the user information of the target.
+/// Request parsing has already refused folding.
+fn write_trace(h: Head, t: Target, mut out: std.bytes.Bytes) {
     let echo = std.bytes.Bytes.new()
     let (_, first) = line_at(h.raw.view_of(), 0)
-    if std.bytes.find_byte(h.bytes(h.second), 0, h.second.len.to_u64(), '@') < h.second.len.to_u64() {
-        let target = Target.of(h) catch { HeadError.Malformed | HeadError.BadField => return }
-        echo.push_str("TRACE ")
-        push_target(h, target, false, mut echo)
-        echo.push_bytes(h.raw.view_range(h.third.off.to_u64() - 1, first))
-    } else {
-        echo.push_bytes(h.raw.view_range(0, first))
+    let at: u64 = 0
+    if t.form is .Absolute {
+        // The host stands right before the path, also when that is empty.
+        echo.push_bytes(h.raw.view_range(0, h.second.off.to_u64() + t.scheme.len() + 3))
+        at = t.path.off.to_u64() - t.host.len()
     }
+    echo.push_bytes(h.raw.view_range(at, first))
     for f in h.fields {
         let name = std.text.ascii_lower_str(h.text(f.name))
         let hide = false

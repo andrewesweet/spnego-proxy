@@ -1047,6 +1047,88 @@ test "a terminal TRACE keeps line octets and strips sensitive names" {
     }
 }
 
+/// A request target with these octets after `before`.
+fn target_of(before: str, octets: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(before)
+    b.push_bytes(octets)
+    b
+}
+
+/// The octets of every kind that a path or query may hold: each one that is
+/// neither a control nor a space, dots, doubled slashes, escapes and lone percent signs.
+/// All but the question mark come before the query and again in it.
+fn odd_octets() -> std.bytes.Bytes {
+    let b = target_of("//a/./../%41%7e%2F%zz|%", [])
+    for c in 33..=255 {
+        if c != 127 && c != 63 { b.push_byte(c.to_u8()) }
+    }
+    b.push_str("?")
+    b.push_bytes(b.clone().view_of())
+    b.push_str("#%")
+    b
+}
+
+test "path and query go on octet for octet with every method on every route" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(true) } {
+        let odd = odd_octets()
+        for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "PROPFIND"] {
+            for (route, form) in [("", "http://a.example"), ("", ""), ("*", "http://a.example"), ("*", "")] {
+                for info in ["", "us%er:se%cret@"] {
+                    if form.is_empty() && !info.is_empty() { continue }
+                    let s = client_says("$method ${form.replace("://", "://$info")}")
+                    s.client.rx.push_bytes(odd.view_of())
+                    s.client.rx.push_str(" HTTP/1.1\r\nHost: a.example\r\n\r\n")
+                    let cfg = test_config(route)
+                    if route.is_empty() { forward(mut s, cfg) } else {
+                        assert s.drive(cfg, false, 0) is .Dial(_)
+                        connect_server(mut s, cfg)
+                    }
+                    let want = target_of("$method ${if route.is_empty() { form } else { "" }}", odd.view_of())
+                    want.push_str(" HTTP/1.1\r\nHost: a.example\r\n")
+                    assert std.bytes.starts_with(s.server.tx.view_of(), want.view_of())
+                }
+            }
+        }
+    }
+}
+
+test "a terminal TRACE changes nothing in its target but the user information" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
+        let odd = odd_octets()
+        for before in ["", "HTTP://A.example:80", "http://A.example?q=", "http://A.example", "http://A.example?"] {
+            for info in ["", "us%er:p@se%cret@"] {
+                if before.is_empty() && !info.is_empty() { continue }
+                for rest in [odd.view_of(), b"", b"/a%", b"/@"] {
+                    if before.is_empty() && rest.len == 0 { continue }
+                    let s = client_says("TRACE ${before.replace("://", "://$info")}")
+                    let end = " HTTP/1.1\r\nHost: b.example\r\nMax-Forwards: 0\r\n\r\n"
+                    s.client.rx.push_bytes(rest)
+                    s.client.rx.push_str(end)
+                    assert s.drive(test_config(""), false, 0) is .Nothing
+                    let want = target_of("\r\n\r\nTRACE $before", rest)
+                    want.push_str(end)
+                    let sent = s.client.tx.view_of()
+                    assert std.bytes.starts_with(sent, "HTTP/1.1 200 ") && std.bytes.ends_with(sent, want.view_of())
+                }
+            }
+        }
+    }
+}
+
+test "a target that is not UTF-8 is logged as text without its user information" {
+    for (before, shown) in [("/", "/"), ("http://na%me:secret@a.example/", "http://a.example/")] {
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(true) } {
+            let s = client_says("GET $before")
+            s.client.rx.push_bytes(b"a%|\xe9\"b HTTP/1.1\r\nHost: a.example\r\n\r\n")
+            forward(mut s, test_config(""))
+            let log = std.sys.Stdio.Capture.stderr_text()?
+            let want = target_of("\"uri\":\"${shown}a%|", b"\xef\xbf\xbd\\\"b\"").to_str()?
+            assert log.contains(want) && !log.contains("na%me") && !log.contains("secret")
+        }
+    }
+}
+
 test "CONNECT only allows one decimal zero and no transfer coding" {
     let prefix = "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test\r\n"
     for field in ["Content-Length: 0,0", "Content-Length: 1", "Content-Length: 0\r\nContent-Length: 0", "Transfer-Encoding: chunked"] {
