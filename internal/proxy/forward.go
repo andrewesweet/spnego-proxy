@@ -516,7 +516,8 @@ func (s *ClientSession) finishReply(req *http.Request, up *upload, resp *http.Re
 		return false
 	}
 	if err != nil {
-		if errors.Is(err, errUpstreamRejectedAuth) {
+		// Only the first request on a connection carries the token of s.grant.
+		if errors.Is(err, errUpstreamRejectedAuth) && req.Header.Get(headerProxyAuthorization) != "" {
 			refreshAfterRejection(s.cfg.Provider, s.grant)
 		}
 		s.reject(req, logUpstreamResponseError(s.proxyConn, err, s.clientAddr))
