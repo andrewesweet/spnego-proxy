@@ -18,6 +18,12 @@ of [round-two.md](round-two.md) stay in force.
   beside it and wins nothing. A step that only moves pages of the program file into the page cache is no gain.
 - **S4 on two cores is judged with its time.** Less CPU for each GiB does not count as a gain if the same bytes take
   longer by more than 3 %.
+- **Added on 28 December, before any acceptance race of round four:** on two cores the time of S4 is the headline, and
+  its CPU for each GiB is shown beside it as the price. The first version of this rule did not say what happens when
+  the two go opposite ways. Blood's idea `share` raised the question: 6 blocks gave time 0.733 [0.720, 0.879] and
+  CPU 1.363 [1.189, 1.382], so this addition was written with that result known. The reasons hold for all three.
+  A proxy with a free core should use it, and round three's Go and Rust already pay 0.108 and 0.112 s for each GiB
+  to do so. On one core CPU for each GiB stays the headline. Every report prints both figures.
 
 ## Where each proxy is behind
 
