@@ -289,7 +289,7 @@ func (r *runner) runS4(ctx context.Context, c Contestant, budget int, mask strin
 	row := r.initRow("S4", block, order, c, budget, mask)
 	cfg := load.Config{
 		Mode:        load.ModeS4,
-		ConnectHost: "echo:443",
+		ConnectHost: "bulk:443", // the length of echo:443
 		Tunnels:     16,
 		Bytes:       r.opts.S4Bytes,
 		Chunk:       64 * 1024,

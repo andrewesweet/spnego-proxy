@@ -17,6 +17,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/bulk"
 )
 
 type s1Opts struct {
@@ -154,7 +156,7 @@ func (s *s1Server) handle(conn net.Conn) {
 			continue
 		}
 		body := make([]byte, size)
-		fillBase(body, seed)
+		bulk.Fill(body, seed)
 		sum := sha256.Sum256(body)
 		hashHex := hex.EncodeToString(sum[:])
 		if s.opts.mode == "badhash" {

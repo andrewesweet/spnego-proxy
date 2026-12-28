@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/bulk"
 )
 
 var errHeaderTooLarge = errors.New("response header too large")
@@ -148,6 +150,28 @@ func (cr *connReader) hashN(n int64, h hash.Hash) error {
 	return nil
 }
 
+// compareN reads a body of n bytes and compares it with the one of the seed. A
+// wrong body is read to its end too.
+func (cr *connReader) compareN(n int64, seed uint64) (good bool, err error) {
+	stream := bulk.NewStream(seed, bulk.Chunk)
+	good = true
+	for off := int64(0); off < n; {
+		if cr.r == cr.w {
+			if err := cr.fill(); err != nil {
+				if err == io.EOF {
+					err = io.ErrUnexpectedEOF
+				}
+				return false, err
+			}
+		}
+		m := int(min(int64(cr.w-cr.r), n-off))
+		good = good && stream.Matches(cr.buf[cr.r:cr.r+m], off)
+		cr.r += m
+		off += int64(m)
+	}
+	return good, nil
+}
+
 func (cr *connReader) readExact(dst []byte) error {
 	off := 0
 	for off < len(dst) {
@@ -222,6 +246,7 @@ type responseMeta struct {
 	ConnClose     bool
 	Hash          [32]byte
 	HasHash       bool
+	BlockCheck    []byte // of a prepared body, valid until the next read
 }
 
 func parseResponseHeader(hdr []byte) (responseMeta, error) {
@@ -294,6 +319,8 @@ func parseResponseHeader(hdr []byte) (responseMeta, error) {
 				meta.Hash = b
 				meta.HasHash = true
 			}
+		case asciiEqualFold(name, "x-block-check"):
+			meta.BlockCheck = val
 		}
 	}
 	return meta, nil
@@ -401,10 +428,14 @@ func S1Request(host string, bodySize int, seed uint64) []byte {
 }
 
 func buildS1Request(dst []byte, host string, bodySize int, seed uint64, token string) []byte {
+	return buildGET(dst, "/bytes/", host, bodySize, seed, token)
+}
+
+func buildGET(dst []byte, path, host string, bodySize int, seed uint64, token string) []byte {
 	dst = dst[:0]
 	dst = append(dst, "GET http://"...)
 	dst = append(dst, host...)
-	dst = append(dst, "/bytes/"...)
+	dst = append(dst, path...)
 	dst = strconv.AppendInt(dst, int64(bodySize), 10)
 	dst = append(dst, "?seed="...)
 	dst = strconv.AppendUint(dst, seed, 10)
