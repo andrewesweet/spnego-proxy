@@ -98,6 +98,7 @@ type pool struct {
 	opts     Options
 	rows     []Row
 	rates    map[string]float64
+	shapes   map[string]int // version of each scenario
 	revision string
 	versions map[string]string
 	sessions []string
@@ -110,7 +111,7 @@ func PoolReport(dirs, scenarios []string) (string, error) {
 }
 
 func readPool(dirs []string, config ReportOptions) (*pool, error) {
-	p := &pool{rates: map[string]float64{}}
+	p := &pool{rates: map[string]float64{}, shapes: map[string]int{}}
 	opts := &p.opts
 	opts.WorkDir = "pooled"
 	var names []string
@@ -170,6 +171,11 @@ func readPool(dirs []string, config ReportOptions) (*pool, error) {
 			}
 			if row.GitRevision != p.revision || row.Budget != opts.Budget {
 				return nil, fmt.Errorf("%s: revision %s with %d vCPU, but the first session has %s with %d", dir, row.GitRevision, row.Budget, p.revision, opts.Budget)
+			}
+			if version, ok := p.shapes[row.Scenario]; !ok {
+				p.shapes[row.Scenario] = row.Version
+			} else if version != row.Version {
+				return nil, fmt.Errorf("%s: %s is of version %d, but an earlier row of version %d", dir, row.Scenario, max(1, row.Version), max(1, version))
 			}
 			if row.Scenario != "S7" { // it offers each proxy its own capacity
 				if rate, ok := p.rates[row.Scenario]; !ok {

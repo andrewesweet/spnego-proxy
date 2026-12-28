@@ -49,7 +49,7 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
 
 - S5 opens idle tunnels at 32 unanswered dials at a time, reads proxy memory while every tunnel is open and idle for 1 s, then after every tunnel echoes 16 KiB and all echoes are checked and the tunnels stay open for 1 s; any listen overflow or TCP timeout invalidates the row. S5burst dials 500 tunnels at once on a fresh proxy and reports last open, p99 open and listen overflows as data.
 - S3 runs closed-loop 1 MiB bodies over 16 keep-alive connections. Download and upload are
-  separate fresh-proxy runs. Every body byte is verified by SHA-256. The headline metrics are
+  separate fresh-proxy runs. The headline metrics are
   proxy CPU seconds per GiB for download and upload. If the generator or upstream uses at least
   70 % of its allotted CPU in a direction, S3 omits GiB/s for that direction and keeps CPU per GiB.
 - S4 counts both directions of a bulk tunnel. If the generator or upstream uses at least 70 %
@@ -58,6 +58,20 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   top-level `helper_limited` flag is true only above 85 %. If each block lacks throughput for
   at least one contestant, `lab report` shows `0 of 12` for `S4/gib_per_s` even when all 12 pairs
   of rows are present.
+- S3 and S4 compare every byte that arrives with the one that was sent. The bytes are made
+  before the run, so no checksum is needed and none can miss a change. Each 64 KiB carries its
+  stream and offset, so lost, repeated and reordered pieces fail too. A test plants 200 faults.
+  Three things stay unseen. The S4 upstream returns bytes without a look at them, so a change on
+  the way up that is undone on the way down passes. All bytes behind the tags come from one pool of
+  128 KiB, so equal runs occur in many places. A proxy that puts one in the place of another
+  changes nothing, and is not noticed. Bytes that come more than 2 ms after the last one of a
+  tunnel or of an S3 connection are not read.
+- S3 and S4 are at version 2, in the `version` field of their rows. Version 1 hashed the bytes,
+  used `/bytes/`, `/hash` and `echo:443`, and echoed at most 32 KiB at a time. `lab report`
+  refuses to mix versions. It shows how busy proxy, generator and upstream were, and the busiest
+  250 ms of each helper. That peak is shown for judgement and drops no metric.
+- `lab selftest` names a metric NOT MEASURED if a busy helper explains every value that is
+  missing. This is a limit of the machine and does not fail the selftest.
 - S6 runs S1's fixed-rate load beside 64 slow readers. Each reader requests a large streamed body
   and reads it at 32 KiB/s. A slow reader that finishes early, errors, or is not held back
   invalidates the row. Holding back is proved by blocked writes counted at the upstream. The
@@ -351,10 +365,12 @@ func (s *Server) Stats() Stats
 type Stats struct { Conns, Requests, Connects, BytesIn, BytesOut, BlockedWrites, BlockedBodies, DistinctTokens int64
 	Violations map[string]int64; TokenSample []string }
 // GET http://any/bytes/N?seed=S returns N bytes generated from S with their hash in
-// X-Body-SHA256. POST to /hash returns the hash of what arrived.
+// X-Body-SHA256.
+// GET http://any/block/N?seed=S returns N bytes of a prepared stream, see internal/bulk. POST to
+// /bulk compares the body with such a stream.
 // GET http://any/stream/N?seed=S streams N bytes in pieces from the same seed space, so
 // slow readers can verify bytes cheaply and the upstream can count blocked writes.
-// CONNECT echo:443, sink:443, source:443 select the tunnel behaviour.
+// CONNECT echo:443, bulk:443, sink:443, source:443 select the tunnel behaviour.
 
 // internal/load: open-loop generator. internal/stats: block statistics.
 // internal/contract: catalogue and conformance cases. cmd/lab: the command line.

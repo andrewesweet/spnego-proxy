@@ -18,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/bulk"
 )
 
 const (
@@ -25,6 +27,7 @@ const (
 	ViolReusedToken     = "reused_token"
 	ViolLateToken       = "late_token"
 	ViolConnectOnUsed   = "connect_on_used_socket"
+	ViolWrongBody       = "wrong_body"
 	maxTokenSample      = 64
 	responseHeaderSpace = 512
 	streamChunk         = 256 * 1024
@@ -54,6 +57,7 @@ type Server struct {
 	connects atomic.Int64
 	bytesIn  atomic.Int64
 	bytesOut atomic.Int64
+	sending  atomic.Int64 // bulk writes that go on, see settle
 
 	blockedWrites atomic.Int64
 	blockedBodies atomic.Int64
@@ -62,6 +66,7 @@ type Server struct {
 	vReused  atomic.Int64
 	vLate    atomic.Int64
 	vConnect atomic.Int64
+	vBody    atomic.Int64
 }
 
 // Stats is a snapshot of server counters.
@@ -163,6 +168,7 @@ func (s *Server) Close() error {
 
 // Stats returns current counters.
 func (s *Server) Stats() Stats {
+	s.settle()
 	st := Stats{
 		Conns:          s.conns.Load(),
 		Requests:       s.requests.Load(),
@@ -185,6 +191,9 @@ func (s *Server) Stats() Stats {
 	}
 	if n := s.vConnect.Load(); n != 0 {
 		st.Violations[ViolConnectOnUsed] = n
+	}
+	if n := s.vBody.Load(); n != 0 {
+		st.Violations[ViolWrongBody] = n
 	}
 	s.sampMu.Lock()
 	st.TokenSample = append([]string(nil), s.sample...)
@@ -316,10 +325,15 @@ func (s *Server) handle(c net.Conn) {
 	br := bufio.NewReaderSize(c, 64*1024)
 	buf := make([]byte, 0, 4096)
 	ioBuf := make([]byte, 32*1024)
-	hasher := sha256.New()
+	var blocks bulk.Writer
+	var bulkBuf []byte
 
 	used := false
 	for {
+		if bulkBuf != nil && junk(br) {
+			s.vBody.Add(1)
+			return
+		}
 		line, err := readLine(br)
 		if err != nil {
 			return
@@ -421,6 +435,8 @@ func (s *Server) handle(c net.Conn) {
 				return
 			}
 			switch host {
+			case "bulk":
+				s.spliceEcho(c, br)
 			case "sink":
 				s.tunnelSink(br, ioBuf)
 			case "source":
@@ -472,27 +488,14 @@ func (s *Server) handle(c net.Conn) {
 			}
 			continue
 		}
-		if bytes.Equal(path, []byte("/hash")) && bytes.Equal(method, []byte("POST")) {
-			sum, ok := s.readBodyHash(br, ioBuf, hasher, contentLength, hasCL)
-			if !ok {
+		if n, ok := bytes.CutPrefix(path, []byte("/block/")); ok {
+			if !s.serveBlock(c, &blocks, n, query) || closeAfter {
 				return
 			}
-			var hexbuf [64]byte
-			hex.Encode(hexbuf[:], sum[:])
-			prefix := "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 64\r\n\r\n"
-			if closeAfter {
-				prefix = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 64\r\nConnection: close\r\n\r\n"
-			}
-			if len(buf) < len(prefix)+64 {
-				buf = make([]byte, len(prefix)+64)
-			}
-			msg := append(buf[:0], prefix...)
-			msg = append(msg, hexbuf[:]...)
-			if !writeAll(c, msg) {
-				return
-			}
-			s.bytesOut.Add(64)
-			if closeAfter {
+			continue
+		}
+		if bytes.Equal(path, []byte("/bulk")) && bytes.Equal(method, []byte("POST")) {
+			if !hasCL || !s.takeBulk(c, br, &bulkBuf, contentLength) || closeAfter {
 				return
 			}
 			continue
@@ -699,45 +702,6 @@ func (s *Server) writeMonitored(c net.Conn, b []byte, body *atomic.Bool) (int, e
 	n, err := writeCount(c, b)
 	close(done)
 	return n, err
-}
-
-func (s *Server) readBodyHash(br *bufio.Reader, ioBuf []byte, hasher hashWriter, length int64, hasCL bool) (*[32]byte, bool) {
-	if !hasCL {
-		length = 0
-	}
-	hasher.Reset()
-	remaining := length
-	for remaining > 0 {
-		want := int64(len(ioBuf))
-		if remaining < want {
-			want = remaining
-		}
-		n, err := br.Read(ioBuf[:want])
-		if n > 0 {
-			_, _ = hasher.Write(ioBuf[:n])
-			s.bytesIn.Add(int64(n))
-			remaining -= int64(n)
-		}
-		if err != nil {
-			if remaining == 0 {
-				break
-			}
-			if err == io.EOF && remaining > 0 {
-				return nil, false
-			}
-			var zero *[32]byte
-			return zero, false
-		}
-	}
-	var digest [32]byte
-	hasher.Sum(digest[:0])
-	return &digest, true
-}
-
-type hashWriter interface {
-	io.Writer
-	Reset()
-	Sum([]byte) []byte
 }
 
 func discardBody(br *bufio.Reader, ioBuf []byte, length int64) bool {

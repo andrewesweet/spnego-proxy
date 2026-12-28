@@ -154,6 +154,9 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 		if sc == "S7" {
 			renderS7Steps(&b, opts, rows)
 		}
+		if sc == "S3" || sc == "S4" {
+			renderShares(&b, sc, opts, rows)
+		}
 
 		// Pairwise comparisons from stats.
 		if cmp != nil {
@@ -288,6 +291,42 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 	}
 	b.WriteString("\n")
 	return b.String()
+}
+
+// renderShares shows whether the proxy or a helper set the pace of a bulk run.
+func renderShares(b *strings.Builder, sc string, opts Options, rows []Row) {
+	fmt.Fprintf(b, "### %s busy shares\n\nMedian share of the CPUs each process may use, then the most in any %s of any row.\n", sc, peakInterval)
+	fmt.Fprintf(b, "Throughput counts as the proxy's only while both helpers stay below %.0f%%.\n\n", helperLimit*100)
+	fmt.Fprintf(b, "| Contestant | Version | Proxy | Generator | Upstream | Generator peak | Upstream peak |\n|---|---:|---:|---:|---:|---:|---:|\n")
+	for _, c := range opts.Contestants {
+		var proxy, gen, up []float64
+		var genPeak, upPeak float64
+		version := 0
+		for _, row := range rows {
+			if row.Scenario != sc || row.Contestant != c.Name || !row.Valid || row.Discarded {
+				continue
+			}
+			version = max(1, row.Version)
+			proxy, gen, up = append(proxy, row.ProxyCPUShare*100), append(gen, row.GenCPUShare*100), append(up, row.UpstreamShare*100)
+			genPeak, upPeak = max(genPeak, row.GenPeakShare*100), max(upPeak, row.UpstreamPeakShare*100)
+		}
+		if len(proxy) == 0 {
+			continue
+		}
+		p, _, _ := medianValues(proxy)
+		g, _, _ := medianValues(gen)
+		u, _, _ := medianValues(up)
+		fmt.Fprintf(b, "| %s | %d | %.0f%% | %.0f%% | %.0f%% | %s | %s |\n", c.Name, version, p, g, u, peakCell(genPeak), peakCell(upPeak))
+	}
+	b.WriteString("\n")
+}
+
+// peakCell leaves a gap for rows from before the peaks were recorded.
+func peakCell(share float64) string {
+	if share == 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%.0f%%", share)
 }
 
 func renderS7Steps(b *strings.Builder, opts Options, rows []Row) {

@@ -18,6 +18,7 @@ func (r *runner) initRow(scenario string, block, order int, c Contestant, budget
 		Contestant:    c.Name,
 		Mask:          mask,
 		Budget:        budget,
+		Version:       scenarioVersions[scenario],
 		Valid:         true,
 		Metrics:       map[string]float64{},
 		GitRevision:   r.revision,
@@ -80,6 +81,7 @@ func (r *runner) fillMeasurement(row *Row, m *measurement) {
 		upCPUs = 4
 	}
 	row.UpstreamShare = upCPU / elapsed / float64(upCPUs)
+	row.UpstreamPeakShare = m.upPeak / float64(upCPUs)
 	if m.gen != nil {
 		gen := m.gen
 		row.Errors = errsJSON(gen.Errors)
@@ -90,6 +92,7 @@ func (r *runner) fillMeasurement(row *Row, m *measurement) {
 			genCPUs = 4
 		}
 		row.GenCPUShare = m.genCPU / elapsed / float64(genCPUs)
+		row.GenPeakShare = m.genPeak / float64(genCPUs)
 	}
 	markHelperLimited(row)
 }
@@ -289,7 +292,7 @@ func (r *runner) runS4(ctx context.Context, c Contestant, budget int, mask strin
 	row := r.initRow("S4", block, order, c, budget, mask)
 	cfg := load.Config{
 		Mode:        load.ModeS4,
-		ConnectHost: "echo:443",
+		ConnectHost: "bulk:443", // the length of echo:443
 		Tunnels:     16,
 		Bytes:       r.opts.S4Bytes,
 		Chunk:       64 * 1024,
@@ -301,7 +304,7 @@ func (r *runner) runS4(ctx context.Context, c Contestant, budget int, mask strin
 		GCPercent:   -1,
 	}
 	r.opts.Workload.apply(&cfg)
-	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20})
+	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20, peaks: true})
 	if m == nil || m.gen == nil {
 		if err != nil {
 			invalidate(&row, "measure: "+err.Error())

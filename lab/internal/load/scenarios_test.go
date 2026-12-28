@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/upstream"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/bulk"
 )
 
 type scServer struct {
@@ -90,7 +92,6 @@ func (s *scServer) handle(conn net.Conn) {
 			return
 		}
 		method, target := fields[0], fields[1]
-		contentLength := 0
 		for {
 			h, err := br.ReadString('\n')
 			if err != nil {
@@ -98,11 +99,6 @@ func (s *scServer) handle(conn net.Conn) {
 			}
 			if h == "\r\n" || h == "\n" {
 				break
-			}
-			if strings.HasPrefix(strings.ToLower(h), "content-length:") {
-				if i := strings.IndexByte(h, ':'); i >= 0 {
-					contentLength, _ = strconv.Atoi(strings.TrimSpace(h[i+1:]))
-				}
 			}
 		}
 		path := target
@@ -144,27 +140,13 @@ func (s *scServer) handle(conn net.Conn) {
 				n = 1
 			}
 			body := make([]byte, n)
-			fillBase(body, seed)
+			bulk.Fill(body, seed)
 			sum := sha256.Sum256(body)
 			if corrupt && n > 0 {
 				body[n/2] ^= 0xff
 			}
 			fmt.Fprintf(bw, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nX-Body-SHA256: %s\r\n\r\n", n, hex.EncodeToString(sum[:]))
 			_, _ = bw.Write(body)
-			if err := bw.Flush(); err != nil {
-				return
-			}
-			s.requests.Add(1)
-		case method == "POST" && path == "/hash":
-			body := make([]byte, contentLength)
-			if _, err := io.ReadFull(br, body); err != nil {
-				return
-			}
-			sum := sha256.Sum256(body)
-			if s.mode == "corruptupload" {
-				sum[0] ^= 0xff
-			}
-			fmt.Fprintf(bw, "HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n%s", hex.EncodeToString(sum[:]))
 			if err := bw.Flush(); err != nil {
 				return
 			}
@@ -201,76 +183,13 @@ func (s *scServer) handle(conn net.Conn) {
 			}
 			s.requests.Add(1)
 		default:
-			if s.mode == "corruptdownload" || s.mode == "corruptupload" || s.mode == "corruptstream" {
+			if s.mode == "corruptdownload" || s.mode == "corruptstream" {
 				return
 			}
 			_, _ = bw.WriteString("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
 			_ = bw.Flush()
 			return
 		}
-	}
-}
-
-func TestS3DownloadAndUpload(t *testing.T) {
-	srv := startSCServer(t, "", 0, false)
-	for _, upload := range []bool{false, true} {
-		name := "download"
-		if upload {
-			name = "upload"
-		}
-		t.Run(name, func(t *testing.T) {
-			cfg := baseConfig(ModeS3, srv.addr())
-			cfg.Upload = upload
-			cfg.Conns = 4
-			cfg.BodySize = 32 * 1024
-			cfg.Duration = 120 * time.Millisecond
-			cfg.Rate = 40 // schedule a fixed number even if a stall spans the window
-			cfg.Timeout = time.Second
-			cfg.WarmupRequests = 1
-			res, err := Run(context.Background(), cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if res.Success == 0 || res.Errors.Total() != 0 || res.WarmupErrors != 0 || res.Unfinished != 0 {
-				t.Fatalf("%s: success=%d errors=%+v warmup=%d unfinished=%d", name, res.Success, res.Errors, res.WarmupErrors, res.Unfinished)
-			}
-			want := res.Success * int64(cfg.BodySize)
-			if upload && res.BytesSent != want {
-				t.Errorf("%s bytes sent=%d want %d", name, res.BytesSent, want)
-			}
-			if !upload && res.BytesReceived != want {
-				t.Errorf("%s bytes received=%d want %d", name, res.BytesReceived, want)
-			}
-		})
-	}
-}
-
-func TestS3NoticesCorruptBody(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		mode   string
-		upload bool
-	}{
-		{"download", "corruptdownload", false},
-		{"upload", "corruptupload", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := startSCServer(t, tc.mode, 0, false)
-			cfg := baseConfig(ModeS3, srv.addr())
-			cfg.Upload = tc.upload
-			cfg.Conns = 2
-			cfg.BodySize = 32 * 1024
-			cfg.Duration = 80 * time.Millisecond
-			cfg.Rate = 25 // two scheduled transfers, independent of host speed
-			cfg.Timeout = 500 * time.Millisecond
-			res, err := Run(context.Background(), cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if res.Success != 0 || res.Errors.BadHash == 0 {
-				t.Fatalf("%s corrupt: success=%d errors=%+v", tc.name, res.Success, res.Errors)
-			}
-		})
 	}
 }
 

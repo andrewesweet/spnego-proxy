@@ -1,22 +1,19 @@
 package load
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
+	"errors"
 	"io"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/bulk"
 )
 
 func runS4(ctx context.Context, cfg *Config, res *Result) error {
 	emit(cfg, Event{Phase: "measure_start", UnixNano: time.Now().UnixNano()})
-	if cfg.Bytes < int64(cfg.Tunnels) {
-		// Very small targets still open every tunnel; the remainder is spread
-		// one byte at a time.
-	}
 	var (
 		errorsMu sync.Mutex
 		errs     Errors
@@ -34,6 +31,9 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 		errorsMu.Unlock()
 	}
 	stats := make([]WorkerCPU, 2*cfg.Tunnels)
+	for i := range stats {
+		stats[i].Worker = i
+	}
 	start := time.Now()
 	stalls := newStallTracker()
 	stalls.start(start)
@@ -68,8 +68,6 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 			opened.Add(1)
 			if targetBytes == 0 {
 				success.Add(1)
-				stats[2*idx] = WorkerCPU{Worker: 2 * idx}
-				stats[2*idx+1] = WorkerCPU{Worker: 2*idx + 1}
 				return
 			}
 
@@ -84,124 +82,69 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 			if chunk < 32 {
 				chunk = 32
 			}
-			baseBuf := make([]byte, chunk-16)
-			fillBase(baseBuf, seedFor(cfg.Seed, int64(idx))^0x5bd1e995)
-			targetLen := int64(targetBytes)
-			tunnelID := uint64(idx + 1)
+			stream := bulk.NewStream(seedFor(cfg.Seed, int64(idx)), chunk)
 			var wgDir sync.WaitGroup
-			var wHash, rHash [32]byte
-			var wHashOK, rHashOK bool
 			wgDir.Add(2)
 
-			// Writer thread.
+			// The writer sends one chunk with each call.
 			go func() {
 				defer wgDir.Done()
-				buf := make([]byte, chunk)
-				h := sha256.New()
-				off := int64(0)
-				for off < targetLen {
-					n := int64(chunk)
-					if rem := targetLen - off; rem < n {
-						n = rem
-					}
-					if n >= 16 {
-						binary.LittleEndian.PutUint64(buf[0:8], tunnelID)
-						binary.LittleEndian.PutUint64(buf[8:16], uint64(off))
-						copy(buf[16:n], baseBuf[:n-16])
-					} else {
-						hdr := baseHeader(tunnelID, uint64(off))
-						copy(buf[:n], hdr[:n])
-					}
+				var w bulk.Writer
+				for off := int64(0); off < targetBytes; {
+					n := int(min(int64(chunk), targetBytes-off))
 					_ = conn.SetWriteDeadline(time.Now().Add(cfg.Timeout))
-					if err := writeAll(conn, buf[:n]); err != nil {
+					if err := w.Write(conn, nil, &stream, off, n); err != nil {
 						fail(errorKind(err, "write"))
-						break
+						return
 					}
-					_, _ = h.Write(buf[:n])
-					sent.Add(n)
+					sent.Add(int64(n))
 					stalls.observe(time.Now())
-					off += n
+					off += int64(n)
 				}
-				sum := h.Sum(nil)
-				copy(wHash[:], sum)
-				wHashOK = off == targetLen
-				stats[2*idx] = WorkerCPU{Worker: 2 * idx}
 			}()
 
-			// Reader/verifier thread.
+			// The reader compares every byte with the one that was sent there.
 			go func() {
 				defer wgDir.Done()
-				buf := make([]byte, chunk)
-				h := sha256.New()
-				off := int64(0)
-				ok := true
-				for off < targetLen {
-					n := int64(chunk)
-					if rem := targetLen - off; rem < n {
-						n = rem
+				buf := make([]byte, bulk.ReadSize)
+				early := cr.buf[cr.r:cr.w]
+				var due int64 // where the next chunk gets its own time
+				for off := int64(0); off < targetBytes; {
+					n := copy(buf, early)
+					early = early[n:]
+					if off >= due {
+						_ = conn.SetReadDeadline(time.Now().Add(cfg.Timeout))
+						due = off - off%int64(chunk) + int64(chunk)
 					}
-					_ = conn.SetReadDeadline(time.Now().Add(cfg.Timeout))
-					if _, err := io.ReadFull(conn, buf[:n]); err != nil {
-						kind := errorKind(err, "body")
-						if err == io.EOF || err == io.ErrUnexpectedEOF {
-							kind = "short_body"
+					if n == 0 {
+						var err error
+						if n, err = conn.Read(buf); err != nil {
+							fail(errorKind(err, "body"))
+							return
 						}
-						fail(kind)
-						ok = false
-						break
 					}
-					recv.Add(n)
+					if int64(n) > targetBytes-off || !stream.Matches(buf[:n], off) {
+						fail("bad_hash")
+						return
+					}
+					recv.Add(int64(n))
 					stalls.observe(time.Now())
-					// Verify header: tunnel id and offset, then the payload
-					// against the per-tunnel base pattern.
-					if n < 8 {
-						if !bytes.Equal(buf[:n], baseHeader(tunnelID, uint64(off))[:n]) {
-							fail("bad_hash")
-							ok = false
-							break
-						}
-					} else {
-						if binary.LittleEndian.Uint64(buf[0:8]) != tunnelID {
-							fail("bad_hash")
-							ok = false
-							break
-						}
-						if n >= 16 {
-							if binary.LittleEndian.Uint64(buf[8:16]) != uint64(off) {
-								fail("bad_hash")
-								ok = false
-								break
-							}
-						} else {
-							want := baseHeader(tunnelID, uint64(off))
-							if !bytes.Equal(buf[8:n], want[8:n]) {
-								fail("bad_hash")
-								ok = false
-								break
-							}
-						}
-						if n > 16 && !bytes.Equal(buf[16:n], baseBuf[:n-16]) {
-							fail("bad_hash")
-							ok = false
-							break
-						}
-					}
-					_, _ = h.Write(buf[:n])
-					off += n
+					off += int64(n)
 				}
-				sum := h.Sum(nil)
-				copy(rHash[:], sum)
-				rHashOK = ok && off == targetLen
-				stats[2*idx+1] = WorkerCPU{Worker: 2*idx + 1}
+				// Bytes that a proxy sends twice at the very end come at once.
+				_ = conn.SetReadDeadline(time.Now().Add(2 * time.Millisecond))
+				n, err := conn.Read(buf)
+				switch {
+				case n > 0:
+					fail("bad_hash")
+				case !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrDeadlineExceeded):
+					fail(errorKind(err, "body"))
+				}
 			}()
 
 			wgDir.Wait()
 			if !failed.Load() {
-				if !wHashOK || !rHashOK || wHash != rHash {
-					fail("bad_hash")
-				} else {
-					success.Add(1)
-				}
+				success.Add(1)
 			}
 		}(i, target)
 	}
@@ -227,26 +170,4 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 	res.Workers = stats
 	res.Latency = LatencySummary{}
 	return nil
-}
-
-func baseHeader(id, off uint64) []byte {
-	var b [16]byte
-	binary.LittleEndian.PutUint64(b[0:8], id)
-	binary.LittleEndian.PutUint64(b[8:16], off)
-	return b[:]
-}
-
-func fillBase(dst []byte, seed uint64) {
-	x := seed
-	for i := 0; i+8 <= len(dst); i += 8 {
-		x += 0x9e3779b97f4a7c15
-		z := x
-		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
-		z = (z ^ (z >> 27)) * 0x94d049bb133111eb
-		z = z ^ (z >> 31)
-		binary.LittleEndian.PutUint64(dst[i:], z)
-	}
-	for i := (len(dst) / 8) * 8; i < len(dst); i++ {
-		dst[i] = byte(seed >> (8 * uint(i%8)))
-	}
 }

@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/bulk"
 )
 
 // Mode selects the load shape.
@@ -236,6 +238,9 @@ func (c *Config) normalize() error {
 	}
 	if c.ConnectHost == "" {
 		c.ConnectHost = "echo:443"
+		if c.Mode == ModeS4 {
+			c.ConnectHost = "bulk:443"
+		}
 	}
 	if c.Timeout <= 0 {
 		c.Timeout = 5 * time.Second
@@ -307,6 +312,9 @@ func (c *Config) normalize() error {
 		}
 		if c.Duration <= 0 {
 			return errors.New("load: S3 needs Duration")
+		}
+		if c.BodySize < bulk.TagSize {
+			return errors.New("load: S3 needs bodies of 16 bytes or more")
 		}
 	case ModeS6:
 		if c.Conns <= 0 {

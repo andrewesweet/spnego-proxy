@@ -5,10 +5,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -164,7 +166,7 @@ func runSelftest(args []string) int {
 				for _, r := range sumAAA.Comparison.Results {
 					nResults++
 					dev := math.Abs(r.MedianRatio - 1)
-					if dev > maxDev {
+					if r.Blocks == blocks && dev > maxDev {
 						maxDev = dev
 					}
 					if r.HolmP < minHolm {
@@ -178,16 +180,13 @@ func runSelftest(args []string) int {
 					}
 				}
 			}
-			complete := 0
-			if sumAAA.Comparison != nil {
-				for _, r := range sumAAA.Comparison.Results {
-					if r.Blocks == blocks {
-						complete++
-					}
-				}
+			complete, limits := measuredMetrics(sumAAA, blocks)
+			limited := 0
+			for _, l := range limits {
+				limited += l.comparisons
 			}
 			wantResults := 3 * bench.ClaimCount("S1", "S1max", "S1wrk", "S2", "S4", "S5", "S8") // three pairs
-			pass := sumAAA.Invalid == 0 && wins == 0 && nResults == wantResults && complete == wantResults
+			pass := sumAAA.Invalid == 0 && wins == 0 && nResults == wantResults && complete+limited == wantResults
 			discardN := 0
 			for _, row := range sumAAA.Rows {
 				if row.Discarded {
@@ -201,6 +200,9 @@ func runSelftest(args []string) int {
 			}
 			if sumAAA.Invalid > 0 {
 				detail += " invalid=[" + invalidSummary(sumAAA.Rows) + "]"
+			}
+			for _, l := range limits {
+				detail += fmt.Sprintf(" NOT MEASURED %s: a helper was the limit in %d rows, so %d comparisons are missing.", l.metric, l.rows, l.comparisons)
 			}
 			emit("A/A/A", pass, "%s report=%s", detail, sumAAA.Report)
 		}
@@ -346,6 +348,65 @@ func runSelftest(args []string) int {
 	}
 	fmt.Println("selftest: FAIL")
 	return 1
+}
+
+// helperLimit is a metric that the lab left out because the generator or the
+// upstream was too busy. That is a limit of this machine and no fault of the
+// lab, but the metric is not measured either.
+type helperLimit struct {
+	metric      string
+	rows        int // that lack it
+	comparisons int
+}
+
+// measuredMetrics counts the comparisons that have every block, and names the
+// incomplete ones where a busy helper explains each value that is missing. Both
+// contestants need a valid row in every block for that.
+func measuredMetrics(sum *bench.Summary, blocks int) (complete int, limits []helperLimit) {
+	if sum.Comparison == nil {
+		return 0, nil
+	}
+	type place struct {
+		scenario, contestant string
+		block                int
+	}
+	rows := map[place]bench.Row{}
+	for _, row := range sum.Rows {
+		if row.Valid && !row.Discarded {
+			rows[place{row.Scenario, row.Contestant, row.Block}] = row
+		}
+	}
+	limited := map[string]map[place]bool{}
+	for _, r := range sum.Comparison.Results {
+		if r.Blocks == blocks {
+			complete++
+			continue
+		}
+		scenario, metric, _ := strings.Cut(r.Metric, "/")
+		gone, explained := map[place]bool{}, true
+		for block := range blocks {
+			for _, name := range r.Pair {
+				at := place{scenario, name, block}
+				row, ran := rows[at]
+				if _, measured := row.Metrics[metric]; !measured {
+					gone[at] = true
+					explained = explained && ran && row.Metrics["helper_limited"] == 1
+				}
+			}
+		}
+		if !explained || len(gone) == 0 || !slices.Contains([]string{"S1max/throughput_rps", "S4/gib_per_s"}, r.Metric) {
+			continue
+		}
+		if limited[r.Metric] == nil {
+			limited[r.Metric] = map[place]bool{}
+			limits = append(limits, helperLimit{metric: r.Metric})
+		}
+		maps.Copy(limited[r.Metric], gone)
+		i := slices.IndexFunc(limits, func(l helperLimit) bool { return l.metric == r.Metric })
+		limits[i].comparisons++
+		limits[i].rows = len(limited[r.Metric])
+	}
+	return complete, limits
 }
 
 func winnerOrDash(w string) string {

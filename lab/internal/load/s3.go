@@ -1,16 +1,14 @@
 package load
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"hash"
 	"io"
 	"net"
 	"strconv"
 	"sync/atomic"
 	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/bulk"
 )
 
 func runS3(ctx context.Context, cfg *Config, res *Result) error {
@@ -21,7 +19,7 @@ func buildUploadRequest(dst []byte, host string, n int, token string) []byte {
 	dst = dst[:0]
 	dst = append(dst, "POST http://"...)
 	dst = append(dst, host...)
-	dst = append(dst, "/hash HTTP/1.1\r\nHost: "...)
+	dst = append(dst, "/bulk HTTP/1.1\r\nHost: "...)
 	dst = append(dst, host...)
 	dst = append(dst, "\r\nContent-Length: "...)
 	dst = strconv.AppendInt(dst, int64(n), 10)
@@ -36,53 +34,37 @@ func buildUploadRequest(dst []byte, host string, n int, token string) []byte {
 	return dst
 }
 
-// readExpectedResponse reads one response and verifies every body byte
-// against Content-Length and X-Body-SHA256.
-func readExpectedResponse(cr *connReader, h hash.Hash, sumBuf []byte, expect int64, mustHash bool) (string, []byte) {
+// readBlock reads one response and compares its body with the expected one.
+func readBlock(cr *connReader, size int64, seed uint64) string {
 	hdr, err := cr.readHeaderBlock()
 	if err != nil {
-		return errorKind(err, "header"), sumBuf
+		return errorKind(err, "header")
 	}
-	meta, perr := parseResponseHeader(hdr)
-	if perr != nil {
-		return "status", sumBuf
+	meta, err := parseResponseHeader(hdr)
+	if err != nil || meta.Status != 200 {
+		return "status"
 	}
-	if meta.Status != 200 {
-		return "status", sumBuf
+	if meta.Chunked || meta.ContentLength != size {
+		return "short_body"
 	}
-	if meta.Chunked || !meta.HasLength || meta.ContentLength != expect {
-		return "short_body", sumBuf
+	if proof := bulk.Proof(seed, size); string(meta.BlockCheck) != string(proof[:]) {
+		return "bad_hash"
 	}
-	h.Reset()
-	if err := cr.hashN(meta.ContentLength, h); err != nil {
-		return errorKind(err, "body"), sumBuf
+	good, err := cr.compareN(size, seed)
+	if err != nil {
+		return errorKind(err, "body")
 	}
-	sumBuf = h.Sum(sumBuf[:0])
-	if mustHash {
-		if !meta.HasHash {
-			return "bad_hash", sumBuf
-		}
-		if len(sumBuf) != 32 || !bytes.Equal(sumBuf, meta.Hash[:]) {
-			return "bad_hash", sumBuf
-		}
+	if !good {
+		return "bad_hash"
 	}
-	return "", sumBuf
+	return ""
 }
 
 func s3Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan slot, started, completed *atomic.Int64, st *workerStat, readyDone func()) {
 	var conn net.Conn
-	bufSize := 64 * 1024
-	if bufSize < cfg.BodySize+8192 && cfg.BodySize < 4<<20 {
-		bufSize = cfg.BodySize + 8192
-	}
 	var cr *connReader
-	var h hash.Hash = sha256.New()
-	sumBuf := make([]byte, 0, 32)
+	var w bulk.Writer
 	wbuf := make([]byte, 0, 512)
-	var payload []byte
-	if cfg.Upload {
-		payload = make([]byte, cfg.BodySize)
-	}
 	var token string
 	firstOnConn := false
 
@@ -106,7 +88,7 @@ func s3Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		conn = c
 		cs.add(conn)
 		if cr == nil {
-			cr = newConnReader(conn, bufSize)
+			cr = newConnReader(conn, bulk.ReadSize)
 		} else {
 			cr.reset(conn)
 		}
@@ -124,14 +106,13 @@ func s3Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 			useToken = token
 		}
 		if !cfg.Upload {
-			req := buildS1Request(wbuf, cfg.Host, cfg.BodySize, seedFor(cfg.Seed, seq), useToken)
+			seed := seedFor(cfg.Seed, seq)
+			req := buildGET(wbuf, "/block/", cfg.Host, cfg.BodySize, seed, useToken)
 			if err := writeAll(conn, req); err != nil {
 				return errorKind(err, "write")
 			}
 			firstOnConn = false
-			kind, sb := readExpectedResponse(cr, h, sumBuf, int64(cfg.BodySize), true)
-			sumBuf = sb
-			if kind != "" {
+			if kind := readBlock(cr, int64(cfg.BodySize), seed); kind != "" {
 				return kind
 			}
 			if count {
@@ -139,13 +120,13 @@ func s3Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 			}
 			return ""
 		}
-		fillBase(payload, seedFor(cfg.Seed, seq)^0x5bd1e995)
-		digest := sha256.Sum256(payload)
+		seed := seedFor(cfg.Seed, seq) ^ 0x5bd1e995
 		req := buildUploadRequest(wbuf, cfg.Host, cfg.BodySize, useToken)
 		if err := writeAll(conn, req); err != nil {
 			return errorKind(err, "write")
 		}
-		if err := writeAll(conn, payload); err != nil {
+		stream := bulk.NewStream(seed, bulk.Chunk)
+		if err := w.Write(conn, nil, &stream, 0, cfg.BodySize); err != nil {
 			return errorKind(err, "write")
 		}
 		firstOnConn = false
@@ -170,9 +151,7 @@ func s3Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 			}
 			return errorKind(err, "body")
 		}
-		var want [64]byte
-		hex.Encode(want[:], digest[:])
-		if !bytes.Equal(got[:], want[:]) {
+		if got != bulk.Proof(seed, int64(cfg.BodySize)) {
 			return "bad_hash"
 		}
 		if count {
@@ -181,12 +160,12 @@ func s3Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		return ""
 	}
 
-	for w := 0; w < cfg.WarmupRequests; w++ {
+	for i := 0; i < cfg.WarmupRequests; i++ {
 		if !ensureConn() {
 			st.WarmupErrors++
 			break
 		}
-		if kind := do(-1-int64(id*1000+w), false); kind != "" {
+		if kind := do(-1-int64(id*1000+i), false); kind != "" {
 			st.WarmupErrors++
 			closeConn()
 		}
@@ -218,6 +197,13 @@ func s3Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		st.Success++
 		st.Completed++
 		completed.Add(1)
+	}
+	// No answer is due any more. Bytes that a proxy sends twice come at once.
+	if conn != nil {
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Millisecond))
+		if cr.r < cr.w || cr.fill() == nil {
+			st.Errors.add("bad_hash")
+		}
 	}
 }
 

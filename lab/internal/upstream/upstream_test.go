@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/andrewesweet/spnego-proxy/lab/internal/bulk"
 	"github.com/andrewesweet/spnego-proxy/lab/internal/upstream"
 )
 
@@ -153,27 +154,39 @@ func TestGETBytesHashAndCounters(t *testing.T) {
 	}
 }
 
-func TestPOSTHash(t *testing.T) {
+func TestBulkBodies(t *testing.T) {
 	s := startServer(t)
+	const seed, size = 7, 100_000 // no whole number of chunks
+	stream := bulk.NewStream(seed, bulk.Chunk)
+	var body bytes.Buffer
+	if err := new(bulk.Writer).Write(&body, nil, &stream, 0, size); err != nil {
+		t.Fatal(err)
+	}
+	proof := bulk.Proof(seed, size)
+	changed := bytes.Clone(body.Bytes())
+	changed[size-1] ^= 1
+	for i, tc := range []struct {
+		body  []byte
+		right bool
+	}{{body.Bytes(), true}, {changed, false}} {
+		c, br := dial(t, s.Addr)
+		sendReq(t, c, fmt.Sprintf("POST http://any/bulk HTTP/1.1\r\nHost: any\r\nProxy-Authorization: Negotiate up%d\r\nContent-Length: %d\r\n\r\n", i, size)+string(tc.body))
+		code, h := readHead(t, br)
+		if answer := string(readBody(t, br, h)); code != 200 || (answer == string(proof[:])) != tc.right {
+			t.Fatalf("body %d: status %d, answer %q", i, code, answer)
+		}
+	}
 	c, br := dial(t, s.Addr)
-	payload := bytes.Repeat([]byte("abc123"), 1000)
-	req := fmt.Sprintf("POST http://any/hash HTTP/1.1\r\nHost: any\r\nProxy-Authorization: Negotiate tok-post\r\nConnection: close\r\nContent-Length: %d\r\n\r\n", len(payload))
-	sendReq(t, c, req+string(payload))
+	sendReq(t, c, fmt.Sprintf("GET http://any/block/%d?seed=%d HTTP/1.1\r\nHost: any\r\nProxy-Authorization: Negotiate down\r\n\r\n", size, seed))
 	code, h := readHead(t, br)
-	if code != 200 {
-		t.Fatalf("status = %d", code)
+	if got := readBody(t, br, h); code != 200 || !bytes.Equal(got, body.Bytes()) {
+		t.Fatalf("status %d, %d bytes that are not the stream", code, len(got))
 	}
-	body := readBody(t, br, h)
-	sum := sha256.Sum256(payload)
-	if string(body) != hex.EncodeToString(sum[:]) {
-		t.Fatalf("hash body = %q, want %x", body, sum)
-	}
-	waitForResponseEnd(t, c, br)
 	st := s.Stats()
-	if st.BytesIn != int64(len(payload)) || st.BytesOut != 64 {
+	if st.BytesIn != 2*size || st.BytesOut != size+2*64 {
 		t.Fatalf("bytes in=%d out=%d", st.BytesIn, st.BytesOut)
 	}
-	if len(st.Violations) != 0 {
+	if len(st.Violations) != 1 || st.Violations[upstream.ViolWrongBody] != 1 {
 		t.Fatal(st.Violations)
 	}
 }
