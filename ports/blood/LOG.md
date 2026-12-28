@@ -751,3 +751,139 @@ setup whose limit is earlier than all others, and that arrives while the loop
 sleeps, gets its 504 at its own limit, even if the agreement comes in the same
 turn. Each test fails without the line that it guards. One loop owns a
 connection, so no deadline of a copy can be set by another thread.
+
+### Answers to the shared ideas
+
+Counts are from the VPS, for each request or tunnel. "Before" is the state after
+the compiler move.
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| Direct calls that cannot block, without a notice to the scheduler | Had it, except the wait | `recv` and `send` go straight to the kernel with MSG_DONTWAIT. The notice around the wait costs about 0.1 µs. A request of S1max has far less than one wait, and a tunnel 8.5 |
+| With one core, everything on the main thread | Had it in effect | 60 tunnels of S2 woke no other thread. The futex calls all belong to the start |
+| A profile taken under the lab's own load | Had it | Round two, `pgo` |
+| A head read with fewer passes | Had it | Round two, `heads` |
+| Heads without the general formatter | Had it | Heads are pushed into one buffer. A request of S1 takes about 22,000 instructions in the process, and all formatting of numbers together under 700 |
+| Date once a second | Not worth it | Building the date takes 711 instructions, 3 % of the process's part of a request. The kernel has most of a request, so 1 % at best |
+| Plain heads with fewer steps | Had it | One pass for the fields, a bit for each known name. The largest single step left, the check of a token, takes 756 instructions |
+| Pipes of 256 KiB, then 512 KiB | Had it | Round two, `pipe` |
+| Pipes of 1 MiB for tunnels only | Adopted, `pipe` | 4,528 splice calls for 4 GiB in S4 instead of 8,917, and 24 of them found an empty socket instead of 812 |
+| 16 KiB with the first read of a message | Had it | Round two, `body` |
+| One loop for all open tunnels | Had it | No thread or task belongs to a tunnel |
+| Only the descriptors of an open tunnel | Had it in effect | An open tunnel costs 1,105 bytes of PSS |
+| Return the memory of a burst | Tried without a gain | With `MALLOC_TRIM_THRESHOLD_=0` S5 falls from 3.62 to 3.55 MiB |
+| State of rare steps only while they run | Had it | Round two, `slots` |
+| Fewer allocations for a tunnel, one watcher for all clients, options from the listener | Raced as `setup`, dropped | About 7 system calls fewer for each tunnel, and S2 CPU 0.979 [0.967, 0.999] |
+| Tokens from the fixed parts of the first | Adopted, `token` | 7.2 µs to 1.9 µs in a loop. Every encryption type of the library works, because it still encrypts |
+| The token in the event loop, with a buffer that fits | Had it | Round two, `loop` |
+| Accept on a worker thread | Had it | Every loop accepts for itself, and the main thread only waits |
+| `accept4` and no second wake-up | Part of `setup` | |
+| A first read right after the accept | Rejected in round two | 1.042 [0.963, 1.062] |
+| Random bytes from the kernel | Had it | The trace shows `getrandom` for each token |
+| The loop with the fewest connections | Rejected twice | 1.018 [0.993, 1.103], and S2 p99 2.01 [1.13, 83] |
+
+From round one, `--opt 3 --lto thin` was the only idea still open for Blood. The
+profile has taken its place. No Multipath TCP was ever asked for. An own runtime
+for each thread is what the loops already are.
+
+**Own ideas that a count or a small program ruled out before a race.**
+
+| Idea | Why not |
+| --- | --- |
+| Wake for a new client only when its first bytes are there | TUNNEL-19. A silent client above K must still get its 503 in time |
+| Call `epoll_wait` directly | Saves about 0.1 µs for each of the 8 waits of a tunnel |
+| Return freed memory at once | S5 3.62 to 3.55 MiB |
+| Start the threads for name lookups only where the settings can need them | S5 at the end 3.16 to 3.10 MiB, and 0.2 ms less CPU time for a start. Both are below 3 % |
+| Load OpenSSL only for an `https` upstream | It costs a start 0.6 ms and 0.45 MiB, but the SPAKE plugin of MIT Kerberos loads most of it at the first login anyway |
+| Make the key from the password with OpenSSL | 1 ms of a start. It would take our own reader for the KDC's hints about the salt |
+
+### Ideas in the race
+
+Three are answers from above, five are our own. The laptop raced each one on one
+core, in 6 blocks. An idea stays if its metric moves by 3 % or more, the interval
+excludes 1 and no other headline metric gets worse.
+
+| Idea | Whose | Result | Verdict |
+| --- | --- | --- | --- |
+| `pipe`: a pipe carries 1 MiB of a tunnel | Go | S4 CPU 0.912 [0.881, 0.957] | kept |
+| `token`: tokens from the fixed parts of the first | Go, Rust | S2 CPU 0.938 [0.88, 0.997] | kept |
+| `ack`: the first bytes to a server end the handshake | own | S2 CPU 1.009 [0.957, 1.030] | kept for the resets that it avoids |
+| `setup`: a tunnel starts and ends with fewer calls | Go, Rust | S2 CPU 0.979 [0.967, 0.999] | dropped, below 3 % |
+| `stock`: only spare buffers that take a whole read are kept | own | S2 CPU 0.985 [0.977, 1.006], S1max 0.980 [0.964, 0.994] | dropped |
+| `touch`: a look at the next connections before their turn | own | S7 share 1.010 [0.977, 1.504] | dropped |
+| `edge`: the poller reports changes and not states | own | S1max 1.018 [1.003, 1.025], S4 CPU 1.045 [0.978, 1.058] | dropped |
+| `finish`: a busy loop finishes requests in groups of 16 | own | S1max 1.005 [0.995, 1.011], S7 without a gain in 8 blocks, S2 p99 1.56 [1.02, 2.15] | dropped |
+
+`setup`, `stock`, `edge` and `finish` are against the ideas that stay, the others
+against the program before the round. `threads` was the sixth of our eight own ideas
+and never raced. The last two stay unused.
+
+**The ideas that stay, together**, against the program before the round:
+
+| Metric | One core | Two cores |
+| --- | --- | --- |
+| S2 CPU | 0.930 [0.874, 0.953] | 0.916 [0.896, 0.941] |
+| S4 CPU | 0.970 [0.924, 1.010] | 0.885 [0.745, 0.946], a noisy session |
+| S1max | 1.000 [0.991, 1.042] | not run |
+| S1 CPU | 1.006 [0.932, 1.073] | 1.007 [0.979, 1.013] |
+| S3 CPU down, up | 0.991 [0.923, 1.024], 0.953 [0.940, 1.029] | not run |
+| S5 active | 0.994 [0.983, 1.008] | not run |
+
+**A race with an old profile is not fair to an idea.** The first two batches used
+the profile of the program before the round. Blood throws the counts of a function
+away when its code or the layout of its data has changed. `token` lost no function,
+`finish` lost the event path, `setup` lost `flush`, and `edge` lost 49 functions,
+the head parser among them. In the second batch S1max fell by 6.7 % with `finish`
+and by 2 % with `edge`. With a fresh profile for each program both losses were
+gone. `finish` had also been kept out of S1max by then, so its share of the
+repair is not known. The names are in the warning `stale fn(s)` of the build.
+
+**What the VPS counted.**
+
+| Idea | Count |
+| --- | --- |
+| `pipe` | Half of the splice calls |
+| `token` | 7.2 to 1.9 µs for a token in a loop. 55,000 instructions fewer for a tunnel |
+| `stock` | 35,000 instructions fewer for a tunnel, and still no gain in the race |
+| `setup` | 3,045 system calls in a run of 62 tunnels, 3,501 before. No fewer instructions |
+| `edge` | 126 calls of `epoll_ctl` in that run, 247 before |
+| `finish` | With 512 connections the loop read 82 % of the answers before the poller reported them |
+| `ack` | 8 TCP segments for a short connection instead of 10 |
+
+**Why the S7 share swings.** On the VPS the load generator runs out of CPU before
+the proxy does. A build of these ideas with counters ran S7 eight times. The last
+three runs also recorded the CPU use of the generator, which had two cores. The
+proxy had one.
+
+| Step | Generator, of 2 cores | Proxy, of 1 core |
+| --- | --- | --- |
+| Half of the load | 1.56 to 1.62 | 0.60 to 0.69 |
+| The load | 1.83 to 1.88 | 0.91 to 0.94 |
+| 1.5 times the load | 1.85 to 1.87 | 0.88 to 0.91 |
+| Twice the load | 1.81 to 1.91 | 0.76 to 0.91 |
+
+- In all eight runs the proxy used 0.89 and 0.91 of its core at twice the load when
+  the share was 1, and 0.48 to 0.82 when it was 0.45 to 0.93. It did not wait for
+  a CPU in the poor runs. It slept, because no work was there.
+- The generator starts a goroutine and a timer for each request that finds no free
+  connection. Its rate is a multiple of what the proxy itself can do, so a faster
+  proxy gives it more to do.
+- The lab called all eight runs invalid, because the generator was busy for 81 % to
+  88 % of its time. It takes the mean of the whole run, and more than half of that
+  is at half of the load. A run can pass and still lack CPU at twice the load.
+- This does not explain everything. The proxy also answered fewer requests for a
+  second of its CPU time in the poor runs. A time on the VPS is no evidence, so
+  the reason stays open.
+- Not shown for the laptop. There the CPU use of generator and proxy in each step
+  would settle it.
+
+We found nothing in the proxy to repair, so no own idea was spent on it.
+
+**`ack` repairs a fault that users can meet.** The race in the kernel that is
+described above also threatens our own connections to the upstream proxy. Without
+an ACK of its own the handshake ends with the first bytes, so the two can't meet
+on two CPUs. In the test without a proxy no connection of 2,319,106 was reset,
+against 20 of 1,824,130 in the next run with the ACK. A CONNECT straight to its
+target keeps the ACK, because there the server may have to speak first. The
+connections of clients to the proxy stay exposed. Only the clients could
+change that.

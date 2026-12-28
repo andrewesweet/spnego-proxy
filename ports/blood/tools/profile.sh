@@ -29,7 +29,8 @@ exec '$tmp/proxy' "\$@"
 END
 chmod +x "$tmp/counted"
 
-# A crowded loop takes another way, which S1max with its 64 connections misses.
+# With 512 connections the loop finds many more events in a round than with the
+# 64 of S1max.
 echo '{"name":"crowd","conns":512}' >"$tmp/crowd.json"
 
 had=0
