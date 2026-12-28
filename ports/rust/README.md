@@ -198,6 +198,14 @@ A request with both Transfer-Encoding
 and Content-Length gets 400. A terminal TRACE omits fields whose names indicate credentials
 or other sensitive content.
 
+Path and query go to the next server octet for octet, on both routes and in both forms of the
+target. The proxy does not decode, encode, resolve dot segments or merge slashes. An empty path
+becomes `/`, except for OPTIONS without a query: there it becomes `*` on the direct route and
+stays empty towards the upstream proxy. A lone percent sign, a printable character that RFC 3986
+does not allow and any octet above 0x7F are served, in UTF-8 or not. A target with `#`, a control
+character, a space or DEL gets 400. The authority must be ASCII. A terminal TRACE echoes the
+target as it arrived, without user information. No log line holds a path or query.
+
 User information in an absolute target, as in `http://user:password@host/`, is removed with
 its `@`, and the request is served as if it had been absent. It reaches no server, no TRACE
 echo and no log. An `Authorization` field passes unchanged and none is made from the target.

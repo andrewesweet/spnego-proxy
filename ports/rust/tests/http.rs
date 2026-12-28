@@ -157,6 +157,144 @@ fn user_information_is_removed_from_an_absolute_target_only() {
     }
 }
 
+/// What a client may put into path and query (HTTP-19), apart from `#`.
+fn target_octets() -> Vec<u8> {
+    let allowed = |b: &u8| matches!(b, 0x21..=0x7E | 0x80..=0xFF) && *b != b'#';
+    (0..=0xFF).filter(allowed).collect()
+}
+
+fn head_with(method: &str, target: &[u8]) -> Bytes {
+    let end = b" HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    [method.as_bytes(), b" ", target, end].concat().into()
+}
+
+/// The target of the request line in `head`.
+fn target_of(head: &[u8]) -> &[u8] {
+    let line = &head[..head.iter().position(|&b| b == b'\r').expect("a line")];
+    let mut spaces = (0..line.len()).filter(|&at| line[at] == b' ');
+    let (first, last) = (spaces.next().unwrap(), spaces.next().unwrap());
+    assert_eq!(spaces.next(), None);
+    &line[first + 1..last]
+}
+
+/// HTTP-19. Neither route changes an octet of path or query, and nor does the echo.
+#[test]
+fn path_and_query_keep_their_octets() {
+    let all = target_octets();
+    let mut rests: Vec<Vec<u8>> = all.iter().map(|&b| vec![b'/', b]).collect();
+    rests.extend(all.iter().map(|&b| vec![b'/', b'?', b]));
+    rests.push([b"/", &all[..], b"?", &all[..]].concat());
+    for rest in [
+        "/%",
+        "/a%?b%",
+        "/%zz%2f%2F%4a%4A%00%0d%0a%20",
+        "/a/./b/../../c/.",
+        "//a///b//?//",
+        "/?",
+        "/??",
+        "/x@y://u:p@b.test/",
+        "/\u{85}\u{a0}\u{2028}\u{3000}",
+    ] {
+        rests.push(rest.into());
+    }
+    for rest in &rests {
+        for start in ["", "http://a.test", "http://us%20er:pw@a.test"] {
+            for method in ["GET", "OPTIONS", "TRACE", "PROPFIND"] {
+                let sent = [start.as_bytes(), rest].concat();
+                let head = parse_request(&head_with(method, &sent))
+                    .unwrap_or_else(|e| panic!("{}: {e}", sent.escape_ascii()));
+                assert_eq!(target_of(&head.to_bytes(false)), rest);
+                let absolute = [b"http://a.test", &rest[..]].concat();
+                assert_eq!(target_of(&head.to_bytes(true)), absolute);
+                let clean = if start.is_empty() { rest } else { &absolute };
+                assert_eq!(target_of(&head.trace_echo()), clean);
+                assert_eq!(head.authority.as_str(), "a.test");
+            }
+        }
+    }
+    let query = [b"?", &all[..]].concat();
+    let sent = [b"http://a.test", &query[..]].concat();
+    let head = parse_request(&head_with("GET", &sent)).unwrap();
+    assert_eq!(
+        target_of(&head.to_bytes(false)),
+        [b"/", &query[..]].concat()
+    );
+}
+
+/// HTTP-19 opens path and query only. Whatever ends a line or a word, or cannot be seen, stays out
+/// of every part, and an octet above 0x7F stays out of all the others.
+#[test]
+fn octets_that_do_not_belong_in_a_request_line_are_refused() {
+    let refused = |head: &[u8]| {
+        let head = Bytes::copy_from_slice(head);
+        assert!(parse_request(&head).is_err(), "{}", head.escape_ascii());
+    };
+    let starts: [&[u8]; 6] = [
+        b"/",
+        b"/?",
+        b"/\xC3\xA9",
+        b"http://a.test/",
+        b"http://a.test",
+        b"",
+    ];
+    for octet in (0..=0x20).chain([0x7F, b'#']) {
+        for start in starts {
+            for end in [&b""[..], b"b", b"\xFF", b" HTTP/1.1"] {
+                refused(&head_with("GET", &[start, &[octet], end].concat()));
+            }
+        }
+    }
+    for octet in 0x80..=0xFF {
+        for (start, end) in [
+            ("", "/"),
+            ("", "*"),
+            ("*", ""),
+            ("h", "ttp://a.test/"),
+            ("http:", "//a.test/"),
+            ("http://", "/"),
+            ("http://a", ".test/"),
+            ("http://a.test", "/"),
+            ("http://a.test:80", "/"),
+            ("http://us", "er@a.test/"),
+        ] {
+            let target = [start.as_bytes(), &[octet], end.as_bytes()].concat();
+            refused(&head_with("GET", &target));
+            refused(&head_with("OPTIONS", &target));
+        }
+        refused(&head_with(
+            "CONNECT",
+            &[b"a.test", &[octet][..], b":443"].concat(),
+        ));
+        refused(&[b"GE", &[octet][..], b"T / HTTP/1.1\r\nHost: a.test\r\n\r\n"].concat());
+        refused(&[b"GET / HTTP/1.1", &[octet][..], b"\r\nHost: a.test\r\n\r\n"].concat());
+    }
+    for line in [
+        "",
+        " ",
+        "GET",
+        "GET ",
+        "GET /",
+        "GET / ",
+        " / HTTP/1.1",
+        "GET  HTTP/1.1",
+        "GET\t/ HTTP/1.1",
+        "GET / HTTP/1.1 ",
+        "GET / HTTP/1.10",
+        "GET / HTTP/1.2",
+        "GET / HTTP/1.",
+        "GET / http/1.1",
+        "GET /  HTTP/1.1",
+        "GET /\tHTTP/1.1",
+        "G(T / HTTP/1.1",
+        "GET / HTTP/1.1\rX",
+        "GET / HTTP/1.1\r",
+    ] {
+        refused(format!("{line}\r\nHost: a.test\r\n\r\n").as_bytes());
+    }
+    // Any two octets in place of the line end.
+    refused(b"GET / HTTP/1.1XYHost: a.test\r\n\r\n");
+}
+
 /// HTTP-17. Every head has 1 MiB, and what follows it does not count.
 #[tokio::test]
 async fn a_response_head_may_have_a_mebibyte() {

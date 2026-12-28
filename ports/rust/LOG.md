@@ -589,3 +589,63 @@ The gate ran on `b098de3`. All 587 cases passed, and so did all 242 wire demands
 failed and 0 without a check. FEAT-AUTH-10 needs macOS and FEAT-RULE-67 does not apply. With
 `-known none`, seeds 5309 and 77123 each gave 314 accepted tunnel and 116 accepted breaker
 scenarios, with none rejected or undecided. The toolchain, format, lint and test checks passed.
+
+### Contract v2.3.6, 27 December 2026
+
+The start was `2e3bdcd`, with 7 of the 40 cases for HTTP-19 failed. This was no optimisation round.
+Two checks refused an octet above 0x7F: httparse gives the target as UTF-8 text, and the proxy asked
+for visible ASCII after that. The target is now a slice of the received head from the request line
+to the next server.
+
+- **Request line.** httparse has no setting for this. The proxy takes `method SP target SP version
+  CRLF` apart itself, in 40 lines, and httparse still parses the fields. The log uses the same
+  error texts as before.
+- **What stays refused.** Control characters, space and DEL anywhere in the line, and an octet above
+  0x7F in the method, the scheme, user information, the authority or a CONNECT target. A target
+  with `#` still gets 400. HTTP-19 leaves that choice, and the clients in its trial that were tried
+  with a fragment sent none.
+- **Log lines.** None holds a path or query, so none had to change. A test reads the TRACE echo as
+  octets.
+- **Other design.** Hand httparse a copy of the line with the high octets replaced, then take the
+  target from the original. That copies every such head and has two views of one line.
+
+A throwaway program gave 60 million mutated heads to the old and the new parser. The new one refused
+nothing that the old one took, and both wrote the same bytes to either route and to the echo. It
+took 215,385 heads that the old one refused. Each has an octet above 0x7F in path or query and
+passes the old parser once those octets are letters.
+
+The parser itself now refuses an empty line before the request line. The reader has always removed
+those, so nothing changes on the wire.
+
+The review by Astra found no fault in the parser and one weak fuzz assertion, which let a path cut
+at its start pass. It now compares the whole path and query. Astra did not assess request
+smuggling, so that rests on the comparison above and on my own reading. A first fuzz run from an
+empty corpus never got past the parser and proved nothing. Started from seven valid heads, the
+target ran 42 million times without a crash. Of the 3,386 inputs it kept, 517 are complete heads
+with an octet above 0x7F in path or query.
+
+Ten planted faults, each caught by the port's tests:
+
+| Fault | Caught by |
+| --- | --- |
+| Refuse octets above 0x7F, or what is not UTF-8 | `path_and_query_keep_their_octets`, `path_and_query_arrive_octet_for_octet` |
+| Replace what is not UTF-8 towards the target, the upstream proxy or in the echo | the same two |
+| Admit DEL, control characters, or any octet in the method | `octets_that_do_not_belong_in_a_request_line_are_refused` |
+| Admit any two octets as the end of the line | the same. The first version of the test missed it. |
+| Cut the target at `#` | the same, and `heads_that_two_parsers_could_read_differently_are_refused` |
+
+The cost is +98 −54 source lines, +198 −1 test lines and +19 −1 in the fuzz target. Reading, the
+change and its tests took 5 minutes from the merge to the first commit. The repairs after the review
+and the planted faults took about 5 more. Waiting for the machine is not counted. No `unsafe`,
+FFI, C or dependency was added.
+
+**Hot path.** 2 million parses of one ordinary head took 0.70 to 0.88 s before and 0.68 to 0.75 s
+after, in two runs each beside other work. That shows no slowdown and proves no gain. No
+race was run. An open tunnel keeps nothing new.
+
+Conform ran on `bcb6f54` with the development and the release build, the latter with all 627
+cases passed. The later commits change tests and texts only. All 243 wire demands passed and none
+were unmeasured. Native had 0 failed and 0 without a check. FEAT-AUTH-10 needs macOS and
+FEAT-RULE-67 does not apply. With `-known none`, seeds 6151 and 90217 each gave 314 accepted
+tunnel and 116 accepted breaker scenarios, with none rejected or undecided. The toolchain, format,
+lint and test checks passed.
