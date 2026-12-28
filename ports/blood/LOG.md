@@ -718,3 +718,36 @@ word. The cause was narrower. That happened only if the file name in `BLOOD_CC`
 did not begin with `clang`. Version 0.0.25 refuses such a name with an error.
 With `BLOOD_CC=clang-20` the profile counts, and the binary is the same to the
 last byte as without the variable.
+
+**The reset of single tunnels with the LAN delay comes from the kernel.** Three of
+260,000 tunnels with `-rtt 500us` ended with a reset before the upstream had
+counted them. No change of the proxy can prevent that.
+
+| Run on the VPS, Linux 6.8, delay as in the lab | Connections | Resets |
+| --- | --- | --- |
+| Blood, S2 pattern, 2,000 tunnels a second | 600,000 | 0 |
+| A plain C listener, no proxy, 64 clients that write at once | 917,543 | 12 |
+| The same, but the client writes 1 ms after the handshake | 318,901 | 0 |
+| The same without a delay | 1,560,649 | 0 |
+
+The delay holds the last ACK of the handshake and the first data segment back,
+and lets go of both together. Two CPUs can then handle them at the same time.
+One replaces the half-open socket in the kernel's table, and the other looks
+there in just that moment, finds neither socket, and answers with a RST.
+Kernel developers describe this race in [a patch of 2023][ehash-2023] and
+[a series of 2025][ehash-2025]. The rate fits: 12 in 917,543 is one in 76,000,
+and three in 260,000 is one in 87,000. The listener accepts such a connection
+and reads the reset, which is why the proxy closes it without an answer. That
+Go and Rust saw none is chance: if all three share the rate, all three resets
+fall on one given port once in 27 times. A trace of 1,500 tunnels showed no
+descriptor closed twice and no close of a client before its FIN.
+
+[ehash-2023]: https://lore.kernel.org/netdev/20230112065336.41034-1-kerneljasonxing@gmail.com/
+[ehash-2025]: https://lists.openwall.net/netdev/2025/10/14/26
+
+**The clocks of the brief.** Both faults now have a test. A cut that comes after
+the loop has looked at the clock, and before it sleeps, still ends the tunnel. A
+setup whose limit is earlier than all others, and that arrives while the loop
+sleeps, gets its 504 at its own limit, even if the agreement comes in the same
+turn. Each test fails without the line that it guards. One loop owns a
+connection, so no deadline of a copy can be set by another thread.
