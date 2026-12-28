@@ -4,7 +4,8 @@
 prompt  FEAT-AUTH-5: the password typed at a terminal is not echoed, and it logs in.
 password  BREAKER-3 and 10: a hung password file cannot strand clients or shutdown.
 agreement  TUNNEL-12, 15 and 16: a blocked or slowly draining 2xx head.
-tunnel  FEAT-TUNNEL-3: strace checks TCP keep-alive and counts the writes and timed waits of a 1 MiB transfer.
+tunnel  FEAT-TUNNEL-3: the kernel shows TCP keep-alive on both ends. strace counts the writes and
+        timed waits of a 1 MiB transfer.
 tls13   FEAT-TUNNEL-2.native: a TLS 1.3 upstream passes a half-close as close_notify,
         keeps the reverse direction open for the reply, and enforces the idle timeout.
 """
@@ -483,7 +484,7 @@ def tunnel(tmp, idle, keepalive):
     t = threading.Thread(target=sink, daemon=True)
     t.start()
     port = free_port()
-    p = subprocess.Popen(["strace", "-f", "-qq", "-e", "trace=/write|send|epoll_p?wait|timer|alarm|setsockopt", "-o", trace,
+    p = subprocess.Popen(["strace", "-f", "-qq", "-e", "trace=/write|send|epoll_p?wait|timer|alarm", "-o", trace,
                           binary, "-addr", f"127.0.0.1:{port}", "-proxy", "127.0.0.1:1", "-user", "a", "-realm", "X",
                           "-config", tmp + "/krb5.conf", "-password-file", secret, "-noproxy", "*",
                           "-connect-ports", "*", "-idle-timeout", idle, "-keepalive", keepalive],
@@ -493,10 +494,13 @@ def tunnel(tmp, idle, keepalive):
         s = connect(port, f"127.0.0.1:{ls.getsockname()[1]}")
         with open(trace) as f:
             setup = f.readlines()
-        # Both sockets start with keep-alive off. Count distinct descriptors
-        # so that setting one end twice cannot stand in for setting both.
-        enabled = set(re.findall(r"setsockopt\((\d+), SOL_SOCKET, SO_KEEPALIVE, \[1\]", "".join(setup)))
-        assert len(enabled) == (0 if keepalive == "0" else 2), (keepalive, enabled)
+        # The client's socket inherits keep-alive from the listener, so ask the
+        # kernel and not strace. Timer 2 is the keep-alive timer.
+        ends = {(port, None), (None, ls.getsockname()[1])}
+        armed = {end for end in ends for x in open("/proc/net/tcp").readlines()[1:]
+                 if (f := x.split())[3] == "01" and f[5].startswith("02:")
+                 and end in ((int(f[1][-4:], 16), None), (None, int(f[2][-4:], 16)))}
+        assert armed == (set() if keepalive == "0" else ends), (keepalive, armed)
         payload = os.urandom(MIB)
         s.sendall(payload)
         s.shutdown(socket.SHUT_WR)

@@ -62,6 +62,7 @@ fn run(opts: Options)
     }
     errdefer std.sys.Net.close_quiet(move listener)
     let config = build_config(opts)?
+    prepare_listener(listener, config.keepalive)
     // OpenSSL and splice(2) raise SIGPIPE when they write to a connection that is gone.
     let _ = Sockets.on_signal(SIGPIPE, SIG_IGN)
     // Threads inherit the blocked signals, so this comes before the first fork.

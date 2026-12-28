@@ -33,7 +33,7 @@ pub shareable extern service Sockets {
     fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read";
     fn peek(fd: i32, mut into: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
     fn on_signal(signal: i32, action: u64) -> u64 = "signal";
-    fn peer(fd: i32, @ptr mut addr: [u8], mut len: AddrLen) -> i32 = "getpeername";
+    fn accept(fd: i32, @ptr mut addr: [u8], mut len: AddrLen, flags: i32) -> i32 fails { std.os.Errno } = "accept4";
 }
 
 const SIGPIPE: i32 = 13
@@ -42,17 +42,21 @@ const SOL_SOCKET: i32 = 1
 const SO_KEEPALIVE: i32 = 9
 const SO_LINGER: i32 = 13
 const IPPROTO_TCP: i32 = 6
+const TCP_NODELAY: i32 = 1
 const TCP_KEEPIDLE: i32 = 4
 const TCP_KEEPINTVL: i32 = 5
 
 /// O_NONBLOCK with O_CLOEXEC.
 const PIPE_FLAGS: i32 = 0o4000 | 0o2000000
 const F_SETPIPE_SZ: i32 = 1031
+/// SOCK_NONBLOCK with SOCK_CLOEXEC.
+const ACCEPT_FLAGS: i32 = 0o4000 | 0o2000000
 /// SPLICE_F_MOVE with SPLICE_F_NONBLOCK.
 const SPLICE_FLAGS: u32 = 3
 /// MSG_PEEK with MSG_DONTWAIT.
 const PEEK_FLAGS: i32 = 0x02 | 0x40
 const EPERM: i32 = 1
+const EINTR: i32 = 4
 const EAGAIN: i32 = 11
 const ENOMEM: i32 = 12
 const EACCES: i32 = 13
@@ -114,7 +118,7 @@ struct Backoff {
 
 @derive(Copy)
 enum Accepted {
-    Client { fd: i32 }
+    Client { fd: i32, peer: std.sys.SocketAddr }
     /// Another loop was faster.
     Nobody
     Wait { until: u64 }
@@ -122,17 +126,18 @@ enum Accepted {
     Failed { kind: std.sys.IoKind, delay: u64 }
 }
 
-fn Backoff.accept(mut b: Backoff, listener: i32, now: u64) -> Accepted needs { std.sys.Net } {
+fn Backoff.accept(mut b: Backoff, listener: i32, now: u64) -> Accepted needs { Sockets } {
     if b.retry_at > now { return .Wait(b.retry_at) }
-    let f = std.os.from_raw(listener)
-    let accepted = try std.sys.Net.accept_nonblocking(f)
-    let _ = std.os.into_raw(move f)
-    match move accepted {
+    let addr = std.bytes.Bytes.zeroed(128)
+    let len = AddrLen { value: 128 }
+    match try Sockets.accept(listener, mut addr.slice_mut(0, 128), mut len, ACCEPT_FLAGS) {
         .Ok(fd) => {
             b.delay = 0
-            .Client(std.os.into_raw(move fd))
+            .Client { fd, peer: peer_address(addr.view_of()) }
         },
-        .Err(e) => {
+        .Err(errno) => {
+            if errno.code == EINTR { return .Nobody }
+            let e = std.sys.io_of(errno.code, "")
             if e.kind is .WouldBlock { return .Nobody }
             b.delay = if b.delay == 0 { RETRY_FIRST } else { std.num.min(b.delay * 2, SECOND) }
             b.retry_at = now + b.delay
@@ -693,7 +698,7 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
         if took { l.give_back(hub) } else { hub.free_extra() }
     }
     match outcome {
-        .Client(fd) => l.admit(hub, fd, now, !took),
+        .Client { fd, peer } => l.admit(hub, fd, peer, now, !took),
         .Nobody => (),
         .Wait(until) => l.pause_accepting(hub, until),
         .Failed { kind, delay } => {
@@ -750,9 +755,8 @@ fn Lane.promote(mut l: Lane, hub: Hub, i: u64, now: u64) -> bool {
     true
 }
 
-fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, now: u64, above: bool)
+fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, peer: std.sys.SocketAddr, now: u64, above: bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
-    let peer = peer_of(fd)
     let ip = peer.ip()
     let session = Session.new(fd, l.next_serial(), peer.text(), ip.text(), now)
     Log.event(.Debug, "new client", [attr("client_addr", peer.text())])
@@ -775,6 +779,8 @@ fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, now: u64, above: bool)
         },
     }
     if l.slots[i].session.phase is .Queue { let _ = l.promote(hub, i, now) }
+    // The first request mostly follows at once, so look before the first wait.
+    if l.slots[i].session.reads_client() { let _ = l.read_client(i) }
     l.serve(hub, i, now)
 }
 
@@ -800,7 +806,7 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
         if ev.error && l.slots[i].session.phase is .Tunnel { l.slots[i].session.server.broken = true }
         if can_read { l.slots[i].session.server.nagged = !l.slots[i].session.reads_server() }
         if l.slots[i].session.phase is .Dial {
-            l.connected(hub, i, now)
+            l.connected(hub, i, ev.writable && !ev.error && !ev.hangup, now)
         } else if (can_read || l.slots[i].session.server.read_waits == WRITE) && l.slots[i].session.reads_server() && l.read_server(i) {
             l.slots[i].session.progress(now)
         }
@@ -1123,10 +1129,17 @@ fn Lane.connect_next(mut l: Lane, hub: Hub, i: u64, now: u64)
 }
 
 /// The socket that was connecting is writable, or has failed, or TLS can go on.
-fn Lane.connected(mut l: Lane, hub: Hub, i: u64, now: u64)
+/// `well` means that epoll reports a writable socket without an error, which
+/// answers what connect_finish would ask.
+fn Lane.connected(mut l: Lane, hub: Hub, i: u64, well: bool, now: u64)
     needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
     if l.slots[i].session.server.tls != 0 {
         l.shake(hub, i, now)
+        return
+    }
+    if well {
+        set_nodelay(l.slots[i].session.server.fd)
+        l.tcp_open(hub, i, now)
         return
     }
     let f = std.os.from_raw(l.slots[i].session.server.fd)
@@ -1179,10 +1192,7 @@ fn Lane.attempt_failed(mut l: Lane, hub: Hub, i: u64, reply: Reply, why: str, no
 }
 
 fn Lane.server_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Random, Sockets, OpenSsl, Log } {
-    if hub.config.keepalive > 0 {
-        set_keepalive(l.slots[i].session.client.fd, hub.config.keepalive)
-        set_keepalive(l.slots[i].session.server.fd, hub.config.keepalive)
-    }
+    if hub.config.keepalive > 0 { set_keepalive(l.slots[i].session.server.fd, hub.config.keepalive) }
     l.slots[i].dialing = []
     l.slots[i].session.server_ready(hub.config, now)
 }
@@ -1209,10 +1219,14 @@ fn Wire.wanted(w: Wire, asked: u8) -> u8 {
 priv fn watch_wire(mut p: std.sys.Poller, slot: u64, mut w: Wire, read: bool, connecting: bool) needs { std.sys.Poll, Log } {
     if !w.is_open() { return }
     let want = w.wanted((if read { READ } else { 0 }) | (if connecting { WRITE } else { 0 }))
+    // A client whose request came with the connection was never waited for. Its
+    // reset still has to be seen, so it starts like every other client.
+    if want == 0 && w.watched == 0 { want = READ }
     if want == w.watched { return }
     // Most peers stay silent until they have their answer. So reading is only
     // given up once bytes have come too early, which saves two calls a request.
-    if want & READ != 0 { w.nagged = false } else if w.watched == want | READ && !w.nagged && w.tls == 0 { return }
+    // The end of a stream would be reported again on every wait.
+    if want & READ != 0 { w.nagged = false } else if w.watched == want | READ && !w.nagged && !w.eof && w.tls == 0 { return }
     // With ordinary input paused, keep edge-triggered error reports.
     if want == 0 { want = ERRORS }
     if want == w.watched { return }
@@ -1417,13 +1431,20 @@ fn set_keepalive(fd: i32, period: u64) needs { Sockets } {
     let _ = Sockets.set_int(fd, IPPROTO_TCP, TCP_KEEPINTVL, seconds, 4)
 }
 
+fn set_nodelay(fd: i32) needs { Sockets } {
+    let _ = Sockets.set_int(fd, IPPROTO_TCP, TCP_NODELAY, IntOption { value: 1 }, 4)
+}
+
+/// What every client connection needs. Linux copies these options from the
+/// listener, which saves a call for each of them.
+pub fn prepare_listener(listener: std.os.Fd, keepalive: u64) needs { Sockets } {
+    let fd = listener.borrow().raw_fd()
+    set_nodelay(fd)
+    if keepalive > 0 { set_keepalive(fd, keepalive) }
+}
+
 /// The address of the client. An IPv4 client of an IPv6 socket is shown as IPv4.
-fn peer_of(fd: i32) -> std.sys.SocketAddr needs { Sockets } {
-    let raw = std.bytes.Bytes.zeroed(128)
-    let len = AddrLen { value: 128 }
-    let rc = Sockets.peer(fd, mut raw.slice_mut(0, 128), mut len)
-    if rc != 0 { return std.sys.SocketAddr.unspecified(0) }
-    let b = raw.view_of()
+fn peer_address(b: [u8]) -> std.sys.SocketAddr {
     let port = std.bytes.load_u16_be(b, 2)
     if std.bytes.load_u16_le(b, 0) == 2 {
         return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(b, 4)), port)
