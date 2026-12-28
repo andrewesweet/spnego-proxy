@@ -42,7 +42,10 @@ var scenarioMetrics = map[string][]string{
 // /block and /bulk, and S4 for a tunnel to bulk:443, which returns pieces of up
 // to 64 KiB. Both helpers take up to 256 KiB with one read. S4 moves 32 GiB
 // each way in place of 8, and its helpers have CPUs of their own.
-var scenarioVersions = map[string]int{"S3": 2, "S4": 2}
+//
+// Version 2 of S2 opens its connections without a separate ACK, counts a failed tunnel
+// with the time limit, and with a delay it can excuse a reset by the kernel.
+var scenarioVersions = map[string]int{"S2": 2, "S3": 2, "S4": 2}
 
 // diagnosticMetrics are shown beside scenarioMetrics and never win.
 var diagnosticMetrics = map[string][]string{
@@ -444,12 +447,13 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 		winInfo.SamplerCPU, winInfo.SamplerWall = r.win.totalCPU()
 	}
 	var comparison *stats.Comparison
+	all := &pool{rows: allRows, opts: opts}
 	if !opts.Unlocked {
-		if comparison, err = (&pool{rows: allRows, opts: opts}).compare(); err != nil {
+		if comparison, err = all.compare(); err != nil {
 			return nil, err
 		}
 	}
-	md := renderReport(opts, root, revision, versions, rates, capacities, allTrials, allRows, comparison, winInfo)
+	md := renderReport(opts, root, revision, versions, rates, capacities, allTrials, allRows, comparison, winInfo, all.renderFailures())
 	if err := os.WriteFile(reportPath, []byte(md), 0o644); err != nil {
 		return nil, err
 	}

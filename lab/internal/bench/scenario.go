@@ -2,6 +2,7 @@ package bench
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"syscall"
 	"time"
@@ -130,7 +131,7 @@ func validateGenerator(row *Row, gen *load.Result) {
 		invalidate(row, "missing generator result")
 		return
 	}
-	if gen.Errors.Total() != 0 {
+	if gen.Errors.Total() != row.Excused {
 		invalidate(row, fmt.Sprintf("generator errors=%d", gen.Errors.Total()))
 	}
 	if gen.Missed != 0 {
@@ -240,7 +241,20 @@ func (r *runner) runS2(ctx context.Context, c Contestant, budget int, mask strin
 		GCPercent:   -1,
 	}
 	r.opts.Workload.apply(&cfg)
+	var resets []int64
+	var watch *resetWatch
+	watchErr := errors.New("only a run with -rtt records packets")
+	if r.opts.RTT > 0 {
+		var err error
+		if watch, err = watchResets(r.up.addr); err != nil {
+			invalidate(&row, err.Error())
+			return row
+		}
+	}
 	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20})
+	if watch != nil {
+		resets, row.KernelResets, watchErr = watch.finish()
+	}
 	if m == nil || m.gen == nil {
 		if err != nil {
 			invalidate(&row, "measure: "+err.Error())
@@ -256,6 +270,7 @@ func (r *runner) runS2(ctx context.Context, c Contestant, budget int, mask strin
 		invalidate(&row, "loadgen: "+err.Error())
 	}
 	gen := m.gen
+	applyResets(&row, gen, resets, watchErr)
 	validateGenerator(&row, gen)
 	row.Scheduled = gen.Scheduled
 	row.Missed = gen.Missed
@@ -265,13 +280,14 @@ func (r *runner) runS2(ctx context.Context, c Contestant, budget int, mask strin
 	upConn := m.upAfter.Connects - m.upBefore.Connects
 	row.UpstreamCount = upReq
 	row.GeneratorCount = gen.Success
-	if upReq != gen.Success {
+	// The upstream may or may not have read the request before the reset.
+	if upReq < gen.Success || upReq > gen.Success+row.Excused {
 		invalidate(&row, fmt.Sprintf("upstream requests %d != generator success %d", upReq, gen.Success))
 	}
-	if upConn != gen.Success {
-		invalidate(&row, fmt.Sprintf("upstream CONNECTs %d != generator success %d", upConn, gen.Success))
+	if upConn != upReq {
+		invalidate(&row, fmt.Sprintf("upstream CONNECTs %d != its requests %d", upConn, upReq))
 	}
-	if gen.Success != gen.Scheduled {
+	if gen.Success+row.Excused != gen.Scheduled {
 		invalidate(&row, fmt.Sprintf("success %d != scheduled %d", gen.Success, gen.Scheduled))
 	}
 	if row.Violations != 0 {

@@ -27,6 +27,24 @@ func fillPayload(dst []byte, seed uint64) {
 	}
 }
 
+// LostTunnel is a tunnel that the proxy refused with a 502 and the error
+// connection_terminated: it says that it lost its connection to the upstream.
+// Both times are Unix nanoseconds.
+type LostTunnel struct {
+	Start int64 `json:"start_unix_nano"`
+	End   int64 `json:"end_unix_nano"`
+}
+
+// maxLostTunnels bounds the list. A run with so many counts for nothing anyway.
+const maxLostTunnels = 100
+
+// failTunnel counts a failed tunnel. It enters the latencies with the time limit, so
+// that no proxy looks faster for it.
+func (st *workerStat) failTunnel(kind string, limit time.Duration) {
+	st.Errors.add(kind)
+	st.Hist.Add(limit)
+}
+
 func s2Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan slot, started, completed *atomic.Int64, st *workerStat, readyDone func()) {
 	wbuf := make([]byte, 0, 256)
 	probe := make([]byte, cfg.BodySize)
@@ -39,9 +57,10 @@ func s2Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 			break
 		}
 		started.Add(1)
-		conn, err := dialTCP(ctx, cfg.Target, cfg.Timeout)
+		began := time.Now()
+		conn, err := dialWithoutACK(ctx, cfg.Target, cfg.Timeout)
 		if err != nil {
-			st.Errors.add(errorKind(err, "connect"))
+			st.failTunnel(errorKind(err, "connect"), cfg.Timeout)
 			completed.Add(1)
 			continue
 		}
@@ -51,15 +70,18 @@ func s2Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 
 		req := buildConnectRequest(wbuf, cfg.ConnectHost)
 		if err := writeAll(conn, req); err != nil {
-			st.Errors.add(errorKind(err, "write"))
+			st.failTunnel(errorKind(err, "write"), cfg.Timeout)
 			cs.remove(conn)
 			_ = conn.Close()
 			completed.Add(1)
 			continue
 		}
-		_, kind, _ := readHeaderOnly(cr)
+		meta, kind, _ := readHeaderOnly(cr)
 		if kind != "" {
-			st.Errors.add(kind)
+			st.failTunnel(kind, cfg.Timeout)
+			if meta.Status == 502 && meta.Terminated && len(st.Lost) < maxLostTunnels {
+				st.Lost = append(st.Lost, LostTunnel{began.UnixNano(), time.Now().UnixNano()})
+			}
 			cs.remove(conn)
 			_ = conn.Close()
 			completed.Add(1)
@@ -68,7 +90,7 @@ func s2Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 
 		fillPayload(probe, seedFor(cfg.Seed, task.seq)^uint64(id+1))
 		if err := writeAll(conn, probe); err != nil {
-			st.Errors.add(errorKind(err, "write"))
+			st.failTunnel(errorKind(err, "write"), cfg.Timeout)
 			cs.remove(conn)
 			_ = conn.Close()
 			completed.Add(1)
@@ -97,17 +119,17 @@ func s2Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		cs.remove(conn)
 		_ = conn.Close()
 		if readErr != nil {
-			st.Errors.add(readKind)
+			st.failTunnel(readKind, cfg.Timeout)
 			completed.Add(1)
 			continue
 		}
 		if got != len(echo) {
-			st.Errors.add("short_body")
+			st.failTunnel("short_body", cfg.Timeout)
 			completed.Add(1)
 			continue
 		}
 		if !bytes.Equal(echo, probe) {
-			st.Errors.add("bad_hash")
+			st.failTunnel("bad_hash", cfg.Timeout)
 			completed.Add(1)
 			continue
 		}

@@ -2,11 +2,13 @@ package load
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"runtime"
 	"runtime/debug"
@@ -181,6 +183,7 @@ func (s *s1Server) handle(conn net.Conn) {
 }
 
 type echoOpts struct {
+	refuse         string // the whole answer to every CONNECT
 	statusBad      bool
 	corrupt        bool
 	closeAfterOpen time.Duration
@@ -232,6 +235,10 @@ func (s *echoServer) handle(conn net.Conn) {
 		if h == "\r\n" || h == "\n" {
 			break
 		}
+	}
+	if s.opts.refuse != "" {
+		_, _ = io.WriteString(conn, s.opts.refuse)
+		return
 	}
 	if s.opts.statusBad {
 		_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
@@ -463,6 +470,43 @@ func TestS2ConnectEcho(t *testing.T) {
 	}
 	if res.Success != 0 || res.Errors.BadHash != res.Scheduled {
 		t.Errorf("S2 corrupt echo: success=%d errors=%+v scheduled=%d", res.Success, res.Errors, res.Scheduled)
+	}
+}
+
+// Only a 502 that names the lost connection can be the kernel's doing, and every
+// failed tunnel counts with the time limit.
+func TestS2FailedTunnels(t *testing.T) {
+	for name, tc := range map[string]struct {
+		answer string
+		lost   bool
+	}{
+		"lost upstream":  {"HTTP/1.1 502 Bad Gateway\r\nProxy-Status: spnego-proxy; error=connection_terminated; details=\"x\"\r\nContent-Length: 0\r\n\r\n", true},
+		"refused":        {"HTTP/1.1 502 Bad Gateway\r\nProxy-Status: spnego-proxy; error=connection_refused\r\nContent-Length: 0\r\n\r\n", false},
+		"in the details": {"HTTP/1.1 502 Bad Gateway\r\nProxy-Status: spnego-proxy; error=dns_error; details=\"error=connection_terminated\"\r\n\r\n", false},
+		"no reason":      {"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n", false},
+		"another status": {"HTTP/1.1 504 Gateway Timeout\r\nProxy-Status: spnego-proxy; error=connection_terminated\r\nContent-Length: 0\r\n\r\n", false},
+		"nothing":        {"", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := startEchoServer(t, echoOpts{refuse: cmp.Or(tc.answer, "\r\n\r\n")})
+			cfg := baseConfig(ModeS2, srv.addr())
+			cfg.Rate, cfg.Duration, cfg.Workers, cfg.Timeout = 100, 100*time.Millisecond, 4, 3*time.Second
+			res, err := Run(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Scheduled == 0 || res.Errors.Total() != res.Scheduled || (int64(len(res.LostTunnels)) == res.Scheduled) != tc.lost || !tc.lost && len(res.LostTunnels) > 0 {
+				t.Errorf("scheduled %d, errors %+v, lost %v", res.Scheduled, res.Errors, res.LostTunnels)
+			}
+			for _, l := range res.LostTunnels {
+				if l.Start < res.StartUnixNano || l.End <= l.Start {
+					t.Errorf("lost from %d to %d, and the run began at %d", l.Start, l.End, res.StartUnixNano)
+				}
+			}
+			if res.Latency.Count != res.Scheduled || math.Abs(res.Latency.P50Ms-3000) > 30 {
+				t.Errorf("latencies %+v, want the time limit for each of %d", res.Latency, res.Scheduled)
+			}
+		})
 	}
 }
 
