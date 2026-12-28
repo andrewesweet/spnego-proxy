@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -484,10 +485,10 @@ func (l *tunnelLoop) clocks() {
 			if t == nil {
 				continue
 			}
-			for _, ctx := range forced {
-				if t.force == ctx || t.loop.setup.waitsUnder(ctx) {
-					cut = append(cut, t)
-				}
+			if slices.ContainsFunc(forced, func(ctx context.Context) bool {
+				return t.force == ctx || t.loop.setup.waitsUnder(ctx)
+			}) {
+				cut = append(cut, t)
 			}
 		}
 	}

@@ -10,7 +10,7 @@ import (
 type begunSetup struct {
 	start   time.Time // of the whole set-up
 	grant   tokenGrant
-	dialing time.Time // when the dial began
+	dialing time.Time // when the dial began, or zero if there is only the token
 	dialErr error
 	peer    net.Conn  // nil if there was no connection
 	sent    bool      // the request went to peer, or sendErr says why not

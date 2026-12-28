@@ -93,6 +93,12 @@ func (l *tunnelLoop) joinClient(ctx context.Context, client *loopSocket, cfg *Co
 // readRequest takes the first request of a client.
 func (l *tunnelLoop) readRequest(t *tunnel) {
 	u, client := t.loop.setup, t.halves[0].src.(*loopSocket)
+	if u.over(time.Now()) {
+		// What is there now came too late or was found too late. The general
+		// path has the same limit and does not read it either.
+		l.handBack(t)
+		return
+	}
 	got, errno := l.readOnce(client.fd)
 	switch {
 	case errno == syscall.EAGAIN:
@@ -106,9 +112,13 @@ func (l *tunnelLoop) readRequest(t *tunnel) {
 		l.abandon(t)
 		return
 	}
+	if u.ctx.Err() != nil {
+		l.abandon(t) // the shutdown began before this request
+		return
+	}
 	t.halves[0].readable = len(got) == len(*l.buf) || t.halves[0].ending
 	head := headEnd(got)
-	if !isConnectHead(got[:head]) || u.over(time.Now()) || !rewriteRequest(u.cfg, got[:head], &u.fast) {
+	if !isConnectHead(got[:head]) || !rewriteRequest(u.cfg, got[:head], &u.fast) {
 		u.early = bytes.Clone(got)
 		l.handBack(t)
 		return
@@ -133,13 +143,22 @@ func (l *tunnelLoop) readOnce(fd int) ([]byte, syscall.Errno) {
 }
 
 // beginSetup sends the client's CONNECT to the upstream proxy. If it reports
-// false, nothing has happened.
+// false, nothing has happened. If the set-up goes no further than the token,
+// u.dialing stays zero, and the general path goes on from there.
 func (l *tunnelLoop) beginSetup(t *tunnel) bool {
 	u := t.loop.setup
 	upstream, _ := plainUpstream(u.cfg)
 	grant, ok := readyGrant(u.cfg.Provider)
 	if !ok {
 		return false
+	}
+	u.grant = grant
+	if limit := u.cfg.TunnelSetupTimeout; limit > 0 {
+		u.limit = u.start.Add(limit)
+		if !time.Now().Before(u.limit) {
+			l.handBack(t)
+			return true
+		}
 	}
 	socket, err := newLoopSocket(upstream, u.cfg.KeepAlive)
 	if err != nil {
@@ -155,10 +174,7 @@ func (l *tunnelLoop) beginSetup(t *tunnel) bool {
 		}
 		t.group = group
 	}
-	u.grant, u.socket, u.dialing = grant, socket, time.Now()
-	if limit := u.cfg.TunnelSetupTimeout; limit > 0 {
-		u.limit = u.start.Add(limit)
-	}
+	u.socket, u.dialing = socket, time.Now()
 	t.target, t.upstream = connectTarget(*u.fast.out), u.cfg.Upstream
 	t.halves[1].src, t.halves[0].dst, t.loop.fds[1] = socket, socket, socket.number()
 	u.dial(upstream)
@@ -167,7 +183,17 @@ func (l *tunnelLoop) beginSetup(t *tunnel) bool {
 		events |= syscall.EPOLLOUT
 		t.halves[0].wantsRoom = true
 	}
-	if u.failed() || l.control(syscall.EPOLL_CTL_ADD, t, 1, events) != nil {
+	if u.failed() {
+		l.handBack(t)
+		return true
+	}
+	if l.control(syscall.EPOLL_CTL_ADD, t, 1, events) != nil {
+		if !u.sent {
+			// The proxy may have a part of the request. The general path sends
+			// all of it, so it needs a new connection.
+			_ = socket.Close()
+			u.socket, u.dialing = nil, time.Time{}
+		}
 		l.handBack(t)
 		return true
 	}
@@ -178,10 +204,10 @@ func (l *tunnelLoop) beginSetup(t *tunnel) bool {
 // dial connects to the proxy and sends the request. On one machine both are done
 // at once.
 func (u *loopSetup) dial(to netip.AddrPort) {
+	u.by = u.limit // and no more the limit for the request
 	if limit := upstreamDialLimit(u.cfg); limit > 0 {
-		u.by = u.dialing.Add(limit)
+		u.by = earlier(u.dialing.Add(limit), u.limit)
 	}
-	u.by = earlier(u.by, u.limit)
 	u.out = authorizeHead(u.fast.out, u.grant.token)
 	u.connecting = true
 	if errno := socketConnect(u.socket.fd, to); errno != 0 && errno != syscall.EINPROGRESS {
@@ -241,7 +267,10 @@ func (l *tunnelLoop) setUp(t *tunnel, side int, events uint32) {
 	u := t.loop.setup
 	if !u.hasRequest() {
 		l.readRequest(t)
-		return
+		if t.loop.left {
+			return
+		}
+		// The same event can say that the client has gone. It does not come again.
 	}
 	if side == 0 {
 		// A client that has ended its sending can still wait for a download.
@@ -252,6 +281,10 @@ func (l *tunnelLoop) setUp(t *tunnel, side int, events uint32) {
 	}
 	if !u.sent {
 		if events&(syscall.EPOLLOUT|epollGone) == 0 {
+			return
+		}
+		if u.over(time.Now()) {
+			l.expireOne(t)
 			return
 		}
 		u.send()
@@ -384,6 +417,9 @@ func (u *loopSetup) releasePeer() {
 	if !u.sent {
 		restoreHead(u.fast.out)
 	}
+	if u.dialing.IsZero() {
+		return
+	}
 	if u.connecting && u.dialErr == nil {
 		u.failDial(os.ErrDeadlineExceeded)
 	}
@@ -406,12 +442,17 @@ func (l *tunnelLoop) expire(now time.Time) {
 	for t := l.setups.head; t != nil; t = next {
 		next = t.loop.next
 		if u := t.loop.setup; u.over(now) {
-			if u.hasRequest() && !u.connecting && !u.sent {
-				u.sent, u.sendErr = true, os.ErrDeadlineExceeded
-			}
-			l.handBack(t)
+			l.expireOne(t)
 		} else {
-			l.setupsBy = earlier(l.setupsBy, t.loop.setup.by)
+			l.setupsBy = earlier(l.setupsBy, u.by)
 		}
 	}
+}
+
+// expireOne hands t back, whose limit has passed.
+func (l *tunnelLoop) expireOne(t *tunnel) {
+	if u := t.loop.setup; u.hasRequest() && !u.connecting && !u.sent {
+		u.sent, u.sendErr = true, os.ErrDeadlineExceeded
+	}
+	l.handBack(t)
 }

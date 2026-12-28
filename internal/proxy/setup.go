@@ -41,6 +41,13 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte, be
 		var err error
 		if begun != nil {
 			grant = begun.grant
+			if begun.dialing.IsZero() {
+				begun = nil
+				if ctx.Err() != nil {
+					s.setupTimeout(ctx, req, errorTypeProxyInternalError)
+					return
+				}
+			}
 		} else if !direct {
 			grant, err = getGrant(ctx, s.cfg.Provider, prior)
 			if ctx.Err() != nil {
