@@ -229,8 +229,7 @@ headlines and never certifies the whole round or its conformance checks.
   A build with local changes adds `+dirty` and the start of the program's SHA-256. A build without a revision, such as
   `go run`, has only the SHA-256. The generator and the upstream are built from the checkout at each run, so
   sessions of one lab program can be pooled only if these two files are equal too. Older sessions did not record them.
-- Sessions within a profile must
-  agree on revision, budget, binaries, mode, delay, workload and offered
+- Sessions within a profile must agree on revision, budget, binaries, mode, delay, workload and offered
   rates (within 1%, except S7). Separate profiles can use different budgets,
   workloads, delays and rates. For older results
   give `-blocks N` per session to detect a missing final block. Otherwise
