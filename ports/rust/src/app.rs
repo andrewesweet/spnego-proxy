@@ -72,12 +72,28 @@ pub fn run(options: &Options) -> ExitCode {
     // Cancel the worker's file and KDC waits while its runtime can still drive timers. A runtime
     // without workers does that only inside `block_on`.
     stop.cancel();
-    let closed = runtime.block_on(runtime.spawn_blocking(move || worker.join()));
-    if let Ok(Err(error)) = closed {
-        log!(Error, "failed to close the token provider", "error" => error.to_string());
+    if let Err(error) = runtime.block_on(join(move || worker.join())) {
+        log!(Error, "failed to close the token provider", "error" => error);
     }
     runtime.shutdown_background();
     ExitCode::SUCCESS
+}
+
+/// Waits for the end of a thread that may still need the timers of this runtime. That takes a
+/// thread of its own: name lookups can hold all threads that tokio keeps for blocking work, and
+/// nothing can cancel them.
+async fn join<E>(wait: impl FnOnce() -> Result<(), E> + Send + 'static) -> Result<(), String>
+where
+    E: std::fmt::Display + Send + 'static,
+{
+    let (done, closed) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("join".into())
+        .spawn(move || {
+            let _ = done.send(wait().map_err(|error| error.to_string()));
+        })
+        .map_err(|error| error.to_string())?;
+    closed.await.map_err(|error| error.to_string())?
 }
 
 /// With one worker there is nobody to share work with. Then the main thread does all of it, and
@@ -243,6 +259,29 @@ fn config(options: &Options, tokens: queue::Tokens) -> Result<Config, (&'static 
 mod tests {
     use super::*;
     use crate::auth::{AuthError, TokenSource};
+
+    /// TUNNEL-17. Name lookups may hold every thread that tokio has for blocking work.
+    #[test]
+    fn the_end_of_the_credential_thread_does_not_wait_for_blocking_work() {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, running) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = held.recv();
+        });
+        running.recv().unwrap();
+        let end = runtime.block_on(async {
+            let limit = std::time::Duration::from_secs(5);
+            tokio::time::timeout(limit, join(|| Err("closing failed"))).await
+        });
+        assert_eq!(end.unwrap(), Err("closing failed".to_owned()));
+        drop(release);
+    }
 
     struct Unused;
 
