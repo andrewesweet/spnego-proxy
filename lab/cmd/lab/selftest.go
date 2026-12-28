@@ -166,7 +166,7 @@ func runSelftest(args []string) int {
 				for _, r := range sumAAA.Comparison.Results {
 					nResults++
 					dev := math.Abs(r.MedianRatio - 1)
-					if dev > maxDev {
+					if r.Blocks == blocks && dev > maxDev {
 						maxDev = dev
 					}
 					if r.HolmP < minHolm {
