@@ -60,7 +60,7 @@ The decisions apply equally to Go, Rust and Blood.
 | HTTP-15 | FEAT-RULE-60, STD-G1 and G1.2 | Serve an otherwise valid HTTP URI after removing user information. Never forward, echo or log it. |
 | HTTP-16 | FEAT-RULE-62 | Check target forms before use, including terminal TRACE. Preserve leading slashes in origin form. |
 | HTTP-17 | FEAT-RULE-63 | Count interim and final heads separately. Discard the server connection on an excessive head. |
-| HTTP-18 | FEAT-RULE-64 | A blocked upload cannot delay a short error. Preserve an upload after an early success or redirect. |
+| HTTP-18 | FEAT-RULE-64 | A blocked upload cannot delay a short error. End sending to the server only after a pause in the answer, and never before the end of one without a declared length. Preserve an upload after an early success or redirect. |
 | HTTP-19 | FEAT-RULE-71, STD-C4 | Forward path and query octet for octet, also where RFC 3986 does not allow the octets. STD-C4 had one clean URI. |
 | BREAKER-18 | FEAT-RULE-65 | A password pipe may have a short gap between writers. Discard an incomplete value on timeout. |
 | HTTP-10 | FEAT-RULE-66 | Observe both sockets with keep-alive enabled and disabled. |
