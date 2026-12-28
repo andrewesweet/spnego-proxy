@@ -35,6 +35,11 @@ type s7Probe struct {
 	status bool
 }
 
+// S7Steps are the lengths of the steps. The first one starts Lead after measure_start.
+func (c *Config) S7Steps() []time.Duration {
+	return []time.Duration{c.StepDuration, c.StepDuration, c.StepDuration, c.StepDuration, c.FinalDuration}
+}
+
 func runS7(ctx context.Context, cfg *Config, res *Result) error {
 	if cfg.dial == nil {
 		cfg.dial = dialTCP
@@ -49,7 +54,7 @@ func runS7(ctx context.Context, cfg *Config, res *Result) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	phaseDur := []time.Duration{cfg.StepDuration, cfg.StepDuration, cfg.StepDuration, cfg.StepDuration, cfg.FinalDuration}
+	phaseDur := cfg.S7Steps()
 	if cfg.Progress != nil {
 		cfg.Progress(Event{Type: "event", Phase: "measure_start", UnixNano: time.Now().UnixNano()})
 	}

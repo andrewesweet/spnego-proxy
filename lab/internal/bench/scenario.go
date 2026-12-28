@@ -77,10 +77,7 @@ func (r *runner) fillMeasurement(row *Row, m *measurement) {
 	row.ProxyPeakBytes = m.after.CgroupPeak
 	row.ProxyPSSBytes = m.after.PSS
 	row.ProxyCPUShare = proxyCPU / elapsed / float64(row.Budget)
-	upCPUs := m.upAfter.CPUsAllowed
-	if upCPUs <= 0 {
-		upCPUs = 4
-	}
+	genCPUs, upCPUs := m.cpusAllowed()
 	row.UpstreamShare = upCPU / elapsed / float64(upCPUs)
 	row.UpstreamPeakShare = m.upPeak / float64(upCPUs)
 	if m.gen != nil {
@@ -88,14 +85,22 @@ func (r *runner) fillMeasurement(row *Row, m *measurement) {
 		row.Errors = errsJSON(gen.Errors)
 		row.GeneratorCPU = m.genCPU
 		row.GenThreads = gen.Threads
-		genCPUs := gen.CPUsAllowed
-		if genCPUs <= 0 {
-			genCPUs = 4
-		}
 		row.GenCPUShare = m.genCPU / elapsed / float64(genCPUs)
 		row.GenPeakShare = m.genPeak / float64(genCPUs)
 	}
 	markHelperLimited(row)
+}
+
+// cpusAllowed returns how many CPUs the generator and the upstream may use.
+func (m *measurement) cpusAllowed() (gen, up int) {
+	gen, up = 4, m.upAfter.CPUsAllowed
+	if m.gen != nil && m.gen.CPUsAllowed > 0 {
+		gen = m.gen.CPUsAllowed
+	}
+	if up <= 0 {
+		up = 4
+	}
+	return gen, up
 }
 
 const helperFlagLimit = 0.85

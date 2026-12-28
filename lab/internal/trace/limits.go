@@ -918,8 +918,9 @@ func (tl *timeline) passedAfterT() []Finding {
 			}
 			came := slices.IndexFunc(tl.arr[dir], func(a Event) bool { return a.Off > from })
 			from = s.Off
-			// The clock starts at the commit, and before is 0 until then.
-			if gap := s.T - before; before != 0 && came >= 0 && gap > LimitT+Hard {
+			// The clock starts at the commit. Before the client has the 200, the last
+			// move may be older: a byte that it sent together with its CONNECT.
+			if gap := s.T - before; s.T > tl.head.T && came >= 0 && gap > LimitT+Hard {
 				return []Finding{{Rule: "TUNNEL-16", Verdict: Rejected, At: tl.arr[dir][came].T,
 					Text: fmt.Sprintf("the tunnel was silent for %v, and a byte %s that was sent then still goes through", gap.Round(time.Millisecond), dir)}}
 			}

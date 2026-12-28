@@ -152,6 +152,10 @@ type StepRow struct {
 	P99Ms           float64    `json:"p99_ms"`
 	P50Ms           float64    `json:"p50_ms"`
 	Errors          ErrorsJSON `json:"errors"`
+	GenCPUShare     float64    `json:"generator_cpu_share"`    // of the CPUs that the generator may use
+	ProxyCPUShare   float64    `json:"proxy_cpu_share"`        // of the budget
+	UpstreamShare   float64    `json:"upstream_cpu_share"`     // of the CPUs that the upstream may use
+	NotMeasured     string     `json:"not_measured,omitempty"` // why the step says nothing about the proxy
 }
 
 // Row is one measurement row, written as a JSON line to rows.jsonl.

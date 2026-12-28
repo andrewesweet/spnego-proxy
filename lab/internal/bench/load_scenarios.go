@@ -310,7 +310,7 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 		GCPercent:      -1,
 	}
 	r.opts.Workload.apply(&cfg)
-	m, err := r.measure(ctx, c, opts.Budget, mask, measureOpts{cfg: cfg, warmup: 20})
+	m, err := r.measure(ctx, c, opts.Budget, mask, measureOpts{cfg: cfg, warmup: 20, steps: cfg.S7Steps()})
 	if m == nil || m.gen == nil {
 		if err != nil {
 			invalidate(&row, "measure: "+err.Error())
@@ -349,8 +349,9 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 		row.Metrics["never_recovered"] = 1
 	}
 	row.Steps = make([]StepRow, 0, len(gen.Steps))
-	for _, st := range gen.Steps {
-		row.Steps = append(row.Steps, StepRow{
+	genCPUs, upCPUs := m.cpusAllowed()
+	for i, st := range gen.Steps {
+		step := StepRow{
 			Name:            st.Name,
 			Multiplier:      st.Multiplier,
 			Rate:            st.Rate,
@@ -367,7 +368,16 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 			P99Ms:           st.Latency.P99Ms,
 			P50Ms:           st.Latency.P50Ms,
 			Errors:          errsJSON(st.Errors),
-		})
+		}
+		var cpu stepCPU
+		if i < len(m.steps) {
+			cpu = m.steps[i]
+		}
+		step.judge(cpu, genCPUs, upCPUs, opts.Budget)
+		row.Steps = append(row.Steps, step)
+		if step.NotMeasured != "" {
+			continue
+		}
 		if st.Multiplier == 2.0 {
 			row.Metrics["goodput_2x"] = st.GoodputRPS
 			row.Metrics["p99_2x_ms"] = st.Latency.P99Ms
@@ -376,7 +386,9 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 			row.Metrics["goodput_0.5x_rps"] = st.GoodputRPS
 		}
 	}
-	row.Metrics["goodput_2x_share"] = overloadShare(row.Steps)
+	if share, ok := overloadShare(row.Steps); ok {
+		row.Metrics["goodput_2x_share"] = share
+	}
 	r.checkToken(&row, m.upAfter.Tokens)
 	return row
 }
@@ -402,16 +414,20 @@ func validateS7(row *Row, gen *load.Result, upReq int64) {
 // overloadShare is the throughput at twice the capacity over that of the best
 // step. Capacity has a latency limit and so is no measure of the most a proxy
 // can serve: dividing by it would reward a proxy that is slow below saturation.
-func overloadShare(steps []StepRow) float64 {
+// There is no share if a step was not measured. It could have been the best.
+func overloadShare(steps []StepRow) (share float64, ok bool) {
 	best, twice := 0.0, 0.0
 	for _, st := range steps {
+		if st.NotMeasured != "" {
+			return 0, false
+		}
 		best = max(best, st.GoodputRPS)
 		if st.Multiplier == 2.0 {
 			twice = st.GoodputRPS
 		}
 	}
 	if best == 0 {
-		return 0
+		return 0, true
 	}
-	return twice / best
+	return twice / best, true
 }
