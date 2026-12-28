@@ -10,6 +10,7 @@ use std::ops::Range;
 
 use bytes::{Bytes, BytesMut};
 
+use super::name::{self, Name};
 use crate::net::Authority;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,6 +55,8 @@ struct Span {
 struct Line {
     name: Span,
     value: Span,
+    /// Which known name it has, as a bit, or zero.
+    known: u32,
 }
 
 /// The header fields of a message, in the order and spelling they arrived in.
@@ -65,6 +68,8 @@ pub struct Fields {
     received: Bytes,
     added: Vec<u8>,
     lines: Vec<Line>,
+    /// The bits of the known names among the lines. Some may be gone.
+    known: u32,
 }
 
 impl PartialEq for Fields {
@@ -120,64 +125,97 @@ impl Fields {
         self.lines.iter().map(|&line| self.field(line))
     }
 
-    pub fn get_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> {
-        self.iter()
-            .filter(move |field| field.name.eq_ignore_ascii_case(name.as_bytes()))
-            .map(|field| field.value)
+    fn is(&self, line: &Line, name: Name<'_>) -> bool {
+        line.known == name.bit
+            && (name.bit != 0
+                || self
+                    .text(line.name)
+                    .eq_ignore_ascii_case(name.text.as_bytes()))
     }
 
-    pub fn contains(&self, name: &str) -> bool {
+    pub fn get_all<'a>(&'a self, name: impl Into<Name<'a>>) -> impl Iterator<Item = &'a [u8]> {
+        let name = name.into();
+        let lines = if name.bit == 0 || self.known & name.bit != 0 {
+            &self.lines[..]
+        } else {
+            &[]
+        };
+        lines
+            .iter()
+            .filter(move |line| self.is(line, name))
+            .map(|line| self.text(line.value))
+    }
+
+    pub fn contains<'a>(&'a self, name: impl Into<Name<'a>>) -> bool {
         self.get_all(name).next().is_some()
     }
 
     /// The members of a comma-separated list field, across all of its lines.
-    pub fn list<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> {
+    pub fn list<'a>(&'a self, name: impl Into<Name<'a>>) -> impl Iterator<Item = &'a [u8]> {
         self.get_all(name)
             .flat_map(|value| value.split(|&b| b == b','))
             .map(<[u8]>::trim_ascii)
             .filter(|member| !member.is_empty())
     }
 
-    pub fn list_has(&self, name: &str, member: &str) -> bool {
+    pub fn list_has<'a>(&'a self, name: impl Into<Name<'a>>, member: &str) -> bool {
         self.list(name)
             .any(|m| m.eq_ignore_ascii_case(member.as_bytes()))
     }
 
-    pub fn push(&mut self, name: &str, value: impl Display) {
-        let name = self.add(|out| out.extend_from_slice(name.as_bytes()));
+    pub fn push<'a>(&mut self, name: impl Into<Name<'a>>, value: impl Display) {
+        let Name { text, bit: known } = name.into();
+        let name = self.add(|out| out.extend_from_slice(text.as_bytes()));
         let value = self.add(|out| {
             // Writing to a vector cannot fail.
             let _ = write!(out, "{value}");
         });
-        self.lines.push(Line { name, value });
+        self.known |= known;
+        self.lines.push(Line { name, value, known });
     }
 
     /// Replaces every line of a field with one.
-    pub fn set(&mut self, name: &str, value: impl Display) {
+    pub fn set<'a>(&mut self, name: impl Into<Name<'a>>, value: impl Display) {
+        let name = name.into();
         self.remove(name);
         self.push(name, value);
     }
 
-    fn retain(&mut self, keep: impl Fn(&[u8]) -> bool) {
+    fn retain(&mut self, keep: impl Fn(&Self, &Line) -> bool) {
         let mut lines = std::mem::take(&mut self.lines);
-        lines.retain(|line| keep(self.text(line.name)));
+        lines.retain(|line| keep(self, line));
         self.lines = lines;
     }
 
-    pub fn remove(&mut self, name: &str) {
-        self.retain(|field| !field.eq_ignore_ascii_case(name.as_bytes()));
+    pub fn remove<'a>(&mut self, name: impl Into<Name<'a>>) {
+        let name = name.into();
+        if name.bit == 0 || self.known & name.bit != 0 {
+            self.retain(|fields, line| !fields.is(line, name));
+        }
     }
 
     /// Removes what is meant for this connection only: `Connection`, every field it names, and
     /// the fields in `also`.
-    pub fn remove_hop_by_hop(&mut self, also: &[&str]) {
-        let named: Vec<Vec<u8>> = self.list("Connection").map(<[u8]>::to_vec).collect();
-        self.retain(|field| {
-            let is = |name: &[u8]| field.eq_ignore_ascii_case(name);
-            !is(b"Connection")
-                && !named.iter().any(|name| is(name))
-                && !also.iter().any(|name| is(name.as_bytes()))
+    pub fn remove_hop_by_hop(&mut self, also: &[Name<'_>]) {
+        let mut known = name::CONNECTION.bit | also.iter().fold(0, |bits, name| bits | name.bit);
+        let mut named: Vec<Vec<u8>> = Vec::new();
+        for member in self.list(name::CONNECTION) {
+            match name::bit(member) {
+                0 => named.push(member.to_vec()),
+                bit => known |= bit,
+            }
+        }
+        if self.known & known == 0 && named.is_empty() {
+            return;
+        }
+        self.retain(|fields, line| {
+            line.known & known == 0
+                && (named.is_empty() || {
+                    let name = fields.text(line.name);
+                    !named.iter().any(|other| name.eq_ignore_ascii_case(other))
+                })
         });
+        self.known &= !known;
     }
 
     /// Writes every field as a header line.
@@ -198,28 +236,28 @@ impl Fields {
 
 /// Request fields that end at this proxy (RFC 9110 §7.6.1 and §11.7.1). The framing fields are
 /// written again from what the framing was understood to be.
-pub const REQUEST_HOP_BY_HOP: &[&str] = &[
-    "Keep-Alive",
-    "Proxy-Connection",
-    "TE",
-    "Trailer",
-    "Upgrade",
-    "Proxy-Authorization",
-    "Transfer-Encoding",
-    "Content-Length",
-    "Host",
+pub const REQUEST_HOP_BY_HOP: &[Name<'static>] = &[
+    name::KEEP_ALIVE,
+    name::PROXY_CONNECTION,
+    name::TE,
+    name::TRAILER,
+    name::UPGRADE,
+    name::PROXY_AUTHORIZATION,
+    name::TRANSFER_ENCODING,
+    name::CONTENT_LENGTH,
+    name::HOST,
 ];
 
 /// Response fields that end at this proxy (RFC 9110 §7.6.1 and §11.7.2).
-pub const RESPONSE_HOP_BY_HOP: &[&str] = &[
-    "Keep-Alive",
-    "Proxy-Connection",
-    "TE",
-    "Upgrade",
-    "Proxy-Authenticate",
-    "Proxy-Authentication-Info",
-    "Transfer-Encoding",
-    "Content-Length",
+pub const RESPONSE_HOP_BY_HOP: &[Name<'static>] = &[
+    name::KEEP_ALIVE,
+    name::PROXY_CONNECTION,
+    name::TE,
+    name::UPGRADE,
+    name::PROXY_AUTHENTICATE,
+    name::PROXY_AUTHENTICATION_INFO,
+    name::TRANSFER_ENCODING,
+    name::CONTENT_LENGTH,
 ];
 
 /// What a request asks for.
@@ -255,7 +293,7 @@ impl RequestHead {
 
     /// The client will not send another request, or must not be allowed to.
     pub fn closes(&self) -> bool {
-        self.version == Version::Http10 || self.fields.list_has("Connection", "close")
+        self.version == Version::Http10 || self.fields.list_has(name::CONNECTION, "close")
     }
 
     /// The head to send on: absolute-form for a proxy, origin-form for the target itself. The
@@ -347,9 +385,9 @@ impl ResponseHead {
     }
 
     pub fn closes(&self) -> bool {
-        self.fields.list_has("Connection", "close")
+        self.fields.list_has(name::CONNECTION, "close")
             || (self.version == Version::Http10
-                && !self.fields.list_has("Connection", "keep-alive"))
+                && !self.fields.list_has(name::CONNECTION, "keep-alive"))
     }
 }
 
@@ -423,6 +461,7 @@ fn fields(head: &Bytes, parsed: &[httparse::Header<'_>]) -> Fields {
         added: Vec::with_capacity(256),
         // Room for what a proxy adds.
         lines: Vec::with_capacity(parsed.len() + 4),
+        known: 0,
     };
     // Every parsed slice lies in `head`, except perhaps an empty one.
     let span = |text: &[u8]| {
@@ -442,9 +481,12 @@ fn fields(head: &Bytes, parsed: &[httparse::Header<'_>]) -> Fields {
         } else {
             span(value)
         };
+        let known = name::bit(field.name.as_bytes());
+        fields.known |= known;
         fields.lines.push(Line {
             name: span(field.name.as_bytes()),
             value,
+            known,
         });
     }
     fields
@@ -473,6 +515,23 @@ struct RequestLine<'h> {
     len: usize,
 }
 
+/// The octets that a method may have (RFC 9110 §5.6.2).
+static TOKEN: [bool; 256] = {
+    let mut table = [false; 256];
+    let marks = b"!#$%&'*+-.^_`|~";
+    let mut at = 0;
+    while at < marks.len() {
+        table[marks[at] as usize] = true;
+        at += 1;
+    }
+    let mut octet = 0_u8;
+    while octet < 128 {
+        table[octet as usize] |= octet.is_ascii_alphanumeric();
+        octet += 1;
+    }
+    table
+};
+
 /// Takes the first line of a head apart. SP alone separates, because octets of the target may count
 /// as white space elsewhere.
 fn request_line(head: &[u8]) -> Result<RequestLine<'_>, httparse::Error> {
@@ -483,9 +542,8 @@ fn request_line(head: &[u8]) -> Result<RequestLine<'_>, httparse::Error> {
     let target_end = to_space(method_end + 1).ok_or(Error::Token)?;
     let method = &head[..method_end];
     let target = &head[method_end + 1..target_end];
-    let is_token = |b: &u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b);
     if method.is_empty()
-        || !method.iter().all(is_token)
+        || !method.iter().all(|&b| TOKEN[usize::from(b)])
         || target.is_empty()
         || !target.iter().all(|&b| b > b' ' && b != 0x7F)
     {
@@ -514,7 +572,7 @@ pub fn parse_request(head: &Bytes) -> Result<RequestHead, RequestError> {
     let fields = Fields::parse_after(head, line.len).map_err(RequestError::Syntax)?;
 
     let host = {
-        let mut hosts = fields.get_all("Host");
+        let mut hosts = fields.get_all(name::HOST);
         let first = hosts.next();
         if hosts.next().is_some() || (first.is_none() && version == Version::Http11) {
             return Err(RequestError::Host);
