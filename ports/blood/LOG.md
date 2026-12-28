@@ -793,10 +793,13 @@ for each thread is what the loops already are.
 | Wake for a new client only when its first bytes are there | TUNNEL-19. A silent client above K must still get its 503 in time |
 | Call `epoll_wait` directly | Saves about 0.1 µs for each of the 8 waits of a tunnel |
 | Return freed memory at once | S5 3.62 to 3.55 MiB |
+| Start the threads for name lookups only where the settings can need them | S5 at the end 3.16 to 3.10 MiB, and 0.2 ms less CPU time for a start. Both are below 3 % |
+| Load OpenSSL only for an `https` upstream | It costs a start 0.6 ms and 0.45 MiB, but the SPAKE plugin of MIT Kerberos loads most of it at the first login anyway |
+| Make the key from the password with OpenSSL | 1 ms of a start. It would take our own reader for the KDC's hints about the salt |
 
 ### Ideas handed in for a race
 
-Three are answers from above, three are our own. Each is one commit on the
+Three are answers from above, five are our own. Each is one commit on the
 compiler move. The race on the laptop decides about them.
 
 | Commit | Whose | Aimed at | What the VPS counted |
@@ -807,6 +810,8 @@ compiler move. The race on the laptop decides about them.
 | `stock`: only spare buffers that take a whole read are kept | own | S2 CPU | 5 reallocations fewer for each tunnel. S5 at the end 2.96 MiB, 3.26 before |
 | `touch`: a look at the next connections before their turn | own | S7 share | 16 cache lines of a connection are cold at 512 connections. No gain shown, the VPS is too noisy |
 | `ack`: the first bytes to a server end the handshake | own | Resets of server connections, S2 CPU | 8 TCP segments for a short connection instead of 10. The CPU time of the bare sockets was 0.979 in 30 pairs |
+| `edge`: the poller reports changes and not states | own | S7 share, S1max, S2 CPU | 126 calls of `epoll_ctl` in a run of 62 tunnels, 247 before. The kernel no longer looks again at every connection it has just reported |
+| `finish`: a busy loop finishes requests in groups of 16 | own | S7 share, S1max | With 512 busy connections 91 % of the answers to the requests it kept track of were read before the poller reported them. With pauses of up to 255 groups it was 53 %. The times on the VPS show nothing: two builds of the same code differed by 11 % |
 
 With all but `ack`, a tunnel takes about 87,000 instructions in the process
 and not 160,000. Both leave out the clearing of the buffer for events.
