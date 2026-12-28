@@ -46,6 +46,10 @@ func init() {
 	}
 }
 
+// refusedLength is more than a proxy can send during a case. Once the whole request has
+// left there is nothing to stop, and the proxy has no reason to end its side.
+const refusedLength = 1 << 40
+
 // refusal is what the server saw. It is complete when done is closed.
 type refusal struct {
 	began    chan time.Time // when the first part of the answer left
@@ -102,12 +106,12 @@ func uploadRefused(ctx context.Context, cc *CaseContext, route string, flowing b
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(R + 5*time.Second))
 	block := bytes.Repeat([]byte("x"), 8<<10)
-	if _, err := fmt.Fprintf(c, "POST http://%s/upload HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n%s", host, host, uploadLength, block); err != nil {
+	if _, err := fmt.Fprintf(c, "POST http://%s/upload HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n%s", host, host, refusedLength, block); err != nil {
 		return err
 	}
 	if flowing {
 		go func() { // it stops when the connection closes
-			for n := len(block); n < uploadLength; n += len(block) {
+			for n := len(block); n < refusedLength; n += len(block) {
 				if _, err := c.Write(block); err != nil {
 					return
 				}

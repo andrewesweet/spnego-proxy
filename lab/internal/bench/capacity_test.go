@@ -72,9 +72,14 @@ func TestOverloadShare(t *testing.T) {
 		{steps(50, 100, 80, 0), 0},
 		{steps(0, 0, 0, 0), 0},
 	} {
-		if got := overloadShare(tc.steps); got != tc.want {
+		if got, ok := overloadShare(tc.steps); got != tc.want || !ok {
 			t.Errorf("overloadShare(%v) = %g, want %g", tc.steps, got, tc.want)
 		}
+	}
+	busy := steps(50, 100, 160, 120)
+	busy[2].NotMeasured = "x"
+	if got, ok := overloadShare(busy); ok {
+		t.Errorf("a share of %g without the best step", got)
 	}
 }
 

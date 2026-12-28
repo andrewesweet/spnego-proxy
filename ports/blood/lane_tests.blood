@@ -405,6 +405,77 @@ test "an agreement that comes after the setup limit does not open the tunnel" {
     }
 }
 
+/// Gives slot `i` a server that has the request already, and answers its far end.
+fn Rig.meet_server(mut r: Rig, i: u64) -> Wire
+    needs { TestC, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    let (far, near) = socket_pair()
+    r.l.slots[i].session.server = wire_on(near)
+    r.l.slots[i].session.server.serial = r.l.next_serial()
+    r.l.slots[i].session.server_ready(r.hub.config, 0)
+    r.l.serve(r.hub, i, 0)
+    wire_on(far)
+}
+
+test "a setup with an earlier limit that arrives while the loop sleeps ends at its own limit" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let ask = "CONNECT peer.example:443 HTTP/1.1\r\nHost: peer.example:443\r\n\r\n"
+        let r = new_rig()?
+        r.l.slots[0].session.retire_server()
+        r.l.close_retired(0)
+        r.l.slots[0].session.phase = .Head
+        r.hub.config.tunnel_setup_timeout = 10 * SECOND
+        say(mut r.client, ask)
+        r.go_on()
+        let first_far = r.meet_server(0)
+        // The heap may still hold the idle limit of the tunnel before it.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: (300 * MS).to_i64() })
+        r.l.fire_timers(r.hub, 300 * MS)
+        // The loop would now sleep until the first limit.
+        assert r.l.next_timeout(300 * MS) == .Some(10 * SECOND - 300 * MS)
+
+        r.hub.config.tunnel_setup_timeout = SECOND
+        let (near, side) = socket_pair()
+        let second = wire_on(near)
+        let _ = r.hub.active.fetch_add(1, .SeqCst)
+        say(mut second, ask)
+        r.l.admit(r.hub, side, 300 * MS, false)
+        for _ in 0..RIG_TURNS {
+            if r.l.slots[1].session.phase is .Token { break }
+            r.turn()
+        }
+        let second_far = r.meet_server(1)
+        assert r.l.next_timeout(300 * MS) == .Some(SECOND)
+
+        // Both servers agree in the turn in which the second limit ends.
+        say(mut first_far, "HTTP/1.1 200 OK\r\n\r\n")
+        say(mut second_far, "HTTP/1.1 200 OK\r\n\r\n")
+        std.sys.Clock.Test.advance(std.time.Duration { ns: SECOND.to_i64() })
+        r.turn()
+        assert read_wire(mut r.client) && read_wire(mut second)
+        assert std.bytes.starts_with(r.client.rx.view_of(), "HTTP/1.1 200 ")
+        assert std.bytes.starts_with(second.rx.view_of(), "HTTP/1.1 504 ")
+        close_wire(first_far)
+        close_wire(second_far)
+        close_wire(second)
+        r.end()
+    }
+}
+
+test "a cut that comes between the look at the clock and the wait ends the tunnel" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        // The loop has looked at the clock, and would sleep until the idle limit.
+        assert r.l.next_timeout(std.sys.Clock.now()) is .Some(wait) && wait > 0
+        r.hub.force.store(true, .SeqCst)
+        r.hub.boxes[0].waker.wake()
+        // The clock stands still, so no timer can end the tunnel in place of the cut.
+        r.turn()
+        assert !r.is_live()
+        assert !read_wire(mut r.client) && (r.client.eof || r.client.broken)
+        r.end()
+    }
+}
+
 test "a token that comes after the setup limit starts no dial" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
@@ -487,9 +558,54 @@ test "a lane that cannot splice lends no pipe even with a spare" {
     }
 }
 
+test "the loops share the large pipes and never have more of them" {
+    for (lanes, all) in [(1u64, 16u64), (2, 32), (3, 48), (5, 48), (48, 48), (64, 48), (500, 48)] {
+        let sum: u64 = 0
+        for id in 0..lanes { sum += large_pipes(id, lanes) }
+        assert sum == all
+    }
+}
+
+test "a large pipe is as large as the system allows" {
+    provide { std.sys.Net.Live, Sockets } {
+        let own = Pipe { out: -1, into: -1 }
+        assert Sockets.pipe(mut own, PIPE_FLAGS) == 0
+        let usual = Sockets.control(own.into, F_GETPIPE_SZ, 0)
+        for size in [MOST_TUNNELLED, MOST_HELD] {
+            if Sockets.control(own.into, F_SETPIPE_SZ, size) >= 0 { break }
+        }
+        let allowed = Sockets.control(own.into, F_GETPIPE_SZ, 0)
+        close_pipe(own)
+        for (large, size) in [(1u64, allowed), (0u64, usual)] {
+            let pipes = Pipes { empty: [], open: 0, large }
+            let ends = pipes.lend() ?? Pipe { out: -1, into: -1 }
+            assert Sockets.control(ends.into, F_GETPIPE_SZ, 0) == size
+            close_pipe(ends)
+        }
+    }
+}
+
+test "a tunnel may hold more than an answer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.client.tx.push_bytes(pattern(100_000))
+        let _ = flush(mut r.client)
+        r.l.slots[0].session.server.tx.resize(MOST_HELD - 1000, 'y')
+        r.l.slots[0].session.client.bulky = true
+        assert r.l.read_client(0)
+        let got = r.l.slots[0].session.server.piped
+        assert r.l.pipes.refused || got > 1000
+        r.l.slots[0].session.phase = .Head
+        assert r.l.slots[0].session.most_held() == MOST_HELD
+        close_wire(far)
+        r.end()
+    }
+}
+
 test "one transfer through a pipe fills the bound and never passes it" {
     provide { std.sys.Net.Live, std.sys.Stdio.Null, Sockets, TestC } {
-        for waiting in [0u64, 1, 200_000] {
+        for (bound, waiting) in [(MOST_HELD, 0u64), (MOST_HELD, 1u64), (MOST_HELD, 200_000u64), (MOST_TUNNELLED, 0u64), (MOST_TUNNELLED, 200_000u64)] {
             let (far, near) = socket_pair()
             let grown = IntOption { value: 4 * 1024 * 1024 }
             // SO_SNDBUF, so that the peer has more on its way than B.
@@ -497,17 +613,17 @@ test "one transfer through a pipe fills the bound and never passes it" {
             let source = wire_on(far)
             source.tx.resize(2 * 1024 * 1024, 'x')
             let f = std.os.from_raw(far)
-            let _ = std.sys.Net.send_from(f, source.tx, 0) ?? 0
+            let sent = std.sys.Net.send_from(f, source.tx, 0) ?? 0
             let _ = std.os.into_raw(move f)
             let (from, to) = (wire_on(near), Wire.new())
             to.tx.resize(waiting, 'y')
             let pipes = Pipes { empty: [], open: 0 }
             let ends = pipes.lend() ?? Pipe { out: -1, into: -1 }
-            to.piped = pipes.fill(mut from, mut to, ends, std.u64.MAX)
-            assert to.piped > 0 && to.waiting() <= MOST_HELD
+            to.piped = pipes.fill(mut from, mut to, ends, std.u64.MAX, bound)
+            assert to.piped > 0 && to.waiting() <= bound
             // A user with many pipes gets small ones from the kernel.
-            let granted = std.num.min(Sockets.control(ends.into, F_GETPIPE_SZ, 0).to_u64(), MOST_HELD - waiting)
-            assert to.piped > granted / 2
+            let granted = std.num.min(Sockets.control(ends.into, F_GETPIPE_SZ, 0).to_u64(), bound - waiting)
+            assert to.piped > std.num.min(granted, sent) / 2
             pipes.drop(mut to)
             close_raw(far)
             close_raw(near)
@@ -847,5 +963,105 @@ fn Rig.exchange_with(mut r: Rig, mut far: Wire)
         }
         let _ = relay(mut r.outer, mut r.inner, READ_SIZE)
         if !far.eof { let _ = read_wire(mut far) }
+    }
+}
+
+/// The next connection that waits at this listener.
+fn guest_at(door: Wire) -> Option<Wire> needs { std.sys.Net } {
+    let f = std.os.from_raw(door.fd)
+    let guest = try std.sys.Net.accept_nonblocking(f)
+    let _ = std.os.into_raw(move f)
+    match move guest {
+        .Ok(fd) => .Some(wire_on(std.os.into_raw(move fd))),
+        .Err(_) => .None,
+    }
+}
+
+fn has_guest(door: Wire) -> bool needs { std.sys.Net, OpenSsl } {
+    let .Some(guest) = guest_at(door) else { return false }
+    close_wire(guest)
+    true
+}
+
+test "the first bytes to a server carry the last ACK of the handshake" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for at in ["127.0.0.1", "::1"] {
+            let any = std.sys.SocketAddr.parse_ip(at, 0)?
+            let listener = std.sys.Net.listen(any, std.sys.ListenOptions {}) catch {
+                // Not every machine has IPv6.
+                std.sys.IoError { .. } => continue,
+            }
+            let port = try std.sys.Net.local_port(listener)
+            let _ = try std.sys.Net.set_nonblocking(listener, true)
+            let door = wire_on(std.os.into_raw(move listener))
+            let to = std.sys.SocketAddr.parse_ip(at, port.ok() ?? 0)?
+            // On the loopback device the handshake is over when the call returns.
+            // The kernel holds the ACK back for 40 ms at least, which a busy
+            // machine can miss, but not every time.
+            let held = false
+            for _ in 0..20 {
+                let fd = match move connect_quietly(to)? { .InProgress { fd } | .Connected { fd } => std.os.into_raw(move fd) }
+                let w = wire_on(fd)
+                let early = has_guest(door)
+                w.tx.push_str("hello")
+                assert flush(mut w) && w.waiting() == 0
+                if !early {
+                    assert has_guest(door)
+                    held = true
+                }
+                close_wire(w)
+                if held { break }
+            }
+            assert held
+            close_wire(door)
+        }
+    }
+}
+
+test "only a server that hears from us first waits for its ACK" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
+        let port = try std.sys.Net.local_port(listener)
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let door = wire_on(std.os.into_raw(move listener))
+        let here = "127.0.0.1:${port.ok() ?? 0}"
+        for direct in [true, false] {
+            // As above, a busy machine can miss it, but not every time.
+            let right = false
+            for _ in 0..20 {
+                let r = new_rig()?
+                r.hub.config.connect_ports = ["*"]
+                r.hub.config.upstream = here.clone()
+                if direct { r.hub.config.noproxy = NoProxy.parse("127.0.0.1") }
+                r.l.slots[0].session.phase = .Head
+                say(mut r.client, "CONNECT $here HTTP/1.1\r\nHost: $here\r\n\r\n")
+                r.go_on()
+                if !direct {
+                    let serial = r.l.slots[0].session.pending
+                    r.hub.boxes[0].post(.Token { slot: 0, serial, result: .Ok("token"), generation: 1, joined: false, retry_at: 0 })
+                    r.turn()
+                }
+                assert r.l.slots[0].session.phase is .Dial
+                let early = guest_at(door)
+                if early.is_some() == direct { right = true }
+                r.go_on()
+                let guest = early ?? guest_at(door) ?? Wire.new()
+                assert guest.fd >= 0
+                if direct {
+                    say(mut guest, "banner")
+                    r.go_on()
+                    let _ = read_wire(mut r.client)
+                    assert (r.client.rx.to_str() ?? "").ends_with("\r\n\r\nbanner")
+                } else {
+                    let _ = read_wire(mut guest)
+                    assert std.bytes.starts_with(guest.rx.view_of(), "CONNECT $here ")
+                }
+                close_wire(guest)
+                r.end()
+                if right { break }
+            }
+            assert right
+        }
+        close_wire(door)
     }
 }

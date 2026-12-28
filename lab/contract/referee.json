@@ -307,7 +307,11 @@
       "rule-breaker-late-change"
     ],
     "refresh-tokenless": [
-      "rule-breaker-tokenless"
+      "rule-breaker-tokenless",
+      "rule-breaker-tokenless-held"
+    ],
+    "refresh-kept": [
+      "rule-breaker-tokenless-held"
     ],
     "extend-pause": [
       "rule-breaker-pause-origin"

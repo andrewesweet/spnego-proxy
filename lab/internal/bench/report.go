@@ -339,6 +339,8 @@ func peakCell(share float64) string {
 func renderS7Steps(b *strings.Builder, opts Options, rows []Row) {
 	type stepAgg struct {
 		goodput, p99, missed                        []float64
+		proxy, gen, upstream                        []float64
+		notMeasured                                 int
 		connect, status, timeout, reset, short, bad []float64
 	}
 	aggs := map[string]map[string]*stepAgg{}
@@ -367,6 +369,13 @@ func renderS7Steps(b *strings.Builder, opts Options, rows []Row) {
 				}
 			}
 			a := byName[st.Name]
+			a.proxy = append(a.proxy, 100*st.ProxyCPUShare)
+			a.gen = append(a.gen, 100*st.GenCPUShare)
+			a.upstream = append(a.upstream, 100*st.UpstreamShare)
+			if st.NotMeasured != "" {
+				a.notMeasured++
+				continue
+			}
 			a.goodput = append(a.goodput, st.GoodputRPS)
 			a.p99 = append(a.p99, st.P99Ms)
 			a.missed = append(a.missed, float64(st.Missed))
@@ -382,8 +391,9 @@ func renderS7Steps(b *strings.Builder, opts Options, rows []Row) {
 		return
 	}
 	fmt.Fprintf(b, "### S7 steps (valid rows, medians)\n\n")
-	fmt.Fprintf(b, "| Contestant | Step | Goodput req/s | p99 ms | Missed | connect | status | timeout | reset | short_body | bad_hash |\n")
-	fmt.Fprintf(b, "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+	fmt.Fprintf(b, "A step is NOT MEASURED in a row whose generator used more than %.0f%% of its CPUs in that step. Its figures are left out, and so is the row's share at 2x. The CPU shares are of all valid rows.\n\n", helperLimit*100)
+	fmt.Fprintf(b, "| Contestant | Step | NOT MEASURED | Proxy CPU %% | Generator CPU %% | Upstream CPU %% | Goodput req/s | p99 ms | Missed | connect | status | timeout | reset | short_body | bad_hash |\n")
+	fmt.Fprintf(b, "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
 	med := func(v []float64) string {
 		if len(v) == 0 {
 			return "-"
@@ -401,8 +411,8 @@ func renderS7Steps(b *strings.Builder, opts Options, rows []Row) {
 			if a == nil {
 				continue
 			}
-			fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
-				c.Name, name, med(a.goodput), med(a.p99), med(a.missed),
+			fmt.Fprintf(b, "| %s | %s | %d of %d | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+				c.Name, name, a.notMeasured, len(a.gen), med(a.proxy), med(a.gen), med(a.upstream), med(a.goodput), med(a.p99), med(a.missed),
 				med(a.connect), med(a.status), med(a.timeout), med(a.reset), med(a.short), med(a.bad))
 		}
 	}

@@ -479,6 +479,13 @@ one step.
 
 For S1max and S7 more is better. No p99 got worse.
 
+| Median on the laptop | `919381f` | `cf00209` |
+| --- | ---: | ---: |
+| S2 CPU per tunnel, one core | 0.253 ms | 0.171 ms |
+| S2 CPU per tunnel, two cores | 0.356 ms | 0.180 ms |
+| S5 active memory | 10.88 MiB | 5.12 MiB |
+| S1max | 119,600 requests/s | 121,900 requests/s |
+
 The set-up in the event loop does not meet the rule alone, but the next idea
 builds on it. The held ACK stays for another reason than speed: Linux can reset
 a new connection by itself if two processors handle that ACK and the first data at
@@ -611,3 +618,14 @@ the reviewed commit. The one for the quota calls a function that is new.
 The scripts that compare the loop with the general path could not find the first
 ones, because the order of events decides there. The new tests drive one loop by
 hand and set that order.
+
+### A refused upload that was not refused in time
+
+The case `upload-refused-silent-upstream-flowing` failed once beside a build. No
+fault of the proxy came up in a reading of the path. The case sends 16 MiB. If the
+session sees the 413 only 5 ms late, all of that has gone out. Then nothing is
+stopped, the request is complete, and the proxy has no reason to end its side. The
+server of the case waits for that end all the same. A planted delay of 5 ms gives
+the same failure each time, on all three routes with 100 ms. This is the likely
+cause of the one failure, not a proven one. `forEachRefusedUpload` had the same
+limit. It now sends without an end, and passes with a delay of 100 ms.

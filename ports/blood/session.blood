@@ -5,6 +5,8 @@ pub const HIGH_WATER: u64 = 262_144
 /// The most that is held for one direction, with the last transfer on top of
 /// what was waiting. This is the bound B of the contract.
 pub const MOST_HELD: u64 = 524_288
+/// The same for a tunnel, where one transfer through a pipe can use more.
+pub const MOST_TUNNELLED: u64 = 1_048_576
 /// How long a closing connection waits for the client to finish, so that the
 /// kernel does not reset it and destroy the last reply.
 const LINGER: u64 = 5_000_000_000
@@ -304,6 +306,9 @@ pub fn Session.plain_down(s: Session) -> u64 {
         _ => 0,
     }
 }
+
+/// How many bytes may wait in one direction.
+pub fn Session.most_held(s: Session) -> u64 { if s.phase is .Tunnel { MOST_TUNNELLED } else { MOST_HELD } }
 
 /// `n` bytes went from one connection into the pipe of the other.
 pub fn Session.piped_up(mut s: Session, n: u64) {
