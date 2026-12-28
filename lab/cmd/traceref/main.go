@@ -50,6 +50,7 @@ var faults = map[string]string{
 	"expiry-again":        "BREAKER-16: gives a cold request a second attempt after expiry",
 	"refresh-replaced":    "BREAKER-16: refreshes a ticket already replaced",
 	"refresh-tokenless":   "BREAKER-16: refreshes on a tokenless GET",
+	"refresh-kept":        "BREAKER-16: judges a tokenless GET by the ticket of the request before it",
 	"extend-pause":        "BREAKER-15: restarts the pause at a void",
 	"missing-void":        "BREAKER-8: counts no failure without the file",
 	"forget-doubt":        "BREAKER-7: drops doubt when login is barred",
@@ -1113,7 +1114,7 @@ func (x *exchange) get(method, line string, u uri, fields map[string][]string, b
 			s.auth.mu.Lock()
 			s.auth.start(true)
 			s.auth.mu.Unlock()
-		} else if !reused {
+		} else if !reused || s.fault == "refresh-kept" {
 			s.auth.denied(x.had)
 		}
 		x.refuse(502, "proxy_internal_error", "; received-status=407")
