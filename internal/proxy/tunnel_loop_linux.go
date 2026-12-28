@@ -41,11 +41,13 @@ type tunnelLoop struct {
 	events   [128]syscall.EpollEvent
 	batch    [128]*tunnel
 	idle     []*idleList
-	watched  []*tunnel // see tunnelClock.watches
-	tick     time.Time // the next look at watched, or zero if there is none
-	setups   idleList  // the tunnels that are not open yet, in no order
-	setupsBy time.Time // when the first of them may be over its limit, or zero
-	buf      *[]byte   // a spare from copyBufPool
+	watched  []*tunnel   // see tunnelClock.watches
+	tick     time.Time   // the next look at watched, or zero if there is none
+	setups   idleList    // the tunnels that are not open yet, in no order
+	setupsBy time.Time   // when the first of them may be over its limit, or zero
+	relays   []*idleList // the clients with requests, by the end of their present wait
+	buf      *[]byte     // a spare from copyBufPool
+	answer   []byte      // space for an answer
 }
 
 // loopTunnel is what the loop keeps for a tunnel.
@@ -58,6 +60,7 @@ type loopTunnel struct {
 	list       *idleList
 	prev, next *tunnel    // in list
 	setup      *loopSetup // nil once the tunnel is open
+	relay      *loopRelay // set for a client with requests, which has no tunnel
 }
 
 // loopHalf is what the loop keeps for one direction.
@@ -194,6 +197,10 @@ func newTunnelLoop() (*tunnelLoop, error) {
 // joinLoop hands t to a loop, which calls done after the tunnel's log line. It
 // reports false if the tunnel needs goroutines of its own.
 func (t *tunnel) joinLoop(done func()) bool {
+	if t.loop.relay != nil {
+		t.joinRelay(done)
+		return true
+	}
 	var conns [2]*net.TCPConn
 	for side := range conns {
 		var ok bool
@@ -381,6 +388,10 @@ func (l *tunnelLoop) turn(uintptr) bool {
 				l.setUp(t, side, events)
 				continue
 			}
+			if t.loop.relay != nil {
+				l.serveRelay(t)
+				continue
+			}
 			l.advance(t)
 		}
 		l.arm()
@@ -428,6 +439,10 @@ func (l *tunnelLoop) admit(joined []*tunnel) {
 			l.setupsBy = earlier(l.setupsBy, u.by)
 			continue
 		}
+		if r := t.loop.relay; r != nil {
+			l.await(t, time.Now(), r.s.cfg.ReadTimeout)
+			continue
+		}
 		if timeout := t.clock.timeout; timeout > 0 {
 			t.loop.list = l.idleListFor(timeout)
 			t.loop.list.push(t)
@@ -463,6 +478,11 @@ func (l *tunnelLoop) arm() {
 			next = at
 		}
 	}
+	for _, li := range l.relays {
+		if li.head != nil {
+			next = earlier(next, li.head.loop.relay.by)
+		}
+	}
 	if next.IsZero() {
 		return
 	}
@@ -485,7 +505,7 @@ func (l *tunnelLoop) clocks() {
 				continue
 			}
 			if slices.ContainsFunc(forced, func(ctx context.Context) bool {
-				return t.force == ctx || t.loop.setup.waitsUnder(ctx)
+				return t.force == ctx || t.loop.setup.waitsUnder(ctx) || t.loop.relay.waitsUnder(ctx)
 			}) {
 				cut = append(cut, t)
 			}
@@ -496,6 +516,8 @@ func (l *tunnelLoop) clocks() {
 	for _, t := range cut {
 		if t.loop.setup != nil {
 			l.abandon(t)
+		} else if t.loop.relay != nil {
+			l.endRelay(t)
 		} else if !t.loop.left {
 			t.cut("shutdown")
 			for i := range t.halves {
@@ -509,6 +531,7 @@ func (l *tunnelLoop) clocks() {
 			l.idled(t)
 		}
 	}
+	l.expireRelays()
 	if !l.setupsBy.IsZero() && !time.Now().Before(l.setupsBy) {
 		l.expire(time.Now())
 	}

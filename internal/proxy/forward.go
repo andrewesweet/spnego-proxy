@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -222,6 +223,7 @@ func newClientSession(ctx context.Context, conn net.Conn, cfg Config) *ClientSes
 		cfg:        cfg,
 		clientAddr: conn.RemoteAddr().String(),
 		fast:       fastPathAllowed(&cfg),
+		loopAfter:  cmp.Or(cfg.loopAfter, loopAfterRequests),
 	}
 	s.reqReader = newHeadReader(s.conn)
 	return s
@@ -271,7 +273,7 @@ func (s *ClientSession) run() {
 	// which is bound to another host: it has already been read and must now
 	// be routed again on a fresh connection instead of being refused (D6).
 	var pending *http.Request
-	for iter := 0; ; iter++ {
+	for iter := s.first; ; iter++ {
 		s.retryClient, s.interim = false, false
 		req := pending
 		pending = nil
@@ -283,11 +285,12 @@ func (s *ClientSession) run() {
 				return
 			}
 			if fast.out != nil {
-				if s.relayFast(fast) || s.retryClient {
-					continue
+				if !s.relayFast(fast) && !s.retryClient || s.joinsLoop() {
+					return
 				}
-				return
+				continue
 			}
+			s.plain = 0
 			if req == nil {
 				return
 			}

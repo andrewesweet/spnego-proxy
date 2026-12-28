@@ -61,6 +61,7 @@ type Config struct {
 	force   context.Context // cancelled only at the drain deadline
 	// clientKeepAlive is set if accepted connections have the settings of KeepAlive.
 	clientKeepAlive bool
+	loopAfter       int // for tests, replaces loopAfterRequests if it is not 0
 	Upstream        string
 	Provider        TokenProvider
 	Pseudonym       string

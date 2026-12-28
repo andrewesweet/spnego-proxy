@@ -137,9 +137,15 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 		})
 	}
 
+	return s.relayFastReply((*fr.out)[:headLen], up, body)
+}
+
+// relayFastReply relays the response to the request with the given rewritten
+// head. up is nil if all of the request has been sent.
+func (s *ClientSession) relayFastReply(sent []byte, up *upload, body *uploadBody) bool {
 	r := s.upstreamReader
 	head := r.peekHead()
-	isHEAD := bytes.HasPrefix(*fr.out, []byte(http.MethodHead+" "))
+	isHEAD := isHeadRequest(sent)
 	// Only the general path relays an answer that beat the upload.
 	if up != nil && up.finished() && up.err == nil {
 		up = nil
@@ -152,7 +158,7 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 			return s.sendFastResponse(rewritten, bodyLen)
 		}
 	}
-	req := parseSentRequest((*fr.out)[:headLen])
+	req := parseSentRequest(sent)
 	req.Body = http.NoBody
 	if up != nil {
 		req.Body = body
@@ -160,13 +166,18 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 	return s.relayReply(req, up)
 }
 
+func isHeadRequest(head []byte) bool { return bytes.HasPrefix(head, []byte(http.MethodHead+" ")) }
+
 // peekHead waits for the next message and returns its head without taking it. It
 // returns nothing if the head did not arrive in one piece. It must not wait for
 // the rest: only the general path knows a head that ends with bare LF or that is
 // already wrong.
 func (r *headReader) peekHead() []byte {
 	if _, err := r.Peek(1); err != nil {
-		return nil // the general path meets it again
+		if !isTimeoutError(err) { // the end of an upload may cut the wait short
+			r.src.failed = err // the general path meets it again
+		}
+		return nil
 	}
 	buffered, _ := r.Peek(r.Reader.Buffered())
 	return buffered[:headEnd(buffered)]
@@ -240,8 +251,17 @@ func (s *ClientSession) sendFastResponse(out []byte, bodyLen int64) bool {
 	part, _ := s.upstreamReader.Peek(int(min(bodyLen, int64(s.upstreamReader.Reader.Buffered()))))
 	out = append(out, part...)
 	_, _ = s.upstreamReader.Discard(len(part))
+	return s.finishFastResponse(out, bodyLen-int64(len(part))) && !closing
+}
+
+// finishFastResponse writes out to the client and then the last rest bytes of the
+// body, which the upstream proxy still has to send or an event loop has read.
+func (s *ClientSession) finishFastResponse(out []byte, rest int64) bool {
 	_, err := s.conn.Write(out)
-	rest := bodyLen - int64(len(part))
+	if read := min(rest, int64(len(s.upstreamReader.src.pushed))); err == nil && read > 0 {
+		_, err = copyExactly(s.conn, s.upstreamReader, read)
+		rest -= read
+	}
 	if err == nil {
 		rest, err = spliceBody(s.conn, s.proxyConn.Conn, rest, s.cfg.ResponseTimeout)
 	}
@@ -252,7 +272,7 @@ func (s *ClientSession) sendFastResponse(out []byte, bodyLen int64) bool {
 		logForwardError(err, s.proxyConn.RemoteAddr(), s.conn.RemoteAddr())
 		return false
 	}
-	return !closing
+	return true
 }
 
 // copyExactly copies n bytes. A shorter source is an error.

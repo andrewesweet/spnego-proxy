@@ -15,6 +15,10 @@ type (
 
 func (*tunnel) joinLoop(func()) bool { return false }
 
+const loopAfterRequests = 0
+
+func (*ClientSession) joinsLoop() bool { return false }
+
 // directListener accepts clients for the event loops, elsewhere.
 type directListener struct{}
 
