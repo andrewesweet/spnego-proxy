@@ -97,10 +97,15 @@ fn serve(move hub: Hub, opts: Options, signals: std.sys.SignalWatcher)
         tasks.push_linear(fork {
             provide { Kdc.Mit(principal, spn) } { token_task(hub) }
         })
-        tasks.push_linear(fork { name_task(hub, hub.upstream_names) })
-        for _ in 0..NAME_TASKS {
-            tasks.push_linear(fork { name_task(hub, hub.names) })
+        if looks_up_upstream(hub.config) {
+            tasks.push_linear(fork { name_task(hub, hub.upstream_names) })
         }
+        if !hub.config.noproxy.is_empty() {
+            for _ in 0..NAME_TASKS {
+                tasks.push_linear(fork { name_task(hub, hub.names) })
+            }
+        }
+        let others = tasks.len()
         for id in 0..hub.lanes {
             tasks.push_linear(fork { provide { Kdc.Mit(principal, spn) } { run_lane(hub, id) } })
         }
@@ -126,13 +131,20 @@ fn serve(move hub: Hub, opts: Options, signals: std.sys.SignalWatcher)
         }
         hub.dismiss()
         // A name server or a KDC may still keep a task that no client waits for.
-        if !ended(hub, NAME_TASKS + 2, end) {
+        if !ended(hub, others, end) {
             Log.event(.Warn, "a lookup or login did not stop in time, forcing exit", [])
             std.os.exit(0)
         }
         tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
     Hub.free(move hub)
+}
+
+/// Whether the way to the upstream proxy starts with a lookup. For an address
+/// it doesn't, and a task that waits for one would only hold memory.
+fn looks_up_upstream(config: Config) -> bool {
+    let .Some(hp) = split_host_port(config.upstream) else { return false }
+    (try std.sys.IpAddr.parse(hp.host)).is_err()
 }
 
 /// Waits for `tasks` more tasks to finish, and says whether they did by `end`.
