@@ -45,13 +45,15 @@ pub struct Activity {
 }
 
 const NOT_STUCK: u64 = u64::MAX;
+/// The time of the last byte, while no tunnel has begun.
+const ASLEEP: u64 = u64::MAX;
 
 impl Activity {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {
             origin: Instant::now(),
-            last: AtomicU64::new(0),
+            last: AtomicU64::new(ASLEEP),
             stuck: [const { AtomicU64::new(NOT_STUCK) }; 2],
         }
     }
@@ -60,8 +62,15 @@ impl Activity {
         u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(NOT_STUCK - 1)
     }
 
-    pub fn touch(&self) {
+    /// The tunnel begins. An ordinary exchange before that needs no times.
+    fn start(&self) {
         self.last.store(self.now(), Ordering::Relaxed);
+    }
+
+    pub fn touch(&self) {
+        if self.last.load(Ordering::Relaxed) != ASLEEP {
+            self.last.store(self.now(), Ordering::Relaxed);
+        }
     }
 
     fn wrote<T>(&self, side: Side, result: &Poll<T>) {
@@ -560,7 +569,7 @@ impl Relay {
         abortive(&server, true);
         let tls12 = server.tls12();
         let mut down_first = false;
-        activity.touch();
+        activity.start();
         let mut probe = std::pin::pin!(
             (client.tcp().is_some() || server.tcp().is_some())
                 .then(|| tokio::time::sleep(Duration::ZERO))

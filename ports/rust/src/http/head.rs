@@ -174,6 +174,19 @@ impl Fields {
         self.lines.push(Line { name, value, known });
     }
 
+    /// The same as [`Self::push`] for a value in pieces, without the formatter.
+    pub fn push_parts<'a>(&mut self, name: impl Into<Name<'a>>, value: &[&[u8]]) {
+        let Name { text, bit: known } = name.into();
+        let name = self.add(|out| out.extend_from_slice(text.as_bytes()));
+        let value = self.add(|out| {
+            for part in value {
+                out.extend_from_slice(part);
+            }
+        });
+        self.known |= known;
+        self.lines.push(Line { name, value, known });
+    }
+
     /// Replaces every line of a field with one.
     pub fn set<'a>(&mut self, name: impl Into<Name<'a>>, value: impl Display) {
         let name = name.into();
@@ -220,17 +233,58 @@ impl Fields {
 
     /// Writes every field as a header line.
     pub fn write_to(&self, out: &mut Vec<u8>) {
-        for field in self.iter() {
-            out.extend_from_slice(field.name);
+        let mut lines = self.lines.iter().peekable();
+        while let Some(line) = lines.next() {
+            if let Some(mut end) = self.as_written(line) {
+                // Lines that follow each other in the received head go out together.
+                while let Some(next) =
+                    lines.next_if(|next| next.name.start == end && self.as_written(next).is_some())
+                {
+                    end = next.value.end + 2;
+                }
+                out.extend_from_slice(&self.received[line.name.start..end]);
+                continue;
+            }
+            out.extend_from_slice(self.text(line.name));
             out.extend_from_slice(b": ");
-            out.extend_from_slice(field.value);
+            out.extend_from_slice(self.text(line.value));
             out.extend_from_slice(b"\r\n");
         }
+    }
+
+    /// Where a line ends in the received head, if it has the form there that this proxy writes.
+    fn as_written(&self, line: &Line) -> Option<usize> {
+        let end = line.value.end + 2;
+        (line.value.start == line.name.end + 2
+            && self.received.get(line.name.end..line.value.start) == Some(b": ")
+            && self.received.get(line.value.end..end) == Some(b"\r\n"))
+        .then_some(end)
     }
 
     /// Room for the lines that `write_to` writes.
     fn written_len(&self) -> usize {
         self.received.len() + self.added.len() + 4 * self.lines.len()
+    }
+}
+
+/// A number in decimal digits.
+pub struct Digits([u8; 20], usize);
+
+impl Digits {
+    pub fn new(mut number: u64) -> Self {
+        let mut out = Self([0; 20], 20);
+        loop {
+            out.1 -= 1;
+            out.0[out.1] = b'0' + (number % 10) as u8;
+            number /= 10;
+            if number == 0 {
+                return out;
+            }
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0[self.1..]
     }
 }
 
@@ -374,7 +428,7 @@ impl RequestHead {
 pub struct ResponseHead {
     pub version: Version,
     pub status: u16,
-    pub reason: String,
+    pub reason: Bytes,
     pub fields: Fields,
 }
 
@@ -712,7 +766,54 @@ fn parse_response_with<'h>(
     Ok(ResponseHead {
         version: Version::from_minor(parsed.version),
         status,
-        reason: parsed.reason.unwrap_or_default().to_owned(),
+        reason: match parsed.reason {
+            Some(reason) if !reason.is_empty() => head.slice_ref(reason.as_bytes()),
+            _ => Bytes::new(),
+        },
         fields: fields(head, parsed.headers),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lines that go out as they came share a copy, and all others are written anew.
+    #[test]
+    fn fields_are_written_the_same_way_whatever_their_form() {
+        let head =
+            b"A: 1\r\nB:2\r\nC: 3 \r\nD:\r\nE: \r\nF: 6\r\nG: 7\r\nH: 8\nI: 9\r\nJ : 10\r\n \
+                     more\r\nK: 11\r\nK: 12\r\nL: \t13\r\n\r\n";
+        let head = Bytes::from([&b"HTTP/1.1 200 \r\n"[..], head].concat());
+        let names = ["A", "B", "F", "G", "I", "K", "L"];
+        for gone in 0..1 << names.len() {
+            let mut fields = parse_response(&head).unwrap().fields;
+            for (bit, name) in names.into_iter().enumerate() {
+                if gone >> bit & 1 == 1 {
+                    fields.remove(name);
+                }
+            }
+            fields.push("M", 14);
+            fields.push_parts("N", &[b"1", b"5"]);
+            let mut expected = Vec::new();
+            for field in fields.iter() {
+                for part in [field.name, b": ", field.value, b"\r\n"] {
+                    expected.extend_from_slice(part);
+                }
+            }
+            let mut written = Vec::new();
+            fields.write_to(&mut written);
+            assert_eq!(written, expected);
+        }
+    }
+
+    #[test]
+    fn digits_are_those_of_the_formatter() {
+        for number in [0, 9, 10, 200, 65_536, u64::MAX] {
+            assert_eq!(
+                Digits::new(number).as_bytes(),
+                number.to_string().as_bytes()
+            );
+        }
+    }
 }

@@ -19,11 +19,12 @@ use crate::auth::queue::{Stamp, Tokens};
 use crate::dial::{Conn, Dialer, Upstream};
 use crate::error::ProxyError;
 use crate::exchange::{
-    Done, Failure, LINGER, Terms, exchange, final_head, relay_response, response_head, via,
+    Done, Failure, LINGER, Terms, exchange, final_head, relay_response, response_head,
+    version_digits,
 };
 use crate::http::body::{Framing, FramingError, request_framing};
 use crate::http::head::{
-    REQUEST_HOP_BY_HOP, RequestError, RequestHead, Target, Version, parse_request,
+    Digits, REQUEST_HOP_BY_HOP, RequestError, RequestHead, Target, parse_request,
 };
 use crate::http::name;
 use crate::http::wire::{Patience, Progress, ReadError, Source};
@@ -592,11 +593,19 @@ impl Session<'_> {
     /// Replaces the fields that belong to the client's connection with this proxy's own.
     fn prepare(&self, head: &mut RequestHead, framing: Framing) {
         head.fields.remove_hop_by_hop(REQUEST_HOP_BY_HOP);
+        let pseudonym = self.config.pseudonym.as_bytes();
+        let version = version_digits(head.version);
         head.fields
-            .push(name::VIA, via(head.version, &self.config.pseudonym));
+            .push_parts(name::VIA, &[version, b" ", pseudonym]);
         match framing {
-            Framing::Length(length) => head.fields.push(name::CONTENT_LENGTH, length),
-            Framing::Chunked => head.fields.push(name::TRANSFER_ENCODING, "chunked"),
+            Framing::Length(length) => {
+                let length = Digits::new(length);
+                head.fields
+                    .push_parts(name::CONTENT_LENGTH, &[length.as_bytes()]);
+            }
+            Framing::Chunked => head
+                .fields
+                .push_parts(name::TRANSFER_ENCODING, &[b"chunked"]),
             Framing::None | Framing::UntilClose => {}
         }
     }
@@ -845,8 +854,8 @@ impl Session<'_> {
         };
         match result {
             Ok(conn) => {
-                let via = via(Version::Http11, &self.config.pseudonym);
-                let answer = format!("HTTP/1.1 200 OK\r\nVia: {via}\r\n\r\n");
+                let pseudonym = &self.config.pseudonym;
+                let answer = format!("HTTP/1.1 200 OK\r\nVia: 1.1 {pseudonym}\r\n\r\n");
                 self.open_tunnel(conn, answer.into_bytes(), head)
             }
             Err(error) => self.answer(error, true).await,
