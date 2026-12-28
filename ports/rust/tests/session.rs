@@ -1165,6 +1165,7 @@ async fn an_idle_client_occupies_a_place_and_an_excess_client_gets_an_empty_503(
     let config = Arc::new(config(upstream.addr, tokens));
     let run = tokio::spawn(spnego_proxy::server::run(
         listener,
+        1,
         config,
         Some(1),
         Some(Duration::from_secs(2)),
@@ -1708,5 +1709,70 @@ async fn busy_tunnels_do_not_delay_the_end_of_the_drain() {
         let (total, end) = client.join().unwrap();
         assert!(total > 10 << 20, "{total} bytes");
         assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+    }
+}
+
+/// TUNNEL-17. Each of three threads has a tunnel. All of them answer, and all end at D.
+#[tokio::test]
+async fn tunnels_on_every_thread_are_served_and_cut() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let mut wire = Wire::new(listener.accept().await.unwrap().0);
+            tokio::spawn(async move {
+                wire.read_head_bytes().await.unwrap();
+                wire.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                while let Ok(data) = wire.read_exact(4).await {
+                    wire.write_all(&data).await.unwrap();
+                }
+            });
+        }
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let (tokens, _) = ok_tokens("tok");
+    let run = tokio::spawn(spnego_proxy::server::run(
+        listener,
+        3,
+        Arc::new(config(upstream, tokens)),
+        None,
+        Some(Duration::from_millis(100)),
+        shutdown.clone(),
+    ));
+    let workers = || {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|task| std::fs::read_to_string(task.unwrap().path().join("comm")).ok())
+            .filter(|name| name.trim() == "worker")
+            .count()
+    };
+    let before = workers();
+    let mut clients = Vec::new();
+    for _ in 0..6 {
+        let mut client = Wire::connect(addr).await;
+        client
+            .write_all(b"CONNECT x.test:443 HTTP/1.1\r\nHost: x.test:443\r\n\r\n")
+            .await
+            .unwrap();
+        let head = parse_head(&client.read_head_bytes().await.unwrap());
+        assert_eq!(head.status(), 200);
+        clients.push(client);
+    }
+    for (number, client) in clients.iter_mut().enumerate() {
+        let data = format!("{number:04}");
+        client.write_all(data.as_bytes()).await.unwrap();
+        assert_eq!(client.read_exact(4).await.unwrap(), data.as_bytes());
+    }
+    if cfg!(target_os = "linux") {
+        assert!(workers() >= before + 2, "{} threads", workers());
+    }
+    shutdown.cancel();
+    assert!(!run.await.unwrap(), "nothing was cut");
+    for client in &mut clients {
+        let (rest, error) = client.read_to_eof().await;
+        assert_eq!(rest, b"");
+        assert_eq!(error.unwrap().kind(), std::io::ErrorKind::ConnectionReset);
     }
 }

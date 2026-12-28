@@ -104,7 +104,7 @@ impl RunningProxy {
         let shutdown = CancellationToken::new();
         let token = shutdown.clone();
         let run = tokio::spawn(async move {
-            server::run(listener, Arc::new(config), None, drain, token).await
+            server::run(listener, 1, Arc::new(config), None, drain, token).await
         });
         Self {
             addr,
