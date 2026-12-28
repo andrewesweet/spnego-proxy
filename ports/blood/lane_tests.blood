@@ -405,6 +405,77 @@ test "an agreement that comes after the setup limit does not open the tunnel" {
     }
 }
 
+/// Gives slot `i` a server that has the request already, and answers its far end.
+fn Rig.meet_server(mut r: Rig, i: u64) -> Wire
+    needs { TestC, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    let (far, near) = socket_pair()
+    r.l.slots[i].session.server = wire_on(near)
+    r.l.slots[i].session.server.serial = r.l.next_serial()
+    r.l.slots[i].session.server_ready(r.hub.config, 0)
+    r.l.serve(r.hub, i, 0)
+    wire_on(far)
+}
+
+test "a setup with an earlier limit that arrives while the loop sleeps ends at its own limit" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let ask = "CONNECT peer.example:443 HTTP/1.1\r\nHost: peer.example:443\r\n\r\n"
+        let r = new_rig()?
+        r.l.slots[0].session.retire_server()
+        r.l.close_retired(0)
+        r.l.slots[0].session.phase = .Head
+        r.hub.config.tunnel_setup_timeout = 10 * SECOND
+        say(mut r.client, ask)
+        r.go_on()
+        let first_far = r.meet_server(0)
+        // The heap may still hold the idle limit of the tunnel before it.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: (300 * MS).to_i64() })
+        r.l.fire_timers(r.hub, 300 * MS)
+        // The loop would now sleep until the first limit.
+        assert r.l.next_timeout(300 * MS) == .Some(10 * SECOND - 300 * MS)
+
+        r.hub.config.tunnel_setup_timeout = SECOND
+        let (near, side) = socket_pair()
+        let second = wire_on(near)
+        let _ = r.hub.active.fetch_add(1, .SeqCst)
+        say(mut second, ask)
+        r.l.admit(r.hub, side, 300 * MS, false)
+        for _ in 0..RIG_TURNS {
+            if r.l.slots[1].session.phase is .Token { break }
+            r.turn()
+        }
+        let second_far = r.meet_server(1)
+        assert r.l.next_timeout(300 * MS) == .Some(SECOND)
+
+        // Both servers agree in the turn in which the second limit ends.
+        say(mut first_far, "HTTP/1.1 200 OK\r\n\r\n")
+        say(mut second_far, "HTTP/1.1 200 OK\r\n\r\n")
+        std.sys.Clock.Test.advance(std.time.Duration { ns: SECOND.to_i64() })
+        r.turn()
+        assert read_wire(mut r.client) && read_wire(mut second)
+        assert std.bytes.starts_with(r.client.rx.view_of(), "HTTP/1.1 200 ")
+        assert std.bytes.starts_with(second.rx.view_of(), "HTTP/1.1 504 ")
+        close_wire(first_far)
+        close_wire(second_far)
+        close_wire(second)
+        r.end()
+    }
+}
+
+test "a cut that comes between the look at the clock and the wait ends the tunnel" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        // The loop has looked at the clock, and would sleep until the idle limit.
+        assert r.l.next_timeout(std.sys.Clock.now()) is .Some(wait) && wait > 0
+        r.hub.force.store(true, .SeqCst)
+        r.hub.boxes[0].waker.wake()
+        // The clock stands still, so no timer can end the tunnel in place of the cut.
+        r.turn()
+        assert !r.is_live()
+        assert !read_wire(mut r.client) && (r.client.eof || r.client.broken)
+        r.end()
+    }
+}
+
 test "a token that comes after the setup limit starts no dial" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
