@@ -162,7 +162,7 @@ A negative duration fails start-up with status 1. This covers `-dial-timeout`,
 | D | `-drain-timeout`, default `30s` | Time from SIGINT or SIGTERM to process exit. `0` exits at the signal. |
 | K | `-max-conns`, default `512` | Client connections served at once. Zero or less is no limit. |
 | S | `-tunnel-setup-timeout`, default `10m` | Admission of a valid CONNECT to its outcome. Zero disables it. |
-| R | `-response-timeout`, default `5m` | Wait for the next response byte. Zero disables it. |
+| R | `-response-timeout`, default `5m` | Wait for the next response byte. The time in which the kernel still sends the request does not count, but bytes in the server's own receive buffer are sent. The limit does not run while the proxy itself still holds a part of the request. Once the kernel holds the rest, a server that reads nothing is given up after twice this time at most. Zero disables it. |
 | T | `-idle-timeout`, default `5m` | Shared tunnel silence clock and each direction's blocked-write clock. Zero disables it. |
 | B | `524288` bytes | Bytes held for one direction of one exchange, including refusal data and excluding header sections. Fixed before the exchange starts. |
 | F | `5s` | Final drain, and a client that takes nothing of a refusal. Fixed, no flag. |

@@ -641,3 +641,57 @@ lone percent signs, dots, slashes and `#`, for nine methods on both routes, in
 both forms and with user information. One compares the TRACE echo, one the log line.
 
 No new FFI or C. A forwarded request in absolute form costs one more comparison.
+
+## Round two, part B, 28 December 2026
+
+Every figure is new/old with the 95 % interval, from 6 paired blocks on the
+laptop. One core unless the row says otherwise. An idea of the first batch is
+compared with 3df07db, the later ones with the state before them.
+
+| Idea | Aimed at | New/old | Result |
+| --- | --- | --- | --- |
+| 1. `pipe`: the first 16 pipes of a loop hold 512 KiB | S3 CPU down, up; S4 CPU | 0.778 [0.743, 0.806], 0.782 [0.731, 0.813]; 0.758 [0.702, 0.779] | kept |
+| 2. `body`: the first read of a message takes 16 KiB, not 64 | S3 CPU down, up | 0.950 [0.903, 0.976], 0.959 [0.873, 0.986] | kept |
+| 3. `heads`: a head is read with fewer passes and one call less | S1max | 1.044 [1.032, 1.073] | kept |
+| 4. `slots`: state exists only while it is used | S5 memory | 0.894 [0.871, 0.919] | kept; S1max 0.981 [0.964, 0.992] |
+| 5. `tunnel`: options from the listener, `accept4`, no second wake-up | S2 CPU | 0.963 [0.932, 1.015] | rejected: no gain shown |
+| 6. `open`: idea 5, and the first read right after the accept | S2 CPU | 1.042 [0.963, 1.062] | rejected: no gain shown |
+| Shared `b4`: the loop with the fewest connections, two cores | S1max | 1.018 [0.993, 1.103] | rejected: no gain shown |
+| Shared `b7`: the loop makes the token | S2 CPU | 0.930 [0.901, 0.978] | rejected: S5 memory 1.075 [1.042, 1.107] |
+| Shared `loop`: `b7` with a buffer that fits the token | S2 CPU | 0.926 [0.888, 0.989] | kept; S5 memory 0.982 [0.968, 1.003] |
+| Shared `pgo`: build with a profile, over ideas 1 to 4 | S1max | 1.083 [1.051, 1.107] | kept; S1 CPU 0.887 [0.859, 0.936] |
+
+- **Two ideas were left unused.** The profile showed no other large cost that
+  could go without weakening a rule.
+- **Ideas 5 and 6 save system calls and no CPU time.** 62 tunnels of S2 took 3,500
+  calls before idea 6 and 3,019 after it. The laptop saw nothing of that.
+- **Ideas 1 to 4 with the profile**, commit 20af6ee against 3df07db: S1max 1.131
+  [1.109, 1.144], S1 CPU 0.889 [0.880, 0.910], S2 CPU 0.901 [0.844, 0.960],
+  S3 CPU 0.661 [0.643, 0.686] down and 0.668 [0.642, 0.724] up, S4 CPU 0.725
+  [0.690, 0.758], S5 memory 0.888 [0.879, 0.898]. That commit has neither `loop`
+  nor the repairs below.
+
+**Faults found and repaired.** The first two came from a list of faults in another
+port, the others from the one review by Astra. It also found two faults in
+idea 6, which went away with it. The lab had seen none of them.
+
+| Fault | Repair | Proof |
+| --- | --- | --- |
+| An answer or a token in the same turn as the end of S still counted | Nothing from the far side counts once S has passed | Two tests |
+| Bytes in the kernel's send buffer counted as sent, so R could end a slow upload | At the end of R the loop asks the kernel whether it was still sending | `process_checks.py slow` |
+| After a failed write one direction could hold 64 KiB above B | The last read takes only what is left of B | A test |
+| No token for a user with a name of 1,500 letters, only with `loop` | The trial AP-REQ gives the size of the buffer | `check_srv.sh` |
+| Two tests needed pipes above 64 KiB, which the kernel may refuse | They ask for the size that was granted | The tests |
+
+`process_checks.py clocks` fills the only loop with bulk tunnels, and the limits
+T, R and D and the end of a TLS 1.2 upstream still come within 50 ms.
+
+**Foreign calls.** No Blood `unsafe`. New are `fcntl` for the size of a pipe,
+`recv` with `MSG_PEEK` for the probe of an idle connection, `getsockopt` for
+`TCP_INFO`, and `proxy_krb_room` in the shim, which grew by 8 lines.
+
+**The profile** is that of the last commit that changed code. The README says how
+it is taken. It needs clang 19 with its runtime and `llvm-profdata` 19. On a
+machine with 8 CPUs the command was
+`LAB_GENERATOR_CPUS=6-7 LAB_UPSTREAM_CPUS=4-5 tools/profile.sh`, for a proxy on
+one core.
