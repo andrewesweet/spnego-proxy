@@ -560,7 +560,7 @@ test "a lane that cannot splice lends no pipe even with a spare" {
 
 test "one transfer through a pipe fills the bound and never passes it" {
     provide { std.sys.Net.Live, std.sys.Stdio.Null, Sockets, TestC } {
-        for waiting in [0u64, 1, 200_000] {
+        for (bound, waiting) in [(MOST_HELD, 0u64), (MOST_HELD, 1u64), (MOST_HELD, 200_000u64), (MOST_TUNNELLED, 0u64), (MOST_TUNNELLED, 200_000u64)] {
             let (far, near) = socket_pair()
             let grown = IntOption { value: 4 * 1024 * 1024 }
             // SO_SNDBUF, so that the peer has more on its way than B.
@@ -568,17 +568,17 @@ test "one transfer through a pipe fills the bound and never passes it" {
             let source = wire_on(far)
             source.tx.resize(2 * 1024 * 1024, 'x')
             let f = std.os.from_raw(far)
-            let _ = std.sys.Net.send_from(f, source.tx, 0) ?? 0
+            let sent = std.sys.Net.send_from(f, source.tx, 0) ?? 0
             let _ = std.os.into_raw(move f)
             let (from, to) = (wire_on(near), Wire.new())
             to.tx.resize(waiting, 'y')
             let pipes = Pipes { empty: [], open: 0 }
             let ends = pipes.lend() ?? Pipe { out: -1, into: -1 }
-            to.piped = pipes.fill(mut from, mut to, ends, std.u64.MAX)
-            assert to.piped > 0 && to.waiting() <= MOST_HELD
+            to.piped = pipes.fill(mut from, mut to, ends, std.u64.MAX, bound)
+            assert to.piped > 0 && to.waiting() <= bound
             // A user with many pipes gets small ones from the kernel.
-            let granted = std.num.min(Sockets.control(ends.into, F_GETPIPE_SZ, 0).to_u64(), MOST_HELD - waiting)
-            assert to.piped > granted / 2
+            let granted = std.num.min(Sockets.control(ends.into, F_GETPIPE_SZ, 0).to_u64(), bound - waiting)
+            assert to.piped > std.num.min(granted, sent) / 2
             pipes.drop(mut to)
             close_raw(far)
             close_raw(near)

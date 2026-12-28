@@ -440,10 +440,12 @@ fn Spares.take_back(mut p: Spares, mut b: std.bytes.Bytes) {
 
 /// The most pipes that one loop opens. Connections beyond that copy their bytes.
 const PIPES: u64 = 64
-/// The first pipes of a loop hold as much as one direction may. The usual size,
-/// 64 KiB, costs a pair of calls each time. Later pipes keep it, because the
-/// system limits the pages that all pipes of one user take together.
-const LARGE_PIPES: u64 = 16
+/// The first pipes of a loop hold as much as one direction of a tunnel may. The
+/// usual size, 64 KiB, costs a pair of calls each time. Later pipes keep it,
+/// because Linux lets all pipes of one user take 64 MiB together, and makes new
+/// ones tiny after that. So the loops of the process share this many.
+const LARGE_PIPES: u64 = 48
+const LARGE_PIPES_EACH: u64 = 16
 /// Moving less than this at once costs more than copying it.
 const WORTH_A_PIPE: u64 = 16384
 /// Empty pipes beyond this are closed, so that they do not use up descriptors.
@@ -452,6 +454,8 @@ const SPARE_PIPES: u64 = 8
 struct Pipes {
     empty: Vec<Pipe>
     open: u64
+    /// How many of the open pipes may be large.
+    large: u64 = LARGE_PIPES_EACH
     /// The system does not allow splice, so every byte is copied.
     refused: bool = false
 }
@@ -470,7 +474,7 @@ fn Pipes.lend(mut p: Pipes) -> Option<Pipe> needs { Sockets } {
     let ends = Pipe { out: -1, into: -1 }
     if Sockets.pipe(mut ends, PIPE_FLAGS) != 0 { return .None }
     p.open += 1
-    if p.open <= LARGE_PIPES { let _ = Sockets.control(ends.into, F_SETPIPE_SZ, MOST_HELD) }
+    if p.open <= p.large { let _ = Sockets.control(ends.into, F_SETPIPE_SZ, MOST_TUNNELLED) }
     .Some(ends)
 }
 
@@ -500,10 +504,11 @@ fn close_pipe(ends: Pipe) needs { std.sys.Net } {
     close_raw(ends.into)
 }
 
-/// Fills the empty pipe of `to` from `from`. Answers how many bytes went in.
-fn Pipes.fill(mut p: Pipes, mut from: Wire, mut to: Wire, ends: Pipe, most: u64) -> u64 needs { Sockets } {
+/// Fills the empty pipe of `to` from `from`, up to `bound` bytes on their way to
+/// `to`. Answers how many bytes went in.
+fn Pipes.fill(mut p: Pipes, mut from: Wire, mut to: Wire, ends: Pipe, most: u64, bound: u64) -> u64 needs { Sockets } {
     to.pipe = .Some(ends)
-    let n = Sockets.splice(from.fd, 0, ends.into, 0, std.num.min(most, MOST_HELD - to.waiting()), SPLICE_FLAGS) catch {
+    let n = Sockets.splice(from.fd, 0, ends.into, 0, std.num.min(most, bound - to.waiting()), SPLICE_FLAGS) catch {
         std.os.Errno { code } => {
             // The pipe is empty, so it is the socket that has nothing.
             from.bulky = false
@@ -555,6 +560,7 @@ pub fn run_lane(hub: Hub, id: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let .Ok(poller) = hub.boxes[id].home.try_recv() else { return }
     let l = Lane.new(id, poller)
+    l.pipes.large = std.num.clamp(LARGE_PIPES / hub.lanes, 1, LARGE_PIPES_EACH)
     l.watch_listener(hub, true)
     let ready: Vec<std.sys.PollEvent> = []
     while !l.stopping || l.live > 0 {
@@ -822,7 +828,7 @@ fn Lane.read_client(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
     if l.slots[i].session.client.bulky {
         let most = l.slots[i].session.plain_up()
         if most >= WORTH_A_PIPE && l.pipes.lend() is .Some(ends) {
-            let n = l.pipes.fill(mut l.slots[i].session.client, mut l.slots[i].session.server, ends, most)
+            let n = l.pipes.fill(mut l.slots[i].session.client, mut l.slots[i].session.server, ends, most, l.slots[i].session.most_held())
             l.slots[i].session.piped_up(n)
             return n > 0
         }
@@ -837,7 +843,7 @@ fn Lane.read_server(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
     if l.slots[i].session.server.bulky {
         let most = l.slots[i].session.plain_down()
         if most >= WORTH_A_PIPE && l.pipes.lend() is .Some(ends) {
-            let n = l.pipes.fill(mut l.slots[i].session.server, mut l.slots[i].session.client, ends, most)
+            let n = l.pipes.fill(mut l.slots[i].session.server, mut l.slots[i].session.client, ends, most, l.slots[i].session.most_held())
             l.slots[i].session.piped_down(n)
             return n > 0
         }
