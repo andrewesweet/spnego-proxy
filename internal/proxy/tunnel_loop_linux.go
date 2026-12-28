@@ -156,13 +156,10 @@ func newTunnelLoop() (*tunnelLoop, error) {
 // joinLoop hands t to a loop, which calls done after the tunnel's log line. It
 // reports false if the tunnel needs goroutines of its own.
 func (t *tunnel) joinLoop(done func()) bool {
-	var fds [2]int
-	for side := range fds {
-		conn, ok := t.halves[side].src.(*net.TCPConn)
-		if !ok {
-			return false
-		}
-		if fds[side] = socketFD(conn); fds[side] < 0 {
+	var conns [2]*net.TCPConn
+	for side := range conns {
+		var ok bool
+		if conns[side], ok = t.halves[side].src.(*net.TCPConn); !ok {
 			return false
 		}
 	}
@@ -170,19 +167,25 @@ func (t *tunnel) joinLoop(done func()) bool {
 	if len(tunnelLoops.all) == 0 {
 		return false
 	}
-	l := tunnelLoops.all[int(tunnelLoops.next.Add(1))%len(tunnelLoops.all)]
-	return l.join(t, fds, done)
-}
-
-func socketFD(conn *net.TCPConn) int {
-	fd := -1
-	if raw, err := conn.SyscallConn(); err == nil {
-		_ = raw.Control(func(p uintptr) { fd = int(p) })
+	client, err := takeSocket(conns[0])
+	if err != nil {
+		return false
 	}
-	return fd
+	server, err := takeSocket(conns[1])
+	if err != nil {
+		_ = client.Close()
+		return false
+	}
+	l := tunnelLoops.all[int(tunnelLoops.next.Add(1))%len(tunnelLoops.all)]
+	if !l.join(t, client, server, done) {
+		_, _ = client.Close(), server.Close()
+		return false
+	}
+	return true
 }
 
-func (l *tunnelLoop) join(t *tunnel, fds [2]int, done func()) bool {
+func (l *tunnelLoop) join(t *tunnel, client, server *loopSocket, done func()) bool {
+	fds := [2]int{client.fd, server.fd}
 	// The loop looks up each event under this lock, so it cannot touch the
 	// tunnel before it is complete.
 	l.mu.Lock()
@@ -205,6 +208,9 @@ func (l *tunnelLoop) join(t *tunnel, fds [2]int, done func()) bool {
 			return false
 		}
 	}
+	_, _ = t.halves[0].src.Close(), t.halves[1].src.Close()
+	t.halves[0].src, t.halves[1].dst = client, client
+	t.halves[1].src, t.halves[0].dst = server, server
 	for i := range t.halves {
 		h := &t.halves[i]
 		if debugLogging() {
