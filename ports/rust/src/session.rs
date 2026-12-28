@@ -125,7 +125,7 @@ enum Next {
     Continue,
     ClientOnly,
     /// The connection now belongs to a tunnel to this server.
-    Tunnel(Box<Conn>, String, Vec<u8>),
+    Tunnel(Box<Conn>, Box<str>, Vec<u8>),
     /// The client has its answer, and no more will follow.
     Close,
     /// Close with a reset, as a clean end would make a broken-off response look complete.
@@ -155,32 +155,28 @@ struct Session<'a> {
 }
 
 /// A client and a server that talk to each other through this proxy.
-struct Tunnel {
+pub struct Tunnel {
     client: Option<Prefixed<Tracked<TcpStream>>>,
     server: Option<Prefixed<Stream>>,
     activity: Arc<Activity>,
+    idle: Option<Duration>,
     relay: Relay,
 }
 
-/// Serves one client connection until it ends.
-///
-/// The part before a tunnel has its own allocation, so that the many idle tunnels do not hold it.
-pub fn serve(
+/// Serves one client connection until it ends or becomes a tunnel, which the caller has to run.
+pub async fn serve(
     client: TcpStream,
     client_addr: SocketAddr,
     config: Arc<Config>,
     shutdown: CancellationToken,
-) -> impl Future<Output = ()> + Send {
-    let idle = config.idle_timeout;
+) -> Option<Box<Tunnel>> {
     // A dual-stack listener reports IPv4 clients in mapped form.
     let client_addr = SocketAddr::new(client_addr.ip().to_canonical(), client_addr.port());
-    let conversation = Box::pin(converse(client, client_addr, config, shutdown));
-    async move {
-        if let Some(mut tunnel) = conversation.await {
-            tunnel.run(idle).await;
-        }
+    let tunnel = Box::pin(converse(client, client_addr, config, shutdown)).await;
+    if tunnel.is_none() {
         log!(Debug, "stop processing request", "client_addr" => client_addr);
     }
+    tunnel
 }
 
 /// Answers requests until the connection ends or becomes a tunnel.
@@ -263,13 +259,14 @@ impl Session<'_> {
                 let _ = client.set_zero_linger();
             }
             Next::Tunnel(server, target, answer) => {
-                let upstream = (!self.bypass).then(|| self.config.upstream.address.clone());
+                let upstream = (!self.bypass).then(|| Arc::clone(&self.config.upstream.address));
                 let activity = server.activity();
                 let client = Tracked::new(client, Side::Client, Arc::clone(&activity));
                 return Some(Box::new(Tunnel {
                     client: Some(Prefixed::new(buf, client)),
                     server: Some(Prefixed::new(server.buf, server.stream)),
                     activity,
+                    idle: self.config.idle_timeout,
                     relay: Relay::new(&answer, Some((self.client_addr, target, upstream))),
                 }));
             }
@@ -462,7 +459,7 @@ impl Session<'_> {
                 let answer = ProxyError::from(&error);
                 log!(Error, "failed to get SPNEGO token",
                 "error" => error.to_string(), "error_type" => answer.token(),
-                "client_addr" => self.client_addr, "upstream_addr" => self.config.upstream.address,
+                "client_addr" => self.client_addr, "upstream_addr" => &*self.config.upstream.address,
                 "method" => head.method_str(), "host" => head.authority.as_str());
                 if retry.is_some() {
                     ProxyError::AuthenticationRejected
@@ -479,7 +476,7 @@ impl Session<'_> {
                 log!(Error, "failed to connect to proxy",
                     "error" => error.to_string(), "error_type" => answer.token(),
                     "client_addr" => self.client_addr,
-                    "upstream_addr" => self.config.upstream.address);
+                    "upstream_addr" => &*self.config.upstream.address);
                 answer
             })?;
         Ok((conn, token, stamp))
@@ -540,7 +537,7 @@ impl Session<'_> {
         log!(Debug, "proxy request",
             "method" => head.method_str(), "host" => head.authority.as_str(),
             "proto" => head.version.as_str(), "client_addr" => self.client_addr,
-            "upstream_addr" => self.config.upstream.address);
+            "upstream_addr" => &*self.config.upstream.address);
         let next = self
             .run_exchange(&mut conn, &head, framing, closing, true, &request[sent..])
             .await;
@@ -866,20 +863,26 @@ impl Session<'_> {
     fn open_tunnel(&self, conn: Conn, answer: Vec<u8>, head: &RequestHead) -> Next {
         log!(Debug, "CONNECT tunnel established",
             "client_addr" => self.client_addr, "target" => head.authority.as_str());
-        Next::Tunnel(Box::new(conn), head.authority.as_str().to_owned(), answer)
+        Next::Tunnel(Box::new(conn), head.authority.as_str().into(), answer)
     }
 }
 
 impl Tunnel {
     /// Relays until the tunnel ends.
-    async fn run(&mut self, idle: Option<Duration>) {
+    ///
+    /// Thousands of these may be open and idle. So the future has room for little more than its timer.
+    pub async fn run(mut self: Box<Self>) {
         let end = self
             .relay
-            .run(&mut self.client, &mut self.server, &self.activity, idle)
+            .run(
+                &mut self.client,
+                &mut self.server,
+                &self.activity,
+                self.idle,
+            )
             .await;
-        let (from, to) = match self.relay.names() {
-            Some((from, to, _)) => (*from, to.as_str()),
-            None => return,
+        let Some((from, to, _)) = self.relay.names() else {
+            return;
         };
         match end {
             End::Finished => log!(Debug, "forward done", "from" => from, "to" => to),
@@ -891,6 +894,7 @@ impl Tunnel {
                     "error" => error.to_string(), "from" => from, "to" => to);
             }
         }
+        log!(Debug, "stop processing request", "client_addr" => from);
     }
 }
 
@@ -953,15 +957,17 @@ fn local_answer(head: &RequestHead) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    fn size_of_output<A, B, C, D, F>(_: fn(A, B, C, D) -> F) -> usize {
+    fn size_of_output<A, F>(_: fn(A) -> F) -> usize {
         size_of::<F>()
     }
 
     /// Thousands of tunnels may be open and idle, and each one keeps this much for its life.
     #[test]
     fn a_tunnel_needs_little_memory() {
-        let size = size_of_output(serve);
-        assert!(size <= 640, "{size} bytes");
+        let size = size_of_output(Tunnel::run);
+        assert!(size <= 400, "{size} bytes for the future");
+        let size = size_of::<Tunnel>();
+        assert!(size <= 464, "{size} bytes for the tunnel");
     }
 
     #[tokio::test]

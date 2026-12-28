@@ -413,6 +413,38 @@ fn pattern(len: usize, seed: usize) -> Vec<u8> {
         .collect()
 }
 
+/// After a burst the tunnel is idle again, and nothing may wake it.
+#[tokio::test]
+async fn an_idle_tunnel_rests_also_after_a_burst() {
+    let (mut client, client_inner) = pair().await;
+    let (mut server, server_inner) = pair().await;
+    let steps = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&steps);
+    let relay = tokio::spawn(async move {
+        let activity = Arc::new(Activity::new());
+        let client = Tracked::new(client_inner, Side::Client, Arc::clone(&activity));
+        let server = Tracked::new(server_inner, Side::Server, Arc::clone(&activity));
+        let mut relay = std::pin::pin!(relay(client, server, &activity, Some(HOUR)));
+        std::future::poll_fn(|cx| {
+            count.fetch_add(1, Ordering::Relaxed);
+            relay.as_mut().poll(cx)
+        })
+        .await
+    });
+    let burst = vec![7; 1 << 20];
+    let mut got = burst.clone();
+    let (sent, received) = tokio::join!(client.write_all(&burst), server.read_exact(&mut got));
+    sent.unwrap();
+    received.unwrap();
+    // One timer may still ring, for a write that waited.
+    sleep(IDLE).await;
+    let before = steps.load(Ordering::Relaxed);
+    sleep(IDLE * 3).await;
+    assert_eq!(steps.load(Ordering::Relaxed), before);
+    drop((client, server));
+    assert!(matches!(relay.await.unwrap(), End::Finished));
+}
+
 /// Bursts of every size, in both directions at once, with a reader that is at times too slow.
 #[tokio::test]
 async fn bulk_through_real_sockets_arrives_whole_and_in_order() {

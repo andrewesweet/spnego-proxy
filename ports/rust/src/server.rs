@@ -118,29 +118,38 @@ async fn accept(
                 let reserved = slots
                     .as_ref()
                     .and_then(|s| Arc::clone(s).try_acquire_owned().ok());
-                // An idle tunnel keeps the task, so rare paths have their own memory. The task would
-                // have room twice for a future that is made outside.
+                let tracker = sessions.clone();
+                // Rare paths have their own memory. The task would have room twice for a future that
+                // is made outside.
                 sessions.spawn(async move {
                     let serve_client = std::pin::pin!(async {
-                        let _place = place;
-                        let _slot = match (reserved, slots) {
+                        let slot = match (reserved, slots) {
                             (None, Some(slots))
                                 if config.allow_list.allows(address.ip().to_canonical()) =>
                             {
                                 match Box::pin(wait(&shutdown, slots)).await {
                                     Some(slot) => Some(slot),
-                                    None if shutdown.is_cancelled() => return,
+                                    None if shutdown.is_cancelled() => return None,
                                     None => {
                                         Box::pin(refuse_full(client)).await;
-                                        return;
+                                        return None;
                                     }
                                 }
                             }
                             (reserved, _) => reserved,
                         };
-                        serve(client, address, config, shutdown).await;
+                        let tunnel = serve(client, address, config, shutdown).await?;
+                        Some((tunnel, slot))
                     });
-                    until_cut(&force, serve_client).await;
+                    let end = until_cut(&force, serve_client).await;
+                    // This task has room for all that a request may need. A tunnel lives long and
+                    // needs little, so it gets one of its own.
+                    if let Some(Some((tunnel, slot))) = end {
+                        tracker.spawn(async move {
+                            let _taken = (place, slot);
+                            until_cut(&force, std::pin::pin!(tunnel.run())).await;
+                        });
+                    }
                 });
             }
             Err(error) => {
@@ -155,11 +164,14 @@ async fn accept(
 
 /// Runs `work` until it is done or cut off. A cut may come at any moment, also from within a step of
 /// `work`. The work sits elsewhere, as a future has room for each argument twice.
-async fn until_cut(force: &CancellationToken, work: Pin<&mut impl Future<Output = ()>>) {
+async fn until_cut<T>(
+    force: &CancellationToken,
+    work: Pin<&mut impl Future<Output = T>>,
+) -> Option<T> {
     tokio::select! {
         biased;
-        () = force.cancelled() => {}
-        () = work => {}
+        () = force.cancelled() => None,
+        end = work => Some(end),
     }
 }
 

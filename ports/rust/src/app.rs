@@ -233,7 +233,7 @@ fn config(options: &Options, tokens: queue::Tokens) -> Result<Config, (&'static 
 
     Ok(Config {
         upstream: Upstream {
-            address: options.proxy.clone(),
+            address: options.proxy.as_str().into(),
             tls,
         },
         tokens,
