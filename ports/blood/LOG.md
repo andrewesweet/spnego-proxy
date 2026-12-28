@@ -926,9 +926,9 @@ All counts are from the VPS and from the program at the end of round three.
 | The memory of a burst goes back | No gain | `malloc_trim` in every pause: S5 3.62 MiB, and 3.51 without |
 | A small task for each open tunnel | Not for this design | There are no tasks for connections |
 | Random bytes without waking a watcher thread | Had it | `getrandom` is called directly |
-| Give up the pages of the program file after a burst | Worth a race | Tried from outside the program: S5 3.51 to 2.33 MiB. The control group does not change, because the pages stay in the page cache |
+| Give up the pages of the program file after a burst | Dropped | Tried from outside the program: S5 3.51 to 2.33 MiB. The control group does not change, because the pages stay in the page cache, so it frees nothing |
 | One processor while it is enough | Not for this language | The loops are threads without a scheduler above them |
-| Half the record of an open tunnel | Worth a race | About 340 of the 792 bytes serve only an exchange |
+| Half the record of an open tunnel | In the race as `slim` | About 340 of the 792 bytes serve only an exchange |
 | Tunnels are set up, and clients taken, in the event loop | Had it | The loop accepts a client and sets up its tunnel itself |
 | Write the closing log lines in one place | Had it | One `write` for a tunnel, from the loop |
 | Tokens from the fixed parts, fewer calls, the last ACK | Had them, or dropped | Round three |
@@ -946,9 +946,31 @@ process, not of the kernel. 780 KiB of it are the slots of the tunnels, and abou
 
 ### Candidates of our own
 
-| Candidate | Metric | Evidence | Verdict |
-| --- | --- | --- | --- |
-| Make the Kerberos key from the password with the block function of libcrypto | S8 | libk5crypto takes 2.4 ms of a start of 10.5 ms on the VPS. The same key takes 0.6 ms with `SHA1_Transform`, which needs no set-up of OpenSSL | To race |
-| State that only an exchange needs leaves the slot when a tunnel opens | S5 | About 340 of 792 bytes for each tunnel, 9 % of S5 and 4 % of the control group | To race, as our answer to the shared idea |
-| Read into one buffer that is never cleared, and copy the few bytes of a head | S1max | std clears 16 KiB before each `recv`: 42 % of the instructions of S1 in the process, but about 0.1 µs each time, so 3 % of S1max | Below 5 % |
-| Start the threads for name lookups when the first name comes | S5 | At most 0.2 MiB of 8.3 | Below 5 % |
+All figures are from the VPS and only support the choice. The race decides.
+
+| Name | Step | Metric | Evidence | State |
+| --- | --- | --- | --- | --- |
+| `share` | On two or more cores a loop at 90 % of its CPU hands the tunnels with about half of the bytes to a loop that sleeps | S4 on two cores, with its time | One loop had all 16 tunnels and needed 5.1 s. With two loops, 3.6 s, and 0.090 s for each GiB against 0.101 | In the race |
+| `slim` | What only the exchange needs leaves the slot when the tunnel opens | S5, control group | A slot has 448 bytes and not 792. Median of three: 8.28 to 7.96 MiB | In the race |
+| `key` | PBKDF2 and AES from the public API of OpenSSL, for AES with SHA-1 and 4096 rounds. All else goes to the library | S8 | Median of 12: 9.97 to 9.18 ms, with much noise | In the race, dropped below 5 % |
+| `fill` | Read into one buffer that is cleared once | S1max | The evidence was wrong, see below | Dropped before the race |
+| Threads for name lookups start with the first name | | S5 | At most 0.2 MiB of 8.3 | Below 5 % |
+
+`fill` rested on a count: 42 % of the instructions of S1 clear memory. We took
+that for the room of each `recv`. With `fill` the count was the same, so we looked
+at the callers. The clearing is in `std.sys.Poll.wait`, which clears 512 events,
+8 KiB, before each wait. That takes about 0.05 µs, less than 1 % of a request, and
+one wait serves many requests under load. `recv` never cleared anything, so `fill`
+only added a copy.
+
+`share` moves a tunnel with its buffers. The first loop takes the bytes out of a
+lent pipe, because each loop has its own share of pipes, and stops watching both
+sockets. A mutex guards one record for each loop: whether it is open, how many
+letters with tunnels are on their way, and when it was last busy. A loop that ends
+closes its record first and then waits for those letters. So no tunnel is lost
+between two loops, at a stop, a forced end or a failed poller.
+
+`key` defines the function that libkrb5 calls in libk5crypto. So type, salt and
+rounds are what the library read in the answer of the KDC, and the checks of that
+answer do not change. A test compares both functions for nine types with usual,
+unusual and malformed parameters.
