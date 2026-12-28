@@ -4,7 +4,6 @@ const LISTENER: u64 = 0
 const WAKE: u64 = 1
 const READ: u8 = 1
 const WRITE: u8 = 2
-const ERRORS: u8 = 4
 const READ_SIZE: u64 = 65536
 /// The first read of a message. A long body stays behind it in the socket,
 /// where splice can take it, and is not copied through the proxy.
@@ -530,6 +529,7 @@ fn Pipes.fill(mut p: Pipes, mut from: Wire, mut to: Wire, ends: Pipe, most: u64,
         std.os.Errno { code } => {
             // The pipe is empty, so it is the socket that has nothing.
             from.bulky = false
+            if code == EAGAIN { from.owed = false }
             match code {
                 EAGAIN | ENOMEM => (),
                 // The next read copies, and shows what is wrong if anything is.
@@ -601,7 +601,11 @@ fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } fails { std.sys.IoError } {
     let timeout = l.next_timeout(std.sys.Clock.now())
     std.sys.Poll.wait(mut l.poller, mut ready, timeout)?
-    let now = std.sys.Clock.now()
+    l.handle(hub, ready, std.sys.Clock.now())
+}
+
+fn Lane.handle(mut l: Lane, hub: Hub, ready: Vec<std.sys.PollEvent>, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     for k in 0..ready.len() {
         let ev = ready[k]
         if k % LOOK_AHEAD == 0 { l.look_ahead(ready, k) }
@@ -836,15 +840,15 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     let can_read = ev.readable || ev.hangup || ev.error
     l.slots[i].session.touch(now)
     if serial == l.slots[i].session.client.serial {
+        l.slots[i].session.client.note_event(ev)
         if ev.error { l.slots[i].session.client.broken = true }
-        if can_read { l.slots[i].session.client.nagged = !l.slots[i].session.reads_client() }
         if can_read && l.slots[i].session.reads_client() {
             if l.read_client(i) && l.slots[i].session.phase is .Tunnel { l.slots[i].session.progress(now) }
         }
     } else if serial == l.slots[i].session.server.serial {
+        l.slots[i].session.server.note_event(ev)
         if l.slots[i].session.is_late() { return }
         if ev.error && l.slots[i].session.phase is .Tunnel { l.slots[i].session.server.broken = true }
-        if can_read { l.slots[i].session.server.nagged = !l.slots[i].session.reads_server() }
         if l.slots[i].session.phase is .Dial {
             l.connected(hub, i, now)
         } else if (can_read || l.slots[i].session.server.read_waits == WRITE) && l.slots[i].session.reads_server() && l.read_server(i) {
@@ -852,10 +856,16 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
         }
     } else {
         if l.slots[i].session.parked.is_empty() || l.slots[i].session.parked[0].serial != serial { return }
+        l.slots[i].session.parked[0].note_event(ev)
         // An idle connection has nothing to say: this is its end.
         if !still_idle(mut l.slots[i].session.parked[0]) { l.slots[i].session.retire_parked() }
     }
     l.serve(hub, i, now)
+}
+
+fn Wire.note_event(mut w: Wire, ev: std.sys.PollEvent) {
+    if ev.readable || ev.hangup || ev.error { w.owed = true }
+    if ev.hangup || ev.error { w.ended = true }
 }
 
 /// Reads once from the client, straight into a pipe when that is worth it.
@@ -1278,31 +1288,29 @@ fn Wire.wanted(w: Wire, asked: u8) -> u8 {
     to_read | to_write
 }
 
+/// Asks the poller for each change once, and not for a state on every wait. The
+/// kernel then need not look at a connection again that has had its turn, and
+/// most connections are registered once in their life. What a read has left
+/// behind is due again as soon as somebody wants it: to register anew makes the
+/// kernel look.
 priv fn watch_wire(mut p: std.sys.Poller, slot: u64, mut w: Wire, read: bool, connecting: bool) needs { std.sys.Poll, Log } {
     if !w.is_open() { return }
     let want = w.wanted((if read { READ } else { 0 }) | (if connecting { WRITE } else { 0 }))
-    if want == w.watched { return }
-    // Most peers stay silent until they have their answer. So reading is only
-    // given up once bytes have come too early, which saves two calls a request.
-    // The end of a stream would be reported again on every wait.
-    if want & READ != 0 { w.nagged = false } else if w.watched == want | READ && !w.nagged && !w.eof && w.tls == 0 { return }
-    // With ordinary input paused, keep edge-triggered error reports.
-    if want == 0 { want = ERRORS }
-    if want == w.watched { return }
+    if w.watched != 0 && want & w.watched == want && !(w.owed && want & READ != 0) { return }
     let token = std.sys.Token { raw: (w.serial << SLOT_BITS) | slot }
-    let interest = match want {
-        ERRORS => std.sys.Interest.of(.Readable).with(.Edge),
-        READ => std.sys.Interest.of(.Readable),
-        WRITE => std.sys.Interest.of(.Writable),
-        _ => std.sys.Interest.of(.Readable).with(.Writable),
-    }
+    // Reading is always included, for the end of the stream and for errors.
+    let interest = std.sys.Interest.of(.Readable).with(.Edge)
+    if want & WRITE != 0 { interest = interest.with(.Writable) }
     let done = if w.watched == 0 {
         try std.sys.Poll.register(mut p, w.fd, token, interest)
     } else {
         try std.sys.Poll.modify(mut p, w.fd, token, interest)
     }
     match done {
-        .Ok(_) => { w.watched = want },
+        .Ok(_) => {
+            w.watched = want | READ
+            w.owed = false
+        },
         .Err(e) => Log.event(.Error, "cannot watch a connection", [attr("error", io_text(e.kind))]),
     }
 }
@@ -1372,10 +1380,12 @@ fn read_some(mut w: Wire, most: u64) -> bool needs { std.sys.Net, OpenSsl } {
         },
         .Ok(n) => {
             w.bulky = n == most
+            // Bytes that arrive later are reported later.
+            if n < most && !w.ended { w.owed = false }
             true
         },
         .Err(e) => {
-            if !(e.kind is .WouldBlock) { w.broken = true }
+            if e.kind is .WouldBlock { w.owed = false } else { w.broken = true }
             false
         },
     }
@@ -1390,7 +1400,9 @@ fn still_idle(mut w: Wire) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
         // for the mode of the descriptor after it.
         let one: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
         let seen = try Sockets.peek(w.fd, mut one.slice_mut(0, 1), PEEK_FLAGS)
-        return seen is .Err(e) && e.code == EAGAIN
+        let silent = seen is .Err(e) && e.code == EAGAIN
+        if silent { w.owed = false }
+        return silent
     }
     let _ = read_wire(mut w)
     OpenSsl.has_pending(w.tls) == 0 && !w.eof && !w.broken && w.rx.is_empty()

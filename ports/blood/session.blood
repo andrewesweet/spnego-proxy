@@ -58,9 +58,12 @@ pub struct Wire {
     pub deaf: bool = false
     /// The interest that the poller holds: 1 for reading and 2 for writing.
     pub watched: u8 = 0
-    /// Bytes came although nobody was to read them, and the poller would say so
-    /// again and again.
-    pub nagged: bool = false
+    /// The poller has reported something to read, and no read has used it up. It
+    /// reports each thing once only.
+    pub owed: bool = false
+    /// The poller has reported the end of the stream or an error, which comes
+    /// after the last byte and is not reported again.
+    pub ended: bool = false
     /// The OpenSSL connection, or 0 when the bytes are plain.
     pub tls: u64 = 0
     tls_failure: Reply = .ConnectionTerminated

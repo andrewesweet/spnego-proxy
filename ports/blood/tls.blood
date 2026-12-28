@@ -169,6 +169,7 @@ fn Wire.shake(mut w: Wire, verify: bool) -> bool needs { OpenSsl } fails { TlsEr
         return true
     }
     w.write_waits = awaited(OpenSsl.error_of(w.tls, rc))
+    if w.write_waits == READ { w.owed = false }
     if w.write_waits != 0 { return false }
     let verdict = OpenSsl.verify_result(w.tls)
     w.tls_failure = if verify && verdict != 0 { .TlsCertificate } else { tls_failure(true) }
@@ -198,6 +199,7 @@ fn Wire.read_tls(mut w: Wire) -> bool needs { OpenSsl } {
             w.eof = true
         } else {
             w.read_waits = awaited(code)
+            if w.read_waits == READ { w.owed = false }
             if w.read_waits == 0 {
                 w.tls_failure = tls_failure(false)
                 w.broken = true
