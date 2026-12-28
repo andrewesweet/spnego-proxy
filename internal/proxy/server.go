@@ -142,10 +142,7 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 			taken := time.Now()
 			if client != nil && slots.acquireNow() {
 				wg.Add(1)
-				if client.join(ctx, &cfg, func() {
-					slots.release()
-					wg.Done()
-				}) {
+				if client.join(ctx, &cfg, slots, wg.Done) {
 					waiting.release()
 					continue
 				}
@@ -174,12 +171,9 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 				// this one's goes back. wg cannot reach zero in between.
 				wg.Add(1)
 				tunnelMemory.changed()
-				done := func() {
-					slots.release()
-					wg.Done()
-				}
-				if !t.joinLoop(done) {
-					go t.serveAlone(done)
+				t.place = slots
+				if !t.joinLoop(wg.Done) {
+					go t.serveAlone(wg.Done)
 				}
 			})
 		}

@@ -64,13 +64,14 @@ func plainUpstream(cfg *Config) (netip.AddrPort, bool) {
 		(d == nil || d.LocalAddr == nil && d.Control == nil && d.ControlContext == nil && d.Deadline.IsZero())
 }
 
-// joinClient has a loop serve a new client. The loop calls done at the end.
-func (l *tunnelLoop) joinClient(ctx context.Context, client *loopSocket, cfg *Config, done func()) bool {
+// joinClient has a loop serve a new client, which has a place of -max-conns. At
+// the end the loop gives the place back and calls done.
+func (l *tunnelLoop) joinClient(ctx context.Context, client *loopSocket, cfg *Config, place sessionSlots, done func()) bool {
 	u := &loopSetup{cfg: cfg, ctx: ctx, accepted: time.Now()}
 	if cfg.ReadTimeout > 0 {
 		u.by = u.accepted.Add(cfg.ReadTimeout)
 	}
-	t := &tunnel{force: cfg.force}
+	t := &tunnel{force: cfg.force, place: place}
 	t.halves[0].src, t.halves[1].dst = client, client
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -322,6 +323,7 @@ func (l *tunnelLoop) abandon(t *tunnel) {
 	}
 	l.forget(t)
 	t.leaveGroup()
+	t.release()
 	t.loop.done()
 }
 
@@ -336,11 +338,21 @@ func (l *tunnelLoop) handBack(t *tunnel) {
 	}
 	l.forget(t)
 	t.leaveGroup()
-	go u.serve(t.halves[0].src.(*loopSocket), t.loop.done)
+	place, done := t.place, t.loop.done
+	go func() {
+		if opened := u.serve(t.halves[0].src.(*loopSocket)); opened != nil {
+			opened.place = place
+			opened.carry(done)
+			return
+		}
+		place.release()
+		done()
+	}()
 }
 
-// serve goes on with the client in the general path, and then calls done.
-func (u *loopSetup) serve(client *loopSocket, done func()) {
+// serve goes on with the client in the general path. It returns the tunnel if
+// that has opened one.
+func (u *loopSetup) serve(client *loopSocket) *tunnel {
 	err := u.readErr
 	if u.hasRequest() {
 		err = nil // that was the other socket
@@ -352,27 +364,19 @@ func (u *loopSetup) serve(client *loopSocket, done func()) {
 		if u.socket != nil {
 			_ = u.socket.Close()
 		}
-		done()
-		return
+		return nil
 	}
 	s := newClientSession(u.ctx, conn, *u.cfg)
 	s.reqReader.src.pushed = u.early
-	var opened *tunnel
 	if !u.hasRequest() {
 		s.accepted = u.accepted
-		opened = s.serve(conn, s.run)
-	} else {
-		u.releasePeer()
-		opened = s.serve(conn, func() {
-			defer u.fast.release()
-			s.connect(connectRequest(*u.fast.out), false, u.fast.out, &u.begunSetup)
-		})
+		return s.serve(conn, s.run)
 	}
-	if opened == nil {
-		done()
-	} else {
-		opened.carry(done)
-	}
+	u.releasePeer()
+	return s.serve(conn, func() {
+		defer u.fast.release()
+		s.connect(connectRequest(*u.fast.out), false, u.fast.out, &u.begunSetup)
+	})
 }
 
 // releasePeer gives connect the connection to the upstream proxy.

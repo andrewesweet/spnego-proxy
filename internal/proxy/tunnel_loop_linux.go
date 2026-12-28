@@ -117,12 +117,14 @@ const (
 
 var tunnelLoops struct {
 	once sync.Once
+	log  *closingLog
 	all  []*tunnelLoop
 	next atomic.Uint32
 }
 
 // startTunnelLoops makes a loop for each processor that Go may use.
 func startTunnelLoops() {
+	tunnelLoops.log = newClosingLog()
 	for range runtime.GOMAXPROCS(0) {
 		l, err := newTunnelLoop()
 		if err != nil {
@@ -603,11 +605,7 @@ func (l *tunnelLoop) leave(t *tunnel) {
 		t.loop.list.remove(t)
 	}
 	l.forget(t)
-	go func() {
-		t.logClosed()
-		t.leaveGroup()
-		t.loop.done()
-	}()
+	tunnelLoops.log.add(t)
 }
 
 // forget has the loop ignore further events for t.

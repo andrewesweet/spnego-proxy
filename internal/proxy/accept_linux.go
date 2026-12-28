@@ -77,12 +77,12 @@ func (d *directListener) accept() (*directClient, error) {
 type directClient struct{ socket *loopSocket }
 
 // join has an event loop serve the client. It reports false if the general path
-// has to do it. The loop calls done at the end.
-func (c *directClient) join(ctx context.Context, cfg *Config, done func()) bool {
+// has to do it. At the end the loop gives back the place and calls done.
+func (c *directClient) join(ctx context.Context, cfg *Config, place sessionSlots, done func()) bool {
 	if len(cfg.AllowedIPs) > 0 && !ipAllowed(c.socket.remote.Addr().AsSlice(), cfg.AllowedIPs) || debugLogging() {
 		return false
 	}
-	return nextTunnelLoop().joinClient(ctx, c.socket, cfg, done)
+	return nextTunnelLoop().joinClient(ctx, c.socket, cfg, place, done)
 }
 
 func (c *directClient) netConn(cfg *Config) (net.Conn, error) { return c.socket.netConn(cfg, nil) }

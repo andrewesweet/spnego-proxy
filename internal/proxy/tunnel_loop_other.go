@@ -25,5 +25,5 @@ func (*directListener) Close() error                   { return nil }
 
 type directClient struct{}
 
-func (*directClient) join(context.Context, *Config, func()) bool { return false }
-func (*directClient) netConn(*Config) (net.Conn, error)          { return nil, net.ErrClosed }
+func (*directClient) join(context.Context, *Config, sessionSlots, func()) bool { return false }
+func (*directClient) netConn(*Config) (net.Conn, error)                        { return nil, net.ErrClosed }

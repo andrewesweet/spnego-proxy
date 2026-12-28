@@ -273,6 +273,13 @@ type tunnel struct {
 	clientEndSent            atomic.Bool
 	loop                     loopTunnel
 	group                    *sync.RWMutex // see joinGroup
+	place                    sessionSlots  // where the tunnel holds a place until release
+}
+
+// release gives back the place of the tunnel. The sockets are closed by then.
+func (t *tunnel) release() {
+	t.place.release()
+	t.place = nil
 }
 
 // tunnelHalf is one direction of a tunnel. It lives in the tunnel and not on a
@@ -320,6 +327,7 @@ func (t *tunnel) serveAlone(done func()) {
 	tunnelMemory.changed()
 	t.logClosed()
 	t.leaveGroup()
+	t.release()
 	done()
 }
 
