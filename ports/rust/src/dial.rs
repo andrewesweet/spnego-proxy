@@ -191,10 +191,11 @@ impl Dialer {
             connect(deadline, &addresses, speaker).await?
         };
         self.tune(&stream);
-        let tcp = Tracked::new(stream, Side::Server, Arc::new(Activity::new()));
+        let activity = Arc::new(Activity::new());
         let stream = match tls {
-            None => Stream::Plain(tcp),
+            None => Stream::Plain(Tracked::new(stream, Side::Server, activity)),
             Some(tls) => {
+                let tcp = Tracked::below_tls(stream, Side::Server, activity);
                 let connector = TlsConnector::from(Arc::clone(&tls.config));
                 let tls = within(deadline, connector.connect(tls.name.clone(), tcp))
                     .await

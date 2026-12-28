@@ -989,6 +989,25 @@ the exchange waiting for a silent upstream. No rule covers that case, so it stay
 - One block of S5 on the development machine: 7.16 MiB before the round and 4.64 now.
 - The race above still had idea 1 in it, and not yet the repairs of the review. The acceptance race measures this build.
 
+### TLS records are no progress of a tunnel
+
+The gate found this one, with `-seed 11921 -only 126` of the tunnel traces, over TLS 1.3. The upstream ended its side
+after 3 s, and that set the idle clock back. TUNNEL-16 counts only bytes of the tunnel. The proxy counted below
+TLS, so the 24 octets of `close_notify` were traffic. The build of round two is rejected too.
+
+- Now only plaintext sets the clock back: what comes out of TLS, and what TCP takes while tunnel bytes are on their way.
+  The clock of a blocked write still follows TCP.
+- A TLS record can take longer than the limit to arrive, and only a whole one can be decrypted. So the parts count
+  while the record is unfinished. If it turns out to hold no tunnel bytes, they never counted. The proxy reads
+  only the length in the header of each record for that.
+- What the proxy sends is the same. Its own `close_notify` goes out after the tunnel bytes, and is no progress.
+- Tests cover an end from either side, a session ticket that comes late, a key update, and an end that arrives in two
+  parts, all with TLS 1.3. Each failed before.
+- TLS 1.2 did not show the fault for an end. The proxy sends no `close_notify` when the client ends, and one from the
+  upstream ends the whole tunnel at once. A test holds the first. Records are followed there in the same way.
+- All checks of the last build were repeated after this repair and with a new profile, now with the trace seeds 11921
+  and 60417. All pass, and scenario 126 is accepted five times out of five.
+
 ### A trace that is rejected without a fault
 
 `-seed 41117 -only 86` of the tunnel traces is rejected in about half of its runs, with TUNNEL-16. The program of

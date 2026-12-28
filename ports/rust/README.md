@@ -171,6 +171,7 @@ The copy path takes 64 KiB at a time and HTTP reads ahead by at most 16 KiB.
 - `-tunnel-setup-timeout` runs from admission of a valid CONNECT to its outcome. It includes
   waiting for a token, both connection attempts, interim responses and any 407 retry.
 - `-idle-timeout` starts at the commit. Traffic in either direction resets the idle clock.
+  Only bytes of the tunnel count, not a FIN, a TLS alert or a session ticket.
   A blocked write has a separate clock for its direction. At the limit, the proxy tries once
   more to deliver held bytes, then discards any left and waits for TCP acknowledgements.
   Each side resets independently as soon as its data is acknowledged.
