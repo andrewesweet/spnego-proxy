@@ -537,7 +537,7 @@ fn Rig.without_tls(mut r: Rig) -> Wire needs { std.sys.Net, std.sys.Poll, std.sy
 /// One turn of the loop, unless it would only wait.
 fn Rig.go_on(mut r: Rig)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
-    if r.woken() > 0 { r.turn() }
+    if r.woken() > 0 { r.l.handle(r.hub, r.ready, std.sys.Clock.now()) }
 }
 
 /// `n` bytes in which every place differs from those a few steps away.
@@ -836,8 +836,7 @@ test "a client that is quiet stays watched, and one that sends too early does no
         r.go_on()
         say(mut r.client, GET_ONE)
         r.go_on()
-        assert r.l.slots[0].session.client.watched == ERRORS
-        r.go_on()
+        assert r.l.slots[0].session.client.watched == READ && r.l.slots[0].session.client.owed
         assert r.woken() == 0
         for _ in 0..3 {
             say(mut far, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
@@ -914,9 +913,42 @@ fn Rig.exchange_with(mut r: Rig, mut far: Wire)
     for _ in 0..10 {
         let _ = relay(mut r.inner, mut r.outer, READ_SIZE)
         if r.is_live() {
-            if r.woken() > 0 || r.l.due_of(r.hub, 0) <= std.sys.Clock.now() { r.turn() }
+            if r.woken() > 0 || r.l.due_of(r.hub, 0) <= std.sys.Clock.now() { r.l.handle(r.hub, r.ready, std.sys.Clock.now()) }
         }
         let _ = relay(mut r.outer, mut r.inner, READ_SIZE)
         if !far.eof { let _ = read_wire(mut far) }
+    }
+}
+
+test "what comes while the other side is blocked is not forgotten" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        // Between the smallest and the largest, the last bytes and the end come
+        // before, while and after the client has to wait.
+        for size in [100_000u64, 300_000, 500_000, 600_000, 700_000, 800_000, 1_000_000, 3_000_000] {
+            for with_splice in [false, true] {
+                let r = new_rig()?
+                let far = r.without_tls()
+                r.l.pipes.refused = !with_splice
+                let sent = pattern(size)
+                r.client.tx.push_bytes(sent)
+                r.client.finish = true
+                // The server takes nothing, so all of this comes to rest.
+                for _ in 0..100 {
+                    let _ = flush(mut r.client)
+                    r.go_on()
+                }
+                assert r.woken() == 0 && !far.eof
+                // From here on what the server takes is all that moves the loop.
+                for _ in 0..2_000 {
+                    if far.eof { break }
+                    let _ = read_wire(mut far)
+                    let _ = flush(mut r.client)
+                    r.go_on()
+                }
+                assert far.eof && far.rx.view_of() == sent.view_of()
+                close_wire(far)
+                r.end()
+            }
+        }
     }
 }
