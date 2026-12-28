@@ -939,6 +939,18 @@ impl Tunnel {
         Some([client.socket()?.as_raw_fd(), server.socket()?.as_raw_fd()])
     }
 
+    /// Waits until tokio has seen something on a socket.
+    pub(crate) async fn has_news(&self) {
+        let client = self.client.as_ref().and_then(Socket::tcp);
+        let server = self.server.as_ref().and_then(Socket::tcp);
+        if let (Some(client), Some(server)) = (client, server) {
+            tokio::select! {
+                _ = client.readable() => {}
+                _ = server.readable() => {}
+            }
+        }
+    }
+
     /// Takes a quiet tunnel away from tokio. Only for one that has [`Tunnel::sockets`].
     pub(crate) fn rest(self: Box<Self>) -> io::Result<Resting> {
         let (Some(client), Some(server)) = (self.client, self.server) else {

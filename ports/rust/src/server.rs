@@ -1,6 +1,5 @@
 //! Accepting connections, and draining them on shutdown.
 
-use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -9,10 +8,11 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::log;
+use crate::rest::Lot;
 use crate::session::{Config, refuse_full, serve};
-use crate::workers::Workers;
 
 const RETRY_MIN: Duration = Duration::from_millis(5);
 const RETRY_MAX: Duration = Duration::from_secs(1);
@@ -57,16 +57,16 @@ impl Backoff {
 /// Returns whether every session ended in time.
 pub async fn run(
     listener: TcpListener,
-    workers: Workers,
     config: Arc<Config>,
     max_conns: Option<usize>,
     drain: Option<Duration>,
     shutdown: CancellationToken,
 ) -> bool {
-    let (sessions, force) = (workers.sessions.clone(), workers.force.clone());
+    let sessions = TaskTracker::new();
+    let force = CancellationToken::new();
     tokio::select! {
         () = shutdown.cancelled() => {}
-        () = accept(&listener, workers, &config, max_conns, &shutdown, &force) => {}
+        () = accept(&listener, &config, max_conns, &sessions, &shutdown, &force) => {}
     }
     log!(Info, "shutting down, draining connections...");
     drop(listener);
@@ -87,9 +87,9 @@ pub async fn run(
 
 async fn accept(
     listener: &TcpListener,
-    workers: Workers,
     config: &Arc<Config>,
     max_conns: Option<usize>,
+    sessions: &TaskTracker,
     shutdown: &CancellationToken,
     force: &CancellationToken,
 ) {
@@ -101,17 +101,15 @@ async fn accept(
             n.saturating_add(64).min(Semaphore::MAX_PERMITS),
         ))
     });
+    let lot = Lot::new(sessions.clone(), force.clone());
     let mut backoff = Backoff::default();
     loop {
         let place = match &capacity {
             Some(limit) => Arc::clone(limit).acquire_owned().await.ok(),
             None => None,
         };
-        let accepted = poll_fn(|cx| workers.poll_accept(cx, |cx| listener.poll_accept(cx)));
-        let (thread, accepted) = accepted.await;
-        match accepted {
+        match listener.accept().await {
             Ok((client, address)) => {
-                let seat = workers.seat(thread);
                 backoff.reset();
                 let (config, shutdown, force, slots) = (
                     Arc::clone(config),
@@ -122,10 +120,10 @@ async fn accept(
                 let reserved = slots
                     .as_ref()
                     .and_then(|s| Arc::clone(s).try_acquire_owned().ok());
-                let lot = workers.lot(thread);
+                let lot = Arc::clone(&lot);
                 // Rare paths have their own memory. The task would have room twice for a future that
                 // is made outside.
-                let session = async move {
+                sessions.spawn(async move {
                     let serve_client = std::pin::pin!(async {
                         let slot = match (reserved, slots) {
                             (None, Some(slots))
@@ -147,12 +145,11 @@ async fn accept(
                     });
                     let end = until_cut(&force, serve_client).await;
                     // This task has room for all that a request may need. A tunnel lives long and
-                    // needs little, so it gets one of its own, on the same thread.
+                    // needs little, so it gets one of its own.
                     if let Some(Some((tunnel, slot))) = end {
-                        lot.run(tunnel, (seat, place, slot));
+                        lot.run(tunnel, (place, slot));
                     }
-                };
-                workers.spawn(thread, session);
+                });
             }
             Err(error) => {
                 let delay = backoff.next();

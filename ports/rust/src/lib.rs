@@ -22,4 +22,3 @@ pub mod session;
 pub mod splice;
 pub mod sync;
 pub mod tunnel;
-pub mod workers;

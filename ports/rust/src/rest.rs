@@ -16,28 +16,22 @@ use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Registry, Token};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{Notify, OwnedSemaphorePermit};
-use tokio::task::yield_now;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::server::until_cut;
 use crate::session::{Resting, Tunnel};
-use crate::workers::Seat;
 
 /// How long a tunnel must be quiet before it rests. To rest and to start again take about ten
 /// system calls, so a tunnel in use should seldom do it.
 const QUIET: Duration = Duration::from_millis(500);
 
 /// What a connection counts against, for as long as it lives.
-pub type Taken = (
-    Seat,
-    Option<OwnedSemaphorePermit>,
-    Option<OwnedSemaphorePermit>,
-);
+pub type Taken = (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>);
 
-/// Runs the tunnels of one thread, and keeps those that rest.
+/// Runs tunnels, and keeps those that rest.
 pub struct Lot {
     sessions: TaskTracker,
     force: CancellationToken,
@@ -186,20 +180,23 @@ impl Lot {
         })
     }
 
-    /// Runs a tunnel on this thread until it ends, or for as long as the process may wait for it.
+    /// Runs a tunnel until it ends, or for as long as the process may wait for it.
     pub fn run(self: Arc<Self>, tunnel: Box<Tunnel>, taken: Taken) {
         self.spawn(tunnel, taken, false);
     }
 
-    fn spawn(self: Arc<Self>, tunnel: Box<Tunnel>, taken: Taken, rested: bool) {
+    /// `event` says that something happened on the sockets.
+    fn spawn(self: Arc<Self>, tunnel: Box<Tunnel>, taken: Taken, event: bool) {
         let sessions = self.sessions.clone();
         sessions.spawn(async move {
             let mut rest = self.table().map(|_| QUIET);
             let (mut tunnel, mut taken) = (tunnel, taken);
-            if rested {
-                // tokio looks at the sockets before it goes on here. Otherwise a byte that came
-                // just before the idle limit ended would be seen too late to count.
-                yield_now().await;
+            if event {
+                // The tunnel looks at its clock when no socket has news. So tokio must have seen the
+                // event by then, or a byte that came just before the idle limit would not count. An
+                // event may also be left over from a tunnel that had this place in the table before.
+                let seen = timeout(Duration::from_millis(10), tunnel.has_news());
+                until_cut(&self.force, pin!(seen)).await;
             }
             while let Some(Some(quiet)) = until_cut(&self.force, pin!(tunnel.run(rest))).await {
                 let Some(table) = self.table() else { return };
@@ -250,14 +247,8 @@ impl Lot {
                 () = cut.as_mut() => break,
                 ready = poll.readable_mut() => {
                     let Ok(mut ready) = ready else { return };
-                    let polled = ready.get_inner_mut().poll(&mut events, Some(Duration::ZERO));
-                    if polled.is_err() || events.is_empty() {
-                        ready.clear_ready();
-                        continue;
-                    }
-                    for event in &events {
-                        self.start(table, event.token().0);
-                    }
+                    self.start_all(table, ready.get_inner_mut(), &mut events);
+                    ready.clear_ready();
                 }
                 () = table.changed.notified() => {}
                 () = sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
@@ -266,10 +257,12 @@ impl Lot {
                         table.entries().fresh = 0;
                         give_back();
                     }
+                    // What came before a limit counts, also if this thread was busy at that time.
+                    self.start_all(table, poll.get_mut(), &mut events);
                     loop {
                         let due = table.entries().due();
                         match due {
-                            Some((at, key)) if at <= now => self.start(table, key),
+                            Some((at, key)) if at <= now => self.start(table, key, false),
                             _ => break,
                         }
                     }
@@ -287,7 +280,16 @@ impl Lot {
         }
     }
 
-    fn start(self: &Arc<Self>, table: &Table, key: usize) {
+    /// Starts every tunnel that something happened on.
+    fn start_all(self: &Arc<Self>, table: &Table, poll: &mut Poll, events: &mut Events) {
+        while poll.poll(events, Some(Duration::ZERO)).is_ok() && !events.is_empty() {
+            for event in &*events {
+                self.start(table, event.token().0, true);
+            }
+        }
+    }
+
+    fn start(self: &Arc<Self>, table: &Table, key: usize, event: bool) {
         // Both sockets of a tunnel may have had an event. The first one took it.
         let Some(entry) = table.entries().take(key) else {
             return;
@@ -296,7 +298,7 @@ impl Lot {
             let _ = table.registry.deregister(&mut SourceFd(&fd));
         }
         if let Ok(tunnel) = entry.tunnel.wake() {
-            Arc::clone(self).spawn(tunnel, entry.taken, true);
+            Arc::clone(self).spawn(tunnel, entry.taken, event);
         }
     }
 }
@@ -307,7 +309,6 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
-    use crate::workers::Workers;
 
     struct Fixture {
         lot: Arc<Lot>,
@@ -323,11 +324,10 @@ mod tests {
 
     impl Fixture {
         async fn new(idle: Option<Duration>) -> Self {
-            let workers = Workers::new(1);
             let ((client, near), (server, far)) = (pair().await, pair().await);
             let tunnel = Resting::new(near, far, idle).wake().unwrap();
-            let lot = workers.lot(0);
-            Arc::clone(&lot).run(tunnel, (workers.seat(0), None, None));
+            let lot = Lot::new(TaskTracker::new(), CancellationToken::new());
+            Arc::clone(&lot).run(tunnel, (None, None));
             Self {
                 lot,
                 client,
@@ -444,6 +444,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_waiting_byte_counts_before_tokio_has_looked() {
+        waiting_bytes_count().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_waiting_byte_counts_on_shared_threads() {
+        waiting_bytes_count().await;
+    }
+
+    /// Each limit is over, and a byte that came before is still there.
+    async fn waiting_bytes_count() {
+        let lot = Lot::new(TaskTracker::new(), CancellationToken::new());
+        let idle = QUIET / 5;
+        let mut all = Vec::new();
+        for number in 0..64 {
+            let ((mut client, near), (server, far)) = (pair().await, pair().await);
+            let tunnel = Resting::new(near, far, Some(idle)).wake().unwrap();
+            client.write_all(&[number]).await.unwrap();
+            all.push((client, server, tunnel));
+        }
+        tokio::time::sleep(idle * 2).await;
+        let mut ends = Vec::new();
+        for (client, server, tunnel) in all {
+            let table = lot.table().unwrap();
+            let added = table.add(tunnel, (None, None), lot.sessions.token());
+            assert!(added.is_ok());
+            ends.push((client, server));
+        }
+        for (number, (_client, mut server)) in (0..).zip(ends) {
+            assert_eq!(server.read_u8().await.unwrap(), number);
+        }
+    }
+
+    #[tokio::test]
     async fn a_reset_ends_a_tunnel_that_rests() {
         let mut f = Fixture::new(None).await;
         f.comes_to_rest().await;
@@ -482,9 +516,8 @@ mod tests {
         // One that wanted to rest at that moment has to notice the cut itself.
         let ((_client, near), (_server, far)) = (pair().await, pair().await);
         let late = Resting::new(near, far, None).wake().unwrap();
-        let seat = Workers::new(1).seat(0);
         let table = f.lot.table().unwrap();
-        let back = table.add(late, (seat, None, None), f.lot.sessions.token());
+        let back = table.add(late, (None, None), f.lot.sessions.token());
         assert!(back.is_err());
     }
 }

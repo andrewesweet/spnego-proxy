@@ -46,9 +46,8 @@ Needs Rust 1.101.0 (rustup reads `rust-toolchain.toml`), a C compiler, CMake and
 
     cargo build --release
 
-`TOKIO_WORKER_THREADS` sets the number of threads that serve connections. The default is one per CPU.
-All start with the program, and the main thread is one of them. A connection goes to the thread with
-the fewest and stays there.
+`TOKIO_WORKER_THREADS` sets the number of worker threads. The default is one per CPU. With one, the
+main thread is the worker.
 
 The lab builds with `-C profile-use=$PWD/proxy.profdata`, which tells the compiler what code is hot.
 `./profile.sh` renews that file. Do that after a change of a dependency or of a hot path, because the
@@ -384,12 +383,11 @@ changes and framing conflicts.
 | --- | --- |
 | `app`, `cli` | start-up and flags |
 | `server` | accepting, connection places and draining |
-| `workers` | the threads, each with a runtime of its own |
 | `session` | one client connection: checks, routing and errors |
 | `exchange` | one request and its response, which may overlap |
 | `http` | message heads (`head`), body framing (`body`) and copying (`wire`) |
 | `tunnel` | the relay behind a CONNECT and its idle timeout |
-| `rest` | tunnels that have been quiet for 500 ms: no task and no timer, only an entry in a table of their thread |
+| `rest` | tunnels that have been quiet for 500 ms: no task and no timer, only an entry in a table |
 | `alarm` | one timer for all time limits of a connection |
 | `splice`, `halves` | moving bulk data between sockets inside the kernel. Using a connection from both sides at once |
 | `random` | random bytes from the kernel |

@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use tokio::runtime::{Builder, Runtime};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
@@ -18,7 +19,6 @@ use crate::net::{AllowList, ConnectPorts, NoProxy, host_of};
 use crate::random;
 use crate::server;
 use crate::session::Config;
-use crate::workers::{self, Workers};
 
 const NO_NATIVE_LOGIN: &str = "native GSS-API is only available on macOS; use -user, -realm, -config, and -password-file for password-based authentication";
 
@@ -44,7 +44,7 @@ pub fn run(options: &Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let runtime = match workers::runtime() {
+    let runtime = match runtime() {
         Ok(runtime) => runtime,
         Err(error) => {
             log!(Error, "failed to start the runtime", "error" => error.to_string());
@@ -96,6 +96,20 @@ where
     closed.await.map_err(|error| error.to_string())?
 }
 
+/// With one worker there is nobody to share work with. Then the main thread does all of it, and
+/// needs neither the queues between threads nor a second thread that wakes the first.
+fn runtime() -> std::io::Result<Runtime> {
+    let one = match std::env::var("TOKIO_WORKER_THREADS") {
+        Ok(count) => count.trim() == "1",
+        Err(_) => std::thread::available_parallelism().is_ok_and(|count| count.get() == 1),
+    };
+    if one {
+        Builder::new_current_thread().enable_all().build()
+    } else {
+        Runtime::new()
+    }
+}
+
 fn credentials(options: &Options) -> Result<(Kerberos, Secret), String> {
     if options.user.is_empty() {
         return Err(NO_NATIVE_LOGIN.into());
@@ -122,7 +136,6 @@ fn credentials(options: &Options) -> Result<(Kerberos, Secret), String> {
 /// Serves until a signal. Returns whether every session ended in time, or `None` if start-up
 /// failed.
 async fn serve(options: &Options, tokens: queue::Tokens) -> Option<bool> {
-    let workers = Workers::new(workers::count());
     let listener = match server::listen(&options.addr).await {
         Ok(listener) => listener,
         Err(error) => {
@@ -173,10 +186,10 @@ async fn serve(options: &Options, tokens: queue::Tokens) -> Option<bool> {
         log!(Info, "listening", "addr" => options.addr, "proxy" => options.proxy,
             "via_pseudonym" => config.pseudonym);
     }
-    // A task of its own, as this function would be polled after every wake-up of the thread.
+    // This function runs on the main thread, outside the runtime's workers. There, each new
+    // connection would wake that thread, which would then have to wake a worker.
     let accepting = tokio::spawn(server::run(
         listener,
-        workers,
         config,
         max_conns,
         options.drain_timeout.limit(),
@@ -244,8 +257,6 @@ fn config(options: &Options, tokens: queue::Tokens) -> Result<Config, (&'static 
 
 #[cfg(test)]
 mod tests {
-    use tokio::runtime::Builder;
-
     use super::*;
     use crate::auth::{AuthError, TokenSource};
 
