@@ -628,7 +628,12 @@ func (l *tunnelLoop) leave(t *tunnel) {
 		t.loop.list.remove(t)
 	}
 	l.forget(t)
-	tunnelLoops.log.add(t)
+	go func() {
+		t.logClosed()
+		t.release()
+		t.leaveGroup()
+		t.loop.done()
+	}()
 }
 
 // forget has the loop ignore further events for t.
