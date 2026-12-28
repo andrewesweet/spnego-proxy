@@ -432,6 +432,9 @@ where
         };
         Failure::Answer(answer, error.to_string())
     })?;
+    if body.framing == Framing::UntilClose {
+        patience.until_close.store(true, Ordering::Relaxed);
+    }
     if body.chunked && head.fields.contains(name::CONTENT_LENGTH) {
         log!(Warn, "TE/CL conflict resolved",
             "direction" => "response",

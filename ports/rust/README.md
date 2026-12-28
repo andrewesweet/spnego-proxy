@@ -227,6 +227,10 @@ servers drop the rest of their answer. The same holds when a client breaks off i
 the answer has begun. A TLS upstream gets `close_notify` and FIN, or FIN alone if a TLS record is
 stuck half sent, because no alert fits there.
 
+An answer without a length and without chunks gets no such early end. Only the end of the
+connection ends it, so if the server dropped the rest, the client would take the cut text for the
+whole. If that server waits for the end of the request, the exchange ends when R has passed.
+
 After any other final answer the server gets the rest of the body, also when the answer is
 complete first. The client may pause as before. The upload ends early when the server closes the
 connection or takes nothing for R (`-response-timeout`). A client that never got its

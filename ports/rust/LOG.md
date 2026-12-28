@@ -801,6 +801,8 @@ upload but never said so. Both sides waited until R, or for ever with `-response
   spent waiting for the server counts, not the time that a slow client needs. A second test has a server that
   answers in parts and gives up at an early end.
 - The same holds when a client breaks off its upload after the answer has begun. That case had the same gap.
+- An answer that only the end of the connection ends gets no early end. A server that drops the rest would leave
+  a cut text that looks complete. Such an exchange waits for R, as before the repair.
 - With TLS, `close_notify` goes out if that needs no waiting. Otherwise a record is stuck half sent, and only the
   transport ends.
 - TLS 1.2 lets a peer drop what it still had to send when it gets `close_notify` (RFC 5246 §7.2.1). A tunnel

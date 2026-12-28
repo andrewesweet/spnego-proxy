@@ -54,6 +54,8 @@ pub struct Patience {
     listening: AtomicBool,
     /// Set when the upload has stopped before its end. From then on `heard` is kept.
     stopped: AtomicBool,
+    /// Only the end of the connection ends the answer.
+    pub until_close: AtomicBool,
     /// When the latest read of the response began.
     heard: Mutex<Option<Instant>>,
     /// The moment at which the limit passed, however much later that was noticed.
@@ -70,6 +72,7 @@ impl Patience {
             starved: AtomicBool::new(false),
             listening: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            until_close: AtomicBool::new(false),
             heard: Mutex::new(None),
             ran_out: OnceLock::new(),
         }
@@ -143,6 +146,9 @@ impl Patience {
     /// answer, since some servers drop what they still have to send at that end.
     ///
     /// Only silence counts: while the client is slow to take the answer nobody listens.
+    ///
+    /// Never ends for an answer without a length. If the server dropped the rest of that one, the
+    /// client would take the cut text for the whole.
     pub async fn answer_pauses(&self) {
         let pause = self.limit.map_or(PAUSE, |limit| PAUSE.min(limit / 2));
         let pause = pause.max(Duration::from_millis(1));
@@ -159,8 +165,11 @@ impl Patience {
                 now
             };
             if since + pause <= now {
-                return;
+                break;
             }
+        }
+        if self.until_close.load(Ordering::Relaxed) {
+            std::future::pending::<()>().await;
         }
     }
 

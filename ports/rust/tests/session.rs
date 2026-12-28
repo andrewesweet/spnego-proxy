@@ -1304,6 +1304,9 @@ enum Refusal {
     WaitsForTheEnd(Duration),
     /// It sends four parts with this much time between them. It gives up if the request ends.
     InParts(Duration),
+    /// It names no length, waits for this long after `ref`, and closes after the rest. It gives up
+    /// if the request ends.
+    WithoutLength(Duration),
 }
 
 /// Reads until the peer ends its sending. Returns whether that was in good order.
@@ -1327,9 +1330,12 @@ async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(stream: S, upload: Upload, re
     if let Upload::Floods = upload {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let head = b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\n\r\n";
+    let head = match refusal {
+        Refusal::WithoutLength(_) => &b"HTTP/1.1 413 Content Too Large\r\n\r\n"[..],
+        _ => b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\n\r\n",
+    };
     write.write_all(head).await.expect("send the head");
-    let parts = match refusal {
+    let (parts, gap) = match refusal {
         Refusal::WaitsForTheEnd(idle) => {
             write.write_all(b"ref").await.expect("start the body");
             write.flush().await.expect("start the body");
@@ -1341,18 +1347,21 @@ async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(stream: S, upload: Upload, re
             write.flush().await.expect("finish the body");
             return;
         }
-        Refusal::InParts(gap) => {
-            async move {
-                for part in [&b"re"[..], b"fu", b"se", b"d"] {
-                    write.write_all(part).await.expect("send a part");
-                    write.flush().await.expect("send a part");
-                    tokio::time::sleep(gap).await;
-                }
+        Refusal::InParts(gap) => (&["re", "fu", "se", "d"][..], gap),
+        Refusal::WithoutLength(gap) => (&["ref", "used"][..], gap),
+    };
+    let send = async {
+        for (number, part) in parts.iter().enumerate() {
+            if number > 0 {
+                tokio::time::sleep(gap).await;
             }
+            write.write_all(part.as_bytes()).await.expect("send a part");
+            write.flush().await.expect("send a part");
         }
+        let _ = write.shutdown().await;
     };
     tokio::select! {
-        () = parts => {}
+        () = send => {}
         _ = drain(&mut read) => {}
     }
 }
@@ -1483,6 +1492,18 @@ async fn a_server_that_still_answers_a_refused_upload_sees_no_end() {
             Refusal::InParts(Duration::from_millis(400)),
             Some(Duration::from_secs(2)),
         ),
+    );
+}
+
+/// HTTP-18. If only the end of the connection ends the answer, a server that drops the rest leaves a
+/// cut text that looks complete. So the request does not end before that answer, even in a pause.
+#[tokio::test]
+async fn a_refused_upload_does_not_end_before_an_answer_without_a_length() {
+    let seconds = Duration::from_secs;
+    tokio::join!(
+        refused_uploads(Refusal::WithoutLength(seconds(6)), Some(seconds(300))),
+        refused_uploads(Refusal::WithoutLength(seconds(6)), None),
+        refused_uploads(Refusal::WithoutLength(seconds(2)), Some(seconds(3))),
     );
 }
 
