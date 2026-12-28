@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::AsyncWrite;
 
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
@@ -515,7 +515,7 @@ impl Session<'_, '_> {
         })
     }
 
-    async fn forward_upstream(&mut self, mut head: RequestHead, framing: Framing) -> Next {
+    async fn forward_upstream(&mut self, mut head: RequestHead, mut framing: Framing) -> Next {
         // A direct connection is bound to its own target and ends when the client moves on.
         self.direct = None;
         let with_body = !head.is("HEAD");
@@ -527,9 +527,24 @@ impl Session<'_, '_> {
         // is still untouched and can start afresh. Never replay a partial write.
         self.stamp = None;
         let reused = if let Some(mut conn) = self.upstream.take().and_then(Conn::if_quiet) {
-            let request = head.to_bytes(true);
+            let mut request = head.to_bytes(true);
+            let len = request.len();
+            // What has already come of the body goes out with the head.
+            let expects_continue = head.fields.list_has(name::EXPECT, "100-continue");
+            if let (Framing::Length(length), false) = (framing, expects_continue) {
+                let length = usize::try_from(length).unwrap_or(usize::MAX);
+                request.extend_from_slice(&self.buf[..length.min(self.buf.len())]);
+            }
             match conn.stream.write(&request).await {
-                Ok(n @ 1..) => Some((conn, request, n)),
+                Ok(sent @ 1..) => {
+                    request.truncate(len);
+                    if let Framing::Length(left) = &mut framing {
+                        let body = sent.saturating_sub(len);
+                        self.buf.advance(body);
+                        *left -= body as u64;
+                    }
+                    Some((conn, request, sent.min(len)))
+                }
                 _ => None,
             }
         } else {
