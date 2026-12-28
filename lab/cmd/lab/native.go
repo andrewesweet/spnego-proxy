@@ -61,6 +61,11 @@ func runNative(args []string) int {
 		}
 	}
 
+	if err := c.CheckClang(context.Background(), c.Commands()...); err != nil {
+		fmt.Fprintln(os.Stderr, "native:", err)
+		return 2
+	}
+
 	var rules []contract.Entry
 	var due []string
 	if *slice != "" {

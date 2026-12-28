@@ -270,6 +270,11 @@ func Build(ctx context.Context, opts BuildOptions) ([]BuildRow, error) {
 	if opts.Progress == nil {
 		opts.Progress = func(string) {}
 	}
+	for _, c := range opts.Contestants {
+		if err := c.CheckClang(ctx, c.Commands()...); err != nil {
+			return nil, err
+		}
+	}
 	var all []BuildRow
 	for rep := range opts.Reps {
 		for i := range opts.Contestants { // a different one goes first each time

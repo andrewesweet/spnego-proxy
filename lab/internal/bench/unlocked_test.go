@@ -85,6 +85,7 @@ func TestCompilerVersionOfTheContestant(t *testing.T) {
 	}
 	write(filepath.Join(bin, "blood"), "#!/bin/sh\ncat pin 2>/dev/null || echo default\n", 0o755)
 	write(filepath.Join(root, "lab", "contestants", "blood.json"), `{"name":"blood","dir":"ports/blood","build":{"dev":"true"}}`, 0o644)
+	write(filepath.Join(root, "lab", "toolchains.json"), `[]`, 0o644)
 	write(filepath.Join(root, "ports", "blood", "pin"), "pinned\n", 0o644)
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	t.Setenv("LAB_ROOT", root)
