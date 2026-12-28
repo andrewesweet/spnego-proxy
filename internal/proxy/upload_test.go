@@ -201,27 +201,44 @@ func TestUploadRefusedByAServerThatReadsOn(t *testing.T) {
 // must not end while the answer still comes, however long that takes.
 func TestUploadRefusedInParts(t *testing.T) {
 	forEachRefusedUpload(t, func(t *testing.T, conn net.Conn, br *bufio.Reader, pause time.Duration) {
-		var finished atomic.Bool
-		ended := make(chan struct{})
-		go func() {
-			defer close(ended)
-			_, _ = io.Copy(io.Discard, br)
-			if !finished.Load() {
-				t.Error("the request ended before the answer")
-				_ = conn.Close()
-			}
-		}()
-		for i, part := range []string{refusalHead, "ref", "us", "ed"} {
-			if i > 0 {
-				time.Sleep(pause / 2) // three of them are longer than the pause
-			}
-			finished.Store(i == 3)
-			if _, err := io.WriteString(conn, part); err != nil {
-				break
-			}
-		}
-		<-ended
+		// The three gaps together are longer than the pause.
+		answerInParts(t, conn, br, pause/2, refusalHead, "ref", "us", "ed")
 	}, func(pause time.Duration) time.Duration { return 3*pause/2 + 3*time.Second })
+}
+
+// Without a length, an answer that the server drops at the end of the request
+// would look complete. So the request does not end, however long the pause is.
+func TestUploadRefusedWithoutALength(t *testing.T) {
+	forEachRefusedUpload(t, func(t *testing.T, conn net.Conn, br *bufio.Reader, pause time.Duration) {
+		answerInParts(t, conn, br, pause*3/2, "HTTP/1.1 413 Content Too Large\r\n\r\nref", "used")
+	}, func(pause time.Duration) time.Duration { return 3*pause/2 + 3*time.Second })
+}
+
+// answerInParts sends an answer with gaps and then ends it. It closes at once if
+// the request ends before that.
+func answerInParts(t *testing.T, conn net.Conn, br *bufio.Reader, gap time.Duration, parts ...string) {
+	t.Helper()
+	var finished atomic.Bool
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		_, _ = io.Copy(io.Discard, br)
+		if !finished.Load() {
+			t.Error("the request ended before the answer")
+			_ = conn.Close()
+		}
+	}()
+	for i, part := range parts {
+		if i > 0 {
+			time.Sleep(gap)
+		}
+		finished.Store(i == len(parts)-1)
+		if _, err := io.WriteString(conn, part); err != nil {
+			break
+		}
+	}
+	_ = closeWrite(conn)
+	<-ended
 }
 
 // fullConn takes nothing more until the deadline, like a full socket.

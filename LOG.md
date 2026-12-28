@@ -411,7 +411,12 @@ has paused for five seconds, or for half of a shorter `-response-timeout`. Each
 part that arrives starts the pause again. A second test sends the answer in
 parts and fails on the first repair.
 
+An answer without a length, which only the end of the connection ends, is left
+alone. If the server dropped its rest, the client would take the part for the
+whole. A third test showed that. Such an exchange still waits for
+`-response-timeout`.
+
 With TLS the end is an alert, or only the end of the transport if the stop cut
 off a record. An alert can wait five seconds for room, so the reading does not
-wait for it. Code 57 lines added and 5 removed, tests 124 added, about 20 active
+wait for it. Code 64 lines added and 6 removed, tests 141 added, about 20 active
 minutes.

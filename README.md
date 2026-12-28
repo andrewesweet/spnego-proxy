@@ -265,16 +265,18 @@ client recognise an interrupted refusal.
 The proxy reads the answer while a request body is on its way. If the
 server refuses the body with a 4xx or 5xx, the proxy stops the upload,
 relays the refusal and closes the server connection. If the refusal pauses
-for five seconds, or for half of a shorter `-response-timeout`, the proxy ends
-its side of that connection, because the server may wait for the end of the
-request. The client gets the refusal with
-`Connection: close` and up to five seconds to end its upload. A 2xx or 3xx
-is relayed beside the upload, and both connections stay usable if the
-body arrives in full. If the server ends its side after such an answer, the
-rest of the upload has five seconds. If the client ends the body early, the
-server learns it and may complete its answer. If the server closes without
-an answer, the client gets a 502. A warning in the log names each answered request whose body
-was not sent in full. With `Expect: 100-continue`, a final answer before
+for five seconds, or for half of a shorter `-response-timeout`, the proxy
+ends its side of that connection, because the server may wait for the end
+of the request. A refusal without a length that only the end of the
+connection ends gets no such early end, because a cut one would look
+complete. The client gets the refusal with `Connection: close` and up to
+five seconds to end its upload. A 2xx or 3xx is relayed beside the upload,
+and both connections stay usable if the body arrives in full. If the server
+ends its side after such an answer, the rest of the upload has five
+seconds. If the client ends the body early, the server learns it and may
+complete its answer. If the server closes without an answer, the client
+gets a 502. A warning in the log names each answered request whose body was
+not sent in full. With `Expect: 100-continue`, a final answer before
 the body starts ends the exchange.
 
 ### Malformed responses

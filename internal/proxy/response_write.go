@@ -23,7 +23,7 @@ func relayResponse(conn net.Conn, resp *http.Response, server *responseConn) err
 		// of the connection delimits the decoded body.
 		resp.TransferEncoding = nil
 	}
-	endsWithConnection := resp.ContentLength < 0 && len(resp.TransferEncoding) == 0
+	endsWithConnection := delimitedByClose(resp)
 	// Arm the reset before sending a close-delimited CONNECT refusal.
 	// At the drain deadline even process exit can close the socket
 	// before this goroutine sees a read or write failure.
@@ -46,6 +46,11 @@ func relayResponse(conn net.Conn, resp *http.Response, server *responseConn) err
 		_ = tc.SetLinger(-1)
 	}
 	return err
+}
+
+// delimitedByClose reports whether only the end of the connection ends the body.
+func delimitedByClose(resp *http.Response) bool {
+	return resp.ContentLength < 0 && len(resp.TransferEncoding) == 0
 }
 
 // endsAtHead reports whether resp ends at the empty line after its header
