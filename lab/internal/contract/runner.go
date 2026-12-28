@@ -62,6 +62,7 @@ type CaseContext struct {
 	Bin        string
 	KDC        *env.KDC
 	BaseEnv    map[string]string
+	cpuQuota   int // in percent of one CPU, for the proxies that startProxy starts; 0 for no limit
 }
 
 // CodedCase describes one coded black-box case.

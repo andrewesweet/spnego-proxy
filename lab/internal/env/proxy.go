@@ -22,6 +22,7 @@ import (
 // Limits are the cgroup resources given to a contestant process.
 type Limits struct {
 	CPUs      string // cpuset list such as "0,2"; "" means no pin
+	CPUQuota  int    // in percent of one CPU; 0 means no limit
 	MemoryMax string // cgroup memory.max value
 	TasksMax  int
 	Workers   int
@@ -235,6 +236,9 @@ func StartProxy(ctx context.Context, bin string, k *KDC, upstream string, l Limi
 			return nil, err
 		}
 		args = append(args, "-p", "AllowedCPUs="+l.CPUs)
+	}
+	if l.CPUQuota > 0 {
+		args = append(args, "-p", fmt.Sprintf("CPUQuota=%d%%", l.CPUQuota))
 	}
 	args = append(args, "--")
 	if l.CPUs != "" && !cpusetTakesEffect() {

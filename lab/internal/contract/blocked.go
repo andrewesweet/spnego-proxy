@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -26,7 +27,8 @@ import (
 type tunnelEnd struct {
 	conn     net.Conn
 	br       *bufio.Reader
-	accepted bool // the proxy dialled this connection
+	accepted bool      // the proxy dialled this connection
+	answered time.Time // when the upstream proxy began to agree; the commit came later
 }
 
 func (e *tunnelEnd) closeWrite() error {
@@ -56,11 +58,16 @@ type tunnel struct {
 	client, far *tunnelEnd
 }
 
-func newTunnelRig() (*tunnelRig, error) {
+func newTunnelRig() (*tunnelRig, error) { return newTLSTunnelRig(nil) }
+
+// newTLSTunnelRig is newTunnelRig with TLS to the upstream proxy.
+func newTLSTunnelRig(conf *tls.Config) (*tunnelRig, error) {
 	r := &tunnelRig{quit: make(chan struct{}), wanted: map[string]chan *tunnelEnd{}}
 	var err error
-	r.srv, err = ptStartServer(nil, r.answer)
-	return r, err
+	if r.srv, err = ptStartServer(conf, r.answer); err != nil {
+		return nil, err
+	}
+	return r, nil
 }
 
 func (r *tunnelRig) close() {
@@ -97,12 +104,13 @@ func (r *tunnelRig) answer(pc *ptConn) {
 		_, _ = io.WriteString(pc.conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndeny")
 		return
 	}
+	answered := time.Now()
 	if _, err := io.WriteString(pc.conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		pc.srv.AddErr("write 200: %v", err)
 		return
 	}
 	select {
-	case wanted <- &tunnelEnd{conn: pc.raw, br: br, accepted: true}:
+	case wanted <- &tunnelEnd{conn: pc.conn, br: br, accepted: true, answered: answered}:
 	default:
 		pc.srv.AddErr("a second CONNECT for %s", req.Target)
 	}
@@ -140,6 +148,30 @@ func (r *tunnelRig) openOn(conn net.Conn, target string, extra ...string) (*tunn
 		_ = conn.Close()
 		return nil, fmt.Errorf("CONNECT %s: the client got a 200, but the upstream proxy got no CONNECT", target)
 	}
+}
+
+// openMany opens n tunnels, some of them at the same time.
+func (r *tunnelRig) openMany(ctx context.Context, n int) ([]*tunnel, error) {
+	const openers = 16
+	tunnels, errs := make([]*tunnel, n), make([]error, n)
+	var opening sync.WaitGroup
+	for w := range openers {
+		opening.Go(func() {
+			for i := w; i < n; i += openers {
+				tunnels[i], errs[i] = r.open(ctx, fmt.Sprintf("many%d.test:443", i))
+			}
+		})
+	}
+	opening.Wait()
+	if err := errors.Join(errs...); err != nil {
+		for _, t := range tunnels {
+			if t != nil {
+				_ = t.client.conn.Close()
+			}
+		}
+		return nil, err
+	}
+	return tunnels, nil
 }
 
 const (

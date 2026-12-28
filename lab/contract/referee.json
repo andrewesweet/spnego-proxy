@@ -24,6 +24,7 @@
     "tls-below-1-2-refused",
     "tls-tunnel-half-close*",
     "library-*",
+    "limits-4-slow-server",
     "octets-*",
     "target-get-no-host",
     "target-trace-no-host",
@@ -286,6 +287,13 @@
     "expiry-again": [
       "rule-breaker-late-expiry"
     ],
+    "busy-clocks": [
+      "rule-promise-tunnel-16-busy",
+      "rule-promise-tunnel-17-busy"
+    ],
+    "count-sending": [
+      "limits-4-slow-server"
+    ],
     "refresh-replaced": [
       "rule-breaker-late-change"
     ],
@@ -303,6 +311,9 @@
     ],
     "forget-rejection": [
       "rule-breaker-replica"
+    ],
+    "tls12-outlive": [
+      "rule-promise-tunnel-17-tls12-end"
     ],
     "zero-dial": [
       "rule-zero-dial"

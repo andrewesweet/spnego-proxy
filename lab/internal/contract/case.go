@@ -404,7 +404,7 @@ func ExecuteDeclarative(ctx context.Context, c CaseFile, k *env.KDC, bin string,
 	for k2, v := range c.Env {
 		merged[k2] = v
 	}
-	proxy, err := startProxyRetry(ctx, bin, k, upSrv.Addr(), merged, flags...)
+	proxy, err := startProxyRetry(ctx, bin, k, upSrv.Addr(), env.Limits{Workers: 2}, merged, flags...)
 	if err != nil {
 		return fmt.Errorf("start proxy: %w", err)
 	}
