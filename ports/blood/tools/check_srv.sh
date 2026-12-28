@@ -6,7 +6,7 @@ kdc="$PWD"/../../spikes/kerberos/kdc.sh
 trap 'if test -f "$tmp/kdc/kdc.pid"; then "$kdc" stop "$tmp/kdc" >/dev/null; fi; rm -rf "$tmp"' EXIT
 cc -O2 -Wall -Wextra -Werror -pthread tools/kdc_srv_test.c \
     -Wl,--wrap=res_nquery,--wrap=arc4random_uniform,--wrap=getaddrinfo,--wrap=krb5_check_clockskew,--wrap=krb5_tkt_creds_get_creds,--wrap=krb5_mk_req_extended \
-    -lkrb5 -lresolv -o "$tmp/test"
+    -lkrb5 -lk5crypto -lresolv -o "$tmp/test"
 "$kdc" start "$tmp/kdc" >/dev/null
 KRB5_CONFIG="$tmp/kdc/krb5.conf" KRB5_KDC_PROFILE="$tmp/kdc/kdc.conf" \
     kadmin.local addprinc -pw correct-horse-1 "$(printf '%1500s' '' | tr ' ' u)" >/dev/null 2>&1
