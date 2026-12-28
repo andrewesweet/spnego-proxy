@@ -29,7 +29,6 @@ type memoryReturner struct {
 
 var tunnelMemory = memoryReturner{collect: func() {
 	debug.FreeOSMemory()
-	dropProgramPages()
 }}
 
 // changed records that a tunnel has opened or closed.
