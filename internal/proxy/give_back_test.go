@@ -7,6 +7,10 @@ import (
 	"time"
 )
 
+// The one of the process stays off here. It would begin with whatever test opens
+// one tunnel too many, and a synctest bubble does not end with a goroutine of it.
+func init() { tunnelMemory.waiting.Store(true) }
+
 func TestMemoryIsGivenBackOnceAfterABurst(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var collections atomic.Int64
