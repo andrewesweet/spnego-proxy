@@ -253,8 +253,7 @@ func (l *tunnelLoop) join(t *tunnel, client, server *loopSocket, done func()) bo
 		// Most often the socket takes all of it now, and the loop has nothing
 		// to do. It meets an error again.
 		if h.holds() {
-			if n, errno := socketWrite(uintptr(fds[1-i]), h.held); errno == 0 {
-				h.wrote(n)
+			if n, errno := socketWrite(uintptr(fds[1-i]), h.held); errno == 0 && h.wrote(n) {
 				t.clock.touch()
 			}
 		}
@@ -814,21 +813,24 @@ func (l *tunnelLoop) write(t *tunnel, i int) syscall.Errno {
 	case n == 0:
 		return syscall.EIO
 	}
-	h.wrote(n)
+	progress := h.wrote(n)
 	h.unblock(t.clock)
-	l.touch(t)
+	if progress {
+		l.touch(t)
+	}
 	return 0
 }
 
-// wrote records that the destination took n bytes.
-func (h *tunnelHalf) wrote(n int) {
+// wrote records that the destination took n bytes. It reports whether some of
+// them are bytes of the tunnel.
+func (h *tunnelHalf) wrote(n int) bool {
 	if h.piped > 0 {
 		h.sent += int64(n)
 		if h.piped -= n; h.piped == 0 {
 			putSplicePipe(h.pipe)
 			h.moved()
 		}
-		return
+		return true
 	}
 	head := min(n, h.uncounted)
 	h.uncounted -= head
@@ -836,6 +838,7 @@ func (h *tunnelHalf) wrote(n int) {
 	if h.held = h.held[n:]; len(h.held) == 0 {
 		h.drop()
 	}
+	return n > head
 }
 
 func (h *loopHalf) unblock(clock *tunnelClock) {
