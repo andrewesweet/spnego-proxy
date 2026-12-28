@@ -3,13 +3,11 @@ package env
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,23 +18,20 @@ var (
 	clangVersion = regexp.MustCompile(`clang version ([0-9]+)`)
 )
 
-// CheckClang refuses a machine on which the commands would not give the build that
-// the lab pins. Blood takes $BLOOD_CC, else the newest clang-NN on PATH, else clang.
-// With $BLOOD_CC it ignores --pgo without a word. It does nothing for a contestant
-// without a clang in lab/toolchains.json.
+// CheckClang refuses a machine on which Blood would take another clang than the one
+// that the lab pins. It takes $BLOOD_CC, else the newest clang-NN on PATH, else clang.
+// CheckClang does nothing for a contestant without a clang in lab/toolchains.json.
+//
+// Blood 0.0.23 ignored --pgo without a word if $BLOOD_CC was set. 0.0.25 uses the
+// profile with it too, and the program is the same as without $BLOOD_CC.
 //
 // It cannot tell which clang took a profile. The file has only the version of its
 // format, and that is 12 for LLVM 19, 20 and 21.
-func (c Contestant) CheckClang(ctx context.Context, commands ...string) error {
+func (c Contestant) CheckClang(ctx context.Context) error {
 	if c.Clang == 0 {
 		return nil
 	}
-	var reasons []error
-	set := os.Getenv("BLOOD_CC")
-	if set != "" && slices.ContainsFunc(commands, func(s string) bool { return strings.Contains(s, "--pgo") }) {
-		reasons = append(reasons, fmt.Errorf("BLOOD_CC is set to %q, and with it blood ignores the --pgo of the build line without a word; unset it", set))
-	}
-	cc, from := set, "BLOOD_CC"
+	cc, from := os.Getenv("BLOOD_CC"), "BLOOD_CC"
 	if cc == "" {
 		cc, from = newestClang(filepath.SplitList(os.Getenv("PATH"))), "the newest on PATH"
 	}
@@ -44,13 +39,11 @@ func (c Contestant) CheckClang(ctx context.Context, commands ...string) error {
 	defer cancel()
 	out, err := exec.CommandContext(ctx, cc, "--version").Output()
 	if err != nil {
-		reasons = append(reasons, fmt.Errorf("want clang %d, but blood would take %s (%s), which does not run: %w", c.Clang, cc, from, err))
-	} else if m := clangVersion.FindStringSubmatch(string(out)); m == nil || m[1] != strconv.Itoa(c.Clang) {
-		first, _, _ := strings.Cut(string(out), "\n")
-		reasons = append(reasons, fmt.Errorf("want clang %d, but blood would take %s (%s), which is %q", c.Clang, cc, from, first))
+		return fmt.Errorf("contestant %s: want clang %d, but blood would take %s (%s), which does not run: %w", c.Name, c.Clang, cc, from, err)
 	}
-	if err := errors.Join(reasons...); err != nil {
-		return fmt.Errorf("contestant %s: the wrong C compiler: %w", c.Name, err)
+	if m := clangVersion.FindStringSubmatch(string(out)); m == nil || m[1] != strconv.Itoa(c.Clang) {
+		first, _, _ := strings.Cut(string(out), "\n")
+		return fmt.Errorf("contestant %s: want clang %d, but blood would take %s (%s), which is %q", c.Name, c.Clang, cc, from, first)
 	}
 	return nil
 }
@@ -74,21 +67,6 @@ func pinnedClang(file, name string) (int, error) {
 		}
 	}
 	return 0, nil
-}
-
-// Commands returns every command line of the contestant.
-func (c Contestant) Commands() []string {
-	var all []string
-	for _, s := range c.Build {
-		all = append(all, s)
-	}
-	for _, s := range c.Check {
-		all = append(all, s.Run)
-	}
-	for _, n := range c.Native {
-		all = append(all, n.Run)
-	}
-	return all
 }
 
 // newestClang returns the executable clang-NN with the highest NN, or "clang".

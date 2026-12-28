@@ -61,7 +61,7 @@ func runNative(args []string) int {
 		}
 	}
 
-	if err := c.CheckClang(context.Background(), c.Commands()...); err != nil {
+	if err := c.CheckClang(context.Background()); err != nil {
 		fmt.Fprintln(os.Stderr, "native:", err)
 		return 2
 	}
