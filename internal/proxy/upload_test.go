@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -257,13 +258,20 @@ func TestUploadAfterTheServerEndsASuccess(t *testing.T) {
 	const body = "the rest of the body"
 	for _, reads := range []bool{true, false} {
 		t.Run(fmt.Sprintf("reads=%t", reads), func(t *testing.T) {
-			received := make(chan string, 5)
+			// The routes run at the same time, so each server has a channel of its
+			// own. A route that took another one's result would end early and
+			// close its server in the middle of the body.
+			var servers sync.Map
+			received := func(addr string) chan string {
+				ch, _ := servers.LoadOrStore(addr, make(chan string, 1))
+				return ch.(chan string)
+			}
 			serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
 				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ndone")
 				_ = closeWrite(conn)
 				got := make([]byte, len(body))
 				n, _ := io.ReadFull(br, got)
-				received <- string(got[:n])
+				received(conn.LocalAddr().String()) <- string(got[:n])
 				return false
 			}
 			forEachUpload(t, 0, serve, func(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
@@ -285,7 +293,7 @@ func TestUploadAfterTheServerEndsASuccess(t *testing.T) {
 					_, _ = io.WriteString(client, body[1:])
 				}
 				select {
-				case got := <-received:
+				case got := <-received(host):
 					if got != want {
 						t.Errorf("the server got %q, want %q", got, want)
 					}
