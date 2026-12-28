@@ -103,6 +103,7 @@ var faults = map[string]string{
 	"end-early":    "TUNNEL-14: passes on the end before the last bytes",
 	"miss-abort":   "TUNNEL-15: does not see an abort while its buffer is full",
 	"idle-up-only": "TUNNEL-16: only bytes from the client restart the idle clock",
+	"tls-wakes":    "TUNNEL-16: a TLS record without payload restarts the idle clock",
 	"shared-clock": "TUNNEL-16: reverse traffic restarts the clock of a blocked write",
 	"cut-fin":      "TUNNEL-9: ends a cut refusal with FIN",
 	"inject":       "TUNNEL-11: writes an error message into the tunnel",
@@ -517,11 +518,15 @@ func aborted(c *net.TCPConn) bool {
 // proper end, from that end.
 type eofConn struct {
 	net.Conn
-	eof atomic.Bool
+	eof  atomic.Bool
+	woke func() // tls-wakes: octets have come
 }
 
 func (c *eofConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
+	if n > 0 && c.woke != nil {
+		c.woke()
+	}
 	if errors.Is(err, io.EOF) {
 		c.eof.Store(true)
 	}
@@ -1321,6 +1326,13 @@ func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 			return nil, x.tlsError(err, true)
 		}
 		_ = raw.SetDeadline(time.Time{})
+		if x.s.fault == "tls-wakes" {
+			below.woke = func() {
+				x.mu.Lock()
+				x.last = time.Now()
+				x.mu.Unlock()
+			}
+		}
 		p.conn, p.below = tc, below
 	}
 	p.r = p.conn
