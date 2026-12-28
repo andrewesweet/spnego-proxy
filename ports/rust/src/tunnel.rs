@@ -3,7 +3,7 @@
 use socket2::SockRef;
 use std::cell::RefCell;
 use std::future::poll_fn;
-use std::io;
+use std::io::{self, Read as _, Write as _};
 use std::os::fd::AsRawFd;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -556,6 +556,9 @@ pub(crate) struct Relay {
     header: u64,
     reason: &'static str,
     peer: Option<Names>,
+    /// What broke while the tunnel had no task, as an error of the system. A socket reports that only
+    /// once.
+    fault: Option<(Side, i32)>,
 }
 
 pub(crate) struct Paused {
@@ -563,6 +566,68 @@ pub(crate) struct Paused {
     down: u64,
     header: u64,
     peer: Option<(std::net::SocketAddr, Short, Option<Arc<str>>)>,
+}
+
+/// What a tunnel at rest could not finish. Its task has to do that.
+#[derive(Default)]
+pub(crate) struct Left {
+    /// Bytes that this side did not take.
+    unsent: Option<(Side, BytesMut)>,
+    fault: Option<(Side, i32)>,
+}
+
+impl Paused {
+    /// Passes one message on without a task. Returns how much it read, and what is left to do.
+    pub(crate) fn pass(
+        &mut self,
+        side: Side,
+        from: &std::net::TcpStream,
+        to: &std::net::TcpStream,
+    ) -> (usize, Option<Left>) {
+        let (other, sent) = match side {
+            Side::Client => (Side::Server, &mut self.up),
+            Side::Server => (Side::Client, &mut self.down),
+        };
+        let left = |unsent, fault| Some(Left { unsent, fault });
+        let code =
+            |side, error: &io::Error| Some((side, error.raw_os_error().unwrap_or(libc::EIO)));
+        SCRATCH.with_borrow_mut(|scratch| {
+            let count = match retried(|| (&*from).read(scratch)) {
+                // The end stays there for the task to see.
+                Ok(0) => return (0, left(None, None)),
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return (0, None),
+                Err(error) => return (0, left(None, code(side, &error))),
+            };
+            let written = match retried(|| (&*to).write(&scratch[..count])) {
+                Ok(written) => written,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,
+                Err(error) => return (count, left(None, code(other, &error))),
+            };
+            *sent += written as u64;
+            let rest = if written < count {
+                left(
+                    Some((other, BytesMut::from(&scratch[written..count]))),
+                    None,
+                )
+            } else if count == scratch.len() {
+                // There may be more, and nothing would tell of it again.
+                left(None, None)
+            } else {
+                None
+            };
+            (count, rest)
+        })
+    }
+}
+
+fn retried<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match call() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
 }
 
 /// A name that is stored in place if it is short, as nearly all are. A block for each of them would
@@ -752,6 +817,7 @@ impl Relay {
             header: answer.len() as u64,
             reason: "shutdown",
             peer,
+            fault: None,
         }
     }
 
@@ -771,6 +837,19 @@ impl Relay {
         relay.down.sent = paused.down;
         relay.header = paused.header;
         relay
+    }
+
+    /// Takes over what the tunnel could not do at rest. Its times go to `activity`.
+    pub(crate) fn finish(&mut self, left: Left, activity: &Activity) {
+        self.fault = left.fault;
+        if let Some((to, bytes)) = left.unsent {
+            let flow = match to {
+                Side::Client => &mut self.down,
+                Side::Server => &mut self.up,
+            };
+            flow.waiting = bytes;
+            flow.hold(activity, true);
+        }
     }
 
     pub(crate) fn names(&self) -> Option<&Names> {
@@ -851,7 +930,11 @@ impl Relay {
                 None => Poll::Pending,
             }
         });
-        match copy.await {
+        let end = match self.fault.take() {
+            Some((side, code)) => Err((side, io::Error::from_raw_os_error(code))),
+            None => copy.await,
+        };
+        match end {
             Ok(End::Finished) => {
                 self.reason = "completed";
                 abortive(a, false);
