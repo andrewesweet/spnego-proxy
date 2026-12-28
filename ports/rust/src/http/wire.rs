@@ -15,7 +15,7 @@ use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep_until};
 
 use super::body::{Decoder, Framing, Piece, may_trail};
-use super::head::{BareLf, find_end};
+use super::head::{BareLf, Outline, find_end};
 use crate::alarm::Alarm;
 use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
@@ -245,6 +245,8 @@ pub struct Source<'a, R> {
     patience: Option<(&'a Patience, &'a mut Alarm)>,
     /// Hears of every arrival, when this is the request that an answer waits for.
     listener: Option<&'a Patience>,
+    /// What reading the last head has already found out about it.
+    outline: Option<Outline>,
 }
 
 /// Why no head could be read.
@@ -269,6 +271,7 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
             buf,
             patience: None,
             listener: None,
+            outline: None,
         }
     }
 
@@ -322,6 +325,9 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
             }
             self.fill_head().await?;
         }
+        if let Some(head) = self.outlined_head() {
+            return Ok(head);
+        }
         let mut searched = 0;
         loop {
             let end = find_end(self.buf, searched).map_err(|BareLf| ReadError::BareLf)?;
@@ -342,6 +348,12 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
     ///
     /// The limit counts what has arrived, so a line that never ends cannot get round it.
     pub async fn head(&mut self) -> Result<Bytes, ReadError> {
+        if self.buf.is_empty() {
+            self.fill_head().await?;
+        }
+        if let Some(head) = self.outlined_head() {
+            return Ok(head);
+        }
         let mut searched: usize = 0;
         loop {
             let start = searched.saturating_sub(2);
@@ -363,6 +375,21 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
             }
             self.fill_head().await?;
         }
+    }
+
+    /// Takes a head that has arrived whole and in the usual form.
+    fn outlined_head(&mut self) -> Option<Bytes> {
+        // The limit is for the careful way.
+        self.outline = Some(&self.buf[..])
+            .filter(|buf| buf.len() <= MAX_HEAD)
+            .and_then(Outline::new);
+        let end = self.outline.as_ref()?.len;
+        Some(self.buf.split_to(end).freeze())
+    }
+
+    /// The outline of the head that was read last.
+    pub fn outline(&mut self) -> Option<Outline> {
+        self.outline.take()
     }
 
     async fn fill_head(&mut self) -> Result<(), ReadError> {

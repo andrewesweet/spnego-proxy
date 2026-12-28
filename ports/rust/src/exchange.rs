@@ -20,7 +20,7 @@ use crate::error::{ProxyError, tls_error};
 use crate::halves::Halves;
 use crate::http::body::{Framing, FramingError, ResponseBody, response_body};
 use crate::http::head::{
-    Digits, RESPONSE_HOP_BY_HOP, ResponseError, ResponseHead, Version, parse_response,
+    Digits, RESPONSE_HOP_BY_HOP, ResponseError, ResponseHead, Version, parse_outlined_response,
 };
 use crate::http::name::{self, Name};
 use crate::http::wire::{
@@ -396,7 +396,7 @@ where
             };
             Failure::Answer(answer, error.to_string())
         })?;
-        let head = parse_response(&raw).map_err(|error| {
+        let head = parse_outlined_response(&raw, source.outline()).map_err(|error| {
             let answer = match error {
                 ResponseError::Field(_) => ProxyError::MalformedResponseHeader,
                 ResponseError::Syntax(_) | ResponseError::BareLf => ProxyError::UnparseableResponse,

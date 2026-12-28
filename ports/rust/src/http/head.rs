@@ -86,6 +86,16 @@ impl Fields {
         Self::parse_after(section, 0).ok()
     }
 
+    /// The lines of `head` that `outline` found.
+    fn outlined(head: &Bytes, outline: Outline) -> Self {
+        Fields {
+            received: head.clone(),
+            added: Vec::with_capacity(256),
+            lines: outline.lines,
+            known: outline.known,
+        }
+    }
+
     /// Parses the field lines and the empty line that follow the first `start` bytes of a head.
     fn parse_after(head: &Bytes, start: usize) -> Result<Self, httparse::Error> {
         let section = &head[start..];
@@ -470,6 +480,97 @@ pub enum ResponseError {
     Field(httparse::Error),
 }
 
+/// Where the parts of a head in the usual form are, found in one pass.
+///
+/// This is for speed only. Whatever is unusual has none, right or wrong, and goes to the functions
+/// that know all the rules. A head with an outline is one that they would read in the same way.
+#[derive(Debug)]
+pub struct Outline {
+    /// The length of the whole head.
+    pub len: usize,
+    /// The length of the first line, which has been checked for control characters only.
+    first: usize,
+    lines: Vec<Line>,
+    known: u32,
+}
+
+impl Outline {
+    /// Reads the head at the start of `buf`. There may be more after it.
+    pub fn new(buf: &[u8]) -> Option<Self> {
+        let first = plain_line(buf, 0)? + 2;
+        // Room for what a proxy adds.
+        let mut lines = Vec::with_capacity(16);
+        let mut known = 0;
+        let mut at = first;
+        loop {
+            if buf[at..].starts_with(b"\r\n") {
+                return Some(Self {
+                    len: at + 2,
+                    first,
+                    lines,
+                    known,
+                });
+            }
+            let mut colon = at;
+            while TOKEN[usize::from(*buf.get(colon)?)] {
+                colon += 1;
+            }
+            if colon == at || buf[colon] != b':' {
+                return None;
+            }
+            let end = plain_line(buf, colon + 1)?;
+            let (mut from, mut to) = (colon + 1, end);
+            while from < to && buf[from] == b' ' {
+                from += 1;
+            }
+            while from < to && buf[to - 1] == b' ' {
+                to -= 1;
+            }
+            if from == to {
+                (from, to) = (0, 0);
+            }
+            let bit = name::bit(&buf[at..colon]);
+            known |= bit;
+            lines.push(Line {
+                name: Span {
+                    start: at,
+                    end: colon,
+                },
+                value: Span {
+                    start: from,
+                    end: to,
+                },
+                known: bit,
+            });
+            at = end + 2;
+        }
+    }
+}
+
+/// Where the line ends that holds `buf[at]`, if CRLF ends it and no other control character is in
+/// it, not even a tab.
+fn plain_line(buf: &[u8], mut at: usize) -> Option<usize> {
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    const TOPS: u64 = ONES << 7;
+    // Eight octets at a time. The top bit marks an octet below 0x20 or DEL. A borrow can mark a
+    // later one by mistake, but never the first.
+    while let Some(eight) = buf.get(at..).and_then(<[u8]>::first_chunk) {
+        let eight = u64::from_le_bytes(*eight);
+        let deleted = eight ^ (ONES * 0x7F);
+        let marks = (eight.wrapping_sub(ONES * 0x20) & !eight
+            | deleted.wrapping_sub(ONES) & !deleted)
+            & TOPS;
+        if marks != 0 {
+            at += marks.trailing_zeros() as usize / 8;
+            return buf[at..].starts_with(b"\r\n").then_some(at);
+        }
+        at += 8;
+    }
+    let rest = buf.get(at..)?;
+    at += rest.iter().position(u8::is_ascii_control)?;
+    buf[at..].starts_with(b"\r\n").then_some(at)
+}
+
 /// Finds the end of a head, `from` bytes of which are known to hold no end.
 ///
 /// Returns the length of the head with its empty line, or `None` when more bytes are needed.
@@ -621,9 +722,22 @@ fn request_line(head: &[u8]) -> Result<RequestLine<'_>, httparse::Error> {
 }
 
 pub fn parse_request(head: &Bytes) -> Result<RequestHead, RequestError> {
+    parse_outlined_request(head, Outline::new(head))
+}
+
+/// The same with the outline of `head`, if it has one.
+pub fn parse_outlined_request(
+    head: &Bytes,
+    outline: Option<Outline>,
+) -> Result<RequestHead, RequestError> {
     let line = request_line(head).map_err(RequestError::Syntax)?;
     let version = line.version;
-    let fields = Fields::parse_after(head, line.len).map_err(RequestError::Syntax)?;
+    let fields = match outline {
+        Some(outline) if (outline.first, outline.len) == (line.len, head.len()) => {
+            Fields::outlined(head, outline)
+        }
+        _ => Fields::parse_after(head, line.len).map_err(RequestError::Syntax)?,
+    };
 
     let host = {
         let mut hosts = fields.get_all(name::HOST);
@@ -635,13 +749,16 @@ pub fn parse_request(head: &Bytes) -> Result<RequestHead, RequestError> {
             .map(|value| std::str::from_utf8(value).map_err(|_| RequestError::Host))
             .transpose()?
     };
+    let parsed = parse_target(head, line.method, line.target, host);
     // RFC 9112 §3.2 asks for this even when the target names the server and Host is not used. An
-    // empty value is what a client sends when its target has no authority.
-    if host.is_some_and(|value| !value.is_empty() && !Authority::is_well_formed(value)) {
+    // empty value is what a client sends when its target has no authority. Most send the same
+    // twice, which has just been parsed.
+    let same = |value| matches!(&parsed, Ok((_, authority, _)) if authority.as_str() == value);
+    if host.is_some_and(|host| !host.is_empty() && !same(host) && !Authority::is_well_formed(host))
+    {
         return Err(RequestError::Host);
     }
-
-    let (target, authority, user_info) = parse_target(head, line.method, line.target, host)?;
+    let (target, authority, user_info) = parsed?;
     Ok(RequestHead {
         method: head.slice_ref(line.method),
         target,
@@ -734,6 +851,29 @@ fn is_user_info(octets: &[u8]) -> bool {
 }
 
 pub fn parse_response(head: &Bytes) -> Result<ResponseHead, ResponseError> {
+    parse_outlined_response(head, Outline::new(head))
+}
+
+/// The same with the outline of `head`, if it has one.
+pub fn parse_outlined_response(
+    head: &Bytes,
+    outline: Option<Outline>,
+) -> Result<ResponseHead, ResponseError> {
+    if let Some(outline) = outline.filter(|outline| outline.len == head.len())
+        && let Some((version, status)) = plain_status(&head[..outline.first - 2])
+    {
+        let reason = PLAIN_STATUS + 1..outline.first - 2;
+        return Ok(ResponseHead {
+            version,
+            status,
+            reason: if reason.is_empty() {
+                Bytes::new()
+            } else {
+                head.slice(reason)
+            },
+            fields: Fields::outlined(head, outline),
+        });
+    }
     // httparse skips empty lines, which only a client may send first.
     if !head.starts_with(b"HTTP/") {
         return Err(ResponseError::Syntax(httparse::Error::Version));
@@ -741,6 +881,25 @@ pub fn parse_response(head: &Bytes) -> Result<ResponseHead, ResponseError> {
     with_slots(head, |slots| {
         parse_response_with(head, httparse::Response::new(slots))
     })
+}
+
+/// The length of `HTTP/1.1 200`.
+const PLAIN_STATUS: usize = 12;
+
+/// Reads a status line in the usual form, with a reason in ASCII or an empty one.
+fn plain_status(line: &[u8]) -> Option<(Version, u16)> {
+    let (start, reason) = line.split_first_chunk::<PLAIN_STATUS>()?;
+    let version = match &start[..9] {
+        b"HTTP/1.1 " => Version::Http11,
+        b"HTTP/1.0 " => Version::Http10,
+        _ => return None,
+    };
+    let [a @ b'1'..=b'9', b @ b'0'..=b'9', c @ b'0'..=b'9'] = start[9..] else {
+        return None;
+    };
+    let digit = |octet: u8| u16::from(octet - b'0');
+    (reason.starts_with(b" ") && reason.is_ascii())
+        .then(|| (version, digit(a) * 100 + digit(b) * 10 + digit(c)))
 }
 
 fn parse_response_with<'h>(
@@ -776,7 +935,70 @@ fn parse_response_with<'h>(
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    /// The quick way and the careful way must agree about where a head ends and what it says.
+    fn agree(buf: &[u8]) -> bool {
+        let Some(outline) = Outline::new(buf) else {
+            return false;
+        };
+        let text = buf.escape_ascii();
+        assert_eq!(find_end(buf, 0), Ok(Some(outline.len)), "{text}");
+        let head = Bytes::copy_from_slice(&buf[..outline.len]);
+        // This shows all positions too.
+        assert_eq!(
+            format!("{:?}", parse_request(&head)),
+            format!("{:?}", parse_outlined_request(&head, None)),
+            "{text}"
+        );
+        assert_eq!(
+            format!("{:?}", parse_response(&head)),
+            format!("{:?}", parse_outlined_response(&head, None)),
+            "{text}"
+        );
+        true
+    }
+
+    #[test]
+    fn a_usual_head_has_an_outline() {
+        for head in [
+            "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX:\r\nY:   z  \r\n\r\nhi",
+            "HTTP/1.0 404 \r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
+        ] {
+            assert!(agree(head.as_bytes()), "{head}");
+            // Any one octet may be wrong, and the head may be cut anywhere.
+            for at in 0..head.len() {
+                agree(&head.as_bytes()[..at]);
+                for octet in 0..=255 {
+                    let mut head = head.as_bytes().to_vec();
+                    head[at] = octet;
+                    agree(&head);
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4096))]
+        #[test]
+        fn an_outline_never_changes_what_a_head_says(
+            start in proptest::sample::select(vec![
+                "GET / HTTP/1.1", "GET http://a/ HTTP/1.0", "OPTIONS * HTTP/1.1", "HTTP/1.1 200 OK",
+                "HTTP/1.0 99 ", "HTTP/1.1 1000 X", "HTTP/1.1 204", "HTTP/1.1 200  \u{e9}", "",
+            ]),
+            parts in proptest::collection::vec(proptest::sample::select(vec![
+                "\r\n", "\r\n", "\r\n", "\n", "\r", ":", ": ", " ", "\t", "Host: a", "Host:a", "host: b:0",
+                "Connection: close", "X-Long-Name", "12345678", "a", "\u{7f}", "\0", "\u{1f}", "\u{e9}",
+                "\r\nContent-Length: 1", "\r\n\r\n",
+            ]), 0..12),
+        ) {
+            let head = format!("{start}\r\n{}\r\n\r\n", parts.concat());
+            agree(head.as_bytes());
+        }
+    }
 
     /// Lines that go out as they came share a copy, and all others are written anew.
     #[test]

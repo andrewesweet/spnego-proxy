@@ -4,13 +4,16 @@
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use spnego_proxy::http::body::{Framing, request_framing};
-use spnego_proxy::http::head::{Target, find_end, parse_request};
+use spnego_proxy::http::head::{Target, find_end, parse_outlined_request, parse_request};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(Some(end)) = find_end(data, 0) else {
         return;
     };
     let raw = Bytes::copy_from_slice(&data[..end]);
+    // The quick way is only quicker.
+    let careful = parse_outlined_request(&raw, None);
+    assert_eq!(format!("{:?}", parse_request(&raw)), format!("{careful:?}"));
     let Ok(head) = parse_request(&raw) else {
         return;
     };
