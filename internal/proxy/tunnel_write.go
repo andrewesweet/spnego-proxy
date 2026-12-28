@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -15,6 +16,58 @@ type tunnelConn struct {
 	clock        atomic.Pointer[tunnelClock]
 	writeClosed  atomic.Bool
 	tlsTransport bool
+
+	// After keepRecords a write that its deadline stops has the rest here, and
+	// so has every write after it. See keepRecords.
+	keeps  atomic.Bool
+	keepMu sync.Mutex
+	kept   []byte
+}
+
+// keepRecords makes the TLS connection above survive a write that is stopped. TLS
+// cannot go on after half a record. So the connection takes the whole record and
+// sendKept passes the rest on later. The caller sets a write deadline in the past
+// after this and lets TLS write no more than what it has begun.
+func (c *tunnelConn) keepRecords() { c.keeps.Store(true) }
+
+func (c *tunnelConn) hasKept() bool {
+	c.keepMu.Lock()
+	defer c.keepMu.Unlock()
+	return c.kept != nil
+}
+
+// keep puts p behind the kept bytes. It reports false if p can go out directly.
+func (c *tunnelConn) keep(p []byte, first bool) bool {
+	if !c.keeps.Load() {
+		return false
+	}
+	c.keepMu.Lock()
+	defer c.keepMu.Unlock()
+	if c.kept == nil && !first {
+		return false
+	}
+	c.kept = append(c.kept, p...)
+	return true
+}
+
+// sendKept writes the kept bytes. It waits for the server without a limit, until
+// somebody closes the connection.
+func (c *tunnelConn) sendKept() error {
+	for {
+		c.keepMu.Lock()
+		p := c.kept
+		if len(p) == 0 {
+			c.kept = nil
+			c.keepMu.Unlock()
+			return nil
+		}
+		c.kept = []byte{} // what comes meanwhile has to wait behind p
+		c.keepMu.Unlock()
+		_ = c.SetWriteDeadline(time.Time{})
+		if _, err := c.Conn.Write(p); err != nil {
+			return err
+		}
+	}
 }
 
 // crypto/tls accepts a transport FIN between records as EOF. For a proxy
@@ -70,7 +123,14 @@ func (c *tunnelConn) Write(p []byte) (int, error) {
 		_ = c.SetWriteDeadline(time.Time{})
 	}
 	if clock == nil || clock.timeout <= 0 || clock.stopped.Load() || c.writeClosed.Load() {
-		return c.Conn.Write(p)
+		if c.keep(p, false) {
+			return len(p), nil
+		}
+		n, err := c.Conn.Write(p)
+		if err != nil && isTimeoutError(err) && c.keep(p[n:], true) {
+			return len(p), nil
+		}
+		return n, err
 	}
 	total := 0
 	for len(p) > 0 {

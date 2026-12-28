@@ -189,7 +189,11 @@ func TestUploadRefusedByAServerThatReadsOn(t *testing.T) {
 	forEachRefusedUpload(t, func(t *testing.T, conn net.Conn, br *bufio.Reader, pause time.Duration) {
 		_, _ = io.WriteString(conn, refusalHead+"ref")
 		start := time.Now()
-		_, _ = io.Copy(io.Discard, br)
+		// A cut TLS record would be an error here, and OpenSSL would not send the
+		// rest of the answer then.
+		if _, err := io.Copy(io.Discard, br); err != nil {
+			t.Errorf("the request ended with %v", err)
+		}
 		if took := time.Since(start); took < pause*9/10 {
 			t.Errorf("the request ended %v after the last part of the answer, want %v", took, pause)
 		}
@@ -241,34 +245,40 @@ func answerInParts(t *testing.T, conn net.Conn, br *bufio.Reader, gap time.Durat
 	<-ended
 }
 
-// fullConn takes nothing more until the deadline, like a full socket.
-type fullConn struct {
-	net.Conn
-	ended chan struct{}
-}
-
-func (c fullConn) CloseWrite() error { close(c.ended); return nil }
-
 // The end of a stopped request must not hold up the answer. With TLS it is an
-// alert, and a server that reads nothing may leave no room for one. Then the
-// transport ends without it.
+// alert behind the rest of a record that the stop has cut off, and a server that
+// reads nothing leaves no room for either. It gets both once it reads.
 func TestUploadRefusedWithoutRoomForAnAlert(t *testing.T) {
-	_, _, peer, _ := newTunnelTestConnections(t, "tls")
-	stuck, far := net.Pipe() // nobody reads it
+	_, _, peer, upstream := newTunnelTestConnections(t, "tls")
+	tc := peer.(*upstreamTLSConn)
+	socket := tc.transport.Conn
+	stuck, far := net.Pipe() // nobody reads it yet
 	defer func() { _, _ = stuck.Close(), far.Close() }()
-	ended := make(chan struct{})
-	transport := peer.(*upstreamTLSConn).transport
-	transport.Conn = fullConn{stuck, ended}
+	tc.transport.Conn = stuck
+	written := make(chan error, 1)
+	go func() {
+		_, err := peer.Write(bytes.Repeat([]byte("x"), 32<<10))
+		written <- err
+	}()
+	if _, err := io.CopyN(socket, far, 100); err != nil { // the record has begun
+		t.Fatal(err)
+	}
+	tc.transport.keepRecords()
+	_ = peer.SetWriteDeadline(time.Now())
+	if err := <-written; err != nil || !tc.transport.hasKept() {
+		t.Fatalf("the stopped write gave %v", err)
+	}
+	_ = peer.SetWriteDeadline(time.Time{})
 	u := &upload{server: newResponseConn(peer, 0)}
 	start := time.Now()
 	u.endRequest()
 	if took := time.Since(start); took > time.Second {
 		t.Errorf("the answer waited %v for the alert", took)
 	}
-	select {
-	case <-ended:
-	case <-time.After(rawIOTimeout + lingerTimeout):
-		t.Error("the server never learns that the request has ended")
+	time.Sleep(20 * time.Millisecond)
+	go func() { _, _ = io.Copy(socket, far) }()
+	if n, err := io.Copy(io.Discard, upstream); n != 32<<10 || err != nil {
+		t.Errorf("the server read %d octets and then %v", n, err)
 	}
 }
 
