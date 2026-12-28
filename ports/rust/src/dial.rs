@@ -379,7 +379,7 @@ async fn connect(
 
 /// The upstream proxy: its address, and how to speak TLS to it.
 pub struct Upstream {
-    pub address: String,
+    pub address: Arc<str>,
     pub tls: Option<Tls>,
 }
 

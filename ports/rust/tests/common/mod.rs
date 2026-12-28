@@ -64,7 +64,7 @@ pub fn error_tokens(error: AuthError) -> (Tokens, Arc<AtomicUsize>) {
 pub fn config(upstream: SocketAddr, tokens: Tokens) -> Config {
     Config {
         upstream: Upstream {
-            address: upstream.to_string(),
+            address: upstream.to_string().into(),
             tls: None,
         },
         tokens,

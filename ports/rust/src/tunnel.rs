@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
@@ -14,6 +14,7 @@ use std::time::Duration;
 use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::task::coop::unconstrained;
 use tokio::time::{Instant, sleep_until};
 
 use crate::splice::{Socket, Splice, WORTH_SPLICING};
@@ -95,17 +96,6 @@ impl Activity {
             .min()
             .unwrap_or_default();
         self.origin + Duration::from_nanos(since) + idle
-    }
-
-    /// Completes when the tunnel has been idle for `idle`.
-    async fn wait_until_idle(&self, idle: Duration) {
-        loop {
-            let deadline = self.idle_at(idle);
-            if deadline <= Instant::now() {
-                return;
-            }
-            sleep_until(deadline).await;
-        }
     }
 }
 
@@ -327,6 +317,8 @@ impl Flow {
             if self.bulk
                 && let (Some(from), Some(to)) = (from.socket(), to.socket())
             {
+                // A socket keeps nothing back. The tunnel would seem to be blocked for ever.
+                self.unflushed = false;
                 ready!(self.poll_splice(cx, from, to, activity))?;
                 continue;
             }
@@ -452,7 +444,7 @@ pub(crate) struct Relay {
 }
 
 /// What the logs call a tunnel: the client, the target and the upstream proxy.
-pub(crate) type Names = (std::net::SocketAddr, String, Option<String>);
+pub(crate) type Names = (std::net::SocketAddr, Box<str>, Option<Arc<str>>);
 
 impl Drop for Relay {
     fn drop(&mut self) {
@@ -463,7 +455,7 @@ impl Drop for Relay {
         line.field("client_addr", client);
         line.field("target", target);
         if let Some(addr) = upstream {
-            line.field("upstream_addr", addr);
+            line.field("upstream_addr", &**addr);
         }
         line.field("reason", self.reason);
         line.field("bytes_up", &self.up.sent);
@@ -593,7 +585,9 @@ impl Relay {
         let tls12 = b.tls12();
         let mut down_first = false;
         activity.start();
+        let mut silence = pin!(idle.map(|idle| sleep_until(activity.idle_at(idle))));
         let mut probe: Option<Pin<Box<tokio::time::Sleep>>> = None;
+        // Whether both sides have finished, rather than stayed silent for too long.
         let copy = poll_fn(|cx| {
             // Alternate which flow has first use of tokio's cooperative budget.
             down_first = !down_first;
@@ -612,12 +606,16 @@ impl Relay {
                 up.stage = Stage::Ended;
             }
             if down.stage == Stage::Ended && up.stage == Stage::Ended {
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Ok(true));
             }
             // A blocked destination or an earlier FIN can leave no read pending on
             // the other socket. Check SO_ERROR in that case, even with T disabled.
-            if (up.blocked() || down.blocked())
-                && (a.tcp().is_some() || b.tcp().is_some())
+            if !up.blocked() && !down.blocked() {
+                // Busy tunnels are blocked again soon, so it goes only after it has rung.
+                if probe.as_ref().is_some_and(|probe| probe.is_elapsed()) {
+                    probe = None;
+                }
+            } else if (a.tcp().is_some() || b.tcp().is_some())
                 && probe
                     .as_mut()
                     .is_none_or(|p| p.as_mut().poll(cx).is_ready())
@@ -630,21 +628,19 @@ impl Relay {
                 probe.as_mut().reset(next);
                 let _ = probe.as_mut().poll(cx);
             }
+            while let (Some(idle), Some(mut timer)) = (idle, silence.as_mut().as_pin_mut()) {
+                // Busy directions may have used up the budget of the task, and the clock still counts.
+                ready!(pin!(unconstrained(timer.as_mut())).poll(cx));
+                let deadline = activity.idle_at(idle);
+                if deadline <= Instant::now() {
+                    return Poll::Ready(Ok(false));
+                }
+                timer.as_mut().reset(deadline);
+            }
             Poll::Pending
         });
-        let silence = async {
-            match idle {
-                Some(idle) => activity.wait_until_idle(idle).await,
-                None => std::future::pending().await,
-            }
-        };
-        let result = tokio::select! {
-            biased;
-            result = copy => Some(result),
-            () = silence => None,
-        };
-        match result {
-            Some(Ok(())) => {
+        match copy.await {
+            Ok(true) => {
                 self.reason = "completed";
                 abortive(a, false);
                 abortive(b, false);
@@ -655,7 +651,7 @@ impl Relay {
                 *client = None;
                 End::Finished
             }
-            Some(Err((side, error))) => {
+            Err((side, error)) => {
                 match side {
                     Side::Client => {
                         self.reason = "client_aborted";
@@ -670,7 +666,7 @@ impl Relay {
                 }
                 End::Failed(error)
             }
-            None => {
+            Ok(false) => {
                 self.reason = if activity
                     .stuck
                     .iter()
