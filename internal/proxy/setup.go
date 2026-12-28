@@ -51,17 +51,22 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 		}
 		var peer net.Conn
 		target, path := s.cfg.Upstream, ""
+		dialing, dialLimit := time.Now(), s.cfg.DialTimeout
 		if direct {
 			target, path = req.Host, "CONNECT"
 			dialer := setupDialer(ctx, NewTCPDialer(s.cfg.DialTimeout))
 			peer, err = dialer.DialContext(ctx, "tcp", target)
 		} else {
+			dialLimit = 0
+			if d := s.cfg.UpstreamTLS.Dialer; d != nil {
+				dialLimit = d.Timeout
+			}
 			peer, err = dialUpstreamContext(ctx, target, s.cfg.UpstreamTLS)
 		}
 		if err != nil {
 			if !ctx.gone() {
 				pe := dialError(err, target)
-				if deadlinePassed(ctx) && pe.statusCode == http.StatusGatewayTimeout {
+				if pe.statusCode == http.StatusGatewayTimeout && setupEndedDial(ctx, dialing, dialLimit) {
 					pe = setupTimeoutError(pe.errorType)
 				}
 				s.reportDialError(req, err, target, path, pe)
@@ -167,6 +172,14 @@ func deadlinePassed(ctx context.Context) bool {
 	}
 	deadline, ok := ctx.Deadline()
 	return ok && !time.Now().Before(deadline)
+}
+
+// setupEndedDial reports whether a dial that began at start and had its own limit
+// timed out because of the limit for the setup. Both may have passed by now, and
+// the earlier one ended the dial.
+func setupEndedDial(ctx context.Context, start time.Time, limit time.Duration) bool {
+	deadline, _ := ctx.Deadline()
+	return deadlinePassed(ctx) && (limit == 0 || !deadline.After(start.Add(limit)))
 }
 
 func (s *ClientSession) setupTimeout(ctx context.Context, req *http.Request, kind string) {

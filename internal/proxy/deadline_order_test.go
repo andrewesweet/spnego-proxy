@@ -67,11 +67,35 @@ func TestPasswordInTimeIsNotMissing(t *testing.T) {
 	}
 }
 
-// TestSetupLimitNamedWhenTheDialIsFirst checks that a dial which ends at the
-// limit for the tunnel setup names that limit, even if the dial sees it first.
-func TestSetupLimitNamedWhenTheDialIsFirst(t *testing.T) {
+// TestDialTimeoutNamesTheEarlierLimit checks that a dial which ends at the limit
+// for the tunnel setup names that limit, even if the dial sees it first. If both
+// have passed when somebody looks, the earlier one is the reason.
+func TestDialTimeoutNamesTheEarlierLimit(t *testing.T) {
+	t.Run("setup", func(t *testing.T) { testDialTimeoutHint(t, 5*time.Second, true) })
+	t.Run("dial", func(t *testing.T) { testDialTimeoutHint(t, -time.Minute, false) })
+
+	start := time.Now().Add(-time.Minute)
+	for _, tc := range []struct {
+		setup time.Time
+		dial  time.Duration
+		want  bool
+	}{
+		{start.Add(10 * time.Second), 10*time.Second + 1, true},
+		{start.Add(10*time.Second + 1), 10 * time.Second, false},
+		{start.Add(10 * time.Second), 0, true},
+		{start.Add(time.Hour), 10 * time.Second, false},
+		{start.Add(time.Hour), 0, false}, // the system's own limit
+	} {
+		if got := setupEndedDial(slowTimer{t.Context(), tc.setup}, start, tc.dial); got != tc.want {
+			t.Errorf("setup until %v, dial for %v: the setup ended it = %t", tc.setup.Sub(start), tc.dial, got)
+		}
+	}
+}
+
+func testDialTimeoutHint(t *testing.T, dialLimit time.Duration, wantSetup bool) {
 	cfg := defaultTestConfig("127.0.0.1:1", &stubTokenProvider{token: "test-token"})
 	cfg.NoProxy = NewNoProxyMatcher("127.0.0.1")
+	cfg.DialTimeout = dialLimit
 	cfg.TunnelSetupTimeout = time.Minute
 	cfg.force = slowTimer{t.Context(), time.Now().Add(-time.Second)}
 	client, conn := net.Pipe()
@@ -82,7 +106,7 @@ func TestSetupLimitNamedWhenTheDialIsFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	answer, _ := io.ReadAll(client)
-	if !strings.HasPrefix(string(answer), "HTTP/1.1 504 ") || !strings.Contains(string(answer), "-tunnel-setup-timeout") {
+	if !strings.HasPrefix(string(answer), "HTTP/1.1 504 ") || strings.Contains(string(answer), "-tunnel-setup-timeout") != wantSetup {
 		t.Errorf("answer %q", answer)
 	}
 }
