@@ -211,15 +211,20 @@ func serveClient(ctx context.Context, conn net.Conn, cfg Config) *tunnel {
 	slog.Debug("new client", "client_addr", clientAddr)
 	defer slog.Debug("stop processing request", "client_addr", clientAddr)
 
+	s := newClientSession(ctx, conn, cfg)
+	return s.serve(conn, s.run)
+}
+
+func newClientSession(ctx context.Context, conn net.Conn, cfg Config) *ClientSession {
 	s := &ClientSession{
 		ctx:        ctx,
 		conn:       newDirectConn(conn),
 		cfg:        cfg,
-		clientAddr: clientAddr,
+		clientAddr: conn.RemoteAddr().String(),
 		fast:       fastPathAllowed(&cfg),
 	}
 	s.reqReader = newHeadReader(s.conn)
-	return s.serve(conn, s.run)
+	return s
 }
 
 // serve calls f, which serves the client on conn, and ends the connections unless f
@@ -351,7 +356,11 @@ var errSessionShutdown = errors.New("proxy: shutdown")
 func (s *ClientSession) readRequest(fast *fastRequest) (*http.Request, error) {
 	var deadline time.Time
 	if s.cfg.ReadTimeout > 0 {
-		deadline = time.Now().Add(s.cfg.ReadTimeout)
+		start := s.accepted
+		if s.accepted = (time.Time{}); start.IsZero() {
+			start = time.Now()
+		}
+		deadline = start.Add(s.cfg.ReadTimeout)
 	}
 	_ = s.conn.SetReadDeadline(deadline)
 	s.mu.Lock()

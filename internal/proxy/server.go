@@ -60,6 +60,19 @@ func (s sessionSlots) acquire(ctx context.Context) bool {
 	}
 }
 
+// acquireNow takes a slot if one is free and nobody waits for it.
+func (s sessionSlots) acquireNow() bool {
+	if s == nil {
+		return true
+	}
+	select {
+	case s <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
 // release frees a slot taken by acquire.
 func (s sessionSlots) release() {
 	if s != nil {
@@ -90,6 +103,7 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 	cfg.force = force
 	cfg.tunnels = &tunnels
 	_, cfg.clientKeepAlive = l.(keepAliveListener)
+	direct := newDirectListener(l, &cfg)
 	acceptDone := make(chan struct{})
 	go func() {
 		defer close(acceptDone)
@@ -98,7 +112,14 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 			if !waiting.acquire(ctx) {
 				return
 			}
-			conn, err := l.Accept()
+			var conn net.Conn
+			var client *directClient
+			var err error
+			if direct != nil {
+				client, err = direct.accept()
+			} else {
+				conn, err = l.Accept()
+			}
 			if err != nil {
 				waiting.release()
 				select {
@@ -119,7 +140,27 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 			}
 			backoff.reset()
 			taken := time.Now()
+			if client != nil && slots.acquireNow() {
+				wg.Add(1)
+				if client.join(ctx, &cfg, func() {
+					slots.release()
+					wg.Done()
+				}) {
+					waiting.release()
+					continue
+				}
+				slots.release()
+				wg.Done()
+			}
 			wg.Go(func() {
+				if client != nil {
+					var err error
+					if conn, err = client.netConn(&cfg); err != nil {
+						slog.Error("failed to take over a client connection", "error", err)
+						waiting.release()
+						return
+					}
+				}
 				if !admitClient(ctx, conn, cfg, slots, waiting, taken) {
 					return
 				}
@@ -134,7 +175,6 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 				wg.Add(1)
 				tunnelMemory.changed()
 				done := func() {
-					tunnelMemory.changed()
 					slots.release()
 					wg.Done()
 				}
@@ -150,6 +190,9 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 	defer deadline.Stop()
 	slog.Info("shutting down, draining connections...")
 	_ = l.Close()
+	if direct != nil {
+		_ = direct.Close()
+	}
 	// Wait for the accept loop to observe the closed listener and stop
 	// before draining: this guarantees no further wg.Go can race with the
 	// wg.Wait below (a sync.WaitGroup add concurrent with Wait is a misuse).

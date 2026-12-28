@@ -43,3 +43,18 @@ func socketPoll(set *unix.PollFd) bool {
 	*set = one[0]
 	return n > 0
 }
+
+func socketAccept(fd int) (*loopSocket, syscall.Errno) {
+	n, from, err := syscall.Accept4(fd, syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC)
+	if err != nil {
+		return nil, errnoOf(err)
+	}
+	s := &loopSocket{fd: n}
+	switch a := from.(type) {
+	case *syscall.SockaddrInet4:
+		s.remote = netip.AddrPortFrom(netip.AddrFrom4(a.Addr), uint16(a.Port)) //nolint:gosec // a port
+	case *syscall.SockaddrInet6:
+		s.remote = netip.AddrPortFrom(withZone(netip.AddrFrom16(a.Addr), a.ZoneId), uint16(a.Port)) //nolint:gosec // a port
+	}
+	return s, 0
+}

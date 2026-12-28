@@ -56,3 +56,22 @@ func socketPoll(set *unix.PollFd) bool {
 	n, _, errno := syscall.RawSyscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(set)), 1, uintptr(unsafe.Pointer(&now)), 0, 0, 0) //nolint:gosec // both outlive the call
 	return errno == 0 && n > 0
 }
+
+// socketAccept takes a client from a listening socket that does not block.
+func socketAccept(fd int) (*loopSocket, syscall.Errno) {
+	var sa [28]byte // a sockaddr_in6, the larger one
+	size := uint32(len(sa))
+	n, _, errno := syscall.RawSyscall6(syscall.SYS_ACCEPT4, uintptr(fd), uintptr(unsafe.Pointer(&sa)), uintptr(unsafe.Pointer(&size)), //nolint:gosec // both outlive the call
+		syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0, 0)
+	if errno != 0 {
+		return nil, errno
+	}
+	s := &loopSocket{fd: int(n)}
+	port := binary.BigEndian.Uint16(sa[2:])
+	if binary.NativeEndian.Uint16(sa[:]) == syscall.AF_INET {
+		s.remote = netip.AddrPortFrom(netip.AddrFrom4([4]byte(sa[4:8])), port)
+	} else {
+		s.remote = netip.AddrPortFrom(withZone(netip.AddrFrom16([16]byte(sa[8:24])), binary.NativeEndian.Uint32(sa[24:])), port)
+	}
+	return s, 0
+}

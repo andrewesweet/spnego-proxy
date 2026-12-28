@@ -8,8 +8,6 @@ import (
 // begunSetup is a tunnel set-up that began outside of connect, which finishes
 // it: its first attempt takes from here what has happened already.
 type begunSetup struct {
-	session *ClientSession
-	fast    fastRequest
 	start   time.Time // of the whole set-up
 	grant   tokenGrant
 	dialing time.Time // when the dial began
@@ -43,26 +41,6 @@ func (c brokenConn) Read(p []byte) (int, error) {
 func (b *begunSetup) expectAnswer(reader *headReader, server *responseConn) {
 	if reader.src.pushed = b.got; len(b.got) == 0 {
 		server.asked = b.sentAt
-	}
-}
-
-// finishSetup ends the set-up of a tunnel that no event loop finished, and
-// carries the tunnel if there is one. Then it calls done.
-func (t *tunnel) finishSetup(done func()) {
-	t.releaseSetup()
-	b := t.begun
-	s := b.session
-	t.leaveGroup()
-	s.tunnel = nil
-	opened := s.serve(plainConn(s.conn), func() {
-		defer b.fast.release()
-		s.connect(connectRequest(*b.fast.out), false, b.fast.out, b)
-	})
-	switch {
-	case opened == nil:
-		done()
-	case !opened.joinLoop(done):
-		opened.serveAlone(done)
 	}
 }
 

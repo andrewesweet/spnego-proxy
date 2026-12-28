@@ -59,32 +59,44 @@ func (s *ClientSession) takeFastRequest(fr *fastRequest) bool {
 	}
 	buffered, _ := s.reqReader.Peek(s.reqReader.Reader.Buffered())
 	head := buffered[:headEnd(buffered)]
-	isConnect := bytes.HasPrefix(head, []byte(http.MethodConnect+" "))
-	if len(head) == 0 || s.proxyConn == nil && !isConnect {
+	if len(head) == 0 || s.proxyConn == nil && !isConnectHead(head) || !rewriteRequest(&s.cfg, head, fr) {
 		return false
 	}
+	if fr.isConnect {
+		_, _ = s.reqReader.Discard(len(head))
+		return true
+	}
+	if !s.sendsIfSilent(len(head), fr.bodyLen) {
+		if s.dropUnlessReusable(); s.proxyConn == nil {
+			fr.release()
+			return false
+		}
+	}
+	return true
+}
+
+func isConnectHead(head []byte) bool { return bytes.HasPrefix(head, []byte(http.MethodConnect+" ")) }
+
+// rewriteRequest stores the request with the given head in fr if it is plain and
+// the settings send it to the upstream proxy.
+func rewriteRequest(cfg *Config, head []byte, fr *fastRequest) bool {
 	buf := relayBufferPool.Get().(*[]byte)
-	out, host, bodyLen, ok := appendFastRequest((*buf)[:0], head, s.cfg.Pseudonym)
-	if ok && s.cfg.NoProxy != nil {
-		matched, _ := s.cfg.NoProxy.Match(string(host))
+	out, host, bodyLen, ok := appendFastRequest((*buf)[:0], head, cfg.Pseudonym)
+	if ok && cfg.NoProxy != nil {
+		matched, _ := cfg.NoProxy.Match(string(host))
 		ok = !matched
 	}
+	isConnect := isConnectHead(head)
 	if ok && isConnect {
 		_, port, _ := bytes.Cut(host, []byte(":"))
-		ok = connectPortAllowed(string(port), s.cfg.ConnectPorts)
-	} else if ok && !s.sendsIfSilent(len(head), bodyLen) {
-		s.dropUnlessReusable()
-		ok = s.proxyConn != nil
+		ok = connectPortAllowed(string(port), cfg.ConnectPorts)
 	}
 	if !ok {
 		relayBufferPool.Put(buf)
 		return false
 	}
 	*buf = out
-	fr.out, fr.headLen, fr.bodyLen, fr.isConnect = buf, len(head), bodyLen, isConnect
-	if isConnect {
-		_, _ = s.reqReader.Discard(len(head))
-	}
+	*fr = fastRequest{out: buf, headLen: len(head), bodyLen: bodyLen, isConnect: isConnect}
 	return true
 }
 
@@ -163,10 +175,6 @@ func (r *headReader) peekHead() []byte {
 // Reuse the rewritten head for either transmission. Both paths use one
 // setup clock and the same decision on whether a challenge permits retry.
 func (s *ClientSession) openFastTunnel(fr fastRequest) {
-	if t, ok := s.beginSetup(fr); ok {
-		s.tunnel = t
-		return
-	}
 	defer relayBufferPool.Put(fr.out)
 	s.connect(connectRequest(*fr.out), false, fr.out, nil)
 }

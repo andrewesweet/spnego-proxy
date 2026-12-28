@@ -168,9 +168,6 @@ func newTunnelLoop() (*tunnelLoop, error) {
 // joinLoop hands t to a loop, which calls done after the tunnel's log line. It
 // reports false if the tunnel needs goroutines of its own.
 func (t *tunnel) joinLoop(done func()) bool {
-	if t.begun != nil {
-		return nextTunnelLoop().joinSetup(t, done)
-	}
 	var conns [2]*net.TCPConn
 	for side := range conns {
 		var ok bool
@@ -464,7 +461,7 @@ func (l *tunnelLoop) clocks() {
 				continue
 			}
 			for _, ctx := range forced {
-				if t.force == ctx {
+				if t.force == ctx || t.loop.setup.waitsUnder(ctx) {
 					cut = append(cut, t)
 				}
 			}
@@ -601,6 +598,7 @@ func (l *tunnelLoop) advance(t *tunnel) {
 // leave forgets t and has its end logged. Writing a log line may block, so that
 // is not for the loop.
 func (l *tunnelLoop) leave(t *tunnel) {
+	tunnelMemory.changed()
 	if t.loop.list != nil {
 		t.loop.list.remove(t)
 	}

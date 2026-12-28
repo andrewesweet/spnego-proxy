@@ -128,3 +128,37 @@ func (s *loopSocket) LocalAddr() net.Addr              { return nil }
 func (s *loopSocket) SetDeadline(time.Time) error      { return nil }
 func (s *loopSocket) SetReadDeadline(time.Time) error  { return nil }
 func (s *loopSocket) SetWriteDeadline(time.Time) error { return nil }
+
+// opError gives an error of the socket the form that the net package gives it.
+func (s *loopSocket) opError(op string, errno syscall.Errno) error {
+	e := &net.OpError{Op: op, Net: "tcp", Addr: s.RemoteAddr(), Err: os.NewSyscallError(op, errno)}
+	if local, err := syscall.Getsockname(s.fd); err == nil {
+		switch a := local.(type) {
+		case *syscall.SockaddrInet4:
+			e.Source = &net.TCPAddr{IP: a.Addr[:], Port: a.Port}
+		case *syscall.SockaddrInet6:
+			e.Source = &net.TCPAddr{IP: a.Addr[:], Port: a.Port}
+		}
+	}
+	return e
+}
+
+// netConn returns the connection of the net package for the socket, and closes s.
+// failed is an error that a read has taken from the socket, or nil.
+func (s *loopSocket) netConn(cfg *Config, failed error) (net.Conn, error) {
+	if s.fd < 0 {
+		return nil, net.ErrClosed
+	}
+	file := os.NewFile(uintptr(s.fd), "socket") // it owns the descriptor now
+	s.fd = -1
+	defer file.Close() //nolint:errcheck // nobody can do anything about it
+	conn, err := net.FileConn(file)
+	if err != nil {
+		return nil, err
+	}
+	configureKeepAlive(conn, cfg.KeepAlive)
+	if failed != nil || conn.RemoteAddr() == nil {
+		return brokenConn{conn, s.RemoteAddr(), failed}, nil
+	}
+	return conn, nil
+}

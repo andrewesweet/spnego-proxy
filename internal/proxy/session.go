@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"sync"
+	"time"
 )
 
 // ClientSession holds the per-connection state for one accepted client
@@ -35,9 +36,10 @@ type ClientSession struct {
 	conn        net.Conn
 	cfg         Config
 	clientAddr  string
-	retryClient bool // a local error left the next request boundary intact
-	interim     bool // an interim response reached this client
-	fast        bool // see fastPathAllowed
+	accepted    time.Time // when the wait for the first request began, if that was earlier
+	retryClient bool      // a local error left the next request boundary intact
+	interim     bool      // an interim response reached this client
+	fast        bool      // see fastPathAllowed
 
 	mu   sync.Mutex
 	idle bool

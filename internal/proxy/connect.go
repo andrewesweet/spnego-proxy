@@ -273,7 +273,6 @@ type tunnel struct {
 	clientEndSent            atomic.Bool
 	loop                     loopTunnel
 	group                    *sync.RWMutex // see joinGroup
-	begun                    *begunSetup   // set until the tunnel is open, if an event loop sets it up
 }
 
 // tunnelHalf is one direction of a tunnel. It lives in the tunnel and not on a
@@ -304,20 +303,21 @@ type halfResult struct {
 // run carries the tunnel until both connections are closed and logged.
 func (t *tunnel) run() {
 	done := make(chan struct{})
-	finished := func() { close(done) }
-	if !t.joinLoop(finished) {
-		t.serveAlone(finished)
-	}
+	t.carry(func() { close(done) })
 	<-done
+}
+
+// carry has a loop or this goroutine carry the tunnel, which then calls done.
+func (t *tunnel) carry(done func()) {
+	if !t.joinLoop(done) {
+		t.serveAlone(done)
+	}
 }
 
 // serveAlone carries a tunnel that no event loop takes, and then calls done.
 func (t *tunnel) serveAlone(done func()) {
-	if t.begun != nil {
-		t.finishSetup(done)
-		return
-	}
 	t.coordinate()
+	tunnelMemory.changed()
 	t.logClosed()
 	t.leaveGroup()
 	done()
