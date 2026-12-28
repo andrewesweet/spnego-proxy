@@ -556,6 +556,10 @@ struct Asked { slot: u64, serial: u64 }
 /// How many requests the loop finishes together. See [[Lane.expect]].
 const GROUP: u64 = 16
 const LONGEST_PAUSE: u64 = 15
+/// With no more events than this in a round, the poller's own order is better.
+/// So few connections stay in the caches, and early looks only make the rounds
+/// shorter and more of them.
+const CROWD: u64 = 128
 
 fn Lane.new(id: u64, move poller: std.sys.Poller) -> Lane {
     Lane {
@@ -594,7 +598,7 @@ fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
     let timeout = l.next_timeout(std.sys.Clock.now())
     std.sys.Poll.wait(mut l.poller, mut ready, timeout)?
     let now = std.sys.Clock.now()
-    let crowded = ready.len() > 2 * GROUP
+    let crowded = ready.len() > CROWD
     for ev in ready {
         match ev.token.raw {
             LISTENER => l.accept(hub, now),

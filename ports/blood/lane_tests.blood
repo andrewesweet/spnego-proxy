@@ -951,13 +951,14 @@ fn part(move pairs: Vec<(Wire, Wire)>) needs { std.sys.Net, OpenSsl } {
 test "a crowded loop reads the answers of a group before the poller reports them" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
-        let many = 3 * GROUP
+        let many = CROWD + 1
         let pairs = r.crowd(many)
         for (client, _) in mut pairs { say(mut client, GET_ONE) }
         r.turn()
-        // One group was old enough for a look, and nothing had come.
+        // The loop looked for the first, the third and the seventh group, and
+        // nothing had come.
         assert r.l.asked.is_empty() && r.l.heard == 0
-        assert r.l.pause == 1 && r.l.skip == 0
+        assert r.l.pause == 7 && r.l.skip == 7
         for i in 0..many { assert r.l.slots[i + 1].session.awaits_head() }
 
         // Now the answers of the second group come, but for the last one. The
@@ -986,6 +987,19 @@ test "a crowded loop reads the answers of a group before the poller reports them
         r.turn()
         assert r.l.slots[2 * GROUP].session.phase is .Head && r.l.slots[GROUP + 1].session.phase is .Head
         assert r.l.slots[GROUP + 2].session.served == 1
+        part(move pairs)
+        r.end()
+    }
+}
+
+test "a small crowd goes by the order of the poller" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        let pairs = r.crowd(CROWD)
+        for (client, _) in mut pairs { say(mut client, GET_ONE) }
+        r.turn()
+        assert r.ready.len() == CROWD && r.l.pause == 0 && r.l.asked.is_empty()
+        for i in 0..CROWD { assert r.l.slots[i + 1].session.awaits_head() }
         part(move pairs)
         r.end()
     }
