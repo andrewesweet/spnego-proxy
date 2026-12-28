@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -12,8 +12,9 @@ use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 
+use crate::alarm::Alarm;
 use crate::auth::queue::{Stamp, Tokens};
 use crate::dial::{Conn, Dialer, Stream, Upstream, by};
 use crate::error::ProxyError;
@@ -134,9 +135,12 @@ enum Next {
     Drop,
 }
 
-struct Session<'a> {
+struct Session<'a, 's> {
     config: &'a Config,
     shutdown: &'a CancellationToken,
+    /// Ends when shutdown begins. All waits for a request share it.
+    stopping: Pin<&'a mut WaitForCancellationFuture<'s>>,
+    alarm: Alarm,
     client: TcpStream,
     /// Bytes read ahead from the client.
     buf: BytesMut,
@@ -192,9 +196,12 @@ async fn converse(
 ) -> Option<Box<Tunnel>> {
     config.dialer.tune(&client);
     log!(Debug, "new client", "client_addr" => client_addr);
+    let stopping = pin!(shutdown.cancelled());
     let mut session = Session {
         config: &config,
         shutdown: &shutdown,
+        stopping,
+        alarm: Alarm::default(),
         client,
         buf: BytesMut::new(),
         client_addr,
@@ -216,7 +223,7 @@ async fn converse(
     session.finish(end).await
 }
 
-impl Session<'_> {
+impl Session<'_, '_> {
     async fn run(&mut self) -> Next {
         loop {
             self.keep_on_error = false;
@@ -285,14 +292,16 @@ impl Session<'_> {
             // One limit for the wait and the reading together.
             match self.config.read_timeout {
                 None => source.request_head().await,
-                Some(limit) => tokio::time::timeout(limit, source.request_head())
+                Some(limit) => self
+                    .alarm
+                    .within(limit, source.request_head())
                     .await
-                    .map_err(io::Error::from)?,
+                    .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::TimedOut).into())),
             }
         };
         let read = tokio::select! {
             biased;
-            () = self.shutdown.cancelled() => {
+            () = self.stopping.as_mut() => {
                 log!(Debug, "shutdown, closing idle connection", "client_addr" => self.client_addr);
                 return Err(Next::Drop);
             }
@@ -649,6 +658,7 @@ impl Session<'_> {
             request,
             framing,
             &terms,
+            &mut self.alarm,
         )
         .await;
         self.unread &= !matches!(
@@ -785,7 +795,8 @@ impl Session<'_> {
             })?;
             let patience = Patience::new(self.config.response_timeout);
             patience.set(Progress::Sent(Instant::now()));
-            let mut source = Source::with_patience(&mut conn.stream, &mut conn.buf, &patience);
+            let mut source =
+                Source::with_patience(&mut conn.stream, &mut conn.buf, &patience, &mut self.alarm);
             let terms = Terms {
                 method: &head.method,
                 client: head.version,

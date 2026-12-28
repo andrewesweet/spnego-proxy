@@ -3,6 +3,7 @@
 //! Clients speak plain HTTP/1.1 to it. Requests go to the upstream proxy with a Kerberos token,
 //! or straight to the target when the bypass list names it.
 
+pub mod alarm;
 pub mod app;
 pub mod auth;
 pub mod cli;
