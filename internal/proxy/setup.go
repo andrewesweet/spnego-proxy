@@ -86,7 +86,7 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 		if err != nil {
 			if life.Err() == nil {
 				pe := dialError(err, target)
-				if errors.Is(ctx.Err(), context.DeadlineExceeded) && pe.statusCode == http.StatusGatewayTimeout {
+				if deadlinePassed(ctx) && pe.statusCode == http.StatusGatewayTimeout {
 					pe = setupTimeoutError(pe.errorType)
 				}
 				s.reportDialError(req, err, target, path, pe)
@@ -181,6 +181,17 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 		slog.Debug("upstream rejected CONNECT", "status", resp.StatusCode, "client_addr", s.clientAddr)
 		return
 	}
+}
+
+// deadlinePassed reports whether ctx has reached its deadline. A dial watches
+// the deadline by itself and can fail before the timer of ctx has fired, so
+// ctx.Err alone may still be nil.
+func deadlinePassed(ctx context.Context) bool {
+	if err := ctx.Err(); err != nil {
+		return errors.Is(err, context.DeadlineExceeded)
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
 }
 
 func (s *ClientSession) setupTimeout(ctx context.Context, req *http.Request, kind string) {

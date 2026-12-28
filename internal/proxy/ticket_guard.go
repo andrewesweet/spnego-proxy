@@ -308,11 +308,13 @@ func (p *Gokrb5TokenProvider) attemptPassword(ctx context.Context) []byte {
 	}
 }
 
+// A password read in time counts even if ctx has ended since. The caller
+// checks ctx.
 func (p *Gokrb5TokenProvider) passwordFor(ctx context.Context, a *ticketAttempt) []byte {
 	pass := p.attemptPassword(ctx)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed || ctx.Err() != nil {
+	if p.closed {
 		clear(pass)
 		a.missing = true
 		return nil
