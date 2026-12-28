@@ -35,7 +35,7 @@ func fileHash(path string) string {
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
-func renderReport(opts Options, root, revision string, versions map[string]string, rates map[string]float64, capacities map[string]map[string]float64, trials []CapacityTrial, rows []Row, cmp *stats.Comparison, win windowsReport) string {
+func renderReport(opts Options, root, revision string, versions map[string]string, rates map[string]float64, capacities map[string]map[string]float64, trials []CapacityTrial, rows []Row, cmp *stats.Comparison, win windowsReport, failures string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# spnego-proxy benchmark report\n\n")
 	fmt.Fprintf(&b, "- Time (UTC): %s\n", nowUTC())
@@ -196,6 +196,7 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 		}
 	}
 
+	b.WriteString(failures)
 	renderLosses(&b, cmp)
 	fmt.Fprintf(&b, "## Validation\n\n")
 	validCount := len(rows) - countInvalid(rows)

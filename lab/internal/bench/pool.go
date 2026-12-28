@@ -210,7 +210,7 @@ func (p *pool) render(cmp *stats.Comparison) string {
 			p.sessions = append(p.sessions, fmt.Sprintf("Binary of %s has SHA-256 `%s`.", c.Name, hash))
 		}
 	}
-	return strings.Join(p.sessions, "\n\n") + "\n\n" + renderReport(p.opts, "", p.revision, p.versions, p.rates, nil, nil, p.rows, cmp, win)
+	return strings.Join(p.sessions, "\n\n") + "\n\n" + renderReport(p.opts, "", p.revision, p.versions, p.rates, nil, nil, p.rows, cmp, win, p.renderFailures())
 }
 
 func readRows(path string) (rows []Row, err error) {
@@ -316,6 +316,10 @@ func (in *comparisonInput) add(prefix string, p *pool) error {
 		block          int
 	}
 	seen := map[slot]bool{}
+	over := map[string]map[string]string{}
+	for _, sc := range p.opts.Scenarios {
+		over[sc] = p.tooManyExcused(sc)
+	}
 	for _, row := range p.rows {
 		if row.Discarded {
 			continue
@@ -325,7 +329,7 @@ func (in *comparisonInput) add(prefix string, p *pool) error {
 			return fmt.Errorf("duplicate retained row for %s block %d %s", k.scenario, k.block, k.name)
 		}
 		seen[k] = true
-		if !row.Valid {
+		if !row.Valid || over[row.Scenario][row.Contestant] != "" {
 			continue
 		}
 		metrics := map[string]float64{}

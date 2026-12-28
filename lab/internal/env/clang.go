@@ -22,8 +22,8 @@ var (
 // that the lab pins. It takes $BLOOD_CC, else the newest clang-NN on PATH, else clang.
 // CheckClang does nothing for a contestant without a clang in lab/toolchains.json.
 //
-// Blood 0.0.23 ignored --pgo without a word if $BLOOD_CC was set. 0.0.25 uses the
-// profile with it too, and the program is the same as without $BLOOD_CC.
+// With --pgo the file name in $BLOOD_CC must begin with clang. Blood 0.0.25 stops with
+// an error if it does not, and 0.0.23 ignored the profile without a word.
 //
 // It cannot tell which clang took a profile. The file has only the version of its
 // format, and that is 12 for LLVM 19, 20 and 21.
