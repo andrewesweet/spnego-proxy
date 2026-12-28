@@ -54,7 +54,7 @@ pub fn Target.of(h: Head) -> Target fails { HeadError } {
     let end = at + raw.len
     // RFC 9112 section 3.2 wants a 400 for these, whatever the target says.
     let named = h.first_known(HOST)
-    if h.count("host") > 1 || (named is .None && h.minor > 0) { fail .Malformed }
+    if h.count_known(HOST) > 1 || (named is .None && h.minor > 0) { fail .Malformed }
     if named is .Some(f) && !valid_host(h.bytes(f.value)) { fail .Malformed }
     if h.method_is("CONNECT") {
         if raw.len == 0 || !valid_host(raw) { fail .Malformed }
@@ -151,6 +151,14 @@ const HOP_AND_FRAMING: u32 = CONNECTION | KEEP_ALIVE | PROXY_CONNECTION | TE | T
 const OWN: u32 = HOP_AND_FRAMING | VIA
 
 fn push_field(h: Head, f: Field, mut out: std.bytes.Bytes) {
+    // Most lines already look like ours, and go out in one piece.
+    let (from, colon) = (f.name.off.to_u64(), (f.name.off + f.name.len).to_u64())
+    let (value, end) = (f.value.off.to_u64(), (f.value.off + f.value.len).to_u64())
+    let raw = h.raw.view_of()
+    if value == colon + 2 && raw[colon + 1] == ' ' && end + 1 < raw.len && raw[end] == '\r' && raw[end + 1] == '\n' {
+        out.push_bytes(raw[from..end + 2])
+        return
+    }
     out.push_bytes(h.bytes(f.name))
     out.push_str(": ")
     out.push_bytes(h.bytes(f.value))
@@ -424,7 +432,7 @@ pub fn write_trailers(h: Head, trailers: [u8], mut out: std.bytes.Bytes) fails {
     let raw = std.bytes.Bytes.new()
     raw.push_bytes(trailers)
     let fields: Vec<Field> = []
-    parse_fields(mut raw, 0, false, mut fields)?
+    parse_fields(mut raw, 0, .Trailers, mut fields)?
     let announced = h.members("trailer")
     announced.sort()
     let listed = listed_names(h)

@@ -166,12 +166,19 @@ fn minor_version(v: [u8]) -> Option<u8> {
     .Some(if v[7] == '0' { 0 } else { 1 })
 }
 
-/// Parses the field lines from `at` to the blank line. `fold` allows the
-/// obsolete line folding of a response, which becomes spaces.
-fn parse_fields(mut raw: std.bytes.Bytes, start: u64, response: bool, mut fields: Vec<Field>) fails { HeadError } {
+/// Where field lines stand, which decides how much is forgiven.
+@derive(Copy, Eq)
+enum Section { Request, Response, Trailers }
+
+/// Parses the field lines from `at` to the blank line. A response may use the
+/// obsolete line folding, which becomes spaces. In a request every line has to
+/// end with CR LF.
+fn parse_fields(mut raw: std.bytes.Bytes, start: u64, of: Section, mut fields: Vec<Field>) fails { HeadError } {
     let at = start
+    let response = of is .Response
     while at < raw.len() {
         let (end, next) = line_at(raw.view_of(), at)
+        if of is .Request && end + 2 != next { fail .Malformed }
         if end == at { return }
         if is_blank(raw.byte(at)) {
             // A continuation line. A request with one is refused, because two
@@ -193,8 +200,9 @@ fn parse_fields(mut raw: std.bytes.Bytes, start: u64, response: bool, mut fields
                     name_end -= 1
                 }
             }
-            if !is_token(raw.view_range(at, name_end)) { fail .BadField }
+            // A known name is a token, so only the others need a look at each octet.
             let known = known_name(raw.view_range(at, name_end))
+            if known == 0 && !is_token(raw.view_range(at, name_end)) { fail .BadField }
             let value = trimmed(raw.view_of(), colon + 1, end)
             check_value(raw.view_span(value))?
             fields.push(Field { name: span(at, name_end), value, known })
@@ -235,14 +243,8 @@ fn trimmed(buf: [u8], from: u64, to: u64) -> std.bytes.Span {
 /// Parses a request head that ends with its blank line. Every line has to end
 /// with CR LF: a next hop that does not take a bare LF would see other lines.
 pub fn Head.request(bytes: [u8]) -> Head fails { HeadError } {
-    let nl = std.bytes.find_byte(bytes, 0, bytes.len, '\n')
-    while nl < bytes.len {
-        if nl == 0 || bytes[nl - 1] != '\r' { fail .Malformed }
-        nl = std.bytes.find_byte(bytes, nl + 1, bytes.len, '\n')
-    }
-    let raw = std.bytes.Bytes.new()
-    raw.push_bytes(bytes)
     let (end, next) = line_at(bytes, 0)
+    if end + 2 != next { fail .Malformed }
     let s1 = std.bytes.find_byte(bytes, 0, end, ' ')
     if s1 >= end { fail .Malformed }
     let s2 = std.bytes.find_byte(bytes, s1 + 1, end, ' ')
@@ -252,8 +254,10 @@ pub fn Head.request(bytes: [u8]) -> Head fails { HeadError } {
         if c <= 32 || c == 127 { fail .Malformed }
     }
     let .Some(minor) = minor_version(bytes[s2 + 1..end]) else { fail .Malformed }
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(bytes)
     let fields: Vec<Field> = Vec.with_capacity(16)
-    parse_fields(mut raw, next, false, mut fields)?
+    parse_fields(mut raw, next, .Request, mut fields)?
     Head { raw, seen: all_known(fields), fields, first: span(0, s1), second: span(s1 + 1, s2), third: span(s2 + 1, end), minor, status: 0 }
 }
 
@@ -275,7 +279,7 @@ pub fn Head.response(bytes: [u8]) -> Head fails { HeadError } {
         if is_control(c) { fail .Malformed }
     }
     let fields: Vec<Field> = Vec.with_capacity(16)
-    parse_fields(mut raw, next, true, mut fields)?
+    parse_fields(mut raw, next, .Response, mut fields)?
     Head { raw, seen: all_known(fields), fields, first: span(0, 8), second: span(9, 12), third: reason, minor, status }
 }
 
@@ -312,10 +316,11 @@ pub fn Head.find(h: Head, name: str) -> Option<Field> {
     .None
 }
 
-pub fn Head.count(h: Head, name: str) -> u64 {
+/// How many fields have this known name.
+pub fn Head.count_known(h: Head, known: u32) -> u64 {
     let n: u64 = 0
     for f in h.fields {
-        if h.named(f, name) { n += 1 }
+        if f.known == known { n += 1 }
     }
     n
 }

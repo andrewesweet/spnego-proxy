@@ -611,7 +611,7 @@ fn read_request(bytes: [u8]) -> Request fails { Unreadable } {
         }
     }
     if target.form is .Authority {
-        if head.has(TRANSFER_ENCODING) || head.count("content-length") > 1 { fail Unreadable { why: "CONNECT declares content" } }
+        if head.has(TRANSFER_ENCODING) || head.count_known(CONTENT_LENGTH) > 1 { fail Unreadable { why: "CONNECT declares content" } }
         if head.first_known(CONTENT_LENGTH) is .Some(f) && (decimal(head.text(f.value)) ?? 1) != 0 {
             fail Unreadable { why: "CONNECT declares content" }
         }
@@ -628,12 +628,11 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
     let connect = r.target.form is .Authority
     s.keep = !connect && !r.head.wants_close()
     s.upload = Body.new(r.framing, true)
-    let method = r.head.text(r.head.first)
     if r.head.passed_through(cfg.pseudonym) {
         let via = std.text.join(r.head.members("via"), ", ")
         Log.event(.Warn, "proxy loop detected", [
             attr("via", via), attr("pseudonym", cfg.pseudonym), attr("client_addr", s.peer)
-            attr("method", method), attr("host", r.target.host)
+            attr("method", r.head.text(r.head.first)), attr("host", r.target.host)
         ])
         s.refuse(.LoopDetected, now)
         return .Again
@@ -664,7 +663,11 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
     }
     let bypass = cfg.noproxy.matched(host)
     if bypass is .Some(pattern) {
-        Log.event(.Debug, "noproxy bypass", [attr("host", host), attr("pattern", pattern), attr("method", method), attr("client_addr", s.peer)])
+        if Log.enabled(.Debug) {
+            Log.event(.Debug, "noproxy bypass", [
+                attr("host", host), attr("pattern", pattern), attr("method", r.head.text(r.head.first)), attr("client_addr", s.peer)
+            ])
+        }
         if !connect && s.server.is_open() && s.direct && same_host(host, s.bound, "80") {
             s.request = .Some(r)
             return .Ask(.Probe)

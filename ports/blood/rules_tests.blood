@@ -702,7 +702,7 @@ priv fn rt_means_the_same(raw: [u8]) -> bool {
     let ends = head_end(out.view_of(), 0) is .Some(n) && n == out.len()
     let framed = again.request_framing() catch { FramingError.BadCoding | FramingError.BadLength => return false }
     let host = again.find("host") is .Some(f) && again.text(f.value) == target.host
-    ends && framed == framing && host && again.count("host") == 1 && again.count("proxy-authorization") == 1 && again.count("via") == 1
+    ends && framed == framing && host && again.count_known(HOST) == 1 && again.count_known(PROXY_AUTHORIZATION) == 1 && again.count_known(VIA) == 1
 }
 
 test "the next hop reads a forwarded request as the proxy did" {
