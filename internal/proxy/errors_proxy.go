@@ -192,6 +192,12 @@ var (
 		message:    "The upstream proxy sent a response that could not be parsed as valid HTTP.",
 		action:     "This may indicate a misconfigured upstream proxy. Contact the upstream proxy administrator.",
 	}
+	errExcessiveResponseHead = &proxyError{
+		statusCode: http.StatusBadGateway,
+		errorType:  errorTypeHTTPProtocolError,
+		message:    "The upstream proxy sent a response head larger than 1 MiB.",
+		action:     "Check the header fields that the upstream proxy sends, for example repeated Set-Cookie fields.",
+	}
 	errUnrequestedUpgrade = &proxyError{
 		statusCode: http.StatusBadGateway,
 		errorType:  errorTypeHTTPProtocolError,
@@ -301,6 +307,8 @@ func classifyResponseError(err error) (pe *proxyError, message string, level slo
 		return errInvalidContentLength, "invalid Content-Length in upstream response", slog.LevelError
 	case errors.Is(err, errMalformedResponse):
 		return errMalformedResponseHeader, "malformed upstream response header", slog.LevelError
+	case errors.Is(err, errResponseHeadTooLarge):
+		return errExcessiveResponseHead, "upstream response head too large", slog.LevelError
 	case errors.Is(err, errSwitchedProtocols):
 		return errUnrequestedUpgrade, "server switched protocols without a request to do so", slog.LevelError
 	case errors.Is(err, errUpstreamRejectedAuth):
@@ -347,7 +355,7 @@ func setupTimeoutError(kind string) *proxyError {
 
 func directError(pe *proxyError) *proxyError {
 	switch pe {
-	case errConnectionTimeout, errConnectionRefused, errConnectionTerminated, errUnparseableResponse:
+	case errConnectionTimeout, errConnectionRefused, errConnectionTerminated, errUnparseableResponse, errExcessiveResponseHead:
 		target := *pe
 		target.message = strings.ReplaceAll(target.message, "upstream proxy", "target")
 		target.action = strings.ReplaceAll(target.action, "upstream proxy", "target")

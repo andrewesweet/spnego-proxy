@@ -258,12 +258,17 @@ client recognise an interrupted refusal.
 
 ### Malformed responses
 
+A response head may have at most 1 MiB, from the status line through the
+empty line. Each interim and final head counts afresh, and content does
+not count. The proxy refuses a larger head on both routes and for CONNECT.
+It checks as data arrives, and does not wait for the end of a line.
+
 The proxy accepts LF alone as a line ending in interim and final
 response heads on both routes, including CONNECT. The proxy sends
 CRLF to clients. Request heads require CRLF. Chunk framing is unchanged.
 
-Invalid HTTP, forbidden octets in a field, an invalid or conflicting
-`Content-Length`, an HTTP/1.0 response with `Transfer-Encoding` and a
+An excessive head, invalid HTTP, forbidden octets in a field, an invalid
+or conflicting `Content-Length`, an HTTP/1.0 response with `Transfer-Encoding` and a
 `101 Switching Protocols` all lead to 502 with `error=http_protocol_error`
 on either route. The proxy ignores `Content-Length` on a 2xx to CONNECT,
 even if the value is invalid.
