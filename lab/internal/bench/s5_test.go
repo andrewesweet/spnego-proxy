@@ -22,7 +22,7 @@ func TestS5ActiveReadingCatchesPayloadAllocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	up, err := startUpstreamd(context.Background(), upstreamd)
+	up, err := startUpstreamd(context.Background(), upstreamd, upstreamCPUs())
 	if err != nil {
 		t.Fatal(err)
 	}

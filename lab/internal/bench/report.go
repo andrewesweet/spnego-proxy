@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"fmt"
 	"math"
@@ -39,7 +40,7 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 	fmt.Fprintf(&b, "# spnego-proxy benchmark report\n\n")
 	fmt.Fprintf(&b, "- Time (UTC): %s\n", nowUTC())
 	fmt.Fprintf(&b, "- Git revision: `%s`\n", revision)
-	fmt.Fprintf(&b, "- Budget: %d vCPU per proxy; mask A = `%s`, mask B = `%s`; generator pinned %s; upstream pinned %s\n", opts.Budget, maskCPUs(opts.Budget, "A"), maskCPUs(opts.Budget, "B"), generatorCPUs(), upstreamCPUs())
+	fmt.Fprintf(&b, "- Budget: %d vCPU per proxy; mask A = `%s`, mask B = `%s`; the CPUs of the helpers are in the rows\n", opts.Budget, maskCPUs(opts.Budget, "A"), maskCPUs(opts.Budget, "B"))
 	fmt.Fprintf(&b, "- Blocks: %d; scenarios: %s; contestants: %s\n", opts.Blocks, strings.Join(opts.Scenarios, ", "), strings.Join(contestantNames(opts.Contestants), ", "))
 	if opts.OrderSeed != 0 {
 		fmt.Fprintf(&b, "- Order seed: %d\n", opts.OrderSeed)
@@ -297,16 +298,18 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 func renderShares(b *strings.Builder, sc string, opts Options, rows []Row) {
 	fmt.Fprintf(b, "### %s busy shares\n\nMedian share of the CPUs each process may use, then the most in any %s of any row.\n", sc, peakInterval)
 	fmt.Fprintf(b, "Throughput counts as the proxy's only while both helpers stay below %.0f%%.\n\n", helperLimit*100)
-	fmt.Fprintf(b, "| Contestant | Version | Proxy | Generator | Upstream | Generator peak | Upstream peak |\n|---|---:|---:|---:|---:|---:|---:|\n")
+	fmt.Fprintf(b, "| Contestant | Version | Proxy | Generator | Upstream | Generator peak | Upstream peak | Generator CPUs | Upstream CPUs |\n|---|---:|---:|---:|---:|---:|---:|---|---|\n")
 	for _, c := range opts.Contestants {
 		var proxy, gen, up []float64
 		var genPeak, upPeak float64
 		version := 0
+		genCPUs, upCPUs := "-", "-"
 		for _, row := range rows {
 			if row.Scenario != sc || row.Contestant != c.Name || !row.Valid || row.Discarded {
 				continue
 			}
 			version = max(1, row.Version)
+			genCPUs, upCPUs = cmp.Or(row.GenCPUList, "-"), cmp.Or(row.UpstreamCPUList, "-")
 			proxy, gen, up = append(proxy, row.ProxyCPUShare*100), append(gen, row.GenCPUShare*100), append(up, row.UpstreamShare*100)
 			genPeak, upPeak = max(genPeak, row.GenPeakShare*100), max(upPeak, row.UpstreamPeakShare*100)
 		}
@@ -316,7 +319,7 @@ func renderShares(b *strings.Builder, sc string, opts Options, rows []Row) {
 		p, _, _ := medianValues(proxy)
 		g, _, _ := medianValues(gen)
 		u, _, _ := medianValues(up)
-		fmt.Fprintf(b, "| %s | %d | %.0f%% | %.0f%% | %.0f%% | %s | %s |\n", c.Name, version, p, g, u, peakCell(genPeak), peakCell(upPeak))
+		fmt.Fprintf(b, "| %s | %d | %.0f%% | %.0f%% | %.0f%% | %s | %s | %s | %s |\n", c.Name, version, p, g, u, peakCell(genPeak), peakCell(upPeak), genCPUs, upCPUs)
 	}
 	b.WriteString("\n")
 }

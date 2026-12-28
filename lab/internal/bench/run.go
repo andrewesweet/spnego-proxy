@@ -39,7 +39,8 @@ var scenarioMetrics = map[string][]string{
 //
 // Version 2 of S3 and S4 compares bytes in place of hashing them. S3 asks for
 // /block and /bulk, and S4 for a tunnel to bulk:443, which returns pieces of up
-// to 64 KiB. Both helpers take up to 256 KiB with one read.
+// to 64 KiB. Both helpers take up to 256 KiB with one read. S4 moves 32 GiB
+// each way in place of 8, and its helpers have CPUs of their own.
 var scenarioVersions = map[string]int{"S3": 2, "S4": 2}
 
 // diagnosticMetrics are shown beside scenarioMetrics and never win.
@@ -238,12 +239,19 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 		upstreamdBin: opts.UpstreamdBin,
 		wrkScript:    wrkFile,
 	}
-	up, err := startUpstreamd(ctx, opts.UpstreamdBin)
+	up, err := startUpstreamd(ctx, opts.UpstreamdBin, upstreamCPUs())
 	if err != nil {
 		return nil, err
 	}
 	r.up = up
 	defer func() { _ = up.stop() }()
+	if _, cpus := helperCPUs("S4"); cpus != upstreamCPUs() && slices.Contains(opts.Scenarios, "S4") {
+		r.upBulk, err = startUpstreamd(ctx, opts.UpstreamdBin, cpus)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = r.upBulk.stop() }()
+	}
 	kdc, err := env.StartKDC(ctx)
 	if err != nil {
 		return nil, err
@@ -479,6 +487,7 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 	var row Row
 	winStart := time.Now()
 	before := sampleOtherCPU()
+	r.genCPUList, r.upCPUList = "", ""
 	switch sc {
 	case "S1":
 		row = r.runS1(ctx, c, opts.Budget, mask, rate, opts.FixedRunDuration, block, pos)
@@ -491,7 +500,12 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 		row = r.runS2(ctx, c, opts.Budget, mask, rate, opts.FixedRunDuration, block, pos)
 		row.Rate = rate
 	case "S4":
+		all := r.up
+		if r.upBulk != nil {
+			r.up = r.upBulk
+		}
 		row = r.runS4(ctx, c, opts.Budget, mask, block, pos)
+		r.up = all
 	case "S3":
 		row = r.runS3(ctx, c, opts, mask, block, pos)
 	case "S5":
@@ -510,6 +524,7 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 		row = r.initRow(sc, block, pos, c, opts.Budget, mask)
 		invalidate(&row, "unknown scenario")
 	}
+	row.GenCPUList, row.UpstreamCPUList = r.genCPUList, r.upCPUList
 	after := sampleOtherCPU()
 	row.disturbance(before, after)
 	r.applyWindows(ctx, &row, winStart, time.Now())

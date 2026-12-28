@@ -58,6 +58,11 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   top-level `helper_limited` flag is true only above 85 %. If each block lacks throughput for
   at least one contestant, `lab report` shows `0 of 12` for `S4/gib_per_s` even when all 12 pairs
   of rows are present.
+- S4 sends 32 GiB each way, about 5 s for the fastest proxy, so that the start of the tunnels
+  hardly counts. Its generator does more work than the upstream, so it gets the CPUs 6-11 and the
+  upstream 4-5. In all other scenarios they have 8-11 and 4-7. `LAB_GENERATOR_CPUS` or
+  `LAB_UPSTREAM_CPUS` turns this split off. `generator_cpus` and `upstream_cpus` in a row are what
+  the kernel let each helper use, and the shares are of these.
 - S3 and S4 compare every byte that arrives with the one that was sent. The bytes are made
   before the run, so no checksum is needed and none can miss a change. Each 64 KiB carries its
   stream and offset, so lost, repeated and reordered pieces fail too. A test plants 200 faults.

@@ -217,6 +217,7 @@ type Result struct {
 	GOMAXPROCS          int            `json:"gomaxprocs"`
 	GCPercent           int            `json:"gc_percent"`
 	CPUsAllowed         int            `json:"cpus_allowed"`
+	CPUList             string         `json:"cpu_list"`
 	StartUnixNano       int64          `json:"start_unix_nano"`
 	EndUnixNano         int64          `json:"end_unix_nano"`
 	SlowReaders         int            `json:"slow_readers,omitempty"`
@@ -378,6 +379,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	if len(cfg.Headers) > 0 { // one run per process, so the shared text can change
 		clientHeaders = defaultHeaders + strings.Join(cfg.Headers, "\r\n") + "\r\n"
 	}
+	cpus, cpuList := allowedCPUs()
 	res := &Result{
 		Type:        "result",
 		Mode:        string(cfg.Mode),
@@ -385,7 +387,8 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 		Rate:        cfg.Rate,
 		GCPercent:   cfg.GCPercent,
 		Threads:     readThreadCount(),
-		CPUsAllowed: countAllowedCPUs(),
+		CPUsAllowed: cpus,
+		CPUList:     cpuList,
 		GOMAXPROCS:  runtime.GOMAXPROCS(0),
 	}
 	if cfg.SetGC {
@@ -500,10 +503,11 @@ func readThreadCount() int {
 	return 0
 }
 
-func countAllowedCPUs() int {
+// allowedCPUs returns the CPUs that the kernel lets this process use.
+func allowedCPUs() (total int, list string) {
 	data, err := os.ReadFile("/proc/self/status")
 	if err != nil {
-		return runtime.NumCPU()
+		return runtime.NumCPU(), ""
 	}
 	sc := bufio.NewScanner(strings.NewReader(string(data)))
 	for sc.Scan() {
@@ -511,8 +515,7 @@ func countAllowedCPUs() int {
 		if !strings.HasPrefix(line, "Cpus_allowed_list:") {
 			continue
 		}
-		list := strings.TrimSpace(strings.TrimPrefix(line, "Cpus_allowed_list:"))
-		total := 0
+		list = strings.TrimSpace(strings.TrimPrefix(line, "Cpus_allowed_list:"))
 		for _, part := range strings.Split(list, ",") {
 			if part == "" {
 				continue
@@ -528,10 +531,10 @@ func countAllowedCPUs() int {
 			}
 		}
 		if total > 0 {
-			return total
+			return total, list
 		}
 	}
-	return runtime.NumCPU()
+	return runtime.NumCPU(), ""
 }
 
 // Thread CPU via getrusage(RUSAGE_THREAD) is exact for a goroutine pinned
