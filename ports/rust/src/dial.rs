@@ -141,22 +141,32 @@ pub struct Dialer {
 type DialError = (ProxyError, io::Error);
 
 impl Dialer {
-    pub fn cap(&mut self, deadline: Option<Instant>) {
-        if let Some(at) = deadline {
-            let left = at.saturating_duration_since(Instant::now());
-            self.timeout = Some(self.timeout.map_or(left, |limit| limit.min(left)));
-        }
-    }
-    pub async fn direct(&self, target: &Endpoint) -> Result<Conn, DialError> {
-        self.dial(&target.to_string(), None).await
+    /// When an attempt that begins now has to be over: after its own time, and never past `end`.
+    fn deadline(&self, end: Option<Instant>) -> Option<Instant> {
+        let own = self.timeout.map(|limit| Instant::now() + limit);
+        own.into_iter().chain(end).min()
     }
 
-    pub async fn upstream(&self, upstream: &Upstream) -> Result<Conn, DialError> {
-        self.dial(&upstream.address, upstream.tls.as_ref()).await
+    pub async fn direct(&self, target: &Endpoint, end: Option<Instant>) -> Result<Conn, DialError> {
+        self.dial(&target.to_string(), None, end).await
     }
 
-    async fn dial(&self, address: &str, tls: Option<&Tls>) -> Result<Conn, DialError> {
-        let deadline = self.timeout.map(|limit| Instant::now() + limit);
+    pub async fn upstream(
+        &self,
+        upstream: &Upstream,
+        end: Option<Instant>,
+    ) -> Result<Conn, DialError> {
+        self.dial(&upstream.address, upstream.tls.as_ref(), end)
+            .await
+    }
+
+    async fn dial(
+        &self,
+        address: &str,
+        tls: Option<&Tls>,
+        end: Option<Instant>,
+    ) -> Result<Conn, DialError> {
+        let deadline = self.deadline(end);
         let stream = if let Ok(addr) = address.parse::<SocketAddr>() {
             connect(deadline, &[addr]).await?
         } else {
@@ -519,22 +529,20 @@ mod tests {
             ([v6, v4], Duration::from_secs(30), Some(second)),
         ] {
             let start = Instant::now();
-            let mut dialer = Dialer {
+            let dialer = Dialer {
                 timeout: Some(dial_limit),
                 keepalive: None,
             };
-            dialer.cap(setup_limit.map(|limit| start + limit));
-            assert_eq!(dialer.timeout, Some(second));
-            let result = try_addresses(
-                dialer.timeout.map(|limit| start + limit),
-                &pair,
-                |addr| async move {
-                    if addr == pair[0] {
-                        std::future::pending::<()>().await;
-                    }
-                    Ok(addr)
-                },
-            )
+            let deadline = dialer.deadline(setup_limit.map(|limit| start + limit));
+            assert_eq!(deadline, Some(start + second));
+            // The end of the setup stays where it is, however late the attempt begins.
+            assert_eq!(dialer.deadline(Some(start)), Some(start));
+            let result = try_addresses(deadline, &pair, |addr| async move {
+                if addr == pair[0] {
+                    std::future::pending::<()>().await;
+                }
+                Ok(addr)
+            })
             .await
             .unwrap();
             assert_eq!(result, pair[1]);

@@ -470,10 +470,10 @@ impl Session<'_> {
                     answer
                 }
             })?;
-        let mut dialer = self.config.dialer;
-        dialer.cap(deadline);
-        let conn = dialer
-            .upstream(&self.config.upstream)
+        let conn = self
+            .config
+            .dialer
+            .upstream(&self.config.upstream, deadline)
             .await
             .map_err(|(answer, error)| {
                 log!(Error, "failed to connect to proxy",
@@ -491,9 +491,8 @@ impl Session<'_> {
         path: &str,
         deadline: Option<Instant>,
     ) -> Result<Conn, ProxyError> {
-        let mut dialer = self.config.dialer;
-        dialer.cap(deadline);
-        dialer.direct(target).await.map_err(|(answer, error)| {
+        let dial = self.config.dialer.direct(target, deadline);
+        dial.await.map_err(|(answer, error)| {
             let message = if answer == ProxyError::ConnectionTimeout {
                 "noproxy direct dial timeout"
             } else {
@@ -797,13 +796,18 @@ impl Session<'_> {
                 response_timeout: self.config.response_timeout,
                 shutdown: self.shutdown,
             };
-            let response = setup(
-                deadline,
-                "http_response_timeout",
-                final_head(&mut source, &mut client, &patience, &terms),
-            )
-            .await
-            .map_err(setup_failed)??;
+            let answer = final_head(&mut source, &mut client, &patience, &terms);
+            let response = match setup(deadline, "http_response_timeout", answer).await {
+                Ok(response) => response?,
+                // Both limits may have passed before this task got its turn. The first one counts.
+                Err(_) if patience.ran_out_before(deadline) => {
+                    return Err(Failure::Answer(
+                        ProxyError::ResponseTimeout,
+                        "timed out".into(),
+                    ));
+                }
+                Err(error) => return Err(setup_failed(error)),
+            };
             if (200..300).contains(&response.status) {
                 // Queue the complete head ahead of any tunnel bytes already read.
                 let mut answer = Vec::new();

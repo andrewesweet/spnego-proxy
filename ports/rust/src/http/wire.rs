@@ -5,7 +5,7 @@ use std::future::poll_fn;
 use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -47,6 +47,8 @@ pub struct Patience {
     pub interim: AtomicBool,
     /// The upload waits for the client rather than for the server.
     starved: AtomicBool,
+    /// The moment at which the limit passed, however much later that was noticed.
+    ran_out: OnceLock<Instant>,
 }
 
 impl Patience {
@@ -57,7 +59,15 @@ impl Patience {
             consumed: AtomicBool::new(false),
             interim: AtomicBool::new(false),
             starved: AtomicBool::new(false),
+            ran_out: OnceLock::new(),
         }
+    }
+
+    /// Whether the limit passed, and did so before `end`.
+    pub fn ran_out_before(&self, end: Option<Instant>) -> bool {
+        self.ran_out
+            .get()
+            .is_some_and(|at| end.is_none_or(|end| *at < end))
     }
 
     pub fn progress(&self) -> Progress {
@@ -145,6 +155,7 @@ impl Patience {
                 | Progress::Refused(at) => at.max(start),
             };
             if since + limit <= Instant::now() {
+                let _ = self.ran_out.set(since + limit);
                 return Err(io::ErrorKind::TimedOut.into());
             }
             deadline = since + limit;

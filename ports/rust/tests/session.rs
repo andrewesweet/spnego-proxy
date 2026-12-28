@@ -1355,6 +1355,37 @@ async fn an_agreement_that_is_seen_after_the_setup_limit_opens_no_tunnel() {
     agreed.join().unwrap();
 }
 
+/// TUNNEL-6. The first limit counts, also when both have passed before the only thread looks again.
+#[tokio::test]
+async fn the_first_of_two_limits_names_the_failure_even_when_both_are_seen_late() {
+    for (response, setup, expected) in [
+        (200, 500, "connection_read_timeout"),
+        (500, 200, "http_response_timeout"),
+    ] {
+        let upstream = scripted(|_, mut wire| async move {
+            let _ = wire.read_head_bytes().await;
+            let _ = wire.read_to_eof().await;
+        })
+        .await;
+        let (tokens, _) = ok_tokens("tok");
+        let mut config = config(upstream, tokens);
+        config.response_timeout = Some(Duration::from_millis(response));
+        config.tunnel_setup_timeout = Some(Duration::from_millis(setup));
+        let proxy = RunningProxy::start(config).await;
+        let mut client = Wire::connect(proxy.addr).await;
+        client
+            .write_all(b"CONNECT x.test:443 HTTP/1.1\r\nHost: x.test:443\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::thread::sleep(Duration::from_millis(700));
+        let answer = read_response(&mut client).await;
+        assert_eq!(answer.status(), 504);
+        let status = format!("spnego-proxy; error={expected}");
+        assert_eq!(answer.header("Proxy-Status"), Some(status.as_str()));
+    }
+}
+
 /// TUNNEL-17. Tunnels that always have bytes to move may not delay the end at D.
 #[tokio::test]
 async fn busy_tunnels_do_not_delay_the_end_of_the_drain() {
