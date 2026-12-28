@@ -19,6 +19,10 @@
 #include <unistd.h>
 #include <krb5.h>
 #include <profile.h>
+#ifdef __linux__
+#include <dlfcn.h>
+#include <openssl/evp.h>
+#endif
 
 typedef struct {
     struct srv_list *discovered;
@@ -54,6 +58,85 @@ struct pattern {
     size_t key_len;
     uint8_t bytes[];
 };
+
+#ifdef __linux__
+#define AES_ROUNDS 4096
+
+typedef krb5_error_code key_maker(krb5_context, krb5_enctype, const krb5_data *, const krb5_data *,
+                                  const krb5_data *, krb5_keyblock *);
+
+/* The string-to-key function of RFC 3962 with OpenSSL, whose SHA-1 uses the
+ * instructions that the CPU has for it. Answers whether `key` is complete. */
+static int aes_key(const krb5_data *text, const krb5_data *salt, int rounds, uint8_t *key, int len) {
+    /* "kerberos", folded to 16 bytes. */
+    static const uint8_t name[16] = "\x6b\x65\x72\x62\x65\x72\x6f\x73\x7b\x9b\x5b\x2b\x93\x13\x2b\x93";
+    uint8_t base[32];
+    int n = 0;
+    EVP_CIPHER_CTX *aes = EVP_CIPHER_CTX_new();
+    int ok = aes && text->length <= INT32_MAX && salt->length <= INT32_MAX
+        && PKCS5_PBKDF2_HMAC(text->data, (int)text->length, (const uint8_t *)salt->data, (int)salt->length,
+                             rounds, EVP_sha1(), len, base) == 1
+        && EVP_EncryptInit_ex(aes, len == 16 ? EVP_aes_128_ecb() : EVP_aes_256_ecb(), NULL, base, NULL) == 1
+        && EVP_CIPHER_CTX_set_padding(aes, 0) == 1;
+    /* Each block of the key is the encryption of the one before it. */
+    for (int at = 0; ok && at < len; at += 16)
+        ok = EVP_EncryptUpdate(aes, key + at, &n, at ? key + at - 16 : name, 16) == 1 && n == 16;
+    EVP_CIPHER_CTX_free(aes);
+    explicit_bzero(base, sizeof base);
+    return ok;
+}
+
+/* This takes the place of the function in libk5crypto when libkrb5 calls it, so
+ * type, salt and parameters are what the library made of the KDC's answer. Only
+ * the usual case is handled here: AES with SHA-1 and 4096 rounds. Everything
+ * else, and every failure, is for the library. */
+krb5_error_code krb5_c_string_to_key_with_params(krb5_context ctx, krb5_enctype type, const krb5_data *text,
+                                                 const krb5_data *salt, const krb5_data *params, krb5_keyblock *out) {
+    int len = type == ENCTYPE_AES128_CTS_HMAC_SHA1_96 ? 16 : type == ENCTYPE_AES256_CTS_HMAC_SHA1_96 ? 32 : 0;
+    uint32_t rounds = htonl(AES_ROUNDS);
+    int usual = !params || (params->length == sizeof rounds && !memcmp(params->data, &rounds, sizeof rounds));
+    if (len && usual && text && text->length && salt && salt->length) {
+        uint8_t *key = malloc((size_t)len);
+        if (key && aes_key(text, salt, AES_ROUNDS, key, len)) {
+            *out = (krb5_keyblock){KV5M_KEYBLOCK, type, (unsigned)len, key};
+            return 0;
+        }
+        if (key) explicit_bzero(key, (size_t)len);
+        free(key);
+    }
+    key_maker *library = (key_maker *)dlsym(RTLD_NEXT, "krb5_c_string_to_key_with_params");
+    return library ? library(ctx, type, text, salt, params, out) : KRB5_CRYPTO_INTERNAL;
+}
+
+/* OpenSSL finds its algorithms at their first use, which takes a while. The
+ * wait for the first answer of the KDC is a good time for it. */
+static void warm_up(void) {
+    uint8_t key[32];
+    krb5_data any = {KV5M_DATA, 1, "x"};
+    aes_key(&any, &any, 1, key, sizeof key);
+}
+
+/* For the tests: whether both functions agree on a key or on an error. */
+int32_t proxy_krb_same_key(int32_t type, const uint8_t *text, size_t text_len, const uint8_t *salt, size_t salt_len,
+                           const uint8_t *params, size_t params_len) {
+    key_maker *library = (key_maker *)dlsym(RTLD_NEXT, "krb5_c_string_to_key_with_params");
+    krb5_context ctx = NULL;
+    krb5_keyblock a = {0}, b = {0};
+    krb5_data t = {KV5M_DATA, (unsigned)text_len, (char *)text}, s = {KV5M_DATA, (unsigned)salt_len, (char *)salt};
+    krb5_data p = {KV5M_DATA, (unsigned)params_len, (char *)params};
+    if (!library || library == krb5_c_string_to_key_with_params || krb5_init_context(&ctx)) return -1;
+    int ours = krb5_c_string_to_key_with_params(ctx, type, &t, &s, params_len ? &p : NULL, &a);
+    int theirs = library(ctx, type, &t, &s, params_len ? &p : NULL, &b);
+    int same = ours == theirs && a.enctype == b.enctype && a.length == b.length
+        && (!a.length || !memcmp(a.contents, b.contents, a.length));
+    krb5_free_keyblock_contents(ctx, &a);
+    krb5_free_keyblock_contents(ctx, &b);
+    krb5_free_context(ctx);
+    return same ? 1 + (ours == 0) : 0;
+}
+#else
+static void warm_up(void) {}
+#endif
 
 static uint64_t now_ns(void) {
     struct timespec t;
@@ -188,12 +271,15 @@ static int contact(const char *entry, uint64_t until) {
     return fd;
 }
 
+static pthread_once_t warm = PTHREAD_ONCE_INIT;
+
 static int exchange(ticket *t, int fd, krb5_data *packet, uint64_t until, int64_t *sent) {
     uint32_t len = htonl(packet->length);
     int rc = KRB5_KDC_UNREACH;
     if (transfer(fd, 1, &len, 4, until) ||
         transfer(fd, 1, packet->data, packet->length, until)) goto done;
     if (sent) *sent = 1;
+    if (!t->proving) pthread_once(&warm, warm_up);
     if (transfer(fd, 0, &len, 4, until)) goto done;
     len = ntohl(len);
     if (!len || len > 16 * 1024 * 1024) goto done;

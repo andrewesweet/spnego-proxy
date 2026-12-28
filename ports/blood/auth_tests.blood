@@ -732,3 +732,27 @@ test "a grant that has already ended is a failure and is not kept" {
         g.close()?
     }
 }
+
+/// A look at the string-to-key function that the shim puts before the library's.
+shareable extern service TestKeys {
+    fn same(kind: i32, text: [u8], salt: [u8], params: [u8]) -> i32 = "proxy_krb_same_key";
+}
+
+test "keys from OpenSSL are those of the Kerberos library" {
+    provide { TestKeys } {
+        // DES3, both kinds of AES with SHA-1 and with SHA-2, RC4, Camellia, and nonsense.
+        for kind in [16i32, 17, 18, 19, 20, 23, 25, 26, 999] {
+            for text in ["password", "p", "", "pässword ✓", "a password that is longer than one block of SHA-1, which has only 64 octets"] {
+                for salt in ["EXAMPLE.COMuser", "", "ÄÖ", "x"] {
+                    // The usual 4096 rounds, unasked and asked, then others, and malformed.
+                    for params in ["", "\u{0}\u{0}\u{10}\u{0}", "\u{0}\u{0}\u{0}\u{5}", "\u{0}\u{0}\u{10}\u{1}", "\u{0}\u{0}\u{0}\u{0}", "abc"] {
+                        let same = TestKeys.same(kind, std.bytes.of_str(text).view_of(), std.bytes.of_str(salt).view_of(), std.bytes.of_str(params).view_of())
+                        assert same == 1 || same == 2
+                        let usual = params == "" || params == "\u{0}\u{0}\u{10}\u{0}"
+                        if (kind == 17 || kind == 18) && text != "" && salt != "" && usual { assert same == 2 }
+                    }
+                }
+            }
+        }
+    }
+}
