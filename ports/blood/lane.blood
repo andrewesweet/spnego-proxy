@@ -435,7 +435,10 @@ fn Spares.lend(mut p: Spares, mut b: std.bytes.Bytes) {
 fn Spares.take_back(mut p: Spares, mut b: std.bytes.Bytes) {
     if !b.is_empty() || b.cap() == 0 { return }
     let old = std.mem.replace(mut b, std.bytes.Bytes.new())
-    if p.held.len() < SPARES && old.cap() <= LARGEST_SPARE { p.held.push(old) }
+    if p.held.len() >= SPARES || old.cap() > LARGEST_SPARE { return }
+    // Whoever gets it next may read this much. A buffer that has to grow then
+    // would do so for each connection, and copy its old bytes for nobody.
+    p.held.push(if old.cap() < READ_SIZE { std.bytes.Bytes.with_capacity(READ_SIZE) } else { old })
 }
 
 /// The most pipes that one loop opens. Connections beyond that copy their bytes.
