@@ -109,13 +109,20 @@ Merge the head of `lab/port-comparison` first: it holds all three, the newest la
   | S4 throughput, GiB/s | 12.05 | 8.46 | 8.98 |
   | S1max, requests/s | 103,000 | 103,000 | 125,000 |
 
-- **What the rules of part A cost**, up to v2.3.4, six blocks against the end of round one:
+- **What the rules of part A cost.** The references against the end of round one, six paired blocks on the laptop,
+  one core, new over old with the 95 % interval. Six rows were repeated because something else ran:
 
   | Metric | Go | Rust | Blood |
-  | --- | ---: | ---: | ---: |
-  | Memory with 1,600 tunnels, MiB | 23.1 to 30.6 | 8.2 to 11.6 | 4.4 to 4.4 |
-  | CPU for each new tunnel | +24 % | +7 % | +7 % |
-  | S1max | equal | -4 % | -2 % |
+  | --- | --- | --- | --- |
+  | Memory with 1,600 tunnels | 1.311 [1.281, 1.343] | 1.414 [1.403, 1.422] | 1.025 [1.008, 1.032] |
+  | The same in MiB | 23.1 to 30.2 | 8.1 to 11.5 | 4.3 to 4.4 |
+  | S2 CPU for each tunnel | 1.216 [1.154, 1.291] | 1.103 [1.064, 1.149] | 1.100 [1.040, 1.112] |
+  | S1max requests/s | 0.974 [0.960, 1.007] | 0.954 [0.952, 0.968] | 0.975 [0.954, 1.003] |
+  | S3 CPU, download | 1.050 [1.012, 1.145] | 1.005 [0.997, 1.019] | 1.043 [1.033, 1.064] |
+  | S3 CPU, upload | 1.011 [0.962, 1.077] | 1.014 [1.001, 1.028] | 1.009 [0.965, 1.022] |
+  | S4 CPU | 1.005 [0.971, 1.056] | 1.009 [1.004, 1.012] | 0.995 [0.950, 1.038] |
+
+  No p99 comparison of S1 or S2 was conclusive. Six blocks are too few for one.
 
 - **Compiler versions stay frozen**, as the plan says: Go 1.27.5, Rust 1.101.0, Blood 0.0.23. Blood 0.0.25 is now the
   default on the VPS and refuses a package that names 0.0.23. `~/.local/share/spnego-lab/env` sets
