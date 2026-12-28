@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use tokio::runtime::{Builder, Runtime};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
@@ -43,7 +44,7 @@ pub fn run(options: &Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let runtime = match tokio::runtime::Runtime::new() {
+    let runtime = match runtime() {
         Ok(runtime) => runtime,
         Err(error) => {
             log!(Error, "failed to start the runtime", "error" => error.to_string());
@@ -68,13 +69,29 @@ pub fn run(options: &Options) -> ExitCode {
     let Some(_) = end else {
         return ExitCode::FAILURE;
     };
-    // Cancel the worker's file and KDC waits while its runtime can still drive timers.
+    // Cancel the worker's file and KDC waits while its runtime can still drive timers. A runtime
+    // without workers does that only inside `block_on`.
     stop.cancel();
-    if let Err(error) = worker.join() {
+    let closed = runtime.block_on(runtime.spawn_blocking(move || worker.join()));
+    if let Ok(Err(error)) = closed {
         log!(Error, "failed to close the token provider", "error" => error.to_string());
     }
     runtime.shutdown_background();
     ExitCode::SUCCESS
+}
+
+/// With one worker there is nobody to share work with. Then the main thread does all of it, and
+/// needs neither the queues between threads nor a second thread that wakes the first.
+fn runtime() -> std::io::Result<Runtime> {
+    let one = match std::env::var("TOKIO_WORKER_THREADS") {
+        Ok(count) => count.trim() == "1",
+        Err(_) => std::thread::available_parallelism().is_ok_and(|count| count.get() == 1),
+    };
+    if one {
+        Builder::new_current_thread().enable_all().build()
+    } else {
+        Runtime::new()
+    }
 }
 
 fn credentials(options: &Options) -> Result<(Kerberos, Secret), String> {
