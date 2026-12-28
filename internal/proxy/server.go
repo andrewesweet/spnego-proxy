@@ -103,7 +103,7 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 	cfg.force = force
 	cfg.tunnels = &tunnels
 	_, cfg.clientKeepAlive = l.(keepAliveListener)
-	direct := newDirectListener(l, &cfg)
+	var direct *directListener
 	acceptDone := make(chan struct{})
 	go func() {
 		defer close(acceptDone)
