@@ -37,12 +37,14 @@ type tunnelLoop struct {
 	deadline time.Time                    // when the loop wakes up at the latest, or zero
 
 	// The rest belongs to the loop's goroutine.
-	events  [128]syscall.EpollEvent
-	batch   [128]*tunnel
-	idle    []*idleList
-	watched []*tunnel // see tunnelClock.watches
-	tick    time.Time // the next look at watched, or zero if there is none
-	buf     *[]byte   // a spare from copyBufPool
+	events   [128]syscall.EpollEvent
+	batch    [128]*tunnel
+	idle     []*idleList
+	watched  []*tunnel // see tunnelClock.watches
+	tick     time.Time // the next look at watched, or zero if there is none
+	setups   idleList  // the tunnels that are not open yet, in no order
+	setupsBy time.Time // when the first of them may be over its limit, or zero
+	buf      *[]byte   // a spare from copyBufPool
 }
 
 // loopTunnel is what the loop keeps for a tunnel.
@@ -54,6 +56,7 @@ type loopTunnel struct {
 	prev, next *tunnel // in list
 	watched    bool
 	left       bool
+	setup      *loopSetup // nil once the tunnel is open
 }
 
 // loopHalf is what the loop keeps for one direction.
@@ -131,6 +134,15 @@ func startTunnelLoops() {
 	}
 }
 
+func haveTunnelLoops() bool {
+	tunnelLoops.once.Do(startTunnelLoops)
+	return len(tunnelLoops.all) > 0
+}
+
+func nextTunnelLoop() *tunnelLoop {
+	return tunnelLoops.all[int(tunnelLoops.next.Add(1))%len(tunnelLoops.all)]
+}
+
 func newTunnelLoop() (*tunnelLoop, error) {
 	ep, err := syscall.EpollCreate1(syscall.EPOLL_CLOEXEC)
 	if err != nil {
@@ -156,6 +168,9 @@ func newTunnelLoop() (*tunnelLoop, error) {
 // joinLoop hands t to a loop, which calls done after the tunnel's log line. It
 // reports false if the tunnel needs goroutines of its own.
 func (t *tunnel) joinLoop(done func()) bool {
+	if t.begun != nil {
+		return nextTunnelLoop().joinSetup(t, done)
+	}
 	var conns [2]*net.TCPConn
 	for side := range conns {
 		var ok bool
@@ -163,8 +178,7 @@ func (t *tunnel) joinLoop(done func()) bool {
 			return false
 		}
 	}
-	tunnelLoops.once.Do(startTunnelLoops)
-	if len(tunnelLoops.all) == 0 {
+	if !haveTunnelLoops() {
 		return false
 	}
 	client, err := takeSocket(conns[0])
@@ -176,8 +190,7 @@ func (t *tunnel) joinLoop(done func()) bool {
 		_ = client.Close()
 		return false
 	}
-	l := tunnelLoops.all[int(tunnelLoops.next.Add(1))%len(tunnelLoops.all)]
-	if !l.join(t, client, server, done) {
+	if !nextTunnelLoop().join(t, client, server, done) {
 		_, _ = client.Close(), server.Close()
 		return false
 	}
@@ -190,21 +203,13 @@ func (l *tunnelLoop) join(t *tunnel, client, server *loopSocket, done func()) bo
 	// tunnel before it is complete.
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	slot := int32(len(l.slots)) //nolint:gosec // limited by the number of descriptors
-	if n := len(l.free); n > 0 {
-		slot, l.free = l.free[n-1], l.free[:n-1]
-		l.slots[slot] = t
-	} else {
-		l.slots = append(l.slots, t)
-	}
-	t.loop = loopTunnel{slot: slot, fds: fds, done: done}
+	t.loop = loopTunnel{slot: l.takeSlot(t), fds: fds, done: done}
 	for side := range fds {
 		if err := l.control(syscall.EPOLL_CTL_ADD, t, side, epollIn); err != nil {
 			if side == 1 {
 				_ = syscall.EpollCtl(l.ep, syscall.EPOLL_CTL_DEL, fds[0], nil)
 			}
-			l.slots[slot] = nil
-			l.free = append(l.free, slot)
+			l.freeSlot(t)
 			return false
 		}
 	}
@@ -233,18 +238,41 @@ func (l *tunnelLoop) join(t *tunnel, client, server *loopSocket, done func()) bo
 		}
 	}
 	l.joined = append(l.joined, t)
-	if ctx := t.force; ctx != nil && ctx.Done() != nil {
-		if _, known := l.forces[ctx]; !known {
-			l.forces[ctx] = struct{}{}
-			context.AfterFunc(ctx, func() { l.force(ctx) })
-		}
-	}
+	l.watchForce(t.force)
 	if t.halves[0].holds() || t.halves[1].holds() {
 		l.wakeBy(time.Unix(loopWakeNow, 0))
 	} else if t.clock.timeout > 0 {
 		l.wakeBy(time.Now().Add(t.clock.timeout))
 	}
 	return true
+}
+
+// takeSlot gives t a place in slots. The caller holds mu, here and in the next
+// two.
+func (l *tunnelLoop) takeSlot(t *tunnel) int32 {
+	if n := len(l.free); n > 0 {
+		slot := l.free[n-1]
+		l.free, l.slots[slot] = l.free[:n-1], t
+		return slot
+	}
+	l.slots = append(l.slots, t)
+	return int32(len(l.slots) - 1) //nolint:gosec // limited by the number of descriptors
+}
+
+func (l *tunnelLoop) freeSlot(t *tunnel) {
+	l.slots[t.loop.slot] = nil
+	l.free = append(l.free, t.loop.slot)
+}
+
+// watchForce has force called when ctx is done.
+func (l *tunnelLoop) watchForce(ctx context.Context) {
+	if ctx == nil || ctx.Done() == nil {
+		return
+	}
+	if _, known := l.forces[ctx]; !known {
+		l.forces[ctx] = struct{}{}
+		context.AfterFunc(ctx, func() { l.force(ctx) })
+	}
 }
 
 // takeBuffered returns the bytes that r holds.
@@ -328,6 +356,10 @@ func (l *tunnelLoop) turn(uintptr) bool {
 			if events&(syscall.EPOLLOUT|epollGone) != 0 {
 				t.halves[1-side].writable = true
 			}
+			if t.loop.setup != nil {
+				l.setUp(t, side, events)
+				continue
+			}
 			l.advance(t)
 		}
 		l.arm()
@@ -370,6 +402,11 @@ func (l *tunnelLoop) takeJoined() []*tunnel {
 
 func (l *tunnelLoop) admit(joined []*tunnel) {
 	for _, t := range joined {
+		if u := t.loop.setup; u != nil {
+			l.setups.push(t)
+			l.setupsBy = earlier(l.setupsBy, u.by)
+			continue
+		}
 		if timeout := t.clock.timeout; timeout > 0 {
 			t.loop.list = l.idleListFor(timeout)
 			t.loop.list.push(t)
@@ -396,7 +433,7 @@ func (l *tunnelLoop) idleListFor(timeout time.Duration) *idleList {
 // arm sets the deadline for the clocks. An earlier one stays: it costs one
 // look, and setting it anew for each byte would cost more.
 func (l *tunnelLoop) arm() {
-	next := l.tick
+	next := earlier(l.tick, l.setupsBy)
 	for _, li := range l.idle {
 		if li.head == nil {
 			continue
@@ -436,7 +473,9 @@ func (l *tunnelLoop) clocks() {
 	l.mu.Unlock()
 	l.admit(joined)
 	for _, t := range cut {
-		if !t.loop.left {
+		if t.loop.setup != nil {
+			l.abandon(t)
+		} else if !t.loop.left {
 			t.cut("shutdown")
 			for i := range t.halves {
 				t.reset(i)
@@ -448,6 +487,9 @@ func (l *tunnelLoop) clocks() {
 		for t := li.head; t != nil && t.clock.idle(); t = li.head {
 			l.idled(t)
 		}
+	}
+	if !l.setupsBy.IsZero() && !time.Now().Before(l.setupsBy) {
+		l.expire(time.Now())
 	}
 	if !l.tick.IsZero() && !time.Now().Before(l.tick) {
 		l.look()
@@ -559,18 +601,23 @@ func (l *tunnelLoop) advance(t *tunnel) {
 // leave forgets t and has its end logged. Writing a log line may block, so that
 // is not for the loop.
 func (l *tunnelLoop) leave(t *tunnel) {
-	t.loop.left = true
 	if t.loop.list != nil {
 		t.loop.list.remove(t)
 	}
-	l.mu.Lock()
-	l.slots[t.loop.slot] = nil
-	l.free = append(l.free, t.loop.slot)
-	l.mu.Unlock()
+	l.forget(t)
 	go func() {
 		t.logClosed()
+		t.leaveGroup()
 		t.loop.done()
 	}()
+}
+
+// forget has the loop ignore further events for t.
+func (l *tunnelLoop) forget(t *tunnel) {
+	t.loop.left = true
+	l.mu.Lock()
+	l.freeSlot(t)
+	l.mu.Unlock()
 }
 
 // pump moves bytes in one direction until a socket has nothing more to give or

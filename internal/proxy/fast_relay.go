@@ -163,20 +163,29 @@ func (r *headReader) peekHead() []byte {
 // Reuse the rewritten head for either transmission. Both paths use one
 // setup clock and the same decision on whether a challenge permits retry.
 func (s *ClientSession) openFastTunnel(fr fastRequest) {
+	if t, ok := s.beginSetup(fr); ok {
+		s.tunnel = t
+		return
+	}
 	defer relayBufferPool.Put(fr.out)
-	s.connect(connectRequest(*fr.out), false, fr.out)
+	s.connect(connectRequest(*fr.out), false, fr.out, nil)
 }
 
 // connectRequest returns the request of a rewritten CONNECT head, as far as
 // answers and log lines need it.
 func connectRequest(head []byte) *http.Request {
-	_, rest, _ := bytes.Cut(head, []byte(" "))
-	target, _, _ := bytes.Cut(rest, []byte(" "))
-	host := string(target)
+	host := connectTarget(head)
 	return &http.Request{
 		Method: http.MethodConnect, URL: &url.URL{Host: host}, Host: host, RequestURI: host,
 		Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{}, Body: http.NoBody,
 	}
+}
+
+// connectTarget returns the target of a rewritten CONNECT head.
+func connectTarget(head []byte) string {
+	_, rest, _ := bytes.Cut(head, []byte(" "))
+	target, _, _ := bytes.Cut(rest, []byte(" "))
+	return string(target)
 }
 
 // sendFastRequest writes the head and what has arrived of the body to the

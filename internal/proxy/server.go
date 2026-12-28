@@ -136,7 +136,6 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 				done := func() {
 					tunnelMemory.changed()
 					slots.release()
-					tunnels.RUnlock()
 					wg.Done()
 				}
 				if !t.joinLoop(done) {

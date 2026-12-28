@@ -9,3 +9,6 @@ type (
 )
 
 func (*tunnel) joinLoop(func()) bool { return false }
+
+func (*ClientSession) beginSetup(fastRequest) (*tunnel, bool) { return nil, false }
+func (*tunnel) releaseSetup()                                 {}

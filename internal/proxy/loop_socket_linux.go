@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"cmp"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -43,6 +45,34 @@ func takeSocket(conn *net.TCPConn) (*loopSocket, error) {
 	}
 	if errno != 0 {
 		return nil, os.NewSyscallError("fcntl", errno)
+	}
+	return s, nil
+}
+
+// newLoopSocket returns a socket for a connection to the given address, with the
+// settings that dialUpstream and configureKeepAlive give theirs.
+func newLoopSocket(to netip.AddrPort, keepAlive time.Duration) (*loopSocket, error) {
+	family := syscall.AF_INET
+	if to.Addr().Is6() {
+		family = syscall.AF_INET6
+	}
+	fd, err := syscall.Socket(family, syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, os.NewSyscallError("socket", err)
+	}
+	s := &loopSocket{fd: fd, remote: to}
+	errno := socketOption(fd, syscall.IPPROTO_TCP, syscall.TCP_NODELAY, 1)
+	if keepAlive > 0 {
+		seconds := int32(min((keepAlive+time.Second-1)/time.Second, math.MaxInt32)) //nolint:gosec // as in inheritKeepAlive
+		errno = cmp.Or(errno,
+			socketOption(fd, syscall.IPPROTO_TCP, syscall.TCP_KEEPIDLE, seconds),
+			socketOption(fd, syscall.IPPROTO_TCP, syscall.TCP_KEEPINTVL, seconds),
+			socketOption(fd, syscall.IPPROTO_TCP, syscall.TCP_KEEPCNT, keepAliveProbes),
+			socketOption(fd, syscall.SOL_SOCKET, syscall.SO_KEEPALIVE, 1))
+	}
+	if errno != 0 {
+		_ = s.Close()
+		return nil, os.NewSyscallError("setsockopt", errno)
 	}
 	return s, nil
 }

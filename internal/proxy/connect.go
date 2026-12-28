@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -271,6 +272,8 @@ type tunnel struct {
 	tlsReply                 chan struct{}
 	clientEndSent            atomic.Bool
 	loop                     loopTunnel
+	group                    *sync.RWMutex // see joinGroup
+	begun                    *begunSetup   // set until the tunnel is open, if an event loop sets it up
 }
 
 // tunnelHalf is one direction of a tunnel. It lives in the tunnel and not on a
@@ -310,8 +313,13 @@ func (t *tunnel) run() {
 
 // serveAlone carries a tunnel that no event loop takes, and then calls done.
 func (t *tunnel) serveAlone(done func()) {
+	if t.begun != nil {
+		t.finishSetup(done)
+		return
+	}
 	t.coordinate()
 	t.logClosed()
+	t.leaveGroup()
 	done()
 }
 

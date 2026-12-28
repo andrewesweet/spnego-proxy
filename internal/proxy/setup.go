@@ -17,9 +17,15 @@ func (s *ClientSession) forceContext() context.Context {
 	return context.Background()
 }
 
-func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
+// connect sets up the tunnel for req. fast holds the rewritten head if req came
+// the short way. begun, if not nil, says what the first attempt has done already.
+func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte, begun *begunSetup) {
 	s.reqReader.method = http.MethodConnect
-	ctx := newSetupContext(s.forceContext(), s.conn, s.cfg.TunnelSetupTimeout)
+	start := time.Now()
+	if begun != nil {
+		start = begun.start
+	}
+	ctx := newSetupContextSince(start, s.forceContext(), s.conn, s.cfg.TunnelSetupTimeout)
 	defer ctx.end()
 	if s.proxyConn != nil {
 		_ = s.proxyConn.Close()
@@ -30,10 +36,12 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 		injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
 	}
 	var prior *tokenGrant
-	for {
+	for ; ; begun = nil {
 		var grant tokenGrant
 		var err error
-		if !direct {
+		if begun != nil {
+			grant = begun.grant
+		} else if !direct {
 			grant, err = getGrant(ctx, s.cfg.Provider, prior)
 			if ctx.Err() != nil {
 				s.setupTimeout(ctx, req, errorTypeProxyInternalError)
@@ -52,15 +60,15 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 		var peer net.Conn
 		target, path := s.cfg.Upstream, ""
 		dialing, dialLimit := time.Now(), s.cfg.DialTimeout
-		if direct {
+		if begun != nil {
+			dialing, dialLimit = begun.dialing, upstreamDialLimit(&s.cfg)
+			peer, err = begun.peer, begun.dialErr
+		} else if direct {
 			target, path = req.Host, "CONNECT"
 			dialer := setupDialer(ctx, NewTCPDialer(s.cfg.DialTimeout))
 			peer, err = dialer.DialContext(ctx, "tcp", target)
 		} else {
-			dialLimit = 0
-			if d := s.cfg.UpstreamTLS.Dialer; d != nil {
-				dialLimit = d.Timeout
-			}
+			dialLimit = upstreamDialLimit(&s.cfg)
 			peer, err = dialUpstreamContext(ctx, target, s.cfg.UpstreamTLS)
 		}
 		if err != nil {
@@ -83,17 +91,20 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 		}
 		server := newResponseConn(peer, s.cfg.ResponseTimeout)
 		reader.src.conn = server
+		if begun != nil {
+			begun.expectAnswer(reader, server)
+		}
 		interrupt := ctx.AfterFunc(func() { _ = peer.Close() })
 		slog.Debug("proxy request", "method", req.Method, "host", req.Host, "client_addr", s.clientAddr, "upstream_addr", target)
-		if fast == nil {
+		switch {
+		case begun != nil && begun.sent:
+			err = begun.sendErr
+		case fast == nil:
 			req.Header.Set(headerProxyAuthorization, negotiateScheme+grant.token)
 			err = req.WriteProxy(peer)
-		} else {
-			head := (*fast)[:len(*fast)-len(crlf)]
-			out := append(head, headerProxyAuthorization+": "+negotiateScheme...)
-			out = append(append(out, grant.token...), crlf+crlf...)
-			_, err = peer.Write(out)
-			*fast = append(out[:len(head)], crlf...)
+		default:
+			_, err = peer.Write(authorizeHead(fast, grant.token))
+			restoreHead(fast)
 		}
 		if err != nil {
 			interrupt()
@@ -163,6 +174,27 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 	}
 }
 
+// upstreamDialLimit returns the limit for a dial to the upstream proxy, or 0.
+func upstreamDialLimit(cfg *Config) time.Duration {
+	if d := cfg.UpstreamTLS.Dialer; d != nil {
+		return d.Timeout
+	}
+	return 0
+}
+
+// authorizeHead returns the rewritten head in fast with the token in it.
+func authorizeHead(fast *[]byte, token string) []byte {
+	out := append((*fast)[:len(*fast)-len(crlf)], headerProxyAuthorization+": "+negotiateScheme...)
+	out = append(append(out, token...), crlf+crlf...)
+	*fast = out[:len(*fast)]
+	return out
+}
+
+// restoreHead takes the token out again, for another attempt.
+func restoreHead(fast *[]byte) {
+	copy((*fast)[len(*fast)-len(crlf):], crlf)
+}
+
 // deadlinePassed reports whether ctx has reached its deadline. A dial watches
 // the deadline by itself and can fail before the timer of ctx has fired, so
 // ctx.Err alone may still be nil.
@@ -189,15 +221,11 @@ func (s *ClientSession) setupTimeout(ctx context.Context, req *http.Request, kin
 }
 
 func (s *ClientSession) commitTunnel(req *http.Request, peer net.Conn, reader *headReader, resp *http.Response, reply []byte, direct bool) {
-	if s.cfg.tunnels != nil {
-		// Join before writing the 2xx. At D even a blocked write must
-		// leave a reset on both sides and a final log line.
-		s.cfg.tunnels.RLock()
-		if !s.stopForce() || s.cfg.force.Err() != nil {
-			s.cfg.tunnels.RUnlock()
-			_ = peer.Close()
-			return
-		}
+	// Join before writing the 2xx. At D even a blocked write must
+	// leave a reset on both sides and a final log line.
+	if !s.joinGroup() {
+		_ = peer.Close()
+		return
 	}
 	reader.src.conn = peer
 	_ = peer.SetReadDeadline(time.Time{})
@@ -206,6 +234,7 @@ func (s *ClientSession) commitTunnel(req *http.Request, peer net.Conn, reader *h
 	client := plainConn(s.conn)
 	s.reqReader.src.conn = client
 	t := newTunnel(client, peer, s.reqReader, reader, s.cfg.IdleTimeout)
+	t.group = s.cfg.tunnels
 	t.target = req.Host
 	if !direct {
 		t.upstream = s.cfg.Upstream

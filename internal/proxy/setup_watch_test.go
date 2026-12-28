@@ -197,15 +197,15 @@ func TestNoTunnelAfterTheSetupLimit(t *testing.T) {
 	}
 }
 
-// TestDialPlainLimits checks that a connect call without an answer ends at the
-// dialer's limit, or at once when the client aborts.
-func TestDialPlainLimits(t *testing.T) {
+// fullListener returns the address of a server that completes no connection.
+func fullListener(t *testing.T) string {
+	t.Helper()
 	// A listener with a full queue drops further connection attempts.
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = syscall.Close(fd) }()
+	t.Cleanup(func() { _ = syscall.Close(fd) })
 	if err := errors.Join(syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}), syscall.Listen(fd, 1)); err != nil {
 		t.Fatal(err)
 	}
@@ -221,18 +221,24 @@ func TestDialPlainLimits(t *testing.T) {
 			full = true
 			break
 		}
-		defer func() { _ = conn.Close() }()
+		t.Cleanup(func() { _ = conn.Close() })
 	}
 	if !full {
 		t.Skip("the listen queue takes every connection")
 	}
+	return addr
+}
 
+// TestDialPlainLimits checks that a connect call without an answer ends at the
+// dialer's limit, or at once when the client aborts.
+func TestDialPlainLimits(t *testing.T) {
+	addr := fullListener(t)
 	client, conn := newTunnelTestTCPPair(t)
 	ctx := newSetupContext(context.Background(), conn, time.Minute)
 	defer ctx.end()
 	start := time.Now()
 	const limit = 200 * time.Millisecond
-	_, err = dialPlain(ctx, NewTCPDialer(limit), addr)
+	_, err := dialPlain(ctx, NewTCPDialer(limit), addr)
 	if took := time.Since(start); !isTimeoutError(err) || dialError(err, addr) != errConnectionTimeout || took < limit || took > 5*limit {
 		t.Errorf("dial ended after %v with %v", took, err)
 	}
