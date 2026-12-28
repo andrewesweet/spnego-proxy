@@ -118,8 +118,8 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   be pooled with it.
 - With `-rtt`, S2 can excuse a [reset by the kernel](#resets-by-the-kernel).
 - S1 and S2 record gaps over 100 ms without a completed request, and S4 records gaps over 100 ms without any byte moved; every row carries `stalls_over_100ms`.
-- S7 steps open-loop S1 load through 0.5x, 1x, 1.5x and 2x the slowest contestant's S1
-  capacity, then back to 0.5x. Arrivals use up to 512 connections; one that finds no free
+- S7 steps open-loop S1 load through 0.5x, 1x, 1.5x and 2x the rate at which the
+  contestant itself saturates, then back to 0.5x. `-rate-s1` does not change that rate. Arrivals use up to 512 connections; one that finds no free
   connection within 50 ms is counted as not_offered and dropped by the generator. Each step
   reports correct answers per second, refused, failed and not offered. Body hashes and the
   upstream count are checked and a mismatch invalidates the row. A separate probe client on its
@@ -127,12 +127,12 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   the end of the overload until 10 probes in a row are below twice the p99 before it, at 20 ms
   resolution. A proxy that never recovers scores the whole phase and is counted under
   `never_recovered`. Overload errors and late requests are data, not invalid reasons. A generator
-  or upstream above 70 % busy over the whole run invalidates the row. `-rate-s1 R` freezes the load:
-  the capacity is then taken as 2R.
+  or upstream above 70 % busy over the whole run invalidates the row.
 - S7 is at version 2. It records the CPU of proxy, generator and upstream in each step. A step in which the
   generator used more than 70 % of its CPUs is NOT MEASURED, and so is one whose counters could not be read.
   The row then has no figures of that step. It has `goodput_2x_share` only if every step was measured.
-  Recovery stays, because the probe client measures it. Rows of version 1 cannot be pooled with it.
+  Recovery stays, because the probe client measures it. The generator's scheduler spins on one core at more
+  than about 500 requests per second. With two CPUs for the generator that is 50 % before any work. Rows of version 1 cannot be pooled with it.
 
 `-workload FILE` reshapes the scenarios: connections, body sizes, tunnels and extra request headers,
 as in `internal/bench/workload.go`. The orchestrator keeps variants outside the repository for the
