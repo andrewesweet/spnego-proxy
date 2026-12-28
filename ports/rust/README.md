@@ -371,6 +371,7 @@ changes and framing conflicts.
 | `http` | message heads (`head`), body framing (`body`) and copying (`wire`) |
 | `tunnel` | the relay behind a CONNECT and its idle timeout |
 | `splice`, `halves` | moving bulk data between sockets inside the kernel. Using a connection from both sides at once |
+| `random` | random bytes from the kernel |
 | `dial` | outgoing connections and TLS |
 | `auth` | `queue` (one thread owns the credentials), `breaker`, `password` (password source, rejection mark and proof limit), `krb5` (all calls into libkrb5) |
 

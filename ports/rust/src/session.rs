@@ -8,7 +8,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::AsyncWrite;
 
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -611,7 +610,7 @@ impl Session<'_> {
         if self.config.forwarded {
             head.fields.push(
                 name::FORWARDED,
-                format_args!("for=_{};proto=http", random_hex()),
+                format_args!("for=_{};proto=http", crate::random::hex()),
             );
         }
         if self.config.x_forwarded_for {
@@ -949,15 +948,6 @@ fn local_answer(head: &RequestHead) -> Vec<u8> {
     b"HTTP/1.1 200 OK\r\nAllow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT\r\n\
       Connection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n"
         .to_vec()
-}
-
-/// Eight random lower-case hexadecimal digits.
-pub fn random_hex() -> String {
-    let mut bytes = [0; 4];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .expect("the operating system provides random numbers");
-    format!("{:08x}", u32::from_be_bytes(bytes))
 }
 
 #[cfg(test)]
