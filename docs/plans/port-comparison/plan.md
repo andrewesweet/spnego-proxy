@@ -105,7 +105,7 @@ proxies and equals our own `-idle-timeout`. The client gets a 504.
 - Full access removes the prompts, so these rules replace them. A thread pushes only to its own
   `compete/` branch. Only the Go thread opens PRs to master, and it merges one only when CI and review
   pass. Nobody restarts WSL, touches Bravo's other services or changes system files.
-- Versions are frozen for the whole race: Go 1.27.5, Rust 1.101.0, Blood 0.0.23, and the three models
+- Versions are frozen for the whole race: Go 1.27.5, Rust 1.101.0, Blood 0.0.25, and the three models
   above. `lab check` fails on any other compiler. A forced change is recorded, and the comparison it affects is rerun.
 
 ## Where things run
