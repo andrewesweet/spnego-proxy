@@ -93,3 +93,13 @@ func TestTargetForm(t *testing.T) {
 		t.Error("invalid target comparison")
 	}
 }
+
+func TestTraceKeepsEmptyPath(t *testing.T) {
+	const clean = "TRACE http://example.com?q HTTP/1.1\r\n\r\n"
+	if err := judgeURI("trace", clean, http234TestTraceAnswer(clean), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if judgeURI("trace", clean, http234TestTraceAnswer(strings.Replace(clean, "?", "/?", 1)), nil, nil) == nil {
+		t.Error("accepted an echo that gained a slash")
+	}
+}

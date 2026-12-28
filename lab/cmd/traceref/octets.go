@@ -34,6 +34,9 @@ func init() {
 		"octets-slashes":         "HTTP-19: merges slashes",
 		"octets-empty-query":     "HTTP-19: drops the question mark of an empty query",
 		"octets-wrong-route":     "HTTP-19: sends the unchanged target to the upstream proxy on the direct route",
+		"trace-slash":            "HTTP-13: adds a slash to an empty path where it removes user information from the echo",
+		"trace-slash-query":      "HTTP-13: the same, but for an at sign in the query, where nothing is to be removed",
+		"port-no-host":           "HTTP-16: takes a port without a host for an authority",
 	})
 	maps.Copy(variants, map[string]string{
 		"refuse-fragment": "HTTP-19: refuses a target with #",
@@ -52,6 +55,7 @@ type uri struct {
 	host, rest string // authority, and path with query
 	leak       string // user information that a fault passes on
 	origin     bool
+	info       bool // it came with user information
 }
 
 // parseURI takes the authority as RFC 3986 does and looks at nothing behind it
@@ -62,7 +66,6 @@ func (s *server) parseURI(t, field string) (u uri, ok bool) {
 			return u, false
 		}
 	}
-	info := false
 	switch {
 	case strings.HasPrefix(t, "/"):
 		u = uri{host: field, rest: t, origin: true}
@@ -73,20 +76,19 @@ func (s *server) parseURI(t, field string) (u uri, ok bool) {
 		}
 		u = uri{host: t[7 : 7+end], rest: t[7+end:]}
 		if i := strings.LastIndexByte(u.host, '@'); i >= 0 {
-			info = true
 			if s.fault == "octets-leak-userinfo" && lonePercent.MatchString(u.rest) {
 				u.leak = u.host[:i+1]
 			}
-			u.host = u.host[i+1:]
+			u.host, u.info = u.host[i+1:], true
 		}
 	}
-	if u.host == "" {
+	if u.host == "" || !u.origin && u.host[0] == ':' && s.fault != "port-no-host" {
 		return u, false
 	}
 	hash := strings.Contains(u.rest, "#")
 	switch {
 	case hash && s.variant == "refuse-fragment",
-		s.fault == "octets-refuse-userinfo" && info && lonePercent.MatchString(u.rest),
+		s.fault == "octets-refuse-userinfo" && u.info && lonePercent.MatchString(u.rest),
 		s.fault == "octets-refuse" && (lonePercent.MatchString(u.rest) || encode(u.rest) != u.rest):
 		return u, false
 	}
@@ -199,6 +201,9 @@ func (x *exchange) echo(head string, u uri) {
 	lines := strings.SplitAfter(head, "\r\n")
 	t := x.s.spoil("TRACE", u, true)
 	if !u.origin {
+		if !strings.HasPrefix(t, "/") && (x.s.fault == "trace-slash" && u.info || x.s.fault == "trace-slash-query" && !u.info && strings.Contains(t, "@")) {
+			t = "/" + t
+		}
 		t = "http://" + u.leak + u.host + t
 	}
 	var b strings.Builder
