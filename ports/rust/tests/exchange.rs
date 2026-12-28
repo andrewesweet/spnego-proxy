@@ -215,7 +215,7 @@ async fn a_full_output_buffer_commits_the_head_before_a_bad_chunk_end() {
     // the invalid chunk terminator is already in the same input buffer.
     let reply = format!(
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Pad: {}\r\n\r\n1\r\na!",
-        "x".repeat(16 * 1024)
+        "x".repeat(20 * 1024)
     );
     far.write_all(reply.as_bytes()).await.unwrap();
     let result = post(0, false, near, server).await;

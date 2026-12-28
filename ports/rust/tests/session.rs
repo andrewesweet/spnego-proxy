@@ -1710,3 +1710,68 @@ async fn busy_tunnels_do_not_delay_the_end_of_the_drain() {
         assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
     }
 }
+
+/// Bodies of every size on one client connection, whose server connection ends now and then. The
+/// start of a body may leave together with the head, and must be neither lost nor sent twice.
+#[tokio::test]
+async fn bodies_arrive_whole_on_kept_and_on_new_connections() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let echo = tokio::spawn(async move {
+        loop {
+            let mut wire = Wire::new(listener.accept().await.unwrap().0);
+            for _ in 0..3 {
+                let Ok(head) = wire.read_head_bytes().await else {
+                    break;
+                };
+                let head = parse_head(&head);
+                let length = head
+                    .header("Content-Length")
+                    .map_or(0, |n| n.parse().unwrap());
+                let body = wire.read_exact(length).await.unwrap();
+                let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+                wire.write_all(&[answer.into_bytes(), body].concat())
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let (tokens, _) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(addr, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    for (turn, size) in [
+        0,
+        5,
+        14_000,
+        20_000,
+        300_000,
+        16_384,
+        1 << 20,
+        100,
+        0,
+        70_000,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body: Vec<u8> = (0..size)
+            .map(|i| u8::try_from((i * 7 + turn) % 251).unwrap())
+            .collect();
+        let head = format!(
+            "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\nContent-Length: {size}\r\n\r\n"
+        );
+        // The next request is already there while this one is served.
+        let next = "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        client
+            .write_all(&[head.as_bytes(), &body, next.as_bytes()].concat())
+            .await
+            .unwrap();
+        let answer = timeout(Duration::from_secs(10), read_response(&mut client));
+        assert!(answer.await.unwrap().body == body, "{size} bytes");
+        let answer = timeout(Duration::from_secs(10), read_response(&mut client));
+        assert_eq!(answer.await.unwrap().body, b"");
+        // Lets the end of a server connection arrive.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    echo.abort();
+}
