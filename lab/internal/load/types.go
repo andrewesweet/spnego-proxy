@@ -192,6 +192,7 @@ type Result struct {
 	ProbeStatus         int64          `json:"probe_status"`
 	Success             int64          `json:"success"`
 	Errors              Errors         `json:"errors"`
+	LostTunnels         []LostTunnel   `json:"lost_tunnels,omitempty"` // S2 only
 	WarmupErrors        int64          `json:"warmup_errors"`
 	Missed              int64          `json:"missed"`
 	NotOffered          int64          `json:"not_offered"`
@@ -582,6 +583,26 @@ func dialTCP(ctx context.Context, target string, timeout time.Duration) (net.Con
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+	return conn, nil
+}
+
+// dialWithoutACK completes the handshake with the first data and not with an ACK of
+// its own. If both arrive together and two CPUs handle them, Linux can answer with a
+// reset (torvalds/linux commit 1532ed0d0753, in 6.19, 6.12.63 and 6.6.120, repairs most
+// of it). Then the lab would blame the proxy for its own connection.
+func dialWithoutACK(ctx context.Context, target string, timeout time.Duration) (net.Conn, error) {
+	var failed error
+	d := net.Dialer{Timeout: timeout, Control: func(_, _ string, c syscall.RawConn) error {
+		err := c.Control(func(fd uintptr) {
+			failed = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_QUICKACK, 0)
+		})
+		return errors.Join(err, failed)
+	}}
+	conn, err := d.DialContext(ctx, "tcp", target)
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.(*net.TCPConn).SetNoDelay(true)
 	return conn, nil
 }
 

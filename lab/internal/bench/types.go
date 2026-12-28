@@ -181,6 +181,8 @@ type Row struct {
 	Steps               []StepRow          `json:"steps,omitempty"`
 	Metrics             map[string]float64 `json:"metrics"`
 	Errors              ErrorsJSON         `json:"errors"`
+	Excused             int64              `json:"excused,omitempty"`       // failures that a reset by the kernel explains
+	KernelResets        int                `json:"kernel_resets,omitempty"` // seen on the way to the upstream, harmless ones included
 	Scheduled           int64              `json:"scheduled"`
 	Missed              int64              `json:"missed"`
 	Unfinished          int64              `json:"unfinished"`

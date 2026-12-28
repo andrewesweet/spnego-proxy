@@ -78,3 +78,6 @@ that the idea came from the first list.
   together and two CPUs handle them. A connection from the proxy to its upstream can meet this too. Without
   the separate ACK (`TCP_QUICKACK` set to 0 before `connect`) a test without a proxy had 0 resets in 2.3
   million connections, and 20 in 1.8 million with it. A connection to a client cannot be protected.
+  It is a fault of the kernel. Commit 1532ed0d0753 (`inet: Avoid ehash lookup race in inet_ehash_insert()`)
+  repairs it. The first versions with it are 6.19, 6.12.63 and 6.6.120. The race laptop has 6.6.87.2 and lacks it.
+  Ubuntu's 6.8.0-163 has it, and still reset 37 of 11.1 million connections. So the fix does not end every case.
