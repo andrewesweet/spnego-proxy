@@ -188,7 +188,11 @@ func (s *ClientSession) commitTunnel(req *http.Request, peer net.Conn, reader *h
 	}
 	reader.src.conn = peer
 	_ = peer.SetReadDeadline(time.Time{})
-	t := newTunnel(plainConn(s.conn), peer, s.reqReader, reader, s.cfg.IdleTimeout)
+	// Both readers use the connections that the tunnel has. A cut stops a read
+	// by a deadline there, which a directConn above would take back.
+	client := plainConn(s.conn)
+	s.reqReader.src.conn = client
+	t := newTunnel(client, peer, s.reqReader, reader, s.cfg.IdleTimeout)
 	t.target = req.Host
 	if !direct {
 		t.upstream = s.cfg.Upstream

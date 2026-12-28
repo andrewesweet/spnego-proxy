@@ -46,6 +46,21 @@ func TestTunnelTLS12EndForceInterruptsClientDrain(t *testing.T) {
 	}
 }
 
+// TestCommittedTunnelTLS12EndForce is the same for a tunnel that a session has
+// set up. Its client reader began on the connection that the session used, and
+// a cut sets its deadline on the one below.
+func TestCommittedTunnelTLS12EndForce(t *testing.T) {
+	client, conn, peer, upstream := newTunnelTestConnections(t, "tls12")
+	force, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	conn = newDirectConn(conn)
+	_ = conn.SetReadDeadline(time.Time{})
+	s := &ClientSession{conn: conn, reqReader: newHeadReader(conn), cfg: Config{IdleTimeout: time.Minute, force: force}}
+	req := &http.Request{Method: http.MethodConnect, Host: "example.test:443", ProtoMajor: 1, ProtoMinor: 1}
+	s.commitTunnel(req, peer, newHeadReader(peer), nil, []byte("agreed "), false)
+	expectTLS12EndForce(t, s.tunnel, client, upstream, cancel, "agreed end")
+}
+
 func testTLS12EndForce(t *testing.T, late bool) {
 	client, conn, peer, upstream := newTunnelTestConnections(t, "tls12")
 	if late {
@@ -55,6 +70,11 @@ func testTLS12EndForce(t *testing.T, late bool) {
 	defer cancel()
 	tunnel := newTunnel(conn, peer, bufio.NewReader(conn), bufio.NewReader(peer), time.Minute)
 	tunnel.force = force
+	expectTLS12EndForce(t, tunnel, client, upstream, cancel, "end")
+}
+
+func expectTLS12EndForce(t *testing.T, tunnel *tunnel, client, upstream net.Conn, cancel context.CancelFunc, want string) {
+	t.Helper()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -71,8 +91,8 @@ func testTLS12EndForce(t *testing.T, late bool) {
 		t.Fatal(err)
 	}
 	got, err := io.ReadAll(client)
-	if err != nil || string(got) != "end" {
-		t.Fatalf("client read %q, %v; want end and EOF", got, err)
+	if err != nil || string(got) != want {
+		t.Fatalf("client read %q, %v; want %q and EOF", got, err, want)
 	}
 
 	start := time.Now()
