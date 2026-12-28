@@ -1,5 +1,8 @@
 //! Message heads and bodies, without a proxy around them.
 
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -12,7 +15,9 @@ use spnego_proxy::http::head::{
 use spnego_proxy::http::wire::{
     Coding, CopyError, Gather, Patience, Progress, ReadError, Source, copy_body,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+use spnego_proxy::splice::Socket;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf, duplex};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, sleep};
 
 fn request(fields: &str) -> Bytes {
@@ -514,6 +519,79 @@ async fn copy(
 }
 
 const TRAILERS: Coding = Coding::Chunked { trailers: true };
+
+async fn pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let far = TcpStream::connect(listener.local_addr().unwrap()).await;
+    (far.unwrap(), listener.accept().await.unwrap().0)
+}
+
+/// A socket that counts the bytes that are read from it without `splice`.
+struct Copied(TcpStream, usize);
+
+impl AsyncRead for Copied {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.0).poll_read(cx, buf);
+        self.1 += buf.filled().len() - before;
+        result
+    }
+}
+
+impl Socket for Copied {
+    fn socket(&self) -> Option<&TcpStream> {
+        Some(&self.0)
+    }
+}
+
+/// Clients often send only the start of a body with its head. The rest of a large one never enters
+/// this process, unless it comes in small pieces.
+#[tokio::test]
+async fn the_rest_of_a_large_body_is_spliced_at_once() {
+    const SIZE: usize = 1 << 20;
+    const START: usize = 1000;
+    let body: Vec<u8> = (0..SIZE).map(|i| u8::try_from(i % 251).unwrap()).collect();
+    for (piece, at_once) in [(SIZE, true), (1000, false)] {
+        let ((mut client, near), (mut server, far)) = (pair().await, pair().await);
+        let mut near = Copied(near, 0);
+        let (sent, expected) = (body[START..].to_vec(), body.clone());
+        let sender = tokio::spawn(async move {
+            for piece in sent.chunks(piece) {
+                client.write_all(piece).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            client.write_all(b"next").await.unwrap();
+            client
+        });
+        let receiver = tokio::spawn(async move {
+            let mut got = vec![0; SIZE];
+            server.read_exact(&mut got).await.unwrap();
+            assert!(got == expected);
+        });
+        let mut buf = BytesMut::from(&body[..START]);
+        let mut out = Gather::new(far);
+        let mut source = Source::new(&mut near, &mut buf);
+        let framing = Framing::Length(SIZE as u64);
+        copy_body(&mut source, framing, &mut out, Coding::Identity)
+            .await
+            .unwrap();
+        receiver.await.unwrap();
+        let _client = sender.await.unwrap();
+        if at_once {
+            assert_eq!(near.1, 0);
+        }
+        // What belongs to the next request is left for it.
+        let mut next = [0; 4];
+        let read = buf.len().min(4);
+        next[..read].copy_from_slice(&buf[..read]);
+        near.read_exact(&mut next[read..]).await.unwrap();
+        assert_eq!(&next, b"next");
+    }
+}
 
 #[tokio::test]
 async fn a_malformed_chunk_is_an_error_and_never_an_end() {
