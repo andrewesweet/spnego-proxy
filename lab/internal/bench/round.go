@@ -60,7 +60,7 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return p.render(cmp), nil
+		return p.render(cmp)
 	}
 
 	pair := config.Pair
@@ -89,6 +89,9 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 		if first.revision != p.revision || first.plans[0].Quick != p.plans[0].Quick {
 			return "", fmt.Errorf("profiles differ in revision or quick mode")
 		}
+		if !sameHelpers(first.plans[0], p.plans[0]) {
+			return "", fmt.Errorf("profiles differ in the generator or upstream")
+		}
 		for _, name := range pair {
 			if first.plans[0].Binaries[name] != p.plans[0].Binaries[name] {
 				return "", fmt.Errorf("profiles differ in binary for %s", name)
@@ -98,13 +101,18 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 		if !slices.Contains(names, pair[0]) || !slices.Contains(names, pair[1]) {
 			return "", fmt.Errorf("expected %s/%s, got %v (use -pair candidate/baseline)", pair[0], pair[1], names)
 		}
-		if err := input.add(label, p); err != nil {
+		if err := input.add(label, p, scenarioMetrics); err != nil {
 			return "", err
 		}
 		if label != "" {
 			fmt.Fprintf(&details, "## Profile %s\n\n", strings.TrimSuffix(label, "/"))
 		}
-		details.WriteString(p.render(nil))
+		p.opts.Pairs = [][2]string{pair}
+		text, err := p.render(nil)
+		if err != nil {
+			return "", err
+		}
+		details.WriteString(text)
 	}
 	cmp, err := input.compare([][2]string{pair}, config.Metrics)
 	if err != nil {

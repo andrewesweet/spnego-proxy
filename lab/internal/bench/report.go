@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -35,11 +36,11 @@ func fileHash(path string) string {
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
-func renderReport(opts Options, root, revision string, versions map[string]string, rates map[string]float64, capacities map[string]map[string]float64, trials []CapacityTrial, rows []Row, cmp *stats.Comparison, win windowsReport, failures string) string {
+func renderReport(opts Options, root, revision string, versions map[string]string, rates map[string]float64, capacities map[string]map[string]float64, trials []CapacityTrial, rows []Row, cmp, diagnostics *stats.Comparison, win windowsReport, failures string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# spnego-proxy benchmark report\n\n")
 	fmt.Fprintf(&b, "- Time (UTC): %s\n", nowUTC())
-	fmt.Fprintf(&b, "- Git revision: `%s`\n", revision)
+	fmt.Fprintf(&b, "- Lab revision: `%s`\n", revision)
 	fmt.Fprintf(&b, "- Budget: %d vCPU per proxy; mask A = `%s`, mask B = `%s`; the CPUs of the helpers are in the rows\n", opts.Budget, maskCPUs(opts.Budget, "A"), maskCPUs(opts.Budget, "B"))
 	fmt.Fprintf(&b, "- Blocks: %d; scenarios: %s; contestants: %s\n", opts.Blocks, strings.Join(opts.Scenarios, ", "), strings.Join(contestantNames(opts.Contestants), ", "))
 	if opts.Unlocked {
@@ -194,6 +195,7 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 				b.WriteString("\n")
 			}
 		}
+		renderDiagnostics(&b, sc, diagnostics, rows)
 	}
 
 	b.WriteString(failures)
@@ -296,6 +298,76 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 	}
 	b.WriteString("\n")
 	return b.String()
+}
+
+// renderDiagnostics compares pairs without a verdict.
+func renderDiagnostics(b *strings.Builder, sc string, diagnostics *stats.Comparison, rows []Row) {
+	if diagnostics == nil || len(pairedDiagnostics[sc]) == 0 {
+		return
+	}
+	timed := slices.Contains(pairedDiagnostics[sc], transferSeconds)
+	fmt.Fprintf(b, "### %s paired diagnostics (no winner)\n\n", sc)
+	if timed {
+		fmt.Fprintf(b, "`%s` is the time for the fixed bytes. It is limited by a helper that used %.0f%% or more of its CPUs, and then it is an upper bound for the time of the proxy.\n\n", transferSeconds, helperLimit*100)
+	}
+	b.WriteString("| Metric | Pair (A/B) | Blocks | Median A/B | 95% CI |")
+	if timed {
+		b.WriteString(" Limited |")
+	}
+	b.WriteString("\n|---|---|---:|---:|---|")
+	if timed {
+		b.WriteString("---|")
+	}
+	b.WriteString("\n")
+	for _, res := range diagnostics.Results {
+		metric, ok := strings.CutPrefix(res.Metric, sc+"/")
+		if !ok {
+			continue
+		}
+		if res.Blocks < res.Expected {
+			fmt.Fprintf(b, "| %s | %s/%s | %d of %d | not measured | - |", metric, res.Pair[0], res.Pair[1], res.Blocks, res.Expected)
+		} else {
+			fmt.Fprintf(b, "| %s | %s/%s | %d | %.3f (%+.1f%%) | [%.3f, %.3f] |", metric, res.Pair[0], res.Pair[1], res.Blocks,
+				res.MedianRatio, stats.Percent(res.MedianRatio), res.CILow, res.CIHigh)
+		}
+		if timed {
+			var limits []string
+			for _, name := range res.Pair {
+				if s := limitedBy(sc, name, rows); s != "" {
+					limits = append(limits, name+" "+s)
+				}
+			}
+			fmt.Fprintf(b, " %s |", cmp.Or(strings.Join(limits, "; "), "-"))
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("\n")
+}
+
+// limitedBy says in how many rows of a contestant a helper was too busy for the
+// figures to be the proxy's.
+func limitedBy(sc, name string, rows []Row) string {
+	n, generator, upstream := 0, 0, 0
+	for _, row := range rows {
+		if row.Scenario != sc || row.Contestant != name || !row.Valid || row.Discarded {
+			continue
+		}
+		n++
+		if row.GenCPUShare >= helperLimit {
+			generator++
+		}
+		if row.UpstreamShare >= helperLimit {
+			upstream++
+		}
+	}
+	var parts []string
+	if generator > 0 {
+		parts = append(parts, fmt.Sprintf("limited by the generator in %d of %d rows", generator, n))
+	}
+	if upstream > 0 {
+		parts = append(parts, fmt.Sprintf("limited by the upstream in %d of %d rows", upstream, n))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // renderShares shows whether the proxy or a helper set the pace of a bulk run.

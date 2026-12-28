@@ -23,6 +23,7 @@ type sessionPlan struct {
 	Quick       bool              `json:"quick"`
 	Workload    string            `json:"workload_sha256"`
 	Binaries    map[string]string `json:"binary_sha256"`
+	Helpers     map[string]string `json:"helper_sha256"` // none in older sessions
 	Seed        int64             `json:"order_seed"`
 	Blocks      int               `json:"blocks"`
 	Scenarios   []string          `json:"scenarios"`
@@ -36,7 +37,7 @@ func writePlan(opts Options) error {
 		return err
 	}
 	plan := sessionPlan{Blocks: opts.Blocks, Scenarios: opts.Scenarios, Contestants: contestantNames(opts.Contestants),
-		RTT: opts.RTT, Quick: opts.Quick, Seed: opts.OrderSeed, Workload: fmt.Sprintf("%x", sha256.Sum256(shape)), Binaries: map[string]string{}}
+		RTT: opts.RTT, Quick: opts.Quick, Seed: opts.OrderSeed, Workload: fmt.Sprintf("%x", sha256.Sum256(shape)), Binaries: map[string]string{}, Helpers: map[string]string{}}
 	for _, c := range opts.Contestants {
 		hash := fileHash(c.Bin)
 		if hash == "unreadable" {
@@ -44,11 +45,25 @@ func writePlan(opts Options) error {
 		}
 		plan.Binaries[c.Name] = hash
 	}
+	// They come from the checkout of the run, which need not be the one of this program.
+	for name, path := range map[string]string{"loadgen": opts.LoadgenBin, "upstreamd": opts.UpstreamdBin} {
+		if path == "" {
+			continue
+		}
+		if plan.Helpers[name] = fileHash(path); plan.Helpers[name] == "unreadable" {
+			return fmt.Errorf("cannot fingerprint %s", name)
+		}
+	}
 	data, err := json.Marshal(plan)
 	if err != nil {
 		return err
 	}
 	return os.WriteFile(filepath.Join(opts.WorkDir, "plan.json"), append(data, '\n'), 0644)
+}
+
+// sameHelpers compares the generator and the upstream of two sessions, as far as both name them.
+func sameHelpers(a, b sessionPlan) bool {
+	return len(a.Helpers) == 0 || len(b.Helpers) == 0 || maps.Equal(a.Helpers, b.Helpers)
 }
 
 // Older sessions have only rows. An explicit count also detects a missing
@@ -132,6 +147,11 @@ func readPool(dirs []string, config ReportOptions) (*pool, error) {
 			if plan.RTT != first.RTT || plan.Quick != first.Quick || plan.Workload != first.Workload || !maps.Equal(plan.Binaries, first.Binaries) {
 				return nil, fmt.Errorf("%s: session differs in delay, quick mode, workload or binaries", dir)
 			}
+			for _, prior := range p.plans {
+				if !sameHelpers(plan, prior) {
+					return nil, fmt.Errorf("%s: session has another generator or upstream", dir)
+				}
+			}
 		}
 		if legacy {
 			note += " Legacy results lack delay, workload and binary checks."
@@ -203,14 +223,18 @@ func readPool(dirs []string, config ReportOptions) (*pool, error) {
 	return p, nil
 }
 
-func (p *pool) render(cmp *stats.Comparison) string {
+func (p *pool) render(cmp *stats.Comparison) (string, error) {
+	diagnostics, err := p.compareDiagnostics()
+	if err != nil {
+		return "", err
+	}
 	win := windowsReport{Note: "sampled in each session, see the rows"}
 	for _, c := range p.opts.Contestants {
 		if hash := p.plans[0].Binaries[c.Name]; hash != "" {
 			p.sessions = append(p.sessions, fmt.Sprintf("Binary of %s has SHA-256 `%s`.", c.Name, hash))
 		}
 	}
-	return strings.Join(p.sessions, "\n\n") + "\n\n" + renderReport(p.opts, "", p.revision, p.versions, p.rates, nil, nil, p.rows, cmp, win, p.renderFailures())
+	return strings.Join(p.sessions, "\n\n") + "\n\n" + renderReport(p.opts, "", p.revision, p.versions, p.rates, nil, nil, p.rows, cmp, diagnostics, win, p.renderFailures()), nil
 }
 
 func readRows(path string) (rows []Row, err error) {
@@ -245,6 +269,10 @@ func readRows(path string) (rows []Row, err error) {
 				row.Metrics[key] = *v
 			}
 		}
+		// Older rows have the time only as a field.
+		if _, ok := row.Metrics[transferSeconds]; !ok && row.Scenario == "S4" && row.WallSeconds > 0 {
+			row.Metrics[transferSeconds] = row.WallSeconds
+		}
 		rows = append(rows, row)
 	}
 	if err := sc.Err(); err != nil {
@@ -278,8 +306,20 @@ func (p *pool) blockIDs(scenario string) []string {
 
 func (p *pool) compare() (*stats.Comparison, error) {
 	input := comparisonInput{}
-	if err := input.add("", p); err != nil {
+	if err := input.add("", p, scenarioMetrics); err != nil {
 		return nil, err
+	}
+	return input.compare(p.opts.Pairs, nil)
+}
+
+// compareDiagnostics is apart from compare, so that no claim shares its correction with them.
+func (p *pool) compareDiagnostics() (*stats.Comparison, error) {
+	input := comparisonInput{}
+	if err := input.add("", p, pairedDiagnostics); err != nil {
+		return nil, err
+	}
+	if len(input.options.Plan) == 0 {
+		return nil, nil
 	}
 	return input.compare(p.opts.Pairs, nil)
 }
@@ -291,7 +331,7 @@ type comparisonInput struct {
 	options stats.Options
 }
 
-func (in *comparisonInput) add(prefix string, p *pool) error {
+func (in *comparisonInput) add(prefix string, p *pool, compared map[string][]string) error {
 	o := &in.options
 	if o.Plan == nil {
 		o.Plan = map[string][]string{}
@@ -300,7 +340,7 @@ func (in *comparisonInput) add(prefix string, p *pool) error {
 	}
 	for _, sc := range p.opts.Scenarios {
 		ids := p.blockIDs(sc)
-		for _, metric := range scenarioMetrics[sc] {
+		for _, metric := range compared[sc] {
 			key := prefix + sc + "/" + metric
 			o.Plan[key] = ids
 			o.Margins[key] = metricMargin(metric)
@@ -333,7 +373,7 @@ func (in *comparisonInput) add(prefix string, p *pool) error {
 			continue
 		}
 		metrics := map[string]float64{}
-		for _, metric := range scenarioMetrics[row.Scenario] {
+		for _, metric := range compared[row.Scenario] {
 			if v, ok := row.Metrics[metric]; ok {
 				metrics[prefix+row.Scenario+"/"+metric] = v
 			}

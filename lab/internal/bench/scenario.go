@@ -379,6 +379,7 @@ func (r *runner) runS4(ctx context.Context, c Contestant, budget int, mask strin
 		row.Metrics["cpu_sec_per_gib"] = row.ProxyCPU / gib
 		row.Metrics["lab_cpu_sec_per_gib"] = row.LabCPU / gib
 		if row.WallSeconds > 0 {
+			row.Metrics[transferSeconds] = row.WallSeconds
 			row.Metrics["gib_per_s"] = gib / row.WallSeconds
 			dropIfHelperLimited(&row, "gib_per_s")
 		}

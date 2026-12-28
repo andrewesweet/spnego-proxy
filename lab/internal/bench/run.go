@@ -21,6 +21,8 @@ import (
 // scenarioMetrics are the metrics a contestant can win. Rows carry more, such
 // as memory per tunnel (preallocation hides it), CPU for the whole guest, and
 // probe latency and shutdown time, which have too few samples for a claim; throughput at a fixed rate is a tie by construction.
+// Memory is judged by the control group. PSS falls when pages of the program
+// file move to the page cache, and that frees nothing.
 var scenarioMetrics = map[string][]string{
 	"S1":      {"cpu_per_1k", "p50_ms", "p99_ms"},
 	"S1max":   {"throughput_rps"},
@@ -28,7 +30,7 @@ var scenarioMetrics = map[string][]string{
 	"S2":      {"cpu_ms_per_tunnel", "p50_ms", "p99_ms"},
 	"S3":      {"download_cpu_sec_per_gib", "upload_cpu_sec_per_gib"},
 	"S4":      {"cpu_sec_per_gib", "gib_per_s"},
-	"S5":      {"idle_pss_mib", "active_pss_mib", "idle_cgroup_mib", "active_cgroup_mib"},
+	"S5":      {"idle_cgroup_mib", "active_cgroup_mib"},
 	"S5burst": {"last_open_ms", "open_p99_ms", "listen_overflows"},
 	"S6":      {"p99_ms"},
 	"S7":      {"goodput_2x_share", "recovery_ms"},
@@ -56,12 +58,23 @@ var diagnosticMetrics = map[string][]string{
 	"S1":      {"lab_cpu_per_1k"},
 	"S2":      {"lab_cpu_ms_per_tunnel"},
 	"S3":      {"download_gib_per_s", "upload_gib_per_s", "download_lab_cpu_sec_per_gib", "upload_lab_cpu_sec_per_gib"},
-	"S4":      {"lab_cpu_sec_per_gib"},
-	"S5":      {"baseline_pss_mib", "idle_rss_mib", "active_rss_mib", "after_pss_mib", "pss_bytes_per_tunnel", "cgroup_bytes_per_tunnel", "threads", "echo_p50_ms", "echo_p99_ms"},
+	"S4":      {transferSeconds, "lab_cpu_sec_per_gib"},
+	"S5":      {"idle_pss_mib", "active_pss_mib", "baseline_pss_mib", "idle_rss_mib", "active_rss_mib", "after_pss_mib", "pss_bytes_per_tunnel", "cgroup_bytes_per_tunnel", "threads", "echo_p50_ms", "echo_p99_ms"},
 	"S5burst": {"open_p50_ms"},
 	"S6":      {"proxy_peak_mib"},
 	"S7":      {"goodput_2x", "p99_2x_ms", "goodput_0.5x_rps", "never_recovered"},
 	"S8":      {"shutdown_idle_ms", "shutdown_loaded_ms"},
+}
+
+// transferSeconds is the time S4 takes for its fixed bytes. A busy helper can
+// only add to it, so it stays in the row as an upper bound for the proxy.
+const transferSeconds = "transfer_s"
+
+// pairedDiagnostics are the diagnosticMetrics that the report also compares in
+// pairs. They are no claims and stay out of the correction for the claims.
+var pairedDiagnostics = map[string][]string{
+	"S4": {transferSeconds},
+	"S5": {"idle_pss_mib", "active_pss_mib", "echo_p50_ms"},
 }
 
 // ClaimCount is how many metrics the scenarios can win between them.
@@ -450,14 +463,17 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	if r.win != nil {
 		winInfo.SamplerCPU, winInfo.SamplerWall = r.win.totalCPU()
 	}
-	var comparison *stats.Comparison
+	var comparison, diagnostics *stats.Comparison
 	all := &pool{rows: allRows, opts: opts}
 	if !opts.Unlocked {
 		if comparison, err = all.compare(); err != nil {
 			return nil, err
 		}
+		if diagnostics, err = all.compareDiagnostics(); err != nil {
+			return nil, err
+		}
 	}
-	md := renderReport(opts, root, revision, versions, rates, capacities, allTrials, allRows, comparison, winInfo, all.renderFailures())
+	md := renderReport(opts, root, revision, versions, rates, capacities, allTrials, allRows, comparison, diagnostics, winInfo, all.renderFailures())
 	if err := os.WriteFile(reportPath, []byte(md), 0o644); err != nil {
 		return nil, err
 	}
