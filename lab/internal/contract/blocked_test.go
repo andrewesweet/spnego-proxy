@@ -130,3 +130,49 @@ func TestPassedCountsOnce(t *testing.T) {
 		}
 	}
 }
+
+// TestQueuedForTheProxy has a flood that nobody reads. All of it is in the
+// kernel then, whatever its buffers can hold, and nothing in the proxy.
+func TestQueuedForTheProxy(t *testing.T) {
+	for _, size := range []int{0, 32 << 10, 2 << 20} {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		dialled, err := net.Dial("tcp4", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dialled.Close()
+		accepted, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer accepted.Close()
+		for _, giver := range []*tunnelEnd{{conn: dialled}, {conn: accepted, accepted: true}} {
+			proxy := accepted
+			if giver.conn == accepted {
+				proxy = dialled
+			}
+			if size > 0 {
+				_ = proxy.(*net.TCPConn).SetReadBuffer(size)
+			}
+			var given int64
+			for err == nil {
+				_ = giver.conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+				var n int
+				n, err = giver.conn.Write(make([]byte, 64<<10))
+				given += int64(n)
+			}
+			err = nil
+			const taken = 10_000
+			if _, err := io.CopyN(io.Discard, proxy, taken); err != nil {
+				t.Fatal(err)
+			}
+			if queued, err := queuedFor(giver); err != nil || queued != given-taken {
+				t.Errorf("buffer %d, accepted=%t: %d bytes in the kernel, want %d, %v", size, giver.accepted, queued, given-taken, err)
+			}
+		}
+	}
+}
