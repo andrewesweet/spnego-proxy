@@ -310,7 +310,11 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 		GCPercent:      -1,
 	}
 	r.opts.Workload.apply(&cfg)
-	m, err := r.measure(ctx, c, opts.Budget, mask, measureOpts{cfg: cfg, warmup: 20, steps: cfg.S7Steps()})
+	m, err := r.measure(ctx, c, opts.Budget, mask, measureOpts{
+		cfg: cfg, warmup: 20, steps: cfg.S7Steps(),
+		// The probe needs a place beside the 512 connections, which fill the default limit.
+		extraArgs: []string{"-max-conns", "1024"},
+	})
 	if m == nil || m.gen == nil {
 		if err != nil {
 			invalidate(&row, "measure: "+err.Error())
@@ -367,6 +371,7 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 			GoodputRPS:      st.GoodputRPS,
 			P99Ms:           st.Latency.P99Ms,
 			P50Ms:           st.Latency.P50Ms,
+			AtEnd:           st.AtEnd,
 			Errors:          errsJSON(st.Errors),
 		}
 		var cpu stepCPU

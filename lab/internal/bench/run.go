@@ -47,7 +47,9 @@ var scenarioMetrics = map[string][]string{
 // with the time limit, and with a delay it can excuse a reset by the kernel.
 //
 // Version 2 of S7 drops the figures of a step in which the generator was too busy.
-var scenarioVersions = map[string]int{"S2": 2, "S3": 2, "S4": 2, "S7": 2}
+// Version 3 has one queue for the arrivals that wait, without a goroutine for each.
+// Its proxy has room for the connection of the probe beside the 512 of the load.
+var scenarioVersions = map[string]int{"S2": 2, "S3": 2, "S4": 2, "S7": 3}
 
 // diagnosticMetrics are shown beside scenarioMetrics and never win.
 var diagnosticMetrics = map[string][]string{

@@ -119,8 +119,9 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
 - With `-rtt`, S2 can excuse a [reset by the kernel](#resets-by-the-kernel).
 - S1 and S2 record gaps over 100 ms without a completed request, and S4 records gaps over 100 ms without any byte moved; every row carries `stalls_over_100ms`.
 - S7 steps open-loop S1 load through 0.5x, 1x, 1.5x and 2x the rate at which the
-  contestant itself saturates, then back to 0.5x. `-rate-s1` does not change that rate. Arrivals use up to 512 connections; one that finds no free
-  connection within 50 ms is counted as not_offered and dropped by the generator. Each step
+  contestant itself saturates, then back to 0.5x. `-rate-s1` does not change that rate. Arrivals use up to
+  512 connections. While none is free they wait in one queue, and the oldest goes first. An arrival that is
+  still there 50 ms after its scheduled time is dropped and counted as `not_offered` in its own step. Each step
   reports correct answers per second, refused, failed and not offered. Body hashes and the
   upstream count are checked and a mismatch invalidates the row. A separate probe client on its
   own connection sends 50 requests per second through the whole run. Recovery is the time from
@@ -128,11 +129,16 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   resolution. A proxy that never recovers scores the whole phase and is counted under
   `never_recovered`. Overload errors and late requests are data, not invalid reasons. A generator
   or upstream above 70 % busy over the whole run invalidates the row.
-- S7 is at version 2. It records the CPU of proxy, generator and upstream in each step. A step in which the
+- S7 is at version 3. It records the CPU of proxy, generator and upstream in each step. A step in which the
   generator used more than 70 % of its CPUs is NOT MEASURED, and so is one whose counters could not be read.
   The row then has no figures of that step. It has `goodput_2x_share` only if every step was measured.
   Recovery stays, because the probe client measures it. The generator's scheduler spins on one core at more
-  than about 500 requests per second. With two CPUs for the generator that is 50 % before any work. Rows of version 1 cannot be pooled with it.
+  than about 500 requests per second. With two CPUs for the generator that is 50 % before any work. Until
+  version 2 each arrival that waited had a goroutine and a timer, which could leave the proxy idle in the
+  overload. The proxy runs with `-max-conns 1024`. The default of 512 left no place for one of the 513
+  connections, and it was refused every 3 s. Rows of versions 1 and 2 cannot be pooled with it.
+- `at_end` of an S7 step says where its arrivals are at that moment: sent and unanswered, answered but not yet
+  read by the generator, not yet sent, or waiting for a connection. The report shows it for the 2x step of each row.
 
 `-workload FILE` reshapes the scenarios: connections, body sizes, tunnels and extra request headers,
 as in `internal/bench/workload.go`. The orchestrator keeps variants outside the repository for the

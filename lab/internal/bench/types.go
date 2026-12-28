@@ -6,8 +6,10 @@
 package bench
 
 import (
-	"github.com/andrewesweet/spnego-proxy/lab/internal/stats"
 	"time"
+
+	"github.com/andrewesweet/spnego-proxy/lab/internal/load"
+	"github.com/andrewesweet/spnego-proxy/lab/internal/stats"
 )
 
 // Contestant is one runnable proxy binary. The command-line lab builds
@@ -136,26 +138,27 @@ func errorsFromCounts(c, st, to, re, sh, bh int64) ErrorsJSON {
 
 // StepRow is one S7 phase in a row.
 type StepRow struct {
-	Name            string     `json:"name"`
-	Multiplier      float64    `json:"multiplier"`
-	Rate            float64    `json:"rate"`
-	DurationSeconds float64    `json:"duration_seconds"`
-	Scheduled       int64      `json:"scheduled"`
-	Started         int64      `json:"started"`
-	Sent            int64      `json:"sent"`
-	Success         int64      `json:"success"`
-	Missed          int64      `json:"missed"`
-	NotOffered      int64      `json:"not_offered"`
-	Refused         int64      `json:"refused"`
-	Failed          int64      `json:"failed"`
-	GoodputRPS      float64    `json:"goodput_rps"`
-	P99Ms           float64    `json:"p99_ms"`
-	P50Ms           float64    `json:"p50_ms"`
-	Errors          ErrorsJSON `json:"errors"`
-	GenCPUShare     float64    `json:"generator_cpu_share"`    // of the CPUs that the generator may use
-	ProxyCPUShare   float64    `json:"proxy_cpu_share"`        // of the budget
-	UpstreamShare   float64    `json:"upstream_cpu_share"`     // of the CPUs that the upstream may use
-	NotMeasured     string     `json:"not_measured,omitempty"` // why the step says nothing about the proxy
+	Name            string       `json:"name"`
+	Multiplier      float64      `json:"multiplier"`
+	Rate            float64      `json:"rate"`
+	DurationSeconds float64      `json:"duration_seconds"`
+	Scheduled       int64        `json:"scheduled"`
+	Started         int64        `json:"started"`
+	Sent            int64        `json:"sent"`
+	Success         int64        `json:"success"`
+	Missed          int64        `json:"missed"`
+	NotOffered      int64        `json:"not_offered"`
+	Refused         int64        `json:"refused"`
+	Failed          int64        `json:"failed"`
+	GoodputRPS      float64      `json:"goodput_rps"`
+	P99Ms           float64      `json:"p99_ms"`
+	P50Ms           float64      `json:"p50_ms"`
+	Errors          ErrorsJSON   `json:"errors"`
+	AtEnd           load.S7Where `json:"at_end"`
+	GenCPUShare     float64      `json:"generator_cpu_share"`    // of the CPUs that the generator may use
+	ProxyCPUShare   float64      `json:"proxy_cpu_share"`        // of the budget
+	UpstreamShare   float64      `json:"upstream_cpu_share"`     // of the CPUs that the upstream may use
+	NotMeasured     string       `json:"not_measured,omitempty"` // why the step says nothing about the proxy
 }
 
 // Row is one measurement row, written as a JSON line to rows.jsonl.
