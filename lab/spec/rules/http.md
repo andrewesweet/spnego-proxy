@@ -472,6 +472,10 @@ The rules for Expect: 100-continue are unchanged.
 **Freedom:** When to relay an early non-error response if both bodies
 complete. If the stop cuts a TLS record on its way to the server, the proxy
 may finish that record before it ends sending, or end only the transport.
+The pause belongs to an upload that the proxy itself stops after a 4xx or 5xx.
+If the client ends its own side in the middle of the upload while an answer
+with a Content-Length or chunked coding is on its way, whatever its status,
+the proxy may pass that end on at once or wait.
 **Broken by:** Waiting for the entire upload before reading a 413. Ending
 sending to the server together with the upload. Never ending it while the
 server waits for that. Ending it in an answer without a declared length.
