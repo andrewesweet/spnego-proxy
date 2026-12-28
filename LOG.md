@@ -392,3 +392,7 @@ The fifth was a build.
 
 All these came from own replacements for parts of `net` and `context`. Their
 tests had checked the parts alone, and not a busy loop or a session's reader.
+
+On the repaired code, conform passed all 243 wire rules. Native had 0 failed and
+0 without a check. The tunnel area accepted seed 322706381 and the breaker area
+seed 385795289, both with `-known none`. `check` passed.
