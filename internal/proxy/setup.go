@@ -188,7 +188,7 @@ func (s *ClientSession) commitTunnel(req *http.Request, peer net.Conn, reader *h
 	}
 	reader.src.conn = peer
 	_ = peer.SetReadDeadline(time.Time{})
-	t := newTunnel(s.conn, peer, s.reqReader, reader, s.cfg.IdleTimeout)
+	t := newTunnel(plainConn(s.conn), peer, s.reqReader, reader, s.cfg.IdleTimeout)
 	t.target = req.Host
 	if !direct {
 		t.upstream = s.cfg.Upstream

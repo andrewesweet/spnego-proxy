@@ -176,7 +176,8 @@ func spliceBody(dst, src net.Conn, n int64, timeout time.Duration) (int64, error
 	if n < spliceWorthwhile {
 		return n, nil
 	}
-	dstTCP, ok1 := dst.(*net.TCPConn)
+	src = plainConn(src)
+	dstTCP, ok1 := plainConn(dst).(*net.TCPConn)
 	srcTCP, ok2 := src.(*net.TCPConn)
 	if !ok1 || !ok2 {
 		return n, nil

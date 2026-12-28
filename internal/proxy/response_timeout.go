@@ -27,6 +27,7 @@ type responseConn struct {
 	net.Conn
 	timeout time.Duration // 0 or less means no limit
 	expired bool          // used by the reading goroutine only
+	asked   time.Time     // when sendIfSilent began to wait; also only for that goroutine
 
 	// beforeWait, if not nil, runs before each read of the socket. Like
 	// expired, it belongs to the reading goroutine.
@@ -55,6 +56,9 @@ func (c *responseConn) Read(b []byte) (int, error) {
 		return c.Conn.Read(b)
 	}
 	start := time.Now()
+	if !c.asked.IsZero() {
+		start, c.asked = c.asked, time.Time{} // sendIfSilent has waited since then
+	}
 	for {
 		deadline := c.waitingSince(start).Add(c.timeout)
 		if !time.Now().Before(deadline) {
@@ -72,6 +76,16 @@ func (c *responseConn) Read(b []byte) (int, error) {
 			return n, err
 		}
 	}
+}
+
+// sendIfSilent is directConn.sendIfSilent under the limit for a read. The first
+// Read after it finds the answer or meets the limit again.
+func (c *responseConn) sendIfSilent(p []byte) (sent bool, err error) {
+	if c.timeout > 0 {
+		c.asked = time.Now()
+		_ = c.SetReadDeadline(c.asked.Add(c.timeout))
+	}
+	return c.Conn.(*directConn).sendIfSilent(p)
 }
 
 // ReadFrom lets a request body reach the server as it arrives. net/http holds

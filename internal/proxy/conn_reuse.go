@@ -34,7 +34,7 @@ func checkReusable(conn net.Conn, reader interface{ Buffered() int }) error {
 		}
 		conn = tc.transport.Conn
 	}
-	return checkSocketSilent(conn)
+	return checkSocketSilent(plainConn(conn))
 }
 
 // readUntil returns nil when a read on conn gets nothing before deadline. The
