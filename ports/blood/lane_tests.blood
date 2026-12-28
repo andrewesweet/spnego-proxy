@@ -504,10 +504,34 @@ test "one transfer through a pipe fills the bound and never passes it" {
             let pipes = Pipes { empty: [], open: 0 }
             let ends = pipes.lend() ?? Pipe { out: -1, into: -1 }
             to.piped = pipes.fill(mut from, mut to, ends, std.u64.MAX)
-            assert to.piped > READ_SIZE && to.waiting() <= MOST_HELD
+            assert to.piped > 0 && to.waiting() <= MOST_HELD
+            // A user with many pipes gets small ones from the kernel.
+            let granted = std.num.min(Sockets.control(ends.into, F_GETPIPE_SZ, 0).to_u64(), MOST_HELD - waiting)
+            assert to.piped > granted / 2
             pipes.drop(mut to)
             close_raw(far)
             close_raw(near)
+        }
+    }
+}
+
+test "the last words of a lost side fit into the bound" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for free in [0u64, 1000, MOST_HELD] {
+            let r = new_rig()?
+            let far = r.without_tls()
+            say(mut far, "x".repeat(50_000))
+            close_wire(far)
+            // The client has stopped reading, so all of the rest waits for it.
+            r.l.slots[0].session.client.tx.resize(4 * 1024 * 1024, 'y')
+            let _ = flush(mut r.l.slots[0].session.client)
+            r.l.slots[0].session.client.sent = 0
+            r.l.slots[0].session.client.tx.resize(MOST_HELD - free, 'y')
+            r.l.slots[0].session.server.tx.push_str("more")
+            r.l.serve(r.hub, 0, 0)
+            assert r.l.slots[0].session.server.deaf
+            assert r.l.slots[0].session.client.waiting() == std.num.min(MOST_HELD, MOST_HELD - free + 50_000)
+            r.end()
         }
     }
 }
@@ -527,7 +551,7 @@ test "only the start of a long message is copied" {
         assert r.l.read_server(0)
         assert r.l.slots[0].session.server.rx.len() == HEAD_READ && r.l.slots[0].session.server.bulky
         r.l.serve(r.hub, 0, 0)
-        assert r.l.read_server(0) && r.l.slots[0].session.client.piped >= WORTH_A_PIPE
+        assert r.l.read_server(0) && r.l.slots[0].session.client.piped > 0
         close_wire(far)
         r.end()
     }

@@ -48,6 +48,7 @@ const TCP_KEEPINTVL: i32 = 5
 /// O_NONBLOCK with O_CLOEXEC.
 const PIPE_FLAGS: i32 = 0o4000 | 0o2000000
 const F_SETPIPE_SZ: i32 = 1031
+const F_GETPIPE_SZ: i32 = 1032
 /// SPLICE_F_MOVE with SPLICE_F_NONBLOCK.
 const SPLICE_FLAGS: u32 = 3
 /// MSG_PEEK with MSG_DONTWAIT.
@@ -866,8 +867,14 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         let before_up = l.slots[i].session.server.passed
         let before_down = l.slots[i].session.client.passed
         let up = flush(mut l.slots[i].session.server)
-        if up { l.slots[i].session.server_deaf() }
+        if up && l.slots[i].session.server.deaf {
+            l.slots[i].session.server.last_words(l.slots[i].session.client.waiting())
+            l.slots[i].session.server_deaf()
+        }
         let down = flush(mut l.slots[i].session.client)
+        if down && l.slots[i].session.client.deaf {
+            l.slots[i].session.client.last_words(l.slots[i].session.server.waiting())
+        }
         // Writing the agreement advances both clocks. A FIN alone does not.
         // Only the payload count in close excludes the agreement.
         let moved = if l.slots[i].session.phase is .Tunnel {
@@ -1332,7 +1339,7 @@ fn flush(mut w: Wire) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
         let n = std.sys.Net.send_from(f, w.tx, w.sent) catch {
             std.sys.IoError { kind, .. } => {
                 if !(kind is .WouldBlock) {
-                    w.give_up(f)
+                    w.give_up()
                     moved = true
                 }
                 break
@@ -1343,7 +1350,7 @@ fn flush(mut w: Wire) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
         moved = true
     }
     w.forget_sent()
-    if w.piped > 0 && w.tx.is_empty() && drain_pipe(mut w, f) { moved = true }
+    if w.piped > 0 && w.tx.is_empty() && drain_pipe(mut w) { moved = true }
     if w.finish && !w.fin && !w.broken && w.waiting() == 0 {
         std.sys.Net.shutdown_write(f) ?? ()
         w.fin = true
@@ -1353,11 +1360,20 @@ fn flush(mut w: Wire) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
     moved
 }
 
-/// Writing has failed. The peer may have answered before it stopped reading.
-fn Wire.give_up(mut w: Wire, f: std.os.Fd) needs { std.sys.Net } {
-    let _ = std.sys.Net.recv_upto(f, mut w.rx, READ_SIZE) ?? 0
+/// Writing has failed for good. What the peer has sent may still count.
+fn Wire.give_up(mut w: Wire) {
     w.lose()
     w.deaf = true
+}
+
+/// Reads what the peer said before it stopped reading. `ahead` bytes wait to go
+/// the same way, and all of them together stay within the bound.
+fn Wire.last_words(mut w: Wire, ahead: u64) needs { std.sys.Net } {
+    let held = ahead + w.rx.len()
+    if !w.deaf || w.tls != 0 || held >= MOST_HELD { return }
+    let f = std.os.from_raw(w.fd)
+    let _ = std.sys.Net.recv_upto(f, mut w.rx, std.num.min(READ_SIZE, MOST_HELD - held)) ?? 0
+    let _ = std.os.into_raw(move f)
 }
 
 /// Takes the bytes that the socket did not accept out of the pipe again.
@@ -1382,14 +1398,14 @@ fn unpipe(mut w: Wire) -> bool needs { Sockets } {
 
 /// Sends what the pipe holds, as far as the socket takes it. Answers whether
 /// anything changed.
-fn drain_pipe(mut w: Wire, f: std.os.Fd) -> bool needs { std.sys.Net, Sockets } {
+fn drain_pipe(mut w: Wire) -> bool needs { Sockets } {
     let .Some(ends) = w.pipe else { return false }
     let moved = false
     while w.piped > 0 {
         let n = Sockets.splice(ends.out, 0, w.fd, 0, w.piped, SPLICE_FLAGS) catch {
             std.os.Errno { code } => {
                 if code != EAGAIN {
-                    w.give_up(f)
+                    w.give_up()
                     moved = true
                 }
                 break
