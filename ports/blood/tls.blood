@@ -27,6 +27,7 @@ pub shareable extern service OpenSsl {
     fn write(ssl: u64, buf: [u8]) -> i32 = "SSL_write";
     fn shutdown(ssl: u64) -> i32 = "SSL_shutdown";
     fn has_pending(ssl: u64) -> i32 = "SSL_has_pending";
+    fn read_state(ssl: u64) -> std.ffi.CStr = "SSL_rstate_string";
     fn error_of(ssl: u64, rc: i32) -> i32 = "SSL_get_error";
     fn verify_result(ssl: u64) -> i64 = "SSL_get_verify_result";
     fn read_bio(ssl: u64) -> u64 = "SSL_get_rbio";
@@ -176,8 +177,9 @@ fn Wire.shake(mut w: Wire, verify: bool) -> bool needs { OpenSsl } fails { TlsEr
     fail TlsError { text: if verdict == 0 { text } else { "$text (verify result $verdict)" } }
 }
 
-/// Reads what has arrived, up to `READ_SIZE`. Answers whether any bytes came in
-/// from the network, even when they do not complete a record.
+/// Reads what has arrived, up to `READ_SIZE`. Answers whether data came in, or
+/// octets of a record that is not complete yet. A record without data, such as a
+/// session ticket, a key update or the end, is no progress of a tunnel.
 fn Wire.read_tls(mut w: Wire) -> bool needs { OpenSsl } {
     let bio = OpenSsl.read_bio(w.tls)
     let before = OpenSsl.bytes_read(bio)
@@ -205,7 +207,14 @@ fn Wire.read_tls(mut w: Wire) -> bool needs { OpenSsl } {
         }
         break
     }
-    OpenSsl.bytes_read(bio) != before && (!w.eof || !w.rx.is_empty())
+    if w.rx.len() > start { return true }
+    OpenSsl.bytes_read(bio) != before && !w.eof && !w.broken && in_record(w.tls)
+}
+
+/// Whether a part of a record has arrived. Right after its header OpenSSL holds
+/// no octets, and only its state tells.
+fn in_record(tls: u64) -> bool needs { OpenSsl } {
+    OpenSsl.has_pending(tls) != 0 || (OpenSsl.read_state(tls).to_str() ?? "") == "RB"
 }
 
 /// Writes what the connection takes, then close_notify when the stream is to

@@ -1331,6 +1331,9 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
         } else if l.slots[i].session.still_sending(now) {
             l.arm(hub, i)
             continue
+        } else if l.hears(i, now) {
+            l.serve(hub, i, now)
+            continue
         } else if !l.slots[i].session.hang_up(hub.config, now) {
             let need = l.slots[i].session.expire(now)
             l.meet(hub, i, move need, now)
@@ -1338,6 +1341,16 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
         }
         l.serve(hub, i, now)
     }
+}
+
+/// Looks for bytes of a tunnel that came before its idle limit and whose event
+/// this loop has not seen, because it was busy. A blocked side ends it all the same.
+fn Lane.hears(mut l: Lane, i: u64, now: u64) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
+    if !(l.slots[i].session.phase is .Tunnel) || l.slots[i].session.is_stuck() { return false }
+    let up = l.slots[i].session.reads_client() && l.read_client(i)
+    let down = l.slots[i].session.reads_server() && l.read_server(i)
+    if up || down { l.slots[i].session.progress(now) }
+    up || down
 }
 
 /// Reads once. Answers whether any bytes arrived.

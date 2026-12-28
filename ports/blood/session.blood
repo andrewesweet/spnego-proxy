@@ -451,6 +451,9 @@ fn Session.quiet_since(s: Session) -> u64 {
     since
 }
 
+/// Whether a side has taken nothing for longer than the tunnel was silent.
+pub fn Session.is_stuck(s: Session) -> bool { s.quiet_since() < s.mark }
+
 /// Whether the limit for setting a tunnel up has passed without an outcome. Then
 /// nothing that comes from the other side counts any more, and the timer, which
 /// is due as well, gives the answer. The clock is read anew, because a turn of
@@ -511,7 +514,7 @@ pub fn Session.expire(mut s: Session, now: u64) -> Need needs { Log } {
         },
         .Tunnel => {
             Log.event(.Debug, "tunnel closed after idle timeout", [attr("from", s.peer), attr("to", s.bound)])
-            let reason = if s.quiet_since() < s.mark { "write_timeout" } else { "idle_timeout" }
+            let reason = if s.is_stuck() { "write_timeout" } else { "idle_timeout" }
             s.cut(reason, now)
         },
         .Token | .Dial | .Closing => return .Close { reset: false },
