@@ -505,6 +505,10 @@ pause password logins for up to 17 minutes. Correcting the clock does
 not end the pause early. If the KDC accepts the proof and the proxy then
 rejects the ticket locally for clock skew, the proof costs no try.
 
+A ticket whose session key cannot be used counts as a failed attempt. The
+proxy never keeps it and goes on using a ticket that it already holds.
+The next eligible attempt asks for another one.
+
 Each token carries the current second of the system clock, also after the
 clock was set back. The microseconds are a number and not the time. After a
 backward step the numbers continue above those already used, so that a service

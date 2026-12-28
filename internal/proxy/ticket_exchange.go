@@ -14,6 +14,7 @@ import (
 	"github.com/jcmturner/gokrb5/v8/client"
 	"github.com/jcmturner/gokrb5/v8/crypto"
 	"github.com/jcmturner/gokrb5/v8/iana/errorcode"
+	"github.com/jcmturner/gokrb5/v8/iana/etypeID"
 	"github.com/jcmturner/gokrb5/v8/iana/flags"
 	"github.com/jcmturner/gokrb5/v8/iana/keyusage"
 	"github.com/jcmturner/gokrb5/v8/iana/nametype"
@@ -176,10 +177,27 @@ func (p *Gokrb5TokenProvider) checkGrant(part messages.EncKDCRepPart, now time.T
 	if !now.Before(part.EndTime) {
 		return errors.New("expired ticket")
 	}
+	// Such a key would fail every use until the ticket ends. A refused grant
+	// is a counted failure and replaces nothing that we hold (BREAKER-8).
+	if size := sessionKeySizes[part.Key.KeyType]; size == 0 || len(part.Key.KeyValue) != size {
+		return errUnusableKey
+	}
 	return nil
 }
 
 var errUnusableKey = errors.New("ticket has an unusable session key")
+
+// sessionKeySizes holds the key lengths in octets of the types that gokrb5
+// supports. It accepts an RC4 key of any length, and the length that it gives
+// for aes256-cts-hmac-sha384-192 is not that of a session key.
+var sessionKeySizes = map[int32]int{
+	etypeID.DES3_CBC_SHA1_KD:           24,
+	etypeID.AES128_CTS_HMAC_SHA1_96:    16,
+	etypeID.AES256_CTS_HMAC_SHA1_96:    32,
+	etypeID.AES128_CTS_HMAC_SHA256_128: 16,
+	etypeID.AES256_CTS_HMAC_SHA384_192: 32,
+	etypeID.RC4_HMAC:                   16,
+}
 
 var errKDCReply = errors.New("invalid Kerberos reply")
 
