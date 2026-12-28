@@ -10,6 +10,24 @@ headers and libraries. From this directory run `blood build proxy.main -o proxy`
 then `./proxy -help`. Run the port tests with `blood test`. The lab runs
 additional process checks with Python 3 and a disposable MIT KDC.
 
+### Release build with a profile
+
+The release build of the lab adds `--pgo use=proxy.profdata`. The profile tells
+the compiler which code runs often. It changes speed and size, never what the
+proxy does, and a build without it is complete. Leave `BLOOD_CC` unset: with
+it, Blood 0.0.23 ignores `--pgo` and says nothing.
+
+`tools/profile.sh` takes the profile. It builds a proxy that counts, runs the
+lab's scenarios S1max, S2, S3 and S4 on it for about four seconds each, and
+merges the counts. The script names what it needs. Two runs never give the same
+file, because each counts what its machine managed in that time. The compiler
+uses the proportions, and those stay about the same.
+
+Take the profile again after every change of the code, and commit it last.
+Nothing breaks if you don't. The compiler finds the functions that changed, warns
+with `stale fn(s)` and their names, and builds them without a profile. So the
+gain shrinks with each change, and the warning is the only sign of it.
+
 ## Authentication
 
 This port uses password mode. `-user`, `-realm` and `-config` are required.
