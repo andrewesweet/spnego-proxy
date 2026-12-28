@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::queue::{Stamp, Tokens};
-use crate::dial::{Conn, Dialer, Stream, Upstream};
+use crate::dial::{Conn, Dialer, Stream, Upstream, by};
 use crate::error::ProxyError;
 use crate::exchange::{
     Done, Failure, LINGER, Terms, exchange, final_head, relay_response, response_head,
@@ -903,12 +903,7 @@ async fn setup<T>(
     let Some(at) = deadline else {
         return Ok(work.await);
     };
-    if at <= Instant::now() {
-        return Err(ProxyError::SetupTimeout(stage));
-    }
-    tokio::time::timeout_at(at, work)
-        .await
-        .map_err(|_| ProxyError::SetupTimeout(stage))
+    by(at, work).await.ok_or(ProxyError::SetupTimeout(stage))
 }
 
 enum Hops {

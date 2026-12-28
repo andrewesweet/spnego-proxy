@@ -221,9 +221,20 @@ async fn within<T>(
 ) -> io::Result<T> {
     match deadline {
         None => work.await,
-        Some(at) if at <= Instant::now() => Err(io::ErrorKind::TimedOut.into()),
-        Some(at) => tokio::time::timeout_at(at, work).await?,
+        Some(at) => by(at, work)
+            .await
+            .unwrap_or_else(|| Err(io::ErrorKind::TimedOut.into())),
     }
+}
+
+/// The result of `work`, if it is there before `at`. tokio's `timeout_at` asks the work first, so
+/// a task that gets its turn late would take a result that came after the limit.
+pub(crate) async fn by<T>(at: Instant, work: impl Future<Output = T>) -> Option<T> {
+    if at <= Instant::now() {
+        return None;
+    }
+    let result = tokio::time::timeout_at(at, work).await.ok()?;
+    (Instant::now() < at).then_some(result)
 }
 
 /// DNS and TLS use the same deadline. A KDC gives us its share of L instead.

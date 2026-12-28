@@ -598,6 +598,91 @@ async fn tls12_keeps_the_client_half_close_and_replies_to_upstream_close_notify(
     assert!(matches!(relay.await.unwrap(), End::Finished));
 }
 
+/// TUNNEL-14: the end of a TLS 1.2 upstream may arrive together with its last data, while the client
+/// reads nothing and still sends. Neither may hide it.
+#[tokio::test]
+async fn tls12_end_behind_unread_data_ends_the_tunnel() {
+    let (client_config, server_config) = tls12_configs();
+    let (client, client_inner) = duplex(1 << 10);
+    let (far, near) = pair().await;
+    let activity = Arc::new(Activity::new());
+    let connect = TlsConnector::from(Arc::new(client_config)).connect(
+        ServerName::try_from("proxy.test").unwrap(),
+        Tracked::new(near, Side::Server, Arc::clone(&activity)),
+    );
+    let accept = TlsAcceptor::from(Arc::new(server_config)).accept(far);
+    let (near, server) = tokio::join!(connect, accept);
+    let (near, server) = (near.unwrap(), server.unwrap());
+    let relay = tokio::spawn(async move {
+        let client = Tracked::new(client_inner, Side::Client, Arc::clone(&activity));
+        relay(client, Stream::Tls(Box::new(near)), &activity, None).await
+    });
+    let (mut answers, mut last) = tokio::io::split(server);
+    let (mut download, mut upload) = tokio::io::split(client);
+    let upstream =
+        tokio::spawn(async move { tokio::io::copy(&mut answers, &mut tokio::io::sink()).await });
+    let uploader = tokio::spawn(async move { while upload.write_all(&[7; 512]).await.is_ok() {} });
+
+    let data = pattern(100_000, 3);
+    last.write_all(&data).await.unwrap();
+    last.shutdown().await.unwrap();
+    sleep(IDLE).await;
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), download.read_to_end(&mut got))
+        .await
+        .expect("the end arrives")
+        .expect("the end is clean");
+    assert!(got == data, "{} bytes", got.len());
+    // Until the client stops too, the relay reads on for a while.
+    uploader.abort();
+    drop((uploader.await, download));
+    let end = tokio::time::timeout(Duration::from_secs(2), relay).await;
+    assert!(matches!(end.unwrap().unwrap(), End::Finished));
+    let _ = upstream.await.unwrap();
+}
+
+/// Keeps a connection busy from two threads of its own, and returns how much came back.
+fn load(from: tokio::net::TcpStream, to: tokio::net::TcpStream) -> std::thread::JoinHandle<u64> {
+    use std::io::{Read, Write};
+    let [mut from, mut to] = [from, to].map(|stream| {
+        let stream = stream.into_std().unwrap();
+        stream.set_nonblocking(false).unwrap();
+        stream
+    });
+    std::thread::spawn(move || while from.write_all(&vec![1; 1 << 18]).is_ok() {});
+    std::thread::spawn(move || {
+        let (mut buffer, mut total) = (vec![0; 1 << 18], 0);
+        while let Ok(count @ 1..) = to.read(&mut buffer) {
+            total += count as u64;
+        }
+        total
+    })
+}
+
+/// The only thread always has bytes to move here. The clocks have to get their turn all the same.
+#[tokio::test]
+async fn a_silent_tunnel_ends_on_time_beside_busy_ones() {
+    const LIMIT: Duration = Duration::from_millis(400);
+    let mut busy = Vec::new();
+    for _ in 0..3 {
+        let (client, server, relay) = socket_tunnel(Some(HOUR)).await;
+        busy.push((load(client, server), relay));
+    }
+    sleep(IDLE).await;
+    let (_client, _server, silent) = socket_tunnel(Some(LIMIT)).await;
+    let start = Instant::now();
+    assert!(matches!(silent.await.unwrap(), End::Idle));
+    let taken = start.elapsed();
+    assert!(taken >= LIMIT && taken < LIMIT * 2, "{taken:?}");
+    for (reader, relay) in busy {
+        assert!(!relay.is_finished());
+        relay.abort();
+        assert!(relay.await.unwrap_err().is_cancelled());
+        let moved = reader.join().unwrap();
+        assert!(moved > 10 << 20, "{moved} bytes");
+    }
+}
+
 /// Reports when an armed write to the underlying stream has blocked.
 struct BlockingWire<S> {
     inner: S,

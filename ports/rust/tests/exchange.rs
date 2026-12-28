@@ -339,6 +339,27 @@ async fn an_upload_after_an_answer_goes_on_for_a_slow_server() {
     assert!(matches!(result, Ok(Done::Closing)), "{result:?}");
 }
 
+/// The limit starts only once the server has the whole request, however long it took over that.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_takes_the_request_slowly_has_the_whole_limit_for_its_answer() {
+    let ((mut client, near), (mut far, server)) = (duplex(8192), duplex(64));
+    let peers = async {
+        client.write_all(&[b'x'; 1000]).await.unwrap();
+        let mut left = REQUEST + 1000;
+        while left > 0 {
+            sleep(LIMIT * 5 / 10).await;
+            left -= far.read(&mut [0; 64]).await.unwrap();
+        }
+        // The last piece was sent when it had left the proxy, not when it was read.
+        sleep(LIMIT * 4 / 10).await;
+        far.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(post(1000, false, near, server), peers);
+    assert!(matches!(result, Ok(Done::Reusable)), "{result:?}");
+}
+
 /// Always ready, so that only tokio's budget for a task interrupts it. Reads give `answer` first.
 struct Busy {
     answer: &'static [u8],

@@ -1314,3 +1314,92 @@ async fn an_early_error_survives_a_client_that_keeps_sending() {
     assert!(rest.is_empty() && error.is_none(), "{error:?}");
     assert_eq!(uploaded.recv().await, Some(0), "the upload went on");
 }
+
+/// TUNNEL-6. The agreement arrives within the limit of the setup, but the only thread is busy until
+/// after it. Then the limit was first, and the client may not hear of a tunnel.
+#[tokio::test]
+async fn an_agreement_that_is_seen_after_the_setup_limit_opens_no_tunnel() {
+    use std::io::{Read, Write};
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = upstream.local_addr().unwrap();
+    let agreed = std::thread::spawn(move || {
+        let (mut stream, _) = upstream.accept().unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            head.extend(byte);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        let _ = stream.read(&mut [0]);
+    });
+    let (tokens, _) = ok_tokens("tok");
+    let mut config = config(address, tokens);
+    config.tunnel_setup_timeout = Some(Duration::from_millis(300));
+    let proxy = RunningProxy::start(config).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    client
+        .write_all(b"CONNECT x.test:443 HTTP/1.1\r\nHost: x.test:443\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    std::thread::sleep(Duration::from_millis(500));
+    let response = read_response(&mut client).await;
+    assert_eq!(response.status(), 504);
+    assert_eq!(
+        response.header("Proxy-Status"),
+        Some("spnego-proxy; error=http_response_timeout")
+    );
+    drop(client);
+    agreed.join().unwrap();
+}
+
+/// TUNNEL-17. Tunnels that always have bytes to move may not delay the end at D.
+#[tokio::test]
+async fn busy_tunnels_do_not_delay_the_end_of_the_drain() {
+    use std::io::{Read, Write};
+    const DRAIN: Duration = Duration::from_millis(400);
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = upstream.local_addr().unwrap();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = upstream.accept() {
+            std::thread::spawn(move || {
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+                while stream.write_all(&vec![1; 1 << 18]).is_ok() {}
+            });
+        }
+    });
+    let (tokens, _) = ok_tokens("tok");
+    let proxy = RunningProxy::start_with_drain(config(address, tokens), Some(DRAIN)).await;
+    let clients: Vec<_> = (0..3)
+        .map(|_| {
+            let address = proxy.addr;
+            std::thread::spawn(move || {
+                let mut stream = std::net::TcpStream::connect(address).unwrap();
+                stream
+                    .write_all(b"CONNECT x.test:443 HTTP/1.1\r\nHost: x.test:443\r\n\r\n")
+                    .unwrap();
+                let (mut buffer, mut total) = (vec![0; 1 << 18], 0);
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(count @ 1..) => total += count,
+                        end => return (total, end),
+                    }
+                }
+            })
+        })
+        .collect();
+    tokio::time::sleep(DRAIN).await;
+    let start = Instant::now();
+    proxy.cancel();
+    assert!(!proxy.wait().await);
+    let taken = start.elapsed();
+    assert!(taken >= DRAIN && taken < DRAIN * 2, "{taken:?}");
+    for client in clients {
+        let (total, end) = client.join().unwrap();
+        assert!(total > 10 << 20, "{total} bytes");
+        assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+    }
+}
