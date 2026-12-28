@@ -198,6 +198,13 @@ func s3Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		st.Completed++
 		completed.Add(1)
 	}
+	// No answer is due any more. Bytes that a proxy sends twice come at once.
+	if conn != nil {
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Millisecond))
+		if cr.r < cr.w || cr.fill() == nil {
+			st.Errors.add("bad_hash")
+		}
+	}
 }
 
 // readExactBytes consumes n bytes from the buffered socket.

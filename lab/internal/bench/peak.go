@@ -21,17 +21,17 @@ func watchPeak(read func() (float64, error), every time.Duration) (stop func() f
 		defer tick.Stop()
 		used, err := read()
 		at := time.Now()
-		for {
+		for over := false; !over; {
 			select {
 			case <-quit:
-				peak <- most
-				return
+				over = true
 			case <-tick.C:
 			}
 			next, nextErr := read()
 			now := time.Now()
-			// A late tick leaves a shorter interval behind it. One of less than
-			// half the length says too little and joins the next.
+			// A late tick leaves a shorter interval behind it, and so does the end.
+			// One of less than half the length says too little. It joins the next,
+			// or is left out at the end.
 			if now.Sub(at) < every/2 {
 				continue
 			}
@@ -40,6 +40,7 @@ func watchPeak(read func() (float64, error), every time.Duration) (stop func() f
 			}
 			used, err, at = next, nextErr, now
 		}
+		peak <- most
 	}()
 	return func() float64 {
 		close(quit)

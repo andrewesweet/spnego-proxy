@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/bulk"
 )
@@ -38,9 +39,29 @@ func (s *Server) serveBlock(c net.Conn, w *bulk.Writer, length, query []byte) bo
 	hdr = append(hdr, proof[:]...)
 	hdr = append(hdr, "\r\n\r\n"...)
 	stream := bulk.NewStream(seed, bulk.Chunk)
-	// Counted first, because the client may have it all before Write returns.
+	s.sending.Add(1)
+	defer s.sending.Add(-1)
+	if w.Write(c, hdr, &stream, 0, int(n)) != nil {
+		return false
+	}
 	s.bytesOut.Add(n)
-	return w.Write(c, hdr, &stream, 0, int(n)) == nil
+	return true
+}
+
+// settle waits for the writes of this file that go on. A client can have all its
+// bytes before the write that sent them returns and is counted. A write that
+// does not end soon stays uncounted, as its bytes did not get through.
+func (s *Server) settle() {
+	for end := time.Now().Add(100 * time.Millisecond); s.sending.Load() > 0 && time.Now().Before(end); {
+		time.Sleep(100 * time.Microsecond)
+	}
+}
+
+// junk reports whether something else than a request follows a bulk body. A
+// proxy that sends the end of a body twice causes that.
+func junk(br *bufio.Reader) bool {
+	next, _ := br.Peek(1)
+	return len(next) > 0 && !bytes.Contains([]byte("GPC"), next)
 }
 
 // takeBulk reads the body of a POST to /bulk. Its first bytes name the stream
@@ -82,8 +103,13 @@ func (s *Server) takeBulk(c net.Conn, br *bufio.Reader, bufp *[]byte, n int64) b
 		s.vBody.Add(1)
 		copy(proof[:], strings.Repeat("0", len(proof)))
 	}
+	s.sending.Add(1)
+	defer s.sending.Add(-1)
+	if !writeSimple(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 64\r\n\r\n"+string(proof[:])) {
+		return false
+	}
 	s.bytesOut.Add(int64(len(proof)))
-	return writeSimple(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 64\r\n\r\n"+string(proof[:]))
+	return true
 }
 
 // spliceEcho sends everything back without copying it into this process. The
@@ -119,11 +145,13 @@ func (s *Server) spliceEcho(c net.Conn, br *bufio.Reader) {
 			return
 		}
 		s.bytesIn.Add(n)
-		s.bytesOut.Add(n)
 		for n > 0 {
+			s.sending.Add(1)
 			m, err := splice(raw.Write, func(fd int) (int64, error) {
 				return syscall.Splice(pipe[0], nil, fd, nil, int(n), spliceFlags)
 			})
+			s.bytesOut.Add(m) // nothing if it failed
+			s.sending.Add(-1)
 			if err != nil {
 				return
 			}

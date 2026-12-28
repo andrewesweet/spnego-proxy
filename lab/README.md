@@ -62,8 +62,10 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   before the run, so no checksum is needed and none can miss a change. Each 64 KiB carries its
   stream and offset, so lost, repeated and reordered pieces fail too. A test plants 200 faults.
   Three things stay unseen. The S4 upstream returns bytes without a look at them, so a change on
-  the way up that is undone on the way down passes. Two streams hold the same 64 KiB behind the
-  tag in 1 of 8192 cases. Bytes that come more than 2 ms after the end of a tunnel are not read.
+  the way up that is undone on the way down passes. All bytes behind the tags come from one pool of
+  128 KiB, so equal runs occur in many places. A proxy that puts one in the place of another
+  changes nothing, and is not noticed. Bytes that come more than 2 ms after the last one of a
+  tunnel or of an S3 connection are not read.
 - S3 and S4 are at version 2, in the `version` field of their rows. Version 1 hashed the bytes,
   used `/bytes/`, `/hash` and `echo:443`, and echoed at most 32 KiB at a time. `lab report`
   refuses to mix versions. It shows how busy proxy, generator and upstream were, and the busiest

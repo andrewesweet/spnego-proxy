@@ -202,3 +202,73 @@ func TestBulkMixedUp(t *testing.T) {
 		t.Errorf("success=%d errors=%+v, want two wrong bodies", res.Success, res.Errors)
 	}
 }
+
+// TestBulkEnds has faults at the end of a connection, where no later transfer
+// would show them.
+func TestBulkEnds(t *testing.T) {
+	const size = 128 << 10
+	twice := &fault{"one byte twice", 1, func(b []byte) []byte { return append(b, b...) }}
+	for name, up := range map[string]bool{"download": false, "upload": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			srv, err := upstream.Start("127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srv.Close()
+			cfg := baseConfig(ModeS3, startBulkRelay(t, srv.Addr, twice, up, size-1))
+			cfg.Upload, cfg.Conns, cfg.BodySize, cfg.Duration, cfg.Rate = up, 1, size, 100*time.Millisecond, 10
+			res, err := Run(context.Background(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Success != 1 || res.Errors.Total()+srv.Stats().Violations[upstream.ViolWrongBody] == 0 {
+				t.Errorf("success=%d errors=%+v violations=%v", res.Success, res.Errors, srv.Stats().Violations)
+			}
+		})
+	}
+	for name, echo := range map[string]func(net.Conn, *bufio.Reader){
+		"reset": func(c net.Conn, br *bufio.Reader) {
+			_, _ = io.CopyN(c, br, size)
+			_ = c.(*net.TCPConn).SetLinger(0)
+		},
+		"trickle": func(c net.Conn, br *bufio.Reader) {
+			for b, err := br.ReadByte(); err == nil; b, err = br.ReadByte() {
+				time.Sleep(25 * time.Millisecond)
+				if _, err := c.Write([]byte{b}); err != nil {
+					return
+				}
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			go func() {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				br := bufio.NewReader(c)
+				if passHeader(io.Discard, br, "") == nil {
+					_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\n\r\n")
+					echo(c, br)
+				}
+			}()
+			cfg := baseConfig(ModeS4, ln.Addr().String())
+			cfg.Timeout, cfg.Tunnels, cfg.Bytes = 300*time.Millisecond, 1, size
+			res, err := Run(context.Background(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Success != 0 || res.Errors.Total() != 1 {
+				t.Errorf("success=%d errors=%+v", res.Success, res.Errors)
+			}
+		})
+	}
+}

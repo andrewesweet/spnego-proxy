@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -201,7 +202,7 @@ func runSelftest(args []string) int {
 				detail += " invalid=[" + invalidSummary(sumAAA.Rows) + "]"
 			}
 			for _, l := range limits {
-				detail += fmt.Sprintf(" NOT MEASURED %s: a helper was the limit in %d of %d rows, so %d comparisons are missing.", l.metric, l.rows, l.of, l.comparisons)
+				detail += fmt.Sprintf(" NOT MEASURED %s: a helper was the limit in %d rows, so %d comparisons are missing.", l.metric, l.rows, l.comparisons)
 			}
 			emit("A/A/A", pass, "%s report=%s", detail, sumAAA.Report)
 		}
@@ -354,42 +355,56 @@ func runSelftest(args []string) int {
 // lab, but the metric is not measured either.
 type helperLimit struct {
 	metric      string
-	rows, of    int
+	rows        int // that lack it
 	comparisons int
 }
 
 // measuredMetrics counts the comparisons that have every block, and names the
-// incomplete ones where the helpers explain each value that is missing.
+// incomplete ones where a busy helper explains each value that is missing. Both
+// contestants need a valid row in every block for that.
 func measuredMetrics(sum *bench.Summary, blocks int) (complete int, limits []helperLimit) {
 	if sum.Comparison == nil {
 		return 0, nil
 	}
+	type place struct {
+		scenario, contestant string
+		block                int
+	}
+	rows := map[place]bench.Row{}
+	for _, row := range sum.Rows {
+		if row.Valid && !row.Discarded {
+			rows[place{row.Scenario, row.Contestant, row.Block}] = row
+		}
+	}
+	limited := map[string]map[place]bool{}
 	for _, r := range sum.Comparison.Results {
 		if r.Blocks == blocks {
 			complete++
 			continue
 		}
 		scenario, metric, _ := strings.Cut(r.Metric, "/")
-		l := helperLimit{metric: r.Metric, comparisons: 1}
-		explained := true
-		for _, row := range sum.Rows {
-			if row.Scenario != scenario || row.Discarded || !row.Valid {
-				continue
-			}
-			l.of++
-			if _, ok := row.Metrics[metric]; !ok {
-				l.rows++
-				explained = explained && row.Metrics["helper_limited"] == 1
+		gone, explained := map[place]bool{}, true
+		for block := range blocks {
+			for _, name := range r.Pair {
+				at := place{scenario, name, block}
+				row, ran := rows[at]
+				if _, measured := row.Metrics[metric]; !measured {
+					gone[at] = true
+					explained = explained && ran && row.Metrics["helper_limited"] == 1
+				}
 			}
 		}
-		if !explained || l.rows == 0 {
+		if !explained || len(gone) == 0 || !slices.Contains([]string{"S1max/throughput_rps", "S4/gib_per_s"}, r.Metric) {
 			continue
 		}
-		if i := slices.IndexFunc(limits, func(have helperLimit) bool { return have.metric == l.metric }); i >= 0 {
-			limits[i].comparisons++
-		} else {
-			limits = append(limits, l)
+		if limited[r.Metric] == nil {
+			limited[r.Metric] = map[place]bool{}
+			limits = append(limits, helperLimit{metric: r.Metric})
 		}
+		maps.Copy(limited[r.Metric], gone)
+		i := slices.IndexFunc(limits, func(l helperLimit) bool { return l.metric == r.Metric })
+		limits[i].comparisons++
+		limits[i].rows = len(limited[r.Metric])
 	}
 	return complete, limits
 }

@@ -2,6 +2,9 @@ package load
 
 import (
 	"context"
+	"errors"
+	"io"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +31,9 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 		errorsMu.Unlock()
 	}
 	stats := make([]WorkerCPU, 2*cfg.Tunnels)
+	for i := range stats {
+		stats[i].Worker = i
+	}
 	start := time.Now()
 	stalls := newStallTracker()
 	stalls.start(start)
@@ -62,8 +68,6 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 			opened.Add(1)
 			if targetBytes == 0 {
 				success.Add(1)
-				stats[2*idx] = WorkerCPU{Worker: 2 * idx}
-				stats[2*idx+1] = WorkerCPU{Worker: 2*idx + 1}
 				return
 			}
 
@@ -104,11 +108,15 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 				defer wgDir.Done()
 				buf := make([]byte, bulk.ReadSize)
 				early := cr.buf[cr.r:cr.w]
+				var due int64 // where the next chunk gets its own time
 				for off := int64(0); off < targetBytes; {
 					n := copy(buf, early)
 					early = early[n:]
-					if n == 0 {
+					if off >= due {
 						_ = conn.SetReadDeadline(time.Now().Add(cfg.Timeout))
+						due = off - off%int64(chunk) + int64(chunk)
+					}
+					if n == 0 {
 						var err error
 						if n, err = conn.Read(buf); err != nil {
 							fail(errorKind(err, "body"))
@@ -125,8 +133,12 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 				}
 				// Bytes that a proxy sends twice at the very end come at once.
 				_ = conn.SetReadDeadline(time.Now().Add(2 * time.Millisecond))
-				if n, _ := conn.Read(buf); n > 0 {
+				n, err := conn.Read(buf)
+				switch {
+				case n > 0:
 					fail("bad_hash")
+				case !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrDeadlineExceeded):
+					fail(errorKind(err, "body"))
 				}
 			}()
 

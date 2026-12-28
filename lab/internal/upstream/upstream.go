@@ -57,6 +57,7 @@ type Server struct {
 	connects atomic.Int64
 	bytesIn  atomic.Int64
 	bytesOut atomic.Int64
+	sending  atomic.Int64 // bulk writes that go on, see settle
 
 	blockedWrites atomic.Int64
 	blockedBodies atomic.Int64
@@ -167,6 +168,7 @@ func (s *Server) Close() error {
 
 // Stats returns current counters.
 func (s *Server) Stats() Stats {
+	s.settle()
 	st := Stats{
 		Conns:          s.conns.Load(),
 		Requests:       s.requests.Load(),
@@ -328,6 +330,10 @@ func (s *Server) handle(c net.Conn) {
 
 	used := false
 	for {
+		if bulkBuf != nil && junk(br) {
+			s.vBody.Add(1)
+			return
+		}
 		line, err := readLine(br)
 		if err != nil {
 			return
