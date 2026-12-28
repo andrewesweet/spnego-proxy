@@ -63,7 +63,7 @@ func (s *loopSocket) CloseWrite() error {
 	return s.result("shutdown", syscall.SYS_SHUTDOWN, s.fd, syscall.SHUT_WR)
 }
 
-// result makes a call that does not block, see rawRead.
+// result makes a call that does not block, see socketRead.
 func (s *loopSocket) result(name string, call uintptr, fd, arg int) error {
 	if _, _, errno := syscall.RawSyscall(call, uintptr(fd), uintptr(arg), 0); errno != 0 {
 		return os.NewSyscallError(name, errno)

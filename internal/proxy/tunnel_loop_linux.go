@@ -226,7 +226,7 @@ func (l *tunnelLoop) join(t *tunnel, client, server *loopSocket, done func()) bo
 		// Most often the socket takes all of it now, and the loop has nothing
 		// to do. It meets an error again.
 		if len(h.held) > 0 {
-			if n, errno := rawWrite(fds[1-i], h.held); errno == 0 {
+			if n, errno := socketWrite(uintptr(fds[1-i]), h.held); errno == 0 {
 				h.wrote(n)
 				t.clock.touch()
 			}
@@ -660,7 +660,7 @@ func (l *tunnelLoop) read(t *tunnel, i int) (int, syscall.Errno) {
 	if l.buf == nil {
 		l.buf = copyBufPool.Get().(*[]byte)
 	}
-	n, errno := rawRead(fd, *l.buf)
+	n, errno := socketRead(uintptr(fd), *l.buf)
 	switch {
 	case errno == syscall.EAGAIN:
 		h.readable = false
@@ -709,7 +709,7 @@ func (l *tunnelLoop) write(t *tunnel, i int) syscall.Errno {
 	if h.piped > 0 {
 		n, errno = rawSplice(h.pipe.r, fd, h.piped)
 	} else {
-		n, errno = rawWrite(fd, h.held)
+		n, errno = socketWrite(uintptr(fd), h.held)
 	}
 	switch {
 	case errno == syscall.EAGAIN:
@@ -777,29 +777,8 @@ func (h *loopHalf) drop() {
 	}
 }
 
-// The sockets do not block, so these calls need not tell Go's scheduler, which
-// would hand the processor to another thread during a longer one.
-
-func rawRead(fd int, p []byte) (int, syscall.Errno) {
-	return retryRaw(syscall.SYS_READ, fd, p)
-}
-
-func rawWrite(fd int, p []byte) (int, syscall.Errno) {
-	return retryRaw(syscall.SYS_WRITE, fd, p)
-}
-
-func retryRaw(call uintptr, fd int, p []byte) (int, syscall.Errno) {
-	for {
-		n, _, errno := syscall.RawSyscall(call, uintptr(fd), uintptr(unsafe.Pointer(&p[0])), uintptr(len(p))) //nolint:gosec // p outlives the call
-		if errno == 0 {
-			return int(n), 0
-		}
-		if errno != syscall.EINTR {
-			return 0, errno
-		}
-	}
-}
-
+// rawSplice does not tell Go's scheduler either, see socketRead. That would hand
+// the processor to another thread during a longer call.
 func rawSplice(from, to int, limit int) (int, syscall.Errno) {
 	for {
 		n, _, errno := syscall.RawSyscall6(syscall.SYS_SPLICE, uintptr(from), 0, uintptr(to), 0, uintptr(limit), spliceFlags)
