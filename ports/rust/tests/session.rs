@@ -1341,8 +1341,8 @@ async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(stream: S, upload: Upload, re
             write.flush().await.expect("start the body");
             tokio::time::sleep(idle).await;
             let clean = drain(&mut read).await;
-            // Only a TLS record that was cut off excuses an end without `close_notify`.
-            assert!(clean || matches!(upload, Upload::Floods), "no clean end");
+            // Some servers cannot go on after a TLS record that was cut off.
+            assert!(clean, "no clean end");
             write.write_all(b"used").await.expect("finish the body");
             write.flush().await.expect("finish the body");
             return;
@@ -1578,6 +1578,57 @@ async fn an_agreement_that_is_seen_after_the_setup_limit_opens_no_tunnel() {
     );
     drop(client);
     agreed.join().unwrap();
+}
+
+/// TUNNEL-6. The clock stands still unless this test moves it, so the limits are exact. The second
+/// setup begins while the timers sleep until the limit of the first, and its own limit is earlier.
+#[tokio::test(start_paused = true)]
+async fn no_setup_gets_a_tunnel_at_its_limit_even_if_a_later_one_ends_earlier() {
+    // The clock would jump to the next timer if nothing but the sockets were busy.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let busy = tokio::task::spawn_blocking(move || released.recv());
+    let ms = Duration::from_millis;
+    for (early, status) in [(1, 200), (0, 504)] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut setups = Vec::new();
+        // The limits are at 5 s and, for the setup that begins a second later, at 3 s.
+        for limit in [ms(5000), ms(2000)] {
+            let (tokens, _) = ok_tokens("tok");
+            let mut config = config(listener.local_addr().unwrap(), tokens);
+            config.response_timeout = None;
+            config.dialer.timeout = None;
+            config.tunnel_setup_timeout = Some(limit);
+            let proxy = RunningProxy::start(config).await;
+            let mut client = Wire::connect(proxy.addr).await;
+            client
+                .write_all(b"CONNECT x.test:443 HTTP/1.1\r\nHost: x.test:443\r\n\r\n")
+                .await
+                .unwrap();
+            let mut upstream = Wire::new(listener.accept().await.unwrap().0);
+            upstream.read_head_bytes().await.unwrap();
+            setups.push((proxy, client, upstream));
+            if setups.len() == 1 {
+                tokio::time::advance(ms(1000)).await;
+            }
+        }
+        for _ in 0..2 {
+            let (_proxy, mut client, mut upstream) = setups.pop().unwrap();
+            let agreement = upstream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            if early == 0 {
+                // Nothing else runs in between, so the proxy finds the agreement and the limit.
+                agreement.await.unwrap();
+                tokio::time::advance(ms(2000)).await;
+            } else {
+                tokio::time::advance(ms(2000 - early)).await;
+                agreement.await.unwrap();
+            }
+            let answer = parse_head(&client.read_head_bytes().await.unwrap());
+            assert_eq!(answer.status(), status);
+            tokio::time::advance(ms(early)).await;
+        }
+    }
+    release.send(()).unwrap();
+    busy.await.unwrap().unwrap();
 }
 
 /// TUNNEL-6. The first limit counts, also when both have passed before the only thread looks again.

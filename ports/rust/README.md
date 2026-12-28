@@ -224,8 +224,8 @@ A server may read the request to its end before it finishes the error. So the pr
 sending to the server once the answer has paused for 5 s, or for half of R (`-response-timeout`)
 if that is shorter. Each part of the answer starts the pause again. An earlier end would make some
 servers drop the rest of their answer. The same holds when a client breaks off its upload after
-the answer has begun. A TLS upstream gets `close_notify` and FIN, or FIN alone if a TLS record is
-stuck half sent, because no alert fits there.
+the answer has begun. A TLS upstream gets the rest of a record that was cut in half, `close_notify`
+and FIN.
 
 An answer without a length and without chunks gets no such early end. Only the end of the
 connection ends it, so if the server dropped the rest, the client would take the cut text for the

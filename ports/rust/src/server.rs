@@ -1,6 +1,7 @@
 //! Accepting connections, and draining them on shutdown.
 
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -120,7 +121,7 @@ async fn accept(
                 // An idle tunnel keeps the task, so rare paths have their own memory. The task would
                 // have room twice for a future that is made outside.
                 sessions.spawn(async move {
-                    let serve_client = async {
+                    let serve_client = std::pin::pin!(async {
                         let _place = place;
                         let _slot = match (reserved, slots) {
                             (None, Some(slots))
@@ -138,12 +139,8 @@ async fn accept(
                             (reserved, _) => reserved,
                         };
                         serve(client, address, config, shutdown).await;
-                    };
-                    tokio::select! {
-                        biased;
-                        () = force.cancelled() => {}
-                        () = serve_client => {}
-                    }
+                    });
+                    until_cut(&force, serve_client).await;
                 });
             }
             Err(error) => {
@@ -153,6 +150,16 @@ async fn accept(
                 tokio::time::sleep(delay).await;
             }
         }
+    }
+}
+
+/// Runs `work` until it is done or cut off. A cut may come at any moment, also from within a step of
+/// `work`. The work sits elsewhere, as a future has room for each argument twice.
+async fn until_cut(force: &CancellationToken, work: Pin<&mut impl Future<Output = ()>>) {
+    tokio::select! {
+        biased;
+        () = force.cancelled() => {}
+        () = work => {}
     }
 }
 
@@ -170,7 +177,61 @@ async fn wait(
 
 #[cfg(test)]
 mod tests {
+    use std::task::{Context, Poll};
+
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
     use super::*;
+    use crate::splice::Socket;
+    use crate::tunnel::{Activity, relay};
+
+    /// Cuts the tunnel from within a read, after the cut has been looked for, and never wakes again.
+    struct Cutting(CancellationToken);
+
+    impl AsyncRead for Cutting {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.0.cancel();
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Cutting {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Socket for Cutting {}
+
+    /// TUNNEL-17. No timer runs here, so only the cut can end the read.
+    #[tokio::test]
+    async fn a_cut_in_the_middle_of_a_read_ends_the_tunnel() {
+        let force = CancellationToken::new();
+        let (_client, near) = tokio::io::duplex(64);
+        let server = Cutting(force.clone());
+        let work = std::pin::pin!(async {
+            relay(near, server, &Activity::new(), None).await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), until_cut(&force, work))
+            .await
+            .expect("the cut counts");
+    }
 
     #[test]
     fn accept_errors_wait_longer_each_time_up_to_a_second() {

@@ -3,7 +3,7 @@
 use std::fs;
 use std::future::poll_fn;
 use std::io;
-use std::net::{Shutdown, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -99,16 +99,6 @@ impl Halves for Stream {
         match self {
             Stream::Plain(stream) => halves::socket(stream.untracked()),
             Stream::Tls(_) => halves::shared(self),
-        }
-    }
-
-    /// `close_notify` fits only behind a whole record. If the server's window is full in the
-    /// middle of one, only the transport ends.
-    fn end_sending(&mut self) {
-        if !halves::shut_down_now(self)
-            && let Some(tcp) = self.tcp()
-        {
-            let _ = SockRef::from(tcp).shutdown(Shutdown::Write);
         }
     }
 }

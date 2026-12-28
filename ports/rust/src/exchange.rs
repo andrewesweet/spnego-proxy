@@ -11,12 +11,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::BytesMut;
 use jiff::Timestamp;
 use jiff::fmt::rfc2822::DateTimePrinter;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ProxyError, tls_error};
-use crate::halves::{Halves, Writer};
+use crate::halves::Halves;
 use crate::http::body::{Framing, FramingError, ResponseBody, response_body};
 use crate::http::head::{
     Digits, RESPONSE_HOP_BY_HOP, ResponseError, ResponseHead, Version, parse_response,
@@ -209,9 +209,9 @@ struct Course {
 
 /// Sends the request until it is whole or refused. An upload that stops after the answer has begun
 /// has no outcome: this then goes on until the server has been told, if the answer needs that.
-async fn send_request<R, S>(
+async fn send_request<R, W>(
     client: (&mut R, &mut BytesMut),
-    server: &mut Writer<'_, S>,
+    server: &mut W,
     head: &[u8],
     framing: Framing,
     terms: &Terms<'_>,
@@ -220,7 +220,7 @@ async fn send_request<R, S>(
 ) -> Option<Result<(), CopyError>>
 where
     R: AsyncRead + Unpin + Socket,
-    S: Halves,
+    W: AsyncWrite + Unpin + Socket,
 {
     let outcome = {
         let mut upload = pin!(upload(
@@ -245,7 +245,9 @@ where
     }
     if !course.answer_over.load(Ordering::Relaxed) {
         patience.answer_pauses().await;
-        server.end_sending();
+        // With TLS this first finishes a record that the stop cut in half. That may take until the
+        // server reads again, and before that it could not see the end either.
+        let _ = server.shutdown().await;
     }
     None
 }

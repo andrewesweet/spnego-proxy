@@ -803,14 +803,12 @@ upload but never said so. Both sides waited until R, or for ever with `-response
 - The same holds when a client breaks off its upload after the answer has begun. That case had the same gap.
 - An answer that only the end of the connection ends gets no early end. A server that drops the rest would leave
   a cut text that looks complete. Such an exchange waits for R, as before the repair.
-- With TLS, `close_notify` goes out if that needs no waiting. Otherwise a record is stuck half sent, and only the
-  transport ends.
+- With TLS, `close_notify` went out if that needed no waiting. Otherwise only the transport ended. Round three
+  changed that.
 - TLS 1.2 lets a peer drop what it still had to send when it gets `close_notify` (RFC 5246 §7.2.1). A tunnel
   therefore keeps quiet there. Here the alert goes out all the same, because the answer has already paused.
 - With TLS the pause counts whole records, as R does. A record that takes longer than the pause to arrive looks
   like silence.
-- TLS connections have their own lock around the two halves now, in place of tokio's `split`. It is also one
-  allocation for each exchange and a lock without contention.
 
 ### Answers to the shared ideas
 
@@ -833,3 +831,20 @@ upload but never said so. Both sides waited until R, or for ever with `-response
 | Fat link-time optimisation, one unit (Rust) | had it | round one, idea 1 |
 | Level 3 and thin link-time optimisation (Blood) | had it | level 3 with fat optimisation |
 | Profile-guided build (Go) | not adopted | a trial on the combination saved 1.7 % of the instructions of S1max. It needs a committed profile and a flag in the lab's build line |
+
+## Round three, 28 December 2026
+
+The reference is `919381f`, the program of round two.
+
+### Repairs before the ideas
+
+- **A TLS record that a stop cut in half.** The proxy now finishes it, then sends `close_notify` and FIN. An
+  OpenSSL server cannot go on after a broken record. The transport no longer ends by itself: a server that
+  does not read cannot see that end either, and as soon as it reads, the record can be finished.
+  tokio's `split` is back, since the lock of its own served only the other way.
+- **A cut in the middle of a step.** A tunnel in Rust has no deadline for each read. One future waits for the cut
+  beside the whole session, so a cut wakes the session whenever it comes. A test cuts from within a read of the relay
+  that then never wakes, and the tunnel ends.
+- **The limit of a tunnel setup with a controlled clock.** Two setups share the timers of one thread. The
+  second begins later and has the earlier limit. Each gets 504 if the 200 arrives together with its limit, and the
+  tunnel if the 200 arrives 1 ms earlier.
