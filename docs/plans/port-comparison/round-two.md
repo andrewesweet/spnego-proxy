@@ -155,8 +155,12 @@ The published report has to say that the results come from a mix of models, and 
 
 ## Machines
 
-- Build and test on the VPS, under the lab's lock. `LAB_NO_LOCK=1` is for one short `lab conform` beside
-  other work, not for a full run. The laptop is for timing runs only.
+- Build and test on the VPS. The laptop is for timing runs only.
+- `lab conform`, `lab native` and `lab trace` mostly wait: one run keeps less than one of the eight cores busy. So each
+  thread may run one of them at a time on the VPS without the lock, with `LAB_NO_LOCK=1`. A pass counts. A failure or a verdict
+  NOT-MEASURED does not count until the same case has failed again alone, under the lock.
+- Builds, `lab check`, fuzzing, load and profiles take the lock, because they use many cores and spoil the runs
+  of others. Instruction and system call counts at a fixed load of one core or less need no lock.
 - `lab trace` and the cases judge time. If a run fails only when the machine is busy, repeat it alone
   before you change the port, and report the case.
 - Do not read the other threads' branches, pull requests or logs.
