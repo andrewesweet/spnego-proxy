@@ -88,7 +88,7 @@ func warm(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
 	}
 }
 
-func writePostHead(t *testing.T, client net.Conn, host string, length int) {
+func writePostHead(t *testing.T, client net.Conn, host string, length int64) {
 	t.Helper()
 	if _, err := fmt.Fprintf(client, "POST http://%s/ HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n", host, host, length); err != nil {
 		t.Fatal(err)
@@ -148,7 +148,9 @@ func TestUploadStopsAtAnEarlyError(t *testing.T) {
 // silent after 8 KiB or sends without a pause. With a response timeout of 2 s
 // the pause that ends the request is 1 s.
 func forEachRefusedUpload(t *testing.T, answer func(t *testing.T, conn net.Conn, br *bufio.Reader, pause time.Duration), limit func(pause time.Duration) time.Duration) {
-	const size = 16 << 20
+	// No proxy sends this much before it sees the answer, however late it runs.
+	// After the whole request there would be nothing to stop or to end.
+	const size = 1 << 40
 	for _, timeout := range []time.Duration{0, 2 * time.Second} {
 		pause := answerPause
 		if timeout > 0 {
@@ -168,10 +170,10 @@ func forEachRefusedUpload(t *testing.T, answer func(t *testing.T, conn net.Conn,
 					start, sent := time.Now(), make(chan struct{})
 					go func() {
 						defer close(sent)
-						if stalls {
-							_, _ = client.Write(make([]byte, 8<<10))
-						} else {
-							_, _ = client.Write(make([]byte, size))
+						block := make([]byte, 8<<10)
+						_, err := client.Write(block)
+						for !stalls && err == nil {
+							_, err = client.Write(block)
 						}
 					}()
 					_ = client.SetReadDeadline(start.Add(limit(pause)))
@@ -350,7 +352,7 @@ func TestUploadGoesOnBesideASuccessfulAnswer(t *testing.T) {
 	}
 	forEachUpload(t, 0, serve, func(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
 		go func() {
-			writePostHead(t, client, host, len(body))
+			writePostHead(t, client, host, int64(len(body)))
 			_, _ = client.Write(body)
 		}()
 		if got, _ := pipelineResponse(t, br, http.MethodPost, 200, "", false); got != string(body) {
@@ -371,7 +373,7 @@ func TestUploadFinishesAfterTheAnswer(t *testing.T) {
 		return err == nil
 	}
 	forEachUpload(t, time.Second, serve, func(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
-		writePostHead(t, client, host, len(body))
+		writePostHead(t, client, host, int64(len(body)))
 		if got, _ := pipelineResponse(t, br, http.MethodPost, 302, "", false); got != "moved" {
 			t.Fatalf("answer %q", got)
 		}
@@ -396,7 +398,7 @@ func TestUploadErrorAfterTheBodyKeepsConnections(t *testing.T) {
 	forEachUpload(t, time.Second, serve, func(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
 		for i := range 50 {
 			size := 1 << (i % 17)
-			writePostHead(t, client, host, size)
+			writePostHead(t, client, host, int64(size))
 			_, _ = client.Write(make([]byte, size))
 			pipelineResponse(t, br, http.MethodPost, 404, "", false)
 		}
@@ -475,7 +477,7 @@ func TestUploadAfterTheServerEndsASuccess(t *testing.T) {
 				return false
 			}
 			runUploads(t, 0, true, serve, func(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
-				writePostHead(t, client, host, len(body))
+				writePostHead(t, client, host, int64(len(body)))
 				_, _ = io.WriteString(client, body[:1])
 				resp, err := http.ReadResponse(br, nil)
 				if err != nil {
