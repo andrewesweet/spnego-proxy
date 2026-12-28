@@ -256,6 +256,22 @@ For an HTTP/1.1 client it adds chunked framing to a CONNECT refusal
 whose body would otherwise end at connection close. This lets the
 client recognise an interrupted refusal.
 
+The proxy reads the answer while a request body is on its way. If the
+server refuses the body with a 4xx or 5xx, the proxy stops the upload and
+closes the server connection after the answer. If the answer pauses for five
+seconds, or for half of a shorter `-response-timeout`, the proxy ends its
+side of that connection, because the server may be reading the request to
+its end. It does not do so if only the end of the connection ends the answer,
+because a cut would then look like the end. The client gets the refusal with
+`Connection: close` and up to five seconds to end its upload. A 2xx or 3xx
+is relayed beside the upload, and both connections stay usable if the
+body arrives in full. If the server ends its side after such an answer, the
+rest of the upload has five seconds. If the client ends the body early, the
+server learns it and may complete its answer. If the server closes without
+an answer, the client gets a 502. A warning in the log names each answered request whose body
+was not sent in full. With `Expect: 100-continue`, a final answer before
+the body starts ends the exchange.
+
 ### Malformed responses
 
 A response head may have at most 1 MiB, from the status line through the
