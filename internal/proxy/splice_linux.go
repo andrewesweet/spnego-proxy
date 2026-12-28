@@ -14,9 +14,14 @@ const (
 	// inside the kernel is cheaper than copying them through a buffer.
 	spliceWorthwhile = 32 << 10
 
-	// splicePipeSize is the space asked for in a pipe. The kernel may refuse,
-	// and then the pipe has 64 KiB.
-	splicePipeSize = 512 << 10
+	// splicePipeSize is the space asked for in a pipe, the most that Linux
+	// gives without privileges. A user with many pipes gets less. A busy tunnel
+	// fills it, and then needs half as many turns as with half the space.
+	splicePipeSize = 1 << 20
+
+	// spliceBodySize is the most that is taken of a message body at once. More
+	// did not help with bodies of 1 MiB.
+	spliceBodySize = 512 << 10
 
 	fSetPipeSize = 1031      // F_SETPIPE_SZ
 	spliceFlags  = 0x1 | 0x2 // SPLICE_F_MOVE | SPLICE_F_NONBLOCK
@@ -39,8 +44,18 @@ func getSplicePipe() (splicePipe, error) {
 	if err := syscall.Pipe2(fds[:], syscall.O_CLOEXEC|syscall.O_NONBLOCK); err != nil {
 		return splicePipe{}, os.NewSyscallError("pipe2", err)
 	}
-	_, _, _ = syscall.Syscall(syscall.SYS_FCNTL, uintptr(fds[0]), fSetPipeSize, splicePipeSize)
-	return splicePipe{r: fds[0], w: fds[1]}, nil
+	p := splicePipe{r: fds[0], w: fds[1]}
+	p.grow()
+	return p, nil
+}
+
+// grow asks for more space than the 64 KiB of a new pipe.
+func (p splicePipe) grow() {
+	for size := uintptr(splicePipeSize); size > 64<<10; size /= 4 {
+		if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(p.r), fSetPipeSize, size); errno == 0 {
+			return
+		}
+	}
 }
 
 // putSplicePipe takes back an empty pipe.
@@ -181,7 +196,7 @@ func spliceBody(dst, src net.Conn, n int64, timeout time.Duration) (int64, error
 		if timeout > 0 {
 			_ = src.SetReadDeadline(time.Now().Add(timeout))
 		}
-		taken, err := s.take(int(min(n, 1<<20)))
+		taken, err := s.take(int(min(n, spliceBodySize)))
 		switch {
 		case errors.Is(err, os.ErrDeadlineExceeded):
 			return n, errResponseTimeout
