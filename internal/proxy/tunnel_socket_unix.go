@@ -4,35 +4,35 @@ package proxy
 
 import "net"
 
+// withSocket calls f with the descriptor of a TCP connection. ok is false if
+// conn is something else.
+func withSocket(conn net.Conn, f func(fd uintptr)) (ok bool, err error) {
+	switch c := conn.(type) {
+	case interface{ Control(func(fd uintptr)) error }:
+		return true, c.Control(f)
+	case *net.TCPConn:
+		raw, err := c.SyscallConn()
+		if err == nil {
+			err = raw.Control(f)
+		}
+		return true, err
+	}
+	return false, nil
+}
+
 func socketAborted(conn net.Conn, writeOpen bool) bool {
-	tcp, ok := transportOf(conn).(*net.TCPConn)
-	if !ok {
-		return false
-	}
-	raw, err := tcp.SyscallConn()
-	if err != nil {
-		return true
-	}
 	aborted := false
-	err = raw.Control(func(fd uintptr) {
+	_, err := withSocket(transportOf(conn), func(fd uintptr) {
 		aborted = tcpAborted(int(fd), writeOpen)
 	})
 	return aborted || err != nil
 }
 
 func acknowledged(conn net.Conn) bool {
-	tcp, ok := conn.(*net.TCPConn)
-	if !ok {
-		return true
-	}
-	raw, err := tcp.SyscallConn()
-	if err != nil {
-		return true
-	}
 	empty := false
-	err = raw.Control(func(fd uintptr) {
+	ok, err := withSocket(conn, func(fd uintptr) {
 		n, err := pendingWrite(int(fd))
 		empty = err == nil && n == 0
 	})
-	return err != nil || empty
+	return !ok || err != nil || empty
 }
