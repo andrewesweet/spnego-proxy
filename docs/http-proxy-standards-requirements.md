@@ -550,7 +550,7 @@ A response with both fields keeps the response framing rules. The proxy removes 
 
 **Testing strategy**:
 
-- **White-box integration test**: `TestResponseWithoutBodyEndsAtHead` sends each kind with and without framing fields on both routes and asserts that the next response on the client connection is read correctly.
+- **White-box integration test**: `TestResponseWithoutBodyEndsAtHead` sends a response to HEAD, a 204 and a 304, with and without framing fields, on both routes and asserts that the next response on the client connection is read correctly. The `TestF2_*` tests cover the framing of 1xx responses.
 - **Traceability**: RFC 9112 §6.3.
 
 #### E10. Empty Line Before a Request

@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [1.3.13] - 2026-12-28
+
+
+### Fixed
+- Reject empty Kerberos encryption type lists before reading credentials
+- Check the time of each Kerberos service ticket before use
+- Try the other address family within short dial timeouts
+- Keep user information out of the log
+- Survive a malformed reply from the KDC
+
+## [1.3.12] - 2026-12-28
+
+
+### Fixed
+- Do not add a User-Agent to forwarded requests (#326)
+- Remove hop-by-hop fields from responses (#327)
+- Explain an upstream 407 with a 502 (#329)
+- Refuse a password file of more than 4096 bytes (#348)
+- Drain when a signal comes during the start (#359)
+
+### Security
+- Reject requests that cannot be forwarded unchanged (#328)
+
 ## [1.3.11] - 2026-12-27
 
 
@@ -202,6 +225,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Default -connect-ports to 443 instead of allowing all ports
 - Return 502 instead of raw relay when upstream response is unparseable
 - Zero password bytes after Kerberos client initialization
+[1.3.13]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.12...v1.3.13
+[1.3.12]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.11...v1.3.12
 [1.3.11]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.10...v1.3.11
 [1.3.10]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.9...v1.3.10
 [1.3.9]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.8...v1.3.9
