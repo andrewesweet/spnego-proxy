@@ -223,12 +223,9 @@ func (s *ClientSession) commitTunnel(req *http.Request, peer net.Conn, reader *h
 	// The agreement is the first write towards the client. It must
 	// share the tunnel's progress clocks and abort handling, without
 	// blocking the upload or counting the head as tunnel payload.
-	t.halves[1].agreement = func(client net.Conn) error {
-		if reply != nil {
-			_, err := client.Write(reply)
-			return err
-		}
-		return writeConnectOK(client, resp)
+	t.halves[1].agreement = reply
+	if reply == nil {
+		t.halves[1].agreement = connectOK(resp)
 	}
 	slog.Debug("CONNECT tunnel established", "target", req.Host, "client_addr", s.clientAddr)
 }

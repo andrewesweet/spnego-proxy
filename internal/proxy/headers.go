@@ -82,28 +82,25 @@ func injectVia(header http.Header, proto, pseudonym string) {
 	appendHeaderValue(header, headerVia, strings.TrimPrefix(proto, "HTTP/")+" "+pseudonym)
 }
 
-// writeConnectOK writes a raw CONNECT 2xx response to conn without using
+// connectOK returns a raw CONNECT 2xx response, made without
 // http.Response.Write, which would emit Content-Length: 0 and Connection:
 // close headers. Per RFC 9110 §9.3.6, a successful CONNECT response consists
 // only of a status line and optional headers — there is no message body, so
 // Content-Length is semantically meaningless. HTTP clients like Bun and undici
 // interpret Content-Length: 0 literally and close the connection before the
 // TLS handshake can begin.
-func writeConnectOK(conn net.Conn, resp *http.Response) error {
-	var buf strings.Builder
+func connectOK(resp *http.Response) []byte {
+	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "HTTP/%d.%d %d %s\r\n",
 		resp.ProtoMajor, resp.ProtoMinor,
 		resp.StatusCode, http.StatusText(resp.StatusCode))
 	// The response reader already removed hop-by-hop fields. Preserve
 	// the remaining fields, including repeats, without framing the tunnel.
-	if err := resp.Header.WriteSubset(&buf, map[string]bool{
+	_ = resp.Header.WriteSubset(&buf, map[string]bool{ // a buffer takes everything
 		headerContentLength: true, "Transfer-Encoding": true, headerTrailer: true,
-	}); err != nil {
-		return err
-	}
+	})
 	buf.WriteString("\r\n")
-	_, err := io.WriteString(conn, buf.String())
-	return err
+	return buf.Bytes()
 }
 
 // removeHopByHop deletes the hop-by-hop fields that requests and responses

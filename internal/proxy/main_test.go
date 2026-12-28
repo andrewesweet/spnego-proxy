@@ -1303,7 +1303,7 @@ func TestHandleClientCONNECTAsSecondRequest(t *testing.T) {
 		t.Fatalf("resp1 status %d, want 200", resp1.StatusCode)
 	}
 
-	// CONNECT response is written via writeConnectOK as a raw status line
+	// CONNECT response is made by connectOK as a raw status line
 	// (no Content-Length), so read it manually rather than via
 	// http.ReadResponse (which would try to drain a body).
 	statusLine, err := reader.ReadString('\n')
