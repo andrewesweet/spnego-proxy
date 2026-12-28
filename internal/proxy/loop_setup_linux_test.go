@@ -103,7 +103,7 @@ func TestLoopSetupMatchesGeneralPath(t *testing.T) {
 
 func runSetupScript(t *testing.T, script setupScript, field string) string {
 	t.Helper()
-	requests := new(lockedBuffer) // the lines of each request in order
+	var requests [4]lockedBuffer // what each connection brought, with the lines of the request in order
 	var connections atomic.Int32
 	upstream := startRawTCPServer(t, func(conn net.Conn) {
 		n := int(connections.Add(1)) - 1
@@ -116,10 +116,10 @@ func runSetupScript(t *testing.T, script setupScript, field string) string {
 			}
 		}
 		slices.Sort(head)
-		_, _ = requests.Write([]byte(strings.Join(head, "")))
+		_, _ = requests[n].Write([]byte(strings.Join(head, "")))
 		script.answer(n, conn)
 		echo, _ := io.ReadAll(r)
-		_, _ = requests.Write(append(append([]byte("then "), echo...), '\n'))
+		_, _ = requests[n].Write(append(append([]byte("then "), echo...), '\n'))
 	})
 	addr := upstream.Addr()
 	if script.refused {
@@ -171,7 +171,11 @@ func runSetupScript(t *testing.T, script setupScript, field string) string {
 	waitServe(t, served, rawIOTimeout)
 	_ = upstream.ln.Close()
 	upstream.wg.Wait()
-	return got + "\nserver: " + requests.String()
+	got += "\nserver: "
+	for i := range requests {
+		got += requests[i].String()
+	}
+	return got
 }
 
 // openSetups starts n set-ups that wait for the upstream proxy's answer. The
