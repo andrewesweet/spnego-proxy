@@ -74,3 +74,7 @@ that the idea came from the first list.
   cannot finish its answer. Blood completes the record first. Go and Rust end the transport.
 - Fewer system calls did not show as less CPU time in two ideas of Blood and one of Rust.
 - A buffer sized for a usual token is too small for a user with a very long name.
+- Linux can reset a new connection by itself if the last ACK of the handshake and the first data arrive
+  together and two CPUs handle them. A connection from the proxy to its upstream can meet this too. Without
+  the separate ACK (`TCP_QUICKACK` set to 0 before `connect`) a test without a proxy had 0 resets in 2.3
+  million connections, and 20 in 1.8 million with it. A connection to a client cannot be protected.

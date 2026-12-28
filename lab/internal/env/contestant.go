@@ -89,7 +89,7 @@ func (c Contestant) BuildTo(ctx context.Context, profile, out string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := c.CheckClang(ctx, cmdStr); err != nil {
+	if err := c.CheckClang(ctx); err != nil {
 		return err
 	}
 	root, err := repoRoot()

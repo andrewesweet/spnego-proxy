@@ -221,35 +221,12 @@ func (x *exchange) echo(head string, u uri) {
 // direct serves a request on the bypass route, over a connection of its own.
 func (x *exchange) direct(method string, u uri, fields map[string][]string, body []byte) bool {
 	s := x.s
-	address := u.host
-	if h, err := url.Parse("http://" + u.host); err != nil {
-		x.refuse(400, "http_request_error", "")
-		return false
-	} else if h.Port() == "" {
-		address = net.JoinHostPort(h.Hostname(), "80")
-	}
-	if s.fault == "octets-wrong-route" {
-		address = s.proxy
-	}
-	far, cause := x.dial(address, nil)
+	far := x.directDial(u)
 	if far == nil {
-		x.refuseFor(cause)
 		return false
 	}
 	defer far.close()
-	t := s.spoil(method, u, false)
-	if !strings.HasPrefix(t, "/") {
-		if t == "" && method == "OPTIONS" {
-			t = "*"
-		} else {
-			t = "/" + t
-		}
-	}
-	head := method + " " + t + " HTTP/1.1\r\nHost: " + u.leak + u.host + "\r\nConnection: close\r\n"
-	if len(fields["content-length"]) > 0 {
-		head += fmt.Sprintf("Content-Length: %d\r\n", len(body))
-	}
-	if _, err := io.WriteString(far.conn, head+"\r\n"+string(body)); err != nil {
+	if _, err := io.WriteString(far.conn, x.directHead(method, u, fields, len(body))+string(body)); err != nil {
 		x.lost(far, err)
 		return false
 	}
@@ -261,4 +238,40 @@ func (x *exchange) direct(method string, u uri, fields map[string][]string, body
 	}
 	status, got := split(answer)
 	return x.pass(far, br, status, got, false)
+}
+
+// directDial connects to the target itself, or refuses.
+func (x *exchange) directDial(u uri) *peer {
+	address := u.host
+	if h, err := url.Parse("http://" + u.host); err != nil {
+		x.refuse(400, "http_request_error", "")
+		return nil
+	} else if h.Port() == "" {
+		address = net.JoinHostPort(h.Hostname(), "80")
+	}
+	if x.s.fault == "octets-wrong-route" {
+		address = x.s.proxy
+	}
+	far, cause := x.dial(address, nil)
+	if far == nil {
+		x.refuseFor(cause)
+	}
+	return far
+}
+
+// directHead is the header section of a request to the target itself.
+func (x *exchange) directHead(method string, u uri, fields map[string][]string, length int) string {
+	t := x.s.spoil(method, u, false)
+	if !strings.HasPrefix(t, "/") {
+		if t == "" && method == "OPTIONS" {
+			t = "*"
+		} else {
+			t = "/" + t
+		}
+	}
+	head := method + " " + t + " HTTP/1.1\r\nHost: " + u.leak + u.host + "\r\nConnection: close\r\n"
+	if len(fields["content-length"]) > 0 {
+		head += fmt.Sprintf("Content-Length: %d\r\n", length)
+	}
+	return head + "\r\n"
 }

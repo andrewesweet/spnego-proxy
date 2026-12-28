@@ -11,8 +11,8 @@
   },
   {
     "name": "blood",
-    "clang": 19,
+    "clang": 20,
     "run": "blood --version",
-    "want": "blood 0.0.23 (#304e45c1"
+    "want": "blood 0.0.25 (store vintage #e480e909)"
   }
 ]

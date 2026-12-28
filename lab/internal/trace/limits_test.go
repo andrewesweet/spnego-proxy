@@ -128,6 +128,75 @@ func TestLimitsOfTheRules(t *testing.T) {
 	}
 }
 
+// The upstream answers the first CONNECT with a 407 and resets that connection. The
+// second one goes over f2. The end of f1 says nothing about it, and that of f2 does.
+func TestOnlyTheAnsweringConnectionCounts(t *testing.T) {
+	const own = "Proxy-Status: spnego-proxy; received-status=403"
+	second := func(evs ...Event) *Record {
+		return upstream(append([]Event{reply(2*ms, "f1", "407"), at(2*ms, "f1", EvRest, "", 0), at(3*ms, "f1", EvRst, "down", 0),
+			at(4*ms, "f2", EvConn, "", 0), ask(4*ms, "f2", 2, "b")}, evs...)...)
+	}
+	refused := func(evs ...Event) *Record {
+		return second(append([]Event{reply(5*ms, "f2", "403te"), says(6*ms, 403, own)}, evs...)...)
+	}
+	body := []Event{at(7*ms, "f2", EvBody, "", 10), at(8*ms, "f2", EvBodyEnd, "", 0)}
+	seen := func(n int64) []Event {
+		return append(slices.Clone(body), at(9*ms, "c", EvRefBody, "", n), at(9*ms, "c", EvWhole, "", n), at(10*ms, "c", EvEnd, "down", 0))
+	}
+	tunnel := func(evs ...Event) *Record {
+		return second(append([]Event{reply(5*ms, "f2", "200"), says(6*ms, 200)}, evs...)...)
+	}
+	aborted := func(rst Event, evs ...Event) *Record {
+		rst.Text = "read"
+		return second(append([]Event{reply(5*ms, "f2", "200"), rst}, evs...)...)
+	}
+	lost := says(8*ms, 502, "Proxy-Status: spnego-proxy; error=connection_terminated")
+	late := Hard + 20*ms
+	for _, c := range []struct {
+		name    string
+		rec     *Record
+		now     time.Duration
+		verdict string
+		rule    string
+	}{
+		{"the refusal stalls", refused(), late, Waiting, "TUNNEL-9"},
+		{"the refusal stalls for more than R", refused(), LimitR + late, Rejected, "TUNNEL-9"},
+		{"the refusal is cut by a reset", refused(at(7*ms, "f2", EvRst, "down", 0)), late, Rejected, "TUNNEL-9"},
+		{"the refusal is cut by FIN", refused(at(7*ms, "f2", EvFin, "down", 0)), late, Rejected, "TUNNEL-9"},
+		{"the client sees the cut", refused(at(7*ms, "f2", EvRst, "down", 0), at(8*ms, "c", EvReset, "down", 0), at(8*ms, "c", EvGone, "", 0)), late, Accepted, ""},
+		{"the refusal comes whole", refused(seen(10)...), 11 * ms, Waiting, "TUNNEL-8"},
+		{"the refusal loses its last bytes", refused(seen(5)...), 11 * ms, Rejected, "TUNNEL-9"},
+		{"the refusal never comes", refused(body...), late, Rejected, "TUNNEL-9"},
+		{"the tunnel loses a byte", tunnel(at(7*ms, "c", EvSend, "up", 5), took(8*ms, "up", 5, "read")), late, Rejected, "TUNNEL-12"},
+		{"the tunnel is cut before it loses a byte", tunnel(at(7*ms, "c", EvSend, "up", 5), took(8*ms, "up", 5, "read"), at(9*ms, "f2", EvRst, "down", 0),
+			at(10*ms, "c", EvReset, "down", 0), at(10*ms, "c", EvGone, "", 0), at(10*ms, "f2", EvGone, "", 0), Event{T: 10 * ms, Conn: "p", Kind: EvLog, Off: 5, Text: "remote_aborted"}), late, Accepted, ""},
+		{"the proxy had read the 200", aborted(at(6*ms, "f2", EvRst, "down", 0), lost), 9 * ms, Rejected, "TUNNEL-4"},
+	} {
+		got, rule := verdict(c.rec, c.now)
+		if got != c.verdict || rule != c.rule && c.rule != "" {
+			t.Errorf("%s: %s %s, want %s %s: %+v", c.name, got, rule, c.verdict, c.rule, Limits(c.rec, c.now, limitF))
+		}
+	}
+}
+
+// F starts with an abort of the tunnel, and not with that of the connection of a 407.
+func TestAbortBeforeTheTunnelStartsNoClock(t *testing.T) {
+	for _, c := range []struct {
+		conn string
+		want bool
+	}{{"f1", false}, {"f2", true}, {"c", true}} {
+		evs := []Event{reply(2*ms, "f1", "407"), at(3*ms, "f1", EvRst, "down", 0), at(4*ms, "f2", EvConn, "", 0), ask(4*ms, "f2", 2, "b"),
+			reply(5*ms, "f2", "200"), says(6*ms, 200)}
+		if c.conn != "f1" {
+			evs = append(evs, at(7*ms, c.conn, EvRst, "down", 0))
+		}
+		r := upstream(append(evs, at(limitF+10*ms, "f2", EvReset, "up", 0))...)
+		if got := slices.Contains(clocks(r, r.Events, len(r.Events)-1, limitF), "Fdrain"); got != c.want {
+			t.Errorf("after an abort of %s F may have passed: %v", c.conn, got)
+		}
+	}
+}
+
 // A target is compared as an authority: the host without case, the port as a number.
 func TestTheProxyMayWriteTheTargetInItsOwnWay(t *testing.T) {
 	for _, c := range []struct {

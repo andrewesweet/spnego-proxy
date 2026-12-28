@@ -1,6 +1,7 @@
 # Checking the referee
 
-The table has 570 expected failures and 5,042 expected passes. See the
+The table has 576 expected failures and 5,192 expected passes. See the
+[v2.3.7 cases and faults](V237.md), the
 [v2.3.6 cases and faults](V236.md), the
 [v2.3.5 cases and controls](V235.md), the
 [v2.3.4 coverage table](COVERAGE.md), the
@@ -9,8 +10,8 @@ The table has 570 expected failures and 5,042 expected passes. See the
 
 Cases that need the machine for themselves run last, one after the other.
 They judge only the plain reference and the faults, not the variants. That
-takes 456 expected passes out of the 5,446 before, and the four newest cases
-add 52.
+takes 456 expected passes out of the 5,446 before, and four cases
+of the same change add 52.
 
 ## Authenticated connections and authenticator times
 

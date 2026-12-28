@@ -152,8 +152,8 @@ func coverage(rec *Record) map[string]bool {
 		set("room comes after T", ok && cut != 0)
 	}
 	set("a CONNECT long after its connection", rec.Scenario.Hold > 0 && len(tl.asks) > 0)
-	for i, e := range tl.replies {
-		set("a target aborts right after the agreement", e.Kind == EvRst && i > 0 && classOf(tl.replies[i-1].Text) == "agreement" && e.T-tl.replies[i-1].T < 6*time.Millisecond)
+	if a := tl.lastReply(); len(a) > 1 {
+		set("a target aborts right after the agreement", classOf(a[0].Text) == "agreement" && a[1].Kind == EvRst && a[1].T-a[0].T < 6*time.Millisecond)
 	}
 	set("a full proxy refuses after W", rec.Scenario.Full && tl.head != nil && tl.head.Num == 503)
 	set("a client waits for a place", tl.full != 0 && tl.conns["f1"] > tl.connect)
