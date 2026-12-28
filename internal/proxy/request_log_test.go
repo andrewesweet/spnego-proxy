@@ -14,6 +14,7 @@ func TestRequestTargetLogs(t *testing.T) {
 		name, line, want string
 		status           int
 	}{
+		{"upstream CONNECT", "CONNECT " + host + " HTTP/1.1", "host=" + host, 200},
 		{"CONNECT warning", "CONNECT " + user + host + " HTTP/1.1", "target=" + host, 400},
 		{"CONNECT missing port", "CONNECT " + user + "Example.test HTTP/1.1", "target=Example.test", 400},
 		{"CONNECT with slashes", "CONNECT //" + user + host + " HTTP/1.1", "target=" + host, 400},
@@ -25,6 +26,7 @@ func TestRequestTargetLogs(t *testing.T) {
 		{"upstream GET", "GET HtTp://" + user + host + path + " HTTP/1.1", "uri=HtTp://" + host + path, 200},
 		{"GET embedded at", "GET http://testname:t@estpass@" + host + "?@value HTTP/1.1", "uri=http://" + host + "?@value", 200},
 		{"no user information", "GET http://" + host + path + " HTTP/1.1", "uri=http://" + host + path, 200},
+		{"origin form", "GET //path" + path + " HTTP/1.1", "uri=//path" + path, 200},
 		{"invalid port", "GET http://" + user + "Example.test:bad/ HTTP/1.1", `error="invalid request target"`, 400},
 		{"invalid URL", "GET http://" + user + host + "/a\x01b HTTP/1.1", `error="invalid request target"`, 400},
 		{"missing version", "GET http://" + host + "/plain", `error="malformed request"`, 400},
@@ -38,7 +40,7 @@ func TestRequestTargetLogs(t *testing.T) {
 				t.Errorf("status %d, want %d", resp.StatusCode, tc.status)
 			}
 			out := logs.String()
-			if strings.HasPrefix(tc.line, "CONNECT ") && !strings.Contains(out, "level=WARN") {
+			if tc.status == 400 && strings.HasPrefix(tc.line, "CONNECT ") && !strings.Contains(out, "level=WARN") {
 				t.Error("missing CONNECT warning")
 			}
 			if strings.Contains(out, "testname") || strings.Contains(out, "testpass") {

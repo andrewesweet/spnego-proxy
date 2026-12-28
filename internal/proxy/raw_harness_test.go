@@ -18,7 +18,7 @@ const rawIOTimeout = 5 * time.Second
 type rawTCPServer struct {
 	ln    net.Listener
 	mu    sync.Mutex
-	conns map[net.Conn]struct{}
+	conns map[net.Conn]struct{} // nil once the cleanup has closed them
 	wg    sync.WaitGroup
 }
 
@@ -36,6 +36,11 @@ func startRawTCPServer(t *testing.T, handle func(net.Conn)) *rawTCPServer {
 				return
 			}
 			s.mu.Lock()
+			if s.conns == nil {
+				s.mu.Unlock()
+				_ = conn.Close()
+				return
+			}
 			s.conns[conn] = struct{}{}
 			s.mu.Unlock()
 			s.wg.Go(func() {
@@ -55,6 +60,7 @@ func startRawTCPServer(t *testing.T, handle func(net.Conn)) *rawTCPServer {
 		for conn := range s.conns {
 			_ = conn.Close()
 		}
+		s.conns = nil
 		s.mu.Unlock()
 		s.wg.Wait()
 	})

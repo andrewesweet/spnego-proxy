@@ -36,6 +36,22 @@ func TestKDCFailureSettlesAttempt(t *testing.T) {
 	}
 }
 
+// A library failure becomes an ordinary error for the caller, and the next
+// request succeeds.
+func TestKDCFailureReturnsError(t *testing.T) {
+	kdc, _ := startLockoutKDC(t, 0)
+	p := newLockoutProvider(t, kdc, writePasswordFile(t, kdc.Principals[testKDCUser].Password, 0o600))
+	settings := p.settings
+	p.settings = append(p.settings, func(*client.Settings) { panic("private reply") })
+	if token, err := p.GetToken(); token != "" || err == nil || strings.Contains(err.Error(), "private reply") {
+		t.Fatal("library failure did not return a safe error")
+	}
+	p.settings = settings
+	if _, err := p.GetToken(); err != nil {
+		t.Fatalf("next request failed: %v", err)
+	}
+}
+
 // Exercise the same error boundary with offline reply bytes. There is
 // no network or credential access in the fuzz target.
 func FuzzKDCReply(f *testing.F) {
