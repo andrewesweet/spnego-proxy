@@ -43,10 +43,14 @@ func (s *byteSet) containsAll(p []byte) bool {
 var (
 	tokenBytes = newByteSet("!#$%&'*+-.^_`|~") // RFC 9110 §5.6.2
 	hostBytes  = newByteSet("-._")             // names and IPv4 addresses
-	// Bytes of a path and query that net/url leaves as they are. A percent sign
-	// is not among them, because its escape would have to be checked.
-	targetBytes = newByteSet("-._~!$&'()*+,;=:@/?")
-	valueBytes  = func() (s byteSet) {
+	// A path and query may hold everything but controls and spaces (HTTP-19).
+	targetBytes = func() (s byteSet) {
+		for c := range s {
+			s[c] = c > ' ' && c != 0x7f
+		}
+		return s
+	}()
+	valueBytes = func() (s byteSet) {
 		for c := ' '; c < 0x7f; c++ {
 			s[c] = true
 		}

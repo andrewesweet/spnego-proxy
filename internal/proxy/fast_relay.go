@@ -225,11 +225,16 @@ func copyExactly(dst io.Writer, src io.Reader, n int64) (int64, error) {
 }
 
 // parseSentRequest returns the request whose rewritten head is given, for the
-// general path to finish or to report.
+// general path to finish or to report. It overwrites the path in head.
 func parseSentRequest(head []byte) *http.Request {
+	method, rest, _ := bytes.Cut(head, []byte(" "))
+	if string(method) != http.MethodConnect {
+		// The target may hold octets that net/http refuses. Nobody needs it here.
+		target, _, _ := bytes.Cut(rest, []byte(" "))
+		head = hideTargetPath(head, string(method), string(target))
+	}
 	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(head)))
 	if err != nil {
-		method, _, _ := bytes.Cut(head, []byte(" "))
 		return &http.Request{Method: string(method), Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{}}
 	}
 	return req

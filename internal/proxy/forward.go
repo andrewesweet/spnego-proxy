@@ -446,8 +446,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 
 	slog.Debug("proxy request", "method", req.Method, "uri", targetWithoutUserinfo(req.Method, req.RequestURI), "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia), "iter", iter)
 	resp, up, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, s.proxyConn, req, func() error { //nolint:bodyclose // finishReply closes it
-		keepEmptyOptionsPath(req, true)
-		return req.WriteProxy(s.proxyConn)
+		return writeRequest(s.proxyConn, req, true)
 	}, func() (*http.Response, error) {
 		return s.observeInterim(readUpstreamResponse(s.upstreamReader, req, s.cfg.Pseudonym))
 	})

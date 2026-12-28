@@ -249,3 +249,49 @@ cooldown for FEAT-RULE-67, a future high water mark, microseconds from the
 clock, a cooldown on the wall clock and a wrapping counter for 68, and an
 installed grant and an uncounted failure for 69. The other tests caught
 13 more, one or more for each change.
+
+## Round two, contract v2.3.6
+
+Work started at 23:35 UTC on 27 December from `eac7db5` and the merge of
+the contract. Opus led and implemented the change. Astra reviewed the diff
+once. Counts include no merge and exclude this log.
+
+| Part of HTTP-19 | Added | Removed | Approximate active minutes |
+| --- | ---: | ---: | ---: |
+| Reading and design | 0 | 0 | 5 |
+| Proxy code | 148 | 44 | 3 |
+| Tests and fuzz registration | 246 | 6 | 7 |
+| README and standards document | 9 | 1 | 2 |
+
+No new dependency, `unsafe`, FFI or C.
+
+- **Cause.** `net/http` parses the target into a decoded path and encodes it
+  again when it writes. Its parser also refuses a lone percent sign.
+- **Design.** The parser now gets `/` in place of the path and query. So it
+  still checks the authority, on which routing, Host and user information
+  depend. `RequestURI` holds the received target. Controls and DEL are
+  checked there. A small writer puts the received path into the request line
+  that `net/http` writes. This also replaced the special case for OPTIONS
+  without a path.
+- **Rejected.** `URL.Opaque` goes out unchanged and needs no writer. But
+  `net/http` adds a scheme to it if it starts with `//`, and an origin
+  server must get such a path as it is. Writing the whole head ourselves
+  would mean to write trailers, chunks and `Expect` too.
+- **The short way** copied the line already. Its set of octets is wider now,
+  so a path with a percent sign no longer takes the general path.
+- **`#`** passes unchanged like any other octet. Directly after the host it
+  gets 400, because there is no path to pass on.
+- **Cost.** One more allocation and 41 bytes for each request on the general
+  path. The short way allocates nothing, as before. Time on this machine
+  varied more between two runs than between the versions.
+
+Astra found four points and all were valid. The test of refused targets
+turned debug logging on and so never took the short way. The writer reported
+a wrong count after a failed write, which no caller used. The fuzz test
+ignored the limit of the head, and the README was wrong about OPTIONS
+with a query. Eleven planted faults were caught, two of them only after
+another test.
+
+Conform passed all 243 wire rules. Native had 0 failed and 0 without a check.
+Both trace areas accepted seeds 7741 and 120361 with `-known none`. `check`
+and the tests with the race detector passed.
