@@ -726,7 +726,19 @@ def slow(tmp):
         s.sendall(f"GET http://{at}/ HTTP/1.1\r\nHost: {at}\r\n\r\n".encode())
         head, took = read_head(s), time.monotonic() - start
         assert b" 504 " in head and 0.9 < took < 1.5, (head, took)
-        print(f"PASS slow: an upload of 6 s passes a limit of 1 s, and silence ends after {took:.2f} s")
+        # This server reads nothing. Its request fits into the kernel's buffers.
+        deaf = socket.socket()
+        deaf.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        deaf.bind(("127.0.0.1", 0))
+        deaf.listen()
+        at = f"127.0.0.1:{deaf.getsockname()[1]}"
+        s = socket.create_connection(("127.0.0.1", port), 20)
+        start = time.monotonic()
+        s.sendall(f"POST http://{at}/ HTTP/1.1\r\nHost: {at}\r\nContent-Length: 500000\r\n\r\n".encode() + b"x" * 500_000)
+        head, gone = read_head(s), time.monotonic() - start
+        assert b" 504 " in head and 0.9 < gone < 2.5, (head, gone)
+        print(f"PASS slow: an upload of 6 s passes a limit of 1 s. Silence ends after {took:.2f} s, "
+              f"and a server that reads nothing gets {gone:.2f} s")
     finally:
         p.kill()
         p.wait()
