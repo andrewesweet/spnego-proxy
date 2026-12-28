@@ -12,12 +12,19 @@ of [round-two.md](round-two.md) stay in force.
 4. Then up to eight ideas, one for each commit. Hand in binaries for a filter race as before.
 5. Name the headline metrics in the pull request, before the acceptance race. Astra gives one review.
 
+## Two measures that changed
+
+- **S5 is judged by the control group** (`active_cgroup_mib`), which includes kernel memory. The PSS of the process is shown
+  beside it and wins nothing. A step that only moves pages of the program file into the page cache is no gain.
+- **S4 on two cores is judged with its time.** Less CPU for each GiB does not count as a gain if the same bytes take
+  longer by more than 3 %.
+
 ## Where each proxy is behind
 
-- **Go:** S1max, S1 CPU with the LAN delay, S4 CPU on two cores, and kernel memory in S5.
-- **Rust:** S1max, S4 and S2 CPU on two cores, upload in S3. The echo of S5 took 27 ms instead of 20, because every
+- **Go:** S1max, S1 CPU with the LAN delay, and memory in S5 by the control group.
+- **Rust:** S1max, S2 CPU on two cores, upload in S3. The echo of S5 took 27 ms instead of 20, because every
   tunnel had been at rest. Look for a cheaper way to wake many at once.
-- **Blood:** kernel memory in S5 against Rust, and start-up. Elsewhere it is level or ahead.
+- **Blood:** the time of S4 on two cores, where it uses only one of them, memory in S5 against Rust, and start-up.
 
 ## Repairs before the ideas
 
@@ -25,4 +32,5 @@ They do not use up the allowance.
 
 - **Go:** the octets of the 2xx head set the idle clock of a tunnel back when they are written late, because the
   client's receive buffer is full. TUNNEL-16 counts bytes of the tunnel only.
+- **Go:** S1 p99 may have become worse, 1.070 [1.013, 1.350] on one core. Explain it or take the change back.
 - **All:** check that with TLS to the upstream proxy an end, a late session ticket and a key update leave the idle clock alone.

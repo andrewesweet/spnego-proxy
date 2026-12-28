@@ -84,14 +84,22 @@ Medians of the first 12 blocks. Bold is the best where the paired interval again
 | S3, CPU ms for each GiB, download | 88.2 | 89.0 | 86.0 |
 | S3, CPU ms for each GiB, upload | 92.4 | 98.4 | 89.2 |
 | S4, CPU ms for each GiB, one core | 77.0 | 76.8 | 76.1 |
-| the same, two cores | 108.2 | 111.5 | **77.3** |
+| the same, two cores, see below | 108.2 | 111.5 | 77.3 |
 | S4, GiB/s, one core | 12.7 | 12.8 | 12.9 |
 | S5, MiB with 1,600 tunnels, memory of the process | 5.2 | 4.8 | **3.6** |
 | S5, MiB with 1,600 tunnels, control group with kernel memory | 8.9 | **7.4** | 7.9 |
 | S8, start-up in ms | **18.5** | 19.6 | 19.2 |
 
 On one core the three are now level for opening tunnels and for bulk data in tunnels. Blood leads where many small requests
-arrive, and in bulk data on two cores.
+arrive.
+
+**S4 on two cores is a trade and no lead.** Blood uses one of the two cores there, and Go and Rust use both. For the same
+bytes Blood needed a median of 4.8 s, Go 3.7 s and Rust 3.8 s. So Blood spends less CPU and takes longer. The generator
+was near its limit for Go and Rust, so their true time may be shorter still.
+
+**The memory of the process flatters Go.** One of its steps gives up the pages of the program file after a burst. They stay in
+the page cache of the machine, so that frees nothing. The control group shows what the machine really gives: Go 0.898
+[0.885, 0.914] against round two, Rust 0.763 [0.756, 0.768], Blood 1.000. From round four on, S5 is judged by the control group.
 
 S5 reads the memory after 1 s without a byte. Rust's tunnels rest after 500 ms, so a tunnel that is quiet for a
 shorter time needs more than the table shows. The echo through 1,600 tunnels at once took Rust a median of 27 ms instead of
