@@ -224,12 +224,12 @@ func serveClient(ctx context.Context, conn net.Conn, cfg Config) (t *tunnel) {
 
 	s = &ClientSession{
 		ctx:        ctx,
-		conn:       conn,
+		conn:       newDirectConn(conn),
 		cfg:        cfg,
 		clientAddr: clientAddr,
-		reqReader:  newHeadReader(conn),
 		fast:       fastPathAllowed(&cfg),
 	}
+	s.reqReader = newHeadReader(s.conn)
 	if cfg.force != nil {
 		s.stopForce = context.AfterFunc(cfg.force, func() { _ = conn.Close() })
 		defer s.stopForce()
@@ -439,7 +439,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 		if conn == nil {
 			return false
 		}
-		s.proxyConn = newResponseConn(conn, s.cfg.ResponseTimeout)
+		s.proxyConn = newResponseConn(newDirectConn(conn), s.cfg.ResponseTimeout)
 		s.upstreamReader = newHeadReader(s.proxyConn)
 	}
 	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
@@ -462,10 +462,16 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 // be asked for twice.
 func (s *ClientSession) dropUnlessReusable() {
 	if err := checkReusable(s.proxyConn.Conn, s.upstreamReader); err != nil {
-		logNotReusable(err, s.clientAddr, s.cfg.Upstream)
-		_ = s.proxyConn.Close()
-		s.proxyConn = nil
+		s.dropProxyConn(err)
 	}
+}
+
+// dropProxyConn closes the kept upstream connection, which err says is not
+// reusable.
+func (s *ClientSession) dropProxyConn(err error) {
+	logNotReusable(err, s.clientAddr, s.cfg.Upstream)
+	_ = s.proxyConn.Close()
+	s.proxyConn = nil
 }
 
 // rejectUnsent logs and answers a request that the upstream proxy did not take.

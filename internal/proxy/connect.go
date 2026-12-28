@@ -465,11 +465,12 @@ func (t *tunnel) replyTLS12() {
 }
 
 func transportOf(conn net.Conn) net.Conn {
+	conn = plainConn(conn)
 	if tc, ok := conn.(*upstreamTLSConn); ok {
 		return tc.transport.Conn
 	}
 	if tc, ok := conn.(*tunnelConn); ok {
-		return tc.Conn
+		return plainConn(tc.Conn)
 	}
 	return conn
 }
