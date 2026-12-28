@@ -11,4 +11,6 @@ func newDirectConn(conn net.Conn) net.Conn { return conn }
 
 func plainConn(conn net.Conn) net.Conn { return conn }
 
-func (*directConn) sendIfSilent([]byte) (bool, error) { return false, net.ErrClosed }
+func (*directConn) sendIfSilent([]byte) (sent, waited bool, err error) {
+	return false, false, net.ErrClosed
+}

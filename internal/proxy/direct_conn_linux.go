@@ -178,12 +178,13 @@ func (c *directConn) write(fd uintptr) bool {
 // sendIfSilent writes p if the socket is open and has nothing to read, as
 // checkSocketSilent demands, and then waits for the answer. sent is false if it
 // is not silent, and err says why. The wait also ends at the read deadline; the
-// read that follows meets that again.
+// read that follows meets that again. If the socket does not take all of p at
+// once, sendIfSilent writes the rest and does not wait, and waited is false.
 //
 // A read after a plain write would come too early each time and find nothing.
 // Here Go's poller is ready for the answer before p leaves. It forgets what it
 // knew when the wait begins, so the look at the socket has to come after that.
-func (c *directConn) sendIfSilent(p []byte) (sent bool, err error) {
+func (c *directConn) sendIfSilent(p []byte) (sent, waited bool, err error) {
 	c.reading.Lock()
 	defer c.reading.Unlock()
 	c.writing.Lock()
@@ -192,7 +193,7 @@ func (c *directConn) sendIfSilent(p []byte) (sent bool, err error) {
 	if c.silent != nil {
 		c.out = nil
 		c.writing.Unlock()
-		return false, c.silent
+		return false, false, c.silent
 	}
 	full := c.outErr == syscall.EAGAIN
 	if full {
@@ -203,7 +204,7 @@ func (c *directConn) sendIfSilent(p []byte) (sent bool, err error) {
 	if full {
 		_, err = c.Write(p[n:])
 	}
-	return true, err
+	return true, !full, err
 }
 
 func (c *directConn) exchange(fd uintptr) bool {

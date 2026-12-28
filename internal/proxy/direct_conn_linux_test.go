@@ -114,14 +114,14 @@ func TestDirectConnSendIfSilent(t *testing.T) {
 	buf := make([]byte, 64<<10)
 	for i := range 2000 {
 		_ = conn.SetReadDeadline(time.Now().Add(rawIOTimeout))
-		if sent, err := conn.sendIfSilent([]byte("a")); !sent || err != nil {
+		if sent, _, err := conn.sendIfSilent([]byte("a")); !sent || err != nil {
 			t.Fatalf("round %d: sent %v, %v", i, sent, err)
 		}
 		if _, err := io.ReadFull(conn, buf[:1]); err != nil {
 			t.Fatalf("round %d: %v", i, err)
 		}
 	}
-	if sent, err := conn.sendIfSilent(make([]byte, 1<<20)); !sent || err != nil {
+	if sent, _, err := conn.sendIfSilent(make([]byte, 1<<20)); !sent || err != nil {
 		t.Fatalf("a large request: sent %v, %v", sent, err)
 	}
 
@@ -136,7 +136,7 @@ func TestDirectConnSendIfSilent(t *testing.T) {
 		conn, peer := newDirectTestPair(t)
 		c.before(peer)
 		time.Sleep(20 * time.Millisecond)
-		if sent, err := conn.sendIfSilent([]byte("request")); sent || !errors.Is(err, c.want) {
+		if sent, _, err := conn.sendIfSilent([]byte("request")); sent || !errors.Is(err, c.want) {
 			t.Errorf("%s: sent %v, %v, want %v", name, sent, err, c.want)
 		}
 	}
@@ -144,7 +144,7 @@ func TestDirectConnSendIfSilent(t *testing.T) {
 	// The wait ends at the deadline, and the request has been sent.
 	conn, peer = newDirectTestPair(t)
 	_ = conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
-	if sent, err := conn.sendIfSilent([]byte("ask")); !sent || err != nil {
+	if sent, _, err := conn.sendIfSilent([]byte("ask")); !sent || err != nil {
 		t.Fatalf("no answer: sent %v, %v", sent, err)
 	}
 	if _, err := conn.Read(buf); !isTimeoutError(err) {
@@ -168,5 +168,32 @@ func TestResponseLimitStartsWithRequest(t *testing.T) {
 	_, err := conn.Read(make([]byte, 1))
 	if took := time.Since(start); !errors.Is(err, errResponseTimeout) || took < limit || took > limit*7/4 {
 		t.Errorf("%v after %v, want the limit after %v", err, took, limit)
+	}
+}
+
+// TestResponseLimitStartsAfterBlockedWrite checks that the time in which the
+// server takes a request does not count towards the limit for its response.
+func TestResponseLimitStartsAfterBlockedWrite(t *testing.T) {
+	direct, peer := newDirectTestPair(t)
+	const limit = 200 * time.Millisecond
+	request := make([]byte, 16<<20) // more than both sockets hold
+	conn := newResponseConn(direct, limit)
+	go func() {
+		time.Sleep(2 * limit)
+		if _, err := io.CopyN(io.Discard, peer, int64(len(request))); err == nil {
+			time.Sleep(limit / 4)
+			_, _ = peer.Write([]byte("answer"))
+		}
+	}()
+	if sent, err := conn.sendIfSilent(request); !sent || err != nil {
+		t.Fatalf("sent %v, %v", sent, err)
+	}
+	buf := make([]byte, 8)
+	if n, err := conn.Read(buf); err != nil || string(buf[:n]) != "answer" {
+		t.Errorf("got %q, %v", buf[:n], err)
+	}
+	start := time.Now()
+	if _, err := conn.Read(buf); !errors.Is(err, errResponseTimeout) || time.Since(start) < limit*3/4 {
+		t.Errorf("silence gave %v after %v", err, time.Since(start))
 	}
 }

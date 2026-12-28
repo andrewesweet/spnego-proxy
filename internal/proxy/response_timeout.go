@@ -79,13 +79,18 @@ func (c *responseConn) Read(b []byte) (int, error) {
 }
 
 // sendIfSilent is directConn.sendIfSilent under the limit for a read. The first
-// Read after it finds the answer or meets the limit again.
+// Read after it finds the answer or meets the limit again. If the server took the
+// request slowly, that Read begins the wait.
 func (c *responseConn) sendIfSilent(p []byte) (sent bool, err error) {
 	if c.timeout > 0 {
 		c.asked = time.Now()
 		_ = c.SetReadDeadline(c.asked.Add(c.timeout))
 	}
-	return c.Conn.(*directConn).sendIfSilent(p)
+	sent, waited, err := c.Conn.(*directConn).sendIfSilent(p)
+	if !waited {
+		c.asked = time.Time{}
+	}
+	return sent, err
 }
 
 // ReadFrom lets a request body reach the server as it arrives. net/http holds
