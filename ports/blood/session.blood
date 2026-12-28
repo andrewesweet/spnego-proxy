@@ -152,7 +152,8 @@ fn Request.shown_uri(r: Request) -> str {
 }
 
 /// One client connection and everything that is done for it. It reads and
-/// writes buffers only; the event loop moves them.
+/// writes buffers only; the event loop moves them. What an open tunnel does not
+/// need is boxed, so that thousands of quiet ones stay small.
 pub struct Session {
     pub phase: Phase = .Head
     pub client: Wire
@@ -163,13 +164,14 @@ pub struct Session {
     /// `server` goes straight to `bound` and not to the upstream proxy.
     pub direct: bool = false
     pub bound: str = ""
-    /// An idle upstream connection, kept while a direct one is in use.
-    pub parked: Wire
+    /// At most one idle upstream connection, kept while a direct one is in use.
+    pub parked: Vec<Wire>
     /// Connections the event loop has to close.
     pub retired: Vec<Wire>
-    request: Option<Request> = .None
+    request: Option<Box<Request>> = .None
     token: str = ""
-    response: Option<Head> = .None
+    /// The head of a chunked response, which decides about its trailers.
+    response: Option<Box<Head>> = .None
     /// The current request is a HEAD, so nothing that answers it has a body.
     to_head: bool = false
     upload: Body
@@ -207,9 +209,9 @@ pub fn Session.new(fd: i32, serial: u64, peer: str, client_ip: str, now: u64) ->
     Session {
         client
         server: Wire.new()
-        parked: Wire.new()
         peer: peer.clone()
         client_ip: client_ip.clone()
+        parked: []
         retired: []
         upload: Body.new(.Empty, true)
         download: Body.new(.Empty, true)
@@ -358,7 +360,7 @@ fn Session.lose_upload(mut s: Session, move need: Need, now: u64) -> Turn {
 
 fn Session.expects_continue(s: Session) -> bool {
     match s.request {
-        .Some(r) => r.head.expects_continue(),
+        .Some(r) => r.view().head.expects_continue(),
         .None => false,
     }
 }
@@ -476,8 +478,7 @@ fn Session.retire_server(mut s: Session) {
 
 /// Closes the parked connection, if there is one.
 pub fn Session.retire_parked(mut s: Session) {
-    let old = std.mem.replace(mut s.parked, Wire.new())
-    if old.is_open() { s.retired.push(old) }
+    if (try s.parked.pop()).ok() is .Some(old) { s.retired.push(old) }
 }
 
 /// Ends the client connection once everything for it has been sent.
@@ -660,22 +661,22 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
     if bypass is .Some(pattern) {
         Log.event(.Debug, "noproxy bypass", [attr("host", host), attr("pattern", pattern), attr("method", method), attr("client_addr", s.peer)])
         if !connect && s.server.is_open() && s.direct && same_host(host, s.bound, "80") {
-            s.request = .Some(r)
+            s.request = .Some(Box.new(r))
             return .Ask(.Probe)
         }
         s.leave_server()
         s.direct = true
         s.bound = host.clone()
-        s.request = .Some(r)
+        s.request = .Some(Box.new(r))
         s.phase = .Dial
         return .Ask(.Dial(direct_address(host, if connect { "443" } else { "80" })))
     }
-    s.request = .Some(r)
+    s.request = .Some(Box.new(r))
     if !connect {
         if s.direct { s.leave_server() }
         // The parked connection goes to the upstream proxy, so this comes first.
         s.direct = false
-        if !s.server.is_open() { std.mem.swap(mut s.server, mut s.parked) }
+        if !s.server.is_open() && (try s.parked.pop()).ok() is .Some(old) { s.server = old }
         if s.server.is_open() { return .Ask(.Probe) }
     } else {
         s.retire_server()
@@ -709,7 +710,7 @@ pub fn Session.reuse(mut s: Session, idle: bool, cfg: Config, now: u64) -> Need 
 fn Session.leave_server(mut s: Session) {
     if s.server.is_open() && !s.direct {
         s.retire_parked()
-        std.mem.swap(mut s.server, mut s.parked)
+        s.parked.push(std.mem.replace(mut s.server, Wire.new()))
     } else {
         s.retire_server()
     }
@@ -758,7 +759,7 @@ pub fn Session.token_ready(mut s: Session, move result: Result<str, TokenError>,
 
 fn Session.request_names(s: Session) -> (str, str) {
     match s.request {
-        .Some(r) => (r.head.text(r.head.first), r.target.host.clone()),
+        .Some(r) => (r.view().head.text(r.view().head.first), r.view().target.host.clone()),
         .None => ("", ""),
     }
 }
@@ -783,7 +784,7 @@ pub fn Session.dial_failed(mut s: Session, cfg: Config, reply: Reply, why: str, 
 
 fn Session.is_connect(s: Session) -> bool {
     match s.request {
-        .Some(r) => r.target.form is .Authority,
+        .Some(r) => r.view().target.form is .Authority,
         .None => false,
     }
 }
@@ -795,7 +796,7 @@ pub fn Session.server_ready(mut s: Session, cfg: Config, now: u64) needs { Log, 
         return
     }
     let minor: u8 = match s.request {
-        .Some(r) => r.head.minor,
+        .Some(r) => r.view().head.minor,
         .None => 1,
     }
     write_direct_open(minor, cfg.pseudonym, mut s.client.tx)
@@ -805,6 +806,7 @@ pub fn Session.server_ready(mut s: Session, cfg: Config, now: u64) needs { Log, 
 
 fn Session.commit(mut s: Session, now: u64) {
     s.request = .None
+    s.response = .None
     s.setup = NEVER
     s.head_left = s.client.waiting()
     s.server.passed = 0
@@ -816,7 +818,8 @@ fn Session.commit(mut s: Session, now: u64) {
 
 fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, std.sys.Random } {
     let held = std.mem.take(mut s.request)
-    let .Some(r) = held else { return }
+    let .Some(kept) = held else { return }
+    let r = kept.take()
     let forwarding = Forwarding {
         forwarded_id: if cfg.forwarded && !s.direct { "_${random_hex(4)}" } else { "" }
         client_ip: if cfg.x_forwarded_for && !s.direct { s.client_ip.clone() } else { "" }
@@ -836,7 +839,8 @@ fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, st
         ])
     }
     r.sent_token = write_request(r.head, r.target, how, mut s.server.tx)
-    s.request = .Some(r)
+    kept.set(r)
+    s.request = .Some(kept)
     s.response = .None
     s.answered = false
     s.invited = false
@@ -894,7 +898,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
     s.scanned = 0
     if head.status == 101 { return s.bad_response(.UnparseableResponse, "unsolicited 101 response", cfg, now) }
     let (minor, connect): (u8, bool) = match s.request {
-        .Some(r) => (r.head.minor, r.target.form is .Authority),
+        .Some(r) => (r.view().head.minor, r.view().target.form is .Authority),
         .None => (1, false),
     }
     if connect && (head.status > 599 || (head.minor == 0 && head.has(TRANSFER_ENCODING))) {
@@ -918,7 +922,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
         }
         // A 407 on a reused connection says nothing about the previous token.
         // Decide before the refusal clears the request.
-        let report = !connect && s.request is .Some(r) && r.sent_token
+        let report = !connect && s.request is .Some(r) && r.view().sent_token
         let refused = s.bad_response(.UpstreamRejectedAuth, "upstream answered 407", cfg, now)
         return if report { .Ask(.Report) } else { refused }
     }
@@ -946,7 +950,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
     s.final_start = s.client.passed + s.client.waiting()
     write_response(head, how, mut s.client.tx)
     s.download = Body.new(framing, minor == 1)
-    s.response = .Some(head)
+    if framing is .Chunked { s.response = .Some(Box.new(head)) }
     s.setup = NEVER
     s.answered = true
     .Again
@@ -976,7 +980,7 @@ fn Session.bad_body(mut s: Session, cfg: Config, now: u64) -> Turn needs { Log }
     s.client.tx.truncate(s.client.sent + earlier)
     s.answered = false
     // The discarded response's Connection field no longer governs reuse.
-    s.keep = s.request is .Some(r) && !r.head.wants_close()
+    s.keep = s.request is .Some(r) && !r.view().head.wants_close()
     s.bad_response(.UnparseableResponse, "malformed or incomplete response body", cfg, now)
 }
 
@@ -988,7 +992,7 @@ fn Session.relay_body(mut s: Session, cfg: Config, now: u64) -> Turn needs { Log
             if s.download.done && s.download.framing is .Chunked && s.download.rechunk {
                 s.client.tx.push_str("0\r\n")
                 let ok = match s.response {
-                    .Some(h) => (try write_trailers(h, s.download.trailer_bytes(), mut s.client.tx)).is_ok(),
+                    .Some(h) => (try write_trailers(h.view(), s.download.trailer_bytes(), mut s.client.tx)).is_ok(),
                     .None => true,
                 }
                 if !ok { return s.bad_body(cfg, now) }
