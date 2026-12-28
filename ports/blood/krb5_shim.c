@@ -32,7 +32,28 @@ typedef struct {
     krb5_creds *creds;
     /* How much space a token for this ticket needs at most. */
     size_t room;
+    /* What stays the same in every AP-REQ for this ticket, or NULL. */
+    struct pattern *pattern;
 } ticket;
+
+/* A piece of a message in DER, and room to parse or repeat it. */
+typedef struct {
+    const uint8_t *at;
+    size_t len;
+} piece;
+
+/* The first AP-REQ for a ticket comes from the library, and all later ones
+ * repeat its bytes. Only the time, the subkey, the sequence number and the
+ * encryption change. */
+struct pattern {
+    krb5_key key;
+    /* Up to the ticket, and the encryption type behind it. */
+    piece request, etype;
+    /* Up to the checksum, and the subkey, whose last bytes are the key. */
+    piece who, subkey;
+    size_t key_len;
+    uint8_t bytes[];
+};
 
 static uint64_t now_ns(void) {
     struct timespec t;
@@ -379,6 +400,8 @@ int32_t proxy_krb_free(uint64_t handle) {
     if (t->login) krb5_init_creds_free(t->ctx, t->login);
     if (t->opts) krb5_get_init_creds_opt_free(t->ctx, t->opts);
     if (t->reply.data) krb5_free_data_contents(t->ctx, &t->reply);
+    if (t->pattern) krb5_k_free_key(t->ctx, t->pattern->key);
+    free(t->pattern);
     if (t->creds) krb5_free_creds(t->ctx, t->creds);
     if (t->who) krb5_free_principal(t->ctx, t->who);
     int rc = t->cc ? krb5_cc_destroy(t->ctx, t->cc) : 0;
@@ -490,6 +513,7 @@ int32_t proxy_krb_login(uint64_t handle, const uint8_t *password, size_t length,
 }
 
 static int ap_req(ticket *t, krb5_data *req);
+static struct pattern *learn(ticket *t, const krb5_data *req);
 
 /* The caller's buffer for a token, and a bound on what goes around the
  * AP-REQ. TOKEN_ROOM is the same in krb5.blood. */
@@ -531,7 +555,10 @@ int32_t proxy_krb_service(uint64_t handle, const char *spn, uint64_t budget,
     krb5_data trial = {0};
     if (!rc) rc = ap_req(s, &trial);
     if (!rc && trial.length > TOKEN_ROOM - TOKEN_WRAP) rc = KRB5KRB_ERR_FIELD_TOOLONG;
-    if (!rc) s->room = trial.length + TOKEN_WRAP + TOKEN_SPREAD;
+    if (!rc) {
+        s->room = trial.length + TOKEN_WRAP + TOKEN_SPREAD;
+        s->pattern = learn(s, &trial);
+    }
     if (s) krb5_free_data_contents(s->ctx, &trial);
     free(t->discovered);
     t->discovered = NULL;
@@ -569,6 +596,181 @@ static const uint8_t ap_req_start[] = "\x06\x09\x2a\x86\x48\x86\xf7\x12\x01\x02\
 /* NegTokenInit offers just the Kerberos mechanism, as in RFC 4178. */
 static const uint8_t mechs[] = "\xa0\x0d\x30\x0b\x06\x09\x2a\x86\x48\x86\xf7\x12\x01\x02\x02";
 
+/* Takes the element with this tag off the front of from. */
+static int der_take(piece *from, uint8_t tag, piece *body) {
+    const uint8_t *p = from->at;
+    size_t left = from->len, len;
+    if (left < 2 || p[0] != tag) return -1;
+    len = p[1];
+    p += 2;
+    left -= 2;
+    if (len & 0x80) {
+        size_t n = len & 0x7f;
+        if (!n || n > 3 || n > left) return -1;
+        for (len = 0; n; n--, left--) len = len << 8 | *p++;
+    }
+    if (len > left) return -1;
+    *body = (piece){p, len};
+    *from = (piece){p + len, left - len};
+    return 0;
+}
+
+static uint8_t *put(uint8_t *p, piece what) { return memcpy(p - what.len, what.at, what.len); }
+
+/* [tag] INTEGER for a number below 2^31, before p. */
+static uint8_t *put_number(uint8_t *p, uint8_t tag, uint32_t value) {
+    uint8_t *end = p;
+    do *--p = (uint8_t)value; while (value >>= 8);
+    if (*p & 0x80) *--p = 0;
+    p = der_wrap(p, 0x02, (size_t)(end - p));
+    return der_wrap(p, tag, (size_t)(end - p));
+}
+
+/* The authenticator, before p. The key fills the end of the subkey. */
+static uint8_t *put_authenticator(uint8_t *p, const struct pattern *a, int64_t at,
+                                  const uint8_t *key, uint32_t number) {
+    uint8_t *end = p;
+    time_t sec = (time_t)(at / 1000000);
+    struct tm utc;
+    char text[32];
+    if (!gmtime_r(&sec, &utc) || strftime(text, sizeof text, "%Y%m%d%H%M%SZ", &utc) != 15) return NULL;
+    p = put_number(p, 0xa7, number);
+    p = put(p, a->subkey);
+    memcpy(p + a->subkey.len - a->key_len, key, a->key_len);
+    p = put(p, (piece){(const uint8_t *)text, 15});
+    p = der_wrap(p, 0x18, 15);
+    p = der_wrap(p, 0xa5, 17);
+    p = put_number(p, 0xa4, (uint32_t)(at % 1000000));
+    p = put(p, a->who);
+    p = der_wrap(p, 0x30, (size_t)(end - p));
+    return der_wrap(p, 0x62, (size_t)(end - p));
+}
+
+/* Puts the rest of the AP-REQ before len bytes of ciphertext at p. */
+static uint8_t *put_request(uint8_t *p, const struct pattern *a, size_t len) {
+    uint8_t *end = p + len;
+    p = der_wrap(p, 0x04, len);
+    p = der_wrap(p, 0xa2, (size_t)(end - p));
+    p = put(p, a->etype);
+    p = der_wrap(p, 0x30, (size_t)(end - p));
+    p = der_wrap(p, 0xa4, (size_t)(end - p));
+    p = put(p, a->request);
+    p = der_wrap(p, 0x30, (size_t)(end - p));
+    return der_wrap(p, 0x6e, (size_t)(end - p));
+}
+
+/* Finds the parts that stay in an AP-REQ of the library. It then puts the same
+ * message together from them. If that is not the same to the last byte, there
+ * is no pattern, and the library makes every token for this ticket. */
+static struct pattern *learn(ticket *t, const krb5_data *req) {
+    piece all = {(const uint8_t *)req->data, req->length}, rest, body, inner, cipher, etype;
+    if (der_take(&all, 0x6e, &rest) || all.len || der_take(&rest, 0x30, &body) || rest.len) return NULL;
+    piece request = body;
+    for (uint8_t tag = 0xa0; tag <= 0xa3; tag++) if (der_take(&body, tag, &inner)) return NULL;
+    request.len -= body.len;
+    if (der_take(&body, 0xa4, &rest) || body.len || der_take(&rest, 0x30, &inner) || rest.len) return NULL;
+    etype = inner;
+    if (der_take(&inner, 0xa0, &body)) return NULL;
+    etype.len -= inner.len;
+    if (der_take(&inner, 0xa2, &rest) || inner.len || der_take(&rest, 0x04, &cipher) || rest.len) return NULL;
+
+    /* The pattern keeps the plain authenticator behind the request. */
+    struct pattern *a = calloc(1, sizeof *a + req->length + cipher.len);
+    uint8_t *again = malloc(req->length + cipher.len + TOKEN_SPREAD);
+    int good = 0;
+    if (!a || !again) goto done;
+    memcpy(a->bytes, req->data, req->length);
+    a->request = (piece){a->bytes + (request.at - (const uint8_t *)req->data), request.len};
+    a->etype = (piece){a->bytes + (etype.at - (const uint8_t *)req->data), etype.len};
+    krb5_data plain = {.length = (unsigned)cipher.len, .data = (char *)a->bytes + req->length};
+    krb5_enc_data sealed = {.enctype = t->creds->keyblock.enctype,
+                            .ciphertext = {.length = (unsigned)cipher.len, .data = (char *)cipher.at}};
+    if (krb5_k_create_key(t->ctx, &t->creds->keyblock, &a->key) ||
+        krb5_k_decrypt(t->ctx, a->key, KRB5_KEYUSAGE_AP_REQ_AUTH, NULL, &sealed, &plain)) goto done;
+    piece text = {(const uint8_t *)plain.data, plain.length};
+    if (der_take(&text, 0x62, &rest) || der_take(&rest, 0x30, &body) || rest.len) goto done;
+    size_t plain_len = (size_t)(text.at - (const uint8_t *)plain.data);
+    a->who = body;
+    for (uint8_t tag = 0xa0; tag <= 0xa3; tag++) if (der_take(&body, tag, &inner)) goto done;
+    a->who.len -= body.len;
+    piece usec, sec, number, key;
+    if (der_take(&body, 0xa4, &rest) || der_take(&rest, 0x02, &usec) ||
+        der_take(&body, 0xa5, &rest) || der_take(&rest, 0x18, &sec) || sec.len != 15) goto done;
+    a->subkey = body;
+    if (der_take(&body, 0xa6, &rest) || der_take(&rest, 0x30, &inner) || rest.len) goto done;
+    a->subkey.len -= body.len;
+    piece same = inner;
+    if (der_take(&inner, 0xa0, &rest) || der_take(&inner, 0xa1, &rest) || inner.len ||
+        der_take(&rest, 0x04, &key) || rest.len) goto done;
+    /* A new subkey is made for the encryption type of the ticket's key. */
+    if (same.len < etype.len || memcmp(same.at, etype.at, etype.len)) goto done;
+    size_t key_bytes, key_len;
+    if (krb5_c_keylengths(t->ctx, t->creds->keyblock.enctype, &key_bytes, &key_len) ||
+        key.len != key_len) goto done;
+    a->key_len = key_len;
+    if (der_take(&body, 0xa7, &rest) || body.len || der_take(&rest, 0x02, &number)) goto done;
+
+    struct tm utc = {0};
+    char when[16] = {0};
+    memcpy(when, sec.at, 15);
+    const char *read = strptime(when, "%Y%m%d%H%M%SZ", &utc);
+    if (!read || *read || usec.len > 4 || number.len > 5) goto done;
+    int64_t at = 0;
+    uint64_t value = 0;
+    for (size_t i = 0; i < usec.len; i++) at = at << 8 | usec.at[i];
+    for (size_t i = 0; i < number.len; i++) value = value << 8 | number.at[i];
+    at += (int64_t)timegm(&utc) * 1000000;
+    uint8_t *end = again + req->length + cipher.len + TOKEN_SPREAD;
+    uint8_t *p = value < 0x80000000 ? put_authenticator(end, a, at, key.at, (uint32_t)value) : NULL;
+    if (!p || (size_t)(end - p) != plain_len || memcmp(p, plain.data, plain_len)) goto done;
+    explicit_bzero(p, plain_len);
+    p = put_request(put(end, cipher), a, cipher.len);
+    good = (size_t)(end - p) == req->length && !memcmp(p, req->data, req->length);
+done:
+    free(again);
+    if (!good && a) {
+        if (a->key) krb5_k_free_key(t->ctx, a->key);
+        free(a);
+        a = NULL;
+    }
+    return a;
+}
+
+/* An AP-REQ that ends at end, made from the pattern. The library chooses the
+ * random parts and encrypts. NULL if anything fails. */
+static uint8_t *repeat(ticket *t, int64_t at, uint8_t *start, uint8_t *end) {
+    const struct pattern *a = t->pattern;
+    krb5_enctype etype = t->creds->keyblock.enctype;
+    /* The key, the number behind it, and the authenticator from the end. */
+    uint8_t random[64 + 4], keys[64], plain[2048], *req = NULL;
+    size_t key_bytes, key_len, len;
+    if (krb5_c_keylengths(t->ctx, etype, &key_bytes, &key_len) || key_bytes > 64 || key_len > 64 ||
+        a->who.len + a->subkey.len + TOKEN_SPREAD > sizeof plain) return NULL;
+    krb5_data octets = {.length = (unsigned)key_bytes + 4, .data = (char *)random};
+    krb5_keyblock sub = {.enctype = etype, .length = (unsigned)key_len, .contents = keys};
+    if (krb5_c_random_make_octets(t->ctx, &octets)) return NULL;
+    octets.length = (unsigned)key_bytes;
+    if (krb5_c_random_to_key(t->ctx, etype, &octets, &sub)) goto done;
+    uint32_t number;
+    memcpy(&number, random + key_bytes, 4);
+    /* As in the library: 30 bits, and never zero. */
+    number &= 0x3fffffff;
+    uint8_t *text = put_authenticator(plain + sizeof plain, a, at, keys, number ? number : 1);
+    if (!text) goto done;
+    krb5_data clear = {.length = (unsigned)(plain + sizeof plain - text), .data = (char *)text};
+    if (krb5_c_encrypt_length(t->ctx, etype, clear.length, &len) ||
+        (size_t)(end - start) < len + a->request.len + TOKEN_WRAP + 32) goto done;
+    krb5_enc_data sealed = {.enctype = etype,
+                            .ciphertext = {.length = (unsigned)len, .data = (char *)end - len}};
+    if (!krb5_k_encrypt(t->ctx, a->key, KRB5_KEYUSAGE_AP_REQ_AUTH, NULL, &clear, &sealed))
+        req = put_request(end - sealed.ciphertext.length, a, sealed.ciphertext.length);
+done:
+    explicit_bzero(random, sizeof random);
+    explicit_bzero(keys, sizeof keys);
+    explicit_bzero(plain, sizeof plain);
+    return req;
+}
+
 static int64_t clock_usec(krb5_context ctx) {
     krb5_timestamp sec;
     krb5_int32 usec;
@@ -593,6 +795,19 @@ static int ap_req(ticket *t, krb5_data *req) {
 
 size_t proxy_krb_room(uint64_t handle) { return ((ticket *)(uintptr_t)handle)->room; }
 
+/* Puts the framing of GSS-API and SPNEGO before the AP-REQ from p to end. */
+static uint8_t *put_framing(uint8_t *p, const uint8_t *end) {
+    memcpy(p -= sizeof ap_req_start - 1, ap_req_start, sizeof ap_req_start - 1);
+    p = der_wrap(p, 0x60, (size_t)(end - p));
+    p = der_wrap(p, 0x04, (size_t)(end - p));
+    p = der_wrap(p, 0xa2, (size_t)(end - p));
+    memcpy(p -= (sizeof mechs - 1), mechs, (sizeof mechs - 1));
+    p = der_wrap(p, 0x30, (size_t)(end - p));
+    p = der_wrap(p, 0xa0, (size_t)(end - p));
+    memcpy(p -= sizeof spnego_oid - 1, spnego_oid, sizeof spnego_oid - 1);
+    return der_wrap(p, 0x60, (size_t)(end - p));
+}
+
 /* Blood chooses the time of the authenticator. It lies between first and
  * last in Unix microseconds. */
 int64_t proxy_krb_token(uint64_t handle, int64_t first, int64_t *last,
@@ -600,26 +815,20 @@ int64_t proxy_krb_token(uint64_t handle, int64_t first, int64_t *last,
     ticket *t = (ticket *)(uintptr_t)handle;
     krb5_data req = {0};
     int64_t n = -1;
-    if (!t->creds || krb5_set_real_time(t->ctx, (krb5_timestamp)(first / 1000000),
-                                        (krb5_int32)(first % 1000000))) goto done;
-    if (!ap_req(t, &req)) {
+    if (!t->creds) goto done;
+    uint8_t *end = out + out_cap, *p = NULL;
+    if (t->pattern && (p = repeat(t, first, out, end))) {
+        *last = first;
+    } else {
+        if (krb5_set_real_time(t->ctx, (krb5_timestamp)(first / 1000000), (krb5_int32)(first % 1000000)) ||
+            ap_req(t, &req)) goto done;
         *last = clock_usec(t->ctx);
-        if (*last >= first && (size_t)req.length + TOKEN_WRAP <= out_cap) {
-            uint8_t *end = out + out_cap, *p = end - req.length;
-            memcpy(p, req.data, req.length);
-            memcpy(p -= sizeof ap_req_start - 1, ap_req_start, sizeof ap_req_start - 1);
-            p = der_wrap(p, 0x60, (size_t)(end - p));
-            p = der_wrap(p, 0x04, (size_t)(end - p));
-            p = der_wrap(p, 0xa2, (size_t)(end - p));
-            memcpy(p -= (sizeof mechs - 1), mechs, (sizeof mechs - 1));
-            p = der_wrap(p, 0x30, (size_t)(end - p));
-            p = der_wrap(p, 0xa0, (size_t)(end - p));
-            memcpy(p -= sizeof spnego_oid - 1, spnego_oid, sizeof spnego_oid - 1);
-            p = der_wrap(p, 0x60, (size_t)(end - p));
-            n = end - p;
-            memmove(out, p, (size_t)n);
-        }
+        if (*last < first || (size_t)req.length + TOKEN_WRAP > out_cap) goto done;
+        p = memcpy(end - req.length, req.data, req.length);
     }
+    p = put_framing(p, end);
+    n = end - p;
+    memmove(out, p, (size_t)n);
 done:
     krb5_free_data_contents(t->ctx, &req);
     if (n < 0) snprintf(err, cap, "cannot make a Kerberos token");
