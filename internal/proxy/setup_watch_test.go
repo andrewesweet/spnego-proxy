@@ -65,11 +65,14 @@ func TestSetupContextEnds(t *testing.T) {
 func TestSetupContextIgnoresClientEnd(t *testing.T) {
 	client, conn := newTunnelTestTCPPair(t)
 	ctx := newSetupContext(context.Background(), conn, setupLookInterval)
-	ctx.answered()
+	ctx.hasAnswer()
 	_ = closeWrite(client)
 	time.Sleep(4 * setupLookInterval)
 	if err := ctx.Err(); err != nil {
 		t.Errorf("the set-up ended with %v", err)
+	}
+	if deadline, ok := ctx.Deadline(); !ok || deadline.IsZero() {
+		t.Error("the answer has changed the deadline")
 	}
 	ctx.end()
 	for deadline := time.Now().Add(rawIOTimeout); ; time.Sleep(setupLookInterval) {
@@ -82,6 +85,42 @@ func TestSetupContextIgnoresClientEnd(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("still watching %p", listed)
 		}
+	}
+}
+
+// TestSetupContextLimitIsExact checks that a set-up cannot be settled after its
+// limit, although the watch of another one is asleep, and that its functions run
+// soon after the limit.
+func TestSetupContextLimitIsExact(t *testing.T) {
+	_, other := newTunnelTestTCPPair(t)
+	first := newSetupContext(context.Background(), other, time.Minute)
+	defer first.end()
+	_, conn := newTunnelTestTCPPair(t)
+	const limit = 5 * time.Millisecond
+	for range 10 {
+		time.Sleep(setupLookInterval / 4)
+		ctx := newSetupContext(context.Background(), conn, limit)
+		called := make(chan time.Time, 1)
+		stop := ctx.AfterFunc(func() { called <- time.Now() })
+		deadline, _ := ctx.Deadline()
+		at := <-called
+		if late := at.Sub(deadline); late < 0 || late > setupLookInterval/2 {
+			t.Errorf("the function ran %v after the limit", late)
+		}
+		if stop() {
+			t.Error("stop reports true after the function ran")
+		}
+		ctx.end()
+
+		// Without the watch only the caller's own look is left.
+		ctx = newSetupContext(context.Background(), conn, limit)
+		setups.remove(ctx)
+		stop = ctx.AfterFunc(func() {})
+		time.Sleep(2 * limit)
+		if stop() || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Errorf("settled after the limit, Err is %v", ctx.Err())
+		}
+		ctx.end()
 	}
 }
 

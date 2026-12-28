@@ -137,7 +137,7 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 			s.commitTunnel(req, peer, reader, resp, nil, false)
 			return
 		}
-		ctx.answered()
+		ctx.hasAnswer()
 		closePeer := ctx.AfterFunc(func() { _ = peer.Close() })
 		resp.Close = true
 		appendHeaderValue(resp.Header, headerProxyStatus, "spnego-proxy; received-status="+strconv.Itoa(resp.StatusCode))

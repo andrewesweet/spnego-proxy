@@ -18,8 +18,10 @@ type setupContext struct {
 	parent context.Context
 	client net.Conn
 
-	mu       sync.Mutex
 	deadline time.Time // zero if there is none
+
+	mu       sync.Mutex
+	answered bool // the deadline does not count any more
 	err      error
 	done     chan struct{} // made when somebody asks for it
 	calls    []*setupCall
@@ -45,11 +47,7 @@ func newSetupContext(parent context.Context, client net.Conn, limit time.Duratio
 	return c
 }
 
-func (c *setupContext) Deadline() (time.Time, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.deadline, !c.deadline.IsZero()
-}
+func (c *setupContext) Deadline() (time.Time, bool) { return c.deadline, !c.deadline.IsZero() }
 
 func (c *setupContext) Done() <-chan struct{} {
 	c.mu.Lock()
@@ -63,9 +61,12 @@ func (c *setupContext) Done() <-chan struct{} {
 	return c.done
 }
 
+// Err does not wait for the watch to see the deadline, and neither does the stop
+// function of AfterFunc. So nobody settles a set-up after its limit.
 func (c *setupContext) Err() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.expire(time.Now())
 	return c.err
 }
 
@@ -85,6 +86,7 @@ func (c *setupContext) AfterFunc(f func()) (stop func() bool) {
 	return func() bool {
 		c.mu.Lock()
 		defer c.mu.Unlock()
+		c.expire(time.Now())
 		for i, other := range c.calls {
 			if other == call {
 				c.calls = append(c.calls[:i], c.calls[i+1:]...)
@@ -98,6 +100,18 @@ func (c *setupContext) AfterFunc(f func()) (stop func() bool) {
 func (c *setupContext) cancel(err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.finish(err)
+}
+
+// expire ends the context if its deadline has passed. The caller holds mu.
+func (c *setupContext) expire(now time.Time) {
+	if !c.answered && !c.deadline.IsZero() && !now.Before(c.deadline) {
+		c.finish(context.DeadlineExceeded)
+	}
+}
+
+// finish is cancel for a caller that holds mu.
+func (c *setupContext) finish(err error) {
 	if c.err != nil {
 		return
 	}
@@ -111,12 +125,11 @@ func (c *setupContext) cancel(err error) {
 	c.calls = nil
 }
 
-// answered takes the limit away, because the set-up has its answer. The rest of
-// a refusal may take longer.
-func (c *setupContext) answered() {
+// hasAnswer takes the limit away. The rest of a refusal may take longer.
+func (c *setupContext) hasAnswer() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.deadline = time.Time{}
+	c.answered = true
 }
 
 // end stops the watch.
@@ -135,26 +148,36 @@ func (c *setupContext) gone() bool {
 // followed by a long download, so only an abort counts. The early bytes of the
 // tunnel stay where they are.
 func (c *setupContext) look(now time.Time) {
-	deadline, limited := c.Deadline()
 	switch {
 	case c.parent.Err() != nil:
 		c.cancel(c.parent.Err())
 	case socketAborted(c.client, true):
 		c.cancel(context.Canceled)
-	case limited && !now.Before(deadline):
-		c.cancel(context.DeadlineExceeded)
+	default:
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.expire(now)
 	}
+}
+
+// remaining returns the time until the limit, if it still counts.
+func (c *setupContext) remaining(now time.Time) (time.Duration, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deadline.Sub(now), c.err == nil && !c.answered && !c.deadline.IsZero()
 }
 
 const setupLookInterval = 50 * time.Millisecond
 
 // setups holds the set-ups in progress.
-var setups setupWatch
+var setups = setupWatch{wake: make(chan struct{}, 1)}
 
 type setupWatch struct {
 	mu      sync.Mutex
 	head    *setupContext
 	running bool
+	next    time.Time     // when run looks again
+	wake    chan struct{} // for a limit before that
 }
 
 func (w *setupWatch) add(c *setupContext) {
@@ -166,7 +189,13 @@ func (w *setupWatch) add(c *setupContext) {
 	w.head = c
 	if !w.running {
 		w.running = true
+		w.next = time.Time{}
 		go w.run()
+	} else if !c.deadline.IsZero() && c.deadline.Before(w.next) {
+		select {
+		case w.wake <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -186,8 +215,14 @@ func (w *setupWatch) remove(c *setupContext) {
 
 // run looks at the set-ups until there are none.
 func (w *setupWatch) run() {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for wait := w.look(time.Now()); wait > 0; wait = w.look(time.Now()) {
-		time.Sleep(wait)
+		timer.Reset(wait)
+		select {
+		case <-timer.C:
+		case <-w.wake:
+		}
 	}
 }
 
@@ -202,9 +237,10 @@ func (w *setupWatch) look(now time.Time) time.Duration {
 	wait := setupLookInterval
 	for c := w.head; c != nil; c = c.next {
 		c.look(now)
-		if deadline, ok := c.Deadline(); ok && c.Err() == nil {
-			wait = min(wait, max(deadline.Sub(now), time.Millisecond))
+		if left, ok := c.remaining(now); ok {
+			wait = min(wait, max(left, time.Millisecond))
 		}
 	}
+	w.next = now.Add(wait)
 	return wait
 }
