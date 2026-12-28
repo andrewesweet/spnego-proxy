@@ -307,6 +307,9 @@ func (r *runner) findSaturation(ctx context.Context, c Contestant) (float64, err
 			return 0, fmt.Errorf("S7 %s: %w", c.Name, err)
 		}
 		rate := row.Metrics["throughput_rps"]
+		if row.Valid && rate <= 0 { // S1 leaves out a rate that a helper may have limited
+			row.InvalidReason = fmt.Sprintf("the generator used %.0f %% of its CPUs and the upstream %.0f %%, and %.0f %% is the limit", row.GenCPUShare*100, row.UpstreamShare*100, helperLimit*100)
+		}
 		if !row.Valid || rate <= 0 {
 			return 0, fmt.Errorf("S7 %s: no saturation rate: %s", c.Name, row.InvalidReason)
 		}
