@@ -154,9 +154,12 @@ pub struct Hub {
     released: Atomic<u64>
     /// Held while a loop accepts, so that errors and successes have one order.
     backoff: std.sync.Mutex<Backoff>
+    /// The token source. The authentication task holds it for one event at a
+    /// time. A loop only tries, and asks that task when it cannot have it.
+    guard: std.sync.Mutex<Guard>
 }
 
-pub fn Hub.new(move config: Config, move listener: std.os.Fd, move boxes: Vec<Mailbox>) -> Hub {
+pub fn Hub.new(move config: Config, move listener: std.os.Fd, move boxes: Vec<Mailbox>, move guard: Guard) -> Hub {
     Hub {
         config
         listener: std.os.into_raw(move listener)
@@ -173,6 +176,7 @@ pub fn Hub.new(move config: Config, move listener: std.os.Fd, move boxes: Vec<Ma
         stopping: Atomic.new(false)
         released: Atomic.new(0)
         backoff: std.sync.Mutex.new(Backoff {})
+        guard: std.sync.Mutex.new(move guard)
     }
 }
 
@@ -192,7 +196,8 @@ pub fn Hub.dismiss(h: Hub) {
 }
 
 pub fn Hub.free(move h: Hub) {
-    let Hub { boxes, tokens, names, upstream_names, finished, backoff, .. } = move h
+    let Hub { boxes, tokens, names, upstream_names, finished, backoff, guard, .. } = move h
+    let _ = std.sync.Mutex.into_inner(move guard)
     let _ = std.sync.Mutex.into_inner(move backoff)
     free_boxes(move boxes)
     std.sync.Channel.release(move tokens)
@@ -223,23 +228,23 @@ pub fn open_lanes(n: u64, mut boxes: Vec<Mailbox>) needs { std.sys.Poll } fails 
 
 /// Only this task can admit an attempt. The worker that owns the TGT
 /// returns it by the same queue as incoming requests, in completion order.
-pub fn token_task(hub: Hub, mut guard: Guard) needs { Kdc, std.sys.Fs, std.sys.Clock, Log, std.tasks.Tasks } {
+pub fn token_task(hub: Hub) needs { Kdc, std.sys.Fs, std.sys.Clock, Log, std.tasks.Tasks } {
     let reader = PasswordReader.new()
-    with_reader(hub, mut guard, reader)
+    with_reader(hub, reader)
     PasswordReader.release(move reader)
     let _ = hub.finished.send(())
 }
 
-fn with_reader(hub: Hub, mut guard: Guard, reader: PasswordReader) needs { Kdc, std.sys.Fs, std.sys.Clock, Log, std.tasks.Tasks } {
+fn with_reader(hub: Hub, reader: PasswordReader) needs { Kdc, std.sys.Fs, std.sys.Clock, Log, std.tasks.Tasks } {
     scope {
         let file = fork { reader.run() }
-        provide { Passwords.Live(reader) } { serve_tokens(hub, mut guard) }
+        provide { Passwords.Live(reader) } { serve_tokens(hub) }
         reader.requests.close()
         std.tasks.Task.join_ok(move file)
     }
 }
 
-fn serve_tokens(hub: Hub, mut guard: Guard) needs { Kdc, Passwords, std.sys.Clock, Log, std.tasks.Tasks } {
+fn serve_tokens(hub: Hub) needs { Kdc, Passwords, std.sys.Clock, Log, std.tasks.Tasks } {
     let work: std.sync.Channel<Attempt> = std.sync.Channel.unbounded()
     scope {
         let worker = fork {
@@ -249,36 +254,60 @@ fn serve_tokens(hub: Hub, mut guard: Guard) needs { Kdc, Passwords, std.sys.Cloc
             }
         }
         let stopping = false
-        while !stopping || guard.busy {
-            let wait = guard.recheck_in(std.sys.Clock.now()) ?? RECHECK
+        while !stopping || hub.guard.with({ mut g => g.busy }) {
+            let wait = hub.guard.with({ mut g => g.recheck_in(std.sys.Clock.now()) }) ?? RECHECK
             let .Ok(event) = hub.tokens.recv_timeout(wait) else {
-                if guard.recheck_in(std.sys.Clock.now()) is .Some(0) {
-                    guard.recheck()
+                hub.guard.with { mut g =>
+                    if g.recheck_in(std.sys.Clock.now()) is .Some(0) { g.recheck() }
                 }
                 continue
             }
             match move event {
                 .Stop => { stopping = true },
-                .Ask(ask) => guard.request(hub, work, ask),
-                .Done { attempt, result } => {
-                    let failure = guard.complete(attempt, result)
-                    let joined = std.mem.take(mut guard.joined)
-                    for a in joined {
-                        if failure is .Some(e) && !(a.retry && guard.ready()) {
-                            guard.answer(hub, a, true, .Err(e.clone()))
-                        } else { guard.answer(hub, a, true, try guard.issue()) }
-                    }
-                },
+                .Ask(ask) => hub.guard.with { mut g => g.request(hub, work, ask) },
+                .Done { attempt, result } => hub.guard.with { mut g => g.finish(hub, attempt, result) },
             }
         }
         work.close()
         std.tasks.Task.join_ok(move worker)
     }
     std.sync.Channel.release(move work)
-    guard.close() catch {
-        KdcError { text, .. } => Log.event(.Warn, "failed to close the authentication source", [attr("error", text)]),
+    let closed = hub.guard.with { mut g => try g.close() }
+    if closed is .Err(e) { Log.event(.Warn, "failed to close the authentication source", [attr("error", e.text)]) }
+}
+
+/// An attempt has ended, and with it the wait of all that joined it.
+fn Guard.finish(mut g: Guard, hub: Hub, move attempt: Attempt, move result: Result<Ticket, TokenError>)
+    needs { Kdc, std.sys.Clock, Log } {
+    let failure = g.complete(attempt, result)
+    let joined = std.mem.take(mut g.joined)
+    for a in joined {
+        if failure is .Some(e) && !(a.retry && g.ready()) {
+            g.answer(hub, a, true, .Err(e.clone()))
+        } else { g.answer(hub, a, true, try g.issue()) }
     }
 }
+
+/// A token for a loop, which must not wait. Only the plainest case of
+/// [[Guard.request]] is decided here: a good ticket that needs no refresh.
+/// Everything that the breaker has a say in goes to the authentication task.
+fn Guard.at_once(mut g: Guard) -> Option<Lent> needs { Kdc, std.sys.Clock } {
+    if !g.ready() || (!g.busy && std.sys.Clock.wall().ns >= g.source.refresh_at) { return .None }
+    match try g.issue() {
+        .Ok(token) => .Some(Lent { token, generation: g.generation, retry_at: g.retry_at() }),
+        .Err(_) => .None,
+    }
+}
+
+fn Hub.lend_token(h: Hub) -> Option<Lent> needs { Kdc, std.sys.Clock } {
+    let tried: Option<Option<Lent>> = h.guard.try_with { mut g => g.at_once() }
+    match move tried {
+        .Some(lent) => lent,
+        .None => .None,
+    }
+}
+
+struct Lent { token: str, generation: u64, retry_at: u64 }
 
 fn Guard.answer(g: Guard, hub: Hub, ask: TokenAsk, joined: bool, move result: Result<str, TokenError>) needs { std.sys.Clock } {
     hub.boxes[ask.lane].post(.Token {
@@ -506,7 +535,7 @@ fn Lane.new(id: u64, move poller: std.sys.Poller) -> Lane {
 
 /// Runs one event loop until the hub stops and its last session has ended.
 pub fn run_lane(hub: Hub, id: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let .Ok(poller) = hub.boxes[id].home.try_recv() else { return }
     let l = Lane.new(id, poller)
     l.watch_listener(hub, true)
@@ -528,7 +557,7 @@ pub fn run_lane(hub: Hub, id: u64)
 
 /// Waits for events once, and handles them and the timers that are due.
 fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } fails { std.sys.IoError } {
     let timeout = l.next_timeout(std.sys.Clock.now())
     std.sys.Poll.wait(mut l.poller, mut ready, timeout)?
     let now = std.sys.Clock.now()
@@ -582,7 +611,7 @@ fn Lane.abandon(mut l: Lane, hub: Hub) needs { std.sys.Net, std.sys.Poll, Socket
 
 /// Another task has posted a letter, freed a connection or asked for the end.
 fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if hub.force.load(.SeqCst) {
         l.abandon(hub)
         return
@@ -633,7 +662,7 @@ fn Lane.is_waiting(l: Lane, slot: u64, serial: u64, phase: Phase) -> bool {
 /// Takes one connection. The other loops see the listener as readable too, so
 /// the next one may go to any of them.
 fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if l.stopping || !l.accepting || hub.stopping.load(.SeqCst) { return }
     let max = hub.config.max_conns
     let above = max > 0 && hub.active.load(.SeqCst) >= max
@@ -708,7 +737,7 @@ fn Lane.promote(mut l: Lane, hub: Hub, i: u64, now: u64) -> bool {
 }
 
 fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, now: u64, above: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let peer = peer_of(fd)
     let ip = peer.ip()
     let session = Session.new(fd, l.next_serial(), peer.text(), ip.text(), now)
@@ -741,7 +770,7 @@ fn Lane.next_serial(mut l: Lane) -> u64 {
 }
 
 fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let i = ev.token.raw & ((1 << SLOT_BITS) - 1)
     let serial = ev.token.raw >> SLOT_BITS
     if i >= l.slots.len() || !l.slots[i].live { return }
@@ -801,7 +830,7 @@ fn Lane.read_server(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
 
 /// Lets a session go on until it waits for a socket, another task or the clock.
 fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     l.spares.lend(mut l.slots[i].session.client.tx)
     l.spares.lend(mut l.slots[i].session.server.tx)
     loop {
@@ -859,11 +888,21 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
 
 /// Does what a session asked for.
 fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
-    needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let report = need is .Report
     match move need {
         .Nothing => (),
         .Token | .Report => {
+            let plain = !report && !l.slots[i].session.retrying
+            let lent: Option<Lent> = if plain { hub.lend_token() } else { .None }
+            if lent is .Some(lent) {
+                l.slots[i].session.generation = lent.generation
+                l.slots[i].session.joined = false
+                l.slots[i].session.retry_at = lent.retry_at
+                let next = l.slots[i].session.token_ready(.Ok(lent.token), hub.config, now)
+                l.meet(hub, i, move next, now)
+                return
+            }
             let serial = l.next_serial()
             l.slots[i].session.pending = serial
             let _ = hub.tokens.send(.Ask(TokenAsk {
@@ -1195,7 +1234,7 @@ fn Lane.due_of(l: Lane, hub: Hub, i: u64) -> u64 {
 }
 
 fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if l.accept_at <= now {
         l.accept_at = NEVER
         l.watch_listener(hub, true)
