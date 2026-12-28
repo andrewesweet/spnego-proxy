@@ -447,6 +447,27 @@ test "one transfer through a pipe fills the bound and never passes it" {
     }
 }
 
+test "only the start of a long message is copied" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.l.slots[0].session.phase = .Head
+        say(mut r.client, GET_ONE)
+        r.go_on()
+        let _ = read_wire(mut far)
+        far.tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+        far.tx.push_bytes(pattern(100_000))
+        let _ = flush(mut far)
+        r.l.slots[0].session.server.bulky = false
+        assert r.l.read_server(0)
+        assert r.l.slots[0].session.server.rx.len() == HEAD_READ && r.l.slots[0].session.server.bulky
+        r.l.serve(r.hub, 0, 0)
+        assert r.l.read_server(0) && r.l.slots[0].session.client.piped >= WORTH_A_PIPE
+        close_wire(far)
+        r.end()
+    }
+}
+
 test "bulk data arrives in order before the end of the stream with or without splice" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
         for refused in [false, true] {

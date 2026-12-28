@@ -6,6 +6,9 @@ const READ: u8 = 1
 const WRITE: u8 = 2
 const ERRORS: u8 = 4
 const READ_SIZE: u64 = 65536
+/// The first read of a message. A long body stays behind it in the socket,
+/// where splice can take it, and is not copied through the proxy.
+const HEAD_READ: u64 = WORTH_A_PIPE
 const NEVER: u64 = 18_446_744_073_709_551_615
 const SLOT_BITS: u64 = 24
 const RETRY_FIRST: u64 = 5_000_000
@@ -789,7 +792,8 @@ fn Lane.read_client(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
         }
     }
     l.spares.lend(mut l.slots[i].session.client.rx)
-    read_wire(mut l.slots[i].session.client)
+    let most = if l.slots[i].session.phase is .Head { HEAD_READ } else { READ_SIZE }
+    read_some(mut l.slots[i].session.client, most)
 }
 
 /// The same for the server.
@@ -803,7 +807,7 @@ fn Lane.read_server(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
         }
     }
     l.spares.lend(mut l.slots[i].session.server.rx)
-    read_wire(mut l.slots[i].session.server)
+    read_some(mut l.slots[i].session.server, if l.slots[i].session.awaits_head() { HEAD_READ } else { READ_SIZE })
 }
 
 /// Lets a session go on until it waits for a socket, another task or the clock.
@@ -1235,10 +1239,13 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
 }
 
 /// Reads once. Answers whether any bytes arrived.
-fn read_wire(mut w: Wire) -> bool needs { std.sys.Net, OpenSsl } {
+fn read_wire(mut w: Wire) -> bool needs { std.sys.Net, OpenSsl } { read_some(mut w, READ_SIZE) }
+
+/// The same with at most `most` bytes, which TLS does not limit.
+fn read_some(mut w: Wire, most: u64) -> bool needs { std.sys.Net, OpenSsl } {
     if w.tls != 0 { return w.read_tls() }
     let f = std.os.from_raw(w.fd)
-    let got = try std.sys.Net.recv_upto(f, mut w.rx, READ_SIZE)
+    let got = try std.sys.Net.recv_upto(f, mut w.rx, most)
     let _ = std.os.into_raw(move f)
     match got {
         .Ok(0) => {
@@ -1246,7 +1253,7 @@ fn read_wire(mut w: Wire) -> bool needs { std.sys.Net, OpenSsl } {
             false
         },
         .Ok(n) => {
-            w.bulky = n == READ_SIZE
+            w.bulky = n == most
             true
         },
         .Err(e) => {
