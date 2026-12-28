@@ -152,15 +152,19 @@ async fn serve(options: &Options, tokens: queue::Tokens) -> Option<bool> {
         log!(Info, "listening", "addr" => options.addr, "proxy" => options.proxy,
             "via_pseudonym" => config.pseudonym);
     }
-    let drained = server::run(
+    // This function runs on the main thread, outside the runtime's workers. There, each new
+    // connection would wake that thread, which would then have to wake a worker.
+    let accepting = tokio::spawn(server::run(
         listener,
         config,
         max_conns,
         options.drain_timeout.limit(),
         shutdown,
-    )
-    .await;
-    Some(drained)
+    ));
+    match accepting.await {
+        Ok(drained) => Some(drained),
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
 }
 
 /// Builds what the sessions share. The error is a log message and its cause.
