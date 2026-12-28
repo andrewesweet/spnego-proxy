@@ -1111,3 +1111,187 @@ test "only a server that hears from us first waits for its ACK" {
         close_wire(door)
     }
 }
+
+/// Two event loops of one hub, and the far ends of the tunnels in the first.
+struct Pair {
+    hub: Hub
+    one: Lane
+    two: Lane
+    ready: Vec<std.sys.PollEvent>
+    clients: Vec<Wire>
+    servers: Vec<Wire>
+}
+
+fn new_pair(tunnels: u64) -> Pair
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, OpenSsl, TestC, Kdc, Log, std.sys.Clock } fails { std.sys.IoError, TlsError } {
+    let boxes: Vec<Mailbox> = Vec.new_linear()
+    open_lanes(2, mut boxes) catch { std.sys.IoError { kind, path } => {
+        free_boxes(move boxes)
+        fail std.sys.IoError { kind, path }
+    } }
+    let hub = Hub.new(test_config(""), std.os.from_raw(-1), move boxes, guard_of("", 3))
+    let (.Ok(first), .Ok(second)) = (hub.boxes[0].home.try_recv(), hub.boxes[1].home.try_recv()) else {
+        Hub.free(move hub)
+        fail TlsError { text: "no poller" }
+    }
+    let p = Pair { hub, one: Lane.new(0, first), two: Lane.new(1, second), ready: [], clients: [], servers: [] }
+    for i in 0..tunnels {
+        let (client, client_side) = socket_pair()
+        let (server, server_side) = socket_pair()
+        let _ = p.hub.active.fetch_add(1, .SeqCst)
+        p.one.admit(p.hub, client_side, 0, false)
+        p.one.slots[i].session.server = wire_on(server_side)
+        p.one.slots[i].session.server.serial = p.one.next_serial()
+        p.one.slots[i].session.direct = true
+        p.one.slots[i].session.phase = .Tunnel
+        p.one.serve(p.hub, i, 0)
+        p.clients.push(wire_on(client))
+        p.servers.push(wire_on(server))
+    }
+    p
+}
+
+/// Lets both loops handle what is there.
+fn Pair.go_on(mut p: Pair)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    for _ in 0..4 {
+        // A letter to itself keeps a loop without events from sleeping.
+        for b in p.hub.boxes { b.waker.wake() }
+        assert (try p.one.turn(p.hub, mut p.ready)).is_ok()
+        assert (try p.two.turn(p.hub, mut p.ready)).is_ok()
+    }
+}
+
+/// Sends `rounds` portions through each tunnel from its client.
+fn Pair.flood(mut p: Pair, rounds: u64, read: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    for _ in 0..rounds {
+        for i in 0..p.clients.len() {
+            let from = (p.clients[i].passed + p.clients[i].waiting()) / 8
+            for k in from..from + 12_000 { p.clients[i].tx.push_u64_be(k * 4 + i) }
+            let _ = flush(mut p.clients[i])
+        }
+        p.go_on()
+        for i in 0..p.servers.len() {
+            while read && read_wire(mut p.servers[i]) {}
+        }
+    }
+}
+
+fn Pair.end(move p: Pair) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl, Log } {
+    let Pair { hub, one, two, clients, servers, .. } = move p
+    one.abandon(hub)
+    two.abandon(hub)
+    assert hub.active.load(.SeqCst) == 0
+    for l in 0..hub.lanes { assert !hub.expects_tunnels(l) }
+    one.pipes.close()
+    two.pipes.close()
+    std.sys.Poll.close(mut one.poller) ?? ()
+    std.sys.Poll.close(mut two.poller) ?? ()
+    clients.drain_with { move w => close_wire(move w) }
+    servers.drain_with { move w => close_wire(move w) }
+    Hub.free(move hub)
+}
+
+/// What [[half_of]] chooses when each tunnel moves so many MiB in two steps.
+fn chosen_of(sizes: Vec<u64>) -> Vec<u64> {
+    let flows: Vec<Flow> = []
+    for part in [1u64, 3] {
+        for i in 0..sizes.len() { flows.push(Flow { slot: i, bytes: sizes[i] * 262_144 * part }) }
+    }
+    half_of(flows)
+}
+
+test "half of a flood is chosen, and never all of it" {
+    assert chosen_of([]) == [] && chosen_of([8]) == [] && chosen_of([8, 8]) == [0] && chosen_of([9, 8]) == [0]
+    assert chosen_of([8, 8, 8, 8]) == [0, 1] && chosen_of([90, 1, 1]) == [1, 2]
+    assert half_of([Flow { slot: 3, bytes: 100_000 }, Flow { slot: 4, bytes: 100_000 }]) == []
+}
+
+test "a busy loop gives half of a flood to one that sleeps" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(4)?
+        p.flood(2, true)
+        p.one.share(p.hub, 100 * LOOK, 99 * LOOK)
+        assert p.one.load.counting && p.one.live == 4
+        // Nobody reads any more, so there are bytes in every buffer and pipe.
+        p.flood(5, true)
+        p.flood(8, false)
+        assert p.one.pipes.open > p.one.pipes.empty.len()
+        p.one.share(p.hub, 101 * LOOK, 100 * LOOK)
+        assert p.one.live == 2 && p.hub.expects_tunnels(1)
+        assert !p.one.load.counting && p.one.load.flows.is_empty()
+        p.go_on()
+        assert p.one.live == 2 && p.two.live == 2 && !p.hub.expects_tunnels(1)
+        for i in 0..p.servers.len() {
+            say(mut p.servers[i], "back")
+        }
+        // The first loop hears nothing of a tunnel that it gave away.
+        p.hub.boxes[0].waker.wake()
+        assert (try p.one.turn(p.hub, mut p.ready)).is_ok()
+        for ev in p.ready { assert ev.token.raw == WAKE || p.one.slots[ev.token.raw & ((1 << SLOT_BITS) - 1)].live }
+        p.flood(9, true)
+        for i in 0..p.servers.len() {
+            let sent = p.clients[i].passed + p.clients[i].waiting()
+            for _ in 0..200 {
+                if p.servers[i].rx.len() == sent { break }
+                let _ = flush(mut p.clients[i])
+                p.go_on()
+                while read_wire(mut p.servers[i]) {}
+            }
+            assert p.servers[i].rx.len() == sent
+            let right = true
+            for k in 0..sent / 8 {
+                if std.bytes.load_u64_be(p.servers[i].rx.view_of(), k * 8) != k * 4 + i { right = false }
+            }
+            assert right
+            let _ = read_wire(mut p.clients[i])
+            assert std.bytes.eq(p.clients[i].rx.view_of(), "back")
+        }
+        // Each loop has its own pipes back, and an end reaches the other side.
+        assert p.one.pipes.open == p.one.pipes.empty.len() && p.two.pipes.open == p.two.pipes.empty.len()
+        for i in 0..p.clients.len() {
+            p.clients[i].finish = true
+            p.servers[i].finish = true
+            let _ = (flush(mut p.clients[i]), flush(mut p.servers[i]))
+        }
+        p.go_on()
+        assert p.one.live == 0 && p.two.live == 0
+        p.end()
+    }
+}
+
+test "tunnels stay where they are unless one loop is full and another sleeps" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for why in ["none", "calm", "busy", "ending"] {
+            let p = new_pair(2)?
+            p.one.share(p.hub, 100 * LOOK, 99 * LOOK)
+            p.flood(9, true)
+            match why {
+                "busy" => p.two.share(p.hub, 100 * LOOK, 30 * LOOK),
+                "ending" => p.two.leave_listener(p.hub),
+                _ => (),
+            }
+            let spent = if why == "calm" { LOOK / 10 * 8 } else { LOOK }
+            p.one.share(p.hub, 101 * LOOK, 99 * LOOK + spent)
+            assert (p.one.live == 1) == (why == "none")
+            assert p.hub.expects_tunnels(1) == (why == "none")
+            p.end()
+        }
+    }
+}
+
+test "a loop that has to end waits for the tunnels that were promised to it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(1)?
+        assert p.hub.sleeper(0, 100 * LOOK) is .Some(1)
+        // The next one finds it chosen already.
+        assert p.hub.sleeper(0, 101 * LOOK) is .None
+        p.two.leave_listener(p.hub)
+        assert p.two.live == 0 && p.hub.expects_tunnels(1) && p.hub.sleeper(0, 200 * LOOK) is .None
+        let slot = p.one.lift(0)
+        p.hub.boxes[1].post(.Tunnels { slots: [slot] })
+        // The end of the pair counts the open connections and the letters.
+        p.end()
+    }
+}
