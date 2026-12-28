@@ -190,7 +190,7 @@ test "the rest of an upload that nobody takes does not hold up the end" {
             assert s.drive(cfg, false, 0) is .Nothing
             assert (s.phase is .Closing) == (how == "no 100")
             match how {
-                "timeout" => { assert s.expire(cfg.response_timeout) is .Nothing },
+                "timeout" => { assert s.expire(cfg, cfg.response_timeout) is .Nothing },
                 "reset" => { s.server.broken = true },
                 "client left" => { s.client.eof = true },
                 "bad chunk" => s.client.rx.push_str("zz\r\n"),
@@ -218,7 +218,7 @@ test "a response head that stops halfway runs into the timeout during a blocked 
         s.server.rx.push_str("HTTP/1.1 413 Content")
         assert s.drive(cfg, false, 3) is .Nothing
         assert s.deadline(cfg) is .Some(at) && at == 3 + cfg.response_timeout
-        assert s.expire(3 + cfg.response_timeout) is .Nothing
+        assert s.expire(cfg, 3 + cfg.response_timeout) is .Nothing
         assert drain(mut s.client).starts_with("HTTP/1.1 504 ") && s.phase is .Closing
     }
 }
@@ -355,7 +355,7 @@ test "an answer that overtakes its upload ends both connections" {
             s.server.rx.push_str("HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n")
             let need = s.drive(cfg, false, 0)
             assert drain(mut s.client).contains("\r\nConnection: close\r\n")
-            assert s.phase is .Closing && s.parked.is_empty() && !s.server.is_open()
+            assert s.phase is .Closing && s.work[0].parked.is_empty() && !s.server.is_open()
             s.client.rx.push_str("rest $GET_ONE")
             let _ = s.drive(cfg, false, 0)
             assert drain(mut s.client) == "" && !s.server.is_open()
@@ -367,9 +367,88 @@ test "an answer that overtakes its upload ends both connections" {
 fn open_tunnel() -> Session {
     let s = Session.new(100, 1, "127.0.0.1:5000", "127.0.0.1", 0)
     s.server.fd = 101
-    s.bound = "a.example:443"
+    s.work = []
     s.phase = .Tunnel
     s
+}
+
+test "an open tunnel keeps nothing of its setup" {
+    // One gigabyte of memory holds two million of these.
+    assert std.mem.size_of<Slot>() <= 448
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("direct.example")
+        for direct in [false, true] {
+            let s = sent(GET_ONE, cfg, true)
+            s.server.rx.push_str(OK_ONE)
+            let _ = s.drive(cfg, false, 0)
+            let _ = drain(mut s.client)
+            assert s.phase is .Head && s.server.is_open()
+            // A direct request parks the connection to the upstream proxy.
+            s.client.rx.push_str("GET http://direct.example/ HTTP/1.1\r\nHost: direct.example\r\n\r\n")
+            assert s.drive(cfg, false, 0) is .Dial(_) && s.has_parked()
+            connect_server(mut s, cfg)
+            let _ = drain(mut s.server)
+            s.server.rx.push_str(OK_ONE)
+            let _ = s.drive(cfg, false, 0)
+            let _ = drain(mut s.client)
+            s.retired = []
+            if direct {
+                s.client.rx.push_str("CONNECT direct.example:443 HTTP/1.1\r\nHost: direct.example:443\r\n\r\n")
+                assert s.drive(cfg, false, 0) is .Dial(_)
+            } else {
+                s.client.rx.push_str(CONNECT_A)
+                forward(mut s, cfg)
+            }
+            if direct { connect_server(mut s, cfg) } else {
+                s.server.rx.push_str("HTTP/1.1 200 OK\r\n\r\n")
+                let _ = s.drive(cfg, false, 0)
+            }
+            assert s.phase is .Tunnel && s.work.is_empty() && !s.has_parked()
+            // The connection to the direct server, and then the parked one.
+            assert s.retired.len() == 2
+        }
+    }
+}
+
+test "every way out of a tunnel does without what its setup needed" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        for way in ["idle", "client", "server", "end", "tls12"] {
+            let s = open_tunnel()
+            let _ = s.drive(cfg, false, 0)
+            match way {
+                "idle" => { assert s.expire(cfg, cfg.idle_timeout) is .Nothing },
+                "client" => { s.client.broken = true },
+                "server" => { s.server.broken = true },
+                "end" => {
+                    s.client.eof = true
+                    s.server.eof = true
+                },
+                _ => {
+                    s.server.tls12 = true
+                    s.server.eof = true
+                },
+            }
+            for step in 1..4 {
+                let now = cfg.idle_timeout + step
+                let _ = s.drive(cfg, step == 3, now)
+                let _ = (s.reads_client(), s.reads_server(), s.awaits_head(), s.plain_up(), s.plain_down(), s.is_connect())
+                let _ = (s.deadline(cfg), s.hang_up(cfg, now), s.is_stuck())
+                s.touch(now)
+                let _ = drain(mut s.client)
+                let _ = drain(mut s.server)
+                s.wrote(Taken { server: true, client: true }, now)
+                s.server_deaf()
+                s.retire_parked()
+            }
+            assert s.ending.text() == match way {
+                "idle" => "idle_timeout",
+                "client" => "client_aborted",
+                "server" => "remote_aborted",
+                _ => "completed",
+            }
+        }
+    }
 }
 
 test "zero disables each request, response, setup and tunnel deadline" {
@@ -395,7 +474,7 @@ test "zero disables each request, response, setup and tunnel deadline" {
             assert tunnel.deadline(cfg).is_none() == (flag == "-idle-timeout")
             tunnel.server.tx.push_str("blocked")
             tunnel.wrote(Taken { client: false, server: false }, 0)
-            assert tunnel.server.stuck_since.is_some()
+            assert tunnel.server.stuck_since != NEVER
             tunnel.progress(SECOND)
             assert tunnel.deadline(cfg).is_none() == (flag == "-idle-timeout")
         }
@@ -451,7 +530,7 @@ test "a stalled reader stops the other side and then ends both directions" {
         }
         assert s.client.waiting() >= HIGH_WATER && s.client.waiting() <= HIGH_WATER + READ_SIZE
         assert s.deadline(cfg) is .Some(due) && due == 300 * MS
-        assert s.expire(300 * MS) is .Nothing && s.phase is .Cut
+        assert s.expire(cfg, 300 * MS) is .Nothing && s.phase is .Cut
         assert std.sys.Stdio.Capture.stderr_text()?.contains("tunnel closed after idle timeout")
     }
 }
@@ -932,7 +1011,7 @@ test "a malformed later request is answered and an unfinished one is not" {
             late.touch(20 * SECOND)
             assert late.drive(cfg, false, 20 * SECOND) is .Nothing
             assert late.deadline(cfg) is .Some(due) && due == cfg.read_timeout
-            let expired = late.expire(cfg.read_timeout)
+            let expired = late.expire(cfg, cfg.read_timeout)
             if text.is_empty() {
                 assert expired is .Close(_) && late.client.tx.is_empty()
             } else {
@@ -982,7 +1061,7 @@ test "an error for a HEAD request has no body, wherever it arises" {
             let _ = garbled.drive(cfg, false, 0)
             let late = client_says("$ask\r\n")
             forward(mut late, cfg)
-            let _ = late.expire(cfg.response_timeout)
+            let _ = late.expire(cfg, cfg.response_timeout)
             for got in [drain(mut looped.client), drain(mut garbled.client), drain(mut late.client)] {
                 assert got.starts_with("HTTP/1.1 50") && got.contains("Content-Length: ")
                 assert got.ends_with("\r\n\r\n") == (method == "HEAD")
@@ -1145,7 +1224,7 @@ test "a 407 on a second GET reports only a token sent on that GET" {
         for idle in [true, false] {
             let s = client_says(GET_ONE)
             forward(mut s, cfg)
-            s.generation = 1
+            s.work[0].generation = 1
             assert drain(mut s.server).contains("Proxy-Authorization: Negotiate ")
             s.server.rx.push_str(OK_ONE)
             assert s.drive(cfg, false, 0) is .Nothing
@@ -1199,11 +1278,11 @@ test "a 407 reports the ticket of the failed GET before accepting the next reque
         let s = client_says(GET_ONE)
         forward(mut s, cfg)
         s.joined = true
-        s.generation = 3
+        s.work[0].generation = 3
         let _ = drain(mut s.server)
         s.server.rx.push_str(CHALLENGE)
         assert s.drive(cfg, false, 1) is .Report
-        assert s.joined && s.generation == 3
+        assert s.joined && s.work[0].generation == 3
         assert s.phase is .Head
         assert drain(mut s.client).starts_with("HTTP/1.1 502 ")
         s.client.rx.push_str(GET_TWO)
@@ -1239,7 +1318,7 @@ test "CONNECT setup includes token waiting and a refusal closes even with pipeli
         let s = client_says("CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n$GET_TWO")
         assert s.drive(cfg, false, 0) is .Token
         assert s.deadline(cfg) is .Some(d) && d == 2 * SECOND
-        assert s.expire(2 * SECOND) is .Nothing
+        assert s.expire(cfg, 2 * SECOND) is .Nothing
         assert s.phase is .Closing
         let out = drain(mut s.client)
         assert out.starts_with("HTTP/1.1 504 ") && out.contains("Connection: close")
