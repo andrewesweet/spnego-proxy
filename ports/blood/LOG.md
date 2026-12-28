@@ -671,17 +671,25 @@ compared with 3df07db, the later ones with the state before them.
   [0.690, 0.758], S5 memory 0.888 [0.879, 0.898]. That commit has neither `loop`
   nor the repairs below.
 
-**Faults found and repaired.** The first two came from a list of faults in another
-port, the others from the one review by Astra. It also found two faults in
+**Faults found and repaired.** The first three came from faults in another port,
+the others from the one review by Astra. It also found two faults in
 idea 6, which went away with it. The lab had seen none of them.
 
 | Fault | Repair | Proof |
 | --- | --- | --- |
 | An answer or a token in the same turn as the end of S still counted | Nothing from the far side counts once S has passed | Two tests |
 | Bytes in the kernel's send buffer counted as sent, so R could end a slow upload | At the end of R the loop asks the kernel whether it was still sending | `process_checks.py slow` |
+| A server that refused an upload and then waited for its end never saw one | Once the answer has paused for 5 s, or for half of a shorter R, the proxy ends its side of the connection | `process_checks.py refused`, a test |
 | After a failed write one direction could hold 64 KiB above B | The last read takes only what is left of B | A test |
 | No token for a user with a name of 1,500 letters, only with `loop` | The trial AP-REQ gives the size of the buffer | `check_srv.sh` |
 | Two tests needed pipes above 64 KiB, which the kernel may refuse | They ask for the size that was granted | The tests |
+
+The end of a refused upload must not come at once. Some servers drop the rest of
+their answer when they see it, and `process_checks.py refused` holds both kinds.
+An answer that only the end of the connection ends gets no early end at all.
+Under TLS a record that is out in part is completed first, with 16 KiB at most.
+Then come `close_notify` and the FIN. A FIN in the middle of a record is an error
+that OpenSSL servers can't answer after.
 
 `process_checks.py clocks` fills the only loop with bulk tunnels, and the limits
 T, R and D and the end of a TLS 1.2 upstream still come within 50 ms.

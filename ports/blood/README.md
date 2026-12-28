@@ -173,6 +173,14 @@ A negative duration fails start-up with status 1. This covers `-dial-timeout`,
 | M | `-password-tries`, default `4` | Unaccepted proof sendings before a pause. Zero switches it off. |
 | Z | `-password-pause`, default `17m` | Pause after M unaccepted proof sendings. |
 
+A server that answers an upload with a 4xx or 5xx gets no more of it. Some servers
+go on with their answer only after the end of the request. So once the answer has
+paused for 5 s, or for half of R if that is shorter, the proxy ends its side of
+the connection and goes on reading the answer. An answer with neither
+Content-Length nor chunked coding gets no such early end, because a server that
+drops the rest there would leave a cut text that looks complete. That exchange
+waits for the server, and R limits it.
+
 The request head budget is 1 MiB (`1048576` octets) from the first request-line
 octet through the final CRLF. An otherwise valid head up to that limit is
 served. A head above the limit is rejected, even
