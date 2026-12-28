@@ -703,3 +703,18 @@ it is taken. It needs clang 19 with its runtime and `llvm-profdata` 19. On a
 machine with 8 CPUs the command was
 `LAB_GENERATOR_CPUS=6-7 LAB_UPSTREAM_CPUS=4-5 tools/profile.sh`, for a proxy on
 one core.
+
+## Round three, 28 December 2026
+
+**The compiler.** Blood 0.0.23 with clang 19 became 0.0.25 with clang 20. The
+code changed in one place: `std.sys.IoKind` has a new kind, `NotPermitted`, and
+`io_text` names it. No test had to change. Of the old profile not one function
+was still valid, since the layout of the code changed everywhere, so
+`proxy.profdata` is new. It was taken with clang 20.1.2 and `llvm-profdata` 20
+by the command that round two names above.
+
+Round two blamed `BLOOD_CC` for a `--pgo` that Blood 0.0.23 ignored without a
+word. The cause was narrower. That happened only if the file name in `BLOOD_CC`
+did not begin with `clang`. Version 0.0.25 refuses such a name with an error.
+With `BLOOD_CC=clang-20` the profile counts, and the binary is the same to the
+last byte as without the variable.
