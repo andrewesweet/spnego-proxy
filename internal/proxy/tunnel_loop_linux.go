@@ -330,11 +330,23 @@ func (l *tunnelLoop) turn(uintptr) bool {
 			}
 			l.advance(t)
 		}
+		l.arm()
 		if n < len(l.events) {
-			l.arm()
 			return false
 		}
+		// With a full batch each time, this goes on without Go's poller, which
+		// would report the deadline.
+		if l.due() {
+			l.clocks()
+		}
 	}
+}
+
+// due reports whether the deadline has passed.
+func (l *tunnelLoop) due() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return !l.deadline.IsZero() && !time.Now().Before(l.deadline)
 }
 
 func (l *tunnelLoop) poll() int {

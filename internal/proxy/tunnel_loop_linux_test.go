@@ -171,6 +171,74 @@ func TestLoopForcedShutdown(t *testing.T) {
 	waitForTunnels(t, keptDone)
 }
 
+// TestLoopClocksUnderLoad checks the clocks of a loop that always has more events
+// than it takes at once: a silent tunnel ends at its limit, and D ends the others.
+func TestLoopClocksUnderLoad(t *testing.T) {
+	l, err := newTunnelLoop()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go l.run() // until the end of the process, like the others
+	force, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var tunnels, limited, traffic sync.WaitGroup
+	var ends []net.Conn
+	open := func(timeout time.Duration, done *sync.WaitGroup) (net.Conn, net.Conn) {
+		client, conn := newTunnelTestTCPPair(t)
+		peer, server := newTunnelTestTCPPair(t)
+		tunnel := newTunnel(conn, peer, bufio.NewReader(conn), bufio.NewReader(peer), timeout)
+		tunnel.force = force
+		near, err := takeSocket(conn.(*net.TCPConn))
+		if err != nil {
+			t.Fatal(err)
+		}
+		far, err := takeSocket(peer.(*net.TCPConn))
+		if err != nil {
+			t.Fatal(err)
+		}
+		done.Add(1)
+		if !l.join(tunnel, near, far, done.Done) {
+			t.Fatal("the loop refused a tunnel")
+		}
+		ends = append(ends, client, server)
+		return client, server
+	}
+	for range len(l.events) + 48 {
+		client, server := open(0, &tunnels)
+		for _, c := range []net.Conn{client, server} {
+			traffic.Go(func() {
+				for chunk := make([]byte, 64<<10); ; {
+					if _, err := c.Write(chunk); err != nil {
+						return
+					}
+				}
+			})
+			traffic.Go(func() { _, _ = io.Copy(io.Discard, struct{ io.Reader }{c}) })
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	_, _ = open(300*time.Millisecond, &limited)
+	closesSoon := func(what string, group *sync.WaitGroup) <-chan struct{} {
+		closed := make(chan struct{})
+		go func() { group.Wait(); close(closed) }()
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s are still open after 5 s", what)
+		}
+		return closed
+	}
+	limitMet := closesSoon("the silent tunnel", &limited)
+	cancel()
+	closed := closesSoon("tunnels cut by D", &tunnels)
+	for _, c := range ends {
+		_ = c.Close()
+	}
+	traffic.Wait()
+	waitForDone(t, limitMet)
+	waitForDone(t, closed)
+}
+
 // TestLoopIdleClocks checks that each tunnel has its own idle clock: one that
 // moves stays open, and the silent ones beside it are cut at the limit.
 func TestLoopIdleClocks(t *testing.T) {
