@@ -5,7 +5,7 @@ A Blood implementation of `spnego-proxy`, an HTTP proxy that adds SPNEGO
 requests to an upstream proxy with a `Proxy-Authorization: Negotiate` header and
 keeps CONNECT tunnel payloads opaque.
 
-Build on Linux with Blood 0.0.23, MIT Kerberos and OpenSSL 3 development
+Build on Linux with Blood 0.0.25, MIT Kerberos and OpenSSL 3 development
 headers and libraries. From this directory run `blood build proxy.main -o proxy`,
 then `./proxy -help`. Run the port tests with `blood test`. The lab runs
 additional process checks with Python 3 and a disposable MIT KDC.
@@ -14,8 +14,9 @@ additional process checks with Python 3 and a disposable MIT KDC.
 
 The release build of the lab adds `--pgo use=proxy.profdata`. The profile tells
 the compiler which code runs often. It changes speed and size, never what the
-proxy does, and a build without it is complete. Leave `BLOOD_CC` unset: with
-it, Blood 0.0.23 ignores `--pgo` and says nothing.
+proxy does, and a build without it is complete. Take clang 20, which made the
+profile. Blood uses the newest `clang-NN` it finds, or the one in `BLOOD_CC`. It
+refuses `--pgo` if that name does not begin with `clang`.
 
 `tools/profile.sh` takes the profile. It builds a proxy that counts, runs the
 lab's scenarios S1max, S2, S3 and S4 on it for about four seconds each, and
