@@ -102,8 +102,8 @@ func TestHTTP10ClientGetsNoTransferEncoding(t *testing.T) {
 				if tt.reset {
 					// An orderly end would make the part look complete. The
 					// reset may discard bytes, so they are not checked.
-					if err == nil {
-						t.Errorf("a truncated body ended in order: %q", raw)
+					if err == nil || isTimeoutError(err) {
+						t.Errorf("a truncated body ended with %v, want a reset: %q", err, raw)
 					}
 					return
 				}

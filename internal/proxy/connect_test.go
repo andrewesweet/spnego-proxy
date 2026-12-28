@@ -1186,7 +1186,7 @@ func newTunnelTestConnections(t *testing.T, transport string) (client, conn, pee
 			upstream = &tunnelConn{Conn: upstream, tlsTransport: true}
 		}
 		raw := &tunnelConn{Conn: peer, tlsTransport: true}
-		tlsClient := tls.Client(raw, &tls.Config{RootCAs: roots, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12})
+		tlsClient := wholeRecords(raw, &tls.Config{RootCAs: roots, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12})
 		tlsServer := tls.Server(upstream, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, MaxVersion: version})
 		handshakeDone := make(chan error, 1)
 		go func() { handshakeDone <- tlsServer.Handshake() }()

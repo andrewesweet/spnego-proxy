@@ -36,9 +36,14 @@ var _ context.Context = (*setupContext)(nil)
 
 // newSetupContext starts to watch. The caller calls end when the set-up is over.
 func newSetupContext(parent context.Context, client net.Conn, limit time.Duration) *setupContext {
+	return newSetupContextSince(time.Now(), parent, client, limit)
+}
+
+// newSetupContextSince is newSetupContext for a set-up that began at start.
+func newSetupContextSince(start time.Time, parent context.Context, client net.Conn, limit time.Duration) *setupContext { //nolint:revive // the order of newSetupContext
 	c := &setupContext{parent: parent, client: client}
 	if limit > 0 {
-		c.deadline = time.Now().Add(limit)
+		c.deadline = start.Add(limit)
 	}
 	if earlier, ok := parent.Deadline(); ok && (c.deadline.IsZero() || earlier.Before(c.deadline)) {
 		c.deadline = earlier

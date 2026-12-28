@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -22,6 +23,14 @@ import (
 // request on a client connection takes the general path. A second one on the
 // upstream route can take the fast path, and splice.
 func forEachUpload(t *testing.T, timeout time.Duration, serve func(conn net.Conn, br *bufio.Reader, req *http.Request) bool, test func(t *testing.T, client net.Conn, br *bufio.Reader, host string)) {
+	t.Helper()
+	runUploads(t, timeout, false, serve, test)
+}
+
+// runUploads is forEachUpload for tests that may run at the same time. Each one
+// waits for its turn before it opens a connection, because the time limits of
+// all connections begin there.
+func runUploads(t *testing.T, timeout time.Duration, parallel bool, serve func(conn net.Conn, br *bufio.Reader, req *http.Request) bool, test func(t *testing.T, client net.Conn, br *bufio.Reader, host string)) {
 	t.Helper()
 	certPEM, keyPEM := generateTestCert(t)
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
@@ -32,6 +41,9 @@ func forEachUpload(t *testing.T, timeout time.Duration, serve func(conn net.Conn
 	roots.AppendCertsFromPEM(certPEM)
 	for _, route := range []string{"upstream", "fast", "TLS", "fast TLS", "direct"} {
 		t.Run(route, func(t *testing.T) {
+			if parallel {
+				t.Parallel()
+			}
 			secure := strings.HasSuffix(route, "TLS")
 			srv := startRawTCPServer(t, func(conn net.Conn) {
 				if secure {
@@ -151,8 +163,7 @@ func forEachRefusedUpload(t *testing.T, answer func(t *testing.T, conn net.Conn,
 					answer(t, conn, br, pause)
 					return false
 				}
-				forEachUpload(t, timeout, serve, func(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
-					t.Parallel()
+				runUploads(t, timeout, true, serve, func(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
 					writePostHead(t, client, host, size)
 					start, sent := time.Now(), make(chan struct{})
 					go func() {
@@ -189,7 +200,11 @@ func TestUploadRefusedByAServerThatReadsOn(t *testing.T) {
 	forEachRefusedUpload(t, func(t *testing.T, conn net.Conn, br *bufio.Reader, pause time.Duration) {
 		_, _ = io.WriteString(conn, refusalHead+"ref")
 		start := time.Now()
-		_, _ = io.Copy(io.Discard, br)
+		// A cut TLS record would be an error here, and OpenSSL would not send the
+		// rest of the answer then.
+		if _, err := io.Copy(io.Discard, br); err != nil {
+			t.Errorf("the request ended with %v", err)
+		}
 		if took := time.Since(start); took < pause*9/10 {
 			t.Errorf("the request ended %v after the last part of the answer, want %v", took, pause)
 		}
@@ -241,35 +256,79 @@ func answerInParts(t *testing.T, conn net.Conn, br *bufio.Reader, gap time.Durat
 	<-ended
 }
 
-// fullConn takes nothing more until the deadline, like a full socket.
-type fullConn struct {
-	net.Conn
-	ended chan struct{}
-}
-
-func (c fullConn) CloseWrite() error { close(c.ended); return nil }
-
 // The end of a stopped request must not hold up the answer. With TLS it is an
-// alert, and a server that reads nothing may leave no room for one. Then the
-// transport ends without it.
+// alert behind the rest of a record that the stop has cut off, and a server that
+// reads nothing leaves no room for either. It gets both once it reads.
 func TestUploadRefusedWithoutRoomForAnAlert(t *testing.T) {
-	_, _, peer, _ := newTunnelTestConnections(t, "tls")
-	stuck, far := net.Pipe() // nobody reads it
+	_, _, peer, upstream := newTunnelTestConnections(t, "tls")
+	tc := peer.(*upstreamTLSConn)
+	socket := tc.transport.Conn
+	stuck, far := net.Pipe() // nobody reads it yet
 	defer func() { _, _ = stuck.Close(), far.Close() }()
-	ended := make(chan struct{})
-	transport := peer.(*upstreamTLSConn).transport
-	transport.Conn = fullConn{stuck, ended}
+	tc.transport.Conn = stuck
+	written := make(chan error, 1)
+	go func() {
+		_, err := peer.Write(bytes.Repeat([]byte("x"), 32<<10))
+		written <- err
+	}()
+	if _, err := io.CopyN(socket, far, 100); err != nil { // the record has begun
+		t.Fatal(err)
+	}
+	tc.transport.keepRecords()
+	_ = peer.SetWriteDeadline(time.Now())
+	if err := <-written; err != errUploadStopped || !tc.transport.hasKept() { //nolint:errorlint // it is not wrapped
+		t.Fatalf("the stopped write gave %v", err)
+	}
+	_ = peer.SetWriteDeadline(time.Time{})
 	u := &upload{server: newResponseConn(peer, 0)}
 	start := time.Now()
 	u.endRequest()
 	if took := time.Since(start); took > time.Second {
 		t.Errorf("the answer waited %v for the alert", took)
 	}
-	select {
-	case <-ended:
-	case <-time.After(rawIOTimeout + lingerTimeout):
-		t.Error("the server never learns that the request has ended")
+	time.Sleep(20 * time.Millisecond)
+	go func() { _, _ = io.Copy(socket, far) }()
+	// The record that had begun, and nothing of the next one.
+	if n, err := io.Copy(io.Discard, upstream); n != tlsRecordSize || err != nil {
+		t.Errorf("the server read %d octets and then %v", n, err)
 	}
+}
+
+// blockedEnd is a connection whose end of the request blocks until release.
+type blockedEnd struct {
+	net.Conn
+	begun, release chan struct{}
+}
+
+func (c blockedEnd) CloseWrite() error {
+	close(c.begun)
+	<-c.release
+	return nil
+}
+
+// A read that is under way gets the answer although the end of the request
+// blocks. The end comes after half of the response timeout, the answer later.
+func TestReadGoesOnBesideABlockedEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, peer := net.Pipe()
+		conn := blockedEnd{server, make(chan struct{}), make(chan struct{})}
+		u := &upload{server: newResponseConn(conn, 400*time.Millisecond)}
+		u.server.onPause = u.endRequest
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			_, _ = peer.Write([]byte("x"))
+		}()
+		if n, err := u.server.Read(make([]byte, 1)); n != 1 || err != nil {
+			t.Errorf("read %d, %v", n, err)
+		}
+		select {
+		case <-conn.begun:
+		default:
+			t.Error("the request did not begin to end")
+		}
+		close(conn.release)
+		_, _ = server.Close(), peer.Close()
+	})
 }
 
 // A server may answer with success before it has read the body, and may need
@@ -415,8 +474,7 @@ func TestUploadAfterTheServerEndsASuccess(t *testing.T) {
 				received(conn.LocalAddr().String()) <- string(got[:n])
 				return false
 			}
-			forEachUpload(t, 0, serve, func(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
-				t.Parallel()
+			runUploads(t, 0, true, serve, func(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
 				writePostHead(t, client, host, len(body))
 				_, _ = io.WriteString(client, body[:1])
 				resp, err := http.ReadResponse(br, nil)

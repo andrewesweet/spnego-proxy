@@ -222,7 +222,7 @@ func (m *tokenMint) token(now time.Time, microsecond int) (string, error) {
 		return m.libraryToken(now, microsecond)
 	}
 	var random [aes.BlockSize + 4]byte // the confounder and the sequence number
-	if _, err := rand.Read(random[:]); err != nil {
+	if err := readRandom(random[:]); err != nil {
 		return "", err
 	}
 	now = now.UTC()

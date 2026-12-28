@@ -110,6 +110,12 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
+func (b *lockedBuffer) reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
 // captureSlog redirects the default logger into a buffer for one test.
 func captureSlog(t *testing.T) *lockedBuffer {
 	t.Helper()

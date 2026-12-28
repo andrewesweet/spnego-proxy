@@ -189,21 +189,10 @@ func handleClientCtx(ctx context.Context, conn net.Conn, cfg Config) {
 // serveClient serves the requests of one connection. If the last one opened a
 // tunnel, it returns the tunnel, which then owns conn: the caller can run it
 // without the stack and the buffers that the requests needed.
-func serveClient(ctx context.Context, conn net.Conn, cfg Config) (t *tunnel) {
-	var s *ClientSession
-	defer func() {
-		if t != nil {
-			return
-		}
-		// The client reads the whole answer and EOF, not a reset (issue #75).
-		if s != nil && s.reqReader.method == http.MethodConnect && cfg.force != nil {
-			ctx = cfg.force
-		}
-		finishClientConn(ctx, conn)
-		_ = conn.Close()
-	}()
+func serveClient(ctx context.Context, conn net.Conn, cfg Config) *tunnel {
 	if cfg.Pseudonym == "" {
 		slog.Error("empty pseudonym in ProxyConfig, refusing connection", "client_addr", conn.RemoteAddr())
+		endClientConn(ctx, conn)
 		return nil
 	}
 	clientAddr := conn.RemoteAddr().String()
@@ -214,6 +203,7 @@ func serveClient(ctx context.Context, conn net.Conn, cfg Config) (t *tunnel) {
 		if !ipAllowed(net.ParseIP(clientHost), cfg.AllowedIPs) {
 			slog.Warn("client IP not in allowlist", "client_addr", clientAddr)
 			writeHTTPError(conn, nil, errClientDenied)
+			endClientConn(ctx, conn)
 			return nil
 		}
 	}
@@ -221,14 +211,36 @@ func serveClient(ctx context.Context, conn net.Conn, cfg Config) (t *tunnel) {
 	slog.Debug("new client", "client_addr", clientAddr)
 	defer slog.Debug("stop processing request", "client_addr", clientAddr)
 
-	s = &ClientSession{
+	s := newClientSession(ctx, conn, cfg)
+	return s.serve(conn, s.run)
+}
+
+func newClientSession(ctx context.Context, conn net.Conn, cfg Config) *ClientSession {
+	s := &ClientSession{
 		ctx:        ctx,
 		conn:       newDirectConn(conn),
 		cfg:        cfg,
-		clientAddr: clientAddr,
+		clientAddr: conn.RemoteAddr().String(),
 		fast:       fastPathAllowed(&cfg),
 	}
 	s.reqReader = newHeadReader(s.conn)
+	return s
+}
+
+// serve calls f, which serves the client on conn, and ends the connections unless f
+// opened a tunnel.
+func (s *ClientSession) serve(conn net.Conn, f func()) (t *tunnel) {
+	ctx, cfg := s.ctx, &s.cfg
+	defer func() {
+		if t != nil {
+			return
+		}
+		// The client reads the whole answer and EOF, not a reset (issue #75).
+		if s.reqReader.method == http.MethodConnect && cfg.force != nil {
+			ctx = cfg.force
+		}
+		endClientConn(ctx, conn)
+	}()
 	if cfg.force != nil {
 		s.stopForce = context.AfterFunc(cfg.force, func() { _ = conn.Close() })
 		defer s.stopForce()
@@ -245,7 +257,7 @@ func serveClient(ctx context.Context, conn net.Conn, cfg Config) (t *tunnel) {
 		}
 	}()
 
-	s.run()
+	f()
 	return s.tunnel
 }
 
@@ -313,7 +325,7 @@ func (s *ClientSession) routeRequest(req *http.Request, iter int) (*http.Request
 		if matched, pattern := s.cfg.NoProxy.Match(req.Host); matched {
 			slog.Debug("noproxy bypass", "host", req.Host, "pattern", pattern, "method", req.Method, "client_addr", s.clientAddr)
 			if req.Method == http.MethodConnect {
-				s.connect(req, true, nil)
+				s.connect(req, true, nil, nil)
 				return nil, false
 			}
 			injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
@@ -323,7 +335,7 @@ func (s *ClientSession) routeRequest(req *http.Request, iter int) (*http.Request
 	// CONNECT-via-upstream terminates the keep-alive loop: a tunnel cannot
 	// share the authenticated upstream connection with further HTTP requests.
 	if req.Method == http.MethodConnect {
-		s.connect(req, false, nil)
+		s.connect(req, false, nil, nil)
 		return nil, false
 	}
 	if !s.relayViaUpstream(req, iter) {
@@ -344,7 +356,11 @@ var errSessionShutdown = errors.New("proxy: shutdown")
 func (s *ClientSession) readRequest(fast *fastRequest) (*http.Request, error) {
 	var deadline time.Time
 	if s.cfg.ReadTimeout > 0 {
-		deadline = time.Now().Add(s.cfg.ReadTimeout)
+		start := s.accepted
+		if s.accepted = (time.Time{}); start.IsZero() {
+			start = time.Now()
+		}
+		deadline = start.Add(s.cfg.ReadTimeout)
 	}
 	_ = s.conn.SetReadDeadline(deadline)
 	s.mu.Lock()

@@ -97,7 +97,7 @@ func dialUpstreamContext(ctx context.Context, addr string, tlsCfg UpstreamTLSCon
 	if dialer == nil {
 		dialer = NewTCPDialer(0)
 	}
-	dialer = setupDialer(ctx, dialer)
+	dialer = holdFirstAck(setupDialer(ctx, dialer))
 	if !tlsCfg.Enabled {
 		return dialPlain(ctx, dialer, addr)
 	}
@@ -125,7 +125,7 @@ func dialUpstreamContext(ctx context.Context, addr string, tlsCfg UpstreamTLSCon
 		return nil, err
 	}
 	transport := &tunnelConn{Conn: raw, tlsTransport: true}
-	conn := tls.Client(transport, tc)
+	conn := wholeRecords(transport, tc)
 	if err := conn.HandshakeContext(ctx); err != nil {
 		_ = raw.Close()
 		return nil, fmt.Errorf("%w: %w", errHandshake, err)

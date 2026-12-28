@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -266,28 +267,41 @@ type tunnel struct {
 	force                    context.Context
 	target, upstream, reason string
 	cutAt                    time.Time
+	tlsReply                 chan struct{}
 	finished                 [2]bool
 	closed                   [2]bool
-	tlsReply                 chan struct{}
 	clientEndSent            atomic.Bool
 	loop                     loopTunnel
+	group                    *sync.RWMutex // see joinGroup
+	place                    sessionSlots  // where the tunnel holds a place until release
+}
+
+// release gives back the place of the tunnel. The sockets are closed by then.
+func (t *tunnel) release() {
+	t.place.release()
+	t.place = nil
 }
 
 // tunnelHalf is one direction of a tunnel. It lives in the tunnel and not on a
 // stack, because an open tunnel is mostly idle and there may be thousands.
 type tunnelHalf struct {
-	agreement []byte // the 2xx, for the client only; it does not count as sent
-	sent      int64
-	writing   bool
-	dst, src  net.Conn
-	reader    tunnelReader // reads src; nil once it is used up
+	sent     int64
+	dst, src net.Conn
+	*halfStart
 	loopHalf
+}
+
+// halfStart is what a direction begins with. An event loop needs it no longer
+// than that.
+type halfStart struct {
+	agreement []byte       // the 2xx, for the client only; it does not count as sent
+	reader    tunnelReader // reads src
 }
 
 func newTunnel(client, server net.Conn, clientReader, serverReader tunnelReader, idleTimeout time.Duration) *tunnel {
 	t := &tunnel{clock: newTunnelClock(idleTimeout)}
-	t.halves[0] = tunnelHalf{dst: server, src: client, reader: clientReader}
-	t.halves[1] = tunnelHalf{dst: client, src: server, reader: serverReader}
+	t.halves[0] = tunnelHalf{dst: server, src: client, halfStart: &halfStart{reader: clientReader}}
+	t.halves[1] = tunnelHalf{dst: client, src: server, halfStart: &halfStart{reader: serverReader}}
 	return t
 }
 
@@ -301,17 +315,24 @@ type halfResult struct {
 // run carries the tunnel until both connections are closed and logged.
 func (t *tunnel) run() {
 	done := make(chan struct{})
-	finished := func() { close(done) }
-	if !t.joinLoop(finished) {
-		t.serveAlone(finished)
-	}
+	t.carry(func() { close(done) })
 	<-done
+}
+
+// carry has a loop or this goroutine carry the tunnel, which then calls done.
+func (t *tunnel) carry(done func()) {
+	if !t.joinLoop(done) {
+		t.serveAlone(done)
+	}
 }
 
 // serveAlone carries a tunnel that no event loop takes, and then calls done.
 func (t *tunnel) serveAlone(done func()) {
 	t.coordinate()
+	tunnelMemory.changed()
 	t.logClosed()
+	t.leaveGroup()
+	t.release()
 	done()
 }
 
