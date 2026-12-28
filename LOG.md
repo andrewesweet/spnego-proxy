@@ -590,3 +590,23 @@ used, because none promised enough.
 - **S5 memory.** Of about 4.8 MiB, 1.6 are pages of the program in use, 1.5 are
   records of the Go runtime and 1.6 are the heap.
 - **S4 on two cores.** See the trials above.
+
+### Repairs after the review
+
+One review by Astra found nine faults, eight of them with a test. All were in
+code of this round. Each repair has a test that failed before it.
+
+| Fault | Seen by |
+| --- | --- |
+| With `-drain-timeout 0` a waiting client could end twice, and the process stopped with a panic | users who stop the proxy |
+| A reset in the same event as the CONNECT was lost, and the tunnel kept its place | users with `-max-conns` |
+| A CONNECT right after the signal could still be admitted | TUNNEL-17 |
+| With `-dial-timeout 0` the limit for the request also ended the dial | users of that setting |
+| A stopped TLS upload sent later records too, and not only the one cut off | HTTP-18 |
+| If the loop came late, a request went on after `-read-timeout` or `-tunnel-setup-timeout` | a machine under load |
+| If epoll refused the upstream socket, a part of the CONNECT went out twice | a machine without memory for it |
+| A new processor quota was not seen under full load or after a cut | containers |
+
+The scripts that compare the loop with the general path could not find the first
+ones, because the order of events decides there. The new tests drive one loop by
+hand and set that order.
