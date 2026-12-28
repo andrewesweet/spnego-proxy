@@ -26,6 +26,7 @@
     "library-*",
     "limits-4-slow-server",
     "octets-*",
+    "upload-refused-steady-*",
     "target-get-no-host",
     "target-trace-no-host",
     "userinfo-trace-empty-path",
@@ -293,6 +294,14 @@
     ],
     "count-sending": [
       "limits-4-slow-server"
+    ],
+    "pause-once": [
+      "upload-refused-steady-direct-flowing",
+      "upload-refused-steady-direct-stalled",
+      "upload-refused-steady-tls-flowing",
+      "upload-refused-steady-tls-stalled",
+      "upload-refused-steady-upstream-flowing",
+      "upload-refused-steady-upstream-stalled"
     ],
     "refresh-replaced": [
       "rule-breaker-late-change"

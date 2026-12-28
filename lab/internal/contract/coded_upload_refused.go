@@ -17,10 +17,11 @@ import (
 // One server waits for that end before it sends the rest. If the proxy never ends
 // its side, both wait for each other until R. The other server takes an end for a
 // client that has left, and drops the rest. If the proxy ends its side at once, the
-// client loses a part of the answer.
+// client loses a part of the answer. Each part starts the pause again, so a server
+// that sends without a pause can take longer than one.
 //
 // If only the end of the connection ends the answer, the proxy never ends its side.
-// The third server is such a one, and drops the rest too. The client could not tell
+// The last server is such a one, and drops the rest too. The client could not tell
 // what is left from a whole answer.
 func init() {
 	for _, route := range []string{"direct", "upstream", "tls"} {
@@ -32,6 +33,7 @@ func init() {
 			for name, catches := range map[string]string{
 				"silent": "stops an upload after an error but never ends its side, and the server waits for that",
 				"parts":  "ends its side towards the server at once after an error, and the server drops the rest of its answer",
+				"steady": "counts the pause from the first part of the answer, and the server drops the rest of an answer that never paused",
 				"open":   "ends its side after a pause in an answer that only the end of the connection ends, so a cut answer looks whole",
 			} {
 				registerCoded(CodedCase{ID: fmt.Sprintf("upload-refused-%s-%s-%s", name, route, form), Catalogue: "FEAT-RULE-64", Parallel: true,
@@ -56,7 +58,7 @@ type refusal struct {
 func uploadRefused(ctx context.Context, cc *CaseContext, route string, flowing bool, kind string) error {
 	const R = 4 * time.Second // so the pause is 2 s
 	limit := 3500 * time.Millisecond
-	if kind == "open" {
+	if kind == "open" || kind == "steady" { // both send for 3 s
 		limit = refusalPause + time.Second + ptTol // HTTP-18 allows one second
 	}
 	var conf *tls.Config
@@ -149,6 +151,8 @@ func refuseUpload(pc *ptConn, br *bufio.Reader, seen *refusal, kind string) {
 	switch kind {
 	case "parts":
 		first, rest = "re", []string{"fu", "se", "d"}
+	case "steady": // its pauses are short, and all of it takes longer than one pause may
+		first, rest = "r", []string{"e", "f", "u", "s", "e", "d"}
 	case "open":
 		head, rest, gap = "HTTP/1.1 413 Content Too Large\r\n\r\n", []string{"used"}, refusalPause
 	}
@@ -180,7 +184,7 @@ func refuseUpload(pc *ptConn, br *bufio.Reader, seen *refusal, kind string) {
 		return
 	}
 	seen.ended = <-end
-	seen.after, seen.finished = time.Since(at), kind == "parts"
+	seen.after, seen.finished = time.Since(at), kind != "silent"
 	close(seen.done)
 	if kind == "silent" && !isRuleTimeout(seen.ended) {
 		_, _ = io.WriteString(pc.conn, "used")

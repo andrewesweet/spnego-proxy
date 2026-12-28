@@ -26,14 +26,17 @@ Unplanned gains with two cores: S1 CPU of Go 0.668, S2 CPU of Rust 0.692 and of 
 
 ## Harm
 
-No metric with complete pairs shows a loss at its limit, except for p99 times whose interval is too wide.
-These get 12 more blocks: S1 on one core for Go and Blood, S2 on one core for all three, S2 on two cores for Go,
-S1 on two cores for Rust, and S1 with the LAN delay for Rust. The last one may be a real loss: 1.121 [1.027, 1.308],
-from about 1.4 ms to 1.6 ms.
+No loss at the limits of the rules, with one open point: Blood's S2 p99 on one core, 0.981 [0.564, 1.740],
+stays too noisy to judge after 24 blocks. Nine p99 intervals of the first session were too wide or incomplete, so S1 and
+S2 ran for 12 more blocks in all three profiles. The other p99 times are now settled. Rust's S1 with the
+LAN delay looked worse at first, 1.121, and is 1.036 [1.006, 1.158] over 24 blocks, inside the limit of 25 %.
 
-Not measured: Blood's S2 with the LAN delay, because one tunnel of 3,250 ended with a reset. In all our
-races Blood has 3 resets in 260,000 tunnels with that delay. Go and Rust have none in the same number, and
-no proxy has one without the delay. The Blood thread looks for the cause.
+Not measured: S2 with the LAN delay for Rust and Blood, because single tunnels failed in the blocks 0 and 11 of
+two sessions. Three resets of Blood in 260,000 tunnels had looked like a fault of the proxy. The Blood thread
+found the cause in the kernel: with the delay, the last ACK of a handshake and the first data arrive together, two CPUs
+handle them at the same time, and the kernel answers with a reset. A plain listener without any proxy had
+12 in 917,543 connections. The failures of the older versions, one 502 each, fit the same race on the
+way to the upstream.
 S4 throughput on two cores is not reported, because the load generator reached its limit.
 
 ## Standings after round two
@@ -60,6 +63,8 @@ Medians, end of round two. Bold is the best where the paired interval against bo
 
 At twice the load Blood still answers more requests than the others, 76,600 a second against 59,800 and 61,300.
 It loses more of its own best throughput. No p99 time separates the three proxies on one core.
+The table holds the first 12 blocks. The S1 and S2 medians over 24 blocks differ from it by 8 % at most and change no
+order.
 
 ## Limits
 

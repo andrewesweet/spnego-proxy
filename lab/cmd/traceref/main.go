@@ -742,6 +742,10 @@ func (s *server) serve(x *exchange) {
 			x.echo(head, u)
 			return
 		}
+		if n, ok := longContent(fields); ok {
+			x.upload(method, line, u, fields, n)
+			return
+		}
 		body, ok := x.content(fields)
 		if !ok {
 			x.refuse(400, "http_request_error", "")
@@ -1078,7 +1082,7 @@ func (x *exchange) get(method, line string, u uri, fields map[string][]string, b
 			}
 		}()
 		began := time.Now()
-		n, err := io.WriteString(far.conn, x.plainHead(method, line, u, fields, body, reused)+string(body))
+		n, err := io.WriteString(far.conn, x.plainHead(method, line, u, fields, len(body), reused)+string(body))
 		if err != nil {
 			if reused && n == 0 {
 				far.close()

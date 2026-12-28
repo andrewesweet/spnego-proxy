@@ -263,7 +263,7 @@ func (x *exchange) content(fields map[string][]string) (body []byte, ok bool) {
 }
 
 // plainHead is the header section of a request that is no CONNECT.
-func (x *exchange) plainHead(method, line string, u uri, fields map[string][]string, body []byte, reused bool) string {
+func (x *exchange) plainHead(method, line string, u uri, fields map[string][]string, length int, reused bool) string {
 	var b strings.Builder
 	t := x.s.spoil(method, u, false)
 	if !u.origin || x.s.variant != "keep-origin" {
@@ -276,8 +276,8 @@ func (x *exchange) plainHead(method, line string, u uri, fields map[string][]str
 	if !x.canReuse {
 		b.WriteString("Connection: close\r\n")
 	}
-	if len(body) > 0 || len(fields["content-length"]) > 0 {
-		fmt.Fprintf(&b, "Content-Length: %d\r\n", len(body))
+	if length > 0 || len(fields["content-length"]) > 0 {
+		fmt.Fprintf(&b, "Content-Length: %d\r\n", length)
 	}
 	if reused || x.s.fault == "bare-hit" && !x.had.was {
 		return b.String() + "\r\n"
