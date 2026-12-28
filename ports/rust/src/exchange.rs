@@ -11,15 +11,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::BytesMut;
 use jiff::Timestamp;
 use jiff::fmt::rfc2822::DateTimePrinter;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::alarm::Alarm;
 use crate::error::{ProxyError, tls_error};
-use crate::halves::{Halves, Writer};
+use crate::halves::Halves;
 use crate::http::body::{Framing, FramingError, ResponseBody, response_body};
 use crate::http::head::{
-    Digits, RESPONSE_HOP_BY_HOP, ResponseError, ResponseHead, Version, parse_response,
+    Digits, RESPONSE_HOP_BY_HOP, ResponseError, ResponseHead, Version, parse_outlined_response,
 };
 use crate::http::name::{self, Name};
 use crate::http::wire::{
@@ -82,12 +83,15 @@ pub fn version_digits(version: Version) -> &'static [u8] {
 ///
 /// An error answer ends the upload. After any other the server gets the rest of it. A server whose
 /// upload has stopped learns of that end only when its answer pauses.
+///
+/// `alarm` keeps the limits on the waits for the server.
 pub async fn exchange<C, S>(
     client: (&mut C, &mut BytesMut),
     server: (&mut S, &mut BytesMut),
     head: &[u8],
     framing: Framing,
     terms: &Terms<'_>,
+    alarm: &mut Alarm,
 ) -> Result<Done, Failure>
 where
     C: Halves,
@@ -96,14 +100,27 @@ where
     let (mut client_read, mut client_write) = client.0.halves();
     let (mut server_read, mut server_write) = server.0.halves();
     let patience = Patience::new(terms.response_timeout);
+    let bodiless = matches!(framing, Framing::None | Framing::Length(0));
+    patience.consumed.store(bodiless, Ordering::Relaxed);
+    let mut head = head;
+    if bodiless && sent_at_once(&mut server_write, &mut head).await {
+        // Nothing is left that could overlap with the answer.
+        patience.set(Progress::Sent(Instant::now()));
+        let mut source = Source::with_patience(&mut server_read, server.1, &patience, alarm);
+        let result = async {
+            let head = final_head(&mut source, &mut client_write, &patience, terms).await?;
+            relay_response(head, &mut source, &mut client_write, &patience, terms).await
+        };
+        return match result.await {
+            Ok(true) => Ok(Done::Reusable),
+            Ok(false) => Ok(Done::Closing),
+            Err(failure) => Err(softened(failure, &patience, terms)),
+        };
+    }
     let course = Course {
         uploading: AtomicBool::new(!terms.expects_continue),
         ..Course::default()
     };
-    patience.consumed.store(
-        matches!(framing, Framing::None | Framing::Length(0)),
-        Ordering::Relaxed,
-    );
 
     let client = (&mut client_read, client.1);
     let send = send_request(
@@ -119,7 +136,7 @@ where
     let mut sending = true;
     let result = {
         let answer = async {
-            let mut source = Source::with_patience(&mut server_read, server.1, &patience);
+            let mut source = Source::with_patience(&mut server_read, server.1, &patience, alarm);
             let head = final_head(&mut source, &mut client_write, &patience, terms).await?;
             course.server_answered.store(true, Ordering::Relaxed);
             if head.status >= 400 {
@@ -184,12 +201,37 @@ where
                 Done::Unread
             })
         }
-        Err(Failure::Answer(error, text))
-            if !terms.closing && consumed() && !patience.interim.load(Ordering::Relaxed) =>
-        {
-            Err(Failure::Reusable(error, text))
+        Err(failure) => Err(softened(failure, &patience, terms)),
+    }
+}
+
+/// Sends as much of `head` as the server takes now. Returns whether that was all of it.
+async fn sent_at_once<W: AsyncWrite + Unpin>(server: &mut W, head: &mut &[u8]) -> bool {
+    poll_fn(|cx| {
+        if !head.is_empty() {
+            // An error comes back with the next write.
+            let Poll::Ready(Ok(sent)) = Pin::new(&mut *server).poll_write(cx, head) else {
+                return Poll::Ready(false);
+            };
+            *head = &head[sent..];
         }
-        Err(failure) => Err(failure),
+        let flushed = Pin::new(&mut *server).poll_flush(cx);
+        Poll::Ready(head.is_empty() && matches!(flushed, Poll::Ready(Ok(()))))
+    })
+    .await
+}
+
+/// The client can go on after a failure if its request is over and no answer to it has begun.
+fn softened(failure: Failure, patience: &Patience, terms: &Terms<'_>) -> Failure {
+    match failure {
+        Failure::Answer(error, text)
+            if !terms.closing
+                && patience.consumed.load(Ordering::Relaxed)
+                && !patience.interim.load(Ordering::Relaxed) =>
+        {
+            Failure::Reusable(error, text)
+        }
+        failure => failure,
     }
 }
 
@@ -209,9 +251,9 @@ struct Course {
 
 /// Sends the request until it is whole or refused. An upload that stops after the answer has begun
 /// has no outcome: this then goes on until the server has been told, if the answer needs that.
-async fn send_request<R, S>(
+async fn send_request<R, W>(
     client: (&mut R, &mut BytesMut),
-    server: &mut Writer<'_, S>,
+    server: &mut W,
     head: &[u8],
     framing: Framing,
     terms: &Terms<'_>,
@@ -220,7 +262,7 @@ async fn send_request<R, S>(
 ) -> Option<Result<(), CopyError>>
 where
     R: AsyncRead + Unpin + Socket,
-    S: Halves,
+    W: AsyncWrite + Unpin + Socket,
 {
     let outcome = {
         let mut upload = pin!(upload(
@@ -245,7 +287,9 @@ where
     }
     if !course.answer_over.load(Ordering::Relaxed) {
         patience.answer_pauses().await;
-        server.end_sending();
+        // With TLS this first finishes a record that the stop cut in half. That may take until the
+        // server reads again, and before that it could not see the end either.
+        let _ = server.shutdown().await;
     }
     None
 }
@@ -352,7 +396,7 @@ where
             };
             Failure::Answer(answer, error.to_string())
         })?;
-        let head = parse_response(&raw).map_err(|error| {
+        let head = parse_outlined_response(&raw, source.outline()).map_err(|error| {
             let answer = match error {
                 ResponseError::Field(_) => ProxyError::MalformedResponseHeader,
                 ResponseError::Syntax(_) | ResponseError::BareLf => ProxyError::UnparseableResponse,

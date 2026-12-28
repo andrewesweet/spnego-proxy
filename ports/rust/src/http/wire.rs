@@ -6,19 +6,23 @@ use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::{Instant, sleep_until, timeout_at};
+use tokio::time::{Instant, sleep_until};
 
 use super::body::{Decoder, Framing, Piece, may_trail};
-use super::head::{BareLf, find_end};
+use super::head::{BareLf, Outline, find_end};
+use crate::alarm::Alarm;
 use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
 const READ_SIZE: usize = 16 * 1024;
+/// A read that got this much of a body probably left more of it behind. The rest of the read may
+/// have been a head.
+const NEARLY_FULL: usize = READ_SIZE - 2048;
 /// The largest message head, with its empty line. Every interim response has this much to itself.
 const MAX_HEAD: usize = 1024 * 1024;
 
@@ -183,43 +187,56 @@ impl Patience {
     }
 
     /// Runs one read of the response under the limit.
-    async fn wait<T>(&self, read: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    async fn wait<T>(
+        &self,
+        alarm: &mut Alarm,
+        read: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
         tokio::pin!(read);
         self.listening.store(true, Ordering::Relaxed);
         if self.stopped.load(Ordering::Relaxed) {
             *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
         }
-        let result = self.limited(read).await;
+        let result = self.limited(alarm, read).await;
         self.listening.store(false, Ordering::Relaxed);
         result
     }
 
     async fn limited<T>(
         &self,
+        alarm: &mut Alarm,
         mut read: Pin<&mut impl Future<Output = io::Result<T>>>,
     ) -> io::Result<T> {
         let Some(limit) = self.limit else {
             return read.await;
         };
-        let start = Instant::now();
-        let mut deadline = start + limit;
-        loop {
-            if let Ok(result) = timeout_at(deadline, &mut read).await {
-                return result;
+        // What is there already needs no clock.
+        let mut wait = None;
+        poll_fn(|cx| {
+            if let Poll::Ready(result) = read.as_mut().poll(cx) {
+                return Poll::Ready(result);
             }
-            let since = match self.progress() {
-                Progress::Sending => Instant::now(),
-                Progress::AwaitingContinue(at)
-                | Progress::Overlapping(at)
-                | Progress::Sent(at)
-                | Progress::Refused(at) => at.max(start),
-            };
-            if since + limit <= Instant::now() {
-                let _ = self.ran_out.set(since + limit);
-                return Err(io::ErrorKind::TimedOut.into());
+            let (start, deadline) = wait.get_or_insert_with(|| {
+                let now = Instant::now();
+                (now, now + limit)
+            });
+            loop {
+                ready!(alarm.poll_until(cx, *deadline));
+                let since = match self.progress() {
+                    Progress::Sending => Instant::now(),
+                    Progress::AwaitingContinue(at)
+                    | Progress::Overlapping(at)
+                    | Progress::Sent(at)
+                    | Progress::Refused(at) => at.max(*start),
+                };
+                if since + limit <= Instant::now() {
+                    let _ = self.ran_out.set(since + limit);
+                    return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+                }
+                *deadline = since + limit;
             }
-            deadline = since + limit;
-        }
+        })
+        .await
     }
 }
 
@@ -227,9 +244,12 @@ impl Patience {
 pub struct Source<'a, R> {
     io: &'a mut R,
     buf: &'a mut BytesMut,
-    patience: Option<&'a Patience>,
+    /// The limit on each wait, when this is a response.
+    patience: Option<(&'a Patience, &'a mut Alarm)>,
     /// Hears of every arrival, when this is the request that an answer waits for.
     listener: Option<&'a Patience>,
+    /// What reading the last head has already found out about it.
+    outline: Option<Outline>,
 }
 
 /// Why no head could be read.
@@ -254,6 +274,7 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
             buf,
             patience: None,
             listener: None,
+            outline: None,
         }
     }
 
@@ -265,9 +286,14 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
         }
     }
 
-    pub fn with_patience(io: &'a mut R, buf: &'a mut BytesMut, patience: &'a Patience) -> Self {
+    pub fn with_patience(
+        io: &'a mut R,
+        buf: &'a mut BytesMut,
+        patience: &'a Patience,
+        alarm: &'a mut Alarm,
+    ) -> Self {
         Self {
-            patience: Some(patience),
+            patience: Some((patience, alarm)),
             ..Self::new(io, buf)
         }
     }
@@ -277,8 +303,8 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
         self.buf.reserve(READ_SIZE);
         let mut reader = (&mut *self.io).take(READ_SIZE as u64);
         let read = reader.read_buf(self.buf);
-        match (self.patience, self.listener) {
-            (Some(patience), _) => patience.wait(read).await,
+        match (&mut self.patience, self.listener) {
+            (Some((patience, alarm)), _) => patience.wait(alarm, read).await,
             (None, Some(listener)) => listener.hear(read).await,
             (None, None) => read.await,
         }
@@ -302,6 +328,9 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
             }
             self.fill_head().await?;
         }
+        if let Some(head) = self.outlined_head() {
+            return Ok(head);
+        }
         let mut searched = 0;
         loop {
             let end = find_end(self.buf, searched).map_err(|BareLf| ReadError::BareLf)?;
@@ -322,6 +351,12 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
     ///
     /// The limit counts what has arrived, so a line that never ends cannot get round it.
     pub async fn head(&mut self) -> Result<Bytes, ReadError> {
+        if self.buf.is_empty() {
+            self.fill_head().await?;
+        }
+        if let Some(head) = self.outlined_head() {
+            return Ok(head);
+        }
         let mut searched: usize = 0;
         loop {
             let start = searched.saturating_sub(2);
@@ -343,6 +378,21 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
             }
             self.fill_head().await?;
         }
+    }
+
+    /// Takes a head that has arrived whole and in the usual form.
+    fn outlined_head(&mut self) -> Option<Bytes> {
+        // The limit is for the careful way.
+        self.outline = Some(&self.buf[..])
+            .filter(|buf| buf.len() <= MAX_HEAD)
+            .and_then(Outline::new);
+        let end = self.outline.as_ref()?.len;
+        Some(self.buf.split_to(end).freeze())
+    }
+
+    /// The outline of the head that was read last.
+    pub fn outline(&mut self) -> Option<Outline> {
+        self.outline.take()
     }
 
     async fn fill_head(&mut self) -> Result<(), ReadError> {
@@ -394,8 +444,8 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Noted<'_, W> {
     }
 }
 
-/// How many bytes to collect before writing them.
-const GATHER: usize = 16 * 1024;
+/// How many bytes to collect before writing them: a head, and all that was read with it.
+const GATHER: usize = READ_SIZE + 4096;
 /// How many unused buffers a thread keeps.
 const SPARE: usize = 16;
 
@@ -524,7 +574,11 @@ where
     W: AsyncWrite + Unpin + Socket,
 {
     let mut decoder = Decoder::new(framing);
-    let mut arrived = 0;
+    let mut arrived = if source.buf.len() < NEARLY_FULL {
+        0
+    } else {
+        WORTH_SPLICING
+    };
     let mut can_splice = true;
     loop {
         let piece = decoder.next(source.buf).map_err(|_| CopyError::Malformed)?;
@@ -601,8 +655,8 @@ where
         let from = from.map_err(CopyError::Read)?;
         let left = usize::try_from(decoder.plain().unwrap_or(0)).unwrap_or(usize::MAX);
         let take = poll_fn(|cx| splice.poll_take(cx, from, left));
-        let count = match (source.patience, source.listener) {
-            (Some(patience), _) => patience.wait(take).await,
+        let count = match (&mut source.patience, source.listener) {
+            (Some((patience, alarm)), _) => patience.wait(alarm, take).await,
             (None, Some(listener)) => listener.hear(take).await,
             (None, None) => take.await,
         };

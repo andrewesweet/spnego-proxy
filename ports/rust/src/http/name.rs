@@ -68,8 +68,11 @@ pub(super) fn bit(name: &[u8]) -> u32 {
         25 => &[PROXY_AUTHENTICATION_INFO],
         _ => &[],
     };
+    // The first letter rules out almost all others.
+    let begins = |known: &&Name| (known.text.as_bytes()[0] ^ name[0]) & !0x20 == 0;
     candidates
         .iter()
+        .filter(begins)
         .find(|known| known.text.as_bytes().eq_ignore_ascii_case(name))
         .map_or(0, |known| known.bit)
 }

@@ -262,7 +262,7 @@ func TestTunnelTLSRecordProgressAfterHalfClose(t *testing.T) {
 		t.Cleanup(func() { _ = serverRaw.Close() })
 		_ = clientRaw.SetDeadline(time.Now().Add(20 * time.Second))
 		_ = serverRaw.SetDeadline(time.Now().Add(20 * time.Second))
-		transport := &tunnelConn{Conn: clientRaw}
+		transport := &tunnelConn{Conn: clientRaw, tlsTransport: true}
 		client := &upstreamTLSConn{
 			Conn: tls.Client(transport, &tls.Config{
 				RootCAs: roots, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12,

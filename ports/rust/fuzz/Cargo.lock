@@ -690,6 +690,7 @@ dependencies = [
  "jiff 0.2.46",
  "libc",
  "memchr",
+ "mio",
  "rpassword",
  "rustls",
  "rustls-native-certs",

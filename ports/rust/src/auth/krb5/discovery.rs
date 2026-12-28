@@ -9,6 +9,7 @@ use domain::resolv::stub::StubResolver;
 use tokio::net::TcpStream;
 
 use super::Network;
+use crate::dial::{Speaker, connect_tcp};
 
 pub(super) enum Kdcs {
     Listed(Vec<String>),
@@ -38,7 +39,7 @@ impl Host {
                 answer.port_iter(*port).collect()
             }
         };
-        crate::dial::connect_tcp(Some(deadline), &addresses).await
+        connect_tcp(Some(deadline), &addresses, Speaker::Proxy).await
     }
 }
 

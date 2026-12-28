@@ -14,11 +14,15 @@ use rustls::{ServerConfig, SupportedProtocolVersion};
 use spnego_proxy::auth::{AuthError, Lent, Mint, TokenSource, queue};
 use spnego_proxy::dial::Tls;
 use spnego_proxy::net::NoProxy;
+use spnego_proxy::rest::Lot;
+use spnego_proxy::session::{Tunnel, serve};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 const CREDENTIAL_BODY: &str = "spnego-proxy error: proxy_configuration_error\n\nKerberos credentials are expired or unavailable.\n\nSuggested action: Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status.\n";
 const NEGOTIATION_BODY: &str = "spnego-proxy error: proxy_configuration_error\n\nSPNEGO negotiation with the KDC failed.\n\nSuggested action: Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable.\n";
@@ -1341,8 +1345,8 @@ async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(stream: S, upload: Upload, re
             write.flush().await.expect("start the body");
             tokio::time::sleep(idle).await;
             let clean = drain(&mut read).await;
-            // Only a TLS record that was cut off excuses an end without `close_notify`.
-            assert!(clean || matches!(upload, Upload::Floods), "no clean end");
+            // Some servers cannot go on after a TLS record that was cut off.
+            assert!(clean, "no clean end");
             write.write_all(b"used").await.expect("finish the body");
             write.flush().await.expect("finish the body");
             return;
@@ -1580,6 +1584,57 @@ async fn an_agreement_that_is_seen_after_the_setup_limit_opens_no_tunnel() {
     agreed.join().unwrap();
 }
 
+/// TUNNEL-6. The clock stands still unless this test moves it, so the limits are exact. The second
+/// setup begins while the timers sleep until the limit of the first, and its own limit is earlier.
+#[tokio::test(start_paused = true)]
+async fn no_setup_gets_a_tunnel_at_its_limit_even_if_a_later_one_ends_earlier() {
+    // The clock would jump to the next timer if nothing but the sockets were busy.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let busy = tokio::task::spawn_blocking(move || released.recv());
+    let ms = Duration::from_millis;
+    for (early, status) in [(1, 200), (0, 504)] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut setups = Vec::new();
+        // The limits are at 5 s and, for the setup that begins a second later, at 3 s.
+        for limit in [ms(5000), ms(2000)] {
+            let (tokens, _) = ok_tokens("tok");
+            let mut config = config(listener.local_addr().unwrap(), tokens);
+            config.response_timeout = None;
+            config.dialer.timeout = None;
+            config.tunnel_setup_timeout = Some(limit);
+            let proxy = RunningProxy::start(config).await;
+            let mut client = Wire::connect(proxy.addr).await;
+            client
+                .write_all(b"CONNECT x.test:443 HTTP/1.1\r\nHost: x.test:443\r\n\r\n")
+                .await
+                .unwrap();
+            let mut upstream = Wire::new(listener.accept().await.unwrap().0);
+            upstream.read_head_bytes().await.unwrap();
+            setups.push((proxy, client, upstream));
+            if setups.len() == 1 {
+                tokio::time::advance(ms(1000)).await;
+            }
+        }
+        for _ in 0..2 {
+            let (_proxy, mut client, mut upstream) = setups.pop().unwrap();
+            let agreement = upstream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            if early == 0 {
+                // Nothing else runs in between, so the proxy finds the agreement and the limit.
+                agreement.await.unwrap();
+                tokio::time::advance(ms(2000)).await;
+            } else {
+                tokio::time::advance(ms(2000 - early)).await;
+                agreement.await.unwrap();
+            }
+            let answer = parse_head(&client.read_head_bytes().await.unwrap());
+            assert_eq!(answer.status(), status);
+            tokio::time::advance(ms(early)).await;
+        }
+    }
+    release.send(()).unwrap();
+    busy.await.unwrap().unwrap();
+}
+
 /// TUNNEL-6. The first limit counts, also when both have passed before the only thread looks again.
 #[tokio::test]
 async fn the_first_of_two_limits_names_the_failure_even_when_both_are_seen_late() {
@@ -1658,4 +1713,230 @@ async fn busy_tunnels_do_not_delay_the_end_of_the_drain() {
         assert!(total > 10 << 20, "{total} bytes");
         assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
     }
+}
+
+/// TUNNEL-17. Three threads share the tunnels. All of them answer, and all end at D.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn tunnels_on_many_threads_are_served_and_cut() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let mut wire = Wire::new(listener.accept().await.unwrap().0);
+            tokio::spawn(async move {
+                wire.read_head_bytes().await.unwrap();
+                wire.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                while let Ok(data) = wire.read_exact(4).await {
+                    wire.write_all(&data).await.unwrap();
+                }
+            });
+        }
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let (tokens, _) = ok_tokens("tok");
+    let run = tokio::spawn(spnego_proxy::server::run(
+        listener,
+        Arc::new(config(upstream, tokens)),
+        None,
+        Some(Duration::from_millis(100)),
+        shutdown.clone(),
+    ));
+    let mut clients = Vec::new();
+    for _ in 0..6 {
+        let mut client = Wire::connect(addr).await;
+        client
+            .write_all(b"CONNECT x.test:443 HTTP/1.1\r\nHost: x.test:443\r\n\r\n")
+            .await
+            .unwrap();
+        let head = parse_head(&client.read_head_bytes().await.unwrap());
+        assert_eq!(head.status(), 200);
+        clients.push(client);
+    }
+    for (number, client) in clients.iter_mut().enumerate() {
+        let data = format!("{number:04}");
+        client.write_all(data.as_bytes()).await.unwrap();
+        assert_eq!(client.read_exact(4).await.unwrap(), data.as_bytes());
+    }
+    shutdown.cancel();
+    assert!(!run.await.unwrap(), "nothing was cut");
+    for client in &mut clients {
+        let (rest, error) = client.read_to_eof().await;
+        assert_eq!(rest, b"");
+        assert_eq!(error.unwrap().kind(), std::io::ErrorKind::ConnectionReset);
+    }
+}
+
+/// Bodies of every size on one client connection, whose server connection ends now and then. The
+/// start of a body may leave together with the head, and must be neither lost nor sent twice.
+#[tokio::test]
+async fn bodies_arrive_whole_on_kept_and_on_new_connections() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let echo = tokio::spawn(async move {
+        loop {
+            let mut wire = Wire::new(listener.accept().await.unwrap().0);
+            for _ in 0..3 {
+                let Ok(head) = wire.read_head_bytes().await else {
+                    break;
+                };
+                let head = parse_head(&head);
+                let length = head
+                    .header("Content-Length")
+                    .map_or(0, |n| n.parse().unwrap());
+                let body = wire.read_exact(length).await.unwrap();
+                let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+                wire.write_all(&[answer.into_bytes(), body].concat())
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let (tokens, _) = ok_tokens("tok");
+    let proxy = RunningProxy::start(config(addr, tokens)).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    for (turn, size) in [
+        0,
+        5,
+        14_000,
+        20_000,
+        300_000,
+        16_384,
+        1 << 20,
+        100,
+        0,
+        70_000,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body: Vec<u8> = (0..size)
+            .map(|i| u8::try_from((i * 7 + turn) % 251).unwrap())
+            .collect();
+        let head = format!(
+            "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\nContent-Length: {size}\r\n\r\n"
+        );
+        // The next request is already there while this one is served.
+        let next = "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        client
+            .write_all(&[head.as_bytes(), &body, next.as_bytes()].concat())
+            .await
+            .unwrap();
+        let answer = timeout(Duration::from_secs(10), read_response(&mut client));
+        assert!(answer.await.unwrap().body == body, "{size} bytes");
+        let answer = timeout(Duration::from_secs(10), read_response(&mut client));
+        assert_eq!(answer.await.unwrap().body, b"");
+        // Lets the end of a server connection arrive.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    echo.abort();
+}
+
+/// A tunnel that the upstream has agreed to, and that no task runs yet, with both ends of it.
+async fn agreed(idle: Option<Duration>) -> (Box<Tunnel>, TcpStream, Wire) {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(local.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (near, address) = local.accept().await.unwrap();
+    let mut config = config(upstream.local_addr().unwrap(), ok_tokens("tok").0);
+    config.idle_timeout = idle;
+    client
+        .write_all(b"CONNECT x.test:443 HTTP/1.1\r\nHost: x.test:443\r\n\r\n")
+        .await
+        .unwrap();
+    let agree = async {
+        let mut far = Wire::new(upstream.accept().await.unwrap().0);
+        far.read_head_bytes().await.unwrap();
+        far.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        far
+    };
+    let serve = serve(near, address, Arc::new(config), CancellationToken::new());
+    let (tunnel, far) = tokio::join!(serve, agree);
+    (tunnel.expect("a tunnel"), client, far)
+}
+
+/// TUNNEL-17. The cut comes between the agreement and the first step of the tunnel's own task.
+#[tokio::test]
+async fn a_cut_before_the_first_step_of_a_tunnel_resets_both_sides() {
+    let (tunnel, client, mut far) = agreed(None).await;
+    let (sessions, force) = (TaskTracker::new(), CancellationToken::new());
+    Lot::new(sessions.clone(), force.clone()).run(tunnel, (None, None));
+    force.cancel();
+    sessions.close();
+    sessions.wait().await;
+    for wire in [&mut Wire::new(client), &mut far] {
+        let (rest, error) = wire.read_to_eof().await;
+        assert_eq!(rest, b"");
+        assert_eq!(error.unwrap().kind(), std::io::ErrorKind::ConnectionReset);
+    }
+}
+
+/// TUNNEL-16. T counts from the agreement, although the first step of the tunnel comes late. The
+/// head of the answer is no progress.
+#[tokio::test]
+async fn the_idle_limit_counts_from_the_agreement_and_not_from_the_head() {
+    let idle = Duration::from_millis(800);
+    let (tunnel, client, mut far) = agreed(Some(idle)).await;
+    let begin = Instant::now();
+    Lot::new(TaskTracker::new(), CancellationToken::new()).run(tunnel, (None, None));
+    std::thread::sleep(idle * 3 / 4);
+    let mut client = Wire::new(client);
+    client.read_head_bytes().await.unwrap();
+    let (rest, error) = far.read_to_eof().await;
+    assert_eq!(rest, b"");
+    assert_eq!(error.unwrap().kind(), std::io::ErrorKind::ConnectionReset);
+    let took = begin.elapsed();
+    assert!(took < idle * 3 / 2, "{took:?}");
+}
+
+/// TUNNEL-18. What watches resting tunnels ends with the server.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_clean_drain_leaves_no_poll_instance() {
+    // Other tests open some too, so this one looks at what its own thread can tell apart.
+    let program = std::env::current_exe().unwrap();
+    let only = "a_clean_drain_leaves_no_poll_instance_alone";
+    let run = std::process::Command::new(program)
+        .args(["--ignored", "--exact", only])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "counts the descriptors of the process, so the test above runs it alone"]
+async fn a_clean_drain_leaves_no_poll_instance_alone() {
+    let polls = || {
+        let all = std::fs::read_dir("/proc/self/fd").unwrap();
+        all.filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+            .filter(|target| target.to_string_lossy().contains("eventpoll"))
+            .count()
+    };
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let before = polls();
+    let config = config(upstream.local_addr().unwrap(), ok_tokens("tok").0);
+    let proxy = RunningProxy::start(config).await;
+    let mut client = Wire::connect(proxy.addr).await;
+    client
+        .write_all(b"CONNECT x.test:443 HTTP/1.1\r\nHost: x.test:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut far = Wire::new(upstream.accept().await.unwrap().0);
+    far.read_head_bytes().await.unwrap();
+    far.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+    client.read_head_bytes().await.unwrap();
+    assert!(polls() > before);
+    drop((client, far));
+    proxy.cancel();
+    assert!(proxy.wait().await);
+    let gone = async {
+        while polls() > before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), gone).await.expect("closed");
 }

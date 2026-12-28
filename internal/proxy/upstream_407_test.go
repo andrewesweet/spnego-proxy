@@ -142,3 +142,72 @@ func TestUpstream407DirectOriginRelayed(t *testing.T) {
 		t.Errorf("GetToken called %d time(s) on the direct path, want 0", got)
 	}
 }
+
+// BREAKER-16. Only a request that carried the token says something about the
+// service ticket. The later requests of a connection carry none, so a 407 to one
+// of them must not fetch a new ticket.
+func TestUpstream407RefreshesOnlyForAToken(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		answers []string // to the requests of the connection
+		field   string   // in the last request
+		general bool
+		refresh bool
+	}{
+		{name: "with the token", answers: []string{upstream407WireResponse}, refresh: true},
+		{name: "without a token", answers: []string{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", upstream407WireResponse}},
+		{name: "without a token, general path", answers: []string{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", upstream407WireResponse}, general: true},
+		{name: "a token of the client", answers: []string{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", upstream407WireResponse}, field: "Proxy-Authorization: Negotiate YQ==\r\n"},
+		{name: "a token of the client, general path", answers: []string{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", upstream407WireResponse}, field: "Proxy-Authorization: Negotiate YQ==\r\n", general: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kdc, _ := startLockoutKDC(t, 0)
+			p := newLockoutProvider(t, kdc, writePasswordFile(t, kdc.Principals[testKDCUser].Password, 0o600))
+			if _, err := p.GetToken(); err != nil { // so no request waits for a ticket
+				t.Fatal(err)
+			}
+			tokens := make(chan bool, len(tc.answers))
+			upstream := startRawTCPServer(t, func(conn net.Conn) {
+				br := bufio.NewReader(conn)
+				for _, answer := range tc.answers {
+					req, err := http.ReadRequest(br)
+					if err != nil {
+						return
+					}
+					tokens <- req.Header.Get("Proxy-Authorization") != ""
+					_, _ = io.WriteString(conn, answer)
+				}
+				_, _ = br.ReadByte()
+			})
+			cfg := defaultTestConfig(upstream.Addr(), p)
+			cfg.Forwarding.XForwardedForEnabled = tc.general
+			addr, _, _ := startServeForTest(t, cfg, time.Second)
+			client := dialRawClient(t, addr)
+			br := bufio.NewReader(client)
+			for i := range tc.answers {
+				last, want := i == len(tc.answers)-1, http.StatusOK
+				field := ""
+				if last {
+					field, want = tc.field, http.StatusBadGateway
+				}
+				_, _ = io.WriteString(client, "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n"+field+"\r\n")
+				resp, err := http.ReadResponse(br, nil)
+				if err != nil || resp.StatusCode != want {
+					t.Fatalf("request %d: %v, %v, want %d", i+1, resp, err, want)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if token := <-tokens; token != (i == 0) {
+					t.Fatalf("request %d carried a token: %t", i+1, token)
+				}
+			}
+			// A refresh begins before the client gets its answer.
+			p.mu.Lock()
+			refresh := p.flight != nil || p.service.generation != 1
+			p.mu.Unlock()
+			if refresh != tc.refresh {
+				t.Errorf("a new service ticket is on its way: %t, want %t", refresh, tc.refresh)
+			}
+		})
+	}
+}

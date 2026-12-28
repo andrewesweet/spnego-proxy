@@ -666,7 +666,7 @@ fn a_login_that_failed_for_another_reason_is_tried_again_with_the_same_password(
 fn a_proof_pause_survives_a_password_file_change() {
     let file = TempPassword::new("wrong-secret");
     let (login, logins, _) = FakeLogin::new([Err(rejected("KDC_ERR_PREAUTH_FAILED")), Ok(live())]);
-    let pause = Duration::from_millis(40);
+    let pause = Duration::from_millis(400);
     let mut source =
         PasswordSource::with_limits(login, Secret::File(file.path().to_path_buf()), 1, pause);
     let error = source.token().expect_err("the first proof is rejected");
@@ -856,8 +856,12 @@ fn the_password_that_was_checked_is_the_one_that_is_sent() {
                 fs::rename(&next, path).unwrap();
             }
         });
-        for _ in 0..20_000 {
+        // On a busy machine the other thread may take a while to start.
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut count = 0;
+        while count < 20_000 || (sent.lock().unwrap().len() < 2 && Instant::now() < end) {
             let _ = source.token();
+            count += 1;
         }
         flipping.store(false, Ordering::Relaxed);
     });

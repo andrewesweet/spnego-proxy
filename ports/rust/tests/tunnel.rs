@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::BytesMut;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::{ClientConfig, RootCertStore, ServerConfig, SupportedProtocolVersion};
 use socket2::SockRef;
 use spnego_proxy::dial::Stream;
 use spnego_proxy::splice::Socket;
@@ -284,30 +284,25 @@ async fn tls_tunnel(
     tokio_rustls::server::TlsStream<DuplexStream>,
     JoinHandle<End>,
 ) {
-    let CertifiedKey { cert, signing_key } =
-        generate_simple_self_signed(["proxy.test".to_owned()]).unwrap();
-    let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let server_config = ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.der().clone()], key)
-        .unwrap();
-    let mut roots = RootCertStore::empty();
-    roots.add(cert.der().clone()).unwrap();
-    let client_config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    tls_tunnel_of(&rustls::version::TLS13, capacity, wire).await
+}
 
+async fn tls_tunnel_of(
+    version: &'static SupportedProtocolVersion,
+    capacity: usize,
+    wire: impl FnOnce(DuplexStream) -> DuplexStream,
+) -> (
+    DuplexStream,
+    tokio_rustls::server::TlsStream<DuplexStream>,
+    JoinHandle<End>,
+) {
+    let (client_config, server_config) = tls_configs(version);
     let (client, client_inner) = duplex(capacity);
     let (near, far) = duplex(capacity);
     let activity = Arc::new(Activity::new());
     let connect = TlsConnector::from(Arc::new(client_config)).connect(
         ServerName::try_from("proxy.test").unwrap(),
-        Tracked::new(near, Side::Server, Arc::clone(&activity)),
+        Tracked::below_tls(near, Side::Server, Arc::clone(&activity)),
     );
     let accept = TlsAcceptor::from(Arc::new(server_config)).accept(wire(far));
     let (near, server) = tokio::join!(connect, accept);
@@ -344,16 +339,27 @@ async fn a_tls_peer_that_stopped_reading_cannot_hold_the_tunnel_open() {
 
 /// Passes 1 KiB at a time from the server, each a little before the idle timeout would end.
 fn slow_wire(far: DuplexStream) -> DuplexStream {
+    wire(far, |length| vec![(IDLE * 9 / 10, length)])
+}
+
+/// Passes on what the server sends, at most 1 KiB at a time. For each piece `plan` tells how long to
+/// wait and how much to pass on then.
+fn wire(far: DuplexStream, plan: fn(usize) -> Vec<(Duration, usize)>) -> DuplexStream {
     let (near, end) = duplex(1 << 16);
     let (mut from_client, mut to_client) = tokio::io::split(far);
     let (mut from_server, mut to_server) = tokio::io::split(near);
     tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
     tokio::spawn(async move {
-        let mut part = [0; 1024];
-        while let Ok(read @ 1..) = from_server.read(&mut part).await {
-            sleep(IDLE * 9 / 10).await;
-            if to_client.write_all(&part[..read]).await.is_err() {
-                return;
+        let mut piece = [0; 1024];
+        while let Ok(read @ 1..) = from_server.read(&mut piece).await {
+            let mut piece = &piece[..read];
+            for (wait, count) in plan(read) {
+                sleep(wait).await;
+                let (part, rest) = piece.split_at(count);
+                if to_client.write_all(part).await.is_err() {
+                    return;
+                }
+                piece = rest;
             }
         }
     });
@@ -368,6 +374,85 @@ async fn a_tls_record_slower_than_the_timeout_arrives_whole() {
     pass(&mut server, &mut client, &vec![9; 16 * 1024]).await;
     assert!(start.elapsed() > IDLE * 10);
     assert!(!relay.is_finished());
+}
+
+/// TUNNEL-16: only bytes of the tunnel are progress. The last one moves at the start, and `step`
+/// comes a little later.
+async fn is_no_progress(
+    version: &'static SupportedProtocolVersion,
+    step: impl AsyncFnOnce(&mut DuplexStream, &mut tokio_rustls::server::TlsStream<DuplexStream>),
+) {
+    let (mut client, mut server, relay) = tls_tunnel_of(version, 1 << 16, |far| far).await;
+    pass(&mut client, &mut server, b"question").await;
+    pass(&mut server, &mut client, b"answer").await;
+    let start = Instant::now();
+    sleep(IDLE * 3 / 5).await;
+    step(&mut client, &mut server).await;
+    assert!(matches!(relay.await.unwrap(), End::Idle));
+    let taken = start.elapsed();
+    assert!(taken >= IDLE * 9 / 10 && taken < IDLE * 6 / 5, "{taken:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_the_upstream_over_tls_is_no_progress() {
+    is_no_progress(&rustls::version::TLS13, async |client, server| {
+        server.shutdown().await.unwrap();
+        assert_ended(client).await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_the_client_is_no_progress_over_tls() {
+    is_no_progress(&rustls::version::TLS13, async |client, server| {
+        client.shutdown().await.unwrap();
+        assert_ended(server).await;
+    })
+    .await;
+    is_no_progress(&rustls::version::TLS12, async |client, _| {
+        client.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+/// The rest of the record comes just after the limit.
+#[tokio::test(start_paused = true)]
+async fn an_end_in_two_parts_is_no_progress() {
+    const CLOSE_NOTIFY: usize = 24;
+    let in_two = |far| {
+        wire(far, |length| match length {
+            CLOSE_NOTIFY => vec![(Duration::ZERO, 10), (IDLE / 2, length - 10)],
+            _ => vec![(Duration::ZERO, length)],
+        })
+    };
+    let (mut client, mut server, relay) = tls_tunnel(1 << 16, in_two).await;
+    pass(&mut server, &mut client, b"answer").await;
+    let start = Instant::now();
+    sleep(IDLE * 3 / 5).await;
+    server.shutdown().await.unwrap();
+    assert!(matches!(relay.await.unwrap(), End::Idle));
+    let taken = start.elapsed();
+    assert!(taken >= IDLE && taken < IDLE * 6 / 5, "{taken:?}");
+}
+
+/// The proxy answers with a key update of its own, which is none either.
+#[tokio::test(start_paused = true)]
+async fn a_key_update_is_no_progress() {
+    is_no_progress(&rustls::version::TLS13, async |_, server| {
+        server.get_mut().1.refresh_traffic_keys().unwrap();
+        server.flush().await.unwrap();
+    })
+    .await;
+}
+
+/// The server sends its session tickets right after the handshake. This wire holds them back.
+#[tokio::test(start_paused = true)]
+async fn a_late_session_ticket_is_no_progress() {
+    let (_client, _server, relay) = tls_tunnel(1 << 16, slow_wire).await;
+    let start = Instant::now();
+    assert!(matches!(relay.await.unwrap(), End::Idle));
+    let taken = start.elapsed();
+    assert!(taken < IDLE * 6 / 5, "{taken:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -411,6 +496,38 @@ fn pattern(len: usize, seed: usize) -> Vec<u8> {
     (0..len)
         .map(|i| ((i + seed).wrapping_mul(0x9e37_79b1) >> 11).to_le_bytes()[0])
         .collect()
+}
+
+/// After a burst the tunnel is idle again, and nothing may wake it.
+#[tokio::test]
+async fn an_idle_tunnel_rests_also_after_a_burst() {
+    let (mut client, client_inner) = pair().await;
+    let (mut server, server_inner) = pair().await;
+    let steps = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&steps);
+    let relay = tokio::spawn(async move {
+        let activity = Arc::new(Activity::new());
+        let client = Tracked::new(client_inner, Side::Client, Arc::clone(&activity));
+        let server = Tracked::new(server_inner, Side::Server, Arc::clone(&activity));
+        let mut relay = std::pin::pin!(relay(client, server, &activity, Some(HOUR)));
+        std::future::poll_fn(|cx| {
+            count.fetch_add(1, Ordering::Relaxed);
+            relay.as_mut().poll(cx)
+        })
+        .await
+    });
+    let burst = vec![7; 1 << 20];
+    let mut got = burst.clone();
+    let (sent, received) = tokio::join!(client.write_all(&burst), server.read_exact(&mut got));
+    sent.unwrap();
+    received.unwrap();
+    // One timer may still ring, for a write that waited.
+    sleep(IDLE).await;
+    let before = steps.load(Ordering::Relaxed);
+    sleep(IDLE * 3).await;
+    assert_eq!(steps.load(Ordering::Relaxed), before);
+    drop((client, server));
+    assert!(matches!(relay.await.unwrap(), End::Finished));
 }
 
 /// Bursts of every size, in both directions at once, with a reader that is at times too slow.
@@ -537,13 +654,13 @@ async fn an_abort_on_tcp_resets_the_surviving_peer_promptly() {
     assert!(matches!(relay.await.unwrap(), End::Failed(_)));
 }
 
-fn tls12_configs() -> (ClientConfig, ServerConfig) {
+fn tls_configs(version: &'static SupportedProtocolVersion) -> (ClientConfig, ServerConfig) {
     let CertifiedKey { cert, signing_key } =
         generate_simple_self_signed(["proxy.test".to_owned()]).unwrap();
     let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let server_config = ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(&[&rustls::version::TLS12])
+        .with_protocol_versions(&[version])
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![cert.der().clone()], key)
@@ -551,7 +668,7 @@ fn tls12_configs() -> (ClientConfig, ServerConfig) {
     let mut roots = RootCertStore::empty();
     roots.add(cert.der().clone()).unwrap();
     let client_config = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS12])
+        .with_protocol_versions(&[version])
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -563,13 +680,13 @@ fn tls12_configs() -> (ClientConfig, ServerConfig) {
 /// still flows, and the upstream's `close_notify` gets a `close_notify` reply and a clean client end.
 #[tokio::test]
 async fn tls12_keeps_the_client_half_close_and_replies_to_upstream_close_notify() {
-    let (client_config, server_config) = tls12_configs();
+    let (client_config, server_config) = tls_configs(&rustls::version::TLS12);
     let (mut client, client_inner) = duplex(1 << 16);
     let (far, near) = pair().await;
     let activity = Arc::new(Activity::new());
     let connect = TlsConnector::from(Arc::new(client_config)).connect(
         ServerName::try_from("proxy.test").unwrap(),
-        Tracked::new(near, Side::Server, Arc::clone(&activity)),
+        Tracked::below_tls(near, Side::Server, Arc::clone(&activity)),
     );
     let accept = TlsAcceptor::from(Arc::new(server_config)).accept(far);
     let (near, server) = tokio::join!(connect, accept);
@@ -602,13 +719,13 @@ async fn tls12_keeps_the_client_half_close_and_replies_to_upstream_close_notify(
 /// reads nothing and still sends. Neither may hide it.
 #[tokio::test]
 async fn tls12_end_behind_unread_data_ends_the_tunnel() {
-    let (client_config, server_config) = tls12_configs();
+    let (client_config, server_config) = tls_configs(&rustls::version::TLS12);
     let (client, client_inner) = duplex(1 << 10);
     let (far, near) = pair().await;
     let activity = Arc::new(Activity::new());
     let connect = TlsConnector::from(Arc::new(client_config)).connect(
         ServerName::try_from("proxy.test").unwrap(),
-        Tracked::new(near, Side::Server, Arc::clone(&activity)),
+        Tracked::below_tls(near, Side::Server, Arc::clone(&activity)),
     );
     let accept = TlsAcceptor::from(Arc::new(server_config)).accept(far);
     let (near, server) = tokio::join!(connect, accept);
@@ -790,7 +907,7 @@ impl<S: Socket> Socket for ShutdownProbe<S> {
 /// blocked upload or the client's download open, and must still see a `close_notify` attempt.
 #[tokio::test]
 async fn tls12_blocked_upload_does_not_hold_the_client_download_open() {
-    let (client_config, server_config) = tls12_configs();
+    let (client_config, server_config) = tls_configs(&rustls::version::TLS12);
     let (client, client_inner) = duplex(1 << 16);
     let (far, near) = pair().await;
     SockRef::from(&near).set_send_buffer_size(4096).unwrap();
@@ -802,7 +919,7 @@ async fn tls12_blocked_upload_does_not_hold_the_client_download_open() {
     let connect = TlsConnector::from(Arc::new(client_config)).connect(
         ServerName::try_from("proxy.test").unwrap(),
         BlockingWire {
-            inner: Tracked::new(near, Side::Server, Arc::clone(&activity)),
+            inner: Tracked::below_tls(near, Side::Server, Arc::clone(&activity)),
             armed: Arc::clone(&armed),
             blocked: Arc::clone(&blocked),
         },
@@ -862,14 +979,14 @@ async fn tls12_blocked_upload_does_not_hold_the_client_download_open() {
 /// TUNNEL-14: a TLS 1.2 upstream reset before `close_notify` fails the tunnel and resets the client.
 #[tokio::test]
 async fn tls12_reset_before_close_notify_fails_the_tunnel() {
-    let (client_config, server_config) = tls12_configs();
+    let (client_config, server_config) = tls_configs(&rustls::version::TLS12);
     let (mut client, client_inner) = pair().await;
     let (far, near) = pair().await;
 
     let activity = Arc::new(Activity::new());
     let connect = TlsConnector::from(Arc::new(client_config)).connect(
         ServerName::try_from("proxy.test").unwrap(),
-        Tracked::new(near, Side::Server, Arc::clone(&activity)),
+        Tracked::below_tls(near, Side::Server, Arc::clone(&activity)),
     );
     let accept = TlsAcceptor::from(Arc::new(server_config)).accept(far);
     let (near, server) = tokio::join!(connect, accept);

@@ -162,8 +162,12 @@ func (u *upload) stop() error {
 		_ = u.client.SetReadDeadline(time.Now())
 		_ = u.server.SetWriteDeadline(time.Now())
 		u.end(<-u.sent)
-		if overTLS && u.err == nil && tc.transport.hasKept() {
-			u.err = errUploadStopped // all of the body, but only in our memory
+		if overTLS && u.err == nil {
+			if tc.transport.hasKept() {
+				u.err = errUploadStopped // all of the body, but only in our memory
+			} else {
+				tc.transport.keeps.Store(false) // the server has it all, and may get more
+			}
 		}
 		_ = u.client.SetReadDeadline(time.Time{})
 		_ = u.server.SetWriteDeadline(time.Time{})
