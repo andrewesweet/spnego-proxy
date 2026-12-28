@@ -739,6 +739,22 @@ test blocks the only thread past the limit and failed before the change. Three o
 change and have tests now: clocks beside tunnels that are always busy, a server that takes the request
 slowly, and the end of a TLS 1.2 upstream behind unread data.
 
+### Review
+
+Astra reviewed the combination before the pull request, reproduced two faults and named a third from
+the code. All three are repaired, with tests.
+
+- **Exit after the drain limit.** The join of the credential thread used tokio's threads for blocking work.
+  With 512 name lookups hanging there, a stop took 3.2 s and not 35 ms. The idea with one worker had brought
+  this in. The join has a thread of its own now.
+- **The wrong limit named.** The repair of the setup limit above hid a response limit that had passed
+  earlier. Now the earlier one counts.
+- **A setup limit that moved.** It was turned into a duration and back before a connection attempt. This was
+  older than this round. It is a fixed moment now.
+
+The review found no fault in the pipes, the tokens or the handling of heads. It did not check every encryption
+type and was no security assessment.
+
 ### Answers to the shared ideas
 
 | Idea | Answer | Evidence |
