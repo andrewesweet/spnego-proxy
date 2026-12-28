@@ -26,6 +26,7 @@ struct AddrLen { value: u32 }
 pub shareable extern service Sockets {
     fn outq(fd: i32, request: u64, mut count: IntOption) -> i32 = "ioctl";
     fn set_int(fd: i32, level: i32, name: i32, value: IntOption, len: u32) -> i32 = "setsockopt";
+    fn get_bytes(fd: i32, level: i32, name: i32, @ptr mut value: [u8], mut len: AddrLen) -> i32 = "getsockopt";
     fn set_linger(fd: i32, level: i32, name: i32, value: Linger, len: u32) -> i32 = "setsockopt";
     fn pipe(mut ends: Pipe, flags: i32) -> i32 = "pipe2";
     fn control(fd: i32, command: i32, value: u64) -> i32 = "fcntl";
@@ -44,6 +45,7 @@ const SO_LINGER: i32 = 13
 const IPPROTO_TCP: i32 = 6
 const TCP_KEEPIDLE: i32 = 4
 const TCP_KEEPINTVL: i32 = 5
+const TCP_INFO: i32 = 11
 
 /// O_NONBLOCK with O_CLOEXEC.
 const PIPE_FLAGS: i32 = 0o4000 | 0o2000000
@@ -1279,6 +1281,9 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
             if l.slots[i].dialing[0].next == 0 {
                 l.slots[i].session.dial_failed(hub.config, .DnsTimeout, "lookup timed out", now)
             } else { l.attempt_failed(hub, i, .ConnectionTimeout, "i/o timeout", now) }
+        } else if l.slots[i].session.still_sending(now) {
+            l.arm(hub, i)
+            continue
         } else {
             let need = l.slots[i].session.expire(now)
             l.meet(hub, i, move need, now)
@@ -1453,4 +1458,34 @@ fn peer_of(fd: i32) -> std.sys.SocketAddr needs { Sockets } {
         octets[k] = b[8 + k]
     }
     std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(octets), port)
+}
+
+/// The 32-bit field at `at` in the kernel's struct tcp_info.
+fn tcp_info(fd: i32, at: u64) -> Option<u64> needs { Sockets } {
+    let end = at + 4
+    let info = std.bytes.Bytes.zeroed(end)
+    let len = AddrLen { value: end.to_u32() }
+    if Sockets.get_bytes(fd, IPPROTO_TCP, TCP_INFO, mut info.slice_mut(0, end), mut len) != 0 { return .None }
+    if len.value.to_u64() < end { return .None }
+    .Some(std.bytes.load_u32_le(info.view_of(), at).to_u64())
+}
+
+/// Whether the wait for a response starts later than the session thinks. The
+/// kernel may still have been sending the request to a slow server, and that
+/// time does not count. A server that takes nothing between two looks is not
+/// slow but gone.
+fn Session.still_sending(mut s: Session, now: u64) -> bool needs { Sockets } {
+    if !(s.phase is .Exchange) || s.answered || !s.server.rx.is_empty() || s.setup <= now || s.client.stuck_since is .Some(_) { return false }
+    let count = IntOption { value: 0 }
+    if Sockets.outq(s.server.fd, 0x5411, mut count) != 0 { return false }
+    let left = count.value.to_u64()
+    if left > 0 && s.look.mark == s.mark && left >= s.look.left { return false }
+    // tcpi_last_data_sent, in milliseconds.
+    let .Some(ago) = tcp_info(s.server.fd, 44) else { return false }
+    let sent = now - std.num.min(now, ago * 1_000_000)
+    // The kernel's clock is coarse.
+    if sent < s.mark + 50_000_000 { return false }
+    s.mark = sent
+    s.look = Look { mark: sent, left }
+    true
 }

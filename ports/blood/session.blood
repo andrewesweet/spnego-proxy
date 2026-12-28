@@ -201,6 +201,8 @@ pub struct Session {
     reason: str = ""
     head_left: u64 = 0
     check_at: u64 = NEVER
+    /// The last look at a request that the kernel had not sent in full.
+    look: Look = Look {}
     /// When the current wait began.
     pub mark: u64
 }
@@ -382,6 +384,10 @@ pub fn Session.touch(mut s: Session, now: u64) {
 pub fn Session.progress(mut s: Session, now: u64) {
     if s.phase is .Exchange | .Tunnel { s.mark = now }
 }
+
+/// How many bytes were left to send, and the [[Session.mark]] set then.
+@derive(Copy)
+struct Look { mark: u64 = NEVER, left: u64 = 0 }
 
 /// Which sides of a session took bytes, or the end of the stream.
 @derive(Copy)
