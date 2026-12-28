@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, ready};
 
 use tokio::io::{DuplexStream, Interest};
@@ -12,10 +13,15 @@ use tokio_rustls::client::TlsStream;
 
 /// A flow that brings less than this each time is cheaper to copy than to splice.
 pub const WORTH_SPLICING: usize = 16 * 1024;
-/// How much to ask for at once. A pipe holds 16 pieces of a socket's data, whatever their size.
-const MOST: usize = 1 << 20;
+/// How much to ask for at once, and the size of a pipe. A new pipe holds a quarter of it.
+const MOST: libc::c_int = 256 * 1024;
 /// How many unused pipes a thread keeps.
 const SPARE: usize = 16;
+/// How many pipes of the process may be larger than a new one. Linux lets the pipes of a user have
+/// 64 MiB together. Above that it makes each new one tiny, so half of it stays for the others.
+const LARGE: usize = 128;
+/// How much one flow may take before the other tasks of its thread get their turn.
+const TURN: usize = 4 << 20;
 
 /// Part of a stream that may be a plain socket.
 pub trait Socket {
@@ -81,6 +87,30 @@ impl Socket for Vec<u8> {}
 struct Pipe {
     exit: OwnedFd,
     entry: OwnedFd,
+    _large: Option<Large>,
+}
+
+/// The right to make one pipe larger.
+#[derive(Debug)]
+struct Large;
+
+static LARGE_PIPES: AtomicUsize = AtomicUsize::new(0);
+
+impl Large {
+    fn take() -> Option<Self> {
+        LARGE_PIPES
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < LARGE).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for Large {
+    fn drop(&mut self) {
+        LARGE_PIPES.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 thread_local! {
@@ -99,7 +129,16 @@ impl Pipe {
         }
         // SAFETY: the call succeeded, so both descriptors are open, and nothing else owns them.
         let [exit, entry] = ends.map(|end| unsafe { OwnedFd::from_raw_fd(end) });
-        Ok(Self { exit, entry })
+        // One that stays small still works, with more calls. `Large` goes back if this fails.
+        let large = Large::take().filter(|_| {
+            // SAFETY: the descriptor is open, and this command takes an integer.
+            unsafe { libc::fcntl(entry.as_raw_fd(), libc::F_SETPIPE_SZ, MOST) >= 0 }
+        });
+        Ok(Self {
+            exit,
+            entry,
+            _large: large,
+        })
     }
 
     /// Keeps an empty pipe for the next flow that needs one.
@@ -134,6 +173,8 @@ fn splice(from: &impl AsFd, to: &impl AsFd, most: usize) -> io::Result<usize> {
 pub struct Splice {
     pipe: Option<Pipe>,
     held: usize,
+    /// How much came in this turn of the task.
+    turn: usize,
 }
 
 impl Splice {
@@ -151,8 +192,17 @@ impl Splice {
         most: usize,
     ) -> Poll<io::Result<Option<usize>>> {
         debug_assert!(self.is_empty());
+        if self.turn >= TURN {
+            self.turn = 0;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
         loop {
-            ready!(from.poll_read_ready(cx))?;
+            let Poll::Ready(ready) = from.poll_read_ready(cx) else {
+                self.turn = 0;
+                return Poll::Pending;
+            };
+            ready?;
             let pipe = match self.pipe.take() {
                 Some(pipe) => pipe,
                 None => match Pipe::take() {
@@ -161,7 +211,7 @@ impl Splice {
                 },
             };
             match from.try_io(Interest::READABLE, || {
-                splice(from, &pipe.entry, most.min(MOST))
+                splice(from, &pipe.entry, most.min(MOST as usize))
             }) {
                 Ok(0) => {
                     pipe.give_back();
@@ -170,6 +220,7 @@ impl Splice {
                 Ok(count) => {
                     self.pipe = Some(pipe);
                     self.held = count;
+                    self.turn += count;
                     return Poll::Ready(Ok(Some(count)));
                 }
                 Err(error) => {
@@ -215,5 +266,64 @@ impl Drop for Splice {
         {
             pipe.give_back();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    fn size(pipe: &Pipe) -> i32 {
+        // SAFETY: the descriptor is open, and this command takes nothing.
+        unsafe { libc::fcntl(pipe.entry.as_raw_fd(), libc::F_GETPIPE_SZ) }
+    }
+
+    /// One test, because the count belongs to the process.
+    #[tokio::test]
+    async fn only_some_pipes_are_large_and_long_flows_take_turns() {
+        PIPES.with_borrow_mut(Vec::clear);
+        let mut pipes: Vec<_> = (0..=LARGE).map(|_| Pipe::take().unwrap()).collect();
+        // An unprivileged user with many pipes elsewhere may get fewer, never more.
+        assert!(size(pipes.last().unwrap()) <= 64 * 1024);
+        pipes.drain(..LARGE - 1);
+        let pipe = Pipe::take().unwrap();
+        assert_eq!(size(&pipe), MOST);
+        drop((pipe, pipes));
+        assert_eq!(LARGE_PIPES.load(Ordering::Relaxed), 0);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut sender = TcpStream::connect(address).await.unwrap();
+        let (from, _) = listener.accept().await.unwrap();
+        let to = TcpStream::connect(address).await.unwrap();
+        let (mut receiver, _) = listener.accept().await.unwrap();
+        let total = 3 * TURN + 1;
+        let data = tokio::spawn(async move { sender.write_all(&vec![7; total]).await });
+        let sink = tokio::spawn(async move {
+            let mut all = Vec::new();
+            receiver.read_to_end(&mut all).await.unwrap();
+            all
+        });
+        let mut splice = Splice::default();
+        let mut most = 0;
+        loop {
+            let took = poll_fn(|cx| splice.poll_take(cx, &from, usize::MAX));
+            if took.await.unwrap() == Some(0) {
+                break;
+            }
+            most = most.max(splice.turn);
+            while !splice.is_empty() {
+                poll_fn(|cx| splice.poll_put(cx, &to)).await.unwrap();
+            }
+        }
+        assert!(most < TURN + usize::try_from(MOST).unwrap());
+        drop(to);
+        data.await.unwrap().unwrap();
+        assert!(sink.await.unwrap() == vec![7; total]);
     }
 }
