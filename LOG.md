@@ -319,3 +319,80 @@ New tests force the order with a context whose deadline has passed and whose
 timer never fires. They fail on the old code. Code 44 lines added and 21
 removed, tests 92 and 4, about 10 active minutes. Both trace areas accepted
 seeds 5023 and 88117. All other checks passed as before.
+
+## Round two, part B
+
+Work started at 01:10 UTC on 28 December from `2c84a63`. Opus led and
+implemented the change. All seven ideas were written, tested and pushed on
+branches of their own by 02:30. The other time went to checks. The numbers
+come from the filter race: six blocks, one core, new divided by old, with
+95 % intervals. Lines exclude tests.
+
+| Idea | Compared with | Target | Added | Removed |
+| --- | --- | --- | ---: | ---: |
+| One event loop for open tunnels | `2c84a63` | S5 memory 0.491 [0.478, 0.507], S2 CPU 0.952 [0.903, 0.993] | 868 | 327 |
+| Only descriptors for open tunnels | event loop | S5 memory 0.854 [0.834, 0.877] | 143 | 36 |
+| Give memory back after a burst | event loop | S5 memory 0.812 [0.794, 0.823] | 54 | 0 |
+| Direct socket calls | `2c84a63` | S1 CPU 0.798 [0.766, 0.860], S1max 1.110 [1.070, 1.118] | 399 | 23 |
+| Tunnel setup with less work | `2c84a63` | S2 CPU 0.924 [0.878, 0.943] | 377 | 61 |
+| Pipes of 1 MiB for tunnels | `2c84a63` | S4 CPU 0.938 [0.907, 0.975] | 21 | 6 |
+| Plain heads with fewer steps (shared) | `2c84a63` | S1max 1.031 [1.004, 1.045] | 207 | 103 |
+
+Three `unsafe` calls on Linux, where there were none: a read or write without
+the notice to Go's scheduler, a peek, and `epoll_pwait`. No FFI, C or new
+dependency. On macOS and Windows, open tunnels and plain requests still use the
+ordinary calls of `net`.
+
+- **Event loop.** Each open tunnel had three goroutines, which only waited.
+  Now one goroutine serves all of them from an epoll set of its own. That set
+  is a file in Go's poller, so no thread blocks in it. TLS to the upstream
+  keeps its goroutines, because `crypto/tls` needs a blocking connection.
+- **Descriptors.** The loop needs only the number. So the proxy copies the
+  descriptor and closes Go's connection, which frees its structures.
+- **Give back.** Go keeps the memory of a burst. After 64 or more tunnels
+  have opened or closed, and 500 ms later, one collection returns it.
+- **Direct calls.** `net` tells the scheduler about each call, which wakes
+  its watcher thread about 2,000 times a second. A call that cannot block
+  needs no such notice. The race detector takes its order from `net`, so race
+  builds use the ordinary calls.
+- **Setup.** One goroutine watches all clients during setup, in place of one
+  each. The listener carries the keep-alive options, which accepted sockets
+  inherit. Socket options per tunnel fell from 18 to 6 and allocated bytes
+  from 25,000 to 10,900.
+- **Pipes.** With 512 KiB, 3,696 of 9,554 splices in S4 were full. Bodies
+  keep 512 KiB, because they gained nothing.
+- **Tried or not taken.** PGO gave S1max 1.017 [0.982, 1.041] in round one.
+  `libkrb5` needs cgo. A runtime for each thread is not possible in Go. Two of
+  the eight places for own ideas stay empty: counts showed nothing else worth
+  3 %.
+
+A cut could lose its deadline to a later one of the copy it ends. This showed
+in 7 of 1,200 race runs with TLS 1.2. The copy now looks at the cut again after
+it sets a deadline. A test forces the order.
+
+Astra reviewed the combination once and found five faults. All were valid, and
+each now has a commit of its own. Four have a test that fails on the old code.
+The fifth was a build.
+
+- **Clocks of a busy loop.** With a full batch of 128 events each time, the
+  loop did not go back to Go's poller and missed its deadline. So idle limits
+  and the end of a shutdown waited for the traffic. The loop now looks at its
+  clocks after each batch.
+- **Client reader after setup.** It still read through the connection with
+  direct calls. That one took back the deadline of a cut, so a tunnel with
+  TLS 1.2 outlived the end of a shutdown. The reader now uses the same
+  connection as the tunnel.
+- **Response limit.** If the server took a request slowly, that time counted
+  towards the limit for the answer. The limit now starts after the last byte.
+- **Limit of a setup.** The watch slept up to 50 ms and did not see a new setup
+  with an earlier limit, so a late 200 was possible. It now wakes up for it, and
+  a setup cannot succeed after its limit.
+- **Linux on 386.** The `syscall` package has no number for two calls there.
+  That build now uses the functions of the package.
+
+All these came from own replacements for parts of `net` and `context`. Their
+tests had checked the parts alone, and not a busy loop or a session's reader.
+
+On the repaired code, conform passed all 243 wire rules. Native had 0 failed and
+0 without a check. The tunnel area accepted seed 322706381 and the breaker area
+seed 385795289, both with `-known none`. `check` passed.

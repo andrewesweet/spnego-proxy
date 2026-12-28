@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 // generalRequest returns what the general path forwards for the request at the
@@ -174,7 +176,7 @@ func checkFastConnectReply(t *testing.T, message string) (accepted bool) {
 	resp.Header.Set(headerDate, date)
 	client, conn := net.Pipe()
 	go func() {
-		_ = writeConnectOK(conn, resp)
+		_, _ = conn.Write(connectOK(resp))
 		_ = conn.Close()
 	}()
 	if want, _ := io.ReadAll(client); !bytes.Equal(got, want) {
@@ -327,4 +329,34 @@ func TestFastRequestHeadBoundFallback(t *testing.T) {
 	if _, _, _, ok := appendFastRequest(nil, head, testPseudonym); ok {
 		t.Error("appendFastRequest accepted a head over the 1 MiB bound")
 	}
+}
+
+// TestAllValueBytesAgreesWithTable checks each byte at each place of the eight
+// that are looked at together, and in the rest.
+func TestAllValueBytesAgreesWithTable(t *testing.T) {
+	for size := 1; size <= 17; size++ {
+		for at := range size {
+			for c := range 256 {
+				for _, around := range []byte(" a~") {
+					p := bytes.Repeat([]byte{around}, size)
+					p[at] = byte(c)
+					if got, want := allValueBytes(p), valueBytes[c]; got != want {
+						t.Fatalf("allValueBytes(%q) = %v, want %v", p, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestDateFieldFollowsTheClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, step := range []time.Duration{0, 999 * time.Millisecond, time.Millisecond, 25 * time.Hour} {
+			time.Sleep(step)
+			want := "Date: " + time.Now().UTC().Format(http.TimeFormat) + crlf
+			if got := string(appendDate(nil)); got != want {
+				t.Errorf("appendDate() = %q, want %q", got, want)
+			}
+		}
+	})
 }

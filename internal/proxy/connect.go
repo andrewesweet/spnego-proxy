@@ -12,6 +12,18 @@ import (
 	"time"
 )
 
+// keepAliveProbes is the number of unanswered probes that end a connection.
+const keepAliveProbes = 9
+
+// configureKeepAlives sets up the client connection, unless it has inherited its
+// settings, and the connection behind it.
+func (s *ClientSession) configureKeepAlives(server net.Conn) {
+	if !s.cfg.clientKeepAlive {
+		configureKeepAlive(s.conn, s.cfg.KeepAlive)
+	}
+	configureKeepAlive(server, s.cfg.KeepAlive)
+}
+
 // configureKeepAlive applies the requested idle period to each probe too.
 // Non-TCP connections (e.g. net.Pipe in tests) are silently skipped.
 func configureKeepAlive(conn net.Conn, period time.Duration) {
@@ -21,7 +33,7 @@ func configureKeepAlive(conn net.Conn, period time.Duration) {
 			return
 		}
 		_ = tc.SetKeepAliveConfig(net.KeepAliveConfig{
-			Enable: true, Idle: period, Interval: period, Count: 9,
+			Enable: true, Idle: period, Interval: period, Count: keepAliveProbes,
 		})
 	}
 }
@@ -70,7 +82,7 @@ func (c *tunnelClock) startWatch() *time.Timer {
 }
 
 func (c *tunnelClock) watchWrite() {
-	if c.watches.Add(1) == 1 {
+	if c.watches.Add(1) == 1 && c.probe != nil {
 		c.probe.Reset(abortPollInterval)
 	}
 }
@@ -169,6 +181,11 @@ func (h *tunnelHalf) idleCopy(clock *tunnelClock) (int64, error) {
 			return total, errTunnelIdle
 		}
 		_ = srcConn.SetReadDeadline(time.Now().Add(remaining))
+		// This deadline may have replaced the one that a cut set just now. The
+		// cut stops the clock first, so a second look finds out.
+		if clock.stopped.Load() {
+			return total, net.ErrClosed
+		}
 		n, readErr := src.Read(buf)
 		if n > 0 {
 			clock.touch()
@@ -253,22 +270,22 @@ type tunnel struct {
 	closed                   [2]bool
 	tlsReply                 chan struct{}
 	clientEndSent            atomic.Bool
+	loop                     loopTunnel
 }
 
 // tunnelHalf is one direction of a tunnel. It lives in the tunnel and not on a
 // stack, because an open tunnel is mostly idle and there may be thousands.
 type tunnelHalf struct {
-	agreement func(net.Conn) error
+	agreement []byte // the 2xx, for the client only; it does not count as sent
 	sent      int64
 	writing   bool
 	dst, src  net.Conn
 	reader    tunnelReader // reads src; nil once it is used up
+	loopHalf
 }
 
 func newTunnel(client, server net.Conn, clientReader, serverReader tunnelReader, idleTimeout time.Duration) *tunnel {
 	t := &tunnel{clock: newTunnelClock(idleTimeout)}
-	client = trackTunnelActivity(client, t.clock)
-	server = trackTunnelActivity(server, t.clock)
 	t.halves[0] = tunnelHalf{dst: server, src: client, reader: clientReader}
 	t.halves[1] = tunnelHalf{dst: client, src: server, reader: serverReader}
 	return t
@@ -281,11 +298,31 @@ type halfResult struct {
 	err       error
 }
 
+// run carries the tunnel until both connections are closed and logged.
 func (t *tunnel) run() {
+	done := make(chan struct{})
+	finished := func() { close(done) }
+	if !t.joinLoop(finished) {
+		t.serveAlone(finished)
+	}
+	<-done
+}
+
+// serveAlone carries a tunnel that no event loop takes, and then calls done.
+func (t *tunnel) serveAlone(done func()) {
+	t.coordinate()
+	t.logClosed()
+	done()
+}
+
+func (t *tunnel) coordinate() {
 	if t.force == nil {
 		t.force = context.Background()
 	}
-	client := t.halves[0].src.RemoteAddr()
+	client := trackTunnelActivity(t.halves[0].src, t.clock)
+	server := trackTunnelActivity(t.halves[1].src, t.clock)
+	t.halves[0].src, t.halves[1].dst = client, client
+	t.halves[1].src, t.halves[0].dst = server, server
 	tick := t.clock.startWatch()
 	defer tick.Stop()
 	done := make(chan halfResult, 2)
@@ -339,6 +376,10 @@ func (t *tunnel) run() {
 	if t.tlsReply != nil {
 		<-t.tlsReply
 	}
+}
+
+func (t *tunnel) logClosed() {
+	client := t.halves[0].src.RemoteAddr()
 	attrs := []any{"client_addr", client.String(), "target", t.target, "reason", t.reason, "bytes_up", t.halves[0].sent, "bytes_down", t.halves[1].sent}
 	if t.upstream != "" {
 		attrs = append(attrs, "upstream_addr", t.upstream)
@@ -465,11 +506,12 @@ func (t *tunnel) replyTLS12() {
 }
 
 func transportOf(conn net.Conn) net.Conn {
+	conn = plainConn(conn)
 	if tc, ok := conn.(*upstreamTLSConn); ok {
 		return tc.transport.Conn
 	}
 	if tc, ok := conn.(*tunnelConn); ok {
-		return tc.Conn
+		return plainConn(tc.Conn)
 	}
 	return conn
 }
@@ -483,7 +525,7 @@ func (t *tunnel) reset(side int) {
 }
 
 func resetConn(conn net.Conn) {
-	if tcp, ok := conn.(*net.TCPConn); ok {
+	if tcp, ok := conn.(interface{ SetLinger(int) error }); ok {
 		_ = tcp.SetLinger(0)
 	}
 	_ = conn.Close()
@@ -532,52 +574,16 @@ func (t *tunnel) drain() {
 
 func (h *tunnelHalf) copy(clock *tunnelClock) error {
 	if h.agreement != nil {
-		clock.watchWrite()
-		err := h.agreement(h.dst)
-		clock.writeDone()
+		_, err := (watchedWriter{h.dst, clock}).Write(h.agreement)
 		h.agreement = nil
 		if err != nil {
 			h.writing = true
 			return err
 		}
 	}
-	sockets := newSocketCopier(h.dst, h.src, clock)
-	if sockets == nil {
-		n, err := h.idleCopy(clock)
-		h.sent = n
-		return err
-	}
-	if err := h.drainReader(clock); err != nil {
-		return err
-	}
-	err := sockets.copy()
-	h.sent += sockets.sent
-	h.writing = sockets.writing
+	n, err := h.idleCopy(clock)
+	h.sent = n
 	return err
-}
-
-// drainReader writes the bytes that the reader holds, and drops it.
-func (h *tunnelHalf) drainReader(clock *tunnelClock) error {
-	reader := h.reader
-	h.reader = nil
-	if reader.Buffered() == 0 {
-		return nil
-	}
-	bufp := copyBufPool.Get().(*[]byte)
-	defer copyBufPool.Put(bufp)
-	for reader.Buffered() > 0 {
-		n, err := reader.Read((*bufp)[:min(len(*bufp), reader.Buffered())])
-		if err != nil {
-			return err
-		}
-		nw, err := (watchedWriter{h.dst, clock}).Write((*bufp)[:n])
-		h.sent += int64(nw)
-		if err != nil {
-			h.writing = true
-			return err
-		}
-	}
-	return nil
 }
 
 // forwardTunnel runs a tunnel between the two connections.

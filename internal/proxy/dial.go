@@ -14,9 +14,10 @@ import (
 )
 
 // NewTCPDialer gives the preferred address family a head start within
-// the shared connection budget. Go starts its timer after DNS.
+// the shared connection budget. Go starts its timer after DNS. The caller sets
+// up keep-alive once and not after Go's own settings.
 func NewTCPDialer(timeout time.Duration) *net.Dialer {
-	return &net.Dialer{Timeout: timeout, FallbackDelay: fallbackDelay(timeout)}
+	return &net.Dialer{Timeout: timeout, FallbackDelay: fallbackDelay(timeout), KeepAlive: -1}
 }
 
 func fallbackDelay(limit time.Duration) time.Duration {
@@ -98,7 +99,7 @@ func dialUpstreamContext(ctx context.Context, addr string, tlsCfg UpstreamTLSCon
 	}
 	dialer = setupDialer(ctx, dialer)
 	if !tlsCfg.Enabled {
-		return dialer.DialContext(ctx, "tcp", addr)
+		return dialPlain(ctx, dialer, addr)
 	}
 
 	var tc *tls.Config
@@ -131,6 +132,32 @@ func dialUpstreamContext(ctx context.Context, addr string, tlsCfg UpstreamTLSCon
 	}
 	return &upstreamTLSConn{Conn: conn, transport: transport}, nil
 }
+
+// dialPlain is DialContext. If there is no name to look up, only the connect
+// call can wait, and Go's poller applies the deadline to it. So the dialer needs
+// no context with a timer of its own for its limit.
+func dialPlain(ctx context.Context, dialer *net.Dialer, addr string) (net.Conn, error) {
+	setup, ok := ctx.(*setupContext)
+	if ok && dialer.Timeout > 0 && dialer.Deadline.IsZero() && net.ParseIP(extractHost(addr)) != nil {
+		limit := time.Now().Add(dialer.Timeout)
+		if deadline, ok := ctx.Deadline(); !ok || limit.Before(deadline) {
+			ctx = limitedContext{setup, limit}
+		}
+		local := *dialer
+		local.Timeout = 0
+		dialer = &local
+	}
+	return dialer.DialContext(ctx, "tcp", addr)
+}
+
+// limitedContext names an earlier deadline than its parent. It does not end by
+// itself then.
+type limitedContext struct {
+	*setupContext
+	limit time.Time
+}
+
+func (c limitedContext) Deadline() (time.Time, bool) { return c.limit, true }
 
 var errHandshake = errors.New("upstream TLS handshake failed")
 
