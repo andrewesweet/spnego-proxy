@@ -5,22 +5,52 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
+// lateDeadline holds back the read deadline that a copy sets for its idle time
+// until a cut has set its own. So the later one replaces it each time.
+type lateDeadline struct {
+	*net.TCPConn
+	cut  chan struct{}
+	once sync.Once
+}
+
+func (c *lateDeadline) SetReadDeadline(at time.Time) error {
+	if time.Until(at) > 0 {
+		<-c.cut
+		return c.TCPConn.SetReadDeadline(at)
+	}
+	err := c.TCPConn.SetReadDeadline(at)
+	c.once.Do(func() { close(c.cut) })
+	return err
+}
+
 // TestTunnelTLS12EndForceInterruptsClientDrain covers a TLS 1.2 upstream end
 // while the client stays open: the end reaches the client, and cancelling the
-// force context (shutdown D) ends the final drain well before F.
+// force context (shutdown D) ends the final drain well before F. This also holds
+// if the upload sets its idle deadline just after the end has set another one.
 func TestTunnelTLS12EndForceInterruptsClientDrain(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late=%t", late), func(t *testing.T) { testTLS12EndForce(t, late) })
+	}
+}
+
+func testTLS12EndForce(t *testing.T, late bool) {
 	client, conn, peer, upstream := newTunnelTestConnections(t, "tls12")
+	if late {
+		conn = &lateDeadline{TCPConn: conn.(*net.TCPConn), cut: make(chan struct{})}
+	}
 	force, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	tunnel := newTunnel(conn, peer, bufio.NewReader(conn), bufio.NewReader(peer), time.Minute)
@@ -54,6 +84,44 @@ func TestTunnelTLS12EndForceInterruptsClientDrain(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("force context did not interrupt final drain within 1s")
+	}
+}
+
+// cutConn is cut while a read of the tunnel sets its deadline.
+type cutConn struct {
+	net.Conn
+	clock *tunnelClock
+}
+
+func (c cutConn) SetReadDeadline(at time.Time) error {
+	c.clock.stopped.Store(true)
+	if err := c.Conn.SetReadDeadline(time.Now()); err != nil {
+		return err
+	}
+	return c.Conn.SetReadDeadline(at)
+}
+
+// TestTunnelReadNoticesCutAfterDeadline checks that a read does not wait with
+// the deadline that has replaced the one of a cut.
+func TestTunnelReadNoticesCutAfterDeadline(t *testing.T) {
+	local, remote := net.Pipe()
+	defer func() { _ = local.Close() }()
+	defer func() { _ = remote.Close() }()
+	clock := newTunnelClock(time.Minute)
+	c := &tunnelConn{Conn: cutConn{local, clock}}
+	c.clock.Store(clock)
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Read(make([]byte, 1))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Errorf("read gave %v, want %v", err, net.ErrClosed)
+		}
+	case <-time.After(time.Second):
+		t.Error("the read did not notice the cut")
 	}
 }
 
