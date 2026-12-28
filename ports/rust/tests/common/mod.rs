@@ -13,6 +13,7 @@ use spnego_proxy::dial::{Dialer, Upstream};
 use spnego_proxy::net::{AllowList, ConnectPorts, NoProxy};
 use spnego_proxy::server;
 use spnego_proxy::session::Config;
+use spnego_proxy::workers::Workers;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -104,7 +105,15 @@ impl RunningProxy {
         let shutdown = CancellationToken::new();
         let token = shutdown.clone();
         let run = tokio::spawn(async move {
-            server::run(listener, 1, Arc::new(config), None, drain, token).await
+            server::run(
+                listener,
+                Workers::new(1),
+                Arc::new(config),
+                None,
+                drain,
+                token,
+            )
+            .await
         });
         Self {
             addr,

@@ -67,35 +67,28 @@ pub fn count() -> usize {
         .unwrap_or(1)
 }
 
-/// The thread that accepts, which comes first, and others that start when there is work for them.
+/// The thread that accepts, which comes first, and the others.
 pub struct Workers {
-    most: usize,
     all: Vec<Worker>,
-    sessions: TaskTracker,
-    force: CancellationToken,
+    /// Everything that the threads run for clients.
+    pub sessions: TaskTracker,
+    /// Cuts all of it off.
+    pub force: CancellationToken,
 }
 
 impl Workers {
-    /// To be called on the runtime that accepts.
-    pub fn new(most: usize, sessions: &TaskTracker, force: &CancellationToken) -> Self {
-        let (sessions, force) = (sessions.clone(), force.clone());
-        let lot = Lot::new(sessions.clone(), force.clone());
+    /// To be called on the runtime that accepts, and before it listens. All threads start here, so
+    /// the descriptors that their runtimes own never look like something that a connection left
+    /// behind. Without the means for one more thread, those that run go on alone.
+    pub fn new(count: usize) -> Self {
+        let (sessions, force) = (TaskTracker::new(), CancellationToken::new());
+        let lot = || Lot::new(sessions.clone(), force.clone());
+        let mut all = vec![Worker::new(Handle::current(), lot())];
+        all.extend((1..count).map_while(|_| Worker::start(lot()).ok()));
         Self {
-            most,
-            all: vec![Worker::new(Handle::current(), lot)],
+            all,
             sessions,
             force,
-        }
-    }
-
-    /// Starts one more thread if there may be one and all of them have work. Without the means for
-    /// it, such as file descriptors, the others go on alone.
-    pub fn grow(&mut self) {
-        if self.all.len() < self.most
-            && self.all.iter().all(|worker| worker.load() > 0)
-            && let Ok(worker) = Worker::start(Lot::new(self.sessions.clone(), self.force.clone()))
-        {
-            self.all.push(worker);
         }
     }
 
@@ -130,5 +123,29 @@ impl Workers {
 
     pub fn spawn(&self, number: usize, session: impl Future<Output = ()> + Send + 'static) {
         self.sessions.spawn_on(session, &self.all[number].runtime);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn every_thread_is_there_from_the_start_and_connections_spread_over_them() {
+        let workers = Workers::new(3);
+        assert_eq!(workers.all.len(), 3);
+        let mut places = Vec::new();
+        let _seats: Vec<Seat> = std::iter::repeat_with(|| {
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let Poll::Ready((number, ())) = workers.poll_accept(&mut cx, |_| Poll::Ready(()))
+            else {
+                unreachable!("there is always a place")
+            };
+            places.push(number);
+            workers.seat(number)
+        })
+        .take(6)
+        .collect();
+        assert_eq!(places, [0, 1, 2, 0, 1, 2]);
     }
 }

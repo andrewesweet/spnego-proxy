@@ -18,7 +18,7 @@ use crate::net::{AllowList, ConnectPorts, NoProxy, host_of};
 use crate::random;
 use crate::server;
 use crate::session::Config;
-use crate::workers;
+use crate::workers::{self, Workers};
 
 const NO_NATIVE_LOGIN: &str = "native GSS-API is only available on macOS; use -user, -realm, -config, and -password-file for password-based authentication";
 
@@ -122,6 +122,7 @@ fn credentials(options: &Options) -> Result<(Kerberos, Secret), String> {
 /// Serves until a signal. Returns whether every session ended in time, or `None` if start-up
 /// failed.
 async fn serve(options: &Options, tokens: queue::Tokens) -> Option<bool> {
+    let workers = Workers::new(workers::count());
     let listener = match server::listen(&options.addr).await {
         Ok(listener) => listener,
         Err(error) => {
@@ -175,7 +176,7 @@ async fn serve(options: &Options, tokens: queue::Tokens) -> Option<bool> {
     // A task of its own, as this function would be polled after every wake-up of the thread.
     let accepting = tokio::spawn(server::run(
         listener,
-        workers::count(),
+        workers,
         config,
         max_conns,
         options.drain_timeout.limit(),

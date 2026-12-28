@@ -323,11 +323,10 @@ mod tests {
 
     impl Fixture {
         async fn new(idle: Option<Duration>) -> Self {
-            let (sessions, force) = (TaskTracker::new(), CancellationToken::new());
-            let workers = Workers::new(1, &sessions, &force);
+            let workers = Workers::new(1);
             let ((client, near), (server, far)) = (pair().await, pair().await);
             let tunnel = Resting::new(near, far, idle).wake().unwrap();
-            let lot = Lot::new(sessions, force);
+            let lot = workers.lot(0);
             Arc::clone(&lot).run(tunnel, (workers.seat(0), None, None));
             Self {
                 lot,
@@ -483,7 +482,7 @@ mod tests {
         // One that wanted to rest at that moment has to notice the cut itself.
         let ((_client, near), (_server, far)) = (pair().await, pair().await);
         let late = Resting::new(near, far, None).wake().unwrap();
-        let seat = Workers::new(1, &f.lot.sessions, &f.lot.force).seat(0);
+        let seat = Workers::new(1).seat(0);
         let table = f.lot.table().unwrap();
         let back = table.add(late, (seat, None, None), f.lot.sessions.token());
         assert!(back.is_err());

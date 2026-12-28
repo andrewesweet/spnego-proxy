@@ -46,9 +46,9 @@ Needs Rust 1.101.0 (rustup reads `rust-toolchain.toml`), a C compiler, CMake and
 
     cargo build --release
 
-`TOKIO_WORKER_THREADS` sets the highest number of threads that serve connections. The default is one
-per CPU. The main thread is the first, and the others start when all threads have a connection. A
-connection goes to the thread with the fewest and stays there.
+`TOKIO_WORKER_THREADS` sets the number of threads that serve connections. The default is one per CPU.
+All start with the program, and the main thread is one of them. A connection goes to the thread with
+the fewest and stays there.
 
 The lab builds with `-C profile-use=$PWD/proxy.profdata`, which tells the compiler what code is hot.
 `./profile.sh` renews that file. Do that after a change of a dependency or of a hot path, because the

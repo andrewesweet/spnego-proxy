@@ -14,6 +14,7 @@ use rustls::{ServerConfig, SupportedProtocolVersion};
 use spnego_proxy::auth::{AuthError, Lent, Mint, TokenSource, queue};
 use spnego_proxy::dial::Tls;
 use spnego_proxy::net::NoProxy;
+use spnego_proxy::workers::Workers;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -1165,7 +1166,7 @@ async fn an_idle_client_occupies_a_place_and_an_excess_client_gets_an_empty_503(
     let config = Arc::new(config(upstream.addr, tokens));
     let run = tokio::spawn(spnego_proxy::server::run(
         listener,
-        1,
+        Workers::new(1),
         config,
         Some(1),
         Some(Duration::from_secs(2)),
@@ -1729,26 +1730,31 @@ async fn tunnels_on_every_thread_are_served_and_cut() {
             });
         }
     });
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let (tokens, _) = ok_tokens("tok");
-    let run = tokio::spawn(spnego_proxy::server::run(
-        listener,
-        3,
-        Arc::new(config(upstream, tokens)),
-        None,
-        Some(Duration::from_millis(100)),
-        shutdown.clone(),
-    ));
-    let workers = || {
+    let threads = || {
         std::fs::read_dir("/proc/self/task")
             .unwrap()
             .filter_map(|task| std::fs::read_to_string(task.unwrap().path().join("comm")).ok())
             .filter(|name| name.trim() == "worker")
             .count()
     };
-    let before = workers();
+    let before = threads();
+    let workers = Workers::new(3);
+    // No client has come yet.
+    if cfg!(target_os = "linux") {
+        assert!(threads() >= before + 2, "{} threads", threads());
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let (tokens, _) = ok_tokens("tok");
+    let run = tokio::spawn(spnego_proxy::server::run(
+        listener,
+        workers,
+        Arc::new(config(upstream, tokens)),
+        None,
+        Some(Duration::from_millis(100)),
+        shutdown.clone(),
+    ));
     let mut clients = Vec::new();
     for _ in 0..6 {
         let mut client = Wire::connect(addr).await;
@@ -1764,9 +1770,6 @@ async fn tunnels_on_every_thread_are_served_and_cut() {
         let data = format!("{number:04}");
         client.write_all(data.as_bytes()).await.unwrap();
         assert_eq!(client.read_exact(4).await.unwrap(), data.as_bytes());
-    }
-    if cfg!(target_os = "linux") {
-        assert!(workers() >= before + 2, "{} threads", workers());
     }
     shutdown.cancel();
     assert!(!run.await.unwrap(), "nothing was cut");

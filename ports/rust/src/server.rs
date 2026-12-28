@@ -9,7 +9,6 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 
 use crate::log;
 use crate::session::{Config, refuse_full, serve};
@@ -55,20 +54,19 @@ impl Backoff {
 
 /// Serves connections until `shutdown`, then waits up to `drain` for those in progress.
 /// Up to 64 clients beyond the service limit wait here before the listen queue takes over.
-/// Returns whether every session ended in time. At most `threads` threads serve, this one included.
+/// Returns whether every session ended in time.
 pub async fn run(
     listener: TcpListener,
-    threads: usize,
+    workers: Workers,
     config: Arc<Config>,
     max_conns: Option<usize>,
     drain: Option<Duration>,
     shutdown: CancellationToken,
 ) -> bool {
-    let sessions = TaskTracker::new();
-    let force = CancellationToken::new();
+    let (sessions, force) = (workers.sessions.clone(), workers.force.clone());
     tokio::select! {
         () = shutdown.cancelled() => {}
-        () = accept(&listener, threads, &config, max_conns, &sessions, &shutdown, &force) => {}
+        () = accept(&listener, workers, &config, max_conns, &shutdown, &force) => {}
     }
     log!(Info, "shutting down, draining connections...");
     drop(listener);
@@ -89,10 +87,9 @@ pub async fn run(
 
 async fn accept(
     listener: &TcpListener,
-    threads: usize,
+    workers: Workers,
     config: &Arc<Config>,
     max_conns: Option<usize>,
-    sessions: &TaskTracker,
     shutdown: &CancellationToken,
     force: &CancellationToken,
 ) {
@@ -105,9 +102,7 @@ async fn accept(
         ))
     });
     let mut backoff = Backoff::default();
-    let mut workers = Workers::new(threads, sessions, force);
     loop {
-        workers.grow();
         let place = match &capacity {
             Some(limit) => Arc::clone(limit).acquire_owned().await.ok(),
             None => None,

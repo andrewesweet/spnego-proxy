@@ -915,7 +915,36 @@ connection. Two clocks do run: the idle limit T and the stop limit D.
   at its sockets. If the thread was busy when T ended, a byte that had arrived before T did not count, and the
   tunnel was reset. The byte now counts. The test failed before the change.
 - **The hasty variant** is this program with 1 ms in place of 500 ms. Nearly every pause of a tunnel becomes a
-  rest there. RESULTS
+  rest there. It passed conform with one and with two workers, and the breaker and tunnel traces with seeds
+  41117 and 90533. The tunnel traces needed the change of the next section.
+
+### The threads of idea 1 start with the program
+
+- **What the traces found.** All four tunnel traces were rejected by TUNNEL-18, with five more sockets after the
+  exchanges than before. The number was the same after 9 exchanges and after 101. The program of round two passed
+  the same seed, and so did this one with one thread.
+- **Why.** Threads started when there was work for them. Each has a runtime, and tokio gives every runtime a copy
+  of its socket for signals. So the first connections added up to one socket for each processor. Nothing of a
+  tunnel was left. Conform runs with one or two workers, so it could not see this.
+- **Now** all threads start before the program listens. A first version started them just after that, and one
+  trace still counted the sockets too early. A program at rest has 144 KiB more with 8 threads and 1.6 MiB more
+  with 64. With one or two threads nothing changes.
+- **What idea 1 costs on many processors.** Each thread has its own runtime, table and heap. After some tunnels
+  on every thread the private memory is as follows. The lab uses one or two workers, so its races don't show this.
+
+| Threads | Round two, KiB | Now, KiB | Descriptors, round two | Descriptors now |
+| --- | --- | --- | --- | --- |
+| 1 | 644 | 632 | 10 | 12 |
+| 2 | 764 | 776 | 10 | 18 |
+| 8 | 936 | 1,728 | 10 | 54 |
+| 64 | 1,988 | 10,648 | 10 | 390 |
+
+### A trace that is rejected without a fault
+
+`-seed 41117 -only 86` of the tunnel traces is rejected in about half of its runs, with TUNNEL-16. The program of
+round two is rejected too. Bytes come with the CONNECT there, and the tunnel opens 5 s later. The judge counts the
+silence from those bytes, but the rule says that the idle clock starts at the commit. The proxy is right, so
+nothing changes here.
 
 ### The profile-guided build
 
