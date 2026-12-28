@@ -205,7 +205,7 @@ func TestForwardTunnelTLSHalfCloseTimeoutClosesBothDirections(t *testing.T) {
 				}
 				select {
 				case <-tunnelDone:
-				case <-time.After(2 * timeout):
+				case <-time.After(timeout + lingerTimeout + time.Second):
 					t.Fatal("TLS half-close timeout kept tunnel alive with reverse traffic")
 				}
 				if !transport.writeClosed.Load() {
@@ -473,4 +473,58 @@ func TestUpstreamPlainTCPDefault(t *testing.T) {
 	resp, _ := proxyRawRoundTrip(t, raw)
 	defer func() { _ = resp.Body.Close() }()
 	assertStatusCode(t, resp, http.StatusOK)
+}
+
+// Only the issuing intermediate is trusted. Neither the root nor any
+// intermediate certificate is supplied alongside the leaf during verification.
+func TestUpstreamIssuingCAAndWildcard(t *testing.T) {
+	issue := func(name string, serial int64, isCA bool, parent *x509.Certificate, signer *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey) {
+		t.Helper()
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		template := &x509.Certificate{
+			SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: name},
+			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+			BasicConstraintsValid: true, IsCA: isCA,
+		}
+		if isCA {
+			template.KeyUsage = x509.KeyUsageCertSign
+		} else {
+			template.DNSNames = []string{name}
+			template.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+		}
+		if parent == nil {
+			parent, signer = template, key
+		}
+		der, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, signer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cert, key
+	}
+	root, rootKey := issue("root", 1, true, nil, nil)
+	issuer, key := issue("issuer", 2, true, root, rootKey)
+	cfg := UpstreamTLSConfig{Enabled: true, CAFile: filepath.Join(t.TempDir(), "issuer.pem")}
+	if err := os.WriteFile(cfg.CAFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issuer.Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.BuildTLSConfig(); err != nil {
+		t.Fatal(err)
+	}
+	opts := x509.VerifyOptions{Roots: cfg.TLSConfig.RootCAs, DNSName: "foo.example"}
+	valid, _ := issue("*.example", 3, false, issuer, key)
+	if _, err := valid.Verify(opts); err != nil {
+		t.Fatalf("issuing CA alone should suffice: %v", err)
+	}
+	partial, _ := issue("f*.example", 4, false, issuer, key)
+	var mismatch x509.HostnameError
+	if _, err := partial.Verify(opts); !errors.As(err, &mismatch) {
+		t.Fatalf("partial wildcard: got %v, want hostname mismatch", err)
+	}
 }

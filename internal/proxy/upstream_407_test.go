@@ -38,13 +38,18 @@ func start407Server(t *testing.T, requests *atomic.Int64) *rawTCPServer {
 	})
 }
 
-func assertUpstream407Response(t *testing.T, raw []byte) {
+func assertUpstream407Response(t *testing.T, raw []byte, closeConn bool) {
 	t.Helper()
-	assertExactProxyError(t, raw, http.StatusBadGateway, upstream407ProxyStatus, "247", upstream407Body)
+	if closeConn {
+		assertExactProxyError(t, raw, http.StatusBadGateway, upstream407ProxyStatus, "247", upstream407Body)
+	} else {
+		assertExactProxyErrorKeepOpen(t, raw, http.StatusBadGateway, upstream407ProxyStatus, "247", upstream407Body)
+	}
 }
 
 // TestUpstream407Get checks that an upstream 407, which rejects this proxy's
-// own credentials, reaches the client as a 502 and is not retried.
+// own credentials, reaches the client as a 502, is not retried, and leaves a
+// complete HTTP/1.1 GET connection reusable under HTTP-14.
 func TestUpstream407Get(t *testing.T) {
 	var requests atomic.Int64
 	upstream := start407Server(t, &requests)
@@ -54,7 +59,7 @@ func TestUpstream407Get(t *testing.T) {
 	client := dialRawClient(t, addr)
 
 	writeProxyGet(t, client, "example.com", "/")
-	assertUpstream407Response(t, readAllUntilClose(t, client))
+	assertUpstream407Response(t, readOneRawResponse(t, bufio.NewReader(client), http.MethodGet), false)
 	if got := requests.Load(); got != 1 {
 		t.Errorf("upstream received %d request(s), want 1 (no retry)", got)
 	}
@@ -63,7 +68,7 @@ func TestUpstream407Get(t *testing.T) {
 	}
 }
 
-// TestUpstream407Connect is the CONNECT variant of TestUpstream407Get.
+// TestUpstream407Connect requires one retry, then a local 502.
 func TestUpstream407Connect(t *testing.T) {
 	var requests atomic.Int64
 	upstream := start407Server(t, &requests)
@@ -73,12 +78,12 @@ func TestUpstream407Connect(t *testing.T) {
 	client := dialRawClient(t, addr)
 
 	writeProxyConnect(t, client, "example.com:443")
-	assertUpstream407Response(t, readAllUntilClose(t, client))
-	if got := requests.Load(); got != 1 {
-		t.Errorf("upstream received %d request(s), want 1 (no retry)", got)
+	assertUpstream407Response(t, readAllUntilClose(t, client), true)
+	if got := requests.Load(); got != 2 {
+		t.Errorf("upstream received %d request(s), want 2 (one retry)", got)
 	}
-	if got := provider.calls.Load(); got != 1 {
-		t.Errorf("GetToken called %d time(s), want 1", got)
+	if got := provider.calls.Load(); got != 2 {
+		t.Errorf("GetToken called %d time(s), want 2", got)
 	}
 }
 
@@ -121,6 +126,7 @@ func TestUpstream407DirectOriginRelayed(t *testing.T) {
 	if string(body) != "denied" {
 		t.Errorf("body = %q, want %q", body, "denied")
 	}
+	assertHeaderAbsent(t, resp.Header, headerProxyAuthenticate)
 	if got := resp.Header.Get(headerProxyStatus); got != "" {
 		t.Errorf("Proxy-Status = %q, want absent for a direct origin 407", got)
 	}

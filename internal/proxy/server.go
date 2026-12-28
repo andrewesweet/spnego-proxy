@@ -72,24 +72,34 @@ func (s sessionSlots) release() {
 // up to drainTimeout for active session goroutines to finish before
 // returning.
 //
-// At most cfg.MaxConns sessions run at once: when all slots are taken, the
-// loop stops accepting until a session ends, and new clients wait in the
-// listen backlog. The limit is held here, not in a wrapped net.Conn, because a
-// wrapper hides the connection's CloseWrite and so breaks tunnel half-close.
+// Reserve a waiting place before Accept. It is returned immediately on
+// promotion to a served session, or after the refusal has drained.
 func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Duration) {
 	var wg sync.WaitGroup
+	// A committed tunnel holds a read lock through its final log line.
+	// At D wait only for these coordinators to apply the forced close,
+	// never for an unrelated HTTP handler still waiting on an origin.
+	var tunnels sync.RWMutex
 	slots := newSessionSlots(cfg.MaxConns)
+	var waiting sessionSlots
+	if slots != nil {
+		waiting = newSessionSlots(64)
+	}
+	force, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg.force = force
+	cfg.tunnels = &tunnels
 	acceptDone := make(chan struct{})
 	go func() {
 		defer close(acceptDone)
 		var backoff acceptBackoff
 		for {
-			if !slots.acquire(ctx) {
+			if !waiting.acquire(ctx) {
 				return
 			}
 			conn, err := l.Accept()
 			if err != nil {
-				slots.release()
+				waiting.release()
 				select {
 				case <-ctx.Done():
 					return
@@ -107,14 +117,30 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 				continue
 			}
 			backoff.reset()
+			taken := time.Now()
 			wg.Go(func() {
-				defer slots.release()
-				handleClientCtx(ctx, conn, cfg)
+				if !admitClient(ctx, conn, cfg, slots, waiting, taken) {
+					return
+				}
+				t := serveClient(ctx, conn, cfg)
+				if t == nil {
+					slots.release()
+					return
+				}
+				// A new goroutine starts with a small stack, and this
+				// one's goes back. wg cannot reach zero in between.
+				wg.Go(func() {
+					defer tunnels.RUnlock()
+					defer slots.release()
+					t.run()
+				})
 			})
 		}
 	}()
 
 	<-ctx.Done()
+	deadline := time.NewTimer(drainTimeout)
+	defer deadline.Stop()
 	slog.Info("shutting down, draining connections...")
 	_ = l.Close()
 	// Wait for the accept loop to observe the closed listener and stop
@@ -127,7 +153,42 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 	select {
 	case <-done:
 		slog.Info("all connections drained")
-	case <-time.After(drainTimeout):
+	case <-deadline.C:
+		cancel()
 		slog.Warn("drain timeout exceeded, forcing exit")
+		tunnels.Lock()
+		tunnels.Unlock()
 	}
+}
+
+const placeWait = 3 * time.Second
+
+func admitClient(ctx context.Context, conn net.Conn, cfg Config, slots, waiting sessionSlots, taken time.Time) bool {
+	defer waiting.release()
+	if slots == nil {
+		return true
+	}
+	if len(cfg.AllowedIPs) > 0 && !ipAllowed(net.ParseIP(extractHost(conn.RemoteAddr().String())), cfg.AllowedIPs) {
+		slog.Warn("client IP not in allowlist", "client_addr", conn.RemoteAddr())
+		writeHTTPError(conn, nil, errClientDenied)
+	} else {
+		wait, stop := context.WithDeadline(ctx, taken.Add(placeWait))
+		defer stop()
+		if slots.acquire(wait) {
+			if ctx.Err() == nil {
+				return true
+			}
+			slots.release()
+		}
+		if ctx.Err() != nil {
+			_ = conn.Close()
+			return false
+		}
+		// No request is read while waiting. A zero-length answer works
+		// for HEAD and for clients that have yet to send a method.
+		_, _ = conn.Write([]byte("HTTP/1.1 503 Service Unavailable\r\nProxy-Status: spnego-proxy; error=proxy_internal_response\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+	}
+	finishClientConn(cfg.force, conn)
+	_ = conn.Close()
+	return false
 }

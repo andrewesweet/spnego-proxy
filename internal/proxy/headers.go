@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	crand "crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -61,14 +62,8 @@ func injectForwardingHeaders(req *http.Request, clientAddr string, fwdCfg Forwar
 		clientIP := extractHost(clientAddr)
 		// H2
 		appendHeaderValue(req.Header, headerXForwardedFor, clientIP)
-		// H3
-		if req.Header.Get(headerXForwardedProto) == "" {
-			req.Header.Set(headerXForwardedProto, schemeHTTP)
-		}
-		// H4
-		if req.Header.Get(headerXForwardedHost) == "" {
-			req.Header.Set(headerXForwardedHost, req.Host)
-		}
+		req.Header.Set(headerXForwardedProto, schemeHTTP)
+		req.Header.Set(headerXForwardedHost, req.Host)
 	}
 }
 
@@ -84,7 +79,7 @@ func GenerateViaPseudonym() string {
 // RFC 9110 §7.6.3. The entry identifies this proxy instance using the
 // protocol version received and the proxy's pseudonym.
 func injectVia(header http.Header, proto, pseudonym string) {
-	appendHeaderValue(header, headerVia, proto+" "+pseudonym)
+	appendHeaderValue(header, headerVia, strings.TrimPrefix(proto, "HTTP/")+" "+pseudonym)
 }
 
 // writeConnectOK writes a raw CONNECT 2xx response to conn without using
@@ -99,8 +94,12 @@ func writeConnectOK(conn net.Conn, resp *http.Response) error {
 	fmt.Fprintf(&buf, "HTTP/%d.%d %d %s\r\n",
 		resp.ProtoMajor, resp.ProtoMinor,
 		resp.StatusCode, http.StatusText(resp.StatusCode))
-	if via := resp.Header.Get(headerVia); via != "" {
-		fmt.Fprintf(&buf, "Via: %s\r\n", via)
+	// The response reader already removed hop-by-hop fields. Preserve
+	// the remaining fields, including repeats, without framing the tunnel.
+	if err := resp.Header.WriteSubset(&buf, map[string]bool{
+		headerContentLength: true, "Transfer-Encoding": true, headerTrailer: true,
+	}); err != nil {
+		return err
 	}
 	buf.WriteString("\r\n")
 	_, err := io.WriteString(conn, buf.String())
@@ -176,12 +175,14 @@ func sanitizeHopByHop(req *http.Request) {
 	req.Trailer = nil // ReadRequest moves Trailer into this field
 
 	// E1 (RFC 9112 §6.1): when both Transfer-Encoding and Content-Length
-	// are present, remove Content-Length to prevent request smuggling.
+	// are present, remove Content-Length to prevent request smuggling, and
+	// close both connections after the exchange.
 	// ReadRequest moves Transfer-Encoding into req.TransferEncoding, so
 	// we check that field rather than the header map.
 	if cl := header.Get(headerContentLength); len(req.TransferEncoding) > 0 && cl != "" {
 		logTECLConflict("request", req.TransferEncoding, cl)
 		header.Del(headerContentLength)
+		req.Close = true
 	}
 }
 
@@ -190,13 +191,8 @@ func sanitizeHopByHop(req *http.Request) {
 // proxy is the designated final recipient for that request; it MUST NOT
 // forward it further.
 //
-// For TRACE, RFC 9110 §9.3.8 specifies the body should echo the received
-// message. For OPTIONS, RFC 9110 §9.3.7 specifies a simple 200 OK with an
-// Allow header describing the supported methods. We respond with 200 OK and
-// an empty body for both methods — this satisfies the MUST NOT
-// forward requirement without implementing full TRACE/OPTIONS semantics that
-// are irrelevant to a forwarding proxy.
-func writeMaxForwardsResponse(conn net.Conn, req *http.Request) {
+// A terminal TRACE echoes the screened original head before any rewrites.
+func writeMaxForwardsResponse(conn net.Conn, req *http.Request, trace []byte) {
 	resp := &http.Response{
 		StatusCode: http.StatusOK,
 		ProtoMajor: 1,
@@ -210,6 +206,10 @@ func writeMaxForwardsResponse(conn net.Conn, req *http.Request) {
 	// OPTIONS: advertise the request methods this proxy accepts.
 	if req.Method == http.MethodOptions {
 		resp.Header.Set(headerAllow, allowMethods)
+	} else {
+		resp.Header.Set(headerContentType, "message/http")
+		resp.Body = io.NopCloser(bytes.NewReader(trace))
+		resp.ContentLength = int64(len(trace))
 	}
 	_ = resp.Write(conn)
 }

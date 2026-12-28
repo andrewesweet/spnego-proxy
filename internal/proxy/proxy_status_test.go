@@ -27,6 +27,8 @@ package proxy
 //	Proxy-Status: spnego-proxy; error=<error_type>
 
 import (
+	"github.com/jcmturner/gokrb5/v8/messages"
+
 	"bufio"
 	"errors"
 	"fmt"
@@ -65,14 +67,15 @@ func sendRequest(t *testing.T, conn net.Conn, target string) {
 // ---------------------------------------------------------------------------
 
 // TestA3_RFC9209_ProxyStatusOnProxyInternalError is a table-driven test that
-// verifies that token-acquisition error types produce a 502 Bad Gateway
+// verifies that unclassified token-acquisition failures produce a 503 Service Unavailable
 // response with the correct Proxy-Status header, proxy identifier prefix,
 // and error-specific body content.
 func TestA3_RFC9209_ProxyStatusOnProxyInternalError(t *testing.T) {
 	tests := []struct {
 		name string
 		// providerErr is the error the stubTokenProvider returns.
-		providerErr error
+		providerErr   error
+		configuration bool
 		// rawRequest, if non-empty, is sent instead of the default GET.
 		// This allows testing CONNECT and other method-specific paths.
 		rawRequest string
@@ -116,19 +119,31 @@ func TestA3_RFC9209_ProxyStatusOnProxyInternalError(t *testing.T) {
 			},
 		},
 		{
-			name: "credential_failure",
+			name:             "unknown_native_cache",
+			providerErr:      &CredentialError{authError{msg: "GSS-API error: check klist", cause: errCacheUnknown}},
+			wantBodyContains: []string{"proxy_internal_error", "Kerberos credentials are expired or unavailable"},
+		},
+		{
+			name:          "credential_failure",
+			configuration: true,
 			providerErr: &CredentialError{authError{
 				msg:   "could not acquire client credential: KDC_ERR_PREAUTH_FAILED",
 				cause: errors.New("KDC_ERR_PREAUTH_FAILED"),
 			}},
 			wantBodyContains: []string{
-				"proxy_internal_error",
+				"proxy_configuration_error",
 				"Kerberos credentials are expired or unavailable",
 				"kinit",
 			},
 			wantBodyExcludes: []string{
 				"failed to acquire a SPNEGO authentication token",
 			},
+		},
+		{
+			name:             "negotiation_configuration",
+			configuration:    true,
+			providerErr:      &NegotiationError{authError{cause: messages.KRBError{ErrorCode: 7}}},
+			wantBodyContains: []string{"proxy_configuration_error", "SPNEGO negotiation with the KDC failed"},
 		},
 		{
 			name: "negotiation_failure",
@@ -178,8 +193,15 @@ func TestA3_RFC9209_ProxyStatusOnProxyInternalError(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = resp.Body.Close() })
 
-			// A3: 502 with proxy_internal_error for all token failure variants.
-			assertProxyStatus(t, resp, http.StatusBadGateway, "proxy_internal_error")
+			if tc.configuration {
+				assertProxyStatus(t, resp, http.StatusInternalServerError, "proxy_configuration_error")
+				assertHeaderAbsent(t, resp.Header, "Retry-After")
+			} else {
+				assertProxyStatus(t, resp, http.StatusServiceUnavailable, "proxy_internal_error")
+				if got := resp.Header.Get("Retry-After"); got != "1" {
+					t.Errorf("Retry-After = %q, want 1", got)
+				}
+			}
 
 			// Verify the proxy identifier prefix is exactly "spnego-proxy;".
 			ps := resp.Header.Get(headerProxyStatus)
@@ -189,6 +211,14 @@ func TestA3_RFC9209_ProxyStatusOnProxyInternalError(t *testing.T) {
 
 			body, _ := io.ReadAll(resp.Body)
 			bodyStr := string(body)
+			if strings.HasPrefix(tc.name, "generic_token_error") {
+				const want = "spnego-proxy error: proxy_internal_error\n\nThe proxy failed to acquire a SPNEGO authentication token.\n\nSuggested action: Check Kerberos credentials. Run 'klist' to verify a valid ticket exists, or 'kinit' to obtain a new one.\n"
+				if bodyStr != want || resp.ContentLength != 225 || resp.Close != (tc.rawRequest != "") || len(resp.Header.Values(headerProxyStatus)) != 1 || resp.Header.Get(headerContentType) != contentTypeTextUTF8 {
+					t.Errorf("generic token failure: header=%v length=%d close=%v body=%q", resp.Header, resp.ContentLength, resp.Close, bodyStr)
+				}
+				assertHeaderAbsent(t, resp.Header, headerVia)
+				assertHeaderAbsent(t, resp.Header, headerDate)
+			}
 
 			for _, want := range tc.wantBodyContains {
 				if !strings.Contains(bodyStr, want) {
@@ -206,6 +236,7 @@ func TestA3_RFC9209_ProxyStatusOnProxyInternalError(t *testing.T) {
 				t.Errorf("upstream received %d requests, want 0", n)
 			}
 
+			_ = client.Close()
 			waitForDone(t, done)
 		})
 	}
@@ -280,7 +311,7 @@ func TestA3_RFC9209_ProxyStatusOnConnectionTerminated(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		writeHTTPError(server, errConnectionTerminated)
+		writeHTTPError(server, nil, errConnectionTerminated)
 	}()
 
 	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
@@ -311,7 +342,8 @@ func TestA3_RFC9209_ProxyStatusOnConnectionTerminated(t *testing.T) {
 // proxy is unreachable and the dial times out, the proxy returns 504 with the
 // RFC 9209 Proxy-Status error token "connection_timeout".
 func TestL2_RFC9110_GatewayTimeoutOnDialTimeout(t *testing.T) {
-	// RFC 5737 TEST-NET-1: guaranteed unreachable documentation address.
+	// Expire the dial deadline before routing, so the result is independent
+	// of whether the machine has a default route.
 	const unreachable = "192.0.2.1:1"
 
 	client, server := net.Pipe()
@@ -321,7 +353,7 @@ func TestL2_RFC9110_GatewayTimeoutOnDialTimeout(t *testing.T) {
 	const testDialTimeout = 50 * time.Millisecond
 	cfg := defaultTestConfig(unreachable, provider)
 	cfg.DialTimeout = testDialTimeout
-	cfg.UpstreamTLS.Dialer = &net.Dialer{Timeout: testDialTimeout}
+	cfg.UpstreamTLS.Dialer = &net.Dialer{Timeout: testDialTimeout, Deadline: time.Now().Add(-time.Second)}
 
 	done := make(chan struct{})
 	go func() {
@@ -358,6 +390,7 @@ func TestL2_RFC9110_GatewayTimeoutOnDialTimeout(t *testing.T) {
 		t.Errorf("body: want suggested action, got %q", body)
 	}
 
+	_ = client.Close()
 	waitForDone(t, done)
 }
 
@@ -411,6 +444,7 @@ func TestL1_RFC9112_BadGatewayOnConnectionRefused(t *testing.T) {
 		t.Errorf("body: want mention of connection_refused, got %q", body)
 	}
 
+	_ = client.Close()
 	waitForDone(t, done)
 }
 
@@ -430,7 +464,7 @@ func TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses(t *testing.T) {
 		{
 			name: "504 GatewayTimeout",
 			setupFunc: func(_ *testing.T) string {
-				// RFC 5737 TEST-NET-1: unreachable, forces dial timeout.
+				// Use a literal address so no DNS lookup is needed.
 				return "192.0.2.1:1"
 			},
 			wantStatus:  http.StatusGatewayTimeout,
@@ -463,6 +497,9 @@ func TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses(t *testing.T) {
 			cfg := defaultTestConfig(upstreamAddr, provider)
 			cfg.DialTimeout = tc.dialTimeout
 			cfg.UpstreamTLS.Dialer = &net.Dialer{Timeout: tc.dialTimeout}
+			if tc.wantStatus == http.StatusGatewayTimeout {
+				cfg.UpstreamTLS.Dialer.Deadline = time.Now().Add(-time.Second)
+			}
 
 			done := make(chan struct{})
 			go func() {
@@ -488,6 +525,7 @@ func TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses(t *testing.T) {
 			// Sanity-check the expected status code for this error path.
 			assertStatusCode(t, resp, tc.wantStatus)
 
+			_ = client.Close()
 			waitForDone(t, done)
 		})
 	}

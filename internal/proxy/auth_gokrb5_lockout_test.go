@@ -160,7 +160,7 @@ func TestGokrb5TokenProviderLogsInOnlyInsideGetToken(t *testing.T) {
 		}
 	}
 	wantFailures := uint32(CBConsecutiveFailures) - 1
-	if got := cb.cb.Counts().TotalFailures; got != wantFailures {
+	if got := cb.inner.(*Gokrb5TokenProvider).guard.failures; got != wantFailures {
 		t.Errorf("breaker counted %d failures over %d rejected GetToken calls, want %d", got, wantFailures, wantFailures)
 	}
 	if _, err := cb.GetToken(); err == nil {
@@ -187,6 +187,12 @@ func startPasswordRejectingKDC(t *testing.T, kdc *krb5test.KDC) (string, <-chan 
 	if err != nil {
 		t.Fatal(err)
 	}
+	challenge := rejection
+	challenge.ErrorCode = errorcode.KDC_ERR_PREAUTH_REQUIRED
+	first, err := challenge.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
 	reply, err := rejection.Marshal()
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +201,7 @@ func startPasswordRejectingKDC(t *testing.T, kdc *krb5test.KDC) (string, <-chan 
 	rejections := make(chan struct{}, 2)
 	go func() {
 		defer close(done)
-		for range 2 {
+		for _, reply := range [][]byte{first, reply} {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
@@ -316,7 +322,7 @@ func TestGokrb5TokenProviderReadFailureLogsExcludeCredentialPath(t *testing.T) {
 				proxy.cfg.Provider = p
 			})
 			defer func() { _ = resp.Body.Close() }()
-			if resp.StatusCode != http.StatusBadGateway || len(requests) != 0 {
+			if resp.StatusCode != http.StatusInternalServerError || len(requests) != 0 {
 				t.Fatalf("password read failure: status=%d, upstream requests=%d", resp.StatusCode, len(requests))
 			}
 			if !strings.Contains(logs.String(), "failed to get SPNEGO token") {
@@ -472,9 +478,8 @@ func TestGokrb5TokenProviderDoesNotReloginDuringAcquisition(t *testing.T) {
 			if got := as.count(); got != 1 {
 				t.Errorf("KDC served %d AS exchanges including foreground refresh, want 1", got)
 			}
-			counts := cb.cb.Counts()
-			if counts.TotalFailures != 1 {
-				t.Errorf("breaker failures = %d, want 1", counts.TotalFailures)
+			if p.guard.failures != 1 {
+				t.Errorf("breaker failures = %d, want 1", p.guard.failures)
 			}
 		})
 	}
@@ -495,8 +500,8 @@ func TestGokrb5TokenProviderPeriodicRejectionWarnings(t *testing.T) {
 				if _, err := cb.GetToken(); err == nil || !strings.Contains(err.Error(), "KDC_ERR_PREAUTH_FAILED") {
 					t.Fatalf("expected KDC rejection, got %v", err)
 				}
-				if _, err := cb.GetToken(); err == nil || !strings.Contains(err.Error(), "circuit breaker open") {
-					t.Fatalf("expected an open circuit breaker, got %v", err)
+				if _, err := cb.GetToken(); err == nil || tokenErrorToProxyError(err).statusCode != 500 || !time.Now().Before(p.guard.openUntil) {
+					t.Fatalf("a marked password must take priority over the open breaker, got %v", err)
 				}
 				for want := 2; want <= 3; want++ {
 					time.Sleep(5 * time.Minute)
@@ -610,8 +615,18 @@ func TestIsPasswordRejection(t *testing.T) {
 	}{
 		{
 			name: "pre-authentication failed",
-			err:  errors.New("[Root cause: KDC_Error] AS Exchange Error: kerberos error response from KDC: KRB Error: KDC_ERR_PREAUTH_FAILED Pre-authentication information was invalid"),
+			err:  fmt.Errorf("login: %w", messages.KRBError{ErrorCode: errorcode.KDC_ERR_PREAUTH_FAILED}),
 			want: true,
+		},
+		{
+			name: "untrusted text is not a rejection",
+			err:  errors.New("KDC_ERR_PREAUTH_FAILED"),
+			want: false,
+		},
+		{
+			name: "another KDC error with misleading text",
+			err:  messages.KRBError{ErrorCode: 37, EText: "KDC_ERR_PREAUTH_FAILED"},
+			want: false,
 		},
 		{
 			name: "generic AS-REP verification wrapper",
@@ -713,8 +728,8 @@ func TestGokrb5TokenProviderBurstStopsAtThreshold(t *testing.T) {
 		t.Fatalf("collected %d client responses, want %d", len(responses), clients)
 	}
 	for _, status := range responses {
-		if !strings.Contains(status, "502") {
-			t.Errorf("client received %q, want a 502 error response", status)
+		if !strings.Contains(status, "503") {
+			t.Errorf("client received %q, want a 503 error response", status)
 		}
 	}
 }
@@ -756,5 +771,65 @@ func TestGokrb5TokenProviderReusesCachedTicket(t *testing.T) {
 	}
 	if got := tgs.count(); got != 1 {
 		t.Errorf("KDC served %d TGS exchanges across two acquisitions, want 1 (the cached service ticket should be reused)", got)
+	}
+}
+
+// The mock KDC grants directly. Ask for a proof first so that rejecting
+// its grant locally also exercises the account limit.
+func TestProofAccountingOnLocalRefusal(t *testing.T) {
+	kdc, grants := startLockoutKDC(t, 0)
+	for _, tc := range []struct {
+		name       string
+		id         int32
+		wantGrants int
+	}{
+		{"unlisted type", etypeID.AES128_CTS_HMAC_SHA1_96, 0},
+		{"accepted proof", etypeID.AES256_CTS_HMAC_SHA1_96, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newLockoutProvider(t, kdc, writePasswordFile(t, kdc.Principals[testKDCUser].Password, 0o600))
+			p.SetPasswordLimits(1, time.Minute)
+			p.cfg.LibDefaults.Clockskew = -time.Second // force local rejection of every grant
+			hint, err := asn1.Marshal(types.ETypeInfo2{{EType: tc.id}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			challenge := messages.NewKRBError(kdc.SName, kdc.Realm, errorcode.KDC_ERR_PREAUTH_REQUIRED, "")
+			challenge.EData, err = asn1.Marshal(types.PADataSequence{{PADataType: patype.PA_ETYPE_INFO2, PADataValue: hint}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, err := challenge.Marshal()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var requests atomic.Int32
+			server := startRawTCPServer(t, func(conn net.Conn) {
+				wire, err := readLoopbackKDCRequest(conn)
+				if err != nil {
+					return
+				}
+				reply := first
+				if requests.Add(1) > 1 {
+					reply, err = exchangeTCP(t.Context(), &ticketAttempt{}, kdc.TCPListener.Addr().String(), wire, false)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+				}
+				if err := writeLoopbackKDCReply(conn, reply); err != nil {
+					t.Error(err)
+				}
+			})
+			p.cfg.Realms[0].KDC = []string{server.Addr()}
+			before := grants.count()
+			token, err := p.GetToken()
+			if token != "" || err == nil || p.tgt != nil {
+				t.Fatalf("unexpected ticket or token, error %v", err)
+			}
+			if grants.count()-before != tc.wantGrants || int(requests.Load()) != 1+tc.wantGrants || p.guard.proofs != 0 {
+				t.Fatalf("requests %d, grants %d, spent proofs %d, error %v", requests.Load(), grants.count()-before, p.guard.proofs, err)
+			}
+		})
 	}
 }

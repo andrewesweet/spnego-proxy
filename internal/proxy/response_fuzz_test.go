@@ -61,9 +61,7 @@ func FuzzReadThroughInterim(f *testing.F) {
 			}
 			upstream.WriteString("\r\n")
 		}
-		wantFinal := http.StatusOK
 		if upgrade {
-			wantFinal = http.StatusSwitchingProtocols
 			upstream.WriteString("HTTP/1.1 101 Switching Protocols\r\nX-Final: stop\r\n\r\n")
 		} else {
 			upstream.WriteString("HTTP/1.1 200 OK\r\nX-Final: stop\r\nContent-Length: 0\r\n\r\n")
@@ -74,20 +72,25 @@ func FuzzReadThroughInterim(f *testing.F) {
 		if http10 {
 			req.ProtoMinor = 0
 		}
-		reader := newResponseReader(strings.NewReader(upstream.String()))
+		reader := newHeadReader(strings.NewReader(upstream.String()))
 		client := &interimFuzzConn{}
 		resp, clientErr, err := readThroughInterim(client, req, func() (*http.Response, error) {
 			return readUpstreamResponse(reader, req, testPseudonym)
-		})
-		if clientErr != nil || err != nil {
-			t.Fatalf("interim sequence failed: client=%v upstream=%v", clientErr, err)
+		}, nil)
+		if resp != nil {
+			defer func() { _ = resp.Body.Close() }()
 		}
-		if resp == nil {
-			t.Fatal("missing final response")
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != wantFinal || resp.Header.Get("X-Final") != "stop" {
-			t.Fatalf("RFC 9110 section 15.2: stopped at %s, want marked final %d", resp.Status, wantFinal)
+		if upgrade {
+			if clientErr != nil || !errors.Is(err, errSwitchedProtocols) {
+				t.Fatalf("RFC 9110 section 7.8: a 101 gave client=%v upstream=%v", clientErr, err)
+			}
+		} else {
+			if clientErr != nil || err != nil {
+				t.Fatalf("interim sequence failed: client=%v upstream=%v", clientErr, err)
+			}
+			if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Final") != "stop" {
+				t.Fatalf("RFC 9110 section 15.2: stopped at %s, want the marked final 200", resp.Status)
+			}
 		}
 		remaining, err := io.ReadAll(reader)
 		if err != nil || string(remaining) != remainder {
@@ -124,15 +127,23 @@ func FuzzReadThroughInterim(f *testing.F) {
 	})
 }
 
+var spaceBeforeColon = regexp.MustCompile(`(?m)^[^:\n]*[ \t]:`)
+
 // foldedLine matches the start of a folded field line.
 var foldedLine = regexp.MustCompile(`\n[ \t]`)
 
 // assertSameAsStdlib checks that reading the head first does not change what
 // net/http makes of a response: the same bytes are accepted, with the same
-// status, framing and fields. Two differences are allowed: Connection, and the
-// amount of whitespace where a folded line was rejoined.
+// status, framing and fields. The allowed differences are the fields that the
+// reader puts back (Connection, and Content-Length beside Transfer-Encoding) and
+// the amount of whitespace where a folded line was rejoined. No claim is made
+// when a colon follows whitespace, because the reader removes that whitespace,
+// or about Transfer-Encoding in HTTP/1.0, which the reader refuses.
 func assertSameAsStdlib(t *testing.T, data []byte, req *http.Request, got *http.Response, gotErr error) {
 	t.Helper()
+	if spaceBeforeColon.Match(data) || errors.Is(gotErr, errOldTransferEncoding) {
+		return
+	}
 	want, wantErr := http.ReadResponse(bufio.NewReader(bytes.NewReader(data)), req)
 	// net/http tolerates spaces in field names. The pre-scan now
 	// enforces the same byte checks as the forwarding path.
@@ -158,6 +169,9 @@ func assertSameAsStdlib(t *testing.T, data []byte, req *http.Request, got *http.
 			}
 		}
 		out.Del(headerConnection)
+		if len(want.TransferEncoding) > 0 {
+			out.Del(headerContentLength)
+		}
 		return out
 	}
 	gotHeader, wantHeader := fields(got.Header), fields(want.Header)
@@ -182,22 +196,29 @@ func FuzzUpstreamResponseFraming(f *testing.F) {
 	f.Add([]byte("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"))
+	f.Add([]byte("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 204 No Content\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nX-H: a\rb\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nX-H: a\x00b\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nX\x01Y: v\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nBad Name: x\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nConnection: close,\r\n\tX-Hop\r\nX-Hop: v\r\n \r\n\r\n"))
+	f.Add([]byte("HTTP/1.1 200 OK\r\nContent-Length : 5\r\nX-A \t: b\r\n\r\nhello"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\n folded: first\r\n\r\n"))
 	f.Add([]byte("HTTP/1.1 200 OK\nX-Name\n : v\n\n"))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		req := &http.Request{Method: "GET"}
 
-		resp1, err := newResponseReader(bytes.NewReader(data)).readResponse(req)
+		resp1, err := newHeadReader(bytes.NewReader(data)).readResponse(req)
 		assertSameAsStdlib(t, data, req, resp1, err)
 		if err != nil {
 			return
+		}
+
+		// readForwardableResponse lets Transfer-Encoding win in the same way.
+		if len(resp1.TransferEncoding) > 0 {
+			resp1.Header.Del(headerContentLength)
 		}
 
 		// Only the responses this proxy would actually forward are subject to

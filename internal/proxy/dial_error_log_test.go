@@ -26,7 +26,7 @@ func TestDirectDialErrorLogHasErrorType(t *testing.T) {
 			client, server := net.Pipe()
 			go func() { _, _ = io.Copy(io.Discard, client) }()
 			s := &ClientSession{conn: server, clientAddr: "192.0.2.1:1234"}
-			s.handleDialError(tt.err, "example.test:80", "HTTP")
+			s.handleDialError(nil, tt.err, "example.test:80", "HTTP")
 			_ = server.Close()
 			_ = client.Close()
 			for _, want := range tt.want {

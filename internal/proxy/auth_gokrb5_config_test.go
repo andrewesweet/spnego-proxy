@@ -2,11 +2,14 @@ package proxy
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jcmturner/gokrb5/v8/iana/etypeID"
 	"github.com/jcmturner/gokrb5/v8/messages"
+	"github.com/jcmturner/gokrb5/v8/types"
 )
 
 func writeKrb5Defaults(t *testing.T, settings string) string {
@@ -30,6 +33,50 @@ func TestRejectEmptyEnctypesBeforePassword(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestKerberosRequestTypeOrder(t *testing.T) {
+	path := writeKrb5Defaults(t, `
+ default_tkt_enctypes = unknown-type aes128-cts-hmac-sha1-96 aes256-cts-hmac-sha1-96
+ default_tgs_enctypes = aes256-cts-hmac-sha1-96 unknown-type aes128-cts-hmac-sha1-96
+ permitted_enctypes = aes256-cts-hmac-sha1-96`)
+	p, err := NewGokrb5TokenProvider("user", "TEST.REALM", path, writePasswordFile(t, "pass", 0o600), "proxy.test:3128", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	const aes128, aes256 = etypeID.AES128_CTS_HMAC_SHA1_96, etypeID.AES256_CTS_HMAC_SHA1_96
+	cl, ticket, key, _ := newTestTicket(t, aes256)
+	defer cl.Destroy()
+	name := cl.Credentials.CName()
+	as, err := messages.NewASReqForTGT(p.realm, p.cfg, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgs, err := messages.NewTGSReq(name, p.realm, p.cfg, ticket, key, ticket.SName, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(as.ReqBody.EType, []int32{aes128, aes256}) || !slices.Equal(tgs.ReqBody.EType, []int32{aes256, aes128}) {
+		t.Fatalf("AS types %v, TGS types %v", as.ReqBody.EType, tgs.ReqBody.EType)
+	}
+}
+
+func TestServiceRealmMatchesHostWithoutCase(t *testing.T) {
+	p := newTestGokrb5TokenProvider(t)
+	p.cfg.DomainRealm[".test"] = "BASE.TEST"
+	p.cfg.DomainRealm[".svc.test"] = "SERVICE.TEST"
+	p.cfg.DomainRealm["proxy.svc.test"] = "EXACT.TEST"
+	for host, want := range map[string]string{
+		"Proxy.SVC.Test.": "EXACT.TEST",
+		"other.SVC.Test":  "SERVICE.TEST",
+		"other.Test":      "BASE.TEST",
+	} {
+		spn := types.PrincipalName{NameString: []string{"HTTP", host}}
+		if got := p.serviceRealm(spn); got != want {
+			t.Errorf("%s maps to %q, want %q", host, got, want)
+		}
 	}
 }
 

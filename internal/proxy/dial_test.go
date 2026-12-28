@@ -2,13 +2,12 @@ package proxy
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
-	"io"
 	"net"
 	"os"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -25,6 +24,26 @@ func TestTCPDialerFallbackDelay(t *testing.T) {
 			t.Errorf("limit %v: delay %v, want %v", limit, got, want)
 		}
 	}
+}
+
+func TestFallbackUsesRemainingSetupTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		time.Sleep(800 * time.Millisecond)
+		for _, timeout := range []time.Duration{0, 30 * time.Second} {
+			d := NewTCPDialer(timeout)
+			if got := setupDialer(ctx, d).FallbackDelay; got != 50*time.Millisecond {
+				t.Errorf("200 ms of setup left: got %v, want 50 ms", got)
+			}
+			if d.FallbackDelay != 250*time.Millisecond {
+				t.Error("setup changed the shared dialler")
+			}
+		}
+		if got := setupDialer(ctx, NewTCPDialer(80*time.Millisecond)).FallbackDelay; got != 20*time.Millisecond {
+			t.Errorf("shorter dial limit: got %v, want 20 ms", got)
+		}
+	})
 }
 
 // Both listeners can accept the first connection immediately. The other
@@ -77,51 +96,4 @@ func TestDialOneConnectionWhenBothFamiliesReady(t *testing.T) {
 	} else if !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatal(err)
 	}
-}
-
-func testDNSResolver(t *testing.T, answer func(dnsmessage.Question) ([]dnsmessage.Resource, bool)) *net.Resolver {
-	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		client, server := net.Pipe()
-		done := make(chan struct{})
-		t.Cleanup(func() { _ = client.Close(); _ = server.Close(); <-done })
-		go func() {
-			defer close(done)
-			defer func() { _ = server.Close() }()
-			var length uint16
-			if err := binary.Read(server, binary.BigEndian, &length); err != nil {
-				return
-			}
-			query := make([]byte, length)
-			if _, err := io.ReadFull(server, query); err != nil {
-				return
-			}
-			var msg dnsmessage.Message
-			if err := msg.Unpack(query); err != nil || len(msg.Questions) != 1 {
-				t.Errorf("invalid query: %v", err)
-				return
-			}
-			records, reply := answer(msg.Questions[0])
-			if !reply {
-				_, _ = io.Copy(io.Discard, server)
-				return
-			}
-			msg.Response = true
-			msg.RecursionAvailable = true
-			msg.Additionals = nil
-			msg.Answers = records
-			data, err := msg.Pack()
-			if err != nil || len(data) > 65535 {
-				t.Errorf("invalid response: %v", err)
-				return
-			}
-			frame := binary.BigEndian.AppendUint16(nil, uint16(len(data))) //nolint:gosec // checked above
-			if _, err = server.Write(append(frame, data...)); err != nil {
-				t.Error(err)
-			}
-		}()
-		return client, nil
-	}}
 }

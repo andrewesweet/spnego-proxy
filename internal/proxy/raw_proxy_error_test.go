@@ -1,10 +1,12 @@
 package proxy
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +22,31 @@ func readAllUntilClose(t *testing.T, conn net.Conn) []byte {
 		t.Fatalf("read response until close: %v", err)
 	}
 	return raw
+}
+
+// readOneRawResponse reads exactly one response, including its Content-Length
+// body, without waiting for the connection to close. A HEAD response is read
+// as its head only, because its Content-Length does not frame a body.
+func readOneRawResponse(t *testing.T, br *bufio.Reader, method string) []byte {
+	t.Helper()
+	head, err := readRawHead(br)
+	if err != nil {
+		t.Fatalf("read response head: %v (got %q)", err, head)
+	}
+	if method == http.MethodHead {
+		return []byte(head)
+	}
+	_, header, _ := parseRawHTTPResponse(t, []byte(head))
+	length := header.Get(headerContentLength)
+	n, err := strconv.Atoi(length)
+	if err != nil || n < 0 {
+		t.Fatalf("response Content-Length %q: %v", length, err)
+	}
+	body := make([]byte, n)
+	if _, err := io.ReadFull(br, body); err != nil {
+		t.Fatalf("read response body of %d octet(s): %v", n, err)
+	}
+	return append([]byte(head), body...)
 }
 
 func parseRawHTTPResponse(t *testing.T, raw []byte) (string, http.Header, string) {
@@ -42,6 +69,16 @@ func parseRawHTTPResponse(t *testing.T, raw []byte) (string, http.Header, string
 
 func assertExactProxyError(t *testing.T, raw []byte, wantStatus int, wantProxyStatus, wantContentLength, wantBody string) {
 	t.Helper()
+	assertExactProxyErrorWithClose(t, raw, true, wantStatus, wantProxyStatus, wantContentLength, wantBody)
+}
+
+func assertExactProxyErrorKeepOpen(t *testing.T, raw []byte, wantStatus int, wantProxyStatus, wantContentLength, wantBody string) {
+	t.Helper()
+	assertExactProxyErrorWithClose(t, raw, false, wantStatus, wantProxyStatus, wantContentLength, wantBody)
+}
+
+func assertExactProxyErrorWithClose(t *testing.T, raw []byte, wantClose bool, wantStatus int, wantProxyStatus, wantContentLength, wantBody string) {
+	t.Helper()
 	statusLine, header, body := parseRawHTTPResponse(t, raw)
 	wantStatusLine := fmt.Sprintf("HTTP/1.1 %d %s", wantStatus, http.StatusText(wantStatus))
 	if statusLine != wantStatusLine {
@@ -53,14 +90,23 @@ func assertExactProxyError(t *testing.T, raw []byte, wantStatus int, wantProxySt
 	if got := header.Get(headerContentType); got != contentTypeTextUTF8 {
 		t.Errorf("Content-Type = %q, want %q", got, contentTypeTextUTF8)
 	}
-	if got := header.Get(headerConnection); got != connectionClose {
-		t.Errorf("Connection = %q, want %q", got, connectionClose)
+	if wantClose {
+		if got := header.Get(headerConnection); got != connectionClose {
+			t.Errorf("Connection = %q, want %q", got, connectionClose)
+		}
+		if len(header) != 4 {
+			t.Errorf("header = %v, want only the four fields above", header)
+		}
+	} else {
+		if vals, ok := header[headerConnection]; ok {
+			t.Errorf("Connection = %q, want absent", vals)
+		}
+		if len(header) != 3 {
+			t.Errorf("header = %v, want only Content-Type, Proxy-Status and Content-Length", header)
+		}
 	}
 	if got := header.Get(headerContentLength); got != wantContentLength {
 		t.Errorf("Content-Length = %q, want %q", got, wantContentLength)
-	}
-	if len(header) != 4 {
-		t.Errorf("header = %v, want only the four fields above", header)
 	}
 	if body != wantBody {
 		t.Errorf("body = %q, want %q", body, wantBody)

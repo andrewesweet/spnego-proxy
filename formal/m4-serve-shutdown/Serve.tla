@@ -23,6 +23,11 @@
 \*   main.go (79-83): SIGINT or SIGTERM cancels ctx; when Serve returns,
 \*       provider.Close() runs and the process ends.
 \*
+\* Since then context.AfterFunc has replaced the watcher goroutine, and a session
+\* that opened a tunnel starts a second wg.Go for it before its own ends. That
+\* one may come after wg.Wait began, which is safe because the count is not zero.
+\* The model has no tunnels; its addAfterWait is about new connections.
+\*
 \* Time is abstract, except that the code's urgent step (closing idle
 \* connections at shutdown) happens before any step that needs time to pass:
 \* a read deadline or the drain timeout.
@@ -274,7 +279,8 @@ SessionsBounded == wg <= M
 ShutdownNotHeldBySlots ==
   (phase = "awaiting_loop" /\ loop = "acquiring") => ENABLED LoopGivesUpSlot
 
-\* No wg.Go runs after wg.Wait has started (server.go 116-125).
+\* The accept loop starts no session after wg.Wait has started (server.go
+\* 116-125). This says nothing about the wg.Go of a tunnel; see the header.
 NoAddAfterWait == ~addAfterWait
 
 \* Shutdown waits only for requests in flight: it never waits for a read

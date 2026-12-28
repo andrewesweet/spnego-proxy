@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"os"
+	"strings"
+	"syscall"
 	"time"
 )
 
@@ -22,6 +25,20 @@ func fallbackDelay(limit time.Duration) time.Duration {
 		return normal
 	}
 	return max(10*time.Millisecond, min(normal, limit/4))
+}
+
+// Authentication and a previous CONNECT can consume part of the setup
+// budget. Shorten the delay for this dial only, leaving the shared dialler
+// unchanged for other clients.
+func setupDialer(ctx context.Context, d *net.Dialer) *net.Dialer {
+	if deadline, ok := ctx.Deadline(); ok {
+		if delay := fallbackDelay(time.Until(deadline)); delay < d.FallbackDelay {
+			local := *d
+			local.FallbackDelay = delay
+			return &local
+		}
+	}
+	return d
 }
 
 // extractHost returns the host portion of addr, stripping any port suffix.
@@ -72,12 +89,16 @@ func (c *UpstreamTLSConfig) BuildTLSConfig() error {
 // dialUpstream connects to the upstream proxy, optionally using TLS.
 // tlsCfg.Dialer must be non-nil; it is pre-allocated at startup by main().
 func dialUpstream(addr string, tlsCfg UpstreamTLSConfig) (net.Conn, error) {
+	return dialUpstreamContext(context.Background(), addr, tlsCfg)
+}
+func dialUpstreamContext(ctx context.Context, addr string, tlsCfg UpstreamTLSConfig) (net.Conn, error) {
 	dialer := tlsCfg.Dialer
 	if dialer == nil {
 		dialer = NewTCPDialer(0)
 	}
+	dialer = setupDialer(ctx, dialer)
 	if !tlsCfg.Enabled {
-		return dialer.Dial("tcp", addr)
+		return dialer.DialContext(ctx, "tcp", addr)
 	}
 
 	var tc *tls.Config
@@ -88,7 +109,6 @@ func dialUpstream(addr string, tlsCfg UpstreamTLSConfig) (net.Conn, error) {
 	}
 	tc.ServerName = extractHost(addr)
 
-	ctx := context.Background()
 	if dialer.Timeout != 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, dialer.Timeout)
@@ -103,11 +123,51 @@ func dialUpstream(addr string, tlsCfg UpstreamTLSConfig) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	transport := &tunnelConn{Conn: raw}
+	transport := &tunnelConn{Conn: raw, tlsTransport: true}
 	conn := tls.Client(transport, tc)
 	if err := conn.HandshakeContext(ctx); err != nil {
 		_ = raw.Close()
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errHandshake, err)
 	}
 	return &upstreamTLSConn{Conn: conn, transport: transport}, nil
+}
+
+var errHandshake = errors.New("upstream TLS handshake failed")
+
+func tlsFailure(err error) *proxyError {
+	var cert *tls.CertificateVerificationError
+	var record tls.RecordHeaderError
+	var op *net.OpError
+	switch {
+	case errors.As(err, &cert):
+		return errTLSCertificate
+	case errors.As(err, &op) && op.Op == "remote error":
+		return errTLSAlert
+	case errors.Is(err, errHandshake), errors.As(err, &record), strings.HasPrefix(err.Error(), "tls:"), strings.HasPrefix(err.Error(), "local error: tls:"):
+		return errTLSProtocol
+	}
+	return nil
+}
+
+func dialError(err error, target string) *proxyError {
+	var dns *net.DNSError
+	lookup := errors.As(err, &dns)
+	if isTimeoutError(err) || errors.Is(err, context.DeadlineExceeded) {
+		// A deadline can expire before the resolver constructs a DNSError.
+		var op *net.OpError
+		if lookup || errors.As(err, &op) && op.Addr == nil && net.ParseIP(extractHost(target)) == nil && !errors.Is(err, errHandshake) {
+			return errDNSTimeout
+		}
+		return errConnectionTimeout
+	}
+	if lookup {
+		return errDNS
+	}
+	if errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) {
+		return errNoRoute
+	}
+	if pe := tlsFailure(err); pe != nil {
+		return pe
+	}
+	return errConnectionRefused
 }

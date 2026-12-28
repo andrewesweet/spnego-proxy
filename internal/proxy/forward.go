@@ -1,10 +1,8 @@
 package proxy
 
 import (
-	"bufio"
 	"context"
 	"errors"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,8 +14,8 @@ import (
 // validateRequest runs the per-request validation pipeline shared by
 // every iteration of the client-facing keep-alive loop (issue #215). It
 // performs, in order: HTTP version and field name checks, Via loop detection,
-// CONNECT target and port allowlist, Max-Forwards decrement (with local
-// response for the terminal case), and hop-by-hop header sanitisation.
+// CONNECT target and port allowlist, Max-Forwards decrement (with local response for the terminal
+// case), and hop-by-hop header sanitisation.
 //
 // Return values:
 //   - proceed=true, pe=nil      → forward the request.
@@ -54,9 +52,12 @@ func (s *ClientSession) validateRequest(req *http.Request) (proceed bool, pe *pr
 	}
 
 	if req.Method == http.MethodConnect {
+		if req.ContentLength != 0 || len(req.TransferEncoding) > 0 {
+			return false, errHTTPRequestError
+		}
 		port, ok := connectTargetPort(req.RequestURI)
 		if !ok {
-			slog.Warn("CONNECT target is not host:port", "target", targetWithoutUserinfo(req), "client_addr", s.clientAddr)
+			slog.Warn("CONNECT target is not host:port", "target", targetWithoutUserinfo(req.Method, req.RequestURI), "client_addr", s.clientAddr)
 			return false, errConnectTargetInvalid
 		}
 		// D4 (RFC 9110 §9.3.6): restrict CONNECT to allowed ports.
@@ -102,7 +103,7 @@ func (s *ClientSession) applyMaxForwards(req *http.Request) bool {
 		slog.Debug("non-numeric Max-Forwards value, forwarding unmodified", "max_forwards", mf, "client_addr", s.clientAddr)
 	case n <= 0:
 		slog.Debug("Max-Forwards: 0, responding locally", "method", req.Method, "client_addr", s.clientAddr)
-		writeMaxForwardsResponse(s.conn, req)
+		writeMaxForwardsResponse(s.conn, req, filterTraceHead(s.reqReader.traceRequestHead()))
 		return false
 	default:
 		req.Header.Set(headerMaxForwards, strconv.Itoa(n-1))
@@ -132,25 +133,35 @@ func connectionWillClose(req *http.Request, resp *http.Response) bool {
 // while tunnelViaUpstream keeps it method-local (fresh per CONNECT), so
 // the two must not alias.
 func (s *ClientSession) dialAndAuthUpstream(req *http.Request) net.Conn {
-	token, terr := s.cfg.Provider.GetToken()
+	proxyConn, token := s.openUpstream(func() *http.Request { return req })
+	if proxyConn != nil {
+		req.Header.Set(headerProxyAuthorization, negotiateScheme+token)
+	}
+	return proxyConn
+}
+
+// openUpstream is dialAndAuthUpstream for a caller that puts the token into the
+// request itself. It calls request only to report a failure.
+func (s *ClientSession) openUpstream(request func() *http.Request) (net.Conn, string) {
+	grant, terr := getGrant(s.forceContext(), s.cfg.Provider, nil)
+	s.grant = grant
+	token := grant.token
 	if terr != nil {
+		req := request()
 		pe := tokenErrorToProxyError(terr)
 		slog.Error("failed to get SPNEGO token", "error", terr, "error_type", pe.errorType, "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "method", req.Method, "host", req.Host)
-		writeHTTPError(s.conn, pe)
-		return nil
+		s.reject(req, pe)
+		return nil, ""
 	}
-	req.Header.Set(headerProxyAuthorization, negotiateScheme+token)
 
 	proxyConn, derr := dialUpstream(s.cfg.Upstream, s.cfg.UpstreamTLS)
 	if derr != nil {
-		s.handleDialError(derr, s.cfg.Upstream, "")
-		return nil
+		s.handleDialError(request(), derr, s.cfg.Upstream, "")
+		return nil, ""
 	}
-	if s.cfg.KeepAlive > 0 {
-		enableKeepAlive(s.conn, s.cfg.KeepAlive)
-		enableKeepAlive(proxyConn, s.cfg.KeepAlive)
-	}
-	return proxyConn
+	configureKeepAlive(s.conn, s.cfg.KeepAlive)
+	configureKeepAlive(proxyConn, s.cfg.KeepAlive)
+	return proxyConn, token
 }
 
 // handleClient handles a single client connection. cfg groups all
@@ -165,22 +176,36 @@ func handleClient(conn net.Conn, cfg Config) {
 	handleClientCtx(context.Background(), conn, cfg)
 }
 
-// handleClientCtx is Serve's session entry point. It performs the connection-level
-// guards (pseudonym, IP allowlist), owns the conn close / closeWrite and proxyConn
-// cleanup defers (issue #75 LIFO ordering), constructs the per-connection
-// ClientSession, and delegates the request lifecycle to ClientSession.run.
-// Context cancellation closes an idle connection immediately and ends a busy
+// handleClientCtx serves one client connection to its end. serveClient performs
+// the connection-level guards (pseudonym, IP allowlist), closes the connections
+// (issue #75 ordering), constructs the per-connection ClientSession, and
+// delegates the request lifecycle to ClientSession.run. Context cancellation closes an idle connection immediately and ends a busy
 // HTTP connection after its response.
 func handleClientCtx(ctx context.Context, conn net.Conn, cfg Config) {
-	defer func() { _ = conn.Close() }()
-	// Half-close the write half before the full close so the client
-	// reads EOF on the response stream rather than receiving a RST that
-	// could discard buffered response bytes (issue #75). Deferred AFTER
-	// conn.Close so it runs FIRST (LIFO order).
-	defer func() { _ = closeWrite(conn) }()
+	if t := serveClient(ctx, conn, cfg); t != nil {
+		t.run()
+	}
+}
+
+// serveClient serves the requests of one connection. If the last one opened a
+// tunnel, it returns the tunnel, which then owns conn: the caller can run it
+// without the stack and the buffers that the requests needed.
+func serveClient(ctx context.Context, conn net.Conn, cfg Config) (t *tunnel) {
+	var s *ClientSession
+	defer func() {
+		if t != nil {
+			return
+		}
+		// The client reads the whole answer and EOF, not a reset (issue #75).
+		if s != nil && s.reqReader.method == http.MethodConnect && cfg.force != nil {
+			ctx = cfg.force
+		}
+		finishClientConn(ctx, conn)
+		_ = conn.Close()
+	}()
 	if cfg.Pseudonym == "" {
 		slog.Error("empty pseudonym in ProxyConfig, refusing connection", "client_addr", conn.RemoteAddr())
-		return
+		return nil
 	}
 	clientAddr := conn.RemoteAddr().String()
 
@@ -189,40 +214,32 @@ func handleClientCtx(ctx context.Context, conn net.Conn, cfg Config) {
 		clientHost := extractHost(clientAddr)
 		if !ipAllowed(net.ParseIP(clientHost), cfg.AllowedIPs) {
 			slog.Warn("client IP not in allowlist", "client_addr", clientAddr)
-			writeHTTPError(conn, errClientDenied)
-			// Drain any unread client data so the kernel can perform a
-			// graceful FIN-based close rather than sending a TCP RST.
-			// A RST would discard the server's send buffer, causing the
-			// client to receive a truncated error response.
-			_ = conn.SetReadDeadline(time.Now().Add(time.Second))
-			_, _ = io.Copy(io.Discard, conn)
-			return
+			writeHTTPError(conn, nil, errClientDenied)
+			return nil
 		}
 	}
 
 	slog.Debug("new client", "client_addr", clientAddr)
 	defer slog.Debug("stop processing request", "client_addr", clientAddr)
 
-	s := &ClientSession{
+	s = &ClientSession{
 		ctx:        ctx,
 		conn:       conn,
 		cfg:        cfg,
 		clientAddr: clientAddr,
-		reqReader:  bufio.NewReader(conn),
+		reqReader:  newHeadReader(conn),
+		fast:       fastPathAllowed(&cfg),
+	}
+	if cfg.force != nil {
+		s.stopForce = context.AfterFunc(cfg.force, func() { _ = conn.Close() })
+		defer s.stopForce()
 	}
 	// Shutdown closes a connection that is idle between requests at once: the
 	// blocked request read would otherwise hold the drain for its whole
 	// read-timeout. A busy connection is left alone so the request in flight
 	// still gets an answer.
-	stopWatch := make(chan struct{})
-	defer close(stopWatch)
-	go func() {
-		select {
-		case <-ctx.Done():
-			s.beginShutdown()
-		case <-stopWatch:
-		}
-	}()
+	stop := context.AfterFunc(ctx, s.beginShutdown)
+	defer stop()
 	defer func() {
 		if s.proxyConn != nil {
 			_ = s.proxyConn.Close()
@@ -230,6 +247,7 @@ func handleClientCtx(ctx context.Context, conn net.Conn, cfg Config) {
 	}()
 
 	s.run()
+	return s.tunnel
 }
 
 // run executes the client-facing keep-alive loop: read a request, run the
@@ -243,9 +261,22 @@ func (s *ClientSession) run() {
 	// be routed again on a fresh connection instead of being refused (D6).
 	var pending *http.Request
 	for iter := 0; ; iter++ {
+		s.retryClient, s.interim = false, false
 		req := pending
+		pending = nil
 		if req == nil {
-			req = s.readNextRequest(iter)
+			var fast fastRequest
+			req = s.readNextRequest(iter, &fast)
+			if fast.isConnect {
+				s.openFastTunnel(fast)
+				return
+			}
+			if fast.out != nil {
+				if s.relayFast(fast) || s.retryClient {
+					continue
+				}
+				return
+			}
 			if req == nil {
 				return
 			}
@@ -253,14 +284,19 @@ func (s *ClientSession) run() {
 
 		proceed, pe := s.validateRequest(req)
 		if !proceed {
-			if pe != nil {
-				writeHTTPError(s.conn, pe)
+			if pe == errProxyLoopDetected {
+				s.reject(req, pe)
+				if s.retryClient {
+					continue
+				}
+			} else if pe != nil {
+				writeHTTPError(s.conn, req, pe)
 			}
 			return
 		}
 
 		next, cont := s.routeRequest(req, iter)
-		if !cont {
+		if !cont && !s.retryClient {
 			return
 		}
 		pending = next
@@ -278,7 +314,7 @@ func (s *ClientSession) routeRequest(req *http.Request, iter int) (*http.Request
 		if matched, pattern := s.cfg.NoProxy.Match(req.Host); matched {
 			slog.Debug("noproxy bypass", "host", req.Host, "pattern", pattern, "method", req.Method, "client_addr", s.clientAddr)
 			if req.Method == http.MethodConnect {
-				s.tunnelDirect(req)
+				s.connect(req, true, nil)
 				return nil, false
 			}
 			injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
@@ -288,7 +324,7 @@ func (s *ClientSession) routeRequest(req *http.Request, iter int) (*http.Request
 	// CONNECT-via-upstream terminates the keep-alive loop: a tunnel cannot
 	// share the authenticated upstream connection with further HTTP requests.
 	if req.Method == http.MethodConnect {
-		s.tunnelViaUpstream(req)
+		s.connect(req, false, nil)
 		return nil, false
 	}
 	if !s.relayViaUpstream(req, iter) {
@@ -303,9 +339,15 @@ var errSessionShutdown = errors.New("proxy: shutdown")
 
 // readRequest reads the next request from the client under the read timeout.
 // The session counts as idle while it waits, which lets shutdown close the
-// connection at once instead of waiting for the deadline (D8).
-func (s *ClientSession) readRequest() (*http.Request, error) {
-	_ = s.conn.SetReadDeadline(time.Now().Add(s.cfg.ReadTimeout))
+// connection at once instead of waiting for the deadline (D8). If fast is not
+// nil and the request can go the short way, readRequest stores it there and
+// returns no request.
+func (s *ClientSession) readRequest(fast *fastRequest) (*http.Request, error) {
+	var deadline time.Time
+	if s.cfg.ReadTimeout > 0 {
+		deadline = time.Now().Add(s.cfg.ReadTimeout)
+	}
+	_ = s.conn.SetReadDeadline(deadline)
 	s.mu.Lock()
 	select {
 	case <-s.ctx.Done():
@@ -315,13 +357,20 @@ func (s *ClientSession) readRequest() (*http.Request, error) {
 	}
 	s.idle = true
 	s.mu.Unlock()
-	req, err := http.ReadRequest(s.reqReader)
+	var req *http.Request
+	_, err := s.reqReader.Peek(1)
+	if err == nil && (fast == nil || !s.takeFastRequest(fast)) {
+		req, err = s.reqReader.readRequest()
+	}
 	s.mu.Lock()
 	s.idle = false
 	s.mu.Unlock()
 	_ = s.conn.SetReadDeadline(time.Time{})
 	select {
 	case <-s.ctx.Done():
+		if fast != nil {
+			fast.release()
+		}
 		return nil, errSessionShutdown
 	default:
 	}
@@ -337,27 +386,40 @@ func (s *ClientSession) beginShutdown() {
 }
 
 // readNextRequest reads the next request from the client connection under
-// the read timeout. It returns nil when no further request will arrive:
-// iteration 0 distinguishes an expected close from a malformed request (and
-// answers the latter with a 400), while a failure on a later iteration just
-// ends the keep-alive loop.
-func (s *ClientSession) readNextRequest(iter int) *http.Request {
-	req, err := s.readRequest()
+// the read timeout. It returns nil when no further request will arrive. A
+// malformed request gets a 400 on every iteration. At timeout, a partial
+// head gets 408 and a silent connection closes without an answer.
+//
+// If the request can go the short way, readNextRequest stores it in fast and
+// returns nil.
+func (s *ClientSession) readNextRequest(iter int, fast *fastRequest) *http.Request {
+	req, err := s.readRequest(fast)
 	if err == nil {
 		return req
 	}
 	switch {
 	case errors.Is(err, errSessionShutdown):
 		slog.Debug("shutdown, closing idle connection", "iter", iter, "client_addr", s.clientAddr)
-	case iter > 0:
+	case requestErrorStatus(err) != 0:
+		s.rejectUnreadable(err)
+	case isTimeoutError(err), iter > 0:
 		slog.Debug("keep-alive loop ended", "error", requestReadLogError(err), "iter", iter, "client_addr", s.clientAddr)
 	case isExpectedCloseError(err):
 		slog.Debug("client connection closed before request", "error", requestReadLogError(err), "client_addr", s.clientAddr)
 	default:
-		slog.Error("failed to read request", "error", requestReadLogError(err), "error_type", errHTTPRequestError.errorType, "client_addr", s.clientAddr)
-		writeHTTPError(s.conn, errHTTPRequestError)
+		s.rejectUnreadable(err)
 	}
 	return nil
+}
+
+// rejectUnreadable logs a failed request read and answers it with a 400.
+func (s *ClientSession) rejectUnreadable(err error) {
+	pe := *errHTTPRequestError
+	if status := requestErrorStatus(err); status != 0 {
+		pe.statusCode = status
+	}
+	slog.Error("failed to read request", "error", requestReadLogError(err), "error_type", errHTTPRequestError.errorType, "client_addr", s.clientAddr)
+	writeHTTPError(s.conn, &http.Request{Method: s.reqReader.method}, &pe)
 }
 
 // relayViaUpstream forwards one plain-HTTP request through the upstream
@@ -370,76 +432,76 @@ func (s *ClientSession) readNextRequest(iter int) *http.Request {
 func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 	injectForwardingHeaders(req, s.clientAddr, s.cfg.Forwarding)
 	if s.proxyConn != nil {
-		if err := checkReusable(s.proxyConn, s.upstreamReader); err != nil {
-			logNotReusable(err, s.clientAddr, s.cfg.Upstream)
-			_ = s.proxyConn.Close()
-			s.proxyConn = nil
-		}
+		s.dropUnlessReusable()
 	}
 	if s.proxyConn == nil {
-		s.proxyConn = s.dialAndAuthUpstream(req)
-		if s.proxyConn == nil {
+		conn := s.dialAndAuthUpstream(req)
+		if conn == nil {
 			return false
 		}
-		s.upstreamReader = newResponseReader(s.proxyConn)
+		s.proxyConn = newResponseConn(conn, s.cfg.ResponseTimeout)
+		s.upstreamReader = newHeadReader(s.proxyConn)
 	}
 	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
 
-	slog.Debug("proxy request", "method", req.Method, "uri", targetWithoutUserinfo(req), "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia), "iter", iter)
-	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.proxyConn, req, func() error {
+	slog.Debug("proxy request", "method", req.Method, "uri", targetWithoutUserinfo(req.Method, req.RequestURI), "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia), "iter", iter)
+	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, s.proxyConn, req, func() error { //nolint:bodyclose // finishReply closes it
 		keepEmptyOptionsPath(req, true)
 		return req.WriteProxy(s.proxyConn)
 	}, func() (*http.Response, error) {
-		return readUpstreamResponse(s.upstreamReader, req, s.cfg.Pseudonym)
+		return s.observeInterim(readUpstreamResponse(s.upstreamReader, req, s.cfg.Pseudonym))
 	})
 	if requestErr != nil {
-		slog.Error("failed to write request to proxy", "error", requestErr, "error_type", errConnectionTerminated.errorType, "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "method", req.Method, "host", req.Host)
-		writeHTTPError(s.conn, errConnectionTerminated)
+		s.rejectUnsent(req, requestErr)
 		return false
 	}
+	return s.finishReply(req, resp, clientErr, rerr)
+}
+
+// dropUnlessReusable closes the kept upstream connection unless it is open and
+// silent. The check may take a byte from the connection, so its result must not
+// be asked for twice.
+func (s *ClientSession) dropUnlessReusable() {
+	if err := checkReusable(s.proxyConn.Conn, s.upstreamReader); err != nil {
+		logNotReusable(err, s.clientAddr, s.cfg.Upstream)
+		_ = s.proxyConn.Close()
+		s.proxyConn = nil
+	}
+}
+
+// rejectUnsent logs and answers a request that the upstream proxy did not take.
+func (s *ClientSession) rejectUnsent(req *http.Request, err error) {
+	slog.Error("failed to write request to proxy", "error", err, "error_type", errConnectionTerminated.errorType, "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "method", req.Method, "host", req.Host)
+	s.reject(req, errConnectionTerminated)
+}
+
+// relayReply reads the response to req, which has been sent, and relays it. It
+// reports whether the client connection may carry a further request.
+func (s *ClientSession) relayReply(req *http.Request) bool {
+	resp, clientErr, err := readThroughInterim(s.conn, req, func() (*http.Response, error) { //nolint:bodyclose // finishReply closes it
+		return s.observeInterim(readUpstreamResponse(s.upstreamReader, req, s.cfg.Pseudonym))
+	}, nil)
+	return s.finishReply(req, resp, clientErr, err)
+}
+
+// finishReply relays the final response, or reports the failure to get it.
+func (s *ClientSession) finishReply(req *http.Request, resp *http.Response, clientErr, err error) bool {
 	if clientErr != nil {
 		logForwardError(clientErr, s.proxyConn.RemoteAddr(), s.conn.RemoteAddr())
 		return false
 	}
-	if rerr != nil {
-		handleUpstreamResponseError(s.conn, s.proxyConn, rerr, s.clientAddr)
+	if err != nil {
+		if errors.Is(err, errUpstreamRejectedAuth) {
+			refreshAfterRejection(s.cfg.Provider, s.grant)
+		}
+		s.reject(req, logUpstreamResponseError(s.proxyConn, err, s.clientAddr))
 		return false
 	}
-
-	if err := s.writeResponse(resp); err != nil {
+	if err := s.writeResponse(resp, s.proxyConn); err != nil {
 		logForwardError(err, s.proxyConn.RemoteAddr(), s.conn.RemoteAddr())
 		return false
 	}
-
 	return !connectionWillClose(req, resp)
-}
-
-// tunnelViaUpstream performs the CONNECT-via-upstream-proxy flow:
-// inject forwarding headers, acquire a SPNEGO token, dial a FRESH upstream
-// connection, send the CONNECT request, and hand off to handleConnectTunnel.
-// A fresh connection is required because a CONNECT tunnel co-opts the
-// entire upstream connection for opaque bytes; it must not share with
-// prior keep-alive HTTP traffic on the same socket. The fresh proxyConn is
-// therefore a method-local connection with its own deferred Close and is
-// never stored on the session (s.proxyConn is the reused keep-alive conn).
-func (s *ClientSession) tunnelViaUpstream(req *http.Request) {
-	injectForwardingHeaders(req, s.clientAddr, s.cfg.Forwarding)
-
-	proxyConn := s.dialAndAuthUpstream(req)
-	if proxyConn == nil {
-		return
-	}
-	defer func() { _ = proxyConn.Close() }()
-	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
-
-	slog.Debug("proxy request", "method", req.Method, "uri", targetWithoutUserinfo(req), "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia))
-	if err := req.WriteProxy(proxyConn); err != nil {
-		slog.Error("failed to write request to proxy", "error", err, "error_type", errConnectionTerminated.errorType, "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "method", req.Method, "host", req.Host)
-		writeHTTPError(s.conn, errConnectionTerminated)
-		return
-	}
-
-	handleConnectTunnel(s.conn, proxyConn, s.reqReader, req, s.cfg.Pseudonym, s.clientAddr, s.cfg.IdleTimeout)
 }
 
 // writeResponse relays one response to the client. relayResponse reads the body
@@ -449,15 +511,24 @@ func (s *ClientSession) tunnelViaUpstream(req *http.Request) {
 // Shutdown is checked against the context before serialization, independently
 // of the idle-connection watcher. Do not hold s.mu across Write: cancellation
 // must not block on or alter a response whose serialization has already begun.
-func (s *ClientSession) writeResponse(resp *http.Response) error {
+func (s *ClientSession) writeResponse(resp *http.Response, server *responseConn) error {
 	select {
 	case <-s.ctx.Done():
 		resp.Close = true
 	default:
 	}
-	err := relayResponse(s.conn, resp)
+	err := relayResponse(s.conn, resp, server)
 	// Write has already closed the body when it succeeded; this close only
 	// releases it on the error path.
 	_ = resp.Body.Close()
 	return err
+}
+
+// observeInterim records the first client response boundary. An HTTP/1.0
+// client does not see interim responses and cannot persist anyway.
+func (s *ClientSession) observeInterim(resp *http.Response, err error) (*http.Response, error) {
+	if err == nil && isInterimResponse(resp) {
+		s.interim = true
+	}
+	return resp, err
 }

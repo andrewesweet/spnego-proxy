@@ -20,6 +20,7 @@ const (
 	headerXForwardedProto    = "X-Forwarded-Proto" // de facto
 	headerXForwardedHost     = "X-Forwarded-Host"  // de facto
 	headerVia                = "Via"               // RFC 9110 §7.6.3
+	headerDate               = "Date"              // RFC 9110 §6.6.1
 	headerConnection         = "Connection"        // RFC 9110 §7.6.1
 	headerKeepAlive          = "Keep-Alive"
 	headerProxyConnection    = "Proxy-Connection" // non-standard hop-by-hop

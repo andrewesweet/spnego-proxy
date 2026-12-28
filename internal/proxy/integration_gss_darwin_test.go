@@ -5,12 +5,15 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -207,11 +210,63 @@ func TestGSSTokenProviderMissingCache(t *testing.T) {
 		t.Fatal("expected error from GetToken with removed credential cache, got nil")
 	}
 
-	errMsg := err.Error()
-	if !strings.Contains(errMsg, "credential") && !strings.Contains(errMsg, "GSS-API") {
-		t.Errorf("expected error mentioning credentials or GSS-API, got: %v", err)
+	var credential *CredentialError
+	if !errors.As(err, &credential) || !strings.Contains(err.Error(), "GSS-API error") ||
+		!strings.Contains(err.Error(), "klist") || !strings.Contains(err.Error(), "kinit") {
+		t.Fatal("missing cache must give a GSS credential error with a klist/kinit hint")
 	}
-	t.Logf("got expected error with missing cache: %v", err)
+	pe := tokenErrorToProxyError(err)
+	t.Logf("absent test cache: HTTP %d, error=%s, cause unknown=%t", pe.statusCode, pe.errorType, errors.Is(err, errCacheUnknown))
+}
+
+// TestGSSAttemptDeadline separates the caller's time limit from the
+// lifetime of the underlying native call. Only the fixture KDC is paused.
+func TestGSSAttemptDeadline(t *testing.T) {
+	if os.Getenv("INTEGRATION") == "" {
+		t.Skip("set INTEGRATION=1 to run GSS-API integration tests")
+	}
+	if runGSSIntegrationSubprocess(t) {
+		return
+	}
+	kdc := NewEphemeralKDC(t)
+	kdc.SetEnv(t)
+	provider, err := NewNativeTokenProvider("localhost", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewCircuitBreakerTokenProvider(provider, CBConsecutiveFailures, CBTimeout)
+	defer func() { _ = p.Close() }()
+	process := kdc.kdcCmd.Process
+	if err := process.Signal(syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = process.Signal(syscall.SIGCONT) }()
+
+	start := time.Now()
+	_, err = p.GetToken()
+	elapsed := time.Since(start)
+	p.mu.Lock()
+	active := p.flight
+	p.mu.Unlock()
+	t.Logf("paused fixture KDC: waited %v, deadline=%t, native lookup still active=%t", elapsed, errors.Is(err, context.DeadlineExceeded), active != nil)
+	if elapsed > 35*time.Second {
+		t.Errorf("caller waited %v past the 30s attempt limit", elapsed-30*time.Second)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Skip("native lookup returned before the deadline could be observed")
+	}
+	if active == nil {
+		return
+	}
+	if err := process.Signal(syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-active.done:
+		t.Log("native lookup finished after the fixture KDC resumed")
+	case <-time.After(35 * time.Second):
+		t.Fatal("native lookup did not finish after the fixture KDC resumed")
+	}
 }
 
 // TestGSSTokenProviderUnregisteredSPN verifies that GetToken returns an
@@ -362,7 +417,7 @@ func TestGSSProxyChainWithEphemeralKDC(t *testing.T) {
 	}
 
 	// Validate the Via header was added to the forwarded request.
-	wantVia := "HTTP/1.1 " + testPseudonym
+	wantVia := "1.1 " + testPseudonym
 	select {
 	case via := <-gotVia:
 		if via != wantVia {
@@ -376,5 +431,19 @@ func TestGSSProxyChainWithEphemeralKDC(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("handleClient did not return within 5s")
+	}
+}
+
+func TestGSSNativeStartup(t *testing.T) {
+	log := captureSlog(t)
+	provider, err := NewNativeTokenProvider("proxy.example:8080", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !strings.Contains(log.String(), "using macOS GSS-API") || !strings.Contains(log.String(), "spn=HTTP@proxy.example") {
+		t.Error("startup log must identify the native provider and its derived service name")
 	}
 }

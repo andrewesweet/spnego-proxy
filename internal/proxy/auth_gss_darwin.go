@@ -58,7 +58,9 @@ func (g *GSSTokenProvider) GetToken() (string, error) {
 		} else {
 			hint = " (try 'klist' to check credentials or 'kinit' to refresh)"
 		}
-		return "", &CredentialError{authError{msg: fmt.Sprintf("GSS-API error: %s%s", msg, hint)}}
+		// GSS does not yet tell us whether the cache is empty. Keep
+		// the diagnostic hint local and return the transient refusal.
+		return "", &CredentialError{authError{msg: fmt.Sprintf("GSS-API error: %s%s", msg, hint), cause: errCacheUnknown}}
 	}
 	if result.data == nil || result.length == 0 {
 		return "", &NegotiationError{authError{msg: "GSS-API returned empty token"}}
@@ -76,16 +78,7 @@ func (g *GSSTokenProvider) Close() error {
 }
 
 // NewNativeTokenProvider on darwin uses the GSS-API framework.
-// It probes credentials at startup so the user gets an early warning
-// if kinit is needed, but a probe failure is not fatal.
+// Do not touch the cache at startup. The library may contact a KDC.
 func NewNativeTokenProvider(proxy, spn string) (TokenProvider, error) {
-	g, err := NewGSSTokenProvider(proxy, spn)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := g.GetToken(); err != nil {
-		slog.Warn("initial credential check failed", "error", err)
-		slog.Warn("the proxy will retry on each request; run 'kinit' to obtain credentials")
-	}
-	return g, nil
+	return NewGSSTokenProvider(proxy, spn)
 }

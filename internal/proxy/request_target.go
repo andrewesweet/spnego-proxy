@@ -2,11 +2,24 @@ package proxy
 
 import (
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
 )
+
+func validRequestTarget(req *http.Request) bool {
+	switch {
+	case req.Method == http.MethodConnect:
+		// validateRequest checks the authority and port together.
+		return true
+	case req.RequestURI == "*":
+		return req.Method == http.MethodOptions
+	case strings.HasPrefix(req.RequestURI, "/"):
+		return true // Includes paths starting with two slashes.
+	default:
+		return req.URL.IsAbs() && req.URL.Hostname() != ""
+	}
+}
 
 // keepEmptyOptionsPath makes req keep a request target without a path when it
 // is written, if it is an OPTIONS request. OPTIONS without a path asks about
@@ -27,29 +40,28 @@ func keepEmptyOptionsPath(req *http.Request, toProxy bool) {
 	}
 }
 
-// Keep paths and queries intact. For CONNECT or a malformed target
-// without a host, the last @ is the only reliable boundary for logging.
-func targetWithoutUserinfo(req *http.Request) string {
-	target := req.RequestURI
+// A CONNECT target is one authority. On malformed input even a slash
+// may precede user information. For other methods preserve path and query.
+func targetWithoutUserinfo(method, target string) string {
+	if method == http.MethodConnect {
+		return target[strings.LastIndexByte(target, '@')+1:]
+	}
 	if !strings.Contains(target, "@") {
 		return target
 	}
-	if req.Method == http.MethodConnect || !strings.HasPrefix(target, "/") && req.URL.Hostname() == "" {
-		return target[strings.LastIndexByte(target, '@')+1:]
-	}
-	if req.URL.User == nil {
+	scheme, _, ok := strings.Cut(target, "://")
+	if !ok || strings.ContainsAny(scheme, ":/?#") {
 		return target
 	}
-	// Use the original spelling of the scheme and escaped path.
-	scheme, rest, ok := strings.Cut(target, "://")
-	if !ok {
-		return target[strings.LastIndexByte(target, '@')+1:]
-	}
-	authority := rest
+	start := len(scheme) + len("://")
+	authority := target[start:]
 	if end := strings.IndexAny(authority, "/?#"); end >= 0 {
 		authority = authority[:end]
 	}
-	return scheme + "://" + rest[strings.LastIndexByte(authority, '@')+1:]
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		return target[:start] + target[start+at+1:]
+	}
+	return target
 }
 
 // net/http can quote the request line. Even the inner error of a
@@ -59,8 +71,15 @@ func requestReadLogError(err error) string {
 	if errors.As(err, &urlErr) {
 		return "invalid request target"
 	}
-	if isExpectedCloseError(err) || isTimeoutError(err) || errors.Is(err, io.ErrUnexpectedEOF) {
+	// readRequest marks all net/http parse errors as malformed. Keep
+	// our own framing diagnostics and transport errors separate.
+	if !errors.Is(err, errMalformedRequest) {
 		return err.Error()
 	}
-	return "malformed request"
+	for _, reason := range []error{errBareRequestLF, errBareRequestCR, errConflictingRequestFraming, errHostField} {
+		if errors.Is(err, reason) {
+			return reason.Error()
+		}
+	}
+	return errMalformedRequest.Error()
 }

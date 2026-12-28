@@ -1,24 +1,28 @@
 package proxy
 
 import (
-	"bufio"
+	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
-	"net/http"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 )
 
-// enableKeepAlive enables TCP keepalive on conn with the given period.
+// configureKeepAlive applies the requested idle period to each probe too.
 // Non-TCP connections (e.g. net.Pipe in tests) are silently skipped.
-func enableKeepAlive(conn net.Conn, period time.Duration) {
-	if tc, ok := conn.(*net.TCPConn); ok {
-		_ = tc.SetKeepAlive(true)
-		_ = tc.SetKeepAlivePeriod(period)
+func configureKeepAlive(conn net.Conn, period time.Duration) {
+	if tc, ok := transportOf(conn).(*net.TCPConn); ok {
+		if period <= 0 {
+			_ = tc.SetKeepAlive(false)
+			return
+		}
+		_ = tc.SetKeepAliveConfig(net.KeepAliveConfig{
+			Enable: true, Idle: period, Interval: period, Count: 9,
+		})
 	}
 }
 
@@ -40,8 +44,11 @@ var errTunnelIdle = errors.New("tunnel idle timeout")
 // single direction: both halves record observed transport progress in the same
 // timestamp.
 type tunnelClock struct {
+	probe   *time.Timer
+	watches atomic.Int32 // outstanding writes and finished halves
 	timeout time.Duration
 	origin  time.Time
+	stopped atomic.Bool  // stop reading at a cut, even if the reverse direction made progress
 	last    atomic.Int64 // Nanoseconds since origin of the latest observed transport progress
 }
 
@@ -49,6 +56,45 @@ type tunnelClock struct {
 // of zero disables the idle check.
 func newTunnelClock(timeout time.Duration) *tunnelClock {
 	return &tunnelClock{timeout: timeout, origin: time.Now()}
+}
+
+// A read sees a reset itself. Only probe sockets when a write prevents
+// reading or a half has already ended. The last write may leave one
+// timer wakeup, but no periodic work, on a quiet tunnel.
+const abortPollInterval = 20 * time.Millisecond
+
+func (c *tunnelClock) startWatch() *time.Timer {
+	c.probe = time.NewTimer(abortPollInterval)
+	c.probe.Stop()
+	return c.probe
+}
+
+func (c *tunnelClock) watchWrite() {
+	if c.watches.Add(1) == 1 {
+		c.probe.Reset(abortPollInterval)
+	}
+}
+
+func (c *tunnelClock) writeDone() { c.watches.Add(-1) }
+
+func (c *tunnelClock) pollNeeded() bool {
+	if c.watches.Load() == 0 {
+		return false
+	}
+	c.probe.Reset(abortPollInterval)
+	return true
+}
+
+type watchedWriter struct {
+	io.Writer
+	clock *tunnelClock
+}
+
+func (w watchedWriter) Write(p []byte) (int, error) {
+	w.clock.watchWrite()
+	n, err := w.Writer.Write(p)
+	w.clock.writeDone()
+	return n, err
 }
 
 // touch records observed transport progress.
@@ -98,15 +144,26 @@ func (c *tunnelClock) remaining() time.Duration { return c.timeout - c.quietFor(
 // withholding beyond the timeout counts as inactivity even if the remote
 // application continues reading. A zero timeout disables the idle check and
 // falls back to plain io.Copy.
-func idleCopy(dst net.Conn, src io.Reader, srcConn net.Conn, clock *tunnelClock) (int64, error) {
+func (h *tunnelHalf) idleCopy(clock *tunnelClock) (int64, error) {
+	dst, src, srcConn := h.dst, h.reader, h.src
 	if clock.timeout <= 0 {
-		return io.Copy(dst, src)
+		var out io.Writer = dst
+		if _, ok := transportOf(srcConn).(*net.TCPConn); ok {
+			out = watchedWriter{dst, clock}
+		}
+		n, err := io.Copy(out, src)
+		var op *net.OpError
+		h.writing = errors.As(err, &op) && op.Op == "write"
+		return n, err
 	}
 	bufp := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bufp)
 	buf := *bufp
 	var total int64
 	for {
+		if clock.stopped.Load() {
+			return total, net.ErrClosed
+		}
 		remaining := clock.remaining()
 		if remaining <= 0 {
 			return total, errTunnelIdle
@@ -115,9 +172,10 @@ func idleCopy(dst net.Conn, src io.Reader, srcConn net.Conn, clock *tunnelClock)
 		n, readErr := src.Read(buf)
 		if n > 0 {
 			clock.touch()
-			nw, writeErr := dst.Write(buf[:n])
+			nw, writeErr := (watchedWriter{dst, clock}).Write(buf[:n])
 			total += int64(nw)
 			if writeErr != nil {
+				h.writing = true
 				return total, writeErr
 			}
 		}
@@ -177,94 +235,352 @@ func logForwardError(err error, fromAddr, toAddr net.Addr) {
 	}
 }
 
-// forwardHalf copies data from src to dst, calling CloseWrite on dst only
-// after normal EOF so the reverse direction can finish. Errors are returned
-// to forwardTunnel for full tunnel teardown. It logs the start, completion,
-// and any errors. Callers use
-// wg.Go to launch forwardHalf so the WaitGroup is managed automatically.
-// The clock is shared by both halves of the tunnel, so the idle timeout is
-// measured across the tunnel as a whole; a disabled clock turns idleCopy into
-// plain io.Copy.
-func forwardHalf(dst net.Conn, src io.Reader, srcConn net.Conn, fromAddr, toAddr net.Addr, clock *tunnelClock) error {
-	slog.Debug("forward start", "from", fromAddr, "to", toAddr)
-	defer slog.Debug("forward done", "from", fromAddr, "to", toAddr)
-	_, err := idleCopy(dst, src, srcConn, clock)
-	if err == nil {
-		err = closeWrite(dst)
+// tunnelReader holds what arrived behind a message head, followed by the rest of
+// its connection.
+type tunnelReader interface {
+	io.Reader
+	Buffered() int
+}
+
+// tunnel is an open CONNECT tunnel between two connections, which it owns.
+type tunnel struct {
+	halves                   [2]tunnelHalf // client to server, server to client
+	clock                    *tunnelClock
+	force                    context.Context
+	target, upstream, reason string
+	cutAt                    time.Time
+	finished                 [2]bool
+	closed                   [2]bool
+	tlsReply                 chan struct{}
+	clientEndSent            atomic.Bool
+}
+
+// tunnelHalf is one direction of a tunnel. It lives in the tunnel and not on a
+// stack, because an open tunnel is mostly idle and there may be thousands.
+type tunnelHalf struct {
+	agreement func(net.Conn) error
+	sent      int64
+	writing   bool
+	dst, src  net.Conn
+	reader    tunnelReader // reads src; nil once it is used up
+}
+
+func newTunnel(client, server net.Conn, clientReader, serverReader tunnelReader, idleTimeout time.Duration) *tunnel {
+	t := &tunnel{clock: newTunnelClock(idleTimeout)}
+	client = trackTunnelActivity(client, t.clock)
+	server = trackTunnelActivity(server, t.clock)
+	t.halves[0] = tunnelHalf{dst: server, src: client, reader: clientReader}
+	t.halves[1] = tunnelHalf{dst: client, src: server, reader: serverReader}
+	return t
+}
+
+// The two copies own their counters. The coordinator owns the close
+// decision, so a copy woken by a cut cannot turn it into a clean FIN.
+type halfResult struct {
+	direction int
+	err       error
+}
+
+func (t *tunnel) run() {
+	if t.force == nil {
+		t.force = context.Background()
 	}
-	logForwardError(err, fromAddr, toAddr)
+	client := t.halves[0].src.RemoteAddr()
+	tick := t.clock.startWatch()
+	defer tick.Stop()
+	done := make(chan halfResult, 2)
+	for i := range t.halves {
+		go t.forward(i, done)
+	}
+	stop := t.force.Done()
+	for !t.finished[0] || !t.finished[1] || !t.closed[0] || !t.closed[1] {
+		select {
+		case result := <-done:
+			t.finished[result.direction] = true
+			t.clock.watchWrite() // no more reads from this half
+			if t.reason == "" {
+				t.ended(result)
+			} else if t.reason == "client_aborted" && result.direction == 1 && result.err == nil && t.tls12() && !t.closed[1] {
+				t.replyTLS12()
+			}
+			if t.reason == "completed" && t.tlsReply != nil && t.finished[0] {
+				// The upload no longer reads the socket or changes its deadline.
+				raw := transportOf(t.halves[0].src)
+				drainClient(t.force, raw, t.cutAt.Add(lingerTimeout))
+				_ = raw.Close()
+				t.closed[0] = true
+			}
+		case <-tick.C:
+			if !t.clock.pollNeeded() {
+				continue
+			}
+			if t.reason == "" {
+				for i := range t.halves {
+					if socketAborted(t.halves[i].src, !t.finished[1-i]) {
+						t.cut(abortReason(i))
+						break
+					}
+				}
+			}
+		case <-stop:
+			stop = nil
+			t.cut("shutdown")
+			if t.reason == "completed" {
+				continue
+			}
+			for i := range t.halves {
+				t.reset(i)
+			}
+		}
+		if t.reason != "" && t.reason != "completed" {
+			t.drain()
+		}
+	}
+	if t.tlsReply != nil {
+		<-t.tlsReply
+	}
+	attrs := []any{"client_addr", client.String(), "target", t.target, "reason", t.reason, "bytes_up", t.halves[0].sent, "bytes_down", t.halves[1].sent}
+	if t.upstream != "" {
+		attrs = append(attrs, "upstream_addr", t.upstream)
+	}
+	slog.Info("tunnel closed", attrs...)
+}
+
+func abortReason(side int) string {
+	if side == 0 {
+		return "client_aborted"
+	}
+	return "remote_aborted"
+}
+
+func (t *tunnel) forward(i int, done chan<- halfResult) {
+	h := &t.halves[i]
+	if debugLogging() {
+		slog.Debug("forward start", "from", h.src.RemoteAddr(), "to", h.dst.RemoteAddr())
+		defer slog.Debug("forward done", "from", h.src.RemoteAddr(), "to", h.dst.RemoteAddr())
+	}
+	err := h.copy(t.clock)
+	// TLS alerts can block behind a full send buffer. Keep the coordinator
+	// free to interrupt them on a reset or at the shutdown deadline.
+	if tc, ok := h.dst.(*upstreamTLSConn); ok && !t.tls12() && err == nil && !t.clock.stopped.Load() {
+		if socketAborted(h.src, !t.clientEndSent.Load()) {
+			// The check can consume the pending error after our FIN.
+			err = syscall.ECONNRESET
+		} else {
+			t.clock.watchWrite()
+			err = tc.CloseWrite()
+			t.clock.writeDone()
+			h.writing = err != nil
+		}
+	}
+	if err != nil {
+		logForwardError(err, h.src.RemoteAddr(), h.dst.RemoteAddr())
+	}
+	done <- halfResult{i, err}
+}
+
+func (t *tunnel) ended(r halfResult) {
+	i := r.direction
+	h := &t.halves[i]
+	// A simultaneous write can consume the reset, leaving an apparent
+	// EOF on this side. Check before passing a normal end to the peer.
+	if socketAborted(h.src, !t.finished[1-i]) {
+		t.cut(abortReason(i))
+		return
+	}
+	if r.err != nil {
+		if socketAborted(h.dst, true) {
+			t.cut(abortReason(1 - i))
+			return
+		}
+		switch {
+		case errors.Is(r.err, errTunnelIdle):
+			t.cut("idle_timeout")
+		case isTimeoutError(r.err):
+			t.cut("write_timeout")
+		case h.writing || errors.Is(r.err, syscall.EPIPE):
+			t.cut(abortReason(1 - i))
+		default:
+			t.cut(abortReason(i))
+		}
+		return
+	}
+	if t.tls12() {
+		if i == 0 {
+			return
+		}
+		t.reason = "completed"
+		t.cutAt = time.Now()
+		t.clock.stopped.Store(true)
+		client := transportOf(h.dst)
+		_ = client.SetReadDeadline(t.cutAt)
+		t.replyTLS12()
+		_ = closeWrite(client)
+		return
+	}
+	if _, tlsDst := h.dst.(*upstreamTLSConn); !tlsDst {
+		if i == 1 {
+			t.clientEndSent.Store(true)
+		}
+		if err := closeWrite(h.dst); err != nil {
+			if isTimeoutError(err) {
+				t.cut("write_timeout")
+			} else {
+				t.cut(abortReason(1 - i))
+			}
+			return
+		}
+	}
+	if t.finished[1-i] {
+		t.reason = "completed"
+		for j := range t.halves {
+			_ = transportOf(t.halves[j].src).Close()
+			t.closed[j] = true
+		}
+	}
+}
+
+func (t *tunnel) tls12() bool {
+	tc, ok := t.halves[1].src.(*upstreamTLSConn)
+	return ok && tc.ConnectionState().Version == tls.VersionTLS12
+}
+
+// Interrupt any pending upload before taking the TLS output lock. After
+// this point the reply owns the upstream socket, bounded by F and D.
+func (t *tunnel) replyTLS12() {
+	tc := t.halves[1].src.(*upstreamTLSConn)
+	t.closed[1] = true
+	t.tlsReply = make(chan struct{})
+	_ = tc.transport.SetWriteDeadline(time.Now())
+	tc.transport.clock.Store(nil)
+	ctx, cancel := context.WithDeadline(t.force, t.cutAt.Add(lingerTimeout))
+	go func() {
+		defer close(t.tlsReply)
+		defer cancel()
+		stop := context.AfterFunc(ctx, func() { _ = tc.transport.Close() })
+		defer stop()
+		_ = tc.CloseWrite()
+		_ = tc.transport.Close()
+	}()
+}
+
+func transportOf(conn net.Conn) net.Conn {
+	if tc, ok := conn.(*upstreamTLSConn); ok {
+		return tc.transport.Conn
+	}
+	if tc, ok := conn.(*tunnelConn); ok {
+		return tc.Conn
+	}
+	return conn
+}
+
+func (t *tunnel) reset(side int) {
+	if t.closed[side] {
+		return
+	}
+	resetConn(transportOf(t.halves[side].src))
+	t.closed[side] = true
+}
+
+func resetConn(conn net.Conn) {
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetLinger(0)
+	}
+	_ = conn.Close()
+}
+
+func (t *tunnel) cut(reason string) {
+	if t.reason != "" {
+		return
+	}
+	t.reason = reason
+	t.clock.stopped.Store(true)
+	t.cutAt = time.Now()
+	for i := range t.halves {
+		if reason == abortReason(i) {
+			t.reset(i)
+			continue
+		}
+		c := transportOf(t.halves[i].src)
+		_ = c.SetReadDeadline(t.cutAt)
+		// An abort allows F to deliver held bytes to the survivor.
+		// At T a blocked write has already tried. Only acknowledgements
+		// of bytes accepted before the cut may still be pending.
+		until := t.cutAt
+		if reason == abortReason(1-i) {
+			until = until.Add(lingerTimeout)
+		}
+		_ = c.SetWriteDeadline(until)
+	}
+}
+
+// A reset discards unacknowledged bytes. Wait for each destination
+// separately and give a blocked survivor at most F to take held bytes.
+func (t *tunnel) drain() {
+	for i := range t.halves {
+		if t.closed[i] {
+			continue
+		}
+		c := transportOf(t.halves[i].src)
+		if time.Since(t.cutAt) >= lingerTimeout || t.finished[1-i] && acknowledged(c) {
+			t.reset(i)
+			continue
+		}
+		_ = c.SetReadDeadline(t.cutAt)
+	}
+}
+
+func (h *tunnelHalf) copy(clock *tunnelClock) error {
+	if h.agreement != nil {
+		clock.watchWrite()
+		err := h.agreement(h.dst)
+		clock.writeDone()
+		h.agreement = nil
+		if err != nil {
+			h.writing = true
+			return err
+		}
+	}
+	sockets := newSocketCopier(h.dst, h.src, clock)
+	if sockets == nil {
+		n, err := h.idleCopy(clock)
+		h.sent = n
+		return err
+	}
+	if err := h.drainReader(clock); err != nil {
+		return err
+	}
+	err := sockets.copy()
+	h.sent += sockets.sent
+	h.writing = sockets.writing
 	return err
 }
 
-// forwardTunnel copies both directions, preserving half-close on normal EOF
-// and closing both connections if either copy fails. Reuse the existing
-// readers so payload buffered while reading HTTP headers is preserved.
-func forwardTunnel(conn, peerConn net.Conn, reqReader, peerReader *bufio.Reader, idleTimeout time.Duration) {
-	clock := newTunnelClock(idleTimeout)
-	conn = trackTunnelActivity(conn, clock)
-	peerConn = trackTunnelActivity(peerConn, clock)
-	forward := func(dst net.Conn, src *bufio.Reader, srcConn net.Conn) {
-		if err := forwardHalf(dst, src, srcConn, srcConn.RemoteAddr(), dst.RemoteAddr(), clock); err != nil {
-			for _, c := range []net.Conn{conn, peerConn} {
-				if tc, ok := c.(*upstreamTLSConn); ok {
-					_ = tc.transport.Close()
-				}
-				_ = c.Close()
-			}
+// drainReader writes the bytes that the reader holds, and drops it.
+func (h *tunnelHalf) drainReader(clock *tunnelClock) error {
+	reader := h.reader
+	h.reader = nil
+	if reader.Buffered() == 0 {
+		return nil
+	}
+	bufp := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufp)
+	for reader.Buffered() > 0 {
+		n, err := reader.Read((*bufp)[:min(len(*bufp), reader.Buffered())])
+		if err != nil {
+			return err
+		}
+		nw, err := (watchedWriter{h.dst, clock}).Write((*bufp)[:n])
+		h.sent += int64(nw)
+		if err != nil {
+			h.writing = true
+			return err
 		}
 	}
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		forward(peerConn, reqReader, conn)
-	})
-	wg.Go(func() {
-		forward(conn, peerReader, peerConn)
-	})
-	wg.Wait()
+	return nil
 }
 
-// handleConnectTunnel manages the CONNECT tunnel lifecycle per RFC 9110 §9.3.6.
-// It reads the upstream response before forwarding any client payload (D6),
-// relays the response to the client (D7), and then starts bidirectional
-// forwarding only after a 2xx is confirmed.
-func handleConnectTunnel(conn, proxyConn net.Conn, reqReader *bufio.Reader, req *http.Request, pseudonym, clientAddr string, idleTimeout time.Duration) {
-	upstreamReader := newResponseReader(proxyConn)
-	resp, clientErr, err := readThroughInterim(conn, req, func() (*http.Response, error) { //nolint:bodyclose // S3: resp.Body is the raw tunnel stream; closing it would shut down the TCP connection we forward below.
-		return readUpstreamResponse(upstreamReader, req, pseudonym)
-	})
-	if clientErr != nil {
-		logForwardError(clientErr, proxyConn.RemoteAddr(), conn.RemoteAddr())
-		return
-	}
-	if err != nil {
-		handleUpstreamResponseError(conn, proxyConn, err, clientAddr)
-		return
-	}
-
-	// D7 (RFC 9110 §9.3.6): relay the upstream's actual response to the
-	// client. We never synthesise our own 2xx here.
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// Upstream rejected the CONNECT — forward the full response
-		// including any rejection body (e.g. HTML error page).
-		// Non-2xx is terminal, so Content-Length/Connection are fine.
-		// Connection is cleaned up by deferred conn.Close() in
-		// handleClient (D5).
-		if err := relayResponse(conn, resp); err != nil {
-			logForwardError(err, proxyConn.RemoteAddr(), conn.RemoteAddr())
-		}
-		slog.Debug("upstream rejected CONNECT", "status", resp.StatusCode, "client_addr", clientAddr)
-		return
-	}
-
-	// For 2xx CONNECT responses, write a raw status line instead of using
-	// resp.Write, which emits Content-Length: 0 and Connection: close —
-	// headers that cause Bun/undici clients to close the connection before
-	// the TLS handshake through the tunnel can begin.
-	if err := writeConnectOK(conn, resp); err != nil {
-		logForwardError(err, proxyConn.RemoteAddr(), conn.RemoteAddr())
-		return
-	}
-
-	slog.Debug("CONNECT tunnel established", "client_addr", clientAddr, "upstream_addr", proxyConn.RemoteAddr())
-	forwardTunnel(conn, proxyConn, reqReader, upstreamReader.Reader, idleTimeout)
+// forwardTunnel runs a tunnel between the two connections.
+func forwardTunnel(conn, peerConn net.Conn, reqReader, peerReader tunnelReader, idleTimeout time.Duration) {
+	newTunnel(conn, peerConn, reqReader, peerReader, idleTimeout).run()
 }
