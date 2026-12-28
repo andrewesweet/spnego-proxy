@@ -3,11 +3,15 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"io"
 	"net"
+	"net/http"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -121,6 +125,75 @@ func TestSetupContextLimitIsExact(t *testing.T) {
 			t.Errorf("settled after the limit, Err is %v", ctx.Err())
 		}
 		ctx.end()
+	}
+}
+
+// TestSetupWatchWakesForAnEarlierLimit does the same with a controlled clock. The
+// watch has just gone to sleep when a setup with a limit before its next look
+// arrives, and it must be up at that limit and not later.
+func TestSetupWatchWakesForAnEarlierLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := &setupWatch{wake: make(chan struct{}, 1)}
+		_, conn := net.Pipe()
+		add := func(limit time.Duration) (*setupContext, <-chan time.Time) {
+			c := &setupContext{parent: context.Background(), client: conn, deadline: time.Now().Add(limit)}
+			ended := make(chan time.Time, 1)
+			c.AfterFunc(func() { ended <- time.Now() })
+			w.add(c)
+			return c, ended
+		}
+		long, _ := add(time.Minute)
+		synctest.Wait() // the watch sleeps for setupLookInterval
+		time.Sleep(time.Millisecond)
+		short, ended := add(7 * time.Millisecond)
+		if late := (<-ended).Sub(short.deadline); late != 0 {
+			t.Errorf("the setup ended %v after its limit", late)
+		}
+		if err := long.Err(); err != nil {
+			t.Errorf("the other setup ended with %v", err)
+		}
+		w.remove(short)
+		w.remove(long)
+		time.Sleep(setupLookInterval)
+	})
+}
+
+// TestNoTunnelAfterTheSetupLimit has a server that agrees only when the limit is
+// over. It sees the request after the setup has begun, so its own wait is enough
+// for that. Another setup keeps the watch asleep.
+func TestNoTunnelAfterTheSetupLimit(t *testing.T) {
+	const limit = 5 * time.Millisecond
+	_, other := newTunnelTestTCPPair(t)
+	first := newSetupContext(context.Background(), other, time.Minute)
+	defer first.end()
+	upstream := startRawTCPServer(t, func(conn net.Conn) {
+		if _, err := http.ReadRequest(bufio.NewReader(conn)); err == nil {
+			time.Sleep(limit)
+			_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\n")
+			_, _ = io.Copy(io.Discard, conn)
+		}
+	})
+	cfg := defaultTestConfig(upstream.Addr(), &stubTokenProvider{token: "test-token"})
+	cfg.TunnelSetupTimeout = limit
+	addr, _, _ := startServeForTest(t, cfg, time.Second)
+	for i := range 20 {
+		fields := ""
+		if i%2 == 1 {
+			fields = "Connection: x-general\r\n" // not for the fast path
+		}
+		client := dialRawClient(t, addr)
+		if _, err := io.WriteString(client, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n"+fields+"\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(client), &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusGatewayTimeout {
+			t.Errorf("round %d: status %d after the limit", i, resp.StatusCode)
+		}
+		_ = client.Close()
 	}
 }
 
