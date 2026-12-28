@@ -16,6 +16,7 @@ use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Registry, Token};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{Notify, OwnedSemaphorePermit};
+use tokio::task::yield_now;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -187,10 +188,19 @@ impl Lot {
 
     /// Runs a tunnel on this thread until it ends, or for as long as the process may wait for it.
     pub fn run(self: Arc<Self>, tunnel: Box<Tunnel>, taken: Taken) {
+        self.spawn(tunnel, taken, false);
+    }
+
+    fn spawn(self: Arc<Self>, tunnel: Box<Tunnel>, taken: Taken, rested: bool) {
         let sessions = self.sessions.clone();
         sessions.spawn(async move {
             let mut rest = self.table().map(|_| QUIET);
             let (mut tunnel, mut taken) = (tunnel, taken);
+            if rested {
+                // tokio looks at the sockets before it goes on here. Otherwise a byte that came
+                // just before the idle limit ended would be seen too late to count.
+                yield_now().await;
+            }
             while let Some(Some(quiet)) = until_cut(&self.force, pin!(tunnel.run(rest))).await {
                 let Some(table) = self.table() else { return };
                 let Err(back) = table.add(quiet, taken, self.sessions.token()) else {
@@ -286,7 +296,7 @@ impl Lot {
             let _ = table.registry.deregister(&mut SourceFd(&fd));
         }
         if let Ok(tunnel) = entry.tunnel.wake() {
-            Arc::clone(self).run(tunnel, entry.taken);
+            Arc::clone(self).spawn(tunnel, entry.taken, true);
         }
     }
 }
@@ -382,6 +392,53 @@ mod tests {
         f.client.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, b"bye");
         f.is_over().await;
+    }
+
+    /// Both ends arrive while it rests.
+    #[tokio::test]
+    async fn two_ends_at_rest_finish_the_tunnel() {
+        let mut f = Fixture::new(None).await;
+        f.comes_to_rest().await;
+        let (client, server) = (f.client.shutdown().await, f.server.shutdown().await);
+        (client.unwrap(), server.unwrap());
+        for socket in [&mut f.client, &mut f.server] {
+            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+        }
+        f.is_over().await;
+    }
+
+    /// TUNNEL-16: an end is not progress, so it sets no clock back.
+    #[tokio::test]
+    async fn an_end_at_rest_does_not_move_the_idle_limit() {
+        let idle = QUIET * 3;
+        let begin = Instant::now();
+        let mut f = Fixture::new(Some(idle)).await;
+        f.comes_to_rest().await;
+        tokio::time::sleep_until(begin + QUIET * 2).await;
+        f.client.shutdown().await.unwrap();
+        assert_eq!(f.server.read(&mut [0]).await.unwrap(), 0);
+        assert!(!f.rests());
+        let error = f.client.read(&mut [0]).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        let took = begin.elapsed();
+        assert!(took >= idle && took < idle + QUIET, "{took:?}");
+        f.is_over().await;
+    }
+
+    /// The byte is there before the limit ends, but this thread looks only afterwards.
+    #[tokio::test]
+    async fn a_byte_before_the_idle_limit_counts_although_it_is_seen_late() {
+        let idle = QUIET * 2;
+        let begin = Instant::now();
+        let mut f = Fixture::new(Some(idle)).await;
+        f.comes_to_rest().await;
+        f.client.write_all(b"x").await.unwrap();
+        std::thread::sleep(begin + idle + QUIET / 5 - Instant::now());
+        let mut got = [0; 2];
+        f.server.read_exact(&mut got[..1]).await.unwrap();
+        f.server.write_all(b"y").await.unwrap();
+        f.client.read_exact(&mut got[1..]).await.unwrap();
+        assert_eq!(&got, b"xy");
     }
 
     #[tokio::test]
