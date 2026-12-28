@@ -6,9 +6,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/signal"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -41,6 +43,16 @@ func fakeProxyMain(args []string) {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fake proxy:", err)
 		os.Exit(2)
+	}
+	if file := os.Getenv("LAB_FAKE_PROFILE"); file != "" {
+		stop := make(chan os.Signal, 1)
+		signal.Notify(stop, syscall.SIGTERM)
+		go func() {
+			<-stop
+			time.Sleep(100 * time.Millisecond)
+			_ = os.WriteFile(file, []byte("profile"), 0o600)
+			os.Exit(0)
+		}()
 	}
 	var seq atomic.Uint64
 	for {

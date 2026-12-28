@@ -52,7 +52,8 @@ core, so no result here is a statement about cores.
 | 1 vCPU | 0 | 2 | 4-7 | 8-11 |
 | 2 vCPU | 0, 2 | 1, 3 | 4-7 | 8-11 |
 
-S4 is the exception. Its upstream has 4-5 and its generator 6-11.
+S4 is the exception. Its upstream has 4-5 and its generator 6-11. A machine with fewer CPUs gets
+shorter lists, see [the README](../../../lab/README.md#cpus).
 
 Half the blocks use mask A, half mask B. A 4-vCPU budget would make the generator and the
 proxy share vCPUs, so it is not measured. Official runs need mains power, a fixed Windows

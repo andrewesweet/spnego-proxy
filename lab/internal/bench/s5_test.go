@@ -22,7 +22,11 @@ func TestS5ActiveReadingCatchesPayloadAllocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	up, err := startUpstreamd(context.Background(), upstreamd, upstreamCPUs())
+	cpus, err := findHelperCPUs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	up, err := startUpstreamd(context.Background(), upstreamd, cpus.upstream)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,6 +37,7 @@ func TestS5ActiveReadingCatchesPayloadAllocation(t *testing.T) {
 	}
 	r := &runner{
 		kdc:          &env.KDC{},
+		cpus:         cpus,
 		up:           up,
 		loadgenBin:   loadgen,
 		upstreamdBin: upstreamd,
