@@ -108,6 +108,7 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 	go func() {
 		defer close(acceptDone)
 		var backoff acceptBackoff
+		done := wg.Done // each mention of the method makes a new function value
 		for {
 			if !waiting.acquire(ctx) {
 				return
@@ -142,7 +143,7 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 			taken := time.Now()
 			if client != nil && slots.acquireNow() {
 				wg.Add(1)
-				if client.join(ctx, &cfg, slots, wg.Done) {
+				if client.join(ctx, &cfg, slots, done) {
 					waiting.release()
 					continue
 				}
@@ -172,8 +173,8 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 				wg.Add(1)
 				tunnelMemory.changed()
 				t.place = slots
-				if !t.joinLoop(wg.Done) {
-					go t.serveAlone(wg.Done)
+				if !t.joinLoop(done) {
+					go t.serveAlone(done)
 				}
 			})
 		}

@@ -50,32 +50,55 @@ type tunnelLoop struct {
 // loopTunnel is what the loop keeps for a tunnel.
 type loopTunnel struct {
 	slot       int32
-	fds        [2]int // client, server
-	done       func()
-	list       *idleList
-	prev, next *tunnel // in list
+	fds        [2]int32 // client, server
 	watched    bool
 	left       bool
+	done       func()
+	list       *idleList
+	prev, next *tunnel    // in list
 	setup      *loopSetup // nil once the tunnel is open
 }
 
 // loopHalf is what the loop keeps for one direction.
 type loopHalf struct {
-	held      []byte  // read and not written yet
-	buf       *[]byte // holds held, if it came from copyBufPool
-	uncounted int     // bytes at the start of held that are not tunnel data
-	pipe      splicePipe
-	piped     int // bytes in pipe
-
+	*transfer               // nil if the direction holds nothing
 	readable, writable bool // the last call did not say otherwise
 	ending             bool // a short read does not mean that nothing is left
 	wantsRoom          bool // epoll reports room at the destination
 	bulk, noPipe       bool // the last read filled the buffer; splicing failed
 	blocked            bool // the destination took nothing; counted in watches
-	blockedUntil       time.Time
+	writing            bool // the direction ended because of its destination
 }
 
-func (h *loopHalf) holds() bool { return len(h.held) > 0 || h.piped > 0 }
+// transfer is what a direction has read and not written yet, in memory or in a
+// pipe. Most open tunnels are idle, so it exists only as long as that lasts.
+type transfer struct {
+	held         []byte
+	buf          *[]byte // holds held, if it came from copyBufPool
+	uncounted    int     // bytes at the start of held that are not tunnel data
+	pipe         splicePipe
+	piped        int       // bytes in pipe
+	blockedUntil time.Time // or zero if there is no limit
+}
+
+var transferPool = sync.Pool{New: func() any { return new(transfer) }}
+
+func (h *loopHalf) holds() bool { return h.transfer != nil }
+
+// hold has the direction hold p, of which the first bytes are not tunnel data.
+func (h *loopHalf) hold(p []byte, uncounted int) {
+	if len(p) > 0 {
+		h.transfer = transferPool.Get().(*transfer)
+		h.held, h.uncounted = p, uncounted
+	}
+}
+
+// moved ends a transfer whose bytes are gone.
+func (h *loopHalf) moved() {
+	*h.transfer = transfer{}
+	transferPool.Put(h.transfer)
+	h.transfer = nil
+}
 
 // idleList holds the tunnels with one idle timeout, the longest silent first.
 type idleList struct {
@@ -197,7 +220,7 @@ func (t *tunnel) joinLoop(done func()) bool {
 }
 
 func (l *tunnelLoop) join(t *tunnel, client, server *loopSocket, done func()) bool {
-	fds := [2]int{client.fd, server.fd}
+	fds := [2]int32{client.number(), server.number()}
 	// The loop looks up each event under this lock, so it cannot touch the
 	// tunnel before it is complete.
 	l.mu.Lock()
@@ -206,7 +229,7 @@ func (l *tunnelLoop) join(t *tunnel, client, server *loopSocket, done func()) bo
 	for side := range fds {
 		if err := l.control(syscall.EPOLL_CTL_ADD, t, side, epollIn); err != nil {
 			if side == 1 {
-				_ = syscall.EpollCtl(l.ep, syscall.EPOLL_CTL_DEL, fds[0], nil)
+				_ = syscall.EpollCtl(l.ep, syscall.EPOLL_CTL_DEL, client.fd, nil)
 			}
 			l.freeSlot(t)
 			return false
@@ -220,16 +243,15 @@ func (l *tunnelLoop) join(t *tunnel, client, server *loopSocket, done func()) bo
 		if debugLogging() {
 			slog.Debug("forward start", "from", h.src.RemoteAddr(), "to", h.dst.RemoteAddr())
 		}
-		h.held = append(h.agreement, takeBuffered(h.reader)...)
-		h.uncounted = len(h.agreement)
+		h.hold(append(h.agreement, takeBuffered(h.reader)...), len(h.agreement))
 		if r, ok := h.reader.(*headReader); ok {
 			r.release()
 		}
-		h.agreement, h.reader = nil, nil
+		h.halfStart = nil
 		h.writable = true
 		// Most often the socket takes all of it now, and the loop has nothing
 		// to do. It meets an error again.
-		if len(h.held) > 0 {
+		if h.holds() {
 			if n, errno := socketWrite(uintptr(fds[1-i]), h.held); errno == 0 {
 				h.wrote(n)
 				t.clock.touch()
@@ -312,7 +334,7 @@ func (l *tunnelLoop) force(ctx context.Context) {
 func (l *tunnelLoop) control(op int, t *tunnel, side int, events uint32) error {
 	// Only the loop reads these two fields, so they can hold any number.
 	ev := syscall.EpollEvent{Events: events | epollEdge, Fd: t.loop.slot, Pad: int32(side)} //nolint:gosec // 0 or 1
-	return os.NewSyscallError("epoll_ctl", syscall.EpollCtl(l.ep, op, t.loop.fds[side], &ev))
+	return os.NewSyscallError("epoll_ctl", syscall.EpollCtl(l.ep, op, int(t.loop.fds[side]), &ev))
 }
 
 // run serves until the end of the process.
@@ -707,7 +729,7 @@ func (l *tunnelLoop) finish(t *tunnel, i int, err error) {
 func (l *tunnelLoop) read(t *tunnel, i int) (int, syscall.Errno) {
 	h, fd := &t.halves[i], t.loop.fds[i]
 	if h.bulk {
-		if n, errno, ok := h.fill(fd); ok {
+		if n, errno, ok := h.fill(int(fd)); ok {
 			return n, errno
 		}
 		h.bulk, h.noPipe = false, true
@@ -723,7 +745,8 @@ func (l *tunnelLoop) read(t *tunnel, i int) (int, syscall.Errno) {
 	case errno != 0 || n == 0:
 		return 0, errno
 	}
-	h.buf, h.held, l.buf = l.buf, (*l.buf)[:n], nil
+	h.hold((*l.buf)[:n], 0)
+	h.buf, l.buf = l.buf, nil
 	h.bulk = n == len(*h.buf) && !h.noPipe
 	// What arrives after a read that emptied the socket is a new event.
 	h.readable = n == len(*h.buf) || h.ending
@@ -739,6 +762,7 @@ func (h *loopHalf) fill(fd int) (int, syscall.Errno, bool) {
 	}
 	n, errno := rawSplice(fd, pipe.w, splicePipeSize)
 	if errno == 0 && n > 0 {
+		h.transfer = transferPool.Get().(*transfer)
 		h.pipe, h.piped = pipe, n
 		h.bulk = n >= spliceWorthwhile
 		return n, 0, true
@@ -762,7 +786,7 @@ func (l *tunnelLoop) write(t *tunnel, i int) syscall.Errno {
 	var n int
 	var errno syscall.Errno
 	if h.piped > 0 {
-		n, errno = rawSplice(h.pipe.r, fd, h.piped)
+		n, errno = rawSplice(h.pipe.r, int(fd), h.piped)
 	} else {
 		n, errno = socketWrite(uintptr(fd), h.held)
 	}
@@ -801,6 +825,7 @@ func (h *tunnelHalf) wrote(n int) {
 		h.sent += int64(n)
 		if h.piped -= n; h.piped == 0 {
 			putSplicePipe(h.pipe)
+			h.moved()
 		}
 		return
 	}
@@ -814,22 +839,23 @@ func (h *tunnelHalf) wrote(n int) {
 
 func (h *loopHalf) unblock(clock *tunnelClock) {
 	if h.blocked {
-		h.blocked, h.blockedUntil = false, time.Time{}
+		h.blocked = false
 		clock.writeDone()
 	}
 }
 
 // drop gives up what is held.
 func (h *loopHalf) drop() {
-	h.held = nil
+	if h.transfer == nil {
+		return
+	}
 	if h.buf != nil {
 		copyBufPool.Put(h.buf)
-		h.buf = nil
 	}
 	if h.piped > 0 {
 		h.pipe.close() // it still has the bytes
-		h.piped = 0
 	}
+	h.moved()
 }
 
 // rawSplice does not tell Go's scheduler either, see socketRead. That would hand

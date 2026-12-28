@@ -22,6 +22,9 @@ type loopSocket struct {
 	remote netip.AddrPort
 }
 
+// number returns the descriptor in the size that it has in C.
+func (s *loopSocket) number() int32 { return int32(s.fd) } //nolint:gosec // see above
+
 // takeSocket returns another descriptor for the socket of conn. The connection
 // lasts until both are closed, so the caller can close conn.
 func takeSocket(conn *net.TCPConn) (*loopSocket, error) {

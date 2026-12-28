@@ -10,7 +10,7 @@ import (
 // The event loop exists on Linux only. Elsewhere goroutines carry each tunnel.
 type (
 	loopTunnel struct{}
-	loopHalf   struct{}
+	loopHalf   struct{ writing bool }
 )
 
 func (*tunnel) joinLoop(func()) bool { return false }

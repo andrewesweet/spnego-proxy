@@ -75,7 +75,7 @@ func (l *tunnelLoop) joinClient(ctx context.Context, client *loopSocket, cfg *Co
 	t.halves[0].src, t.halves[1].dst = client, client
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	t.loop = loopTunnel{slot: l.takeSlot(t), fds: [2]int{client.fd, -1}, done: done, setup: u}
+	t.loop = loopTunnel{slot: l.takeSlot(t), fds: [2]int32{client.number(), -1}, done: done, setup: u}
 	// Once the loop has seen the socket, it owns t. It waits for mu.
 	if l.control(syscall.EPOLL_CTL_ADD, t, 0, epollIn) != nil {
 		l.freeSlot(t)
@@ -160,7 +160,7 @@ func (l *tunnelLoop) beginSetup(t *tunnel) bool {
 		u.limit = u.start.Add(limit)
 	}
 	t.target, t.upstream = connectTarget(*u.fast.out), u.cfg.Upstream
-	t.halves[1].src, t.halves[0].dst, t.loop.fds[1] = socket, socket, socket.fd
+	t.halves[1].src, t.halves[0].dst, t.loop.fds[1] = socket, socket, socket.number()
 	u.dial(upstream)
 	events := uint32(epollIn)
 	if !u.sent {
@@ -302,8 +302,8 @@ func (l *tunnelLoop) openTunnel(t *tunnel, reply, early []byte) {
 	tunnelMemory.changed()
 	t.clock = newTunnelClock(u.cfg.IdleTimeout)
 	up, down := &t.halves[0], &t.halves[1]
-	up.held = u.early
-	down.held, down.uncounted = append(reply, early...), len(reply)
+	up.hold(u.early, 0)
+	down.hold(append(reply, early...), len(reply))
 	up.writable, down.writable = true, true
 	if timeout := t.clock.timeout; timeout > 0 {
 		t.loop.list = l.idleListFor(timeout)
