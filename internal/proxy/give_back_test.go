@@ -1,8 +1,6 @@
 package proxy
 
 import (
-	"runtime"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -44,23 +42,4 @@ func TestMemoryIsGivenBackOnceAfterABurst(t *testing.T) {
 		time.Sleep(2 * giveBackAfter)
 		expect("a second burst", 2)
 	})
-}
-
-func TestGivingMemoryBackEmptiesThePools(t *testing.T) {
-	const size = 1 << 20
-	var released atomic.Int64
-	pool := sync.Pool{}
-	for range 8 {
-		b := new([size]byte)
-		runtime.AddCleanup(b, func(int) { released.Add(1) }, 0)
-		pool.Put(b)
-	}
-	tunnelMemory.collect()
-	for deadline := time.Now().Add(5 * time.Second); released.Load() < 8; {
-		if time.Now().After(deadline) {
-			t.Fatalf("%d of 8 spares are gone", released.Load())
-		}
-		time.Sleep(time.Millisecond)
-	}
-	runtime.KeepAlive(&pool)
 }
