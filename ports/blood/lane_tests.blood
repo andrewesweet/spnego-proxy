@@ -921,6 +921,21 @@ fn Rig.exchange_with(mut r: Rig, mut far: Wire)
     }
 }
 
+test "a spare buffer takes a whole read without growing" {
+    let p = Spares { held: [] }
+    for grown in [100u64, HEAD_READ, READ_SIZE] {
+        let b = std.bytes.Bytes.with_capacity(grown)
+        p.take_back(mut b)
+        assert b.cap() == 0
+        let next = std.bytes.Bytes.new()
+        p.lend(mut next)
+        assert next.is_empty() && next.cap() >= READ_SIZE
+        next.push_byte('x')
+        p.take_back(mut next)
+        assert next.len() == 1 && p.held.is_empty()
+    }
+}
+
 /// Whether a connection waits at this listener.
 fn has_guest(door: Wire) -> bool needs { std.sys.Net } {
     let f = std.os.from_raw(door.fd)
