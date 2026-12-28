@@ -848,3 +848,44 @@ The reference is `919381f`, the program of round two.
 - **The limit of a tunnel setup with a controlled clock.** Two setups share the timers of one thread. The
   second begins later and has the earlier limit. Each gets 504 if the 200 arrives together with its limit, and the
   tunnel if the 200 arrives 1 ms earlier.
+
+### Installing clang
+
+The contestants' machines got clang 20 in this round. The build of this port calls `cc`, which is GCC 13. A build
+from an empty target folder after the installation has the same `.text`, `.rodata`, `.data.rel.ro` and `.eh_frame`
+as one from before it.
+
+### What the profile of the reference said this time
+
+- **S1max.** 21,200 user instructions for each request. Heads take about a quarter: one pass finds the end, one
+  counts lines, httparse reads twice, one notes the fields. Timers, the wait for shutdown and the two-way
+  exchange take about as much, for requests that mostly have no body.
+- **S5.** An open tunnel has 2.5 KiB of heap in nine pieces. The largest is its task with 1,152 bytes, which has
+  room for steps that a tunnel never takes again.
+- **S3.** The first 32 KiB of each body were copied, and left in three writes, before splicing began.
+
+### Answers to the shared ideas of round two
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| Direct system calls that cannot block (Go) | had it | tokio calls `recv` and `send` itself, 2.0 of each for a request |
+| Everything on the main thread (Rust) | had it | round two |
+| Profile-guided build (Blood) | open | |
+| Fewer passes over a head (Blood) | adopted | idea 3 |
+| Heads without the formatter, fields as bits (Rust) | had it | round two |
+| Plain heads with fewer steps (Go) | had it | lines that follow each other go out in one copy since round one |
+| Pipes of 256 and 512 KiB (Rust, Blood) | had it | round two |
+| Pipes of 1 MiB (Go) | open | |
+| 16 KiB with the first read (Blood) | had it | every read of a head or a body asks for 16 KiB |
+| All open tunnels in one event loop (Go) | had it | a tunnel is one task of its thread's loop |
+| Only the descriptors of an open tunnel (Go) | not practical | tokio keeps 256 bytes for each socket that it watches |
+| Return the memory of a burst (Go) | open | |
+| State only while a step runs (Rust, Blood) | had it, extended | idea 4 |
+| Tunnel setup with fewer allocations and inherited options (Go) | had it, tried | options on the listener gained nothing in round two |
+| Tokens from fixed parts, made in the event loop (Rust, Blood) | had it | round two |
+| Accept on a worker (Rust) | had it | round two |
+| `accept4`, and a first read right after it (Blood) | had it, not tried | tokio uses `accept4`. The read gained nothing for Blood |
+| Random bytes from the kernel (Rust) | had it | round two |
+| The loop with the fewest connections (Blood) | adopted | part of idea 1 |
+| A runtime for each thread (Rust, open since round one) | adopted | idea 1 |
+| No separate ACK for a new connection (`TCP_QUICKACK`) | open | |
