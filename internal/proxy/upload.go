@@ -170,8 +170,10 @@ func (u *upload) stop() error {
 func (u *upload) abandon() { _ = transportOf(u.server.Conn).Close() }
 
 // endRequest tells the server that the rest of a stopped upload will not come. It
-// may read to the end of the request before it sends the rest of its answer. The
-// answer does not wait for this, because a TLS alert may find no room for seconds.
+// may read to the end of the request before it sends the rest of its answer. But
+// many servers drop that rest at the end of the request, so this has to wait for a
+// pause in the answer. It does not hold up the reading, because a TLS alert may
+// find no room for seconds.
 func (u *upload) endRequest() {
 	conn := u.server.Conn
 	go func() {
@@ -213,7 +215,7 @@ func (u *upload) settle(resp *http.Response, readErr error) error {
 	err := u.stop()
 	if resp != nil {
 		if err != nil {
-			u.endRequest()
+			u.server.onPause = u.endRequest
 		}
 		// Never reuse an incomplete request stream. A server that refused an
 		// expectation (RFC 9110 §10.1.1) may not know that the body came after

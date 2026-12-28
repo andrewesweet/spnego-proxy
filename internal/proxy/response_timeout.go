@@ -14,6 +14,11 @@ import (
 // taken for a tunnel's idle timeout or an ordinary close.
 var errResponseTimeout = errors.New("timed out waiting for the response")
 
+// answerPause is how long an answer may pause before a stopped request ends. A
+// server may wait for that end, but many drop the rest of their answer when they
+// see it. Half of a shorter -response-timeout leaves the server time to go on.
+const answerPause = 5 * time.Second
+
 // responseConn is a connection to the upstream proxy or to a direct target. It
 // limits how long a read waits for the next bytes of a response. The limit
 // covers only the time spent in Read, so an idle connection, a slow client and
@@ -32,6 +37,10 @@ type responseConn struct {
 	// beforeWait, if not nil, runs before each read of the socket. Like
 	// expired, it belongs to the reading goroutine.
 	beforeWait func() error
+
+	// onPause, if not nil, runs once when a read has waited for the pause of
+	// answerPause. It also belongs to the reading goroutine.
+	onPause func()
 
 	bodyExpected atomic.Bool               // the client may send the body
 	bodyBegun    atomic.Bool               // the first bytes of the body have arrived
@@ -52,7 +61,7 @@ func (c *responseConn) Read(b []byte) (int, error) {
 			return 0, err
 		}
 	}
-	if c.timeout <= 0 {
+	if c.timeout <= 0 && c.onPause == nil {
 		return c.Conn.Read(b)
 	}
 	start := time.Now()
@@ -60,10 +69,23 @@ func (c *responseConn) Read(b []byte) (int, error) {
 		start, c.asked = c.asked, time.Time{} // sendIfSilent has waited since then
 	}
 	for {
-		deadline := c.waitingSince(start).Add(c.timeout)
-		if !time.Now().Before(deadline) {
-			c.expired = true
-			return 0, errResponseTimeout
+		var deadline time.Time
+		since := c.waitingSince(start)
+		if c.timeout > 0 {
+			deadline = since.Add(c.timeout)
+			if !time.Now().Before(deadline) {
+				c.expired = true
+				return 0, errResponseTimeout
+			}
+		}
+		if c.onPause != nil {
+			pause := since.Add(c.pause())
+			if time.Now().Before(pause) {
+				deadline = pause
+			} else {
+				c.onPause()
+				c.onPause = nil
+			}
 		}
 		_ = c.SetReadDeadline(deadline)
 		// Checked after arming the deadline: abortRead sets the flag first, so
@@ -76,6 +98,13 @@ func (c *responseConn) Read(b []byte) (int, error) {
 			return n, err
 		}
 	}
+}
+
+func (c *responseConn) pause() time.Duration {
+	if c.timeout > 0 {
+		return min(answerPause, c.timeout/2)
+	}
+	return answerPause
 }
 
 // sendIfSilent is directConn.sendIfSilent under the limit for a read. The first

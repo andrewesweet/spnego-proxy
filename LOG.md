@@ -405,7 +405,13 @@ its end before it sent the rest. The proxy had stopped the upload and did not
 tell the server. So all sides waited until `-response-timeout`. The new test
 failed on all five routes, with a silent and with a busy client.
 
-The proxy now ends its side of the server connection when it stops an upload.
-With TLS that is an alert, or only the end of the transport if the stop cut off
-a record. An alert can wait five seconds for room, so the answer does not wait
-for it. Code 21 lines added, tests 75, about 10 active minutes.
+The first repair ended the request at once and was withdrawn. Many servers drop
+the rest of their answer then. Now the proxy ends its side only when the answer
+has paused for five seconds, or for half of a shorter `-response-timeout`. Each
+part that arrives starts the pause again. A second test sends the answer in
+parts and fails on the first repair.
+
+With TLS the end is an alert, or only the end of the transport if the stop cut
+off a record. An alert can wait five seconds for room, so the reading does not
+wait for it. Code 57 lines added and 5 removed, tests 124 added, about 20 active
+minutes.

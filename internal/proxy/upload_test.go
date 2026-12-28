@@ -131,48 +131,97 @@ func TestUploadStopsAtAnEarlyError(t *testing.T) {
 	})
 }
 
+// forEachRefusedUpload runs answer on a server that refuses an upload, and checks
+// that the client gets the whole refusal in the given time. The client falls
+// silent after 8 KiB or sends without a pause. With a response timeout of 2 s
+// the pause that ends the request is 1 s.
+func forEachRefusedUpload(t *testing.T, answer func(t *testing.T, conn net.Conn, br *bufio.Reader, pause time.Duration), limit func(pause time.Duration) time.Duration) {
+	const size = 16 << 20
+	for _, timeout := range []time.Duration{0, 2 * time.Second} {
+		pause := answerPause
+		if timeout > 0 {
+			pause = timeout / 2
+		}
+		for _, stalls := range []bool{true, false} {
+			t.Run(fmt.Sprintf("timeout=%v/stalls=%t", timeout, stalls), func(t *testing.T) {
+				serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
+					if !stalls {
+						time.Sleep(500 * time.Millisecond) // the proxy's writer blocks by then
+					}
+					answer(t, conn, br, pause)
+					return false
+				}
+				forEachUpload(t, timeout, serve, func(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
+					t.Parallel()
+					writePostHead(t, client, host, size)
+					start, sent := time.Now(), make(chan struct{})
+					go func() {
+						defer close(sent)
+						if stalls {
+							_, _ = client.Write(make([]byte, 8<<10))
+						} else {
+							_, _ = client.Write(make([]byte, size))
+						}
+					}()
+					_ = client.SetReadDeadline(start.Add(limit(pause)))
+					resp, err := http.ReadResponse(br, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = resp.Body.Close() }()
+					if body, err := io.ReadAll(resp.Body); resp.StatusCode != 413 || string(body) != "refused" || err != nil {
+						t.Errorf("after %v: status %d, body %q, %v", time.Since(start), resp.StatusCode, body, err)
+					}
+					_ = client.Close()
+					<-sent
+				})
+			})
+		}
+	}
+}
+
+const refusalHead = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\n\r\n"
+
 // A server may refuse an upload and still read the request to its end before it
 // sends the rest of its answer. The proxy has stopped the upload, so it must end
 // the request too. Otherwise all three wait for each other.
 func TestUploadRefusedByAServerThatReadsOn(t *testing.T) {
-	const size, limit = 16 << 20, 3 * time.Second
-	for _, stalls := range []bool{true, false} {
-		t.Run(fmt.Sprintf("stalls=%t", stalls), func(t *testing.T) {
-			serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
-				if !stalls {
-					time.Sleep(500 * time.Millisecond) // the proxy's writer blocks by then
-				}
-				_, _ = io.WriteString(conn, "HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\n\r\nref")
-				_, _ = io.Copy(io.Discard, br)
-				_, _ = io.WriteString(conn, "used")
-				return false
+	forEachRefusedUpload(t, func(t *testing.T, conn net.Conn, br *bufio.Reader, pause time.Duration) {
+		_, _ = io.WriteString(conn, refusalHead+"ref")
+		start := time.Now()
+		_, _ = io.Copy(io.Discard, br)
+		if took := time.Since(start); took < pause*9/10 {
+			t.Errorf("the request ended %v after the last part of the answer, want %v", took, pause)
+		}
+		_, _ = io.WriteString(conn, "used")
+	}, func(pause time.Duration) time.Duration { return pause + 3*time.Second })
+}
+
+// Many servers drop the rest of their answer when the request ends early. So it
+// must not end while the answer still comes, however long that takes.
+func TestUploadRefusedInParts(t *testing.T) {
+	forEachRefusedUpload(t, func(t *testing.T, conn net.Conn, br *bufio.Reader, pause time.Duration) {
+		var finished atomic.Bool
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			_, _ = io.Copy(io.Discard, br)
+			if !finished.Load() {
+				t.Error("the request ended before the answer")
+				_ = conn.Close()
 			}
-			forEachUpload(t, 0, serve, func(t *testing.T, client net.Conn, br *bufio.Reader, host string) {
-				t.Parallel()
-				writePostHead(t, client, host, size)
-				start, sent := time.Now(), make(chan struct{})
-				go func() {
-					defer close(sent)
-					if stalls {
-						_, _ = client.Write(make([]byte, 8<<10))
-					} else {
-						_, _ = client.Write(make([]byte, size))
-					}
-				}()
-				_ = client.SetReadDeadline(start.Add(limit))
-				resp, err := http.ReadResponse(br, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() { _ = resp.Body.Close() }()
-				if body, err := io.ReadAll(resp.Body); resp.StatusCode != 413 || string(body) != "refused" || err != nil {
-					t.Errorf("after %v: status %d, body %q, %v", time.Since(start), resp.StatusCode, body, err)
-				}
-				_ = client.Close()
-				<-sent
-			})
-		})
-	}
+		}()
+		for i, part := range []string{refusalHead, "ref", "us", "ed"} {
+			if i > 0 {
+				time.Sleep(pause / 2) // three of them are longer than the pause
+			}
+			finished.Store(i == 3)
+			if _, err := io.WriteString(conn, part); err != nil {
+				break
+			}
+		}
+		<-ended
+	}, func(pause time.Duration) time.Duration { return 3*pause/2 + 3*time.Second })
 }
 
 // fullConn takes nothing more until the deadline, like a full socket.

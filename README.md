@@ -263,9 +263,11 @@ whose body would otherwise end at connection close. This lets the
 client recognise an interrupted refusal.
 
 The proxy reads the answer while a request body is on its way. If the
-server refuses the body with a 4xx or 5xx, the proxy stops the upload and
-tells the server that no more will come. It relays the whole refusal and
-closes the server connection. The client gets the refusal with
+server refuses the body with a 4xx or 5xx, the proxy stops the upload,
+relays the refusal and closes the server connection. If the refusal pauses
+for five seconds, or for half of a shorter `-response-timeout`, the proxy ends
+its side of that connection, because the server may wait for the end of the
+request. The client gets the refusal with
 `Connection: close` and up to five seconds to end its upload. A 2xx or 3xx
 is relayed beside the upload, and both connections stay usable if the
 body arrives in full. If the server ends its side after such an answer, the
