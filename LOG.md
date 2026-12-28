@@ -644,6 +644,14 @@ limit. It now sends without an end, and passes with a delay of 100 ms.
   said so yet, the connection stayed in use and refused each further record.
   `TestUploadErrorAfterTheBodyKeepsConnections` failed in 377 of 3,200 runs with
   TLS and now in none of 800. The new test forces the order.
+- **TLS records without tunnel bytes set the idle clock back (TUNNEL-16).** Every
+  octet on the TLS connection counted, so the end of the upstream, our own
+  `close_notify` and a session ticket each gave a silent tunnel another
+  `-idle-timeout`. Now only bytes of the tunnel count. A record that is still
+  arriving counts until its end, as FEAT-TLS-3 demands, because nobody can know
+  before that what it carries. TLS 1.2 uses the same code. The event loop has
+  plain connections only. Scenario 126 of the trace seed 11921 found it. The new
+  test failed for all three.
 - **`TestUploadCutByA407` on a network with packets of 1,500 bytes.** The server of
   the test closes with unread data, so its kernel drops what it has not sent. The
   head of 32 KiB did not fit the first ten segments, 14,480 bytes. It has 8 KiB
