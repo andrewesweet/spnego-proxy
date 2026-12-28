@@ -27,6 +27,8 @@ pub shareable extern service Sockets {
     fn outq(fd: i32, request: u64, mut count: IntOption) -> i32 = "ioctl";
     fn set_int(fd: i32, level: i32, name: i32, value: IntOption, len: u32) -> i32 = "setsockopt";
     fn get_bytes(fd: i32, level: i32, name: i32, @ptr mut value: [u8], mut len: AddrLen) -> i32 = "getsockopt";
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn connect(fd: i32, to: std.os.SockAddrIn, len: u32) -> i32 fails { std.os.Errno } = "connect";
     fn set_linger(fd: i32, level: i32, name: i32, value: Linger, len: u32) -> i32 = "setsockopt";
     fn pipe(mut ends: Pipe, flags: i32) -> i32 = "pipe2";
     fn control(fd: i32, command: i32, value: u64) -> i32 = "fcntl";
@@ -46,6 +48,13 @@ const IPPROTO_TCP: i32 = 6
 const TCP_KEEPIDLE: i32 = 4
 const TCP_KEEPINTVL: i32 = 5
 const TCP_INFO: i32 = 11
+const TCP_QUICKACK: i32 = 12
+const AF_INET: i32 = 2
+const AF_INET6: i32 = 10
+/// SOCK_STREAM, SOCK_NONBLOCK and SOCK_CLOEXEC.
+const SOCKET_KIND: i32 = 1 | 0o4000 | 0o2000000
+const EINPROGRESS: i32 = 115
+const EINTR: i32 = 4
 
 /// O_NONBLOCK with O_CLOEXEC.
 const PIPE_FLAGS: i32 = 0o4000 | 0o2000000
@@ -1116,7 +1125,10 @@ fn Lane.connect_next(mut l: Lane, hub: Hub, i: u64, now: u64)
         l.slots[i].dialing[0].next += 1
         let due = l.slots[i].dialing[0].due
         l.slots[i].dialing[0].attempt_due = address_deadline(now, due, l.slots[i].session.setup, left)
-        match move (try std.sys.Net.connect_start(addr)) {
+        // In a tunnel straight to its target the server may be the first to speak.
+        let speaks = !l.slots[i].session.direct || !l.slots[i].session.is_connect()
+        let start = if speaks { try connect_quietly(addr) } else { try std.sys.Net.connect_start(addr) }
+        match move start {
             .Err(e) => l.slots[i].dialing[0].failed(dial_error(e.kind), "dial tcp ${addr.text()}: ${io_text(e.kind)}"),
             .Ok(started) => {
                 let (fd, open) = match move started {
@@ -1136,6 +1148,26 @@ fn Lane.connect_next(mut l: Lane, hub: Hub, i: u64, now: u64)
         .None => (Reply.ConnectionTimeout, "i/o timeout"),
     }
     l.slots[i].session.dial_failed(hub.config, reason, why, now)
+}
+
+/// Connects without an ACK of its own for the server's SYN: our first bytes
+/// follow at once and carry it. Besides the packet, this avoids a race in the
+/// server's kernel. It may handle that ACK and the first bytes on two CPUs at a
+/// time, and then it resets the connection, about once in 90,000 with a delay as
+/// in a LAN. Our own kernel goes back to quick ACKs by itself.
+fn connect_quietly(to: std.sys.SocketAddr) -> std.os.TcpConnectStart needs { std.sys.Net, Sockets } fails { std.sys.IoError } {
+    let (address, len) = std.os.sockaddr_encode(to)
+    let fd = try {
+        Sockets.socket(if to.family() is .V4 { AF_INET } else { AF_INET6 }, SOCKET_KIND, IPPROTO_TCP)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+    let _ = Sockets.set_int(fd, IPPROTO_TCP, TCP_QUICKACK, IntOption { value: 0 }, 4)
+    if (try Sockets.connect(fd, address, len)) is .Err(e) && e.code != EINPROGRESS && e.code != EINTR {
+        close_raw(fd)
+        fail std.sys.io_of(e.code, "")
+    }
+    .InProgress { fd: std.os.from_raw(fd) }
 }
 
 /// The socket that was connecting is writable, or has failed, or TLS can go on.
