@@ -15,8 +15,9 @@ use crate::cli::{Options, usage, validate};
 use crate::dial::{Dialer, Tls, Upstream, check_ca_file};
 use crate::log;
 use crate::net::{AllowList, ConnectPorts, NoProxy, host_of};
+use crate::random;
 use crate::server;
-use crate::session::{Config, random_hex};
+use crate::session::Config;
 
 const NO_NATIVE_LOGIN: &str = "native GSS-API is only available on macOS; use -user, -realm, -config, and -password-file for password-based authentication";
 
@@ -199,7 +200,7 @@ fn config(options: &Options, tokens: queue::Tokens) -> Result<Config, (&'static 
             tls,
         },
         tokens,
-        pseudonym: format!("spnego-proxy-{}", random_hex()),
+        pseudonym: format!("spnego-proxy-{}", random::hex()),
         dialer: Dialer {
             timeout: options.dial_timeout.limit(),
             keepalive: options.keepalive.limit(),
