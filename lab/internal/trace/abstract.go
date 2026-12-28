@@ -413,8 +413,10 @@ func clocks(rec *Record, evs []Event, i int, limitF time.Duration) []string {
 	sc := rec.Scenario
 	t := evs[i].T + Soft
 	var out []string
-	var c0, open, signal, replied, whole, drain time.Duration
+	var c0, open, signal, replied, whole time.Duration
+	var left, lost time.Duration // the client's abort, and the end of the far side
 	var refused bool
+	far := ""
 	for _, e := range evs[:i+1] {
 		switch e.Kind {
 		case EvConnect:
@@ -422,6 +424,8 @@ func clocks(rec *Record, evs []Event, i int, limitF time.Duration) []string {
 			if sc.Mode == "direct" {
 				open = e.T
 			}
+		case EvConn:
+			far, lost = e.Conn, 0 // that before was the connection of a 407
 		case EvReply:
 			switch classOf(e.Text) {
 			case "agreement":
@@ -436,10 +440,15 @@ func clocks(rec *Record, evs []Event, i int, limitF time.Duration) []string {
 		case EvSignal:
 			signal = e.T
 		case EvRst:
-			drain = first(drain, e.T)
+			switch e.Conn {
+			case "c":
+				left = first(left, e.T)
+			case far:
+				lost = first(lost, e.T)
+			}
 		case EvFin:
-			if e.Dir == "down" && sc.Link == "tls12" {
-				drain = first(drain, e.T)
+			if e.Conn == far && sc.Link == "tls12" {
+				lost = first(lost, e.T)
 			}
 		}
 	}
@@ -472,7 +481,7 @@ func clocks(rec *Record, evs []Event, i int, limitF time.Duration) []string {
 	if t >= max(c0, replied)+limitF || t >= c0+limitF && !refused {
 		out = append(out, "Fbody")
 	}
-	origin := drain
+	origin := earliest(left, lost)
 	if origin == 0 && open == 0 || refused || !agreed(evs[:i]) {
 		origin = max(c0, whole)
 	}
