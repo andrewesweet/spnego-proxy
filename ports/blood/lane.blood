@@ -27,6 +27,8 @@ pub shareable extern service Sockets {
     fn outq(fd: i32, request: u64, mut count: IntOption) -> i32 = "ioctl";
     fn set_int(fd: i32, level: i32, name: i32, value: IntOption, len: u32) -> i32 = "setsockopt";
     fn get_bytes(fd: i32, level: i32, name: i32, @ptr mut value: [u8], mut len: AddrLen) -> i32 = "getsockopt";
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn connect(fd: i32, to: std.os.SockAddrIn, len: u32) -> i32 fails { std.os.Errno } = "connect";
     fn set_linger(fd: i32, level: i32, name: i32, value: Linger, len: u32) -> i32 = "setsockopt";
     fn pipe(mut ends: Pipe, flags: i32) -> i32 = "pipe2";
     fn control(fd: i32, command: i32, value: u64) -> i32 = "fcntl";
@@ -46,6 +48,13 @@ const IPPROTO_TCP: i32 = 6
 const TCP_KEEPIDLE: i32 = 4
 const TCP_KEEPINTVL: i32 = 5
 const TCP_INFO: i32 = 11
+const TCP_QUICKACK: i32 = 12
+const AF_INET: i32 = 2
+const AF_INET6: i32 = 10
+/// SOCK_STREAM, SOCK_NONBLOCK and SOCK_CLOEXEC.
+const SOCKET_KIND: i32 = 1 | 0o4000 | 0o2000000
+const EINPROGRESS: i32 = 115
+const EINTR: i32 = 4
 
 /// O_NONBLOCK with O_CLOEXEC.
 const PIPE_FLAGS: i32 = 0o4000 | 0o2000000
@@ -440,10 +449,12 @@ fn Spares.take_back(mut p: Spares, mut b: std.bytes.Bytes) {
 
 /// The most pipes that one loop opens. Connections beyond that copy their bytes.
 const PIPES: u64 = 64
-/// The first pipes of a loop hold as much as one direction may. The usual size,
-/// 64 KiB, costs a pair of calls each time. Later pipes keep it, because the
-/// system limits the pages that all pipes of one user take together.
-const LARGE_PIPES: u64 = 16
+/// The first pipes of a loop hold as much as one direction of a tunnel may. The
+/// usual size, 64 KiB, costs a pair of calls each time. Later pipes keep it,
+/// because Linux lets all pipes of one user take 64 MiB together, and makes new
+/// ones tiny after that. So the loops of the process share this many.
+const LARGE_PIPES: u64 = 48
+const LARGE_PIPES_EACH: u64 = 16
 /// Moving less than this at once costs more than copying it.
 const WORTH_A_PIPE: u64 = 16384
 /// Empty pipes beyond this are closed, so that they do not use up descriptors.
@@ -452,6 +463,8 @@ const SPARE_PIPES: u64 = 8
 struct Pipes {
     empty: Vec<Pipe>
     open: u64
+    /// How many of the open pipes may be large.
+    large: u64 = LARGE_PIPES_EACH
     /// The system does not allow splice, so every byte is copied.
     refused: bool = false
 }
@@ -470,7 +483,7 @@ fn Pipes.lend(mut p: Pipes) -> Option<Pipe> needs { Sockets } {
     let ends = Pipe { out: -1, into: -1 }
     if Sockets.pipe(mut ends, PIPE_FLAGS) != 0 { return .None }
     p.open += 1
-    if p.open <= LARGE_PIPES { let _ = Sockets.control(ends.into, F_SETPIPE_SZ, MOST_HELD) }
+    if p.open <= p.large { let _ = Sockets.control(ends.into, F_SETPIPE_SZ, MOST_TUNNELLED) }
     .Some(ends)
 }
 
@@ -500,10 +513,11 @@ fn close_pipe(ends: Pipe) needs { std.sys.Net } {
     close_raw(ends.into)
 }
 
-/// Fills the empty pipe of `to` from `from`. Answers how many bytes went in.
-fn Pipes.fill(mut p: Pipes, mut from: Wire, mut to: Wire, ends: Pipe, most: u64) -> u64 needs { Sockets } {
+/// Fills the empty pipe of `to` from `from`, up to `bound` bytes on their way to
+/// `to`. Answers how many bytes went in.
+fn Pipes.fill(mut p: Pipes, mut from: Wire, mut to: Wire, ends: Pipe, most: u64, bound: u64) -> u64 needs { Sockets } {
     to.pipe = .Some(ends)
-    let n = Sockets.splice(from.fd, 0, ends.into, 0, std.num.min(most, MOST_HELD - to.waiting()), SPLICE_FLAGS) catch {
+    let n = Sockets.splice(from.fd, 0, ends.into, 0, std.num.min(most, bound - to.waiting()), SPLICE_FLAGS) catch {
         std.os.Errno { code } => {
             // The pipe is empty, so it is the socket that has nothing.
             from.bulky = false
@@ -555,6 +569,7 @@ pub fn run_lane(hub: Hub, id: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let .Ok(poller) = hub.boxes[id].home.try_recv() else { return }
     let l = Lane.new(id, poller)
+    l.pipes.large = std.num.clamp(LARGE_PIPES / hub.lanes, 1, LARGE_PIPES_EACH)
     l.watch_listener(hub, true)
     let ready: Vec<std.sys.PollEvent> = []
     while !l.stopping || l.live > 0 {
@@ -822,7 +837,7 @@ fn Lane.read_client(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
     if l.slots[i].session.client.bulky {
         let most = l.slots[i].session.plain_up()
         if most >= WORTH_A_PIPE && l.pipes.lend() is .Some(ends) {
-            let n = l.pipes.fill(mut l.slots[i].session.client, mut l.slots[i].session.server, ends, most)
+            let n = l.pipes.fill(mut l.slots[i].session.client, mut l.slots[i].session.server, ends, most, l.slots[i].session.most_held())
             l.slots[i].session.piped_up(n)
             return n > 0
         }
@@ -837,7 +852,7 @@ fn Lane.read_server(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
     if l.slots[i].session.server.bulky {
         let most = l.slots[i].session.plain_down()
         if most >= WORTH_A_PIPE && l.pipes.lend() is .Some(ends) {
-            let n = l.pipes.fill(mut l.slots[i].session.server, mut l.slots[i].session.client, ends, most)
+            let n = l.pipes.fill(mut l.slots[i].session.server, mut l.slots[i].session.client, ends, most, l.slots[i].session.most_held())
             l.slots[i].session.piped_down(n)
             return n > 0
         }
@@ -1110,7 +1125,10 @@ fn Lane.connect_next(mut l: Lane, hub: Hub, i: u64, now: u64)
         l.slots[i].dialing[0].next += 1
         let due = l.slots[i].dialing[0].due
         l.slots[i].dialing[0].attempt_due = address_deadline(now, due, l.slots[i].session.setup, left)
-        match move (try std.sys.Net.connect_start(addr)) {
+        // In a tunnel straight to its target the server may be the first to speak.
+        let speaks = !l.slots[i].session.direct || !l.slots[i].session.is_connect()
+        let start = if speaks { try connect_quietly(addr) } else { try std.sys.Net.connect_start(addr) }
+        match move start {
             .Err(e) => l.slots[i].dialing[0].failed(dial_error(e.kind), "dial tcp ${addr.text()}: ${io_text(e.kind)}"),
             .Ok(started) => {
                 let (fd, open) = match move started {
@@ -1130,6 +1148,26 @@ fn Lane.connect_next(mut l: Lane, hub: Hub, i: u64, now: u64)
         .None => (Reply.ConnectionTimeout, "i/o timeout"),
     }
     l.slots[i].session.dial_failed(hub.config, reason, why, now)
+}
+
+/// Connects without an ACK of its own for the server's SYN: our first bytes
+/// follow at once and carry it. Besides the packet, this avoids a race in the
+/// server's kernel. It may handle that ACK and the first bytes on two CPUs at a
+/// time, and then it resets the connection, about once in 90,000 with a delay as
+/// in a LAN. Our own kernel goes back to quick ACKs by itself.
+fn connect_quietly(to: std.sys.SocketAddr) -> std.os.TcpConnectStart needs { std.sys.Net, Sockets } fails { std.sys.IoError } {
+    let (address, len) = std.os.sockaddr_encode(to)
+    let fd = try {
+        Sockets.socket(if to.family() is .V4 { AF_INET } else { AF_INET6 }, SOCKET_KIND, IPPROTO_TCP)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+    let _ = Sockets.set_int(fd, IPPROTO_TCP, TCP_QUICKACK, IntOption { value: 0 }, 4)
+    if (try Sockets.connect(fd, address, len)) is .Err(e) && e.code != EINPROGRESS && e.code != EINTR {
+        close_raw(fd)
+        fail std.sys.io_of(e.code, "")
+    }
+    .InProgress { fd: std.os.from_raw(fd) }
 }
 
 /// The socket that was connecting is writable, or has failed, or TLS can go on.
