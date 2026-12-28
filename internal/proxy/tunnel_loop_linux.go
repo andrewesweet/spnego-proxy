@@ -122,10 +122,10 @@ var tunnelLoops struct {
 	next atomic.Uint32
 }
 
-// startTunnelLoops makes a loop for each processor that Go may use.
+// startTunnelLoops makes a loop for each processor that Go may use, now or later.
 func startTunnelLoops() {
 	tunnelLoops.log = newClosingLog()
-	for range runtime.GOMAXPROCS(0) {
+	for range max(runtime.GOMAXPROCS(0), int(processorLimit.Load())) {
 		l, err := newTunnelLoop()
 		if err != nil {
 			slog.Debug("no event loop for tunnels", "error", err)
