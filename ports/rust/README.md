@@ -46,7 +46,8 @@ Needs Rust 1.101.0 (rustup reads `rust-toolchain.toml`), a C compiler, CMake and
 
     cargo build --release
 
-`TOKIO_WORKER_THREADS` sets the number of worker threads. The default is one per CPU.
+`TOKIO_WORKER_THREADS` sets the number of worker threads. The default is one per CPU. With one, the
+main thread is the worker.
 `SPNEGO_PROXY_VERSION` and `SPNEGO_PROXY_COMMIT` at build time set what `-version` prints.
 
 ## Run
