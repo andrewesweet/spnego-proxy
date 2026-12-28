@@ -563,13 +563,29 @@ struct Lane {
     accepting: bool
     /// When to try the listener again after an accept error.
     accept_at: u64
+    /// Requests of this round that have gone to a server, and how many of them
+    /// [[Lane.hear]] has already looked at.
+    asked: Vec<Asked>
+    heard: u64
+    /// How many groups go without that look, now and after the next vain one.
+    skip: u64
+    pause: u64
 }
+
+/// A request on its way: the slot, and the connection to the server.
+@derive(Copy)
+struct Asked { slot: u64, serial: u64 }
+
+/// How many requests the loop finishes together. See [[Lane.expect]].
+const GROUP: u64 = 16
+const LONGEST_PAUSE: u64 = 255
 
 fn Lane.new(id: u64, move poller: std.sys.Poller) -> Lane {
     Lane {
         id, poller, slots: [], free: [], closed: [], live: 0
         timers: std.BinaryHeap.new(), spares: Spares { held: [] }, pipes: Pipes { empty: [], open: 0 }
         serial: 1, stopping: false, accepting: false, accept_at: NEVER
+        asked: [], heard: 0, skip: 0, pause: 0
     }
 }
 
@@ -606,14 +622,22 @@ fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
 
 fn Lane.handle(mut l: Lane, hub: Hub, ready: Vec<std.sys.PollEvent>, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    let crowded = ready.len() > 2 * GROUP
     for k in 0..ready.len() {
         let ev = ready[k]
         if k % LOOK_AHEAD == 0 { l.look_ahead(ready, k) }
         match ev.token.raw {
             LISTENER => l.accept(hub, now),
             WAKE => l.wake(hub, now),
-            _ => l.on_event(hub, ev, now),
+            _ => {
+                l.on_event(hub, ev, now)
+                if crowded { l.expect(hub, ev, now) }
+            },
         }
+    }
+    if crowded {
+        l.asked.clear()
+        l.heard = 0
     }
     l.fire_timers(hub, now)
     l.free.append_move(std.mem.take(mut l.closed))
@@ -634,6 +658,46 @@ fn Lane.look_ahead(l: Lane, ready: Vec<std.sys.PollEvent>, from: u64) {
         if l.slots[i].live { seen ^= l.slots[i].queued }
     }
     let _ = seen.black_box()
+}
+
+/// Finishes requests before the loop starts many more. The poller reports in
+/// the order of arrival, so with hundreds of busy connections an answer would
+/// wait behind the requests of all the others. By then nothing of its
+/// connection is left in the processor's caches. A server that is near has
+/// answered a request by the time that two more groups have been sent.
+fn Lane.expect(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    let i = ev.token.raw & ((1 << SLOT_BITS) - 1)
+    if i >= l.slots.len() || !l.slots[i].live || !l.slots[i].session.awaits_head() { return }
+    if ev.token.raw >> SLOT_BITS != l.slots[i].session.client.serial { return }
+    if l.slots[i].session.server.tls != 0 || l.slots[i].session.server.waiting() > 0 { return }
+    l.asked.push(Asked { slot: i, serial: l.slots[i].session.server.serial })
+    if l.asked.len() - l.heard < 2 * GROUP { return }
+    if l.skip > 0 { l.skip -= 1 } else { l.hear(hub, now) }
+    l.heard += GROUP
+}
+
+/// Reads the answers of the oldest group. An answer that isn't there yet comes
+/// with an event as usual. When most are missing the server is far or slow, and
+/// the loop leaves out ever more groups before it looks again.
+fn Lane.hear(mut l: Lane, hub: Hub, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    let missing: u64 = 0
+    for k in l.heard..l.heard + GROUP {
+        let Asked { slot, serial } = l.asked[k]
+        if !l.slots[slot].live || l.slots[slot].session.server.serial != serial { continue }
+        if !l.slots[slot].session.awaits_head() || !l.slots[slot].session.reads_server() || l.slots[slot].session.is_late() { continue }
+        if l.read_server(slot) {
+            l.slots[slot].session.progress(now)
+        } else if !l.slots[slot].session.server.eof && !l.slots[slot].session.server.broken {
+            l.spares.take_back(mut l.slots[slot].session.server.rx)
+            missing += 1
+            continue
+        }
+        l.serve(hub, slot, now)
+    }
+    l.pause = if missing <= GROUP / 2 { 0 } else { std.num.min(2 * l.pause + 1, LONGEST_PAUSE) }
+    l.skip = l.pause
 }
 
 fn Lane.next_timeout(l: Lane, now: u64) -> Option<u64> {
