@@ -866,21 +866,44 @@ as one from before it.
 
 ### Own ideas
 
-Six of eight so far. Races on the measuring machine are still to come. Lines count `src` only.
+Six of eight. The lab raced each one alone against `60e7255`, the program of round two, with six blocks on one core.
+Idea 1 ran on two cores. Idea 6 ran against all others but the profile. Ratios are new over old with their 95 % interval.
+Lines count `src` only, and hours run from the start of the round to the commit, as the ideas were built side by side.
 
-| # | Idea | Metric | Counted on the development machine | Lines |
-| --- | --- | --- | --- | --- |
-| 1 | A runtime for each thread. A connection stays on one | S4, S1 and S2 CPU on two cores | | +146 −23 |
-| 2 | One lazy timer for a connection, and no two-way exchange without a body | S1max, S1 CPU | S1max: 7 % fewer user instructions | +257 −45 |
-| 3 | One pass that finds the lines of a usual head | S1max, S1 CPU | S1max: 8 % fewer user instructions | +263 −10 |
-| 4 | A small task of its own for each tunnel | S5 memory | about 5 % less | +85 −71 |
-| 5 | The start of a body leaves with the head, and splicing begins at once | S3 CPU | | +29 −7 |
-| 6 | Quiet tunnels rest in a table | S5 memory | with the return of the memory of a burst: 6.9 to 4.6 MiB | +700 −50 |
+| # | Idea | Metric | Race | Hours | Lines | |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | A runtime for each thread. A connection stays on one | S1 CPU | 1.021 [0.969, 1.070] | 0.3 | +146 −23 | dropped |
+| | | S2 CPU | 0.989 [0.975, 1.003] | | | |
+| | | S4 CPU | 1.007 | | | |
+| 2 | One lazy timer for a connection, and no two-way exchange without a body | S1max | 1.051 [1.031, 1.077] | 0.5 | +257 −45 | kept |
+| 3 | One pass that finds the lines of a usual head | S1max | 1.034 [1.007, 1.057] | 0.5 | +263 −10 | kept |
+| 4 | A small task of its own for each tunnel | S5 memory | 0.959 [0.949, 0.985] | 1.7 | +85 −71 | kept |
+| 5 | The start of a body leaves with the head, and splicing begins at once | S3 download CPU | 0.889 [0.864, 0.932] | 1.7 | +29 −7 | kept |
+| 6 | Quiet tunnels rest in a table, and the memory of a burst goes back | S5 memory | 0.713 [0.697, 0.720] | 2.2 | +700 −50 | kept |
+| shared | Pipes of 1 MiB (Go) | S4 CPU | 0.947 [0.934, 0.965] | 0.3 | +4 −3 | kept |
+| shared | Profile-guided build (Blood) | S1max, against all others | 1.039 [1.018, 1.059] | 2.5 | build | kept |
+| shared | No separate ACK (`TCP_QUICKACK`) | S2 CPU | 0.981 [0.955, 1.058] | 1.7 | +65 −18 | kept for another reason, see below |
 
+All of it together, still with idea 1, against `60e7255`:
+
+| Metric | One core | Two cores |
+| --- | --- | --- |
+| S1max requests/s | 1.141 [1.105, 1.165], 117,600 to 134,400 | |
+| S1 CPU | 0.945 [0.929, 0.991] | 0.925 [0.888, 0.958] |
+| S2 CPU | 0.935 [0.902, 1.014] | 0.943 [0.930, 1.004] |
+| S3 CPU, download | 0.866 [0.845, 0.895] | |
+| S3 CPU, upload | 0.987 [0.966, 1.053] | |
+| S4 CPU | 0.945 [0.919, 0.987] | 0.982 [0.978, 0.991] |
+| S5 memory, MiB | 0.682 [0.666, 0.690], 7.14 to 4.85 | |
+
+- **Worse in the race.** S2 p99 on two cores was 1.181 [1.008, 2.295]. Without the profile, S3 upload CPU was 1.048
+  [1.021, 1.086] and S1 p99 1.278 [1.049, 3.024]. With it they were 0.987 and 1.056 [0.944, 1.366].
+- **The last two ideas** stay unused. Four fifths of the time of S1max are in the kernel, with 2 `recv`, 2 `send` and
+  4 segments for a request, and no ACK of its own. No idea left promises 5 % of a headline metric.
 - **Together** S1max takes 17,500 user instructions for each request instead of 20,900, and 15,400 with the
   profile-guided build.
 - **How idea 6 works.** After 500 ms without a byte a tunnel gives up its task, its timer and its two
-  registrations with tokio. Its entry has 224 bytes at most. One poll instance for each thread watches the sockets of
+  registrations with tokio. Its entry has 224 bytes at most. One poll instance watches the sockets of
   all resting tunnels, and the first event starts the tunnel again. The idle limit still counts from the last
   byte. A tunnel over TLS does not rest, because its state is in the program.
 - **What idea 6 costs.** A rest and a new start take about ten system calls. The worst case is a tunnel that sends
@@ -905,7 +928,7 @@ connection. Two clocks do run: the idle limit T and the stop limit D.
 | the end of one side, then nothing | T still counts from the last byte | TUNNEL-16 | `an_end_at_rest_does_not_move_the_idle_limit` |
 | an abort of one side | the poll instance reports it. It runs, and resets the other side | TUNNEL-15 | `a_reset_ends_a_tunnel_that_rests` |
 | T | it runs, finds the limit reached, and ends as always | TUNNEL-16 | `the_idle_limit_counts_from_the_last_byte_also_at_rest` |
-| a byte just before T, on a busy thread | it runs, and tokio looks at the sockets before the tunnel looks at T | TUNNEL-16 | `a_byte_before_the_idle_limit_counts_although_it_is_seen_late` |
+| a byte just before T, on a busy thread | the table asks for events before it applies T. The tunnel waits until tokio has seen the event | TUNNEL-16 | `a_byte_before_the_idle_limit_counts_although_it_is_seen_late`, and `a_waiting_byte_counts_...` on one and on three threads |
 | the signal to stop | nothing. The entry counts as an open connection, and the process waits for it | TUNNEL-17 | conform and traces of the hasty variant |
 | D | the table closes. Every entry is reset and writes its line | TUNNEL-17, 20 | `a_cut_resets_tunnels_that_rest` |
 | D while it comes to rest | the closed table gives it back, and the cut ends it | TUNNEL-17 | `a_cut_resets_tunnels_that_rest` |
@@ -913,31 +936,58 @@ connection. Two clocks do run: the idle limit T and the stop limit D.
 
 - **A fault that this table found.** A tunnel that started again looked at its clock before tokio had looked
   at its sockets. If the thread was busy when T ended, a byte that had arrived before T did not count, and the
-  tunnel was reset. The byte now counts. The test failed before the change.
+  tunnel was reset. The byte now counts. Each half of the change has a test that fails
+  without it.
 - **The hasty variant** is this program with 1 ms in place of 500 ms. Nearly every pause of a tunnel becomes a
-  rest there. It passed conform with one and with two workers, and the breaker and tunnel traces with seeds
-  41117 and 90533. The tunnel traces needed the change of the next section.
+  rest there. It passed conform with one and with two workers, the tunnel traces with seeds 18269 and 90533, and the
+  breaker traces with seed 50321.
 
-### The threads of idea 1 start with the program
+### Why idea 1 is gone
 
-- **What the traces found.** All four tunnel traces were rejected by TUNNEL-18, with five more sockets after the
-  exchanges than before. The number was the same after 9 exchanges and after 101. The program of round two passed
-  the same seed, and so did this one with one thread.
-- **Why.** Threads started when there was work for them. Each has a runtime, and tokio gives every runtime a copy
-  of its socket for signals. So the first connections added up to one socket for each processor. Nothing of a
-  tunnel was left. Conform runs with one or two workers, so it could not see this.
-- **Now** all threads start before the program listens. A first version started them just after that, and one
-  trace still counted the sockets too early. A program at rest has 144 KiB more with 8 threads and 1.6 MiB more
-  with 64. With one or two threads nothing changes.
-- **What idea 1 costs on many processors.** Each thread has its own runtime, table and heap. After some tunnels
-  on every thread the private memory is as follows. The lab uses one or two workers, so its races don't show this.
+- **No gain.** On two cores nothing moved in the race.
+- **Memory.** Each thread had its own runtime, table and heap. After some tunnels on every thread the program had
+  this much private memory. The lab uses one or two workers, so its races don't show it.
 
-| Threads | Round two, KiB | Now, KiB | Descriptors, round two | Descriptors now |
+| Threads | Round two, KiB | With idea 1, KiB | Descriptors, round two | Descriptors with idea 1 |
 | --- | --- | --- | --- | --- |
 | 1 | 644 | 632 | 10 | 12 |
 | 2 | 764 | 776 | 10 | 18 |
 | 8 | 936 | 1,728 | 10 | 54 |
 | 64 | 1,988 | 10,648 | 10 | 390 |
+
+- **A trap for a next trial.** tokio gives every runtime a copy of its socket for signals. When threads started with
+  the first connections, the tunnel traces took these sockets for a leak (TUNNEL-18). Threads have to start before the
+  program listens. Conform runs with one or two workers and could not see it.
+
+### No separate ACK for a connection to the upstream
+
+This moved no metric, but it avoids a fault of Linux. If the last ACK of the handshake and the first data arrive
+together and two processors handle them, the kernel can reset the new connection. The client then gets a 502
+although no program did anything wrong. Now the first data carries the ACK.
+Without any proxy, over a loopback with a delay of 100 µs, 7 of 3.88 million connections were reset with the separate
+ACK, and none of 3.84 million without it (kernel 6.8, 12 connections at a time, both at the same time).
+The option goes only to connections where this proxy speaks first: to the upstream and to a KDC. A direct tunnel
+may lead to a server that speaks first, and that server would wait for the ACK.
+
+### The review
+
+Astra read the whole diff once, and reproduced three faults. All came with this round.
+
+| Fault | Rule | Repair |
+| --- | --- | --- |
+| A tunnel has a task of its own since idea 4. If D ended before its first step, both sides got a clean end instead of a reset | TUNNEL-17 | The reset is armed at the agreement |
+| T counted from that first step, and again from the head of the 2xx | TUNNEL-16 | T counts from the agreement, and the head is no progress |
+| After a drain without a cut, the poll instance of the table stayed open. The program ends then, so only a second server in one process would notice | TUNNEL-18 | The end of a drain closes the table too |
+
+Astra also saw behaviour older than this round. With `-response-timeout 0`, a client that aborts an ordinary GET leaves
+the exchange waiting for a silent upstream. No rule covers that case, so it stays as it is.
+
+### Checks of the last build
+
+- `lab check` and `lab native` pass, native in password mode. `lab conform` passes with one and with two workers.
+- Tunnel and breaker traces with seeds 50321 and 71993 are accepted, 314 and 116 scenarios each.
+- One block of S5 on the development machine: 7.16 MiB before the round and 4.64 now.
+- The race above still had idea 1 in it, and not yet the repairs of the review. The acceptance race measures this build.
 
 ### A trace that is rejected without a fault
 
@@ -968,14 +1018,14 @@ nothing changes here.
 | --- | --- | --- |
 | Direct system calls that cannot block (Go) | had it | tokio calls `recv` and `send` itself, 2.0 of each for a request |
 | Everything on the main thread (Rust) | had it | round two |
-| Profile-guided build (Blood) | adopted | S1max: 12 % fewer user instructions |
+| Profile-guided build (Blood) | adopted | S1max 1.039, with 12 % fewer user instructions |
 | Fewer passes over a head (Blood) | adopted | idea 3 |
 | Heads without the formatter, fields as bits (Rust) | had it | round two |
 | Plain heads with fewer steps (Go) | had it | lines that follow each other go out in one copy since round one |
 | Pipes of 256 and 512 KiB (Rust, Blood) | had it | round two |
-| Pipes of 1 MiB (Go) | adopted | race to come |
+| Pipes of 1 MiB (Go) | adopted | S4 CPU 0.947 |
 | 16 KiB with the first read (Blood) | had it | every read of a head or a body asks for 16 KiB |
-| All open tunnels in one event loop (Go) | had it | a tunnel is one task of its thread's loop |
+| All open tunnels in one event loop (Go) | had it with one worker | a tunnel is one task of that loop |
 | Only the descriptors of an open tunnel (Go) | adopted | idea 6 |
 | Return the memory of a burst (Go) | adopted | `malloc_trim` after many tunnels came to rest |
 | State only while a step runs (Rust, Blood) | had it, extended | idea 4 |
@@ -984,6 +1034,6 @@ nothing changes here.
 | Accept on a worker (Rust) | had it | round two |
 | `accept4`, and a first read right after it (Blood) | had it, not tried | tokio uses `accept4`. The read gained nothing for Blood |
 | Random bytes from the kernel (Rust) | had it | round two |
-| The loop with the fewest connections (Blood) | adopted | part of idea 1 |
-| A runtime for each thread (Rust, open since round one) | adopted | idea 1 |
-| No separate ACK for a new connection (`TCP_QUICKACK`) | adopted for the upstream and the KDC | 8 segments for a short connection instead of 10. A direct connection keeps the ACK, since its server may speak first |
+| The loop with the fewest connections (Blood) | tried, dropped | part of idea 1 |
+| A runtime for each thread (Rust, open since round one) | tried, dropped | idea 1 |
+| No separate ACK for a new connection (`TCP_QUICKACK`) | adopted for the upstream and the KDC | it avoids a reset by the kernel. 8 segments for a short connection instead of 10. A direct connection keeps the ACK, since its server may speak first |
