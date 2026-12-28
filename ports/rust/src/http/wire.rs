@@ -20,9 +20,6 @@ use crate::alarm::Alarm;
 use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
 const READ_SIZE: usize = 16 * 1024;
-/// A read that got this much of a body probably left more of it behind. The rest of the read may
-/// have been a head.
-const NEARLY_FULL: usize = READ_SIZE - 2048;
 /// The largest message head, with its empty line. Every interim response has this much to itself.
 const MAX_HEAD: usize = 1024 * 1024;
 
@@ -574,11 +571,9 @@ where
     W: AsyncWrite + Unpin + Socket,
 {
     let mut decoder = Decoder::new(framing);
-    let mut arrived = if source.buf.len() < NEARLY_FULL {
-        0
-    } else {
-        WORTH_SPLICING
-    };
+    // A body that is far from whole probably goes on with a lot. Clients often send only the start
+    // of it with the head. If little comes, the rest is copied.
+    let mut arrived = WORTH_SPLICING;
     let mut can_splice = true;
     loop {
         let piece = decoder.next(source.buf).map_err(|_| CopyError::Malformed)?;
