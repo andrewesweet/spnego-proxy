@@ -46,6 +46,8 @@ pub struct Wire {
     pub finish: bool = false
     /// Our stream has ended.
     pub fin: bool = false
+    /// End the transport under TLS as well.
+    hang_up: bool = false
     /// Reading or writing failed.
     pub broken: bool = false
     /// Writing failed. What the peer sent before that may still be read.
@@ -342,12 +344,38 @@ fn Session.still_uploading(s: Session) -> bool {
     !s.upload.done && !(s.upload.untouched() && s.expects_continue() && !s.invited)
 }
 
+/// The most plain bytes in one TLS record.
+const TLS_RECORD: u64 = 16_384
+
 /// The server has refused the request, so it gets nothing more.
 fn Session.stop_upload(mut s: Session) {
     s.upload.stopped = true
+    if s.server.write_waits != 0 {
+        // A TLS record is out in part. A server that never got the rest could
+        // not go on, so its bytes stay.
+        s.server.tx.truncate(std.num.min(s.server.tx.len(), s.server.sent + TLS_RECORD))
+        return
+    }
     s.server.tx.clear()
     s.server.sent = 0
-    s.server.write_waits = 0
+}
+
+/// When a server that refused an upload gets to see the end of our stream. It may
+/// read to that end before it goes on with its answer. But another server
+/// drops the rest of its answer there, so the answer has to pause first. An
+/// answer that only the end of the connection ends would then look complete.
+fn Session.hang_up_at(s: Session, cfg: Config) -> u64 {
+    if !s.upload.stopped || !s.answered || s.server.finish || s.server.deaf || !s.awaits_server() { return NEVER }
+    if s.download.framing is .UntilClose { return NEVER }
+    s.mark + (if cfg.response_timeout > 0 { std.num.min(cfg.response_timeout / 2, LINGER) } else { LINGER })
+}
+
+/// Ends our stream to the server if [[Session.hang_up_at]] has come.
+pub fn Session.hang_up(mut s: Session, cfg: Config, now: u64) -> bool {
+    if s.hang_up_at(cfg) > now { return false }
+    s.server.hang_up = s.server.tls != 0
+    s.server.finish = true
+    true
 }
 
 /// The event loop could not write to a server that may have answered first.
@@ -395,7 +423,9 @@ pub struct Taken { pub server: bool, pub client: bool }
 
 /// Called after each attempt to write to both sides.
 pub fn Session.wrote(mut s: Session, taken: Taken, now: u64) {
-    if taken.server || (taken.client && s.phase is .Tunnel) { s.progress(now) }
+    // What a server that refused an upload still takes is no part of its answer.
+    let refused = s.phase is .Exchange && s.upload.stopped && !s.server.deaf
+    if (taken.server && !refused) || (taken.client && s.phase is .Tunnel) { s.progress(now) }
     if taken.client && s.phase is .Closing { s.mark = now }
     if s.phase is .Exchange && s.is_connect() {
         s.client.note_write(taken.client, now)
@@ -439,6 +469,7 @@ pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
     }
     let due = s.setup
     if s.phase is .Exchange && s.client.stuck_since is .Some(start) { due = std.num.min(due, start + LINGER) }
+    if s.phase is .Exchange { due = std.num.min(due, s.hang_up_at(cfg)) }
     if limit > 0 { due = std.num.min(due, (if s.phase is .Tunnel { s.quiet_since() } else { s.mark }) + limit) }
     if due == NEVER { .None } else { .Some(due) }
 }

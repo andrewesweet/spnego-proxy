@@ -779,3 +779,73 @@ test "a client that is quiet stays watched, and one that sends too early does no
         r.end()
     }
 }
+
+test "a server that refuses an upload sees its end once its answer pauses" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for secure in [false, true] {
+            for (limit, pause) in [(0u64, 5 * SECOND), (300 * SECOND, 5 * SECOND), (2 * SECOND, SECOND)] {
+                let r = new_rig()?
+                r.hub.config.response_timeout = limit
+                // The relay stands between the proxy and the TLS peer.
+                let far = if secure { std.mem.replace(mut r.peer, Wire.new()) } else { r.without_tls() }
+                r.l.slots[0].session.phase = .Head
+                say(mut r.client, "POST http://peer.example/ HTTP/1.1\r\nHost: peer.example\r\nContent-Length: 1000000\r\n\r\nstart")
+                r.exchange_with(mut far)
+                assert !far.rx.is_empty()
+                // Each part of the answer starts the pause again.
+                for part in ["HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\n\r\nr", "e", "f"] {
+                    say(mut far, part)
+                    r.exchange_with(mut far)
+                    std.sys.Clock.Test.advance(std.time.Duration { ns: (pause - MS).to_i64() })
+                    r.exchange_with(mut far)
+                    assert !far.eof
+                }
+                std.sys.Clock.Test.advance(std.time.Duration { ns: MS.to_i64() })
+                r.exchange_with(mut far)
+                assert far.eof && !far.broken && r.is_live()
+                say(mut far, "used")
+                r.exchange_with(mut far)
+                let _ = read_wire(mut r.client)
+                assert (r.client.rx.to_str() ?? "").ends_with("\r\n\r\nrefused")
+                close_wire(far)
+                r.end()
+            }
+        }
+    }
+}
+
+test "an answer that only the end of the connection ends gets no early end of the upload" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        r.hub.config.response_timeout = 60 * SECOND
+        let far = r.without_tls()
+        r.l.slots[0].session.phase = .Head
+        say(mut r.client, "POST http://peer.example/ HTTP/1.1\r\nHost: peer.example\r\nContent-Length: 1000000\r\n\r\nstart")
+        r.exchange_with(mut far)
+        say(mut far, "HTTP/1.1 413 Content Too Large\r\n\r\nref")
+        r.exchange_with(mut far)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: (59 * SECOND).to_i64() })
+        r.exchange_with(mut far)
+        assert !far.eof && r.is_live()
+        far.finish = true
+        say(mut far, "used")
+        r.exchange_with(mut far)
+        let _ = read_wire(mut r.client)
+        assert (r.client.rx.to_str() ?? "").ends_with("\r\n\r\nrefused")
+        close_wire(far)
+        r.end()
+    }
+}
+
+/// Lets everything arrive that is on its way between the proxy and `far`.
+fn Rig.exchange_with(mut r: Rig, mut far: Wire)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    for _ in 0..10 {
+        let _ = relay(mut r.inner, mut r.outer, READ_SIZE)
+        if r.is_live() {
+            if r.woken() > 0 || r.l.due_of(r.hub, 0) <= std.sys.Clock.now() { r.turn() }
+        }
+        let _ = relay(mut r.outer, mut r.inner, READ_SIZE)
+        if !far.eof { let _ = read_wire(mut far) }
+    }
+}

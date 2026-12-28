@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks that need the whole process. Usage: process_checks.py prompt|password|agreement|tunnel|tls13|clocks|slow BINARY
+"""Checks that need the whole process. Usage: process_checks.py prompt|password|agreement|tunnel|tls13|clocks|slow|refused BINARY
 
 prompt  FEAT-AUTH-5: the password typed at a terminal is not echoed, and it logs in.
 password  BREAKER-3 and 10: a hung password file cannot strand clients or shutdown.
@@ -9,6 +9,10 @@ tls13   FEAT-TUNNEL-2.native: a TLS 1.3 upstream passes a half-close as close_no
         keeps the reverse direction open for the reply, and enforces the idle timeout.
 clocks  the limits and the end of a TLS 1.2 upstream come on time while bulk tunnels keep the
         only event loop busy. It loads several cores for some seconds.
+refused  a server refuses an upload. Either it waits for the end of the request before it sends the
+        rest of its answer, or it drops the rest at that end. So the end has to come, but only
+        after the answer has paused for 5 s, or for half of a shorter -response-timeout. It
+        never comes if only the end of the connection ends the answer.
 slow    the time in which a server takes a request slowly does not count for -response-timeout.
 """
 import hashlib, multiprocessing, os, pty, re, select, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
@@ -573,10 +577,10 @@ class Load:
             t.join()
 
 
-def tls12_context(tmp, issuer):
+def tls_context(tmp, issuer, version):
     cert, key = certificate(tmp, "localhost", issuer, "IP:127.0.0.1")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    ctx.minimum_version = ctx.maximum_version = version
     ctx.load_cert_chain(cert, key)
     return ctx
 
@@ -676,12 +680,143 @@ def clocks(tmp):
     subprocess.run([kdc, "start", d], check=True, stdout=subprocess.DEVNULL)
     try:
         root = certificate(tmp, "root")
-        ctx = tls12_context(tmp, root)
+        ctx = tls_context(tmp, root, ssl.TLSVersion.TLSv1_2)
         for loaded in False, True:
             clocks_case(binary, d, root[0], ctx, loaded)
         print("PASS clocks: the limits, the end of a TLS 1.2 upstream and the end of the drain come on time under load")
     finally:
         subprocess.run([kdc, "stop", d], stdout=subprocess.DEVNULL)
+
+
+def refusing_server(ctx, gap, long_gap):
+    """Refuses every upload. Without a word in the path it waits for the end of
+    the request before it goes on. In these cases it drops the rest at that end:
+    /parts    two pauses of gap
+    /unsized  one pause of long_gap in an answer without a length
+    With /unread it takes nothing and goes on after long_gap."""
+    ls = socket.create_server(("127.0.0.1", 0))
+
+    def serve(c):
+        try:
+            c.settimeout(20)
+            if ctx:
+                c = ctx.wrap_socket(c, server_side=True)
+            head = read_head(c)
+            if b"/busy" in head:
+                time.sleep(0.5)
+            length = b"" if b"/unsized" in head else b"Content-Length: 7\r\n"
+            c.sendall(b"HTTP/1.1 413 Content Too Large\r\n" + length + b"\r\nref")
+            if b"/unread" in head:
+                time.sleep(long_gap)
+                c.sendall(b"used")
+                time.sleep(1)
+            elif b"/parts" in head or b"/unsized" in head:
+                parts = b"/parts" in head
+                for part in (b"us", b"ed") if parts else (b"used",):
+                    end = time.monotonic() + (gap if parts else long_gap)
+                    while (left := end - time.monotonic()) > 0:
+                        c.settimeout(left)
+                        try:
+                            if not c.recv(65536):
+                                return
+                        except TimeoutError:
+                            break
+                    c.settimeout(20)
+                    c.sendall(part)
+                if ctx:
+                    close_notify(c)
+            else:
+                while c.recv(65536):
+                    pass
+                c.sendall(b"used")
+        except OSError as e:
+            print("server:", repr(e))
+        finally:
+            c.close()
+
+    def accept():
+        while True:
+            try:
+                c, _ = ls.accept()
+            except OSError:
+                return
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    return ls
+
+
+def refused_upload(port, at, path):
+    """The answer to an upload of 16 MiB, and how long it took."""
+    s = socket.create_connection(("127.0.0.1", port), 5)
+    s.sendall(f"POST http://{at}{path} HTTP/1.1\r\nHost: {at}\r\nContent-Length: {16 * MIB}\r\n\r\n".encode())
+
+    def pour_body():
+        try:
+            for _ in range(256):
+                s.sendall(b"x" * 65536)
+        except OSError:
+            pass
+
+    s.settimeout(12)
+    if "/busy" in path:
+        threading.Thread(target=pour_body, daemon=True).start()
+    else:
+        s.sendall(b"x" * 8192)
+    start, got = time.monotonic(), b""
+    try:
+        # Without a length only a clean end of the connection ends the answer.
+        while ("/unsized" in path or not got.endswith(b"refused")) and (data := s.recv(4096)):
+            got += data
+    except OSError as e:
+        got += repr(e).encode()
+    return got, time.monotonic() - start
+
+
+def refused(tmp):
+    d = tmp + "/kdc"
+    subprocess.run([kdc, "start", d], check=True, stdout=subprocess.DEVNULL)
+    started, cases, results = [], [], []
+    try:
+        root = certificate(tmp, "root")
+        for name, version in (("direct", None), ("upstream proxy", None), ("TLS 1.2 upstream", ssl.TLSVersion.TLSv1_2),
+                              ("TLS 1.3 upstream", ssl.TLSVersion.TLSv1_3)):
+            ctx = tls_context(tmp, root, version) if version else None
+            for limit, pause, gap, long_gap in ("5m", 5, 4, 7), ("0", 5, 4, 7), ("2s", 1, 0.6, 1.5):
+                ls = refusing_server(ctx, gap, long_gap)
+                p, port = start_proxy(binary, d, root[0], ls.getsockname()[1], "10s", more=(
+                    "-response-timeout", limit, *(() if ctx else ("-upstream-tls=false", "-upstream-ca", "")),
+                    *(("-noproxy", "127.0.0.1") if name == "direct" else ())))
+                started.append((p, ls))
+                at = f"127.0.0.1:{ls.getsockname()[1]}" if name == "direct" else "far.example"
+                for form in "/stalled", "/busy":
+                    cases.append((name, limit, port, at, form, pause))
+                    cases.append((name, limit, port, at, form + "/parts", 2 * gap))
+                    cases.append((name, limit, port, at, form + "/unsized", long_gap))
+                    cases.append((name, limit, port, at, form + "/unread", long_gap))
+
+        def run(name, limit, port, at, path, after):
+            got, took = refused_upload(port, at, path)
+            ok = got.startswith(b"HTTP/1.1 413 ") and got.endswith(b"refused") and after - 0.1 < took < after + 2
+            results.append(ok)
+            print(f"{'ok  ' if ok else 'FAIL'} {name}, limit {limit}, {path}: {took:.2f} s {got[-12:]!r}")
+
+        # One route after the other. All at once would keep the clients too busy.
+        for route in dict.fromkeys(case[0] for case in cases):
+            threads = [threading.Thread(target=run, args=case) for case in cases if case[0] == route]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+    finally:
+        for p, ls in started:
+            p.kill()
+            p.wait()
+            p.stderr.close()
+            ls.close()
+        subprocess.run([kdc, "stop", d], stdout=subprocess.DEVNULL)
+    assert len(results) == 96 and all(results), f"{results.count(False)} of {len(results)} failed"
+    print("PASS refused: a refused upload ends at the server once its answer pauses, and every answer comes through whole")
 
 
 def slow(tmp):
@@ -753,6 +888,8 @@ with tempfile.TemporaryDirectory() as tmp:
         agreement(tmp)
     elif what == "clocks":
         clocks(tmp)
+    elif what == "refused":
+        refused(tmp)
     elif what == "slow":
         slow(tmp)
     elif what == "tls13":

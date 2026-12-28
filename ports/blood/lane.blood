@@ -1284,7 +1284,7 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
         } else if l.slots[i].session.still_sending(now) {
             l.arm(hub, i)
             continue
-        } else {
+        } else if !l.slots[i].session.hang_up(hub.config, now) {
             let need = l.slots[i].session.expire(now)
             l.meet(hub, i, move need, now)
             if !l.slots[i].live { continue }
@@ -1337,7 +1337,15 @@ fn still_idle(mut w: Wire) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
 /// that was asked for. Answers whether anything changed.
 fn flush(mut w: Wire) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
     if !w.is_open() || w.broken || w.deaf { return false }
-    if w.tls != 0 { return w.flush_tls() }
+    if w.tls != 0 {
+        let moved = w.flush_tls()
+        if !w.hang_up || !w.fin { return moved }
+        let f = std.os.from_raw(w.fd)
+        std.sys.Net.shutdown_write(f) ?? ()
+        let _ = std.os.into_raw(move f)
+        w.hang_up = false
+        return true
+    }
     let moved = false
     let f = std.os.from_raw(w.fd)
     while w.sent < w.tx.len() {
