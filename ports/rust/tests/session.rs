@@ -281,6 +281,48 @@ async fn connect_after_a_direct_request_opens_a_fresh_connection_for_the_tunnel(
     drop(client);
 }
 
+/// A tunnel that has been quiet has no task, and one read does not take all of this. The other side
+/// begins to read late, so writes block too.
+#[tokio::test]
+async fn a_lot_of_data_after_a_pause_arrives_whole() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let (tokens, _) = ok_tokens("tok");
+    let mut cfg = config(target, tokens);
+    cfg.noproxy = NoProxy::parse("127.0.0.1");
+    let proxy = RunningProxy::start(cfg).await;
+    for size in [64 << 10, 200_000, 16 << 20] {
+        let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+        let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        while !read_some(&mut client).await.ends_with(b"\r\n\r\n") {}
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let data: Vec<u8> = (0..size)
+            .map(|i: u32| u8::try_from(i % 251).unwrap())
+            .collect();
+        let send = async {
+            client.write_all(&data).await.unwrap();
+            client.shutdown().await.unwrap();
+        };
+        let take = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut got = Vec::new();
+            server.read_to_end(&mut got).await.unwrap();
+            got
+        };
+        let ((), got) = tokio::join!(send, take);
+        assert!(got == data, "{size} bytes");
+    }
+}
+
+async fn read_some(from: &mut TcpStream) -> Vec<u8> {
+    let mut data = vec![0; 4096];
+    let count = from.read(&mut data).await.unwrap();
+    data.truncate(count);
+    data
+}
+
 #[tokio::test]
 async fn one_upstream_connection_serves_several_requests_and_only_first_has_proxy_authorization() {
     let upstream = spawn_server(|_| empty_ok()).await;
