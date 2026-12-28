@@ -594,7 +594,8 @@ used, because none promised enough.
 ### Repairs after the review
 
 One review by Astra found nine faults, eight of them with a test. All were in
-code of this round. Each repair has a test that failed before it.
+code of this round. Each repair has a test. The tests of the event loop failed on
+the reviewed commit. The one for the quota calls a function that is new.
 
 | Fault | Seen by |
 | --- | --- |
