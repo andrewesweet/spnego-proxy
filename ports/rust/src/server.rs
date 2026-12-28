@@ -4,11 +4,12 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket, ToSocketAddrs, lookup_host};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::dial::tune;
 use crate::log;
 use crate::session::{Config, refuse_full, serve};
 
@@ -16,21 +17,46 @@ const RETRY_MIN: Duration = Duration::from_millis(5);
 const RETRY_MAX: Duration = Duration::from_secs(1);
 
 /// Opens the listener. An empty host, as in `:8080`, means every address of the machine.
-pub async fn listen(address: &str) -> io::Result<TcpListener> {
+pub async fn listen(address: &str, keepalive: Option<Duration>) -> io::Result<TcpListener> {
     match address.strip_prefix(':') {
-        Some(port) => match TcpListener::bind(format!("[::]:{port}")).await {
+        Some(port) => match bind(format!("[::]:{port}"), keepalive).await {
             Ok(listener) => Ok(listener),
             // The machine has no IPv6. Any other error, such as a port in use, is the answer.
             Err(error)
                 if error.raw_os_error() == Some(libc::EAFNOSUPPORT)
                     || error.kind() == io::ErrorKind::AddrNotAvailable =>
             {
-                TcpListener::bind(format!("0.0.0.0:{port}")).await
+                bind(format!("0.0.0.0:{port}"), keepalive).await
             }
             Err(error) => Err(error),
         },
-        None => TcpListener::bind(address).await,
+        None => bind(address, keepalive).await,
     }
+}
+
+/// Linux gives an accepted connection the options of its listener, as they are at the end of the
+/// handshake. So they are set before the first client can come, and never again.
+async fn bind(address: impl ToSocketAddrs, keepalive: Option<Duration>) -> io::Result<TcpListener> {
+    let mut last = io::ErrorKind::InvalidInput.into();
+    for address in lookup_host(address).await? {
+        let open = || {
+            let socket = if address.is_ipv4() {
+                TcpSocket::new_v4()?
+            } else {
+                TcpSocket::new_v6()?
+            };
+            socket.set_reuseaddr(true)?;
+            tune(&socket, keepalive);
+            socket.bind(address)?;
+            // The length of the queue that `TcpListener::bind` asks for.
+            socket.listen(128)
+        };
+        match open() {
+            Ok(listener) => return Ok(listener),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
 }
 
 /// How long to wait after each accept error in a row, so that a lasting one, such as running out
@@ -170,7 +196,26 @@ async fn wait(
 
 #[cfg(test)]
 mod tests {
+    use socket2::SockRef;
+
     use super::*;
+
+    #[tokio::test]
+    async fn accepted_connections_have_the_options_of_the_listener() {
+        for keepalive in [None, Some(Duration::from_secs(7))] {
+            let listener = listen("127.0.0.1:0", keepalive).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let _client = tokio::net::TcpStream::connect(address).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let socket = SockRef::from(&server);
+            assert!(socket.tcp_nodelay().unwrap());
+            assert_eq!(socket.keepalive().unwrap(), keepalive.is_some());
+            if let Some(period) = keepalive {
+                assert_eq!(socket.tcp_keepalive_time().unwrap(), period);
+                assert_eq!(socket.tcp_keepalive_interval().unwrap(), period);
+            }
+        }
+    }
 
     #[test]
     fn accept_errors_wait_longer_each_time_up_to_a_second() {

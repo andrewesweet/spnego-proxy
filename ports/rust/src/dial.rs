@@ -4,6 +4,7 @@ use std::fs;
 use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
+use std::os::fd::AsFd;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -178,7 +179,7 @@ impl Dialer {
             }
             connect(deadline, &addresses).await?
         };
-        self.tune(&stream);
+        tune(&stream, self.keepalive);
         let tcp = Tracked::new(stream, Side::Server, Arc::new(Activity::new()));
         let stream = match tls {
             None => Stream::Plain(tcp),
@@ -202,16 +203,17 @@ impl Dialer {
             buf: BytesMut::new(),
         })
     }
+}
 
-    /// Sets the options every socket of the proxy has. A socket that refuses them still works.
-    pub fn tune(&self, stream: &TcpStream) {
-        let _ = stream.set_nodelay(true);
-        if let Some(period) = self.keepalive {
-            // The kernel counts in whole seconds and refuses zero.
-            let period = period.max(Duration::from_secs(1));
-            let probes = TcpKeepalive::new().with_time(period).with_interval(period);
-            let _ = SockRef::from(stream).set_tcp_keepalive(&probes);
-        }
+/// Sets the options every connection of the proxy has. A socket that refuses them still works.
+pub fn tune(socket: &impl AsFd, keepalive: Option<Duration>) {
+    let socket = SockRef::from(socket);
+    let _ = socket.set_tcp_nodelay(true);
+    if let Some(period) = keepalive {
+        // The kernel counts in whole seconds and refuses zero.
+        let period = period.max(Duration::from_secs(1));
+        let probes = TcpKeepalive::new().with_time(period).with_interval(period);
+        let _ = socket.set_tcp_keepalive(&probes);
     }
 }
 

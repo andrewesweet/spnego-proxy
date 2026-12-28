@@ -1,6 +1,5 @@
 //! The byte relay behind a CONNECT, and its idle timeout.
 
-use socket2::SockRef;
 use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io;
@@ -465,11 +464,30 @@ impl Drop for Relay {
     }
 }
 
-/// Keep abortive close armed until both ends have been passed on. In particular,
-/// dropping the task at D must not turn a truncated stream into a clean EOF.
-fn abortive(s: &impl Socket, arm: bool) {
-    if let Some(tcp) = s.tcp() {
-        let _ = SockRef::from(tcp).set_linger(arm.then_some(Duration::ZERO));
+/// A connection of a tunnel. It closes with a reset until both ends have been passed on. In
+/// particular, dropping the task at D must not turn a truncated stream into a clean EOF.
+#[derive(Debug)]
+pub(crate) struct Leg<S: Socket> {
+    stream: S,
+    clean: bool,
+}
+
+impl<S: Socket> Leg<S> {
+    pub(crate) fn new(stream: S) -> Self {
+        Self {
+            stream,
+            clean: false,
+        }
+    }
+}
+
+impl<S: Socket> Drop for Leg<S> {
+    fn drop(&mut self) {
+        if !self.clean
+            && let Some(tcp) = self.stream.tcp()
+        {
+            let _ = tcp.set_zero_linger();
+        }
     }
 }
 
@@ -492,12 +510,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Socket> Peer for S {}
 
 /// Each surviving socket has its own F. After an abort its remaining bytes still
 /// count. After T the only remaining work is to wait for acknowledgements.
-async fn drain(peer: &mut Option<impl Peer>, flow: &mut Flow, deliver: bool) {
+async fn drain(peer: &mut Option<Leg<impl Peer>>, flow: &mut Flow, deliver: bool) {
     drain_open(peer.as_mut().expect("open"), flow, deliver).await;
     *peer = None;
 }
 
-async fn drain_open(peer: &mut impl Peer, flow: &mut Flow, deliver: bool) {
+async fn drain_open(leg: &mut Leg<impl Peer>, flow: &mut Flow, deliver: bool) {
+    let peer = &mut leg.stream;
     if peer.tcp().is_none() {
         return;
     }
@@ -516,7 +535,7 @@ async fn drain_open(peer: &mut impl Peer, flow: &mut Flow, deliver: bool) {
         }
         if eof && peer.tls12() {
             let _ = Pin::new(&mut *peer).poll_shutdown(cx);
-            abortive(peer, false);
+            leg.clean = true;
             return Poll::Ready(Ok(()));
         }
         if deliver {
@@ -566,8 +585,8 @@ impl Relay {
     /// has room for each argument twice, and what follows the relay has its own allocations.
     pub(crate) async fn run<A, B>(
         &mut self,
-        client: &mut Option<A>,
-        server: &mut Option<B>,
+        client: &mut Option<Leg<A>>,
+        server: &mut Option<Leg<B>>,
         activity: &Activity,
         idle: Option<Duration>,
     ) -> End
@@ -576,11 +595,10 @@ impl Relay {
         B: AsyncRead + AsyncWrite + Unpin + Socket,
     {
         let (up, down) = (&mut self.up, &mut self.down);
-        let (Some(a), Some(b)) = (client.as_mut(), server.as_mut()) else {
+        let (Some(near), Some(far)) = (client.as_mut(), server.as_mut()) else {
             return End::Finished;
         };
-        abortive(a, true);
-        abortive(b, true);
+        let (a, b) = (&mut near.stream, &mut far.stream);
         let tls12 = b.tls12();
         let mut down_first = false;
         activity.touch();
@@ -637,8 +655,7 @@ impl Relay {
         match result {
             Some(Ok(())) => {
                 self.reason = "completed";
-                abortive(a, false);
-                abortive(b, false);
+                (near.clean, far.clean) = (true, true);
                 *server = None;
                 if tls12 {
                     Box::pin(crate::session::linger(a)).await;
@@ -697,6 +714,11 @@ where
     B: AsyncRead + AsyncWrite + Unpin + Socket,
 {
     Relay::new(&[], None)
-        .run(&mut Some(client), &mut Some(server), activity, idle)
+        .run(
+            &mut Some(Leg::new(client)),
+            &mut Some(Leg::new(server)),
+            activity,
+            idle,
+        )
         .await
 }

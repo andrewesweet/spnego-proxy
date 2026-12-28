@@ -28,7 +28,7 @@ use crate::http::head::{
 use crate::http::wire::{Patience, Progress, ReadError, Source};
 use crate::log;
 use crate::net::{AllowList, ConnectPorts, Endpoint, NoProxy};
-use crate::tunnel::{Activity, End, Prefixed, Relay, Side, Tracked};
+use crate::tunnel::{Activity, End, Leg, Prefixed, Relay, Side, Tracked};
 
 /// Everything the sessions share.
 pub struct Config {
@@ -155,8 +155,8 @@ struct Session<'a> {
 
 /// A client and a server that talk to each other through this proxy.
 struct Tunnel {
-    client: Option<Prefixed<Tracked<TcpStream>>>,
-    server: Option<Prefixed<Stream>>,
+    client: Option<Leg<Prefixed<Tracked<TcpStream>>>>,
+    server: Option<Leg<Prefixed<Stream>>>,
     activity: Arc<Activity>,
     relay: Relay,
 }
@@ -189,7 +189,6 @@ async fn converse(
     config: Arc<Config>,
     shutdown: CancellationToken,
 ) -> Option<Box<Tunnel>> {
-    config.dialer.tune(&client);
     log!(Debug, "new client", "client_addr" => client_addr);
     let mut session = Session {
         config: &config,
@@ -266,8 +265,8 @@ impl Session<'_> {
                 let activity = server.activity();
                 let client = Tracked::new(client, Side::Client, Arc::clone(&activity));
                 return Some(Box::new(Tunnel {
-                    client: Some(Prefixed::new(buf, client)),
-                    server: Some(Prefixed::new(server.buf, server.stream)),
+                    client: Some(Leg::new(Prefixed::new(buf, client))),
+                    server: Some(Leg::new(Prefixed::new(server.buf, server.stream))),
                     activity,
                     relay: Relay::new(&answer, Some((self.client_addr, target, upstream))),
                 }));
