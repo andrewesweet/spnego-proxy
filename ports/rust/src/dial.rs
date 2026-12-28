@@ -17,7 +17,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::task::coop::unconstrained;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -148,7 +148,8 @@ impl Dialer {
     }
 
     pub async fn direct(&self, target: &Endpoint, end: Option<Instant>) -> Result<Conn, DialError> {
-        self.dial(&target.to_string(), None, end).await
+        self.dial(&target.to_string(), None, Speaker::Unknown, end)
+            .await
     }
 
     pub async fn upstream(
@@ -156,19 +157,20 @@ impl Dialer {
         upstream: &Upstream,
         end: Option<Instant>,
     ) -> Result<Conn, DialError> {
-        self.dial(&upstream.address, upstream.tls.as_ref(), end)
-            .await
+        let tls = upstream.tls.as_ref();
+        self.dial(&upstream.address, tls, Speaker::Proxy, end).await
     }
 
     async fn dial(
         &self,
         address: &str,
         tls: Option<&Tls>,
+        speaker: Speaker,
         end: Option<Instant>,
     ) -> Result<Conn, DialError> {
         let deadline = self.deadline(end);
         let stream = if let Ok(addr) = address.parse::<SocketAddr>() {
-            connect(deadline, &[addr]).await?
+            connect(deadline, &[addr], speaker).await?
         } else {
             let addresses = within(deadline, tokio::net::lookup_host(address))
                 .await
@@ -186,7 +188,7 @@ impl Dialer {
             if addresses.is_empty() {
                 return Err((ProxyError::Dns, io::ErrorKind::NotFound.into()));
             }
-            connect(deadline, &addresses).await?
+            connect(deadline, &addresses, speaker).await?
         };
         self.tune(&stream);
         let tcp = Tracked::new(stream, Side::Server, Arc::new(Activity::new()));
@@ -251,8 +253,37 @@ pub(crate) async fn by<T>(at: Instant, work: impl Future<Output = T>) -> Option<
 pub(crate) async fn connect_tcp(
     deadline: Option<Instant>,
     addresses: &[SocketAddr],
+    speaker: Speaker,
 ) -> io::Result<TcpStream> {
-    try_addresses(deadline, addresses, TcpStream::connect).await
+    try_addresses(deadline, addresses, |address| open(address, speaker)).await
+}
+
+/// Who sends the first byte on a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Speaker {
+    /// This proxy, as soon as there is a connection.
+    Proxy,
+    /// Perhaps the other side, as in a tunnel to a mail server.
+    Unknown,
+}
+
+async fn open(address: SocketAddr, speaker: Speaker) -> io::Result<TcpStream> {
+    socket(address, speaker)?.connect(address).await
+}
+
+fn socket(address: SocketAddr, speaker: Speaker) -> io::Result<TcpSocket> {
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    if speaker == Speaker::Proxy {
+        // The first data completes the handshake, without an ACK of its own before it. That saves a
+        // segment. Linux can also reset a connection if both arrive together on two processors.
+        // A server that speaks first would have to wait for its ACK, up to 200 ms.
+        let _ = SockRef::from(&socket).set_tcp_quickack(false);
+    }
+    Ok(socket)
 }
 
 /// Give the first address a head start, then try the other family if present.
@@ -330,17 +361,20 @@ async fn try_addresses<T, F: Future<Output = io::Result<T>>>(
 async fn connect(
     deadline: Option<Instant>,
     addresses: &[SocketAddr],
+    speaker: Speaker,
 ) -> Result<TcpStream, DialError> {
-    connect_tcp(deadline, addresses).await.map_err(|e| {
-        let cause = match e.kind() {
-            io::ErrorKind::TimedOut => ProxyError::ConnectionTimeout,
-            io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable => {
-                ProxyError::Unroutable
-            }
-            _ => ProxyError::ConnectionRefused,
-        };
-        (cause, e)
-    })
+    connect_tcp(deadline, addresses, speaker)
+        .await
+        .map_err(|e| {
+            let cause = match e.kind() {
+                io::ErrorKind::TimedOut => ProxyError::ConnectionTimeout,
+                io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable => {
+                    ProxyError::Unroutable
+                }
+                _ => ProxyError::ConnectionRefused,
+            };
+            (cause, e)
+        })
 }
 
 /// The upstream proxy: its address, and how to speak TLS to it.
@@ -458,6 +492,18 @@ impl ServerCertVerifier for AcceptAnyCertificate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Once there is a connection, the kernel no longer tells what it was asked for.
+    #[tokio::test]
+    async fn only_a_server_that_waits_for_the_proxy_gets_no_separate_ack() {
+        for address in ["127.0.0.1:1", "[::1]:1"] {
+            let address = address.parse().unwrap();
+            for (speaker, at_once) in [(Speaker::Proxy, false), (Speaker::Unknown, true)] {
+                let socket = socket(address, speaker).unwrap();
+                assert_eq!(SockRef::from(&socket).tcp_quickack().unwrap(), at_once);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn issuing_ca_alone_trusts_a_full_wildcard_but_not_a_partial_one() {
