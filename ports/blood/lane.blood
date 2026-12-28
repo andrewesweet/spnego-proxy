@@ -56,6 +56,8 @@ const EOPNOTSUPP: i32 = 95
 pub enum Mail {
     Token { slot: u64, serial: u64, result: Result<str, TokenError>, generation: u64, joined: bool, retry_at: u64 }
     Names { slot: u64, serial: u64, result: Result<Vec<str>, str> }
+    /// A connection that another loop accepted. Its place is taken already.
+    Client { fd: i32, above: bool }
 }
 
 pub struct Mailbox {
@@ -139,6 +141,8 @@ pub struct Hub {
     listener: i32
     lanes: u64
     boxes: Vec<Mailbox>
+    /// The connections of each loop, with those on their way to it.
+    loads: std.sync.Mutex<Vec<u64>>
     tokens: std.sync.Channel<TokenEvent>
     names: std.sync.Channel<NameAsk>
     upstream_names: std.sync.Channel<NameAsk>
@@ -161,6 +165,7 @@ pub fn Hub.new(move config: Config, move listener: std.os.Fd, move boxes: Vec<Ma
         config
         listener: std.os.into_raw(move listener)
         lanes: boxes.len()
+        loads: std.sync.Mutex.new(Vec.filled(boxes.len(), 0))
         boxes
         tokens: std.sync.Channel.unbounded()
         names: std.sync.Channel.unbounded()
@@ -192,7 +197,8 @@ pub fn Hub.dismiss(h: Hub) {
 }
 
 pub fn Hub.free(move h: Hub) {
-    let Hub { boxes, tokens, names, upstream_names, finished, backoff, .. } = move h
+    let Hub { boxes, tokens, names, upstream_names, finished, backoff, loads, .. } = move h
+    let _ = std.sync.Mutex.into_inner(move loads)
     let _ = std.sync.Mutex.into_inner(move backoff)
     free_boxes(move boxes)
     std.sync.Channel.release(move tokens)
@@ -522,6 +528,11 @@ pub fn run_lane(hub: Hub, id: u64)
     }
     std.sys.Poll.close(mut l.poller) ?? ()
     l.pipes.close()
+    // From here on the other loops keep what they accept.
+    hub.boxes[id].letters.close()
+    while hub.boxes[id].letters.try_recv() is .Ok(mail) {
+        if mail is .Client { fd, .. } { close_raw(fd) }
+    }
     let _ = hub.ended.fetch_add(1, .SeqCst)
     let _ = hub.finished.send(())
 }
@@ -622,6 +633,7 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
                 }
                 l.serve(hub, slot, now)
             },
+            .Client { fd, above } => l.admit(hub, fd, now, above),
         }
     }
 }
@@ -650,13 +662,36 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
         if took { l.give_back(hub) } else { hub.free_extra() }
     }
     match outcome {
-        .Client(fd) => l.admit(hub, fd, now, !took),
+        .Client(fd) => {
+            let to = hub.choose(l.id)
+            if to != l.id {
+                if hub.boxes[to].letters.send(.Client { fd, above: !took }).is_ok() {
+                    hub.boxes[to].waker.wake()
+                    return
+                }
+                hub.loads.with { mut loads => loads[l.id] += 1 }
+            }
+            l.admit(hub, fd, now, !took)
+        },
         .Nobody => (),
         .Wait(until) => l.pause_accepting(hub, until),
         .Failed { kind, delay } => {
             Log.event(.Error, "accept error", [attr("error", io_text(kind)), attr("retry_in", show_duration(delay.to_i64()))])
             l.pause_accepting(hub, now + delay)
         },
+    }
+}
+
+/// Counts a new connection for the loop with the fewest, and returns that loop.
+/// `own` wins a tie, which saves a letter.
+fn Hub.choose(h: Hub, own: u64) -> u64 {
+    h.loads.with { mut loads =>
+        let best = own
+        for i in 0..loads.len() {
+            if loads[i] < loads[best] { best = i }
+        }
+        loads[best] += 1
+        best
     }
 }
 
@@ -924,6 +959,7 @@ fn Lane.close(mut l: Lane, hub: Hub, i: u64, reset: bool) needs { std.sys.Net, S
     }
     l.closed.push(i)
     l.live -= 1
+    hub.loads.with { mut loads => loads[l.id] -= 1 }
     if old.session.above { hub.free_extra() } else { l.give_back(hub) }
 }
 

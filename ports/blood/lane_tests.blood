@@ -138,6 +138,7 @@ fn new_rig() -> Rig
     }
     let l = Lane.new(0, poller)
     let _ = hub.active.fetch_add(1, .SeqCst)
+    let _ = hub.choose(0)
     l.admit(hub, client_side, 0, false)
     l.slots[0].session.server = server
     l.slots[0].session.bound = "peer.example:443"
@@ -356,6 +357,27 @@ test "a loop whose poller fails gives its connections and their places back" {
 /// How many events the loop would wake up for now.
 fn Rig.woken(mut r: Rig) -> u64 needs { std.sys.Poll } {
     std.sys.Poll.wait(mut r.l.poller, mut r.ready, .Some(0)) ?? 0
+}
+
+test "a new connection goes to the loop with the fewest" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, Log.Live(false) } {
+        let r = new_rig()?
+        // The rig's tunnel is in loop 0. Loop 1 has nothing.
+        r.hub.loads.with { mut loads => loads.push(0) }
+        assert r.hub.choose(0) == 1 && r.hub.choose(1) == 1
+        assert r.hub.choose(1) == 0
+        // The connection of a letter is served, and counts until it ends.
+        let (near, far) = socket_pair()
+        let _ = r.hub.active.fetch_add(1, .SeqCst)
+        r.hub.boxes[0].post(.Client { fd: near, above: false })
+        r.turn()
+        assert r.l.live == 2
+        close_raw(far)
+        r.turn()
+        r.turn()
+        assert r.is_live() && r.hub.loads.with { mut loads => loads[0] } == 1
+        r.end()
+    }
 }
 
 test "only the first free place wakes the loops" {
