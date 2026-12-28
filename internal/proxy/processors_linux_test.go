@@ -45,6 +45,40 @@ func TestProcessorPlan(t *testing.T) {
 	}
 }
 
+// TestProcessorsFollowTheSystem changes the limit of the system under load, as
+// a new quota for a container does.
+func TestProcessorsFollowTheSystem(t *testing.T) {
+	now := time.Now()
+	system, using := 4, 4
+	p := &processorPlan{limit: 4, using: 4, looked: now, set: func(n int) { using = n }}
+	p.system = func() int { using = system; return system }
+	busyUntil := func(after time.Duration, want int) {
+		t.Helper()
+		for end := now.Add(after); now.Before(end); {
+			now = now.Add(processorsLook)
+			p.follow(now, float64(using))
+		}
+		if using != want || p.using != want {
+			t.Errorf("limit %d: %d processors, and the plan has %d", system, using, p.using)
+		}
+	}
+	busyUntil(processorsLimitLook/2, 4)
+	system = 8
+	busyUntil(processorsLimitLook, 8)
+	system = 2
+	busyUntil(processorsLimitLook+processorsLook, 2)
+
+	// Between one and the limit the number stays what the load needs.
+	system = 8
+	for range 4 * processorsLimitLook / processorsLook {
+		now = now.Add(processorsLook)
+		p.follow(now, 1.5)
+	}
+	if using != 4 {
+		t.Errorf("%d processors for a load of 1.5", using)
+	}
+}
+
 func TestProcessCPUGrows(t *testing.T) {
 	before := processCPU()
 	for start := time.Now(); time.Since(start) < 20*time.Millisecond; { //nolint:revive // it burns time

@@ -19,6 +19,9 @@ const (
 	processorsLook     = 10 * time.Millisecond
 	processorsIdleLook = 100 * time.Millisecond // while the process does next to nothing
 	processorsIdle     = 0.02
+
+	// How often to look at the limit of the system, which can change.
+	processorsLimitLook = time.Second
 )
 
 // SpareProcessors lets the process use no more processors than its load needs,
@@ -26,7 +29,14 @@ const (
 func SpareProcessors() {
 	if n := runtime.GOMAXPROCS(0); n > 1 {
 		processorLimit.Store(int32(n)) //nolint:gosec // a number of processors
-		go (&processorPlan{limit: n, using: n}).run()
+		p := &processorPlan{limit: n, using: n, looked: time.Now(), set: func(n int) { runtime.GOMAXPROCS(n) }}
+		if os.Getenv("GOMAXPROCS") == "" {
+			p.system = func() int {
+				runtime.SetDefaultGOMAXPROCS()
+				return runtime.GOMAXPROCS(0)
+			}
+		}
+		go p.run()
 	}
 }
 
@@ -37,30 +47,42 @@ var processorLimit atomic.Int32
 type processorPlan struct {
 	limit, using int
 	calmSince    time.Time // zero if the load needs all of them
+
+	set func(n int)
+
+	// system makes the process use what Go would use and returns that number. It
+	// is nil if the user has set one.
+	system func() int
+	looked time.Time // when system was last called
 }
 
 func (p *processorPlan) run() {
-	followsSystem := os.Getenv("GOMAXPROCS") == ""
 	at, cpu := time.Now(), processCPU()
 	for wait := processorsLook; ; {
 		time.Sleep(wait)
 		now, used := time.Now(), processCPU()
 		load := float64(used-cpu) / float64(now.Sub(at))
 		at, cpu = now, used
-		if n := p.next(now, load); n != p.using {
-			if n > p.using && followsSystem {
-				// Go follows changes of the limits for a container only until
-				// somebody sets a number. So look at them here.
-				runtime.SetDefaultGOMAXPROCS()
-				p.limit = runtime.GOMAXPROCS(0)
-				n = min(n, p.limit)
-			}
-			runtime.GOMAXPROCS(n)
-			p.using, p.calmSince = n, time.Time{}
-		}
+		p.follow(now, load)
 		if wait = processorsLook; load < processorsIdle && p.using == 1 {
 			wait = processorsIdleLook
 		}
+	}
+}
+
+// follow sets the number of processors for a load.
+func (p *processorPlan) follow(now time.Time, load float64) {
+	n := p.next(now, load)
+	// Go follows changes of the limits for a container only until somebody sets a
+	// number. So look at them here. One processor is never too many, and there is
+	// a look before there are more.
+	if p.system != nil && (n > p.using || p.using > 1 && now.Sub(p.looked) >= processorsLimitLook) {
+		p.looked, p.limit = now, p.system()
+		p.using, n = p.limit, min(n, p.limit)
+	}
+	if n != p.using {
+		p.set(n)
+		p.using, p.calmSince = n, time.Time{}
 	}
 }
 
