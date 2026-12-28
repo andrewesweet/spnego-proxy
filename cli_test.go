@@ -316,3 +316,20 @@ func TestCLIRejectsOutOfRangeThresholds(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildConfigShortDialTimeout(t *testing.T) {
+	c, _, err := parseFlags(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.DialTimeout = 200 * time.Millisecond
+	cfg := buildConfig(c, nil, "test-pseudonym")
+	d := cfg.UpstreamTLS.Dialer
+	if cfg.DialTimeout != c.DialTimeout || d.Timeout != c.DialTimeout {
+		t.Fatalf("direct timeout %v, upstream timeout %v", cfg.DialTimeout, d.Timeout)
+	}
+	// Zero selects Go's default delay of 300 ms, after this deadline.
+	if d.FallbackDelay <= 0 || d.FallbackDelay >= c.DialTimeout {
+		t.Fatalf("fallback delay %v leaves no time for the other address family", d.FallbackDelay)
+	}
+}

@@ -18,8 +18,10 @@ import (
 	"github.com/jcmturner/gokrb5/v8/client"
 	"github.com/jcmturner/gokrb5/v8/config"
 	"github.com/jcmturner/gokrb5/v8/credentials"
+	"github.com/jcmturner/gokrb5/v8/iana/nametype"
 	"github.com/jcmturner/gokrb5/v8/messages"
 	"github.com/jcmturner/gokrb5/v8/spnego"
+	"github.com/jcmturner/gokrb5/v8/types"
 	"golang.org/x/term"
 )
 
@@ -60,7 +62,7 @@ type Gokrb5TokenProvider struct {
 	// is reused while ticketRefreshAt is in the future; past that point the next
 	// acquisition logs in again and replaces it. It holds no password and runs
 	// no renewal goroutine, so reusing it cannot log in outside GetToken.
-	ticketClient    *client.Client
+	ticketClient    *ticketSession
 	ticketRefreshAt time.Time
 	// stdinPassword holds the password when it was typed at a terminal
 	// (-password-file omitted): there is no file to re-read, so the provider
@@ -138,6 +140,14 @@ func NewGokrb5TokenProvider(user, realm, cfgFile, passwordFile, proxy, explicitS
 	if err != nil {
 		return nil, fmt.Errorf("failed to load kerberos config: %w", err)
 	}
+	// The parser drops unsupported types without reporting an empty list.
+	// Refuse before prompting for a password or starting a login.
+	if len(cfg.LibDefaults.DefaultTktEnctypeIDs) == 0 {
+		return nil, errors.New("default_tkt_enctypes has no supported encryption types (use space-separated names)")
+	}
+	if len(cfg.LibDefaults.DefaultTGSEnctypeIDs) == 0 {
+		return nil, errors.New("default_tgs_enctypes has no supported encryption types (use space-separated names)")
+	}
 
 	// Read the password once at start-up so a missing file, insecure
 	// permissions, or a non-terminal stdin fail here rather than on the first
@@ -187,7 +197,14 @@ func (p *Gokrb5TokenProvider) readPassword() ([]byte, error) {
 // GetToken acquires a SPNEGO credential and initializes a security context
 // via gokrb5, returning the base64-encoded SPNEGO token. It is safe for
 // concurrent use.
-func (p *Gokrb5TokenProvider) GetToken() (string, error) {
+func (p *Gokrb5TokenProvider) GetToken() (_ string, err error) {
+	// Treat a library panic as an acquisition failure. Keep the reply
+	// and the panic value out of errors and logs.
+	defer func() {
+		if recover() != nil {
+			err = &NegotiationError{authError{msg: "invalid Kerberos reply"}}
+		}
+	}()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -202,8 +219,7 @@ func (p *Gokrb5TokenProvider) GetToken() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	spnegoClient := spnego.SPNEGOClient(krbClient, p.spn)
-	token, err := spnegoClient.InitSecContext()
+	token, err := p.serviceToken(krbClient)
 	if err != nil {
 		return "", &NegotiationError{authError{msg: fmt.Sprintf("could not initialize context: %v", err), cause: err}}
 	}
@@ -214,11 +230,77 @@ func (p *Gokrb5TokenProvider) GetToken() (string, error) {
 	return base64.StdEncoding.EncodeToString(b), nil
 }
 
+// GetServiceTicket hides the reply times and caches before the caller can
+// check them. Request the reply directly and reuse only a checked grant.
+type ticketSession struct {
+	*client.Client
+	tgt     messages.Ticket
+	key     types.EncryptionKey
+	service *messages.TGSRep
+}
+
+func (p *Gokrb5TokenProvider) serviceToken(session *ticketSession) (*spnego.SPNEGOToken, error) {
+	rep := session.service
+	if rep == nil || !time.Now().Before(rep.DecryptedEncPart.EndTime) {
+		spn := types.NewPrincipalName(nametype.KRB_NT_PRINCIPAL, p.spn)
+		realm := session.Credentials.Realm()
+		tgt, key := session.tgt, session.key
+		target := p.cfg.ResolveRealm(spn.NameString[len(spn.NameString)-1])
+		if target != "" && target != realm {
+			cross := types.PrincipalName{NameType: nametype.KRB_NT_SRV_INST, NameString: []string{"krbtgt", target}}
+			grant, err := p.requestGrant(session.Client, cross, realm, tgt, key)
+			if err != nil {
+				return nil, err
+			}
+			tgt, key, realm = grant.Ticket, grant.DecryptedEncPart.Key, target
+		}
+		grant, err := p.requestGrant(session.Client, spn, realm, tgt, key)
+		if err != nil {
+			return nil, err
+		}
+		rep = grant
+		session.service = grant
+	}
+	init, err := spnego.NewNegTokenInitKRB5(session.Client, rep.Ticket, rep.DecryptedEncPart.Key)
+	if err != nil {
+		return nil, err
+	}
+	return &spnego.SPNEGOToken{Init: true, NegTokenInit: init}, nil
+}
+
+func (p *Gokrb5TokenProvider) requestGrant(cl *client.Client, name types.PrincipalName, realm string, tgt messages.Ticket, key types.EncryptionKey) (*messages.TGSRep, error) {
+	_, rep, err := cl.TGSREQGenerateAndExchange(name, realm, tgt, key, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.checkGrant(rep.DecryptedEncPart, time.Now()); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+// A recent login can satisfy gokrb5's clock check even if the new
+// ticket starts outside the tolerance. Only an omitted start inherits
+// the authentication time. Skew never extends the end of a ticket.
+func (p *Gokrb5TokenProvider) checkGrant(part messages.EncKDCRepPart, now time.Time) error {
+	start := part.StartTime
+	if start.IsZero() {
+		start = part.AuthTime
+	}
+	if now.Sub(start).Abs() > p.cfg.LibDefaults.Clockskew {
+		return errors.New("ticket start exceeds configured clockskew")
+	}
+	if !now.Before(part.EndTime) {
+		return errors.New("expired ticket")
+	}
+	return nil
+}
+
 // ticketGrantingClient returns a client that mints service tickets without a
 // password login. A cached client is reused while its TGT has lifetime left;
 // otherwise the password login runs here, inside GetToken, where the circuit
 // breaker counts it.
-func (p *Gokrb5TokenProvider) ticketGrantingClient() (*client.Client, error) {
+func (p *Gokrb5TokenProvider) ticketGrantingClient() (*ticketSession, error) {
 	if p.ticketClient != nil && time.Now().Before(p.ticketRefreshAt) {
 		return p.ticketClient, nil
 	}
@@ -247,7 +329,7 @@ func (p *Gokrb5TokenProvider) ticketGrantingClient() (*client.Client, error) {
 // The returned client has only cached tickets, so service-ticket acquisition
 // cannot fall back to a password login, even if the TGT expires during the call.
 // The returned deadline is when the cached TGT should be replaced.
-func (p *Gokrb5TokenProvider) acquireCredential(passwd []byte) (*client.Client, time.Time, error) {
+func (p *Gokrb5TokenProvider) acquireCredential(passwd []byte) (*ticketSession, time.Time, error) {
 	passwordClient := client.NewWithPassword(p.user, p.realm, string(passwd), p.cfg, p.settings...)
 	clear(passwd)
 	defer passwordClient.Destroy()
@@ -258,6 +340,11 @@ func (p *Gokrb5TokenProvider) acquireCredential(passwd []byte) (*client.Client, 
 	rep, err := passwordClient.ASExchange(passwordClient.Credentials.Domain(), req, 0)
 	if err != nil {
 		return nil, time.Time{}, err
+	}
+	// A delayed login reply can already have expired. We now pass the
+	// TGT to the exchange directly, so check it before the first use.
+	if !time.Now().Before(rep.DecryptedEncPart.EndTime) {
+		return nil, time.Time{}, errors.New("expired ticket")
 	}
 	ticket, err := rep.Ticket.Marshal()
 	if err != nil {
@@ -282,7 +369,8 @@ func (p *Gokrb5TokenProvider) acquireCredential(passwd []byte) (*client.Client, 
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	return krbClient, tgtRefreshDeadline(rep.DecryptedEncPart), nil
+	session := &ticketSession{Client: krbClient, tgt: rep.Ticket, key: rep.DecryptedEncPart.Key}
+	return session, tgtRefreshDeadline(rep.DecryptedEncPart), nil
 }
 
 // tgtRefreshDeadline is when a cached TGT should be replaced: 5/6 through its

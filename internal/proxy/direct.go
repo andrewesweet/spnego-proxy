@@ -49,7 +49,7 @@ func dialDirect(host string, timeout time.Duration) (net.Conn, string, error) {
 	if _, _, err := net.SplitHostPort(target); err != nil {
 		target = net.JoinHostPort(target, "80")
 	}
-	dialer := net.Dialer{Timeout: timeout}
+	dialer := NewTCPDialer(timeout)
 	conn, err := dialer.Dial("tcp", target)
 	return conn, target, err
 }
@@ -146,7 +146,7 @@ func (s *ClientSession) nextDirectRequest(conn net.Conn, upstreamReader interfac
 		if errors.Is(rerr, errSessionShutdown) {
 			slog.Debug("shutdown, closing idle noproxy connection", "target", target, "client_addr", s.clientAddr)
 		} else {
-			slog.Debug("noproxy keep-alive loop ended", "error", rerr, "target", target, "iter", iter, "client_addr", s.clientAddr)
+			slog.Debug("noproxy keep-alive loop ended", "error", requestReadLogError(rerr), "target", target, "iter", iter, "client_addr", s.clientAddr)
 		}
 		return nil, false
 	}

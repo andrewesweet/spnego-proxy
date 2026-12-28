@@ -238,6 +238,15 @@ CONNECT tunnels are restricted to port 443 by default. Use
 `-connect-ports` with a comma-separated list to allow additional ports,
 or `-connect-ports '*'` to allow all ports.
 
+### Connecting to a host with both IPv4 and IPv6
+
+The preferred address family normally gets a 250 ms head start.
+If it stalls, the delay before trying the other family is a quarter
+of `-dial-timeout`, bounded to 10–250 ms. With no dial limit, the
+delay is 250 ms. The timer starts after DNS, so a slow lookup may
+leave too little time for the second attempt. This applies to both
+upstream proxies and direct connections.
+
 ### Idle tunnel timeout
 
 CONNECT tunnels are closed after 5 minutes of inactivity by default.
@@ -272,6 +281,18 @@ link. A custom CA can be provided with `-upstream-ca`.
   affect authentication behavior.
 - Run the proxy in an environment where unauthorized modification of
   these files and variables is not possible.
+
+In password mode, use spaces between encryption type names in
+`default_tkt_enctypes` (login) and `default_tgs_enctypes` (service
+tickets) in `[libdefaults]`. If either list contains no supported
+type, the proxy names the setting and exits before reading the
+password or contacting a KDC.
+
+For each new service ticket, the start time must be within
+`clockskew` of the proxy clock. A recent login cannot excuse a
+different service clock. If the reply omits the start time, the
+authentication time applies. The proxy never extends the ticket's
+expiry by the clock tolerance.
 
 ### Password handling
 
