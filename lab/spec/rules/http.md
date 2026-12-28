@@ -434,23 +434,47 @@ agreement never commits a tunnel.
 
 > [RFC 9112 §9.5] A client sending a message body SHOULD monitor the network connection for an error response while it is transmitting the request.
 
-**Source:** RFC, deadlock hazard and product decision.
-**Level:** SHOULD in the RFC, MUST for this proxy on both routes.
+> [RFC 9112 §9.5] If the client sees a response that indicates the server does not wish to receive the message body and is closing the connection, the client SHOULD immediately cease transmitting the body and close its side of the connection.
+
+> [RFC 9112 §6.3] Otherwise, this is a response message without a declared message body length, so the message body length is determined by the number of octets received prior to the server closing the connection.
+
+> [RFC 9112 §8] A response that has neither chunked transfer coding nor Content-Length is terminated by closure of the connection and, if the header section was received intact, is considered complete unless an error was indicated by the underlying connection
+
+**Source:** RFC, deadlock hazard and product decision. The exception for an
+answer without a declared length rests on the framing in RFC 9112 §6.3 and
+§8. The pause and its length are our own choice.
+**Level:** SHOULD in the RFC, MUST for this proxy on both routes. **The
+pause departs from the word "immediately" in RFC 9112 §9.5** for the end of
+sending, not for the upload.
 **Reading:** The proxy acts as the server's client. If the server refuses
 the upload and stops reading, waiting for the next write can hide the
 answer forever. A successful answer can precede the end of the upload.
+A server can take the end of the proxy's side for a client that has left,
+and drop the rest of its answer. Another server sends the rest only after
+it has read that end. The pause serves both. If only the end of the
+connection ends the answer, a server that drops the rest makes a cut answer
+look whole. There the proxy never causes that end.
 **Rule:** Monitor the server even during a blocked write. On a final 4xx
 or 5xx, stop the upload and relay the error and its body. The existing
 407 handling still applies. With a reading client, forward a complete
 short error within one second of receiving it. R covers gaps in response
-data. Close the server connection. Send Connection: close, end sending
+data. Go on relaying after the upload has stopped. End sending to the
+server only when no part of the answer has come for 5 s, or for half of R
+if R is on and shorter than 10 s. Each part starts this pause again. Keep
+relaying after that end too. If the answer has neither a Content-Length
+nor chunked coding, so that only the end of the connection ends it, do not
+end sending before the answer is over. Close the server connection once
+the answer is over. Send Connection: close, end sending
 to the client and drain its input within F so that further upload bytes
 cannot destroy the answer. Stop uploading if the server closes. For a
 2xx or 3xx while the server still reads, deliver both bodies in full.
 The rules for Expect: 100-continue are unchanged.
 **Freedom:** When to relay an early non-error response if both bodies
-complete.
-**Broken by:** Waiting for the entire upload before reading a 413.
+complete. If the stop cuts a TLS record on its way to the server, the proxy
+may finish that record before it ends sending, or end only the transport.
+**Broken by:** Waiting for the entire upload before reading a 413. Ending
+sending to the server together with the upload. Never ending it while the
+server waits for that. Ending it in an answer without a declared length.
 **Undecided:** The observation allows one second of timing tolerance.
 
 ### HTTP-19 Forward path and query octet for octet
