@@ -48,6 +48,8 @@ pub struct Wire {
     pub finish: bool = false
     /// Our stream has ended.
     pub fin: bool = false
+    /// Both streams of a tunnel are over, so closing the connection ends ours.
+    closing: bool = false
     /// End the transport under TLS as well.
     hang_up: bool = false
     /// Reading or writing failed.
@@ -109,6 +111,9 @@ fn Wire.lose(mut w: Wire) {
     w.sent = 0
     w.piped = 0
 }
+
+/// The kernel has everything that goes out before the end of our stream.
+fn Wire.is_out(w: Wire) -> bool { w.fin || (w.tls == 0 && w.waiting() == 0) }
 
 fn Wire.has_room(w: Wire) -> bool { w.piped == 0 && w.waiting() < HIGH_WATER }
 
@@ -1099,6 +1104,10 @@ fn Session.on_tunnel(mut s: Session, now: u64) -> Turn {
     if s.client.fin && s.server.fin {
         s.reason = "completed"
         return .Ask(.Close(false))
+    }
+    if s.client.finish && s.server.finish && s.client.is_out() && s.server.is_out() {
+        s.client.closing = true
+        s.server.closing = true
     }
     .Wait
 }

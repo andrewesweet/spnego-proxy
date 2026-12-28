@@ -138,7 +138,7 @@ fn new_rig() -> Rig
     }
     let l = Lane.new(0, poller)
     let _ = hub.active.fetch_add(1, .SeqCst)
-    l.admit(hub, client_side, 0, false)
+    l.admit(hub, client_side, std.sys.SocketAddr.unspecified(0), 0, false)
     l.slots[0].session.server = server
     l.slots[0].session.bound = "peer.example:443"
     l.slots[0].session.phase = .Tunnel
@@ -438,7 +438,7 @@ test "a setup with an earlier limit that arrives while the loop sleeps ends at i
         let second = wire_on(near)
         let _ = r.hub.active.fetch_add(1, .SeqCst)
         say(mut second, ask)
-        r.l.admit(r.hub, side, 300 * MS, false)
+        r.l.admit(r.hub, side, std.sys.SocketAddr.unspecified(0), 300 * MS, false)
         for _ in 0..RIG_TURNS {
             if r.l.slots[1].session.phase is .Token { break }
             r.turn()
