@@ -16,6 +16,7 @@ pub mod http;
 pub mod log;
 pub mod net;
 pub mod random;
+pub mod rest;
 pub mod server;
 pub mod session;
 pub mod splice;

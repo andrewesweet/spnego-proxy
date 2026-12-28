@@ -9,7 +9,10 @@ use std::task::{Context, Poll, ready};
 use std::thread;
 
 use tokio::runtime::{Builder, Handle, Runtime};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+
+use crate::rest::Lot;
 
 /// A place on one thread, for as long as a connection lives.
 pub struct Seat(Arc<AtomicUsize>);
@@ -24,19 +27,21 @@ struct Worker {
     runtime: Handle,
     /// How many connections it has.
     taken: Arc<AtomicUsize>,
+    lot: Arc<Lot>,
 }
 
 impl Worker {
-    fn new(runtime: Handle) -> Self {
+    fn new(runtime: Handle, lot: Arc<Lot>) -> Self {
         Self {
             runtime,
             taken: Arc::default(),
+            lot,
         }
     }
 
-    fn start() -> io::Result<Self> {
+    fn start(lot: Arc<Lot>) -> io::Result<Self> {
         let runtime = runtime()?;
-        let worker = Self::new(runtime.handle().clone());
+        let worker = Self::new(runtime.handle().clone(), lot);
         thread::Builder::new()
             .name("worker".into())
             .spawn(move || runtime.block_on(std::future::pending::<()>()))?;
@@ -66,14 +71,20 @@ pub fn count() -> usize {
 pub struct Workers {
     most: usize,
     all: Vec<Worker>,
+    sessions: TaskTracker,
+    force: CancellationToken,
 }
 
 impl Workers {
     /// To be called on the runtime that accepts.
-    pub fn new(most: usize) -> Self {
+    pub fn new(most: usize, sessions: &TaskTracker, force: &CancellationToken) -> Self {
+        let (sessions, force) = (sessions.clone(), force.clone());
+        let lot = Lot::new(sessions.clone(), force.clone());
         Self {
             most,
-            all: vec![Worker::new(Handle::current())],
+            all: vec![Worker::new(Handle::current(), lot)],
+            sessions,
+            force,
         }
     }
 
@@ -82,7 +93,7 @@ impl Workers {
     pub fn grow(&mut self) {
         if self.all.len() < self.most
             && self.all.iter().all(|worker| worker.load() > 0)
-            && let Ok(worker) = Worker::start()
+            && let Ok(worker) = Worker::start(Lot::new(self.sessions.clone(), self.force.clone()))
         {
             self.all.push(worker);
         }
@@ -112,12 +123,12 @@ impl Workers {
         Seat(Arc::clone(taken))
     }
 
-    pub fn spawn(
-        &self,
-        number: usize,
-        sessions: &TaskTracker,
-        session: impl Future<Output = ()> + Send + 'static,
-    ) {
-        sessions.spawn_on(session, &self.all[number].runtime);
+    /// Where the tunnels of that thread rest.
+    pub fn lot(&self, number: usize) -> Arc<Lot> {
+        Arc::clone(&self.all[number].lot)
+    }
+
+    pub fn spawn(&self, number: usize, session: impl Future<Output = ()> + Send + 'static) {
+        self.sessions.spawn_on(session, &self.all[number].runtime);
     }
 }

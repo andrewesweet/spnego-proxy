@@ -15,7 +15,7 @@ use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::task::coop::unconstrained;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, Sleep, sleep_until};
 
 use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
@@ -59,13 +59,34 @@ impl Activity {
         }
     }
 
+    /// For a tunnel that has rested since its last byte.
+    pub(crate) fn resumed(last: Instant) -> Self {
+        Self {
+            origin: last,
+            last: AtomicU64::new(0),
+            ..Self::new()
+        }
+    }
+
     fn now(&self) -> u64 {
         u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(NOT_STUCK - 1)
     }
 
     /// The tunnel begins. An ordinary exchange before that needs no times.
     fn start(&self) {
-        self.last.store(self.now(), Ordering::Relaxed);
+        if self.last.load(Ordering::Relaxed) == ASLEEP {
+            self.last.store(self.now(), Ordering::Relaxed);
+        }
+    }
+
+    /// When the last byte moved, in a tunnel without a stuck write.
+    pub(crate) fn last(&self) -> Instant {
+        self.idle_at(Duration::ZERO)
+    }
+
+    fn is_stuck(&self) -> bool {
+        let mut writes = self.stuck.iter();
+        writes.any(|since| since.load(Ordering::Relaxed) != NOT_STUCK)
     }
 
     pub fn touch(&self) {
@@ -144,6 +165,10 @@ impl<S> Tracked<S> {
         &self.activity
     }
 
+    pub(crate) fn into_inner(self) -> S {
+        self.inner
+    }
+
     /// The stream itself, for uses that are not part of a tunnel.
     pub fn untracked(&mut self) -> &mut S {
         &mut self.inner
@@ -207,6 +232,16 @@ impl<S> Prefixed<S> {
     }
 }
 
+impl<S> Prefixed<S> {
+    pub(crate) fn get(&self) -> &S {
+        &self.inner
+    }
+
+    pub(crate) fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
 impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -251,6 +286,8 @@ pub enum End {
     Finished,
     Idle,
     Failed(io::Error),
+    /// Not an end. Nothing has moved for a while, and nothing is held back.
+    Quiet,
 }
 
 /// One direction of a tunnel.
@@ -443,6 +480,42 @@ pub(crate) struct Relay {
     peer: Option<Names>,
 }
 
+pub(crate) struct Paused {
+    up: u64,
+    down: u64,
+    header: u64,
+    peer: Option<(std::net::SocketAddr, Short, Option<Arc<str>>)>,
+}
+
+/// A name that is stored in place if it is short, as nearly all are. A block for each of them would
+/// lie between larger ones that are free, and keep whole pages from going back to the system.
+enum Short {
+    Inline(u8, [u8; 46]),
+    Boxed(Box<str>),
+}
+
+impl From<Box<str>> for Short {
+    fn from(name: Box<str>) -> Self {
+        let mut text = [0; 46];
+        match (u8::try_from(name.len()), text.get_mut(..name.len())) {
+            (Ok(length), Some(start)) => {
+                start.copy_from_slice(name.as_bytes());
+                Self::Inline(length, text)
+            }
+            _ => Self::Boxed(name),
+        }
+    }
+}
+
+impl From<Short> for Box<str> {
+    fn from(name: Short) -> Self {
+        match name {
+            Short::Inline(length, text) => String::from_utf8_lossy(&text[..length.into()]).into(),
+            Short::Boxed(name) => name,
+        }
+    }
+}
+
 /// What the logs call a tunnel: the client, the target and the upstream proxy.
 pub(crate) type Names = (std::net::SocketAddr, Box<str>, Option<Arc<str>>);
 
@@ -544,6 +617,39 @@ async fn drain_open(peer: &mut impl Peer, flow: &mut Flow, deliver: bool) {
     let _ = tokio::time::timeout(Duration::from_secs(5), finish).await;
 }
 
+/// Tells when a tunnel has been silent for too long, or for long enough to rest. It cannot rest while
+/// it holds something back. `rest` says since when the tunnel runs, and how long it takes.
+fn poll_silence(
+    cx: &mut Context<'_>,
+    mut timer: Pin<&mut Sleep>,
+    activity: &Activity,
+    idle: Option<Duration>,
+    rest: Option<(Instant, Duration)>,
+    held: bool,
+) -> Poll<End> {
+    loop {
+        // Busy directions may have used up the budget of the task, and the clock still counts.
+        ready!(pin!(unconstrained(timer.as_mut())).poll(cx));
+        let now = Instant::now();
+        let end = idle.map(|idle| activity.idle_at(idle));
+        if end.is_some_and(|end| end <= now) {
+            return Poll::Ready(End::Idle);
+        }
+        let rests = rest.map(
+            |(began, rest)| match activity.idle_at(rest).max(began + rest) {
+                at if at > now => Some(at),
+                _ if held || activity.is_stuck() => Some(now + rest),
+                _ => None,
+            },
+        );
+        if rests == Some(None) {
+            return Poll::Ready(End::Quiet);
+        }
+        let next = end.into_iter().chain(rests.flatten()).min();
+        timer.as_mut().reset(next.expect("one of the two is set"));
+    }
+}
+
 impl Relay {
     pub(crate) fn new(answer: &[u8], peer: Option<Names>) -> Self {
         let mut down = Flow::new(Side::Client);
@@ -555,6 +661,24 @@ impl Relay {
             reason: "shutdown",
             peer,
         }
+    }
+
+    /// What is left to know of a quiet tunnel. No record is written.
+    pub(crate) fn pause(mut self) -> Paused {
+        Paused {
+            up: self.up.sent,
+            down: self.down.sent,
+            header: self.header,
+            peer: self.peer.take().map(|(a, b, c)| (a, b.into(), c)),
+        }
+    }
+
+    pub(crate) fn resume(paused: Paused) -> Self {
+        let mut relay = Self::new(&[], paused.peer.map(|(a, b, c)| (a, b.into(), c)));
+        relay.up.sent = paused.up;
+        relay.down.sent = paused.down;
+        relay.header = paused.header;
+        relay
     }
 
     pub(crate) fn names(&self) -> Option<&Names> {
@@ -571,6 +695,7 @@ impl Relay {
         server: &mut Option<B>,
         activity: &Activity,
         idle: Option<Duration>,
+        rest: Option<Duration>,
     ) -> End
     where
         A: AsyncRead + AsyncWrite + Unpin + Socket,
@@ -585,9 +710,12 @@ impl Relay {
         let tls12 = b.tls12();
         let mut down_first = false;
         activity.start();
-        let mut silence = pin!(idle.map(|idle| sleep_until(activity.idle_at(idle))));
-        let mut probe: Option<Pin<Box<tokio::time::Sleep>>> = None;
-        // Whether both sides have finished, rather than stayed silent for too long.
+        // A tunnel may just have rested, and tokio has not looked at its sockets yet.
+        let rest = rest.map(|rest| (Instant::now(), rest));
+        let first = idle.map(|idle| activity.idle_at(idle));
+        let first = first.into_iter().chain(rest.map(|(now, rest)| now + rest));
+        let mut silence = pin!(first.min().map(sleep_until));
+        let mut probe: Option<Pin<Box<Sleep>>> = None;
         let copy = poll_fn(|cx| {
             // Alternate which flow has first use of tokio's cooperative budget.
             down_first = !down_first;
@@ -606,7 +734,7 @@ impl Relay {
                 up.stage = Stage::Ended;
             }
             if down.stage == Stage::Ended && up.stage == Stage::Ended {
-                return Poll::Ready(Ok(true));
+                return Poll::Ready(Ok(End::Finished));
             }
             // A blocked destination or an earlier FIN can leave no read pending on
             // the other socket. Check SO_ERROR in that case, even with T disabled.
@@ -628,19 +756,14 @@ impl Relay {
                 probe.as_mut().reset(next);
                 let _ = probe.as_mut().poll(cx);
             }
-            while let (Some(idle), Some(mut timer)) = (idle, silence.as_mut().as_pin_mut()) {
-                // Busy directions may have used up the budget of the task, and the clock still counts.
-                ready!(pin!(unconstrained(timer.as_mut())).poll(cx));
-                let deadline = activity.idle_at(idle);
-                if deadline <= Instant::now() {
-                    return Poll::Ready(Ok(false));
-                }
-                timer.as_mut().reset(deadline);
+            let held = up.blocked() || down.blocked();
+            match silence.as_mut().as_pin_mut() {
+                Some(timer) => poll_silence(cx, timer, activity, idle, rest, held).map(Ok),
+                None => Poll::Pending,
             }
-            Poll::Pending
         });
         match copy.await {
-            Ok(true) => {
+            Ok(End::Finished) => {
                 self.reason = "completed";
                 abortive(a, false);
                 abortive(b, false);
@@ -666,12 +789,8 @@ impl Relay {
                 }
                 End::Failed(error)
             }
-            Ok(false) => {
-                self.reason = if activity
-                    .stuck
-                    .iter()
-                    .any(|w| w.load(Ordering::Relaxed) != NOT_STUCK)
-                {
+            Ok(End::Idle) => {
+                self.reason = if activity.is_stuck() {
                     "write_timeout"
                 } else {
                     "idle_timeout"
@@ -682,6 +801,7 @@ impl Relay {
                 );
                 End::Idle
             }
+            Ok(end) => end,
         }
     }
 }
@@ -702,6 +822,21 @@ where
     B: AsyncRead + AsyncWrite + Unpin + Socket,
 {
     Relay::new(&[], None)
-        .run(&mut Some(client), &mut Some(server), activity, idle)
+        .run(&mut Some(client), &mut Some(server), activity, idle, None)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Short;
+
+    #[test]
+    fn a_name_survives_a_rest_whatever_its_length() {
+        for length in [0, 1, 45, 46, 47, 255, 256, 300] {
+            let name: Box<str> = "x".repeat(length).into();
+            let short = Short::from(name.clone());
+            assert_eq!(matches!(short, Short::Inline(..)), length <= 46);
+            assert_eq!(Box::<str>::from(short), name);
+        }
+    }
 }

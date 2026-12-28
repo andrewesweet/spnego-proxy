@@ -105,7 +105,7 @@ async fn accept(
         ))
     });
     let mut backoff = Backoff::default();
-    let mut workers = Workers::new(threads);
+    let mut workers = Workers::new(threads, sessions, force);
     loop {
         workers.grow();
         let place = match &capacity {
@@ -127,7 +127,7 @@ async fn accept(
                 let reserved = slots
                     .as_ref()
                     .and_then(|s| Arc::clone(s).try_acquire_owned().ok());
-                let tracker = sessions.clone();
+                let lot = workers.lot(thread);
                 // Rare paths have their own memory. The task would have room twice for a future that
                 // is made outside.
                 let session = async move {
@@ -154,13 +154,10 @@ async fn accept(
                     // This task has room for all that a request may need. A tunnel lives long and
                     // needs little, so it gets one of its own, on the same thread.
                     if let Some(Some((tunnel, slot))) = end {
-                        tracker.spawn(async move {
-                            let _taken = (seat, place, slot);
-                            until_cut(&force, std::pin::pin!(tunnel.run())).await;
-                        });
+                        lot.run(tunnel, (seat, place, slot));
                     }
                 };
-                workers.spawn(thread, sessions, session);
+                workers.spawn(thread, session);
             }
             Err(error) => {
                 let delay = backoff.next();
@@ -174,7 +171,7 @@ async fn accept(
 
 /// Runs `work` until it is done or cut off. A cut may come at any moment, also from within a step of
 /// `work`. The work sits elsewhere, as a future has room for each argument twice.
-async fn until_cut<T>(
+pub(crate) async fn until_cut<T>(
     force: &CancellationToken,
     work: Pin<&mut impl Future<Output = T>>,
 ) -> Option<T> {

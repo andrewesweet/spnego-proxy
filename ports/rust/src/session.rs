@@ -2,6 +2,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, RawFd};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -30,7 +31,8 @@ use crate::http::name;
 use crate::http::wire::{Patience, Progress, ReadError, Source};
 use crate::log;
 use crate::net::{AllowList, ConnectPorts, Endpoint, NoProxy};
-use crate::tunnel::{Activity, End, Prefixed, Relay, Side, Tracked};
+use crate::splice::Socket;
+use crate::tunnel::{Activity, End, Paused, Prefixed, Relay, Side, Tracked};
 
 /// Everything the sessions share.
 pub struct Config {
@@ -898,7 +900,10 @@ impl Tunnel {
     /// Relays until the tunnel ends.
     ///
     /// Thousands of these may be open and idle. So the future has room for little more than its timer.
-    pub async fn run(mut self: Box<Self>) {
+    /// Returns the tunnel if it can rest and has been quiet for `rest`.
+    pub async fn run(mut self: Box<Self>, rest: Option<Duration>) -> Option<Box<Self>> {
+        let plain = |server: &Prefixed<Stream>| matches!(server.get(), Stream::Plain(_));
+        let rest = rest.filter(|_| self.server.as_ref().is_some_and(plain));
         let end = self
             .relay
             .run(
@@ -906,11 +911,13 @@ impl Tunnel {
                 &mut self.server,
                 &self.activity,
                 self.idle,
+                rest,
             )
             .await;
-        let Some((from, to, _)) = self.relay.names() else {
-            return;
-        };
+        if matches!(end, End::Quiet) {
+            return Some(self);
+        }
+        let (from, to, _) = self.relay.names()?;
         match end {
             End::Finished => log!(Debug, "forward done", "from" => from, "to" => to),
             End::Idle => {
@@ -920,8 +927,83 @@ impl Tunnel {
                 log!(Debug, "forward closed",
                     "error" => error.to_string(), "from" => from, "to" => to);
             }
+            End::Quiet => {}
         }
         log!(Debug, "stop processing request", "client_addr" => from);
+        None
+    }
+
+    /// The sockets, if nothing but the kernel keeps bytes of this tunnel.
+    pub(crate) fn sockets(&self) -> Option<[RawFd; 2]> {
+        let (client, server) = (self.client.as_ref()?, self.server.as_ref()?);
+        Some([client.socket()?.as_raw_fd(), server.socket()?.as_raw_fd()])
+    }
+
+    /// Takes a quiet tunnel away from tokio. Only for one that has [`Tunnel::sockets`].
+    pub(crate) fn rest(self: Box<Self>) -> io::Result<Resting> {
+        let (Some(client), Some(server)) = (self.client, self.server) else {
+            return Err(io::ErrorKind::NotConnected.into());
+        };
+        let Stream::Plain(server) = server.into_inner() else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        Ok(Resting {
+            client: client.into_inner().into_inner().into_std()?,
+            server: server.into_inner().into_std()?,
+            last: self.activity.last(),
+            idle: self.idle,
+            relay: self.relay.pause(),
+        })
+    }
+}
+
+/// A tunnel without a task. The kernel has all of its bytes.
+pub(crate) struct Resting {
+    client: std::net::TcpStream,
+    server: std::net::TcpStream,
+    last: Instant,
+    idle: Option<Duration>,
+    relay: Paused,
+}
+
+impl Resting {
+    #[cfg(test)]
+    pub(crate) fn new(client: TcpStream, server: TcpStream, idle: Option<Duration>) -> Self {
+        Self {
+            client: client.into_std().unwrap(),
+            server: server.into_std().unwrap(),
+            last: Instant::now(),
+            idle,
+            relay: Relay::new(&[], None).pause(),
+        }
+    }
+
+    pub(crate) fn sockets(&self) -> [RawFd; 2] {
+        [self.client.as_raw_fd(), self.server.as_raw_fd()]
+    }
+
+    /// When the idle limit ends.
+    pub(crate) fn due(&self) -> Option<Instant> {
+        self.idle.map(|idle| self.last + idle)
+    }
+
+    pub(crate) fn wake(self) -> io::Result<Box<Tunnel>> {
+        // First, so that a tunnel whose sockets fail still writes its last record.
+        let relay = Relay::resume(self.relay);
+        let activity = Arc::new(Activity::resumed(self.last));
+        let track = |socket, side| {
+            let stream = TcpStream::from_std(socket)?;
+            io::Result::Ok(Tracked::new(stream, side, Arc::clone(&activity)))
+        };
+        let client = track(self.client, Side::Client)?;
+        let server = Stream::Plain(track(self.server, Side::Server)?);
+        Ok(Box::new(Tunnel {
+            client: Some(Prefixed::new(BytesMut::new(), client)),
+            server: Some(Prefixed::new(BytesMut::new(), server)),
+            activity,
+            idle: self.idle,
+            relay,
+        }))
     }
 }
 
@@ -984,7 +1066,7 @@ fn local_answer(head: &RequestHead) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    fn size_of_output<A, F>(_: fn(A) -> F) -> usize {
+    fn size_of_output<A, B, F>(_: fn(A, B) -> F) -> usize {
         size_of::<F>()
     }
 
@@ -992,7 +1074,7 @@ mod tests {
     #[test]
     fn a_tunnel_needs_little_memory() {
         let size = size_of_output(Tunnel::run);
-        assert!(size <= 400, "{size} bytes for the future");
+        assert!(size <= 480, "{size} bytes for the future");
         let size = size_of::<Tunnel>();
         assert!(size <= 464, "{size} bytes for the tunnel");
     }
