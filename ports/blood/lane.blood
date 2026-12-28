@@ -12,6 +12,8 @@ const HEAD_READ: u64 = WORTH_A_PIPE
 const NEVER: u64 = 18_446_744_073_709_551_615
 const SLOT_BITS: u64 = 24
 const RETRY_FIRST: u64 = 5_000_000
+/// How many events a loop prepares for at a time.
+const LOOK_AHEAD: u64 = 8
 
 @repr(C) @derive(Copy)
 struct IntOption { value: i32 }
@@ -592,7 +594,9 @@ fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
     let timeout = l.next_timeout(std.sys.Clock.now())
     std.sys.Poll.wait(mut l.poller, mut ready, timeout)?
     let now = std.sys.Clock.now()
-    for ev in ready {
+    for k in 0..ready.len() {
+        let ev = ready[k]
+        if k % LOOK_AHEAD == 0 { l.look_ahead(ready, k) }
         match ev.token.raw {
             LISTENER => l.accept(hub, now),
             WAKE => l.wake(hub, now),
@@ -601,6 +605,23 @@ fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
     }
     l.fire_timers(hub, now)
     l.free.append_move(std.mem.take(mut l.closed))
+}
+
+/// Reads a little of the connections that come next. With hundreds of them, each
+/// has left the processor's caches since its last event. Looks at several in a
+/// row are fetched side by side, while the work on one connection would wait for
+/// its memory alone. Nothing depends on what they find.
+fn Lane.look_ahead(l: Lane, ready: Vec<std.sys.PollEvent>, from: u64) {
+    if ready.len() - from < 2 { return }
+    let seen: u64 = 0
+    for k in from..std.num.min(from + LOOK_AHEAD, ready.len()) {
+        let i = ready[k].token.raw & ((1 << SLOT_BITS) - 1)
+        if i >= l.slots.len() { continue }
+        let s = l.slots[i].session
+        seen ^= s.client.sent ^ s.client.serial ^ s.server.sent ^ s.server.serial ^ s.mark ^ s.served ^ s.pending
+        if l.slots[i].live { seen ^= l.slots[i].queued }
+    }
+    let _ = seen.black_box()
 }
 
 fn Lane.next_timeout(l: Lane, now: u64) -> Option<u64> {
