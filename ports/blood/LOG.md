@@ -967,7 +967,7 @@ Results of the filter race, new against old, with the 95 % interval:
 | `share` | S1max on one core | 0.972 [0.961, 0.980], repaired since, see below |
 | `slim` | S5, control group | 0.959 [0.955, 0.967] |
 | `slim` | S5, PSS for each tunnel | 0.780 |
-| `slim` | S1max on two cores | 0.993 [0.980, 1.001] |
+| `slim` | S1max on one core | 0.993 [0.980, 1.001] |
 | `key` | S8 | 0.967 [0.958, 0.989], below the 5 % it needed |
 | `key` | S5, control group and PSS | 1.031 [1.024, 1.033] and 1.318 |
 | `key` | Shutdown while idle | 1.365, 0.61 to 0.83 ms |
@@ -1035,5 +1035,19 @@ With one loop `share` does no work: it looks at the load only if there are two o
 more. The loss came with the build. In the program with `share` the compiler no
 longer inlined the test for control characters. A request then took 72 calls of it,
 and the check of header values took 1,225 instructions. The function is now
-always inlined, and the calls are gone from the profile. Whether that brings S1max
-back is for the next race to say.
+always inlined, and the calls are gone from the profile. The race of the combination
+shows S1max back at 0.993 with an interval that includes 1.
+
+### The race of the combination
+
+`share` and `slim` together against the program at the end of round three, on the
+laptop, 12 blocks, new against old:
+
+| Metric | Result |
+| --- | --- |
+| S4 on two cores, time | 0.746 [0.736, 0.866], 4.85 to 3.65 s |
+| S4 on two cores, CPU for each GiB, the price | 1.348 [1.174, 1.394], 0.077 to 0.104 s |
+| S5, control group | 0.963 [0.956, 0.969], 7.92 to 7.63 MiB |
+| S5, PSS for each tunnel | 0.782 [0.742, 0.812] |
+| S1max on one core | 0.993 [0.986, 1.004] |
+| S1 and S2 on one and two cores, S3 both ways, S4 on one core, S8 | Within 1.5 %, and every interval includes 1 |
