@@ -29,8 +29,8 @@ const (
 	// loopAfterMost limits how that number grows with each move back.
 	loopAfterMost = 1 << 12
 
-	// loopHeadMost is what the reader of the general path holds. A longer request
-	// head has to pass its limits.
+	// loopHeadMost is what the reader of the general path holds. A longer head has
+	// to pass its limits and comes out with its fields in another order.
 	loopHeadMost = 4 << 10
 )
 
@@ -214,7 +214,7 @@ func (l *tunnelLoop) takeRequest(t *tunnel) {
 		return
 	}
 	if n < len(out) {
-		r.unsent = out[n:]
+		r.unsent = bytes.Clone(out[n:])
 		l.returnRelay(t)
 	}
 }
@@ -240,7 +240,7 @@ func (l *tunnelLoop) takeAnswer(t *tunnel) {
 	if !r.begun {
 		head := headEnd(got)
 		var ok bool
-		if head > 0 && r.s.ctx.Err() == nil {
+		if head > 0 && head <= loopHeadMost && r.s.ctx.Err() == nil {
 			l.answer, r.rest, ok = appendFastResponse(l.answer[:0], got[:head], r.s.cfg.Pseudonym)
 		}
 		// A long body is spliced.
@@ -273,6 +273,8 @@ func (l *tunnelLoop) takeAnswer(t *tunnel) {
 		l.returnRelay(t)
 	case r.rest > 0:
 		l.await(t, now, r.s.cfg.ResponseTimeout)
+	case r.s.ctx.Err() != nil: // the shutdown has passed over a busy client
+		l.endRelay(t)
 	default:
 		r.fast.release()
 		r.begun = false
@@ -403,20 +405,24 @@ func (r *loopRelay) finish() bool {
 		return s.finishFastResponse(r.reply, r.rest)
 	}
 	head := (*r.fast.out)[:r.headLen]
-	err := error(nil)
+	if e, ok := r.serverErr.(*net.OpError); ok && e.Op == "write" { //nolint:errorlint // made by opError
+		req := parseSentRequest(head)
+		req.Body = http.NoBody
+		s.rejectUnsent(req, e)
+		return s.retryClient
+	}
+	var up *upload
+	var body *uploadBody
 	if len(r.unsent) > 0 {
-		_, err = s.proxyConn.Write(r.unsent)
+		// The server may answer and never read the rest.
+		body = new(uploadBody)
+		up = startUpload(s.conn, s.reqReader, s.proxyConn, false, func() error {
+			_, err := s.proxyConn.Write(r.unsent)
+			body.done = err == nil
+			return err
+		})
 	} else if len(r.got) == 0 {
 		s.proxyConn.asked = r.since
 	}
-	if e, ok := r.serverErr.(*net.OpError); ok && e.Op == "write" { //nolint:errorlint // made by opError
-		err = r.serverErr
-	}
-	if err != nil {
-		req := parseSentRequest(head)
-		req.Body = http.NoBody
-		s.rejectUnsent(req, err)
-		return s.retryClient
-	}
-	return s.relayFastReply(head, nil, nil) || s.retryClient
+	return s.relayFastReply(head, up, body) || s.retryClient
 }

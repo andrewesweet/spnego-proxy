@@ -131,21 +131,24 @@ func TestTLSRecordsWithoutTunnelBytesAreNoProgress(t *testing.T) {
 						time.Sleep(event)
 						_ = server.CloseWrite()
 					}
-					if tc.keyUpdate {
+				}()
+				if err := peer.Handshake(); err != nil {
+					t.Fatal(err)
+				}
+				// A machine without instructions for AES gets another cipher.
+				if tc.keyUpdate && server.ConnectionState().CipherSuite != tls.TLS_AES_128_GCM_SHA256 {
+					_ = far.Close()
+					t.Skip("the test needs AES_128_GCM")
+				}
+				if tc.keyUpdate {
+					go func() {
 						time.Sleep(event)
-						if server.ConnectionState().CipherSuite != tls.TLS_AES_128_GCM_SHA256 {
-							t.Error("the test needs AES_128_GCM")
-							return
-						}
 						before := served.got.Load()
 						_, _ = far.Write(firstKeyUpdate(t, keyLog.String()))
 						if synctest.Wait(); served.got.Load() == before {
 							t.Error("nobody answered the key update")
 						}
-					}
-				}()
-				if err := peer.Handshake(); err != nil {
-					t.Fatal(err)
+					}()
 				}
 				client, conn := net.Pipe()
 				go func() { _, _ = io.Copy(io.Discard, client) }()

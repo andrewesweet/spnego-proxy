@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -72,6 +73,12 @@ func post(length int, body string, fields ...string) string {
 	return fmt.Sprintf("POST http://a.example/x HTTP/1.1\r\nHost: a.example\r\nContent-Length: %d\r\n%s\r\n%s", length, strings.Join(fields, ""), body)
 }
 
+// answerHead returns an answer whose head has so many octets.
+func answerHead(size int) string {
+	const start, end = "HTTP/1.1 200 OK\r\nX-Z: ", "\r\nX-A: b\r\nContent-Length: 4\r\n\r\n"
+	return start + strings.Repeat("y", size-len(start)-len(end)) + end + "body"
+}
+
 func answer(status, fields, body string) string {
 	return "HTTP/1.1 " + status + "\r\n" + fields + fmt.Sprintf("Content-Length: %d\r\n\r\n%s", len(body), body)
 }
@@ -118,6 +125,9 @@ var relayScripts = []relayScript{
 	{name: "a loop of proxies", requests: []string{get("Via: 1.1 " + testPseudonym + "\r\n"), get()}, answers: [][]string{{plainAnswer}}},
 	{name: "two lengths", requests: []string{"POST http://a.example/x HTTP/1.1\r\nHost: a.example\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab"}, answers: [][]string{{plainAnswer}}},
 	{name: "a long head", requests: []string{get("X-Long: " + strings.Repeat("y", 9000) + "\r\n"), get()}, answers: [][]string{{plainAnswer}}},
+	{name: "a long head of an answer", requests: []string{get(), get()}, answers: [][]string{{answer("200 OK", "X-Z: "+strings.Repeat("y", 4500)+"\r\nX-A: b\r\n", "body")}, {plainAnswer}}},
+	{name: "a head of an answer that just fits", requests: []string{get(), get()}, answers: [][]string{{answerHead(4096)}, {plainAnswer}}},
+	{name: "a head of an answer that just does not fit", requests: []string{get(), get()}, answers: [][]string{{answerHead(4097)}, {plainAnswer}}},
 	{name: "empty line before the request", requests: []string{"\r\n" + get(), get()}, answers: [][]string{{plainAnswer}}},
 	{name: "CONNECT", early: 1, requests: []string{"CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n", "", "through"}, answers: [][]string{{"HTTP/1.1 200 OK\r\n\r\n"}}},
 	{name: "half a request", requests: []string{"GET http://a.exam"}, limits: func(cfg *Config) { cfg.ReadTimeout = 60 * time.Millisecond }, answers: [][]string{{plainAnswer}}},
@@ -412,11 +422,26 @@ func (p *watchedBreaker) String() string {
 	return fmt.Sprintf("breaker: asked %d, refused %d, %v, %+v\n", p.asked.Load(), p.refused.Load(), p.cb.State(), p.cb.Counts())
 }
 
-// joinedClient returns a client that an event loop serves, or a goroutine if loop
-// is false. The upstream proxy answers the first two requests and gives the
-// connection to serve then.
-func joinedClient(t *testing.T, loop bool, serve func(net.Conn, *bufio.Reader), limits func(*Config), drain time.Duration) (client net.Conn, r *bufio.Reader, shutdown func(), served <-chan struct{}) {
+// joinedClient is a client that an event loop serves, or a goroutine if loop is
+// false. The upstream proxy answers its first two requests and gives the connection
+// to serve then.
+type joinedClient struct {
+	loop   bool
+	serve  func(net.Conn, *bufio.Reader)
+	limits func(*Config)
+	drain  time.Duration
+	narrow bool // the upstream proxy takes only little that it has not read
+
+	net.Conn
+	r        *bufio.Reader
+	asked    chan struct{} // closed when serve can read something
+	shutdown func()
+	served   <-chan struct{}
+}
+
+func (c *joinedClient) join(t *testing.T) {
 	t.Helper()
+	c.asked = make(chan struct{})
 	upstream := startRawTCPServer(t, func(conn net.Conn) {
 		r := bufio.NewReader(conn)
 		for range 2 {
@@ -425,126 +450,41 @@ func joinedClient(t *testing.T, loop bool, serve func(net.Conn, *bufio.Reader), 
 			}
 			_, _ = io.WriteString(conn, plainAnswer)
 		}
-		serve(conn, r)
+		if _, err := r.Peek(1); err == nil {
+			close(c.asked)
+			c.serve(conn, r)
+		}
 	})
-	cfg := defaultTestConfig(upstream.Addr(), &stubTokenProvider{token: "tok"})
-	if limits != nil {
-		limits(&cfg)
-	}
-	if cfg.loopAfter = 1; !loop {
-		cfg.loopAfter = math.MaxInt
-	}
-	addr, shutdown, served := startServeForTest(t, cfg, drain)
-	client = dialRawClient(t, addr)
-	r = bufio.NewReader(client)
-	for range 2 {
-		_, _ = io.WriteString(client, plainRequest)
-		resp, err := http.ReadResponse(r, nil)
+	if c.narrow {
+		raw, err := upstream.ln.(*net.TCPListener).SyscallConn()
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
+		_ = raw.Control(func(fd uintptr) { _ = socketOption(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4096) })
 	}
-	if loop {
-		waitInLoop(t, client.LocalAddr())
+	cfg := defaultTestConfig(upstream.Addr(), &stubTokenProvider{token: "tok"})
+	if c.limits != nil {
+		c.limits(&cfg)
 	}
-	return client, r, shutdown, served
-}
-
-// TestLoopRelayClocks checks each limit of a client with requests, in an event
-// loop and in a goroutine: what the client gets, and when.
-func TestLoopRelayClocks(t *testing.T) {
-	const limit = 150 * time.Millisecond
-	never := func(conn net.Conn, _ *bufio.Reader) { _, _ = io.Copy(io.Discard, conn) }
-	half := func(conn net.Conn, r *bufio.Reader) {
-		_, _ = http.ReadRequest(r)
-		time.Sleep(limit / 2)
-		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfour")
-		_, _ = io.Copy(io.Discard, conn)
+	if cfg.loopAfter = 1; !c.loop {
+		cfg.loopAfter = math.MaxInt
 	}
-	late := func(conn net.Conn, r *bufio.Reader) {
-		_, _ = http.ReadRequest(r)
-		time.Sleep(limit)
-		_, _ = io.WriteString(conn, plainAnswer)
-		_, _ = io.Copy(io.Discard, conn)
+	var addr string
+	addr, c.shutdown, c.served = startServeForTest(t, cfg, cmp.Or(c.drain, rawIOTimeout))
+	c.Conn = dialRawClient(t, addr)
+	c.r = bufio.NewReader(c.Conn)
+	for range 2 {
+		c.send(plainRequest)
+		c.answer(t)
 	}
-	for _, c := range []struct {
-		name    string
-		serve   func(net.Conn, *bufio.Reader)
-		send    []string
-		limits  func(*Config)
-		stop    bool // a shutdown begins right after the requests
-		drain   time.Duration
-		want    string // the start of what the client gets
-		end     string // and the end
-		between [2]time.Duration
-	}{
-		{name: "idle", serve: never, limits: func(cfg *Config) { cfg.ReadTimeout = limit }, between: [2]time.Duration{limit * 9 / 10, 4 * limit}},
-		{name: "idle with a part of a request", serve: never, send: []string{"", "GET http"}, limits: func(cfg *Config) { cfg.ReadTimeout = limit }, want: "HTTP/1.1 408 ", between: [2]time.Duration{limit * 9 / 10, 4 * limit}},
-		{name: "no answer", serve: never, send: []string{get("Connection: close\r\n")}, limits: func(cfg *Config) { cfg.ResponseTimeout = limit }, want: "HTTP/1.1 504 ", between: [2]time.Duration{limit * 9 / 10, 4 * limit}},
-		{name: "no answer to a plain request", serve: never, send: []string{get()}, limits: func(cfg *Config) { cfg.ResponseTimeout, cfg.ReadTimeout = limit, limit }, want: "HTTP/1.1 504 ", between: [2]time.Duration{limit * 18 / 10, 6 * limit}},
-		{name: "half an answer", serve: half, send: []string{get()}, limits: func(cfg *Config) { cfg.ResponseTimeout = limit }, want: "HTTP/1.1 200 OK\r\n", end: "four", between: [2]time.Duration{limit * 14 / 10, 5 * limit}},
-		{name: "a shutdown while idle", serve: never, stop: true, between: [2]time.Duration{0, limit}},
-		{name: "a shutdown before the answer", serve: late, send: []string{get(), ""}, stop: true, want: "HTTP/1.1 200 OK\r\n", end: "Connection: close\r\n\r\nplain", between: [2]time.Duration{limit * 9 / 10, 4 * limit}},
-		{name: "the end of a shutdown", serve: never, send: []string{get(), ""}, stop: true, drain: limit, between: [2]time.Duration{limit * 9 / 10, 4 * limit}},
-	} {
-		for _, loop := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s, loop %t", c.name, loop), func(t *testing.T) {
-				t.Parallel()
-				drain := rawIOTimeout
-				if c.drain > 0 {
-					drain = c.drain
-				}
-				client, r, shutdown, served := joinedClient(t, loop, c.serve, c.limits, drain)
-				start := time.Now()
-				for _, part := range c.send {
-					if part == "" {
-						time.Sleep(relayPause)
-					}
-					_, _ = io.WriteString(client, part)
-				}
-				if c.stop {
-					shutdown()
-				}
-				got, err := io.ReadAll(r)
-				took := time.Since(start)
-				if err != nil {
-					t.Error(err)
-				}
-				if !strings.HasPrefix(string(got), c.want) || !strings.HasSuffix(string(got), c.end) || c.want == "" && len(got) > 0 {
-					t.Errorf("the client got %q", got)
-				}
-				if took < c.between[0] || took > c.between[1] {
-					t.Errorf("it took %v, want %v", took, c.between)
-				}
-				_ = client.Close()
-				shutdown()
-				waitServe(t, served, rawIOTimeout)
-			})
-		}
+	if !c.loop {
+		return
 	}
-}
-
-// TestLoopRelayShortWrites has sockets that take only a part of a request and of
-// an answer at first.
-func TestLoopRelayShortWrites(t *testing.T) {
-	body := strings.Repeat("0123456789abcdef", 1700)
-	client, r, _, _ := joinedClient(t, true, func(conn net.Conn, r *bufio.Reader) {
-		for range 2 {
-			time.Sleep(5 * relayPause) // the buffers fill up
-			req, err := http.ReadRequest(r)
-			if err != nil {
-				return
-			}
-			got, _ := io.ReadAll(req.Body)
-			_, _ = io.WriteString(conn, answer("200 OK", "", string(got)))
-		}
-	}, nil, rawIOTimeout)
+	waitInLoop(t, c.LocalAddr())
 	for _, l := range tunnelLoops.all {
 		l.mu.Lock()
 		for _, joined := range l.slots {
-			if joined != nil && joined.loop.relay != nil && joined.loop.relay.s.clientAddr == client.LocalAddr().String() {
+			if joined != nil && joined.loop.relay != nil && joined.loop.relay.s.clientAddr == c.LocalAddr().String() {
 				for _, fd := range joined.loop.fds {
 					if errno := socketOption(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 1); errno != 0 {
 						t.Error(errno)
@@ -554,44 +494,241 @@ func TestLoopRelayShortWrites(t *testing.T) {
 		}
 		l.mu.Unlock()
 	}
-	_ = client.(*net.TCPConn).SetReadBuffer(1)
-	for range 2 {
-		if _, err := io.WriteString(client, post(len(body), body)); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(10 * relayPause)
-		resp, err := http.ReadResponse(r, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if err != nil || string(got) != body {
-			t.Errorf("the client got %d octets, %v; want %d", len(got), err, len(body))
+}
+
+func (c *joinedClient) send(s string) { _, _ = io.WriteString(c.Conn, s) }
+
+// answer reads one answer.
+func (c *joinedClient) answer(t *testing.T) (status int, body string) {
+	t.Helper()
+	resp, err := http.ReadResponse(c.r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	p, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, string(p)
+}
+
+// waitOut waits until the loop has given the client back.
+func (c *joinedClient) waitOut(t *testing.T) {
+	t.Helper()
+	for deadline := time.Now().Add(rawIOTimeout); inLoop(c.LocalAddr()); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the loop still has the client")
 		}
 	}
+}
+
+func answerNothing(net.Conn, *bufio.Reader) { time.Sleep(rawIOTimeout / 2) }
+
+// TestLoopRelayClocks checks each limit of a client with requests, in an event
+// loop and in a goroutine: what the client gets, and when.
+func TestLoopRelayClocks(t *testing.T) {
+	const limit = 400 * time.Millisecond
+	half := func(conn net.Conn, _ *bufio.Reader) {
+		time.Sleep(limit / 2)
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfour")
+		answerNothing(nil, nil)
+	}
+	late := func(conn net.Conn, r *bufio.Reader) {
+		_, _ = http.ReadRequest(r)
+		time.Sleep(limit)
+		_, _ = io.WriteString(conn, plainAnswer)
+		_, _ = r.Peek(1)
+	}
+	for _, c := range []struct {
+		name   string
+		serve  func(net.Conn, *bufio.Reader)
+		send   string
+		more   string // sent after a pause
+		limits func(*Config)
+		stop   bool // a shutdown begins when the server has the request, or at once
+		drain  time.Duration
+		want   string  // the start of what the client gets
+		end    string  // and the end
+		after  float64 // when it ends, in limits
+	}{
+		{name: "idle", limits: func(cfg *Config) { cfg.ReadTimeout = limit }, after: 1},
+		{name: "idle with a part of a request", more: "GET http", limits: func(cfg *Config) { cfg.ReadTimeout = limit }, want: "HTTP/1.1 408 ", after: 1},
+		{name: "no answer", send: get("Connection: close\r\n"), limits: func(cfg *Config) { cfg.ResponseTimeout = limit }, want: "HTTP/1.1 504 ", after: 1},
+		{name: "no answer to a plain request", send: get(), limits: func(cfg *Config) { cfg.ResponseTimeout, cfg.ReadTimeout = limit, limit }, want: "HTTP/1.1 504 ", after: 2},
+		{name: "half an answer", serve: half, send: get(), limits: func(cfg *Config) { cfg.ResponseTimeout = limit }, want: "HTTP/1.1 200 OK\r\n", end: "four", after: 1.5},
+		{name: "a shutdown while idle", stop: true, after: 0},
+		{name: "a shutdown before the answer", serve: late, send: get(), stop: true, want: "HTTP/1.1 200 OK\r\n", end: "Connection: close\r\n\r\nplain", after: 1},
+		{name: "the end of a shutdown", send: get(), stop: true, drain: limit, after: 1},
+	} {
+		for _, loop := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, loop %t", c.name, loop), func(t *testing.T) {
+				t.Parallel()
+				client := &joinedClient{loop: loop, serve: c.serve, limits: c.limits, drain: c.drain}
+				if c.serve == nil {
+					client.serve = answerNothing
+				}
+				client.join(t)
+				start := time.Now()
+				client.send(c.send)
+				if c.more != "" {
+					time.Sleep(relayPause)
+					client.send(c.more)
+				}
+				if c.stop {
+					if c.send != "" {
+						<-client.asked
+					}
+					client.shutdown()
+				}
+				got, err := io.ReadAll(client.r)
+				took := float64(time.Since(start)) / float64(limit)
+				if err != nil {
+					t.Error(err)
+				}
+				if !strings.HasPrefix(string(got), c.want) || !strings.HasSuffix(string(got), c.end) || c.want == "" && len(got) > 0 {
+					t.Errorf("the client got %q", got)
+				}
+				if took < c.after-0.1 || took > c.after+0.7 {
+					t.Errorf("it took %.2f limits, want %.1f", took, c.after)
+				}
+				_ = client.Close()
+				client.shutdown()
+				waitServe(t, client.served, rawIOTimeout)
+			})
+		}
+	}
+}
+
+// TestLoopRelayShutdownInAnswer begins a shutdown when the client has a part of an
+// answer. It gets the rest, and nothing holds the process then.
+func TestLoopRelayShutdownInAnswer(t *testing.T) {
+	for _, loop := range []bool{true, false} {
+		t.Run(fmt.Sprintf("loop %t", loop), func(t *testing.T) {
+			t.Parallel()
+			finish := make(chan struct{})
+			client := &joinedClient{loop: loop, serve: func(conn net.Conn, r *bufio.Reader) {
+				_, _ = http.ReadRequest(r)
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
+				<-finish
+				_, _ = io.WriteString(conn, "b")
+				_, _ = r.Peek(1)
+			}}
+			client.join(t)
+			client.send(get())
+			resp, err := http.ReadResponse(client.r, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if _, err := io.ReadFull(resp.Body, make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+			client.shutdown()
+			time.Sleep(3 * relayPause) // the loop looks at its clients
+			close(finish)
+			if rest, err := io.ReadAll(resp.Body); err != nil || string(rest) != "b" {
+				t.Errorf("the rest is %q, %v", rest, err)
+			}
+			waitServe(t, client.served, rawIOTimeout/4)
+		})
+	}
+}
+
+// TestLoopRelayShortRequest has an upstream proxy that takes only a part of a
+// request at first. It reads the rest later, or refuses the request and never does.
+func TestLoopRelayShortRequest(t *testing.T) {
+	body := strings.Repeat("0123456789abcdef", 1700)
+	for _, refuse := range []bool{false, true} {
+		for _, loop := range []bool{true, false} {
+			t.Run(fmt.Sprintf("refuse %t, loop %t", refuse, loop), func(t *testing.T) {
+				t.Parallel()
+				goOn, end := make(chan struct{}), make(chan struct{})
+				client := &joinedClient{loop: loop, narrow: true, serve: func(conn net.Conn, r *bufio.Reader) {
+					req, err := http.ReadRequest(r)
+					if err != nil {
+						return
+					}
+					<-goOn
+					if refuse {
+						_, _ = io.WriteString(conn, answer("413 Too Large", "Connection: close\r\n", "no"))
+						<-end
+						return
+					}
+					got, _ := io.ReadAll(req.Body)
+					_, _ = io.WriteString(conn, answer("200 OK", "", string(got)))
+					_, _ = r.Peek(1)
+				}}
+				client.join(t)
+				defer close(end)
+				client.send(post(len(body), body))
+				<-client.asked
+				if loop {
+					client.waitOut(t) // only a short write gives it back
+				}
+				close(goOn)
+				_ = client.SetReadDeadline(time.Now().Add(rawIOTimeout / 2))
+				status, got := client.answer(t)
+				if refuse && status != http.StatusRequestEntityTooLarge || !refuse && (status != http.StatusOK || got != body) {
+					t.Errorf("the client got %d with %d octets", status, len(got))
+				}
+			})
+		}
+	}
+}
+
+// TestLoopRelayShortAnswer has a client that sends requests and does not read
+// before a part of an answer finds no room.
+func TestLoopRelayShortAnswer(t *testing.T) {
+	body := func(n int) string { return strings.Repeat(fmt.Sprintf("%016d", n), 1700) }
+	answered := make(chan struct{})
+	client := &joinedClient{loop: true, serve: func(conn net.Conn, r *bufio.Reader) {
+		for n := 0; ; n++ {
+			if _, err := http.ReadRequest(r); err != nil {
+				return
+			}
+			_, _ = io.WriteString(conn, answer("200 OK", "", body(n)))
+			answered <- struct{}{}
+		}
+	}}
+	client.join(t)
+	sent := 0
+	for ; sent < 1000 && inLoop(client.LocalAddr()); sent++ {
+		client.send(get())
+		select {
+		case <-answered:
+		case <-time.After(10 * relayPause): // the request waits behind the answer
+		}
+	}
+	client.waitOut(t)
+	go func() {
+		for range answered { //nolint:revive // the server goes on
+		}
+	}()
+	for n := range sent {
+		if status, got := client.answer(t); status != http.StatusOK || got != body(n) {
+			t.Fatalf("answer %d has the status %d and %d octets, %.32q", n, status, len(got), got)
+		}
+	}
+	_ = client.Close()
 }
 
 // TestLoopRelayNeedsNoGoroutine holds the reason for requests in the loop, and
 // that a client goes back to it after a request of another kind.
 func TestLoopRelayNeedsNoGoroutine(t *testing.T) {
-	client, r, _, _ := joinedClient(t, true, func(conn net.Conn, r *bufio.Reader) {
+	client := &joinedClient{loop: true, serve: func(conn net.Conn, r *bufio.Reader) {
 		for {
 			if _, err := http.ReadRequest(r); err != nil {
 				return
 			}
 			_, _ = io.WriteString(conn, plainAnswer)
 		}
-	}, nil, rawIOTimeout)
+	}}
+	client.join(t)
 	exchange := func(request string) {
 		t.Helper()
-		_, _ = io.WriteString(client, request)
-		resp, err := http.ReadResponse(r, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
+		client.send(request)
+		client.answer(t)
 	}
 	exchange(get())
 	exchange(get("Pragma: x\r\n")) // a goroutine has to look at that

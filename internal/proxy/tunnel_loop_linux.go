@@ -440,7 +440,7 @@ func (l *tunnelLoop) admit(joined []*tunnel) {
 			continue
 		}
 		if r := t.loop.relay; r != nil {
-			l.await(t, time.Now(), r.s.cfg.ReadTimeout)
+			l.await(t, r.since, r.s.cfg.ReadTimeout)
 			continue
 		}
 		if timeout := t.clock.timeout; timeout > 0 {
