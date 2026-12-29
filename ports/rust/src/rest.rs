@@ -72,14 +72,6 @@ impl Entries {
         self.rested_since_trim >= FEWEST_TO_TRIM.max((self.all.len() - self.free.len()) / 8)
     }
 
-    fn put(&mut self, key: usize, entry: Entry) {
-        self.rested_since_trim += 1;
-        if self.free.pop().is_none() {
-            self.all.push(None);
-        }
-        self.settle(key, entry);
-    }
-
     fn lift(&mut self, key: usize) -> Option<Entry> {
         self.all.get_mut(key)?.take()
     }
@@ -110,7 +102,29 @@ impl Entries {
     }
 }
 
+/// A free place, and the lock that keeps it free. Events for the place wait until it is filled.
+struct Vacancy<'a> {
+    entries: MutexGuard<'a, Entries>,
+    key: usize,
+}
+
+impl Vacancy<'_> {
+    fn fill(mut self, entry: Entry) {
+        self.entries.rested_since_trim += 1;
+        if self.entries.free.pop().is_none() {
+            self.entries.all.push(None);
+        }
+        self.entries.settle(self.key, entry);
+    }
+}
+
 impl Table {
+    fn vacancy(&self) -> Option<Vacancy<'_>> {
+        let entries = self.entries();
+        let key = entries.free.last().copied().unwrap_or(entries.all.len());
+        (!entries.closed).then_some(Vacancy { entries, key })
+    }
+
     fn entries(&self) -> MutexGuard<'_, Entries> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -121,11 +135,10 @@ impl Table {
         taken: Taken,
         open: TaskTrackerToken,
     ) -> Result<(), (Box<Tunnel>, Taken)> {
-        let mut entries = self.entries();
-        let key = entries.free.last().copied().unwrap_or(entries.all.len());
-        if entries.closed || !self.watch(&tunnel, key) {
+        let vacancy = self.vacancy().filter(|place| self.watch(&tunnel, place));
+        let Some(vacancy) = vacancy else {
             return Err((tunnel, taken));
-        }
+        };
         let Ok(tunnel) = tunnel.rest() else {
             return Ok(());
         };
@@ -134,17 +147,17 @@ impl Table {
             taken,
             _open: open,
         };
-        entries.put(key, entry);
+        vacancy.fill(entry);
         self.changed.notify_one();
         Ok(())
     }
 
-    fn watch(&self, tunnel: &Tunnel, key: usize) -> bool {
+    fn watch(&self, tunnel: &Tunnel, vacancy: &Vacancy<'_>) -> bool {
         let Some([client, server]) = tunnel.sockets() else {
             return false;
         };
         let add = |fd, side| {
-            let token = Token(key * 2 + side as usize);
+            let token = Token(vacancy.key * 2 + side as usize);
             self.registry.register(&mut SourceFd(&fd), token, INTEREST)
         };
         if add(client, Side::Client).is_err() {
