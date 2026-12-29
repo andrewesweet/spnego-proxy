@@ -1618,3 +1618,49 @@ time fits in 64.
 **Two gaps of the last section are closed.** A connect that is refused late leaves the next
 address its turn, and a reply that is whole only after its deadline does not count. For the
 second one the test has a clock that jumps to the deadline once the last byte is read.
+
+## Round six, 29 December 2026
+
+### Conventions that became types
+
+From group 3, everything off the hot path. Each has a commit of its own.
+
+| Rule | Type | What does not compile any more |
+| --- | --- | --- |
+| Every client that the hub counts is given back once, to the number it came from | `Place`, linear, owned by the slot | A slot that is dropped or overwritten with its client in it, a place given back twice or to the other number |
+| A tunnel moves to another loop without a lent pipe | `Parcel`, linear. Only `pack` makes one, and it takes the pipes away first | A letter with a slot as it stands |
+| Every login attempt has one result | `Admission`, linear, inside the attempt | An attempt that is dropped, a result without an attempt |
+| A late password answers no other request | Each request brings the channel for its answer | A look at an answer that belongs to an older request. The flag `pending` is gone |
+| A report gets no answer | `TokenAsk` is `First`, `Retry` or `Report`, and the last one names no session | An answer to a report, a retry without the token that was refused |
+| The last looks at a limit come in one order | `Lane.at_limit` returns `NotYet`, `Again` or `Over` | Nothing, but the order now stands in one function without side exits |
+
+A linear value spreads to whatever holds it. So a loop, a letter and the list of attempts are
+now linear too, and each needed an end that says what becomes of the values in it. `forget`
+is that end where the hub itself is over.
+
+One thing changed at run time. While a read of the password file hangs, the first request
+after it waits its 250 ms and the later ones fail at once. Before, that first one failed at
+once too.
+
+`Lane.accept` keeps its second look at the counters. The model holds without it, but it is
+one line and no type replaces it.
+
+### Answers to the ideas of round five
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| The last request as a pattern, with gaps for the values that change | Under way as `pattern`, for answers too | Its own section |
+| The key of the password from OpenSSL, in a keytab in memory | Tried in round four, dropped | S8 0.967 [0.958, 0.989], and S5 got 3.1 % worse, because the pages of libcrypto that it touches stay in memory |
+| A bound for what waits for a slow client | Ours, `slow` | |
+| Field lines that are the same are not parsed again, the date once a second | Ours, `plain` | The pattern takes its place if it wins |
+| The same, line by line | Ours, dropped | |
+| Wait 200 µs in the event loop after a request | Not for this language | The loop already sleeps in its own `epoll_wait`, with no runtime between them. A wait that spins would only add CPU |
+| A new connection wakes one loop | Ours, dropped | |
+| A plain first answer goes the short way too | Had it | There is one way for all answers of a connection |
+| `io_uring` with one call for each batch | Not taken | The toy in Rust won no more with it than on epoll |
+| Accepted sockets inherit their options from the listener | Tried in round three as part of `setup`, dropped | About 7 calls fewer for each tunnel, S2 CPU 0.979 [0.967, 0.999] |
+| Ask with `poll` before an `accept` that may find nobody | Had it in effect | A loop takes one client for each report of the listener, and one more only for each 64 ready sockets. For 320 tunnels, 16 at a time, one loop called `accept` 320 times and always found a client. Two loops called it 341 times, and 20 found nobody |
+| One `getrandom` for the subkey and the sequence number | Had it | `token.blood` asks for both in one call |
+
+The facts for everybody. A value from outside that stops the process: the section before this
+one. The bytes of the 2xx header section do not restart the idle clock.
