@@ -1074,8 +1074,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         if down && l.slots[i].session.client.deaf {
             l.slots[i].session.client.last_words(l.slots[i].session.server.waiting())
         }
-        // Writing the agreement advances both clocks. A FIN alone does not.
-        // Only the payload count in close excludes the agreement.
+        // A FIN alone advances no clock of a tunnel.
         let moved = if l.slots[i].session.phase is .Tunnel {
             Taken { server: l.slots[i].session.server.passed > before_up, client: l.slots[i].session.client.passed > before_down }
         } else { Taken { server: up, client: down } }

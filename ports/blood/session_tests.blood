@@ -557,6 +557,7 @@ test "a side that takes nothing ends the tunnel although the other direction mov
             // One byte that gets out starts the wait again.
             let later = start + 250 * MS
             if server_stalls { s.server.sent += 1 } else { s.client.sent += 1 }
+            if server_stalls { s.server.passed += 1 } else { s.client.passed += 1 }
             s.wrote(Taken { server: server_stalls, client: !server_stalls }, later)
             assert s.deadline(cfg) is .Some(due) && due == later + cfg.idle_timeout
         }

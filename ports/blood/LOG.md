@@ -1312,7 +1312,9 @@ request with the wait for it:
 | The check of the blocked agreement asks for more than TUNNEL-16. The head is no progress for the idle clock | Right about the check. The client now keeps that clock going, so only the write clock depends on the head |
 | The test of the limit for unsent bytes uses sockets that have no such limit | Right. It now uses a TCP connection and asks the kernel for the limit |
 
-**Open question, not from this round:** since 27 December each write of the agreement
-restarts the idle clock too, and the README says so. The definition of progress in the
-rules leaves the 2xx head out. So a tunnel in which only the head moves lives longer than
-the rules allow. No case of the lab finds that. We left it as it is until somebody decides.
+**One more answer, from the rules:** since 27 December each write of the agreement also
+restarted the idle clock. But the rules say that the header section of the 2xx is no
+progress, so a tunnel in which only the head moved lived longer than TUNNEL-16 allows. No
+case of the lab finds that. Now such a write restarts the client write clock alone. A
+write that takes the first byte of the tunnel along counts for both. Two tests fail with
+the old behaviour. The section of 27 December above describes what was true then.

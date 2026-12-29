@@ -257,6 +257,7 @@ pub struct Session {
     setup: u64 = NEVER
     /// The target of a CONNECT.
     target: str = ""
+    /// What the client still had to get before the first byte of the tunnel.
     head_left: u64 = 0
     check_at: u64 = NEVER
     /// When the current wait began.
@@ -534,7 +535,9 @@ pub struct Taken { pub server: bool, pub client: bool }
 pub fn Session.wrote(mut s: Session, taken: Taken, now: u64) {
     // What a server that refused an upload still takes is no part of its answer.
     let refused = s.phase is .Exchange && s.work[0].upload.stopped && !s.server.deaf
-    if (taken.server && !refused) || (taken.client && s.phase is .Tunnel) { s.progress(now) }
+    // The agreement is no part of the tunnel, so its bytes only restart the write clock.
+    let heard = taken.client && s.phase is .Tunnel && s.client.passed > s.head_left
+    if (taken.server && !refused) || heard { s.progress(now) }
     if taken.client && s.phase is .Closing { s.mark = now }
     s.pace(now)
     if s.phase is .Exchange && s.is_connect() {
