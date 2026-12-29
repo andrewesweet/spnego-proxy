@@ -1,5 +1,5 @@
---- a/internal/proxy/headers.go
-+++ b/internal/proxy/headers.go
-@@ -206 +206 @@
--		if bytes.Contains(lower, []byte(word)) {
-+		if bytes.Contains(name, []byte(word)) {
+--- a/internal/proxy/head_reader.go
++++ b/internal/proxy/head_reader.go
+@@ -471,1 +471,1 @@
+-			if c >= 'A' && c <= 'Z' {
++			if false {

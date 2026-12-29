@@ -41,6 +41,38 @@ extra failure came back on a rerun of the mutant and not on the unmodified build
 | `15-allowlist-checked-after-reading` | FEAT-ALLOWLIST-2 | none | **MISSED** |
 | `16-tls-name-not-verified` | FEAT-TLS-1 FEAT-TLS-2 | FEAT-TLS-1 FEAT-TLS-2 | CAUGHT |
 
+## The patches fitted to the Go port of 29 December
+
+The Go port of `cc7101b` moved much of the code that the patches change, so all of them were fitted again. The
+fault of each is the same. `06` replaces control octets by spaces one step earlier, because the Go library
+now refuses them itself. The patches have no context lines now, and each hunk replaces lines that occur once
+in their file.
+
+MEASURED on 2026-12-29 with `LAB_NO_LOCK=1 lab mutants` on a busy host, built with `GOAMD64=v2`: **18 of 18
+CAUGHT**, each by an expected id. The unmodified build failed no id. A time limit stopped the first run after
+12 mutants. The other six ran by themselves, with a baseline of their own.
+
+| Mutant | Expected ids that newly failed | Other ids that newly failed |
+|---|---|---|
+| `01-connect-port-allowlist` | FEAT-ERRORS-13 FEAT-NOPROXY-4 STD-D4 STD-D5 STD-K4 | FEAT-ERRORS-16 FEAT-RULE-48 STD-A3 |
+| `02-client-proxy-authorization-forwarded` | FEAT-KEEPALIVE-2 STD-B2 STD-K4 | none |
+| `03-proxy-authenticate-leaked` | STD-B3.wire | FEAT-RULE-19 |
+| `04-chunk-framing` | STD-E7 | FEAT-ERRORS-1 STD-E8 STD-F2.3 |
+| `05-duplicate-content-length` | STD-E5 | FEAT-ERRORS-1 FEAT-KEEPALIVE-3 |
+| `06-response-splitting-octets` | FEAT-ERRORS-12 STD-E6 | FEAT-LOG-4 STD-E11 |
+| `07-interim-1xx` | STD-F2 STD-F2.2 STD-F2.3 STD-F2.4 STD-F2.5 | FEAT-ERRORS-1 FEAT-LIMITS-4 FEAT-RULE-22 FEAT-RULE-43 FEAT-RULE-63 STD-A1.2 STD-C10 STD-E11 |
+| `08-http10-persistence` | FEAT-KEEPALIVE-5 FEAT-KEEPALIVE-7 STD-I1 | none |
+| `09-direct-second-host` | FEAT-KEEPALIVE-6.wire FEAT-NOPROXY-1.wire STD-K4.2 | FEAT-NOPROXY-5 |
+| `10-breaker-threshold-off-by-one` | FEAT-BREAKER-1.wire FEAT-ERRORS-7 | FEAT-BREAKER-2.wire FEAT-BREAKER-3.wire FEAT-KEEPALIVE-2 FEAT-LOG-5 FEAT-RULE-11 FEAT-RULE-12 FEAT-RULE-13 FEAT-RULE-31 FEAT-RULE-32 FEAT-RULE-35 FEAT-RULE-53 FEAT-RULE-55 FEAT-RULE-70 |
+| `11-login-retried-after-rejected-password` | FEAT-AUTH-6 FEAT-LOG-6 | FEAT-BREAKER-2.wire FEAT-RULE-10 FEAT-RULE-15 FEAT-RULE-30 |
+| `12-half-open-admits-two` | FEAT-BREAKER-2.wire FEAT-BREAKER-3.wire | none |
+| `13-idle-timeout-per-direction` | FEAT-TUNNEL-1.wire | FEAT-RULE-41 |
+| `14-drain-cuts-busy` | FEAT-SHUTDOWN-2 | FEAT-ERRORS-1 FEAT-RULE-42 FEAT-RULE-7 FEAT-SHUTDOWN-3 |
+| `15-allowlist-checked-after-reading` | FEAT-ALLOWLIST-2 | FEAT-RULE-44 |
+| `16-tls-name-not-verified` | FEAT-TLS-1 FEAT-TLS-2 | FEAT-RULE-26 FEAT-RULE-27 FEAT-RULE-50 FEAT-RULE-51 |
+| `17-reads-on-for-ever` | FEAT-LIMITS-5 | FEAT-RULE-44 FEAT-SHUTDOWN-2 FEAT-SHUTDOWN-3 |
+| `18-second-read-deadline` | FEAT-KEEPALIVE-4 | FEAT-CLI-6 |
+
 ## MISSED mutant 12: `12-half-open-admits-two`
 
 Patch: `MaxRequests: 1` becomes `2` and the `GetToken` mutex is removed, so

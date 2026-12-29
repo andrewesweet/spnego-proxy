@@ -1,11 +1,10 @@
 # expected: STD-B2 FEAT-KEEPALIVE-2 STD-K4
 --- a/internal/proxy/headers.go
 +++ b/internal/proxy/headers.go
-@@ -146,7 +146,6 @@ func sanitizeHopByHop(req *http.Request) {
- 	header.Del(headerTrailer)
- 	// B2 (RFC 9110 §11.7.1): consume the client's Proxy-Authorization before
- 	// the proxy injects its own SPNEGO token after this function returns.
+@@ -132,1 +131,0 @@
 -	header.Del(headerProxyAuthorization)
- 	req.Trailer = nil // ReadRequest moves Trailer into this field
- 
- 	// E1 (RFC 9112 §6.1): when both Transfer-Encoding and Content-Length
+--- a/internal/proxy/fast_head.go
++++ b/internal/proxy/fast_head.go
+@@ -158,1 +158,1 @@
+-		drop:   hopByHop | fieldHost | fieldProxyAuthorization,
++		drop:   hopByHop | fieldHost,

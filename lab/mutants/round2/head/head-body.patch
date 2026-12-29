@@ -1,0 +1,5 @@
+--- a/internal/proxy/forward.go
++++ b/internal/proxy/forward.go
+@@ -352,1 +352,1 @@
+-	writeHTTPError(s.conn, &http.Request{Method: s.reqReader.method}, &pe)
++	writeHTTPError(s.conn, new(http.Request), &pe)

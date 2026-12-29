@@ -1,9 +1,8 @@
 --- a/internal/proxy/forward.go
 +++ b/internal/proxy/forward.go
-@@ -104,3 +104 @@
--			writeTraceResponse(s.conn, s.reqReader.requestHead)
--		} else {
--			writeMaxForwardsResponse(s.conn, req)
+@@ -85,1 +85,4 @@
+-		writeMaxForwardsResponse(s.conn, req, filterTraceHead(s.reqReader.traceRequestHead()))
++		if req.Method == http.MethodTrace {
 +			return true
-@@ -107,0 +106 @@
-+		writeMaxForwardsResponse(s.conn, req)
++		}
++		writeMaxForwardsResponse(s.conn, req, filterTraceHead(s.reqReader.traceRequestHead()))

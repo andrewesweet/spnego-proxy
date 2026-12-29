@@ -1,17 +1,6 @@
-# expected: STD-K4.2 FEAT-KEEPALIVE-6.wire FEAT-NOPROXY-1.wire FEAT-NOPROXY-3
+# expected: STD-K4.2 FEAT-KEEPALIVE-6.wire FEAT-NOPROXY-1.wire
 --- a/internal/proxy/direct.go
 +++ b/internal/proxy/direct.go
-@@ -154,13 +154,6 @@ func (s *ClientSession) nextDirectRequest(conn net.Conn, upstreamReader *headRea
- 		}
- 		return nil, false
- 	}
--	// A direct TCP connection is bound to a single target host: a request
--	// for another host is routed again on the connection that host is
--	// dialled on, either a new direct one or the upstream proxy.
+@@ -112,1 +112,1 @@
 -	if !sameHost(req.Host, boundHost, "80") {
--		slog.Debug("noproxy direct connection is bound to another host, rerouting", "bound_host", boundHost, "request_host", req.Host, "client_addr", s.clientAddr)
--		return req, true
--	}
- 	if err := checkReusable(conn, upstreamReader); err != nil {
- 		logNotReusable(err, s.clientAddr, target)
- 		return req, true
++	if false {

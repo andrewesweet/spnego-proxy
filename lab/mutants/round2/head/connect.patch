@@ -1,0 +1,5 @@
+--- a/internal/proxy/head_reader.go
++++ b/internal/proxy/head_reader.go
+@@ -266,1 +266,1 @@
+-			if r.requestHeadLen+len(part) > maxRequestHead {
++			if n := r.requestHeadLen + len(part); n > maxRequestHead && !(n <= 2*maxRequestHead && bytes.HasPrefix(head, []byte("CONNECT "))) {

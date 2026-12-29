@@ -1,2 +1,0 @@
-# A context line in a unified diff starts with a space before the Go indentation.
-cpu-burn.patch whitespace=-space-before-tab
