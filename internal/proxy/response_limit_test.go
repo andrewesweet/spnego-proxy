@@ -34,10 +34,11 @@ func TestResponseHeadLimit(t *testing.T) {
 		if route == "CONNECT" {
 			status = "200 Connection Established"
 		}
-		for _, tc := range []struct {
+		type limitCase struct {
 			name, answer string
 			served       bool
-		}{
+		}
+		cases := []limitCase{
 			// Each head has a limit of its own, and what follows counts for none.
 			{"at the limit", paddedHead("103 Early Hints", false, maxResponseHead) + paddedHead(status, false, maxResponseHead) + "OK", true},
 			{"many fields at the limit", paddedHead(status, true, maxResponseHead) + "OK", true},
@@ -46,7 +47,16 @@ func TestResponseHeadLimit(t *testing.T) {
 			{"interim", paddedHead("103 Early Hints", false, over) + paddedHead(status, false, 100) + "OK", false},
 			{"unfinished line", paddedHead(status, false, over+4)[:over], false},
 			{"unfinished status line", "HTTP/1.1 200 " + strings.Repeat("p", over), false},
-		} {
+		}
+		// The server sends no more and no time limit applies, so only the octets
+		// that have arrived can end the wait.
+		for _, more := range []int{1, 100, 4096} {
+			size := maxResponseHead + more
+			for name, rows := range map[string]bool{"long field": false, "many fields": true} {
+				cases = append(cases, limitCase{fmt.Sprintf("unfinished %s %d over", name, more), paddedHead(status, rows, size+4)[:size], false})
+			}
+		}
+		for _, tc := range cases {
 			t.Run(route+"/"+tc.name, func(t *testing.T) {
 				dropped := make(chan struct{}, 1)
 				srv := startRawTCPServer(t, func(conn net.Conn) {

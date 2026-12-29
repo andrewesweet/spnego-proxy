@@ -406,18 +406,27 @@ func (r *headReader) prepareResponse(connect bool) (removed removedFields, err e
 var errResponseHeadTooLarge = errors.New("response head too large")
 
 // readLine returns a copy of the next line with its line ending, or the bytes
-// before the error. It gives up on a line longer than budget without waiting
-// for its end.
+// before the error. It gives up on a line as soon as more than budget bytes of
+// it have arrived. ReadSlice would first wait for the end of the line or a full
+// buffer.
 func (r *headReader) readLine(budget int) ([]byte, error) {
 	var line []byte
 	for {
-		part, err := r.ReadSlice('\n')
+		if _, err := r.Peek(1); err != nil {
+			return line, err
+		}
+		part, _ := r.Peek(r.Reader.Buffered())
+		end := bytes.IndexByte(part, '\n')
+		if end >= 0 {
+			part = part[:end+1]
+		}
 		if len(line)+len(part) > budget {
 			return nil, errResponseHeadTooLarge
 		}
 		line = append(line, part...)
-		if !errors.Is(err, bufio.ErrBufferFull) {
-			return line, err
+		_, _ = r.Discard(len(part))
+		if end >= 0 {
+			return line, nil
 		}
 	}
 }
