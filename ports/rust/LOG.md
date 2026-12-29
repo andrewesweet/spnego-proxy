@@ -1481,7 +1481,14 @@ copying in 19 of 150 runs of a test, and copied 700 KB of 1 MiB.
 
 The same bound holds for uploads to a slow server. Bodies that go on in chunks and tunnels do not have it, because they do not pass `splice_body`.
 
-Tried and dropped: to hold the receive buffer with `SO_BUF_LOCK` while the room is at its least. That gave 19 MiB from 64 KiB on. But Linux goes on
+**The limit.** A client with a buffer of the usual size that reads nothing at all still accepts 64 KiB, and at first it looks quick. Then the proxy
+may read more than 64 KiB within the millisecond that Linux looks at. On the loopback the receive buffer grew in 54 of 400 such runs, and took 3 to
+5 MB. Before the bound every run took all 8 MB of the test. In a network the buffer grows in proportion to what one round trip brings, so less.
+
+Tried and dropped: a rule that waits for 192 KiB before the room grows, and then in two larger steps. The buffer grew in 188 of 300 such runs,
+because the longer start gives Linux more chances.
+
+Also tried and dropped: to hold the receive buffer with `SO_BUF_LOCK` while the room is at its least. That gave 19 MiB from 64 KiB on. But Linux goes on
 raising the mark that a read has to pass before the buffer grows. So after the hold the buffer never grew again, and a server far away would have
 stayed at 64 KiB for each round trip.
 

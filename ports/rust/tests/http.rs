@@ -16,7 +16,7 @@ use spnego_proxy::http::wire::{
 };
 use spnego_proxy::splice::Socket;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf, duplex};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::{Instant, sleep, timeout};
 
 fn request(fields: &str) -> Bytes {
@@ -582,10 +582,14 @@ async fn the_rest_of_a_large_body_is_spliced_at_once() {
 #[tokio::test]
 async fn a_client_that_reads_nothing_leaves_most_of_a_body_with_the_server() {
     const SIZE: usize = 8 << 20;
-    let ((mut server, mut near), (far, mut client)) = (pair().await, pair().await);
-    SockRef::from(&server)
-        .set_send_buffer_size(1 << 16)
-        .unwrap();
+    let (mut server, mut near) = pair().await;
+    let small = SockRef::from(&server).set_send_buffer_size(1 << 16);
+    small.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TcpSocket::new_v4().unwrap();
+    client.set_recv_buffer_size(1 << 14).unwrap();
+    let client = client.connect(listener.local_addr().unwrap()).await;
+    let (mut client, far) = (client.unwrap(), listener.accept().await.unwrap().0);
     let body: Vec<u8> = (0..SIZE).map(|i| u8::try_from(i % 251).unwrap()).collect();
     let expected = body.clone();
     let copying = tokio::spawn(async move {
