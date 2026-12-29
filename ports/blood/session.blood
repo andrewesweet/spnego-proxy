@@ -550,7 +550,7 @@ pub fn Session.wrote(mut s: Session, taken: Taken, now: u64) {
 /// Whether another look at the session would change nothing after its bytes went out:
 /// it only waits for a request, or for the start of an answer.
 pub fn Session.is_settled(s: Session) -> bool {
-    if s.stopping || s.client.broken || s.client.deaf || s.server.broken || s.server.deaf { return false }
+    if s.client.broken || s.client.deaf || s.server.broken || s.server.deaf { return false }
     if !s.client.rx.is_empty() || !s.server.rx.is_empty() || s.client.eof || s.server.eof { return false }
     s.phase is .Head || (s.phase is .Exchange && !s.answered && s.work[0].upload.done)
 }
