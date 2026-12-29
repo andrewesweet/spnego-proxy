@@ -278,6 +278,10 @@ func (t *tunnel) carry(done func()) {
 func (t *tunnel) serveAlone(done func()) {
 	t.coordinate()
 	tunnelMemory.changed()
+	t.end(done)
+}
+
+func (t *tunnel) end(done func()) {
 	t.logClosed()
 	t.leaveGroup()
 	t.release()

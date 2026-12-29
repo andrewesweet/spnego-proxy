@@ -43,10 +43,7 @@ func (c *closingLog) run() {
 		c.waiting = spare[:0]
 		c.mu.Unlock()
 		for i, t := range ended {
-			t.logClosed()
-			t.release()
-			t.leaveGroup()
-			t.loop.done()
+			t.end(t.loop.done)
 			ended[i] = nil
 		}
 		spare = ended
