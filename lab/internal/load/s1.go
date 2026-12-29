@@ -74,7 +74,7 @@ func s1Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		if cfg.DirectToken && firstOnConn {
 			useToken = token
 		}
-		req := buildS1Request(wbuf, cfg.Host, cfg.BodySize, seedFor(cfg.Seed, -1-int64(id*1000+w)), useToken)
+		req := cfg.s1Request(wbuf, seedFor(cfg.Seed, -1-int64(id*1000+w)), useToken)
 		if err := writeAll(conn, req); err != nil {
 			st.WarmupErrors++
 			closeConn()
@@ -108,7 +108,7 @@ func s1Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		if cfg.DirectToken && firstOnConn {
 			useToken = token
 		}
-		req := buildS1Request(wbuf, cfg.Host, cfg.BodySize, seedFor(cfg.Seed, task.seq), useToken)
+		req := cfg.s1Request(wbuf, seedFor(cfg.Seed, task.seq), useToken)
 		if err := writeAll(conn, req); err != nil {
 			st.Errors.add(errorKind(err, "write"))
 			closeConn()

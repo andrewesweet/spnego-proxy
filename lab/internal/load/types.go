@@ -61,6 +61,10 @@ type Config struct {
 	GCPercent      int // -1 disables GC
 	Progress       func(Event)
 
+	// Changing puts the field of package changing on every S1, S6 and S7 request.
+	// This many in a hundred get a value of their own. nil leaves the field out.
+	Changing *int
+
 	// S4
 	Tunnels int
 	Bytes   int64

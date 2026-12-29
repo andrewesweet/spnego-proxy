@@ -250,7 +250,7 @@ func runS7Probes(ctx context.Context, cfg *Config, base time.Time, total time.Du
 			closeConn()
 		} else {
 			setDeadline(conn, cfg.Timeout)
-			req := buildS1Request(wbuf, cfg.Host, cfg.BodySize, seedFor(cfg.Seed, -1000000-seq), "")
+			req := cfg.s1Request(wbuf, seedFor(cfg.Seed, -1000000-seq), "")
 			if err := writeAll(conn, req); err != nil {
 				closeConn()
 			} else {
@@ -415,7 +415,7 @@ func s7Worker(ctx context.Context, cfg *Config, cs *connSet, id int, queue *s7Qu
 			continue
 		}
 		setDeadline(conn, cfg.Timeout)
-		req := buildS1Request(wbuf, cfg.Host, cfg.BodySize, seedFor(cfg.Seed, task.seq), "")
+		req := cfg.s1Request(wbuf, seedFor(cfg.Seed, task.seq), "")
 		if err := writeAll(conn, req); err != nil {
 			st.Errors.add(errorKind(err, "write"))
 			closeConn()

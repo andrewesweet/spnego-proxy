@@ -88,6 +88,10 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   `cpu_sec_per_gib` has paired ratios without a winner, as the price. With `-budget 1` it is the other way round, and
   `gib_per_s` is judged too. A busy helper never removes the time. It is then an upper bound for the time of the proxy, and
   the report says for each pair what that leaves of a gain or a tie. For older rows it comes from `wall_seconds`.
+- **S4 with `-budget 2` does not rank fast proxies on the 12-CPU laptop.** The generator uses 81 to 84 % of its CPUs there
+  and the upstream 74 to 79 %, and the limit is 70 %. It only checks that nothing got much worse. Do not name it as a
+  headline metric, even if `lab report` shows a winner for `transfer_s`. S4 is ranked with `-budget 1`. Larger writes of
+  the generator were tried and saved it 3 to 5 % (#438), which is too little.
 - S4 sends 32 GiB each way, about 5 s for the fastest proxy, so that the start of the tunnels
   hardly counts. Its generator does more work than the upstream, so it gets the CPUs 6-11 and the
   upstream 4-5 (5-7 and 4 on 8 CPUs). In all other scenarios they have 8-11 and 4-7. `LAB_GENERATOR_CPUS` or
@@ -147,6 +151,13 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
 `-workload FILE` reshapes the scenarios: connections, body sizes, tunnels and extra request headers,
 as in `internal/bench/workload.go`. The orchestrator keeps variants outside the repository for the
 final race, so that no contestant can be tuned to them. The report names the variant.
+
+`"changing": 50` in such a file adds a `traceparent` field to every request of S1, S1max, S6 and S7. Here half of the
+requests carry a new value and the other half one that they share. All values have the same length. With 100 each
+request has its own, and with 0 all have the same, which shows what the longer header costs. Left out, no request has
+the field, and all is as in older results. The value follows from the seed in the path, so the upstream checks it in
+every request. A value that is changed, sent twice, missing or taken from another request invalidates the row. The
+slow readers of S6 do not send the field, and S1wrk takes no workload file.
 
 ## Resets by the kernel
 

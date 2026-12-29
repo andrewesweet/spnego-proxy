@@ -266,6 +266,7 @@ func (r *runner) runS6(ctx context.Context, c Contestant, opts Options, mask str
 	}
 	blocked := m.upAfter.BlockedWrites - m.upBefore.BlockedWrites
 	validateS6Slow(&row, gen, cfg.SlowReaders, blocked)
+	checkFields(&row, cfg, m, gen.Success)
 	row.Metrics["p99_ms"] = gen.Latency.P99Ms
 	row.Metrics["proxy_peak_mib"] = float64(row.ProxyPeakBytes) / float64(1<<20)
 	r.checkToken(&row, m.upAfter.Tokens)
@@ -340,6 +341,7 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 	row.UpstreamCount = upReq
 	row.GeneratorCount = gen.Success
 	validateS7(&row, gen, upReq)
+	checkFields(&row, cfg, m, gen.Success+gen.ProbeSuccess)
 	if row.GenCPUShare >= helperLimit {
 		invalidate(&row, fmt.Sprintf("generator busy %.0f%% >= %.0f%%", row.GenCPUShare*100, helperLimit*100))
 	}
