@@ -175,8 +175,6 @@ pub struct Tracked<S> {
     /// Only below TLS, where not every byte belongs to the tunnel.
     records: Option<Records>,
     receive: Receive,
-    /// Reads count what is left, also before the tunnel.
-    counts: bool,
     activity: Arc<Activity>,
 }
 
@@ -224,7 +222,6 @@ impl<S> Tracked<S> {
             side,
             records: None,
             receive: Receive::default(),
-            counts: false,
             activity,
         }
     }
@@ -247,10 +244,11 @@ impl<S> Tracked<S> {
             return;
         };
         count_left(tcp);
-        self.counts = true;
-        if untouched {
-            self.receive = Receive::Drained;
-        }
+        self.receive = if untouched {
+            Receive::Drained
+        } else {
+            Receive::New
+        };
     }
 
     pub fn activity(&self) -> &Arc<Activity> {
@@ -277,7 +275,7 @@ impl<S: AsyncRead + Unpin + Socket> AsyncRead for Tracked<S> {
         let this = &mut *self;
         // Heads and bodies outside a tunnel are read as usual.
         let result = ready!(match this.inner.socket() {
-            Some(tcp) if this.counts || this.activity.started() => {
+            Some(tcp) if this.receive != Receive::Off || this.activity.started() => {
                 this.receive.poll(cx, tcp, buf)
             }
             _ => Pin::new(&mut this.inner).poll_read(cx, buf),

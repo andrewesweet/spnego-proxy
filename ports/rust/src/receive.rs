@@ -18,8 +18,10 @@ use crate::splice::WORTH_SPLICING;
 /// What is known about the bytes in a socket, beside what tokio knows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Receive {
-    /// Nothing yet. An earlier read may have left some, or tokio may not have looked at it.
+    /// Nothing, and before a tunnel tokio may read as it likes.
     #[default]
+    Off,
+    /// Nothing yet. An earlier read may have left some, or tokio may not have looked at it.
     New,
     /// The last read left some, and tokio does not know it.
     More,

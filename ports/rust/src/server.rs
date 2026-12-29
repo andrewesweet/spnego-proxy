@@ -1,12 +1,18 @@
 //! Accepting connections, and draining them on shutdown.
 
+use std::future::poll_fn;
 use std::io;
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Poll, ready};
 use std::time::Duration;
 
-use socket2::SockRef;
-use tokio::net::{TcpListener, TcpSocket};
+use socket2::{SockAddr, SockRef};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -46,25 +52,91 @@ pub async fn listen(address: &str, keepalive: Option<Duration>) -> io::Result<Tc
 async fn bind(address: String, keepalive: Option<Duration>) -> io::Result<TcpListener> {
     let mut result = Err(io::ErrorKind::InvalidInput.into());
     for address in tokio::net::lookup_host(address).await? {
-        let open = || {
-            let socket = if address.is_ipv4() {
-                TcpSocket::new_v4()?
-            } else {
-                TcpSocket::new_v6()?
-            };
-            socket.set_reuseaddr(true)?;
-            tune(&SockRef::from(&socket), keepalive);
-            count_left(&socket);
-            socket.bind(address)?;
-            // The same length that tokio takes.
-            socket.listen(128)
-        };
-        result = open();
+        result = open(address, keepalive);
         if result.is_ok() {
             break;
         }
     }
     result
+}
+
+fn open(address: SocketAddr, keepalive: Option<Duration>) -> io::Result<TcpListener> {
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    tune(&SockRef::from(&socket), keepalive);
+    count_left(&socket);
+    socket.bind(address)?;
+    // The same length that tokio takes.
+    socket.listen(128)
+}
+
+/// The listener, for one task that accepts everything.
+///
+/// To learn that nobody else waits, tokio accepts once more after each connection. Linux then makes
+/// a socket and a file before it looks, which costs ten times as much as to ask.
+struct Door(AsyncFd<std::net::TcpListener>);
+
+impl Door {
+    fn new(listener: TcpListener) -> io::Result<Self> {
+        let listener = listener.into_std()?;
+        // SAFETY: the listener owns its descriptor, and nothing replaces it.
+        let door = unsafe { AsyncFd::register_with_interest(listener, Interest::READABLE) };
+        door.map(Self).map_err(|error| error.into_parts().1)
+    }
+
+    async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+        poll_fn(|cx| {
+            loop {
+                let mut event = ready!(self.0.poll_read_ready(cx))?;
+                let mut client = None;
+                let result = event.try_io(|listener| {
+                    client = Some(accept_one(listener)?);
+                    if waits(listener) {
+                        return Ok(());
+                    }
+                    // The next connection makes a new event, also if it has come since the look.
+                    Err(io::ErrorKind::WouldBlock.into())
+                });
+                if let Some((client, address)) = client {
+                    return Poll::Ready(Ok((TcpStream::from_std(client)?, address)));
+                }
+                if let Ok(Err(error)) = result {
+                    return Poll::Ready(Err(error));
+                }
+            }
+        })
+        .await
+    }
+}
+
+fn accept_one(listener: &impl AsRawFd) -> io::Result<(std::net::TcpStream, SocketAddr)> {
+    let flags = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    // SAFETY: the call fills in the address and its length. What it returns is a new descriptor.
+    let (client, address) = unsafe {
+        SockAddr::try_init(|address, length| {
+            match libc::accept4(listener.as_raw_fd(), address.cast(), length, flags) {
+                -1 => Err(io::Error::last_os_error()),
+                client => Ok(OwnedFd::from_raw_fd(client)),
+            }
+        })
+    }?;
+    let address = address.as_socket().ok_or(io::ErrorKind::InvalidData)?;
+    Ok((client.into(), address))
+}
+
+/// Whether a connection waits to be accepted, or the listener has an error to tell.
+fn waits(listener: &impl AsRawFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: the call reads and writes one entry, and doesn't wait.
+    unsafe { libc::poll(&raw mut poll, 1, 0) != 0 }
 }
 
 /// How long to wait after each accept error in a row, so that a lasting one, such as running out
@@ -98,10 +170,9 @@ pub async fn run(
     let force = CancellationToken::new();
     tokio::select! {
         () = shutdown.cancelled() => {}
-        () = accept(&listener, &config, max_conns, &sessions, &shutdown, &force) => {}
+        () = accept(listener, &config, max_conns, &sessions, &shutdown, &force) => {}
     }
     log!(Info, "shutting down, draining connections...");
-    drop(listener);
     sessions.close();
     let drained = tokio::time::timeout(drain.unwrap_or_default(), sessions.wait())
         .await
@@ -120,7 +191,7 @@ pub async fn run(
 }
 
 async fn accept(
-    listener: &TcpListener,
+    listener: TcpListener,
     config: &Arc<Config>,
     max_conns: Option<usize>,
     sessions: &TaskTracker,
@@ -135,6 +206,13 @@ async fn accept(
             n.saturating_add(64).min(Semaphore::MAX_PERMITS),
         ))
     });
+    let door = match Door::new(listener) {
+        Ok(door) => door,
+        Err(error) => {
+            log!(Error, "accept error", "error" => error.to_string());
+            return;
+        }
+    };
     let lot = Lot::new(sessions.clone(), force.clone());
     let mut backoff = Backoff::default();
     loop {
@@ -142,7 +220,7 @@ async fn accept(
             Some(limit) => Arc::clone(limit).acquire_owned().await.ok(),
             None => None,
         };
-        match listener.accept().await {
+        match door.accept().await {
             Ok((client, address)) => {
                 backoff.reset();
                 let (config, shutdown, force, slots) = (
@@ -222,7 +300,7 @@ async fn wait(
 
 #[cfg(test)]
 mod tests {
-    use std::task::{Context, Poll};
+    use std::task::Context;
 
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -285,5 +363,29 @@ mod tests {
         assert_eq!(waits, [5, 10, 20, 40, 80, 160, 320, 640, 1000, 1000]);
         backoff.reset();
         assert_eq!(backoff.next().as_millis(), 5);
+    }
+
+    #[tokio::test]
+    async fn everybody_who_waits_is_let_in() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let door = Door::new(listener).unwrap();
+        for count in [1, 3, 1, 20] {
+            let mut clients = Vec::new();
+            for _ in 0..count {
+                clients.push(TcpStream::connect(address).await.unwrap());
+            }
+            for client in &clients {
+                let (accepted, from) = door.accept().await.unwrap();
+                assert_eq!(from, client.local_addr().unwrap());
+                assert_eq!(accepted.peer_addr().unwrap(), from);
+            }
+            // Someone who comes while the listener waits.
+            let ((_, from), late) = tokio::join!(async { door.accept().await.unwrap() }, async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                TcpStream::connect(address).await.unwrap()
+            });
+            assert_eq!(from, late.local_addr().unwrap());
+        }
     }
 }
