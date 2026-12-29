@@ -335,7 +335,7 @@ fn burst(n: u64, move g: Guard) -> Vec<Result<str, TokenError>>
     let results: Vec<Result<str, TokenError>> = []
     scope {
         std.tasks.for_n_unordered(n, n, { i =>
-            hub.tell_guard(.Ask(TokenAsk { lane: 0, slot: i, serial: 0 }))
+            hub.tell_guard(.Ask(.First { from: Asker { lane: 0, slot: i, serial: 0 } }))
         })
         let auth = fork { token_task(hub) }
         while results.len() < n {
@@ -906,7 +906,10 @@ test "a request for a token gets one answer and starts at most one attempt" {
             }
             g.busy = c.busy
             let generation = if c.older { g.generation + 1 } else { g.generation }
-            g.request(hub, work, TokenAsk { lane: 0, slot: 4, serial: 5, generation, joined: c.joined, retry: c.retry, report: c.report })
+            let from = Asker { lane: 0, slot: 4, serial: 5 }
+            let token = Refused { generation, joined: c.joined }
+            let question: TokenAsk = if c.report { .Report { token } } else if c.retry { .Retry { from, token } } else { .First { from } }
+            g.request(hub, work, question)
             let got = ""
             while hub.boxes[0].letters.try_recv() is .Ok(mail) {
                 match move mail {
@@ -921,7 +924,7 @@ test "a request for a token gets one answer and starts at most one attempt" {
             std.sync.Channel.close_drain(move work) { move a => a.abandon() }
             Hub.free(move hub)
             assert got == c.letter
-            assert job == c.job && g.joined.len() == (if c.waits { 1 } else { 0 })
+            assert job == c.job && g.waiters.len() == (if c.waits { 1 } else { 0 })
         }
     }
 }

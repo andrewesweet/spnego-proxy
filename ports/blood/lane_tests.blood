@@ -446,7 +446,7 @@ test "a loop with a good ticket makes the token itself" {
         r.l.slots[0].session.phase = .Token
         r.l.slots[0].session.retrying = true
         r.l.meet(r.hub, 0, .Token, 0)
-        assert r.l.slots[0].session.phase is .Token && r.hub.next_ask() is .Some(a) && a.retry && a.generation == lent
+        assert r.l.slots[0].session.phase is .Token && r.hub.next_ask() is .Some(.Retry { token, .. }) && token.generation == lent
         r.end()
     }
 }

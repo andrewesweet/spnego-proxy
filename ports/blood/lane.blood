@@ -115,15 +115,22 @@ fn discard_mail(move mail: Mail) {
 }
 
 @derive(Copy)
-pub struct TokenAsk {
-    lane: u64
-    slot: u64
-    serial: u64
-    generation: u64 = 0
-    joined: bool = false
-    retry: bool = false
-    report: bool = false
+struct Asker { lane: u64, slot: u64, serial: u64 }
+
+/// What a session knows of a token that an upstream refused.
+@derive(Copy)
+struct Refused { generation: u64, joined: bool }
+
+/// A report gets no answer, so it names nobody who waits for one.
+@derive(Copy)
+enum TokenAsk {
+    First { from: Asker }
+    Retry { from: Asker, token: Refused }
+    Report { token: Refused }
 }
+
+@derive(Copy)
+struct Waiter { from: Asker, retry: bool }
 
 enum TokenEvent {
     Stop
@@ -322,11 +329,11 @@ fn serve_tokens(hub: Hub) needs { Kdc, Passwords, std.sys.Clock, Log, std.tasks.
 fn Guard.finish(mut g: Guard, hub: Hub, move attempt: Attempt, move result: Result<Ticket, TokenError>)
     needs { Kdc, std.sys.Clock, Log } {
     let failure = g.complete(attempt, result)
-    let joined = std.mem.take(mut g.joined)
-    for a in joined {
-        if failure is .Some(e) && !(a.retry && g.ready()) {
-            g.answer(hub, a, true, .Err(e.clone()))
-        } else { g.answer(hub, a, true, try g.issue()) }
+    let waiters = std.mem.take(mut g.waiters)
+    for w in waiters {
+        if failure is .Some(e) && !(w.retry && g.ready()) {
+            g.answer(hub, w.from, true, .Err(e.clone()))
+        } else { g.answer(hub, w.from, true, try g.issue()) }
     }
 }
 
@@ -348,9 +355,9 @@ fn Hub.lend_token(h: Hub) -> Option<Lent> needs { Kdc, std.sys.Clock } {
 
 struct Lent { token: str, generation: u64, retry_at: u64 }
 
-fn Guard.answer(g: Guard, hub: Hub, ask: TokenAsk, joined: bool, move result: Result<str, TokenError>) needs { std.sys.Clock } {
-    hub.boxes[ask.lane].post(.Token {
-        slot: ask.slot, serial: ask.serial, result, generation: g.generation, joined, retry_at: g.retry_at()
+fn Guard.answer(g: Guard, hub: Hub, to: Asker, joined: bool, move result: Result<str, TokenError>) needs { std.sys.Clock } {
+    hub.boxes[to.lane].post(.Token {
+        slot: to.slot, serial: to.serial, result, generation: g.generation, joined, retry_at: g.retry_at()
     })
 }
 
@@ -361,32 +368,53 @@ fn Guard.start(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, move job
     }
 }
 
-fn Guard.request(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, a: TokenAsk)
+/// Sees to it that an attempt runs, or says why none may.
+fn Guard.begin(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, challenge: bool) -> Option<TokenError>
+    needs { Kdc, std.sys.Clock, Passwords, Log } {
+    if g.busy { return .None }
+    match move (try g.admit(challenge)) {
+        .Ok(job) => {
+            g.start(hub, work, job)
+            .None
+        },
+        .Err(e) => .Some(e),
+    }
+}
+
+/// Whether an upstream that refused this token says nothing about the ticket of now.
+fn Guard.is_past(g: Guard, t: Refused) -> bool needs { std.sys.Clock } {
+    t.joined || (g.ready() && t.generation != g.generation)
+}
+
+fn Guard.request(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, q: TokenAsk)
     needs { Kdc, std.sys.Clock, Passwords, Log } {
     let ready = g.ready()
-    let challenge = a.retry || a.report
-    if ready && !challenge {
-        g.answer(hub, a, false, try g.issue())
-        if !g.busy && std.sys.Clock.wall().ns >= g.source.refresh_at {
-            if (try g.admit(false)).ok() is .Some(job) { g.start(hub, work, job) }
-        }
-        return
-    }
-    if challenge && (a.joined || (ready && a.generation != g.generation)) {
-        if a.retry { g.answer(hub, a, false, if ready { try g.issue() } else { .Err(.Unavailable) }) }
-        return
-    }
-    if a.report && (!ready || g.busy) { return }
-    if !g.busy {
-        match move (try g.admit(challenge)) {
-            .Ok(job) => g.start(hub, work, job),
-            .Err(e) => {
-                if !a.report { g.answer(hub, a, false, if ready { try g.issue() } else { .Err(e) }) }
+    match q {
+        .First { from } => {
+            if ready {
+                g.answer(hub, from, false, try g.issue())
+                if std.sys.Clock.wall().ns >= g.source.refresh_at { let _ = g.begin(hub, work, false) }
                 return
-            },
-        }
+            }
+            match g.begin(hub, work, false) {
+                .None => g.waiters.push(Waiter { from, retry: false }),
+                .Some(e) => g.answer(hub, from, false, .Err(e)),
+            }
+        },
+        .Retry { from, token } => {
+            if g.is_past(token) {
+                g.answer(hub, from, false, if ready { try g.issue() } else { .Err(.Unavailable) })
+                return
+            }
+            match g.begin(hub, work, true) {
+                .None => g.waiters.push(Waiter { from, retry: true }),
+                .Some(e) => g.answer(hub, from, false, if ready { try g.issue() } else { .Err(e) }),
+            }
+        },
+        .Report { token } => {
+            if ready && !g.is_past(token) { let _ = g.begin(hub, work, true) }
+        },
     }
-    if !a.report { g.joined.push(a) }
 }
 
 /// Resolves host names, which can block for as long as a name server likes.
@@ -1073,12 +1101,12 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
 
 fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
-    let report = need is .Report
     match move need {
         .Nothing => (),
-        .Token | .Report => {
-            let plain = !report && !l.slots[i].session.retrying
-            let lent: Option<Lent> = if plain { hub.lend_token() } else { .None }
+        .Report => hub.tell_guard(.Ask(.Report { token: l.refused_token(i) })),
+        .Token => {
+            let retry = l.slots[i].session.retrying
+            let lent: Option<Lent> = if retry { .None } else { hub.lend_token() }
             if lent is .Some(lent) {
                 l.slots[i].session.work[0].generation = lent.generation
                 l.slots[i].session.joined = false
@@ -1089,11 +1117,8 @@ fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
             }
             let serial = l.next_serial()
             l.slots[i].session.work[0].pending = serial
-            hub.tell_guard(.Ask(TokenAsk {
-                lane: l.id, slot: i, serial
-                generation: l.slots[i].session.work[0].generation, joined: l.slots[i].session.joined
-                retry: l.slots[i].session.retrying, report
-            }))
+            let from = Asker { lane: l.id, slot: i, serial }
+            hub.tell_guard(.Ask(if retry { .Retry { from, token: l.refused_token(i) } } else { .First { from } }))
         },
         .Dial(host) => {
             l.close_retired(i)
@@ -1106,6 +1131,10 @@ fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
         },
         .Close(reset) => l.close(hub, i, reset),
     }
+}
+
+fn Lane.refused_token(l: Lane, i: u64) -> Refused {
+    Refused { generation: l.slots[i].session.work[0].generation, joined: l.slots[i].session.joined }
 }
 
 fn Lane.close_retired(mut l: Lane, i: u64) needs { std.sys.Net, OpenSsl } {
