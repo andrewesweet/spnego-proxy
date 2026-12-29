@@ -979,3 +979,17 @@ On the laptop S1max was 154,000 to 156,000 requests a second with and without a 
 | The table of resting tunnels passes messages on | Had it | The loop reads and writes for every tunnel, at rest or not |
 | One timer that rings before all limits | Had it | One timer for each loop. A new limit moves it only if it is earlier |
 | The four ideas dropped by Go and Blood: pages of the program file, the pause of a bulk loop, a buffer cleared once, waiting for a report of room | Not taken | The control group does not see the pages, the pause was tried here in round three without a gain, Go's reads clear nothing, and waiting for room breaks TUNNEL-12 |
+
+### Reasons that stood in comments
+
+The clean-up of the comments moved these here.
+
+- Closing log lines go out in batches after 5 ms. A goroutine for each line grew its small stack
+  inside `slog`, and each single line woke a thread.
+- `getrandom` is called directly. The call of `crypto/rand` wakes Go's watcher thread, which
+  costs more than the call itself for a few bytes.
+- One goroutine watches all tunnel set-ups. Contexts of the standard library with a timer, and a
+  ticker for the client, cost more than the rest of a set-up that ends within a millisecond.
+- The deadline of a loop stays until it is reached. Setting it anew for each byte costs more.
+- Multipath TCP is off on the listener. A kernel without it looks for a module first, and one
+  with it does more work for each connection.
