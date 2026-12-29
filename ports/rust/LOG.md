@@ -1241,16 +1241,128 @@ in 15 seconds.
   for each request with every program, so no separate ACK is left to save.
 - The rest of the gap, about 12 %, is this program's own 15,600 instructions for each request.
 
+S7 is the same load on up to 512 connections. There the gap is wider, because the memory of one connection has left the
+cache before its next request comes: the toy on epoll needs 0.731 [0.705, 0.770] of the reference, and the toy on tokio
+0.777 [0.722, 0.820].
+
 **S8.** The first answer of a new process takes 8.7 ms here. 2.4 ms of that is one call that makes the key of the
 password: 4096 rounds of SHA-1 in plain C in `libk5crypto`. OpenSSL needs 1.4 ms for the same with the
 instructions of the processor. For the newer types with SHA-2 it is 31 and 39 ms against 7 and 14.
 
-**S2.** One core spends about 0.2 ms on a tunnel. The four short calls of the repair take less than 1 us together.
+**S2.** A tunnel costs 68 us here, and the repair added 2.0 us to it, 1.028 [1.013, 1.038]. On two cores it was 1.024
+[1.007, 1.038].
 
 | # | Idea | Metric | Why it can give 5 % |
 | --- | --- | --- | --- |
-| 1 | A short way for a plain request that differs from the one before only in its path | S1max, S1 CPU | the floor is at 0.85, and most of the instructions above it go |
+| 1 | A short way for a plain request that differs from the one before only in its path | S1max, S7, S1 CPU | the floor is at 0.85 and 0.73, and most of the instructions above it go |
 | 2 | The key of the password from the cryptography library that is here for TLS | S8 | 2.4 of 8.7 ms are one call |
 
-Nothing else has 5 % in it. S2, S3, S4 and S7 spend their time in the kernel, on calls that each tunnel or each
-block needs.
+Nothing else has 5 % in it. S2, S3 and S4 spend their time in the kernel, on calls that each tunnel or each block
+needs. S2 on two cores is 12 % behind the best program. Rounds three and four tried a runtime for each thread and fewer
+wake-ups for it, and neither helped.
+
+### The time of S2, won back
+
+The small calls of a tunnel take 0.11 to 0.16 us each on the development machine, measured alone. One is different: an `accept` that
+finds nobody takes 1.17 us, because Linux makes a socket and a file before it looks.
+
+| Change | Calls saved for each tunnel |
+| --- | --- |
+| Accepted sockets inherit `TCP_NODELAY`, the three keep-alive options and `TCP_INQ` from the listener | 5 `setsockopt` |
+| Nothing has been read from a new connection to the upstream, so the tunnel need not look at it before it waits | 1 `recvmsg` |
+| After an `accept` the proxy asks with `poll` whether anybody else waits | 1 `accept4`, for 1 `poll` |
+| One call gets the random bytes for subkey and sequence number | 1 `getrandom` |
+| A tunnel with one closed side is looked at after 25 ms and not at once | 2 `getsockopt` |
+
+On one core of the development machine, against the program without the repair of the urgent marks:
+
+| Program | CPU for each tunnel |
+| --- | --- |
+| With that repair | 1.035 [1.022, 1.057] |
+| Now | 1.010 [0.988, 1.033] |
+
+### Idea 1: a short way for repeated plain requests
+
+**What it does.** When a request without a body has gone out on a connection that was there before, the session keeps it as a
+pattern: the head as it came and as it was sent on, both without the path. If the next read is the same head with another
+path, the pattern gives what to send. The answer is written on in the same step if one read holds all of it and nothing in it
+is unusual. Both messages pass through two buffers for each thread, and a waiting connection keeps no buffer.
+
+**What it leaves to the general way.** Every request that differs in anything else, comes in pieces or brings another one along. Every
+answer that is larger than 16 KiB, cut, chunked, interim, without exactly one length, a 204, 304 or 407, or that ends the
+connection. TLS to the upstream proxy, `-forwarded` (its field is new for each request), the debug log level, and the
+direct route. The change of ways happens before anything of a message has been passed on, and nothing is decided on the short way:
+errors, their answers and their log lines come from the general one.
+
+**What stays.** The look at the upstream connection before each request, the limits, the shutdown, and a new connection
+when the old one has closed.
+
+**Tests.** Two property tests and two that change every octet of a head compare both ways byte for byte. `tests/repeated.rs` has
+16 cases on real connections.
+
+**Result.** CPU for each request, new over reference, on one core of the development machine:
+
+| Connections | Final program | Toy on tokio, the floor |
+| --- | --- | --- |
+| 64 | 0.908 [0.900, 0.916] | 0.857 [0.842, 0.877] |
+| 512 | 0.825 [0.772, 0.851] | 0.711 [0.665, 0.759] |
+
+The version before the review gave 0.850 [0.834, 0.885] and 0.887 [0.865, 0.920], so two runs differ by more than their intervals say.
+The program's own instructions for each request fell from 15,600 to about 6,000.
+
+### Idea 2: the login key from the library for TLS
+
+`libk5crypto` counts the 4096 rounds with SHA-1 in plain C. `aws-lc` is linked for TLS already and uses the instructions of the
+processor. The proxy reads the encryption type, the salt and the rounds from the answer of the KDC that asks for a
+proof, and gives MIT the key in a keytab in memory. MIT wipes it at the end of the login.
+
+- **When MIT still makes the key.** If the KDC does not prefer the type that the request names first, if the type is neither AES
+  with SHA-1 nor with SHA-2, or if anything in the messages is unusual.
+- **An answer in another type.** A KDC may ask for a proof with one type and encrypt its answer for another. The keytab has no
+  key for that. Then the login gets the password after all, before MIT reads the answer, so there is no second proof.
+- **Fewer rounds than usual are refused**, as before: MIT then returns its own error.
+- **Tests.** The keys of all four types against those of `libk5crypto`, whole logins with and without a proof and with answers in two
+  types, and broken messages.
+
+**Result.** The first answer of a new process came after 6.81 ms instead of 10.22, a ratio of 0.688 (medians of 880 starts each). This is
+more than the 1.0 ms that a trial with OpenSSL had promised. The private memory after the login did not change.
+
+### Checks of round five
+
+Conform (contract v2.3.10) passes with one and with two workers, the tunnel traces with seeds 18269, 40711 and 52963, and the breaker traces with
+seed 7321. The hasty variant passes conform with one and with two workers, and the tunnel traces with seed 18269. `lab check`, `lab native` and `./profile.sh check` pass, and so do all 316 tests.
+
+### What the review of round five found
+
+Five faults, all repaired before the race. The first four have a test that fails without the repair.
+
+| Fault | Now |
+| --- | --- |
+| A login failed if the KDC encrypted its answer for another type than it had asked for | The login gets the password for such an answer |
+| After a failed request of the short way the next one had what was left of the old read limit | Only a request that changes to the general way takes its limit along |
+| After such a failure a malformed request got its 400 without `Connection: close` | Every request begins with the same state on both ways |
+| A direct connection outlived a request of the short way | It ends there too |
+| `ETIMEDOUT` from the socket of the upstream gave a 502 and not a 504 | Both ways ask the same function |
+
+### Answers to the shared ideas of round four
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| Plain requests in an event loop (Go) | adopted, in another form | idea 1. The loop itself would win 2 to 3 %: the toys on epoll and on tokio |
+| A loop at 90 % of its CPU hands tunnels to a sleeping one (Blood) | had it | a thread of tokio that sleeps takes waiting tasks from a busy one. The two threads of S4 share the work, see round four |
+| What only the exchange needs leaves the record (Blood) | had it | the exchange ends with its task, and the tunnel gets one of its own (round three). 472 bytes, and 224 at rest |
+| PBKDF2 and AES from OpenSSL (Blood) | adopted, from another library | idea 2. `aws-lc` is part of the program already, and the private memory after the login is the same: 1,164 KiB |
+| An upload splices at once (Rust) | had it | round four |
+| The table passes messages on (Rust) | had it | round four |
+| One timer before all limits (Rust) | tried without a gain | round four |
+| Fewer wake-ups between two loops in S4 (Go) | not practical | tokio decides which thread waits for events |
+| Empty the buffer pools after a burst (Go) | had it | there is no pool |
+| Drop the look at the upstream connection before each request (Go) | not adopted | it costs no system call here. tokio knows from the last read that the socket was empty |
+| One buffer that is cleared once (Blood) | adopted on the short way | idea 1 |
+| A bulk loop pauses before it waits (Blood) | not adopted | no gain for Blood, and tokio waits by itself |
+| Send again only when the poller reports room (Blood) | had it | tokio waits for the poller after a full socket. Conform has cases for slow readers, and they pass |
+| Give the pages of the program file back (Go, Blood) | not adopted | no gain in the control group |
+
+The facts for everybody: the first three come from this port or were tested here in round four. An answer that comes while the request is
+being written is read (`an_answer_before_the_whole_body_ends_the_client_connection`). A tunnel at rest takes its times along
+(`the_idle_limit_counts_from_the_last_byte_also_at_rest`).

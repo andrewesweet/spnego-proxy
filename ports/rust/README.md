@@ -384,16 +384,16 @@ changes and framing conflicts.
 | --- | --- |
 | `app`, `cli` | start-up and flags |
 | `server` | accepting, connection places and draining |
-| `session` | one client connection: checks, routing and errors |
+| `session` | one client connection: checks, routing and errors. `short` serves plain requests that differ from the last one only in their path |
 | `exchange` | one request and its response, which may overlap |
-| `http` | message heads (`head`), body framing (`body`) and copying (`wire`) |
+| `http` | message heads (`head`), body framing (`body`), copying (`wire`), and the usual request and answer (`plain`) |
 | `tunnel` | the relay behind a CONNECT and its idle timeout |
 | `rest` | tunnels that have been quiet for 500 ms: no task and no timer, only an entry in a table |
 | `alarm` | one timer for all time limits of a connection |
 | `splice`, `halves` | moving bulk data between sockets inside the kernel. Using a connection from both sides at once |
 | `random` | random bytes from the kernel |
 | `dial` | outgoing connections and TLS |
-| `auth` | `queue` (one thread owns the credentials), `breaker`, `password` (password source, rejection mark and proof limit), `krb5` (all calls into libkrb5) |
+| `auth` | `queue` (one thread owns the credentials), `breaker`, `password` (password source, rejection mark and proof limit), `krb5` (all calls into libkrb5, and the key of the password) |
 
 Every Kerberos call that needs the KDC happens on the one thread in `auth::queue`. So logins cannot
 overlap, and no worker thread waits for the KDC. That thread lends its tickets to the workers, which
