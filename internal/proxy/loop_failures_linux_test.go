@@ -62,14 +62,7 @@ func TestLoopCopiesWithoutAPipe(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer null.Close() //nolint:errcheck // nothing was written
-	for spare := true; spare; {
-		select {
-		case p := <-sparePipes:
-			p.close()
-		default:
-			spare = false
-		}
-	}
+	closeSparePipes()
 	sparePipes <- splicePipe{r: int(null.Fd()), w: int(null.Fd())} // a splice into it fails
 	defer func() { <-sparePipes }()
 	tun.halves[0].bulk = true

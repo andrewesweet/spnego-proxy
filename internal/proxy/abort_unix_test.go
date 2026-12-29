@@ -185,7 +185,7 @@ func TestLingerOfAnAnswerWithoutALength(t *testing.T) {
 		method    string
 		end, want error
 	}{
-		{http.MethodConnect, io.EOF, io.EOF},
+		{http.MethodConnect, io.EOF, nil},
 		{http.MethodConnect, io.ErrUnexpectedEOF, syscall.ECONNRESET},
 		{http.MethodGet, io.ErrUnexpectedEOF, syscall.ECONNRESET},
 	} {
@@ -216,7 +216,7 @@ func TestLingerOfAnAnswerWithoutALength(t *testing.T) {
 			}
 			_ = conn.Close()
 			_ = client.SetReadDeadline(time.Now().Add(time.Second))
-			if _, err := io.Copy(io.Discard, client); tc.want == io.EOF && err != nil || tc.want != io.EOF && !errors.Is(err, tc.want) {
+			if _, err := io.Copy(io.Discard, client); !errors.Is(err, tc.want) {
 				t.Errorf("the client sees %v, want %v", err, tc.want)
 			}
 		})

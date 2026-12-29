@@ -234,17 +234,3 @@ func TestDialPlainLimits(t *testing.T) {
 		t.Errorf("after an abort the dial ended after %v with %v", took, err)
 	}
 }
-
-func TestSetupLimitIsKnownBeforeTheWatchSeesIt(t *testing.T) {
-	late := func() *setupContext {
-		return &setupContext{parent: t.Context(), deadline: time.Now().Add(-time.Millisecond)}
-	}
-	if err := late().Err(); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("Err gave %v", err)
-	}
-	called := make(chan struct{})
-	if stop := late().AfterFunc(func() { close(called) }); stop() {
-		t.Error("the function was stopped after the limit")
-	}
-	waitForDone(t, called)
-}

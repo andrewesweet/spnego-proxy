@@ -47,6 +47,61 @@ func TestSplicerClosesDirtyPipe(t *testing.T) {
 	}
 }
 
+func closeSparePipes() {
+	for {
+		select {
+		case p := <-sparePipes:
+			p.close()
+		default:
+			return
+		}
+	}
+}
+
+func fullPipe(t *testing.T) (p splicePipe, held int) {
+	t.Helper()
+	closeSparePipes()
+	p, err := getSplicePipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err = syscall.Write(p.w, make([]byte, splicePipeSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, held
+}
+
+func TestPipeWithBytesIsNoSparePipe(t *testing.T) {
+	t.Run("splicer", func(t *testing.T) {
+		_, _, _, upstream := newTunnelTestConnections(t, "tcp")
+		raw, err := upstream.(*net.TCPConn).SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := newSplicer(raw, raw)
+		s.pipe, s.inPipe = fullPipe(t)
+		defer s.discard()
+		for n := 1; n > 0; {
+			if n, err = s.give(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if s.inPipe == 0 || len(sparePipes) > 0 {
+			t.Errorf("%d bytes left, %d spare pipes", s.inPipe, len(sparePipes))
+		}
+	})
+	t.Run("loop", func(t *testing.T) {
+		h := &loopHalf{transfer: new(transfer)}
+		h.pipe, h.piped = fullPipe(t)
+		pipe := h.pipe
+		h.drop()
+		if open := openPipeEnds(pipe); open > 0 || len(sparePipes) > 0 {
+			t.Errorf("%d ends of the pipe are open, %d spare pipes", open, len(sparePipes))
+		}
+	})
+}
+
 func TestSparePipesAreFew(t *testing.T) {
 	var pipes []splicePipe
 	for range 3 * cap(sparePipes) {

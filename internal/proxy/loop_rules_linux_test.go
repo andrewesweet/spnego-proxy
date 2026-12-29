@@ -63,7 +63,7 @@ func TestLoopBusyTunnelYieldsAndGoesOn(t *testing.T) {
 	up := &tun.halves[0]
 	up.noPipe = true
 	source := up.src.(*loopSocket)
-	if errno := socketOption(source.fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, int32(2*want)); errno != 0 {
+	if errno := socketOption(source.fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, int32(2*want)); errno != 0 { //nolint:gosec // less than 2 MiB
 		t.Fatal(errno)
 	}
 	received := make(chan int64, 1)
