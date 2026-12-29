@@ -137,7 +137,8 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 // already wrong.
 func (r *headReader) peekHead() []byte {
 	if _, err := r.Peek(1); err != nil {
-		return nil // the general path meets it again
+		r.src.err = err // for the general path: a socket reports a reset only once
+		return nil
 	}
 	buffered, _ := r.Peek(r.Reader.Buffered())
 	return buffered[:headEnd(buffered)]

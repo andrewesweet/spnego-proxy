@@ -580,11 +580,16 @@ func trimEOL(line []byte) []byte {
 type pushbackReader struct {
 	conn     io.Reader
 	pushed   []byte
+	err      error        // when not nil, what the next read of conn returns
 	received *atomic.Bool // when not nil, set as soon as conn delivers a byte
 }
 
 func (p *pushbackReader) Read(b []byte) (int, error) {
 	if len(p.pushed) == 0 {
+		if err := p.err; err != nil {
+			p.err = nil
+			return 0, err
+		}
 		n, err := p.conn.Read(b)
 		if n > 0 && p.received != nil {
 			p.received.Store(true)
