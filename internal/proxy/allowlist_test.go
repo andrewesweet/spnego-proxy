@@ -49,6 +49,8 @@ func TestIPAllowed(t *testing.T) {
 		want bool
 	}{
 		{"192.168.1.5", true},
+		{"::ffff:192.168.1.5", true},
+		{"::ffff:192.168.2.1", false},
 		{"192.168.1.255", true},
 		{"192.168.2.1", false},
 		{"10.0.0.1", true},

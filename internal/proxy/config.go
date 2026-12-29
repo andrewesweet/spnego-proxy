@@ -110,10 +110,6 @@ func ipAllowed(ip net.IP, allowList []*net.IPNet) bool {
 	if len(allowList) == 0 {
 		return true
 	}
-	// RFC 4291: canonicalise IPv4-mapped IPv6 addresses to 4 bytes.
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
-	}
 	for _, n := range allowList {
 		if n.Contains(ip) {
 			return true
