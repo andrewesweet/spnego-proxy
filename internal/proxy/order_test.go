@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -179,20 +180,23 @@ func TestFailedWriteCountsForTheDestination(t *testing.T) {
 	}
 }
 
-func TestLocalAnswerEndsTheKeptConnection(t *testing.T) {
-	client, near := pipeConn(t)
-	peer, kept := pipeConn(t)
-	go func() { _, _ = io.Copy(io.Discard, client) }()
-	s := newClientSession(t.Context(), near, defaultTestConfig("127.0.0.1:1", &stubTokenProvider{token: "tok"}))
-	s.proxyConn = newResponseConn(kept, time.Minute)
-	s.upstreamReader = newHeadReader(s.proxyConn)
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://a.example/", http.NoBody)
-	if err != nil {
-		t.Fatal(err)
+func TestShutdownKnowsATunnelBeforeItsAgreement(t *testing.T) {
+	_, conn := newTunnelTestTCPPair(t)
+	peer, _ := newTunnelTestTCPPair(t)
+	near := newDirectConn(conn)
+	cfg := defaultTestConfig("127.0.0.1:1", &stubTokenProvider{token: "tok"})
+	cfg.force, cfg.tunnels = t.Context(), new(sync.RWMutex)
+	s := newClientSession(t.Context(), near, cfg)
+	s.stopForce = func() bool { return true }
+	s.commitTunnel(&http.Request{Host: "a.example:443"}, peer, newHeadReader(peer), nil, []byte("agreed"), false)
+	if cfg.tunnels.TryLock() {
+		t.Error("Serve can return before the tunnel ends")
 	}
-	s.reject(req, errHTTPRequestError)
-	if s.proxyConn != nil || s.upstreamReader != nil {
-		t.Error("a later request can use the connection")
+	if s.tunnel.halves[0].src != plainConn(near) || s.reqReader.src.conn != plainConn(near) {
+		t.Error("the tunnel reads through the connection for requests")
 	}
-	expectInTime(t, "the read of the peer", func() error { _, err := peer.Read(make([]byte, 1)); return err }, io.EOF)
+	s.tunnel.leaveGroup()
+	if !cfg.tunnels.TryLock() {
+		t.Error("the end of the tunnel does not let Serve return")
+	}
 }

@@ -179,8 +179,12 @@ func TestClosingLineComesBeforeTheEndOfServe(t *testing.T) {
 	group := tun.group
 	done := make(chan struct{})
 	tun.loop.done = func() { close(done) }
+	added := time.Now()
 	log.add(tun)
 	waitForDone(t, out.entered)
+	if time.Since(added) < closingLogDelay {
+		t.Error("the line did not wait for others")
+	}
 	if group.TryLock() {
 		t.Error("Serve can return without the line")
 	}

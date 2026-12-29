@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // TCP reports a reset once. The write loop may already have consumed it
@@ -175,5 +177,48 @@ func TestTunnelSocketResetBehindData(t *testing.T) {
 			t.Fatal("missed reset with data still queued")
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestLingerOfAnAnswerWithoutALength(t *testing.T) {
+	for _, tc := range []struct {
+		method    string
+		end, want error
+	}{
+		{http.MethodConnect, io.EOF, io.EOF},
+		{http.MethodConnect, io.ErrUnexpectedEOF, syscall.ECONNRESET},
+		{http.MethodGet, io.ErrUnexpectedEOF, syscall.ECONNRESET},
+	} {
+		t.Run(tc.method+" "+tc.end.Error(), func(t *testing.T) {
+			client, conn := newTunnelTestTCPPair(t)
+			resets := func() (on bool) {
+				_, err := withSocket(conn, func(fd uintptr) {
+					l, err := unix.GetsockoptLinger(int(fd), unix.SOL_SOCKET, unix.SO_LINGER)
+					on = err == nil && l.Onoff != 0 && l.Linger == 0
+				})
+				if err != nil {
+					t.Error(err)
+				}
+				return on
+			}
+			armed := false
+			resp := &http.Response{
+				Request: &http.Request{Method: tc.method, ProtoMajor: 1}, StatusCode: http.StatusForbidden,
+				ProtoMajor: 1, ProtoMinor: 1, ContentLength: -1, Close: true,
+				Body: io.NopCloser(readerFunc(func([]byte) (int, error) { armed = resets(); return 0, tc.end })),
+			}
+			err := relayResponse(conn, resp, newResponseConn(nil, 0))
+			if armed != (tc.method == http.MethodConnect) {
+				t.Errorf("an end of the process in the body gives a reset: %t", armed)
+			}
+			if err == nil && resets() {
+				t.Error("a whole answer can end with a reset")
+			}
+			_ = conn.Close()
+			_ = client.SetReadDeadline(time.Now().Add(time.Second))
+			if _, err := io.Copy(io.Discard, client); tc.want == io.EOF && err != nil || tc.want != io.EOF && !errors.Is(err, tc.want) {
+				t.Errorf("the client sees %v, want %v", err, tc.want)
+			}
+		})
 	}
 }
