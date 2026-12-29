@@ -1700,8 +1700,99 @@ close, and that costs only time.
 | Heads that are the same | 34,400 | 27,100, 21 % less |
 | A trace id that changes in each request | 37,900 | 27,500, 27 % less |
 
-The race has to say what that means in time. An idle connection that has had some requests
-keeps 5.7 KiB in place of 3.3, which is 1.2 MiB for 500 of them.
+What that means in time stands under "The races" below. An idle connection that has had some
+requests keeps 5.7 KiB in place of 3.3, which is 1.2 MiB for 500 of them.
 
 `tools/profile.sh` now trains with a changing field too. Without that the compiler takes the
 gaps for code that nobody runs.
+
+## Round six, 29 December 2026
+
+### Conventions that became types
+
+From group 3. Each has a commit of its own. The last two rows and `Timeout` are on the hot path,
+the others are not.
+
+| Rule | Type | What does not compile any more |
+| --- | --- | --- |
+| Every client that the hub counts is given back once, to the number it came from | `Place`, linear, owned by the slot | A slot that is dropped or overwritten with its client in it, a place given back twice or to the other number |
+| A tunnel moves to another loop without a lent pipe | `Parcel`, linear. Only `pack` makes one, and it takes the pipes away first | A letter with a slot as it stands |
+| Every login attempt has one result | `Admission`, linear, inside the attempt | An attempt that is dropped, a result without an attempt |
+| A late password answers no other request | Each request brings the channel for its answer | A look at an answer that belongs to an older request. The flag `pending` is gone |
+| A report gets no answer | `TokenAsk` is `First`, `Retry` or `Report`, and the last one names no session | An answer to a report, a retry without the token that was refused |
+| The last looks at a limit come in one order | `Lane.at_limit` returns `NotYet`, `Again` or `Over` | Nothing, but the order now stands in one function without side exits |
+| A timeout of zero sets no limit | `Timeout` in the configuration, and `after` gives the moment or `NEVER` | A plain number as a configured limit, a limit added to a moment without the look at zero |
+| An answer is judged while its request is still there | `verdict` gets the head and what counts of the request, changes nothing and returns a `Verdict` | An act before the whole decision. A table of 22 heads tests it |
+
+A linear value spreads to whatever holds it. So a loop, a letter and the list of attempts are
+now linear too, and each needed an end that says what becomes of the values in it. `forget`
+is that end where the hub itself is over.
+
+One thing changed at run time. While a read of the password file hangs, the first request
+after it waits its 250 ms and the later ones fail at once. Before, that first one failed at
+once too.
+
+Three rows of the plan stay as they are:
+
+- **The phase that carries its `Work`.** A tunnel that is open has no `Work`, and a look at it
+  there would stop the process. The type would put a `match` at 146 places, most of them on the
+  hot path. Such a look was planted, and 65 unit tests failed, so the tests hold this rule.
+- **The phase `Cut` that carries the time of its next look.** It was written, and it made each
+  tunnel 8 bytes larger, because the number needs a tag of the same width beside it. The test
+  that guards the size of an open tunnel refused it.
+- **The time of the round and the time of the clock.** `is_late` asks the clock by itself, so
+  nobody can give it the older time any more.
+
+`Lane.accept` keeps its second look at the counters. The model holds without it, but it is
+one line and no type replaces it.
+
+### Answers to the ideas of round five
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| The last request as a pattern, with gaps for the values that change | Adopted as `pattern`, for the heads of answers too | S1max 1.092 [1.089, 1.097] with equal heads and 1.125 [1.114, 1.131] with a changing field |
+| The key of the password from OpenSSL, in a keytab in memory | Adopted as `key` | Round four's version gave 0.967. With single steps of SHA-1 that start nothing else, S8 on the VPS falls from 10.6 to 6.8 ms, 10 of 10 pairs, and S5 stays the same |
+| A bound for what waits for a slow client | Ours, `slow` | |
+| Field lines that are the same are not parsed again, the date once a second | Ours, `plain` | The pattern took its place |
+| The same, line by line | Ours, dropped | |
+| Wait 200 µs in the event loop after a request | Not for this language | The loop already sleeps in its own `epoll_wait`, with no runtime between them. A wait that spins would only add CPU |
+| A new connection wakes one loop | Ours, dropped | |
+| A plain first answer goes the short way too | Had it | There is one way for all answers of a connection |
+| `io_uring` with one call for each batch | Not taken | The toy in Rust won no more with it than on epoll |
+| Accepted sockets inherit their options from the listener | Tried in round three as part of `setup`, dropped | About 7 calls fewer for each tunnel, S2 CPU 0.979 [0.967, 0.999] |
+| Ask with `poll` before an `accept` that may find nobody | Had it in effect | A loop takes one client for each report of the listener, and one more only for each 64 ready sockets. For 320 tunnels, 16 at a time, one loop called `accept` 320 times and always found a client. Two loops called it 341 times, and 20 found nobody |
+| One `getrandom` for the subkey and the sequence number | Had it | `token.blood` asks for both in one call |
+
+The facts for everybody. A value from outside that stops the process: the section before this
+one. The bytes of the 2xx header section do not restart the idle clock.
+
+### Own ideas that a count ruled out
+
+| Idea | Count | Why not |
+| --- | --- | --- |
+| No look whether an idle server connection still lives before a request goes out on it | One of 5 system calls for each request besides the wait: 3 `recvfrom` and 2 `sendto` | An empty look takes 0.11 µs, 1.7 % of a request. Without it more requests would go out on a connection that has just closed |
+| The event loops start before the other tasks | 24 pairs of S8, faster in 12 | See the section on the start |
+| Fewer libraries at the start | The dynamic linker takes 0.1 ms | Nothing to gain |
+
+### The races
+
+On the laptop, 16 blocks each, no invalid run. A ratio is new against old, with its interval.
+No metric of any of the three was harmed.
+
+| Race | Metric | Result |
+| --- | --- | --- |
+| All up to `key`, without C, with the repair for busy tunnels, against round five | S8, start | 0.873 [0.860, 0.878], Holm p 0.00003 |
+| | S2 p99, two cores | 0.951 [0.877, 1.011] |
+| | S2 p99, one core | 0.988 [0.981, 1.041] |
+| | S1max | 0.994 [0.986, 0.998] |
+| | S5 memory | 1.014, from 7.61 to 7.73 MiB |
+| `pattern` against that | S1max, equal heads | 1.092 [1.089, 1.097], Holm p 0.00003, 151,600 to 165,900 requests a second |
+| | S1max, a changing field | 1.125 [1.114, 1.131], 145,900 to 164,300 requests a second |
+| | S1 CPU | 0.959 on one core, 0.962 on two, 0.921 over the slow network |
+| | S5 memory | 0.998 |
+| The types against that | S1max | 0.995 [0.990, 0.999] |
+| | All others | Within 1 % |
+
+S2 p99 had been open since the repair for busy tunnels, and is settled with this. The larger
+idle connection of `pattern` does not show in S5. The three small costs, S1max twice and S5 once,
+are far below the limit of 3 %.

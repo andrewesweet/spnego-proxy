@@ -139,7 +139,7 @@ fn new_rig() -> Rig
     }
     let l = Lane.new(0, poller)
     let _ = hub.active.fetch_add(1, .SeqCst)
-    l.admit(hub, client_side, 0, false)
+    l.admit(hub, client_side, 0, Place { queued: false })
     l.slots[0].session.server = server
     l.slots[0].session.work = []
     l.slots[0].session.phase = .Tunnel
@@ -158,13 +158,19 @@ fn Rig.go_back(mut r: Rig, phase: Phase) {
     r.l.slots[0].session.phase = phase
 }
 
+fn Hub.next_ask(h: Hub) -> Option<TokenAsk> {
+    let .Ok(event) = h.tokens.try_recv() else { return .None }
+    let ask: Option<TokenAsk> = if event is .Ask(a) { .Some(a) } else { .None }
+    discard_event(event)
+    ask
+}
+
 fn Rig.is_live(r: Rig) -> bool { r.l.live == 1 }
 
 fn Rig.end(move r: Rig) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl, Log } {
     let Rig { hub, l, client, peer, inner, outer, .. } = move r
     if !l.stopping { l.abandon(hub) }
-    l.pipes.close()
-    std.sys.Poll.close(mut l.poller) ?? ()
+    l.end()
     close_wire(client)
     close_wire(peer)
     close_wire(inner)
@@ -428,19 +434,19 @@ test "a loop with a good ticket makes the token itself" {
         r.hub.config.upstream = "up.example:3128"
         r.go_back(.Token)
         r.l.meet(r.hub, 0, .Token, 0)
-        assert r.l.slots[0].session.phase is .Token && r.hub.tokens.try_recv() is .Ok(.Ask(_))
+        assert r.l.slots[0].session.phase is .Token && r.hub.next_ask() is .Some(_)
         r.hub.guard.with { mut g =>
             let first = try g.token()
             assert first.is_ok()
         }
         r.l.meet(r.hub, 0, .Token, 0)
-        assert r.l.slots[0].session.phase is .Dial && r.hub.tokens.try_recv().is_err()
+        assert r.l.slots[0].session.phase is .Dial && r.hub.next_ask() is .None
         let lent = r.l.slots[0].session.work[0].generation
         assert lent > 0
         r.l.slots[0].session.phase = .Token
         r.l.slots[0].session.retrying = true
         r.l.meet(r.hub, 0, .Token, 0)
-        assert r.l.slots[0].session.phase is .Token && r.hub.tokens.try_recv() is .Ok(.Ask(a)) && a.retry && a.generation == lent
+        assert r.l.slots[0].session.phase is .Token && r.hub.next_ask() is .Some(.Retry { token, .. }) && token.generation == lent
         r.end()
     }
 }
@@ -449,7 +455,7 @@ test "an agreement that comes after the setup limit does not open the tunnel" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for late in [false, true] {
             let r = new_rig()?
-            r.hub.config.tunnel_setup_timeout = SECOND
+            r.hub.config.tunnel_setup_timeout = Timeout.of(SECOND)
             r.go_back(.Head)
             say(mut r.client, "CONNECT peer.example:443 HTTP/1.1\r\nHost: peer.example:443\r\n\r\n")
             r.go_on()
@@ -486,7 +492,7 @@ test "a setup with an earlier limit that arrives while the loop sleeps ends at i
         r.l.slots[0].session.retire_server()
         r.l.close_retired(0)
         r.go_back(.Head)
-        r.hub.config.tunnel_setup_timeout = 10 * SECOND
+        r.hub.config.tunnel_setup_timeout = Timeout.of(10 * SECOND)
         say(mut r.client, ask)
         r.go_on()
         let first_far = r.meet_server(0)
@@ -494,12 +500,12 @@ test "a setup with an earlier limit that arrives while the loop sleeps ends at i
         r.l.fire_timers(r.hub, 300 * MS)
         assert r.l.next_timeout(300 * MS) == .Some(10 * SECOND - 300 * MS)
 
-        r.hub.config.tunnel_setup_timeout = SECOND
+        r.hub.config.tunnel_setup_timeout = Timeout.of(SECOND)
         let (near, side) = socket_pair()
         let second = wire_on(near)
         let _ = r.hub.active.fetch_add(1, .SeqCst)
         say(mut second, ask)
-        r.l.admit(r.hub, side, 300 * MS, false)
+        r.l.admit(r.hub, side, 300 * MS, Place { queued: false })
         for _ in 0..RIG_TURNS {
             if r.l.slots[1].session.phase is .Token { break }
             r.turn()
@@ -537,7 +543,7 @@ test "a cut that comes between the look at the clock and the wait ends the tunne
 test "a token that comes after the setup limit starts no dial" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
-        r.hub.config.tunnel_setup_timeout = SECOND
+        r.hub.config.tunnel_setup_timeout = Timeout.of(SECOND)
         r.go_back(.Head)
         say(mut r.client, "CONNECT peer.example:443 HTTP/1.1\r\nHost: peer.example:443\r\n\r\n")
         r.go_on()
@@ -557,9 +563,9 @@ test "only the first free place wakes the loops" {
         let r = new_rig()?
         r.hub.config.max_conns = 1
         let _ = r.hub.active.fetch_add(1, .SeqCst)
-        r.l.give_back(r.hub)
+        r.hub.give_back(Place { queued: false })
         assert r.woken() == 0
-        r.l.give_back(r.hub)
+        r.hub.give_back(Place { queued: false })
         assert r.woken() == 1
         r.end()
     }
@@ -574,7 +580,7 @@ test "a request that comes before the letter about the end is not admitted" {
         r.hub.stop()
         r.l.slots[0].session.client.rx.push_str(GET_ONE)
         r.l.serve(r.hub, 0, 1)
-        let asked = r.hub.tokens.try_recv().is_ok()
+        let asked = r.hub.next_ask() is .Some(_)
         let live = r.is_live()
         r.end()
         assert !asked && !live
@@ -826,7 +832,7 @@ test "a body goes out before the answer to the next request" {
 test "a server that stops in the middle of a body runs into the timeout while the client reads nothing" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
-        r.hub.config.response_timeout = 100 * MS
+        r.hub.config.response_timeout = Timeout.of(100 * MS)
         let far = r.without_tls()
         r.go_back(.Head)
         say(mut r.client, GET_ONE)
@@ -946,7 +952,7 @@ test "a server that refuses an upload sees its end once its answer pauses" {
         for secure in [false, true] {
             for (limit, pause) in [(0u64, 5 * SECOND), (300 * SECOND, 5 * SECOND), (2 * SECOND, SECOND)] {
                 let r = new_rig()?
-                r.hub.config.response_timeout = limit
+                r.hub.config.response_timeout = Timeout.of(limit)
                 let far = if secure { std.mem.replace(mut r.peer, Wire.new()) } else { r.without_tls() }
                 r.go_back(.Head)
                 say(mut r.client, "POST http://peer.example/ HTTP/1.1\r\nHost: peer.example\r\nContent-Length: 1000000\r\n\r\nstart")
@@ -976,7 +982,7 @@ test "a server that refuses an upload sees its end once its answer pauses" {
 test "an answer that only the end of the connection ends gets no early end of the upload" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
-        r.hub.config.response_timeout = 60 * SECOND
+        r.hub.config.response_timeout = Timeout.of(60 * SECOND)
         let far = r.without_tls()
         r.go_back(.Head)
         say(mut r.client, "POST http://peer.example/ HTTP/1.1\r\nHost: peer.example\r\nContent-Length: 1000000\r\n\r\nstart")
@@ -1130,7 +1136,7 @@ fn new_pair(tunnels: u64) -> Pair
         let (client, client_side) = socket_pair()
         let (server, server_side) = socket_pair()
         let _ = p.hub.active.fetch_add(1, .SeqCst)
-        p.one.admit(p.hub, client_side, 0, false)
+        p.one.admit(p.hub, client_side, 0, Place { queued: false })
         p.one.slots[i].session.server = wire_on(server_side)
         p.one.slots[i].session.server.serial = p.one.next_serial()
         p.one.slots[i].session.direct = true
@@ -1176,8 +1182,8 @@ test "a loop takes more waiting clients in a turn the more sockets are ready" {
 
 fn Pair.hand_over(mut p: Pair) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl } {
     assert p.hub.sleeper(0, 100 * LOOK) is .Some(1)
-    let slot = p.one.lift(0)
-    p.hub.boxes[1].post(.Tunnels { slots: [slot] })
+    let parcel = p.one.lift(0)
+    p.hub.boxes[1].post(.Tunnels { parcels: [parcel] })
 }
 
 fn Pair.go_on(mut p: Pair)
@@ -1210,10 +1216,8 @@ fn Pair.end(move p: Pair) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl, L
     two.abandon(hub)
     assert hub.active.load(.SeqCst) == 0
     for l in 0..hub.lanes { assert !hub.expects_tunnels(l) }
-    one.pipes.close()
-    two.pipes.close()
-    std.sys.Poll.close(mut one.poller) ?? ()
-    std.sys.Poll.close(mut two.poller) ?? ()
+    one.end()
+    two.end()
     clients.drain_with { move w => close_wire(move w) }
     servers.drain_with { move w => close_wire(move w) }
     Hub.free(move hub)
@@ -1253,7 +1257,7 @@ test "a busy loop gives half of a flood to one that sleeps" {
         }
         p.hub.boxes[0].waker.wake()
         assert (try p.one.turn(p.hub, mut p.ready)).is_ok()
-        for ev in p.ready { assert ev.token.raw == WAKE || p.one.slots[ev.token.raw & ((1 << SLOT_BITS) - 1)].live }
+        for ev in p.ready { assert ev.token.raw == WAKE || p.one.slots[ev.token.raw & ((1 << SLOT_BITS) - 1)].is_live() }
         p.flood(9, true)
         for i in 0..p.servers.len() {
             let sent = p.clients[i].passed + p.clients[i].waiting()
@@ -1322,8 +1326,8 @@ test "a loop that has to end waits for the tunnels that were promised to it" {
         p.two.leave_listener(p.hub)
         assert p.two.live == 0 && p.hub.expects_tunnels(1) && p.hub.sleeper(0, 200 * LOOK) is .None
         assert p.two.is_needed(p.hub)
-        let slot = p.one.lift(0)
-        p.hub.boxes[1].post(.Tunnels { slots: [slot] })
+        let parcel = p.one.lift(0)
+        p.hub.boxes[1].post(.Tunnels { parcels: [parcel] })
         p.go_on()
         assert p.two.live == 1 && !p.hub.expects_tunnels(1) && p.two.is_needed(p.hub)
         p.two.close(p.hub, 0, false)
@@ -1495,7 +1499,7 @@ test "the socket of a client gets the limit for unsent bytes and loses it with t
         close_wire(door)
         let r = new_rig()?
         let _ = r.hub.active.fetch_add(1, .SeqCst)
-        r.l.admit(r.hub, guest.fd, 0, false)
+        r.l.admit(r.hub, guest.fd, 0, Place { queued: false })
         say(mut client, GET_ONE)
         for _ in 0..RIG_TURNS {
             if r.l.slots[1].session.phase is .Token { break }
@@ -1568,7 +1572,7 @@ test "what a round took up before the setup limit counts for nothing after it" {
         for what in ["token", "names", "answer"] {
             std.sys.Clock.Test.reset()
             let r = new_rig()?
-            r.hub.config.tunnel_setup_timeout = SECOND
+            r.hub.config.tunnel_setup_timeout = Timeout.of(SECOND)
             r.go_back(.Head)
             say(mut r.client, "CONNECT peer.example:443 HTTP/1.1\r\nHost: peer.example:443\r\n\r\n")
             r.go_on()
@@ -1634,7 +1638,7 @@ test "a tunnel that is at its end does not change its loop" {
 fn Pair.newcomer(mut p: Pair) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, TestC, Kdc, Log } {
     let (near, side) = socket_pair()
     let _ = p.hub.active.fetch_add(1, .SeqCst)
-    p.one.admit(p.hub, side, 0, false)
+    p.one.admit(p.hub, side, 0, Place { queued: false })
     p.clients.push(wire_on(near))
 }
 
@@ -1644,10 +1648,10 @@ test "a slot takes no new client before the round is over" {
             let p = new_pair(1)?
             if moves { p.hand_over() } else { p.one.close(p.hub, 0, false) }
             p.newcomer()
-            assert !p.one.slots[0].live && p.one.slots[1].live
+            assert !p.one.slots[0].is_live() && p.one.slots[1].is_live()
             p.go_on()
             p.newcomer()
-            assert p.one.slots[0].live && p.one.slots.len() == 2
+            assert p.one.slots[0].is_live() && p.one.slots.len() == 2
             p.end()
         }
     }
@@ -1697,10 +1701,10 @@ test "a full house stops listening until the first place in the queue is free" {
         r.hub.extra.store(QUEUE_PLACES, .SeqCst)
         r.l.accept(r.hub, 0)
         assert !r.l.accepting && r.woken() == 0
-        r.hub.free_extra()
+        r.hub.give_back(Place { queued: true })
         r.turn()
         assert r.l.accepting
-        r.hub.free_extra()
+        r.hub.give_back(Place { queued: true })
         assert r.woken() == 0
         r.end()
     }
@@ -1815,7 +1819,7 @@ test "the response clock waits for a request that the kernel still sends" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let (server, far) = tcp_pair()?
         let r = new_rig()?
-        r.hub.config.response_timeout = SECOND
+        r.hub.config.response_timeout = Timeout.of(SECOND)
         r.asks_over(server)
         std.sys.Clock.Test.advance(std.time.Duration { ns: SECOND.to_i64() })
         r.l.fire_timers(r.hub, SECOND)

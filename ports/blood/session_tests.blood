@@ -6,7 +6,7 @@ fn test_config(noproxy: str) -> Config {
     Config {
         upstream: "up.example:3128", pseudonym: "spnego-proxy-test", connect_ports: ["443"]
         allowed: AllowList { blocks: [] }, noproxy: NoProxy.parse(noproxy)
-        read_timeout: 30 * SECOND, response_timeout: 300 * SECOND, idle_timeout: 300 * MS
+        read_timeout: Timeout.of(30 * SECOND), response_timeout: Timeout.of(300 * SECOND), idle_timeout: Timeout.of(300 * MS)
     }
 }
 
@@ -181,7 +181,7 @@ test "the rest of an upload that nobody takes does not hold up the end" {
             assert s.drive(cfg, false, 0) is .Nothing
             assert (s.phase is .Closing) == (how == "no 100")
             match how {
-                "timeout" => { assert s.expire(cfg, cfg.response_timeout) is .Nothing },
+                "timeout" => { assert s.expire(cfg, cfg.response_timeout.after(0)) is .Nothing },
                 "reset" => { s.server.broken = true },
                 "client left" => { s.client.eof = true },
                 "bad chunk" => s.client.rx.push_str("zz\r\n"),
@@ -206,8 +206,8 @@ test "a response head that stops halfway runs into the timeout during a blocked 
         assert s.server.waiting() > 0 && s.deadline(cfg) is .None
         s.server.rx.push_str("HTTP/1.1 413 Content")
         assert s.drive(cfg, false, 3) is .Nothing
-        assert s.deadline(cfg) is .Some(at) && at == 3 + cfg.response_timeout
-        assert s.expire(cfg, 3 + cfg.response_timeout) is .Nothing
+        assert s.deadline(cfg) is .Some(at) && at == cfg.response_timeout.after(3)
+        assert s.expire(cfg, cfg.response_timeout.after(3)) is .Nothing
         assert drain(mut s.client).starts_with("HTTP/1.1 504 ") && s.phase is .Closing
     }
 }
@@ -400,7 +400,7 @@ test "every way out of a tunnel does without what its setup needed" {
             let s = open_tunnel()
             let _ = s.drive(cfg, false, 0)
             match way {
-                "idle" => { assert s.expire(cfg, cfg.idle_timeout) is .Nothing },
+                "idle" => { assert s.expire(cfg, cfg.idle_timeout.after(0)) is .Nothing },
                 "client" => { s.client.broken = true },
                 "server" => { s.server.broken = true },
                 "end" => {
@@ -413,7 +413,7 @@ test "every way out of a tunnel does without what its setup needed" {
                 },
             }
             for step in 1..4 {
-                let now = cfg.idle_timeout + step
+                let now = cfg.idle_timeout.after(step)
                 let _ = s.drive(cfg, step == 3, now)
                 let _ = (s.reads_client(), s.reads_server(), s.awaits_head(), s.plain_up(), s.plain_down(), s.is_connect())
                 let _ = (s.deadline(cfg), s.hang_up(cfg, now), s.is_stuck())
@@ -466,7 +466,7 @@ test "zero disables each request, response, setup and tunnel deadline" {
 
 test "a tunnel without an idle timeout sets no timer and survives any pause" {
     let cfg = test_config("")
-    cfg.idle_timeout = 0
+    cfg.idle_timeout = Timeout.of(0)
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
         let s = open_tunnel()
         assert s.deadline(cfg) is .None
@@ -532,13 +532,13 @@ test "a side that takes nothing ends the tunnel although the other direction mov
                 let moving = if server_stalls { drain(mut s.client) } else { drain(mut s.server) }
                 assert moving == "a"
                 s.wrote(Taken { server: !server_stalls, client: server_stalls }, now)
-                assert s.deadline(cfg) is .Some(due) && due == start + cfg.idle_timeout
+                assert s.deadline(cfg) is .Some(due) && due == cfg.idle_timeout.after(start)
             }
             let later = start + 250 * MS
             if server_stalls { s.server.sent += 1 } else { s.client.sent += 1 }
             if server_stalls { s.server.passed += 1 } else { s.client.passed += 1 }
             s.wrote(Taken { server: server_stalls, client: !server_stalls }, later)
-            assert s.deadline(cfg) is .Some(due) && due == later + cfg.idle_timeout
+            assert s.deadline(cfg) is .Some(due) && due == cfg.idle_timeout.after(later)
         }
     }
 }
@@ -765,7 +765,7 @@ test "the wait for the next request starts when the last response is out" {
         assert s.deadline(cfg) is .None
         s.touch(90 * SECOND)
         assert drain(mut s.client).ends_with("one")
-        assert s.deadline(cfg) is .Some(due) && due == 90 * SECOND + cfg.read_timeout
+        assert s.deadline(cfg) is .Some(due) && due == cfg.read_timeout.after(90 * SECOND)
     }
 }
 
@@ -978,8 +978,8 @@ test "a malformed later request is answered and an unfinished one is not" {
             late.client.rx.push_str(text)
             late.touch(20 * SECOND)
             assert late.drive(cfg, false, 20 * SECOND) is .Nothing
-            assert late.deadline(cfg) is .Some(due) && due == cfg.read_timeout
-            let expired = late.expire(cfg, cfg.read_timeout)
+            assert late.deadline(cfg) is .Some(due) && due == cfg.read_timeout.after(0)
+            let expired = late.expire(cfg, cfg.read_timeout.after(0))
             if text.is_empty() {
                 assert expired is .Close(_) && late.client.tx.is_empty()
             } else {
@@ -1028,7 +1028,7 @@ test "an error for a HEAD request has no body, wherever it arises" {
             let _ = garbled.drive(cfg, false, 0)
             let late = client_says("$ask\r\n")
             forward(mut late, cfg)
-            let _ = late.expire(cfg, cfg.response_timeout)
+            let _ = late.expire(cfg, cfg.response_timeout.after(0))
             for got in [drain(mut looped.client), drain(mut garbled.client), drain(mut late.client)] {
                 assert got.starts_with("HTTP/1.1 50") && got.contains("Content-Length: ")
                 assert got.ends_with("\r\n\r\n") == (method == "HEAD")
@@ -1277,7 +1277,7 @@ test "a tunnel open leaves the first payload byte after the complete head" {
 test "CONNECT setup includes token waiting and a refusal closes even with pipelined bytes" {
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
         let cfg = test_config("")
-        cfg.tunnel_setup_timeout = 2 * SECOND
+        cfg.tunnel_setup_timeout = Timeout.of(2 * SECOND)
         let s = client_says("CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n$GET_TWO")
         assert s.drive(cfg, false, 0) is .Token
         assert s.deadline(cfg) is .Some(d) && d == 2 * SECOND
@@ -1539,7 +1539,7 @@ test "the response clock stands still while the client holds the answer up" {
             assert s.phase is .Exchange && s.client.waiting() > size
             assert s.deadline(cfg) is .None
             let _ = drain(mut s.client)
-            assert s.deadline(cfg) == .Some(cfg.response_timeout)
+            assert s.deadline(cfg) == .Some(cfg.response_timeout.after(0))
         }
     }
 }
@@ -1649,10 +1649,10 @@ fn met(mut s: Session, move first: Need, cfg: Config, mut t: std.Tape, now: u64)
 /// One session in which both sides send any bytes and end, fail or stall at any time.
 fn survives(mut t: std.Tape) -> bool needs { Log, std.sys.Random, std.sys.Clock } {
     let cfg = test_config(["", "b.example", "*"][t.pick(3)])
-    cfg.read_timeout = any_wait(mut t)
-    cfg.response_timeout = any_wait(mut t)
-    cfg.idle_timeout = any_wait(mut t)
-    cfg.tunnel_setup_timeout = any_wait(mut t)
+    cfg.read_timeout = Timeout.of(any_wait(mut t))
+    cfg.response_timeout = Timeout.of(any_wait(mut t))
+    cfg.idle_timeout = Timeout.of(any_wait(mut t))
+    cfg.tunnel_setup_timeout = Timeout.of(any_wait(mut t))
     cfg.forwarded = t.bool()
     cfg.x_forwarded_for = t.bool()
     let s = client_says("")
@@ -1699,5 +1699,57 @@ fn survives(mut t: std.Tape) -> bool needs { Log, std.sys.Random, std.sys.Clock 
 test "no bytes, ends or failures of either side stop the program" {
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(true) } {
         verify.property(.{ seed: 6101, trials: 20_000, name: "session-never-traps" }, { mut t => survives(mut t) })
+    }
+}
+
+fn told_as(v: Verdict) -> str {
+    match v {
+        .Bad { reply, why } => {
+            assert (reply is .BadContentLength) == why.contains("Content-Length")
+            "bad: $why"
+        },
+        .Interim => "interim",
+        .NewToken => "new token",
+        .Refused { report } => if report { "refused, report" } else { "refused" },
+        .Tunnel => "tunnel",
+        .Final { framing } => match framing {
+            .Empty => "empty",
+            .Length { n } => "length $n",
+            .Chunked => "chunked",
+            .UntilClose => "until close",
+        },
+    }
+}
+
+test "the verdict on an answer follows from its head and its request alone" {
+    let get = Asked { retrying: false, direct: false, to_head: false }
+    let connect = Asked { connect: true, retrying: false, direct: false, to_head: false }
+    let cases: Vec<(str, Asked, str)> = [
+        ("1.1 200 OK\r\nContent-Length: 3", get, "length 3")
+        ("1.1 200 OK\r\nContent-Length: 3", Asked { to_head: true, retrying: false, direct: false }, "empty")
+        ("1.1 200 OK\r\nTransfer-Encoding: chunked", get, "chunked")
+        ("1.1 200 OK", get, "until close")
+        ("1.1 200 OK\r\nContent-Length: x", get, "bad: invalid Content-Length in upstream response")
+        ("1.1 200 OK\r\nTransfer-Encoding: gzip", get, "bad: unsupported transfer encoding")
+        ("1.1 101 Switching", get, "bad: unsolicited 101 response")
+        ("1.1 101 Switching", connect, "bad: unsolicited 101 response")
+        ("1.1 100 Continue", get, "interim")
+        ("1.1 103 Hints", connect, "interim")
+        ("1.1 407 No\r\nContent-Length: 0", get, "refused")
+        ("1.1 407 No\r\nContent-Length: x", get, "refused")
+        ("1.1 407 No\r\nContent-Length: 0", Asked { sent_token: true, retrying: false, direct: false, to_head: false }, "refused, report")
+        ("1.1 407 No\r\nContent-Length: 0", Asked { sent_token: true, retrying: false, direct: true, to_head: false }, "empty")
+        ("1.1 407 No\r\nContent-Length: 0", connect, "new token")
+        ("1.1 407 No\r\nContent-Length: 0", Asked { connect: true, sent_token: true, retrying: true, direct: false, to_head: false }, "refused")
+        ("1.1 407 No\r\nContent-Length: x", connect, "bad: invalid Content-Length in upstream response")
+        ("1.1 200 OK\r\nContent-Length: x", connect, "tunnel")
+        ("1.1 299 OK", connect, "tunnel")
+        ("1.0 200 OK\r\nTransfer-Encoding: chunked", connect, "bad: invalid CONNECT response status or transfer coding")
+        ("1.1 600 Odd", connect, "bad: invalid CONNECT response status or transfer coding")
+        ("1.1 403 No\r\nContent-Length: 2", connect, "length 2")
+    ]
+    for (head, asked, want) in cases {
+        let h = Head.response(std.bytes.of_str("HTTP/$head\r\n\r\n"))?
+        assert told_as(verdict(h, asked)) == want
     }
 }

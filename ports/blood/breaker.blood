@@ -25,12 +25,16 @@ pub struct Breaker {
     pub retry_at: u64 = 0
 }
 
-pub fn Breaker.admit(mut b: Breaker, now: u64) -> bool {
+/// The breaker let one attempt through and waits for its result.
+pub linear struct Admission {}
+
+pub fn Breaker.admit(mut b: Breaker, now: u64) -> Option<Admission> {
     if b.circuit is .Open && now >= b.retry_at { b.circuit = .HalfOpen }
-    !(b.circuit is .Open)
+    if b.circuit is .Open { .None } else { .Some(Admission {}) }
 }
 
-pub fn Breaker.record(mut b: Breaker, ok: bool, now: u64) {
+pub fn Breaker.record(mut b: Breaker, move a: Admission, ok: bool, now: u64) {
+    let Admission {} = move a
     if ok {
         b.circuit = .Closed
         b.failures = 0
