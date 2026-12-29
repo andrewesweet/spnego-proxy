@@ -17,12 +17,16 @@ import log;
 namespace exchange;
 
 const ROUNDS = 16;
+// Content up to this size is copied behind its head, so that both go out with one call.
+const GATHERED = 16384;
 const VERSION = "HTTP/1.";
 
 // Scratch space for one piece of a body.
 var piece:  u8[>..<] = [];
 var plain:  u8[>..<] = [];
 var framed: u8[>..<] = [];
+// While it is set, what goes to the client is added to request::out.
+var gathers: bool = false;
 // The cause that ends the exchange, set in the step that finds it.
 var trouble: answer::Cause = answer::Cause.None;
 
@@ -202,21 +206,40 @@ fn begin(r: const http::Response&, connect: bool) {
     conn::cur.down_to = to;
     if to == http::Framing.Close || r.close || client::stop_at > 0 { conn::cur.close = true; }
     response::write(r, to, conn::cur.close, connect);
-    net::give(conn::cur.client, request::out);
     conn::cur.started = true;
     conn::cur.stage = if r.body == http::Framing.None { conn::Stage.Done } else { conn::Stage.Body };
+    let waiting = blob::len(conn::cur.back);
+    if conn::cur.stage == conn::Stage.Body && waiting > 0 && waiting <= GATHERED {
+        gathers = true;
+        feed_waiting(waiting);
+        gathers = false;
+    }
+    net::give(conn::cur.client, request::out);
+}
+
+fn say(bytes: const u8[:]) {
+    if gathers { request::out.append(bytes); } else { net::give(conn::cur.client, bytes); }
+}
+
+// Uses the next n bytes that came with a head.
+fn feed_waiting(n: i64) {
+    piece.clear();
+    blob::read(conn::cur.back, 0, n, piece);
+    let used = feed_down(piece);
+    // Dropped with the connection, if feeding it has ended the exchange.
+    blob::skip(conn::cur.back, used);
 }
 
 fn end_content() {
-    if conn::cur.down_to == http::Framing.Chunked { net::give(conn::cur.client, "0\r\n\r\n"); }
+    if conn::cur.down_to == http::Framing.Chunked { say("0\r\n\r\n"); }
     conn::cur.stage = conn::Stage.Done;
 }
 
 fn pass(content: const u8[:]) {
-    if conn::cur.down_to != http::Framing.Chunked { net::give(conn::cur.client, content); return; }
+    if conn::cur.down_to != http::Framing.Chunked { say(content); return; }
     framed.clear();
     http::encode(content, framed);
-    net::give(conn::cur.client, framed);
+    say(framed);
 }
 
 fn feed_down(bytes: const u8[:]) -> i64 {
@@ -249,14 +272,7 @@ fn download() -> bool {
     if conn::cur.stage == conn::Stage.Done { return after_answer(); }
     if net::held(conn::cur.client) > 0 { return false; }
     let waiting = blob::len(conn::cur.back);
-    if waiting > 0 {
-        piece.clear();
-        blob::read(conn::cur.back, 0, min(waiting, net::WIRE), piece);
-        let used = feed_down(piece);
-        // Dropped with the connection, if feeding it has ended the exchange.
-        blob::skip(conn::cur.back, used);
-        return true;
-    }
+    if waiting > 0 { feed_waiting(min(waiting, net::WIRE)); return true; }
     let n = net::receive(conn::cur.server, net::WIRE);
     if n == 0 { return false; }
     if n < 0 {

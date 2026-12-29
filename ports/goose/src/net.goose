@@ -25,6 +25,7 @@ struct Sock {
     shut:     bool,         // this side has ended its sending
     owing:    bool,         // the transport had no room yet for the close_notify
     urgent:   bool,         // the peer has sent an urgent mark
+    leaving:  bool,         // epoll has told of an end or an error, which a receive has to fetch
     old_tls:  bool,         // TLS 1.2, which cannot end one direction alone
     fault:    tls::Fault,
     out:      blob::Blob,   // received, and not yet passed on to this peer
@@ -54,7 +55,8 @@ fn receive(s: Sock&, room: i64) -> i64 {
     if s.ssl != 0 { return receive_tls(s, n); }
     loop {
         let got = sys::recv(s.fd, wire[0], n as u64, 0);
-        if got > 0 { s.got += got; return got; }
+        // A receive also ends short at an urgent mark. What comes later is a new event.
+        if got > 0 { s.got += got; s.readable = got == n || s.leaving || s.urgent; return got; }
         if got == 0 { s.ended = true; return -1; }
         let e = sys::errno();
         if e == sys::EINTR { continue; }

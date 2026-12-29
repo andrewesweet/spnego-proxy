@@ -160,6 +160,7 @@ fn mark(s: net::Sock&, events: u32) {
     if bad || (events & (sys::EPOLLIN | sys::EPOLLRDHUP | sys::EPOLLPRI | sys::EPOLLHUP)) != 0 { s.readable = true; }
     if bad || (events & sys::EPOLLOUT) != 0 { s.writable = true; }
     if (events & sys::EPOLLPRI) != 0 { s.urgent = true; }
+    if bad || (events & (sys::EPOLLRDHUP | sys::EPOLLHUP)) != 0 { s.leaving = true; }
 }
 
 // An event names a slot and one registration in it. An old one finds nobody.
