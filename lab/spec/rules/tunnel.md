@@ -600,8 +600,13 @@ tunnel, one direction and one position. Where a segment ends means nothing.
 
 A prefix has the same bytes in the same order, without a gap, a repeat or a byte of another tunnel.
 
-**Freedom:** Segment sizes, merging and splitting of writes, the PSH flag. TCP urgent data needs no
-special treatment.
+**Freedom:** Segment sizes, merging and splitting of writes, the PSH flag, and what becomes of a TCP
+urgent mark. The octet that it marks is an octet of the stream (RFC 9293 §3.8.5), but the sockets of
+most systems take it out by default, and TUNNEL-12 asks for no special treatment. So the proxy may pass
+that one octet on at its place, with a mark or without, or lose it. It may lose no other octet, and it
+may not put this one anywhere else. If one side marks several octets in a row, each of them has this
+freedom. On a TLS link the octet belongs to a record. A proxy that loses it sees its TLS link fail, and
+that is an abort (TUNNEL-15).
 **Broken by:** The target resets during a download. The proxy writes `HTTP/1.1 502 Bad Gateway` into
 the stream that the client is reading.
 **Undecided:** Nothing, if every byte value in the test names its tunnel, direction and position.
@@ -609,6 +614,8 @@ the stream that the client is reading.
 ### TUNNEL-12 A byte waits only for room at its receiver
 
 > [RFC 9110 §9.3.6] thereafter restrict its behavior to blind forwarding of data, in both directions, until the tunnel is closed.
+
+> [RFC 9293 §3.8.5] This mechanism permits a point in the data stream to be designated as the end of urgent information.
 
 > [RFC 9293 §3.9.1.2] However, this simple method is both subject to deadlocks (for example, both sides of the connection might try to do SENDs before doing any RECEIVEs) and offers poor performance, so it is not recommended.
 
@@ -630,9 +637,14 @@ not take cannot be delivered, so its room is the one legitimate wait.
   attempt.
 - Released by: client gone, far side gone, TLS 1.2 end, T over, D over.
 
-**Freedom:** Throughput, fairness between tunnels, sizes of reads and writes.
+A TCP urgent mark is no reason to wait. The bytes behind it have arrived.
+
+**Freedom:** Throughput, fairness between tunnels, sizes of reads and writes. What becomes of the
+urgent octet itself (TUNNEL-11).
 **Broken by:** The client uploads without reading, and the target echoes. The proxy has one loop for
-both directions and blocks in its write to the client. The upload stops as well.
+both directions and blocks in its write to the client. The upload stops as well. Or the kernel ends a
+read at an urgent mark, and the proxy takes the short read for an empty socket. The bytes behind the
+mark then wait for a clock or for the next segment.
 **Undecided:** How long a short message takes. A test measures that separately, with its own
 tolerance. A test may demand only a byte that the proxy has received. It can show that by a later
 byte or the end of sending of the same direction that has come through, or by an empty receive queue
