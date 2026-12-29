@@ -114,7 +114,11 @@ func TestPassedCountsOnce(t *testing.T) {
 		}
 		b := &blockedTunnel{taker: end, passed: -1, quiet: true,
 			here: end.conn.LocalAddr().(*net.TCPAddr).Port, there: end.conn.RemoteAddr().(*net.TCPAddr).Port}
+		t.Logf("accepted=%t: the kernel took %d bytes", end.accepted, written)
 		for range 300 {
+			if written-read < 8<<10 {
+				break // the buffers of this kernel hold less
+			}
 			if err := b.look(); err != nil {
 				t.Fatal(err)
 			}
