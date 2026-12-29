@@ -1724,7 +1724,6 @@ one line and no type replaces it.
 
 The facts for everybody. A value from outside that stops the process: the section before this
 one. The bytes of the 2xx header section do not restart the idle clock.
-||||||| e24cb4e
 
 ### Own ideas that a count ruled out
 
