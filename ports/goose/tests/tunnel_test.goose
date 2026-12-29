@@ -98,7 +98,7 @@ fn start() {
     conn::cur.server = net::over(server);
     conn::cur.tags[conn::CLIENT] = conn::watch(conn::CLIENT, client, sys::EPOLL_CTL_ADD);
     conn::cur.tags[conn::SERVER] = conn::watch(conn::SERVER, server, sys::EPOLL_CTL_ADD);
-    conn::cur.host = "a.test";
+    blob::refill(conn::cur.host, "a.test");
     // Little is copied, and only much is spliced. The rounds with pipes splice all.
     for k in 2 { conn::cur.flows[k].bulk = pipes > 0; }
     over = false;
@@ -245,6 +245,7 @@ fn test_blocked() {
 fn main() {
     config::v.idle = T;
     open_listener();
+    net::make_room();
     conn::memory = conn::new_memory(4, 0, pipe::SIZE);
     conn::get_header(conn::header, conn::memory, conn::header_size as u64);
     conn::header.epoll = sys::epoll_create1(0);

@@ -22,10 +22,10 @@ PLANTS = {
     # ---- failed checks
     # In the step of a connection, when a tunnel to burst.test has got 5000 bytes.
     "loop": [("tunnel.goose", "    let moved = part ||",
-              "    if conn::cur.host == \"burst.test\" { assert(conn::cur.client.got < 5000); }\n    let moved = part ||"),
+              "    if conn::host() == \"burst.test\" { assert(conn::cur.client.got < 5000); }\n    let moved = part ||"),
              # In the start of the next worker, when it takes over a connection to adopt.test.
              ("events.goose", "fn watch_again(k: i64) {\n    run_marker(k);\n",
-                  "fn watch_again(k: i64) {\n    run_marker(k);\n    assert(conn::cur.host != \"adopt.test\");\n")],
+                  "fn watch_again(k: i64) {\n    run_marker(k);\n    assert(conn::host() != \"adopt.test\");\n")],
     # In the login thread, between the login and the ticket request.
     "login": [("attempt.goose", "// Asks for the service ticket with the held TGT.\nfn service(h: shared::Hub&) -> Got {\n",
                TRIGGER + "fn service(h: shared::Hub&) -> Got {\n    assert(!planted());\n")],
@@ -86,7 +86,7 @@ PLANTS = {
     "open-refusal": [("client.goose", "    if own || !conn::cur.up_done || ", "    if own || ")],
     "busy-clock": [("events.goose", "/ 1000000, 0, 1000000) as! i32;", "/ 1000000, 0, 30) as! i32;")],
     "left-password": [("password.goose", "    defer sys::wipe(buffer[0], LIMIT + 1);\n", "")],
-    "case-host": [("request.goose", "conn::cur.host.push(http::lower(c));", "conn::cur.host.push(c);")],
+    "case-host": [("request.goose", "name.push(http::lower(c));", "name.push(c);")],
 }
 
 
