@@ -1477,6 +1477,14 @@ Each rule here hung on the order of statements or on a habit. A breach now does 
 | One task works on the tunnels at rest | the `Keeper` owns the only poll |
 | A drop of a tunnel resets both connections | only `Relay::commit` makes a relay, and it arms both sockets |
 | The accept loop holds no slot while a client waits | the task of the client takes it |
+| Only a request that changes to the general way takes its read limit along | the short way returns the deadline with that request, and the session has no field for it any more |
+
+The last of them is on the short way. The CPU for each request against the end of round five, in turns of 100 ms on the development machine:
+
+| Program | Equal heads | A changing field |
+| --- | --- | --- |
+| All types but the deadline | 1.010 [1.003, 1.017] | 1.013 [0.992, 1.028] |
+| With the deadline as a value | 0.993 [0.981, 1.001] | 1.001 [0.972, 1.020] |
 
 These ideas stay out, because they make the code longer and rule out no real mistake:
 
