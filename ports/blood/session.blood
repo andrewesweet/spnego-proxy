@@ -927,6 +927,51 @@ fn Session.on_exchange(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
     if s.answered { s.relay_body(cfg, now) } else { s.read_answer(cfg, stopping, now) }
 }
 
+/// What counts about a request when its answer comes.
+@derive(Copy)
+struct Asked { connect: bool = false, minor: u8 = 1, sent_token: bool = false, retrying: bool, direct: bool, to_head: bool }
+
+fn Session.asked(s: Session) -> Asked {
+    let asked = Asked { retrying: s.retrying, direct: s.direct, to_head: s.to_head }
+    if s.work[0].request is .Some(r) {
+        asked.connect = r.view().target.form is .Authority
+        asked.minor = r.view().head.minor
+        asked.sent_token = r.view().sent_token
+    }
+    asked
+}
+
+enum Verdict {
+    Bad { reply: Reply, why: str }
+    Interim
+    NewToken
+    Refused { report: bool }
+    Tunnel
+    Final { framing: Framing }
+}
+
+/// Decides everything that needs the request, which may be gone after the first act.
+fn verdict(h: Head, asked: Asked) -> Verdict {
+    if h.status == 101 { return .Bad { reply: .UnparseableResponse, why: "unsolicited 101 response" } }
+    let opens = asked.connect && h.status >= 200 && h.status < 300
+    if asked.connect && (h.status > 599 || (h.minor == 0 && h.has(TRANSFER_ENCODING))) {
+        return .Bad { reply: .UnparseableResponse, why: "invalid CONNECT response status or transfer coding" }
+    }
+    if asked.connect && !opens && (try h.content_length()).is_err() {
+        return .Bad { reply: .BadContentLength, why: "invalid Content-Length in upstream response" }
+    }
+    if h.status < 200 { return .Interim }
+    if h.status == 407 && !asked.direct {
+        return if asked.connect && !asked.retrying { .NewToken } else { .Refused { report: !asked.connect && asked.sent_token } }
+    }
+    if opens { return .Tunnel }
+    let framing = h.response_framing(asked.to_head) catch {
+        FramingError.BadLength => return .Bad { reply: .BadContentLength, why: "invalid Content-Length in upstream response" },
+        FramingError.BadCoding => return .Bad { reply: .UnparseableResponse, why: "unsupported transfer encoding" },
+    }
+    .Final { framing }
+}
+
 fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Turn needs { Log, std.sys.Clock } {
     let end = match head_end(s.server.rx.view_of(), s.work[0].scanned) {
         .Some(n) => {
@@ -952,56 +997,47 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
     }
     s.server.rx.consume(end)
     s.work[0].scanned = 0
-    if head.status == 101 { return s.bad_response(.UnparseableResponse, "unsolicited 101 response", cfg, now) }
-    let (minor, connect): (u8, bool) = match s.work[0].request {
-        .Some(r) => (r.view().head.minor, r.view().target.form is .Authority),
-        .None => (1, false),
-    }
-    if connect && (head.status > 599 || (head.minor == 0 && head.has(TRANSFER_ENCODING))) {
-        return s.bad_response(.UnparseableResponse, "invalid CONNECT response status or transfer coding", cfg, now)
-    }
-    if connect && (head.status < 200 || head.status >= 300) && (try head.content_length()).is_err() {
-        return s.bad_response(.BadContentLength, "invalid Content-Length in upstream response", cfg, now)
-    }
-    if head.status < 200 {
-        if minor == 1 { s.interim = true }
-        if head.status == 100 { s.invited = true }
-        if minor == 1 { write_interim(head, cfg.pseudonym, std.sys.Clock.wall(), mut s.client.tx) }
-        return .Again
-    }
-    if head.status == 407 && !s.direct {
-        if connect && !s.retrying {
+    let asked = s.asked()
+    let framing: Framing = match verdict(head, asked) {
+        .Bad { reply, why } => return s.bad_response(reply, why, cfg, now),
+        .Interim => {
+            if head.status == 100 { s.invited = true }
+            if asked.minor == 1 {
+                s.interim = true
+                write_interim(head, cfg.pseudonym, std.sys.Clock.wall(), mut s.client.tx)
+            }
+            return .Again
+        },
+        .NewToken => {
             s.retire_server()
             s.retrying = true
             s.phase = .Token
             return .Ask(.Token)
-        }
-        let report = !connect && s.work[0].request is .Some(r) && r.view().sent_token
-        let refused = s.bad_response(.UpstreamRejectedAuth, "upstream answered 407", cfg, now)
-        return if report { .Ask(.Report) } else { refused }
-    }
-    if connect && head.status >= 200 && head.status < 300 {
-        write_tunnel_open(head, cfg.pseudonym, std.sys.Clock.wall(), mut s.client.tx)
-        Log.event(.Debug, "CONNECT tunnel established", [attr("client_addr", s.peer), attr("upstream_addr", cfg.upstream)])
-        s.commit(now)
-        return .Again
-    }
-    let framing = head.response_framing(s.to_head) catch {
-        FramingError.BadLength => return s.bad_response(.BadContentLength, "invalid Content-Length in upstream response", cfg, now),
-        FramingError.BadCoding => return s.bad_response(.UnparseableResponse, "unsupported transfer encoding", cfg, now),
+        },
+        .Refused { report } => {
+            let next = s.bad_response(.UpstreamRejectedAuth, "upstream answered 407", cfg, now)
+            return if report { .Ask(.Report) } else { next }
+        },
+        .Tunnel => {
+            write_tunnel_open(head, cfg.pseudonym, std.sys.Clock.wall(), mut s.client.tx)
+            Log.event(.Debug, "CONNECT tunnel established", [attr("client_addr", s.peer), attr("upstream_addr", cfg.upstream)])
+            s.commit(now)
+            return .Again
+        },
+        .Final { framing } => framing,
     }
     if framing is .Chunked && head.has(CONTENT_LENGTH) { log_conflict("response", head) }
     let early = !s.work[0].upload.done || s.server.waiting() > 0
     if head.wants_close() || framing is .UntilClose || early || stopping || s.server.write_failed { s.keep = false }
     if early && head.status >= 400 { s.stop_upload() }
     let how = Homeward {
-        refusal: connect
-        pseudonym: cfg.pseudonym.clone(), framing, to_head: s.to_head, rechunk: minor == 1, close: !s.keep
+        refusal: asked.connect
+        pseudonym: cfg.pseudonym.clone(), framing, to_head: s.to_head, rechunk: asked.minor == 1, close: !s.keep
         received: if head.has(DATE) && !head.has(CONNECTION) { "" } else { s.work[0].date.at(std.sys.Clock.wall()) }
     }
     s.work[0].final_start = s.client.passed + s.client.waiting()
     write_response(head, how, mut s.client.tx)
-    s.work[0].download = Body.new(framing, minor == 1)
+    s.work[0].download = Body.new(framing, asked.minor == 1)
     if framing is .Chunked { s.work[0].response = .Some(Box.new(head)) }
     s.setup = NEVER
     s.answered = true

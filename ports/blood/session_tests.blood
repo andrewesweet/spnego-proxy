@@ -1701,3 +1701,55 @@ test "no bytes, ends or failures of either side stop the program" {
         verify.property(.{ seed: 6101, trials: 20_000, name: "session-never-traps" }, { mut t => survives(mut t) })
     }
 }
+
+fn told_as(v: Verdict) -> str {
+    match v {
+        .Bad { reply, why } => {
+            assert (reply is .BadContentLength) == why.contains("Content-Length")
+            "bad: $why"
+        },
+        .Interim => "interim",
+        .NewToken => "new token",
+        .Refused { report } => if report { "refused, report" } else { "refused" },
+        .Tunnel => "tunnel",
+        .Final { framing } => match framing {
+            .Empty => "empty",
+            .Length { n } => "length $n",
+            .Chunked => "chunked",
+            .UntilClose => "until close",
+        },
+    }
+}
+
+test "the verdict on an answer follows from its head and its request alone" {
+    let get = Asked { retrying: false, direct: false, to_head: false }
+    let connect = Asked { connect: true, retrying: false, direct: false, to_head: false }
+    let cases: Vec<(str, Asked, str)> = [
+        ("1.1 200 OK\r\nContent-Length: 3", get, "length 3")
+        ("1.1 200 OK\r\nContent-Length: 3", Asked { to_head: true, retrying: false, direct: false }, "empty")
+        ("1.1 200 OK\r\nTransfer-Encoding: chunked", get, "chunked")
+        ("1.1 200 OK", get, "until close")
+        ("1.1 200 OK\r\nContent-Length: x", get, "bad: invalid Content-Length in upstream response")
+        ("1.1 200 OK\r\nTransfer-Encoding: gzip", get, "bad: unsupported transfer encoding")
+        ("1.1 101 Switching", get, "bad: unsolicited 101 response")
+        ("1.1 101 Switching", connect, "bad: unsolicited 101 response")
+        ("1.1 100 Continue", get, "interim")
+        ("1.1 103 Hints", connect, "interim")
+        ("1.1 407 No\r\nContent-Length: 0", get, "refused")
+        ("1.1 407 No\r\nContent-Length: x", get, "refused")
+        ("1.1 407 No\r\nContent-Length: 0", Asked { sent_token: true, retrying: false, direct: false, to_head: false }, "refused, report")
+        ("1.1 407 No\r\nContent-Length: 0", Asked { sent_token: true, retrying: false, direct: true, to_head: false }, "empty")
+        ("1.1 407 No\r\nContent-Length: 0", connect, "new token")
+        ("1.1 407 No\r\nContent-Length: 0", Asked { connect: true, sent_token: true, retrying: true, direct: false, to_head: false }, "refused")
+        ("1.1 407 No\r\nContent-Length: x", connect, "bad: invalid Content-Length in upstream response")
+        ("1.1 200 OK\r\nContent-Length: x", connect, "tunnel")
+        ("1.1 299 OK", connect, "tunnel")
+        ("1.0 200 OK\r\nTransfer-Encoding: chunked", connect, "bad: invalid CONNECT response status or transfer coding")
+        ("1.1 600 Odd", connect, "bad: invalid CONNECT response status or transfer coding")
+        ("1.1 403 No\r\nContent-Length: 2", connect, "length 2")
+    ]
+    for (head, asked, want) in cases {
+        let h = Head.response(std.bytes.of_str("HTTP/$head\r\n\r\n"))?
+        assert told_as(verdict(h, asked)) == want
+    }
+}
