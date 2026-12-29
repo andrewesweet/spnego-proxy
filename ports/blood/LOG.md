@@ -1276,19 +1276,14 @@ four too. The proxy is right: since HTTP-17 a response head may have 1 MiB, and 
 still sent 8. A legal head fits into the send buffer of the kernel, so nothing blocked.
 The check now runs in a network namespace of its own with small buffers.
 
-### After the filter race: only the changed line is parsed
+### After the filter race: a comparison by line, dropped
 
 Both ideas stayed. `slow` took the S6 peak from 165 to 76 MiB on the laptop, and `plain`
 gave 1.047 on S1max, a little below the 5 % that a named metric needs.
 
-The next step from above is now in. The proxy goes through the new head and the last one
-side by side. It first compares all that is left at once. If that differs, it goes line by
-line: an equal line keeps its field, and any other line is parsed. After a parsed line it
-tries the rest at once again. Lines are compared at the same place in the list, so a
-line that is new or gone sends the lines behind it through the parser once.
-
-One client, four usual fields and one trace id, fresh profile each, instructions for each
-request with the wait for it:
+We then built the next step from above: an equal line keeps its field, and only the other
+lines are parsed. One client, four usual fields and one trace id, fresh profile each,
+instructions for each request with the wait for it:
 
 | Program | Same trace id | A new one each time |
 | --- | --- | --- |
@@ -1296,13 +1291,19 @@ request with the wait for it:
 | Both ideas | 38,420 | 41,750 |
 | Line by line | 39,090 | 40,420 |
 
-- With a new trace id the gain grows from 800 to 2,140 instructions.
-- With equal heads it falls from 4,080 to 3,410. Reading the head costs about 200 more.
-  The rest comes from the profile, which made the compiler inline other functions. All
-  of it is about half a percent of S1max. The race decides whether that shows.
-- A random test compares 4,000 pairs of heads with a parse of the second one alone. Nine
-  planted faults: six fail a test at once, and a seventh needed one more test. The other
-  two only make the proxy slower.
+S1max on the laptop, one core, 8 blocks:
+
+| | Same value each time | New value each time |
+| --- | --- | --- |
+| Both ideas over the program before | 1.050 [1.033, 1.063] | 1.005 [0.997, 1.032] |
+| Line by line over the program before | 1.013 [0.991, 1.043] | 0.998 [0.968, 1.053] |
+| Line by line over both ideas | 0.975 [0.950, 0.988] | 0.994 [0.971, 1.015] |
+
+So the comparison by line is out again. **Instructions per request did not predict the time
+here**: it saves 1,330 instructions with a new trace id and wins nothing, and 670 more with
+equal heads cost 2.5 %. A client that changes a field with each request gets nothing
+measurable from `plain`. The random test of pairs of heads stays, because it checks the
+short way of `plain` too.
 
 ### The review of round five
 
@@ -1315,6 +1316,34 @@ request with the wait for it:
 **One more answer, from the rules:** since 27 December each write of the agreement also
 restarted the idle clock. But the rules say that the header section of the 2xx is no
 progress, so a tunnel in which only the head moved lived longer than TUNNEL-16 allows. No
-case of the lab finds that. Now such a write restarts the client write clock alone. A
+case of the lab found that. Now such a write restarts the client write clock alone. A
 write that takes the first byte of the tunnel along counts for both. Two tests fail with
-the old behaviour. The section of 27 December above describes what was true then.
+the old behaviour. The section of 27 December above describes what was true then. The lab
+now has `rule-held-head-idle` for it. The old program fails that case and this one passes.
+
+### Comments that only repeated the code
+
+979 comment lines became 128. The code without its comments is the same in all 32 files: a
+script compared the text of the Blood files and shell scripts without comments and the
+syntax tree of the Python files. For the C files `gcc -fpreprocessed -E -P` agreed as
+well. Facts that stood only in a comment:
+
+- `WORTH_A_PIPE`: below 16 KiB a copy costs less than a pipe.
+- `LARGE_PIPES`: a pipe of 64 KiB costs a pair of calls each time it fills, but Linux
+  gives a user only 64 MiB for pipes.
+- `Lane.share` waits for two looks in a row at 90 %, because the first loop to wake
+  accepts most of a burst.
+- `watch_wire` gives up its interest in reads only after bytes came too early. That saves
+  two calls for each request.
+- `is_control` is `@inline`: left to the profile, one build vectorised it and the next
+  made a call for each byte.
+- `check_value` has no early exit, so that the compiler can test many octets at once.
+- The test of the quick ACK tries again, because a busy machine can miss the 40 ms.
+- `tools/profile.sh` adds 512 connections, because the loop then finds many more events in
+  a round than with the 64 of S1max.
+- `process_checks.py refused` runs one route after another, because all at once kept the
+  clients too busy.
+- `process_checks.py tunnel` counts sockets and not `SO_KEEPALIVE` calls, or one end set
+  twice would pass for both.
+- `process_checks.py password` gives the last sixth of a ticket three seconds, because the
+  KDC rounds lifetimes.
