@@ -1073,7 +1073,7 @@ The reference is `b467648`, the program of round three. The commits of the ideas
 
 ### Own ideas
 
-Three of eight. The lab has not raced them yet, so there are only counts and times of the development machine here.
+Three of eight. The counts are from the development machine, and the races further down are the lab's.
 
 | # | Idea | Metric | Count before | Count after |
 | --- | --- | --- | --- | --- |
@@ -1100,8 +1100,59 @@ Three of eight. The lab has not raced them yet, so there are only counts and tim
   that sends the head with a small part of the body did not meet that. Now the first wait for more of a
   body splices if at least 16 KiB are missing. If little comes, the rest is copied as before.
 
+### What the lab's race said
+
+Six blocks on the laptop, new against reference, with 95 % intervals. The versions are those before the review below.
+
+| Version | Metric | Result |
+| --- | --- | --- |
+| Uploads alone | S3 upload CPU | 0.946 [0.902, 0.960], 0.0981 to 0.0914 s for each GiB |
+| | S3 upload rate | 1.056 |
+| Timer alone | S2 CPU, two cores | 0.976 [0.924, 1.052], not shown |
+| Table alone | S5 CPU of the whole run | 0.147 to 0.121 s on one core, 0.198 to 0.154 s on two |
+| | S5 median echo | 0.795 [0.609, 1.043] on one core, 1.359 [0.938, 2.089] on two |
+| | S5 control group | 1.013 on one core and on two, both intervals include 1 |
+| All three | S3 upload CPU | 0.952 [0.916, 0.979] |
+| | S2 CPU, two cores | 0.917 [0.874, 0.995] |
+| | S1, S1max, S2 on one core, S3 download, S4 | 0.999 to 1.028, every interval includes 1 |
+
+The uploads alone showed 0.946 [0.925, 1.119] in S2 on two cores, which they cannot touch. So that metric is noisy.
+The lab repeats it with 14 blocks.
+
+### What the review found
+
+A review of the round's code found five faults, all in how the table and a started tunnel work together. Each one has a
+test that failed before.
+
+| Fault | Rule | Now |
+| --- | --- | --- |
+| A read ends at an urgent mark. The table took the short read for the last byte, and what was behind the mark waited for the next message | TUNNEL-12 | The table also watches for the mark, and the tunnel starts |
+| A client's end and a reply came before T, but the thread was late. The tunnel started for the end, saw its limit and dropped the reply | TUNNEL-16 | A tunnel that starts counts the bytes that wait on both sockets |
+| Between two batches the table passed a byte on although D was over | TUNNEL-17 | It looks for the cut before each batch |
+| The clock of a blocked write began when the task ran, and not when the table met it | TUNNEL-16 | It begins at once |
+| A reset that the table had read became `shutdown` in the record if D came before the task ran | TUNNEL-20 | The reason is set with the error |
+
+The count of waiting bytes asks the system for a number (`FIONREAD`). A look at the bytes themselves would take
+the error of a reset from the socket, and the tunnel would then end as if nothing had happened.
+
+Two things were there before this round, and are unchanged:
+
+- tokio also takes a short read for the last byte. In a running tunnel, bytes behind an urgent mark wait
+  for the next event on that socket, or until the tunnel comes to rest after 500 ms. A tunnel through a TLS
+  upstream never rests, so there they can wait until T.
+- If the thread is late, the proxy cannot know when a waiting byte came. It then counts, also if it came just after T.
+
 ### Ideas without code
 
+- **One table for each worker.** One table passes on the echoes of all tunnels at rest, so on two cores they wait for one
+  thread, and the median echo rose. With one table for each worker, at most four, each new tunnel at rest would
+  go to the next table and stay there. Each tunnel would still have one owner, so no lock and no `unsafe`
+  would be new. It takes about 40 lines, two descriptors and 1 to 2 KiB for each further table. All tables
+  would open with the first tunnel at rest, because descriptors that come late look like a leak. It stays
+  on paper: the median echo is a diagnostic figure, and the idea needs code, all checks and a race of its own.
+  Two shorter ways are worse. If two threads share the events of one table, two events of one tunnel can
+  meet, and one gets lost. If a full table starts its tunnels as tasks, the processor time comes back
+  just when there is much to do.
 - **Functions in the order of their use.** 2,504 of 4,800 KiB in S5 are mapped pages of the program, and 1,136 KiB of
   them are used after the start. The order would lower the PSS, but the pages stay in the page cache.
   S5 is judged by the control group, so the idea was left out.

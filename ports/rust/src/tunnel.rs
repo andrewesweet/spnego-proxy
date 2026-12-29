@@ -95,7 +95,7 @@ impl Activity {
         writes.any(|since| since.load(Ordering::Relaxed) != NOT_STUCK)
     }
 
-    fn touch(&self) {
+    pub(crate) fn touch(&self) {
         if self.last.load(Ordering::Relaxed) != ASLEEP {
             self.last.store(self.now(), Ordering::Relaxed);
         }
@@ -699,10 +699,25 @@ pub(crate) fn committed(client: &impl Socket, server: &impl Socket, activity: &A
 }
 
 fn acknowledged(tcp: &TcpStream) -> bool {
-    let mut pending: libc::c_int = 0;
-    // SAFETY: TIOCOUTQ writes one int, and tcp is borrowed for the call.
-    let result = unsafe { libc::ioctl(tcp.as_raw_fd(), libc::TIOCOUTQ, &raw mut pending) };
-    result == 0 && pending == 0
+    // SAFETY: TIOCOUTQ writes one int.
+    unsafe { queued(tcp, libc::TIOCOUTQ) == Some(0) }
+}
+
+/// Whether bytes have arrived that nobody has read. A look at the bytes themselves would also take an
+/// error from the socket, which reports it only once.
+pub(crate) fn unread(tcp: &TcpStream) -> bool {
+    // SAFETY: FIONREAD writes one int.
+    unsafe { queued(tcp, libc::FIONREAD).is_some_and(|count| count > 0) }
+}
+
+/// # Safety
+///
+/// `queue` must be a request that writes one int.
+unsafe fn queued(tcp: &TcpStream, queue: libc::Ioctl) -> Option<libc::c_int> {
+    let mut count = 0;
+    // SAFETY: the caller vouches for the request, and tcp is borrowed for the call.
+    let result = unsafe { libc::ioctl(tcp.as_raw_fd(), queue, &raw mut count) };
+    (result == 0).then_some(count)
 }
 
 /// The side whose TCP reports its connection as dead, and why.
@@ -807,6 +822,14 @@ fn poll_silence(
     }
 }
 
+/// What the record says if this side broke the tunnel off.
+fn aborted(side: Side) -> &'static str {
+    match side {
+        Side::Client => "client_aborted",
+        Side::Server => "remote_aborted",
+    }
+}
+
 impl Relay {
     pub(crate) fn new(answer: &[u8], peer: Option<Names>) -> Self {
         let mut down = Flow::new(Side::Client);
@@ -842,6 +865,10 @@ impl Relay {
     /// Takes over what the tunnel could not do at rest. Its times go to `activity`.
     pub(crate) fn finish(&mut self, left: Left, activity: &Activity) {
         self.fault = left.fault;
+        if let Some((side, _)) = left.fault {
+            // Also for the record of a tunnel that is cut before it runs.
+            self.reason = aborted(side);
+        }
         if let Some((to, bytes)) = left.unsent {
             let flow = match to {
                 Side::Client => &mut self.down,
@@ -849,6 +876,8 @@ impl Relay {
             };
             flow.waiting = bytes;
             flow.hold(activity, true);
+            // It is stuck from now on, and not from the first time that a task tries.
+            activity.wrote(to, &Poll::<()>::Pending);
         }
     }
 
@@ -947,14 +976,13 @@ impl Relay {
                 End::Finished
             }
             Err((side, error)) => {
+                self.reason = aborted(side);
                 match side {
                     Side::Client => {
-                        self.reason = "client_aborted";
                         *client = None;
                         Box::pin(drain(server, up, true)).await;
                     }
                     Side::Server => {
-                        self.reason = "remote_aborted";
                         *server = None;
                         Box::pin(drain(client, down, true)).await;
                     }
@@ -1001,7 +1029,25 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{Records, Short};
+    use super::{Activity, Left, Records, Relay, Short, Side};
+
+    /// TUNNEL-20: a cut may drop the tunnel before its task has met the error.
+    #[test]
+    fn an_error_at_rest_is_the_reason_from_then_on() {
+        for (side, reason) in [
+            (Side::Client, "client_aborted"),
+            (Side::Server, "remote_aborted"),
+        ] {
+            let mut relay = Relay::new(&[], None);
+            let fault = Some((side, libc::ECONNRESET));
+            let left = Left {
+                unsent: None,
+                fault,
+            };
+            relay.finish(left, &Activity::new());
+            assert_eq!(relay.reason, reason);
+        }
+    }
 
     #[test]
     fn the_end_of_a_tls_record_is_found_wherever_the_parts_end() {

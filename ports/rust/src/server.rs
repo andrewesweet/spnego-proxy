@@ -352,11 +352,17 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_pulse_stops_when_nobody_comes() {
         let pulse = Pulse::begin().unwrap();
+        let metrics = Handle::current().metrics();
+        let parks = || (0..2).map(|n| metrics.worker_park_count(n)).sum::<u64>();
         for _ in 0..2 {
             pulse.connected();
             tokio::time::sleep(PULSE * 3).await;
-            // It waits for the next connection. So a permit stays, which it would take otherwise.
             assert!(!pulse.beats.fresh.load(Ordering::Relaxed));
+            // One wake-up is for the timer of this test.
+            let before = parks();
+            tokio::time::sleep(PULSE * 6).await;
+            let wakes = parks() - before;
+            assert!(wakes <= 3, "{wakes} wake-ups");
         }
     }
 
