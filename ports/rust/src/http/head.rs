@@ -387,7 +387,7 @@ impl RequestHead {
     }
 
     /// The received head around its path, and the path. `None` if it had none or named a user.
-    pub(super) fn around_path(&self) -> Option<(&[u8], &[u8], &[u8])> {
+    pub(super) fn received_path(&self) -> Option<(&[u8], Range<usize>)> {
         let Target::Resource { path, .. } = &self.target else {
             return None;
         };
@@ -396,8 +396,7 @@ impl RequestHead {
         let end = start + path.len();
         // A path that the client did not send is somewhere else in memory.
         let found = head.get(start..end) == Some(path) && path.starts_with(b"/");
-        (found && self.user_info.is_none())
-            .then(|| (&head[..start], &head[start..end], &head[end..]))
+        (found && self.user_info.is_none()).then(|| (&head[..], start..end))
     }
 
     /// Where `to_bytes` writes the path for a proxy.

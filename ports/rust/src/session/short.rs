@@ -1,9 +1,10 @@
 //! The short way for a client that asks for one thing after another.
 //!
-//! A program or a browser sends requests that differ only in their path, for as long as its connection
-//! lives. The general way reads each one as if it had never seen the client. Here the first of them
-//! gives a pattern for the rest, see [`Pattern`]. Both messages then pass through memory that all
-//! connections of the thread share, so it stays in the cache of the processor however many there are.
+//! A program or a browser sends requests that differ only in their path and in a value or two, such as
+//! a trace id, for as long as its connection lives. The general way reads each one as if it had never
+//! seen the client. Here the first of them gives a pattern for the rest, see [`Pattern`]. Both messages
+//! then pass through memory that all connections of the thread share, so it stays in the cache of the
+//! processor however many there are.
 //!
 //! Nothing is decided here. Whatever is not exactly as usual goes the general way: a request before
 //! any of it has been sent, and an answer before any of it has been passed on.
@@ -50,8 +51,8 @@ pub(super) struct Habit {
     pattern: Option<Pattern>,
     /// How many patterns in a row nothing matched.
     unused: u8,
-    /// The path of the current request.
-    path: Vec<u8>,
+    /// What the current request has in the gaps of the pattern.
+    parts: Vec<u8>,
 }
 
 /// What came of the wait for a request.
@@ -128,7 +129,8 @@ impl Session<'_, '_> {
     /// Waits for a request and sends it on. `None` without a plain connection to the upstream.
     async fn ask(&mut self) -> Option<Asked> {
         let conn = self.upstream.as_mut()?;
-        let pattern = self.habit.pattern.as_ref()?;
+        let Habit { pattern, parts, .. } = &mut self.habit;
+        let pattern = pattern.as_mut()?;
         if !matches!(conn.stream, Stream::Plain(_)) || !conn.buf.is_empty() {
             return None;
         }
@@ -144,16 +146,13 @@ impl Session<'_, '_> {
                 if request.is_empty() || self.shutdown.is_cancelled() {
                     return Poll::Ready(Asked::End);
                 }
-                space.out.clear();
-                if let Some(path) = pattern.apply(request, &mut space.out)
+                if pattern.apply(request, &mut space.out, parts)
                     && conn.is_quiet()
                     && let Some(server) = plain(&mut conn.stream)
                     // If it takes nothing, the general way can still begin afresh.
                     && let Poll::Ready(Ok(sent @ 1..)) =
                         Pin::new(server).poll_write(cx, &space.out)
                 {
-                    self.habit.path.clear();
-                    self.habit.path.extend_from_slice(&request[path]);
                     return Poll::Ready(Asked::Sent(space.out[sent..].to_vec()));
                 }
                 self.buf.extend_from_slice(request);
@@ -230,7 +229,7 @@ impl Session<'_, '_> {
         let head = habit
             .pattern
             .as_ref()
-            .and_then(|pattern| parse_request(&Bytes::from(pattern.received(&habit.path))).ok());
+            .and_then(|pattern| parse_request(&Bytes::from(pattern.received(&habit.parts))).ok());
         let (Some(head), Some(mut conn)) = (head, self.upstream.take()) else {
             return Next::Reset;
         };

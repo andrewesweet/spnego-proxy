@@ -1,4 +1,4 @@
-//! Requests that follow each other on one connection and differ only in the path. The proxy has a
+//! Requests that follow each other on one connection and differ only in the path or in some values. The proxy has a
 //! short way for them, and nobody may be able to tell.
 
 mod common;
@@ -83,6 +83,26 @@ async fn each_request_arrives_as_the_first_did() {
         let (connection, request) = received.recv().await.unwrap();
         assert_eq!(connection, 1);
         assert_eq!(request, first.replace("/1 ", &format!("{path} ")));
+    }
+}
+
+#[tokio::test]
+async fn a_value_that_is_new_for_each_request_arrives() {
+    // The third answer goes the general way, which needs the request once more.
+    const ODD: &[(&str, &str)] = &[("/2", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n|WAIT|/2")];
+    let (_proxy, mut client, mut received) = proxy(ODD, |_| {}).await;
+    for n in 0..12 {
+        let path = format!("/{n}");
+        // The second value changes too, but later.
+        let lines = format!("X-Trace-Id: {n}{n}\r\nCookie: a={}\r\n\r\n", n / 5);
+        let request = get(&path).replace("\r\n\r\n", &format!("\r\n{lines}"));
+        client.write_all(request.as_bytes()).await.expect("send");
+        let answer = read_response(&mut client).await;
+        assert_eq!((answer.status(), &*answer.body), (200, path.as_bytes()));
+        let (connection, request) = received.recv().await.unwrap();
+        assert_eq!(connection, 1);
+        assert!(request.contains(&format!("a.test{path} HTTP/1.1\r\nHost: a.test\r\n")));
+        assert!(request.contains(&format!("\r\nAccept: */*\r\n{}", &lines[..lines.len() - 2])));
     }
 }
 
