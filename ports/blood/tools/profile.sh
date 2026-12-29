@@ -22,11 +22,13 @@ END
 chmod +x "$tmp/counted"
 
 echo '{"name":"crowd","conns":512}' >"$tmp/crowd.json"
+# Each request has a new trace id.
+echo '{"name":"changing","changing":100}' >"$tmp/changing.json"
 
 had=0
-for scenario in S1max crowd S2 S3 S4; do
+for scenario in S1max crowd changing S2 S3 S4; do
     set -- -scenarios "$scenario"
-    [ "$scenario" = crowd ] && set -- -scenarios S1max -workload "$tmp/crowd.json"
+    [ -f "$tmp/$scenario.json" ] && set -- -scenarios S1max -workload "$tmp/$scenario.json"
     now=$had
     # The tunnels of S4 end together with the scenario, and the lab may kill the proxy before it
     # has written its counts.
