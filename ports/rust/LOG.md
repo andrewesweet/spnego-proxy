@@ -1449,8 +1449,8 @@ something else. Now each has its own:
 | The fault at rest is noted before the sockets go back to tokio | `the_fault_is_in_the_record_even_if_the_tunnel_cannot_go_on` |
 | A pipe that still holds bytes is not used again | `bytes_left_in_a_pipe_never_reach_another_flow` |
 
-Two more breaches change nothing that can be seen. `end_idle` looks for late bytes, and so does the task that it starts. `check` limits the
-wait for the password file, and so does the reader of the file.
+Two more breaches change nothing that can be seen. `end_idle` looked for late bytes, and so does the task that it starts, so the first look
+is gone. `check` limits the wait for the password file, and so does the reader of the file.
 
 These flags stay as they are:
 

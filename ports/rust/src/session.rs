@@ -963,10 +963,6 @@ impl Resting {
         [self.client.as_raw_fd(), self.server.as_raw_fd()]
     }
 
-    pub(crate) fn last(&self) -> Instant {
-        self.last
-    }
-
     pub(crate) fn due(&self) -> Option<Instant> {
         self.idle.map(|idle| self.last + idle)
     }

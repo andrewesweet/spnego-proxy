@@ -264,27 +264,20 @@ impl Lot {
                 Some((at, key)) if at <= now => key,
                 _ => return,
             };
-            let news = [Side::Client, Side::Server].map(|side| self.pass(table, key, side));
-            if !news.contains(&true) {
-                self.start(table, key);
-            }
+            self.start(table, key);
         }
     }
 
-    fn pass(self: &Arc<Self>, table: &Table, key: usize, side: Side) -> bool {
+    fn pass(self: &Arc<Self>, table: &Table, key: usize, side: Side) {
         let Some(mut entry) = table.entries().lift(key) else {
-            return false;
+            return;
         };
-        let before = entry.tunnel.last();
-        let left = entry.tunnel.pass(side, QUIET);
-        let news = entry.tunnel.last() != before;
-        if let Some(left) = left {
+        if let Some(left) = entry.tunnel.pass(side, QUIET) {
             table.entries().leave(key);
             self.launch(table, entry, left);
         } else {
             table.entries().settle(key, entry);
         }
-        news
     }
 
     fn attend(self: &Arc<Self>, table: &Table, poll: &mut Poll, events: &mut Events) -> bool {
