@@ -465,6 +465,50 @@ func TestReadGoesOnBesideABlockedEnd(t *testing.T) {
 	})
 }
 
+// A client that has gone ends the exchange, also if its upload is stuck on a
+// server that has stopped reading and the head of the answer is the first thing
+// that cannot be delivered.
+func TestUploadStuckWhenTheClientGoes(t *testing.T) {
+	begun, gone, ended := make(chan struct{}, 1), make(chan struct{}, 1), make(chan error, 1)
+	head := "HTTP/1.1 200 OK\r\nX-Pad: " + strings.Repeat("p", 2*responseBufferSize) + "\r\nContent-Length: 1000000\r\n\r\n"
+	serve := func(conn net.Conn, _ *bufio.Reader, _ *http.Request) bool {
+		begun <- struct{}{}
+		<-gone
+		_, err := io.WriteString(conn, head)
+		for limit := time.Now().Add(2 * time.Second); err == nil && time.Now().Before(limit); time.Sleep(10 * time.Millisecond) {
+			_, err = io.WriteString(conn, "x")
+		}
+		ended <- err
+		return false
+	}
+	forEachUpload(t, 0, serve, func(t *testing.T, client net.Conn, _ *bufio.Reader, host string) {
+		writePostHead(t, client, host, 1<<40)
+		select {
+		case <-begun:
+		case <-time.After(rawIOTimeout):
+			t.Fatal("the server did not get the request")
+		}
+		var err error
+		for block := make([]byte, 1<<20); err == nil; {
+			_ = client.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
+			_, err = client.Write(block)
+		}
+		if !isTimeoutError(err) {
+			t.Errorf("the upload is not stuck: %v", err)
+		}
+		resetConn(client.(*net.TCPConn))
+		gone <- struct{}{}
+		select {
+		case err := <-ended:
+			if err == nil {
+				t.Error("the server connection is still open")
+			}
+		case <-time.After(rawIOTimeout):
+			t.Fatal("the server is stuck")
+		}
+	})
+}
+
 // A 407 decides the outcome even if the server closed during the upload.
 func TestUploadCutByA407(t *testing.T) {
 	// The head must fit the first window of a connection with small packets. The

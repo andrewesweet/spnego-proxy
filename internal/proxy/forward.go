@@ -526,6 +526,11 @@ func (s *ClientSession) writeResponse(resp *http.Response, server *responseConn)
 	default:
 	}
 	err := relayResponse(s.conn, resp, server)
+	if err != nil {
+		// Closing the body would read it to its end. No limit ends that while an
+		// upload is stuck on a server that has stopped reading.
+		server.abortRead()
+	}
 	// Write has already closed the body when it succeeded; this close only
 	// releases it on the error path.
 	_ = resp.Body.Close()

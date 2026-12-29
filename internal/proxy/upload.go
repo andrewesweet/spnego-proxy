@@ -240,6 +240,9 @@ func (s *ClientSession) finishUpload(u *upload, req *http.Request, resp *http.Re
 		}
 		u.wait()
 	}
+	if relayErr != nil {
+		u.abandon() // the session ends, and stop could wait for a TLS alert
+	}
 	err := u.stop()
 	if err == nil {
 		if u.surplus {
