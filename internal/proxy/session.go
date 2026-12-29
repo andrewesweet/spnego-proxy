@@ -4,8 +4,13 @@ import (
 	"context"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+// goroutineClients counts the clients that goroutines serve at the moment, and
+// not an event loop.
+var goroutineClients atomic.Int64
 
 // ClientSession holds the per-connection state for one accepted client
 // connection. Exactly one ClientSession is constructed per handleClientCtx

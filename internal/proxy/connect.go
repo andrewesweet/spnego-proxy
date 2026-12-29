@@ -341,6 +341,8 @@ func (t *tunnel) carry(done func()) {
 
 // serveAlone carries a tunnel that no event loop takes, and then calls done.
 func (t *tunnel) serveAlone(done func()) {
+	goroutineClients.Add(1)
+	defer goroutineClients.Add(-1)
 	t.coordinate()
 	tunnelMemory.changed()
 	t.logClosed()

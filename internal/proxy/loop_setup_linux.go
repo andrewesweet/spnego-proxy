@@ -372,7 +372,9 @@ func (l *tunnelLoop) handBack(t *tunnel) {
 	l.forget(t)
 	t.leaveGroup()
 	place, done := t.place, t.loop.done
+	goroutineClients.Add(1) // the loop must not wait before the goroutine runs
 	go func() {
+		defer goroutineClients.Add(-1)
 		if opened := u.serve(t.halves[0].src.(*loopSocket)); opened != nil {
 			opened.place = place
 			opened.carry(done)
