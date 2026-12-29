@@ -462,13 +462,15 @@ def agreement(tmp):
                                 print("PASS agreement: reset starts the five-second drain", flush=True)
                             else:
                                 # Drain enough to wake a writer, for longer than T.
-                                # Without a restart the tunnel ends after 3 s.
+                                # Its write clock has to restart, or the tunnel ends after
+                                # 3 s. The head is no progress for the idle clock of
+                                # TUNNEL-16, so the client keeps that one going.
                                 for _ in range(3):
                                     time.sleep(1.2)
                                     assert read_exact(client, 300_000).endswith(b"a")
-                                client.sendall(b"live")
-                                assert read_exact(server, 4) == b"live"
-                                print("PASS agreement: head writes restart the idle limit", flush=True)
+                                    client.sendall(b"live")
+                                    assert read_exact(server, 4) == b"live"
+                                print("PASS agreement: head writes restart the write limit", flush=True)
                 finally:
                     p.kill()
                     p.wait()
