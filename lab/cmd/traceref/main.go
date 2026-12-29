@@ -45,6 +45,7 @@ var faults = map[string]string{
 	"error-failover":      "LIBRARY-4: treats a KDC error reply as a connection failure",
 	"head-no-clock":       "TUNNEL-16: ignores the write clock for the agreement",
 	"head-stale":          "TUNNEL-16: passing part of the agreement does not restart the write clock",
+	"head-idle":           "TUNNEL-16: passing part of the agreement restarts the idle clock",
 	"head-abort":          "TUNNEL-4: abandons the held agreement on far abort",
 	"empty-refresh":       "BREAKER-6: starts a refresh that can replace nothing",
 	"expiry-again":        "BREAKER-16: gives a cold request a second attempt after expiry",
@@ -1860,6 +1861,9 @@ func (x *exchange) write(from, to *peer, first string) {
 			if first != "" {
 				first = first[n:]
 				x.head = first != ""
+				if x.s.fault == "head-idle" {
+					x.last = time.Now()
+				}
 			} else {
 				x.passed[dir] += int64(n)
 				if x.sample == nil {

@@ -280,6 +280,9 @@
     "head-stale": [
       "rule-held-head-clock"
     ],
+    "head-idle": [
+      "rule-held-head-idle"
+    ],
     "head-abort": [
       "rule-held-head-abort"
     ],
