@@ -53,27 +53,45 @@ fn open(s: const u8[:], tag: u8) -> const u8[:], const u8[:], bool {
     return s[at..at + n], s[at + n..], true;
 }
 
+// The content of the first element with that tag among those in s.
+fn field(s: const u8[:], tag: u8) -> const u8[:], bool {
+    var at = 0;
+    while at < s.len {
+        let content, rest, whole = open(s[at..], s[at]);
+        if !whole { return s, false; }
+        if s[at] == tag { return content, true; }
+        at = s.len - rest.len;
+    }
+    return s, false;
+}
+
+// The number in the field [tag] of the sequence fields, -1 for none of 0 to 2^31 - 1.
+fn number_in(fields: const u8[:], tag: u8) -> i64 {
+    let content, found = field(fields, tag);
+    if !found { return -1; }
+    let digits, rest, whole = open(content, 0x02);
+    if !whole || digits.len == 0 || digits.len > 4 || digits[0] >= 0x80 { return -1; }
+    var n = 0;
+    for d in digits { n = n * 256 + d; }
+    return n;
+}
+
+// The fields of a Kerberos message (RFC 4120 5.10), and whether it has that tag.
+fn message(s: const u8[:], tag: u8) -> const u8[:], bool {
+    let outer, a, found = open(s, tag);
+    if !found { return s, false; }
+    let fields, b, whole = open(outer, 0x30);
+    return fields, whole;
+}
+
+const AS_REQ = 0x6a;
+const AS_REP = 0x6b;
+const KRB_ERROR = 0x7e;
+
 // The error code of a KRB-ERROR (RFC 4120 5.9.1), -1 if the reply is none.
 fn krb_error(reply: const u8[:]) -> i64 {
-    let outer, a, is_error = open(reply, 0x7e);
-    if !is_error { return -1; }
-    let fields, b, ok = open(outer, 0x30);
-    if !ok { return -1; }
-    var at = 0;
-    while at < fields.len {
-        let tag = fields[at];
-        let content, rest, whole = open(fields[at..], tag);
-        if !whole { return -1; }
-        if tag == 0xa6 {
-            let digits, c, number = open(content, 0x02);
-            if !number || digits.len == 0 || digits.len > 4 { return -1; }
-            var code = 0;
-            for d in digits { code = code * 256 + d; }
-            return code;
-        }
-        at = fields.len - rest.len;
-    }
-    return -1;
+    let fields, is_error = message(reply, KRB_ERROR);
+    return if is_error { number_in(fields, 0xa6) } else { -1 };
 }
 
 let SPNEGO = "\x06\x06\x2b\x06\x01\x05\x05\x02";

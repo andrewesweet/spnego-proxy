@@ -9,7 +9,7 @@ for a pointer to a number of that size, to a pointer or to a struct.
 import re
 import sys
 
-HEADERS = """arpa/inet.h fcntl.h krb5.h netdb.h netinet/in.h openssl/err.h openssl/ssl.h openssl/x509v3.h poll.h profile.h
+HEADERS = """arpa/inet.h fcntl.h krb5.h netdb.h netinet/in.h openssl/aes.h openssl/err.h openssl/sha.h openssl/ssl.h openssl/x509v3.h poll.h profile.h
 pthread.h resolv.h signal.h stdlib.h string.h sys/epoll.h sys/eventfd.h sys/mman.h sys/resource.h sys/socket.h sys/stat.h
 sys/uio.h termios.h unistd.h""".split()
 SIZES = {"u8": 1, "i32": 4, "u32": 4, "i64": 8, "u64": 8}
@@ -59,7 +59,7 @@ def size(kind):
 
 
 def main():
-    print("#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif")
+    print("#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n#define OPENSSL_SUPPRESS_DEPRECATED")
     for h in HEADERS:
         print(f"#include <{h}>")
     print(CHECK)

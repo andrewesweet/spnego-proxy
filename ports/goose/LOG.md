@@ -12,6 +12,10 @@ What was decided and why, what the compiler does wrong, what is not proved, and 
   worker adopts the rest. A guardian thread that touches no connection waits for the worker.
 - **Kerberos messages are built by libkrb5 and carried by Goose.** The step functions of libkrb5 do no input or
   output. The proxy asks the breaker before each packet, and knows what it has sent.
+- **The key of a password is made in Goose** for the AES types with SHA-1, from the block functions of
+  libcrypto (`src/derive.goose`). libkrb5 gets it in a keytab in memory. It still makes the key itself for every
+  other type, for a reply without a salt and for an unusual count of rounds. It refuses less than 4,096.
+  The key must have the first type of the request, because libkrb5 moves the types of a keytab to the front.
 - **A login blocks a thread of its own.** So does reading the password file, because it may be a pipe.
 - **Plain sockets use `splice`** for much data in a tunnel, and for content whose framing stays as it is. A pipe
   belongs to a connection only while bytes wait in it. Without a pipe, or a free descriptor for one, it copies.
@@ -23,8 +27,8 @@ These belong to the design. They were not chosen by measurement of the finished 
 ## Foreign functions
 
 Goose has no `unsafe`. Its counterpart is a call into a library, where no check of the compiler reaches.
-The sources declare 151 functions in six libraries: libc 78, libkrb5 36, libk5crypto 4, libssl 24, libcrypto 8, libresolv 1.
-They call them at 249 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
+The sources declare 161 functions in six libraries: libc 81, libkrb5 40, libk5crypto 4, libssl 24, libcrypto 11, libresolv 1.
+They call them at 278 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
 declared structures and numbers with the C headers. `tests/signatures.py` compares the
 result and the parameters of each function with the headers, by size and as a number or a pointer.
 

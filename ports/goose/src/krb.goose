@@ -29,6 +29,7 @@ struct Creds {
 }
 struct Principal { magic: i32, pad 4, realm: Data, parts: u64, count: i32, kind: i32 }
 struct Sealed { magic: i32, enctype: i32, kvno: u32, pad 4, text: Data }
+struct Entry { magic: i32, pad 4, client: u64, time: i32, vno: u32, key: Key }
 const CREDS = 120;
 const PRINCIPAL = 40;
 const DATA = 16;
@@ -57,6 +58,10 @@ extern "libkrb5.so.3" {
     fn krb5_get_init_creds_opt_set_proxiable(opt: u64, on: i32);
     fn krb5_init_creds_init(ctx: u64, client: u64, prompter: u64, data: u64, start: i32, opt: u64, out: u64&) -> i32;
     fn krb5_init_creds_set_password(ctx: u64, icc: u64, password: const u8&) -> i32;
+    fn krb5_init_creds_set_keytab(ctx: u64, icc: u64, keytab: u64) -> i32;
+    fn krb5_kt_resolve(ctx: u64, name: const u8&, keytab: u64&) -> i32;
+    fn krb5_kt_add_entry(ctx: u64, keytab: u64, entry: Entry&) -> i32;
+    fn krb5_kt_close(ctx: u64, keytab: u64) -> i32;
     fn krb5_init_creds_step(ctx: u64, icc: u64, reply: const Data&, request: Data&, realm: Data&, flags: u32&) -> i32;
     fn krb5_init_creds_get_creds(ctx: u64, icc: u64, creds: Creds&) -> i32;
     fn krb5_init_creds_free(ctx: u64, icc: u64);
