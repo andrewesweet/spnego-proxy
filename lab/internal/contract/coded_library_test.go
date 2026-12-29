@@ -7,8 +7,7 @@ import (
 )
 
 func TestLibraryDNS(t *testing.T) {
-	// A question with one EDNS additional record. Only the question belongs
-	// in the reply. Some resolvers ask for both address families.
+	// A DNS question with one EDNS additional record; only the question belongs in the reply.
 	q := []byte{1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 'X', 4, 't', 'e', 's', 't', 0, 0, 1, 0, 1}
 	for n := 0; n < len(q); n++ {
 		if reply, _ := libraryDNSReply(q[:n], "x.test"); reply != nil {

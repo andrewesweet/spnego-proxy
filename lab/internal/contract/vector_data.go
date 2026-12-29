@@ -172,7 +172,6 @@ func parseGuardianYAML(data []byte, file string) ([]guardianCase, error) {
 				out[cur].Headers[len(out[cur].Headers)-1].Value = v
 			}
 		case indent >= 4 && inExpected:
-			// expected.tier/reason/required_message_items are not verdicts.
 		}
 	}
 	return out, nil
@@ -237,12 +236,7 @@ func parseAndValidateHeaderLine(line string) (string, string, error) {
 	return strings.ToLower(name), value, nil
 }
 
-// strictParseUpstreamRequest parses exactly one HTTP/1.x request as the
-// upstream would see it, applying RFC 9112 §6.3 message framing. It returns
-// boundaryInvalid with the governing RFC 9112 or 9110 rule when the bytes are
-// ambiguous or malformed, boundaryNeedMore when a complete message has not
-// arrived yet, and boundaryComplete only when exactly one unambiguous request
-// is present with no trailing bytes.
+// Parses exactly one HTTP/1.x request with RFC 9112 §6.3 message framing. Invalid bytes report the governing RFC 9112 or 9110 rule.
 func strictParseUpstreamRequest(raw []byte) (boundaryState, error) {
 	idx := bytes.Index(raw, []byte("\r\n\r\n"))
 	if idx < 0 {

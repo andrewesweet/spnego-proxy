@@ -28,11 +28,10 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// Options say which proxy is judged and how.
 type Options struct {
 	Bin     string
 	Env     map[string]string
-	Args    []string // extra flags for the proxy
+	Args    []string
 	LimitF  time.Duration
 	Jobs    int
 	Known   []Difference
@@ -40,19 +39,17 @@ type Options struct {
 	Verbose bool
 }
 
-// Rig is what all scenarios of a run share: a KDC and the certificates.
 type Rig struct {
-	opt  Options
-	kdc  *env.KDC
-	dir  string
-	cert tls.Certificate
-	// wrongCert is one that the proxy must not accept.
+	opt       Options
+	kdc       *env.KDC
+	dir       string
+	cert      tls.Certificate
 	wrongCert tls.Certificate
 	caPath    string
 	stalls    *stalls
-	flags     map[string]bool // that the proxy knows
+	flags     map[string]bool
 
-	Leaks []string // faults that belong to a process and not to one exchange
+	Leaks []string
 	Notes []string
 	mu    sync.Mutex
 }
@@ -94,7 +91,6 @@ func NewRig(ctx context.Context, opt Options) (*Rig, error) {
 
 var flagLine = regexp.MustCompile(`(?m)^\s*--?([a-z][a-z0-9-]*)`)
 
-// knownFlags asks the proxy for its help text and reads the names of the flags.
 func knownFlags(ctx context.Context, bin string, vars map[string]string) (map[string]bool, error) {
 	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
@@ -103,7 +99,7 @@ func knownFlags(ctx context.Context, bin string, vars map[string]string) (map[st
 	for k, v := range vars {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
-	text, _ := cmd.CombinedOutput() // a help text may come with any exit code
+	text, _ := cmd.CombinedOutput()
 	flags := map[string]bool{}
 	for _, m := range flagLine.FindAllStringSubmatch(string(text), -1) {
 		flags[m[1]] = true
@@ -114,8 +110,6 @@ func knownFlags(ctx context.Context, bin string, vars map[string]string) (map[st
 	return flags, nil
 }
 
-// missingFlags returns the flags that the rules demand and the proxy lacks: as a
-// fault, or as a note if that is a known difference.
 func missingFlags(flags map[string]bool, known, area []Difference) (faults, notes []string) {
 	for _, d := range area {
 		if d.Flag == "" || flags[d.Flag] {
@@ -137,8 +131,6 @@ func (r *Rig) Close() {
 	_ = os.RemoveAll(r.dir)
 }
 
-// makeCert makes a CA that the proxy trusts and a certificate of the upstream
-// proxy, and another one that no CA has signed.
 func (r *Rig) makeCert() error {
 	sign := func(serial int64, name string, parent *x509.Certificate, by *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey, error) {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -183,7 +175,6 @@ func (r *Rig) makeCert() error {
 	return nil
 }
 
-// rigKey groups the scenarios that can share one proxy process.
 func rigKey(s *Scenario, place int) string {
 	key := s.Mode + "/" + s.Link
 	if s.Off {
@@ -201,8 +192,7 @@ func rigKey(s *Scenario, place int) string {
 	return key
 }
 
-// silentAddr returns an address whose kernel drops every new connection,
-// because the queue of a listener that never accepts is full.
+// A full listener queue makes the kernel drop new connections.
 func silentAddr() (string, func(), error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -310,7 +300,6 @@ func (r *Rig) start(ctx context.Context, key string, s *Scenario) (*rig, func(),
 	}
 	closers = append(closers, func() { _ = g.proxy.Stop() })
 	if g.upstream != nil && s.Far == "accept" {
-		// The first request logs in at the KDC. It must not count against R.
 		if err := warm(g.proxy.Addr); err != nil {
 			return nil, stop, fmt.Errorf("%w\n%s", err, tail(string(g.proxy.Stderr()), 10))
 		}
@@ -336,7 +325,6 @@ func warm(addr string) error {
 	return nil
 }
 
-// Run plays the scenarios and returns their records in the same order.
 func (r *Rig) Run(ctx context.Context, scenarios []*Scenario) ([]*Record, error) {
 	groups := map[string][]int{}
 	var keys []string
@@ -365,7 +353,6 @@ func (r *Rig) Run(ctx context.Context, scenarios []*Scenario) ([]*Record, error)
 				solos <- struct{}{}
 				defer func() { <-solos }()
 			}
-			// The start of a process costs more than an exchange.
 			starts <- struct{}{}
 			g, stop, err := r.start(ctx, k, scenarios[groups[k][0]])
 			<-starts
@@ -404,8 +391,7 @@ func (r *Rig) Run(ctx context.Context, scenarios []*Scenario) ([]*Record, error)
 	return records, errors.Join(all...)
 }
 
-// openSockets counts the sockets of a process. Other descriptors say nothing:
-// the Go runtime keeps pipes for splice(2) until the next garbage collection.
+// The Go runtime keeps splice(2) pipes until the next garbage collection, so other descriptors say nothing.
 func openSockets(pid int) int {
 	dir := fmt.Sprintf("/proc/%d/fd", pid)
 	list, err := os.ReadDir(dir)
@@ -421,10 +407,9 @@ func openSockets(pid int) int {
 	return n
 }
 
-// leftSockets counts the TCP sockets of a process by state.
 func leftSockets(pid int) string {
 	names := map[string]string{"01": "established", "04": "FIN-WAIT-1", "05": "FIN-WAIT-2", "07": "closed", "08": "CLOSE-WAIT", "09": "LAST-ACK", "0A": "listening"}
-	states := map[string]string{} // by inode
+	states := map[string]string{}
 	for _, file := range []string{"tcp", "tcp6"} {
 		data, _ := os.ReadFile(fmt.Sprintf("/proc/%d/net/%s", pid, file))
 		for line := range strings.Lines(string(data)) {
@@ -446,7 +431,6 @@ func leftSockets(pid int) string {
 	return strings.TrimPrefix(fmt.Sprint(count), "map")
 }
 
-// leaks looks at the process after all its exchanges are over (TUNNEL-18).
 func (r *Rig) leaks(g *rig, base, exchanges int) {
 	var now int
 	for deadline := time.Now().Add(r.opt.LimitF + Hard); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
@@ -472,8 +456,6 @@ func (r *Rig) leaks(g *rig, base, exchanges int) {
 	}
 }
 
-// end stops a process whose exchanges are over, and reads its last lines. The
-// rules name no time for them before the end of the process.
 func (r *Rig) end(g *rig) {
 	_ = g.proxy.Signal(syscall.SIGTERM)
 	if _, err := g.proxy.Wait(LimitD + Hard); err != nil && strings.Contains(err.Error(), "still running") {
@@ -492,8 +474,6 @@ func (r *Rig) end(g *rig) {
 	}
 }
 
-// watch records when the proxy gives up its sockets, and what it holds for a
-// side that does not read.
 func (g *rig) watch(quit chan struct{}) {
 	missing := map[*link]int{}
 	for {
@@ -549,8 +529,6 @@ func (g *rig) watch(quit chan struct{}) {
 	}
 }
 
-// took writes down that the proxy has received a byte that does not come out.
-// The kernel tells: nothing is left on the way, and nothing in the proxy's TCP.
 func (x *exchange) took(dir string, from, client *link) {
 	off, since := x.rec.owed(dir)
 	if off == 0 || client == nil || time.Since(since) < 150*time.Millisecond || x.status.Load()/100 != 2 || from.closed.Load() || from.pending.Load() > 0 {
@@ -579,7 +557,6 @@ func (x *exchange) took(dir string, from, client *link) {
 	}
 }
 
-// probed writes a probe down if it differs from the last one of its stream.
 func (x *exchange) probed(e Event) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -593,7 +570,6 @@ func (x *exchange) probed(e Event) {
 	x.rec.add(e)
 }
 
-// run plays one scenario.
 func (g *rig) run(ctx context.Context, sc *Scenario, r *Rig) *Record {
 	x := newExchange(g, sc)
 	rec := x.rec
@@ -645,11 +621,9 @@ func (g *rig) run(ctx context.Context, sc *Scenario, r *Rig) *Record {
 	}
 	x.drained(100 * time.Millisecond)
 	x.settle(sc.Limits)
-	// In the end the client goes away. Then nothing of the exchange may stay.
 	if !sc.Solo() && !x.client.closed.Load() && !rec.has(EvGone, "c") {
 		x.step(Step{Who: "client", Op: "rst"})
 		x.settle(false)
-		// Its log line is worth more before the lab closes the far side too.
 		open := newTimeline(&Record{Scenario: sc, Events: rec.snapshot()}, rec.now()).open()
 		for end := time.Now().Add(200 * time.Millisecond); open && !rec.has(EvLog, "") && time.Now().Before(end); {
 			time.Sleep(time.Millisecond)
@@ -661,15 +635,13 @@ func (g *rig) run(ctx context.Context, sc *Scenario, r *Rig) *Record {
 		case <-exited:
 		case <-time.After(LimitD + 2*Hard):
 		}
-		time.Sleep(20 * time.Millisecond) // the readers see the last FIN
+		time.Sleep(20 * time.Millisecond)
 		g.readLog()
 	}
 	rec.add(Event{Conn: "-", Kind: EvDone})
 	return rec
 }
 
-// drained waits until the acts that are queued have happened. One that is stuck
-// in a full buffer may stay behind.
 func (x *exchange) drained(limit time.Duration) {
 	for deadline := time.Now().Add(limit); time.Now().Before(deadline); time.Sleep(100 * time.Microsecond) {
 		f := x.lastFar()
@@ -679,8 +651,6 @@ func (x *exchange) drained(limit time.Duration) {
 	}
 }
 
-// look reads what a side that stopped reading has got when the proxy closed its
-// connection, and how that connection ended.
 func (x *exchange) look() {
 	links := map[string]*link{"c": x.client}
 	if f := x.lastFar(); f != nil {
@@ -700,7 +670,6 @@ func (x *exchange) look() {
 	}
 }
 
-// settle waits until no demand is open, or none can be met any more.
 func (x *exchange) settle(limits bool) {
 	limitF, known := x.rig.own.opt.LimitF, x.rig.own.opt.Known
 	for deadline := time.Now().Add(limitF + LimitT + 2*Hard); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {

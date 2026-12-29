@@ -5,8 +5,6 @@ import (
 	"testing"
 )
 
-// Check that each extra scenario supplies the events that distinguish
-// the rare outcomes. A direct link has no upstream refusal.
 func TestExtraScenarios(t *testing.T) {
 	for _, seed := range []uint64{1, 2, 3} {
 		for i := tunnelDraws; i < cutEnd; i++ {

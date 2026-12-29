@@ -14,30 +14,13 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// The cases of this file look at the clocks of a proxy that has more to do than
-// it can do. A proxy that serves its sockets first and its clocks when nothing
-// is left keeps every limit in all other cases, and here it keeps none.
-//
-// The proxy gets a share of one CPU. While it has to pause, both ends of each busy
-// tunnel fill its sockets again, so there is always work for it. A second proxy
-// with the same share and the same quiet tunnels has no busy ones. If that one is
-// late too, the machine is to blame and nothing was measured.
-
 const (
 	busyTunnels = 600
-	busyBytes   = 48 << 10 // on their way in each direction of a busy tunnel
+	busyBytes   = 48 << 10
 
-	// A starved proxy needs a while to close all its sockets. One that waits for
-	// a quiet moment never gets there.
 	busyTol = 3 * time.Second
 )
 
-// busyShare returns the share for a proxy on this machine, in percent of a CPU.
-// In each period of the kernel's scheduler, 100 ms, it is enough to pass on busyBytes
-// for 0.7 of the directions. The senders fill those again while the proxy pauses. An
-// honest proxy keeps its clocks with that. With enough for all directions, other
-// load on the machine lets a proxy empty its sockets now and then. It looks at its
-// clocks then, and a fault goes unseen.
 func busyShare() (int, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -56,7 +39,7 @@ func busyShare() (int, error) {
 	defer to.Close()
 	const transfers = 100
 	buf, best := make([]byte, busyBytes), time.Duration(math.MaxInt64)
-	for range 10 { // other programs only make it slower
+	for range 10 {
 		start := time.Now()
 		for range transfers {
 			if _, err := from.Write(buf); err != nil {
@@ -71,7 +54,6 @@ func busyShare() (int, error) {
 	return max(5, int(best*busyTunnels*2*7/10/time.Millisecond)), nil
 }
 
-// busyPair is the busy proxy and the one to compare it with.
 type busyPair struct {
 	busy, calm *tunnelRig
 	ends       []net.Conn
@@ -124,7 +106,6 @@ func startBusyPair(ctx context.Context, cc *CaseContext, flags ...string) (*busy
 	return b, nil
 }
 
-// load opens the busy tunnels and starts their traffic.
 func (b *busyPair) load(ctx context.Context) error {
 	tunnels, err := b.busy.openMany(ctx, busyTunnels)
 	if err != nil {
@@ -135,7 +116,7 @@ func (b *busyPair) load(ctx context.Context) error {
 		busy := &busyTunnel{}
 		for side, c := range []net.Conn{t.client.conn, t.far.conn} {
 			b.ends = append(b.ends, c)
-			_ = c.SetDeadline(time.Time{}) // of the CONNECT; it would end the traffic
+			_ = c.SetDeadline(time.Time{})
 			if busy.ends[side], err = c.(*net.TCPConn).SyscallConn(); err != nil {
 				return notMeasured("a socket of a busy tunnel: %w", err)
 			}
@@ -145,16 +126,14 @@ func (b *busyPair) load(ctx context.Context) error {
 	for _, share := range shares {
 		b.traffic.Go(func() { b.pester(share) })
 	}
-	return sleepCtx(ctx, 200*time.Millisecond) // the sockets fill
+	return sleepCtx(ctx, 200*time.Millisecond)
 }
 
 type busyTunnel struct {
 	ends  [2]syscall.RawConn
-	onWay [2]int // bytes that an end wrote and the other one has not received
+	onWay [2]int
 }
 
-// pester keeps busyBytes on their way in each direction of its tunnels. It never
-// waits, and it does not look at what arrives.
 func (b *busyPair) pester(tunnels []*busyTunnel) {
 	chunk, trash := make([]byte, busyBytes), make([]byte, 2*busyBytes)
 	for {
@@ -165,7 +144,6 @@ func (b *busyPair) pester(tunnels []*busyTunnel) {
 			default:
 			}
 			for side, end := range t.ends {
-				// The end of a tunnel is for others to judge.
 				_ = end.Write(func(fd uintptr) bool {
 					if n, _, _ := syscall.Recvfrom(int(fd), trash, syscall.MSG_TRUNC); n > 0 {
 						t.onWay[1-side] -= n
@@ -182,8 +160,6 @@ func (b *busyPair) pester(tunnels []*busyTunnel) {
 	}
 }
 
-// runPtRuleTunnel16Busy opens quiet tunnels beside the busy ones. T has to cut
-// them on time.
 func runPtRuleTunnel16Busy(ctx context.Context, cc *CaseContext) error {
 	const T = 2 * time.Second
 	b, err := startBusyPair(ctx, cc, "-idle-timeout", T.String())
@@ -192,8 +168,6 @@ func runPtRuleTunnel16Busy(ctx context.Context, cc *CaseContext) error {
 	}
 	defer b.close()
 
-	// A break in the flood lets a faulty proxy look at its clocks, so there is
-	// more than one tunnel, and they do not end at the same time.
 	const quiet = 12
 	calm, busy := make([]time.Duration, quiet), make([]error, quiet)
 	calmErrs := make([]error, quiet)
@@ -217,8 +191,6 @@ func runPtRuleTunnel16Busy(ctx context.Context, cc *CaseContext) error {
 			if busy[i] != nil || calmErrs[i] != nil {
 				return
 			}
-			// A proxy that has just reset a silent tunnel at T has no reason to
-			// wait for F now (TUNNEL-15, Freedom).
 			limit := T + busyTol
 			if calm[i] > T+ptTol {
 				limit += ptF
@@ -239,9 +211,6 @@ func runPtRuleTunnel16Busy(ctx context.Context, cc *CaseContext) error {
 	return errors.Join(append(busy, b.busy.srv.verdict())...)
 }
 
-// quietEnd waits for the reset of a tunnel at both ends. It returns the longest
-// time that the tunnel can have been open. The commit came before the client got
-// its 200, and on a busy proxy long before that.
 func quietEnd(t *tunnel, limit time.Duration) (time.Duration, error) {
 	defer t.client.conn.Close()
 	for _, side := range []struct {
@@ -263,8 +232,6 @@ func quietEnd(t *tunnel, limit time.Duration) (time.Duration, error) {
 	return time.Since(t.far.answered).Round(time.Millisecond), nil
 }
 
-// runPtRuleTunnel17Busy sends the signal to stop while the tunnels are busy. At D
-// the process has to end.
 func runPtRuleTunnel17Busy(ctx context.Context, cc *CaseContext) error {
 	const D = 2 * time.Second
 	b, err := startBusyPair(ctx, cc, "-drain-timeout", D.String())
@@ -272,7 +239,6 @@ func runPtRuleTunnel17Busy(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer b.close()
-	// Without an exchange the calm proxy could end before D.
 	quiet, err := b.calm.open(ctx, "quiet.test:443")
 	if err != nil {
 		return err
@@ -292,8 +258,6 @@ func runPtRuleTunnel17Busy(ctx context.Context, cc *CaseContext) error {
 	return nil
 }
 
-// endsAt sends the signal to stop and checks that the process ends at D, or late by
-// no more than the tolerance. It needs an exchange that nothing else ends.
 func endsAt(p *env.Proxy, D, tolerance time.Duration) error {
 	at := time.Now()
 	if err := p.Signal(syscall.SIGTERM); err != nil {

@@ -15,8 +15,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/upstream"
 )
 
-// fault changes a stream of bytes from offset at on. It gets one block of
-// length size, and what it returns is sent in its place.
 type fault struct {
 	name string
 	size int
@@ -36,9 +34,6 @@ var bulkFaults = []fault{
 	{"zeros", 4 << 10, func(b []byte) []byte { clear(b); return b }},
 }
 
-// startBulkRelay is a proxy that adds a token to the first request of each
-// connection and plants f in what the first connection carries one way, at
-// bytes behind the first header.
 func startBulkRelay(t *testing.T, to string, f *fault, up bool, at int64) string {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -110,8 +105,6 @@ func pass(w io.Writer, r io.Reader, f *fault, here bool, at int64) {
 	_, _ = io.Copy(w, r)
 }
 
-// TestBulkFaults sends S3 and S4 through a relay to the real upstream. Without
-// a fault everything has to arrive. One fault in one of the streams has to fail.
 func TestBulkFaults(t *testing.T) {
 	const size = 512 << 10
 	for _, dir := range []struct {
@@ -151,8 +144,6 @@ func TestBulkFaults(t *testing.T) {
 			}
 		})
 		for _, f := range bulkFaults {
-			// In the first tag, over the end of a chunk, inside one, at a whole
-			// chunk, and at the very end of what the connection carries.
 			for _, at := range []int64{3, 64<<10 - 1, 100_000, 128 << 10, size - int64(f.size)} {
 				t.Run(fmt.Sprintf("%s/%s at %d", dir.name, f.name, at), func(t *testing.T) {
 					res, st := run(t, &f, at)
@@ -165,7 +156,6 @@ func TestBulkFaults(t *testing.T) {
 	}
 }
 
-// TestBulkMixedUp has a relay that hands each client what belongs to another.
 func TestBulkMixedUp(t *testing.T) {
 	srv, err := upstream.Start("127.0.0.1:0")
 	if err != nil {
@@ -203,8 +193,6 @@ func TestBulkMixedUp(t *testing.T) {
 	}
 }
 
-// TestBulkEnds has faults at the end of a connection, where no later transfer
-// would show them.
 func TestBulkEnds(t *testing.T) {
 	const size = 128 << 10
 	twice := &fault{"one byte twice", 1, func(b []byte) []byte { return append(b, b...) }}

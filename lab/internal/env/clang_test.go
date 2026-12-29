@@ -11,9 +11,9 @@ import (
 func TestCheckClang(t *testing.T) {
 	const wrong = "want clang 19"
 	for name, tc := range map[string]struct {
-		tools map[string]int // file name and the version it prints
+		tools map[string]int
 		cc    string
-		want  []string // nothing: accepted
+		want  []string
 	}{
 		"only 19":                 {tools: map[string]int{"clang-19": 19}},
 		"an older one beside it":  {tools: map[string]int{"clang-18": 18, "clang-19": 19, "clang": 18}},
@@ -53,7 +53,6 @@ func TestCheckClang(t *testing.T) {
 	}
 }
 
-// The pin reaches a build. Its number is for lab/toolchains.json to say.
 func TestBloodNeedsItsClang(t *testing.T) {
 	c, err := LoadContestant("blood")
 	if err != nil {

@@ -16,7 +16,6 @@ import (
 	"time"
 )
 
-// KDC is one disposable MIT Kerberos KDC.
 type KDC struct {
 	Dir          string
 	Realm        string
@@ -38,23 +37,18 @@ type KDC struct {
 	stopErr  error
 }
 
-// KDCOptions customizes a disposable KDC. Zero values keep the defaults.
 type KDCOptions struct {
-	Realm          string        // an additional disposable realm for cross-realm cases
-	Service        string        // service principal for this realm
-	ClockOffset    int           // seconds on the KDC clock only
-	Password       string        // user password; empty keeps the default
-	TicketLifetime time.Duration // whole seconds; 0 keeps the default max_life
+	Realm          string
+	Service        string
+	ClockOffset    int
+	Password       string
+	TicketLifetime time.Duration
 }
 
-// StartKDC starts a disposable KDC in its own temporary directory on a free
-// high port. The realm has one user requiring preauthentication and an
-// exported keytab for HTTP/localhost.
 func StartKDC(ctx context.Context) (*KDC, error) {
 	return StartKDCWithOptions(ctx, KDCOptions{})
 }
 
-// StartKDCWithOptions starts a disposable KDC with the given settings.
 func StartKDCWithOptions(ctx context.Context, opts KDCOptions) (*KDC, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -236,7 +230,7 @@ func StartKDCWithOptions(ctx context.Context, opts KDCOptions) (*KDC, error) {
 		_ = stderr.Close()
 		return nil, err
 	}
-	started = true // Stop owns the reservation from here.
+	started = true
 	k.cmd = cmd
 	go func() {
 		k.wait = cmd.Wait()
@@ -305,7 +299,6 @@ func (k *KDC) waitReady(ctx context.Context) error {
 func (k *KDC) count(kind string) (int, error) {
 	select {
 	case <-k.done:
-		// Log remains readable while stopped, so keep counting.
 	default:
 	}
 	f, err := os.Open(filepath.Join(k.Dir, "kdc.log"))
@@ -327,10 +320,8 @@ func (k *KDC) count(kind string) (int, error) {
 	return n, nil
 }
 
-// ASReqs counts AS_REQ lines seen in the KDC log so far.
 func (k *KDC) ASReqs() (int, error) { return k.count("AS_REQ") }
 
-// LogTail returns the last n lines of the KDC log, to explain a wrong count.
 func (k *KDC) LogTail(n int) string {
 	data, err := os.ReadFile(filepath.Join(k.Dir, "kdc.log"))
 	if err != nil {
@@ -340,11 +331,8 @@ func (k *KDC) LogTail(n int) string {
 	return strings.Join(lines[max(0, len(lines)-n):], " | ")
 }
 
-// TGSReqs counts TGS_REQ lines seen in the KDC log so far.
 func (k *KDC) TGSReqs() (int, error) { return k.count("TGS_REQ") }
 
-// SetPassword changes the user's password in the running KDC. It does not
-// modify PasswordFile.
 func (k *KDC) SetPassword(p string) error {
 	select {
 	case <-k.done:
@@ -380,8 +368,6 @@ func kadminQuote(s string) string {
 	return b.String()
 }
 
-// Stop kills the KDC process and removes its temporary directory. It is
-// idempotent.
 func (k *KDC) Stop() error {
 	k.stopOnce.Do(func() {
 		if k.cmd != nil && k.cmd.Process != nil {

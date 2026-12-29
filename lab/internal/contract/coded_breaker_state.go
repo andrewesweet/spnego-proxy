@@ -32,8 +32,6 @@ func init() {
 	}
 }
 
-// Each phase waits for the previous client answer. Count distinct messages
-// so a transport copy cannot be mistaken for another login.
 type breakerTrial struct {
 	k     *env.KDC
 	relay *env.KDCProxy
@@ -262,8 +260,6 @@ func pauseOrigin(ctx context.Context, cc *CaseContext) error {
 	if err := sleepCtx(ctx, time.Until(first.Add(6250*time.Millisecond))); err != nil {
 		return err
 	}
-	// Spend the remainder of the old budget. The next proof must fit
-	// only because Z was measured from the raising attempt.
 	for b.relay.ProofRequests() < 4 {
 		before := b.relay.ProofRequests()
 		if err := b.get("proof after Z", false); err != nil {
@@ -283,14 +279,10 @@ func pauseOrigin(ctx context.Context, cc *CaseContext) error {
 	return b.get("proof after the original count expired", true)
 }
 
-// The connection's first request causes the login.
 func tokenlessChallenge(ctx context.Context, cc *CaseContext) error {
 	return challengeWithoutToken(ctx, cc, false)
 }
 
-// Another client has caused the login, so the connection's first request takes
-// a ticket that is already held. A 407 to that request itself would cause a
-// refresh.
 func tokenlessHeld(ctx context.Context, cc *CaseContext) error {
 	return challengeWithoutToken(ctx, cc, true)
 }
@@ -317,7 +309,6 @@ func challengeWithoutToken(ctx context.Context, cc *CaseContext, held bool) erro
 			return err
 		}
 		earlier = 1
-		// Within 1 s of the end of the login nothing is decided for a 407.
 		if err := sleepCtx(ctx, attemptSettled); err != nil {
 			return err
 		}
@@ -359,9 +350,6 @@ func challengeWithoutToken(ctx context.Context, cc *CaseContext, held bool) erro
 	return silentKDC(ctx, b.relay, before, "407 on tokenless GET")
 }
 
-// Give the service ticket a later start than the TGT. At 31 s the TGT
-// is due but even a proxy retiring tickets a sixth early holds the service
-// ticket. No replacement is possible.
 func noReplacement(ctx context.Context, cc *CaseContext) error {
 	return dueTicket(ctx, cc, false)
 }
@@ -427,8 +415,6 @@ func lateExpiry(ctx context.Context, cc *CaseContext) error {
 	return delayedChallenge(ctx, cc, true, false)
 }
 
-// Hold the first CONNECT at the upstream. Either another challenge
-// replaces the ticket in the meantime or the service ticket ends.
 func delayedChallenge(ctx context.Context, cc *CaseContext, expiry, cold bool) error {
 	b, err := newBreakerTrial(ctx, 0)
 	if err != nil {
@@ -497,7 +483,6 @@ func delayedChallenge(ctx context.Context, cc *CaseContext, expiry, cold bool) e
 		if m.StatusCode != 200 || b.relay.ServiceGranted() != 2 || seen.Load() != 3 {
 			return fmt.Errorf("parallel CONNECT did not replace the ticket and retry: status %d, grants %d, CONNECTs %d", m.StatusCode, b.relay.ServiceGranted(), seen.Load())
 		}
-		// Let C expire so only the ticket identity prevents a new refresh.
 		if err := sleepCtx(ctx, 3200*time.Millisecond); err != nil {
 			return err
 		}

@@ -12,17 +12,13 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/stats"
 )
 
-// ReportOptions describes the measurements declared before an optimisation
-// round. Without Metrics the report uses the ordinary race margins instead.
 type ReportOptions struct {
 	Scenarios []string
 	Metrics   []string
-	Pair      [2]string // candidate, baseline
-	Blocks    int       // planned per session, for old results without plan.json
+	Pair      [2]string
+	Blocks    int
 }
 
-// Report reads existing sessions only. A profile label keeps different
-// budgets and network conditions separate within one family of claims.
 func Report(dirs []string, config ReportOptions) (string, error) {
 	if config.Blocks < 0 || len(dirs) == 0 {
 		return "", fmt.Errorf("need results directories and a non-negative block count")
@@ -123,9 +119,6 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Extra blocks resolve uncertainty about harm. Never give a planned
-	// gain a second test at the same significance level. Incomplete claims
-	// stay at p=1, even if only the extension lost a pair.
 	gains := cmp
 	plan := maps.Clone(cmp.Options.Plan)
 	extended := false
@@ -147,8 +140,6 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 	return renderRound(gains, cmp, pair, unranked) + limits.String() + details.String(), nil
 }
 
-// roundDecision implements "Accepting a round" in optimise.md. Both
-// percentages are changes from the baseline in the metric's own units.
 func roundDecision(r stats.Result, higher bool, blocks int) (gain, safe string) {
 	if r.Blocks != blocks {
 		return "not measured", "not measured"
@@ -156,8 +147,7 @@ func roundDecision(r stats.Result, higher bool, blocks int) (gain, safe string) 
 	if blocks != 12 && blocks != 24 {
 		return "exploratory", "exploratory"
 	}
-	// The canonical ratio may have gone through log, exp and a reciprocal.
-	// Allow for their rounding at an inclusive gain or strict loss boundary.
+	// The ratio passed through log, exp and a reciprocal; allow for their rounding at the boundaries.
 	const epsilon = 1e-14
 	improved := r.MedianRatio <= 1-r.Margin/2+epsilon && r.CIHigh < 1-epsilon
 	clear := r.CIHigh < 1+r.Margin-epsilon
@@ -195,8 +185,6 @@ func orient(r stats.Result, candidate string) stats.Result {
 	return r
 }
 
-// renderRound names no gain for the metrics in unranked. It still says whether
-// they got worse.
 func renderRound(gains, cmp *stats.Comparison, pair [2]string, unranked map[string]bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Optimisation round\n\nRatios are %s/%s. Holm correction covers %s. Other improvements are unplanned.\n\n", pair[0], pair[1], strings.Join(cmp.Options.NamedMetrics, ", "))

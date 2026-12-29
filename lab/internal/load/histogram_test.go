@@ -16,11 +16,9 @@ func TestHistogramUnderOnePercentError(t *testing.T) {
 		values = append(values, ns)
 		h.Add(time.Duration(ns))
 	}
-	// Exact narrow values.
 	for _, ns := range []uint64{1, 2, 10, 100, 999, 1023} {
 		add(ns)
 	}
-	// Log-uniform across 1 us .. 10 s.
 	for i := 0; i < 20000; i++ {
 		exp := 3 + rng.Float64()*math.Log10(10e9/1e3)
 		ns := uint64(math.Pow(10, exp))
@@ -54,16 +52,13 @@ func TestHistogramUnderOnePercentError(t *testing.T) {
 	if h.Min != values[0] || h.Max != values[len(values)-1] {
 		t.Errorf("min/max = %d/%d, want %d/%d", h.Min, h.Max, values[0], values[len(values)-1])
 	}
-	// Every bucket's representative must be within 1 % of its bounds.
 	for idx := 0; idx < 2500; idx++ {
 		v := histBucketValue(idx)
 		if v == 0 {
 			continue
 		}
-		// Values mapping to idx should be within 1 % of v.
 		probe := uint64(float64(v) * 1.01)
 		if histBucketOf(probe) == idx {
-			// same bucket is fine; nothing to assert beyond representability
 		}
 	}
 }

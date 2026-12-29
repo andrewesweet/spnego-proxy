@@ -6,12 +6,9 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// peakInterval is long enough for the 10 ms steps in which /proc counts CPU.
+// Long enough for the 10 ms steps in which /proc counts CPU.
 const peakInterval = 250 * time.Millisecond
 
-// watchPeak follows the CPU of one process until stop is called, which returns
-// the most cores that it used in one interval. An average can hide a moment in
-// which a helper had nothing left.
 func watchPeak(read func() (float64, error), every time.Duration) (stop func() float64) {
 	quit := make(chan struct{})
 	peak := make(chan float64, 1)
@@ -29,9 +26,6 @@ func watchPeak(read func() (float64, error), every time.Duration) (stop func() f
 			}
 			next, nextErr := read()
 			now := time.Now()
-			// A late tick leaves a shorter interval behind it, and so does the end.
-			// One of less than half the length says too little. It joins the next,
-			// or is left out at the end.
 			if now.Sub(at) < every/2 {
 				continue
 			}

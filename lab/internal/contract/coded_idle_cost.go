@@ -26,7 +26,7 @@ const (
 	idleCPUWindowSeconds = float64(idleCPUWindow) / float64(time.Second)
 	idleCPUCoreShare     = 0.02
 	idleCPUBudgetSeconds = idleCPUWindowSeconds * idleCPUCoreShare
-	idleCPUTickSeconds   = 0.01 // env.ProcessCPUSeconds reports /proc ticks at 100 Hz.
+	idleCPUTickSeconds   = 0.01 // Linux /proc reports CPU time in 100 Hz ticks.
 	idleCPUSettle        = 200 * time.Millisecond
 	idleCPUWindowSlack   = 400 * time.Millisecond
 	idleCPULivenessWait  = 3 * time.Second
@@ -44,7 +44,6 @@ func init() {
 	})
 }
 
-// idleCPUSample is the evidence used to judge one idle-tunnel CPU window.
 type idleCPUSample struct {
 	Tunnels        int
 	Elapsed        time.Duration
@@ -93,8 +92,6 @@ func judgeIdleTunnelCPU(s idleCPUSample) error {
 		return notMeasured("CPU change %.4f s is not a whole number of %s ticks", delta, time.Duration(idleCPUTickSeconds*float64(time.Second)))
 	}
 	budgetTicks := int(math.Round(idleCPUBudgetSeconds / idleCPUTickSeconds))
-	// User and system time are rounded separately. Allow a tick for each
-	// change. A late wake must not charge extra wall time as idle cost.
 	switch {
 	case float64(ticks-2)*idleCPUTickSeconds >= s.Elapsed.Seconds()*idleCPUCoreShare:
 		return fmt.Errorf("200 idle CONNECT tunnels used %.2f s of CPU in %s, want less than %.2f s (2%% of a core for %s)",
@@ -192,7 +189,6 @@ func idleCPUResourceError(err error) error {
 	return err
 }
 
-// Keep connection setup and the liveness checks outside the measured window.
 func idleCPUForEach(ctx context.Context, run func(context.Context, int) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

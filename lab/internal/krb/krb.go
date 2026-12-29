@@ -1,6 +1,3 @@
-// Package krb has the few parts of Kerberos that the lab needs on its own: the
-// DER of RFC 4120 and one encryption type, aes256-cts-hmac-sha1-96 (RFC 3962),
-// which is the one that the lab's KDC offers.
 package krb
 
 import (
@@ -29,7 +26,6 @@ const (
 	TagError   = 0x7e
 )
 
-// DER splits the first element off b.
 func DER(b []byte) (tag byte, content, rest []byte, ok bool) {
 	if len(b) < 2 {
 		return 0, nil, nil, false
@@ -52,7 +48,6 @@ func DER(b []byte) (tag byte, content, rest []byte, ok bool) {
 	return tag, b[:n], b[n:], true
 }
 
-// Inside returns the content of an element with this tag, or nil.
 func Inside(b []byte, tag byte) []byte {
 	if t, c, _, ok := DER(b); ok && t == tag {
 		return c
@@ -60,7 +55,6 @@ func Inside(b []byte, tag byte) []byte {
 	return nil
 }
 
-// Field returns what the context tag [n] holds in the fields of a SEQUENCE.
 func Field(fields []byte, n byte) []byte {
 	for len(fields) > 0 {
 		tag, c, rest, ok := DER(fields)
@@ -75,7 +69,6 @@ func Field(fields []byte, n byte) []byte {
 	return nil
 }
 
-// Number reads an INTEGER.
 func Number(b []byte) int64 {
 	var n int64
 	for i, c := range Inside(b, 0x02) {
@@ -87,7 +80,6 @@ func Number(b []byte) int64 {
 	return n
 }
 
-// Put makes an element with this tag.
 func Put(tag byte, parts ...[]byte) []byte {
 	c := bytes.Join(parts, nil)
 	switch n := len(c); {
@@ -100,7 +92,6 @@ func Put(tag byte, parts ...[]byte) []byte {
 	}
 }
 
-// PutInt makes an INTEGER of a number that is not negative.
 func PutInt(n int64) []byte {
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], uint64(n))
@@ -125,7 +116,7 @@ func nfold(in []byte, size int) []byte {
 	bits := len(in) * 8
 	for i := 0; len(long) < total; i++ {
 		part := make([]byte, len(in))
-		for to := range bits { // rotated to the right by 13 bits for each copy
+		for to := range bits {
 			from := ((to-13*i)%bits + bits) % bits
 			if in[from/8]&(0x80>>(from%8)) != 0 {
 				part[to/8] |= 0x80 >> (to % 8)
@@ -172,7 +163,6 @@ func PasswordKey(password, salt string) ([]byte, error) {
 	return derive(k, []byte("kerberos")), nil
 }
 
-// Open decrypts an EncryptedData and checks its integrity.
 func Open(key, data []byte, usage uint32) ([]byte, error) {
 	seq := Inside(data, 0x30)
 	const aes256 = 18
@@ -239,7 +229,6 @@ const (
 	UsageAuthenticator = 11
 )
 
-// Seal is the opposite of Open. It returns an EncryptedData.
 func Seal(key, plain []byte, usage uint32) []byte {
 	const macSize = 12
 	text := make([]byte, aes.BlockSize, aes.BlockSize+len(plain))

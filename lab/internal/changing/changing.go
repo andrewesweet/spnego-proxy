@@ -1,6 +1,3 @@
-// Package changing makes a header field whose value changes with some requests.
-// The value follows from the seed in the path of the request. So the upstream
-// knows it too, and notices a value that belongs to another request.
 package changing
 
 import "encoding/binary"
@@ -8,15 +5,11 @@ import "encoding/binary"
 const (
 	// Name is that of the field, see https://www.w3.org/TR/trace-context/.
 	Name = "traceparent"
-	// Size is the length of every value: 00-, 32 digits, -, 16 digits, -01.
 	Size = 55
 )
 
 const digits = "0123456789abcdef"
 
-// Append adds the value for the request with this seed. Of all requests about
-// percent in a hundred have a value of their own, and the others share one. The
-// first two digits are percent, which tells the receiver what to expect.
 func Append(dst []byte, seed uint64, percent int) []byte {
 	a := mix(seed)
 	if a%100 >= uint64(percent) {
@@ -37,7 +30,6 @@ func Append(dst []byte, seed uint64, percent int) []byte {
 	return append(dst, "-01"...)
 }
 
-// Matches reports whether value is the one for the request with this seed.
 func Matches(value []byte, seed uint64) bool {
 	if len(value) != Size {
 		return false

@@ -12,7 +12,7 @@ func TestS7LookTellsUnreadFromUnanswered(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	stats := make([]s7WorkerStat, 4) // idle, unsent, unanswered and unread
+	stats := make([]s7WorkerStat, 4)
 	stats[1].place.state.Store(s7Unsent)
 	for i := 2; i < 4; i++ {
 		c, err := net.Dial("tcp", ln.Addr().String())

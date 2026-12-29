@@ -1,5 +1,3 @@
-// Only the request-head trials use this overlay. It leaves the real parser,
-// forwarding and response writer in the Go proxy.
 package proxy
 
 import (
@@ -64,7 +62,6 @@ func (s *ClientSession) trialHead() bool {
 		}
 		if len(b) == limit {
 			if connect && headFault == "contact" {
-				// A failed dial must not fake detection by crashing the control.
 				if extra, err := net.DialTimeout("tcp", s.cfg.Upstream, time.Second); err == nil {
 					_ = extra.Close()
 				}

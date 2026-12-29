@@ -12,7 +12,6 @@ import (
 
 func init() { register("report", runReport) }
 
-// runReport prints one report for several sessions of the same race.
 func runReport(args []string) int {
 	fs := flag.NewFlagSet("report", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)

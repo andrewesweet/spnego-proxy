@@ -11,8 +11,6 @@ import (
 	"time"
 )
 
-// HTTP-16. Validate the form before local TRACE or forwarding. A slash
-// starts a path, even if another slash follows it.
 func init() {
 	for _, v := range []struct{ name, target string }{
 		{"opaque", "http:" + uriInfo + "@host/"},
@@ -37,7 +35,6 @@ func init() {
 	}
 }
 
-// A port is no host, with or without user information before it.
 func init() {
 	for _, method := range []string{"GET", "TRACE"} {
 		registerCoded(CodedCase{ID: "target-" + strings.ToLower(method) + "-no-host", Catalogue: "FEAT-RULE-62", Parallel: true, Catches: "accepts an absolute target that has a port but no host, because Host is valid", Run: func(ctx context.Context, cc *CaseContext) error {

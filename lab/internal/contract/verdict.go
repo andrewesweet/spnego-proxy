@@ -7,8 +7,6 @@ import (
 	"time"
 )
 
-// The verdicts of a case. PASS and FAIL are about the proxy. NOT-MEASURED says
-// that the run could not show anything about it, and why.
 const (
 	VerdictPass        = "PASS"
 	VerdictFail        = "FAIL"
@@ -16,23 +14,15 @@ const (
 	VerdictNotCovered  = "NOT-COVERED"
 )
 
-// ExitNotMeasured is the exit status of a run in which nothing that counts has
-// failed, but something was not measured.
 const ExitNotMeasured = 4
 
 const (
-	measureTries = 3                // runs of a case before the runner gives up
-	caseLimit    = 90 * time.Second // of one run
-	// longestStall is how long the lab may stand still in a run. Most cases
-	// allow 1 s for a time, so a failure after a longer stall proves nothing.
+	measureTries = 3
+	caseLimit    = 90 * time.Second
 	longestStall = 400 * time.Millisecond
-	// smallStall shows a slow machine. A failure then needs a second one.
-	smallStall = 100 * time.Millisecond
+	smallStall   = 100 * time.Millisecond
 )
 
-// notMeasuredError is the error of a case that could not judge the proxy: the
-// stimulus could not be delivered, the evidence is not enough, or the rule
-// calls what happened Undecided.
 type notMeasuredError struct{ reason error }
 
 func (e *notMeasuredError) Error() string { return e.reason.Error() }
@@ -42,8 +32,6 @@ func notMeasured(format string, args ...any) error {
 	return &notMeasuredError{fmt.Errorf(format, args...)}
 }
 
-// A wire error is conclusive even if the lab stalled. Use this only for
-// observed bytes that are forbidden regardless of the time of arrival.
 type wireError struct{ error }
 
 func wireFailure(format string, args ...any) error {
@@ -58,8 +46,6 @@ const (
 	conclusive
 )
 
-// A case may join the results of several experiments. Take the strongest
-// evidence, but never use the cause of a discarded experiment as proof.
 func classify(err error) evidence {
 	switch e := err.(type) { //nolint:errorlint // walk the tree one branch at a time
 	case *notMeasuredError:
@@ -82,14 +68,10 @@ func classify(err error) evidence {
 
 func isNotMeasured(err error) bool { return classify(err) == unmeasured }
 
-// judge runs a case, and repeats it while it measures nothing.
 func judge(ctx context.Context, run func(context.Context) error) CaseResult {
 	return repeat(ctx, func() (time.Duration, error) { return judgeOnce(ctx, run) })
 }
 
-// repeat makes a verdict of up to three runs. Each run says how long the lab
-// stood still in it. A timing failure on a slow machine needs a second one,
-// and a pass after such a failure does too.
 func repeat(ctx context.Context, once func() (time.Duration, error)) CaseResult {
 	start := time.Now()
 	var res CaseResult
@@ -101,8 +83,6 @@ func repeat(ctx context.Context, once func() (time.Duration, error)) CaseResult 
 		stall, err := once()
 		res.Duration = time.Since(start).Round(time.Millisecond).String()
 		kind := classify(err)
-		// A long stall cannot vote for failure. It still casts doubt
-		// on an isolated pass, just as a shorter stall would.
 		if err != nil && kind == timingSensitive && stall > longestStall {
 			discarded++
 			err = notMeasured("the lab itself stood still for %s: %w", stall.Round(time.Millisecond), err)
@@ -144,8 +124,6 @@ func judgeOnce(ctx context.Context, run func(context.Context) error) (time.Durat
 	select {
 	case err = <-done:
 	case <-time.After(caseLimit + 15*time.Second):
-		// Something in the case waits without a limit. It is left alone, so that
-		// it cannot stop the others.
 		err = notMeasured("the case hangs")
 	}
 	longest := stall()
@@ -158,15 +136,11 @@ func judgeOnce(ctx context.Context, run func(context.Context) error) (time.Durat
 	return longest, err
 }
 
-// watchStalls measures how late a timer of the lab is at worst, until the
-// function that it returns is called.
 func watchStalls() func() time.Duration {
 	const step = 20 * time.Millisecond
 	quit := make(chan struct{})
 	var wg sync.WaitGroup
 	var longest time.Duration
-	// Include a stall before the first tick and one that ends with
-	// the case, even when quit wins the select against a pending tick.
 	last := time.Now()
 	wg.Go(func() {
 		for {
@@ -188,7 +162,6 @@ func watchStalls() func() time.Duration {
 	}
 }
 
-// Judge runs one wire case against a proxy, as RunConform does.
 func (c wireCase) Judge(ctx context.Context, cc *CaseContext) CaseResult {
 	res := judge(ctx, func(ctx context.Context) error { return c.run(ctx, cc) })
 	res.ID, res.Catalogue, res.Kind, res.Parallel = c.ID, c.Catalogue, c.Kind, c.Parallel

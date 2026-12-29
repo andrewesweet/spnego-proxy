@@ -5,8 +5,6 @@ import (
 	"testing"
 )
 
-// The stream must be the same however it is cut, and no byte of it may change
-// or move without notice.
 func TestStream(t *testing.T) {
 	const size = 5*4096 + 1234
 	s := NewStream(3, 4096)

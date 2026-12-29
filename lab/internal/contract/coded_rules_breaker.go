@@ -19,10 +19,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// Conformance cases for BREAKER rules in lab/spec/rules/breaker.md that the
-// contract did not test, or tested only partly. Each
-// refusal follows the table of BREAKER-13.
-
 func breakerKadmin(ctx context.Context, k *env.KDC, query string) error {
 	var envList []string
 	for _, kv := range os.Environ() {
@@ -153,19 +149,6 @@ func breakerUnchangedKDC(ctx context.Context, k *env.KDC, as, tgs int, label str
 	return nil
 }
 
-// BREAKER-8:
-//
-//	"Given an attempt, when it ends in failure, then the count rises by one.
-//	 When it ends in success, the count is zero. A void, a refusal, a client
-//	 that leaves, an answer of the upstream, a granted TGT, a mark, a changed
-//	 password and the passing of time leave the count as it is."
-//
-// BREAKER-1 case 2:
-//
-//	"password mode, no usable TGT is held, and the password is stopped |
-//	 it is refused at once"
-//
-// This case replaces the sentence in FEAT-BREAKER-1 that says refusals count.
 func runRuleBreaker8Refusals(ctx context.Context, cc *CaseContext) error {
 	const threshold, cooldown = 3, 5 * time.Second
 	k, err := startFreshKDC(ctx)
@@ -195,8 +178,6 @@ func runRuleBreaker8Refusals(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 
-	// Two real failures (N-1), each with a distinct wrong value so the
-	// rejection latch for one value cannot hide it from the breaker.
 	for i := 1; i <= threshold-1; i++ {
 		if i > 1 {
 			if err := os.WriteFile(pw, []byte(fmt.Sprintf("wrong-password-%d\n", i)), 0o600); err != nil {
@@ -216,8 +197,6 @@ func runRuleBreaker8Refusals(ctx context.Context, cc *CaseContext) error {
 		}
 	}
 
-	// The file now holds the marked value: every request is refused locally
-	// by BREAKER-1 case 2 and must not change the count.
 	asBefore, err := k.ASReqs()
 	if err != nil {
 		return err
@@ -239,8 +218,6 @@ func runRuleBreaker8Refusals(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 
-	// A corrected value is not the marked one. The next request must log in
-	// at once and succeed, without waiting for C.
 	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0o600); err != nil {
 		return err
 	}
@@ -266,16 +243,9 @@ func runRuleBreaker8Refusals(ctx context.Context, cc *CaseContext) error {
 	return nil
 }
 
-// BREAKER-8:
-//
-//	"When it ends in success, the count is zero." A success is "in this
-//	 attempt, the KDC has granted a usable service ticket. A TGT alone is no
-//	 success."
 func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 	var failures []error
 
-	// Part A: a TGT granted while the service ticket fails is a failure, not
-	// a success. Two failures with N=2 open the breaker.
 	{
 		label := "TGT-without-service-ticket"
 		k, err := startFreshKDC(ctx)
@@ -318,8 +288,6 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 			err = os.WriteFile(pw, []byte(k.Password+"\n"), 0o600)
 		}
 		if err == nil {
-			// Disallow the service principal's tickets: AS grants a TGT,
-			// the TGS answers error 7 and no service ticket is granted.
 			err = breakerKadmin(ctx, k, "modprinc -allow_tix "+k.SPN)
 		}
 		var tgsBefore int
@@ -353,9 +321,6 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 			err = breakerKadmin(ctx, k, "modprinc +allow_tix "+k.SPN)
 		}
 		if err == nil {
-			// If the TGT-only attempt counted as failure, count is now 2=N
-			// and the breaker is open. A request with a usable TGT but no
-			// service ticket must be refused locally.
 			m, err = breakerRequest(ctx, p, label+" after TGT-only failure")
 			if err == nil {
 				err = cc.breakerRefusal(m, up, 0, label+" after TGT-only failure", 503)
@@ -372,9 +337,6 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 		}
 	}
 
-	// Part B: N-1 failures, a real success (TGT and service ticket), wait
-	// until both tickets are past their end, N-1 failures; the breaker must
-	// still be closed.
 	{
 		label := "success-clears-count"
 		const lifetime = 6 * time.Second
@@ -402,8 +364,6 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 			}
 			var taskErr error
 			as, _ := k.ASReqs()
-			// One failure on each side of the success. More wrong values
-			// would use up the four proofs of BREAKER-15.
 			var m *Message
 			m, taskErr = breakerRequest(ctx, p, label+" failure before")
 			if taskErr == nil {
@@ -412,7 +372,6 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 			if taskErr == nil {
 				as, taskErr = breakerWaitASAtLeast(ctx, k, as+1, 2*time.Second)
 			}
-			// Real success.
 			if taskErr == nil {
 				taskErr = os.WriteFile(pw, []byte(k.Password+"\n"), 0o600)
 			}
@@ -426,12 +385,9 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 					_, taskErr = breakerWaitASAtLeast(ctx, k, as+1, 2*time.Second)
 				}
 			}
-			// Wait beyond the end of both the TGT and the service ticket.
 			if taskErr == nil {
 				taskErr = sleepCtx(ctx, lifetime+time.Second)
 			}
-			// One failure after the success. If the success had not cleared the
-			// old count, this one would open the breaker.
 			if taskErr == nil {
 				taskErr = os.WriteFile(pw, []byte("wrong-password-2\n"), 0o600)
 			}
@@ -446,8 +402,6 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 					_, taskErr = breakerMovedAS(ctx, k, asBefore, label+" failure after")
 				}
 			}
-			// With the count cleared by the success, one failure leaves the
-			// breaker closed and the corrected password succeeds at once.
 			if taskErr == nil {
 				taskErr = os.WriteFile(pw, []byte(k.Password+"\n"), 0o600)
 			}
@@ -474,12 +428,6 @@ func runRuleBreaker8SuccessClears(ctx context.Context, cc *CaseContext) error {
 	return errors.Join(failures...)
 }
 
-// BREAKER-8:
-//
-//	"Any final KDC error, such as 24, or 18 (locked), 23 (expired), 37 (clock
-//	 skew) | failure" and "when it ends in failure, then the count rises by
-//	 one." BREAKER-9: "Given a failure that ends at time T and leaves the
-//	 count at N or more, then the breaker is open from T until T + C."
 func runRuleBreaker8FinalErrors(ctx context.Context, cc *CaseContext) error {
 	var failures []error
 	type sub struct {
@@ -558,13 +506,6 @@ func runRuleBreaker8FinalErrors(ctx context.Context, cc *CaseContext) error {
 	return errors.Join(failures...)
 }
 
-// BREAKER-9:
-//
-//	"Given a failure that ends at time T and leaves the count at N or more,
-//	 then the breaker is open from T until T + C. At T + C it is closed. No
-//	 other event opens it, and none closes it earlier. In particular these do
-//	 not: a refusal, a new password, a new kinit, a client that leaves, and a
-//	 step of the system clock."
 func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 	const cooldown = 4 * time.Second
 	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
@@ -589,7 +530,6 @@ func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 	}
 	defer p.Stop()
 
-	// Trip the breaker with one failure.
 	tTrip := time.Now()
 	m, err := breakerRequest(ctx, p, "trip breaker")
 	if err != nil {
@@ -605,12 +545,9 @@ func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 	}
 	tooEarly := provablyEarly(tTrip.Add(cooldown - time.Second))
 
-	// Event 1: corrected password file.
 	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0o600); err != nil {
 		return err
 	}
-	// Event 2: a refusal while the breaker is open (the corrected password
-	// must still be refused because the breaker is open).
 	m, err = breakerRequest(ctx, p, "cool-down refusal")
 	if err != nil {
 		return err
@@ -618,8 +555,6 @@ func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 	if err := cc.breakerRefusal(m, up, 0, "cool-down refusal", 503); err != nil {
 		return tooEarly(err)
 	}
-	// Event 3: a client that leaves after sending a request, without waiting
-	// for the answer.
 	leaver, err := net.DialTimeout("tcp", p.Addr, 3*time.Second)
 	if err != nil {
 		return fmt.Errorf("cool-down client leave dial: %w", err)
@@ -632,8 +567,6 @@ func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 	time.Sleep(30 * time.Millisecond)
 	closeRuleReset(leaver)
 
-	// Still open and no KDC contact shortly before the last moment that is
-	// provably too early. The attempt cannot have ended before its request.
 	if wait := time.Until(tTrip.Add(cooldown - time.Second - probeRoom)); wait > 0 {
 		if err := sleepCtx(ctx, wait); err != nil {
 			return err
@@ -650,8 +583,6 @@ func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 		return tooEarly(err)
 	}
 
-	// Check after C + 1 s: closed, admits a probe, and the corrected
-	// password logs in.
 	if wait := time.Until(tEnd.Add(cooldown + time.Second)); wait > 0 {
 		if err := sleepCtx(ctx, wait); err != nil {
 			return err
@@ -668,11 +599,6 @@ func runRuleBreaker9Events(ctx context.Context, cc *CaseContext) error {
 	return err
 }
 
-// BREAKER-9:
-//
-//	"The first request after C starts a probe... A failed probe leaves the
-//	 count at N or more, so it opens the breaker for a new C. A successful
-//	 one clears the count."
 func runRuleBreaker9FailedProbe(ctx context.Context, cc *CaseContext) error {
 	const cooldown = 4 * time.Second
 	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
@@ -697,7 +623,6 @@ func runRuleBreaker9FailedProbe(ctx context.Context, cc *CaseContext) error {
 	}
 	defer p.Stop()
 
-	// Trip the breaker.
 	m, err := breakerRequest(ctx, p, "trip breaker")
 	if err != nil {
 		return err
@@ -710,13 +635,11 @@ func runRuleBreaker9FailedProbe(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	// Wait past the first C so the breaker is closed.
 	if wait := time.Until(tTrip.Add(cooldown + time.Second)); wait > 0 {
 		if err := sleepCtx(ctx, wait); err != nil {
 			return err
 		}
 	}
-	// A new unmarked wrong value makes the half-open probe fail.
 	if err := os.WriteFile(pw, []byte("wrong-password-2\n"), 0o600); err != nil {
 		return err
 	}
@@ -733,9 +656,6 @@ func runRuleBreaker9FailedProbe(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	tooEarly := provablyEarly(tProbeSent.Add(cooldown - time.Second))
-	// Corrected file: a request shortly before the last moment that is provably
-	// too early must still be refused by the new open period; a request after
-	// the new C + 1 s must succeed as the probe.
 	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0o600); err != nil {
 		return err
 	}
@@ -770,16 +690,6 @@ func runRuleBreaker9FailedProbe(ctx context.Context, cc *CaseContext) error {
 	return err
 }
 
-// BREAKER-1:
-//
-//	Case 1: "an attempt has not ended | the request joins it"
-//	Case 2: "password mode, no usable TGT is held, and the password is
-//	         stopped | it is refused at once"
-//	"The value is read anew in this step. If it is missing, case 2 does not
-//	 fit."
-//
-// BREAKER-2 (b): "after a failure or a void, each is refused, with one
-// exception: a CONNECT that has met a 407 ..."
 func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -807,10 +717,6 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 	}
 	defer p.Stop()
 
-	// Part A: a burst of simultaneous requests while the KDC refuses. Freeze
-	// the KDC while all requests arrive so they are in flight together, then
-	// resume it to answer the single attempt. Count distinct exchanges at the
-	// relay, so repeated packets of one exchange are not counted twice.
 	pid, err := breakerReadPID(k)
 	if err != nil {
 		return err
@@ -869,8 +775,6 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 	}
 	close(start)
 	wrote.Wait()
-	// Let the proxy read all ten requests and join them to the blocked
-	// attempt before the KDC resumes.
 	if err := sleepCtx(ctx, 800*time.Millisecond); err != nil {
 		resume()
 		for _, c := range conns {
@@ -901,7 +805,6 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 			return err
 		}
 	}
-	// Let the KDC log any queued requests that a faulty proxy may have sent.
 	if err := sleepCtx(ctx, 250*time.Millisecond); err != nil {
 		return err
 	}
@@ -913,10 +816,6 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("burst: %d distinct TGS exchange(s), want none", tgs)
 	}
 
-	// Only a rejection that the proxy has read marks the value (BREAKER-5). A
-	// proxy may give up on the frozen KDC before it reads the answer, and the
-	// log of the KDC does not show that. So one request with the same value may
-	// log in once more, now that the KDC answers.
 	healthy := time.Now()
 	m, err := breakerRequest(ctx, p, "request with the wrong password after the burst")
 	if err != nil {
@@ -943,10 +842,6 @@ func runRuleBreaker1JoinAndMissing(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 
-	// Part B: a missing password file. It is not a stopped value, so case 2
-	// does not fit. But a login is barred without a value, so the attempt ends as
-	// a void and sends nothing, not even an AS request without a proof.
-	// Restoring the correct file lets the next request log in.
 	if err := os.Remove(pw); err != nil {
 		return fmt.Errorf("remove password file: %w", err)
 	}

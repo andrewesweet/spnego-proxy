@@ -41,10 +41,10 @@ func runTunnel12Urgent(ctx context.Context, cc *CaseContext) error {
 const (
 	urgentRounds = 9
 	urgentLate   = 100 * time.Millisecond
-	urgentLost   = 3 * time.Second // then nothing but more bytes would bring them
+	urgentLost   = 3 * time.Second
 )
 
-// urgentPiece is what one send(2) gives to TCP. The last octet can carry the mark.
+// One send(2) can put a TCP urgent mark on its last octet.
 type urgentPiece struct {
 	data   []byte
 	urgent bool
@@ -74,8 +74,6 @@ func sendPieces(conn *net.TCPConn, pieces []urgentPiece) error {
 	return nil
 }
 
-// oobInline makes an urgent octet that the proxy passes on as such visible at
-// its place in the stream.
 func oobInline(conn *net.TCPConn) error {
 	sc, err := conn.SyscallConn()
 	if err != nil {
@@ -90,7 +88,6 @@ func oobInline(conn *net.TCPConn) error {
 	return set
 }
 
-// recordSink keeps the records that a tls13Writer makes, for sendPieces.
 type recordSink struct {
 	net.Conn
 	record []byte
@@ -101,11 +98,10 @@ func (s *recordSink) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// urgentFar is the far side once the tunnel is open.
 type urgentFar struct {
 	raw    *net.TCPConn
 	stream *ptReadStream
-	writer *tls13Writer // nil on a plain link
+	writer *tls13Writer
 	sink   *recordSink
 }
 
@@ -116,9 +112,6 @@ func (f *urgentFar) seal(data string) ([]byte, error) {
 	return f.sink.record, nil
 }
 
-// tunnel12Urgent sends rounds with and without a mark through one tunnel. The
-// proxy is stopped while the bytes of a round arrive, so its first read finds
-// the mark with bytes behind it, and nothing comes after them to wake it.
 func tunnel12Urgent(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixtures, link, dir string) error {
 	var secrets tls13Secrets
 	var tlsConf *tls.Config
@@ -222,7 +215,6 @@ func tunnel12Urgent(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFix
 			want = append(want, before+after)
 		}
 		if records {
-			// The mark is on the last octet of the first record.
 			first, err := far.seal(before)
 			if err != nil {
 				return notMeasured("%w", err)
@@ -236,7 +228,7 @@ func tunnel12Urgent(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFix
 		}
 		limit := urgentLost
 		if records {
-			limit = ptF + ptTol // a cut may take as long as the final drain
+			limit = ptF + ptTol
 		}
 		took, got, ended, err := urgentRound(p, sender, receiver, seen, pieces, after, limit)
 		if err != nil {
@@ -249,7 +241,7 @@ func tunnel12Urgent(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFix
 		if ended {
 			_, rerr, _ := receiver.Snapshot()
 			if marked && records && ptIsReset(rerr) && strings.HasPrefix(want[0], got) {
-				return nil // the octet was lost, so the TLS link failed: an abort
+				return nil
 			}
 			return fmt.Errorf("%s: the tunnel ended with %v after %s, want %s", label, rerr, rawSnippet([]byte(got), 160), rawSnippet([]byte(want[0]), 160))
 		}
@@ -270,7 +262,6 @@ func tunnel12Urgent(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFix
 	return judgeUrgentDelay(late[true], late[false])
 }
 
-// judgeUrgentDelay takes the late rounds. A busy machine delays both kinds.
 func judgeUrgentDelay(marked, unmarked []time.Duration) error {
 	switch {
 	case len(marked) <= urgentRounds/2:
@@ -281,9 +272,7 @@ func judgeUrgentDelay(marked, unmarked []time.Duration) error {
 	return fmt.Errorf("the bytes behind an urgent mark took more than %s in %d of %d rounds (%v), and without a mark in %d", urgentLate, len(marked), urgentRounds, marked, len(unmarked))
 }
 
-// waitStopped waits until every thread has stopped. Linux answers EAGAIN to a
-// read at an urgent mark while a signal is pending. With an edge-triggered
-// epoll no event follows, and the stop would cause what the case looks for.
+// Linux returns EAGAIN on a read at an urgent mark while a signal is pending; edge-triggered epoll then sends no further event.
 func waitStopped(pid int) error {
 	for end := time.Now().Add(urgentLost); time.Now().Before(end); time.Sleep(200 * time.Microsecond) {
 		stats, err := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/stat", pid))
@@ -303,8 +292,6 @@ func waitStopped(pid int) error {
 	return notMeasured("the proxy did not stop in %s", urgentLost)
 }
 
-// urgentRound returns how long the proxy took from its first chance to read
-// until last had arrived, and what had arrived from offset seen on.
 func urgentRound(p *env.Proxy, sender *net.TCPConn, receiver *ptReadStream, seen int, pieces []urgentPiece, last string, limit time.Duration) (took time.Duration, got string, ended bool, err error) {
 	if err := p.Signal(syscall.SIGSTOP); err != nil {
 		return 0, "", false, notMeasured("stop the proxy: %w", err)

@@ -27,19 +27,13 @@ func fillPayload(dst []byte, seed uint64) {
 	}
 }
 
-// LostTunnel is a tunnel that the proxy refused with a 502 and the error
-// connection_terminated: it says that it lost its connection to the upstream.
-// Both times are Unix nanoseconds.
 type LostTunnel struct {
 	Start int64 `json:"start_unix_nano"`
 	End   int64 `json:"end_unix_nano"`
 }
 
-// maxLostTunnels bounds the list. A run with so many counts for nothing anyway.
 const maxLostTunnels = 100
 
-// failTunnel counts a failed tunnel. It enters the latencies with the time limit, so
-// that no proxy looks faster for it.
 func (st *workerStat) failTunnel(kind string, limit time.Duration) {
 	st.Errors.add(kind)
 	st.Hist.Add(limit)

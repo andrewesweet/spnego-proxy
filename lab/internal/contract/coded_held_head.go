@@ -31,12 +31,11 @@ func init() {
 	}
 }
 
-const headLines = 120 // below HTTP-17 including field names
+const headLines = 120
 const precedingBody = 4 << 20
 const lineSize = 8192
 const headT = 3 * time.Second
 
-// The pause is longer than the tolerance and shorter than T by more than it.
 const (
 	headIdleT     = 4 * time.Second
 	headIdlePause = 2500 * time.Millisecond
@@ -44,13 +43,11 @@ const (
 
 func headLine(i int) string { return fmt.Sprintf("%04d", i) + strings.Repeat("h", lineSize-4) }
 
-// Back up the agreement itself, before there is any tunnel payload.
-// A first byte at the client proves commit. The TCP queues bound how
-// much could have been passed on, independently of socket buffer sizes.
+// TCP queue counts bound how much data could have been passed on, independent of socket buffer sizes.
 func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 	prime := mode != "large"
 	ready := make(chan *ptConn, 1)
-	var before time.Time // the commit comes after this; valid after ready
+	var before time.Time
 	srv, err := ptStartServer(nil, func(pc *ptConn) {
 		br := bufio.NewReader(pc.conn)
 		r, err := ReadRequest(br, true)
@@ -114,9 +111,6 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 	br := bufio.NewReader(c)
 	left := 0
 	if prime {
-		// Leave part of a completed, length-delimited GET in the send
-		// queue. A small receive window alone may still allow several
-		// MiB to be passed to the kernel.
 		if _, err := io.WriteString(c, testGET); err != nil {
 			return err
 		}
@@ -154,10 +148,6 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 	}
 	opened := time.Now()
 	b := &blockedTunnel{name: "held agreement", taker: &tunnelEnd{conn: c, br: br}, here: c.LocalAddr().(*net.TCPAddr).Port, there: c.RemoteAddr().(*net.TCPAddr).Port, buffered: int64(br.Buffered() - left), passed: -1, moved: opened, still: opened, sampled: opened, quiet: mode != "clock"}
-	// ready only says the server finished writing. The proxy may still
-	// hold the tail of the GET in user space. Open the window a little at
-	// a time until a line of the agreement has entered TCP. Never read
-	// past the GET, even if the proxy has yet to pass on any of the head.
 	if left > 0 {
 		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
 		for left > 0 {
@@ -264,9 +254,6 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 	return nil
 }
 
-// Let the proxy pass on another part of the head before T. Only that
-// direction's write clock should restart. Reverse traffic keeps the
-// tunnel active until the new deadline.
 func heldHeadClock(ctx context.Context, b *blockedTunnel) error {
 	if err := b.watch(ctx, func() bool { return time.Since(b.still) >= 1500*time.Millisecond }); err != nil {
 		return err
@@ -278,9 +265,6 @@ func heldHeadClock(ctx context.Context, b *blockedTunnel) error {
 	start := time.Now()
 	br := b.taker.br
 	_ = b.taker.conn.SetReadDeadline(start.Add(900 * time.Millisecond))
-	// The remaining GET can occupy most of the send queue. Give TCP
-	// room in steps. Aim for more than one 32 KiB step to distinguish
-	// a fresh burst from a small fluctuation in queue samples.
 	for b.passed < before+(48<<10) && !b.takerGone && time.Since(start) < 900*time.Millisecond {
 		queued := br.Buffered()
 		n, err := io.CopyN(io.Discard, br, 32<<10)
@@ -307,10 +291,6 @@ func heldHeadClock(ctx context.Context, b *blockedTunnel) error {
 	return errors.Join(b.judgeCut(headT), b.judgeGiverReset(headT), b.judgeTakerReset(headT))
 }
 
-// heldHeadIdle lets the client read the held agreement long after the commit.
-// The commit lies between before and the last look. left is what remains of the
-// preceding GET. A proxy may keep both connections up to F after T, so only a
-// byte sent after T shows whether the tunnel is still open.
 func heldHeadIdle(ctx context.Context, b *blockedTunnel, far net.Conn, left int, before time.Time) error {
 	after := b.looked
 	early, late := before.Add(headIdleT-ptTol), after.Add(headIdleT+ptTol)

@@ -12,7 +12,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// wrkScript sends the same request as our generator, but for a fixed seed.
 const wrkScript = `wrk.path = "http://any/bytes/1024?seed=1"
 wrk.headers["Host"] = "any"
 wrk.headers["Accept"] = "*/*"
@@ -25,8 +24,6 @@ var (
 	wrkTotal = regexp.MustCompile(`(\d+) requests in`)
 )
 
-// runS1wrk is S1max with four client threads. Waking four costs a proxy more
-// per response than waking one, which narrows the gap between fast proxies.
 func (r *runner) runS1wrk(ctx context.Context, c Contestant, budget int, mask string, duration time.Duration, block, order int) Row {
 	const conns = 64
 	row := r.initRow("S1wrk", block, order, c, budget, mask)
@@ -68,7 +65,6 @@ func (r *runner) runS1wrk(ctx context.Context, c Contestant, budget int, mask st
 	}
 	row.GeneratorCount, _ = strconv.ParseInt(total[1], 10, 64)
 	row.UpstreamCount = after.Requests - before.Requests
-	// wrk stops with up to one unanswered request on each connection.
 	if extra := row.UpstreamCount - row.GeneratorCount; extra < 0 || extra > conns {
 		invalidate(&row, fmt.Sprintf("upstream requests %d against %d from wrk", row.UpstreamCount, row.GeneratorCount))
 	}

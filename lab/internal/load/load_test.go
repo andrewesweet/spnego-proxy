@@ -25,7 +25,7 @@ import (
 
 type s1Opts struct {
 	delay        time.Duration
-	mode         string // "", status500, badhash, shortbody, reset, timeout
+	mode         string
 	requireToken bool
 }
 
@@ -122,7 +122,6 @@ func (s *s1Server) handle(conn net.Conn) {
 				return
 			}
 		}
-		// Parse GET http://any/bytes/N?seed=S HTTP/1.1.
 		size := 1024
 		var seed uint64 = 1
 		if i := strings.Index(line, "/bytes/"); i >= 0 {
@@ -170,8 +169,6 @@ func (s *s1Server) handle(conn net.Conn) {
 		}
 		fmt.Fprintf(bw, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nX-Body-SHA256: %s\r\n\r\n", size, hashHex)
 		_, _ = bw.Write(body[:writeLen])
-		// Count before the flush: the client can finish reading the response
-		// before this goroutine gets another turn on a busy machine.
 		s.requests.Add(1)
 		if err := bw.Flush(); err != nil {
 			return
@@ -183,7 +180,7 @@ func (s *s1Server) handle(conn net.Conn) {
 }
 
 type echoOpts struct {
-	refuse         string // the whole answer to every CONNECT
+	refuse         string
 	statusBad      bool
 	corrupt        bool
 	closeAfterOpen time.Duration
@@ -364,7 +361,6 @@ func TestS1DirectTokenOncePerSocket(t *testing.T) {
 			t.Errorf("distinct tokens = %d, want one per persistent socket = 8", got)
 		}
 
-		// Without tokens the server rejects every request with status 500.
 		plain := &s1Server{opts: s1Opts{requireToken: true}, tokens: make(map[string]bool)}
 		cfg.DirectToken = false
 		cfg.dial = pipeDial(t, plain.handle)
@@ -473,8 +469,6 @@ func TestS2ConnectEcho(t *testing.T) {
 	}
 }
 
-// Only a 502 that names the lost connection can be the kernel's doing, and every
-// failed tunnel counts with the time limit.
 func TestS2FailedTunnels(t *testing.T) {
 	for name, tc := range map[string]struct {
 		answer string
@@ -582,15 +576,11 @@ func TestS5IdleTunnelsProbed(t *testing.T) {
 	}
 }
 
-// Drive the real schedule, workers and histogram on one virtual clock.
-// Only the spin wait and TCP sockets need stand-ins. TestS1Success covers TCP.
 func TestConstantDelayP99(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srv := &s1Server{opts: s1Opts{delay: 5 * time.Millisecond}}
 		cfg := baseConfig(ModeS1, "test:80")
 		cfg.Rate, cfg.Duration, cfg.Conns, cfg.BodySize = 100, 2*time.Second, 16, 1024
-		// A slot starts 1 ms late, every 25th slot 4 ms late. The
-		// percentiles must include that delay from the intended start.
 		var slots int
 		cfg.waitSlot = func(target time.Time) {
 			slots++

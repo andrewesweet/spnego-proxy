@@ -120,7 +120,6 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 			fmt.Fprintf(&b, "## %s\n\n", sc)
 			headerDone[sc] = true
 		}
-		// Per-contestant medians.
 		fmt.Fprintf(&b, "### %s medians (valid rows)\n\n", sc)
 		fmt.Fprintf(&b, "| Contestant | Valid rows | %s |\n", strings.Join(reportMetrics(sc, opts.Budget), " | "))
 		fmt.Fprintf(&b, "|---|---:|%s\n", strings.Repeat("---:|", len(reportMetrics(sc, opts.Budget))))
@@ -163,7 +162,6 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 			renderShares(&b, sc, opts, rows)
 		}
 
-		// Pairwise comparisons from stats.
 		if cmp != nil {
 			var pairResults []stats.Result
 			for _, res := range cmp.Results {
@@ -180,7 +178,6 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 					ratio := fmt.Sprintf("%.3f (%+.1f%%)", res.MedianRatio, stats.Percent(res.MedianRatio))
 					ci := fmt.Sprintf("[%.3f, %.3f]", res.CILow, res.CIHigh)
 					if res.Blocks < res.Expected {
-						// An estimate from the pairs that are left could come from what was lost.
 						fmt.Fprintf(&b, "| %s | %s/%s | %d of %d | not measured | - | - | - | %.0f%% | %s | - |\n",
 							metric, res.Pair[0], res.Pair[1], res.Blocks, res.Expected, res.Margin*100, res.Verdict)
 						continue
@@ -305,7 +302,6 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 	return b.String()
 }
 
-// renderDiagnostics compares pairs without a verdict.
 func renderDiagnostics(b *strings.Builder, sc string, diagnostics *stats.Comparison) {
 	if diagnostics == nil {
 		return
@@ -334,12 +330,10 @@ func renderDiagnostics(b *strings.Builder, sc string, diagnostics *stats.Compari
 
 const notRanked = "not ranked"
 
-// helperLimited reports whether a helper was too busy in S4 beside one of the pair.
 func helperLimited(pair [2]string, rows []Row) bool {
 	return limitedBy("S4", pair[0], rows) != "" || limitedBy("S4", pair[1], rows) != ""
 }
 
-// limitNotes says for each pair what a busy helper leaves of the time of S4.
 func limitNotes(opts Options, rows []Row) []string {
 	pairs := opts.Pairs
 	if len(pairs) == 0 {
@@ -382,8 +376,6 @@ func renderLimits(b *strings.Builder, notes []string) {
 	b.WriteString("\n")
 }
 
-// limitedBy says in how many rows of a contestant a helper was too busy for the
-// figures to be the proxy's.
 func limitedBy(sc, name string, rows []Row) string {
 	n, generator, upstream := 0, 0, 0
 	for _, row := range rows {
@@ -408,7 +400,6 @@ func limitedBy(sc, name string, rows []Row) string {
 	return strings.Join(parts, ", ")
 }
 
-// renderShares shows whether the proxy or a helper set the pace of a bulk run.
 func renderShares(b *strings.Builder, sc string, opts Options, rows []Row) {
 	fmt.Fprintf(b, "### %s busy shares\n\nMedian share of the CPUs each process may use, then the most in any %s of any row.\n", sc, peakInterval)
 	fmt.Fprintf(b, "Throughput counts as the proxy's only while both helpers stay below %.0f%%.\n\n", helperLimit*100)
@@ -438,7 +429,6 @@ func renderShares(b *strings.Builder, sc string, opts Options, rows []Row) {
 	b.WriteString("\n")
 }
 
-// peakCell leaves a gap for rows from before the peaks were recorded.
 func peakCell(share float64) string {
 	if share == 0 {
 		return "-"
@@ -530,7 +520,6 @@ func renderS7Steps(b *strings.Builder, opts Options, rows []Row) {
 	writeS7Where(b, rows)
 }
 
-// writeS7Where shows each row by itself, so that a poor one explains itself.
 func writeS7Where(b *strings.Builder, rows []Row) {
 	fmt.Fprintf(b, "### S7, where the arrivals were at the end of the 2x step (valid rows)\n\n")
 	fmt.Fprintf(b, "The first four counts are connections. Unanswered: the request is sent, and no answer is here. Unread: the kernel has the answer, and the generator has not read it. Unsent: the generator has not written the request. Idle: no request. Waiting arrivals have no connection yet. Dropped ones got none in 50 ms, over the whole step.\n\n")
@@ -596,8 +585,6 @@ func nowUTC() string {
 	return time.Now().UTC().Format(time.RFC3339)
 }
 
-// The raw rows and descriptive medians retain a surviving partner. None of
-// these incomplete comparisons contributes an estimate to the paired table.
 func renderLosses(b *strings.Builder, cmp *stats.Comparison) {
 	if cmp == nil {
 		return

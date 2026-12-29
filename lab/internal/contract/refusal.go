@@ -10,9 +10,6 @@ import (
 	"time"
 )
 
-// A wrong row must not end a test of what the next request does. Keep
-// the first wrong answer of each kind alongside any independent failure.
-// Each run, including a rerun after a stall, starts with its own list.
 type answers struct {
 	mu       sync.Mutex
 	wrong    map[string]bool
@@ -44,8 +41,6 @@ func (cc *CaseContext) note(label string, err error) {
 	}
 }
 
-// Zero means that the other checks do not distinguish the causes. A
-// positive duration is the rest of C or Z at the observed answer.
 func checkRow(m *Message, status int, wait time.Duration, body string) error {
 	if status == 0 {
 		status = m.StatusCode
@@ -83,7 +78,6 @@ func checkRow(m *Message, status int, wait time.Duration, body string) error {
 		return errors.New("received-status without an upstream answer")
 	}
 	if body != "" {
-		// These exact-body cases send a complete persistent GET.
 		if err := errorConnection(m, false); err != nil {
 			return err
 		}
@@ -110,9 +104,6 @@ func (cc *CaseContext) refused(m *Message, label string, status int, wait time.D
 	if len(m.Values("Proxy-Authenticate")) != 0 {
 		return wireFailure("%s: challenge on a credential refusal", label)
 	}
-	// A stall may change the applicable row or the remaining wait. Return
-	// these mismatches to the caller's clock guard. Only a response
-	// impossible in every row is conclusive irrespective of time.
 	if err := checkRow(m, 0, 0, ""); err != nil {
 		cc.note(label, wireFailure("%w", err))
 		return nil

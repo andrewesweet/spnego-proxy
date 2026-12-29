@@ -7,14 +7,12 @@ import (
 	"unsafe"
 )
 
-// S7Where says where the arrivals of an overload are at the end of a step.
-// Idle, Unsent, Unanswered and Unread add up to the connections.
 type S7Where struct {
-	Waiting    int `json:"waiting"`    // in the queue, for a free connection
-	Idle       int `json:"idle"`       // connections without a request
-	Unsent     int `json:"unsent"`     // requests with a connection, not yet written
-	Unanswered int `json:"unanswered"` // written, and no octet of the answer is here
-	Unread     int `json:"unread"`     // the answer is in the kernel, and the generator has not read it
+	Waiting    int `json:"waiting"`
+	Idle       int `json:"idle"`
+	Unsent     int `json:"unsent"`
+	Unanswered int `json:"unanswered"`
+	Unread     int `json:"unread"`
 }
 
 const (
@@ -23,7 +21,6 @@ const (
 	s7Sent
 )
 
-// s7Place is what one worker shows of itself while it runs.
 type s7Place struct {
 	state atomic.Int32
 	conn  atomic.Pointer[net.TCPConn]
@@ -54,7 +51,6 @@ func s7Look(q *s7Queue, stats []s7WorkerStat) S7Where {
 	return w
 }
 
-// unreadOctets is what the kernel holds for the reader of c, or 0 if c is closed.
 func unreadOctets(c *net.TCPConn) (n int32) {
 	if c == nil {
 		return 0

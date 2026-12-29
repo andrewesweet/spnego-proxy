@@ -13,10 +13,8 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// runUnsolicitedResponse makes the server send a second, unasked-for response
-// right behind the first. RFC 9112 §9.2 forbids taking it as the answer to the
-// next request. The proxy may answer that request over a new connection, with a
-// 502, or by closing the client connection; it may not relay the extra bytes.
+// RFC 9112 §9.2 forbids taking an unsolicited response as the answer to the
+// next request.
 func runUnsolicitedResponse(ctx context.Context, cc *CaseContext) error {
 	const extra = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nPOISON"
 	server := func(c net.Conn) {
@@ -96,14 +94,14 @@ func unsolicitedRoute(ctx context.Context, cc *CaseContext, k *env.KDC, server f
 	if m.StatusCode != 200 || bodyString(m) != "first" {
 		return fmt.Errorf("first request: want 200 %q, got %d %q", "first", m.StatusCode, bodyString(m))
 	}
-	time.Sleep(50 * time.Millisecond) // let the extra bytes reach the proxy
+	time.Sleep(50 * time.Millisecond)
 	m, err = get("/two")
 	switch {
 	case err != nil:
 		if ne := net.Error(nil); errors.As(err, &ne) && ne.Timeout() {
 			return fmt.Errorf("second request: no answer: %w", err)
 		}
-		return nil // the client connection was closed
+		return nil
 	case m.StatusCode == 502, m.StatusCode == 200 && bodyString(m) == "second":
 		return nil
 	default:

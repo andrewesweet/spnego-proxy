@@ -42,8 +42,6 @@ func TestWorkload(t *testing.T) {
 }
 
 func TestWorkloadChanging(t *testing.T) {
-	// The plan of a session holds a hash of the workload. It must stay the same
-	// for the published scenarios, or older sessions could not be pooled.
 	if text, err := json.Marshal(Workload{}); err != nil || strings.Contains(string(text), "changing") {
 		t.Errorf("the published workload is now %s, %v", text, err)
 	}

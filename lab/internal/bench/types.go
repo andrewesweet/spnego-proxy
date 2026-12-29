@@ -1,8 +1,3 @@
-// Package bench runs paired block benchmarks of spnego-proxy contestants.
-// It starts a fresh proxy process and port for every measurement, balances
-// contestant orders and the A/B CPU masks, checks upstream work against the
-// generator, and feeds valid block rows to internal/stats. A row whose
-// generator and upstream counts disagree is INVALID and never averaged.
 package bench
 
 import (
@@ -12,42 +7,29 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/stats"
 )
 
-// Contestant is one runnable proxy binary. The command-line lab builds
-// binaries from lab/contestants/*.json; selftest supplies built scratch
-// binaries directly.
 type Contestant struct {
 	Name string
 	Bin  string
 	Env  map[string]string
 }
 
-// Options selects what a bench run measures.
 type Options struct {
 	Contestants []Contestant
 	Scenarios   []string
-	Budget      int // 1 or 2 vCPUs for the proxy
+	Budget      int
 	Blocks      int
 
-	// Between names a file that is made before each attempt at a block. The
-	// block starts when somebody outside has removed it, so that upkeep such
-	// as a cache trim runs between measurements. Empty is no pause.
 	Between string
 
-	// Terminate ends each proxy with SIGTERM and waits for it. Otherwise it is
-	// killed.
 	Terminate bool
 
-	// Unlocked says that the run shares the machine with other runs of the lab.
-	// It gives counts only. Its rows are marked and are not compared.
 	Unlocked bool
 
-	Root         string // repository root; discovered when empty
-	WorkDir      string // results directory; default lab/results/<time>
-	LoadgenBin   string // built when empty
-	UpstreamdBin string // built when empty
+	Root         string
+	WorkDir      string
+	LoadgenBin   string
+	UpstreamdBin string
 
-	// Optional overrides (selftest uses short values; official runs use the
-	// defaults below).
 	Quick            bool
 	CapacityDuration time.Duration
 	ConfirmDuration  time.Duration
@@ -55,12 +37,12 @@ type Options struct {
 	S4Bytes          int64
 	S5Stages         []int
 	S5Hold           time.Duration
-	FixedRates       map[string]float64 // scenario -> absolute rate, skips capacity search
+	FixedRates       map[string]float64
 	SkipCapacity     bool
-	RTT              time.Duration // network delay applied by the caller
-	Workload         Workload      // zero: the published scenarios
-	OrderSeed        int64         // running order and masks; zero takes the time
-	Pairs            [][2]string   // comparisons named in advance; empty means all
+	RTT              time.Duration
+	Workload         Workload
+	OrderSeed        int64
+	Pairs            [][2]string
 	Progress         func(string)
 }
 
@@ -102,7 +84,7 @@ func (o *Options) defaults() {
 		if o.Quick {
 			o.S4Bytes = 1 << 30
 		} else {
-			o.S4Bytes = 32 << 30 // about 5 s for the fastest proxy
+			o.S4Bytes = 32 << 30
 		}
 	}
 	if len(o.S5Stages) == 0 {
@@ -120,7 +102,6 @@ func (o *Options) defaults() {
 	}
 }
 
-// ErrorsJSON is the row form of the generator error classes.
 type ErrorsJSON struct {
 	Connect   int64 `json:"connect"`
 	Status    int64 `json:"status"`
@@ -136,7 +117,6 @@ func errorsFromCounts(c, st, to, re, sh, bh int64) ErrorsJSON {
 		Total: c + st + to + re + sh + bh}
 }
 
-// StepRow is one S7 phase in a row.
 type StepRow struct {
 	Name            string       `json:"name"`
 	Multiplier      float64      `json:"multiplier"`
@@ -155,31 +135,30 @@ type StepRow struct {
 	P50Ms           float64      `json:"p50_ms"`
 	Errors          ErrorsJSON   `json:"errors"`
 	AtEnd           load.S7Where `json:"at_end"`
-	GenCPUShare     float64      `json:"generator_cpu_share"`    // of the CPUs that the generator may use
-	ProxyCPUShare   float64      `json:"proxy_cpu_share"`        // of the budget
-	UpstreamShare   float64      `json:"upstream_cpu_share"`     // of the CPUs that the upstream may use
-	NotMeasured     string       `json:"not_measured,omitempty"` // why the step says nothing about the proxy
+	GenCPUShare     float64      `json:"generator_cpu_share"`
+	ProxyCPUShare   float64      `json:"proxy_cpu_share"`
+	UpstreamShare   float64      `json:"upstream_cpu_share"`
+	NotMeasured     string       `json:"not_measured,omitempty"`
 }
 
-// Row is one measurement row, written as a JSON line to rows.jsonl.
 type Row struct {
 	Scenario            string             `json:"scenario"`
-	Version             int                `json:"version,omitempty"` // of the scenario, see scenarioVersions
+	Version             int                `json:"version,omitempty"`
 	Block               int                `json:"block"`
 	Order               int                `json:"order"`
 	Contestant          string             `json:"contestant"`
-	Mask                string             `json:"mask"` // A or B
+	Mask                string             `json:"mask"`
 	Budget              int                `json:"budget"`
 	Valid               bool               `json:"valid"`
 	InvalidReason       string             `json:"invalid_reason,omitempty"`
-	Unlocked            bool               `json:"unlocked,omitempty"` // taken beside other runs of the lab; counts only
-	Discarded           bool               `json:"discarded"`          // its block was disturbed and rerun
-	Attempt             int                `json:"attempt"`            // 0 for the block's first run
-	OtherCPUCores       float64            `json:"other_cpu_cores"`    // Linux other processes plus Windows other work
-	CacheDrops          int64              `json:"cache_drops"`        // times the page cache was emptied during the run
-	ReclaimedPages      int64              `json:"reclaimed_pages"`    // pages taken back through memory.reclaim during the run
-	TCPPressures        int64              `json:"tcp_pressures"`      // times TCP reached the kernel's memory limit
-	TCPTimeouts         int64              `json:"tcp_timeouts"`       // retransmission timeouts
+	Unlocked            bool               `json:"unlocked,omitempty"`
+	Discarded           bool               `json:"discarded"`
+	Attempt             int                `json:"attempt"`
+	OtherCPUCores       float64            `json:"other_cpu_cores"`
+	CacheDrops          int64              `json:"cache_drops"`
+	ReclaimedPages      int64              `json:"reclaimed_pages"`
+	TCPPressures        int64              `json:"tcp_pressures"`
+	TCPTimeouts         int64              `json:"tcp_timeouts"`
 	ListenOverflows     int64              `json:"listen_overflows"`
 	WindowsWatched      bool               `json:"windows_watched"`
 	WindowsOtherCores   float64            `json:"windows_other_cores"`
@@ -188,8 +167,8 @@ type Row struct {
 	Steps               []StepRow          `json:"steps,omitempty"`
 	Metrics             map[string]float64 `json:"metrics"`
 	Errors              ErrorsJSON         `json:"errors"`
-	Excused             int64              `json:"excused,omitempty"`       // failures that a reset by the kernel explains
-	KernelResets        int                `json:"kernel_resets,omitempty"` // seen on the way to the upstream, harmless ones included
+	Excused             int64              `json:"excused,omitempty"`
+	KernelResets        int                `json:"kernel_resets,omitempty"`
 	Scheduled           int64              `json:"scheduled"`
 	Missed              int64              `json:"missed"`
 	Unfinished          int64              `json:"unfinished"`
@@ -199,9 +178,9 @@ type Row struct {
 	Violations          int64              `json:"violations"`
 	GenCPUShare         float64            `json:"generator_cpu_share"`
 	UpstreamShare       float64            `json:"upstream_cpu_share"`
-	GenPeakShare        float64            `json:"generator_cpu_peak_share,omitempty"` // busiest interval of S3 and S4
+	GenPeakShare        float64            `json:"generator_cpu_peak_share,omitempty"`
 	UpstreamPeakShare   float64            `json:"upstream_cpu_peak_share,omitempty"`
-	GenCPUList          string             `json:"generator_cpus,omitempty"` // that the kernel let it use
+	GenCPUList          string             `json:"generator_cpus,omitempty"`
 	UpstreamCPUList     string             `json:"upstream_cpus,omitempty"`
 	ProxyCPUShare       float64            `json:"proxy_cpu_share"`
 	ProxyThreads        int                `json:"proxy_threads"`
@@ -212,7 +191,7 @@ type Row struct {
 	GeneratorCPU        float64            `json:"generator_cpu_seconds"`
 	ProxyCPU            float64            `json:"proxy_cpu_seconds"`
 	UpstreamCPU         float64            `json:"upstream_cpu_seconds"`
-	LabCPU              float64            `json:"lab_cpu_seconds"` // whole guest less outside processes
+	LabCPU              float64            `json:"lab_cpu_seconds"`
 	SystemCPU           float64            `json:"system_cpu_seconds"`
 	UnassignedCPU       float64            `json:"unassigned_cpu_seconds"`
 	CounterReadMs       float64            `json:"counter_read_ms"`
@@ -224,11 +203,10 @@ type Row struct {
 	TimestampUnix       int64              `json:"timestamp_unix"`
 }
 
-// CapacityTrial is one capacity-search or confirmation attempt.
 type CapacityTrial struct {
 	Scenario            string     `json:"scenario"`
 	Contestant          string     `json:"contestant"`
-	Block               int        `json:"block"` // 0 for search/confirm
+	Block               int        `json:"block"`
 	Rate                float64    `json:"rate"`
 	Pass                bool       `json:"pass"`
 	Reason              string     `json:"reason,omitempty"`
@@ -252,13 +230,12 @@ type CapacityTrial struct {
 	Discarded           bool       `json:"discarded"`
 }
 
-// Summary is the result of a bench run.
 type Summary struct {
 	Dir        string
 	Rows       []Row
 	Trials     []CapacityTrial
 	Comparison *stats.Comparison
-	Report     string // markdown path
+	Report     string
 	RowsPath   string
 	Invalid    int
 }

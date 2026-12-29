@@ -23,7 +23,6 @@ func ask(t time.Duration, conn string, n int64, token string) Event {
 	return Event{T: t, Conn: conn, Kind: EvAsk, Num: n, Text: text}
 }
 
-// says is the final header section that the client gets.
 func says(t time.Duration, status int, fields ...string) Event {
 	text := fmt.Sprintf("HTTP/1.1 %d X\r\n", status)
 	for _, f := range fields {
@@ -40,7 +39,6 @@ func took(t time.Duration, dir string, off int64, how string) Event {
 	return Event{T: t, Conn: "p", Kind: EvTook, Dir: dir, Off: off, Text: how}
 }
 
-// The limits allow what the rules leave open, and see what they forbid.
 func TestLimitsOfTheRules(t *testing.T) {
 	const own = "Proxy-Status: spnego-proxy; received-status=403"
 	mib := func(n int64) int64 { return n << 20 }
@@ -51,12 +49,9 @@ func TestLimitsOfTheRules(t *testing.T) {
 		r := upstream(append([]Event{reply(2*ms, "f1", "403"), at(2*ms, "f1", EvBody, "", 10), at(2*ms, "f1", EvBodyEnd, "", 0), says(3*ms, 403, own)}, evs...)...)
 		return r
 	}
-	held := func(evs ...Event) *Record { // the proxy has read bytes up to 9 from the target, which then aborts
+	held := func(evs ...Event) *Record {
 		return direct(append([]Event{at(2*ms, "f1", EvSend, "down", 9), at(3*ms, "c", EvArr, "down", 4), probed(4*ms, "down", 9, 9), at(5*ms, "f1", EvRst, "down", 0)}, evs...)...)
 	}
-	// The far side does not read until resume, and the proxy has 9 bytes for it
-	// from read on. Bytes the other way keep the tunnel from being silent. There
-	// are no probes over TLS.
 	stalled := func(read, resume time.Duration) *Record {
 		evs := []Event{at(2*ms, "f1", EvPause, "down", 0), at(3*ms, "c", EvSend, "up", 9)}
 		for i := int64(1); time.Duration(i)*500*ms < resume+400*ms; i++ {
@@ -67,13 +62,11 @@ func TestLimitsOfTheRules(t *testing.T) {
 		slices.SortStableFunc(evs, func(a, b Event) int { return cmp.Compare(a.T, b.T) })
 		return direct(evs...)
 	}
-	// The far side reads nothing, and the proxy resets both connections at end.
 	unread := func(end time.Duration) *Record {
 		return direct(at(2*ms, "f1", EvPause, "down", 0), at(3*ms, "c", EvSend, "up", 9), took(4*ms, "up", 9, "read"),
 			at(end, "c", EvReset, "down", 0), at(end+ms, "c", EvGone, "", 0), at(end+2*ms, "c", EvRst, "up", 0),
 			Event{T: end + 3*ms, Conn: "f1", Kind: EvTCP, Off: 4, Num: 9}, at(end+3*ms, "f1", EvReset, "up", 4), at(end+3*ms, "f1", EvGone, "", 0))
 	}
-	// The client sends 5 bytes with its CONNECT, and the upstream agrees later than T.
 	const late = 2 * LimitT
 	early := func(evs ...Event) *Record {
 		r := upstreamAt(late-4*ms, append([]Event{reply(late-3*ms, "f1", "200"), at(late-ms, "f1", EvArr, "up", 5)}, evs...)...)
@@ -139,8 +132,6 @@ func TestLimitsOfTheRules(t *testing.T) {
 	}
 }
 
-// The upstream answers the first CONNECT with a 407 and resets that connection. The
-// second one goes over f2. The end of f1 says nothing about it, and that of f2 does.
 func TestOnlyTheAnsweringConnectionCounts(t *testing.T) {
 	const own = "Proxy-Status: spnego-proxy; received-status=403"
 	second := func(evs ...Event) *Record {
@@ -190,7 +181,6 @@ func TestOnlyTheAnsweringConnectionCounts(t *testing.T) {
 	}
 }
 
-// F starts with an abort of the tunnel, and not with that of the connection of a 407.
 func TestAbortBeforeTheTunnelStartsNoClock(t *testing.T) {
 	for _, c := range []struct {
 		conn string
@@ -208,7 +198,6 @@ func TestAbortBeforeTheTunnelStartsNoClock(t *testing.T) {
 	}
 }
 
-// A target is compared as an authority: the host without case, the port as a number.
 func TestTheProxyMayWriteTheTargetInItsOwnWay(t *testing.T) {
 	for _, c := range []struct {
 		line string
@@ -241,7 +230,6 @@ func TestTheProxyMayWriteTheTargetInItsOwnWay(t *testing.T) {
 	}
 }
 
-// What a switch excuses in the limits is one thing, and not its neighbour.
 func TestSwitchesInTheLimits(t *testing.T) {
 	refusal := func(class string, fields ...string) *Record {
 		return upstream(reply(2*ms, "f1", class), at(2*ms, "f1", EvBodyEnd, "", 0), says(3*ms, 403, fields...),
@@ -321,9 +309,6 @@ func TestLookupMayTakeUntilC(t *testing.T) {
 	}
 }
 
-// Seed 9602, scenario 283, reduced to the sends around the disputed
-// byte, the kernel counters and the slow reader. The client resets
-// before reading byte 1507328. Nothing shows who had byte 2097152.
 func TestDeliveryToSlowClient(t *testing.T) {
 	const us = time.Microsecond
 	for _, tc := range []struct {
@@ -383,13 +368,10 @@ func TestDeliveryEvidence(t *testing.T) {
 			}
 		})
 	}
-	// A later sample of the input queue cannot restart the clock.
 	held := direct(sent, probed(4*ms, "up", 5, 4), took(1300*ms, "up", 5, "read"), late)
 	if got := newTimeline(held, 1600*ms).delivery("up"); got[0].Verdict != Rejected {
 		t.Errorf("later sample hid the hold: %+v", got)
 	}
-	// TUNNEL-14 waits until the reader sees the last byte. A byte
-	// counter neither starts that clock nor proves the FIN was sent.
 	r := direct(sent, read, passed, fin, late)
 	got := newTimeline(r, 1600*ms).delivery("up")
 	if len(got) != 2 || got[1].Rule != "TUNNEL-14" || got[1].At != late.T || got[1].Verdict != Waiting {

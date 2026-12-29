@@ -11,11 +11,11 @@ func TestOtherTicksSkipsOursAndKernelThreads(t *testing.T) {
 	procs := map[int]procStat{
 		1:  {0, 5},
 		2:  {0, 100},
-		20: {2, 100},  // kernel thread
-		50: {1, 7},    // someone else
-		60: {50, 100}, // us
-		61: {60, 100}, // our child
-		62: {61, 100}, // our grandchild
+		20: {2, 100},
+		50: {1, 7},
+		60: {50, 100},
+		61: {60, 100},
+		62: {61, 100},
 	}
 	if got := otherTicks(procs, 60); got != 12 {
 		t.Fatalf("otherTicks = %d, want 12", got)
@@ -60,8 +60,6 @@ func TestReclaimDisturbsARun(t *testing.T) {
 	}
 }
 
-// Apply known CPU deltas to one process snapshot. Unrelated changes in
-// load between two live samples used to count against the child.
 func TestOtherCoresSeesOnlyOutsiders(t *testing.T) {
 	procs := readProcs()
 	self := os.Getpid()
@@ -70,7 +68,6 @@ func TestOtherCoresSeesOnlyOutsiders(t *testing.T) {
 	}
 	start := otherCPUSample{ticks: otherTicks(procs, self), at: time.Now()}
 	end := otherCPUSample{at: start.at.Add(time.Second)}
-	// Negative IDs cannot collide with live processes.
 	procs[-1] = procStat{ppid: self, ticks: userHZ}
 	end.ticks = otherTicks(procs, self)
 	if got := otherCores(start, end); got != 0 {
@@ -105,7 +102,6 @@ func TestDisturbed(t *testing.T) {
 			t.Errorf("%s: not disturbed", name)
 		}
 	}
-	// These may be the proxy's own doing, so they are reported and count.
 	if calm := (&Row{OtherCPUCores: 0.9, TCPTimeouts: 3, ListenOverflows: 2}); calm.disturbed() {
 		t.Error("a retransmission alone discards the run")
 	}

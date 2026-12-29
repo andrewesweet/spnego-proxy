@@ -23,7 +23,6 @@ func init() {
 	register("selftest", runSelftest)
 }
 
-// handicapRate leaves room for the +60 % build on one vCPU.
 const handicapRate = 3000.0
 
 func runSelftest(args []string) int {
@@ -77,7 +76,6 @@ func runSelftest(args []string) int {
 		return 1
 	}
 
-	// Build the contestant once and the helpers once.
 	goContestant, err := env.LoadContestant("go")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "selftest:", err)
@@ -93,7 +91,6 @@ func runSelftest(args []string) int {
 		fmt.Fprintln(os.Stderr, "selftest:", err)
 		return 1
 	}
-	// The timed runs must never print the evidence from the preflight.
 	if goContestant.Env == nil {
 		goContestant.Env = make(map[string]string)
 	}
@@ -119,7 +116,6 @@ func runSelftest(args []string) int {
 	want := func(part string) bool { return *only == "" || *only == part }
 
 	if want("compare") {
-		// (a) A/A/A: the same Go binary under three names.
 		blocks := 10
 		fixedDur := 1500 * time.Millisecond
 		s4Bytes := int64(1 << 30)
@@ -185,7 +181,7 @@ func runSelftest(args []string) int {
 			for _, l := range limits {
 				limited += l.comparisons
 			}
-			wantResults := 3 * bench.ClaimCount("S1", "S1max", "S1wrk", "S2", "S4", "S5", "S8") // three pairs
+			wantResults := 3 * bench.ClaimCount("S1", "S1max", "S1wrk", "S2", "S4", "S5", "S8")
 			pass := sumAAA.Invalid == 0 && wins == 0 && nResults == wantResults && complete+limited == wantResults
 			discardN := 0
 			for _, row := range sumAAA.Rows {
@@ -207,7 +203,6 @@ func runSelftest(args []string) int {
 			emit("A/A/A", pass, "%s report=%s", detail, sumAAA.Report)
 		}
 
-		// (b) Known handicaps built from patches in lab/handicaps.
 		h25Bin := filepath.Join(binDir, "go-h25")
 		h60Bin := filepath.Join(binDir, "go-h60")
 		patch := filepath.Join(root, "lab", "handicaps", "cpu-burn.patch")
@@ -291,7 +286,6 @@ func runSelftest(args []string) int {
 	}
 
 	if want("headroom") {
-		// (c) Generator/upstream headroom at the highest capacity seen.
 		headDir := filepath.Join(baseDir, "headroom")
 		sumHead, err := bench.Run(ctx, bench.Options{
 			Contestants:      []bench.Contestant{goEntry},
@@ -328,14 +322,13 @@ func runSelftest(args []string) int {
 
 	}
 
-	// (d) Closed-loop S1 rate and p50 within 10 % of oha.
 	if want("oha") {
 		o, err := bench.CheckS1Oha(ctx, root, goEntry, loadgenBin, upstreamdBin, 1, 64, 2*time.Second)
 		if err != nil {
 			emit("oha", false, "error: %v", err)
 		} else {
 			pass := math.Abs(o.RateDiffPct) <= 10 && math.Abs(o.P50DiffPct) <= 10 &&
-				o.OhaErrors <= int64(64*o.Pairs) && // one request per connection is cut off at the end
+				o.OhaErrors <= int64(64*o.Pairs) &&
 				math.Abs(float64(o.OhaStatus200)/(o.OhaRPS*o.Duration*float64(o.Pairs))-1) < 0.10
 			emit("oha", pass, "req/s: gen=%.0f oha=%.0f (%+.1f%%); p50: gen=%.3fms oha=%.3fms (%+.1f%%); oha200=%d ohaErrors=%d",
 				o.GenRPS, o.OhaRPS, o.RateDiffPct, o.GenP50Ms, o.OhaP50Ms, o.P50DiffPct, o.OhaStatus200, o.OhaErrors)
@@ -350,18 +343,12 @@ func runSelftest(args []string) int {
 	return 1
 }
 
-// helperLimit is a metric that the lab left out because the generator or the
-// upstream was too busy. That is a limit of this machine and no fault of the
-// lab, but the metric is not measured either.
 type helperLimit struct {
 	metric      string
-	rows        int // that lack it
+	rows        int
 	comparisons int
 }
 
-// measuredMetrics counts the comparisons that have every block, and names the
-// incomplete ones where a busy helper explains each value that is missing. Both
-// contestants need a valid row in every block for that.
 func measuredMetrics(sum *bench.Summary, blocks int) (complete int, limits []helperLimit) {
 	if sum.Comparison == nil {
 		return 0, nil
@@ -460,7 +447,6 @@ func buildHandicap(ctx context.Context, root string, c env.Contestant, patchPath
 		return err
 	}
 	defer os.RemoveAll(scratch)
-	// Copy the tracked Go proxy tree from HEAD; never modify the checkout.
 	git := exec.CommandContext(ctx, "git", "-C", root, "archive", "HEAD")
 	tar := exec.CommandContext(ctx, "tar", "-x", "-C", scratch)
 	pipe, err := git.StdoutPipe()

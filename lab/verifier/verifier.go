@@ -1,5 +1,3 @@
-// Package verifier builds and runs the MIT GSSAPI token acceptor embedded in
-// this package. It is independent of contestant code and of gokrb5.
 package verifier
 
 import (
@@ -20,9 +18,6 @@ import (
 //go:embed csrc/verify.c
 var source []byte
 
-// Build compiles verify.c into a per-user cache directory and returns the
-// binary path. Concurrent callers in this and other processes are serialised
-// with a flock; a complete binary is published with rename.
 func Build() (string, error) {
 	sum := sha256.Sum256(source)
 	cache, err := os.UserCacheDir()
@@ -71,7 +66,6 @@ func Build() (string, error) {
 	return bin, nil
 }
 
-// Verify accepts b64 with the KDC's keytab and returns the client principal.
 func Verify(krb5Conf, keytab, b64 string) (string, error) {
 	bin, err := Build()
 	if err != nil {

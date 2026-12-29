@@ -20,15 +20,12 @@ func init() {
 	register("check", runCheck)
 }
 
-// toolchain pins one compiler for the whole comparison.
 type toolchain struct {
 	Name string `json:"name"`
 	Run  string `json:"run"`
-	Want string `json:"want"` // must appear in the output of Run
+	Want string `json:"want"`
 }
 
-// runCheck runs the gate that every change to a contestant passes. It is the
-// same command for each language, so that no thread works to a lower bar.
 func runCheck(args []string) int {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	name := fs.String("c", "", "contestant name from lab/contestants/<name>.json")
@@ -85,7 +82,6 @@ func runCheck(args []string) int {
 	return 0
 }
 
-// checkSteps insists on the three gates, so a contestant cannot skip one.
 func checkSteps(steps []env.Step) error {
 	have := map[string]bool{}
 	for _, s := range steps {

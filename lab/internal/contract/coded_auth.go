@@ -67,8 +67,6 @@ func startFreshKDC(ctx context.Context) (*env.KDC, error) {
 	return k, nil
 }
 
-// verifyNegotiateHeader checks one Proxy-Authorization value the same way
-// for every request that must carry a real SPNEGO token.
 func verifyNegotiateHeader(k *env.KDC, auth, where string) (string, error) {
 	if !strings.HasPrefix(auth, "Negotiate ") {
 		return "", fmt.Errorf("%s: Proxy-Authorization prefix: want `Negotiate `, got %q", where, auth)
@@ -307,7 +305,6 @@ func runPasswordFileHandling(ctx context.Context, cc *CaseContext) error {
 		}
 		return nil
 	}
-	// Accepted modes and trailing CR/LF forms must all actually log in.
 	accepted := []struct {
 		what    string
 		content string
@@ -325,7 +322,6 @@ func runPasswordFileHandling(ctx context.Context, cc *CaseContext) error {
 			return err
 		}
 	}
-	// Modes with any group or other bit are rejected at startup.
 	refusedModes := []os.FileMode{0o640, 0o644, 0o620, 0o604, 0o602, 0o660}
 	refuseDir, err := os.MkdirTemp("", "lab-pw-refuse-")
 	if err != nil {
@@ -347,7 +343,6 @@ func runPasswordFileHandling(ctx context.Context, cc *CaseContext) error {
 			return fmt.Errorf("mode %04o: want exit 1 with insecure permissions, got exit %d stderr %q", mode, code, errText)
 		}
 	}
-	// Missing file rejected.
 	code, _, errText, err := runBinary(ctx, cc.Bin, nil,
 		"-addr", "127.0.0.1:0", "-proxy", "127.0.0.1:1",
 		"-config", k.Krb5Conf, "-user", k.User, "-realm", k.Realm, "-password-file", "/nonexistent/pw")
@@ -357,7 +352,6 @@ func runPasswordFileHandling(ctx context.Context, cc *CaseContext) error {
 	if code != 1 || !strings.Contains(errText, "failed to open password file") {
 		return fmt.Errorf("missing file: want exit 1 with failed to open password file, got exit %d stderr %q", code, errText)
 	}
-	// Non-terminal stdin with no password-file rejected.
 	code, _, errText, err = runBinary(ctx, cc.Bin, nil,
 		"-addr", "127.0.0.1:0", "-proxy", "127.0.0.1:1",
 		"-config", k.Krb5Conf, "-user", k.User, "-realm", k.Realm)
@@ -367,8 +361,6 @@ func runPasswordFileHandling(ctx context.Context, cc *CaseContext) error {
 	if code != 1 || !strings.Contains(errText, "stdin is not a terminal") {
 		return fmt.Errorf("non-terminal stdin: want exit 1 with stdin is not a terminal, got exit %d stderr %q", code, errText)
 	}
-	// A file of 4096 bytes is the largest that is accepted. Needs a principal
-	// with that password.
 	const maxPasswordFileSize = 4096
 	longPassword := strings.Repeat("long-password-", maxPasswordFileSize/len("long-password-"))
 	longPassword += strings.Repeat("x", maxPasswordFileSize-len(longPassword))
@@ -422,7 +414,6 @@ func runLockoutAndCorrectedFile(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer p.Stop()
-	// First attempt reaches KDC and is rejected.
 	m, err := sendRequestAndRead(p.Addr, testGET)
 	if err != nil {
 		return err
@@ -434,7 +425,6 @@ func runLockoutAndCorrectedFile(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	// Three further attempts must be refused locally without AS traffic.
 	for i := 0; i < 3; i++ {
 		m, err := sendRequestAndRead(p.Addr, testGET)
 		if err != nil {
@@ -447,7 +437,6 @@ func runLockoutAndCorrectedFile(ctx context.Context, cc *CaseContext) error {
 	if err := silentKDC(ctx, relay, seen, "while the password is stopped"); err != nil {
 		return err
 	}
-	// Same effective password with trailing CRLF must not unlock.
 	if err := os.WriteFile(pw, []byte("wrong-password\r\n"), 0o600); err != nil {
 		return err
 	}
@@ -461,7 +450,6 @@ func runLockoutAndCorrectedFile(ctx context.Context, cc *CaseContext) error {
 	if err := silentKDC(ctx, relay, seen, "after the same password was written with CRLF"); err != nil {
 		return err
 	}
-	// Correct password clears the latch and logs in once.
 	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0o600); err != nil {
 		return err
 	}
@@ -534,7 +522,6 @@ func runCachedTicketReuse(ctx context.Context, cc *CaseContext) error {
 			return err
 		}
 	}
-	// Change KDC password while TGT is valid; no background login may occur.
 	if err := k.SetPassword("different-password"); err != nil {
 		return err
 	}
@@ -559,12 +546,9 @@ func runCachedTicketReuse(ctx context.Context, cc *CaseContext) error {
 	return silentKDC(ctx, relay, seen, "a request with the held ticket after the password was changed at the KDC")
 }
 
-// runCachedTicketRefresh checks the 5/6 lifetime refresh point: a request
-// before it reuses the TGT with no AS exchange, and one after it starts a login or renewal.
 func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
-	// MIT's GSS library tries to renew a ticket that has less than 30 s left
-	// when a credential is first used, and asks the KDC twice for nothing. The
-	// extra seconds keep a slow login clear of that limit.
+	// MIT's GSS library renews a ticket with less than 30 s left when a
+	// credential is first used, and asks the KDC twice.
 	const lifetime = 36 * time.Second
 	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{TicketLifetime: lifetime})
 	if err != nil {
@@ -598,10 +582,7 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 	if seen.tgs != 1 {
 		return fmt.Errorf("first request: %d TGS requests, want 1", seen.tgs)
 	}
-	// Before the 5/6 refresh point: no new AS exchange. Sample close to the
-	// deadline so a proxy that refreshes early (for example at half the
-	// lifetime) is caught. Kerberos times have one-second granularity, so
-	// 27 s after the first login is safely before the 30 s refresh point.
+	// Kerberos times have one-second granularity.
 	if err := sleepCtx(ctx, time.Until(tStart.Add(27*time.Second))); err != nil {
 		return err
 	}
@@ -617,9 +598,6 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 	}
 	newTGTs := func() int { return relay.ASGranted() + relay.RenewGranted() }
 	before, asked := newTGTs(), askedTGT(relay)
-	// After 5/6 of the ticket lifetime, but while the TGT is still valid.
-	// Aim at the middle of the window between the latest refresh point and
-	// the earliest possible expiry so scheduling jitter cannot cross either.
 	latestRefresh := tResp.Add(lifetime * 5 / 6)
 	earliestExpiry := tStart.Add(lifetime - time.Second)
 	window := earliestExpiry.Sub(latestRefresh)
@@ -638,8 +616,6 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 	if m.StatusCode != 200 {
 		return fmt.Errorf("after refresh: status want 200, got %d body=%q", m.StatusCode, string(m.Body))
 	}
-	// The refresh runs beside the traffic, and it is a login or a renewal of
-	// the TGT (BREAKER-6 (e), (f)).
 	if err := newTicketGranted(ctx, relay, due, 2*time.Second, "a request after 5/6 of the lifetime of the TGT",
 		func() bool { return askedTGT(relay) > asked }, func() bool { return newTGTs() > before }); err != nil {
 		return fmt.Errorf("%w; KDC log: %s", err, k.LogTail(10))
@@ -673,8 +649,6 @@ func runBreakerOpen(ctx context.Context, cc *CaseContext) error {
 	defer p.Stop()
 	var seen kdcCount
 	var opened time.Time
-	// Use a distinct wrong password for each attempt so the rejection latch
-	// (FEAT-AUTH-6) does not stop the breaker from seeing three inner failures.
 	for i := 0; i < 3; i++ {
 		if i > 0 {
 			if err := os.WriteFile(pw, []byte(fmt.Sprintf("wrong-password-%d\n", i+1)), 0o600); err != nil {
@@ -693,11 +667,9 @@ func runBreakerOpen(ctx context.Context, cc *CaseContext) error {
 			return err
 		}
 	}
-	// A different value leaves row 1 of BREAKER-13.
 	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0600); err != nil {
 		return err
 	}
-	// Fourth request while open must not reach KDC and must carry breaker body.
 	m, err := sendRequestAndRead(p.Addr, testGET)
 	if err != nil {
 		return err
@@ -747,7 +719,6 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	time.Sleep(2300 * time.Millisecond)
-	// Successful probe closes the circuit.
 	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0o600); err != nil {
 		return err
 	}
@@ -761,7 +732,6 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 	if seen, err = oneLogin(relay, seen, "probe success"); err != nil {
 		return err
 	}
-	// Next request uses cached ticket, no further login.
 	if m, err := sendRequestAndRead(p.Addr, testGET); err != nil || m.StatusCode != 200 {
 		return fmt.Errorf("after probe close: err=%v m=%v", err, m)
 	}
@@ -769,7 +739,6 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 
-	// Failing probe reopens the breaker for another timeout.
 	k2, relay2, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
 		return err
@@ -797,7 +766,6 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 	}
 	seen = countKDC(relay2)
 	time.Sleep(2300 * time.Millisecond)
-	// Distinct wrong password bypasses the rejection latch for the probe.
 	if err := os.WriteFile(pw2, []byte("wrong-password-2\n"), 0o600); err != nil {
 		return err
 	}
@@ -821,9 +789,6 @@ func runBreakerProbe(ctx context.Context, cc *CaseContext) error {
 	return silentKDC(ctx, relay2, seen, "a request after the failing probe")
 }
 
-// runBreakerProbeSuccessConcurrent checks the ruled half-open policy: callers
-// arriving while the probe runs wait for it, and when the probe succeeds every
-// caller succeeds with the single probe login shared between them.
 func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) error {
 	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
@@ -847,8 +812,6 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 	defer p.Stop()
 	var seen kdcCount
 	var opened time.Time
-	// Distinct wrong passwords keep the rejection latch from hiding failures
-	// from the breaker, as in the other breaker cases.
 	for i := 0; i < 3; i++ {
 		if i > 0 {
 			if err := os.WriteFile(pw, []byte(fmt.Sprintf("wrong-password-%d\n", i+1)), 0o600); err != nil {
@@ -867,11 +830,9 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 			return err
 		}
 	}
-	// A different value leaves row 1 of BREAKER-13.
 	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0600); err != nil {
 		return err
 	}
-	// Confirm the breaker is open before waiting for the timeout.
 	m, err := sendRequestAndRead(p.Addr, testGET)
 	if err != nil {
 		return err
@@ -882,15 +843,12 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 	if err := silentKDC(ctx, relay, seen, "a request while the breaker is open"); err != nil {
 		return err
 	}
-	// Wait past -cb-timeout with ample slack, then restore working credentials.
 	if err := sleepCtx(ctx, 2300*time.Millisecond); err != nil {
 		return err
 	}
 	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0o600); err != nil {
 		return err
 	}
-	// Pre-dial five separate connections and release all requests together so
-	// they reach the half-open probe concurrently.
 	const n = 5
 	conns := make([]net.Conn, n)
 	defer func() {
@@ -942,7 +900,6 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 			return fmt.Errorf("client %d: want 200 OK, got %d %q", i+1, statuses[i], bodies[i])
 		}
 	}
-	// Nothing reached the upstream before the probe.
 	reqs := up.Requests()
 	if len(reqs) != n {
 		return fmt.Errorf("concurrent half-open recovery: upstream got %d requests, want %d", len(reqs), n)
@@ -957,8 +914,6 @@ func runBreakerProbeSuccessConcurrent(ctx context.Context, cc *CaseContext) erro
 	return err
 }
 
-// runBreakerProbeConcurrent releases many clients at once when the breaker is
-// ready to probe. Exactly one may try to log in; the rest see it open.
 func runBreakerProbeConcurrent(ctx context.Context, cc *CaseContext) error {
 	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
@@ -987,7 +942,6 @@ func runBreakerProbeConcurrent(ctx context.Context, cc *CaseContext) error {
 	}
 	time.Sleep(2300 * time.Millisecond)
 	seen := countKDC(relay)
-	// A new wrong password gets past the rejected-password latch.
 	if err := os.WriteFile(pw, []byte("wrong-password-2\n"), 0o600); err != nil {
 		return err
 	}
@@ -1065,7 +1019,6 @@ func runBreakerBurst(ctx context.Context, cc *CaseContext) error {
 }
 
 func runBreakerBoundary(ctx context.Context, cc *CaseContext) error {
-	// Boundary values accepted: start a proxy with min/max threshold and tiny timeout.
 	k, err := startFreshKDC(ctx)
 	if err != nil {
 		return err
@@ -1114,8 +1067,6 @@ func runAuthNonPreauthRetried(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer p.Stop()
-	// Make the password file unreadable by renaming it: this is a credential
-	// failure that is not KDC_ERR_PREAUTH_FAILED, so it must not latch.
 	gone := pw + ".gone"
 	if err := os.Rename(pw, gone); err != nil {
 		return err
@@ -1130,7 +1081,6 @@ func runAuthNonPreauthRetried(ctx context.Context, cc *CaseContext) error {
 	if err := silentKDC(ctx, relay, kdcCount{}, "a request without a password file"); err != nil {
 		return err
 	}
-	// Restore the correct password file: the next request must retry and succeed.
 	if err := os.Rename(gone, pw); err != nil {
 		return err
 	}

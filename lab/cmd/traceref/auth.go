@@ -19,53 +19,45 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/krb"
 )
 
-// This file keeps the breaker rules of lab/spec/rules/breaker.md in password
-// mode. It has a small Kerberos client of its own, for the lab profiles and one
-// encryption type.
-
 const limitL = 30 * time.Second
 
-// ticket is a TGT or a service ticket.
 type ticket struct {
 	der, key   []byte
 	start, end time.Time
 	renewable  bool
 
-	renewed bool // presented for renewal
-	served  bool // the KDC has granted a service ticket for it
-	doubted bool // error 31 or 44, and no login since
-	early   bool // it is used only until it is old
+	renewed bool
+	served  bool
+	doubted bool // KDC error 31 or 44, and no login since
+	early   bool
 }
 
 func (t *ticket) usable() bool {
 	return t != nil && time.Now().Before(t.end) && !(t.early && t.old())
 }
 
-// old reports whether 5/6 of the lifetime have passed.
 func (t *ticket) old() bool { return !time.Now().Before(t.end.Add(-t.end.Sub(t.start) / 6)) }
 
 func (t *ticket) due() bool { return !t.usable() || t.old() }
 
-// attempt is one effort to get a service ticket.
 type attempt struct {
 	refusal refusal
 	named   bool
 	over    chan struct{}
 	ok      bool
 	refresh bool
-	value   string // of the password, as it was read last
+	value   string
 	sent    bool
-	mine    int // proofs that count
+	mine    int
 	due     bool
-	mark    int // 1 the KDC has rejected the value, -1 it has accepted it
+	mark    int
 	ends    time.Time
-	silent  bool          // the KDC has given no answer, which ends the attempt but in the variant old-tgt
-	nobody  chan struct{} // closed when a request leaves, for the cancellation faults
+	silent  bool
+	nobody  chan struct{}
 	left    sync.Once
-	why     string // what the refusal of its requests says
+	why     string
 }
 
-// auth is the state of BREAKER.
 type auth struct {
 	emptyService                           bool
 	fault, variant, file, user, realm, spn string
@@ -73,7 +65,7 @@ type auth struct {
 	serviceRealm                           string
 	skew                                   time.Duration
 
-	goOn bool // the variant old-tgt
+	goOn bool
 
 	n, m     int
 	c, z     time.Duration
@@ -85,16 +77,16 @@ type auth struct {
 	service  *ticket
 	marked   string
 	count    int
-	open     time.Time // the breaker is closed from here on
-	resume   time.Time // C after the last refresh
+	open     time.Time
+	resume   time.Time
 	proofs   int
-	free     time.Time // when the proofs are forgotten
-	last     time.Time // of the last authenticator
-	seen     string    // the value of the last proof, for edit-clears
-	first    []byte    // the first token, for same-authenticator
+	free     time.Time
+	last     time.Time
+	seen     string
+	first    []byte
 	watching bool
 	log      *slog.Logger
-	warned   bool // the log says that the password is marked
+	warned   bool
 }
 
 var (
@@ -118,8 +110,6 @@ func (a *auth) configure(path string) error {
 	return nil
 }
 
-// profile reads the small subset used in disposable lab configurations.
-// In particular, the reference implements only the AES256 type it requests.
 func (a *auth) profile(conf string) error {
 	a.kdcs = make(map[string][]string)
 	domains := make(map[string]string)
@@ -186,7 +176,6 @@ func (a *auth) profile(conf string) error {
 	return nil
 }
 
-// password reads the value, which is empty if it is missing.
 func (a *auth) password() string {
 	if a.fault != "fifo-block" && a.fault != "fifo-stop" {
 		if info, err := os.Stat(a.file); err != nil || !info.Mode().IsRegular() {
@@ -215,17 +204,14 @@ func (a *auth) barred(value string) bool {
 	return value == "" || value == a.marked
 }
 
-// credential is what a request gets: a token, and the ticket that it is from.
 type credential struct {
 	refusal refusal
 	token   []byte
 	from    *ticket
-	was     bool // the request was in an attempt
+	was     bool
 	why     string
 }
 
-// get serves a request that has arrived (BREAKER-1 and 10). ok is false if it is
-// refused or if halt was closed.
 func (a *auth) get(halt <-chan struct{}) (c credential, ok bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -243,7 +229,6 @@ func (a *auth) get(halt <-chan struct{}) (c credential, ok bool) {
 	return a.judge(halt)
 }
 
-// mayRefresh reports whether a refresh is allowed now and could replace something.
 func (a *auth) mayRefresh() bool {
 	return a.now == nil && !time.Now().Before(a.open) && (!time.Now().Before(a.resume) || a.fault == "refresh-each") &&
 		(a.fault == "empty-refresh" || a.canLogin() || a.tgt.usable() && a.tgt.renewable && !a.tgt.renewed)
@@ -251,7 +236,6 @@ func (a *auth) mayRefresh() bool {
 
 func (a *auth) canLogin() bool { return !a.barred(a.password()) && !a.spent() }
 
-// judge is the table of BREAKER-1. The lock is held.
 func (a *auth) judge(halt <-chan struct{}) (credential, bool) {
 	for {
 		if a.now == nil {
@@ -284,8 +268,6 @@ func (a *auth) judge(halt <-chan struct{}) (credential, bool) {
 	}
 }
 
-// wait joins the running attempt and stays until its end. The lock is held
-// before and after.
 func (a *auth) wait(halt <-chan struct{}) (ok, left bool) {
 	at := a.now
 	a.mu.Unlock()
@@ -301,7 +283,6 @@ func (a *auth) wait(halt <-chan struct{}) (ok, left bool) {
 	}
 }
 
-// again serves a CONNECT that has met its first 407 (BREAKER-16).
 func (a *auth) again(had credential, halt <-chan struct{}) (credential, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -326,13 +307,11 @@ func (a *auth) again(had credential, halt <-chan struct{}) (credential, bool) {
 	return credential{token: a.token(), from: a.service, was: true}, true
 }
 
-// replaceable is case 4 of BREAKER-16, for the ticket that is held.
 func (a *auth) replaceable() bool {
 	return a.now == nil && !time.Now().Before(a.open) && (!time.Now().Before(a.resume) || a.fault == "refresh-each") &&
 		(a.tgt.usable() || a.canLogin()) && a.fault != "no-refresh"
 }
 
-// denied notes a 407 to a request that is no CONNECT. Nobody waits for the refresh.
 func (a *auth) denied(had credential) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -341,7 +320,6 @@ func (a *auth) denied(had credential) {
 	}
 }
 
-// watch is the fault of a proxy that replaces its TGT when nobody asks.
 func (a *auth) watch() {
 	for {
 		time.Sleep(50 * time.Millisecond)
@@ -353,7 +331,6 @@ func (a *auth) watch() {
 	}
 }
 
-// start admits an attempt. The lock is held.
 func (a *auth) start(refresh bool) {
 	a.now = &attempt{over: make(chan struct{}), refresh: refresh, value: a.password(), due: a.tgt.due(),
 		ends: time.Now().Add(limitL), nobody: make(chan struct{}), why: "credential"}
@@ -364,7 +341,6 @@ func (a *auth) start(refresh bool) {
 	go a.run(a.now)
 }
 
-// errors of the KDC that BREAKER-7 names.
 const (
 	errRejected = 24
 	errPreauth  = 25
@@ -432,7 +408,6 @@ func (a *auth) failed() {
 	}
 }
 
-// seek is the attempt itself: a TGT that is not due, and then the service ticket.
 func (a *auth) seek(at *attempt) *ticket {
 	if at.due {
 		if a.fault == "refresh-as-only" && at.refresh {
@@ -444,7 +419,7 @@ func (a *auth) seek(at *attempt) *ticket {
 			switch code := a.renew(at); {
 			case code == 0:
 				fresh = true
-			case code < 0 && !(a.goOn && at.silent) || retires(code) && !a.tgt.served: // no answer, or BREAKER-7 (b)
+			case code < 0 && !(a.goOn && at.silent) || retires(code) && !a.tgt.served:
 				a.forget(code)
 				return nil
 			default:
@@ -463,7 +438,7 @@ func (a *auth) seek(at *attempt) *ticket {
 			return nil
 		}
 		if a.tgt.doubted {
-			if a.login(at); at.silent && !a.goOn { // if it is barred or declined, the old one may be sent again
+			if a.login(at); at.silent && !a.goOn {
 				return nil
 			}
 		}
@@ -487,7 +462,6 @@ func (a *auth) seek(at *attempt) *ticket {
 
 func retires(code int64) bool { return code == 20 || code == 31 || code == 32 || code == 44 }
 
-// forget is BREAKER-7: what an error says about the TGT.
 func (a *auth) forget(code int64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -501,7 +475,6 @@ func (a *auth) forget(code int64) {
 	}
 }
 
-// login asks for a TGT with the password (BREAKER-4, 5 and 15).
 func (a *auth) login(at *attempt) bool {
 	ok := a.prove(at)
 	if !ok && at.silent && at.mine > 0 {
@@ -528,7 +501,7 @@ func (a *auth) prove(at *attempt) bool {
 	if stop {
 		if a.fault == "ask-missing" && at.value == "" {
 			a.askBare(at)
-			at.sent = false // it does not count, so that only the request is wrong
+			at.sent = false
 		}
 		return false
 	}
@@ -592,7 +565,6 @@ func (a *auth) renew(at *attempt) int64 {
 	return code
 }
 
-// serve asks for the service ticket.
 func (a *auth) serve(at *attempt) (*ticket, int64) {
 	if a.emptyService {
 		switch a.fault {
@@ -637,7 +609,7 @@ func (a *auth) serve(at *attempt) (*ticket, int64) {
 	return service, code
 }
 
-// The messages of RFC 4120 §5.
+// RFC 4120 §5.
 
 func text(s string) []byte { return krb.Put(0x1b, []byte(s)) }
 
@@ -653,7 +625,6 @@ func name(kind int64, parts ...string) []byte {
 	return krb.Put(0x30, krb.Put(0xa0, krb.PutInt(kind)), krb.Put(0xa1, krb.Put(0x30, list)))
 }
 
-// body is KDC-REQ-BODY. Every ticket is asked for as renewable.
 func (a *auth) body(options uint32, server []string) ([]byte, int64) {
 	const renewable = 1 << 23
 	nonce := rand.Int64N(1 << 30)
@@ -684,7 +655,6 @@ func message(tag byte, pre, body []byte) []byte {
 	return krb.Put(tag, krb.Put(0x30, krb.Put(0xa1, krb.PutInt(5)), krb.Put(0xa2, krb.PutInt(int64(tag&0x1f))), pre, krb.Put(0xa4, body)))
 }
 
-// present makes the AP-REQ of a TGS request.
 func (a *auth) present(t *ticket, body []byte) []byte {
 	sum := krb.Put(0x30, krb.Put(0xa0, krb.PutInt(16)), krb.Put(0xa1, krb.Put(0x04, krb.Checksum(t.key, body, krb.UsageTGSChecksum))))
 	return a.apReq(t, sum, krb.UsageTGSAuth, time.Now())
@@ -698,8 +668,6 @@ func (a *auth) apReq(t *ticket, sum []byte, usage uint32, now time.Time) []byte 
 		krb.Put(0xa2, krb.Put(0x03, make([]byte, 5))), krb.Put(0xa3, t.der), krb.Put(0xa4, krb.Seal(t.key, plain, usage))))
 }
 
-// token makes a new SPNEGO token from the held service ticket (BREAKER-11). The
-// lock is held.
 func (a *auth) token() []byte {
 	now := time.Now().Truncate(time.Microsecond)
 	if !now.After(a.last) {
@@ -725,8 +693,6 @@ func (a *auth) token() []byte {
 	return a.first
 }
 
-// ask sends one message to the KDC and reads its answer. The code is that of an
-// error, or -1 without an answer that can be used.
 func (a *auth) ask(at *attempt, msg []byte, want byte, key []byte, usage uint32, nonce int64) (*ticket, int64) {
 	return a.askRealm(a.realm, at, msg, want, key, usage, nonce)
 }
@@ -748,7 +714,6 @@ func (a *auth) askRealm(realm string, at *attempt, msg []byte, want byte, key []
 	}
 }
 
-// countCopy counts one more sending of the proof, if BREAKER-15 allows it.
 func (a *auth) countCopy(at *attempt) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -790,7 +755,7 @@ func (a *auth) askOnce(realm string, at *attempt, msg []byte, want byte, key []b
 		}
 		return t, code
 	}
-	at.silent, at.sent = true, a.fault != "unreached" // BREAKER-8 counts it like a KDC that says nothing
+	at.silent, at.sent = true, a.fault != "unreached"
 	return nil, -1
 }
 

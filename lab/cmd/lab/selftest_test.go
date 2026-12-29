@@ -7,8 +7,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/stats"
 )
 
-// A value that a busy helper explains is a limit. A value that is simply gone
-// remains a fault of the lab.
 func TestMeasuredMetrics(t *testing.T) {
 	busy := map[string]float64{"cpu_sec_per_gib": 1, "helper_limited": 1}
 	for _, c := range []struct {

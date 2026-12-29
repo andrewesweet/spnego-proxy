@@ -16,7 +16,7 @@ func TestJudgeRepeatsWhatIsNotMeasured(t *testing.T) {
 	fault := errors.New("the proxy is wrong")
 	for _, tc := range []struct {
 		name    string
-		results []error // of each run; the last one repeats
+		results []error
 		verdict string
 		tries   int
 	}{
@@ -44,12 +44,11 @@ func TestJudgeRepeatsWhatIsNotMeasured(t *testing.T) {
 	}
 }
 
-// TestFailureOnSlowMachine: one failure in a run with a stall is not enough.
 func TestFailureOnSlowMachine(t *testing.T) {
 	fault, void := errors.New("late"), notMeasured("no stimulus")
 	for _, tc := range []struct {
 		name    string
-		results []error // of runs in which the lab stood still for a moment
+		results []error
 		verdict string
 		tries   int
 	}{
@@ -77,8 +76,6 @@ func TestFailureOnSlowMachine(t *testing.T) {
 	}
 }
 
-// A stall cannot explain a proxy refusing a valid login with 403. Two clean reruns
-// must not hide an intermittent error that was already on the wire.
 func TestRefusalDuringStall(t *testing.T) {
 	m := &Message{StatusCode: 403}
 	failure := (&CaseContext{}).breakerRefusal(m, nil, 0, "client that stays", 0)
@@ -95,8 +92,6 @@ func TestRefusalDuringStall(t *testing.T) {
 	}
 }
 
-// These older cases once contradicted their coded counterparts. Exercise
-// both kinds of case whenever the reference or the rules change.
 func TestRefereeChallengeAndHalfClose(t *testing.T) {
 	table, err := LoadRefereeTable()
 	if err != nil {
@@ -119,8 +114,6 @@ func TestRefereeChallengeAndHalfClose(t *testing.T) {
 	}
 }
 
-// TestRefereeTable compares contract/referee.json with the faults and variants
-// that the reference proxy has.
 func TestRefereeTable(t *testing.T) {
 	table, err := LoadRefereeTable()
 	if err != nil {

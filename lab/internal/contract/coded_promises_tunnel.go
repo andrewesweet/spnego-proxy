@@ -23,20 +23,11 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// This file holds the black-box contract cases for the tunnel promises
-// adopted in lab/spec/rules/tunnel.md (TUNNEL-4, 6, 7, 9, 15, 16, 17, 19
-// and 20). Each case accepts the Freedom and Undecided clauses of its rule
-// and uses a 1 s tolerance for measured times.
-
 const (
 	ptF      = 5 * time.Second
 	ptTol    = time.Second
 	ptTunnel = "tunnel closed"
 )
-
-// ---------------------------------------------------------------------------
-// Shared helpers (kept in this file so the breaker promise cases can live
-// beside it without sharing symbols).
 
 type ptConn struct {
 	srv      *ptServer
@@ -76,8 +67,8 @@ type ptServer struct {
 	mu        sync.Mutex
 	conns     map[*ptConn]struct{}
 	accepted  int
-	errs      []string // about the proxy
-	voids     []string // about the script
+	errs      []string
+	voids     []string
 }
 
 func ptStartServer(tlsConf *tls.Config, handler func(*ptConn)) (*ptServer, error) {
@@ -106,7 +97,7 @@ func ptStartServer(tlsConf *tls.Config, handler func(*ptConn)) (*ptServer, error
 			pc := &ptConn{srv: s, raw: tc, conn: tc, accepted: time.Now()}
 			s.mu.Lock()
 			select {
-			case <-s.closed: // Close has swept the connections already
+			case <-s.closed:
 				s.mu.Unlock()
 				_ = tc.Close()
 				return
@@ -153,15 +144,12 @@ func (s *ptServer) AddErr(format string, args ...any) {
 	s.mu.Unlock()
 }
 
-// AddVoid records a failure of the script itself, which says nothing about the
-// proxy.
 func (s *ptServer) AddVoid(format string, args ...any) {
 	s.mu.Lock()
 	s.voids = append(s.voids, fmt.Sprintf(format, args...))
 	s.mu.Unlock()
 }
 
-// verdict is the error of what the script saw.
 func (s *ptServer) verdict() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -201,8 +189,6 @@ func (s *ptServer) Close() {
 	}
 }
 
-// ptReadStream reads a connection continuously, as a side that reads all the
-// time does.
 type ptReadStream struct {
 	mu   sync.Mutex
 	data []byte
@@ -307,8 +293,6 @@ func ptSplitTarget(raw string) (string, int, bool) {
 	return strings.ToLower(host), port, true
 }
 
-// ptSameTarget compares CONNECT targets as TUNNEL-4 Freedom requires: the
-// host without case and the port as a number (leading zeros free).
 func ptSameTarget(got, want string) bool {
 	gh, gp, gok := ptSplitTarget(got)
 	wh, wp, wok := ptSplitTarget(want)
@@ -410,8 +394,6 @@ func ptReadClosedFinal(conn net.Conn, timeout time.Duration) (rawHTTPResponse, [
 	return final, raw, err
 }
 
-// ptReadRefusal reads a refusal and the end of the connection behind it, and
-// returns when its header section was complete.
 func ptReadRefusal(conn net.Conn, timeout time.Duration) (rawHTTPResponse, time.Time, error) {
 	rc := &recordConn{Conn: conn}
 	_, _, at, err := ptReadFinalHead(rc, timeout)
@@ -478,10 +460,6 @@ func ptNewTLS13Server(fx *tlsFixtures) *tls.Config {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// FEAT-RULE-40 / TUNNEL-15 (T1): an abort of an open tunnel ends the living
-// side with a reset after an attempt to deliver what was held.
-
 func runPtRuleTunnel15(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -492,8 +470,6 @@ func runPtRuleTunnel15(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	// Direct mode is one of the links here. FEAT-RULE-6 accepts a FIN there,
-	// because it judges older versions of the proxy on the rest.
 	runs := map[string]func() error{}
 	for _, link := range []string{"plain", "tls13", "direct"} {
 		for _, dir := range []string{"far-aborts", "client-aborts"} {
@@ -508,7 +484,6 @@ func runPtRuleTunnel15(ctx context.Context, cc *CaseContext) error {
 	return together(runs)
 }
 
-// together runs parts of a case that share nothing, and joins their errors.
 func together(runs map[string]func() error) error {
 	names := slices.Sorted(maps.Keys(runs))
 	errs := make([]error, len(names))
@@ -613,9 +588,6 @@ func ptTunnel15Sub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixt
 	}
 	defer p.Stop()
 	conn, err := ptDialProxy(ctx, p.Addr)
-	// A reset during dial precedes the CONNECT and says nothing about
-	// the scripted abort. Retry the handshake once. Never replay a request
-	// or ignore a proxy that keeps rejecting connections.
 	if ptIsReset(err) {
 		conn, err = ptDialProxy(ctx, p.Addr)
 	}
@@ -667,7 +639,6 @@ func ptTunnel15Sub(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixt
 		}
 		return nil
 	}
-	// Client aborts: far side reads all the time.
 	if _, err := conn.Write(payload); err != nil {
 		return notMeasured("write client payload: %v", err)
 	}
@@ -783,8 +754,6 @@ func ptTunnel15NormalEndSub(ctx context.Context, cc *CaseContext, k *env.KDC, fx
 		return fmt.Errorf("before the cut the client must read the payload %s and an ordinary end; got %s with %v",
 			rawSnippet(payload, 128), rawSnippet(data, 128), rerr)
 	}
-	// The peer's normal end was passed on before the cut. Undecided lets the
-	// living program show the reset as a later error, a wire RST, or nothing.
 	close(trigger)
 	time.Sleep(300 * time.Millisecond)
 	_ = conn.SetDeadline(time.Now().Add(700 * time.Millisecond))
@@ -797,11 +766,6 @@ func ptTunnel15NormalEndSub(ctx context.Context, cc *CaseContext, k *env.KDC, fx
 	}
 	return nil
 }
-
-// ---------------------------------------------------------------------------
-// FEAT-RULE-41 / TUNNEL-16 (T1): T ends an open tunnel with a reset, a side
-// that takes nothing is reset by T + 5 s, and bytes that found no room at T
-// are never delivered later.
 
 func ptTunnel16Env(ctx context.Context, cc *CaseContext, run func(*env.KDC, *tlsFixtures) error) error {
 	k, err := startFreshKDC(ctx)
@@ -1157,12 +1121,6 @@ func ptTunnel16ProgressSub(ctx context.Context, cc *CaseContext, k *env.KDC, dir
 	return nil
 }
 
-// ---------------------------------------------------------------------------
-// FEAT-RULE-42 / TUNNEL-17 (T1, T4): D resets open tunnels and ends the
-// process; D = 0 ends it at the signal (a negative D is a startup error by
-// FEAT-CLI-7); an admitted CONNECT before SIGTERM that gets its 200 afterwards
-// opens and works until D.
-
 func runPtRuleTunnel17(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -1261,8 +1219,6 @@ func ptTunnel17DrainSub(ctx context.Context, cc *CaseContext, k *env.KDC, dVal s
 		return errors.New("upstream did not receive the CONNECT")
 	}
 	if admittedBefore {
-		// The signal comes before the upstream's 200; the admitted request
-		// must still get its 200 afterwards and work until D.
 		if err := p.Signal(syscall.SIGTERM); err != nil {
 			return fmt.Errorf("signal: %w", err)
 		}
@@ -1293,7 +1249,6 @@ func ptTunnel17DrainSub(ctx context.Context, cc *CaseContext, k *env.KDC, dVal s
 		if string(echo) != "WORKING-DURING-DRAIN" {
 			return fmt.Errorf("admitted tunnel echo %q, want %q", string(echo), "WORKING-DURING-DRAIN")
 		}
-		// Now wait for the reset at D.
 		_ = conn.SetReadDeadline(time.Now().Add(D + ptTol + 2*time.Second))
 		cErr := waitOneReadErr(br)
 		clientEnd := time.Now()
@@ -1371,8 +1326,6 @@ func ptTunnel17DrainSub(ctx context.Context, cc *CaseContext, k *env.KDC, dVal s
 		return fmt.Errorf("signal: %w", err)
 	}
 	if D > 0 {
-		// The signal itself must not end an open tunnel: it still works
-		// before D.
 		time.Sleep(500 * time.Millisecond)
 		if _, err := io.WriteString(conn, "DURING-DRAIN"); err != nil {
 			return fmt.Errorf("write during drain before D: %w", err)
@@ -1463,10 +1416,6 @@ func ptTunnel17AdmittedConnect(ctx context.Context, cc *CaseContext, k *env.KDC)
 	return ptTunnel17DrainSub(ctx, cc, k, "3s", 3*time.Second, true)
 }
 
-// ---------------------------------------------------------------------------
-// FEAT-RULE-43 / TUNNEL-6 (T2): -tunnel-setup-timeout bounds the whole
-// set-up from admission to outcome.
-
 func runPtRuleTunnel6Setup(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -1477,7 +1426,7 @@ func runPtRuleTunnel6Setup(ctx context.Context, cc *CaseContext) error {
 		"interim-103s-forever": func() error { return ptTunnel6InterimSub(ctx, cc, k) },
 		"after-first-407":      func() error { return ptTunnel6After407Sub(ctx, cc, k) },
 		"while-waiting-for-KDC": func() error {
-			frozen, err := startFreshKDC(ctx) // it stands still in between
+			frozen, err := startFreshKDC(ctx)
 			if err != nil {
 				return err
 			}
@@ -1492,8 +1441,6 @@ func runPtRuleTunnel6Setup(ctx context.Context, cc *CaseContext) error {
 	})
 }
 
-// ptTunnel6IdleSub sends its CONNECT when more than S has passed since the
-// client connected. S starts at the admission.
 func ptTunnel6IdleSub(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 	const S = 2 * time.Second
 	rig, err := newTunnelRig()
@@ -1519,8 +1466,6 @@ func ptTunnel6IdleSub(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 	return rig.srv.verdict()
 }
 
-// ptTunnel6DialSub has an upstream proxy that never completes the handshake of
-// TCP. C ends the attempt.
 func ptTunnel6DialSub(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 	const C = time.Second
 	silent, err := startConnectTimeoutAddr()
@@ -1901,7 +1846,6 @@ func ptTunnel6QueueSub(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 			if ptSameTarget(req.Target, "first.example:443") {
 				firstReq <- struct{}{}
 				_, _ = io.WriteString(pc.conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
-				// Keep the first tunnel open until reset.
 				_, _ = io.Copy(io.Discard, br)
 				return
 			}
@@ -1946,8 +1890,6 @@ func ptTunnel6QueueSub(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 	if err := ptWriteConnect(second, "second.example:443"); err != nil {
 		return fmt.Errorf("write second CONNECT: %w", err)
 	}
-	// S=1s must not run while the client waits for the max-conns place.
-	// Hold past S but release before W-1s (2s) so no 503 is due yet.
 	_ = second.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
 	br2 := bufio.NewReader(second)
 	var early []byte
@@ -1990,10 +1932,6 @@ func ptTunnel6QueueSub(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 	return nil
 }
 
-// ---------------------------------------------------------------------------
-// FEAT-RULE-44 / TUNNEL-19 (T3): -max-conns counts half-closed tunnels and a
-// further CONNECT reaches nobody until a place is free.
-
 func runPtRuleTunnel19(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -2023,8 +1961,6 @@ func runPtRuleTunnel19(ctx context.Context, cc *CaseContext) error {
 			return
 		}
 		if ptSameTarget(req.Target, "b.example:443") {
-			// A half-closed tunnel: read until the client's FIN passes on,
-			// then send a reverse marker; keep the connection open.
 			stream := ptStartStream(br)
 			data, rerr, _, timedOut := stream.Wait(3 * time.Second)
 			_ = data
@@ -2089,7 +2025,6 @@ func runPtRuleTunnel19(ctx context.Context, cc *CaseContext) error {
 	case <-time.After(3 * time.Second):
 		return errors.New("half-closed tunnel B did not pass its client FIN to the far side")
 	}
-	// The half-closed tunnel stays open in the reverse direction.
 	_ = b.SetReadDeadline(time.Now().Add(3 * time.Second))
 	rev := make([]byte, len("PT-T19-REVERSE-AFTER-HALF-CLOSE"))
 	if _, err := io.ReadFull(b, rev); err != nil || string(rev) != "PT-T19-REVERSE-AFTER-HALF-CLOSE" {
@@ -2105,7 +2040,6 @@ func runPtRuleTunnel19(ctx context.Context, cc *CaseContext) error {
 	if err := ptWriteConnect(c, "c.example:443"); err != nil {
 		return fmt.Errorf("write C CONNECT: %w", err)
 	}
-	// Release B before W-1s (2s), so the wait has no 503 due yet.
 	_ = c.SetReadDeadline(time.Now().Add(time.Second))
 	brC := bufio.NewReader(c)
 	cEarly := make([]byte, 64)
@@ -2122,7 +2056,6 @@ func runPtRuleTunnel19(ctx context.Context, cc *CaseContext) error {
 			return fmt.Errorf("third client's CONNECT reached the upstream proxy (%s) while no place was free", t)
 		}
 	}
-	// Close the half-closed tunnel fully; a place becomes free and C is served.
 	closeRuleReset(b)
 	_ = c.SetReadDeadline(time.Now().Add(4 * time.Second))
 	respC, err := ReadResponse(brC, true)
@@ -2149,10 +2082,6 @@ func runPtRuleTunnel19(ctx context.Context, cc *CaseContext) error {
 	}
 	return nil
 }
-
-// ---------------------------------------------------------------------------
-// Helpers for the answers of FEAT-RULE-43 and 47, and the shutdown part of
-// FEAT-RULE-45 (coded_promises_log.go).
 
 func ptProxyStatusMembers(fields []HeaderField) []string {
 	var out []string
@@ -2433,10 +2362,6 @@ func ptLogCaseShutdown(ctx context.Context, cc *CaseContext, k *env.KDC) error {
 	return nil
 }
 
-// ---------------------------------------------------------------------------
-// FEAT-RULE-46 / TUNNEL-4 (T6): the first CONNECT goes over an upstream
-// connection opened for it after admission, carrying nothing else before.
-
 type ptRecordRequest struct {
 	method   string
 	target   string
@@ -2521,7 +2446,6 @@ func runPtRuleTunnel4FreshConnect(ctx context.Context, cc *CaseContext) error {
 	if getResp.StatusCode != 200 || string(getResp.Body) != "OK" {
 		return fmt.Errorf("GET response: want 200 OK, got %d %q", getResp.StatusCode, string(getResp.Body))
 	}
-	// Leave time for any kept idle upstream connection to be visibly old.
 	time.Sleep(1500 * time.Millisecond)
 	tConnect := time.Now()
 	if err := ptWriteConnect(conn, "example.com:443"); err != nil {
@@ -2582,10 +2506,6 @@ func (c *ptCountingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// ---------------------------------------------------------------------------
-// FEAT-RULE-47 / TUNNEL-7 (T7): at most two CONNECTs, the second with another
-// token, 407 twice refused with the 407 row, and no retry after a close.
-
 func runPtRuleTunnel7(ctx context.Context, cc *CaseContext) error {
 	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
@@ -2606,7 +2526,6 @@ func runPtRuleTunnel7(ctx context.Context, cc *CaseContext) error {
 	return errors.Join(failures...)
 }
 
-// ptChallenger is an upstream proxy that answers the first CONNECTs with a 407.
 type ptChallenger struct {
 	*ptServer
 	mu   sync.Mutex
@@ -2619,9 +2538,6 @@ func (c *ptChallenger) Requests() []*Message {
 	return append([]*Message(nil), c.reqs...)
 }
 
-// ptStartChallenger sends its answers in order. The 407 to the first CONNECT
-// comes when the login that this CONNECT waited for is over for certain: within
-// 1 s of the end of an attempt nothing is decided (BREAKER-16).
 func ptStartChallenger(answers ...string) (*ptChallenger, error) {
 	c := &ptChallenger{}
 	srv, err := ptStartServer(nil, func(pc *ptConn) {
@@ -2664,10 +2580,6 @@ func ptStartChallenger(answers ...string) (*ptChallenger, error) {
 
 const ptChallenge = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
 
-// ptCheckSecondTry checks both transmissions of a CONNECT that waited for a
-// login. The ticket of that login is as new as a ticket can be, so the second
-// token is made from the same one, and the 407 sends nothing to the KDC
-// (BREAKER-16, case 2).
 func ptCheckSecondTry(ctx context.Context, k *env.KDC, relay *env.KDCProxy, before kdcCount, up *ptChallenger, label string) error {
 	seen, err := oneLogin(relay, before, label)
 	if err != nil {
@@ -2766,7 +2678,6 @@ func ptTunnel7ChallengeTwice(ctx context.Context, cc *CaseContext, k *env.KDC, r
 		return fmt.Errorf("407 twice: client 502 carries Proxy-Authenticate/Proxy-Authentication-Info %q %q",
 			ruleHeaderJoined(final.fields, "Proxy-Authenticate"), ruleHeaderJoined(final.fields, "Proxy-Authentication-Info"))
 	}
-	// A third CONNECT would come soon.
 	if err := sleepCtx(ctx, 400*time.Millisecond); err != nil {
 		return err
 	}
@@ -2785,7 +2696,6 @@ func ptTunnel7CloseNoAnswer(ctx context.Context, cc *CaseContext, k *env.KDC) er
 			pc.srv.AddErr("method %q, want CONNECT", req.Method)
 		}
 		asks.Add(1)
-		// Close normally without any answer.
 		_ = pc.raw.Close()
 	})
 	if err != nil {
@@ -2826,11 +2736,6 @@ func ptTunnel7CloseNoAnswer(ctx context.Context, cc *CaseContext, k *env.KDC) er
 	}
 	return nil
 }
-
-// ---------------------------------------------------------------------------
-// FEAT-RULE-48 / TUNNEL-9 (T8): the upstream's 403 is passed on with the
-// proxy's received-status member last (unless Connection names Proxy-Status),
-// and the proxy's own 403 differs.
 
 func runPtRuleTunnel9PassedOn(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
@@ -2888,7 +2793,6 @@ func runPtRuleTunnel9PassedOn(ctx context.Context, cc *CaseContext) error {
 		final, _, err = ptReadClosedFinal(conn, 5*time.Second)
 		return final, err
 	}
-	// The upstream's content reaches the client whole, in whatever framing.
 	checkBody := func(resp rawHTTPResponse) error {
 		if got := string(resp.body); got != "deny" {
 			return fmt.Errorf("the body of the passed refusal is %q, want the upstream's %q", got, "deny")
@@ -2975,9 +2879,6 @@ func runPtRuleTunnel9PassedOn(ctx context.Context, cc *CaseContext) error {
 	}
 	return errors.Join(failures...)
 }
-
-// ---------------------------------------------------------------------------
-// Tests for the promise case helpers that need no KDC or process.
 
 func init() {
 	registerCoded(CodedCase{

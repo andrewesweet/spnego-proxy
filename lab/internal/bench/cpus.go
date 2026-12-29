@@ -11,12 +11,8 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/load"
 )
 
-// helperCPUs are the CPU lists of the generator and the upstream. The proxy has
-// the CPUs 0 to 3, so the default lists take none of those.
 type helperCPUs struct {
-	generator, upstream string
-	// In S4 the generator compares every byte and the upstream only passes them
-	// back. So it gets CPUs of the upstream, unless somebody has named CPUs.
+	generator, upstream         string
 	bulkGenerator, bulkUpstream string
 }
 
@@ -27,8 +23,6 @@ func (h helperCPUs) of(mode load.Mode) string {
 	return h.generator
 }
 
-// findHelperCPUs chooses the lists for this machine. LAB_GENERATOR_CPUS and
-// LAB_UPSTREAM_CPUS name others.
 func findHelperCPUs() (helperCPUs, error) {
 	online, err := onlineCPUs()
 	if err != nil {
@@ -37,9 +31,6 @@ func findHelperCPUs() (helperCPUs, error) {
 	return chooseHelperCPUs(online, os.Getenv("LAB_GENERATOR_CPUS"), os.Getenv("LAB_UPSTREAM_CPUS"))
 }
 
-// chooseHelperCPUs shares the CPUs 4 to 11 between the helpers. With all of them
-// the upstream gets 4-7 and the generator 8-11, as on the laptop of the race. A
-// larger machine gets the same lists.
 func chooseHelperCPUs(online []int, generator, upstream string) (helperCPUs, error) {
 	for _, named := range [][2]string{{"LAB_GENERATOR_CPUS", generator}, {"LAB_UPSTREAM_CPUS", upstream}} {
 		if named[1] == "" {
@@ -64,7 +55,7 @@ func chooseHelperCPUs(online []int, generator, upstream string) (helperCPUs, err
 	}
 	half, quarter := len(free)/2, max(1, len(free)/4)
 	h := helperCPUs{formatCPUs(free[half:]), formatCPUs(free[:half]), formatCPUs(free[quarter:]), formatCPUs(free[:quarter])}
-	if generator != "" || upstream != "" { // half of the split for S4 could overlap
+	if generator != "" || upstream != "" {
 		if generator != "" {
 			h.generator = generator
 		} else {
@@ -75,7 +66,6 @@ func chooseHelperCPUs(online []int, generator, upstream string) (helperCPUs, err
 	return h, nil
 }
 
-// checkCPUs refuses a machine on which a run cannot work.
 func checkCPUs(budget int) error {
 	online, err := onlineCPUs()
 	if err != nil {
@@ -111,7 +101,6 @@ func haveCPUs(online []int, list string) error {
 	return nil
 }
 
-// parseCPUs reads a list such as "0,2,4-7".
 func parseCPUs(list string) ([]int, error) {
 	var cpus []int
 	for part := range strings.SplitSeq(list, ",") {

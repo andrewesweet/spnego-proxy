@@ -24,7 +24,6 @@ func TestMarginRuleVerdicts(t *testing.T) {
 	blocks := 8
 	var samples []Sample
 	for i := 0; i < blocks; i++ {
-		// A is 25 % higher than B on "win" and only 2 % higher on "same".
 		samples = append(samples,
 			Sample{Block: strconv.Itoa(i), Contestant: "a", Metrics: map[string]float64{
 				"win":  1.25 * (1 + 0.001*float64(i%3)),
@@ -53,7 +52,6 @@ func TestMarginRuleVerdicts(t *testing.T) {
 	if win.Verdict != WIN {
 		t.Fatalf("win metric verdict = %s, want WIN (%+v)", win.Verdict, win)
 	}
-	// A has 25 % higher CPU-like metric and higher is worse, so b wins.
 	if win.Winner != "b" || win.High != "a" {
 		t.Errorf("win winner=%q high=%q, want b and a", win.Winner, win.High)
 	}
@@ -101,7 +99,6 @@ func TestMarginP99Wider(t *testing.T) {
 }
 
 func TestInconclusiveAndTooFewBlocks(t *testing.T) {
-	// Ratio 1.09 with noise that pushes the interval across the 10 % line.
 	var samples []Sample
 	noise := []float64{-0.06, 0.06, -0.05, 0.05, -0.04, 0.07, 0.04, -0.07}
 	for i := 0; i < 8; i++ {
@@ -118,7 +115,6 @@ func TestInconclusiveAndTooFewBlocks(t *testing.T) {
 		t.Errorf("straddling interval = %s (CI %.3f..%.3f), want INCONCLUSIVE", r.Verdict, r.CILow, r.CIHigh)
 	}
 
-	// One block must never be promoted to a win or equivalence.
 	one := []Sample{
 		{Block: "0", Contestant: "a", Metrics: map[string]float64{"m": 2.0}},
 		{Block: "0", Contestant: "b", Metrics: map[string]float64{"m": 1.0}},
@@ -169,8 +165,6 @@ func TestHolmFamilyAcrossMetricsAndPairs(t *testing.T) {
 	if len(m1Holm) == 0 {
 		t.Fatal("missing m1 a/b result")
 	}
-	// Holm adjustment for 6 tests must be at least the raw value and no test
-	// may be declared with an adjusted p above alpha.
 	sorted := make([]float64, 0, len(c.Results))
 	for _, r := range c.Results {
 		sorted = append(sorted, r.HolmP)
@@ -183,9 +177,6 @@ func TestHolmFamilyAcrossMetricsAndPairs(t *testing.T) {
 	}
 }
 
-// loadAANoise reads the real A/A CSV and returns the log-ratio noise width
-// (standard deviation) for the requested column, using pinned pairs only
-// because those are the conditions the lab runs under.
 func loadAANoise(t *testing.T, column string) float64 {
 	t.Helper()
 	path := filepath.Join("..", "..", "..", "spikes", "load", "results", "aa.csv")
@@ -254,7 +245,6 @@ func loadAANoise(t *testing.T, column string) float64 {
 }
 
 func normalPair(rng *rand.Rand, sigma float64, effect float64) (a, b float64) {
-	// Mallows CLT-ish normal from a uniform generator.
 	u1 := rng.Float64()
 	if u1 < 1e-12 {
 		u1 = 1e-12
@@ -282,7 +272,6 @@ func TestNullFalseWinRateAtRealNoise(t *testing.T) {
 		var samples []Sample
 		for b := 0; b < blocks; b++ {
 			for _, name := range []string{"a", "b", "c"} {
-				// Each contestant gets independent noise of the observed width.
 				p50 := math.Exp(sigmaP50 * rng.NormFloat64())
 				cpu := math.Exp(sigmaCPU * rng.NormFloat64())
 				samples = append(samples, Sample{
@@ -370,7 +359,6 @@ func TestKnownEffectDetectedAtRealNoise(t *testing.T) {
 			}
 			sort.Float64s(estimates)
 			med := estimates[len(estimates)/2]
-			// Estimate must land within 10 percentage points of the injected effect.
 			within := math.Abs(med-tc.effect) <= 0.10
 			if !within {
 				t.Errorf("median estimate %.3f, want %.3f ± 0.10", med, tc.effect)
@@ -380,7 +368,6 @@ func TestKnownEffectDetectedAtRealNoise(t *testing.T) {
 	}
 }
 
-// The verdict must not depend on which contestant sorts first.
 func TestVerdictIgnoresNames(t *testing.T) {
 	run := func(slow, fast string) Result {
 		var s []Sample
@@ -403,7 +390,6 @@ func TestVerdictIgnoresNames(t *testing.T) {
 	}
 }
 
-// The bootstrap once called two contestants different that were equal in every block.
 func TestSignedRankP(t *testing.T) {
 	for _, tc := range []struct {
 		name string

@@ -13,44 +13,32 @@ import (
 	"strings"
 )
 
-// Contestant describes one implementation in lab/contestants/<name>.json.
 type Contestant struct {
 	Name     string            `json:"name"`
-	Dir      string            `json:"dir"` // relative to the repository root
+	Dir      string            `json:"dir"`
 	Build    map[string]string `json:"build"`
 	Env      map[string]string `json:"env"`
 	EditFile string            `json:"edit_file"`
 	EditFrom string            `json:"edit_from"`
 	EditTo   string            `json:"edit_to"`
 
-	// Clang is the major version that Blood must take, from lab/toolchains.json.
-	// See CheckClang.
 	Clang int `json:"-"`
 
-	// Check is the gate that every change passes: format, lint and test, in
-	// the language's own tools.
 	Check []Step `json:"check"`
 
-	// Native maps a catalogue id with the native gate to the contestant's own
-	// evidence for it.
 	Native map[string]NativeCheck `json:"native"`
 }
 
-// Step is one named shell command. It passes when it exits 0.
 type Step struct {
 	Name string `json:"name"`
 	Run  string `json:"run"`
 }
 
-// NativeCheck passes when Run exits 0 and prints every line in Expect. The
-// lines name the tests, because a test runner whose filter matches nothing
-// usually exits 0 too.
 type NativeCheck struct {
 	Run    string   `json:"run"`
 	Expect []string `json:"expect"`
 }
 
-// LoadContestant reads lab/contestants/<name>.json.
 func LoadContestant(name string) (Contestant, error) {
 	var c Contestant
 	root, err := repoRoot()
@@ -79,8 +67,6 @@ func LoadContestant(name string) (Contestant, error) {
 	return c, nil
 }
 
-// BuildTo runs the named build profile in the contestant's directory with
-// $OUT set to the output binary.
 func (c Contestant) BuildTo(ctx context.Context, profile, out string) error {
 	cmdStr, ok := c.Build[profile]
 	if !ok {
@@ -116,7 +102,6 @@ func (c Contestant) BuildTo(ctx context.Context, profile, out string) error {
 	return nil
 }
 
-// EnvFor returns the contestant environment with $WORKERS replaced.
 func (c Contestant) EnvFor(l Limits) map[string]string {
 	out := make(map[string]string, len(c.Env))
 	workers := strconv.Itoa(l.Workers)
@@ -128,8 +113,6 @@ func (c Contestant) EnvFor(l Limits) map[string]string {
 
 type envCtxKey struct{}
 
-// WithEnv attaches environment overrides for a process started with
-// StartProxy. Values containing $WORKERS are expanded there with Limits.Workers.
 func WithEnv(ctx context.Context, env map[string]string) context.Context {
 	if ctx == nil {
 		ctx = context.Background()

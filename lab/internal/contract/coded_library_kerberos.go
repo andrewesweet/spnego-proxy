@@ -61,7 +61,6 @@ func libraryKerberos(ctx context.Context, cc *CaseContext, kind string) error {
 	}
 	conf := string(data)
 	service := k
-	// Keep both KDC profiles unchanged. Only the proxy sees the mapping.
 	run := func(config string, refuse bool) error {
 		k.Krb5Conf = filepath.Join(k.Dir, "client.conf")
 		if err := os.WriteFile(k.Krb5Conf, []byte(config), 0600); err != nil {
@@ -72,8 +71,6 @@ func libraryKerberos(ctx context.Context, cc *CaseContext, kind string) error {
 	granted := watch.ASGranted
 	tgsSkew := strings.HasPrefix(kind, "skew-tgs")
 	if kind == "suffix" || kind == "exact" || tgsSkew {
-		// A second realm can shift the service grant alone. The login
-		// and cross-realm tickets both come from the unshifted KDC.
 		remote := env.KDCOptions{Realm: "SERVICE.TEST", Service: "HTTP/proxy.svc.test"}
 		if tgsSkew {
 			remote.ClockOffset = offset
@@ -144,7 +141,6 @@ func libraryKerberos(ctx context.Context, cc *CaseContext, kind string) error {
 		}
 		return nil
 	default:
-		// The policy alone allows AES128 too. Only the request lists exclude it.
 		const aes = "aes256-cts-hmac-sha1-96"
 		conf = strings.Replace(conf, "permitted_enctypes = "+aes, "permitted_enctypes = "+aes+" aes128-cts-hmac-sha1-96", 1)
 		list, empty := strings.CutPrefix(strings.TrimSuffix(kind, "-open"), "empty-")
@@ -181,9 +177,6 @@ func libraryKerberos(ctx context.Context, cc *CaseContext, kind string) error {
 	}
 }
 
-// Both listed endpoints take the request and lose the answer. Whichever
-// the proxy picks first, the single sending exhausts M. A second client
-// tests that this also holds across attempts with the breaker still closed.
 func libraryBudget(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -233,8 +226,6 @@ var (
 	remoteType      = regexp.MustCompile("(?i)KDC_ERR_ETYPE_NOSUPP|KDC has no support|KDC.{0,20}\\b14\\b")
 )
 
-// Successful login detail and the KDC's own rejection are not local reports.
-// An explicit diagnosis of the setting may share a line with the KDC code.
 func localTypeReport(log, kind string) bool {
 	setting := "default_" + strings.TrimSuffix(strings.TrimPrefix(kind, "empty-"), "-open") + "_enctypes"
 	for _, line := range strings.Split(log, "\n") {
@@ -274,7 +265,6 @@ func libraryLogin(ctx context.Context, cc *CaseContext, k, service *env.KDC, wat
 	defer up.Close()
 	before := watch.ProofRequests()
 	empty := strings.HasPrefix(kind, "empty-")
-	// Also exercise a second request while the breaker is still closed.
 	threshold := "1"
 	if empty && !strings.HasSuffix(kind, "-open") {
 		threshold = "10"

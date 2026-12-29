@@ -11,12 +11,8 @@ import (
 	"time"
 )
 
-// HTTP-19. Path and query reach the next server octet for octet, whatever
-// RFC 3986 says about them. Each class is a case of its own.
+const notInPath = "\"<>[\\]^`{|}" // RFC 3986 excludes these printable characters from path and query.
 
-const notInPath = "\"<>[\\]^`{|}" // printable, but not in a path or query of RFC 3986
-
-// malformedBody is the content that FEAT-ERRORS-8 fixes for a malformed request.
 const malformedBody = "spnego-proxy error: http_request_error\n\nThe proxy could not read or parse the HTTP request.\n\n" +
 	"Suggested action: Verify the client is sending a well-formed HTTP request to the proxy.\n"
 
@@ -46,7 +42,6 @@ var octetClasses = []struct {
 	{"fragment", "encodes the # or cuts the target there", []string{"/a#frag", "/a?q=1#frag", "/a#"}},
 }
 
-// Everything that a fast path for GET could hide.
 const mixedPath = "/a%/../b|\xe9//%41?q=100%|\xe9"
 
 var octetMethods = []string{"HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "PROPFIND"}
@@ -81,11 +76,10 @@ func init() {
 	}
 }
 
-// octetTry is one request with everything that is known about it afterwards.
 type octetTry struct {
 	route, form, method string
 	host, path          string
-	sent                string // the head without user information
+	sent                string
 	raw                 []byte
 	reqs                []*Message
 }
@@ -105,7 +99,6 @@ func octetTrial(ctx context.Context, cc *CaseContext, route string, forms, metho
 	flags := []string{"-debug"}
 	host, upstream := "example.com", up.Addr
 	if route == "direct" {
-		// The upstream proxy is another server and must see nothing.
 		wrongWay, err := StartRecordingUpstream()
 		if err != nil {
 			return err
@@ -239,8 +232,6 @@ func (o *octetTry) check() error {
 	if r.Method != o.method || !strings.EqualFold(r.Joined("Host"), o.host) || string(r.Body) != o.content() {
 		return fmt.Errorf("the server got the method %q, the host %q and the content %q", r.Method, r.Joined("Host"), r.Body)
 	}
-	// HTTP-16 allows both forms towards the upstream proxy for a request in
-	// origin form. Scheme and host ignore case. Path and query do not.
 	prefix := "http://" + o.host
 	absolute := len(r.Target) >= len(prefix) && strings.EqualFold(r.Target[:len(prefix)], prefix) && r.Target[len(prefix):] == o.path
 	origin := r.Target == o.path
