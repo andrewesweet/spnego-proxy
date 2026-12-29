@@ -115,16 +115,30 @@ func (p *Gokrb5TokenProvider) now() time.Time {
 }
 
 type ticketAttempt struct {
-	lastRealm, lastKDC              string
-	done                            chan struct{}
-	cancel                          context.CancelFunc
-	refresh, challenge              bool
-	tgt                             *heldTicket
-	service                         *serviceTicket
-	refusal                         error
-	missing, knownRejected, spent   bool
-	sent, proof, accepted, rejected bool
-	fingerprint                     [32]byte
+	lastRealm, lastKDC string
+	done               chan struct{}
+	cancel             context.CancelFunc
+	refresh, challenge bool
+	tgt                *heldTicket
+	service            *serviceTicket
+	refusal            error
+	password           passwordVerdict
+	spent, sent, proof bool
+	fingerprint        [32]byte
+}
+
+type passwordVerdict int
+
+const (
+	passwordUnknown passwordVerdict = iota
+	passwordMissing
+	passwordRejectedBefore
+	passwordRejectedNow
+	passwordAccepted
+)
+
+func (v passwordVerdict) barsLogin() bool {
+	return v == passwordMissing || v == passwordRejectedBefore
 }
 
 type ticketRefusal struct {
@@ -317,14 +331,20 @@ func (p *Gokrb5TokenProvider) passwordFor(ctx context.Context, a *ticketAttempt)
 	defer p.mu.Unlock()
 	if p.closed {
 		clear(pass)
-		a.missing = true
+		a.password = passwordMissing
 		return nil, err
 	}
-	a.missing = len(pass) == 0
 	a.fingerprint = p.passwordFingerprint(pass)
-	a.knownRejected = p.passwordRejected && a.fingerprint == p.rejectedFingerprint
-	if p.passwordRejected && !a.knownRejected && !a.missing {
-		p.logCorrection()
+	switch {
+	case len(pass) == 0:
+		a.password = passwordMissing
+	case p.passwordRejected && a.fingerprint == p.rejectedFingerprint:
+		a.password = passwordRejectedBefore
+	default:
+		a.password = passwordUnknown
+		if p.passwordRejected {
+			p.logCorrection()
+		}
 	}
 	return pass, err
 }
@@ -345,11 +365,11 @@ func (p *Gokrb5TokenProvider) admit(ctx context.Context, a *ticketAttempt) error
 		pass, err := p.passwordFor(quick, a)
 		clear(pass)
 		if wait && isTimeoutError(err) {
-			a.missing = false
+			a.password = passwordUnknown
 		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		return p.refusal(p.now(), a.missing || a.knownRejected, nil)
+		return p.refusal(p.now(), a.password.barsLogin(), nil)
 	}
 	p.mu.Unlock()
 	if a.tgt.due(p.now()) || a.tgt.doubt {
@@ -359,8 +379,8 @@ func (p *Gokrb5TokenProvider) admit(ctx context.Context, a *ticketAttempt) error
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now = p.now()
-	if (a.missing || a.knownRejected || a.spent) && (a.tgt == nil || a.refresh && !a.challenge) {
-		return p.refusal(now, a.missing || a.knownRejected, nil)
+	if (a.password.barsLogin() || a.spent) && (a.tgt == nil || a.refresh && !a.challenge) {
+		return p.refusal(now, a.password.barsLogin(), nil)
 	}
 	if p.guard.failures >= p.guard.threshold {
 		logBreakerTransition("open", "half-open")
@@ -392,23 +412,24 @@ func (p *Gokrb5TokenProvider) acquire(ctx context.Context, a *ticketAttempt) {
 	if a.refresh {
 		g.refreshAfter = now.Add(g.cooldown)
 	}
-	if a.rejected {
+	switch a.password {
+	case passwordRejectedNow:
 		p.rejectPassword(a.fingerprint)
-	} else if a.accepted {
+	case passwordAccepted:
 		p.passwordRejected = false
 		clear(p.rejectedFingerprint[:])
 		if p.rejectWarnTicker != nil {
 			p.rejectWarnTicker.Stop()
 		}
 	}
-	if g.limit != 0 && a.proof && !a.accepted {
+	if g.limit != 0 && a.proof && a.password != passwordAccepted {
 		g.proofs++
 		g.clearProofs = now.Add(g.pause)
 	} else {
 		g.expire(now)
 	}
 	if err != nil {
-		if a.sent || a.tgt != nil || !a.missing && !a.knownRejected {
+		if a.sent || a.tgt != nil || !a.password.barsLogin() {
 			from := "half-open"
 			if g.failures < g.threshold {
 				from = "closed"
@@ -419,7 +440,7 @@ func (p *Gokrb5TokenProvider) acquire(ctx context.Context, a *ticketAttempt) {
 				logBreakerTransition(from, "open")
 			}
 		}
-		a.refusal = p.refusal(now, !p.tgt.usable(now) && (a.missing || a.knownRejected || a.rejected), err)
+		a.refusal = p.refusal(now, !p.tgt.usable(now) && (a.password.barsLogin() || a.password == passwordRejectedNow), err)
 		return
 	}
 	if g.failures >= g.threshold {

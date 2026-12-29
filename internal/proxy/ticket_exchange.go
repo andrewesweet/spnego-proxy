@@ -214,10 +214,10 @@ func recoverKDCReply(err *error) {
 func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) (err error) {
 	defer recoverKDCReply(&err)
 	if a.tgt.due(p.now()) || a.tgt.doubt {
-		if !a.spent && !a.missing && !a.knownRejected {
+		if !a.spent && !a.password.barsLogin() {
 			if err := p.login(ctx, a); err != nil {
 				var problem messages.KRBError
-				if !a.tgt.usable(p.now()) || (!errors.As(err, &problem) && !a.missing && !a.knownRejected) {
+				if !a.tgt.usable(p.now()) || (!errors.As(err, &problem) && !a.password.barsLogin()) {
 					return err
 				}
 			}
@@ -315,7 +315,7 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 	}
 
 	pass, _ := p.passwordFor(ctx, a)
-	if a.missing || a.knownRejected || a.spent || ctx.Err() != nil {
+	if a.password.barsLogin() || a.spent || ctx.Err() != nil {
 		clear(pass)
 		return errors.New("password login unavailable")
 	}
@@ -329,7 +329,9 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 		}
 		wire, err = p.roundTrip(ctx, a, realm, &req, true)
 		if err != nil {
-			a.rejected = isPasswordRejection(err)
+			if isPasswordRejection(err) {
+				a.password = passwordRejectedNow
+			}
 			return err
 		}
 	}
@@ -342,7 +344,9 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 	// A reply bound to this login confirms the proof even if local policy
 	// rejects the ticket. A missing or unrelated reply still costs a proof.
 	part := rep.DecryptedEncPart
-	a.accepted = a.proof && !part.AuthTime.IsZero() && part.Nonce == req.ReqBody.Nonce
+	if a.proof && !part.AuthTime.IsZero() && part.Nonce == req.ReqBody.Nonce {
+		a.password = passwordAccepted
+	}
 	if !ok {
 		return err
 	}
