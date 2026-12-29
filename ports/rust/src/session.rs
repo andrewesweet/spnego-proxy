@@ -1083,4 +1083,49 @@ mod tests {
             .await
             .expect("lingering ends");
     }
+
+    /// TUNNEL-20. The record goes to the standard error output, so a process of its own writes it.
+    #[test]
+    fn the_fault_is_in_the_record_even_if_the_tunnel_cannot_go_on() {
+        const INNER: &str = "SPNEGO_PROXY_TEST_FAULT_AT_REST";
+        if std::env::var_os(INNER).is_none() {
+            let name = "session::tests::the_fault_is_in_the_record_even_if_the_tunnel_cannot_go_on";
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact", "--nocapture"])
+                .env(INNER, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{log}");
+            assert!(log.contains(r#""reason":"client_aborted""#), "{log}");
+            return;
+        }
+        // A file is no socket, so the read fails, and epoll refuses it.
+        let no_socket = || {
+            let file = std::fs::File::open("/dev/null").unwrap();
+            let socket = std::net::TcpStream::from(std::os::fd::OwnedFd::from(file));
+            socket.set_nonblocking(true).unwrap();
+            socket
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let peer = (
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            "a.test:443".into(),
+            None,
+        );
+        let mut resting = Resting {
+            client: no_socket(),
+            server: no_socket(),
+            last: Instant::now(),
+            idle: None,
+            messages_without_pause: 0,
+            relay: Relay::new(&[], Some(peer)).pause(),
+        };
+        let left = resting.pass(Side::Client, Duration::ZERO).expect("a fault");
+        assert!(resting.wake(left).is_err());
+    }
 }
