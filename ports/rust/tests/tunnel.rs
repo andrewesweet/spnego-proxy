@@ -1016,3 +1016,35 @@ async fn tls12_reset_before_close_notify_fails_the_tunnel() {
         .expect("the relay task does not panic");
     assert!(matches!(end, End::Failed(_)));
 }
+
+/// TUNNEL-12: a read ends at an urgent mark, so a short read does not mean that nothing is left. A
+/// tunnel over TLS never rests, so nothing else would look again.
+#[tokio::test]
+async fn bytes_behind_an_urgent_mark_do_not_wait_over_tls() {
+    let (client_config, server_config) = tls_configs(&rustls::version::TLS13);
+    let ((mut client, client_inner), (far, near)) = (pair().await, pair().await);
+    let activity = Arc::new(Activity::new());
+    let connect = TlsConnector::from(Arc::new(client_config)).connect(
+        ServerName::try_from("proxy.test").unwrap(),
+        Tracked::below_tls(near, Side::Server, Arc::clone(&activity)),
+    );
+    let accept = TlsAcceptor::from(Arc::new(server_config)).accept(far);
+    let (near, server) = tokio::join!(connect, accept);
+    let (near, mut server) = (near.unwrap(), server.unwrap());
+    tokio::spawn(async move {
+        let client = Tracked::new(client_inner, Side::Client, Arc::clone(&activity));
+        relay(client, Stream::Tls(Box::new(near)), &activity, Some(IDLE * 4)).await
+    });
+    pass(&mut client, &mut server, b"-").await;
+    // All of it is there before the proxy looks.
+    let socket = socket2::SockRef::from(&client);
+    socket.send(b"a").unwrap();
+    socket.send_out_of_band(b"!").unwrap();
+    socket.send(b"b").unwrap();
+    let start = Instant::now();
+    let mut got = [0; 2];
+    let read = server.read_exact(&mut got).await;
+    assert!(read.is_ok(), "{read:?}, got {got:?} after {:?}", start.elapsed());
+    assert_eq!(&got, b"ab");
+    assert!(start.elapsed() < IDLE);
+}
