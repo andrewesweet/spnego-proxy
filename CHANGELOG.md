@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [2.0.1] - 2026-12-29
+
+
+### Fixed
+- Refuse a response head above 1 MiB
+- Follow a system clock that is set back
+- Name a missing password while logins are paused
+- Relay an answer that comes before the end of an upload
+- Pass path and query on as received
+- End a tunnel in time after a TLS 1.2 close
+- Refuse a ticket with an unusable session key
+- Name the setup limit only if it ends before the dial limit
+- Keep the ticket after a 407 to a request without a token
+- Let only tunnel bytes set the idle clock back over TLS
+- End the exchange when a client leaves a stuck upload
+- Refuse a response head as soon as it is above 1 MiB
+- Log a reset by the upstream proxy as a reset
+
 ## [2.0.0] - 2026-12-29
 
 ### Breaking
@@ -266,6 +284,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Default -connect-ports to 443 instead of allowing all ports
 - Return 502 instead of raw relay when upstream response is unparseable
 - Zero password bytes after Kerberos client initialization
+[2.0.1]: https://github.com/andrewesweet/spnego-proxy/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.13...v2.0.0
 [1.3.13]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.12...v1.3.13
 [1.3.12]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.11...v1.3.12
