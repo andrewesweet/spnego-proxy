@@ -1725,3 +1725,11 @@ one line and no type replaces it.
 The facts for everybody. A value from outside that stops the process: the section before this
 one. The bytes of the 2xx header section do not restart the idle clock.
 ||||||| e24cb4e
+
+### Own ideas that a count ruled out
+
+| Idea | Count | Why not |
+| --- | --- | --- |
+| No look whether an idle server connection still lives before a request goes out on it | One of 5 system calls for each request besides the wait: 3 `recvfrom` and 2 `sendto` | An empty look takes 0.11 µs, 1.7 % of a request. Without it more requests would go out on a connection that has just closed |
+| The event loops start before the other tasks | 24 pairs of S8, faster in 12 | See the section on the start |
+| Fewer libraries at the start | The dynamic linker takes 0.1 ms | Nothing to gain |
