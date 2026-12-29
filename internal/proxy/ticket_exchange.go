@@ -326,6 +326,7 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 	clear(pass)
 	defer cl.Destroy()
 	var key types.EncryptionKey
+	defer func() { clear(key.KeyValue) }()
 	if err != nil {
 		if key, err = addPreauth(cl, &req, &challenge); err != nil {
 			return err
