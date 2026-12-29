@@ -812,28 +812,25 @@ impl Relay {
         }
     }
 
-    pub(crate) fn resume(paused: Paused) -> Self {
+    pub(crate) fn resume(paused: Paused, left: Left, activity: &Activity) -> Self {
         let mut relay = Self::new(&[], paused.peer.map(|(a, b, c)| (a, b.into(), c)));
         relay.up.sent = paused.up;
         relay.down.sent = paused.down;
         relay.header = paused.header;
-        relay
-    }
-
-    pub(crate) fn finish(&mut self, left: Left, activity: &Activity) {
-        self.fault = left.fault;
+        relay.fault = left.fault;
         if let Some((side, _)) = left.fault {
-            self.reason = aborted(side);
+            relay.reason = aborted(side);
         }
         if let Some((to, bytes)) = left.unsent {
             let flow = match to {
-                Side::Client => &mut self.down,
-                Side::Server => &mut self.up,
+                Side::Client => &mut relay.down,
+                Side::Server => &mut relay.up,
             };
             flow.waiting = bytes;
             flow.hold(activity, true);
             activity.wrote(to, &Poll::<()>::Pending);
         }
+        relay
     }
 
     pub(crate) fn names(&self) -> Option<&Names> {
@@ -988,13 +985,13 @@ mod tests {
             (Side::Client, "client_aborted"),
             (Side::Server, "remote_aborted"),
         ] {
-            let mut relay = Relay::new(&[], None);
+            let paused = Relay::new(&[], None).pause();
             let fault = Some((side, libc::ECONNRESET));
             let left = Left {
                 unsent: None,
                 fault,
             };
-            relay.finish(left, &Activity::new());
+            let relay = Relay::resume(paused, left, &Activity::new());
             assert_eq!(relay.reason, reason);
         }
     }

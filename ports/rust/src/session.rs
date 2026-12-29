@@ -989,9 +989,8 @@ impl Resting {
     }
 
     pub(crate) fn wake(self, left: Left) -> io::Result<Box<Tunnel>> {
-        let mut relay = Relay::resume(self.relay);
         let activity = Arc::new(Activity::resumed(self.last));
-        relay.finish(left, &activity);
+        let relay = Relay::resume(self.relay, left, &activity);
         let track = |socket, side| {
             let stream = TcpStream::from_std(socket)?;
             io::Result::Ok(Tracked::new(stream, side, Arc::clone(&activity)))
