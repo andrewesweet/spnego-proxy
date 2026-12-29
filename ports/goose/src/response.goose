@@ -19,9 +19,9 @@ fn begin(status: i64, reason: const u8[:]) {
 // The fields that belong to the client. What frames the content is written anew.
 fn fields(r: const http::Response&) {
     http::drop_hop(request::text);
-    http::drop_named(request::text, "proxy-authenticate");
-    http::drop_named(request::text, "proxy-authentication-info");
-    let dated = http::first_named(request::text, "date") >= 0;
+    http::drop_named(http::Name.ProxyAuthenticate);
+    http::drop_named(http::Name.ProxyAuthenticationInfo);
+    let dated = http::first_named(http::Name.Date) >= 0;
     request::via(r.minor);
     if !dated { request::field("Date", clock::date()); }
 }
@@ -42,7 +42,7 @@ fn write(r: const http::Response&, to: http::Framing, close: bool, connect: bool
     if connect {
         var own: u8[..48] = [];
         format(own, "spnego-proxy; received-status=", r.status);
-        request::listed("Proxy-Status", own);
+        request::listed(http::Name.ProxyStatus, "Proxy-Status", own);
     }
     request::rest();
     if to == http::Framing.Chunked { request::field("Transfer-Encoding", "chunked"); }
@@ -53,8 +53,8 @@ fn write(r: const http::Response&, to: http::Framing, close: bool, connect: bool
 }
 
 fn log_conflict() {
-    let te = http::first_named(request::text, "transfer-encoding");
-    let cl = http::first_named(request::text, "content-length");
+    let te = http::first_named(http::Name.TransferEncoding);
+    let cl = http::first_named(http::Name.ContentLength);
     if te < 0 || cl < 0 { return; }
     log::begin("WARN", "TE/CL conflict resolved");
     log::text("direction", "response");

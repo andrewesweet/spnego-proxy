@@ -76,4 +76,12 @@ fn kerberos(out: u8[>..]&, seconds: i64) {
     out.push('Z');
 }
 
-fn date() -> u8[..32] { imf(time_ns() / 1000000000) }
+var second:  i64      = -1;
+var written: u8[..32] = "";
+
+// The date is written once for each second.
+fn date() -> u8[..32] {
+    let now = time_ns() / 1000000000;
+    if now != second { written = imf(now); second = now; }
+    return written;
+}

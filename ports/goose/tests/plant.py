@@ -75,7 +75,7 @@ PLANTS = {
     "any-interim": [("exchange.goose", "!conn::cur.up_begun && !conn::cur.told;", "!conn::cur.up_begun && !conn::cur.started;")],
     "sixteen": [("lookup.goose", "    while p != 0 {", "    while p != 0 && out.len < 16 {")],
     "side-of-all": [("http.goose", "            c.side = 0;\n", "")],
-    "dropped-date": [("http.goose", "{ !it.dropped && same(", "{ same(")],
+    "dropped-date": [("http.goose", "it.kind == name && !it.dropped", "it.kind == name")],
     "short-hops": [("request.goose", "let number = http::is_digits(digits);", "let number = http::is_digits(digits) && digits.len < 19;")],
     "short-time": [("config.goose", "const HALF: u64 = 9223372036854775808;", "const HALF: u64 = 9000000000000000000;")],
     "early-refresh": [("breaker.goose", "6 * (wall - s.tgt.start) >= 5 * (s.tgt.ends - s.tgt.start)", "wall >= s.tgt.start + (s.tgt.ends - s.tgt.start) * 5 / 6")],
