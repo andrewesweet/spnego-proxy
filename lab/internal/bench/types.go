@@ -154,7 +154,10 @@ type Row struct {
 	Unlocked            bool               `json:"unlocked,omitempty"`
 	Discarded           bool               `json:"discarded"`
 	Attempt             int                `json:"attempt"`
+	Repeat              int                `json:"repeat,omitempty"`
+	CountsThoughHit     bool               `json:"counts_though_hit,omitempty"`
 	OtherCPUCores       float64            `json:"other_cpu_cores"`
+	OtherCPUSeconds     float64            `json:"other_guest_cpu_seconds"`
 	CacheDrops          int64              `json:"cache_drops"`
 	ReclaimedPages      int64              `json:"reclaimed_pages"`
 	TCPPressures        int64              `json:"tcp_pressures"`

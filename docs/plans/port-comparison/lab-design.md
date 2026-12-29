@@ -218,6 +218,11 @@ stopped by the compiler, violated in a model, caught in running code, false alar
   blamed 2.4 cores of our network traffic on others when the true figure was 0.34. One disturbed
   run repeats its whole block, up to five times. Stalls over 100 ms are kept and reported on
   their own.
+- A hit run of S1, S2 or S6 is repeated by itself. A hit is 0.5 or more CPU seconds of other processes in
+  the guest. In round five a job of the laptop took 0.9 s every 31 s, so it hit 43 of 48 blocks of S2, and a
+  hit run had 1.7 times the p99 of a clean one. The repeat follows at once, at most twice, and the hit row
+  stays in the file as discarded. After the second repeat the last run counts and its row says so. Only the
+  load of others decides, never a result. The report counts the repeats of each program.
 - A throughput row is void when the generator or the upstream is 70 % busy or more, because then it
   measures the helper.
 - Each result carries: errors, upstream count against generator count, generator CPU share,
