@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // TCP reports a reset once. The write loop may already have consumed it
@@ -134,5 +136,102 @@ func TestTunnelSocketResetBehindData(t *testing.T) {
 			t.Fatal("missed reset with data still queued")
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// An unanswered CONNECT ends quietly at D. A partial HTTP/1.0 refusal
+// has to reset instead, since EOF would complete the response.
+func TestDrainWaitsForThePeer(t *testing.T) {
+	_, client := newTunnelTestTCPPair(t)
+	peer, server := newTunnelTestTCPPair(t)
+	const moreThanThePeerHolds = 192 << 10
+	if err := server.(*net.TCPConn).SetWriteBuffer(2 * moreThanThePeerHolds); err != nil {
+		t.Fatal(err)
+	}
+	sent := 0
+	for end := time.Now().Add(rawIOTimeout); sent < moreThanThePeerHolds; {
+		_ = server.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
+		n, err := server.Write(make([]byte, 64<<10))
+		if sent += n; err != nil && !isTimeoutError(err) || time.Now().After(end) {
+			t.Fatalf("the socket took %d bytes, %v", sent, err)
+		}
+	}
+	tunnel := newTunnel(client, server, nil, nil, time.Second)
+	tunnel.cut("client_aborted")
+	tunnel.finished[0] = true
+	tunnel.drain()
+	if tunnel.closed[1] {
+		t.Error("bytes on their way were dropped")
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	if n, err := io.CopyN(io.Discard, peer, int64(sent)); err != nil {
+		t.Errorf("%d of %d bytes arrived, %v", n, sent, err)
+	}
+	for end := time.Now().Add(lingerTimeout / 2); !tunnel.closed[1]; time.Sleep(time.Millisecond) {
+		if tunnel.drain(); time.Now().After(end) {
+			t.Fatal("the tunnel stays open after the last byte")
+		}
+	}
+}
+
+func TestResetOfTheDestinationIsTheReason(t *testing.T) {
+	_, client := newTunnelTestTCPPair(t)
+	peer, server := newTunnelTestTCPPair(t)
+	resetConn(peer)
+	_ = server.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := server.Read(make([]byte, 1)); !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("reset: %v", err)
+	}
+	tunnel := newTunnel(client, server, nil, nil, time.Second)
+	tunnel.ended(halfResult{0, errTunnelIdle})
+	if tunnel.reason != "remote_aborted" {
+		t.Errorf("end reason %q, want remote_aborted", tunnel.reason)
+	}
+}
+
+func TestLingerOfAnAnswerWithoutALength(t *testing.T) {
+	for _, tc := range []struct {
+		method    string
+		end, want error
+	}{
+		{http.MethodConnect, io.EOF, nil},
+		{http.MethodConnect, io.ErrUnexpectedEOF, syscall.ECONNRESET},
+		{http.MethodGet, io.ErrUnexpectedEOF, syscall.ECONNRESET},
+	} {
+		t.Run(tc.method+" "+tc.end.Error(), func(t *testing.T) {
+			client, conn := newTunnelTestTCPPair(t)
+			resets := func() (on bool) {
+				raw, err := conn.(*net.TCPConn).SyscallConn()
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = raw.Control(func(fd uintptr) {
+					l, err := unix.GetsockoptLinger(int(fd), unix.SOL_SOCKET, unix.SO_LINGER)
+					on = err == nil && l.Onoff != 0 && l.Linger == 0
+				})
+				if err != nil {
+					t.Error(err)
+				}
+				return on
+			}
+			armed := false
+			resp := &http.Response{
+				Request: &http.Request{Method: tc.method, ProtoMajor: 1}, StatusCode: http.StatusForbidden,
+				ProtoMajor: 1, ProtoMinor: 1, ContentLength: -1, Close: true,
+				Body: io.NopCloser(readerFunc(func([]byte) (int, error) { armed = resets(); return 0, tc.end })),
+			}
+			err := relayResponse(conn, resp, newResponseConn(nil, 0))
+			if armed != (tc.method == http.MethodConnect) {
+				t.Errorf("an end of the process in the body gives a reset: %t", armed)
+			}
+			if err == nil && resets() {
+				t.Error("a whole answer can end with a reset")
+			}
+			_ = conn.Close()
+			_ = client.SetReadDeadline(time.Now().Add(time.Second))
+			if _, err := io.Copy(io.Discard, client); !errors.Is(err, tc.want) {
+				t.Errorf("the client sees %v, want %v", err, tc.want)
+			}
+		})
 	}
 }
