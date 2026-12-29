@@ -418,7 +418,9 @@ The sampler also reports its own CPU cost. It starts and works inside the privat
 namespace, so no bridge to the outer process is needed.
 
 Windows CPU outside the VM counts as other work and uses the same 1.0 core discard rule as Linux
-other processes. Free physical memory below 500 MiB is a report warning only, not a discard. The
+other processes. A smaller load in the guest, from 0.5 CPU seconds in one run of S1, S2 or S6, repeats that run
+alone. `python3 tools/other-load.py` watches for two minutes and names what would do that. Run it before an
+acceptance race. Free physical memory below 500 MiB is a report warning only, not a discard. The
 lab changes no Windows setting and stops the PowerShell process when the run ends. If
 `powershell.exe` is absent, the lab runs as before and the report says Windows was not watched.
 
