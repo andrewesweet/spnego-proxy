@@ -78,6 +78,23 @@ when all three have had the same number of rounds.
 
 A thread does not read the other threads' branches, pull requests or logs.
 
+## Own code in the own language
+
+All code that we write for a proxy is in the language of that port. That includes the calls to libraries and to the
+kernel, and the layout of their data.
+
+- **Libraries of others may be in any language.** MIT Kerberos, OpenSSL and aws-lc stay as they are.
+- **Tests, build scripts and profiling tools are free.** They are no part of the program that races.
+- **An exception needs a decision of the operator,** case by case. The thread shows with a small program that the
+  language cannot do it. An exception holds no protocol logic, and the report gives its lines and its reason.
+
+| Port | State on 29 December 2026 |
+|---|---|
+| Go | No C on Linux. The macOS program has a small C file for Apple's Kerberos, and it does not race. |
+| Rust | No C. It declares the functions and structures of MIT Kerberos in Rust. |
+| Blood | `krb5_shim.c`, 791 lines, with KDC exchange, DNS lookup and token building. It moves to Blood after round five. |
+| Goose | Not started. Its standard library has no sockets, so it will need an exception; the go/no-go test shows which. |
+
 ## Sharing one machine
 
 A build beside somebody's measurement spoils it, and the lab then repeats the block. So everything that
