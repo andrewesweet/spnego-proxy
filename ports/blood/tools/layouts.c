@@ -4,6 +4,8 @@
 #include <krb5.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <openssl/aes.h>
+#include <openssl/sha.h>
 #include <poll.h>
 #include <profile.h>
 #include <resolv.h>
@@ -38,6 +40,14 @@ AT(krb5_creds, ticket, 80);
 AT(krb5_creds, second_ticket, 96);
 AT(krb5_creds, authdata, 112);
 AT(krb5_error, error, 20);
+SIZE(krb5_keytab_entry, 48);
+AT(krb5_keytab_entry, principal, 8);
+AT(krb5_keytab_entry, timestamp, 16);
+AT(krb5_keytab_entry, vno, 20);
+AT(krb5_keytab_entry, key, 24);
+SIZE(SHA_CTX, 96);
+AT(SHA_CTX, h0, 0);
+SIZE(AES_KEY, 244);
 SIZE(krb5_authenticator, 56);
 AT(krb5_authenticator, cusec, 24);
 AT(krb5_authenticator, ctime, 28);
