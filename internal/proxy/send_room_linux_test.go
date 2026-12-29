@@ -1,9 +1,11 @@
 package proxy
 
 import (
+	"bytes"
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -24,14 +26,30 @@ func unsentRoom(t *testing.T, conn net.Conn) (room, unsent int) {
 	}); err != nil || errRoom != nil || errUnsent != nil {
 		t.Fatal(err, errRoom, errUnsent)
 	}
-	return int(int32(room)), unsent //nolint:gosec // the kernel gives 32 bits
+	return room, unsent
+}
+
+func setUnsentRoom(t *testing.T, conn *net.TCPConn, room int32) {
+	t.Helper()
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Control(func(fd uintptr) {
+		if errno := socketOption(int(fd), syscall.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, room); errno != 0 {
+			t.Error(errno)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestSendRoomFollowsTheClient(t *testing.T) {
 	_, conn := tcpPair(t)
 	defer conn.Close() //nolint:errcheck // nothing was sent
 	r := newSendRoom(conn)
-	const bound, free = leastSendRoom, -1
+	const bound, free = leastSendRoom, 300_000
+	setUnsentRoom(t, conn, free)
 	for _, step := range []struct {
 		name string
 		part int
@@ -54,54 +72,80 @@ func TestSendRoomFollowsTheClient(t *testing.T) {
 	}
 	r.limit(false)
 	if got, _ := unsentRoom(t, conn); got != free {
-		t.Errorf("after the answer the limit is %d, want none", got)
+		t.Errorf("after the answer the limit is %d, want %d", got, free)
 	}
 }
 
 func TestSlowClientHoldsLittle(t *testing.T) {
 	const body = 16 << 20
-	for name, relay := range map[string]func(client, server *net.TCPConn) error{
-		"spliced": func(client, server *net.TCPConn) error {
-			left, err := spliceBody(client, server, body, 0, newSendRoom(client))
-			if err == nil && left > 0 {
-				err = io.ErrUnexpectedEOF
-			}
-			return err
+	fast := func(client net.Conn, server *responseConn) bool {
+		return (&ClientSession{conn: client, proxyConn: server}).finishFastResponse(nil, body)
+	}
+	for name, relay := range map[string]func(client net.Conn, server *net.TCPConn) bool{
+		"spliced": func(client net.Conn, server *net.TCPConn) bool { return fast(client, newResponseConn(server, 0)) },
+		"not spliced": func(client net.Conn, server *net.TCPConn) bool {
+			return fast(client, newResponseConn(struct{ net.Conn }{server}, 0))
 		},
-		"copied": func(client, server *net.TCPConn) error {
-			return relayResponse(client, &http.Response{
-				StatusCode: http.StatusOK, ProtoMajor: 1, ProtoMinor: 0, Header: http.Header{}, ContentLength: body,
-				Body: io.NopCloser(server), Request: &http.Request{Method: http.MethodGet, ProtoMajor: 1, ProtoMinor: 1},
-			}, newResponseConn(server, 0))
+		"on the general path": func(client net.Conn, server *net.TCPConn) bool {
+			return relayResponse(client, largeAnswer(server, body, http.NoBody), newResponseConn(server, 0)) == nil
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			client, near := tcpPair(t)
 			server, far := tcpPair(t)
+			own, _ := unsentRoom(t, near)
 			defer near.Close() //nolint:errcheck // the test has read all of it
 			defer far.Close()  //nolint:errcheck // the test has read all of it
 			if err := client.(*net.TCPConn).SetReadBuffer(16 << 10); err != nil {
 				t.Fatal(err)
 			}
 			go func() { _, _ = server.Write(make([]byte, body)) }()
-			done := make(chan error, 1)
+			done := make(chan bool, 1)
 			go func() { done <- relay(near, far) }()
-			part, most := make([]byte, 8<<10), 0
+			part, most, room := make([]byte, 8<<10), 0, 0
 			for range 20 {
 				if _, err := io.ReadFull(client, part); err != nil {
 					t.Fatal(err)
 				}
 				time.Sleep(20 * time.Millisecond)
-				_, unsent := unsentRoom(t, near)
+				var unsent int
+				room, unsent = unsentRoom(t, near)
 				most = max(most, unsent)
 			}
 			if limit := spliceBodySize + 2*leastSendRoom; most == 0 || most > limit {
 				t.Errorf("up to %d bytes wait in the socket, want at most %d", most, limit)
 			}
+			if room != leastSendRoom {
+				t.Errorf("the socket takes bytes below %d unsent, want %d", room, leastSendRoom)
+			}
 			_ = near.SetWriteDeadline(time.Now())
-			if err := <-done; !isTimeoutError(err) {
-				t.Errorf("the answer ended with %v", err)
+			if <-done {
+				t.Error("the answer is complete, but the client did not read it")
+			}
+			if room, _ := unsentRoom(t, near); room != own {
+				t.Errorf("after the answer the limit is %d, want %d", room, own)
 			}
 		})
+	}
+}
+
+func largeAnswer(body io.Reader, length int64, sent io.ReadCloser) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK, ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{}, ContentLength: length, Body: io.NopCloser(body),
+		Request: &http.Request{Method: http.MethodPost, ProtoMajor: 1, ProtoMinor: 1, Body: sent},
+	}
+}
+
+func TestAnswerBesideAnUploadHasNoBound(t *testing.T) {
+	const body = 512 << 10
+	client, near := tcpPair(t)
+	defer near.Close() //nolint:errcheck // nobody reads the answer
+	if err := client.(*net.TCPConn).SetReadBuffer(16 << 10); err != nil {
+		t.Fatal(err)
+	}
+	_ = near.SetWriteDeadline(time.Now().Add(rawIOTimeout))
+	unfinished := io.NopCloser(strings.NewReader("the client still sends this"))
+	if err := relayResponse(near, largeAnswer(bytes.NewReader(make([]byte, body)), body, unfinished), newResponseConn(nil, 0)); err != nil {
+		t.Errorf("the answer waits for a client that does not read yet: %v", err)
 	}
 }

@@ -22,6 +22,7 @@ type sendRoom struct {
 	conn    *net.TCPConn
 	started bool
 	bound   bool
+	before  int // the socket's own limit
 	part    int
 	took    time.Duration
 }
@@ -66,23 +67,21 @@ func (r *sendRoom) wrote(n int, in time.Duration) {
 }
 
 func (r *sendRoom) limit(bound bool) {
-	if r.bound != bound {
-		r.bound = bound
-		limitUnsent(r.conn, bound)
+	if r.bound == bound {
+		return
 	}
-}
-
-func limitUnsent(conn *net.TCPConn, bound bool) {
-	unsent := int32(-1) // no limit
-	if bound {
-		unsent = leastSendRoom
-	}
-	raw, err := conn.SyscallConn()
+	r.bound = bound
+	raw, err := r.conn.SyscallConn()
 	if err != nil {
 		return
 	}
 	_ = raw.Control(func(fd uintptr) {
-		_ = socketOption(int(fd), syscall.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, unsent) // the answer arrives without it
+		unsent := r.before
+		if bound {
+			r.before, _ = unix.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT)
+			unsent = leastSendRoom
+		}
+		_ = socketOption(int(fd), syscall.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, int32(unsent)) //nolint:gosec // the kernel gave it with 32 bits
 	})
 }
 
@@ -109,7 +108,4 @@ func (w roomWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func boundWrites(client net.Conn) (bounded net.Conn, lift func()) {
-	room := newSendRoom(client)
-	return roomWriter{client, room}, func() { room.limit(false) }
-}
+func boundWrites(client net.Conn, room *sendRoom) net.Conn { return roomWriter{client, room} }

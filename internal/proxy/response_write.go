@@ -29,10 +29,12 @@ func relayResponse(conn net.Conn, resp *http.Response, server *responseConn) err
 	if armed {
 		_ = tc.SetLinger(0)
 	}
-	if resp.ContentLength < 0 || resp.ContentLength > responseBufferSize {
-		var lift func()
-		conn, lift = boundWrites(conn)
-		defer lift()
+	// A client that still sends a body may read nothing until it has sent it all.
+	bodiless := resp.Request.Body == nil || resp.Request.Body == http.NoBody
+	if bodiless && (resp.ContentLength < 0 || resp.ContentLength > responseBufferSize) {
+		room := newSendRoom(conn)
+		defer room.limit(false)
+		conn = boundWrites(conn, room)
 	}
 	err := server.writeBuffered(conn, resp.Write)
 	if tcp && err != nil && endsWithConnection {

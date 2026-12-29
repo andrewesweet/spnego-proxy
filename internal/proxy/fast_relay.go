@@ -219,13 +219,12 @@ func (s *ClientSession) finishFastResponse(out []byte, rest int64) bool {
 		_, err = copyExactly(s.conn, s.proxyConn.reader, read)
 		rest -= read
 	}
-	if err == nil {
+	if err == nil && rest > 0 {
 		room := newSendRoom(s.conn)
-		rest, err = spliceBody(s.conn, s.proxyConn.Conn, rest, s.cfg.ResponseTimeout, room)
+		if rest, err = spliceBody(s.conn, s.proxyConn.Conn, rest, s.cfg.ResponseTimeout, room); err == nil {
+			_, err = copyExactly(boundWrites(s.conn, room), s.proxyConn.reader, rest)
+		}
 		room.limit(false)
-	}
-	if err == nil {
-		_, err = copyExactly(s.conn, s.proxyConn.reader, rest)
 	}
 	if err != nil {
 		logForwardError(err, s.proxyConn.RemoteAddr(), s.conn.RemoteAddr())

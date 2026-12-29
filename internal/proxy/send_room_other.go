@@ -10,4 +10,4 @@ func newSendRoom(net.Conn) *sendRoom { return nil }
 
 func (*sendRoom) limit(bool) {}
 
-func boundWrites(client net.Conn) (bounded net.Conn, lift func()) { return client, func() {} }
+func boundWrites(client net.Conn, _ *sendRoom) net.Conn { return client }
