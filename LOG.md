@@ -827,3 +827,48 @@ that failed before.
 - **Why the comparison had not found them.** It had no limits of this kind, no
   small buffers and no head of that size in an answer. The three sizes around 4 KiB
   are in it now.
+
+### S6 p99 on one core, cause not found
+
+The acceptance race gave 1.045 [1.008, 1.827] over 24 blocks. Nine blocks of round
+four were above 0.43 ms, against one of round three. The search ran on the VPS, with
+a load generator that wrote down each request. Slow means above 0.3 ms. No code changed.
+
+**The slow state did not show as something of round four.** Figures are p99 of round
+four over round three, paired by block:
+
+| Runs | Pairs | p99 |
+| --- | ---: | --- |
+| 5 s, 33,000 requests a second | 28 | 0.84 [0.64, 1.06] |
+| 5 s, 50,000 requests a second | 10 | 0.79 [0.31, 1.96] |
+
+In 120 pairs of short runs, the number of slow requests in the first 50 ms was also the
+same: round four had more of them with a chance of 0.50 ± 0.04. The intervals are wide. At
+33,000 requests the upper end is a loss of 6 % on this machine, at 50,000 it is a loss of 96 %.
+
+- **Which requests are slow.** Those of all fast clients at once, in short stretches
+  spread over the run, in both versions. At 33,000 requests a second they touch 2 to 39 %
+  of all windows of 10 ms, so the slow state comes and goes and never lasts for a run.
+  No moment after the first 10 ms stands out.
+- **One part is the machine.** In 14 runs with a sampler, the slowest had a p99 of
+  6.2 ms, and 86 % of its slow requests fell in moments when the hypervisor took the
+  CPU away. The other runs had almost no such moments, so their stretches are unexplained.
+
+What S6 has and S1 has not is the start. The slow readers connect just before the
+measurement, and each fast client has sent only one request by then:
+
+| Suspect | Test | Result |
+| --- | --- | --- |
+| A request leaves the loop and holds it up | A build that counts the moves, 5 runs of 5 s | Each client moved in once, and none left |
+| The first long answer of a connection takes the general path, which copies it in one go while the fast clients wait. Round three does it too | Four times as many slow readers, and a trial build that splices this body | Only the first 5 ms are slow, also with 256 readers. The p99 of the trial over round four in 60 short pairs: 0.90 [0.59, 1.19] |
+| All clients move to the loop at the same moment | 400 fast clients, and a trial build that never moves them | A small peak at the time of the moves. p90 is 0.21 ms there against 0.15 to 0.16 ms, but the paired interval reaches 1 |
+| The slow readers wake together each 250 ms or later | Slow requests by time, over 28 runs | Nothing |
+
+- **Why neither suspect explains it.** One percent of the requests sets p99, which is 50 ms
+  of a run of 5 s. The first 10 ms are a fifth of that. They can push a run over an edge
+  that it has almost reached, but not make it slow.
+- **Nothing was repaired.** Splicing the first long body did not lower p99 by more than
+  the noise, so it stays out. There is no slow state here that a repair could remove.
+- **What would find it.** The race on the laptop, with the time and the duration of each
+  request. If the slow blocks have their slow requests in the first 10 ms, the start is
+  the cause. If they are spread out, it is something that the VPS does not have.

@@ -33,8 +33,10 @@ limit of 1.25 after 24 blocks, and the rules allow no more.
 | Rust | S1 p99, one core | 1.363 [0.881, 1.737] | 1.068 [0.922, 1.477] |
 | Rust | S2 p99, two cores | 1.564 [0.887, 2.432] | 0.944 [0.616, 1.589] |
 
-**Go's S6 looks like a real cost.** The new program has a slow state. Its p99 was above 0.43 ms in 9 of 24 blocks, and the old
-one's in 1 of 24; all other blocks lie between 0.25 and 0.43. We chose that border after we had seen the data. Go looks for the cause.
+**Go's S6 is no worse in a new session.** In the race its p99 was above 0.43 ms in 9 of 24 blocks and the old program's in 1 of 24, a
+border that we chose after we had seen the data. So we fixed the border and ran S6 alone, 48 new paired blocks: 8 of 48 against 6 of 48
+(Fisher, one-sided, p 0.39), and a p99 of 1.011 [0.945, 1.051]. Both programs have the slow state, so it comes from the machine
+or from something that they share. Go had searched for it on the VPS and found nothing in its program either.
 Rust's two figures were worse in the first session and not in the second.
 
 Two losses are real and allowed: S2 CPU of Blood on two cores 1.049 [1.025, 1.087] over 24 blocks, and its S1max 0.979 [0.974, 0.985].
