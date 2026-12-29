@@ -80,8 +80,9 @@ func TestLoopWaitPoll(t *testing.T) {
 	if _, err := syscall.Write(fds[1], []byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	if n := w.poll(ep, events[:]); n != 1 || events[0].Fd != 7 {
-		t.Errorf("%d events, first %+v, want one with 7", n, events[0])
+	n := w.poll(ep, events[:])
+	if first := events[0].Fd; n != 1 || first != 7 {
+		t.Errorf("%d events, the first with %d, want one with 7", n, first)
 	}
 	_ = syscall.Close(ep)
 	if n := w.poll(ep, events[:]); n != 0 || !w.never {
