@@ -136,7 +136,7 @@ fn credentials(options: &Options) -> Result<(Kerberos, Secret), String> {
 /// Serves until a signal. Returns whether every session ended in time, or `None` if start-up
 /// failed.
 async fn serve(options: &Options, tokens: queue::Tokens) -> Option<bool> {
-    let listener = match server::listen(&options.addr).await {
+    let listener = match server::listen(&options.addr, options.keepalive.limit()).await {
         Ok(listener) => listener,
         Err(error) => {
             log!(Error, "failed to listen", "error" => error.to_string(), "addr" => options.addr);

@@ -2,7 +2,8 @@
 //!
 //! A read ends at an urgent mark, although more bytes may have arrived behind it. tokio takes a short
 //! read for the last byte and waits for the next event, which may never come. So here the system tells
-//! with each read how much is left. That needs no further system call for a message.
+//! with each read how much is left, once `count_left` has asked for it. That needs no further system call
+//! for a message.
 
 use std::io;
 use std::os::fd::AsRawFd;
@@ -33,9 +34,6 @@ impl Receive {
         tcp: &TcpStream,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if *self == Self::New {
-            count_left(tcp);
-        }
         loop {
             let event = tcp.poll_read_ready(cx)?.is_ready();
             // A task that has used up its turn gets another one, whatever is left here.
@@ -91,13 +89,14 @@ fn would_block<T>(result: &io::Result<T>) -> bool {
 }
 
 /// From now on a read says how much is left. Without that each read has to be followed by another.
-fn count_left(tcp: &TcpStream) {
+/// Sockets that a listener accepts have this from it.
+pub(crate) fn count_left(socket: &impl AsRawFd) {
     let on: libc::c_int = 1;
     let size = libc::socklen_t::try_from(size_of_val(&on)).expect("four");
     // SAFETY: the option takes one int, which outlives the call.
     unsafe {
         let on = (&raw const on).cast();
-        libc::setsockopt(tcp.as_raw_fd(), libc::SOL_TCP, libc::TCP_INQ, on, size);
+        libc::setsockopt(socket.as_raw_fd(), libc::SOL_TCP, libc::TCP_INQ, on, size);
     }
 }
 

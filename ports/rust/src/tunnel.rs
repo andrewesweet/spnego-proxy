@@ -17,7 +17,7 @@ use tokio::net::TcpStream;
 use tokio::task::coop::unconstrained;
 use tokio::time::{Instant, Sleep, sleep_until};
 
-use crate::receive::Receive;
+use crate::receive::{Receive, count_left};
 use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
 const COPY_BUFFER: usize = 64 * 1024;
@@ -175,6 +175,8 @@ pub struct Tracked<S> {
     /// Only below TLS, where not every byte belongs to the tunnel.
     records: Option<Records>,
     receive: Receive,
+    /// Reads count what is left, also before the tunnel.
+    counts: bool,
     activity: Arc<Activity>,
 }
 
@@ -222,6 +224,7 @@ impl<S> Tracked<S> {
             side,
             records: None,
             receive: Receive::default(),
+            counts: false,
             activity,
         }
     }
@@ -231,6 +234,22 @@ impl<S> Tracked<S> {
         Self {
             records: Some(Records::default()),
             ..Self::new(inner, side, activity)
+        }
+    }
+
+    /// For a connection that is about to become a tunnel. If nothing has been read from it, then the
+    /// tunnel knows from its first read on what is left, and need not look before it waits.
+    pub(crate) fn count(&mut self, untouched: bool)
+    where
+        S: Socket,
+    {
+        let Some(tcp) = self.inner.socket() else {
+            return;
+        };
+        count_left(tcp);
+        self.counts = true;
+        if untouched {
+            self.receive = Receive::Drained;
         }
     }
 
@@ -258,7 +277,9 @@ impl<S: AsyncRead + Unpin + Socket> AsyncRead for Tracked<S> {
         let this = &mut *self;
         // Heads and bodies outside a tunnel are read as usual.
         let result = ready!(match this.inner.socket() {
-            Some(tcp) if this.activity.started() => this.receive.poll(cx, tcp, buf),
+            Some(tcp) if this.counts || this.activity.started() => {
+                this.receive.poll(cx, tcp, buf)
+            }
             _ => Pin::new(&mut this.inner).poll_read(cx, buf),
         });
         if let Some(records) = &mut self.records {

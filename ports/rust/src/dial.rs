@@ -122,6 +122,15 @@ impl Conn {
         quiet.then_some(self)
     }
 
+    /// Prepares the connection for a tunnel, before anything is sent on it.
+    pub(crate) fn count(&mut self) {
+        match &mut self.stream {
+            Stream::Plain(tcp) => tcp.count(true),
+            // The handshake has read from it.
+            Stream::Tls(tls) => tls.get_mut().0.count(false),
+        }
+    }
+
     pub fn activity(&self) -> Arc<Activity> {
         let tcp = match &self.stream {
             Stream::Plain(tcp) => tcp,
@@ -190,7 +199,7 @@ impl Dialer {
             }
             connect(deadline, &addresses, speaker).await?
         };
-        self.tune(&stream);
+        tune(&SockRef::from(&stream), self.keepalive);
         let activity = Arc::new(Activity::new());
         let stream = match tls {
             None => Stream::Plain(Tracked::new(stream, Side::Server, activity)),
@@ -216,15 +225,17 @@ impl Dialer {
         })
     }
 
-    /// Sets the options every socket of the proxy has. A socket that refuses them still works.
-    pub fn tune(&self, stream: &TcpStream) {
-        let _ = stream.set_nodelay(true);
-        if let Some(period) = self.keepalive {
-            // The kernel counts in whole seconds and refuses zero.
-            let period = period.max(Duration::from_secs(1));
-            let probes = TcpKeepalive::new().with_time(period).with_interval(period);
-            let _ = SockRef::from(stream).set_tcp_keepalive(&probes);
-        }
+}
+
+/// Sets the options every socket of the proxy has. A socket that refuses them still works. Those
+/// that a listener accepts have the options of the listener.
+pub fn tune(socket: &SockRef<'_>, keepalive: Option<Duration>) {
+    let _ = socket.set_tcp_nodelay(true);
+    if let Some(period) = keepalive {
+        // The kernel counts in whole seconds and refuses zero.
+        let period = period.max(Duration::from_secs(1));
+        let probes = TcpKeepalive::new().with_time(period).with_interval(period);
+        let _ = socket.set_tcp_keepalive(&probes);
     }
 }
 

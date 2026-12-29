@@ -192,7 +192,6 @@ async fn converse(
     config: Arc<Config>,
     shutdown: CancellationToken,
 ) -> Option<Box<Tunnel>> {
-    config.dialer.tune(&client);
     log!(Debug, "new client", "client_addr" => client_addr);
     let stopping = pin!(shutdown.cancelled());
     let mut session = Session {
@@ -773,6 +772,7 @@ impl Session<'_, '_> {
                 Ok(parts) => parts,
                 Err(error) => return self.answer(error, true).await,
             };
+            conn.count();
             head.fields
                 .set(name::PROXY_AUTHORIZATION, format_args!("Negotiate {token}"));
             match self.connect_upstream(&mut conn, &head, deadline).await {
@@ -880,7 +880,8 @@ impl Session<'_, '_> {
             result = self.dial_direct(&target, "CONNECT", deadline) => result,
         };
         match result {
-            Ok(conn) => {
+            Ok(mut conn) => {
+                conn.count();
                 let pseudonym = &self.config.pseudonym;
                 let answer = format!("HTTP/1.1 200 OK\r\nVia: 1.1 {pseudonym}\r\n\r\n");
                 self.open_tunnel(conn, answer.into_bytes(), head)
