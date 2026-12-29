@@ -10,6 +10,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 use std::ptr;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,12 +19,15 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use zeroize::Zeroizing;
 
-use super::password::{Login, LoginError, Proof, Tickets, refresh_deadline};
+use super::password::{Login, LoginError, Password, Proof, Tickets, refresh_deadline};
 use super::{Lent, Mint};
 
+mod der;
 mod discovery;
+mod key;
 mod stamp;
 mod template;
+use der::encode as der;
 use discovery::Kdcs;
 use stamp::Clock;
 use template::{Fresh, Template};
@@ -36,6 +40,7 @@ mod ffi {
     pub type Context = *mut c_void;
     pub type Principal = *mut c_void;
     pub type Cache = *mut c_void;
+    pub type Keytab = *mut c_void;
     pub type InitCreds = *mut c_void;
     pub type AuthContext = *mut c_void;
     pub type Key = *mut c_void;
@@ -73,6 +78,16 @@ mod ffi {
         pub contents: *mut u8,
     }
 
+    /// `krb5_keytab_entry`.
+    #[repr(C)]
+    pub struct KeytabEntry {
+        pub magic: i32,
+        pub principal: Principal,
+        pub timestamp: i32,
+        pub version: u32,
+        pub key: KeyBlock,
+    }
+
     /// `krb5_enc_data`.
     #[repr(C)]
     pub struct Encrypted {
@@ -101,6 +116,7 @@ mod ffi {
     const _: () = assert!(size_of::<Creds>() == 120);
     const _: () = assert!(std::mem::offset_of!(Creds, times) == 48);
     const _: () = assert!(size_of::<Encrypted>() == 32);
+    const _: () = assert!(size_of::<KeytabEntry>() == 48);
 
     pub const PREAUTH_FAILED: Code = -1_765_328_360;
     pub const KDCREP_SKEW: Code = -1_765_328_236;
@@ -153,6 +169,16 @@ mod ffi {
             login: InitCreds,
             password: *const c_char,
         ) -> Code;
+        pub fn krb5_init_creds_set_keytab(
+            context: Context,
+            login: InitCreds,
+            keytab: Keytab,
+        ) -> Code;
+        pub fn krb5_principal2salt(context: Context, principal: Principal, out: *mut Data) -> Code;
+        pub fn krb5_kt_resolve(context: Context, name: *const c_char, out: *mut Keytab) -> Code;
+        pub fn krb5_kt_add_entry(context: Context, keytab: Keytab, entry: *mut KeytabEntry)
+        -> Code;
+        pub fn krb5_kt_close(context: Context, keytab: Keytab) -> Code;
         pub fn krb5_get_init_creds_opt_alloc(context: Context, opt: *mut *mut c_void) -> Code;
         pub fn krb5_get_init_creds_opt_set_renew_life(opt: *mut c_void, seconds: i32);
         pub fn krb5_get_init_creds_opt_free(context: Context, opt: *mut c_void);
@@ -359,7 +385,7 @@ impl Drop for Tgs {
 }
 
 enum Exchange<'a> {
-    Login(&'a InitCreds),
+    Login(&'a InitCreds, &'a Principal),
     Service(&'a Tgs),
 }
 
@@ -449,6 +475,92 @@ impl Context {
         check_grant(times, now, skew.cast_unsigned()).map_err(|e| LoginError::Failed(e.into()))
     }
 
+    /// The number in the error of a KDC.
+    fn error_number(&self, message: &ffi::Data) -> Result<u32, LoginError> {
+        let mut error = ptr::null_mut();
+        // SAFETY: the message is only read, and the decoded error is read and freed only on
+        // success, before the context can go away.
+        unsafe {
+            self.check(ffi::krb5_rd_error(self.0, message, &raw mut error))?;
+            let number = (*error).code;
+            ffi::krb5_free_error(self.0, error);
+            Ok(number)
+        }
+    }
+
+    /// Gives a login its password, with the NUL that C wants.
+    fn give(&self, login: &InitCreds, password: &Password) -> Result<(), LoginError> {
+        let password = password.as_ptr().cast();
+        // SAFETY: the password has no NUL but the one at its end, and MIT copies it.
+        self.check(unsafe { ffi::krb5_init_creds_set_password(self.0, login.0, password) })?;
+        Ok(())
+    }
+
+    /// Gives a login what it needs for a proof: a keytab with the key that `reply` asks for, or
+    /// else the password. The login needs the keytab for as long as it goes on.
+    fn prove(
+        self: &Rc<Self>,
+        login: &InitCreds,
+        client: &Principal,
+        mut password: Password,
+        request: &[u8],
+        reply: &[u8],
+    ) -> Result<(Password, Option<(Keytab, key::Kind)>), LoginError> {
+        let key = key::wanted(request, reply)
+            .and_then(|wanted| Some((self.keytab(client, &wanted, &password)?, wanted.kind)));
+        password.push(0);
+        if let Some((keytab, _)) = &key {
+            // SAFETY: context, login and keytab are live, and the caller keeps the keytab.
+            self.check(unsafe { ffi::krb5_init_creds_set_keytab(self.0, login.0, keytab.0) })?;
+        } else {
+            self.give(login, &password)?;
+        }
+        Ok((password, key))
+    }
+
+    /// Makes the key that the KDC wants.
+    fn keytab(
+        self: &Rc<Self>,
+        client: &Principal,
+        wanted: &key::Wanted<'_>,
+        password: &[u8],
+    ) -> Option<Keytab> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut usual = Request(ffi::Data::EMPTY, Rc::clone(self));
+        if wanted.salt.is_none() {
+            // SAFETY: context and principal are live, and `usual` can hold the result.
+            let code = unsafe { ffi::krb5_principal2salt(self.0, client.0, &raw mut usual.0) };
+            if code != 0 {
+                return None;
+            }
+        }
+        let mut key = key::derive(wanted, password, wanted.salt.unwrap_or(usual.bytes()))?;
+        let name = format!("MEMORY:login-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let name = CString::new(name).ok()?;
+        let mut raw = ptr::null_mut();
+        // SAFETY: the context is live, the name is terminated, and `raw` can hold the result.
+        if unsafe { ffi::krb5_kt_resolve(self.0, name.as_ptr(), &raw mut raw) } != 0 {
+            return None;
+        }
+        let keytab = Keytab(raw, Rc::clone(self));
+        let mut entry = ffi::KeytabEntry {
+            magic: 0,
+            principal: client.0,
+            timestamp: 0,
+            version: 0,
+            key: ffi::KeyBlock {
+                magic: 0,
+                kind: wanted.kind as i32,
+                length: key.len().try_into().ok()?,
+                contents: key.as_mut_ptr(),
+            },
+        };
+        // SAFETY: context and keytab are live. The call copies the entry, whose principal and key
+        // outlive it.
+        let code = unsafe { ffi::krb5_kt_add_entry(self.0, keytab.0, &raw mut entry) };
+        (code == 0).then_some(keytab)
+    }
+
     /// MIT builds and checks every message. We own the transport so that it can
     /// neither retransmit a proof nor outlive the one deadline for AS and TGS.
     fn exchange(
@@ -458,6 +570,9 @@ impl Context {
         deadline: Instant,
     ) -> Result<(), LoginError> {
         let mut reply = Vec::<u8>::new();
+        let mut first = Vec::new();
+        // The login uses the keytabs until the exchange ends.
+        let mut keys = Vec::new();
         loop {
             if Instant::now() >= deadline {
                 return Err(LoginError::Failed("KDC timeout".into()));
@@ -470,22 +585,13 @@ impl Context {
             // Preserve the actual KDC response even if MIT maps it to a
             // different local error or tries another pre-authentication method.
             let protocol = if reply.first() == Some(&0x7e) {
-                let mut error = ptr::null_mut();
-                // SAFETY: input borrows reply, and the decoded error is read and freed
-                // only on success, before the context can go away.
-                let number = unsafe {
-                    self.check(ffi::krb5_rd_error(self.0, &raw const input, &raw mut error))?;
-                    let number = (*error).code;
-                    ffi::krb5_free_error(self.0, error);
-                    number
-                };
-                Some(number)
+                Some(self.error_number(&input)?)
             } else {
                 None
             };
             match (kind, protocol) {
                 (Exchange::Service(_), Some(n @ (20 | 31 | 32 | 44))) => self.check(kdc_code(n))?,
-                (Exchange::Login(_), Some(24)) if proof.as_ref().is_some_and(|p| p.sent) => {
+                (Exchange::Login(..), Some(24)) if proof.as_ref().is_some_and(|p| p.sent) => {
                     self.check(ffi::PREAUTH_FAILED)?;
                 }
                 _ => {}
@@ -493,22 +599,26 @@ impl Context {
             let mut out = Request(ffi::Data::EMPTY, Rc::clone(self));
             let mut realm = Request(ffi::Data::EMPTY, Rc::clone(self));
             let mut flags = 0;
-            if let (Exchange::Login(login), Some(p)) = (kind, proof.as_deref_mut())
+            if let (Exchange::Login(login, client), Some(p)) = (kind, proof.as_deref_mut())
                 && !reply.is_empty()
                 && !p.sent
             {
-                let mut password = p.read()?;
-                password.push(0);
-                // SAFETY: read rejects embedded NULs. MIT copies the terminated password.
-                self.check(unsafe {
-                    ffi::krb5_init_creds_set_password(self.0, login.0, password.as_ptr().cast())
-                })?;
+                keys.push(self.prove(login, client, p.read()?, &first, &reply)?);
+            }
+            // A KDC may encrypt its answer for another type than it asked for. Only the password
+            // has a key for that one.
+            if let (Exchange::Login(login, _), Some((password, Some((_, kind))))) =
+                (kind, keys.last())
+                && reply.first() == Some(&key::AS_REP)
+                && !key::answers(&reply, *kind)
+            {
+                self.give(login, password)?;
             }
             // SAFETY: the exchange belongs to this context, input borrows reply for
             // this call only, and both output buffers are freed by Request.
             let code = unsafe {
                 match kind {
-                    Exchange::Login(login) => ffi::krb5_init_creds_step(
+                    Exchange::Login(login, _) => ffi::krb5_init_creds_step(
                         self.0,
                         login.0,
                         &raw mut input,
@@ -551,6 +661,9 @@ impl Context {
                 ));
             }
             let hosts = self.kdcs(realm.bytes())?;
+            if first.is_empty() {
+                first.extend_from_slice(out.bytes());
+            }
             reply = self.1.request(
                 hosts,
                 out.bytes(),
@@ -730,6 +843,16 @@ impl Drop for InitCreds {
     fn drop(&mut self) {
         // SAFETY: the login came from this context and is freed once.
         unsafe { ffi::krb5_init_creds_free(self.1.0, self.0) };
+    }
+}
+
+/// A `MEMORY:` keytab. The library wipes its keys at the end.
+struct Keytab(ffi::Keytab, Rc<Context>);
+
+impl Drop for Keytab {
+    fn drop(&mut self) {
+        // SAFETY: the keytab came from this context and is closed once.
+        unsafe { ffi::krb5_kt_close(self.1.0, self.0) };
     }
 }
 
@@ -1071,25 +1194,6 @@ impl Drop for Request {
     }
 }
 
-/// One DER element, whose content is the concatenation of `parts`.
-fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
-    let length: usize = parts.iter().map(|part| part.len()).sum();
-    let mut out = Vec::with_capacity(length + 6);
-    out.push(tag);
-    let bytes = length.to_be_bytes();
-    let digits = &bytes[bytes.iter().take_while(|&&b| b == 0).count()..];
-    if length >= 0x80 {
-        out.push(0x80 | u8::try_from(digits.len()).unwrap_or_default());
-        out.extend_from_slice(digits);
-    } else {
-        out.push(bytes[bytes.len() - 1]);
-    }
-    for part in parts {
-        out.extend_from_slice(part);
-    }
-    out
-}
-
 /// Wraps an AP-REQ in a Kerberos token (RFC 4121 §4.1) and that in a `NegTokenInit` that offers
 /// only Kerberos (RFC 4178 §4.2.1).
 fn first_token(request: &[u8]) -> Vec<u8> {
@@ -1179,7 +1283,7 @@ impl Login for Kerberos {
             )
         })?;
         let login = InitCreds(raw, Rc::clone(&context));
-        context.exchange(&Exchange::Login(&login), Some(proof), deadline)?;
+        context.exchange(&Exchange::Login(&login, &client), Some(proof), deadline)?;
         // The AS exchange succeeded even if local policy rejects the grant.
         proof.accepted = true;
         // SAFETY: `Creds` is plain integers and pointers, for which zero is a valid value.

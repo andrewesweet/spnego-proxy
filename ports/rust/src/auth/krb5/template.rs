@@ -11,12 +11,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use zeroize::Zeroizing;
 
-use super::{der, first_token};
+use super::der::{INTEGER, OCTETS, SEQUENCE, element, encode as der, whole};
+use super::first_token;
 
-const INTEGER: u8 = 0x02;
-const OCTETS: u8 = 0x04;
 const TIME: u8 = 0x18;
-const SEQUENCE: u8 = 0x30;
 const AP_REQ: u8 = 0x6e;
 const AUTHENTICATOR: u8 = 0x62;
 
@@ -144,30 +142,6 @@ impl Template {
         STANDARD.encode_string(end, &mut token);
         self.start = Some(start);
         token
-    }
-}
-
-/// Splits one DER element off: its tag, its content and what follows it.
-fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let (&[tag, length], mut rest) = input.split_first_chunk()?;
-    let mut length = usize::from(length);
-    if length >= 0x80 {
-        let digits;
-        (digits, rest) = rest.split_at_checked(length - 0x80)?;
-        if digits.len() > 4 {
-            return None;
-        }
-        length = digits.iter().fold(0, |n, &d| n << 8 | usize::from(d));
-    }
-    let (content, rest) = rest.split_at_checked(length)?;
-    Some((tag, content, rest))
-}
-
-/// The content of the only element in the input.
-fn whole(input: &[u8], tag: u8) -> Option<&[u8]> {
-    match element(input)? {
-        (found, content, []) if found == tag => Some(content),
-        _ => None,
     }
 }
 

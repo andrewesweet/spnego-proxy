@@ -74,6 +74,7 @@ mod ffi {
     }
 }
 
+const AES128: i32 = 17;
 const AES256: i32 = 18;
 /// What encryption adds: a block of confounder and a truncated HMAC.
 const OVERHEAD: usize = 28;
@@ -89,16 +90,16 @@ fn data(bytes: &mut [u8]) -> ffi::Data {
 fn key(bytes: &mut [u8]) -> ffi::Key {
     ffi::Key {
         magic: 0,
-        kind: AES256,
+        kind: if bytes.len() == 16 { AES128 } else { AES256 },
         length: u32::try_from(bytes.len()).unwrap(),
         contents: bytes.as_mut_ptr(),
     }
 }
 
-fn sealed(bytes: &mut [u8]) -> ffi::Sealed {
+fn sealed(bytes: &mut [u8], kind: i32) -> ffi::Sealed {
     ffi::Sealed {
         magic: 0,
-        kind: AES256,
+        kind,
         version: 0,
         text: data(bytes),
     }
@@ -107,7 +108,8 @@ fn sealed(bytes: &mut [u8]) -> ffi::Sealed {
 fn encrypt(secret: &[u8], usage: i32, plain: &[u8]) -> Vec<u8> {
     let (mut secret, mut plain) = (secret.to_vec(), plain.to_vec());
     let mut out = vec![0; plain.len() + OVERHEAD];
-    let (key, input, mut output) = (key(&mut secret), data(&mut plain), sealed(&mut out));
+    let key = key(&mut secret);
+    let (input, mut output) = (data(&mut plain), sealed(&mut out, key.kind));
     // SAFETY: libk5crypto ignores the context. Every pointer is to a live buffer of its length.
     let code = unsafe {
         ffi::krb5_c_encrypt(
@@ -126,7 +128,8 @@ fn encrypt(secret: &[u8], usage: i32, plain: &[u8]) -> Vec<u8> {
 fn decrypt(secret: &[u8], usage: i32, text: &[u8]) -> Vec<u8> {
     let (mut secret, mut text) = (secret.to_vec(), text.to_vec());
     let mut out = vec![0; text.len()];
-    let (key, input, mut output) = (key(&mut secret), sealed(&mut text), data(&mut out));
+    let key = key(&mut secret);
+    let (input, mut output) = (sealed(&mut text, key.kind), data(&mut out));
     // SAFETY: as in `encrypt`.
     let code = unsafe {
         ffi::krb5_c_decrypt(
@@ -144,7 +147,7 @@ fn decrypt(secret: &[u8], usage: i32, text: &[u8]) -> Vec<u8> {
     out
 }
 
-fn password_key(password: &str, salt: &str) -> Vec<u8> {
+fn password_key(password: &str, salt: &str, kind: i32) -> Vec<u8> {
     let (mut password, mut salt) = (password.as_bytes().to_vec(), salt.as_bytes().to_vec());
     let mut out = vec![0; 32];
     let (text, salt, mut made) = (data(&mut password), data(&mut salt), key(&mut out));
@@ -153,7 +156,7 @@ fn password_key(password: &str, salt: &str) -> Vec<u8> {
     unsafe {
         let code = ffi::krb5_c_string_to_key(
             std::ptr::null_mut(),
-            AES256,
+            kind,
             &raw const text,
             &raw const salt,
             &raw mut made,
@@ -222,8 +225,11 @@ fn cipher(encrypted: &[u8]) -> &[u8] {
     inside(field(encrypted, 2))
 }
 
-fn encrypted(cipher: &[u8]) -> Vec<u8> {
-    sequence(&[(0, integer(18)), (2, der(4, &[cipher]))])
+fn encrypted(cipher: &[u8], kind: i32) -> Vec<u8> {
+    sequence(&[
+        (0, integer(kind.try_into().unwrap())),
+        (2, der(4, &[cipher])),
+    ])
 }
 
 /// What the KDC does next, and what it has seen.
@@ -235,6 +241,50 @@ struct Plan {
     service: VecDeque<Vec<u8>>,
     logins: usize,
     services: usize,
+    /// Whether a login has to prove that it knows this password, with its AES256 key.
+    proof: Option<&'static str>,
+    /// The encryption type of the answer to a login.
+    kind: i32,
+}
+
+/// The encrypted time of a login, if it brings one.
+fn proof_of(message: &[u8]) -> Option<Vec<u8>> {
+    let mut fields = inside(message);
+    while split(fields).0 != 0xa3 {
+        fields = split(fields).2;
+        // The body comes after all proofs.
+        if split(fields).0 == 0xa4 {
+            return None;
+        }
+    }
+    let mut methods = inside(inside(fields));
+    while !methods.is_empty() {
+        if inside(field(methods, 1)) == [2] {
+            return Some(inside(field(methods, 2)).to_vec());
+        }
+        methods = split(methods).2;
+    }
+    None
+}
+
+/// `KDC_ERR_PREAUTH_REQUIRED` with the salt for both types.
+fn asks_for_proof(realm: &str, salt: &str) -> Vec<u8> {
+    let entry = |kind| sequence(&[(0, integer(kind)), (1, der(0x1b, &[salt.as_bytes()]))]);
+    let entries = der(0x30, &[&entry(18), &entry(17)]);
+    let method = |kind, value: &[u8]| sequence(&[(1, integer(kind)), (2, der(4, &[value]))]);
+    let methods = der(0x30, &[&method(2, &[]), &method(19, &entries)]);
+    let name = sequence(&[(0, integer(2)), (1, der(0x30, &[&der(0x1b, &[b"krbtgt"])]))]);
+    let error = sequence(&[
+        (0, integer(5)),
+        (1, integer(30)),
+        (4, time(SystemTime::now())),
+        (5, integer(0)),
+        (6, integer(25)),
+        (9, der(0x1b, &[realm.as_bytes()])),
+        (10, name),
+        (12, der(4, &[&methods])),
+    ]);
+    der(0x7e, &[&error])
 }
 
 type Kdc = Arc<Mutex<Plan>>;
@@ -257,9 +307,17 @@ impl Plan {
         let login = request[0] == 0x6a;
         let message = inside(request);
         let body = field(message, 4);
-        let (client, reply_key, usage, session, times) = if login {
+        let (client, mut reply_key, usage, session, times) = if login {
             self.logins += 1;
-            let key = password_key(PASSWORD, &format!("{}user", self.realm));
+            let salt = format!("{}user", self.realm);
+            if let Some(password) = self.proof {
+                let Some(proof) = proof_of(message) else {
+                    return asks_for_proof(&self.realm, &salt);
+                };
+                // Any other password would panic here, and the login would get no answer.
+                decrypt(&password_key(password, &salt, AES256), 1, cipher(&proof));
+            }
+            let key = password_key(PASSWORD, &salt, self.kind);
             let client = field(body, 1).to_vec();
             (client, key, 3, SESSION.to_vec(), self.login)
         } else {
@@ -294,7 +352,7 @@ impl Plan {
             (0, integer(5)),
             (1, realm.clone()),
             (2, service),
-            (3, encrypted(b"only the service can read this")),
+            (3, encrypted(b"only the service can read this", AES256)),
         ]);
         let kind = if login { 11 } else { 13 };
         let reply = sequence(&[
@@ -303,7 +361,10 @@ impl Plan {
             (3, realm),
             (4, client),
             (5, der(0x61, &[&ticket])),
-            (6, encrypted(&encrypt(&reply_key, usage, &part))),
+            (
+                6,
+                encrypted(&encrypt(&reply_key, usage, &part), key(&mut reply_key).kind),
+            ),
         ]);
         der(0x60 | kind, &[&reply])
     }
@@ -320,7 +381,7 @@ fn converse(stream: &mut TcpStream, plan: &Kdc) -> std::io::Result<()> {
 }
 
 /// One KDC for each test. libkrb5 finds them all in one file, named by the environment.
-static KDCS: LazyLock<[Kdc; 3]> = LazyLock::new(|| {
+static KDCS: LazyLock<[Kdc; 4]> = LazyLock::new(|| {
     let mut realms = b"[libdefaults]\n dns_lookup_kdc = false\n[realms]\n".to_vec();
     let mut hosts = b"[domain_realm]\n".to_vec();
     let kdcs = std::array::from_fn(|n| {
@@ -334,6 +395,8 @@ static KDCS: LazyLock<[Kdc; 3]> = LazyLock::new(|| {
             service: VecDeque::new(),
             logins: 0,
             services: 0,
+            proof: None,
+            kind: AES256,
         }));
         let kdc = Arc::clone(&plan);
         std::thread::spawn(move || {
@@ -547,4 +610,34 @@ fn an_expired_tgt_asks_for_no_service_ticket() {
     stamp(&proxy.token().unwrap(), GOOD);
     assert_eq!(proxy.traffic(), (2, 1));
     proxy.stop();
+}
+
+/// The proxy makes the key for the proof itself. A KDC may still encrypt its answer for another type
+/// of the same password, and may ask for no proof at all.
+#[test]
+fn a_login_works_with_the_key_of_any_type() {
+    let _turn = turn();
+    for (round, (proof, kind)) in [
+        (Some(PASSWORD), AES256),
+        (Some(PASSWORD), AES128),
+        (None, AES256),
+        (None, AES128),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let proxy = Proxy::start(3, 2, Duration::from_secs(60));
+        let (logins, services) = proxy.traffic();
+        assert_eq!(services, round);
+        {
+            let mut plan = proxy.kdc.lock().unwrap();
+            (plan.proof, plan.kind) = (proof, kind);
+        }
+        proxy.grant(&[GOOD]);
+        stamp(&proxy.token().unwrap(), GOOD);
+        // One question and one proof, or no question.
+        let expected = if proof.is_some() { 2 } else { 1 };
+        assert_eq!(proxy.traffic(), (logins + expected, services + 1));
+        proxy.stop();
+    }
 }
