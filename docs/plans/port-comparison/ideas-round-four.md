@@ -20,8 +20,8 @@ unless the row says otherwise. They show where to look and prove no gain.
 | The table of resting tunnels passes messages on, and a tunnel starts only for steady traffic | Rust | CPU of the whole S5 run 0.121 s instead of 0.147, median echo 0.795 [0.609, 1.043]; on two cores the echo took 1.359 [0.938, 2.089] | yes |
 | One timer that rings before all limits, so that a new limit wakes no thread | Rust | S2 CPU on two cores 1.032 [0.961, 1.106], although the wake-ups for each tunnel fell from 2.9 to 0.7 | no |
 
-Go's S1max idea is the largest gain of the round. It may have a cost in the p99 of S6;
-[the results](results-round-four.md) show it.
+Go's S1max idea is the largest gain of the round. A possible cost in the p99 of S6 did not come back in a
+[session of its own](results-round-four.md).
 
 ## Tried on a development machine and dropped before a race
 
