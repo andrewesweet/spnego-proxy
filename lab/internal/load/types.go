@@ -65,6 +65,9 @@ type Config struct {
 	Tunnels int
 	Bytes   int64
 	Chunk   int
+	// WriteChunks is how many chunks go out with one call. More save the
+	// generator CPU, and reach the proxy as larger bursts.
+	WriteChunks int
 	// S5
 	IdleTunnels int
 	Hold        time.Duration
@@ -295,6 +298,7 @@ func (c *Config) normalize() error {
 		if c.Chunk <= 0 {
 			c.Chunk = 64 << 10
 		}
+		c.WriteChunks = max(1, c.WriteChunks)
 	case ModeS5:
 		if c.IdleTunnels < 0 {
 			return errors.New("load: negative IdleTunnels")

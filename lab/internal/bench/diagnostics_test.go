@@ -74,7 +74,7 @@ func TestTransferTime(t *testing.T) {
 func plantedS4(budget int, quickShare, slowShare float64) (rows []Row) {
 	for block := range 6 {
 		for _, name := range []string{"quick", "slow"} {
-			row := Row{Scenario: "S4", Version: scenarioVersions["S4"], Block: block, Contestant: name, Budget: budget, GitRevision: "r1", Valid: true,
+			row := Row{Scenario: "S4", Version: scenarioVersion("S4", budget), Block: block, Contestant: name, Budget: budget, GitRevision: "r1", Valid: true,
 				WallSeconds: 4, GenCPUShare: slowShare, Metrics: map[string]float64{"cpu_sec_per_gib": 1, "gib_per_s": 16}}
 			if name == "quick" {
 				row.WallSeconds, row.GenCPUShare = 3, quickShare

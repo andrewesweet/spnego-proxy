@@ -19,7 +19,7 @@ func (r *runner) initRow(scenario string, block, order int, c Contestant, budget
 		Contestant:    c.Name,
 		Mask:          mask,
 		Budget:        budget,
-		Version:       scenarioVersions[scenario],
+		Version:       scenarioVersion(scenario, budget),
 		Valid:         true,
 		Metrics:       map[string]float64{},
 		GitRevision:   r.revision,
@@ -317,12 +317,16 @@ func (r *runner) runS4(ctx context.Context, c Contestant, budget int, mask strin
 		Tunnels:     16,
 		Bytes:       r.opts.S4Bytes,
 		Chunk:       64 * 1024,
+		WriteChunks: 1,
 		Timeout:     10 * time.Second,
 		Drain:       2 * time.Second,
 		Lead:        20 * time.Millisecond,
 		Seed:        1,
 		SetGC:       true,
 		GCPercent:   -1,
+	}
+	if budget == 2 {
+		cfg.WriteChunks = 4 // 8 or 16 save the generator nothing more
 	}
 	r.opts.Workload.apply(&cfg)
 	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20, peaks: true})

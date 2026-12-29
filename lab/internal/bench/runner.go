@@ -409,6 +409,7 @@ func loadgenArgs(cfg load.Config) []string {
 		"-tunnels", strconv.Itoa(cfg.Tunnels),
 		"-bytes", strconv.FormatInt(cfg.Bytes, 10),
 		"-chunk", strconv.Itoa(cfg.Chunk),
+		"-write-chunks", strconv.Itoa(cfg.WriteChunks),
 		"-idle", strconv.Itoa(cfg.IdleTunnels),
 		"-hold", cfg.Hold.String(),
 		"-probe", strconv.Itoa(cfg.ProbeSize),

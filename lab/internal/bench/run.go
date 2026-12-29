@@ -51,7 +51,17 @@ var scenarioMetrics = map[string][]string{
 // Version 2 of S7 drops the figures of a step in which the generator was too busy.
 // Version 3 has one queue for the arrivals that wait, without a goroutine for each.
 // Its proxy has room for the connection of the probe beside the 512 of the load.
+//
+// Version 3 of S4 exists only with two CPUs. Its generator sends 256 KiB with one
+// call in place of 64, as it was too busy there to rank the proxies.
 var scenarioVersions = map[string]int{"S2": 2, "S3": 2, "S4": 2, "S7": 3}
+
+func scenarioVersion(scenario string, budget int) int {
+	if scenario == "S4" && budget == 2 {
+		return 3
+	}
+	return scenarioVersions[scenario]
+}
 
 // diagnosticMetrics are shown beside scenarioMetrics and never win.
 var diagnosticMetrics = map[string][]string{

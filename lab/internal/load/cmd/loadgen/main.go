@@ -54,6 +54,7 @@ func main() {
 	flag.IntVar(&cfg.Tunnels, "tunnels", 0, "bulk tunnel count (S4)")
 	flag.Int64Var(&cfg.Bytes, "bytes", 0, "total payload bytes per direction (S4)")
 	flag.IntVar(&cfg.Chunk, "chunk", 0, "bulk chunk bytes (S4)")
+	flag.IntVar(&cfg.WriteChunks, "write-chunks", 1, "chunks sent with one call (S4)")
 	flag.IntVar(&cfg.IdleTunnels, "idle", 0, "idle tunnel count (S5)")
 	flag.DurationVar(&hold, "hold", time.Second, "idle hold duration (S5)")
 	flag.IntVar(&cfg.ProbeSize, "probe", 0, "idle probe payload bytes (S5)")

@@ -130,7 +130,7 @@ func TestBulkFaults(t *testing.T) {
 			cfg.Timeout = 700 * time.Millisecond
 			cfg.Drain = 2 * time.Second
 			cfg.Upload, cfg.Conns, cfg.BodySize, cfg.Duration, cfg.Rate = dir.up, 2, size, 100*time.Millisecond, 40
-			cfg.Tunnels, cfg.Bytes = 2, 2*size
+			cfg.Tunnels, cfg.Bytes, cfg.WriteChunks = 2, 2*size, 4
 			res, err := Run(context.Background(), cfg)
 			if err != nil {
 				t.Fatal(err)

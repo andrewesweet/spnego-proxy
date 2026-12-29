@@ -76,3 +76,12 @@ func TestPoolRefusesAnotherVersion(t *testing.T) {
 		t.Errorf("old and new S4 were pooled: %v", err)
 	}
 }
+
+// S4 with one CPU stays as it was, so that its older rows can still be pooled.
+func TestS4Version(t *testing.T) {
+	for budget, want := range map[int]int{1: 2, 2: 3} {
+		if row := new(runner).initRow("S4", 0, 0, Contestant{}, budget, "A"); row.Version != want {
+			t.Errorf("budget %d: version %d, want %d", budget, row.Version, want)
+		}
+	}
+}

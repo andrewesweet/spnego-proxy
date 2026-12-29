@@ -86,12 +86,12 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 			var wgDir sync.WaitGroup
 			wgDir.Add(2)
 
-			// The writer sends one chunk with each call.
+			// The writer sends WriteChunks chunks with each call, each with its tag.
 			go func() {
 				defer wgDir.Done()
 				var w bulk.Writer
 				for off := int64(0); off < targetBytes; {
-					n := int(min(int64(chunk), targetBytes-off))
+					n := int(min(int64(chunk)*int64(cfg.WriteChunks), targetBytes-off))
 					_ = conn.SetWriteDeadline(time.Now().Add(cfg.Timeout))
 					if err := w.Write(conn, nil, &stream, off, n); err != nil {
 						fail(errorKind(err, "write"))

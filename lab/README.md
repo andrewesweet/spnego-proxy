@@ -101,7 +101,10 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   128 KiB, so equal runs occur in many places. A proxy that puts one in the place of another
   changes nothing, and is not noticed. Bytes that come more than 2 ms after the last one of a
   tunnel or of an S3 connection are not read.
-- S3 and S4 are at version 2, in the `version` field of their rows. Version 1 hashed the bytes,
+- With `-budget 2` the generator of S4 sends 256 KiB with one call. With 64 KiB its busy share hid the
+  differences between fast proxies. That saves it 10 to 20 % of its CPU for the same bytes and checks.
+  A proxy gets larger bursts, so these rows are at version 3. With `-budget 1` nothing changed, and S4 stays at version 2.
+- S3, and S4 with `-budget 1`, are at version 2, in the `version` field of their rows. Version 1 hashed the bytes,
   used `/bytes/`, `/hash` and `echo:443`, and echoed at most 32 KiB at a time. `lab report`
   refuses to mix versions. It shows how busy proxy, generator and upstream were, and the busiest
   250 ms of each helper. That peak is shown for judgement and drops no metric.

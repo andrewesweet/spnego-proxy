@@ -23,7 +23,7 @@ type Workload struct {
 	// S3: connections and body bytes, each way.
 	BulkConns int `json:"bulk_conns"`
 	BulkSize  int `json:"bulk_size"`
-	// S4: tunnels and bytes per write.
+	// S4: tunnels and bytes per chunk. A write has one chunk, and four with two CPUs.
 	Tunnels int `json:"tunnels"`
 	Chunk   int `json:"chunk"`
 	// Headers are field lines added to every S1, S3, S6 and S7 request.
