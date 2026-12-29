@@ -59,6 +59,12 @@ Two more forms are refused at the build, and two change only which of two failed
 | The listener was gone before every loop knew of the stop, so an answer in that moment did not say `close` | `conform`, FEAT-ERRORS-1, one run in three |
 | A granted ticket that was already over was used | `conform`, FEAT-RULE-55 |
 
+**The tests, once.** `tests/tunnel_test.goose` failed one time beside a load, and commit 2918b3a was pushed
+with that. The test expected that loopback delivers at once. It passed some 3,000 times without a change, but failed
+32 of 32 times with a delay on the loopback device (`tc qdisc add dev lo root netem delay 50us` in a namespace).
+The proxy was right: it had received nothing. The test now waits for the kernel, and passes with delays from 50 us
+to 1 ms. That the first failure had this cause is very likely, but its state was not logged.
+
 ## Proof tools
 
 What there is: bounds, overflow and tag checks at run time (`--debug` adds the last two), `goose check --claims`, which

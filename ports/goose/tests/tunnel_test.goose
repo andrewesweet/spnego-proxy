@@ -5,6 +5,7 @@ import std;
 import os;
 import sys;
 import net;
+import kdc;
 import conn;
 import config;
 import events;
@@ -105,6 +106,13 @@ fn start() {
     run();
 }
 
+// The kernel may deliver late, so the proxy runs only after the event is there.
+fn arrived(k: i64, what: u16) {
+    let fd = if k == 0 { conn::cur.client.fd } else { conn::cur.server.fd };
+    var one = kdc::PollFd { fd, what, 0 };
+    sys::check(kdc::poll(one, 1, 10000) == 1, "nothing arrived");
+}
+
 // ---- the model
 
 fn finish(why: const u8[:]) { if !over { over = true; reason = why; } }
@@ -113,6 +121,7 @@ fn talk(k: i64) {
     if peers[k].ended || peers[k].gone { return; }
     let text = if k == 0 { "client" } else { "server says" };
     sys::send(peers[k].fd, text[0], text.len as u64, sys::MSG_NOSIGNAL);
+    arrived(k, kdc::POLLIN);
     peers[k].sent += text.len;
     peers[1 - k].wants += text.len;
 }
@@ -120,6 +129,7 @@ fn talk(k: i64) {
 fn end_sending(k: i64) {
     if peers[k].ended || peers[k].gone { return; }
     sys::shutdown(peers[k].fd, sys::SHUT_WR);
+    arrived(k, sys::EPOLLRDHUP as! u16);
     peers[k].ended = true;
     peers[1 - k].gets_end = true;
     if peers[1 - k].ended { finish("completed"); }
@@ -129,6 +139,7 @@ fn abort_peer(k: i64) {
     if peers[k].gone { return; }
     peers[k].gone = true;
     sys::close_with_reset(peers[k].fd);
+    arrived(k, 0);
     finish(if k == 0 { "client_aborted" } else { "remote_aborted" });
 }
 
@@ -190,11 +201,14 @@ fn judge() {
 fn test_blocked() {
     start();
     var piece: u8[65536] = [7; 65536];
-    var full = 0;
-    while full < 3 {
+    // Full means that no byte moved for a while.
+    var still = 0;
+    while still < 50 {
+        let before = conn::cur.client.passed;
         let n = sys::send(peers[1].fd, piece[0], 65536, sys::MSG_NOSIGNAL | 0x40);
         run();
-        full = if n <= 0 { full + 1 } else { 0 };
+        still = if n <= 0 && conn::cur.client.passed == before { still + 1 } else { 0 };
+        if still > 0 { sleep_ms(1); }
     }
     assert(alive && (conn::cur.flows[1].held > 0 || net::held(conn::cur.client) > 0));
     let held = conn::cur.flows[1].held + net::held(conn::cur.client);
@@ -208,7 +222,9 @@ fn test_blocked() {
     shift += T / 4 + conn::SECOND;
     talk(0);
     run();
-    assert(conn::cur.mode == conn::Mode.Cut && conn::cur.reason == "write_timeout");
+    if conn::cur.mode != conn::Mode.Cut || conn::cur.reason != "write_timeout" {
+        abort(str("mode ", conn::cur.mode, ", reason ", conn::cur.reason, ", from the client ", conn::cur.server.passed, " of ", peers[0].sent));
+    }
     assert(conn::cur.flows[1].held == 0 && net::held(conn::cur.client) == 0);
     // The client acknowledges nothing more, so its reset comes after F.
     assert(alive && conn::cur.client.fd >= 0);
