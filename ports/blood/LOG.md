@@ -1199,3 +1199,40 @@ that large because the proxy read the first MiB at full speed.
 
 `proxy_peak_mib` is a diagnostic in the lab, and `scenarioMetrics` has only the p99 for
 S6. So `slow` needs a word on whether its metric can be named.
+
+### What the two ideas do, before the race
+
+`slow`: an answer starts with room for 64 KiB in the socket of its client, once 16 KiB
+of its body are out. The room doubles when the client takes it within 0.1 s, and halves
+when that needs more than 0.4 s. At 512 KiB the bound goes away and stays away for that
+connection. Tunnels have no such bound.
+
+| Count | Before | `slow` | Both |
+| --- | --- | --- | --- |
+| S6, peak of the control group in three runs, MiB | 156, 157, 157 | 64, 76, 52 | 71, 66, 69 |
+| S3, `splice` for each request | 4.0 | 4.0 | 4.0 |
+
+- A download pays four more `setsockopt` calls for each connection, not for each request.
+- The instructions of S1 are the same.
+- The risk is a fast client far away: its answer starts with less room and needs some
+  round trips to get the full one. The lab has no such scenario.
+
+`plain`: fields that are the same bytes as in the last request of the connection are not
+parsed again. No check is lost, because equal bytes give equal answers. A longer head than 4 KiB is not kept. The date is written once a second. The
+loop no longer goes round a second time for a session with nothing left to do.
+
+- It saves about 2,500 of 19,100 instructions for each request, and not the 5,500 of the
+  table above. The copy of all fields in one piece is not in it.
+- At 16 to 23 % in the program that is 2 to 3 % of S1max, so **it will probably miss the
+  5 %**. Three runs each on the VPS overlap. The race decides.
+
+Faults that we planted by hand first got past the tests in four places: the reset of the
+room between two answers, fields compared only by length, the test for a session with
+nothing to do, and the limit of 4 KiB. The tests now catch all of them.
+
+### An old check that no longer checked
+
+`process_checks.py agreement` failed, and it fails with the programs of rounds three and
+four too. The proxy is right: since HTTP-17 a response head may have 1 MiB, and the check
+still sent 8. A legal head fits into the send buffer of the kernel, so nothing blocked.
+The check now runs in a network namespace of its own with small buffers.
