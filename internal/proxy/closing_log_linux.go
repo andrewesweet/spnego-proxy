@@ -1,13 +1,9 @@
 package proxy
 
-import (
-	"sync"
-	"time"
-)
+import "time"
 
 type closingLog struct {
-	mu      sync.Mutex
-	waiting []*tunnel
+	waiting guarded[[]*tunnel]
 	wake    chan struct{}
 }
 
@@ -23,13 +19,13 @@ func newClosingLog() *closingLog {
 }
 
 func (c *closingLog) add(t *tunnel) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.waiting) < closingLogAhead {
+	waiting := c.waiting.lock()
+	defer c.waiting.unlock()
+	if len(*waiting) < closingLogAhead {
 		t.release()
 	}
-	c.waiting = append(c.waiting, t)
-	if len(c.waiting) == 1 {
+	*waiting = append(*waiting, t)
+	if len(*waiting) == 1 {
 		c.wake <- struct{}{}
 	}
 }
@@ -38,10 +34,10 @@ func (c *closingLog) run() {
 	var spare []*tunnel
 	for range c.wake {
 		time.Sleep(closingLogDelay)
-		c.mu.Lock()
-		ended := c.waiting
-		c.waiting = spare[:0]
-		c.mu.Unlock()
+		waiting := c.waiting.lock()
+		ended := *waiting
+		*waiting = spare[:0]
+		c.waiting.unlock()
 		for i, t := range ended {
 			t.end(t.loop.done)
 			ended[i] = nil

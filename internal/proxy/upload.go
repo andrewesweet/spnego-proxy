@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -43,13 +42,12 @@ type upload struct {
 	server *responseConn
 	expect bool
 
-	sent  chan error
-	ended bool
-	err   error
+	sent    chan error
+	ended   bool
+	err     error
+	surplus bool
 
-	mu           sync.Mutex
-	besideAnswer bool
-	surplus      bool
+	besideAnswer guarded[bool]
 }
 
 func startUpload(client net.Conn, reader *headReader, server *responseConn, expect bool, send func() error) *upload {
@@ -67,9 +65,9 @@ func startUpload(client net.Conn, reader *headReader, server *responseConn, expe
 }
 
 func (u *upload) failed() {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.besideAnswer {
+	beside := u.besideAnswer.lock()
+	defer u.besideAnswer.unlock()
+	if *beside {
 		_ = closeWrite(u.server.Conn)
 		return
 	}
@@ -77,10 +75,10 @@ func (u *upload) failed() {
 }
 
 func (u *upload) goOn() bool {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	u.besideAnswer = !u.server.reads.stopped()
-	return u.besideAnswer
+	beside := u.besideAnswer.lock()
+	defer u.besideAnswer.unlock()
+	*beside = !u.server.reads.stopped()
+	return *beside
 }
 
 func (u *upload) wait() {

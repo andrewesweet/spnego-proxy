@@ -13,13 +13,16 @@ type setupContext struct {
 
 	deadline time.Time
 
-	mu       sync.Mutex
+	outcome guarded[setupOutcome]
+
+	prev, next *setupContext
+}
+
+type setupOutcome struct {
 	answered bool
 	err      error
 	done     chan struct{}
 	calls    []*setupCall
-
-	prev, next *setupContext
 }
 
 type setupCall struct{ f func() }
@@ -45,22 +48,22 @@ func newSetupContextSince(start time.Time, parent context.Context, client net.Co
 func (c *setupContext) Deadline() (time.Time, bool) { return c.deadline, !c.deadline.IsZero() }
 
 func (c *setupContext) Done() <-chan struct{} {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.done == nil {
-		c.done = make(chan struct{})
-		if c.err != nil {
-			close(c.done)
+	o := c.outcome.lock()
+	defer c.outcome.unlock()
+	if o.done == nil {
+		o.done = make(chan struct{})
+		if o.err != nil {
+			close(o.done)
 		}
 	}
-	return c.done
+	return o.done
 }
 
 func (c *setupContext) Err() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.expire(time.Now())
-	return c.err
+	o := c.outcome.lock()
+	defer c.outcome.unlock()
+	o.expire(time.Now(), c.deadline)
+	return o.err
 }
 
 func (c *setupContext) Value(key any) any { return c.parent.Value(key) }
@@ -69,20 +72,20 @@ func (c *setupContext) Value(key any) any { return c.parent.Value(key) }
 // of starting a goroutine that waits for Done.
 func (c *setupContext) AfterFunc(f func()) (stop func() bool) {
 	call := &setupCall{f}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.err != nil {
+	o := c.outcome.lock()
+	defer c.outcome.unlock()
+	if o.err != nil {
 		go f()
 		return func() bool { return false }
 	}
-	c.calls = append(c.calls, call)
+	o.calls = append(o.calls, call)
 	return func() bool {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		c.expire(time.Now())
-		for i, other := range c.calls {
+		o := c.outcome.lock()
+		defer c.outcome.unlock()
+		o.expire(time.Now(), c.deadline)
+		for i, other := range o.calls {
 			if other == call {
-				c.calls = append(c.calls[:i], c.calls[i+1:]...)
+				o.calls = append(o.calls[:i], o.calls[i+1:]...)
 				return true
 			}
 		}
@@ -91,35 +94,35 @@ func (c *setupContext) AfterFunc(f func()) (stop func() bool) {
 }
 
 func (c *setupContext) cancel(err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.finish(err)
+	o := c.outcome.lock()
+	defer c.outcome.unlock()
+	o.finish(err)
 }
 
-func (c *setupContext) expire(now time.Time) {
-	if !c.answered && !c.deadline.IsZero() && !now.Before(c.deadline) {
-		c.finish(context.DeadlineExceeded)
+func (o *setupOutcome) expire(now, deadline time.Time) {
+	if !o.answered && !deadline.IsZero() && !now.Before(deadline) {
+		o.finish(context.DeadlineExceeded)
 	}
 }
 
-func (c *setupContext) finish(err error) {
-	if c.err != nil {
+func (o *setupOutcome) finish(err error) {
+	if o.err != nil {
 		return
 	}
-	c.err = err
-	if c.done != nil {
-		close(c.done)
+	o.err = err
+	if o.done != nil {
+		close(o.done)
 	}
-	for _, call := range c.calls {
+	for _, call := range o.calls {
 		go call.f()
 	}
-	c.calls = nil
+	o.calls = nil
 }
 
 func (c *setupContext) hasAnswer() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.answered = true
+	o := c.outcome.lock()
+	defer c.outcome.unlock()
+	o.answered = true
 }
 
 func (c *setupContext) end() {
@@ -142,16 +145,16 @@ func (c *setupContext) look(now time.Time) {
 	case socketAborted(c.client, true):
 		c.cancel(context.Canceled)
 	default:
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		c.expire(now)
+		o := c.outcome.lock()
+		defer c.outcome.unlock()
+		o.expire(now, c.deadline)
 	}
 }
 
 func (c *setupContext) remaining(now time.Time) (time.Duration, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.deadline.Sub(now), c.err == nil && !c.answered && !c.deadline.IsZero()
+	o := c.outcome.lock()
+	defer c.outcome.unlock()
+	return c.deadline.Sub(now), o.err == nil && !o.answered && !c.deadline.IsZero()
 }
 
 const setupLookInterval = 50 * time.Millisecond
