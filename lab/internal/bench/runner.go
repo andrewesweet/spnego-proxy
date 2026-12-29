@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -69,7 +70,8 @@ func BuildHelpers(ctx context.Context, root, dir string) (loadgen, upstreamd str
 	upstreamd = filepath.Join(dir, "upstreamd")
 	labDir := filepath.Join(root, "lab")
 	build := func(out, pkg string) error {
-		cmd := exec.CommandContext(ctx, "go", "build", "-o", out, pkg)
+		// Equal sources give equal files in every checkout, so that a report can compare them.
+		cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-buildvcs=false", "-o", out, pkg)
 		cmd.Dir = labDir
 		outBytes, err := cmd.CombinedOutput()
 		if err != nil {
@@ -122,16 +124,41 @@ func compilerVersion(ctx context.Context, root, contestant, name string, args ..
 	return commandVersion(ctx, filepath.Join(root, c.Dir), name, args...)
 }
 
-func collectVersions(ctx context.Context, root string) (string, map[string]string) {
-	revision := "unknown"
-	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	if out, err := exec.CommandContext(cctx, "git", "-C", root, "rev-parse", "HEAD").Output(); err == nil {
-		revision = strings.TrimSpace(string(out))
-		if st, err := exec.CommandContext(cctx, "git", "-C", root, "status", "--porcelain").Output(); err == nil && len(bytes.TrimSpace(st)) > 0 {
-			revision += "+dirty"
+// labRevision names the source of this program, not the checkout it runs in.
+// Where the build recorded no clean revision, the checksum of the file does.
+func labRevision() string {
+	var settings []debug.BuildSetting
+	if info, ok := debug.ReadBuildInfo(); ok {
+		settings = info.Settings
+	}
+	sum := "unreadable"
+	if path, err := os.Executable(); err == nil {
+		sum = fileHash(path)
+	}
+	return revisionFrom(settings, sum)
+}
+
+func revisionFrom(settings []debug.BuildSetting, sum string) string {
+	revision, dirty := "", false
+	for _, s := range settings {
+		switch s.Key {
+		case "vcs.revision":
+			revision = s.Value
+		case "vcs.modified":
+			dirty = s.Value == "true"
 		}
 	}
-	cancel()
+	short := "sha256:" + sum[:min(16, len(sum))]
+	switch {
+	case revision == "":
+		return short
+	case dirty:
+		return revision + "+dirty." + short
+	}
+	return revision
+}
+
+func collectVersions(ctx context.Context, root string) (string, map[string]string) {
 	versions := map[string]string{
 		"go":     compilerVersion(ctx, root, "go", "go", "version"),
 		"rustc":  compilerVersion(ctx, root, "rust", "rustc", "--version"),
@@ -141,7 +168,7 @@ func collectVersions(ctx context.Context, root string) (string, map[string]strin
 		"git":    commandVersion(ctx, root, "git", "--version"),
 		"net":    cmp.Or(os.Getenv("LAB_NET"), "host"),
 	}
-	return revision, versions
+	return labRevision(), versions
 }
 
 func limitsFor(budget int, mask string) (string, env.Limits) {

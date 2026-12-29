@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -35,11 +36,11 @@ func fileHash(path string) string {
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
-func renderReport(opts Options, root, revision string, versions map[string]string, rates map[string]float64, capacities map[string]map[string]float64, trials []CapacityTrial, rows []Row, cmp *stats.Comparison, win windowsReport, failures string) string {
+func renderReport(opts Options, root, revision string, versions map[string]string, rates map[string]float64, capacities map[string]map[string]float64, trials []CapacityTrial, rows []Row, cmp, diagnostics *stats.Comparison, win windowsReport, failures string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# spnego-proxy benchmark report\n\n")
 	fmt.Fprintf(&b, "- Time (UTC): %s\n", nowUTC())
-	fmt.Fprintf(&b, "- Git revision: `%s`\n", revision)
+	fmt.Fprintf(&b, "- Lab revision: `%s`\n", revision)
 	fmt.Fprintf(&b, "- Budget: %d vCPU per proxy; mask A = `%s`, mask B = `%s`; the CPUs of the helpers are in the rows\n", opts.Budget, maskCPUs(opts.Budget, "A"), maskCPUs(opts.Budget, "B"))
 	fmt.Fprintf(&b, "- Blocks: %d; scenarios: %s; contestants: %s\n", opts.Blocks, strings.Join(opts.Scenarios, ", "), strings.Join(contestantNames(opts.Contestants), ", "))
 	if opts.Unlocked {
@@ -121,8 +122,8 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 		}
 		// Per-contestant medians.
 		fmt.Fprintf(&b, "### %s medians (valid rows)\n\n", sc)
-		fmt.Fprintf(&b, "| Contestant | Valid rows | %s |\n", strings.Join(reportMetrics(sc), " | "))
-		fmt.Fprintf(&b, "|---|---:|%s\n", strings.Repeat("---:|", len(reportMetrics(sc))))
+		fmt.Fprintf(&b, "| Contestant | Valid rows | %s |\n", strings.Join(reportMetrics(sc, opts.Budget), " | "))
+		fmt.Fprintf(&b, "|---|---:|%s\n", strings.Repeat("---:|", len(reportMetrics(sc, opts.Budget))))
 		for _, c := range opts.Contestants {
 			n := 0
 			vals := map[string][]float64{}
@@ -134,14 +135,14 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 					continue
 				}
 				n++
-				for _, m := range reportMetrics(sc) {
+				for _, m := range reportMetrics(sc, opts.Budget) {
 					if v, ok := row.Metrics[m]; ok {
 						vals[m] = append(vals[m], v)
 					}
 				}
 			}
 			var cells []string
-			for _, m := range reportMetrics(sc) {
+			for _, m := range reportMetrics(sc, opts.Budget) {
 				med, mn, mx := medianValues(vals[m])
 				if math.IsNaN(med) {
 					cells = append(cells, "-")
@@ -193,6 +194,10 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 				}
 				b.WriteString("\n")
 			}
+		}
+		renderDiagnostics(&b, sc, diagnostics)
+		if sc == "S4" {
+			renderLimits(&b, limitNotes(opts, rows))
 		}
 	}
 
@@ -296,6 +301,102 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 	}
 	b.WriteString("\n")
 	return b.String()
+}
+
+// renderDiagnostics compares pairs without a verdict.
+func renderDiagnostics(b *strings.Builder, sc string, diagnostics *stats.Comparison) {
+	if diagnostics == nil {
+		return
+	}
+	header := false
+	for _, res := range diagnostics.Results {
+		metric, ok := strings.CutPrefix(res.Metric, sc+"/")
+		if !ok {
+			continue
+		}
+		if !header {
+			fmt.Fprintf(b, "### %s paired diagnostics (no winner)\n\n| Metric | Pair (A/B) | Blocks | Median A/B | 95%% CI |\n|---|---|---:|---:|---|\n", sc)
+			header = true
+		}
+		if res.Blocks < res.Expected {
+			fmt.Fprintf(b, "| %s | %s/%s | %d of %d | not measured | - |\n", metric, res.Pair[0], res.Pair[1], res.Blocks, res.Expected)
+			continue
+		}
+		fmt.Fprintf(b, "| %s | %s/%s | %d | %.3f (%+.1f%%) | [%.3f, %.3f] |\n", metric, res.Pair[0], res.Pair[1], res.Blocks,
+			res.MedianRatio, stats.Percent(res.MedianRatio), res.CILow, res.CIHigh)
+	}
+	if header {
+		b.WriteString("\n")
+	}
+}
+
+// limitNotes says for each pair what a busy helper leaves of the time of S4.
+func limitNotes(opts Options, rows []Row) []string {
+	pairs := opts.Pairs
+	if len(pairs) == 0 {
+		names := contestantNames(opts.Contestants)
+		slices.Sort(names)
+		for i, a := range names {
+			for _, b := range names[i+1:] {
+				pairs = append(pairs, [2]string{a, b})
+			}
+		}
+	}
+	var notes []string
+	for _, pair := range pairs {
+		a, b := pair[0], pair[1]
+		byA, byB := limitedBy("S4", a, rows), limitedBy("S4", b, rows)
+		if byA == "" && byB == "" {
+			continue
+		}
+		if byA != "" && byB != "" {
+			notes = append(notes, fmt.Sprintf("%s/%s: %s was %s, and %s was %s. A tie between them says nothing about the proxies, and the size of a difference is uncertain.", a, b, a, byA, b, byB))
+			continue
+		}
+		limited, other, by := a, b, byA
+		if byA == "" {
+			limited, other, by = b, a, byB
+		}
+		notes = append(notes, fmt.Sprintf("%s/%s: %s was %s, so its time is an upper bound. A gain of %s is at least as large as shown. A tie, or a gain of %s, may come from the limit.", a, b, limited, by, limited, other))
+	}
+	return notes
+}
+
+func renderLimits(b *strings.Builder, notes []string) {
+	if len(notes) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "`S4/%s` with a helper at %.0f%% or more of its CPUs:\n\n", transferSeconds, helperLimit*100)
+	for _, note := range notes {
+		fmt.Fprintf(b, "- %s\n", note)
+	}
+	b.WriteString("\n")
+}
+
+// limitedBy says in how many rows of a contestant a helper was too busy for the
+// figures to be the proxy's.
+func limitedBy(sc, name string, rows []Row) string {
+	n, generator, upstream := 0, 0, 0
+	for _, row := range rows {
+		if row.Scenario != sc || row.Contestant != name || !row.Valid || row.Discarded {
+			continue
+		}
+		n++
+		if row.GenCPUShare >= helperLimit {
+			generator++
+		}
+		if row.UpstreamShare >= helperLimit {
+			upstream++
+		}
+	}
+	var parts []string
+	if generator > 0 {
+		parts = append(parts, fmt.Sprintf("limited by the generator in %d of %d rows", generator, n))
+	}
+	if upstream > 0 {
+		parts = append(parts, fmt.Sprintf("limited by the upstream in %d of %d rows", upstream, n))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // renderShares shows whether the proxy or a helper set the pace of a bulk run.

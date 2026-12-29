@@ -133,7 +133,7 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 | S1wrk | S1max driven by a four-thread wrk | req/s |
 | S2 | new CONNECT + 64 B echo, open loop | setup-to-first-byte p50, p99; CPU per tunnel (whole stack, token included) |
 | S3 | 1 MiB bodies, 16 connections, each way | CPU s per GiB, one figure per direction |
-| S4 | bulk tunnels, 16, bidirectional | CPU s per GiB relayed, both directions counted; GiB/s |
+| S4 | bulk tunnels, 16, bidirectional | CPU s per GiB relayed, both directions counted; GiB/s; on two cores the time for the fixed bytes instead |
 | S5 | 0, 100, 500 idle tunnels, then 1,000 with -max-conns 0 | MiB in use when idle after open+1s and active after a 16 KiB echo+1s (PSS, cgroup); memory per tunnel, threads and echo latency reported only |
 | S5burst | 500 CONNECT tunnels dialled at once on a fresh proxy | time to last open; p99 open time; listen overflows |
 | S6 | 64 slow readers beside S1 load | p99 of the fast clients |

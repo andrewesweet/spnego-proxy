@@ -21,6 +21,8 @@ import (
 // scenarioMetrics are the metrics a contestant can win. Rows carry more, such
 // as memory per tunnel (preallocation hides it), CPU for the whole guest, and
 // probe latency and shutdown time, which have too few samples for a claim; throughput at a fixed rate is a tie by construction.
+// Memory is judged by the control group. PSS falls when pages of the program
+// file move to the page cache, and that frees nothing.
 var scenarioMetrics = map[string][]string{
 	"S1":      {"cpu_per_1k", "p50_ms", "p99_ms"},
 	"S1max":   {"throughput_rps"},
@@ -28,7 +30,7 @@ var scenarioMetrics = map[string][]string{
 	"S2":      {"cpu_ms_per_tunnel", "p50_ms", "p99_ms"},
 	"S3":      {"download_cpu_sec_per_gib", "upload_cpu_sec_per_gib"},
 	"S4":      {"cpu_sec_per_gib", "gib_per_s"},
-	"S5":      {"idle_pss_mib", "active_pss_mib", "idle_cgroup_mib", "active_cgroup_mib"},
+	"S5":      {"idle_cgroup_mib", "active_cgroup_mib"},
 	"S5burst": {"last_open_ms", "open_p99_ms", "listen_overflows"},
 	"S6":      {"p99_ms"},
 	"S7":      {"goodput_2x_share", "recovery_ms"},
@@ -56,25 +58,61 @@ var diagnosticMetrics = map[string][]string{
 	"S1":      {"lab_cpu_per_1k"},
 	"S2":      {"lab_cpu_ms_per_tunnel"},
 	"S3":      {"download_gib_per_s", "upload_gib_per_s", "download_lab_cpu_sec_per_gib", "upload_lab_cpu_sec_per_gib"},
-	"S4":      {"lab_cpu_sec_per_gib"},
-	"S5":      {"baseline_pss_mib", "idle_rss_mib", "active_rss_mib", "after_pss_mib", "pss_bytes_per_tunnel", "cgroup_bytes_per_tunnel", "threads", "echo_p50_ms", "echo_p99_ms"},
+	"S4":      {transferSeconds, "lab_cpu_sec_per_gib"},
+	"S5":      {"idle_pss_mib", "active_pss_mib", "baseline_pss_mib", "idle_rss_mib", "active_rss_mib", "after_pss_mib", "pss_bytes_per_tunnel", "cgroup_bytes_per_tunnel", "threads", "echo_p50_ms", "echo_p99_ms"},
 	"S5burst": {"open_p50_ms"},
 	"S6":      {"proxy_peak_mib"},
 	"S7":      {"goodput_2x", "p99_2x_ms", "goodput_0.5x_rps", "never_recovered"},
 	"S8":      {"shutdown_idle_ms", "shutdown_loaded_ms"},
 }
 
-// ClaimCount is how many metrics the scenarios can win between them.
+// transferSeconds is the time S4 takes for its fixed bytes. A busy helper can
+// only add to it, so it stays in the row as an upper bound for the proxy.
+const transferSeconds = "transfer_s"
+
+// pairedDiagnostics are the diagnosticMetrics that the report also compares in
+// pairs. They are no claims and stay out of the correction for the claims.
+var pairedDiagnostics = map[string][]string{
+	"S4": {transferSeconds},
+	"S5": {"idle_pss_mib", "active_pss_mib", "echo_p50_ms"},
+}
+
+// A proxy with a second core should use it. So with two of them the time of S4
+// is judged, and its CPU is the price. The throughput is the same claim as the
+// time and is not made twice.
+var (
+	twoCoreClaims      = map[string][]string{"S4": {transferSeconds}}
+	twoCoreDiagnostics = map[string][]string{"S4": {"cpu_sec_per_gib", "gib_per_s", "lab_cpu_sec_per_gib"}}
+	twoCorePaired      = map[string][]string{"S4": {"cpu_sec_per_gib"}}
+)
+
+func metricsFor(scenario string, budget int, always, twoCores map[string][]string) []string {
+	if other, ok := twoCores[scenario]; ok && budget == 2 {
+		return other
+	}
+	return always[scenario]
+}
+
+// claimMetrics are the metrics a contestant can win with that many CPUs.
+func claimMetrics(scenario string, budget int) []string {
+	return metricsFor(scenario, budget, scenarioMetrics, twoCoreClaims)
+}
+
+func pairedMetrics(scenario string, budget int) []string {
+	return metricsFor(scenario, budget, pairedDiagnostics, twoCorePaired)
+}
+
+// ClaimCount is how many metrics the scenarios can win between them on one CPU.
 func ClaimCount(scenarios ...string) int {
 	n := 0
 	for _, sc := range scenarios {
-		n += len(scenarioMetrics[sc])
+		n += len(claimMetrics(sc, 1))
 	}
 	return n
 }
 
-func reportMetrics(scenario string) []string {
-	return slices.Concat(scenarioMetrics[scenario], diagnosticMetrics[scenario])
+func reportMetrics(scenario string, budget int) []string {
+	return slices.Concat(claimMetrics(scenario, budget), metricsFor(scenario, budget, diagnosticMetrics, twoCoreDiagnostics))
 }
 
 func higherBetterMetric(metric string) bool {
@@ -450,14 +488,17 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	if r.win != nil {
 		winInfo.SamplerCPU, winInfo.SamplerWall = r.win.totalCPU()
 	}
-	var comparison *stats.Comparison
+	var comparison, diagnostics *stats.Comparison
 	all := &pool{rows: allRows, opts: opts}
 	if !opts.Unlocked {
 		if comparison, err = all.compare(); err != nil {
 			return nil, err
 		}
+		if diagnostics, err = all.compareDiagnostics(); err != nil {
+			return nil, err
+		}
 	}
-	md := renderReport(opts, root, revision, versions, rates, capacities, allTrials, allRows, comparison, winInfo, all.renderFailures())
+	md := renderReport(opts, root, revision, versions, rates, capacities, allTrials, allRows, comparison, diagnostics, winInfo, all.renderFailures())
 	if err := os.WriteFile(reportPath, []byte(md), 0o644); err != nil {
 		return nil, err
 	}
@@ -581,18 +622,13 @@ func (r *runner) applyWindows(ctx context.Context, row *Row, t0, t1 time.Time) {
 
 func rowSummary(row Row) string {
 	parts := []string{}
-	for _, m := range scenarioMetrics[row.Scenario] {
+	for _, m := range claimMetrics(row.Scenario, row.Budget) {
 		if v, ok := row.Metrics[m]; ok {
 			parts = append(parts, fmt.Sprintf("%s=%.3g", m, v))
 		}
 	}
 	parts = append(parts, fmt.Sprintf("up=%d/gen=%d", row.UpstreamCount, row.GeneratorCount))
 	return strings.Join(parts, " ")
-}
-
-// ScenarioDefaults returns the headline metric names for a scenario.
-func ScenarioDefaults(scenario string) []string {
-	return append([]string(nil), scenarioMetrics[scenario]...)
 }
 
 // SortRows returns a copy sorted by scenario, block and order.

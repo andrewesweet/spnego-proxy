@@ -284,28 +284,26 @@ func computeTotals(results []CatalogueResult) Totals {
 	return t
 }
 
-// ExitCode returns 3 when a P0 wire id has no case, 1 when a P0 wire id
-// fails, 4 when an id of any priority was not measured, and 0 otherwise.
+// ExitCode returns 3 when a P0 wire id has no case, 1 when an id of any
+// priority fails, 4 when one was not measured, and 0 otherwise.
 func (r *RunReport) ExitCode() int {
 	missingP0Wire := false
-	failedP0Wire := false
+	failed := false
 	notMeasured := false
 	for _, res := range r.Results {
-		notMeasured = notMeasured || res.Verdict == VerdictNotMeasured
-		if res.Priority != "P0" || res.Gate != "wire" {
-			continue
-		}
 		switch res.Verdict {
-		case VerdictNotCovered:
-			missingP0Wire = true
 		case VerdictFail:
-			failedP0Wire = true
+			failed = true
+		case VerdictNotMeasured:
+			notMeasured = true
+		case VerdictNotCovered:
+			missingP0Wire = missingP0Wire || res.Priority == "P0" && res.Gate == "wire"
 		}
 	}
 	if missingP0Wire {
 		return 3
 	}
-	if failedP0Wire {
+	if failed {
 		return 1
 	}
 	if notMeasured {
