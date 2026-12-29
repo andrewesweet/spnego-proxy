@@ -48,6 +48,7 @@ type tunnelLoop struct {
 	relays   []*idleList // the clients with requests, by the end of their present wait
 	buf      *[]byte     // a spare from copyBufPool
 	answer   []byte      // space for an answer
+	waiting  loopWait
 }
 
 // loopTunnel is what the loop keeps for a tunnel.
@@ -360,8 +361,9 @@ func (l *tunnelLoop) run() {
 
 // turn serves the sockets that are ready. It always wants to be called again.
 func (l *tunnelLoop) turn(uintptr) bool {
-	for {
-		n := l.poll()
+	var wait bool
+	for begun := (time.Time{}); ; {
+		n := l.poll(wait)
 		l.mu.Lock()
 		joined := l.takeJoined()
 		for i := range n {
@@ -385,18 +387,24 @@ func (l *tunnelLoop) turn(uintptr) bool {
 				t.halves[1-side].writable = true
 			}
 			if t.loop.setup != nil {
+				l.waiting.useful = false
 				l.setUp(t, side, events)
 				continue
 			}
 			if t.loop.relay != nil {
+				l.waiting.useful = true
 				l.serveRelay(t)
 				continue
 			}
+			l.waiting.useful = false
 			l.advance(t)
 		}
 		l.arm()
 		if n < len(l.events) {
-			return false
+			if wait = l.waiting.next(wait, n, &begun); !wait {
+				return false
+			}
+			continue
 		}
 		// With a full batch each time, this goes on without Go's poller, which
 		// would report the deadline.
@@ -413,7 +421,10 @@ func (l *tunnelLoop) due() bool {
 	return !l.deadline.IsZero() && !time.Now().Before(l.deadline)
 }
 
-func (l *tunnelLoop) poll() int {
+func (l *tunnelLoop) poll(wait bool) int {
+	if wait {
+		return l.waiting.poll(l.ep, l.events[:])
+	}
 	for {
 		n, _, errno := syscall.RawSyscall6(syscall.SYS_EPOLL_PWAIT, uintptr(l.ep),
 			uintptr(unsafe.Pointer(&l.events[0])), uintptr(len(l.events)), 0, 0, 0) //nolint:gosec // l outlives the call

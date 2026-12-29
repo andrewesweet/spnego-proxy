@@ -232,6 +232,8 @@ func newClientSession(ctx context.Context, conn net.Conn, cfg Config) *ClientSes
 // serve calls f, which serves the client on conn, and ends the connections unless f
 // opened a tunnel.
 func (s *ClientSession) serve(conn net.Conn, f func()) (t *tunnel) {
+	goroutineClients.Add(1)
+	defer goroutineClients.Add(-1)
 	ctx, cfg := s.ctx, &s.cfg
 	defer func() {
 		if t != nil {
