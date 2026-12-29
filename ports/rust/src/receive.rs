@@ -20,9 +20,9 @@ pub(crate) enum Receive {
     /// Nothing yet. An earlier read may have left some, or tokio may not have looked at it.
     #[default]
     New,
-    /// The last read left some.
+    /// The last read left some, and tokio does not know it.
     More,
-    /// Only an event can tell of more.
+    /// Nothing that tokio does not know.
     Drained,
 }
 
@@ -64,7 +64,10 @@ impl Receive {
                     // tokio then waits for an event that comes after the start of this read.
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
-                *self = Self::More;
+                // tokio remembers it if there was an event.
+                if !event {
+                    *self = Self::More;
+                }
                 Ok(())
             };
             let result = if event {
