@@ -52,8 +52,6 @@ func TestS5ActiveReadingCatchesPayloadAllocation(t *testing.T) {
 		Bin:  filepath.Clean(exe),
 		Env:  map[string]string{"LAB_FAKE_PROXY": "1", "LAB_FAKE_ALLOC": "1"},
 	}
-	// Test the memory readings without depending on TCP timeouts and
-	// listen overflows elsewhere in the same network namespace.
 	sample := func() otherCPUSample { return otherCPUSample{} }
 	row := r.runS5(t.Context(), c, 1, "A", 0, 0, sample)
 	if !row.Valid {

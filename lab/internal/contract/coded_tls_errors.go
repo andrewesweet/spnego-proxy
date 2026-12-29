@@ -13,17 +13,12 @@ import (
 	"time"
 )
 
-// Exact bodies of the new TUNNEL-6 TLS failures. The product fixes the text of
-// its own errors; the rule leaves the body free.
 const (
 	tlsAlertErrBody = "spnego-proxy error: tls_alert_received\n\nThe upstream proxy sent a TLS alert.\n\nSuggested action: Check the upstream proxy's TLS configuration and certificate. Verify that it accepts TLS 1.2 or later from this proxy.\n"
 	tlsCertErrBody  = "spnego-proxy error: tls_certificate_error\n\nThe proxy rejected the upstream proxy's TLS certificate.\n\nSuggested action: Verify that the upstream proxy certificate is valid and issued for the configured host. Check -upstream-ca or the system trust store.\n"
 	tlsProtoErrBody = "spnego-proxy error: tls_protocol_error\n\nTLS negotiation with the upstream proxy failed.\n\nSuggested action: Verify that the upstream proxy speaks TLS 1.2 or later on this port and that -upstream-tls is configured for it.\n"
 )
 
-// expectProxyErrorAllowed accepts any of the named causes, the matching exact
-// body, and further parameters on the proxy's own Proxy-Status member. It
-// rejects extra framing or proxy metadata headers.
 func expectProxyErrorAllowed(m *Message, connect bool, status int, bodies map[string]string) error {
 	if m.StatusCode != status {
 		return fmt.Errorf("status: want %d, got %d (Proxy-Status %q)", status, m.StatusCode, m.Joined("Proxy-Status"))
@@ -83,9 +78,6 @@ func tlsUpstreamCAFlags(fx *tlsFixtures) []string {
 	return []string{"-upstream-tls", "-upstream-ca", fx.caFile}
 }
 
-// startTLSAlertServer answers the ClientHello with a fatal handshake_failure
-// alert and keeps the TCP connection open long enough for the proxy to read
-// the alert before any FIN.
 func startTLSAlertServer(_ *tlsFixtures) (*ruleServer, error) {
 	return tlsAlert([]byte{2, 40})
 }
@@ -125,9 +117,6 @@ func tlsAlert(pair []byte) (*ruleServer, error) {
 	})
 }
 
-// startTLSPostHandshakeAlertServer completes a TLS 1.3 handshake that asks
-// for a client certificate. The proxy presents none, so the server sends a
-// fatal certificate_required alert after the proxy's handshake returns.
 func startTLSPostHandshakeAlertServer(fx *tlsFixtures) (*ruleServer, error) {
 	return startRuleServer(func(s *ruleServer, idx int, c net.Conn) {
 		if idx != 0 {
@@ -142,16 +131,12 @@ func startTLSPostHandshakeAlertServer(fx *tlsFixtures) (*ruleServer, error) {
 			ClientAuth:   tls.RequireAnyClientCert,
 		}
 		tc := tls.Server(c, cfg)
-		// The missing client certificate makes this fail in the expected
-		// way, after the server has sent the alert.
 		_ = tc.Handshake()
 		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
 		_, _ = io.Copy(io.Discard, c)
 	})
 }
 
-// startTLSCertServer offers cert and lets the proxy reject it. It never reads
-// an HTTP request because the proxy must stop at certificate verification.
 func startTLSCertServer(cert tls.Certificate) func(*tlsFixtures) (*ruleServer, error) {
 	return func(*tlsFixtures) (*ruleServer, error) {
 		return startRuleServer(func(s *ruleServer, idx int, c net.Conn) {
@@ -168,8 +153,6 @@ func startTLSCertServer(cert tls.Certificate) func(*tlsFixtures) (*ruleServer, e
 	}
 }
 
-// startTLSPlaintextServer answers a TLS ClientHello with a plaintext HTTP
-// response. The first byte is not a TLS record header.
 func startTLSPlaintextServer(_ *tlsFixtures) (*ruleServer, error) {
 	return startRuleServer(func(s *ruleServer, idx int, c net.Conn) {
 		if idx != 0 {
@@ -183,8 +166,6 @@ func startTLSPlaintextServer(_ *tlsFixtures) (*ruleServer, error) {
 	})
 }
 
-// startTLSEarlyCloseServer accepts the TCP connection and ends it before the
-// handshake can complete.
 func startTLSEarlyCloseServer(_ *tlsFixtures) (*ruleServer, error) {
 	return startRuleServer(func(s *ruleServer, idx int, c net.Conn) {
 		if idx != 0 {
@@ -194,9 +175,6 @@ func startTLSEarlyCloseServer(_ *tlsFixtures) (*ruleServer, error) {
 	})
 }
 
-// startTLSBadRecordServer completes the TLS handshake and reads the forwarded
-// request, then writes a malformed application-data record directly on the
-// TCP connection so the proxy reads an invalid TLS record after its handshake.
 func startTLSBadRecordServer(fx *tlsFixtures) (*ruleServer, error) {
 	return startRuleServer(func(s *ruleServer, idx int, c net.Conn) {
 		if idx != 0 {
@@ -331,8 +309,6 @@ func runTunnel6TLSProtocol(ctx context.Context, cc *CaseContext, connect bool) e
 		})
 }
 
-// Both classifications that TUNNEL-6 leaves open are exercised against
-// the same upstream, separately from the unambiguous failures.
 func runTLSChoices(ctx context.Context, cc *CaseContext) error {
 	return errors.Join(
 		runTLSFailureVariants(ctx, cc, true, 502, map[string]string{"tls_alert_received": tlsAlertErrBody, "tls_protocol_error": tlsProtoErrBody},

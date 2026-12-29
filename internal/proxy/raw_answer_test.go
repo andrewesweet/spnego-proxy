@@ -8,9 +8,6 @@ import (
 	"testing"
 )
 
-// startAnsweringServer answers every request head with answer, or with a body
-// "second" when the target ends in /second. It sends each head it reads on
-// the channel.
 func startAnsweringServer(t *testing.T, answer string) (addr string, heads <-chan string) {
 	t.Helper()
 	received := make(chan string, 8)
@@ -34,7 +31,6 @@ func startAnsweringServer(t *testing.T, answer string) (addr string, heads <-cha
 	return srv.Addr(), received
 }
 
-// readRawHead reads up to and including the next empty line.
 func readRawHead(reader *bufio.Reader) (string, error) {
 	var head strings.Builder
 	for {

@@ -20,11 +20,9 @@ func TestNormalizeSPN(t *testing.T) {
 		{"krb5: convert from gss format", "HTTP@host.example.com", '/', '@', "HTTP/host.example.com"},
 		{"krb5: no recognized separator", "host.example.com", '/', '@', "host.example.com"},
 
-		// Both separators present — target found, return as-is
 		{"both seps: target found first", "HTTP/host@REALM", '/', '@', "HTTP/host@REALM"},
 		{"both seps: target found first gss", "HTTP@host/path", '@', '/', "HTTP@host/path"},
 
-		// Non-HTTP service types
 		{"gss: custom service type", "CIFS/fileserver.example.com", '@', '/', "CIFS@fileserver.example.com"},
 		{"krb5: custom service type", "CIFS@fileserver.example.com", '/', '@', "CIFS/fileserver.example.com"},
 	}

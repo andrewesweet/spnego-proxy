@@ -12,8 +12,6 @@ import (
 	"time"
 )
 
-// parseHead returns the start line and the fields of a message, with the names
-// in canonical form and nothing hidden.
 func parseHead(t *testing.T, raw string) (string, textproto.MIMEHeader) {
 	t.Helper()
 	reader := textproto.NewReader(bufio.NewReader(strings.NewReader(raw)))
@@ -28,9 +26,6 @@ func parseHead(t *testing.T, raw string) (string, textproto.MIMEHeader) {
 	return line, header
 }
 
-// TestResponseWithoutBodyEndsAtHead checks RFC 9112 §6.3 rule 1: these
-// responses end at the empty line whatever framing fields they carry, so the
-// next response on the client connection starts right after it.
 func TestResponseWithoutBodyEndsAtHead(t *testing.T) {
 	tests := []struct {
 		name, method, status, framing, wantLength string
@@ -80,8 +75,6 @@ func TestResponseWithoutBodyEndsAtHead(t *testing.T) {
 	}
 }
 
-// TestHTTP10ClientGetsNoTransferEncoding checks RFC 9112 §6.1: the body goes
-// to an HTTP/1.0 client decoded and is ended by the connection.
 func TestHTTP10ClientGetsNoTransferEncoding(t *testing.T) {
 	const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n"
 	for _, tt := range []struct {
@@ -100,8 +93,6 @@ func TestHTTP10ClientGetsNoTransferEncoding(t *testing.T) {
 				}
 				raw, err := io.ReadAll(client)
 				if tt.reset {
-					// An orderly end would make the part look complete. The
-					// reset may discard bytes, so they are not checked.
 					if err == nil || isTimeoutError(err) {
 						t.Errorf("a truncated body ended with %v, want a reset: %q", err, raw)
 					}
@@ -125,8 +116,6 @@ func TestHTTP10ClientGetsNoTransferEncoding(t *testing.T) {
 	}
 }
 
-// TestEmptyPathTarget checks the form of a request target without a path
-// (RFC 9110 §4.2.3, RFC 9112 §3.2.4).
 func TestEmptyPathTarget(t *testing.T) {
 	for _, tt := range []struct {
 		method, suffix, wantUpstream, wantDirect string
@@ -161,8 +150,6 @@ func TestEmptyPathTarget(t *testing.T) {
 	}
 }
 
-// TestFieldsForTheClientOrServerPassUnchanged checks that the proxy does not
-// act on authentication challenges, Allow or conditional requests itself.
 func TestFieldsForTheClientOrServerPassUnchanged(t *testing.T) {
 	conditions := []string{
 		`If-Match: "a", "b"`, `If-None-Match: W/"c"`,

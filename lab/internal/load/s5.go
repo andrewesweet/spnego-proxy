@@ -10,10 +10,8 @@ import (
 )
 
 const (
-	// s5MaxOpenInFlight caps dials that have not yet had an answer.
 	s5MaxOpenInFlight = 32
-	// s5ReadSettle lets the bench read the proxy's cgroup before the next phase.
-	s5ReadSettle = 100 * time.Millisecond
+	s5ReadSettle      = 100 * time.Millisecond
 )
 
 func emit(cfg *Config, ev Event) {
@@ -49,7 +47,6 @@ func runS5(ctx context.Context, cfg *Config, res *Result) error {
 	cs := newConnSet()
 	defer cs.closeAll()
 
-	// Open idle tunnels with at most 32 unanswered dials in flight.
 	sem := make(chan struct{}, s5MaxOpenInFlight)
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
@@ -103,7 +100,6 @@ func runS5(ctx context.Context, cfg *Config, res *Result) error {
 		return nil
 	}
 
-	// The idle reading is taken after every tunnel is open and one hold period.
 	if !sleepCtx(ctx, cfg.Hold) {
 		res.Unfinished = opened
 		return nil
@@ -114,7 +110,6 @@ func runS5(ctx context.Context, cfg *Config, res *Result) error {
 		return nil
 	}
 
-	// Echo a payload on every idle tunnel, check it, and leave the tunnel open.
 	probeErrs := make([]Errors, n)
 	probeHist := make([]Histogram, n)
 	probeOK := make([]bool, n)
@@ -188,7 +183,6 @@ func runS5(ctx context.Context, cfg *Config, res *Result) error {
 	}
 	res.Latency = hist.Summary()
 
-	// The active reading is taken after every echo was checked, still open, one hold later.
 	if !sleepCtx(ctx, cfg.Hold) {
 		return nil
 	}
@@ -273,7 +267,6 @@ func runS5burst(ctx context.Context, cfg *Config, res *Result) error {
 	return nil
 }
 
-// mergeErrors adds each per-tunnel error bucket to e.
 func (e *Errors) mergeErrors(list []Errors) {
 	for i := range list {
 		e.merge(list[i])

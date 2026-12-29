@@ -21,6 +21,7 @@ use crate::receive::count_left;
 use crate::rest::Lot;
 use crate::session::{Config, refuse_full, serve};
 
+const SLOT_WAIT: Duration = Duration::from_secs(3);
 const RETRY_MIN: Duration = Duration::from_millis(5);
 const RETRY_MAX: Duration = Duration::from_secs(1);
 
@@ -208,13 +209,13 @@ async fn accept(
                     force.clone(),
                     slots.clone(),
                 );
-                let reserved = slots
-                    .as_ref()
-                    .and_then(|s| Arc::clone(s).try_acquire_owned().ok());
                 let lot = Arc::clone(&lot);
                 sessions.spawn(async move {
                     let serve_client = std::pin::pin!(async {
-                        let slot = match (reserved, slots) {
+                        let free = slots
+                            .as_ref()
+                            .and_then(|s| Arc::clone(s).try_acquire_owned().ok());
+                        let slot = match (free, slots) {
                             (None, Some(slots))
                                 if config.allow_list.allows(address.ip().to_canonical()) =>
                             {
@@ -227,7 +228,7 @@ async fn accept(
                                     }
                                 }
                             }
-                            (reserved, _) => reserved,
+                            (free, _) => free,
                         };
                         let tunnel = serve(client, address, config, shutdown).await?;
                         Some((tunnel, slot))
@@ -267,7 +268,7 @@ async fn wait(
         biased;
         () = shutdown.cancelled() => None,
         slot = slots.acquire_owned() => slot.ok(),
-        () = tokio::time::sleep(Duration::from_secs(3)) => None,
+        () = tokio::time::sleep(SLOT_WAIT) => None,
     }
 }
 

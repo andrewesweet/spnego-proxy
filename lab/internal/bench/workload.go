@@ -10,33 +10,19 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/load"
 )
 
-// Workload reshapes the published scenarios. The orchestrator keeps variants
-// outside the repository, so that no contestant can be tuned to them. A zero
-// field leaves the scenario as published.
 type Workload struct {
-	Name string `json:"name"`
-	// S1, S1max, S6 and S7: connections and response body bytes.
-	Conns    int `json:"conns"`
-	BodySize int `json:"body_size"`
-	// S2: bytes echoed through each new tunnel.
-	EchoSize int `json:"echo_size"`
-	// S3: connections and body bytes, each way.
-	BulkConns int `json:"bulk_conns"`
-	BulkSize  int `json:"bulk_size"`
-	// S4: tunnels and bytes per write.
-	Tunnels int `json:"tunnels"`
-	Chunk   int `json:"chunk"`
-	// Headers are field lines added to every S1, S3, S6 and S7 request.
-	Headers []string `json:"headers"`
-	// Changing adds a traceparent field of 55 characters to every S1, S1max, S6
-	// and S7 request. This many in a hundred carry a new value, and the others
-	// one that they share. With 0 all have the same. Left out, no request has
-	// the field, as published.
-	Changing *int `json:"changing,omitempty"`
+	Name      string   `json:"name"`
+	Conns     int      `json:"conns"`
+	BodySize  int      `json:"body_size"`
+	EchoSize  int      `json:"echo_size"`
+	BulkConns int      `json:"bulk_conns"`
+	BulkSize  int      `json:"bulk_size"`
+	Tunnels   int      `json:"tunnels"`
+	Chunk     int      `json:"chunk"`
+	Headers   []string `json:"headers"`
+	Changing  *int     `json:"changing,omitempty"`
 }
 
-// ReadWorkload loads a variant and refuses unknown fields, which would
-// otherwise measure the published scenario under another name.
 func ReadWorkload(path string) (Workload, error) {
 	var w Workload
 	data, err := os.ReadFile(path)

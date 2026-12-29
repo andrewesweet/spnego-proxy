@@ -5,19 +5,13 @@ import (
 	"time"
 )
 
-// s7Queue holds the arrivals that no connection was free for, oldest first.
-// An arrival waits for at most s7OfferWait after its scheduled time and is
-// then dropped and counted under its own step. All arrivals share one ring, so
-// an overload costs the generator no goroutine or timer for each.
 type s7Queue struct {
 	mu     sync.Mutex
-	ring   []slot // its length is a power of two
+	ring   []slot
 	head   uint
 	tail   uint
 	closed bool
 
-	// Idle workers take turns, so that the load stays spread over all
-	// connections. While one is idle, nothing waits.
 	idle       chan int
 	wake       []chan slot
 	notOffered []int64
@@ -36,7 +30,6 @@ func newS7Queue(workers, steps int) *s7Queue {
 	return q
 }
 
-// offer hands s to an idle worker, or lets it wait.
 func (q *s7Queue) offer(s slot) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -46,7 +39,6 @@ func (q *s7Queue) offer(s slot) {
 		return
 	default:
 	}
-	// Workers that are all stuck take nothing, so the queue must shrink here too.
 	q.expire(time.Now())
 	if n := uint(len(q.ring)); q.tail-q.head == n {
 		bigger := make([]slot, 2*n)
@@ -59,7 +51,6 @@ func (q *s7Queue) offer(s slot) {
 	q.tail++
 }
 
-// expire drops the arrivals that have waited too long. The lock is held.
 func (q *s7Queue) expire(now time.Time) {
 	for q.head != q.tail {
 		s := &q.ring[q.head%uint(len(q.ring))]
@@ -71,8 +62,6 @@ func (q *s7Queue) expire(now time.Time) {
 	}
 }
 
-// take gives worker id the oldest arrival that may still be sent, and waits
-// for one if there is none. ok is false once the queue is closed and empty.
 func (q *s7Queue) take(id int) (s slot, ok bool) {
 	q.mu.Lock()
 	q.expire(time.Now())
@@ -92,7 +81,6 @@ func (q *s7Queue) take(id int) (s slot, ok bool) {
 	return s, ok
 }
 
-// close says that no arrival comes any more. The workers still take what waits.
 func (q *s7Queue) close() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -107,8 +95,6 @@ func (q *s7Queue) close() {
 	}
 }
 
-// drop ends the queue and returns the arrivals of each step that were never
-// offered, with those that still wait.
 func (q *s7Queue) drop() []int64 {
 	q.mu.Lock()
 	defer q.mu.Unlock()

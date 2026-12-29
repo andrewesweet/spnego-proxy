@@ -12,10 +12,6 @@ import (
 	"time"
 )
 
-// ---------------------------------------------------------------------------
-// B1 — RFC 9110 §7.6.1: Connection header and named headers removed
-// ---------------------------------------------------------------------------
-
 func TestB1_RFC9110_ConnectionHeaderAndNamedHeadersRemoved(t *testing.T) {
 	upReq := proxyRoundTrip(t, http.Header{
 		headerConnection: {"X-Custom-Hop"},
@@ -42,10 +38,6 @@ func TestB1_RFC9110_ConnectionHeaderMultipleValues(t *testing.T) {
 	assertHeaderPresent(t, upReq.Header, "X-End-To-End", "preserved")
 }
 
-// ---------------------------------------------------------------------------
-// Well-known hop-by-hop headers stripped (table-driven)
-// ---------------------------------------------------------------------------
-
 func TestHopByHop_WellKnownHeadersStripped(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -66,17 +58,11 @@ func TestHopByHop_WellKnownHeadersStripped(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// B2 — RFC 9110 §11.7.1: Client Proxy-Authorization consumed
-// ---------------------------------------------------------------------------
-
 func TestB2_RFC9110_ClientProxyAuthorizationConsumed(t *testing.T) {
 	upReq := proxyRoundTrip(t, http.Header{
 		headerProxyAuthorization: {"Basic abc123"},
 	})
 
-	// The proxy must inject its own Negotiate token, NOT forward the
-	// client's Basic credential.
 	pa := upReq.Header.Get(headerProxyAuthorization)
 	if pa == "Basic abc123" {
 		t.Error("client's Proxy-Authorization was forwarded; expected proxy's own Negotiate token")
@@ -85,10 +71,6 @@ func TestB2_RFC9110_ClientProxyAuthorizationConsumed(t *testing.T) {
 		t.Errorf("expected Proxy-Authorization to start with 'Negotiate ', got %q", pa)
 	}
 }
-
-// ---------------------------------------------------------------------------
-// E1 — RFC 9112 §6.1: Reject conflicting request framing
-// ---------------------------------------------------------------------------
 
 func TestE1_RFC9112_TEAndCLRequestRefused(t *testing.T) {
 	upstream := NewMockUpstreamProxy(t, nil)
@@ -103,8 +85,6 @@ func TestE1_RFC9112_TEAndCLRequestRefused(t *testing.T) {
 	}
 	defer func() { _ = conn.Close() }()
 
-	// Build the request manually to include both Transfer-Encoding and
-	// Content-Length, which Go's http.NewRequest would normally suppress.
 	raw := "GET http://example.com/e1 HTTP/1.1\r\n" +
 		"Host: example.com\r\n" +
 		"Transfer-Encoding: chunked\r\n" +
@@ -130,12 +110,7 @@ func TestE1_RFC9112_TEAndCLRequestRefused(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// E2 — RFC 9112 §6.1: Invalid Content-Length in upstream response → 502
-// ---------------------------------------------------------------------------
-
 func TestE2_RFC9112_InvalidContentLengthInResponse(t *testing.T) {
-	// Create a raw upstream that sends an invalid Content-Length.
 	rawUpstream, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -149,10 +124,8 @@ func TestE2_RFC9112_InvalidContentLengthInResponse(t *testing.T) {
 			return
 		}
 		defer func() { _ = conn.Close() }()
-		// Read the request first.
 		reader := bufio.NewReader(conn)
 		_, _ = http.ReadRequest(reader)
-		// Write a response with an invalid Content-Length.
 		resp := "HTTP/1.1 200 OK\r\n" +
 			"Content-Length: not-a-number\r\n" +
 			"\r\n" +
@@ -186,10 +159,6 @@ func TestE2_RFC9112_InvalidContentLengthInResponse(t *testing.T) {
 		t.Errorf("expected Proxy-Status to contain 'http_protocol_error', got %q", ps)
 	}
 }
-
-// ---------------------------------------------------------------------------
-// E2 — RFC 9112 §6.1: Valid response Content-Length passes through
-// ---------------------------------------------------------------------------
 
 func TestE2_RFC9112_ValidContentLengthInResponsePassesThrough(t *testing.T) {
 	const body = "hello"
@@ -232,14 +201,7 @@ func TestE2_RFC9112_ValidContentLengthInResponsePassesThrough(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// E1 — RFC 9112 §6.1: Response-side TE + CL conflict → CL removed
-// ---------------------------------------------------------------------------
-
 func TestE1_RFC9112_ResponseTEAndCLConflictRemovesCL(t *testing.T) {
-	// A raw upstream sends a response with both Transfer-Encoding: chunked
-	// and Content-Length. The proxy must strip Content-Length before
-	// relaying to the client per RFC 9112 §6.1.
 	rawUpstream, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -255,8 +217,6 @@ func TestE1_RFC9112_ResponseTEAndCLConflictRemovesCL(t *testing.T) {
 		defer func() { _ = conn.Close() }()
 		reader := bufio.NewReader(conn)
 		_, _ = http.ReadRequest(reader)
-		// Both Transfer-Encoding and Content-Length — the proxy must
-		// strip Content-Length and use chunked framing.
 		resp := "HTTP/1.1 200 OK\r\n" +
 			"Transfer-Encoding: chunked\r\n" +
 			"Content-Length: 5\r\n" +
@@ -295,15 +255,11 @@ func TestE1_RFC9112_ResponseTEAndCLConflictRemovesCL(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests for sanitizeHopByHop
-// ---------------------------------------------------------------------------
-
 func TestSanitizeHopByHop_Unit(t *testing.T) {
 	tests := []struct {
 		name             string
 		headers          http.Header
-		transferEncoding []string // simulates req.TransferEncoding set by ReadRequest
+		transferEncoding []string
 		wantAbsent       []string
 		wantKeep         map[string]string
 	}{
@@ -368,16 +324,12 @@ func TestSanitizeHopByHop_Unit(t *testing.T) {
 			wantKeep: map[string]string{headerContentLength: "42"},
 		},
 		{
-			name:    "empty Connection header",
-			headers: http.Header{headerConnection: {""}},
-			// Connection itself is removed; no crash on empty values.
+			name:       "empty Connection header",
+			headers:    http.Header{headerConnection: {""}},
 			wantAbsent: []string{headerConnection},
 		},
 		{
 			name: "Connection names Proxy-Authorization",
-			// A malicious client could try to strip the proxy's own
-			// Proxy-Authorization by naming it in Connection. This is
-			// safe because sanitizeHopByHop runs before token injection.
 			headers: http.Header{
 				headerConnection:         {"Proxy-Authorization"},
 				headerProxyAuthorization: {"Basic attacker"},
@@ -407,14 +359,10 @@ func TestSanitizeHopByHop_Unit(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests for validateResponseContentLength
-// ---------------------------------------------------------------------------
-
 func TestValidateResponseContentLength_Unit(t *testing.T) {
 	tests := []struct {
 		name    string
-		cl      []string // raw Content-Length header values
+		cl      []string
 		wantErr bool
 	}{
 		{name: "absent", cl: nil, wantErr: false},
@@ -450,10 +398,6 @@ func TestValidateResponseContentLength_Unit(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// End-to-end headers preserved (sanity check)
-// ---------------------------------------------------------------------------
-
 func TestHopByHop_EndToEndHeadersPreserved(t *testing.T) {
 	upReq := proxyRoundTrip(t, http.Header{
 		"Accept":          {"text/html"},
@@ -470,17 +414,7 @@ func TestHopByHop_EndToEndHeadersPreserved(t *testing.T) {
 	assertHeaderPresent(t, upReq.Header, "X-Custom-App", "my-value")
 }
 
-// ---------------------------------------------------------------------------
-// E2 — RFC 9112 §6.1: Multiple differing Content-Length in response → 502
-// ---------------------------------------------------------------------------
-
 func TestE2_RFC9112_MultipleDifferingCLInResponse(t *testing.T) {
-	// Go's http.ReadResponse rejects responses with differing
-	// Content-Length headers before our validateResponseContentLength
-	// runs. This test verifies the proxy returns 502 (via the
-	// strings.Contains headerContentLength check in the ReadResponse
-	// error path) rather than silently raw-relaying the smuggling
-	// attempt.
 	rawUpstream, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -496,7 +430,6 @@ func TestE2_RFC9112_MultipleDifferingCLInResponse(t *testing.T) {
 		defer func() { _ = conn.Close() }()
 		reader := bufio.NewReader(conn)
 		_, _ = http.ReadRequest(reader)
-		// Two differing Content-Length headers — a smuggling attempt.
 		resp := "HTTP/1.1 200 OK\r\n" +
 			"Content-Length: 5\r\n" +
 			"Content-Length: 10\r\n" +
@@ -532,10 +465,6 @@ func TestE2_RFC9112_MultipleDifferingCLInResponse(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Regression: Via header still injected after hop-by-hop sanitization
-// ---------------------------------------------------------------------------
-
 func TestHopByHop_ViaHeaderStillInjected(t *testing.T) {
 	upstream := NewMockUpstreamProxy(t, nil)
 	defer upstream.Close()
@@ -568,7 +497,6 @@ func TestHopByHop_ViaHeaderStillInjected(t *testing.T) {
 		t.Fatalf("upstream received %d requests, want 1", len(reqs))
 	}
 
-	// Via must be present on the forwarded request.
 	via := reqs[0].Header.Get(headerVia)
 	if via == "" {
 		t.Error("expected Via header in upstream request, got empty")
@@ -577,15 +505,10 @@ func TestHopByHop_ViaHeaderStillInjected(t *testing.T) {
 		t.Errorf("Via %q does not contain pseudonym %q", via, testPseudonym)
 	}
 
-	// Via must also be present on the response.
 	if resp.Header.Get(headerVia) == "" {
 		t.Error("expected Via header in response, got empty")
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Regression: Proxy-Authorization injected after hop-by-hop sanitization
-// ---------------------------------------------------------------------------
 
 func TestHopByHop_ProxyAuthInjectedAfterSanitization(t *testing.T) {
 	upstream := NewMockUpstreamProxy(t, nil)
@@ -623,14 +546,7 @@ func TestHopByHop_ProxyAuthInjectedAfterSanitization(t *testing.T) {
 		"Negotiate "+proxy.Provider.token)
 }
 
-// ---------------------------------------------------------------------------
-// Regression: Connection: Via cannot bypass loop detection
-// ---------------------------------------------------------------------------
-
 func TestHopByHop_ConnectionViaCannotBypassLoopDetection(t *testing.T) {
-	// A malicious client sends "Connection: Via" to try to strip the Via
-	// header before loop detection. The proxy must detect the loop because
-	// loop detection runs before sanitizeHopByHop.
 	upstream := NewMockUpstreamProxy(t, nil)
 	defer upstream.Close()
 
@@ -656,21 +572,12 @@ func TestHopByHop_ConnectionViaCannotBypassLoopDetection(t *testing.T) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	// The proxy must return 502 with proxy_loop_detected, not forward
-	// the request with the Via header stripped.
 	assertStatusCode(t, resp, http.StatusBadGateway)
 	if ps := resp.Header.Get(headerProxyStatus); !strings.Contains(ps, "proxy_loop_detected") {
 		t.Errorf("expected Proxy-Status to contain 'proxy_loop_detected', got %q", ps)
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Via header injection and loop detection (RFC 9110 §7.6.3)
-// ---------------------------------------------------------------------------
-
-// TestA1_RFC9110_ViaAppendedOnForwardedRequest verifies that a request with
-// no prior Via header is forwarded with a Via entry containing the protocol
-// version and proxy pseudonym.
 func TestA1_RFC9110_ViaAppendedOnForwardedRequest(t *testing.T) {
 	upReq := proxyRoundTrip(t, nil)
 
@@ -681,8 +588,6 @@ func TestA1_RFC9110_ViaAppendedOnForwardedRequest(t *testing.T) {
 	}
 }
 
-// TestA1_RFC9110_ViaPreservesExistingEntries verifies that existing Via
-// entries from upstream proxies are preserved and our entry is appended.
 func TestA1_RFC9110_ViaPreservesExistingEntries(t *testing.T) {
 	upReq := proxyRoundTrip(t, http.Header{
 		headerVia: {"1.1 other-proxy"},
@@ -695,8 +600,6 @@ func TestA1_RFC9110_ViaPreservesExistingEntries(t *testing.T) {
 	}
 }
 
-// TestA1_RFC9110_ViaAppendedOnResponse verifies that the proxy adds a Via
-// header to responses relayed from the upstream back to the client.
 func TestA1_RFC9110_ViaAppendedOnResponse(t *testing.T) {
 	upstream := NewMockUpstreamProxy(t, nil)
 	t.Cleanup(upstream.Close)
@@ -730,11 +633,6 @@ func TestA1_RFC9110_ViaAppendedOnResponse(t *testing.T) {
 	}
 }
 
-// loopDetectionScenario sets up a proxy with its own pseudonym already
-// present in the incoming Via header and returns the proxy's response.
-// It is shared between TestA2_RFC9110_LoopDetectionReturns502 and
-// TestA3_RFC9209_ProxyStatusOnLoopDetected so both can assert different
-// RFC requirements against the same scenario without duplicating setup.
 func loopDetectionScenario(t *testing.T) (*http.Response, *ProxyUnderTest, *MockUpstreamProxy) {
 	t.Helper()
 
@@ -765,9 +663,6 @@ func loopDetectionScenario(t *testing.T) (*http.Response, *ProxyUnderTest, *Mock
 	return resp, proxy, upstream
 }
 
-// TestA2_RFC9110_LoopDetectionReturns502 verifies that a request whose Via
-// header already contains this proxy's pseudonym is rejected with 502 and
-// not forwarded to the upstream.
 func TestA2_RFC9110_LoopDetectionReturns502(t *testing.T) {
 	resp, proxy, upstream := loopDetectionScenario(t)
 	defer func() { _ = resp.Body.Close() }()
@@ -787,25 +682,19 @@ func TestA2_RFC9110_LoopDetectionReturns502(t *testing.T) {
 		t.Errorf("body should describe loop detection, got: %q", body)
 	}
 
-	// The upstream must NOT have received the request.
 	if n := len(upstream.Requests()); n != 0 {
 		t.Errorf("upstream received %d requests, want 0", n)
 	}
 
-	// Token acquisition must be skipped when a loop is detected.
 	if calls := proxy.Provider.calls.Load(); calls != 0 {
 		t.Errorf("expected 0 token provider calls, got %d", calls)
 	}
 }
 
-// TestA3_RFC9209_ProxyStatusOnLoopDetected verifies that when the incoming
-// request's Via header already contains this proxy's pseudonym, the proxy
-// responds with 502 Bad Gateway and Proxy-Status "proxy_loop_detected".
 func TestA3_RFC9209_ProxyStatusOnLoopDetected(t *testing.T) {
 	resp, _, upstream := loopDetectionScenario(t)
 	defer func() { _ = resp.Body.Close() }()
 
-	// A3: 502 with proxy_loop_detected when own pseudonym found in Via.
 	assertProxyStatus(t, resp, http.StatusBadGateway, "proxy_loop_detected")
 
 	body, _ := io.ReadAll(resp.Body)
@@ -816,15 +705,11 @@ func TestA3_RFC9209_ProxyStatusOnLoopDetected(t *testing.T) {
 		t.Errorf("body: want description of routing loop, got %q", body)
 	}
 
-	// Upstream must NOT have received the looped request.
 	if n := len(upstream.Requests()); n != 0 {
 		t.Errorf("upstream received %d requests, want 0 (loop should be rejected)", n)
 	}
 }
 
-// TestA2_RFC9110_DifferentPseudonymNotDetectedAsLoop verifies that a Via
-// header containing a different proxy's identifier does not trigger loop
-// detection — only this instance's own pseudonym indicates a loop.
 func TestA2_RFC9110_DifferentPseudonymNotDetectedAsLoop(t *testing.T) {
 	upReq := proxyRoundTrip(t, http.Header{
 		headerVia: {"1.1 some-other-proxy"},
@@ -837,11 +722,6 @@ func TestA2_RFC9110_DifferentPseudonymNotDetectedAsLoop(t *testing.T) {
 	}
 }
 
-// TestA2_RFC9110_SubstringPseudonymDetectedAsLoop documents that loop
-// detection uses strings.Contains, so a Via entry containing our pseudonym
-// as a substring triggers loop detection. This is acceptable because
-// production pseudonyms use random hex suffixes, making prefix collisions
-// extremely unlikely.
 func TestA2_RFC9110_SubstringPseudonymDetectedAsLoop(t *testing.T) {
 	upstream := NewMockUpstreamProxy(t, nil)
 	t.Cleanup(upstream.Close)
@@ -855,7 +735,6 @@ func TestA2_RFC9110_SubstringPseudonymDetectedAsLoop(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 
-	// Via entry contains our pseudonym as a prefix of a longer identifier.
 	req, _ := http.NewRequest("GET", "http://example.com/a2-substr", nil)
 	req.Header.Set(headerVia, "1.1 "+testPseudonym+"-extended")
 	if err := req.WriteProxy(conn); err != nil {
@@ -868,17 +747,12 @@ func TestA2_RFC9110_SubstringPseudonymDetectedAsLoop(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = resp.Body.Close() })
 
-	// Current behavior: substring match triggers loop detection.
 	assertStatusCode(t, resp, http.StatusBadGateway)
 
 	if n := len(upstream.Requests()); n != 0 {
 		t.Errorf("upstream received %d requests, want 0", n)
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Unit tests for injectVia
-// ---------------------------------------------------------------------------
 
 func TestInjectVia_EmptyHeader(t *testing.T) {
 	h := make(http.Header)
@@ -899,10 +773,6 @@ func TestInjectVia_AppendsToExisting(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests for generateViaPseudonym
-// ---------------------------------------------------------------------------
-
 func TestGenerateViaPseudonym_HasPrefix(t *testing.T) {
 	p := GenerateViaPseudonym()
 	if !strings.HasPrefix(p, "spnego-proxy-") {
@@ -921,13 +791,6 @@ func TestGenerateViaPseudonym_Unique(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// A1 — Via header injection on responses (RFC 9110 §7.6.3)
-// ---------------------------------------------------------------------------
-
-// TestHandleClientAppendsToExistingResponseVia verifies that handleClient
-// appends to an existing Via header on upstream responses rather than
-// replacing it (RFC 9110 §7.6.3).
 func TestHandleClientAppendsToExistingResponseVia(t *testing.T) {
 	upstream, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -945,7 +808,6 @@ func TestHandleClientAppendsToExistingResponseVia(t *testing.T) {
 			return
 		}
 		_ = req.Body.Close()
-		// Send a response that already has a Via header from the upstream proxy.
 		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nVia: 1.0 upstream-proxy\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"))
 	}()
 
@@ -984,12 +846,7 @@ func TestHandleClientAppendsToExistingResponseVia(t *testing.T) {
 	waitForDone(t, done)
 }
 
-// ---------------------------------------------------------------------------
-// VR-004 — Unparseable upstream response returns 502 instead of raw relay
-// ---------------------------------------------------------------------------
-
 func TestUnparseableUpstreamReturns502(t *testing.T) {
-	// Start a custom upstream that sends garbage instead of HTTP.
 	garbageUpstream, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -1034,9 +891,6 @@ func TestUnparseableUpstreamReturns502(t *testing.T) {
 	}
 }
 
-// TestHandleClientAddsViaToConnectResponse verifies that handleClient adds
-// a Via header to CONNECT 200 responses and that the tunnel data still flows
-// correctly after the Via-injected response is written (RFC 9110 §7.6.3).
 func TestHandleClientAddsViaToConnectResponse(t *testing.T) {
 	const tunnelPayload = "TUNNEL-DATA-FROM-UPSTREAM"
 
@@ -1056,7 +910,6 @@ func TestHandleClientAddsViaToConnectResponse(t *testing.T) {
 			return
 		}
 		_ = req.Body.Close()
-		// Send CONNECT 200 response, then tunnel data.
 		_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 		_, _ = conn.Write([]byte(tunnelPayload))
 	}()
@@ -1087,13 +940,11 @@ func TestHandleClientAddsViaToConnectResponse(t *testing.T) {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
 	}
 
-	// Verify Via header on the CONNECT response.
 	want := "1.1 " + testPseudonym
 	if got := resp.Header.Get(headerVia); got != want {
 		t.Errorf("response Via header = %q, want %q", got, want)
 	}
 
-	// Verify tunnel data still flows through after the Via-injected response.
 	buf := make([]byte, 4096)
 	n, err := clientReader.Read(buf)
 	if err != nil && !errors.Is(err, io.EOF) {

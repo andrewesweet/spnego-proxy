@@ -22,16 +22,14 @@ func libraryHosts(ctx context.Context, cc *CaseContext, names ...string) (*CaseC
 	return resolverFiles(ctx, cc, net.IPv4(127, 0, 0, 1).String()+" "+strings.Join(names, " ")+"\n", "")
 }
 
-// Only the contestant and a preliminary check see the alternate files. The
-// wrappers live as long as the run's shared KDC. Never mount in the lab process.
 func resolverFiles(ctx context.Context, cc *CaseContext, hosts, resolv string) (*CaseContext, error) {
 	dir, err := os.MkdirTemp(cc.KDC.Dir, "resolver-")
 	if err != nil {
 		return nil, notMeasured("resolver directory: %w", err)
 	}
 	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
-	// glibc may otherwise use a host cache daemon or systemd-resolved
-	// through a Unix socket, even in a private network namespace.
+	// glibc can use a host cache daemon or systemd-resolved through a Unix
+	// socket even in a private network namespace.
 	hosts += net.IPv4(127, 0, 0, 3).String() + " resolver-probe.test\n"
 	var setup strings.Builder
 	empty := filepath.Join(dir, "empty")
@@ -67,8 +65,6 @@ func resolverFiles(ctx context.Context, cc *CaseContext, hosts, resolv string) (
 	return &out, nil
 }
 
-// A single A answer is enough for both the search and absolute-name cases.
-// Return NXDOMAIN for other names and an empty answer for other types.
 func libraryDNSReply(q []byte, want string) ([]byte, string) {
 	if len(q) < 17 || binary.BigEndian.Uint16(q[4:]) != 1 {
 		return nil, ""
@@ -162,8 +158,6 @@ func nameCase(ctx context.Context, cc *CaseContext, kind string, direct bool) er
 		return err
 	}
 	if kind == "families-ready" {
-		// Give each trial its own port and proxy so a late attempt from
-		// another dial cannot be mistaken for a simultaneous connection.
 		var uncertain error
 		for range 4 {
 			if err := nameExchange(ctx, cc, loop, host, direct, kind, dialLimit); err != nil {
@@ -175,8 +169,6 @@ func nameCase(ctx context.Context, cc *CaseContext, kind string, direct bool) er
 		}
 		return uncertain
 	}
-	// Invert the working address so selecting a fixed family or the first
-	// address can never suffice. Either order is legal.
 	endpoints := []string{loop}
 	if kind == "addresses" {
 		endpoints = append(endpoints, net.IPv4(127, 0, 0, 2).String())
@@ -200,12 +192,9 @@ func nameCase(ctx context.Context, cc *CaseContext, kind string, direct bool) er
 	return nil
 }
 
-// A marker from the listener distinguishes a real dial from a local 200.
 func nameExchange(ctx context.Context, cc *CaseContext, ip, host string, direct bool, kind string, dialLimit time.Duration) error {
 	port := "0"
 	if kind == "families" {
-		// Keep an unresponsive address in the other family at the same port.
-		// Swap the families so either preference sees a stalled first dial.
 		blocked, err := silentLoopback(ip != "::1")
 		if err != nil {
 			return notMeasured("silent loopback: %w", err)
@@ -252,9 +241,6 @@ func nameExchange(ctx context.Context, cc *CaseContext, ip, host string, direct 
 	defer p.Stop()
 	err = nameTrial(listeners, p.Addr, target, direct, kind, dialLimit)
 	if errors.Is(err, errReadySpacing) {
-		// Both accepts may have followed a slow first login. Repeat
-		// with the same proxy and a warm ticket. A single accept on
-		// this retry cannot disprove the earlier ambiguous duplicate.
 		for _, ln := range listeners {
 			if e := ln.SetDeadline(time.Time{}); e != nil {
 				return err
@@ -315,8 +301,6 @@ func nameTrial(listeners []*net.TCPListener, proxy, target string, direct bool, 
 		return fmt.Errorf("no marker from the destination (%v)", err)
 	}
 	if kind == "families-ready" {
-		// A losing connection may close without sending a byte. Count
-		// accepts, including any still queued when the winner sent its marker.
 		until := time.Now().Add(30 * time.Millisecond)
 		for _, listener := range listeners {
 			if err := listener.SetDeadline(until); err != nil {
@@ -334,8 +318,6 @@ func nameTrial(listeners []*net.TCPListener, proxy, target string, direct bool, 
 		}
 		return judgeReadyFamilies(start, times)
 	}
-	// Stop at TCP acceptance. Time spent on a token after the dial is
-	// outside C. The start of the upstream dial itself may be hidden.
 	if kind == "families" {
 		select {
 		case o := <-accepted:
@@ -354,9 +336,6 @@ func nameTrial(listeners []*net.TCPListener, proxy, target string, direct bool, 
 
 var errReadySpacing = errors.New("both families connected but the spacing is uncertain")
 
-// TUNNEL-4 requires a fresh connection after admission. From sending
-// CONNECT to the later accept is an upper bound on the spacing of the
-// starts. Subtracting the two accept times could hide a scheduler pause.
 func judgeReadyFamilies(start time.Time, times []time.Time) error {
 	if len(times) == 1 && !times[0].Before(start) {
 		return nil

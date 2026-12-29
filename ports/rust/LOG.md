@@ -1429,6 +1429,73 @@ Five faults, all repaired before the race. The first four have a test that fails
 | A direct connection outlived a request of the short way | It ends there too |
 | `ETIMEDOUT` from the socket of the upstream gave a 502 and not a 504 | Both ways ask the same function |
 
+### Rules without a test, and flags that stay
+
+When the comments went, 32 places got a flag: a reader has to know something there that the code does not enforce. Then each rule of the
+running program was broken once on purpose. Ten rules could be broken without a failing test, and an eleventh failed only a test of
+something else. Now each has its own:
+
+| Rule | The test that fails when it is broken |
+| --- | --- |
+| A request that went out in part is not sent again, on both ways | `a_request_that_went_out_in_part_is_finished_and_never_repeated` |
+| The server returns only after the record of each tunnel | `every_tunnel_is_over_when_the_server_returns_from_a_forced_end` |
+| A refresh that nobody waits for is still under way | `a_refresh_that_nobody_waits_for_is_not_started_twice` |
+| The cooldown counts from the end of the attempt | `the_cooldown_begins_when_the_attempt_ends` |
+| A refresh that is refused without an attempt is no failure | `a_refresh_refused_without_an_attempt_does_not_count_as_a_failure` |
+| A doubtful ticket is not asked again without a new login | `a_doubtful_ticket_is_not_asked_again_when_the_kdc_declines_a_new_one` |
+| A lost ticket during the pause gives the end of the pause | `a_ticket_that_ends_during_the_pause_gives_the_end_of_the_pause` |
+| A body behind `Expect` is awaited only if somebody asked for it | `a_body_that_nobody_asked_for_is_not_waited_for` |
+| A body that the server asked for is awaited behind the answer | `a_body_that_the_server_asked_for_goes_out_behind_a_complete_answer` |
+| The fault at rest is noted before the sockets go back to tokio | `the_fault_is_in_the_record_even_if_the_tunnel_cannot_go_on` |
+| A pipe that still holds bytes is not used again | `bytes_left_in_a_pipe_never_reach_another_flow` |
+
+Two more breaches change nothing that can be seen. `end_idle` looked for late bytes, and so does the task that it starts, so the first look
+is gone. `check` limits the wait for the password file, and so does the reader of the file.
+
+These flags stay as they are:
+
+- `Span`, positions that fit only their own buffer: a borrow would need a buffer that never moves, and a test compares random heads with `httparse`.
+- `plain_line`, eight bytes at a time: the hot path needs it, and the same test covers it.
+- `Short`, the name inside the record: the reason is how glibc hands out memory, and no type can say that.
+- `Stream` over `Tcp`, bytes counted below TLS: the types nest in only this way already.
+- `answer_pauses` and the malformed answer in `relay_response`: a breach of either fails in a test.
+- The branch of the queue without a ticket: a breach fails in a test.
+- `WORTH_SPLICING`, `SPACE` and `is_worth_trimming`: measured values, and the measurements are in this file.
+- The tests that start themselves again: only a process of its own has a clean standard error output and table of descriptors.
+- The 300 ms in the terminal test: nothing outside the program shows when the echo goes off.
+
+### Types in place of conventions
+
+Each rule here hung on the order of statements or on a habit. A breach now does not compile, or there is no place left for it:
+
+| Rule | What keeps it |
+| --- | --- |
+| A refusal without an attempt is no failure, and the cooldown counts from the end | a `Refusal` does not fit where the breaker counts, and the breaker does not learn when the attempt began |
+| A ticket that has just failed is not asked again if the login brought no new one | `log_in` says whether the ticket is new, and the compiler wants an answer |
+| The fault that a tunnel met at rest is in its record | `Relay::resume` takes it along |
+| Nobody takes a place in the resting table while a tunnel is registered for it | the `Vacancy` holds the lock |
+| One task works on the tunnels at rest | the `Keeper` owns the only poll |
+| A drop of a tunnel resets both connections | only `Relay::commit` makes a relay, and it arms both sockets |
+| The accept loop holds no slot while a client waits | the task of the client takes it |
+| Only a request that changes to the general way takes its read limit along | the short way returns the deadline with that request, and the session has no field for it any more |
+
+The last of them is on the short way. The CPU for each request against the end of round five, in turns of 100 ms on the development machine:
+
+| Program | Equal heads | A changing field |
+| --- | --- | --- |
+| All types but the deadline | 1.010 [1.003, 1.017] | 1.013 [0.992, 1.028] |
+| With the deadline as a value | 0.993 [0.981, 1.001] | 1.001 [0.972, 1.020] |
+
+These ideas stay out, because they make the code longer and rule out no real mistake:
+
+- A value that only the end of all sessions gives: `run` is short, and its test fails if it returns early.
+- One state for a TGT in place of `proven` and `doubtful`: it can be both at once, so nothing would be impossible.
+- One state for the four flags of an upload: two futures share it, so it needs atomics with conversions, about 25 lines more. The
+  combinations that it would forbid do no harm.
+- `Idle` and `Working` in the token queue: the same shape as the `Option` there. A better name for the field did the job.
+- A token for "no byte has gone to the client" that allows another attempt: a CONNECT and a request without a kept connection would
+  have to make one too, so a wrong one compiles just as well. A test finds both breaches.
+
 ### Answers to the shared ideas of round four
 
 | Idea | Answer | Evidence |

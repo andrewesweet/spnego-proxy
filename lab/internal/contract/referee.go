@@ -16,27 +16,16 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// RefereeTable is lab/contract/referee.json: what the cases must say about the
-// reference proxy, lab/cmd/traceref.
 type RefereeTable struct {
 	available map[string]wireCase
 
-	// Cases are the wire cases that can judge the reference proxy. A star at
-	// the end stands for the rest of the name.
-	Cases []string `json:"cases"`
-	// NotApplicable names cases about the same rules that cannot, and why.
-	NotApplicable map[string]string `json:"not_applicable"`
-	// Variants keep the rules, so every case must pass. The value names the
-	// cases that do not apply to a variant, and why. "" is the plain proxy. A case
-	// that needs the machine for itself judges only that one and the faults.
-	Variants map[string]map[string]string `json:"variants"`
-	// Faults lists the cases that must fail. The others need not judge.
-	Faults map[string][]string `json:"faults"`
-	// NotJudged are the faults that no case shows, and why.
-	NotJudged map[string]string `json:"not_judged"`
+	Cases         []string                     `json:"cases"`
+	NotApplicable map[string]string            `json:"not_applicable"`
+	Variants      map[string]map[string]string `json:"variants"`
+	Faults        map[string][]string          `json:"faults"`
+	NotJudged     map[string]string            `json:"not_judged"`
 }
 
-// LoadRefereeTable reads the table and expands the names of its cases.
 func LoadRefereeTable() (*RefereeTable, error) {
 	dir, err := ContractDir()
 	if err != nil {
@@ -79,7 +68,6 @@ func LoadRefereeTable() (*RefereeTable, error) {
 	return &t, nil
 }
 
-// Check compares the table with the names that the reference proxy knows.
 func (t *RefereeTable) Check(faults, variants []string) error {
 	var wrong []string
 	add := func(format string, args ...any) { wrong = append(wrong, fmt.Sprintf(format, args...)) }
@@ -126,7 +114,6 @@ func (t *RefereeTable) Check(faults, variants []string) error {
 	return fmt.Errorf("referee.json: %s", strings.Join(wrong, "; "))
 }
 
-// Unshown returns the cases that no fault of the table has to fail.
 func (t *RefereeTable) Unshown() []string {
 	var ids []string
 	for _, id := range t.Cases {
@@ -137,23 +124,19 @@ func (t *RefereeTable) Unshown() []string {
 	return ids
 }
 
-// Ruling is one line of the referee: a case, the proxy that it judged, and
-// whether the verdict is the right one.
 type Ruling struct {
-	Proxy  string // "variant NAME", "fault NAME" or "plain"
-	Want   string // VerdictPass or VerdictFail
+	Proxy  string
+	Want   string
 	Result CaseResult
 }
 
-// Right reports whether the case said what it had to.
 func (r Ruling) Right() bool { return r.Result.Verdict == r.Want }
 
-// RefereeOptions configures Referee.
 type RefereeOptions struct {
-	Binary string // of the reference proxy
-	Jobs   int    // cases at the same time
+	Binary string
+	Jobs   int
 	Only   []string
-	Cases  []string // only these cases, and with a fault also those that need not judge
+	Cases  []string
 	Report func(Ruling)
 }
 
@@ -164,8 +147,6 @@ func matchesOne(patterns []string, name string) bool {
 	})
 }
 
-// Referee judges the cases by the reference proxy. Cases in the table may
-// share a KDC. A case that counts KDC traffic starts its own.
 func Referee(ctx context.Context, t *RefereeTable, opts RefereeOptions) ([]Ruling, error) {
 	defer cleanupTLSFallbackDirs()
 	dir, err := os.MkdirTemp("", "lab-referee-")
@@ -190,9 +171,7 @@ func Referee(ctx context.Context, t *RefereeTable, opts RefereeOptions) ([]Rulin
 		if len(opts.Only) > 0 && !matchesOne(opts.Only, name) || len(ids) == 0 {
 			return nil
 		}
-		// The cases start a binary without knowing about faults, so each proxy is a
-		// script. All of them are written before the first process starts: a script
-		// that another process holds open for writing cannot be run.
+		// Linux refuses to run a script while another process holds it open for writing.
 		bin := filepath.Join(dir, strings.ReplaceAll(label, " ", "-"))
 		script := fmt.Sprintf("#!/bin/sh\nexec '%s' -%s='%s' \"$@\"\n", opts.Binary, kind, name)
 		if name == "" {
@@ -237,7 +216,6 @@ func Referee(ctx context.Context, t *RefereeTable, opts RefereeOptions) ([]Rulin
 		return nil, fmt.Errorf("nothing to run")
 	}
 
-	// The long ones first, so that none of them is left alone at the end.
 	slices.SortStableFunc(jobs, func(a, b job) int { return caseWeight(b.run.ID) - caseWeight(a.run.ID) })
 	rulings := make([]Ruling, len(jobs))
 	slots := make(chan struct{}, max(opts.Jobs, 1))
@@ -260,7 +238,6 @@ func Referee(ctx context.Context, t *RefereeTable, opts RefereeOptions) ([]Rulin
 			continue
 		}
 		slots <- struct{}{}
-		// Starting everything at once would only measure the start of 40 KDCs.
 		time.Sleep(20 * time.Millisecond)
 		wg.Go(func() {
 			defer func() { <-slots }()
@@ -274,8 +251,6 @@ func Referee(ctx context.Context, t *RefereeTable, opts RefereeOptions) ([]Rulin
 	return rulings, ctx.Err()
 }
 
-// caseWeight is how long a case takes on an idle machine, in seconds. Only the
-// order of the referee depends on it.
 func caseWeight(id string) int {
 	return map[string]int{
 		"auth-cached-ticket-refresh":            33,

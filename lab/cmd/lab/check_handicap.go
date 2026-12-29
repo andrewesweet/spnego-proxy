@@ -18,8 +18,6 @@ import (
 
 const probeRequests = 4
 
-// Check the result of the loop too. A marker left in a build with the
-// arithmetic removed must not qualify that build for the comparison.
 func checkBurns(output []byte, rounds int) error {
 	want := fmt.Sprintf("lab-burn %d", burn(rounds))
 	count := 0
@@ -42,8 +40,6 @@ func checkBurns(output []byte, rounds int) error {
 	}
 }
 
-// checkHandicap runs four S1 GETs on one connection through bin and verifies
-// that the CPU handicap ran once per request, with LAB_CHECK_HANDICAP=1.
 func checkHandicap(ctx context.Context, bin string, extraEnv map[string]string, rounds int) error {
 	k, err := env.StartKDC(ctx)
 	if err != nil {

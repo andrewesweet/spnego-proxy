@@ -22,6 +22,8 @@ const QUIET: Duration = Duration::from_millis(500);
 
 const BATCH: usize = 64;
 
+const FEWEST_TO_TRIM: usize = 64;
+
 /// Priority is an urgent mark. It ends a read, so a short read doesn't mean that nothing is left.
 const INTEREST: Interest = Interest::READABLE.add(Interest::PRIORITY);
 
@@ -45,7 +47,7 @@ struct Entries {
     free: Vec<usize>,
     due: BinaryHeap<Reverse<(Instant, usize)>>,
     closed: bool,
-    fresh: usize,
+    rested_since_trim: usize,
 }
 
 struct Entry {
@@ -66,16 +68,8 @@ impl Entries {
         None
     }
 
-    fn left_much(&self) -> bool {
-        self.fresh >= 64.max((self.all.len() - self.free.len()) / 8)
-    }
-
-    fn put(&mut self, key: usize, entry: Entry) {
-        self.fresh += 1;
-        if self.free.pop().is_none() {
-            self.all.push(None);
-        }
-        self.settle(key, entry);
+    fn is_worth_trimming(&self) -> bool {
+        self.rested_since_trim >= FEWEST_TO_TRIM.max((self.all.len() - self.free.len()) / 8)
     }
 
     fn lift(&mut self, key: usize) -> Option<Entry> {
@@ -108,7 +102,29 @@ impl Entries {
     }
 }
 
+/// A free place, and the lock that keeps it free. Events for the place wait until it is filled.
+struct Vacancy<'a> {
+    entries: MutexGuard<'a, Entries>,
+    key: usize,
+}
+
+impl Vacancy<'_> {
+    fn fill(mut self, entry: Entry) {
+        self.entries.rested_since_trim += 1;
+        if self.entries.free.pop().is_none() {
+            self.entries.all.push(None);
+        }
+        self.entries.settle(self.key, entry);
+    }
+}
+
 impl Table {
+    fn vacancy(&self) -> Option<Vacancy<'_>> {
+        let entries = self.entries();
+        let key = entries.free.last().copied().unwrap_or(entries.all.len());
+        (!entries.closed).then_some(Vacancy { entries, key })
+    }
+
     fn entries(&self) -> MutexGuard<'_, Entries> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -119,11 +135,10 @@ impl Table {
         taken: Taken,
         open: TaskTrackerToken,
     ) -> Result<(), (Box<Tunnel>, Taken)> {
-        let mut entries = self.entries();
-        let key = entries.free.last().copied().unwrap_or(entries.all.len());
-        if entries.closed || !self.watch(&tunnel, key) {
+        let vacancy = self.vacancy().filter(|place| self.watch(&tunnel, place));
+        let Some(vacancy) = vacancy else {
             return Err((tunnel, taken));
-        }
+        };
         let Ok(tunnel) = tunnel.rest() else {
             return Ok(());
         };
@@ -132,17 +147,17 @@ impl Table {
             taken,
             _open: open,
         };
-        entries.put(key, entry);
+        vacancy.fill(entry);
         self.changed.notify_one();
         Ok(())
     }
 
-    fn watch(&self, tunnel: &Tunnel, key: usize) -> bool {
+    fn watch(&self, tunnel: &Tunnel, vacancy: &Vacancy<'_>) -> bool {
         let Some([client, server]) = tunnel.sockets() else {
             return false;
         };
         let add = |fd, side| {
-            let token = Token(key * 2 + side as usize);
+            let token = Token(vacancy.key * 2 + side as usize);
             self.registry.register(&mut SourceFd(&fd), token, INTEREST)
         };
         if add(client, Side::Client).is_err() {
@@ -206,8 +221,10 @@ impl Lot {
         self.table.get_or_init(|| open().ok()).as_ref()
     }
 
-    async fn watch(self: Arc<Self>, mut poll: AsyncFd<Poll>) {
+    async fn watch(self: Arc<Self>, poll: AsyncFd<Poll>) {
         let Some(table) = self.table() else { return };
+        let lot = &self;
+        let mut keeper = Keeper { lot, table, poll };
         let mut events = Events::with_capacity(BATCH);
         let mut cut = pin!(self.force.cancelled());
         let mut trim = None;
@@ -217,14 +234,14 @@ impl Lot {
                 break;
             }
             let now = Instant::now();
-            self.end_idle(table, now);
+            keeper.end_idle(now);
             if trim.take_if(|at| *at <= now).is_some() {
-                table.entries().fresh = 0;
+                table.entries().rested_since_trim = 0;
                 give_back();
             }
             let (due, much) = {
                 let mut entries = table.entries();
-                (entries.due().map(|due| due.0), entries.left_much())
+                (entries.due().map(|due| due.0), entries.is_worth_trimming())
             };
             if much && trim.is_none() {
                 trim = Some(now + QUIET / 4);
@@ -233,13 +250,16 @@ impl Lot {
             tokio::select! {
                 biased;
                 () = cut.as_mut() => break,
-                ready = poll.readable_mut() => {
+                ready = keeper.poll.readable_mut() => {
                     let Ok(mut ready) = ready else { return };
-                    if self.attend(table, ready.get_inner_mut(), &mut events) {
-                        drop(ready);
-                        tokio::task::yield_now().await;
-                    } else {
+                    let _ = ready.get_inner_mut().poll(&mut events, Some(Duration::ZERO));
+                    let full = events.iter().count() == BATCH;
+                    if !full {
                         ready.clear_ready();
+                    }
+                    keeper.attend(&events);
+                    if full {
+                        tokio::task::yield_now().await;
                     }
                 }
                 () = table.changed.notified() => {}
@@ -255,66 +275,64 @@ impl Lot {
             drop(entry.tunnel.wake(Left::default()));
         }
     }
+}
 
-    fn end_idle(self: &Arc<Self>, table: &Table, now: Instant) {
+/// Only the keeper works on tunnels at rest. It has the one poll of the table, so there is no second.
+struct Keeper<'a> {
+    lot: &'a Arc<Lot>,
+    table: &'a Table,
+    poll: AsyncFd<Poll>,
+}
+
+impl Keeper<'_> {
+    fn end_idle(&mut self, now: Instant) {
         loop {
-            let key = match table.entries().due() {
+            let key = match self.table.entries().due() {
                 Some((at, key)) if at <= now => key,
                 _ => return,
             };
-            let news = [Side::Client, Side::Server].map(|side| self.pass(table, key, side));
-            if !news.contains(&true) {
-                self.start(table, key);
-            }
+            self.start(key);
         }
     }
 
-    fn pass(self: &Arc<Self>, table: &Table, key: usize, side: Side) -> bool {
-        let Some(mut entry) = table.entries().lift(key) else {
-            return false;
+    fn pass(&mut self, key: usize, side: Side) {
+        let Some(mut entry) = self.table.entries().lift(key) else {
+            return;
         };
-        let before = entry.tunnel.last();
-        let left = entry.tunnel.pass(side, QUIET);
-        let news = entry.tunnel.last() != before;
-        if let Some(left) = left {
-            table.entries().leave(key);
-            self.launch(table, entry, left);
+        if let Some(left) = entry.tunnel.pass(side, QUIET) {
+            self.table.entries().leave(key);
+            self.launch(entry, left);
         } else {
-            table.entries().settle(key, entry);
+            self.table.entries().settle(key, entry);
         }
-        news
     }
 
-    fn attend(self: &Arc<Self>, table: &Table, poll: &mut Poll, events: &mut Events) -> bool {
-        if poll.poll(events, Some(Duration::ZERO)).is_err() {
-            return false;
-        }
-        for event in &*events {
+    fn attend(&mut self, events: &Events) {
+        for event in events {
             let Token(token) = event.token();
             let (key, side) = (token / 2, [Side::Client, Side::Server][token % 2]);
             let end = event.is_read_closed() || event.is_write_closed() || event.is_error();
             if end || event.is_priority() {
-                self.start(table, key);
+                self.start(key);
                 continue;
             }
-            self.pass(table, key, side);
+            self.pass(key, side);
         }
-        events.iter().count() == BATCH
     }
 
-    fn start(self: &Arc<Self>, table: &Table, key: usize) {
-        let entry = table.entries().take(key);
+    fn start(&mut self, key: usize) {
+        let entry = self.table.entries().take(key);
         if let Some(entry) = entry {
-            self.launch(table, entry, Left::default());
+            self.launch(entry, Left::default());
         }
     }
 
-    fn launch(self: &Arc<Self>, table: &Table, entry: Entry, left: Left) {
+    fn launch(&mut self, entry: Entry, left: Left) {
         for fd in entry.tunnel.sockets() {
-            let _ = table.registry.deregister(&mut SourceFd(&fd));
+            let _ = self.table.registry.deregister(&mut SourceFd(&fd));
         }
         if let Ok(tunnel) = entry.tunnel.wake(left) {
-            Arc::clone(self).run(tunnel, entry.taken);
+            Arc::clone(self.lot).run(tunnel, entry.taken);
         }
     }
 }
@@ -502,7 +520,6 @@ mod tests {
         let table = lot.table().unwrap();
         let added = table.add(tunnel.unwrap(), (None, None), lot.sessions.token());
         assert!(added.is_ok());
-        lot.end_idle(table, Instant::now());
         assert_eq!(client.read_u8().await.unwrap(), b'x');
     }
 

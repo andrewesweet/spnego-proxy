@@ -50,7 +50,6 @@ func writeAllConn(c net.Conn, data []byte) error {
 	return nil
 }
 
-// sendQueueBytes returns the bytes the peer kernel has not yet acknowledged.
 func sendQueueBytes(c net.Conn) (int, error) {
 	sc, ok := c.(syscall.Conn)
 	if !ok {
@@ -209,14 +208,14 @@ func unsolicitedBulkRoute(ctx context.Context, cc *CaseContext, k *env.KDC, dire
 			if isNetTimeout(err) {
 				return fmt.Errorf("STD-I3: iteration %d second request write timed out: %w", i, err)
 			}
-			continue // the proxy closed or reset the client connection
+			continue
 		}
 		if _, err := br.Peek(1); err != nil {
 			_ = conn.Close()
 			if isNetTimeout(err) {
 				return fmt.Errorf("STD-I3: iteration %d second request got no answer: %w", i, err)
 			}
-			continue // EOF/RST before any byte of a second response
+			continue
 		}
 		m, err = ReadResponse(br, false)
 		if err != nil {
@@ -274,7 +273,7 @@ const (
 	limits4BodyLen    = 64 << 20
 	limits4TotalLen   = 128 << 20
 	limits4BlockLimit = 300 * time.Millisecond
-	limits4CloseBound = 3 * time.Second // 1 s response timeout + 2 s pause
+	limits4CloseBound = 3 * time.Second
 )
 
 type limits4Setup struct {
@@ -568,7 +567,7 @@ func runTunnel1EarlyPayload(ctx context.Context, cc *CaseContext) error {
 const (
 	tunnelEarlyMarker   = "EARLY-CONFIRMED!"
 	tunnelEarlyGapLimit = 700 * time.Millisecond
-	tunnelEarlyAttempts = 4 // one try and up to three repeats
+	tunnelEarlyAttempts = 4
 )
 
 var errTunnelScheduleInvalid = errors.New("tunnel schedule invalid")
@@ -738,7 +737,6 @@ func tunnelEarlyAttempt(ctx context.Context, cc *CaseContext, k *env.KDC, direct
 		return fmt.Errorf("%w: largest gap between tunnel bytes while client silent was %s (limit %s)",
 			errTunnelScheduleInvalid, maxGap.Round(time.Millisecond), tunnelEarlyGapLimit)
 	}
-	// The server sends on a 200 ms cadence; the last write lands at 2.8 s.
 	time.Sleep(300 * time.Millisecond)
 	_ = conn.SetWriteDeadline(time.Now().Add(4 * time.Second))
 	if err := writeAllConn(conn, later); err != nil {
@@ -883,7 +881,7 @@ func findProxyPID(ctx context.Context, root int, bin string) (int, error) {
 				queue = append(queue, child)
 			}
 		}
-		// Also try the scope cgroup of root, in case systemd reparented the child.
+		// Also try root's scope cgroup, in case systemd reparented the child.
 		if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", root)); err == nil {
 			for _, line := range strings.Split(string(data), "\n") {
 				_, path, ok := strings.Cut(line, "::")
@@ -1043,8 +1041,6 @@ func limits6Route(ctx context.Context, cc *CaseContext, k *env.KDC, direct bool)
 	if direct {
 		flags = append(flags, "-noproxy", "*")
 	}
-	// Measure the descriptors used at rest, then give every proxy the same
-	// amount of headroom rather than the same numeric limit.
 	probe, err := startLowFDProxyIn(ctx, cc, k, "127.0.0.1:1", 256, flags...)
 	if err != nil {
 		return fmt.Errorf("FEAT-LIMITS-6: start rest probe: %w", err)
@@ -1270,7 +1266,6 @@ func limits6Route(ctx context.Context, cc *CaseContext, k *env.KDC, direct bool)
 		}
 		defer stopMixed()
 	}
-	// Registered after the target stops so it runs first and unblocks them.
 	defer close(done)
 
 	upstream := "127.0.0.1:1"
@@ -1359,7 +1354,6 @@ func limits6Route(ctx context.Context, cc *CaseContext, k *env.KDC, direct bool)
 	}
 	switch {
 	case fdCount >= limit-1:
-		// Descriptor exhaustion is shown by the count itself.
 	case probeOutcome.class == probeErrorStatus || probeOutcome.class == probeNotServed:
 		fmt.Fprintf(os.Stderr, "FEAT-LIMITS-6: %s: %d open descriptors (limit %d, want at least %d at release); allowed alternative: new connection %s (%s)\n",
 			route, fdCount, limit, limit-1, probeOutcome.label(), probeOutcome.detail)

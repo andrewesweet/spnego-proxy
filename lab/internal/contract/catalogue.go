@@ -9,7 +9,6 @@ import (
 	"strings"
 )
 
-// Entry is one row of lab/contract/catalogue.json.
 type Entry struct {
 	ID            string            `json:"id"`
 	Gate          string            `json:"gate"`
@@ -29,13 +28,11 @@ type Entry struct {
 	NotApplicable map[string]string `json:"not_applicable,omitempty"`
 }
 
-// Catalogue is the validated list of entries.
 type Catalogue struct {
 	Entries []Entry
 	ByID    map[string]Entry
 }
 
-// RepoRoot locates the repository root by walking upward for lab/contestants.
 func RepoRoot() (string, error) {
 	starts := []string{}
 	if v := os.Getenv("LAB_ROOT"); v != "" {
@@ -77,7 +74,6 @@ func ContractDir() (string, error) {
 	return filepath.Join(root, "lab", "contract"), nil
 }
 
-// LoadCatalogue reads and indexes lab/contract/catalogue.json.
 func LoadCatalogue() (*Catalogue, error) {
 	dir, err := ContractDir()
 	if err != nil {
@@ -104,13 +100,12 @@ func LoadCatalogueFile(path string) (*Catalogue, error) {
 	return c, nil
 }
 
-// Totals holds verdict counts.
 type Totals struct {
 	Total      int            `json:"total"`
 	ByVerdict  map[string]int `json:"by_verdict"`
 	ByPriority map[string]int `json:"by_priority"`
 	ByGate     map[string]int `json:"by_gate"`
-	Matrix     map[string]int `json:"matrix"` // priority/gate/verdict
+	Matrix     map[string]int `json:"matrix"`
 }
 
 func (c *Catalogue) SelectIDs(ids []string) []Entry {

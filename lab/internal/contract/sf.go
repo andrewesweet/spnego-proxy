@@ -6,12 +6,6 @@ import (
 	"strings"
 )
 
-// This is a small strict RFC 8941 structured-field parser for the subset the
-// Proxy-Status tests need: lists and items built from tokens, strings,
-// integers, decimals, booleans and parameters. It is intentionally independent
-// of the proxy implementation so the imported httpwg vectors judge the parser
-// and the parser judges the proxy's emitted Proxy-Status values.
-
 type sfParser struct {
 	s   string
 	pos int
@@ -130,7 +124,7 @@ func (p *sfParser) parseBareItem() (any, error) {
 }
 
 func (p *sfParser) parseString() (string, error) {
-	p.pos++ // opening quote
+	p.pos++
 	var b strings.Builder
 	for !p.eof() {
 		c := p.s[p.pos]
@@ -158,7 +152,7 @@ func (p *sfParser) parseString() (string, error) {
 }
 
 func (p *sfParser) parseBoolean() (any, error) {
-	p.pos++ // ?
+	p.pos++
 	if p.eof() {
 		return nil, fmt.Errorf("boolean: missing digit")
 	}
@@ -176,9 +170,7 @@ func (p *sfParser) parseBoolean() (any, error) {
 
 func (p *sfParser) parseNumber() (any, error) {
 	start := p.pos
-	neg := false
 	if p.peek() == '-' {
-		neg = true
 		p.pos++
 	}
 	intStart := p.pos
@@ -214,9 +206,6 @@ func (p *sfParser) parseNumber() (any, error) {
 	v, err := strconv.ParseInt(p.s[start:p.pos], 10, 64)
 	if err != nil {
 		return nil, err
-	}
-	if neg && v == 0 {
-		// -0 is permitted by RFC 8941 grammar; keep numeric value.
 	}
 	return float64(v), nil
 }

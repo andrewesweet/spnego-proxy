@@ -37,7 +37,7 @@ build "profile-use=$PWD/proxy.profdata"
 # The names in the profile are compressed.
 "$profdata" show --all-functions proxy.profdata | crates > "$work/profile"
 nm "$work/target/release/spnego-proxy" | crates > "$work/program"
-if ! cmp "$work/profile" "$work/program"; then
+if [ ! -s "$work/program" ] || ! cmp "$work/profile" "$work/program"; then
     echo "proxy.profdata does not fit this program. Run ./profile.sh" >&2
     exit 1
 fi

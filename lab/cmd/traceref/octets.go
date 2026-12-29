@@ -12,8 +12,6 @@ import (
 	"strings"
 )
 
-// The request target of a request that is no CONNECT: HTTP-15, 16 and 19.
-
 func init() {
 	maps.Copy(faults, map[string]string{
 		"octets-encode":          "HTTP-19: percent-encodes what RFC 3986 does not allow, but no lone percent sign",
@@ -50,16 +48,14 @@ var (
 	lonePercent = regexp.MustCompile(`%([^0-9A-Fa-f]|[0-9A-Fa-f]([^0-9A-Fa-f]|$)|$)`)
 )
 
-// uri is a target of a request that is no CONNECT, without user information.
 type uri struct {
-	host, rest string // authority, and path with query
-	leak       string // user information that a fault passes on
+	host, rest string
+	leak       string
 	origin     bool
-	info       bool // it came with user information
+	info       bool
 }
 
-// parseURI takes the authority as RFC 3986 does and looks at nothing behind it
-// but control characters and spaces. field is the Host field.
+// Takes the authority as RFC 3986 does.
 func (s *server) parseURI(t, field string) (u uri, ok bool) {
 	for i := range len(t) {
 		if t[i] <= ' ' || t[i] == 0x7f {
@@ -95,8 +91,6 @@ func (s *server) parseURI(t, field string) (u uri, ok bool) {
 	return u, true
 }
 
-// encode writes everything outside RFC 3986 as an escape, and leaves # and
-// every percent sign alone.
 func encode(t string) string {
 	var b strings.Builder
 	for i := range len(t) {
@@ -109,7 +103,6 @@ func encode(t string) string {
 	return b.String()
 }
 
-// spoil is what the planted faults do to path and query. echo is a terminal TRACE.
 func (s *server) spoil(method string, u uri, echo bool) string {
 	t := u.rest
 	before, query, asked := strings.Cut(t, "?")
@@ -170,7 +163,6 @@ func (s *server) spoil(method string, u uri, echo bool) string {
 	return t
 }
 
-// withoutDots resolves dot segments and keeps double slashes.
 func withoutDots(t string) string {
 	parts := strings.Split(t, "/")
 	out := parts[:1:1]
@@ -190,13 +182,10 @@ func withoutDots(t string) string {
 	return strings.Join(out, "/")
 }
 
-// terminal reports whether the request ends here for want of a hop.
 func terminal(fields map[string][]string) bool {
 	return slices.Equal(fields["max-forwards"], []string{"0"})
 }
 
-// echo answers a terminal TRACE (HTTP-13). It leaves out fields by their name,
-// and refuses nothing about obsolete folding, which no case here sends.
 func (x *exchange) echo(head string, u uri) {
 	lines := strings.SplitAfter(head, "\r\n")
 	t := x.s.spoil("TRACE", u, true)
@@ -218,7 +207,6 @@ func (x *exchange) echo(head string, u uri) {
 	x.drainClient()
 }
 
-// direct serves a request on the bypass route, over a connection of its own.
 func (x *exchange) direct(method string, u uri, fields map[string][]string, body []byte) bool {
 	s := x.s
 	far := x.directDial(u)
@@ -240,7 +228,6 @@ func (x *exchange) direct(method string, u uri, fields map[string][]string, body
 	return x.pass(far, br, status, got, false)
 }
 
-// directDial connects to the target itself, or refuses.
 func (x *exchange) directDial(u uri) *peer {
 	address := u.host
 	if h, err := url.Parse("http://" + u.host); err != nil {
@@ -259,7 +246,6 @@ func (x *exchange) directDial(u uri) *peer {
 	return far
 }
 
-// directHead is the header section of a request to the target itself.
 func (x *exchange) directHead(method string, u uri, fields map[string][]string, length int) string {
 	t := x.s.spoil(method, u, false)
 	if !strings.HasPrefix(t, "/") {

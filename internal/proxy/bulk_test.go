@@ -15,14 +15,12 @@ import (
 	"time"
 )
 
-// bulkData returns bytes in which a lost, repeated or moved part shows.
 func bulkData(seed, n int) []byte {
 	b := make([]byte, n)
 	_, _ = rand.NewChaCha8([32]byte{byte(seed)}).Read(b)
 	return b
 }
 
-// slowReader lets the sender fill the socket buffers now and then.
 type slowReader struct {
 	io.Reader
 	reads int
@@ -62,7 +60,6 @@ func TestTunnelBulkBothWays(t *testing.T) {
 		sent := make(chan struct{})
 		go func() {
 			defer close(sent)
-			// Small and large writes, so that the copy changes its method.
 			for i, rest := 1, down; len(rest) > 0; i++ {
 				n := min(len(rest), i*7919%(200<<10))
 				if i%4 == 0 {
@@ -103,9 +100,6 @@ func TestTunnelBulkBothWays(t *testing.T) {
 	waitForDone(t, done)
 }
 
-// TestTunnelBulkStalledReader checks that a tunnel whose reader takes nothing
-// is cut at the T limit and closes within the final F drain, with bytes on
-// their way inside the kernel.
 func TestTunnelBulkStalledReader(t *testing.T) {
 	client, conn, peer, upstream := newTunnelTestConnections(t, "tcp")
 	const idleTimeout = 300 * time.Millisecond
@@ -123,8 +117,7 @@ func TestTunnelBulkStalledReader(t *testing.T) {
 	if _, err := io.ReadFull(client, make([]byte, 1<<20)); err != nil {
 		t.Fatal(err)
 	}
-	// The kernel can still accept writes after the application stops
-	// reading. Bound the whole wait, then measure T and F separately.
+	// The kernel can still accept writes after the application stops reading.
 	select {
 	case <-done:
 	case <-time.After(idleTimeout + lingerTimeout + 3*time.Second):
@@ -145,9 +138,6 @@ func TestTunnelBulkStalledReader(t *testing.T) {
 	}
 }
 
-// TestTunnelWriteDeadlineAfterBufferedBytes checks that bytes which came with
-// the CONNECT leave no write deadline behind: the client may send more after a
-// long download.
 func TestTunnelWriteDeadlineAfterBufferedBytes(t *testing.T) {
 	client, conn, peer, upstream := newTunnelTestConnections(t, "tcp")
 	if _, err := io.WriteString(client, "first"); err != nil {
@@ -219,12 +209,9 @@ func TestBulkBodiesKeepConnections(t *testing.T) {
 	}
 }
 
-// TestBulkBodyCutShort checks that a response body that ends early is not
-// passed off as whole: the client's connection must end too.
 func TestBulkBodyCutShort(t *testing.T) {
 	upstream := startRawTCPServer(t, func(conn net.Conn) {
 		br := bufio.NewReader(conn)
-		// The first request on a connection never goes the short way.
 		if _, err := http.ReadRequest(br); err != nil {
 			return
 		}

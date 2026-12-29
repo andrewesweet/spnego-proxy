@@ -14,33 +14,29 @@ import (
 	"unsafe"
 )
 
-// link is one socket of the lab. All its writes run in one goroutine, in
-// order, so that a side can be blocked in a write while the scenario goes on.
 type link struct {
 	raw  *net.TCPConn
-	conn net.Conn // raw, or TLS over it
+	conn net.Conn
 
 	jobs    chan func()
-	pending atomic.Int32 // jobs that are queued or run
+	pending atomic.Int32
 	closed  atomic.Bool
 
 	mu     sync.Mutex
 	cond   *sync.Cond
 	paused bool
 
-	accepted atomic.Int64 // bytes that the kernel took from the lab
-	read     atomic.Int64 // bytes that the lab has read
+	accepted atomic.Int64
+	read     atomic.Int64
 
 	born    time.Time
-	written atomic.Int64 // bytes that the proxy was seen to have written
+	written atomic.Int64
 }
 
-// segment is the largest TCP segment on the lab's connections, as on Ethernet.
-// With the 64 KiB of the loopback device a receiver with small buffers does not
-// announce its new room, and the sender only finds out by a slow timer.
+// Linux loopback uses 64 KiB segments; a receiver with small buffers then does not
+// announce new room, and the sender only finds out by a slow timer. Set MSS to 1460.
 const segment = 1460
 
-// control prepares a socket of the lab. A small one fills up soon.
 func control(small bool) func(_, _ string, c syscall.RawConn) error {
 	return func(_, _ string, c syscall.RawConn) error {
 		var bad error
@@ -60,8 +56,7 @@ func listen(small bool) (net.Listener, error) {
 	return lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 }
 
-// eofConn remembers that the stream below TLS has ended. crypto/tls reports a
-// FIN without close_notify at the end of a record as a proper end.
+// crypto/tls treats a TCP FIN without close_notify as a clean end; eofConn remembers the raw EOF.
 type eofConn struct {
 	net.Conn
 	eof atomic.Bool
@@ -98,15 +93,12 @@ func newLink(raw *net.TCPConn, conn net.Conn) *link {
 
 func (l *link) tls() bool { return l.conn != net.Conn(l.raw) }
 
-// do queues a job behind the writes that are waiting.
 func (l *link) do(job func()) {
-	defer func() { _ = recover() }() // the queue is closed: the exchange is over
+	defer func() { _ = recover() }()
 	l.pending.Add(1)
 	l.jobs <- job
 }
 
-// write hands buf to the kernel. It counts every partial write, so a probe can
-// tell how much was taken while the write is still blocked.
 func (l *link) write(buf []byte) error {
 	if l.tls() {
 		_, err := l.conn.Write(buf)
@@ -152,8 +144,6 @@ func (l *link) stopped() bool {
 	return l.paused
 }
 
-// readLoop reads until the stream ends. It returns how it ended: "end",
-// "reset", or "" when the lab closed the socket itself.
 func (l *link) readLoop(got func([]byte)) (kind, detail string) {
 	buf := make([]byte, 64<<10)
 	for {
@@ -174,9 +164,8 @@ func (l *link) readLoop(got func([]byte)) (kind, detail string) {
 		case errors.Is(err, io.EOF) && bareEnd(l.conn):
 			return EvReset, errText(io.ErrUnexpectedEOF)
 		case errors.Is(err, io.EOF):
-			// A concurrent write can consume ECONNRESET before its
-			// goroutine runs again. Linux counts FIN as one extra
-			// byte in TCP_INFO. TLS has its own end above the TCP.
+			// A concurrent write can consume ECONNRESET first; Linux counts a FIN as one
+			// extra byte in TCP_INFO. TLS has its own end above the TCP.
 			if !l.tls() {
 				if n, ok := l.arrived(); ok && n == l.read.Load() {
 					return EvReset, "reported to a write"
@@ -199,7 +188,6 @@ func errText(err error) string {
 	return err.Error()
 }
 
-// endWrite ends the sending: FIN, or close_notify on a TLS link.
 func (l *link) endWrite() {
 	if tc, ok := l.conn.(*tls.Conn); ok {
 		_ = tc.CloseWrite()
@@ -208,7 +196,6 @@ func (l *link) endWrite() {
 	_ = l.raw.CloseWrite()
 }
 
-// reset closes the socket with a RST.
 func (l *link) reset() {
 	if l.closed.Swap(true) {
 		return
@@ -218,7 +205,6 @@ func (l *link) reset() {
 	l.cond.Broadcast()
 }
 
-// close ends the socket and its writer after an exchange.
 func (l *link) close() {
 	if !l.closed.Swap(true) {
 		_ = l.raw.Close()
@@ -233,8 +219,7 @@ const (
 	tiocoutq = 0x5411
 )
 
-// queued returns the bytes that wait in the lab's own socket: unread, and not
-// yet acknowledged by the proxy's kernel.
+// TIOCINQ and TIOCOUTQ report unread bytes and bytes not yet acknowledged in the kernel.
 func (l *link) queued() (in, out int64) {
 	sc, err := l.raw.SyscallConn()
 	if err != nil {
@@ -252,8 +237,7 @@ func (l *link) queued() (in, out int64) {
 	return in, out
 }
 
-// arrived returns the bytes that the lab's TCP has received on this connection.
-// It works after a reset too, as long as the socket is not closed.
+// TCP_INFO received bytes remain readable after a reset until the socket is closed.
 func (l *link) arrived() (int64, bool) {
 	sc, err := l.raw.SyscallConn()
 	if err != nil {
@@ -270,7 +254,6 @@ func (l *link) arrived() (int64, bool) {
 	return int64(binary.NativeEndian.Uint64(info[128:])), ok
 }
 
-// stalls watches how late the lab's own goroutines run.
 type stalls struct {
 	mu   sync.Mutex
 	gaps [][2]time.Time
@@ -299,7 +282,6 @@ func watchStalls() *stalls {
 	return s
 }
 
-// worst returns the longest gap that touches the time from a to b.
 func (s *stalls) worst(a, b time.Time) time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()

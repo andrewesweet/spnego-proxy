@@ -17,7 +17,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/load"
 )
 
-// OhaComparison is the S1 generation cross-check against oha.
 type OhaComparison struct {
 	Conns        int       `json:"conns"`
 	OhaRPS       float64   `json:"oha_rps"`
@@ -160,14 +159,7 @@ func (r *runner) runOhaS1Once(ctx context.Context, ohaBin string, c Contestant, 
 	return parsed.Metrics.RequestsPerSec, parsed.Metrics.LatencyMS.P50, parsed.StatusCodeDistribution["200"], errs, nil
 }
 
-// CheckS1Oha compares our generator with oha in closed loop, where the proxy
-// sets the pace. At a fixed rate oha releases requests in bunches on its 1 ms
-// timer and they queue at the proxy, so the two would measure different loads.
-// oha gets one thread because Go's network poller also wakes on one: waking
-// four client threads costs the proxy about 6 us more per request.
-// Both go through fresh Go proxy processes under mask A. It runs three alternating
-// pairs and compares medians so a shared-host stall on one side cannot decide
-// the result on its own.
+// oha releases requests in 1 ms bunches at a fixed rate, so both sides run closed loop; one thread matches Go's network poller.
 func CheckS1Oha(ctx context.Context, root string, c Contestant, loadgenBin, upstreamdBin string, budget, conns int, duration time.Duration) (*OhaComparison, error) {
 	ohaBin, err := findOha()
 	if err != nil {

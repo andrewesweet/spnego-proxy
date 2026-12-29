@@ -6,9 +6,6 @@ import (
 	"time"
 )
 
-// shrinkAll looks for a shorter scenario for each fault. Every round plays all
-// candidates of all faults at once and gives them to TLC together. A tunnel plays
-// each three times, because a race need not show every time.
 func shrinkAll(ctx context.Context, rig player, opt SuiteOptions, faults []*Fault) error {
 	const maxFaults, rounds = 8, 6
 	const budget, patience = 25 * time.Second, 40 * time.Second
@@ -42,7 +39,7 @@ func shrinkAll(ctx context.Context, rig player, opt SuiteOptions, faults []*Faul
 		}
 		js, err := playAndJudge(limited, rig, rough, list)
 		if limited.Err() != nil && ctx.Err() == nil {
-			break // what the rounds before have found is good enough
+			break
 		}
 		if err != nil {
 			return err
@@ -61,7 +58,6 @@ func shrinkAll(ctx context.Context, rig player, opt SuiteOptions, faults []*Faul
 			}
 		}
 	}
-	// How often does the shortest scenario show the fault again?
 	const again = 5
 	var list []*Scenario
 	for _, f := range todo {
@@ -85,7 +81,7 @@ func shrinkAll(ctx context.Context, rig player, opt SuiteOptions, faults []*Faul
 	}
 	for i, f := range todo {
 		if f.Best.Again == 0 && f.Best != first[i] {
-			f.Best, f.Shrunk = first[i], 0 // a fault of the search
+			f.Best, f.Shrunk = first[i], 0
 		}
 	}
 	return nil
@@ -99,7 +95,6 @@ func playAndJudge(ctx context.Context, rig player, opt SuiteOptions, list []*Sce
 	return opt.judge(ctx, recs)
 }
 
-// same reports whether a run shows this fault and not another one.
 func (f *Fault) same(j *Judgement) bool {
 	if j.Verdict != Rejected {
 		return false
@@ -108,7 +103,6 @@ func (f *Fault) same(j *Judgement) bool {
 	return key == f.key
 }
 
-// weight orders scenarios by how much a reader has to take in.
 func weight(s *Scenario) int {
 	w := 100 * len(s.Steps)
 	for _, st := range s.Steps {
@@ -133,7 +127,6 @@ func weight(s *Scenario) int {
 	return w
 }
 
-// smaller returns the scenarios that are one simplification away.
 func smaller(s *Scenario) []*Scenario {
 	var out []*Scenario
 	try := func(change func(*Scenario)) {

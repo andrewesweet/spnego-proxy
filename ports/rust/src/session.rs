@@ -5,10 +5,9 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::AsyncWrite;
 
 use bytes::{Buf, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
@@ -30,10 +29,12 @@ use crate::http::wire::{Patience, Progress, ReadError, Source};
 use crate::log;
 use crate::net::{AllowList, ConnectPorts, Endpoint, NoProxy};
 use crate::splice::Socket;
-use crate::tunnel::{Activity, End, Left, Paused, Prefixed, Relay, Side, Tracked, committed};
+use crate::tunnel::{Activity, End, Left, Paused, Prefixed, Relay, Side, Tracked};
 
 mod short;
 use short::Habit;
+
+const PLAIN_LINGER: Duration = Duration::from_secs(1);
 
 pub struct Config {
     pub upstream: Upstream,
@@ -147,7 +148,6 @@ struct Session<'a, 's> {
     connect: bool,
     unread: bool,
     habit: Habit,
-    read_until: Option<Instant>,
 }
 
 pub struct Tunnel {
@@ -198,7 +198,6 @@ async fn converse(
         connect: false,
         unread: false,
         habit: Habit::default(),
-        read_until: None,
     };
     let end = if config.allow_list.allows(client_addr.ip()) {
         session.run().await
@@ -215,10 +214,11 @@ impl Session<'_, '_> {
             self.keep_on_error = false;
             self.bypass = false;
             self.connect = false;
-            if let Some(end) = self.short_way().await {
-                return end;
-            }
-            let (head, framing) = match self.next_request().await {
+            let deadline = match self.short_way().await {
+                Ok(deadline) => deadline,
+                Err(end) => return end,
+            };
+            let (head, framing) = match self.next_request(deadline).await {
                 Ok(request) => request,
                 Err(end) => return end,
             };
@@ -248,8 +248,7 @@ impl Session<'_, '_> {
                     if self.connect || self.unread || buf.starts_with(b"CONNECT ") {
                         linger(&mut client).await;
                     } else {
-                        let _ =
-                            tokio::time::timeout(Duration::from_secs(1), linger(&mut client)).await;
+                        let _ = tokio::time::timeout(PLAIN_LINGER, linger(&mut client)).await;
                     }
                 }
             }
@@ -260,13 +259,14 @@ impl Session<'_, '_> {
                 let upstream = (!self.bypass).then(|| Arc::clone(&self.config.upstream.address));
                 let activity = server.activity();
                 let client = Tracked::new(client, Side::Client, Arc::clone(&activity));
-                committed(&client, &server.stream, &activity);
+                let peer = Some((self.client_addr, target, upstream));
+                let relay = Relay::commit(&client, &server.stream, &activity, &answer, peer);
                 return Some(Box::new(Tunnel {
                     client: Some(Prefixed::new(buf, client)),
                     server: Some(Prefixed::new(server.buf, server.stream)),
                     activity,
                     idle: self.config.idle_timeout,
-                    relay: Relay::new(&answer, Some((self.client_addr, target, upstream))),
+                    relay,
                 }));
             }
             Next::ClientOnly | Next::Continue | Next::Drop => {}
@@ -274,9 +274,12 @@ impl Session<'_, '_> {
         None
     }
 
-    async fn next_request(&mut self) -> Result<(RequestHead, Framing), Next> {
+    async fn next_request(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<(RequestHead, Framing), Next> {
         let mut source = Source::new(&mut self.client, &mut self.buf);
-        let limit = match self.read_until.take() {
+        let limit = match deadline {
             Some(end) => Some(end.saturating_duration_since(Instant::now())),
             None => self.config.read_timeout,
         };
@@ -927,7 +930,7 @@ impl Tunnel {
             server: server.into_inner().into_std()?,
             last: self.activity.last(),
             idle: self.idle,
-            messages: 0,
+            messages_without_pause: 0,
             relay: self.relay.pause(),
         })
     }
@@ -938,32 +941,28 @@ pub(crate) struct Resting {
     server: std::net::TcpStream,
     last: Instant,
     idle: Option<Duration>,
-    messages: u8,
+    messages_without_pause: u8,
     relay: Paused,
 }
 
-const FEW: u8 = 8;
+const MOST_MESSAGES_AT_REST: u8 = 8;
 
 impl Resting {
     #[cfg(test)]
     pub(crate) fn new(client: TcpStream, server: TcpStream, idle: Option<Duration>) -> Self {
-        committed(&client, &server, &Activity::new());
+        let relay = Relay::commit(&client, &server, &Activity::new(), &[], None);
         Self {
             client: client.into_std().unwrap(),
             server: server.into_std().unwrap(),
             last: Instant::now(),
             idle,
-            messages: 0,
-            relay: Relay::new(&[], None).pause(),
+            messages_without_pause: 0,
+            relay: relay.pause(),
         }
     }
 
     pub(crate) fn sockets(&self) -> [RawFd; 2] {
         [self.client.as_raw_fd(), self.server.as_raw_fd()]
-    }
-
-    pub(crate) fn last(&self) -> Instant {
-        self.last
     }
 
     pub(crate) fn due(&self) -> Option<Instant> {
@@ -980,17 +979,16 @@ impl Resting {
         if count > 0 {
             let before = std::mem::replace(&mut self.last, Instant::now());
             if self.last - before >= quiet {
-                self.messages = 0;
+                self.messages_without_pause = 0;
             }
-            self.messages += 1;
+            self.messages_without_pause += 1;
         }
-        left.or_else(|| (self.messages > FEW).then(Left::default))
+        left.or_else(|| (self.messages_without_pause > MOST_MESSAGES_AT_REST).then(Left::default))
     }
 
     pub(crate) fn wake(self, left: Left) -> io::Result<Box<Tunnel>> {
-        let mut relay = Relay::resume(self.relay);
         let activity = Arc::new(Activity::resumed(self.last));
-        relay.finish(left, &activity);
+        let relay = Relay::resume(self.relay, left, &activity);
         let track = |socket, side| {
             let stream = TcpStream::from_std(socket)?;
             io::Result::Ok(Tracked::new(stream, side, Arc::clone(&activity)))
@@ -1081,5 +1079,52 @@ mod tests {
         tokio::time::timeout(LINGER * 5, linger(&mut tokio::io::repeat(b'x')))
             .await
             .expect("lingering ends");
+    }
+
+    /// TUNNEL-20. The record goes to the standard error output, so a process of its own writes it.
+    #[test]
+    fn the_fault_is_in_the_record_even_if_the_tunnel_cannot_go_on() {
+        const INNER: &str = "SPNEGO_PROXY_TEST_FAULT_AT_REST";
+        if std::env::var_os(INNER).is_none() {
+            let name = "session::tests::the_fault_is_in_the_record_even_if_the_tunnel_cannot_go_on";
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact", "--nocapture"])
+                .env(INNER, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{log}");
+            assert!(log.contains(r#""reason":"client_aborted""#), "{log}");
+            return;
+        }
+        // A file is no socket, so the read fails, and epoll refuses it.
+        let no_socket = || {
+            let file = std::fs::File::open("/dev/null").unwrap();
+            let socket = std::net::TcpStream::from(std::os::fd::OwnedFd::from(file));
+            socket.set_nonblocking(true).unwrap();
+            socket
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let peer = (
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            "a.test:443".into(),
+            None,
+        );
+        let none = Vec::new();
+        let relay = Relay::commit(&none, &none, &Activity::new(), &[], Some(peer));
+        let mut resting = Resting {
+            client: no_socket(),
+            server: no_socket(),
+            last: Instant::now(),
+            idle: None,
+            messages_without_pause: 0,
+            relay: relay.pause(),
+        };
+        let left = resting.pass(Side::Client, Duration::ZERO).expect("a fault");
+        assert!(resting.wake(left).is_err());
     }
 }

@@ -13,17 +13,11 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/bulk"
 )
 
-// This file serves S3 and S4. The receiver of every byte compares it with the
-// one that was sent, see package bulk.
-
 const (
-	maxBulk   = 512 << 20 // the longest body
-	bulkPiece = 64 << 10  // the most that one splice takes
+	maxBulk   = 512 << 20
+	bulkPiece = 64 << 10
 )
 
-// serveBlock answers GET /block/N?seed=S with N bytes of the stream of S. Like
-// serveBytes it writes the whole response with one call, and the header has the
-// same length.
 func (s *Server) serveBlock(c net.Conn, w *bulk.Writer, length, query []byte) bool {
 	n, ok := parseLength(length)
 	seed, err := strconv.ParseUint(string(bytes.TrimPrefix(query, []byte("seed="))), 10, 64)
@@ -48,25 +42,17 @@ func (s *Server) serveBlock(c net.Conn, w *bulk.Writer, length, query []byte) bo
 	return true
 }
 
-// settle waits for the writes of this file that go on. A client can have all its
-// bytes before the write that sent them returns and is counted. A write that
-// does not end soon stays uncounted, as its bytes did not get through.
 func (s *Server) settle() {
 	for end := time.Now().Add(100 * time.Millisecond); s.sending.Load() > 0 && time.Now().Before(end); {
 		time.Sleep(100 * time.Microsecond)
 	}
 }
 
-// junk reports whether something else than a request follows a bulk body. A
-// proxy that sends the end of a body twice causes that.
 func junk(br *bufio.Reader) bool {
 	next, _ := br.Peek(1)
 	return len(next) > 0 && !bytes.Contains([]byte("GPC"), next)
 }
 
-// takeBulk reads the body of a POST to /bulk. Its first bytes name the stream
-// that the rest has to follow. The answer is as long as a SHA-256 sum. A
-// wrong body is counted as a violation, and its answer is no proof.
 func (s *Server) takeBulk(c net.Conn, br *bufio.Reader, bufp *[]byte, n int64) bool {
 	if n < bulk.TagSize || n > maxBulk {
 		return false
@@ -83,7 +69,6 @@ func (s *Server) takeBulk(c net.Conn, br *bufio.Reader, bufp *[]byte, n int64) b
 	stream := bulk.NewStream(seed, bulk.Chunk)
 	good := true
 	for off := int64(0); off < n; {
-		// What br holds comes first. After that c is read without the detour.
 		p, err := br.Peek(int(min(int64(br.Buffered()), n-off)))
 		if len(p) == 0 {
 			var m int
@@ -112,9 +97,6 @@ func (s *Server) takeBulk(c net.Conn, br *bufio.Reader, bufp *[]byte, n int64) b
 	return true
 }
 
-// spliceEcho sends everything back without copying it into this process. The
-// generator compares what returns with what it sent. That covers both ways
-// through the proxy, so there is nothing to check here.
 func (s *Server) spliceEcho(c net.Conn, br *bufio.Reader) {
 	tc, ok := c.(*net.TCPConn)
 	if !ok {
@@ -150,7 +132,7 @@ func (s *Server) spliceEcho(c net.Conn, br *bufio.Reader) {
 			m, err := splice(raw.Write, func(fd int) (int64, error) {
 				return syscall.Splice(pipe[0], nil, fd, nil, int(n), spliceFlags)
 			})
-			s.bytesOut.Add(m) // nothing if it failed
+			s.bytesOut.Add(m)
 			s.sending.Add(-1)
 			if err != nil {
 				return
@@ -162,7 +144,6 @@ func (s *Server) spliceEcho(c net.Conn, br *bufio.Reader) {
 
 const spliceFlags = 1 | 2 // SPLICE_F_MOVE and SPLICE_F_NONBLOCK
 
-// splice repeats one call until the socket is ready. No bytes mean the end.
 func splice(when func(func(uintptr) bool) error, call func(fd int) (int64, error)) (n int64, err error) {
 	waited := when(func(fd uintptr) bool {
 		for {

@@ -11,9 +11,9 @@ import (
 func TestCheckClang(t *testing.T) {
 	const wrong = "want clang 19"
 	for name, tc := range map[string]struct {
-		tools map[string]int // file name and the version it prints
+		tools map[string]int
 		cc    string
-		want  []string // nothing: accepted
+		want  []string
 	}{
 		"only 19":                 {tools: map[string]int{"clang-19": 19}},
 		"an older one beside it":  {tools: map[string]int{"clang-18": 18, "clang-19": 19, "clang": 18}},
@@ -53,7 +53,6 @@ func TestCheckClang(t *testing.T) {
 	}
 }
 
-// The pin reaches a build. Its number is for lab/toolchains.json to say.
 func TestBloodNeedsItsClang(t *testing.T) {
 	c, err := LoadContestant("blood")
 	if err != nil {
@@ -70,5 +69,28 @@ func TestBloodNeedsItsClang(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "proxy")
 	if err := c.BuildTo(t.Context(), "release", out); err == nil || !strings.Contains(err.Error(), "want clang") {
 		t.Errorf("a release build with another clang: %v", err)
+	}
+}
+
+func TestCheckClangOfAPinnedCompiler(t *testing.T) {
+	dir := t.TempDir()
+	for file, version := range map[string]int{"clang-20": 20, "clang-21": 21} {
+		if err := os.WriteFile(filepath.Join(dir, file), fmt.Appendf(nil, "#!/bin/sh\necho 'clang version %d.1.0'\n", version), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("BLOOD_CC", "clang-21")
+	right, newer := filepath.Join(dir, "clang-20"), filepath.Join(dir, "clang-21")
+	for name, tc := range map[string]struct{ cc, build, want string }{
+		"right":          {cc: right, build: "goose build --cc " + right + " -o $OUT"},
+		"wrong version":  {cc: newer, build: "goose build --cc " + newer + " -o $OUT", want: "want clang 20"},
+		"another in use": {cc: right, build: "goose build --cc " + newer + " -o $OUT", want: "does not use"},
+		"none in use":    {cc: right, build: "goose build -o $OUT", want: "does not use"},
+	} {
+		err := Contestant{Name: "goose", Clang: 20, CC: tc.cc, Build: map[string]string{"release": tc.build}}.CheckClang(t.Context())
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: %v, want %q", name, err, tc.want)
+		}
 	}
 }

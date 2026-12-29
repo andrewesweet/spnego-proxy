@@ -14,11 +14,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// FEAT-RULE-45 / TUNNEL-20 (T5): one log line says why a tunnel ended and how
-// many bytes went each way. The time of the line is free. So the case ends one
-// tunnel for each reason, records what a line may say about it, stops the proxy
-// and reads its whole output after that.
-
 const (
 	ptMarkerUp      = "PT-T20-UPLOAD-MARKER-0123456789"
 	ptMarkerDown    = "PT-T20-DOWNLOAD-MARKER-9876543210"
@@ -37,8 +32,6 @@ func runPtRuleTunnel20(ctx context.Context, cc *CaseContext) error {
 	})
 }
 
-// expectedLine is what the record of a tunnel says about its line. The counts
-// are exact when both ends of a range are the same.
 type expectedLine struct {
 	clientAddr, target, reason string
 	up, down                   [2]int64
@@ -70,7 +63,6 @@ func (e expectedLine) judge(lines []ptLogEntry, upstream string) error {
 	return nil
 }
 
-// exchangeMarkers passes one marker each way, so that both counts are known.
 func exchangeMarkers(t *tunnel) error {
 	for _, d := range []struct {
 		from, to *tunnelEnd
@@ -89,8 +81,6 @@ func exchangeMarkers(t *tunnel) error {
 	return nil
 }
 
-// waitGone reads until a side has no connection any more. How it ends is the
-// business of other cases.
 func waitGone(e *tunnelEnd, limit time.Duration) error {
 	if _, _, _, timedOut := ptStartStream(e.br).Wait(limit); timedOut {
 		return fmt.Errorf("a connection of the tunnel was still there after %s", limit)
@@ -120,7 +110,6 @@ func ptLogCaseMainReasons(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 		up, down := int64(len(ptMarkerUp)), int64(len(ptMarkerDown))
 		expect(t, reason, [2]int64{up, up}, [2]int64{down, down})
 	}
-	// with opens a tunnel for one reason.
 	with := func(target string, use func(*tunnel) error, extra ...string) func() error {
 		return func() error {
 			t, err := rig.open(ctx, target, extra...)
@@ -194,7 +183,6 @@ func ptLogCaseMainReasons(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 			if !b.takerGone {
 				return errors.New("the silent client was not reset within T+F+1s")
 			}
-			// The count is exact when it stood still for a while before the end.
 			if b.takerEnd.Sub(b.still) < ptTol {
 				return notMeasured("the bytes for the client came to rest only %s before the end", b.takerEnd.Sub(b.still).Round(time.Millisecond))
 			}
@@ -235,7 +223,6 @@ func ptLogCaseMainReasons(ctx context.Context, cc *CaseContext, k *env.KDC) erro
 	return errors.Join(append(errs, rig.srv.verdict())...)
 }
 
-// ptRefused sends a CONNECT that gets a 403.
 func ptRefused(ctx context.Context, p *env.Proxy, target string) error {
 	conn, err := ptDialProxy(ctx, p.Addr)
 	if err != nil {
@@ -256,9 +243,6 @@ func ptRefused(ctx context.Context, p *env.Proxy, target string) error {
 	return nil
 }
 
-// ptCheckLogLineLeak looks for bytes of the tunnel, a token or another header
-// field in a line. It reads the decoded strings of every field, so that JSON
-// escapes hide nothing, and a part of a secret counts too.
 func ptCheckLogLineLeak(line ptLogEntry, tokens []string) error {
 	var texts []string
 	var walk func(v any)

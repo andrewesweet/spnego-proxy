@@ -7,11 +7,9 @@ import (
 	"time"
 )
 
-// A helper that is busy for a moment must show it, whatever its average.
 func TestWatchPeak(t *testing.T) {
 	start := time.Now()
 	var reads atomic.Int64
-	// Two cores from 100 to 200 ms and nothing else.
 	used := func() (float64, error) {
 		reads.Add(1)
 		at := time.Since(start).Seconds()

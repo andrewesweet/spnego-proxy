@@ -8,8 +8,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// checkKeepAlive checks the settings for a period in seconds, or that
-// keep-alive is off for 0.
 func checkKeepAlive(t *testing.T, conn net.Conn, seconds int) {
 	t.Helper()
 	raw, err := transportOf(conn).(*net.TCPConn).SyscallConn()
@@ -47,8 +45,6 @@ func TestTunnelKeepAlive(t *testing.T) {
 	}
 }
 
-// TestListenerKeepAlive checks that accepted connections inherit the settings,
-// and that a dialled one has none before it gets its own.
 func TestListenerKeepAlive(t *testing.T) {
 	for _, period := range []time.Duration{0, 1500 * time.Millisecond, 45 * time.Second} {
 		l, err := Listen("127.0.0.1:0", period)

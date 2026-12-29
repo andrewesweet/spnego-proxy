@@ -4,7 +4,7 @@ import "testing"
 
 func TestValues(t *testing.T) {
 	const n = 20000
-	const first = 0x9e3779b97f4a7c16 // where the seeds of a run start
+	const first = 0x9e3779b97f4a7c16
 	for _, percent := range []int{0, 1, 50, 99, 100} {
 		shared := string(Append(nil, first, 0)[5:])
 		own, seen := 0, map[string]bool{}

@@ -313,4 +313,35 @@ mod tests {
         data.await.unwrap().unwrap();
         assert!(sink.await.unwrap() == vec![7; total]);
     }
+
+    #[tokio::test]
+    async fn bytes_left_in_a_pipe_never_reach_another_flow() {
+        PIPES.with_borrow_mut(|pipes| {
+            for _ in 0..2 {
+                let (exit, entry) = std::io::pipe().unwrap();
+                pipes.push(Pipe {
+                    exit: exit.into(),
+                    entry: entry.into(),
+                    _large: None,
+                });
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        for text in [b"one", b"two"] {
+            let mut near = TcpStream::connect(address).await.unwrap();
+            let (mut far, _) = listener.accept().await.unwrap();
+            far.write_all(text).await.unwrap();
+            let mut splice = Splice::default();
+            let took = poll_fn(|cx| splice.poll_take(cx, &near, usize::MAX)).await;
+            assert_eq!(took.unwrap(), Some(3));
+            if text == b"two" {
+                poll_fn(|cx| splice.poll_put(cx, &near)).await.unwrap();
+                near.shutdown().await.unwrap();
+                let mut got = Vec::new();
+                far.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, text);
+            }
+        }
+    }
 }

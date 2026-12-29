@@ -10,19 +10,16 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/verifier"
 )
 
-// tokenBook checks the tokens that one proxy process sends to the upstream.
 type tokenBook struct {
 	k    *env.KDC
-	seen map[string]string // the time of an authenticator, and where it was seen
+	seen map[string]string
 }
 
 func newTokenBook(k *env.KDC) *tokenBook {
 	return &tokenBook{k: k, seen: make(map[string]string)}
 }
 
-// read verifies a Proxy-Authorization value. It fails if an earlier token had
-// an authenticator with the same time, which a server takes for a replay
-// (BREAKER-11). Two such tokens can still look different.
+// A server treats two authenticators with the same time as a replay.
 func (b *tokenBook) read(auth, where string) (verifier.Token, error) {
 	tok, err := verifyNegotiateHeader(b.k, auth, where)
 	if err != nil {
@@ -40,9 +37,7 @@ func (b *tokenBook) read(auth, where string) (verifier.Token, error) {
 	return t, nil
 }
 
-// startWatchedKDC starts a KDC with a relay in front of it. The relay counts
-// different messages. The log of the KDC has a line for every packet, and none
-// for a copy that it answers from its cache.
+// The KDC logs every packet but not a copy it answers from its cache.
 func startWatchedKDC(ctx context.Context, opts env.KDCOptions) (*env.KDC, *env.KDCProxy, error) {
 	k, err := env.StartKDCWithOptions(ctx, opts)
 	if err != nil {
@@ -56,17 +51,12 @@ func startWatchedKDC(ctx context.Context, opts env.KDCOptions) (*env.KDC, *env.K
 	return k, relay, nil
 }
 
-// kdcCount is how many different messages of each kind a relay has seen. A
-// login is one proof, whether or not the proxy asks without a proof first, and
-// whether or not it sends copies.
 type kdcCount struct{ as, proofs, tgs int }
 
 func countKDC(relay *env.KDCProxy) kdcCount {
 	return kdcCount{relay.DistinctASRequests(), relay.DistinctProofRequests(), relay.DistinctTGSRequests()}
 }
 
-// oneLogin checks that one login was made since before, and returns the new
-// count.
 func oneLogin(relay *env.KDCProxy, before kdcCount, what string) (kdcCount, error) {
 	now := countKDC(relay)
 	if n := now.proofs - before.proofs; n != 1 {
@@ -75,9 +65,7 @@ func oneLogin(relay *env.KDCProxy, before kdcCount, what string) (kdcCount, erro
 	return now, nil
 }
 
-// silentKDC checks that the proxy sends the KDC nothing new.
 func silentKDC(ctx context.Context, relay *env.KDCProxy, before kdcCount, what string) error {
-	// A request that a client has not waited for needs time to get there.
 	if err := sleepCtx(ctx, 100*time.Millisecond); err != nil {
 		return err
 	}
@@ -88,14 +76,8 @@ func silentKDC(ctx context.Context, relay *env.KDCProxy, before kdcCount, what s
 	return nil
 }
 
-// quickKDC is how fast the KDC of the lab must answer before a login that the
-// proxy ended early counts against it. The shortest limit of a correct proxy
-// that the referee knows is 75 ms.
 const quickKDC = 40 * time.Millisecond
 
-// newTicketGranted waits until a condition about the KDC holds, for a refresh
-// that the rules demand. The proxy may end a refresh early if the KDC is
-// silent, so a miss with a slow KDC is not measured, if the proxy has tried.
 func newTicketGranted(ctx context.Context, relay *env.KDCProxy, since time.Time, limit time.Duration, what string, tried, granted func() bool) error {
 	deadline := time.Now().Add(limit)
 	for !granted() {
@@ -113,25 +95,16 @@ func newTicketGranted(ctx context.Context, relay *env.KDCProxy, since time.Time,
 	return nil
 }
 
-// fileSettled is how long a change of the password file must be old before a
-// case judges by it. Within 1 s both values are accepted (BREAKER-1, 5).
 const fileSettled = 1200 * time.Millisecond
 
-// attemptSettled is how long after an attempt a case waits before it judges by
-// its end. Within 1 s both sides of the end are accepted (BREAKER-1, 16).
 const attemptSettled = 1200 * time.Millisecond
 
-// probeRoom is how long before the last moment that is provably too early a
-// case sends its probe.
 const probeRoom = 300 * time.Millisecond
 
-// provablyEarly returns a function for what a proxy did wrong before a time. If
-// the time has passed when the case sees it, the case was too slow to know.
 func provablyEarly(limit time.Time) func(error) error {
 	return provablyEarlyAt(limit, time.Now)
 }
 
-// provablyEarlyAt does the same for something that has a time of its own.
 func provablyEarlyAt(limit time.Time, seen func() time.Time) func(error) error {
 	return func(err error) error {
 		if late := seen().Sub(limit); late > 0 {
@@ -141,8 +114,6 @@ func provablyEarlyAt(limit time.Time, seen func() time.Time) func(error) error {
 	}
 }
 
-// twoTransmissions checks a CONNECT that met a 407: the upstream must have got
-// it exactly twice, for the same target, and with two tokens (TUNNEL-4, 7).
 func twoTransmissions(book *tokenBook, reqs []*Message, target, what string) ([2]verifier.Token, error) {
 	var tokens [2]verifier.Token
 	n := 0

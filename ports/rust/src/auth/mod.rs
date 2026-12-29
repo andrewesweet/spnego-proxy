@@ -27,6 +27,10 @@ pub enum AuthError {
     Other(String),
 }
 
+/// Why no attempt was made. It is no failure, so the breaker must not count it.
+#[derive(Debug)]
+pub struct Refusal(pub AuthError);
+
 /// Does no I/O.
 pub trait Mint: Send {
     /// `None` means the ticket owner must look: due for renewal, or something went wrong.
@@ -52,9 +56,8 @@ pub trait TokenSource {
         None
     }
 
-    /// A local refusal does not count as an attempt.
     /// A due refresh needs a replacement even if the TGT is still usable.
-    fn barred(&mut self, _now: Instant, _due_refresh: bool) -> Option<AuthError> {
+    fn barred(&mut self, _now: Instant, _due_refresh: bool) -> Option<Refusal> {
         None
     }
 

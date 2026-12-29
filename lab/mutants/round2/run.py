@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Exercise the round-two cases against disposable copies of the Go proxy."""
 
 import json
 import os
@@ -19,7 +18,6 @@ def build(src, out, *options):
 
 
 def check(label, binary, cases, failures=()):
-    """Demand a verdict for every case. An expected failure makes the exit status 1."""
     report = tmp / (label + ".json")
     result = subprocess.run(
         [lab, "conform", "-bin", binary, "-jobs", "4", "-id", ",".join(sorted(cases)), "-json", report],
@@ -49,7 +47,6 @@ def patched(group, *names):
         patch = (HERE if "/" in name else HERE / group) / (name + ".patch")
         subprocess.run(["patch", "-p1", "--quiet", "-i", patch], cwd=src, check=True)
     if group == "cli":
-        # Only this copy treats a second loopback address as non-loopback.
         path = src / "main.go"
         marker = "func isLoopbackAddr(addr string) bool {"
         path.write_text(path.read_text().replace(marker, marker +
@@ -128,8 +125,6 @@ def via():
 
 
 def cli():
-    # No wildcard socket on a shared host. Keep the real startup and wire
-    # checks. Only the fixture's choice of address and its classification vary.
     src = LAB / "internal/contract/coded_cli_runtime.go"
     alt = tmp / "runtime.go"
     alt.write_text(src.read_text().replace('cc, "0.0.0.0"', 'cc, "127.0.0.2"'))
@@ -189,7 +184,6 @@ def trace():
 
 
 def reuse():
-    # Each selected case actually sends a second request on the socket.
     cases = set("""
         a2-loop-connection-via a2-loop-first-line a2-loop-later-via-line
         a3-proxy-status-error-format b3-2-upstream-407-get

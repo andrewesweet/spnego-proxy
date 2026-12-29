@@ -71,7 +71,6 @@ func TestUnlockedRowsAreMarkedAndNotCompared(t *testing.T) {
 	}
 }
 
-// The compiler of a contestant is the one that its own directory chooses.
 func TestCompilerVersionOfTheContestant(t *testing.T) {
 	root, bin := t.TempDir(), t.TempDir()
 	write := func(path, text string, mode os.FileMode) {

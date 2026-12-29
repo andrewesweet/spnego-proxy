@@ -19,7 +19,6 @@ func TestEndToEnd(t *testing.T) {
 	p, up := startProxyFor(t, k, Limits{CPUs: "0,2", MemoryMax: "1G", TasksMax: 256, Workers: 2},
 		map[string]string{"GOMAXPROCS": "$WORKERS"})
 
-	// One GET through the proxy; body hash is checked end to end.
 	code, h, body := proxyGET(t, p.Addr, "http://any/bytes/1024?seed=42")
 	if code != 200 {
 		t.Fatalf("GET status = %d", code)
@@ -32,7 +31,6 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("X-Body-SHA256 = %q, want %x", h["x-body-sha256"], sum)
 	}
 
-	// One CONNECT echo through the proxy.
 	conn, err := net.DialTimeout("tcp", p.Addr, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -59,8 +57,6 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("echo = %q, want %q", got, payload)
 	}
 
-	// The server updates its byte counters after the write returns, so the
-	// client can finish reading before the count becomes visible.
 	var st upstream.Stats
 	waitUntil(t, 5*time.Second, "upstream counters to settle", func() bool {
 		st = up.Stats()

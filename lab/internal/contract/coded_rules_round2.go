@@ -19,21 +19,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// Round-two rule cases (FEAT-RULE-16 to FEAT-RULE-23). Refusal statuses and
-// Proxy-Status types outside the TUNNEL tables are not judged.
-
-// BREAKER-4 and BREAKER-5:
-//
-//	"it makes the proof only if the login is not barred"; "While a login is
-//	barred, the proxy sends no AS request, whatever the breaker does."
-//
-// BREAKER-8:
-//
-//	"A void ... leave the count as it is", and a local cause after a packet
-//	was sent is a failure.
-//
-// Value: "The value is missing if the file is absent, cannot be read, is not
-// allowed, or if nothing is left after that." (empty and CRLF-only included)
 func runRuleBreaker16EmptyPassword(ctx context.Context, cc *CaseContext) error {
 	variants := []struct {
 		name    string
@@ -100,8 +85,6 @@ func r2EmptyPasswordVariant(ctx context.Context, cc *CaseContext, label, content
 			return err
 		}
 	}
-	// A login is barred without a value, so nothing is sent, not even an AS
-	// request without a proof.
 	if err := silentKDC(ctx, relay, kdcCount{}, label+": requests while the password is missing"); err != nil {
 		return err
 	}
@@ -127,9 +110,6 @@ func r2EmptyPasswordVariant(ctx context.Context, cc *CaseContext, label, content
 	_, err = oneLogin(relay, kdcCount{}, label+": corrected password")
 	return err
 }
-
-// ---------------------------------------------------------------------------
-// KDC error relay for BREAKER-7 (errors 20 and 32).
 
 func r2ReadKDCAddress(k *env.KDC) (string, error) {
 	data, err := os.ReadFile(k.Krb5Conf)
@@ -346,12 +326,6 @@ func (r *r2KDCErrorRelay) Close() {
 	}
 }
 
-// BREAKER-7:
-//
-//	"when the KDC answers 20 or 32, then this TGT is retired: it is no longer
-//	 usable and is never sent again." "If none [service ticket] has, the
-//	 attempt ends as a failure, whatever else it could do. The login is left
-//	 to the next one."
 func runRuleBreaker17RetiredTGT(ctx context.Context, cc *CaseContext) error {
 	var failures []error
 	for _, v := range []struct {
@@ -391,8 +365,6 @@ func r2RetiredTGTVariant(ctx context.Context, cc *CaseContext, label string, cod
 	if err := r2SetKDCAddress(k, relay.Port()); err != nil {
 		return err
 	}
-	// Make the real KDC answer the first TGS request with error 7; the relay
-	// rewrites that KRB-ERROR to the tested final error code 20 or 32.
 	if err := breakerKadmin(ctx, k, "modprinc -allow_tix "+k.SPN); err != nil {
 		return err
 	}
@@ -438,7 +410,6 @@ func r2RetiredTGTVariant(ctx context.Context, cc *CaseContext, label string, cod
 	if d := as1 - baseAS; d < 1 || d > 2 {
 		return fmt.Errorf("first request sent %d AS requests, want one login attempt (1 or 2 AS lines); KDC tail: %s", d, k.LogTail(8))
 	}
-	// Restore the service principal to healthy and ask again.
 	if err := breakerKadmin(ctx, k, "modprinc +allow_tix "+k.SPN); err != nil {
 		return err
 	}
@@ -478,16 +449,6 @@ func r2RetiredTGTVariant(ctx context.Context, cc *CaseContext, label string, cod
 	return nil
 }
 
-// ---------------------------------------------------------------------------
-// TUNNEL-15 before commit with non-zero response timeout.
-
-// TUNNEL-15:
-//
-//	"When the client aborts before the commit or during a refusal, the proxy
-//	 stops the work for this exchange at once. It sends no further CONNECT.
-//	 It closes a connection attempt, or closes the connection as soon as the
-//	 attempt succeeds. It closes an upstream connection that awaits an answer.
-//	 It does not wait for R, for C or for a word from the far side."
 func runRuleTunnel18ResetBeforeAnswer(ctx context.Context, cc *CaseContext) error {
 	var failures []error
 	for _, v := range []struct {
@@ -583,15 +544,6 @@ func r2SilentAbort(ctx context.Context, cc *CaseContext, label string, flags []s
 	return nil
 }
 
-// ---------------------------------------------------------------------------
-// TUNNEL-5: 2xx with conflicting/invalid Content-Length is an agreement.
-
-// TUNNEL-5 row:
-//
-//	"2xx, whatever Content-Length and Transfer-Encoding say | an agreement,
-//	 and the next byte is tunnel data"
-//
-// and TUNNEL-4: "A 2xx has no Transfer-Encoding and no Content-Length."
 func runRuleTunnel19AgreementBadCL(ctx context.Context, cc *CaseContext) error {
 	var failures []error
 	for _, v := range []struct {
@@ -701,9 +653,6 @@ func r2AgreementBadCLVariant(ctx context.Context, cc *CaseContext, label, replyH
 	return nil
 }
 
-// r2WatchSecondUpstream keeps the first upstream connection open (a FIN would
-// turn an unusable header into connection_terminated) while watching for a
-// second CONNECT on it, until the test closes the server.
 func r2WatchSecondUpstream(s *ruleServer, c net.Conn, br *bufio.Reader, label string) {
 	go func() {
 		_ = c.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
@@ -722,14 +671,6 @@ func r2WatchSecondUpstream(s *ruleServer, c net.Conn, br *bufio.Reader, label st
 	<-s.Done()
 }
 
-// ---------------------------------------------------------------------------
-// TUNNEL-5: unusable 407 framing.
-
-// TUNNEL-5 rows: "Not valid HTTP/1.x ... | unusable",
-// "HTTP/1.0 with Transfer-Encoding ... | unusable",
-// "Any status but 2xx, with an invalid or conflicting Content-Length | unusable".
-// TUNNEL-6: "The upstream proxy sends an unusable answer | 502 |
-// error=http_protocol_error". TUNNEL-7: no second CONNECT without a challenge.
 func runRuleTunnel20Unusable407(ctx context.Context, cc *CaseContext) error {
 	subs := []struct {
 		name  string
@@ -807,16 +748,6 @@ func r2Unusable407Variant(ctx context.Context, cc *CaseContext, label, reply str
 	return nil
 }
 
-// ---------------------------------------------------------------------------
-// TUNNEL-6: reset after set-up or after CONNECT is connection_terminated.
-
-// TUNNEL-6 rows:
-//
-//	"The far side refuses the TCP connection | 502 | error=connection_refused"
-//	"The connection is lost after its set-up, a borrowed idle one included:
-//	 the upstream proxy ends its sending before a whole final header section,
-//	 or the far side aborts before the commit ... | 502 |
-//	 error=connection_terminated"
 func runRuleTunnel21ResetClassification(ctx context.Context, cc *CaseContext) error {
 	var failures []error
 	for _, resetAfterRead := range []bool{false, true} {
@@ -915,9 +846,6 @@ func r2ResetClassificationVariant(ctx context.Context, cc *CaseContext, label st
 		if tc, ok := accepted.(*net.TCPConn); ok {
 			_ = tc.SetLinger(0)
 		}
-		// Wait until the proxy has completed its dial and written its
-		// CONNECT request, without reading the request. The reset is then
-		// sent right after handshake set-up, never racing the dial.
 		if err := r2WaitForUpstreamRequest(accepted, 2*time.Second); err != nil {
 			_ = accepted.Close()
 			return err
@@ -999,14 +927,6 @@ func r2ClosedPortConnRefused(ctx context.Context, cc *CaseContext) error {
 	return checkOneFinalErrorAnswer(conn, 502, "connection_refused", 2500*time.Millisecond)
 }
 
-// ---------------------------------------------------------------------------
-// TUNNEL-5: valid HTTP/1.1 103 with Transfer-Encoding vs invalid 1xx.
-
-// TUNNEL-5 rows:
-//
-//	"Any status but 2xx, with an invalid or conflicting Content-Length |
-//	 an unusable answer"; "Another 1xx | nothing: the proxy goes on reading";
-//	"2xx ... | an agreement, and the next byte is tunnel data".
 func runRuleTunnel22Interim103(ctx context.Context, cc *CaseContext) error {
 	var failures []error
 	if err := r2Valid103TE(ctx, cc); err != nil {
@@ -1189,18 +1109,6 @@ func r2Invalid103Variant(ctx context.Context, cc *CaseContext) error {
 	return nil
 }
 
-// ---------------------------------------------------------------------------
-// TUNNEL-14 TLS 1.2: no client byte after the upstream ended its sending.
-
-// TUNNEL-14 TLS 1.2:
-//
-//	"When the proxy reads the upstream's end, in the same step it replies,
-//	 unless it has already ended its sending there, closes the upstream
-//	 connection, and discards what it holds for it, in a final drain of that
-//	 connection too. What it still receives for it is discarded as well."
-//
-// Final drain: "The proxy passes on what it holds for that side, and then
-// makes its own end... It reads and discards what the side sends."
 func runRuleTunnel23NoLateClientData(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -1254,8 +1162,7 @@ func runRuleTunnel23NoLateClientData(ctx context.Context, cc *CaseContext) error
 			resultCh <- fmt.Errorf("send upstream close_notify: %w", err)
 			return
 		}
-		// Read the proxy's reply. Application data received here after our
-		// close_notify is already a violation.
+		// Application data after close_notify violates TLS.
 		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
 		var gotAfter []byte
 		buf := make([]byte, 4096)
@@ -1325,8 +1232,6 @@ func runRuleTunnel23NoLateClientData(ctx context.Context, cc *CaseContext) error
 	if string(gotBanner) != banner {
 		return fmt.Errorf("upstream banner %q, want %q", string(gotBanner), banner)
 	}
-	// The upstream's end of sending must reach the client while its write
-	// side stays open.
 	one := make([]byte, 1)
 	n, rerr := br.Read(one)
 	if n > 0 {

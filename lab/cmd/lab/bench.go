@@ -122,7 +122,6 @@ func runBench(args []string) int {
 			fmt.Fprintf(os.Stderr, "[%s] %s\n", time.Now().Format("15:04:05"), msg)
 		},
 	}
-	// Before the builds, which take a while.
 	if err := bench.Check(opts); err != nil {
 		fmt.Fprintln(os.Stderr, "bench:", err)
 		return 2
@@ -153,7 +152,6 @@ func runBench(args []string) int {
 		fmt.Fprintln(os.Stderr, "bench:", err)
 		return 1
 	}
-	// bench.Run locates the root itself, but building contestants needs it.
 	root = findLabRoot(root)
 	if root == "" {
 		fmt.Fprintln(os.Stderr, "bench: cannot locate repository root")
@@ -215,8 +213,6 @@ func runBench(args []string) int {
 	return 0
 }
 
-// A variant is a ready-made binary. Settings names the contestant whose
-// environment it gets.
 type variant struct {
 	bench.Contestant
 	Settings string
@@ -234,7 +230,6 @@ func parsePairs(list string) ([][2]string, error) {
 	return out, nil
 }
 
-// parseBins reads "name=path" and "name=contestant:path".
 func parseBins(list string) ([]variant, error) {
 	var out []variant
 	for _, item := range splitList(list) {

@@ -25,8 +25,6 @@ func startRouteProxy(ctx context.Context, cc *CaseContext, k *env.KDC, direct bo
 	return cc.startProxy(ctx, k, upstream, nil, flags...)
 }
 
-// readRawUntilClose reads a client response up to close. A read that stays
-// open past the deadline is an error; a reset or EOF means the peer closed.
 func readRawUntilClose(conn net.Conn, deadline time.Duration) ([]byte, error) {
 	_ = conn.SetReadDeadline(time.Now().Add(deadline))
 	var out []byte
@@ -84,8 +82,6 @@ func hasChunkedHeader(fields []HeaderField) bool {
 	return false
 }
 
-// chunkedIncomplete reports whether body stops before the terminating zero
-// chunk. A body that reaches the zero chunk is a complete message.
 func chunkedIncomplete(body []byte) (bool, string) {
 	rest := body
 	for {
@@ -117,9 +113,6 @@ func chunkedIncomplete(body []byte) (bool, string) {
 	}
 }
 
-// checkIncompleteMessage accepts only a head plus framing that shows the
-// message was cut short: a Content-Length past the bytes received, or a
-// chunked body without its terminating chunk.
 func checkIncompleteMessage(raw []byte) error {
 	head, body, err := func() ([]byte, []byte, error) {
 		idx := bytes.Index(raw, []byte("\r\n\r\n"))
@@ -313,8 +306,6 @@ func runSlowUploadRoute(ctx context.Context, cc *CaseContext, k *env.KDC, route 
 	if _, err := io.WriteString(conn, head); err != nil {
 		return fmt.Errorf("%s slow upload head: %w", route, err)
 	}
-	// Send one byte per 400 ms: each gap is under the 1 s timeout, but the
-	// whole upload lasts well over twice it.
 	for i := 0; i < len(slowUploadBody); i++ {
 		time.Sleep(400 * time.Millisecond)
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
@@ -589,8 +580,6 @@ func runTunnelSilenceRoute(ctx context.Context, cc *CaseContext, k *env.KDC, rou
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("%s tunnel CONNECT: want 200, got %d", route, resp.StatusCode)
 	}
-	// The established tunnel is governed by -idle-timeout alone: remain
-	// silent for more than twice the 1 s response timeout, then use it.
 	time.Sleep(2500 * time.Millisecond)
 	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	if _, err := io.WriteString(conn, "ping"); err != nil {
@@ -675,7 +664,6 @@ func runShutdownBufferedRoute(ctx context.Context, cc *CaseContext, route string
 				}
 				continue
 			}
-			// Answer a leaked second request so the failure is visible.
 			_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond")
 		}
 	})
@@ -712,7 +700,6 @@ func runShutdownBufferedRoute(ctx context.Context, cc *CaseContext, route string
 	if _, err := io.WriteString(conn, reqTwo); err != nil {
 		return fmt.Errorf("%s shutdown buffered: write request two: %w", route, err)
 	}
-	// Let request two reach the proxy's socket before shutdown starts.
 	time.Sleep(50 * time.Millisecond)
 	if err := p.Signal(syscall.SIGTERM); err != nil {
 		return err
@@ -848,8 +835,6 @@ func runKeepalive4SecondRoute(ctx context.Context, cc *CaseContext, k *env.KDC, 
 	if direct {
 		host = addr
 	}
-	// Each wait is under the 1 s deadline, but both together are over it, so
-	// the second request is served only if its deadline starts afresh.
 	time.Sleep(600 * time.Millisecond)
 	reqOne := fmt.Sprintf("GET http://%s/one HTTP/1.1\r\nHost: %s\r\n\r\n", host, host)
 	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
@@ -915,8 +900,6 @@ func runKeepalive4PartialRoute(ctx context.Context, cc *CaseContext, k *env.KDC,
 		if _, err := io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); err != nil {
 			return
 		}
-		// Keep the server connection open until the proxy closes it for the
-		// read timeout, so its close cannot end the client connection early.
 		buf := make([]byte, 1)
 		_, _ = c.Read(buf)
 	})
@@ -958,8 +941,6 @@ func runKeepalive4PartialRoute(ctx context.Context, cc *CaseContext, k *env.KDC,
 	if _, err := io.WriteString(conn, fmt.Sprintf("GET http://%s/two HTTP/1.1\r\nHost: %s\r\n", host, host)); err != nil {
 		return fmt.Errorf("%s partial header: write half header: %w", route, err)
 	}
-	// One deadline of 2 s ends here at 2 s. A proxy that starts a new one when
-	// the header section begins to arrive would close at 3.2 s.
 	_ = conn.SetReadDeadline(t0.Add(2800 * time.Millisecond))
 	m, err := ReadResponse(br, false)
 	if err != nil {
@@ -1030,13 +1011,11 @@ func runKeepalive4ShutdownIdle(ctx context.Context, cc *CaseContext) error {
 	if resp.StatusCode != 200 || string(resp.Body) != "ok" {
 		return fmt.Errorf("idle shutdown: first response want 200 ok, got %d %q", resp.StatusCode, string(resp.Body))
 	}
-	// Let the proxy enter its idle read loop before shutdown.
 	time.Sleep(50 * time.Millisecond)
 	t0 := time.Now()
 	if err := p.Signal(syscall.SIGTERM); err != nil {
 		return err
 	}
-	// Well under the 8 s read timeout, and long enough for a busy machine.
 	_ = conn.SetReadDeadline(t0.Add(3 * time.Second))
 	one := make([]byte, 1)
 	n, rerr := br.Read(one)

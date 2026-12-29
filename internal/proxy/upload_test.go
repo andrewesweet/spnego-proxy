@@ -19,17 +19,12 @@ import (
 	"time"
 )
 
-// forEachUpload runs test for each way in which a body can travel. The first
-// request on a client connection takes the general path. A second one on the
-// upstream route can take the fast path, and splice.
 func forEachUpload(t *testing.T, timeout time.Duration, serve func(conn net.Conn, br *bufio.Reader, req *http.Request) bool, test func(t *testing.T, client net.Conn, br *bufio.Reader, host string)) {
 	t.Helper()
 	runUploads(t, timeout, false, serve, test)
 }
 
-// runUploads is forEachUpload for tests that may run at the same time. Each one
-// waits for its turn before it opens a connection, because the time limits of
-// all connections begin there.
+// Each test waits for its turn: the time limits of all connections begin at open.
 func runUploads(t *testing.T, timeout time.Duration, parallel bool, serve func(conn net.Conn, br *bufio.Reader, req *http.Request) bool, test func(t *testing.T, client net.Conn, br *bufio.Reader, host string)) {
 	t.Helper()
 	certPEM, keyPEM := generateTestCert(t)
@@ -95,16 +90,15 @@ func writePostHead(t *testing.T, client net.Conn, host string, length int64) {
 	}
 }
 
-// A server that refuses a body it does not read must not leave the client
-// without the answer, or without the time to read it (HTTP-18).
+// HTTP-18: a server that refuses a body it does not read must not leave the client without the answer.
 func TestUploadStopsAtAnEarlyError(t *testing.T) {
 	const size = 16 << 20
 	upload := make(chan int64)
 	serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
-		stalled := <-upload // the client's writer has stalled, so ours has too
+		stalled := <-upload
 		_, _ = io.WriteString(conn, "HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\n\r\nrefused")
 		time.Sleep(200 * time.Millisecond)
-		n, _ := io.Copy(io.Discard, br) // ends when the proxy closes
+		n, _ := io.Copy(io.Discard, br)
 		if n > stalled {
 			t.Errorf("the server got %d octets, but the client had sent only %d before the answer", n, stalled)
 		}
@@ -143,13 +137,8 @@ func TestUploadStopsAtAnEarlyError(t *testing.T) {
 	})
 }
 
-// forEachRefusedUpload runs answer on a server that refuses an upload, and checks
-// that the client gets the whole refusal in the given time. The client falls
-// silent after 8 KiB or sends without a pause. With a response timeout of 2 s
-// the pause that ends the request is 1 s.
 func forEachRefusedUpload(t *testing.T, answer func(t *testing.T, conn net.Conn, br *bufio.Reader, pause time.Duration), limit func(pause time.Duration) time.Duration) {
-	// No proxy sends this much before it sees the answer, however late it runs.
-	// After the whole request there would be nothing to stop or to end.
+	// 1 TiB: no proxy sends this much before seeing the answer.
 	const size = 1 << 40
 	for _, timeout := range []time.Duration{0, 2 * time.Second} {
 		pause := answerPause
@@ -160,7 +149,7 @@ func forEachRefusedUpload(t *testing.T, answer func(t *testing.T, conn net.Conn,
 			t.Run(fmt.Sprintf("timeout=%v/stalls=%t", timeout, stalls), func(t *testing.T) {
 				serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
 					if !stalls {
-						time.Sleep(500 * time.Millisecond) // the proxy's writer blocks by then
+						time.Sleep(500 * time.Millisecond)
 					}
 					answer(t, conn, br, pause)
 					return false
@@ -195,9 +184,6 @@ func forEachRefusedUpload(t *testing.T, answer func(t *testing.T, conn net.Conn,
 
 const refusalHead = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\n\r\n"
 
-// A server may refuse an upload and still read the request to its end before it
-// sends the rest of its answer. The proxy has stopped the upload, so it must end
-// the request too. Otherwise all three wait for each other.
 func TestUploadRefusedByAServerThatReadsOn(t *testing.T) {
 	forEachRefusedUpload(t, func(t *testing.T, conn net.Conn, br *bufio.Reader, pause time.Duration) {
 		_, _ = io.WriteString(conn, refusalHead+"ref")
@@ -214,25 +200,18 @@ func TestUploadRefusedByAServerThatReadsOn(t *testing.T) {
 	}, func(pause time.Duration) time.Duration { return pause + 3*time.Second })
 }
 
-// Many servers drop the rest of their answer when the request ends early. So it
-// must not end while the answer still comes, however long that takes.
 func TestUploadRefusedInParts(t *testing.T) {
 	forEachRefusedUpload(t, func(t *testing.T, conn net.Conn, br *bufio.Reader, pause time.Duration) {
-		// The three gaps together are longer than the pause.
 		answerInParts(t, conn, br, pause/2, refusalHead, "ref", "us", "ed")
 	}, func(pause time.Duration) time.Duration { return 3*pause/2 + 3*time.Second })
 }
 
-// Without a length, an answer that the server drops at the end of the request
-// would look complete. So the request does not end, however long the pause is.
 func TestUploadRefusedWithoutALength(t *testing.T) {
 	forEachRefusedUpload(t, func(t *testing.T, conn net.Conn, br *bufio.Reader, pause time.Duration) {
 		answerInParts(t, conn, br, pause*3/2, "HTTP/1.1 413 Content Too Large\r\n\r\nref", "used")
 	}, func(pause time.Duration) time.Duration { return 3*pause/2 + 3*time.Second })
 }
 
-// answerInParts sends an answer with gaps and then ends it. It closes at once if
-// the request ends before that.
 func answerInParts(t *testing.T, conn net.Conn, br *bufio.Reader, gap time.Duration, parts ...string) {
 	t.Helper()
 	var finished atomic.Bool
@@ -258,14 +237,12 @@ func answerInParts(t *testing.T, conn net.Conn, br *bufio.Reader, gap time.Durat
 	<-ended
 }
 
-// The end of a stopped request must not hold up the answer. With TLS it is an
-// alert behind the rest of a record that the stop has cut off, and a server that
-// reads nothing leaves no room for either. It gets both once it reads.
+// The TLS alert sits behind the rest of a record the stop cut off.
 func TestUploadRefusedWithoutRoomForAnAlert(t *testing.T) {
 	_, _, peer, upstream := newTunnelTestConnections(t, "tls")
 	tc := peer.(*upstreamTLSConn)
 	socket := tc.transport.Conn
-	stuck, far := net.Pipe() // nobody reads it yet
+	stuck, far := net.Pipe()
 	defer func() { _, _ = stuck.Close(), far.Close() }()
 	tc.transport.Conn = stuck
 	written := make(chan error, 1)
@@ -273,7 +250,7 @@ func TestUploadRefusedWithoutRoomForAnAlert(t *testing.T) {
 		_, err := peer.Write(bytes.Repeat([]byte("x"), 32<<10))
 		written <- err
 	}()
-	if _, err := io.CopyN(socket, far, 100); err != nil { // the record has begun
+	if _, err := io.CopyN(socket, far, 100); err != nil {
 		t.Fatal(err)
 	}
 	tc.transport.keepRecords()
@@ -290,19 +267,16 @@ func TestUploadRefusedWithoutRoomForAnAlert(t *testing.T) {
 	}
 	time.Sleep(20 * time.Millisecond)
 	go func() { _, _ = io.Copy(socket, far) }()
-	// The record that had begun, and nothing of the next one.
 	if n, err := io.Copy(io.Discard, upstream); n != tlsRecordSize || err != nil {
 		t.Errorf("the server read %d octets and then %v", n, err)
 	}
 }
 
-// An error can come when the whole body has gone out and the upload has not said so
-// yet. The stop then changes nothing, and TLS must send the next request.
 func TestStopOfACompleteUploadKeepsTheConnection(t *testing.T) {
 	client, _, peer, upstream := newTunnelTestConnections(t, "tls")
 	transport := peer.(*upstreamTLSConn).transport
 	u := startUpload(client, newHeadReader(client), newResponseConn(peer, 0), false, func() error {
-		for !transport.keeps.Load() { // the stop has begun
+		for !transport.keeps.Load() {
 			time.Sleep(time.Millisecond)
 		}
 		return nil
@@ -319,7 +293,6 @@ func TestStopOfACompleteUploadKeepsTheConnection(t *testing.T) {
 	}
 }
 
-// blockedEnd is a connection whose end of the request blocks until release.
 type blockedEnd struct {
 	net.Conn
 	begun, release chan struct{}
@@ -331,8 +304,6 @@ func (c blockedEnd) CloseWrite() error {
 	return nil
 }
 
-// A read that is under way gets the answer although the end of the request
-// blocks. The end comes after half of the response timeout, the answer later.
 func TestReadGoesOnBesideABlockedEnd(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		server, peer := net.Pipe()
@@ -356,9 +327,6 @@ func TestReadGoesOnBesideABlockedEnd(t *testing.T) {
 	})
 }
 
-// A server may answer with success before it has read the body, and may need
-// its answer read to read on. An echo of a body larger than all the socket
-// buffers shows both. The connections stay usable.
 func TestUploadGoesOnBesideASuccessfulAnswer(t *testing.T) {
 	body := bytes.Repeat([]byte("0123456789abcdef"), 1<<20)
 	var requests atomic.Int64
@@ -385,7 +353,6 @@ func TestUploadGoesOnBesideASuccessfulAnswer(t *testing.T) {
 	})
 }
 
-// The whole answer can come first, and the body after it.
 func TestUploadFinishesAfterTheAnswer(t *testing.T) {
 	const body = "the rest of the body"
 	received := make(chan string, 1)
@@ -408,8 +375,6 @@ func TestUploadFinishesAfterTheAnswer(t *testing.T) {
 	})
 }
 
-// An error that answers a complete request is no reason to close, however
-// soon it comes.
 func TestUploadErrorAfterTheBodyKeepsConnections(t *testing.T) {
 	serve := func(conn net.Conn, _ *bufio.Reader, req *http.Request) bool {
 		if _, err := io.Copy(io.Discard, req.Body); err != nil {
@@ -428,8 +393,6 @@ func TestUploadErrorAfterTheBodyKeepsConnections(t *testing.T) {
 	})
 }
 
-// The end of the server stops the upload, even while the client is silent. An
-// answer that it sent before is still relayed.
 func TestUploadStopsWhenTheServerCloses(t *testing.T) {
 	for _, answered := range []bool{false, true} {
 		t.Run(fmt.Sprintf("answered=%t", answered), func(t *testing.T) {
@@ -452,8 +415,6 @@ func TestUploadStopsWhenTheServerCloses(t *testing.T) {
 	}
 }
 
-// -response-timeout limits the gaps in an early error, but not the time in
-// which the client sends its body.
 func TestUploadErrorBodyTimesOut(t *testing.T) {
 	const timeout = 200 * time.Millisecond
 	serve := func(conn net.Conn, _ *bufio.Reader, _ *http.Request) bool {
@@ -477,15 +438,10 @@ func TestUploadErrorBodyTimesOut(t *testing.T) {
 	})
 }
 
-// A server may end its own side after a success and still read. When it has
-// gone, the upload of a silent client ends too and gives its place back.
 func TestUploadAfterTheServerEndsASuccess(t *testing.T) {
 	const body = "the rest of the body"
 	for _, reads := range []bool{true, false} {
 		t.Run(fmt.Sprintf("reads=%t", reads), func(t *testing.T) {
-			// The routes run at the same time, so each server has a channel of its
-			// own. A route that took another one's result would end early and
-			// close its server in the middle of the body.
 			var servers sync.Map
 			received := func(addr string) chan string {
 				ch, _ := servers.LoadOrStore(addr, make(chan string, 1))
@@ -529,12 +485,10 @@ func TestUploadAfterTheServerEndsASuccess(t *testing.T) {
 	}
 }
 
-// A client may end its side in the middle of the body and still read. The
-// server must learn that no more will come, and the client gets all it sends.
 func TestUploadCutByTheClientKeepsTheAnswer(t *testing.T) {
 	serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
 		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc")
-		_, _ = io.Copy(io.Discard, br) // ends with the upload
+		_, _ = io.Copy(io.Discard, br)
 		_, _ = io.WriteString(conn, "def")
 		return false
 	}
@@ -562,11 +516,8 @@ func TestUploadCutByTheClientKeepsTheAnswer(t *testing.T) {
 	})
 }
 
-// A 407 decides the outcome even if the server closed during the upload.
 func TestUploadCutByA407(t *testing.T) {
 	serve := func(conn net.Conn, _ *bufio.Reader, _ *http.Request) bool {
-		// The head needs more than one read. But it has to fit the first ten
-		// segments, 14,480 octets: a close with unread data drops what waits.
 		_, _ = io.WriteString(conn, "HTTP/1.1 407 Proxy Authentication Required\r\nX-Pad: "+strings.Repeat("p", 8<<10)+"\r\nContent-Length: 0\r\n\r\n")
 		return false
 	}
@@ -591,8 +542,6 @@ func TestUploadCutByA407(t *testing.T) {
 	}
 }
 
-// A final answer before the first octet of the body ends an exchange with an
-// expectation, whether or not the server has asked for the body.
 func TestUploadNotBegunAfterContinue(t *testing.T) {
 	serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
 		_, _ = io.WriteString(conn, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 5\r\n\r\nmoved")
@@ -612,8 +561,7 @@ func TestUploadNotBegunAfterContinue(t *testing.T) {
 	})
 }
 
-// HTTP-14 asks what the proxy has taken from the client, whether or not the
-// server took it too.
+// HTTP-14: the body count is what the client sent, whether or not the server took it.
 func TestFastBodyCountsWhatTheClientSent(t *testing.T) {
 	pair := func() (net.Conn, net.Conn) {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -632,7 +580,7 @@ func TestFastBodyCountsWhatTheClientSent(t *testing.T) {
 		t.Cleanup(func() { _, _ = a.Close(), b.Close() })
 		return a, b
 	}
-	for _, size := range []int{5, 32 << 20} { // the larger one is spliced
+	for _, size := range []int{5, 32 << 20} {
 		client, clientSide := pair()
 		_, serverSide := pair()
 		server := newResponseConn(serverSide, 0)

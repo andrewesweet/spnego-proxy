@@ -21,8 +21,6 @@ func init() {
 	}
 }
 
-// Only the proxy opens the pipe. Swap it in after a successful login,
-// so a startup check for a regular password file remains legal.
 func (b *breakerTrial) installFIFO() error {
 	path := b.k.PasswordFile
 	if err := syscall.Mkfifo(path+".pipe", 0600); err != nil {

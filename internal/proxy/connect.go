@@ -13,11 +13,8 @@ import (
 	"time"
 )
 
-// keepAliveProbes is the number of unanswered probes that end a connection.
 const keepAliveProbes = 9
 
-// configureKeepAlives sets up the client connection, unless it has inherited its
-// settings, and the connection behind it.
 func (s *ClientSession) configureKeepAlives(server net.Conn) {
 	if !s.cfg.clientKeepAlive {
 		configureKeepAlive(s.conn, s.cfg.KeepAlive)
@@ -25,8 +22,6 @@ func (s *ClientSession) configureKeepAlives(server net.Conn) {
 	configureKeepAlive(server, s.cfg.KeepAlive)
 }
 
-// configureKeepAlive applies the requested idle period to each probe too.
-// Non-TCP connections (e.g. net.Pipe in tests) are silently skipped.
 func configureKeepAlive(conn net.Conn, period time.Duration) {
 	if tc, ok := transportOf(conn).(*net.TCPConn); ok {
 		if period <= 0 {
@@ -39,9 +34,6 @@ func configureKeepAlive(conn net.Conn, period time.Duration) {
 	}
 }
 
-// closeWrite calls CloseWrite on conn if the underlying type supports it.
-// This signals the remote peer that no more data will be sent on this half
-// of the connection, allowing it to read EOF and finish gracefully.
 func closeWrite(conn net.Conn) error {
 	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 		return cw.CloseWrite()
@@ -49,35 +41,23 @@ func closeWrite(conn net.Conn) error {
 	return nil
 }
 
-// errTunnelIdle reports that a CONNECT tunnel was closed because neither of
-// its directions made observable transport progress for the whole idle timeout.
 var errTunnelIdle = errors.New("tunnel idle timeout")
 
-// tunnelClock measures idleness for a whole CONNECT tunnel rather than for a
-// single direction: both halves record observed transport progress in the same
-// timestamp.
 type tunnelClock struct {
 	probe   *time.Timer
-	watches atomic.Int32 // outstanding writes and finished halves
-	stopped atomic.Bool  // stop reading at a cut, even if the reverse direction made progress
+	watches atomic.Int32
+	stopped atomic.Bool
 	timeout time.Duration
 	origin  time.Time
-	last    atomic.Int64 // Nanoseconds since origin of the latest observed transport progress
+	last    atomic.Int64
 
-	// arriving is the same for a TLS record that is not whole yet, or 0. It may
-	// carry bytes of the tunnel, and nobody can know before its end.
 	arriving atomic.Int64
 }
 
-// newTunnelClock returns a clock measuring idleness against timeout. A timeout
-// of zero disables the idle check.
 func newTunnelClock(timeout time.Duration) *tunnelClock {
 	return &tunnelClock{timeout: timeout, origin: time.Now()}
 }
 
-// A read sees a reset itself. Only probe sockets when a write prevents
-// reading or a half has already ended. The last write may leave one
-// timer wakeup, but no periodic work, on a quiet tunnel.
 const abortPollInterval = 20 * time.Millisecond
 
 func (c *tunnelClock) startWatch() *time.Timer {
@@ -114,7 +94,6 @@ func (w watchedWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// touch records observed transport progress.
 func (c *tunnelClock) touch() { c.touchAt(time.Since(c.origin)) }
 
 func (c *tunnelClock) touchAt(elapsed time.Duration) {
@@ -126,12 +105,10 @@ func (c *tunnelClock) touchAt(elapsed time.Duration) {
 	}
 }
 
-// quietFor reports how long the tunnel has had no observed transport progress.
 func (c *tunnelClock) quietFor() time.Duration {
 	return c.quietForSince(time.Since)
 }
 
-// latest returns when the last progress was, in nanoseconds since origin.
 func (c *tunnelClock) latest() int64 {
 	last := c.last.Load()
 	if arriving := c.arriving.Load(); arriving != 0 {
@@ -150,26 +127,10 @@ func (c *tunnelClock) quietForSince(since func(time.Time) time.Duration) time.Du
 	}
 }
 
-// idle reports whether neither direction made observed progress for the timeout.
 func (c *tunnelClock) idle() bool { return c.quietFor() >= c.timeout }
 
-// remaining reports how much of the idle budget is left before the tunnel is
-// considered idle in both directions. It is not positive once the budget is
-// spent.
 func (c *tunnelClock) remaining() time.Duration { return c.timeout - c.quietFor() }
 
-// idleCopy copies from src to dst while the tunnel as a whole stays active.
-//
-// Before each read it arms the read deadline on srcConn from the tunnel's
-// remaining idle budget, and after each successful read it records the traffic
-// in clock. A read that times out only ends the copy when neither direction
-// has made observable transport progress within the timeout; otherwise the
-// loop rearms the deadline. Destination connections arm a deadline before each
-// transport write and record bytes accepted for writing. A one-way transfer
-// stays open while this progress occurs within the timeout. TCP window
-// withholding beyond the timeout counts as inactivity even if the remote
-// application continues reading. A zero timeout disables the idle check and
-// falls back to plain io.Copy.
 func (h *tunnelHalf) idleCopy(clock *tunnelClock) (int64, error) {
 	dst, src, srcConn := h.dst, h.reader, h.src
 	if clock.timeout <= 0 {
@@ -179,7 +140,7 @@ func (h *tunnelHalf) idleCopy(clock *tunnelClock) (int64, error) {
 		}
 		n, err := io.Copy(out, src)
 		var op *net.OpError
-		h.writing = errors.As(err, &op) && op.Op == "write"
+		h.destinationFailed = errors.As(err, &op) && op.Op == "write"
 		return n, err
 	}
 	bufp := copyBufPool.Get().(*[]byte)
@@ -195,8 +156,6 @@ func (h *tunnelHalf) idleCopy(clock *tunnelClock) (int64, error) {
 			return total, errTunnelIdle
 		}
 		_ = srcConn.SetReadDeadline(time.Now().Add(remaining))
-		// This deadline may have replaced the one that a cut set just now. The
-		// cut stops the clock first, so a second look finds out.
 		if clock.stopped.Load() {
 			return total, net.ErrClosed
 		}
@@ -206,15 +165,15 @@ func (h *tunnelHalf) idleCopy(clock *tunnelClock) (int64, error) {
 			nw, writeErr := (watchedWriter{dst, clock}).Write(buf[:n])
 			total += int64(nw)
 			if writeErr != nil {
-				h.writing = true
+				h.destinationFailed = true
 				return total, writeErr
 			}
 		}
 		if readErr != nil {
-			_ = srcConn.SetReadDeadline(time.Time{}) // clear deadline
+			_ = srcConn.SetReadDeadline(time.Time{})
 			if isTimeoutError(readErr) {
 				if !clock.idle() {
-					continue // the other direction is still moving data
+					continue
 				}
 				return total, errTunnelIdle
 			}
@@ -226,10 +185,6 @@ func (h *tunnelHalf) idleCopy(clock *tunnelClock) (int64, error) {
 	}
 }
 
-// isExpectedCloseError reports whether err is a normal connection-teardown
-// error that does not warrant ERROR-level logging. EOF, broken pipe,
-// connection reset, and use-of-closed-connection are all routine in proxy
-// forwarding — one side simply closed first.
 func isExpectedCloseError(err error) bool {
 	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 		return true
@@ -240,18 +195,11 @@ func isExpectedCloseError(err error) bool {
 	return false
 }
 
-// isTimeoutError reports whether err is a deadline expiry. In a tunnel copy a
-// timeout means the idle timeout or a write deadline did its job, which is
-// routine teardown rather than a proxy fault.
 func isTimeoutError(err error) bool {
 	var ne net.Error
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
-// logForwardError logs a data-forwarding error at the appropriate level:
-// Debug for routine connection teardown (see isExpectedCloseError), an idle
-// timeout, or a write deadline expiry; Error otherwise. It is a no-op when err
-// is nil.
 func logForwardError(err error, fromAddr, toAddr net.Addr) {
 	if err == nil {
 		return
@@ -266,16 +214,13 @@ func logForwardError(err error, fromAddr, toAddr net.Addr) {
 	}
 }
 
-// tunnelReader holds what arrived behind a message head, followed by the rest of
-// its connection.
 type tunnelReader interface {
 	io.Reader
 	Buffered() int
 }
 
-// tunnel is an open CONNECT tunnel between two connections, which it owns.
 type tunnel struct {
-	halves                   [2]tunnelHalf // client to server, server to client
+	halves                   [2]tunnelHalf
 	clock                    *tunnelClock
 	force                    context.Context
 	target, upstream, reason string
@@ -285,18 +230,15 @@ type tunnel struct {
 	closed                   [2]bool
 	clientEndSent            atomic.Bool
 	loop                     loopTunnel
-	group                    *sync.RWMutex // see joinGroup
-	place                    sessionSlots  // where the tunnel holds a place until release
+	group                    *sync.RWMutex
+	place                    sessionSlots
 }
 
-// release gives back the place of the tunnel. The sockets are closed by then.
 func (t *tunnel) release() {
 	t.place.release()
 	t.place = nil
 }
 
-// tunnelHalf is one direction of a tunnel. It lives in the tunnel and not on a
-// stack, because an open tunnel is mostly idle and there may be thousands.
 type tunnelHalf struct {
 	sent     int64
 	dst, src net.Conn
@@ -304,11 +246,9 @@ type tunnelHalf struct {
 	loopHalf
 }
 
-// halfStart is what a direction begins with. An event loop needs it no longer
-// than that.
 type halfStart struct {
-	agreement []byte       // the 2xx, for the client only; it does not count as sent
-	reader    tunnelReader // reads src
+	agreement []byte
+	reader    tunnelReader
 }
 
 func newTunnel(client, server net.Conn, clientReader, serverReader tunnelReader, idleTimeout time.Duration) *tunnel {
@@ -318,28 +258,23 @@ func newTunnel(client, server net.Conn, clientReader, serverReader tunnelReader,
 	return t
 }
 
-// The two copies own their counters. The coordinator owns the close
-// decision, so a copy woken by a cut cannot turn it into a clean FIN.
 type halfResult struct {
 	direction int
 	err       error
 }
 
-// run carries the tunnel until both connections are closed and logged.
 func (t *tunnel) run() {
 	done := make(chan struct{})
 	t.carry(func() { close(done) })
 	<-done
 }
 
-// carry has a loop or this goroutine carry the tunnel, which then calls done.
 func (t *tunnel) carry(done func()) {
 	if !t.joinLoop(done) {
 		t.serveAlone(done)
 	}
 }
 
-// serveAlone carries a tunnel that no event loop takes, and then calls done.
 func (t *tunnel) serveAlone(done func()) {
 	t.coordinate()
 	tunnelMemory.changed()
@@ -368,14 +303,13 @@ func (t *tunnel) coordinate() {
 		select {
 		case result := <-done:
 			t.finished[result.direction] = true
-			t.clock.watchWrite() // no more reads from this half
+			t.clock.watchWrite()
 			if t.reason == "" {
 				t.ended(result)
 			} else if t.reason == "client_aborted" && result.direction == 1 && result.err == nil && t.tls12() && !t.closed[1] {
 				t.replyTLS12()
 			}
 			if t.reason == "completed" && t.tlsReply != nil && t.finished[0] {
-				// The upload no longer reads the socket or changes its deadline.
 				raw := transportOf(t.halves[0].src)
 				drainClient(t.force, raw, t.cutAt.Add(lingerTimeout))
 				_ = raw.Close()
@@ -435,17 +369,15 @@ func (t *tunnel) forward(i int, done chan<- halfResult) {
 		defer slog.Debug("forward done", "from", h.src.RemoteAddr(), "to", h.dst.RemoteAddr())
 	}
 	err := h.copy(t.clock)
-	// TLS alerts can block behind a full send buffer. Keep the coordinator
-	// free to interrupt them on a reset or at the shutdown deadline.
+	// A TLS alert can block behind a full send buffer.
 	if tc, ok := h.dst.(*upstreamTLSConn); ok && !t.tls12() && err == nil && !t.clock.stopped.Load() {
 		if socketAborted(h.src, !t.clientEndSent.Load()) {
-			// The check can consume the pending error after our FIN.
 			err = syscall.ECONNRESET
 		} else {
 			t.clock.watchWrite()
 			err = tc.CloseWrite()
 			t.clock.writeDone()
-			h.writing = err != nil
+			h.destinationFailed = err != nil
 		}
 	}
 	if err != nil {
@@ -457,8 +389,7 @@ func (t *tunnel) forward(i int, done chan<- halfResult) {
 func (t *tunnel) ended(r halfResult) {
 	i := r.direction
 	h := &t.halves[i]
-	// A simultaneous write can consume the reset, leaving an apparent
-	// EOF on this side. Check before passing a normal end to the peer.
+	// The kernel reports a reset once. A write may have taken it, and this side then sees EOF.
 	if socketAborted(h.src, !t.finished[1-i]) {
 		t.cut(abortReason(i))
 		return
@@ -473,7 +404,7 @@ func (t *tunnel) ended(r halfResult) {
 			t.cut("idle_timeout")
 		case isTimeoutError(r.err):
 			t.cut("write_timeout")
-		case h.writing || errors.Is(r.err, syscall.EPIPE):
+		case h.destinationFailed || errors.Is(r.err, syscall.EPIPE):
 			t.cut(abortReason(1 - i))
 		default:
 			t.cut(abortReason(i))
@@ -520,8 +451,6 @@ func (t *tunnel) tls12() bool {
 	return ok && tc.ConnectionState().Version == tls.VersionTLS12
 }
 
-// Interrupt any pending upload before taking the TLS output lock. After
-// this point the reply owns the upstream socket, bounded by F and D.
 func (t *tunnel) replyTLS12() {
 	tc := t.halves[1].src.(*upstreamTLSConn)
 	t.closed[1] = true
@@ -579,9 +508,6 @@ func (t *tunnel) cut(reason string) {
 		}
 		c := transportOf(t.halves[i].src)
 		_ = c.SetReadDeadline(t.cutAt)
-		// An abort allows F to deliver held bytes to the survivor.
-		// At T a blocked write has already tried. Only acknowledgements
-		// of bytes accepted before the cut may still be pending.
 		until := t.cutAt
 		if reason == abortReason(1-i) {
 			until = until.Add(lingerTimeout)
@@ -590,8 +516,6 @@ func (t *tunnel) cut(reason string) {
 	}
 }
 
-// A reset discards unacknowledged bytes. Wait for each destination
-// separately and give a blocked survivor at most F to take held bytes.
 func (t *tunnel) drain() {
 	for i := range t.halves {
 		if t.closed[i] {
@@ -618,7 +542,7 @@ func (h *tunnelHalf) copy(clock *tunnelClock) error {
 		}
 		h.agreement = nil
 		if err != nil {
-			h.writing = true
+			h.destinationFailed = true
 			return err
 		}
 	}
@@ -627,7 +551,6 @@ func (h *tunnelHalf) copy(clock *tunnelClock) error {
 	return err
 }
 
-// forwardTunnel runs a tunnel between the two connections.
 func forwardTunnel(conn, peerConn net.Conn, reqReader, peerReader tunnelReader, idleTimeout time.Duration) {
 	newTunnel(conn, peerConn, reqReader, peerReader, idleTimeout).run()
 }

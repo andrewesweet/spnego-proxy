@@ -18,6 +18,9 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::receive::{Receive, count_left};
 use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
+const DRAIN_LIMIT: Duration = Duration::from_secs(5);
+const ACKNOWLEDGED_EVERY: Duration = Duration::from_millis(5);
+const PROBE_EVERY: Duration = Duration::from_millis(25);
 const COPY_BUFFER: usize = 64 * 1024;
 
 thread_local! {
@@ -668,12 +671,6 @@ fn abortive(s: &impl Socket, arm: bool) {
     }
 }
 
-pub(crate) fn committed(client: &impl Socket, server: &impl Socket, activity: &Activity) {
-    abortive(client, true);
-    abortive(server, true);
-    activity.start();
-}
-
 fn acknowledged(tcp: &TcpStream) -> bool {
     let mut pending: libc::c_int = 0;
     // SAFETY: TIOCOUTQ writes one int, and tcp is borrowed for the call.
@@ -734,13 +731,12 @@ async fn drain_open(peer: &mut impl Peer, flow: &mut Flow, deliver: bool) {
             return Poll::Ready(Ok(()));
         }
         if tick.as_mut().poll(cx).is_ready() {
-            tick.as_mut()
-                .reset(Instant::now() + Duration::from_millis(5));
+            tick.as_mut().reset(Instant::now() + ACKNOWLEDGED_EVERY);
             let _ = tick.as_mut().poll(cx);
         }
         Poll::Pending
     });
-    let _ = tokio::time::timeout(Duration::from_secs(5), finish).await;
+    let _ = tokio::time::timeout(DRAIN_LIMIT, finish).await;
 }
 
 fn poll_silence(
@@ -788,7 +784,21 @@ fn aborted(side: Side) -> &'static str {
 }
 
 impl Relay {
-    pub(crate) fn new(answer: &[u8], peer: Option<Names>) -> Self {
+    /// From here on a drop resets both connections, and the idle limit counts.
+    pub(crate) fn commit(
+        client: &impl Socket,
+        server: &impl Socket,
+        activity: &Activity,
+        answer: &[u8],
+        peer: Option<Names>,
+    ) -> Self {
+        abortive(client, true);
+        abortive(server, true);
+        activity.start();
+        Self::new(answer, peer)
+    }
+
+    fn new(answer: &[u8], peer: Option<Names>) -> Self {
         let mut down = Flow::new(Side::Client);
         down.waiting = BytesMut::from(answer);
         Self {
@@ -810,28 +820,25 @@ impl Relay {
         }
     }
 
-    pub(crate) fn resume(paused: Paused) -> Self {
+    pub(crate) fn resume(paused: Paused, left: Left, activity: &Activity) -> Self {
         let mut relay = Self::new(&[], paused.peer.map(|(a, b, c)| (a, b.into(), c)));
         relay.up.sent = paused.up;
         relay.down.sent = paused.down;
         relay.header = paused.header;
-        relay
-    }
-
-    pub(crate) fn finish(&mut self, left: Left, activity: &Activity) {
-        self.fault = left.fault;
+        relay.fault = left.fault;
         if let Some((side, _)) = left.fault {
-            self.reason = aborted(side);
+            relay.reason = aborted(side);
         }
         if let Some((to, bytes)) = left.unsent {
             let flow = match to {
-                Side::Client => &mut self.down,
-                Side::Server => &mut self.up,
+                Side::Client => &mut relay.down,
+                Side::Server => &mut relay.up,
             };
             flow.waiting = bytes;
             flow.hold(activity, true);
             activity.wrote(to, &Poll::<()>::Pending);
         }
+        relay
     }
 
     pub(crate) fn names(&self) -> Option<&Names> {
@@ -897,7 +904,7 @@ impl Relay {
                 {
                     return Poll::Ready(Err(dead));
                 }
-                let next = Instant::now() + Duration::from_millis(25);
+                let next = Instant::now() + PROBE_EVERY;
                 let probe = probe.get_or_insert_with(|| Box::pin(sleep_until(next)));
                 probe.as_mut().reset(next);
                 let _ = probe.as_mut().poll(cx);
@@ -969,8 +976,7 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Socket,
     B: AsyncRead + AsyncWrite + Unpin + Socket,
 {
-    committed(&client, &server, activity);
-    Relay::new(&[], None)
+    Relay::commit(&client, &server, activity, &[], None)
         .run(&mut Some(client), &mut Some(server), activity, idle, None)
         .await
 }
@@ -986,13 +992,13 @@ mod tests {
             (Side::Client, "client_aborted"),
             (Side::Server, "remote_aborted"),
         ] {
-            let mut relay = Relay::new(&[], None);
+            let paused = Relay::new(&[], None).pause();
             let fault = Some((side, libc::ECONNRESET));
             let left = Left {
                 unsent: None,
                 fault,
             };
-            relay.finish(left, &Activity::new());
+            let relay = Relay::resume(paused, left, &Activity::new());
             assert_eq!(relay.reason, reason);
         }
     }

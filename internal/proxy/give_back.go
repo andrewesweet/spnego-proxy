@@ -6,23 +6,16 @@ import (
 	"time"
 )
 
-// A burst of new tunnels leaves garbage, and Go lets the heap grow to twice of
-// what is in use before it collects. Tunnels that then stay idle allocate
-// nothing, so no collection follows and the process keeps all of it. So this
-// collects once when the tunnels have been quiet for a moment, and gives the
-// free memory back to the system.
-//
-// Under steady load it does nothing: there is always a tunnel that opens or
-// closes, and those collections are Go's own.
+// Collects and returns free memory to the system once the tunnels have been
+// quiet, after a burst that leaves Go's heap grown to twice what is in use.
 const (
 	giveBackAfter = 500 * time.Millisecond
-	giveBackSteps = 2  // looks in that time
-	giveBackMin   = 64 // fewer opened and closed tunnels are not worth it
+	giveBackSteps = 2
+	giveBackMin   = 64
 )
 
-// memoryReturner waits for the quiet moment.
 type memoryReturner struct {
-	changes atomic.Int64 // tunnels opened and closed since the last collection
+	changes atomic.Int64
 	waiting atomic.Bool
 	collect func()
 }
@@ -31,7 +24,6 @@ var tunnelMemory = memoryReturner{collect: func() {
 	debug.FreeOSMemory()
 }}
 
-// changed records that a tunnel has opened or closed.
 func (m *memoryReturner) changed() {
 	if m.changes.Add(1) >= giveBackMin && !m.waiting.Load() && m.waiting.CompareAndSwap(false, true) {
 		go m.wait()

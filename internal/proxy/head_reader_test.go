@@ -13,9 +13,6 @@ import (
 	"time"
 )
 
-// TestHeadReaderKeepsStreamAligned reads several responses and trailing
-// tunnel bytes from one stream, whatever sizes the bytes arrive in, with a
-// head larger than the read buffer in the middle.
 func TestHeadReaderKeepsStreamAligned(t *testing.T) {
 	big := strings.Repeat("x", 10_000)
 	stream := "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none" +
@@ -54,9 +51,6 @@ func TestHeadReaderKeepsStreamAligned(t *testing.T) {
 	}
 }
 
-// TestHeadReaderRejectsMalformedHeadAtOnce verifies that a peer that sends a
-// line that cannot be part of a head, and then stays silent, does not hold the
-// reader.
 func TestHeadReaderRejectsMalformedHeadAtOnce(t *testing.T) {
 	response := func(r *headReader) error {
 		resp, err := r.readResponse(&http.Request{Method: http.MethodGet})
@@ -119,12 +113,10 @@ func TestRequestHeadBound(t *testing.T) {
 	}
 	_ = req.Body.Close()
 
-	// A preceding empty CRLF is excluded from the budget.
 	if _, err := newHeadReader(strings.NewReader("\r\n" + exact)).readRequest(); err != nil {
 		t.Errorf("preceding empty CRLF: %v", err)
 	}
 
-	// A body after an otherwise valid head is excluded from the budget.
 	postPrefix := "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1\r\nX-Pad: "
 	withBody := postPrefix + strings.Repeat("b", maxRequestHead-len(postPrefix)-len(suffix)) + suffix + "x"
 	post, err := newHeadReader(strings.NewReader(withBody)).readRequest()
@@ -177,7 +169,6 @@ func TestRequestHeadRejectsBareLFAndBareCR(t *testing.T) {
 		})
 	}
 
-	// A preceding empty CRLF remains allowed.
 	req, err := newHeadReader(strings.NewReader("\r\nGET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")).readRequest()
 	if err != nil || req.Method != http.MethodGet {
 		t.Errorf("preceding empty CRLF: request %v, error %v", req, err)
@@ -293,7 +284,6 @@ func TestTraceHeadCaptureAndFilter(t *testing.T) {
 		t.Errorf("filtered head = %q, want %q", got, want)
 	}
 
-	// A preceding empty CRLF is not part of the captured TRACE head.
 	r = newHeadReader(strings.NewReader("\r\n" + original))
 	if _, err := r.readRequest(); err != nil {
 		t.Fatalf("read TRACE with leading CRLF: %v", err)
@@ -319,9 +309,6 @@ func TestFilterTraceHeadPureAndKeepsContinuations(t *testing.T) {
 	}
 }
 
-// The second read brings the end of the first response and the whole next
-// one. Replaying the head fills bufio exactly through the first body, so
-// only the pushback reader knows that the connection is not silent.
 func TestHeadReaderCountsUnsolicitedResponse(t *testing.T) {
 	const status = "HTTP/1.1 200 A sufficiently long reason phrase here\r\n"
 	const start = status + "X-Pad: "
@@ -345,8 +332,6 @@ func TestHeadReaderCountsUnsolicitedResponse(t *testing.T) {
 	}
 }
 
-// A read past the prefix would block on a silent peer. Fail immediately
-// instead, so every possible split is checked without a timing assumption.
 func TestInvalidResponseFieldStopsAtLineEnd(t *testing.T) {
 	for _, field := range []string{"Bad\x00Name: x", "X: bad\x7fvalue", "X: first\r\n bad\x00fold"} {
 		wire := "HTTP/1.1 200 OK\r\n" + field + "\r\nY"

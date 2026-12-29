@@ -1,5 +1,4 @@
 #!/bin/sh
-# Downloads the RFC texts that the rules quote, and checks them against rfc.sha256.
 set -eu
 cd "$(dirname "$0")"
 mkdir -p rfc

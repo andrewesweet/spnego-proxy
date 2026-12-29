@@ -16,8 +16,6 @@ const (
 	upstream407ProxyStatus  = "spnego-proxy; error=proxy_internal_error; received-status=407"
 )
 
-// start407Server starts an upstream that answers every request with the
-// contract's 407 response and counts requests across all connections.
 func start407Server(t *testing.T, requests *atomic.Int64) *rawTCPServer {
 	t.Helper()
 	return startRawTCPServer(t, func(conn net.Conn) {
@@ -47,9 +45,6 @@ func assertUpstream407Response(t *testing.T, raw []byte, closeConn bool) {
 	}
 }
 
-// TestUpstream407Get checks that an upstream 407, which rejects this proxy's
-// own credentials, reaches the client as a 502, is not retried, and leaves a
-// complete HTTP/1.1 GET connection reusable under HTTP-14.
 func TestUpstream407Get(t *testing.T) {
 	var requests atomic.Int64
 	upstream := start407Server(t, &requests)
@@ -68,7 +63,6 @@ func TestUpstream407Get(t *testing.T) {
 	}
 }
 
-// TestUpstream407Connect requires one retry, then a local 502.
 func TestUpstream407Connect(t *testing.T) {
 	var requests atomic.Int64
 	upstream := start407Server(t, &requests)
@@ -87,9 +81,6 @@ func TestUpstream407Connect(t *testing.T) {
 	}
 }
 
-// TestUpstream407DirectOriginRelayed checks that a 407 from a direct
-// -noproxy origin is relayed as 407, because that origin never saw the proxy's
-// credentials.
 func TestUpstream407DirectOriginRelayed(t *testing.T) {
 	type originRequest struct {
 		proxyAuthorization string
@@ -143,14 +134,12 @@ func TestUpstream407DirectOriginRelayed(t *testing.T) {
 	}
 }
 
-// BREAKER-16. Only a request that carried the token says something about the
-// service ticket. The later requests of a connection carry none, so a 407 to one
-// of them must not fetch a new ticket.
+// BREAKER-16: a 407 to a request without a token must not fetch a new ticket.
 func TestUpstream407RefreshesOnlyForAToken(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		answers []string // to the requests of the connection
-		field   string   // in the last request
+		answers []string
+		field   string
 		general bool
 		refresh bool
 	}{
@@ -163,7 +152,7 @@ func TestUpstream407RefreshesOnlyForAToken(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			kdc, _ := startLockoutKDC(t, 0)
 			p := newLockoutProvider(t, kdc, writePasswordFile(t, kdc.Principals[testKDCUser].Password, 0o600))
-			if _, err := p.GetToken(); err != nil { // so no request waits for a ticket
+			if _, err := p.GetToken(); err != nil {
 				t.Fatal(err)
 			}
 			tokens := make(chan bool, len(tc.answers))
@@ -201,7 +190,6 @@ func TestUpstream407RefreshesOnlyForAToken(t *testing.T) {
 					t.Fatalf("request %d carried a token: %t", i+1, token)
 				}
 			}
-			// A refresh begins before the client gets its answer.
 			p.mu.Lock()
 			refresh := p.flight != nil || p.service.generation != 1
 			p.mu.Unlock()

@@ -50,8 +50,6 @@ func init() {
 	})
 }
 
-// Capture the applicable row when the outcome becomes ready. Each waiter
-// rounds the remaining time when it writes its own header.
 type refusal struct {
 	config bool
 	until  time.Time
@@ -62,7 +60,7 @@ func (a *auth) refusal(value string, named bool) refusal {
 	if empty && a.barred(value) && a.fault != "hide-stop" || named && a.fault != "hide-name" {
 		return refusal{config: true}
 	}
-	until := a.open
+	until := a.closedFrom
 	if empty && a.spent() && a.free.After(until) && a.fault != "short-retry" {
 		until = a.free
 	}
@@ -123,8 +121,6 @@ func (x *exchange) lost(far *peer, err error) {
 	x.refuseFor("connection_terminated")
 }
 
-// Reserve one descriptor before Accept. Each served client and each
-// client waiting or draining holds one until Close.
 func (s *server) take() bool {
 	if s.slots == nil {
 		return true
@@ -170,8 +166,6 @@ func (x *exchange) place() bool {
 		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
 		_, _ = c.Read(make([]byte, 1))
 	}
-	// No parsing before a place. Peek only at the five bytes needed to
-	// suppress content for HEAD, including on a half-closed connection.
 	var prefix [5]byte
 	if sc, err := c.SyscallConn(); err == nil {
 		_ = sc.Control(func(fd uintptr) {

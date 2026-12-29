@@ -7,7 +7,6 @@ import (
 	"time"
 )
 
-// A connection can still be on its way to Accept when the client is done.
 func TestFinishWaitsForExpectedConnections(t *testing.T) {
 	s, err := StartScripted("target", []ConnScript{{}}, Vars{})
 	if err != nil {
@@ -49,8 +48,6 @@ func TestScriptedConnectTarget(t *testing.T) {
 	}
 }
 
-// The proxy can close with the 407 body unread. Its reset may arrive
-// before the script ends its writing side.
 func TestChallengeResetBeforeHalfClose(t *testing.T) {
 	const head = "HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\nContent-Length: 6\r\n\r\n"
 	s, err := StartScripted("upstream", []ConnScript{{Steps: []UpstreamStep{

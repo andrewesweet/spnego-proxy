@@ -7,14 +7,13 @@ import (
 	"time"
 )
 
-// Record is what the lab did and saw in one exchange.
 type Record struct {
 	Scenario *Scenario     `json:"scenario"`
 	Exchange uint32        `json:"exchange"`
 	Events   []Event       `json:"events"`
-	Stall    time.Duration `json:"stall,omitempty"` // the lab itself was late by this much
-	Void     string        `json:"void,omitempty"`  // the lab failed, so the run says nothing
-	Tries    int           `json:"tries,omitempty"` // M, as far as the proxy has a flag for it
+	Stall    time.Duration `json:"stall,omitempty"`
+	Void     string        `json:"void,omitempty"`
+	Tries    int           `json:"tries,omitempty"`
 
 	mu    sync.Mutex
 	over  bool
@@ -28,17 +27,13 @@ func newRecord(s *Scenario, ex uint32) *Record {
 
 func (r *Record) now() time.Duration { return time.Since(r.start) }
 
-// at converts a time of the wall clock, which the tickets have.
 func (r *Record) at(wall time.Time) time.Duration { return r.now() + time.Until(wall) }
 
-// add appends an event. A read or a write that directly continues the last
-// line of the same stream is merged into it: a write keeps its first time and a
-// read its last, so the order of cause and effect stays right.
 func (r *Record) add(e Event) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.over && e.Kind != EvLog && e.Kind != EvBad && e.Kind != EvOver {
-		return // the lab has stopped watching. Lines of the log may still come
+		return
 	}
 	r.over = r.over || e.Kind == EvDone
 	e.T = r.now()
@@ -74,7 +69,6 @@ func (r *Record) add(e Event) {
 	}
 }
 
-// began is when the CONNECT was sent, or the start of the record.
 func (r *Record) began() time.Time {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -92,8 +86,6 @@ func (r *Record) snapshot() []Event {
 	return append([]Event(nil), r.Events...)
 }
 
-// owed returns the last byte of a stream that has not arrived, and when it was
-// sent. It returns 0 if none is on its way.
 func (r *Record) owed(dir string) (off int64, since time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -111,7 +103,6 @@ func (r *Record) owed(dir string) (off int64, since time.Time) {
 	return off, since
 }
 
-// has reports whether an event of the kind is on a connection ("" is any).
 func (r *Record) has(kind, conn string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -123,7 +114,6 @@ func (r *Record) has(kind, conn string) bool {
 	return false
 }
 
-// between counts the events of a kind from one moment to another.
 func (r *Record) between(kind string, from, to time.Duration) int {
 	n := 0
 	for _, e := range r.Events {
@@ -134,7 +124,6 @@ func (r *Record) between(kind string, from, to time.Duration) int {
 	return n
 }
 
-// unreachable reports whether the lab's KDC was out of reach at a time in between.
 func (r *Record) unreachable(from, to time.Duration) bool {
 	down := false
 	for _, e := range r.Events {
@@ -202,12 +191,10 @@ func (e Event) String() string {
 	return out
 }
 
-// Streams. Every byte is a function of its exchange, stream and position, so a
-// lost, repeated, swapped or foreign byte shows.
 const (
 	streamUp   = 1
 	streamDown = 2
-	streamBody = 3 // content of a refusal
+	streamBody = 3
 )
 
 func block(ex uint32, stream byte, i int64) uint64 {
@@ -218,11 +205,10 @@ func block(ex uint32, stream byte, i int64) uint64 {
 	return z ^ z>>31
 }
 
-// stream is the byte sequence of one direction of one exchange.
 type stream struct {
 	ex   uint32
 	id   byte
-	text string // the first bytes, where a scenario wants them to look like something
+	text string
 }
 
 func (s stream) fill(off int64, buf []byte) {
@@ -238,7 +224,6 @@ func (s stream) fill(off int64, buf []byte) {
 	}
 }
 
-// check returns the index of the first byte that does not belong at off, or -1.
 func (s stream) check(off int64, buf []byte) int {
 	want := make([]byte, len(buf))
 	s.fill(off, want)

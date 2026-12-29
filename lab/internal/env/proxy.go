@@ -19,17 +19,14 @@ import (
 	"time"
 )
 
-// Limits are the cgroup resources given to a contestant process.
 type Limits struct {
-	CPUs      string // cpuset list such as "0,2"; "" means no pin
-	CPUQuota  int    // in percent of one CPU; 0 means no limit
-	MemoryMax string // cgroup memory.max value
+	CPUs      string
+	CPUQuota  int
+	MemoryMax string
 	TasksMax  int
 	Workers   int
 }
 
-// Proxy is a started contestant process. Addr and PID are exported; the rest
-// tracks its scope, output and exit state.
 type Proxy struct {
 	Addr string
 	PID  int
@@ -188,9 +185,6 @@ func procCPUs(pid int) ([]int, error) {
 	return nil, errors.New("Cpus_allowed_list not found")
 }
 
-// StartProxy starts bin in its own user cgroup scope on a free loopback port,
-// with the Kerberos login flags filled in and NO_PROXY/no_proxy removed. It
-// waits until the proxy accepts TCP connections.
 func StartProxy(ctx context.Context, bin string, k *KDC, upstream string, l Limits, extra ...string) (*Proxy, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -286,7 +280,7 @@ func StartProxy(ctx context.Context, bin string, k *KDC, upstream string, l Limi
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start systemd-run: %w", err)
 	}
-	started = true // Stop owns the reservation from here.
+	started = true
 	p := &Proxy{
 		port:      port,
 		Addr:      addr,
@@ -408,9 +402,6 @@ func waitPinned(p *Proxy, want []int, timeout time.Duration) error {
 	return fmt.Errorf("CPU pinning not effective: want %v, got Cpus_allowed_list %v", want, last)
 }
 
-// startGuardian launches a small shell outside the scope that listens on a
-// pipe held by the parent process. When the parent dies the pipe hits EOF and
-// the guardian kills the whole scope, covering children of the proxy process.
 func (p *Proxy) startGuardian(cg string) error {
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -443,17 +434,14 @@ done`
 	return nil
 }
 
-// Stderr returns everything the process has logged so far.
 func (p *Proxy) Stderr() []byte { return p.output.Bytes() }
 
-// OutputFrom returns the output from byte n on, so that a caller can follow it.
 func (p *Proxy) OutputFrom(n int) []byte {
 	p.output.mu.Lock()
 	defer p.output.mu.Unlock()
 	return bytes.Clone(p.output.b.Bytes()[min(n, p.output.b.Len()):])
 }
 
-// Signal sends a signal to the proxy process.
 func (p *Proxy) Signal(sig os.Signal) error {
 	if p.cmd == nil || p.cmd.Process == nil {
 		return os.ErrProcessDone
@@ -465,7 +453,6 @@ func (p *Proxy) Signal(sig os.Signal) error {
 	return syscall.Kill(p.PID, s)
 }
 
-// Wait waits up to timeout for the process to exit and returns its exit code.
 func (p *Proxy) Wait(timeout time.Duration) (int, error) {
 	if timeout <= 0 {
 		select {
@@ -485,8 +472,6 @@ func (p *Proxy) Wait(timeout time.Duration) (int, error) {
 	}
 }
 
-// Stop kills the whole scope (process tree) and waits for it to exit. Safe to
-// call more than once and from a context watcher.
 func (p *Proxy) Stop() error {
 	p.stopOnce.Do(func() {
 		if p.watchStop != nil {

@@ -12,8 +12,6 @@ import (
 	"time"
 )
 
-// HTTP-18. An error ends the upload even when the server stops
-// reading. A successful answer or a redirect alone never ends it.
 func init() {
 	for _, route := range []string{"direct", "upstream"} {
 		for _, status := range []int{200, 302, 413} {
@@ -28,8 +26,7 @@ const uploadChunk = 32 << 10
 const uploadLength = 16 << 20
 const shortAnswer = "upload answered"
 
-// Keep writing even while the client reads the error. Closing the whole
-// socket with unread data would turn the peer's FIN into a reset.
+// Closing a socket with unread data sends a reset instead of a FIN.
 func uploadTrial(ctx context.Context, cc *CaseContext, route string, status int) error {
 	type answer struct {
 		at  time.Time
@@ -52,7 +49,6 @@ func uploadTrial(ctx context.Context, cc *CaseContext, route string, status int)
 		closeLine := ""
 		if rejecting {
 			closeLine = "Connection: close\r\n"
-			// No application reads. Wait for evidence that a write is pending.
 			_ = pc.raw.SetReadBuffer(16 << 10)
 			if err := uploadBacklog(ctx, pc.raw); err != nil {
 				sent <- answer{err: err}
@@ -72,8 +68,7 @@ func uploadTrial(ctx context.Context, cc *CaseContext, route string, status int)
 		}
 		sent <- answer{at: at}
 		if rejecting {
-			// A FIN may be queued behind the blocked send. Observe the sender
-			// without reading upload bytes or reopening the receive window.
+			// A FIN can be queued behind a blocked send.
 			here, there := pc.raw.LocalAddr().(*net.TCPAddr).Port, pc.raw.RemoteAddr().(*net.TCPAddr).Port
 			for {
 				peer, err := tcpSocket(there, here)
@@ -127,8 +122,6 @@ func uploadTrial(ctx context.Context, cc *CaseContext, route string, status int)
 	writing := make(chan answer, 1)
 	finish := func() {
 		for n := uploadChunk; n < size; n += uploadChunk {
-			// Space out the remaining upload. A proxy may defer the reply
-			// until the upload ends. No verdict depends on when it relays it.
 			if !rejecting {
 				time.Sleep(40 * time.Millisecond)
 			}
@@ -173,8 +166,6 @@ func uploadTrial(ctx context.Context, cc *CaseContext, route string, status int)
 		if _, err = br.ReadByte(); err != io.EOF {
 			return fmt.Errorf("expected clean end after 413, got %v", err)
 		}
-		// Do not close our end before collecting the writer. Otherwise a
-		// peer that sends FIN and immediately drops unread input can pass.
 		_ = c.SetWriteDeadline(at.Add(ptF + ptTol))
 		done := <-writing
 		if err := checkUploadDrain(done.err, done.at.Sub(at)); err != nil {
@@ -202,8 +193,6 @@ func uploadTrial(ctx context.Context, cc *CaseContext, route string, status int)
 	}
 }
 
-// Hold back the rest of the upload until the early answer is in the
-// proxy TCP stack. It need not have read or forwarded the answer.
 func waitUploadAnswer(ctx context.Context, c net.Conn) error {
 	here, there := c.LocalAddr().(*net.TCPAddr).Port, c.RemoteAddr().(*net.TCPAddr).Port
 	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); {

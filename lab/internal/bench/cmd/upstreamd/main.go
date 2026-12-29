@@ -1,6 +1,3 @@
-// Command upstreamd runs the fake upstream proxy in its own process (so the
-// runner can pin it to vCPUs 4-7 and read its CPU share) and exposes its
-// counters on a small admin listener.
 package main
 
 import (

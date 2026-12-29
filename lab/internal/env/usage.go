@@ -10,7 +10,6 @@ import (
 	"time"
 )
 
-// Usage is a snapshot of the proxy's whole process tree.
 type Usage struct {
 	CPU         time.Duration
 	CgroupBytes int64
@@ -21,8 +20,6 @@ type Usage struct {
 	FDs         int
 }
 
-// Usage reads CPU from the scope's cpu.stat, memory from cgroup memory.current
-// and memory.peak, and PSS/RSS/threads/FDs from every process in the scope.
 func (p *Proxy) Usage() (Usage, error) {
 	var u Usage
 	if p.cgroupPath == "" {
@@ -53,8 +50,6 @@ func (p *Proxy) Usage() (Usage, error) {
 	return u, nil
 }
 
-// CPU reads what the proxy has used so far, and nothing else. Usage also walks the
-// memory of the proxy, which costs time in the middle of a run.
 func (p *Proxy) CPU() (time.Duration, error) {
 	data, err := os.ReadFile(filepath.Join(p.cgroupPath, "cpu.stat"))
 	if err != nil {
@@ -125,7 +120,6 @@ func procFDs(pid int) int {
 	return len(entries)
 }
 
-// ProcessCPUSeconds reads user plus system CPU for a process from /proc.
 func ProcessCPUSeconds(pid int) (float64, error) {
 	if pid <= 0 {
 		return 0, errors.New("invalid pid")

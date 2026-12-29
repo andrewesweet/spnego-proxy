@@ -17,8 +17,6 @@ func (s *ClientSession) forceContext() context.Context {
 	return context.Background()
 }
 
-// connect sets up the tunnel for req. fast holds the rewritten head if req came
-// the short way. begun, if not nil, says what the first attempt has done already.
 func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte, begun *begunSetup) {
 	s.reqReader.method = http.MethodConnect
 	start := time.Now()
@@ -164,8 +162,6 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte, be
 		closePeer := ctx.AfterFunc(func() { _ = peer.Close() })
 		resp.Close = true
 		appendHeaderValue(resp.Header, headerProxyStatus, "spnego-proxy; received-status="+strconv.Itoa(resp.StatusCode))
-		// Chunk a close-delimited refusal where possible. A cut during
-		// shutdown then cannot be mistaken for a complete response.
 		if resp.ContentLength < 0 && req.ProtoAtLeast(1, 1) && !endsAtHead(resp) {
 			resp.TransferEncoding = []string{"chunked"}
 		}
@@ -181,7 +177,6 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte, be
 	}
 }
 
-// upstreamDialLimit returns the limit for a dial to the upstream proxy, or 0.
 func upstreamDialLimit(cfg *Config) time.Duration {
 	if d := cfg.UpstreamTLS.Dialer; d != nil {
 		return d.Timeout
@@ -189,7 +184,6 @@ func upstreamDialLimit(cfg *Config) time.Duration {
 	return 0
 }
 
-// authorizeHead returns the rewritten head in fast with the token in it.
 func authorizeHead(fast *[]byte, token string) []byte {
 	out := append((*fast)[:len(*fast)-len(crlf)], headerProxyAuthorization+": "+negotiateScheme...)
 	out = append(append(out, token...), crlf+crlf...)
@@ -197,7 +191,6 @@ func authorizeHead(fast *[]byte, token string) []byte {
 	return out
 }
 
-// restoreHead takes the token out again, for another attempt.
 func restoreHead(fast *[]byte) {
 	copy((*fast)[len(*fast)-len(crlf):], crlf)
 }
@@ -213,9 +206,6 @@ func deadlinePassed(ctx context.Context) bool {
 	return ok && !time.Now().Before(deadline)
 }
 
-// setupEndedDial reports whether a dial that began at start and had its own limit
-// timed out because of the limit for the setup. Both may have passed by now, and
-// the earlier one ended the dial.
 func setupEndedDial(ctx context.Context, start time.Time, limit time.Duration) bool {
 	deadline, _ := ctx.Deadline()
 	return deadlinePassed(ctx) && (limit == 0 || !deadline.After(start.Add(limit)))
@@ -228,16 +218,12 @@ func (s *ClientSession) setupTimeout(ctx context.Context, req *http.Request, kin
 }
 
 func (s *ClientSession) commitTunnel(req *http.Request, peer net.Conn, reader *headReader, resp *http.Response, reply []byte, direct bool) {
-	// Join before writing the 2xx. At D even a blocked write must
-	// leave a reset on both sides and a final log line.
 	if !s.joinGroup() {
 		_ = peer.Close()
 		return
 	}
 	reader.src.conn = peer
 	_ = peer.SetReadDeadline(time.Time{})
-	// Both readers use the connections that the tunnel has. A cut stops a read
-	// by a deadline there, which a directConn above would take back.
 	client := plainConn(s.conn)
 	s.reqReader.src.conn = client
 	t := newTunnel(client, peer, s.reqReader, reader, s.cfg.IdleTimeout)
@@ -248,9 +234,6 @@ func (s *ClientSession) commitTunnel(req *http.Request, peer net.Conn, reader *h
 	}
 	t.force = s.forceContext()
 	s.tunnel = t
-	// The agreement is the first write towards the client. It must
-	// share the tunnel's progress clocks and abort handling, without
-	// blocking the upload or counting the head as tunnel payload.
 	t.halves[1].agreement = reply
 	if reply == nil {
 		t.halves[1].agreement = connectOK(resp)

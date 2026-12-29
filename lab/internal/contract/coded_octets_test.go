@@ -58,7 +58,7 @@ func TestOctetVerdicts(t *testing.T) {
 			t.Errorf("echo %q: got %v", raw, err)
 		}
 	}
-	// Unicode counts U+0085 and U+00A0 as white space. HTTP does not.
+	// Go's Unicode whitespace includes U+0085 and U+00A0; HTTP does not.
 	if _, target, _, err := parseRequestLine("GET /a\u0085b\u00a0c HTTP/1.1"); err != nil || target != "/a\u0085b\u00a0c" {
 		t.Errorf("split a target at octets above 0x7F: %q, %v", target, err)
 	}

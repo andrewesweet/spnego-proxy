@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use super::{AuthError, Lent, TokenSource};
+use super::{AuthError, Lent, Refusal, TokenSource};
 use crate::log::{Level, Line};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,25 +61,23 @@ impl<S: TokenSource> Breaker<S> {
         let barred = self.source.barred(now, false);
         if let State::Open { until } = self.state {
             if now < until {
-                if let Some(error @ AuthError::Credential(_)) = barred {
-                    return Err(error);
-                }
-                return Err(self.open_error(barred.as_ref(), until));
+                return Err(match barred {
+                    Some(Refusal(error @ AuthError::Credential(_))) => error,
+                    Some(Refusal(error)) => self.open_error(Some(&error), until),
+                    None => self.open_error(None, until),
+                });
             }
             self.enter(State::HalfOpen, None);
         }
-        if let Some(error) = barred {
+        if let Some(Refusal(error)) = barred {
             return Err(error);
         }
         let result = self.source.token_at(now);
-        self.finish(now, result)
+        self.finish(result)
     }
 
-    fn finish(
-        &mut self,
-        now: Instant,
-        result: Result<String, AuthError>,
-    ) -> Result<String, AuthError> {
+    /// The cooldown begins here, at the end of the attempt.
+    fn finish(&mut self, result: Result<String, AuthError>) -> Result<String, AuthError> {
         let next = match (&result, self.state) {
             (Ok(_), _) => State::Closed { failures: 0 },
             (Err(_), State::Closed { failures }) if failures + 1 < self.threshold => {
@@ -88,7 +86,7 @@ impl<S: TokenSource> Breaker<S> {
                 }
             }
             (Err(_), _) => State::Open {
-                until: now.max(Instant::now()) + self.cooldown,
+                until: Instant::now() + self.cooldown,
             },
         };
         self.enter(next, result.as_ref().err());
@@ -133,7 +131,7 @@ impl<S: TokenSource> TokenSource for Breaker<S> {
         {
             return None;
         }
-        if let Some(error) = self.source.barred(now, !challenge) {
+        if let Some(Refusal(error)) = self.source.barred(now, !challenge) {
             return Some(Err(error));
         }
         let result = self.source.refresh(challenge, now)?;
@@ -141,7 +139,7 @@ impl<S: TokenSource> TokenSource for Breaker<S> {
             self.enter(State::HalfOpen, None);
         }
         self.refresh_after = Some(Instant::now() + self.cooldown);
-        Some(self.finish(now, result))
+        Some(self.finish(result))
     }
 
     fn next_check(&self) -> Option<Instant> {

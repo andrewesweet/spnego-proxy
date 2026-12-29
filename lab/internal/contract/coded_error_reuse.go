@@ -14,8 +14,7 @@ import (
 	"time"
 )
 
-// HTTP-14 applies to the client's hop. A server's own close option
-// does not decide whether the proxy can read the next client request.
+// A server's own close option does not decide whether the proxy can read the next client request.
 func announcesClose(m *Message) bool {
 	for _, line := range m.Values("Connection") {
 		for token := range strings.SplitSeq(line, ",") {
@@ -34,8 +33,6 @@ func errorConnection(m *Message, close bool) error {
 	return nil
 }
 
-// The first refusal must leave this socket usable. The second request
-// explicitly ends it. Neither request should reach the upstream.
 func runCredentialReuse(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -100,8 +97,6 @@ func init() {
 	registerCoded(CodedCase{ID: "errors-1-credential-reuse", Catalogue: "FEAT-ERRORS-1", Parallel: true, Catches: "closes a persistent client after a credential refusal or ignores its next close option", Run: runCredentialReuse})
 }
 
-// A terminal OPTIONS has a distinct answer and needs neither the
-// failing destination nor a working credential. It ends the trial.
 const probeRequest = "OPTIONS http://example.com/probe HTTP/1.1\r\nHost: example.com\r\nMax-Forwards: 0\r\nConnection: close\r\n\r\n"
 
 func probeReuse(c io.Writer, br *bufio.Reader) error {
@@ -122,8 +117,6 @@ func readProbe(br *bufio.Reader) error {
 	return errorConnection(m, true)
 }
 
-// Fail before forwarding at three different points. A declared body
-// is still part of the request at every one of them.
 func localRefusal(reason string) func(context.Context, *CaseContext) error {
 	return func(ctx context.Context, cc *CaseContext) error {
 		var forwarded atomic.Bool
@@ -219,8 +212,6 @@ func localRefusal(reason string) func(context.Context, *CaseContext) error {
 						return err
 					}
 				}
-				// Only the proxy knows whether it consumed the complete body.
-				// Its announcement chooses the obligation, not the verdict.
 				if tc.optional && !announcesClose(m) {
 					if err := probeReuse(c, br); err != nil {
 						return err
@@ -231,7 +222,6 @@ func localRefusal(reason string) func(context.Context, *CaseContext) error {
 					return err
 				}
 				if tc.late != "" {
-					// The peer may already have closed.
 					_, _ = io.WriteString(c, tc.late)
 				}
 				return endOfAnswer(br)
@@ -251,9 +241,6 @@ func localRefusal(reason string) func(context.Context, *CaseContext) error {
 
 const nextGET = "GET http://example.com/second HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
 
-// Make consumption observable. The server gives the proxy a malformed
-// response only after receiving the first request in full. It must see
-// exactly the next GET on a fresh connection, with none of the upload.
 func failedUpload(ctx context.Context, cc *CaseContext) error {
 	for _, body := range []string{"Content-Length: 8\r\n\r\nbody-one", "Transfer-Encoding: chunked\r\nTrailer: X-End\r\n\r\n8\r\nbody-one\r\n0\r\nX-End: marker-one\r\n\r\n"} {
 		if err := pipelineAfterUpload(ctx, cc, body); err != nil {
@@ -329,8 +316,6 @@ func pipelineAfterUpload(ctx context.Context, cc *CaseContext, body string) erro
 	if err := checkOwnError(m.Fields, "http_protocol_error"); err != nil {
 		return err
 	}
-	// A proxy may have emitted the last chunk without reading the
-	// trailers. Only require reuse when consumption is observable.
 	optional := strings.HasPrefix(body, "Transfer-Encoding") && !trailerSeen.Load()
 	wantSecond := int32(1)
 	if optional && announcesClose(m) {
@@ -360,8 +345,6 @@ func pipelineAfterUpload(ctx context.Context, cc *CaseContext, body string) erro
 	return nil
 }
 
-// A sent 1xx also prevents persistence. In the upload trial the proxy
-// has passed a prefix of one chunk, but the client never ends the chunk.
 func refusalAfterInterim(upload bool) func(context.Context, *CaseContext) error {
 	return func(ctx context.Context, cc *CaseContext) error {
 		seen := make(chan struct{}, 1)
@@ -373,7 +356,6 @@ func refusalAfterInterim(upload bool) func(context.Context, *CaseContext) error 
 			}
 			if upload {
 				_, _ = io.WriteString(c, "HTTP/1.1 100 Continue\r\n\r\n")
-				// Observe actual content, independent of the upstream framing.
 				if _, err := br.ReadString('!'); err != nil {
 					return
 				}
@@ -445,8 +427,6 @@ func refusalAfterInterim(upload bool) func(context.Context, *CaseContext) error 
 	}
 }
 
-// After the refusal there is still one client. Prove it holds the only
-// place by queuing another request and then observing the handover.
 func errorPlace(ctx context.Context, cc *CaseContext) error {
 	k, p, err := ruleKDCAndProxy(ctx, cc, "127.0.0.1:1", "-max-conns", "1", "-read-timeout", "1s")
 	if err != nil {
@@ -510,7 +490,7 @@ func errorPlace(ctx context.Context, cc *CaseContext) error {
 	if err := endOfAnswer(first); err != nil {
 		return fmt.Errorf("idle client: %w", err)
 	}
-	_ = holder.Close() // release the final drain before the waiting deadline
+	_ = holder.Close()
 	if time.Since(sent) < 800*time.Millisecond {
 		return errors.New("idle socket ended before the read timeout")
 	}
@@ -518,9 +498,6 @@ func errorPlace(ctx context.Context, cc *CaseContext) error {
 	return readProbe(br)
 }
 
-// No interim response here. The reset interrupts the upload, so only
-// the outstanding content bars reuse. Keep sending a prefix until the
-// proxy has enough bytes to notice the reset on its next write.
 func partialChunk(ctx context.Context, cc *CaseContext) error {
 	seen := make(chan struct{}, 1)
 	srv, err := startRuleServer(func(s *ruleServer, _ int, c net.Conn) {
@@ -575,8 +552,6 @@ func partialChunk(ctx context.Context, cc *CaseContext) error {
 	default:
 		return notMeasured("could not reset upstream during first chunk")
 	}
-	// The local error is the stimulus. A stalled write or a reset
-	// that erased the answer does not establish a choice of framing.
 	if isRuleTimeout(err) || isRuleReset(err) || errors.Is(err, io.EOF) {
 		return notMeasured("no observable error head during unfinished chunk: %v", err)
 	}

@@ -60,3 +60,18 @@ func TestRowEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestEachRunHasItsOwnAnswers(t *testing.T) {
+	status := 502
+	c := CodedCase{Run: func(_ context.Context, cc *CaseContext) error {
+		return cc.refused(&Message{StatusCode: status, Fields: []HeaderField{{Name: "Proxy-Status", Value: "spnego-proxy; error=proxy_configuration_error"}}}, "refusal", 0, 0, "")
+	}}
+	cc := &CaseContext{}
+	if err := c.run(t.Context(), cc); err == nil {
+		t.Fatal("accepted status 502")
+	}
+	status = 500
+	if err := c.run(t.Context(), cc); err != nil {
+		t.Errorf("the second run reports the first one's failure: %v", err)
+	}
+}

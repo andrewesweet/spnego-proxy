@@ -16,6 +16,7 @@ use spnego_proxy::auth::{AuthError, Lent, Mint, TokenSource, queue};
 use spnego_proxy::dial::Tls;
 use spnego_proxy::net::NoProxy;
 use spnego_proxy::rest::Lot;
+use spnego_proxy::server;
 use spnego_proxy::session::{Tunnel, serve};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -1923,4 +1924,50 @@ async fn a_clean_drain_leaves_no_poll_instance_alone() {
         }
     };
     timeout(Duration::from_secs(5), gone).await.expect("closed");
+}
+
+/// A program that ends right after the server has to have written the record of every tunnel.
+#[tokio::test]
+async fn every_tunnel_is_over_when_the_server_returns_from_a_forced_end() {
+    let upstream = scripted(|_, mut wire| async move {
+        tokio::spawn(async move {
+            wire.read_head_bytes().await.expect("CONNECT");
+            wire.write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+                .await
+                .expect("accept");
+            wire.read_to_eof().await;
+        });
+    })
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("address");
+    let config = Arc::new(config(upstream, ok_tokens("tok").0));
+    let shutdown = CancellationToken::new();
+    let drain = Some(Duration::from_millis(10));
+    let run = server::run(listener, config, None, drain, shutdown.clone());
+    let open = async {
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            client
+                .write_all(b"CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n\r\n")
+                .await
+                .expect("send");
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(client.read_u8().await.expect("answer"));
+            }
+            assert!(head.starts_with(b"HTTP/1.1 200 "));
+            clients.push(client.into_std().expect("socket"));
+        }
+        shutdown.cancel();
+        clients
+    };
+    // Both run in this task, so no other task gets a turn between the end of the server and the check.
+    let (drained, clients) = tokio::join!(run, open);
+    assert!(!drained);
+    for client in clients {
+        let error = client.peek(&mut [0]).expect_err("the tunnel is cut");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
 }

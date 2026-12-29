@@ -8,9 +8,6 @@ import (
 	"testing"
 )
 
-// TestE2E6_MalformedResponseIs502OnBothRoutes verifies that a response the
-// proxy must not relay becomes a 502 with its reason, on the -noproxy direct
-// route as on the upstream route.
 func TestE2E6_MalformedResponseIs502OnBothRoutes(t *testing.T) {
 	tests := []struct{ name, wire, wantBody string }{
 		{"not HTTP", "THIS IS NOT HTTP\r\n", errUnparseableResponse.body()},
@@ -46,9 +43,7 @@ func TestE2E6_MalformedResponseIs502OnBothRoutes(t *testing.T) {
 	}
 }
 
-// TestC6_WhitespaceBeforeResponseColonRemoved verifies that whitespace between
-// a response field name and its colon is removed (RFC 9112 §5.1), and that the
-// fields that frame the body and the connection take effect despite it.
+// RFC 9112 §5.1: whitespace before a response field's colon is removed.
 func TestC6_WhitespaceBeforeResponseColonRemoved(t *testing.T) {
 	tests := []struct{ name, fields, body string }{
 		{"Content-Length", "Content-Type : text/plain\r\nContent-Length \t: 5\r\n", "hello"},

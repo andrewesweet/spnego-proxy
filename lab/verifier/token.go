@@ -14,23 +14,16 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/krb"
 )
 
-// Token is what a token shows to the service that it is made for.
 type Token struct {
-	Client string // the principal that MIT GSSAPI accepted
-	// CTime and CUSec are the time inside the authenticator. A server takes two
-	// tokens of one client with the same pair for a replay (RFC 4120 §3.2.3).
-	CTime string
-	CUSec int64
-	// Ticket names the service ticket. It is made from the session key, which
-	// is new in each ticket, but does not give the key away.
+	Client string
+	// CTime and CUSec are the time inside the authenticator; a server rejects two tokens of one client with the same pair as a replay (RFC 4120 §3.2.3).
+	CTime  string
+	CUSec  int64
 	Ticket string
 }
 
-// ErrUnread is the error for a token that MIT GSSAPI accepted, but whose
-// contents this package cannot read.
 var ErrUnread = errors.New("the contents of an accepted token cannot be read")
 
-// Inspect accepts b64 as Verify does, and reads its ticket and authenticator.
 func Inspect(krb5Conf, keytab, b64 string) (Token, error) {
 	client, err := Verify(krb5Conf, keytab, b64)
 	if err != nil {
@@ -85,7 +78,7 @@ func (t *Token) read(keytab, b64 string) error {
 	return nil
 }
 
-// serviceKeys reads the aes256 keys of an MIT keytab, the newest last.
+// Reads the AES-256 keys of an MIT keytab, newest last.
 func serviceKeys(path string) ([][]byte, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {

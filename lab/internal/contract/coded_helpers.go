@@ -19,7 +19,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// mergeEnv combines base and override maps.
 func mergeEnv(base, extra map[string]string) map[string]string {
 	out := map[string]string{}
 	for k, v := range base {
@@ -57,7 +56,6 @@ func startProxyRetry(ctx context.Context, bin string, k *env.KDC, upstream strin
 	return nil, last
 }
 
-// freeClosedAddr returns a loopback TCP address with nothing listening.
 func freeClosedAddr() (string, error) {
 	port, err := env.FreePort()
 	if err != nil {
@@ -94,10 +92,8 @@ type binaryUsage struct {
 	flags map[string]bool
 }
 
-var binaryUsageCache sync.Map // binary path -> *binaryUsage
+var binaryUsageCache sync.Map
 
-// hasFlag asks a binary for its usage once and reports whether -name is
-// listed. The answer is cached for the run.
 func (cc *CaseContext) hasFlag(ctx context.Context, name string) bool {
 	v, _ := binaryUsageCache.LoadOrStore(cc.Bin, &binaryUsage{})
 	u := v.(*binaryUsage)
@@ -114,9 +110,6 @@ func (cc *CaseContext) hasFlag(ctx context.Context, name string) bool {
 	return u.flags[name]
 }
 
-// proofLimitOffFlags adds -password-tries 0 only when the binary lists the
-// flag, so cases about another promise are not stopped by BREAKER-15 when a
-// correct proxy sends counted copies.
 func (cc *CaseContext) proofLimitOffFlags(ctx context.Context, flags []string) []string {
 	for _, f := range flags {
 		if f == "-password-tries" || strings.HasPrefix(f, "-password-tries=") {
@@ -135,15 +128,11 @@ func (cc *CaseContext) startProxyNoProofLimit(ctx context.Context, k *env.KDC, u
 	return cc.startProxy(ctx, k, upstream, nil, cc.proofLimitOffFlags(ctx, flags)...)
 }
 
-// RecordingUpstream accepts HTTP requests (including CONNECT as an ordinary
-// request, replying 200 with no tunnel) for coded cases that only need a
-// responsive upstream and request/token capture.
 type RecordingUpstream struct {
-	Addr string
-	ln   net.Listener
-	wg   sync.WaitGroup
-	mu   sync.Mutex
-	// OnRequest optionally returns raw response bytes; nil means 200 OK "OK".
+	Addr      string
+	ln        net.Listener
+	wg        sync.WaitGroup
+	mu        sync.Mutex
 	OnRequest func(req *Message) []byte
 
 	connCount int
@@ -227,7 +216,6 @@ func (u *RecordingUpstream) Close() {
 	}
 }
 
-// sendRawRequest dials proxyAddr, writes req, and reads one HTTP response.
 func sendRawRequest(proxyAddr, req string, connect bool) (*Message, error) {
 	conn, err := net.DialTimeout("tcp", proxyAddr, 5*time.Second)
 	if err != nil {
@@ -246,8 +234,6 @@ func sendRawRequest(proxyAddr, req string, connect bool) (*Message, error) {
 	return m, nil
 }
 
-// sendRawRequestRaw returns the raw bytes of one response until EOF, for
-// proxy error responses that close the connection.
 func sendRawRequestRaw(proxyAddr, req string, timeout time.Duration) ([]byte, error) {
 	conn, err := net.DialTimeout("tcp", proxyAddr, 5*time.Second)
 	if err != nil {
@@ -268,8 +254,6 @@ func sendRequestAndRead(proxyAddr, req string) (*Message, error) {
 	return sendRawRequest(proxyAddr, req, strings.HasPrefix(req, "CONNECT "))
 }
 
-// runBinary runs the contestant binary with args and returns exit code,
-// stdout, stderr. It assumes the process exits on its own (CLI error cases).
 func runBinary(ctx context.Context, bin string, extraEnv map[string]string, args ...string) (int, string, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -310,7 +294,6 @@ func headerValue(m *Message, name string) string {
 
 func bodyString(m *Message) string { return string(m.Body) }
 
-// waitExit waits for a proxy process to exit with timeout and returns code.
 func waitExit(p *env.Proxy, timeout time.Duration) (int, error) {
 	code, err := p.Wait(timeout)
 	if err != nil {
@@ -319,14 +302,12 @@ func waitExit(p *env.Proxy, timeout time.Duration) (int, error) {
 	return code, nil
 }
 
-// sendSignal sends sig to the proxy process.
 func sendSignal(p *env.Proxy, sig os.Signal) error {
 	return p.Signal(sig)
 }
 
-// connectTimeoutAddr is a loopback TCP listener with a full accept queue and
-// no reader, so a fresh connect gets no SYN-ACK and times out. It proves the
-// dial timeout path rather than relying on a stalled application protocol.
+// A loopback listener with a full accept queue and no reader drops SYNs, so a
+// fresh connect times out.
 type connectTimeoutAddr struct {
 	addr string
 	fd   int
@@ -334,8 +315,6 @@ type connectTimeoutAddr struct {
 	once sync.Once
 }
 
-// startConnectTimeoutAddr creates the listener and fills its queue until a
-// fresh dial times out, which checks the address is really silent first.
 func startConnectTimeoutAddr() (*connectTimeoutAddr, error) {
 	return silentLoopback(false)
 }
@@ -382,7 +361,6 @@ func silentLoopback(ipv6 bool) (*connectTimeoutAddr, error) {
 			b.Close()
 			return nil, fmt.Errorf("blackhole fill dial: %w", err)
 		}
-		// Confirm with a fresh dial that the queue is now dropping SYNs.
 		conn, err = net.DialTimeout("tcp", b.addr, 250*time.Millisecond)
 		if err == nil {
 			b.held = append(b.held, conn)
@@ -410,7 +388,6 @@ func (b *connectTimeoutAddr) Close() {
 	})
 }
 
-// sleepCtx waits for d or until ctx ends.
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return nil

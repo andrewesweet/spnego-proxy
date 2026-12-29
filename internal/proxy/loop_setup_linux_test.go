@@ -15,12 +15,10 @@ import (
 	"time"
 )
 
-// setupScript is what the upstream proxy does with its n-th connection, after
-// the request of a CONNECT has arrived.
 type setupScript struct {
 	name    string
 	answer  func(n int, conn net.Conn)
-	refused bool // there is no upstream proxy
+	refused bool
 	early   string
 	token   string
 	limits  func(cfg *Config)
@@ -63,7 +61,6 @@ var setupScripts = []setupScript{
 		time.Sleep(120 * time.Millisecond)
 		say("HTTP/1.1 200 OK\r\n\r\n")(n, conn)
 	}},
-	// Each wait has the whole limit. The first one is over once a byte is there.
 	{name: "refusal with a late end", limits: func(cfg *Config) { cfg.ResponseTimeout = 300 * time.Millisecond }, answer: func(n int, conn net.Conn) {
 		time.Sleep(200 * time.Millisecond)
 		say("HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\n\r\nden")(n, conn)
@@ -77,9 +74,6 @@ var (
 	testTime    = regexp.MustCompile(`time=\S+ |level=INFO msg="(shutting down|all connections).*\n|Date: .* GMT`)
 )
 
-// TestLoopSetupMatchesGeneralPath sets up tunnels in an event loop and in a
-// goroutine. The client sees the same bytes, the log has the same lines and the
-// server gets the same requests.
 func TestLoopSetupMatchesGeneralPath(t *testing.T) {
 	var logged lockedBuffer
 	before := slog.Default()
@@ -88,7 +82,7 @@ func TestLoopSetupMatchesGeneralPath(t *testing.T) {
 	for _, script := range setupScripts {
 		t.Run(script.name, func(t *testing.T) {
 			var seen [2]string
-			for i, field := range []string{"", "Connection: x-general\r\n"} { // the second is not for a loop
+			for i, field := range []string{"", "Connection: x-general\r\n"} {
 				logged.reset()
 				got := runSetupScript(t, script, field)
 				got += "log: " + logged.String()
@@ -103,7 +97,7 @@ func TestLoopSetupMatchesGeneralPath(t *testing.T) {
 
 func runSetupScript(t *testing.T, script setupScript, field string) string {
 	t.Helper()
-	var requests [4]lockedBuffer // what each connection brought, with the lines of the request in order
+	var requests [4]lockedBuffer
 	var connections atomic.Int32
 	upstream := startRawTCPServer(t, func(conn net.Conn) {
 		n := int(connections.Add(1)) - 1
@@ -160,14 +154,13 @@ func runSetupScript(t *testing.T, script setupScript, field string) string {
 		_, _ = io.WriteString(client, " and more")
 	}
 	_ = closeWrite(client)
-	// The server sees the end only after its answer. So let it finish first.
 	rest, err := io.ReadAll(r)
 	got += string(rest)
 	if err != nil {
 		got += err.Error()
 	}
 	_ = client.Close()
-	shutdown() // waits for the log line
+	shutdown()
 	waitServe(t, served, rawIOTimeout)
 	_ = upstream.ln.Close()
 	upstream.wg.Wait()
@@ -178,12 +171,10 @@ func runSetupScript(t *testing.T, script setupScript, field string) string {
 	return got
 }
 
-// openSetups starts n set-ups that wait for the upstream proxy's answer. The
-// answer follows, or the connection closes, when release does.
 func openSetups(t *testing.T, cfg Config, n int, reached <-chan struct{}) (clients []net.Conn, shutdown func(), served <-chan struct{}) {
 	t.Helper()
 	addr, shutdown, served := startServeForTest(t, cfg, 100*time.Millisecond)
-	t.Cleanup(func() { shutdown(); waitServe(t, served, rawIOTimeout) }) // no late log lines
+	t.Cleanup(func() { shutdown(); waitServe(t, served, rawIOTimeout) })
 	for range n {
 		client := dialRawClient(t, addr)
 		if _, err := io.WriteString(client, "CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n"); err != nil {
@@ -201,8 +192,6 @@ func openSetups(t *testing.T, cfg Config, n int, reached <-chan struct{}) (clien
 	return clients, shutdown, served
 }
 
-// silentProxy reads requests and never answers. It reports each request and each
-// end of a connection.
 func silentProxy(t *testing.T) (addr string, reached, ended chan struct{}) {
 	t.Helper()
 	reached, ended = make(chan struct{}, 100), make(chan struct{}, 100)
@@ -217,24 +206,20 @@ func silentProxy(t *testing.T) (addr string, reached, ended chan struct{}) {
 	return upstream.Addr(), reached, ended
 }
 
-// TestLoopSetupHasNoGoroutine holds the reason for the set-up in the loop.
 func TestLoopSetupHasNoGoroutine(t *testing.T) {
 	const setups = 60
 	addr, reached, ended := silentProxy(t)
 	before := runtime.NumGoroutine()
 	clients, _, _ := openSetups(t, defaultTestConfig(addr, &stubTokenProvider{token: "tok"}), setups, reached)
-	// The server of the test has one for each connection.
 	if extra := runtime.NumGoroutine() - before - setups; extra > setups/2 {
 		t.Errorf("%d set-ups have %d goroutines", setups, extra)
 	}
-	// A client that goes away ends its set-up at once.
 	resetConn(clients[0])
 	select {
 	case <-ended:
 	case <-time.After(rawIOTimeout):
 		t.Error("the upstream connection stays open after the client has gone")
 	}
-	// The end of the sending is not the end of the client.
 	_ = closeWrite(clients[1])
 	select {
 	case <-ended:
@@ -243,8 +228,6 @@ func TestLoopSetupHasNoGoroutine(t *testing.T) {
 	}
 }
 
-// TestLoopSetupEndsAtShutdown demands that Serve does not wait for a set-up
-// longer than the time for a shutdown, and that nothing stays open.
 func TestLoopSetupEndsAtShutdown(t *testing.T) {
 	addr, reached, ended := silentProxy(t)
 	clients, shutdown, served := openSetups(t, defaultTestConfig(addr, &stubTokenProvider{token: "tok"}), 3, reached)
@@ -262,7 +245,6 @@ func TestLoopSetupEndsAtShutdown(t *testing.T) {
 	}
 }
 
-// TestLoopSetupDialEnds has an upstream proxy that never completes a connection.
 func TestLoopSetupDialEnds(t *testing.T) {
 	addr := fullListener(t)
 	cfg := defaultTestConfig(addr, &stubTokenProvider{token: "tok"})
@@ -285,8 +267,6 @@ func TestLoopSetupDialEnds(t *testing.T) {
 	}
 }
 
-// TestLoopSetupSharesClock gives two set-ups in one loop different limits. The
-// later limit must not hide the earlier one.
 func TestLoopSetupSharesClock(t *testing.T) {
 	addr, reached, _ := silentProxy(t)
 	long := defaultTestConfig(addr, &stubTokenProvider{token: "tok"})

@@ -8,7 +8,6 @@ import (
 	"testing"
 )
 
-// A constructor that fails leaves nothing behind: no file and no KDC.
 func TestFailedConstructorsCleanUp(t *testing.T) {
 	if _, err := exec.LookPath("krb5kdc"); err != nil {
 		t.Skip("there is no krb5kdc")
