@@ -57,6 +57,24 @@ If one fails, the thread reports what is missing, and the user decides.
 The C of the port is counted in lines and named in the report, as for Blood's Kerberos layer. The rule for it: C may wrap a
 system or library call, and may not hold protocol logic. Otherwise the race would measure C.
 
+## Races with four languages (proposal)
+
+- **Final race:** each language with its baseline and its final version, so 8 programs. 32 blocks in two sessions of 16,
+  overnight.
+- **Acceptance races:** 16 blocks once four languages race. Until then 12 stays. A filter race within one language does
+  not change.
+
+| Programs | Blocks until every order ran on both CPU masks |
+| ---: | ---: |
+| 4 | 8 |
+| 6 | 12 |
+| 8 | 16 |
+
+A race that stops in the middle of such a cycle favours a place in the order. The other reason is Holm's correction. The
+final race names 10 pairs (each language against its baseline, and the four final versions against each other). With 18
+metrics that makes 180 comparisons. If one side wins every block, the corrected p-value of a comparison is 0.088 at best
+with 12 blocks, and 0.0055 with 16. So 12 blocks could never show a win.
+
 ## Order
 
 1. Round five closes: acceptance race, merge, results.
