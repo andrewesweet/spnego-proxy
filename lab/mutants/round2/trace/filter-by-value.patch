@@ -1,6 +1,5 @@
---- a/internal/proxy/headers.go
-+++ b/internal/proxy/headers.go
-@@ -246 +246,2 @@
--		skipping = traceSensitiveName(name)
-+		skipping = traceSensitiveName(text)
-+		_ = name
+--- a/internal/proxy/head_reader.go
++++ b/internal/proxy/head_reader.go
+@@ -436,1 +436,1 @@
+-			name, _, _ := bytes.Cut(content, []byte(":"))
++			name := content

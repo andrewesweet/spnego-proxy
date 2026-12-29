@@ -1,4 +1,4 @@
 --- a/internal/proxy/forward.go
 +++ b/internal/proxy/forward.go
-@@ -309 +308,0 @@
--		s.tunnelViaUpstream(req)
+@@ -267,1 +266,0 @@
+-		s.connect(req, false, nil, nil)

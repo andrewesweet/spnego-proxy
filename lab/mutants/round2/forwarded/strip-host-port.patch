@@ -1,6 +1,6 @@
 --- a/internal/proxy/headers.go
 +++ b/internal/proxy/headers.go
-@@ -66 +66,2 @@
+@@ -51,1 +51,2 @@
 -		req.Header.Set(headerXForwardedHost, req.Host)
 +		host, _, _ := strings.Cut(req.Host, ":")
 +		req.Header.Set(headerXForwardedHost, host)

@@ -12,7 +12,7 @@ and the [v2.3.3 cases and results](AGREEMENTS.md).
 
 A native entry can list a reason under `not_applicable` for a port that
 lacks the feature. The runner reports NOT-APPLICABLE for that port.
-The only exemptions are Rust and Blood for the replaceable platform
+The only exemptions are Rust, Blood and Goose for the replaceable platform
 cache in FEAT-RULE-67. A missing test for an applicable rule still
 counts as missing coverage or a failed proof.
 

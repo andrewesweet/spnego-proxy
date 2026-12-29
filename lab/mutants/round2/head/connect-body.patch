@@ -1,0 +1,5 @@
+--- a/internal/proxy/forward.go
++++ b/internal/proxy/forward.go
+@@ -40,1 +40,1 @@
+-		if req.ContentLength != 0 || len(req.TransferEncoding) > 0 {
++		if false {

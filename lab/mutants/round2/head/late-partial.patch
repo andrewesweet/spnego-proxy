@@ -1,0 +1,5 @@
+--- a/internal/proxy/forward.go
++++ b/internal/proxy/forward.go
+@@ -286,1 +286,1 @@
+-		deadline = start.Add(s.cfg.ReadTimeout)
++		deadline = start.Add(s.cfg.ReadTimeout + 1500*time.Millisecond)

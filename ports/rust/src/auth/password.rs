@@ -17,6 +17,7 @@ use crate::log;
 const ATTEMPT: Duration = Duration::from_secs(30);
 // Leave time for a TGS exchange; an open breaker must answer promptly
 // (BREAKER-1 and 4).
+const POLL_EVERY: Duration = Duration::from_millis(10);
 const FILE_WAIT: Duration = Duration::from_millis(500);
 const RECHECK: Duration = Duration::from_mins(5);
 /// The largest password file, line end included.
@@ -95,7 +96,7 @@ fn read_file(path: &Path, deadline: Option<Instant>) -> Result<(Password, bool),
         let Some(left) = deadline.and_then(|end| end.checked_duration_since(Instant::now())) else {
             return Err("password file timed out".into());
         };
-        std::thread::sleep(left.min(Duration::from_millis(10)));
+        std::thread::sleep(left.min(POLL_EVERY));
     }
     // A password cut short would be a wrong one, which counts towards a lockout.
     if password.len() > MAX_PASSWORD {
@@ -165,7 +166,7 @@ impl FileReader {
     fn receive(&mut self, deadline: Instant, stop: &CancellationToken) -> Option<Password> {
         while !stop.is_cancelled() {
             let left = deadline.checked_duration_since(Instant::now())?;
-            match self.reply.recv_timeout(left.min(Duration::from_millis(10))) {
+            match self.reply.recv_timeout(left.min(POLL_EVERY)) {
                 Ok(value) => {
                     self.pending = false;
                     return value.filter(|_| Instant::now() < deadline && !stop.is_cancelled());

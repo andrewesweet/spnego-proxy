@@ -21,6 +21,7 @@ use crate::receive::count_left;
 use crate::rest::Lot;
 use crate::session::{Config, refuse_full, serve};
 
+const SLOT_WAIT: Duration = Duration::from_secs(3);
 const RETRY_MIN: Duration = Duration::from_millis(5);
 const RETRY_MAX: Duration = Duration::from_secs(1);
 
@@ -267,7 +268,7 @@ async fn wait(
         biased;
         () = shutdown.cancelled() => None,
         slot = slots.acquire_owned() => slot.ok(),
-        () = tokio::time::sleep(Duration::from_secs(3)) => None,
+        () = tokio::time::sleep(SLOT_WAIT) => None,
     }
 }
 

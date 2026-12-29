@@ -18,46 +18,53 @@ round, two to six rounds. The final report says how many rounds each language ha
 installs that same file on every host after a checksum, and tests it. The test builds and runs a program with C of its
 own and 30 samples of Goose. It needs nothing that the hosts lack: clang 20, cmake and ninja are there for Blood.
 
-| Host | Used for | Goose v2026.7 |
+| Host | Used for | Goose, commit `939062aa` |
 | --- | --- | --- |
 | VPS | the language thread, builds and checks | installed, 30 samples pass |
 | Bravo | the lab thread, U7 material | installed, 30 samples pass |
 | Laptop, WSL | races and the U7 containers | installed, 30 samples pass |
 
-- **Built from source, not downloaded.** The tag v2026.7 has no binaries, because its two macOS builds failed. Its Linux
-  build and tests passed. The last release with binaries is v2026.6.
-- **One file for all hosts.** All three run Ubuntu 24.04 with glibc 2.39. v2026.7 is commit
-  `6a4acbf24437950c4b6351f7839840149f2415c6`, and the file has the SHA-256
-  `e306db1c884e84b7f7a5d02810bd6381845648411526835bcdb3578276309eb3`. The tag is not signed, so the commit is the pin.
+- **Pinned to commit `939062aadc8cc6665e9947b2eaf7f3f89cd00f36`** (28 December 2026), 142 commits after the tag v2026.7.
+  The project has added 111 test programs since that tag. With the tag, 31 of them print something wrong or crash. With
+  the commit, 16 do, and the project marks those as known. One defect of the tag would have hit the port directly: a
+  coroutine that keeps a local array over a `yield` read a wrong value.
+- **What speaks against the commit:** its checks on Linux, macOS and Windows pass, but the job with the address and
+  undefined-behaviour sanitizers fails. The port avoids the
+  [patterns that are still wrong](../../../spikes/goose/README.md#compiler).
+- **The version is frozen now**, like those of the others.
+- **One file for all hosts, built from source.** All three run Ubuntu 24.04 with glibc 2.39. The file has the SHA-256
+  `7ab4695e19faf9c9b75950e024b9bbb67823bfc2c67e7bc7f53546d3526d1cf5`.
 - **No other place is touched.** Each version has its folder in `~/.local/share/goose-toolchain/`. The lab calls it by
-  its full path. So a second version can be installed beside it, and going back is a change of one line.
-- **The version is chosen on the day the thread starts**: the newest tag whose Linux checks pass. `abortfree fn`, which has
-  the compiler prove that a function cannot stop the process, came a week after v2026.7. If no tag has it by then, the
-  thread may ask for a pinned commit instead. After that the version is frozen, like those of the others.
+  its full path. v2026.7 stays beside it.
 - **C is compiled by clang 20**, as for Blood, with `--cc /usr/bin/clang-20`. The default would be gcc.
 - `lab/toolchains.json` and `lab/contestants/goose.json` get their entries with the first commit of the port. Until then
   `lab check` must not ask for Goose.
 - The U7 containers have no network. They get the folder mounted read-only, with `GOOSE_HOME` in the container.
 
-## Before the port: can it work at all?
+## Can it work at all?
 
-One day of agent time at most, on the VPS, in `spikes/goose`. It is a go only if all of these hold:
+Yes. [`spikes/goose`](../../../spikes/goose/README.md) answers it with programs, measured on the VPS:
 
-1. A coroutine event loop on epoll serves 1,000 tunnels at once through C functions of our own.
-2. A Kerberos login and a token from MIT Kerberos work from Goose.
-3. A failed run-time check does not take down the other connections. Goose ends the process at such a check. A worker can
-   be contained, but its sockets stay open, so the C side must close them.
-4. The address space is enough: each data stack reserves 2 GB.
-5. Bytes of a tunnel move without a copy into Goose (`splice` from C), or the loss is measured.
+| Condition | Result |
+| --- | --- |
+| An event loop on epoll serves 1,000 tunnels | 4,096 tunnels in one thread, 6.8 MB of memory |
+| Kerberos login and token | login 7 ms, 26 µs for each token |
+| A failed run-time check spares the other connections | a new worker takes over the sockets, 4.8 ms at worst |
+| Address space | 4.3 GB for 8 workers with stacks of 16 MB, 381 GB with the usual 2 GB |
+| Tunnel bytes stay in the kernel | 0.13 s of CPU for each GiB with `splice`, 0.29 s with a copy |
+| TLS to an upstream | 200 sessions that verify the name |
 
-If one fails, the thread reports what is missing, and the user decides.
+Two things follow for the port:
+
+- It is built with `--stack-reserve 16M`.
+- An overflow of a stack, a call of `exit()` or a bad pointer in a library still ends the whole process. The defect hunt
+  counts that as what it is, a crash.
 
 ## What will be compared
 
-The rule for all ports holds here too: [own code in the own language](optimise.md#own-code-in-the-own-language). Goose has
-no sockets in its standard library, so the go/no-go test lists each C function that the port cannot do without, and the
-operator decides on that list. C may wrap a system or library call, and may not hold protocol logic. The report gives its
-lines.
+The rule for all ports holds here too: [own code in the own language](optimise.md#own-code-in-the-own-language). The
+test found no C function that the port needs, so there is no exception to decide. Goose binds the libraries by name and
+checks no header, so a test compares its structures with the C headers.
 
 ## Races with four languages (proposal)
 
@@ -81,7 +88,7 @@ with 12 blocks, and 0.0055 with 16. So 12 blocks could never show a win.
 
 1. Round five closes: acceptance race, merge, results.
 2. The version is pinned and installed on the three hosts.
-3. The test above, then the thread for Goose.
+3. The test above. Steps 1 to 3 are done.
 4. Baseline against the contract: all wire demands, native checks and traces.
 5. Private round, then the shared ideas, then the second round.
 6. Final race with four languages, then U7.

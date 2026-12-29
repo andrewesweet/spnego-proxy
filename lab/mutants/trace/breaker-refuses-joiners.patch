@@ -1,14 +1,9 @@
 # BREAKER-1: a request that comes during an attempt is refused instead of waiting for it
---- a/internal/proxy/circuit_breaker.go
-+++ b/internal/proxy/circuit_breaker.go
-@@ -81,7 +81,9 @@
- // the attempt, allowing callers to distinguish circuit breaker rejections
- // from other token acquisition failures using errors.As.
- func (p *CircuitBreakerTokenProvider) GetToken() (string, error) {
--	p.mu.Lock()
-+	if !p.mu.TryLock() {
-+		return "", &CircuitBreakerError{authError{msg: "busy", cause: gobreaker.ErrTooManyRequests}}
+--- a/internal/proxy/ticket_guard.go
++++ b/internal/proxy/ticket_guard.go
+@@ -212,1 +212,4 @@
+-	a := p.startAttempt(now, old != nil)
++	if p.flight != nil {
++		return tokenGrant{}, p.refusal(now, false, nil)
 +	}
- 	defer p.mu.Unlock()
- 	token, err := p.cb.Execute(func() (string, error) {
- 		return p.inner.GetToken()
++	a := p.startAttempt(now, old != nil)

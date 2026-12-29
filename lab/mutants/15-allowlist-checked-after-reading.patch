@@ -1,36 +1,10 @@
 # expected: FEAT-ALLOWLIST-2
---- a/internal/proxy/forward.go
-+++ b/internal/proxy/forward.go
-@@ -180,16 +180,6 @@ func handleClientCtx(ctx context.Context, conn net.Conn, cfg Config) {
- 	}
- 	clientAddr := conn.RemoteAddr().String()
- 
--	// Check IP allowlist before processing anything.
--	if len(cfg.AllowedIPs) > 0 {
--		clientHost := extractHost(clientAddr)
--		if !ipAllowed(net.ParseIP(clientHost), cfg.AllowedIPs) {
--			slog.Warn("client IP not in allowlist", "client_addr", clientAddr)
--			writeHTTPError(conn, nil, errClientDenied)
--			return
--		}
--	}
--
- 	slog.Debug("new client", "client_addr", clientAddr)
- 	defer slog.Debug("stop processing request", "client_addr", clientAddr)
- 
-@@ -241,6 +231,15 @@ func (s *ClientSession) run() {
- 			}
- 		}
- 
-+		if len(s.cfg.AllowedIPs) > 0 {
-+			clientHost := extractHost(s.clientAddr)
-+			if !ipAllowed(net.ParseIP(clientHost), s.cfg.AllowedIPs) {
-+				slog.Warn("client IP not in allowlist", "client_addr", s.clientAddr)
-+				writeHTTPError(s.conn, req, errClientDenied)
-+				return
-+			}
+--- a/internal/proxy/server.go
++++ b/internal/proxy/server.go
+@@ -193,1 +193,5 @@
+-		writeHTTPError(conn, nil, errClientDenied)
++		if _, err := newHeadReader(conn).readRequest(); err != nil {
++			writeHTTPError(conn, nil, errHTTPRequestError)
++		} else {
++			writeHTTPError(conn, nil, errClientDenied)
 +		}
-+
- 		proceed, pe := s.validateRequest(req)
- 		if !proceed {
- 			if pe != nil {

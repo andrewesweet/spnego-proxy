@@ -1,0 +1,10 @@
+--- a/internal/proxy/forward.go
++++ b/internal/proxy/forward.go
+@@ -346,1 +346,6 @@
+-func (s *ClientSession) rejectUnreadable(err error) {
++func (s *ClientSession) rejectUnreadable(err error) {
++	if s.reqReader.method == http.MethodConnect {
++		if c, err := net.Dial("tcp", s.cfg.Upstream); err == nil {
++			_ = c.Close()
++		}
++	}

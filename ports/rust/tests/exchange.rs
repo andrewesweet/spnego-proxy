@@ -530,3 +530,31 @@ async fn a_request_without_a_body_goes_out_at_once_or_in_parts() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_body_that_nobody_asked_for_is_not_waited_for() {
+    let ((_client, near), (mut far, server)) = (duplex(4096), duplex(4096));
+    far.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(LIMIT, post(1, true, near, server)).await;
+    let result = result.expect("the answer is complete");
+    assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_that_the_server_asked_for_goes_out_behind_a_complete_answer() {
+    let ((mut client, near), (mut far, server)) = (duplex(4096), duplex(4096));
+    let peers = async {
+        far.write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        sleep(LIMIT / 2).await;
+        client.write_all(b"xx").await.unwrap();
+        let mut request = vec![0; REQUEST + 2];
+        far.read_exact(&mut request).await.unwrap();
+        assert!(request.ends_with(b"xx"));
+    };
+    let (result, ()) = tokio::join!(post(2, true, near, server), peers);
+    assert!(matches!(result, Ok(Done::Closing)), "{result:?}");
+}

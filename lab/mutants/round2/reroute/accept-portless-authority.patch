@@ -1,11 +1,8 @@
 --- a/internal/proxy/config.go
 +++ b/internal/proxy/config.go
-@@ -154 +154,7 @@
--	if err != nil || host == "" || strings.ContainsAny(host, "@/?#") {
-+	if err != nil {
-+		if target != "" {
-+			return "443", true
-+		}
-+		return "", false
+@@ -135,1 +135,4 @@
+-	host, port, err := net.SplitHostPort(target)
++	host, port, err := net.SplitHostPort(target)
++	if err != nil && target != "" {
++		return "443", true
 +	}
-+	if host == "" || strings.ContainsAny(host, "@/?#") {

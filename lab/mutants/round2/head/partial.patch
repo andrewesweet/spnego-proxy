@@ -1,0 +1,5 @@
+--- a/internal/proxy/head_reader.go
++++ b/internal/proxy/head_reader.go
+@@ -94,1 +94,1 @@
+-		return http.StatusRequestTimeout
++		return 0

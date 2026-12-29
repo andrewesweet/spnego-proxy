@@ -1,0 +1,4 @@
+--- a/internal/proxy/errors_proxy.go
++++ b/internal/proxy/errors_proxy.go
+@@ -332,1 +331,0 @@
+-		target.message = strings.ReplaceAll(target.message, "upstream proxy", "target")

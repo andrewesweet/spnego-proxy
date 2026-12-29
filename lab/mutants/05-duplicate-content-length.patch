@@ -1,20 +1,11 @@
 # expected: STD-E5
 --- a/internal/proxy/head_reader.go
 +++ b/internal/proxy/head_reader.go
-@@ -131,6 +131,16 @@ func (r *headReader) prepareHead(response bool) (removed removedFields, err erro
- 			removed.host = append(removed.host, string(bytes.TrimSpace(value)))
- 		}
- 	}
-+	if !response && len(removed.contentLength) > 1 {
-+		var kept []byte
-+		for _, line := range bytes.SplitAfter(head, []byte("\n")) {
-+			if bytes.HasPrefix(bytes.ToLower(line), []byte("content-length:")) {
-+				continue
-+			}
-+			kept = append(kept, line...)
-+		}
-+		head = kept
+@@ -255,1 +255,6 @@
+-	fields := collectRemovedFields(head)
++	fields := collectRemovedFields(head)
++	if len(fields.contentLength) > 1 {
++		head = bytes.Join(slices.DeleteFunc(bytes.SplitAfter(head, []byte("\n")), func(line []byte) bool {
++			return bytes.HasPrefix(bytes.ToLower(line), []byte("content-length:"))
++		}), nil)
 +	}
- 	r.unread(head)
- 	if errors.Is(err, io.EOF) && len(head) > 0 {
- 		err = io.ErrUnexpectedEOF
