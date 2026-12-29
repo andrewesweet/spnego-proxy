@@ -1623,7 +1623,8 @@ second one the test has a clock that jumps to the deadline once the last byte is
 
 ### Conventions that became types
 
-From group 3, everything off the hot path. Each has a commit of its own.
+From group 3. Each has a commit of its own. The last two rows and `Timeout` are on the hot path,
+the others are not.
 
 | Rule | Type | What does not compile any more |
 | --- | --- | --- |
@@ -1633,6 +1634,9 @@ From group 3, everything off the hot path. Each has a commit of its own.
 | A late password answers no other request | Each request brings the channel for its answer | A look at an answer that belongs to an older request. The flag `pending` is gone |
 | A report gets no answer | `TokenAsk` is `First`, `Retry` or `Report`, and the last one names no session | An answer to a report, a retry without the token that was refused |
 | The last looks at a limit come in one order | `Lane.at_limit` returns `NotYet`, `Again` or `Over` | Nothing, but the order now stands in one function without side exits |
+| A timeout of zero sets no limit | `Timeout` in the configuration, and `after` gives the moment or `NEVER` | A plain number as a configured limit, a limit added to a moment without the look at zero |
+| A cut tunnel looks again after 10 ms | The phase `Cut` carries `check_at` | A look at `check_at` in another phase |
+| An answer is judged while its request is still there | `verdict` gets the head and what counts of the request, changes nothing and returns a `Verdict` | An act before the whole decision. A table of 22 heads tests it |
 
 A linear value spreads to whatever holds it. So a loop, a letter and the list of attempts are
 now linear too, and each needed an end that says what becomes of the values in it. `forget`
@@ -1641,6 +1645,15 @@ is that end where the hub itself is over.
 One thing changed at run time. While a read of the password file hangs, the first request
 after it waits its 250 ms and the later ones fail at once. Before, that first one failed at
 once too.
+
+Two rows of the plan stay as they are:
+
+- **The phase that carries its `Work`.** A tunnel that is open has no `Work`, and a look at it
+  there would stop the process. The type would put a `match` at 146 places, most of them on the
+  hot path. The random test of round six does 20,000 sessions in all phases and finds such a
+  look, so the test holds this rule.
+- **The time of the round and the time of the clock.** `is_late` asks the clock by itself, so
+  nobody can give it the older time any more.
 
 `Lane.accept` keeps its second look at the counters. The model holds without it, but it is
 one line and no type replaces it.
