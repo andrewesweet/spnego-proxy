@@ -365,7 +365,7 @@ func (r *loopRelay) finish() bool {
 	}
 	head := (*r.fast.out)[:r.headLen]
 	if e, ok := r.serverErr.(*net.OpError); ok && e.Op == "write" { //nolint:errorlint // made by opError
-		req := parseSentHeadInPlace(head)
+		req := parseSentHead(head)
 		req.Body = http.NoBody
 		s.rejectUnsent(req, e)
 		return s.retryClient
