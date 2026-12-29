@@ -43,8 +43,49 @@ func TestTunnelResetConsumedBeforeEOF(t *testing.T) {
 	}
 }
 
+func TestResetOfTheDestinationIsTheReason(t *testing.T) {
+	_, client := newTunnelTestTCPPair(t)
+	peer, server := newTunnelTestTCPPair(t)
+	resetConn(peer)
+	_ = server.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := server.Read(make([]byte, 1)); !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("reset: %v", err)
+	}
+	tunnel := newTunnel(client, server, nil, nil, time.Second)
+	tunnel.ended(halfResult{0, errTunnelIdle})
+	if tunnel.reason != "remote_aborted" {
+		t.Errorf("end reason %q, want remote_aborted", tunnel.reason)
+	}
+}
+
 // An unanswered CONNECT ends quietly at D. A partial HTTP/1.0 refusal
 // has to reset instead, since EOF would complete the response.
+func TestDrainWaitsForThePeer(t *testing.T) {
+	_, client := newTunnelTestTCPPair(t)
+	peer, server := newTunnelTestTCPPair(t)
+	_ = server.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+	sent, err := server.Write(make([]byte, 1<<20))
+	if !isTimeoutError(err) {
+		t.Fatalf("the peer took %d bytes, %v", sent, err)
+	}
+	tunnel := newTunnel(client, server, nil, nil, time.Second)
+	tunnel.cut("client_aborted")
+	tunnel.finished[0] = true
+	tunnel.drain()
+	if tunnel.closed[1] {
+		t.Error("bytes on their way were dropped")
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	if n, err := io.CopyN(io.Discard, peer, int64(sent)); err != nil {
+		t.Errorf("%d of %d bytes arrived, %v", n, sent, err)
+	}
+	for end := time.Now().Add(lingerTimeout / 2); !tunnel.closed[1]; time.Sleep(time.Millisecond) {
+		if tunnel.drain(); time.Now().After(end) {
+			t.Fatal("the tunnel stays open after the last byte")
+		}
+	}
+}
+
 func TestTunnelShutdownBeforeCommit(t *testing.T) {
 	for _, partial := range []bool{false, true} {
 		t.Run(map[bool]string{false: "waiting", true: "partial"}[partial], func(t *testing.T) {

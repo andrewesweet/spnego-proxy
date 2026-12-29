@@ -69,6 +69,44 @@ func TestBlockedPasswordRefresh(t *testing.T) {
 	}
 }
 
+func TestNoWarningAfterAChangeDuringTheRead(t *testing.T) {
+	for name, change := range map[string]func(p *Gokrb5TokenProvider){
+		"close": func(p *Gokrb5TokenProvider) { _ = p.Close() },
+		"login": func(p *Gokrb5TokenProvider) {
+			p.mu.Lock()
+			p.passwordRejected = false
+			p.mu.Unlock()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureSlog(t)
+			file := t.TempDir() + "/password"
+			pipe := holdPasswordRead(t, file)
+			p := &Gokrb5TokenProvider{passwordFile: file, passwordRejected: true}
+			p.rejectedFingerprint = p.passwordFingerprint([]byte("rejected"))
+			ticks, stop, ended := make(chan time.Time), make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(ended)
+				p.repeatPasswordRejectionWarnings(&time.Ticker{C: ticks}, stop)
+			}()
+			ticks <- time.Now()
+			for reading := false; !reading; time.Sleep(time.Millisecond) {
+				p.mu.Lock()
+				reading = p.fileDone != nil
+				p.mu.Unlock()
+			}
+			change(p)
+			_, _ = pipe.WriteString("rejected")
+			_ = pipe.Close()
+			close(stop)
+			<-ended
+			if got := logs.String(); got != "" {
+				t.Errorf("logged %s", got)
+			}
+		})
+	}
+}
+
 func TestPasswordReadSharesAttemptDeadline(t *testing.T) {
 	file := t.TempDir() + "/password"
 	holdPasswordRead(t, file)

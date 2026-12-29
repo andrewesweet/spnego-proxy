@@ -63,6 +63,19 @@ func TestCutIsKnownBeforeItsDeadline(t *testing.T) {
 	}
 }
 
+func TestEndOfTLS12IsKnownBeforeItsDeadline(t *testing.T) {
+	_, conn, peer, _ := newTunnelTestConnections(t, "tls12")
+	tun := newTunnel(conn, peer, nil, nil, time.Minute)
+	tun.force = t.Context()
+	known := false
+	tun.halves[1].dst = deadlineHook{conn, func() { known = tun.clock.stopped.Load() }}
+	tun.ended(halfResult{1, nil})
+	if tun.reason != "completed" || !known {
+		t.Errorf("the tunnel ended with %q, and a read notices it: %t", tun.reason, known)
+	}
+	waitForDone(t, tun.tlsReply)
+}
+
 func TestAbortedReadIsKnownBeforeItsDeadline(t *testing.T) {
 	near, _ := pipeConn(t)
 	known := false
@@ -154,4 +167,32 @@ func TestServeWaitsForAClientOfTheLastMoment(t *testing.T) {
 		t.Errorf("the client is still open: %v", err)
 	}
 	_ = far.Close()
+}
+
+func TestFailedWriteCountsForTheDestination(t *testing.T) {
+	near, far := pipeConn(t)
+	tun := newTunnel(near, far, nil, nil, time.Minute)
+	tun.halves[0].destinationFailed = true
+	tun.ended(halfResult{0, io.ErrClosedPipe})
+	if tun.reason != "remote_aborted" {
+		t.Errorf("the tunnel ended with %q", tun.reason)
+	}
+}
+
+func TestLocalAnswerEndsTheKeptConnection(t *testing.T) {
+	client, near := pipeConn(t)
+	peer, kept := pipeConn(t)
+	go func() { _, _ = io.Copy(io.Discard, client) }()
+	s := newClientSession(t.Context(), near, defaultTestConfig("127.0.0.1:1", &stubTokenProvider{token: "tok"}))
+	s.proxyConn = newResponseConn(kept, time.Minute)
+	s.upstreamReader = newHeadReader(s.proxyConn)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://a.example/", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.reject(req, errHTTPRequestError)
+	if s.proxyConn != nil || s.upstreamReader != nil {
+		t.Error("a later request can use the connection")
+	}
+	expectInTime(t, "the read of the peer", func() error { _, err := peer.Read(make([]byte, 1)); return err }, io.EOF)
 }

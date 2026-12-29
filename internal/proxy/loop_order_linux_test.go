@@ -64,7 +64,7 @@ func (h *heldLoop) send(t *testing.T, text string) {
 	if _, err := io.WriteString(h.client, text); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(5 * time.Millisecond)
+	waitUnread(t, h.t.halves[0].src.(*loopSocket), len(text))
 }
 
 func (h *heldLoop) waitForForced(t *testing.T, n int) {
