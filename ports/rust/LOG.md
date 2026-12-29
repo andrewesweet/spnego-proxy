@@ -1129,6 +1129,9 @@ S2 and S3 with 14 blocks.
 
 So the uploads and the table stay, and the timer goes.
 
+In the acceptance race of 12 blocks S3 upload CPU was 0.929 [0.916, 0.952], 97.6 to 91.2 ms for each GiB. Two p99 figures
+had wide intervals after 24 blocks: S1 on one core 1.068 [0.922, 1.477], and S2 on two cores 0.944 [0.616, 1.589].
+
 ### What the review found
 
 A review of the round's code found five faults, all in how the table and a started tunnel work together. Each one has a
@@ -1166,6 +1169,9 @@ much is left (`TCP_INQ`), and tokio is only asked to wait if that is nothing. Fo
 
 **Cost.** No further system call for a message, and about 100 ns for each read. In S2 a tunnel makes four short calls more: a
 `setsockopt` and an early `recv` for each socket. In S3 and S4 one short `ioctl` follows each splice that finds nothing.
+
+The lab saw more than that in 12 blocks: S2 CPU on two cores 1.047 [1.004, 1.073], 0.199 to 0.207 ms, and on one core
+1.027 [0.991, 1.061]. All other headline metrics stayed within 2.5 %. Round five looks for the cause.
 
 **What the counts caught.** The first version could read without an event and then had to splice, which waits for one. So
 it went back to copying after each short burst, and S4 copied 78 instead of 7 MiB in a run. Now a read without an
@@ -1210,3 +1216,41 @@ registration of our own with `EPOLLPRI` would need a second epoll or a second de
 | Tokens from fixed parts | had it | round two |
 | Fewer system calls for the start and end of a tunnel (Blood) | tried in round two | `setsockopt` from 11.9 to 4.0 gave 0.990 |
 | The last ACK leaves with the first data | had it | round three |
+
+## Round five, 29 December 2026
+
+The reference is `2b23a5e`, the program of round four with the repair of the urgent marks.
+
+### What can still be won, before any code
+
+A race of whole runs on the development machine varies by more than the effects of interest. So a driver now loads
+two programs on the same core in turns of 100 ms and reads the processor time of each. That gives about 1.5 %
+in 15 seconds.
+
+**S1max.** Two toys forward the bytes of a request and look at nothing. They mark the floor.
+
+| Program | CPU for each request, against the reference | User time |
+| --- | --- | --- |
+| Reference | 1.000, 10.6 to 10.9 us | 16 % |
+| Toy on epoll | 0.850 [0.829, 0.864] and 0.842 [0.826, 0.858] | 2 % |
+| Toy on tokio | 0.875 [0.852, 0.885] | 5 % |
+| Toy on io_uring, one `enter` for each batch | 0.855 [0.832, 0.880] | 0.4 % |
+
+- tokio costs 2 to 3 %. An event loop without it, as in Go, can win no more than that here.
+- io_uring wins nothing. The time is in the TCP stack, on both sides of the loopback. The kernel sends 4.0 segments
+  for each request with every program, so no separate ACK is left to save.
+- The rest of the gap, about 12 %, is this program's own 15,600 instructions for each request.
+
+**S8.** The first answer of a new process takes 8.7 ms here. 2.4 ms of that is one call that makes the key of the
+password: 4096 rounds of SHA-1 in plain C in `libk5crypto`. OpenSSL needs 1.4 ms for the same with the
+instructions of the processor. For the newer types with SHA-2 it is 31 and 39 ms against 7 and 14.
+
+**S2.** One core spends about 0.2 ms on a tunnel. The four short calls of the repair take less than 1 us together.
+
+| # | Idea | Metric | Why it can give 5 % |
+| --- | --- | --- | --- |
+| 1 | A short way for a plain request that differs from the one before only in its path | S1max, S1 CPU | the floor is at 0.85, and most of the instructions above it go |
+| 2 | The key of the password from the cryptography library that is here for TLS | S8 | 2.4 of 8.7 ms are one call |
+
+Nothing else has 5 % in it. S2, S3, S4 and S7 spend their time in the kernel, on calls that each tunnel or each
+block needs.
