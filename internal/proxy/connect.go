@@ -50,6 +50,10 @@ type tunnelClock struct {
 	origin  time.Time
 	stopped atomic.Bool  // stop reading at a cut, even if the reverse direction made progress
 	last    atomic.Int64 // Nanoseconds since origin of the latest observed transport progress
+
+	// arriving is the same for a TLS record that is not whole yet, or 0. It may
+	// carry bytes of the tunnel, and nobody can know before its end.
+	arriving atomic.Int64
 }
 
 // newTunnelClock returns a clock measuring idleness against timeout. A timeout
@@ -114,11 +118,20 @@ func (c *tunnelClock) quietFor() time.Duration {
 	return c.quietForSince(time.Since)
 }
 
+// latest returns when the last progress was, in nanoseconds since origin.
+func (c *tunnelClock) latest() int64 {
+	last := c.last.Load()
+	if arriving := c.arriving.Load(); arriving != 0 {
+		last = max(last, arriving)
+	}
+	return last
+}
+
 func (c *tunnelClock) quietForSince(since func(time.Time) time.Duration) time.Duration {
 	for {
-		last := c.last.Load()
+		last := c.latest()
 		elapsed := since(c.origin)
-		if c.last.Load() == last {
+		if c.latest() == last {
 			return elapsed - time.Duration(last)
 		}
 	}
@@ -169,6 +182,11 @@ func (h *tunnelHalf) idleCopy(clock *tunnelClock) (int64, error) {
 			return total, errTunnelIdle
 		}
 		_ = srcConn.SetReadDeadline(time.Now().Add(remaining))
+		// This deadline may have replaced the one that a cut set just now. The
+		// cut stops the clock first, so a second look finds out.
+		if clock.stopped.Load() {
+			return total, net.ErrClosed
+		}
 		n, readErr := src.Read(buf)
 		if n > 0 {
 			clock.touch()

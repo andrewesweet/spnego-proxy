@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -101,5 +102,32 @@ func TestFastPathDropsConnectionWithUnreadBytes(t *testing.T) {
 	}
 	if s.proxyConn != nil {
 		t.Error("kept the connection")
+	}
+}
+
+// resetOnce fails like a socket: it reports a reset once, and then the end of
+// the stream.
+type resetOnce struct{ reported bool }
+
+func (r *resetOnce) Read([]byte) (int, error) {
+	if r.reported {
+		return 0, io.EOF
+	}
+	r.reported = true
+	return 0, syscall.ECONNRESET
+}
+
+// The short way meets a reset first, so it must hand it on to the path that
+// logs it.
+func TestPeekHeadKeepsAReset(t *testing.T) {
+	r := newHeadReader(new(resetOnce))
+	if head := r.peekHead(); len(head) != 0 {
+		t.Fatalf("head %q", head)
+	}
+	req := &http.Request{Method: http.MethodGet}
+	for _, want := range []error{syscall.ECONNRESET, io.EOF} {
+		if _, err := r.readResponse(req); !errors.Is(err, want) { //nolint:bodyclose // there is no response
+			t.Errorf("got %v, want %v", err, want)
+		}
 	}
 }

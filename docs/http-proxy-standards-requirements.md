@@ -221,7 +221,7 @@ For a request other than CONNECT, the proxy refuses it at once with 502 and `Pro
 > — RFC 9112, §3.2.2
 
 **Level**: MUST NOT
-**Details**: The proxy must forward the path and query string exactly as received. Only an empty path may be replaced: with `/`, or for `OPTIONS` without a query with `*` towards an origin server. The upstream proxy receives an `OPTIONS` target without a path as the client sent it, because `/` would name one resource instead of the server (RFC 9110 §4.2.3, RFC 9112 §3.2.4).
+**Details**: The proxy must forward the path and query string exactly as received. Only an empty path may be replaced: with `/`, or for `OPTIONS` without a query with `*` towards an origin server. The upstream proxy receives an `OPTIONS` target without a path as the client sent it, because `/` would name one resource instead of the server (RFC 9110 §4.2.3, RFC 9112 §3.2.4). This also holds for octets that RFC 3986 does not allow there: a lone percent sign, other printable characters, octets above 0x7F and `#` pass unchanged. Control characters, DEL and spaces get 400.
 
 **Testing strategy**:
 

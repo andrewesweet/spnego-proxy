@@ -88,19 +88,34 @@ func (s *ClientSession) takeFastRequest(fr *fastRequest) bool {
 func (s *ClientSession) relayFast(fr fastRequest) bool {
 	defer relayBufferPool.Put(fr.out)
 	headLen := len(*fr.out)
-	if err := s.sendFastRequest(fr); err != nil {
+	rest, err := s.sendFastRequest(fr)
+	if err != nil {
 		req := parseSentRequest((*fr.out)[:headLen])
-		if int64(len(*fr.out)-headLen) == fr.bodyLen {
+		if rest == 0 {
 			req.Body = http.NoBody
 		}
 		s.rejectUnsent(req, err)
 		return false
 	}
+	var up *upload
+	var body *uploadBody
+	if rest > 0 {
+		body = new(uploadBody)
+		up = startUpload(s.conn, s.reqReader, s.proxyConn, false, func() error {
+			unread, err := s.sendFastBody(rest)
+			body.done = unread == 0
+			return err
+		})
+	}
 
 	r := s.upstreamReader
 	head := r.peekHead()
 	isHEAD := bytes.HasPrefix(*fr.out, []byte(http.MethodHead+" "))
-	if len(head) > 0 && !isHEAD {
+	// Only the general path relays an answer that beat the upload.
+	if up != nil && up.finished() && up.err == nil {
+		up = nil
+	}
+	if len(head) > 0 && !isHEAD && up == nil {
 		reply := relayBufferPool.Get().(*[]byte)
 		defer relayBufferPool.Put(reply)
 		if rewritten, bodyLen, ok := appendFastResponse((*reply)[:0], head, s.cfg.Pseudonym); ok {
@@ -110,7 +125,10 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 	}
 	req := parseSentRequest((*fr.out)[:headLen])
 	req.Body = http.NoBody
-	return s.relayReply(req)
+	if up != nil {
+		req.Body = body
+	}
+	return s.relayReply(req, up)
 }
 
 // peekHead waits for the next message and returns its head without taking it. It
@@ -119,7 +137,8 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 // already wrong.
 func (r *headReader) peekHead() []byte {
 	if _, err := r.Peek(1); err != nil {
-		return nil // the general path meets it again
+		r.src.err = err // for the general path: a socket reports a reset only once
+		return nil
 	}
 	buffered, _ := r.Peek(r.Reader.Buffered())
 	return buffered[:headEnd(buffered)]
@@ -132,19 +151,24 @@ func (s *ClientSession) openFastTunnel(fr fastRequest) {
 	s.connect(parseSentRequest(*fr.out), false, fr.out)
 }
 
-// sendFastRequest writes the head and the body to the upstream proxy.
-func (s *ClientSession) sendFastRequest(fr fastRequest) error {
+// sendFastRequest writes the head and what has arrived of the body to the
+// upstream proxy. It returns the length of the rest.
+func (s *ClientSession) sendFastRequest(fr fastRequest) (int64, error) {
 	out := *fr.out
 	part, _ := s.reqReader.Peek(int(min(fr.bodyLen, int64(s.reqReader.Reader.Buffered()))))
 	out = append(out, part...)
 	_, _ = s.reqReader.Discard(len(part))
 	*fr.out = out
-	if _, err := s.proxyConn.Write(out); err != nil {
-		return err
-	}
-	rest, err := spliceBody(s.proxyConn.Conn, s.conn, fr.bodyLen-int64(len(part)), 0)
+	_, err := s.proxyConn.Write(out)
+	return fr.bodyLen - int64(len(part)), err
+}
+
+// sendFastBody copies the last rest bytes of the body to the upstream proxy. It
+// returns how many of them it did not take from the client.
+func (s *ClientSession) sendFastBody(rest int64) (int64, error) {
+	rest, err := spliceBody(s.proxyConn.Conn, s.conn, rest, 0)
 	if err != nil {
-		return err
+		return rest, err
 	}
 	return copyExactly(s.proxyConn.Conn, s.reqReader, rest)
 }
@@ -167,7 +191,7 @@ func (s *ClientSession) sendFastResponse(out []byte, bodyLen int64) bool {
 		rest, err = spliceBody(s.conn, s.proxyConn.Conn, rest, s.cfg.ResponseTimeout)
 	}
 	if err == nil {
-		err = copyExactly(s.conn, s.upstreamReader, rest)
+		_, err = copyExactly(s.conn, s.upstreamReader, rest)
 	}
 	if err != nil {
 		logForwardError(err, s.proxyConn.RemoteAddr(), s.conn.RemoteAddr())
@@ -177,9 +201,9 @@ func (s *ClientSession) sendFastResponse(out []byte, bodyLen int64) bool {
 }
 
 // copyExactly copies n bytes. A shorter source is an error.
-func copyExactly(dst io.Writer, src io.Reader, n int64) error {
+func copyExactly(dst io.Writer, src io.Reader, n int64) (int64, error) {
 	if n <= 0 {
-		return nil
+		return 0, nil
 	}
 	buf := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(buf)
@@ -188,25 +212,30 @@ func copyExactly(dst io.Writer, src io.Reader, n int64) error {
 		if k > 0 {
 			n -= int64(k)
 			if _, werr := dst.Write((*buf)[:k]); werr != nil {
-				return werr
+				return n, werr
 			}
 		}
 		if err != nil && n > 0 {
 			if err == io.EOF {
 				err = io.ErrUnexpectedEOF
 			}
-			return err
+			return n, err
 		}
 	}
-	return nil
+	return 0, nil
 }
 
 // parseSentRequest returns the request whose rewritten head is given, for the
-// general path to finish or to report.
+// general path to finish or to report. It overwrites the path in head.
 func parseSentRequest(head []byte) *http.Request {
+	method, rest, _ := bytes.Cut(head, []byte(" "))
+	if string(method) != http.MethodConnect {
+		// The target may hold octets that net/http refuses. Nobody needs it here.
+		target, _, _ := bytes.Cut(rest, []byte(" "))
+		head = hideTargetPath(head, string(method), string(target))
+	}
 	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(head)))
 	if err != nil {
-		method, _, _ := bytes.Cut(head, []byte(" "))
 		return &http.Request{Method: string(method), Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{}}
 	}
 	return req

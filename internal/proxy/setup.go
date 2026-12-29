@@ -76,6 +76,7 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 		}
 		var peer net.Conn
 		target, path := s.cfg.Upstream, ""
+		setupFirst := endsFirst(ctx, s.cfg.DialTimeout)
 		if direct {
 			target, path = req.Host, "CONNECT"
 			dialer := setupDialer(ctx, NewTCPDialer(s.cfg.DialTimeout))
@@ -86,7 +87,7 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 		if err != nil {
 			if life.Err() == nil {
 				pe := dialError(err, target)
-				if deadlinePassed(ctx) && pe.statusCode == http.StatusGatewayTimeout {
+				if setupFirst && deadlinePassed(ctx) && pe.statusCode == http.StatusGatewayTimeout {
 					pe = setupTimeoutError(pe.errorType)
 				}
 				s.reportDialError(req, err, target, path, pe)
@@ -181,6 +182,13 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 		slog.Debug("upstream rejected CONNECT", "status", resp.StatusCode, "client_addr", s.clientAddr)
 		return
 	}
+}
+
+// endsFirst reports whether ctx has a deadline that comes no later than a limit
+// which starts now. A limit of 0 never ends.
+func endsFirst(ctx context.Context, limit time.Duration) bool {
+	deadline, ok := ctx.Deadline()
+	return ok && (limit <= 0 || time.Until(deadline) <= limit)
 }
 
 // deadlinePassed reports whether ctx has reached its deadline. A dial watches

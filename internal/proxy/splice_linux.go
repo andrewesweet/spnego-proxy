@@ -154,7 +154,7 @@ func splice(from, to, limit int) (int, error) {
 }
 
 // spliceBody moves up to n bytes of a message body between two sockets. It
-// returns the number of bytes still to be copied, which is not 0 if the
+// returns the number of bytes still to be taken, which is not 0 if the
 // connections cannot be spliced. timeout, if positive, limits each wait for the
 // source.
 func spliceBody(dst, src net.Conn, n int64, timeout time.Duration) (int64, error) {
@@ -193,7 +193,7 @@ func spliceBody(dst, src net.Conn, n int64, timeout time.Duration) (int64, error
 		for s.held > 0 {
 			given, err := s.give()
 			if err != nil {
-				return n, err
+				return n - int64(s.held), err
 			}
 			n -= int64(given)
 		}

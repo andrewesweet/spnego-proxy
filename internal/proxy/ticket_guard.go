@@ -3,15 +3,12 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
-	"github.com/jcmturner/gokrb5/v8/client"
 	"github.com/jcmturner/gokrb5/v8/messages"
-	"github.com/jcmturner/gokrb5/v8/spnego"
 )
 
 type tokenGrant struct {
@@ -70,50 +67,56 @@ type serviceTicket struct {
 
 func (p *Gokrb5TokenProvider) makeGrant(ticket *serviceTicket, waited bool) (_ tokenGrant, err error) {
 	defer recoverKDCReply(&err)
-	g := tokenGrant{generation: ticket.generation, waited: waited}
-	if ticket.mint != nil {
-		ticket.mint.last = p.lastAuth
-		token, err := ticket.mint.token(time.Now())
-		p.lastAuth = ticket.mint.last
-		g.token = token
-		return g, err
+	now := p.now()
+	token, err := ticket.mint.token(now, p.stamps.next(now.Unix()))
+	return tokenGrant{token: token, generation: ticket.generation, waited: waited}, err
+}
+
+const microsecondsPerSecond = 1_000_000
+
+// stampSequence chooses the microseconds of each authenticator. A service may
+// take a second one with the same second and microsecond for a replay (RFC 4120
+// §3.2.3). The second always follows the wall clock, or the service would
+// refuse the token for clock skew once a wrong clock is set right. So the
+// microseconds are a number and not the time. Between two backward steps of the
+// clock no second returns, so each second starts from the same number. After a
+// backward step a second may return, and numbers start above all that were used
+// before, until the clock has passed the last second that was used before. Each
+// backward step can thus use up as many of the million numbers as the busiest
+// second did. They repeat after many such steps under load, or after more than a
+// million tokens in one second.
+type stampSequence struct {
+	start   int   // random, to keep processes that share an account apart
+	second  int64 // of the last authenticator
+	latest  int64 // second up to which numbers below base may be in use
+	base    int   // first number for a second up to latest
+	number  int   // of the next authenticator in this second
+	highest int   // above all numbers used so far
+}
+
+func (s *stampSequence) next(second int64) int {
+	if second < s.second {
+		s.latest, s.base = max(s.latest, s.second), s.highest
 	}
-	cl := client.NewWithPassword(p.user, p.realm, "", p.cfg, p.settings...)
-	defer cl.Destroy()
-	init, err := spnego.NewNegTokenInitKRB5(cl, ticket.ticket, ticket.part.Key)
-	if err != nil {
-		return g, err
-	}
-	// The library chooses its own timestamp on the fallback path. Check
-	// our newly created token before publication. Only the library handles
-	// the authenticator format and its encryption.
-	var mech spnego.KRB5Token
-	if err := mech.Unmarshal(init.MechTokenBytes); err != nil {
-		return g, err
-	}
-	if err := mech.APReq.DecryptAuthenticator(ticket.part.Key); err != nil {
-		return g, err
-	}
-	auth := mech.APReq.Authenticator
-	stamp := auth.CTime.Truncate(time.Second).Add(time.Duration(auth.Cusec) * time.Microsecond)
-	if !stamp.After(p.lastAuth) {
-		stamp = p.lastAuth.Add(time.Microsecond)
-		auth.CTime = stamp.Truncate(time.Second)
-		auth.Cusec = stamp.Nanosecond() / 1000
-		mech.APReq, err = messages.NewAPReq(ticket.ticket, ticket.part.Key, auth)
-		if err != nil {
-			return g, err
-		}
-		init.MechTokenBytes, err = mech.Marshal()
-		if err != nil {
-			return g, err
+	if second != s.second {
+		s.second, s.number = second, 0
+		if second <= s.latest {
+			s.number = s.base
 		}
 	}
-	p.lastAuth = stamp
-	token := spnego.SPNEGOToken{Init: true, NegTokenInit: init}
-	b, err := token.Marshal()
-	g.token = base64.StdEncoding.EncodeToString(b)
-	return g, err
+	number := s.number
+	s.number++
+	s.highest = max(s.highest, s.number)
+	return (s.start + number) % microsecondsPerSecond
+}
+
+// now reads the system clock. Differences between two readings follow the
+// elapsed time even if somebody sets the clock in between.
+func (p *Gokrb5TokenProvider) now() time.Time {
+	if p.clock != nil {
+		return p.clock()
+	}
+	return time.Now()
 }
 
 type ticketAttempt struct {
@@ -183,7 +186,7 @@ func (p *Gokrb5TokenProvider) hasService(now time.Time) bool {
 func (p *Gokrb5TokenProvider) rejected(old tokenGrant) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	now := time.Now()
+	now := p.now()
 	if !p.closed && p.hasService(now) && old.generation == p.service.generation && !old.waited {
 		p.startAttempt(now, true)
 	}
@@ -195,7 +198,7 @@ func (p *Gokrb5TokenProvider) grant(ctx context.Context, old *tokenGrant) (token
 	if p.closed {
 		return tokenGrant{}, &CredentialError{authError{msg: "token provider is closed"}}
 	}
-	now := time.Now()
+	now := p.now()
 	refresh := p.hasService(now)
 	if refresh {
 		if old == nil {
@@ -226,7 +229,7 @@ func (p *Gokrb5TokenProvider) grant(ctx context.Context, old *tokenGrant) (token
 		return tokenGrant{}, errors.New("token provider is closed")
 	}
 	if a.refusal != nil {
-		if old != nil && p.hasService(time.Now()) {
+		if old != nil && p.hasService(p.now()) {
 			return p.makeGrant(p.service, true)
 		}
 		return tokenGrant{}, a.refusal
@@ -261,11 +264,15 @@ const passwordReadLimit = 5 * time.Second
 
 // A filesystem call may not be cancellable. Leave at most one outstanding
 // read per provider. A late result belongs only to its original attempt.
-func (p *Gokrb5TokenProvider) attemptPassword(ctx context.Context) []byte {
+//
+// The error says why there is no value. The read watches the deadline of ctx by
+// itself and can be done before the timer of ctx has fired. So ask the error
+// and not ctx whether the file was too slow.
+func (p *Gokrb5TokenProvider) attemptPassword(ctx context.Context) ([]byte, error) {
 	if p.passwordFile == "" {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		return bytes.Clone(p.stdinPassword)
+		return bytes.Clone(p.stdinPassword), nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, passwordReadLimit)
 	defer cancel()
@@ -276,48 +283,52 @@ func (p *Gokrb5TokenProvider) attemptPassword(ctx context.Context) []byte {
 		select {
 		case <-prior:
 		case <-ctx.Done():
-			return nil
+			return nil, ctx.Err()
 		}
 		p.mu.Lock()
 	}
 	if p.closed || ctx.Err() != nil {
 		p.mu.Unlock()
-		return nil
+		return nil, ctx.Err()
 	}
 	p.fileDone = make(chan struct{})
 	p.mu.Unlock()
-	result := make(chan []byte)
+	type outcome struct {
+		pass []byte
+		err  error
+	}
+	result := make(chan outcome)
 	go func(path string) {
 		deadline, _ := ctx.Deadline()
-		pass, _ := readPasswordFile(path, deadline)
+		pass, err := readPasswordFile(path, deadline)
 		p.mu.Lock()
 		close(p.fileDone)
 		p.fileDone = nil
 		p.mu.Unlock()
 		select {
-		case result <- pass:
+		case result <- outcome{pass, err}:
 		case <-ctx.Done():
 			clear(pass)
 		}
 	}(p.passwordFile)
 	select {
-	case pass := <-result:
-		return pass
+	case r := <-result:
+		return r.pass, r.err
 	case <-ctx.Done():
-		return nil
+		return nil, ctx.Err()
 	}
 }
 
-// A password read in time counts even if ctx has ended since. The caller
-// checks ctx.
-func (p *Gokrb5TokenProvider) passwordFor(ctx context.Context, a *ticketAttempt) []byte {
-	pass := p.attemptPassword(ctx)
+// passwordFor records what the password value means for a. A value that came
+// in time counts even if ctx has ended since: the caller checks ctx.
+func (p *Gokrb5TokenProvider) passwordFor(ctx context.Context, a *ticketAttempt) ([]byte, error) {
+	pass, err := p.attemptPassword(ctx)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
 		clear(pass)
 		a.missing = true
-		return nil
+		return nil, err
 	}
 	a.missing = len(pass) == 0
 	a.fingerprint = p.passwordFingerprint(pass)
@@ -325,37 +336,44 @@ func (p *Gokrb5TokenProvider) passwordFor(ctx context.Context, a *ticketAttempt)
 	if p.passwordRejected && !a.marked && !a.missing {
 		p.logCorrection()
 	}
-	return pass
+	return pass, err
 }
 
 // Check local refusals before the breaker. No proof or breaker failure
 // is charged for an attempt that did not reach the exchange.
 func (p *Gokrb5TokenProvider) admit(ctx context.Context, a *ticketAttempt) error {
 	p.mu.Lock()
-	now := time.Now()
+	now := p.now()
 	open := now.Before(p.guard.openUntil)
 	if open || a.spent && a.tgt == nil {
-		if open && (a.tgt != nil || !p.passwordRejected) {
+		if a.tgt != nil {
 			defer p.mu.Unlock()
 			return p.refusal(now, false, nil)
 		}
 		// Login is already blocked. A missing or rejected password
 		// takes precedence, but only check a readily available value.
+		wait := open && !p.passwordRejected
 		p.mu.Unlock()
 		quick, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
 		defer cancel()
-		clear(p.passwordFor(quick, a))
+		pass, err := p.passwordFor(quick, a)
+		clear(pass)
+		if wait && isTimeoutError(err) {
+			// A slow file may still hold a good value, so waiting can help.
+			a.missing = false
+		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		return p.refusal(time.Now(), a.missing || a.marked, nil)
+		return p.refusal(p.now(), a.missing || a.marked, nil)
 	}
 	p.mu.Unlock()
-	if a.tgt.due(time.Now()) || a.tgt.doubt {
-		clear(p.passwordFor(ctx, a))
+	if a.tgt.due(p.now()) || a.tgt.doubt {
+		pass, _ := p.passwordFor(ctx, a)
+		clear(pass)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	now = time.Now()
+	now = p.now()
 	if (a.missing || a.marked || a.spent) && (a.tgt == nil || a.refresh && !a.challenge) {
 		return p.refusal(now, a.missing || a.marked, nil)
 	}
@@ -383,7 +401,7 @@ func (p *Gokrb5TokenProvider) acquire(ctx context.Context, a *ticketAttempt) {
 	if p.closed {
 		return
 	}
-	now := time.Now()
+	now := p.now()
 	p.tgt = a.tgt
 	g := &p.guard
 	if a.refresh {

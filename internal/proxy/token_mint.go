@@ -29,7 +29,10 @@ import (
 // for each token; tokenMint keeps the keys and every part that stays the same.
 // It is not safe for concurrent use.
 type tokenMint struct {
-	ticket *byte // identifies the ticket: the first byte of its encrypted part
+	// library makes the tokens instead if the session key has another
+	// encryption type than those of RFC 3962. It is nil otherwise.
+	library *spnego.KRB5Token
+	key     types.EncryptionKey
 
 	block cipher.Block
 	mac   hash.Hash
@@ -41,8 +44,7 @@ type tokenMint struct {
 	krb5OID       []byte
 	spnegoOID     []byte
 
-	plain []byte    // scratch space
-	last  time.Time // the time in the last token
+	plain []byte // scratch space
 }
 
 // macLength is the length of the truncated HMAC of RFC 3962.
@@ -50,21 +52,47 @@ const macLength = 12
 
 var errTokenShape = errors.New("unexpected token structure")
 
-// newTokenMint returns nil if the session key has another encryption type than
-// those of RFC 3962, or if the token does not have the expected structure.
-// gokrb5 then makes the tokens.
-func newTokenMint(cl *client.Client, ticket messages.Ticket, key types.EncryptionKey) *tokenMint {
-	if key.KeyType != etypeID.AES128_CTS_HMAC_SHA1_96 && key.KeyType != etypeID.AES256_CTS_HMAC_SHA1_96 || len(ticket.EncPart.Cipher) == 0 {
-		return nil
+// newTokenMint returns an error if the session key cannot make a token.
+func newTokenMint(cl *client.Client, ticket messages.Ticket, key types.EncryptionKey) (*tokenMint, error) {
+	sample, err := spnego.NewKRB5TokenAPREQ(cl, ticket, key, []int{gssapi.ContextFlagInteg, gssapi.ContextFlagConf}, nil)
+	if err != nil {
+		return nil, err
 	}
-	m := &tokenMint{ticket: &ticket.EncPart.Cipher[0]}
-	if err := m.deriveKeys(key); err != nil {
-		return nil
+	if err := sample.APReq.DecryptAuthenticator(key); err != nil {
+		return nil, err
 	}
-	if err := m.copyStructure(cl, ticket, key); err != nil {
-		return nil
+	if key.KeyType == etypeID.AES128_CTS_HMAC_SHA1_96 || key.KeyType == etypeID.AES256_CTS_HMAC_SHA1_96 {
+		m := &tokenMint{}
+		if m.deriveKeys(key) == nil && m.copyStructure(sample) == nil {
+			return m, nil
+		}
 	}
-	return m
+	return &tokenMint{library: &sample, key: key}, nil
+}
+
+// libraryToken makes a token with gokrb5 from the sample token.
+func (m *tokenMint) libraryToken(now time.Time, microsecond int) (string, error) {
+	var random [4]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	auth := m.library.APReq.Authenticator
+	auth.CTime, auth.Cusec = now.UTC().Truncate(time.Second), microsecond
+	auth.SeqNumber = int64(binary.BigEndian.Uint32(random[:]) & 0x3fffffff)
+	mech := *m.library
+	var err error
+	if mech.APReq, err = messages.NewAPReq(mech.APReq.Ticket, m.key, auth); err != nil {
+		return "", err
+	}
+	mechBytes, err := mech.Marshal()
+	if err != nil {
+		return "", err
+	}
+	token := spnego.SPNEGOToken{Init: true, NegTokenInit: spnego.NegTokenInit{
+		MechTypes: []asn1.ObjectIdentifier{gssapi.OIDKRB5.OID()}, MechTokenBytes: mechBytes,
+	}}
+	b, err := token.Marshal()
+	return base64.StdEncoding.EncodeToString(b), err
 }
 
 func (m *tokenMint) deriveKeys(key types.EncryptionKey) error {
@@ -86,14 +114,7 @@ func (m *tokenMint) deriveKeys(key types.EncryptionKey) error {
 }
 
 // copyStructure keeps the unchanging fields of a token made by gokrb5.
-func (m *tokenMint) copyStructure(cl *client.Client, ticket messages.Ticket, key types.EncryptionKey) error {
-	token, err := spnego.NewKRB5TokenAPREQ(cl, ticket, key, []int{gssapi.ContextFlagInteg, gssapi.ContextFlagConf}, nil)
-	if err != nil {
-		return err
-	}
-	if err := token.APReq.DecryptAuthenticator(key); err != nil {
-		return err
-	}
+func (m *tokenMint) copyStructure(token spnego.KRB5Token) error {
 	authenticator, err := token.APReq.Authenticator.Marshal()
 	if err != nil {
 		return err
@@ -194,20 +215,17 @@ func (w *derWriter) putInteger(v uint32, tag byte) {
 	w.wrap(end, derInteger, tag)
 }
 
-// token returns a new token in base64.
-func (m *tokenMint) token(now time.Time) (string, error) {
+// token returns a new token in base64. Its authenticator has the second of now
+// and the given microseconds.
+func (m *tokenMint) token(now time.Time, microsecond int) (string, error) {
+	if m.library != nil {
+		return m.libraryToken(now, microsecond)
+	}
 	var random [aes.BlockSize + 4]byte // the confounder and the sequence number
 	if _, err := rand.Read(random[:]); err != nil {
 		return "", err
 	}
-	// A service may take a second token with the same microsecond for a replay
-	// (RFC 4120 §5.5.1), so never reuse a timestamp, even after a large
-	// backwards step. A peer can still reject a clock outside its skew limit.
-	now = now.UTC().Truncate(time.Microsecond)
-	if !now.After(m.last) {
-		now = m.last.Add(time.Microsecond)
-	}
-	m.last = now
+	now = now.UTC()
 	const variableFields = 64
 	const headers = 128
 	size := aes.BlockSize + len(m.authenticator) + variableFields + headers
@@ -220,7 +238,7 @@ func (m *tokenMint) token(now time.Time) (string, error) {
 	w.start -= len("20060102150405Z")
 	now.AppendFormat(w.buf[w.start:w.start], "20060102150405Z")
 	w.wrap(end, derGeneralizedTime, derContext+5)
-	w.putInteger(uint32(now.Nanosecond()/1000), derContext+4) //nolint:gosec // less than 1,000,000
+	w.putInteger(uint32(microsecond), derContext+4) //nolint:gosec // less than 1,000,000
 	w.put(m.authenticator...)
 	w.wrap(size, derSequence, derApplication+2)
 	w.put(random[:aes.BlockSize]...)

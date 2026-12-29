@@ -21,6 +21,10 @@ import (
 // size; rejecting as soon as the head exceeds 1 MiB lies in that band.
 const maxRequestHead = 1 << 20
 
+// maxResponseHead bounds each response head, interim or final, from the first
+// octet of the status line through the empty line (HTTP-17).
+const maxResponseHead = 1 << 20
+
 // headReader reads HTTP messages from one connection. It looks at each message
 // head before net/http parses it, for three reasons:
 //
@@ -112,7 +116,8 @@ func requestErrorStatus(err error) int {
 	return 0
 }
 
-// readRequest parses the next request. Its error wraps errMalformedRequest if
+// readRequest parses the next request. RequestURI holds the target as received.
+// URL has no path and query of its own, see hideTargetPath. Its error wraps errMalformedRequest if
 // the request itself is at fault, and uses the size and timeout sentinels above
 // when another answer applies.
 func (r *headReader) readRequest() (*http.Request, error) {
@@ -137,7 +142,13 @@ func (r *headReader) readRequest() (*http.Request, error) {
 	if removed.method == http.MethodConnect && (len(removed.contentLength) > 1 || len(removed.transferEncoding) != 0) {
 		return nil, fmt.Errorf("%w: invalid CONNECT framing", errMalformedRequest)
 	}
+	if hasControlByte(removed.target) {
+		return nil, fmt.Errorf("%w: %w", errMalformedRequest, errRequestTarget)
+	}
 	req, err := http.ReadRequest(r.Reader)
+	if err == nil {
+		req.RequestURI = removed.target
+	}
 	// net/http accepts opaque URLs and URLs without an authority.
 	// Reject them before logging, local TRACE or routing (RFC 9112 §3.2).
 	if err == nil && !validRequestTarget(req) {
@@ -159,9 +170,9 @@ func (r *headReader) readRequest() (*http.Request, error) {
 }
 
 // removedFields holds the values of the fields that net/http may delete, and the
-// method of a request. host is not put back: net/http keeps it in Request.Host.
+// method and target of a request. host is not put back: net/http keeps it in Request.Host.
 type removedFields struct {
-	method                                            string
+	method, target                                    string
 	connection, contentLength, transferEncoding, host []string
 }
 
@@ -230,12 +241,14 @@ func (r *headReader) prepareRequest() (removed removedFields, err error) {
 			if !isStartLine(line, false) {
 				return removed, fmt.Errorf("%w: malformed request line", errMalformedRequest)
 			}
-			method, _, _ := bytes.Cut(trimEOL(line), []byte(" "))
-			removed.method = string(method)
+			method, rest, _ := bytes.Cut(line, []byte(" "))
+			target, _, _ := bytes.Cut(rest, []byte(" "))
+			removed.method, removed.target = string(method), string(target)
 			r.requestLineDone = true
 			if removed.method == http.MethodTrace {
 				r.traceHead = append(r.traceHead, line...)
 			}
+			head = hideTargetPath(head, removed.method, removed.target)
 			continue
 		}
 		rawLine := head[lineStart:]
@@ -263,7 +276,7 @@ func (r *headReader) prepareRequest() (removed removedFields, err error) {
 		}
 	}
 	fields := collectRemovedFields(head)
-	fields.method = removed.method
+	fields.method, fields.target = removed.method, removed.target
 	r.unread(head)
 	return fields, nil
 }
@@ -329,9 +342,14 @@ func foldContinuation(head []byte, lineStart int) []byte {
 func (r *headReader) prepareResponse(connect bool) (removed removedFields, err error) {
 	var tunnel, oldHTTP, skip bool
 	var head []byte
+	budget := maxResponseHead
 	for n := 0; ; n++ {
 		var line []byte
-		line, err = r.readLine()
+		line, err = r.readLine(budget)
+		if errors.Is(err, errResponseHeadTooLarge) {
+			return removed, err
+		}
+		budget -= len(line)
 		value := trimEOL(line)
 		if err != nil || len(value) == 0 {
 			head = append(head, line...)
@@ -384,15 +402,31 @@ func (r *headReader) prepareResponse(connect bool) (removed removedFields, err e
 	return removed, err
 }
 
+// errResponseHeadTooLarge reports a response head above maxResponseHead.
+var errResponseHeadTooLarge = errors.New("response head too large")
+
 // readLine returns a copy of the next line with its line ending, or the bytes
-// before the error.
-func (r *headReader) readLine() ([]byte, error) {
+// before the error. It gives up on a line as soon as more than budget bytes of
+// it have arrived. ReadSlice would first wait for the end of the line or a full
+// buffer.
+func (r *headReader) readLine(budget int) ([]byte, error) {
 	var line []byte
 	for {
-		part, err := r.ReadSlice('\n')
-		line = append(line, part...)
-		if !errors.Is(err, bufio.ErrBufferFull) {
+		if _, err := r.Peek(1); err != nil {
 			return line, err
+		}
+		part, _ := r.Peek(r.Reader.Buffered())
+		end := bytes.IndexByte(part, '\n')
+		if end >= 0 {
+			part = part[:end+1]
+		}
+		if len(line)+len(part) > budget {
+			return nil, errResponseHeadTooLarge
+		}
+		line = append(line, part...)
+		_, _ = r.Discard(len(part))
+		if end >= 0 {
+			return line, nil
 		}
 	}
 }
@@ -546,11 +580,16 @@ func trimEOL(line []byte) []byte {
 type pushbackReader struct {
 	conn     io.Reader
 	pushed   []byte
+	err      error        // when not nil, what the next read of conn returns
 	received *atomic.Bool // when not nil, set as soon as conn delivers a byte
 }
 
 func (p *pushbackReader) Read(b []byte) (int, error) {
 	if len(p.pushed) == 0 {
+		if err := p.err; err != nil {
+			p.err = nil
+			return 0, err
+		}
 		n, err := p.conn.Read(b)
 		if n > 0 && p.received != nil {
 			p.received.Store(true)

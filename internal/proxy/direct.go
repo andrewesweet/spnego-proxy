@@ -178,10 +178,8 @@ func (s *ClientSession) nextDirectRequest(conn net.Conn, upstreamReader *headRea
 // because a side signalled close.
 func (s *ClientSession) relayDirect(req *http.Request, targetConn *responseConn, upstreamReader *headReader, target string, iter int) bool {
 	slog.Debug("noproxy HTTP response forwarding start", "target", target, "client_addr", s.clientAddr, "iter", iter)
-	resp, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, targetConn, req, func() error {
-		// Write request in origin form (not proxy form).
-		keepEmptyOptionsPath(req, false)
-		return req.Write(targetConn)
+	resp, up, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, targetConn, req, func() error {
+		return writeRequest(targetConn, req, false)
 	}, func() (*http.Response, error) {
 		return s.observeInterim(readForwardableResponse(upstreamReader, req, s.cfg.Pseudonym))
 	})
@@ -200,10 +198,12 @@ func (s *ClientSession) relayDirect(req *http.Request, targetConn *responseConn,
 		s.reject(req, directError(pe))
 		return false
 	}
-	if err := s.writeResponse(resp, targetConn); err != nil {
+	err := s.writeResponse(resp, targetConn)
+	complete := s.finishUpload(up, req, resp, err)
+	if err != nil {
 		s.logDirectError("noproxy forward response", err, target)
 		return false
 	}
 	slog.Debug("noproxy HTTP response forwarding done", "target", target, "client_addr", s.clientAddr, "iter", iter)
-	return !connectionWillClose(req, resp)
+	return complete && !connectionWillClose(req, resp)
 }
