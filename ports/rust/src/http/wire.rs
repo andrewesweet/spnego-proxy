@@ -616,7 +616,7 @@ where
         }
         // With little room the pieces are small, however much the sender has.
         let small = count < WORTH_SPLICING && room.as_ref().is_none_or(Room::is_open);
-        if small || decoder.plain() == Some(0) {
+        if count == 0 || small || decoder.plain() == Some(0) {
             return Ok(Some(count));
         }
     }
