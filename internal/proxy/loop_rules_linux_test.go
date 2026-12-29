@@ -10,17 +10,17 @@ import (
 	"time"
 )
 
-func newHeldLoop(t *testing.T) *tunnelLoop {
+func newHeldLoop(t *testing.T) *loopRun {
 	t.Helper()
 	l, err := newTunnelLoop()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = l.file.Close() })
-	return l
+	return &loopRun{tunnelLoop: l}
 }
 
-func (l *tunnelLoop) holdTunnel(t *testing.T, timeout time.Duration) (client, server net.Conn, tun *tunnel) {
+func (l *loopRun) holdTunnel(t *testing.T, timeout time.Duration) (client, server net.Conn, tun *tunnel) {
 	t.Helper()
 	client, inner := tcpPair(t)
 	server, peer := tcpPair(t)
@@ -153,7 +153,7 @@ func TestLoopTriesOnceMoreBeforeAnIdleEnd(t *testing.T) {
 	}
 }
 
-func (l *tunnelLoop) holdBlockedWrite(t *testing.T, timeout time.Duration) (server net.Conn, tun *tunnel) {
+func (l *loopRun) holdBlockedWrite(t *testing.T, timeout time.Duration) (server net.Conn, tun *tunnel) {
 	t.Helper()
 	client, server, tun := l.holdTunnel(t, timeout)
 	go func() { _, _ = client.Write(make([]byte, 64<<20)) }()

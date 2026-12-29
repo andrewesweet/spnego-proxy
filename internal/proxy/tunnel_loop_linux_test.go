@@ -163,10 +163,11 @@ func TestLoopForcedShutdown(t *testing.T) {
 }
 
 func TestLoopClocksUnderLoad(t *testing.T) {
-	l, err := newTunnelLoop()
+	shared, err := newTunnelLoop()
 	if err != nil {
 		t.Fatal(err)
 	}
+	l := &loopRun{tunnelLoop: shared}
 	go l.run()
 	force, cancel := context.WithCancel(t.Context())
 	defer cancel()

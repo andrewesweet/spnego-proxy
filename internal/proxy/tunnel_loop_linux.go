@@ -19,13 +19,21 @@ type tunnelLoop struct {
 	file *os.File
 	raw  syscall.RawConn
 
-	mu       sync.Mutex
+	shared guarded[loopShared]
+}
+
+type loopShared struct {
 	slots    []*tunnel
 	free     []int32
 	joined   []*tunnel
 	forces   map[context.Context]struct{}
 	forced   []context.Context
 	deadline time.Time
+}
+
+// loopRun is the state that belongs to the goroutine of the loop.
+type loopRun struct {
+	*tunnelLoop
 
 	events       [eventBatch]syscall.EpollEvent
 	batch        [eventBatch]*tunnel
@@ -140,7 +148,7 @@ func startTunnelLoops() {
 			return
 		}
 		tunnelLoops.all = append(tunnelLoops.all, l)
-		go l.run()
+		go (&loopRun{tunnelLoop: l}).run()
 	}
 }
 
@@ -163,7 +171,8 @@ func newTunnelLoop() (*tunnelLoop, error) {
 		_ = syscall.Close(ep)
 		return nil, os.NewSyscallError("fcntl", err)
 	}
-	l := &tunnelLoop{ep: ep, file: os.NewFile(uintptr(ep), "epoll"), forces: map[context.Context]struct{}{}}
+	l := &tunnelLoop{ep: ep, file: os.NewFile(uintptr(ep), "epoll")}
+	l.shared.value.forces = map[context.Context]struct{}{}
 	if err := l.file.SetReadDeadline(time.Time{}); err != nil {
 		_ = l.file.Close()
 		return nil, err
@@ -208,15 +217,15 @@ func (t *tunnel) joinLoop(done func()) bool {
 
 func (l *tunnelLoop) join(t *tunnel, client, server *loopSocket, done func()) bool {
 	fds := [2]int32{client.number(), server.number()}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	t.loop = loopTunnel{slot: l.takeSlot(t), fds: fds, done: done}
+	s := l.shared.lock()
+	defer l.shared.unlock()
+	t.loop = loopTunnel{slot: s.takeSlot(t), fds: fds, done: done}
 	for side := range fds {
 		if err := l.control(syscall.EPOLL_CTL_ADD, t, side, epollIn); err != nil {
 			if side == 1 {
 				_ = syscall.EpollCtl(l.ep, syscall.EPOLL_CTL_DEL, client.fd, nil)
 			}
-			l.freeSlot(t)
+			s.freeSlot(t)
 			return false
 		}
 	}
@@ -240,37 +249,37 @@ func (l *tunnelLoop) join(t *tunnel, client, server *loopSocket, done func()) bo
 			}
 		}
 	}
-	l.joined = append(l.joined, t)
-	l.watchForce(t.force)
+	s.joined = append(s.joined, t)
+	l.watchForce(t.force, s)
 	if t.halves[0].holds() || t.halves[1].holds() {
-		l.wakeBy(time.Unix(loopWakeNow, 0))
+		l.wakeBy(s, time.Unix(loopWakeNow, 0))
 	} else if t.clock.timeout > 0 {
-		l.wakeBy(time.Now().Add(t.clock.timeout))
+		l.wakeBy(s, time.Now().Add(t.clock.timeout))
 	}
 	return true
 }
 
-func (l *tunnelLoop) takeSlot(t *tunnel) int32 {
-	if n := len(l.free); n > 0 {
-		slot := l.free[n-1]
-		l.free, l.slots[slot] = l.free[:n-1], t
+func (s *loopShared) takeSlot(t *tunnel) int32 {
+	if n := len(s.free); n > 0 {
+		slot := s.free[n-1]
+		s.free, s.slots[slot] = s.free[:n-1], t
 		return slot
 	}
-	l.slots = append(l.slots, t)
-	return int32(len(l.slots) - 1) //nolint:gosec // limited by the number of descriptors
+	s.slots = append(s.slots, t)
+	return int32(len(s.slots) - 1) //nolint:gosec // limited by the number of descriptors
 }
 
-func (l *tunnelLoop) freeSlot(t *tunnel) {
-	l.slots[t.loop.slot] = nil
-	l.free = append(l.free, t.loop.slot)
+func (s *loopShared) freeSlot(t *tunnel) {
+	s.slots[t.loop.slot] = nil
+	s.free = append(s.free, t.loop.slot)
 }
 
-func (l *tunnelLoop) watchForce(ctx context.Context) {
+func (l *tunnelLoop) watchForce(ctx context.Context, s *loopShared) {
 	if ctx == nil || ctx.Done() == nil {
 		return
 	}
-	if _, known := l.forces[ctx]; !known {
-		l.forces[ctx] = struct{}{}
+	if _, known := s.forces[ctx]; !known {
+		s.forces[ctx] = struct{}{}
 		context.AfterFunc(ctx, func() { l.force(ctx) })
 	}
 }
@@ -291,19 +300,19 @@ func takeBuffered(r tunnelReader) []byte {
 	return all
 }
 
-func (l *tunnelLoop) wakeBy(at time.Time) {
-	if l.deadline.IsZero() || at.Before(l.deadline) {
-		l.deadline = at
+func (l *tunnelLoop) wakeBy(s *loopShared, at time.Time) {
+	if s.deadline.IsZero() || at.Before(s.deadline) {
+		s.deadline = at
 		_ = l.file.SetReadDeadline(at)
 	}
 }
 
 func (l *tunnelLoop) force(ctx context.Context) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	delete(l.forces, ctx)
-	l.forced = append(l.forced, ctx)
-	l.wakeBy(time.Unix(loopWakeNow, 0))
+	s := l.shared.lock()
+	defer l.shared.unlock()
+	delete(s.forces, ctx)
+	s.forced = append(s.forced, ctx)
+	l.wakeBy(s, time.Unix(loopWakeNow, 0))
 }
 
 func (l *tunnelLoop) control(op int, t *tunnel, side int, events uint32) error {
@@ -311,7 +320,7 @@ func (l *tunnelLoop) control(op int, t *tunnel, side int, events uint32) error {
 	return os.NewSyscallError("epoll_ctl", syscall.EpollCtl(l.ep, op, int(t.loop.fds[side]), &ev))
 }
 
-func (l *tunnelLoop) run() {
+func (l *loopRun) run() {
 	for {
 		// One call lasts until the deadline. Go's poller keeps an event that
 		// arrives while turn is at work, so turn is called again for it.
@@ -324,15 +333,15 @@ func (l *tunnelLoop) run() {
 	}
 }
 
-func (l *tunnelLoop) turn(uintptr) bool {
+func (l *loopRun) turn(uintptr) bool {
 	for {
 		n := l.poll()
-		l.mu.Lock()
-		joined := l.takeJoined()
+		s := l.shared.lock()
+		joined := s.takeJoined()
 		for i := range n {
-			l.batch[i] = l.slots[l.events[i].Fd]
+			l.batch[i] = s.slots[l.events[i].Fd]
 		}
-		l.mu.Unlock()
+		l.shared.unlock()
 		l.admit(joined)
 		for i := range n {
 			t := l.batch[i]
@@ -369,13 +378,13 @@ func (l *tunnelLoop) turn(uintptr) bool {
 	}
 }
 
-func (l *tunnelLoop) due() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return !l.deadline.IsZero() && !time.Now().Before(l.deadline)
+func (l *loopRun) due() bool {
+	s := l.shared.lock()
+	defer l.shared.unlock()
+	return !s.deadline.IsZero() && !time.Now().Before(s.deadline)
 }
 
-func (l *tunnelLoop) poll() int {
+func (l *loopRun) poll() int {
 	for {
 		n, _, errno := syscall.RawSyscall6(syscall.SYS_EPOLL_PWAIT, uintptr(l.ep),
 			uintptr(unsafe.Pointer(&l.events[0])), uintptr(len(l.events)), 0, 0, 0) //nolint:gosec // l outlives the call
@@ -388,13 +397,13 @@ func (l *tunnelLoop) poll() int {
 	}
 }
 
-func (l *tunnelLoop) takeJoined() []*tunnel {
-	joined := l.joined
-	l.joined = nil
+func (s *loopShared) takeJoined() []*tunnel {
+	joined := s.joined
+	s.joined = nil
 	return joined
 }
 
-func (l *tunnelLoop) admit(joined []*tunnel) {
+func (l *loopRun) admit(joined []*tunnel) {
 	for _, t := range joined {
 		if u := t.loop.setup; u != nil {
 			l.setups.push(t)
@@ -415,7 +424,7 @@ func (l *tunnelLoop) admit(joined []*tunnel) {
 	}
 }
 
-func (l *tunnelLoop) idleListFor(timeout time.Duration) *idleList {
+func (l *loopRun) idleListFor(timeout time.Duration) *idleList {
 	for _, li := range l.idle {
 		if li.timeout == timeout {
 			return li
@@ -426,7 +435,7 @@ func (l *tunnelLoop) idleListFor(timeout time.Duration) *idleList {
 	return li
 }
 
-func (l *tunnelLoop) arm() {
+func (l *loopRun) arm() {
 	next := earlier(l.nextLook, l.nextSetupEnd)
 	for _, li := range l.idle {
 		if li.head == nil {
@@ -444,20 +453,19 @@ func (l *tunnelLoop) arm() {
 	if next.IsZero() {
 		return
 	}
-	l.mu.Lock()
-	l.wakeBy(next)
-	l.mu.Unlock()
+	l.wakeBy(l.shared.lock(), next)
+	l.shared.unlock()
 }
 
-func (l *tunnelLoop) clocks() {
-	l.mu.Lock()
-	l.deadline = time.Time{}
+func (l *loopRun) clocks() {
+	s := l.shared.lock()
+	s.deadline = time.Time{}
 	_ = l.file.SetReadDeadline(time.Time{})
-	joined, forced := l.takeJoined(), l.forced
-	l.forced = nil
+	joined, forced := s.takeJoined(), s.forced
+	s.forced = nil
 	var cut []*tunnel
 	if len(forced) > 0 {
-		for _, t := range l.slots {
+		for _, t := range s.slots {
 			if t == nil {
 				continue
 			}
@@ -468,7 +476,7 @@ func (l *tunnelLoop) clocks() {
 			}
 		}
 	}
-	l.mu.Unlock()
+	l.shared.unlock()
 	l.admit(joined)
 	for _, t := range cut {
 		if t.loop.setup != nil {
@@ -498,7 +506,7 @@ func (l *tunnelLoop) clocks() {
 	l.arm()
 }
 
-func (l *tunnelLoop) idled(t *tunnel) {
+func (l *loopRun) idled(t *tunnel) {
 	if t.reason == "" {
 		for i := range t.halves {
 			t.halves[i].readable, t.halves[i].writable = true, true
@@ -529,7 +537,7 @@ func (l *tunnelLoop) idled(t *tunnel) {
 	l.advance(t)
 }
 
-func (l *tunnelLoop) look() {
+func (l *loopRun) look() {
 	l.nextLook = time.Time{}
 	watched := l.watched
 	l.watched = nil
@@ -565,7 +573,7 @@ func (l *tunnelLoop) look() {
 	}
 }
 
-func (l *tunnelLoop) advance(t *tunnel) {
+func (l *loopRun) advance(t *tunnel) {
 	for {
 		finished, closed := t.finished, t.closed
 		l.pump(t, 0)
@@ -590,7 +598,7 @@ func (l *tunnelLoop) advance(t *tunnel) {
 	}
 }
 
-func (l *tunnelLoop) leave(t *tunnel) {
+func (l *loopRun) leave(t *tunnel) {
 	tunnelMemory.changed()
 	if t.loop.list != nil {
 		t.loop.list.remove(t)
@@ -599,14 +607,13 @@ func (l *tunnelLoop) leave(t *tunnel) {
 	tunnelLoops.log.add(t)
 }
 
-func (l *tunnelLoop) forget(t *tunnel) {
+func (l *loopRun) forget(t *tunnel) {
 	t.loop.left = true
-	l.mu.Lock()
-	l.freeSlot(t)
-	l.mu.Unlock()
+	l.shared.lock().freeSlot(t)
+	l.shared.unlock()
 }
 
-func (l *tunnelLoop) pump(t *tunnel, i int) {
+func (l *loopRun) pump(t *tunnel, i int) {
 	h := &t.halves[i]
 	for round := 0; !t.finished[i]; {
 		if h.holds() {
@@ -662,7 +669,7 @@ func (t *tunnel) interest(side int) uint32 {
 	return events
 }
 
-func (l *tunnelLoop) touch(t *tunnel) {
+func (l *loopRun) touch(t *tunnel) {
 	t.clock.touch()
 	if li := t.loop.list; li != nil && li.tail != t {
 		li.remove(t)
@@ -670,7 +677,7 @@ func (l *tunnelLoop) touch(t *tunnel) {
 	}
 }
 
-func (l *tunnelLoop) finish(t *tunnel, i int, err error) {
+func (l *loopRun) finish(t *tunnel, i int, err error) {
 	h := &t.halves[i]
 	h.drop()
 	h.unblock(t.clock)
@@ -687,7 +694,7 @@ func (l *tunnelLoop) finish(t *tunnel, i int, err error) {
 	}
 }
 
-func (l *tunnelLoop) read(t *tunnel, i int) (int, syscall.Errno) {
+func (l *loopRun) read(t *tunnel, i int) (int, syscall.Errno) {
 	h, fd := &t.halves[i], t.loop.fds[i]
 	if h.bulk {
 		if n, errno, ok := h.fill(int(fd)); ok {
@@ -739,7 +746,7 @@ func (h *loopHalf) fill(fd int) (int, syscall.Errno, bool) {
 	return 0, 0, false
 }
 
-func (l *tunnelLoop) write(t *tunnel, i int) syscall.Errno {
+func (l *loopRun) write(t *tunnel, i int) syscall.Errno {
 	h, fd := &t.halves[i], t.loop.fds[1-i]
 	var n int
 	var errno syscall.Errno

@@ -12,7 +12,7 @@ import (
 )
 
 type heldLoop struct {
-	*tunnelLoop
+	*loopRun
 	ctx    context.Context
 	signal context.CancelFunc
 	client net.Conn
@@ -34,13 +34,13 @@ func holdLoop(t *testing.T, cfg Config) *heldLoop {
 		t.Fatal(err)
 	}
 	_ = conn.Close()
-	h := &heldLoop{tunnelLoop: l, client: client, ended: make(chan struct{}, 2)}
+	h := &heldLoop{loopRun: &loopRun{tunnelLoop: l}, client: client, ended: make(chan struct{}, 2)}
 	h.ctx, h.signal = context.WithCancel(t.Context())
 	t.Cleanup(h.signal)
 	if !l.joinClient(h.ctx, socket, &cfg, nil, func() { h.ends++; h.ended <- struct{}{} }) {
 		t.Fatal("the loop refused a client")
 	}
-	h.t = l.joined[0]
+	h.t = l.shared.value.joined[0]
 	return h
 }
 
@@ -70,9 +70,8 @@ func (h *heldLoop) send(t *testing.T, text string) {
 func (h *heldLoop) waitForForced(t *testing.T, n int) {
 	t.Helper()
 	for end := time.Now().Add(rawIOTimeout); ; time.Sleep(time.Millisecond) {
-		h.mu.Lock()
-		got := len(h.forced)
-		h.mu.Unlock()
+		got := len(h.shared.lock().forced)
+		h.shared.unlock()
 		if got == n {
 			return
 		}

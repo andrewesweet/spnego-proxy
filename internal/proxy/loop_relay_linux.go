@@ -78,8 +78,8 @@ func (s *ClientSession) joinsLoop() bool {
 func (t *tunnel) joinRelay(done func()) {
 	r, l := t.loop.relay, nextTunnelLoop()
 	r.waitBegan = time.Now()
-	l.mu.Lock()
-	t.loop.slot, t.loop.done = l.takeSlot(t), done
+	s := l.shared.lock()
+	t.loop.slot, t.loop.done = s.takeSlot(t), done
 	for side := range t.halves {
 		t.loop.fds[side] = t.halves[side].src.(*loopSocket).number()
 	}
@@ -90,21 +90,21 @@ func (t *tunnel) joinRelay(done func()) {
 		}
 	}
 	if err != nil {
-		l.freeSlot(t)
-		l.mu.Unlock()
+		s.freeSlot(t)
+		l.shared.unlock()
 		t.leaveRelay()
 		return
 	}
-	l.joined = append(l.joined, t)
-	l.watchForce(t.force)
-	l.watchForce(r.s.ctx)
+	s.joined = append(s.joined, t)
+	l.watchForce(t.force, s)
+	l.watchForce(r.s.ctx, s)
 	if timeout := r.s.cfg.ReadTimeout; timeout > 0 {
-		l.wakeBy(r.waitBegan.Add(timeout))
+		l.wakeBy(s, r.waitBegan.Add(timeout))
 	}
-	l.mu.Unlock()
+	l.shared.unlock()
 }
 
-func (l *tunnelLoop) await(t *tunnel, now time.Time, timeout time.Duration) {
+func (l *loopRun) await(t *tunnel, now time.Time, timeout time.Duration) {
 	r := t.loop.relay
 	r.waitBegan = now
 	if li := t.loop.list; li != nil {
@@ -127,7 +127,7 @@ func (l *tunnelLoop) await(t *tunnel, now time.Time, timeout time.Duration) {
 	t.loop.list.push(t)
 }
 
-func (l *tunnelLoop) serveRelay(t *tunnel) {
+func (l *loopRun) serveRelay(t *tunnel) {
 	r := t.loop.relay
 	for !t.loop.left {
 		switch {
@@ -141,7 +141,7 @@ func (l *tunnelLoop) serveRelay(t *tunnel) {
 	}
 }
 
-func (l *tunnelLoop) takeRequest(t *tunnel) {
+func (l *loopRun) takeRequest(t *tunnel) {
 	r, client, server := t.loop.relay, t.halves[0].src.(*loopSocket), t.halves[1].src.(*loopSocket)
 	got, errno := l.readOnce(client.fd)
 	switch {
@@ -189,7 +189,7 @@ func (l *tunnelLoop) takeRequest(t *tunnel) {
 	}
 }
 
-func (l *tunnelLoop) takeAnswer(t *tunnel) {
+func (l *loopRun) takeAnswer(t *tunnel) {
 	r, client, server := t.loop.relay, t.halves[0].src.(*loopSocket), t.halves[1].src.(*loopSocket)
 	got, errno := l.readOnce(server.fd)
 	switch {
@@ -255,7 +255,7 @@ func (l *tunnelLoop) takeAnswer(t *tunnel) {
 	}
 }
 
-func (l *tunnelLoop) expireRelays() {
+func (l *loopRun) expireRelays() {
 	for _, li := range l.relays {
 		for t := li.head; t != nil && !time.Now().Before(t.loop.relay.waitEnds); t = li.head {
 			r := t.loop.relay
@@ -269,7 +269,7 @@ func (l *tunnelLoop) expireRelays() {
 	}
 }
 
-func (l *tunnelLoop) forgetRelay(t *tunnel) {
+func (l *loopRun) forgetRelay(t *tunnel) {
 	if t.loop.list != nil {
 		t.loop.list.remove(t)
 		t.loop.list = nil
@@ -277,7 +277,7 @@ func (l *tunnelLoop) forgetRelay(t *tunnel) {
 	l.forget(t)
 }
 
-func (l *tunnelLoop) endRelay(t *tunnel) {
+func (l *loopRun) endRelay(t *tunnel) {
 	l.forgetRelay(t)
 	t.loop.relay.fast.release()
 	_, _ = t.halves[0].src.Close(), t.halves[1].src.Close()
@@ -285,7 +285,7 @@ func (l *tunnelLoop) endRelay(t *tunnel) {
 	t.loop.done()
 }
 
-func (l *tunnelLoop) returnRelay(t *tunnel) {
+func (l *loopRun) returnRelay(t *tunnel) {
 	for side := range t.halves {
 		_ = l.control(syscall.EPOLL_CTL_DEL, t, side, 0)
 	}

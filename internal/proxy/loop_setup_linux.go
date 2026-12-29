@@ -53,23 +53,23 @@ func (l *tunnelLoop) joinClient(ctx context.Context, client *loopSocket, cfg *Co
 	}
 	t := &tunnel{force: cfg.force, place: place}
 	t.halves[0].src, t.halves[1].dst = client, client
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	t.loop = loopTunnel{slot: l.takeSlot(t), fds: [2]int32{client.number(), -1}, done: done, setup: u}
+	s := l.shared.lock()
+	defer l.shared.unlock()
+	t.loop = loopTunnel{slot: s.takeSlot(t), fds: [2]int32{client.number(), -1}, done: done, setup: u}
 	if l.control(syscall.EPOLL_CTL_ADD, t, 0, epollIn) != nil {
-		l.freeSlot(t)
+		s.freeSlot(t)
 		return false
 	}
-	l.joined = append(l.joined, t)
-	l.watchForce(t.force)
-	l.watchForce(ctx)
+	s.joined = append(s.joined, t)
+	l.watchForce(t.force, s)
+	l.watchForce(ctx, s)
 	if !u.stepEnds.IsZero() {
-		l.wakeBy(u.stepEnds)
+		l.wakeBy(s, u.stepEnds)
 	}
 	return true
 }
 
-func (l *tunnelLoop) readRequest(t *tunnel) {
+func (l *loopRun) readRequest(t *tunnel) {
 	u, client := t.loop.setup, t.halves[0].src.(*loopSocket)
 	if u.over(time.Now()) {
 		l.handBack(t)
@@ -108,7 +108,7 @@ func (l *tunnelLoop) readRequest(t *tunnel) {
 	}
 }
 
-func (l *tunnelLoop) readOnce(fd int) ([]byte, syscall.Errno) {
+func (l *loopRun) readOnce(fd int) ([]byte, syscall.Errno) {
 	if l.buf == nil {
 		l.buf = copyBufPool.Get().(*[]byte)
 	}
@@ -116,7 +116,7 @@ func (l *tunnelLoop) readOnce(fd int) ([]byte, syscall.Errno) {
 	return (*l.buf)[:n], errno
 }
 
-func (l *tunnelLoop) beginSetup(t *tunnel) bool {
+func (l *loopRun) beginSetup(t *tunnel) bool {
 	u := t.loop.setup
 	upstream, _ := plainUpstream(u.cfg)
 	grant, ok := readyGrant(u.cfg.Provider)
@@ -224,7 +224,7 @@ func earlier(a, b time.Time) time.Time {
 	return a
 }
 
-func (l *tunnelLoop) setUp(t *tunnel, side int, events uint32) {
+func (l *loopRun) setUp(t *tunnel, side int, events uint32) {
 	u := t.loop.setup
 	if !u.hasRequest() {
 		l.readRequest(t)
@@ -285,7 +285,7 @@ func (l *tunnelLoop) setUp(t *tunnel, side int, events uint32) {
 
 func (u *loopSetup) over(now time.Time) bool { return !u.stepEnds.IsZero() && !now.Before(u.stepEnds) }
 
-func (l *tunnelLoop) openTunnel(t *tunnel, reply, early []byte) {
+func (l *loopRun) openTunnel(t *tunnel, reply, early []byte) {
 	u := t.loop.setup
 	l.setups.remove(t)
 	t.loop.setup = nil
@@ -303,7 +303,7 @@ func (l *tunnelLoop) openTunnel(t *tunnel, reply, early []byte) {
 	l.advance(t)
 }
 
-func (l *tunnelLoop) abandon(t *tunnel) {
+func (l *loopRun) abandon(t *tunnel) {
 	u := t.loop.setup
 	l.setups.remove(t)
 	u.fast.release()
@@ -317,7 +317,7 @@ func (l *tunnelLoop) abandon(t *tunnel) {
 	t.loop.done()
 }
 
-func (l *tunnelLoop) handBack(t *tunnel) {
+func (l *loopRun) handBack(t *tunnel) {
 	u := t.loop.setup
 	l.setups.remove(t)
 	_ = l.control(syscall.EPOLL_CTL_DEL, t, 0, 0)
@@ -387,7 +387,7 @@ func (u *loopSetup) releasePeer() {
 	u.peer = peer
 }
 
-func (l *tunnelLoop) expire(now time.Time) {
+func (l *loopRun) expire(now time.Time) {
 	l.nextSetupEnd = time.Time{}
 	var next *tunnel
 	for t := l.setups.head; t != nil; t = next {
@@ -400,7 +400,7 @@ func (l *tunnelLoop) expire(now time.Time) {
 	}
 }
 
-func (l *tunnelLoop) expireOne(t *tunnel) {
+func (l *loopRun) expireOne(t *tunnel) {
 	if u := t.loop.setup; u.hasRequest() && !u.connecting && !u.sent {
 		u.sent, u.sendErr = true, os.ErrDeadlineExceeded
 	}

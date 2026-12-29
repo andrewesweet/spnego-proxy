@@ -59,7 +59,7 @@ func TestLoopDoesNotWaitForServe(t *testing.T) {
 	expectNotReached(t, reached)
 }
 
-func (l *tunnelLoop) expectNoEvent(t *testing.T) {
+func (l *loopRun) expectNoEvent(t *testing.T) {
 	t.Helper()
 	for end := time.Now().Add(20 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
 		if n := l.poll(); n > 0 {
@@ -103,7 +103,7 @@ type heldRelay struct {
 	done   chan struct{}
 }
 
-func (l *tunnelLoop) holdRelay(t *testing.T, readTimeout time.Duration) *heldRelay {
+func (l *loopRun) holdRelay(t *testing.T, readTimeout time.Duration) *heldRelay {
 	t.Helper()
 	client, near := tcpPair(t)
 	server, far := tcpPair(t)
@@ -116,7 +116,7 @@ func (l *tunnelLoop) holdRelay(t *testing.T, readTimeout time.Duration) *heldRel
 		t.Fatal("the client cannot join a loop")
 	}
 	h := &heldRelay{t: s.tunnel, s: s, client: client, server: server, done: make(chan struct{})}
-	h.t.loop.slot, h.t.loop.done = l.takeSlot(h.t), func() { close(h.done) }
+	h.t.loop.slot, h.t.loop.done = l.shared.value.takeSlot(h.t), func() { close(h.done) }
 	for side := range h.t.halves {
 		h.t.loop.fds[side] = h.t.halves[side].src.(*loopSocket).number()
 		if err := l.control(syscall.EPOLL_CTL_ADD, h.t, side, epollIn); err != nil {
