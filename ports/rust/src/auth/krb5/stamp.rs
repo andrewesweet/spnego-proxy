@@ -1,8 +1,5 @@
-//! The times inside authenticators.
-//!
-//! A server takes two authenticators with the same second and microsecond for a replay, and one
-//! with a time far from its own clock for an error. So each time is the current second, whatever
-//! the clock said before, with a microsecond that this process has not used in that second.
+//! Authenticator times: a server rejects a replayed second/microsecond pair or a time
+//! far from its clock. Each stamp is the current second with an unused microsecond.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
@@ -10,7 +7,6 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SECOND: u32 = 1_000_000;
-/// How many seconds share an entry in the record of the past. A year of use takes some 120,000.
 const BLOCK: u32 = 256;
 
 #[derive(Default)]
@@ -28,17 +24,13 @@ impl Clock {
     }
 }
 
-/// What has been handed out. Each second gives its microseconds in a fixed order, so a count tells
-/// which are gone.
 struct Used {
     block: u32,
-    /// For each second of the block.
     counts: [u32; BLOCK as usize],
-    /// The highest count in each block that the clock has left. If it comes back, every second
-    /// there starts at that.
+    /// Highest count in each block the clock left; if it returns, its seconds start at that.
     past: HashMap<u32, u32>,
-    /// The order starts anywhere in the second. Otherwise two processes with one account would
-    /// begin each second with the same time, and some servers compare no more than that.
+    /// The order starts anywhere in a second; otherwise two processes with one
+    /// account would start each second at the same time, which some servers reject.
     order: RandomState,
 }
 

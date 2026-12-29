@@ -1,5 +1,3 @@
-//! Reading messages from a connection and copying bodies between connections.
-
 use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io::{self, Write};
@@ -20,46 +18,30 @@ use crate::alarm::Alarm;
 use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
 const READ_SIZE: usize = 16 * 1024;
-/// The largest message head, with its empty line. Every interim response has this much to itself.
 const MAX_HEAD: usize = 1024 * 1024;
 
-/// How long an answer may pause before the server is told that the rest of its request will not come.
 const PAUSE: Duration = Duration::from_secs(5);
 
-/// How far the request has got, which decides whether a silent server is late.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress {
-    /// The client or the server is still busy with the request.
     Sending,
-    /// The client waits for `100 Continue` since this moment.
     AwaitingContinue(Instant),
-    /// The final answer has begun, but the request goes on. This is when a part of it last came.
     Overlapping(Instant),
-    /// The whole request went out at this moment.
     Sent(Instant),
-    /// The server stopped taking the request at this moment. It may have answered before that.
     Refused(Instant),
 }
 
-/// The limit on each wait for response bytes. Time spent sending the request does not count,
-/// however early the reading began.
 #[derive(Debug)]
 pub struct Patience {
     limit: Option<Duration>,
     progress: Mutex<Progress>,
     pub consumed: AtomicBool,
     pub interim: AtomicBool,
-    /// The upload waits for the client rather than for the server.
     starved: AtomicBool,
-    /// A read of the response is waiting.
     listening: AtomicBool,
-    /// Set when the upload has stopped before its end. From then on `heard` is kept.
     stopped: AtomicBool,
-    /// Only the end of the connection ends the answer.
     pub until_close: AtomicBool,
-    /// When the latest read of the response began.
     heard: Mutex<Option<Instant>>,
-    /// The moment at which the limit passed, however much later that was noticed.
     ran_out: OnceLock<Instant>,
 }
 
@@ -79,7 +61,6 @@ impl Patience {
         }
     }
 
-    /// Whether the limit passed, and did so before `end`.
     pub fn ran_out_before(&self, end: Option<Instant>) -> bool {
         self.ran_out
             .get()
@@ -94,7 +75,6 @@ impl Patience {
         *self.progress.lock().unwrap_or_else(PoisonError::into_inner) = progress;
     }
 
-    /// Notes that the client may send its body, unless the final answer has begun.
     pub fn may_send(&self) {
         let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
         if let Progress::AwaitingContinue(_) = *progress {
@@ -102,8 +82,6 @@ impl Patience {
         }
     }
 
-    /// Notes that the final answer has begun. From here on silence in both directions counts.
-    /// Returns whether the client may go on with its body, rather than still waiting to be asked.
     pub fn answer_begins(&self) -> bool {
         let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
         let invited = *progress == Progress::Sending;
@@ -120,8 +98,6 @@ impl Patience {
         }
     }
 
-    /// Ends when the server has taken nothing of an upload that outlives its answer for the whole
-    /// limit. The client may take its time as before the answer.
     pub async fn upload_stalls(&self) {
         let Some(limit) = self.limit else {
             return std::future::pending().await;
@@ -142,14 +118,8 @@ impl Patience {
         }
     }
 
-    /// Ends when the server has sent nothing for a while, now that its upload has stopped. It may
-    /// wait for the end of the request then. Telling it any earlier could cost the client the
-    /// answer, since some servers drop what they still have to send at that end.
-    ///
-    /// Only silence counts: while the client is slow to take the answer nobody listens.
-    ///
-    /// Never ends for an answer without a length. If the server dropped the rest of that one, the
-    /// client would take the cut text for the whole.
+    /// Some servers drop what they still have to send when they see the end of the request. So the
+    /// server hears of it only after a silence, and never when its answer has no length.
     pub async fn answer_pauses(&self) {
         let pause = self.limit.map_or(PAUSE, |limit| PAUSE.min(limit / 2));
         let pause = pause.max(Duration::from_millis(1));
@@ -174,7 +144,6 @@ impl Patience {
         }
     }
 
-    /// Runs one read of the request, noting that it is the client's turn.
     async fn hear<T>(&self, read: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         self.starved.store(true, Ordering::Relaxed);
         let result = read.await;
@@ -183,7 +152,6 @@ impl Patience {
         result
     }
 
-    /// Runs one read of the response under the limit.
     async fn wait<T>(
         &self,
         alarm: &mut Alarm,
@@ -207,7 +175,6 @@ impl Patience {
         let Some(limit) = self.limit else {
             return read.await;
         };
-        // What is there already needs no clock.
         let mut wait = None;
         poll_fn(|cx| {
             if let Poll::Ready(result) = read.as_mut().poll(cx) {
@@ -237,19 +204,14 @@ impl Patience {
     }
 }
 
-/// The reading side of a connection with the bytes read ahead.
 pub struct Source<'a, R> {
     io: &'a mut R,
     buf: &'a mut BytesMut,
-    /// The limit on each wait, when this is a response.
     patience: Option<(&'a Patience, &'a mut Alarm)>,
-    /// Hears of every arrival, when this is the request that an answer waits for.
     listener: Option<&'a Patience>,
-    /// What reading the last head has already found out about it.
     outline: Option<Outline>,
 }
 
-/// Why no head could be read.
 #[derive(Debug, thiserror::Error)]
 pub enum ReadError {
     #[error("connection closed")]
@@ -275,7 +237,6 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
         }
     }
 
-    /// A request body, whose arrival `listener` takes into account for the answer.
     pub fn heard_by(io: &'a mut R, buf: &'a mut BytesMut, listener: &'a Patience) -> Self {
         Self {
             listener: Some(listener),
@@ -295,7 +256,6 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
         }
     }
 
-    /// Reads whatever is available, returning how much. Zero means the peer has finished.
     async fn fill(&mut self) -> io::Result<usize> {
         self.buf.reserve(READ_SIZE);
         let mut reader = (&mut *self.io).take(READ_SIZE as u64);
@@ -307,7 +267,6 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
         }
     }
 
-    /// Waits until something has arrived, or the peer has finished.
     pub async fn arrival(&mut self) -> io::Result<()> {
         if self.buf.is_empty() {
             self.fill().await?;
@@ -315,7 +274,6 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
         Ok(())
     }
 
-    /// Reads a request head, skipping the empty lines some clients send before it.
     pub async fn request_head(&mut self) -> Result<Bytes, ReadError> {
         loop {
             super::head::skip_empty_lines(self.buf);
@@ -344,9 +302,8 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
         }
     }
 
-    /// Reads a response head. Each line may end in CRLF or LF. Leave all following bytes untouched.
-    ///
-    /// The limit counts what has arrived, so a line that never ends cannot get round it.
+    /// Reads a response head; lines may end in CRLF or LF. The limit counts arrived bytes,
+    /// so a line that never ends cannot get round it.
     pub async fn head(&mut self) -> Result<Bytes, ReadError> {
         if self.buf.is_empty() {
             self.fill_head().await?;
@@ -377,9 +334,7 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
         }
     }
 
-    /// Takes a head that has arrived whole and in the usual form.
     fn outlined_head(&mut self) -> Option<Bytes> {
-        // The limit is for the careful way.
         self.outline = Some(&self.buf[..])
             .filter(|buf| buf.len() <= MAX_HEAD)
             .and_then(Outline::new);
@@ -387,7 +342,6 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
         Some(self.buf.split_to(end).freeze())
     }
 
-    /// The outline of the head that was read last.
     pub fn outline(&mut self) -> Option<Outline> {
         self.outline.take()
     }
@@ -401,7 +355,6 @@ impl<'a, R: AsyncRead + Unpin> Source<'a, R> {
     }
 }
 
-/// The way to the server, which notes each piece of the request that it takes.
 pub struct Noted<'a, W> {
     inner: &'a mut W,
     patience: &'a Patience,
@@ -441,17 +394,13 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Noted<'_, W> {
     }
 }
 
-/// How many bytes to collect before writing them: a head, and all that was read with it.
 const GATHER: usize = READ_SIZE + 4096;
-/// How many unused buffers a thread keeps.
 const SPARE: usize = 16;
 
 thread_local! {
     static BUFFERS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Collects small writes to a connection, so that a head goes out together with the first of its
-/// body. The buffer goes back to the thread for the next message.
 #[derive(Debug)]
 pub struct Gather<W> {
     inner: W,
@@ -469,7 +418,6 @@ impl<W> Gather<W> {
         }
     }
 
-    /// Has any part of this message left the buffer for the writer?
     pub(crate) fn started(&self) -> bool {
         self.started
     }
@@ -478,7 +426,6 @@ impl<W> Gather<W> {
         &self.inner
     }
 
-    /// Where to append a message head.
     pub fn head(&mut self) -> &mut Vec<u8> {
         &mut self.buf
     }
@@ -487,7 +434,6 @@ impl<W> Gather<W> {
 impl<W> Drop for Gather<W> {
     fn drop(&mut self) {
         let mut buf = std::mem::take(&mut self.buf);
-        // One huge head should not take up memory for ever.
         if buf.capacity() > 2 * GATHER {
             return;
         }
@@ -530,22 +476,17 @@ impl<W: AsyncWrite + Unpin> Gather<W> {
         self.inner.flush().await
     }
 
-    /// Ends the sending, after everything has been flushed.
     pub async fn shutdown(&mut self) -> io::Result<()> {
         self.inner.shutdown().await
     }
 }
 
-/// How a body is written out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Coding {
-    /// The bytes as they are, framed by a Content-Length or by the end of the connection.
     Identity,
-    /// In chunks, with the trailers when `trailers` is set.
     Chunked { trailers: bool },
 }
 
-/// What stopped a body half way.
 #[derive(Debug, thiserror::Error)]
 pub enum CopyError {
     #[error("reading the body: {0}")]
@@ -556,10 +497,6 @@ pub enum CopyError {
     Write(io::Error),
 }
 
-/// Copies one body from `source` to `out`, and flushes it.
-///
-/// `out` may hold a message head: it goes out together with the first of the body, and always
-/// before waiting for more.
 pub async fn copy_body<R, W>(
     source: &mut Source<'_, R>,
     framing: Framing,
@@ -571,8 +508,6 @@ where
     W: AsyncWrite + Unpin + Socket,
 {
     let mut decoder = Decoder::new(framing);
-    // A body that is far from whole probably goes on with a lot. Clients often send only the start
-    // of it with the head. If little comes, the rest is copied.
     let mut arrived = WORTH_SPLICING;
     let mut can_splice = true;
     loop {
@@ -631,9 +566,6 @@ where
     }
 }
 
-/// Splices the rest of a body that needs no decoding, or as much of it as comes in large pieces.
-/// Returns the size of the last piece, which is zero when the peer has finished, or `None` when
-/// the rest has to be copied.
 async fn splice_body<R, W>(
     source: &mut Source<'_, R>,
     decoder: &mut Decoder,

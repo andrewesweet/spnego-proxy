@@ -1,17 +1,13 @@
-//! Where a message body ends, and the decoding of chunked bodies.
-
 use bytes::{Buf, Bytes, BytesMut};
 
 use super::head::{Fields, RequestHead, ResponseHead, Version, find_end};
 use super::name;
 
-/// How the end of a body is found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Framing {
     None,
     Length(u64),
     Chunked,
-    /// The body ends when the sender closes the connection. Only responses can use this.
     UntilClose,
 }
 
@@ -25,7 +21,6 @@ pub enum FramingError {
     Both,
 }
 
-/// The one length that all `Content-Length` values agree on.
 pub(crate) fn content_length(fields: &Fields) -> Result<Option<u64>, FramingError> {
     let mut length = None;
     for value in fields.get_all(name::CONTENT_LENGTH) {
@@ -46,7 +41,6 @@ pub(crate) fn content_length(fields: &Fields) -> Result<Option<u64>, FramingErro
     Ok(length)
 }
 
-/// Whether the body is chunked. `chunked` alone is the only coding understood here.
 fn is_chunked(fields: &Fields, version: Version) -> Result<bool, FramingError> {
     if !fields.contains(name::TRANSFER_ENCODING) {
         return Ok(false);
@@ -78,8 +72,8 @@ pub fn request_framing(head: &RequestHead) -> Result<Framing, FramingError> {
         }
     }
     match (chunked, length) {
-        // RFC 9112 §6.1 allows a proxy to refuse this, which leaves no room for a disagreement
-        // with the next server about where the request ends.
+        // RFC 9112 §6.1 allows refusing both framings, leaving no disagreement about
+        // where the request ends.
         (true, Some(_)) => Err(FramingError::Both),
         (true, None) => Ok(Framing::Chunked),
         (false, Some(length)) => Ok(Framing::Length(length)),
@@ -87,15 +81,12 @@ pub fn request_framing(head: &RequestHead) -> Result<Framing, FramingError> {
     }
 }
 
-/// What the fields of a final response say about its body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResponseBody {
     pub framing: Framing,
-    /// The declared length, which an answer to HEAD has without a body.
     pub length: Option<u64>,
     pub chunked: bool,
-    /// The sender gave two framings, or one that its version does not have (RFC 9112 §6.1), so
-    /// nothing after this message can be trusted.
+    /// Two framings, or one the version lacks (RFC 9112 §6.1); nothing after can be trusted.
     pub suspect: bool,
 }
 
@@ -103,7 +94,7 @@ pub fn response_body(head: &ResponseHead, method: &[u8]) -> Result<ResponseBody,
     let suspect = head.fields.contains(name::TRANSFER_ENCODING)
         && (head.fields.contains(name::CONTENT_LENGTH) || head.version == Version::Http10);
     if matches!(head.status, 100..200 | 204) {
-        // These have no body, whatever their fields say.
+        // 1xx and 204 have no body, whatever their fields say.
         return Ok(ResponseBody {
             framing: Framing::None,
             length: None,
@@ -113,11 +104,11 @@ pub fn response_body(head: &ResponseHead, method: &[u8]) -> Result<ResponseBody,
     }
     let bodiless = method == b"HEAD" || head.status == 304;
     let chunked = match is_chunked(&head.fields, head.version) {
-        // No body follows, so a coding that is not understood does no harm. It is not passed on.
+        // No body follows, so an unknown coding does no harm and is not passed on.
         Err(_) if bodiless => false,
         chunked => chunked?,
     };
-    // Transfer-Encoding overrides Content-Length, so then its value does not matter.
+    // Transfer-Encoding overrides Content-Length.
     let length = if head.fields.contains(name::TRANSFER_ENCODING) {
         None
     } else {
@@ -137,32 +128,25 @@ pub fn response_body(head: &ResponseHead, method: &[u8]) -> Result<ResponseBody,
     })
 }
 
-/// The longest chunk-size line, extensions included.
 const MAX_SIZE_LINE: usize = 4096;
-/// The largest trailer section.
 const MAX_TRAILERS: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error("malformed chunked body")]
 pub struct Malformed;
 
-/// One step of decoding a body.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Piece {
     Data(BytesMut),
-    /// The end of the body, with the trailer fields of a chunked one.
     End(Fields),
-    /// The buffer holds nothing complete: read more.
     Starved,
 }
 
-/// Takes a body apart as its bytes arrive.
 #[derive(Debug)]
 pub struct Decoder(State);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
-    /// This many bytes of a body with a known length are left.
     Length(u64),
     UntilClose,
     ChunkSize,
@@ -173,7 +157,6 @@ enum State {
 }
 
 impl Decoder {
-    /// How many bytes are left of a body that needs no decoding.
     pub fn plain(&self) -> Option<u64> {
         match self.0 {
             State::Length(left) => Some(left),
@@ -182,7 +165,6 @@ impl Decoder {
         }
     }
 
-    /// Takes note of plain bytes that did not come through the buffer.
     pub fn passed(&mut self, count: u64) {
         if let State::Length(left) = &mut self.0 {
             *left = left.saturating_sub(count);
@@ -198,7 +180,6 @@ impl Decoder {
         })
     }
 
-    /// Whether the sender closing now ends the body rather than cutting it short.
     pub fn close_is_end(&self) -> bool {
         self.0 == State::UntilClose
     }
@@ -261,13 +242,11 @@ impl Decoder {
     }
 }
 
-/// Takes up to `limit` bytes off the front of `buf`.
 fn take(buf: &mut BytesMut, limit: u64) -> BytesMut {
     let available = usize::try_from(limit).map_or(buf.len(), |limit| limit.min(buf.len()));
     buf.split_to(available)
 }
 
-/// Takes one `<hex>[;extension]CRLF` line. Extensions are dropped.
 fn take_size_line(buf: &mut BytesMut) -> Result<Option<u64>, Malformed> {
     let window = &buf[..buf.len().min(MAX_SIZE_LINE)];
     let Some(lf) = window.iter().position(|&b| b == b'\n') else {
@@ -294,7 +273,6 @@ fn take_size_line(buf: &mut BytesMut) -> Result<Option<u64>, Malformed> {
     Ok(Some(size))
 }
 
-/// Takes the trailer section with its closing empty line.
 fn take_trailers(buf: &mut BytesMut) -> Result<Option<Fields>, Malformed> {
     if buf.starts_with(b"\r\n") {
         buf.advance(2);
@@ -311,8 +289,7 @@ fn take_trailers(buf: &mut BytesMut) -> Result<Option<Fields>, Malformed> {
     Fields::parse(&section).map(Some).ok_or(Malformed)
 }
 
-/// Whether a trailer field may be passed on. Fields that control framing, routing or
-/// authentication may not arrive after the body (RFC 9110 §6.5.1).
+/// Fields that control framing, routing or authentication may not trail (RFC 9110 §6.5.1).
 pub fn may_trail(name: &[u8]) -> bool {
     const FORBIDDEN: &[&str] = &[
         "Transfer-Encoding",

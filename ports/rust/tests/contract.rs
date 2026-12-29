@@ -1,6 +1,3 @@
-//! Kerberos against a KDC that this file plays, so that a test decides what each grant holds. The
-//! KDC knows every key and can read the authenticators that the proxy makes.
-
 use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -151,8 +148,7 @@ fn password_key(password: &str, salt: &str, kind: i32) -> Vec<u8> {
     let (mut password, mut salt) = (password.as_bytes().to_vec(), salt.as_bytes().to_vec());
     let mut out = vec![0; 32];
     let (text, salt, mut made) = (data(&mut password), data(&mut salt), key(&mut out));
-    // SAFETY: as in `encrypt`. The library puts a new allocation into `made`, which is copied. The
-    // test process does not free it.
+    // SAFETY: as in `encrypt`. `made` receives a new allocation, which is copied.
     unsafe {
         let code = ffi::krb5_c_string_to_key(
             std::ptr::null_mut(),
@@ -172,7 +168,6 @@ fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
     [&[tag, 0x82], &length[..], &content].concat()
 }
 
-/// A SEQUENCE of numbered fields.
 fn sequence(fields: &[(u8, Vec<u8>)]) -> Vec<u8> {
     let fields: Vec<_> = fields.iter().map(|(n, v)| der(0xa0 | n, &[v])).collect();
     der(0x30, &[&fields.concat()])
@@ -187,7 +182,6 @@ fn time(at: SystemTime) -> Vec<u8> {
     der(0x18, &[at.strftime("%Y%m%d%H%M%SZ").to_string().as_bytes()])
 }
 
-/// The tag and the content of the first element, and what follows it.
 fn split(text: &[u8]) -> (u8, &[u8], &[u8]) {
     let (length, start) = match text[1] {
         long @ 0x81.. => {
@@ -208,7 +202,6 @@ fn inside(text: &[u8]) -> &[u8] {
     split(text).1
 }
 
-/// The element in a numbered field of a SEQUENCE.
 fn field(text: &[u8], number: u8) -> &[u8] {
     let mut rest = inside(text);
     while !rest.is_empty() {
@@ -232,22 +225,16 @@ fn encrypted(cipher: &[u8], kind: i32) -> Vec<u8> {
     ])
 }
 
-/// What the KDC does next, and what it has seen.
 struct Plan {
     realm: String,
-    /// When a TGT starts and ends, in seconds from now.
     login: (i64, i64),
-    /// The session keys of the service tickets to grant.
     service: VecDeque<Vec<u8>>,
     logins: usize,
     services: usize,
-    /// Whether a login has to prove that it knows this password, with its AES256 key.
     proof: Option<&'static str>,
-    /// The encryption type of the answer to a login.
     kind: i32,
 }
 
-/// The encrypted time of a login, if it brings one.
 fn proof_of(message: &[u8]) -> Option<Vec<u8>> {
     let mut fields = inside(message);
     while split(fields).0 != 0xa3 {
@@ -314,7 +301,6 @@ impl Plan {
                 let Some(proof) = proof_of(message) else {
                     return asks_for_proof(&self.realm, &salt);
                 };
-                // Any other password would panic here, and the login would get no answer.
                 decrypt(&password_key(password, &salt, AES256), 1, cipher(&proof));
             }
             let key = password_key(PASSWORD, &salt, self.kind);
@@ -414,16 +400,13 @@ static KDCS: LazyLock<[Kdc; 4]> = LazyLock::new(|| {
     kdcs
 });
 
-/// What the system clock of this process shows, in seconds, or zero for the real time. A stopped
-/// clock makes a repeated time likely.
 static WALL: AtomicU64 = AtomicU64::new(0);
 
-/// Takes the place of the C library's function for all Rust code in this process. libkrb5 keeps the
-/// real time.
+/// Replaces libc's `clock_gettime` for Rust code; libkrb5 keeps the real time.
 ///
 /// # Safety
 ///
-/// As for the original: `time` can hold the result.
+/// `time` can hold the result.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn clock_gettime(clock: libc::clockid_t, time: *mut libc::timespec) -> i32 {
     let wall = WALL.load(Ordering::SeqCst);
@@ -440,7 +423,6 @@ unsafe extern "C" fn clock_gettime(clock: libc::clockid_t, time: *mut libc::time
     i32::try_from(result).unwrap_or(-1)
 }
 
-/// The tests share one clock, so one runs at a time. Ends with the real time.
 struct Turn(#[allow(dead_code, reason = "held for its end")] MutexGuard<'static, ()>);
 
 fn turn() -> Turn {
@@ -491,7 +473,6 @@ impl Proxy {
         self.runtime.block_on(self.tokens.get())
     }
 
-    /// How many TGTs and service tickets were asked for.
     fn traffic(&self) -> (usize, usize) {
         let plan = self.kdc.lock().unwrap();
         (plan.logins, plan.services)
@@ -503,7 +484,6 @@ impl Proxy {
     }
 }
 
-/// The second and the microsecond in the authenticator of a token.
 fn stamp(token: &str, session: &[u8]) -> (u64, u32) {
     let token = STANDARD.decode(token).unwrap();
     let init = split(inside(&token)).2;
@@ -524,7 +504,7 @@ const GOOD: &[u8] = &[1; 32];
 const OTHER: &[u8] = &[2; 32];
 const UNUSABLE: &[u8] = &[3; 5];
 
-/// BREAKER-9 and 11. The clock runs hours ahead for a while and is then corrected.
+/// BREAKER-9 and 11.
 #[test]
 fn clock_steps() {
     const COOLDOWN: Duration = Duration::from_secs(2);
@@ -532,14 +512,12 @@ fn clock_steps() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let (now, ahead) = (now.as_secs(), now.as_secs() + 3600);
     let step = |seconds| WALL.store(seconds, Ordering::SeqCst);
-    // The KDC and libkrb5 agree on this time.
     step(now);
     let proxy = Proxy::start(0, 1, COOLDOWN);
 
     proxy.grant(&[UNUSABLE, GOOD]);
     assert!(proxy.token().is_err());
     let failed = Instant::now();
-    // Neither a step to the end of the period nor one to long before it counts.
     for wall in [ahead, now - 3600] {
         step(wall);
         let refused = proxy.token();
@@ -561,7 +539,7 @@ fn clock_steps() {
     proxy.stop();
 }
 
-/// BREAKER-8. libkrb5 accepts such a grant and then cannot make a token with its key.
+/// BREAKER-8.
 #[test]
 fn unusable_service_key() {
     const COOLDOWN: Duration = Duration::from_secs(1);
@@ -569,12 +547,10 @@ fn unusable_service_key() {
     let proxy = Proxy::start(1, 2, COOLDOWN);
     proxy.grant(&[UNUSABLE, UNUSABLE, GOOD, UNUSABLE, OTHER]);
 
-    // Each is a failed attempt, and the second opens the breaker.
     let error = proxy.token().unwrap_err();
     assert!(matches!(error, AuthError::Temporary { .. }), "{error:?}");
     let error = proxy.token().unwrap_err();
     assert!(matches!(error, AuthError::BreakerOpen { .. }), "{error:?}");
-    // A held ticket would serve this in spite of the breaker.
     assert!(proxy.token().is_err());
     assert_eq!(proxy.traffic(), (1, 2));
 
@@ -582,7 +558,6 @@ fn unusable_service_key() {
     stamp(&proxy.token().unwrap(), GOOD);
     assert_eq!(proxy.traffic(), (1, 3));
 
-    // The upstream refuses the ticket. Its replacement is unusable, so it stays.
     let issue = |retry| proxy.runtime.block_on(proxy.tokens.issue(retry)).unwrap();
     let (_, used) = issue(None);
     let (token, _) = issue(Some(used));
@@ -595,7 +570,7 @@ fn unusable_service_key() {
     proxy.stop();
 }
 
-/// LIBRARY-6. The clocks differ by less than the tolerance, which does not extend the lifetime.
+/// LIBRARY-6.
 #[test]
 fn an_expired_tgt_asks_for_no_service_ticket() {
     let _turn = turn();
@@ -612,8 +587,6 @@ fn an_expired_tgt_asks_for_no_service_ticket() {
     proxy.stop();
 }
 
-/// The proxy makes the key for the proof itself. A KDC may still encrypt its answer for another type
-/// of the same password, and may ask for no proof at all.
 #[test]
 fn a_login_works_with_the_key_of_any_type() {
     let _turn = turn();
@@ -635,7 +608,6 @@ fn a_login_works_with_the_key_of_any_type() {
         }
         proxy.grant(&[GOOD]);
         stamp(&proxy.token().unwrap(), GOOD);
-        // One question and one proof, or no question.
         let expected = if proof.is_some() { 2 } else { 1 };
         assert_eq!(proxy.traffic(), (logins + expected, services + 1));
         proxy.stop();

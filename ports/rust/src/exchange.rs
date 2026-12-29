@@ -1,5 +1,3 @@
-//! One request and its response, between a client connection and a server connection.
-
 use std::cell::Cell;
 use std::future::poll_fn;
 use std::io;
@@ -29,62 +27,41 @@ use crate::http::wire::{
 use crate::log;
 use crate::splice::Socket;
 
-/// How long to keep reading from a client that has been told the connection is over. Closing with
-/// unread data would send a reset, which can destroy the response before the client reads it.
+/// How long to read from a client after telling it the connection is over. Closing with unread
+/// data sends a reset that can destroy the response before the client reads it.
 pub const LINGER: Duration = Duration::from_secs(5);
 
-/// What a relayed response leaves behind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Done {
-    /// Both connections can carry another exchange.
     Reusable,
-    /// The connections end here.
     Closing,
-    /// They end here, and the client may still be sending the rest of its request.
     Unread,
 }
 
-/// How an exchange failed, and so what the client can still be told.
 #[derive(Debug)]
 pub enum Failure {
-    /// Nothing of a final response has been sent, so this one can be.
     Answer(ProxyError, String),
-    /// The request was fully consumed and no interim response was sent.
     Reusable(ProxyError, String),
-    /// The response broke off half way. The client must not take it for a complete one.
     CutShort(String),
-    /// The client connection is of no more use.
     ClientGone(String),
 }
 
-/// What the response depends on besides the server.
 #[derive(Clone, Debug)]
 pub struct Terms<'a> {
     pub method: &'a [u8],
     pub client: Version,
-    /// The client holds the body back until it is told to continue.
     pub expects_continue: bool,
-    /// The client connection ends with this response, whatever the server says.
     pub closing: bool,
-    /// The server is the upstream proxy, where a 407 is about this proxy's own login.
     pub authenticated: bool,
     pub pseudonym: &'a str,
     pub response_timeout: Option<Duration>,
     pub shutdown: &'a CancellationToken,
 }
 
-/// The version of a message as Via writes it.
 pub fn version_digits(version: Version) -> &'static [u8] {
     &version.as_str().as_bytes()[5..]
 }
 
-/// Sends `head` and the request body, and relays the response. The two overlap: a server may
-/// answer before it has the whole body, and a client may wait for `100 Continue` to send it.
-///
-/// An error answer ends the upload. After any other the server gets the rest of it. A server whose
-/// upload has stopped learns of that end only when its answer pauses.
-///
-/// `alarm` keeps the limits on the waits for the server.
 pub async fn exchange<C, S>(
     client: (&mut C, &mut BytesMut),
     server: (&mut S, &mut BytesMut),
@@ -104,7 +81,6 @@ where
     patience.consumed.store(bodiless, Ordering::Relaxed);
     let mut head = head;
     if bodiless && sent_at_once(&mut server_write, &mut head).await {
-        // Nothing is left that could overlap with the answer.
         patience.set(Progress::Sent(Instant::now()));
         let mut source = Source::with_patience(&mut server_read, server.1, &patience, alarm);
         let result = async {
@@ -150,8 +126,7 @@ where
         tokio::pin!(answer);
         let mut answer_first = true;
         loop {
-            // They take turns at being first. Either could use up what tokio lets a task do in one
-            // go, each time, and the other would then never see that its socket is ready.
+            // They take turns: either could use up tokio's task budget every time and starve the other.
             let event = poll_fn(|cx| {
                 answer_first = !answer_first;
                 let ended = course.upload_ends.load(Ordering::Relaxed);
@@ -164,7 +139,6 @@ where
                         return Poll::Ready(Event::Uploaded(outcome));
                     }
                 }
-                // The upload may have had its turn before the answer ended it.
                 if course.upload_ends.load(Ordering::Relaxed) != ended {
                     cx.waker().wake_by_ref();
                 }
@@ -173,13 +147,10 @@ where
             match event.await {
                 Event::Uploaded(outcome) => {
                     sending = false;
-                    // There is none if the upload stopped after the answer had begun.
                     if let Some(outcome) = outcome {
                         patience.set(after_upload(outcome)?);
                     }
                 }
-                // Part of the request may still be unread. Then neither connection can be reused, as
-                // `relay_response` has seen in the progress.
                 Event::Answered(result) => break result,
             }
         }
@@ -205,11 +176,9 @@ where
     }
 }
 
-/// Sends as much of `head` as the server takes now. Returns whether that was all of it.
 async fn sent_at_once<W: AsyncWrite + Unpin>(server: &mut W, head: &mut &[u8]) -> bool {
     poll_fn(|cx| {
         if !head.is_empty() {
-            // An error comes back with the next write.
             let Poll::Ready(Ok(sent)) = Pin::new(&mut *server).poll_write(cx, head) else {
                 return Poll::Ready(false);
             };
@@ -221,7 +190,6 @@ async fn sent_at_once<W: AsyncWrite + Unpin>(server: &mut W, head: &mut &[u8]) -
     .await
 }
 
-/// The client can go on after a failure if its request is over and no answer to it has begun.
 fn softened(failure: Failure, patience: &Patience, terms: &Terms<'_>) -> Failure {
     match failure {
         Failure::Answer(error, text)
@@ -235,22 +203,14 @@ fn softened(failure: Failure, patience: &Patience, terms: &Terms<'_>) -> Failure
     }
 }
 
-/// What the two directions of an exchange tell each other.
 #[derive(Default)]
 struct Course {
-    /// A server can answer before the upload finishes. The final head may still be buffered when
-    /// the client stops sending the request.
     server_answered: AtomicBool,
-    /// All of the answer has been relayed, or it failed.
     answer_over: AtomicBool,
-    /// No more of the request goes out, although it is not whole.
     upload_ends: AtomicBool,
-    /// Without this a client that waited to be asked for its body will not send it any more.
     uploading: AtomicBool,
 }
 
-/// Sends the request until it is whole or refused. An upload that stops after the answer has begun
-/// has no outcome: this then goes on until the server has been told, if the answer needs that.
 async fn send_request<R, W>(
     client: (&mut R, &mut BytesMut),
     server: &mut W,
@@ -277,7 +237,6 @@ where
         .await
     };
     match outcome {
-        // The answer has begun and does not depend on the rest of the request.
         Some(Err(_)) if course.server_answered.load(Ordering::Relaxed) => {
             course.upload_ends.store(true, Ordering::Relaxed);
             patience.set(Progress::Refused(Instant::now()));
@@ -287,14 +246,12 @@ where
     }
     if !course.answer_over.load(Ordering::Relaxed) {
         patience.answer_pauses().await;
-        // With TLS this first finishes a record that the stop cut in half. That may take until the
-        // server reads again, and before that it could not see the end either.
+        // With TLS this first finishes a record that was cut in half. The server may have to read for it.
         let _ = server.shutdown().await;
     }
     None
 }
 
-/// Sends `head` and the whole body.
 async fn upload<R, W>(
     client: (&mut R, &mut BytesMut),
     server: &mut W,
@@ -317,7 +274,6 @@ where
     };
     let mut source = Source::heard_by(client.0, client.1, patience);
     if terms.expects_continue && !matches!(framing, Framing::None | Framing::Length(0)) {
-        // The server's turn: it may not keep the client waiting for longer than the limit.
         out.flush().await.map_err(CopyError::Write)?;
         patience.set(Progress::AwaitingContinue(Instant::now()));
         source.arrival().await.map_err(CopyError::Read)?;
@@ -327,11 +283,9 @@ where
     copy_body(&mut source, framing, &mut out, coding).await
 }
 
-/// How far the request has got when nothing more of it will be sent.
 fn after_upload(outcome: Result<(), CopyError>) -> Result<Progress, Failure> {
     match outcome {
         Ok(()) => Ok(Progress::Sent(Instant::now())),
-        // A server that stopped listening may still have answered, so keep reading.
         Err(CopyError::Write(_)) => Ok(Progress::Refused(Instant::now())),
         Err(CopyError::Malformed) => Err(Failure::Answer(
             ProxyError::BadRequest,
@@ -346,7 +300,6 @@ enum Event<U, A> {
     Answered(A),
 }
 
-/// Passes on the rest of an upload whose answer is complete, for as long as the server takes it.
 async fn finish_upload<T>(
     mut send: Pin<&mut impl Future<Output = T>>,
     server: &mut (impl AsyncRead + Unpin),
@@ -358,8 +311,6 @@ async fn finish_upload<T>(
             biased;
             _ = &mut send => return,
             read = async { server.read(&mut [0; 1]).await }, if watched => match read {
-                // The server may have closed only its sending. If not, it refuses the next write.
-                // Any bytes here belong to no answer, and must not keep this loop busy.
                 Ok(_) => watched = false,
                 Err(_) => return,
             },
@@ -368,7 +319,6 @@ async fn finish_upload<T>(
     }
 }
 
-/// Reads up to the final response head, relaying the interim responses before it.
 pub async fn final_head<R, W>(
     source: &mut Source<'_, R>,
     client: &mut W,
@@ -454,7 +404,6 @@ where
     }
 }
 
-/// What a failed read of an answer means.
 pub(crate) fn broken(error: &io::Error) -> ProxyError {
     if error.kind() == io::ErrorKind::TimedOut {
         ProxyError::ResponseTimeout
@@ -463,7 +412,6 @@ pub(crate) fn broken(error: &io::Error) -> ProxyError {
     }
 }
 
-/// Relays a final response and its body. Returns whether the connections can be used again.
 pub async fn relay_response<R, W>(
     head: ResponseHead,
     source: &mut Source<'_, R>,
@@ -508,8 +456,7 @@ where
     response_head(head, Some(&body), !reusable, terms, out.head());
     match copy_body(source, body.framing, &mut out, coding).await {
         Ok(()) => {
-            // The client sees the end of such a body only when the sending ends, and it may wait
-            // for that before it sends the rest of its request.
+            // The client may wait for the end of such a body before it sends the rest of its request.
             let until_close =
                 body.framing == Framing::UntilClose || (body.chunked && coding == Coding::Identity);
             if until_close && matches!(patience.progress(), Progress::Overlapping(_)) {
@@ -518,8 +465,6 @@ where
             Ok(reusable)
         }
         Err(error @ CopyError::Write(_)) => Err(Failure::ClientGone(error.to_string())),
-        // A bad chunk can arrive with the head. Discard both while they
-        // are still buffered. Reading more (including EOF) flushes them first.
         Err(error @ CopyError::Malformed) if !out.started() => Err(Failure::Answer(
             ProxyError::UnparseableResponse,
             error.to_string(),
@@ -538,11 +483,9 @@ fn join(head: &ResponseHead, name: Name<'_>) -> String {
 }
 
 thread_local! {
-    /// The second of the last date, and that date as text.
     static DATE: Cell<(u64, [u8; 29])> = const { Cell::new((u64::MAX, [0; 29])) };
 }
 
-/// The time now, as in `Sun, 06 Nov 1994 08:49:37 GMT`.
 pub(crate) fn http_date() -> [u8; 29] {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -567,8 +510,7 @@ fn date_text(second: u64) -> [u8; 29] {
         .expect("every year from 1970 to 9999 has this form")
 }
 
-/// Writes a response head for the client. Interim responses and successful
-/// CONNECTs have no HTTP body and must carry no framing fields.
+/// Interim responses and successful CONNECTs have no body and carry no framing fields.
 pub(crate) fn response_head(
     mut head: ResponseHead,
     body: Option<&ResponseBody>,
@@ -629,7 +571,6 @@ mod tests {
     fn dates_have_the_form_of_http() {
         assert_eq!(&date_text(784_111_777), b"Sun, 06 Nov 1994 08:49:37 GMT");
         assert_eq!(&date_text(u64::MAX), b"Thu, 30 Dec 9999 22:00:00 GMT");
-        // The remembered text goes with its second.
         let before = date_text(0);
         DATE.set((0, before));
         assert_ne!(http_date(), before);

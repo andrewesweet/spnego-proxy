@@ -1,6 +1,3 @@
-//! Requests that follow each other on one connection and differ only in the path or in some values. The proxy has a
-//! short way for them, and nobody may be able to tell.
-
 mod common;
 
 use std::sync::atomic::Ordering;
@@ -22,8 +19,6 @@ fn ok(body: &str) -> String {
     )
 }
 
-/// A proxy whose upstream answers each request with its path, or with the matching answer of
-/// `odd`. Returns what the upstream receives.
 async fn proxy(
     odd: &'static [(&'static str, &'static str)],
     change: impl FnOnce(&mut Config),
@@ -56,7 +51,6 @@ async fn proxy(
     (proxy, client, receiver)
 }
 
-/// Asks for each path and expects it as the body.
 async fn walk(client: &mut Wire, paths: impl IntoIterator<Item = &str>) {
     for path in paths {
         client.write_all(get(path).as_bytes()).await.expect("send");
@@ -88,12 +82,10 @@ async fn each_request_arrives_as_the_first_did() {
 
 #[tokio::test]
 async fn a_value_that_is_new_for_each_request_arrives() {
-    // The third answer goes the general way, which needs the request once more.
     const ODD: &[(&str, &str)] = &[("/2", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n|WAIT|/2")];
     let (_proxy, mut client, mut received) = proxy(ODD, |_| {}).await;
     for n in 0..12 {
         let path = format!("/{n}");
-        // The second value changes too, but later.
         let lines = format!("X-Trace-Id: {n}{n}\r\nCookie: a={}\r\n\r\n", n / 5);
         let request = get(&path).replace("\r\n\r\n", &format!("\r\n{lines}"));
         client.write_all(request.as_bytes()).await.expect("send");
@@ -150,7 +142,6 @@ async fn a_request_of_another_kind_is_served_as_ever() {
             "{request}"
         );
         assert!(seen.is_none_or(|seen| request.contains(seen)), "{request}");
-        // The upstream takes the body for the start of a head, so that connection is over.
         if !other.starts_with("POST") {
             walk(&mut client, USUAL).await;
         }
@@ -260,7 +251,6 @@ async fn an_answer_that_ends_the_connection_ends_it() {
     }
 }
 
-/// Bytes after an answer are no answer to the next request.
 #[tokio::test]
 async fn stray_bytes_never_answer_a_request() {
     const EVIL: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil";
@@ -340,7 +330,6 @@ async fn the_read_limit_covers_the_wait_and_the_request_together() {
     let took = start.elapsed();
     assert!(took >= limit * 9 / 10 && took < limit * 5 / 4, "{took:?}");
 
-    // Without any byte there is nobody to answer.
     let (_proxy, mut client, _received) = proxy(&[], |c| c.read_timeout = Some(limit)).await;
     walk(&mut client, USUAL).await;
     let (answer, error) = client.read_to_eof().await;
@@ -363,7 +352,6 @@ async fn a_large_answer_and_a_slow_client_get_everything() {
         assert!(answer.body == body.as_bytes());
     }
 
-    // Many answers that the client doesn't read until all of its socket is full.
     let body: &'static str = "0123456789abcde\n".repeat(900).leak();
     let odd = [("/more", &*ok(body).leak())];
     let (_proxy, mut client, _received) = proxy(Vec::from(odd).leak(), |_| {}).await;
@@ -373,7 +361,6 @@ async fn a_large_answer_and_a_slow_client_get_everything() {
             .write_all(get("/more").as_bytes())
             .await
             .expect("send");
-        // Each comes alone, which is what the short way takes.
         tokio::time::sleep(Duration::from_micros(200)).await;
     }
     for _ in 0..1500 {
@@ -427,7 +414,7 @@ async fn a_token_is_fetched_once_for_each_connection() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-/// HTTP-5, HTTP-14. What a request leaves behind when it fails must not reach the next one.
+/// HTTP-5, HTTP-14.
 #[tokio::test]
 async fn a_failed_request_leaves_nothing_to_the_next() {
     const ODD: &[(&str, &str)] = &[("/silent", "WAIT|WAIT|WAIT|WAIT|WAIT|WAIT|WAIT|END")];
@@ -442,7 +429,6 @@ async fn a_failed_request_leaves_nothing_to_the_next() {
         .await
         .expect("send");
     assert_eq!(read_response(&mut client).await.status(), 504);
-    // The limit of the failed request is over, and this one has its own.
     tokio::time::sleep(Duration::from_millis(50)).await;
     client
         .write_all(b"GET / nonsense\r\n\r\n")
@@ -454,7 +440,6 @@ async fn a_failed_request_leaves_nothing_to_the_next() {
     assert!(client.read_to_eof().await.0.is_empty());
 }
 
-/// A direct connection ends when the client moves on to another target, on either way.
 #[tokio::test]
 async fn a_direct_connection_ends_with_the_next_request_to_the_upstream() {
     let direct = scripted(|number, mut wire| async move {

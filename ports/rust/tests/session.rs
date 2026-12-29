@@ -237,8 +237,7 @@ async fn second_request_for_unmatched_host_after_direct_goes_upstream() {
     drop(client);
 }
 
-/// HTTP-8. A CONNECT after a direct exchange chooses its route afresh and opens a new connection,
-/// even when it names the same destination.
+/// HTTP-8.
 #[tokio::test]
 async fn connect_after_a_direct_request_opens_a_fresh_connection_for_the_tunnel() {
     let target = spawn_server(|_| empty_ok()).await;
@@ -282,8 +281,6 @@ async fn connect_after_a_direct_request_opens_a_fresh_connection_for_the_tunnel(
     drop(client);
 }
 
-/// A tunnel that has been quiet has no task, and one read does not take all of this. The other side
-/// begins to read late, so writes block too.
 #[tokio::test]
 async fn a_lot_of_data_after_a_pause_arrives_whole() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -497,8 +494,6 @@ async fn truncated_content_length_upstream_body_never_looks_complete() {
         .expect("upstream task panicked");
 }
 
-/// Once the client sees the head, not even a fault in the first chunk
-/// can replace it. A reset makes a close-delimited HTTP/1.0 body visibly cut.
 #[tokio::test]
 async fn broken_chunks_after_the_first_final_write_cut_the_response() {
     for direct in [false, true] {
@@ -901,7 +896,6 @@ async fn an_answer_before_the_whole_body_ends_the_client_connection() {
         let _ = wire
             .write_all(b"HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\n\r\n")
             .await;
-        // Dropped with the body unread, so the upload fails part of the way.
     })
     .await;
     let (tokens, _) = ok_tokens("tok");
@@ -909,7 +903,6 @@ async fn an_answer_before_the_whole_body_ends_the_client_connection() {
     let mut client = Wire::connect(proxy.addr).await;
     let head = "POST http://example.test/ HTTP/1.1\r\nHost: example.test\r\nContent-Length: 9000000\r\n\r\n";
     client.write_all(head.as_bytes()).await.expect("send head");
-    // The body looks like requests, in case the proxy takes its rest for some.
     let part = "GET http://smuggled.test/ HTTP/1.1\r\nHost: smuggled.test\r\n\r\n".repeat(1000);
     // Once only: to write until it fails would invite a reset, which can destroy the answer.
     client.write_all(part.as_bytes()).await.expect("send part");
@@ -1004,7 +997,7 @@ async fn bytes_after_a_large_response_never_answer_the_next_request() {
     }
 }
 
-/// HTTP-14. A loop error does not spoil the pipelined request behind it.
+/// HTTP-14.
 #[tokio::test]
 async fn a_pipelined_request_after_a_loop_error_gets_its_own_answer() {
     let upstream = spawn_server(|_| empty_ok()).await;
@@ -1034,7 +1027,7 @@ async fn a_pipelined_request_after_a_loop_error_gets_its_own_answer() {
     drop(client);
 }
 
-/// HTTP-14. A complete upload followed by a local error keeps the next pipelined request clean.
+/// HTTP-14.
 #[tokio::test]
 async fn a_pipelined_request_after_a_complete_upload_error_is_answered_in_order() {
     const FIXED: &str = "Content-Length: 8\r\n\r\nbody-one";
@@ -1217,8 +1210,6 @@ async fn an_idle_client_occupies_a_place_and_an_excess_client_gets_an_empty_503(
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     drop((waiting, idle));
-    // The listener is already waiting in accept. When the idle client leaves,
-    // the next client must get its slot without needing a further connection.
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut next = Wire::connect(addr).await;
     next.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
@@ -1231,8 +1222,6 @@ async fn an_idle_client_occupies_a_place_and_an_excess_client_gets_an_empty_503(
     assert!(run.await.unwrap());
 }
 
-/// A plain request on an authenticated connection needs no token. Expiry and
-/// even an open breaker must leave that connection alone.
 #[tokio::test]
 async fn authenticated_keep_alive_skips_due_refresh_and_an_open_breaker() {
     use spnego_proxy::auth::breaker::Breaker;
@@ -1316,28 +1305,19 @@ async fn authenticated_keep_alive_skips_due_refresh_and_an_open_breaker() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
-/// How the client behaves whose upload is refused.
 #[derive(Clone, Copy, Debug)]
 enum Upload {
-    /// It sends 8 KiB and then waits, so nothing that the proxy writes is ever blocked.
     Stalls,
-    /// It never pauses, and the server reads nothing for so long that a write gets stuck.
     Floods,
 }
 
-/// How the server gives its answer of `refused`.
 #[derive(Clone, Copy, Debug)]
 enum Refusal {
-    /// It sends `ref`, reads nothing for a while, and sends the rest when the request has ended.
     WaitsForTheEnd(Duration),
-    /// It sends four parts with this much time between them. It gives up if the request ends.
     InParts(Duration),
-    /// It names no length, waits for this long after `ref`, and closes after the rest. It gives up
-    /// if the request ends.
     WithoutLength(Duration),
 }
 
-/// Reads until the peer ends its sending. Returns whether that was in good order.
 async fn drain(stream: &mut (impl AsyncRead + Unpin)) -> bool {
     let mut rest = vec![0; 65536];
     loop {
@@ -1369,7 +1349,6 @@ async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(stream: S, upload: Upload, re
             write.flush().await.expect("start the body");
             tokio::time::sleep(idle).await;
             let clean = drain(&mut read).await;
-            // Some servers cannot go on after a TLS record that was cut off.
             assert!(clean, "no clean end");
             write.write_all(b"used").await.expect("finish the body");
             write.flush().await.expect("finish the body");
@@ -1394,7 +1373,6 @@ async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(stream: S, upload: Upload, re
     }
 }
 
-/// Runs a refused upload of 16 MiB. Returns how long the client waited for the whole answer.
 async fn refused_upload(
     upload: Upload,
     refusal: Refusal,
@@ -1451,7 +1429,6 @@ async fn refused_upload(
             Upload::Stalls => 8 << 10,
             Upload::Floods => BODY,
         };
-        // The proxy closes the connection at some point, whether or not all of it was sent.
         let _ = write.write_all(&vec![b'x'; size]).await;
         std::future::pending::<()>().await;
     };
@@ -1471,7 +1448,6 @@ async fn refused_upload(
     begin.elapsed()
 }
 
-/// Runs a refused upload on every route and with both clients, all at the same time.
 async fn refused_uploads(refusal: Refusal, limit: Option<Duration>) -> Duration {
     let mut runs = tokio::task::JoinSet::new();
     for upload in [Upload::Stalls, Upload::Floods] {
@@ -1487,12 +1463,10 @@ async fn refused_uploads(refusal: Refusal, limit: Option<Duration>) -> Duration 
     runs.join_all().await.into_iter().min().expect("some runs")
 }
 
-/// HTTP-18. A server may read a request that it refused to its end before it finishes the answer.
-/// It gets that end when it has been silent for 5 s, or for half the response limit.
+/// HTTP-18.
 #[tokio::test]
 async fn a_server_that_waits_for_the_end_of_a_refused_upload_gets_it() {
     let seconds = Duration::from_secs;
-    // The proxy ends its side while a flooded server still reads nothing, in the first two.
     let late = Refusal::WaitsForTheEnd(Duration::from_millis(5500));
     let ready = Refusal::WaitsForTheEnd(Duration::ZERO);
     let (default, unlimited, short, prompt) = tokio::join!(
@@ -1506,8 +1480,7 @@ async fn a_server_that_waits_for_the_end_of_a_refused_upload_gets_it() {
     }
 }
 
-/// HTTP-18. Some servers drop the rest of their answer when the request ends too early. As long as
-/// parts of it keep coming, they must not see an end, however long the whole takes.
+/// HTTP-18.
 #[tokio::test]
 async fn a_server_that_still_answers_a_refused_upload_sees_no_end() {
     tokio::join!(
@@ -1523,8 +1496,7 @@ async fn a_server_that_still_answers_a_refused_upload_sees_no_end() {
     );
 }
 
-/// HTTP-18. If only the end of the connection ends the answer, a server that drops the rest leaves a
-/// cut text that looks complete. So the request does not end before that answer, even in a pause.
+/// HTTP-18.
 #[tokio::test]
 async fn a_refused_upload_does_not_end_before_an_answer_without_a_length() {
     let seconds = Duration::from_secs;
@@ -1535,8 +1507,7 @@ async fn a_refused_upload_does_not_end_before_an_answer_without_a_length() {
     );
 }
 
-/// HTTP-18. The client learns of the error before it has sent its body, and goes on sending for
-/// longer than an ordinary close would wait.
+/// HTTP-18.
 #[tokio::test]
 async fn an_early_error_survives_a_client_that_keeps_sending() {
     let (report, mut uploaded) = tokio::sync::mpsc::unbounded_channel();
@@ -1568,8 +1539,7 @@ async fn an_early_error_survives_a_client_that_keeps_sending() {
     assert_eq!(uploaded.recv().await, Some(0), "the upload went on");
 }
 
-/// TUNNEL-6. The agreement arrives within the limit of the setup, but the only thread is busy until
-/// after it. Then the limit was first, and the client may not hear of a tunnel.
+/// TUNNEL-6.
 #[tokio::test]
 async fn an_agreement_that_is_seen_after_the_setup_limit_opens_no_tunnel() {
     use std::io::{Read, Write};
@@ -1608,8 +1578,7 @@ async fn an_agreement_that_is_seen_after_the_setup_limit_opens_no_tunnel() {
     agreed.join().unwrap();
 }
 
-/// TUNNEL-6. The clock stands still unless this test moves it, so the limits are exact. The second
-/// setup begins while the timers sleep until the limit of the first, and its own limit is earlier.
+/// TUNNEL-6.
 #[tokio::test(start_paused = true)]
 async fn no_setup_gets_a_tunnel_at_its_limit_even_if_a_later_one_ends_earlier() {
     // The clock would jump to the next timer if nothing but the sockets were busy.
@@ -1619,7 +1588,6 @@ async fn no_setup_gets_a_tunnel_at_its_limit_even_if_a_later_one_ends_earlier() 
     for (early, status) in [(1, 200), (0, 504)] {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let mut setups = Vec::new();
-        // The limits are at 5 s and, for the setup that begins a second later, at 3 s.
         for limit in [ms(5000), ms(2000)] {
             let (tokens, _) = ok_tokens("tok");
             let mut config = config(listener.local_addr().unwrap(), tokens);
@@ -1643,7 +1611,6 @@ async fn no_setup_gets_a_tunnel_at_its_limit_even_if_a_later_one_ends_earlier() 
             let (_proxy, mut client, mut upstream) = setups.pop().unwrap();
             let agreement = upstream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
             if early == 0 {
-                // Nothing else runs in between, so the proxy finds the agreement and the limit.
                 agreement.await.unwrap();
                 tokio::time::advance(ms(2000)).await;
             } else {
@@ -1659,7 +1626,7 @@ async fn no_setup_gets_a_tunnel_at_its_limit_even_if_a_later_one_ends_earlier() 
     busy.await.unwrap().unwrap();
 }
 
-/// TUNNEL-6. The first limit counts, also when both have passed before the only thread looks again.
+/// TUNNEL-6.
 #[tokio::test]
 async fn the_first_of_two_limits_names_the_failure_even_when_both_are_seen_late() {
     for (response, setup, expected) in [
@@ -1690,7 +1657,7 @@ async fn the_first_of_two_limits_names_the_failure_even_when_both_are_seen_late(
     }
 }
 
-/// TUNNEL-17. Tunnels that always have bytes to move may not delay the end at D.
+/// TUNNEL-17.
 #[tokio::test]
 async fn busy_tunnels_do_not_delay_the_end_of_the_drain() {
     use std::io::{Read, Write};
@@ -1739,7 +1706,7 @@ async fn busy_tunnels_do_not_delay_the_end_of_the_drain() {
     }
 }
 
-/// TUNNEL-17. Three threads share the tunnels. All of them answer, and all end at D.
+/// TUNNEL-17.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn tunnels_on_many_threads_are_served_and_cut() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -1792,8 +1759,6 @@ async fn tunnels_on_many_threads_are_served_and_cut() {
     }
 }
 
-/// Bodies of every size on one client connection, whose server connection ends now and then. The
-/// start of a body may leave together with the head, and must be neither lost nor sent twice.
 #[tokio::test]
 async fn bodies_arrive_whole_on_kept_and_on_new_connections() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1841,7 +1806,6 @@ async fn bodies_arrive_whole_on_kept_and_on_new_connections() {
         let head = format!(
             "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\nContent-Length: {size}\r\n\r\n"
         );
-        // The next request is already there while this one is served.
         let next = "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
         client
             .write_all(&[head.as_bytes(), &body, next.as_bytes()].concat())
@@ -1851,13 +1815,11 @@ async fn bodies_arrive_whole_on_kept_and_on_new_connections() {
         assert!(answer.await.unwrap().body == body, "{size} bytes");
         let answer = timeout(Duration::from_secs(10), read_response(&mut client));
         assert_eq!(answer.await.unwrap().body, b"");
-        // Lets the end of a server connection arrive.
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     echo.abort();
 }
 
-/// A tunnel that the upstream has agreed to, and that no task runs yet, with both ends of it.
 async fn agreed(idle: Option<Duration>) -> (Box<Tunnel>, TcpStream, Wire) {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1882,7 +1844,7 @@ async fn agreed(idle: Option<Duration>) -> (Box<Tunnel>, TcpStream, Wire) {
     (tunnel.expect("a tunnel"), client, far)
 }
 
-/// TUNNEL-17. The cut comes between the agreement and the first step of the tunnel's own task.
+/// TUNNEL-17.
 #[tokio::test]
 async fn a_cut_before_the_first_step_of_a_tunnel_resets_both_sides() {
     let (tunnel, client, mut far) = agreed(None).await;
@@ -1898,8 +1860,7 @@ async fn a_cut_before_the_first_step_of_a_tunnel_resets_both_sides() {
     }
 }
 
-/// TUNNEL-16. T counts from the agreement, although the first step of the tunnel comes late. The
-/// head of the answer is no progress.
+/// TUNNEL-16.
 #[tokio::test]
 async fn the_idle_limit_counts_from_the_agreement_and_not_from_the_head() {
     let idle = Duration::from_millis(800);
@@ -1916,11 +1877,10 @@ async fn the_idle_limit_counts_from_the_agreement_and_not_from_the_head() {
     assert!(took < idle * 3 / 2, "{took:?}");
 }
 
-/// TUNNEL-18. What watches resting tunnels ends with the server.
+/// TUNNEL-18.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_clean_drain_leaves_no_poll_instance() {
-    // Other tests open some too, so this one looks at what its own thread can tell apart.
     let program = std::env::current_exe().unwrap();
     let only = "a_clean_drain_leaves_no_poll_instance_alone";
     let run = std::process::Command::new(program)

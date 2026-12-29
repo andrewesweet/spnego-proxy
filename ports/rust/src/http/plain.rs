@@ -1,10 +1,3 @@
-//! The usual request and the usual answer, for connections that carry many of them.
-//!
-//! This is for speed only, like [`super::head::Outline`]. The general way decides what to make of a
-//! request. [`Pattern`] repeats the result for a request that differs from it only in the path and
-//! in the values of a few fields that this proxy has no rule for.
-//! [`answer`] writes what the general way would write, and leaves everything unusual to it.
-
 use std::ops::Range;
 
 use memchr::memmem;
@@ -12,24 +5,17 @@ use memchr::memmem;
 use super::head::{Digits, RequestHead, TOKEN, Version, plain_line, plain_status};
 use super::name;
 
-/// Longer heads are rare, and each connection keeps one.
 const LONGEST: usize = 4096;
 
-/// How many parts of a head may differ from request to request: the path and some values.
 const MOST_GAPS: usize = 5;
 
-/// A request without a body, as it came and as it was sent on.
 #[derive(Debug)]
 pub struct Pattern {
-    /// The received head, and then the sent one.
     text: Box<[u8]>,
-    /// Where the sent one begins.
     split: usize,
-    /// What may differ, in this order in both heads. The first is the path.
     gaps: Vec<Gap>,
 }
 
-/// Where a part that may differ is in the received head and in the sent one.
 #[derive(Debug)]
 struct Gap {
     received: Range<usize>,
@@ -37,10 +23,8 @@ struct Gap {
 }
 
 impl Pattern {
-    /// `sent` is what `head` became for the upstream proxy.
     pub fn new(head: &RequestHead, sent: &[u8]) -> Option<Self> {
         let (received, path) = head.received_path()?;
-        // Both have the path after the first authority.
         let at = head.path_when_sent();
         let path = Gap {
             sent: at..at + path.len(),
@@ -54,9 +38,6 @@ impl Pattern {
         })
     }
 
-    /// Writes what to send for `request`, and into `parts` what fills the gaps. Returns `false` if
-    /// the request differs in anything else, or is not the only thing in there. Then both may hold
-    /// anything.
     pub fn apply(&mut self, request: &[u8], out: &mut Vec<u8>, parts: &mut Vec<u8>) -> bool {
         loop {
             out.clear();
@@ -69,8 +50,6 @@ impl Pattern {
         }
     }
 
-    /// As [`Self::apply`] with the gaps there are. An error tells where in the received head the
-    /// first difference is, if a gap may help.
     fn fill(
         &self,
         request: &[u8],
@@ -96,7 +75,6 @@ impl Pattern {
             out.extend_from_slice(&sent[sent_from..gap.sent.start]);
             out.extend_from_slice(part);
             parts.extend_from_slice(part);
-            // Neither a path nor a value has one.
             parts.push(b'\r');
             (rest, from, sent_from) = (after, gap.received.end, gap.sent.end);
         }
@@ -107,8 +85,6 @@ impl Pattern {
         Ok(())
     }
 
-    /// Makes a gap of the value that has this octet of the received head or ends before it. Returns
-    /// `false` if it must stay: there is a rule for the field, or it was not sent on as it came.
     fn open(&mut self, at: usize) -> bool {
         let gap = self.gap(at);
         let new = gap.is_some() && self.gaps.len() < MOST_GAPS;
@@ -126,7 +102,6 @@ impl Pattern {
         let end = start + memmem::find(&received[start..], b"\r\n")?;
         let colon = start + memchr::memchr(b':', &received[start..end])?;
         let value = colon + 2..end;
-        // This proxy never adds a field without a rule, so the same line is the same field.
         let line = &received[start - 2..end + 2];
         let found = memmem::find(sent, line)?;
         let usual = value.contains(&at) || at == end && value.start < end;
@@ -140,7 +115,6 @@ impl Pattern {
         })
     }
 
-    /// The request with these parts, as it came.
     pub fn received(&self, parts: &[u8]) -> Vec<u8> {
         let received = &self.text[..self.split];
         let mut request = Vec::with_capacity(received.len() + parts.len());
@@ -155,23 +129,16 @@ impl Pattern {
     }
 }
 
-/// Where the path ends that `rest` begins with. The rules of the general way: no control
-/// character, no space and no fragment.
 fn path_end(rest: &[u8]) -> Option<usize> {
     let ends = |&b: &u8| b <= b' ' || b == b'#' || b == 0x7F;
     rest.starts_with(b"/").then(|| rest.iter().position(ends))?
 }
 
-/// Where the value ends that `rest` begins with, if the general way would send it on as it is.
 fn value_end(rest: &[u8]) -> Option<usize> {
     let end = plain_line(rest, 0)?;
     (end > 0 && rest[0] != b' ' && rest[end - 1] != b' ').then_some(end)
 }
 
-/// Writes the answer to a `GET` for the client, if `received` holds all of it, nothing else, and
-/// both connections go on. `date` tells the time for an answer without one.
-///
-/// Returns whether it did. If not, `out` may hold a part of it.
 pub fn answer(
     received: &[u8],
     pseudonym: &str,
@@ -187,7 +154,6 @@ fn write_answer(
     date: impl FnOnce() -> [u8; 29],
     out: &mut Vec<u8>,
 ) -> Option<()> {
-    /// They end here, whatever they say.
     const DROPPED: u32 = name::KEEP_ALIVE.bit
         | name::PROXY_CONNECTION.bit
         | name::TE.bit
@@ -205,13 +171,11 @@ fn write_answer(
     let (Version::Http11, status) = plain_status(&received[..first])? else {
         return None;
     };
-    // Interim answers, those without a body, and a refusal of this proxy's own login.
     if !(200..600).contains(&status) || matches!(status, 204 | 304 | 407) {
         return None;
     }
     let mut length = None;
     let mut dated = false;
-    // Lines that follow each other go out together. This is where the next group begins.
     let mut group = 0;
     let mut at = first + 2;
     while !received.get(at..)?.starts_with(b"\r\n") {
@@ -288,8 +252,6 @@ mod tests {
 
     const DATE: [u8; 29] = *b"Sun, 06 Nov 1994 08:49:37 GMT";
 
-    /// What the general way sends for a request that brings no body, or `None` if it refuses it or
-    /// ends the connection.
     fn sent(request: &[u8]) -> Option<Vec<u8>> {
         let mut head = parse_request(&Bytes::copy_from_slice(request)).ok()?;
         if head.closes() {
@@ -300,7 +262,6 @@ mod tests {
         Some(head.to_bytes(true))
     }
 
-    /// Checks what `pattern` makes of `request`, if it takes it.
     fn repeats(pattern: &mut Pattern, request: &[u8]) -> bool {
         let (mut out, mut parts) = (Vec::new(), Vec::new());
         if !pattern.apply(request, &mut out, &mut parts) {
@@ -312,7 +273,6 @@ mod tests {
         true
     }
 
-    /// Checks `request` against the pattern of `first`. Returns whether the pattern took it.
     fn agrees(first: &[u8], request: &[u8]) -> bool {
         let head = parse_request(&Bytes::copy_from_slice(first)).unwrap();
         Pattern::new(&head, &sent(first).unwrap())
@@ -373,20 +333,16 @@ mod tests {
                 "A: 2\r\nB: 2\r\nC: 2\r\nD: 2\r\nE: 2\r\n",
                 false,
             ),
-            // The line ends, or the head.
             ("X: 1\r\n", "X: 1\r\nY: 1\r\n", false),
             ("X: 1\r\nY: 1\r\n", "X: 1\r\n", false),
-            // Values that the general way changes or refuses.
             ("X: 1\r\n", "X: \r\n", false),
             ("X: 1\r\n", "X:  1\r\n", false),
             ("X: 1\r\n", "X: 1 \r\n", false),
             ("X: 1\r\n", "X: 1\t\r\n", false),
             ("X: 1\r\n", "X: 1\r\n 2\r\n", false),
             ("X:1\r\n", "X:2\r\n", false),
-            // Another name, and lines that can't be told apart.
             ("X: 1\r\n", "Y: 1\r\n", false),
             ("X: 1\r\nX: 1\r\n", "X: 1\r\nX: 2\r\n", false),
-            // Fields with a rule, and one that ends here.
             ("Via: 1.1 a\r\n", "Via: 1.1 b\r\n", false),
             ("Connection: a\r\n", "Connection: b\r\n", false),
             ("Upgrade: a\r\n", "Upgrade: b\r\n", false),
@@ -415,7 +371,6 @@ mod tests {
         ));
     }
 
-    /// Checks an answer against the general way. Returns whether the short way took it.
     fn same_answer(received: &[u8]) -> bool {
         let mut out = b"before".to_vec();
         if !answer(received, "me", || DATE, &mut out) {
@@ -430,7 +385,6 @@ mod tests {
         assert!(!body.suspect && !head.closes(), "{text}");
         assert!(!head.is_interim() && head.status != 407, "{text}");
         if !head.fields.contains(name::DATE) {
-            // The general way adds it in the same place, but with the time of now.
             assert!(out.windows(DATE.len()).any(|part| part == DATE), "{text}");
             head.fields.push_parts(name::VIA, &[b"1.1 me"]);
             head.fields.push_parts(name::DATE, &[&DATE]);

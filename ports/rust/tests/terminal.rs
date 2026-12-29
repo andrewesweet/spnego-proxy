@@ -1,11 +1,8 @@
-//! The password prompt, in a terminal that `script` provides.
-
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
-/// Reads until `wanted` appears, and returns everything up to there.
 fn read_until(output: &mut impl Read, wanted: &str) -> String {
     let mut seen = Vec::new();
     let mut byte = [0];
@@ -41,7 +38,6 @@ fn a_typed_password_is_prompted_for_and_not_shown() {
     let mut output = terminal.stdout.take().expect("stdout");
 
     read_until(&mut output, "Password: ");
-    // The echo goes off just after the prompt, and nothing outside shows when.
     sleep(Duration::from_millis(300));
     input.write_all(b"hunter2\n").expect("type");
     let shown = read_until(&mut output, "\"msg\":\"listening\"");

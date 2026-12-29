@@ -1,5 +1,3 @@
-//! Moving bytes from one socket to another inside the kernel, without copying them.
-
 use std::cell::RefCell;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
@@ -13,22 +11,15 @@ use tokio_rustls::client::TlsStream;
 
 use crate::receive::at_mark;
 
-/// A flow that brings less than this each time is cheaper to copy than to splice.
 pub const WORTH_SPLICING: usize = 16 * 1024;
-/// How much to ask for at once, and the size of a pipe, which is the most that Linux allows a user
-/// by default. A new pipe holds a sixteenth of it.
+/// Linux's default limit for the size of a pipe. A new pipe holds a sixteenth of it.
 const MOST: libc::c_int = 1024 * 1024;
-/// How many unused pipes a thread keeps.
 const SPARE: usize = 16;
-/// How many pipes of the process may be larger than a new one. Linux lets the pipes of a user have
-/// 64 MiB together. Above that it makes each new one tiny, so half of it stays for the others.
+/// Linux allows 64 MiB of pipe buffers per user, and above that a new pipe is tiny. Half stays free.
 const LARGE: usize = 32;
-/// How much one flow may take before the other tasks of its thread get their turn.
 const TURN: usize = 4 << 20;
 
-/// Part of a stream that may be a plain socket.
 pub trait Socket {
-    /// The transport, even when TLS or read-ahead prevents splicing.
     fn tcp(&self) -> Option<&TcpStream> {
         self.socket()
     }
@@ -36,8 +27,6 @@ pub trait Socket {
         false
     }
 
-    /// The socket, if the bytes of the stream are the bytes on the socket and none were read
-    /// ahead.
     fn socket(&self) -> Option<&TcpStream> {
         None
     }
@@ -85,7 +74,6 @@ impl<S: Socket> Socket for TlsStream<S> {
 impl Socket for DuplexStream {}
 impl Socket for Vec<u8> {}
 
-/// `splice` moves bytes only into and out of pipes.
 #[derive(Debug)]
 struct Pipe {
     exit: OwnedFd,
@@ -93,7 +81,6 @@ struct Pipe {
     _large: Option<Large>,
 }
 
-/// The right to make one pipe larger.
 #[derive(Debug)]
 struct Large;
 
@@ -132,7 +119,6 @@ impl Pipe {
         }
         // SAFETY: the call succeeded, so both descriptors are open, and nothing else owns them.
         let [exit, entry] = ends.map(|end| unsafe { OwnedFd::from_raw_fd(end) });
-        // One that stays small still works, with more calls. `Large` goes back if this fails.
         let large = Large::take().filter(|_| {
             // SAFETY: the descriptor is open, and this command takes an integer.
             unsafe { libc::fcntl(entry.as_raw_fd(), libc::F_SETPIPE_SZ, MOST) >= 0 }
@@ -144,7 +130,6 @@ impl Pipe {
         })
     }
 
-    /// Keeps an empty pipe for the next flow that needs one.
     fn give_back(self) {
         PIPES.with_borrow_mut(|pipes| {
             if pipes.len() < SPARE {
@@ -155,8 +140,7 @@ impl Pipe {
 }
 
 fn splice(from: &impl AsFd, to: &impl AsFd, most: usize) -> io::Result<usize> {
-    // SAFETY: both descriptors are open for the call, and null offsets are right for descriptors
-    // that have no position. No memory of this process is involved.
+    // SAFETY: both descriptors are open for the call, and null offsets suit pipes and sockets.
     let moved = unsafe {
         libc::splice(
             from.as_fd().as_raw_fd(),
@@ -170,13 +154,10 @@ fn splice(from: &impl AsFd, to: &impl AsFd, most: usize) -> io::Result<usize> {
     usize::try_from(moved).map_err(|_| io::Error::last_os_error())
 }
 
-/// Bytes on their way from one socket to another. It has a pipe only while it holds some, or
-/// expects more at once.
 #[derive(Debug, Default)]
 pub struct Splice {
     pipe: Option<Pipe>,
     held: usize,
-    /// How much came in this turn of the task.
     turn: usize,
 }
 
@@ -185,9 +166,8 @@ impl Splice {
         self.held == 0
     }
 
-    /// Takes up to `most` bytes from a socket. Zero means that the peer has finished, and `None`
-    /// that the system has no pipe to spare or cannot splice, so that the caller has to copy. The
-    /// caller must have put out everything first, as a full pipe would look like a silent peer.
+    /// Zero means that the peer has finished, and `None` that the caller has to copy.
+    /// The caller must have put out everything first, as a full pipe looks like a silent peer.
     pub fn poll_take(
         &mut self,
         cx: &mut Context<'_>,
@@ -249,7 +229,6 @@ impl Splice {
         }
     }
 
-    /// Puts some of the bytes into a socket.
     pub fn poll_put(&mut self, cx: &mut Context<'_>, to: &TcpStream) -> Poll<io::Result<usize>> {
         let Some(pipe) = self.pipe.as_ref().filter(|_| self.held > 0) else {
             return Poll::Ready(Ok(0));
@@ -270,7 +249,6 @@ impl Splice {
 
 impl Drop for Splice {
     fn drop(&mut self) {
-        // A pipe with bytes left in it would mix them into another flow, so that one is closed.
         if self.held == 0
             && let Some(pipe) = self.pipe.take()
         {
@@ -293,7 +271,6 @@ mod tests {
         unsafe { libc::fcntl(pipe.entry.as_raw_fd(), libc::F_GETPIPE_SZ) }
     }
 
-    /// One test, because the count belongs to the process.
     #[tokio::test]
     async fn only_some_pipes_are_large_and_long_flows_take_turns() {
         PIPES.with_borrow_mut(Vec::clear);

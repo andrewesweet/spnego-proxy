@@ -1,7 +1,3 @@
-//! The field names that this proxy has rules for.
-
-/// A field name to look for. A known one has a bit of its own, which is found once for each
-/// received field, so that rules compare bits and not text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Name<'a> {
     pub text: &'a str,
@@ -47,9 +43,7 @@ names! {
     X_FORWARDED_PROTO = "X-Forwarded-Proto",
 }
 
-/// The bit of a name in any mixture of cases, or zero.
 pub(super) fn bit(name: &[u8]) -> u32 {
-    // At most three names have the same length.
     let candidates: &[Name] = match name.len() {
         2 => &[TE],
         3 => &[VIA],
@@ -68,7 +62,6 @@ pub(super) fn bit(name: &[u8]) -> u32 {
         25 => &[PROXY_AUTHENTICATION_INFO],
         _ => &[],
     };
-    // The first letter rules out almost all others.
     let begins = |known: &&Name| (known.text.as_bytes()[0] ^ name[0]) & !0x20 == 0;
     candidates
         .iter()
@@ -97,8 +90,6 @@ mod tests {
             assert_eq!(bit(name.text.to_ascii_lowercase().as_bytes()), name.bit);
             assert_eq!(seen & name.bit, 0, "{} shares its bit", name.text);
             seen |= name.bit;
-            // Letters differ from their other case in one bit. Other octets must not get the
-            // same treatment.
             for at in 0..name.text.len() {
                 let mut other = name.text.as_bytes().to_vec();
                 other[at] ^= 0x20;

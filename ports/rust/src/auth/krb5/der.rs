@@ -1,10 +1,7 @@
-//! What Kerberos needs of DER.
-
 pub const INTEGER: u8 = 0x02;
 pub const OCTETS: u8 = 0x04;
 pub const SEQUENCE: u8 = 0x30;
 
-/// One DER element, whose content is the concatenation of `parts`.
 pub fn encode(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
     let length: usize = parts.iter().map(|part| part.len()).sum();
     let mut out = Vec::with_capacity(length + 6);
@@ -23,7 +20,7 @@ pub fn encode(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-/// Splits one DER element off: its tag, its content and what follows it.
+/// Returns the tag, the content and what follows the element.
 pub fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&[tag, length], mut rest) = input.split_first_chunk()?;
     let mut length = usize::from(length);
@@ -39,7 +36,6 @@ pub fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     Some((tag, content, rest))
 }
 
-/// The content of the only element in the input.
 pub fn whole(input: &[u8], tag: u8) -> Option<&[u8]> {
     match element(input)? {
         (found, content, []) if found == tag => Some(content),

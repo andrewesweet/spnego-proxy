@@ -1,10 +1,4 @@
-//! Kerberos logins and SPNEGO tokens through MIT `libkrb5`.
-//!
-//! The Kerberos tickets live in a `MEMORY:` cache, never in a file.
-//! The bindings are written by hand from `krb5.h`.
-//!
-//! The first token of a GSSAPI exchange is an AP-REQ in a fixed wrapping, which this module writes
-//! itself. GSSAPI would read krb5.conf again and set up a whole context for every token.
+//! Tickets live in a `MEMORY:` cache, never in a file. The bindings follow `krb5.h`.
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
@@ -112,7 +106,7 @@ mod ffi {
         auth_data: *mut *mut c_void,
     }
 
-    // Measured with the C compiler. libkrb5 writes the whole struct.
+    // Measured with the C compiler; libkrb5 writes the whole struct.
     const _: () = assert!(size_of::<Creds>() == 120);
     const _: () = assert!(std::mem::offset_of!(Creds, times) == 48);
     const _: () = assert!(size_of::<Encrypted>() == 32);
@@ -304,8 +298,8 @@ const KERBEROS: &[u8] = &[
     0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02,
 ];
 
-/// What GSSAPI puts in place of a checksum: the length and value of the hash of the channel
-/// bindings, of which there are none, and the flags for confidentiality, integrity and transfer.
+/// In place of a checksum (RFC 4121 §4.1.1): the length and value of the hash of the channel
+/// bindings, of which there are none, then the flags for confidentiality, integrity and transfer.
 const GSS_FLAGS: [u8; 24] = [
     16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x30, 0x01, 0, 0,
 ];
@@ -327,13 +321,11 @@ impl Context {
         Ok(Rc::new(Self(raw, network)))
     }
 
-    /// Turns a libkrb5 result into a `Result` with the library's own message.
     fn check(&self, code: ffi::Code) -> Result<(), Error> {
         if code == 0 {
             return Ok(());
         }
-        // SAFETY: the context is live. The message is a NUL-terminated string that stays valid
-        // until it is freed, once, after being copied.
+        // SAFETY: the context is live; the message is NUL-terminated and valid until freed.
         let message = unsafe {
             let raw = ffi::krb5_get_error_message(self.0, code);
             let message = CStr::from_ptr(raw).to_string_lossy().into_owned();
@@ -402,8 +394,7 @@ impl Context {
         let mut values = ptr::null_mut();
         let mut hosts = Vec::new();
         let mut lookup = 0;
-        // SAFETY: keys and the returned string list are null-terminated. The profile
-        // and the copied list are released once, after their last use.
+        // SAFETY: keys and the returned list are null-terminated; both are released after use.
         unsafe {
             self.check(ffi::krb5_get_profile(self.0, &raw mut profile))?;
             let result = ffi::profile_get_values(profile, keys.as_ptr(), &raw mut values);
@@ -441,14 +432,13 @@ impl Context {
         }
     }
 
-    /// MIT can adjust the exchange clock to the KDC. Compare each new grant
-    /// with the local clock before storing a TGT or using a service ticket.
-    /// The tolerance is for its start only and never extends its end.
+    /// MIT can adjust its clock to the KDC; check each grant against local time.
+    /// The tolerance applies only to the start and never extends the end.
     fn check_times(&self, times: ffi::TicketTimes) -> Result<(), LoginError> {
         let mut profile = ptr::null_mut();
         let mut skew = 0;
-        // SAFETY: the profile belongs to this live context. The strings are
-        // terminated and the integer output lives through the call.
+        // SAFETY: the profile belongs to this live context; strings are terminated and
+        // the integer output lives through the call.
         let result = unsafe {
             self.check(ffi::krb5_get_profile(self.0, &raw mut profile))?;
             let result = ffi::profile_get_integer(
@@ -474,11 +464,9 @@ impl Context {
         check_grant(times, now, skew.cast_unsigned()).map_err(|e| LoginError::Failed(e.into()))
     }
 
-    /// The number in the error of a KDC.
     fn error_number(&self, message: &ffi::Data) -> Result<u32, LoginError> {
         let mut error = ptr::null_mut();
-        // SAFETY: the message is only read, and the decoded error is read and freed only on
-        // success, before the context can go away.
+        // SAFETY: the message is only read; the decoded error is read and freed on success.
         unsafe {
             self.check(ffi::krb5_rd_error(self.0, message, &raw mut error))?;
             let number = (*error).code;
@@ -487,7 +475,6 @@ impl Context {
         }
     }
 
-    /// Gives a login its password, with the NUL that C wants.
     fn give(&self, login: &InitCreds, password: &Password) -> Result<(), LoginError> {
         let password = password.as_ptr().cast();
         // SAFETY: the password has no NUL but the one at its end, and MIT copies it.
@@ -495,8 +482,7 @@ impl Context {
         Ok(())
     }
 
-    /// Gives a login what it needs for a proof: a keytab with the key that `reply` asks for, or
-    /// else the password. The login needs the keytab for as long as it goes on.
+    /// The login needs the keytab for as long as it runs.
     fn prove(
         self: &Rc<Self>,
         login: &InitCreds,
@@ -517,7 +503,6 @@ impl Context {
         Ok((password, key))
     }
 
-    /// Makes the key that the KDC wants.
     fn keytab(
         self: &Rc<Self>,
         client: &Principal,
@@ -554,14 +539,13 @@ impl Context {
                 contents: key.as_mut_ptr(),
             },
         };
-        // SAFETY: context and keytab are live. The call copies the entry, whose principal and key
-        // outlive it.
+        // SAFETY: context and keytab are live; the call copies the entry and key.
         let code = unsafe { ffi::krb5_kt_add_entry(self.0, keytab.0, &raw mut entry) };
         (code == 0).then_some(keytab)
     }
 
-    /// MIT builds and checks every message. We own the transport so that it can
-    /// neither retransmit a proof nor outlive the one deadline for AS and TGS.
+    /// MIT builds and checks every message; we own transport so a proof is never
+    /// retransmitted and AS and TGS share one deadline.
     fn exchange(
         self: &Rc<Self>,
         kind: &Exchange<'_>,
@@ -570,7 +554,7 @@ impl Context {
     ) -> Result<(), LoginError> {
         let mut reply = Vec::<u8>::new();
         let mut first = Vec::new();
-        // The login uses the keytabs until the exchange ends.
+        // The login needs its keytabs until the exchange ends.
         let mut keys = Vec::new();
         loop {
             if Instant::now() >= deadline {
@@ -581,8 +565,7 @@ impl Context {
                 length: u32::try_from(reply.len()).expect("bounded reply"),
                 data: reply.as_mut_ptr().cast(),
             };
-            // Preserve the actual KDC response even if MIT maps it to a
-            // different local error or tries another pre-authentication method.
+            // Preserve the actual KDC error even if MIT maps it or tries another pre-auth method.
             let protocol = if reply.first() == Some(&0x7e) {
                 Some(self.error_number(&input)?)
             } else {
@@ -604,8 +587,8 @@ impl Context {
             {
                 keys.push(self.prove(login, client, p.read()?, &first, &reply)?);
             }
-            // A KDC may encrypt its answer for another type than it asked for. Only the password
-            // has a key for that one.
+            // A KDC may encrypt its answer for a type it did not ask for; only the
+            // password has a key for that type.
             if let (Exchange::Login(login, _), Some((password, Some((_, kind))))) =
                 (kind, keys.last())
                 && reply.first() == Some(&key::AS_REP)
@@ -613,8 +596,8 @@ impl Context {
             {
                 self.give(login, password)?;
             }
-            // SAFETY: the exchange belongs to this context, input borrows reply for
-            // this call only, and both output buffers are freed by Request.
+            // SAFETY: the exchange belongs to this context, input borrows reply for this call
+            // only, and both output buffers are freed by Request.
             let code = unsafe {
                 match kind {
                     Exchange::Login(login, _) => ffi::krb5_init_creds_step(
@@ -640,8 +623,8 @@ impl Context {
             {
                 self.check(kdc_code(n))?;
             }
-            // With kdc_timesync off, MIT may reject a decrypted AS reply
-            // for skew itself. A KDC error or an unreadable reply is different.
+            // With kdc_timesync off, MIT may reject a decrypted AS reply for skew
+            // itself. A KDC error or unreadable reply is different.
             if code == ffi::KDCREP_SKEW
                 && reply.first() == Some(&0x6b)
                 && let Some(p) = proof.as_deref_mut()
@@ -835,7 +818,6 @@ impl Drop for Principal {
     }
 }
 
-/// One login in progress.
 struct InitCreds(ffi::InitCreds, Rc<Context>);
 
 impl Drop for InitCreds {
@@ -864,7 +846,6 @@ impl Drop for Creds {
     }
 }
 
-/// A `MEMORY:` ticket cache.
 struct Cache(ffi::Cache, Rc<Context>);
 
 impl Cache {
@@ -877,8 +858,8 @@ impl Cache {
         })?;
         let cache = Self(raw, context);
         let context = &cache.1;
-        // SAFETY: cache, client and credentials are live and belong to this context. Storing
-        // copies the credentials.
+        // SAFETY: cache, client and credentials are live and belong to this context.
+        // Storing copies the credentials.
         unsafe {
             context.check(ffi::krb5_cc_initialize(context.0, cache.0, client.0))?;
             context.check(ffi::krb5_cc_store_cred(
@@ -928,15 +909,13 @@ impl Cache {
 
 impl Drop for Cache {
     fn drop(&mut self) {
-        // SAFETY: the cache came from this context. Destroying it also closes the handle. For a
-        // `MEMORY:` cache that always succeeds.
+        // SAFETY: the cache came from this context; destroying it closes the handle.
+        // For a `MEMORY:` cache that always succeeds.
         unsafe { ffi::krb5_cc_destroy(self.1.0, self.0) };
     }
 }
 
-/// A service ticket with its session key.
 struct Ticket {
-    /// What later tokens repeat, once `libkrb5` has made one.
     shared: Option<(Template, Key)>,
     creds: Creds,
     clock: Arc<Clock>,
@@ -972,8 +951,8 @@ impl Ticket {
             data: flags.as_mut_ptr().cast(),
         };
         let mut out = Request(ffi::Data::EMPTY, Rc::clone(context));
-        // SAFETY: context, exchange and ticket are live, `checksum` describes `flags`, which the
-        // call only reads, and `out` can hold the result.
+        // SAFETY: context, exchange and ticket are live; `checksum` describes `flags`,
+        // which is only read, and `out` can hold the result.
         unsafe {
             context.check(ffi::krb5_auth_con_setflags(
                 context.0,
@@ -997,24 +976,21 @@ impl Ticket {
         Ok(out)
     }
 
-    /// Takes the fixed parts of the ticket's tokens from one that the library made.
     fn learn(&mut self, request: &[u8]) {
         let key = Key::new(&self.creds);
         self.shared = key
             .and_then(|key| Some((Template::learn(request, |cipher| key.decrypt(cipher))?, key)));
     }
 
-    /// The same as [`Self::request`] and the framing, without the library's encoders.
     fn repeat(&mut self) -> Option<String> {
         let (template, key) = self.shared.as_mut()?;
         let (second, micros) = self.clock.stamp();
-        // Any octets are a key of AES or Camellia. The library makes the others.
+        // Any octets are an AES or Camellia key; the library makes the others.
         let (length, made) = match template.subkey_type {
             17 | 19 | 25 => (16, None),
             18 | 20 | 26 => (32, None),
             other => (0, Some(Subkey::new(&key.1, other)?)),
         };
-        // One call for all of them.
         let mut random = Zeroizing::new([0; 4 + 32]);
         let random = &mut random[..4 + length];
         crate::random::fill(random);
@@ -1031,15 +1007,14 @@ impl Ticket {
     }
 }
 
-/// The session key, which keeps the keys derived from it. Used by one thread at a time.
+/// The session key and the keys derived from it. Used by one thread at a time.
 struct Key(ffi::Key, Rc<Context>, i32);
 
 impl Key {
     fn new(creds: &Creds) -> Option<Self> {
         let context = Rc::clone(&creds.1);
         let mut raw = ptr::null_mut();
-        // SAFETY: the context and the key are live, the call copies the key, and `raw` can hold
-        // the result.
+        // SAFETY: context and key are live; the call copies the key, and raw can hold the result.
         let code =
             unsafe { ffi::krb5_k_create_key(context.0, &raw const creds.0.key, &raw mut raw) };
         (code == 0).then_some(Self(raw, context, creds.0.key.kind))
@@ -1056,8 +1031,8 @@ impl Key {
         let mut out = vec![0; length];
         let mut encrypted = self.encrypted(&out)?;
         encrypted.text.data = out.as_mut_ptr().cast();
-        // SAFETY: context and key are live. `plain` is only read, and `encrypted` describes
-        // `out`, which has the length the library asks for.
+        // SAFETY: context and key are live; `plain` is only read and `encrypted`
+        // describes `out`, which has the requested length.
         let code = unsafe {
             ffi::krb5_k_encrypt(
                 self.1.0,
@@ -1076,8 +1051,8 @@ impl Key {
         let mut out = Zeroizing::new(vec![0; cipher.len()]);
         let mut plain = data(&out)?;
         plain.data = out.as_mut_ptr().cast();
-        // SAFETY: context and key are live. `cipher` is only read, and `plain` describes `out`,
-        // which is as long as the library asks for.
+        // SAFETY: context and key are live; `cipher` is only read and `plain`
+        // describes `out`, which is long enough.
         let code = unsafe {
             ffi::krb5_k_decrypt(
                 self.1.0,
@@ -1102,7 +1077,6 @@ impl Key {
     }
 }
 
-/// Describes bytes that the library is to read.
 fn data(bytes: &[u8]) -> Option<ffi::Data> {
     Some(ffi::Data {
         magic: 0,
@@ -1118,7 +1092,6 @@ impl Drop for Key {
     }
 }
 
-/// A new random key. The library wipes it when it is freed.
 struct Subkey<'a>(ffi::KeyBlock, &'a Rc<Context>);
 
 impl<'a> Subkey<'a> {
@@ -1165,7 +1138,6 @@ impl Mint for Ticket {
     }
 }
 
-/// The state of one exchange with a service.
 struct AuthContext(ffi::AuthContext, Rc<Context>);
 
 impl Drop for AuthContext {
@@ -1175,7 +1147,6 @@ impl Drop for AuthContext {
     }
 }
 
-/// An AP-REQ that libkrb5 allocated.
 struct Request(ffi::Data, Rc<Context>);
 
 impl Request {
@@ -1183,8 +1154,7 @@ impl Request {
         if self.0.data.is_null() {
             return &[];
         }
-        // SAFETY: libkrb5 set `data` to `length` bytes that live until they are freed, which needs
-        // `self` to be dropped.
+        // SAFETY: libkrb5 set `data` to `length` bytes that live until `self` is dropped.
         unsafe { std::slice::from_raw_parts(self.0.data.cast(), self.0.length as usize) }
     }
 }
@@ -1206,7 +1176,6 @@ fn first_token(request: &[u8]) -> Vec<u8> {
     der(0x60, &[SPNEGO, &init])
 }
 
-/// Logs one user in with a password.
 pub struct Kerberos {
     network: Arc<Network>,
     client: CString,
@@ -1234,7 +1203,6 @@ impl Kerberos {
         })
     }
 
-    /// Checks that libkrb5 can read its configuration.
     pub fn check_config(path: &Path) -> Result<(), String> {
         std::fs::read(path)
             .map_err(|e| e.to_string())
@@ -1265,8 +1233,8 @@ impl Login for Kerberos {
         let client = context.parse_name(&self.client)?;
         let mut raw = ptr::null_mut();
         let mut opt = ptr::null_mut();
-        // SAFETY: the context is live, opt and raw can hold the results. The options
-        // outlive the initial credentials context. Zero requests a non-renewable TGT.
+        // SAFETY: the context is live; opt and raw can hold the results, the options
+        // outlive the login, and zero requests a non-renewable TGT.
         let options = unsafe {
             context.check(ffi::krb5_get_init_creds_opt_alloc(context.0, &raw mut opt))?;
             ffi::krb5_get_init_creds_opt_set_renew_life(opt, 0);
@@ -1382,12 +1350,10 @@ mod tests {
             assert!(!within_skew(times, now, 5));
             assert!(within_skew(times, now, 180));
         }
-        // A service ticket can start long after the initial login.
         times.start = 5000;
         assert!(within_skew(times, 5005, 5));
         assert!(!within_skew(times, 4994, 5));
         assert!(!within_skew(times, 1000, 5));
-        // The tolerance does not extend the end.
         times.end = 5010;
         assert!(within_skew(times, 5009, 300));
         assert!(!within_skew(times, 5010, 300));
@@ -1444,7 +1410,6 @@ mod tests {
 
     #[test]
     fn only_a_refused_password_counts_as_a_rejection() {
-        // Clock skew, unknown client, expired password, and no KDC in reach.
         for code in [
             -1_765_328_347,
             -1_765_328_378,
@@ -1462,7 +1427,6 @@ mod tests {
         assert!(matches!(error, LoginError::Rejected(m) if m.contains("KDC_ERR_PREAUTH_FAILED")));
     }
 
-    /// A ticket that nobody issued, for a service that nobody runs.
     fn ticket(context: &Rc<Context>, kind: i32, key: &mut [u8], sealed: &mut Vec<u8>) -> Ticket {
         let text = |tag, text: &[u8]| der(tag, &[&der(0x1b, &[text])]);
         let number = |tag, number| der(tag, &[&[2, 1, number]]);
@@ -1511,8 +1475,6 @@ mod tests {
         }
     }
 
-    /// The Kerberos library reads the tokens of the template, and gets the same from them as
-    /// from its own.
     #[test]
     fn a_token_from_the_template_is_one_of_the_library() {
         let context = Context::new().unwrap();
@@ -1527,7 +1489,6 @@ mod tests {
             let mut seen = std::collections::HashSet::new();
             for _ in 0..300 {
                 let token = STANDARD.decode(ticket.repeat().unwrap()).unwrap();
-                // The AP-REQ is the last part of the token, so its length finds it.
                 let at = token.windows(2).position(|w| w == [1, 0]).unwrap() + 2;
                 assert_eq!(token, first_token(&token[at..]));
                 let key = &ticket.shared.as_ref().unwrap().1;

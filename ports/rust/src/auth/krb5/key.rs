@@ -1,9 +1,3 @@
-//! The key of a password, made by the cryptography library that is here for TLS.
-//!
-//! `libk5crypto` counts the thousands of rounds with its own code in C, which takes more than a
-//! quarter of the time until the first answer. The library for TLS uses the instructions that the
-//! processor has for this. MIT gets the key in the form of a keytab and does everything else.
-
 use std::num::NonZeroU32;
 
 use aws_lc_rs::cipher::{AES_128, AES_256, EncryptingKey, UnboundCipherKey};
@@ -12,7 +6,6 @@ use zeroize::Zeroizing;
 
 use super::der::{INTEGER, OCTETS, SEQUENCE, element, whole};
 
-/// What the KDC says about the key it wants.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Wanted<'a> {
     pub kind: Kind,
@@ -40,10 +33,8 @@ impl Kind {
     }
 }
 
-/// Reads the type, the salt and the rounds from the error that asks for a proof.
-///
-/// Anything unusual returns `None`, and then MIT makes the key. So does a KDC that does not prefer
-/// the type that the request names first, as a keytab moves its types to the front of the request.
+/// Reads the type, salt and rounds from the error that asks for a proof. Returns
+/// `None` for anything unusual or a type the request did not name first, so MIT makes the key.
 pub fn wanted<'a>(request: &[u8], error: &'a [u8]) -> Option<Wanted<'a>> {
     const AS_REQ: u8 = 0x6a;
     const KRB_ERROR: u8 = 0x7e;
@@ -78,7 +69,7 @@ pub fn wanted<'a>(request: &[u8], error: &'a [u8]) -> Option<Wanted<'a>> {
         Some(rounds) => u32::from_be_bytes(whole(rounds, OCTETS)?.try_into().ok()?),
         None => usual,
     };
-    // The limits of MIT, which has an error for the rest. Fewer rounds would be a weaker proof.
+    // MIT's limits; fewer rounds would be a weaker proof.
     (usual..0x0100_0000).contains(&rounds).then_some(Wanted {
         kind,
         salt,
@@ -86,10 +77,8 @@ pub fn wanted<'a>(request: &[u8], error: &'a [u8]) -> Option<Wanted<'a>> {
     })
 }
 
-/// The first octet of a KDC's answer to a login.
 pub const AS_REP: u8 = 0x6b;
 
-/// Whether the answer to a login is encrypted with a key of this type.
 pub fn answers(reply: &[u8], kind: Kind) -> bool {
     let found = || {
         let part = field(whole(whole(reply, AS_REP)?, SEQUENCE)?, 0xa6)?;
@@ -98,7 +87,6 @@ pub fn answers(reply: &[u8], kind: Kind) -> bool {
     found() == Some(&[kind as u8])
 }
 
-/// The content of the first element with this tag.
 fn field(mut input: &[u8], tag: u8) -> Option<&[u8]> {
     loop {
         let (found, content, rest) = element(input)?;
@@ -109,7 +97,6 @@ fn field(mut input: &[u8], tag: u8) -> Option<&[u8]> {
     }
 }
 
-/// The content of the first sequence whose field `tag` is this number.
 fn find<'a>(mut list: &'a [u8], tag: u8, number: &[u8]) -> Option<&'a [u8]> {
     loop {
         let (SEQUENCE, content, rest) = element(list)? else {
@@ -122,7 +109,6 @@ fn find<'a>(mut list: &'a [u8], tag: u8, number: &[u8]) -> Option<&'a [u8]> {
     }
 }
 
-/// Returns `None` if the cryptography library refuses, which it has no reason to.
 pub fn derive(wanted: &Wanted<'_>, password: &[u8], salt: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let kind = wanted.kind;
     let mut key = Zeroizing::new(vec![0; kind.length()]);
@@ -189,7 +175,6 @@ mod tests {
         Kind::Aes256Sha384,
     ];
 
-    /// The key as MIT makes it.
     fn reference(wanted: &Wanted<'_>, password: &[u8], salt: &[u8]) -> Vec<u8> {
         let context = Context::new().unwrap();
         let data = |bytes: &[u8]| ffi::Data {
@@ -326,7 +311,6 @@ mod tests {
         );
         assert_eq!(of(&[17], &[(17, None, None)]), Some((17, None, 4096)));
         assert_eq!(of(&[20, 18], &[(20, salt, None)]), Some((20, owned, 32768)));
-        // Another order, another type, and numbers of rounds that are too small or too large.
         assert_eq!(of(&[17, 18], &[(18, salt, None), (17, salt, None)]), None);
         assert_eq!(of(&[23], &[(23, None, None)]), None);
         assert_eq!(of(&[18], &[(18, salt, Some(4095))]), None);
@@ -344,7 +328,6 @@ mod tests {
         }
         for at in 0..error.len() {
             assert!(wanted(&request, &error[..at]).is_none());
-            // Any octet may be wrong. What matters is that nothing panics.
             for octet in [0, 1, 0x7f, 0x80, 0x84, 0xff] {
                 let mut error = error.clone();
                 error[at] = octet;

@@ -1,5 +1,3 @@
-//! Accepting connections, and draining them on shutdown.
-
 use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
@@ -26,16 +24,11 @@ use crate::session::{Config, refuse_full, serve};
 const RETRY_MIN: Duration = Duration::from_millis(5);
 const RETRY_MAX: Duration = Duration::from_secs(1);
 
-/// Opens the listener. An empty host, as in `:8080`, means every address of the machine.
-///
-/// Every connection that it accepts has the options that are set here, `keepalive` among them. To
-/// set them on each one would take five system calls more.
 pub async fn listen(address: &str, keepalive: Option<Duration>) -> io::Result<TcpListener> {
     let bind = |address| bind(address, keepalive);
     match address.strip_prefix(':') {
         Some(port) => match bind(format!("[::]:{port}")).await {
             Ok(listener) => Ok(listener),
-            // The machine has no IPv6. Any other error, such as a port in use, is the answer.
             Err(error)
                 if error.raw_os_error() == Some(libc::EAFNOSUPPORT)
                     || error.kind() == io::ErrorKind::AddrNotAvailable =>
@@ -48,7 +41,6 @@ pub async fn listen(address: &str, keepalive: Option<Duration>) -> io::Result<Tc
     }
 }
 
-/// Listens on the first address of the name that works.
 async fn bind(address: String, keepalive: Option<Duration>) -> io::Result<TcpListener> {
     let mut result = Err(io::ErrorKind::InvalidInput.into());
     for address in tokio::net::lookup_host(address).await? {
@@ -70,14 +62,11 @@ fn open(address: SocketAddr, keepalive: Option<Duration>) -> io::Result<TcpListe
     tune(&SockRef::from(&socket), keepalive);
     count_left(&socket);
     socket.bind(address)?;
-    // The same length that tokio takes.
     socket.listen(128)
 }
 
-/// The listener, for one task that accepts everything.
-///
-/// To learn that nobody else waits, tokio accepts once more after each connection. Linux then makes
-/// a socket and a file before it looks, which costs ten times as much as to ask.
+/// Listener wrapper for one accepting task. tokio accepts again after each connection, and Linux
+/// allocates a socket and file before it reports none, so this asks poll first.
 struct Door(AsyncFd<std::net::TcpListener>);
 
 impl Door {
@@ -128,7 +117,6 @@ fn accept_one(listener: &impl AsRawFd) -> io::Result<(std::net::TcpStream, Socke
     Ok((client.into(), address))
 }
 
-/// Whether a connection waits to be accepted, or the listener has an error to tell.
 fn waits(listener: &impl AsRawFd) -> bool {
     let mut poll = libc::pollfd {
         fd: listener.as_raw_fd(),
@@ -139,8 +127,6 @@ fn waits(listener: &impl AsRawFd) -> bool {
     unsafe { libc::poll(&raw mut poll, 1, 0) != 0 }
 }
 
-/// How long to wait after each accept error in a row, so that a lasting one, such as running out
-/// of file descriptors, does not spin.
 #[derive(Default)]
 struct Backoff(Option<Duration>);
 
@@ -156,9 +142,6 @@ impl Backoff {
     }
 }
 
-/// Serves connections until `shutdown`, then waits up to `drain` for those in progress.
-/// Up to 64 clients beyond the service limit wait here before the listen queue takes over.
-/// Returns whether every session ended in time.
 pub async fn run(
     listener: TcpListener,
     config: Arc<Config>,
@@ -182,10 +165,8 @@ pub async fn run(
     } else {
         log!(Warn, "drain timeout exceeded, forcing exit");
         force.cancel();
-        // Dropping the session futures resets open tunnels and emits their final records.
         sessions.wait().await;
     }
-    // Nothing is left to cut off, but the table of resting tunnels ends with this too.
     force.cancel();
     drained
 }
@@ -199,8 +180,6 @@ async fn accept(
     force: &CancellationToken,
 ) {
     let slots = max_conns.map(|n| Arc::new(Semaphore::new(n.min(Semaphore::MAX_PERMITS))));
-    // Reserve only the combined capacity before accept. Reserving a service
-    // slot here can strand it in accept while a client already waits for it.
     let capacity = max_conns.map(|n| {
         Arc::new(Semaphore::new(
             n.saturating_add(64).min(Semaphore::MAX_PERMITS),
@@ -233,8 +212,6 @@ async fn accept(
                     .as_ref()
                     .and_then(|s| Arc::clone(s).try_acquire_owned().ok());
                 let lot = Arc::clone(&lot);
-                // Rare paths have their own memory. The task would have room twice for a future that
-                // is made outside.
                 sessions.spawn(async move {
                     let serve_client = std::pin::pin!(async {
                         let slot = match (reserved, slots) {
@@ -256,8 +233,6 @@ async fn accept(
                         Some((tunnel, slot))
                     });
                     let end = until_cut(&force, serve_client).await;
-                    // This task has room for all that a request may need. A tunnel lives long and
-                    // needs little, so it gets one of its own.
                     if let Some(Some((tunnel, slot))) = end {
                         lot.run(tunnel, (place, slot));
                     }
@@ -273,8 +248,6 @@ async fn accept(
     }
 }
 
-/// Runs `work` until it is done or cut off. A cut may come at any moment, also from within a step of
-/// `work`. The work sits elsewhere, as a future has room for each argument twice.
 pub(crate) async fn until_cut<T>(
     force: &CancellationToken,
     work: Pin<&mut impl Future<Output = T>>,
@@ -308,7 +281,6 @@ mod tests {
     use crate::splice::Socket;
     use crate::tunnel::{Activity, relay};
 
-    /// Cuts the tunnel from within a read, after the cut has been looked for, and never wakes again.
     struct Cutting(CancellationToken);
 
     impl AsyncRead for Cutting {
@@ -342,7 +314,7 @@ mod tests {
 
     impl Socket for Cutting {}
 
-    /// TUNNEL-17. No timer runs here, so only the cut can end the read.
+    /// TUNNEL-17: only the cut can end this read.
     #[tokio::test]
     async fn a_cut_in_the_middle_of_a_read_ends_the_tunnel() {
         let force = CancellationToken::new();
@@ -380,7 +352,6 @@ mod tests {
                 assert_eq!(from, client.local_addr().unwrap());
                 assert_eq!(accepted.peer_addr().unwrap(), from);
             }
-            // Someone who comes while the listener waits.
             let ((_, from), late) = tokio::join!(async { door.accept().await.unwrap() }, async {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 TcpStream::connect(address).await.unwrap()

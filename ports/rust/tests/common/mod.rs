@@ -216,7 +216,6 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
 #[derive(Clone, Debug)]
 pub struct Head {
     pub line: String,
-    /// The start line as it arrived. `line` replaces what is not UTF-8.
     pub raw_line: Vec<u8>,
     pub headers: Vec<(String, String)>,
 }
@@ -238,7 +237,6 @@ impl Head {
         self.line.split_whitespace().nth(1).unwrap_or("")
     }
 
-    /// The octets between the first and the last space of a request line.
     pub fn raw_target(&self) -> &[u8] {
         let line = &self.raw_line[..];
         let first = line.iter().position(|&b| b == b' ').expect("a space");
@@ -381,7 +379,6 @@ where
     }
 }
 
-/// Accepts one connection after another and hands each to `serve`.
 pub async fn scripted<F, Fut>(serve: F) -> SocketAddr
 where
     F: Fn(usize, Wire) -> Fut + Send + 'static,

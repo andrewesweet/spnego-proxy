@@ -1,5 +1,3 @@
-//! The relay behind a CONNECT, on a simulated clock and in-memory connections.
-
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -32,7 +30,6 @@ struct Tunnel {
     relay: JoinHandle<End>,
 }
 
-/// Starts a relay between two connections that each hold `capacity` bytes in flight.
 fn tunnel(idle: Option<Duration>, capacity: usize) -> Tunnel {
     let (client, client_inner) = duplex(capacity);
     let (server, server_inner) = duplex(capacity);
@@ -128,7 +125,6 @@ async fn a_slow_but_steady_reader_gets_every_byte() {
 #[tokio::test(start_paused = true)]
 async fn a_reader_that_stops_ends_both_directions() {
     let mut t = tunnel(Some(IDLE), 64);
-    // Nobody reads at the server's end, so this fills the tunnel and then waits.
     let start = Instant::now();
     let failed = t.client.write_all(&vec![7; 1 << 20]).await;
     assert!(failed.is_err());
@@ -181,7 +177,6 @@ async fn bytes_read_ahead_come_first_and_only_once() {
     assert_eq!(got, "early late");
 }
 
-/// Counts completed writes, and fails all of them after `fail_after`.
 struct Probe<S> {
     inner: S,
     writes: Arc<AtomicUsize>,
@@ -225,7 +220,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Probe<S> {
 
 impl<S> Socket for Probe<S> {}
 
-/// A tunnel whose server side goes through a [`Probe`].
 fn probed(
     idle: Option<Duration>,
     capacity: usize,
@@ -274,8 +268,6 @@ async fn a_mebibyte_takes_at_most_64_writes() {
     }
 }
 
-/// A tunnel to a TLS server, as with `-upstream-tls`. Bytes on the wire, in both directions, go
-/// through `wire`, which returns the server's end of it.
 async fn tls_tunnel(
     capacity: usize,
     wire: impl FnOnce(DuplexStream) -> DuplexStream,
@@ -337,13 +329,10 @@ async fn a_tls_peer_that_stopped_reading_cannot_hold_the_tunnel_open() {
     assert!(start.elapsed() < IDLE * 2);
 }
 
-/// Passes 1 KiB at a time from the server, each a little before the idle timeout would end.
 fn slow_wire(far: DuplexStream) -> DuplexStream {
     wire(far, |length| vec![(IDLE * 9 / 10, length)])
 }
 
-/// Passes on what the server sends, at most 1 KiB at a time. For each piece `plan` tells how long to
-/// wait and how much to pass on then.
 fn wire(far: DuplexStream, plan: fn(usize) -> Vec<(Duration, usize)>) -> DuplexStream {
     let (near, end) = duplex(1 << 16);
     let (mut from_client, mut to_client) = tokio::io::split(far);
@@ -376,8 +365,7 @@ async fn a_tls_record_slower_than_the_timeout_arrives_whole() {
     assert!(!relay.is_finished());
 }
 
-/// TUNNEL-16: only bytes of the tunnel are progress. The last one moves at the start, and `step`
-/// comes a little later.
+/// TUNNEL-16.
 async fn is_no_progress(
     version: &'static SupportedProtocolVersion,
     step: impl AsyncFnOnce(&mut DuplexStream, &mut tokio_rustls::server::TlsStream<DuplexStream>),
@@ -415,7 +403,6 @@ async fn the_end_of_the_client_is_no_progress_over_tls() {
     .await;
 }
 
-/// The rest of the record comes just after the limit.
 #[tokio::test(start_paused = true)]
 async fn an_end_in_two_parts_is_no_progress() {
     const CLOSE_NOTIFY: usize = 24;
@@ -435,7 +422,6 @@ async fn an_end_in_two_parts_is_no_progress() {
     assert!(taken >= IDLE && taken < IDLE * 6 / 5, "{taken:?}");
 }
 
-/// The proxy answers with a key update of its own, which is none either.
 #[tokio::test(start_paused = true)]
 async fn a_key_update_is_no_progress() {
     is_no_progress(&rustls::version::TLS13, async |_, server| {
@@ -445,7 +431,6 @@ async fn a_key_update_is_no_progress() {
     .await;
 }
 
-/// The server sends its session tickets right after the handshake. This wire holds them back.
 #[tokio::test(start_paused = true)]
 async fn a_late_session_ticket_is_no_progress() {
     let (_client, _server, relay) = tls_tunnel(1 << 16, slow_wire).await;
@@ -473,7 +458,6 @@ async fn pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
     (far.unwrap(), near.unwrap().0)
 }
 
-/// A relay between two real sockets, which uses `splice` when a lot arrives at once.
 async fn socket_tunnel(
     idle: Option<Duration>,
 ) -> (
@@ -498,7 +482,6 @@ fn pattern(len: usize, seed: usize) -> Vec<u8> {
         .collect()
 }
 
-/// After a burst the tunnel is idle again, and nothing may wake it.
 #[tokio::test]
 async fn an_idle_tunnel_rests_also_after_a_burst() {
     let (mut client, client_inner) = pair().await;
@@ -521,7 +504,6 @@ async fn an_idle_tunnel_rests_also_after_a_burst() {
     let (sent, received) = tokio::join!(client.write_all(&burst), server.read_exact(&mut got));
     sent.unwrap();
     received.unwrap();
-    // One timer may still ring, for a write that waited.
     sleep(IDLE).await;
     let before = steps.load(Ordering::Relaxed);
     sleep(IDLE * 3).await;
@@ -530,7 +512,6 @@ async fn an_idle_tunnel_rests_also_after_a_burst() {
     assert!(matches!(relay.await.unwrap(), End::Finished));
 }
 
-/// Bursts of every size, in both directions at once, with a reader that is at times too slow.
 #[tokio::test]
 async fn bulk_through_real_sockets_arrives_whole_and_in_order() {
     let (client, server, relay) = socket_tunnel(Some(HOUR)).await;
@@ -607,7 +588,7 @@ async fn a_socket_that_breaks_while_splicing_ends_the_tunnel() {
     sender.await.unwrap();
 }
 
-/// TUNNEL-16: a timeout cuts an open TCP tunnel with a reset on both connections.
+/// TUNNEL-16.
 #[tokio::test]
 async fn a_timeout_on_tcp_resets_both_sides() {
     let (mut client, mut server, relay) = socket_tunnel(Some(IDLE)).await;
@@ -633,8 +614,7 @@ async fn a_timeout_on_tcp_resets_both_sides() {
     assert!(matches!(relay.await.unwrap(), End::Idle));
 }
 
-/// TUNNEL-15: an abort on TCP preserves what the surviving side was sent, then resets it
-/// promptly instead of ending it cleanly or waiting for F.
+/// TUNNEL-15.
 #[tokio::test]
 async fn an_abort_on_tcp_resets_the_surviving_peer_promptly() {
     let (mut client, mut server, relay) = socket_tunnel(None).await;
@@ -676,8 +656,7 @@ fn tls_configs(version: &'static SupportedProtocolVersion) -> (ClientConfig, Ser
     (client_config, server_config)
 }
 
-/// TUNNEL-14: with TLS 1.2 to the upstream, the client's end is not passed on, the answer
-/// still flows, and the upstream's `close_notify` gets a `close_notify` reply and a clean client end.
+/// TUNNEL-14.
 #[tokio::test]
 async fn tls12_keeps_the_client_half_close_and_replies_to_upstream_close_notify() {
     let (client_config, server_config) = tls_configs(&rustls::version::TLS12);
@@ -715,8 +694,7 @@ async fn tls12_keeps_the_client_half_close_and_replies_to_upstream_close_notify(
     assert!(matches!(relay.await.unwrap(), End::Finished));
 }
 
-/// TUNNEL-14: the end of a TLS 1.2 upstream may arrive together with its last data, while the client
-/// reads nothing and still sends. Neither may hide it.
+/// TUNNEL-14.
 #[tokio::test]
 async fn tls12_end_behind_unread_data_ends_the_tunnel() {
     let (client_config, server_config) = tls_configs(&rustls::version::TLS12);
@@ -750,7 +728,6 @@ async fn tls12_end_behind_unread_data_ends_the_tunnel() {
         .expect("the end arrives")
         .expect("the end is clean");
     assert!(got == data, "{} bytes", got.len());
-    // Until the client stops too, the relay reads on for a while.
     uploader.abort();
     drop((uploader.await, download));
     let end = tokio::time::timeout(Duration::from_secs(2), relay).await;
@@ -758,7 +735,6 @@ async fn tls12_end_behind_unread_data_ends_the_tunnel() {
     let _ = upstream.await.unwrap();
 }
 
-/// Keeps a connection busy from two threads of its own, and returns how much came back.
 fn load(from: tokio::net::TcpStream, to: tokio::net::TcpStream) -> std::thread::JoinHandle<u64> {
     use std::io::{Read, Write};
     let [mut from, mut to] = [from, to].map(|stream| {
@@ -776,7 +752,6 @@ fn load(from: tokio::net::TcpStream, to: tokio::net::TcpStream) -> std::thread::
     })
 }
 
-/// The only thread always has bytes to move here. The clocks have to get their turn all the same.
 #[tokio::test]
 async fn a_silent_tunnel_ends_on_time_beside_busy_ones() {
     const LIMIT: Duration = Duration::from_millis(400);
@@ -800,7 +775,6 @@ async fn a_silent_tunnel_ends_on_time_beside_busy_ones() {
     }
 }
 
-/// Reports when an armed write to the underlying stream has blocked.
 struct BlockingWire<S> {
     inner: S,
     armed: Arc<AtomicBool>,
@@ -854,7 +828,6 @@ impl<S: Socket> Socket for BlockingWire<S> {
     }
 }
 
-/// Counts shutdown calls on a stream, to see that a `close_notify` was attempted.
 struct ShutdownProbe<S> {
     inner: S,
     shutdowns: Arc<AtomicUsize>,
@@ -903,8 +876,7 @@ impl<S: Socket> Socket for ShutdownProbe<S> {
     }
 }
 
-/// TUNNEL-14: a TLS 1.2 upstream that sends `close_notify` and stops reading must not hold a
-/// blocked upload or the client's download open, and must still see a `close_notify` attempt.
+/// TUNNEL-14.
 #[tokio::test]
 async fn tls12_blocked_upload_does_not_hold_the_client_download_open() {
     let (client_config, server_config) = tls_configs(&rustls::version::TLS12);
@@ -976,7 +948,7 @@ async fn tls12_blocked_upload_does_not_hold_the_client_download_open() {
     );
 }
 
-/// TUNNEL-14: a TLS 1.2 upstream reset before `close_notify` fails the tunnel and resets the client.
+/// TUNNEL-14.
 #[tokio::test]
 async fn tls12_reset_before_close_notify_fails_the_tunnel() {
     let (client_config, server_config) = tls_configs(&rustls::version::TLS12);
@@ -1017,8 +989,7 @@ async fn tls12_reset_before_close_notify_fails_the_tunnel() {
     assert!(matches!(end, End::Failed(_)));
 }
 
-/// TUNNEL-12: a read ends at an urgent mark, so a short read does not mean that nothing is left. A
-/// tunnel over TLS never rests, so nothing else would look again.
+/// TUNNEL-12.
 #[tokio::test]
 async fn bytes_behind_an_urgent_mark_do_not_wait_over_tls() {
     let (client_config, server_config) = tls_configs(&rustls::version::TLS13);
@@ -1033,7 +1004,6 @@ async fn bytes_behind_an_urgent_mark_do_not_wait_over_tls() {
     let (near, mut server) = (near.unwrap(), server.unwrap());
     tokio::spawn(async move {
         let client = Tracked::new(client_inner, Side::Client, Arc::clone(&activity));
-        // As if this byte had come together with the CONNECT.
         let client = Prefixed::new(BytesMut::from(&b"-"[..]), client);
         relay(
             client,
@@ -1044,7 +1014,6 @@ async fn bytes_behind_an_urgent_mark_do_not_wait_over_tls() {
         .await
     });
     assert_eq!(server.read_u8().await.unwrap(), b'-');
-    // All of it is there before the proxy looks.
     let socket = socket2::SockRef::from(&client);
     socket.send(b"a").unwrap();
     socket.send_out_of_band(b"!").unwrap();
@@ -1061,7 +1030,6 @@ async fn bytes_behind_an_urgent_mark_do_not_wait_over_tls() {
     assert!(start.elapsed() < IDLE);
 }
 
-/// Splicing never gets past the mark.
 #[tokio::test]
 async fn bytes_behind_an_urgent_mark_do_not_wait_after_a_lot_of_data() {
     let ((mut client, near), (mut server, far)) = (pair().await, pair().await);
@@ -1075,7 +1043,6 @@ async fn bytes_behind_an_urgent_mark_do_not_wait_after_a_lot_of_data() {
     let sent = data.clone();
     tokio::spawn(async move {
         client.write_all(&sent).await.unwrap();
-        // The proxy has not seen the end of the data yet.
         let socket = socket2::SockRef::from(&client);
         socket.send_out_of_band(b"!").unwrap();
         socket.send(b"behind").unwrap();

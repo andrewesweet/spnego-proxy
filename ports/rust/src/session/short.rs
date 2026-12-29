@@ -1,14 +1,3 @@
-//! The short way for a client that asks for one thing after another.
-//!
-//! A program or a browser sends requests that differ only in their path and in a value or two, such as
-//! a trace id, for as long as its connection lives. The general way reads each one as if it had never
-//! seen the client. Here the first of them gives a pattern for the rest, see [`Pattern`]. Both messages
-//! then pass through memory that all connections of the thread share, so it stays in the cache of the
-//! processor however many there are.
-//!
-//! Nothing is decided here. Whatever is not exactly as usual goes the general way: a request before
-//! any of it has been sent, and an answer before any of it has been passed on.
-
 use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io;
@@ -30,7 +19,6 @@ use crate::http::plain::{Pattern, answer};
 use crate::log;
 
 const READ_SIZE: usize = 16 * 1024;
-/// After so many patterns in a row that nothing matched, a client is not of this kind.
 const TRIES: u8 = 8;
 
 struct Space {
@@ -45,48 +33,34 @@ thread_local! {
     });
 }
 
-/// What a connection keeps for its next request.
 #[derive(Debug, Default)]
 pub(super) struct Habit {
     pattern: Option<Pattern>,
-    /// How many patterns in a row nothing matched.
     unused: u8,
-    /// What the current request has in the gaps of the pattern.
     parts: Vec<u8>,
 }
 
-/// What came of the wait for a request.
 enum Asked {
-    /// It has gone out, except for this part.
     Sent(Vec<u8>),
-    /// It is in the buffer and goes the general way.
     Other,
-    /// The client or this proxy ends.
     End,
 }
 
-/// What came of the wait for the answer.
 enum Answered {
-    /// It has gone out, except for this part.
     Passed(Vec<u8>),
-    /// What has come of it is in the buffer.
     Other,
     Failed(ProxyError, io::Error),
     ClientGone,
 }
 
 impl Session<'_, '_> {
-    /// Remembers a request without a body that has just been sent on a connection that was there.
     pub(super) fn learn(&mut self, head: &RequestHead, sent: &[u8]) {
-        // The general way tells about each request at this level. A `Forwarded` field is new for each.
         if self.habit.unused < TRIES && !self.config.forwarded && !log::enabled(log::Level::Debug) {
             self.habit.unused += 1;
             self.habit.pattern = Pattern::new(head, sent);
         }
     }
 
-    /// Serves requests of the learnt pattern. Returns how the connection ends, or `None` when the
-    /// general way has to go on.
     pub(super) async fn short_way(&mut self) -> Option<Next> {
         loop {
             if self.habit.pattern.is_none() || !self.buf.is_empty() {
@@ -117,7 +91,6 @@ impl Session<'_, '_> {
             return match self.go_on(&rest, failure).await {
                 Next::Continue => continue,
                 Next::ClientOnly => {
-                    // As before every request of the general way.
                     self.keep_on_error = false;
                     None
                 }
@@ -126,7 +99,6 @@ impl Session<'_, '_> {
         }
     }
 
-    /// Waits for a request and sends it on. `None` without a plain connection to the upstream.
     async fn ask(&mut self) -> Option<Asked> {
         let conn = self.upstream.as_mut()?;
         let Habit { pattern, parts, .. } = &mut self.habit;
@@ -149,9 +121,7 @@ impl Session<'_, '_> {
                 if pattern.apply(request, &mut space.out, parts)
                     && conn.is_quiet()
                     && let Some(server) = plain(&mut conn.stream)
-                    // If it takes nothing, the general way can still begin afresh.
-                    && let Poll::Ready(Ok(sent @ 1..)) =
-                        Pin::new(server).poll_write(cx, &space.out)
+                    && let Poll::Ready(Ok(sent @ 1..)) = Pin::new(server).poll_write(cx, &space.out)
                 {
                     return Poll::Ready(Asked::Sent(space.out[sent..].to_vec()));
                 }
@@ -173,16 +143,13 @@ impl Session<'_, '_> {
         })
         .await;
         match asked {
-            // The limit is for the wait and the reading together.
             Asked::Other => self.read_until = deadline,
-            // A direct connection ends when the client moves on.
             Asked::Sent(_) => self.direct = None,
             Asked::End => {}
         }
         Some(asked)
     }
 
-    /// Waits for the answer and passes it on.
     async fn pass_answer(&mut self) -> Answered {
         let Some(Conn { stream, buf }) = &mut self.upstream else {
             return Answered::Other;
@@ -223,7 +190,6 @@ impl Session<'_, '_> {
         .await
     }
 
-    /// Finishes an exchange the general way. `rest` is what the upstream has not got of the request.
     async fn go_on(&mut self, rest: &[u8], failure: Option<Failure>) -> Next {
         let habit = &self.habit;
         let head = habit
@@ -254,7 +220,6 @@ fn plain(stream: &mut Stream) -> Option<&mut TcpStream> {
     }
 }
 
-/// Sends as much of an answer as the client takes at once.
 fn send(cx: &mut Context<'_>, client: &mut TcpStream, answer: &[u8]) -> Answered {
     match Pin::new(client).poll_write(cx, answer) {
         Poll::Ready(Ok(sent)) => Answered::Passed(answer[sent..].to_vec()),

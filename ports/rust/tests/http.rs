@@ -1,5 +1,3 @@
-//! Message heads and bodies, without a proxy around them.
-
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -110,10 +108,9 @@ fn heads_that_two_parsers_could_read_differently_are_refused() {
     }
 }
 
-/// HTTP-15. The user information goes, and what looks like some in a path stays.
+/// HTTP-15.
 #[test]
 fn user_information_is_removed_from_an_absolute_target_only() {
-    // What a proxy gets, and what a TRACE echo shows.
     for (target, clean, shown) in [
         (
             "http://user:pw@a.test/x@y",
@@ -163,7 +160,7 @@ fn user_information_is_removed_from_an_absolute_target_only() {
     }
 }
 
-/// What a client may put into path and query (HTTP-19), apart from `#`.
+/// HTTP-19.
 fn target_octets() -> Vec<u8> {
     let allowed = |b: &u8| matches!(b, 0x21..=0x7E | 0x80..=0xFF) && *b != b'#';
     (0..=0xFF).filter(allowed).collect()
@@ -174,7 +171,6 @@ fn head_with(method: &str, target: &[u8]) -> Bytes {
     [method.as_bytes(), b" ", target, end].concat().into()
 }
 
-/// The target of the request line in `head`.
 fn target_of(head: &[u8]) -> &[u8] {
     let line = &head[..head.iter().position(|&b| b == b'\r').expect("a line")];
     let mut spaces = (0..line.len()).filter(|&at| line[at] == b' ');
@@ -183,7 +179,7 @@ fn target_of(head: &[u8]) -> &[u8] {
     &line[first + 1..last]
 }
 
-/// HTTP-19. Neither route changes an octet of path or query, and nor does the echo.
+/// HTTP-19.
 #[test]
 fn path_and_query_keep_their_octets() {
     let all = target_octets();
@@ -227,8 +223,7 @@ fn path_and_query_keep_their_octets() {
     );
 }
 
-/// HTTP-19 opens path and query only. Whatever ends a line or a word, or cannot be seen, stays out
-/// of every part, and an octet above 0x7F stays out of all the others.
+/// HTTP-19.
 #[test]
 fn octets_that_do_not_belong_in_a_request_line_are_refused() {
     let refused = |head: &[u8]| {
@@ -297,11 +292,10 @@ fn octets_that_do_not_belong_in_a_request_line_are_refused() {
     ] {
         refused(format!("{line}\r\nHost: a.test\r\n\r\n").as_bytes());
     }
-    // Any two octets in place of the line end.
     refused(b"GET / HTTP/1.1XYHost: a.test\r\n\r\n");
 }
 
-/// HTTP-17. Every head has 1 MiB, and what follows it does not count.
+/// HTTP-17.
 #[tokio::test]
 async fn a_response_head_may_have_a_mebibyte() {
     const LIMIT: usize = 1 << 20;
@@ -342,7 +336,7 @@ fn an_http_11_request_needs_exactly_one_host() {
     assert_eq!(parse("Host: a\r\n").unwrap().authority.as_str(), "a");
 }
 
-/// STD-C8: Host is checked even where the target names the server and Host is not used.
+/// STD-C8.
 #[test]
 fn an_invalid_host_is_refused_whatever_the_target_says() {
     for line in ["GET http://a.test/", "CONNECT a.test:443", "GET /"] {
@@ -373,7 +367,6 @@ fn an_invalid_host_is_refused_whatever_the_target_says() {
             assert_eq!(accepted, Ok(()), "{line} {value}");
         }
     }
-    // A valid form, though nothing can be dialled there. The target decides where to go.
     let unused = "GET http://a.test/ HTTP/1.1\r\nHost: a.test:0\r\n\r\n";
     assert!(parse_request(&unused.into()).is_ok());
     let old = "GET http://a.test/ HTTP/1.0\r\n\r\n";
@@ -474,7 +467,6 @@ fn the_method_and_status_decide_whether_a_response_has_a_body() {
         framing(200, "Content-Length: x\r\n", "GET"),
         Err(FramingError::ContentLength)
     );
-    // A coding this proxy cannot decode matters only where there is something to decode.
     let gzip = "Transfer-Encoding: gzip, chunked\r\nContent-Length: 3\r\n";
     assert_eq!(framing(200, gzip, "HEAD"), Ok(Framing::None));
     assert_eq!(framing(304, gzip, "GET"), Ok(Framing::None));
@@ -484,8 +476,6 @@ fn the_method_and_status_decide_whether_a_response_has_a_body() {
     );
 }
 
-/// Copies a body that arrives in pieces of `step` bytes and then ends. Returns what was written,
-/// what was left for the next message, and the result.
 async fn copy(
     input: &[u8],
     step: usize,
@@ -495,7 +485,6 @@ async fn copy(
     let (mut far, mut near) = duplex(step.max(1));
     let input = input.to_vec();
     let sender = tokio::spawn(async move {
-        // The reader may stop at an error, which breaks this pipe.
         let _ = far.write_all(&input).await;
     });
     let mut buf = BytesMut::new();
@@ -526,7 +515,6 @@ async fn pair() -> (TcpStream, TcpStream) {
     (far.unwrap(), listener.accept().await.unwrap().0)
 }
 
-/// A socket that counts the bytes that are read from it without `splice`.
 struct Copied(TcpStream, usize);
 
 impl AsyncRead for Copied {
@@ -548,8 +536,6 @@ impl Socket for Copied {
     }
 }
 
-/// Clients often send only the start of a body with its head. The rest of a large one never enters
-/// this process, unless it comes in small pieces.
 #[tokio::test]
 async fn the_rest_of_a_large_body_is_spliced_at_once() {
     const SIZE: usize = 1 << 20;
@@ -584,7 +570,6 @@ async fn the_rest_of_a_large_body_is_spliced_at_once() {
         if at_once {
             assert_eq!(near.1, 0);
         }
-        // What belongs to the next request is left for it.
         let mut next = [0; 4];
         let read = buf.len().min(4);
         next[..read].copy_from_slice(&buf[..read]);
@@ -692,10 +677,8 @@ proptest! {
         let (out, left, result) = runtime.block_on(copy(&wire, step, Framing::Chunked, Coding::Identity));
         prop_assert!(result.is_ok());
         prop_assert_eq!(out, chunks.concat());
-        // What follows the body belongs to the next message.
         prop_assert_eq!(&left, &next);
 
-        // Written as chunks again, it still decodes to the same bytes.
         let (rechunked, _, _) = runtime.block_on(copy(&wire, step, Framing::Chunked, TRAILERS));
         let (out, _, result) = runtime.block_on(copy(&rechunked, step, Framing::Chunked, Coding::Identity));
         prop_assert!(result.is_ok());
