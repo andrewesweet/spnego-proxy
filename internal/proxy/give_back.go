@@ -10,7 +10,7 @@ import (
 // what is in use before it collects. Tunnels that then stay idle allocate
 // nothing, so no collection follows and the process keeps all of it. So this
 // collects once when the tunnels have been quiet for a moment, and gives the
-// free memory back to the system. The pages of the program go too.
+// free memory back to the system.
 //
 // Under steady load it does nothing: there is always a tunnel that opens or
 // closes, and those collections are Go's own.
@@ -29,7 +29,6 @@ type memoryReturner struct {
 
 var tunnelMemory = memoryReturner{collect: func() {
 	debug.FreeOSMemory()
-	dropProgramPages()
 }}
 
 // changed records that a tunnel has opened or closed.

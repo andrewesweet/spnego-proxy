@@ -73,7 +73,7 @@ var setupScripts = []setupScript{
 }
 
 var (
-	testAddress = regexp.MustCompile(`127\.0\.0\.1:\d+`)
+	testAddress = regexp.MustCompile(`127\.\d+\.\d+\.\d+:\d+`)
 	testTime    = regexp.MustCompile(`time=\S+ |level=INFO msg="(shutting down|all connections).*\n|Date: .* GMT`)
 )
 

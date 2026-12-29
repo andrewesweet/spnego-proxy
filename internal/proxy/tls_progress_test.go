@@ -3,10 +3,17 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"io"
 	"net"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -23,6 +30,13 @@ type lateTickets struct {
 	net.Conn
 	delay  time.Duration
 	writes int
+	got    atomic.Int64 // octets from the client
+}
+
+func (c *lateTickets) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.got.Add(int64(n))
+	return n, err
 }
 
 func (c *lateTickets) Write(p []byte) (int, error) {
@@ -37,19 +51,55 @@ func (c *lateTickets) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
+// firstKeyUpdate returns the record with which a server asks for new keys on both
+// sides (RFC 8446, section 4.6.3), if it is the first one after the handshake.
+// crypto/tls answers such a record but cannot send one. The secret is in keyLog.
+func firstKeyUpdate(t *testing.T, keyLog string) []byte {
+	t.Helper()
+	_, line, ok := strings.Cut(keyLog, "SERVER_TRAFFIC_SECRET_0 ")
+	fields := strings.Fields(line)
+	if !ok || len(fields) < 2 {
+		t.Fatalf("no secret in %q", keyLog)
+	}
+	secret, err := hex.DecodeString(fields[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	expand := func(label string, size int) []byte {
+		label = "tls13 " + label
+		out, err := hkdf.Expand(sha256.New, secret, "\x00"+string(rune(size))+string(rune(len(label)))+label+"\x00", size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	block, err := aes.NewCipher(expand("key", 16))
+	if err != nil {
+		t.Fatal(err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := []byte{24, 0, 0, 1, 1, 22} // with the type of the record at its end
+	header := []byte{23, 3, 3, 0, byte(len(message) + aead.Overhead())}
+	return aead.Seal(header, expand("iv", 12), message, header) // the number of the record is 0
+}
+
 // TUNNEL-16. Only bytes of the tunnel are progress. A TLS record that carries none
 // must not set the idle clock back, whoever sends it.
 func TestTLSRecordsWithoutTunnelBytesAreNoProgress(t *testing.T) {
 	const timeout, event = 5 * time.Second, 3 * time.Second
 	for _, tc := range []struct {
-		name                              string
-		version                           uint16
-		upstreamEnds, clientEnds, tickets bool
+		name                                         string
+		version                                      uint16
+		upstreamEnds, clientEnds, tickets, keyUpdate bool
 	}{
 		{name: "silence", version: tls.VersionTLS13},
 		{name: "the upstream ends", version: tls.VersionTLS13, upstreamEnds: true},
 		{name: "the client ends", version: tls.VersionTLS13, clientEnds: true},
 		{name: "session tickets", version: tls.VersionTLS13, tickets: true},
+		{name: "a key update", version: tls.VersionTLS13, keyUpdate: true},
 		{name: "silence, TLS 1.2", version: tls.VersionTLS12},
 		{name: "the client ends, TLS 1.2", version: tls.VersionTLS12, clientEnds: true},
 	} {
@@ -65,7 +115,8 @@ func TestTLSRecordsWithoutTunnelBytesAreNoProgress(t *testing.T) {
 				near, far := net.Pipe()
 				cfg := &tls.Config{RootCAs: roots, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12}
 				served := &lateTickets{Conn: far}
-				srvCfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, MaxVersion: tc.version}
+				var keyLog bytes.Buffer
+				srvCfg := &tls.Config{KeyLogWriter: &keyLog, Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, MaxVersion: tc.version}
 				if tc.tickets {
 					served.delay = event
 					srvCfg.ClientAuth = tls.RequestClientCert                // or they are in the first write
@@ -83,6 +134,21 @@ func TestTLSRecordsWithoutTunnelBytesAreNoProgress(t *testing.T) {
 				}()
 				if err := peer.Handshake(); err != nil {
 					t.Fatal(err)
+				}
+				// A machine without instructions for AES gets another cipher.
+				if tc.keyUpdate && server.ConnectionState().CipherSuite != tls.TLS_AES_128_GCM_SHA256 {
+					_ = far.Close()
+					t.Skip("the test needs AES_128_GCM")
+				}
+				if tc.keyUpdate {
+					go func() {
+						time.Sleep(event)
+						before := served.got.Load()
+						_, _ = far.Write(firstKeyUpdate(t, keyLog.String()))
+						if synctest.Wait(); served.got.Load() == before {
+							t.Error("nobody answered the key update")
+						}
+					}()
 				}
 				client, conn := net.Pipe()
 				go func() { _, _ = io.Copy(io.Discard, client) }()

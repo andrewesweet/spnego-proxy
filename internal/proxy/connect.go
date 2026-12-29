@@ -608,7 +608,14 @@ func (t *tunnel) drain() {
 
 func (h *tunnelHalf) copy(clock *tunnelClock) error {
 	if h.agreement != nil {
+		client, _ := h.dst.(*tunnelConn)
+		if client != nil {
+			client.agreeing = true
+		}
 		_, err := (watchedWriter{h.dst, clock}).Write(h.agreement)
+		if client != nil {
+			client.agreeing = false
+		}
 		h.agreement = nil
 		if err != nil {
 			h.writing = true

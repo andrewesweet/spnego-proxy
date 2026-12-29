@@ -18,6 +18,7 @@ type tunnelConn struct {
 	tlsTransport bool
 	records      tlsRecords  // read so far; for the reading goroutine only
 	passesOn     atomic.Bool // what TLS writes now holds bytes of the tunnel
+	agreeing     bool        // the 2xx is written now; for the writing goroutine only
 
 	// After keepRecords a write that its deadline stops has the rest here, and
 	// so has every write after it. See keepRecords.
@@ -150,7 +151,7 @@ func (c *tunnelConn) Write(p []byte) (int, error) {
 		}
 		n, err := writeTunnelChunk(c.Conn, p, clock.timeout)
 		if n > 0 {
-			if !c.tlsTransport || c.passesOn.Load() {
+			if !c.agreeing && (!c.tlsTransport || c.passesOn.Load()) {
 				clock.touch()
 			}
 			total += n

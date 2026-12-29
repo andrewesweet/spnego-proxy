@@ -40,6 +40,9 @@ type ClientSession struct {
 	retryClient bool      // a local error left the next request boundary intact
 	interim     bool      // an interim response reached this client
 	fast        bool      // see fastPathAllowed
+	first       int       // the number of the first request that run reads
+	plain       int       // requests in a row that relayFast has served
+	loopAfter   int       // so many of them let an event loop go on, see joinsLoop
 
 	mu   sync.Mutex
 	idle bool
@@ -51,5 +54,6 @@ type ClientSession struct {
 	upstreamReader *headReader
 
 	// tunnel is set when a CONNECT opened one. It ends the session and owns conn.
+	// It is also set when an event loop goes on with the requests.
 	tunnel *tunnel
 }
