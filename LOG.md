@@ -879,9 +879,9 @@ measurement, and each fast client has sent only one request by then:
 
 With a delay of 500 µs to the upstream, Go's S1 took 21.5 ms of CPU for 1,000 requests
 on the laptop, Blood's 20.2. A count of system calls on the VPS showed five `epoll_pwait` for each
-request, and two would do. Go's poller waits for the epoll set of the loop, the loop
-asks that set, and the poller looks once more before it waits again. That happens
-for the request and for its answer.
+request on average, and two would do. The request and its answer can cost three each: Go's
+poller waits for the epoll set of the loop, the loop asks that set, and the poller often
+looks once more before it waits again.
 
 An upper bound before any real code: a trial build waited up to 1 ms in the loop's own
 set and held its processor meanwhile. S1 CPU with the delay was 0.90 [0.76, 1.10] over 6 pairs
@@ -899,17 +899,18 @@ The other places where Go is behind have no idea left:
   rewriting are 4 of these. Nothing that could go comes to 5 %. `io_uring` would put several calls
   into one, but it means a new loop, many containers forbid it, and no measurement here says that it
   would pay.
-- **Memory in S5.** See round three: a third is pages of the program, a third are records of
-  the Go runtime, a third is the heap.
+- **Memory in S5.** Of the 8.8 MiB in the control group, 6.0 MiB were kernel memory in round
+  four, about 3 KiB for each socket, and nothing in the program changes that. The control
+  group does not see the pages of the program file.
 
 ### The loop waits in its own epoll set, dropped
 
 After a plain request the loop waited for the next event in its own set and held its
-processor meanwhile. That takes one call for an event in place of three. The loop
-stopped after a time limit, or at once if a goroutine served a client. The figures are new
-over old in S1 on the laptop.
+processor meanwhile. That takes one call for an event in place of up to three. The loop
+began no such wait after a time limit or while a goroutine served a client. The figures are
+new over old in S1 on the laptop.
 
-The first form waited up to 1 ms (`0541543`, 24 blocks):
+The first form had a limit of 1 ms, and each wait ended after 200 µs (`0541543`, 24 blocks):
 
 | | CPU | p50 | p99 |
 | --- | --- | --- | --- |
@@ -917,7 +918,8 @@ The first form waited up to 1 ms (`0541543`, 24 blocks):
 | Two cores | 0.725 [0.707, 0.751] | 1.869 [1.733, 1.934] | 4.858 [4.172, 7.074] |
 
 With the LAN delay its CPU was 0.861 [0.852, 0.903] over 6 blocks. The last form began no
-wait after 200 µs and only waited if there was a single loop (`1efe696`, 12 blocks):
+wait after 200 µs, ended each after 100 µs and only waited if there was a single loop
+(`1efe696`, 12 blocks):
 
 | | CPU | p50 | p99 |
 | --- | --- | --- | --- |
@@ -925,27 +927,28 @@ wait after 200 µs and only waited if there was a single loop (`1efe696`, 12 blo
 | One core | 0.955 [0.923, 0.964] | 0.989 [0.981, 0.989] | 0.973 [0.735, 1.036] |
 | Two cores | 0.994 [0.958, 1.025] | 1.000 [0.995, 1.003] | 0.918 [0.706, 1.321] |
 
-No figure reaches 5 %, so it is out. A count of system calls had led to an estimate of
-0.88 to 0.89 with the delay. That was wrong: the CPU did not fall in step with the calls.
+The best CPU gain of the last form is 4.5 %, and with the delay it shows none. The rule asks for
+5 %, so the idea is out. For the last form a count of system calls had led to an estimate of 0.88
+to 0.89 with the delay. That was wrong: the CPU did not fall in step with the calls.
 
 **What went wrong on two cores.** Two loops share the work, and the wait of one held up the
 other. Trial builds on the VPS point to two ways:
 
 - **At a low load the program uses one processor.** Then the second loop has nowhere to run
   while the first waits. A build that waited only with a single loop had the old p50 and p99.
-- **With both processors in use nobody watches the network.** A thread of Go that comes back
-  from the poller with work leaves the poller alone. Another thread asks it only when a
-  goroutine parks. With both processors kept in use, the p99 was 6.0 [5.4, 7.0] times the old one. A
-  build that also woke another thread before each wait came back to 1.16 [0.85, 15.9],
-  and its CPU was 0.98 [0.85, 1.27]. The interval is wide, so this cause is likely and not proven.
+- **With both processors in use the p99 was still 6.0 [5.4, 7.0] times the old one.** A thread of
+  Go that comes back from the poller with work may run it while no other thread takes over
+  the poller. Then events for the other loop wait until some thread looks for work. A
+  build that woke another thread before each wait came to 1.16 [0.85, 15.9]. That is too
+  imprecise to prove this cause.
 
-So a goroutine that blocks in a raw system call takes more from Go than its own processor.
+So a goroutine that blocks in a raw system call can hold up others, also on another processor.
 It also delays the first answer of a new client. On one core of the VPS the median went from 0.39
 to 1.04 ms with the limit of 1 ms, and from 0.45 to 0.53 ms with 200 µs.
 
-The gain would also have been for few users. Go uses one processor only on a machine
-with one, for a process bound to one, or with `GOMAXPROCS=1`. A container with a limit of one CPU
-gets two.
+The gain would also have been for few users. It needs a single loop, so Go must start with
+one processor: on a machine with one, for a process bound to one, or with `GOMAXPROCS=1`. A
+limit of one CPU for a container normally gives Go two.
 
 ### The first answer of a connection, dropped
 
@@ -969,7 +972,7 @@ On the laptop S1max was 154,000 to 156,000 requests a second with and without a 
 | Idea | Answer | Evidence |
 | --- | --- | --- |
 | Plain requests in the event loop | Had it | Go's own idea of round four |
-| A loop at 90 % of its CPU hands tunnels to a loop that sleeps | Had it in another form | Each new tunnel goes to the next loop in turn, so both cores work from the start. S4 on two cores takes 3.64 s, against 3.61 s for Blood with this idea |
+| A loop at 90 % of its CPU hands tunnels to a loop that sleeps | Had it in another form | Each new tunnel goes to the next loop in turn, and the program uses more processors as the load grows. S4 on two cores takes 3.64 s, against 3.61 s for Blood with this idea |
 | What only the exchange needs leaves the record when the tunnel opens | Had it | Round three: 640 to 320 bytes |
 | PBKDF2 and AES from OpenSSL | Not practical | The program is built without C. Start-up is already the shortest of the three, 18.6 ms |
 | An upload splices at once if 16 KiB or more are missing | Had it | `sendFastBody` splices from the first missing byte, for 32 KiB or more. The bodies of S3 have 1 MiB |
