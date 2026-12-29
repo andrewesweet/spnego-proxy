@@ -9,6 +9,8 @@ import tls;
 namespace net;
 
 const WIRE = 65536;
+// The bytes that wait in the kernel for a slow client, beside those under way to it.
+const UNSENT = 131072;
 // The bytes of the last receive. They are used or kept before the next one.
 var wire: u8[WIRE] = [0; WIRE];
 // Monotonic nanoseconds at the start of the running step.

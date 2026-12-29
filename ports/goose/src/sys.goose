@@ -39,6 +39,7 @@ const IPV6_V6ONLY = 26;
 const TCP_NODELAY = 1;
 const TCP_KEEPIDLE = 4;
 const TCP_KEEPINTVL = 5;
+const TCP_NOTSENT_LOWAT = 25;
 const SHUT_WR = 1;
 const SHUT_RDWR = 2;
 const MSG_PEEK = 2;

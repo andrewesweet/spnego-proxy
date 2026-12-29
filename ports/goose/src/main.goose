@@ -136,6 +136,8 @@ fn bind_listener() -> i32, sys::Addr {
         let fd = sys::socket(sys::family(a) as! i32, sys::SOCK_STREAM | sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC, 0);
         if fd < 0 { continue; }
         sys::set_option(fd, sys::SOL_SOCKET, sys::SO_REUSEADDR, 1);
+        // Every accepted socket inherits it.
+        sys::set_option(fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT, net::UNSENT);
         if sys::family(a) == sys::AF_INET6 {
             sys::set_option(fd, sys::IPPROTO_IPV6, sys::IPV6_V6ONLY, if host.len > 0 { 1 } else { 0 });
         }
