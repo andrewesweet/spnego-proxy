@@ -4,8 +4,8 @@ Each language thread makes its own proxy faster and leaner. The exercise asks ab
 threads, so ideas are shared between rounds and each thread goes on until its gains run out. One
 implementation for each language still cannot separate the two; the report speaks of these three proxies. The rules
 are the same for all three threads. Round two has a first part of its own, without a race: see
-[round-two.md](round-two.md). Now: [round four](round-four.md), after
-[the results of round three](results-round-three.md).
+[round-two.md](round-two.md). Now: [round five](round-five.md). The newest results and ideas are those of round four:
+[results](results-round-four.md), [ideas](ideas-round-four.md).
 
 ## When a thread stops
 
