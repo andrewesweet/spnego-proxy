@@ -1462,3 +1462,18 @@ code.
   would need a new race.
 - `write_trace`: the offsets stand in one function and both faults in them fail a test.
 - `Head.request_after`: the short way that the flag means went out in round five.
+
+### The busy tunnels again
+
+`rule-promise-tunnel-16-busy` of FEAT-RULE-41, open since round four: a new CONNECT beside
+600 busy tunnels gets no answer within 5 s. Alone under the lock, one worker, in turns:
+
+| Build | End of round five | With the new names |
+| --- | --- | --- |
+| `dev`, without optimisation | 7 of 8 fail | 8 of 8 fail |
+| `release` | 1 of 6 fails | 1 of 6 fails |
+
+So this branch did not bring it, but it is **no longer true that the release build always
+passes**. The case limits the proxy to a share of one CPU that it derives from the speed of
+the machine, and the shared host was not quiet. We have not found out how much of it is
+the proxy.
