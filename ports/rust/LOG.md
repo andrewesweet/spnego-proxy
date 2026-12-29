@@ -1320,7 +1320,37 @@ matched the connection learns no new one. CPU for each request against `2b23a5e`
 | Only `Host` | 0.900 [0.881, 0.914] | 1.013 [1.001, 1.022] |
 | `Host` and seven fields as from a browser | 0.904 [0.894, 0.920] | 1.031 [1.012, 1.042] |
 
-So such a client pays 1 to 3 %. The load of the lab repeats its fields exactly, and its figures show only the good case.
+So such a client pays 1 to 3 %. The load of the lab repeats its fields exactly, and its figures show only the good case. On the
+laptop a new `traceparent` in each request brought S1max to 0.969 [0.951, 0.988] of round four, where the same value each time gave
+1.244 [1.195, 1.275]. The next section repairs this.
+
+### The short way when some values change
+
+**What it does.** The path was the only gap in a pattern. Now a value becomes a gap too, once a request differs in it. Only the
+gaps are read again, with the rules of the general way, and all the rest is compared as before.
+
+**What never becomes a gap.** A field that this proxy has a rule for, such as `Host`, `Connection` or `Via`. A field that was not sent on
+as it came, or that is there twice with the same value. A value that is empty, or has a tab or an outer space, goes the general way too.
+
+**The limit now.** A pattern has at most four values as gaps. A client that changes more of them, or whose fields come and go,
+still gains nothing and pays the 1 to 3 %.
+
+**Tests.** The tests that change each octet of a head now cover the values as well. A random test sends up to five requests through one
+pattern and compares each with the general way, byte for byte. One test on real connections changes two values.
+
+**Result.** CPU for each request against `2b23a5e`, one core of the development machine:
+
+| Connections, head of the client | `bb86abb` | With gaps for values |
+| --- | --- | --- |
+| 64, only `Host` | 0.894 [0.880, 0.911] | 0.905 [0.886, 0.923] |
+| 64, plus a new `X-Trace-Id` in each request | 1.027 [1.007, 1.046] | 0.902 [0.886, 0.929] |
+| 64, `Host` and seven fields as from a browser | 0.859 [0.847, 0.879] | 0.863 [0.848, 0.884] |
+| 64, the same plus a new `X-Trace-Id` | 1.030 [1.011, 1.046] | 0.842 [0.823, 0.855] |
+| 512, only `Host` | 0.811 [0.756, 0.846] | 0.803 [0.703, 0.848] |
+| 512, plus a new `X-Trace-Id` in each request | 1.028 [0.993, 1.062] | 0.749 [0.726, 0.783] |
+
+The four rows with 64 connections come from a build that differs only in a comment. All checks of round five were made again with the final
+build, and they pass.
 
 ### Idea 2: the login key from the library for TLS
 
