@@ -71,7 +71,8 @@ when all three have had the same number of rounds.
 4. `lab conform` and `lab native` pass before the round's pull request. Changes of the contract get a new
    version and go to all three threads in the same words.
 5. No weaker validation, no fewer log lines at the default level, and no detection of the lab.
-6. `unsafe`, FFI and C are allowed. `LOG.md` counts them after each round.
+6. `unsafe` and calls into libraries are allowed. `LOG.md` counts them after each round. Own C was allowed too until
+   round five; now [it needs an exception](#own-code-in-the-own-language).
 7. Defaults of the command line stay as they are.
 8. The final race also uses workloads that nobody in the threads has seen. A gain that vanishes there is
    reported as tuned to the benchmark.
