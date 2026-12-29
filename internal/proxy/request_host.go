@@ -23,8 +23,7 @@ func checkHost(req *http.Request, lines []string) error {
 }
 
 // isValidHost reports whether host has the form uri-host [ ":" port ]
-// (RFC 9110 §7.2). An empty host is valid. A comma is allowed in a uri-host,
-// but the space that usually follows it is not.
+// (RFC 9110 §7.2). An empty host is valid.
 func isValidHost(host string) bool {
 	var name, port string
 	if address, ok := strings.CutPrefix(host, "["); ok {

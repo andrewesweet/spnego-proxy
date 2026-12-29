@@ -8,11 +8,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// inheritKeepAlive gives the listening socket the settings of
-// configureKeepAlive. Linux copies them to each connection.
+// inheritKeepAlive gives the listening socket the keep-alive settings that Linux copies to each connection.
 func inheritKeepAlive(l *net.TCPListener, period time.Duration) bool {
 	if period <= 0 {
-		return true // the default is off
+		return true
 	}
 	raw, err := l.SyscallConn()
 	if err != nil {

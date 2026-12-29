@@ -10,8 +10,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// Hold the input fixed apart from the final KDC error. In particular,
-// a TGT is available and the breaker is closed for every reply.
 func namedErrors(ctx context.Context, cc *CaseContext) error {
 	var failures []error
 	if err := unknownUser(ctx, cc); err != nil {

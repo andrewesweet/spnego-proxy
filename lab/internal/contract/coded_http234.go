@@ -24,8 +24,6 @@ func http234ClosedLoopback() string {
 	return net.JoinHostPort(http234Loopback(), "1")
 }
 
-// http234SplitHead returns a response head with CRLF on every line and no bare
-// CR or LF inside a line. The body is everything after the empty line.
 func http234SplitHead(raw []byte) (head, body []byte, err error) {
 	i := bytes.Index(raw, []byte("\r\n\r\n"))
 	if i < 0 {
@@ -59,9 +57,6 @@ func http234ParseResponse(raw []byte) (int, []HeaderField, []byte, error) {
 	return code, fields, body, nil
 }
 
-// http234CheckProxyErrorAnswer checks one complete proxy error response. The
-// client request uses Connection: close, so the answer must both announce and
-// complete closure. forbidden holds synthetic markers that must not leak.
 func http234CheckProxyErrorAnswer(raw []byte, endErr error, timedOut bool, wantStatus int, wantToken string, forbidden ...string) error {
 	if timedOut {
 		return errors.New("client connection stayed open after the answer")
@@ -104,11 +99,6 @@ func http234CheckBareCRAnswer(raw []byte, endErr error, timedOut bool) error {
 	return http234CheckProxyErrorAnswer(raw, endErr, timedOut, 502, "http_protocol_error", http234BareMarker)
 }
 
-// http234CheckChunkLF judges a response to a malformed chunked upstream body.
-// Before any final response byte a 502 is acceptable. Once a final response has
-// started it must be cut: a chunked client response may end with FIN or RST but
-// must have no last chunk; a close-delimited response (including an HTTP/1.0
-// client) must end with RST.
 func http234CheckChunkLF(raw []byte, endErr error, timedOut bool, clientHTTP11 bool) error {
 	if timedOut {
 		return errors.New("connection stayed open after malformed chunk framing")
@@ -161,9 +151,6 @@ func http234CheckChunkLF(raw []byte, endErr error, timedOut bool, clientHTTP11 b
 	return nil
 }
 
-// The only data before any of the five faults is at most HELLO.
-// Accept a prefix, split into any number of chunks. A cut can be in
-// the middle of a line, a data block or its terminator.
 func checkCutChunks(body []byte) error {
 	allowed := []byte("HELLO")
 	for len(body) > 0 {
@@ -199,8 +186,6 @@ func checkCutChunks(body []byte) error {
 	}
 	return nil
 }
-
-// HTTP-4: bare CR in response heads.
 
 var http234BareCRParts = []string{"status", "field", "field-name", "empty"}
 
@@ -302,8 +287,6 @@ func http234ServerErrors(s *ruleServer) []error {
 	return out
 }
 
-// HTTP-4: LF at chunk boundaries.
-
 type http234ChunkLFCase struct {
 	name string
 	body string
@@ -317,8 +300,6 @@ var http234ChunkLFVariants = []http234ChunkLFCase{
 	{"chunk-data-end", "5\r\nHELLO\n13\r\n" + http234AfterFault + "\r\n0\r\n\r\n"},
 }
 
-// Only the first request on a new server connection can get the
-// second answer. The old handler records any attempt to reuse it.
 func afterChunkError(c io.Writer, br *bufio.Reader, probe string) error {
 	m, err := ReadResponse(br, false)
 	if err != nil {
@@ -382,8 +363,6 @@ func runHTTP234ChunkLF(ctx context.Context, cc *CaseContext, route string) error
 				s.AddErr("write malformed response: %v", err)
 				return
 			}
-			// No bytes may be sent back on the upstream connection after the
-			// malformed chunk framing, including a reused second request.
 			var b [1]byte
 			if n, _ := br.Read(b[:]); n > 0 {
 				s.AddErr("proxy sent bytes on the upstream connection after malformed chunk framing: %s", rawSnippet(b[:n], 64))
@@ -452,8 +431,6 @@ func runHTTP234ChunkLF(ctx context.Context, cc *CaseContext, route string) error
 	}
 	return errors.Join(failures...)
 }
-
-// HTTP-13: terminal TRACE echo with forwarding flags and invalid authority.
 
 func http234CheckTraceAnswer(raw []byte, endErr error, timedOut bool, wantBody string, forbidden ...string) error {
 	if timedOut {

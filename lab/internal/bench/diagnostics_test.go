@@ -19,8 +19,6 @@ func diagnosticSession(t *testing.T, scenario string, metrics func(name string) 
 	return plantedSession(t, rows)
 }
 
-// The time comes from the wall clock of the row, so sessions from before the
-// metric have it too, and a busy generator marks it without removing it.
 func TestTransferTime(t *testing.T) {
 	const ratio = "| transfer_s | quick/slow | 6 | 0.750 (-25.0%) | [0.750, 0.750] |"
 	for _, c := range []struct {
@@ -71,7 +69,6 @@ func TestTransferTime(t *testing.T) {
 		if !c.judged {
 			continue
 		}
-		// A busy helper leaves the ratio and the check for harm, but no winner.
 		race, gain := "| WIN | quick |", "| exploratory | exploratory |"
 		if c.note != "" {
 			race, gain = "| not ranked | - |", "| not ranked | exploratory |"
@@ -153,7 +150,6 @@ func TestLabRevision(t *testing.T) {
 	}
 }
 
-// One lab program can start helpers from two checkouts.
 func TestPoolRefusesOtherHelpers(t *testing.T) {
 	session := func(helper string) string {
 		dir := diagnosticSession(t, "S8", func(string) map[string]float64 { return map[string]float64{"startup_ms": 1} })

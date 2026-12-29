@@ -7,8 +7,6 @@ import (
 	"time"
 )
 
-// States lists the interesting states in the order of the report. A run that
-// never reaches one of them has said nothing about it.
 var States = []string{
 	"tunnel open", "client bytes before the answer", "client's end before the answer", "banner in the write of the 200",
 	"client's end passed on alone", "far end passed on alone", "both ends passed on",
@@ -28,7 +26,6 @@ var States = []string{
 	"two inputs within 1 ms", "an input within 5 ms of a limit",
 }
 
-// coverage names the states that a record reached.
 func coverage(rec *Record) map[string]bool {
 	tl := newTimeline(rec, rec.Events[len(rec.Events)-1].T)
 	out := map[string]bool{}
@@ -50,7 +47,6 @@ func coverage(rec *Record) map[string]bool {
 	}
 	set("client's end before the answer", before(int64(tl.fin["up"]), head))
 	client, far := tl.rst["c"], tl.rst[tl.far()]
-	// The lab always resets a client that is left over at the end.
 	n := len(rec.Events)
 	last := client != 0 && !hasStep(rec.Scenario, "client", "rst")
 	for i, e := range rec.Events {
@@ -179,7 +175,6 @@ func coverage(rec *Record) map[string]bool {
 	return out
 }
 
-// timer is the slack of the lab's own timers.
 const timer = 20 * time.Millisecond
 
 func hasStep(s *Scenario, who, op string) bool {

@@ -18,31 +18,29 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// rig is one running proxy with the far side that it was started for.
 type rig struct {
 	proxy    *env.Proxy
 	key      string
-	upstream net.Listener // nil in direct mode
-	tlsConf  *tls.Config  // of the upstream proxy, nil on a plain link
-	dead     string       // direct mode: an address where nobody answers
-	closed   string       // direct mode: an address that refuses
+	upstream net.Listener
+	tlsConf  *tls.Config
+	dead     string
+	closed   string
 
 	mu    sync.Mutex
 	next  uint32
 	live  map[uint32]*exchange
-	over  map[uint32]time.Time // when the exchanges were over
-	stray []string             // connections that never carried a CONNECT of a known exchange
+	over  map[uint32]time.Time
+	stray []string
 
 	own          *Rig
 	upstreamAddr string
-	freed        chan struct{}          // a filling tunnel was reset
-	clients      map[string][]*exchange // by the address that the proxy sees
+	freed        chan struct{}
+	clients      map[string][]*exchange
 	logMu        sync.Mutex
-	logged       int    // bytes of the output that were read
-	rest         []byte // an unfinished line
+	logged       int
+	rest         []byte
 }
 
-// exchange is one running scenario.
 type exchange struct {
 	rig    *rig
 	sc     *Scenario
@@ -54,40 +52,39 @@ type exchange struct {
 	body   stream
 
 	client  *link
-	upOff   int64 // payload that the lab has handed to the client's writer
+	upOff   int64
 	downOff int64
 	bodyOff int64
 	cHead   []byte
-	final   *head // these three belong to the goroutine that reads the client's link
+	final   *head
 	cBody   *body
 	downGot int64
-	status  atomic.Int64 // of the final header section
+	status  atomic.Int64
 
 	mu    sync.Mutex
 	far   []*farSide
-	last  map[string]Event // the last probe of each stream
-	taken map[string]Event // the last EvTook
-	ln    net.Listener     // direct mode
+	last  map[string]Event
+	taken map[string]Event
+	ln    net.Listener
 
-	crowd []*net.TCPConn // the clients that take all places
+	crowd []*net.TCPConn
 }
 
-// farSide is one connection of an exchange to its far side.
 type farSide struct {
 	x     *exchange
 	link  *link
-	name  string // f1, f2
+	name  string
 	asks  int
 	upGot int64
-	raw   atomic.Int64 // bytes before the payload of the client
-	sent  atomic.Int64 // bytes that the lab sent and that are not payload
-	size  int64        // announced content of the refusal
+	raw   atomic.Int64
+	sent  atomic.Int64
+	size  int64
 
-	chunked bool // the refusal comes in chunks
+	chunked bool
 
 	mu    sync.Mutex
-	reply string // class of the last whole answer
-	over  bool   // that answer is complete, so the next bytes are a new request
+	reply string
+	over  bool
 }
 
 func (r *rig) serve() {
@@ -100,8 +97,6 @@ func (r *rig) serve() {
 	}
 }
 
-// neverTLS is an upstream proxy that takes TCP connections and then says nothing
-// or something that is not TLS.
 func (r *rig) neverTLS(mode string) {
 	for {
 		c, err := r.upstream.Accept()
@@ -120,8 +115,6 @@ func (r *rig) neverTLS(mode string) {
 	}
 }
 
-// handle reads the CONNECTs of one connection from the proxy. A connection
-// belongs to an exchange from the moment when its CONNECT names it.
 func (r *rig) handle(raw *net.TCPConn) {
 	var conn net.Conn = raw
 	if r.tlsConf != nil {
@@ -173,7 +166,6 @@ func (r *rig) handle(raw *net.TCPConn) {
 				}
 				return
 			case x == nil && r.late(raw):
-				// The client left while this CONNECT was on its way.
 				_ = l.raw.Close()
 				return
 			case x == nil:
@@ -195,7 +187,7 @@ func (r *rig) handle(raw *net.TCPConn) {
 		cur.x.ended(cur.link, cur.name, kind, "up", cur.upGot, detail)
 	}
 	if filler && kind == EvEnd {
-		return // it stays half-closed as long as the client's place is taken
+		return
 	}
 	if filler {
 		select {
@@ -211,15 +203,13 @@ func (r *rig) handle(raw *net.TCPConn) {
 func (r *rig) owner(raw string) *exchange {
 	id, ok := exchangeID(raw)
 	if !ok {
-		return nil // whose target it is not says ask
+		return nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.live[id]
 }
 
-// late reports whether a request belongs to an exchange that was over only a
-// moment ago.
 func (r *rig) late(raw string) bool {
 	id, ok := exchangeID(raw)
 	r.mu.Lock()
@@ -246,8 +236,6 @@ func exchangeID(raw string) (uint32, bool) {
 	return uint32(n), true
 }
 
-// authority splits a request target. The case of the host and the spelling of
-// the port are the proxy's to choose.
 func authority(target string) (host string, port uint64, ok bool) {
 	i := strings.LastIndexByte(target, ':')
 	if i < 0 {
@@ -267,8 +255,7 @@ func (x *exchange) addFar(l *link) *farSide {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if x.sc.Block {
-		// The read buffer stays as it is. Made smaller after the handshake, the
-		// kernel would not announce the room that a reader makes.
+		// Shrinking the read buffer after the handshake would stop the kernel announcing new read room.
 		_ = l.raw.SetWriteBuffer(64 << 10)
 	}
 	f := &farSide{x: x, link: l, name: fmt.Sprintf("f%d", len(x.far)+1)}
@@ -282,9 +269,8 @@ func (x *exchange) addFar(l *link) *farSide {
 	return f
 }
 
-// ended writes down how a connection ended. A reset comes with the bytes that
-// the lab's TCP got before it.
 func (x *exchange) ended(l *link, name, kind, dir string, off int64, text string) {
+	// TCP_INFO still holds bytes received before a reset.
 	if got, ok := l.arrived(); ok && kind == EvReset {
 		e := Event{Conn: name, Kind: EvTCP, Off: got, Num: l.written.Load()}
 		if !l.tls() && l.read.Load() < got {
@@ -295,8 +281,6 @@ func (x *exchange) ended(l *link, name, kind, dir string, off int64, text string
 	x.rec.add(Event{Conn: name, Kind: kind, Dir: dir, Off: off, Text: text})
 }
 
-// readLog reads what the proxy has written since the last call, and gives each
-// line `tunnel closed` to its exchange.
 func (r *rig) readLog() {
 	r.logMu.Lock()
 	defer r.logMu.Unlock()
@@ -324,14 +308,14 @@ func (r *rig) readLog() {
 		}
 		r.mu.Lock()
 		var x *exchange
-		for _, c := range r.clients[f.Client] { // an address can come again
+		for _, c := range r.clients[f.Client] {
 			if x == nil || sameTarget(f.Target, c.target) {
 				x = c
 			}
 		}
 		r.mu.Unlock()
 		if x == nil {
-			continue // of a client that is no exchange
+			continue
 		}
 		want := ""
 		if x.sc.Mode == "upstream" {
@@ -367,7 +351,6 @@ func (r *rig) readLog() {
 	}
 }
 
-// crowdKind is what client number i does that takes a place.
 func crowdKind(s *Scenario, i int) string {
 	if s.Full {
 		return "open"
@@ -376,8 +359,6 @@ func crowdKind(s *Scenario, i int) string {
 	return kinds[(s.Index+i)%len(kinds)]
 }
 
-// fill takes every place that the proxy has for clients (TUNNEL-19). The
-// returned function lets all of them go.
 func (x *exchange) fill() (func(), error) {
 	stop := func() {
 		for _, c := range x.crowd {
@@ -412,7 +393,7 @@ func (x *exchange) fill() (func(), error) {
 			_ = c.(*net.TCPConn).CloseWrite()
 		}
 	}
-	time.Sleep(100 * time.Millisecond) // an idle one gives no sign that it is served
+	time.Sleep(100 * time.Millisecond)
 	return stop, nil
 }
 
@@ -460,10 +441,8 @@ func (f *farSide) ask(raw string) {
 	f.x.rec.add(Event{Conn: f.name, Kind: EvAsk, Num: int64(n), Text: text})
 }
 
-// payload checks bytes that arrived at the far side.
 func (f *farSide) payload(data []byte) {
 	if f.upGot == 0 && !f.link.tls() {
-		// Whatever was read before belongs to the header section.
 		f.raw.Store(f.link.read.Load() - int64(len(data)))
 	}
 	if i := f.x.up.check(f.upGot, data); i >= 0 {
@@ -489,7 +468,6 @@ func newExchange(r *rig, sc *Scenario) *exchange {
 	return x
 }
 
-// open starts the far side of a direct exchange and names the target.
 func (x *exchange) open() error {
 	x.target = fmt.Sprintf("x%d.test:443", x.id)
 	if x.sc.Mode != "direct" {
@@ -528,7 +506,6 @@ func (x *exchange) open() error {
 	return nil
 }
 
-// connect opens the client's connection and sends the CONNECT.
 func (x *exchange) connect(ctx context.Context) error {
 	d := net.Dialer{Timeout: 5 * time.Second, Control: control(x.sc.Block)}
 	started := x.rec.now()
@@ -599,7 +576,6 @@ func (x *exchange) connect(ctx context.Context) error {
 		x.rec.add(Event{Conn: "c", Kind: EvConnect, Text: x.sc.Request})
 		one, tunnel := x.crowd[0], crowdKind(x.sc, 0) == "half"
 		for i := range x.crowd {
-			// Its reset is surely seen, also by a proxy that has TUNNEL-15 wrong.
 			if k := crowdKind(x.sc, i); k == "open" || k == "idle" {
 				one, tunnel = x.crowd[i], k == "open"
 			}
@@ -609,7 +585,6 @@ func (x *exchange) connect(ctx context.Context) error {
 		}
 		_ = one.SetLinger(0)
 		_ = one.Close()
-		// A tunnel holds its place until the proxy has closed it, F later at the latest.
 		if tunnel {
 			select {
 			case <-x.rig.freed:
@@ -621,12 +596,8 @@ func (x *exchange) connect(ctx context.Context) error {
 	return nil
 }
 
-// crowdWait is how long a client without a place is watched. It is less than the
-// shortest final drain, whose client keeps its place.
 const crowdWait = 300 * time.Millisecond
 
-// fromProxy reads the client's connection: interim responses, the final header
-// section, and then the tunnel or the refusal.
 func (x *exchange) fromProxy(data []byte) {
 	if x.final == nil {
 		x.cHead = append(x.cHead, data...)
@@ -689,7 +660,6 @@ func (x *exchange) fromProxy(data []byte) {
 	}
 }
 
-// remote reports whether the client is reading the upstream's own refusal.
 func (x *exchange) remote() bool {
 	if x.final.status != 403 {
 		return false
@@ -702,7 +672,6 @@ func (x *exchange) remote() bool {
 	return reply == "refusal"
 }
 
-// step does one act. It returns false if the act is impossible by now.
 func (x *exchange) step(st Step) bool {
 	switch st.Who {
 	case "proxy":
@@ -749,14 +718,12 @@ func (x *exchange) act(st Step, l *link, name, dir string, s stream, off *int64)
 		x.send(l, name, dir, s, off, int64(st.N), nil)
 	case "fin":
 	case "rst":
-		// What the proxy holds now is outstanding (TUNNEL-15).
 		if e, ok := x.probe(dir); ok {
 			x.rec.add(e)
 		}
 		e := Event{Conn: name, Kind: EvRst, Dir: dir}
-		// A reply that still waits in the queue has not been sent, whatever the record says.
 		if p, err := l.peer(); err == nil && p.counters && !l.tls() && l.pending.Load() == 0 && p.rx == 0 && p.received >= l.accepted.Load() && l.accepted.Load() > 0 {
-			e.Text = "read" // the proxy has read all that was sent
+			e.Text = "read"
 		}
 		x.rec.add(e)
 		l.reset()
@@ -786,7 +753,6 @@ func (x *exchange) act(st Step, l *link, name, dir string, s stream, off *int64)
 	return true
 }
 
-// send queues n bytes of payload, behind first if that is not nil.
 func (x *exchange) send(l *link, name, dir string, s stream, off *int64, n int64, first []byte) {
 	from := *off
 	*off += n
@@ -813,8 +779,6 @@ func (x *exchange) send(l *link, name, dir string, s stream, off *int64, n int64
 	})
 }
 
-// answer sends a header section of the upstream proxy. For an agreement N
-// bytes of payload share its write, for a refusal N bytes are announced.
 func (f *farSide) answer(st Step) bool {
 	x := f.x
 	class := classOf(st.Arg)
@@ -860,14 +824,13 @@ func (f *farSide) answer(st Step) bool {
 	return true
 }
 
-// content sends a part of a refusal, or its end.
 func (f *farSide) content(st Step) bool {
 	x := f.x
 	if reply, over := f.state(); reply != "refusal" || over || f.link.closed.Load() {
 		return false
 	}
 	n := int64(st.N)
-	if f.size > 0 { // a length was announced
+	if f.size > 0 {
 		if st.Op == "bodyend" {
 			n = f.size - x.bodyOff
 		}
@@ -910,8 +873,6 @@ func (f *farSide) content(st Step) bool {
 	return true
 }
 
-// probe reads from the kernel how much of a stream the proxy has received and
-// how much it has passed on. It returns false while the numbers move.
 func (x *exchange) probe(dir string) (Event, bool) {
 	f := x.lastFar()
 	if f == nil || f.link.tls() || x.client == nil || x.status.Load()/100 != 2 {
@@ -932,9 +893,8 @@ func (x *exchange) probe(dir string) (Event, bool) {
 		if err1 != nil || err2 != nil || !in.counters || !outSock.counters {
 			return 0, 0, false
 		}
-		// The counters of the kernel are exact. What waits for an
-		// acknowledgement may have been read already.
-		// They count a FIN as a byte, which only comes after all others.
+		// Kernel counters are exact, except a FIN counts as a byte after all others,
+		// and an unacknowledged byte may already have been read.
 		received = min(in.received-in.rx, src.accepted.Load()) - before
 		if dir == "up" {
 			passed = outSock.written - f.raw.Load()
@@ -961,7 +921,6 @@ func (x *exchange) downGotSafe() int64 {
 	return got
 }
 
-// ready reports whether the condition of a step holds.
 func (x *exchange) ready(cond string) bool {
 	name, arg, _ := strings.Cut(cond, ":")
 	n, _ := strconv.Atoi(arg)
@@ -974,7 +933,7 @@ func (x *exchange) ready(cond string) bool {
 		return x.rec.count(EvAsk) >= max(n, 1)
 	case "answered":
 		return x.rec.has(EvHead, "")
-	case "quiet": // everything that was sent is received by the proxy
+	case "quiet":
 		empty := func(l *link) bool {
 			p, err := l.peer()
 			return l.closed.Load() || err == nil && p.counters && p.rx == 0
@@ -987,8 +946,6 @@ func (x *exchange) ready(cond string) bool {
 	return false
 }
 
-// blocked reports whether the proxy holds bytes of a stream that it cannot
-// pass on: the lab's own writer is stuck and nothing moves.
 func (x *exchange) blocked(dir string) bool {
 	if f := x.lastFar(); f != nil && f.link.tls() {
 		return dir == "up" && x.still(f)
@@ -1006,8 +963,6 @@ func (x *exchange) blocked(dir string) bool {
 	return true
 }
 
-// still is what blocked can tell about a TLS link, whose bytes it cannot count:
-// bytes wait in front of the proxy and nothing moves.
 func (x *exchange) still(f *farSide) bool {
 	sample := func() ([6]int64, bool) {
 		a, _ := x.client.peer()
@@ -1057,8 +1012,6 @@ func (x *exchange) finish() {
 	}
 }
 
-// late opens a second connection and asks for a tunnel. After the signal to
-// stop nothing may come of it.
 func (x *exchange) late() bool {
 	target := fmt.Sprintf("x%d.late.test:443", x.id)
 	if x.ln != nil {

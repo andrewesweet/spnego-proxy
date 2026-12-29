@@ -1,9 +1,5 @@
 #!/bin/bash
 # goose-toolchain.sh build COMMIT VERSION FILE | install FILE SHA256 VERSION | test VERSION
-# build:   compiles the Goose compiler from its source at COMMIT and packs it into FILE.
-# install: unpacks FILE into ~/.local/share/goose-toolchain/VERSION and tests it. It changes nothing
-#          outside that folder, and refuses one that exists.
-# test:    builds and runs a small program with C of its own, and the samples of Goose.
 set -euo pipefail
 case ${1:-} in
 build)
@@ -61,5 +57,5 @@ test)
 	echo "$n samples build, run and give the expected output"
 	echo "works: $goose"
 	;;
-*) sed -n '2,6p' "$0"; exit 2 ;;
+*) sed -n '2s/^# //p' "$0"; exit 2 ;;
 esac

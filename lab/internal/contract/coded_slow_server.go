@@ -13,10 +13,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// runLimits4SlowServer has a server that takes a request much later than the
-// proxy begins to send it. It answers a number of requests early and leaves them
-// all unread, until its kept connection has no room for the next one. So a small
-// request waits there, as a large one would on a new connection.
 func runLimits4SlowServer(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -34,7 +30,7 @@ func slowServer(ctx context.Context, cc *CaseContext, k *env.KDC, direct bool) e
 	const (
 		R    = time.Second
 		body = 3000
-		most = 16 << 20 // more than the kernel lets one connection hold
+		most = 16 << 20 // More than the kernel lets one TCP connection hold.
 	)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -88,15 +84,13 @@ func slowServer(ctx context.Context, cc *CaseContext, k *env.KDC, direct bool) e
 	const early, late = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nearly", "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlate"
 	var server net.Conn
 	var requests *bufio.Reader
-	written := func() (int64, error) { // by the proxy, on this connection
+	written := func() (int64, error) {
 		row, err := steadySocket(ptAddrPort(server.RemoteAddr().String()), ptAddrPort(server.LocalAddr().String()))
 		if err != nil || row == nil {
 			return 0, err
 		}
 		return row.acked + row.tx, nil
 	}
-	// Two ordinary requests show how long one is behind the proxy. The first of a
-	// connection may have a token, and the others may have none.
 	var before, size int64
 	for i := range 2 {
 		if err := send(); err != nil {
@@ -119,10 +113,10 @@ func slowServer(ctx context.Context, cc *CaseContext, k *env.KDC, direct bool) e
 		}()
 		select {
 		case <-conns:
-			return nil // Freedom: with a connection for each request there is always room
+			return nil
 		case err := <-read:
 			if errors.Is(err, io.EOF) && i > 0 {
-				return nil // the same
+				return nil
 			}
 			if err != nil {
 				return fmt.Errorf("read request %d: %w", i+1, err)
@@ -132,7 +126,7 @@ func slowServer(ctx context.Context, cc *CaseContext, k *env.KDC, direct bool) e
 		if err != nil {
 			return err
 		}
-		before, size = total, total-before-16 // numbers can have fewer digits later
+		before, size = total, total-before-16
 		if _, err := io.WriteString(server, early); err != nil {
 			return notMeasured("answer: %w", err)
 		}
@@ -148,7 +142,7 @@ func slowServer(ctx context.Context, cc *CaseContext, k *env.KDC, direct bool) e
 		sent, now := time.Now(), before
 		for now-before < size && time.Since(sent) < 300*time.Millisecond {
 			if len(conns) > 0 {
-				return nil // it does not use this connection again
+				return nil
 			}
 			if now, err = written(); err != nil {
 				return err

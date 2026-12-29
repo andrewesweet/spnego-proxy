@@ -22,9 +22,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// TLS behaviour inherited from the standard library: FEAT-RULE-50 to 52, 58 and 59.
-// The cases use a local TLS upstream, a real KDC and the normal proxy process.
-
 var libraryIP = net.IPv4(127, 0, 0, 1).String()
 
 type libraryCA struct {
@@ -264,8 +261,6 @@ func checkLibrarySNI(names []string, want string) error {
 	return nil
 }
 
-// runLibraryTLS gives every case new roots. The positive and negative
-// observations in the replacement case use the same leaf and trust store.
 func runLibraryTLS(ctx context.Context, cc *CaseContext, kind string) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -289,7 +284,6 @@ func runLibraryTLS(ctx context.Context, cc *CaseContext, kind string) error {
 		if err != nil {
 			return notMeasured("make intermediate: %w", err)
 		}
-		// With the issuer as anchor, only the client gets the intermediate.
 		if kind == "trusted-intermediate" {
 			chain = []*libraryCA{issuer}
 		} else if err := os.WriteFile(fx.rootFile, issuer.pem, 0o600); err != nil {
@@ -336,7 +330,6 @@ func runLibraryTLS(ctx context.Context, cc *CaseContext, kind string) error {
 	case "sni-ip-none":
 		sni = []string{""}
 	case "ip-literal", "custom-bundle-replaces-roots", "multi-ca-bundle":
-		// Use a leaf for the loopback address.
 	default:
 		return fmt.Errorf("unknown TLS case %q", kind)
 	}

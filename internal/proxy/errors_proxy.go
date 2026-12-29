@@ -13,28 +13,18 @@ import (
 	"time"
 )
 
-// proxyError describes a structured error response that the proxy sends to
-// clients. Each field maps to part of the human-readable body format:
-//
-//	spnego-proxy error: <errorType>
-//
-//	<message>
-//
-//	Suggested action: <action>
 type proxyError struct {
-	statusCode int    // HTTP status code (e.g. 502, 504)
-	errorType  string // RFC 9209 Proxy-Status token
-	message    string // human-readable description
-	action     string // suggested remediation
+	statusCode int
+	errorType  string
+	message    string
+	action     string
 
-	// receivedStatus is the upstream status code behind this error, reported in
-	// the RFC 9209 §2.3.4 received-status parameter. 0 omits the parameter.
+	// receivedStatus is the upstream status reported as received-status (RFC 9209 §2.3.4); 0 omits it.
 	retryAt        time.Time
 	receivedStatus int
 }
 
-// proxyStatus renders the Proxy-Status field value (RFC 9209, with RFC 8941
-// Structured Fields syntax).
+// proxyStatus renders the Proxy-Status field value (RFC 9209, RFC 8941).
 func (e *proxyError) proxyStatus() string {
 	if e.receivedStatus == 0 {
 		return proxyStatusPrefix + e.errorType
@@ -42,7 +32,6 @@ func (e *proxyError) proxyStatus() string {
 	return fmt.Sprintf("%s%s; received-status=%d", proxyStatusPrefix, e.errorType, e.receivedStatus)
 }
 
-// body renders the structured plain-text response body.
 func (e *proxyError) body() string {
 	if e.action == "" {
 		return fmt.Sprintf("spnego-proxy error: %s\n\n%s\n", e.errorType, e.message)
@@ -63,7 +52,6 @@ const (
 	errorTypeHTTPRequestDenied     = "http_request_denied"
 )
 
-// Pre-defined proxy errors for each scenario the proxy can encounter.
 var (
 	errDNS = &proxyError{
 		statusCode: http.StatusBadGateway, errorType: "dns_error",
@@ -212,18 +200,11 @@ var (
 	}
 )
 
-// writeHTTPError sends a structured HTTP error response to the client with an
-// RFC 9209 Proxy-Status header indicating the error type. req is the request it
-// answers, or nil if none was read; only its method counts, because the answer
-// to HEAD has no body. It is best-effort; write failures are silently ignored because the connection is
-// about to be closed.
+// writeHTTPError sends a structured HTTP error response with a Proxy-Status header (RFC 9209).
 func writeHTTPError(conn net.Conn, req *http.Request, pe *proxyError) {
 	_ = sendHTTPError(conn, req, pe, false)
 }
 
-// reject keeps only a client stream known to start at the next request.
-// Drop the upstream connection even on a complete upload: its response
-// could be incomplete or a 407 that we did not drain.
 func (s *ClientSession) reject(req *http.Request, pe *proxyError) {
 	keep := req != nil && req.Method != http.MethodConnect && req.Proto == "HTTP/1.1" &&
 		!req.Close && !s.interim && s.ctx.Err() == nil && consumed(req)
@@ -261,12 +242,9 @@ func sendHTTPError(conn net.Conn, req *http.Request, pe *proxyError, keep bool) 
 	return resp.Write(conn)
 }
 
-// The GSS library does not always distinguish an empty cache from an
-// unreachable KDC. Preserve CredentialError for callers and the local hint.
+// The GSS library does not always distinguish an empty cache from an unreachable KDC.
 var errCacheUnknown = errors.New("native credential cache status unknown")
 
-// tokenErrorToProxyError maps a GetToken error to the most specific proxyError
-// sentinel, falling back to errTokenAcquisition for unrecognised errors.
 func tokenErrorToProxyError(err error) *proxyError {
 	var refusal *ticketRefusal
 	var cbErr *CircuitBreakerError
@@ -275,8 +253,7 @@ func tokenErrorToProxyError(err error) *proxyError {
 	if errors.As(err, &refusal) {
 		return &refusal.response
 	}
-	// Native GSS may hide the cause. Until it can distinguish an empty
-	// cache, report a temporary failure (BREAKER-13, row 6).
+	// Native GSS may hide the cause: report a temporary failure (BREAKER-13).
 	pe := *errTokenAcquisition
 	switch {
 	case errors.As(err, &cbErr):
@@ -295,9 +272,6 @@ func tokenErrorToProxyError(err error) *proxyError {
 	return &pe
 }
 
-// classifyResponseError maps an error from reading a response to the error the
-// client gets, and to the message and level it is logged with on the upstream
-// route.
 func classifyResponseError(err error) (pe *proxyError, message string, level slog.Level) {
 	if pe := tlsFailure(err); pe != nil {
 		return pe, "TLS error reading response", slog.LevelError
@@ -322,8 +296,6 @@ func classifyResponseError(err error) (pe *proxyError, message string, level slo
 	}
 }
 
-// handleUpstreamResponseError logs an error from readUpstreamResponse and
-// sends the matching error response to the client.
 func logUpstreamResponseError(proxyConn net.Conn, err error, clientAddr string) *proxyError {
 	pe, message, level := classifyResponseError(err)
 	slog.Log(context.Background(), level, message,

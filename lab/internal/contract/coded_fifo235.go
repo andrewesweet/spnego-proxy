@@ -14,32 +14,13 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// BREAKER-18 (FEAT-RULE-65):
-//
-//	"After startup each login and refresh read waits up to the port's
-//	 documented read limit for a pipe writer to supply a complete value and
-//	 close. Accept a value complete within 100 ms of the read starting. At the
-//	 limit discard incomplete input and treat the value as unavailable. An
-//	 empty regular file is unavailable immediately. The existing L and
-//	 shutdown limits still apply. The brief 10 ms check during an open breaker
-//	 or password pause is exempt."
-//
-// The documented limits are 5 s for Go, 500 ms for Rust and 250 ms for Blood.
-// The cases replace the password file with a FIFO after start-up. The cycling
-// writer closes after each complete value and reopens about 20 ms later, so it
-// supplies a fresh copy for every read without assuming how many reads one
-// login makes. The timeout case holds a partial value past the largest
-// documented limit, then supplies a wrong late suffix, and finally checks a
-// fresh complete value.
-
 const (
 	b235MaxReadLimit = 5 * time.Second
 	b235TimeoutWait  = b235MaxReadLimit + 5*time.Second
 	b235WriterGap    = 20 * time.Millisecond
 	b235WriterPoll   = time.Millisecond
 	b235RequestWait  = 10 * time.Second
-	// Give a late read task time to finish before the fresh read starts.
-	b235LateSettle = 500 * time.Millisecond
+	b235LateSettle   = 500 * time.Millisecond
 )
 
 func b235InstallFIFO(path string) error {
@@ -121,8 +102,6 @@ func (w *b235CyclingWriter) run() {
 			return
 		default:
 		}
-		// A short first delay also exercises readers that open only
-		// once. Later writers leave a 20 ms gap after the previous EOF.
 		if w.writeCount() == 0 {
 			time.Sleep(50 * time.Millisecond)
 		}
@@ -150,9 +129,8 @@ func (w *b235CyclingWriter) stopAndWait() {
 
 func (w *b235CyclingWriter) writeCount() int { return int(w.writes.Load()) }
 
-// Call after stopAndWait. Without an intervening writer open that
-// found no reader, two values could have gone to the same read.
 func (w *b235CyclingWriter) verdict(err error) error {
+	w.stopAndWait()
 	if err != nil && w.ambiguous {
 		return notMeasured("pipe writer timing or reader turnover uncertain: %w", err)
 	}
@@ -240,8 +218,6 @@ type b235FIFOLoginObservation struct {
 	ASGranted        int
 }
 
-// judgeB235FIFOLogin decides the positive login case. A correct port reads at
-// least one complete value from the pipe and uses it for one accepted login.
 func judgeB235FIFOLogin(obs b235FIFOLoginObservation) error {
 	var errs []error
 	if obs.WriterWrites <= 0 {
@@ -330,9 +306,6 @@ type b235FIFORefreshObservation struct {
 	ServiceGrantedDelta   int
 }
 
-// judgeB235FIFORefresh decides the positive due-refresh case. The held
-// service ticket forwards the request, and the refresh reads a fresh complete
-// pipe value to obtain a new TGT and service ticket.
 func judgeB235FIFORefresh(obs b235FIFORefreshObservation) error {
 	var errs []error
 	if obs.WriterWrites <= 0 {
@@ -498,11 +471,6 @@ type b235FIFOTimeoutObservation struct {
 	RecoveryASGranted        int
 }
 
-// judgeB235FIFOTimeout decides the limit and partial-discard case. The first
-// request must refuse while the writer holds a partial value past the largest
-// documented limit, without sending a proof or forwarding. A fresh complete
-// value afterwards must log in once; neither the partial value nor the late
-// suffix may be reused.
 func judgeB235FIFOTimeout(obs b235FIFOTimeoutObservation) error {
 	var errs []error
 	if !obs.PartialOpened {

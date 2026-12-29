@@ -9,8 +9,7 @@ import (
 	"time"
 )
 
-// TestRequestVersionOtherThanHTTP1Rejected checks that an HTTP/2 preface, which
-// net/http parses, gets a 400 and is not forwarded.
+// net/http parses an HTTP/2 preface.
 func TestRequestVersionOtherThanHTTP1Rejected(t *testing.T) {
 	for _, head := range []string{
 		"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",

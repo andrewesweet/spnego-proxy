@@ -25,9 +25,9 @@ const (
 	plainRequest = "GET http://a.example/first HTTP/1.1\r\nHost: a.example\r\n\r\n"
 	plainAnswer  = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nplain"
 	relayPause   = 15 * time.Millisecond
+	pause        = ""
 )
 
-// inLoop reports whether an event loop serves the client with the given address.
 func inLoop(client net.Addr) bool {
 	for _, l := range tunnelLoops.all {
 		l.mu.Lock()
@@ -51,18 +51,14 @@ func waitInLoop(t *testing.T, client net.Addr) {
 	}
 }
 
-// relayScript is what both sides send once an event loop has the client. An empty
-// part of a side is a pause.
 type relayScript struct {
 	name     string
 	requests []string
-	// answers has the parts of the answer to the n-th request, which are sent after
-	// so many octets of the request as early says, or all of them if that is 0.
-	answers [][]string
-	early   int
-	end     string // what the server does after its last answer: "close", "reset" or nothing
-	limits  func(cfg *Config)
-	stays   bool // the loop has to serve all of it by itself
+	answers  [][]string
+	early    int
+	end      string
+	limits   func(cfg *Config)
+	stays    bool
 }
 
 func get(fields ...string) string {
@@ -73,7 +69,6 @@ func post(length int, body string, fields ...string) string {
 	return fmt.Sprintf("POST http://a.example/x HTTP/1.1\r\nHost: a.example\r\nContent-Length: %d\r\n%s\r\n%s", length, strings.Join(fields, ""), body)
 }
 
-// answerHead returns an answer whose head has so many octets.
 func answerHead(size int) string {
 	const start, end = "HTTP/1.1 200 OK\r\nX-Z: ", "\r\nX-A: b\r\nContent-Length: 4\r\n\r\n"
 	return start + strings.Repeat("y", size-len(start)-len(end)) + end + "body"
@@ -87,39 +82,39 @@ var relayScripts = []relayScript{
 	{name: "plain requests", stays: true, requests: []string{get(), get("X-A: b\r\n"), get()}, answers: [][]string{{plainAnswer}}},
 	{name: "a body with its head", stays: true, requests: []string{post(4, "body"), get()}, answers: [][]string{{plainAnswer}}},
 	{name: "an empty body", stays: true, requests: []string{post(0, ""), get()}, answers: [][]string{{plainAnswer}}},
-	{name: "an answer in parts", stays: true, requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", "", "one", "", "two", "", "xyz"}, {plainAnswer}}},
+	{name: "an answer in parts", stays: true, requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", pause, "one", pause, "two", pause, "xyz"}, {plainAnswer}}},
 	{name: "an answer with fields", stays: true, requests: []string{get()}, answers: [][]string{{answer("404 Not Found", "Keep-Alive: x\r\nDate: today\r\nVia: 1.1 other\r\nProxy-Authenticate: Basic\r\n", "gone")}}},
-	{name: "a body after its head", requests: []string{post(4, ""), "", "bo", "", "dy", get()}, answers: [][]string{{plainAnswer}}},
+	{name: "a body after its head", requests: []string{post(4, ""), pause, "bo", pause, "dy", get()}, answers: [][]string{{plainAnswer}}},
 	{name: "a long answer", requests: []string{get(), get()}, answers: [][]string{{answer("200 OK", "", strings.Repeat("long ", 60_000))}, {plainAnswer}}},
 	{name: "an answer larger than one read", requests: []string{get(), get()}, answers: [][]string{{answer("200 OK", "", strings.Repeat("x", 40_000))}, {plainAnswer}}},
 	{name: "pipelined requests", requests: []string{get("X-N: 1\r\n") + get("X-N: 2\r\n") + post(3, "abc") + get("X-N: 4\r\n")}, answers: [][]string{{plainAnswer}}},
-	{name: "a request before the answer to the last", requests: []string{get("X-N: 1\r\n"), "", get("X-N: 2\r\n")}, answers: [][]string{{"", "", "", plainAnswer}, {plainAnswer}}},
-	{name: "interim answers", requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 103 Early Hints\r\nLink: a\r\n\r\n", "", "HTTP/1.1 102 Processing\r\n\r\n" + plainAnswer}, {plainAnswer}}},
-	{name: "Expect", requests: []string{post(4, "", "Expect: 100-continue\r\n"), "", "", "body"}, early: 1, answers: [][]string{{"HTTP/1.1 100 Continue\r\n\r\n", "", "", "", plainAnswer}}},
+	{name: "a request before the answer to the last", requests: []string{get("X-N: 1\r\n"), pause, get("X-N: 2\r\n")}, answers: [][]string{{pause, pause, pause, plainAnswer}, {plainAnswer}}},
+	{name: "interim answers", requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 103 Early Hints\r\nLink: a\r\n\r\n", pause, "HTTP/1.1 102 Processing\r\n\r\n" + plainAnswer}, {plainAnswer}}},
+	{name: "Expect", requests: []string{post(4, "", "Expect: 100-continue\r\n"), pause, pause, "body"}, early: 1, answers: [][]string{{"HTTP/1.1 100 Continue\r\n\r\n", pause, pause, pause, plainAnswer}}},
 	{name: "HEAD", requests: []string{"HEAD http://a.example/x HTTP/1.1\r\nHost: a.example\r\n\r\n", get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n"}, {plainAnswer}}},
 	{name: "204", requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 204 No Content\r\n\r\n"}, {plainAnswer}}},
 	{name: "304", requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 304 Not Modified\r\nContent-Length: 500\r\n\r\n"}, {plainAnswer}}},
-	{name: "an answer that ends with its connection", end: "close", requests: []string{get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\n\r\nsome", "", " bytes"}}},
-	{name: "the same after a reset", end: "reset", requests: []string{get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\n\r\nsome", "", ""}}},
-	{name: "a chunked answer", requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n", "", "0\r\n\r\n"}, {plainAnswer}}},
-	{name: "a chunked request", requests: []string{"POST http://a.example/x HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n", "", "0\r\n\r\n", get()}, answers: [][]string{{plainAnswer}}},
+	{name: "an answer that ends with its connection", end: "close", requests: []string{get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\n\r\nsome", pause, " bytes"}}},
+	{name: "the same after a reset", end: "reset", requests: []string{get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\n\r\nsome", pause, pause}}},
+	{name: "a chunked answer", requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n", pause, "0\r\n\r\n"}, {plainAnswer}}},
+	{name: "a chunked request", requests: []string{"POST http://a.example/x HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n", pause, "0\r\n\r\n", get()}, answers: [][]string{{plainAnswer}}},
 	{name: "407", requests: []string{get(), get()}, answers: [][]string{{upstream407WireResponse}, {plainAnswer}}},
 	{name: "407 every time", requests: []string{get(), get(), get()}, answers: [][]string{{upstream407WireResponse}}},
-	{name: "an answer before the end of the request", requests: []string{post(8, "half"), "", "", "", "rest", get()}, early: 4, answers: [][]string{{plainAnswer}}},
-	{name: "a refusal before the end of the request", end: "close", requests: []string{post(8, "half"), "", "", ""}, early: 4, answers: [][]string{{answer("413 Too Large", "Connection: close\r\n", "no")}}},
-	{name: "bytes that nobody asked for", requests: []string{get(), "", "", get()}, answers: [][]string{{plainAnswer + "HTTP/1.1 200 OK\r\n"}, {plainAnswer}}},
-	{name: "the same later", requests: []string{get(), "", "", "", get()}, answers: [][]string{{plainAnswer, "", "HTTP/1.1 200 OK\r\n"}, {plainAnswer}}},
-	{name: "the server closes an idle connection", end: "close", requests: []string{get(), "", "", get()}, answers: [][]string{{plainAnswer}}},
-	{name: "the server resets an idle connection", end: "reset", requests: []string{get(), "", "", get()}, answers: [][]string{{plainAnswer}}},
-	{name: "no answer but the end", end: "close", requests: []string{get()}, answers: [][]string{{""}}},
-	{name: "no answer but a reset", end: "reset", requests: []string{get()}, answers: [][]string{{""}}},
+	{name: "an answer before the end of the request", requests: []string{post(8, "half"), pause, pause, pause, "rest", get()}, early: 4, answers: [][]string{{plainAnswer}}},
+	{name: "a refusal before the end of the request", end: "close", requests: []string{post(8, "half"), pause, pause, pause}, early: 4, answers: [][]string{{answer("413 Too Large", "Connection: close\r\n", "no")}}},
+	{name: "bytes that nobody asked for", requests: []string{get(), pause, pause, get()}, answers: [][]string{{plainAnswer + "HTTP/1.1 200 OK\r\n"}, {plainAnswer}}},
+	{name: "the same later", requests: []string{get(), pause, pause, pause, get()}, answers: [][]string{{plainAnswer, pause, "HTTP/1.1 200 OK\r\n"}, {plainAnswer}}},
+	{name: "the server closes an idle connection", end: "close", requests: []string{get(), pause, pause, get()}, answers: [][]string{{plainAnswer}}},
+	{name: "the server resets an idle connection", end: "reset", requests: []string{get(), pause, pause, get()}, answers: [][]string{{plainAnswer}}},
+	{name: "no answer but the end", end: "close", requests: []string{get()}, answers: [][]string{{pause}}},
+	{name: "no answer but a reset", end: "reset", requests: []string{get()}, answers: [][]string{{pause}}},
 	{name: "half an answer and the end", end: "close", requests: []string{get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfour"}}},
-	{name: "half an answer, a pause and a reset", end: "reset", requests: []string{get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfour", "", ""}}},
+	{name: "half an answer, a pause and a reset", end: "reset", requests: []string{get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfour", pause, pause}}},
 	{name: "half a head and the end", end: "close", requests: []string{get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-"}}},
 	{name: "a head with bare LF", requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 200 OK\nContent-Length: 2\n\nab"}, {plainAnswer}}},
 	{name: "not HTTP", requests: []string{get()}, answers: [][]string{{"SSH-2.0-server\r\n\r\n"}}},
-	{name: "the server wants to close", end: "close", requests: []string{get(), "", get()}, answers: [][]string{{answer("200 OK", "Connection: close\r\n", "last")}}},
-	{name: "the client wants to close", requests: []string{get("Connection: close\r\n"), "", get()}, answers: [][]string{{plainAnswer}}},
+	{name: "the server wants to close", end: "close", requests: []string{get(), pause, get()}, answers: [][]string{{answer("200 OK", "Connection: close\r\n", "last")}}},
+	{name: "the client wants to close", requests: []string{get("Connection: close\r\n"), pause, get()}, answers: [][]string{{plainAnswer}}},
 	{name: "HTTP/1.0", requests: []string{"GET http://a.example/x HTTP/1.0\r\nHost: a.example\r\n\r\n"}, answers: [][]string{{plainAnswer}}},
 	{name: "a request for the proxy to refuse", requests: []string{"GET /x HTTP/1.1\r\nHost: a.example\r\n\r\n"}, answers: [][]string{{plainAnswer}}},
 	{name: "a loop of proxies", requests: []string{get("Via: 1.1 " + testPseudonym + "\r\n"), get()}, answers: [][]string{{plainAnswer}}},
@@ -129,16 +124,12 @@ var relayScripts = []relayScript{
 	{name: "a head of an answer that just fits", requests: []string{get(), get()}, answers: [][]string{{answerHead(4096)}, {plainAnswer}}},
 	{name: "a head of an answer that just does not fit", requests: []string{get(), get()}, answers: [][]string{{answerHead(4097)}, {plainAnswer}}},
 	{name: "empty line before the request", requests: []string{"\r\n" + get(), get()}, answers: [][]string{{plainAnswer}}},
-	{name: "CONNECT", early: 1, requests: []string{"CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n", "", "through"}, answers: [][]string{{"HTTP/1.1 200 OK\r\n\r\n"}}},
+	{name: "CONNECT", early: 1, requests: []string{"CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n", pause, "through"}, answers: [][]string{{"HTTP/1.1 200 OK\r\n\r\n"}}},
 	{name: "half a request", requests: []string{"GET http://a.exam"}, limits: func(cfg *Config) { cfg.ReadTimeout = 60 * time.Millisecond }, answers: [][]string{{plainAnswer}}},
-	{name: "no answer in time", requests: []string{get(), get()}, limits: func(cfg *Config) { cfg.ResponseTimeout = 60 * time.Millisecond }, answers: [][]string{{"", "", "", "", "", "", ""}}},
-	{name: "the rest of an answer not in time", requests: []string{get()}, limits: func(cfg *Config) { cfg.ResponseTimeout = 60 * time.Millisecond }, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfour", "", "", "", "", "", ""}}},
+	{name: "no answer in time", requests: []string{get(), get()}, limits: func(cfg *Config) { cfg.ResponseTimeout = 60 * time.Millisecond }, answers: [][]string{{pause, pause, pause, pause, pause, pause, pause}}},
+	{name: "the rest of an answer not in time", requests: []string{get()}, limits: func(cfg *Config) { cfg.ResponseTimeout = 60 * time.Millisecond }, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfour", pause, pause, pause, pause, pause, pause}}},
 }
 
-// TestLoopRelayMatchesGeneralPath sends the same requests and answers through an
-// event loop and through a goroutine. The client sees the same bytes, the server
-// gets the same ones, the log has the same lines, and the provider is asked and
-// told the same.
 func TestLoopRelayMatchesGeneralPath(t *testing.T) {
 	var logged lockedBuffer
 	before := slog.Default()
@@ -147,12 +138,12 @@ func TestLoopRelayMatchesGeneralPath(t *testing.T) {
 	scripts := slices.Clone(relayScripts)
 	for at := 1; at < len(get()); at++ {
 		scripts = append(scripts, relayScript{
-			name: fmt.Sprintf("a request cut after %d octets", at), requests: []string{get()[:at], "", get()[at:], get()}, answers: [][]string{{plainAnswer}},
+			name: fmt.Sprintf("a request cut after %d octets", at), requests: []string{get()[:at], pause, get()[at:], get()}, answers: [][]string{{plainAnswer}},
 		})
 	}
 	for at := 1; at < len(plainAnswer); at++ {
 		scripts = append(scripts, relayScript{
-			name: fmt.Sprintf("an answer cut after %d octets", at), requests: []string{get(), get()}, answers: [][]string{{plainAnswer[:at], "", plainAnswer[at:]}, {plainAnswer}},
+			name: fmt.Sprintf("an answer cut after %d octets", at), requests: []string{get(), get()}, answers: [][]string{{plainAnswer[:at], pause, plainAnswer[at:]}, {plainAnswer}},
 		})
 	}
 	t.Run("all", func(t *testing.T) {
@@ -163,7 +154,6 @@ func TestLoopRelayMatchesGeneralPath(t *testing.T) {
 			})
 		}
 	})
-	// Each run has looked only at the lines with its client.
 	for line := range strings.Lines(testTime.ReplaceAllString(logged.String(), "")) {
 		if !strings.Contains(line, "127.1.") {
 			t.Errorf("a line without its client: %s", line)
@@ -176,7 +166,6 @@ func compareRelays(t *testing.T, script relayScript, logged *lockedBuffer) {
 	var seen [2]string
 	for i, loop := range []bool{true, false} {
 		got := runRelayScript(t, script, loop, logged)
-		// The general path sorts the fields if the answer beats the end of the upload.
 		got += fmt.Sprintf("with Date: %d", len(testDate.FindAllString(got, -1)))
 		got = testDate.ReplaceAllString(got, "")
 		seen[i] = testAddress.ReplaceAllString(testTime.ReplaceAllString(got, ""), "ADDRESS")
@@ -191,18 +180,16 @@ func compareRelays(t *testing.T, script relayScript, logged *lockedBuffer) {
 	}
 }
 
-// randomRelayScripts makes n scripts from the parts of the others.
 func randomRelayScripts(n int) (scripts []relayScript) {
 	r := rand.New(rand.NewPCG(4, 4)) //nolint:gosec // the same ones each time
 	for i := range n {
-		// An answer to HEAD may meet a GET, which then waits for the body.
 		s := relayScript{name: fmt.Sprintf("random %d", i), limits: func(cfg *Config) { cfg.ResponseTimeout = 300 * time.Millisecond }}
 		for range 1 + r.IntN(6) {
 			from := relayScripts[r.IntN(len(relayScripts))]
 			if from.limits != nil || from.end != "" || from.early != 0 || strings.HasPrefix(from.requests[0], "CONNECT") {
 				continue
 			}
-			s.requests = append(append(s.requests, from.requests...), "")
+			s.requests = append(append(s.requests, from.requests...), pause)
 			for range strings.Count(strings.Join(from.requests, ""), " HTTP/1.1\r\n") {
 				s.answers = append(s.answers, from.answers[r.IntN(len(from.answers))])
 			}
@@ -214,7 +201,6 @@ func randomRelayScripts(n int) (scripts []relayScript) {
 	return scripts
 }
 
-// relayServer is an upstream proxy that follows a script.
 type relayServer struct {
 	script   relayScript
 	mu       sync.Mutex
@@ -233,7 +219,7 @@ func (s *relayServer) serve(conn net.Conn) {
 			}
 		}
 		first := head[0]
-		slices.Sort(head) // the paths order the fields in their own ways
+		slices.Sort(head)
 		s.mu.Lock()
 		s.got.WriteString(first + strings.Join(head, ""))
 		n := s.answered
@@ -250,7 +236,7 @@ func (s *relayServer) serve(conn net.Conn) {
 			s.take(body)
 		}
 		for _, part := range s.script.answers[min(n, len(s.script.answers)-1)] {
-			if part == "" {
+			if part == pause {
 				time.Sleep(relayPause)
 			}
 			_, _ = io.WriteString(conn, part)
@@ -268,7 +254,6 @@ func (s *relayServer) serve(conn net.Conn) {
 	}
 }
 
-// body returns the body of the request with the given head.
 func (s *relayServer) body(r *bufio.Reader, first string, head []string) io.Reader {
 	length := 0
 	for _, line := range head {
@@ -297,7 +282,6 @@ func (s *relayServer) take(body io.Reader) {
 
 var relayClients atomic.Int32
 
-// testDate matches the field that the proxy adds to an answer without one.
 var testDate = regexp.MustCompile(`Date: [^\r\n]*\r\n`)
 
 func runRelayScript(t *testing.T, script relayScript, loop bool, logged *lockedBuffer) string {
@@ -313,7 +297,6 @@ func runRelayScript(t *testing.T, script relayScript, loop bool, logged *lockedB
 		cfg.loopAfter = math.MaxInt
 	}
 	proxy, shutdown, served := startServeForTest(t, cfg, rawIOTimeout)
-	// Connections to different places may share a port, so each run has its own address.
 	n := relayClients.Add(1)
 	host := fmt.Sprintf("127.1.%d.%d", n>>8, n&0xff)
 	client, err := (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(host)}, Timeout: rawIOTimeout}).DialContext(t.Context(), "tcp", proxy)
@@ -323,7 +306,7 @@ func runRelayScript(t *testing.T, script relayScript, loop bool, logged *lockedB
 	defer func() { _ = client.Close() }()
 	_ = client.SetDeadline(time.Now().Add(rawIOTimeout))
 	r := bufio.NewReader(client)
-	for range 2 { // the first one opens the connection, the second goes the short way
+	for range 2 {
 		if _, err := io.WriteString(client, plainRequest); err != nil {
 			t.Fatal(err)
 		}
@@ -340,7 +323,6 @@ func runRelayScript(t *testing.T, script relayScript, loop bool, logged *lockedB
 	if loop {
 		waitInLoop(t, client.LocalAddr())
 	}
-	// Read all the time, because an answer may be longer than the buffers.
 	var got lockedBuffer
 	var last atomic.Int64
 	ended := make(chan string)
@@ -357,7 +339,7 @@ func runRelayScript(t *testing.T, script relayScript, loop bool, logged *lockedB
 		}
 	}()
 	for _, part := range script.requests {
-		if part == "" {
+		if part == pause {
 			time.Sleep(relayPause)
 			continue
 		}
@@ -372,7 +354,7 @@ func runRelayScript(t *testing.T, script relayScript, loop bool, logged *lockedB
 	}
 	_ = closeWrite(client)
 	end := <-ended
-	shutdown() // waits for the log lines
+	shutdown()
 	waitServe(t, served, rawIOTimeout)
 	lines := "log: "
 	for line := range strings.Lines(logged.String()) {
@@ -386,7 +368,6 @@ func runRelayScript(t *testing.T, script relayScript, loop bool, logged *lockedB
 	return got.String() + end + "\nserver: " + server.got.String() + provider.String() + lines
 }
 
-// awaitQuiet waits until the client gets no more bytes for three pauses.
 func awaitQuiet(got *atomic.Int64) {
 	for quiet, before := 0, got.Load(); quiet < 3; {
 		time.Sleep(relayPause)
@@ -398,7 +379,6 @@ func awaitQuiet(got *atomic.Int64) {
 	}
 }
 
-// watchedBreaker records what the proxy asks and tells the breaker.
 type watchedBreaker struct {
 	*CircuitBreakerTokenProvider
 	asked, refused atomic.Int32
@@ -422,19 +402,16 @@ func (p *watchedBreaker) String() string {
 	return fmt.Sprintf("breaker: asked %d, refused %d, %v, %+v\n", p.asked.Load(), p.refused.Load(), p.cb.State(), p.cb.Counts())
 }
 
-// joinedClient is a client that an event loop serves, or a goroutine if loop is
-// false. The upstream proxy answers its first two requests and gives the connection
-// to serve then.
 type joinedClient struct {
 	loop   bool
 	serve  func(net.Conn, *bufio.Reader)
 	limits func(*Config)
 	drain  time.Duration
-	narrow bool // the upstream proxy takes only little that it has not read
+	narrow bool
 
 	net.Conn
 	r        *bufio.Reader
-	asked    chan struct{} // closed when serve can read something
+	asked    chan struct{}
 	shutdown func()
 	served   <-chan struct{}
 }
@@ -498,7 +475,6 @@ func (c *joinedClient) join(t *testing.T) {
 
 func (c *joinedClient) send(s string) { _, _ = io.WriteString(c.Conn, s) }
 
-// answer reads one answer.
 func (c *joinedClient) answer(t *testing.T) (status int, body string) {
 	t.Helper()
 	resp, err := http.ReadResponse(c.r, nil)
@@ -513,7 +489,6 @@ func (c *joinedClient) answer(t *testing.T) (status int, body string) {
 	return resp.StatusCode, string(p)
 }
 
-// waitOut waits until the loop has given the client back.
 func (c *joinedClient) waitOut(t *testing.T) {
 	t.Helper()
 	for deadline := time.Now().Add(rawIOTimeout); inLoop(c.LocalAddr()); time.Sleep(time.Millisecond) {
@@ -525,8 +500,6 @@ func (c *joinedClient) waitOut(t *testing.T) {
 
 func answerNothing(net.Conn, *bufio.Reader) { time.Sleep(rawIOTimeout / 2) }
 
-// TestLoopRelayClocks checks each limit of a client with requests, in an event
-// loop and in a goroutine: what the client gets, and when.
 func TestLoopRelayClocks(t *testing.T) {
 	const limit = 400 * time.Millisecond
 	half := func(conn net.Conn, _ *bufio.Reader) {
@@ -544,13 +517,13 @@ func TestLoopRelayClocks(t *testing.T) {
 		name   string
 		serve  func(net.Conn, *bufio.Reader)
 		send   string
-		more   string // sent after a pause
+		more   string
 		limits func(*Config)
-		stop   bool // a shutdown begins when the server has the request, or at once
+		stop   bool
 		drain  time.Duration
-		want   string  // the start of what the client gets
-		end    string  // and the end
-		after  float64 // when it ends, in limits
+		want   string
+		end    string
+		after  float64
 	}{
 		{name: "idle", limits: func(cfg *Config) { cfg.ReadTimeout = limit }, after: 1},
 		{name: "idle with a part of a request", more: "GET http", limits: func(cfg *Config) { cfg.ReadTimeout = limit }, want: "HTTP/1.1 408 ", after: 1},
@@ -600,8 +573,6 @@ func TestLoopRelayClocks(t *testing.T) {
 	}
 }
 
-// TestLoopRelayShutdownInAnswer begins a shutdown when the client has a part of an
-// answer. It gets the rest, and nothing holds the process then.
 func TestLoopRelayShutdownInAnswer(t *testing.T) {
 	for _, loop := range []bool{true, false} {
 		t.Run(fmt.Sprintf("loop %t", loop), func(t *testing.T) {
@@ -625,7 +596,7 @@ func TestLoopRelayShutdownInAnswer(t *testing.T) {
 				t.Fatal(err)
 			}
 			client.shutdown()
-			time.Sleep(3 * relayPause) // the loop looks at its clients
+			time.Sleep(3 * relayPause)
 			close(finish)
 			if rest, err := io.ReadAll(resp.Body); err != nil || string(rest) != "b" {
 				t.Errorf("the rest is %q, %v", rest, err)
@@ -635,8 +606,6 @@ func TestLoopRelayShutdownInAnswer(t *testing.T) {
 	}
 }
 
-// TestLoopRelayShortRequest has an upstream proxy that takes only a part of a
-// request at first. It reads the rest later, or refuses the request and never does.
 func TestLoopRelayShortRequest(t *testing.T) {
 	body := strings.Repeat("0123456789abcdef", 1700)
 	for _, refuse := range []bool{false, true} {
@@ -664,7 +633,7 @@ func TestLoopRelayShortRequest(t *testing.T) {
 				client.send(post(len(body), body))
 				<-client.asked
 				if loop {
-					client.waitOut(t) // only a short write gives it back
+					client.waitOut(t)
 				}
 				close(goOn)
 				_ = client.SetReadDeadline(time.Now().Add(rawIOTimeout / 2))
@@ -677,8 +646,6 @@ func TestLoopRelayShortRequest(t *testing.T) {
 	}
 }
 
-// TestLoopRelayShortAnswer has a client that sends requests and does not read
-// before a part of an answer finds no room.
 func TestLoopRelayShortAnswer(t *testing.T) {
 	body := func(n int) string { return strings.Repeat(fmt.Sprintf("%016d", n), 1700) }
 	answered := make(chan struct{})
@@ -697,7 +664,7 @@ func TestLoopRelayShortAnswer(t *testing.T) {
 		client.send(get())
 		select {
 		case <-answered:
-		case <-time.After(10 * relayPause): // the request waits behind the answer
+		case <-time.After(10 * relayPause):
 		}
 	}
 	client.waitOut(t)
@@ -713,8 +680,6 @@ func TestLoopRelayShortAnswer(t *testing.T) {
 	_ = client.Close()
 }
 
-// TestLoopRelayNeedsNoGoroutine holds the reason for requests in the loop, and
-// that a client goes back to it after a request of another kind.
 func TestLoopRelayNeedsNoGoroutine(t *testing.T) {
 	client := &joinedClient{loop: true, serve: func(conn net.Conn, r *bufio.Reader) {
 		for {
@@ -731,7 +696,7 @@ func TestLoopRelayNeedsNoGoroutine(t *testing.T) {
 		client.answer(t)
 	}
 	exchange(get())
-	exchange(get("Pragma: x\r\n")) // a goroutine has to look at that
+	exchange(get("Pragma: x\r\n"))
 	if inLoop(client.LocalAddr()) {
 		t.Error("the loop kept a request that is not plain")
 	}

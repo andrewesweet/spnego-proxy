@@ -9,8 +9,6 @@ import (
 	"testing"
 )
 
-// TestErrorForHeadHasNoBody checks that an error answers a HEAD request with the
-// header section a GET request gets, and nothing after it (RFC 9112 §6.3).
 func TestErrorForHeadHasNoBody(t *testing.T) {
 	bad := startRawTCPServer(t, func(conn net.Conn) {
 		if _, err := readRawHead(bufio.NewReader(conn)); err == nil {

@@ -86,7 +86,6 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 			var wgDir sync.WaitGroup
 			wgDir.Add(2)
 
-			// The writer sends one chunk with each call.
 			go func() {
 				defer wgDir.Done()
 				var w bulk.Writer
@@ -103,12 +102,11 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 				}
 			}()
 
-			// The reader compares every byte with the one that was sent there.
 			go func() {
 				defer wgDir.Done()
 				buf := make([]byte, bulk.ReadSize)
 				early := cr.buf[cr.r:cr.w]
-				var due int64 // where the next chunk gets its own time
+				var due int64
 				for off := int64(0); off < targetBytes; {
 					n := copy(buf, early)
 					early = early[n:]
@@ -131,7 +129,6 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 					stalls.observe(time.Now())
 					off += int64(n)
 				}
-				// Bytes that a proxy sends twice at the very end come at once.
 				_ = conn.SetReadDeadline(time.Now().Add(2 * time.Millisecond))
 				n, err := conn.Read(buf)
 				switch {

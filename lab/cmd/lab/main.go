@@ -1,4 +1,3 @@
-// Command lab runs the port-comparison lab.
 package main
 
 import (

@@ -11,8 +11,6 @@ import (
 	"time"
 )
 
-// startBenchProxy serves the proxy in front of an upstream proxy that answers a
-// GET with bodySize bytes, takes request bodies, and echoes what a tunnel sends.
 func startBenchProxy(b *testing.B, bodySize int) string {
 	b.Helper()
 	listen := func() net.Listener {
@@ -88,7 +86,7 @@ func exchange(b *testing.B, conn net.Conn, br *bufio.Reader, method, request str
 		b.Fatalf("status %d", resp.StatusCode)
 	}
 	if method == http.MethodConnect {
-		return // the body is the tunnel
+		return
 	}
 	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
 		b.Fatal(err)

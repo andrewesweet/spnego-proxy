@@ -10,17 +10,14 @@ import (
 )
 
 type slot struct {
-	at     time.Time // intended start; zero means when the worker takes it
+	at     time.Time
 	seq    int64
-	phase  int // S7 phase index
-	window int // S7 final-window index; -1 outside the recovery phase
+	phase  int
+	window int
 }
 
-// scheduleSpinWindow is how long before each intended start the single
-// scheduler busy-waits. The WSL guest's timer wakeups are about 0.5-1.5 ms
-// late; sleeping outside this window and spinning inside it keeps start jitter
-// sub-microsecond while costing at most one core (the scheduler is a single
-// goroutine, so at high rates it simply spins continuously).
+// WSL guest timer wakeups are about 0.5-1.5 ms late; spinning near each intended
+// start keeps start jitter sub-microsecond.
 const scheduleSpinWindow = 2 * time.Millisecond
 
 func waitUntil(target time.Time) {
@@ -34,16 +31,11 @@ func waitUntil(target time.Time) {
 			continue
 		}
 		for time.Now().Before(target) {
-			// Busy wait: timer wakeups in this guest are far too coarse for
-			// sub-millisecond open-loop schedules.
 		}
 		return
 	}
 }
 
-// scheduleSlots emits every fixed-rate slot at base + i/rate into the worker
-// channels. A full worker channel is a missed arrival. It returns the number
-// of scheduled slots, missed count, and the scheduler thread's CPU time.
 func scheduleSlots(ctx context.Context, cfg *Config, base time.Time, chans []chan slot) (scheduled, missed int64, cpuSeconds float64) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -85,7 +77,6 @@ func scheduleSlots(ctx context.Context, cfg *Config, base time.Time, chans []cha
 	return scheduled, missed, cpu1 - cpu0
 }
 
-// saturate hands each worker its next slot when it finishes the last one.
 func saturate(ctx context.Context, end time.Time, chans []chan slot) int64 {
 	var seq atomic.Int64
 	var wg sync.WaitGroup
@@ -108,7 +99,6 @@ func saturate(ctx context.Context, end time.Time, chans []chan slot) int64 {
 	return seq.Load()
 }
 
-// workerStat is the per-worker result collected without locks.
 type workerStat struct {
 	Worker        int
 	Started       int64
@@ -130,9 +120,6 @@ func seedFor(base uint64, seq int64) uint64 {
 
 type scheduledWorkerFunc func(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan slot, started, completed *atomic.Int64, st *workerStat, readyDone func())
 
-// executeScheduled runs a fixed-rate open-loop schedule over workers and fills
-// res with the merged outcome. Each worker is locked to its own OS thread so
-// its CPU time is measured with getrusage(RUSAGE_THREAD).
 func executeScheduled(ctx context.Context, cfg *Config, res *Result, workers int, fn scheduledWorkerFunc) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -230,10 +217,6 @@ func executeScheduled(ctx context.Context, cfg *Config, res *Result, workers int
 	res.Workers = make([]WorkerCPU, 0, workers)
 	var hist Histogram
 	var workerStalls int64
-	// Aggregate workers sequentially: no locks needed after wg.Wait (or the
-	// second timeout; fields are read while a stuck worker might still update,
-	// which is why each worker owns its slot and completion is checked via the
-	// atomics above).
 	for i := range stats {
 		st := &stats[i]
 		res.Success += st.Success

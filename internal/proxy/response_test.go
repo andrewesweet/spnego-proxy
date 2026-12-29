@@ -1,7 +1,5 @@
 package proxy
 
-// response_test.go — unit tests for the shared upstream-response helpers.
-
 import (
 	"io"
 	"net"
@@ -13,11 +11,7 @@ import (
 	"time"
 )
 
-// TestD3_InterimResponseHeaderBytesValidated verifies that a 1xx interim
-// response whose header value carries a forbidden octet is never serialized to
-// the client. readThroughInterim serializes an interim response by hand, so
-// readForwardableResponse must reject it first (RFC 9110 §5.5, RFC 9112 §11.1),
-// whether net/http's parser or validateResponseHeaderBytes finds the octet.
+// RFC 9110 §5.5, RFC 9112 §11.1: an interim response with a forbidden header octet must not be serialized.
 func TestD3_InterimResponseHeaderBytesValidated(t *testing.T) {
 	client, peer := net.Pipe()
 	defer func() { _ = client.Close() }()
@@ -37,8 +31,6 @@ func TestD3_InterimResponseHeaderBytesValidated(t *testing.T) {
 		return readForwardableResponse(upstream, req, "test")
 	}
 
-	// Nothing may reach the client: the interim response carries a bare CR,
-	// so it must be rejected before serialization.
 	received := make(chan string, 1)
 	go func() {
 		buf := make([]byte, 4096)
@@ -48,9 +40,6 @@ func TestD3_InterimResponseHeaderBytesValidated(t *testing.T) {
 	}()
 
 	resp, clientErr, rerr := readThroughInterim(client, req, readOne, nil)
-	// Closing the client end unblocks the reader above: on a rejected interim
-	// response nothing was serialized, so the read ends at once with EOF
-	// instead of holding the test until the deadline.
 	_ = client.Close()
 	if resp != nil {
 		defer func() { _ = resp.Body.Close() }()
@@ -69,30 +58,20 @@ func TestD3_InterimResponseHeaderBytesValidated(t *testing.T) {
 	}
 }
 
-// writeCancellationReleaser is a net.Conn that signals when exchangeRequest
-// cancels an in-flight Expect upload, so a test can hold the upload pending and
-// finish it at exactly that moment instead of sleeping.
-type writeCancellationReleaser struct {
+type releaseOnWriteDeadline struct {
 	net.Conn
 	release func()
 }
 
-func (c writeCancellationReleaser) SetWriteDeadline(t time.Time) error {
+func (c releaseOnWriteDeadline) SetWriteDeadline(t time.Time) error {
 	if !t.IsZero() {
 		c.release()
 	}
 	return c.Conn.SetWriteDeadline(t)
 }
 
-// TestD3_ExpectRaceDoesNotReuseConnection verifies that a final response which
-// arrives while an Expect: 100-continue upload is still being written leaves the
-// connection non-reusable.
-//
-// The upstream can answer early (for example 417 Expectation Failed) without
-// reading the request body. Those unwritten body bytes stay ahead of the next
-// request on the upstream connection, so reusing it would answer that request
-// from the wrong message. Both relay paths stop on connectionWillClose, which
-// must therefore report true whenever the response beat the upload.
+// An early final response leaves unwritten body bytes ahead of the next request on
+// the upstream connection, so the connection must not be reused.
 func TestD3_ExpectRaceDoesNotReuseConnection(t *testing.T) {
 	client, clientPeer := net.Pipe()
 	defer func() { _ = client.Close() }()
@@ -100,8 +79,7 @@ func TestD3_ExpectRaceDoesNotReuseConnection(t *testing.T) {
 	upstream, upstreamPeer := net.Pipe()
 	defer func() { _ = upstream.Close() }()
 	defer func() { _ = upstreamPeer.Close() }()
-	// net.Pipe is synchronous; drain both far ends so deadline changes and any
-	// write below cannot block.
+	// net.Pipe is synchronous; drain both far ends so writes cannot block.
 	go func() { _, _ = io.Copy(io.Discard, clientPeer) }()
 	go func() { _, _ = io.Copy(io.Discard, upstreamPeer) }()
 
@@ -127,15 +105,12 @@ func TestD3_ExpectRaceDoesNotReuseConnection(t *testing.T) {
 	releaseUpload := func() { once.Do(func() { close(release) }) }
 	t.Cleanup(releaseUpload) // never leave the upload goroutine blocked
 
-	// The upload stays pending until exchangeRequest cancels it, and that
-	// cancellation is the only thing that releases it. The response therefore
-	// wins the race by construction, with no wall-clock timing involved.
 	writeRequest := func() error {
 		<-release
 		return nil
 	}
 
-	resp, _, writeErr, clientErr, err := exchangeRequest(client, newHeadReader(client), newResponseConn(writeCancellationReleaser{Conn: upstream, release: releaseUpload}, 0), req, writeRequest, func() (*http.Response, error) {
+	resp, _, writeErr, clientErr, err := exchangeRequest(client, newHeadReader(client), newResponseConn(releaseOnWriteDeadline{Conn: upstream, release: releaseUpload}, 0), req, writeRequest, func() (*http.Response, error) {
 		return final, nil
 	})
 	if resp != nil {

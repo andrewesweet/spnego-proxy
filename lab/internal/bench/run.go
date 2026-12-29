@@ -18,11 +18,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/stats"
 )
 
-// scenarioMetrics are the metrics a contestant can win. Rows carry more, such
-// as memory per tunnel (preallocation hides it), CPU for the whole guest, and
-// probe latency and shutdown time, which have too few samples for a claim; throughput at a fixed rate is a tie by construction.
-// Memory is judged by the control group. PSS falls when pages of the program
-// file move to the page cache, and that frees nothing.
 var scenarioMetrics = map[string][]string{
 	"S1":      {"cpu_per_1k", "p50_ms", "p99_ms"},
 	"S1max":   {"throughput_rps"},
@@ -37,23 +32,8 @@ var scenarioMetrics = map[string][]string{
 	"S8":      {"startup_ms"},
 }
 
-// scenarioVersions go up when a scenario shows the proxy something else than
-// before. Results of two versions must not be compared. None means the first.
-//
-// Version 2 of S3 and S4 compares bytes in place of hashing them. S3 asks for
-// /block and /bulk, and S4 for a tunnel to bulk:443, which returns pieces of up
-// to 64 KiB. Both helpers take up to 256 KiB with one read. S4 moves 32 GiB
-// each way in place of 8, and its helpers have CPUs of their own.
-//
-// Version 2 of S2 opens its connections without a separate ACK, counts a failed tunnel
-// with the time limit, and with a delay it can excuse a reset by the kernel.
-//
-// Version 2 of S7 drops the figures of a step in which the generator was too busy.
-// Version 3 has one queue for the arrivals that wait, without a goroutine for each.
-// Its proxy has room for the connection of the probe beside the 512 of the load.
 var scenarioVersions = map[string]int{"S2": 2, "S3": 2, "S4": 2, "S7": 3}
 
-// diagnosticMetrics are shown beside scenarioMetrics and never win.
 var diagnosticMetrics = map[string][]string{
 	"S1":      {"lab_cpu_per_1k"},
 	"S2":      {"lab_cpu_ms_per_tunnel"},
@@ -66,20 +46,13 @@ var diagnosticMetrics = map[string][]string{
 	"S8":      {"shutdown_idle_ms", "shutdown_loaded_ms"},
 }
 
-// transferSeconds is the time S4 takes for its fixed bytes. A busy helper can
-// only add to it, so it stays in the row as an upper bound for the proxy.
 const transferSeconds = "transfer_s"
 
-// pairedDiagnostics are the diagnosticMetrics that the report also compares in
-// pairs. They are no claims and stay out of the correction for the claims.
 var pairedDiagnostics = map[string][]string{
 	"S4": {transferSeconds},
 	"S5": {"idle_pss_mib", "active_pss_mib", "echo_p50_ms"},
 }
 
-// A proxy with a second core should use it. So with two of them the time of S4
-// is judged, and its CPU is the price. The throughput is the same claim as the
-// time and is not made twice.
 var (
 	twoCoreClaims      = map[string][]string{"S4": {transferSeconds}}
 	twoCoreDiagnostics = map[string][]string{"S4": {"cpu_sec_per_gib", "gib_per_s", "lab_cpu_sec_per_gib"}}
@@ -93,7 +66,6 @@ func metricsFor(scenario string, budget int, always, twoCores map[string][]strin
 	return always[scenario]
 }
 
-// claimMetrics are the metrics a contestant can win with that many CPUs.
 func claimMetrics(scenario string, budget int) []string {
 	return metricsFor(scenario, budget, scenarioMetrics, twoCoreClaims)
 }
@@ -102,7 +74,6 @@ func pairedMetrics(scenario string, budget int) []string {
 	return metricsFor(scenario, budget, pairedDiagnostics, twoCorePaired)
 }
 
-// ClaimCount is how many metrics the scenarios can win between them on one CPU.
 func ClaimCount(scenarios ...string) int {
 	n := 0
 	for _, sc := range scenarios {
@@ -136,10 +107,6 @@ type blockPlan struct {
 	Mask  string
 }
 
-// planBlocks chooses the running order and the CPU mask of every block. The
-// orders form Williams squares: each entry runs equally often in each position
-// and equally often after each other entry. Every square runs twice, the second
-// time with the other mask, so that neither order nor mask can favour an entry.
 func planBlocks(names []string, blocks int, rng *rand.Rand) []blockPlan {
 	k := len(names)
 	first := make([]int, k)
@@ -160,7 +127,7 @@ func planBlocks(names []string, blocks int, rng *rand.Rand) []blockPlan {
 				row[i] = names[label[(v+shift)%k]]
 			}
 			square = append(square, row)
-			if k%2 == 1 && k > 1 { // an odd square needs its mirror image
+			if k%2 == 1 && k > 1 {
 				back := slices.Clone(row)
 				slices.Reverse(back)
 				square = append(square, back)
@@ -187,8 +154,6 @@ func writeJSONLine(f *os.File, v any) error {
 	return err
 }
 
-// Run executes the benchmark and writes rows.jsonl, capacity.jsonl and
-// report.md in Options.WorkDir. Callers hold env.Lock for the whole run.
 func Run(ctx context.Context, opts Options) (*Summary, error) {
 	opts.defaults()
 	if len(opts.Contestants) == 0 {
@@ -258,8 +223,6 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	if err := os.MkdirAll(opts.WorkDir, 0o755); err != nil {
 		return nil, err
 	}
-	// Save the denominator before the first row. Even a truncated last
-	// block or a contestant with no surviving rows must stay in the report.
 	if err := writePlan(opts); err != nil {
 		return nil, err
 	}
@@ -408,7 +371,6 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 		}
 	}
 	if scenarioSet["S7"] {
-		// Twice a rate is an overload only for the proxy it was measured on.
 		capacities["S7"] = map[string]float64{}
 		for _, c := range opts.Contestants {
 			rate, err := r.findSaturation(ctx, c)
@@ -445,15 +407,13 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 					}
 					row := r.runScenario(ctx, sc, byName[name], opts, mask, rate, block, pos)
 					row.Attempt = attempt
-					rerun = rerun || row.disturbed() && !opts.Unlocked // nothing would get calmer
+					rerun = rerun || row.disturbed() && !opts.Unlocked
 					other = max(other, row.OtherCPUCores)
 					drops += row.CacheDrops
 					freed += row.ReclaimedPages
 					pressures += row.TCPPressures
 					rows = append(rows, row)
 				}
-				// Rerun the whole block, in its order, so that every pair is
-				// taken under the same conditions.
 				for _, row := range rows {
 					row.Discarded = rerun
 					status := "valid"
@@ -515,7 +475,6 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 
 const handOverWait = 2 * time.Minute
 
-// handOver makes the file and waits until somebody has removed it.
 func handOver(ctx context.Context, path string, limit time.Duration) error {
 	if path == "" {
 		return nil
@@ -539,7 +498,7 @@ func handOver(ctx context.Context, path string, limit time.Duration) error {
 }
 
 const (
-	maxOtherCores  = 1.0 // more than this from outside processes disturbs a run
+	maxOtherCores  = 1.0
 	maxBlockReruns = 5
 )
 
@@ -603,7 +562,6 @@ func (row *Row) disturbance(before, after otherCPUSample) {
 	row.ListenOverflows = after.tcp.overflows - before.tcp.overflows
 }
 
-// disturbed says whether something other than the proxy may have decided the run.
 func (row *Row) disturbed() bool {
 	return row.OtherCPUCores > maxOtherCores || row.CacheDrops > 0 || row.ReclaimedPages > maxReclaimedPages || row.TCPPressures > 0
 }
@@ -631,7 +589,6 @@ func rowSummary(row Row) string {
 	return strings.Join(parts, " ")
 }
 
-// SortRows returns a copy sorted by scenario, block and order.
 func SortRows(rows []Row) []Row {
 	out := append([]Row(nil), rows...)
 	sort.SliceStable(out, func(i, j int) bool {

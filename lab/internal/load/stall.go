@@ -6,16 +6,13 @@ import (
 )
 
 const (
-	stallGap = 100 * time.Millisecond
-	// stallGrain keeps the shared time from being written for every answer. A
-	// measured gap can be too long by this much.
+	stallGap   = 100 * time.Millisecond
 	stallGrain = time.Millisecond
 )
 
-// stallTracker counts the gaps over stallGap between progress of any worker.
 type stallTracker struct {
 	base  time.Time
-	last  atomic.Int64 // ns since base
+	last  atomic.Int64
 	count atomic.Int64
 }
 
@@ -39,8 +36,6 @@ func (s *stallTracker) finish(end time.Time) {
 	}
 }
 
-// advance moves the last progress to now, unless it is less than grain ahead.
-// Only the worker whose swap succeeds counts the gap it closed.
 func (s *stallTracker) advance(now, grain int64) {
 	for {
 		last := s.last.Load()

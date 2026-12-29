@@ -9,12 +9,8 @@ import (
 	"time"
 )
 
-// http10LeakMarker is a response body sent by the stand-in upstream. It must
-// never reach a client whose request was refused locally.
 const http10LeakMarker = "http10-forwarded"
 
-// http10TransferEncodingRequest is one ordinary empty HTTP/1.0 request. The
-// caller supplies the optional framing field line, if any.
 func http10TransferEncodingRequest(extra string) string {
 	return "GET http://example.com/http10-transfer-encoding HTTP/1.0\r\n" +
 		"Host: example.com\r\n" +

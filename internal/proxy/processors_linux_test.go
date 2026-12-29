@@ -15,20 +15,20 @@ func TestProcessorPlan(t *testing.T) {
 	}{
 		{0, 0.1, 1},
 		{processorsLook, 0.59, 1},
-		{processorsLook, 0.61, 2}, // at once
+		{processorsLook, 0.61, 2},
 		{processorsLook, 1.5, 4},
-		{processorsLook, 3.9, 6}, // not above the limit
+		{processorsLook, 3.9, 6},
 		{processorsLook, 6, 6},
-		{processorsLook, 1.1, 6}, // the calm begins
+		{processorsLook, 1.1, 6},
 		{processorsCalmFor / 2, 1.1, 6},
-		{processorsLook, 1.3, 6}, // and is over
+		{processorsLook, 1.3, 6},
 		{processorsCalmFor / 2, 1.1, 6},
 		{processorsCalmFor - 1, 1.1, 6},
 		{1, 1.1, 3},
 		{processorsLook, 0, 3},
 		{processorsCalmFor, 0, 2},
 		{processorsLook, 0.39, 2},
-		{processorsCalmFor, 0.41, 2}, // one would be busy soon
+		{processorsCalmFor, 0.41, 2},
 		{processorsLook, 0.39, 2},
 		{processorsCalmFor, 0.39, 1},
 		{processorsLook, 0, 1},
@@ -45,8 +45,6 @@ func TestProcessorPlan(t *testing.T) {
 	}
 }
 
-// TestProcessorsFollowTheSystem changes the limit of the system under load, as
-// a new quota for a container does.
 func TestProcessorsFollowTheSystem(t *testing.T) {
 	now := time.Now()
 	system, using := 4, 4
@@ -68,7 +66,6 @@ func TestProcessorsFollowTheSystem(t *testing.T) {
 	system = 2
 	busyUntil(processorsLimitLook+processorsLook, 2)
 
-	// Between one and the limit the number stays what the load needs.
 	system = 8
 	for range 4 * processorsLimitLook / processorsLook {
 		now = now.Add(processorsLook)

@@ -26,9 +26,6 @@ func init() {
 func main() {
 	c, fs, err := parseFlags(os.Args[1:])
 	if err != nil {
-		// Mirror the historical flag.ExitOnError exit codes: -h/-help
-		// exits 0, any other parse error exits 2. fs.Parse has already
-		// written the error and usage to stderr.
 		if errors.Is(err, flag.ErrHelp) {
 			os.Exit(0)
 		}
@@ -63,8 +60,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Watch for signals before anyone can see the listener. Until then a signal
-	// ends the process at once, without a drain.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	l, err := proxy.Listen(c.Addr, c.KeepAlive)
 	if err != nil {
@@ -88,10 +83,6 @@ func main() {
 	serve(ctx, l, cfg, c.DrainTimeout)
 }
 
-// listenerNeedsRestrictionWarning reports whether the listener serves on a
-// non-loopback bound address while -allowed-ips is empty. The bound address is
-// used so a -addr host name is classified by the address it resolved to, and
-// wildcard binds count as non-loopback.
 func listenerNeedsRestrictionWarning(l net.Listener, allowedIPs []*net.IPNet) bool {
 	if len(allowedIPs) > 0 {
 		return false
@@ -100,8 +91,6 @@ func listenerNeedsRestrictionWarning(l net.Listener, allowedIPs []*net.IPNet) bo
 	return ok && !addr.IP.IsLoopback()
 }
 
-// warnUnrestrictedListener logs one startup warning when the proxy listens on
-// a non-loopback address without an allowlist and then lets serving continue.
 func warnUnrestrictedListener(l net.Listener, allowedIPs []*net.IPNet) {
 	if !listenerNeedsRestrictionWarning(l, allowedIPs) {
 		return
@@ -109,7 +98,6 @@ func warnUnrestrictedListener(l net.Listener, allowedIPs []*net.IPNet) {
 	slog.Warn("unrestricted listener: -allowed-ips is empty, so any client IP may use the proxy", "addr", l.Addr().String())
 }
 
-// serve runs the proxy until ctx is done and then closes the token provider.
 func serve(ctx context.Context, l net.Listener, cfg proxy.Config, drainTimeout time.Duration) {
 	proxy.Serve(ctx, l, cfg, drainTimeout)
 	if err := cfg.Provider.Close(); err != nil {

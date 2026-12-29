@@ -11,8 +11,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/internal/proxy"
 )
 
-// cliConfig holds every CLI flag value, decoupled from flag parsing so the
-// parse/validation/wiring logic can be exercised without spawning a process.
 type cliConfig struct {
 	Addr  string
 	Proxy string
@@ -49,10 +47,6 @@ type cliConfig struct {
 	ShowVersion   bool
 }
 
-// parseFlags defines the CLI flags, parses args, and returns the populated
-// cliConfig together with the FlagSet (so callers can render usage). It uses
-// flag.ContinueOnError so parse failures are returned rather than calling
-// os.Exit; main() maps the error to the historical exit codes.
 func parseFlags(args []string) (*cliConfig, *flag.FlagSet, error) {
 	c := &cliConfig{}
 	fs := flag.NewFlagSet("spnego-proxy", flag.ContinueOnError)
@@ -93,7 +87,6 @@ func parseFlags(args []string) (*cliConfig, *flag.FlagSet, error) {
 	fs.BoolVar(&c.UpstreamTLSInsecure, "upstream-tls-insecure", false,
 		"skip TLS certificate verification for upstream (not recommended)")
 
-	// Flags for gokrb5 password-based auth (optional on macOS, required on other platforms)
 	fs.StringVar(&c.CfgFile, "config", "", "kerberos config file")
 	fs.StringVar(&c.User, "user", "", "kerberos user name")
 	fs.StringVar(&c.Realm, "realm", "", "kerberos realm")
@@ -115,23 +108,12 @@ func parseFlags(args []string) (*cliConfig, *flag.FlagSet, error) {
 	return c, fs, nil
 }
 
-// cbThresholdMax is the largest value -cb-threshold accepts: the threshold is
-// stored as a uint32 by the circuit breaker, so a larger value would wrap.
-// passwordTriesMax is the largest value -password-tries accepts: the proof
-// count is stored as a uint32, so a larger value would wrap.
 const (
 	cbThresholdMax   = 1<<32 - 1
 	passwordTriesMax = 1<<32 - 1
 )
 
-// validateFlags rejects flag values that would silently change the behaviour of
-// the component they configure. The circuit breaker needs a positive threshold
-// (the breaker opens on the first failure when it is 0 because
-// ConsecutiveFailures >= 0 always holds) and a positive timeout (gobreaker
-// replaces a Timeout of zero or less with its 60s default). Validation also
-// rejects an empty CONNECT port list (HTTP-2), negative durations (HTTP-10),
-// and out-of-range password proof limits (BREAKER-15); zero keeps each flag's
-// documented meaning.
+// validateFlags rejects invalid flag values (HTTP-2, HTTP-10, BREAKER-15).
 func validateFlags(c *cliConfig) error {
 	if c.CBThreshold <= 0 || c.CBThreshold > cbThresholdMax {
 		return fmt.Errorf("-cb-threshold must be between 1 and %d, got %d", cbThresholdMax, c.CBThreshold)
@@ -167,10 +149,6 @@ func validateFlags(c *cliConfig) error {
 	return nil
 }
 
-// buildProvider selects and constructs the token provider from the CLI
-// config: gokrb5 password-based auth when -user is set, otherwise the
-// platform-native GSS-API provider. The result is wrapped in the circuit
-// breaker.
 func buildProvider(c *cliConfig) (proxy.TokenProvider, error) {
 	var provider proxy.TokenProvider
 	var err error
@@ -183,7 +161,6 @@ func buildProvider(c *cliConfig) (proxy.TokenProvider, error) {
 			provider = password
 		}
 	} else {
-		// Try platform-native GSS-API (macOS) or error on other platforms
 		provider, err = proxy.NewNativeTokenProvider(c.Proxy, c.SPN)
 	}
 	if err != nil {
@@ -192,10 +169,6 @@ func buildProvider(c *cliConfig) (proxy.TokenProvider, error) {
 	return proxy.NewCircuitBreakerTokenProvider(provider, uint32(c.CBThreshold), c.CBTimeout), nil //nolint:gosec // validateFlags bounds the threshold to uint32
 }
 
-// buildConfig assembles the proxy.Config that Serve runs with from the parsed
-// CLI flags, the token provider, and the generated Via pseudonym. Every
-// failure here is a startup misconfiguration, so it is logged and exits 1
-// exactly as it did when this wiring was inline in main.
 func buildConfig(c *cliConfig, provider proxy.TokenProvider, pseudonym string) proxy.Config {
 	allowList, err := proxy.ParseAllowList(c.AllowedIPs)
 	if err != nil {
@@ -214,7 +187,6 @@ func buildConfig(c *cliConfig, provider proxy.TokenProvider, pseudonym string) p
 		slog.Info("noproxy bypass configured", "patterns", noProxyPatterns, "source", source)
 	}
 
-	// Build the upstream TLS config once at startup (avoids re-reading CA file per connection).
 	upstreamTLSCfg := proxy.UpstreamTLSConfig{
 		Enabled:            c.UpstreamTLS,
 		CAFile:             c.UpstreamCA,

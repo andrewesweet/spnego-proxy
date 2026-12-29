@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Checks Places.tla: the clients above K (TUNNEL-19), and the changes that must break it.
 # Needs TLA2TOOLS (the path of tla2tools.jar, 1.7.4) and Java 11 or later.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -7,7 +6,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 runs=0 good=0
-check() { # name, property to break or -, fault, number of clients, K, Q, W, F
+check() {
 	local name=$1 breaks=$2 fault=$3 got=broken want=holds what
 	runs=$((runs + 1))
 	mkdir "$work/$name"
@@ -36,12 +35,10 @@ check wide safe - 4 1 2 1 1
 check long - - 3 1 1 2 3
 check two - - 4 2 1 1 1
 check wideLong safe - 3 1 2 2 3
-# What must be possible: each check looks for a state that a correct proxy reaches.
 check latePlace NoLatePlace - 2 1 1 2 2
 check silent NoSilent - 2 1 1 2 2
 check third NoThird - 3 1 1 1 1
 check stopDrain NoStopDrain - 2 1 1 1 1
-# Planted faults.
 check atOnce NotEarly atOnce 3 1 1 1 1
 check noLook NotEarly noLook 3 1 1 1 1
 check forever Short forever 3 1 1 1 1

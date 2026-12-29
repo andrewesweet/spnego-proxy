@@ -19,43 +19,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// Contract v2.3.5 library cases. Each case restates the rule it enforces.
-//
-// LIBRARY-3 (FEAT-RULE-52): "For upstream TLS send the DNS proxy host in SNI
-// without a final dot, even with -upstream-tls-insecure. Omit SNI for an IP
-// literal."
-//
-// LIBRARY-5 (FEAT-RULE-54): "For AS and TGS requests respectively use explicit
-// default_tkt_enctypes and default_tgs_enctypes in preference order, restricted
-// to the supported policy. Never substitute a type outside the list."
-//
-// LIBRARY-6 (FEAT-RULE-55): "For an ordinary AS or TGS grant, judge the
-// difference between the new ticket's start time and local time against
-// explicit clockskew. Accept the time within tolerance and reject the reply
-// beyond it. Neither extend a ticket past its end nor adjust the breaker or
-// transport clocks."
-//
-// LIBRARY-8 and HTTP-6 (FEAT-RULE-57): "On the direct route resolve the target.
-// On the upstream route resolve the proxy. Honour hosts entries and the
-// configured search list for short names. Never append a search suffix to an
-// absolute name. After an immediate connection failure try the next available
-// address. While an attempt is pending, start the next attempt for this dial at
-// least 10 ms after the previous start. Once one succeeds, start no more. If
-// both families are available, give the other family a chance even if the
-// first stalls. Lookup and all attempts share one C under TUNNEL-6 and HTTP-6.
-// This applies before TCP connects." HTTP-6 adds: "Before a final answer, other
-// methods use the same status and Proxy-Status as CONNECT for name lookup,
-// routing, connection and TLS failures. On both routes apply LIBRARY-8 to
-// lookup and address fallback within one C."
-//
-// BREAKER-17 (FEAT-RULE-70): "Given an attempt that needs to locate a KDC, the
-// proxy uses the KDCs listed for the realm in krb5.conf if there are any. It
-// needs no SRV query then. With no listed KDC and dns_lookup_kdc = true, it asks
-// for SRV records for _kerberos._tcp.<REALM> and uses the advertised ports...
-// Discovery is part of the attempt. It never runs outside one (BREAKER-6 (a))
-// and ends by that attempt's limit L (BREAKER-3). Finding no KDC counts as a
-// failure just like an unreachable KDC (BREAKER-8)."
-
 const (
 	library235AES128 = int64(17)
 	library235AES256 = int64(18)
@@ -199,9 +162,6 @@ func library235SetDNSOnlyKDC(k *env.KDC) error {
 	})
 }
 
-// ---------------------------------------------------------------------------
-// LIBRARY-3: SNI has no final dot.
-
 type library235SNIObs struct {
 	names    []string
 	status   int
@@ -209,8 +169,6 @@ type library235SNIObs struct {
 	requests int
 }
 
-// judgeTrailingDotSNI checks that every ClientHello carried the DNS proxy host
-// without a final dot and that the TLS upstream served the request.
 func judgeTrailingDotSNI(obs library235SNIObs, host string) error {
 	want := strings.TrimSuffix(host, ".")
 	if want == "" || net.ParseIP(want) != nil {
@@ -233,8 +191,6 @@ func judgeTrailingDotSNI(obs library235SNIObs, host string) error {
 	return nil
 }
 
-// LIBRARY-3: for upstream TLS send the DNS proxy host in SNI without a final
-// dot, even with -upstream-tls-insecure, and omit SNI for an IP literal.
 func library235SNITrailingDot(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -247,8 +203,7 @@ func library235SNITrailingDot(ctx context.Context, cc *CaseContext) error {
 	}
 	name := "localhost"
 	if os.Getenv("LAB_NET") == "private" {
-		// Some hosts resolvers do not match the spelling with a final
-		// dot. Supply our own absolute name in the isolated network.
+		// Some host resolvers do not match a name with a final dot.
 		name = "proxy.lab.test"
 		dns, e := startLibrary235ScriptedDNS(name, 0)
 		if e != nil {
@@ -317,12 +272,6 @@ func library235SNITrailingDot(ctx context.Context, cc *CaseContext) error {
 	return nil
 }
 
-// ---------------------------------------------------------------------------
-// LIBRARY-5: preference order and mixed unsupported type lists.
-
-// judgeOfferedEnctypes requires every observed AS or TGS request to carry the
-// configured supported types in the configured preference order, with no extra
-// or substituted type.
 func judgeOfferedEnctypes(kind string, offers [][]int64, want []int64) error {
 	if len(offers) == 0 {
 		return fmt.Errorf("no %s request observed", kind)
@@ -384,8 +333,6 @@ func library235RunEnctypeCase(ctx context.Context, cc *CaseContext, tkt, tgs str
 		return err
 	}
 	as, tgsOffers := relay.OfferedTypes()
-	// LIBRARY-5 leaves support free. Before condemning a port for a
-	// missing type, establish that it can use that type on its own.
 	if len(wantAS) > 1 {
 		for _, typ := range wantAS {
 			if offeredType(as, typ) && offeredType(tgsOffers, typ) {
@@ -403,8 +350,6 @@ func library235RunEnctypeCase(ctx context.Context, cc *CaseContext, tkt, tgs str
 	return judgeOfferedEnctypes("TGS", tgsOffers, wantTGS)
 }
 
-// LIBRARY-5: use explicit default_tkt_enctypes and default_tgs_enctypes in
-// preference order, restricted to the supported policy.
 func library235EnctypePreference(ctx context.Context, cc *CaseContext) error {
 	return library235RunEnctypeCase(ctx, cc,
 		"aes128-cts-hmac-sha1-96 aes256-cts-hmac-sha1-96",
@@ -413,8 +358,6 @@ func library235EnctypePreference(ctx context.Context, cc *CaseContext) error {
 		[]int64{library235AES256, library235AES128})
 }
 
-// LIBRARY-5: never substitute a type outside the explicit list when that list
-// mixes supported and unsupported names.
 func library235EnctypeMixedUnsupported(ctx context.Context, cc *CaseContext) error {
 	return library235RunEnctypeCase(ctx, cc,
 		"no-such-enctype aes128-cts-hmac-sha1-96 unknown-type aes256-cts-hmac-sha1-96",
@@ -422,9 +365,6 @@ func library235EnctypeMixedUnsupported(ctx context.Context, cc *CaseContext) err
 		[]int64{library235AES128, library235AES256},
 		[]int64{library235AES256, library235AES128})
 }
-
-// ---------------------------------------------------------------------------
-// LIBRARY-6: clockskew neither extends ticket expiry nor moves timers.
 
 type library235ExpiryObs struct {
 	kind           string
@@ -435,9 +375,6 @@ type library235ExpiryObs struct {
 	tgsRequests    int
 }
 
-// judgeExpiredGrant checks that the KDC granted the reply used as evidence,
-// the proxy refused it because its end time was already past, no request went
-// upstream, and an expired AS grant caused no TGS request.
 func judgeExpiredGrant(obs library235ExpiryObs) error {
 	if obs.asGranted == 0 {
 		return notMeasured("%s grant expiry: no AS grant observed", obs.kind)
@@ -460,8 +397,6 @@ func judgeExpiredGrant(obs library235ExpiryObs) error {
 	return nil
 }
 
-// LIBRARY-6: judge the new ticket start time against clockskew, and neither
-// extend a ticket past its end nor accept an expired AS or TGS grant.
 func library235ExpiryRun(obs library235ExpiryObs, m *Message, k *env.KDC) error {
 	if err := judgeExpiredGrant(obs); err != nil {
 		return err
@@ -557,9 +492,6 @@ func library235WithinTolerance(got, want, tolerance time.Duration) bool {
 	return (got - want).Abs() <= tolerance
 }
 
-// judgeSkewBreakerTimer checks that C, measured in real time after an attempt
-// that read a skewed AS grant, opens for C, refuses without KDC traffic, and
-// admits a probe after C plus the undecided tolerance.
 func judgeSkewBreakerTimer(obs library235BreakerTimerObs) error {
 	if obs.firstStatus != 503 {
 		return fmt.Errorf("first refusal: status %d, want 503", obs.firstStatus)
@@ -589,8 +521,6 @@ type library235TransportTimerObs struct {
 	limit     time.Duration
 }
 
-// judgeSkewTransportTimer checks that the transport dial timeout stays C in
-// real time after a grant accepted within clockskew.
 func judgeSkewTransportTimer(obs library235TransportTimerObs) error {
 	if obs.status != 504 {
 		return fmt.Errorf("transport timeout status %d, want 504", obs.status)
@@ -604,8 +534,6 @@ func judgeSkewTransportTimer(obs library235TransportTimerObs) error {
 	return nil
 }
 
-// LIBRARY-6: clockskew neither adjusts the breaker clock nor the transport
-// dial clock; C remains real time after a grant accepted within tolerance.
 func library235ClockskewTimers(ctx context.Context, cc *CaseContext) error {
 	if err := library235SkewBreakerTimer(ctx, cc); err != nil {
 		return fmt.Errorf("breaker timer: %w", err)
@@ -763,9 +691,6 @@ func library235ProxyErrorToken(m *Message) (string, error) {
 	return last.params["error"], nil
 }
 
-// ---------------------------------------------------------------------------
-// LIBRARY-8 and HTTP-6: GET name resolution and address fallback.
-
 type library235GetResult struct {
 	message *Message
 	sent    time.Time
@@ -810,8 +735,6 @@ func judgeGetFallback(obs library235FallbackObs) error {
 	return nil
 }
 
-// LIBRARY-8 and HTTP-6: after an immediate connection failure, try the next
-// available address for a GET on both the direct and upstream routes.
 func library235GetAddressFallback(ctx context.Context, cc *CaseContext) error {
 	const host = "proxy.get.test"
 	loop := net.IPv4(127, 0, 0, 1).String()
@@ -903,9 +826,6 @@ func library235FallbackTrial(ctx context.Context, cc *CaseContext, k *env.KDC, r
 	return judgeGetFallback(obs)
 }
 
-// All matching answers, including retries and both address families,
-// share the delay from the first question. A fast AAAA answer must
-// not let an undelayed A answer bypass the setup (or vice versa).
 type library235ScriptedDNS struct {
 	conn  *net.UDPConn
 	first chan time.Time
@@ -918,6 +838,10 @@ func startLibrary235ScriptedDNS(want string, delay time.Duration) (*library235Sc
 	if err != nil {
 		return nil, notMeasured("start private DNS: %w", err)
 	}
+	return serveLibrary235ScriptedDNS(conn, want, delay), nil
+}
+
+func serveLibrary235ScriptedDNS(conn *net.UDPConn, want string, delay time.Duration) *library235ScriptedDNS {
 	d := &library235ScriptedDNS{conn, make(chan time.Time, 1), make(chan struct{})}
 	go func() {
 		defer close(d.done)
@@ -939,7 +863,7 @@ func startLibrary235ScriptedDNS(want string, delay time.Duration) (*library235Sc
 			}
 		}
 	}()
-	return d, nil
+	return d
 }
 func (d *library235ScriptedDNS) Close() { _ = d.conn.Close(); <-d.done }
 
@@ -967,8 +891,6 @@ func judgeSharedDialBudget(obs library235DialBudgetObs) error {
 		return fmt.Errorf("%s GET: lookup and attempt took %s, want at most C=%s plus 1 s",
 			obs.route, obs.elapsedFromQuery, obs.limit)
 	}
-	// The dial starts between the GET and the query. Use the outer
-	// bound for early expiry and the inner bound for late expiry.
 	if obs.elapsedFromGET < obs.limit-time.Second {
 		return fmt.Errorf("%s GET: connection_timeout after %s, before C=%s",
 			obs.route, obs.elapsedFromGET, obs.limit)
@@ -981,12 +903,10 @@ const (
 	library235DNSDelay  = 2 * time.Second
 )
 
-// LIBRARY-8 and HTTP-6: lookup and all attempts share one C on a direct GET.
 func library235GetDialBudgetDirect(ctx context.Context, cc *CaseContext) error {
 	return library235GetDialBudget(ctx, cc, "direct")
 }
 
-// LIBRARY-8 and HTTP-6: lookup and all attempts share one C on an upstream GET.
 func library235GetDialBudgetUpstream(ctx context.Context, cc *CaseContext) error {
 	return library235GetDialBudget(ctx, cc, "upstream")
 }
@@ -1063,8 +983,6 @@ func library235GetDialBudget(ctx context.Context, cc *CaseContext, route string)
 	return judgeSharedDialBudget(obs)
 }
 
-// no-start-after-success-judge
-
 type library235ReadyObs struct {
 	status         int
 	markerOK       bool
@@ -1072,8 +990,6 @@ type library235ReadyObs struct {
 	observedWindow time.Duration
 }
 
-// Two accepts cannot date the second start. Both must have started
-// after the GET was sent, so two accepts by 10 ms do prove a breach.
 func judgeReadyGET(obs library235ReadyObs) error {
 	if obs.status != 200 || !obs.markerOK {
 		return fmt.Errorf("GET status %d marker %t, want 200 with marker", obs.status, obs.markerOK)
@@ -1090,14 +1006,10 @@ func judgeReadyGET(obs library235ReadyObs) error {
 	return notMeasured("cannot date later attempts from %d accepts", len(obs.accepts))
 }
 
-// LIBRARY-8 and HTTP-6: once one address succeeds, start no more attempts for
-// a direct GET; a late accept by itself is inconclusive.
 func library235GetNoStartDirect(ctx context.Context, cc *CaseContext) error {
 	return library235GetNoStart(ctx, cc, "direct")
 }
 
-// LIBRARY-8 and HTTP-6: once one address succeeds, start no more attempts for
-// an upstream GET; a late accept by itself is inconclusive.
 func library235GetNoStartUpstream(ctx context.Context, cc *CaseContext) error {
 	return library235GetNoStart(ctx, cc, "upstream")
 }
@@ -1203,18 +1115,12 @@ func library235ReadyTrial(ctx context.Context, cc *CaseContext, k *env.KDC, rout
 	return judgeReadyGET(obs)
 }
 
-// ---------------------------------------------------------------------------
-// BREAKER-17: resolver failures count in the breaker.
-
 type library235ResolverStep struct {
 	status     int
 	retryAfter time.Duration
 	forwarded  int
 }
 
-// judgeResolverFailureSequence checks N=2 resolver failures: the first refusal
-// stays within C's closed state (Retry-After 1 s), the second opens C, and the
-// third is refused at once without another upstream forwarding.
 func judgeResolverFailureSequence(steps []library235ResolverStep, cooldown time.Duration) error {
 	if len(steps) != 3 {
 		return fmt.Errorf("want 3 requests, got %d", len(steps))
@@ -1237,8 +1143,6 @@ func judgeResolverFailureSequence(steps []library235ResolverStep, cooldown time.
 	return nil
 }
 
-// BREAKER-17: finding no KDC or failing in the resolver counts as one failure
-// just like an unreachable KDC under BREAKER-8, so N resolver failures open C.
 func library235Breaker17ResolverFailures(ctx context.Context, cc *CaseContext) error {
 	if os.Getenv("LAB_NET") == "private" {
 		dns, err := startLibrary235ScriptedDNS("unused.test", 0)

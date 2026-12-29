@@ -19,7 +19,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// ResponseExpect is the assertion for one HTTP response read from the proxy.
 type ResponseExpect struct {
 	ProbeReuse  bool           `json:"probe_reuse,omitempty"`
 	Status      *int           `json:"status,omitempty"`
@@ -34,7 +33,6 @@ type ResponseExpect struct {
 	Trailers    []HeaderExpect `json:"trailers,omitempty"`
 }
 
-// ClientStep is one step on the client-facing TCP connection.
 type ClientStep struct {
 	Op           string          `json:"op"`
 	Text         string          `json:"text,omitempty"`
@@ -47,7 +45,6 @@ type ClientStep struct {
 	Expect       *ResponseExpect `json:"expect,omitempty"`
 }
 
-// CaseFile is one declarative black-box case in lab/contract/cases/*.json.
 type CaseFile struct {
 	ID          string            `json:"id"`
 	Catalogue   string            `json:"catalogue"`
@@ -106,15 +103,13 @@ func decodeStepBytes(text, b64 string, vars Vars) ([]byte, error) {
 	return []byte(vars.expand(text)), nil
 }
 
-// RunClientSteps executes the declarative client script against proxyAddr.
 func RunClientSteps(ctx context.Context, proxyAddr string, steps []ClientStep, vars Vars, totalTimeout time.Duration) error {
 	if totalTimeout <= 0 {
 		totalTimeout = 12 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
 	defer cancel()
-	// Start before dial. The proxy can accept before DialContext returns,
-	// and a busy client may run late after the handshake.
+	// The proxy can accept before DialContext returns.
 	dialStart := time.Now()
 	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", proxyAddr)
 	if err != nil {
@@ -215,7 +210,7 @@ func runClientStep(conn net.Conn, br *bufio.Reader, st ClientStep, vars Vars, re
 			return nil
 		}
 		if st.Until != "" && st.Text == "" {
-			return nil // reading up to the marker is the whole assertion
+			return nil
 		}
 		want := vars.expand(st.Text)
 		if string(data) != want {
@@ -355,15 +350,10 @@ func masksBase64(s string) bool {
 	return err == nil
 }
 
-// ExecuteDeclarative runs one declarative case with the shared KDC.
 func ExecuteDeclarative(ctx context.Context, c CaseFile, k *env.KDC, bin string, baseEnv map[string]string) error {
-	if c.Catches == "" {
-		// P0 catches are enforced in the catalogue test; keep runtime lenient so
-		// scratch cases during development still run.
-	}
 	timeout := time.Duration(c.TimeoutMS) * time.Millisecond
 	if timeout <= 0 {
-		timeout = 30 * time.Second // the start of the proxy is slow on a busy host
+		timeout = 30 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -426,7 +416,6 @@ func ExecuteDeclarative(ctx context.Context, c CaseFile, k *env.KDC, bin string,
 	upSrv.SetVars(vars)
 
 	clientErr := RunClientSteps(ctx, proxy.Addr, c.Client, vars, timeout)
-	// Give scripted servers a short grace to finish after the client is done.
 	finishGrace := 3 * time.Second
 	upErrs := upSrv.Finish(finishGrace)
 	var tgtErrs []string
@@ -466,7 +455,6 @@ func startOptionalScripted(name string, scripts []ConnScript, vars Vars) (*Scrip
 	return StartScripted(name, scripts, vars)
 }
 
-// WaitPseudonym reads the listening JSON log line from the proxy's stderr.
 func WaitPseudonym(ctx context.Context, p *env.Proxy) (string, error) {
 	deadline := time.Now().Add(4 * time.Second)
 	for {
@@ -511,7 +499,6 @@ func tailLines(s string, n int) string {
 	return strings.Join(lines, "\n")
 }
 
-// JSONLogs parses JSON log lines from stderr.
 func JSONLogs(stderr []byte) []map[string]any {
 	var out []map[string]any
 	for _, line := range strings.Split(string(stderr), "\n") {

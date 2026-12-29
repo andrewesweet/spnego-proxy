@@ -54,8 +54,10 @@ If one fails, the thread reports what is missing, and the user decides.
 
 ## What will be compared
 
-The C of the port is counted in lines and named in the report, as for Blood's Kerberos layer. The rule for it: C may wrap a
-system or library call, and may not hold protocol logic. Otherwise the race would measure C.
+The rule for all ports holds here too: [own code in the own language](optimise.md#own-code-in-the-own-language). Goose has
+no sockets in its standard library, so the go/no-go test lists each C function that the port cannot do without, and the
+operator decides on that list. C may wrap a system or library call, and may not hold protocol logic. The report gives its
+lines.
 
 ## Races with four languages (proposal)
 

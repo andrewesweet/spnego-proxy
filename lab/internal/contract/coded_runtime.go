@@ -21,7 +21,6 @@ func directTunnel(ctx context.Context, cc *CaseContext, k *env.KDC, targetAddr s
 		flags = append(flags, "-idle-timeout", idle)
 	}
 	flags = append(flags, extra...)
-	// Upstream address is unused on the direct path.
 	p, err := cc.startProxy(ctx, k, "127.0.0.1:1", nil, flags...)
 	if err != nil {
 		return nil, nil, nil, err
@@ -99,7 +98,6 @@ func runTunnelIdleTimeout(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer k.Stop()
-	// Target: simple discard/echo server.
 	targetAddr, stopTarget, err := startRawTarget(func(c net.Conn) {
 		buf := make([]byte, 4096)
 		for {
@@ -117,7 +115,6 @@ func runTunnelIdleTimeout(ctx context.Context, cc *CaseContext) error {
 	}
 	defer stopTarget()
 
-	// 1. Idle tunnel closes within generous bound: T + F + 1 s.
 	p, conn, br, err := directTunnel(ctx, cc, k, targetAddr, "200ms")
 	if err != nil {
 		return err
@@ -143,10 +140,6 @@ func runTunnelIdleTimeout(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("idle tunnel closed after only %s, before idle-timeout 200ms", elapsed)
 	}
 
-	// Parts 2 to 4 last 1.6 s to 2 s and pause for at most 200 ms, so a busy
-	// machine must stall for 800 ms before the 1 s limit closes the tunnel.
-
-	// 2. Periodic progress keeps tunnel open past the timeout.
 	p, conn, br, err = directTunnel(ctx, cc, k, targetAddr, "1s")
 	if err != nil {
 		return err
@@ -175,7 +168,6 @@ func runTunnelIdleTimeout(ctx context.Context, cc *CaseContext) error {
 	_ = conn.Close()
 	_ = p.Stop()
 
-	// 3. One-way upload lasting longer than the timeout completes intact.
 	const chunks = 20
 	const chunk = "UPLOAD-CHUNK-0123456789"
 	gotUpload := make(chan []byte, 1)
@@ -218,7 +210,6 @@ func runTunnelIdleTimeout(ctx context.Context, cc *CaseContext) error {
 	_ = conn.Close()
 	_ = p.Stop()
 
-	// 4. One-way slow download lasting longer than timeout arrives intact.
 	const downChunks = 20
 	downPayload := strings.Repeat("DOWNLOAD-CHUNK-0123", downChunks)
 	target3, stopTarget3, err := startRawTarget(func(c net.Conn) {
@@ -235,8 +226,7 @@ func runTunnelIdleTimeout(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return err
 	}
-	// Read while the target slowly writes; TCP buffers feedback into transport
-	// progress, so the whole payload must arrive after > timeout.
+	// TCP buffering reports slow writes as progress, so the payload can arrive over more than the idle timeout.
 	_ = conn.SetReadDeadline(time.Now().Add(8 * time.Second))
 	data, err := io.ReadAll(br)
 	_ = conn.Close()
@@ -248,7 +238,6 @@ func runTunnelIdleTimeout(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("slow download: got %d bytes, want %d", len(data), len(downPayload))
 	}
 
-	// 5. -idle-timeout 0 disables idle closure.
 	p, conn, br, err = directTunnel(ctx, cc, k, targetAddr, "0")
 	if err != nil {
 		return err
@@ -265,21 +254,18 @@ func runTunnelIdleTimeout(ctx context.Context, cc *CaseContext) error {
 		return errors.New("timeout=0 read returned no data and no error")
 	}
 	if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
-		return nil // still open after 600ms, good
+		return nil
 	}
 	return fmt.Errorf("timeout=0 tunnel closed: %v", rerr)
 }
 
-// runTunnelStalledReader checks that a side that stops reading ends the tunnel
-// even while it keeps sending a byte now and then. The target stalls first,
-// then the client.
 func runTunnelStalledReader(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
-	const limit = 10 * time.Second // with -idle-timeout 1s
+	const limit = 10 * time.Second
 	trickle := func(c net.Conn) {
 		for {
 			if _, err := io.WriteString(c, "a"); err != nil {
@@ -435,8 +421,6 @@ func runMaxConns(ctx context.Context, cc *CaseContext) error {
 	if _, err := io.WriteString(third, req); err != nil {
 		return err
 	}
-	// While 2 slots are full, the third connection must not be served, and the
-	// accept loop blocks: a waiting client costs no CPU time.
 	before, err := p.Usage()
 	if err != nil {
 		return err
@@ -460,7 +444,6 @@ func runMaxConns(ctx context.Context, cc *CaseContext) error {
 	if used := after.CPU - before.CPU; used > 100*time.Millisecond {
 		return fmt.Errorf("max-conns=2: the proxy used %v of CPU time in 1 s while a client waited for a slot, want it to block", used)
 	}
-	// Release one slot; the third must then be served.
 	_ = idle1.Close()
 	_ = third.SetReadDeadline(time.Now().Add(5 * time.Second))
 	br := bufio.NewReader(io.MultiReader(strings.NewReader(""), third))
@@ -499,7 +482,6 @@ func runShutdownIdle(ctx context.Context, cc *CaseContext) error {
 	if err := p.Signal(syscall.SIGTERM); err != nil {
 		return err
 	}
-	// New connection must fail once listening socket closes.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		conn, derr := net.DialTimeout("tcp", p.Addr, 150*time.Millisecond)
@@ -512,7 +494,6 @@ func runShutdownIdle(ctx context.Context, cc *CaseContext) error {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	// Idle connection closes promptly.
 	_ = idle.SetReadDeadline(time.Now().Add(3 * time.Second))
 	buf := make([]byte, 1)
 	n, rerr := idle.Read(buf)
@@ -547,7 +528,6 @@ func runShutdownBusy(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer k.Stop()
-	// Raw origin that holds the response until released.
 	gotReq := make(chan struct{})
 	release := make(chan struct{})
 	originAddr, stopOrigin, err := startRawTarget(func(c net.Conn) {
@@ -597,8 +577,6 @@ func runShutdownBusy(ctx context.Context, cc *CaseContext) error {
 	if resp.StatusCode != 200 || string(resp.Body) != "done" {
 		return fmt.Errorf("busy response: want 200 done, got %d %q", resp.StatusCode, string(resp.Body))
 	}
-	// After the response, the proxy must close the connection (no further
-	// request served) and exit 0.
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	one := make([]byte, 1)
 	n, rerr := br.Read(one)

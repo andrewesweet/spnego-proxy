@@ -140,7 +140,8 @@ func TestB235FIFOTimeoutJudge(t *testing.T) {
 }
 
 func TestPipeReaderTurnover(t *testing.T) {
-	w := b235CyclingWriter{ambiguous: true}
+	w := b235CyclingWriter{ambiguous: true, stop: make(chan struct{}), done: make(chan struct{})}
+	close(w.done)
 	if w.verdict(nil) != nil || !isNotMeasured(w.verdict(judgeB235FIFOLogin(b235FIFOLoginObservation{}))) {
 		t.Fatal("uncertain reader turnover must not condemn the port")
 	}

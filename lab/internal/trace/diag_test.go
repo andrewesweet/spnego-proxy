@@ -11,8 +11,6 @@ import (
 	"unsafe"
 )
 
-// diagSample puts TCP_INFO in an inet_diag_msg whose header was sampled
-// earlier, while the socket was established and both queues had data.
 func diagSample(t *testing.T, tcp []byte) sock {
 	t.Helper()
 	ne := binary.NativeEndian
@@ -98,8 +96,6 @@ func TestDiagDisconnect(t *testing.T) {
 	if s := diagSample(t, tcp); tcp[0] != 7 || s.state != 7 || s.counters || s.written != 0 || s.received != 0 || s.rx != 0 || s.tx != 0 {
 		t.Fatalf("disconnected socket: %+v", s)
 	}
-	// The other endpoint received a reset. It did not disconnect locally,
-	// so the lab can still measure what reached it for TUNNEL-15.
 	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, syscall.ECONNRESET) {
 		t.Fatalf("want reset, got %v", err)
 	}
@@ -109,8 +105,6 @@ func TestDiagDisconnect(t *testing.T) {
 }
 
 func TestDiagDisconnectDuringInfo(t *testing.T) {
-	// A live socket can have queued its first write without transmitting
-	// any payload. The handshake segments still count.
 	ne := binary.NativeEndian
 	tcp := make([]byte, 216)
 	tcp[0] = 1
@@ -120,13 +114,10 @@ func TestDiagDisconnectDuringInfo(t *testing.T) {
 	if s := diagSample(t, tcp); !s.counters || s.written != 74242 || s.rx != 13 || s.tx != 21 {
 		t.Fatalf("live first write: %+v", s)
 	}
-	// Linux can sample even tcpi_state before it locks the socket for
-	// the counters. A disconnect in between clears both segment counts.
 	clear(tcp[136:144])
 	if s := diagSample(t, tcp); s.counters || s.written != 0 || s.rx != 0 || s.tx != 0 {
 		t.Fatalf("disconnect during tcp_get_info: %+v", s)
 	}
-	// CLOSE alone rules out using the counters, even if some remain.
 	tcp[0] = 7
 	ne.PutUint64(tcp[128:], 872)
 	ne.PutUint64(tcp[200:], 3723)

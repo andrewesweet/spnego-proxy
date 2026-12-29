@@ -7,8 +7,8 @@ import (
 	"unsafe"
 )
 
-// socketRead and socketWrite call the kernel for a socket that never blocks,
-// without telling Go's scheduler. p is not empty.
+// Go's scheduler wakes a thread for a system call that it knows of. The socket never blocks, so
+// the scheduler need not know.
 func socketRead(fd uintptr, p []byte) (int, syscall.Errno) {
 	return socketCall(syscall.SYS_READ, fd, p)
 }

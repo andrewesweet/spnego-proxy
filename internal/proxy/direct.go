@@ -8,10 +8,6 @@ import (
 	"time"
 )
 
-// stripIPv6Brackets removes one surrounding "[]" pair from a bare bracketed
-// IPv6 literal that has no port (e.g. "[::1]" -> "::1"). It is a no-op for any
-// other input. Used on host-canonicalisation paths where net.SplitHostPort has
-// already failed (no port present).
 func stripIPv6Brackets(host string) string {
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 		return host[1 : len(host)-1]
@@ -19,11 +15,6 @@ func stripIPv6Brackets(host string) string {
 	return host
 }
 
-// sameHost reports whether two HTTP Host values refer to the same
-// target. It canonicalises by lower-casing and applying defaultPort when a
-// host has no explicit port. Bracketed IPv6 addresses without a port (e.g.
-// "[::1]") are normalised to "[::1]:<defaultPort>" so they match the same
-// IPv6 address written with an explicit port.
 func sameHost(a, b, defaultPort string) bool {
 	canon := func(h string) string {
 		h = strings.ToLower(strings.TrimSpace(h))
@@ -31,7 +22,6 @@ func sameHost(a, b, defaultPort string) bool {
 		if err != nil {
 			host = h
 			port = defaultPort
-			// Strip brackets so net.JoinHostPort below re-adds them once.
 			host = stripIPv6Brackets(host)
 		}
 		return net.JoinHostPort(host, port)
@@ -39,9 +29,6 @@ func sameHost(a, b, defaultPort string) bool {
 	return canon(a) == canon(b)
 }
 
-// dialDirect dials a target host directly, on port 80 when the host has no
-// explicit port. Used by both noproxy bypass paths; a CONNECT target always
-// has a port (validateRequest).
 func dialDirect(host string, timeout time.Duration) (net.Conn, string, error) {
 	target := host
 	if _, _, err := net.SplitHostPort(target); err != nil {
@@ -52,8 +39,6 @@ func dialDirect(host string, timeout time.Duration) (net.Conn, string, error) {
 	return conn, target, err
 }
 
-// handleDialError logs and responds to a failed dial attempt. An empty path
-// identifies an upstream dial; direct dials use "HTTP" or "CONNECT".
 func (s *ClientSession) handleDialError(req *http.Request, err error, target, path string) {
 	s.reportDialError(req, err, target, path, dialError(err, target))
 }
@@ -74,10 +59,6 @@ func (s *ClientSession) reportDialError(req *http.Request, err error, target, pa
 	s.reject(req, pe)
 }
 
-// logDirectError logs a failure on a direct (noproxy) connection: at Debug
-// level for an expected connection close, at Error level otherwise. what
-// names the failed step; the logged message is what + " closed" or
-// what + " failed".
 func (s *ClientSession) logDirectError(what string, err error, target string) {
 	if isExpectedCloseError(err) {
 		slog.Debug(what+" closed", "error", err, "target", target, "client_addr", s.clientAddr)
@@ -86,19 +67,7 @@ func (s *ClientSession) logDirectError(what string, err error, target string) {
 	slog.Error(what+" failed", "error", err, "target", target, "client_addr", s.clientAddr)
 }
 
-// forwardDirect forwards an HTTP request directly to the target host,
-// bypassing the upstream proxy. Used for noproxy bypass of non-CONNECT
-// requests. The request is converted from absolute-URI (proxy form) to
-// origin form.
-//
-// The function runs a keep-alive loop bound to the original target host:
-// subsequent pipelined requests are re-parsed and validated on the same
-// direct TCP connection. That connection is only ever used for the host it
-// was dialled for, so a request for any other host ends the loop and is
-// returned to the caller for routing again (D6) rather than being sent on
-// this connection. That keeps a smuggled request from reaching a host it was
-// not authorised for while letting one client connection carry requests for
-// many hosts.
+// forwardDirect forwards a request directly, keeping the connection bound to one host (D6).
 func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
 	conn, target, err := dialDirect(req.Host, s.cfg.DialTimeout)
 	if err != nil {
@@ -130,16 +99,7 @@ func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
 	}
 }
 
-// nextDirectRequest reads the next pipelined request on an established direct
-// connection. It returns nil when the keep-alive loop must stop: the client
-// stopped sending or validation rejected the request. A CONNECT is always
-// returned to the caller for fresh routing. Any
-// client-facing error response has already been written in those cases.
-//
-// A request for a host other than the one this connection is bound to is
-// returned with reroute set: the caller closes this connection and routes the
-// request again, so the binding is never widened. The same happens when the
-// connection is closed or not silent (checkReusable).
+// nextDirectRequest returns a request for another host with reroute set (D6).
 func (s *ClientSession) nextDirectRequest(conn net.Conn, upstreamReader *headReader, boundHost, target string, iter int) (req *http.Request, reroute bool) {
 	s.interim = false
 	req = s.readNextRequest(iter, nil)
@@ -170,11 +130,6 @@ func (s *ClientSession) nextDirectRequest(conn net.Conn, upstreamReader *headRea
 	return req, false
 }
 
-// relayDirect writes one request to the direct target connection in origin
-// form and relays the response back to the client with Via injected. It
-// reports whether both connections may be reused for a further request;
-// false means the connection must be closed, either because of an error or
-// because a side signalled close.
 func (s *ClientSession) relayDirect(req *http.Request, targetConn *responseConn, upstreamReader *headReader, target string, iter int) bool {
 	slog.Debug("noproxy HTTP response forwarding start", "target", target, "client_addr", s.clientAddr, "iter", iter)
 	resp, up, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, targetConn, req, func() error {

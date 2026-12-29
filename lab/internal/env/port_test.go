@@ -20,7 +20,6 @@ func TestFreePortIsClaimed(t *testing.T) {
 	}
 }
 
-// A long referee or mutant run starts thousands of short-lived servers.
 func TestStoppedServersReleasePorts(t *testing.T) {
 	k := startKDC(t)
 	p, _ := startProxyFor(t, k, Limits{Workers: 1}, nil)

@@ -8,8 +8,6 @@ import (
 	"time"
 )
 
-// A proxy that gets "$WORKERS" itself may refuse to start, and the lab must
-// say so at once instead of calling it slow.
 func TestTimeStartupExpandsTheEnvironmentAndNoticesAnExit(t *testing.T) {
 	dir := t.TempDir()
 	seen := filepath.Join(dir, "seen")

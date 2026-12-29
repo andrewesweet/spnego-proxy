@@ -279,7 +279,6 @@ func runM3UDP(ctx context.Context, cc *CaseContext) error {
 	if _, err := WaitPseudonym(ctx, p); err != nil {
 		return err
 	}
-	// No UDP socket may be bound on the proxy's TCP address.
 	pc, err := net.ListenPacket("udp", p.Addr)
 	if err != nil {
 		return fmt.Errorf("UDP socket is bound on proxy address %s: %w", p.Addr, err)
@@ -304,7 +303,6 @@ func runM3UDP(ctx context.Context, cc *CaseContext) error {
 		return errors.New("UDP read returned no data and no error")
 	}
 	if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
-		// No UDP socket replied: expected.
 	} else if !strings.Contains(strings.ToLower(rerr.Error()), "refused") {
 		return fmt.Errorf("UDP probe failed unexpectedly: %v", rerr)
 	}
@@ -335,7 +333,6 @@ func runLimits2(ctx context.Context, cc *CaseContext) error {
 	}
 	defer p.Stop()
 
-	// Use the same window as for a partial subsequent head.
 	start := time.Now()
 	conn, err := net.DialTimeout("tcp", p.Addr, 5*time.Second)
 	if err != nil {
@@ -364,8 +361,6 @@ func runLimits2(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("partial headers: %w", err)
 	}
 
-	// Streaming body longer than the header read timeout, and observable before
-	// the full body is sent.
 	firstChunk := make(chan struct{})
 	var firstOnce sync.Once
 	upstreamErr := make(chan error, 1)
@@ -433,7 +428,7 @@ func runLimits2(ctx context.Context, cc *CaseContext) error {
 	case <-time.After(2 * time.Second):
 		streamed = false
 	}
-	time.Sleep(60 * time.Millisecond) // exceed header timeout while body is still open
+	time.Sleep(60 * time.Millisecond)
 	if _, err := io.WriteString(conn, strings.Repeat("B", 3*1024)); err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("send rest of body: %w", err)
@@ -458,7 +453,6 @@ func runLimits2(ctx context.Context, cc *CaseContext) error {
 		return errors.New("raw upstream did not finish")
 	}
 
-	// No 64 KiB header-line cap: a 128 KiB header line is forwarded intact.
 	p3, err := cc.startProxy(ctx, k, up.Addr, nil)
 	if err != nil {
 		return err
@@ -585,7 +579,6 @@ func runLog1(ctx context.Context, cc *CaseContext) error {
 		}
 	}
 
-	// -debug lowers level to DEBUG.
 	p2, err := startCapturedProxy(ctx, cc, k, up.Addr, nil, "-debug")
 	if err != nil {
 		return err
@@ -619,7 +612,6 @@ debugSeen:
 		return err
 	}
 
-	// stdout is reserved for -version.
 	code, out, errText, err := runBinary(ctx, cc.Bin, nil, "-version")
 	if err != nil {
 		return err
@@ -667,7 +659,6 @@ func runLog2(ctx context.Context, cc *CaseContext) error {
 		return e, nil
 	}
 
-	// Defaults: max_conns 512 present, no noproxy log.
 	cp, err := startCapturedProxy(ctx, cc, k, up.Addr, nil)
 	if err != nil {
 		return err
@@ -688,7 +679,6 @@ func runLog2(ctx context.Context, cc *CaseContext) error {
 	}
 	cp.stop()
 
-	// Flag noproxy, max_conns 10, insecure TLS warning.
 	cp2, err := startCapturedProxy(ctx, cc, k, up.Addr, map[string]string{"NO_PROXY": "env.example"},
 		"-noproxy", "flag.example", "-max-conns", "10", "-upstream-tls-insecure")
 	if err != nil {
@@ -725,7 +715,6 @@ func runLog2(ctx context.Context, cc *CaseContext) error {
 	}
 	cp2.stop()
 
-	// -max-conns 0 omits max_conns.
 	cp3, err := startCapturedProxy(ctx, cc, k, up.Addr, nil, "-max-conns", "0")
 	if err != nil {
 		return err
@@ -741,7 +730,6 @@ func runLog2(ctx context.Context, cc *CaseContext) error {
 	}
 	cp3.stop()
 
-	// NO_PROXY env only: source env.
 	cp4, err := startCapturedProxy(ctx, cc, k, up.Addr, map[string]string{"NO_PROXY": "env.example"})
 	if err != nil {
 		return err
@@ -829,7 +817,6 @@ func runLog4(ctx context.Context, cc *CaseContext) error {
 		return string(p.Stderr())
 	}
 
-	// Invalid upstream Content-Length.
 	stderr := upstreamReply("invalid-cl",
 		"HTTP/1.1 200 OK\r\nContent-Length: not-a-number\r\n\r\n",
 		testGET, 502)
@@ -844,13 +831,10 @@ func runLog4(ctx context.Context, cc *CaseContext) error {
 		}
 	}
 
-	// Malformed upstream header byte.
 	stderr = upstreamReply("malformed-header",
 		"HTTP/1.1 200 OK\r\nX-Evil: foo\x07bar\r\nContent-Length: 0\r\n\r\n",
 		testGET, 502)
 	if stderr != "" {
-		// Which parser stage rejects the octet is not judged (STD-E6), so
-		// either stage's event will do.
 		msg, level := "malformed upstream response header", "ERROR"
 		if strings.Contains(stderr, "unparseable upstream response") {
 			msg, level = "unparseable upstream response", "WARN"
@@ -859,7 +843,6 @@ func runLog4(ctx context.Context, cc *CaseContext) error {
 			"error", "error_type", "client_addr", "upstream_addr")
 	}
 
-	// Unparseable upstream HTTP.
 	stderr = upstreamReply("unparseable",
 		"NOT HTTP\r\n\r\n", testGET, 502)
 	if stderr != "" {
@@ -873,8 +856,6 @@ func runLog4(ctx context.Context, cc *CaseContext) error {
 		}
 	}
 
-	// Only a response can have its framing conflict resolved. HTTP-3
-	// rejects the request before forwarding and promises no log for it.
 	stderr = upstreamReply("te-cl-response",
 		"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
 		testGET, 200)
@@ -883,7 +864,6 @@ func runLog4(ctx context.Context, cc *CaseContext) error {
 			"direction", "action", "transfer_encoding", "content_length")
 	}
 
-	// Tunnel idle timeout logs Debug with from/to.
 	targetAddr, stopTarget, err := startRawTarget(func(c net.Conn) {
 		buf := make([]byte, 64)
 		for {
@@ -973,7 +953,6 @@ func runLog5(ctx context.Context, cc *CaseContext) error {
 			len(events), logMessages(p.Stderr()))
 	}
 	want := [][2]string{{"closed", "open"}, {"open", "half-open"}, {"half-open", "closed"}}
-	// There may be extra events from the probe path; match the required ordered prefix.
 	for i, w := range want {
 		e := events[i]
 		if e["level"] != "WARN" {
@@ -1001,7 +980,6 @@ func runLog7(ctx context.Context, cc *CaseContext) error {
 	}
 	defer up.Close()
 
-	// Timely drain.
 	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-drain-timeout", "3s")
 	if err != nil {
 		return err
@@ -1010,8 +988,6 @@ func runLog7(ctx context.Context, cc *CaseContext) error {
 		_ = p.Stop()
 		return err
 	}
-	// The proxies write their first line before they handle signals, and serve
-	// after that. So an answer shows that the signal starts the drain.
 	if _, err := sendRequestAndRead(p.Addr, testGET); err != nil {
 		_ = p.Stop()
 		return fmt.Errorf("a request before the signal: %w", err)
@@ -1054,7 +1030,6 @@ func runLog7(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("timely shutdown logs wrong: shutdown=%d drained=%d; logs: %s", shutdownIdx, drainedIdx, logMessages([]byte(logs)))
 	}
 
-	// Drain timeout with a held in-flight response.
 	gotReq := make(chan struct{})
 	stopOrigin := make(chan struct{})
 	originAddr, stopRaw, err := startRawTarget(func(c net.Conn) {
@@ -1201,9 +1176,6 @@ func runAcceptBackoff(ctx context.Context, cc *CaseContext, checkResetAndCancel 
 	if len(entries) < 10 {
 		return fmt.Errorf("accept error logs: want at least 10, got %d; logs: %s", len(entries), logMessages(cp.stderr.Bytes()))
 	}
-	// A descriptor that start-up still held can come free after the first errors.
-	// Then one more accept succeeds, and the delay rightly starts again. That may
-	// happen once; after it the whole sequence has to follow.
 	for i := 1; i < 4; i++ {
 		if got, ok := parseRetryDuration(entries[i]["retry_in"]); ok && got == wantDelays[0] {
 			if entries = waitEntries(10+i, 8*time.Second); len(entries) < 10+i {
@@ -1228,8 +1200,6 @@ func runAcceptBackoff(ctx context.Context, cc *CaseContext, checkResetAndCancel 
 	}
 
 	if !checkResetAndCancel {
-		// FEAT-LOG-8 also asserts shutdown interrupts the wait; do it here while
-		// the loop is in a 1s backoff wait.
 		t0 := time.Now()
 		if err := cp.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 			return err
@@ -1248,8 +1218,6 @@ func runAcceptBackoff(ctx context.Context, cc *CaseContext, checkResetAndCancel 
 		return nil
 	}
 
-	// Reset after a successful accept: close the first batch, wait out the
-	// current backoff, then refill and expect the next error delay to be 5ms.
 	beforeReset := len(logEntriesMatching(cp.stderr.Bytes(), "accept error"))
 	closeClients()
 	time.Sleep(1300 * time.Millisecond)
@@ -1265,10 +1233,7 @@ func runAcceptBackoff(ctx context.Context, cc *CaseContext, checkResetAndCancel 
 			resetEntry = cur[beforeBatch]
 			break
 		}
-		// An old pending error can appear immediately after close; if it logs
-		// before the batch, keep waiting for the first error after a success.
 		if len(cur) > beforeReset && resetEntry == nil {
-			// not yet
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -1281,7 +1246,6 @@ func runAcceptBackoff(ctx context.Context, cc *CaseContext, checkResetAndCancel 
 			resetEntry["retry_in"], logMessages(cp.stderr.Bytes()))
 	}
 
-	// Wait until the refilled batch reaches a 1s wait, then cancel during it.
 	deadline = time.Now().Add(6 * time.Second)
 	var oneSecondAt time.Time
 	for time.Now().Before(deadline) {

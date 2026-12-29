@@ -17,7 +17,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// BuildOptions controls the build-time benchmark.
 type BuildOptions struct {
 	Contestants []env.Contestant
 	Reps        int
@@ -25,22 +24,20 @@ type BuildOptions struct {
 	Progress    func(string)
 }
 
-// BuildRow is one timed build.
 type BuildRow struct {
 	Contestant      string  `json:"contestant"`
 	Profile         string  `json:"profile"`
-	Phase           string  `json:"phase"` // clean, noop, oneline
+	Phase           string  `json:"phase"`
 	Rep             int     `json:"rep"`
 	Seconds         float64 `json:"seconds"`
 	PeakMemoryBytes int64   `json:"peak_memory_bytes"`
 	BinaryBytes     int64   `json:"binary_bytes"`
 	CacheState      string  `json:"cache_state"`
-	GeneratorOutput string  `json:"binary_example"` // e.g. output path suffix only
+	GeneratorOutput string  `json:"binary_example"`
 }
 
 var buildUnitSeq atomic.Uint64
 
-// copySources copies what git would commit, so that no build output comes along.
 func copySources(ctx context.Context, src, dst string) error {
 	cmd := exec.CommandContext(ctx, "git", "-C", src, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
 	out, err := cmd.Output()
@@ -50,11 +47,11 @@ func copySources(ctx context.Context, src, dst string) error {
 	for rel := range strings.SplitSeq(strings.TrimRight(string(out), "\x00"), "\x00") {
 		switch top, _, _ := strings.Cut(rel, "/"); top {
 		case "lab", "spikes", "ports", "docs":
-			continue // beside the Go proxy, not part of it
+			continue
 		}
 		data, err := os.ReadFile(filepath.Join(src, rel))
 		if errors.Is(err, os.ErrNotExist) {
-			continue // deleted but not yet committed
+			continue
 		}
 		if err != nil {
 			return err
@@ -118,7 +115,7 @@ exit $st`
 	for k, v := range extraEnv {
 		envMap[k] = v
 	}
-	envList := filteredEnv(os.Environ())
+	envList := withoutBuildCaches(os.Environ())
 	for k, v := range envMap {
 		envList = append(envList, k+"="+v)
 	}
@@ -150,14 +147,15 @@ exit $st`
 	return seconds, peakBytes, binBytes, nil
 }
 
-func filteredEnv(env []string) []string {
+func withoutBuildCaches(env []string) []string {
 	out := env[:0:0]
 	for _, kv := range env {
 		name, _, _ := strings.Cut(kv, "=")
 		switch name {
 		case "OUT", "GOCACHE", "GOPROXY", "LAB_BUILD_DIR", "LAB_BUILD_CMD", "LAB_TIME_FILE", "LAB_PEAK_FILE",
-			"RUSTC_WRAPPER", "CARGO_TARGET_DIR", "BLOOD_CACHE_DIR", "BLOOD_OBJ_CACHE", "BLOOD_PKG_CACHE", "BLOOD_DB":
-			continue // a shared cache would make a clean build warm
+			"RUSTC_WRAPPER", "CARGO_TARGET_DIR", "BLOOD_CACHE_DIR", "BLOOD_OBJ_CACHE", "BLOOD_PKG_CACHE", "BLOOD_DB",
+			"GOOSE_HOME":
+			continue
 		}
 		out = append(out, kv)
 	}
@@ -169,6 +167,7 @@ func buildCacheEnv(cacheRoot string) (map[string]string, error) {
 		"GOCACHE":          filepath.Join(cacheRoot, "go"),
 		"CARGO_TARGET_DIR": filepath.Join(cacheRoot, "cargo"),
 		"BLOOD_CACHE_DIR":  filepath.Join(cacheRoot, "blood"),
+		"GOOSE_HOME":       filepath.Join(cacheRoot, "goose"),
 	}
 	for _, d := range dirs {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -254,7 +253,6 @@ func buildOnce(ctx context.Context, root string, c env.Contestant, profile strin
 	return rows, nil
 }
 
-// Build measures build time, cgroup peak memory and binary size for every profile of each contestant on scratch copies.
 func Build(ctx context.Context, opts BuildOptions) ([]BuildRow, error) {
 	if opts.Reps <= 0 {
 		opts.Reps = 5
@@ -277,7 +275,7 @@ func Build(ctx context.Context, opts BuildOptions) ([]BuildRow, error) {
 	}
 	var all []BuildRow
 	for rep := range opts.Reps {
-		for i := range opts.Contestants { // a different one goes first each time
+		for i := range opts.Contestants {
 			c := opts.Contestants[(rep+i)%len(opts.Contestants)]
 			for _, profile := range sortProfiles(c.Build) {
 				rows, err := buildOnce(ctx, root, c, profile, rep)
@@ -301,7 +299,6 @@ func sortProfiles(m map[string]string) []string {
 		out = append(out, k)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		// dev before release, then alphabetical.
 		if out[i] == "dev" {
 			return true
 		}

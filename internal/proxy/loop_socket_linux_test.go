@@ -17,14 +17,12 @@ func openDescriptors(t *testing.T) int {
 	return len(entries)
 }
 
-// TestLoopKeepsOneDescriptorForEachSocket checks that the loop's copies replace
-// the originals, and that a tunnel the loop cannot take leaves no copy behind.
 func TestLoopKeepsOneDescriptorForEachSocket(t *testing.T) {
 	const tunnels = 20
-	openLoopTunnels(t, 1, time.Minute, nil) // starts the loops
+	openLoopTunnels(t, 1, time.Minute, nil)
 	before := openDescriptors(t)
 	clients, servers, done := openLoopTunnels(t, tunnels, time.Minute, nil)
-	if got := openDescriptors(t) - before; got != 4*tunnels { // with the outer ends
+	if got := openDescriptors(t) - before; got != 4*tunnels {
 		t.Errorf("%d tunnels hold %d descriptors, want %d", tunnels, got, 4*tunnels)
 	}
 	for i := range clients {

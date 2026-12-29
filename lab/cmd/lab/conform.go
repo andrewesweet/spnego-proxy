@@ -1,7 +1,3 @@
-// Command lab is the experiment runner for the spnego-proxy port comparison.
-//
-// This file implements the "conform" subcommand, which is the black-box
-// conformance judge shared by the Go, Rust and Blood contestants.
 package main
 
 import (
@@ -94,7 +90,6 @@ func runConform(args []string) int {
 		defer unlock()
 	}
 
-	// The limit covers the run, not the wait for the lock.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 

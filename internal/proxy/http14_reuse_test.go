@@ -13,8 +13,6 @@ import (
 	"time"
 )
 
-// Every case pipelines a GET. Reading it back detects stray bytes after a
-// HEAD error as well as an accidental close. On refusal we require EOF instead.
 func pipelineAfter(t *testing.T, origin string, direct bool, method, fieldsAndBody string) *bufio.Reader {
 	t.Helper()
 	cfg := defaultTestConfig(origin, &stubTokenProvider{token: "test-token"})

@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"io"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -192,5 +193,35 @@ func TestTunnelDisabledTimeoutPreservesOptimizedCopy(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type writeDuringWrite struct {
+	net.Conn
+	during func()
+	sent   []string
+}
+
+func (c *writeDuringWrite) SetWriteDeadline(time.Time) error { return nil }
+
+func (c *writeDuringWrite) Write(p []byte) (int, error) {
+	if during := c.during; during != nil {
+		c.during = nil
+		during()
+	}
+	c.sent = append(c.sent, string(p))
+	return len(p), nil
+}
+
+func TestKeptBytesGoOutInTheirOrder(t *testing.T) {
+	below := &writeDuringWrite{}
+	c := &tunnelConn{Conn: below, kept: []byte("first")}
+	c.keepRecords()
+	below.during = func() { _, _ = c.Write([]byte("second")) }
+	if err := c.sendKept(); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(below.sent, " "); got != "first second" {
+		t.Errorf("sent %q", got)
 	}
 }

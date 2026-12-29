@@ -12,7 +12,7 @@ func TestBuildCacheStartsEmptyAndIsPerBuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"GOCACHE", "CARGO_TARGET_DIR", "BLOOD_CACHE_DIR"} {
+	for _, key := range []string{"GOCACHE", "CARGO_TARGET_DIR", "BLOOD_CACHE_DIR", "GOOSE_HOME"} {
 		dir := cacheEnv[key]
 		entries, err := os.ReadDir(dir)
 		if err != nil {

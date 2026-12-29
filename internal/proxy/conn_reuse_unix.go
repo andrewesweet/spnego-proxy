@@ -9,8 +9,6 @@ import (
 	"time"
 )
 
-// checkSocketSilent looks at the socket without taking bytes from it. It
-// returns nil when the socket is open and has nothing to read.
 func checkSocketSilent(conn net.Conn) error {
 	sc, ok := conn.(syscall.Conn)
 	if !ok {

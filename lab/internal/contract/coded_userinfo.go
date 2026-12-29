@@ -49,13 +49,11 @@ func init() {
 	}
 }
 
-// The echo of a terminal TRACE loses the user information and nothing else
-// (HTTP-13), so an empty path stays empty.
 func init() {
 	const host = "example.com"
 	for _, v := range []struct {
 		name, catches string
-		targets       map[string]string // what is sent, and what comes back
+		targets       map[string]string
 	}{
 		{"empty-path", "adds a slash to an empty path when it removes user information from a terminal echo", map[string]string{
 			"http://" + uriUser + "@" + host + "?q": "http://" + host + "?q",
@@ -155,11 +153,10 @@ func uriTrial(ctx context.Context, cc *CaseContext, route, info string, auth boo
 		return err
 	}
 	raw, _, timeout := readAllClient(c, 8*time.Second)
-	_ = c.Close() // Release the final drain before stopping the process.
+	_ = c.Close()
 	if timeout {
 		return errors.New("client did not close after Connection: close")
 	}
-	// Include buffered and shutdown log lines. Stderr includes stdout too.
 	if err := p.Signal(syscall.SIGTERM); err != nil {
 		return err
 	}
@@ -190,7 +187,6 @@ func checkSuppliedAuth(r *Message, supplied bool) error {
 	return nil
 }
 
-// uriLeaks looks for the user information wherever HTTP-15 forbids it.
 func uriLeaks(raw []byte, requests []*Message, logs []byte) error {
 	marked := func(b []byte) bool {
 		for _, v := range []string{uriUser, uriPassword, base64.StdEncoding.EncodeToString([]byte(uriInfo))} {

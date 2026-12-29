@@ -96,7 +96,6 @@ func TestSmallerScenariosWeighLess(t *testing.T) {
 	}
 }
 
-// direct is a record of a direct tunnel that opens after 1 ms.
 func direct(events ...Event) *Record {
 	r := &Record{Scenario: &Scenario{Mode: "direct", Link: "plain", Far: "accept", Request: "good"}}
 	r.Events = append([]Event{
@@ -104,7 +103,7 @@ func direct(events ...Event) *Record {
 		{T: 1 * ms, Conn: "f1", Kind: EvConn},
 		{T: 1 * ms, Conn: "c", Kind: EvHead, Num: 200, Text: "HTTP/1.1 200 OK\r\n\r\n"},
 	}, events...)
-	r.Events[0].T = 1 // 0 means that it did not happen
+	r.Events[0].T = 1
 	return r
 }
 
@@ -181,7 +180,6 @@ func TestLimits(t *testing.T) {
 	}
 }
 
-// model needs TLA2TOOLS, like the scripts in lab/spec/model.
 func model(t *testing.T) *TLC {
 	t.Helper()
 	if os.Getenv("TLA2TOOLS") == "" {
@@ -209,8 +207,6 @@ func lateEnd(between Event) *Record {
 	return r
 }
 
-// histories are records that TLC must explain (want is empty) or must not. The
-// rule is the one that the event breaks.
 var histories = []struct {
 	name, want string
 	rec        *Record
@@ -303,13 +299,11 @@ var histories = []struct {
 	{"an exit before D", "TUNNEL-17", direct(at(2*ms, "p", EvSignal, "", 0), at(9*ms, "p", EvExit, "", 0))},
 }
 
-// challenged is a CONNECT that has met two challenges, and its 502.
 func challenged(status string) *Record {
 	return upstream(reply(2*ms, "f1", "407"), at(2*ms, "f1", EvRest, "", 0), ask(3*ms, "f1", 2, "b"),
 		reply(4*ms, "f1", "407"), at(4*ms, "f1", EvRest, "", 0), says(5*ms, 502, "Proxy-Status: spnego-proxy; error="+status))
 }
 
-// upstreamAt is an exchange whose CONNECT reaches the upstream proxy late.
 func upstreamAt(t time.Duration, events ...Event) *Record {
 	r := upstream(events...)
 	r.Events[1].T, r.Events[2].T = t, t
@@ -321,7 +315,6 @@ func withSetup(r *Record) *Record {
 	return r
 }
 
-// The differences take out what they name and nothing else.
 func TestKnownDifferencesExcuse(t *testing.T) {
 	tlc := model(t)
 	fin := direct(at(3*ms, "c", EvRst, "up", 0), at(5*ms, "f1", EvEnd, "up", 0))
@@ -345,8 +338,6 @@ func TestKnownDifferencesExcuse(t *testing.T) {
 	}
 }
 
-// Beside what a switch excuses there is a fault that it must not excuse, and the
-// report names the fewest switches that explain a recording. All are on.
 func TestSwitchesOfTheTunnel(t *testing.T) {
 	tlc := model(t)
 	tls12 := func(events ...Event) *Record {
@@ -359,14 +350,14 @@ func TestSwitchesOfTheTunnel(t *testing.T) {
 	}
 	const met407 = "Proxy-Status: spnego-proxy; error=proxy_internal_error; received-status=407"
 	line := func(t time.Duration, reason string) Event { return Event{T: t, Conn: "p", Kind: EvLog, Text: reason} }
-	cut := func(more ...Event) *Record { // T ends a silent tunnel
+	cut := func(more ...Event) *Record {
 		return direct(append([]Event{at(LimitT+5*ms, "f1", EvReset, "up", 0), at(LimitT+5*ms, "c", EvReset, "down", 0),
 			at(LimitT+5*ms, "c", EvGone, "", 0), at(LimitT+5*ms, "f1", EvGone, "", 0)}, append(more, at(LimitT+2*time.Second, "-", EvDone, "", 0), at(LimitT+3*time.Second, "p", EvOver, "", 0))...)...)
 	}
 	list := []struct {
 		name  string
 		rec   *Record
-		known []string // nil: rejected
+		known []string
 		rule  string
 	}{
 		{"TLS 1.2: sent after the client saw the end", tls12(at(4*ms, "f1", EvFin, "down", 0), at(5*ms, "c", EvEnd, "down", 0), at(6*ms, "c", EvSend, "up", 5), at(7*ms, "f1", EvArr, "up", 5)), nil, "TUNNEL-14"},
@@ -452,12 +443,24 @@ func TestModuleIsFaithful(t *testing.T) {
 	}
 }
 
-// A TLC that breaks off must never look like a verdict.
 func TestBrokenModuleIsAnError(t *testing.T) {
 	tlc := model(t)
 	good, _ := planted("direct")
 	good.outs[0].kind = "nonsense \x00"
 	if _, err := tlc.run(t.Context(), tunnelModule([]recording{good})+"garbage", fmt.Sprintf(tunnelConfig, "nowhere", "plain")+"INVARIANT Missing\n", 1); err == nil {
 		t.Fatal("no error")
+	}
+}
+
+func TestSignatureDropsTimesAndKeepsNames(t *testing.T) {
+	key := func(text string) string {
+		k, _ := (&Judgement{Findings: []Finding{{Rule: "TUNNEL-5", Verdict: Rejected, Text: text}}}).signature()
+		return k
+	}
+	if a, b := key("after 1.5s and 20 bytes, <200cl>"), key("after 350ms and 7 bytes, <200cl>"); a != b {
+		t.Errorf("two times give two signatures: %q and %q", a, b)
+	}
+	if a, b := key("the answer <200cl>"), key("the answer <403cl>"); a == b {
+		t.Errorf("two answers give one signature %q", a)
 	}
 }

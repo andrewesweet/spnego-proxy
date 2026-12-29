@@ -61,9 +61,6 @@ func s1Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		return true
 	}
 
-	// Warm-up runs on the same persistent connections before the timed
-	// schedule, establishing the proxy's upstream sockets/tokens outside the
-	// measured window.
 	for w := 0; w < cfg.WarmupRequests; w++ {
 		if !ensureConn() {
 			st.WarmupErrors++

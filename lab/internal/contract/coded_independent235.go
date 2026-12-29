@@ -14,21 +14,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// BREAKER-10:
-//
-//	"Given an open breaker, a stopped password, proofs that are used up, or an
-//	 attempt that has not ended, then none of them delays, changes or ends:
-//	 (a) an established tunnel;
-//	 (b) a request that was already forwarded. For a CONNECT that ends when
-//	     its 407 has been read. From then on BREAKER-16 decides, and the
-//	     request can wait for an attempt. Other requests keep this
-//	     protection;
-//	 (c) a request that goes direct under -noproxy;"
-//
-// One proxy run opens the breaker while all three are in flight, then checks
-// that the tunnel still carries bytes both ways, the forwarded response is
-// delivered, and direct requests before and after the opening are answered.
-
 const (
 	b235HeldBody       = "OK"
 	b235DirectBody     = "DIRECT-OK"
@@ -65,9 +50,6 @@ type b235IndependenceObservation struct {
 	TokensValid bool
 }
 
-// judgeB235Independence decides the BREAKER-10(a,b,c) observation. Every
-// field describes a fact collected by the live black-box case, so planted
-// bad observations exercise the same judgement as the live case.
 func judgeB235Independence(obs b235IndependenceObservation) error {
 	var errs []error
 	if obs.TriggerTransmissions < 2 {
@@ -358,25 +340,18 @@ func runB235Independence(ctx context.Context, cc *CaseContext) error {
 		return ctx.Err()
 	}
 
-	// The 407 refresh uses the held TGT and meets a scripted TGS error. With
-	// -cb-threshold 1 its failure opens the breaker. The CONNECT itself still
-	// retries with the held service ticket under BREAKER-16.
 	relay.SetServiceError(12)
 	triggerReq := "CONNECT " + b235TriggerTarget + " HTTP/1.1\r\nHost: " + b235TriggerTarget + "\r\n\r\n"
 	m, _, err = promiseRequest(p.Addr, triggerReq, 15*time.Second)
 	if err != nil {
 		return fmt.Errorf("breaker trigger CONNECT: %w", err)
 	}
-	// The grant falls between the start and end of the prime request.
-	// A port can retire a six-second ticket one second early. Allow for
-	// the whole second of granularity in the grant time as well.
+	// A port may retire a 6 s ticket 1 s early; ticket times have 1 s granularity.
 	if time.Since(tPrime) >= 4*time.Second {
 		return notMeasured("cannot establish that the ticket was still usable during the challenge")
 	}
 	triggerStatus := m.StatusCode
 
-	// Let the 6 s service ticket end. The TGT stays usable, so a new request
-	// would reach the KDC unless the breaker is open.
 	if err := sleepCtx(ctx, time.Until(primed.Add(7250*time.Millisecond))); err != nil {
 		return err
 	}

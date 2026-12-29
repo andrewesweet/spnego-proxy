@@ -19,16 +19,13 @@ import (
 	"unsafe"
 )
 
-// GSSTokenProvider uses the macOS native GSS-API framework (Heimdal) for
-// SPNEGO token acquisition. It reads credentials from the default Kerberos
-// credential cache, including the macOS Keychain-based API: cache type.
+// GSSTokenProvider uses the macOS native GSS-API framework (Heimdal) for SPNEGO token acquisition.
 type GSSTokenProvider struct {
-	spn string // e.g., "HTTP@proxy.host.com"
+	spn string
 	mu  sync.Mutex
 }
 
 // NewGSSTokenProvider creates a token provider that uses the macOS GSS-API framework.
-// If explicitSPN is empty, the SPN is derived as HTTP@<proxy-hostname>.
 func NewGSSTokenProvider(proxyHost, explicitSPN string) (*GSSTokenProvider, error) {
 	spn := explicitSPN
 	if spn == "" {
@@ -40,8 +37,7 @@ func NewGSSTokenProvider(proxyHost, explicitSPN string) (*GSSTokenProvider, erro
 	return &GSSTokenProvider{spn: spn}, nil
 }
 
-// GetToken acquires a SPNEGO token via the macOS GSS-API framework and
-// returns it base64-encoded. It is safe for concurrent use.
+// GetToken acquires a base64-encoded SPNEGO token via the macOS GSS-API framework.
 func (g *GSSTokenProvider) GetToken() (string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -58,8 +54,7 @@ func (g *GSSTokenProvider) GetToken() (string, error) {
 		} else {
 			hint = " (try 'klist' to check credentials or 'kinit' to refresh)"
 		}
-		// GSS does not yet tell us whether the cache is empty. Keep
-		// the diagnostic hint local and return the transient refusal.
+		// GSS does not tell an empty cache from an unreachable KDC.
 		return "", &CredentialError{authError{msg: fmt.Sprintf("GSS-API error: %s%s", msg, hint), cause: errCacheUnknown}}
 	}
 	if result.data == nil || result.length == 0 {
@@ -71,14 +66,13 @@ func (g *GSSTokenProvider) GetToken() (string, error) {
 	return base64.StdEncoding.EncodeToString(tokenBytes), nil
 }
 
-// Close releases any resources held by the provider. The GSS-API provider
-// holds no Go-side state, so this is a no-op that always returns nil.
+// Close releases any resources held by the provider.
 func (g *GSSTokenProvider) Close() error {
 	return nil
 }
 
 // NewNativeTokenProvider on darwin uses the GSS-API framework.
-// Do not touch the cache at startup. The library may contact a KDC.
+// It leaves the cache alone, because the library may contact a KDC.
 func NewNativeTokenProvider(proxy, spn string) (TokenProvider, error) {
 	return NewGSSTokenProvider(proxy, spn)
 }

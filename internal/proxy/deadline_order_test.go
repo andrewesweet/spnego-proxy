@@ -11,9 +11,6 @@ import (
 	"time"
 )
 
-// slowTimer is a context whose deadline comes but whose own timer never fires.
-// It forces the order in which others that watch the deadline are first. A
-// context derived from it with a later deadline behaves the same way.
 type slowTimer struct {
 	context.Context
 	deadline time.Time
@@ -21,15 +18,11 @@ type slowTimer struct {
 
 func (c slowTimer) Deadline() (time.Time, bool) { return c.deadline, true }
 
-// TestSlowPasswordFileInEitherOrder checks that an open breaker says "wait"
-// about a file that gives no answer, whichever clock shows the limit first, and
-// "act" about a file that is gone.
 func TestSlowPasswordFileInEitherOrder(t *testing.T) {
 	slow, gone := t.TempDir()+"/password", t.TempDir()+"/password"
 	holdPasswordRead(t, slow)
 	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 	defer cancel()
-	// No timer runs below late, because its deadline is the earliest.
 	late := slowTimer{t.Context(), time.Now().Add(-time.Second)}
 	for _, tc := range []struct {
 		name, file string
@@ -52,8 +45,6 @@ func TestSlowPasswordFileInEitherOrder(t *testing.T) {
 	}
 }
 
-// TestPasswordInTimeIsNotMissing checks that an attempt which ends right after
-// it got its password does not blame the password.
 func TestPasswordInTimeIsNotMissing(t *testing.T) {
 	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 	defer cancel()
@@ -67,9 +58,6 @@ func TestPasswordInTimeIsNotMissing(t *testing.T) {
 	}
 }
 
-// TestDialTimeoutNamesTheEarlierLimit checks that a dial which ends at the limit
-// for the tunnel setup names that limit, even if the dial sees it first. If both
-// have passed when somebody looks, the earlier one is the reason.
 func TestDialTimeoutNamesTheEarlierLimit(t *testing.T) {
 	t.Run("setup", func(t *testing.T) { testDialTimeoutHint(t, 5*time.Second, true) })
 	t.Run("dial", func(t *testing.T) { testDialTimeoutHint(t, -time.Minute, false) })
@@ -84,7 +72,7 @@ func TestDialTimeoutNamesTheEarlierLimit(t *testing.T) {
 		{start.Add(10*time.Second + 1), 10 * time.Second, false},
 		{start.Add(10 * time.Second), 0, true},
 		{start.Add(time.Hour), 10 * time.Second, false},
-		{start.Add(time.Hour), 0, false}, // the system's own limit
+		{start.Add(time.Hour), 0, false},
 	} {
 		if got := setupEndedDial(slowTimer{t.Context(), tc.setup}, start, tc.dial); got != tc.want {
 			t.Errorf("setup until %v, dial for %v: the setup ended it = %t", tc.setup.Sub(start), tc.dial, got)

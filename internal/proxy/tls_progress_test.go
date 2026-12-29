@@ -19,23 +19,21 @@ import (
 	"time"
 )
 
-// readerFunc is a function that reads.
 type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
-// lateTickets delays the second write of a TLS 1.3 server, if there is a delay. That
-// one holds the session tickets.
+// lateTickets delays the second write of a TLS 1.3 server, which holds the session tickets.
 type lateTickets struct {
 	net.Conn
-	delay  time.Duration
-	writes int
-	got    atomic.Int64 // octets from the client
+	delay      time.Duration
+	writes     int
+	fromClient atomic.Int64
 }
 
 func (c *lateTickets) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	c.got.Add(int64(n))
+	c.fromClient.Add(int64(n))
 	return n, err
 }
 
@@ -86,8 +84,8 @@ func firstKeyUpdate(t *testing.T, keyLog string) []byte {
 	return aead.Seal(header, expand("iv", 12), message, header) // the number of the record is 0
 }
 
-// TUNNEL-16. Only bytes of the tunnel are progress. A TLS record that carries none
-// must not set the idle clock back, whoever sends it.
+// TUNNEL-16: only bytes of the tunnel are progress; a TLS record carrying none
+// must not set the idle clock back.
 func TestTLSRecordsWithoutTunnelBytesAreNoProgress(t *testing.T) {
 	const timeout, event = 5 * time.Second, 3 * time.Second
 	for _, tc := range []struct {
@@ -143,9 +141,9 @@ func TestTLSRecordsWithoutTunnelBytesAreNoProgress(t *testing.T) {
 				if tc.keyUpdate {
 					go func() {
 						time.Sleep(event)
-						before := served.got.Load()
+						before := served.fromClient.Load()
 						_, _ = far.Write(firstKeyUpdate(t, keyLog.String()))
-						if synctest.Wait(); served.got.Load() == before {
+						if synctest.Wait(); served.fromClient.Load() == before {
 							t.Error("nobody answered the key update")
 						}
 					}()
@@ -178,7 +176,6 @@ func TestTLSRecordsWithoutTunnelBytesAreNoProgress(t *testing.T) {
 	}
 }
 
-// The boundaries of the records are the same however the bytes arrive.
 func TestTLSRecordBoundaries(t *testing.T) {
 	var stream []byte
 	ends := map[int]bool{0: true}

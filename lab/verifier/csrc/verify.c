@@ -1,10 +1,5 @@
-/* verify.c — accept a base64 SPNEGO Negotiate token using MIT GSSAPI and a
- * keytab in KRB5_KTNAME, then print the authenticated client principal.
- *
- * Build: gcc -O2 -Wall -o verify verify.c -lgssapi_krb5 -lkrb5
+/* Build: gcc -O2 -Wall -o verify verify.c -lgssapi_krb5 -lkrb5
  * Usage: KRB5_CONFIG=... KRB5_KTNAME=... ./verify <base64-token>
- * Exit 0 on GSS_S_COMPLETE, 1 otherwise. Prints one line:
- *   OK client=alice@TEST.LOCAL mech=1.3.6.1.5.5.2 size=<decoded bytes>
  */
 #include <stdio.h>
 #include <stdlib.h>

@@ -10,16 +10,12 @@ import (
 	"time"
 )
 
-// Requests with more content than the buffer B holds. The proxy passes them on
-// while it looks for the answer (HTTP-18).
-
 func init() {
 	maps.Copy(faults, map[string]string{
 		"pause-once": "HTTP-18: the pause before the end of a refused upload starts with the first part of the answer, and never again",
 	})
 }
 
-// longContent returns the declared length if it is more than B.
 func longContent(fields map[string][]string) (int, bool) {
 	cl := fields["content-length"]
 	if len(fields["transfer-encoding"]) > 0 || len(cl) != 1 {
@@ -29,30 +25,26 @@ func longContent(fields map[string][]string) (int, bool) {
 	return n, err == nil && n > limitB
 }
 
-// answerPart is what one read of the server's side gave.
 type answerPart struct {
 	data []byte
 	err  error
 }
 
-// upload is a request on its way. As a reader it gives the answer, and it ends the
-// proxy's side when a refusal pauses.
 type upload struct {
 	x     *exchange
 	far   *peer
 	parts chan answerPart
-	quit  chan struct{} // closed when the exchange is over
-	stop  chan struct{} // closed when the server has refused
-	sent  chan struct{} // closed when nothing more will be sent
-	whole bool          // all of it was sent; look only after sent
+	quit  chan struct{}
+	stop  chan struct{}
+	sent  chan struct{}
+	whole bool
 
 	rest  []byte
 	err   error
-	pause time.Duration // 0 without a refusal, or if only the connection's end ends the answer
-	from  time.Time     // when the pause began
+	pause time.Duration
+	from  time.Time
 }
 
-// upload serves such a request. The client's connection ends with it.
 func (x *exchange) upload(method, line string, u uri, fields map[string][]string, length int) {
 	s := x.s
 	var far *peer
@@ -82,7 +74,6 @@ func (x *exchange) upload(method, line string, u uri, fields map[string][]string
 	first, got := split(answer)
 	status, _ := strconv.Atoi(append(strings.Fields(first), "", "")[1])
 	if status < 400 {
-		// The server still reads. When to relay its answer is free.
 		<-up.sent
 		if up.whole {
 			x.pass(far, br, first, got, false)
@@ -106,7 +97,6 @@ func (x *exchange) upload(method, line string, u uri, fields map[string][]string
 	x.pass(far, br, first, got, false)
 }
 
-// send passes the request on until it is whole or refused.
 func (up *upload) send(head string, length int) {
 	defer close(up.sent)
 	x, c := up.x, up.x.client
@@ -122,7 +112,7 @@ func (up *upload) send(head string, length int) {
 		x.cond.Broadcast()
 		x.mu.Unlock()
 		if over {
-			up.far.close() // the server must not take this for a whole request
+			up.far.close()
 			return
 		}
 		select {
@@ -159,8 +149,6 @@ func (up *upload) receive() {
 	}
 }
 
-// Read waits for the next part, for R at most once nothing is sent any more. After a
-// pause it ends the proxy's side and goes on waiting.
 func (up *upload) Read(p []byte) (int, error) {
 	for len(up.rest) == 0 {
 		if up.err != nil {
@@ -193,7 +181,7 @@ func (up *upload) Read(p []byte) (int, error) {
 				// If the stop cut a TLS record, no close_notify can follow it.
 				_ = up.far.raw.CloseWrite()
 			case <-sent:
-				break wait // now R runs
+				break wait
 			case <-limit:
 				return 0, os.ErrDeadlineExceeded
 			}

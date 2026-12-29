@@ -45,16 +45,14 @@ func runDirectFailure(ctx context.Context, cc *CaseContext, method, target strin
 func checkDNSError(ctx context.Context, cc *CaseContext, method string) error {
 	target := "does-not-resolve.invalid:443"
 	if method == "GET" {
-		target = "does-not-resolve.invalid" // the default HTTP port
+		target = "does-not-resolve.invalid"
 	}
 	return runDirectFailure(ctx, cc, method, target, nil, 502,
 		map[string]string{"dns_error": dnsErrBody})
 }
 
 func checkDNSTimeout(ctx context.Context, cc *CaseContext, method string) error {
-	// A one nanosecond dial limit expires before the resolver can answer, so
-	// the failure is reported during the name lookup rather than as a TCP
-	// connection timeout.
+	// A 1 ns dial limit expires during the name lookup, not the TCP connect.
 	return runDirectFailure(ctx, cc, method, "does-not-resolve.invalid:443",
 		[]string{"-dial-timeout", "1ns"}, 504,
 		map[string]string{"dns_timeout": dnsTimeoutErrBody})
@@ -62,9 +60,6 @@ func checkDNSTimeout(ctx context.Context, cc *CaseContext, method string) error 
 
 func checkRouteUnroutable(ctx context.Context, cc *CaseContext, method string) error {
 	const target = "255.255.255.255:443"
-	// Confirm that this host has no route to the test address and fails the
-	// dial immediately, so a timeout or another network error cannot pose as
-	// an unroutable destination.
 	c, err := net.DialTimeout("tcp", target, 500*time.Millisecond)
 	if err == nil {
 		_ = c.Close()

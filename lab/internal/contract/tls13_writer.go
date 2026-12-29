@@ -18,10 +18,8 @@ import (
 	"sync"
 )
 
-// crypto/tls sends no session ticket and no key update when a script wants
-// one. tls13Writer writes the records of a server by itself instead. It takes
-// over after the handshake, so nothing may be written through the tls.Conn.
-// The tls.Conn still reads.
+// crypto/tls cannot send a custom session ticket or key update.
+// tls13Writer writes the server's TLS 1.3 records after the handshake; the tls.Conn only reads.
 type tls13Writer struct {
 	raw    net.Conn
 	hash   func() hash.Hash
@@ -37,14 +35,11 @@ const (
 	tlsApplicationData = 23
 )
 
-// tls13Secrets collects the secret that each connection of a server writes with.
 type tls13Secrets struct {
 	mu     sync.Mutex
 	byConn map[net.Conn]*bytes.Buffer
 }
 
-// config is conf for TLS 1.3 without tickets of its own, so that the first
-// record after the handshake is the writer's.
 func (s *tls13Secrets) config(conf *tls.Config) *tls.Config {
 	conf = conf.Clone()
 	conf.MinVersion, conf.SessionTicketsDisabled = tls.VersionTLS13, true
@@ -64,7 +59,6 @@ func (s *tls13Secrets) config(conf *tls.Config) *tls.Config {
 	return outer
 }
 
-// writer takes over the sending of c, whose handshake over raw is complete.
 func (s *tls13Secrets) writer(c *tls.Conn, raw net.Conn) (*tls13Writer, error) {
 	w := &tls13Writer{raw: raw}
 	switch suite := c.ConnectionState().CipherSuite; suite {
@@ -93,7 +87,7 @@ func (s *tls13Secrets) writer(c *tls.Conn, raw net.Conn) (*tls13Writer, error) {
 	return nil, notMeasured("the key log has no secret of the server")
 }
 
-// expand is HKDF-Expand-Label with an empty context (RFC 8446 §7.1).
+// HKDF-Expand-Label with an empty context (RFC 8446 §7.1).
 func (w *tls13Writer) expand(label string, n int) ([]byte, error) {
 	label = "tls13 " + label
 	info := binary.BigEndian.AppendUint16(nil, uint16(n))
@@ -131,7 +125,6 @@ func (w *tls13Writer) record(kind byte, content []byte) error {
 	return err
 }
 
-// Write sends one record of data.
 func (w *tls13Writer) Write(p []byte) (int, error) {
 	if len(p) > 1<<14 {
 		return 0, fmt.Errorf("%d octets do not fit one record", len(p))
@@ -144,11 +137,11 @@ func (w *tls13Writer) Write(p []byte) (int, error) {
 
 var _ io.Writer = (*tls13Writer)(nil)
 
-// ticket sends a NewSessionTicket (RFC 8446 §4.6.1). No server takes it back.
+// Sends a NewSessionTicket (RFC 8446 §4.6.1).
 func (w *tls13Writer) ticket() error {
 	body := binary.BigEndian.AppendUint32(nil, 3600)  // lifetime
 	body = binary.BigEndian.AppendUint32(body, 12345) // age_add
-	body = append(body, 8)                            // nonce, another one each time
+	body = append(body, 8)                            // nonce
 	body = binary.BigEndian.AppendUint64(body, w.seq)
 	body = binary.BigEndian.AppendUint16(body, 32)
 	body = append(body, bytes.Repeat([]byte{0xa5}, 32)...)
@@ -156,8 +149,7 @@ func (w *tls13Writer) ticket() error {
 	return w.record(tlsHandshake, append([]byte{4, 0, 0, byte(len(body))}, body...))
 }
 
-// keyUpdate sends a KeyUpdate and goes on with the next key (RFC 8446 §4.6.3).
-// If asked is set, the peer has to change its own key too.
+// Sends a KeyUpdate (RFC 8446 §4.6.3); if asked is set, the peer must also change its key.
 func (w *tls13Writer) keyUpdate(asked bool) error {
 	message := []byte{24, 0, 0, 1, 0}
 	if asked {

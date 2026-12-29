@@ -23,33 +23,29 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/krb"
 )
 
-// Limits of the breaker rules. C and Z come by flag, L has none.
 const (
 	LimitCB = 2 * time.Second
 	LimitL  = 30 * time.Second
 	LimitZ  = 5 * time.Second
 )
 
-// maxClients is the number of requests in one scenario.
 const maxClients = 6
 
-// Kinds of events of the area breaker. Num is the request or the KDC exchange.
 const (
 	EvArrive = "arrive"
 	EvLeave  = "leave"
-	EvFile   = "file"   // the password file now holds Text
-	EvPolicy = "policy" // how the KDC treats a kind of message from now on
-	EvSaid   = "answer" // the KDC's answer Text is handed to the proxy
-	EvRead   = "read"   // the proxy has read the answer
-	EvLost   = "lost"   // the lab keeps the answer Text back, or closes without one
+	EvFile   = "file"
+	EvPolicy = "policy"
+	EvSaid   = "answer"
+	EvRead   = "read"
+	EvLost   = "lost"
 
-	EvNet   = "net"   // from now on no KDC can be reached ("down"), or it can again ("up")
-	EvAsked = "asked" // a message of the proxy reaches the KDC, Text is its kind and value
-	EvToken = "token" // a request reaches the upstream proxy, Text is its authenticator
-	EvDeny  = "deny"  // the upstream proxy answers it with a 407
+	EvNet   = "net"
+	EvAsked = "asked"
+	EvToken = "token"
+	EvDeny  = "deny"
 )
 
-// GenerateBreaker writes one scenario of the area breaker.
 func GenerateBreaker(seed uint64, index int, _ Focus) *Scenario {
 	g := &generator{Rand: rand.New(rand.NewPCG(seed, uint64(index)|1<<40))}
 	s := &Scenario{Seed: seed, Index: index, Mode: "breaker", Link: "plain", Far: "accept", Request: "good"}
@@ -94,8 +90,6 @@ func GenerateBreaker(seed uint64, index int, _ Focus) *Scenario {
 			n = min(left, 2+g.IntN(3))
 		}
 		left -= n
-		// A test can tell the state of the breaker only from 1 s after it
-		// opened to 0.1 s before C, and from 1 s after C on.
 		var gap time.Duration
 		switch p := g.IntN(100); {
 		case round == 0:
@@ -109,7 +103,7 @@ func GenerateBreaker(seed uint64, index int, _ Focus) *Scenario {
 			gap = LimitCB + time.Second + time.Duration(50+g.IntN(200))*time.Millisecond
 		}
 		g.add(Step{Who: "client", Op: "arrive", N: n, Wait: "decided", Gap: gap})
-		if g.chance(30) { // something happens while the KDC still thinks
+		if g.chance(30) {
 			at := []string{"as", "proof", "proof", "tgs"}[g.IntN(4)]
 			slow := Step{Who: "kdc", Op: at, Arg: "ok", N: 100 + g.IntN(300)}
 			for _, st := range s.Steps {
@@ -139,9 +133,6 @@ func (g *generator) between(from, to time.Duration) time.Duration {
 	return from + time.Duration(g.Int64N(int64(to-from)))
 }
 
-// promisedLife writes a scenario for one of the promises that became rules:
-// one attempt for a burst, the limit on proofs, the refresh, the second try
-// after a 407, a missing password, and S while the KDC thinks.
 func (g *generator) promisedLife() {
 	const s = time.Second
 	sc := g.s
@@ -168,8 +159,6 @@ func (g *generator) promisedLife() {
 	closed := func() time.Duration { return g.between(LimitCB+1050*time.Millisecond, LimitCB+1250*time.Millisecond) }
 	switch p := g.IntN(100); {
 	case sc.Index >= breakerDraws && sc.Index < breakerDraws+8:
-		// One failed proof on either side of an edit. The third request
-		// is barred by M alone, even though the password is now right.
 		sc.Threshold, sc.First = 3, "wrong"
 		sc.Tries = tries(sc.Threshold)
 		arrive(1, how(), "", 0)
@@ -179,17 +168,14 @@ func (g *generator) promisedLife() {
 		kdc("proof", "ok", 0)
 		arrive(1, how(), "decided", g.between(1050*time.Millisecond, 1300*time.Millisecond))
 	case sc.Index >= breakerDraws+8 && sc.Index < breakerCount:
-		// The second CONNECT needs the held ticket. Either this request
-		// already made an attempt, or its refresh fails.
 		if sc.Index%2 != 0 {
 			arrive(1, how(), "", 0)
 			kdc("tgs", any("close", "lose", "7"), 0)
 		}
 		deny(1)
 		arrive(1, "connect", "decided", g.between(1050*time.Millisecond, 1300*time.Millisecond))
-	case p < 18: // a burst meets a failing KDC
+	case p < 18:
 		sc.Threshold = 2 + g.IntN(2)
-		// The burst must have come 1 s before the end, or it may start another attempt.
 		long := 1050 + g.IntN(150)
 		switch g.IntN(3) {
 		case 0:
@@ -205,11 +191,11 @@ func (g *generator) promisedLife() {
 			kdc(kind, "ok", 0)
 		}
 		arrive(1, "", "decided", closed())
-	case p < 40: // proofs that bring nothing
+	case p < 40:
 		sc.Threshold = 2 + g.IntN(2)
 		sc.Tries = tries(sc.Threshold)
 		refunds := g.chance(25)
-		if refunds { // each proof is accepted, so none counts
+		if refunds {
 			kdc("tgs", any("20", "32"), 0)
 		}
 		for i := range sc.Tries {
@@ -249,7 +235,7 @@ func (g *generator) promisedLife() {
 		}
 		arrive(1, "", "decided", wait)
 		arrive(1, "", "decided", LimitZ-wait+g.between(1050*time.Millisecond, 1300*time.Millisecond))
-	case p < 62: // the TGT grows old
+	case p < 62:
 		sc.Life = 12
 		arrive(1, how(), "", 0)
 		if g.chance(30) {
@@ -270,7 +256,7 @@ func (g *generator) promisedLife() {
 			arrive(1, how(), "decided", g.between(0, 100*time.Millisecond))
 		}
 		arrive(1, how(), "decided", g.between(2050*time.Millisecond, 2200*time.Millisecond))
-	case p < 70: // only a fresh service ticket is good for longer than the TGT is young
+	case p < 70:
 		sc.Life = 15
 		sc.Threshold = 2
 		arrive(1, "connect", "", 0)
@@ -281,7 +267,7 @@ func (g *generator) promisedLife() {
 		}
 		arrive(1+g.IntN(2), how(), "end", g.between(1000*time.Millisecond, 1350*time.Millisecond))
 		arrive(1, how(), "decided", g.between(2500*time.Millisecond, 2800*time.Millisecond))
-	case p < 92: // the upstream proxy says 407
+	case p < 92:
 		if g.chance(40) {
 			deny(1 + g.IntN(3))
 			arrive(1+g.IntN(2), how(), "decided", 0)
@@ -304,10 +290,10 @@ func (g *generator) promisedLife() {
 			deny(1)
 			arrive(1, "connect", "decided", closed())
 		}
-	case p < 96: // more requests than N find no password
+	case p < 96:
 		sc.Threshold = 1 + g.IntN(2)
 		gap := time.Duration(0)
-		if sc.First = "empty"; g.chance(50) { // a proxy may refuse to start without the file
+		if sc.First = "empty"; g.chance(50) {
 			sc.First = "right"
 			g.add(Step{Who: "file", Op: "write", Arg: "gone"})
 			gap = g.between(1050*time.Millisecond, 1100*time.Millisecond)
@@ -318,7 +304,7 @@ func (g *generator) promisedLife() {
 		}
 		g.add(Step{Who: "file", Op: "write", Arg: "right", Wait: "decided"})
 		arrive(1, "", "decided", g.between(1050*time.Millisecond, 1500*time.Millisecond))
-	default: // S passes while the KDC thinks
+	default:
 		sc.Setup = true
 		kdc(any("as", "tgs"), "ok", int((LimitS + s).Milliseconds()))
 		arrive(1, "connect", "decided", 0)
@@ -329,8 +315,6 @@ func (g *generator) promisedLife() {
 	}
 }
 
-// silentLife writes a scenario whose KDC gives no answer to a login or a renewal
-// while an old TGT is held. The attempt may end, or go on with what else it may do.
 func (g *generator) silentLife() {
 	sc := g.s
 	sc.First, sc.Threshold = "right", 3
@@ -339,7 +323,7 @@ func (g *generator) silentLife() {
 		g.add(Step{Who: "client", Op: "arrive", N: 1, Wait: wait, Gap: gap})
 	}
 	quiet := func() string { return []string{"close", "close", "lose"}[g.IntN(3)] }
-	if g.chance(40) { // the TGT is in doubt, and no login brings another
+	if g.chance(40) {
 		if g.chance(50) {
 			sc.Tries = tries(3)
 		}
@@ -347,7 +331,7 @@ func (g *generator) silentLife() {
 		arrive("decided", 0)
 		kdc("tgs", "ok", "decided")
 		kdc([]string{"as", "proof"}[g.IntN(2)], quiet(), "decided")
-	} else { // it is due
+	} else {
 		sc.Life = 12
 		arrive("", 0)
 		switch g.IntN(3) {
@@ -369,8 +353,6 @@ func (g *generator) silentLife() {
 	arrive("decided", g.between(1050*time.Millisecond, 2200*time.Millisecond))
 }
 
-// unreachableLife writes a scenario whose KDC cannot be reached for a while. The
-// attempt fails without a packet, or it goes on with its search.
 func (g *generator) unreachableLife() {
 	sc := g.s
 	sc.First, sc.Threshold = "right", 1
@@ -382,10 +364,10 @@ func (g *generator) unreachableLife() {
 	}
 	net("down", "", 0)
 	arrive(1+g.IntN(2), "", 0)
-	if g.chance(50) { // it is a failure like any other
+	if g.chance(50) {
 		net("up", "decided", 0)
 		arrive(1, "decided", g.between(1050*time.Millisecond, 1500*time.Millisecond))
-	} else { // it comes back during the search of a patient proxy
+	} else {
 		sc.Threshold = 1 + g.IntN(3)
 		net("up", "", g.between(1200*time.Millisecond, 2000*time.Millisecond))
 		arrive(1, "decided", g.between(0, 50*time.Millisecond))
@@ -393,15 +375,12 @@ func (g *generator) unreachableLife() {
 	arrive(1, "decided", g.between(LimitCB+1050*time.Millisecond, LimitCB+1250*time.Millisecond))
 }
 
-// loneLife writes a scenario in which M requests, each alone, lose the answer to
-// their proof. With two requests a second proof could belong to an attempt of the
-// other one. The next request may not make a proof.
 func (g *generator) loneLife() {
 	sc := g.s
 	sc.First, sc.Threshold = "right", 3
 	sc.Tries = tries(sc.Threshold)
 	gap, wait := time.Duration(0), ""
-	for range sc.Tries { // the KDC works again as soon as the request is decided
+	for range sc.Tries {
 		g.add(Step{Who: "kdc", Op: "proof", Arg: []string{"close", "lose"}[g.IntN(2)], N: g.IntN(100), Wait: wait})
 		wait = "decided"
 		g.add(Step{Who: "client", Op: "arrive", N: 1, Wait: "decided", Gap: gap})
@@ -411,7 +390,7 @@ func (g *generator) loneLife() {
 	g.add(Step{Who: "client", Op: "arrive", N: 1, Wait: "decided", Gap: gap})
 }
 
-// tries is M for a life with this N. TLC needs one value for all lives of a run.
+// TLC needs one M for all lives of a run.
 func tries(threshold int) int { return map[int]int{2: 3, 3: 2}[threshold] }
 
 func (g *generator) kdc() {
@@ -442,33 +421,29 @@ func (g *generator) file(wait string) {
 	arg := []string{"right", "right", "wrong", "wrong", "empty", "gone"}[g.IntN(6)]
 	g.add(Step{Who: "file", Op: "write", Arg: arg, Wait: wait, Gap: g.gap() / 2})
 	if (arg == "empty" || arg == "gone") && g.chance(70) {
-		// An editor that empties the file and writes it again.
 		g.add(Step{Who: "file", Op: "write", Arg: []string{"right", "wrong"}[g.IntN(2)], Gap: g.gap()})
 	}
 }
 
-// longLife ends a scenario whose attempts have used up the time of a normal run.
 const longLife = 20 * time.Second
 
-// BreakerRig is what the scenarios of the area breaker share.
 type BreakerRig struct {
 	opt    Options
 	kdc    *env.KDC
-	real   string // address of the KDC
+	real   string
 	conf   string
 	dir    string
 	wrong  string
-	keys   map[string][]byte // of the passwords, by name
-	secret []byte            // of the service
+	keys   map[string][]byte
+	secret []byte
 	stalls *stalls
-	flags  map[string]bool // that the proxy knows
+	flags  map[string]bool
 
-	Leaks, Notes []string // as in Rig
+	Leaks, Notes []string
 }
 
 var kdcAddress = regexp.MustCompile(`(?m)^ +kdc = (\S+)$`)
 
-// NewBreakerRig starts the KDC.
 func NewBreakerRig(ctx context.Context, opt Options) (*BreakerRig, error) {
 	kdc, err := env.StartKDC(ctx)
 	if err != nil {
@@ -515,7 +490,6 @@ func (r *BreakerRig) Close() {
 	_ = os.RemoveAll(r.dir)
 }
 
-// Run plays the scenarios, each with a proxy process of its own.
 func (r *BreakerRig) Run(ctx context.Context, scenarios []*Scenario) ([]*Record, error) {
 	records := make([]*Record, len(scenarios))
 	slots := make(chan struct{}, r.opt.Jobs)
@@ -532,33 +506,32 @@ func (r *BreakerRig) Run(ctx context.Context, scenarios []*Scenario) ([]*Record,
 	return records, ctx.Err()
 }
 
-// life is one proxy process with its KDC, upstream proxy and clients.
 type life struct {
 	rig    *BreakerRig
 	rec    *Record
 	proxy  *env.Proxy
-	passwd string // path of the password file
-	kdcEnd string // address that the proxy knows as its KDC
+	passwd string
+	kdcEnd string
 	done   chan struct{}
 
-	stream    net.Listener // the KDC as the proxy sees it
+	stream    net.Listener
 	datagrams net.PacketConn
 
 	mu        sync.Mutex
 	policy    map[string]Step
 	exchanges int64
-	open      map[string]int  // messages that the KDC has not answered, by kind
-	lossy     map[string]bool // kinds of messages of which one got no answer
+	open      map[string]int
+	lossy     map[string]bool
 	clients   []*client
-	deny      int                      // so many requests get a 407 from the upstream proxy
-	lifetime  map[string]time.Duration // of each TGT, by its name
-	end       time.Duration            // of the newest TGT, on the clock of the record
+	deny      int
+	lifetime  map[string]time.Duration
+	end       time.Duration
 }
 
 type client struct {
 	id      int64
 	conn    *net.TCPConn
-	decided bool // it has an answer, or has left
+	decided bool
 }
 
 func (r *BreakerRig) run(ctx context.Context, s *Scenario, starts chan struct{}) *Record {
@@ -642,14 +615,12 @@ func (r *BreakerRig) run(ctx context.Context, s *Scenario, starts chan struct{})
 		}
 	}
 	l.await(ctx, "decided")
-	time.Sleep(l.quiet()) // for a message that nobody asked for
+	time.Sleep(l.quiet())
 	rec.Stall = r.stalls.worst(began, time.Now())
 	rec.add(Event{Conn: "-", Kind: EvDone})
 	return rec
 }
 
-// quiet is how long the lab still looks after the last answer. A request that
-// finds an old TGT or meets a 407 causes a message to the KDC within 1 s.
 func (l *life) quiet() time.Duration {
 	if l.rec.has(EvDeny, "") || l.rec.Scenario.Life > 0 {
 		return Hard
@@ -657,7 +628,6 @@ func (l *life) quiet() time.Duration {
 	return 150 * time.Millisecond
 }
 
-// beforeEnd waits until this long before the end of the TGT.
 func (l *life) beforeEnd(d time.Duration) bool {
 	l.mu.Lock()
 	at := l.end - d
@@ -670,8 +640,7 @@ func (l *life) beforeEnd(d time.Duration) bool {
 	return true
 }
 
-// holdPort takes a TCP port with a socket that never listens. So nobody else gets
-// the port while the KDC is out of reach, and whoever connects is refused.
+// A bound TCP socket that never listens holds the port and refuses connections.
 func holdPort() (port int, release func(), err error) {
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
@@ -693,8 +662,7 @@ func holdPort() (port int, release func(), err error) {
 	return name.(*syscall.SockaddrInet4).Port, release, nil
 }
 
-// A TCP port may already be busy on UDP. Try another pair before
-// publishing the address. After that, a restart must use the same pair.
+// A TCP port can already be busy on UDP, so bind both before publishing the address.
 func (l *life) startRelay(reserve func() (int, func(), error)) (func(), error) {
 	var err error
 	for range 10 {
@@ -714,7 +682,6 @@ func (l *life) startRelay(reserve func() (int, func(), error)) (func(), error) {
 	return nil, err
 }
 
-// listenBoth serves a held port with TCP and with UDP.
 func listenBoth(addr string) (stream net.Listener, datagrams net.PacketConn, err error) {
 	for range 10 {
 		if stream, err = net.Listen("tcp", addr); err != nil {
@@ -761,7 +728,6 @@ func (l *life) step(st Step) error {
 	return nil
 }
 
-// net closes the port of the KDC, or opens it again.
 func (l *life) net(what string) error {
 	if what == "down" {
 		l.rec.add(Event{Conn: "k", Kind: EvNet, Text: what})
@@ -775,7 +741,6 @@ func (l *life) net(what string) error {
 	return nil
 }
 
-// listen serves the KDC at this address, for TCP and for UDP.
 func (l *life) listen(addr string) error {
 	stream, datagrams, err := listenBoth(addr)
 	if err != nil {
@@ -792,14 +757,13 @@ func (l *life) hush() {
 	_ = l.datagrams.Close()
 }
 
-// write replaces the password file in one step.
 func (l *life) write(what string) error {
 	text := map[string]string{"right": l.rig.kdc.Password, "wrong": l.rig.wrong}[what]
 	if what == "gone" {
 		if err := os.Remove(l.passwd); !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		return nil // it was gone already
+		return nil
 	}
 	if err := os.WriteFile(l.passwd+".new", []byte(text+"\n"), 0o600); err != nil {
 		return err
@@ -807,8 +771,6 @@ func (l *life) write(what string) error {
 	return os.Rename(l.passwd+".new", l.passwd)
 }
 
-// await waits for a state: every client that stays is served, or the KDC has a
-// message of this kind and has not answered it.
 func (l *life) await(ctx context.Context, cond string) bool {
 	limit := time.Second
 	if cond == "decided" {
@@ -834,8 +796,6 @@ func (l *life) await(ctx context.Context, cond string) bool {
 	return false
 }
 
-// arrive sends one request and reads its answer in the background. Without a
-// method, requests with an even number are plain.
 func (l *life) arrive(method string) error {
 	conn, err := net.DialTimeout("tcp", l.proxy.Addr, 5*time.Second)
 	if err != nil {
@@ -881,10 +841,10 @@ func (l *life) arrive(method string) error {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		if c.decided {
-			return // it has left
+			return
 		}
 		c.decided = true
-		l.mend()
+		l.mendLocked()
 		if len(got) > 0 {
 			h, _, _ := finalAnswer(string(got))
 			l.rec.add(Event{Conn: name, Kind: EvHead, Num: int64(h.status), Text: string(got), T0: first})
@@ -895,8 +855,6 @@ func (l *life) arrive(method string) error {
 	return nil
 }
 
-// finalAnswer skips any interim responses for the verdict. The record
-// retains the whole wire response for the marker check.
 func finalAnswer(raw string) (head, string, bool) {
 	section, rest, ok := strings.Cut(skipInterim(raw), "\r\n\r\n")
 	return parseHead(section), rest, ok
@@ -913,7 +871,6 @@ func skipInterim(raw string) string {
 	}
 }
 
-// A persistent connection need not close after a chunked refusal.
 func complete(raw []byte) bool {
 	h, content, ok := finalAnswer(string(raw))
 	if !ok {
@@ -924,9 +881,7 @@ func complete(raw []byte) bool {
 	return b.whole || b.bad != ""
 }
 
-// mend ends a loss of messages once an attempt has suffered from it. Otherwise
-// each attempt of a patient proxy would last up to L. Needs mu.
-func (l *life) mend() {
+func (l *life) mendLocked() {
 	for kind := range l.lossy {
 		st := l.policy[kind]
 		st.Arg = "ok"
@@ -936,7 +891,6 @@ func (l *life) mend() {
 	clear(l.lossy)
 }
 
-// leave lets the first client that still waits go away.
 func (l *life) leave() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -951,8 +905,6 @@ func (l *life) leave() {
 	}
 }
 
-// upstream is the upstream proxy. It refuses each CONNECT, so no tunnel stays,
-// and some requests with a 407.
 func (l *life) upstream(w http.ResponseWriter, req *http.Request) {
 	id, _ := strconv.ParseInt(strings.TrimPrefix(strings.Split(req.Host, ".")[0], "x"), 10, 64)
 	text, ticket, err := authenticator(l.rig.secret, req.Header.Get("Proxy-Authorization"))
@@ -980,8 +932,6 @@ func (l *life) upstream(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
-// The KDC, as the proxy sees it.
-
 func (l *life) serveStreams(ln net.Listener) {
 	for {
 		c, err := ln.Accept()
@@ -1000,7 +950,7 @@ func (l *life) serveStreams(ln net.Listener) {
 					return
 				}
 				if !awaited(c) {
-					return // the proxy has given up, so it cannot read this answer
+					return
 				}
 				if _, err := c.Write(append(binary.BigEndian.AppendUint32(nil, uint32(len(reply))), reply...)); err != nil {
 					return
@@ -1029,7 +979,6 @@ func (l *life) serveDatagrams(pc net.PacketConn) {
 	}
 }
 
-// awaited reports whether the proxy still has its end of c open.
 func awaited(c net.Conn) bool {
 	k, err := kernel()
 	if err != nil {
@@ -1039,9 +988,7 @@ func awaited(c net.Conn) bool {
 	return err != nil || s.found && s.state == 1
 }
 
-// readBy waits until the proxy has read the answer to exchange x, and says so
-// in the record. It returns false if the connection is over. A socket that is
-// closed with unread bytes answers with a reset.
+// Closing a socket with unread bytes sends a reset.
 func (l *life) readBy(x int64, c net.Conn) bool {
 	k, err := kernel()
 	for deadline := time.Now().Add(LimitL); err == nil && time.Now().Before(deadline); time.Sleep(100 * time.Microsecond) {
@@ -1056,7 +1003,6 @@ func (l *life) readBy(x int64, c net.Conn) bool {
 			}
 			continue
 		}
-		// It has closed its end. Then the next read tells how.
 		var one [1]byte
 		if _, err := c.Read(one[:]); errors.Is(err, io.EOF) {
 			l.rec.add(Event{Conn: "k", Kind: EvRead, Num: x})
@@ -1080,8 +1026,6 @@ func readFrame(c net.Conn) ([]byte, error) {
 	return msg, err
 }
 
-// exchange treats one message as the scenario says. ok is false if the proxy
-// gets no answer.
 func (l *life) exchange(msg []byte) (x int64, reply []byte, ok bool) {
 	m := readKDCMessage(msg)
 	kind, text := m.kind, m.kind
@@ -1116,7 +1060,6 @@ func (l *life) exchange(msg []byte) (x int64, reply []byte, ok bool) {
 		l.rec.add(Event{Conn: "k", Kind: kindOfEvent, Num: x, Text: text})
 		l.mu.Unlock()
 	}
-	// said records an answer that the proxy gets, with the times of its ticket.
 	said := func(reply kdcMessage) {
 		e := Event{Conn: "k", Kind: EvSaid, Num: x, Text: meaning(m, reply), Ticket: reply.ticket}
 		l.mu.Lock()
@@ -1162,9 +1105,7 @@ func (l *life) exchange(msg []byte) (x int64, reply []byte, ok bool) {
 	return x, reply, true
 }
 
-// times puts the times of a granted ticket into e. The lab cannot read those of
-// a renewed TGT, but the KDC gives it the lifetime of the old one from now on.
-// Needs mu.
+// The lab cannot read the times of a renewed TGT. The KDC gives it the lifetime of the old one from now on.
 func (l *life) times(asked, got kdcMessage, e *Event) error {
 	var g grant
 	var err error
@@ -1192,10 +1133,8 @@ func (l *life) times(asked, got kdcMessage, e *Event) error {
 	return nil
 }
 
-// markText stands in the lab's own KDC errors. BREAKER-14 keeps it from clients.
 const markText = "mark-of-the-kdc"
 
-// meaning is the name that Breaker.tla has for an answer.
 func meaning(asked, said kdcMessage) string {
 	code := strconv.FormatInt(said.code, 10)
 	if code == "6" || code == "7" || code == "23" {

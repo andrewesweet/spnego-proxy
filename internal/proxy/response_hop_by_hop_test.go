@@ -9,9 +9,7 @@ import (
 	"testing"
 )
 
-// TestB1_ResponseHopByHopRemoved verifies that hop-by-hop response fields stop
-// at the proxy (RFC 9110 §7.6.1) in final and interim responses on both
-// routes, and in a refused CONNECT, while end-to-end fields pass.
+// RFC 9110 §7.6.1: hop-by-hop response fields stop at the proxy.
 func TestB1_ResponseHopByHopRemoved(t *testing.T) {
 	const fields = "Connection: X-Hop, keep-alive\r\n" +
 		"connection: X-Other\r\n" +
@@ -61,8 +59,6 @@ func TestB1_ResponseHopByHopRemoved(t *testing.T) {
 	}
 }
 
-// TestB1_ResponseConnectionCloseStillSignalled verifies that removing the
-// upstream's Connection field keeps its close signal: the proxy sends its own.
 func TestB1_ResponseConnectionCloseStillSignalled(t *testing.T) {
 	for _, path := range interimPaths {
 		t.Run(path.name, func(t *testing.T) {
@@ -81,8 +77,7 @@ func TestB1_ResponseConnectionCloseStillSignalled(t *testing.T) {
 	}
 }
 
-// net/http exposes the declaration before the body and fills the trailer
-// map again at EOF. Neither point may leak a connection option.
+// net/http exposes the trailer declaration before the body and fills the map at EOF.
 func TestResponseHopByHopTrailers(t *testing.T) {
 	for _, path := range interimPaths {
 		t.Run(path.name, func(t *testing.T) {

@@ -64,8 +64,6 @@ func TestSetupContextEnds(t *testing.T) {
 	}
 }
 
-// TestSetupContextIgnoresClientEnd checks that a client which has ended its
-// sending keeps its set-up, and that the limit is off once there is an answer.
 func TestSetupContextIgnoresClientEnd(t *testing.T) {
 	client, conn := newTunnelTestTCPPair(t)
 	ctx := newSetupContext(context.Background(), conn, setupLookInterval)
@@ -92,9 +90,6 @@ func TestSetupContextIgnoresClientEnd(t *testing.T) {
 	}
 }
 
-// TestSetupContextLimitIsExact checks that a set-up cannot be settled after its
-// limit, although the watch of another one is asleep, and that its functions run
-// soon after the limit.
 func TestSetupContextLimitIsExact(t *testing.T) {
 	_, other := newTunnelTestTCPPair(t)
 	first := newSetupContext(context.Background(), other, time.Minute)
@@ -116,7 +111,6 @@ func TestSetupContextLimitIsExact(t *testing.T) {
 		}
 		ctx.end()
 
-		// Without the watch only the caller's own look is left.
 		ctx = newSetupContext(context.Background(), conn, limit)
 		setups.remove(ctx)
 		stop = ctx.AfterFunc(func() {})
@@ -128,9 +122,6 @@ func TestSetupContextLimitIsExact(t *testing.T) {
 	}
 }
 
-// TestSetupWatchWakesForAnEarlierLimit does the same with a controlled clock. The
-// watch has just gone to sleep when a setup with a limit before its next look
-// arrives, and it must be up at that limit and not later.
 func TestSetupWatchWakesForAnEarlierLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := &setupWatch{wake: make(chan struct{}, 1)}
@@ -143,7 +134,7 @@ func TestSetupWatchWakesForAnEarlierLimit(t *testing.T) {
 			return c, ended
 		}
 		long, _ := add(time.Minute)
-		synctest.Wait() // the watch sleeps for setupLookInterval
+		synctest.Wait()
 		time.Sleep(time.Millisecond)
 		short, ended := add(7 * time.Millisecond)
 		if late := (<-ended).Sub(short.deadline); late != 0 {
@@ -158,9 +149,6 @@ func TestSetupWatchWakesForAnEarlierLimit(t *testing.T) {
 	})
 }
 
-// TestNoTunnelAfterTheSetupLimit has a server that agrees only when the limit is
-// over. It sees the request after the setup has begun, so its own wait is enough
-// for that. Another setup keeps the watch asleep.
 func TestNoTunnelAfterTheSetupLimit(t *testing.T) {
 	const limit = 5 * time.Millisecond
 	_, other := newTunnelTestTCPPair(t)
@@ -197,7 +185,6 @@ func TestNoTunnelAfterTheSetupLimit(t *testing.T) {
 	}
 }
 
-// fullListener returns the address of a server that completes no connection.
 func fullListener(t *testing.T) string {
 	t.Helper()
 	// A listener with a full queue drops further connection attempts.
@@ -229,8 +216,6 @@ func fullListener(t *testing.T) string {
 	return addr
 }
 
-// TestDialPlainLimits checks that a connect call without an answer ends at the
-// dialer's limit, or at once when the client aborts.
 func TestDialPlainLimits(t *testing.T) {
 	addr := fullListener(t)
 	client, conn := newTunnelTestTCPPair(t)
