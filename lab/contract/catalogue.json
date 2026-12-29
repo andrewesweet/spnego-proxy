@@ -4916,5 +4916,20 @@
   "needs_kdc": true,
   "priority": "P0",
   "go_deviates": "Answers 400 to a lone percent sign in the path. Percent-encodes other printable characters, octets above 0x7F and #."
+ },
+ {
+  "id": "FEAT-RULE-72",
+  "gate": "wire",
+  "kind": "feature",
+  "source": "lab/spec/rules/tunnel.md TUNNEL-12; TUNNEL-11; TUNNEL-15; RFC 9293 §3.8.5",
+  "level": "MUST",
+  "statement": "A TCP urgent mark in an open tunnel holds no byte back. The proxy passes on what came before and behind the mark as if there were none. The urgent octet itself arrives at its place in the stream or not at all, and with no other octet. On a TLS link an octet that is lost breaks a record. That is a failed TLS link, and the tunnel ends as after an abort.",
+  "stimulus": "Open a tunnel over a plain upstream link, over a TLS 1.3 upstream link and in direct mode, one for each direction. While the proxy process is stopped, one side sends 53 bytes, one octet with MSG_OOB and 53 more bytes, and nothing after them. From a TLS upstream the mark is on the last octet of a record, and another record follows. Let the proxy go on. Nine such rounds alternate with nine that carry no mark.",
+  "expect": "The other side receives the bytes before and behind the mark in order, with the urgent octet between them or without it. In most rounds they arrive within 100 ms of the first chance of the proxy to read them. If the rounds without a mark are late too, nothing was measured. The tunnel stays open. Only on the link from a TLS upstream may it end instead: with a reset, after a prefix of the data.",
+  "go_tests": [],
+  "formal": null,
+  "blackbox": true,
+  "needs_kdc": true,
+  "priority": "P1"
  }
 ]

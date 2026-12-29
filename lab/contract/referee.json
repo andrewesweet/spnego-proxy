@@ -56,6 +56,7 @@
     "tls-choices": {},
     "tls-details": {},
     "udp-copy": {},
+    "urgent-inline": {},
     "refuse-fragment": {},
     "keep-origin": {},
     "target-upper": {
@@ -623,6 +624,15 @@
     ],
     "idle-up-only": [
       "rule-promise-tunnel-16-progress"
+    ],
+    "urgent-ends": [
+      "rule-tunnel-12-urgent"
+    ],
+    "urgent-tick": [
+      "rule-tunnel-12-urgent"
+    ],
+    "urgent-waits": [
+      "rule-tunnel-12-urgent"
     ],
     "tls-wakes": [
       "rule-promise-tunnel-16-tls-control"
