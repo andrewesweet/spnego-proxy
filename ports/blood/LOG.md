@@ -1664,3 +1664,44 @@ threads one after another in the order of the tasks, and the loops came last. Th
 3.4 ms until a waiting client was read. But most of that was the trace itself, which makes each
 new thread slow. PROMISE-B6 forbids a login before a client asks, so nothing else can be done
 ahead.
+
+## 29 December: a pattern with gaps
+
+The answer to Rust's idea of round five. Of our 19,100 instructions for each request of S1max,
+5,900 read the two heads and 2,900 write them. Our own short way, `plain`, ended at the first
+field that changed. The new one takes its place.
+
+**What it does.** A session keeps its last request as it came and as it went on. If the next
+one differs in the path or in a value, those become gaps, up to four. From then on a head
+fits if its fixed parts are the same bytes. Only the values in the gaps are checked, by the
+rules of the parser, and the head that goes on is put together from pieces. No parser runs.
+The heads of answers get the same, which Rust's description does not have.
+
+**What never becomes a gap:** a field with a rule of its own, such as `Host`,
+`Content-Length`, `Connection` or `Via`, a field that did not go on as it came, an empty
+value. A request with a token makes no pattern, nor does one with a `Forwarded` identifier or
+at the level `debug`. A request that does not fit ends the old pattern. After eight that
+did not fit in a row the session stops making new ones, so a client that never repeats
+itself pays for eight.
+
+**For an answer** the pattern counts only if the connection stays open: nothing waits for the
+server, the upload is done and no shutdown runs. A 407 never becomes a pattern. A date that
+the proxy adds is written anew.
+
+**How it is tested.** Two sessions get the same bytes, and only one may use patterns. What
+they send must be the same, for all pairs of 7 request lines and 26 field sections, and for
+5,000 random rows of up to nine requests and answers with changed bytes. 29 faults were
+planted. Eleven of them passed at first, and one of those showed that the test of `HEAD` could
+not fail. Now all fail a test but one: it makes a pattern for a connection that is about to
+close, and that costs only time.
+
+| Instructions for each request, one at a time on one connection | Before | After |
+| --- | --- | --- |
+| Heads that are the same | 34,400 | 27,100, 21 % less |
+| A trace id that changes in each request | 37,900 | 27,500, 27 % less |
+
+The race has to say what that means in time. An idle connection that has had some requests
+keeps 5.7 KiB in place of 3.3, which is 1.2 MiB for 500 of them.
+
+`tools/profile.sh` now trains with a changing field too. Without that the compiler takes the
+gaps for code that nobody runs.
