@@ -984,12 +984,14 @@ On the laptop S1max was 154,000 to 156,000 requests a second with and without a 
 
 The clean-up of the comments moved these here.
 
-- Closing log lines go out in batches after 5 ms. A goroutine for each line grew its small stack
-  inside `slog`, and each single line woke a thread.
-- `getrandom` is called directly. The call of `crypto/rand` wakes Go's watcher thread, which
+- The closing log lines of the event loops go out in batches after 5 ms. A goroutine for each line
+  grew its small stack inside `slog`, and each single line woke a thread.
+- `getrandom` is called directly. The call of `crypto/rand` can wake Go's watcher thread, which
   costs more than the call itself for a few bytes.
-- One goroutine watches all tunnel set-ups. Contexts of the standard library with a timer, and a
-  ticker for the client, cost more than the rest of a set-up that ends within a millisecond.
-- The deadline of a loop stays until it is reached. Setting it anew for each byte costs more.
-- Multipath TCP is off on the listener. A kernel without it looks for a module first, and one
-  with it does more work for each connection.
+- One goroutine watches the tunnel set-ups outside the event loops. Contexts of the standard
+  library with a timer, and a ticker for the client, cost more than the rest of a set-up that ends
+  within a millisecond.
+- The deadline of a loop moves only when it has to be earlier. Setting it anew for each byte costs
+  more.
+- Multipath TCP is off on the listener. A kernel without it looks for a module first, and one with
+  it does more work for each connection.
