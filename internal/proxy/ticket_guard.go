@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/jcmturner/gokrb5/v8/iana/errorcode"
 	"github.com/jcmturner/gokrb5/v8/messages"
 )
 
@@ -121,7 +122,7 @@ type ticketAttempt struct {
 	tgt                             *heldTicket
 	service                         *serviceTicket
 	refusal                         error
-	missing, marked, spent          bool
+	missing, knownRejected, spent   bool
 	sent, proof, accepted, rejected bool
 	fingerprint                     [32]byte
 }
@@ -133,7 +134,8 @@ type ticketRefusal struct {
 
 func kdcConfigurationError(err error) bool {
 	var kdc messages.KRBError
-	return errors.As(err, &kdc) && (kdc.ErrorCode == 6 || kdc.ErrorCode == 7 || kdc.ErrorCode == 23)
+	return errors.As(err, &kdc) && (kdc.ErrorCode == errorcode.KDC_ERR_C_PRINCIPAL_UNKNOWN ||
+		kdc.ErrorCode == errorcode.KDC_ERR_S_PRINCIPAL_UNKNOWN || kdc.ErrorCode == errorcode.KDC_ERR_KEY_EXPIRED)
 }
 
 func (p *Gokrb5TokenProvider) refusal(now time.Time, local bool, err error) error {
@@ -246,13 +248,17 @@ func (p *Gokrb5TokenProvider) startAttempt(now time.Time, challenge bool) *ticke
 		tgt := *p.tgt
 		a.tgt = &tgt
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), now.Add(30*time.Second))
+	ctx, cancel := context.WithDeadline(context.Background(), now.Add(attemptTimeout))
 	a.cancel, p.flight = cancel, a
 	go p.acquire(ctx, a)
 	return a
 }
 
-const passwordReadLimit = 5 * time.Second
+const (
+	attemptTimeout    = 30 * time.Second
+	passwordReadLimit = 5 * time.Second
+	passwordGlance    = 10 * time.Millisecond
+)
 
 func (p *Gokrb5TokenProvider) attemptPassword(ctx context.Context) ([]byte, error) {
 	if p.passwordFile == "" {
@@ -316,8 +322,8 @@ func (p *Gokrb5TokenProvider) passwordFor(ctx context.Context, a *ticketAttempt)
 	}
 	a.missing = len(pass) == 0
 	a.fingerprint = p.passwordFingerprint(pass)
-	a.marked = p.passwordRejected && a.fingerprint == p.rejectedFingerprint
-	if p.passwordRejected && !a.marked && !a.missing {
+	a.knownRejected = p.passwordRejected && a.fingerprint == p.rejectedFingerprint
+	if p.passwordRejected && !a.knownRejected && !a.missing {
 		p.logCorrection()
 	}
 	return pass, err
@@ -334,7 +340,7 @@ func (p *Gokrb5TokenProvider) admit(ctx context.Context, a *ticketAttempt) error
 		}
 		wait := open && !p.passwordRejected
 		p.mu.Unlock()
-		quick, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+		quick, cancel := context.WithTimeout(ctx, passwordGlance)
 		defer cancel()
 		pass, err := p.passwordFor(quick, a)
 		clear(pass)
@@ -343,7 +349,7 @@ func (p *Gokrb5TokenProvider) admit(ctx context.Context, a *ticketAttempt) error
 		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		return p.refusal(p.now(), a.missing || a.marked, nil)
+		return p.refusal(p.now(), a.missing || a.knownRejected, nil)
 	}
 	p.mu.Unlock()
 	if a.tgt.due(p.now()) || a.tgt.doubt {
@@ -353,8 +359,8 @@ func (p *Gokrb5TokenProvider) admit(ctx context.Context, a *ticketAttempt) error
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now = p.now()
-	if (a.missing || a.marked || a.spent) && (a.tgt == nil || a.refresh && !a.challenge) {
-		return p.refusal(now, a.missing || a.marked, nil)
+	if (a.missing || a.knownRejected || a.spent) && (a.tgt == nil || a.refresh && !a.challenge) {
+		return p.refusal(now, a.missing || a.knownRejected, nil)
 	}
 	if p.guard.failures >= p.guard.threshold {
 		logBreakerTransition("open", "half-open")
@@ -402,7 +408,7 @@ func (p *Gokrb5TokenProvider) acquire(ctx context.Context, a *ticketAttempt) {
 		g.expire(now)
 	}
 	if err != nil {
-		if a.sent || a.tgt != nil || !a.missing && !a.marked {
+		if a.sent || a.tgt != nil || !a.missing && !a.knownRejected {
 			from := "half-open"
 			if g.failures < g.threshold {
 				from = "closed"
@@ -413,7 +419,7 @@ func (p *Gokrb5TokenProvider) acquire(ctx context.Context, a *ticketAttempt) {
 				logBreakerTransition(from, "open")
 			}
 		}
-		a.refusal = p.refusal(now, !p.tgt.usable(now) && (a.missing || a.marked || a.rejected), err)
+		a.refusal = p.refusal(now, !p.tgt.usable(now) && (a.missing || a.knownRejected || a.rejected), err)
 		return
 	}
 	if g.failures >= g.threshold {

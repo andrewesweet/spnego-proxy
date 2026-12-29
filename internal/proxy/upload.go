@@ -47,9 +47,9 @@ type upload struct {
 	ended bool
 	err   error
 
-	mu       sync.Mutex
-	answered bool
-	surplus  bool
+	mu           sync.Mutex
+	besideAnswer bool
+	surplus      bool
 }
 
 func startUpload(client net.Conn, reader *headReader, server *responseConn, expect bool, send func() error) *upload {
@@ -69,7 +69,7 @@ func startUpload(client net.Conn, reader *headReader, server *responseConn, expe
 func (u *upload) failed() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.answered {
+	if u.besideAnswer {
 		_ = closeWrite(u.server.Conn)
 		return
 	}
@@ -79,8 +79,8 @@ func (u *upload) failed() {
 func (u *upload) goOn() bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.answered = !u.server.aborted.Load()
-	return u.answered
+	u.besideAnswer = !u.server.aborted.Load()
+	return u.besideAnswer
 }
 
 func (u *upload) wait() {

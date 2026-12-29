@@ -26,14 +26,14 @@ func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 // lateTickets delays the second write of a TLS 1.3 server, which holds the session tickets.
 type lateTickets struct {
 	net.Conn
-	delay  time.Duration
-	writes int
-	got    atomic.Int64
+	delay      time.Duration
+	writes     int
+	fromClient atomic.Int64
 }
 
 func (c *lateTickets) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	c.got.Add(int64(n))
+	c.fromClient.Add(int64(n))
 	return n, err
 }
 
@@ -141,9 +141,9 @@ func TestTLSRecordsWithoutTunnelBytesAreNoProgress(t *testing.T) {
 				if tc.keyUpdate {
 					go func() {
 						time.Sleep(event)
-						before := served.got.Load()
+						before := served.fromClient.Load()
 						_, _ = far.Write(firstKeyUpdate(t, keyLog.String()))
-						if synctest.Wait(); served.got.Load() == before {
+						if synctest.Wait(); served.fromClient.Load() == before {
 							t.Error("nobody answered the key update")
 						}
 					}()

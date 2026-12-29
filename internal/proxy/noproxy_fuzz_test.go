@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func scopeNoProxyForDifferential(raw string) (string, bool) {
+func patternsTheReferenceKnows(raw string) (string, bool) {
 	var kept []string
 	for tok := range strings.SplitSeq(raw, ",") {
 		tok = strings.TrimSpace(tok)
@@ -113,7 +113,7 @@ func FuzzNoProxyMatch(f *testing.F) {
 	f.Fuzz(func(t *testing.T, rawPatterns, rawHost string) {
 		_, _ = NewNoProxyMatcher(rawPatterns).Match(rawHost)
 
-		scoped, ok := scopeNoProxyForDifferential(rawPatterns)
+		scoped, ok := patternsTheReferenceKnows(rawPatterns)
 		if !ok {
 			return
 		}

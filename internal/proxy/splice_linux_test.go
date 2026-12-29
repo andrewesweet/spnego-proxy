@@ -42,8 +42,8 @@ func TestSplicerClosesDirtyPipe(t *testing.T) {
 	if open := openPipeEnds(pipe); open != 0 {
 		t.Errorf("%d ends of the pipe are still open", open)
 	}
-	if s.held != 0 {
-		t.Errorf("still holds %d bytes", s.held)
+	if s.inPipe != 0 {
+		t.Errorf("still holds %d bytes", s.inPipe)
 	}
 }
 

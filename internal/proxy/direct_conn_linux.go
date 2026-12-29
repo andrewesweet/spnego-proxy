@@ -26,10 +26,10 @@ type directConn struct {
 	out     []byte
 	outErr  syscall.Errno
 
-	limits sync.Mutex
-	limit  time.Time
-	armed  time.Time
-	known  bool
+	limits     sync.Mutex
+	limit      time.Time
+	armed      time.Time
+	armedKnown bool
 }
 
 func newDirectConn(conn net.Conn) net.Conn {
@@ -53,10 +53,10 @@ func plainConn(conn net.Conn) net.Conn {
 	}
 	c.limits.Lock()
 	defer c.limits.Unlock()
-	if !c.known || !c.armed.Equal(c.limit) {
+	if !c.armedKnown || !c.armed.Equal(c.limit) {
 		_ = c.tcp.SetReadDeadline(c.limit)
 	}
-	c.known = false
+	c.armedKnown = false
 	return c.tcp
 }
 
@@ -100,18 +100,18 @@ func (c *directConn) rearm() bool {
 }
 
 func (c *directConn) arm() {
-	c.armed, c.known = c.limit, c.tcp.SetReadDeadline(c.limit) == nil
+	c.armed, c.armedKnown = c.limit, c.tcp.SetReadDeadline(c.limit) == nil
 }
 
 func (c *directConn) SetReadDeadline(t time.Time) error {
 	c.limits.Lock()
 	defer c.limits.Unlock()
 	c.limit = t
-	if c.known && (t.IsZero() || !c.armed.IsZero() && !t.Before(c.armed)) {
+	if c.armedKnown && (t.IsZero() || !c.armed.IsZero() && !t.Before(c.armed)) {
 		return nil
 	}
 	c.arm()
-	if !c.known {
+	if !c.armedKnown {
 		return net.ErrClosed
 	}
 	return nil

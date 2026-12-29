@@ -25,6 +25,7 @@ const (
 	plainRequest = "GET http://a.example/first HTTP/1.1\r\nHost: a.example\r\n\r\n"
 	plainAnswer  = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nplain"
 	relayPause   = 15 * time.Millisecond
+	pause        = ""
 )
 
 func inLoop(client net.Addr) bool {
@@ -81,39 +82,39 @@ var relayScripts = []relayScript{
 	{name: "plain requests", stays: true, requests: []string{get(), get("X-A: b\r\n"), get()}, answers: [][]string{{plainAnswer}}},
 	{name: "a body with its head", stays: true, requests: []string{post(4, "body"), get()}, answers: [][]string{{plainAnswer}}},
 	{name: "an empty body", stays: true, requests: []string{post(0, ""), get()}, answers: [][]string{{plainAnswer}}},
-	{name: "an answer in parts", stays: true, requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", "", "one", "", "two", "", "xyz"}, {plainAnswer}}},
+	{name: "an answer in parts", stays: true, requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", pause, "one", pause, "two", pause, "xyz"}, {plainAnswer}}},
 	{name: "an answer with fields", stays: true, requests: []string{get()}, answers: [][]string{{answer("404 Not Found", "Keep-Alive: x\r\nDate: today\r\nVia: 1.1 other\r\nProxy-Authenticate: Basic\r\n", "gone")}}},
-	{name: "a body after its head", requests: []string{post(4, ""), "", "bo", "", "dy", get()}, answers: [][]string{{plainAnswer}}},
+	{name: "a body after its head", requests: []string{post(4, ""), pause, "bo", pause, "dy", get()}, answers: [][]string{{plainAnswer}}},
 	{name: "a long answer", requests: []string{get(), get()}, answers: [][]string{{answer("200 OK", "", strings.Repeat("long ", 60_000))}, {plainAnswer}}},
 	{name: "an answer larger than one read", requests: []string{get(), get()}, answers: [][]string{{answer("200 OK", "", strings.Repeat("x", 40_000))}, {plainAnswer}}},
 	{name: "pipelined requests", requests: []string{get("X-N: 1\r\n") + get("X-N: 2\r\n") + post(3, "abc") + get("X-N: 4\r\n")}, answers: [][]string{{plainAnswer}}},
-	{name: "a request before the answer to the last", requests: []string{get("X-N: 1\r\n"), "", get("X-N: 2\r\n")}, answers: [][]string{{"", "", "", plainAnswer}, {plainAnswer}}},
-	{name: "interim answers", requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 103 Early Hints\r\nLink: a\r\n\r\n", "", "HTTP/1.1 102 Processing\r\n\r\n" + plainAnswer}, {plainAnswer}}},
-	{name: "Expect", requests: []string{post(4, "", "Expect: 100-continue\r\n"), "", "", "body"}, early: 1, answers: [][]string{{"HTTP/1.1 100 Continue\r\n\r\n", "", "", "", plainAnswer}}},
+	{name: "a request before the answer to the last", requests: []string{get("X-N: 1\r\n"), pause, get("X-N: 2\r\n")}, answers: [][]string{{pause, pause, pause, plainAnswer}, {plainAnswer}}},
+	{name: "interim answers", requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 103 Early Hints\r\nLink: a\r\n\r\n", pause, "HTTP/1.1 102 Processing\r\n\r\n" + plainAnswer}, {plainAnswer}}},
+	{name: "Expect", requests: []string{post(4, "", "Expect: 100-continue\r\n"), pause, pause, "body"}, early: 1, answers: [][]string{{"HTTP/1.1 100 Continue\r\n\r\n", pause, pause, pause, plainAnswer}}},
 	{name: "HEAD", requests: []string{"HEAD http://a.example/x HTTP/1.1\r\nHost: a.example\r\n\r\n", get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n"}, {plainAnswer}}},
 	{name: "204", requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 204 No Content\r\n\r\n"}, {plainAnswer}}},
 	{name: "304", requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 304 Not Modified\r\nContent-Length: 500\r\n\r\n"}, {plainAnswer}}},
-	{name: "an answer that ends with its connection", end: "close", requests: []string{get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\n\r\nsome", "", " bytes"}}},
-	{name: "the same after a reset", end: "reset", requests: []string{get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\n\r\nsome", "", ""}}},
-	{name: "a chunked answer", requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n", "", "0\r\n\r\n"}, {plainAnswer}}},
-	{name: "a chunked request", requests: []string{"POST http://a.example/x HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n", "", "0\r\n\r\n", get()}, answers: [][]string{{plainAnswer}}},
+	{name: "an answer that ends with its connection", end: "close", requests: []string{get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\n\r\nsome", pause, " bytes"}}},
+	{name: "the same after a reset", end: "reset", requests: []string{get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\n\r\nsome", pause, pause}}},
+	{name: "a chunked answer", requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n", pause, "0\r\n\r\n"}, {plainAnswer}}},
+	{name: "a chunked request", requests: []string{"POST http://a.example/x HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n", pause, "0\r\n\r\n", get()}, answers: [][]string{{plainAnswer}}},
 	{name: "407", requests: []string{get(), get()}, answers: [][]string{{upstream407WireResponse}, {plainAnswer}}},
 	{name: "407 every time", requests: []string{get(), get(), get()}, answers: [][]string{{upstream407WireResponse}}},
-	{name: "an answer before the end of the request", requests: []string{post(8, "half"), "", "", "", "rest", get()}, early: 4, answers: [][]string{{plainAnswer}}},
-	{name: "a refusal before the end of the request", end: "close", requests: []string{post(8, "half"), "", "", ""}, early: 4, answers: [][]string{{answer("413 Too Large", "Connection: close\r\n", "no")}}},
-	{name: "bytes that nobody asked for", requests: []string{get(), "", "", get()}, answers: [][]string{{plainAnswer + "HTTP/1.1 200 OK\r\n"}, {plainAnswer}}},
-	{name: "the same later", requests: []string{get(), "", "", "", get()}, answers: [][]string{{plainAnswer, "", "HTTP/1.1 200 OK\r\n"}, {plainAnswer}}},
-	{name: "the server closes an idle connection", end: "close", requests: []string{get(), "", "", get()}, answers: [][]string{{plainAnswer}}},
-	{name: "the server resets an idle connection", end: "reset", requests: []string{get(), "", "", get()}, answers: [][]string{{plainAnswer}}},
-	{name: "no answer but the end", end: "close", requests: []string{get()}, answers: [][]string{{""}}},
-	{name: "no answer but a reset", end: "reset", requests: []string{get()}, answers: [][]string{{""}}},
+	{name: "an answer before the end of the request", requests: []string{post(8, "half"), pause, pause, pause, "rest", get()}, early: 4, answers: [][]string{{plainAnswer}}},
+	{name: "a refusal before the end of the request", end: "close", requests: []string{post(8, "half"), pause, pause, pause}, early: 4, answers: [][]string{{answer("413 Too Large", "Connection: close\r\n", "no")}}},
+	{name: "bytes that nobody asked for", requests: []string{get(), pause, pause, get()}, answers: [][]string{{plainAnswer + "HTTP/1.1 200 OK\r\n"}, {plainAnswer}}},
+	{name: "the same later", requests: []string{get(), pause, pause, pause, get()}, answers: [][]string{{plainAnswer, pause, "HTTP/1.1 200 OK\r\n"}, {plainAnswer}}},
+	{name: "the server closes an idle connection", end: "close", requests: []string{get(), pause, pause, get()}, answers: [][]string{{plainAnswer}}},
+	{name: "the server resets an idle connection", end: "reset", requests: []string{get(), pause, pause, get()}, answers: [][]string{{plainAnswer}}},
+	{name: "no answer but the end", end: "close", requests: []string{get()}, answers: [][]string{{pause}}},
+	{name: "no answer but a reset", end: "reset", requests: []string{get()}, answers: [][]string{{pause}}},
 	{name: "half an answer and the end", end: "close", requests: []string{get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfour"}}},
-	{name: "half an answer, a pause and a reset", end: "reset", requests: []string{get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfour", "", ""}}},
+	{name: "half an answer, a pause and a reset", end: "reset", requests: []string{get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfour", pause, pause}}},
 	{name: "half a head and the end", end: "close", requests: []string{get()}, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-"}}},
 	{name: "a head with bare LF", requests: []string{get(), get()}, answers: [][]string{{"HTTP/1.1 200 OK\nContent-Length: 2\n\nab"}, {plainAnswer}}},
 	{name: "not HTTP", requests: []string{get()}, answers: [][]string{{"SSH-2.0-server\r\n\r\n"}}},
-	{name: "the server wants to close", end: "close", requests: []string{get(), "", get()}, answers: [][]string{{answer("200 OK", "Connection: close\r\n", "last")}}},
-	{name: "the client wants to close", requests: []string{get("Connection: close\r\n"), "", get()}, answers: [][]string{{plainAnswer}}},
+	{name: "the server wants to close", end: "close", requests: []string{get(), pause, get()}, answers: [][]string{{answer("200 OK", "Connection: close\r\n", "last")}}},
+	{name: "the client wants to close", requests: []string{get("Connection: close\r\n"), pause, get()}, answers: [][]string{{plainAnswer}}},
 	{name: "HTTP/1.0", requests: []string{"GET http://a.example/x HTTP/1.0\r\nHost: a.example\r\n\r\n"}, answers: [][]string{{plainAnswer}}},
 	{name: "a request for the proxy to refuse", requests: []string{"GET /x HTTP/1.1\r\nHost: a.example\r\n\r\n"}, answers: [][]string{{plainAnswer}}},
 	{name: "a loop of proxies", requests: []string{get("Via: 1.1 " + testPseudonym + "\r\n"), get()}, answers: [][]string{{plainAnswer}}},
@@ -123,10 +124,10 @@ var relayScripts = []relayScript{
 	{name: "a head of an answer that just fits", requests: []string{get(), get()}, answers: [][]string{{answerHead(4096)}, {plainAnswer}}},
 	{name: "a head of an answer that just does not fit", requests: []string{get(), get()}, answers: [][]string{{answerHead(4097)}, {plainAnswer}}},
 	{name: "empty line before the request", requests: []string{"\r\n" + get(), get()}, answers: [][]string{{plainAnswer}}},
-	{name: "CONNECT", early: 1, requests: []string{"CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n", "", "through"}, answers: [][]string{{"HTTP/1.1 200 OK\r\n\r\n"}}},
+	{name: "CONNECT", early: 1, requests: []string{"CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n", pause, "through"}, answers: [][]string{{"HTTP/1.1 200 OK\r\n\r\n"}}},
 	{name: "half a request", requests: []string{"GET http://a.exam"}, limits: func(cfg *Config) { cfg.ReadTimeout = 60 * time.Millisecond }, answers: [][]string{{plainAnswer}}},
-	{name: "no answer in time", requests: []string{get(), get()}, limits: func(cfg *Config) { cfg.ResponseTimeout = 60 * time.Millisecond }, answers: [][]string{{"", "", "", "", "", "", ""}}},
-	{name: "the rest of an answer not in time", requests: []string{get()}, limits: func(cfg *Config) { cfg.ResponseTimeout = 60 * time.Millisecond }, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfour", "", "", "", "", "", ""}}},
+	{name: "no answer in time", requests: []string{get(), get()}, limits: func(cfg *Config) { cfg.ResponseTimeout = 60 * time.Millisecond }, answers: [][]string{{pause, pause, pause, pause, pause, pause, pause}}},
+	{name: "the rest of an answer not in time", requests: []string{get()}, limits: func(cfg *Config) { cfg.ResponseTimeout = 60 * time.Millisecond }, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfour", pause, pause, pause, pause, pause, pause}}},
 }
 
 func TestLoopRelayMatchesGeneralPath(t *testing.T) {
@@ -137,12 +138,12 @@ func TestLoopRelayMatchesGeneralPath(t *testing.T) {
 	scripts := slices.Clone(relayScripts)
 	for at := 1; at < len(get()); at++ {
 		scripts = append(scripts, relayScript{
-			name: fmt.Sprintf("a request cut after %d octets", at), requests: []string{get()[:at], "", get()[at:], get()}, answers: [][]string{{plainAnswer}},
+			name: fmt.Sprintf("a request cut after %d octets", at), requests: []string{get()[:at], pause, get()[at:], get()}, answers: [][]string{{plainAnswer}},
 		})
 	}
 	for at := 1; at < len(plainAnswer); at++ {
 		scripts = append(scripts, relayScript{
-			name: fmt.Sprintf("an answer cut after %d octets", at), requests: []string{get(), get()}, answers: [][]string{{plainAnswer[:at], "", plainAnswer[at:]}, {plainAnswer}},
+			name: fmt.Sprintf("an answer cut after %d octets", at), requests: []string{get(), get()}, answers: [][]string{{plainAnswer[:at], pause, plainAnswer[at:]}, {plainAnswer}},
 		})
 	}
 	t.Run("all", func(t *testing.T) {
@@ -188,7 +189,7 @@ func randomRelayScripts(n int) (scripts []relayScript) {
 			if from.limits != nil || from.end != "" || from.early != 0 || strings.HasPrefix(from.requests[0], "CONNECT") {
 				continue
 			}
-			s.requests = append(append(s.requests, from.requests...), "")
+			s.requests = append(append(s.requests, from.requests...), pause)
 			for range strings.Count(strings.Join(from.requests, ""), " HTTP/1.1\r\n") {
 				s.answers = append(s.answers, from.answers[r.IntN(len(from.answers))])
 			}
@@ -235,7 +236,7 @@ func (s *relayServer) serve(conn net.Conn) {
 			s.take(body)
 		}
 		for _, part := range s.script.answers[min(n, len(s.script.answers)-1)] {
-			if part == "" {
+			if part == pause {
 				time.Sleep(relayPause)
 			}
 			_, _ = io.WriteString(conn, part)
@@ -338,7 +339,7 @@ func runRelayScript(t *testing.T, script relayScript, loop bool, logged *lockedB
 		}
 	}()
 	for _, part := range script.requests {
-		if part == "" {
+		if part == pause {
 			time.Sleep(relayPause)
 			continue
 		}

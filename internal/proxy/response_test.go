@@ -58,12 +58,12 @@ func TestD3_InterimResponseHeaderBytesValidated(t *testing.T) {
 	}
 }
 
-type writeCancellationReleaser struct {
+type releaseOnWriteDeadline struct {
 	net.Conn
 	release func()
 }
 
-func (c writeCancellationReleaser) SetWriteDeadline(t time.Time) error {
+func (c releaseOnWriteDeadline) SetWriteDeadline(t time.Time) error {
 	if !t.IsZero() {
 		c.release()
 	}
@@ -110,7 +110,7 @@ func TestD3_ExpectRaceDoesNotReuseConnection(t *testing.T) {
 		return nil
 	}
 
-	resp, _, writeErr, clientErr, err := exchangeRequest(client, newHeadReader(client), newResponseConn(writeCancellationReleaser{Conn: upstream, release: releaseUpload}, 0), req, writeRequest, func() (*http.Response, error) {
+	resp, _, writeErr, clientErr, err := exchangeRequest(client, newHeadReader(client), newResponseConn(releaseOnWriteDeadline{Conn: upstream, release: releaseUpload}, 0), req, writeRequest, func() (*http.Response, error) {
 		return final, nil
 	})
 	if resp != nil {

@@ -9,7 +9,7 @@ import (
 
 type (
 	loopTunnel struct{}
-	loopHalf   struct{ writing bool }
+	loopHalf   struct{ destinationFailed bool }
 )
 
 func (*tunnel) joinLoop(func()) bool { return false }

@@ -140,7 +140,7 @@ func (h *tunnelHalf) idleCopy(clock *tunnelClock) (int64, error) {
 		}
 		n, err := io.Copy(out, src)
 		var op *net.OpError
-		h.writing = errors.As(err, &op) && op.Op == "write"
+		h.destinationFailed = errors.As(err, &op) && op.Op == "write"
 		return n, err
 	}
 	bufp := copyBufPool.Get().(*[]byte)
@@ -165,7 +165,7 @@ func (h *tunnelHalf) idleCopy(clock *tunnelClock) (int64, error) {
 			nw, writeErr := (watchedWriter{dst, clock}).Write(buf[:n])
 			total += int64(nw)
 			if writeErr != nil {
-				h.writing = true
+				h.destinationFailed = true
 				return total, writeErr
 			}
 		}
@@ -377,7 +377,7 @@ func (t *tunnel) forward(i int, done chan<- halfResult) {
 			t.clock.watchWrite()
 			err = tc.CloseWrite()
 			t.clock.writeDone()
-			h.writing = err != nil
+			h.destinationFailed = err != nil
 		}
 	}
 	if err != nil {
@@ -404,7 +404,7 @@ func (t *tunnel) ended(r halfResult) {
 			t.cut("idle_timeout")
 		case isTimeoutError(r.err):
 			t.cut("write_timeout")
-		case h.writing || errors.Is(r.err, syscall.EPIPE):
+		case h.destinationFailed || errors.Is(r.err, syscall.EPIPE):
 			t.cut(abortReason(1 - i))
 		default:
 			t.cut(abortReason(i))
@@ -542,7 +542,7 @@ func (h *tunnelHalf) copy(clock *tunnelClock) error {
 		}
 		h.agreement = nil
 		if err != nil {
-			h.writing = true
+			h.destinationFailed = true
 			return err
 		}
 	}
