@@ -1143,6 +1143,37 @@ fn new_pair(tunnels: u64) -> Pair
     p
 }
 
+fn Pair.busy(mut p: Pair, tunnels: u64) needs { std.sys.Net, Sockets, OpenSsl } {
+    for i in 0..tunnels { say(mut p.servers[i], "x") }
+}
+
+test "a loop takes more waiting clients in a turn the more sockets are ready" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let tunnels = 2 * READY_FOR_ONE_MORE
+        let cases: Vec<(u64, u64)> = [(0, 1), (READY_FOR_ONE_MORE - 2, 1), (tunnels, 3)]
+        for (ready, expected) in cases {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let port = (try std.sys.Net.local_port(listener)).ok() ?? 0
+            let _ = try std.sys.Net.set_nonblocking(listener, true)
+            let door = std.os.into_raw(move listener)
+            let waiting: Vec<Wire> = []
+            for _ in 0..5 {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                waiting.push(wire_on(std.os.into_raw(move fd)))
+            }
+            let p = new_pair(tunnels)?
+            p.hub.listener = door
+            p.one.watch_listener(p.hub, true)
+            p.busy(ready)
+            let turned = try p.one.turn(p.hub, mut p.ready)
+            let taken = p.one.live - tunnels
+            waiting.drain_with { move w => close_wire(move w) }
+            p.end()
+            assert turned.is_ok() && taken == expected
+        }
+    }
+}
+
 fn Pair.hand_over(mut p: Pair) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl } {
     assert p.hub.sleeper(0, 100 * LOOK) is .Some(1)
     let slot = p.one.lift(0)
