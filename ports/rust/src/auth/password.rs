@@ -311,6 +311,15 @@ impl Budget {
     }
 }
 
+/// How a login ends that leaves a TGT to use.
+#[must_use]
+#[derive(PartialEq, Eq)]
+enum Tgt {
+    New,
+    /// The KDC gave no new one, and the old one has not expired.
+    Kept,
+}
+
 pub struct PasswordSource<L: Login> {
     login: L,
     input: Input,
@@ -387,7 +396,7 @@ impl<L: Login> PasswordSource<L> {
         })
     }
 
-    fn log_in(&mut self, deadline: Instant) -> Result<(), AuthError> {
+    fn log_in(&mut self, deadline: Instant) -> Result<Tgt, AuthError> {
         let mut proof = Proof {
             input: &mut self.input,
             deadline,
@@ -421,7 +430,7 @@ impl<L: Login> PasswordSource<L> {
             Ok(tickets) => {
                 self.tickets = Some(tickets);
                 self.proven = false;
-                Ok(())
+                Ok(Tgt::New)
             }
             Err(
                 LoginError::Rejected(_)
@@ -433,7 +442,7 @@ impl<L: Login> PasswordSource<L> {
                 .as_ref()
                 .is_some_and(|t| SystemTime::now() < t.expires()) =>
             {
-                Ok(())
+                Ok(Tgt::Kept)
             }
             Err(error) => Err(self.failure(error, false)),
         }
@@ -448,7 +457,7 @@ impl<L: Login> PasswordSource<L> {
             || ((self.doubtful || self.due().is_some_and(|at| SystemTime::now() >= at))
                 && self.login_bar(Instant::now(), deadline).is_none());
         if login {
-            self.log_in(deadline)?;
+            let _ = self.log_in(deadline)?;
         }
         loop {
             let tickets = self
@@ -468,8 +477,7 @@ impl<L: Login> PasswordSource<L> {
                     if self.login_bar(Instant::now(), deadline).is_some() {
                         return Err(failure);
                     }
-                    self.log_in(deadline)?;
-                    if self.proven {
+                    if self.log_in(deadline)? == Tgt::Kept {
                         return Err(failure);
                     }
                 }
