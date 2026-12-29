@@ -1,0 +1,29 @@
+{
+  "name": "goose",
+  "dir": "ports/goose",
+  "build": {
+    "release": "\"$HOME/.local/share/goose-toolchain/939062aa/bin/goose\" build --cc /usr/bin/clang-20 --stack-reserve 16M -o \"$OUT\" src/main.goose",
+    "dev": "\"$HOME/.local/share/goose-toolchain/939062aa/bin/goose\" build --debug --cc /usr/bin/clang-20 --stack-reserve 16M -o \"$OUT\" src/main.goose"
+  },
+  "env": {
+    "SPNEGO_PROXY_LOOPS": "$WORKERS"
+  },
+  "edit_file": "src/main.goose",
+  "edit_from": "patterns.append(env_or(\"NO_PROXY\"))",
+  "edit_to": "patterns.append(env_or(\"no_proxy\"))",
+  "check": [
+    {
+      "name": "format",
+      "run": "./test.sh format"
+    },
+    {
+      "name": "lint",
+      "run": "./test.sh lint"
+    },
+    {
+      "name": "test",
+      "run": "./test.sh unit"
+    }
+  ],
+  "native": {}
+}
