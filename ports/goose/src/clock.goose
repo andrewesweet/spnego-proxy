@@ -64,4 +64,16 @@ fn imf(seconds: i64) -> u8[..32] {
     return out;
 }
 
+// 19941115081231Z
+fn kerberos(out: u8[>..]&, seconds: i64) {
+    let t = civil(seconds);
+    format_int(out, t.year, 10, 4, '0');
+    two(out, t.month);
+    two(out, t.day);
+    two(out, t.hour);
+    two(out, t.minute);
+    two(out, t.second);
+    out.push('Z');
+}
+
 fn date() -> u8[..32] { imf(time_ns() / 1000000000) }

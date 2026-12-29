@@ -23,11 +23,10 @@ These belong to the design. They were not chosen by measurement of the finished 
 ## Foreign functions
 
 Goose has no `unsafe`. Its counterpart is a call into a library, where no check of the compiler reaches.
-The sources declare 151 functions in five libraries: libc 76, libkrb5 42, libssl 24, libcrypto 8, libresolv 1.
+The sources declare 151 functions in six libraries: libc 78, libkrb5 36, libk5crypto 4, libssl 24, libcrypto 8, libresolv 1.
 They call them at 249 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
 declared structures and numbers with the C headers. `tests/signatures.py` compares the
-result and the parameters of each function with the headers, by size and as a number or a pointer. One function,
-`krb5_set_debugging_time`, is exported by MIT but in no header. Only the test of the authenticators speaks for it.
+result and the parameters of each function with the headers, by size and as a number or a pointer.
 
 ## The compiler at commit 939062aa
 

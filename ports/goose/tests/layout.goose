@@ -9,6 +9,8 @@ import kdc;
 
 extern "libc.so.6" {
     fn at(p: krb::Creds&, from: u64, n: u64) -> u64 = "memmove";
+    fn at(p: krb::Principal&, from: u64, n: u64) -> u64 = "memmove";
+    fn at(p: krb::Sealed&, from: u64, n: u64) -> u64 = "memmove";
     fn at(p: sys::EpollEvent&, from: u64, n: u64) -> u64 = "memmove";
     fn at(p: sys::Linger&, from: u64, n: u64) -> u64 = "memmove";
     fn at(p: sys::AddrInfo&, from: u64, n: u64) -> u64 = "memmove";
@@ -21,6 +23,8 @@ fn main() {
         authtime: 8, starttime: 9, endtime: 10, renew_till: 11, is_skey: 12, ticket_flags: 13, addresses: 14,
         ticket:   krb::Data { 15, 16, 17 }, second_ticket: krb::Data { 18, 19, 20 }, authdata: 21,
     };
+    var n = krb::Principal { 1, krb::Data { 2, 3, 4 }, 5, 6, 7 };
+    var s = krb::Sealed { 1, 2, 3, krb::Data { 4, 5, 6 } };
     var e = sys::EpollEvent { 1, 2 };
     var l = sys::Linger { 1, 2 };
     var i = sys::AddrInfo { flags: 1, family: 2, socktype: 3, protocol: 4, addrlen: 5, addr: 6, canon: 7, next: 8 };
@@ -31,6 +35,8 @@ fn main() {
     sys::literal("::1", 8080, b);
     var out: u8[>..] = [];
     ffi::bytes(at(c, 0, 0), 120, out);
+    ffi::bytes(at(n, 0, 0), 40, out);
+    ffi::bytes(at(s, 0, 0), 32, out);
     ffi::bytes(at(e, 0, 0), 12, out);
     ffi::bytes(at(l, 0, 0), 8, out);
     ffi::bytes(at(i, 0, 0), 48, out);
