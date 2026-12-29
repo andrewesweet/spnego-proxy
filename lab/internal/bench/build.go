@@ -115,7 +115,7 @@ exit $st`
 	for k, v := range extraEnv {
 		envMap[k] = v
 	}
-	envList := filteredEnv(os.Environ())
+	envList := withoutBuildCaches(os.Environ())
 	for k, v := range envMap {
 		envList = append(envList, k+"="+v)
 	}
@@ -147,13 +147,14 @@ exit $st`
 	return seconds, peakBytes, binBytes, nil
 }
 
-func filteredEnv(env []string) []string {
+func withoutBuildCaches(env []string) []string {
 	out := env[:0:0]
 	for _, kv := range env {
 		name, _, _ := strings.Cut(kv, "=")
 		switch name {
 		case "OUT", "GOCACHE", "GOPROXY", "LAB_BUILD_DIR", "LAB_BUILD_CMD", "LAB_TIME_FILE", "LAB_PEAK_FILE",
-			"RUSTC_WRAPPER", "CARGO_TARGET_DIR", "BLOOD_CACHE_DIR", "BLOOD_OBJ_CACHE", "BLOOD_PKG_CACHE", "BLOOD_DB":
+			"RUSTC_WRAPPER", "CARGO_TARGET_DIR", "BLOOD_CACHE_DIR", "BLOOD_OBJ_CACHE", "BLOOD_PKG_CACHE", "BLOOD_DB",
+			"GOOSE_HOME":
 			continue
 		}
 		out = append(out, kv)
@@ -166,6 +167,7 @@ func buildCacheEnv(cacheRoot string) (map[string]string, error) {
 		"GOCACHE":          filepath.Join(cacheRoot, "go"),
 		"CARGO_TARGET_DIR": filepath.Join(cacheRoot, "cargo"),
 		"BLOOD_CACHE_DIR":  filepath.Join(cacheRoot, "blood"),
+		"GOOSE_HOME":       filepath.Join(cacheRoot, "goose"),
 	}
 	for _, d := range dirs {
 		if err := os.MkdirAll(d, 0o755); err != nil {

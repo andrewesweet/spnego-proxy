@@ -163,6 +163,9 @@ func collectVersions(ctx context.Context, root string) (string, map[string]strin
 		"git":    commandVersion(ctx, root, "git", "--version"),
 		"net":    cmp.Or(os.Getenv("LAB_NET"), "host"),
 	}
+	if pin, ok, err := env.PinnedToolchain(filepath.Join(root, "lab", "toolchains.json"), "goose"); err == nil && ok {
+		versions["goose"] = compilerVersion(ctx, root, "goose", "sh", "-c", pin.Run)
+	}
 	return labRevision(), versions
 }
 
