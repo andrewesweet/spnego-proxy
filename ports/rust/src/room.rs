@@ -11,6 +11,7 @@ const MOST: u32 = 256 * 1024;
 const OPEN: u32 = 1 << 30;
 const QUICK: Duration = Duration::from_millis(100);
 const SLOW: Duration = Duration::from_millis(400);
+const AWAY: Duration = Duration::from_millis(5);
 
 /// The socket of the reader remembers its size, so a quick one starts its next body without a bound.
 #[derive(Debug)]
@@ -18,6 +19,7 @@ pub(crate) struct Room<'a> {
     reader: &'a TcpStream,
     writer: &'a TcpStream,
     size: u32,
+    held: bool,
     passed: usize,
     waited: Duration,
 }
@@ -31,15 +33,14 @@ impl<'a> Room<'a> {
             reader,
             writer,
             size: known,
+            held: false,
             passed: 0,
             waited: Duration::ZERO,
         };
         if known == 0 {
             room.resize(LEAST);
         }
-        if room.size == LEAST {
-            hold_receive_buffer(writer, true);
-        }
+        room.hold(room.size == LEAST);
         room
     }
 
@@ -55,6 +56,13 @@ impl<'a> Room<'a> {
     /// As much as may be read for it at once.
     pub(crate) fn size(&self) -> usize {
         self.size as usize
+    }
+
+    /// A proxy that has to wait for the writer has no slow reader, and a writer far away needs a large buffer.
+    pub(crate) fn fetched(&mut self, waited: Duration) {
+        if waited >= AWAY {
+            self.hold(false);
+        }
     }
 
     pub(crate) fn passed(&mut self, count: usize, waited: Duration) {
@@ -73,10 +81,15 @@ impl<'a> Room<'a> {
         self.passed = 0;
         self.waited = Duration::ZERO;
         if size != self.size {
-            if size == LEAST || self.size == LEAST {
-                hold_receive_buffer(self.writer, size == LEAST);
-            }
             self.resize(size);
+            self.hold(size == LEAST);
+        }
+    }
+
+    fn hold(&mut self, hold: bool) {
+        if hold != self.held {
+            hold_receive_buffer(self.writer, hold);
+            self.held = hold;
         }
     }
 
@@ -88,9 +101,7 @@ impl<'a> Room<'a> {
 
 impl Drop for Room<'_> {
     fn drop(&mut self) {
-        if self.size == LEAST {
-            hold_receive_buffer(self.writer, false);
-        }
+        self.hold(false);
     }
 }
 
@@ -173,5 +184,12 @@ mod tests {
         let known = Room::new(&reader, &writer);
         assert_eq!(known.size(), LEAST as usize);
         assert!(is_held(&writer));
+        drop(known);
+
+        let mut far = Room::new(&reader, &writer);
+        far.fetched(AWAY / 2);
+        assert!(is_held(&writer));
+        far.fetched(AWAY);
+        assert!(!is_held(&writer));
     }
 }

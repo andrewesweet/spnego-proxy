@@ -588,6 +588,7 @@ where
         let left = usize::try_from(decoder.plain().unwrap_or(0)).unwrap_or(usize::MAX);
         let most = room.as_ref().map_or(left, |room| left.min(room.size()));
         let take = poll_fn(|cx| splice.poll_take(cx, from, most));
+        let asked = Instant::now();
         let count = match (&mut source.patience, source.listener) {
             (Some((patience, alarm)), _) => patience.wait(alarm, take).await,
             (None, Some(listener)) => listener.hear(take).await,
@@ -613,6 +614,7 @@ where
             }
         }
         if let Some(room) = &mut room {
+            room.fetched(start - asked);
             room.passed(count, start.elapsed());
         }
         // With little room the pieces are small, however much the sender has.
