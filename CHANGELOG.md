@@ -6,6 +6,47 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [2.0.0] - 2026-12-29
+
+### Breaking
+- Reject oversized password files before login
+- Validate HTTP messages and bound waits for responses
+- Share Kerberos attempts and pause unconfirmed password logins
+- Refuse excess connections and bound tunnel shutdown
+- Validate HTTP heads and apply CONNECT and connection reuse rules
+- Classify ticket failures and honour Kerberos discovery and validity limits
+- Disable the request deadline at a zero read timeout
+- Retain end-to-end fields on successful CONNECT responses
+- Add a missing Date to successful upstream CONNECT responses
+
+
+### Changed
+- Reuse buffers for plain HTTP and relay tunnel bytes on Linux
+- Reuse service ticket data when creating fresh authenticators
+
+### Fixed
+- Handle shutdown signals before opening the listener
+- Stagger address families within the remaining dial budget
+- Apply keepalive and shutdown deadlines to both ends of a tunnel
+- Omit user information from local TRACE responses
+- Screen request targets in logs and local TRACE responses
+- Report request parse failures without quoting input
+- Survive a malformed reply from the KDC
+- Reject HTTP/1.0 requests with transfer coding
+- Keep password file reads within the login deadline
+- Stop polling idle tunnel sockets
+- Distinguish a TCP reset from a half-close on macOS
+- Allow tunnel uploads while the CONNECT response is blocked
+- Report a Kerberos configuration parser failure at startup
+- Identify the CONNECT setup step and timeout flag
+- Omit user information from malformed CONNECT diagnostics
+- Preserve time for service tickets during slow password reads
+- Resume password reads after replacing an unattended pipe
+- Wait for password pipe writers between login reads
+- Reject incomplete request targets before forwarding or echoing
+- Bound password checks during a login pause
+- Blame the limit that ended the attempt
+
 ## [1.3.13] - 2026-12-28
 
 
@@ -225,6 +266,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Default -connect-ports to 443 instead of allowing all ports
 - Return 502 instead of raw relay when upstream response is unparseable
 - Zero password bytes after Kerberos client initialization
+[2.0.0]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.13...v2.0.0
 [1.3.13]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.12...v1.3.13
 [1.3.12]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.11...v1.3.12
 [1.3.11]: https://github.com/andrewesweet/spnego-proxy/compare/v1.3.10...v1.3.11
