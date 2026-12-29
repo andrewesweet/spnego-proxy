@@ -290,6 +290,7 @@ async fn try_addresses<T, F: Future<Output = io::Result<T>>>(
     addresses: &[SocketAddr],
     mut dial: impl FnMut(SocketAddr) -> F,
 ) -> io::Result<T> {
+    const HEAD_START: Duration = Duration::from_millis(250);
     const MIN_STAGGER: Duration = Duration::from_millis(10);
     let Some((&first, rest)) = addresses.split_first() else {
         return Err(io::ErrorKind::NotFound.into());
@@ -320,7 +321,7 @@ async fn try_addresses<T, F: Future<Output = io::Result<T>>>(
                 }
                 pending.push(Box::pin(dial(address)));
                 earliest = now + MIN_STAGGER;
-                let mut delay = Duration::from_millis(250);
+                let mut delay = HEAD_START;
                 if let Some(at) = deadline {
                     let count = u32::try_from(remaining.len() + 1).unwrap_or(u32::MAX);
                     delay = delay.min(at.saturating_duration_since(now) / count);

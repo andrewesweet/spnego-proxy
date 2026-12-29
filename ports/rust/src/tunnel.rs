@@ -18,6 +18,9 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::receive::{Receive, count_left};
 use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
+const DRAIN_LIMIT: Duration = Duration::from_secs(5);
+const ACKNOWLEDGED_EVERY: Duration = Duration::from_millis(5);
+const PROBE_EVERY: Duration = Duration::from_millis(25);
 const COPY_BUFFER: usize = 64 * 1024;
 
 thread_local! {
@@ -734,13 +737,12 @@ async fn drain_open(peer: &mut impl Peer, flow: &mut Flow, deliver: bool) {
             return Poll::Ready(Ok(()));
         }
         if tick.as_mut().poll(cx).is_ready() {
-            tick.as_mut()
-                .reset(Instant::now() + Duration::from_millis(5));
+            tick.as_mut().reset(Instant::now() + ACKNOWLEDGED_EVERY);
             let _ = tick.as_mut().poll(cx);
         }
         Poll::Pending
     });
-    let _ = tokio::time::timeout(Duration::from_secs(5), finish).await;
+    let _ = tokio::time::timeout(DRAIN_LIMIT, finish).await;
 }
 
 fn poll_silence(
@@ -897,7 +899,7 @@ impl Relay {
                 {
                     return Poll::Ready(Err(dead));
                 }
-                let next = Instant::now() + Duration::from_millis(25);
+                let next = Instant::now() + PROBE_EVERY;
                 let probe = probe.get_or_insert_with(|| Box::pin(sleep_until(next)));
                 probe.as_mut().reset(next);
                 let _ = probe.as_mut().poll(cx);

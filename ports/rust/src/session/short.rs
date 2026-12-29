@@ -146,7 +146,7 @@ impl Session<'_, '_> {
         })
         .await;
         match asked {
-            Asked::Other => self.read_until = deadline,
+            Asked::Other => self.request_deadline = deadline,
             Asked::Sent(_) => self.direct = None,
             Asked::End => {}
         }

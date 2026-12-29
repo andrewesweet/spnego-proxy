@@ -22,6 +22,8 @@ const QUIET: Duration = Duration::from_millis(500);
 
 const BATCH: usize = 64;
 
+const FEWEST_TO_TRIM: usize = 64;
+
 /// Priority is an urgent mark. It ends a read, so a short read doesn't mean that nothing is left.
 const INTEREST: Interest = Interest::READABLE.add(Interest::PRIORITY);
 
@@ -45,7 +47,7 @@ struct Entries {
     free: Vec<usize>,
     due: BinaryHeap<Reverse<(Instant, usize)>>,
     closed: bool,
-    fresh: usize,
+    rested_since_trim: usize,
 }
 
 struct Entry {
@@ -66,12 +68,12 @@ impl Entries {
         None
     }
 
-    fn left_much(&self) -> bool {
-        self.fresh >= 64.max((self.all.len() - self.free.len()) / 8)
+    fn is_worth_trimming(&self) -> bool {
+        self.rested_since_trim >= FEWEST_TO_TRIM.max((self.all.len() - self.free.len()) / 8)
     }
 
     fn put(&mut self, key: usize, entry: Entry) {
-        self.fresh += 1;
+        self.rested_since_trim += 1;
         if self.free.pop().is_none() {
             self.all.push(None);
         }
@@ -219,12 +221,12 @@ impl Lot {
             let now = Instant::now();
             self.end_idle(table, now);
             if trim.take_if(|at| *at <= now).is_some() {
-                table.entries().fresh = 0;
+                table.entries().rested_since_trim = 0;
                 give_back();
             }
             let (due, much) = {
                 let mut entries = table.entries();
-                (entries.due().map(|due| due.0), entries.left_much())
+                (entries.due().map(|due| due.0), entries.is_worth_trimming())
             };
             if much && trim.is_none() {
                 trim = Some(now + QUIET / 4);

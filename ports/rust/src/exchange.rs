@@ -94,7 +94,7 @@ where
         };
     }
     let course = Course {
-        uploading: AtomicBool::new(!terms.expects_continue),
+        body_is_coming: AtomicBool::new(!terms.expects_continue),
         ..Course::default()
     };
 
@@ -119,7 +119,7 @@ where
                 course.upload_ends.store(true, Ordering::Relaxed);
             }
             if patience.answer_begins() {
-                course.uploading.store(true, Ordering::Relaxed);
+                course.body_is_coming.store(true, Ordering::Relaxed);
             }
             relay_response(head, &mut source, &mut client_write, &patience, terms).await
         };
@@ -161,7 +161,7 @@ where
         Ok(true) => Ok(Done::Reusable),
         Ok(false) => {
             if sending
-                && course.uploading.load(Ordering::Relaxed)
+                && course.body_is_coming.load(Ordering::Relaxed)
                 && !course.upload_ends.load(Ordering::Relaxed)
             {
                 finish_upload(send, &mut server_read, &patience).await;
@@ -208,7 +208,7 @@ struct Course {
     server_answered: AtomicBool,
     answer_over: AtomicBool,
     upload_ends: AtomicBool,
-    uploading: AtomicBool,
+    body_is_coming: AtomicBool,
 }
 
 async fn send_request<R, W>(
@@ -278,7 +278,7 @@ where
         patience.set(Progress::AwaitingContinue(Instant::now()));
         source.arrival().await.map_err(CopyError::Read)?;
         patience.may_send();
-        course.uploading.store(true, Ordering::Relaxed);
+        course.body_is_coming.store(true, Ordering::Relaxed);
     }
     copy_body(&mut source, framing, &mut out, coding).await
 }

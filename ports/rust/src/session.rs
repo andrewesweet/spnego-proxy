@@ -33,6 +33,8 @@ use crate::splice::Socket;
 use crate::tunnel::{Activity, End, Left, Paused, Prefixed, Relay, Side, Tracked, committed};
 
 mod short;
+
+const PLAIN_LINGER: Duration = Duration::from_secs(1);
 use short::Habit;
 
 pub struct Config {
@@ -147,7 +149,7 @@ struct Session<'a, 's> {
     connect: bool,
     unread: bool,
     habit: Habit,
-    read_until: Option<Instant>,
+    request_deadline: Option<Instant>,
 }
 
 pub struct Tunnel {
@@ -198,7 +200,7 @@ async fn converse(
         connect: false,
         unread: false,
         habit: Habit::default(),
-        read_until: None,
+        request_deadline: None,
     };
     let end = if config.allow_list.allows(client_addr.ip()) {
         session.run().await
@@ -248,8 +250,7 @@ impl Session<'_, '_> {
                     if self.connect || self.unread || buf.starts_with(b"CONNECT ") {
                         linger(&mut client).await;
                     } else {
-                        let _ =
-                            tokio::time::timeout(Duration::from_secs(1), linger(&mut client)).await;
+                        let _ = tokio::time::timeout(PLAIN_LINGER, linger(&mut client)).await;
                     }
                 }
             }
@@ -276,7 +277,7 @@ impl Session<'_, '_> {
 
     async fn next_request(&mut self) -> Result<(RequestHead, Framing), Next> {
         let mut source = Source::new(&mut self.client, &mut self.buf);
-        let limit = match self.read_until.take() {
+        let limit = match self.request_deadline.take() {
             Some(end) => Some(end.saturating_duration_since(Instant::now())),
             None => self.config.read_timeout,
         };
@@ -927,7 +928,7 @@ impl Tunnel {
             server: server.into_inner().into_std()?,
             last: self.activity.last(),
             idle: self.idle,
-            messages: 0,
+            messages_without_pause: 0,
             relay: self.relay.pause(),
         })
     }
@@ -938,11 +939,11 @@ pub(crate) struct Resting {
     server: std::net::TcpStream,
     last: Instant,
     idle: Option<Duration>,
-    messages: u8,
+    messages_without_pause: u8,
     relay: Paused,
 }
 
-const FEW: u8 = 8;
+const MOST_MESSAGES_AT_REST: u8 = 8;
 
 impl Resting {
     #[cfg(test)]
@@ -953,7 +954,7 @@ impl Resting {
             server: server.into_std().unwrap(),
             last: Instant::now(),
             idle,
-            messages: 0,
+            messages_without_pause: 0,
             relay: Relay::new(&[], None).pause(),
         }
     }
@@ -980,11 +981,11 @@ impl Resting {
         if count > 0 {
             let before = std::mem::replace(&mut self.last, Instant::now());
             if self.last - before >= quiet {
-                self.messages = 0;
+                self.messages_without_pause = 0;
             }
-            self.messages += 1;
+            self.messages_without_pause += 1;
         }
-        left.or_else(|| (self.messages > FEW).then(Left::default))
+        left.or_else(|| (self.messages_without_pause > MOST_MESSAGES_AT_REST).then(Left::default))
     }
 
     pub(crate) fn wake(self, left: Left) -> io::Result<Box<Tunnel>> {
