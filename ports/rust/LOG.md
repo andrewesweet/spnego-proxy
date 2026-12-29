@@ -1381,13 +1381,26 @@ more than the 1.0 ms that a trial with OpenSSL had promised. The private memory 
 | S8 | 0.870 [0.867, 0.877], 19.4 to 16.9 ms | | |
 
 - S3, S4, S6 and the control group of S5 are level.
-- **Worse:** the median echo of S5 rose to 1.156 [1.083, 1.468], 15.0 to 18.4 ms. The rules do not judge it. The cause is not known.
+- The median echo of S5 rose to 1.156 [1.083, 1.468], 15.0 to 18.4 ms. It did not repeat: in the next race the same program had
+  0.818 [0.692, 1.053]. So it counts as noise.
 - S7 and S2 with the LAN delay are missing, because the laptop ran short of memory. The acceptance race covers them.
+
+A second race of 8 blocks compared the short way before and after it took changed values, `d8234b7`. Both over `2b23a5e`:
+
+| Metric, one core | `bb86abb` | `d8234b7` |
+| --- | --- | --- |
+| S1max, the same value each time | 1.255 [1.244, 1.277] | 1.235 [1.225, 1.264], 133,500 to 165,000 |
+| S1max, a new value each time | 0.962 [0.940, 0.966] | 1.246 [1.226, 1.259], 134,100 to 165,900 |
+| S1 CPU, LAN delay | 0.832 [0.770, 0.870] | 0.837 [0.800, 0.854] |
+| S8 | 0.874 [0.863, 0.891] | 0.876 [0.861, 0.901] |
+| S5, median echo | 0.818 [0.692, 1.053] | 1.035 [0.888, 1.233] |
+
+`d8234b7` stays. With the same value it is level with `bb86abb`: S1max 0.987 [0.971, 1.008].
 
 ### Checks of round five
 
 Conform (contract v2.3.10) passes with one and with two workers, the tunnel traces with seeds 18269, 40711 and 52963, and the breaker traces with
-seed 7321. The hasty variant passes conform with one and with two workers, and the tunnel traces with seed 18269. `lab check`, `lab native` and `./profile.sh check` pass, and so do all 316 tests.
+seed 7321. The hasty variant passes conform with one and with two workers, and the tunnel traces with seed 18269. `lab check`, `lab native` and `./profile.sh check` pass, and so do all 316 tests, 319 with the gaps for values.
 
 ### What the review of round five found
 
