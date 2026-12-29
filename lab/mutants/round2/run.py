@@ -17,47 +17,46 @@ def build(src, out, *options):
     subprocess.run(["go", "build", *options, "-o", out, "."], cwd=src, check=True)
 
 
+def proxy(name, *patches):
+    src = tmp / name
+    shutil.copytree(ROOT / "internal", src / "internal")
+    for f in [*ROOT.glob("*.go"), ROOT / "go.mod", ROOT / "go.sum"]:
+        shutil.copy(f, src)
+    for patch in patches:
+        subprocess.run(["patch", "-p1", "--quiet", "--batch", "--forward", "-i", HERE / (patch + ".patch")], cwd=src, check=True)
+    build(src, src / "proxy")
+    return src / "proxy"
+
+
 def check(label, binary, cases, failures=()):
-    report = tmp / (label + ".json")
+    report = binary.parent / "report.json"
     result = subprocess.run(
         [lab, "conform", "-bin", binary, "-jobs", "4", "-id", ",".join(sorted(cases)), "-json", report],
         cwd=LAB, stdout=subprocess.PIPE, text=True,
     )
     if not report.exists():
         raise SystemExit(result.stdout or f"{label} exited {result.returncode}")
-    rows = json.loads(report.read_text())["cases"]
-    got = {row["id"]: row["verdict"] for row in rows}
+    got = {row["id"]: row["verdict"] for row in json.loads(report.read_text())["cases"]}
     want = {case: "FAIL" if case in failures else "PASS" for case in cases}
-    if got != want or set(failures) - set(cases):
-        bad = {k for k in got.keys() | want.keys() if got.get(k) != want.get(k)}
-        print(result.stdout)
-        raise SystemExit(f"{label}: wrong verdicts {sorted(bad)}")
-    print(f"{label}: {len(rows)} right, {len(failures)} expected failures", flush=True)
+    bad = {case: got.get(case) for case in got.keys() | want.keys() if got.get(case) != want.get(case)}
+    if bad:
+        wrong.append(label)
+        print(f"{label}: WRONG {dict(sorted(bad.items()))}", flush=True)
+    else:
+        print(f"{label}: {len(got)} right, {len(failures)} expected failures", flush=True)
 
 
-def patched(group, *names):
-    src = tmp / group
-    if src.exists():
-        shutil.rmtree(src)
-    src.mkdir()
-    for f in [*ROOT.glob("*.go"), ROOT / "go.mod", ROOT / "go.sum"]:
-        shutil.copy(f, src)
-    shutil.copytree(ROOT / "internal", src / "internal")
-    for name in names:
-        patch = (HERE if "/" in name else HERE / group) / (name + ".patch")
-        subprocess.run(["patch", "-p1", "--quiet", "-i", patch], cwd=src, check=True)
-    if group == "cli":
-        path = src / "main.go"
-        marker = "func isLoopbackAddr(addr string) bool {"
-        path.write_text(path.read_text().replace(marker, marker +
-            '\n if strings.HasPrefix(addr, "127.0.0.2:") { return false }'))
-    binary = tmp / "proxy"
-    build(src, binary)
-    return binary
+def trial(group, cases, faults, always=(), narrow=False):
+    """Run the unbroken proxy on all cases and each fault on the same cases, or on those that it fails if narrow."""
+    cases = set(cases).union(*faults.values())
+    check(f"{group}-control", proxy(f"{group}-control", *always), cases)
+    for fault, failures in faults.items():
+        name = f"{group}/{fault}"
+        check(name, proxy(name.replace("/", "-"), *always, name), failures if narrow else cases, failures)
 
 
 def head():
-    tests = {
+    trial("head", (), {
         "large": {"limits-2-large-heads"},
         "connect": {"limits-2-later-connect"},
         "contact": {"limits-2-later-connect"},
@@ -70,37 +69,28 @@ def head():
         "early-idle": {"keepalive-3-first-timeout"},
         "late-partial": {"limits-2-read-timeout-streaming"},
         "silent": {"keepalive-3-first-timeout", "keepalive-4-timeout-window"},
-        "both": {"e1-te-cl", "rule-tunnel-2-content-declared"},
+        "both": {"e1-te-cl"},
         "lf": {"request-bare-lf"},
-    }
-    for fault, cases in tests.items():
-        binary = tmp / "head-proxy"
-        subprocess.run([HERE / "head/build.sh", binary, fault], check=True)
-        check(f"head-{fault}", binary, cases, cases)
-    subprocess.run([HERE / "head/build.sh", binary], check=True)
-    logs = {"log-4-event-fields"}
-    check("head-control", binary, set.union(*tests.values()) | logs)
-    check("no-response-log", patched("head", "no-response-log"), logs, logs)
+        "no-response-log": {"log-4-event-fields"},
+    }, narrow=True)
 
 
 def direct():
-    failures = {"errors-direct-terminated", "noproxy-7-refused-connect", "noproxy-7-refused-http",
-                "noproxy-6-malformed-direct", "noproxy-7-direct-dial-timeout"}
-    cases = failures | {"errors-connection-terminated", "errors-14-unparseable-body",
-                        "errors-connection-refused-body", "errors-connection-timeout-body"}
-    check("direct-old-text", patched("direct", "reuse/fixed"), cases, failures)
-    check("direct-control", patched("direct", "target", "reuse/fixed"), cases)
+    trial("direct", {"errors-connection-terminated", "errors-14-unparseable-body",
+                     "errors-connection-refused-body", "errors-connection-timeout-body"}, {
+        "upstream-text": {"errors-direct-terminated", "noproxy-7-refused-connect", "noproxy-7-refused-http",
+                          "noproxy-6-malformed-direct", "noproxy-7-direct-dial-timeout"},
+    })
 
 
 def reroute():
-    faults = {"drop-upstream-connect": "route-switch-upstream",
-              "allow-forbidden-port": "forbidden-port", "accept-portless-authority": "bad-authority"}
-    same = {"errors-16-connect-after-direct", "k4-direct-pipelined-connect"}
-    cases = same | {"errors-16-" + suffix for suffix in faults.values()}
-    check("reroute-old", baseline, cases, same)
-    check("reroute-control", patched("reroute", "fixed"), cases)
-    for fault, suffix in faults.items():
-        check(fault, patched("reroute", "fixed", fault), cases, {"errors-16-" + suffix})
+    trial("reroute", (), {
+        "refuse-connect": {"errors-16-connect-after-direct", "k4-direct-pipelined-connect",
+                           "errors-16-route-switch-upstream", "errors-16-forbidden-port"},
+        "drop-upstream-connect": {"errors-16-route-switch-upstream"},
+        "allow-forbidden-port": {"errors-16-forbidden-port"},
+        "accept-portless-authority": {"errors-16-bad-authority"},
+    })
 
 
 def via():
@@ -118,73 +108,38 @@ def via():
     """.split())
     ten_only = {"j1-http10-response-direct", "j1-http10-response-upstream"}
     both = {"keepalive-7-http10-via", "f2-5-connect-http10-suppress-interim"}
-    check("via-old", baseline, cases, cases)
-    check("via-control", patched("via", "fixed"), cases)
-    check("always-1.0", patched("via", "always-1.0"), cases, cases - ten_only)
-    check("always-1.1", patched("via", "always-1.1"), cases, ten_only | both)
-
-
-def cli():
-    src = LAB / "internal/contract/coded_cli_runtime.go"
-    alt = tmp / "runtime.go"
-    alt.write_text(src.read_text().replace('cc, "0.0.0.0"', 'cc, "127.0.0.2"'))
-    overlay = tmp / "overlay.json"
-    overlay.write_text(json.dumps({"Replace": {str(src): str(alt)}}))
-    build(LAB / "cmd/lab", lab, f"-overlay={overlay}")
-    negative = {"cli-" + flag + "-negative" for flag in
-                "dial-timeout read-timeout drain-timeout keepalive idle-timeout response-timeout password-pause tunnel-setup-timeout".split()}
-    blanks = {"cli-connect-ports-whitespace"}
-    empty = blanks | {"cli-connect-ports-no-port", "d4-2-connect-ports-empty"}
-    warn = {"cli-addr-nonloopback-warning"}
-    quiet = {"cli-addr-nonloopback-no-warning"}
-    cases = negative | empty | warn | quiet | {"cli-cb-timeout-negative", "cli-connect-ports-default",
-                                              "d4-2-connect-ports-wildcard"}
-    check("cli-old", baseline, cases, empty | negative | warn)
-    check("cli-control", patched("cli", "fixed"), cases)
-    check("early-warning", patched("cli", "fixed", "early-warning"), warn)
-    check("allow-blanks", patched("cli", "fixed", "allow-blanks"), blanks, blanks)
-    for fault, failures in {"allow-empty-ports": empty, "allow-negative-duration": negative,
-                            "no-warning": warn, "warning-twice": warn, "warning-always": quiet}.items():
-        check(fault, patched("cli", "fixed", fault), cases, failures)
+    trial("via", cases, {"prefix": cases, "always-1.0": cases - ten_only, "always-1.1": ten_only | both})
 
 
 def lf():
     cases = {"response-lf-" + route for route in ("direct", "upstream", "connect")}
-    check("lf-control", baseline, cases)
-    for fault in ("reject", "relay"):
-        check("lf-" + fault, patched("lf", fault), cases, cases)
+    trial("lf", cases, {"reject": cases, "relay": cases})
 
 
 def forwarded():
-    off = {"h3-xfp-disabled", "h4-xfh-disabled"}
     combo = {"forwarded-3-xff-combos"}
     host = combo | {"h4-xfh-enabled"}
     on = host | {"h3-xfp-enabled"}
-    cases = on | off
-    check("forwarded-old", baseline, cases, on)
-    check("forwarded-control", patched("forwarded", "fixed"), cases)
-    for fault, failures in {"drop-when-off": off, "add-xfp-xfh": on,
-                            "nominate-after-replace": on - combo, "strip-host-port": host, "set-xff": combo}.items():
-        check(fault, patched("forwarded", "fixed", fault), cases, failures)
+    trial("forwarded", (), {
+        "drop-when-off": {"h3-xfp-disabled", "h4-xfh-disabled"}, "add-xfp-xfh": on,
+        "nominate-after-replace": on - combo, "strip-host-port": host, "set-xff": combo,
+    })
 
 
 def trace():
     screened = {"g1-2-trace-echo-screening"}
     echo = screened | {"g1-2-trace-local"}
     local = echo | {"g1-max-forwards-zero-local"}
-    options = {"g1-2-options-local-exact", "g1-max-forwards-options-zero-local"}
-    cases = local | options | {"g1-max-forwards-forwarded"}
-    check("trace-old", baseline, cases, local)
-    check("trace-control", patched("trace", "fixed"), cases)
-    for fault, failures in {"case-sensitive-screening": local, "filter-by-value": echo,
-                            "omit-nominated": screened, "leak-header": screened, "keep-continuation": screened,
-                            "bad-content-length": local, "forwards-trace": local,
-                            "echo-options": options}.items():
-        check(fault, patched("trace", "fixed", fault), cases, failures)
+    trial("trace", {"g1-max-forwards-forwarded"}, {
+        "case-sensitive-screening": local, "filter-by-value": echo,
+        "omit-nominated": screened, "leak-header": screened, "keep-continuation": screened,
+        "bad-content-length": local, "forwards-trace": local,
+        "echo-options": {"g1-2-options-local-exact", "g1-max-forwards-options-zero-local"},
+    })
 
 
 def reuse():
-    cases = set("""
+    persistent = set("""
         a2-loop-connection-via a2-loop-first-line a2-loop-later-via-line
         a3-proxy-status-error-format b3-2-upstream-407-get
         e2-conflicting-cl-lines-direct e2-conflicting-cl-lines-upstream
@@ -196,22 +151,39 @@ def reuse():
         f2-unsolicited-101-direct f2-unsolicited-101-upstream j1-http11-status-line
         l1-2-unparseable-upstream limits-4-never-answers-get-direct limits-4-never-answers-get
         noproxy-6-invalid-cl-direct noproxy-6-malformed-direct noproxy-7-refused-http
+        errors-1-place errors-1-pipeline
     """.split())
     boundary = {"errors-1-boundaries"}
-    interim = {"errors-1-interim", "errors-1-mid-chunk"}
+    closing = boundary | {"errors-1-interim", "errors-1-mid-chunk"}
     place = {"errors-1-place"}
-    persistent = cases | place | {"errors-1-pipeline"}
-    closing = boundary | interim
-    check("reuse-old", patched("reuse", "direct/target"), persistent | closing, persistent)
-    unread = {"errors-1-unread-dial", "errors-1-unread-login", "errors-1-partial-chunk"}
-    shutdown = {"errors-1-shutdown"}
-    check("reuse-control", patched("reuse", "direct/target", "fixed"), persistent | closing | unread | shutdown)
-    check("reuse-consumed", patched("reuse", "direct/target", "fixed", "consume"), boundary)
-    for fault, failures in {"false-open": persistent, "ignore-close": boundary,
-                            "omit-close": closing, "linger": closing,
-                            "after-interim": {"errors-1-interim"}, "unread": unread,
-                            "shutdown": shutdown, "free-slot": place, "no-deadline": place}.items():
-        check(fault, patched("reuse", "direct/target", "fixed", fault), failures, failures)
+    trial("reuse", (), {
+        "always-close": persistent, "false-open": persistent, "ignore-close": boundary,
+        "omit-close": closing, "linger": closing, "after-interim": {"errors-1-interim"},
+        "unread": {"errors-1-unread-dial", "errors-1-unread-login", "errors-1-partial-chunk"},
+        "shutdown": {"errors-1-shutdown"}, "free-slot": place, "no-deadline": place,
+    }, narrow=True)
+    check("reuse/consume", proxy("reuse-consume", "reuse/consume"), boundary)
+
+
+def cli():
+    global lab
+    src = LAB / "internal/contract/coded_cli_runtime.go"
+    alt, overlay = tmp / "runtime.go", tmp / "overlay.json"
+    alt.write_text(src.read_text().replace('cc, "0.0.0.0"', 'cc, "127.0.0.2"'))
+    overlay.write_text(json.dumps({"Replace": {str(src): str(alt)}}))
+    lab = tmp / "lab-cli"
+    build(LAB / "cmd/lab", lab, f"-overlay={overlay}")
+    second = ("cli/second-loopback",)
+    blanks = {"cli-connect-ports-whitespace"}
+    warn = {"cli-addr-nonloopback-warning"}
+    trial("cli", {"cli-cb-timeout-negative", "cli-connect-ports-default", "d4-2-connect-ports-wildcard"}, {
+        "allow-blanks": blanks,
+        "allow-empty-ports": blanks | {"cli-connect-ports-no-port", "d4-2-connect-ports-empty"},
+        "allow-negative-duration": {"cli-" + flag + "-negative" for flag in
+                                    "dial-timeout read-timeout drain-timeout keepalive idle-timeout response-timeout password-pause tunnel-setup-timeout".split()},
+        "no-warning": warn, "warning-twice": warn, "warning-always": {"cli-addr-nonloopback-no-warning"},
+    }, always=second)
+    check("cli/early-warning", proxy("cli-early-warning", *second, "cli/early-warning"), warn)
 
 
 if __name__ == "__main__":
@@ -220,11 +192,13 @@ if __name__ == "__main__":
     unknown = set(sys.argv[1:]) - {group.__name__ for group in groups}
     if unknown:
         raise SystemExit(f"Unknown groups: {sorted(unknown)}")
+    wrong = []
     with TemporaryDirectory() as work:
         tmp = Path(work)
-        lab, baseline = tmp / "lab", tmp / "baseline"
+        lab = tmp / "lab"
         build(LAB / "cmd/lab", lab)
-        build(ROOT, baseline)
         for group in groups:
             if len(sys.argv) == 1 or group.__name__ in sys.argv[1:]:
                 group()
+    if wrong:
+        raise SystemExit(f"wrong verdicts: {', '.join(wrong)}")

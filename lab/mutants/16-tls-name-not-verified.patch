@@ -1,11 +1,6 @@
 # expected: FEAT-TLS-1 FEAT-TLS-2
 --- a/internal/proxy/dial.go
 +++ b/internal/proxy/dial.go
-@@ -72,6 +72,7 @@
- 		tc = &tls.Config{MinVersion: tls.VersionTLS12} //nolint:gosec // fallback for tests without pre-built config
- 	}
- 	tc.ServerName = extractHost(addr)
-+	tc.InsecureSkipVerify = true //nolint:gosec
- 
- 	ctx := context.Background()
- 	if dialer.Timeout != 0 {
+@@ -98,1 +98,1 @@
+-	tc.ServerName = extractHost(addr)
++	tc.ServerName, tc.InsecureSkipVerify = extractHost(addr), true

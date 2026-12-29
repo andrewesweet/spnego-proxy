@@ -1,12 +1,4 @@
 --- a/internal/proxy/forward.go
 +++ b/internal/proxy/forward.go
-@@ -55,2 +55 @@
--		port, ok := connectTargetPort(req.RequestURI)
--		if !ok {
-+		if _, ok := connectTargetPort(req.RequestURI); !ok {
-@@ -59,5 +57,0 @@
--		}
--		// D4 (RFC 9110 §9.3.6): restrict CONNECT to allowed ports.
--		if !connectPortAllowed(port, s.cfg.ConnectPorts) {
--			slog.Warn("CONNECT port not allowed", "host", req.Host, "port", port, "client_addr", s.clientAddr)
+@@ -51,1 +50,0 @@
 -			return false, errForbiddenPort

@@ -1,21 +1,6 @@
 # expected: FEAT-BREAKER-2.wire FEAT-BREAKER-3.wire
---- a/internal/proxy/circuit_breaker.go
-+++ b/internal/proxy/circuit_breaker.go
-@@ -50,7 +50,7 @@
- func NewCircuitBreakerTokenProvider(inner TokenProvider, threshold uint32, timeout time.Duration) *CircuitBreakerTokenProvider {
- 	settings := gobreaker.Settings{
- 		Name:        "spnego-token",
--		MaxRequests: 1,
-+		MaxRequests: 2,
- 		Timeout:     timeout,
- 		ReadyToTrip: func(counts gobreaker.Counts) bool {
- 			return counts.ConsecutiveFailures >= threshold
-@@ -81,8 +81,6 @@
- // the attempt, allowing callers to distinguish circuit breaker rejections
- // from other token acquisition failures using errors.As.
- func (p *CircuitBreakerTokenProvider) GetToken() (string, error) {
--	p.mu.Lock()
--	defer p.mu.Unlock()
- 	token, err := p.cb.Execute(func() (string, error) {
- 		return p.inner.GetToken()
- 	})
+--- a/internal/proxy/ticket_guard.go
++++ b/internal/proxy/ticket_guard.go
+@@ -237,1 +237,1 @@
+-	if p.flight != nil {
++	if p.flight != nil && p.guard.failures < p.guard.threshold {

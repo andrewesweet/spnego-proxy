@@ -1,5 +1,5 @@
 --- a/internal/proxy/errors_proxy.go
 +++ b/internal/proxy/errors_proxy.go
-@@ -200 +200 @@
--		unread := body != nil && body.left != 0
-+		unread := pe == errProxyLoopDetected && body != nil && body.left != 0
+@@ -210,1 +210,1 @@
+-		!req.Close && !s.interim && s.ctx.Err() == nil && consumed(req)
++		!req.Close && !s.interim && s.ctx.Err() == nil

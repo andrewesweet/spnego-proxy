@@ -1,5 +1,5 @@
 --- a/internal/proxy/errors_proxy.go
 +++ b/internal/proxy/errors_proxy.go
-@@ -203,0 +204,2 @@
-+		} else {
-+			c.again = true
+@@ -215,1 +215,1 @@
+-	s.retryClient = sendHTTPError(s.conn, req, pe, keep) == nil && keep
++	s.retryClient = sendHTTPError(s.conn, req, pe, keep) == nil

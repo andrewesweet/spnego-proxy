@@ -1,6 +1,11 @@
 --- a/internal/proxy/errors_proxy.go
 +++ b/internal/proxy/errors_proxy.go
-@@ -199,0 +200,3 @@
-+		if body != nil && req.URL.Path == "/available" {
-+			_, _ = io.Copy(io.Discard, body)
-+		}
+@@ -209,1 +209,4 @@
+-	keep := req != nil && req.Method != http.MethodConnect && req.Proto == "HTTP/1.1" &&
++	if req != nil && req.Body != nil {
++		_, _ = io.Copy(io.Discard, req.Body)
++	}
++	keep := req != nil && req.Method != http.MethodConnect && req.Proto == "HTTP/1.1" &&
+@@ -210,1 +213,1 @@
+-		!req.Close && !s.interim && s.ctx.Err() == nil && consumed(req)
++		!req.Close && !s.interim && s.ctx.Err() == nil

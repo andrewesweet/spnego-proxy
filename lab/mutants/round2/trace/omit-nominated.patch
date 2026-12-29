@@ -1,15 +1,5 @@
---- a/internal/proxy/headers.go
-+++ b/internal/proxy/headers.go
-@@ -215,0 +216,9 @@
-+	nominated := map[string]bool{}
-+	for _, line := range bytes.Split(raw, []byte("\n")) {
-+		name, value, ok := bytes.Cut(line, []byte(":"))
-+		if ok && bytes.EqualFold(bytes.TrimSpace(name), []byte("Connection")) {
-+			for option := range bytes.SplitSeq(value, []byte(",")) {
-+				nominated[string(bytes.ToLower(bytes.TrimSpace(option)))] = true
-+			}
-+		}
-+	}
-@@ -246 +255 @@
--		skipping = traceSensitiveName(name)
-+		skipping = traceSensitiveName(name) || nominated[string(bytes.ToLower(bytes.TrimSpace(name)))]
+--- a/internal/proxy/head_reader.go
++++ b/internal/proxy/head_reader.go
+@@ -437,1 +437,1 @@
+-			keepField = !traceFieldOmitted(name)
++			keepField = !traceFieldOmitted(name) && !containsFoldASCII(head, "connection: "+strings.ToLower(string(name)))

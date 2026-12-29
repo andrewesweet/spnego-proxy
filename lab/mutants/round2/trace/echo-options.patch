@@ -1,8 +1,6 @@
---- a/internal/proxy/forward.go
-+++ b/internal/proxy/forward.go
-@@ -103 +103 @@
--		if req.Method == http.MethodTrace {
-+		if req.Method == http.MethodTrace || req.Method == http.MethodOptions {
-@@ -105,2 +104,0 @@
--		} else {
--			writeMaxForwardsResponse(s.conn, req)
+--- a/internal/proxy/headers.go
++++ b/internal/proxy/headers.go
+@@ -158,1 +158,2 @@
+-		resp.Header.Set(headerAllow, allowMethods)
++		resp.Header.Set(headerAllow, allowMethods)
++		resp.Body, resp.ContentLength = io.NopCloser(strings.NewReader("OPTIONS")), 7

@@ -1,12 +1,11 @@
 # expected: FEAT-TUNNEL-1.wire
---- a/internal/proxy/connect.go
-+++ b/internal/proxy/connect.go
-@@ -204,7 +204,7 @@
- 	conn = trackTunnelActivity(conn, clock)
- 	peerConn = trackTunnelActivity(peerConn, clock)
- 	forward := func(dst net.Conn, src *bufio.Reader, srcConn net.Conn) {
--		if err := forwardHalf(dst, src, srcConn, srcConn.RemoteAddr(), dst.RemoteAddr(), clock); err != nil {
-+		if err := forwardHalf(dst, src, srcConn, srcConn.RemoteAddr(), dst.RemoteAddr(), newTunnelClock(idleTimeout)); err != nil {
- 			for _, c := range []net.Conn{conn, peerConn} {
- 				if tc, ok := c.(*upstreamTLSConn); ok {
- 					_ = tc.transport.Close()
+--- a/internal/proxy/tunnel_loop_linux.go
++++ b/internal/proxy/tunnel_loop_linux.go
+@@ -650,1 +650,3 @@
+-			l.touch(t)
++			if i == 0 {
++				l.touch(t)
++			}
+@@ -776,1 +778,1 @@
+-	if progress {
++	if progress && i == 0 {
