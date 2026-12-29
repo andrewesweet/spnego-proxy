@@ -317,7 +317,10 @@ fn grant(h: shared::Hub&, creds: krb::Creds&) -> Got {
     if code != 0 { local(code); return Got.Refused; }
     // A ticket whose key makes no token must not replace one that works.
     var trial: u8[>..] = [];
-    code = krb::token(ctx, fresh, wall(), 0, trial);
+    var maker = krb::Maker { .. };
+    code = krb::prepare(ctx, fresh, maker);
+    if code == 0 { code = krb::token(ctx, maker, wall(), 0, trial); }
+    krb::forget(ctx, maker);
     if code != 0 { local(code); krb::krb5_free_creds(ctx, fresh); return Got.Refused; }
     var old: u64 = fresh;
     shared::with(h) {

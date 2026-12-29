@@ -4,9 +4,11 @@
 import std;
 import os;
 import base64;
+import ffi;
 import sys;
 import clock;
 import krb;
+import der;
 import net;
 import conn;
 import shared;
@@ -16,12 +18,20 @@ import ticket;
 import answer;
 
 const HOUR = 3600;
-const KEY_USE = 11;         // RFC 4120 7.5.1: the authenticator of an AP-REQ
 
-struct Encrypted { magic: i32, enctype: i32, kvno: u32, pad 4, text: krb::Data }
+// The library makes an AP-REQ in one call. The proxy builds the same by itself.
+const USE_SEQUENCE = 4;
+extern "libkrb5.so.3" {
+    fn krb5_set_debugging_time(ctx: u64, seconds: i32, micros: i32) -> i32;
+    fn krb5_auth_con_init(ctx: u64, ac: u64&) -> i32;
+    fn krb5_auth_con_free(ctx: u64, ac: u64) -> i32;
+    fn krb5_auth_con_setflags(ctx: u64, ac: u64, flags: i32) -> i32;
+    fn krb5_auth_con_set_req_cksumtype(ctx: u64, ac: u64, kind: i32) -> i32;
+    fn krb5_mk_req_extended(ctx: u64, ac: u64&, options: i32, data: const krb::Data&, creds: u64, out: krb::Data&) -> i32;
+}
 
 extern "libk5crypto.so.3" {
-    fn krb5_c_decrypt(ctx: u64, key: const krb::Key&, use: i32, state: u64, from: const Encrypted&, to: krb::Data&) -> i32;
+    fn krb5_c_decrypt(ctx: u64, key: const krb::Key&, use: i32, state: u64, from: const krb::Sealed&, to: krb::Data&) -> i32;
 }
 
 // ---- a service ticket made here. Its content is for nobody, its key is known.
@@ -82,10 +92,10 @@ fn stamp_of(ctx: u64, line: const u8[:]) -> Stamp {
     let k = key();
     for at in raw.len - 30 {
         let left = raw.len - at;
-        let from = Encrypted { magic: 0, enctype: 18, kvno: 0,
+        let from = krb::Sealed { magic: 0, enctype: 18, kvno: 0,
                                text: krb::Data { magic: 0, length: left as! u32, data: sys::address_of(raw[at]) } };
         var to = krb::Data { magic: 0, length: 1024, data: sys::address_of(plain[0]) };
-        if krb5_c_decrypt(ctx, k, KEY_USE, 0, from, to) != 0 { continue; }
+        if krb5_c_decrypt(ctx, k, krb::KEY_USE, 0, from, to) != 0 { continue; }
         let text = plain[..to.length];
         let t = find(text, "\xa5\x11\x18\x0f");
         assert(t > 0);
@@ -110,6 +120,111 @@ fn next_stamp(ctx: u64) -> Stamp {
     var line: u8[>..<] = [];
     if !ticket::write(line) { abort(ticket::detail); }
     return stamp_of(ctx, line);
+}
+
+// ---- a token of the proxy and one of the library
+
+fn library_request(ctx: u64, creds: u64, seconds: i64, micros: i64) -> u8[>..] {
+    var ac: u64 = 0;
+    assert(krb5_set_debugging_time(ctx, seconds as! i32, micros as! i32) == 0 && krb5_auth_con_init(ctx, ac) == 0);
+    krb5_auth_con_setflags(ctx, ac, USE_SEQUENCE);
+    krb5_auth_con_set_req_cksumtype(ctx, ac, krb::GSS_CHECKSUM);
+    let sum = krb::Data { magic: 0, length: 24, data: sys::address_of(krb::NO_BINDINGS[0]) };
+    var request = krb::Data { .. };
+    let code = krb5_mk_req_extended(ctx, ac, 0, sum, creds, request);
+    if code != 0 { abort(krb::message(ctx, code)); }
+    var out: u8[>..] = [];
+    ffi::bytes(request.data, request.length, out);
+    krb::krb5_free_data_contents(ctx, request);
+    krb5_auth_con_free(ctx, ac);
+    return out;
+}
+
+fn inside(s: const u8[:], tag: u8) -> const u8[:] {
+    let content, rest, ok = der::open(s, tag);
+    if !ok || rest.len > 0 { abort(str("no element ", tag as i64, " that fills its place")); }
+    return content;
+}
+
+// The clear part of an AP-REQ, and its Authenticator without the sequence number.
+fn parts(ctx: u64, key: const krb::Key&, request: const u8[:]) -> u8[>..], u8[>..] {
+    let fields = inside(inside(request, 0x6e), 0x30);
+    var clear: u8[>..] = [];
+    var at = 0;
+    while fields[at] != 0xa4 {
+        let content, rest, ok = der::open(fields[at..], fields[at]);
+        assert(ok);
+        at = fields.len - rest.len;
+    }
+    clear.append(fields[..at]);
+    let sealed = inside(inside(fields[at..], 0xa4), 0x30);
+    let kind, cipher, ok = der::open(sealed, 0xa0);
+    assert(ok);
+    clear.append(kind);
+    let text = inside(inside(cipher, 0xa2), 0x04);
+    var plain: u8[1024] = [0; 1024];
+    let from = krb::Sealed { enctype: key.enctype, text: krb::Data { magic: 0, length: text.len as! u32, data: sys::address_of(text[0]) }, .. };
+    var to = krb::Data { magic: 0, length: 1024, data: sys::address_of(plain[0]) };
+    assert(krb5_c_decrypt(ctx, key, krb::KEY_USE, 0, from, to) == 0);
+    // Old kinds of keys leave a padding behind the element.
+    let element, padding, whole = der::open(plain[..to.length], 0x62);
+    assert(whole && padding.len < 8);
+    let all = inside(element, 0x30);
+    var last = 0;
+    var left = all;
+    while left.len > 0 {
+        last = all.len - left.len;
+        let content, rest, fits = der::open(left, left[0]);
+        assert(fits);
+        left = rest;
+    }
+    let digits = inside(inside(all[last..], 0xa7), 0x02);
+    assert(digits.len <= 4 && digits[0] < 0x80 && any(digits) { it != 0 });
+    var out: u8[>..] = [];
+    out.append(all[..last]);
+    return clear, out;
+}
+
+fn test_same_as_library(ctx: u64) {
+    let text = ticket_text();
+    var made = 0;
+    for name in ["alice@TEST.LOCAL", "a/b/c@R", str(filled(150, 'n'), "@", filled(200, 'R'))] {
+        for enctype in [17, 18, 19, 20] {
+            let length = if enctype % 2 == 1 { 16 } else { 32 };
+            let k = krb::Key { magic: 0, enctype: enctype as! i32, length: length as! u32, contents: sys::address_of(SECRET[0]) };
+            let c = krb::Creds { client: principal(ctx, name), server: principal(ctx, "HTTP/up.test@TEST.LOCAL"), key: k, endtime: 1900000000,
+                                 ticket: krb::Data { magic: 0, length: text.len as! u32, data: sys::address_of(text[0]) }, .. };
+            var creds: u64 = 0;
+            assert(krb::copy_creds_of(ctx, c, creds) == 0);
+            var maker = krb::Maker { .. };
+            assert(krb::prepare(ctx, creds, maker) == 0);
+            for micros in [0, 127, 128, 32768, 999999] {
+                var token: u8[>..] = [];
+                assert(krb::token(ctx, maker, 1800000000 + micros, micros, token) == 0);
+                let negotiation, after, framed = der::open(inside(token, 0x60), 0x06);
+                assert(framed && negotiation == der::SPNEGO[2..]);
+                let offer, answer, listed = der::open(inside(inside(after, 0xa0), 0x30), 0xa0);
+                assert(listed && inside(offer, 0x30) == der::KRB5);
+                let mechanism = inside(inside(inside(answer, 0xa2), 0x04), 0x60);
+                let request = mechanism[der::KRB5.len + 2..];
+                assert(mechanism[..der::KRB5.len] == der::KRB5 && mechanism[der::KRB5.len] == 1 && mechanism[der::KRB5.len + 1] == 0);
+                let clear, sealed = parts(ctx, k, request);
+                let want, secret = parts(ctx, k, library_request(ctx, creds, 1800000000 + micros, micros));
+                if clear != want { abort(str("the AP-REQ for ", name, " differs from that of the library")); }
+                if sealed != secret { abort(str("the Authenticator for ", name, " differs from that of the library")); }
+                made += 1;
+            }
+            krb::forget(ctx, maker);
+            krb::krb5_free_creds(ctx, creds);
+        }
+    }
+    print("ok same as the library: ", made, " tokens");
+}
+
+fn filled(n: i64, c: u8) -> u8[>..] {
+    var out: u8[>..] = [];
+    out.resize(n, c);
+    return out;
 }
 
 fn test_authenticators(ctx: u64) {
@@ -247,6 +362,7 @@ fn main() {
     shared::create();
     ticket::create();
     test_spn();
+    test_same_as_library(ticket::ctx);
     test_authenticators(ticket::ctx);
     test_refusals();
     test_close(ticket::ctx);

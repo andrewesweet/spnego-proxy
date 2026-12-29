@@ -14,9 +14,9 @@ import answer;
 namespace ticket;
 
 var hub = shared::Hub { .. };
-// This thread's own copy of the service ticket.
-var ctx:    u64 = 0;
-var creds:  u64 = 0;
+// What this thread makes the tokens of the service ticket with.
+var ctx: u64 = 0;
+var maker = krb::Maker { .. };
 var serial: i64 = 0;
 // Why the last request was refused, for the log.
 var detail: u8[>..<] = [];
@@ -26,7 +26,7 @@ fn wall() -> i64 { time_ns() / 1000000000 }
 fn create() { krb::krb5_init_context(ctx); }
 
 fn destroy() {
-    krb::krb5_free_creds(ctx, creds);
+    krb::forget(ctx, maker);
     krb::krb5_free_context(ctx);
 }
 
@@ -149,15 +149,13 @@ fn write(out: u8[>..<]&) -> bool {
         number = hub.tokens;
         conn::cur.serial = hub.state.serial;
         if hub.state.serial != serial && hub.service != 0 {
-            krb::krb5_free_creds(ctx, creds);
-            creds = 0;
-            code = krb::krb5_copy_creds(ctx, hub.service, creds);
+            code = krb::prepare(ctx, hub.service, maker);
             serial = if code == 0 { hub.state.serial } else { 0 };
         }
     };
-    if code != 0 || creds == 0 { because("no service ticket"); return false; }
+    if code != 0 || maker.key == 0 { because("no service ticket"); return false; }
     var raw: u8[>..] = [];
-    code = krb::token(ctx, creds, wall(), number % 1000000, raw);
+    code = krb::token(ctx, maker, wall(), number % 1000000, raw);
     if code != 0 { because(krb::message(ctx, code)); return false; }
     var text: u8[>..] = [];
     base64::encode(text, raw);

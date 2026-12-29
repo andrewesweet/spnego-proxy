@@ -14,8 +14,6 @@ pthread.h resolv.h signal.h stdlib.h string.h sys/epoll.h sys/eventfd.h sys/mman
 sys/uio.h termios.h unistd.h""".split()
 SIZES = {"u8": 1, "i32": 4, "u32": 4, "i64": 8, "u64": 8}
 CHECK = """
-// MIT exports this one, but no header has it (lib/krb5/os/toffset.c).
-extern "C" krb5_error_code krb5_set_debugging_time(krb5_context, krb5_timestamp, krb5_int32);
 template <class T> struct Is { static constexpr bool pointer = false; static constexpr int to = 0; };
 template <class T> constexpr int size_to() {
     if constexpr (__is_void(T) || __is_function(T) || __is_class(T) || __is_union(T) || __is_array(T)) return -1;
