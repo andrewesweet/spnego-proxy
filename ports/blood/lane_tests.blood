@@ -158,6 +158,13 @@ fn Rig.go_back(mut r: Rig, phase: Phase) {
     r.l.slots[0].session.phase = phase
 }
 
+fn Hub.next_ask(h: Hub) -> Option<TokenAsk> {
+    let .Ok(event) = h.tokens.try_recv() else { return .None }
+    let ask: Option<TokenAsk> = if event is .Ask(a) { .Some(a) } else { .None }
+    discard_event(event)
+    ask
+}
+
 fn Rig.is_live(r: Rig) -> bool { r.l.live == 1 }
 
 fn Rig.end(move r: Rig) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl, Log } {
@@ -427,19 +434,19 @@ test "a loop with a good ticket makes the token itself" {
         r.hub.config.upstream = "up.example:3128"
         r.go_back(.Token)
         r.l.meet(r.hub, 0, .Token, 0)
-        assert r.l.slots[0].session.phase is .Token && r.hub.tokens.try_recv() is .Ok(.Ask(_))
+        assert r.l.slots[0].session.phase is .Token && r.hub.next_ask() is .Some(_)
         r.hub.guard.with { mut g =>
             let first = try g.token()
             assert first.is_ok()
         }
         r.l.meet(r.hub, 0, .Token, 0)
-        assert r.l.slots[0].session.phase is .Dial && r.hub.tokens.try_recv().is_err()
+        assert r.l.slots[0].session.phase is .Dial && r.hub.next_ask() is .None
         let lent = r.l.slots[0].session.work[0].generation
         assert lent > 0
         r.l.slots[0].session.phase = .Token
         r.l.slots[0].session.retrying = true
         r.l.meet(r.hub, 0, .Token, 0)
-        assert r.l.slots[0].session.phase is .Token && r.hub.tokens.try_recv() is .Ok(.Ask(a)) && a.retry && a.generation == lent
+        assert r.l.slots[0].session.phase is .Token && r.hub.next_ask() is .Some(a) && a.retry && a.generation == lent
         r.end()
     }
 }
@@ -573,7 +580,7 @@ test "a request that comes before the letter about the end is not admitted" {
         r.hub.stop()
         r.l.slots[0].session.client.rx.push_str(GET_ONE)
         r.l.serve(r.hub, 0, 1)
-        let asked = r.hub.tokens.try_recv().is_ok()
+        let asked = r.hub.next_ask() is .Some(_)
         let live = r.is_live()
         r.end()
         assert !asked && !live

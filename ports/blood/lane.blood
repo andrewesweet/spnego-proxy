@@ -131,6 +131,17 @@ enum TokenEvent {
     Done { attempt: Attempt, result: Result<Ticket, TokenError> }
 }
 
+fn discard_event(move event: TokenEvent) {
+    if move event is .Done { attempt, .. } { attempt.abandon() }
+}
+
+fn Hub.tell_guard(h: Hub, move event: TokenEvent) {
+    match move h.tokens.send(event) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => discard_event(item),
+    }
+}
+
 pub struct NameAsk {
     due: u64
     lane: u64
@@ -224,7 +235,7 @@ pub fn Hub.stop(h: Hub) {
 }
 
 pub fn Hub.dismiss(h: Hub) {
-    let _ = h.tokens.send(.Stop)
+    h.tell_guard(.Stop)
     h.names.close()
     h.upstream_names.close()
 }
@@ -235,7 +246,7 @@ pub fn Hub.free(move h: Hub) {
     let _ = std.sync.Mutex.into_inner(move notices)
     let _ = std.sync.Mutex.into_inner(move backoff)
     free_boxes(move boxes)
-    std.sync.Channel.release(move tokens)
+    std.sync.Channel.close_drain(move tokens) { move event => discard_event(event) }
     std.sync.Channel.release(move names)
     std.sync.Channel.release(move upstream_names)
     std.sync.Channel.release(move finished)
@@ -282,7 +293,7 @@ fn serve_tokens(hub: Hub) needs { Kdc, Passwords, std.sys.Clock, Log, std.tasks.
         let worker = fork {
             while (try work.recv()).ok() is .Some(job) {
                 let result = try job.run()
-                let _ = hub.tokens.send(.Done { attempt: job, result })
+                hub.tell_guard(.Done { attempt: job, result })
             }
         }
         let stopping = false
@@ -303,7 +314,7 @@ fn serve_tokens(hub: Hub) needs { Kdc, Passwords, std.sys.Clock, Log, std.tasks.
         work.close()
         std.tasks.Task.join_ok(move worker)
     }
-    std.sync.Channel.release(move work)
+    std.sync.Channel.close_drain(move work) { move job => job.abandon() }
     let closed = hub.guard.with { mut g => try g.close() }
     if closed is .Err(e) { Log.event(.Warn, "failed to close the authentication source", [attr("error", e.text)]) }
 }
@@ -343,6 +354,13 @@ fn Guard.answer(g: Guard, hub: Hub, ask: TokenAsk, joined: bool, move result: Re
     })
 }
 
+fn Guard.start(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, move job: Attempt) needs { Kdc, std.sys.Clock, Log } {
+    match move work.send(job) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => g.finish(hub, item, .Err(.Unavailable)),
+    }
+}
+
 fn Guard.request(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, a: TokenAsk)
     needs { Kdc, std.sys.Clock, Passwords, Log } {
     let ready = g.ready()
@@ -350,7 +368,7 @@ fn Guard.request(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, a: Tok
     if ready && !challenge {
         g.answer(hub, a, false, try g.issue())
         if !g.busy && std.sys.Clock.wall().ns >= g.source.refresh_at {
-            if (try g.admit(false)).ok() is .Some(job) { let _ = work.send(job) }
+            if (try g.admit(false)).ok() is .Some(job) { g.start(hub, work, job) }
         }
         return
     }
@@ -361,7 +379,7 @@ fn Guard.request(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, a: Tok
     if a.report && (!ready || g.busy) { return }
     if !g.busy {
         match move (try g.admit(challenge)) {
-            .Ok(job) => { let _ = work.send(job) },
+            .Ok(job) => g.start(hub, work, job),
             .Err(e) => {
                 if !a.report { g.answer(hub, a, false, if ready { try g.issue() } else { .Err(e) }) }
                 return
@@ -1071,7 +1089,7 @@ fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
             }
             let serial = l.next_serial()
             l.slots[i].session.work[0].pending = serial
-            let _ = hub.tokens.send(.Ask(TokenAsk {
+            hub.tell_guard(.Ask(TokenAsk {
                 lane: l.id, slot: i, serial
                 generation: l.slots[i].session.work[0].generation, joined: l.slots[i].session.joined
                 retry: l.slots[i].session.retrying, report

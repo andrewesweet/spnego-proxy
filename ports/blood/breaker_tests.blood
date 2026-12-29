@@ -2,47 +2,54 @@ namespace proxy
 
 const COOLDOWN: u64 = 100
 
+fn Breaker.note(mut b: Breaker, ok: bool, now: u64) {
+    let .Some(admission) = b.admit(now) else { assert false }
+    b.record(admission, ok, now)
+}
+
 fn new_breaker(threshold: u64) -> Breaker { Breaker { threshold, cooldown: COOLDOWN } }
+
+fn Breaker.lets_in(mut b: Breaker, now: u64) -> bool {
+    let .Some(admission) = b.admit(now) else { return false }
+    let Admission {} = move admission
+    true
+}
 
 test "the circuit opens at the threshold and not before" {
     let b = new_breaker(3)
     for _ in 0..2 {
-        assert b.admit(0)
-        b.record(false, 0)
+        b.note(false, 0)
         assert b.circuit is .Closed
     }
-    assert b.admit(0)
-    b.record(false, 0)
+    b.note(false, 0)
     assert b.circuit is .Open
-    assert !b.admit(COOLDOWN - 1)
+    assert !b.lets_in(COOLDOWN - 1)
 }
 
 test "a success clears the count" {
     let b = new_breaker(2)
-    b.record(false, 0)
-    b.record(true, 0)
-    b.record(false, 0)
+    b.note(false, 0)
+    b.note(true, 0)
+    b.note(false, 0)
     assert b.circuit is .Closed
 }
 
 test "the probe decides after the cooldown" {
     let b = new_breaker(1)
-    b.record(false, 0)
-    assert b.admit(COOLDOWN)
+    b.note(false, 0)
+    assert b.lets_in(COOLDOWN)
     assert b.circuit is .HalfOpen
-    b.record(false, COOLDOWN)
-    assert !b.admit(2 * COOLDOWN - 1)
-    assert b.admit(2 * COOLDOWN)
-    b.record(true, 2 * COOLDOWN)
+    b.note(false, COOLDOWN)
+    assert !b.lets_in(2 * COOLDOWN - 1)
+    b.note(true, 2 * COOLDOWN)
     assert b.circuit is .Closed
 }
 
 test "one failed probe opens the circuit again, whatever the threshold is" {
     let b = new_breaker(3)
-    for _ in 0..3 { b.record(false, 0) }
-    assert b.admit(COOLDOWN) && b.circuit is .HalfOpen
-    b.record(false, COOLDOWN)
-    assert b.circuit is .Open && !b.admit(2 * COOLDOWN - 1) && b.admit(2 * COOLDOWN)
+    for _ in 0..3 { b.note(false, 0) }
+    b.note(false, COOLDOWN)
+    assert b.circuit is .Open && !b.lets_in(2 * COOLDOWN - 1) && b.lets_in(2 * COOLDOWN)
 }
 
 @derive(Eq, Hash)
@@ -84,13 +91,13 @@ impl verify.Model<World, Move> for BreakerModel {
             return .Some(next)
         }
         if m.broken { next.b.retry_at = 0 }
-        if !next.b.admit(next.now) { return .None }
+        let .Some(admission) = next.b.admit(next.now) else { return .None }
         if next.b.circuit is .HalfOpen {
             next.burst = 0
             next.early = s.opened_at is .Some(at) && s.now < at + 2
         }
         let ok = a is .Succeed
-        next.b.record(ok, next.now)
+        next.b.record(admission, ok, next.now)
         next.burst = if ok { 0 } else { next.burst + 1 }
         next.opened_at = if next.b.circuit is .Open { .Some(next.now) } else { .None }
         .Some(next)

@@ -279,11 +279,18 @@ fn Source.forget(mut s: Source) needs { Kdc, Log } {
 }
 
 struct Attempt {
+    admission: Admission
     source: Source
     until: u64
     login: bool
     refresh: bool
     raised: bool = false
+}
+
+/// Ends an attempt that no guard will judge any more.
+fn Attempt.abandon(move a: Attempt) {
+    let Attempt { admission, .. } = move a
+    let Admission {} = move admission
 }
 
 fn Attempt.left(a: Attempt) -> u64 needs { std.sys.Clock } {
@@ -445,24 +452,25 @@ fn Guard.admit(mut g: Guard, challenge: bool) -> Attempt needs { std.sys.Clock, 
     let before = g.breaker.circuit
     let admitted = g.breaker.admit(now)
     log_change(before, g.breaker.circuit)
-    if !admitted { fail .BreakerOpen(g.breaker.threshold) }
+    let .Some(admission) = move admitted else { fail .BreakerOpen(g.breaker.threshold) }
     g.busy = true
     let source = std.mem.replace(mut g.source, Source.new("", std.bytes.Bytes.new(), []))
-    Attempt { source, login, refresh, until: now + LOGIN_TIME }
+    Attempt { admission, source, login, refresh, until: now + LOGIN_TIME }
 }
 
 fn Guard.complete(mut g: Guard, move a: Attempt, move outcome: Result<Ticket, TokenError>) -> Option<TokenError>
     needs { Kdc, Log, std.sys.Clock } {
     let now = std.sys.Clock.now()
+    let Attempt { admission, source, refresh, raised, .. } = move a
     g.busy = false
-    if a.refresh { g.next_refresh = now + g.breaker.cooldown }
-    if a.raised && g.proof_limit > 0 {
+    if refresh { g.next_refresh = now + g.breaker.cooldown }
+    if raised && g.proof_limit > 0 {
         g.proofs += 1
         g.clear_at = now + g.pause
     } else if now >= g.clear_at { g.proofs = 0 }
-    g.source = a.source
+    g.source = source
     let before = g.breaker.circuit
-    g.breaker.record(outcome.is_ok(), now)
+    g.breaker.record(admission, outcome.is_ok(), now)
     log_change(before, g.breaker.circuit)
     match move outcome {
         .Ok(t) => {
