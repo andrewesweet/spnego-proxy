@@ -6,8 +6,6 @@ pub const SECOND: u64 = 1_000_000_000
 pub const MINUTE: u64 = 60_000_000_000
 const HOUR: u64 = 3_600_000_000_000
 
-/// Reads a duration such as `1m30s`, `250ms` or `-1.5h` into nanoseconds. This
-/// is the notation of the command-line contract.
 pub fn parse_duration(s: str) -> i64 fails { std.Malformed } {
     let at: u64 = 0
     let negative = s.starts_with("-")
@@ -54,7 +52,6 @@ pub fn parse_duration(s: str) -> i64 fails { std.Malformed } {
     signed(negative, total) catch { std.Overflow {} => fail std.Malformed { at } }
 }
 
-/// `n` with its sign, over the whole range of `i64`.
 fn signed(negative: bool, n: u64) -> i64 fails { std.Overflow } {
     if n > (if negative { 9_223_372_036_854_775_808 } else { 9_223_372_036_854_775_807 }) { fail std.Overflow {} }
     if negative && n > 0 { -(n - 1).to_i64() - 1 } else { n.to_i64() }
@@ -74,7 +71,6 @@ fn unit_of(s: str) -> u64 {
     }
 }
 
-/// Writes nanoseconds in the notation [[parse_duration]] reads, such as `5m0s`.
 pub fn show_duration(ns: i64) -> str {
     if ns == 0 { return "0s" }
     let sign = if ns < 0 { "-" } else { "" }
@@ -90,7 +86,6 @@ pub fn show_duration(ns: i64) -> str {
     "$sign${seconds}s"
 }
 
-/// `n / unit` with only the decimal places it needs.
 fn decimal_of(n: u64, unit: u64) -> str {
     let out = "${n / unit}"
     let rest = n % unit

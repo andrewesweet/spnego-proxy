@@ -1,5 +1,3 @@
-/* Link-time substitutes keep the production profile, parser, timeout,
- * failover, AS and TGS code in this test. No public DNS is involved. */
 #include "../krb5_shim.c"
 #include <assert.h>
 
@@ -66,8 +64,7 @@ int __wrap_res_nquery(res_state state, const char *query, int cls, int type,
     return p - buf;
 }
 
-/* Keep the address lookup local even when the host resolver does not
- * recognise an absolute localhost name in its hosts file. */
+/* Keep the address lookup local: a hosts file may not recognise localhost. */
 int __real_getaddrinfo(const char *, const char *, const struct addrinfo *, struct addrinfo **);
 int __wrap_getaddrinfo(const char *host, const char *service, const struct addrinfo *hints,
                        struct addrinfo **result) {
@@ -140,8 +137,6 @@ static void attempt(const char *config, int expected, int success) {
     assert(queries == before + expected);
 }
 
-/* Shift the grant time at the local check only. The KDC, the request
- * timestamps and MIT's normal verification keep their real clocks. */
 static int shift;
 krb5_error_code __real_krb5_check_clockskew(krb5_context, krb5_timestamp);
 krb5_error_code __wrap_krb5_check_clockskew(krb5_context ctx, krb5_timestamp start) {
@@ -169,7 +164,6 @@ static void skew(int login, int offset) {
     proxy_krb_free(h);
 }
 
-/* Replace the session key of a service grant that is otherwise good. */
 static enum { WHOLE, SHORT, UNKNOWN, HUGE_TICKET } key;
 krb5_error_code __real_krb5_tkt_creds_get_creds(krb5_context, krb5_tkt_creds_context, krb5_creds *);
 krb5_error_code __wrap_krb5_tkt_creds_get_creds(krb5_context ctx, krb5_tkt_creds_context c, krb5_creds *out) {
@@ -179,7 +173,6 @@ krb5_error_code __wrap_krb5_tkt_creds_get_creds(krb5_context ctx, krb5_tkt_creds
     return rc;
 }
 
-/* A ticket too large for the token buffer, of which only the size counts. */
 krb5_error_code __real_krb5_mk_req_extended(krb5_context, krb5_auth_context *, krb5_flags,
                                             krb5_data *, krb5_creds *, krb5_data *);
 krb5_error_code __wrap_krb5_mk_req_extended(krb5_context ctx, krb5_auth_context *auth, krb5_flags flags,
@@ -189,7 +182,6 @@ krb5_error_code __wrap_krb5_mk_req_extended(krb5_context ctx, krb5_auth_context 
     return rc;
 }
 
-/* The time that the service finds in the authenticator, in microseconds. */
 static int64_t opened(const uint8_t *token, int64_t n, int64_t wall) {
     const uint8_t *req = memmem(token, n, ap_req_start, sizeof ap_req_start - 1);
     assert(req);
@@ -210,8 +202,6 @@ static int64_t opened(const uint8_t *token, int64_t n, int64_t wall) {
     return at;
 }
 
-/* The AP-REQ in a token. learn() decrypts it with the library, and accepts it
- * only if it has the same form as those of the library, to the last byte. */
 static struct pattern *form(ticket *t, const uint8_t *token, int64_t n) {
     const uint8_t *req = memmem(token, n, ap_req_start, sizeof ap_req_start - 1);
     assert(req);
@@ -225,15 +215,12 @@ static void repeated(ticket *t, int64_t wall) {
     uint64_t handle = (uintptr_t)t;
     char err[512] = {0};
     int64_t last;
-    /* The service opens tokens made from the pattern. The microseconds
-     * have one to three bytes, with and without a leading zero byte. */
     int64_t usec[] = {0, 1, 127, 128, 255, 256, 32767, 32768, 65535, 65536, 999999};
     assert(t->pattern);
     for (size_t i = 0; i < sizeof usec / sizeof *usec; i++) {
         int64_t n = proxy_krb_token(handle, wall + usec[i], &last, token, proxy_krb_room(handle), err, sizeof err);
         assert(n > 0 && last == wall + usec[i] && opened(token, n, wall) == last);
     }
-    /* Every encryption type of the library, with a new key. */
     krb5_enctype types[] = {ENCTYPE_AES128_CTS_HMAC_SHA1_96, ENCTYPE_AES256_CTS_HMAC_SHA1_96,
                             ENCTYPE_AES128_CTS_HMAC_SHA256_128, ENCTYPE_AES256_CTS_HMAC_SHA384_192,
                             ENCTYPE_DES3_CBC_SHA1, ENCTYPE_ARCFOUR_HMAC, ENCTYPE_CAMELLIA128_CTS_CMAC,
@@ -259,7 +246,6 @@ static void repeated(ticket *t, int64_t wall) {
         }
         krb5_k_free_key(t->ctx, t->pattern->key);
         free(t->pattern);
-        /* One wrong byte anywhere, and there is no pattern or the same one. */
         for (unsigned k = 0; k < trial.length; k++) {
             trial.data[k] ^= 1;
             struct pattern *odd = learn(t, &trial);
@@ -272,7 +258,6 @@ static void repeated(ticket *t, int64_t wall) {
         krb5_free_data_contents(t->ctx, &trial);
         krb5_free_keyblock_contents(t->ctx, &t->creds->keyblock);
     }
-    /* Without a pattern the library makes the token. */
     t->creds->keyblock = real;
     t->pattern = NULL;
     int64_t n = proxy_krb_token(handle, wall + 2000000, &last, token, sizeof token, err, sizeof err);
@@ -299,7 +284,6 @@ static void service_keys(void) {
     assert(!proxy_krb_service(h, "HTTP/localhost", budget, &s, times, err, sizeof err) && s);
     puts("PASS service key: unusable grants are refused and the next one works");
     int64_t wall = (int64_t)time(NULL) * 1000000;
-    /* A forward step of 1000 s and its correction. */
     int64_t firsts[] = {wall, wall + 1000000000, wall + 500000};
     for (size_t i = 0; i < 3; i++) {
         int64_t n = proxy_krb_token(s, firsts[i], &last, token, sizeof token, err, sizeof err);
@@ -313,7 +297,6 @@ static void service_keys(void) {
     proxy_krb_free(h);
 }
 
-/* The name of the user stands in the ticket and again in every authenticator. */
 static void long_name(void) {
     static uint8_t token[65536];
     char user[1536], err[512] = {0};
@@ -337,8 +320,6 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     port = atoi(argv[1]);
     assert(port > 0 && port <= 65535);
-    /* Reserve a loopback port without listening. Priority 10 fails
-     * and priority 20 must carry both the login and the TGS request. */
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     socklen_t len = sizeof addr;

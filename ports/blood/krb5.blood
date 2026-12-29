@@ -10,8 +10,6 @@ struct StampOut { value: i64 }
 @repr(C) @derive(Copy)
 struct TimesOut { start: i64 = 0, end: i64 = 0, proof: i64 = 0 }
 
-/// The functions of krb5_shim.c. Only the authentication task calls them; it
-/// is `shareable` because that task does not run on the main thread.
 pub shareable extern service Krb5 {
     fn setup(config: std.ffi.CStr, mut err: [u8]) -> i32 = "proxy_krb_setup";
     fn begin(principal: std.ffi.CStr, budget: u64, mut out: HandleOut, mut err: [u8]) -> i32 = "proxy_krb_begin";
@@ -22,8 +20,7 @@ pub shareable extern service Krb5 {
     fn free(handle: u64) -> i32 = "proxy_krb_free";
 }
 
-/// KRB5KDC_ERR_PREAUTH_FAILED: the KDC could not read a timestamp encrypted
-/// with this password. No other code proves that the password is wrong.
+/// KRB5KDC_ERR_PREAUTH_FAILED: the only code that proves the password is wrong.
 const PREAUTH_FAILED: i32 = -1765328360
 const ERROR_ROOM: u64 = 512
 const TOKEN_ROOM: u64 = 65536
@@ -95,8 +92,7 @@ fn mit_token(ticket: Ticket, first: i64) -> Token needs { Krb5 } fails { KdcErro
     Token { text: std.enc.base64_str(out.view_range(0, n.to_u64()), .Standard), last: last.value }
 }
 
-/// Loads the Kerberos configuration. It sets KRB5_CONFIG, so it must run while
-/// the process still has one thread.
+/// Sets KRB5_CONFIG, so it must run while the process has one thread.
 pub fn load_krb5_config(path: str) needs { Krb5 } fails { KdcError } {
     let err = std.bytes.Bytes.zeroed(ERROR_ROOM)
     let rc: i32 = provide { std.mem.Arena } {
@@ -106,7 +102,6 @@ pub fn load_krb5_config(path: str) needs { Krb5 } fails { KdcError } {
     if rc != 0 { fail KdcError { text: c_text(err) } }
 }
 
-/// The text before the NUL that C wrote.
 fn c_text(b: std.bytes.Bytes) -> str {
     let end = std.bytes.find_byte(b.view_of(), 0, b.len(), 0)
     let out = std.bytes.Bytes.new()

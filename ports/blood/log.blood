@@ -8,7 +8,6 @@ pub enum Level {
     Error
 }
 
-/// The value of one log attribute.
 pub enum Value {
     Text(str)
     Number(u64)
@@ -20,10 +19,8 @@ pub struct Attr {
     pub value: Value
 }
 
-/// A text attribute, which is what nearly all of them are.
 pub fn attr(key: str, value: str) -> Attr { Attr { key: key.clone(), value: .Text(value.clone()) } }
 
-/// Where log lines go. One line is one JSON object on standard error.
 pub shareable service Log {
     fn enabled(level: Level) -> bool;
     fn event(level: Level, msg: str, attrs: Vec<Attr>);

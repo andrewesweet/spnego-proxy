@@ -1,6 +1,5 @@
 namespace proxy
 
-/// Set by a release build. An empty version reports `(devel)`.
 const VERSION: str = ""
 const COMMIT: str = ""
 
@@ -13,7 +12,6 @@ pub fn version_text(version: str, commit: str) -> str {
 
 pub fn this_version() -> str { version_text(VERSION, COMMIT) }
 
-/// Every command-line option. Durations are nanoseconds.
 pub struct Options {
     pub addr: str = "127.0.0.1:8080"
     pub proxy: str = ""
@@ -61,7 +59,6 @@ struct Flag {
     default: str = ""
 }
 
-/// In the order the usage text lists them.
 fn flags() -> Vec<Flag> {
     [
         Flag { name: "addr", kind: .Text, help: "bind address", default: "\"127.0.0.1:8080\"" },
@@ -111,15 +108,12 @@ pub fn usage() -> str {
     out
 }
 
-/// Why the command line did not parse.
 @derive(Eq, Show)
 pub enum FlagError {
-    /// `-h` or `-help`, which is no error.
     Help
     Bad { text: str }
 }
 
-/// Reads the flags up to the first argument that is not one.
 pub fn Options.parse(args: Vec<str>) -> Options fails { FlagError } {
     let o = Options {}
     let known = flags()
@@ -185,7 +179,6 @@ fn parse_number(kind: Kind, s: str) -> i64 fails { std.Malformed, std.Overflow }
     if kind is .Duration { parse_duration(s)? } else { parse_integer(s)? }
 }
 
-/// A whole number with an optional sign, and in base 16, 8 or 2 with `0x`, `0o` or `0b`.
 fn parse_integer(s: str) -> i64 fails { std.Malformed, std.Overflow } {
     let negative = s.starts_with("-")
     let digits = if negative || s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
@@ -245,7 +238,6 @@ fn Options.set_number(mut o: Options, name: str, n: i64) {
     }
 }
 
-/// What is wrong with values that parse and yet cannot be used.
 pub fn Options.problem(o: Options) -> Option<str> {
     if o.dial_timeout < 0 { return .Some("-dial-timeout must not be negative, got ${show_duration(o.dial_timeout)}") }
     if o.read_timeout < 0 { return .Some("-read-timeout must not be negative, got ${show_duration(o.read_timeout)}") }

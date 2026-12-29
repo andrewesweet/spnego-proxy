@@ -2,22 +2,17 @@ namespace proxy
 
 pub const MAX_REQUEST: u64 = 1_048_576
 
-/// The largest response head the proxy accepts, each interim one by itself.
 pub const MAX_HEAD: u64 = 1_048_576
 const MAX_TRAILERS: u64 = 65_536
 const MAX_CHUNK_LINE: u64 = 16_384
 
-/// One field line, as spans of [[Head.raw]].
 @derive(Copy)
 pub struct Field {
     pub name: std.bytes.Span
     pub value: std.bytes.Span
-    /// The one bit of the constants below that stands for this name, or 0.
     pub known: u32
 }
 
-// The names that the proxy itself looks at. A parser that sorts them once saves
-// all later comparisons of text.
 pub const HOST: u32 = 1 << 0
 pub const CONNECTION: u32 = 1 << 1
 pub const KEEP_ALIVE: u32 = 1 << 2
@@ -57,33 +52,23 @@ fn known_name(b: [u8]) -> u32 {
     if std.bytes.eq_ignore_ascii_case(b, 0, b.len, name) { bit } else { 0 }
 }
 
-/// A parsed message head. Names and values stay in `raw` byte for byte, because
-/// a field value may hold octets that are not valid UTF-8.
 pub struct Head {
     pub raw: std.bytes.Bytes
     pub fields: Vec<Field>
-    /// The [[Field.known]] bits of all fields.
     pub seen: u32
-    /// The start line: method, target and version, or version, status and reason.
     pub first: std.bytes.Span
     pub second: std.bytes.Span
     pub third: std.bytes.Span
-    /// `1` for HTTP/1.1 and `0` for HTTP/1.0.
     pub minor: u8
-    /// The status code, or `0` for a request.
     pub status: u64
 }
 
-/// Why a head was refused.
 @derive(Copy, Eq, Show)
 pub enum HeadError {
-    /// The start line or the shape of a field line is wrong.
     Malformed
-    /// A field name is not a token, or a value holds a control octet.
     BadField
 }
 
-/// How the end of a message body is found.
 @derive(Copy, Eq, Show)
 pub enum Framing {
     Empty
@@ -121,13 +106,9 @@ pub fn is_token(s: [u8]) -> bool {
 
 fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
 
-/// Always inlined: over the bytes of a field the compiler then looks at many at
-/// a time. Left to the profile, one build did so and the next made a call each.
 @inline
 fn is_control(c: u8) -> bool { (c < 32 && c != '\t') || c == 127 }
 
-/// The offset just past the blank line that ends a head, or `None` while it is
-/// incomplete. `from` is where an earlier scan of the same bytes stopped.
 pub fn head_end(buf: [u8], from: u64) -> Option<u64> {
     let at = if from > 2 { from - 2 } else { 0 }
     while at < buf.len {
@@ -140,8 +121,7 @@ pub fn head_end(buf: [u8], from: u64) -> Option<u64> {
     .None
 }
 
-/// How many bytes of empty lines come before a request line. RFC 9112 section
-/// 2.2 asks a server to ignore them.
+/// RFC 9112 section 2.2 asks a server to ignore empty lines before a request line.
 pub fn leading_blank(buf: [u8]) -> u64 {
     let at: u64 = 0
     loop {
@@ -156,26 +136,22 @@ pub fn leading_blank(buf: [u8]) -> u64 {
     at
 }
 
-/// The end of the line at `at`, without its line ending, and the start of the next.
 fn line_at(buf: [u8], at: u64) -> (u64, u64) {
     let nl = std.bytes.find_byte(buf, at, buf.len, '\n')
     let end = if nl > at && buf[nl - 1] == '\r' { nl - 1 } else { nl }
     (end, std.num.min(nl + 1, buf.len))
 }
 
-/// Reads the version `HTTP/1.x` and returns `x`, taking any later minor version as 1.1.
 fn minor_version(v: [u8]) -> Option<u8> {
     if v.len != 8 || !v[0..7].eq("HTTP/1.") || v[7] < '0' || v[7] > '9' { return .None }
     .Some(if v[7] == '0' { 0 } else { 1 })
 }
 
-/// Where field lines stand, which decides how much is forgiven.
 @derive(Copy, Eq)
 enum Section { Request, Response, Trailers }
 
-/// Parses the field lines from `at` to the blank line. A response may use the
-/// obsolete line folding, which becomes spaces. In a request every line has to
-/// end with CR LF.
+/// A response may have blanks before the colon and may use the obsolete line
+/// folding, which becomes spaces.
 fn parse_fields(mut raw: std.bytes.Bytes, start: u64, of: Section, mut fields: Vec<Field>) fails { HeadError } {
     let at = start
     let response = of is .Response
@@ -184,8 +160,7 @@ fn parse_fields(mut raw: std.bytes.Bytes, start: u64, of: Section, mut fields: V
         if of is .Request && end + 2 != next { fail .Malformed }
         if end == at { return }
         if is_blank(raw.byte(at)) {
-            // A continuation line. A request with one is refused, because two
-            // parsers can disagree about where its fields end.
+            // Two parsers can disagree about where the fields of a request with a continuation line end.
             if !response || fields.len() == 0 { fail .Malformed }
             let last = fields[fields.len() - 1]
             for i in (last.value.off + last.value.len).to_u64()..at {
@@ -203,7 +178,6 @@ fn parse_fields(mut raw: std.bytes.Bytes, start: u64, of: Section, mut fields: V
                     name_end -= 1
                 }
             }
-            // A known name is a token, so only the others need a look at each octet.
             let known = known_name(raw.view_range(at, name_end))
             if known == 0 && !is_token(raw.view_range(at, name_end)) { fail .BadField }
             let value = trimmed(raw.view_of(), colon + 1, end)
@@ -215,7 +189,6 @@ fn parse_fields(mut raw: std.bytes.Bytes, start: u64, of: Section, mut fields: V
 }
 
 fn check_value(v: [u8]) fails { HeadError } {
-    // Without an early exit the compiler can test many octets at once.
     let bad: u8 = 0
     for c in v {
         bad |= if is_control(c) { 1 } else { 0 }
@@ -243,9 +216,10 @@ fn trimmed(buf: [u8], from: u64, to: u64) -> std.bytes.Span {
     span(a, b)
 }
 
-/// Parses a request head that ends with its blank line. Every line has to end
-/// with CR LF: a next hop that does not take a bare LF would see other lines.
-pub fn Head.request(bytes: [u8]) -> Head fails { HeadError } {
+@derive(Copy)
+struct RequestLine { first: std.bytes.Span, second: std.bytes.Span, third: std.bytes.Span, minor: u8, next: u64 }
+
+fn request_line(bytes: [u8]) -> RequestLine fails { HeadError } {
     let (end, next) = line_at(bytes, 0)
     if end + 2 != next { fail .Malformed }
     let s1 = std.bytes.find_byte(bytes, 0, end, ' ')
@@ -257,14 +231,33 @@ pub fn Head.request(bytes: [u8]) -> Head fails { HeadError } {
         if c <= 32 || c == 127 { fail .Malformed }
     }
     let .Some(minor) = minor_version(bytes[s2 + 1..end]) else { fail .Malformed }
+    RequestLine { first: span(0, s1), second: span(s1 + 1, s2), third: span(s2 + 1, end), minor, next }
+}
+
+/// Every line has to end with CR LF: a next hop that does not take a bare LF would see other lines.
+pub fn Head.request_after(bytes: [u8], move last: Option<Head>) -> Head fails { HeadError } {
+    let RequestLine { first, second, third, minor, next } = request_line(bytes)?
+    if move last is .Some(h) {
+        let old = (h.third.off + h.third.len).to_u64() + 2
+        if h.raw.view_range(old, h.raw.len()) == bytes[next..bytes.len] {
+            h.raw.clear()
+            h.raw.push_bytes(bytes)
+            if next != old {
+                for i in 0..h.fields.len() {
+                    h.fields[i].name.off = (h.fields[i].name.off.to_u64() + next - old).to_u32()
+                    h.fields[i].value.off = (h.fields[i].value.off.to_u64() + next - old).to_u32()
+                }
+            }
+            return Head { raw: h.raw, fields: h.fields, seen: h.seen, first, second, third, minor, status: 0 }
+        }
+    }
     let raw = std.bytes.Bytes.new()
     raw.push_bytes(bytes)
     let fields: Vec<Field> = Vec.with_capacity(16)
     parse_fields(mut raw, next, .Request, mut fields)?
-    Head { raw, seen: all_known(fields), fields, first: span(0, s1), second: span(s1 + 1, s2), third: span(s2 + 1, end), minor, status: 0 }
+    Head { raw, seen: all_known(fields), fields, first, second, third, minor, status: 0 }
 }
 
-/// Parses a response head that ends with its blank line.
 pub fn Head.response(bytes: [u8]) -> Head fails { HeadError } {
     let raw = std.bytes.Bytes.new()
     raw.push_bytes(bytes)
@@ -288,7 +281,6 @@ pub fn Head.response(bytes: [u8]) -> Head fails { HeadError } {
 
 pub fn Head.bytes(h: Head, s: std.bytes.Span) -> [u8] { h.raw.view_span(s) }
 
-/// A span as text for a log line. Octets that are not UTF-8 are replaced.
 pub fn Head.text(h: Head, s: std.bytes.Span) -> str {
     let b = std.bytes.Bytes.new()
     b.push_bytes(h.raw.view_span(s))
@@ -302,7 +294,6 @@ pub fn Head.named(h: Head, f: Field, name: str) -> bool {
 
 pub fn Head.has(h: Head, known: u32) -> bool { h.seen & known != 0 }
 
-/// The first field with this known name.
 pub fn Head.first_known(h: Head, known: u32) -> Option<Field> {
     if !h.has(known) { return .None }
     for f in h.fields {
@@ -311,7 +302,6 @@ pub fn Head.first_known(h: Head, known: u32) -> Option<Field> {
     .None
 }
 
-/// The first field with this name, which is compared without case.
 pub fn Head.find(h: Head, name: str) -> Option<Field> {
     for f in h.fields {
         if h.named(f, name) { return .Some(f) }
@@ -319,7 +309,6 @@ pub fn Head.find(h: Head, name: str) -> Option<Field> {
     .None
 }
 
-/// How many fields have this known name.
 pub fn Head.count_known(h: Head, known: u32) -> u64 {
     let n: u64 = 0
     for f in h.fields {
@@ -330,7 +319,6 @@ pub fn Head.count_known(h: Head, known: u32) -> u64 {
 
 pub fn Head.method_is(h: Head, name: str) -> bool { h.bytes(h.first).eq(name) }
 
-/// The members of every comma-separated field with this name, in lower case.
 pub fn Head.members(h: Head, name: str) -> Vec<str> {
     let out: Vec<str> = []
     for f in h.fields {
@@ -343,13 +331,11 @@ pub fn Head.members(h: Head, name: str) -> Vec<str> {
     out
 }
 
-/// The one Content-Length that every field line and list member agrees on.
 pub fn Head.content_length(h: Head) -> Option<u64> fails { FramingError } {
     let found: Option<u64> = .None
     if !h.has(CONTENT_LENGTH) { return found }
     for f in h.fields {
         if f.known != CONTENT_LENGTH { continue }
-        // The usual value is one short number, which needs no text of its own.
         if short_number(h.bytes(f.value)) is .Some(n) {
             if (found ?? n) != n { fail .BadLength }
             found = .Some(n)
@@ -364,7 +350,6 @@ pub fn Head.content_length(h: Head) -> Option<u64> fails { FramingError } {
     found
 }
 
-/// The value of 1 to 18 digits and nothing else.
 fn short_number(b: [u8]) -> Option<u64> {
     if b.len == 0 || b.len > 18 { return .None }
     let n: u64 = 0
@@ -375,10 +360,8 @@ fn short_number(b: [u8]) -> Option<u64> {
     .Some(n)
 }
 
-/// The largest number that a length may have, which leaves room to add to it.
 const LARGEST: u64 = 9_223_372_036_854_775_807
 
-/// Digits only: no sign, no space and no base prefix.
 pub fn decimal(s: str) -> u64 fails { std.Malformed } {
     if s.is_empty() { fail std.Malformed { at: 0 } }
     let n: u64 = 0
@@ -405,7 +388,6 @@ pub fn Head.request_framing(h: Head) -> Framing fails { FramingError } {
     }
 }
 
-/// `to_head` is true when the request was a HEAD, whose response has no body.
 pub fn Head.response_framing(h: Head, to_head: bool) -> Framing fails { FramingError } {
     let codings: Vec<str> = if h.has(TRANSFER_ENCODING) { h.members("transfer-encoding") } else { [] }
     let length = h.content_length()?
@@ -433,9 +415,6 @@ enum ChunkState {
 @derive(Copy, Eq, Show)
 pub struct BadBody {}
 
-/// Copies one message body from the bytes read to the bytes to write. A chunked
-/// body is decoded and, unless the receiver speaks HTTP/1.0, chunked again:
-/// what goes out is always our own framing and never the sender's.
 pub struct Body {
     framing: Framing
     rechunk: bool
@@ -446,7 +425,6 @@ pub struct Body {
     touched: bool = false
     trailers: Vec<u8> = []
     pub done: bool = false
-    /// The receiver takes no more of it. What still comes in is thrown away.
     pub stopped: bool = false
 }
 
@@ -460,8 +438,6 @@ pub fn Body.new(framing: Framing, rechunk: bool) -> Body {
 
 pub fn Body.framing(b: Body) -> Framing { b.framing }
 
-/// Takes what it can from `input`, appends it to `out` and returns how much it
-/// took. It stops at the end of the body, so the rest belongs to the next message.
 pub fn Body.relay(mut b: Body, input: [u8], mut out: std.bytes.Bytes) -> u64 fails { BadBody } {
     if b.done || input.len == 0 { return 0 }
     b.touched = true
@@ -482,7 +458,6 @@ pub fn Body.relay(mut b: Body, input: [u8], mut out: std.bytes.Bytes) -> u64 fai
     }
 }
 
-/// How many of the next bytes are body and nothing else, and go out as they are.
 pub fn Body.plain_run(b: Body) -> u64 {
     if b.done || b.stopped { return 0 }
     match b.framing {
@@ -492,7 +467,6 @@ pub fn Body.plain_run(b: Body) -> u64 {
     }
 }
 
-/// Counts `n` bytes of a [[Body.plain_run]] that went past [[Body.relay]].
 pub fn Body.passed(mut b: Body, n: u64) {
     if n == 0 { return }
     b.touched = true
@@ -501,13 +475,10 @@ pub fn Body.passed(mut b: Body, n: u64) {
     b.done = b.left == 0
 }
 
-/// Whether no part of the body has arrived yet.
 pub fn Body.untouched(b: Body) -> bool { !b.touched && !b.done }
 
-/// Whether the sender may close the connection here without cutting the body short.
 pub fn Body.may_end(b: Body) -> bool { b.done || b.framing is .UntilClose }
 
-/// The trailer section that ended a chunked body, up to and including its blank line.
 pub fn Body.trailer_bytes(b: Body) -> [u8] { b.trailers.view_of() }
 
 fn hex_value(c: u8) -> Option<u64> {

@@ -15,28 +15,21 @@ pub fn Circuit.name(c: Circuit) -> str {
     }
 }
 
-/// Stops token acquisition after too many consecutive failures, because every
-/// failed login brings the account nearer to a lockout. It holds no clock: the
-/// caller says what time it is, so a model can drive the code that runs.
+/// Every failed login brings the account nearer to a lockout.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub struct Breaker {
     pub circuit: Circuit = .Closed
     pub failures: u64 = 0
     pub threshold: u64
     pub cooldown: u64
-    /// When an open circuit lets one attempt through.
     pub retry_at: u64 = 0
 }
 
-/// Whether an attempt may run now. An open circuit whose cooldown has passed
-/// turns half-open, and the attempt it admits is the probe.
 pub fn Breaker.admit(mut b: Breaker, now: u64) -> bool {
     if b.circuit is .Open && now >= b.retry_at { b.circuit = .HalfOpen }
     !(b.circuit is .Open)
 }
 
-/// Records how an admitted attempt ended. Attempts run one at a time, so the
-/// result of a half-open circuit is always the result of its probe.
 pub fn Breaker.record(mut b: Breaker, ok: bool, now: u64) {
     if ok {
         b.circuit = .Closed

@@ -1063,3 +1063,20 @@ Not worth a change:
 - `tunnelMemory.waiting` is set before all tests: a collection in the middle would disturb those
   that measure.
 - `forwardRequest`: a short helper of a few tests.
+
+## Round six
+
+### The key of a login
+
+gokrb5 derived the key of the password twice for each login: once for the proof, and once to open the
+reply. PBKDF2 takes 1.2 ms for a key. Go now tries the key of the proof on the reply first, and gives
+it to gokrb5 in a keytab if it fits. Otherwise the password goes to gokrb5 as before, so a KDC that
+changes salt or type between its two answers still works.
+
+`startup_ms` in S8 on the development machine, medians of three runs with 12, 20 and 20 pairs:
+
+| Run | Before | After |
+| --- | --- | --- |
+| 1 | 11.5 | 10.2 |
+| 2 | 10.2 | 8.8 |
+| 3 | 9.9 | 8.0 |
