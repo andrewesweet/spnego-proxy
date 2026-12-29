@@ -1066,7 +1066,7 @@ Not worth a change:
 
 ## Round six
 
-Go had no gain in round five, so it only answers the ideas of the others and turns conventions into types.
+Go had no gain in round five, so it answers the ideas of the others and turns conventions into types.
 
 ### A bound for slow clients
 
@@ -1094,6 +1094,12 @@ loopback interface the send buffer starts large, because its segments are. On a 
 of 1,460 bytes it grows with the speed of the client, so the saving is smaller there.
 Tunnels have no bound yet.
 
+In the filter race on the laptop, 12 blocks, the peak fell from 139 to 88 MiB: 0.629 [0.627, 0.630].
+S3 was at 1.011 for downloads and 1.014 for uploads, and S1max at 0.997.
+
+What keeps Go at 88 MiB is the other side: the socket from the server still takes about 1 MiB for each
+of the 64 slow clients, 59 of 80 MiB on the development machine. Go does not bound that receive buffer.
+
 ### The key of a login
 
 gokrb5 derived the key of the password twice for each login: once for the proof, and once to open the
@@ -1108,6 +1114,34 @@ changes salt or type between its two answers still works.
 | 1 | 11.5 | 10.2 |
 | 2 | 10.2 | 8.8 |
 | 3 | 9.9 | 8.0 |
+
+In the filter race on the laptop, 12 blocks, start-up fell from 18.5 to 17.3 ms: 0.934 [0.928, 0.942].
+S1 CPU was at 0.994, S1max at 0.999 and S2 CPU at 1.017 [1.008, 1.033].
+
+### Conventions as types, the race
+
+The changes are listed above. In the same race all of them together were at 1.001 for S1 CPU, 0.998
+for S1max and 1.002 for S2 CPU, so none had to go.
+
+### What `master` should take
+
+| Commit | On `master` |
+| --- | --- |
+| One key for each login, `3a640ad` | Applies as it is |
+| A response buffer attached and released in one function, `ced2c4d` | Applies as it is, simpler |
+| Each test waits for its server, `a247ff2` | Applies as it is |
+| One verdict on the password, `5bdd15a` | Safer. Only a test conflicts |
+| A sent head read from a copy, `e367328` | Safer. Only the part in `fast_relay.go` |
+| The accept loop gives its clients away, `926311b` | Safer. By hand, the loop is a simpler one there |
+| Stop and arm of a read in one type, `6fe37ea` | Safer. By hand in `connect.go` and `tunnel_write.go` |
+| A filled pipe goes back only empty, `7d07455` | Safer. Only the splicer |
+| A server connection with its own reader, `0b8dfbb` | Simpler. By hand, without the parts of the event loop |
+
+The bound for slow clients (`d36fef1`) would also apply there, with a conflict in the splicer. It is a
+change in behaviour, so it needs a decision of its own.
+
+Not for `master`: state behind its lock (`a645615`), because only the upload would use the type there,
+and all that concerns the event loop.
 
 ### Answers to the shared ideas
 
