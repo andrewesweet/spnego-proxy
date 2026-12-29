@@ -1211,9 +1211,9 @@ test "a target that is not UTF-8 is logged as text without its user information"
 test "CONNECT only allows one decimal zero and no transfer coding" {
     let prefix = "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test\r\n"
     for field in ["Content-Length: 0,0", "Content-Length: 1", "Content-Length: 0\r\nContent-Length: 0", "Transfer-Encoding: chunked"] {
-        assert (try read_request("$prefix$field\r\n\r\n")).is_err()
+        assert (try read_request("$prefix$field\r\n\r\n", .None)).is_err()
     }
-    assert (try read_request("${prefix}Content-Length: 000\r\n\r\n")).is_ok()
+    assert (try read_request("${prefix}Content-Length: 000\r\n\r\n", .None)).is_ok()
 }
 
 const CHALLENGE: str = "HTTP/1.1 407 Authentication Required\r\nContent-Length: 0\r\n\r\n"

@@ -12,6 +12,8 @@ pub const MOST_TUNNELLED: u64 = 1_048_576
 const FIRST_ROOM: u64 = 65_536
 /// A client keeps its room if that is what it takes in about this time.
 const TENTH: u64 = 100_000_000
+/// A request head up to this size stays for a comparison with the next one.
+const LAST_HEAD: u64 = 4096
 /// How long a closing connection waits for the client to finish, so that the
 /// kernel does not reset it and destroy the last reply.
 const LINGER: u64 = 5_000_000_000
@@ -189,6 +191,9 @@ pub struct Work {
     /// At most one idle upstream connection, kept while a direct one is in use.
     pub parked: Vec<Wire>
     request: Option<Box<Request>> = .None
+    /// The head of the request before, unless it was large.
+    last: Option<Head> = .None
+    date: DateText = DateText {}
     token: str = ""
     /// The head of a chunked response, which decides about its trailers.
     response: Option<Box<Head>> = .None
@@ -542,6 +547,15 @@ pub fn Session.wrote(mut s: Session, taken: Taken, now: u64) {
     }
 }
 
+/// Whether another look at the session would change nothing after its bytes went out:
+/// it only waits for a request, or for the start of an answer.
+pub fn Session.is_settled(s: Session) -> bool {
+    if s.stopping || s.client.broken || s.client.deaf || s.server.broken || s.server.deaf { return false }
+    if !s.client.rx.is_empty() || !s.server.rx.is_empty() || s.client.eof || s.server.eof { return false }
+    if s.client.waiting() > 0 || s.server.waiting() > 0 { return false }
+    s.phase is .Head || (s.phase is .Exchange && !s.answered && s.work[0].upload.done)
+}
+
 /// The start of the wait that `-idle-timeout` limits. A side that takes nothing
 /// ends the tunnel even while the other direction moves.
 fn Session.quiet_since(s: Session) -> u64 {
@@ -666,7 +680,11 @@ pub fn Session.refuse(mut s: Session, reply: Reply, now: u64) {
 fn Session.next_request(mut s: Session, now: u64) {
     s.setup = NEVER
     s.retrying = false
-    s.work[0].request = .None
+    s.work[0].last = .None
+    if std.mem.take(mut s.work[0].request) is .Some(kept) {
+        let r = kept.take()
+        if r.head.raw.len() <= LAST_HEAD { s.work[0].last = .Some(r.head) }
+    }
     s.work[0].response = .None
     s.keep = false
     s.answered = false
@@ -740,7 +758,7 @@ fn Session.on_head(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Tur
         s.begin_closing(now)
         return .Again
     }
-    let read = try read_request(s.client.rx.view_range(0, end))
+    let read = try read_request(s.client.rx.view_range(0, end), std.mem.take(mut s.work[0].last))
     s.client.rx.consume(end)
     s.work[0].scanned = 0
     match move read {
@@ -751,9 +769,9 @@ fn Session.on_head(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Tur
 
 struct Unreadable { why: str }
 
-fn read_request(bytes: [u8]) -> Request fails { Unreadable } {
+fn read_request(bytes: [u8], move last: Option<Head>) -> Request fails { Unreadable } {
     if bytes.len > MAX_REQUEST { fail Unreadable { why: "request head too large" } }
-    let head = Head.request(bytes) catch {
+    let head = Head.request_after(bytes, last) catch {
         HeadError.Malformed => fail Unreadable { why: "malformed HTTP request" },
         HeadError.BadField => fail Unreadable { why: "malformed header field" },
     }
@@ -1113,7 +1131,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
     let how = Homeward {
         refusal: connect
         pseudonym: cfg.pseudonym.clone(), framing, to_head: s.to_head, rechunk: minor == 1, close: !s.keep
-        received: .Some(std.sys.Clock.wall())
+        received: if head.has(DATE) && !head.has(CONNECTION) { "" } else { s.work[0].date.at(std.sys.Clock.wall()) }
     }
     s.work[0].final_start = s.client.passed + s.client.waiting()
     write_response(head, how, mut s.client.tx)
