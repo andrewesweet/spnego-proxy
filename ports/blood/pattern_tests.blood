@@ -54,7 +54,7 @@ fn Twins.agree(mut t: Twins, cfg: Config, request: [u8], answer: [u8], twist: Tw
     let a = serve_one(mut t.quick, cfg, request, answer, twist)
     let b = serve_one(mut t.slow, cfg, request, answer, twist)
     if used { t.fits += 1 }
-    a == b && t.quick.phase == t.slow.phase && t.quick.keep == t.slow.keep && t.quick.to_head == t.slow.to_head
+    a == b && t.quick.phase == t.slow.phase && t.quick.keep == t.slow.keep
 }
 
 const LINES: [str; 7] = [
@@ -156,6 +156,18 @@ test "values that change become gaps, up to four, and equal heads need none" {
     }
 }
 
+test "a value that changed once keeps its gap when another one changes" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let t = new_twins()
+        for values in [[1u64, 1], [2, 1], [2, 2], [3, 2], [3, 3], [4, 4]] {
+            let (x, y) = (values[0], values[1])
+            let request = "GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\nX: $x\r\nY: $y\r\n\r\n"
+            assert t.agree(test_config(""), std.bytes.of_str(request), std.bytes.of_str(OK_ONE))
+        }
+        assert t.fits == 3
+    }
+}
+
 test "a pattern gives way to everything that ends a connection or needs its own answer" {
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
         let cfg = test_config("b.example")
@@ -170,11 +182,20 @@ test "a pattern gives way to everything that ends a connection or needs its own 
             if twist == .ServerLeft { assert t.agree(cfg, get, ok) && t.agree(cfg, get, ok) }
         }
 
+        let last = std.bytes.of_str("GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\nConnection: close\r\n\r\n")
+        let closing = new_twins()
+        for _ in 0..4 { assert closing.agree(cfg, get, ok) }
+        assert closing.quick.work[0].seen is .Some(_) && closing.agree(cfg, last, ok) && !closing.quick.keep
+
         let direct = std.bytes.of_str("GET http://b.example/ HTTP/1.1\r\nHost: b.example\r\n\r\n")
         let routes = new_twins()
         for _ in 0..4 { assert routes.agree(cfg, direct, refused) }
         for _ in 0..3 { assert routes.agree(cfg, get, ok) }
         assert routes.agree(cfg, direct, ok) && routes.agree(cfg, get, refused)
+
+        let turn = new_twins()
+        for _ in 0..4 { assert turn.agree(cfg, direct, refused) }
+        assert turn.agree(cfg, get, refused)
 
         let upload = std.bytes.of_str("POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: 3\r\n\r\nabc")
         let early = new_twins()
@@ -187,7 +208,7 @@ test "the answer to a HEAD request follows its request and not the one before" {
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
         let cfg = test_config("")
         let head = std.bytes.of_str("HEAD http://a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n")
-        let answer = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        let answer = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
         let t = new_twins()
         for _ in 0..4 { assert t.agree(cfg, head, answer) }
         assert t.fits > 0
@@ -196,9 +217,8 @@ test "the answer to a HEAD request follows its request and not the one before" {
             assert t.quick.drive(cfg, false, 0) is .Nothing
             let quick = serve_one(mut t.quick, cfg, head.view_of()[split..head.len()], answer, .None)
             let slow = serve_one(mut t.slow, cfg, head, answer, .None)
-            assert quick.0 == slow.0
-            assert quick.1 == slow.1
-            assert t.quick.to_head == t.slow.to_head
+            assert quick.0 == slow.0 && quick.1 == slow.1
+            assert t.quick.phase is .Head && t.slow.phase is .Head
         }
     }
 }
@@ -229,5 +249,57 @@ test "only a head of a usual size fits a pattern" {
             assert t.fits == before || request.len() <= LAST_HEAD
         }
         assert t.fits > 0
+    }
+}
+
+/// A pattern whose path and one field may change.
+fn small_pattern() -> HeadPattern {
+    let came = std.bytes.Bytes.new()
+    came.push_str("GET /a HTTP/1.1\r\nX: 1\r\n\r\n")
+    let went = std.bytes.Bytes.new()
+    went.push_str("GET http://a.example/a HTTP/1.1\r\nX: 1\r\nVia: b\r\n\r\n")
+    HeadPattern { came, went, gaps: [Gap { from: 4, to: 6, sent: 20, path: true }, Gap { from: 20, to: 21, sent: 36 }] }
+}
+
+fn fitted(new: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("before ")
+    let n = small_pattern().fit(std.bytes.of_str(new), mut out)
+    assert n == 0 || n == new.len()
+    if n == 0 {
+        assert out.view_of() == std.bytes.of_str("before ").view_of()
+        return ""
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "a gap takes the values that the parser takes, and else nothing is written" {
+    for (path, value) in [("/a", "1"), ("/", "two words"), ("/longer?x=1", "a\tb"), ("/a", "\"é\"")] {
+        assert fitted("GET $path HTTP/1.1\r\nX: $value\r\n\r\n") == "before GET http://a.example$path HTTP/1.1\r\nX: $value\r\nVia: b\r\n\r\n"
+    }
+    for value in ["", " 1", "1 ", "\t1", "1\t", "a\x01b", "a\x7fb", "a\nb", "a\rb"] { assert fitted("GET /a HTTP/1.1\r\nX: $value\r\n\r\n") == "" }
+    for path in ["", "*", "a", "/a\x01", "/a\x7f", "/a\tb", "/a\r\n", "/a b"] { assert fitted("GET $path HTTP/1.1\r\nX: 1\r\n\r\n") == "" }
+    for cut in ["GET", "GET /a", "GET /a HTTP/1.1\r\nX: 1", "GET /a HTTP/1.1\r\nX: 1\r\n\r"] { assert fitted(cut) == "" }
+}
+
+test "a head of the most length fits, and one byte more does not" {
+    let around = "GET /a HTTP/1.1\r\nX: \r\n\r\n".len()
+    for (len, fits) in [(LAST_HEAD, true), (LAST_HEAD + 1, false), (LAST_HEAD + 4, false)] {
+        let value = std.bytes.Bytes.new()
+        value.resize(len - around, 'x')
+        assert (fitted("GET /a HTTP/1.1\r\nX: ${std.bytes.Bytes.into_str_lossy(move value)}\r\n\r\n") != "") == fits
+    }
+}
+
+test "a field with a rule, without a value or written anew never becomes a gap" {
+    let value = std.bytes.Span { off: 3, len: 1 }
+    let name = std.bytes.Span { off: 0, len: 1 }
+    assert Field { name, value, known: 0, sent: 30 }.may_change()
+    assert !Field { name, value, known: 0 }.may_change()
+    assert !Field { name, value: std.bytes.Span { off: 3, len: 0 }, known: 0, sent: 30 }.may_change()
+    let rule: u32 = 1
+    while rule != 0 {
+        assert !Field { name, value, known: rule, sent: 30 }.may_change()
+        rule = rule.checked_mul(2) ?? 0
     }
 }
