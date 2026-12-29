@@ -1336,3 +1336,47 @@ test "a CONNECT refused before admission still drains for five seconds" {
         }
     }
 }
+
+test "a session is settled only while another look at it would change nothing" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        for state in ["asked", "idle", "answering", "uploading"] {
+            for change in ["none", "more bytes", "client left", "server left", "client lost", "server lost", "server deaf"] {
+                let s = sent(if state == "uploading" { "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: 9\r\n\r\n1" } else { GET_ONE }, cfg, true)
+                if state == "idle" { s.server.rx.push_str(OK_ONE) }
+                if state == "answering" { s.server.rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\none") }
+                assert s.drive(cfg, false, 0) is .Nothing
+                let _ = drain(mut s.client)
+                match change {
+                    "more bytes" => s.client.rx.push_str(GET_TWO),
+                    "client left" => { s.client.eof = true },
+                    "server left" => { s.server.eof = true },
+                    "client lost" => { s.client.broken = true },
+                    "server lost" => { s.server.broken = true },
+                    "server deaf" => { s.server.deaf = true },
+                    _ => (),
+                }
+                assert s.is_settled() == ((state == "asked" || state == "idle") && change == "none")
+                if s.is_settled() {
+                    let before = s.phase
+                    assert s.drive(cfg, false, 0) is .Nothing && s.phase == before
+                    assert s.client.waiting() == 0 && s.server.waiting() == 0
+                }
+            }
+        }
+    }
+}
+
+test "only a request head of a usual size stays for a comparison" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        for size in [0u64, LAST_HEAD] {
+            let b = std.bytes.Bytes.new()
+            b.resize(size, 'x')
+            let s = sent("GET http://a.example/1 HTTP/1.1\r\nHost: a.example\r\nX: ${b.to_str()?}\r\n\r\n", cfg, true)
+            s.server.rx.push_str(OK_ONE)
+            assert s.drive(cfg, false, 0) is .Nothing && s.phase is .Head
+            assert (s.work[0].last is .Some(_)) == (size == 0)
+        }
+    }
+}
