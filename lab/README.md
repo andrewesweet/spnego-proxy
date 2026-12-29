@@ -148,6 +148,13 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
 as in `internal/bench/workload.go`. The orchestrator keeps variants outside the repository for the
 final race, so that no contestant can be tuned to them. The report names the variant.
 
+`"changing": 50` in such a file adds a `traceparent` field to every request of S1, S1max, S6 and S7. Here half of the
+requests carry a new value and the other half one that they share. All values have the same length. With 100 each
+request has its own, and with 0 all have the same, which shows what the longer header costs. Left out, no request has
+the field, and all is as in older results. The value follows from the seed in the path, so the upstream checks it in
+every request. A value that is changed, sent twice, missing or taken from another request invalidates the row. The
+slow readers of S6 do not send the field, and S1wrk takes no workload file.
+
 ## Resets by the kernel
 
 Linux can reset a new connection by itself if the last ACK of the handshake and the first data arrive together

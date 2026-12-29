@@ -7,6 +7,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/andrewesweet/spnego-proxy/lab/internal/changing"
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 	"github.com/andrewesweet/spnego-proxy/lab/internal/load"
 )
@@ -89,6 +90,14 @@ func (r *runner) fillMeasurement(row *Row, m *measurement) {
 		row.GenPeakShare = m.genPeak / float64(genCPUs)
 	}
 	markHelperLimited(row)
+}
+
+// checkFields wants the changing field with every answered request. The upstream
+// counts a wrong value as a violation, but does not know that one is missing.
+func checkFields(row *Row, cfg load.Config, m *measurement, answered int64) {
+	if got := m.upAfter.Fields - m.upBefore.Fields; cfg.Changing != nil && got < answered {
+		invalidate(row, fmt.Sprintf("%d of %d requests reached the upstream with the right %s", got, answered, changing.Name))
+	}
 }
 
 // cpusAllowed returns how many CPUs the generator and the upstream may use.
@@ -221,6 +230,7 @@ func (r *runner) runS1(ctx context.Context, c Contestant, budget int, mask strin
 	if gen.ThroughputRPS <= 0 && gen.DurationSeconds > 0 {
 		row.Metrics["throughput_rps"] = float64(gen.Success) / gen.DurationSeconds
 	}
+	checkFields(&row, cfg, m, gen.Success)
 	if rate == 0 {
 		dropIfHelperLimited(&row, "throughput_rps")
 	}

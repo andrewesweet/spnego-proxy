@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/bulk"
+	"github.com/andrewesweet/spnego-proxy/lab/internal/changing"
 )
 
 const (
@@ -28,6 +29,7 @@ const (
 	ViolLateToken       = "late_token"
 	ViolConnectOnUsed   = "connect_on_used_socket"
 	ViolWrongBody       = "wrong_body"
+	ViolWrongField      = "wrong_field"
 	maxTokenSample      = 64
 	responseHeaderSpace = 512
 	streamChunk         = 256 * 1024
@@ -67,6 +69,8 @@ type Server struct {
 	vLate    atomic.Int64
 	vConnect atomic.Int64
 	vBody    atomic.Int64
+	vField   atomic.Int64
+	fields   atomic.Int64
 }
 
 // Stats is a snapshot of server counters.
@@ -79,6 +83,7 @@ type Stats struct {
 	BlockedWrites  int64
 	BlockedBodies  int64
 	DistinctTokens int64
+	ChangingFields int64 // requests whose changing field was right
 	Violations     map[string]int64
 	TokenSample    []string
 }
@@ -178,6 +183,7 @@ func (s *Server) Stats() Stats {
 		BlockedWrites:  s.blockedWrites.Load(),
 		BlockedBodies:  s.blockedBodies.Load(),
 		DistinctTokens: s.tokens.count.Load(),
+		ChangingFields: s.fields.Load(),
 		Violations:     make(map[string]int64),
 	}
 	if n := s.vMissing.Load(); n != 0 {
@@ -194,6 +200,9 @@ func (s *Server) Stats() Stats {
 	}
 	if n := s.vBody.Load(); n != 0 {
 		st.Violations[ViolWrongBody] = n
+	}
+	if n := s.vField.Load(); n != 0 {
+		st.Violations[ViolWrongField] = n
 	}
 	s.sampMu.Lock()
 	st.TokenSample = append([]string(nil), s.sample...)
@@ -253,6 +262,7 @@ var (
 	hdrProxyAuth  = []byte("Proxy-Authorization")
 	hdrLength     = []byte("Content-Length")
 	hdrConnection = []byte("Connection")
+	hdrChanging   = []byte(changing.Name)
 	schemeNeg     = []byte("Negotiate ")
 	closeWord     = []byte("close")
 )
@@ -321,12 +331,24 @@ func parseLength(b []byte) (int64, bool) {
 	return n, true
 }
 
+// checkField compares the changing field with the value that the seed calls for.
+// A client sends it once, and it differs from the values of other requests.
+func (s *Server) checkField(value []byte, times int, query []byte) {
+	seed, err := strconv.ParseUint(string(bytes.TrimPrefix(query, []byte("seed="))), 10, 64)
+	if times != 1 || err != nil || !changing.Matches(value, seed) {
+		s.vField.Add(1)
+		return
+	}
+	s.fields.Add(1)
+}
+
 func (s *Server) handle(c net.Conn) {
 	br := bufio.NewReaderSize(c, 64*1024)
 	buf := make([]byte, 0, 4096)
 	ioBuf := make([]byte, 32*1024)
 	var blocks bulk.Writer
 	var bulkBuf []byte
+	var field []byte // the changing field of this request
 
 	used := false
 	for {
@@ -364,6 +386,7 @@ func (s *Server) handle(c net.Conn) {
 		var contentLength int64
 		hasCL := false
 		closeAfter := false
+		fields := 0
 		for {
 			hline, err := readLine(br)
 			if err != nil {
@@ -392,6 +415,9 @@ func (s *Server) handle(c net.Conn) {
 					contentLength = n
 					hasCL = true
 				}
+			case len(name) == len(hdrChanging) && bytes.EqualFold(name, hdrChanging):
+				field = append(field[:0], val...)
+				fields++
 			case bytes.EqualFold(name, hdrConnection):
 				if containsFoldASCII(val, closeWord) {
 					closeAfter = true
@@ -475,6 +501,9 @@ func (s *Server) handle(c net.Conn) {
 					return
 				}
 				return
+			}
+			if fields > 0 {
+				s.checkField(field, fields, query)
 			}
 			state, ok := seedState(query)
 			if !ok {
