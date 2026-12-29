@@ -7,7 +7,7 @@ namespace krb;
 struct Data { magic: i32, length: u32, data: u64 }
 struct Key { magic: i32, enctype: i32, length: u32, pad 4, contents: u64 }
 struct Creds {
-    magic:         i32,
+    magic: i32,
     pad 4,
     client:        u64,
     server:        u64,
@@ -159,9 +159,9 @@ fn target(spn: const u8[:], name: u64&) -> u8[>..] {
 
 // Appends the first token of a new context to out. Gives an error text, empty for success.
 fn token(cred: u64, name: u64, out: u8[>..]&) -> u8[>..] {
-    var minor: u32 = 0;
+    var minor:   u32 = 0;
     var ignored: u32 = 0;
-    var ctx: u64 = 0;
+    var ctx:     u64 = 0;
     var mech = Oid { SPNEGO.len as u32, sys::address_of(SPNEGO[0]) };
     var b = Buffer { 0, 0 };
     let major = gss_init_sec_context(minor, cred, ctx, name, mech, 0, 0, 0, 0, 0, b, 0, 0);

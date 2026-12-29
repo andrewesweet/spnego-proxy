@@ -79,7 +79,7 @@ fn main() {
     let sha = "SHA256\0";
     let md = EVP_MD_fetch(0, sha[0], 0);
     var out: u8[32] = [0; 32];
-    var len: u32 = 0;
+    var len: u32    = 0;
     let empty = "\0";
     EVP_Digest(empty[0], 0, out[0], len, md, 0);
     show("a handle that lives long", len == 32 && out[0] == 0xe3 && out[31] == 0x55);

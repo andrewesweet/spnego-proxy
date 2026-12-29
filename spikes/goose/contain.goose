@@ -27,8 +27,10 @@ thread_fn adopting(listener: i32, journal: u64, again: bool) {
     relay::journal = journal;
     if again {
         let kept, lost = relay::adopt();
+        let took = (clock_ns() - from) / 1000;
         relay::start(listener);
-        print("adopted ", kept, ", closed ", lost, ", in ", (clock_ns() - from) / 1000, " us");
+        let served = (clock_ns() - from) / 1000;
+        print("adopted ", kept, ", closed ", lost, ", in ", took, " us, all served once after ", served, " us");
     } else {
         relay::start(listener);
     }

@@ -18,7 +18,7 @@ fn wake(fd: i32) {
 
 thread_fn login_worker(who: Who, efd: i32) {
     var cache: u8[>..] = [];
-    var why: u8[>..] = [];
+    var why:   u8[>..] = [];
     var token: u8[>..] = [];
     let code, ends = krb::login(who.principal, who.password, cache, why);
     if code == 0 {

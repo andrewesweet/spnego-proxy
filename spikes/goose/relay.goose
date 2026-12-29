@@ -19,11 +19,11 @@ struct Conn {
     len:      i64,       // bytes of the head
     head:     u8[HEAD],
     // Direction 0 is client to upstream, 1 the way back.
-    done:     bool[2],
-    pipe:     i64[2],    // an index into pipes while bytes wait in it, else -1
-    held:     i64[2],    // bytes in that pipe, or in buf
-    at:       i64[2],
-    buf:      i64[2],    // an index into bufs while bytes wait there, else -1
+    done: bool[2],
+    pipe: i64[2],        // an index into pipes while bytes wait in it, else -1
+    held: i64[2],        // bytes in that pipe, or in buf
+    at:   i64[2],
+    buf:  i64[2],        // an index into bufs while bytes wait there, else -1
 }
 
 struct Pipe { r: i32, w: i32 }
@@ -36,24 +36,24 @@ const MAX_CONN = 8192;
 const J_CONN = 16;                       // client, upstream, phase, unused
 const J_PIPE = J_CONN + MAX_CONN * 16;   // read end, write end, connection or -1, direction
 const J_SIZE = J_PIPE + MAX_CONN * 2 * 16;
-const FREE: i32 = 0;
-const IN_HEAD: i32 = 1;
+const FREE:      i32 = 0;
+const IN_HEAD:   i32 = 1;
 const IN_TUNNEL: i32 = 2;
 
-var conns:      Conn[>..] = [];
+var conns:      Conn[>..]  = [];
 var frames:     serve[>..] = [];
-var free_conns: i64[>..<] = [];
-var closing:    i64[>..<] = [];
-var pipes:      Pipe[>..] = [];
-var free_pipes: i64[>..<] = [];
-var bufs:       Buf[>..] = [];
-var free_bufs:  i64[>..<] = [];
-var epfd:       i32 = -1;
-var journal:    u64 = 0;
-var by_splice:  bool = true;
-var open_now:   i64 = 0;
-var most:       i64 = 0;
-var resumes:    i64 = 0;
+var free_conns: i64[>..<]  = [];
+var closing:    i64[>..<]  = [];
+var pipes:      Pipe[>..]  = [];
+var free_pipes: i64[>..<]  = [];
+var bufs:       Buf[>..]   = [];
+var free_bufs:  i64[>..<]  = [];
+var epfd:       i32        = -1;
+var journal:    u64        = 0;
+var by_splice:  bool       = true;
+var open_now:   i64        = 0;
+var most:       i64        = 0;
+var resumes:    i64        = 0;
 
 fn new_journal() -> u64 {
     let p = sys::mmap(0, J_SIZE, 3, 0x22, -1, 0);
@@ -163,7 +163,7 @@ fn pump(i: i64) -> bool {
 
 fn watch(fd: i32, i: i64) {
     var ev = sys::EpollEvent {
-        events: sys::EPOLLIN | sys::EPOLLOUT | sys::EPOLLRDHUP | sys::EPOLLET, data: i as u64
+        events: sys::EPOLLIN | sys::EPOLLOUT | sys::EPOLLRDHUP | sys::EPOLLET, data: i as u64,
     };
     sys::check(sys::epoll_ctl(epfd, sys::EPOLL_CTL_ADD, fd, ev) == 0, "epoll_ctl");
 }

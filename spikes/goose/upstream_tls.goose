@@ -12,11 +12,11 @@ struct Peer { name: u8[..64], port: i64, fd: i32, ssl: u64, bytes: i64, buf: u8[
 
 let LIMIT_NS = 300000000;
 
-var peers: Peer[>..] = [];
-var frames: talk[>..] = [];
-var ctx: u64 = 0;
-var ep: i32 = -1;
-var longest: i64 = 0;
+var peers:   Peer[>..] = [];
+var frames:  talk[>..] = [];
+var ctx:     u64       = 0;
+var ep:      i32       = -1;
+var longest: i64       = 0;
 
 fn again(i: i64, ret: i32) -> bool {
     let e = ossl::SSL_get_error(peers[i].ssl, ret);
@@ -65,7 +65,7 @@ fn begin(name: const u8[:], port: i64, expect: const u8[:]) {
                       buf: [0; 16384], end: "", expect: expect, deadline: clock_ns() + LIMIT_NS, live: true });
     frames.push(talk { i });
     var ev = sys::EpollEvent {
-        events: sys::EPOLLIN | sys::EPOLLOUT | sys::EPOLLRDHUP | sys::EPOLLET, data: i as u64
+        events: sys::EPOLLIN | sys::EPOLLOUT | sys::EPOLLRDHUP | sys::EPOLLET, data: i as u64,
     };
     sys::check(sys::epoll_ctl(ep, sys::EPOLL_CTL_ADD, fd, ev) == 0, "epoll_ctl");
 }

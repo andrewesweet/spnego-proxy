@@ -8,8 +8,8 @@ const VERIFY_PEER = 1;
 const CTRL_SET_TLSEXT_HOSTNAME = 55;
 const CTRL_SET_MIN_PROTO_VERSION = 123;
 const TLS1_2_VERSION = 0x303;
-const ERROR_WANT_READ: i32 = 2;
-const ERROR_WANT_WRITE: i32 = 3;
+const ERROR_WANT_READ:   i32 = 2;
+const ERROR_WANT_WRITE:  i32 = 3;
 const ERROR_ZERO_RETURN: i32 = 6;
 
 extern "libssl.so.3" {

@@ -17,9 +17,9 @@ extern "libc.so.6" {
 
 fn main() {
     var c = krb::Creds {
-        magic: 1, client: 2, server: 3, key: krb::Key { magic: 4, enctype: 5, length: 6, contents: 7 },
+        magic:    1, client: 2, server: 3, key: krb::Key { magic: 4, enctype: 5, length: 6, contents: 7 },
         authtime: 8, starttime: 9, endtime: 10, renew_till: 11, is_skey: 12, ticket_flags: 13, addresses: 14,
-        ticket: krb::Data { 15, 16, 17 }, second_ticket: krb::Data { 18, 19, 20 }, authdata: 21
+        ticket:   krb::Data { 15, 16, 17 }, second_ticket: krb::Data { 18, 19, 20 }, authdata: 21,
     };
     var b = krb::Buffer { 1, 2 };
     var s = krb::Store { 1, 2 };
