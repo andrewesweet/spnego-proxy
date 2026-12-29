@@ -530,9 +530,10 @@ mod tests {
     /// TUNNEL-12: a read ends at an urgent mark, so a short read does not mean that nothing is left.
     #[tokio::test]
     async fn bytes_behind_an_urgent_mark_do_not_wait() {
-        for rests in [true, false] {
-            let mut f = Fixture::new(None).await;
-            // A running one finds the rest when it goes to its place in the table.
+        for (rests, idle) in [(true, None), (false, None), (false, Some(QUIET / 2))] {
+            let mut f = Fixture::new(idle).await;
+            // A running one finds the rest when it goes to its place in the table. If its limit ends
+            // before that, it asks with each read.
             if rests {
                 f.comes_to_rest().await;
             } else {
@@ -546,7 +547,10 @@ mod tests {
             client.send(b"b").unwrap();
             let mut got = [0; 2];
             let read = timeout(QUIET * 2, f.server.read_exact(&mut got));
-            assert!(read.await.is_ok(), "rests: {rests}, got {got:?}");
+            assert!(
+                read.await.is_ok(),
+                "rests: {rests}, idle: {idle:?}, got {got:?}"
+            );
             assert_eq!(&got, b"ab");
         }
     }

@@ -1022,7 +1022,7 @@ async fn tls12_reset_before_close_notify_fails_the_tunnel() {
 #[tokio::test]
 async fn bytes_behind_an_urgent_mark_do_not_wait_over_tls() {
     let (client_config, server_config) = tls_configs(&rustls::version::TLS13);
-    let ((mut client, client_inner), (far, near)) = (pair().await, pair().await);
+    let ((client, client_inner), (far, near)) = (pair().await, pair().await);
     let activity = Arc::new(Activity::new());
     let connect = TlsConnector::from(Arc::new(client_config)).connect(
         ServerName::try_from("proxy.test").unwrap(),
@@ -1033,9 +1033,17 @@ async fn bytes_behind_an_urgent_mark_do_not_wait_over_tls() {
     let (near, mut server) = (near.unwrap(), server.unwrap());
     tokio::spawn(async move {
         let client = Tracked::new(client_inner, Side::Client, Arc::clone(&activity));
-        relay(client, Stream::Tls(Box::new(near)), &activity, Some(IDLE * 4)).await
+        // As if this byte had come together with the CONNECT.
+        let client = Prefixed::new(BytesMut::from(&b"-"[..]), client);
+        relay(
+            client,
+            Stream::Tls(Box::new(near)),
+            &activity,
+            Some(IDLE * 4),
+        )
+        .await
     });
-    pass(&mut client, &mut server, b"-").await;
+    assert_eq!(server.read_u8().await.unwrap(), b'-');
     // All of it is there before the proxy looks.
     let socket = socket2::SockRef::from(&client);
     socket.send(b"a").unwrap();
@@ -1044,7 +1052,11 @@ async fn bytes_behind_an_urgent_mark_do_not_wait_over_tls() {
     let start = Instant::now();
     let mut got = [0; 2];
     let read = server.read_exact(&mut got).await;
-    assert!(read.is_ok(), "{read:?}, got {got:?} after {:?}", start.elapsed());
+    assert!(
+        read.is_ok(),
+        "{read:?}, got {got:?} after {:?}",
+        start.elapsed()
+    );
     assert_eq!(&got, b"ab");
     assert!(start.elapsed() < IDLE);
 }

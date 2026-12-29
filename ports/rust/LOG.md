@@ -1145,12 +1145,23 @@ test that failed before.
 The count of waiting bytes asks the system for a number (`FIONREAD`). A look at the bytes themselves would take
 the error of a reset from the socket, and the tunnel would then end as if nothing had happened.
 
-Two things were there before this round, and are unchanged:
+One thing was there before this round, and is unchanged:
 
-- tokio also takes a short read for the last byte. In a running tunnel, bytes behind an urgent mark wait
-  for the next event on that socket, or until the tunnel comes to rest after 500 ms. A tunnel through a TLS
-  upstream never rests, so there they can wait until T.
 - If the thread is late, the proxy cannot know when a waiting byte came. It then counts, also if it came just after T.
+
+### An older fault: urgent marks in a running tunnel
+
+tokio also takes a short read for the last byte. So in a running tunnel, bytes behind an urgent mark waited for the
+next event on that socket, or until the tunnel came to rest after 500 ms. A tunnel through a TLS upstream never
+rests, and neither does one with a T of 500 ms or less. There a test saw the bytes wait until T, and then they were lost,
+against TUNNEL-12.
+
+These tunnels now switch on `TCP_INQ`. Linux then says with each read how much is left, and the proxy only waits if
+that is nothing. That is one `setsockopt` for each socket of such a tunnel, no further system call for a message, and
+about 100 ns for each read. A tunnel that can rest reads as before. The table finds what is left there within 500 ms.
+
+tokio fixes the events of a socket when it registers it, and an urgent mark is not among them. A second
+registration would need a second descriptor for each tunnel, so the count is the cheaper way.
 
 ### Ideas without code
 
