@@ -450,9 +450,6 @@ impl<L: Login> PasswordSource<L> {
 
     fn attempt(&mut self, start: Instant) -> Result<String, AuthError> {
         let deadline = start + ATTEMPT;
-        if let Some(Refusal(error)) = self.barred(start, false) {
-            return Err(error);
-        }
         let login = self.tickets.is_none()
             || ((self.doubtful || self.due().is_some_and(|at| SystemTime::now() >= at))
                 && self.login_bar(Instant::now(), deadline).is_none());
@@ -547,7 +544,11 @@ impl<L: Login> TokenSource for PasswordSource<L> {
     }
 
     fn token(&mut self) -> Result<String, AuthError> {
-        self.token_at(Instant::now())
+        let now = Instant::now();
+        match self.barred(now, false) {
+            Some(Refusal(error)) => Err(error),
+            None => self.token_at(now),
+        }
     }
 
     fn token_at(&mut self, start: Instant) -> Result<String, AuthError> {

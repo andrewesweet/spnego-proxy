@@ -46,6 +46,7 @@ pub type Lent = Arc<Mutex<dyn Mint>>;
 pub trait TokenSource {
     fn token(&mut self) -> Result<String, AuthError>;
 
+    /// For a caller that has asked `barred`: whatever goes wrong from here on is a failure.
     /// The budget starts at admission, before local checks and any KDC traffic.
     fn token_at(&mut self, _start: Instant) -> Result<String, AuthError> {
         self.token()

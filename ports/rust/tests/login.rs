@@ -763,6 +763,29 @@ fn a_void_attempt_does_not_count_towards_opening_the_breaker() {
     assert_eq!(breaker.state(), State::Closed { failures: 0 });
 }
 
+/// BREAKER-8. A second look at the file could refuse the attempt, and the breaker would count that.
+#[test]
+fn an_admitted_attempt_is_not_refused_again() {
+    struct Blind(Arc<AtomicUsize>);
+    impl Login for Blind {
+        type Tickets = FakeTickets;
+        fn login(&self, _: &mut Proof<'_>, _: Instant) -> Result<FakeTickets, LoginError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(LoginError::Failed("no KDC answers".into()))
+        }
+    }
+    let file = TempPassword::new("right-secret");
+    let logins = Arc::new(AtomicUsize::new(0));
+    let secret = Secret::File(file.path().to_path_buf());
+    let mut source = PasswordSource::new(Blind(Arc::clone(&logins)), secret);
+    let now = Instant::now();
+    assert!(source.barred(now, false).is_none());
+    file.remove();
+    let error = source.token_at(now).unwrap_err();
+    assert!(matches!(error, AuthError::Temporary { .. }), "{error}");
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn a_closed_source_makes_no_tokens_and_can_be_closed_again() {
     let file = TempPassword::new("secret");
@@ -1039,6 +1062,11 @@ fn a_refresh_that_nobody_waits_for_is_not_started_twice() {
     let (_, stamp) = runtime.block_on(tokens.issue(None)).unwrap();
     tokens.rejected(stamp);
     tokens.rejected(stamp);
+    let limit = Instant::now() + Duration::from_secs(5);
+    while refreshes.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < limit, "no refresh began");
+        std::thread::yield_now();
+    }
     drop(go);
     let (token, _) = runtime.block_on(tokens.issue(Some(stamp))).unwrap();
     assert!(["fresh", "held"].contains(&token.as_str()), "{token}");
