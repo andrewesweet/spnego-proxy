@@ -1709,7 +1709,7 @@ one line and no type replaces it.
 
 | Idea | Answer | Evidence |
 | --- | --- | --- |
-| The last request as a pattern, with gaps for the values that change | Under way as `pattern`, for answers too | Its own section |
+| The last request as a pattern, with gaps for the values that change | Written as `pattern`, for the heads of answers too, before its race | 21 % fewer instructions for each request with equal heads and 27 % with a changing field |
 | The key of the password from OpenSSL, in a keytab in memory | Adopted as `key` | Round four's version gave 0.967. With single steps of SHA-1 that start nothing else, S8 on the VPS falls from 10.6 to 6.8 ms, 10 of 10 pairs, and S5 stays the same |
 | A bound for what waits for a slow client | Ours, `slow` | |
 | Field lines that are the same are not parsed again, the date once a second | Ours, `plain` | The pattern takes its place if it wins |
