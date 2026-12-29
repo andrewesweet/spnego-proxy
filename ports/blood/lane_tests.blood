@@ -675,9 +675,7 @@ test "one transfer through a pipe fills the bound and never passes it" {
             let pipes = Pipes { empty: [], open: 0 }
             let ends = pipes.lend() ?? Pipe { out: -1, into: -1 }
             // A mark from the pipe before must not hold this one up.
-            to.full = true
             to.piped = pipes.fill(mut from, mut to, ends, std.u64.MAX, bound)
-            assert !to.full
             assert to.piped > 0 && to.waiting() <= bound
             // A user with many pipes gets small ones from the kernel.
             let granted = std.num.min(Sockets.control(ends.into, F_GETPIPE_SZ, 0).to_u64(), bound - waiting)
@@ -1238,8 +1236,7 @@ test "a busy loop gives half of a flood to one that sleeps" {
         p.flood(5, true)
         p.flood(8, false)
         assert p.one.pipes.open > p.one.pipes.empty.len()
-        // Each of them waits for the poller to report room.
-        for s in p.one.slots { assert s.session.server.full && s.session.server.piped > 0 }
+        for s in p.one.slots { assert s.session.server.piped > 0 }
         p.one.share(p.hub, 101 * LOOK, 100 * LOOK)
         assert p.one.live == 2 && p.hub.expects_tunnels(1)
         assert !p.one.load.counting && p.one.load.flows.is_empty()
@@ -1400,13 +1397,16 @@ test "bytes in a pipe go out at the idle limit if there is room that the loop ha
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         let far = r.without_tls()
+        let quiet: u64 = 0
         for _ in 0..1000 {
-            if r.l.slots[0].session.server.full { break }
+            if quiet == 3 { break }
+            let moved = r.l.slots[0].session.server.passed
             if r.client.waiting() == 0 { r.client.tx.resize(256 * 1024, 'x') }
             let _ = flush(mut r.client)
             r.go_on()
+            quiet = if r.l.slots[0].session.server.passed == moved { quiet + 1 } else { 0 }
         }
-        assert r.l.slots[0].session.server.full && r.l.slots[0].session.server.piped > 0
+        assert r.l.slots[0].session.server.piped > 0
         while read_wire(mut far) {}
         let before = far.rx.len()
         let held = r.l.slots[0].session.server.waiting()

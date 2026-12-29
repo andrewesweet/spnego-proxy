@@ -548,8 +548,6 @@ fn close_pipe(ends: Pipe) needs { std.sys.Net } {
 /// `to`. Answers how many bytes went in.
 fn Pipes.fill(mut p: Pipes, mut from: Wire, mut to: Wire, ends: Pipe, most: u64, bound: u64) -> u64 needs { Sockets } {
     to.pipe = .Some(ends)
-    // All before this has gone out, so an old mark says nothing any more.
-    to.full = false
     let n = Sockets.splice(from.fd, 0, ends.into, 0, std.num.min(most, bound - to.waiting()), SPLICE_FLAGS) catch {
         std.os.Errno { code } => {
             // The pipe is empty, so it is the socket that has nothing.
@@ -990,16 +988,13 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     if i >= l.slots.len() || !l.slots[i].live { return }
     let can_read = ev.readable || ev.hangup || ev.error
     l.slots[i].session.touch(now)
-    let has_room = ev.writable || ev.hangup || ev.error
     if serial == l.slots[i].session.client.serial {
-        if has_room { l.slots[i].session.client.full = false }
         if ev.error { l.slots[i].session.client.broken = true }
         if can_read { l.slots[i].session.client.nagged = !l.slots[i].session.reads_client() }
         if can_read && l.slots[i].session.reads_client() {
             if l.read_client(i) && l.slots[i].session.phase is .Tunnel { l.slots[i].session.progress(now) }
         }
     } else if serial == l.slots[i].session.server.serial {
-        if has_room { l.slots[i].session.server.full = false }
         if l.slots[i].session.is_late() { return }
         if ev.error && l.slots[i].session.phase is .Tunnel { l.slots[i].session.server.broken = true }
         if can_read { l.slots[i].session.server.nagged = !l.slots[i].session.reads_server() }
@@ -1065,12 +1060,6 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         l.close_retired(i)
         if l.slots[i].session.phase is .Cut && l.slots[i].session.check_at == NEVER {
             l.slots[i].session.start_drain()
-        }
-        if l.slots[i].session.phase is .Cut {
-            // The attempt before a limit discards bytes must not rely on an event
-            // that may still wait to be handled.
-            l.slots[i].session.client.full = false
-            l.slots[i].session.server.full = false
         }
         let before_up = l.slots[i].session.server.passed
         let before_down = l.slots[i].session.client.passed
@@ -1676,24 +1665,19 @@ fn unpipe(mut w: Wire) -> bool needs { Sockets } {
 }
 
 /// Sends what the pipe holds, as far as the socket takes it. Answers whether
-/// anything changed. A rest means that the socket is full, and then the poller
-/// watches for room, so there is no other try before it has found some.
+/// anything changed. A rest does not mean that the socket is full: a second try
+/// may find room for some more, and nobody announces so little.
 fn drain_pipe(mut w: Wire) -> bool needs { Sockets } {
     let .Some(ends) = w.pipe else { return false }
-    if w.full { return false }
     let n = Sockets.splice(ends.out, 0, w.fd, 0, w.piped, SPLICE_FLAGS) catch {
         std.os.Errno { code } => {
-            if code == EAGAIN {
-                w.full = true
-                return false
-            }
+            if code == EAGAIN { return false }
             w.give_up()
             return true
         },
     }
     w.piped -= n.to_u64()
     w.passed += n.to_u64()
-    w.full = w.piped > 0
     n > 0
 }
 

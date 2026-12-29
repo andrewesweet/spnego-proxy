@@ -997,7 +997,7 @@ unusual and malformed parameters.
 
 On the VPS `share` seemed to cost no extra CPU. That was wrong: the laptop shows
 36 % more for each GiB, and counts on the VPS then showed why. Counts for each GiB
-of S4 on two cores, before the two steps below:
+of S4 on two cores, before the steps below:
 
 | Count | One loop | Two loops |
 | --- | --- | --- |
@@ -1015,11 +1015,11 @@ run dry, sleep and wake more often. The kernel also gets shorter segments, about
 
 | Step | Result on the VPS | State |
 | --- | --- | --- |
-| After a full socket, send only when it reports room | No failed `splice` is left | In |
+| After a full socket, send only when it reports room | No failed `splice` is left | Dropped after the review, see below |
 | 32 of the 48 lent pipes are large, not 16 | One loop: 1,278 to 1,604 reads for a GiB, not 1,650 to 2,809 | In |
 | A bulk loop pauses 50 µs before it waits | 14 % fewer waits, the same CPU | Dropped |
 
-With both steps the CPU for a GiB was 0.070 to 0.082 s with one loop and 0.083 to
+With the first two steps the CPU for a GiB was 0.070 to 0.082 s with one loop and 0.083 to
 0.114 with two. The runs scatter too much to say that the second loop became
 cheaper. The larger part of its price is in the kernel.
 
@@ -1060,7 +1060,7 @@ tunnel that changes its loop.
 | Fault | Repair |
 | --- | --- |
 | A tunnel with a side that is only watched for errors lost that watch on the new loop. With `-idle-timeout 0` an abort there could go unnoticed for ever | The new loop always registers a socket, for errors at least |
-| `full` also held back the last attempt before a limit discards bytes, although there could be room | After a cut every attempt goes to the socket |
+| The step that waits for a report of room also held back the last attempt before a limit discards bytes | The step is gone, see below |
 | If the idle limit passed while a tunnel changed its loop, room that came later hid that | The new loop looks at the limits first |
 | The look at the sockets when the idle limit runs out could find the end of a TLS 1.2 upstream, and then more of the upload went out | What the look finds is handled before the limit |
 | The same look took new bytes as a reason to go on, although the other side had taken nothing for the whole limit. We found this one with the test for the third | New bytes set back the idle clock, and not the clock of a blocked side |
@@ -1072,3 +1072,12 @@ One point stays as it is: plain text that waits inside OpenSSL after a hand-over
 Astra made that state with a read of one octet. The port cannot reach it, because
 each read has room for a whole record and OpenSSL does not read ahead. A test now
 says so.
+
+The step that waits for a report of room is out. A `splice` that moves only a part
+leaves some 20 KiB of room in the socket, and Linux reports room only when a third
+of the buffer is free. So the bytes waited until the idle limit, against TUNNEL-12.
+A trace showed it as soon as the last attempt before the limit was repaired. Before,
+those bytes were lost at the limit, and the trace could not see it. Three scenarios,
+24 runs each: 50 of 72 rejected with the step, 0 of 72 without it. The program in the
+race of the combination had the step. It saved failed calls and no time that we
+could measure.
