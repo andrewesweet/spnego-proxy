@@ -79,7 +79,8 @@ const microsecondsPerSecond = 1_000_000
 // microseconds are a number and not the time. Between two backward steps of the
 // clock no second returns, so each second starts from the same number. After a
 // backward step a second may return, and numbers start above all that were used
-// before, until the clock has passed the last second that was used before.
+// before, until the clock has passed the last second that was used before. A
+// random start keeps processes that share an account apart.
 type stampSequence struct {
 	start   int
 	second  int64

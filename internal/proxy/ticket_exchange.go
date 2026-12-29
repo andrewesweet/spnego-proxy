@@ -317,6 +317,7 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 		clear(pass)
 		return errors.New("password login unavailable")
 	}
+	// gokrb5 takes a string, which Go cannot reliably erase.
 	cl := client.NewWithPassword(p.user, p.realm, string(pass), p.cfg, p.settings...)
 	clear(pass)
 	defer cl.Destroy()

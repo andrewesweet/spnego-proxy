@@ -117,8 +117,8 @@ func readUpstreamResponse(upstreamReader *headReader, req *http.Request, pseudon
 // readForwardableResponse reads one response and makes it fit to forward:
 // validates Content-Length and header bytes, resolves a Transfer-Encoding /
 // Content-Length conflict, removes hop-by-hop fields and adds Via and Date.
-// It may return a 1xx interim response. The body of a rejected response is not
-// closed; the caller closes the connection.
+// It may return a 1xx interim response. Body.Close would read a rejected body to
+// its end and can block, so the caller closes the connection instead.
 func readForwardableResponse(upstreamReader *headReader, req *http.Request, pseudonym string) (*http.Response, error) {
 	resp, err := upstreamReader.readResponse(req)
 	if err != nil {

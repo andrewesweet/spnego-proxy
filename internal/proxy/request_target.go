@@ -58,8 +58,8 @@ func hideTargetPath(head []byte, method, target string) []byte {
 }
 
 // pathToSend returns the path and query for the next server as the client sent
-// them; an empty path becomes "/" except for OPTIONS, which keeps "*" for an
-// origin server (RFC 9110 §4.2.3, RFC 9112 §3.2.4).
+// them. An empty path becomes "/", or for OPTIONS "*" at an origin server and
+// nothing at another proxy (RFC 9110 §4.2.3, RFC 9112 §3.2.4).
 func pathToSend(req *http.Request, toProxy bool) string {
 	_, start, ok := splitTarget(req.RequestURI)
 	path := req.RequestURI[start:]

@@ -634,6 +634,7 @@ func (l *tunnelLoop) pump(t *tunnel, i int) {
 			return
 		}
 		if round++; round > loopRounds {
+			// EPOLL_CTL_MOD queues a readable socket again, behind those that wait now.
 			if err := l.control(syscall.EPOLL_CTL_MOD, t, i, t.interest(i)); err != nil {
 				l.finish(t, i, err)
 			}

@@ -6,7 +6,8 @@ import (
 	"time"
 )
 
-// Listen opens the client-facing socket with Multipath TCP disabled and keep-alive set on the listener.
+// Listen opens the client-facing socket without Multipath TCP. Where accepted
+// connections inherit keep-alive, it is set on the listener.
 func Listen(addr string, keepAlive time.Duration) (net.Listener, error) {
 	lc := net.ListenConfig{KeepAlive: -1}
 	lc.SetMultipathTCP(false)

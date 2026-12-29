@@ -65,6 +65,8 @@ func (c *setupContext) Err() error {
 
 func (c *setupContext) Value(key any) any { return c.parent.Value(key) }
 
+// AfterFunc is the method that package context looks for, to register here instead
+// of starting a goroutine that waits for Done.
 func (c *setupContext) AfterFunc(f func()) (stop func() bool) {
 	call := &setupCall{f}
 	c.mu.Lock()

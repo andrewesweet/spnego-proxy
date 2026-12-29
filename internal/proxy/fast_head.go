@@ -264,7 +264,6 @@ func parseLength(value []byte) (int64, bool) {
 	return n, true
 }
 
-// appendFastRequest appends the rewritten request head, or reports false for the general path.
 func appendFastRequest(dst, head []byte, pseudonym string) (out, host []byte, bodyLen int64, ok bool) {
 	if len(head) > maxRequestHead {
 		return dst, nil, 0, false
@@ -361,7 +360,6 @@ type dateLine struct {
 
 var lastDate atomic.Pointer[dateLine]
 
-// appendDate appends a Date field, cached once per second.
 func appendDate(dst []byte) []byte {
 	now := time.Now()
 	d := lastDate.Load()

@@ -243,7 +243,6 @@ func FuzzUpstreamResponseFraming(f *testing.F) {
 	})
 }
 
-// FuzzContentLengthValues never panics; acceptance implies equal base-10 uint64 parts.
 func FuzzContentLengthValues(f *testing.F) {
 	f.Add("5")
 	f.Add("5, 5")

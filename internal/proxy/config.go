@@ -108,7 +108,6 @@ func ParseAllowList(s string) ([]*net.IPNet, error) {
 	return nets, nil
 }
 
-// A nil or empty allow list permits all IPs.
 func ipAllowed(ip net.IP, allowList []*net.IPNet) bool {
 	if len(allowList) == 0 {
 		return true
@@ -125,7 +124,6 @@ func ipAllowed(ip net.IP, allowList []*net.IPNet) bool {
 	return false
 }
 
-// An empty allowedPorts slice means all ports are permitted.
 func connectPortAllowed(port string, allowedPorts []string) bool {
 	return len(allowedPorts) == 0 || slices.ContainsFunc(allowedPorts, func(p string) bool {
 		return p == ConnectPortWildcard || strings.TrimLeft(p, "0") == strings.TrimLeft(port, "0")
