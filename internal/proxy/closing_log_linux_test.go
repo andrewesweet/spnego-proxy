@@ -24,11 +24,17 @@ func (w *blockedWriter) Write(p []byte) (int, error) {
 	return w.got.Write(p)
 }
 
-func TestClosingLogHoldsNothingUp(t *testing.T) {
+func captureBlockedLog(t *testing.T) *blockedWriter {
+	t.Helper()
 	out := &blockedWriter{open: make(chan struct{}), entered: make(chan struct{})}
 	before := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(out, nil)))
-	defer slog.SetDefault(before)
+	t.Cleanup(func() { slog.SetDefault(before) })
+	return out
+}
+
+func TestClosingLogHoldsNothingUp(t *testing.T) {
+	out := captureBlockedLog(t)
 
 	client, conn := newTunnelTestTCPPair(t)
 	peer, server := newTunnelTestTCPPair(t)
