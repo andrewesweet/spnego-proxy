@@ -1397,6 +1397,21 @@ A second race of 8 blocks compared the short way before and after it took change
 
 `d8234b7` stays. With the same value it is level with `bb86abb`: S1max 0.987 [0.971, 1.008].
 
+### Comments removed
+
+At the wish of the project's owner, comments that repeat the code went from all of `ports/rust`: 1,451 lines became 426, of which 73 say why
+unsafe code is sound. The code is the same token for token. These facts stood only there or are worth finding again:
+
+- To set a timer and to take it back costs more than most waits, so the alarm of a connection stays set when a wait ends in time.
+- To rest and to start again takes a tunnel about ten system calls, so it rests only after 500 ms without a byte.
+- A running tunnel needs a task, a timer and two registrations with tokio, about 2 KB in all.
+- To set the socket options on each accepted connection would take five system calls more than to inherit them from the listener.
+- For a listener on which nobody waits, `accept` costs ten times as much as `poll`: Linux makes a socket and a file before it looks.
+- A flow that brings less than 16 KiB each time is cheaper to copy than to splice.
+- A block of memory for each short name in a tunnel's log record would lie between larger free ones and keep whole pages in the process.
+- `async` functions have room for each argument twice, so the futures of tunnels borrow their streams or box what is rare.
+- A record of times that went by, for a clock that is set back, grows by some 120,000 entries for each year of use.
+
 ### Checks of round five
 
 Conform (contract v2.3.10) passes with one and with two workers, the tunnel traces with seeds 18269, 40711 and 52963, and the breaker traces with
