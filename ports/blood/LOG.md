@@ -1619,6 +1619,52 @@ time fits in 64.
 address its turn, and a reply that is whole only after its deadline does not count. For the
 second one the test has a clock that jumps to the deadline once the last byte is read.
 
+## 29 December: a shorter start
+
+Two ideas for S8, from a trace of the start to the first 200 with one worker. The phases are
+medians on the VPS with `strace`, which stretches them, and show only where to look:
+
+| Phase | ms |
+| --- | --- |
+| Start to `listen` | 2 |
+| `listen` to the first read of the client that already waits | 3.4 |
+| First read to the first packet to the KDC | 0.6 |
+| First answer of the KDC to the request with the proof | 3.5 |
+| That request to the TGT | 1.6 |
+| The service ticket | 0.6 |
+
+**`key`: the program makes the key of the password itself.** 2.9 ms of the 3.5 are the 4,096
+rounds of PBKDF2 in libk5crypto, whose own SHA-1 does not use the instructions of the
+processor. `SHA1_Transform` of OpenSSL needs 0.7 ms for the same rounds. Round four tried this
+with the public functions of OpenSSL and measured 0.967. They start the whole library first,
+with its providers and its configuration file, and that took back most of the gain. The single
+steps `SHA1_Transform` and `AES_encrypt` start nothing. OpenSSL calls them deprecated since
+3.0, but all of 3.x has them.
+
+The library still does everything else. It gets the key in a key table in memory, which goes
+as soon as the login is over. The program makes the key only if the KDC names exactly one kind of
+key, AES with SHA-1, the usual number of rounds and a salt, and if that kind is the first that
+the library asked for. Else the library gets the password as before. Nothing is checked less:
+the library still checks each answer, and a wrong key fails like a wrong password.
+
+A test compares the keys with those of the library for random passwords and salts, and another
+one changes bytes in the KDC's error. `check_srv.sh` uses the short way in each login.
+
+| Start-up on the VPS, pairs in turns, with the lab | Old | New |
+| --- | --- | --- |
+| `key`, 10 pairs, faster in all of them | 10.6 ms | 6.8 ms |
+| `loops` on top of `key`, 24 pairs, faster in 12 | 6.43 ms | 6.45 ms |
+
+The laptop adds up to 5 ms for each `bind`, so its ratio will be nearer to 1. With 1,600
+tunnels (S5) the memory is the same: 7.86 to 8.22 MiB before and 7.83 to 8.20 after, five
+pairs. Round four's version had cost 3 %.
+
+**`loops`: the event loops start before the other tasks. Dropped.** The runtime starts its
+threads one after another in the order of the tasks, and the loops came last. The trace showed
+3.4 ms until a waiting client was read. But most of that was the trace itself, which makes each
+new thread slow. PROMISE-B6 forbids a login before a client asks, so nothing else can be done
+ahead.
+
 ## Round six, 29 December 2026
 
 ### Conventions that became types
@@ -1664,7 +1710,7 @@ one line and no type replaces it.
 | Idea | Answer | Evidence |
 | --- | --- | --- |
 | The last request as a pattern, with gaps for the values that change | Under way as `pattern`, for answers too | Its own section |
-| The key of the password from OpenSSL, in a keytab in memory | Tried in round four, dropped | S8 0.967 [0.958, 0.989], and S5 got 3.1 % worse, because the pages of libcrypto that it touches stay in memory |
+| The key of the password from OpenSSL, in a keytab in memory | Adopted as `key` | Round four's version gave 0.967. With single steps of SHA-1 that start nothing else, S8 on the VPS falls from 10.6 to 6.8 ms, 10 of 10 pairs, and S5 stays the same |
 | A bound for what waits for a slow client | Ours, `slow` | |
 | Field lines that are the same are not parsed again, the date once a second | Ours, `plain` | The pattern takes its place if it wins |
 | The same, line by line | Ours, dropped | |
@@ -1678,3 +1724,4 @@ one line and no type replaces it.
 
 The facts for everybody. A value from outside that stops the process: the section before this
 one. The bytes of the 2xx header section do not restart the idle clock.
+||||||| e24cb4e

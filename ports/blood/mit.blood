@@ -11,6 +11,7 @@ namespace proxy
 @repr(transparent) @derive(Copy) pub struct AuthContext { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct CipherKey { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct Profile { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct KeyTable { priv raw: u64 }
 
 /// Where the library writes a pointer.
 @repr(C) @derive(Copy) pub struct Address { value: u64 = 0 }
@@ -42,6 +43,9 @@ pub struct Creds {
     auth_data: u64 = 0
 }
 
+@repr(C) @derive(Copy)
+pub struct KeyEntry { magic: i32 = 0, who: u64 = 0, time: u32 = 0, version: u32 = 0, key: KeyBlock = KeyBlock {} }
+
 /// The start of a krb5_error, up to the code.
 @repr(C) @derive(Copy)
 pub struct ErrorHead { magic: i32 = 0, client_sec: i32 = 0, client_usec: i32 = 0, server_usec: i32 = 0, server_sec: i32 = 0, code: u32 = 0 }
@@ -55,6 +59,7 @@ const ERROR_HEAD_SIZE: u64 = sized(std.mem.size_of<ErrorHead>(), 24)
 const DATA_SIZE: u64 = sized(std.mem.size_of<Data>(), 16)
 const KEY_BLOCK_SIZE: u64 = sized(std.mem.size_of<KeyBlock>(), 24)
 const SEALED_SIZE: u64 = sized(std.mem.size_of<Sealed>(), 32)
+const KEY_ENTRY_SIZE: u64 = sized(std.mem.size_of<KeyEntry>(), 48)
 const CREDS_SIZE: u64 = sized(std.mem.size_of<Creds>(), 120)
 
 pub shareable extern service Krb5 {
@@ -73,6 +78,10 @@ pub shareable extern service Krb5 {
     fn renew_life(options: LoginOptions, seconds: i32) = "krb5_get_init_creds_opt_set_renew_life";
     fn login(ctx: Context, who: Principal, prompter: u64, prompter_data: u64, start: i32, options: LoginOptions, mut out: Address) -> i32 = "krb5_init_creds_init";
     fn password(ctx: Context, login: LoginSteps, @ptr password: [u8]) -> i32 = "krb5_init_creds_set_password";
+    fn key_table(ctx: Context, name: std.ffi.CStr, mut out: Address) -> i32 = "krb5_kt_resolve";
+    fn add_key(ctx: Context, table: KeyTable, entry: KeyEntry) -> i32 = "krb5_kt_add_entry";
+    fn free_key_table(ctx: Context, table: KeyTable) -> i32 = "krb5_kt_close";
+    fn login_key(ctx: Context, login: LoginSteps, table: KeyTable) -> i32 = "krb5_init_creds_set_keytab";
     fn login_step(ctx: Context, login: LoginSteps, reply: Data, mut request: Data, mut realm: Data, mut flags: Flags) -> i32 = "krb5_init_creds_step";
     fn login_creds(ctx: Context, login: LoginSteps, mut out: Creds) -> i32 = "krb5_init_creds_get_creds";
     fn free_login(ctx: Context, login: LoginSteps) = "krb5_init_creds_free";
@@ -256,6 +265,16 @@ fn Context.memory_cache(ctx: Context) -> Cache needs { Krb5 } fails { KrbCode } 
     let out = Address {}
     check(Krb5.cache(ctx, c"MEMORY", 0, mut out))?
     Cache { raw: out.value }
+}
+
+/// A table in memory. The library shares tables by name in the whole process.
+fn Context.key_table(ctx: Context) -> KeyTable needs { Krb5 } fails { KrbCode } {
+    let out = Address {}
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str("MEMORY:login-${ctx.raw}") catch { std.Malformed { .. } => fail KrbCode { code: KRB5_PARSE_MALFORMED } }
+        check(Krb5.key_table(ctx, name, mut out))?
+    }
+    KeyTable { raw: out.value }
 }
 
 fn Context.service(ctx: Context, cache: Cache, client: Principal, server: Principal) -> ServiceSteps needs { Krb5 } fails { KrbCode } {
