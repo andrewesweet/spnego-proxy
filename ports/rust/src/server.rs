@@ -3,14 +3,12 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::net::TcpListener;
-use tokio::runtime::Handle;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::{AbortOnDropHandle, TaskTracker};
+use tokio_util::task::TaskTracker;
 
 use crate::log;
 use crate::rest::Lot;
@@ -51,60 +49,6 @@ impl Backoff {
 
     fn reset(&mut self) {
         self.0 = None;
-    }
-}
-
-/// Keeps a timer of tokio's set while connections arrive.
-///
-/// tokio wakes the thread that waits for events whenever a timer is set that would ring before all
-/// others, as that thread has to wait for less time. In a quiet proxy each limit of a new tunnel is
-/// the next to ring, so each one woke a second thread for nothing. One that rings even earlier
-/// spares that. It has no part in any limit, and rests when nobody has come for a while.
-struct Pulse {
-    beats: Arc<Beats>,
-    _task: AbortOnDropHandle<()>,
-}
-
-#[derive(Default)]
-struct Beats {
-    /// Somebody has come since it last rang.
-    fresh: AtomicBool,
-    start: Notify,
-}
-
-/// Shorter than every usual limit of a new connection, and than the time until a tunnel rests.
-const PULSE: Duration = Duration::from_millis(200);
-
-impl Pulse {
-    /// With a single thread there is no other one to wake.
-    fn begin() -> Option<Self> {
-        if Handle::current().metrics().num_workers() < 2 {
-            return None;
-        }
-        let beats = Arc::<Beats>::default();
-        let task = tokio::spawn(Arc::clone(&beats).run());
-        Some(Self {
-            beats,
-            _task: AbortOnDropHandle::new(task),
-        })
-    }
-
-    fn connected(&self) {
-        if !self.beats.fresh.load(Ordering::Relaxed) {
-            self.beats.fresh.store(true, Ordering::Relaxed);
-            self.beats.start.notify_one();
-        }
-    }
-}
-
-impl Beats {
-    async fn run(self: Arc<Self>) {
-        loop {
-            self.start.notified().await;
-            while self.fresh.swap(false, Ordering::Relaxed) {
-                tokio::time::sleep(PULSE).await;
-            }
-        }
     }
 }
 
@@ -160,7 +104,6 @@ async fn accept(
         ))
     });
     let lot = Lot::new(sessions.clone(), force.clone());
-    let pulse = Pulse::begin();
     let mut backoff = Backoff::default();
     loop {
         let place = match &capacity {
@@ -170,9 +113,6 @@ async fn accept(
         match listener.accept().await {
             Ok((client, address)) => {
                 backoff.reset();
-                if let Some(pulse) = &pulse {
-                    pulse.connected();
-                }
                 let (config, shutdown, force, slots) = (
                     Arc::clone(config),
                     shutdown.clone(),
@@ -250,10 +190,9 @@ async fn wait(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
     use std::task::{Context, Poll};
 
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     use super::*;
     use crate::splice::Socket;
@@ -305,65 +244,6 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), until_cut(&force, work))
             .await
             .expect("the cut counts");
-    }
-
-    /// How often a thread of the runtime wakes up while this other one sets the limits of new
-    /// tunnels.
-    async fn wakes(pulse: bool) -> u64 {
-        let pulse = pulse.then(|| Pulse::begin().expect("two threads"));
-        if let Some(pulse) = &pulse {
-            pulse.connected();
-            tokio::time::sleep(PULSE / 10).await;
-        }
-        let (mut near, mut far) = tokio::io::duplex(1);
-        let (mut event, socket) = std::os::unix::net::UnixStream::pair().unwrap();
-        socket.set_nonblocking(true).unwrap();
-        let mut socket = tokio::net::UnixStream::from_std(socket).unwrap();
-        tokio::spawn(async move { tokio::io::copy(&mut socket, &mut far).await });
-        let metrics = Handle::current().metrics();
-        let parks = || (0..2).map(|n| metrics.worker_park_count(n)).sum::<u64>();
-        let settle = || std::thread::sleep(Duration::from_millis(3));
-        let mut wakes = 0;
-        for _ in 0..20 {
-            // Something happens elsewhere. After that a thread waits for the next timer it knows.
-            event.write_all(b"x").unwrap();
-            near.read_u8().await.unwrap();
-            settle();
-            let before = parks();
-            let mut limit = std::pin::pin!(tokio::time::sleep(PULSE * 2));
-            std::future::poll_fn(|cx| {
-                assert!(limit.as_mut().poll(cx).is_pending());
-                Poll::Ready(())
-            })
-            .await;
-            settle();
-            wakes += parks() - before;
-        }
-        wakes
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn new_limits_do_not_wake_another_thread() {
-        let (without, with) = (wakes(false).await, wakes(true).await);
-        assert!(without >= 10 && with <= 5, "{without} without, {with} with");
-    }
-
-    /// A proxy that nobody uses has no timer of this kind.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_pulse_stops_when_nobody_comes() {
-        let pulse = Pulse::begin().unwrap();
-        let metrics = Handle::current().metrics();
-        let parks = || (0..2).map(|n| metrics.worker_park_count(n)).sum::<u64>();
-        for _ in 0..2 {
-            pulse.connected();
-            tokio::time::sleep(PULSE * 3).await;
-            assert!(!pulse.beats.fresh.load(Ordering::Relaxed));
-            // One wake-up is for the timer of this test.
-            let before = parks();
-            tokio::time::sleep(PULSE * 6).await;
-            let wakes = parks() - before;
-            assert!(wakes <= 3, "{wakes} wake-ups");
-        }
     }
 
     #[test]

@@ -1073,12 +1073,12 @@ The reference is `b467648`, the program of round three. The commits of the ideas
 
 ### Own ideas
 
-Three of eight. The counts are from the development machine, and the races further down are the lab's.
+Three of eight, and two of them stay. The counts are from the development machine, and the races further down are the lab's.
 
 | # | Idea | Metric | Count before | Count after |
 | --- | --- | --- | --- | --- |
 | 1 | The table passes messages on | echo of S5 | 8.0 `epoll_ctl` for each echo | none |
-| 2 | A timer that rings before all limits | S2 CPU, two cores | 2.9 wake-ups for each tunnel | 0.7 |
+| 2 | A timer that rings before all limits (dropped) | S2 CPU, two cores | 2.9 wake-ups for each tunnel | 0.7 |
 | 3 | An upload splices at once | S3 upload CPU | 4.0 `recv`, 3.0 `send`, 32 KiB copied for each upload | 3.0, 2.0 and 16 KiB |
 
 - **The table passes messages on.** A tunnel at rest gets no task for a message. The table reads it and writes it to the
@@ -1093,31 +1093,41 @@ Three of eight. The counts are from the development machine, and the races furth
 - **What idea 1 costs.** On one core the median echo of 1,600 tunnels fell from about 20 to 14 ms. On two cores it rose from
   about 9 to 13 ms, because one thread passes everything on, with about a fifth less processor time for the
   whole run. The memory of the control group did not change.
-- **A timer that rings before all limits.** tokio wakes the thread that waits for events when a new timer would ring
-  before all others. Now one timer rings every 200 ms while connections arrive, so no limit of a new connection is the
-  next to ring. No limit goes through it, and none has changed. With one worker, or when nobody comes, it does not run.
+- **A timer that rings before all limits, dropped.** tokio wakes the thread that waits for events when a new timer would
+  ring before all others. One timer that rang every 200 ms while connections arrived spared that. The count fell to
+  a quarter, but the lab saw no less processor time, and the p99 of S2 on two cores rose.
 - **An upload splices at once.** Round three began to splice only if the first read was nearly full. A client
   that sends the head with a small part of the body did not meet that. Now the first wait for more of a
   body splices if at least 16 KiB are missing. If little comes, the rest is copied as before.
 
 ### What the lab's race said
 
-Six blocks on the laptop, new against reference, with 95 % intervals. The versions are those before the review below.
+New against reference on the laptop, with 95 % intervals. The versions are those before the review below. The first
+race had 6 blocks.
 
 | Version | Metric | Result |
 | --- | --- | --- |
 | Uploads alone | S3 upload CPU | 0.946 [0.902, 0.960], 0.0981 to 0.0914 s for each GiB |
 | | S3 upload rate | 1.056 |
-| Timer alone | S2 CPU, two cores | 0.976 [0.924, 1.052], not shown |
+| Timer alone | S2 CPU, two cores | 0.976 [0.924, 1.052] |
 | Table alone | S5 CPU of the whole run | 0.147 to 0.121 s on one core, 0.198 to 0.154 s on two |
-| | S5 median echo | 0.795 [0.609, 1.043] on one core, 1.359 [0.938, 2.089] on two |
+| | S5 median echo, one core | 0.795 [0.609, 1.043] |
+| | S5 median echo, two cores | 1.359 [0.938, 2.089], 14.4 to 19.5 ms |
 | | S5 control group | 1.013 on one core and on two, both intervals include 1 |
 | All three | S3 upload CPU | 0.952 [0.916, 0.979] |
 | | S2 CPU, two cores | 0.917 [0.874, 0.995] |
 | | S1, S1max, S2 on one core, S3 download, S4 | 0.999 to 1.028, every interval includes 1 |
 
-The uploads alone showed 0.946 [0.925, 1.119] in S2 on two cores, which they cannot touch. So that metric is noisy.
-The lab repeats it with 14 blocks.
+The uploads alone showed 0.946 [0.925, 1.119] in S2 on two cores, which they cannot touch. So the lab repeated
+S2 and S3 with 14 blocks.
+
+| Version | S2 CPU, two cores | S2 p99, two cores | S3 upload CPU |
+| --- | --- | --- | --- |
+| Timer alone | 1.032 [0.961, 1.106] | 1.345 [0.957, 1.925] | 0.999 [0.991, 1.029] |
+| Uploads alone | 1.005 [0.979, 1.011] | 1.029 | 0.916 [0.907, 0.926] |
+| All three | 0.986 [0.978, 1.012] | 1.146 [1.070, 9.330] | 0.940 [0.904, 0.958] |
+
+So the uploads and the table stay, and the timer goes.
 
 ### What the review found
 
