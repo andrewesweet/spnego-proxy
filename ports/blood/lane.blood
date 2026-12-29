@@ -86,7 +86,7 @@ const EOPNOTSUPP: i32 = 95
 pub enum Mail {
     Token { slot: u64, serial: u64, result: Result<str, TokenError>, generation: u64, joined: bool, retry_at: u64 }
     Names { slot: u64, serial: u64, result: Result<Vec<str>, str> }
-    Tunnels { slots: Vec<Slot> }
+    Tunnels { parcels: Vec<Parcel> }
 }
 
 pub struct Mailbox {
@@ -111,7 +111,7 @@ fn Mailbox.post(m: Mailbox, move mail: Mail) {
 }
 
 fn discard_mail(move mail: Mail) {
-    if move mail is .Tunnels { slots } { slots.drain_with { move s => forget(s) } }
+    if move mail is .Tunnels { parcels } { parcels.drain_with { move p => forget(p.unpack()) } }
 }
 
 @derive(Copy)
@@ -425,6 +425,21 @@ struct Slot {
     queued: u64
 }
 
+/// A tunnel on its way to another loop. It holds no pipe, because pipes belong to one loop.
+linear struct Parcel { place: Option<Place>, session: Session }
+
+fn Parcel.pack(move s: Slot, mut poller: std.sys.Poller, mut pipes: Pipes) -> Parcel needs { std.sys.Net, std.sys.Poll, Sockets } {
+    let Slot { place, session, .. } = move s
+    forget_wire(mut poller, mut pipes, mut session.client)
+    forget_wire(mut poller, mut pipes, mut session.server)
+    Parcel { place, session }
+}
+
+fn Parcel.unpack(move p: Parcel) -> Slot {
+    let Parcel { place, session } = move p
+    Slot { place, session, queued: NEVER }
+}
+
 /// Ends a slot whose client has left, or one whose hub ends with it.
 fn forget(move s: Slot) {
     let Slot { place, .. } = move s
@@ -662,8 +677,8 @@ fn Lane.abandon(mut l: Lane, hub: Hub) needs { std.sys.Net, std.sys.Poll, Socket
     }
     if !l.stopping { l.leave_listener(hub) }
     while hub.expects_tunnels(l.id) && (try hub.boxes[l.id].letters.recv()) is .Ok(mail) {
-        if move mail is .Tunnels { slots } {
-            for i in l.settle(hub, slots) {
+        if move mail is .Tunnels { parcels } {
+            for i in l.settle(hub, parcels) {
                 l.close(hub, i, !hub.force.load(.SeqCst))
             }
         }
@@ -686,11 +701,11 @@ fn Lane.share(mut l: Lane, hub: Hub, now: u64, cpu: u64) needs { std.sys.Net, st
     let chosen = half_of(flows)
     if chosen.is_empty() { return }
     let .Some(id) = hub.sleeper(l.id, now) else { return }
-    let slots: Vec<Slot> = []
+    let parcels: Vec<Parcel> = []
     for i in chosen {
-        if l.slots[i].is_live() && l.slots[i].session.phase is .Tunnel { slots.push(l.lift(i)) }
+        if l.slots[i].is_live() && l.slots[i].session.phase is .Tunnel { parcels.push(l.lift(i)) }
     }
-    hub.boxes[id].post(.Tunnels { slots })
+    hub.boxes[id].post(.Tunnels { parcels })
 }
 
 fn Hub.sleeper(h: Hub, from: u64, now: u64) -> Option<u64> {
@@ -729,9 +744,12 @@ fn half_of(move flows: Vec<Flow>) -> Vec<u64> {
     chosen
 }
 
-fn Lane.lift(mut l: Lane, i: u64) -> Slot needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl } {
-    forget_wire(mut l.poller, mut l.pipes, mut l.slots[i].session.client)
-    forget_wire(mut l.poller, mut l.pipes, mut l.slots[i].session.server)
+fn Lane.lift(mut l: Lane, i: u64) -> Parcel needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl } {
+    let slot = l.vacate(i)
+    Parcel.pack(slot, mut l.poller, mut l.pipes)
+}
+
+fn Lane.vacate(mut l: Lane, i: u64) -> Slot {
     l.closed.push(i)
     l.live -= 1
     std.mem.replace(mut l.slots[i], Slot { place: .None, session: Session.ended(), queued: NEVER })
@@ -744,11 +762,11 @@ fn forget_wire(mut poller: std.sys.Poller, mut pipes: Pipes, mut w: Wire) needs 
     w.watched = 0
 }
 
-fn Lane.settle(mut l: Lane, hub: Hub, move slots: Vec<Slot>) -> Vec<u64> {
+fn Lane.settle(mut l: Lane, hub: Hub, move parcels: Vec<Parcel>) -> Vec<u64> {
     hub.notices.with { mut notices => notices[l.id].coming -= 1 }
     let places: Vec<u64> = []
-    for slot in move slots {
-        slot.queued = NEVER
+    for parcel in move parcels {
+        let slot = parcel.unpack()
         slot.session.client.serial = l.next_serial()
         slot.session.server.serial = l.next_serial()
         places.push(l.seat(slot))
@@ -803,9 +821,9 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
                 }
                 l.serve(hub, slot, now)
             },
-            .Tunnels { slots } => {
+            .Tunnels { parcels } => {
                 let arrived = std.sys.Clock.now()
-                for i in l.settle(hub, slots) {
+                for i in l.settle(hub, parcels) {
                     if l.due_of(hub, i) <= arrived { l.overdue(hub, i, arrived) } else { l.serve(hub, i, arrived) }
                 }
             },
@@ -1082,8 +1100,7 @@ fn Lane.close_retired(mut l: Lane, i: u64) needs { std.sys.Net, OpenSsl } {
 fn Lane.close(mut l: Lane, hub: Hub, i: u64, reset: bool) needs { std.sys.Net, Sockets, OpenSsl, Log } {
     l.slots[i].session.retire_parked()
     l.close_retired(i)
-    let ended = Slot { place: .None, session: Session.ended(), queued: NEVER }
-    let Slot { place, session, .. } = std.mem.replace(mut l.slots[i], ended)
+    let Slot { place, session, .. } = l.vacate(i)
     if session.ending != .Completed && session.phase is .Tunnel | .Cut {
         if session.ending is .Open { session.ending = .Shutdown }
         session.client.reset()
@@ -1108,8 +1125,6 @@ fn Lane.close(mut l: Lane, hub: Hub, i: u64, reset: bool) needs { std.sys.Net, S
         if !session.direct { attrs.push(attr("upstream_addr", hub.config.upstream)) }
         Log.event(.Info, "tunnel closed", attrs)
     }
-    l.closed.push(i)
-    l.live -= 1
     if move place is .Some(p) { hub.give_back(p) }
 }
 

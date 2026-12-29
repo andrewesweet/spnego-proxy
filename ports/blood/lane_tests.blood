@@ -1175,8 +1175,8 @@ test "a loop takes more waiting clients in a turn the more sockets are ready" {
 
 fn Pair.hand_over(mut p: Pair) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl } {
     assert p.hub.sleeper(0, 100 * LOOK) is .Some(1)
-    let slot = p.one.lift(0)
-    p.hub.boxes[1].post(.Tunnels { slots: [slot] })
+    let parcel = p.one.lift(0)
+    p.hub.boxes[1].post(.Tunnels { parcels: [parcel] })
 }
 
 fn Pair.go_on(mut p: Pair)
@@ -1319,8 +1319,8 @@ test "a loop that has to end waits for the tunnels that were promised to it" {
         p.two.leave_listener(p.hub)
         assert p.two.live == 0 && p.hub.expects_tunnels(1) && p.hub.sleeper(0, 200 * LOOK) is .None
         assert p.two.is_needed(p.hub)
-        let slot = p.one.lift(0)
-        p.hub.boxes[1].post(.Tunnels { slots: [slot] })
+        let parcel = p.one.lift(0)
+        p.hub.boxes[1].post(.Tunnels { parcels: [parcel] })
         p.go_on()
         assert p.two.live == 1 && !p.hub.expects_tunnels(1) && p.two.is_needed(p.hub)
         p.two.close(p.hub, 0, false)
