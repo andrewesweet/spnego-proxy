@@ -138,6 +138,8 @@ fn bury(k: i64) {
     blob::drop(conn::cur.back);
     blob::drop(conn::cur.head);
     blob::drop(conn::cur.route);
+    blob::drop(conn::cur.host);
+    blob::drop(conn::cur.peer);
     release(conn::cur.place);
     conn::cur.place = conn::Place.None;
     free.push(k);
@@ -412,6 +414,7 @@ fn adopt() -> i64 {
 fn begin(from: i32, memory: u64, wake: i32) {
     listener = from;
     conn::memory = memory;
+    net::make_room();
     conn::wake_fd = wake;
     assert(frame_size <= conn::ROOM);
     conn::get_header(conn::header, memory, conn::header_size as u64);

@@ -352,8 +352,7 @@ coro fn relay() -> answer::Cause {
 // ---- plain requests
 
 fn set_peer() {
-    conn::cur.peer.clear();
-    if conn::cur.direct { format(conn::cur.peer, conn::cur.host, ":", conn::cur.port); }
+    if conn::cur.direct { blob::refill(conn::cur.peer, str(conn::host(), ":", conn::cur.port)); } else { blob::drop(conn::cur.peer); }
 }
 
 // The kept connection leads to the right host, and nothing has come on it.
@@ -361,9 +360,7 @@ fn fits() -> bool {
     client::watch_server();
     if conn::cur.server.fd < 0 || conn::cur.server.gone || conn::cur.server.aborted { return false; }
     if blob::len(conn::cur.back) > 0 || conn::cur.known == conn::cur.direct { return false; }
-    var wanted: u8[..264] = [];
-    if conn::cur.direct { format(wanted, conn::cur.host, ":", conn::cur.port); }
-    return wanted == conn::cur.peer;
+    return !conn::cur.direct || str(conn::host(), ":", conn::cur.port) == blob::text(conn::cur.peer);
 }
 
 // Sends the head, and a token when the upstream proxy needs one.
@@ -389,7 +386,7 @@ fn log_dial(c: answer::Cause) {
     log::text("error_type", answer::text(c).error);
     log::text("client_addr", conn::address());
     if conn::cur.direct {
-        log::text("target", str(conn::cur.host, ":", conn::cur.port));
+        log::text("target", str(conn::host(), ":", conn::cur.port));
         log::text("path", if conn::cur.method == http::Method.Connect { "CONNECT" } else { "HTTP" });
     } else {
         log::text("upstream_addr", config::v.proxy);
@@ -404,7 +401,7 @@ fn log_token(c: answer::Cause) {
     log::text("client_addr", conn::address());
     log::text("upstream_addr", config::v.proxy);
     log::text("method", conn::cur.name);
-    log::text("host", conn::cur.host);
+    log::text("host", conn::host());
     log::end();
 }
 
@@ -413,7 +410,7 @@ fn log_forward(c: answer::Cause) {
     log::text("error", answer::text(c).message);
     log::text("error_type", answer::text(c).error);
     log::text("from", conn::address());
-    if conn::cur.direct { log::text("to", str(conn::cur.host, ":", conn::cur.port)); }
+    if conn::cur.direct { log::text("to", str(conn::host(), ":", conn::cur.port)); }
     else { log::text("to", config::v.proxy); }
     log::end();
 }

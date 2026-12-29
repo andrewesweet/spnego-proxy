@@ -10,7 +10,9 @@ namespace net;
 
 const WIRE = 65536;
 // The bytes of the last receive. They are used or kept before the next one.
-var wire: u8[WIRE] = [0; WIRE];
+// Each new thread gets a copy of every global, so only a loop makes room for them.
+var wire: u8[>..<] = [];
+fn make_room() { wire.resize(WIRE, 0); }
 // Monotonic nanoseconds at the start of the running step.
 var now: i64 = 0;
 

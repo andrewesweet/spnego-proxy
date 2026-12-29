@@ -248,7 +248,7 @@ fn log_end() {
     if conn::cur.reason.len == 0 { return; }
     log::begin("INFO", "tunnel closed");
     log::text("client_addr", conn::address());
-    log::text("target", str(conn::cur.host, ":", conn::cur.port));
+    log::text("target", str(conn::host(), ":", conn::cur.port));
     if !conn::cur.direct { log::text("upstream_addr", config::v.proxy); }
     log::text("reason", conn::cur.reason);
     log::number("bytes_up", conn::cur.up_total);
@@ -261,7 +261,7 @@ fn log_idle() {
     if conn::cur.reason != "idle_timeout" || !log::verbose { return; }
     log::begin("DEBUG", "tunnel closed after idle timeout");
     log::text("from", conn::address());
-    log::text("to", str(conn::cur.host, ":", conn::cur.port));
+    log::text("to", str(conn::host(), ":", conn::cur.port));
     log::end();
 }
 

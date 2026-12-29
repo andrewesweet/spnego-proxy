@@ -23,7 +23,7 @@ var proxy_port: i64       = 0;
 // What the log gets about the last failure.
 var detail: u8[..128] = "";
 
-fn far_host() -> const u8[:] { if conn::cur.direct { conn::cur.host } else { proxy_host } }
+fn far_host() -> u8[>..] { if conn::cur.direct { conn::host() } else { str(proxy_host) } }
 fn far_port() -> i64 { if conn::cur.direct { conn::cur.port } else { proxy_port } }
 
 fn deadline() -> i64 {

@@ -258,7 +258,7 @@ fn peer_of(target: const u8[:]) -> u8[>..] {
     if next != request::Next.Forward { return []; }
     assert(conn::cur.direct);
     exchange::set_peer();
-    return str(conn::cur.peer);
+    return blob::text(conn::cur.peer);
 }
 
 fn same(a: const u8[:], b: const u8[:]) -> bool {

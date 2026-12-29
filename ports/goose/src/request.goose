@@ -61,8 +61,9 @@ fn loop_at() -> i64 {
 fn note_target(r: const http::Request&) {
     let host, port = http::split_authority(http::of(text, r.authority));
     let bare = if host.len > 2 && host[0] == '[' { host[1..host.len - 1] } else { host };
-    conn::cur.host.clear();
-    for c in bare[..min(bare.len, 255)] { conn::cur.host.push(http::lower(c)); }
+    var name: u8[..256] = [];
+    for c in bare[..min(bare.len, 255)] { name.push(http::lower(c)); }
+    blob::refill(conn::cur.host, name);
     conn::cur.port = if port < 0 { 80 } else { port };
 }
 
@@ -82,13 +83,13 @@ fn log_request() {
     if !log::verbose { return; }
     log_client("DEBUG", "proxy request");
     log::text("method", conn::cur.name);
-    log::text("host", conn::cur.host);
+    log::text("host", conn::host());
     log::end();
 }
 
 fn log_bypass(pattern: const u8[:]) {
     log_client("DEBUG", "noproxy bypass");
-    log::text("host", conn::cur.host);
+    log::text("host", conn::host());
     log::text("pattern", pattern);
     log::end();
 }
@@ -122,13 +123,13 @@ fn read() -> Next, answer::Cause {
         log::text("via", http::of(text, http::fields[k].value));
         log::text("pseudonym", pseudonym);
         log::text("method", conn::cur.name);
-        log::text("host", conn::cur.host);
+        log::text("host", conn::host());
         log::end();
         return Next.Refuse, answer::Cause.Loop;
     }
-    if r.method == http::Method.Connect && !rules::ports[conn::cur.port] {
+    if r.method == http::Method.Connect && !rules::may_connect(conn::cur.port) {
         log_client("WARN", "CONNECT port not allowed");
-        log::text("host", conn::cur.host);
+        log::text("host", conn::host());
         log::number("port", conn::cur.port);
         log::end();
         return Next.Refuse, answer::Cause.PortDenied;
@@ -148,7 +149,7 @@ fn read() -> Next, answer::Cause {
         }
         if number { hops = one_less(digits); }
     }
-    let pattern = rules::bypass(conn::cur.host);
+    let pattern = rules::bypass(conn::host());
     conn::cur.direct = pattern.len > 0;
     if conn::cur.direct && log::verbose { log_bypass(pattern); }
     write(r, hops);

@@ -64,7 +64,7 @@ struct Conn {
     expects: bool,
     told:    bool,              // by a 100 that it may send the content
     direct:  bool,
-    host:    u8[..256],         // the target, in small letters and without brackets
+    host:    blob::Blob,        // the target, in small letters and without brackets
     port:    i64,
     head:    blob::Blob,        // what goes to the server, without a token
     started: bool,              // a byte of an answer has gone to the client
@@ -89,7 +89,7 @@ struct Conn {
     server_close: bool,
 
     // The connection to the server.
-    peer:    u8[..264],         // the host that it leads to, empty for the upstream proxy
+    peer:    blob::Blob,        // the host that it leads to, empty for the upstream proxy
     known:   bool,              // the upstream proxy has authenticated it
     route:   blob::Blob,        // addresses to dial
     next:    i64,               // of these, the next one
@@ -139,7 +139,7 @@ struct Pipe { r: i32, w: i32 }
 const PIPES = 16;
 const PIPE_SIZE = 65536;
 const HEADER = 256;
-const ROOM = 512;
+const ROOM = 352;
 
 extern "libc.so.6" {
     fn get_conn(to: Conn&, from: u64, n: u64) -> u64 = "memcpy";
@@ -164,7 +164,7 @@ fn new_pipe() -> Pipe {
     return Pipe { fds[0], fds[1] };
 }
 
-fn stride() -> i64 { (conn_size + ROOM + 63) / 64 * 64 }
+fn stride() -> i64 { (conn_size + ROOM + 15) / 16 * 16 }
 fn new_memory(slots: i64, pipes: i64) -> u64 {
     assert(header_size <= HEADER);
     let p = sys::shared_memory(HEADER + slots * stride());
@@ -226,5 +226,7 @@ fn earlier(a: i64, b: i64) -> i64 { if a == 0 { b } else if b == 0 { a } else { 
 
 // The client has aborted. One that only ended its sending has not.
 fn client_gone() -> bool { cur.client.gone || cur.client.aborted || cur.client.fd < 0 }
+
+fn host() -> u8[>..] { blob::text(cur.host) }
 
 fn address() -> u8[..64] { sys::text(cur.from) }

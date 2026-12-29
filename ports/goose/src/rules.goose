@@ -13,7 +13,7 @@ struct Bypass { kind: Kind, net: Net, name: u8[..256], entry: u8[..256] }
 
 var allowed:  Net[>..]    = [];
 var bypasses: Bypass[>..] = [];
-var ports:    bool[65536] = [false; 65536];
+var ports:    u64[1024]   = [0; 1024];  // a bit for each
 
 fn net_of(a: const sys::Addr&) -> Net {
     var n = Net { .. };
@@ -80,13 +80,16 @@ fn admits(a: const sys::Addr&) -> bool {
     return allowed.len == 0 || any(allowed) { contains(it, n) };
 }
 
+fn open_port(n: i64) { ports[n / 64] |= (1 as u64) << (n % 64); }
+fn may_connect(n: i64) -> bool { ((ports[n / 64] >> (n % 64)) & 1) != 0 }
+
 fn read_ports(list: const u8[:]) -> u8[>..] {
     var wrong: u8[>..] = [];
     each_split(list, ',') {
         let entry = trim(it);
         let n, ok = parse_int(entry);
-        if entry == "*" { for p in 65536 { ports[p] = true; } }
-        else if ok && n > 0 && n < 65536 { ports[n] = true; }
+        if entry == "*" { for p in 65536 { open_port(p); } }
+        else if ok && n > 0 && n < 65536 { open_port(n); }
         else if entry.len > 0 && wrong.len == 0 { wrong.append(entry); }
     };
     return wrong;
