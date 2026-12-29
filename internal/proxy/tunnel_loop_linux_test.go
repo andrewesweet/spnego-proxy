@@ -229,29 +229,35 @@ func TestLoopClocksUnderLoad(t *testing.T) {
 }
 
 func TestLoopIdleClocks(t *testing.T) {
-	const timeout = 400 * time.Millisecond
+	const timeout = time.Second
 	start := time.Now()
 	busy, busyFar, busyDone := openLoopTunnels(t, 4, timeout, nil)
 	silent, _, silentDone := openLoopTunnels(t, 8, timeout, nil)
 	ended := make(chan time.Duration, 1)
 	go func() { silentDone.Wait(); ended <- time.Since(start) }()
-	var cut time.Duration
-	for time.Since(start) < 3*timeout {
+	for open := true; open; {
 		for i := range busy {
 			echoOnce(t, busy[i], busyFar[i], "x")
 		}
 		select {
-		case cut = <-ended:
-		case <-time.After(timeout / 8):
+		case cut := <-ended:
+			open = false
+			if cut < timeout {
+				t.Errorf("silent tunnels were cut after %v, want %v", cut, timeout)
+			}
+		case <-time.After(timeout / 20):
 		}
-	}
-	if cut < timeout || cut > 2*timeout {
-		t.Errorf("silent tunnels were cut after %v, want %v", cut, timeout)
+		if time.Since(start) > timeout+rawIOTimeout {
+			t.Fatal("silent tunnels stay open beside busy ones")
+		}
 	}
 	for _, conn := range silent {
 		if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, syscall.ECONNRESET) {
 			t.Errorf("silent tunnel: %v, want a reset", err)
 		}
+	}
+	for i := range busy {
+		echoOnce(t, busy[i], busyFar[i], "still open")
 	}
 	waitForTunnels(t, busyDone)
 }
