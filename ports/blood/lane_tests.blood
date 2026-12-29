@@ -652,7 +652,7 @@ test "a tunnel may hold more than an answer" {
         let got = r.l.slots[0].session.server.piped
         assert r.l.pipes.refused || got > 1000
         r.go_back(.Head)
-        assert r.l.slots[0].session.most_held() == MOST_HELD
+        assert r.l.slots[0].session.most_up() == MOST_HELD
         close_wire(far)
         r.end()
     }
@@ -839,14 +839,14 @@ test "a server that stops in the middle of a body runs into the timeout while th
         say(mut r.client, GET_ONE)
         r.go_on()
         far.tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 9000000\r\n\r\n")
-        far.tx.push_bytes(pattern(400_000))
+        far.tx.push_bytes(pattern(300_000))
         for _ in 0..RIG_TURNS {
             let _ = flush(mut far)
             r.go_on()
         }
         assert far.tx.is_empty() && r.l.pipes.open == 1
         let waiting = r.l.slots[0].session.client.waiting()
-        assert waiting > 0 && waiting < HIGH_WATER
+        assert waiting > 0 && waiting < r.l.slots[0].session.most_down()
         std.sys.Clock.Test.advance(std.time.Duration { ns: 101 * MS.to_i64() })
         r.turn()
         assert !r.is_live()
@@ -1462,6 +1462,47 @@ test "OpenSSL keeps no data back that no event would announce" {
             }
         }
         assert full > 0 && r.l.slots[0].session.server.rx.len() == 8 * READ_SIZE
+        r.end()
+    }
+}
+
+test "the socket of a client gets the limit for unsent bytes and loses it with the answer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let fd = Sockets.socket(AF_INET, SOCKET_KIND, 0)?
+        for most in [65_536u32, 0] {
+            limit_unsent(fd, most)
+            let found: std.bytes.Bytes = std.bytes.Bytes.zeroed(4)
+            let len = AddrLen { value: 4 }
+            assert Sockets.get_bytes(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, mut found.slice_mut(0, 4), mut len) == 0
+            assert found.view_of() == [0, 0, (most >> 16).to_u8(), 0]
+        }
+        close_raw(fd)
+
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.go_back(.Head)
+        say(mut r.client, GET_ONE)
+        r.go_on()
+        far.tx.push_str("HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\nContent-Length: 3000000\r\n\r\n")
+        far.tx.push_bytes(pattern(3_000_000))
+        // The client reads nothing yet, and its room bounds what is held for it.
+        for _ in 0..RIG_TURNS {
+            let _ = flush(mut far)
+            r.go_on()
+        }
+        let room = r.l.slots[0].session.most_down()
+        assert room < MOST_HELD && r.l.slots[0].session.work[0].unsent.to_u64() == room
+        assert r.l.slots[0].session.client.waiting() <= room && far.waiting() > 0
+        for _ in 0..20_000 {
+            if r.client.rx.len() > 3_000_000 { break }
+            let _ = flush(mut far)
+            r.go_on()
+            let _ = read_wire(mut r.client)
+        }
+        let start = head_end(r.client.rx.view_of(), 0) ?? 0
+        assert r.client.rx.view_range(start, r.client.rx.len()) == pattern(3_000_000).view_of()
+        assert r.l.slots[0].session.phase is .Head && r.l.slots[0].session.work[0].unsent == 0
+        close_wire(far)
         r.end()
     }
 }

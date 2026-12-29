@@ -160,6 +160,8 @@ priv fn h1_same_after_split(expected: [u8], input: [u8], framing: Framing, rechu
     true
 }
 
+fn Head.request(bytes: [u8]) -> Head fails { HeadError } { Head.request_after(bytes, .None)? }
+
 fn h1_head_request_survives(bytes: [u8]) -> bool {
     let _ = head_end(bytes, 0)
     let _ = leading_blank(bytes)
@@ -998,4 +1000,46 @@ test "known names are found in any case, and near misses are not" {
             assert known_name(other.view_of()) == 0
         }
     }
+}
+
+/// Two heads that no caller can tell apart.
+fn same_head(a: Head, b: Head) -> bool {
+    if a.raw.view_of() != b.raw.view_of() || a.fields.len() != b.fields.len() { return false }
+    for i in 0..a.fields.len() {
+        let (f, g) = (a.fields[i], b.fields[i])
+        if a.bytes(f.name) != b.bytes(g.name) || a.bytes(f.value) != b.bytes(g.value) || f.name.off != g.name.off || f.known != g.known { return false }
+    }
+    a.seen == b.seen && a.minor == b.minor && a.status == b.status &&
+        a.bytes(a.first) == b.bytes(b.first) && a.bytes(a.second) == b.bytes(b.second) && a.bytes(a.third) == b.bytes(b.third)
+}
+
+test "a request head after another one is read as if it came alone" {
+    let lines = ["GET / HTTP/1.1", "GET http://a.example/a/longer/target?x=1 HTTP/1.1", "OPTIONS * HTTP/1.0", "GET  / HTTP/1.1", "GET / HTTP/2.0", "G T / HTTP/1.1"]
+    let sections = [
+        "Host: a.example\r\n", "host: a.example\r\n", "Host: a.example\r\nX: 1\r\n", "Host: a.example\r\nX: 2\r\n", "", "X:\r\n"
+        "Host: a.example\r\nContent-Length: 3 \r\nConnection: \tclose\r\n", "Host: a.example\n", "Host : a.example\r\n", "X: a\x07b\r\n", " X: 1\r\n"
+        // As long as others above, and still not the same.
+        "Hos: aa.example\r\n", "Host: a.exa\r\nX:\r\n", "Host: a.example\r\nX 1:\r\n", "X: acb\r\n", "Host: a.example\r\nX:\x012\r\n", "X: 11\r\n"
+    ]
+    let heads: Vec<Vec<u8>> = []
+    for line in lines {
+        for section in sections {
+            heads.push(std.bytes.of_str("$line\r\n$section\r\n"))
+        }
+    }
+    let valid: u64 = 0
+    for before in heads {
+        if (try Head.request(before.view_of())).is_err() { continue }
+        for after in heads {
+            let expected = try Head.request(after.view_of())
+            let got = try Head.request_after(after.view_of(), (try Head.request(before.view_of())).ok())
+            match (move expected, move got) {
+                (.Ok(a), .Ok(b)) => { assert same_head(a, b) },
+                (.Err(a), .Err(b)) => { assert a == b },
+                _ => { assert false },
+            }
+        }
+        valid += 1
+    }
+    assert valid >= 20
 }

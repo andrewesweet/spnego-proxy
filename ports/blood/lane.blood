@@ -54,6 +54,7 @@ const TCP_KEEPIDLE: i32 = 4
 const TCP_KEEPINTVL: i32 = 5
 const TCP_INFO: i32 = 11
 const TCP_QUICKACK: i32 = 12
+const TCP_NOTSENT_LOWAT: i32 = 25
 const AF_INET: i32 = 2
 const AF_INET6: i32 = 10
 /// SOCK_STREAM, SOCK_NONBLOCK and SOCK_CLOEXEC.
@@ -1017,7 +1018,7 @@ fn Lane.read_client(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
     if l.slots[i].session.client.bulky {
         let most = l.slots[i].session.plain_up()
         if most >= WORTH_A_PIPE && l.pipes.lend() is .Some(ends) {
-            let n = l.pipes.fill(mut l.slots[i].session.client, mut l.slots[i].session.server, ends, most, l.slots[i].session.most_held())
+            let n = l.pipes.fill(mut l.slots[i].session.client, mut l.slots[i].session.server, ends, most, l.slots[i].session.most_up())
             l.slots[i].session.piped_up(n)
             return n > 0
         }
@@ -1032,7 +1033,7 @@ fn Lane.read_server(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
     if l.slots[i].session.server.bulky {
         let most = l.slots[i].session.plain_down()
         if most >= WORTH_A_PIPE && l.pipes.lend() is .Some(ends) {
-            let n = l.pipes.fill(mut l.slots[i].session.server, mut l.slots[i].session.client, ends, most, l.slots[i].session.most_held())
+            let n = l.pipes.fill(mut l.slots[i].session.server, mut l.slots[i].session.client, ends, most, l.slots[i].session.most_down())
             l.slots[i].session.piped_down(n)
             return n > 0
         }
@@ -1063,6 +1064,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         }
         let before_up = l.slots[i].session.server.passed
         let before_down = l.slots[i].session.client.passed
+        if l.slots[i].session.new_unsent() is .Some(most) { limit_unsent(l.slots[i].session.client.fd, most) }
         let up = flush(mut l.slots[i].session.server)
         if up && l.slots[i].session.server.deaf {
             l.slots[i].session.server.last_words(l.slots[i].session.client.waiting())
@@ -1096,7 +1098,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
             // while the receiver is slow, so its bytes may not block the way.
             let up_held = unpipe(mut l.slots[i].session.server)
             let down_held = unpipe(mut l.slots[i].session.client)
-            if !asked && !up && !down && !up_held && !down_held { break }
+            if !asked && !up_held && !down_held && (!(up || down) || l.slots[i].session.is_settled()) { break }
         }
     }
     l.spares.take_back(mut l.slots[i].session.client.rx)
@@ -1626,6 +1628,12 @@ fn flush(mut w: Wire) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
     }
     let _ = std.os.into_raw(move f)
     moved
+}
+
+/// Bounds what waits in the socket without being on its way. Bytes in flight do not
+/// count, so a long way to the client does not slow the connection down.
+fn limit_unsent(fd: i32, most: u32) needs { Sockets } {
+    let _ = Sockets.set_int(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, IntOption { value: most.to_i32() }, 4)
 }
 
 /// Writing has failed for good. What the peer has sent may still count.

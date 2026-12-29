@@ -77,7 +77,9 @@ pub fn Target.of(h: Head) -> Target fails { HeadError } {
     if stop < raw.len && raw[stop] == '#' { fail .Malformed }
     if std.bytes.rfind_byte(raw[from..stop], '@') is .Some(i) { from += i + 1 }
     // A port alone names no host.
-    if from == stop || raw[from] == ':' || !valid_host(raw[from..stop]) { fail .Malformed }
+    if from == stop || raw[from] == ':' { fail .Malformed }
+    let seen = named is .Some(f) && h.bytes(f.value) == raw[from..stop]
+    if !seen && !valid_host(raw[from..stop]) { fail .Malformed }
     Target {
         form: .Absolute
         scheme: h.text(span(at, at + colon))
@@ -297,8 +299,8 @@ pub struct Homeward {
     pub to_head: bool = false
     pub rechunk: bool = true
     pub close: bool
-    /// When the response arrived, for the Date field that it may lack.
-    pub received: Option<std.time.Timestamp> = .None
+    /// The time of its arrival as in a Date field, which it may lack, or empty.
+    pub received: str = ""
 }
 
 fn push_two(n: u64, mut out: std.bytes.Bytes) {
@@ -333,7 +335,7 @@ pub fn write_response(h: Head, how: Homeward, mut out: std.bytes.Bytes) {
     let listed = listed_names(h)
     push_response_fields(h, listed, mut out)
     if how.refusal { out.push_str("Proxy-Status: spnego-proxy; received-status=${h.status}\r\n") }
-    if how.received is .Some(at) { push_date(h, listed, at, mut out) }
+    if !how.received.is_empty() && lacks_date(h, listed) { out.push_str("Date: ${how.received}\r\n") }
     push_via(h, how.pseudonym, listed, mut out)
     if !h.has(TRANSFER_ENCODING) && how.framing is .Empty && (how.to_head || h.status == 304) {
         if (h.content_length() ?? .None) is .Some(n) { push_length(n, mut out) }
@@ -363,9 +365,26 @@ fn push_trailer_names(h: Head, listed: Vec<str>, mut out: std.bytes.Bytes) {
     }
 }
 
-/// Appends a Date for a response that goes on without one from the server.
+/// Whether a response goes on without a Date from the server.
+fn lacks_date(h: Head, listed: Vec<str>) -> bool { !h.has(DATE) || listed.contains("date") }
+
+/// The last time that was written out, because most answers of a second share it.
+struct DateText { second: i64 = 0, text: str = "" }
+
+fn DateText.at(mut d: DateText, now: std.time.Timestamp) -> str {
+    let second = now.ns / SECOND.to_i64()
+    if second != d.second || d.text.is_empty() {
+        let b = std.bytes.Bytes.new()
+        push_http_date(now, mut b)
+        d.text = std.bytes.Bytes.into_str_lossy(move b)
+        d.second = second
+    }
+    d.text.clone()
+}
+
+/// Appends a Date for a response that lacks one.
 fn push_date(h: Head, listed: Vec<str>, at: std.time.Timestamp, mut out: std.bytes.Bytes) {
-    if h.has(DATE) && !listed.contains("date") { return }
+    if !lacks_date(h, listed) { return }
     out.push_str("Date: ")
     push_http_date(at, mut out)
     out.push_str("\r\n")
