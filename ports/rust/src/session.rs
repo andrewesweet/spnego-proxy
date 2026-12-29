@@ -5,10 +5,9 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::AsyncWrite;
 
 use bytes::{Buf, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
@@ -33,9 +32,9 @@ use crate::splice::Socket;
 use crate::tunnel::{Activity, End, Left, Paused, Prefixed, Relay, Side, Tracked};
 
 mod short;
+use short::Habit;
 
 const PLAIN_LINGER: Duration = Duration::from_secs(1);
-use short::Habit;
 
 pub struct Config {
     pub upstream: Upstream,

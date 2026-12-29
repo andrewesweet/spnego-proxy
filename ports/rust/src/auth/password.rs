@@ -15,9 +15,9 @@ use super::{AuthError, Lent, Refusal, TokenSource};
 use crate::log;
 
 const ATTEMPT: Duration = Duration::from_secs(30);
+const POLL_EVERY: Duration = Duration::from_millis(10);
 // Leave time for a TGS exchange; an open breaker must answer promptly
 // (BREAKER-1 and 4).
-const POLL_EVERY: Duration = Duration::from_millis(10);
 const FILE_WAIT: Duration = Duration::from_millis(500);
 const RECHECK: Duration = Duration::from_mins(5);
 /// The largest password file, line end included.
