@@ -19,7 +19,7 @@ use crate::http::plain::{Pattern, answer};
 use crate::log;
 
 const READ_SIZE: usize = 16 * 1024;
-const TRIES: u8 = 8;
+const MOST_UNUSED_PATTERNS: u8 = 8;
 
 struct Space {
     read: Box<[u8]>,
@@ -36,7 +36,7 @@ thread_local! {
 #[derive(Debug, Default)]
 pub(super) struct Habit {
     pattern: Option<Pattern>,
-    unused: u8,
+    unused_patterns: u8,
     parts: Vec<u8>,
 }
 
@@ -55,8 +55,11 @@ enum Answered {
 
 impl Session<'_, '_> {
     pub(super) fn learn(&mut self, head: &RequestHead, sent: &[u8]) {
-        if self.habit.unused < TRIES && !self.config.forwarded && !log::enabled(log::Level::Debug) {
-            self.habit.unused += 1;
+        if self.habit.unused_patterns < MOST_UNUSED_PATTERNS
+            && !self.config.forwarded
+            && !log::enabled(log::Level::Debug)
+        {
+            self.habit.unused_patterns += 1;
             self.habit.pattern = Pattern::new(head, sent);
         }
     }
@@ -71,7 +74,7 @@ impl Session<'_, '_> {
                 Asked::Other => return None,
                 Asked::End => return Some(Next::Drop),
             };
-            self.habit.unused = 0;
+            self.habit.unused_patterns = 0;
             let outcome = if rest.is_empty() {
                 self.pass_answer().await
             } else {

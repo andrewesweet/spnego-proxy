@@ -9,6 +9,8 @@ const LONGEST: usize = 4096;
 
 const MOST_GAPS: usize = 5;
 
+const PART_END: u8 = b'\r';
+
 #[derive(Debug)]
 pub struct Pattern {
     text: Box<[u8]>,
@@ -75,7 +77,7 @@ impl Pattern {
             out.extend_from_slice(&sent[sent_from..gap.sent.start]);
             out.extend_from_slice(part);
             parts.extend_from_slice(part);
-            parts.push(b'\r');
+            parts.push(PART_END);
             (rest, from, sent_from) = (after, gap.received.end, gap.sent.end);
         }
         if *rest != received[from..] {
@@ -119,7 +121,7 @@ impl Pattern {
         let received = &self.text[..self.split];
         let mut request = Vec::with_capacity(received.len() + parts.len());
         let mut from = 0;
-        for (gap, part) in self.gaps.iter().zip(parts.split(|&b| b == b'\r')) {
+        for (gap, part) in self.gaps.iter().zip(parts.split(|&b| b == PART_END)) {
             request.extend_from_slice(&received[from..gap.received.start]);
             request.extend_from_slice(part);
             from = gap.received.end;

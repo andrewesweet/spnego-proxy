@@ -155,6 +155,10 @@ impl Fields {
 
     pub fn push<'a>(&mut self, name: impl Into<Name<'a>>, value: impl Display) {
         let Name { text, bit: known } = name.into();
+        debug_assert_ne!(
+            known, 0,
+            "the short way takes {text} for a field of the client"
+        );
         let name = self.add(|out| out.extend_from_slice(text.as_bytes()));
         let value = self.add(|out| {
             let _ = write!(out, "{value}");
@@ -165,6 +169,10 @@ impl Fields {
 
     pub fn push_parts<'a>(&mut self, name: impl Into<Name<'a>>, value: &[&[u8]]) {
         let Name { text, bit: known } = name.into();
+        debug_assert_ne!(
+            known, 0,
+            "the short way takes {text} for a field of the client"
+        );
         let name = self.add(|out| out.extend_from_slice(text.as_bytes()));
         let value = self.add(|out| {
             for part in value {
@@ -954,8 +962,8 @@ mod tests {
                     fields.remove(name);
                 }
             }
-            fields.push("M", 14);
-            fields.push_parts("N", &[b"1", b"5"]);
+            fields.push(name::VIA, 14);
+            fields.push_parts(name::DATE, &[b"1", b"5"]);
             let mut expected = Vec::new();
             for field in fields.iter() {
                 for part in [field.name, b": ", field.value, b"\r\n"] {
