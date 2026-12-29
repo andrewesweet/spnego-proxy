@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use super::{AuthError, Lent, TokenSource};
+use super::{AuthError, Lent, Refusal, TokenSource};
 use crate::log;
 
 const ATTEMPT: Duration = Duration::from_secs(30);
@@ -368,7 +368,7 @@ impl<L: Login> PasswordSource<L> {
             "password_source" => self.input.secret.describe(), "recheck_interval" => "5m0s");
     }
 
-    fn login_bar(&mut self, now: Instant, deadline: Instant) -> Option<AuthError> {
+    fn login_bar(&mut self, now: Instant, deadline: Instant) -> Option<Refusal> {
         let paused = self.budget.blocked(now);
         if let Err(message) = checked(
             &mut self.input,
@@ -376,12 +376,14 @@ impl<L: Login> PasswordSource<L> {
             &self.key,
             self.rejection.as_ref(),
         ) {
-            return Some(AuthError::Credential(message));
+            return Some(Refusal(AuthError::Credential(message)));
         }
-        paused.map(|until| AuthError::Temporary {
-            message: "password proofs exhausted".into(),
-            negotiation: false,
-            until,
+        paused.map(|until| {
+            Refusal(AuthError::Temporary {
+                message: "password proofs exhausted".into(),
+                negotiation: false,
+                until,
+            })
         })
     }
 
@@ -439,7 +441,7 @@ impl<L: Login> PasswordSource<L> {
 
     fn attempt(&mut self, start: Instant) -> Result<String, AuthError> {
         let deadline = start + ATTEMPT;
-        if let Some(error) = self.barred(start, false) {
+        if let Some(Refusal(error)) = self.barred(start, false) {
             return Err(error);
         }
         let login = self.tickets.is_none()
@@ -516,9 +518,11 @@ impl<L: Login> PasswordSource<L> {
 }
 
 impl<L: Login> TokenSource for PasswordSource<L> {
-    fn barred(&mut self, now: Instant, due_refresh: bool) -> Option<AuthError> {
+    fn barred(&mut self, now: Instant, due_refresh: bool) -> Option<Refusal> {
         if self.closed {
-            return Some(AuthError::Credential("token provider is closed".into()));
+            return Some(Refusal(AuthError::Credential(
+                "token provider is closed".into(),
+            )));
         }
         if self
             .tickets

@@ -12,7 +12,7 @@ use spnego_proxy::auth::password::{
     Login, LoginError, PasswordSource, Proof, Secret, Tickets, refresh_deadline,
 };
 use spnego_proxy::auth::queue;
-use spnego_proxy::auth::{AuthError, Lent, Mint, TokenSource};
+use spnego_proxy::auth::{AuthError, Lent, Mint, Refusal, TokenSource};
 
 static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
 
@@ -1070,8 +1070,8 @@ fn a_refresh_refused_without_an_attempt_does_not_count_as_a_failure() {
         fn token(&mut self) -> Result<String, AuthError> {
             Ok("tok".into())
         }
-        fn barred(&mut self, _: Instant, _: bool) -> Option<AuthError> {
-            Some(AuthError::Credential("no password".into()))
+        fn barred(&mut self, _: Instant, _: bool) -> Option<Refusal> {
+            Some(Refusal(AuthError::Credential("no password".into())))
         }
         fn refresh(&mut self, _: bool, _: Instant) -> Option<Result<String, AuthError>> {
             panic!("the source has no way to try");
