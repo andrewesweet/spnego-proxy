@@ -961,7 +961,10 @@ impl Relay {
                     .as_mut()
                     .is_none_or(|p| p.as_mut().poll(cx).is_ready())
             {
-                if let Some(dead) = dead(a.tcp(), b.tcp()) {
+                // Most tunnels end before the first look.
+                if probe.is_some()
+                    && let Some(dead) = dead(a.tcp(), b.tcp())
+                {
                     return Poll::Ready(Err(dead));
                 }
                 let next = Instant::now() + Duration::from_millis(25);

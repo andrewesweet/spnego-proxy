@@ -293,7 +293,6 @@ mod ffi {
             output: *mut usize,
         ) -> Code;
         pub fn krb5_c_make_random_key(context: Context, kind: i32, out: *mut KeyBlock) -> Code;
-        pub fn krb5_c_random_make_octets(context: Context, out: *mut Data) -> Code;
         pub fn krb5_free_keyblock_contents(context: Context, key: *mut KeyBlock);
         pub fn krb5_free_data_contents(context: Context, data: *mut Data);
     }
@@ -1009,21 +1008,24 @@ impl Ticket {
     fn repeat(&mut self) -> Option<String> {
         let (template, key) = self.shared.as_mut()?;
         let (second, micros) = self.clock.stamp();
-        let subkey = Subkey::new(&key.1, template.subkey_type)?;
-        let mut sequence = [0_u8; 4];
-        let mut wanted = data(&sequence)?;
-        wanted.data = sequence.as_mut_ptr().cast();
-        // SAFETY: the context is live, and `wanted` describes `sequence`, which the call fills.
-        if unsafe { ffi::krb5_c_random_make_octets(key.1.0, &raw mut wanted) } != 0 {
-            return None;
-        }
+        // Any octets are a key of AES or Camellia. The library makes the others.
+        let (length, made) = match template.subkey_type {
+            17 | 19 | 25 => (16, None),
+            18 | 20 | 26 => (32, None),
+            other => (0, Some(Subkey::new(&key.1, other)?)),
+        };
+        // One call for all of them.
+        let mut random = Zeroizing::new([0; 4 + 32]);
+        let random = &mut random[..4 + length];
+        crate::random::fill(random);
+        let (sequence, subkey) = random.split_first_chunk()?;
         let plain = template.authenticator(&Fresh {
             second,
             micros,
             subkey_type: template.subkey_type,
-            subkey: subkey.bytes(),
+            subkey: made.as_ref().map_or(subkey, Subkey::bytes),
             // As in the library: positive, and room to count on without passing 32 bits.
-            sequence: (u32::from_ne_bytes(sequence) & 0x3fff_ffff).max(1),
+            sequence: (u32::from_ne_bytes(*sequence) & 0x3fff_ffff).max(1),
         });
         Some(template.token(&key.encrypt(&plain)?))
     }
