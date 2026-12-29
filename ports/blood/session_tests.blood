@@ -1622,7 +1622,9 @@ fn met(mut s: Session, move first: Need, cfg: Config, mut t: std.Tape, now: u64)
         need = match move need {
             .Nothing => return true,
             .Close { .. } => return false,
-            .Token | .Report => {
+            // The loop tells the guard and asks nothing more of the session.
+            .Report => return true,
+            .Token => {
                 let result: Result<str, TokenError> = match t.pick(12) {
                     0 => .Err(.Unavailable),
                     1 => .Err(.Temporary("later")),
@@ -1657,6 +1659,12 @@ fn survives(mut t: std.Tape) -> bool needs { Log, std.sys.Random, std.sys.Clock 
     cfg.x_forwarded_for = t.bool()
     let s = client_says("")
     let now: u64 = 0
+    // Half of the sessions already have patterns when the disorder begins.
+    if t.bool() {
+        for _ in 0..4 {
+            let _ = serve_one(mut s, cfg, std.bytes.of_str(PIECES[0]), std.bytes.of_str("${PIECES[15]}hello"), .None)
+        }
+    }
     for _ in 0..t.uint_span(1, 40) {
         let taken = Taken { server: false, client: false }
         match t.pick(12) {
@@ -1697,8 +1705,10 @@ fn survives(mut t: std.Tape) -> bool needs { Log, std.sys.Random, std.sys.Clock 
 }
 
 test "no bytes, ends or failures of either side stop the program" {
-    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(true) } {
-        verify.property(.{ seed: 6101, trials: 20_000, name: "session-never-traps" }, { mut t => survives(mut t) })
+    for debug in [true, false] {
+        provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(debug) } {
+            verify.property(.{ seed: 6101, trials: 20_000, name: "session-never-traps" }, { mut t => survives(mut t) })
+        }
     }
 }
 

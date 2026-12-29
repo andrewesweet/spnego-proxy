@@ -1,7 +1,7 @@
 namespace proxy
 
 /// Two sessions that get the same bytes. Only the first one may use patterns.
-struct Twins { quick: Session, slow: Session, fits: u64 = 0 }
+struct Twins { quick: Session, slow: Session, fits: u64 = 0, answers: u64 = 0 }
 
 fn new_twins() -> Twins {
     let slow = client_says("")
@@ -50,10 +50,14 @@ fn serve_one(mut s: Session, cfg: Config, request: [u8], answer: [u8], twist: Tw
 
 /// Whether both sessions send the same bytes in both directions.
 fn Twins.agree(mut t: Twins, cfg: Config, request: [u8], answer: [u8], twist: Twist = .None) -> bool needs { Log, std.sys.Random, std.sys.Clock } {
-    let used = t.quick.work[0].pattern is .Some(p) && p.view().fit(request, mut std.bytes.Bytes.new()) > 0
+    let (asked, told) = (t.quick.work[0].pattern is .Some(_), t.quick.work[0].seen is .Some(_))
     let a = serve_one(mut t.quick, cfg, request, answer, twist)
     let b = serve_one(mut t.slow, cfg, request, answer, twist)
-    if used { t.fits += 1 }
+    // Each head that is read in full lowers the patience, and only one that took the short way brings it back.
+    if !t.quick.work.is_empty() {
+        if asked && t.quick.work[0].patience == MOST_MISSES { t.fits += 1 }
+        if told && t.quick.work[0].answer_patience == MOST_MISSES { t.answers += 1 }
+    }
     a == b && t.quick.phase == t.slow.phase && t.quick.keep == t.slow.keep
 }
 
@@ -150,7 +154,7 @@ test "values that change become gaps, up to four, and equal heads need none" {
                 assert t.agree(cfg, request, std.bytes.of_str("HTTP/1.1 200 OK\r\nX-Id: $round\r\nContent-Length: 3\r\n\r\none"))
             }
             assert t.fits == (if changing == 0 { 10 } else if changing <= 4 { 10 } else { 0 })
-            assert t.quick.work[0].seen is .Some(seen) && seen.view().pattern.gaps.len() == 1
+            assert t.answers == 9 && t.quick.work[0].seen is .Some(seen) && seen.view().pattern.gaps.len() == 1
             if changing <= MOST_GAPS { assert t.quick.work[0].pattern is .Some(p) && p.view().gaps.len() == changing }
         }
     }
@@ -226,7 +230,7 @@ test "an answer that fits its pattern gets the date of now" {
             dates.push(t.quick.work[0].date.text.clone())
             std.sys.Clock.Test.advance(seconds(1))
         }
-        assert t.quick.work[0].seen is .Some(seen) && seen.view().date_from_end > 0
+        assert t.answers == 3 && t.quick.work[0].seen is .Some(seen) && seen.view().date_from_end > 0
         for i in 1..5 { assert dates[i] != dates[i - 1] }
     }
 }
@@ -238,7 +242,7 @@ test "the answer to a HEAD request follows its request and not the one before" {
         let answer = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
         let t = new_twins()
         for _ in 0..4 { assert t.agree(cfg, head, answer) }
-        assert t.fits > 0
+        assert t.fits > 0 && t.answers > 0
         for split in 1..head.len() {
             t.quick.client.rx.push_bytes(head.view_of()[0..split])
             assert t.quick.drive(cfg, false, 0) is .Nothing
