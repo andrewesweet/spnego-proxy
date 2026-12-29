@@ -1464,38 +1464,6 @@ These flags stay as they are:
 - The tests that start themselves again: only a process of its own has a clean standard error output and table of descriptors.
 - The 300 ms in the terminal test: nothing outside the program shows when the echo goes off.
 
-### Types in place of conventions
-
-Each rule here hung on the order of statements or on a habit. A breach now does not compile, or there is no place left for it:
-
-| Rule | What keeps it |
-| --- | --- |
-| A refusal without an attempt is no failure, and the cooldown counts from the end | a `Refusal` does not fit where the breaker counts, and the breaker does not learn when the attempt began |
-| A ticket that has just failed is not asked again if the login brought no new one | `log_in` says whether the ticket is new, and the compiler wants an answer |
-| The fault that a tunnel met at rest is in its record | `Relay::resume` takes it along |
-| Nobody takes a place in the resting table while a tunnel is registered for it | the `Vacancy` holds the lock |
-| One task works on the tunnels at rest | the `Keeper` owns the only poll |
-| A drop of a tunnel resets both connections | only `Relay::commit` makes a relay, and it arms both sockets |
-| The accept loop holds no slot while a client waits | the task of the client takes it |
-| Only a request that changes to the general way takes its read limit along | the short way returns the deadline with that request, and the session has no field for it any more |
-
-The last of them is on the short way. The CPU for each request against the end of round five, in turns of 100 ms on the development machine:
-
-| Program | Equal heads | A changing field |
-| --- | --- | --- |
-| All types but the deadline | 1.010 [1.003, 1.017] | 1.013 [0.992, 1.028] |
-| With the deadline as a value | 0.993 [0.981, 1.001] | 1.001 [0.972, 1.020] |
-
-These ideas stay out, because they make the code longer and rule out no real mistake:
-
-- A value that only the end of all sessions gives: `run` is short, and its test fails if it returns early.
-- One state for a TGT in place of `proven` and `doubtful`: it can be both at once, so nothing would be impossible.
-- One state for the four flags of an upload: two futures share it, so it needs atomics with conversions, about 25 lines more. The
-  combinations that it would forbid do no harm.
-- `Idle` and `Working` in the token queue: the same shape as the `Option` there. A better name for the field did the job.
-- A token for "no byte has gone to the client" that allows another attempt: a CONNECT and a request without a kept connection would
-  have to make one too, so a wrong one compiles just as well. A test finds both breaches.
-
 ### Answers to the shared ideas of round four
 
 | Idea | Answer | Evidence |
@@ -1560,6 +1528,38 @@ because the longer start gives Linux more chances.
 Also tried and dropped: to hold the receive buffer with `SO_BUF_LOCK` while the room is at its least. That gave 19 MiB from 64 KiB on. But Linux goes on
 raising the mark that a read has to pass before the buffer grows. So after the hold the buffer never grew again, and a server far away would have
 stayed at 64 KiB for each round trip.
+
+### Types in place of conventions
+
+Each rule here hung on the order of statements or on a habit. A breach now does not compile, or there is no place left for it:
+
+| Rule | What keeps it |
+| --- | --- |
+| A refusal without an attempt is no failure, and the cooldown counts from the end | a `Refusal` does not fit where the breaker counts, and the breaker does not learn when the attempt began |
+| A ticket that has just failed is not asked again if the login brought no new one | `log_in` says whether the ticket is new, and the compiler wants an answer |
+| The fault that a tunnel met at rest is in its record | `Relay::resume` takes it along |
+| Nobody takes a place in the resting table while a tunnel is registered for it | the `Vacancy` holds the lock |
+| One task works on the tunnels at rest | the `Keeper` owns the only poll |
+| A drop of a tunnel resets both connections | only `Relay::commit` makes a relay, and it arms both sockets |
+| The accept loop holds no slot while a client waits | the task of the client takes it |
+| Only a request that changes to the general way takes its read limit along | the short way returns the deadline with that request, and the session has no field for it any more |
+
+The last of them is on the short way. The CPU for each request against the end of round five, in turns of 100 ms on the development machine:
+
+| Program | Equal heads | A changing field |
+| --- | --- | --- |
+| All types but the deadline | 1.010 [1.003, 1.017] | 1.013 [0.992, 1.028] |
+| With the deadline as a value | 0.993 [0.981, 1.001] | 1.001 [0.972, 1.020] |
+
+These ideas stay out, because they make the code longer and rule out no real mistake:
+
+- A value that only the end of all sessions gives: `run` is short, and its test fails if it returns early.
+- One state for a TGT in place of `proven` and `doubtful`: it can be both at once, so nothing would be impossible.
+- One state for the four flags of an upload: two futures share it, so it needs atomics with conversions, about 25 lines more. The
+  combinations that it would forbid do no harm.
+- `Idle` and `Working` in the token queue: the same shape as the `Option` there. A better name for the field did the job.
+- A token for "no byte has gone to the client" that allows another attempt: a CONNECT and a request without a kept connection would
+  have to make one too, so a wrong one compiles just as well. A test finds both breaches.
 
 ### Answers to the shared ideas of round five
 
