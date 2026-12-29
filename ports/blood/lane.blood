@@ -1231,9 +1231,8 @@ priv fn Pipes.finish_side(mut p: Pipes, mut w: Wire, discard: bool, expired: boo
 
 fn Lane.dial(mut l: Lane, hub: Hub, i: u64, target: str, now: u64)
     needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
-    let limit = hub.config.dial_timeout
     let d = Dialing.idle()
-    if limit > 0 { d.due = now + limit }
+    d.due = hub.config.dial_timeout.after(now)
     d.attempt_due = d.due
     let parts = split_host_port(target)
     let port: Option<u16> = match parts {

@@ -266,11 +266,11 @@ fn build_config(opts: Options) -> Config
     Config {
         upstream: opts.proxy.clone()
         pseudonym: "spnego-proxy-${random_hex(4)}"
-        tunnel_setup_timeout: nanos(opts.tunnel_setup_timeout)
-        dial_timeout: nanos(opts.dial_timeout)
-        read_timeout: nanos(opts.read_timeout)
-        response_timeout: nanos(opts.response_timeout)
-        idle_timeout: nanos(opts.idle_timeout)
+        tunnel_setup_timeout: Timeout.of(nanos(opts.tunnel_setup_timeout))
+        dial_timeout: Timeout.of(nanos(opts.dial_timeout))
+        read_timeout: Timeout.of(nanos(opts.read_timeout))
+        response_timeout: Timeout.of(nanos(opts.response_timeout))
+        idle_timeout: Timeout.of(nanos(opts.idle_timeout))
         keepalive: nanos(opts.keepalive)
         max_conns: nanos(opts.max_conns)
         connect_ports: split_csv(opts.connect_ports)

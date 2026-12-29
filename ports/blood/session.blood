@@ -10,14 +10,23 @@ const LAST_HEAD: u64 = 4096
 /// kernel does not reset it and destroy the last reply.
 const LINGER: u64 = 5_000_000_000
 
+/// How long something may take. Zero sets no limit.
+@repr(transparent) @derive(Copy, Eq)
+pub struct Timeout { priv ns: u64 = 0 }
+
+pub fn Timeout.of(ns: u64) -> Timeout { Timeout { ns } }
+
+/// When the time is over that began at `start`, or `NEVER`.
+fn Timeout.after(t: Timeout, start: u64) -> u64 { if t.ns == 0 { NEVER } else { start + t.ns } }
+
 pub struct Config {
     pub upstream: str
     pub pseudonym: str
-    pub tunnel_setup_timeout: u64 = 0
-    pub dial_timeout: u64 = 0
-    pub read_timeout: u64 = 0
-    pub response_timeout: u64 = 0
-    pub idle_timeout: u64 = 0
+    pub tunnel_setup_timeout: Timeout = Timeout {}
+    pub dial_timeout: Timeout = Timeout {}
+    pub read_timeout: Timeout = Timeout {}
+    pub response_timeout: Timeout = Timeout {}
+    pub idle_timeout: Timeout = Timeout {}
     pub keepalive: u64 = 0
     pub max_conns: u64 = 0
     pub connect_ports: Vec<str>
@@ -383,7 +392,7 @@ fn Session.stop_upload(mut s: Session) {
 fn Session.hang_up_at(s: Session, cfg: Config) -> u64 {
     if !(s.phase is .Exchange) || !s.work[0].upload.stopped || !s.answered || s.server.finish || s.server.write_failed || !s.awaits_server() { return NEVER }
     if s.work[0].download.framing is .UntilClose { return NEVER }
-    s.mark + (if cfg.response_timeout > 0 { std.num.min(cfg.response_timeout / 2, LINGER) } else { LINGER })
+    s.mark + std.num.min(cfg.response_timeout.after(0) / 2, LINGER)
 }
 
 pub fn Session.hang_up(mut s: Session, cfg: Config, now: u64) -> bool {
@@ -466,19 +475,18 @@ pub fn Session.is_late(s: Session) -> bool needs { std.sys.Clock } {
 }
 
 pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
-    let limit = match s.phase {
-        .Head => if s.client.waiting() > 0 { 0 } else { cfg.read_timeout },
-        .Token | .Dial => 0,
-        .Exchange => if s.awaits_server() { cfg.response_timeout } else { 0 },
-        .Tunnel => cfg.idle_timeout,
-        .Closing => if s.work.is_empty() || s.connect_head || s.above || s.work[0].upload.stopped || (s.answered && !s.work[0].upload.done) { LINGER } else { SECOND },
-        .Queue => 3 * SECOND,
+    let due = match s.phase {
+        .Head => if s.client.waiting() > 0 { NEVER } else { cfg.read_timeout.after(s.mark) },
+        .Token | .Dial => NEVER,
+        .Exchange => if s.awaits_server() { cfg.response_timeout.after(s.mark) } else { NEVER },
+        .Tunnel => cfg.idle_timeout.after(s.quiet_since()),
+        .Closing => s.mark + (if s.work.is_empty() || s.connect_head || s.above || s.work[0].upload.stopped || (s.answered && !s.work[0].upload.done) { LINGER } else { SECOND }),
+        .Queue => s.mark + 3 * SECOND,
         .Cut => return .Some(std.num.min(s.mark + LINGER, s.check_at)),
     }
-    let due = s.setup
+    due = std.num.min(due, s.setup)
     if s.phase is .Exchange && s.client.stuck_since != NEVER { due = std.num.min(due, s.client.stuck_since + LINGER) }
     if s.phase is .Exchange { due = std.num.min(due, s.hang_up_at(cfg)) }
-    if limit > 0 { due = std.num.min(due, (if s.phase is .Tunnel { s.quiet_since() } else { s.mark }) + limit) }
     if due == NEVER { .None } else { .Some(due) }
 }
 
@@ -708,7 +716,7 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
     let host = r.target.host.clone()
     if connect {
         s.target = host.clone()
-        if cfg.tunnel_setup_timeout > 0 { s.setup = now + cfg.tunnel_setup_timeout }
+        s.setup = cfg.tunnel_setup_timeout.after(now)
     }
     let bypass = cfg.noproxy.matched(host)
     if bypass is .Some(pattern) {

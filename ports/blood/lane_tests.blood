@@ -455,7 +455,7 @@ test "an agreement that comes after the setup limit does not open the tunnel" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for late in [false, true] {
             let r = new_rig()?
-            r.hub.config.tunnel_setup_timeout = SECOND
+            r.hub.config.tunnel_setup_timeout = Timeout.of(SECOND)
             r.go_back(.Head)
             say(mut r.client, "CONNECT peer.example:443 HTTP/1.1\r\nHost: peer.example:443\r\n\r\n")
             r.go_on()
@@ -492,7 +492,7 @@ test "a setup with an earlier limit that arrives while the loop sleeps ends at i
         r.l.slots[0].session.retire_server()
         r.l.close_retired(0)
         r.go_back(.Head)
-        r.hub.config.tunnel_setup_timeout = 10 * SECOND
+        r.hub.config.tunnel_setup_timeout = Timeout.of(10 * SECOND)
         say(mut r.client, ask)
         r.go_on()
         let first_far = r.meet_server(0)
@@ -500,7 +500,7 @@ test "a setup with an earlier limit that arrives while the loop sleeps ends at i
         r.l.fire_timers(r.hub, 300 * MS)
         assert r.l.next_timeout(300 * MS) == .Some(10 * SECOND - 300 * MS)
 
-        r.hub.config.tunnel_setup_timeout = SECOND
+        r.hub.config.tunnel_setup_timeout = Timeout.of(SECOND)
         let (near, side) = socket_pair()
         let second = wire_on(near)
         let _ = r.hub.active.fetch_add(1, .SeqCst)
@@ -543,7 +543,7 @@ test "a cut that comes between the look at the clock and the wait ends the tunne
 test "a token that comes after the setup limit starts no dial" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
-        r.hub.config.tunnel_setup_timeout = SECOND
+        r.hub.config.tunnel_setup_timeout = Timeout.of(SECOND)
         r.go_back(.Head)
         say(mut r.client, "CONNECT peer.example:443 HTTP/1.1\r\nHost: peer.example:443\r\n\r\n")
         r.go_on()
@@ -832,7 +832,7 @@ test "a body goes out before the answer to the next request" {
 test "a server that stops in the middle of a body runs into the timeout while the client reads nothing" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
-        r.hub.config.response_timeout = 100 * MS
+        r.hub.config.response_timeout = Timeout.of(100 * MS)
         let far = r.without_tls()
         r.go_back(.Head)
         say(mut r.client, GET_ONE)
@@ -952,7 +952,7 @@ test "a server that refuses an upload sees its end once its answer pauses" {
         for secure in [false, true] {
             for (limit, pause) in [(0u64, 5 * SECOND), (300 * SECOND, 5 * SECOND), (2 * SECOND, SECOND)] {
                 let r = new_rig()?
-                r.hub.config.response_timeout = limit
+                r.hub.config.response_timeout = Timeout.of(limit)
                 let far = if secure { std.mem.replace(mut r.peer, Wire.new()) } else { r.without_tls() }
                 r.go_back(.Head)
                 say(mut r.client, "POST http://peer.example/ HTTP/1.1\r\nHost: peer.example\r\nContent-Length: 1000000\r\n\r\nstart")
@@ -982,7 +982,7 @@ test "a server that refuses an upload sees its end once its answer pauses" {
 test "an answer that only the end of the connection ends gets no early end of the upload" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
-        r.hub.config.response_timeout = 60 * SECOND
+        r.hub.config.response_timeout = Timeout.of(60 * SECOND)
         let far = r.without_tls()
         r.go_back(.Head)
         say(mut r.client, "POST http://peer.example/ HTTP/1.1\r\nHost: peer.example\r\nContent-Length: 1000000\r\n\r\nstart")
@@ -1572,7 +1572,7 @@ test "what a round took up before the setup limit counts for nothing after it" {
         for what in ["token", "names", "answer"] {
             std.sys.Clock.Test.reset()
             let r = new_rig()?
-            r.hub.config.tunnel_setup_timeout = SECOND
+            r.hub.config.tunnel_setup_timeout = Timeout.of(SECOND)
             r.go_back(.Head)
             say(mut r.client, "CONNECT peer.example:443 HTTP/1.1\r\nHost: peer.example:443\r\n\r\n")
             r.go_on()
@@ -1819,7 +1819,7 @@ test "the response clock waits for a request that the kernel still sends" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let (server, far) = tcp_pair()?
         let r = new_rig()?
-        r.hub.config.response_timeout = SECOND
+        r.hub.config.response_timeout = Timeout.of(SECOND)
         r.asks_over(server)
         std.sys.Clock.Test.advance(std.time.Duration { ns: SECOND.to_i64() })
         r.l.fire_timers(r.hub, SECOND)
