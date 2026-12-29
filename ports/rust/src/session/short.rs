@@ -42,7 +42,7 @@ pub(super) struct Habit {
 
 enum Asked {
     Sent(Vec<u8>),
-    Other,
+    Other(Option<Instant>),
     End,
 }
 
@@ -64,15 +64,16 @@ impl Session<'_, '_> {
         }
     }
 
-    pub(super) async fn short_way(&mut self) -> Option<Next> {
+    /// Leaves a request that does not fit to the general way, with the end of its time if that runs.
+    pub(super) async fn short_way(&mut self) -> Result<Option<Instant>, Next> {
         loop {
             if self.habit.pattern.is_none() || !self.buf.is_empty() {
-                return None;
+                return Ok(None);
             }
-            let rest = match self.ask().await? {
+            let rest = match self.ask().await {
                 Asked::Sent(rest) => rest,
-                Asked::Other => return None,
-                Asked::End => return Some(Next::Drop),
+                Asked::Other(deadline) => return Ok(deadline),
+                Asked::End => return Err(Next::Drop),
             };
             self.habit.unused_patterns = 0;
             let outcome = if rest.is_empty() {
@@ -83,11 +84,11 @@ impl Session<'_, '_> {
             let failure = match outcome {
                 Answered::Passed(rest) => {
                     if !rest.is_empty() && self.client.write_all(&rest).await.is_err() {
-                        return Some(Next::Drop);
+                        return Err(Next::Drop);
                     }
                     continue;
                 }
-                Answered::ClientGone => return Some(Next::Drop),
+                Answered::ClientGone => return Err(Next::Drop),
                 Answered::Other => None,
                 Answered::Failed(error, cause) => Some(Failure::Reusable(error, cause.to_string())),
             };
@@ -95,19 +96,20 @@ impl Session<'_, '_> {
                 Next::Continue => continue,
                 Next::ClientOnly => {
                     self.keep_on_error = false;
-                    None
+                    Ok(None)
                 }
-                end => Some(end),
+                end => Err(end),
             };
         }
     }
 
-    async fn ask(&mut self) -> Option<Asked> {
-        let conn = self.upstream.as_mut()?;
+    async fn ask(&mut self) -> Asked {
         let Habit { pattern, parts, .. } = &mut self.habit;
-        let pattern = pattern.as_mut()?;
+        let (Some(conn), Some(pattern)) = (&mut self.upstream, pattern) else {
+            return Asked::Other(None);
+        };
         if !matches!(conn.stream, Stream::Plain(_)) || !conn.buf.is_empty() {
-            return None;
+            return Asked::Other(None);
         }
         let limit = self.config.read_timeout;
         let mut deadline = None;
@@ -129,7 +131,7 @@ impl Session<'_, '_> {
                     return Poll::Ready(Asked::Sent(space.out[sent..].to_vec()));
                 }
                 self.buf.extend_from_slice(request);
-                Poll::Ready(Asked::Other)
+                Poll::Ready(Asked::Other(deadline))
             });
             if asked.is_ready() {
                 return asked;
@@ -145,12 +147,10 @@ impl Session<'_, '_> {
             Poll::Ready(Asked::End)
         })
         .await;
-        match asked {
-            Asked::Other => self.request_deadline = deadline,
-            Asked::Sent(_) => self.direct = None,
-            Asked::End => {}
+        if let Asked::Sent(_) = asked {
+            self.direct = None;
         }
-        Some(asked)
+        asked
     }
 
     async fn pass_answer(&mut self) -> Answered {
@@ -329,7 +329,6 @@ mod tests {
             connect: false,
             unread: false,
             habit: Habit::default(),
-            request_deadline: None,
         };
 
         let long = "x".repeat(8000);

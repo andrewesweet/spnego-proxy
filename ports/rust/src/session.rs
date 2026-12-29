@@ -148,7 +148,6 @@ struct Session<'a, 's> {
     connect: bool,
     unread: bool,
     habit: Habit,
-    request_deadline: Option<Instant>,
 }
 
 pub struct Tunnel {
@@ -199,7 +198,6 @@ async fn converse(
         connect: false,
         unread: false,
         habit: Habit::default(),
-        request_deadline: None,
     };
     let end = if config.allow_list.allows(client_addr.ip()) {
         session.run().await
@@ -216,10 +214,11 @@ impl Session<'_, '_> {
             self.keep_on_error = false;
             self.bypass = false;
             self.connect = false;
-            if let Some(end) = self.short_way().await {
-                return end;
-            }
-            let (head, framing) = match self.next_request().await {
+            let deadline = match self.short_way().await {
+                Ok(deadline) => deadline,
+                Err(end) => return end,
+            };
+            let (head, framing) = match self.next_request(deadline).await {
                 Ok(request) => request,
                 Err(end) => return end,
             };
@@ -275,9 +274,12 @@ impl Session<'_, '_> {
         None
     }
 
-    async fn next_request(&mut self) -> Result<(RequestHead, Framing), Next> {
+    async fn next_request(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<(RequestHead, Framing), Next> {
         let mut source = Source::new(&mut self.client, &mut self.buf);
-        let limit = match self.request_deadline.take() {
+        let limit = match deadline {
             Some(end) => Some(end.saturating_duration_since(Instant::now())),
             None => self.config.read_timeout,
         };
