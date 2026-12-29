@@ -5,7 +5,6 @@ pub const MOST_HELD: u64 = 524_288
 pub const MOST_TUNNELLED: u64 = 1_048_576
 const FIRST_ROOM: u64 = 65_536
 const TENTH: u64 = 100_000_000
-const LAST_HEAD: u64 = 4096
 /// How long a closing connection waits for the client to finish, so that the
 /// kernel does not reset it and destroy the last reply.
 const LINGER: u64 = 5_000_000_000
@@ -142,7 +141,14 @@ pub struct Work {
     pub bound: str = ""
     pub parked: Vec<Wire>
     request: Option<Box<Request>> = .None
-    last: Option<Head> = .None
+    pattern: Option<Box<HeadPattern>> = .None
+    /// The length of the head that fitted the pattern and waits for the look at the server.
+    fitted: u64 = 0
+    changes: Vec<u64> = []
+    path_changes: bool = false
+    patience: u8 = MOST_MISSES
+    seen: Option<Box<LastAnswer>> = .None
+    answer_patience: u8 = MOST_MISSES
     date: DateText = DateText {}
     token: str = ""
     response: Option<Box<Head>> = .None
@@ -160,6 +166,37 @@ pub struct Work {
     unsent: u32 = 0
     look: Look = Look {}
     dialing: Vec<Dialing>
+}
+
+/// The last answer that a client may see again with other values.
+struct LastAnswer { head: Head, pattern: HeadPattern, changes: Vec<u64>, framing: Framing, to_head: bool, date_from_end: u64 }
+
+/// Notes what differs between two requests in a row. The old pattern no longer counts.
+fn Work.compare(mut w: Work, new: Request) {
+    w.pattern = .None
+    if w.patience == 0 || w.request is .None { return }
+    w.patience -= 1
+    if w.request is .Some(kept) {
+        let old = kept.view()
+        w.changes = changing(old.head, new.head, w.changes)
+        w.path_changes = w.path_changes || old.head.bytes(old.target.path) != new.head.bytes(new.target.path)
+    }
+}
+
+fn Work.learn(mut w: Work, r: Request, path_end: u64, went: [u8]) {
+    if w.served == 0 || w.patience == 0 { return }
+    let path: Option<Path> = if w.path_changes { .Some(Path { came: r.target.path, sent: path_end - r.target.path.len.to_u64() }) } else { .None }
+    if HeadPattern.of(r.head, path, w.changes, went) is .Some(p) { w.pattern = .Some(Box.new(p)) }
+}
+
+fn Work.learn_answer(mut w: Work, move head: Head, framing: Framing, to_head: bool, date: u64, went: [u8]) {
+    if w.served == 0 || w.answer_patience == 0 { return }
+    w.answer_patience -= 1
+    let changes: Vec<u64> = if w.seen is .Some(old) { changing(old.view().head, head, old.view().changes) } else { [] }
+    w.seen = .None
+    if HeadPattern.of(head, .None, changes, went) is .Some(pattern) {
+        w.seen = .Some(Box.new(LastAnswer { head, pattern, changes, framing, to_head, date_from_end: if date == 0 { 0 } else { went.len - date } }))
+    }
 }
 
 fn Work.new(client_ip: str) -> Work {
@@ -549,11 +586,8 @@ pub fn Session.refuse(mut s: Session, reply: Reply, now: u64) {
 fn Session.next_request(mut s: Session, now: u64) {
     s.setup = NEVER
     s.retrying = false
-    s.work[0].last = .None
-    if std.mem.take(mut s.work[0].request) is .Some(kept) {
-        let r = kept.take()
-        if r.head.raw.len() <= LAST_HEAD { s.work[0].last = .Some(r.head) }
-    }
+    // The request stays for a comparison with the next one.
+    if s.work[0].request is .Some(r) && r.view().head.raw.len() > LAST_HEAD { s.work[0].request = .None }
     s.work[0].response = .None
     s.keep = false
     s.answered = false
@@ -601,6 +635,7 @@ fn Session.on_head(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Tur
         return .Again
     }
     if s.client.piped > 0 { return .Wait }
+    if s.fits() { return .Ask(.Probe) }
     let blank = leading_blank(s.client.rx.view_of())
     if blank > 0 {
         s.client.rx.consume(blank)
@@ -621,20 +656,49 @@ fn Session.on_head(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Tur
         s.begin_closing(now)
         return .Again
     }
-    let read = try read_request(s.client.rx.view_range(0, end), std.mem.take(mut s.work[0].last))
+    let read = try read_request(s.client.rx.view_range(0, end))
     s.client.rx.consume(end)
     s.work[0].scanned = 0
     match move read {
-        .Ok(r) => s.route(move r, cfg, now),
+        .Ok(r) => {
+            s.work[0].compare(r)
+            s.route(move r, cfg, now)
+        },
         .Err(e) => s.bad_request(e.why, now),
     }
 }
 
 struct Unreadable { why: str }
 
-fn read_request(bytes: [u8], move last: Option<Head>) -> Request fails { Unreadable } {
+/// Whether the next request is like the last one. If so, what goes on waits in `server.tx`.
+fn Session.fits(mut s: Session) -> bool {
+    if !s.server.is_open() { return false }
+    let fitted = match s.work[0].pattern {
+        .Some(p) => p.view().fit(s.client.rx.view_of(), mut s.server.tx),
+        .None => 0,
+    }
+    s.work[0].fitted = fitted
+    fitted > 0
+}
+
+/// The request that fitted the pattern is on its way. Only values that no rule asks for differ from the last one.
+fn Session.repeat_exchange(mut s: Session, now: u64) {
+    if s.work[0].request is .Some(kept) {
+        s.to_head = kept.view().head.method_is("HEAD")
+        s.work[0].upload = Body.new(kept.view().framing, true)
+    }
+    s.work[0].patience = MOST_MISSES
+    s.keep = true
+    s.answered = false
+    s.invited = false
+    s.work[0].scanned = 0
+    s.phase = .Exchange
+    s.mark = now
+}
+
+fn read_request(bytes: [u8]) -> Request fails { Unreadable } {
     if bytes.len > MAX_REQUEST { fail Unreadable { why: "request head too large" } }
-    let head = Head.request_after(bytes, last) catch {
+    let head = Head.request(bytes) catch {
         HeadError.Malformed => fail Unreadable { why: "malformed HTTP request" },
         HeadError.BadField => fail Unreadable { why: "malformed header field" },
     }
@@ -732,6 +796,15 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
 }
 
 pub fn Session.reuse(mut s: Session, idle: bool, cfg: Config, now: u64) -> Need needs { Log, std.sys.Random } {
+    let fitted = std.mem.replace(mut s.work[0].fitted, 0)
+    if fitted > 0 {
+        if idle {
+            s.client.rx.consume(fitted)
+            s.joined = false
+            s.repeat_exchange(now)
+        } else { s.retire_server() }
+        return .Nothing
+    }
     if idle {
         s.joined = false
         s.begin_exchange(cfg, now)
@@ -877,7 +950,12 @@ fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, st
             attr("upstream_addr", if s.direct { s.work[0].bound } else { cfg.upstream })
         ])
     }
-    r.sent_token = write_request(r.head, r.target, how, mut s.server.tx)
+    let start = s.server.tx.len()
+    let written = write_request(mut r.head, r.target, how, mut s.server.tx)
+    r.sent_token = written.token
+    if s.keep && !written.token && how.forwarding.forwarded_id.is_empty() && !Log.enabled(.Debug) {
+        s.work[0].learn(r, written.path_end, s.server.tx.view_range(start, s.server.tx.len()))
+    }
     kept.set(r)
     s.work[0].request = .Some(kept)
     s.work[0].response = .None
@@ -909,6 +987,7 @@ fn Session.on_exchange(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
 }
 
 fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Turn needs { Log, std.sys.Clock } {
+    if s.answers_as_before(stopping) { return .Again }
     let end = match head_end(s.server.rx.view_of(), s.work[0].scanned) {
         .Some(n) => {
             if n > MAX_HEAD { return s.bad_response(.UnparseableResponse, "response head too large", cfg, now) }
@@ -981,12 +1060,42 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
         received: if head.has(DATE) && !head.has(CONNECTION) { "" } else { s.work[0].date.at(std.sys.Clock.wall()) }
     }
     s.work[0].final_start = s.client.passed + s.client.waiting()
-    write_response(head, how, mut s.client.tx)
+    let start = s.client.tx.len()
+    let date = write_response(mut head, how, mut s.client.tx)
     s.work[0].download = Body.new(framing, minor == 1)
-    if framing is .Chunked { s.work[0].response = .Some(Box.new(head)) }
+    if framing is .Chunked { s.work[0].response = .Some(Box.new(head)) } else if s.keep && head.status != 407 {
+        s.work[0].learn_answer(head, framing, s.to_head, date, s.client.tx.view_range(start, s.client.tx.len()))
+    }
     s.setup = NEVER
     s.answered = true
     .Again
+}
+
+/// Whether the answer is like the last one, and then writes it. The connection stays open, so
+/// nothing may be there that would end it.
+fn Session.answers_as_before(mut s: Session, stopping: bool) -> bool needs { std.sys.Clock } {
+    if !s.keep || stopping || s.server.write_failed || !s.work[0].upload.done || s.server.waiting() > 0 { return false }
+    let before = s.client.passed + s.client.waiting()
+    let (fitted, framing, from_end) = match s.work[0].seen {
+        .Some(seen) => {
+            if seen.view().to_head != s.to_head { return false }
+            (seen.view().pattern.fit(s.server.rx.view_of(), mut s.client.tx), seen.view().framing, seen.view().date_from_end)
+        },
+        .None => return false,
+    }
+    if fitted == 0 { return false }
+    if from_end > 0 {
+        s.work[0].date.turn_to(std.sys.Clock.wall())
+        s.client.tx.copy_from_str(s.client.tx.len() - from_end, s.work[0].date.text, 0, s.work[0].date.text.len())
+    }
+    s.work[0].answer_patience = MOST_MISSES
+    s.work[0].final_start = before
+    s.server.rx.consume(fitted)
+    s.work[0].scanned = 0
+    s.work[0].download = Body.new(framing, true)
+    s.setup = NEVER
+    s.answered = true
+    true
 }
 
 fn Session.bad_response(mut s: Session, reply: Reply, why: str, cfg: Config, now: u64) -> Turn needs { Log } {

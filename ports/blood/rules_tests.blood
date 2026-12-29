@@ -28,14 +28,14 @@ priv fn rt_written_request(raw: str, how: Onward) -> str fails { HeadError, std.
     let h = rt_request(raw)?
     let t = Target.of(h)?
     let out = std.bytes.Bytes.new()
-    let _ = write_request(h, t, how, mut out)
+    let _ = write_request(mut h, t, how, mut out)
     out.to_str()?
 }
 
 priv fn rt_written_response(raw: str, how: Homeward) -> str fails { HeadError, std.Malformed } {
     let h = rt_response(raw)?
     let out = std.bytes.Bytes.new()
-    write_response(h, how, mut out)
+    let _ = write_response(mut h, how, mut out)
     out.to_str()?
 }
 
@@ -691,7 +691,7 @@ priv fn rt_means_the_same(raw: [u8]) -> bool {
     how.framing = framing
     how.token = "dG9rZW4="
     let out = std.bytes.Bytes.new()
-    if !write_request(h, target, how, mut out) { return false }
+    if !write_request(mut h, target, how, mut out).token { return false }
     let again = Head.request(out.view_of()) catch { HeadError.Malformed | HeadError.BadField => return false }
     let ends = head_end(out.view_of(), 0) is .Some(n) && n == out.len()
     let framed = again.request_framing() catch { FramingError.BadCoding | FramingError.BadLength => return false }
