@@ -1564,10 +1564,8 @@ through it end with an error or a ticket. With `--asan` the tests count leaks as
 small leaks belong to the library: the key of a password whose answer does not open, and 24
 bytes for an encryption type that it does not know.
 
-26 faults put into the code one by one: 25 fail a test. The one that lives skips the look at
-`SO_ERROR` after a slow connect. The exchange then fails at once and the next server gets its
-turn, but not the next address of the same name. A refusal on loopback comes too fast to test
-it. No test covers the reply after its deadline either.
+26 faults put into the code one by one: 25 failed a test. The one that lived skips the look at
+`SO_ERROR` after a slow connect. The next section has the test for it.
 
 **The price.** A request with a token takes 34,650 to 34,820 instructions in the release
 build, against 34,430 to 34,510 with the C code, about 1 % more. Callgrind counted 2,000
@@ -1575,3 +1573,48 @@ requests of one client, twice for each program.
 
 `tools/profile.sh` now tries a scenario again that left no counts. The tunnels of S4 end
 together with the scenario, and the lab could kill the proxy before it had written them.
+
+## 29 December: what may come from outside
+
+The KDC error code that stopped the process asked for a second look at the whole program. A
+failed check in Blood ends the process and with it all tunnels, so no value from outside may
+reach one. This is the list. "Before" means a check that refuses the value.
+
+| From | Value | How it is bounded |
+| --- | --- | --- |
+| Client | request head | 1 MiB, else 431 or 414; places in it are `u32` |
+| Client | port, `Max-Forwards`, `Content-Length` | `decimal` stops before it passes 63 bits; a port is at most 65535 |
+| Client | target, `Host`, addresses in them | only printable ASCII goes on; a slice starts and ends at a byte that was found before |
+| Client | names and values that are not UTF-8 | become text for the log only, with replacement characters |
+| Client, upstream | chunk size | 16 hexadecimal digits, which is just what `u64` holds |
+| Client, upstream | chunk extension, trailers | 16 KiB, 64 KiB |
+| Client, upstream | bytes of a body | each step takes the smaller of what came and what is left |
+| Client, upstream | bytes that wait | 512 KiB, in a tunnel 1 MiB; what still fits is counted after the look for room |
+| Upstream | response head | 1 MiB; the status is three digits and at least 100 |
+| Upstream | folded lines, empty values | the places come from the parser, never from the message |
+| Upstream | TLS errors, alerts, versions | compared and never used as an index; an unknown one is a general TLS error |
+| KDC | length of a reply | 1 byte to 16 MiB before anything is read; memory grows with what comes |
+| KDC | error code | a code from 128 on counts as a general error |
+| KDC | times of a ticket | `u32` seconds in an `i64` of nanoseconds, with room for the renewal time |
+| KDC | keys, ticket, names in it | the library reads them; `learn` takes a request only if it can write the same bytes, else the library makes each token |
+| KDC | realm of a referral | must be UTF-8 without a zero byte, and with `_kerberos._tcp.` at most 254 bytes |
+| DNS | SRV answer | 65,535 bytes; `skip` looks at the end before each step, pointers may not form a ring |
+| DNS | weights | at most 3,640 records of 65,535 fit in a message, so the sum fits in `u32` |
+| DNS | addresses | only what `sockaddr_decode` takes; an empty list is a failed lookup |
+| Kernel | results of `read`, `splice`, `ioctl` | an error leaves before the number is used |
+
+The other subtractions are between times of one loop, whose clock never goes back, or stand
+behind a comparison. Durations of the command line end at 63 bits, so a sum with the present
+time fits in 64.
+
+**No new fault came out of it.** New tests hold it in place:
+
+- A session gets any bytes from both sides and ends, failed writes, long pauses, refused
+  tokens and refused dials in any order, 20,000 times. The pieces are requests, answers and
+  chunks at the edges of what is allowed, cut or with changed bytes.
+- A reply of a KDC with an impossible length, or cut short, is no answer.
+- Each time that a KDC can give a ticket has a time to renew it.
+
+**Two gaps of the last section are closed.** A connect that is refused late leaves the next
+address its turn, and a reply that is whole only after its deadline does not count. For the
+second one the test has a clock that jumps to the deadline once the last byte is read.

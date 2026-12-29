@@ -16,3 +16,101 @@ test "an entry that names no server is refused" {
     }
     assert kdc_address("a".repeat(MOST_HOST)) is .Some(_)
 }
+
+layer Directory.Listed(list: Vec<std.sys.SocketAddr>): Directory {
+    fn addresses(host: str, port: str, until: u64) -> Vec<std.sys.SocketAddr> { list.clone() }
+    fn services(owner: str, until: u64) -> std.bytes.Bytes { std.bytes.Bytes.new() }
+    fn draw(most: u32) -> u32 { 0 }
+}
+
+fn open_door() -> (i32, std.sys.SocketAddr) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = try std.sys.Net.local_port(listener)
+    let fd = std.os.into_raw(move listener)
+    (fd, std.sys.SocketAddr.localhost(port?))
+}
+
+test "a connect that is refused late leaves the next address its turn" {
+    provide { std.sys.Net.Live, Sockets, std.sys.Clock.Live } {
+        let (door, good) = open_door()?
+        let (closed, nobody) = open_door()?
+        close_raw(closed)
+        let until = std.sys.Clock.now() + 5 * SECOND
+
+        let (address, len) = std.os.sockaddr_encode(nobody)
+        let fd = Sockets.socket(AF_INET, SOCKET_KIND, IPPROTO_TCP)?
+        assert (try Sockets.connect(fd, address, len)) is .Err(e) && e.code == EINPROGRESS
+        assert ready(fd, POLLOUT, until) && !no_error(fd)
+        close_raw(fd)
+
+        provide { Directory.Listed([nobody, nobody]) } { assert contact("kdc.test", until) is .None }
+        provide { Directory.Listed([nobody, good]) } {
+            let found = contact("kdc.test", until)
+            assert found is .Some(_)
+            if found is .Some(fd) {
+                assert peer_of(fd) == good
+                close_raw(fd)
+            }
+        }
+        close_raw(door)
+    }
+}
+
+/// The time is over as soon as everything that came from the KDC is read, but never before.
+layer std.sys.Clock.EndsWithReply(fd: i32, until: u64): std.sys.Clock needs { Sockets } {
+    fn now() -> u64 {
+        let one = std.bytes.Bytes.zeroed(1)
+        if (try Sockets.peek(fd, mut one.slice_mut(0, 1), PEEK_FLAGS)) is .Ok(1) { 0 } else { until }
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {}
+}
+
+fn framed_reply(size: u32, body: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(size)
+    b.resize(b.len() + body, 7)
+    b
+}
+
+test "a reply that is whole only after its deadline does not count" {
+    provide { Sockets, std.sys.Net.Live, TestC } {
+        for size in [1u64, 100, REPLY_PIECE, REPLY_PIECE + 1, 3 * REPLY_PIECE] {
+            for late in [false, true] {
+                let (near, far) = socket_pair()
+                let reply = framed_reply(size.to_u32(), size)
+                assert Sockets.send(far, reply.view_of(), MSG_NOSIGNAL)?.to_u64() == reply.len()
+                let sent = false
+                let request = std.bytes.Bytes.zeroed(10)
+                let result = if late {
+                    provide { std.sys.Clock.EndsWithReply(near, SECOND) } { try exchange(near, request, SECOND, mut sent) }
+                } else {
+                    provide { std.sys.Clock.Fixed } { try exchange(near, request, SECOND, mut sent) }
+                }
+                assert sent
+                if late { assert result is .Err(e) && e.code == KRB5_KDC_UNREACH } else { assert result is .Ok(b) && b.len() == size }
+                close_raw(near)
+                close_raw(far)
+            }
+        }
+    }
+}
+
+test "a reply with an impossible length or without its end is no answer" {
+    provide { Sockets, std.sys.Net.Live, TestC, std.sys.Clock.Fixed } {
+        let most = MOST_REPLY.to_u32()
+        for (size, body) in [(0u32, 0u64), (0u32, 9u64), (most + 1, 9u64), (std.u32.MAX, 9u64), (1u32 << 31, 9u64), (most, 9u64), (10u32, 9u64), (1u32, 0u64)] {
+            let (near, far) = socket_pair()
+            let _ = Sockets.send(far, framed_reply(size, body).view_of(), MSG_NOSIGNAL)?
+            let f = std.os.from_raw(far)
+            std.sys.Net.shutdown_write(f) ?? ()
+            let _ = std.os.into_raw(move f)
+            let sent = false
+            assert (try exchange(near, std.bytes.Bytes.zeroed(10), SECOND, mut sent)) is .Err(_)
+            assert sent
+            close_raw(near)
+            close_raw(far)
+        }
+    }
+}

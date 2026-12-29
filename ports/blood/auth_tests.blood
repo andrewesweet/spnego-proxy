@@ -913,3 +913,15 @@ test "a time in a row of forgotten seconds is never used again" {
         assert s.next((1000 + n.to_i64()) * MICROS) > (1000 + n.to_i64()) * MICROS + 10
     }
 }
+
+test "any times that a KDC can give a ticket have a time to renew it" {
+    let latest = std.u32.MAX.to_i64()
+    for start in [0i64, 1, latest - 1, latest] {
+        for end in [0i64, 1, latest - 1, latest] {
+            let t = numbered(1, end)
+            t.start = start
+            let at = refresh_time(t)
+            assert end < start || at <= end * SECOND.to_i64() && at >= start * SECOND.to_i64()
+        }
+    }
+}

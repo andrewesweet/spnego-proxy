@@ -1575,3 +1575,129 @@ test "a CONNECT that the server does not take is refused at once" {
         assert drain(mut s.client).starts_with("HTTP/1.1 502 ")
     }
 }
+
+const PIECES: [str; 24] = [
+    "GET http://a.example/1 HTTP/1.1\r\nHost: a.example\r\n\r\n", "HEAD / HTTP/1.0\r\n\r\n"
+    "POST /x HTTP/1.1\r\nHost: b.example\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n"
+    "PUT http://a.example/ HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\nTrailer: X\r\n\r\n"
+    "CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n", "TRACE http://u@a.example/ HTTP/1.1\r\nHost: a.example\r\nMax-Forwards: 0\r\n\r\n"
+    "POST / HTTP/1.1\r\nHost: b.example\r\nContent-Length: 9223372036854775807\r\n\r\n", "\r\n", "5\r\nhello\r\n", "0\r\n\r\n", "0\r\nX: 1\r\n\r\n"
+    "ffffffffffffffff\r\n", "10000000000000000\r\n", "hello", "HTTP/1.1 100 Continue\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X\r\n\r\n", "HTTP/1.0 999 \r\nX : a\r\n b\r\n\r\n", "HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n"
+    "HTTP/1.1 413 No\r\nContent-Length: 5\r\nConnection: close\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 9223372036854775807\r\n\r\n"
+    "HTTP/1.1 304 Not Modified\r\nContent-Length: 7, 7\r\n\r\n", "HTTP/1.1 200 OK\r\nX:\r\n \r\n\t\r\n\r\n", "HTTP/1.1 101 Switching Protocols\r\n\r\n"
+]
+
+/// Bytes from outside: often something that fits, sometimes cut, changed or just any bytes.
+fn anything(mut t: std.Tape) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..t.uint_span(1, 3) {
+        if t.pick(8) == 0 { out.push_bytes(t.bytes(20)) } else { out.push_str(PIECES[t.pick(PIECES.len())]) }
+    }
+    if t.pick(4) == 0 { out.truncate(t.uint_span(0, out.len())) }
+    if t.pick(6) == 0 && out.len() > 0 { out.set(t.pick(out.len()), t.pick(256).to_u8()) }
+    if t.pick(12) == 0 { out.resize(out.len() + t.uint_span(1, 3) * HIGH_WATER, 'x') }
+    out
+}
+
+/// A duration as the command line allows it, up to the longest.
+fn any_wait(mut t: std.Tape) -> u64 { [0u64, 1, 50 * MS, SECOND, std.i64.MAX.to_u64()][t.pick(5)] }
+
+fn take_some(mut w: Wire, mut t: std.Tape) -> bool {
+    let n = t.uint_span(0, w.waiting())
+    let plain = std.num.min(n, w.tx.len() - w.sent)
+    w.sent += plain
+    w.passed += n
+    w.piped -= std.num.min(w.piped, n - plain)
+    w.forget_sent()
+    let ends = w.finish && !w.fin && w.waiting() == 0
+    if ends { w.fin = true }
+    n > 0 || ends
+}
+
+/// Does what a loop does with each wish of the session. `false` means that the session has ended.
+fn met(mut s: Session, move first: Need, cfg: Config, mut t: std.Tape, now: u64) -> bool needs { Log, std.sys.Random } {
+    let need = first
+    loop {
+        need = match move need {
+            .Nothing => return true,
+            .Close { .. } => return false,
+            .Token | .Report => {
+                let result: Result<str, TokenError> = match t.pick(12) {
+                    0 => .Err(.Unavailable),
+                    1 => .Err(.Temporary("later")),
+                    2 => .Err(.BreakerOpen(3)),
+                    _ => .Ok("dG9rZW4="),
+                }
+                s.work[0].retry_at = now + any_wait(mut t)
+                s.token_ready(move result, cfg, now)
+            },
+            .Dial { .. } => {
+                if t.pick(6) == 0 { s.dial_failed(cfg, [Reply.DnsError, .ConnectionTimeout, .TlsAlert][t.pick(3)], "no way", now) } else {
+                    s.server.fd = 101
+                    s.server.serial = 2
+                    s.server.tls12 = t.pick(4) == 0
+                    s.server_ready(cfg, now)
+                }
+                Need.Nothing
+            },
+            .Probe => s.reuse(t.bool(), cfg, now),
+        }
+    }
+}
+
+/// One session in which both sides send any bytes and end, fail or stall at any time.
+fn survives(mut t: std.Tape) -> bool needs { Log, std.sys.Random, std.sys.Clock } {
+    let cfg = test_config(["", "b.example", "*"][t.pick(3)])
+    cfg.read_timeout = any_wait(mut t)
+    cfg.response_timeout = any_wait(mut t)
+    cfg.idle_timeout = any_wait(mut t)
+    cfg.tunnel_setup_timeout = any_wait(mut t)
+    cfg.forwarded = t.bool()
+    cfg.x_forwarded_for = t.bool()
+    let s = client_says("")
+    let now: u64 = 0
+    for _ in 0..t.uint_span(1, 40) {
+        let taken = Taken { server: false, client: false }
+        match t.pick(12) {
+            0 | 1 | 2 => if s.reads_client() { s.client.rx.push_bytes(anything(mut t).view_of()) },
+            3 | 4 | 5 => if s.server.is_open() && s.reads_server() { s.server.rx.push_bytes(anything(mut t).view_of()) },
+            6 => if t.pick(3) == 0 && s.reads_client() { s.client.eof = true },
+            7 => if t.pick(3) == 0 && s.server.is_open() && s.reads_server() { s.server.eof = true },
+            8 => { taken.client = take_some(mut s.client, mut t) },
+            9 => if s.server.is_open() { taken.server = take_some(mut s.server, mut t) },
+            10 => if s.server.is_open() && t.pick(4) == 0 {
+                if t.bool() { s.server.broken = true } else {
+                    s.server.give_up()
+                    s.server_write_failed()
+                }
+            } else if s.server.is_open() && s.reads_server() && s.server.rx.is_empty() && s.plain_down() > 0 {
+                let room = s.most_down() - s.client.waiting()
+                s.piped_down(t.uint_span(0, std.num.min(s.plain_down(), room)))
+            } else if s.reads_client() && s.client.rx.is_empty() && s.plain_up() > 0 {
+                let room = s.most_up() - s.server.waiting()
+                s.piped_up(t.uint_span(0, std.num.min(s.plain_up(), room)))
+            },
+            _ => {
+                now += [1u64, 60 * MS, 2 * SECOND, 400 * SECOND][t.pick(4)]
+                if s.deadline(cfg) is .Some(due) && due <= now && !s.hang_up(cfg, now) {
+                    if !met(mut s, s.expire(cfg, now), cfg, mut t, now) { return true }
+                }
+            },
+        }
+        s.touch(now)
+        s.wrote(taken, now)
+        if s.phase is .Cut { return true }
+        if !met(mut s, s.drive(cfg, t.pick(40) == 0, now), cfg, mut t, now) { return true }
+        s.retired.clear()
+        let _ = s.new_unsent()
+        if s.client.sent > s.client.tx.len() || s.server.sent > s.server.tx.len() { return false }
+    }
+    true
+}
+
+test "no bytes, ends or failures of either side stop the program" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(true) } {
+        verify.property(.{ seed: 6101, trials: 20_000, name: "session-never-traps" }, { mut t => survives(mut t) })
+    }
+}
