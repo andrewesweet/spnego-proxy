@@ -550,6 +550,11 @@ fn Lane.new(id: u64, move poller: std.sys.Poller) -> Lane {
     }
 }
 
+/// A new exchange waits for one round over all ready sockets at each step, and the listener is one
+/// of them. A loop with little to do still takes one client at a time, so that the other loops get
+/// their part of a burst.
+const READY_FOR_ONE_MORE: u64 = 64
+
 pub fn run_lane(hub: Hub, id: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let .Ok(poller) = hub.boxes[id].home.try_recv() else { return }
@@ -581,7 +586,9 @@ fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
     let now = std.sys.Clock.now()
     for ev in ready {
         match ev.token.raw {
-            LISTENER => l.accept(hub, now),
+            LISTENER => for _ in 0..1 + ready.len() / READY_FOR_ONE_MORE {
+                if !l.accept(hub, now) { break }
+            },
             WAKE => l.wake(hub, now),
             _ => l.on_event(hub, ev, now),
         }
@@ -780,20 +787,22 @@ fn Lane.is_waiting(l: Lane, slot: u64, serial: u64, phase: Phase) -> bool {
     l.slots[slot].live && l.slots[slot].session.phase == phase && l.slots[slot].session.work[0].pending == serial
 }
 
-fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
+/// Whether another client may wait.
+fn Lane.accept(mut l: Lane, hub: Hub, now: u64) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
-    if l.stopping || !l.accepting || hub.stopping.load(.SeqCst) { return }
+    if l.stopping || !l.accepting || hub.stopping.load(.SeqCst) { return false }
     let max = hub.config.max_conns
     let above = max > 0 && hub.active.load(.SeqCst) >= max
     if above && hub.extra.load(.SeqCst) >= 64 {
         l.watch_listener(hub, false)
         if hub.extra.load(.SeqCst) < 64 || hub.active.load(.SeqCst) < max { l.watch_listener(hub, true) }
-        return
+        return false
     }
     let took = hub.take_place()
-    if !took && !reserve(hub.extra, 64) { return }
+    if !took && !reserve(hub.extra, 64) { return false }
     let outcome = hub.backoff.with { mut b => b.accept(hub.listener, now) }
-    if !(outcome is .Client { .. }) {
+    let more = outcome is .Client { .. }
+    if !more {
         if took { l.give_back(hub) } else { hub.free_extra() }
     }
     match outcome {
@@ -805,6 +814,7 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
             l.pause_accepting(hub, now + delay)
         },
     }
+    more
 }
 
 fn Lane.pause_accepting(mut l: Lane, hub: Hub, until: u64) needs { std.sys.Poll, Log } {

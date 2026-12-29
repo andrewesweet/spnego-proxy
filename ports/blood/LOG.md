@@ -1347,3 +1347,34 @@ well. Facts that stood only in a comment:
   twice would pass for both.
 - `process_checks.py password` gives the last sixth of a ticket three seconds, because the
   KDC rounds lifetimes.
+
+## 29 December: new clients beside many busy tunnels
+
+`rule-promise-tunnel-16-busy` failed on the quiet laptop with one worker, five of five
+runs, in round four and in round five alike. Mostly 4 of 12 new CONNECTs got no answer
+within 5 s.
+
+**The step that waits is the accept.** The case keeps about 1,200 sockets ready. `epoll`
+gives them out in turn, 512 for each call, and the listener is one of them. So a loop sees
+its listener once in two or three turns, and it took one client each time. A trace on the
+VPS showed one accept in about 300 ms, up to 10 clients in the queue, and the last one
+accepted after 4.0 s. The head of the CONNECT, the end of the dial and the 200 of the
+upstream each wait for one more round. That is 1.1 s, the same for every client.
+
+**The repair:** a loop takes one more client for each 64 sockets that are ready in the
+turn. With few ready sockets it still takes one, so that other loops get their part of a
+burst. The review asked whether a busy loop now takes clients from an idle one. It can, if
+they come just before it reaches its listener. But each client wakes every loop, and an
+idle loop gets there first, because it has no turn to finish. In the trace of the new program seven clients came in at once and five a round
+later. All had their answer after about 1.4 s.
+
+**Clients see it outside the lab too.** 600 downloads ran through one loop on one core of
+the VPS, and 40 clients sent a CONNECT at the same time, five times. The figures come from
+a shared machine and show only the size of the effect:
+
+| Wait for the 200 | Before | After |
+| --- | --- | --- |
+| Middle client | 401 to 681 ms | 170 to 292 ms |
+| Last client | 882 to 989 ms | 263 to 345 ms |
+
+One new client alone gains nothing: it waits about four rounds in both programs.
