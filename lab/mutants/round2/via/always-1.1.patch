@@ -1,10 +1,15 @@
 --- a/internal/proxy/headers.go
 +++ b/internal/proxy/headers.go
-@@ -87 +87 @@
--	appendHeaderValue(header, headerVia, proto+" "+pseudonym)
-+	appendHeaderValue(header, headerVia, "1.1 "+pseudonym)
---- a/internal/proxy/fast_head.go
-+++ b/internal/proxy/fast_head.go
-@@ -96 +96 @@
--	dst = append(dst, "Via: HTTP/1.1 "...)
-+	dst = append(dst, "Via: 1.1 "...)
+@@ -61,1 +61,1 @@
+-	appendHeaderValue(header, headerVia, strings.TrimPrefix(proto, "HTTP/")+" "+pseudonym)
++	appendHeaderValue(header, headerVia, "1.1"+" "+pseudonym)
+--- a/internal/proxy/response.go
++++ b/internal/proxy/response.go
+@@ -168,1 +168,1 @@
+-		resp.Header.Add(headerVia, strings.TrimPrefix(resp.Proto, "HTTP/")+" "+pseudonym)
++		resp.Header.Add(headerVia, "1.1"+" "+pseudonym)
+--- a/internal/proxy/fast_relay.go
++++ b/internal/proxy/fast_relay.go
+@@ -36,1 +36,1 @@
+-	return !cfg.Forwarding.ForwardedEnabled && !cfg.Forwarding.XForwardedForEnabled &&
++	return false && !cfg.Forwarding.ForwardedEnabled && !cfg.Forwarding.XForwardedForEnabled &&

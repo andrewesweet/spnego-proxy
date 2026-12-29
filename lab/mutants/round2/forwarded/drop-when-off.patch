@@ -1,13 +1,12 @@
 --- a/internal/proxy/headers.go
 +++ b/internal/proxy/headers.go
-@@ -47,0 +48,4 @@
-+	if !fwdCfg.XForwardedForEnabled {
+@@ -37,1 +37,3 @@
+-	if !fwdCfg.ForwardedEnabled && !fwdCfg.XForwardedForEnabled {
++	if !fwdCfg.ForwardedEnabled && !fwdCfg.XForwardedForEnabled {
 +		req.Header.Del(headerXForwardedProto)
 +		req.Header.Del(headerXForwardedHost)
-+	}
---- a/internal/proxy/fast_head.go
-+++ b/internal/proxy/fast_head.go
-@@ -170,0 +171,3 @@
-+		if equalFold(name, "X-Forwarded-Proto") || equalFold(name, "X-Forwarded-Host") {
-+			continue
-+		}
+--- a/internal/proxy/fast_relay.go
++++ b/internal/proxy/fast_relay.go
+@@ -36,1 +36,1 @@
+-	return !cfg.Forwarding.ForwardedEnabled && !cfg.Forwarding.XForwardedForEnabled &&
++	return false && !cfg.Forwarding.ForwardedEnabled && !cfg.Forwarding.XForwardedForEnabled &&

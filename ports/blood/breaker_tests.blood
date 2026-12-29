@@ -37,6 +37,14 @@ test "the probe decides after the cooldown" {
     assert b.circuit is .Closed
 }
 
+test "one failed probe opens the circuit again, whatever the threshold is" {
+    let b = new_breaker(3)
+    for _ in 0..3 { b.record(false, 0) }
+    assert b.admit(COOLDOWN) && b.circuit is .HalfOpen
+    b.record(false, COOLDOWN)
+    assert b.circuit is .Open && !b.admit(2 * COOLDOWN - 1) && b.admit(2 * COOLDOWN)
+}
+
 @derive(Eq, Hash)
 struct World {
     b: Breaker

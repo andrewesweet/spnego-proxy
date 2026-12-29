@@ -1,0 +1,6 @@
+--- a/internal/proxy/head_reader.go
++++ b/internal/proxy/head_reader.go
+@@ -283,1 +283,2 @@
+-		return head, line, fmt.Errorf("%w: %w", errMalformedRequest, errBareRequestLF)
++		head = append(head[:len(head)-1], "\r\n"...)
++		line = head[start:]

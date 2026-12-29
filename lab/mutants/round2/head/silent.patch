@@ -1,0 +1,5 @@
+--- a/internal/proxy/forward.go
++++ b/internal/proxy/forward.go
+@@ -336,1 +336,1 @@
+-	case isTimeoutError(err), iter > 0:
++	case iter > 0:

@@ -50,6 +50,10 @@ on two cores came out at 1.788 [1.025, 2.225] over 12 blocks. So we ran no more 
 more, and that had hit the new program 12 times and the old one 7 times. We saw this pattern only in the data. So the two programs
 ran alone in 24 new blocks: 1.013 [0.976, 1.059].
 
+**Later we found the other program.** T3 Code, which runs our agents, fetched from Git every 30 to 31 seconds. That took about one second
+of CPU, and it hit 43 of the 48 blocks of S2. A run that was hit had 1.7 times the p99 of a clean one. The fetch is off during races now, and the
+lab repeats a hit run of S1, S2 or S6 by itself ([#454](https://github.com/andrewesweet/spnego-proxy/pull/454)).
+
 ## A fault that is older than this round
 
 With one worker and 600 busy tunnels, Blood mostly left 4 of 12 new CONNECTs without an answer for 5 seconds. Round four's program fails in the same

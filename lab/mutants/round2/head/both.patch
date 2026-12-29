@@ -1,0 +1,5 @@
+--- a/internal/proxy/head_reader.go
++++ b/internal/proxy/head_reader.go
+@@ -121,1 +121,1 @@
+-	if len(removed.contentLength) > 0 && len(removed.transferEncoding) > 0 {
++	if false {

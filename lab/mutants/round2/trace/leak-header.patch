@@ -1,13 +1,10 @@
 --- a/internal/proxy/headers.go
 +++ b/internal/proxy/headers.go
-@@ -258 +258,9 @@
--	head := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: message/http\r\nConnection: close\r\nContent-Length: %d\r\n\r\n", len(body))
-+	leak := ""
-+	for _, line := range strings.Split(string(raw), "\r\n") {
-+		name, value, ok := strings.Cut(line, ":")
-+		if ok && traceSensitiveName([]byte(name)) && strings.TrimSpace(value) != "" {
-+			leak = strings.TrimSpace(value)
-+			break
+@@ -160,1 +160,6 @@
+-		resp.Header.Set(headerContentType, "message/http")
++		resp.Header.Set(headerContentType, "message/http")
++		for name, values := range req.Header {
++			if traceFieldOmitted([]byte(name)) {
++				resp.Header.Set("X-Dropped", values[0])
++			}
 +		}
-+	}
-+	head := fmt.Sprintf("HTTP/1.1 200 OK\r\nX-Dropped: %s\r\nContent-Type: message/http\r\nConnection: close\r\nContent-Length: %d\r\n\r\n", leak, len(body))

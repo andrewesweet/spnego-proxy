@@ -405,23 +405,28 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 					if sc == "S7" {
 						rate = capacities["S7"][name]
 					}
-					row := r.runScenario(ctx, sc, byName[name], opts, mask, rate, block, pos)
-					row.Attempt = attempt
-					rerun = rerun || row.disturbed() && !opts.Unlocked
-					other = max(other, row.OtherCPUCores)
-					drops += row.CacheDrops
-					freed += row.ReclaimedPages
-					pressures += row.TCPPressures
-					rows = append(rows, row)
+					for _, row := range repeatHits(func() Row { return r.runScenario(ctx, sc, byName[name], opts, mask, rate, block, pos) }) {
+						row.Attempt = attempt
+						rerun = rerun || row.disturbed() && !opts.Unlocked
+						other = max(other, row.OtherCPUCores)
+						drops += row.CacheDrops
+						freed += row.ReclaimedPages
+						pressures += row.TCPPressures
+						rows = append(rows, row)
+					}
 				}
 				for _, row := range rows {
-					row.Discarded = rerun
+					hit := row.Discarded
+					row.Discarded = hit || rerun
 					status := "valid"
 					if !row.Valid {
 						status = "INVALID: " + row.InvalidReason
-						if !rerun {
+						if !row.Discarded {
 							invalid++
 						}
+					}
+					if hit {
+						status += fmt.Sprintf(" REPEATED, others used %.2f CPU s in the guest", row.OtherCPUSeconds)
 					}
 					if rerun {
 						status += fmt.Sprintf(" DISCARD block, other_cpu=%.2f cache_drops=%d reclaimed_pages=%d tcp_pressures=%d", other, drops, freed, pressures)
@@ -555,6 +560,7 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 
 func (row *Row) disturbance(before, after otherCPUSample) {
 	row.OtherCPUCores = otherCores(before, after)
+	row.OtherCPUSeconds = max(0, float64(after.ticks-before.ticks)/userHZ)
 	row.CacheDrops = after.drops - before.drops
 	row.ReclaimedPages = after.freed - before.freed
 	row.TCPPressures = after.tcp.pressures - before.tcp.pressures

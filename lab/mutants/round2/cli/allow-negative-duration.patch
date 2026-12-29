@@ -1,20 +1,8 @@
 --- a/cli.go
 +++ b/cli.go
-@@ -132,17 +131,0 @@
--	for _, d := range []struct {
--		name  string
--		value time.Duration
--	}{
--		{"dial-timeout", c.DialTimeout},
--		{"read-timeout", c.ReadTimeout},
--		{"drain-timeout", c.DrainTimeout},
--		{"keepalive", c.KeepAlive},
--		{"idle-timeout", c.IdleTimeout},
--		{"response-timeout", c.ResponseTimeout},
--		{"password-pause", c.PasswordPause},
--		{"tunnel-setup-timeout", c.TunnelSetupTimeout},
--	} {
+@@ -127,1 +127,1 @@
+-	if c.PasswordPause <= 0 {
++	if c.PasswordPause == 0 {
+@@ -145,1 +145,1 @@
 -		if d.value < 0 {
--			return fmt.Errorf("-%s must not be negative, got %v", d.name, d.value)
--		}
--	}
++		if false {

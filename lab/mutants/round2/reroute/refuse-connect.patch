@@ -1,0 +1,7 @@
+--- a/internal/proxy/direct.go
++++ b/internal/proxy/direct.go
+@@ -109,1 +109,3 @@
+-	if req.Method == http.MethodConnect {
++	if req.Method == http.MethodConnect {
++		writeHTTPError(s.conn, req, errHTTPRequestError)
++		return nil, false

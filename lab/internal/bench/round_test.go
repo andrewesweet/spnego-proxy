@@ -88,6 +88,10 @@ func TestRoundThresholds(t *testing.T) {
 		{"at loss", 12, true, .1, .90, .90, .90, .5, "no", "loss"},
 		{"too wide", 12, false, .25, 1, .95, 1.25, math.NaN(), "no", "12 more blocks"},
 		{"still too wide", 24, false, .25, 1, .95, 1.25, math.NaN(), "no", "not established"},
+		{"four languages", 16, true, .1, 1.05, 1.01, 1.09, .049, "yes", "yes"},
+		{"four languages, too wide", 16, false, .25, 1, .95, 1.25, math.NaN(), "no", "16 more blocks"},
+		{"four languages, still too wide", 32, false, .25, 1, .95, 1.25, math.NaN(), "no", "not established"},
+		{"in between", 20, true, .1, 1.1, 1.09, 1.11, .04, "exploratory", "exploratory"},
 		{"too few", 6, true, .1, 1.1, 1.09, 1.11, .04, "exploratory", "exploratory"},
 	} {
 		r := stats.Result{Blocks: tc.n, Margin: tc.margin, MedianRatio: tc.ratio, CILow: tc.lo, CIHigh: tc.hi, HolmP: tc.p}

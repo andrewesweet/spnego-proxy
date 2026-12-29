@@ -210,7 +210,7 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 			discardCount++
 		}
 	}
-	fmt.Fprintf(&b, "- Rows: %d valid (%d discarded for other-process CPU > 1.0 core or page cache emptied or reclaimed), %d INVALID out of %d\n", validCount, discardCount, len(rows)-validCount, len(rows))
+	fmt.Fprintf(&b, "- Rows: %d valid (%d discarded for other-process CPU > 1.0 core, page cache emptied or reclaimed, or a hit run that was repeated), %d INVALID out of %d\n", validCount, discardCount, len(rows)-validCount, len(rows))
 	if discardCount > 0 {
 		maxOther := 0.0
 		for _, r := range rows {
@@ -220,6 +220,7 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 		}
 		fmt.Fprintf(&b, "- Discarded rows observed up to %.2f cores from other processes and are excluded from medians and comparisons\n", maxOther)
 	}
+	renderRepeats(&b, opts, rows)
 	if len(rows) == 0 {
 		fmt.Fprintf(&b, "- No rows were recorded.\n")
 	}

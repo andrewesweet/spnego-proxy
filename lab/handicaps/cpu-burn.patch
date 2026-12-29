@@ -1,34 +1,34 @@
 --- a/internal/proxy/forward.go
 +++ b/internal/proxy/forward.go
-@@ -6,6 +6,7 @@
- 	"log/slog"
- 	"net"
- 	"net/http"
-+	"os"
- 	"strconv"
- 	"strings"
- 	"time"
-@@ -370,3 +371,5 @@
+@@ -301,1 +301,2 @@
+-		req, err = s.reqReader.readRequest()
++		req, err = s.reqReader.readRequest()
++		labBurn()
+--- a/internal/proxy/fast_relay.go
++++ b/internal/proxy/fast_relay.go
+@@ -82,1 +82,2 @@
+-	*buf = out
++	*buf = out
++	labBurn()
+--- /dev/null
++++ b/internal/proxy/lab_burn.go
+@@ -0,0 +1,19 @@
++package proxy
++
++import "os"
++
 +var reportHandicap = os.Getenv("LAB_CHECK_HANDICAP") == "1"
 +
- // readNextRequest reads the next request from the client connection under
- // the read timeout. It returns nil when no further request will arrive. A
- // malformed request gets a 400 on every iteration. A connection that fails or
-@@ -378,6 +381,17 @@
- func (s *ClientSession) readNextRequest(iter int, fast *fastRequest) *http.Request {
- 	req, err := s.readRequest(fast)
- 	if err == nil {
-+		burn := uint64(0x9e3779b97f4a7c15)
-+		for range HANDICAP_ROUNDS {
-+			burn = burn*6364136223846793005 + 1442695040888963407
-+			burn ^= burn >> 29
-+		}
-+		if reportHandicap {
-+			println("lab-burn", burn)
-+		}
-+		if burn == 0xdeadbeefdeadbeef {
-+			panic("handicap burn")
-+		}
- 		return req
- 	}
- 	switch {
++func labBurn() {
++	burn := uint64(0x9e3779b97f4a7c15)
++	for range HANDICAP_ROUNDS {
++		burn = burn*6364136223846793005 + 1442695040888963407
++		burn ^= burn >> 29
++	}
++	if reportHandicap {
++		println("lab-burn", burn)
++	}
++	if burn == 0xdeadbeefdeadbeef {
++		panic("handicap burn")
++	}
++}

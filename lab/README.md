@@ -1,4 +1,4 @@
-# Lab: judges the Go, Rust and Blood versions of spnego-proxy
+# Lab: judges the Go, Rust, Blood and Goose versions of spnego-proxy
 
 Design and reasons: `docs/plans/port-comparison/lab-design.md`.
 
@@ -122,7 +122,7 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   invalidates the row. Holding back is proved by blocked writes counted at the upstream. The
   headline is p99 of the fast clients; proxy peak memory is reported too.
 - Build rows use an empty build cache for the clean phase and the same warm cache for no-op and
-  one-line phases (Go GOCACHE, Cargo target dir, Blood BLOOD_CACHE_DIR); `cache_state` records it.
+  one-line phases (Go GOCACHE, Cargo target dir, Blood BLOOD_CACHE_DIR, Goose GOOSE_HOME); `cache_state` records it.
 - Capacity search accepts a maximum only between a confirmed rate and a rate at most 10 % higher
   that failed twice; after a failed confirmation it steps down, then searches up again once a
   lower rate is confirmed. No untried rate is reported as a limit. `capacity.jsonl` keeps every
@@ -201,8 +201,9 @@ resets by the kernel that it saw.
 ## Reporting an optimisation round
 
 `lab report` reads saved results. It starts no measurements. With no
-`-metrics` it compares all pairs and applies Holm's correction across
-all headline metrics and pairs, using the ordinary race margins.
+`-metrics` it compares the pairs that the sessions named with `bench -pairs`,
+or else all pairs. Holm's correction covers all headline metrics of these pairs,
+with the ordinary race margins.
 
 For [round acceptance](../docs/plans/port-comparison/optimise.md#accepting-a-round),
 record the planned improvements and their directions before taking data.
@@ -231,7 +232,8 @@ headlines and never certifies the whole round or its conformance checks.
   straddling the limit at 12 blocks calls for 12 more once. A loss still
   possible at 24 blocks needs explanation. The extra 12 can cover just
   the affected scenarios. Test gain once on the first 12 blocks. Use all
-  24 only to settle no harm. Other block counts are exploratory.
+  24 only to settle no harm. A race of eight programs has 16 blocks and 16 more
+  in the same way. Other block counts are exploratory.
 - A pair needs a valid value on both sides in the same session, scenario,
   block, attempt and mask. Zero counts. A whole discarded attempt may be
   replaced. Two retained rows for one slot are an error. A missing pair,
@@ -241,7 +243,7 @@ headlines and never certifies the whole round or its conformance checks.
   lists missing sides by pooled block and keeps valid partners in the
   descriptive medians and row table.
 - Each new session writes `plan.json` before the first row. It records
-  scenarios, contestants, planned blocks, order seed, delay, quick mode
+  scenarios, contestants, named pairs, planned blocks, order seed, delay, quick mode
   and hashes of the workload, the binaries, the generator and the upstream.
 - `git_revision` in a row is the revision that the lab program was built from, not the one of the checkout beside it.
   A build with local changes adds `+dirty` and the start of the program's SHA-256. A build without a revision, such as
@@ -418,7 +420,9 @@ The sampler also reports its own CPU cost. It starts and works inside the privat
 namespace, so no bridge to the outer process is needed.
 
 Windows CPU outside the VM counts as other work and uses the same 1.0 core discard rule as Linux
-other processes. Free physical memory below 500 MiB is a report warning only, not a discard. The
+other processes. A smaller load in the guest, from 0.5 CPU seconds in one run of S1, S2 or S6, repeats that run
+alone. `python3 tools/other-load.py` watches for two minutes and names what would do that. Run it before an
+acceptance race. Free physical memory below 500 MiB is a report warning only, not a discard. The
 lab changes no Windows setting and stops the PowerShell process when the run ends. If
 `powershell.exe` is absent, the lab runs as before and the report says Windows was not watched.
 
@@ -433,7 +437,8 @@ type Contestant struct {
 	Build      map[string]string // "release", "dev": shell command run in Dir, $OUT is the binary
 	Env        map[string]string // added to the process environment
 	EditFile, EditFrom, EditTo string // the real one-line change for build timing
-	Clang  int    // from toolchains.json: the major version that Blood must take, 0 for the others
+	Clang  int    // from toolchains.json: the major version of the clang that the port must take, 0 for none
+	CC     string // from toolchains.json: its path, if the build names it with --cc
 	Check  []Step // named shell commands: format, lint, test
 	Native map[string]NativeCheck // catalogue id -> command, and the lines proving its tests ran
 }

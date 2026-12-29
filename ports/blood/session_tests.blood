@@ -1421,3 +1421,157 @@ test "only a request head of a usual size stays for a comparison" {
         }
     }
 }
+
+test "a client of middling speed keeps its room" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let s = sent(GET_ONE, cfg, true)
+        s.server.rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 90000000\r\n\r\n")
+        assert s.drive(cfg, false, 0) is .Nothing
+        s.client.tx.clear()
+        takes(mut s, HEAD_READ, 0)
+        takes(mut s, 2 * FIRST_ROOM, 0)
+        assert s.most_down() == 2 * FIRST_ROOM
+        takes(mut s, 3 * FIRST_ROOM, 400 * MS)
+        assert s.most_down() == 2 * FIRST_ROOM
+        takes(mut s, 2 * FIRST_ROOM, 801 * MS)
+        assert s.most_down() == FIRST_ROOM
+    }
+}
+
+test "a cut tunnel reports no clean end and drains for five seconds" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
+        for client_ends in [true, false] {
+            for client_breaks in [true, false] {
+                let s = open_tunnel()
+                if client_ends { s.client.eof = true } else { s.server.eof = true }
+                assert s.drive(cfg, false, 0) is .Nothing
+                assert s.server.finish == client_ends && s.client.finish != client_ends
+                if client_breaks { s.client.broken = true } else { s.server.broken = true }
+                assert s.drive(cfg, false, 9 * SECOND) is .Nothing
+                assert s.phase is .Cut && !s.server.finish && !s.client.finish
+                assert s.deadline(cfg) == .Some(9 * SECOND + LINGER)
+            }
+        }
+    }
+}
+
+test "a server that refused an upload restarts the clock of its answer only by a failed write" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        for failed in [false, true] {
+            let s = sent("${UPLOAD_HEAD}Content-Length: 900\r\n\r\nabc", cfg, true)
+            if failed {
+                s.server.write_failed = true
+                s.server_write_failed()
+            } else {
+                s.server.rx.push_str("HTTP/1.1 413 Content Too Large\r\nContent-Length: 9\r\n\r\n")
+                assert s.drive(cfg, false, 0) is .Nothing
+            }
+            assert s.work[0].upload.stopped
+            s.wrote(Taken { server: true, client: false }, 5)
+            assert s.mark == (if failed { 5 } else { 0 })
+        }
+    }
+}
+
+test "the bad body of a refused CONNECT brings no second answer" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let s = sent(CONNECT_A, cfg, true)
+        s.server.rx.push_str("HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+        assert s.client.passed == 0
+        assert s.drive(cfg, false, 0) is .Close(_)
+        assert drain(mut s.client).starts_with("HTTP/1.1 403 ") && s.client.waiting() == 0
+    }
+}
+
+test "an answer that is already written goes out before a shutdown" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        for written in [true, false] {
+            let s = sent(GET_ONE, cfg, true)
+            s.server.rx.push_str(OK_ONE)
+            assert s.drive(cfg, false, 0) is .Nothing && s.phase is .Head
+            if !written { let _ = drain(mut s.client) }
+            let need = s.drive(cfg, true, 0)
+            assert (need is .Close(false)) != written
+            assert (s.phase is .Closing) == written
+            if written { assert drain(mut s.client).ends_with("one") }
+        }
+    }
+}
+
+test "a client that may still be sending gets five seconds after a refusal, and others one" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        for why in ["full", "failed upload", "bad request"] {
+            let s = if why == "failed upload" { sent("${UPLOAD_HEAD}Content-Length: 900\r\n\r\nabc", cfg, true) } else { client_says("nonsense\r\n\r\n") }
+            match why {
+                "full" => {
+                    s.above = true
+                    s.phase = .Queue
+                    assert s.expire(cfg, 0) is .Nothing
+                },
+                "failed upload" => {
+                    s.server.write_failed = true
+                    s.server_write_failed()
+                    s.server.eof = true
+                    assert s.drive(cfg, false, 0) is .Nothing
+                },
+                _ => { assert s.drive(cfg, false, 0) is .Nothing },
+            }
+            assert s.phase is .Closing
+            assert s.deadline(cfg) == .Some(if why == "bad request" { SECOND } else { LINGER })
+        }
+    }
+}
+
+test "the response clock stands still while the client holds the answer up" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        for (request, size) in [(CONNECT_A, 1u64), (GET_ONE, HIGH_WATER)] {
+            let s = sent(request, cfg, true)
+            s.server.rx.push_str("HTTP/1.1 403 Forbidden\r\nContent-Length: 900000\r\n\r\n")
+            s.server.rx.resize(s.server.rx.len() + size, 'x')
+            assert s.drive(cfg, false, 0) is .Nothing
+            assert s.phase is .Exchange && s.client.waiting() > size
+            assert s.deadline(cfg) is .None
+            let _ = drain(mut s.client)
+            assert s.deadline(cfg) == .Some(cfg.response_timeout)
+        }
+    }
+}
+
+test "a refusal keeps the connection only at a known request boundary" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        for why in ["none", "last request", "upload", "interim", "shutdown", "answered", "bad request"] {
+            let s = sent(GET_ONE, cfg, true)
+            match why {
+                "last request" => { s.keep = false },
+                "upload" => { s.work[0].upload = Body.new(.Length(5), true) },
+                "interim" => { s.interim = true },
+                "shutdown" => { s.stopping = true },
+                "answered" => { s.answered = true },
+                _ => (),
+            }
+            s.refuse(if why == "bad request" { .BadRequest } else { .ReadTimeout }, 0)
+            assert (s.phase is .Head) == (why == "none")
+            assert drain(mut s.client).contains("Connection: close") == (why != "none")
+        }
+    }
+}
+
+test "a CONNECT that the server does not take is refused at once" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let s = sent(CONNECT_A, cfg, true)
+        s.server.write_failed = true
+        s.server.broken = true
+        s.server_write_failed()
+        let _ = s.drive(cfg, false, 0)
+        assert drain(mut s.client).starts_with("HTTP/1.1 502 ")
+    }
+}

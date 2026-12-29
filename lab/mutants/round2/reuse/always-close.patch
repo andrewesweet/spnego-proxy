@@ -1,0 +1,5 @@
+--- a/internal/proxy/errors_proxy.go
++++ b/internal/proxy/errors_proxy.go
+@@ -209,1 +209,1 @@
+-	keep := req != nil && req.Method != http.MethodConnect && req.Proto == "HTTP/1.1" &&
++	keep := false && req != nil && req.Method != http.MethodConnect && req.Proto == "HTTP/1.1" &&
