@@ -1485,6 +1485,8 @@ These ideas stay out, because they make the code longer and rule out no real mis
 - One state for the four flags of an upload: two futures share it, so it needs atomics with conversions, about 25 lines more. The
   combinations that it would forbid do no harm.
 - `Idle` and `Working` in the token queue: the same shape as the `Option` there. A better name for the field did the job.
+- A token for "no byte has gone to the client" that allows another attempt: a CONNECT and a request without a kept connection would
+  have to make one too, so a wrong one compiles just as well. A test finds both breaches.
 
 ### Answers to the shared ideas of round four
 
