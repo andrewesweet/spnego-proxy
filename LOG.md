@@ -892,20 +892,60 @@ The other places where Go is behind have no idea left:
 
 - **Upload in S3.** A body of 1 MiB takes 4.2 `splice`, and pieces of 512 KiB need 4. Larger
   pieces gave nothing in round two.
+- **S1max.** Rust is ahead now, about 165,000 requests a second against 154,000 to 156,000. In a new
+  profile of round four's program 89 % of the CPU is in system calls. The two writes of a request
+  take 69 %, the reads 14 %, `epoll_pwait` 4 % and the look at the upstream connection 2 %. Each
+  request needs its writes and reads. The Go code itself takes about 11 %, and parsing and
+  rewriting are 4 of these. Nothing that could go comes to 5 %. `io_uring` would put several calls
+  into one, but it means a new loop, many containers forbid it, and no measurement here says that it
+  would pay.
 - **Memory in S5.** See round three: a third is pages of the program, a third are records of
   the Go runtime, a third is the heap.
 
-### The loop waits in its own epoll set
+### The loop waits in its own epoll set, dropped
 
-After plain requests the loop waits up to 200 µs in its own set. It goes back to Go's
-scheduler after 1 ms, or at once if a goroutine serves a client. A wait in vain makes it leave out
-the next ones, up to 63. The program is `compete/go-r5-wait`.
+After a plain request the loop waited for the next event in its own set and held its
+processor meanwhile. That takes one call for an event in place of three. The loop
+stopped after a time limit, or at once if a goroutine served a client. The figures are new
+over old in S1 on the laptop.
 
-- **The count fell as planned.** At 10,000 requests a second, 18,500 of 20,000 events needed one
-  call, and the trips through Go's scheduler fell to 930 a second.
-- **The CPU did not fall on the VPS.** New over old it was 1.03 [0.93, 1.14] over 11 pairs with the
-  delay and 1.17 [0.92, 1.34] over 5 without. The calls that went away are cheap. The
-  wait itself seems to be the cost.
+The first form waited up to 1 ms (`0541543`, 24 blocks):
+
+| | CPU | p50 | p99 |
+| --- | --- | --- | --- |
+| One core | 0.926 [0.913, 0.948] | 0.983 [0.978, 0.984] | 0.964 [0.906, 1.125] |
+| Two cores | 0.725 [0.707, 0.751] | 1.869 [1.733, 1.934] | 4.858 [4.172, 7.074] |
+
+With the LAN delay its CPU was 0.861 [0.852, 0.903] over 6 blocks. The last form began no
+wait after 200 µs and only waited if there was a single loop (`1efe696`, 12 blocks):
+
+| | CPU | p50 | p99 |
+| --- | --- | --- | --- |
+| One core, LAN delay | 0.978 [0.962, 1.021] | 1.000 [1.000, 1.007] | 1.045 [1.003, 1.285] |
+| One core | 0.955 [0.923, 0.964] | 0.989 [0.981, 0.989] | 0.973 [0.735, 1.036] |
+| Two cores | 0.994 [0.958, 1.025] | 1.000 [0.995, 1.003] | 0.918 [0.706, 1.321] |
+
+No figure reaches 5 %, so it is out. A count of system calls had led to an estimate of
+0.88 to 0.89 with the delay. That was wrong: the CPU did not fall in step with the calls.
+
+**What went wrong on two cores.** Two loops share the work, and the wait of one held up the
+other. There are two ways, and each was shown with a trial build on the VPS:
+
+- **At a low load the program uses one processor.** Then the second loop has nowhere to run
+  while the first waits. A build that waited only with a single loop had the old p50 and p99.
+- **With both processors in use nobody watches the network.** A thread of Go that comes back
+  from the poller with work leaves the poller alone. Another thread asks it only when a
+  goroutine parks. With both processors kept in use, the p99 was 6.0 [5.4, 7.0] times the old one. A
+  build that also woke another thread before each wait came back to 1.16 [0.85, 15.9],
+  and its CPU was 0.98 [0.85, 1.27].
+
+So a goroutine that blocks in a raw system call takes more from Go than its own processor.
+It also delays the first answer of a new client. On one core of the VPS the median went from 0.39
+to 1.04 ms with the limit of 1 ms, and from 0.45 to 0.53 ms with 200 µs.
+
+The gain would also have been for few users. Go uses one processor only on a machine
+with one, for a process bound to one, or with `GOMAXPROCS=1`. A container with a limit of one CPU
+gets two.
 
 ### The first answer of a connection, dropped
 
