@@ -1466,40 +1466,48 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
     }
 }
 
+@derive(Copy)
+enum Limit {
+    NotYet
+    Again
+    Over
+}
+
 fn Lane.overdue(mut l: Lane, hub: Hub, i: u64, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
-    if l.slots[i].session.phase is .Queue && l.promote(hub, i, now) {
-        l.serve(hub, i, now)
-        return
+    match l.at_limit(hub, i, now) {
+        .NotYet => {
+            l.arm(hub, i)
+            return
+        },
+        .Again => (),
+        .Over => {
+            let need = l.slots[i].session.expire(hub.config, now)
+            l.meet(hub, i, move need, now)
+        },
     }
+    if l.slots[i].is_live() { l.serve(hub, i, now) }
+}
+
+/// The last looks before a limit ends the session, in their order.
+fn Lane.at_limit(mut l: Lane, hub: Hub, i: u64, now: u64) -> Limit
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    if l.slots[i].session.phase is .Queue && l.promote(hub, i, now) { return .Again }
     if l.slots[i].session.phase is .Dial && l.slots[i].session.setup > now {
         if l.slots[i].session.work[0].dialing[0].next == 0 {
             l.slots[i].session.dial_failed(hub.config, .DnsTimeout, "lookup timed out", now)
         } else { l.attempt_failed(hub, i, .ConnectionTimeout, "i/o timeout", now) }
-    } else if l.slots[i].session.still_sending(now) {
-        l.arm(hub, i)
-        return
-    } else if l.hears(i, now) {
-        l.serve(hub, i, now)
-        return
-    } else if !l.slots[i].session.hang_up(hub.config, now) {
-        if l.slots[i].session.phase is .Tunnel {
-            // After the end of TLS 1.2 no more of the upload may go.
-            let need = l.slots[i].session.drive(hub.config, l.stopping, now)
-            l.meet(hub, i, move need, now)
-            if !l.slots[i].is_live() { return }
-        }
-        if l.presses_on(i, now) {
-            l.serve(hub, i, now)
-            return
-        }
-        if l.due_of(hub, i) <= now {
-            let need = l.slots[i].session.expire(hub.config, now)
-            l.meet(hub, i, move need, now)
-            if !l.slots[i].is_live() { return }
-        }
+        return .Again
     }
-    l.serve(hub, i, now)
+    if l.slots[i].session.still_sending(now) { return .NotYet }
+    if l.hears(i, now) || l.slots[i].session.hang_up(hub.config, now) { return .Again }
+    if l.slots[i].session.phase is .Tunnel {
+        // After the end of TLS 1.2 no more of the upload may go.
+        let need = l.slots[i].session.drive(hub.config, l.stopping, now)
+        l.meet(hub, i, move need, now)
+        if !l.slots[i].is_live() { return .Again }
+    }
+    if l.presses_on(i, now) || l.due_of(hub, i) > now { .Again } else { .Over }
 }
 
 fn Lane.hears(mut l: Lane, i: u64, now: u64) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
