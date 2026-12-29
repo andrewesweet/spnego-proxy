@@ -143,6 +143,18 @@ fn discard() {
     conn::cur.again = true;
 }
 
+const POLL = 10 * 1000000;
+
+// While the process drains, a client that has all bytes and still owes none of its
+// request is not waited for. After a CONNECT it still has something to send.
+fn released() -> bool {
+    if stop_at == 0 || conn::cur.method == http::Method.Connect { return false; }
+    if !conn::cur.client.shut || !conn::cur.up_done || conn::cur.again { return false; }
+    if net::acknowledged(conn::cur.client) { return true; }
+    conn::cur.limit = conn::earlier(conn::cur.limit, net::now + POLL);
+    return false;
+}
+
 // The last stage of the client connection: it gets what is held for it and an end,
 // and what it still sends is read, because a close with unread input is a reset.
 coro fn linger(limit: i64) {
@@ -162,6 +174,7 @@ coro fn linger(limit: i64) {
         discard();
         if conn::cur.client.shut && (conn::cur.client.ended || conn::cur.client.gone) { return; }
         conn::cur.limit = since + limit;
+        if released() { return; }
         yield;
     }
 }

@@ -17,6 +17,7 @@ import log;
 namespace exchange;
 
 const ROUNDS = 16;
+const VERSION = "HTTP/1.";
 
 // Scratch space for one piece of a body.
 var piece:  u8[>..<] = [];
@@ -27,7 +28,15 @@ var trouble: answer::Cause = answer::Cause.None;
 
 // ---- the head of an answer
 
-enum Heard { Nothing, Head, TooLong, End }
+enum Heard { Nothing, Head, TooLong, Garbage, End }
+
+// What has come so far can begin a response. Checked before the end of the head,
+// which something else than HTTP may never have.
+fn begins_well() -> bool {
+    piece.clear();
+    blob::read(conn::cur.back, 0, min(blob::len(conn::cur.back), VERSION.len), piece);
+    return starts_with(VERSION, piece);
+}
 
 // Reads until a whole response head is in request::text.
 fn listen() -> Heard {
@@ -52,6 +61,7 @@ fn listen() -> Heard {
         if n < 0 { return Heard.End; }
         blob::append(conn::cur.back, net::wire[..n]);
         conn::cur.down_since = net::now;
+        if !begins_well() { return Heard.Garbage; }
     }
 }
 
@@ -231,6 +241,7 @@ fn download() -> bool {
             Nothing => { return false; },
             Head => { on_head(); return true; },
             TooLong => { trouble = unparseable("response head too long"); return false; },
+            Garbage => { trouble = unparseable("the answer does not begin like HTTP"); return false; },
             End => { trouble = lost(); return false; },
         }
     }
@@ -270,7 +281,11 @@ fn finished() -> bool { conn::cur.stage == conn::Stage.Done && !uploading() }
 // The wait for the next byte of the answer. It counts only while nothing else is
 // under way: no upload, and nothing that the client has not taken.
 fn answer_late() -> bool {
-    if uploading() || net::held(conn::cur.client) > 0 { conn::cur.down_since = net::now; return false; }
+    let busy = uploading() || net::held(conn::cur.client) > 0;
+    // What was held may have left before this step, so the end of it counts too.
+    if busy || conn::cur.busy { conn::cur.down_since = net::now; }
+    conn::cur.busy = busy;
+    if busy { return false; }
     if config::v.response == 0 { return false; }
     let until = conn::cur.down_since + config::v.response;
     conn::cur.limit = conn::earlier(conn::cur.limit, until);
@@ -317,7 +332,7 @@ fn advance() -> bool {
         if round == ROUNDS - 1 { conn::cur.again = true; }
     }
     end_stopped_upload();
-    if refusal_stuck() { broken(); return true; }
+    if refusal_stuck() { conn::reset_client(); broken(); return true; }
     if answer_late() {
         if conn::cur.stage == conn::Stage.Head { trouble = answer::Cause.ReadTimeout; } else { broken(); }
         return true;

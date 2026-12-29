@@ -19,8 +19,6 @@ enum Cause {
 struct Text { status: i64, error: u8[..32], message: u8[..160], action: u8[..256] }
 
 let UNLUCKY = "This may indicate a misconfigured upstream proxy. Contact the upstream proxy administrator.";
-let NAMES = "Verify the upstream proxy address and that the DNS servers of this host can resolve it.";
-let TLS = "Verify the TLS settings of the upstream proxy and the -upstream-tls and -upstream-ca flags.";
 let WELL_FORMED = "Verify the client is sending a well-formed HTTP request to the proxy.";
 let LONGER = "The upstream proxy may be overloaded. Retry the request later or raise the time limit of the proxy.";
 let KDC = "Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable.";
@@ -46,17 +44,22 @@ fn text(c: Cause) -> Text {
         Loop => Text { 502, "proxy_loop_detected",
                        "A routing loop was detected: the request has already passed through this proxy instance.",
                        "Check the proxy chain configuration for circular routing. The Via header in the request contains this proxy's identity." },
-        DnsError => Text { 502, "dns_error", "The name of the upstream proxy does not resolve.", NAMES },
-        DnsTimeout => Text { 504, "dns_timeout", "The proxy timed out resolving the name of the upstream proxy.", NAMES },
+        DnsError => Text { 502, "dns_error", "The proxy could not resolve the upstream proxy host name.",
+                           "Verify the upstream proxy host name and the DNS configuration of this host." },
+        DnsTimeout => Text { 504, "dns_timeout", "The proxy timed out resolving the upstream proxy host name.",
+                             "Verify the DNS configuration of this host and network connectivity to the DNS resolver." },
         ConnectRefused => Text { 502, "connection_refused", "The upstream proxy refused the connection.",
                                  "Verify the upstream proxy is running and listening on the configured address. Check firewall rules and network connectivity." },
         ConnectTimeout => Text { 504, "connection_timeout", "The proxy timed out connecting to the upstream proxy.",
                                  "Verify the upstream proxy address and that it is reachable from this host. Check for network connectivity issues or firewall rules." },
-        NoRoute => Text { 502, "destination_ip_unroutable", "There is no route to the upstream proxy.",
-                          "Verify the upstream proxy address and the routes of this host." },
-        TlsAlert => Text { 502, "tls_alert_received", "The upstream proxy ended the TLS connection with an alert.", TLS },
-        TlsCertificate => Text { 502, "tls_certificate_error", "The proxy rejected the certificate of the upstream proxy.", TLS },
-        TlsProtocol => Text { 502, "tls_protocol_error", "The TLS connection to the upstream proxy failed.", TLS },
+        NoRoute => Text { 502, "destination_ip_unroutable", "The proxy could not reach the upstream proxy address because there is no route.",
+                          "Verify the upstream proxy address and the network routes of this host." },
+        TlsAlert => Text { 502, "tls_alert_received", "The upstream proxy sent a TLS alert.",
+                           "Check the upstream proxy's TLS configuration and certificate. Verify that it accepts TLS 1.2 or later from this proxy." },
+        TlsCertificate => Text { 502, "tls_certificate_error", "The proxy rejected the upstream proxy's TLS certificate.",
+                                 "Verify that the upstream proxy certificate is valid and issued for the configured host. Check -upstream-ca or the system trust store." },
+        TlsProtocol => Text { 502, "tls_protocol_error", "TLS negotiation with the upstream proxy failed.",
+                              "Verify that the upstream proxy speaks TLS 1.2 or later on this port and that -upstream-tls is configured for it." },
         Terminated => Text { 502, "connection_terminated", "The connection to the upstream proxy was lost while relaying the request.",
                              "The upstream proxy may have closed the connection unexpectedly. Retry the request." },
         BadLength => Text { 502, "http_protocol_error", "The upstream proxy sent a response with an invalid Content-Length header.",
@@ -64,11 +67,12 @@ fn text(c: Cause) -> Text {
         BadField => Text { 502, "http_protocol_error", "The upstream proxy sent a response with a malformed header field.",
                            "This may indicate a misconfigured upstream proxy or an attempt at response splitting. Contact the upstream proxy administrator." },
         BadResponse => Text { 502, "http_protocol_error", "The upstream proxy sent a response that could not be parsed as valid HTTP.", UNLUCKY },
-        ReadTimeout => Text { 504, "connection_read_timeout", "The upstream proxy did not send a response in time.", LONGER },
+        ReadTimeout => Text { 504, "connection_read_timeout", "The proxy timed out waiting for a response.",
+                              "Retry the request. If the server is known to be slow to answer, raise -response-timeout." },
         WriteTimeout => Text { 504, "connection_write_timeout", "The upstream proxy did not take the request in time.", LONGER },
         AnswerTimeout => Text { 504, "http_response_timeout", "The upstream proxy did not complete its answer in time.", LONGER },
-        Challenged => Text { 502, "proxy_internal_error", "The upstream proxy rejected the SPNEGO authentication token.",
-                             "Check the service principal name (-spn flag) and that the upstream proxy accepts tickets of this Kerberos realm." },
+        Challenged => Text { 502, "proxy_internal_error", "The upstream proxy rejected this proxy's Kerberos authentication.",
+                             "Check that this account may use the upstream proxy and that -spn names its Kerberos service. The upstream answered 407." },
         TokenTimeout => Text { 504, "proxy_internal_error", "The proxy did not obtain a SPNEGO authentication token in time.", KDC },
         Credentials => Text { 500, "proxy_configuration_error", "Kerberos credentials are expired or unavailable.",
                               "Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status." },

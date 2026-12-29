@@ -56,7 +56,7 @@ fn log_conflict() {
     let te = http::first_named(request::text, "transfer-encoding");
     let cl = http::first_named(request::text, "content-length");
     if te < 0 || cl < 0 { return; }
-    log::begin("WARN", "conflicting Transfer-Encoding and Content-Length");
+    log::begin("WARN", "TE/CL conflict resolved");
     log::text("direction", "response");
     log::text("action", "removed Content-Length");
     log::text("transfer_encoding", http::of(request::text, http::fields[te].value));

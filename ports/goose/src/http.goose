@@ -218,24 +218,28 @@ fn content_length(text: const u8[:]) -> i64 {
     return known;
 }
 
-enum Coding { None, Chunked, Other }
+// ChunkedLast has another coding before chunked, and Other does not end with chunked.
+enum Coding { None, Chunked, ChunkedLast, Other }
 
 fn transfer_coding(text: const u8[:]) -> Coding {
     var chunked = 0;
     var others = 0;
     var present = false;
+    var last = false;
     for f in fields {
         if !same(of(text, f.name), "transfer-encoding") { continue; }
         present = true;
         var at = f.value.from;
         while at < f.value.to {
             let e, next = element(text, Range { at, f.value.to });
-            if same(of(text, e), "chunked") { chunked += 1; } else if e.to > e.from { others += 1; }
+            if same(of(text, e), "chunked") { chunked += 1; last = true; }
+            else if e.to > e.from { others += 1; last = false; }
             at = next;
         }
     }
     if !present { return Coding.None; }
-    return if chunked == 1 && others == 0 { Coding.Chunked } else { Coding.Other };
+    if chunked == 1 && others == 0 { return Coding.Chunked; }
+    return if chunked == 1 && last { Coding.ChunkedLast } else { Coding.Other };
 }
 
 // ---- authorities and targets
@@ -349,7 +353,8 @@ fn read_request(text: const u8[:], r: Request&) -> Fault {
     if r.method == Method.Connect && (coding != Coding.None || length > 0 || count_named(text, "content-length") > 1) {
         return Fault.Syntax;
     }
-    if coding == Coding.Other { r.unknown_coding = true; return Fault.Syntax; }
+    if coding == Coding.ChunkedLast { r.unknown_coding = true; }
+    if coding != Coding.None && coding != Coding.Chunked { return Fault.Syntax; }
     r.body = if coding == Coding.Chunked { Framing.Chunked } else if length > 0 { Framing.Length } else { Framing.None };
     r.length = length;
     r.close = minor == 0 || lists(text, "connection", "close");
@@ -424,7 +429,7 @@ fn read_response(text: const u8[:], head_only: bool, connected: bool, r: Respons
     r.length = length;
     if head_only || status < 200 || status == 204 || status == 304 {
         r.body = Framing.None;
-    } else if coding == Coding.Other {
+    } else if coding == Coding.Other || coding == Coding.ChunkedLast {
         return Fault.Syntax;
     } else if coding == Coding.Chunked {
         r.body = Framing.Chunked;

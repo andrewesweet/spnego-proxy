@@ -23,6 +23,7 @@ const USAGE_ERROR = 2;
 const SLOTS_WITHOUT_LIMIT = 65536;
 const RECHECK = 5 * config::MINUTE;
 const BRIEF = 10 * 1000000;
+const LISTENER_WAIT = 100 * 1000000;
 
 fn fail(message: const u8[:], name: const u8[:], value: const u8[:]) {
     log::begin("ERROR", message);
@@ -96,7 +97,7 @@ fn prepare_login() {
     sys::setenv(name[0], path[0], 1);
     var ctx: u64 = 0;
     if !file_exists(config::v.config) || krb::krb5_init_context(ctx) != 0 {
-        fail(what, "error", "the file of -config is missing or invalid");
+        fail(what, "error", "failed to load kerberos config: the file of -config is missing or invalid");
     }
     krb::krb5_free_context(ctx);
     if config::v.spn.len == 0 {
@@ -110,7 +111,8 @@ fn prepare_login() {
     var value: u8[..4096] = [];
     let problem = if config::v.password_file.len > 0 { password::current(10 * password::PIPE_WAIT, value) }
         else { password::ask(password::typed) };
-    if problem.len > 0 { fail(what, "error", problem); }
+    // An empty file is a missing value, which may still come.
+    if problem.len > 0 && problem != password::EMPTY { fail(what, "error", problem); }
 }
 
 fn bind_listener() -> i32, sys::Addr {
@@ -172,7 +174,7 @@ fn read_lists() {
         log::text("source", if config::noproxy.len > 0 { "flag" } else { "env" });
         log::end();
     }
-    if !config::v.tls { return; }
+    if !config::v.tls && !config::v.tls_insecure && config::v.upstream_ca.len == 0 { return; }
     let problem = tls::create();
     if problem.len > 0 { fail("failed to build upstream TLS config", "error", problem); }
     if config::v.tls_insecure { log::warn("upstream TLS certificate verification is disabled"); }
@@ -229,12 +231,18 @@ fn wait_for_stop(h: shared::Hub&, signals: const u8[:]) {
     }
 }
 
-fn stop(h: shared::Hub&) {
+fn stop(h: shared::Hub&, listener: i32) {
     log::info("shutting down, draining connections...");
     shared::with(h) { h.stop_at = clock_ns(); };
     shared::wake_all(h);
     // The loops end by themselves at the drain timeout. This is for one that hangs.
     let last = h.stop_at + config::v.drain + 500 * 1000000;
+    // Whoever finds the listener gone can rely on it that every loop drains.
+    while h.told < h.loops && clock_ns() < min(last, h.stop_at + LISTENER_WAIT) {
+        sleep_ms(1);
+        shared::with(h) {};
+    }
+    sys::shutdown(listener, sys::SHUT_RDWR);
     while h.loops_left > 0 && clock_ns() < last {
         sleep_ms(1);
         shared::with(h) {};
@@ -260,7 +268,9 @@ fn main() {
     sys::pthread_sigmask(0, signals[0], 0);
 
     shared::create();
-    let n = loops();
+    // Each loop needs descriptors of its own, and most are for connections.
+    let files = sys::raise_files();
+    let n = clamp(files / 32, 1, loops());
     var h = shared::Hub { .. };
     shared::with(h) {
         h.state.limits = breaker::Limits {
@@ -273,11 +283,10 @@ fn main() {
     };
     let slots = if config::v.max_conns > 0 { min(config::v.max_conns + conn::QUEUE, SLOTS_WITHOUT_LIMIT) }
         else { SLOTS_WITHOUT_LIMIT };
+    let pipes = clamp(files / (32 * n), 1, conn::PIPES);
     announce(bound);
-    for k in n { thread_spawn(events::guardian, listener, conn::new_memory(slots), h.wake[k]); }
+    for k in n { thread_spawn(events::guardian, listener, conn::new_memory(slots, pipes), h.wake[k]); }
     wait_for_stop(h, signals);
-    // Not closed: a loop that has not heard of the stop still uses the number.
-    sys::shutdown(listener, sys::SHUT_RDWR);
-    stop(h);
+    stop(h, listener);
     exit(0);
 }

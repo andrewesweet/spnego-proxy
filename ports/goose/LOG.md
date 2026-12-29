@@ -1,0 +1,88 @@
+# Log of the Goose version
+
+What was decided and why, what the compiler does wrong, what is not proved, and ideas for later.
+
+## Design
+
+- **One loop for each core, and no locks between connections.** A client stays with the loop that accepted
+  it. The loops share one memory area behind one mutex: the breaker, the tickets, the count of places and the
+  name lookups.
+- **Each connection is a coroutine.** Its frame and its state live in memory of the loop that no thread
+  owns. A step works on a copy and stores it at the end. So a failed check loses one connection, and another
+  worker adopts the rest. A guardian thread that touches no connection waits for the worker.
+- **Kerberos messages are built by libkrb5 and carried by Goose.** The step functions of libkrb5 do no input or
+  output. The proxy asks the breaker before each packet, and knows what it has sent.
+- **A login blocks a thread of its own.** So does reading the password file, because it may be a pipe.
+- **Plain tunnels use `splice`.** A pipe belongs to a connection only while bytes wait in it. The number of
+  pipes is fixed at the start, so that a tunnel works without a free descriptor. Without a pipe it copies.
+- `--stack-reserve 16M`: the default reserves 2 GB of address space for each data stack, and a process with
+  many threads can meet a limit there.
+
+These belong to the design. They were not chosen by measurement of the finished proxy.
+
+## Foreign functions
+
+Goose has no `unsafe`. Its counterpart is a call into a library, where no check of the compiler reaches.
+The sources declare 150 functions in five libraries: libc 79, libkrb5 42, libssl 21, libcrypto 7, libresolv 1.
+They call them at 256 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
+declared structures and numbers with the C headers. Nothing checks the signatures of the functions.
+
+## The compiler at commit 939062aa
+
+Its own tests list programs that it compiles wrongly. `tests/patterns.py` finds their forms in our source, and it
+proves first that it finds each of them in an example:
+
+| Form | Names in the compiler's tests |
+| --- | --- |
+| `break`, `continue` or `return` inside an expression that builds an array or a later result | `exit_*` (8) |
+| A reference or a slice gets a new target while a `for` or a `defer` still uses it | `for_repointed_*` (4), `bce_for_rebound_row`, `bce_defer_rebound` |
+| A comparison with an operand whose `defer` writes the other one | `compare_reference_before_defer` |
+| The constant length of a row, read from an array that may be empty | `bce_fixed_row_length` |
+| Results of a function that never returns, passed on | `never_returns_forwarded_results` |
+
+The rules forbid more than the faulty programs: no reference is bound twice, no slice is a variable, no `break` has
+a value, and no exit stands inside brackets. The proxy lost nothing by that.
+
+Two more forms are refused at the build, and two change only which of two failed checks is reported.
+
+**Suspects.** None so far. Every fault that was found was ours.
+
+## Faults found while building, and by what
+
+| Fault | Found by |
+| --- | --- |
+| `splice` reports a reset once, and a `recv` after it sees an ordinary end. The tunnel passed the reset on as a normal end | `conform`, FEAT-RULE-40 |
+| Bytes that left a buffer at the start of a step did not set the write clock back | `conform`, FEAT-RULE-41 |
+| The wait for an answer counted the time in which the server took the request | `conform`, FEAT-LIMITS-4 |
+| With 32 descriptors and a loop for each core, no epoll instance was left, and the loops were restarted without end | `conform`, FEAT-LOG-8 |
+| A byte total was computed only if the condition before it was false. A tunnel that fell silent could live for twice the idle timeout | `tests/tunnel_test.goose`, not `conform` |
+| The listener was gone before every loop knew of the stop, so an answer in that moment did not say `close` | `conform`, FEAT-ERRORS-1, one run in three |
+| A granted ticket that was already over was used | `conform`, FEAT-RULE-55 |
+
+## Proof tools
+
+What there is: bounds, overflow and tag checks at run time (`--debug` adds the last two), `goose check --claims`, which
+says which checks the compiler has proved and what may abort, and `requires` and `ensures` clauses.
+
+What Goose lacks, compared with other languages:
+
+- a tool that explores the interleavings of threads, and a detector of data races
+- a fuzzer guided by coverage, and a library for property tests. Ours make their input themselves
+- sanitizers, and a check of the calls into libraries
+- a report of memory that was never freed in the C heap
+- a prover for the state machines. The breaker is compared with a model on random walks instead, and
+  the tunnel with a model on every sequence of four events
+
+## Ideas, not used in the baseline
+
+- A head is copied three times on its way: to the scan, to the parser and to the output.
+- Every receive goes on until `EAGAIN`. A short receive says the same with one call less.
+- The hub is copied in and out as a whole under its mutex. Most requests need three fields of it.
+- `SSL_MODE_RELEASE_BUFFERS` for idle tunnels over TLS.
+- Each step copies the connection and its frame, about 1.6 KB, in and out.
+- `-march` and profile-guided builds through the C compiler.
+
+## Known weaknesses
+
+- A worker that is lost leaves the TLS session and the buffers of the lost connection in the C heap.
+- The place of a name lookup is lost if its thread breaks a check. There are 64 places.

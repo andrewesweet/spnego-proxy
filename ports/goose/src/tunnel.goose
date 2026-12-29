@@ -76,8 +76,11 @@ fn drain(f: conn::Flow&, to: net::Sock&) -> bool {
 fn fill(f: conn::Flow&, from: net::Sock&) -> bool {
     let n = sys::splice(from.fd, 0, conn::header.pipes[f.pipe].w, 0, conn::PIPE_SIZE, SPLICE);
     if n > 0 { f.held = n; from.got += n; return true; }
+    let e = if n < 0 { sys::errno() } else { 0 };
     give_pipe(f);
-    if n < 0 && sys::errno() == sys::EAGAIN { from.readable = false; }
+    if e == sys::EAGAIN { from.readable = false; }
+    // The error is reported once: a receive after it would see an ordinary end.
+    if e != 0 && e != sys::EAGAIN && e != sys::EINTR { net::fail(from, tls::Fault.Lost); }
     return false;
 }
 
@@ -137,7 +140,9 @@ fn hand_over(early: blob::Blob&, to: net::Sock&) {
     net::give(to, request::text);
 }
 
-fn write_clock(f: conn::Flow&, to: const net::Sock&, moved: bool) -> bool {
+fn write_clock(f: conn::Flow&, to: const net::Sock&) -> bool {
+    let moved = to.passed != f.seen;
+    f.seen = to.passed;
     if !holds(f, to) { f.since = 0; return false; }
     if f.since == 0 || moved { f.since = net::now; }
     conn::cur.limit = conn::earlier(conn::cur.limit, f.since + config::v.idle);
@@ -145,12 +150,12 @@ fn write_clock(f: conn::Flow&, to: const net::Sock&, moved: bool) -> bool {
 }
 
 // True when a clock of TUNNEL-16 has run out.
-fn late(moved: bool, up: bool, down: bool) -> bool {
+fn late(moved: bool) -> bool {
     if config::v.idle == 0 { return false; }
     if moved { conn::cur.idle = net::now; }
     conn::cur.limit = conn::earlier(conn::cur.limit, conn::cur.idle + config::v.idle);
-    let first = write_clock(conn::cur.flows[0], conn::cur.server, up);
-    let second = write_clock(conn::cur.flows[1], conn::cur.client, down);
+    let first = write_clock(conn::cur.flows[0], conn::cur.server);
+    let second = write_clock(conn::cur.flows[1], conn::cur.client);
     if net::now >= conn::cur.idle + config::v.idle { finish("idle_timeout"); return true; }
     if first || second { finish("write_timeout"); }
     return first || second;
@@ -162,13 +167,14 @@ fn aborted(s: const net::Sock&, moved: bool) -> bool { s.gone || (s.aborted && !
 
 // True when the tunnel is over: completed, or to be cut.
 fn step() -> bool {
-    let up = passed_up();
-    let down = passed_down();
-    let written = conn::cur.client.passed;
+    // What was held may have been passed on since the last step.
+    let up = conn::cur.up_total;
+    let down = conn::cur.down_total;
     let got = received();
     pump(conn::cur.flows[0], conn::cur.client, conn::cur.server);
     pump(conn::cur.flows[1], conn::cur.server, conn::cur.client);
-    let moved = received() != got || passed_up() != up || passed_down() != down;
+    count_bytes();
+    let moved = received() != got || conn::cur.up_total != up || conn::cur.down_total != down;
     if aborted(conn::cur.client, moved) { finish("client_aborted"); return true; }
     if aborted(conn::cur.server, moved) { finish("remote_aborted"); return true; }
     if conn::cur.server.old_tls && conn::cur.server.ended { answer_old_end(); }
@@ -177,7 +183,7 @@ fn step() -> bool {
         net::end(conn::cur.server);
     }
     if conn::cur.client.shut && (conn::cur.server.shut || conn::cur.server.fd < 0) { finish("completed"); return true; }
-    if late(moved, passed_up() != up, conn::cur.client.passed != written) { return true; }
+    if late(moved) { return true; }
     if moved && (conn::cur.client.aborted || conn::cur.server.aborted) { conn::cur.again = true; }
     return false;
 }
@@ -291,6 +297,7 @@ fn heard(c: answer::Cause&) -> bool {
         match exchange::listen() {
             Nothing => { return false; },
             TooLong => { c = exchange::unparseable("response head too long"); return true; },
+            Garbage => { c = exchange::unparseable("the answer does not begin like HTTP"); return true; },
             End => { c = exchange::lost(); return true; },
             Head => {
                 var r = http::Response { .. };

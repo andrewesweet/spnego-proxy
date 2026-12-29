@@ -71,6 +71,21 @@ fn log_client(level: const u8[:], message: const u8[:]) {
     log::text("client_addr", conn::address());
 }
 
+fn log_unread(why: const u8[:]) {
+    log_client("WARN", "failed to read request");
+    log::text("error", why);
+    log::text("error_type", "http_request_error");
+    log::end();
+}
+
+fn log_request() {
+    if !log::verbose { return; }
+    log_client("DEBUG", "proxy request");
+    log::text("method", conn::cur.name);
+    log::text("host", conn::cur.host);
+    log::end();
+}
+
 // Reads the request in text. For Refuse the cause is given too, for Reply the
 // answer is in out, and else the head for the server is in the connection.
 fn read() -> Next, answer::Cause {
@@ -80,10 +95,7 @@ fn read() -> Next, answer::Cause {
     conn::cur.minor = r.minor;
     conn::cur.close = r.close || fault != http::Fault.None || r.method == http::Method.Connect;
     if fault != http::Fault.None {
-        log_client("WARN", "failed to read request");
-        log::text("error", if r.unknown_coding { "unsupported transfer coding" } else { "malformed request head" });
-        log::text("error_type", "http_request_error");
-        log::end();
+        log_unread(if r.unknown_coding { "unsupported transfer coding" } else { "malformed request head" });
         return Next.Refuse, if r.unknown_coding { answer::Cause.CodingUnknown } else { answer::Cause.Malformed };
     }
     let name = http::of(text, r.name);
@@ -96,9 +108,10 @@ fn read() -> Next, answer::Cause {
     conn::cur.up_stop = false;
     conn::cur.up_begun = false;
     note_target(r);
+    log_request();
     let k = loop_at();
     if k >= 0 {
-        log_client("WARN", "proxy loop detected");
+        log_client("ERROR", "proxy loop detected");
         log::text("via", http::of(text, http::fields[k].value));
         log::text("pseudonym", pseudonym);
         log::text("method", conn::cur.name);

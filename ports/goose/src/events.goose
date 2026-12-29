@@ -271,6 +271,7 @@ fn woken() {
     batch.clear();
     if hub.stop_at != 0 && client::stop_at == 0 {
         client::stop_at = hub.stop_at;
+        shared::with(hub) { hub.told += 1; };
         listen(false);
         for k in conn::header.top { batch.push(k); }
     } else {
@@ -337,21 +338,33 @@ fn end_all() {
 
 // ---- the start, also after a lost worker
 
+// The epoll instance of the lost worker stays, because the process may have no
+// descriptor left for another one.
+fn unregister(fd: i32) {
+    var none = sys::EpollEvent { 0, 0 };
+    sys::epoll_ctl(conn::header.epoll, sys::EPOLL_CTL_DEL, fd, none);
+}
+
+fn register(side: i64, fd: i32) -> u64 {
+    unregister(fd);
+    return conn::watch(side, fd, sys::EPOLL_CTL_ADD);
+}
+
 fn watch_again(k: i64) {
     run_marker(k);
     if conn::cur.client.fd >= 0 {
         conn::cur.client.readable = true;
         conn::cur.client.writable = true;
-        conn::cur.tags[conn::CLIENT] = conn::watch(conn::CLIENT, conn::cur.client.fd, sys::EPOLL_CTL_ADD);
+        conn::cur.tags[conn::CLIENT] = register(conn::CLIENT, conn::cur.client.fd);
     }
     if conn::cur.server.fd >= 0 {
         conn::cur.server.readable = true;
         conn::cur.server.writable = true;
-        conn::cur.tags[conn::SERVER] = conn::watch(conn::SERVER, conn::cur.server.fd, sys::EPOLL_CTL_ADD);
+        conn::cur.tags[conn::SERVER] = register(conn::SERVER, conn::cur.server.fd);
     }
     for t in conn::TRIES {
         if conn::cur.tries[t].fd < 0 { continue; }
-        conn::cur.tries[t].tag = conn::watch(conn::FIRST_TRY + t, conn::cur.tries[t].fd, sys::EPOLL_CTL_ADD);
+        conn::cur.tries[t].tag = register(conn::FIRST_TRY + t, conn::cur.tries[t].fd);
     }
     rest_marker();
 }
@@ -359,8 +372,7 @@ fn watch_again(k: i64) {
 // Goes on with the connections of a worker that was lost, all but the running one.
 fn adopt() -> i64 {
     let lost = conn::header.running as i64;
-    if conn::header.epoll >= 0 { sys::close(conn::header.epoll); }
-    conn::header.epoll = sys::epoll_create1(sys::SOCK_CLOEXEC);
+    if conn::header.epoll < 0 { conn::header.epoll = sys::epoll_create1(sys::SOCK_CLOEXEC); }
     sys::check(conn::header.epoll >= 0, "epoll_create1");
     if lost >= 0 {
         for fd in conn::header.hot { if fd >= 0 { sys::close_with_reset(fd); } }
@@ -385,7 +397,7 @@ fn adopt() -> i64 {
         ready.push(k);
         store(k);
     }
-    for p in conn::PIPES { if !used[p] { tunnel::renew(p); tunnel::free.push(p); } }
+    for p in conn::PIPES { if !used[p] && conn::header.pipes[p].r >= 0 { tunnel::renew(p); tunnel::free.push(p); } }
     return lost;
 }
 
@@ -397,6 +409,8 @@ fn begin(from: i32, memory: u64, wake: i32) {
     conn::get_header(conn::header, memory, conn::header_size as u64);
     ticket::create();
     adopt();
+    unregister(wake);
+    unregister(from);
     var ev = sys::EpollEvent { events: sys::EPOLLIN, data: WAKE };
     sys::check(sys::epoll_ctl(conn::header.epoll, sys::EPOLL_CTL_ADD, wake, ev) == 0, "epoll_ctl wake");
     net::now = clock_ns();
@@ -439,5 +453,6 @@ thread_fn guardian(from: i32, memory: u64, wake: i32) {
         log::begin("ERROR", "event loop lost and started again");
         log::text("error", why);
         log::end();
+        sleep_ms(1);
     }
 }

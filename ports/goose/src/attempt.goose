@@ -107,8 +107,9 @@ fn judge(reply: const u8[:]) -> i64 {
     return code;
 }
 
-// The ticket is as old as the difference of the clocks.
-fn skewed(c: const krb::Creds&) -> bool {
+// The ticket is as old as the difference of the clocks, and it ends by the clock
+// of this host.
+fn untimely(c: const krb::Creds&) -> bool {
     var tolerance: i32     = 300;
     var text:      u8[>..] = [];
     if krb::setting(ctx, ["libdefaults", "clockskew"], text) > 0 {
@@ -118,8 +119,12 @@ fn skewed(c: const krb::Creds&) -> bool {
         if krb::krb5_string_to_deltat(z[0], given) == 0 { tolerance = given; }
     }
     let start = if c.starttime != 0 { c.starttime } else { c.authtime };
-    if abs(wall() - start) <= tolerance { return false; }
-    because("clock skew too great between this host and the KDC");
+    if abs(wall() - start) > tolerance {
+        because("clock skew too great between this host and the KDC");
+        return true;
+    }
+    if c.endtime > wall() { return false; }
+    because("the KDC has granted a ticket that is already over");
     return true;
 }
 
@@ -206,7 +211,7 @@ fn converse(h: shared::Hub&, icc: u64) -> Got {
     code = krb::krb5_init_creds_get_creds(ctx, icc, creds);
     if code != 0 { local(code); return Got.Refused; }
     defer krb::krb5_free_cred_contents(ctx, creds);
-    let good = !skewed(creds);
+    let good = !untimely(creds);
     var fresh: u64 = 0;
     if good {
         code = krb::copy_creds_of(ctx, creds, fresh);
@@ -297,7 +302,7 @@ fn service(h: shared::Hub&) -> Got {
 }
 
 fn grant(h: shared::Hub&, creds: krb::Creds&) -> Got {
-    if skewed(creds) { return Got.Refused; }
+    if untimely(creds) { return Got.Refused; }
     var fresh: u64 = 0;
     var code = krb::copy_creds_of(ctx, creds, fresh);
     if code != 0 { local(code); return Got.Refused; }

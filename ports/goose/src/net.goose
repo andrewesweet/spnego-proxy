@@ -116,7 +116,8 @@ fn end(s: Sock&) {
     s.shut = true;
     if s.ssl != 0 {
         tls::ERR_clear_error();
-        tls::SSL_shutdown(s.ssl);
+        // A record that is only partly out leaves no room for a close_notify.
+        if tls::SSL_shutdown(s.ssl) < 0 { sys::shutdown(s.fd, sys::SHUT_WR); }
         return;
     }
     sys::shutdown(s.fd, sys::SHUT_WR);

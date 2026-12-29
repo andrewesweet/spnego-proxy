@@ -7,6 +7,7 @@ import config;
 namespace password;
 
 const LIMIT = 4096;
+const EMPTY = "password file is empty";
 // How long a read waits for the writer of a pipe to finish. The README names it.
 const PIPE_WAIT = 500 * 1000000;
 
@@ -67,7 +68,7 @@ fn read_file(path: const u8[:], wait: i64, out: u8[..4096]&) -> u8[>..] {
         sleep_ms(2);
     }
     while n > 0 && (buffer[n - 1] == '\n' || buffer[n - 1] == '\r') { n -= 1; }
-    if n == 0 { return str("password file is empty"); }
+    if n == 0 { return str(EMPTY); }
     out.append(buffer[..n]);
     return [];
 }

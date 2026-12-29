@@ -32,6 +32,7 @@ struct Hub {
     stop_at:     i64,           // the stop signal came, 0 before
     loops:       i64,
     loops_left:  i64,
+    told:        i64,        // loops that know of the stop
     forced:      bool,          // the drain time was over before the work
     deaf:        bool,          // a loop has stopped to listen for want of a place
     retry_at:    i64,           // after a failed accept, 0 without one

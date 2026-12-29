@@ -210,8 +210,8 @@ fn refusal(s: State&, now: i64, wall: i64, value: Value, error: i32) -> Why, i64
     let without = !usable(s.tgt, wall);
     let pause = if without && used_up(s) { rest(s.free_at, now) } else { 0 };
     if without && (value == Value.Missing || value == Value.Marked) { return Why.Credentials, 0; }
-    if error == 6 || error == 23 { return Why.Credentials, 0; }
-    if error == 7 { return Why.Service, 0; }
+    // With a TGT in hand it was the service that the KDC did not accept.
+    if error == 6 || error == 7 || error == 23 { return if without { Why.Credentials } else { Why.Service }, 0; }
     if is_open(s, now) { return Why.Open, max(rest(s.open_until, now), pause); }
     return Why.Other, max(pause, 1);
 }

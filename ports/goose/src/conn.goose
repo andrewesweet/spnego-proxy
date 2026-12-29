@@ -33,7 +33,7 @@ enum Mode { Plain, Refusal, Tunnel, Cut, Ended }
 struct Try { fd: i32, tag: u64, ready: bool }
 
 // One direction of a tunnel. pipe is an index, -1 while no byte waits in one.
-struct Flow { pipe: i64, held: i64, since: i64, ended: bool }
+struct Flow { pipe: i64, held: i64, since: i64, seen: i64, ended: bool }
 
 struct Conn {
     client: net::Sock,
@@ -84,6 +84,7 @@ struct Conn {
     down_parts:   http::Chunks,
     down_to:      http::Framing, // the framing towards the client
     down_since:   i64,           // the last byte of the answer, or when the wait for it began
+    busy:         bool, // at the last look, something else than the answer was under way
     server_close: bool,
 
     // The connection to the server.
@@ -154,19 +155,20 @@ var memory:  u64 = 0;
 var wake_fd: i32 = -1;
 var header = Header { .. };
 
+// Without a pipe the bytes are copied.
 fn new_pipe() -> Pipe {
     var fds: i32[2] = [-1, -1];
-    sys::check(sys::pipe2(fds[0], sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC) == 0, "pipe2");
+    if sys::pipe2(fds[0], sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC) != 0 { return Pipe { -1, -1 }; }
     return Pipe { fds[0], fds[1] };
 }
 
 fn stride() -> i64 { (conn_size + ROOM + 63) / 64 * 64 }
-fn new_memory(slots: i64) -> u64 {
+fn new_memory(slots: i64, pipes: i64) -> u64 {
     assert(header_size <= HEADER);
     let p = sys::shared_memory(HEADER + slots * stride());
     var h = Header { epoll: -1, running: -1, top: 0, slots: slots as! i32, hot: [-1; 2 + TRIES],
                        pipes: [Pipe { -1, -1 }; PIPES] };
-    for k in PIPES { h.pipes[k] = new_pipe(); }
+    for k in min(pipes, PIPES) { h.pipes[k] = new_pipe(); }
     put_header(p, h, header_size as u64);
     return p;
 }

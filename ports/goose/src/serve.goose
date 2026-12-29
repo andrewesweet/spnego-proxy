@@ -16,6 +16,7 @@ coro fn session() {
         let c = client::head();
         if c == answer::Cause.ClientGone { return; }
         if c != answer::Cause.None {
+            request::log_unread(answer::text(c).message);
             client::refuse(c);
             client::linger(conn::DRAIN);
             return;

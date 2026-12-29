@@ -69,6 +69,7 @@ const SIG_IGN = 1;
 
 const EINTR = 4;
 const EAGAIN = 11;
+const RLIMIT_NOFILE = 7;
 const EINVAL = 22;
 const EAFNOSUPPORT = 97;
 const ENETDOWN = 100;
@@ -100,6 +101,8 @@ extern "libc.so.6" {
     fn setsockopt(fd: i32, level: i32, opt: i32, v: const Linger&, len: u32) -> i32;
     fn getsockopt(fd: i32, level: i32, opt: i32, v: i32&, len: u32&) -> i32;
     fn shutdown(fd: i32, how: i32) -> i32;
+    fn getrlimit(what: i32, limits: u64&) -> i32;
+    fn setrlimit(what: i32, limits: const u64&) -> i32;
     fn recv(fd: i32, p: u8&, n: u64, flags: i32) -> i64;
     fn send(fd: i32, p: const u8&, n: u64, flags: i32) -> i64;
     fn send_from(fd: i32, p: u64, n: u64, flags: i32) -> i64 = "send";
@@ -170,6 +173,15 @@ fn poke_u64(p: u64, v: u64) { let x = v; copy_out(p, x, 8); }
 
 fn check(ok: bool, what: const u8[:]) {
     if !ok { abort(str(what, ": ", error_text(errno()))); }
+}
+
+// Raises the limit of open files as far as it goes, and gives it.
+fn raise_files() -> i64 {
+    var limit: u64[2] = [0, 0];
+    if getrlimit(RLIMIT_NOFILE, limit[0]) != 0 { return 0; }
+    limit[0] = limit[1];
+    setrlimit(RLIMIT_NOFILE, limit[0]);
+    return min(limit[1], 1 << 30) as! i64;
 }
 
 // Zeroed memory that no thread owns, so it survives the loss of a worker.
