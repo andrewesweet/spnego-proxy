@@ -51,13 +51,22 @@ type loopTunnel struct {
 	slot       int32
 	fds        [2]int32
 	watched    bool
-	left       bool
 	done       func()
 	list       *idleList
 	prev, next *tunnel
-	setup      *loopSetup
-	relay      *loopRelay
+	phase      loopPhase
 }
+
+// loopPhase is a *loopSetup, a *loopRelay or an openPhase, and nil outside a loop.
+type loopPhase interface {
+	waitsUnder(ctx context.Context) bool
+}
+
+type openPhase struct{}
+
+func (openPhase) waitsUnder(context.Context) bool { return false }
+
+func (t *loopTunnel) left() bool { return t.phase == nil }
 
 type loopHalf struct {
 	*transfer
@@ -185,8 +194,8 @@ func newTunnelLoop() (*tunnelLoop, error) {
 }
 
 func (t *tunnel) joinLoop(done func()) bool {
-	if t.loop.relay != nil {
-		t.joinRelay(done)
+	if r, ok := t.loop.phase.(*loopRelay); ok {
+		t.joinRelay(r, done)
 		return true
 	}
 	var conns [2]*net.TCPConn
@@ -219,7 +228,7 @@ func (l *tunnelLoop) join(t *tunnel, client, server *loopSocket, done func()) bo
 	fds := [2]int32{client.number(), server.number()}
 	s := l.shared.lock()
 	defer l.shared.unlock()
-	t.loop = loopTunnel{slot: s.takeSlot(t), fds: fds, done: done}
+	t.loop = loopTunnel{slot: s.takeSlot(t), fds: fds, done: done, phase: openPhase{}}
 	for side := range fds {
 		if err := l.control(syscall.EPOLL_CTL_ADD, t, side, epollIn); err != nil {
 			if side == 1 {
@@ -272,6 +281,7 @@ func (s *loopShared) takeSlot(t *tunnel) int32 {
 func (s *loopShared) freeSlot(t *tunnel) {
 	s.slots[t.loop.slot] = nil
 	s.free = append(s.free, t.loop.slot)
+	t.loop.slot = -1 // a second end must not free the slot of another tunnel
 }
 
 func (l *tunnelLoop) watchForce(ctx context.Context, s *loopShared) {
@@ -346,7 +356,7 @@ func (l *loopRun) turn(uintptr) bool {
 		for i := range n {
 			t := l.batch[i]
 			l.batch[i] = nil
-			if t == nil || t.loop.left {
+			if t == nil || t.loop.left() {
 				continue
 			}
 			side, events := int(l.events[i].Pad), l.events[i].Events
@@ -358,15 +368,14 @@ func (l *loopRun) turn(uintptr) bool {
 			if events&(syscall.EPOLLOUT|epollGone) != 0 {
 				t.halves[1-side].writable = true
 			}
-			if t.loop.setup != nil {
-				l.setUp(t, side, events)
-				continue
+			switch phase := t.loop.phase.(type) {
+			case *loopSetup:
+				l.setUp(t, phase, side, events)
+			case *loopRelay:
+				l.serveRelay(t, phase)
+			default:
+				l.advance(t)
 			}
-			if t.loop.relay != nil {
-				l.serveRelay(t)
-				continue
-			}
-			l.advance(t)
 		}
 		l.arm()
 		if n < len(l.events) {
@@ -405,21 +414,20 @@ func (s *loopShared) takeJoined() []*tunnel {
 
 func (l *loopRun) admit(joined []*tunnel) {
 	for _, t := range joined {
-		if u := t.loop.setup; u != nil {
+		switch phase := t.loop.phase.(type) {
+		case *loopSetup:
 			l.setups.push(t)
-			l.nextSetupEnd = earlier(l.nextSetupEnd, u.stepEnds)
-			continue
-		}
-		if r := t.loop.relay; r != nil {
-			l.await(t, r.waitBegan, r.s.cfg.ReadTimeout)
-			continue
-		}
-		if timeout := t.clock.timeout; timeout > 0 {
-			t.loop.list = l.idleListFor(timeout)
-			t.loop.list.push(t)
-		}
-		if t.halves[0].holds() || t.halves[1].holds() {
-			l.advance(t)
+			l.nextSetupEnd = earlier(l.nextSetupEnd, phase.stepEnds)
+		case *loopRelay:
+			l.await(t, phase, phase.waitBegan, phase.s.cfg.ReadTimeout)
+		default:
+			if timeout := t.clock.timeout; timeout > 0 {
+				t.loop.list = l.idleListFor(timeout)
+				t.loop.list.push(t)
+			}
+			if t.halves[0].holds() || t.halves[1].holds() {
+				l.advance(t)
+			}
 		}
 	}
 }
@@ -447,7 +455,7 @@ func (l *loopRun) arm() {
 	}
 	for _, li := range l.relays {
 		if li.head != nil {
-			next = earlier(next, li.head.loop.relay.waitEnds)
+			next = earlier(next, li.head.loop.phase.(*loopRelay).waitEnds)
 		}
 	}
 	if next.IsZero() {
@@ -470,7 +478,7 @@ func (l *loopRun) clocks() {
 				continue
 			}
 			if slices.ContainsFunc(forced, func(ctx context.Context) bool {
-				return t.force == ctx || t.loop.setup.waitsUnder(ctx) || t.loop.relay.waitsUnder(ctx)
+				return t.force == ctx || t.loop.phase.waitsUnder(ctx)
 			}) {
 				cut = append(cut, t)
 			}
@@ -479,11 +487,12 @@ func (l *loopRun) clocks() {
 	l.shared.unlock()
 	l.admit(joined)
 	for _, t := range cut {
-		if t.loop.setup != nil {
-			l.abandon(t)
-		} else if t.loop.relay != nil {
-			l.endRelay(t)
-		} else if !t.loop.left {
+		switch phase := t.loop.phase.(type) {
+		case *loopSetup:
+			l.abandon(t, phase)
+		case *loopRelay:
+			l.endRelay(t, phase)
+		case openPhase:
 			t.cut("shutdown")
 			for i := range t.halves {
 				t.reset(i)
@@ -516,7 +525,7 @@ func (l *loopRun) idled(t *tunnel) {
 			return
 		}
 	}
-	if t.loop.left {
+	if t.loop.left() {
 		return
 	}
 	t.loop.list.remove(t)
@@ -544,7 +553,7 @@ func (l *loopRun) look() {
 	now := time.Now()
 	for _, t := range watched {
 		t.loop.watched = false
-		if t.loop.left || t.clock.watches.Load() == 0 {
+		if t.loop.left() || t.clock.watches.Load() == 0 {
 			continue
 		}
 		if t.reason == "" {
@@ -561,13 +570,13 @@ func (l *loopRun) look() {
 				until := h.blockedUntil
 				h.writable = true
 				l.advance(t)
-				if !t.loop.left && t.reason == "" && h.blocked && h.blockedUntil.Equal(until) {
+				if !t.loop.left() && t.reason == "" && h.blocked && h.blockedUntil.Equal(until) {
 					h.destinationFailed = true
 					l.finish(t, i, os.ErrDeadlineExceeded)
 				}
 			}
 		}
-		if !t.loop.left {
+		if !t.loop.left() {
 			l.advance(t)
 		}
 	}
@@ -608,8 +617,9 @@ func (l *loopRun) leave(t *tunnel) {
 }
 
 func (l *loopRun) forget(t *tunnel) {
-	t.loop.left = true
-	l.shared.lock().freeSlot(t)
+	s := l.shared.lock()
+	t.loop.phase = nil
+	s.freeSlot(t)
 	l.shared.unlock()
 }
 

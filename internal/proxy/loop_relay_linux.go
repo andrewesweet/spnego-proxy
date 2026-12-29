@@ -42,7 +42,7 @@ type loopRelay struct {
 func (r *loopRelay) busy() bool { return r.fast.out != nil }
 
 func (r *loopRelay) waitsUnder(ctx context.Context) bool {
-	return r != nil && !r.busy() && r.s.ctx == ctx
+	return !r.busy() && r.s.ctx == ctx
 }
 
 func (s *ClientSession) joinsLoop() bool {
@@ -70,13 +70,13 @@ func (s *ClientSession) joinsLoop() bool {
 	s.proxyConn = nil
 	t := &tunnel{force: s.cfg.force}
 	t.halves[0].src, t.halves[1].src = clientSocket, serverSocket
-	t.loop.relay = &loopRelay{s: s}
+	t.loop.phase = &loopRelay{s: s}
 	s.tunnel = t
 	return true
 }
 
-func (t *tunnel) joinRelay(done func()) {
-	r, l := t.loop.relay, nextTunnelLoop()
+func (t *tunnel) joinRelay(r *loopRelay, done func()) {
+	l := nextTunnelLoop()
 	r.waitBegan = time.Now()
 	s := l.shared.lock()
 	t.loop.slot, t.loop.done = s.takeSlot(t), done
@@ -92,7 +92,7 @@ func (t *tunnel) joinRelay(done func()) {
 	if err != nil {
 		s.freeSlot(t)
 		l.shared.unlock()
-		t.leaveRelay()
+		t.leaveRelay(r)
 		return
 	}
 	s.joined = append(s.joined, t)
@@ -104,8 +104,7 @@ func (t *tunnel) joinRelay(done func()) {
 	l.shared.unlock()
 }
 
-func (l *loopRun) await(t *tunnel, now time.Time, timeout time.Duration) {
-	r := t.loop.relay
+func (l *loopRun) await(t *tunnel, r *loopRelay, now time.Time, timeout time.Duration) {
 	r.waitBegan = now
 	if li := t.loop.list; li != nil {
 		li.remove(t)
@@ -127,22 +126,21 @@ func (l *loopRun) await(t *tunnel, now time.Time, timeout time.Duration) {
 	t.loop.list.push(t)
 }
 
-func (l *loopRun) serveRelay(t *tunnel) {
-	r := t.loop.relay
-	for !t.loop.left {
+func (l *loopRun) serveRelay(t *tunnel, r *loopRelay) {
+	for !t.loop.left() {
 		switch {
 		case !r.busy() && t.halves[0].readable:
-			l.takeRequest(t)
+			l.takeRequest(t, r)
 		case r.busy() && t.halves[1].readable:
-			l.takeAnswer(t)
+			l.takeAnswer(t, r)
 		default:
 			return
 		}
 	}
 }
 
-func (l *loopRun) takeRequest(t *tunnel) {
-	r, client, server := t.loop.relay, t.halves[0].src.(*loopSocket), t.halves[1].src.(*loopSocket)
+func (l *loopRun) takeRequest(t *tunnel, r *loopRelay) {
+	client, server := t.halves[0].src.(*loopSocket), t.halves[1].src.(*loopSocket)
 	got, errno := l.readOnce(client.fd)
 	switch {
 	case errno == syscall.EAGAIN:
@@ -150,17 +148,17 @@ func (l *loopRun) takeRequest(t *tunnel) {
 		return
 	case errno != 0:
 		r.clientErr = client.opError("read", errno)
-		l.returnRelay(t)
+		l.returnRelay(t, r)
 		return
 	case len(got) == 0, r.s.ctx.Err() != nil:
-		l.endRelay(t)
+		l.endRelay(t, r)
 		return
 	}
 	t.halves[0].readable = len(got) == len(*l.buf) || t.halves[0].readToEnd
 	head := headEnd(got)
 	if head == 0 || head > loopHeadMost || isHeadRequest(got) || isConnectHead(got) || !rewriteRequest(&r.s.cfg, got[:head], &r.fast) {
 		r.fromClient = bytes.Clone(got)
-		l.returnRelay(t)
+		l.returnRelay(t, r)
 		return
 	}
 	whole := int64(len(got)-head) == r.fast.bodyLen
@@ -170,27 +168,27 @@ func (l *loopRun) takeRequest(t *tunnel) {
 	if !whole || r.notReusable != nil {
 		r.fast.release()
 		r.fromClient = bytes.Clone(got)
-		l.returnRelay(t)
+		l.returnRelay(t, r)
 		return
 	}
 	r.headLen = len(*r.fast.out)
 	out := append(*r.fast.out, got[head:]...)
 	*r.fast.out = out
-	l.await(t, time.Now(), r.s.cfg.ResponseTimeout)
+	l.await(t, r, time.Now(), r.s.cfg.ResponseTimeout)
 	n, errno := socketWrite(uintptr(server.fd), out)
 	if errno != 0 && errno != syscall.EAGAIN {
 		r.serverErr = server.opError("write", errno)
-		l.returnRelay(t)
+		l.returnRelay(t, r)
 		return
 	}
 	if n < len(out) {
 		r.toServer = bytes.Clone(out[n:])
-		l.returnRelay(t)
+		l.returnRelay(t, r)
 	}
 }
 
-func (l *loopRun) takeAnswer(t *tunnel) {
-	r, client, server := t.loop.relay, t.halves[0].src.(*loopSocket), t.halves[1].src.(*loopSocket)
+func (l *loopRun) takeAnswer(t *tunnel, r *loopRelay) {
+	client, server := t.halves[0].src.(*loopSocket), t.halves[1].src.(*loopSocket)
 	got, errno := l.readOnce(server.fd)
 	switch {
 	case errno == syscall.EAGAIN:
@@ -198,10 +196,10 @@ func (l *loopRun) takeAnswer(t *tunnel) {
 		return
 	case errno != 0:
 		r.serverErr = server.opError("read", errno)
-		l.returnRelay(t)
+		l.returnRelay(t, r)
 		return
 	case len(got) == 0:
-		l.returnRelay(t)
+		l.returnRelay(t, r)
 		return
 	}
 	t.halves[1].readable = len(got) == len(*l.buf) || t.halves[1].readToEnd
@@ -214,7 +212,7 @@ func (l *loopRun) takeAnswer(t *tunnel) {
 		}
 		if !ok || r.bodyLeft-int64(len(got)-head) >= spliceWorthwhile {
 			r.fromServer = bytes.Clone(got)
-			l.returnRelay(t)
+			l.returnRelay(t, r)
 			return
 		}
 		r.answering = true
@@ -232,38 +230,41 @@ func (l *loopRun) takeAnswer(t *tunnel) {
 	n, errno := socketWrite(uintptr(client.fd), out)
 	if errno != 0 && errno != syscall.EAGAIN {
 		r.clientErr = client.opError("write", errno)
-		l.returnRelay(t)
+		l.returnRelay(t, r)
 		return
 	}
 	switch {
 	case n < len(out):
 		r.toClient, r.fromServer = bytes.Clone(out[n:]), bytes.Clone(got)
-		l.returnRelay(t)
+		l.returnRelay(t, r)
 	case r.bodyLeft > 0:
-		l.await(t, now, r.s.cfg.ResponseTimeout)
+		l.await(t, r, now, r.s.cfg.ResponseTimeout)
 	case r.s.ctx.Err() != nil:
-		l.endRelay(t)
+		l.endRelay(t, r)
 	default:
 		r.fast.release()
 		r.answering = false
 		r.served++
-		l.await(t, now, r.s.cfg.ReadTimeout)
+		l.await(t, r, now, r.s.cfg.ReadTimeout)
 		if len(got) > 0 {
 			r.fromServer = bytes.Clone(got)
-			l.returnRelay(t)
+			l.returnRelay(t, r)
 		}
 	}
 }
 
 func (l *loopRun) expireRelays() {
 	for _, li := range l.relays {
-		for t := li.head; t != nil && !time.Now().Before(t.loop.relay.waitEnds); t = li.head {
-			r := t.loop.relay
+		for t := li.head; t != nil; t = li.head {
+			r := t.loop.phase.(*loopRelay)
+			if time.Now().Before(r.waitEnds) {
+				break
+			}
 			since := r.waitBegan
 			t.halves[0].readable, t.halves[1].readable = true, true
-			if l.serveRelay(t); !t.loop.left && r.waitBegan.Equal(since) {
+			if l.serveRelay(t, r); !t.loop.left() && r.waitBegan.Equal(since) {
 				r.waitExpired = true
-				l.returnRelay(t)
+				l.returnRelay(t, r)
 			}
 		}
 	}
@@ -277,24 +278,24 @@ func (l *loopRun) forgetRelay(t *tunnel) {
 	l.forget(t)
 }
 
-func (l *loopRun) endRelay(t *tunnel) {
+func (l *loopRun) endRelay(t *tunnel, r *loopRelay) {
 	l.forgetRelay(t)
-	t.loop.relay.fast.release()
+	r.fast.release()
 	_, _ = t.halves[0].src.Close(), t.halves[1].src.Close()
 	t.release()
 	t.loop.done()
 }
 
-func (l *loopRun) returnRelay(t *tunnel) {
+func (l *loopRun) returnRelay(t *tunnel, r *loopRelay) {
 	for side := range t.halves {
 		_ = l.control(syscall.EPOLL_CTL_DEL, t, side, 0)
 	}
 	l.forgetRelay(t)
-	t.leaveRelay()
+	t.leaveRelay(r)
 }
 
-func (t *tunnel) leaveRelay() {
-	r, place, done := t.loop.relay, t.place, t.loop.done
+func (t *tunnel) leaveRelay(r *loopRelay) {
+	place, done := t.place, t.loop.done
 	client, server := t.halves[0].src.(*loopSocket), t.halves[1].src.(*loopSocket)
 	go func() {
 		if next := r.resume(client, server); next != nil {

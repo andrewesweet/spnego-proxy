@@ -43,7 +43,7 @@ func (l *loopRun) holdTunnel(t *testing.T, timeout time.Duration) (client, serve
 func (t *tunnel) closeAfter(test *testing.T) {
 	test.Cleanup(func() {
 		for i := range t.halves {
-			if !t.loop.left {
+			if !t.loop.left() {
 				t.halves[i].drop()
 				_ = t.halves[i].src.Close()
 			}
@@ -122,7 +122,7 @@ func TestLoopIgnoresTheSecondEventOfAnEndedClient(t *testing.T) {
 	h.turn(0)
 	waitForDone(t, reached)
 	resetConn(h.client)
-	socket := h.t.loop.setup.socket
+	socket := h.u.socket
 	close(answer)
 	waitUnread(t, socket, len("HTTP/1.1 502"))
 	h.turn(0)

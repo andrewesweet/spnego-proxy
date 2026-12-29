@@ -28,11 +28,19 @@ const (
 	pause        = ""
 )
 
+func (t *tunnel) serves(client net.Addr) bool {
+	if t == nil {
+		return false
+	}
+	r, ok := t.loop.phase.(*loopRelay)
+	return ok && r.s.clientAddr == client.String()
+}
+
 func inLoop(client net.Addr) bool {
 	for _, l := range tunnelLoops.all {
 		s := l.shared.lock()
 		found := slices.ContainsFunc(s.slots, func(t *tunnel) bool {
-			return t != nil && t.loop.relay != nil && t.loop.relay.s.clientAddr == client.String()
+			return t.serves(client)
 		})
 		l.shared.unlock()
 		if found {
@@ -461,7 +469,7 @@ func (c *joinedClient) join(t *testing.T) {
 	for _, l := range tunnelLoops.all {
 		s := l.shared.lock()
 		for _, joined := range s.slots {
-			if joined != nil && joined.loop.relay != nil && joined.loop.relay.s.clientAddr == c.LocalAddr().String() {
+			if joined.serves(c.LocalAddr()) {
 				for _, fd := range joined.loop.fds {
 					if errno := socketOption(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 1); errno != 0 {
 						t.Error(errno)

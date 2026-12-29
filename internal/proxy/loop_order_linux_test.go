@@ -17,6 +17,7 @@ type heldLoop struct {
 	signal context.CancelFunc
 	client net.Conn
 	t      *tunnel
+	u      *loopSetup
 	ends   int
 	ended  chan struct{}
 }
@@ -41,6 +42,7 @@ func holdLoop(t *testing.T, cfg Config) *heldLoop {
 		t.Fatal("the loop refused a client")
 	}
 	h.t = l.shared.value.joined[0]
+	h.u = h.t.loop.phase.(*loopSetup)
 	return h
 }
 
@@ -182,9 +184,9 @@ func TestLoopHandsBackAPartOfTheRequest(t *testing.T) {
 	h.send(t, scriptConnect)
 	ep := h.ep
 	h.ep = -1
-	h.setUp(h.t, 0, epollIn)
+	h.setUp(h.t, h.u, 0, epollIn)
 	h.ep = ep
-	if u := h.t.loop.setup; !h.t.loop.left || u.sent || len(u.toSend) == 0 {
+	if u := h.u; !h.t.loop.left() || u.sent || len(u.toSend) == 0 {
 		t.Fatal("the test did not stop in the middle of the request")
 	}
 	close(read)
@@ -203,7 +205,7 @@ func TestLoopStopsARequestAtTheLimit(t *testing.T) {
 	h := holdLoop(t, cfg)
 	h.send(t, scriptConnect)
 	h.turn(0)
-	if u := h.t.loop.setup; h.t.loop.left || u.sent {
+	if u := h.u; h.t.loop.left() || u.sent {
 		t.Fatal("the test did not stop in the middle of the request")
 	}
 	time.Sleep(cfg.TunnelSetupTimeout)
