@@ -271,7 +271,9 @@ seconds, or for half of a shorter `-response-timeout`, the proxy ends its
 side of that connection, because the server may be reading the request to
 its end. It does not do so if only the end of the connection ends the answer,
 because a cut would then look like the end. The client gets the refusal with
-`Connection: close` and up to five seconds to end its upload. A 2xx or 3xx
+`Connection: close` and up to five seconds to end its upload. The proxy does
+not pass on a 407 from the upstream proxy: the client gets a 502 with
+`received-status=407` instead. A 2xx or 3xx
 is relayed beside the upload, and both connections stay usable if the
 body arrives in full. If the server ends its side after such an answer, the
 rest of the upload has five seconds. If the client ends the body early, the
@@ -577,8 +579,9 @@ seconds (`-cb-timeout`). The next attempt after that interval is a probe.
 Success clears the failure count. A failed probe starts another interval.
 A missing password alone does not count as a failed attempt. If no TGT is
 held, a missing or empty file gives 500 even while the breaker is open,
-because waiting does not help. Cached tickets
-can still serve traffic while the breaker is open or a login is in progress.
+because waiting does not help. If the file takes longer than 10 ms to read
+then, the client gets 503, unless the KDC has rejected the password.
+Cached tickets can still serve traffic while the breaker is open or a login is in progress.
 The proxy requests non-renewable TGTs and replaces them on demand.
 
 A KDC rejection (error 24) stops login with that password value.
