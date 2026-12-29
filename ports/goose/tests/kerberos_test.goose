@@ -4,9 +4,13 @@
 import std;
 import os;
 import base64;
+import ffi;
 import sys;
 import clock;
 import krb;
+import der;
+import derive;
+import attempt;
 import net;
 import conn;
 import shared;
@@ -16,11 +20,14 @@ import ticket;
 import answer;
 
 const HOUR = 3600;
+var dice = rng { 20261230 };
 const KEY_USE = 11;         // RFC 4120 7.5.1: the authenticator of an AP-REQ
 
 struct Encrypted { magic: i32, enctype: i32, kvno: u32, pad 4, text: krb::Data }
 
+extern "libkrb5.so.3" { fn krb5_free_keyblock_contents(ctx: u64, key: krb::Key&); }
 extern "libk5crypto.so.3" {
+    fn krb5_c_string_to_key_with_params(ctx: u64, enctype: i32, text: const krb::Data&, salt: const krb::Data&, params: const krb::Data&, key: krb::Key&) -> i32;
     fn krb5_c_decrypt(ctx: u64, key: const krb::Key&, use: i32, state: u64, from: const Encrypted&, to: krb::Data&) -> i32;
 }
 
@@ -129,6 +136,114 @@ fn test_authenticators(ctx: u64) {
     }
     ticket::shift = 0;
     print("ok authenticators: ", seen.len, " tokens, no pair twice, and each with the time of the clock");
+}
+
+// ---- the key of a password
+
+fn data_of(text: const u8[:]) -> krb::Data { krb::Data { magic: 0, length: text.len as! u32, data: sys::address_of(text[0]) } }
+
+fn some_bytes(n: i64) -> u8[>..] {
+    var out: u8[>..] = [];
+    for k in n { out.push((rand_int(dice, 255) + 1) as! u8); }
+    return out;
+}
+
+fn hex(bytes: const u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    for b in bytes { format_int(out, b, 16, 2, '0'); }
+    return out;
+}
+
+fn test_keys(ctx: u64) {
+    // RFC 3962, appendix B.
+    var long: u8[32] = [0; 32];
+    derive::key("password", "ATHENA.MIT.EDUraeburn", 1200, long);
+    assert(hex(long) == "55a6ac740ad17b4846941051e1e8b0a7548d93b0ab30a8bc3ff16280382b8c2a");
+    var made = 0;
+    for n in [1, 8, 19, 20, 55, 56, 63, 64, 65, 119, 120, 128, 129, 300, 4095] {
+        for enctype in [derive::AES128, derive::AES256] {
+            let password = some_bytes(n);
+            let salt = some_bytes(1 + n % 67);
+            let rounds = 4096 + n % 40;
+            var out: u8[..32] = [];
+            out.resize(if enctype == derive::AES256 { 32 } else { 16 }, 0);
+            derive::key(password, salt, rounds, out);
+            let params: u8[4] = [0, 0, 16, (rounds - 4096) as! u8];
+            var want = krb::Key { .. };
+            let a = data_of(password);
+            let b = data_of(salt);
+            let c = data_of(params);
+            let code = krb5_c_string_to_key_with_params(ctx, enctype as! i32, a, b, c, want);
+            if code != 0 { abort(krb::message(ctx, code)); }
+            if ffi::bytes(want.contents, want.length) != out { abort(str("the key of a password of ", n, " bytes is wrong")); }
+            krb5_free_keyblock_contents(ctx, want);
+            made += 1;
+        }
+    }
+    print("ok keys: ", made, " as the library makes them");
+}
+
+fn wrapped(tag: u8, content: const u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    der::wrap(out, tag, content);
+    return out;
+}
+
+fn info_entry(enctype: u8, more: const u8[:]) -> u8[>..] {
+    var number: u8[..3] = [2, 1, enctype];
+    return wrapped(0x30, str(wrapped(0xa0, number), more));
+}
+
+fn refusal_with(entries: const u8[:]) -> u8[>..] {
+    let info = wrapped(0x30, str(wrapped(0xa1, "\x02\x01\x13"), wrapped(0xa2, wrapped(0x04, wrapped(0x30, entries)))));
+    let other = wrapped(0x30, str(wrapped(0xa1, "\x02\x02\x00\x88"), wrapped(0xa2, wrapped(0x04, ""))));
+    let list = wrapped(0xac, wrapped(0x04, wrapped(0x30, str(other, info))));
+    return wrapped(0x7e, wrapped(0x30, str(wrapped(0xa0, "\x02\x01\x05"), wrapped(0xa1, "\x02\x01\x1e"), wrapped(0xa6, "\x02\x01\x19"), list)));
+}
+
+fn request_for(types: const u8[:]) -> u8[>..] {
+    let body = wrapped(0x30, str(wrapped(0xa0, "\x03\x05\0\0\0\0\x10"), wrapped(0xa8, wrapped(0x30, types))));
+    return wrapped(0x6a, wrapped(0x30, str(wrapped(0xa1, "\x02\x01\x05"), wrapped(0xa4, body))));
+}
+
+fn test_wanted() {
+    let request = request_for("\x02\x01\x12\x02\x01\x17");
+    let salt = wrapped(0xa1, wrapped(0x1b, "TEST.LOCALalice"));
+    let count = wrapped(0xa2, wrapped(0x04, "\0\0\x20\0"));
+    let plain = refusal_with(str(info_entry(18, salt), info_entry(17, salt)));
+    let one, known = attempt::wanted(plain, request);
+    assert(known && one.enctype == 18 && one.salt == "TEST.LOCALalice" && one.rounds == 4096 && der::krb_error(plain) == 25);
+    let two, counted = attempt::wanted(refusal_with(info_entry(18, str(salt, count))), request);
+    assert(counted && two.rounds == 8192);
+    // krb5.conf prefers 17. A key of type 18 would turn that around.
+    let other = request_for("\x02\x01\x11\x02\x01\x12");
+    let three, turned = attempt::wanted(plain, other);
+    let four, kept = attempt::wanted(refusal_with(info_entry(17, salt)), other);
+    assert(!turned && kept && four.enctype == 17);
+    let nobody = wrapped(0xa2, wrapped(0x04, "\0\0\0\0"));
+    let few = wrapped(0xa2, wrapped(0x04, "\0\0\x0f\xff"));
+    let many = wrapped(0xa2, wrapped(0x04, "\x7f\0\0\0"));
+    // Not asked for, not known, without a salt, with a count that is none, and first in the list all the same.
+    for entry in [info_entry(17, salt)[..], info_entry(23, salt), info_entry(18, ""), info_entry(18, str(salt, nobody)), info_entry(18, str(salt, many)), info_entry(18, str(salt, few))] {
+        let w, bad = attempt::wanted(refusal_with(str(entry, info_entry(18, salt))), request);
+        assert(!bad);
+    }
+    let sealed = wrapped(0xa6, wrapped(0x30, str(wrapped(0xa0, "\x02\x01\x11"), wrapped(0xa2, wrapped(0x04, "secret")))));
+    let reply = wrapped(0x6b, wrapped(0x30, str(wrapped(0xa0, "\x02\x01\x05"), sealed)));
+    assert(attempt::sealed_with(reply) == 17 && attempt::sealed_with(plain) == -1);
+    // Damaged and cut replies are read without a failed check.
+    var taken = 0;
+    for k in 100000 {
+        var bad: u8[>..] = [];
+        if k % 2 == 0 { bad.append(plain); } else { bad.append(reply); }
+        for n in 1 + rand_int(dice, 3) { bad[rand_int(dice, bad.len)] = rand_int(dice, 256) as! u8; }
+        let cut = if k % 5 == 0 { rand_int(dice, bad.len) } else { bad.len };
+        let w, good = attempt::wanted(bad[..cut], request);
+        if good { taken += 1; }
+        attempt::sealed_with(bad[..cut]);
+        der::krb_error(bad[..cut]);
+    }
+    print("ok wanted keys: 100000 damaged replies, ", taken, " of them still name a key");
 }
 
 // ---- refusals
@@ -247,6 +362,8 @@ fn main() {
     shared::create();
     ticket::create();
     test_spn();
+    test_keys(ticket::ctx);
+    test_wanted();
     test_authenticators(ticket::ctx);
     test_refusals();
     test_close(ticket::ctx);

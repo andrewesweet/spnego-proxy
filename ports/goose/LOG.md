@@ -12,6 +12,10 @@ What was decided and why, what the compiler does wrong, what is not proved, and 
   worker adopts the rest. A guardian thread that touches no connection waits for the worker.
 - **Kerberos messages are built by libkrb5 and carried by Goose.** The step functions of libkrb5 do no input or
   output. The proxy asks the breaker before each packet, and knows what it has sent.
+- **The key of a password is made in Goose** for the AES types with SHA-1, from the block functions of
+  libcrypto (`src/derive.goose`). libkrb5 gets it in a keytab in memory. It still makes the key itself for every
+  other type, for a reply without a salt and for an unusual count of rounds. It refuses less than 4,096.
+  The key must have the first type of the request, because libkrb5 moves the types of a keytab to the front.
 - **A login blocks a thread of its own.** So does reading the password file, because it may be a pipe.
 - **Plain tunnels use `splice`.** A pipe belongs to a connection only while bytes wait in it. The number of
   pipes is fixed at the start, so that a tunnel works without a free descriptor. Without a pipe it copies.
