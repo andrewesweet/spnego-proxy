@@ -547,6 +547,11 @@ pub fn Session.wrote(mut s: Session, taken: Taken, now: u64) {
     }
 }
 
+/// Whether a client that takes nothing is about to lose part of its answer.
+pub fn Session.owes_answer(s: Session) -> bool {
+    s.client.waiting() > 0 && (s.phase is .Closing || (s.phase is .Exchange && s.client.stuck_since != NEVER))
+}
+
 /// Whether another look at the session would change nothing after its bytes went out:
 /// it only waits for a request, or for the start of an answer.
 pub fn Session.is_settled(s: Session) -> bool {

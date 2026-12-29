@@ -1466,43 +1466,110 @@ test "OpenSSL keeps no data back that no event would announce" {
     }
 }
 
+/// The limit that the kernel has for this socket.
+fn unsent_limit(fd: i32) -> u64 needs { Sockets } {
+    let found = std.bytes.Bytes.zeroed(4)
+    let len = AddrLen { value: 4 }
+    assert Sockets.get_bytes(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, mut found.slice_mut(0, 4), mut len) == 0
+    std.bytes.load_u32_le(found.view_of(), 0).to_u64()
+}
+
+/// One turn of the loop if something comes within a millisecond.
+fn Rig.soon(mut r: Rig)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    if (std.sys.Poll.wait(mut r.l.poller, mut r.ready, .Some(MS)) ?? 0) > 0 { r.turn() }
+}
+
 test "the socket of a client gets the limit for unsent bytes and loses it with the answer" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let fd = Sockets.socket(AF_INET, SOCKET_KIND, 0)?
         for most in [65_536u32, 0] {
             limit_unsent(fd, most)
-            let found: std.bytes.Bytes = std.bytes.Bytes.zeroed(4)
-            let len = AddrLen { value: 4 }
-            assert Sockets.get_bytes(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, mut found.slice_mut(0, 4), mut len) == 0
-            assert found.view_of() == [0, 0, (most >> 16).to_u8(), 0]
+            assert unsent_limit(fd) == most.to_u64()
         }
         close_raw(fd)
 
+        // Only a TCP socket has such a limit, so this client comes by TCP.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
+        let port = try std.sys.Net.local_port(listener)
+        let door = wire_on(std.os.into_raw(move listener))
+        let dialed = std.sys.Net.connect(std.sys.SocketAddr.parse_ip("127.0.0.1", port.ok() ?? 0)?, .None)?
+        let _ = try std.sys.Net.set_nonblocking(dialed, true)
+        let client = wire_on(std.os.into_raw(move dialed))
+        let guest = guest_at(door) ?? Wire.new()
+        assert guest.fd >= 0
+        close_wire(door)
         let r = new_rig()?
-        let far = r.without_tls()
-        r.go_back(.Head)
-        say(mut r.client, GET_ONE)
-        r.go_on()
-        far.tx.push_str("HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\nContent-Length: 3000000\r\n\r\n")
-        far.tx.push_bytes(pattern(3_000_000))
+        let _ = r.hub.active.fetch_add(1, .SeqCst)
+        r.l.admit(r.hub, guest.fd, 0, false)
+        say(mut client, GET_ONE)
+        for _ in 0..RIG_TURNS {
+            if r.l.slots[1].session.phase is .Token { break }
+            r.soon()
+        }
+        let far = r.meet_server(1)
+        far.tx.push_str("HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\nContent-Length: 20000000\r\n\r\n")
+        far.tx.push_bytes(pattern(20_000_000))
         // The client reads nothing yet, and its room bounds what is held for it.
         for _ in 0..RIG_TURNS {
             let _ = flush(mut far)
-            r.go_on()
+            r.soon()
         }
-        let room = r.l.slots[0].session.most_down()
-        assert room < MOST_HELD && r.l.slots[0].session.work[0].unsent.to_u64() == room
-        assert r.l.slots[0].session.client.waiting() <= room && far.waiting() > 0
+        let room = r.l.slots[1].session.most_down()
+        assert room < MOST_HELD && unsent_limit(r.l.slots[1].session.client.fd) == room
+        assert r.l.slots[1].session.client.waiting() <= room && far.waiting() > 0
+        // From now on only the socket's own word that it has room moves the answer.
         for _ in 0..20_000 {
-            if r.client.rx.len() > 3_000_000 { break }
+            if client.rx.len() > 20_000_000 { break }
             let _ = flush(mut far)
-            r.go_on()
-            let _ = read_wire(mut r.client)
+            r.soon()
+            let _ = read_wire(mut client)
         }
-        let start = head_end(r.client.rx.view_of(), 0) ?? 0
-        assert r.client.rx.view_range(start, r.client.rx.len()) == pattern(3_000_000).view_of()
-        assert r.l.slots[0].session.phase is .Head && r.l.slots[0].session.work[0].unsent == 0
+        let start = head_end(client.rx.view_of(), 0) ?? 0
+        assert client.rx.view_range(start, client.rx.len()) == pattern(20_000_000).view_of()
+        assert r.l.slots[1].session.phase is .Head && unsent_limit(r.l.slots[1].session.client.fd) == 0
+        close_wire(client)
         close_wire(far)
         r.end()
+    }
+}
+
+test "a client gets the part of a refusal that finds room before the limit" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        // More of the refusal is on its way, the proxy has all of it, or it already closes.
+        for (size, closing) in [(3_000_000u64, false), (400_000, false), (400_000, true)] {
+            std.sys.Clock.Test.reset()
+            let r = new_rig()?
+            r.go_back(.Head)
+            say(mut r.client, "CONNECT peer.example:443 HTTP/1.1\r\nHost: peer.example:443\r\n\r\n")
+            r.go_on()
+            let far = r.meet_server(0)
+            far.tx.push_str("HTTP/1.1 403 Forbidden\r\nContent-Length: $size\r\n\r\n")
+            far.tx.push_bytes(pattern(size))
+            for _ in 0..RIG_TURNS {
+                let _ = flush(mut far)
+                r.go_on()
+            }
+            let before = r.l.slots[0].session.client.passed
+            assert r.l.slots[0].session.client.waiting() > 0
+            if closing {
+                r.l.slots[0].session.begin_closing(0)
+                r.l.serve(r.hub, 0, 0)
+            }
+            let limit = r.l.due_of(r.hub, 0)
+            assert limit == 5 * SECOND
+            // The client makes room, and the loop hears only its clock.
+            assert read_wire(mut r.client)
+            std.sys.Clock.Test.advance(std.time.Duration { ns: limit.to_i64() })
+            r.l.fire_timers(r.hub, limit)
+            assert r.is_live() && r.l.slots[0].session.client.passed > before
+            assert r.l.due_of(r.hub, 0) == 2 * limit
+            // Nothing gets out before the limit after that.
+            std.sys.Clock.Test.advance(std.time.Duration { ns: limit.to_i64() })
+            r.l.fire_timers(r.hub, 2 * limit)
+            assert !r.is_live()
+            close_wire(far)
+            r.end()
+        }
     }
 }

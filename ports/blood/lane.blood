@@ -1529,6 +1529,10 @@ fn Lane.overdue(mut l: Lane, hub: Hub, i: u64, now: u64)
             l.meet(hub, i, move need, now)
             if !l.slots[i].live { return }
         }
+        if l.presses_on(i, now) {
+            l.serve(hub, i, now)
+            return
+        }
         if l.due_of(hub, i) <= now {
             let need = l.slots[i].session.expire(hub.config, now)
             l.meet(hub, i, move need, now)
@@ -1547,6 +1551,14 @@ fn Lane.hears(mut l: Lane, i: u64, now: u64) -> bool needs { std.sys.Net, Socket
     let down = l.slots[i].session.reads_server() && l.read_server(i)
     if !(up || down) || l.slots[i].session.is_blocked() { return false }
     l.slots[i].session.progress(now)
+    true
+}
+
+/// Tries once more to write what the client would lose now. A socket takes bytes
+/// again some time before it reports that it does.
+fn Lane.presses_on(mut l: Lane, i: u64, now: u64) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
+    if !l.slots[i].session.owes_answer() || !flush(mut l.slots[i].session.client) { return false }
+    l.slots[i].session.wrote(Taken { server: false, client: true }, now)
     true
 }
 
