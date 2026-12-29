@@ -130,6 +130,7 @@ func (w *b235CyclingWriter) stopAndWait() {
 func (w *b235CyclingWriter) writeCount() int { return int(w.writes.Load()) }
 
 func (w *b235CyclingWriter) verdict(err error) error {
+	w.stopAndWait()
 	if err != nil && w.ambiguous {
 		return notMeasured("pipe writer timing or reader turnover uncertain: %w", err)
 	}

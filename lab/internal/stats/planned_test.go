@@ -2,6 +2,7 @@ package stats
 
 import (
 	"math"
+	"slices"
 	"strconv"
 	"testing"
 )
@@ -81,5 +82,33 @@ func TestPlannedMissingPairs(t *testing.T) {
 		case r.PValue != 1.0/8 || r.HolmP != 3.0/8:
 			t.Errorf("wrong adjustment: %+v", r)
 		}
+	}
+}
+
+func TestOrderOfBlocksDoesNotMoveTheInterval(t *testing.T) {
+	var samples []Sample
+	var plan []string
+	for i := range 12 {
+		id := strconv.Itoa(i)
+		plan = append(plan, id)
+		samples = append(samples,
+			Sample{Block: id, Contestant: "a", Metrics: map[string]float64{"m": 1 + float64(i*i)/100}},
+			Sample{Block: id, Contestant: "b", Metrics: map[string]float64{"m": 1}})
+	}
+	compare := func() Result {
+		c, err := Compare(samples, Options{Resamples: 25, Seed: 7, Plan: map[string][]string{"m": plan}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.Results[0]
+	}
+	first := compare()
+	slices.Reverse(plan)
+	slices.Reverse(samples)
+	if second := compare(); second.CILow != first.CILow || second.CIHigh != first.CIHigh {
+		t.Errorf("another order gives %g to %g, want %g to %g", second.CILow, second.CIHigh, first.CILow, first.CIHigh)
+	}
+	if plan[0] != "11" {
+		t.Error("Compare changed the caller's plan")
 	}
 }
