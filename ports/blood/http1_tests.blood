@@ -1018,6 +1018,8 @@ test "a request head after another one is read as if it came alone" {
     let sections = [
         "Host: a.example\r\n", "host: a.example\r\n", "Host: a.example\r\nX: 1\r\n", "Host: a.example\r\nX: 2\r\n", "", "X:\r\n"
         "Host: a.example\r\nContent-Length: 3 \r\nConnection: \tclose\r\n", "Host: a.example\n", "Host : a.example\r\n", "X: a\x07b\r\n", " X: 1\r\n"
+        // As long as others above, and still not the same.
+        "Hos: aa.example\r\n", "Host: a.exa\r\nX:\r\n", "Host: a.example\r\nX 1:\r\n", "X: acb\r\n", "Host: a.example\r\nX:\x012\r\n", "X: 11\r\n"
     ]
     let heads: Vec<Vec<u8>> = []
     for line in lines {
