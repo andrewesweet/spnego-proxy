@@ -6,6 +6,7 @@ import net;
 import blob;
 import http;
 import conn;
+import pipe;
 import answer;
 import breaker;
 import request;
@@ -76,16 +77,17 @@ fn look() -> http::Seen {
             conn::cur.seen += used;
             if seen != http::Seen.Part { return seen; }
         }
-        let n = net::receive(conn::cur.client, net::WIRE);
+        let n = net::receive(conn::cur.client, pipe::GLANCE);
         if n <= 0 { return http::Seen.Part; }
         blob::append(conn::cur.inbox, net::wire[..n]);
     }
 }
 
 // Whether the kept connection to the server is still of use. A server that says
-// anything without a request is not listened to any more.
+// anything without a request is not listened to any more. It is read all the same: a
+// close with unread bytes is a reset, which may overtake the acknowledgement of the answer.
 fn watch_server() {
-    if conn::cur.server.fd >= 0 && net::receive(conn::cur.server, 1) != 0 { conn::close_server(); }
+    if conn::cur.server.fd >= 0 && net::receive(conn::cur.server, net::WIRE) != 0 { conn::close_server(); }
 }
 
 // Waits for the next request head and puts it into request::text. ClientGone means

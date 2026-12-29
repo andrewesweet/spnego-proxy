@@ -13,8 +13,8 @@ What was decided and why, what the compiler does wrong, what is not proved, and 
 - **Kerberos messages are built by libkrb5 and carried by Goose.** The step functions of libkrb5 do no input or
   output. The proxy asks the breaker before each packet, and knows what it has sent.
 - **A login blocks a thread of its own.** So does reading the password file, because it may be a pipe.
-- **Plain tunnels use `splice`.** A pipe belongs to a connection only while bytes wait in it. The number of
-  pipes is fixed at the start, so that a tunnel works without a free descriptor. Without a pipe it copies.
+- **Plain sockets use `splice`** for much data in a tunnel, and for content whose framing stays as it is. A pipe
+  belongs to a connection only while bytes wait in it. Without a pipe, or a free descriptor for one, it copies.
 - `--stack-reserve 16M`: the default reserves 2 GB of address space for each data stack, and a process with
   many threads can meet a limit there.
 

@@ -4,6 +4,7 @@ import net;
 import blob;
 import http;
 import conn;
+import pipe;
 import answer;
 import request;
 import response;
@@ -60,7 +61,7 @@ fn listen() -> Heard {
                 return Heard.Head;
             }
         }
-        let n = net::receive(conn::cur.server, net::WIRE);
+        let n = net::receive(conn::cur.server, pipe::GLANCE);
         if n == 0 { return Heard.Nothing; }
         if n < 0 { return Heard.End; }
         blob::append(conn::cur.back, net::wire[..n]);
@@ -159,7 +160,15 @@ fn upload() -> bool {
         blob::skip(conn::cur.inbox, feed_up(piece));
         return true;
     }
+    let moved = if conn::cur.up == http::Framing.Length { pipe::relay(conn::cur.flows[0], conn::cur.client, conn::cur.server, conn::cur.up_left) } else { 0 };
+    if moved > 0 {
+        conn::cur.up_begun = true;
+        conn::cur.up_left -= moved;
+        conn::cur.up_done = conn::cur.up_left == 0;
+        return true;
+    }
     let n = net::receive(conn::cur.client, net::WIRE);
+    if n >= pipe::GLANCE { conn::cur.flows[0].bulk = true; }
     if n > 0 {
         let used = feed_up(net::wire[..n]);
         blob::append(conn::cur.inbox, net::wire[used..n]);
@@ -198,6 +207,7 @@ fn on_head() {
 fn begin(r: const http::Response&, connect: bool) {
     conn::cur.down = r.body;
     conn::cur.down_left = max(r.length, 0);
+    conn::cur.flows[1] = conn::Flow { pipe: -1, bulk: r.length > net::WIRE, .. };
     conn::cur.down_parts = http::Chunks { .. };
     conn::cur.server_close = r.close;
     let to = if r.body == http::Framing.Chunked && conn::cur.minor == 0 { http::Framing.Close }
@@ -259,6 +269,20 @@ fn feed_down(bytes: const u8[:]) -> i64 {
     return used;
 }
 
+// Moves content that goes on as it came.
+fn relay_down() -> i64 {
+    let sized = conn::cur.down == http::Framing.Length;
+    if !sized && conn::cur.down_to != http::Framing.Close || conn::cur.down == http::Framing.Chunked { return 0; }
+    let n = pipe::relay(conn::cur.flows[1], conn::cur.server, conn::cur.client, if sized { conn::cur.down_left } else { pipe::SIZE });
+    if n == 0 { return 0; }
+    conn::cur.down_since = net::now;
+    if sized {
+        conn::cur.down_left -= n;
+        if conn::cur.down_left == 0 { end_content(); }
+    }
+    return n;
+}
+
 fn download() -> bool {
     if conn::cur.stage == conn::Stage.Head {
         match listen() {
@@ -273,7 +297,10 @@ fn download() -> bool {
     if net::held(conn::cur.client) > 0 { return false; }
     let waiting = blob::len(conn::cur.back);
     if waiting > 0 { feed_waiting(min(waiting, net::WIRE)); return true; }
+    let moved = relay_down();
+    if moved > 0 { return true; }
     let n = net::receive(conn::cur.server, net::WIRE);
+    if n >= pipe::GLANCE { conn::cur.flows[1].bulk = true; }
     if n == 0 { return false; }
     if n < 0 {
         if conn::cur.down == http::Framing.Close && !conn::cur.server.gone { end_content(); } else { broken(); }

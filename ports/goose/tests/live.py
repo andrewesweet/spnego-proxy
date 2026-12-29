@@ -982,7 +982,7 @@ def adopt(work, use, kdc, tls):
     for b in bads:
         b.sendall(bytes(4500))
         until("the echo", lambda: b.recv(65536))
-    files = p.files()
+    files, _ = p.files()
     flood = Flood(tunnel)
     until("bytes in flight", lambda: flood.got > 10)
     for b in bads:
@@ -999,7 +999,10 @@ def adopt(work, use, kdc, tls):
     assert p.get("http://keep.test/", keep)[0] == 200
     # Two for each lost connection: the client and the server.
     # Two more for the tunnel that has ended.
-    until(f"the descriptors, {p.files()} of {files}", lambda: p.files() == files - 10, 2)
+    until(f"the descriptors, {p.files()} of {files}", lambda: p.files()[0] == files - 10, 2)
+    # A new worker takes the free pipes over: one for each direction, beside the two outputs.
+    pipes = p.files()[1]
+    assert pipes <= 6, f"{pipes} descriptors of pipes"
     # The places are free again: 7 at once, of which one is held.
     slow.close()
     more = [p.client() for _ in range(6)]

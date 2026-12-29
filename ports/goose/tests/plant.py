@@ -68,7 +68,7 @@ PLANTS = {
     "no-write-clock": [("tunnel.goose", "    if first || second { finish(", "    if false { finish("),
                        ("tunnel.goose", "    return first || second;\n", "    return false;\n")],
     "no-idle-clock": [("tunnel.goose", "let idle = max(conn::cur.idle, conn::cur.server.part) +", "let idle = net::now +")],
-    "small-pieces": [("tunnel.goose", "0, conn::PIPE_SIZE, SPLICE)", "0, 4096, SPLICE)")],
+    "small-pieces": [("pipe.goose", "0, room as u64, SPLICE)", "0, 4096, SPLICE)")],
     "lost-place": [("events.goose", "        if place != conn::Place.None { release(place); }\n", "")],
     "lost-mutex": [("shared.goose", "mutexattr_setrobust(attr[0], 1);", "mutexattr_setrobust(attr[0], 0);")],
     "late-stop": [("events.goose", "    // A message to the lost worker may have been read and not acted upon.\n    sys::wake(wake);\n", "")],

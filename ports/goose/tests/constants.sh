@@ -37,13 +37,14 @@ same() { # FILE PREFIX NAME...: FILE's NAME is PREFIXNAME in C
 	done
 }
 # shellcheck disable=SC2046
-same sys "" $(sed -n 's/^const \([A-Z_0-9a-z]*\) *=.*/\1/p' sys.goose | grep -v '^SYS_IOCTL$')
+same sys "" $(sed -n 's/^const \([A-Z_0-9a-z]*\) *=.*/\1/p' sys.goose | grep -v '^SYS_')
 while read -r file name there; do
 	value=$(sed -n "s/^const $name *= *\([^;]*\);.*/\1/p" "$file.goose")
 	[ -n "$value" ] || { echo "$file.goose has no $name" >&2; exit 1; }
 	echo "_Static_assert((unsigned long)($there) == (unsigned long)($value), \"$file::$name\");"
 done <<'TABLE'
 sys SYS_IOCTL SYS_ioctl
+sys SYS_FCNTL SYS_fcntl
 tls TLS1_2 TLS1_2_VERSION
 tls MODE_PARTIAL_AND_MOVING_WRITE SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER
 tls NO_PARTIAL_WILDCARDS_NEVER_SUBJECT X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT

@@ -110,6 +110,7 @@ fn read() -> Next, answer::Cause {
     conn::cur.expects = r.expects;
     conn::cur.up = r.body;
     conn::cur.up_left = max(r.length, 0);
+    conn::cur.flows[0] = conn::Flow { pipe: -1, bulk: r.length > net::WIRE, .. };
     conn::cur.up_parts = http::Chunks { .. };
     conn::cur.up_done = r.body == http::Framing.None;
     conn::cur.up_stop = false;

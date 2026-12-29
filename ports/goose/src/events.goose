@@ -7,6 +7,7 @@ import net;
 import blob;
 import conn;
 import client;
+import pipe;
 import tunnel;
 import dial;
 import serve;
@@ -130,8 +131,8 @@ fn follow_up(k: i64) {
 fn bury(k: i64) {
     dial::forget();
     conn::drop_tries();
-    tunnel::give_pipe(conn::cur.flows[0]);
-    tunnel::give_pipe(conn::cur.flows[1]);
+    pipe::give(conn::cur.flows[0]);
+    pipe::give(conn::cur.flows[1]);
     conn::close_server();
     conn::close_client();
     blob::drop(conn::cur.inbox);
@@ -396,7 +397,7 @@ fn adopt() -> i64 {
         ready.push(k);
         store(k);
     }
-    for p in conn::PIPES { if !used[p] && conn::header.pipes[p].r >= 0 { tunnel::renew(p); tunnel::free.push(p); } }
+    for p in conn::PIPES { if !used[p] && conn::header.pipes[p].r >= 0 { pipe::renew(p); pipe::free.push(p); } }
     return lost;
 }
 

@@ -310,7 +310,10 @@ class Proxy:
         return c
 
     def files(self):
-        return len(os.listdir(f"/proc/{self.p.pid}/fd"))
+        """How many descriptors it has besides pipes, and how many of pipes."""
+        here = Path(f"/proc/{self.p.pid}/fd")
+        kinds = [os.readlink(x).startswith("pipe:") for x in here.iterdir()]
+        return kinds.count(False), kinds.count(True)
 
     def signal(self):
         self.p.send_signal(signal.SIGTERM)
