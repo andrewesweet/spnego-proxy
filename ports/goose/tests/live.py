@@ -5,6 +5,7 @@
 
 test.sh live builds the binaries, with the plants that a case needs.
 """
+import fcntl
 import os
 import pty
 import re
@@ -588,6 +589,9 @@ def control(work, use):
 # ---- FEAT-TUNNEL-3
 
 def calls(work, use):
+    ends = os.pipe()
+    size = fcntl.fcntl(ends[0], fcntl.F_GETPIPE_SZ)
+    assert size == 65536, f"other programs of this user hold so many pipes that a new one has only {size} bytes"
     kdc = Kdc(work)
     data = os.urandom(1 << 20)
     for limit in ("5m", "0"):

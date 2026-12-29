@@ -40,6 +40,8 @@ the tree, which then says `(devel)`.
 
 **Descriptors.** The proxy raises its soft limit of open files to the hard one. It runs fewer loops if the
 limit is below 32 for each. Each loop has at most 16 pipes for tunnels. A tunnel without a pipe copies.
+Linux gives a user 1,024 pipes of full size (`fs.pipe-user-pages-soft`), which is enough for 64 loops. Later pipes
+hold 8 KiB, and a tunnel then needs eight times as many system calls.
 
 **Kerberos.** The proxy asks the KDCs that `krb5.conf` lists for the realm. If there are none it looks for
 them in DNS. `dns_lookup_kdc = false` forbids that, and without the setting it is on. Messages go over TCP

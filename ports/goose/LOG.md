@@ -133,5 +133,8 @@ What Goose lacks, compared with other languages:
 ## Known weaknesses
 
 - A worker that is lost leaves the TLS session and the buffers of the lost connection in the C heap.
+- The pipes count against a limit of the user, whether they are used or not. Beyond it Linux makes them small, and
+  tunnels get slower. Many proxies of one user reach it, or one with more than 64 loops. FEAT-TUNNEL-3 failed for this
+  reason once, beside a run of `conform`: 513 calls instead of 65. 1,100 open pipes of another process show the same.
 - A login thread that is lost does not free its libkrb5 objects, and does not wipe its copy of the password.
 - The place of a name lookup is lost if its thread breaks a check. There are 64 places.
