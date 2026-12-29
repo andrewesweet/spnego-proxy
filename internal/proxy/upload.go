@@ -142,7 +142,7 @@ func (u *upload) stop() error {
 		_ = u.server.SetWriteDeadline(time.Now())
 		u.end(<-u.sent)
 		if overTLS && u.err == nil {
-			if tc.transport.hasKept() {
+			if tc.transport.kept.any() {
 				u.err = errUploadStopped
 			} else {
 				tc.transport.keeps.Store(false)
