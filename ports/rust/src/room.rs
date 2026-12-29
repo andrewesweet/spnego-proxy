@@ -42,6 +42,11 @@ impl<'a> Room<'a> {
         self.size == OPEN
     }
 
+    /// A tunnel has no bound, whatever the requests before it left behind.
+    pub(crate) fn forget(reader: &TcpStream) {
+        let _ = SockRef::from(reader).set_tcp_notsent_lowat(0);
+    }
+
     /// As much as may be read for it at once.
     pub(crate) fn size(&self) -> usize {
         self.size as usize
