@@ -15,6 +15,7 @@ const answerPause = 5 * time.Second
 
 type responseConn struct {
 	net.Conn
+	reader    *headReader
 	timeout   time.Duration
 	expired   bool
 	waitBegan time.Time
@@ -30,7 +31,9 @@ type responseConn struct {
 }
 
 func newResponseConn(conn net.Conn, timeout time.Duration) *responseConn {
-	return &responseConn{Conn: conn, timeout: timeout}
+	c := &responseConn{Conn: conn, timeout: timeout}
+	c.reader = newHeadReader(c)
+	return c
 }
 
 func (c *responseConn) Read(b []byte) (int, error) {

@@ -86,7 +86,7 @@ func rewriteRequest(cfg *Config, head []byte, fr *fastRequest) bool {
 
 func (s *ClientSession) sendsIfSilent(headLen int, bodyLen int64) bool {
 	_, direct := s.proxyConn.Conn.(*directConn)
-	return direct && s.upstreamReader.Buffered() == 0 && int64(headLen)+bodyLen <= int64(s.reqReader.Reader.Buffered())
+	return direct && s.proxyConn.reader.Buffered() == 0 && int64(headLen)+bodyLen <= int64(s.reqReader.Reader.Buffered())
 }
 
 func (s *ClientSession) relayFast(fr fastRequest) bool {
@@ -120,7 +120,7 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 }
 
 func (s *ClientSession) relayFastReply(sent []byte, up *upload, body *uploadBody) bool {
-	r := s.upstreamReader
+	r := s.proxyConn.reader
 	head := r.peekHead()
 	isHEAD := isHeadRequest(sent)
 	if up != nil && up.finished() && up.err == nil {
@@ -207,23 +207,23 @@ func (s *ClientSession) sendFastResponse(out []byte, bodyLen int64) bool {
 		out = append(out, headerConnection+": "+connectionClose+crlf...)
 	}
 	out = append(out, crlf...)
-	part, _ := s.upstreamReader.Peek(int(min(bodyLen, int64(s.upstreamReader.Reader.Buffered()))))
+	part, _ := s.proxyConn.reader.Peek(int(min(bodyLen, int64(s.proxyConn.reader.Reader.Buffered()))))
 	out = append(out, part...)
-	_, _ = s.upstreamReader.Discard(len(part))
+	_, _ = s.proxyConn.reader.Discard(len(part))
 	return s.finishFastResponse(out, bodyLen-int64(len(part))) && !closing
 }
 
 func (s *ClientSession) finishFastResponse(out []byte, rest int64) bool {
 	_, err := s.conn.Write(out)
-	if read := min(rest, int64(len(s.upstreamReader.src.pushed))); err == nil && read > 0 {
-		_, err = copyExactly(s.conn, s.upstreamReader, read)
+	if read := min(rest, int64(len(s.proxyConn.reader.src.pushed))); err == nil && read > 0 {
+		_, err = copyExactly(s.conn, s.proxyConn.reader, read)
 		rest -= read
 	}
 	if err == nil {
 		rest, err = spliceBody(s.conn, s.proxyConn.Conn, rest, s.cfg.ResponseTimeout)
 	}
 	if err == nil {
-		_, err = copyExactly(s.conn, s.upstreamReader, rest)
+		_, err = copyExactly(s.conn, s.proxyConn.reader, rest)
 	}
 	if err != nil {
 		logForwardError(err, s.proxyConn.RemoteAddr(), s.conn.RemoteAddr())

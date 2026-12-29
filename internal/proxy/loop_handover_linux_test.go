@@ -111,7 +111,6 @@ func (l *tunnelLoop) holdRelay(t *testing.T, readTimeout time.Duration) *heldRel
 	cfg.ReadTimeout, cfg.loopAfter = readTimeout, loopAfterRequests
 	s := newClientSession(t.Context(), near, cfg)
 	s.proxyConn = newResponseConn(newDirectConn(far), cfg.ResponseTimeout)
-	s.upstreamReader = newHeadReader(s.proxyConn)
 	s.plain = loopAfterRequests
 	if !s.joinsLoop() {
 		t.Fatal("the client cannot join a loop")

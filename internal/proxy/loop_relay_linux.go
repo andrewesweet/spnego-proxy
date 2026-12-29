@@ -47,7 +47,7 @@ func (r *loopRelay) waitsUnder(ctx context.Context) bool {
 
 func (s *ClientSession) joinsLoop() bool {
 	if s.plain++; s.plain < s.loopAfter || s.proxyConn == nil || s.ctx.Err() != nil ||
-		s.reqReader.Buffered() > 0 || s.upstreamReader.Buffered() > 0 || !haveTunnelLoops() {
+		s.reqReader.Buffered() > 0 || s.proxyConn.reader.Buffered() > 0 || !haveTunnelLoops() {
 		return false
 	}
 	client, ok1 := s.conn.(*directConn)
@@ -66,8 +66,8 @@ func (s *ClientSession) joinsLoop() bool {
 	}
 	_, _ = client.Close(), server.Close()
 	s.reqReader.release()
-	s.upstreamReader.release()
-	s.proxyConn, s.upstreamReader = nil, nil
+	s.proxyConn.reader.release()
+	s.proxyConn = nil
 	t := &tunnel{force: s.cfg.force}
 	t.halves[0].src, t.halves[1].src = clientSocket, serverSocket
 	t.loop.relay = &loopRelay{s: s}
@@ -328,8 +328,7 @@ func (r *loopRelay) resume(client, server *loopSocket) *tunnel {
 	s.reqReader = newHeadReader(s.conn)
 	s.reqReader.src.pushed = r.fromClient
 	s.proxyConn = newResponseConn(newDirectConn(upstream), s.cfg.ResponseTimeout)
-	s.upstreamReader = newHeadReader(s.proxyConn)
-	s.upstreamReader.src.pushed = r.fromServer
+	s.proxyConn.reader.src.pushed = r.fromServer
 	s.tunnel, s.first, s.plain = nil, 1, 0
 	if r.served >= loopAfterRequests*4 {
 		s.loopAfter = loopAfterRequests
