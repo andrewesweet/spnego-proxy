@@ -9,6 +9,7 @@ import conn;
 import shared;
 import breaker;
 import attempt;
+import source;
 import answer;
 namespace ticket;
 
@@ -24,6 +25,11 @@ fn wall() -> i64 { time_ns() / 1000000000 }
 
 fn create() { krb::krb5_init_context(ctx); }
 
+fn destroy() {
+    krb::krb5_free_creds(ctx, creds);
+    krb::krb5_free_context(ctx);
+}
+
 fn because(text: const u8[:]) { detail.clear(); detail.append(text); }
 
 // Asks the breaker, and starts the attempt that it admits.
@@ -37,7 +43,9 @@ fn judge(after_challenge: bool, again: bool) -> breaker::Way {
         let expired, a = breaker::expire(hub.state, hub.ends, net::now);
         late = expired;
         first = a;
-        if after_challenge {
+        if hub.closed {
+            way = breaker::Way.Refuse;
+        } else if after_challenge {
             let w, r, b = breaker::challenged(hub.state, net::now, wall(), conn::cur.serial, conn::cur.waited, again);
             way = w;
             refresh = r;
@@ -111,6 +119,7 @@ coro fn credential() -> answer::Cause {
     conn::cur.waited = false;
     let way = judge(false, false);
     if way == breaker::Way.Serve { return answer::Cause.None; }
+    if hub.closed { because(source::CLOSED); return answer::Cause.Credentials; }
     if way == breaker::Way.Refuse { because("the circuit breaker is open"); return refuse(breaker::Value.Unread, 0); }
     let waited = wait();
     if waited != answer::Cause.None { return waited; }

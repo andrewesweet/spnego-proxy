@@ -25,14 +25,16 @@ struct Hub {
     tgt:         u64,           // krb5_creds of the login, owned here
     service:     u64,           // krb5_creds for the upstream proxy, owned here
     tokens:      i64,           // tokens made so far
-    marked_len:  i64,           // of the rejected password behind the hub, -1 for none
+    typed_len:   i64,           // of the password from the terminal, -1 for none
+    marked_len:  i64,           // of the rejected password, -1 for none
     warned_at:   i64,           // last warning about it
     served:      i64,           // client connections that have a place
     above:       i64,           // those that wait for one or are being refused
     stop_at:     i64,           // the stop signal came, 0 before
     loops:       i64,
     loops_left:  i64,
-    told:        i64,        // loops that know of the stop
+    told:        i64,           // loops that know of the stop
+    closed:      bool,          // the credentials are gone
     forced:      bool,          // the drain time was over before the work
     deaf:        bool,          // a loop has stopped to listen for want of a place
     retry_at:    i64,           // after a failed accept, 0 without one
@@ -67,16 +69,18 @@ fn size_of_lookup() -> i64 { let one: Lookup[>..] = [Lookup { .. }]; return byte
 var base: u64 = 0;
 
 fn value_at() -> u64 { base + (HUB + hub_size) as u64 }
-fn why_at(id: i64) -> u64 { value_at() + (VALUE + id % breaker::RING * TEXT) as u64 }
-fn lookup_at(k: i64) -> u64 { value_at() + (VALUE + TEXTS + k * lookup_size) as u64 }
+fn typed_at() -> u64 { value_at() + VALUE }
+fn why_at(id: i64) -> u64 { value_at() + (2 * VALUE + id % breaker::RING * TEXT) as u64 }
+fn lookup_at(k: i64) -> u64 { value_at() + (2 * VALUE + TEXTS + k * lookup_size) as u64 }
 
 fn create() {
-    base = sys::shared_memory(HUB + hub_size + VALUE + TEXTS + LOOKUPS * lookup_size);
+    base = sys::shared_memory(HUB + hub_size + 2 * VALUE + TEXTS + LOOKUPS * lookup_size);
     var attr: u8[16] = [0; 16];
     mutexattr_init(attr[0]);
     mutexattr_setrobust(attr[0], 1);
     sys::check(mutex_init(base, attr[0]) == 0, "pthread_mutex_init");
     var h = Hub { .. };
+    h.typed_len = -1;
     h.marked_len = -1;
     put_hub(base + HUB, h, hub_size as u64);
 }
@@ -111,6 +115,33 @@ fn mark(h: Hub&, value: const u8[:]) {
     assert(value.len <= VALUE);
     if value.len > 0 { sys::copy_out(value_at(), value[0], value.len as u64); }
     h.marked_len = value.len;
+}
+
+// The password from the terminal is here only, and not in every thread.
+fn keep_typed(value: const u8[:]) {
+    var h = Hub { .. };
+    with(h) {
+        if value.len > 0 { sys::copy_out(typed_at(), value[0], value.len as u64); }
+        h.typed_len = value.len;
+    };
+}
+
+fn read_typed(out: u8[..VALUE]&) -> bool {
+    out.clear();
+    var h = Hub { .. };
+    with(h) {
+        if h.typed_len > 0 {
+            out.push_n(0, h.typed_len);
+            sys::copy_in(out[0], typed_at(), h.typed_len as u64);
+        }
+    };
+    return h.typed_len > 0;
+}
+
+fn wipe_passwords(h: Hub&) {
+    sys::wipe(value_at(), 2 * VALUE);
+    h.typed_len = -1;
+    h.marked_len = -1;
 }
 
 fn put_why(id: i64, text: const u8[:]) {

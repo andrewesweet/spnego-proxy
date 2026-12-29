@@ -1,0 +1,838 @@
+#!/usr/bin/env python3
+"""The native rules that need a KDC, a network or the whole process.
+
+    live.py plain=BINARY [PLANT=BINARY...] CASE...
+
+test.sh live builds the binaries, with the plants that a case needs.
+"""
+import os
+import pty
+import re
+import select
+import socket
+import ssl
+import struct
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import lab
+from lab import Kdc, Proxy, Upstream, answer, echo, ending, threaded, until
+
+LOST = "event loop lost and started again"
+
+
+# ---- STD-N1
+
+def early_data(work, use):
+    kdc, up = Kdc(work), Upstream()
+    p = Proxy(use["plain"], kdc, up)
+    assert p.get()[0] == 200 and p.get(extra="Early-Data: 1\r\n")[0] == 200
+    assert "early-data" not in up.heads[0].lower()
+    assert re.findall(r"(?i)early-data: *(\S+)", up.heads[1]) == ["1"]
+    p.stop()
+
+
+# ---- FEAT-AUTH-5
+
+def terminal(work, use):
+    kdc, up = Kdc(work), Upstream()
+    command = [use["plain"], "-addr", "127.0.0.1:8181", "-proxy", f"localhost:{up.port}", "-user", "alice", "-realm", "TEST.LOCAL",
+               "-config", str(kdc.conf)]
+    pipe = subprocess.run(command, capture_output=True, input=b"x\n", timeout=5)
+    assert pipe.returncode == 1 and b"Password: " not in pipe.stderr
+
+    pid, tty = pty.fork()
+    if pid == 0:
+        os.execv(command[0], command)
+    seen = b""
+    while b"Password: " not in seen:
+        seen += os.read(tty, 4096)
+    time.sleep(0.1)
+    os.write(tty, lab.PASSWORD.encode() + b"\n")
+    while b"listening" not in seen:
+        seen += os.read(tty, 4096)
+    after = seen.split(b"Password: ", 1)[1]
+    assert after.startswith(b"\r\n") and lab.PASSWORD.encode() not in seen
+    with socket.create_connection(("127.0.0.1", 8181)) as c:
+        c.sendall(b"GET http://far.test/ HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert answer(c)[0] == 200
+    assert kdc.seen == ["as", "proof", "tgs"]
+    # No thread has the typed password in its memory but the shared page.
+    os.kill(pid, 15)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+
+
+# ---- FEAT-AUTH-7
+
+def rejection(work, use):
+    kdc, up = Kdc(work), Upstream()
+    p = Proxy(use["plain"], kdc, up, "-cb-threshold", "20")
+    for name, what, status in [("skew", 37, 503), ("a text with the words", (60, "KDC_ERR_PREAUTH_FAILED"), 503), ("no answer", "drop", 503)]:
+        before = kdc.count("proof")
+        kdc.rule = lambda kind: what if kind == "proof" else None
+        assert p.get()[0] == status, name
+        assert kdc.count("proof") == before + 1, name
+        # The same password is tried again, so it was not marked.
+        assert p.get()[0] == status and kdc.count("proof") == before + 2, name
+        p.stop()
+        p = Proxy(use["plain"], kdc, up, "-cb-threshold", "20")
+    kdc.socket.shutdown(socket.SHUT_RDWR), kdc.socket.close()
+    port, seen = kdc.port, len(kdc.seen)
+    assert p.get()[0] == 503 and len(kdc.seen) == seen
+    kdc.socket, _ = lab.listener("127.0.0.1", port, kdc.serve)
+    kdc.rule = lambda kind: 37 if kind == "proof" else None
+    assert p.get()[0] == 503
+    kdc.rule = lambda kind: None
+    assert p.get()[0] == 200 and not p.said("KDC rejected the configured password; refusing Kerberos logins until the password changes")
+    p.stop()
+
+    p = Proxy(use["plain"], kdc, up, "-cb-threshold", "20")
+    kdc.rule = lambda kind: 24 if kind == "proof" else None
+    before = kdc.count("proof")
+    assert p.get()[0] == 500 and p.get()[0] == 500 and kdc.count("proof") == before + 1
+    p.stop()
+
+
+# ---- FEAT-BREAKER-3
+
+def burst(work, use):
+    kdc, up = Kdc(work), Upstream()
+    p = Proxy(use["plain"], kdc, up, "-cb-threshold", "1", "-cb-timeout", "2s", loops=4)
+    gate = threading.Event()
+    gate.then = "drop"
+    kdc.rule = lambda kind: gate
+    clients = [p.ask("GET http://far.test/ HTTP/1.1\nHost: x\n\n") for _ in range(10)]
+    until("ten requests in one attempt", lambda: len(p.said("proxy request")) == 10 and kdc.seen)
+    time.sleep(0.3)
+    for c in clients:
+        c.setblocking(False)
+        try:
+            raise AssertionError(f"an answer before the attempt has ended: {c.recv(100)}")
+        except BlockingIOError:
+            c.settimeout(5)
+    assert kdc.seen == ["as"]
+    gate.set()
+    begin = time.monotonic()
+    got = [answer(c) for c in clients]
+    spread = time.monotonic() - begin
+    assert {g[0] for g in got} == {503} and len({g[2] for g in got}) == 1 and spread < 0.5
+    assert all("Proxy-Status: spnego-proxy; error=proxy_internal_error" in g[1] and "\nVia" not in g[1] and "\nDate" not in g[1] for g in got)
+    assert kdc.seen == ["as"] and up.contacts == 0
+    print(f"  closed: 10 callers, 1 attempt, the same refusal for all within {spread * 1000:.0f} ms")
+
+    time.sleep(2.1)
+    kdc.seen.clear()
+    kdc.most = 0
+    gate = threading.Event()
+    kdc.rule = lambda kind: gate
+    clients = [p.ask("GET http://far.test/ HTTP/1.1\nHost: x\n\n") for _ in range(5)]
+    until("the probe", lambda: len(p.said("proxy request")) == 15 and kdc.seen)
+    time.sleep(0.3)
+    assert kdc.seen == ["as"] and p.said("circuit breaker state change", to="half-open")
+    gate.set()
+    assert [answer(c)[0] for c in clients] == [200] * 5
+    assert kdc.seen == ["as", "proof", "tgs"] and kdc.most == 1
+    p.stop()
+    print("  half-open: 5 callers, 1 login, 5 successes, 1 message under way at most")
+
+
+# ---- FEAT-BREAKER-4
+
+def close(work, use):
+    kdc, up = Kdc(work), Upstream()
+    for threshold in ("0", "3"):
+        p = Proxy(use["closing"], kdc, up, "-cb-threshold", threshold) if threshold != "0" else Proxy(use["closing"], kdc, up)
+        assert p.get()[0] == 200
+        p.stop()
+        assert len(p.said("planted: the source is closed")) == 1 and not p.said("failed to close the credential source")
+    # A close that fails: an attempt whose client has left is still running.
+    kdc.rule = lambda kind: "silent"
+    p = Proxy(use["closing"], kdc, up)
+    c = p.ask("GET http://far.test/ HTTP/1.1\nHost: x\n\n")
+    until("the attempt", lambda: kdc.seen[-1] == "as")
+    lab.abort(c)
+    time.sleep(0.2)
+    p.stop()
+    assert len(p.said("planted: the source is closed")) == 1
+    assert len(p.said("failed to close the credential source", error="a Kerberos attempt was still running")) == 1
+
+
+# ---- FEAT-RULE-69
+
+def grant(work, use):
+    kdc, up = Kdc(work), Upstream()
+    trigger = work / "trigger"
+    p = Proxy(use["grant"], kdc, up, "-cb-threshold", "2", "-cb-timeout", "1s", env={"PLANT": str(trigger)})
+    trigger.touch()
+    assert p.get()[0] == 503 and not trigger.exists() and up.contacts == 0
+    assert not p.said("circuit breaker state change")
+    trigger.touch()
+    # The second failure in a row opens the breaker, so the first one was counted once.
+    assert p.get()[0] == 503 and not trigger.exists()
+    until("open", lambda: p.said("circuit breaker state change", to="open"))
+    assert kdc.count("tgs") == 2 and up.contacts == 0
+    time.sleep(1.1)
+    assert p.get()[0] == 200 and kdc.count("tgs") == 3 and kdc.count("proof") == 1
+    p.stop()
+
+
+# ---- FEAT-RULE-49
+
+class Dns:
+    """Answers SRV questions with the records given, and knows no other name."""
+
+    def __init__(self):
+        self.records, self.silent, self.asked = [], False, []
+        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.udp.bind(("127.0.0.1", 53))
+        threaded(self.serve)
+
+    def serve(self):
+        while True:
+            q, a = self.udp.recvfrom(4096)
+            at, labels = 12, []
+            while q[at]:
+                labels.append(q[at + 1:at + 1 + q[at]].decode())
+                at += 1 + q[at]
+            kind = int.from_bytes(q[at + 1:at + 3], "big")
+            self.asked.append((".".join(labels), kind))
+            if self.silent:
+                continue
+            found = self.records if kind == 33 else []
+            out = q[:2] + (b"\x85\x80" if found else b"\x85\x83") + b"\0\1" + len(found).to_bytes(2, "big") + b"\0\0\0\0" + q[12:at + 5]
+            for priority, weight, port, host in found:
+                name = b"".join(bytes([len(x)]) + x.encode() for x in host.split(".") if x) + b"\0"
+                data = priority.to_bytes(2, "big") + weight.to_bytes(2, "big") + port.to_bytes(2, "big") + name
+                out += b"\xc0\x0c\0\x21\0\1\0\0\0\0" + len(data).to_bytes(2, "big") + data
+            self.udp.sendto(out, a)
+
+    def srv(self):
+        return [name for name, kind in self.asked if kind == 33]
+
+
+def discovery(work, use):
+    kdc, up, dns = Kdc(work), Upstream(), Dns()
+    where = {"on": " dns_lookup_kdc = true\n", "off": " dns_lookup_kdc = false\n", "absent": ""}
+    conf = {k: kdc.write_conf(k, "", v) for k, v in where.items()}
+    listed = kdc.write_conf("listed", f"  kdc = 127.0.0.1:{kdc.port}\n", where["on"])
+    met = []
+
+    def other(name):
+        def serve(c):
+            met.append(name)
+            c.close()
+        return lab.listener("127.0.0.1", 0, serve)[1]
+
+    def fresh(which):
+        met.clear(), dns.asked.clear(), kdc.seen.clear()
+        return Proxy(use["plain"], kdc, up, conf=which)
+
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        closed = s.getsockname()[1]
+    later, last = other("later"), other("last")
+
+    # The lowest priority number that can be reached, on the port that DNS names.
+    dns.records = [(30, 9, last, "localhost"), (10, 0, closed, "localhost"), (20, 1, kdc.port, "localhost"), (20, 60, kdc.port, "localhost"),
+                   (30, 0, later, "localhost")]
+    for which in ("on", "absent"):
+        p = fresh(conf[which])
+        time.sleep(0.3)
+        assert not dns.srv(), "a question before any request"
+        assert p.get()[0] == 200 and kdc.seen == ["as", "proof", "tgs"] and not met
+        assert set(dns.srv()) == {"_kerberos._tcp.TEST.LOCAL"}
+        asked = len(dns.srv())
+        assert p.get()[0] == 200 and len(dns.srv()) == asked, "a question outside an attempt"
+        p.stop()
+    # A KDC of the file wins.
+    dns.records = [(1, 1, later, "localhost")]
+    p = fresh(listed)
+    assert p.get()[0] == 200 and not met and not dns.srv()
+    p.stop()
+    # Nothing found is as bad as nobody there.
+    for records in ([(0, 0, 0, ".")], [], [(1, 1, closed, "localhost")]):
+        dns.records = records
+        p = fresh(conf["on"])
+        status, head, body = p.get()
+        assert status == 503 and b"failed to acquire a SPNEGO" in body and "Retry-After: 1\r" in head + "\r" and dns.srv()
+        p.stop()
+    p = fresh(conf["off"])
+    assert p.get()[0] == 503 and not dns.srv()
+    p.stop()
+    print("  priority, port, listed KDC, no service, no records and the switch")
+    # A silent resolver holds a request until L, and not longer.
+    dns.silent = True
+    p = fresh(conf["on"])
+    begin = time.monotonic()
+    c = p.client(40)
+    assert p.get(c=c)[0] == 503
+    took = time.monotonic() - begin
+    assert 29 < took < 31.5, took
+    dns.silent = False
+    dns.records = [(20, 1, kdc.port, "localhost")]
+    assert p.get()[0] == 200
+    p.stop()
+    print(f"  a silent resolver ended the attempt after {took:.1f} s, and the next one worked")
+
+
+# ---- FEAT-TUNNEL-1
+
+def cut_by_time(p):
+    """Nothing else moves here, so the clocks of silence and of the write end together."""
+    return p.said("tunnel closed", reason="write_timeout") + p.said("tunnel closed", reason="idle_timeout")
+
+
+def paced(c, pieces, pause):
+    for piece in pieces:
+        c.sendall(piece)
+        time.sleep(pause)
+
+
+def idle(work, use):
+    kdc = Kdc(work)
+    wrong = subprocess.run([use["plain"], "-addr", "127.0.0.1:0", "-proxy", "localhost:1", "-idle-timeout", "-1s"], capture_output=True, timeout=5)
+    assert wrong.returncode == 1 and b"idle-timeout" in wrong.stderr
+    far = []
+    up = Upstream(tunnel=lambda c, rest: far.append(c))
+
+    def tunnel(p, **more):
+        c = p.connect(**more)
+        s = until("the far side", lambda: far and far.pop())
+        s.settimeout(8)
+        return c, s
+
+    p = Proxy(use["plain"], kdc, up, "-idle-timeout", "0")
+    c, s = tunnel(p)
+    time.sleep(3)
+    c.sendall(b"still here")
+    assert s.recv(100) == b"still here"
+    c.close(), s.close()
+    p.stop()
+
+    p = Proxy(use["plain"], kdc, up, "-idle-timeout", "1s")
+    failed = []
+
+    def one_way(swap):
+        a, b = tunnel(p)
+        a, b = (b, a) if swap else (a, b)
+        sent = [bytes([k]) * 1000 for k in range(12)]
+        t = threaded(paced, a, sent, 0.3)
+        got = b""
+        while len(got) < 12000:
+            got += b.recv(65536)
+        t.join()
+        if got != b"".join(sent):
+            failed.append("one way")
+        a.close(), b.close()
+
+    def slow():
+        # 1.5 MB at 100 KB each 0.3 s: more than the sockets hold, for over 4 s.
+        a, b = tunnel(p, rcvbuf=65536)
+        data = os.urandom(1500000)
+        threaded(b.sendall, data)
+        got = b""
+        while len(got) < len(data):
+            got += a.recv(100000)
+            time.sleep(0.02)
+            if len(got) % 5 == 0:
+                time.sleep(0.2)
+        if got != data:
+            failed.append("slow reader")
+        a.close(), b.close()
+
+    one_way(False)
+    one_way(True)
+    slow()
+    # A reader that stops: the far side fills everything, and both sides end.
+    a, b = tunnel(p, rcvbuf=65536)
+    begin = time.monotonic()
+    try:
+        while True:
+            b.sendall(bytes(65536))
+    except (ConnectionResetError, BrokenPipeError):
+        took = time.monotonic() - begin
+    assert 0.9 < took < 2.5, took
+    assert ending(a)[1] == "reset"
+    until("the log", lambda: cut_by_time(p))
+    p.stop()
+    assert not failed, failed
+
+
+# ---- FEAT-TUNNEL-2 and FEAT-TLS-3
+
+def tls_upstream(work, version, tunnel):
+    if not (work / "ca.pem").exists():
+        lab.certificates(work)
+    return Upstream(tls=lab.server_context(work, version), tunnel=tunnel)
+
+
+def tls_flags(work):
+    return ["-upstream-tls", "-upstream-ca", str(work / "ca.pem"), "-spn", "HTTP/localhost"]
+
+
+def half_close(work, use):
+    kdc = Kdc(work)
+    big = os.urandom(300000)
+    facts = {}
+
+    def plain(c, rest):
+        got, how = ending(c)
+        facts["plain"] = (rest + got, how)
+        c.sendall(big)
+        c.close()
+
+    def new(c, rest):
+        got = rest + c.recv(65536)
+        while piece := c.recv(65536):       # b"" is a close_notify, a bare end raises
+            got += piece
+        facts["1.3"] = got
+        c.sendall(big)
+        c.unwrap()
+        c.close()
+
+    def old(c, rest):
+        got = rest + c.recv(65536)
+        c.settimeout(0.7)
+        try:
+            c.recv(1)
+            facts["1.2 early end"] = True
+        except TimeoutError:
+            facts["1.2 early end"] = False
+        c.settimeout(8)
+        c.sendall(big)
+        c.unwrap()          # sends close_notify and waits for the other one
+        facts["1.2"] = got
+        c.close()
+
+    for name, up in [("plain", Upstream(tunnel=plain)), ("1.3", tls_upstream(work, ssl.TLSVersion.TLSv1_3, new)),
+                     ("1.2", tls_upstream(work, ssl.TLSVersion.TLSv1_2, old))]:
+        p = Proxy(use["plain"], kdc, up, "-idle-timeout", "5s", *(tls_flags(work) if up.tls else []))
+        c = p.connect()
+        c.sendall(b"the whole question")
+        c.shutdown(socket.SHUT_WR)
+        got, how = ending(c)
+        assert got == big and how == "end", (name, len(got), how)
+        until(name, lambda: name in facts)
+        until("the log", lambda: p.said("tunnel closed", reason="completed"))
+        p.stop()
+        print(f"  {name}: the client ended first, and the reply came whole")
+    assert facts["plain"] == (b"the whole question", "end")
+    assert facts["1.3"] == facts["1.2"] == b"the whole question" and facts["1.2 early end"] is False
+
+    for name, version in [("plain", None), ("1.3", ssl.TLSVersion.TLSv1_3), ("1.2", ssl.TLSVersion.TLSv1_2)]:
+        gate = threading.Event()
+        still = lambda c, rest: gate.wait(20)
+        up = tls_upstream(work, version, still) if version else Upstream(tunnel=still)
+        p = Proxy(use["plain"], kdc, up, "-idle-timeout", "1s", *(tls_flags(work) if version else []))
+        c = p.connect()
+        begin = time.monotonic()
+        try:
+            while True:
+                c.sendall(bytes(65536))
+        except (ConnectionResetError, BrokenPipeError):
+            took = time.monotonic() - begin
+        assert 0.9 < took < 3, (name, took)
+        # The server acknowledges nothing more, so its side ends after F.
+        until("the log", lambda: cut_by_time(p), 7)
+        gate.set()
+        p.stop()
+        print(f"  {name}: a server that never reads ended the blocked write after {took:.1f} s")
+
+
+def record(work, use):
+    """One record that takes longer than T, byte by byte, in both directions."""
+    kdc = Kdc(work)
+    data = os.urandom(16000)
+    raw = {}
+
+    class Slow(Upstream):
+        def serve(self, c):
+            # TLS by hand, so that the bytes of a record can be paced.
+            into, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+            t = self.tls.wrap_bio(into, out, server_side=True)
+
+            def step(f, *a):
+                while True:
+                    try:
+                        got = f(*a)
+                        c.sendall(out.read())
+                        return got
+                    except ssl.SSLWantReadError:
+                        c.sendall(out.read())
+                        more = c.recv(65536)
+                        if not more:
+                            raise ConnectionError from None
+                        into.write(more)
+
+            step(t.do_handshake)
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += step(t.read, 65536)
+            step(t.write, b"HTTP/1.1 200 OK\r\n\r\n")
+            t.write(data)
+            whole = out.read()
+            raw["record"] = len(whole)
+            n = len(whole) // 16 + 1
+            for at in range(0, len(whole), n):
+                c.sendall(whole[at:at + n])
+                time.sleep(0.25)
+            got = b""
+            while len(got) < 2000000:
+                time.sleep(0.002)
+                got += step(t.read, 65536)
+            raw["up"] = got
+            raw["socket"] = c
+
+    lab.certificates(work)
+    for version in (ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2):
+        raw.clear()
+        up = Slow(tls=lab.server_context(work, version))
+        p = Proxy(use["plain"], kdc, up, "-idle-timeout", "1s", *tls_flags(work))
+        c = p.connect()
+        begin = time.monotonic()
+        got = b""
+        while len(got) < len(data):
+            got += c.recv(65536)
+        took = time.monotonic() - begin
+        assert got == data and took > 3, took
+        upload = os.urandom(2000000)
+        threaded(c.sendall, upload)
+        until("the upload", lambda: "socket" in raw, 20)
+        assert raw["up"] == upload
+        # The transport fails while the proxy writes: the server resets with bytes unread.
+        broken = threading.Event()
+
+        def flood_on():
+            try:
+                while True:
+                    c.sendall(bytes(65536))
+            except (ConnectionResetError, BrokenPipeError):
+                broken.set()
+
+        threaded(flood_on)
+        time.sleep(0.3)
+        lab.abort(raw["socket"])
+        assert broken.wait(5)
+        until("the log", lambda: p.said("tunnel closed", reason="remote_aborted"))
+        p.stop()
+        print(f"  {version.name}: a record of {raw['record']} bytes took {took:.1f} s with T = 1 s, and a failed write ended both sides")
+
+
+class Commanded:
+    """A TLS server that sends a key update for each line k on its input. Each goes on
+    after the pauses of the iterator that pace() gives, one byte after each pause."""
+
+    def __init__(self, work):
+        self.pace = lambda: iter(())
+        with socket.create_server(("127.0.0.1", 0)) as s:
+            inner = s.getsockname()[1]
+        self.s = subprocess.Popen(["openssl", "s_server", "-accept", f"127.0.0.1:{inner}", "-cert", work / "server.pem", "-key",
+                                   work / "server.key", "-tls1_3"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.said = b""
+        threaded(self.read)
+        until("the server", lambda: b"ACCEPT" in self.said)
+
+        def serve(c):
+            far = socket.create_connection(("127.0.0.1", inner))
+            threaded(lab.guarded, lambda c: [far.sendall(b) for b in iter(lambda: c.recv(65536), b"")], c)
+            while got := far.recv(65536):
+                at = 0
+                for at, pause in enumerate(self.pace(), 1):
+                    time.sleep(pause)
+                    c.sendall(got[at - 1:at])
+                c.sendall(got[at:])
+
+        self.socket, self.port = lab.listener("127.0.0.1", 0, serve)
+
+    def read(self):
+        while got := os.read(self.s.stdout.fileno(), 65536):
+            self.said += got
+
+    def say(self, text):
+        self.s.stdin.write(text)
+        self.s.stdin.flush()
+
+
+def control(work, use):
+    """Records without payload do not keep a tunnel open longer than they take."""
+    kdc = Kdc(work)
+    lab.certificates(work)
+
+    def lasted(pace, updates):
+        up = Commanded(work)
+        p = Proxy(use["plain"], kdc, up, "-idle-timeout", "1s", *tls_flags(work))
+        opening = threaded(lambda: (until("the CONNECT", lambda: b"CONNECT far.test" in up.said), up.say(b"HTTP/1.1 200 OK\r\n\r\n")))
+        c = p.connect()
+        begin = time.monotonic()
+        opening.join()
+        up.pace = pace
+        for _ in range(updates):
+            up.say(b"k\n")
+            if updates > 1:
+                time.sleep(0.3)
+        assert ending(c) == (b"", "reset")
+        took = time.monotonic() - begin
+        p.stop()
+        up.s.kill()
+        return took
+
+    # The proxy may see the end only after the last update of the loop.
+    whole = lasted(lambda: iter(()), 4)
+    # The header alone takes longer than T.
+    slow = lasted(lambda: iter([0.3] * 8 + [0.05] * 13), 1)
+    print(f"  T = 1 s: with whole key updates the tunnel lasted {whole:.2f} s, with one that took 3.05 s {slow:.2f} s")
+    assert whole < 1.6 and 2.9 < slow < 3.5
+
+
+# ---- FEAT-TUNNEL-3
+
+def calls(work, use):
+    kdc = Kdc(work)
+    data = os.urandom(1 << 20)
+    for limit in ("5m", "0"):
+        got = {}
+        done = threading.Event()
+
+        def take(c, rest):
+            b = rest
+            while len(b) < len(data):
+                b += c.recv(1 << 20)
+            got["up"] = b
+            c.sendall(data)
+            c.close()
+            done.set()
+
+        up = Upstream(tunnel=take)
+        trace = work / f"calls-{limit}"
+        p = Proxy(use["plain"], kdc, up, "-idle-timeout", limit, before=["strace", "-f", "-ttt", "-qq", "-o", trace])
+        c = p.connect()
+        time.sleep(0.3)
+        start = len(trace.read_text().splitlines())
+        c.sendall(data)
+        done.wait(10)
+        b = b""
+        while len(b) < len(data):
+            b += c.recv(1 << 20)
+        assert b == data and got["up"] == data
+        time.sleep(0.2)
+        lines = trace.read_text().splitlines()[start:]
+        writes = [x for x in lines if re.search(r"\b(sendto|sendmsg|write|writev)\(", x) or re.search(r"splice\(\d+, NULL, \d+, NULL, \d+", x) and " = -1" not in x]
+        clocks = [x for x in lines if re.search(r"timer|alarm|SO_RCVTIMEO|SO_SNDTIMEO", x)]
+        # The moment for which each wait sets its clock. One of before the tunnel may be left.
+        waits = [re.search(r" (\d+\.\d+) epoll_wait\(.*?, (\d+)(\)| <)", x) for x in lines]
+        moments = sorted(float(w[1]) + int(w[2]) / 1000 for w in waits if w and int(w[2]) > 0)
+        moves = sum(b - a > 0.01 for a, b in zip(moments, moments[1:]))
+        # Each splice counts, also the one into the pipe. Two directions, 1 MiB each.
+        assert len(writes) <= 128 and not clocks, (len(writes), len(clocks))
+        assert moves == 0, moments
+        c.close()
+        until("the end of the tunnel", lambda: p.said("tunnel closed", reason="completed"))
+        inner = Path(f"/proc/{p.p.pid}/task/{p.p.pid}/children").read_text().split()[0]
+        os.kill(int(inner), 15)
+        assert p.end() == 0
+        print(f"  T = {limit}: 1 MiB up and 1 MiB down took {len(writes)} writes and splices, {len(lines)} calls in all, and the clock was set {moves} times")
+
+
+# ---- a failed check loses one thing, and the rest goes on
+
+class Flood:
+    """Sends numbers through an echo until it is told to stop, and compares what comes back."""
+
+    def __init__(self, c):
+        self.c, self.over, self.sent, self.got = c, False, 0, 0
+        self.threads = [threaded(self.send), threaded(self.receive)]
+
+    def block(self, k):
+        return struct.pack("<Q", k) * 8192
+
+    def send(self):
+        while not self.over:
+            self.c.sendall(self.block(self.sent))
+            self.sent += 1
+
+    def receive(self):
+        rest = b""
+        # Not blocked in recv, or else a close by another thread would have no effect.
+        while not self.over or self.got < self.sent:
+            if not select.select([self.c], [], [], 0.1)[0]:
+                continue
+            rest += self.c.recv(1 << 20)
+            while len(rest) >= 65536:
+                assert rest[:65536] == self.block(self.got), "the tunnel lost or changed a byte"
+                rest, self.got = rest[65536:], self.got + 1
+
+    def stop(self):
+        self.over = True
+        for t in self.threads:
+            t.join(10)
+        assert self.sent == self.got > 0, (self.sent, self.got)
+        lab.abort(self.c)
+        return self.got / 16
+
+
+def adoption(work, use):
+    kdc = Kdc(work)
+    lab.certificates(work)
+    lab.listener("127.0.0.2", 443, echo)
+    for tls in (None, ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2):
+        kdc.seen.clear()
+        adopt(work, use, kdc, tls)
+
+
+def adopt(work, use, kdc, tls):
+    gate = threading.Event()
+
+    def get(c, head):
+        if "/slow" in head:
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nfirst")
+            gate.wait(10)
+            c.sendall(b"other")
+        else:
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+
+    up = Upstream(get=get, tls=lab.server_context(work, tls) if tls else None)
+    p = Proxy(use["loop"], kdc, up, "-noproxy", "burst.test", "-max-conns", "7", *(tls_flags(work) if tls else []))
+    print(f"  upstream proxy over {tls.name if tls else 'plain TCP'}")
+
+    # A login is under way while the loop is lost.
+    hold = threading.Event()
+    kdc.rule = lambda kind: hold if kind == "proof" else None
+    waiting = p.ask("GET http://far.test/ HTTP/1.1\nHost: x\n\n")
+    until("the login", lambda: "proof" in kdc.seen)
+    bad = p.connect("burst.test:443")
+    bad.sendall(bytes(5000))
+    assert ending(bad)[1] == "reset"
+    until("a lost loop", lambda: len(p.said(LOST)) == 1)
+    hold.set()
+    assert answer(waiting)[0] == 200 and kdc.count("proof") == 1
+    waiting.close()
+    print("  one fault: a request that waited for a login got its answer from the next worker")
+
+    keep, idle = p.client(), p.client()
+    assert p.get("http://keep.test/", keep)[0] == 200 and p.get("http://adopt.test/", idle)[0] == 200
+    slow = p.ask("GET http://keep.test/slow HTTP/1.1\nHost: x\n\n")
+    head = slow.recv(65536)
+    assert head.endswith(b"first") or slow.recv(100).endswith(b"first")
+    tunnel = p.connect("keep.test:443")
+    bads = [p.connect("burst.test:443") for _ in range(3)]
+    for b in bads:
+        b.sendall(bytes(4500))
+        until("the echo", lambda: b.recv(65536))
+    files = p.files()
+    flood = Flood(tunnel)
+    until("bytes in flight", lambda: flood.got > 10)
+    for b in bads:
+        b.sendall(bytes(500))
+    # Three connections break a check, and the first new worker breaks one while it
+    # takes over the connection to adopt.test: four losses in a row.
+    until("four more lost loops", lambda: len(p.said(LOST)) == 5)
+    assert all(ending(b)[1] == "reset" for b in bads) and ending(idle)[1] == "reset"
+    got = flood.got
+    until("more bytes", lambda: flood.got > got + 10)
+    size = flood.stop()
+    gate.set()
+    assert slow.recv(100) == b"other"
+    assert p.get("http://keep.test/", keep)[0] == 200
+    # Two for each lost connection: the client and the server.
+    # Two more for the tunnel that has ended.
+    until(f"the descriptors, {p.files()} of {files}", lambda: p.files() == files - 10, 2)
+    # The places are free again: 7 at once, of which one is held.
+    slow.close()
+    more = [p.client() for _ in range(6)]
+    assert all(p.get("http://keep.test/", c)[0] == 200 for c in more)
+    assert len(p.said(LOST)) == 5
+    tunnel.close()
+    p.stop()
+    print(f"  four faults in a row: a tunnel with {size:.0f} MiB in flight, a download and two idle connections went on, and each place and descriptor came back")
+
+
+def adoption_in_drain(work, use):
+    kdc, up = Kdc(work), Upstream()
+    lab.listener("127.0.0.2", 443, echo)
+    for name, finish in [("until the last tunnel ends", True), ("until D", False)]:
+        p = Proxy(use["loop"], kdc, up, "-noproxy", "burst.test", "-drain-timeout", "2s", loops=2)
+        tunnels = [p.connect("keep.test:443") for _ in range(4)]
+        bads = [p.connect("burst.test:443") for _ in range(4)]
+        p.signal()
+        begin = time.monotonic()
+        until("the drain", lambda: p.said("shutting down, draining connections..."))
+        time.sleep(0.1)
+        for b in bads:
+            b.sendall(bytes(5000))
+        until("four lost loops", lambda: len(p.said(LOST)) == 4)
+        for c in tunnels:
+            c.sendall(b"after")
+            assert c.recv(100) == b"after"
+        try:
+            with p.client(1) as c:
+                assert c.recv(1) == b""
+        except (ConnectionRefusedError, ConnectionResetError):
+            pass
+        assert p.p.poll() is None
+        if finish:
+            for c in tunnels:
+                c.close()
+        code = p.end()
+        took = time.monotonic() - begin
+        assert code == 0
+        if finish:
+            assert took < 1.5 and p.said("all connections drained"), took
+        else:
+            assert 1.9 < took < 2.5 and p.said("drain timeout exceeded, forcing exit"), took
+            assert all(ending(c)[1] == "reset" for c in tunnels) and len(p.said("tunnel closed", reason="shutdown")) == 4
+        print(f"  four faults in the drain: the tunnels went on, and the process ended after {took:.1f} s, {name}")
+
+
+def adoption_of_login(work, use):
+    kdc, up = Kdc(work), Upstream()
+    lab.listener("127.0.0.2", 443, echo)
+    trigger = work / "trigger"
+    for plant in ("login", "login-locked"):
+        p = Proxy(use[plant], kdc, up, "-cb-threshold", "2", "-cb-timeout", "1s", "-noproxy", "keep.test", env={"PLANT": str(trigger)})
+        tunnel = p.connect("keep.test:443")
+        lost = lambda: len(p.said("Kerberos attempt lost"))
+        kdc.seen.clear()
+        trigger.touch()
+        begin = time.monotonic()
+        clients = [p.ask("GET http://far.test/ HTTP/1.1\nHost: x\n\n") for _ in range(3)]
+        assert [answer(c)[0] for c in clients] == [503] * 3 and time.monotonic() - begin < 1
+        until("the log", lambda: lost() == 1)
+        assert not p.said("circuit breaker state change")
+        trigger.touch()
+        assert p.get()[0] == 503
+        until("the log", lambda: lost() == 2)
+        until("open", lambda: p.said("circuit breaker state change", to="open"))
+        time.sleep(1.1)
+        assert p.get()[0] == 200 and lost() == 2 and kdc.count("proof") == 1
+        tunnel.sendall(b"still here")
+        assert tunnel.recv(100) == b"still here"
+        tunnel.close()
+        p.stop()
+        print(f"  {plant}: twice in a row, each refused at once and counted once, then a probe worked with the held login")
+
+    # In the drain: an admitted request waits for the login that is lost.
+    p = Proxy(use["login"], kdc, up, "-drain-timeout", "5s", env={"PLANT": str(trigger)})
+    hold = threading.Event()
+    kdc.seen.clear()
+    kdc.rule = lambda kind: hold if kind == "proof" else None
+    c = p.ask("GET http://far.test/ HTTP/1.1\nHost: x\n\n")
+    until("the login", lambda: "proof" in kdc.seen)
+    p.signal()
+    until("the drain", lambda: p.said("shutting down, draining connections..."))
+    trigger.touch()
+    begin = time.monotonic()
+    hold.set()
+    status, head, body = answer(c)
+    assert status == 503 and "Connection: close" in head
+    c.close()
+    code, took = p.end(), time.monotonic() - begin
+    assert code == 0 and took < 1 and p.said("all connections drained"), (code, took, p.lines)
+    print("  login lost in the drain: the request got its refusal, and the process ended")
+
+
+lab.run({
+    "early-data": early_data, "terminal": terminal, "rejection": rejection, "burst": burst, "close": close, "grant": grant,
+    "discovery": discovery, "idle": idle, "half-close": half_close, "record": record, "control": control, "calls": calls,
+    "adoption": adoption, "adoption-in-drain": adoption_in_drain, "adoption-of-login": adoption_of_login,
+})

@@ -271,7 +271,9 @@ fn woken() {
     batch.clear();
     if hub.stop_at != 0 && client::stop_at == 0 {
         client::stop_at = hub.stop_at;
-        shared::with(hub) { hub.told += 1; };
+        if !conn::header.told { shared::with(hub) { hub.told += 1; }; }
+        conn::header.told = true;
+        conn::save_header();
         listen(false);
         for k in conn::header.top { batch.push(k); }
     } else {
@@ -328,7 +330,9 @@ fn end_all() {
         net::flush(conn::cur.server);
         if conn::cur.mode == conn::Mode.Tunnel { tunnel::finish("shutdown"); }
         tunnel::count_bytes();
-        if conn::cur.mode != conn::Mode.Ended && !conn::cur.client.shut { conn::reset_client(); conn::reset_server(); }
+        // A reset is the only sign that a tunnel or an answer was cut.
+        if conn::cur.mode == conn::Mode.Tunnel || conn::cur.mode == conn::Mode.Cut { conn::reset_client(); conn::reset_server(); }
+        else if conn::cur.started && !conn::cur.client.shut { conn::reset_client(); }
         tunnel::log_end();
         bury(k);
         store(k);
@@ -414,7 +418,8 @@ fn begin(from: i32, memory: u64, wake: i32) {
     var ev = sys::EpollEvent { events: sys::EPOLLIN, data: WAKE };
     sys::check(sys::epoll_ctl(conn::header.epoll, sys::EPOLL_CTL_ADD, wake, ev) == 0, "epoll_ctl wake");
     net::now = clock_ns();
-    listen(true);
+    shared::with(hub) {};
+    if hub.stop_at == 0 { listen(true); }
     // A message to the lost worker may have been read and not acted upon.
     sys::wake(wake);
 }
@@ -440,6 +445,7 @@ thread_fn worker(from: i32, memory: u64, wake: i32) {
         }
         if live == 0 { break; }
     }
+    ticket::destroy();
     shared::with(hub) { hub.loops_left -= 1; };
 }
 

@@ -73,10 +73,13 @@ fn find_servers(realm: const u8[:]) {
 
 // What the messages of a login or of a ticket request have in common: the next
 // one goes out, and its reply comes back.
-fn exchange(h: shared::Hub&, request: const krb::Data&, realm: const krb::Data&, proof: bool, copies: bool,
+fn exchange(h: shared::Hub&, request: const krb::Data&, realm: const krb::Data&, proof: bool, copies: bool, for_login: bool,
             reply: u8[>..]&) -> Got {
     var name: u8[>..] = [];
     ffi::bytes(realm.data, realm.length, name);
+    var searching = false;
+    shared::with(h) { searching = breaker::may_send(h.state, id, clock_ns()); };
+    if !searching { because("the limit of time is reached"); return Got.Barred; }
     find_servers(name);
     if servers.len == 0 { error = 0; because(str("no KDC found for the realm ", name)); return Got.Silent; }
     var message: u8[>..] = [];
@@ -89,6 +92,8 @@ fn exchange(h: shared::Hub&, request: const krb::Data&, realm: const krb::Data&,
         var allowed = false;
         shared::with(h) {
             allowed = if counted { breaker::may_prove(h.state, id, now) } else { breaker::may_send(h.state, id, now) };
+            // A login that is tried ends the doubt, whatever comes of it (BREAKER-7).
+            if allowed && for_login { h.state.tgt.doubted = false; }
         };
         allowed
     };
@@ -186,7 +191,7 @@ fn converse(h: shared::Hub&, icc: u64) -> Got {
         defer krb::krb5_free_data_contents(ctx, realm);
         if code != 0 { local(code); return Got.Refused; }
         if (flags & krb::STEP_CONTINUE) == 0 { break; }
-        let sent = exchange(h, request, realm, proving, proved, reply);
+        let sent = exchange(h, request, realm, proving, proved, true, reply);
         if sent != Got.Ticket { return sent; }
         proved = proved || proving;
         proving = false;
@@ -281,7 +286,7 @@ fn service(h: shared::Hub&) -> Got {
         defer krb::krb5_free_data_contents(ctx, realm);
         if code != 0 { if error == 0 { local(code); } return Got.Refused; }
         if (flags & krb::STEP_CONTINUE) == 0 { break; }
-        let sent = exchange(h, request, realm, false, false, reply);
+        let sent = exchange(h, request, realm, false, false, false, reply);
         if sent != Got.Ticket { return sent; }
         let answer = judge(reply);
         let home = ffi::bytes(realm.data, realm.length) == config::v.realm;
@@ -384,6 +389,7 @@ thread_fn worker(attempt: i64, look: bool) {
     let code = krb::krb5_init_context(ctx);
     if code != 0 { because("krb5.conf cannot be used"); finish(h, breaker::Outcome.Void); return; }
     finish(h, work(h, look));
+    if secret.len > 0 { sys::wipe(secret[0], secret.len as u64); }
     krb::krb5_free_context(ctx);
 }
 

@@ -4,6 +4,7 @@ import os;
 import ffi;
 import sys;
 import config;
+import shared;
 namespace password;
 
 const LIMIT = 4096;
@@ -73,13 +74,9 @@ fn read_file(path: const u8[:], wait: i64, out: u8[..4096]&) -> u8[>..] {
     return [];
 }
 
-// What was typed at the start, if there is no file.
-var typed: u8[..4096] = [];
-
 fn current(wait: i64, out: u8[..4096]&) -> u8[>..] {
     if config::v.password_file.len > 0 { return read_file(config::v.password_file, wait, out); }
-    out = typed;
-    return [];
+    return if shared::read_typed(out) { [] } else { str("no password is kept") };
 }
 
 // Asks on the terminal, without an echo.

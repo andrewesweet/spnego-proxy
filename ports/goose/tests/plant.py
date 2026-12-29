@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Changes a copy of the sources for one test: plant.py DIR NAME...
+
+Some plants are faults that a check must survive or find. Others give a test a
+clock or a sight of something hidden. src/ has none of them, so neither has a build
+of the proxy. Each old text must occur exactly once, so that no plant gets lost.
+"""
+import sys
+
+# Fails once for each time that the test makes the file $PLANT.
+TRIGGER = """
+extern "libc.so.6" { fn unlink(path: const u8&) -> i32; }
+fn planted() -> bool {
+    var path: u8[>..] = [];
+    env("PLANT", path);
+    path.push(0);
+    return unlink(path[0]) == 0;
+}
+"""
+
+PLANTS = {
+    # ---- failed checks
+    # In the step of a connection, when a tunnel to burst.test has got 5000 bytes.
+    "loop": [("tunnel.goose", "    let moved = part ||",
+              "    if conn::cur.host == \"burst.test\" { assert(conn::cur.client.got < 5000); }\n    let moved = part ||"),
+             # In the start of the next worker, when it takes over a connection to adopt.test.
+             ("events.goose", "fn watch_again(k: i64) {\n    run_marker(k);\n",
+                  "fn watch_again(k: i64) {\n    run_marker(k);\n    assert(conn::cur.host != \"adopt.test\");\n")],
+    # In the login thread, between the login and the ticket request.
+    "login": [("attempt.goose", "// Asks for the service ticket with the held TGT.\nfn service(h: shared::Hub&) -> Got {\n",
+               TRIGGER + "fn service(h: shared::Hub&) -> Got {\n    assert(!planted());\n")],
+    # The same while the thread holds the mutex of the shared state.
+    "login-locked": [("attempt.goose", "// Asks for the service ticket with the held TGT.\nfn service(h: shared::Hub&) -> Got {\n",
+                      TRIGGER + "fn service(h: shared::Hub&) -> Got {\n    if planted() { shared::with(h) { h.state.count = 77; assert(false); }; }\n")],
+
+    # ---- a grant that makes no token
+    "grant": [("attempt.goose", "fn grant(h: shared::Hub&, creds: krb::Creds&) -> Got {\n",
+               TRIGGER + "fn grant(h: shared::Hub&, creds: krb::Creds&) -> Got {\n    if planted() { creds.key.enctype = 9999; }\n")],
+
+    # ---- a count of the calls that close the source
+    "closing": [("source.goose", "fn close(h: shared::Hub&) -> u8[>..] {\n", "fn close(h: shared::Hub&) -> u8[>..] {\n    log::info(\"planted: the source is closed\");\n"),
+                ("source.goose", "import shared;\n", "import shared;\nimport log;\n")],
+
+    # ---- a clock that a test sets
+    "clock": [("ticket.goose", "fn wall() -> i64 { time_ns() / 1000000000 }", "var shift = 0;\nfn wall() -> i64 { 1800000000 + shift }")],
+
+    # ---- faults that a test must find
+    "high-water": [("ticket.goose", "fn wall() -> i64 { 1800000000 + shift }",
+                    "var top = 0;\nfn wall() -> i64 { top = max(top, 1800000000 + shift); return top; }")],
+    "same-micros": [("ticket.goose", "number % 1000000", "0")],
+    "keep-typed": [("shared.goose", "    h.typed_len = -1;\n    h.marked_len = -1;\n}", "    h.marked_len = -1;\n}")],
+    "accept-grant": [("attempt.goose", "    if code != 0 { local(code); krb::krb5_free_creds(ctx, fresh); return Got.Refused; }\n", "")],
+    "void-grant": [("attempt.goose", "    if service(h) == Got.Ticket { return breaker::Outcome.Success; }\n",
+                    "    if service(h) == Got.Ticket { return breaker::Outcome.Success; }\n    if error == 0 { return breaker::Outcome.Void; }\n")],
+    "one-suffix": [("rules.goose", "ends_with(name, p.name) || name == p.name[1..]", "ends_with(name, p.name[1..])")],
+    "mapped": [("rules.goose", "    if n.four || n.bits < 96 ||", "    if true || n.bits < 96 ||")],
+    "mark-any": [("attempt.goose", "answer == PREAUTH_FAILED && proved", "answer > 0 && proved")],
+    "no-join": [("breaker.goose", "    if s.attempt != 0 { return Way.Join, false, none; }\n    if usable(s.tgt, wall) && is_open",
+                 "    if s.attempt != 0 { return Way.Refuse, false, none; }\n    if usable(s.tgt, wall) && is_open")],
+    "close-twice": [("main.goose", "    let problem = source::close(h);\n", "    source::close(h);\n    let problem = source::close(h);\n")],
+    "late-look": [("attempt.goose", "searching = breaker::may_send(h.state, id, clock_ns());", "searching = true;")],
+    "whole-records": [("net.goose", "else if wire != s.wire { s.part = now; }", "")],
+    "any-record": [("net.goose", "if !tls::in_record(s.ssl) { s.part = 0; } else if", "if")],
+    "no-header": [("tls.goose", "SSL_has_pending(ssl) == 1 || ffi::bytes(SSL_rstate_string(ssl), 2) == \"RB\"", "SSL_has_pending(ssl) == 1")],
+    "slow-ticket": [("net.goose", "if !tls::in_record(s.ssl) { s.part = 0; } else if", "if tls::in_record(s.ssl) &&")],
+    "early-end": [("tunnel.goose", "conn::cur.server) && !conn::cur.server.old_tls {", "conn::cur.server) {")],
+    "no-write-clock": [("tunnel.goose", "    if first || second { finish(", "    if false { finish("),
+                       ("tunnel.goose", "    return first || second;\n", "    return false;\n"),
+                       ("tunnel.goose", "    if moved { conn::cur.idle = net::now; }", "    conn::cur.idle = net::now;")],
+    "small-pieces": [("tunnel.goose", "0, conn::PIPE_SIZE, SPLICE)", "0, 4096, SPLICE)")],
+    "lost-place": [("events.goose", "        if place != conn::Place.None { release(place); }\n", "")],
+    "lost-mutex": [("shared.goose", "mutexattr_setrobust(attr[0], 1);", "mutexattr_setrobust(attr[0], 0);")],
+    "late-stop": [("events.goose", "    // A message to the lost worker may have been read and not acted upon.\n    sys::wake(wake);\n", "")],
+    "case-host": [("request.goose", "conn::cur.host.push(http::lower(c));", "conn::cur.host.push(c);")],
+}
+
+
+def main():
+    folder, names = sys.argv[1], sys.argv[2:]
+    for name in names:
+        for file, old, new in PLANTS[name]:
+            path = f"{folder}/{file}"
+            with open(path) as f:
+                text = f.read()
+            if text.count(old) != 1:
+                sys.exit(f"plant {name}: {file} has its place {text.count(old)} times")
+            with open(path, "w") as f:
+                f.write(text.replace(old, new))
+
+
+main()

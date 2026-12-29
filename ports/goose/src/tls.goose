@@ -42,17 +42,21 @@ extern "libssl.so.3" {
     fn SSL_get_error(ssl: u64, ret: i32) -> i32;
     fn SSL_get_verify_result(ssl: u64) -> i64;
     fn SSL_version(ssl: u64) -> i32;
+    fn SSL_get_rbio(ssl: u64) -> u64;
+    fn SSL_has_pending(ssl: u64) -> i32;
+    fn SSL_rstate_string(ssl: u64) -> u64;
+    fn SSL_get_wbio(ssl: u64) -> u64;
     fn SSL_read(ssl: u64, p: u8&, n: i32) -> i32;
-    fn SSL_write(ssl: u64, p: const u8&, n: i32) -> i32;
     fn write_from(ssl: u64, p: u64, n: i32) -> i32 = "SSL_write";
     fn SSL_shutdown(ssl: u64) -> i32;
 }
 
 extern "libcrypto.so.3" {
+    fn BIO_number_read(bio: u64) -> u64;
+    fn BIO_number_written(bio: u64) -> u64;
     fn ERR_clear_error();
     fn ERR_get_error() -> u64;
     fn ERR_error_string_n(e: u64, p: u8&, n: u64);
-    fn X509_verify_cert_error_string(e: i64) -> u64;
     fn X509_VERIFY_PARAM_set_flags(param: u64, flags: u64) -> i32;
     fn X509_VERIFY_PARAM_set_hostflags(param: u64, flags: u32);
     fn X509_VERIFY_PARAM_set1_ip_asc(param: u64, text: const u8&) -> i32;
@@ -128,6 +132,10 @@ fn judge(ssl: u64, result: i32, shaking: bool) -> Went, Fault {
     if !shaking && (kind == ERROR_SYSCALL || reason == REASON_UNEXPECTED_EOF) { return Went.Failed, Fault.Lost; }
     return Went.Failed, Fault.Protocol;
 }
+
+// After a read that waits: a record has come in part. The second question is for one
+// of which only the header has come, which is not pending.
+fn in_record(ssl: u64) -> bool { SSL_has_pending(ssl) == 1 || ffi::bytes(SSL_rstate_string(ssl), 2) == "RB" }
 
 fn handshake(ssl: u64) -> Went, Fault {
     ERR_clear_error();

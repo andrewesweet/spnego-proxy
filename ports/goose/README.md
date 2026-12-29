@@ -13,6 +13,9 @@ goose build --cc /usr/bin/clang-20 --stack-reserve 16M -o spnego-proxy src/main.
 ./test.sh format && ./test.sh lint && ./test.sh unit
 ```
 
+`./test.sh live CASE...` checks the whole proxy, and `./test.sh faults` checks the checks. Both need a KDC
+(`krb5-kdc`, `krb5-admin-server`), `unshare`, `openssl` and `strace`.
+
 `src/version.goose` holds the tag and the commit that `-version` prints. They are empty in a build from
 the tree, which then says `(devel)`.
 
@@ -29,7 +32,7 @@ the tree, which then says `(devel)`.
 | Clients above it | A further client gets a place within 3 s, or a 503. Up to 64 clients wait like this and hold a descriptor each. A client may wait longer than 3 s if more than 64 wait at once |
 | Bytes held for one direction | 64 KiB, or one message head of at most 1 MiB and 8 KiB |
 | `-dial-timeout` | 30 s for the name lookup, TCP and TLS together |
-| `-tunnel-setup-timeout` | 10 minutes from a CONNECT to its answer |
+| `-tunnel-setup-timeout` | 10 minutes from a CONNECT to its answer. With 0 a CONNECT has no such limit |
 | `-drain-timeout` | 30 s. **0 ends the process at the signal**, while 0 switches the other limits off |
 | Last drain of a connection | 5 s. What a side has not taken or acknowledged by then is lost, at most the bytes above and what TCP held |
 | `-keepalive` | 30 s of silence before the first TCP probe, and between two probes, on both connections. With the 9 probes that Linux sends by default, a dead peer is noticed after 5 minutes |
@@ -54,7 +57,8 @@ proxy does not check whether it has been revoked.
 
 **A failed check.** Goose ends a thread that breaks one of its run-time checks. Here that costs the
 connection it was working on. Another thread goes on with the others at once, and the log says `event loop
-lost and started again`.
+lost and started again`. A login that is lost this way
+counts as a failed one, and the log says `Kerberos attempt lost`.
 
 ## Failed logons and lockout
 

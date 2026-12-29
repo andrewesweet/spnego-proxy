@@ -141,8 +141,9 @@ fn hand_over(early: blob::Blob&, to: net::Sock&) {
 }
 
 fn write_clock(f: conn::Flow&, to: const net::Sock&) -> bool {
-    let moved = to.passed != f.seen;
-    f.seen = to.passed;
+    let out = net::moved_out(to);
+    let moved = out != f.seen;
+    f.seen = out;
     if !holds(f, to) { f.since = 0; return false; }
     if f.since == 0 || moved { f.since = net::now; }
     conn::cur.limit = conn::earlier(conn::cur.limit, f.since + config::v.idle);
@@ -153,10 +154,11 @@ fn write_clock(f: conn::Flow&, to: const net::Sock&) -> bool {
 fn late(moved: bool) -> bool {
     if config::v.idle == 0 { return false; }
     if moved { conn::cur.idle = net::now; }
-    conn::cur.limit = conn::earlier(conn::cur.limit, conn::cur.idle + config::v.idle);
+    let idle = max(conn::cur.idle, conn::cur.server.part) + config::v.idle;
+    conn::cur.limit = conn::earlier(conn::cur.limit, idle);
     let first = write_clock(conn::cur.flows[0], conn::cur.server);
     let second = write_clock(conn::cur.flows[1], conn::cur.client);
-    if net::now >= conn::cur.idle + config::v.idle { finish("idle_timeout"); return true; }
+    if net::now >= idle { finish("idle_timeout"); return true; }
     if first || second { finish("write_timeout"); }
     return first || second;
 }
@@ -171,10 +173,13 @@ fn step() -> bool {
     let up = conn::cur.up_total;
     let down = conn::cur.down_total;
     let got = received();
+    let out = net::moved_out(conn::cur.server);
     pump(conn::cur.flows[0], conn::cur.client, conn::cur.server);
     pump(conn::cur.flows[1], conn::cur.server, conn::cur.client);
     count_bytes();
-    let moved = received() != got || conn::cur.up_total != up || conn::cur.down_total != down;
+    // Without anything that waits, TLS has sent a message of its own.
+    let part = holds(conn::cur.flows[0], conn::cur.server) && net::moved_out(conn::cur.server) != out;
+    let moved = part || received() != got || conn::cur.up_total != up || conn::cur.down_total != down;
     if aborted(conn::cur.client, moved) { finish("client_aborted"); return true; }
     if aborted(conn::cur.server, moved) { finish("remote_aborted"); return true; }
     if conn::cur.server.old_tls && conn::cur.server.ended { answer_old_end(); }

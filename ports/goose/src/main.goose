@@ -14,6 +14,7 @@ import request;
 import password;
 import shared;
 import breaker;
+import source;
 import conn;
 import events;
 import lookup;
@@ -110,9 +111,11 @@ fn prepare_login() {
     }
     var value: u8[..4096] = [];
     let problem = if config::v.password_file.len > 0 { password::current(10 * password::PIPE_WAIT, value) }
-        else { password::ask(password::typed) };
+        else { password::ask(value) };
     // An empty file is a missing value, which may still come.
     if problem.len > 0 && problem != password::EMPTY { fail(what, "error", problem); }
+    if config::v.password_file.len == 0 { shared::keep_typed(value); }
+    if value.len > 0 { sys::wipe(value[0], value.len as u64); }
 }
 
 fn bind_listener() -> i32, sys::Addr {
@@ -209,9 +212,8 @@ fn loops() -> i64 {
 
 // While the password is refused, says so again every five minutes, and looks
 // whether it has changed.
-fn recheck(h: shared::Hub&) {
-    shared::with(h) {};
-    if h.warned_at == 0 || clock_ns() < h.warned_at + RECHECK { return; }
+thread_fn recheck() {
+    var h = shared::Hub { .. };
     var value: u8[..4096] = [];
     let known = password::current(BRIEF, value).len == 0;
     var changed = false;
@@ -227,7 +229,8 @@ fn wait_for_stop(h: shared::Hub&, signals: const u8[:]) {
     loop {
         let got = sys::sigtimedwait(signals[0], 0, second[0]);
         if got > 0 { return; }
-        recheck(h);
+        shared::with(h) {};
+        if h.warned_at != 0 && clock_ns() >= h.warned_at + RECHECK { thread_spawn_contained(recheck); }
     }
 }
 
@@ -249,10 +252,17 @@ fn stop(h: shared::Hub&, listener: i32) {
     }
     if h.forced || h.loops_left > 0 { log::warn("drain timeout exceeded, forcing exit"); }
     else { log::info("all connections drained"); }
+    let problem = source::close(h);
+    if problem.len > 0 {
+        log::begin("WARN", "failed to close the credential source");
+        log::text("error", problem);
+        log::end();
+    }
 }
 
 fn main() {
     read_flags();
+    shared::create();
     find_proxy();
     prepare_login();
     let listener, bound = bind_listener();
@@ -267,7 +277,6 @@ fn main() {
     sys::sigaddset(signals[0], sys::SIGTERM);
     sys::pthread_sigmask(0, signals[0], 0);
 
-    shared::create();
     // Each loop needs descriptors of its own, and most are for connections.
     let files = sys::raise_files();
     let n = clamp(files / 32, 1, loops());

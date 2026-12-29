@@ -1,0 +1,253 @@
+// plant: clock
+// What the wire does not show about the credentials: the form of -spn, the refusal
+// for each kind of failure, the times in the tokens, and the end of the source.
+import std;
+import os;
+import base64;
+import sys;
+import clock;
+import krb;
+import net;
+import conn;
+import shared;
+import source;
+import breaker;
+import ticket;
+import answer;
+
+const HOUR = 3600;
+const KEY_USE = 11;         // RFC 4120 7.5.1: the authenticator of an AP-REQ
+
+struct Encrypted { magic: i32, enctype: i32, kvno: u32, pad 4, text: krb::Data }
+
+extern "libk5crypto.so.3" {
+    fn krb5_c_decrypt(ctx: u64, key: const krb::Key&, use: i32, state: u64, from: const Encrypted&, to: krb::Data&) -> i32;
+}
+
+// ---- a service ticket made here. Its content is for nobody, its key is known.
+
+let SECRET = "0123456789abcdef0123456789abcdef";
+
+fn wrap(tag: u8, inner: const u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    out.push(tag);
+    assert(inner.len < 128);
+    out.push(inner.len as! u8);
+    out.append(inner);
+    return out;
+}
+
+fn ticket_text() -> u8[>..] {
+    let name = wrap(0x30, str(wrap(0xa0, "\x02\x01\x01"), wrap(0xa1, wrap(0x30, str(wrap(0x1b, "HTTP"), wrap(0x1b, "up.test"))))));
+    let sealed = wrap(0x30, str(wrap(0xa0, "\x02\x01\x12"), wrap(0xa2, wrap(0x04, "nobody reads this"))));
+    let fields = str(wrap(0xa0, "\x02\x01\x05"), wrap(0xa1, wrap(0x1b, "TEST.LOCAL")), wrap(0xa2, name), wrap(0xa3, sealed));
+    return wrap(0x61, wrap(0x30, fields));
+}
+
+fn principal(ctx: u64, name: const u8[:]) -> u64 {
+    var out: u64 = 0;
+    let z = krb::z(name);
+    assert(krb::krb5_parse_name(ctx, z[0], out) == 0);
+    return out;
+}
+
+fn key() -> krb::Key { krb::Key { magic: 0, enctype: 18, length: 32, contents: sys::address_of(SECRET[0]) } }
+
+// The hub holds a TGT and a service ticket that are good for an hour.
+fn hold(ctx: u64) {
+    let text = ticket_text();
+    let wall = ticket::wall();
+    var c = krb::Creds {
+        client:   principal(ctx, "alice@TEST.LOCAL"), server: principal(ctx, "HTTP/up.test@TEST.LOCAL"), key: key(),
+        authtime: wall as! i32, endtime: (wall + HOUR) as! i32,
+        ticket:   krb::Data { magic: 0, length: text.len as! u32, data: sys::address_of(text[0]) }, ..
+    };
+    shared::with(ticket::hub) {
+        assert(krb::copy_creds_of(ctx, c, ticket::hub.service) == 0 && krb::copy_creds_of(ctx, c, ticket::hub.tgt) == 0);
+        ticket::hub.state.service = breaker::Ticket { held: true, start: wall, ends: wall + HOUR, .. };
+        ticket::hub.state.tgt = ticket::hub.state.service;
+        ticket::hub.state.serial += 1;
+    };
+}
+
+// ---- the time and the microseconds in a token
+
+struct Stamp { time: u8[..16], micros: i64 }
+
+fn stamp_of(ctx: u64, line: const u8[:]) -> Stamp {
+    var raw: u8[>..] = [];
+    assert(starts_with(line, "Negotiate ") && base64::decode(raw, line[10..]));
+    // The sealed authenticator is the last thing in the token.
+    var plain: u8[1024] = [0; 1024];
+    let k = key();
+    for at in raw.len - 30 {
+        let left = raw.len - at;
+        let from = Encrypted { magic: 0, enctype: 18, kvno: 0,
+                               text: krb::Data { magic: 0, length: left as! u32, data: sys::address_of(raw[at]) } };
+        var to = krb::Data { magic: 0, length: 1024, data: sys::address_of(plain[0]) };
+        if krb5_c_decrypt(ctx, k, KEY_USE, 0, from, to) != 0 { continue; }
+        let text = plain[..to.length];
+        let t = find(text, "\xa5\x11\x18\x0f");
+        assert(t > 0);
+        var micros = 0;
+        let m = rfind_tag(text[..t]);
+        for b in text[m..t] { micros = micros << 8 | b; }
+        return Stamp { text[t + 4..t + 18], micros };
+    }
+    abort("no authenticator in the token");
+}
+
+// The digits of the INTEGER at the end of the text, which is the field [4].
+fn rfind_tag(text: const u8[:]) -> i64 {
+    for n in 5 {
+        let at = text.len - n - 4;
+        if text[at] == 0xa4 && text[at + 1] == n + 2 && text[at + 2] == 2 && text[at + 3] == n { return at + 4; }
+    }
+    abort("no microseconds");
+}
+
+fn next_stamp(ctx: u64) -> Stamp {
+    var line: u8[>..<] = [];
+    if !ticket::write(line) { abort(ticket::detail); }
+    return stamp_of(ctx, line);
+}
+
+fn test_authenticators(ctx: u64) {
+    hold(ctx);
+    var seen: Stamp[>..] = [];
+    for shift in [0, 0, 1000, 0, 0, -50, 0, 1, 1000, 0] {
+        ticket::shift = shift;
+        let s = next_stamp(ctx);
+        let want = 1800000000 + shift;
+        // 1800000000 is 2027-01-15 08:00:00.
+        let c = clock::civil(want);
+        var text: u8[..16] = [];
+        for part in [c.year, c.month, c.day, c.hour, c.minute, c.second] { format_int(text, part, 10, if part == c.year { 4 } else { 2 }, '0'); }
+        if s.time != text { abort(str("the token says ", s.time, " and the clock ", text)); }
+        for o in seen { assert(o.time != s.time || o.micros != s.micros); }
+        seen.push(s);
+    }
+    ticket::shift = 0;
+    print("ok authenticators: ", seen.len, " tokens, no pair twice, and each with the time of the clock");
+}
+
+// ---- refusals
+
+fn text_of(c: answer::Cause) -> u8[>..] {
+    var out: u8[>..] = [];
+    answer::write(out, c, false, false, false, conn::cur.retry);
+    return out;
+}
+
+const HEAD = "\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Status: spnego-proxy; error=";
+const KINIT = "Run 'kinit' to obtain or refresh Kerberos credentials, then retry. Run 'klist' to check current ticket status.";
+const SPN = "Check the service principal name (-spn flag) and Kerberos realm configuration. Verify the KDC is reachable.";
+
+fn expect(name: const u8[:], value: breaker::Value, error: i64, status: const u8[:], kind: const u8[:], retry: i64,
+          text: const u8[:], action: const u8[:]) {
+    let got = text_of(ticket::refuse(value, error as! i32));
+    let body = str("spnego-proxy error: ", kind, "\n\n", text, "\n\nSuggested action: ", action, "\n");
+    var wait: u8[>..] = [];
+    if retry > 0 { format(wait, "Retry-After: ", retry, "\r\n"); }
+    let want = str("HTTP/1.1 ", status, "\r\nContent-Length: ", body.len, HEAD, kind, "\r\n", wait, "\r\n", body);
+    if got != want { abort(str(name, ": got\n", got, "\nwant\n", want)); }
+    print("ok refusal: ", name);
+}
+
+fn test_refusals() {
+    let config = "proxy_configuration_error";
+    let internal = "proxy_internal_error";
+    let failed = "The proxy failed to acquire a SPNEGO authentication token.";
+    let klist = "Check Kerberos credentials. Run 'klist' to verify a valid ticket exists, or 'kinit' to obtain a new one.";
+    let negotiation = "SPNEGO negotiation with the KDC failed.";
+    shared::with(ticket::hub) { ticket::hub.state = breaker::State { limits: breaker::Limits { 2, 30 * conn::SECOND, 4, HOUR * conn::SECOND }, .. }; };
+    net::now = 100 * conn::SECOND;
+    expect("generic", breaker::Value.Fit, 0, "503 Service Unavailable", internal, 1, failed, klist);
+    assert(find(text_of(answer::Cause.TokenOther), "Content-Length: 225\r\n") > 0);
+    for value in [breaker::Value.Missing, breaker::Value.Marked] {
+        expect("credential", value, 0, "500 Internal Server Error", config, 0, "Kerberos credentials are expired or unavailable.", KINIT);
+    }
+    for error in [18, 37, 60] {
+        expect("negotiation that may pass", breaker::Value.Fit, error, "503 Service Unavailable", internal, 1, negotiation, SPN);
+    }
+    shared::with(ticket::hub) { ticket::hub.state.tgt = breaker::Ticket { held: true, start: ticket::wall(), ends: ticket::wall() + HOUR, .. }; };
+    for error in [6, 7, 23] {
+        expect("negotiation with a wrong name", breaker::Value.Fit, error, "500 Internal Server Error", config, 0, negotiation, SPN);
+    }
+    shared::with(ticket::hub) {
+        for k in 2 {
+            breaker::arrive(ticket::hub.state, net::now, ticket::wall());
+            breaker::end(ticket::hub.state, ticket::hub.ends, ticket::hub.state.attempt, net::now, breaker::Outcome.Failure, breaker::Value.Fit, 0);
+        }
+    };
+    net::now += 10 * conn::SECOND;
+    let open = "Token acquisition is temporarily disabled after repeated failures (circuit breaker open).";
+    let later = "The proxy will automatically retry after a cooldown period. Check Kerberos credentials and the KDC. Run 'klist' to verify ticket status.";
+    for shift in [0, HOUR / 2, -HOUR / 2] {
+        // The cooldown does not follow the clock of the day.
+        ticket::shift = shift;
+        expect("breaker open", breaker::Value.Fit, 0, "503 Service Unavailable", internal, 20, open, later);
+    }
+    ticket::shift = 0;
+}
+
+// ---- the end
+
+var cause = answer::Cause.None;
+coro fn ask() { let c = ticket::credential(); cause = c; }
+
+fn wiped() -> bool {
+    var left = false;
+    for k in 2 * shared::VALUE / 8 { if sys::peek_u64(shared::value_at() + (8 * k) as u64) != 0 { left = true; } }
+    return !left;
+}
+
+fn test_close(ctx: u64) {
+    var typed: u8[..4096] = [];
+    shared::with(ticket::hub) { ticket::hub.closed = false; ticket::hub.state.attempt = 0; ticket::hub.warned_at = 5; };
+    shared::keep_typed("typed-secret");
+    shared::with(ticket::hub) { shared::mark(ticket::hub, "another-secret"); };
+    hold(ctx);
+    assert(shared::read_typed(typed) && typed == "typed-secret" && !wiped());
+    var frame = ask {};
+    assert(!resume(frame) && cause == answer::Cause.None);
+
+    let first = source::close(ticket::hub);
+    let second = source::close(ticket::hub);
+    assert(first.len == 0 && second.len == 0);
+    assert(wiped() && !shared::read_typed(typed) && typed.len == 0 && ticket::hub.marked_len == -1);
+    assert(ticket::hub.tgt == 0 && ticket::hub.service == 0 && ticket::hub.warned_at == 0);
+    frame = ask {};
+    assert(!resume(frame) && cause == answer::Cause.Credentials && find(ticket::detail, "closed") >= 0);
+    print("ok close: twice, no ticket and no password left, and no token after it");
+
+    shared::with(ticket::hub) { ticket::hub.closed = false; };
+    shared::with(ticket::hub) { breaker::arrive(ticket::hub.state, net::now + HOUR * conn::SECOND, ticket::wall()); };
+    let id = ticket::hub.state.attempt;
+    let problem = source::close(ticket::hub);
+    assert(id != 0 && find(problem, "still running") > 0 && !breaker::may_send(ticket::hub.state, id, net::now));
+    let again = source::close(ticket::hub);
+    assert(again.len == 0);
+    print("ok close with an attempt: reported once, and the attempt sends nothing more");
+}
+
+// ---- -spn
+
+fn test_spn() {
+    let cases = [["HTTP@host.test", "HTTP/host.test"], ["HTTP/host.test", "HTTP/host.test"], ["HTTP/host@REALM", "HTTP/host@REALM"],
+                 ["alone", "alone"], ["", ""], ["HTTP@", "HTTP/"], ["HTTP@a@b", "HTTP/a@b"]];
+    for c in cases {
+        let got = krb::normal(c[0]);
+        if got != c[1] { abort(str("-spn ", c[0], " became ", got)); }
+    }
+    print("ok spn forms");
+}
+
+fn main() {
+    shared::create();
+    ticket::create();
+    test_spn();
+    test_authenticators(ticket::ctx);
+    test_refusals();
+    test_close(ticket::ctx);
+}

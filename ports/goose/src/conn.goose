@@ -127,6 +127,7 @@ struct Header {
     running: i32,               // the slot of the running step, -1 between steps
     top:     i32,               // slots that were ever used
     slots:   i32,
+    told:    bool,              // the loop knows of the stop
     hot:     i32[2 + TRIES],    // the descriptors of the running connection
     pipes:   Pipe[PIPES],
 }
@@ -166,7 +167,7 @@ fn stride() -> i64 { (conn_size + ROOM + 63) / 64 * 64 }
 fn new_memory(slots: i64, pipes: i64) -> u64 {
     assert(header_size <= HEADER);
     let p = sys::shared_memory(HEADER + slots * stride());
-    var h = Header { epoll: -1, running: -1, top: 0, slots: slots as! i32, hot: [-1; 2 + TRIES],
+    var h = Header { epoll: -1, running: -1, top: 0, slots: slots as! i32, told: false, hot: [-1; 2 + TRIES],
                        pipes: [Pipe { -1, -1 }; PIPES] };
     for k in min(pipes, PIPES) { h.pipes[k] = new_pipe(); }
     put_header(p, h, header_size as u64);

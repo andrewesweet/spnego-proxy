@@ -88,7 +88,6 @@ const EAI_AGAIN = -3;
 extern "libc.so.6" {
     fn errno_location() -> u64 = "__errno_location";
     fn strerror(e: i32) -> u64;
-    fn getpid() -> i32;
     fn close(fd: i32) -> i32;
     fn socket(domain: i32, kind: i32, proto: i32) -> i32;
     fn bind(fd: i32, a: const u8&, len: u32) -> i32;
@@ -96,7 +95,6 @@ extern "libc.so.6" {
     fn connect(fd: i32, a: const u8&, len: u32) -> i32;
     fn accept4(fd: i32, a: u8&, len: u32&, flags: i32) -> i32;
     fn getsockname(fd: i32, a: u8&, len: u32&) -> i32;
-    fn getpeername(fd: i32, a: u8&, len: u32&) -> i32;
     fn setsockopt(fd: i32, level: i32, opt: i32, v: const i32&, len: u32) -> i32;
     fn setsockopt(fd: i32, level: i32, opt: i32, v: const Linger&, len: u32) -> i32;
     fn getsockopt(fd: i32, level: i32, opt: i32, v: i32&, len: u32&) -> i32;
@@ -123,7 +121,6 @@ extern "libc.so.6" {
     fn sigtimedwait(set: const u8&, info: u64, time: const i64&) -> i32;
     fn setenv(name: const u8&, value: const u8&, overwrite: i32) -> i32;
     fn isatty(fd: i32) -> i32;
-    fn exit_now(code: i32) = "_exit";
 
     fn inet_pton(family: i32, text: const u8&, out: u8&) -> i32;
     fn inet_ntop(family: i32, from: const u8&, out: u8&, n: u32) -> u64;
@@ -133,8 +130,6 @@ extern "libc.so.6" {
 
     fn mmap(at: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64;
     fn malloc(n: u64) -> u64;
-    fn calloc(n: u64, size: u64) -> u64;
-    fn realloc(p: u64, n: u64) -> u64;
     fn free(p: u64);
     fn memmove_raw(to: u64, from: u64, n: u64) -> u64 = "memmove";
 
@@ -148,6 +143,9 @@ extern "libc.so.6" {
     fn copy_address(to: Addr&, from: u64, n: u64) -> u64 = "memcpy";
     fn copy_in(to: AddrInfo&, from: u64, n: u64) -> u64 = "memcpy";
     fn copy_out(to: u64, from: const u8&, n: u64) -> u64 = "memcpy";
+    // No compiler leaves this one out.
+    fn wipe(p: u64, n: u64) = "explicit_bzero";
+    fn wipe(p: u8&, n: u64) = "explicit_bzero";
     fn copy_out(to: u64, from: const i32&, n: u64) -> u64 = "memcpy";
     fn copy_out(to: u64, from: const u64&, n: u64) -> u64 = "memcpy";
     // memmove returns its first argument: with n = 0, the address of a Goose value.

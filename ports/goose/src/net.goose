@@ -29,6 +29,8 @@ struct Sock {
     out:      blob::Blob,   // received, and not yet passed on to this peer
     passed:   i64,          // bytes passed on so far
     got:      i64,          // bytes received so far
+    wire:     i64,          // bytes of TLS that the transport had brought at the last look
+    part:     i64,          // when the last bytes of an unfinished TLS record came, 0 without one
 }
 
 fn none() -> Sock { Sock { fd: -1, .. } }
@@ -67,10 +69,18 @@ fn receive_tls(s: Sock&, n: i64) -> i64 {
     if got > 0 { s.got += got; return got; }
     let went, fault = tls::judge(s.ssl, got, false);
     match went {
-        On, Wait => { s.readable = false; return 0; },
+        On, Wait => { s.readable = false; look_at_part(s); return 0; },
         End => { s.ended = true; return -1; },
         Failed => { fail(s, fault); return -1; },
     }
+}
+
+// A record can take long, and each part of it is progress (TUNNEL-16). A record without
+// payload, such as a session ticket, is none, which shows only when it is complete.
+fn look_at_part(s: Sock&) {
+    let wire = tls::BIO_number_read(tls::SSL_get_rbio(s.ssl)) as i64;
+    if !tls::in_record(s.ssl) { s.part = 0; } else if wire != s.wire { s.part = now; }
+    s.wire = wire;
 }
 
 // Passes on what the transport has room for, and gives how much that was.
@@ -140,6 +150,9 @@ fn reset(s: Sock&) {
     leave(s);
     if fd >= 0 { sys::close_with_reset(fd); }
 }
+
+// What the transport has taken, parts of a TLS record too.
+fn moved_out(s: const Sock&) -> i64 { if s.ssl == 0 { s.passed } else { tls::BIO_number_written(tls::SSL_get_wbio(s.ssl)) as i64 } }
 
 // The peer has every byte that was passed on.
 fn acknowledged(s: const Sock&) -> bool { s.fd < 0 || s.gone || sys::unacknowledged(s.fd) == 0 }

@@ -35,7 +35,7 @@ struct State {
     attempt:    i64,
     since:      i64,
     refresh:    bool,
-    sent:       bool,
+    sent:       bool,       // it has turned to the KDC, or looked for one
     mine:       i64,        // proofs added to the count, less those taken off
     last:       i64,        // the number of the newest attempt
     pause_from: i64,        // end of the last refresh, 0 without one
@@ -144,7 +144,7 @@ fn challenged(s: State&, now: i64, wall: i64, serial: i64, waited: bool, again: 
 
 fn running(s: const State&, id: i64) -> bool { s.attempt == id }
 
-// Before each packet to a KDC.
+// Before the search for a KDC, and before each packet to one.
 fn may_send(s: State&, id: i64, now: i64) -> bool {
     if !running(s, id) || now >= s.since + LONGEST { return false; }
     s.sent = true;

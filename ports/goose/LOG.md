@@ -23,8 +23,8 @@ These belong to the design. They were not chosen by measurement of the finished 
 ## Foreign functions
 
 Goose has no `unsafe`. Its counterpart is a call into a library, where no check of the compiler reaches.
-The sources declare 150 functions in five libraries: libc 79, libkrb5 42, libssl 21, libcrypto 7, libresolv 1.
-They call them at 256 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
+The sources declare 151 functions in five libraries: libc 76, libkrb5 42, libssl 24, libcrypto 8, libresolv 1.
+They call them at 243 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
 declared structures and numbers with the C headers. Nothing checks the signatures of the functions.
 
 ## The compiler at commit 939062aa
@@ -58,12 +58,43 @@ Two more forms are refused at the build, and two change only which of two failed
 | A byte total was computed only if the condition before it was false. A tunnel that fell silent could live for twice the idle timeout | `tests/tunnel_test.goose`, not `conform` |
 | The listener was gone before every loop knew of the stop, so an answer in that moment did not say `close` | `conform`, FEAT-ERRORS-1, one run in three |
 | A granted ticket that was already over was used | `conform`, FEAT-RULE-55 |
+| The doubt about a TGT lasted until a login succeeded, and not until one was tried. So there were too many logins | trace, breaker |
+| At the end of the drain a half-closed tunnel got an ordinary end instead of a reset | trace, tunnel |
+| At the end of the drain a CONNECT without an answer got a reset instead of a close | trace, tunnel |
+| A TLS record that arrives slowly did not count as progress, and the idle timeout ended the tunnel | native, FEAT-TLS-3 |
+| The repair of that fault took key updates and session tickets for progress, though they carry no payload | `conform`, FEAT-RULE-41, in the rerun |
+| A name server that stays silent until the end of an attempt gave a 500 instead of a 503 | native, FEAT-RULE-49 |
+| The credentials were never closed at the stop | native, FEAT-AUTH-9 and FEAT-BREAKER-4 |
+
+All wire demands passed before the traces and the native checks found six faults more. One repair broke a demand
+that had passed. So the whole catalogue runs again after the last change of the source.
 
 **The tests, once.** `tests/tunnel_test.goose` failed one time beside a load, and commit 2918b3a was pushed
 with that. The test expected that loopback delivers at once. It passed some 3,000 times without a change, but failed
 32 of 32 times with a delay on the loopback device (`tc qdisc add dev lo root netem delay 50us` in a namespace).
 The proxy was right: it had received nothing. The test now waits for the kernel, and passes with delays from 50 us
 to 1 ms. That the first failure had this cause is very likely, but its state was not logged.
+
+## Checks of the whole proxy
+
+`tests/live.py` runs the real program in a namespace of its own, with a real KDC behind a relay that counts, holds and
+drops messages. `tests/plant.py` changes a copy of the sources for a check. The tree and the release build
+contain none of these changes, and no switch for them.
+
+**Adoption after a failed check.** The planted fault is a failed `assert` at a place that the check chooses:
+
+| Place of the fault | What must hold |
+| --- | --- |
+| Event loop, four times in a row, with a plain upstream, TLS 1.2 and TLS 1.3 | Only the connection at fault is lost. Tunnels beside it deliver every byte, the place and the descriptors come back, and new clients are served |
+| Event loop, during the drain, on two loops | The tunnels go on. The process ends when they end, or at the drain timeout |
+| Login thread, twice in a row | All who wait get a 503 at once. Each loss counts once as a failure, the breaker opens, and the next probe works |
+| Login thread while it holds the shared mutex | The same. The half-made change is not kept |
+| Login thread, during the drain | The request that waits gets its 503, and the process ends |
+
+**Planted faults.** `test.sh faults` plants 22 faults, one at a time, and the check of each must then fail.
+
+Not covered: a failed check in the main thread ends the process. That thread reads the flags, waits for the
+signal and leads the drain.
 
 ## Proof tools
 
@@ -79,6 +110,17 @@ What Goose lacks, compared with other languages:
 - a prover for the state machines. The breaker is compared with a model on random walks instead, and
   the tunnel with a model on every sequence of four events
 
+## What is not proved
+
+- FEAT-AUTH-10 is about macOS. This version runs on Linux only.
+- FEAT-RULE-67 does not apply: the tickets are private to the process, and `kinit` cannot replace them.
+- That there is no data race. No tool looks for one. The only shared memory is the hub behind its mutex.
+- That the compiler is right about this source. The search for patterns knows only the faults that its own
+  tests list.
+- That the declared signatures of the foreign functions are right. Only structures and constants are compared.
+- That a long run loses no memory in the C heap.
+- The logins against another KDC than that of MIT Kerberos.
+
 ## Ideas, not used in the baseline
 
 - A head is copied three times on its way: to the scan, to the parser and to the output.
@@ -91,4 +133,5 @@ What Goose lacks, compared with other languages:
 ## Known weaknesses
 
 - A worker that is lost leaves the TLS session and the buffers of the lost connection in the C heap.
+- A login thread that is lost does not free its libkrb5 objects, and does not wipe its copy of the password.
 - The place of a name lookup is lost if its thread breaks a check. There are 64 places.
