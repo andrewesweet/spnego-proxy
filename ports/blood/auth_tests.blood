@@ -138,6 +138,8 @@ fn check_late_read(reader: PasswordReader) needs { std.sys.Clock, std.sys.Fs, st
             assert reader.requests.len() == 1
         }
         stalled.answer(.Ok(std.bytes.Bytes.from_vec(std.bytes.of_str("late"))))
+        let .Ok(expired) = reader.requests.try_recv() else { assert false }
+        expired.answer(.Err(password_timeout()))
         write_secret("/new", "current")?
         scope {
             let file = fork { reader.run() }
