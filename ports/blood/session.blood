@@ -7,6 +7,11 @@ pub const HIGH_WATER: u64 = 262_144
 pub const MOST_HELD: u64 = 524_288
 /// The same for a tunnel, where one transfer through a pipe can use more.
 pub const MOST_TUNNELLED: u64 = 1_048_576
+/// What the client of a long answer may leave waiting at first, in the proxy and
+/// once more in its socket. [[Session.pace]] adapts it.
+const FIRST_ROOM: u64 = 65_536
+/// A client keeps its room if that is what it takes in about this time.
+const TENTH: u64 = 100_000_000
 /// How long a closing connection waits for the client to finish, so that the
 /// kernel does not reset it and destroy the last reply.
 const LINGER: u64 = 5_000_000_000
@@ -196,6 +201,13 @@ pub struct Work {
     retry_at: u64 = 0
     pending: u64 = 0
     generation: u64 = 0
+    /// How much may wait for the client, or 0 while no answer was long. Since
+    /// `paced_at` the client was sent everything from byte `paced_from` on.
+    room: u64 = 0
+    paced_at: u64 = NEVER
+    paced_from: u64 = 0
+    /// The limit for unsent bytes that the socket of the client has, or 0 for none.
+    unsent: u32 = 0
     /// The last look at a request that the kernel had not sent in full.
     look: Look = Look {}
     /// One entry while the session dials, and none otherwise.
@@ -308,7 +320,7 @@ pub fn Session.reads_server(s: Session) -> bool {
         .Head => true,
         .Token | .Dial | .Closing | .Queue => false,
         .Cut => s.server.is_open(),
-        .Exchange => (!s.answered || s.server.rx.is_empty()) && s.client.has_room(),
+        .Exchange => (!s.answered || s.server.rx.is_empty()) && s.client_has_room(),
         .Tunnel => s.server.rx.is_empty() && s.client.has_room(),
     }
 }
@@ -337,8 +349,65 @@ pub fn Session.plain_down(s: Session) -> u64 {
     }
 }
 
-/// How many bytes may wait in one direction.
-pub fn Session.most_held(s: Session) -> u64 { if s.phase is .Tunnel { MOST_TUNNELLED } else { MOST_HELD } }
+/// How many bytes may wait for the server.
+pub fn Session.most_up(s: Session) -> u64 { if s.phase is .Tunnel { MOST_TUNNELLED } else { MOST_HELD } }
+
+/// How many bytes may wait for the client.
+pub fn Session.most_down(s: Session) -> u64 {
+    if s.is_paced() { s.work[0].room } else { s.most_up() }
+}
+
+/// Whether the client of a long answer gets less room than there is.
+fn Session.is_paced(s: Session) -> bool {
+    s.phase is .Exchange && s.answered && s.work[0].room > 0 && s.work[0].room < MOST_HELD
+}
+
+fn Session.client_has_room(s: Session) -> bool {
+    s.client.has_room() && (!s.is_paced() || s.client.waiting() < s.work[0].room)
+}
+
+/// How many bytes the socket of the client may hold that are not on their way, or
+/// 0 for any number.
+fn Session.most_unsent(s: Session) -> u32 { if s.is_paced() { s.work[0].room.to_u32() } else { 0 } }
+
+/// The new value of [[Session.most_unsent]] if the socket does not have it yet. No
+/// tunnel starts with a limit, because it ends with the answer.
+pub fn Session.new_unsent(mut s: Session) -> Option<u32> {
+    if s.work.is_empty() || s.work[0].unsent == s.most_unsent() { return .None }
+    s.work[0].unsent = s.most_unsent()
+    .Some(s.work[0].unsent)
+}
+
+/// Fits the room of the client to its speed. Without this, a client that reads
+/// slowly makes the proxy hold all that the buffers of two sockets take, and that
+/// is megabytes. The room doubles when it was used up within a tenth of a second,
+/// and halves when that took over four tenths. A client that proves fast has the
+/// full room for good.
+fn Session.pace(mut s: Session, now: u64) {
+    if !(s.phase is .Exchange) || !s.answered { return }
+    if s.work[0].paced_at == NEVER {
+        if s.work[0].room == 0 {
+            // Short answers go out at once and need none of this.
+            if s.work[0].download.done || s.client.passed < s.work[0].final_start + HEAD_READ { return }
+            s.work[0].room = FIRST_ROOM
+        }
+        // The first bytes only fill the socket.
+        s.work[0].paced_at = now
+        s.work[0].paced_from = s.client.passed + s.work[0].room
+        return
+    }
+    let room = s.work[0].room
+    if s.client.passed < s.work[0].paced_from + room { return }
+    let took = now - s.work[0].paced_at
+    s.work[0].paced_at = now
+    s.work[0].paced_from = s.client.passed
+    if took < TENTH && room < MOST_HELD {
+        s.work[0].room = room * 2
+        s.work[0].paced_from += room
+    } else if took > 4 * TENTH && room > FIRST_ROOM {
+        s.work[0].room = room / 2
+    }
+}
 
 /// `n` bytes went from one connection into the pipe of the other.
 pub fn Session.piped_up(mut s: Session, n: u64) {
@@ -354,7 +423,7 @@ pub fn Session.piped_down(mut s: Session, n: u64) {
 /// Whether time counts against the response timeout: the server has everything
 /// it was sent or has begun its answer, and the client is not what holds it up.
 fn Session.awaits_server(s: Session) -> bool {
-    if s.phase != .Exchange || !s.client.has_room() { return false }
+    if s.phase != .Exchange || !s.client_has_room() { return false }
     if s.answered {
         if s.is_connect() { return s.client.waiting() == 0 }
         // After the whole answer only the rest of the upload can be late.
@@ -462,6 +531,7 @@ pub fn Session.wrote(mut s: Session, taken: Taken, now: u64) {
     let refused = s.phase is .Exchange && s.work[0].upload.stopped && !s.server.deaf
     if (taken.server && !refused) || (taken.client && s.phase is .Tunnel) { s.progress(now) }
     if taken.client && s.phase is .Closing { s.mark = now }
+    s.pace(now)
     if s.phase is .Exchange && s.is_connect() {
         s.client.note_write(taken.client, now)
         if taken.client && s.answered { s.mark = now }
@@ -603,6 +673,8 @@ fn Session.next_request(mut s: Session, now: u64) {
     s.interim = false
     s.work[0].retry_at = 0
     s.work[0].served += 1
+    s.work[0].paced_at = NEVER
+    if s.work[0].room < MOST_HELD { s.work[0].room = 0 }
     s.work[0].scanned = 0
     s.phase = .Head
     s.mark = now
@@ -1082,7 +1154,7 @@ fn Session.bad_body(mut s: Session, cfg: Config, now: u64) -> Turn needs { Log }
 
 fn Session.relay_body(mut s: Session, cfg: Config, now: u64) -> Turn needs { Log } {
     if !s.work[0].download.done {
-        if !s.server.rx.is_empty() && s.client.has_room() {
+        if !s.server.rx.is_empty() && s.client_has_room() {
             let taken = s.work[0].download.relay(s.server.rx.view_of(), mut s.client.tx) catch { BadBody {} => return s.bad_body(cfg, now) }
             s.server.rx.consume(taken)
             if s.work[0].download.done && s.work[0].download.framing is .Chunked && s.work[0].download.rechunk {
