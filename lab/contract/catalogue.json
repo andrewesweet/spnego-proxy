@@ -4848,7 +4848,8 @@
   "why_not": "A portable wire test cannot replace the platform credential source.",
   "not_applicable": {
    "rust": "Password mode only. The private memory cache cannot be replaced by kinit.",
-   "blood": "Password mode only. The private memory cache cannot be replaced by kinit."
+   "blood": "Password mode only. The private memory cache cannot be replaced by kinit.",
+   "goose": "Password mode only. The private memory cache cannot be replaced by kinit."
   }
  },
  {
