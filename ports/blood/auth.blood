@@ -132,68 +132,57 @@ shareable service Passwords {
 
 const FILE_WAIT: u64 = 250_000_000
 
-struct FileRequest { path: str, until: u64 }
+/// Each request brings the channel for its own answer, so a late one cannot pass for another.
+struct FileRequest { path: str, until: u64, reply: std.sync.Sink<Result<std.bytes.Bytes, PasswordError>> }
 
-struct PasswordReader {
-    requests: std.sync.Channel<FileRequest>
-    answers: std.sync.Channel<Result<std.bytes.Bytes, PasswordError>>
-    pending: Atomic<bool>
-}
+struct PasswordReader { requests: std.sync.Channel<FileRequest> }
 
-fn PasswordReader.new() -> PasswordReader {
-    PasswordReader {
-        requests: std.sync.Channel.new(1)
-        answers: std.sync.Channel.new(1)
-        pending: Atomic.new(false)
-    }
-}
+fn PasswordReader.new() -> PasswordReader { PasswordReader { requests: std.sync.Channel.new(1) } }
 
 fn discard_password(move result: Result<std.bytes.Bytes, PasswordError>) {
     if move result is .Ok(bytes) { bytes.zeroize() }
 }
 
+fn FileRequest.answer(move r: FileRequest, move result: Result<std.bytes.Bytes, PasswordError>) {
+    let FileRequest { reply, .. } = move r
+    match move reply.send(result) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => discard_password(item),
+    }
+    reply.release()
+}
+
 fn PasswordReader.run(r: PasswordReader) needs { std.sys.Fs, std.sys.Clock } {
     while (try r.requests.recv()).ok() is .Some(request) {
-        let timeout = PasswordError { text: "password read timed out" }
-        if std.sys.Clock.now() >= request.until {
-            let _ = r.answers.send(.Err(timeout))
-            continue
-        }
-        let result = try read_password(request.path)
-        if std.sys.Clock.now() >= request.until {
-            discard_password(move result)
-            let _ = r.answers.send(.Err(timeout))
-        } else {
-            let _ = r.answers.send(move result)
-        }
+        if std.sys.Clock.now() < request.until {
+            let result = try read_password(request.path)
+            request.answer(result)
+        } else { request.answer(.Err(password_timeout())) }
     }
 }
 
+fn password_timeout() -> PasswordError { PasswordError { text: "password read timed out" } }
+
 fn PasswordReader.release(move r: PasswordReader) {
-    std.sync.Channel.release(move r.requests)
-    std.sync.Channel.close_drain(move r.answers) { move result => discard_password(move result) }
+    std.sync.Channel.close_drain(move r.requests) { move request => request.answer(.Err(password_timeout())) }
 }
 
 layer Passwords.Live(r: PasswordReader): Passwords needs { std.sys.Clock } {
     fn read(path: str, budget: u64) -> std.bytes.Bytes fails { PasswordError } {
-        let timeout = PasswordError { text: "password read timed out" }
-        if r.pending.load(.SeqCst) {
-            let .Ok(old) = r.answers.try_recv() else { fail timeout }
-            discard_password(move old)
-            r.pending.store(false, .SeqCst)
-        }
-        if budget == 0 { fail timeout }
         let until = std.sys.Clock.now() + budget
-        let _ = r.requests.send(FileRequest { path: path.clone(), until })
-        let .Ok(result) = r.answers.recv_timeout(budget) else {
-            r.pending.store(true, .SeqCst)
-            fail timeout
+        let replies: std.sync.Channel<Result<std.bytes.Bytes, PasswordError>> = std.sync.Channel.new(1)
+        match move r.requests.try_send(FileRequest { path: path.clone(), until, reply: replies.sink() }) {
+            .Ok(_) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => item.answer(.Err(password_timeout())),
         }
+        let result = replies.recv_timeout(budget)
+        std.sync.Channel.close_drain(move replies) { move late => discard_password(late) }
+        let .Ok(password) = move result else { fail password_timeout() }
         if std.sys.Clock.now() >= until {
-            discard_password(move result)
-            fail timeout
+            discard_password(password)
+            fail password_timeout()
         }
-        result?
+        password?
     }
 }
 
