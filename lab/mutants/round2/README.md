@@ -1,25 +1,25 @@
 # Testing the round-two cases
 
-Run `nice -n 19 python3 lab/mutants/round2/run.py` from a checkout
-with the lab's Kerberos tools. Optional arguments are `head`, `direct`,
-`reroute`, `via`, `lf`, `forwarded`, `trace`, `reuse` and `cli`. The script builds the Go proxy in temporary
-copies or with an overlay. It never edits a contestant. It compares
-the complete set of case IDs and verdicts with the expected result.
-A missing case or an unmeasured verdict fails the trial.
+Run `nice python3 lab/mutants/round2/run.py` from a checkout with the lab's Kerberos tools and GNU `patch`.
+Optional arguments are `head`, `direct`, `reroute`, `via`, `lf`, `forwarded`, `trace`, `reuse` and `cli`.
+Each group takes about a minute, and `LAB_NO_LOCK=1` lets two of them run side by side. The script builds
+the Go proxy in temporary copies, one for each patch, and never edits a contestant. It compares the complete
+set of case IDs and verdicts with the expected result. A missing case or an unmeasured verdict fails the
+trial. The script goes on after a wrong verdict and names all of them at the end.
 
-These changes are controls for the named cases only. The unchanged
-Go proxy supplies some of the faults. In particular its error messages
-still name the upstream on direct requests. Each group has a positive
-control. It must pass every case in that group.
+These changes are controls for the named cases only. The Go port has kept the rules of round two since v3, so
+the unbroken port is the positive control of each group and must pass every case in it. The patches have
+no context lines. Each hunk replaces a line that occurs once in its file, so a patch applies at any
+offset and fails loudly when its line has changed.
 
 ## Measurements
 
-The trials on a shared Linux host gave 517 expected verdicts, 292 passes
-and 225 failures. Each control passed all its cases.
+On 29 December 2026, against the Go port at `cc7101b` on a shared Linux host, 66 builds gave
+502 expected verdicts, 293 passes and 209 failures.
 
 | Group | Cases | What the cases caught |
 | --- | ---: | --- |
-| Head | 13 | Twice and half the budget, one byte below it, a CONNECT exemption, a dial without a request, a separate 8 KiB request line limit, 8 MiB of extra storage per client, silent partial timeouts, an answer on an idle connection, both framing fields, bare LF and a missing response log |
+| Head | 13 | Twice and half the budget, one byte below it, a CONNECT exemption, a dial without a request, a separate 8 KiB request line limit, 8 MiB of extra storage per client, silent partial timeouts, an answer on an idle connection, a CONNECT with declared content, both framing fields, bare LF and a missing response log |
 | Direct | 9 | The upstream text on five direct failures. Four checks keep the upstream text on the upstream route. |
 | Reroute | 5 | Rejecting a sequential or pipelined CONNECT to the same destination, dropping a change to the upstream, allowing a forbidden port or a portless target |
 | Via | 27 | The HTTP prefix in all 27 cases. A fixed 1.1 failed four and a fixed 1.0 failed 25. |

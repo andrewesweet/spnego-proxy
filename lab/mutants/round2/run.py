@@ -69,6 +69,7 @@ def head():
         "early-idle": {"keepalive-3-first-timeout"},
         "late-partial": {"limits-2-read-timeout-streaming"},
         "silent": {"keepalive-3-first-timeout", "keepalive-4-timeout-window"},
+        "connect-body": {"rule-tunnel-2-content-declared"},
         "both": {"e1-te-cl"},
         "lf": {"request-bare-lf"},
         "no-response-log": {"log-4-event-fields"},

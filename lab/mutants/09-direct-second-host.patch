@@ -1,4 +1,4 @@
-# expected: STD-K4.2 FEAT-KEEPALIVE-6.wire FEAT-NOPROXY-3
+# expected: STD-K4.2 FEAT-KEEPALIVE-6.wire FEAT-NOPROXY-1.wire
 --- a/internal/proxy/direct.go
 +++ b/internal/proxy/direct.go
 @@ -112,1 +112,1 @@
