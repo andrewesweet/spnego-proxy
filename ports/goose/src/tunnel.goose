@@ -187,7 +187,7 @@ fn step() -> bool {
     if conn::cur.flows[0].ended && !holds(conn::cur.flows[0], conn::cur.server) && !conn::cur.server.old_tls {
         net::end(conn::cur.server);
     }
-    if conn::cur.client.shut && (conn::cur.server.shut || conn::cur.server.fd < 0) { finish("completed"); return true; }
+    if conn::cur.client.shut && net::said_end(conn::cur.server) { finish("completed"); return true; }
     if late(moved) { return true; }
     if moved && (conn::cur.client.aborted || conn::cur.server.aborted) { conn::cur.again = true; }
     return false;

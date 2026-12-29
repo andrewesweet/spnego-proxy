@@ -127,10 +127,11 @@
       ]
     },
     "FEAT-TLS-3.native": {
-      "run": "./test.sh live record control",
+      "run": "./test.sh live record control last-word",
       "expect": [
         "ok live record",
-        "ok live control"
+        "ok live control",
+        "ok live last-word"
       ]
     },
     "FEAT-ERRORS-4": {

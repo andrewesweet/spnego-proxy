@@ -23,6 +23,7 @@ struct Sock {
     gone:     bool,         // the peer has aborted, or the connection has failed
     aborted:  bool,         // epoll has said so, and bytes may still be there to read
     shut:     bool,         // this side has ended its sending
+    owing:    bool,         // the transport had no room yet for the close_notify
     urgent:   bool,         // the peer has sent an urgent mark
     old_tls:  bool,         // TLS 1.2, which cannot end one direction alone
     fault:    tls::Fault,
@@ -115,7 +116,9 @@ fn give(s: Sock&, bytes: const u8[:]) {
 }
 
 fn flush(s: Sock&) {
-    if s.fd < 0 || s.gone || held(s) == 0 { return; }
+    if s.fd < 0 || s.gone { return; }
+    if s.owing && s.writable { say_end(s); }
+    if held(s) == 0 { return; }
     let n = push(s, s.out.p + s.out.at as u64, held(s));
     if !s.gone { blob::skip(s.out, n); }
 }
@@ -124,14 +127,20 @@ fn flush(s: Sock&) {
 fn end(s: Sock&) {
     if s.fd < 0 || s.gone || s.shut { return; }
     s.shut = true;
-    if s.ssl != 0 {
-        tls::ERR_clear_error();
-        // A record that is only partly out leaves no room for a close_notify.
-        if tls::SSL_shutdown(s.ssl) < 0 { sys::shutdown(s.fd, sys::SHUT_WR); }
-        return;
-    }
+    if s.ssl != 0 { say_end(s); } else { sys::shutdown(s.fd, sys::SHUT_WR); }
+}
+
+fn say_end(s: Sock&) {
+    s.owing = false;
+    tls::ERR_clear_error();
+    let r = tls::SSL_shutdown(s.ssl);
+    if r >= 0 { return; }
+    if tls::SSL_get_error(s.ssl, r) == tls::ERROR_WANT_WRITE { s.owing = true; s.writable = false; return; }
+    // A record that is only partly out leaves no room for a close_notify.
     sys::shutdown(s.fd, sys::SHUT_WR);
 }
+
+fn said_end(s: const Sock&) -> bool { s.fd < 0 || (s.shut && !s.owing) }
 
 fn leave(s: Sock&) {
     if s.ssl != 0 { tls::SSL_free(s.ssl); }

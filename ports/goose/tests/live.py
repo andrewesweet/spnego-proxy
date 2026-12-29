@@ -5,6 +5,8 @@
 
 test.sh live builds the binaries, with the plants that a case needs.
 """
+import contextlib
+import ctypes
 import fcntl
 import os
 import pty
@@ -534,6 +536,9 @@ class Commanded:
 
     def __init__(self, work):
         self.pace = lambda: iter(())
+        self.junk = 0
+        self.reads = threading.Event()
+        self.reads.set()
         with socket.create_server(("127.0.0.1", 0)) as s:
             inner = s.getsockname()[1]
         self.s = subprocess.Popen(["openssl", "s_server", "-accept", f"127.0.0.1:{inner}", "-cert", work / "server.pem", "-key",
@@ -542,9 +547,17 @@ class Commanded:
         threaded(self.read)
         until("the server", lambda: b"ACCEPT" in self.said)
 
+        def upward(c, far):
+            while got := c.recv(65536):
+                self.reads.wait()
+                drop = min(self.junk, len(got))
+                self.junk -= drop
+                far.sendall(got[drop:])
+            far.shutdown(socket.SHUT_WR)
+
         def serve(c):
             far = socket.create_connection(("127.0.0.1", inner))
-            threaded(lab.guarded, lambda c: [far.sendall(b) for b in iter(lambda: c.recv(65536), b"")], c)
+            threaded(lab.guarded, lambda c: upward(c, far), c)
             while got := far.recv(65536):
                 at = 0
                 for at, pause in enumerate(self.pace(), 1):
@@ -594,6 +607,56 @@ def control(work, use):
     assert whole < 1.6, "whole updates count as progress"
     assert slow > 2.9, "a slow update is not waited for"
     assert slow < 3.5, "a slow update counts after its end"
+
+
+def borrowed(p, port):
+    """A second descriptor for the socket on which the proxy talks to that port."""
+    pid = os.pidfd_open(p.p.pid)
+    try:
+        for n in os.listdir(f"/proc/{p.p.pid}/fd"):
+            if not os.readlink(f"/proc/{p.p.pid}/fd/{n}").startswith("socket:"):
+                continue
+            # pidfd_getfd
+            s = socket.socket(fileno=ctypes.CDLL(None).syscall(438, pid, int(n), 0))
+            with contextlib.suppress(OSError):
+                if s.getpeername()[1] == port:
+                    return s
+            s.close()
+    finally:
+        os.close(pid)
+    raise AssertionError("no such socket")
+
+
+def last_word(work, use):
+    """The end of the client reaches a TLS server as close_notify, also when it comes while the transport is full."""
+    kdc = Kdc(work)
+    lab.certificates(work)
+    up = Commanded(work)
+    p = Proxy(use["plain"], kdc, up, *tls_flags(work))
+    opening = threaded(lambda: (until("the CONNECT", lambda: b"CONNECT far.test" in up.said), up.say(b"HTTP/1.1 200 OK\r\n\r\n")))
+    c = p.connect()
+    opening.join()
+    c.sendall(b"last")
+    until("the bytes", lambda: up.said.endswith(b"last"))
+    # The junk fills the transport to the last byte. It is dropped on the way.
+    up.reads.clear()
+    junk, refused = 0, 0
+    with borrowed(p, up.port) as s:
+        while refused < 5:
+            try:
+                junk += s.send(bytes(65536), socket.MSG_DONTWAIT)
+                refused = 0
+            except BlockingIOError:
+                refused += 1
+                time.sleep(0.02)
+    c.shutdown(socket.SHUT_WR)
+    time.sleep(0.1)
+    up.junk = junk
+    up.reads.set()
+    until("the end", lambda: up.said.endswith((b"DONE\n", b"ERROR\n")))
+    assert up.said.endswith(b"DONE\n"), "no close_notify"
+    p.stop()
+    up.s.kill()
 
 
 # ---- FEAT-TUNNEL-3
@@ -1033,7 +1096,7 @@ def adoption_of_login(work, use):
 
 lab.run({
     "early-data": early_data, "terminal": terminal, "rejection": rejection, "burst": burst, "close": close, "grant": grant,
-    "discovery": discovery, "idle": idle, "half-close": half_close, "record": record, "control": control, "calls": calls,
+    "discovery": discovery, "idle": idle, "half-close": half_close, "record": record, "control": control, "last-word": last_word, "calls": calls,
     "refusal": refusal, "hints": hints, "addresses": addresses, "date": date,
     "secrets": secrets,
     "adoption": adoption, "adoption-in-drain": adoption_in_drain, "adoption-of-login": adoption_of_login,

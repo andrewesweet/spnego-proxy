@@ -63,6 +63,7 @@ PLANTS = {
     "any-record": [("net.goose", "if !tls::in_record(s.ssl) { s.part = 0; } else if", "if")],
     "no-header": [("tls.goose", "SSL_has_pending(ssl) == 1 || ffi::bytes(SSL_rstate_string(ssl), 2) == \"RB\"", "SSL_has_pending(ssl) == 1")],
     "slow-ticket": [("net.goose", "if !tls::in_record(s.ssl) { s.part = 0; } else if", "if tls::in_record(s.ssl) &&")],
+    "bare-end": [("net.goose", "== tls::ERROR_WANT_WRITE {", "== -1 {")],
     "early-end": [("tunnel.goose", "conn::cur.server) && !conn::cur.server.old_tls {", "conn::cur.server) {")],
     "no-write-clock": [("tunnel.goose", "    if first || second { finish(", "    if false { finish("),
                        ("tunnel.goose", "    return first || second;\n", "    return false;\n")],

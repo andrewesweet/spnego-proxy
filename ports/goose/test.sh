@@ -106,6 +106,7 @@ whole-records live record a slow record is cut
 any-record    live control whole updates count as progress
 slow-ticket   live control a slow update counts after its end
 no-header     live control a slow update is not waited for
+bare-end      live last-word no close_notify
 early-end     live half-close assert facts["1.3"] == facts["1.2"]
 no-write-clock live idle p.said("tunnel closed", reason="write_timeout")
 no-idle-clock live idle a silent tunnel lives on

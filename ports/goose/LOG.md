@@ -24,7 +24,7 @@ These belong to the design. They were not chosen by measurement of the finished 
 
 Goose has no `unsafe`. Its counterpart is a call into a library, where no check of the compiler reaches.
 The sources declare 151 functions in five libraries: libc 76, libkrb5 42, libssl 24, libcrypto 8, libresolv 1.
-They call them at 248 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
+They call them at 249 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
 declared structures and numbers with the C headers. `tests/signatures.py` compares the
 result and the parameters of each function with the headers, by size and as a number or a pointer. One function,
 `krb5_set_debugging_time`, is exported by MIT but in no header. Only the test of the authenticators speaks for it.
@@ -93,7 +93,7 @@ contain none of these changes, and no switch for them.
 | Login thread while it holds the shared mutex | The same. The half-made change is not kept |
 | Login thread, during the drain | The request that waits gets its 503, and the process ends |
 
-**Planted faults.** `test.sh faults` plants 37 faults, one at a time. First every check has to pass without a fault. Then
+**Planted faults.** `test.sh faults` plants 38 faults, one at a time. First every check has to pass without a fault. Then
 the check of each fault must fail, and must say what the list in `test.sh` expects.
 
 Not covered: a failed check in the main thread ends the process. That thread reads the flags, waits for the
@@ -126,6 +126,8 @@ The review did not look for secrets, races or errors at the foreign functions in
 - A search through the memory of the process found the password once after the start. The working copies are wiped now, and
   `live secrets` repeats the search. A rejected password stays there once, because the proxy must know it.
 - The signatures of the foreign functions are compared with the headers. None was wrong.
+- A trace rejected 1 of 314 tunnels: a server with TLS got a bare FIN when the client ended while the transport had no
+  room. The close_notify now waits for room, and `live last-word` fills the transport to the last byte.
 - The shared state, the locks and the frees were read once more. One thing was changed: a login that ends after the stop
   does not store its rejected password.
 
