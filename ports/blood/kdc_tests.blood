@@ -143,7 +143,7 @@ fn soon() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + PATIENCE }
 fn password() -> Vec<u8> { std.bytes.of_str("correct-horse-1") }
 
 fn logged_in(who: str) -> Ticket
-    needs { Krb5, Krb5Grant, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KdcError } {
+    needs { Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KdcError } {
     let t = begin_login(who, soon())?
     if (try finish_login(mut t, password(), soon())) is .Err(e) {
         put_away(move t)
@@ -158,7 +158,7 @@ fn put_away(move t: Ticket) needs { Krb5 } { assert (try KrbState.free(move t.st
 
 /// The whole way from the configuration to a service ticket.
 fn attempt(s: Stage, config: str, questions: u64, works: bool)
-    needs { Script, Krb5, Krb5Grant, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KdcError } {
+    needs { Script, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KdcError } {
     let before = Script.now().questions
     s.use(config)
     assert Script.now().questions == before
@@ -168,7 +168,9 @@ fn attempt(s: Stage, config: str, questions: u64, works: bool)
         .Ok(t) => {
             assert works
             if questions > 0 { assert t.state.servers is .Some(found) && found.first == std.num.min(found.names.len() - 1, 1) }
+            assert key_advice(t.state.asked, t.reply) is .Some(_)
             finish_login(mut t, password(), soon())?
+            assert t.state.keys is .None && t.state.login is .None
             let service = fetch_service(mut t, HERE, soon())?
             assert t.state.servers is .None && service.end > service.start
             put_away(move service)
@@ -180,7 +182,7 @@ fn attempt(s: Stage, config: str, questions: u64, works: bool)
 
 @skip("tools/check_srv.sh runs it with a KDC")
 test "a login finds its KDC in the file or by DNS, in the right order" {
-    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Script.Live } {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Ciphers, Script.Live } {
         let s = stage()
         provide { Directory.Scripted(s.port, s.dead, s.dropping) } {
             Script.names(.Unreachable)
@@ -204,7 +206,7 @@ enum Loss { Dropped, Refused, Wrong }
 
 @skip("tools/check_srv.sh runs it with a KDC")
 test "a proof goes to one KDC, and each failure says what was sent" {
-    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Script.Live } {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Ciphers, Script.Live } {
         let s = stage()
         provide { Directory.Scripted(s.port, s.dead, s.dropping) } {
             s.use("enabled")
@@ -231,7 +233,7 @@ test "a proof goes to one KDC, and each failure says what was sent" {
 
 @skip("tools/check_srv.sh runs it with a KDC")
 test "a grant that starts too early or too late is refused" {
-    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Script.Live } {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Ciphers, Script.Live } {
         let s = stage()
         provide { Directory.Scripted(s.port, s.dead, s.dropping), Krb5Grant.Bent } {
             s.use("short-skew")
@@ -282,7 +284,7 @@ fn wall_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000 / 
 
 @skip("tools/check_srv.sh runs it with a KDC")
 test "an unusable grant is refused, and the next one gives tokens without the TGT" {
-    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, CMemory, Acceptor, Script.Live } {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, CMemory, Ciphers, Acceptor, Script.Live } {
         let s = stage()
         provide { Directory.Scripted(s.port, s.dead, s.dropping), Krb5Grant.Bent } {
             s.use("listed")
@@ -344,7 +346,7 @@ fn subkey_of(f: RequestForm) -> std.bytes.Bytes {
 
 @skip("tools/check_srv.sh runs it with a KDC")
 test "a repeated request has the form that the library gives it, for each encryption type" {
-    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, CMemory, Acceptor, Script.Live } {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, CMemory, Ciphers, Acceptor, Script.Live } {
         let st = stage()
         provide { Directory.Scripted(st.port, st.dead, st.dropping), Krb5Grant.Bent } {
             st.use("listed")
@@ -457,7 +459,7 @@ fn odd_forms(s: KrbState) needs { Krb5, Krb5Grant, CMemory } fails { KrbCode } {
 
 @skip("tools/check_srv.sh runs it with a KDC")
 test "an answer with wrong bytes gives an error or a ticket, and never stops the program" {
-    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Script.Live } {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Ciphers, Script.Live } {
         let s = stage()
         provide { Directory.Scripted(s.mangling, s.dead, s.dropping) } {
             s.use("enabled")
@@ -482,7 +484,7 @@ test "an answer with wrong bytes gives an error or a ticket, and never stops the
 
 @skip("tools/check_srv.sh runs it with a KDC")
 test "a user with a long name gets tokens" {
-    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Script.Live } {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Ciphers, Script.Live } {
         let s = stage()
         provide { Directory.Scripted(s.port, s.dead, s.dropping) } {
             s.use("listed")
@@ -504,7 +506,7 @@ test "a user with a long name gets tokens" {
 
 @skip("tools/check_srv.sh runs it with a KDC")
 test "the resolver of the machine answers before the deadline or not at all" {
-    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Resolver } {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Ciphers, Resolver } {
         provide { Directory.Live } {
             let s = stage()
             s.use("enabled")
