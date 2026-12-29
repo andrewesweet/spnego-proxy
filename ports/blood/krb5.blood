@@ -56,15 +56,21 @@ fn problem_from(code: i32, proof: bool, text: str) -> KdcError {
 
 fn KrbState.free(move s: KrbState) needs { Krb5 } fails { KdcError } {
     let ctx = s.context
-    if s.login is .Some(l) { Krb5.free_login(ctx, l) }
+    s.forget_key()
     if s.options is .Some(o) { Krb5.free_options(ctx, o) }
-    if s.keys is .Some(k) { let _ = Krb5.free_key_table(ctx, k) }
     if s.form is .Some(p) { Krb5.free_cipher_key(ctx, p.key) }
     Krb5.free_creds(ctx, mut s.creds)
     if s.who is .Some(w) { Krb5.free_principal(ctx, w) }
     let rc: i32 = if s.cache is .Some(c) { Krb5.free_cache(ctx, c) } else { 0 }
     Krb5.free_context(ctx)
     if rc != 0 { fail KdcError { text: "krb5 error $rc" } }
+}
+
+/// Ends the login, and with it the key: a ticket lives for hours and needs neither.
+fn KrbState.forget_key(mut s: KrbState) needs { Krb5 } {
+    if std.mem.take(mut s.login) is .Some(l) { Krb5.free_login(s.context, l) }
+    if std.mem.take(mut s.keys) is .Some(k) { let _ = Krb5.free_key_table(s.context, k) }
+    s.asked.clear()
 }
 
 fn new_context() -> Context needs { Krb5 } fails { KdcError } {
@@ -158,9 +164,11 @@ fn finish_login(mut t: Ticket, password: [u8], until: u64)
     if result is .Err(e) {
         let problem = problem_from(e.code, proof != .NotSent, ctx.explain(e.code, "login"))
         problem.accepted = proof == .Accepted
+        t.state.forget_key()
         Krb5.free_creds(ctx, mut creds)
         fail problem
     }
+    t.state.forget_key()
     Krb5.free_creds(ctx, mut creds)
 }
 
@@ -183,8 +191,6 @@ fn KrbState.prove(mut s: KrbState, password: [u8], mut reply: std.bytes.Bytes, u
         s.accept_error(reply, KRB5KDC_ERR_MORE_PREAUTH_DATA_REQUIRED)?
     }
     check(Krb5.login_creds(s.context, login, mut creds))?
-    Krb5.free_login(s.context, login)
-    s.login = .None
     if errand.sent { proof = .Accepted }
     let local = Context.open()?
     let started = try check_start(local, creds)

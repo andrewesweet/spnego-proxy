@@ -168,8 +168,9 @@ fn attempt(s: Stage, config: str, questions: u64, works: bool)
         .Ok(t) => {
             assert works
             if questions > 0 { assert t.state.servers is .Some(found) && found.first == std.num.min(found.names.len() - 1, 1) }
+            assert key_advice(t.state.asked, t.reply) is .Some(_)
             finish_login(mut t, password(), soon())?
-            assert t.state.keys is .Some(_)
+            assert t.state.keys is .None && t.state.login is .None
             let service = fetch_service(mut t, HERE, soon())?
             assert t.state.servers is .None && service.end > service.start
             put_away(move service)
