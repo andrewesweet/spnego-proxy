@@ -15,9 +15,9 @@ const answerPause = 5 * time.Second
 
 type responseConn struct {
 	net.Conn
-	timeout time.Duration
-	expired bool
-	asked   time.Time
+	timeout   time.Duration
+	expired   bool
+	waitBegan time.Time
 
 	beforeWait func() error
 
@@ -46,8 +46,8 @@ func (c *responseConn) Read(b []byte) (int, error) {
 		return c.Conn.Read(b)
 	}
 	start := time.Now()
-	if !c.asked.IsZero() {
-		start, c.asked = c.asked, time.Time{}
+	if !c.waitBegan.IsZero() {
+		start, c.waitBegan = c.waitBegan, time.Time{}
 	}
 	for {
 		var deadline time.Time
@@ -88,12 +88,12 @@ func (c *responseConn) pause() time.Duration {
 
 func (c *responseConn) sendIfSilent(p []byte) (sent bool, err error) {
 	if c.timeout > 0 {
-		c.asked = time.Now()
-		_ = c.SetReadDeadline(c.asked.Add(c.timeout))
+		c.waitBegan = time.Now()
+		_ = c.SetReadDeadline(c.waitBegan.Add(c.timeout))
 	}
 	sent, waited, err := c.Conn.(*directConn).sendIfSilent(p)
 	if !waited {
-		c.asked = time.Time{}
+		c.waitBegan = time.Time{}
 	}
 	return sent, err
 }

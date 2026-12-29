@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -635,4 +636,61 @@ func TestReadRequestWithoutDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = req.Body.Close()
+}
+
+// heldLine is a log that waits in the closing line of the tunnel to target.
+type heldLine struct {
+	target        string
+	reached, open chan struct{}
+}
+
+func holdClosingLine(t *testing.T, target string) *heldLine {
+	t.Helper()
+	line := &heldLine{target: target, reached: make(chan struct{}), open: make(chan struct{})}
+	before := slog.Default()
+	slog.SetDefault(slog.New(line))
+	t.Cleanup(func() { slog.SetDefault(before) })
+	return line
+}
+
+func (*heldLine) Enabled(context.Context, slog.Level) bool { return true }
+func (h *heldLine) WithAttrs([]slog.Attr) slog.Handler     { return h }
+func (h *heldLine) WithGroup(string) slog.Handler          { return h }
+func (h *heldLine) Handle(_ context.Context, r slog.Record) error {
+	r.Attrs(func(a slog.Attr) bool {
+		if r.Message != "tunnel closed" || a.Key != "target" || a.Value.String() != h.target {
+			return true
+		}
+		close(h.reached)
+		<-h.open
+		return false
+	})
+	return nil
+}
+
+func TestServeWaitsForTheLastLineOfATunnel(t *testing.T) {
+	line := holdClosingLine(t, "last.example:443")
+	upstream := startRawTCPServer(t, func(conn net.Conn) {
+		if _, err := http.ReadRequest(bufio.NewReader(conn)); err == nil {
+			_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\n")
+			_, _ = io.Copy(io.Discard, conn)
+		}
+	})
+	addr, shutdown, served := startServeForTest(t, defaultTestConfig(upstream.Addr(), &stubTokenProvider{token: "tok"}), 20*time.Millisecond)
+	client := dialRawClient(t, addr)
+	if _, err := io.WriteString(client, "CONNECT last.example:443 HTTP/1.1\r\nHost: last.example:443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(client, make([]byte, len("HTTP/1.1 200"))); err != nil {
+		t.Fatal(err)
+	}
+	shutdown()
+	waitForDone(t, line.reached)
+	select {
+	case <-served:
+		t.Error("Serve ended without the line")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(line.open)
+	waitServe(t, served, rawIOTimeout)
 }

@@ -64,7 +64,7 @@ func (h *heldLoop) send(t *testing.T, text string) {
 	if _, err := io.WriteString(h.client, text); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(5 * time.Millisecond)
+	waitUnread(t, h.t.halves[0].src.(*loopSocket), len(text))
 }
 
 func (h *heldLoop) waitForForced(t *testing.T, n int) {
@@ -185,7 +185,7 @@ func TestLoopHandsBackAPartOfTheRequest(t *testing.T) {
 	h.ep = -1
 	h.setUp(h.t, 0, epollIn)
 	h.ep = ep
-	if u := h.t.loop.setup; !h.t.loop.left || u.sent || len(u.out) == 0 {
+	if u := h.t.loop.setup; !h.t.loop.left || u.sent || len(u.toSend) == 0 {
 		t.Fatal("the test did not stop in the middle of the request")
 	}
 	close(read)

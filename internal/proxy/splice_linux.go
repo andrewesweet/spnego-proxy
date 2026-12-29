@@ -67,7 +67,7 @@ type splicer struct {
 
 	pipe    splicePipe
 	limit   int
-	held    int
+	inPipe  int
 	n       int
 	err     error
 	mayWait bool
@@ -87,7 +87,7 @@ func (s *splicer) take(limit int) (int, error) {
 	if s.err != nil || s.n == 0 {
 		return 0, s.err
 	}
-	s.held = s.n
+	s.inPipe = s.n
 	return s.n, nil
 }
 
@@ -120,21 +120,21 @@ func (s *splicer) give() (int, error) {
 	case s.n == 0:
 		return 0, io.ErrNoProgress
 	}
-	if s.held -= s.n; s.held == 0 {
+	if s.inPipe -= s.n; s.inPipe == 0 {
 		putSplicePipe(s.pipe)
 	}
 	return s.n, nil
 }
 
 func (s *splicer) discard() {
-	if s.held > 0 {
+	if s.inPipe > 0 {
 		s.pipe.close()
-		s.held = 0
+		s.inPipe = 0
 	}
 }
 
 func (s *splicer) out(fd uintptr) bool {
-	s.n, s.err = splice(s.pipe.r, int(fd), s.held)
+	s.n, s.err = splice(s.pipe.r, int(fd), s.inPipe)
 	return !errors.Is(s.err, syscall.EAGAIN) || !s.mayWait
 }
 
@@ -181,10 +181,10 @@ func spliceBody(dst, src net.Conn, n int64, timeout time.Duration) (int64, error
 		case taken == 0:
 			return n, io.ErrUnexpectedEOF
 		}
-		for s.held > 0 {
+		for s.inPipe > 0 {
 			given, err := s.give()
 			if err != nil {
-				return n - int64(s.held), err
+				return n - int64(s.inPipe), err
 			}
 			n -= int64(given)
 		}

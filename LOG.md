@@ -995,3 +995,66 @@ The clean-up of the comments moved these here.
   more.
 - Multipath TCP is off on the listener. A kernel without it looks for a module first, and one with
   it does more work for each connection.
+
+### Rules that a comment held
+
+The clean-up of the comments left places where the code is surprising. They fell into four groups.
+
+1. A rule without a test. 101 rules were broken one at a time. The old tests ran against 88 of them
+   and noticed 51. The other 50 have a test now, which fails when the rule is broken, but for three
+   that are named below.
+2. A poor name or a bare number. These are renamed. The program has the same instructions.
+3. A rule that hangs on the order of statements or on a convention. The plan is below. None of it is
+   built.
+4. Not worth a change. The reasons are at the end.
+
+The plan for the third group. A change marked "hot" is on the path of each request, each set-up or
+each transfer, and has to go through a race of its own.
+
+- A read may not wait past a cut (`idleCopy`, `tunnelConn.Read`, `responseConn.Read`, `cut`,
+  `abortRead`). A small package holds the connection and its flag, and offers only `Arm` and `Cut`.
+  Nobody outside can set a deadline without the second look. Hot in the general path, not in the
+  event loop.
+- The fields of `tunnelLoop` belong either to its goroutine or to its lock. `run` makes a value of
+  its own for the first kind, which `join` never sees. The second kind goes behind the lock type
+  below. Hot.
+- A tunnel in the loop is in a set-up, serves requests or is open. One field with one of three types
+  replaces `setup`, `relay` and `left`. The end takes the slot out of the tunnel, so that a second
+  end has nothing to give. Hot.
+- `beginSetup` returns a value that says who owns the client now, and not a `bool`. Hot.
+- State behind a lock (`tokenMint` and the tickets, `upload`, `setupContext`, `closingLog`): a type
+  `guarded[T]` gives its value only to a function that runs under the lock. Hot for the tickets.
+- `parseSentHeadInPlace` works on a copy. Until then no test can hold the rule that nobody reads the
+  head later. No test failed when the head was wiped, so today nobody does. This costs one
+  allocation for each request whose answer leaves the fast path. Not hot in the benchmarks.
+- One function attaches, flushes, detaches and releases a `responseBuffer`, and `responseConn` has
+  no public field for it. Hot in the general path.
+- `Serve` gets its `WaitGroup` from a channel on which the accept loop sends it as its last step.
+  Not hot.
+- `joinGroup` returns a token, and `newTunnel` asks for it. Hot.
+- `sendIfSilent` returns the time at which the wait began, and the first read takes it as a
+  parameter. The field `waitBegan` goes. Hot.
+- `serveAlone` and `closingLog` end a tunnel with the same function: line, buffers, group, done.
+  Hot.
+- `upload.settle` returns one of four outcomes, and the flags go. Hot.
+- `ClientSession` holds the kept connection and its reader as one value. Hot, no cost expected.
+- `splicer` returns a `filledPipe`, which only `give` and `discard` take. Hot for large transfers.
+- `tunnelConn.kept` is a type with three states, and not a slice that is nil or empty. Not hot.
+- The flags of `ticketAttempt` about the password become one verdict. Not hot.
+
+Not worth a change:
+
+- `allValueBytes`: a fuzz test compares it with a table, and both broken forms failed there.
+- `foldContinuation`: it writes in place, but the result is never longer than what it reads.
+- `noProxyRule`: only one function makes it, and a fuzz test compares the answers with a reference.
+- `readyGrant`: it goes around our breaker only if the provider has one of its own. A test holds
+  that now.
+- `loopHalf.destinationFailed` in the loop: Linux marks a socket whose write has failed, and
+  `socketAborted` sees that first. The flag matters on other systems, and a test holds it there.
+- `attemptPassword` clears a password that comes too late: only a look into freed memory could tell.
+- `TestLoopRelayShutdownInAnswer` sleeps: a slow machine can only make it miss a fault.
+- `writeFile` in the tests sets the mode twice: the linter allows only a constant in the first call.
+- `ProxyUnderTest.Provider`: the same provider as in `cfg`, so that tests can count its tokens.
+- `tunnelMemory.waiting` is set before all tests: a collection in the middle would disturb those
+  that measure.
+- `forwardRequest`: a short helper of a few tests.

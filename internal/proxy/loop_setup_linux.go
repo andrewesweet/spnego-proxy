@@ -12,18 +12,18 @@ import (
 )
 
 type loopSetup struct {
-	cfg      *Config
-	ctx      context.Context
-	accepted time.Time
-	early    []byte
-	by       time.Time
+	cfg        *Config
+	ctx        context.Context
+	accepted   time.Time
+	fromClient []byte
+	stepEnds   time.Time
 
 	begunSetup
 	fast       fastRequest
 	socket     *loopSocket
 	connecting bool
-	out        []byte
-	limit      time.Time
+	toSend     []byte
+	setupEnds  time.Time
 	readErr    error
 }
 
@@ -49,7 +49,7 @@ func plainUpstream(cfg *Config) (netip.AddrPort, bool) {
 func (l *tunnelLoop) joinClient(ctx context.Context, client *loopSocket, cfg *Config, place sessionSlots, done func()) bool {
 	u := &loopSetup{cfg: cfg, ctx: ctx, accepted: time.Now()}
 	if cfg.ReadTimeout > 0 {
-		u.by = u.accepted.Add(cfg.ReadTimeout)
+		u.stepEnds = u.accepted.Add(cfg.ReadTimeout)
 	}
 	t := &tunnel{force: cfg.force, place: place}
 	t.halves[0].src, t.halves[1].dst = client, client
@@ -63,8 +63,8 @@ func (l *tunnelLoop) joinClient(ctx context.Context, client *loopSocket, cfg *Co
 	l.joined = append(l.joined, t)
 	l.watchForce(t.force)
 	l.watchForce(ctx)
-	if !u.by.IsZero() {
-		l.wakeBy(u.by)
+	if !u.stepEnds.IsZero() {
+		l.wakeBy(u.stepEnds)
 	}
 	return true
 }
@@ -92,18 +92,18 @@ func (l *tunnelLoop) readRequest(t *tunnel) {
 		l.abandon(t)
 		return
 	}
-	t.halves[0].readable = len(got) == len(*l.buf) || t.halves[0].ending
+	t.halves[0].readable = len(got) == len(*l.buf) || t.halves[0].readToEnd
 	head := headEnd(got)
 	if !isConnectHead(got[:head]) || !rewriteRequest(u.cfg, got[:head], &u.fast) {
-		u.early = bytes.Clone(got)
+		u.fromClient = bytes.Clone(got)
 		l.handBack(t)
 		return
 	}
-	u.early = bytes.Clone(got[head:])
+	u.fromClient = bytes.Clone(got[head:])
 	u.start = time.Now()
 	if !l.beginSetup(t) {
 		u.fast.release()
-		u.early = bytes.Clone(got)
+		u.fromClient = bytes.Clone(got)
 		l.handBack(t)
 	}
 }
@@ -125,8 +125,8 @@ func (l *tunnelLoop) beginSetup(t *tunnel) bool {
 	}
 	u.grant = grant
 	if limit := u.cfg.TunnelSetupTimeout; limit > 0 {
-		u.limit = u.start.Add(limit)
-		if !time.Now().Before(u.limit) {
+		u.setupEnds = u.start.Add(limit)
+		if !time.Now().Before(u.setupEnds) {
 			l.handBack(t)
 			return true
 		}
@@ -164,16 +164,16 @@ func (l *tunnelLoop) beginSetup(t *tunnel) bool {
 		l.handBack(t)
 		return true
 	}
-	l.setupsBy = earlier(l.setupsBy, u.by)
+	l.nextSetupEnd = earlier(l.nextSetupEnd, u.stepEnds)
 	return true
 }
 
 func (u *loopSetup) dial(to netip.AddrPort) {
-	u.by = u.limit
+	u.stepEnds = u.setupEnds
 	if limit := upstreamDialLimit(u.cfg); limit > 0 {
-		u.by = earlier(u.dialing.Add(limit), u.limit)
+		u.stepEnds = earlier(u.dialing.Add(limit), u.setupEnds)
 	}
-	u.out = authorizeHead(u.fast.out, u.grant.token)
+	u.toSend = authorizeHead(u.fast.out, u.grant.token)
 	u.connecting = true
 	if errno := socketConnect(u.socket.fd, to); errno != 0 && errno != syscall.EINPROGRESS {
 		u.failDial(errno)
@@ -190,8 +190,8 @@ func (u *loopSetup) failDial(err error) {
 }
 
 func (u *loopSetup) send() {
-	for len(u.out) > 0 {
-		n, errno := socketWrite(uintptr(u.socket.fd), u.out)
+	for len(u.toSend) > 0 {
+		n, errno := socketWrite(uintptr(u.socket.fd), u.toSend)
 		switch {
 		case errno == syscall.EAGAIN:
 			return
@@ -203,14 +203,14 @@ func (u *loopSetup) send() {
 			return
 		}
 		if u.connecting {
-			u.connecting, u.by = false, u.limit
+			u.connecting, u.stepEnds = false, u.setupEnds
 		}
-		u.out = u.out[n:]
+		u.toSend = u.toSend[n:]
 	}
-	u.sent, u.out, u.sentAt = true, nil, time.Now()
-	u.by = u.limit
+	u.sent, u.toSend, u.sentAt = true, nil, time.Now()
+	u.stepEnds = u.setupEnds
 	if limit := u.cfg.ResponseTimeout; limit > 0 {
-		u.by = earlier(u.sentAt.Add(limit), u.limit)
+		u.stepEnds = earlier(u.sentAt.Add(limit), u.setupEnds)
 	}
 	restoreHead(u.fast.out)
 }
@@ -253,7 +253,7 @@ func (l *tunnelLoop) setUp(t *tunnel, side int, events uint32) {
 			return
 		}
 		if u.sent {
-			l.setupsBy = earlier(l.setupsBy, u.by)
+			l.nextSetupEnd = earlier(l.nextSetupEnd, u.stepEnds)
 		}
 	}
 	if !u.sent || !t.halves[1].readable {
@@ -274,16 +274,16 @@ func (l *tunnelLoop) setUp(t *tunnel, side int, events uint32) {
 	late := u.over(time.Now())
 	if !ok || late {
 		if !late {
-			u.got = bytes.Clone(got)
+			u.answerStart = bytes.Clone(got)
 		}
 		l.handBack(t)
 		return
 	}
-	t.halves[1].readable = len(got) == len(*l.buf) || t.halves[1].ending
+	t.halves[1].readable = len(got) == len(*l.buf) || t.halves[1].readToEnd
 	l.openTunnel(t, reply, got[head:])
 }
 
-func (u *loopSetup) over(now time.Time) bool { return !u.by.IsZero() && !now.Before(u.by) }
+func (u *loopSetup) over(now time.Time) bool { return !u.stepEnds.IsZero() && !now.Before(u.stepEnds) }
 
 func (l *tunnelLoop) openTunnel(t *tunnel, reply, early []byte) {
 	u := t.loop.setup
@@ -293,7 +293,7 @@ func (l *tunnelLoop) openTunnel(t *tunnel, reply, early []byte) {
 	tunnelMemory.changed()
 	t.clock = newTunnelClock(u.cfg.IdleTimeout)
 	up, down := &t.halves[0], &t.halves[1]
-	up.hold(u.early, 0)
+	up.hold(u.fromClient, 0)
 	down.hold(append(reply, early...), len(reply))
 	up.writable, down.writable = true, true
 	if timeout := t.clock.timeout; timeout > 0 {
@@ -353,7 +353,7 @@ func (u *loopSetup) serve(client *loopSocket) *tunnel {
 		return nil
 	}
 	s := newClientSession(u.ctx, conn, *u.cfg)
-	s.reqReader.src.pushed = u.early
+	s.reqReader.src.pushed = u.fromClient
 	if !u.hasRequest() {
 		s.accepted = u.accepted
 		return s.serve(conn, s.run)
@@ -388,14 +388,14 @@ func (u *loopSetup) releasePeer() {
 }
 
 func (l *tunnelLoop) expire(now time.Time) {
-	l.setupsBy = time.Time{}
+	l.nextSetupEnd = time.Time{}
 	var next *tunnel
 	for t := l.setups.head; t != nil; t = next {
 		next = t.loop.next
 		if u := t.loop.setup; u.over(now) {
 			l.expireOne(t)
 		} else {
-			l.setupsBy = earlier(l.setupsBy, u.by)
+			l.nextSetupEnd = earlier(l.nextSetupEnd, u.stepEnds)
 		}
 	}
 }

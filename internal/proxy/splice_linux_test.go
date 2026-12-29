@@ -3,6 +3,7 @@ package proxy
 import (
 	"io"
 	"net"
+	"os"
 	"syscall"
 	"testing"
 )
@@ -42,9 +43,70 @@ func TestSplicerClosesDirtyPipe(t *testing.T) {
 	if open := openPipeEnds(pipe); open != 0 {
 		t.Errorf("%d ends of the pipe are still open", open)
 	}
-	if s.held != 0 {
-		t.Errorf("still holds %d bytes", s.held)
+	if s.inPipe != 0 {
+		t.Errorf("still holds %d bytes", s.inPipe)
 	}
+}
+
+func closeSparePipes() {
+	for {
+		select {
+		case p := <-sparePipes:
+			p.close()
+		default:
+			return
+		}
+	}
+}
+
+func fullPipe(t *testing.T) (p splicePipe, held int) {
+	t.Helper()
+	closeSparePipes()
+	p, err := getSplicePipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err = syscall.Write(p.w, make([]byte, splicePipeSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, held
+}
+
+func TestPipeWithBytesIsNoSparePipe(t *testing.T) {
+	t.Run("splicer", func(t *testing.T) {
+		out, in, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer out.Close() //nolint:errcheck // nobody reads it
+		defer in.Close()  //nolint:errcheck // nobody reads it
+		if _, err := in.WriteString("less room than a full pipe needs"); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := in.SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := newSplicer(raw, raw)
+		s.pipe, s.inPipe = fullPipe(t)
+		defer s.discard()
+		if n, err := s.give(); n == 0 || err != nil {
+			t.Fatalf("gave %d bytes, %v", n, err)
+		}
+		if s.inPipe == 0 || len(sparePipes) > 0 {
+			t.Errorf("%d bytes left, %d spare pipes", s.inPipe, len(sparePipes))
+		}
+	})
+	t.Run("loop", func(t *testing.T) {
+		h := &loopHalf{transfer: new(transfer)}
+		h.pipe, h.piped = fullPipe(t)
+		pipe := h.pipe
+		h.drop()
+		if open := openPipeEnds(pipe); open > 0 || len(sparePipes) > 0 {
+			t.Errorf("%d ends of the pipe are open, %d spare pipes", open, len(sparePipes))
+		}
+	})
 }
 
 func TestSparePipesAreFew(t *testing.T) {

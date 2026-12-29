@@ -98,7 +98,7 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 		return true
 	}
 	if err != nil {
-		req := parseSentRequest((*fr.out)[:headLen])
+		req := parseSentHeadInPlace((*fr.out)[:headLen])
 		if rest == 0 {
 			req.Body = http.NoBody
 		}
@@ -134,7 +134,7 @@ func (s *ClientSession) relayFastReply(sent []byte, up *upload, body *uploadBody
 			return s.sendFastResponse(rewritten, bodyLen)
 		}
 	}
-	req := parseSentRequest(sent)
+	req := parseSentHeadInPlace(sent)
 	req.Body = http.NoBody
 	if up != nil {
 		req.Body = body
@@ -256,7 +256,7 @@ func copyExactly(dst io.Writer, src io.Reader, n int64) (int64, error) {
 	return 0, nil
 }
 
-func parseSentRequest(head []byte) *http.Request {
+func parseSentHeadInPlace(head []byte) *http.Request {
 	method, rest, _ := bytes.Cut(head, []byte(" "))
 	if string(method) != http.MethodConnect {
 		// The target may hold octets that net/http refuses (HTTP-19).

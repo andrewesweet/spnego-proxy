@@ -27,16 +27,16 @@ type tunnelLoop struct {
 	forced   []context.Context
 	deadline time.Time
 
-	events   [128]syscall.EpollEvent
-	batch    [128]*tunnel
-	idle     []*idleList
-	watched  []*tunnel
-	tick     time.Time
-	setups   idleList
-	setupsBy time.Time
-	relays   []*idleList
-	buf      *[]byte
-	answer   []byte
+	events       [eventBatch]syscall.EpollEvent
+	batch        [eventBatch]*tunnel
+	idle         []*idleList
+	watched      []*tunnel
+	nextLook     time.Time
+	setups       idleList
+	nextSetupEnd time.Time
+	relays       []*idleList
+	buf          *[]byte
+	answer       []byte
 }
 
 type loopTunnel struct {
@@ -54,20 +54,20 @@ type loopTunnel struct {
 type loopHalf struct {
 	*transfer
 	readable, writable bool
-	ending             bool
+	readToEnd          bool
 	wantsRoom          bool
 	bulk, noPipe       bool
 	blocked            bool
-	writing            bool
+	destinationFailed  bool
 }
 
 type transfer struct {
-	held         []byte
-	buf          *[]byte
-	uncounted    int
-	pipe         splicePipe
-	piped        int
-	blockedUntil time.Time
+	held          []byte
+	buf           *[]byte
+	agreementLeft int
+	pipe          splicePipe
+	piped         int
+	blockedUntil  time.Time
 }
 
 var transferPool = sync.Pool{New: func() any { return new(transfer) }}
@@ -77,7 +77,7 @@ func (h *loopHalf) holds() bool { return h.transfer != nil }
 func (h *loopHalf) hold(p []byte, uncounted int) {
 	if len(p) > 0 {
 		h.transfer = transferPool.Get().(*transfer)
-		h.held, h.uncounted = p, uncounted
+		h.held, h.agreementLeft = p, uncounted
 	}
 }
 
@@ -121,6 +121,7 @@ const (
 	epollGone   = syscall.EPOLLERR | syscall.EPOLLHUP
 	epollEdge   = 1 << 31 // EPOLLET; the constant in syscall is negative
 	loopRounds  = 4
+	eventBatch  = 128
 	loopWakeNow = 1
 )
 
@@ -344,7 +345,7 @@ func (l *tunnelLoop) turn(uintptr) bool {
 			if events&(epollIn|epollGone) != 0 {
 				h := &t.halves[side]
 				h.readable = true
-				h.ending = h.ending || events&^(syscall.EPOLLIN|syscall.EPOLLOUT) != 0
+				h.readToEnd = h.readToEnd || events&^(syscall.EPOLLIN|syscall.EPOLLOUT) != 0
 			}
 			if events&(syscall.EPOLLOUT|epollGone) != 0 {
 				t.halves[1-side].writable = true
@@ -398,11 +399,11 @@ func (l *tunnelLoop) admit(joined []*tunnel) {
 	for _, t := range joined {
 		if u := t.loop.setup; u != nil {
 			l.setups.push(t)
-			l.setupsBy = earlier(l.setupsBy, u.by)
+			l.nextSetupEnd = earlier(l.nextSetupEnd, u.stepEnds)
 			continue
 		}
 		if r := t.loop.relay; r != nil {
-			l.await(t, r.since, r.s.cfg.ReadTimeout)
+			l.await(t, r.waitBegan, r.s.cfg.ReadTimeout)
 			continue
 		}
 		if timeout := t.clock.timeout; timeout > 0 {
@@ -427,7 +428,7 @@ func (l *tunnelLoop) idleListFor(timeout time.Duration) *idleList {
 }
 
 func (l *tunnelLoop) arm() {
-	next := earlier(l.tick, l.setupsBy)
+	next := earlier(l.nextLook, l.nextSetupEnd)
 	for _, li := range l.idle {
 		if li.head == nil {
 			continue
@@ -438,7 +439,7 @@ func (l *tunnelLoop) arm() {
 	}
 	for _, li := range l.relays {
 		if li.head != nil {
-			next = earlier(next, li.head.loop.relay.by)
+			next = earlier(next, li.head.loop.relay.waitEnds)
 		}
 	}
 	if next.IsZero() {
@@ -489,10 +490,10 @@ func (l *tunnelLoop) clocks() {
 		}
 	}
 	l.expireRelays()
-	if !l.setupsBy.IsZero() && !time.Now().Before(l.setupsBy) {
+	if !l.nextSetupEnd.IsZero() && !time.Now().Before(l.nextSetupEnd) {
 		l.expire(time.Now())
 	}
-	if !l.tick.IsZero() && !time.Now().Before(l.tick) {
+	if !l.nextLook.IsZero() && !time.Now().Before(l.nextLook) {
 		l.look()
 	}
 	l.arm()
@@ -530,7 +531,7 @@ func (l *tunnelLoop) idled(t *tunnel) {
 }
 
 func (l *tunnelLoop) look() {
-	l.tick = time.Time{}
+	l.nextLook = time.Time{}
 	watched := l.watched
 	l.watched = nil
 	now := time.Now()
@@ -554,7 +555,7 @@ func (l *tunnelLoop) look() {
 				h.writable = true
 				l.advance(t)
 				if !t.loop.left && t.reason == "" && h.blocked && h.blockedUntil.Equal(until) {
-					h.writing = true
+					h.destinationFailed = true
 					l.finish(t, i, os.ErrDeadlineExceeded)
 				}
 			}
@@ -584,8 +585,8 @@ func (l *tunnelLoop) advance(t *tunnel) {
 	if !t.loop.watched && t.clock.watches.Load() > 0 {
 		t.loop.watched = true
 		l.watched = append(l.watched, t)
-		if l.tick.IsZero() {
-			l.tick = time.Now().Add(abortPollInterval)
+		if l.nextLook.IsZero() {
+			l.nextLook = time.Now().Add(abortPollInterval)
 		}
 	}
 }
@@ -620,7 +621,7 @@ func (l *tunnelLoop) pump(t *tunnel, i int) {
 			}
 			if errno := l.write(t, i); errno != 0 {
 				h.drop()
-				h.writing = true
+				h.destinationFailed = true
 				l.finish(t, i, os.NewSyscallError("write", errno))
 				return
 			}
@@ -710,7 +711,7 @@ func (l *tunnelLoop) read(t *tunnel, i int) (int, syscall.Errno) {
 	h.buf, l.buf = l.buf, nil
 	h.bulk = n == len(*h.buf) && !h.noPipe
 	// epoll is edge-triggered: what arrives after the socket was empty is a new event.
-	h.readable = n == len(*h.buf) || h.ending
+	h.readable = n == len(*h.buf) || h.readToEnd
 	return n, 0
 }
 
@@ -787,8 +788,8 @@ func (h *tunnelHalf) wrote(n int) bool {
 		}
 		return true
 	}
-	head := min(n, h.uncounted)
-	h.uncounted -= head
+	head := min(n, h.agreementLeft)
+	h.agreementLeft -= head
 	h.sent += int64(n - head)
 	if h.held = h.held[n:]; len(h.held) == 0 {
 		h.drop()

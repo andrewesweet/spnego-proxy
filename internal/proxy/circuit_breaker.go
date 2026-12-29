@@ -105,7 +105,7 @@ func (p *CircuitBreakerTokenProvider) GetToken() (string, error) {
 }
 
 func (p *CircuitBreakerTokenProvider) cacheToken(ctx context.Context) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, attemptTimeout)
 	defer cancel()
 	for {
 		p.mu.Lock()

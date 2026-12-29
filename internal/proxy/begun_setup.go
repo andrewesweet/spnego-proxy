@@ -6,15 +6,15 @@ import (
 )
 
 type begunSetup struct {
-	start   time.Time
-	grant   tokenGrant
-	dialing time.Time
-	dialErr error
-	peer    net.Conn
-	sent    bool
-	sentAt  time.Time
-	sendErr error
-	got     []byte
+	start       time.Time
+	grant       tokenGrant
+	dialing     time.Time
+	dialErr     error
+	peer        net.Conn
+	sent        bool
+	sentAt      time.Time
+	sendErr     error
+	answerStart []byte
 }
 
 // brokenConn remembers a failed connection's error because the kernel reports it only once.
@@ -34,8 +34,8 @@ func (c brokenConn) Read(p []byte) (int, error) {
 }
 
 func (b *begunSetup) expectAnswer(reader *headReader, server *responseConn) {
-	if reader.src.pushed = b.got; len(b.got) == 0 {
-		server.asked = b.sentAt
+	if reader.src.pushed = b.answerStart; len(b.answerStart) == 0 {
+		server.waitBegan = b.sentAt
 	}
 }
 
