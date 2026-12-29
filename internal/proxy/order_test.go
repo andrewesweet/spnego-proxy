@@ -161,7 +161,7 @@ func TestServeWaitsForAClientOfTheLastMoment(t *testing.T) {
 func TestFailedWriteCountsForTheDestination(t *testing.T) {
 	near, far := pipeConn(t)
 	tun := newTunnel(near, far, nil, nil, time.Minute)
-	tun.halves[0].writing = true
+	tun.halves[0].destinationFailed = true
 	tun.ended(halfResult{0, io.ErrClosedPipe})
 	if tun.reason != "remote_aborted" {
 		t.Errorf("the tunnel ended with %q", tun.reason)

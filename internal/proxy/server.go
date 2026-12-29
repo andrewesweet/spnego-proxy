@@ -61,7 +61,7 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 	slots := newSessionSlots(cfg.MaxConns)
 	var waiting sessionSlots
 	if slots != nil {
-		waiting = newSessionSlots(64)
+		waiting = newSessionSlots(maxWaitingClients)
 	}
 	force, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -135,7 +135,10 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 	}
 }
 
-const placeWait = 3 * time.Second
+const (
+	placeWait         = 3 * time.Second
+	maxWaitingClients = 64
+)
 
 func admitClient(ctx context.Context, conn net.Conn, cfg Config, slots, waiting sessionSlots, taken time.Time) bool {
 	defer waiting.release()

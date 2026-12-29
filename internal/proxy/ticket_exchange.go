@@ -123,7 +123,7 @@ func exchangeTCP(ctx context.Context, a *ticketAttempt, addr string, wire []byte
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(wire) > 1<<24 {
+	if len(wire) > maxKDCMessage {
 		return nil, errors.New("oversized KDC request")
 	}
 	buf := binary.BigEndian.AppendUint32(nil, uint32(len(wire))) //nolint:gosec // limited to 16 MiB above
@@ -139,7 +139,7 @@ func exchangeTCP(ctx context.Context, a *ticketAttempt, addr string, wire []byte
 		return nil, err
 	}
 	size := binary.BigEndian.Uint32(buf)
-	if size == 0 || size > 1<<24 {
+	if size == 0 || size > maxKDCMessage {
 		return nil, errors.New("invalid KDC reply size")
 	}
 	reply := make([]byte, size)
@@ -185,6 +185,8 @@ func (p *Gokrb5TokenProvider) checkGrant(part messages.EncKDCRepPart, now time.T
 	return nil
 }
 
+const maxKDCMessage = 1 << 24
+
 var errUnusableKey = errors.New("ticket has an unusable session key")
 
 // sessionKeySizes holds the key lengths in octets of the types that gokrb5
@@ -212,10 +214,10 @@ func recoverKDCReply(err *error) {
 func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) (err error) {
 	defer recoverKDCReply(&err)
 	if a.tgt.due(p.now()) || a.tgt.doubt {
-		if !a.spent && !a.missing && !a.marked {
+		if !a.spent && !a.missing && !a.knownRejected {
 			if err := p.login(ctx, a); err != nil {
 				var problem messages.KRBError
-				if !a.tgt.usable(p.now()) || (!errors.As(err, &problem) && !a.missing && !a.marked) {
+				if !a.tgt.usable(p.now()) || (!errors.As(err, &problem) && !a.missing && !a.knownRejected) {
 					return err
 				}
 			}
@@ -243,9 +245,9 @@ func (p *Gokrb5TokenProvider) exchange(ctx context.Context, a *ticketAttempt) (e
 			var problem messages.KRBError
 			if tgt == a.tgt && errors.As(err, &problem) {
 				switch problem.ErrorCode {
-				case 20, 32:
+				case errorcode.KDC_ERR_TGT_REVOKED, errorcode.KRB_AP_ERR_TKT_EXPIRED:
 					a.tgt = nil
-				case 31, 44:
+				case errorcode.KRB_AP_ERR_BAD_INTEGRITY, errorcode.KRB_AP_ERR_BADKEYVER:
 					a.tgt.doubt = true
 				}
 			}
@@ -313,7 +315,7 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 	}
 
 	pass, _ := p.passwordFor(ctx, a)
-	if a.missing || a.marked || a.spent || ctx.Err() != nil {
+	if a.missing || a.knownRejected || a.spent || ctx.Err() != nil {
 		clear(pass)
 		return errors.New("password login unavailable")
 	}
