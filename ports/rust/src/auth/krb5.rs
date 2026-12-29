@@ -715,6 +715,7 @@ impl Network {
         with_proof: bool,
         deadline: Instant,
     ) -> std::io::Result<Vec<u8>> {
+        const MOST_PER_KDC: Duration = Duration::from_secs(3);
         use std::io::{Error, ErrorKind};
         use tokio::time::timeout;
         let mut last = Error::new(ErrorKind::NotFound, "no TCP KDC configured for realm");
@@ -730,7 +731,7 @@ impl Network {
             let share = if count == 1 {
                 remaining
             } else {
-                (remaining / count).min(Duration::from_secs(3))
+                (remaining / count).min(MOST_PER_KDC)
             };
             let end = tokio::time::Instant::now() + share;
             let mut tcp = match tokio::time::timeout_at(end, host.connect(end))

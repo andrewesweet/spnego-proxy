@@ -146,7 +146,7 @@ impl Session<'_, '_> {
         })
         .await;
         match asked {
-            Asked::Other => self.read_until = deadline,
+            Asked::Other => self.request_deadline = deadline,
             Asked::Sent(_) => self.direct = None,
             Asked::End => {}
         }
@@ -228,5 +228,137 @@ fn send(cx: &mut Context<'_>, client: &mut TcpStream, answer: &[u8]) -> Answered
         Poll::Ready(Ok(sent)) => Answered::Passed(answer[sent..].to_vec()),
         Poll::Ready(Err(_)) => Answered::ClientGone,
         Poll::Pending => Answered::Passed(answer.to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::pin::pin;
+    use std::sync::Arc;
+
+    use bytes::BytesMut;
+    use socket2::SockRef;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpSocket};
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::alarm::Alarm;
+    use crate::auth::queue;
+    use crate::auth::{AuthError, TokenSource};
+    use crate::dial::{Dialer, Upstream};
+    use crate::net::{AllowList, ConnectPorts, NoProxy};
+    use crate::session::Config;
+    use crate::tunnel::{Activity, Side, Tracked};
+
+    struct NoTokens;
+
+    impl TokenSource for NoTokens {
+        fn token(&mut self) -> Result<String, AuthError> {
+            Err(AuthError::Other("a second connection was wanted".into()))
+        }
+    }
+
+    /// A connection that takes less than 4 KiB while nobody reads from it.
+    async fn narrow() -> (TcpStream, TcpStream) {
+        let listener = TcpSocket::new_v4().unwrap();
+        listener.set_recv_buffer_size(1).unwrap();
+        listener.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let listener = listener.listen(1).unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap()).await;
+        let near = near.unwrap();
+        SockRef::from(&near).set_send_buffer_size(1).unwrap();
+        (near, listener.accept().await.unwrap().0)
+    }
+
+    fn config() -> Config {
+        Config {
+            upstream: Upstream {
+                address: "127.0.0.1:9".into(),
+                tls: None,
+            },
+            tokens: queue::start(|| NoTokens).0,
+            pseudonym: "test".into(),
+            dialer: Dialer {
+                timeout: None,
+                keepalive: None,
+            },
+            read_timeout: None,
+            response_timeout: None,
+            tunnel_setup_timeout: None,
+            idle_timeout: None,
+            connect_ports: ConnectPorts::parse("*").unwrap(),
+            allow_list: AllowList::parse("").unwrap(),
+            noproxy: NoProxy::parse(""),
+            forwarded: false,
+            x_forwarded_for: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_went_out_in_part_is_finished_and_never_repeated() {
+        let (probe, _far) = narrow().await;
+        let sent = probe.into_std().unwrap().write(&[0; 4096]).unwrap();
+        assert!(sent < 4096, "all of it went out at once");
+
+        let (server, mut far_server) = narrow().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let (mut client, (near, client_addr)) = (client.unwrap(), accepted.unwrap());
+        let (config, shutdown) = (config(), CancellationToken::new());
+        let activity = Arc::new(Activity::new());
+        let mut session = Session {
+            config: &config,
+            shutdown: &shutdown,
+            stopping: pin!(shutdown.cancelled()),
+            alarm: Alarm::default(),
+            client: near,
+            buf: BytesMut::new(),
+            client_addr,
+            upstream: Some(Conn {
+                stream: Stream::Plain(Tracked::new(server, Side::Server, activity)),
+                buf: BytesMut::new(),
+            }),
+            stamp: None,
+            direct: None,
+            answered_before: false,
+            keep_on_error: false,
+            bypass: false,
+            connect: false,
+            unread: false,
+            habit: Habit::default(),
+            request_deadline: None,
+        };
+
+        let long = "x".repeat(8000);
+        // The first is too long for a pattern, the second makes one, and the third uses it.
+        let paths = [&long, "short", &long];
+        let talk = async {
+            for path in paths {
+                let request = format!("GET http://a.test/{path} HTTP/1.1\r\nHost: a.test\r\n\r\n");
+                client.write_all(request.as_bytes()).await.unwrap();
+                let expected = request.replace("\r\n\r\n", "\r\nVia: 1.1 test\r\n\r\n");
+                let mut received = vec![0; expected.len()];
+                far_server.read_exact(&mut received).await.unwrap();
+                assert_eq!(
+                    received.escape_ascii().to_string(),
+                    expected.escape_default().to_string()
+                );
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                far_server.write_all(answer).await.unwrap();
+                let mut answer = [0; 512];
+                let count = client.read(&mut answer).await.unwrap();
+                assert!(answer[..count].starts_with(b"HTTP/1.1 200 OK\r\n"));
+            }
+            client.shutdown().await.unwrap();
+        };
+        let both = async { tokio::join!(session.run(), talk) };
+        let (end, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), both)
+            .await
+            .expect("every request arrives whole");
+        assert!(matches!(end, Next::Drop));
+        assert!(session.habit.pattern.is_some() && session.habit.unused_patterns == 0);
     }
 }

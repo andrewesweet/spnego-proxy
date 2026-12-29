@@ -182,7 +182,7 @@ fn time(at: SystemTime) -> Vec<u8> {
     der(0x18, &[at.strftime("%Y%m%d%H%M%SZ").to_string().as_bytes()])
 }
 
-fn split(text: &[u8]) -> (u8, &[u8], &[u8]) {
+fn tag_content_rest(text: &[u8]) -> (u8, &[u8], &[u8]) {
     let (length, start) = match text[1] {
         long @ 0x81.. => {
             let end = 2 + usize::from(long & 0x7f);
@@ -199,13 +199,13 @@ fn split(text: &[u8]) -> (u8, &[u8], &[u8]) {
 }
 
 fn inside(text: &[u8]) -> &[u8] {
-    split(text).1
+    tag_content_rest(text).1
 }
 
 fn field(text: &[u8], number: u8) -> &[u8] {
     let mut rest = inside(text);
     while !rest.is_empty() {
-        let (tag, content, next) = split(rest);
+        let (tag, content, next) = tag_content_rest(rest);
         if tag == 0xa0 | number {
             return content;
         }
@@ -227,20 +227,20 @@ fn encrypted(cipher: &[u8], kind: i32) -> Vec<u8> {
 
 struct Plan {
     realm: String,
-    login: (i64, i64),
-    service: VecDeque<Vec<u8>>,
+    tgt_lifetime: (i64, i64),
+    session_keys: VecDeque<Vec<u8>>,
     logins: usize,
     services: usize,
-    proof: Option<&'static str>,
-    kind: i32,
+    password_to_prove: Option<&'static str>,
+    encryption_type: i32,
 }
 
 fn proof_of(message: &[u8]) -> Option<Vec<u8>> {
     let mut fields = inside(message);
-    while split(fields).0 != 0xa3 {
-        fields = split(fields).2;
+    while tag_content_rest(fields).0 != 0xa3 {
+        fields = tag_content_rest(fields).2;
         // The body comes after all proofs.
-        if split(fields).0 == 0xa4 {
+        if tag_content_rest(fields).0 == 0xa4 {
             return None;
         }
     }
@@ -249,7 +249,7 @@ fn proof_of(message: &[u8]) -> Option<Vec<u8>> {
         if inside(field(methods, 1)) == [2] {
             return Some(inside(field(methods, 2)).to_vec());
         }
-        methods = split(methods).2;
+        methods = tag_content_rest(methods).2;
     }
     None
 }
@@ -297,15 +297,15 @@ impl Plan {
         let (client, mut reply_key, usage, session, times) = if login {
             self.logins += 1;
             let salt = format!("{}user", self.realm);
-            if let Some(password) = self.proof {
+            if let Some(password) = self.password_to_prove {
                 let Some(proof) = proof_of(message) else {
                     return asks_for_proof(&self.realm, &salt);
                 };
                 decrypt(&password_key(password, &salt, AES256), 1, cipher(&proof));
             }
-            let key = password_key(PASSWORD, &salt, self.kind);
+            let key = password_key(PASSWORD, &salt, self.encryption_type);
             let client = field(body, 1).to_vec();
-            (client, key, 3, SESSION.to_vec(), self.login)
+            (client, key, 3, SESSION.to_vec(), self.tgt_lifetime)
         } else {
             self.services += 1;
             // The proof of the TGT is the first pre-authentication element.
@@ -315,7 +315,10 @@ impl Plan {
             let authenticator = inside(&authenticator);
             let subkey = inside(field(field(authenticator, 6), 1)).to_vec();
             let client = field(authenticator, 2).to_vec();
-            let session = self.service.pop_front().expect("no more service tickets");
+            let session = self
+                .session_keys
+                .pop_front()
+                .expect("no more service tickets");
             (client, subkey, 9, session, (0, HOURS))
         };
         let (realm, service) = (field(body, 2).to_vec(), field(body, 3).to_vec());
@@ -377,12 +380,12 @@ static KDCS: LazyLock<[Kdc; 4]> = LazyLock::new(|| {
         writeln!(hosts, " proxy{n}.test = R{n}.TEST").unwrap();
         let plan = Arc::new(Mutex::new(Plan {
             realm: format!("R{n}.TEST"),
-            login: (0, HOURS),
-            service: VecDeque::new(),
+            tgt_lifetime: (0, HOURS),
+            session_keys: VecDeque::new(),
             logins: 0,
             services: 0,
-            proof: None,
-            kind: AES256,
+            password_to_prove: None,
+            encryption_type: AES256,
         }));
         let kdc = Arc::clone(&plan);
         std::thread::spawn(move || {
@@ -400,7 +403,7 @@ static KDCS: LazyLock<[Kdc; 4]> = LazyLock::new(|| {
     kdcs
 });
 
-static WALL: AtomicU64 = AtomicU64::new(0);
+static FIXED_WALL_SECOND: AtomicU64 = AtomicU64::new(0);
 
 /// Replaces libc's `clock_gettime` for Rust code; libkrb5 keeps the real time.
 ///
@@ -409,7 +412,7 @@ static WALL: AtomicU64 = AtomicU64::new(0);
 /// `time` can hold the result.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn clock_gettime(clock: libc::clockid_t, time: *mut libc::timespec) -> i32 {
-    let wall = WALL.load(Ordering::SeqCst);
+    let wall = FIXED_WALL_SECOND.load(Ordering::SeqCst);
     if clock == libc::CLOCK_REALTIME && wall != 0 {
         // SAFETY: the caller's promise.
         unsafe {
@@ -432,7 +435,7 @@ fn turn() -> Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        WALL.store(0, Ordering::SeqCst);
+        FIXED_WALL_SECOND.store(0, Ordering::SeqCst);
     }
 }
 
@@ -466,7 +469,8 @@ impl Proxy {
     /// The next service tickets have session keys of these lengths. Only 32 bytes can be used.
     fn grant(&self, keys: &[&[u8]]) {
         let mut plan = self.kdc.lock().unwrap();
-        plan.service.extend(keys.iter().map(|key| key.to_vec()));
+        plan.session_keys
+            .extend(keys.iter().map(|key| key.to_vec()));
     }
 
     fn token(&self) -> Result<String, AuthError> {
@@ -484,12 +488,12 @@ impl Proxy {
     }
 }
 
-fn stamp(token: &str, session: &[u8]) -> (u64, u32) {
+fn second_and_micros(token: &str, session: &[u8]) -> (u64, u32) {
     let token = STANDARD.decode(token).unwrap();
-    let init = split(inside(&token)).2;
+    let init = tag_content_rest(inside(&token)).2;
     let kerberos = inside(field(inside(init), 2));
     // The mechanism and the token type precede the AP-REQ.
-    let request = &split(inside(kerberos)).2[2..];
+    let request = &tag_content_rest(inside(kerberos)).2[2..];
     let authenticator = decrypt(session, 11, cipher(field(inside(request), 4)));
     let authenticator = inside(&authenticator);
     let micros = inside(field(authenticator, 4));
@@ -511,7 +515,7 @@ fn clock_steps() {
     let _turn = turn();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let (now, ahead) = (now.as_secs(), now.as_secs() + 3600);
-    let step = |seconds| WALL.store(seconds, Ordering::SeqCst);
+    let step = |seconds| FIXED_WALL_SECOND.store(seconds, Ordering::SeqCst);
     step(now);
     let proxy = Proxy::start(0, 1, COOLDOWN);
 
@@ -530,7 +534,7 @@ fn clock_steps() {
     for wall in [now, ahead, now, ahead, now - 1, now] {
         step(wall);
         for _ in 0..3 {
-            let stamp = stamp(&proxy.token().unwrap(), GOOD);
+            let stamp = second_and_micros(&proxy.token().unwrap(), GOOD);
             assert_eq!(stamp.0, wall, "not the current time");
             assert!(seen.insert(stamp), "{stamp:?} was used before");
         }
@@ -555,17 +559,17 @@ fn unusable_service_key() {
     assert_eq!(proxy.traffic(), (1, 2));
 
     std::thread::sleep(COOLDOWN);
-    stamp(&proxy.token().unwrap(), GOOD);
+    second_and_micros(&proxy.token().unwrap(), GOOD);
     assert_eq!(proxy.traffic(), (1, 3));
 
     let issue = |retry| proxy.runtime.block_on(proxy.tokens.issue(retry)).unwrap();
     let (_, used) = issue(None);
     let (token, _) = issue(Some(used));
-    stamp(&token, GOOD);
+    second_and_micros(&token, GOOD);
     assert_eq!(proxy.traffic(), (1, 4));
     std::thread::sleep(COOLDOWN);
     let (token, _) = issue(Some(used));
-    stamp(&token, OTHER);
+    second_and_micros(&token, OTHER);
     assert_eq!(proxy.traffic(), (1, 5));
     proxy.stop();
 }
@@ -575,14 +579,14 @@ fn unusable_service_key() {
 fn an_expired_tgt_asks_for_no_service_ticket() {
     let _turn = turn();
     let proxy = Proxy::start(2, 2, Duration::from_secs(60));
-    proxy.kdc.lock().unwrap().login = (-90, -60);
+    proxy.kdc.lock().unwrap().tgt_lifetime = (-90, -60);
     let error = proxy.token().unwrap_err();
     assert!(error.to_string().contains("expired"), "{error}");
     assert_eq!(proxy.traffic(), (1, 0));
 
-    proxy.kdc.lock().unwrap().login = (-90, HOURS);
+    proxy.kdc.lock().unwrap().tgt_lifetime = (-90, HOURS);
     proxy.grant(&[GOOD]);
-    stamp(&proxy.token().unwrap(), GOOD);
+    second_and_micros(&proxy.token().unwrap(), GOOD);
     assert_eq!(proxy.traffic(), (2, 1));
     proxy.stop();
 }
@@ -604,10 +608,10 @@ fn a_login_works_with_the_key_of_any_type() {
         assert_eq!(services, round);
         {
             let mut plan = proxy.kdc.lock().unwrap();
-            (plan.proof, plan.kind) = (proof, kind);
+            (plan.password_to_prove, plan.encryption_type) = (proof, kind);
         }
         proxy.grant(&[GOOD]);
-        stamp(&proxy.token().unwrap(), GOOD);
+        second_and_micros(&proxy.token().unwrap(), GOOD);
         let expected = if proof.is_some() { 2 } else { 1 };
         assert_eq!(proxy.traffic(), (logins + expected, services + 1));
         proxy.stop();

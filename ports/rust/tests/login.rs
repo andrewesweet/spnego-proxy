@@ -994,3 +994,168 @@ async fn provider_unwind_releases_waiters_and_future_requests() {
     drop(tokens);
     assert!(worker.join().is_err());
 }
+
+/// BREAKER-16: one refresh serves every request that the same ticket has failed.
+#[test]
+fn a_refresh_that_nobody_waits_for_is_not_started_twice() {
+    struct Held;
+    impl Mint for Held {
+        fn usable(&self) -> bool {
+            true
+        }
+        fn mint(&mut self) -> Option<String> {
+            Some("held".into())
+        }
+    }
+    struct Slow {
+        refreshes: Arc<AtomicUsize>,
+        go: std::sync::mpsc::Receiver<()>,
+    }
+    impl TokenSource for Slow {
+        fn token(&mut self) -> Result<String, AuthError> {
+            Ok("new".into())
+        }
+        fn lend(&self) -> Option<Lent> {
+            Some(Arc::new(Mutex::new(Held)))
+        }
+        fn refresh(&mut self, _: bool, _: Instant) -> Option<Result<String, AuthError>> {
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+            let _ = self.go.recv();
+            Some(Ok("fresh".into()))
+        }
+    }
+
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let (go, wait) = std::sync::mpsc::channel();
+    let count = Arc::clone(&refreshes);
+    let (tokens, worker) = queue::start(move || Slow {
+        refreshes: count,
+        go: wait,
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(tokens.get()).unwrap();
+    let (_, stamp) = runtime.block_on(tokens.issue(None)).unwrap();
+    tokens.rejected(stamp);
+    tokens.rejected(stamp);
+    drop(go);
+    let (token, _) = runtime.block_on(tokens.issue(Some(stamp))).unwrap();
+    assert!(["fresh", "held"].contains(&token.as_str()), "{token}");
+    drop(tokens);
+    worker.join().unwrap();
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+}
+
+/// BREAKER-9.
+#[test]
+fn the_cooldown_begins_when_the_attempt_ends() {
+    let (source, ..) = CountingSource::failing();
+    let cooldown = Duration::from_secs(30);
+    let mut breaker = Breaker::new(source, 1, cooldown);
+    let end = Instant::now();
+    let start = end.checked_sub(Duration::from_secs(20)).unwrap();
+    assert!(breaker.token_at(start).is_err());
+    let State::Open { until } = breaker.state() else {
+        panic!("{:?}", breaker.state());
+    };
+    assert!(until >= end + cooldown);
+}
+
+/// BREAKER-8.
+#[test]
+fn a_refresh_refused_without_an_attempt_does_not_count_as_a_failure() {
+    struct Barred;
+    impl TokenSource for Barred {
+        fn token(&mut self) -> Result<String, AuthError> {
+            Ok("tok".into())
+        }
+        fn barred(&mut self, _: Instant, _: bool) -> Option<AuthError> {
+            Some(AuthError::Credential("no password".into()))
+        }
+        fn refresh(&mut self, _: bool, _: Instant) -> Option<Result<String, AuthError>> {
+            panic!("the source has no way to try");
+        }
+    }
+    let mut breaker = Breaker::new(Barred, 1, Duration::from_secs(30));
+    let result = breaker.refresh(false, Instant::now());
+    assert!(matches!(result, Some(Err(AuthError::Credential(_)))));
+    assert_eq!(breaker.state(), State::Closed { failures: 0 });
+}
+
+/// Each token and each login takes its next answer from a list.
+struct Scripted {
+    tokens: Arc<Mutex<VecDeque<Result<(), LoginError>>>>,
+    logins: Mutex<VecDeque<Result<(), LoginError>>>,
+    refresh_at: SystemTime,
+}
+
+struct ScriptedTicket {
+    tokens: Arc<Mutex<VecDeque<Result<(), LoginError>>>>,
+    refresh_at: SystemTime,
+}
+
+impl Login for Scripted {
+    type Tickets = ScriptedTicket;
+    fn login(&self, proof: &mut Proof<'_>, _: Instant) -> Result<ScriptedTicket, LoginError> {
+        proof.read()?;
+        proof.sent = true;
+        self.logins.lock().unwrap().pop_front().expect("a login")?;
+        Ok(ScriptedTicket {
+            tokens: Arc::clone(&self.tokens),
+            refresh_at: self.refresh_at,
+        })
+    }
+}
+
+impl Tickets for ScriptedTicket {
+    fn refresh_at(&self) -> SystemTime {
+        self.refresh_at
+    }
+    fn expires(&self) -> SystemTime {
+        live()
+    }
+    fn token(&mut self, _: Instant) -> Result<Vec<u8>, LoginError> {
+        let next = self.tokens.lock().unwrap().pop_front();
+        next.expect("a token").map(|()| b"ticket".to_vec())
+    }
+}
+
+/// BREAKER-7: the old ticket has just failed, so without a new one the attempt is over.
+#[test]
+fn a_doubtful_ticket_is_not_asked_again_when_the_kdc_declines_a_new_one() {
+    let tokens = [Ok(()), Err(LoginError::Doubt("doubt".into())), Ok(())];
+    let tokens = Arc::new(Mutex::new(VecDeque::from(tokens)));
+    let kdc = Scripted {
+        tokens: Arc::clone(&tokens),
+        logins: Mutex::new([Ok(()), Err(LoginError::Declined("no".into()))].into()),
+        refresh_at: live(),
+    };
+    let file = TempPassword::new("secret");
+    let mut source = PasswordSource::new(kdc, Secret::File(file.path().to_owned()));
+    source.token().unwrap();
+    assert!(matches!(source.token(), Err(AuthError::Temporary { .. })));
+    assert_eq!(tokens.lock().unwrap().len(), 1);
+}
+
+/// BREAKER-15: a client is told to come back when the pause for password proofs is over.
+#[test]
+fn a_ticket_that_ends_during_the_pause_gives_the_end_of_the_pause() {
+    let retired = LoginError::Retired("retired".into());
+    let kdc = Scripted {
+        tokens: Arc::new(Mutex::new([Ok(()), Ok(()), Err(retired)].into())),
+        logins: Mutex::new([Ok(()), Err(LoginError::Declined("no".into()))].into()),
+        refresh_at: SystemTime::UNIX_EPOCH,
+    };
+    let file = TempPassword::new("secret");
+    let secret = Secret::File(file.path().to_owned());
+    let pause = Duration::from_secs(60);
+    let mut source = PasswordSource::with_limits(kdc, secret, 1, pause);
+    let begin = Instant::now();
+    source.token().unwrap();
+    source.token().unwrap();
+    let Err(AuthError::Temporary { until, .. }) = source.token() else {
+        panic!("the ticket is retired");
+    };
+    assert!(until >= begin + pause);
+}

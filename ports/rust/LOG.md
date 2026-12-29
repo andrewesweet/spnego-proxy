@@ -1429,6 +1429,41 @@ Five faults, all repaired before the race. The first four have a test that fails
 | A direct connection outlived a request of the short way | It ends there too |
 | `ETIMEDOUT` from the socket of the upstream gave a 502 and not a 504 | Both ways ask the same function |
 
+### Rules without a test, and flags that stay
+
+When the comments went, 32 places got a flag: a reader has to know something there that the code does not enforce. Then each rule of the
+running program was broken once on purpose. Ten rules could be broken without a failing test, and an eleventh failed only a test of
+something else. Now each has its own:
+
+| Rule | The test that fails when it is broken |
+| --- | --- |
+| A request that went out in part is not sent again, on both ways | `a_request_that_went_out_in_part_is_finished_and_never_repeated` |
+| The server returns only after the record of each tunnel | `every_tunnel_is_over_when_the_server_returns_from_a_forced_end` |
+| A refresh that nobody waits for is still under way | `a_refresh_that_nobody_waits_for_is_not_started_twice` |
+| The cooldown counts from the end of the attempt | `the_cooldown_begins_when_the_attempt_ends` |
+| A refresh that is refused without an attempt is no failure | `a_refresh_refused_without_an_attempt_does_not_count_as_a_failure` |
+| A doubtful ticket is not asked again without a new login | `a_doubtful_ticket_is_not_asked_again_when_the_kdc_declines_a_new_one` |
+| A lost ticket during the pause gives the end of the pause | `a_ticket_that_ends_during_the_pause_gives_the_end_of_the_pause` |
+| A body behind `Expect` is awaited only if somebody asked for it | `a_body_that_nobody_asked_for_is_not_waited_for` |
+| A body that the server asked for is awaited behind the answer | `a_body_that_the_server_asked_for_goes_out_behind_a_complete_answer` |
+| The fault at rest is noted before the sockets go back to tokio | `the_fault_is_in_the_record_even_if_the_tunnel_cannot_go_on` |
+| A pipe that still holds bytes is not used again | `bytes_left_in_a_pipe_never_reach_another_flow` |
+
+Two more breaches change nothing that can be seen. `end_idle` looks for late bytes, and so does the task that it starts. `check` limits the
+wait for the password file, and so does the reader of the file.
+
+These flags stay as they are:
+
+- `Span`, positions that fit only their own buffer: a borrow would need a buffer that never moves, and a test compares random heads with `httparse`.
+- `plain_line`, eight bytes at a time: the hot path needs it, and the same test covers it.
+- `Short`, the name inside the record: the reason is how glibc hands out memory, and no type can say that.
+- `Stream` over `Tcp`, bytes counted below TLS: the types nest in only this way already.
+- `answer_pauses` and the malformed answer in `relay_response`: a breach of either fails in a test.
+- The branch of the queue without a ticket: a breach fails in a test.
+- `WORTH_SPLICING`, `SPACE` and `is_worth_trimming`: measured values, and the measurements are in this file.
+- The tests that start themselves again: only a process of its own has a clean standard error output and table of descriptors.
+- The 300 ms in the terminal test: nothing outside the program shows when the echo goes off.
+
 ### Answers to the shared ideas of round four
 
 | Idea | Answer | Evidence |
