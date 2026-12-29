@@ -65,8 +65,7 @@ type transfer struct {
 	held          []byte
 	buf           *[]byte
 	agreementLeft int
-	pipe          splicePipe
-	piped         int
+	pipe          filledPipe
 	blockedUntil  time.Time
 }
 
@@ -723,7 +722,7 @@ func (h *loopHalf) fill(fd int) (int, syscall.Errno, bool) {
 	n, errno := rawSplice(fd, pipe.w, splicePipeSize)
 	if errno == 0 && n > 0 {
 		h.transfer = transferPool.Get().(*transfer)
-		h.pipe, h.piped = pipe, n
+		h.pipe = filledPipe{pipe, n}
 		h.bulk = n >= spliceWorthwhile
 		return n, 0, true
 	}
@@ -744,8 +743,8 @@ func (l *tunnelLoop) write(t *tunnel, i int) syscall.Errno {
 	h, fd := &t.halves[i], t.loop.fds[1-i]
 	var n int
 	var errno syscall.Errno
-	if h.piped > 0 {
-		n, errno = rawSplice(h.pipe.r, int(fd), h.piped)
+	if h.pipe.left > 0 {
+		n, errno = rawSplice(h.pipe.r, int(fd), h.pipe.left)
 	} else {
 		n, errno = socketWrite(uintptr(fd), h.held)
 	}
@@ -780,10 +779,9 @@ func (l *tunnelLoop) write(t *tunnel, i int) syscall.Errno {
 }
 
 func (h *tunnelHalf) wrote(n int) bool {
-	if h.piped > 0 {
+	if h.pipe.left > 0 {
 		h.sent += int64(n)
-		if h.piped -= n; h.piped == 0 {
-			putSplicePipe(h.pipe)
+		if h.pipe.gave(n) {
 			h.moved()
 		}
 		return true
@@ -811,9 +809,7 @@ func (h *loopHalf) drop() {
 	if h.buf != nil {
 		copyBufPool.Put(h.buf)
 	}
-	if h.piped > 0 {
-		h.pipe.close()
-	}
+	h.pipe.discard()
 	h.moved()
 }
 
