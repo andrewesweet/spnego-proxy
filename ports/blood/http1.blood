@@ -148,33 +148,19 @@ fn minor_version(v: [u8]) -> Option<u8> {
 }
 
 @derive(Copy, Eq)
-enum Section { Response, Trailers }
+enum Section { Request, Response, Trailers }
 
-/// A response may have blanks before the colon.
-fn field_line(raw: [u8], at: u64, end: u64, response: bool) -> Field fails { HeadError } {
-    let colon = std.bytes.find_byte(raw, at, end, ':')
-    if colon >= end { fail .Malformed }
-    let name_end = colon
-    if response {
-        while name_end > at && is_blank(raw[name_end - 1]) {
-            name_end -= 1
-        }
-    }
-    let known = known_name(raw[at..name_end])
-    if known == 0 && !is_token(raw[at..name_end]) { fail .BadField }
-    let value = trimmed(raw, colon + 1, end)
-    check_value(raw[value.off.to_u64()..(value.off + value.len).to_u64()])?
-    Field { name: span(at, name_end), value, known }
-}
-
-/// A response may use the obsolete line folding, which becomes spaces.
+/// A response may have blanks before the colon and may use the obsolete line
+/// folding, which becomes spaces.
 fn parse_fields(mut raw: std.bytes.Bytes, start: u64, of: Section, mut fields: Vec<Field>) fails { HeadError } {
     let at = start
     let response = of is .Response
     while at < raw.len() {
         let (end, next) = line_at(raw.view_of(), at)
+        if of is .Request && end + 2 != next { fail .Malformed }
         if end == at { return }
         if is_blank(raw.byte(at)) {
+            // Two parsers can disagree about where the fields of a request with a continuation line end.
             if !response || fields.len() == 0 { fail .Malformed }
             let last = fields[fields.len() - 1]
             for i in (last.value.off + last.value.len).to_u64()..at {
@@ -184,7 +170,19 @@ fn parse_fields(mut raw: std.bytes.Bytes, start: u64, of: Section, mut fields: V
             check_value(raw.view_span(value))?
             fields[fields.len() - 1] = Field { name: last.name, value, known: last.known }
         } else {
-            fields.push(field_line(raw.view_of(), at, end, response)?)
+            let colon = std.bytes.find_byte(raw.view_of(), at, end, ':')
+            if colon >= end { fail .Malformed }
+            let name_end = colon
+            if response {
+                while name_end > at && is_blank(raw.byte(name_end - 1)) {
+                    name_end -= 1
+                }
+            }
+            let known = known_name(raw.view_range(at, name_end))
+            if known == 0 && !is_token(raw.view_range(at, name_end)) { fail .BadField }
+            let value = trimmed(raw.view_of(), colon + 1, end)
+            check_value(raw.view_span(value))?
+            fields.push(Field { name: span(at, name_end), value, known })
         }
         at = next
     }
@@ -236,59 +234,28 @@ fn request_line(bytes: [u8]) -> RequestLine fails { HeadError } {
     RequestLine { first: span(0, s1), second: span(s1 + 1, s2), third: span(s2 + 1, end), minor, next }
 }
 
-fn Head.line_start(h: Head, i: u64) -> u64 {
-    if i < h.fields.len() { h.fields[i].name.off.to_u64() } else { h.raw.len() }
-}
-
-fn Head.move_field(mut h: Head, i: u64, to: u64) {
-    let f = h.fields[i]
-    h.fields[i].name.off = to.to_u32()
-    h.fields[i].value.off = to.to_u32() + (f.value.off - f.name.off)
-}
-
 /// Every line has to end with CR LF: a next hop that does not take a bare LF would see other lines.
 pub fn Head.request_after(bytes: [u8], move last: Option<Head>) -> Head fails { HeadError } {
-    let line = request_line(bytes)?
-    let h = (move last) ?? Head {
-        raw: std.bytes.Bytes.new(), fields: Vec.with_capacity(16), seen: 0
-        first: line.first, second: line.second, third: line.third, minor: line.minor, status: 0
-    }
-    let at = line.next
-    let n: u64 = 0
-    let try_rest = true
-    while at < bytes.len {
-        let from = h.line_start(n)
-        if try_rest && from < h.raw.len() && h.raw.view_range(from, h.raw.len()) == bytes[at..bytes.len] {
-            if at != from {
-                for i in n..h.fields.len() {
-                    h.move_field(i, at + h.line_start(i) - from)
+    let RequestLine { first, second, third, minor, next } = request_line(bytes)?
+    if move last is .Some(h) {
+        let old = (h.third.off + h.third.len).to_u64() + 2
+        if h.raw.view_range(old, h.raw.len()) == bytes[next..bytes.len] {
+            h.raw.clear()
+            h.raw.push_bytes(bytes)
+            if next != old {
+                for i in 0..h.fields.len() {
+                    h.fields[i].name.off = (h.fields[i].name.off.to_u64() + next - old).to_u32()
+                    h.fields[i].value.off = (h.fields[i].value.off.to_u64() + next - old).to_u32()
                 }
             }
-            n = h.fields.len()
-            break
+            return Head { raw: h.raw, fields: h.fields, seen: h.seen, first, second, third, minor, status: 0 }
         }
-        try_rest = false
-        let next = at + h.line_start(n + 1) - from
-        if from < h.raw.len() && next <= bytes.len && h.raw.view_range(from, h.line_start(n + 1)) == bytes[at..next] {
-            h.move_field(n, at)
-            at = next
-        } else {
-            let (end, next) = line_at(bytes, at)
-            if end + 2 != next { fail .Malformed }
-            if end == at { break }
-            // Two parsers can disagree about where the fields of a continuation line end.
-            if is_blank(bytes[at]) { fail .Malformed }
-            let f = field_line(bytes, at, end, false)?
-            if n < h.fields.len() { h.fields[n] = f } else { h.fields.push(f) }
-            at = next
-            try_rest = true
-        }
-        n += 1
     }
-    h.fields.truncate(n)
-    h.raw.clear()
-    h.raw.push_bytes(bytes)
-    Head { raw: h.raw, seen: all_known(h.fields), fields: h.fields, first: line.first, second: line.second, third: line.third, minor: line.minor, status: 0 }
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(bytes)
+    let fields: Vec<Field> = Vec.with_capacity(16)
+    parse_fields(mut raw, next, .Request, mut fields)?
+    Head { raw, seen: all_known(fields), fields, first, second, third, minor, status: 0 }
 }
 
 pub fn Head.response(bytes: [u8]) -> Head fails { HeadError } {
