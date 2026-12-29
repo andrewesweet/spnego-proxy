@@ -1137,7 +1137,7 @@ test that failed before.
 | Fault | Rule | Now |
 | --- | --- | --- |
 | A read ends at an urgent mark. The table took the short read for the last byte, and what was behind the mark waited for the next message | TUNNEL-12 | The table also watches for the mark, and the tunnel starts |
-| A client's end and a reply came before T, but the thread was late. The tunnel started for the end, saw its limit and dropped the reply | TUNNEL-16 | A tunnel that starts counts the bytes that wait on both sockets |
+| A client's end and a reply came before T, but the thread was late. The tunnel started for the end, saw its limit and dropped the reply | TUNNEL-16 | A tunnel that starts reads both sockets before it looks at its clock |
 | Between two batches the table passed a byte on although D was over | TUNNEL-17 | It looks for the cut before each batch |
 | The clock of a blocked write began when the task ran, and not when the table met it | TUNNEL-16 | It begins at once |
 | A reset that the table had read became `shutdown` in the record if D came before the task ran | TUNNEL-20 | The reason is set with the error |
@@ -1164,8 +1164,12 @@ much is left (`TCP_INQ`), and tokio is only asked to wait if that is nothing. Fo
   then copies.
 - Heads and bodies outside a tunnel are read as before.
 
-**Cost.** No further system call for a message. About 100 ns for each read, one `setsockopt` and one early read for each
-socket of a tunnel, and one short `ioctl` whenever a splice has emptied the socket.
+**Cost.** No further system call for a message, and about 100 ns for each read. In S2 a tunnel makes four short calls more: a
+`setsockopt` and an early `recv` for each socket. In S3 and S4 one short `ioctl` follows each splice that finds nothing.
+
+**What the counts caught.** The first version could read without an event and then had to splice, which waits for one. So
+it went back to copying after each short burst, and S4 copied 78 instead of 7 MiB in a run. Now a read without an
+event is too small to begin a splice, and it waits when the task has used up its turn.
 
 **Other ways.** tokio fixes the events of a socket when it registers it, and an urgent mark is not among them. A
 registration of our own with `EPOLLPRI` would need a second epoll or a second descriptor for each running tunnel.

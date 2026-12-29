@@ -10,6 +10,9 @@ use std::task::{Context, Poll};
 
 use tokio::io::{Interest, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::task::coop::has_budget_remaining;
+
+use crate::splice::WORTH_SPLICING;
 
 /// What is known about the bytes in a socket, beside what tokio knows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,16 +38,24 @@ impl Receive {
         }
         loop {
             let event = tcp.poll_read_ready(cx)?.is_ready();
-            if !event && *self == Self::Drained {
+            // A task that has used up its turn gets another one, whatever is left here.
+            if !event && (*self == Self::Drained || !has_budget_remaining()) {
                 return Poll::Pending;
             }
+            // Splicing waits for an event. So without one, no read may be large enough to begin with it.
+            let most = if event {
+                usize::MAX
+            } else {
+                WORTH_SPLICING - 1
+            };
+            let most = most.min(buf.remaining());
             let mut read = None;
             let mut take = || {
-                let mut result = receive(tcp, buf.initialize_unfilled());
+                let mut result = receive(tcp, buf.initialize_unfilled_to(most));
                 // At a mark Linux also has nothing to give while a signal is pending. The signal is
                 // over after that call. If no bytes were expected, it is most likely just empty.
                 if (event || *self == Self::More) && would_block(&result) {
-                    result = receive(tcp, buf.initialize_unfilled());
+                    result = receive(tcp, buf.initialize_unfilled_to(most));
                 }
                 *self = Self::Drained;
                 let (count, left) = result?;

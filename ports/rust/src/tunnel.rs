@@ -530,12 +530,11 @@ impl Flow {
                     self.burst += count;
                     activity.touch();
                 }
-                Poll::Pending if std::mem::take(&mut self.burst) < WORTH_SPLICING => {
-                    // An ordinary read may know of bytes that tokio has not heard of.
-                    self.bulk = false;
-                    return Poll::Ready(Ok(()));
+                Poll::Pending => {
+                    self.bulk = self.burst >= WORTH_SPLICING;
+                    self.burst = 0;
+                    return Poll::Pending;
                 }
-                Poll::Pending => return Poll::Pending,
             }
         }
     }
