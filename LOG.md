@@ -872,3 +872,57 @@ measurement, and each fast client has sent only one request by then:
 - **What would find it.** The race on the laptop, with the time and the duration of each
   request. If the slow blocks have their slow requests in the first 10 ms, the start is
   the cause. If they are spread out, it is something that the VPS does not have.
+
+## Round five
+
+### What could still give 5 %
+
+With a delay of 500 µs to the upstream, Go's S1 took 21.5 ms of CPU for 1,000 requests
+on the laptop, Blood's 20.2. A count of system calls on the VPS showed five `epoll_pwait` for each
+request, and two would do. Go's poller waits for the epoll set of the loop, the loop
+asks that set, and the poller looks once more before it waits again. That happens
+for the request and for its answer.
+
+An upper bound before any real code: a trial build waited up to 1 ms in the loop's own
+set and held its processor meanwhile. S1 CPU with the delay was 0.90 [0.76, 1.10] over 6 pairs
+on the VPS. Five more runs were invalid, because other work of the proxy had to wait. So 5 %
+is possible and not shown.
+
+The other places where Go is behind have no idea left:
+
+- **Upload in S3.** A body of 1 MiB takes 4.2 `splice`, and pieces of 512 KiB need 4. Larger
+  pieces gave nothing in round two.
+- **Memory in S5.** See round three: a third is pages of the program, a third are records of
+  the Go runtime, a third is the heap.
+
+### The loop waits in its own epoll set
+
+After plain requests the loop waits up to 200 µs in its own set. It goes back to Go's
+scheduler after 1 ms, or at once if a goroutine serves a client. A wait in vain makes it leave out
+the next ones, up to 63. The program is `compete/go-r5-wait`.
+
+- **The count fell as planned.** At 10,000 requests a second, 18,500 of 20,000 events needed one
+  call, and the trips through Go's scheduler fell to 930 a second.
+- **The CPU did not fall on the VPS.** New over old it was 1.03 [0.93, 1.14] over 11 pairs with the
+  delay and 1.17 [0.92, 1.34] over 5 without. The calls that went away are cheap. The
+  wait itself seems to be the cost.
+
+### The first answer of a connection, dropped
+
+The first request of a connection takes the general path, and its answer is copied. A trial
+sent a plain first answer the short way, which splices a long body. It passed all checks.
+It was meant for the p99 of S6, which needs no repair, and no scenario measures the first
+answer alone. S3 CPU did not move, 0.099 against 0.098 s for each GiB. So it is out.
+
+### Answers to the shared ideas
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| Plain requests in the event loop | Had it | Go's own idea of round four |
+| A loop at 90 % of its CPU hands tunnels to a loop that sleeps | Had it in another form | Each new tunnel goes to the next loop in turn, so both cores work from the start. S4 on two cores takes 3.64 s, against 3.61 s for Blood with this idea |
+| What only the exchange needs leaves the record when the tunnel opens | Had it | Round three: 640 to 320 bytes |
+| PBKDF2 and AES from OpenSSL | Not practical | The program is built without C. Start-up is already the shortest of the three, 18.6 ms |
+| An upload splices at once if 16 KiB or more are missing | Had it | `sendFastBody` splices from the first missing byte, for 32 KiB or more. The bodies of S3 have 1 MiB |
+| The table of resting tunnels passes messages on | Had it | The loop reads and writes for every tunnel, at rest or not |
+| One timer that rings before all limits | Had it | One timer for each loop. A new limit moves it only if it is earlier |
+| The four ideas dropped by Go and Blood: pages of the program file, the pause of a bulk loop, a buffer cleared once, waiting for a report of room | Not taken | The control group does not see the pages, the pause was tried here in round three without a gain, Go's reads clear nothing, and waiting for room breaks TUNNEL-12 |
