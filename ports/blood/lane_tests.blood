@@ -281,7 +281,7 @@ test "a reset preserves a banner read with a blocked agreement" {
         assert r.l.slots[0].session.client.waiting() > HIGH_WATER
         r.l.slots[0].session.server.broken = true
         r.l.serve(r.hub, 0, MS)
-        assert r.l.slots[0].session.phase is .Cut
+        assert r.l.slots[0].session.phase is .Cut { .. }
         for _ in 0..200 {
             while read_wire(mut r.client) {}
             if !r.is_live() { break }
@@ -1350,7 +1350,7 @@ test "a tunnel that changes its loop while one side is only watched for errors s
         assert p.two.live == 1 && p.two.slots[0].session.client.watched == ERRORS
         close_wire(std.mem.replace(mut p.clients[0], Wire.new()))
         p.go_on()
-        assert p.two.live == 0 || p.two.slots[0].session.phase is .Cut
+        assert p.two.live == 0 || p.two.slots[0].session.phase is .Cut { .. }
         assert p.two.live == 0 || p.two.slots[0].session.ending is .ClientAborted
         p.end()
     }
@@ -1365,7 +1365,7 @@ test "a limit that passes while a tunnel changes its loop still ends it" {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 500 * MS.to_i64() })
         while read_wire(mut p.servers[0]) {}
         p.go_on()
-        assert p.two.live == 0 || p.two.slots[0].session.phase is .Cut
+        assert p.two.live == 0 || p.two.slots[0].session.phase is .Cut { .. }
         p.end()
     }
 }
@@ -1630,7 +1630,7 @@ test "a tunnel that is at its end does not change its loop" {
         p.flood(9, true)
         for i in 0..2 { p.one.slots[i].session.cut(.IdleTimeout, 0) }
         p.one.share(p.hub, 101 * LOOK, 100 * LOOK)
-        assert p.one.live == 2 && p.one.slots[0].session.phase is .Cut
+        assert p.one.live == 2 && p.one.slots[0].session.phase is .Cut { .. }
         p.end()
     }
 }
@@ -1663,7 +1663,7 @@ test "the limit of a tunnel is held against the time when it arrives" {
         p.hand_over()
         std.sys.Clock.Test.advance(std.time.Duration { ns: 300 * MS.to_i64() })
         p.two.wake(p.hub, 0)
-        assert p.two.live == 0 || p.two.slots[0].session.phase is .Cut
+        assert p.two.live == 0 || p.two.slots[0].session.phase is .Cut { .. }
         p.end()
     }
 }

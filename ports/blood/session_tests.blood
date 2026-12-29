@@ -511,7 +511,7 @@ test "a stalled reader stops the other side and then ends both directions" {
         }
         assert s.client.waiting() >= HIGH_WATER && s.client.waiting() <= HIGH_WATER + READ_SIZE
         assert s.deadline(cfg) is .Some(due) && due == 300 * MS
-        assert s.expire(cfg, 300 * MS) is .Nothing && s.phase is .Cut
+        assert s.expire(cfg, 300 * MS) is .Nothing && s.phase is .Cut { .. }
         assert std.sys.Stdio.Capture.stderr_text()?.contains("tunnel closed after idle timeout")
     }
 }
@@ -1450,7 +1450,7 @@ test "a cut tunnel reports no clean end and drains for five seconds" {
                 assert s.server.finish == client_ends && s.client.finish != client_ends
                 if client_breaks { s.client.broken = true } else { s.server.broken = true }
                 assert s.drive(cfg, false, 9 * SECOND) is .Nothing
-                assert s.phase is .Cut && !s.server.finish && !s.client.finish
+                assert s.phase is .Cut { .. } && !s.server.finish && !s.client.finish
                 assert s.deadline(cfg) == .Some(9 * SECOND + LINGER)
             }
         }
@@ -1687,7 +1687,7 @@ fn survives(mut t: std.Tape) -> bool needs { Log, std.sys.Random, std.sys.Clock 
         }
         s.touch(now)
         s.wrote(taken, now)
-        if s.phase is .Cut { return true }
+        if s.phase is .Cut { .. } { return true }
         if !met(mut s, s.drive(cfg, t.pick(40) == 0, now), cfg, mut t, now) { return true }
         s.retired.clear()
         let _ = s.new_unsent()

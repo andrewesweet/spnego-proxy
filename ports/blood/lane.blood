@@ -1042,7 +1042,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
     l.spares.lend(mut l.slots[i].session.client.tx)
     l.spares.lend(mut l.slots[i].session.server.tx)
     loop {
-        if l.slots[i].session.client.broken && !(l.slots[i].session.phase is .Tunnel | .Cut) {
+        if l.slots[i].session.client.broken && !(l.slots[i].session.phase is .Tunnel | .Cut { .. }) {
             l.close(hub, i, false)
             return
         }
@@ -1052,7 +1052,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         l.meet(hub, i, move need, now)
         if !l.slots[i].is_live() { return }
         l.close_retired(i)
-        if l.slots[i].session.phase is .Cut && l.slots[i].session.check_at == NEVER {
+        if l.slots[i].session.phase is .Cut { check_at } && check_at == NEVER {
             l.slots[i].session.start_drain()
         }
         let before_up = l.slots[i].session.server.passed
@@ -1075,7 +1075,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
             let bytes = l.slots[i].session.server.passed - before_up + l.slots[i].session.client.passed - before_down
             l.load.flows.push(Flow { slot: i, serial: l.slots[i].session.client.serial, bytes })
         }
-        if l.slots[i].session.phase is .Cut {
+        if l.slots[i].session.phase is .Cut { .. } {
             if l.finish_cut(i, now) {
                 l.close(hub, i, false)
                 return
@@ -1202,7 +1202,7 @@ fn Lane.finish_cut(mut l: Lane, i: u64, now: u64) -> bool needs { Sockets, OpenS
     let discard = l.slots[i].session.ending is .IdleTimeout | .WriteTimeout
     let client = l.pipes.finish_side(mut l.slots[i].session.client, discard, now >= until)
     let server = l.pipes.finish_side(mut l.slots[i].session.server, discard, now >= until)
-    l.slots[i].session.check_at = now + CUT_RECHECK
+    l.slots[i].session.phase = .Cut { check_at: now + CUT_RECHECK }
     client && server
 }
 
