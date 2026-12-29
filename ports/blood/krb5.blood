@@ -6,9 +6,12 @@ struct HandleOut { value: u64 }
 @repr(C) @derive(Copy)
 struct StampOut { value: i64 }
 
-/// Proof status from the shim is 0 for none, 1 for sent, 2 for accepted.
+/// What became of a proof, as krb5_shim.c counts it.
+const NOT_SENT: i64 = 0
+const ACCEPTED: i64 = 2
+
 @repr(C) @derive(Copy)
-struct TimesOut { start: i64 = 0, end: i64 = 0, proof: i64 = 0 }
+struct TimesOut { start: i64 = 0, end: i64 = 0, proof: i64 = NOT_SENT }
 
 pub shareable extern service Krb5 {
     fn setup(config: std.ffi.CStr, mut err: [u8]) -> i32 = "proxy_krb_setup";
@@ -22,6 +25,7 @@ pub shareable extern service Krb5 {
 
 /// KRB5KDC_ERR_PREAUTH_FAILED: the only code that proves the password is wrong.
 const PREAUTH_FAILED: i32 = -1765328360
+const ERROR_TABLE_BASE_KRB5: i64 = -1765328384
 const ERROR_ROOM: u64 = 512
 const TOKEN_ROOM: u64 = 65536
 
@@ -39,7 +43,7 @@ pub layer Kdc.Mit(principal: str, spn: str): Kdc needs { Krb5 } {
 pub fn is_rejection(code: i32) -> bool { code == PREAUTH_FAILED }
 
 fn problem_from(rc: i32, proof: bool, err: std.bytes.Bytes) -> KdcError {
-    let code = rc.to_i64() + 1765328384
+    let code = rc.to_i64() - ERROR_TABLE_BASE_KRB5
     KdcError { code, proof, rejected: proof && is_rejection(rc), text: c_text(err) }
 }
 
@@ -63,11 +67,11 @@ fn mit_login(start: Ticket, password: [u8], budget: u64) -> Ticket needs { Krb5 
     let times = TimesOut {}
     let rc = Krb5.login(start.handle, password, budget, mut times, mut err.slice_mut(0, ERROR_ROOM))
     if rc != 0 {
-        let e = problem_from(rc, times.proof != 0, err)
-        e.accepted = times.proof == 2
+        let e = problem_from(rc, times.proof != NOT_SENT, err)
+        e.accepted = times.proof == ACCEPTED
         fail e
     }
-    Ticket { handle: start.handle, start: times.start, end: times.end, proof: times.proof != 0 }
+    Ticket { handle: start.handle, start: times.start, end: times.end, proof: times.proof != NOT_SENT }
 }
 
 fn mit_service(tgt: Ticket, spn: str, budget: u64) -> Ticket needs { Krb5 } fails { KdcError } {

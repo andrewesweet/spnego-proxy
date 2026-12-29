@@ -2,6 +2,9 @@ namespace proxy
 
 const BACKLOG: i32 = 4096
 const NAME_TASKS: u64 = 2
+/// The loops reset their tunnels and log them in this time after a drain that took too long.
+const RESET_TIME: u64 = 500 * MILLISECOND
+const ENOTTY: i32 = 25
 
 struct Refusal {
     msg: str
@@ -110,7 +113,7 @@ fn serve(move hub: Hub, opts: Options, signals: std.sys.SignalWatcher)
             for b in hub.boxes {
                 b.waker.wake()
             }
-            let limit = std.sys.Clock.now() + 500_000_000
+            let limit = std.sys.Clock.now() + RESET_TIME
             while hub.ended.load(.SeqCst) < hub.lanes {
                 let now = std.sys.Clock.now()
                 if now >= limit || hub.finished.recv_timeout(limit - now).is_err() { break }
@@ -186,7 +189,7 @@ fn first_password(path: str) -> std.bytes.Bytes
     if !path.is_empty() { return read_password(path)? }
     let typed = std.sys.Tty.prompt_no_echo("Password: ", MAX_PASSWORD) catch {
         std.sys.IoError { kind, .. } => {
-            let why = if kind is .Other(code) && code == 25 {
+            let why = if kind is .Other(code) && code == ENOTTY {
                 "no password file specified and stdin is not a terminal"
             } else { "failed to read password: ${io_text(kind)}" }
             fail PasswordError { text: why }

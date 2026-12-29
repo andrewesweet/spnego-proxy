@@ -1347,3 +1347,164 @@ well. Facts that stood only in a comment:
   twice would pass for both.
 - `process_checks.py password` gives the last sixth of a ticket three seconds, because the
   KDC rounds lifetimes.
+
+## The rules that stood only in comments, 29 December 2026
+
+The removal of comments left 51 flags: places where only a comment had told why the code is
+right. Each is now in one of four groups. Many of group 1 also have a part in the plan.
+
+### Group 1: a rule without a test
+
+Each rule was broken on purpose in a copy. These 81 faults passed all 239 unit tests and
+`check_srv.sh`. Now each one fails a test. Two more passed that change nothing: `share`
+counts flows only after a first busy look, and for `accept` see group 4. The faults in the
+rules that already had a test, such as `Hub.sleeper` and `Lane.hears`, were noticed before.
+
+| Flag | Faults | What fails now |
+| --- | --- | --- |
+| `Guard.request` | 7 | a request for a token gets one answer and starts at most one attempt |
+| `Lane.share` | 2 | a tunnel that is at its end does not change its loop; tunnels stay where they are |
+| `Lane.lift`, `Lane.close` | 2 | a slot takes no new client before the round is over |
+| `Lane.wake` | 1 | the limit of a tunnel is held against the time when it arrives |
+| `Lane.is_waiting` | 3 | a letter counts only for the question that a session still asks |
+| `Lane.accept` | 3 | a place that was taken for nobody is free again; a full house stops listening |
+| `reserve` | 1 | the last one who leaves a full house always sees that it was full |
+| `Lane.serve` | 2 | an upload never waits in a pipe once the loop has served it; the end of one direction is no traffic |
+| `Session.start_drain` | 2 | the last bytes go behind those that wait in a pipe; a reset by the client does not lose what it sent |
+| `Session.still_sending` | 7 | only a request that is still on its way moves the response clock, and one more |
+| `Session.is_late` | 3 | what a round took up before the setup limit counts for nothing after it |
+| `Session.cut` | 3 | a cut tunnel reports no clean end and drains for five seconds |
+| `Session.pace` | 1 | a client of middling speed keeps its room |
+| `Session.wrote`, `server_write_failed` | 4 | a server that refused an upload restarts the clock of its answer only by a failed write; a CONNECT that the server does not take is refused at once |
+| `Session.bad_body` | 1 | the bad body of a refused CONNECT brings no second answer |
+| `Session.on_head` | 1 | an answer that is already written goes out before a shutdown |
+| `Session.deadline` | 2 | a client that may still be sending gets five seconds after a refusal, and others one |
+| `Session.awaits_server` | 2 | the response clock stands still while the client holds the answer up |
+| `Session.refuse` | 3 | a refusal keeps the connection only at a known request boundary |
+| `PasswordReader.run`, `Passwords.Live.read` | 3 | a password that took too long to read is no password |
+| `Source.new` | 1 | the fingerprint of a password depends on the key of the process |
+| `Source.checked` | 1 | a login that never proved the password clears no mark |
+| `Attempt.run` | 2 | a held TGT still works after the password is gone, until the KDC refuses it |
+| `Guard.admit` | 2 | nothing reads the password file while a refresh has to wait; a missing password leaves an open circuit open |
+| `Stamps.forget` | 1 | a time in a row of forgotten seconds is never used again |
+| `Breaker.record` | 1 | one failed probe opens the circuit again, whatever the threshold is |
+| `build_config` | 1 | a file of certificates that cannot be read is refused even without TLS |
+| `serve` in `main.blood` | 1 | `process_checks.py forced` |
+| `krb5_shim.c`: `struct lookup`, `proxy_krb_begin`, `proxy_krb_login`, `send_packet`, `proxy_krb_service`, `learn`, `repeat`, `ap_req`, `proxy_krb_token`, `TOKEN_ROOM` | 18 | `check_srv.sh`, now with the address sanitizer |
+
+libkrb5 itself leaks 24 bytes in `krb5_mk_req_extended` for an unknown encryption type. The
+leak check is off for that one call.
+
+### Group 2: a poor name or a bare number
+
+Names for the 64 places of the queue, the three short times of the loops, the 500 ms of the
+forced end, the time of a login attempt, the codes of the KDC and of OpenSSL, the DER types
+and the states of a proof. `AnyFull` in the model of the house is now `CountsBeforeItLooks`:
+it is the old design, which the model has to refuse. `Wire.deaf` and `Session.server_deaf`
+had their new names since round five.
+
+The release program has the same 265,000 lines of instructions as before. Only the addresses
+of constants moved, because the texts with source positions hold other line numbers. The
+object code of the shim is the same to the byte.
+
+### Group 3: a rule that hangs on an order or a convention
+
+A plan, no code yet. "Hot" means that each request or each tunnel byte passes through it.
+
+| Flags | Type or structure | A breach that then does not compile | Hot |
+| --- | --- | --- | --- |
+| `reserve`, `accept`, `give_back`, `promote` | `take_place` returns a linear `Place`, and the queue a linear `Waiting`. The session owns it, and only `give_back` consumes it | a place lost, given back twice or to the wrong counter | no, once for each connection |
+| `Breaker.record`, `Guard.admit` | `admit` returns a linear `Admission`, and `record` consumes it | a result without an admission, an admission without a result | no |
+| `PasswordReader.run`, `Passwords.Live.read` | each request carries its own channel for one reply. `pending` goes | an answer to an older question | no |
+| `Guard.request` | `TokenAsk` holds `Question { First, Retry { .. }, Report { .. } }` in place of three flags. Only the first two carry an address | an answer to a report | little: only if the loop has no ticket of its own |
+| `Session.work`, `is_waiting`, `deadline` | the phase carries its data: `Setup { step, work: Box<Work> }`, `Tunnel`, `Cut { check_at }`, `Closing { limit }` | `work` in an open tunnel, an index before the look at the phase, a closing phase without its limit | **yes**, every access to `work` |
+| `is_late`, `Lane.wake` | two types for the time of the round and the time of the clock. `is_late` takes only the second | a late check against the time of the round | **yes**, but the machine code should stay |
+| `Options` | `Span` for a length of time and `Instant` for a point. `Config` holds spans | nanoseconds mixed with seconds or with a point in time | **yes**, as above |
+| `read_answer`, `bad_body`, `refuse` | one function without side effects judges the head and returns a `Verdict`. A second one carries it out. `refuse` takes `Boundary { Known, Unknown }` | a report that is decided after the request is gone, a refusal that forgot the boundary | **yes**, each answer |
+| `lift` | `pack` consumes a `Slot` and returns a `Parcel` without pipes. A letter holds only parcels | a tunnel that takes a lent pipe along | no |
+| `overdue` with `hears`, `still_sending`, `start_drain` | `Session.at_limit` returns one of `NotYet`, `Again`, `Over`, so one `match` holds the order | a limit that expires without the last look | no, only at a limit |
+
+The ownership contracts of the C shim. C cannot refuse to compile most of these, so the
+types on the side of Blood have to do it:
+
+| Contract today | Structure | Hot |
+| --- | --- | --- |
+| `struct lookup`: whoever comes second frees it, and a late resolver frees its answer too | a count of two holders and one `release_lookup` that both call and that frees the answer as well | no |
+| `proxy_krb_begin`: `*out` is a handle after success and a flag after an error | two outputs, `handle` and `sent` | no |
+| `proxy_krb_login`: `times[2]` is a state next to two times. The handle stays with the caller after an error too | `struct login_result { start, end, proof }` with an enum, the same `@repr(C)` struct in Blood | no |
+| `send_packet`: once a proof has gone out, no other KDC may get it | the socket of the proof lives in `ticket`. `prove` can only use that one | no |
+| `ticket` is a login, a TGT or a service ticket, and the fields in use differ | three structs in C and three linear types in Blood: `Login`, `Tgt`, `Service`. `login` consumes the first. A handle that is freed twice or never does not compile | the token call alone: **yes**, but it only gets another type |
+| `proxy_krb_service` reads the TGT and never keeps it, so the two may be freed in any order | `const` for the TGT where MIT allows it, and a `view` in Blood | no |
+| `ap_req`: the caller frees `req`, after an error too | it frees after an error by itself, and `req` is an output only after success | no, only for tickets that `learn` refuses |
+| `learn`: the pattern owns its key. It is complete or `NULL` | `free_pattern` next to it, used by `learn` and `proxy_krb_free` | no |
+| `repeat`: one array holds the random octets of the key and, behind them, of the sequence number | `struct secrets { key_seed, number, key, plain }`, wiped by one call | **yes**, each token |
+| `proxy_krb_token`: the time in the token lies between `first` and `*last`, and the caller must reserve both | a struct `{ length, last }` as the result. Blood gets a linear `Stamp` that only `reserve` consumes | **yes**, each token |
+| `TOKEN_ROOM` stands in two files | `proxy_krb_room` never answers more than the limit. Blood drops its own constant and the `min` | **yes**, each token, one step less |
+
+The order I would take: `Place`, `Admission`, the channel of the password, the shim without
+its hot part, `Question`, `Parcel`, `at_limit`. None of these is on the hot path. Then the
+times, `Verdict`, the hot part of the shim, and the phases last, because they touch the most
+code.
+
+### Group 4: not worth a change
+
+- `Mailbox.post`: a mailbox closes only when the hub is freed, after the last loop and task
+  have ended. No letter can meet a closed one.
+- `Hub.sleeper`: the choice and the mark stand under one lock in one function, and five
+  faults in it fail a test.
+- `Lane.give_back`: the model of the house proves the rule and refuses both a wake-up too
+  many and one too few.
+- `Lane.hears`: the exception is one line, and both faults in it fail a test.
+- `Lane.accept`, the second look at the counters: the model still holds without it. A place
+  that becomes free after the first look wakes the loop anyway. It costs nothing in normal
+  use, so it can go along with the `Place` of group 3.
+- `Session.pace` and `Lane.share`, their thresholds: they are measured, and other numbers
+  would need a new race.
+- `write_trace`: the offsets stand in one function and both faults in them fail a test.
+- `Head.request_after`: the short way that the flag means went out in round five.
+
+### The busy tunnels again
+
+`rule-promise-tunnel-16-busy` of FEAT-RULE-41, open since round four: a new CONNECT beside
+600 busy tunnels gets no answer within 5 s. Alone under the lock, one worker, in turns:
+
+| Build | End of round five | With the new names |
+| --- | --- | --- |
+| `dev`, without optimisation | 7 of 8 fail | 8 of 8 fail |
+| `release` | 1 of 6 fails | 1 of 6 fails |
+
+So this branch did not bring it, but it is **no longer true that the release build always
+passes**. The case limits the proxy to a share of one CPU that it derives from the speed of
+the machine, and the shared host was not quiet. The next section has the cause and the
+repair.
+
+## 29 December: new clients beside many busy tunnels
+
+`rule-promise-tunnel-16-busy` failed on the quiet laptop with one worker, five of five
+runs, in round four and in round five alike. Mostly 4 of 12 new CONNECTs got no answer
+within 5 s.
+
+**The step that waits is the accept.** The case keeps about 1,200 sockets ready. `epoll`
+gives them out in turn, 512 for each call, and the listener is one of them. So a loop sees
+its listener once in two or three turns, and it took one client each time. A trace on the
+VPS showed one accept in about 300 ms, up to 10 clients in the queue, and the last one
+accepted after 4.0 s. The head of the CONNECT, the end of the dial and the 200 of the
+upstream each wait for one more round. That is 1.1 s, the same for every client.
+
+**The repair:** a loop takes one more client for each 64 sockets that are ready in the
+turn. With few ready sockets it still takes one, so that other loops get their part of a
+burst. The review asked whether a busy loop now takes clients from an idle one. It can, if
+they come just before it reaches its listener. But each client wakes every loop, and an
+idle loop gets there first, because it has no turn to finish. In the trace of the new program seven clients came in at once and five a round
+later. All had their answer after about 1.4 s.
+
+**Clients see it outside the lab too.** 600 downloads ran through one loop on one core of
+the VPS, and 40 clients sent a CONNECT at the same time, five times. The figures come from
+a shared machine and show only the size of the effect:
+
+| Wait for the 200 | Before | After |
+| --- | --- | --- |
+| Middle client | 401 to 681 ms | 170 to 292 ms |
+| Last client | 882 to 989 ms | 263 to 345 ms |
+
+One new client alone gains nothing: it waits about four rounds in both programs.

@@ -1,6 +1,16 @@
 namespace proxy
 
 const RECHECK: u64 = 300_000_000_000
+const LOGIN_TIME: u64 = 30 * SECOND
+const PROOF_PAUSE: u64 = 17 * MINUTE
+
+const KDC_ERR_C_PRINCIPAL_UNKNOWN: i64 = 6
+const KDC_ERR_S_PRINCIPAL_UNKNOWN: i64 = 7
+const KDC_ERR_TGT_REVOKED: i64 = 20
+const KDC_ERR_KEY_EXPIRED: i64 = 23
+const KRB_AP_ERR_BAD_INTEGRITY: i64 = 31
+const KRB_AP_ERR_TKT_EXPIRED: i64 = 32
+const KRB_AP_ERR_BADKEYVER: i64 = 44
 const MAX_PASSWORD: u64 = 4096
 
 @derive(Copy)
@@ -282,14 +292,14 @@ fn Attempt.left(a: Attempt) -> u64 needs { std.sys.Clock } {
 }
 
 fn KdcError.failure(e: KdcError) -> TokenError {
-    if e.code is 6 | 7 | 23 { .Negotiation(e.text.clone()) } else { .Temporary(e.text.clone()) }
+    if e.code is KDC_ERR_C_PRINCIPAL_UNKNOWN | KDC_ERR_S_PRINCIPAL_UNKNOWN | KDC_ERR_KEY_EXPIRED { .Negotiation(e.text.clone()) } else { .Temporary(e.text.clone()) }
 }
 
 fn Attempt.replace_tgt(mut a: Attempt) needs { Kdc, Passwords, std.sys.Clock, Log } fails { TokenError } {
     let start = Kdc.begin(a.left()) catch {
         KdcError { code, text, sent, .. } => {
             if sent { a.source.doubt = false }
-            if code == 6 { fail .Credential(text) }
+            if code == KDC_ERR_C_PRINCIPAL_UNKNOWN { fail .Credential(text) }
             fail KdcError { code, text }.failure()
         },
     }
@@ -350,11 +360,11 @@ fn Attempt.run(mut a: Attempt) -> Ticket needs { Kdc, Passwords, std.sys.Clock, 
             t
         },
         .Err(e) => {
-            if e.code is 20 | 32 {
+            if e.code is KDC_ERR_TGT_REVOKED | KRB_AP_ERR_TKT_EXPIRED {
                 a.source.forget()
                 if barred { fail .Credential("no TGT and the password is unavailable") }
             }
-            if e.code is 31 | 44 { a.source.doubt = true }
+            if e.code is KRB_AP_ERR_BAD_INTEGRITY | KRB_AP_ERR_BADKEYVER { a.source.doubt = true }
             fail e.failure()
         },
     }
@@ -390,7 +400,7 @@ pub struct Guard {
     generation: u64 = 0
     next_refresh: u64 = 0
     proof_limit: u64 = 4
-    pause: u64 = 1_020_000_000_000
+    pause: u64 = PROOF_PAUSE
     proofs: u64 = 0
     clear_at: u64 = 0
     busy: bool = false
@@ -438,7 +448,7 @@ fn Guard.admit(mut g: Guard, challenge: bool) -> Attempt needs { std.sys.Clock, 
     if !admitted { fail .BreakerOpen(g.breaker.threshold) }
     g.busy = true
     let source = std.mem.replace(mut g.source, Source.new("", std.bytes.Bytes.new(), []))
-    Attempt { source, login, refresh, until: now + 30 * SECOND }
+    Attempt { source, login, refresh, until: now + LOGIN_TIME }
 }
 
 fn Guard.complete(mut g: Guard, move a: Attempt, move outcome: Result<Ticket, TokenError>) -> Option<TokenError>
@@ -493,6 +503,8 @@ struct Stamps {
 
 const WINDOW: u64 = 4096
 const STRETCHES: u64 = 64
+/// A clock that moved on by more seconds during one token has been set.
+const LONGEST_TOKEN: i64 = 60
 const MICROS: i64 = 1_000_000
 
 fn Stamps.free_in(s: Stamps, second: i64) -> i64 {
@@ -522,7 +534,7 @@ fn Stamps.next(s: Stamps, wall: i64) -> i64 {
 fn Stamps.reserve(mut s: Stamps, first: i64, last: i64) -> bool {
     let from = first / MICROS
     let to = last / MICROS
-    if last < first || to - from > 60 || first % MICROS < s.free_in(from) { return false }
+    if last < first || to - from > LONGEST_TOKEN || first % MICROS < s.free_in(from) { return false }
     for i in 1..(to - from + 1).to_u64() {
         if s.free_in(from + i.to_i64()) > 0 {
             s.fill(from, MICROS)
