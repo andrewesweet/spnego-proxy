@@ -1493,24 +1493,48 @@ being written is read (`an_answer_before_the_whole_body_ends_the_client_connecti
 
 In S6 64 clients read 32 KiB a second each from bodies of 64 MiB. The proxy held 135 MiB, and 128 MiB of that was in the kernel, for its sockets:
 
-| Where, in MiB | Before | Bound from 64 KiB | Bound from 32 KiB |
-| --- | ---: | ---: | ---: |
-| Waiting to go to the clients | 64 | 5 | 3 |
-| Received from the upstream and not read yet | 64 | 40 to 46 | 9 to 11 |
-| Peak of the whole proxy | 135 | 51 to 58 | 20 to 22 |
+| Where, in MiB | Before | Now |
+| --- | ---: | ---: |
+| Waiting to go to the clients | 64 | 10 |
+| Received from the upstream and not read yet | 64 | 6 to 7 |
+| Peak of the whole proxy | 135 | 23 to 24 |
 
-The bound is Blood's: `TCP_NOTSENT_LOWAT` on the socket of the reader. It doubles when the reader takes twice as much with at most 0.1 s of waiting,
-and halves after 0.4 s of waiting. Above 256 KiB there is none. Two things differ:
+The bound is Blood's: `TCP_NOTSENT_LOWAT` on the socket of the client. It starts at 128 KiB. It doubles when the client takes twice as much with at
+most 0.1 s of waiting, and halves after 0.4 s of waiting. Above 256 KiB there is none. Two things differ:
 
-- **It begins at 32 KiB, and the proxy reads no more than that at once.** The first bytes always go fast, because the way to the client is still
-  empty. When Linux sees 64 KiB read in one round trip, it enlarges the receive buffer for good, on the loopback to 1 MiB at once.
+- **The receive buffer on the side of the server does not grow while the room is at its smallest.** The first bytes always go fast, because the way
+  to the client is still empty. When Linux sees much read in one round trip, it enlarges that buffer for good, on the loopback to 1 MiB and more.
+  `SO_BUF_LOCK` stops it. The proxy lets go when the room grows, at the end of the body, and as soon as it has to wait 5 ms for the server: then the
+  client is not the slow side.
 - **The socket remembers its room.** A quick client pays for the start with its first large body, and later one `getsockopt` for each body above
-  64 KiB. So S3 is level.
+  256 KiB.
 
-CPU for each body of 1 MiB on 16 connections that stay open, against the end of round five, in turns of 100 ms: 0.998 [0.991, 1.012] for downloads
-and 1.010 [1.001, 1.016] for uploads. Just before the last repair small requests were at 1.002 [0.996, 1.017], and tunnels at 0.995 [0.969, 1.013].
-A program that forgot the room after each body needed 1.135 [1.107, 1.175] of the CPU of one that remembers it, for downloads. So much does the first
-large body of a new connection cost, 18 µs.
+The race on the laptop chose the size, with 12 blocks for each program against the end of round five, where S6 peaked at 135.1 MiB:
+
+| Smallest room | S6 peak memory | MiB | S6 p99 of the quick clients | Download CPU | Result |
+| --- | --- | ---: | --- | --- | --- |
+| 32 KiB, and the proxy reads no more at once | 0.557 [0.556, 0.557] | 75.2 | 1.133 [1.080, 1.169] | 0.989 [0.965, 1.005] | dropped, the p99 was over the limit |
+| 64 KiB | 0.571 | 77.0 | 1.040 [1.004, 1.199] | 1.006 | dropped |
+| 128 KiB | 0.591 | 79.7 | 1.033 [1.004, 1.158] | 1.007 | dropped |
+| 128 KiB, and the buffer held | 0.195 [0.193, 0.197] | 26.3 | 0.986 [0.948, 1.045] | 0.989 [0.963, 1.000] | in |
+
+A small room is filled often, and each time for all 64 clients at once, since they read in step. With 32 KiB the proxy made 264 calls of `splice` a
+second on the development machine, with 64 KiB 171 and with 128 KiB 86. Before there were none, because all 128 MiB were in the kernel at the start.
+The first three programs did not win the 21 to 60 MiB on the laptop that they had on the development machine, because there the buffers grew anyway.
+
+**A kernel before 5.14** does not know `SO_BUF_LOCK`. The call fails, and the proxy goes on without the hold. Then it is the third program of the table:
+the room of the client still has its bound, and the receive buffers may grow.
+
+**A server far away.** The hold alone made the first large body of a connection slower, because the buffer could not grow with the distance. With a round
+trip of 30 ms, in ms for the first body of a new connection:
+
+| Body | End of round five | Hold until the room grows | Now |
+| --- | --- | --- | --- |
+| 1 MiB | 242 to 272 | 392 to 452 | 271 to 272 |
+| 4 MiB | 302 | 392 to 513 | 331 to 332 |
+| 16 MiB | 423 | 604 | 423 to 453 |
+
+An earlier form of this text said that a buffer never grows again after a hold. That was wrong. It grew to 6 MiB in each of these runs.
 
 With little room one `splice` often brings less than 16 KiB. That ends splicing only when there is no bound. Otherwise the proxy went back to
 copying in 19 of 150 runs of a test, and copied 700 KB of 1 MiB. The first form of this rule also took zero bytes, the end of the sender, for a
@@ -1518,16 +1542,11 @@ small piece. `an_answer_that_ends_the_connection_ends_it` and conform (RULE-64) 
 
 Only downloads have the bound. Uploads had it too at first, until the review below. Bodies that go on in chunks and tunnels do not pass `splice_body`.
 
-**The limit.** A client with a buffer of the usual size that reads nothing at all still accepts 64 KiB, and at first it looks quick. Then the proxy
-may read more than 64 KiB within the millisecond that Linux looks at. On the loopback the receive buffer grew in 54 of 400 such runs, and took 3 to
-5 MB. Without the bound all 8 MB of the test left the server. In a network the buffer grows in proportion to what one round trip brings, so less.
+Tried with the room of 32 KiB and dropped:
 
-Tried and dropped: a rule that waits for 192 KiB before the room grows, and then in two larger steps. The buffer grew in 188 of 300 such runs,
-because the longer start gives Linux more chances.
-
-Also tried and dropped: to hold the receive buffer with `SO_BUF_LOCK` while the room is at its least. That gave 19 MiB from 64 KiB on. An
-earlier form of this text said that the buffer never grows again after the hold. That was wrong: from a server 30 ms away it then grew to 6 MiB, as
-without the hold. The real cost is the start. The first body of 1 MiB on a connection took 392 to 452 ms in place of 242 to 272 ms.
+- A program that forgot the room after each body. It needed 1.135 [1.107, 1.175] of the CPU for downloads of one that remembers it.
+- A rule that waits for 192 KiB before the room grows, and then in two larger steps. The receive buffer grew in 188 of 300 runs with a client that
+  reads nothing. With the simple rule it grew in 54 of 400. With the hold it has not grown in 40.
 
 ### What the review of round six found
 
@@ -1582,7 +1601,7 @@ These ideas stay out, because they make the code longer and rule out no real mis
 | --- | --- | --- |
 | The last plain request as a pattern, and gaps for the values that change (Rust) | had them | idea 1 of round five |
 | The key of the password from the library for TLS (Rust) | had it | idea 2 of round five |
-| Little room for a slow client (Blood) | adopted and extended | the bound above. It also keeps the receive buffer of the upstream connection small |
+| Little room for a slow client (Blood) | adopted and extended | the bound above. It also keeps the receive buffer of the upstream connection small, from Linux 5.14 on |
 | Equal field lines are not parsed again, and the date is written once a second (Blood) | had them | the pattern compares the whole head, and `http_date` keeps its text for a second |
 | The same, line by line (Blood) | had it, in another form | the gaps of the pattern |
 | The loop waits up to 200 µs in its own epoll set, or 100 µs with one loop (Go) | not practical | it saves calls through the runtime of Go. A thread of tokio waits in `epoll_wait` itself, 1.94 times for each request of S1, and to look without waiting would keep a processor busy |
