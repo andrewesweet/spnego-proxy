@@ -17,6 +17,23 @@
 #include <krb5.h>
 #include <profile.h>
 
+#define SECOND 1000000000
+#define MILLISECOND 1000000
+#define MICROS_IN_SECOND 1000000
+
+/* What became of a request or a proof. krb5.blood has the same numbers for times[2]. */
+enum { NOT_SENT, SENT, ACCEPTED };
+
+/* DER types of RFC 4120. */
+enum { DER_INTEGER = 0x02, DER_OCTETS = 0x04, DER_TIME = 0x18, DER_SEQUENCE = 0x30,
+       DER_APPLICATION = 0x60, DER_AUTHENTICATOR = 0x62, DER_AP_REQ = 0x6e, DER_FIELD = 0xa0 };
+#define TIME_FORMAT "%Y%m%d%H%M%SZ"
+#define TIME_LENGTH 15
+#define MOST_KEY 64
+#define MOST_REPLY (16 * 1024 * 1024)
+/* The checksum type of RFC 4121, 4.1.1. */
+#define GSS_CHECKSUM 0x8003
+
 typedef struct {
     struct srv_list *discovered;
     krb5_context ctx;
@@ -47,7 +64,7 @@ struct pattern {
 static uint64_t now_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+    return (uint64_t)t.tv_sec * SECOND + t.tv_nsec;
 }
 
 static int transfer(int fd, int writing, void *data, size_t n, uint64_t until) {
@@ -55,7 +72,7 @@ static int transfer(int fd, int writing, void *data, size_t n, uint64_t until) {
     while (n) {
         uint64_t now = now_ns();
         if (now >= until) return -1;
-        int ready = poll(&p, 1, (int)((until - now + 999999) / 1000000));
+        int ready = poll(&p, 1, (int)((until - now + MILLISECOND - 1) / MILLISECOND));
         if (ready < 0 && errno == EINTR) continue;
         if (ready <= 0 || now_ns() >= until) return -1;
         ssize_t k = writing ? send(fd, data, n, MSG_NOSIGNAL) : recv(fd, data, n, 0);
@@ -117,7 +134,7 @@ static struct addrinfo *resolve_until(const char *host, const char *port, uint64
     pthread_t worker;
     if (pthread_create(&worker, NULL, resolve_kdc, q)) { drop_lookup(q); return NULL; }
     pthread_detach(worker);
-    struct timespec limit = {until / 1000000000, until % 1000000000};
+    struct timespec limit = {until / SECOND, until % SECOND};
     pthread_mutex_lock(&q->lock);
     while (!q->done && !pthread_cond_clockwait(&q->changed, &q->lock, CLOCK_MONOTONIC, &limit)) {}
     int finished = q->done;
@@ -164,7 +181,7 @@ static int contact(const char *entry, uint64_t until) {
             int err = 0;
             socklen_t len = sizeof err;
             uint64_t now = now_ns();
-            if (now < due && poll(&p, 1, (int)((due - now + 999999) / 1000000)) > 0 &&
+            if (now < due && poll(&p, 1, (int)((due - now + MILLISECOND - 1) / MILLISECOND)) > 0 &&
                 !getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) && !err) break;
         }
         close(fd);
@@ -179,10 +196,10 @@ static int exchange(ticket *t, int fd, krb5_data *packet, uint64_t until, int64_
     int rc = KRB5_KDC_UNREACH;
     if (transfer(fd, 1, &len, 4, until) ||
         transfer(fd, 1, packet->data, packet->length, until)) goto done;
-    if (sent) *sent = 1;
+    if (sent) *sent = SENT;
     if (transfer(fd, 0, &len, 4, until)) goto done;
     len = ntohl(len);
-    if (!len || len > 16 * 1024 * 1024) goto done;
+    if (!len || len > MOST_REPLY) goto done;
     t->reply.data = malloc(len);
     if (!t->reply.data) goto done;
     t->reply.length = len;
@@ -302,7 +319,7 @@ static struct srv_list *discover(const char *realm, uint64_t until) {
     if (q->owner[n-1] == '.') q->owner[n-1] = 0;
     pthread_t resolver;
     if (pthread_create(&resolver, NULL, query_srv, q)) goto done;
-    struct timespec limit = {until / 1000000000, until % 1000000000};
+    struct timespec limit = {until / SECOND, until % SECOND};
     if (pthread_clockjoin_np(resolver, NULL, CLOCK_MONOTONIC, &limit)) {
         pthread_cancel(resolver);
         pthread_join(resolver, NULL);
@@ -472,7 +489,7 @@ int32_t proxy_krb_login(uint64_t handle, const uint8_t *password, size_t length,
     krb5_init_creds_free(t->ctx, t->login);
     t->login = NULL;
     if (!rc) {
-        if (times[2]) times[2] = 2;
+        if (times[2] != NOT_SENT) times[2] = ACCEPTED;
         krb5_context local = NULL;
         rc = krb5_init_context(&local);
         if (!rc) rc = check_start(local, &c);
@@ -590,52 +607,52 @@ static uint8_t *put_number(uint8_t *p, uint8_t tag, uint32_t value) {
     uint8_t *end = p;
     do *--p = (uint8_t)value; while (value >>= 8);
     if (*p & 0x80) *--p = 0;
-    p = der_wrap(p, 0x02, (size_t)(end - p));
+    p = der_wrap(p, DER_INTEGER, (size_t)(end - p));
     return der_wrap(p, tag, (size_t)(end - p));
 }
 
 static uint8_t *put_authenticator(uint8_t *p, const struct pattern *a, int64_t at,
                                   const uint8_t *key, uint32_t number) {
     uint8_t *end = p;
-    time_t sec = (time_t)(at / 1000000);
+    time_t sec = (time_t)(at / MICROS_IN_SECOND);
     struct tm utc;
     char text[32];
-    if (!gmtime_r(&sec, &utc) || strftime(text, sizeof text, "%Y%m%d%H%M%SZ", &utc) != 15) return NULL;
-    p = put_number(p, 0xa7, number);
+    if (!gmtime_r(&sec, &utc) || strftime(text, sizeof text, TIME_FORMAT, &utc) != TIME_LENGTH) return NULL;
+    p = put_number(p, DER_FIELD + 7, number);
     p = put(p, a->subkey);
     memcpy(p + a->subkey.len - a->key_len, key, a->key_len);
-    p = put(p, (piece){(const uint8_t *)text, 15});
-    p = der_wrap(p, 0x18, 15);
-    p = der_wrap(p, 0xa5, 17);
-    p = put_number(p, 0xa4, (uint32_t)(at % 1000000));
+    p = put(p, (piece){(const uint8_t *)text, TIME_LENGTH});
+    p = der_wrap(p, DER_TIME, TIME_LENGTH);
+    p = der_wrap(p, DER_FIELD + 5, TIME_LENGTH + 2);
+    p = put_number(p, DER_FIELD + 4, (uint32_t)(at % MICROS_IN_SECOND));
     p = put(p, a->who);
-    p = der_wrap(p, 0x30, (size_t)(end - p));
-    return der_wrap(p, 0x62, (size_t)(end - p));
+    p = der_wrap(p, DER_SEQUENCE, (size_t)(end - p));
+    return der_wrap(p, DER_AUTHENTICATOR, (size_t)(end - p));
 }
 
 static uint8_t *put_request(uint8_t *p, const struct pattern *a, size_t len) {
     uint8_t *end = p + len;
-    p = der_wrap(p, 0x04, len);
-    p = der_wrap(p, 0xa2, (size_t)(end - p));
+    p = der_wrap(p, DER_OCTETS, len);
+    p = der_wrap(p, DER_FIELD + 2, (size_t)(end - p));
     p = put(p, a->etype);
-    p = der_wrap(p, 0x30, (size_t)(end - p));
-    p = der_wrap(p, 0xa4, (size_t)(end - p));
+    p = der_wrap(p, DER_SEQUENCE, (size_t)(end - p));
+    p = der_wrap(p, DER_FIELD + 4, (size_t)(end - p));
     p = put(p, a->request);
-    p = der_wrap(p, 0x30, (size_t)(end - p));
-    return der_wrap(p, 0x6e, (size_t)(end - p));
+    p = der_wrap(p, DER_SEQUENCE, (size_t)(end - p));
+    return der_wrap(p, DER_AP_REQ, (size_t)(end - p));
 }
 
 static struct pattern *learn(ticket *t, const krb5_data *req) {
     piece all = {(const uint8_t *)req->data, req->length}, rest, body, inner, cipher, etype;
-    if (der_take(&all, 0x6e, &rest) || all.len || der_take(&rest, 0x30, &body) || rest.len) return NULL;
+    if (der_take(&all, DER_AP_REQ, &rest) || all.len || der_take(&rest, DER_SEQUENCE, &body) || rest.len) return NULL;
     piece request = body;
-    for (uint8_t tag = 0xa0; tag <= 0xa3; tag++) if (der_take(&body, tag, &inner)) return NULL;
+    for (uint8_t tag = DER_FIELD; tag <= DER_FIELD + 3; tag++) if (der_take(&body, tag, &inner)) return NULL;
     request.len -= body.len;
-    if (der_take(&body, 0xa4, &rest) || body.len || der_take(&rest, 0x30, &inner) || rest.len) return NULL;
+    if (der_take(&body, DER_FIELD + 4, &rest) || body.len || der_take(&rest, DER_SEQUENCE, &inner) || rest.len) return NULL;
     etype = inner;
-    if (der_take(&inner, 0xa0, &body)) return NULL;
+    if (der_take(&inner, DER_FIELD, &body)) return NULL;
     etype.len -= inner.len;
-    if (der_take(&inner, 0xa2, &rest) || inner.len || der_take(&rest, 0x04, &cipher) || rest.len) return NULL;
+    if (der_take(&inner, DER_FIELD + 2, &rest) || inner.len || der_take(&rest, DER_OCTETS, &cipher) || rest.len) return NULL;
 
     struct pattern *a = calloc(1, sizeof *a + req->length + cipher.len);
     uint8_t *again = malloc(req->length + cipher.len + TOKEN_SPREAD);
@@ -650,38 +667,38 @@ static struct pattern *learn(ticket *t, const krb5_data *req) {
     if (krb5_k_create_key(t->ctx, &t->creds->keyblock, &a->key) ||
         krb5_k_decrypt(t->ctx, a->key, KRB5_KEYUSAGE_AP_REQ_AUTH, NULL, &sealed, &plain)) goto done;
     piece text = {(const uint8_t *)plain.data, plain.length};
-    if (der_take(&text, 0x62, &rest) || der_take(&rest, 0x30, &body) || rest.len) goto done;
+    if (der_take(&text, DER_AUTHENTICATOR, &rest) || der_take(&rest, DER_SEQUENCE, &body) || rest.len) goto done;
     size_t plain_len = (size_t)(text.at - (const uint8_t *)plain.data);
     a->who = body;
-    for (uint8_t tag = 0xa0; tag <= 0xa3; tag++) if (der_take(&body, tag, &inner)) goto done;
+    for (uint8_t tag = DER_FIELD; tag <= DER_FIELD + 3; tag++) if (der_take(&body, tag, &inner)) goto done;
     a->who.len -= body.len;
     piece usec, sec, number, key;
-    if (der_take(&body, 0xa4, &rest) || der_take(&rest, 0x02, &usec) ||
-        der_take(&body, 0xa5, &rest) || der_take(&rest, 0x18, &sec) || sec.len != 15) goto done;
+    if (der_take(&body, DER_FIELD + 4, &rest) || der_take(&rest, DER_INTEGER, &usec) ||
+        der_take(&body, DER_FIELD + 5, &rest) || der_take(&rest, DER_TIME, &sec) || sec.len != TIME_LENGTH) goto done;
     a->subkey = body;
-    if (der_take(&body, 0xa6, &rest) || der_take(&rest, 0x30, &inner) || rest.len) goto done;
+    if (der_take(&body, DER_FIELD + 6, &rest) || der_take(&rest, DER_SEQUENCE, &inner) || rest.len) goto done;
     a->subkey.len -= body.len;
     piece same = inner;
-    if (der_take(&inner, 0xa0, &rest) || der_take(&inner, 0xa1, &rest) || inner.len ||
-        der_take(&rest, 0x04, &key) || rest.len) goto done;
+    if (der_take(&inner, DER_FIELD, &rest) || der_take(&inner, DER_FIELD + 1, &rest) || inner.len ||
+        der_take(&rest, DER_OCTETS, &key) || rest.len) goto done;
     /* A new subkey is made for the encryption type of the ticket's key. */
     if (same.len < etype.len || memcmp(same.at, etype.at, etype.len)) goto done;
     size_t key_bytes, key_len;
     if (krb5_c_keylengths(t->ctx, t->creds->keyblock.enctype, &key_bytes, &key_len) ||
         key.len != key_len) goto done;
     a->key_len = key_len;
-    if (der_take(&body, 0xa7, &rest) || body.len || der_take(&rest, 0x02, &number)) goto done;
+    if (der_take(&body, DER_FIELD + 7, &rest) || body.len || der_take(&rest, DER_INTEGER, &number)) goto done;
 
     struct tm utc = {0};
-    char when[16] = {0};
-    memcpy(when, sec.at, 15);
-    const char *read = strptime(when, "%Y%m%d%H%M%SZ", &utc);
+    char when[TIME_LENGTH + 1] = {0};
+    memcpy(when, sec.at, TIME_LENGTH);
+    const char *read = strptime(when, TIME_FORMAT, &utc);
     if (!read || *read || usec.len > 4 || number.len > 5) goto done;
     int64_t at = 0;
     uint64_t value = 0;
     for (size_t i = 0; i < usec.len; i++) at = at << 8 | usec.at[i];
     for (size_t i = 0; i < number.len; i++) value = value << 8 | number.at[i];
-    at += (int64_t)timegm(&utc) * 1000000;
+    at += (int64_t)timegm(&utc) * MICROS_IN_SECOND;
     uint8_t *end = again + req->length + cipher.len + TOKEN_SPREAD;
     uint8_t *p = value < 0x80000000 ? put_authenticator(end, a, at, key.at, (uint32_t)value) : NULL;
     if (!p || (size_t)(end - p) != plain_len || memcmp(p, plain.data, plain_len)) goto done;
@@ -701,9 +718,9 @@ done:
 static uint8_t *repeat(ticket *t, int64_t at, uint8_t *start, uint8_t *end) {
     const struct pattern *a = t->pattern;
     krb5_enctype etype = t->creds->keyblock.enctype;
-    uint8_t random[64 + 4], keys[64], plain[2048], *req = NULL;
+    uint8_t random[MOST_KEY + 4], keys[MOST_KEY], plain[2048], *req = NULL;
     size_t key_bytes, key_len, len;
-    if (krb5_c_keylengths(t->ctx, etype, &key_bytes, &key_len) || key_bytes > 64 || key_len > 64 ||
+    if (krb5_c_keylengths(t->ctx, etype, &key_bytes, &key_len) || key_bytes > MOST_KEY || key_len > MOST_KEY ||
         a->who.len + a->subkey.len + TOKEN_SPREAD > sizeof plain) return NULL;
     krb5_data octets = {.length = (unsigned)key_bytes + 4, .data = (char *)random};
     krb5_keyblock sub = {.enctype = etype, .length = (unsigned)key_len, .contents = keys};
@@ -734,7 +751,7 @@ static int64_t clock_usec(krb5_context ctx) {
     krb5_timestamp sec;
     krb5_int32 usec;
     if (krb5_us_timeofday(ctx, &sec, &usec)) return -1;
-    return (int64_t)(uint32_t)sec * 1000000 + usec;
+    return (int64_t)(uint32_t)sec * MICROS_IN_SECOND + usec;
 }
 
 static int ap_req(ticket *t, krb5_data *req) {
@@ -745,7 +762,7 @@ static int ap_req(ticket *t, krb5_data *req) {
     krb5_auth_context auth = NULL;
     int rc = krb5_auth_con_init(t->ctx, &auth);
     if (!rc) rc = krb5_auth_con_setflags(t->ctx, auth, KRB5_AUTH_CONTEXT_DO_SEQUENCE);
-    if (!rc) rc = krb5_auth_con_set_req_cksumtype(t->ctx, auth, 0x8003);
+    if (!rc) rc = krb5_auth_con_set_req_cksumtype(t->ctx, auth, GSS_CHECKSUM);
     if (!rc) rc = krb5_mk_req_extended(t->ctx, &auth, AP_OPTS_USE_SUBKEY, &checksum, t->creds, req);
     if (auth) krb5_auth_con_free(t->ctx, auth);
     return rc;
@@ -755,14 +772,14 @@ size_t proxy_krb_room(uint64_t handle) { return ((ticket *)(uintptr_t)handle)->r
 
 static uint8_t *put_framing(uint8_t *p, const uint8_t *end) {
     memcpy(p -= sizeof ap_req_start - 1, ap_req_start, sizeof ap_req_start - 1);
-    p = der_wrap(p, 0x60, (size_t)(end - p));
-    p = der_wrap(p, 0x04, (size_t)(end - p));
-    p = der_wrap(p, 0xa2, (size_t)(end - p));
+    p = der_wrap(p, DER_APPLICATION, (size_t)(end - p));
+    p = der_wrap(p, DER_OCTETS, (size_t)(end - p));
+    p = der_wrap(p, DER_FIELD + 2, (size_t)(end - p));
     memcpy(p -= (sizeof mechs - 1), mechs, (sizeof mechs - 1));
-    p = der_wrap(p, 0x30, (size_t)(end - p));
-    p = der_wrap(p, 0xa0, (size_t)(end - p));
+    p = der_wrap(p, DER_SEQUENCE, (size_t)(end - p));
+    p = der_wrap(p, DER_FIELD, (size_t)(end - p));
     memcpy(p -= sizeof spnego_oid - 1, spnego_oid, sizeof spnego_oid - 1);
-    return der_wrap(p, 0x60, (size_t)(end - p));
+    return der_wrap(p, DER_APPLICATION, (size_t)(end - p));
 }
 
 int64_t proxy_krb_token(uint64_t handle, int64_t first, int64_t *last,
@@ -775,7 +792,7 @@ int64_t proxy_krb_token(uint64_t handle, int64_t first, int64_t *last,
     if (t->pattern && (p = repeat(t, first, out, end))) {
         *last = first;
     } else {
-        if (krb5_set_real_time(t->ctx, (krb5_timestamp)(first / 1000000), (krb5_int32)(first % 1000000)) ||
+        if (krb5_set_real_time(t->ctx, (krb5_timestamp)(first / MICROS_IN_SECOND), (krb5_int32)(first % MICROS_IN_SECOND)) ||
             ap_req(t, &req)) goto done;
         *last = clock_usec(t->ctx);
         if (*last < first || (size_t)req.length + TOKEN_WRAP > out_cap) goto done;

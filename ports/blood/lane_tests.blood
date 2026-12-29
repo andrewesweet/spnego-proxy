@@ -349,7 +349,7 @@ test "a TLS message without data leaves the idle clock alone" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         std.sys.Clock.Test.advance(std.time.Duration { ns: 200 * MS.to_i64() })
-// OpenSSL has no other message of its own after a TLS 1.2 handshake; a TLS 1.3 ticket or key update comes the same way.
+        // OpenSSL has no other message of its own after a TLS 1.2 handshake; a TLS 1.3 ticket or key update comes the same way.
         assert TestC.renegotiate(r.peer.tls) == 1 && TestC.handshake(r.peer.tls) == 1
         assert relay(mut r.inner, mut r.outer, READ_SIZE) > 0
         assert r.woken() > 0
@@ -662,7 +662,7 @@ test "one transfer through a pipe fills the bound and never passes it" {
         for (bound, waiting) in [(MOST_HELD, 0u64), (MOST_HELD, 1u64), (MOST_HELD, 200_000u64), (MOST_TUNNELLED, 0u64), (MOST_TUNNELLED, 200_000u64)] {
             let (far, near) = socket_pair()
             let grown = IntOption { value: 4 * 1024 * 1024 }
-// SO_SNDBUF: the peer has more on its way than the bound.
+            // SO_SNDBUF: the peer has more on its way than the bound.
             let _ = Sockets.set_int(far, SOL_SOCKET, 7, grown, 4)
             let source = wire_on(far)
             source.tx.resize(2 * 1024 * 1024, 'x')
@@ -1036,7 +1036,7 @@ test "the first bytes to a server carry the last ACK of the handshake" {
             let _ = try std.sys.Net.set_nonblocking(listener, true)
             let door = wire_on(std.os.into_raw(move listener))
             let to = std.sys.SocketAddr.parse_ip(at, port.ok() ?? 0)?
-// On loopback the handshake is over when connect returns; the kernel holds the ACK back for 40 ms at least.
+            // On loopback the handshake is over when connect returns; the kernel holds the ACK back for 40 ms at least.
             let held = false
             for _ in 0..20 {
                 let fd = match move connect_quietly(to)? { .InProgress { fd } | .Connected { fd } => std.os.into_raw(move fd) }
@@ -1663,7 +1663,7 @@ test "a full house stops listening until the first place in the queue is free" {
         r.hub.listener = door
         r.l.watch_listener(r.hub, true)
         r.hub.config.max_conns = 1
-        r.hub.extra.store(64, .SeqCst)
+        r.hub.extra.store(QUEUE_PLACES, .SeqCst)
         r.l.accept(r.hub, 0)
         assert !r.l.accepting && r.woken() == 0
         r.hub.free_extra()

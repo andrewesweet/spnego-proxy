@@ -127,12 +127,15 @@ fn Secure.set_name(s: Secure, ssl: u64) -> bool needs { OpenSsl } {
     }
 }
 
-/// OpenSSL reports received fatal alerts as SSL_AD_REASON_OFFSET + alert.
+const SSL_AD_REASON_OFFSET: u64 = 1000
+const SSL_R_UNEXPECTED_EOF_WHILE_READING: u64 = 294
+const LAST_ALERT: u64 = 255
+
 fn tls_failure(handshake: bool) -> Reply needs { OpenSsl } {
     let reason = OpenSsl.peek_error() & 0x7fffff
-    if reason >= 1000 && reason <= 1255 { return .TlsAlert }
-    // SSL_R_UNEXPECTED_EOF_WHILE_READING or a bare socket error.
-    if !handshake && (reason == 294 || reason == 0) { return .ConnectionTerminated }
+    if reason >= SSL_AD_REASON_OFFSET && reason <= SSL_AD_REASON_OFFSET + LAST_ALERT { return .TlsAlert }
+    // Without a reason it is a bare socket error.
+    if !handshake && (reason == SSL_R_UNEXPECTED_EOF_WHILE_READING || reason == 0) { return .ConnectionTerminated }
     .TlsProtocol
 }
 

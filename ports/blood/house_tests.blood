@@ -45,7 +45,7 @@ enum HouseMove {
 @derive(Copy, Eq)
 enum Wakes {
     FirstFree
-    AnyFull
+    CountsBeforeItLooks
     Never
 }
 
@@ -62,7 +62,7 @@ fn go(m: HouseModel, s: House, i: u64) -> Option<House> {
         .Idle => {
             if !d.listening || s.queue == 0 { return .None }
             d.at = if s.active >= m.places { .Full } else { .Counted }
-            if d.at == .Counted || m.wakes == .AnyFull { next.active += 1 }
+            if d.at == .Counted || m.wakes == .CountsBeforeItLooks { next.active += 1 }
         },
         .Counted => {
             next.misused = s.misused || s.closed > 0
@@ -76,12 +76,12 @@ fn go(m: HouseModel, s: House, i: u64) -> Option<House> {
         .Full => {
             d.at = .Idle
             d.listening = s.active < m.places
-            if m.wakes == .AnyFull { d.at = .Leaving }
+            if m.wakes == .CountsBeforeItLooks { d.at = .Leaving }
         },
         .Leaving => {
             let wakes = match m.wakes {
                 .FirstFree => s.active == m.places,
-                .AnyFull => s.active >= m.places,
+                .CountsBeforeItLooks => s.active >= m.places,
                 .Never => false,
             }
             d.at = if wakes { .Waking(0) } else { .Idle }
@@ -181,7 +181,7 @@ test "a free place is always noticed and the listener closes once" {
 }
 
 test "the model notices a wake-up too many and one too few" {
-    for m in [HouseModel { places: 1, wakes: .AnyFull }, HouseModel { places: 1, wakes: .Never }] {
+    for m in [HouseModel { places: 1, wakes: .CountsBeforeItLooks }, HouseModel { places: 1, wakes: .Never }] {
         let found = verify.spec<HouseModel, House, HouseMove>(m).try_explore(.{ name: "broken-house" })
         assert found.verdict is verify.Proof.Violated
     }
