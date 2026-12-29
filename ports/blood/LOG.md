@@ -1081,3 +1081,17 @@ those bytes were lost at the limit, and the trace could not see it. Three scenar
 24 runs each: 50 of 72 rejected with the step, 0 of 72 without it. The program in the
 race of the combination had the step. It saved failed calls and no time that we
 could measure.
+
+### A failure of the build without optimisation
+
+`lab conform` tests the `dev` build and ends with exit code 0 if only a P1 rule
+fails. So our script counts the failed rules. With one worker it found
+`rule-promise-tunnel-16-busy` of FEAT-RULE-41: 600 busy tunnels, a share of one CPU,
+and a new CONNECT that gets no answer within 5 s. Alone under the lock:
+
+| Build | End of round three | Now |
+| --- | --- | --- |
+| `dev`, without optimisation | 5 of 6 fail | 5 of 6 fail |
+| `release`, which users get | 0 of 5 fail | 0 of 5 fail |
+
+So it is not from this round, and it is open for the `dev` build.
