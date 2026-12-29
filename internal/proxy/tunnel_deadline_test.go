@@ -105,7 +105,7 @@ type cutConn struct {
 }
 
 func (c cutConn) SetReadDeadline(at time.Time) error {
-	c.clock.stopped.Store(true)
+	c.clock.reads.flag.Store(true)
 	if err := c.Conn.SetReadDeadline(time.Now()); err != nil {
 		return err
 	}

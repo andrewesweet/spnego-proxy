@@ -79,7 +79,7 @@ func (u *upload) failed() {
 func (u *upload) goOn() bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.besideAnswer = !u.server.aborted.Load()
+	u.besideAnswer = !u.server.reads.stopped()
 	return u.besideAnswer
 }
 
@@ -91,7 +91,7 @@ func (u *upload) wait() {
 		if n > 0 {
 			u.surplus = true
 		}
-		if u.server.aborted.Load() {
+		if u.server.reads.stopped() {
 			return
 		}
 		limit := time.Now()
@@ -192,7 +192,7 @@ func (u *upload) settle(resp *http.Response, readErr error) error {
 		(!u.expect || u.server.bodyBegun.Load()) && u.goOn() {
 		return nil
 	}
-	failed := !early || u.server.aborted.Load()
+	failed := !early || u.server.reads.stopped()
 	err := u.stop()
 	if resp != nil {
 		if err != nil && !delimitedByClose(resp) {

@@ -46,7 +46,7 @@ var errTunnelIdle = errors.New("tunnel idle timeout")
 type tunnelClock struct {
 	probe   *time.Timer
 	watches atomic.Int32
-	stopped atomic.Bool
+	reads   readStop
 	timeout time.Duration
 	origin  time.Time
 	last    atomic.Int64
@@ -148,15 +148,11 @@ func (h *tunnelHalf) idleCopy(clock *tunnelClock) (int64, error) {
 	buf := *bufp
 	var total int64
 	for {
-		if clock.stopped.Load() {
-			return total, net.ErrClosed
-		}
 		remaining := clock.remaining()
 		if remaining <= 0 {
 			return total, errTunnelIdle
 		}
-		_ = srcConn.SetReadDeadline(time.Now().Add(remaining))
-		if clock.stopped.Load() {
+		if !clock.reads.arm(srcConn, time.Now().Add(remaining)) {
 			return total, net.ErrClosed
 		}
 		n, readErr := src.Read(buf)
@@ -374,7 +370,7 @@ func (t *tunnel) forward(i int, done chan<- halfResult) {
 	}
 	err := h.copy(t.clock)
 	// A TLS alert can block behind a full send buffer.
-	if tc, ok := h.dst.(*upstreamTLSConn); ok && !t.tls12() && err == nil && !t.clock.stopped.Load() {
+	if tc, ok := h.dst.(*upstreamTLSConn); ok && !t.tls12() && err == nil && !t.clock.reads.stopped() {
 		if socketAborted(h.src, !t.clientEndSent.Load()) {
 			err = syscall.ECONNRESET
 		} else {
@@ -421,9 +417,8 @@ func (t *tunnel) ended(r halfResult) {
 		}
 		t.reason = "completed"
 		t.cutAt = time.Now()
-		t.clock.stopped.Store(true)
 		client := transportOf(h.dst)
-		_ = client.SetReadDeadline(t.cutAt)
+		t.clock.reads.stop(t.cutAt, client)
 		t.replyTLS12()
 		_ = closeWrite(client)
 		return
@@ -503,20 +498,18 @@ func (t *tunnel) cut(reason string) {
 		return
 	}
 	t.reason = reason
-	t.clock.stopped.Store(true)
 	t.cutAt = time.Now()
+	t.clock.reads.stop(t.cutAt, transportOf(t.halves[0].src), transportOf(t.halves[1].src))
 	for i := range t.halves {
 		if reason == abortReason(i) {
 			t.reset(i)
 			continue
 		}
-		c := transportOf(t.halves[i].src)
-		_ = c.SetReadDeadline(t.cutAt)
 		until := t.cutAt
 		if reason == abortReason(1-i) {
 			until = until.Add(lingerTimeout)
 		}
-		_ = c.SetWriteDeadline(until)
+		_ = transportOf(t.halves[i].src).SetWriteDeadline(until)
 	}
 }
 
