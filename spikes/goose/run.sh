@@ -4,7 +4,7 @@
 # It takes no lock itself. GOOSE names another compiler, WORK another folder.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-goose=${GOOSE:-$HOME/.local/share/goose-toolchain/v2026.7/bin/goose}
+goose=${GOOSE:-$HOME/.local/share/goose-toolchain/939062aa/bin/goose}
 work=${WORK:-$(mktemp -d)}
 bin=$work/bin
 export GOOSE_HOME=$work/goose-home

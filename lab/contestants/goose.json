@@ -1,0 +1,164 @@
+{
+  "name": "goose",
+  "dir": "ports/goose",
+  "build": {
+    "release": "\"$HOME/.local/share/goose-toolchain/939062aa/bin/goose\" build --cc /usr/bin/clang-20 --stack-reserve 16M -o \"$OUT\" src/main.goose",
+    "dev": "\"$HOME/.local/share/goose-toolchain/939062aa/bin/goose\" build --debug --cc /usr/bin/clang-20 --stack-reserve 16M -o \"$OUT\" src/main.goose"
+  },
+  "env": {
+    "SPNEGO_PROXY_LOOPS": "$WORKERS"
+  },
+  "edit_file": "src/main.goose",
+  "edit_from": "patterns.append(env_or(\"NO_PROXY\"))",
+  "edit_to": "patterns.append(env_or(\"no_proxy\"))",
+  "check": [
+    {
+      "name": "format",
+      "run": "./test.sh format"
+    },
+    {
+      "name": "lint",
+      "run": "./test.sh lint"
+    },
+    {
+      "name": "test",
+      "run": "./test.sh unit"
+    },
+    {
+      "name": "adoption",
+      "run": "./test.sh live adoption adoption-in-drain adoption-of-login"
+    },
+    {
+      "name": "wire",
+      "run": "./test.sh live hints addresses date secrets"
+    }
+  ],
+  "native": {
+    "STD-N1": {
+      "run": "./test.sh live early-data",
+      "expect": [
+        "ok live early-data"
+      ]
+    },
+    "FEAT-AUTH-2.native": {
+      "run": "./test.sh unit kerberos_test && ./test.sh live refusal",
+      "expect": [
+        "ok refusal: generic",
+        "ok refusal: credential",
+        "ok refusal: negotiation that may pass",
+        "ok refusal: negotiation with a wrong name",
+        "ok refusal: breaker open",
+        "ok live refusal"
+      ]
+    },
+    "FEAT-AUTH-3.native": {
+      "run": "./test.sh unit kerberos_test",
+      "expect": [
+        "ok spn forms"
+      ]
+    },
+    "FEAT-AUTH-5": {
+      "run": "./test.sh live terminal",
+      "expect": [
+        "ok live terminal"
+      ]
+    },
+    "FEAT-AUTH-7.native": {
+      "run": "./test.sh live rejection",
+      "expect": [
+        "ok live rejection"
+      ]
+    },
+    "FEAT-AUTH-9": {
+      "run": "./test.sh unit kerberos_test",
+      "expect": [
+        "ok close: twice"
+      ]
+    },
+    "FEAT-BREAKER-3.native": {
+      "run": "./test.sh live burst",
+      "expect": [
+        "ok live burst"
+      ]
+    },
+    "FEAT-BREAKER-4.native": {
+      "run": "./test.sh live close",
+      "expect": [
+        "ok live close"
+      ]
+    },
+    "FEAT-NOPROXY-1.native": {
+      "run": "./test.sh unit rules_test",
+      "expect": [
+        "ok noproxy table",
+        "ok noproxy random"
+      ]
+    },
+    "FEAT-TUNNEL-1.native": {
+      "run": "./test.sh live idle",
+      "expect": [
+        "ok live idle"
+      ]
+    },
+    "FEAT-TUNNEL-2.native": {
+      "run": "./test.sh live half-close",
+      "expect": [
+        "ok live half-close"
+      ]
+    },
+    "FEAT-TUNNEL-3": {
+      "run": "./test.sh live calls",
+      "expect": [
+        "ok live calls"
+      ]
+    },
+    "FEAT-KEEPALIVE-6.native": {
+      "run": "./test.sh unit rules_test",
+      "expect": [
+        "ok same host table",
+        "ok same host random"
+      ]
+    },
+    "FEAT-ALLOWLIST-1.native": {
+      "run": "./test.sh unit rules_test",
+      "expect": [
+        "ok allowed-ips table",
+        "ok allowed-ips random"
+      ]
+    },
+    "FEAT-TLS-3.native": {
+      "run": "./test.sh live record control last-word",
+      "expect": [
+        "ok live record",
+        "ok live control",
+        "ok live last-word"
+      ]
+    },
+    "FEAT-ERRORS-4": {
+      "run": "./test.sh unit kerberos_test && ./test.sh live refusal",
+      "expect": [
+        "ok refusal: generic",
+        "ok live refusal"
+      ]
+    },
+    "FEAT-RULE-49": {
+      "run": "./test.sh live discovery",
+      "expect": [
+        "ok live discovery"
+      ]
+    },
+    "FEAT-RULE-68": {
+      "run": "./test.sh unit kerberos_test",
+      "expect": [
+        "ok authenticators",
+        "ok refusal: breaker open"
+      ]
+    },
+    "FEAT-RULE-69": {
+      "run": "./test.sh live grant",
+      "expect": [
+        "ok live grant"
+      ]
+    }
+  }
+}
