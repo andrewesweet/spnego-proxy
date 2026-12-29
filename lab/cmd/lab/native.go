@@ -21,8 +21,6 @@ func init() {
 	register("native", runNative)
 }
 
-// runNative runs a contestant's own tests for the rules that cannot be seen on
-// the wire. It exits 3 when a P0 rule has no check, and 1 when one fails.
 func runNative(args []string) int {
 	fs := flag.NewFlagSet("native", flag.ContinueOnError)
 	name := fs.String("c", "", "contestant name from lab/contestants/<name>.json")
@@ -155,7 +153,7 @@ func tail(s string, n int) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
 	lines = lines[max(0, len(lines)-n):]
 	for i, l := range lines {
-		if len(l) > 300 { // some test logs dump whole tickets
+		if len(l) > 300 {
 			lines[i] = l[:300] + "..."
 		}
 	}

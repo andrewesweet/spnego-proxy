@@ -8,28 +8,25 @@ import (
 	"syscall"
 )
 
-// sock is what the kernel says about one TCP socket.
 type sock struct {
 	found    bool
-	counters bool // the byte and queue counts are usable
+	counters bool
 	state    int
-	tx, rx   int64 // bytes not yet acknowledged, bytes not yet read
-	owned    bool  // a process holds it
+	tx, rx   int64
+	owned    bool
 
-	received int64 // payload that has arrived
-	written  int64 // payload that the process has written
+	received int64
+	written  int64
 }
 
-// gone reports whether the process has closed the socket. One that it has not
-// accepted yet has no owner either, but it is still open.
+// An unaccepted queued socket has no owner in the kernel but is still open.
 func (s sock) gone() bool {
 	const established, synReceived, closeWait = 1, 3, 8
 	open := s.found && (s.state == established || s.state == synReceived || s.state == closeWait)
 	return !s.owned && !open
 }
 
-// diag asks the kernel about single sockets by netlink (sock_diag(7)). To read
-// /proc/net/tcp instead walks the whole table and takes milliseconds.
+// diag asks the kernel about one socket by netlink (sock_diag(7)); /proc/net/tcp walks the whole table.
 type diag struct {
 	mu  sync.Mutex
 	fd  int
@@ -49,10 +46,9 @@ var kernel = sync.OnceValues(func() (*diag, error) {
 	return &diag{fd: fd}, nil
 })
 
-// ask returns the state of the IPv4 socket that has these two addresses.
 func (d *diag) ask(local, remote *net.TCPAddr) (sock, error) {
 	const (
-		byFamily = 20 // SOCK_DIAG_BY_FAMILY
+		byFamily = 20
 		length   = 16 + 56
 	)
 	a, b := local.IP.To4(), remote.IP.To4()
@@ -69,12 +65,12 @@ func (d *diag) ask(local, remote *net.TCPAddr) (sock, error) {
 	ne.PutUint16(req[6:], syscall.NLM_F_REQUEST)
 	ne.PutUint32(req[8:], d.seq)
 	req[16], req[17], req[18] = syscall.AF_INET, syscall.IPPROTO_TCP, 1<<(info-1)
-	ne.PutUint32(req[20:], 0xffffffff) // all states
+	ne.PutUint32(req[20:], 0xffffffff)
 	binary.BigEndian.PutUint16(req[24:], uint16(local.Port))
 	binary.BigEndian.PutUint16(req[26:], uint16(remote.Port))
 	copy(req[28:], a)
 	copy(req[44:], b)
-	ne.PutUint32(req[64:], 0xffffffff) // any cookie
+	ne.PutUint32(req[64:], 0xffffffff)
 	ne.PutUint32(req[68:], 0xffffffff)
 	if err := syscall.Sendto(d.fd, req, 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}); err != nil {
 		return sock{}, err
@@ -98,9 +94,8 @@ func (d *diag) ask(local, remote *net.TCPAddr) (sock, error) {
 	}
 }
 
-const info = 2 // INET_DIAG_INFO
+const info = 2
 
-// decodeDiag reads inet_diag_msg and its attributes, after the netlink header.
 func decodeDiag(m []byte) (sock, error) {
 	ne := binary.NativeEndian
 	if len(m) < 72 {
@@ -117,20 +112,20 @@ func decodeDiag(m []byte) (sock, error) {
 			break
 		}
 		if t := at[4:size]; kind == info && len(t) > 0 {
-			// Linux fills idiag_state and the queues before tcp_get_info.
-			// tcp_disconnect clears the byte counters and advances write_seq
-			// without advancing snd_nxt. The resulting unsent bytes are fictitious.
+			// Linux fills idiag_state and the queues before tcp_get_info. tcp_disconnect
+			// clears the byte counters and advances write_seq but not snd_nxt, so the
+			// unsent bytes are fictitious.
 			const tcpClose = 7
 			if t[0] == tcpClose {
 				out.state = tcpClose
 				return out, nil
 			}
-			if len(t) < 216 { // need struct tcp_info of Linux 4.19
+			if len(t) < 216 { // struct tcp_info as of Linux 4.19
 				return out, nil
 			}
 			notSent, sent, again := ne.Uint32(t[144:]), ne.Uint64(t[200:]), ne.Uint64(t[208:])
-			// Even tcpi_state can precede the socket lock. A live socket
-			// queuing a first write still has the handshake segments.
+			// Linux can sample tcpi_state before locking the socket; a live socket
+			// with a queued first write still has the handshake segments.
 			if notSent > 0 && sent == 0 && ne.Uint32(t[136:]) == 0 && ne.Uint32(t[140:]) == 0 {
 				return out, nil
 			}
@@ -146,7 +141,6 @@ func decodeDiag(m []byte) (sock, error) {
 	return out, nil
 }
 
-// peer returns the state of the proxy's end of this connection.
 func (l *link) peer() (sock, error) {
 	d, err := kernel()
 	if err != nil {

@@ -12,8 +12,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// CaseResult is the verdict of one case (declarative or coded). Error says why
-// it is not PASS. Tries is the number of runs that it took, if more than one.
 type CaseResult struct {
 	ID        string `json:"id"`
 	Catalogue string `json:"catalogue"`
@@ -25,7 +23,6 @@ type CaseResult struct {
 	Tries     int    `json:"tries,omitempty"`
 }
 
-// CatalogueResult is one line of the contract report.
 type CatalogueResult struct {
 	ID       string       `json:"id"`
 	Gate     string       `json:"gate"`
@@ -36,7 +33,6 @@ type CatalogueResult struct {
 	Cases    []CaseResult `json:"cases,omitempty"`
 }
 
-// RunReport is the full result of one conform invocation.
 type RunReport struct {
 	Contestant string            `json:"contestant,omitempty"`
 	Binary     string            `json:"binary,omitempty"`
@@ -45,7 +41,6 @@ type RunReport struct {
 	Totals     Totals            `json:"totals"`
 }
 
-// RunOptions configures RunConform.
 type RunOptions struct {
 	Contestant string
 	Binary     string
@@ -55,17 +50,15 @@ type RunOptions struct {
 	Profile    string
 }
 
-// CaseContext is handed to coded cases.
 type CaseContext struct {
 	answers    *answers
-	executable string // The binary behind a referee wrapper, for process checks.
+	executable string
 	Bin        string
 	KDC        *env.KDC
 	BaseEnv    map[string]string
-	cpuQuota   int // in percent of one CPU, for the proxies that startProxy starts; 0 for no limit
+	cpuQuota   int
 }
 
-// CodedCase describes one coded black-box case.
 type CodedCase struct {
 	ID        string
 	Catalogue string
@@ -74,7 +67,6 @@ type CodedCase struct {
 	Run       func(ctx context.Context, cc *CaseContext) error
 }
 
-// CodedCases is populated by coded_*.go init() functions.
 var CodedCases []CodedCase
 
 func registerCoded(c CodedCase) {
@@ -91,8 +83,6 @@ func (c CodedCase) wire() wireCase {
 	return wireCase{c.ID, c.Catalogue, "coded", c.Parallel, c.run}
 }
 
-// wireCases gives conform and the referee the same cases and the same way
-// to run them. Keep their order for the conform report.
 func wireCases(dir string) ([]wireCase, error) {
 	files, err := LoadCaseFiles(filepath.Join(dir, "cases"))
 	if err != nil {
@@ -111,8 +101,6 @@ func wireCases(dir string) ([]wireCase, error) {
 	return all, nil
 }
 
-// RunConform loads the catalogue and cases, runs everything selected, and
-// returns the per-catalogue verdicts and totals.
 func RunConform(ctx context.Context, opts RunOptions) (*RunReport, error) {
 	defer cleanupTLSFallbackDirs()
 	cat, err := LoadCatalogue()
@@ -148,14 +136,11 @@ func RunConform(ctx context.Context, opts RunOptions) (*RunReport, error) {
 		return !selectedCatalogue[c.Catalogue] && !selectedCase[c.ID]
 	})
 	if len(opts.IDs) > 0 {
-		// Allow filtering by case id as well: if an id names a case but not
-		// a catalogue entry, include its catalogue entry in the report.
 		for _, sp := range specs {
 			selectedCatalogue[sp.Catalogue] = true
 		}
 	}
 
-	// Shared KDC for declarative cases and coded cases that use cc.KDC.
 	sharedKDC, err := env.StartKDC(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("start KDC: %w", err)
@@ -182,7 +167,6 @@ func RunConform(ctx context.Context, opts RunOptions) (*RunReport, error) {
 		}
 		results[i] = sp.Judge(ctx, &CaseContext{Bin: opts.Binary, KDC: sharedKDC, BaseEnv: opts.BaseEnv})
 	}
-	// Parallel-safe cases first.
 	for i, sp := range specs {
 		if !sp.Parallel {
 			continue
@@ -191,7 +175,6 @@ func RunConform(ctx context.Context, opts RunOptions) (*RunReport, error) {
 		go runOne(i, sp, true)
 	}
 	wg.Wait()
-	// Serial cases run one at a time so KDC log counts are stable.
 	for i, sp := range specs {
 		if sp.Parallel {
 			continue
@@ -200,7 +183,6 @@ func RunConform(ctx context.Context, opts RunOptions) (*RunReport, error) {
 		go runOne(i, sp, false)
 		wg.Wait()
 	}
-	// Group by catalogue entry.
 	byCat := map[string][]CaseResult{}
 	for _, r := range results {
 		byCat[r.Catalogue] = append(byCat[r.Catalogue], r)
@@ -208,7 +190,6 @@ func RunConform(ctx context.Context, opts RunOptions) (*RunReport, error) {
 	report := &RunReport{Contestant: opts.Contestant, Binary: opts.Binary}
 
 	selectedEntries := cat.SelectIDs(opts.IDs)
-	// Include catalogue entries reached through a case-id filter too.
 	if len(opts.IDs) > 0 {
 		seen := map[string]bool{}
 		for _, e := range selectedEntries {
@@ -284,8 +265,6 @@ func computeTotals(results []CatalogueResult) Totals {
 	return t
 }
 
-// ExitCode returns 3 when a P0 wire id has no case, 1 when an id of any
-// priority fails, 4 when one was not measured, and 0 otherwise.
 func (r *RunReport) ExitCode() int {
 	missingP0Wire := false
 	failed := false
@@ -312,7 +291,6 @@ func (r *RunReport) ExitCode() int {
 	return 0
 }
 
-// FormatReport prints one line per catalogue id plus totals.
 func FormatReport(r *RunReport) string {
 	var b strings.Builder
 	for _, res := range r.Results {

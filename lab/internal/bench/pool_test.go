@@ -46,7 +46,6 @@ func TestPoolReport(t *testing.T) {
 	}
 }
 
-// Two versions of a scenario show the proxy different things.
 func TestPoolRefusesAnotherVersion(t *testing.T) {
 	session := func(version int) string {
 		dir := t.TempDir()

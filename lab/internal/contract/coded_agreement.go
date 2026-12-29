@@ -39,8 +39,6 @@ func init() {
 	}
 }
 
-// The zero cases require a working tunnel but make no judgement about fields.
-// A field failure must not be reported as a failure of a timer too.
 func (a agreementCase) run(ctx context.Context, cc *CaseContext) error {
 	if a.id == "rule-agreement-empty" {
 		return errors.Join(a.exchange(ctx, cc, ""), a.exchange(ctx, cc, "ready\r\n"))

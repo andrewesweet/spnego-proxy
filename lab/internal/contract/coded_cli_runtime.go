@@ -27,7 +27,6 @@ func runCLISPN(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer up.Close()
-	// Inferred SPN from -proxy host when -spn is empty.
 	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-spn", "")
 	if err != nil {
 		return err
@@ -42,7 +41,6 @@ func runCLISPN(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("inferred SPN log missing HTTP/127.0.0.1:\n%s", tailLines(logs, 12))
 	}
 	_ = p.Stop()
-	// Explicit service@host form is normalised and authenticates.
 	p2, err := cc.startProxy(ctx, k, up.Addr, nil, "-spn", "HTTP@localhost")
 	if err != nil {
 		return err
@@ -209,7 +207,6 @@ func checkListenerObservation(obs listenerObservation, want int) error {
 	return errors.Join(failures...)
 }
 
-// Dial the fixture's port. Wildcards need a concrete loopback address.
 func listenerDialAddr(host, port string) string {
 	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
 		if ip.To4() != nil {
@@ -221,9 +218,6 @@ func listenerDialAddr(host, port string) string {
 	return net.JoinHostPort(host, port)
 }
 
-// listenerHostSafe refuses to start a listener that could be public on
-// the host network. Wildcard and non-loopback binds need the lab's private
-// network. A host name is resolved first so that it cannot hide such a bind.
 func listenerHostSafe(host string) error {
 	if os.Getenv("LAB_NET") == "private" {
 		return nil
@@ -332,7 +326,6 @@ func runCLINoProxyPrecedence(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer up.Close()
-	// Env only.
 	_, buf, stop, err := startProxyDirect(ctx, cc, k, up.Addr, map[string]string{"NO_PROXY": "example.com"})
 	if err != nil {
 		return err
@@ -342,7 +335,6 @@ func runCLINoProxyPrecedence(ctx context.Context, cc *CaseContext) error {
 	if !strings.Contains(logs, `"msg":"noproxy bypass configured"`) || !strings.Contains(logs, `"patterns":"example.com"`) || !strings.Contains(logs, `"source":"env"`) {
 		return fmt.Errorf("env noproxy log wrong:\n%s", tailLines(logs, 12))
 	}
-	// Flag wins over env.
 	_, buf2, stop2, err := startProxyDirect(ctx, cc, k, up.Addr, map[string]string{"NO_PROXY": "example.com"}, "-noproxy", "127.0.0.1")
 	if err != nil {
 		return err
@@ -397,7 +389,6 @@ func runCLIStartupFields(ctx context.Context, cc *CaseContext) error {
 	if !strings.HasPrefix(pseudo, "spnego-proxy-") || len(pseudo) != len("spnego-proxy-")+8 {
 		return fmt.Errorf("via_pseudonym format: got %q", pseudo)
 	}
-	// Bind failure exits 1 with failed to listen.
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return err
@@ -412,9 +403,6 @@ func runCLIStartupFields(ctx context.Context, cc *CaseContext) error {
 	if code != 1 || !strings.Contains(errText, "failed to listen") {
 		return fmt.Errorf("bind failure: want exit 1 with failed to listen, got exit %d stderr %q", code, errText)
 	}
-	// Ensure JSON field types are visible to the compiler.
-	var _ = json.Number("")
-	var _ = env.Limits{}
 	return nil
 }
 

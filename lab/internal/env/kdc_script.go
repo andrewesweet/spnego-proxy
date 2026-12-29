@@ -18,23 +18,12 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/krb"
 )
 
-// KDCProxyOptions selects the scripted behaviour of a relay placed in front of
-// a disposable KDC. Zero values forward every message unchanged.
 type KDCProxyOptions struct {
-	// DropProofAnswers lets the KDC process and log AS requests that carry a
-	// password proof, but withholds their replies from the client.
-	DropProofAnswers bool
-	// ResetProofAnswers closes TCP after the KDC processes a proof. UDP
-	// has no connection to reset, so the answer is simply withheld.
+	DropProofAnswers  bool
 	ResetProofAnswers bool
-	// DeclineRenewal answers a TGS request with the RENEW option by a KRB-ERROR
-	// KDC_ERR_POLICY (12) instead of forwarding it. It is not one of the errors
-	// that BREAKER-7 names for a TGT.
-	DeclineRenewal bool
+	DeclineRenewal    bool
 }
 
-// KDCProxy is a small TCP/UDP Kerberos relay with scripted behaviours and
-// counters. It speaks only enough ASN.1 to recognise the relevant fields.
 type KDCProxy struct {
 	target string
 	realm  string
@@ -51,7 +40,7 @@ type KDCProxy struct {
 	delay        atomic.Int64
 
 	mu              sync.Mutex
-	closed          bool // no connection is registered any more
+	closed          bool
 	asked           []kdcExchange
 	lastProof       time.Time
 	conns           map[net.Conn]struct{}
@@ -73,14 +62,10 @@ type KDCProxy struct {
 	wg        sync.WaitGroup
 }
 
-// Script starts a relay in front of k, rewrites k.Krb5Conf to point at it, and
-// returns the relay. Close it when done.
 func (k *KDC) Script(opts KDCProxyOptions) (*KDCProxy, error) {
 	return k.ScriptOn(0, opts)
 }
 
-// ScriptOn is Script on a port that a closed relay has left, so that a proxy
-// that knows the port meets a KDC again. With 0 the port is free.
 func (k *KDC) ScriptOn(port int, opts KDCProxyOptions) (*KDCProxy, error) {
 	if k == nil || k.port <= 0 {
 		return nil, errors.New("scripted KDC relay needs a started KDC")
@@ -96,14 +81,10 @@ func (k *KDC) ScriptOn(port int, opts KDCProxyOptions) (*KDCProxy, error) {
 	return p, nil
 }
 
-// HoldPort keeps a closed TCP port from everybody else, so that a connection to
-// it is refused. The port is bound, but nobody listens.
 func HoldPort(port int) (release func(), err error) {
 	return HoldLoopbackPort(port, 1)
 }
 
-// HoldLoopbackPort reserves the port for a refusal on a particular IPv4
-// loopback address, whose last octet is last.
 func HoldLoopbackPort(port int, last byte) (release func(), err error) {
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
@@ -159,8 +140,6 @@ func startKDCProxy(target, realm string, want int, opts KDCProxyOptions) (*KDCPr
 			if err != nil {
 				return
 			}
-			// Close sweeps the connections once. One that is accepted at that
-			// moment must not be registered after the sweep.
 			p.mu.Lock()
 			closed := p.closed
 			if !closed {
@@ -195,56 +174,42 @@ func startKDCProxy(target, realm string, want int, opts KDCProxyOptions) (*KDCPr
 	return p, nil
 }
 
-// Port is the loopback TCP and UDP port of the relay.
 func (p *KDCProxy) Port() int {
 	return p.tcp.Addr().(*net.TCPAddr).Port
 }
 
-// SetDropProofAnswers switches the behaviour of DropProofAnswers at runtime.
 func (p *KDCProxy) SetDropProofAnswers(on bool) { p.dropProof.Store(on) }
 
-// SetDelay holds each answer of the KDC back for this long.
 func (p *KDCProxy) SetDelay(d time.Duration) { p.delay.Store(int64(d)) }
 
-// ProofRequests is the number of AS requests carrying a proof seen so far.
 func (p *KDCProxy) ProofRequests() int { return int(p.proofReqs.Load()) }
 
-// LastProof is when the last AS request with a proof arrived.
 func (p *KDCProxy) LastProof() time.Time {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.lastProof
 }
 
-// RenewRequests is the number of TGS renewal requests seen so far.
 func (p *KDCProxy) RenewRequests() int { return int(p.renewReqs.Load()) }
 
-// RenewGranted is the number of distinct forwarded renewal requests answered
-// by a TGS_REP rather than a KRB_ERROR.
 func (p *KDCProxy) RenewGranted() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.renewGrantCnt
 }
 
-// DistinctASRequests is the number of different KRB_AS_REQ messages seen.
-// Identical copies count once.
 func (p *KDCProxy) DistinctASRequests() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.asDistinct
 }
 
-// DistinctProofRequests is the number of different AS requests carrying a
-// password proof seen. Identical copies count once.
 func (p *KDCProxy) DistinctProofRequests() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.proofDistinct
 }
 
-// ProofsOnlyHere excludes transport copies also seen by the other
-// relay. Compare the sets after the attempt has ended.
 func (p *KDCProxy) ProofsOnlyHere(other *KDCProxy) int {
 	other.mu.Lock()
 	shared := maps.Clone(other.proofSeen)
@@ -260,38 +225,30 @@ func (p *KDCProxy) ProofsOnlyHere(other *KDCProxy) int {
 	return n
 }
 
-// DistinctTGSRequests is the number of different KRB_TGS_REQ messages seen.
-// Identical copies count once.
 func (p *KDCProxy) DistinctTGSRequests() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.tgsDistinct
 }
 
-// ASGranted is the number of distinct AS requests answered by an AS_REP.
 func (p *KDCProxy) ASGranted() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.asGrantCount
 }
 
-// ServiceGranted is the number of distinct non-renewal TGS requests answered
-// by a TGS_REP.
 func (p *KDCProxy) ServiceGranted() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.serviceGrantCnt
 }
 
-// kdcExchange is one message to the KDC. It has no end while the KDC is silent.
 type kdcExchange struct {
 	start, end time.Time
 	as         bool
 	unknown    bool
 }
 
-// FirstAS reports the first AS request and the first release of error 6.
-// The second time is zero while the relay is withholding the answer.
 func (p *KDCProxy) FirstAS() (start, released time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -306,17 +263,12 @@ func (p *KDCProxy) FirstAS() (start, released time.Time) {
 	return
 }
 
-// Requests counts all messages sent on to the KDC, including copies.
 func (p *KDCProxy) Requests() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.asked)
 }
 
-// SlowestAnswer is the longest time that the KDC took for a message that was
-// not answered at the time since. A proxy may give up on a silent KDC after a
-// time that it chooses, so a missing login proves something only if the KDC was
-// quick.
 func (p *KDCProxy) SlowestAnswer(since time.Time) time.Duration {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -332,9 +284,6 @@ func (p *KDCProxy) SlowestAnswer(since time.Time) time.Duration {
 	return slowest
 }
 
-// ask passes a message to the KDC and measures the answer.
-// SetServiceError and SetProofError select the reply for the next phase of
-// a case. Zero restores forwarding to the disposable KDC.
 func (p *KDCProxy) SetServiceError(code int) { p.serviceError.Store(int32(code)) }
 func (p *KDCProxy) SetProofError(code int)   { p.proofError.Store(int32(code)) }
 
@@ -372,7 +321,6 @@ func (p *KDCProxy) ask(roundTrip func(target string, req []byte) ([]byte, error)
 	return reply, err
 }
 
-// Close stops the relay. It is idempotent.
 func (p *KDCProxy) Close() {
 	p.closeOnce.Do(func() {
 		close(p.done)
@@ -459,12 +407,12 @@ func (p *KDCProxy) noteReply(req, body []byte, renew bool) {
 	defer p.mu.Unlock()
 	key := string(req)
 	switch body[0] {
-	case 0x6b: // AS_REP
+	case 0x6b: // AS_REP.
 		if !p.asGranted[key] {
 			p.asGranted[key] = true
 			p.asGrantCount++
 		}
-	case 0x6d: // TGS_REP
+	case 0x6d: // TGS_REP.
 		if renew {
 			if !p.renewGranted[key] {
 				p.renewGranted[key] = true
@@ -512,7 +460,6 @@ func (p *KDCProxy) handleTCP(c net.Conn) {
 			return
 		}
 		if p.dropProof.Load() && proof {
-			// The KDC has seen and answered the proof; the proxy does not.
 			continue
 		}
 		if err := writeKDCFrame(c, reply); err != nil {
@@ -597,7 +544,7 @@ func kdcRoundTripUDP(target string, req []byte) ([]byte, error) {
 }
 
 func (p *KDCProxy) isProofAS(body []byte) bool {
-	if len(body) == 0 || body[0] != 0x6a { // APPLICATION 10 KRB_AS_REQ
+	if len(body) == 0 || body[0] != 0x6a { // KRB_AS_REQ (APPLICATION 10).
 		return false
 	}
 	outer, ok := derRead(body)
@@ -634,7 +581,7 @@ func (p *KDCProxy) isProofAS(body []byte) bool {
 		for _, b := range iv.content {
 			v = v<<8 | int(b)
 		}
-		if v == 2 { // PA-ENC-TIMESTAMP
+		if v == 2 { // PA-ENC-TIMESTAMP.
 			return true
 		}
 	}
@@ -642,7 +589,7 @@ func (p *KDCProxy) isProofAS(body []byte) bool {
 }
 
 func (p *KDCProxy) isRenew(body []byte) bool {
-	if len(body) == 0 || body[0] != 0x6c { // APPLICATION 12 KRB_TGS_REQ
+	if len(body) == 0 || body[0] != 0x6c { // KRB_TGS_REQ (APPLICATION 12).
 		return false
 	}
 	outer, ok := derRead(body)
@@ -772,8 +719,6 @@ func scriptedKDCError(realm string, code int) []byte {
 	return derWrap(0x7e, derWrap(0x30, fields))
 }
 
-// OfferedTypes reads only the public etype lists of the recorded KDC requests.
-// An empty or malformed list cannot establish compliance.
 func (p *KDCProxy) OfferedTypes() (as, tgs [][]int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

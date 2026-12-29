@@ -11,10 +11,6 @@ import (
 	"time"
 )
 
-// runE8ResponseTrailer checks that a chunked response with Trailer:
-// X-Checksum either relays both the Trailer declaration and the announced
-// trailer field, or strips both. Advertising a trailer that never arrives (or
-// relaying one that was never declared) is inconsistent.
 func runE8ResponseTrailer(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -128,9 +124,6 @@ func init() {
 		Run:     runE8ResponseTrailer})
 }
 
-// runI5HTTP10Chunked answers with an HTTP/1.0 message that carries
-// Transfer-Encoding. The client stays connected while the server waits for the
-// end of its own connection, so a close by the client cannot hide a missing one.
 func runI5HTTP10Chunked(direct bool) func(context.Context, *CaseContext) error {
 	return func(ctx context.Context, cc *CaseContext) error {
 		k, err := startFreshKDC(ctx)

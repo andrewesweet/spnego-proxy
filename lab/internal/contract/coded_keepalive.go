@@ -10,9 +10,6 @@ import (
 	"time"
 )
 
-// HTTP-10 and the README promise a TCP keep-alive period at each end of
-// each route. Observe the proxy's own timers and the packets arriving at
-// its two idle peers. Never infer the setting from an application timeout.
 func init() {
 	for _, route := range []string{"direct", "upstream"} {
 		for _, method := range []string{"GET", "CONNECT"} {
@@ -83,7 +80,6 @@ func probeTrial(ctx context.Context, cc *CaseContext, route, method, period stri
 	case <-time.After(5 * time.Second):
 		return notMeasured("no idle far socket")
 	}
-	// Let delayed ACKs settle. The lab peers do not send their own probes.
 	ends := []net.Conn{c, far}
 	for _, end := range ends {
 		if err := end.(*net.TCPConn).SetKeepAlive(false); err != nil {
@@ -134,7 +130,7 @@ func probeSample(end net.Conn) (*tcpRow, uint32, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	return proxy, binary.NativeEndian.Uint32(info[140:]), nil // Linux tcpi_segs_in
+	return proxy, binary.NativeEndian.Uint32(info[140:]), nil // Linux tcp_info.tcpi_segs_in is at offset 140.
 }
 
 func checkProbeTimer(row *tcpRow, period string, age time.Duration) error {
@@ -145,8 +141,7 @@ func checkProbeTimer(row *tcpRow, period string, age time.Duration) error {
 	if row.timer != 0 && row.timer != 2 {
 		return notMeasured("timer %d still pending", row.timer)
 	}
-	// The timer cannot have started before the dial. Allow 100 ms for
-	// kernel timer granularity. Later samples only give an upper bound.
+	// The timer cannot start before the dial; 100 ms covers kernel timer granularity.
 	if period == "2s" && row.timer == 2 && age+time.Duration(row.expires)*time.Millisecond < 1900*time.Millisecond {
 		return fmt.Errorf("first probe due too soon, %d ms left within %s of dial", row.expires, age)
 	}

@@ -34,7 +34,6 @@ func buildUploadRequest(dst []byte, host string, n int, token string) []byte {
 	return dst
 }
 
-// readBlock reads one response and compares its body with the expected one.
 func readBlock(cr *connReader, size int64, seed uint64) string {
 	hdr, err := cr.readHeaderBlock()
 	if err != nil {
@@ -198,7 +197,6 @@ func s3Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		st.Completed++
 		completed.Add(1)
 	}
-	// No answer is due any more. Bytes that a proxy sends twice come at once.
 	if conn != nil {
 		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Millisecond))
 		if cr.r < cr.w || cr.fill() == nil {
@@ -207,7 +205,6 @@ func s3Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 	}
 }
 
-// readExactBytes consumes n bytes from the buffered socket.
 func (cr *connReader) readExactBytes(dst []byte) error {
 	for len(dst) > 0 {
 		if cr.r == cr.w {

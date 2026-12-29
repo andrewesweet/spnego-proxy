@@ -18,18 +18,10 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/load"
 )
 
-// Linux can reset a new connection by itself if the last ACK of the handshake and the
-// first data arrive together and two CPUs handle them. The generator avoids that for
-// its own connections, see load.dialWithoutACK. The proxy's connection to the upstream
-// can still meet it. S2 with a delay therefore excuses a failed tunnel, if the lab's
-// own records prove such a reset. Everything else makes the row invalid.
+// Linux can reset a new connection if the handshake's last ACK and first data arrive together on two CPUs; S2 with a delay may excuse one proved reset.
 
-// excusedPerRow is the most failures that one row may have excused.
 const excusedPerRow = 1
 
-// excusedPerRace is the most failures that a contestant may have excused in all blocks
-// of a scenario. One failure in about 80,000 connections, the highest rate that was
-// measured without a proxy, gives 0.5 in 12 blocks at 650 tunnels a second.
 func excusedPerRace(blocks int) int {
 	switch {
 	case blocks >= 24:
@@ -42,8 +34,6 @@ func excusedPerRace(blocks int) int {
 	return 1
 }
 
-// excuse returns how many of the lost tunnels a reset by the kernel explains. The reset
-// must fall between the start and the end of the tunnel, and explains one tunnel only.
 func excuse(lost []load.LostTunnel, resets []int64) int {
 	lost, resets = slices.Clone(lost), slices.Clone(resets)
 	slices.SortFunc(lost, func(a, b load.LostTunnel) int { return cmp.Compare(a.End, b.End) })
@@ -59,7 +49,6 @@ func excuse(lost []load.LostTunnel, resets []int64) int {
 	return n
 }
 
-// applyResets fills in what the row may have excused. All its failures or none.
 func applyResets(row *Row, gen *load.Result, resets []int64, watchErr error) {
 	if gen == nil {
 		return
@@ -81,27 +70,19 @@ func applyResets(row *Row, gen *load.Result, resets []int64, watchErr error) {
 	}
 }
 
-// connEnds finds the connections to one port that a reset by the kernel ended. Two
-// things prove it:
-//   - The first end of the connection is a bare RST from that port. The upstream never
-//     closes a tunnel before the proxy does, and a program that closes with unread data
-//     sends RST with ACK. A proxy that ends its own connection sends its FIN or RST first.
-//   - The proxy's side sends no FIN and no RST with ACK after it. Its socket is gone, so
-//     its kernel answers what still arrives with a bare RST. Many such resets come too
-//     late to do harm, and then the proxy still ends the connection by itself.
+// A kernel reset shows as a bare RST from the upstream port and no FIN or RST-with-ACK from the proxy side after it. A socket that is gone answers with a bare RST; a close with unread data sends RST with ACK.
 type connEnds struct {
 	port  uint16
-	conns map[uint16]connState // by the port of the proxy
-	fatal []int64              // Unix nanoseconds, of connections whose port was used again
-	all   int                  // resets by the kernel, the harmless ones too
+	conns map[uint16]connState
+	fatal []int64
+	all   int
 }
 
 type connState struct {
 	ended bool
-	reset int64 // when the kernel reset it, 0 for never or without harm
+	reset int64
 }
 
-// resets returns the time of each reset that ended a connection.
 func (c *connEnds) resets() []int64 {
 	out := slices.Clone(c.fatal)
 	for _, s := range c.conns {
@@ -121,7 +102,6 @@ const (
 	flagACK
 )
 
-// packet takes one IPv4 packet with SYN, FIN or RST.
 func (c *connEnds) packet(b []byte, at int64) {
 	if len(b) < 20 {
 		return
@@ -151,7 +131,6 @@ func (c *connEnds) packet(b []byte, at int64) {
 	}
 }
 
-// resetWatch records the packets that open or end connections to the upstream.
 type resetWatch struct {
 	fd   int
 	ends connEnds
@@ -165,10 +144,10 @@ const (
 	soTimestampNS    = 35
 	solPacket        = 263
 	packetStatistics = 6
-	watchPause       = 5 * time.Millisecond // the buffer holds some 200 packets
+	watchPause       = 5 * time.Millisecond
 )
 
-// watchResets needs CAP_NET_RAW, which the lab has in its private network.
+// Needs CAP_NET_RAW (the lab's private network has it).
 func watchResets(addr string) (*resetWatch, error) {
 	_, text, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -208,9 +187,6 @@ func watchResets(addr string) (*resetWatch, error) {
 	return w, nil
 }
 
-// finish returns the time of each reset by the kernel that ended a connection, and the
-// number of all resets by the kernel. The error says that packets are missing, and then
-// the resets prove nothing.
 func (w *resetWatch) finish() (resets []int64, all int, err error) {
 	close(w.stop)
 	<-w.done
@@ -256,9 +232,8 @@ func packetTime(oob []byte) (int64, error) {
 	return 0, errors.New("a recorded packet has no time")
 }
 
-// dropped returns the packets lost since the last call.
 func (w *resetWatch) dropped() (uint32, error) {
-	var stats [2]uint32 // all, dropped
+	var stats [2]uint32
 	size := uint32(unsafe.Sizeof(stats))
 	_, _, e := syscall.Syscall6(syscall.SYS_GETSOCKOPT, uintptr(w.fd), solPacket, packetStatistics, uintptr(unsafe.Pointer(&stats)), uintptr(unsafe.Pointer(&size)), 0)
 	if e != 0 {
@@ -267,8 +242,6 @@ func (w *resetWatch) dropped() (uint32, error) {
 	return stats[1], nil
 }
 
-// endFilter passes TCP packets from or to the port that have FIN, SYN or RST. The SYN
-// with ACK of the upstream says nothing, but passes too.
 func endFilter(port uint32) []syscall.SockFilter {
 	const (
 		loadByte = syscall.BPF_LD | syscall.BPF_B
@@ -276,10 +249,10 @@ func endFilter(port uint32) []syscall.SockFilter {
 		equal    = syscall.BPF_JMP | syscall.BPF_JEQ | syscall.BPF_K
 	)
 	return []syscall.SockFilter{
-		{Code: loadByte | syscall.BPF_ABS, K: 9}, // protocol
+		{Code: loadByte | syscall.BPF_ABS, K: 9},
 		{Code: equal, K: syscall.IPPROTO_TCP, Jf: 8},
 		{Code: syscall.BPF_LDX | syscall.BPF_B | syscall.BPF_MSH, K: 0},
-		{Code: loadByte | syscall.BPF_IND, K: 13}, // flags
+		{Code: loadByte | syscall.BPF_IND, K: 13},
 		{Code: syscall.BPF_JMP | syscall.BPF_JSET | syscall.BPF_K, K: flagFIN | flagSYN | flagRST, Jf: 5},
 		{Code: loadHalf, K: 0},
 		{Code: equal, K: port, Jt: 2},
@@ -300,9 +273,6 @@ func attachFilter(fd int, f []syscall.SockFilter) error {
 	return nil
 }
 
-// tooManyExcused says for each contestant whether the scenario had more excused
-// failures than the race allows. After an extension the first 12 blocks must hold their
-// own limit too, because they decide the gain.
 func (p *pool) tooManyExcused(scenario string) map[string]string {
 	ids := p.blockIDs(scenario)
 	out := map[string]string{}
@@ -325,8 +295,6 @@ func (p *pool) tooManyExcused(scenario string) map[string]string {
 	return out
 }
 
-// renderFailures shows the failed tunnels of every contestant, the excused and all
-// others, also those of invalid and discarded rows.
 func (p *pool) renderFailures() string {
 	const sc = "S2"
 	if !slices.ContainsFunc(p.rows, func(r Row) bool { return r.Scenario == sc && r.Version >= 2 }) {

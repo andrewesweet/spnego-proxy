@@ -16,12 +16,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/bench"
 )
 
-// The handicap burns a fixed amount of CPU per request. Its size in per cent
-// depends on what a request costs today, so selftest sizes it from the A/A/A
-// run and from this independent timing of the same loop.
-
-// burnSecondsPerRound times the loop in handicaps/cpu-burn.patch on the vCPUs
-// the proxy is pinned to.
 func burnSecondsPerRound() (float64, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -32,13 +26,13 @@ func burnSecondsPerRound() (float64, error) {
 	defer func() { _ = affinity(syscall.SYS_SCHED_SETAFFINITY, &old) }()
 	const rounds = 20_000_000
 	var total time.Duration
-	masks := []uint64{1 << 0, 1 << 2} // masks A and B at a one-vCPU budget
+	masks := []uint64{1 << 0, 1 << 2}
 	for _, m := range masks {
 		mask := [16]uint64{m}
 		if err := affinity(syscall.SYS_SCHED_SETAFFINITY, &mask); err != nil {
 			return 0, err
 		}
-		burn(rounds / 10) // settle on the vCPU first
+		burn(rounds / 10)
 		start := time.Now()
 		burn(rounds)
 		total += time.Since(start)
@@ -65,7 +59,6 @@ func burn(rounds int) uint64 {
 	return burn
 }
 
-// medianMetric is the median over a scenario's usable rows.
 func medianMetric(rows []bench.Row, scenario, metric string) (float64, error) {
 	var vals []float64
 	for _, r := range rows {
@@ -80,8 +73,6 @@ func medianMetric(rows []bench.Row, scenario, metric string) (float64, error) {
 	return vals[len(vals)/2], nil
 }
 
-// sizedHandicap writes the patch with a loop long enough to add pct per cent
-// to a request that costs cpuPer1k seconds per thousand.
 func sizedHandicap(patch, dir string, pct int, cpuPer1k, secondsPerRound float64) (string, int, error) {
 	tmpl, err := os.ReadFile(patch)
 	if err != nil {

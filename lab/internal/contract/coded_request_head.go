@@ -23,8 +23,6 @@ type headRefusal struct {
 	status        int
 }
 
-// Keep the sending side open. A FIN would let the proxy wait for EOF, and
-// could conceal both a missing limit and a missing close after its response.
 func refusedHeads(rows ...headRefusal) func(context.Context, *CaseContext) error {
 	return func(ctx context.Context, cc *CaseContext) error {
 		forwarded := make(chan struct{}, 1)
@@ -53,8 +51,6 @@ func refusedHeads(rows ...headRefusal) func(context.Context, *CaseContext) error
 				failures = append(failures, fmt.Errorf("%s: %w", row.name, err))
 			}
 		}
-		// Speculative connections alone are not a forward. The separate
-		// TUNNEL-2 check also observes KDC traffic and connection attempts.
 		select {
 		case <-forwarded:
 			failures = append(failures, errors.New("forwarded bytes for a refused request"))
@@ -76,7 +72,6 @@ func (r headRefusal) check(addr string) error {
 
 func (r headRefusal) exchange(c net.Conn, br *bufio.Reader) error {
 	n, err := io.WriteString(c, r.request)
-	// A refusal can arrive before the final bytes of an oversized request.
 	if err != nil && n <= headLimit {
 		return err
 	}
@@ -118,8 +113,6 @@ func runLargeHeads(ctx context.Context, cc *CaseContext) error {
 	)(ctx, cc)
 }
 
-// Sample the contestant's private anonymous memory, excluding the KDC,
-// harness, page cache and sockets. A missing counter is not a pass.
 func anonymousKiB(pid int) (int, error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/smaps_rollup", pid))
 	if err != nil {
@@ -153,8 +146,6 @@ func runHeadMemory(ctx context.Context, cc *CaseContext) error {
 	if err != nil {
 		return notMeasured("locate proxy process: %v", err)
 	}
-	// Start before the dials. An eager reader can allocate its entire
-	// buffer on accept, before the first byte arrives.
 	before, err := anonymousKiB(pid)
 	if err != nil {
 		return err
@@ -176,8 +167,6 @@ func runHeadMemory(ctx context.Context, cc *CaseContext) error {
 			return err
 		}
 	}
-	// Count the memory only once the proxy has taken all eight prefixes
-	// out of TCP. A fixed delay can hide a slow reader.
 	for _, c := range conns {
 		local := c.RemoteAddr().(*net.TCPAddr).Port
 		remote := c.LocalAddr().(*net.TCPAddr).Port
@@ -199,7 +188,6 @@ func runHeadMemory(ctx context.Context, cc *CaseContext) error {
 	if after-before > budget {
 		return fmt.Errorf("%d unfinished requests increased anonymous memory by %d KiB, limit %d KiB", clients, after-before, budget)
 	}
-	// Prove none of the readers discarded the prefix or closed early.
 	for _, c := range conns {
 		if _, err := io.WriteString(c, "\r\n\r\n"); err != nil {
 			return err
@@ -224,8 +212,6 @@ func runHeadMemory(ctx context.Context, cc *CaseContext) error {
 	return nil
 }
 
-// An implementation can accept a 1 MiB field but impose a smaller,
-// independent limit on the request target. Exercise the other extreme.
 func runLargeTarget(ctx context.Context, cc *CaseContext) error {
 	up, err := StartRecordingUpstream()
 	if err != nil {
@@ -255,7 +241,6 @@ func runLargeTarget(ctx context.Context, cc *CaseContext) error {
 	return nil
 }
 
-// Exercise a second head on the same connection, this time for CONNECT.
 func runLaterLargeConnect(ctx context.Context, cc *CaseContext) error {
 	up, err := StartRecordingUpstream()
 	if err != nil {
@@ -285,15 +270,12 @@ func runLaterLargeConnect(ctx context.Context, cc *CaseContext) error {
 	if m.StatusCode != 200 {
 		return fmt.Errorf("first GET: want 200, got %d", m.StatusCode)
 	}
-	// TUNNEL-4 forbids even a dial caused by a refused CONNECT.
-	// Exclude connections already made for the preceding GET.
 	before := up.Connections()
 	const prefix = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nX-Large: "
 	head := prefix + strings.Repeat("x", headLimit+headSlack+1-len(prefix)-4) + "\r\n\r\n"
 	if err := (headRefusal{request: head, status: 431}).exchange(c, br); err != nil {
 		return err
 	}
-	// The accept loop can still be catching up when the client sees EOF.
 	if err := sleepCtx(ctx, vectorRefusalWindow); err != nil {
 		return err
 	}

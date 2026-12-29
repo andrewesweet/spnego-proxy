@@ -8,21 +8,17 @@ import (
 	"sync"
 )
 
-// Ports for servers that start after the port is chosen come from below the
-// kernel's range for outgoing connections and port 0, so the kernel does not
-// give one away before the server binds it.
+// The range sits below the kernel's outgoing port range and port 0, so the
+// kernel will not hand out a chosen port first.
 const (
 	portLow  = 20000
 	portHigh = 32000
 )
 
-// claims keeps a port reserved until its owner releases it. Addresses
-// deliberately left closed by a case stay reserved until process exit.
 var claims sync.Map
 
-// claimPort reserves a port among all lab processes in this network namespace.
-// krb5kdc binds with SO_REUSEPORT: two KDCs on one port both start, and the
-// kernel shares the logins out between them. No check after the start sees it.
+// krb5kdc binds with SO_REUSEPORT, so two KDCs on one port both start and the
+// kernel shares logins between them.
 func claimPort(port int) bool {
 	l, err := net.Listen("unix", fmt.Sprintf("@spnego-lab-port-%d", port))
 	if err != nil {
@@ -32,14 +28,12 @@ func claimPort(port int) bool {
 	return true
 }
 
-// releasePort is called once by the owner, never while its server is live.
 func releasePort(port int) {
 	if l, ok := claims.LoadAndDelete(port); ok {
 		_ = l.(net.Listener).Close()
 	}
 }
 
-// FreePort returns a free loopback TCP port that no lab process has claimed.
 func FreePort() (int, error) {
 	for range 1000 {
 		port := portLow + rand.IntN(portHigh-portLow)

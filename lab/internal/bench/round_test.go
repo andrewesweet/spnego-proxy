@@ -12,8 +12,6 @@ import (
 )
 
 func TestPlannedRound(t *testing.T) {
-	// The candidate sorts last. A 5% CPU saving, 12.5% p99 saving and
-	// 10% p50 loss are exactly on the three relevant boundaries.
 	rows := plantedRows(12)
 	for i := range rows {
 		r := &rows[i]
@@ -106,11 +104,9 @@ func TestTargetedExtension(t *testing.T) {
 	for _, name := range []string{"old", "new"} {
 		opts.Contestants = append(opts.Contestants, Contestant{Name: name, Bin: filepath.Join(first, "rows.jsonl")})
 	}
-	// The first session includes S8. The second only repeats S1.
 	if err := writePlan(opts); err != nil {
 		t.Fatal(err)
 	}
-	// The extra 12 CPU measurements alone should never create a gain.
 	for i := range rows {
 		if rows[i].Contestant == "new" {
 			rows[i].Metrics["cpu_per_1k"] = 0.5
@@ -172,8 +168,6 @@ func startupRows() []Row {
 }
 
 func TestLostPairInExtension(t *testing.T) {
-	// The incomplete p99 would have the smallest p-value in the first
-	// 12 blocks. It must stay in the family at p=1 for the whole round.
 	rows := append(plantedRows(12), startupRows()...)
 	for i := range rows {
 		r := &rows[i]
@@ -196,8 +190,6 @@ func TestLostPairInExtension(t *testing.T) {
 		!strings.Contains(out, "S1/p99_ms new/old lost 12 (new)") {
 		t.Errorf("missing p99 pair in the extension: %s", out)
 	}
-	// Eleven improvements and one tie give p=1/1024. Both complete
-	// metrics still get the factor of three, including the lost p99.
 	for _, key := range []string{"S1/p50_ms", "S8/startup_ms"} {
 		line := comparisonLine(t, out, key, "lower")
 		if !strings.Contains(line, "| 12 |") || !strings.Contains(line, "| 0.000976562 | 0.00292969 | yes | see 24 blocks |") {

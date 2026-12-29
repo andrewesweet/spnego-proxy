@@ -20,8 +20,8 @@ func init() {
 	})
 }
 
-// tlsControls are messages of TLS 1.3 that a server may send at any time after
-// the handshake. None of them carries a byte of the tunnel.
+// TLS 1.3 servers may send these messages at any time after the handshake;
+// none carries tunnel bytes.
 var tlsControls = map[string]func(*tls13Writer) error{
 	"ticket":           (*tls13Writer).ticket,
 	"key-update":       func(w *tls13Writer) error { return w.keyUpdate(false) },
@@ -38,14 +38,10 @@ func runTunnel16TLSControl(ctx context.Context, cc *CaseContext) error {
 	})
 }
 
-// tunnel16TLSControl sends one message and a byte of payload, which shows that
-// the proxy has taken the message. From then on only messages come. T must cut
-// the tunnel as if nothing had come.
 func tunnel16TLSControl(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tlsFixtures, send func(*tls13Writer) error) error {
 	const (
-		T     = 2 * time.Second
-		every = 700 * time.Millisecond
-		// A proxy that cannot ask for acknowledgements may wait for F after the cut.
+		T      = 2 * time.Second
+		every  = 700 * time.Millisecond
 		latest = T + ptF + ptTol
 	)
 	var secrets tls13Secrets
@@ -65,7 +61,6 @@ func tunnel16TLSControl(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tl
 			pc.srv.AddErr("write 200: %v", err)
 			return
 		}
-		// It reads the answer to a key update, and the end.
 		stream := ptStartStream(pc.conn)
 		if err := send(w); err != nil {
 			pc.srv.AddErr("first message: %v", err)
@@ -83,7 +78,7 @@ func tunnel16TLSControl(ctx context.Context, cc *CaseContext, k *env.KDC, fx *tl
 			select {
 			case <-tick.C:
 				if send(w) != nil {
-					return // the cut has come
+					return
 				}
 			case <-stream.done:
 				return

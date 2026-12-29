@@ -8,30 +8,24 @@ import (
 	"time"
 )
 
-// Judgement is the verdict on one scenario.
 type Judgement struct {
 	Record   *Record   `json:"record"`
 	Verdict  string    `json:"verdict"`
-	Layer    string    `json:"layer,omitempty"` // order (TLC) or limits (Go)
+	Layer    string    `json:"layer,omitempty"`
 	Findings []Finding `json:"findings,omitempty"`
-	Known    []string  `json:"known,omitempty"`    // known differences that it needed
-	Unmet    int       `json:"unmet,omitempty"`    // index of the event that the model cannot explain, from 1
-	Attempts int       `json:"attempts,omitempty"` // runs that a confirmation took
-	Again    int       `json:"again,omitempty"`    // of these, runs with the same verdict
+	Known    []string  `json:"known,omitempty"`
+	Unmet    int       `json:"unmet,omitempty"`
+	Attempts int       `json:"attempts,omitempty"`
+	Again    int       `json:"again,omitempty"`
 }
 
-// Difference is a known gap between the rules and the proxies of today. Its entry
-// goes when the proxies change, see lab/spec/DIFFERENCES.md.
 type Difference struct {
 	ID, Rule, Text string
-	Flag           string // the gap is that this flag is missing
-	Off            bool   // a fault of a port that is kept apart only when asked
-	// change takes the difference out of a recording, and returns false if the
-	// difference does not touch it. It is nil if only the limits see the gap.
-	change func(*Record, *recording) bool
+	Flag           string
+	Off            bool
+	change         func(*Record, *recording) bool
 }
 
-// Differences are the known ones for tunnels.
 var Differences = []Difference{
 	{
 		ID: "tls12-client-end", Rule: "TUNNEL-14",
@@ -88,14 +82,11 @@ var Differences = []Difference{
 	},
 }
 
-// allow turns on a planted fault of the model for this recording.
 func (r *recording) allow(fault string) bool {
 	r.known = append(slices.Clip(r.known), fault)
 	return true
 }
 
-// excuse returns the recording with all known differences that touch it, and
-// their names.
 func excuse(rec *Record, r recording, known []Difference) (recording, []string) {
 	r.outs = slices.Clone(r.outs)
 	var ids []string
@@ -107,7 +98,6 @@ func excuse(rec *Record, r recording, known []Difference) (recording, []string) 
 	return r, ids
 }
 
-// shortF is a little less than the shortest drain of the proxies today.
 const shortF = 900 * time.Millisecond
 
 func isKnown(known []Difference, id string) bool {
@@ -116,7 +106,6 @@ func isKnown(known []Difference, id string) bool {
 
 func (j *Judgement) add(f Finding) { j.Findings = append(j.Findings, f) }
 
-// Rules lists the rules that the run breaks.
 func (j *Judgement) Rules() []string {
 	var out []string
 	for _, f := range j.Findings {
@@ -128,15 +117,12 @@ func (j *Judgement) Rules() []string {
 	return slices.Compact(out)
 }
 
-// excused is recording i, changed by the known differences that touch it.
 type excused struct {
 	i     int
-	known []string // nil is the recording as it is
+	known []string
 	rec   recording
 }
 
-// Judge gives every record a verdict. known lists the differences that count
-// as known.
 func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, known []Difference) ([]*Judgement, error) {
 	out := make([]*Judgement, len(recs))
 	groups := map[setting][]excused{}
@@ -153,7 +139,7 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 			j.add(Finding{Verdict: ToolError, Text: r.Void})
 			continue
 		}
-		end := time.Duration(0) // of the lab's watching. A line of the log may come later
+		end := time.Duration(0)
 		for _, e := range r.Events {
 			if end = e.T; e.Kind == EvDone {
 				break
@@ -161,7 +147,7 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 		}
 		for _, f := range Limits(r, end, limitF) {
 			if f.Verdict == Waiting {
-				continue // the lab chose not to wait for this clock
+				continue
 			}
 			if f.Verdict != Accepted && isKnown(known, f.Known) {
 				j.also([]string{f.Known})
@@ -178,8 +164,6 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 				j.Verdict, j.Layer = f.Verdict, "limits"
 			}
 		}
-		// Without admission there is no exchange for TunnelTrace.
-		// The socket, W and the final drain are judged by Limits.
 		if r.Scenario.Full {
 			continue
 		}
@@ -203,7 +187,7 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 	if err != nil {
 		return out, err
 	}
-	var many []excused // that more than one difference explains together
+	var many []excused
 	for k, list := range groups {
 		got := done[k]
 		strict, helped := map[int]bool{}, map[int]bool{}
@@ -220,7 +204,6 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 				many = append(many, jb)
 				continue
 			}
-			// What the known differences cannot explain either is the news.
 			j.Findings = slices.DeleteFunc(j.Findings, isUnexplained)
 			o := jb.rec.outs[got[i].Got]
 			j.Unmet = o.event + 1
@@ -250,7 +233,6 @@ func Judge(ctx context.Context, tlc *TLC, recs []*Record, limitF time.Duration, 
 	return out, fewest(ctx, tlc, limitF, known, out, many)
 }
 
-// also adds the differences that a judgement does not name yet.
 func (j *Judgement) also(ids []string) {
 	for _, id := range ids {
 		if !slices.Contains(j.Known, id) {
@@ -259,11 +241,9 @@ func (j *Judgement) also(ids []string) {
 	}
 }
 
-// fewest names the differences that the recordings need which some explain. That
-// a difference touches a recording does not mean that it is needed.
 func fewest(ctx context.Context, tlc *TLC, limitF time.Duration, known []Difference, out []*Judgement, list []excused) error {
 	type choice struct {
-		of  int // in list
+		of  int
 		ids []string
 	}
 	tries, choices := map[setting][]recording{}, map[setting][]choice{}
@@ -277,7 +257,7 @@ func fewest(ctx context.Context, tlc *TLC, limitF time.Duration, known []Differe
 		key := setting{rec.Scenario.Mode, rec.Scenario.Link}
 		for _, ids := range subsets(e.known, len(e.known)) {
 			if len(ids) == 0 {
-				continue // that it needs some is known
+				continue
 			}
 			some := slices.DeleteFunc(slices.Clone(known), func(d Difference) bool { return !slices.Contains(ids, d.ID) })
 			alt, _ := excuse(rec, abstract(rec, limitF), some)
@@ -309,13 +289,9 @@ func isUnexplained(f Finding) bool {
 
 const unexplainedText = "no behaviour of the model explains: "
 
-// unexplained names the rule that an output breaks when no behaviour of the
-// model has it at that place.
 func unexplained(rec *Record, o output) Finding {
 	tl := newTimeline(rec, rec.Events[len(rec.Events)-1].T)
 	open := tl.open() && tl.head.T <= o.at
-	// The proxy may close the far side before the client reads the refusal that
-	// goes with it. Then the refusal is what has to be explained.
 	if (o.kind == "end" || o.kind == "reset") && o.dir == "up" && tl.head != nil && !tl.open() && tl.head.T > o.at {
 		o = output{kind: "ref", n: int(tl.head.Num), e: refusalCause(rec, *tl.head), at: tl.head.T}
 	}
@@ -364,7 +340,6 @@ func unexplained(rec *Record, o output) Finding {
 		if o.dir == "up" && !open {
 			rule, why = "TUNNEL-10", "client bytes before the commit, or after a refusal"
 		} else if o.dir == "up" && rec.Scenario.Link == "tls12" {
-			// Only a later send proves the bytes were not already in flight.
 			ended := false
 			for _, e := range rec.Events[:o.event] {
 				if e.Kind == EvSend && e.Dir == "up" && e.Off >= rec.Events[o.event].Off {

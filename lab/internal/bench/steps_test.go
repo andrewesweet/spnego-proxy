@@ -7,10 +7,8 @@ import (
 	"time"
 )
 
-// Each step shows its own CPU, and a busy one is not hidden by the quiet ones.
 func TestWatchSteps(t *testing.T) {
 	start := time.Now().Add(20 * time.Millisecond)
-	// The generator uses half a core, and two in the second step.
 	read := func() (cpuUsed, error) {
 		at := time.Since(start).Seconds()
 		return cpuUsed{gen: at/2 + 1.5*math.Min(math.Max(at-0.1, 0), 0.1), proxy: at}, nil

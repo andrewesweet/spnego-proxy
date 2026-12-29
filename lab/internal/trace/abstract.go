@@ -8,8 +8,6 @@ import (
 	"time"
 )
 
-// output is one line of a recording as TunnelTrace.tla reads it: something the
-// proxy did, and what the environment had done before it.
 type output struct {
 	kind   string
 	dir    string
@@ -24,8 +22,8 @@ type output struct {
 	clocks []string
 
 	at    time.Duration
-	event int // observation in Record.Events
-	slot  int // last event that can supply inputs and clocks
+	event int
+	slot  int
 }
 
 type httpItem struct {
@@ -33,16 +31,15 @@ type httpItem struct {
 	kind string
 }
 
-// recording is one exchange for TLC.
 type recording struct {
 	far    string
 	req    string
 	block  bool
-	soon   bool // the target has aborted right after its handshake
+	soon   bool
 	nu, nd int
 	http   []httpItem
 	outs   []output
-	known  []string // planted faults of the model that count as known differences
+	known  []string
 }
 
 func (r recording) tla() string {
@@ -68,7 +65,6 @@ func (r recording) tla() string {
 	return b.String()
 }
 
-// set writes a set of strings in TLA+.
 func set(list []string) string {
 	quoted := make([]string, len(list))
 	for i, s := range list {
@@ -84,7 +80,6 @@ func connIndex(name string) int {
 	return 0
 }
 
-// isInput tells the environment's events from the proxy's.
 func isInput(kind string) bool {
 	switch kind {
 	case EvConnect, EvSend, EvFin, EvRst, EvReply, EvRest, EvBody, EvBodyEnd, EvSignal:
@@ -101,12 +96,8 @@ func isOutput(kind string) bool {
 	return false
 }
 
-// maxArrivals bounds the arrivals of one direction that TLC sees. To leave one
-// out makes the check weaker and never wrong.
 const maxArrivals = 5
 
-// abstract turns a record into a recording. Bytes become units: a stream is
-// cut where an arrival that matters ended, and where the sender stopped.
 func abstract(rec *Record, limitF time.Duration) recording {
 	sc := rec.Scenario
 	out := recording{far: sc.Far, req: sc.Request, block: sc.Block}
@@ -140,8 +131,6 @@ func abstract(rec *Record, limitF time.Duration) recording {
 		if e.Kind != EvArr && e.Kind != EvRefBody {
 			continue
 		}
-		// An arrival tells nothing if a later one of the same stream follows
-		// before anything else happens.
 		for _, l := range evs[i+1:] {
 			if isInput(l.Kind) || isOutput(l.Kind) && (l.Kind != e.Kind || l.Dir != e.Dir) {
 				break
@@ -193,14 +182,14 @@ func abstract(rec *Record, limitF time.Duration) recording {
 	}
 	out.nu, out.nd = units("up", total["up"]), units("down", total["down"])
 
-	var cur output // what the environment has done so far
+	var cur output
 	var atLog output
 	logIndex := -1
 	var pieces []int64
 	seen := map[string]int{}
-	last := map[int]string{} // class of the last answer on a connection
-	ended := map[int]bool{}  // a refusal was sent to its end
-	remote := false          // the client was given the upstream's refusal
+	last := map[int]string{}
+	ended := map[int]bool{}
+	remote := false
 	add := func(conn int, kind string) { out.http = append(out.http, httpItem{conn, kind}); cur.h++ }
 	for i, e := range evs {
 		conn := connIndex(e.Conn)
@@ -234,7 +223,7 @@ func abstract(rec *Record, limitF time.Duration) recording {
 			if kind == "403te" || kind == "403ps" || kind == "403hop" {
 				kind = "403"
 			}
-			if status, _, ok := strings.Cut(kind, "nope"); ok { // the model has one unusable length
+			if status, _, ok := strings.Cut(kind, "nope"); ok {
 				kind = status + "bad"
 			}
 			add(conn, kind)
@@ -248,7 +237,7 @@ func abstract(rec *Record, limitF time.Duration) recording {
 			add(conn, "end")
 		case EvSignal:
 			cur.s = true
-		case EvDone: // the lab closes the far side. The proxy may see that before the client's reset
+		case EvDone:
 			for c := range last {
 				cur.rd = max(cur.rd, c)
 			}
@@ -260,10 +249,6 @@ func abstract(rec *Record, limitF time.Duration) recording {
 		if !keep[i] {
 			continue
 		}
-		// A FIN passed on before a cut stands. The reader can see it
-		// after the closing log, when the model's reset has overwritten
-		// the FIN. Ask TLC to explain such bytes and ends by the log,
-		// without giving it any later inputs or clocks.
 		cur.slot = i
 		o := cur
 		inFlight := logIndex >= 0 && (e.Kind == EvArr || e.Kind == EvEnd)
@@ -284,7 +269,7 @@ func abstract(rec *Record, limitF time.Duration) recording {
 			}
 		case EvRefBody:
 			if !remote {
-				continue // the content of a refusal of the proxy's own
+				continue
 			}
 			o.kind = "part"
 			for _, p := range pieces {
@@ -328,7 +313,6 @@ func abstract(rec *Record, limitF time.Duration) recording {
 	return out
 }
 
-// refusalCause names the cause of a refusal as the model does.
 func refusalCause(rec *Record, e Event) string {
 	h := parseHead(e.Text)
 	p := h.proxyStatus()
@@ -352,9 +336,6 @@ func refusalCause(rec *Record, e Event) string {
 	return "?"
 }
 
-// namesS reports whether the 504 of S may have this error at t. The error says
-// what the proxy waits for when S passes. Which of two waits it was is open if
-// they are closer than the tolerance.
 func namesS(rec *Record, name string, t time.Duration) bool {
 	var due time.Duration
 	for _, e := range rec.Events {
@@ -363,10 +344,10 @@ func namesS(rec *Record, name string, t time.Duration) bool {
 		}
 	}
 	if name == "connection_timeout" && t < due-Soft {
-		return false // C is shorter
+		return false
 	}
 	from := min(due, t) - Soft
-	reaching := []string{"connection_timeout", "proxy_internal_error"} // a connection, and a token
+	reaching := []string{"connection_timeout", "proxy_internal_error"}
 	if rec.Scenario.Mode == "direct" {
 		reaching = append(reaching, "dns_timeout")
 	}
@@ -385,7 +366,6 @@ func namesS(rec *Record, name string, t time.Duration) bool {
 		case e.Kind == EvAsk:
 			next = []string{"http_response_timeout"}
 		case e.Kind == EvReply && classOf(e.Text) == "challenge":
-			// The rest of the 407, a new token, a new connection, or the second CONNECT.
 			next = append([]string{"http_response_timeout", "connection_write_timeout"}, reaching...)
 		default:
 			continue
@@ -405,16 +385,12 @@ func upstreamRefused(rec *Record, before time.Duration) bool {
 	return false
 }
 
-// clocks returns the clocks that can have expired between the output before
-// event i and event i. A clock starts at the earliest at the last moment that
-// its origin cannot precede, and it may end up to Soft too early. So no clock is
-// left out that the proxy could have seen expire.
 func clocks(rec *Record, evs []Event, i int, limitF time.Duration) []string {
 	sc := rec.Scenario
 	t := evs[i].T + Soft
 	var out []string
 	var c0, open, signal, replied, whole time.Duration
-	var left, lost time.Duration // the client's abort, and the end of the far side
+	var left, lost time.Duration
 	var refused bool
 	far := ""
 	for _, e := range evs[:i+1] {
@@ -425,7 +401,7 @@ func clocks(rec *Record, evs []Event, i int, limitF time.Duration) []string {
 				open = e.T
 			}
 		case EvConn:
-			far, lost = e.Conn, 0 // that before was the connection of a 407
+			far, lost = e.Conn, 0
 		case EvReply:
 			switch classOf(e.Text) {
 			case "agreement":
@@ -434,7 +410,7 @@ func clocks(rec *Record, evs []Event, i int, limitF time.Duration) []string {
 				replied, refused = e.T, true
 			}
 		case EvBody:
-			replied = e.T // R starts anew at the earliest with bytes that it reads
+			replied = e.T
 		case EvBodyEnd:
 			whole = e.T
 		case EvSignal:
@@ -459,7 +435,6 @@ func clocks(rec *Record, evs []Event, i int, limitF time.Duration) []string {
 		out = append(out, "S")
 	}
 	if !sc.Off {
-		// The client has seen content, so the proxy has read what came before it.
 		origin := c0
 		if refused {
 			for _, e := range evs[:i] {
@@ -517,8 +492,6 @@ func agreed(evs []Event) bool {
 	return false
 }
 
-// span is a time in which the proxy surely moved a byte: between its sending
-// and its arrival.
 type span struct{ from, to time.Duration }
 
 func spans(evs []Event, dir string) []span {
@@ -527,7 +500,6 @@ func spans(evs []Event, dir string) []span {
 		if e.Kind != EvArr || dir != "" && e.Dir != dir {
 			continue
 		}
-		// The byte that ended this arrival was sent at the earliest here.
 		for _, s := range evs[:i] {
 			if s.Kind == EvSend && s.Dir == e.Dir && s.Off >= e.Off {
 				out = append(out, span{s.T, e.T})
@@ -538,13 +510,11 @@ func spans(evs []Event, dir string) []span {
 	return out
 }
 
-// quiet reports whether T can have passed without progress (in dir, or in
-// both directions) and have ended after the last output before event i.
 func quiet(evs []Event, i int, dir string, open, t time.Duration) bool {
 	all := spans(evs, dir)
 	from := open
 	for _, s := range all {
-		if s.to < evs[i].T { // it is in the model before this slot
+		if s.to < evs[i].T {
 			from = max(from, s.from)
 		}
 	}
@@ -553,7 +523,6 @@ func quiet(evs []Event, i int, dir string, open, t time.Duration) bool {
 		starts = append(starts, s.from)
 	}
 	for _, a := range starts {
-		// The first moment at which this clock may end, in the time after the last output.
 		end := max(a+LimitT-Soft, from)
 		if a < open || end > evs[i].T {
 			continue

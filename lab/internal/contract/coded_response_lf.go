@@ -19,8 +19,6 @@ func init() {
 	}
 }
 
-// Change one line ending at a time, then all of them. Exercise final
-// responses on their own as well as following an informational response.
 func responseLF(ctx context.Context, cc *CaseContext, route string) error {
 	replies := make(chan string, 1)
 	srv, err := startRuleServer(func(s *ruleServer, _ int, c net.Conn) {
@@ -102,14 +100,12 @@ func checkLFClient(ctx context.Context, addr, req string, interim bool) error {
 			return err
 		}
 	}
-	// A successful CONNECT produces the proxy's own agreement.
 	if strings.HasPrefix(req, "CONNECT ") {
 		return checkCRLFHead(br, 200, "")
 	}
 	return checkCRLFHead(br, 200, "final")
 }
 
-// ReadResponse reconstructs the line endings, so inspect the wire first.
 func checkCRLFHead(br *bufio.Reader, want int, marker string) error {
 	var head bytes.Buffer
 	for {

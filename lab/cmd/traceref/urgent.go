@@ -8,15 +8,13 @@ import (
 	"unsafe"
 )
 
-// markConn stops at a TCP urgent mark in the ways of the urgent-* faults.
 type markConn struct {
 	*net.TCPConn
 	fault string
 	dead  chan struct{}
-	at    bool // the last read ended at a mark
+	at    bool
 }
 
-// urgent is how the proxy reads from c.
 func (s *server) urgent(c *net.TCPConn) net.Conn {
 	switch {
 	case s.variant == "urgent-inline":
@@ -37,7 +35,7 @@ func (c *markConn) Read(p []byte) (int, error) {
 		case "urgent-ends":
 			return 0, io.EOF
 		case "urgent-waits":
-			<-c.dead // no case sends more bytes
+			<-c.dead
 		case "urgent-tick":
 			select {
 			case <-c.dead:

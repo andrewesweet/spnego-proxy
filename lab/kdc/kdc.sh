@@ -1,16 +1,10 @@
 #!/usr/bin/env bash
-# Disposable MIT Kerberos KDC for the spnego-proxy port comparison spikes.
-#
 # Usage:
 #   kdc.sh start [DIR] [PORT]   start a KDC (defaults: a fresh /tmp dir, a free port)
 #   kdc.sh stop  [DIR]          stop the KDC whose state is in DIR
 #   kdc.sh asreq [DIR]          print the number of AS_REQ log lines so far
 #   kdc.sh tgreq [DIR]          print the number of TGS_REQ log lines so far
 #   kdc.sh setpass DIR PASSWORD change the user's KDC password while running
-#
-# Each start writes DIR/env.sh; source it to get KRB5_CONFIG, KRB5_KDC_PROFILE,
-# KRB5CCNAME, KRB5_KTNAME and the realm/user/password/SPN.
-# Nothing outside DIR (and the /tmp dir it creates) is touched.
 set -euo pipefail
 
 REALM=TEST.LOCAL
@@ -90,7 +84,6 @@ EOF
     kadmin.local -r "$REALM" -q "addprinc -randkey $SERVICE" >/dev/null 2>&1
     kadmin.local -r "$REALM" -q "ktadd -norandkey -k $dir/http.keytab $SERVICE" >/dev/null 2>&1
     chmod 600 "$dir/http.keytab"
-    # No admin ACL needed for local use, but keep a file present.
     : >"$dir/kadm5.acl"
     : >"$dir/kdc.log"
 

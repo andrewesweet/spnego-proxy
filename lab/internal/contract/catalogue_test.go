@@ -73,9 +73,6 @@ func loadCLIFlags(t *testing.T) []string {
 	return flags
 }
 
-// TestCatalogueRules ports docs/research/port-comparison/check_catalogue.py
-// and adds the lab contract rules (gate, split suffixes, language-neutral
-// wording, case metadata).
 func TestCatalogueRules(t *testing.T) {
 	dir, err := ContractDir()
 	if err != nil {
@@ -130,8 +127,6 @@ func TestCatalogueRules(t *testing.T) {
 			where = fmt.Sprintf("entry[%d]", idx)
 			addErr("%s: missing/invalid id", where)
 		}
-		// Raw required-field check (catches explicit null too? null is still
-		// present; the original script checks key presence).
 		for _, key := range required {
 			if _, ok := raw[idx][key]; !ok {
 				addErr("%s: missing field %s", where, key)
@@ -218,7 +213,6 @@ func TestCatalogueRules(t *testing.T) {
 		}
 	}
 
-	// Cases: catalogue references exist, ids unique, P0 cases note what they catch.
 	casesDir := filepath.Join(dir, "cases")
 	cases, err := LoadCaseFiles(casesDir)
 	if err != nil {
@@ -243,7 +237,6 @@ func TestCatalogueRules(t *testing.T) {
 			addErr("case %s: P0 case must note which misbehaviour it catches in catches", c.ID)
 		}
 	}
-	// Coded cases: catalogue references exist and P0 ones note catches.
 	for _, c := range CodedCases {
 		var entry *Entry
 		for i := range entries {

@@ -14,7 +14,6 @@ import (
 	"time"
 )
 
-// SuiteOptions describe one call of lab trace.
 type SuiteOptions struct {
 	Bin     string
 	Env     map[string]string
@@ -27,16 +26,15 @@ type SuiteOptions struct {
 	Out     string
 	Jobs    int
 	LimitF  time.Duration
-	Links   []string // direct, plain, tls13, tls12
+	Links   []string
 	Known   []Difference
 	Shrink  bool
 	Verbose bool
 
-	rough bool // judge fast, for a result that is judged again
+	rough bool
 	TLC   *TLC
 }
 
-// SetKnown chooses the known differences by id.
 func (o *SuiteOptions) SetKnown(list string) error {
 	all := slices.Concat(Differences, BreakerDifferences)
 	switch list {
@@ -63,7 +61,6 @@ func (o *SuiteOptions) SetKnown(list string) error {
 	return nil
 }
 
-// Report sums up a run.
 type Report struct {
 	Area     string           `json:"area"`
 	Seed     uint64           `json:"seed"`
@@ -83,20 +80,19 @@ type Report struct {
 	order   []string
 	verbose bool
 	long    []lasted
-	shown   []*Judgement // accepted, but asked for alone
+	shown   []*Judgement
 }
 
-// Fault is one kind of rejection, with the shortest scenario that shows it.
 type Fault struct {
 	Rule   string     `json:"rule"`
 	Layer  string     `json:"layer"`
 	Text   string     `json:"text"`
 	Count  int        `json:"count"`
-	First  int        `json:"first"` // index of the first scenario that shows it
+	First  int        `json:"first"`
 	Best   *Judgement `json:"best"`
-	Shrunk int        `json:"shrunk"` // steps that shrinking took away
+	Shrunk int        `json:"shrunk"`
 
-	key string // the signature
+	key string
 }
 
 type lasted struct {
@@ -104,10 +100,8 @@ type lasted struct {
 	took  time.Duration
 }
 
-// maxUndecided is the share of undecided runs that a run may have.
 const maxUndecided = 0.05
 
-// ExitCode is 0 accepted, 1 rejected, 2 tool error, 3 too much undecided.
 func (r *Report) ExitCode() int {
 	switch {
 	case len(r.Errors) > 0 || r.Counts[ToolError] > 0:
@@ -120,7 +114,6 @@ func (r *Report) ExitCode() int {
 	return 0
 }
 
-// slowest names the scenarios that took longest, because the run waits for them.
 func (r *Report) slowest() string {
 	var words []string
 	for _, l := range r.long[:min(3, len(r.long))] {
@@ -226,8 +219,6 @@ func (s *Scenario) describe() string {
 	return out
 }
 
-// events prints the record with a mark at the event that no behaviour of the
-// model explains.
 func (j *Judgement) events() string {
 	var b strings.Builder
 	for _, f := range j.Findings {
@@ -243,7 +234,6 @@ func (j *Judgement) events() string {
 	return b.String()
 }
 
-// RunSuite plays and judges the scenarios.
 func RunSuite(ctx context.Context, opt SuiteOptions) (*Report, error) {
 	generate, states, reached := Generate, States, coverage
 	switch opt.Area {
@@ -344,7 +334,7 @@ func RunSuite(ctx context.Context, opt SuiteOptions) (*Report, error) {
 		case Undecided:
 			r.Unsure = append(r.Unsure, j)
 		case ToolError:
-			if len(r.Errors) < 10 { // the first ones say enough
+			if len(r.Errors) < 10 {
 				text := fmt.Sprintf("scenario %d: %s", i, j.Findings[len(j.Findings)-1].Text)
 				if opt.Verbose && j.Record != nil {
 					text += "\n" + j.events()
@@ -388,7 +378,6 @@ func RunSuite(ctx context.Context, opt SuiteOptions) (*Report, error) {
 	return r, nil
 }
 
-// player plays scenarios. There is one for each area.
 type player interface {
 	Run(context.Context, []*Scenario) ([]*Record, error)
 	Close()
@@ -428,8 +417,6 @@ func (o SuiteOptions) focus() Focus {
 	return f
 }
 
-// signature is what makes two rejections the same fault: the first broken rule
-// and what is wrong, without numbers.
 func (j *Judgement) signature() (key, text string) {
 	for _, f := range j.Findings {
 		if f.Verdict == Rejected {
@@ -440,7 +427,6 @@ func (j *Judgement) signature() (key, text string) {
 	return "", ""
 }
 
-// numbers does not match the names of answers, like <200cl>.
 var numbers = regexp.MustCompile(`\b[0-9.]+(ms|s)?\b`)
 
 func (j *Judgement) save(path string) error {
@@ -451,7 +437,6 @@ func (j *Judgement) save(path string) error {
 	return os.WriteFile(path, data, 0o644)
 }
 
-// loadScenario reads a scenario from its own file or from a saved verdict.
 func loadScenario(path string) (*Scenario, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {

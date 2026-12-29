@@ -46,17 +46,17 @@ func TestAggregateWinOverlap(t *testing.T) {
 		{
 			at:         base.Add(time.Second),
 			interval:   time.Second,
-			otherTicks: 20_000_000, // 2 CPU seconds over [0,1]
+			otherTicks: 20_000_000,
 			vmTicks:    5_000_000,
-			selfTicks:  1_000_000, // 0.1 CPU second
+			selfTicks:  1_000_000,
 			freeBytes:  800 << 20,
 		},
 		{
 			at:         base.Add(2 * time.Second),
 			interval:   time.Second,
-			otherTicks: 10_000_000, // 1 CPU second over [1,2]
+			otherTicks: 10_000_000,
 			vmTicks:    2_000_000,
-			selfTicks:  500_000, // 0.05 CPU second
+			selfTicks:  500_000,
 			freeBytes:  400 << 20,
 		},
 	}

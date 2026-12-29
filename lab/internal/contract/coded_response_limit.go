@@ -10,8 +10,6 @@ import (
 	"time"
 )
 
-// HTTP-17 counts the raw status line through the empty line. An interim
-// response has its own budget and any following body has none of it.
 func init() {
 	for _, route := range []string{"direct", "upstream", "connect"} {
 		for _, kind := range []string{"boundary", "many", "oversize", "aggregate", "interim", "unfinished"} {
@@ -68,7 +66,6 @@ func limitAnswer(kind string, connect bool) string {
 	case "interim":
 		return sizedHead("103 Early Hints", over) + sizedHead(status, 96) + "OK"
 	case "aggregate", "many":
-		// A limit on individual lines alone would accept this head.
 		fields := limitFields()
 		size := over
 		if kind == "many" {
@@ -104,7 +101,6 @@ func responseLimit(ctx context.Context, cc *CaseContext, route, kind string) err
 			return
 		}
 		_, _ = io.WriteString(pc.conn, wire)
-		// Never finish an unfinished line. Only a fresh connection serves /next.
 		_, err = br.ReadByte()
 		select {
 		case discarded <- err != nil:

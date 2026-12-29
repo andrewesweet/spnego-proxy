@@ -26,9 +26,6 @@ func init() {
 	isolated["referee"] = true
 }
 
-// runReferee judges the contract cases by the reference proxy. Exit codes: 0
-// every verdict is right, 1 one is wrong, 2 the tool failed, 4 nothing is wrong
-// but something was not measured.
 func runReferee(args []string) int {
 	fs := flag.NewFlagSet("referee", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)

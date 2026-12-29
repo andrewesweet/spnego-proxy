@@ -180,9 +180,6 @@ func isHexDigit(c byte) bool {
 	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
 }
 
-// guardianPlainlyValid picks the rows where a 4xx is never an acceptable
-// answer: HTTP/1.1, a valid request line and fields, and at most one simple
-// framing header (chunked alone, or one decimal Content-Length, not both).
 func guardianPlainlyValid(c guardianCase) bool {
 	if c.Version != "HTTP/1.1" || !isHTTPToken(c.Method) {
 		return false
@@ -281,8 +278,6 @@ type vectorUpstreamResult struct {
 	err      error
 }
 
-// A refusal is judged only after this window so a late forward (100ms in the
-// tests) is still charged to the refusing row.
 const vectorRefusalWindow = 200 * time.Millisecond
 
 type vectorRow struct {
@@ -414,9 +409,6 @@ func (u *vectorUpstream) Close() {
 	}
 }
 
-// readForwardedCaptureObserved reads one forwarded request until it is complete,
-// invalid, the overall deadline passes, or the upstream closes. Bytes are
-// reported as soon as they arrive so a refusal cannot hide a late forward.
 func readForwardedCaptureObserved(conn net.Conn, onBytes func([]byte)) (vectorUpstreamResult, bool) {
 	var raw []byte
 	buf := make([]byte, 32*1024)
@@ -546,9 +538,6 @@ func waitRowResult(row *vectorRow) (vectorUpstreamResult, bool) {
 	}
 }
 
-// Catalogue assignment uses approximate names. Only real field names on
-// the wire trigger HTTP-3. Stop at the empty line so body bytes never
-// trigger HTTP-4.
 func requiresBadRequest(sent []byte) bool {
 	te, cl := false, false
 	for line := range strings.SplitSeq(string(sent), "\n") {
@@ -737,7 +726,6 @@ func loadSFVectors() ([]sfVectorRow, error) {
 		}
 		for i := range rows {
 			rows[i].Name = name + " :: " + rows[i].Name
-			// Convert JSON numbers in expected into float64 as the parser returns.
 			exp, err := normalizeSFExpected(rows[i].Expected)
 			if err != nil {
 				return nil, fmt.Errorf("%s row %q: %w", name, rows[i].Name, err)
@@ -796,7 +784,6 @@ func validateProxyStatusValue(value string, wantToken string) error {
 	if !ok || (len(params) != 1 && wantToken != "proxy_configuration_error") {
 		return fmt.Errorf("Proxy-Status %q: want one error parameter, got %#v", value, item[1])
 	}
-	// BREAKER-13 allows public parameters on either side of error.
 	found := false
 	for _, param := range params {
 		pair, ok := param.([]any)
@@ -841,10 +828,10 @@ func runStructuredFieldVectors(ctx context.Context, cc *CaseContext) error {
 			if perr == nil {
 				failures = append(failures, fmt.Sprintf("%s: must_fail but parsed %#v", row.Name, got))
 			}
-		} else if row.CanFail && perr != nil {
-			// Acceptable failure per vector definition.
 		} else if perr != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", row.Name, perr))
+			if !row.CanFail {
+				failures = append(failures, fmt.Sprintf("%s: %v", row.Name, perr))
+			}
 		} else if !reflect.DeepEqual(got, row.Expected) {
 			failures = append(failures, fmt.Sprintf("%s: parsed %#v, expected %#v", row.Name, got, row.Expected))
 		}

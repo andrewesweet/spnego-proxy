@@ -189,7 +189,6 @@ func TestScriptedKDCDropsProofAnswersAndCountsProofs(t *testing.T) {
 	if fake.seen.Load() != 2 {
 		t.Fatalf("upstream KDC saw %d requests, want 2 (both requests forwarded)", fake.seen.Load())
 	}
-	// Switching the drop off lets a later proof answer through.
 	p.SetDropProofAnswers(false)
 	if err := writeKDCFrame(c, scriptTestASReq(true)); err != nil {
 		t.Fatal(err)
@@ -240,7 +239,6 @@ func TestScriptedKDCDeclinesAndCountsRenewal(t *testing.T) {
 	if p.RenewRequests() != 1 || p.RenewGranted() != 0 {
 		t.Fatalf("renew counts = %d/%d, want 1/0", p.RenewRequests(), p.RenewGranted())
 	}
-	// A non-renewal TGS request is still forwarded.
 	_ = scriptWriteTCP(t, addr, scriptTestTGSReq(false))
 	if fake.seen.Load() != 1 {
 		t.Fatalf("normal TGS request count = %d, want 1", fake.seen.Load())
@@ -292,8 +290,6 @@ func TestScriptedKDCCloseClosesAcceptedSockets(t *testing.T) {
 	}
 }
 
-// TestRelayClosesEveryConnection closes a relay while clients connect. A
-// connection that is accepted after Close has swept must not stay open.
 func TestRelayClosesEveryConnection(t *testing.T) {
 	for range 50 {
 		relay, err := startKDCProxy("127.0.0.1:1", "TEST.LOCAL", 0, KDCProxyOptions{})
@@ -305,12 +301,9 @@ func TestRelayClosesEveryConnection(t *testing.T) {
 			wg.Go(func() {
 				c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", relay.Port()), time.Second)
 				if err != nil {
-					return // it came after the end of the listener
+					return
 				}
 				defer c.Close()
-				// If a reset was lost, a byte sent to the closed socket
-				// elicits another. One byte cannot complete the four-byte
-				// frame length, so a leaked handler still waits for input.
 				end := time.Now().Add(3 * time.Second)
 				_ = c.SetReadDeadline(end.Add(-2 * time.Second))
 				var buf [1]byte
@@ -338,8 +331,6 @@ func TestRelayClosesEveryConnection(t *testing.T) {
 	}
 }
 
-// A copy of the replica proof at the primary and one distinct primary
-// retry are both allowed under BREAKER-4.
 func TestPrimaryProofCount(t *testing.T) {
 	replica := &KDCProxy{proofSeen: map[string]bool{"first": true}, proofDistinct: 1}
 	if replica.DistinctProofRequests() != 1 {

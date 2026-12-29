@@ -17,9 +17,6 @@ func init() {
 		Catches: "does not give a blocked refusal a fresh F after progress or ends a cut close-delimited body with FIN", Run: blockedRefusal})
 }
 
-// TUNNEL-9 and 12. The upstream leaves a refusal open. A long body
-// fills the client path. Open the window again well before F, then
-// observe the next stop. Only progress towards the client restarts F.
 func blockedRefusal(ctx context.Context, cc *CaseContext) error {
 	const offered = 16 << 20
 	srv, err := ptStartServer(nil, func(pc *ptConn) {
@@ -78,7 +75,6 @@ func blockedRefusal(ctx context.Context, cc *CaseContext) error {
 	before := b.passed
 	start := time.Now()
 	_ = c.SetReadDeadline(start.Add(time.Second))
-	// Leave ample room for another stalled write, even with a large TCP send queue.
 	old := br.Buffered()
 	n, err := io.CopyN(&prefix, br, 2<<20)
 	if err != nil {
@@ -93,8 +89,7 @@ func blockedRefusal(ctx context.Context, cc *CaseContext) error {
 	if b.passed <= before || b.passed >= offered || b.unacked == 0 {
 		return notMeasured("no renewed progress followed by a block (%d to %d, %d unacknowledged)", before, b.passed, b.unacked)
 	}
-	// The receiver may not see a queued FIN until it reads. Observe
-	// the sending end too, then drain to check the actual framing.
+	// A receiver may not see a queued FIN until it reads.
 	for !b.takerGone {
 		peer, err := tcpSocket(b.there, b.here)
 		if err != nil {

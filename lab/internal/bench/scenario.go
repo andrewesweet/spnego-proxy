@@ -92,15 +92,12 @@ func (r *runner) fillMeasurement(row *Row, m *measurement) {
 	markHelperLimited(row)
 }
 
-// checkFields wants the changing field with every answered request. The upstream
-// counts a wrong value as a violation, but does not know that one is missing.
 func checkFields(row *Row, cfg load.Config, m *measurement, answered int64) {
 	if got := m.upAfter.Fields - m.upBefore.Fields; cfg.Changing != nil && got < answered {
 		invalidate(row, fmt.Sprintf("%d of %d requests reached the upstream with the right %s", got, answered, changing.Name))
 	}
 }
 
-// cpusAllowed returns how many CPUs the generator and the upstream may use.
 func (m *measurement) cpusAllowed() (gen, up int) {
 	gen, up = 4, m.upAfter.CPUsAllowed
 	if m.gen != nil && m.gen.CPUsAllowed > 0 {
@@ -118,7 +115,6 @@ func markHelperLimited(row *Row) {
 	row.HelperLimited = row.GenCPUShare > helperFlagLimit || row.UpstreamShare > helperFlagLimit
 }
 
-// checkToken has MIT GSSAPI accept the newest token this row put on the wire.
 func (r *runner) checkToken(row *Row, tokens []string) {
 	if len(tokens) == 0 {
 		invalidate(row, "no token reached the upstream")
@@ -129,8 +125,6 @@ func (r *runner) checkToken(row *Row, tokens []string) {
 	}
 }
 
-// dropIfHelperLimited removes a throughput figure when the generator or the
-// upstream was too busy for it to be the proxy's.
 func dropIfHelperLimited(row *Row, metric string) {
 	if row.GenCPUShare >= helperLimit || row.UpstreamShare >= helperLimit {
 		delete(row.Metrics, metric)
@@ -159,8 +153,6 @@ func validateGenerator(row *Row, gen *load.Result) {
 	}
 }
 
-// runS1 offers a fixed rate, or with rate 0 lets every connection send its
-// next request as soon as the last one is answered.
 func (r *runner) runS1(ctx context.Context, c Contestant, budget int, mask string, rate float64, duration time.Duration, block, order int) Row {
 	name := "S1"
 	if rate == 0 {
@@ -222,7 +214,7 @@ func (r *runner) runS1(ctx context.Context, c Contestant, budget int, mask strin
 		row.Metrics["cpu_per_1k"] = row.ProxyCPU / float64(gen.Success) * 1000
 		row.Metrics["lab_cpu_per_1k"] = row.LabCPU / float64(gen.Success) * 1000
 	}
-	if rate > 0 { // at saturation the figure includes the wait for a slot
+	if rate > 0 {
 		row.Metrics["p50_ms"] = gen.Latency.P50Ms
 		row.Metrics["p99_ms"] = gen.Latency.P99Ms
 	}
@@ -295,7 +287,6 @@ func (r *runner) runS2(ctx context.Context, c Contestant, budget int, mask strin
 	upConn := m.upAfter.Connects - m.upBefore.Connects
 	row.UpstreamCount = upReq
 	row.GeneratorCount = gen.Success
-	// The upstream may or may not have read the request before the reset.
 	if upReq < gen.Success || upReq > gen.Success+row.Excused {
 		invalidate(&row, fmt.Sprintf("upstream requests %d != generator success %d", upReq, gen.Success))
 	}
@@ -323,7 +314,7 @@ func (r *runner) runS4(ctx context.Context, c Contestant, budget int, mask strin
 	row := r.initRow("S4", block, order, c, budget, mask)
 	cfg := load.Config{
 		Mode:        load.ModeS4,
-		ConnectHost: "bulk:443", // the length of echo:443
+		ConnectHost: "bulk:443",
 		Tunnels:     16,
 		Bytes:       r.opts.S4Bytes,
 		Chunk:       64 * 1024,
@@ -384,7 +375,6 @@ func (r *runner) runS4(ctx context.Context, c Contestant, budget int, mask strin
 		invalidate(&row, fmt.Sprintf("upstream violations %d", row.Violations))
 	}
 	if gen.BytesReceived > 0 {
-		// The echo sends every byte back, so the proxy relays both directions.
 		gib := float64(gen.BytesSent+gen.BytesReceived) / float64(1<<30)
 		row.Metrics["cpu_sec_per_gib"] = row.ProxyCPU / gib
 		row.Metrics["lab_cpu_sec_per_gib"] = row.LabCPU / gib
@@ -665,8 +655,6 @@ func (r *runner) runS5(ctx context.Context, c Contestant, budget int, mask strin
 	return row
 }
 
-// runS5burst dials 500 tunnels at once on a fresh proxy and records how long
-// the burst takes. Listen overflows are data here, not an invalid row.
 func (r *runner) runS5burst(ctx context.Context, c Contestant, budget int, mask string, block, order int) Row {
 	row := r.initRow("S5burst", block, order, c, budget, mask)
 	tcpBefore := sampleOtherCPU()
@@ -797,7 +785,6 @@ func (r *runner) runS5burst(ctx context.Context, c Contestant, budget int, mask 
 	return row
 }
 
-// startupSamples is how many process starts one S8 row takes the median of.
 const startupSamples = 5
 
 func (r *runner) runS8(ctx context.Context, c Contestant, budget int, mask string, block, order int) Row {
@@ -847,8 +834,6 @@ func (r *runner) runS8(ctx context.Context, c Contestant, budget int, mask strin
 	}
 	_ = p1.Stop()
 
-	// Loaded shutdown: fresh process, 16 established keep-alive connections
-	// that have each completed a GET, then SIGTERM and time the exit.
 	p2, err := env.StartProxy(pctx, c.Bin, r.kdc, r.up.addr, lim)
 	if err != nil {
 		invalidate(&row, "start loaded proxy: "+err.Error())
@@ -892,7 +877,7 @@ func (r *runner) runS8(ctx context.Context, c Contestant, budget int, mask strin
 		row.Errors.Connect++
 	}
 	row.Errors.Total = row.Errors.Connect + row.Errors.Status + row.Errors.Timeout + row.Errors.Reset + row.Errors.ShortBody + row.Errors.BadHash
-	const requests = startupSamples + 1 + 16 // timed starts, the idle GET, the loaded GETs
+	const requests = startupSamples + 1 + 16
 	row.Scheduled = requests
 	row.UpstreamCount = upReq
 	row.GeneratorCount = requests

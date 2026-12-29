@@ -64,7 +64,6 @@ func runLogEventFields(ctx context.Context, cc *CaseContext) error {
 		_ = p.Stop()
 		return err
 	}
-	// Loop, forbidden port, malformed request.
 	if _, err := sendRequestAndRead(p.Addr, "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nVia: 1.1 "+pseudo+"\r\n\r\n"); err != nil {
 		_ = p.Stop()
 		return err
@@ -110,7 +109,6 @@ func runLogEventFields(ctx context.Context, cc *CaseContext) error {
 	}
 	_ = p.Stop()
 
-	// Failed to get SPNEGO token (wrong password).
 	pw, err := copyPasswordFile(k, "wrong-password\n", 0o600)
 	if err != nil {
 		return err
@@ -134,7 +132,6 @@ func runLogEventFields(ctx context.Context, cc *CaseContext) error {
 	}
 	_ = p2.Stop()
 
-	// Failed to connect to upstream proxy: token succeeds, dial to port 1 is refused.
 	p3, err := cc.startProxy(ctx, k, "127.0.0.1:1", nil)
 	if err != nil {
 		return err
@@ -154,7 +151,6 @@ func runLogEventFields(ctx context.Context, cc *CaseContext) error {
 	}
 	_ = p3.Stop()
 
-	// Client IP not in allowlist.
 	p4, err := cc.startProxy(ctx, k, up.Addr, nil, "-allowed-ips", "10.0.0.0/8")
 	if err != nil {
 		return err
@@ -174,7 +170,6 @@ func runLogEventFields(ctx context.Context, cc *CaseContext) error {
 	}
 	_ = p4.Stop()
 
-	// Direct dial errors include path HTTP and CONNECT.
 	p5, err := cc.startProxy(ctx, k, "127.0.0.1:1", nil, "-noproxy", "*", "-connect-ports", "*")
 	if err != nil {
 		return err

@@ -111,7 +111,6 @@ func matchesMutantOnly(name string, only []string) bool {
 			}
 		}
 		if allDigits {
-			// Accept "1" or "01" for "01-name".
 			if len(t) == 1 {
 				t = "0" + t
 			}
@@ -197,7 +196,6 @@ func runMutants(args []string) int {
 	}
 	fmt.Fprintf(os.Stderr, "baseline: %d failing catalogue ids\n", len(baseFailed))
 
-	// Build every selected mutant, sequential to keep host CPU low.
 	bins := make(map[string]string, len(patches))
 	for _, p := range patches {
 		bin := filepath.Join(binDir, p.Name)
@@ -255,9 +253,6 @@ func runMutants(args []string) int {
 					unexpected = append(unexpected, r.ID)
 				}
 			}
-			// Timing-sensitive cases can flake independently of the patch.
-			// Confirm any unexpected failures by re-running only those ids on
-			// the mutant and on the unmodified binary.
 			var confirmedUnexpected []string
 			if len(unexpected) > 0 {
 				mutSet, err := runMutantConformIDs(ctx, bin, baseEnv, unexpected)

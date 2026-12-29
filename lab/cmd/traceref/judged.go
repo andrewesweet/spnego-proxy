@@ -19,10 +19,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/krb"
 )
 
-// This file has what `lab referee` needs on top of `lab trace`: the faults and
-// variants that only the contract cases judge, requests with content, more than
-// one request on a connection, and the words of the real proxies.
-
 func init() {
 	maps.Copy(faults, map[string]string{
 		"tls12-pass-end":   "TUNNEL-14: passes the client's end to a TLS 1.2 upstream",
@@ -78,7 +74,6 @@ func init() {
 	})
 }
 
-// printNames writes what -fault and -variant take, as lab referee reads it.
 func printNames() {
 	for kind, names := range map[string]map[string]string{"fault": faults, "variant": variants} {
 		for name, what := range names {
@@ -89,7 +84,6 @@ func printNames() {
 
 func (a *auth) proofFirst() bool { return a.variant == "proof-first" || a.variant == "proof-copy" }
 
-// patience is how long one message waits for the KDC.
 func (a *auth) patience(at *attempt) time.Duration {
 	switch {
 	case a.variant == "short-kdc", a.variant == "proof-first":
@@ -100,7 +94,6 @@ func (a *auth) patience(at *attempt) time.Duration {
 	return 5 * time.Second
 }
 
-// copyProof sends a counted copy of a proof over a connection of its own.
 func (a *auth) copyProof(at *attempt, msg []byte, addr string) {
 	if !a.countCopy(at) {
 		return
@@ -113,16 +106,14 @@ func (a *auth) copyProof(at *attempt, msg []byte, addr string) {
 	_ = c.SetDeadline(time.Now().Add(time.Second))
 	_, _ = c.Write(append(binary.BigEndian.AppendUint32(nil, uint32(len(msg))), msg...))
 	_ = c.(*net.TCPConn).CloseWrite()
-	_, _ = io.Copy(io.Discard, c) // the answer is that to the other copy
+	_, _ = io.Copy(io.Discard, c)
 }
 
-// askBare is the AS request without a proof that two faults make at the wrong time.
 func (a *auth) askBare(at *attempt) {
 	body, nonce := a.body(0, []string{"krbtgt", a.realm})
 	_, _ = a.ask(at, message(krb.TagASReq, nil, body), krb.TagASRep, nil, 0, nonce)
 }
 
-// span is the part of C or Z that a proxy with this fault waits for.
 func (a *auth) span(d time.Duration, fault string, num, den time.Duration) time.Duration {
 	if a.fault == fault {
 		return d * num / den
@@ -130,7 +121,6 @@ func (a *auth) span(d time.Duration, fault string, num, den time.Duration) time.
 	return d
 }
 
-// badLimits checks the ranges of the flags (BREAKER-9 and 15).
 func (a *auth) badLimits() bool {
 	if a.fault == "flag-limits" {
 		return a.n > math.MaxInt32
@@ -138,7 +128,6 @@ func (a *auth) badLimits() bool {
 	return a.m < 0 || a.m > math.MaxUint32 || a.z <= 0
 }
 
-// setUp reads the flags of the login as the real proxies do.
 func (a *auth) setUp(proxy string) error {
 	if a.spn == "" {
 		host, _, _ := net.SplitHostPort(proxy)
@@ -172,7 +161,6 @@ func (a *auth) setUp(proxy string) error {
 	return nil
 }
 
-// words are the bodies of the real proxies' answers.
 var words = map[string][2]string{
 	"dns_error":                 {"The proxy could not resolve the target host name.", "Verify the target host name and the DNS configuration of this host."},
 	"dns_timeout":               {"The proxy timed out resolving the target host name.", "Verify the DNS configuration of this host and network connectivity to the DNS resolver."},
@@ -194,7 +182,6 @@ var words = map[string][2]string{
 		"The proxy will automatically retry after a cooldown period. Check Kerberos credentials and the KDC. Run 'klist' to verify ticket status."},
 }
 
-// say is the content of a refusal. The other causes have words of this file's own.
 func say(cause, why string) string {
 	if why == "" {
 		why = cause
@@ -206,11 +193,6 @@ func say(cause, why string) string {
 	return fmt.Sprintf("spnego-proxy error: %s\n\n%s\n\nSuggested action: %s\n", cause, w[0], w[1])
 }
 
-// Requests after the first on a client's connection. The first one has started
-// the reader, so everything is in the client's buffer.
-
-// take waits until want of what the client sent is there, and removes it. want
-// gives the length, or -1 to wait for more. ok is false if that will never be.
 func (x *exchange) take(want func(held []byte) int) (out []byte, ok bool) {
 	c := x.client
 	for {
@@ -241,7 +223,6 @@ func (x *exchange) nextHead() (string, bool) {
 	return string(head), ok
 }
 
-// content reads what the request declares. Only a Content-Length up to B is known.
 func (x *exchange) content(fields map[string][]string) (body []byte, ok bool) {
 	cl := fields["content-length"]
 	if len(fields["transfer-encoding"]) > 0 || len(cl) > 1 {
@@ -262,7 +243,6 @@ func (x *exchange) content(fields map[string][]string) (body []byte, ok bool) {
 	})
 }
 
-// plainHead is the header section of a request that is no CONNECT.
 func (x *exchange) plainHead(method, line string, u uri, fields map[string][]string, length int, reused bool) string {
 	var b strings.Builder
 	t := x.s.spoil(method, u, false)
@@ -286,9 +266,7 @@ func (x *exchange) plainHead(method, line string, u uri, fields map[string][]str
 	return b.String()
 }
 
-// plain reports whether a request line is one that get or echo serves, and what
-// its target is. A target can hold any octet but SP and controls, so the line
-// is not split at other white space.
+// A request target may hold any octet except SP and controls, so the line splits only at SP.
 func (s *server) plain(line string, fields map[string][]string) (method string, u uri, ok bool) {
 	parts := strings.Split(line, " ")
 	if len(parts) != 3 || parts[0] == "CONNECT" || parts[0] == "OPTIONS" && terminal(fields) {
@@ -298,7 +276,6 @@ func (s *server) plain(line string, fields map[string][]string) (method string, 
 	return parts[0], u, ok
 }
 
-// persists reports whether the connection may carry a further request.
 func persists(line string, fields map[string][]string) bool {
 	if !strings.HasSuffix(line, " HTTP/1.1") && !strings.HasPrefix(line, "HTTP/1.1 ") {
 		return false
@@ -312,8 +289,6 @@ func persists(line string, fields map[string][]string) bool {
 	}
 	return true
 }
-
-// The second CONNECT of two faults.
 
 func (x *exchange) wrongAgain(asked, token string) (string, string) {
 	switch x.s.fault {
@@ -329,7 +304,6 @@ func (x *exchange) wrongAgain(asked, token string) (string, string) {
 	return asked, token
 }
 
-// leak returns the further field of the log line that three faults write.
 func (x *exchange) leak() (name, raw string) {
 	token := base64.StdEncoding.EncodeToString(x.had.token)
 	switch x.s.fault {
@@ -352,8 +326,6 @@ func (x *exchange) leak() (name, raw string) {
 	return "", ""
 }
 
-// stall is the variant slow-relay: a pause whenever the bytes passed on in one
-// direction have doubled, so there are few however long a tunnel lives.
 func (x *exchange) stall(dir int) {
 	const first, pause = 96 << 10, 430 * time.Millisecond
 	if x.s.variant != "slow-relay" {

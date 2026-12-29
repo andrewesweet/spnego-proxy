@@ -12,20 +12,15 @@ import (
 	"unsafe"
 )
 
-// isolated lists the commands that send proxy traffic, a contestant's own
-// tests included: on the host path a closed port times out instead of refusing,
-// which fails two of the Go proxy's tests. They run in a private
-// network namespace, because WSL's mirrored networking routes 127.0.0.1 through
-// a Hyper-V adapter: the same relay job took 8.3 s there and 2.6 s on a real
-// loopback, and hid most of what splice saves.
-//
-// The namespace has no route out, so a contestant's build must work offline.
+// WSL's mirrored networking routes 127.0.0.1 through a Hyper-V adapter, and a closed
+// port on the host path times out instead of refusing. These commands run in a
+// private network namespace with no route out.
 var isolated = map[string]bool{
 	"bench": true, "check": true, "conform": true, "mutants": true, "native": true, "selftest": true,
 }
 
 const (
-	netEnv         = "LAB_NET" // "host" skips isolation; the lab sets "private" for the inner process
+	netEnv         = "LAB_NET"
 	capBindService = 10
 	capNetAdm      = 12
 	capNetRaw      = 13
@@ -33,8 +28,6 @@ const (
 	siocsflags     = 0x8914
 )
 
-// isolate reports done=true when it ran the command in an inner process and
-// code is that process's exit status. It never falls back to the host network.
 func isolate(args []string) (code int, done bool) {
 	if !isolated[args[0]] {
 		return 0, false
@@ -47,8 +40,6 @@ func isolate(args []string) (code int, done bool) {
 			fmt.Fprintln(os.Stderr, "lab: bring up private loopback:", err)
 			return 1, true
 		}
-		// The namespace has no route out, so any other address fails at once.
-		// Tests of dial timeouts use 192.0.2.0/24 and need silence instead.
 		if out, err := exec.Command("ip", "route", "add", "192.0.2.0/24", "dev", "lo").CombinedOutput(); err != nil {
 			fmt.Fprintf(os.Stderr, "lab: add a silent test network: %v: %s\n", err, out)
 			return 1, true
@@ -65,10 +56,9 @@ func isolate(args []string) (code int, done bool) {
 		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET,
 		UidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getuid(), HostID: os.Getuid(), Size: 1}},
 		GidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getgid(), HostID: os.Getgid(), Size: 1}},
-		AmbientCaps: []uintptr{capNetAdm, capNetRaw, capBindService}, // delay, packet record, private DNS on port 53
+		AmbientCaps: []uintptr{capNetAdm, capNetRaw, capBindService},
 		Pdeathsig:   syscall.SIGTERM,
 	}
-	// A terminal's Ctrl-C reaches the inner process directly.
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
 	if err := cmd.Start(); err != nil {
@@ -116,13 +106,11 @@ func loopbackUp() error {
 	return nil
 }
 
-// limitSocketBuffers keeps bulk traffic out of the kernel's limit on TCP memory.
-// Linux lets every socket grow to 6 MiB in and 4 MiB out, and the limit is one
-// for the whole machine. Bulk runs reached it: the kernel then dropped segments,
-// and whichever proxy was running waited 200 ms or more for each retransmission.
+// Linux lets every socket grow to 6 MiB in and 4 MiB out under a machine-wide
+// TCP memory limit; bulk runs reached it and lost segments to retransmissions.
 func limitSocketBuffers() error {
 	if os.Getenv(netEnv) != "private" {
-		return nil // these settings would be the host's own
+		return nil
 	}
 	for name, value := range map[string]string{"tcp_rmem": "4096 131072 1048576", "tcp_wmem": "4096 16384 1048576"} {
 		if err := os.WriteFile("/proc/sys/net/ipv4/"+name, []byte(value), 0); err != nil {
@@ -132,9 +120,6 @@ func limitSocketBuffers() error {
 	return nil
 }
 
-// addDelay makes every packet on the private loopback take half of rtt, so the
-// client, the proxy and the upstream seem to be on different machines. It
-// refuses to touch the host's own loopback.
 func addDelay(rtt time.Duration) error {
 	if os.Getenv(netEnv) != "private" {
 		return errors.New("an emulated delay needs the private network namespace")

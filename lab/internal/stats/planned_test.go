@@ -7,8 +7,6 @@ import (
 )
 
 func TestPlannedMetrics(t *testing.T) {
-	// With n non-zero differences all of one sign, exact p = 2^(1-n).
-	// The third metric would change alpha's multiplier from two to three.
 	var samples []Sample
 	for i := range 8 {
 		a := map[string]float64{"alpha": 2, "beta": 1, "other": 1}
@@ -50,9 +48,6 @@ func TestPlannedMetrics(t *testing.T) {
 }
 
 func TestPlannedMissingPairs(t *testing.T) {
-	// a/b has four nonzero differences (p = 1/8). The two pairs with c
-	// are incomplete. Counting a/c's partial p = 1/16 would incorrectly
-	// lower a/b's adjusted value to 1/4. Dropping both would give 1/8.
 	var samples []Sample
 	for i := range 8 {
 		a := 1.0

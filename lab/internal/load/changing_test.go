@@ -16,8 +16,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/upstream"
 )
 
-// startFieldRelay is a proxy that hands the header of each request to edit,
-// with the header of the request before it on the same connection.
 func startFieldRelay(t *testing.T, to string, edit func(head, before []string) []string) string {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

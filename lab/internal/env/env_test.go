@@ -267,7 +267,6 @@ func TestGoProxyTokenVerifyAndFlippedByte(t *testing.T) {
 		t.Fatal("flipped token was accepted")
 	}
 
-	// The next request has the same ticket and another authenticator.
 	if code, _, _ := proxyGET(t, p.Addr, "http://any/bytes/256?seed=4"); code != 200 {
 		t.Fatalf("second GET status=%d", code)
 	}
@@ -423,8 +422,6 @@ func TestContextCancellationStopsProxy(t *testing.T) {
 func TestSignalAndWait(t *testing.T) {
 	k := startKDC(t)
 	p, _ := startProxyFor(t, k, Limits{Workers: 1, MemoryMax: "128M", TasksMax: 64}, nil)
-	// StartProxy only waits for the listener, which exists before main installs
-	// its signal handler. Serve one request so SIGTERM reaches that handler.
 	code, _, body := proxyGET(t, p.Addr, "http://any/bytes/64?seed=signal")
 	if code != 200 || len(body) != 64 {
 		t.Fatalf("warm-up GET status=%d len=%d", code, len(body))

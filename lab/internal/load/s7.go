@@ -35,7 +35,6 @@ type s7Probe struct {
 	status bool
 }
 
-// S7Steps are the lengths of the steps. The first one starts Lead after measure_start.
 func (c *Config) S7Steps() []time.Duration {
 	return []time.Duration{c.StepDuration, c.StepDuration, c.StepDuration, c.StepDuration, c.FinalDuration}
 }
@@ -61,8 +60,6 @@ func runS7(ctx context.Context, cfg *Config, res *Result) error {
 	base := time.Now().Add(cfg.Lead)
 	totalDur := 4*cfg.StepDuration + cfg.FinalDuration
 
-	// The probe client keeps its own connection and offers 50 requests per second
-	// before, during and after the overload.
 	var probeWG sync.WaitGroup
 	var probes []s7Probe
 	probeWG.Add(1)

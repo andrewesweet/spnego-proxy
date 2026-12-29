@@ -1,6 +1,3 @@
-// Command loadgen is the lab's separate-process open-loop load generator.
-// It writes one JSON event object per line (S5 phases) and a final result
-// object with type "result" to stdout. It never imports contestant code.
 package main
 
 import (
@@ -110,8 +107,6 @@ func main() {
 		_ = enc.Encode(ev)
 		outMu.Unlock()
 		if ev.Phase == "measure_start" {
-			// Give the runner a window to snapshot proxy/upstream counters after
-			// warm-up and before the first timed arrival.
 			time.Sleep(50 * time.Millisecond)
 		}
 	}

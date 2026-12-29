@@ -76,7 +76,7 @@ G='TGS GrantService Read Success '
 H=A+P+Y
 S=H+G+'Forward '
 U=S+T*5+'Forward Refresh '
-V=S+T*15+'Forward Refresh ' # with mode='long'
+V=S+T*15+'Forward Refresh '
 def fault(f,route,**args):
     path('f_'+f,route,fault=f,**args)
 fault('stale',B+'Probe',clients=3)
@@ -161,7 +161,6 @@ path('w_eShort',S+T*15+F+'Refuse','~Held /\\ Open /\\ Usable',mode='long',short=
 bad='TGS OtherError Read '+D
 named='TGS NamedError Read '+D
 said=lambda status,retry: f'detail[2].status={status} /\\ detail[2].retry={retry}'
-# An unusable reply has the same disposition as an unnamed final error.
 unusable = r"""event'#"OtherError" \/ detail'[1]="error" """
 badProof=A+P+'OtherError Read '+D
 path('w_unusableProof',badProof,r'x.proofs=1 /\ x.count=1 /\ x.marked=None /\ '+said(503,1),tries=2,extra=unusable)
@@ -221,8 +220,6 @@ path('w_joinRefresh',U+'Challenge Join AS Preauth Read '+P+Y+G+'ResendUpstream',
 path('w_repeated',A+J+P+Y+G+'Forward Forward','Cardinality(audit.seen)=2')
 path('w_close',B+T*2+'Probe '+P+Y+G+'Forward','~Open /\\ x.count=0',clients=3)
 
-# Hand walks with the default threshold, a single KDC and pre-authentication.
-# One time unit is 15 seconds for L and C. Calls and reads may share a tick.
 def walk(name, route, goal, clients, extra="TRUE", n=3, **args):
     one = r"""(event' \in {"AS","Proof","TGS"} => detail'[1]="primary")"""
     path('w_walk'+name, route, goal, clients=clients, n=n,
@@ -309,7 +306,6 @@ recording('marked',(arr,proof,reject,('PrimaryProof',('primary','P')),stopped(1)
 recording('stopped',(arr,proof,('Reject',('24','other')),stopped(1),again,stopped(2)),3)
 recording('hidden',(arr,proof,('Reject',('24','other')),refusal,again,stopped(2)),3)
 
-# 16. A 407 to the first message, or to a second one from a ticket just granted.
 grant=(('AS',('other','-')),('Preauth',('25','other')),proof,('Accept',('accept','other')),
        ('TGS',('primary',1)),('GrantService',('service','primary')))
 first=(arr,*grant,('Forward',1,(0,1)),('Challenge',(1,)))
@@ -332,7 +328,6 @@ path('w_timeoutJoin',A+'Seek '+T*2+J+'Timeout Refuse Refuse','x.count=1')
 path('w_rejectLift',A+P+R+D+'File '+A+P+R+'PrimaryProof '+Y+'TGS Failure',
      'x.marked=None',extra=Q)
 
-# 6(d), 7. The home ticket can serve via a retained referral.
 via=H+'TGS Referral Read ForeignTGS GrantService Read '
 unsent=H+bad+T*5+A+'Renew RefuseTGT Read '
 barred=H+bad+T*5+A+P+R+G+'Forward '+A+'TGS RefuseTGT Read TGS'
@@ -353,7 +348,6 @@ fault('wrongRow',H+bad+T*5+A+P+R+G,fixed=True)
 case('f_dropGrant',success.replace('Refuse',''),clients=1,short=True,
      live='P6',mode='fast',fault='dropGrant',safe=False)
 
-# 16. A held ticket that the upstream refuses. Client 1 got the ticket in its attempt.
 swap='Challenge Replace '+G+'ResendUpstream '
 path('w_407fresh',S+'Challenge ResendUpstream Complete','x.tid=1 /\\ r[1].sent=2')
 path('w_407replace',S+'Forward '+swap+'Complete','x.tid=2 /\\ x.seq=1 /\\ r[2].sent=2')
@@ -374,7 +368,6 @@ fault('third407',S+'Challenge ResendUpstream Challenge ResendUpstream')
 fault('drop407',S+'Forward Challenge',extra=two,n=3)
 fault('login407',S+'Forward Challenge Replace AS',extra=two)
 
-# 15. The limit on password proofs.
 lost=A+P+D
 path('w_tired',lost+'Refuse '+T*3+A+P,'x.proofs=1 /\\ t=3',tries=1,n=3,clients=3)
 path('w_tiredRest',lost+T+'Refuse',said(503,2),tries=1,n=3)
@@ -390,7 +383,6 @@ fault('shortPause',lost+T*2+A+P,tries=1,n=3)
 fault('shortRetry',A+P+D,tries=1,n=1)
 fault('editTries',lost+'File '+A+P,tries=1,n=3)
 
-# 3. The proxy no longer waits for an answer, and the attempt goes on or ends at once.
 quiet='Abandon '
 doubt=H+'TGS RefuseTGT Read '+D+A
 path('w_quitDoubt',doubt+'AS '+quiet+G+'Forward','x.seq=1 /\\ Held /\\ x.count=0',n=3,extra=answer('44'))
@@ -411,7 +403,6 @@ fault('lateGrant',A+P+quiet+'Late')
 fault('dawdle',A+ask+T)
 path('f_quitEmpty',U+'Renew '+quiet+G,fault='emptyRefresh')
 
-# A mutant must fail its own check. A parser or JVM error never counts.
 checks = {
     "S11 refusal or duplicate": "407",
     "S3 stale read": "admissionOnly",
@@ -466,8 +457,6 @@ checks = {
 }
 expected = {'f_'+f: reason for reason,names in checks.items() for f in names.split()}
 expected['trace_legal']=expected['trace_stopped']=expected['trace_again']=expected['trace_plain']='Unmatched'
-# Small independent clocks and cache model. The witness must reach a
-# successful retry after replacement and issue all four tokens.
 for fault_name, invariant in {
     'none': 'pass', 'reopen': 'Cooldown', 'wallTimer': 'Cooldown',
     'staleCache': 'Cache', 'keepUnusable': 'Service', 'skipFailure': 'Service',

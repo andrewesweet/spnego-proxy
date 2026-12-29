@@ -17,15 +17,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// This file holds the black-box contract cases for TUNNEL-19, the clients
-// above K, and the limits W, F and Q that go with them. It also checks the
-// refusal shape of TUNNEL-8 and 9 and the signal behaviour of TUNNEL-17.
-//
-// The cases use a live fixture: a fresh KDC with a counting relay, a recording
-// upstream proxy and the contestant binary. A refusal may be up to 1 s late,
-// but never early. Failures from independent checks are joined so that one run
-// reports all of them.
-
 const (
 	placeW   = 3 * time.Second
 	placeF   = 5 * time.Second
@@ -41,9 +32,6 @@ type placeRawResponse struct {
 	endAt    time.Time
 }
 
-// placeReadRaw reads from conn until EOF, a non-timeout error, or a deadline.
-// firstDeadline bounds the first byte. After that byte arrives the read gets
-// afterFirst to finish. A timeout before any byte leaves firstAt zero.
 func placeReadRaw(conn net.Conn, firstDeadline time.Time, afterFirst time.Duration) placeRawResponse {
 	_ = conn.SetReadDeadline(firstDeadline)
 	var res placeRawResponse
@@ -122,9 +110,6 @@ func placeCheckWaitTiming(label string, elapsed time.Duration) error {
 	return nil
 }
 
-// placeValidateRefusal checks one refusal and the end of its connection. For
-// HEAD it also checks that no content follows the header section. It returns
-// the parsed status when one was present.
 func placeValidateRefusal(label string, r placeRawResponse, headOnly bool, wantStatus int, wantError string, requireClose bool) (int, error) {
 	var fails []error
 	add := func(format string, args ...any) {
@@ -312,9 +297,6 @@ func placeDrainWrites(conn net.Conn, label string) error {
 	return nil
 }
 
-// ---------------------------------------------------------------------------
-// Wait, refusal shape, HEAD, silent, FIN, no contact and no second reply.
-
 func runRulePlacesWait(ctx context.Context, cc *CaseContext) error {
 	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
@@ -431,9 +413,6 @@ func runRulePlacesWait(ctx context.Context, cc *CaseContext) error {
 	return errors.Join(failures...)
 }
 
-// ---------------------------------------------------------------------------
-// Deny immediately at K, even when the proxy is full.
-
 func runRulePlacesDeny(ctx context.Context, cc *CaseContext) error {
 	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
 	if err != nil {
@@ -491,9 +470,6 @@ func runRulePlacesDeny(ctx context.Context, cc *CaseContext) error {
 	}
 	return errors.Join(failures...)
 }
-
-// ---------------------------------------------------------------------------
-// Q=64, the listen queue, and Q places held until the final drain F.
 
 func runRulePlacesQueue(ctx context.Context, cc *CaseContext) error {
 	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
@@ -635,8 +611,6 @@ func runRulePlacesQueue(ctx context.Context, cc *CaseContext) error {
 			failures = append(failures, notMeasured("count proxy sockets at W+F-1s: %w", serr))
 		}
 		if len(early.data) == 0 && early.timedOut {
-			// The queued client must eventually be served or refused after a Q
-			// place frees at F, then wait W again.
 			deadline := t0.Add(placeW + placeF + placeW + 2*time.Second)
 			res := placeReadRaw(qconn, deadline, placeTol)
 			if len(res.data) == 0 {
@@ -662,10 +636,6 @@ func runRulePlacesQueue(ctx context.Context, cc *CaseContext) error {
 	}
 	return errors.Join(failures...)
 }
-
-// ---------------------------------------------------------------------------
-// Signal while clients wait, a drain that outlives the signal, and D cutting
-// a drain before F.
 
 func placeSignalScenarioDrain(ctx context.Context, cc *CaseContext) error {
 	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{})
@@ -698,9 +668,6 @@ func placeSignalScenarioDrain(ctx context.Context, cc *CaseContext) error {
 	baseConns, baseReqs := up.Connections(), len(up.Requests())
 	var failures []error
 
-	// A client refused before the signal stays in its final drain. The
-	// process must not end before that drain, and the wait of a client that
-	// arrives at the signal must end at once.
 	firstAt := time.Now()
 	first, err := ptDialProxy(ctx, p.Addr)
 	if err != nil {

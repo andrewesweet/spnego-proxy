@@ -12,16 +12,13 @@ import (
 	"time"
 )
 
-// HeaderField is one header field line, preserving its received name case and
-// order. This lets cases assert duplicate same-name field lines in order.
 type HeaderField struct {
 	Name  string
 	Value string
 }
 
-// Message is one parsed HTTP request or response. Body is de-framed.
 type Message struct {
-	Proto       string // e.g. HTTP/1.1
+	Proto       string
 	RequestLine string
 	StatusLine  string
 	Method      string
@@ -127,8 +124,8 @@ func parseStatusLine(line string) (proto string, code int, reason string, err er
 	return parts[0], code, reason, nil
 }
 
-// parseRequestLine splits at SP alone. A target may hold octets that Unicode
-// counts as white space (HTTP-19).
+// HTTP splits at SP alone; a target may hold octets Unicode counts as white
+// space.
 func parseRequestLine(line string) (method, target, proto string, err error) {
 	parts := strings.Split(line, " ")
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || !strings.HasPrefix(parts[2], "HTTP/") ||
@@ -155,7 +152,6 @@ func parseChunked(br *bufio.Reader) ([]byte, []HeaderField, error) {
 			return body.Bytes(), nil, fmt.Errorf("bad chunk size %q", sizePart)
 		}
 		if n == 0 {
-			// Read trailers until the blank line.
 			var trailers []HeaderField
 			for {
 				tline, err := readLineLimited(br, 1<<20)
@@ -230,15 +226,11 @@ func contentLength(fields []HeaderField) (int64, bool, error) {
 	return n, seen, nil
 }
 
-// ReadResponse reads one response from br. connect is true when the request was
-// CONNECT so a 2xx response has no HTTP body (the tunnel begins immediately).
 func ReadResponse(br *bufio.Reader, connect bool) (*Message, error) {
 	return ReadResponseFor(br, connect, "")
 }
 
-// ReadResponseFor reads one response to a request whose method is method.
-// A HEAD response ends at the empty line whatever its framing headers say,
-// so the caller does not consume bytes that belong to the next response.
+// A HEAD response ends at the empty line whatever its framing headers say.
 func ReadResponseFor(br *bufio.Reader, connect bool, method string) (*Message, error) {
 	m := &Message{}
 	line, err := readLineLimited(br, 1<<20)
@@ -285,7 +277,6 @@ func ReadResponseFor(br *bufio.Reader, connect bool, method string) (*Message, e
 		m.Body = buf
 		return m, nil
 	}
-	// Close-delimited response body.
 	body, err := io.ReadAll(br)
 	if err != nil {
 		return m, err
@@ -294,8 +285,6 @@ func ReadResponseFor(br *bufio.Reader, connect bool, method string) (*Message, e
 	return m, nil
 }
 
-// ReadRequest reads one request from br. If headOnly is true, the body framing
-// is not consumed; the caller reads body bytes separately.
 func ReadRequest(br *bufio.Reader, headOnly bool) (*Message, error) {
 	m := &Message{}
 	line, err := readLineLimited(br, 1<<20)
@@ -340,8 +329,6 @@ func ReadRequest(br *bufio.Reader, headOnly bool) (*Message, error) {
 	return m, nil
 }
 
-// readUntil reads from r until marker is found (inclusive) or n bytes are read
-// or EOF. Exactly one of marker/n/eof is used.
 func readUntil(r *bufio.Reader, marker []byte, n int64, eof bool, timeout time.Duration) ([]byte, error) {
 	if marker == nil && n == 0 && !eof {
 		return nil, errors.New("readUntil: no bound")

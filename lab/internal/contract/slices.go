@@ -7,14 +7,12 @@ import (
 	"path/filepath"
 )
 
-// Slice is one step of a port: what it builds and the P0 rules it must meet.
 type Slice struct {
 	Name   string   `json:"slice"`
 	Builds string   `json:"builds"`
 	IDs    []string `json:"ids"`
 }
 
-// LoadSlices reads lab/contract/slices.json, in build order.
 func LoadSlices() ([]Slice, error) {
 	dir, err := ContractDir()
 	if err != nil {
@@ -31,8 +29,6 @@ func LoadSlices() ([]Slice, error) {
 	return slices, nil
 }
 
-// IDsThrough returns the P0 rules with the given gate that a port must meet
-// once it has finished the named slice, which includes the earlier slices.
 func (c *Catalogue) IDsThrough(name, gate string) ([]string, error) {
 	slices, err := LoadSlices()
 	if err != nil {
