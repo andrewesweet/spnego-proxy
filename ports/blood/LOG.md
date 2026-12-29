@@ -1275,3 +1275,44 @@ step is to compare line by line, so that only the changed field is parsed.
 four too. The proxy is right: since HTTP-17 a response head may have 1 MiB, and the check
 still sent 8. A legal head fits into the send buffer of the kernel, so nothing blocked.
 The check now runs in a network namespace of its own with small buffers.
+
+### After the filter race: only the changed line is parsed
+
+Both ideas stayed. `slow` took the S6 peak from 165 to 76 MiB on the laptop, and `plain`
+gave 1.047 on S1max, a little below the 5 % that a named metric needs.
+
+The next step from above is now in. The proxy goes through the new head and the last one
+side by side. It first compares all that is left at once. If that differs, it goes line by
+line: an equal line keeps its field, and any other line is parsed. After a parsed line it
+tries the rest at once again. Lines are compared at the same place in the list, so a
+line that is new or gone sends the lines behind it through the parser once.
+
+One client, four usual fields and one trace id, fresh profile each, instructions for each
+request with the wait for it:
+
+| Program | Same trace id | A new one each time |
+| --- | --- | --- |
+| Before round five | 42,500 | 42,560 |
+| Both ideas | 38,420 | 41,750 |
+| Line by line | 39,090 | 40,420 |
+
+- With a new trace id the gain grows from 800 to 2,140 instructions.
+- With equal heads it falls from 4,080 to 3,410. Reading the head costs about 200 more.
+  The rest comes from the profile, which made the compiler inline other functions. All
+  of it is about half a percent of S1max. The race decides whether that shows.
+- A random test compares 4,000 pairs of heads with a parse of the second one alone. Nine
+  planted faults: six fail a test at once, and a seventh needed one more test. The other
+  two only make the proxy slower.
+
+### The review of round five
+
+| Finding | Answer |
+| --- | --- |
+| A blocked refusal of a CONNECT ends after five seconds without a last attempt (TUNNEL-9 and 12). With the limit for unsent bytes the socket takes bytes for some time before it reports so | Right, and the gap is older than `slow`. The proxy now tries once more at the limit. If bytes get out, the five seconds start again |
+| The check of the blocked agreement asks for more than TUNNEL-16. The head is no progress for the idle clock | Right about the check. The client now keeps that clock going, so only the write clock depends on the head |
+| The test of the limit for unsent bytes uses sockets that have no such limit | Right. It now uses a TCP connection and asks the kernel for the limit |
+
+**Open question, not from this round:** since 27 December each write of the agreement
+restarts the idle clock too, and the README says so. The definition of progress in the
+rules leaves the 2xx head out. So a tunnel in which only the head moves lives longer than
+the rules allow. No case of the lab finds that. We left it as it is until somebody decides.
