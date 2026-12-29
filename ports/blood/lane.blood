@@ -382,9 +382,7 @@ fn Guard.begin(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, challeng
 }
 
 /// Whether an upstream that refused this token says nothing about the ticket of now.
-fn Guard.is_past(g: Guard, t: Refused) -> bool needs { std.sys.Clock } {
-    t.joined || (g.ready() && t.generation != g.generation)
-}
+fn Guard.is_past(g: Guard, t: Refused, ready: bool) -> bool { t.joined || (ready && t.generation != g.generation) }
 
 fn Guard.request(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, q: TokenAsk)
     needs { Kdc, std.sys.Clock, Passwords, Log } {
@@ -402,7 +400,7 @@ fn Guard.request(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, q: Tok
             }
         },
         .Retry { from, token } => {
-            if g.is_past(token) {
+            if g.is_past(token, ready) {
                 g.answer(hub, from, false, if ready { try g.issue() } else { .Err(.Unavailable) })
                 return
             }
@@ -412,7 +410,7 @@ fn Guard.request(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, q: Tok
             }
         },
         .Report { token } => {
-            if ready && !g.is_past(token) { let _ = g.begin(hub, work, true) }
+            if ready && !g.is_past(token, ready) { let _ = g.begin(hub, work, true) }
         },
     }
 }
