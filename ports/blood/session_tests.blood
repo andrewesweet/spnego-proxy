@@ -1412,6 +1412,8 @@ test "the room of a client counts from one long answer to the next only if it is
             assert s.drive(cfg, false, 900 * SECOND) is .Nothing
             let _ = drain(mut s.client)
             s.wrote(Taken { server: false, client: true }, 900 * SECOND)
+            // The start of an answer sets no limit, because it may be a short one.
+            assert s.most_unsent() == 0
             takes(mut s, HEAD_READ, 900 * SECOND)
             assert s.most_down() == (if fast { MOST_HELD } else { FIRST_ROOM })
             // The pause between the answers says nothing about the client.
