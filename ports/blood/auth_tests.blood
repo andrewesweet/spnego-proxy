@@ -11,6 +11,8 @@ enum Mood {
     NoService
     Doubt
     LostLogin
+    NoProof
+    Expired
     Skew
     BadKey
     EndedLogin
@@ -43,7 +45,7 @@ fn on_login(mut s: Seen) -> Ticket fails { KdcError } {
     if s.mood is .Down { fail KdcError { text: "Cannot contact any KDC" } }
     if s.mood is .Rejects { fail KdcError { proof: true, rejected: true, text: "Preauthentication failed" } }
     if s.mood is .Skew { fail KdcError { proof: true, accepted: true, text: "Clock skew too great" } }
-    Ticket { handle: s.logins, start: 0, end: if s.mood is .EndedLogin { 0 } else { 6 * KDC_HOUR }, proof: true }
+    Ticket { handle: s.logins, start: 0, end: if s.mood is .EndedLogin { 0 } else { 6 * KDC_HOUR }, proof: !(s.mood is .NoProof) }
 }
 
 /// KRB5_CRYPTO_INTERNAL, which libkrb5 gives for a session key of the wrong length.
@@ -53,6 +55,7 @@ fn on_fetch(mut s: Seen, tgt: Ticket) -> Ticket fails { KdcError } {
     s.fetches += 1
     match s.mood {
         .Doubt => fail KdcError { code: 44, text: "key version unavailable" },
+        .Expired => fail KdcError { code: 32, text: "Ticket expired" },
         .NoService => fail KdcError { code: 7, text: "Server not found" },
         .BadKey => fail problem_from(CRYPTO_INTERNAL, false, std.bytes.Bytes.zeroed(1)),
         .EndedService => Ticket { handle: 99, start: 0, end: 0 },
@@ -299,15 +302,19 @@ test "the service name takes either separator" {
     assert normal_spn("HTTP") == "HTTP"
 }
 
-fn burst(n: u64, move g: Guard) -> Vec<Result<str, TokenError>>
-    needs { Kdc, Log, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+fn token_hub(move g: Guard) -> Hub needs { std.sys.Poll } fails { std.sys.IoError } {
     let boxes: Vec<Mailbox> = Vec.new_linear()
     open_lanes(1, mut boxes) catch { std.sys.IoError { kind, path } => {
         free_boxes(move boxes)
         fail std.sys.IoError { kind, path }
     } }
     let config = Config { upstream: "", pseudonym: "", connect_ports: [], allowed: AllowList { blocks: [] }, noproxy: NoProxy.parse("") }
-    let hub = Hub.new(move config, std.os.from_raw(-1), move boxes, move g)
+    Hub.new(move config, std.os.from_raw(-1), move boxes, move g)
+}
+
+fn burst(n: u64, move g: Guard) -> Vec<Result<str, TokenError>>
+    needs { Kdc, Log, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let hub = token_hub(move g)?
     let results: Vec<Result<str, TokenError>> = []
     scope {
         std.tasks.for_n_unordered(n, n, { i =>
@@ -701,5 +708,203 @@ test "a grant that has already ended is a failure and is not kept" {
         assert (try g.token()).is_ok()
         assert g.breaker.failures == 0 && KdcScript.seen().logins == 2
         g.close()?
+    }
+}
+
+/// Each file that is opened takes as long as a read of the password may.
+layer std.sys.Fs.Slow: std.sys.Fs needs { std.sys.Fs, ClockScript } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        ClockScript.pass(FILE_WAIT)
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+/// The clock moves on by the length of a password read at each look.
+layer std.sys.Clock.Hurried: std.sys.Clock needs { std.sys.Clock, ClockScript } {
+    fn now() -> u64 {
+        ClockScript.pass(FILE_WAIT)
+        std.sys.Clock.now()
+    }
+    ..
+}
+
+test "a password that took too long to read is no password" {
+    provide { std.sys.MemFs, std.sys.Clock.Scripted } {
+        write_secret("/example", "one")?
+        for waited in [0u64, FILE_WAIT] {
+            let reader = PasswordReader.new()
+            defer PasswordReader.release(move reader)
+            let until = std.sys.Clock.now() + FILE_WAIT
+            ClockScript.pass(waited)
+            let _ = reader.requests.send(FileRequest { path: "/example", until })
+            reader.requests.close()
+            provide { std.sys.Fs.Slow } { reader.run() }
+            assert std.sys.Clock.now() == until
+            assert reader.answers.try_recv() is .Ok(.Err(e)) && e.text.contains("timed out")
+        }
+        let reader = PasswordReader.new()
+        defer PasswordReader.release(move reader)
+        let _ = reader.answers.send(.Ok(std.bytes.Bytes.from_vec(std.bytes.of_str("one"))))
+        provide { std.sys.Clock.Hurried } { check_late_answer(reader) }
+    }
+}
+
+fn check_late_answer(reader: PasswordReader) needs { std.sys.Clock } {
+    provide { Passwords.Live(reader) } {
+        assert (try Passwords.read("/example", FILE_WAIT)) is .Err(e) && e.text.contains("timed out")
+    }
+}
+
+test "the fingerprint of a password depends on the key of the process" {
+    let password = std.bytes.Bytes.from_vec(std.bytes.of_str(PASSWORD))
+    let one = Source.new("/example", std.bytes.Bytes.new(), [1, 2, 3])
+    let two = Source.new("/example", std.bytes.Bytes.new(), [1, 2, 4])
+    assert one.fingerprint(password) == one.fingerprint(password)
+    assert one.fingerprint(password) != two.fingerprint(password)
+}
+
+test "a login that never proved the password clears no mark" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Kdc.Scripted, Log.Live(false) } {
+        let g = guard_of("/example", 10)
+        KdcScript.mood(.Rejects)
+        write_secret("/example", "one")?
+        assert (try g.token()) is .Err(.Credential(_))
+        KdcScript.mood(.NoProof)
+        write_secret("/example", "two")?
+        assert (try g.token()).is_ok()
+        assert g.source.refused is .Some(_)
+        g.close()?
+    }
+}
+
+test "a held TGT still works after the password is gone, until the KDC refuses it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Kdc.Scripted, Log.Live(false) } {
+        for mood in [Mood.Works, Mood.Expired] {
+            KdcScript.mood(.Works)
+            let g = guard_of("/missing", 10)
+            let ticket = Ticket { handle: 7, start: 0, end: 6 * KDC_HOUR }
+            g.source.ticket = .Some(ticket)
+            KdcScript.mood(mood)
+            let a = Attempt { source: g.source, login: true, refresh: false, until: 30 * SECOND }
+            let result = try a.run()
+            if mood == .Works { assert result is .Ok(t) && t.handle == 7 } else {
+                assert result is .Err(.Credential(_)) && a.source.ticket is .None
+            }
+        }
+    }
+}
+
+test "nothing reads the password file while a refresh has to wait" {
+    provide { std.sys.MemFs, std.sys.Clock.Scripted, std.sys.Stdio.Null } {
+        provide { std.sys.Fs.Slow } {
+            provide { Kdc.Scripted, Log.Live(false) } {
+                write_secret("/example", "one")?
+                let g = guard_of("/example", 3)
+                assert (try g.token()).is_ok()
+                g.source.refresh_at = 0
+                g.next_refresh = std.sys.Clock.now() + SECOND
+                let before = std.sys.Clock.now()
+                assert (try g.admit(false)) is .Err(.Unavailable)
+                assert std.sys.Clock.now() == before
+                g.next_refresh = 0
+                assert (try g.admit(false)).is_ok()
+                assert std.sys.Clock.now() > before
+            }
+        }
+    }
+}
+
+test "a missing password leaves an open circuit open for the next attempt" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Kdc.Scripted, Log.Live(false) } {
+        let g = guard_of("/missing", 1)
+        g.breaker.record(false, std.sys.Clock.now())
+        assert g.breaker.circuit is .Open
+        std.sys.Clock.Test.advance(seconds(1))
+        assert (try g.admit(false)) is .Err(.Credential(_))
+        assert g.breaker.circuit is .Open
+        write_secret("/missing", "one")?
+        assert (try g.admit(false)).is_ok()
+        assert g.breaker.circuit is .HalfOpen
+    }
+}
+
+struct AskCase {
+    ready: bool = true
+    busy: bool = false
+    due: bool = false
+    refused: bool = false
+    retry: bool = false
+    report: bool = false
+    joined: bool = false
+    older: bool = false
+    letter: str = ""
+    job: bool = false
+    waits: bool = false
+}
+
+test "a request for a token gets one answer and starts at most one attempt" {
+    let cases = [
+        AskCase { letter: "token" }
+        AskCase { due: true, letter: "token", job: true }
+        AskCase { due: true, busy: true, letter: "token" }
+        AskCase { due: true, refused: true, letter: "token" }
+        AskCase { ready: false, job: true, waits: true }
+        AskCase { ready: false, busy: true, waits: true }
+        AskCase { ready: false, refused: true, letter: "error" }
+        AskCase { retry: true, job: true, waits: true }
+        AskCase { retry: true, busy: true, waits: true }
+        AskCase { retry: true, refused: true, letter: "token" }
+        AskCase { retry: true, older: true, letter: "token" }
+        AskCase { retry: true, joined: true, letter: "token" }
+        AskCase { retry: true, joined: true, ready: false, letter: "error" }
+        AskCase { report: true, job: true }
+        AskCase { report: true, busy: true }
+        AskCase { report: true, older: true }
+        AskCase { report: true, joined: true }
+        AskCase { report: true, refused: true }
+        AskCase { report: true, ready: false }
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Poll.Live, Kdc.Scripted, Log.Live(false) } {
+        for c in cases {
+            let hub = token_hub(guard_of("", 1))?
+            let work: std.sync.Channel<Attempt> = std.sync.Channel.unbounded()
+            let g = guard_of("", 1)
+            if c.ready { assert (try g.token()).is_ok() }
+            if c.due { g.source.refresh_at = 0 }
+            if c.refused {
+                g.breaker.circuit = .Open
+                g.breaker.retry_at = NEVER
+            }
+            g.busy = c.busy
+            let generation = if c.older { g.generation + 1 } else { g.generation }
+            g.request(hub, work, TokenAsk { lane: 0, slot: 4, serial: 5, generation, joined: c.joined, retry: c.retry, report: c.report })
+            let got = match move hub.boxes[0].letters.try_recv() {
+                .Ok(.Token { slot, serial, result, joined, .. }) => {
+                    assert slot == 4 && serial == 5 && !joined
+                    if result.is_ok() { "token" } else { "error" }
+                },
+                _ => "",
+            }
+            let job = work.try_recv().is_ok()
+            std.sync.Channel.release(move work)
+            let more = hub.boxes[0].letters.try_recv().is_ok()
+            Hub.free(move hub)
+            assert got == c.letter && !more
+            assert job == c.job && g.joined.len() == (if c.waits { 1 } else { 0 })
+        }
+    }
+}
+
+test "a time in a row of forgotten seconds is never used again" {
+    let s = Stamps {}
+    let row = 2 * WINDOW
+    for n in 0..row {
+        let at = (1000 + n.to_i64()) * MICROS
+        assert s.reserve(at, at + 10)
+    }
+    assert s.forgotten.len() == 1
+    for n in 0..row {
+        assert s.next((1000 + n.to_i64()) * MICROS) > (1000 + n.to_i64()) * MICROS + 10
     }
 }

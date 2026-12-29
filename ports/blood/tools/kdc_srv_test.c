@@ -1,9 +1,10 @@
 #include "../krb5_shim.c"
 #include <assert.h>
+#include <sanitizer/lsan_interface.h>
 
 static const char owner[] = "_kerberos._tcp.TEST.LOCAL";
-static int queries, port, unavailable;
-static enum { GOOD, UNREACHABLE, ROOT, EMPTY, SILENT } mode;
+static int queries, port, unavailable, dropping;
+static enum { GOOD, UNREACHABLE, ROOT, EMPTY, SILENT, LOST, DROPS_FIRST } mode;
 static int cancelled;
 
 static void mark_cancelled(void *unused) {
@@ -54,6 +55,13 @@ int __wrap_res_nquery(res_state state, const char *query, int cls, int type,
     } else if (mode == UNREACHABLE) {
         ns_put16(1, buf + 6);
         p = answer(p, 10, 0, unavailable, "localhost");
+    } else if (mode == LOST) {
+        ns_put16(1, buf + 6);
+        p = answer(p, 10, 0, dropping, "localhost");
+    } else if (mode == DROPS_FIRST) {
+        ns_put16(2, buf + 6);
+        p = answer(p, 10, 0, dropping, "localhost");
+        p = answer(p, 20, 0, port, "localhost");
     } else if (mode == GOOD) {
         ns_put16(4, buf + 6);
         p = answer(p, 30, 0, port, "localhost");
@@ -68,6 +76,11 @@ int __wrap_res_nquery(res_state state, const char *query, int cls, int type,
 int __real_getaddrinfo(const char *, const char *, const struct addrinfo *, struct addrinfo **);
 int __wrap_getaddrinfo(const char *host, const char *service, const struct addrinfo *hints,
                        struct addrinfo **result) {
+    if (!strncmp(host, "slow-", 5)) {
+        if (hints->ai_flags & AI_NUMERICHOST) return EAI_NONAME;
+        usleep(1000 * atoi(host + 5));
+        return __real_getaddrinfo("127.0.0.1", service, hints, result);
+    }
     assert(!strcmp(host, "localhost.") || !strcmp(host, "other.test.") || !strcmp(host, "127.0.0.1"));
     return __real_getaddrinfo("127.0.0.1", service, hints, result);
 }
@@ -137,6 +150,55 @@ static void attempt(const char *config, int expected, int success) {
     assert(queries == before + expected);
 }
 
+static void lookups(void) {
+    struct addrinfo *found = resolve_until("slow-1", "88", now_ns() + 3000000000);
+    assert(found);
+    freeaddrinfo(found);
+    uint64_t start = now_ns();
+    assert(!resolve_until("slow-200", "88", start + 50000000));
+    assert(now_ns() - start < 150000000);
+    usleep(300000);
+    puts("PASS KDC lookup: a late answer is freed by its own thread");
+}
+
+static void *drop_requests(void *listener) {
+    for (;;) {
+        int fd = accept(*(int *)listener, NULL, NULL);
+        uint32_t len;
+        char packet[4096];
+        assert(fd >= 0 && recv(fd, &len, 4, MSG_WAITALL) == 4);
+        len = ntohl(len);
+        assert(len <= sizeof packet && recv(fd, packet, len, MSG_WAITALL) == (ssize_t)len);
+        close(fd);
+    }
+    return NULL;
+}
+
+static void lost_answers(void) {
+    char err[512] = {0};
+    uint64_t h = 0, budget = 3000000000;
+    int64_t times[3] = {0};
+    const uint8_t *password = (const uint8_t *)"correct-horse-1";
+    assert(!proxy_krb_setup("enabled", err, sizeof err));
+    mode = LOST;
+    assert(proxy_krb_begin("alice@TEST.LOCAL", budget, &h, err, sizeof err) == KRB5_KDC_UNREACH && h == 1);
+    enum { DROPPED, REFUSED, WRONG } how;
+    mode = DROPS_FIRST;
+    for (how = DROPPED; how <= WRONG; how++) {
+        assert(!proxy_krb_begin("alice@TEST.LOCAL", budget, &h, err, sizeof err));
+        struct srv_list *list = ((ticket *)(uintptr_t)h)->discovered;
+        assert(list->first == 1);
+        if (how == DROPPED) list->first = 0;
+        if (how == REFUSED) sprintf(list->records[1].entry, "localhost.:%d", unavailable);
+        times[2] = 0;
+        int rc = proxy_krb_login(h, password, how == WRONG ? 5 : 15, budget, times, err, sizeof err);
+        assert(rc == (how == WRONG ? KRB5KDC_ERR_PREAUTH_FAILED : KRB5_KDC_UNREACH));
+        assert(times[2] == (how != REFUSED));
+        proxy_krb_free(h);
+    }
+    puts("PASS lost answers: a proof goes to one KDC, and each failure says what was sent");
+}
+
 static int shift;
 krb5_error_code __real_krb5_check_clockskew(krb5_context, krb5_timestamp);
 krb5_error_code __wrap_krb5_check_clockskew(krb5_context ctx, krb5_timestamp start) {
@@ -177,7 +239,9 @@ krb5_error_code __real_krb5_mk_req_extended(krb5_context, krb5_auth_context *, k
                                             krb5_data *, krb5_creds *, krb5_data *);
 krb5_error_code __wrap_krb5_mk_req_extended(krb5_context ctx, krb5_auth_context *auth, krb5_flags flags,
                                             krb5_data *in, krb5_creds *creds, krb5_data *out) {
+    if (key == UNKNOWN) __lsan_disable(); /* The library itself leaks 24 bytes here. */
     krb5_error_code rc = __real_krb5_mk_req_extended(ctx, auth, flags, in, creds, out);
+    if (key == UNKNOWN) __lsan_enable();
     if (!rc && key == HUGE_TICKET) out->length = TOKEN_ROOM - 40;
     return rc;
 }
@@ -196,10 +260,19 @@ static int64_t opened(const uint8_t *token, int64_t n, int64_t wall) {
     assert(!krb5_rd_req(ctx, &auth, &in, NULL, NULL, NULL, NULL));
     assert(!krb5_auth_con_getauthenticator(ctx, auth, &a));
     int64_t at = (int64_t)(uint32_t)a->ctime * 1000000 + a->cusec;
+    uint32_t lead;
+    memcpy(&lead, a->subkey->contents, 4);
+    assert(a->seq_number && a->seq_number != (krb5_ui_4)(lead & 0x3fffffff));
     krb5_free_authenticator(ctx, a);
     krb5_auth_con_free(ctx, auth);
     krb5_free_context(ctx);
     return at;
+}
+
+static int no_clock;
+krb5_error_code __real_krb5_us_timeofday(krb5_context, krb5_timestamp *, krb5_int32 *);
+krb5_error_code __wrap_krb5_us_timeofday(krb5_context ctx, krb5_timestamp *sec, krb5_int32 *usec) {
+    return no_clock ? EFAULT : __real_krb5_us_timeofday(ctx, sec, usec);
 }
 
 static struct pattern *form(ticket *t, const uint8_t *token, int64_t n) {
@@ -208,6 +281,46 @@ static struct pattern *form(ticket *t, const uint8_t *token, int64_t n) {
     req += sizeof ap_req_start - 1;
     krb5_data in = {0, (unsigned)(token + n - req), (char *)req};
     return learn(t, &in);
+}
+
+/* Forms that mean the same to a reader, and that the library never writes. */
+static void odd_forms(ticket *t) {
+    krb5_data req = {0};
+    assert(!ap_req(t, &req));
+    const uint8_t *in = (const uint8_t *)req.data;
+    assert(in[1] == 0x82);
+    uint8_t *odd = malloc(req.length + 1);
+    assert(odd);
+    memcpy(odd, (uint8_t[]){in[0], 0x83, 0}, 3);
+    memcpy(odd + 3, in + 2, req.length - 2);
+    krb5_data longer = {0, req.length + 1, (char *)odd};
+    assert(!learn(t, &longer));
+    free(odd);
+
+    struct pattern *a = learn(t, &req);
+    assert(a);
+    krb5_free_data_contents(t->ctx, &req);
+    for (int leap = 0; leap <= 1; leap++) {
+        uint8_t plain[2048], key[64] = {1}, out[4096];
+        uint8_t *text = put_authenticator(plain + sizeof plain, a, 1700000000000000, key, 1);
+        uint8_t *when = memmem(text, plain + sizeof plain - text, "\x18\x0f", 2);
+        assert(text && when);
+        if (leap) memcpy(when + 2 + 12, "60", 2);
+        krb5_data clear = {0, (unsigned)(plain + sizeof plain - text), (char *)text};
+        size_t len;
+        assert(!krb5_c_encrypt_length(t->ctx, t->creds->keyblock.enctype, clear.length, &len));
+        krb5_enc_data sealed = {.enctype = t->creds->keyblock.enctype,
+                                .ciphertext = {0, (unsigned)len, (char *)out + sizeof out - len}};
+        assert(!krb5_k_encrypt(t->ctx, a->key, KRB5_KEYUSAGE_AP_REQ_AUTH, NULL, &clear, &sealed));
+        uint8_t *start = put_request(out + sizeof out - len, a, len);
+        krb5_data whole = {0, (unsigned)(out + sizeof out - start), (char *)start};
+        struct pattern *again = learn(t, &whole);
+        assert((again == NULL) == leap);
+        if (again) krb5_k_free_key(t->ctx, again->key);
+        free(again);
+    }
+    krb5_k_free_key(t->ctx, a->key);
+    free(a);
 }
 
 static void repeated(ticket *t, int64_t wall) {
@@ -261,7 +374,12 @@ static void repeated(ticket *t, int64_t wall) {
     t->creds->keyblock = real;
     t->pattern = NULL;
     int64_t n = proxy_krb_token(handle, wall + 2000000, &last, token, sizeof token, err, sizeof err);
-    assert(n > 0 && opened(token, n, wall) >= wall + 2000000);
+    int64_t at = opened(token, n, wall);
+    assert(at >= wall + 2000000 && at <= last);
+    no_clock = 1;
+    assert(proxy_krb_token(handle, wall, &last, token, sizeof token, err, sizeof err) < 0);
+    no_clock = 0;
+    odd_forms(t);
     t->pattern = own;
     puts("PASS token pattern: eight encryption types, and the form is that of the library");
 }
@@ -282,7 +400,8 @@ static void service_keys(void) {
     assert(proxy_krb_service(h, "HTTP/localhost", budget, &s, times, err, sizeof err) == KRB5KRB_ERR_FIELD_TOOLONG && !s);
     key = WHOLE;
     assert(!proxy_krb_service(h, "HTTP/localhost", budget, &s, times, err, sizeof err) && s);
-    puts("PASS service key: unusable grants are refused and the next one works");
+    proxy_krb_free(h);
+    puts("PASS service key: unusable grants are refused and the next one works without the TGT");
     int64_t wall = (int64_t)time(NULL) * 1000000;
     int64_t firsts[] = {wall, wall + 1000000000, wall + 500000};
     for (size_t i = 0; i < 3; i++) {
@@ -294,14 +413,13 @@ static void service_keys(void) {
     puts("PASS token time: the authenticator follows the requested time both ways");
     repeated((ticket *)(uintptr_t)s, wall);
     proxy_krb_free(s);
-    proxy_krb_free(h);
 }
 
-static void long_name(void) {
+static void long_name(size_t len, int by_pattern) {
     static uint8_t token[65536];
-    char user[1536], err[512] = {0};
-    memset(user, 'u', 1500);
-    strcpy(user + 1500, "@TEST.LOCAL");
+    char user[2048], err[512] = {0};
+    memset(user, 'u', len);
+    strcpy(user + len, "@TEST.LOCAL");
     uint64_t h = 0, s = 0, budget = 3000000000;
     int64_t times[3] = {0}, last = 0;
     assert(!proxy_krb_begin(user, budget, &h, err, sizeof err));
@@ -311,7 +429,11 @@ static void long_name(void) {
     assert(room <= sizeof token);
     int64_t wall = (int64_t)time(NULL) * 1000000;
     for (int i = 0; i < 100; i++) assert(proxy_krb_token(s, wall + i, &last, token, room, err, sizeof err) > 0);
-    puts("PASS token room: a user with a long name gets tokens");
+    ticket *t = (ticket *)(uintptr_t)s;
+    assert(t->pattern && (repeat(t, wall, token, token + room) != NULL) == by_pattern);
+    uint8_t *end = token + sizeof token, *start = end - (TOKEN_ROOM - TOKEN_WRAP);
+    assert(put_framing(start, end) >= token);
+    printf("PASS token room: a user name of %zu bytes gets tokens\n", len);
     proxy_krb_free(s);
     proxy_krb_free(h);
 }
@@ -342,6 +464,15 @@ int main(int argc, char **argv) {
     mode = SILENT;
     attempt("enabled", 1, 0);
     close(fd);
+    lookups();
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    addr.sin_port = 0;
+    assert(listener >= 0 && !bind(listener, (struct sockaddr *)&addr, len) && !listen(listener, 8));
+    assert(!getsockname(listener, (struct sockaddr *)&addr, &len));
+    dropping = ntohs(addr.sin_port);
+    pthread_t dropper;
+    assert(!pthread_create(&dropper, NULL, drop_requests, &listener));
+    lost_answers();
     puts("PASS KDC SRV: profile, priorities, weights, target, bounded names and deadline");
     for (int login = 0; login <= 1; login++) {
         skew(login, -90);
@@ -349,5 +480,6 @@ int main(int argc, char **argv) {
     }
     puts("PASS clock skew: AS and TGS grants in both directions");
     service_keys();
-    long_name();
+    long_name(1500, 1);
+    long_name(1900, 0);
 }

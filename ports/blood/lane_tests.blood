@@ -18,6 +18,13 @@ test "zero disables the dial deadline in the resolver and the event loop" {
     }
 }
 
+test "a file of certificates that cannot be read is refused even without TLS" {
+    provide { std.sys.Env.Empty, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, OpenSsl, Log.Live(false) } {
+        let opts = Options.parse(["-upstream-ca", "/no/such/file"])?
+        assert !opts.upstream_tls && (try build_config(opts)).is_err()
+    }
+}
+
 test "a stalled address leaves time for fallback on a short dial" {
     let due = SECOND
     let after_lookup = SECOND / 4
@@ -1258,9 +1265,9 @@ test "a busy loop gives half of a flood to one that sleeps" {
 
 test "tunnels stay where they are unless one loop is full and another sleeps" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
-        for why in ["none", "calm", "busy", "ending"] {
+        for why in ["none", "calm", "busy", "ending", "first busy look"] {
             let p = new_pair(2)?
-            p.one.share(p.hub, 100 * LOOK, 99 * LOOK)
+            p.one.share(p.hub, 100 * LOOK, if why == "first busy look" { 0 } else { 99 * LOOK })
             p.flood(9, true)
             match why {
                 "busy" => p.two.share(p.hub, 100 * LOOK, 30 * LOOK),
@@ -1519,6 +1526,302 @@ test "a client gets the part of a refusal that finds room before the limit" {
             std.sys.Clock.Test.advance(std.time.Duration { ns: limit.to_i64() })
             r.l.fire_timers(r.hub, 2 * limit)
             assert !r.is_live()
+            close_wire(far)
+            r.end()
+        }
+    }
+}
+
+test "what a round took up before the setup limit counts for nothing after it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for what in ["token", "names", "answer"] {
+            std.sys.Clock.Test.reset()
+            let r = new_rig()?
+            r.hub.config.tunnel_setup_timeout = SECOND
+            r.go_back(.Head)
+            say(mut r.client, "CONNECT peer.example:443 HTTP/1.1\r\nHost: peer.example:443\r\n\r\n")
+            r.go_on()
+            let phase: Phase = match what {
+                "token" => .Token,
+                "names" => .Dial,
+                _ => .Exchange,
+            }
+            if what == "answer" {
+                let far = r.without_tls()
+                r.l.slots[0].session.server_ready(r.hub.config, 0)
+                r.l.serve(r.hub, 0, 0)
+                assert read_wire(mut far)
+                say(mut far, "HTTP/1.1 200 OK\r\n\r\n")
+                assert r.woken() == 1
+                std.sys.Clock.Test.advance(std.time.Duration { ns: SECOND.to_i64() })
+                r.l.on_event(r.hub, r.ready[0], 0)
+                close_wire(far)
+            } else {
+                r.l.slots[0].session.phase = phase
+                if what == "names" { r.l.dial(r.hub, 0, "up.example:3128", 0) }
+                let serial = r.l.slots[0].session.work[0].pending
+                r.hub.boxes[0].post(if what == "token" {
+                    .Token { slot: 0, serial, result: .Ok("token"), generation: 1, joined: false, retry_at: 0 }
+                } else { .Names { slot: 0, serial, result: .Ok(["127.0.0.1"]) } })
+                std.sys.Clock.Test.advance(std.time.Duration { ns: SECOND.to_i64() })
+                r.l.wake(r.hub, 0)
+                assert !r.l.slots[0].session.server.is_open()
+                if what == "names" { assert r.l.slots[0].session.work[0].dialing[0].addrs.is_empty() }
+            }
+            assert r.l.slots[0].session.phase == phase
+            r.l.fire_timers(r.hub, SECOND)
+            assert read_wire(mut r.client) && std.bytes.starts_with(r.client.rx.view_of(), "HTTP/1.1 504 ")
+            r.end()
+        }
+    }
+}
+
+test "a letter counts only for the question that a session still asks" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        assert !r.l.is_waiting(0, 0, .Token) && !r.l.is_waiting(0, 0, .Dial)
+        r.go_back(.Token)
+        r.l.slots[0].session.work[0].pending = 7
+        assert r.l.is_waiting(0, 7, .Token)
+        assert !r.l.is_waiting(0, 6, .Token) && !r.l.is_waiting(0, 7, .Dial)
+        r.end()
+    }
+}
+
+test "a tunnel that is at its end does not change its loop" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(2)?
+        p.one.share(p.hub, 100 * LOOK, 99 * LOOK)
+        p.flood(9, true)
+        for i in 0..2 { p.one.slots[i].session.cut(.IdleTimeout, 0) }
+        p.one.share(p.hub, 101 * LOOK, 100 * LOOK)
+        assert p.one.live == 2 && p.one.slots[0].session.phase is .Cut
+        p.end()
+    }
+}
+
+fn Pair.newcomer(mut p: Pair) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, TestC, Kdc, Log } {
+    let (near, side) = socket_pair()
+    let _ = p.hub.active.fetch_add(1, .SeqCst)
+    p.one.admit(p.hub, side, 0, false)
+    p.clients.push(wire_on(near))
+}
+
+test "a slot takes no new client before the round is over" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for moves in [false, true] {
+            let p = new_pair(1)?
+            if moves { p.hand_over() } else { p.one.close(p.hub, 0, false) }
+            p.newcomer()
+            assert !p.one.slots[0].live && p.one.slots[1].live
+            p.go_on()
+            p.newcomer()
+            assert p.one.slots[0].live && p.one.slots.len() == 2
+            p.end()
+        }
+    }
+}
+
+test "the limit of a tunnel is held against the time when it arrives" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(1)?
+        p.hand_over()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 300 * MS.to_i64() })
+        p.two.wake(p.hub, 0)
+        assert p.two.live == 0 || p.two.slots[0].session.phase is .Cut
+        p.end()
+    }
+}
+
+fn loopback(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), port) }
+
+fn quiet_door() -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    std.os.into_raw(move listener)
+}
+
+test "a place that was taken for nobody is free again" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let door = quiet_door()?
+        let r = new_rig()?
+        r.hub.listener = door
+        r.l.watch_listener(r.hub, true)
+        for max in [0u64, 2, 1] {
+            r.hub.config.max_conns = max
+            r.l.accept(r.hub, 0)
+            assert r.l.accepting && r.hub.active.load(.SeqCst) == 1 && r.hub.extra.load(.SeqCst) == 0
+        }
+        r.end()
+    }
+}
+
+test "a full house stops listening until the first place in the queue is free" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let door = quiet_door()?
+        let r = new_rig()?
+        r.hub.listener = door
+        r.l.watch_listener(r.hub, true)
+        r.hub.config.max_conns = 1
+        r.hub.extra.store(64, .SeqCst)
+        r.l.accept(r.hub, 0)
+        assert !r.l.accepting && r.woken() == 0
+        r.hub.free_extra()
+        r.turn()
+        assert r.l.accepting
+        r.hub.free_extra()
+        assert r.woken() == 0
+        r.end()
+    }
+}
+
+test "the last one who leaves a full house always sees that it was full" {
+    provide { std.tasks.PoolTasks } {
+        let places: Atomic<u64> = Atomic.new(0)
+        let misled: Atomic<u64> = Atomic.new(0)
+        std.tasks.for_n_unordered(4, 4, { _ =>
+            for _ in 0..50_000 {
+                if reserve(places, 1) && places.fetch_sub(1, .SeqCst) != 1 { let _ = misled.fetch_add(1, .SeqCst) }
+            }
+        })
+        assert misled.load(.SeqCst) == 0 && places.load(.SeqCst) == 0
+    }
+}
+
+test "an upload never waits in a pipe once the loop has served it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.go_back(.Head)
+        let body = pattern(1_500_000)
+        r.client.tx.push_str("POST http://peer.example/ HTTP/1.1\r\nHost: peer.example\r\nContent-Length: 1500000\r\n\r\n")
+        r.client.tx.push_bytes(body)
+        let start: u64 = 0
+        for step in 0..20_000 {
+            if start > 0 && far.rx.len() == start + body.len() { break }
+            let _ = flush(mut r.client)
+            r.go_on()
+            assert r.l.slots[0].session.server.piped == 0
+            if step % 7 == 6 { let _ = read_wire(mut far) }
+            if start == 0 { start = head_end(far.rx.view_of(), 0) ?? 0 }
+        }
+        assert start > 0 && far.rx.view_range(start, far.rx.len()) == body.view_of()
+        assert r.l.pipes.refused || r.l.pipes.open == 1
+        close_wire(far)
+        r.end()
+    }
+}
+
+test "the end of one direction is no traffic" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(1)?
+        assert p.one.slots[0].session.deadline(p.hub.config) == .Some(300 * MS)
+        p.clients[0].finish = true
+        let _ = flush(mut p.clients[0])
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 200 * MS.to_i64() })
+        p.go_on()
+        assert !read_wire(mut p.servers[0]) && p.servers[0].eof
+        assert p.one.slots[0].session.deadline(p.hub.config) == .Some(300 * MS)
+        p.end()
+    }
+}
+
+test "the last bytes go behind those that wait in a pipe" {
+    provide { std.sys.Net.Live, std.sys.Stdio.Null, Sockets, TestC } {
+        let (far, near) = socket_pair()
+        let f = std.os.from_raw(far)
+        assert (std.sys.Net.send_from(f, std.bytes.Bytes.from_vec(std.bytes.of_str("old ")), 0) ?? 0) == 4
+        let _ = std.os.into_raw(move f)
+        let (source, from, to) = (wire_on(near), Wire.new(), Wire.new())
+        let pipes = Pipes { empty: [], open: 0 }
+        let ends = pipes.lend() ?? Pipe { out: -1, into: -1 }
+        to.piped = pipes.fill(mut source, mut to, ends, MOST_HELD, MOST_HELD)
+        assert pipes.refused || to.piped == 4
+        from.rx.push_str("new")
+        queue_last(mut from, mut to)
+        assert to.piped == 0 && (to.tx.to_str() ?? "") == (if pipes.refused { "new" } else { "old new" })
+        pipes.drop(mut to)
+        close_raw(far)
+        close_raw(near)
+    }
+}
+
+test "a reset by the client does not lose what it sent before" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(1)?
+        p.one.slots[0].session.client.rx.push_str("goodbye")
+        p.one.slots[0].session.client.broken = true
+        p.one.serve(p.hub, 0, 0)
+        assert read_wire(mut p.servers[0]) && (p.servers[0].rx.to_str() ?? "") == "goodbye"
+        p.end()
+    }
+}
+
+fn tcp_pair() -> (Wire, Wire) needs { std.sys.Net, OpenSsl } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
+    let port = try std.sys.Net.local_port(listener)
+    let door = wire_on(std.os.into_raw(move listener))
+    let dialed = std.sys.Net.connect(loopback(port.ok() ?? 0), .None)?
+    let _ = try std.sys.Net.set_nonblocking(dialed, true)
+    let far = guest_at(door) ?? Wire.new()
+    assert far.fd >= 0
+    close_wire(door)
+    (wire_on(std.os.into_raw(move dialed)), far)
+}
+
+fn Rig.asks_over(mut r: Rig, move server: Wire)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, Sockets, OpenSsl, Kdc, Log } {
+    server.serial = 1001
+    r.l.slots[0].session.retired.push(std.mem.replace(mut r.l.slots[0].session.server, server))
+    r.l.serve(r.hub, 0, 0)
+    r.go_back(.Head)
+    say(mut r.client, GET_ONE)
+    r.go_on()
+    assert r.l.slots[0].session.phase is .Exchange
+}
+
+test "the response clock waits for a request that the kernel still sends" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let (server, far) = tcp_pair()?
+        let r = new_rig()?
+        r.hub.config.response_timeout = SECOND
+        r.asks_over(server)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: SECOND.to_i64() })
+        r.l.fire_timers(r.hub, SECOND)
+        assert r.l.slots[0].session.phase is .Exchange && r.l.due_of(r.hub, 0) > SECOND
+        close_wire(far)
+        r.end()
+    }
+}
+
+test "only a request that is still on its way moves the response clock" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let now = 100 * SECOND
+        for why in ["sending", "answered", "part of a head", "setup is over", "client is stuck", "sent just now", "nothing moves"] {
+            let (server, far) = tcp_pair()?
+            let r = new_rig()?
+            r.asks_over(server)
+            let s = Session.ended()
+            std.mem.swap(mut s, mut r.l.slots[0].session)
+            s.mark = 0
+            match why {
+                "answered" => { s.answered = true },
+                "part of a head" => s.server.rx.push_str("HTTP/1.1 "),
+                "setup is over" => { s.setup = now },
+                "client is stuck" => { s.client.stuck_since = now },
+                "sent just now" => { s.mark = now - 20 * MS },
+                _ => (),
+            }
+            if why == "nothing moves" {
+                s.server.tx.resize(32 * 1024 * 1024, 'x')
+                while flush(mut s.server) {}
+                let stopped = false
+                for k in 0..100 {
+                    if !s.still_sending(now + k * SECOND) { stopped = true }
+                }
+                assert stopped
+            } else { assert s.still_sending(now) == (why == "sending") }
+            std.mem.swap(mut s, mut r.l.slots[0].session)
             close_wire(far)
             r.end()
         }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks that need the whole process. Usage: process_checks.py prompt|password|agreement|tunnel|tls13|clocks|slow|refused BINARY
+"""Checks that need the whole process. Usage: process_checks.py prompt|password|agreement|tunnel|tls13|clocks|slow|refused|forced BINARY
 
 prompt  FEAT-AUTH-5: the password typed at a terminal is not echoed, and it logs in.
 password  BREAKER-3 and 10: a hung password file cannot strand clients or shutdown.
@@ -15,6 +15,7 @@ refused  a server refuses an upload. Either it waits for the end of the request 
         after the answer has paused for 5 s, or for half of a shorter -response-timeout. It
         never comes if only the end of the connection ends the answer.
 slow    the time in which a server takes a request slowly does not count for -response-timeout.
+forced  TUNNEL-17: at the end of the drain every open tunnel is reset and logged before the exit.
 """
 import hashlib, multiprocessing, os, pty, re, select, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
 
@@ -870,6 +871,44 @@ def slow(tmp):
         p.wait()
 
 
+def forced(tmp):
+    count, drain = 40, 0.3
+    with open(os.open(tmp + "/password", os.O_CREAT | os.O_WRONLY, 0o600), "w") as f:
+        f.write("unused")
+    with open(tmp + "/krb5.conf", "w") as f:
+        f.write("[libdefaults]\n default_realm = X\n[realms]\n X = {\n  kdc = 127.0.0.1:1\n }\n")
+    port = free_port()
+    p = subprocess.Popen([binary, "-addr", f"127.0.0.1:{port}", "-proxy", "127.0.0.1:1", "-user", "a", "-realm", "X",
+                          "-config", tmp + "/krb5.conf", "-password-file", tmp + "/password", "-noproxy", "*",
+                          "-connect-ports", "*", "-drain-timeout", f"{drain}s"],
+                         env=dict(os.environ, BLOOD_THREADS="2"), stderr=subprocess.PIPE)
+    try:
+        read_until(p.stderr.fileno(), b"listening")
+        with socket.create_server(("127.0.0.1", 0)) as ls:
+            ends = []
+            for _ in range(count):
+                ends += [connect(port, f"127.0.0.1:{ls.getsockname()[1]}"), ls.accept()[0]]
+            start = time.monotonic()
+            p.send_signal(signal.SIGTERM)
+            log = p.stderr.read()
+            assert p.wait(10) == 0
+            took = time.monotonic() - start
+            assert drain <= took < drain + 1, took
+            lost = 0
+            for s in ends:
+                s.settimeout(5)
+                try:
+                    assert s.recv(1) == b""
+                except ConnectionResetError:
+                    lost += 1
+            closed = sum(b"tunnel closed" in line and b"shutdown" in line for line in log.splitlines())
+            assert (closed, lost) == (count, len(ends)), f"{closed} tunnels logged, {lost} ends reset"
+        print(f"PASS forced: {count} tunnels are reset and logged {took - drain:.2f} s after the end of the drain")
+    finally:
+        p.kill()
+        p.wait()
+
+
 with tempfile.TemporaryDirectory() as tmp:
     if what == "prompt":
         prompt(tmp)
@@ -883,6 +922,8 @@ with tempfile.TemporaryDirectory() as tmp:
         refused(tmp)
     elif what == "slow":
         slow(tmp)
+    elif what == "forced":
+        forced(tmp)
     elif what == "tls13":
         tls13(tmp, binary)
     else:
