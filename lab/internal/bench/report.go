@@ -185,12 +185,14 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 							metric, res.Pair[0], res.Pair[1], res.Blocks, res.Expected, res.Margin*100, res.Verdict)
 						continue
 					}
-					winner := "-"
-					if res.Verdict == stats.WIN {
+					verdict, winner := string(res.Verdict), "-"
+					if sc == "S4" && metric == transferSeconds && helperLimited(res.Pair, rows) {
+						verdict = notRanked
+					} else if res.Verdict == stats.WIN {
 						winner = res.Winner
 					}
 					fmt.Fprintf(&b, "| %s | %s/%s | %d | %s | %s | %.4f | %.4f | %.0f%% | %s | %s |\n",
-						metric, res.Pair[0], res.Pair[1], res.Blocks, ratio, ci, res.PValue, res.HolmP, res.Margin*100, res.Verdict, winner)
+						metric, res.Pair[0], res.Pair[1], res.Blocks, ratio, ci, res.PValue, res.HolmP, res.Margin*100, verdict, winner)
 				}
 				b.WriteString("\n")
 			}
@@ -330,6 +332,13 @@ func renderDiagnostics(b *strings.Builder, sc string, diagnostics *stats.Compari
 	}
 }
 
+const notRanked = "not ranked"
+
+// helperLimited reports whether a helper was too busy in S4 beside one of the pair.
+func helperLimited(pair [2]string, rows []Row) bool {
+	return limitedBy("S4", pair[0], rows) != "" || limitedBy("S4", pair[1], rows) != ""
+}
+
 // limitNotes says for each pair what a busy helper leaves of the time of S4.
 func limitNotes(opts Options, rows []Row) []string {
 	pairs := opts.Pairs
@@ -366,7 +375,7 @@ func renderLimits(b *strings.Builder, notes []string) {
 	if len(notes) == 0 {
 		return
 	}
-	fmt.Fprintf(b, "`S4/%s` with a helper at %.0f%% or more of its CPUs:\n\n", transferSeconds, helperLimit*100)
+	fmt.Fprintf(b, "`S4/%s` is not ranked for these pairs, with a helper at %.0f%% or more of its CPUs:\n\n", transferSeconds, helperLimit*100)
 	for _, note := range notes {
 		fmt.Fprintf(b, "- %s\n", note)
 	}

@@ -68,7 +68,30 @@ func TestTransferTime(t *testing.T) {
 		if got := strings.Contains(round, "| p/S4/transfer_s | lower |"); got != c.judged {
 			t.Errorf("%s: the round judges the time: %t", c.name, got)
 		}
+		if !c.judged {
+			continue
+		}
+		// A busy helper leaves the ratio and the check for harm, but no winner.
+		race, gain := "| WIN | quick |", "| exploratory | exploratory |"
+		if c.note != "" {
+			race, gain = "| not ranked | - |", "| not ranked | exploratory |"
+		}
+		if !hasLine(claims, "| transfer_s | quick/slow |", race) {
+			t.Errorf("%s: want %q for the time in\n%s", c.name, race, claims)
+		}
+		if !hasLine(round, "| p/S4/transfer_s | lower |", gain) {
+			t.Errorf("%s: want %q for the time in\n%s", c.name, gain, round)
+		}
 	}
+}
+
+func hasLine(text, start, end string) bool {
+	for line := range strings.Lines(text) {
+		if strings.HasPrefix(line, start) && strings.HasSuffix(strings.TrimSpace(line), end) {
+			return true
+		}
+	}
+	return false
 }
 
 func plantedS4(budget int, quickShare, slowShare float64) (rows []Row) {
