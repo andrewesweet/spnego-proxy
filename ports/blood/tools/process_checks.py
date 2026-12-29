@@ -3,7 +3,8 @@
 
 prompt  FEAT-AUTH-5: the password typed at a terminal is not echoed, and it logs in.
 password  BREAKER-3 and 10: a hung password file cannot strand clients or shutdown.
-agreement  TUNNEL-12, 15 and 16: a blocked or slowly draining 2xx head.
+agreement  TUNNEL-12, 15 and 16: a blocked or slowly draining 2xx head. It runs in a network
+        namespace of its own with small send buffers, because the kernel's own take a whole head.
 tunnel  FEAT-TUNNEL-3: strace checks TCP keep-alive and counts the writes and timed waits of a 1 MiB transfer.
 tls13   FEAT-TUNNEL-2.native: a TLS 1.3 upstream passes a half-close as close_notify,
         keeps the reverse direction open for the reply, and enforces the idle timeout.
@@ -22,6 +23,9 @@ kdc = os.path.join(here, "../../../spikes/kerberos/kdc.sh")
 what, binary = sys.argv[1], os.path.abspath(sys.argv[2])
 PASSWORD = b"correct-horse-1"
 MIB = 1 << 20
+if what == "agreement" and "SMALL_BUFFERS" not in os.environ:
+    small = 'ip link set lo up && echo "4096 16384 65536" >/proc/sys/net/ipv4/tcp_wmem && exec "$@"'
+    os.execvpe("unshare", ["unshare", "-rn", "sh", "-c", small, "sh", sys.executable, *sys.argv], dict(os.environ, SMALL_BUFFERS="1"))
 
 
 def read_head(s):
@@ -442,7 +446,8 @@ def agreement(tmp):
                         with upstream.accept()[0] as server:
                             server.settimeout(5)
                             assert b"Proxy-Authorization: Negotiate " in read_head(server)
-                            server.sendall(b"HTTP/1.1 200 OK\r\nX-Large: " + b"a" * (8 * MIB) + b"\r\n\r\n")
+                            # Below the 1 MiB budget of HTTP-17, above what the small buffers hold.
+                            server.sendall(b"HTTP/1.1 200 OK\r\nX-Large: " + b"a" * 1_000_000 + b"\r\n\r\n")
                             assert client.recv(1) == b"H"
                             if idle == "0":
                                 client.sendall(b"ping")
@@ -457,10 +462,10 @@ def agreement(tmp):
                                 print("PASS agreement: reset starts the five-second drain", flush=True)
                             else:
                                 # Drain enough to wake a writer, for longer than T.
-                                # Leave part of the head outstanding throughout.
-                                for _ in range(5):
-                                    time.sleep(0.75)
-                                    assert read_exact(client, MIB).endswith(b"a")
+                                # Without a restart the tunnel ends after 3 s.
+                                for _ in range(3):
+                                    time.sleep(1.2)
+                                    assert read_exact(client, 300_000).endswith(b"a")
                                 client.sendall(b"live")
                                 assert read_exact(server, 4) == b"live"
                                 print("PASS agreement: head writes restart the idle limit", flush=True)
