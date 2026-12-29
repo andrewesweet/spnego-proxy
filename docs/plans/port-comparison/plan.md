@@ -352,6 +352,10 @@ A profile of Rust's start is led by the `jent_*` functions, with which its TLS l
 timing-jitter entropy. How much of the 60 ms they cause has not been tested by removing them. On the laptop the start-up medians were 39, 44 and 42 ms.
 Rust and Blood change places in S1 and S2 between the two machines, so neither leads on CPU there.
 
+## A fourth language: Goose
+
+- [ ] Depends on: the end of round five of U8. The final race and U7 wait for it. The plan is in [goose.md](goose.md).
+
 ## U7. What each language's tools catch
 
 - [ ] Depends on: U6.

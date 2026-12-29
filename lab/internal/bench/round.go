@@ -74,6 +74,7 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 	var input comparisonInput
 	var details strings.Builder
 	var labels, notes []string
+	unranked := map[string]bool{}
 	for label := range profiles {
 		labels = append(labels, label)
 	}
@@ -108,6 +109,7 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 			fmt.Fprintf(&details, "## Profile %s\n\n", strings.TrimSuffix(label, "/"))
 		}
 		p.opts.Pairs = [][2]string{pair}
+		unranked[label+"S4/"+transferSeconds] = helperLimited(pair, p.rows)
 		for _, note := range limitNotes(p.opts, p.rows) {
 			notes = append(notes, label+note)
 		}
@@ -142,7 +144,7 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 	}
 	var limits strings.Builder
 	renderLimits(&limits, notes)
-	return renderRound(gains, cmp, pair) + limits.String() + details.String(), nil
+	return renderRound(gains, cmp, pair, unranked) + limits.String() + details.String(), nil
 }
 
 // roundDecision implements "Accepting a round" in optimise.md. Both
@@ -193,7 +195,9 @@ func orient(r stats.Result, candidate string) stats.Result {
 	return r
 }
 
-func renderRound(gains, cmp *stats.Comparison, pair [2]string) string {
+// renderRound names no gain for the metrics in unranked. It still says whether
+// they got worse.
+func renderRound(gains, cmp *stats.Comparison, pair [2]string, unranked map[string]bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Optimisation round\n\nRatios are %s/%s. Holm correction covers %s. Other improvements are unplanned.\n\n", pair[0], pair[1], strings.Join(cmp.Options.NamedMetrics, ", "))
 	b.WriteString("Gain uses the first 12 planned blocks. A second row at 24 tests only for harm. Other counts are exploratory.\n\n")
@@ -211,6 +215,9 @@ func renderRound(gains, cmp *stats.Comparison, pair [2]string) string {
 		}
 		r = orient(r, pair[0])
 		gain, safe := roundDecision(r, higher, n)
+		if unranked[r.Metric] {
+			gain = notRanked
+		}
 		full := cmp.Results[i]
 		if full.Expected != n {
 			safe = "see 24 blocks"

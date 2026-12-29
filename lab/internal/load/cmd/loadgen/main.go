@@ -7,11 +7,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -65,6 +67,14 @@ func main() {
 	flag.DurationVar(&cfg.FinalDuration, "final", 0, "S7 recovery phase duration")
 	flag.Func("header", "field line added to every request (S1, S3, S6, S7); repeatable", func(h string) error {
 		cfg.Headers = append(cfg.Headers, h)
+		return nil
+	})
+	flag.Func("changing", "add a traceparent field, with a new value for this many requests in a hundred (S1, S6, S7)", func(s string) error {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 || n > 100 {
+			return errors.New("want 0 to 100")
+		}
+		cfg.Changing = &n
 		return nil
 	})
 	flag.StringVar(&outPath, "out", "", "optional path to also write the result JSON")
