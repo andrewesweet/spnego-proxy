@@ -1,7 +1,5 @@
 namespace proxy
 
-/// Every error the proxy answers for itself. The texts are part of the
-/// command-line contract.
 @derive(Copy, Eq, Show)
 pub enum Reply {
     ConnectionTimeout
@@ -232,21 +230,17 @@ fn Reply.answer(r: Reply, how: Answer, mut out: std.bytes.Bytes) {
     if !to_head { out.push_str(body) }
 }
 
-/// Appends the answer to a TRACE or OPTIONS request that may go no further.
 pub fn write_terminal_reply(is_options: bool, mut out: std.bytes.Bytes) {
     out.push_str("HTTP/1.1 200 OK\r\n")
     if is_options { out.push_str("Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT\r\n") }
     out.push_str("Connection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n")
 }
 
-/// Keep the exact received lines, without the user information of the target.
-/// Request parsing has already refused folding.
 fn write_trace(h: Head, t: Target, mut out: std.bytes.Bytes) {
     let echo = std.bytes.Bytes.new()
     let (_, first) = line_at(h.raw.view_of(), 0)
     let at: u64 = 0
     if t.form is .Absolute {
-        // The host stands right before the path, also when that is empty.
         echo.push_bytes(h.raw.view_range(0, h.second.off.to_u64() + t.scheme.len() + 3))
         at = t.path.off.to_u64() - t.host.len()
     }

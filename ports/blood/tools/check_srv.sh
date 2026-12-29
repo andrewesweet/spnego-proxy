@@ -1,5 +1,4 @@
 #!/bin/sh
-# Run from ports/blood. Only the disposable KDC receives Kerberos packets.
 set -eu
 tmp=$(mktemp -d)
 kdc="$PWD"/../../spikes/kerberos/kdc.sh

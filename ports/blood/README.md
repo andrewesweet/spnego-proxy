@@ -218,8 +218,8 @@ its body, and a second CONNECT. It ends when the outcome settles. Expiry gives
 
 T starts at the commit. Progress in either direction resets the shared idle
 clock, and bytes passed on in a direction reset that direction's write clock.
-Each write of the CONNECT agreement resets both the idle clock and the
-client write clock. The agreement adds nothing to the tunnel byte counts.
+The CONNECT agreement is no part of the tunnel. Its bytes reset only the client
+write clock, and they add nothing to the tunnel byte counts.
 With T disabled, a silent tunnel can remain until D. Time spent waiting for a
 client place is covered by W, not by R, S or T.
 
