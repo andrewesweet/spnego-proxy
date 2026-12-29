@@ -29,7 +29,7 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
         std.sys.Stdio.write_out("${this_version()}\n") ?? ()
         return 0
     }
-    provide { Log.Live(opts.debug), Krb5, Krb5Grant.Live, CMemory, Resolver, Directory.Live, Sockets, OpenSsl, std.tasks.PoolTasks } {
+    provide { Log.Live(opts.debug), Krb5, Krb5Grant.Live, CMemory, Ciphers, Resolver, Directory.Live, Sockets, OpenSsl, std.tasks.PoolTasks } {
         run(opts) catch {
             Refusal { msg, attrs, show_usage } => {
                 Log.event(.Error, msg, attrs)
@@ -44,7 +44,7 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
 fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes(text) ?? () }
 
 fn run(opts: Options)
-    needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } fails { Refusal } {
+    needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } fails { Refusal } {
     if opts.addr.is_empty() || opts.proxy.is_empty() {
         fail Refusal { msg: "-addr and -proxy are required", show_usage: true }
     }
@@ -86,7 +86,7 @@ fn announce(opts: Options, config: Config) needs { Log } {
 }
 
 fn serve(move hub: Hub, opts: Options, signals: std.sys.SignalWatcher)
-    needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
+    needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
     let principal = "${opts.user}@${opts.realm}"
     let spn = service_name(opts)
     scope {

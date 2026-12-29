@@ -27,6 +27,9 @@ pub struct KrbState {
     who: Option<Principal> = .None
     options: Option<LoginOptions> = .None
     login: Option<LoginSteps> = .None
+    keys: Option<KeyTable> = .None
+    /// The request that the last answer belongs to.
+    asked: std.bytes.Bytes = std.bytes.Bytes.new()
     cache: Option<Cache> = .None
     creds: Creds = Creds {}
     form: Option<RequestForm> = .None
@@ -35,7 +38,7 @@ pub struct KrbState {
 }
 
 pub layer Kdc.Mit(principal: str, spn: str): Kdc
-    needs { Krb5, Krb5Grant, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } {
+    needs { Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, std.sys.Net, std.sys.Clock } {
     fn begin(budget: u64) -> Ticket fails { KdcError } { begin_login(principal, std.sys.Clock.now() + budget)? }
     fn login(mut start: Ticket, password: [u8], budget: u64) fails { KdcError } {
         finish_login(mut start, password, std.sys.Clock.now() + budget)?
@@ -53,7 +56,7 @@ fn problem_from(code: i32, proof: bool, text: str) -> KdcError {
 
 fn KrbState.free(move s: KrbState) needs { Krb5 } fails { KdcError } {
     let ctx = s.context
-    if s.login is .Some(l) { Krb5.free_login(ctx, l) }
+    s.forget_key()
     if s.options is .Some(o) { Krb5.free_options(ctx, o) }
     if s.form is .Some(p) { Krb5.free_cipher_key(ctx, p.key) }
     Krb5.free_creds(ctx, mut s.creds)
@@ -61,6 +64,13 @@ fn KrbState.free(move s: KrbState) needs { Krb5 } fails { KdcError } {
     let rc: i32 = if s.cache is .Some(c) { Krb5.free_cache(ctx, c) } else { 0 }
     Krb5.free_context(ctx)
     if rc != 0 { fail KdcError { text: "krb5 error $rc" } }
+}
+
+/// Ends the login, and with it the key: a ticket lives for hours and needs neither.
+fn KrbState.forget_key(mut s: KrbState) needs { Krb5 } {
+    if std.mem.take(mut s.login) is .Some(l) { Krb5.free_login(s.context, l) }
+    if std.mem.take(mut s.keys) is .Some(k) { let _ = Krb5.free_key_table(s.context, k) }
+    s.asked.clear()
 }
 
 fn new_context() -> Context needs { Krb5 } fails { KdcError } {
@@ -124,6 +134,7 @@ fn KrbState.step(mut s: KrbState, turn: Exchange, mut reply: std.bytes.Bytes, un
     reply = std.bytes.Bytes.new()
     check(rc)?
     if flags.value == 0 { return false }
+    if turn is .Login(_) { s.asked = packet.clone() }
     let place = name.to_str() catch { std.Malformed { .. } => fail unreachable() }
     reply = s.ask_kdc(place, packet, until, mut errand)?
     true
@@ -140,7 +151,7 @@ fn check_start(local: Context, c: Creds) needs { Krb5Grant } fails { KrbCode } {
 enum Proof { NotSent, Sent, Accepted }
 
 fn finish_login(mut t: Ticket, password: [u8], until: u64)
-    needs { Krb5, Krb5Grant, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KdcError } {
+    needs { Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KdcError } {
     let proof: Proof = .NotSent
     let creds = Creds {}
     let result = try t.state.prove(password, mut t.reply, until, mut proof, mut creds)
@@ -153,21 +164,25 @@ fn finish_login(mut t: Ticket, password: [u8], until: u64)
     if result is .Err(e) {
         let problem = problem_from(e.code, proof != .NotSent, ctx.explain(e.code, "login"))
         problem.accepted = proof == .Accepted
+        t.state.forget_key()
         Krb5.free_creds(ctx, mut creds)
         fail problem
     }
+    t.state.forget_key()
     Krb5.free_creds(ctx, mut creds)
 }
 
 fn KrbState.prove(mut s: KrbState, password: [u8], mut reply: std.bytes.Bytes, until: u64, mut proof: Proof, mut creds: Creds)
-    needs { Krb5, Krb5Grant, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KrbCode } {
+    needs { Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KrbCode } {
     let .Some(login) = s.login else { fail KrbCode { code: KRB5_PARSE_MALFORMED } }
     let .Some(who) = s.who else { fail KrbCode { code: KRB5_PARSE_MALFORMED } }
-    let secret = std.bytes.Bytes.zeroed(password.len() + 1)
-    secret.copy_from_slice(0, password, 0, password.len())
-    let rc = Krb5.password(s.context, login, secret.view_of())
-    secret.zeroize()
-    check(rc)?
+    if !s.give_key(login, who, password, reply)? {
+        let secret = std.bytes.Bytes.zeroed(password.len() + 1)
+        secret.copy_from_slice(0, password, 0, password.len())
+        let rc = Krb5.password(s.context, login, secret.view_of())
+        secret.zeroize()
+        check(rc)?
+    }
     let errand = Errand { proof: true }
     loop {
         let more = try s.step(.Login(login), mut reply, until, mut errand)
@@ -176,8 +191,6 @@ fn KrbState.prove(mut s: KrbState, password: [u8], mut reply: std.bytes.Bytes, u
         s.accept_error(reply, KRB5KDC_ERR_MORE_PREAUTH_DATA_REQUIRED)?
     }
     check(Krb5.login_creds(s.context, login, mut creds))?
-    Krb5.free_login(s.context, login)
-    s.login = .None
     if errand.sent { proof = .Accepted }
     let local = Context.open()?
     let started = try check_start(local, creds)
@@ -189,8 +202,25 @@ fn KrbState.prove(mut s: KrbState, password: [u8], mut reply: std.bytes.Bytes, u
     check(Krb5.store(s.context, cache, creds))?
 }
 
+/// Gives the library the key in place of the password, if this program can make it.
+fn KrbState.give_key(mut s: KrbState, login: LoginSteps, who: Principal, password: [u8], answer: std.bytes.Bytes) -> bool
+    needs { Krb5, CMemory, Ciphers } fails { KrbCode } {
+    let .Some(advice) = key_advice(s.asked, answer) else { return false }
+    let .Some(key) = aes_key(advice.enctype, password, advice.salt.view_of(), USUAL_ROUNDS) else { return false }
+    let table = s.context.key_table()?
+    s.keys = .Some(table)
+    let held = CBuffer.of(key.view_of())?
+    key.zeroize()
+    let block = KeyBlock { enctype: advice.enctype, length: held.room.to_u32(), at: held.place(0, held.room) }
+    let rc = Krb5.add_key(s.context, table, KeyEntry { who: who.raw, key: block })
+    held.free()
+    check(rc)?
+    check(Krb5.login_key(s.context, login, table))?
+    true
+}
+
 fn fetch_service(mut tgt: Ticket, spn: str, until: u64) -> Ticket
-    needs { Krb5, Krb5Grant, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KdcError } {
+    needs { Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KdcError } {
     let s = KrbState { context: new_context()? }
     let result = try s.grant(mut tgt.state, spn, until)
     tgt.state.servers = .None
@@ -204,7 +234,7 @@ fn fetch_service(mut tgt: Ticket, spn: str, until: u64) -> Ticket
 
 /// Gets the ticket for `spn` with the TGT of `from` into the new session `s`.
 fn KrbState.grant(mut s: KrbState, mut from: KrbState, spn: str, until: u64)
-    needs { Krb5, Krb5Grant, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KrbCode } {
+    needs { Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KrbCode } {
     let .Some(cache) = from.cache else { fail KrbCode { code: KRB5_PARSE_MALFORMED } }
     let .Some(who) = from.who else { fail KrbCode { code: KRB5_PARSE_MALFORMED } }
     let name = from.context.full_name(spn)
