@@ -121,6 +121,9 @@ pub fn is_token(s: [u8]) -> bool {
 
 fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
 
+/// Always inlined: over the bytes of a field the compiler then looks at many at
+/// a time. Left to the profile, one build did so and the next made a call each.
+@inline
 fn is_control(c: u8) -> bool { (c < 32 && c != '\t') || c == 127 }
 
 /// The offset just past the blank line that ends a head, or `None` while it is

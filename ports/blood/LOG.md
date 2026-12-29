@@ -898,3 +898,200 @@ had four points, and all are repaired:
   second size is tried.
 - The tests for `pipe` and `ack` passed with the old code too. The new ones fail
   when the pipe size, the bound or the choice of the connect call is put back.
+
+## Round four, 28 December 2026
+
+### Repairs before the ideas
+
+| Fault | Repair | Proof |
+| --- | --- | --- |
+| A session ticket, a key update or another TLS message without data set the idle clock of a tunnel back | Only data counts, and octets of a record that is not complete yet. The end was already no progress | A test with a TLS message of OpenSSL's own. It fails with the old rule. The test with a record in pieces fails without the second half |
+| A byte that waited in a socket when the idle limit ran out was lost if the loop had not had its event | The loop looks at both sockets before it ends a silent tunnel | A test for each side, which failed before |
+
+### Answers to the ideas of round three
+
+All counts are from the VPS and from the program at the end of round three.
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| One lazy timer for a connection | Had it | A slot has at most one entry in the timer heap that counts, and a later limit adds none |
+| No two-way exchange for a request without a body | Had it in effect | A request of S1 takes two `recv` and two `send`, like in the list |
+| One pass for the lines of a usual head | Had it | Round two, `heads` |
+| A profile under the lab's own load | Had it | Round two, `pgo` |
+| A runtime for each thread | Had it | Each loop is one |
+| Changes and not states, groups of 16, spare buffers, a look ahead | Ours, dropped | Round three |
+| The start of a body leaves with the head, and splicing begins at once | Had it | 1 MiB of S3 takes one read of 16 KiB and then two pairs of `splice` |
+| Pipes of 1 MiB for tunnels | Had it | Round three, `pipe` |
+| Quiet tunnels rest in a table, without a task or a timer | Had it in part | A tunnel has no task, but keeps 792 bytes in the table and about 240 on the heap |
+| The memory of a burst goes back | No gain | `malloc_trim` in every pause: S5 3.62 MiB, and 3.51 without |
+| A small task for each open tunnel | Not for this design | There are no tasks for connections |
+| Random bytes without waking a watcher thread | Had it | `getrandom` is called directly |
+| Give up the pages of the program file after a burst | Dropped | Tried from outside the program: S5 3.51 to 2.33 MiB. The control group does not change, because the pages stay in the page cache, so it frees nothing |
+| One processor while it is enough | Not for this language | The loops are threads without a scheduler above them |
+| Half the record of an open tunnel | Taken as `slim` | About 340 of the 792 bytes serve only an exchange |
+| Tunnels are set up, and clients taken, in the event loop | Had it | The loop accepts a client and sets up its tunnel itself |
+| Write the closing log lines in one place | Had it | One `write` for a tunnel, from the loop |
+| Tokens from the fixed parts, fewer calls, the last ACK | Had them, or dropped | Round three |
+| TLS: count data and not octets | Repaired | See above |
+| Look at the sockets before the clock | Repaired | See above |
+
+### Where the kernel memory of S5 is
+
+With 1,000 open tunnels the control group holds 8.3 MiB on the VPS: 2.3 MiB of the
+process and 6.0 MiB of the kernel. Of that, 5.7 MiB are objects of 2,000 sockets,
+2.9 KiB for each, and any proxy with two sockets for a tunnel pays them. The eight
+threads take 128 KiB of stacks. So what we can save here is the memory of the
+process, not of the kernel. 780 KiB of it are the slots of the tunnels, and about
+600 KiB the relocated tables of the libraries.
+
+### Candidates of our own
+
+The figures under "Evidence" are from the VPS and only support the choice. The race on
+the laptop decides, and its results follow the table.
+
+| Name | Step | Metric | Evidence | State |
+| --- | --- | --- | --- | --- |
+| `share` | On two or more cores a loop at 90 % of its CPU hands the tunnels with about half of the bytes to a loop that sleeps | S4 on two cores, with its time | One loop had all 16 tunnels and needed 5.1 s. With two loops, 3.6 s, and 0.090 s for each GiB against 0.101 | Stays |
+| `slim` | What only the exchange needs leaves the slot when the tunnel opens | S5, control group | A slot has 448 bytes and not 792. Median of three: 8.28 to 7.96 MiB | Stays |
+| `key` | PBKDF2 and AES from the public API of OpenSSL, for AES with SHA-1 and 4096 rounds. All else goes to the library | S8 | Median of 12: 9.97 to 9.18 ms, with much noise | Dropped after the race |
+| `fill` | Read into one buffer that is cleared once | S1max | The evidence was wrong, see below | Dropped before the race |
+| Threads for name lookups start with the first name | | S5 | At most 0.2 MiB of 8.3 | Below 5 % |
+
+Results of the filter race, new against old, with the 95 % interval:
+
+| Name | Metric | Result |
+| --- | --- | --- |
+| `share` | S4 on two cores, time | 0.733 [0.720, 0.879], 4.99 to 3.67 s |
+| `share` | S4 on two cores, CPU for each GiB | 1.363 [1.189, 1.382], 0.078 to 0.105 s |
+| `share` | S4 on one core, time and CPU | 1.007 and 1.007 |
+| `share` | S1max on one core | 0.972 [0.961, 0.980], repaired since, see below |
+| `slim` | S5, control group | 0.959 [0.955, 0.967] |
+| `slim` | S5, PSS for each tunnel | 0.780 |
+| `slim` | S1max on one core | 0.993 [0.980, 1.001] |
+| `key` | S8 | 0.967 [0.958, 0.989], below the 5 % it needed |
+| `key` | S5, control group and PSS | 1.031 [1.024, 1.033] and 1.318 |
+| `key` | Shutdown while idle | 1.365, 0.61 to 0.83 ms |
+
+So `share` and `slim` stay and `key` goes.
+
+`fill` rested on a count: 42 % of the instructions of S1 clear memory. We took
+that for the room of each `recv`. With `fill` the count was the same, so we looked
+at the callers. The clearing is in `std.sys.Poll.wait`, which clears 512 events,
+8 KiB, before each wait. That takes about 0.05 µs, less than 1 % of a request, and
+one wait serves many requests under load. `recv` never cleared anything, so `fill`
+only added a copy.
+
+`share` moves a tunnel with its buffers. The first loop takes the bytes out of a
+lent pipe, because each loop has its own share of pipes, and stops watching both
+sockets. A mutex guards one record for each loop: whether it is open, how many
+letters with tunnels are on their way, and when it was last busy. A loop that ends
+closes its record first and then waits for those letters. So no tunnel is lost
+between two loops, at a stop, a forced end or a failed poller.
+
+`key` defines the function that libkrb5 calls in libk5crypto. So type, salt and
+rounds are what the library read in the answer of the KDC, and the checks of that
+answer do not change. A test compares both functions for nine types with usual,
+unusual and malformed parameters.
+
+### What the second loop costs
+
+On the VPS `share` seemed to cost no extra CPU. That was wrong: the laptop shows
+36 % more for each GiB, and counts on the VPS then showed why. Counts for each GiB
+of S4 on two cores, before the steps below:
+
+| Count | One loop | Two loops |
+| --- | --- | --- |
+| `splice` that moved data | 3,643 | 3,000 |
+| `splice` to a full socket | 637 | 6,234 |
+| `epoll_pwait` | 343 | 2,944 |
+| Waits that slept | 49 | 882 |
+| Changes of interest | 235 | 1,800 |
+
+The batches are not smaller: 350 KiB with two loops and 288 with one. But two loops
+are faster than the load generator, which is at 92 to 94 % of its cores. So they
+run dry, sleep and wake more often. The kernel also gets shorter segments, about
+43 KiB and not 56, and sends about 2,200 bare ACKs and not 1,250. About 95 of the
+105 ms for a GiB are spent inside `splice`.
+
+| Step | Result on the VPS | State |
+| --- | --- | --- |
+| After a full socket, send only when it reports room | No failed `splice` is left | Dropped after the review, see below |
+| 32 of the 48 lent pipes are large, not 16 | One loop: 1,278 to 1,604 reads for a GiB, not 1,650 to 2,809 | In |
+| A bulk loop pauses 50 µs before it waits | 14 % fewer waits, the same CPU | Dropped |
+
+With the first two steps the CPU for a GiB was 0.070 to 0.082 s with one loop and 0.083 to
+0.114 with two. The runs scatter too much to say that the second loop became
+cheaper. The larger part of its price is in the kernel.
+
+`share` moves nothing outside bulk load. Tunnels that moved, with two loops:
+
+| S1 | S1max | S2 | S3 | S4 | S5 | S7 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 0 | 0 | 0 | 4 to 16 for each run | 0 | 0 |
+
+### The loss of S1max on one core
+
+With one loop `share` does no work: it looks at the load only if there are two or
+more. The loss came with the build. In the program with `share` the compiler no
+longer inlined the test for control characters. A request then took 72 calls of it,
+and the check of header values took 1,225 instructions. The function is now
+always inlined, and the calls are gone from the profile. The race of the combination
+shows S1max back at 0.993 with an interval that includes 1.
+
+### The race of the combination
+
+`share` and `slim` together against the program at the end of round three, on the
+laptop, 12 blocks, new against old:
+
+| Metric | Result |
+| --- | --- |
+| S4 on two cores, time | 0.746 [0.736, 0.866], 4.85 to 3.65 s |
+| S4 on two cores, CPU for each GiB, the price | 1.348 [1.174, 1.394], 0.077 to 0.104 s |
+| S5, control group | 0.963 [0.956, 0.969], 7.92 to 7.63 MiB |
+| S5, PSS for each tunnel | 0.782 [0.742, 0.812] |
+| S1max on one core | 0.993 [0.986, 1.004] |
+| S1 and S2 on one and two cores, S3 both ways, S4 on one core, S8 | Within 1.5 %, and every interval includes 1 |
+
+### The review of round four
+
+Astra read the diff and built tests for what it found. Most of it was about a
+tunnel that changes its loop.
+
+| Fault | Repair |
+| --- | --- |
+| A tunnel with a side that is only watched for errors lost that watch on the new loop. With `-idle-timeout 0` an abort there could go unnoticed for ever | The new loop always registers a socket, for errors at least |
+| The step that waits for a report of room also held back the last attempt before a limit discards bytes | The step is gone, see below |
+| If the idle limit passed while a tunnel changed its loop, room that came later hid that | The new loop looks at the limits first |
+| The look at the sockets when the idle limit runs out could find the end of a TLS 1.2 upstream, and then more of the upload went out | What the look finds is handled before the limit |
+| The same look took new bytes as a reason to go on, although the other side had taken nothing for the whole limit. We found this one with the test for the third | New bytes set back the idle clock, and not the clock of a blocked side |
+| If a poller refused a socket, the session stayed without events | The session ends |
+| A new tunnel in a slot could be moved for the bytes of the one before it | A sample names its client too |
+| Three tests passed with the fault that they were for | The number of the refused ticket, the end of one direction and the end of a loop are now tested |
+
+One point stays as it is: plain text that waits inside OpenSSL after a hand-over.
+Astra made that state with a read of one octet. The port cannot reach it, because
+each read has room for a whole record and OpenSSL does not read ahead. A test now
+says so.
+
+The step that waits for a report of room is out. A `splice` that moves only a part
+leaves some 20 KiB of room in the socket, and Linux reports room only when a third
+of the buffer is free. So the bytes waited until the idle limit, against TUNNEL-12.
+A trace showed it as soon as the last attempt before the limit was repaired. Before,
+those bytes were lost at the limit, and the trace could not see it. Three scenarios,
+24 runs each: 50 of 72 rejected with the step, 0 of 72 without it. The program in the
+race of the combination had the step. It saved failed calls and no time that we
+could measure.
+
+### A failure of the build without optimisation
+
+`lab conform` tests the `dev` build and ends with exit code 0 if only a P1 rule
+fails. So our script counts the failed rules. With one worker it found
+`rule-promise-tunnel-16-busy` of FEAT-RULE-41: 600 busy tunnels, a share of one CPU,
+and a new CONNECT that gets no answer within 5 s. Alone under the lock:
+
+| Build | End of round three | Now |
+| --- | --- | --- |
+| `dev`, without optimisation | 5 of 6 fail | 5 of 6 fail |
+| `release`, which users get | 0 of 5 fail | 0 of 5 fail |
+
+So it is not from this round, and it is open for the `dev` build.
