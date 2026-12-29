@@ -87,7 +87,7 @@ func TestSlowClientHoldsLittle(t *testing.T) {
 			return fast(client, newResponseConn(struct{ net.Conn }{server}, 0))
 		},
 		"on the general path": func(client net.Conn, server *net.TCPConn) bool {
-			return relayResponse(client, largeAnswer(server, body, http.NoBody), newResponseConn(server, 0)) == nil
+			return relayResponse(client, largeAnswer(server, body, http.NoBody), newResponseConn(server, 0)) == nil //nolint:bodyclose // it holds no connection
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -145,7 +145,7 @@ func TestAnswerBesideAnUploadHasNoBound(t *testing.T) {
 	}
 	_ = near.SetWriteDeadline(time.Now().Add(rawIOTimeout))
 	unfinished := io.NopCloser(strings.NewReader("the client still sends this"))
-	if err := relayResponse(near, largeAnswer(bytes.NewReader(make([]byte, body)), body, unfinished), newResponseConn(nil, 0)); err != nil {
+	if err := relayResponse(near, largeAnswer(bytes.NewReader(make([]byte, body)), body, unfinished), newResponseConn(nil, 0)); err != nil { //nolint:bodyclose // it holds no connection
 		t.Errorf("the answer waits for a client that does not read yet: %v", err)
 	}
 }
