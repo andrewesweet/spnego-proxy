@@ -109,6 +109,9 @@ var faults = map[string]string{
 	"inject":       "TUNNEL-11: writes an error message into the tunnel",
 	"lost-retry":   "TUNNEL-7: repeats a CONNECT that was lost",
 	"no-drain":     "TUNNEL-8: closes at once after a refusal",
+	"urgent-waits": "TUNNEL-12: does not read behind an urgent mark until more bytes come",
+	"urgent-tick":  "TUNNEL-12: a clock of 500 ms has to run before it reads behind an urgent mark",
+	"urgent-ends":  "TUNNEL-12: takes an urgent mark for the end of sending",
 	"nothing":      "TUNNEL-12: opens tunnels and moves no byte",
 	"one-loop":     "TUNNEL-12: a blocked write stops the other direction",
 	"hoard":        "TUNNEL-13: takes from the far side what it gets, without a bound",
@@ -175,16 +178,17 @@ var faults = map[string]string{
 
 // Variants that -variant can choose, and the freedom that each uses.
 var variants = map[string]string{
-	"buffer-get":   "TUNNEL-4: queues the last 256 KiB of a GET ahead of a pipelined CONNECT answer",
-	"no-ack":       "TUNNEL-15, 16: cannot ask its TCP for acknowledgements, and waits for F",
-	"no-ack-far":   "TUNNEL-15, 16: the same, but only towards the far side",
-	"early-retire": "BREAKER-6: stops to use each ticket at 5/6 of its lifetime",
-	"short-kdc":    "BREAKER-3: gives a silent KDC up after 350 ms",
-	"slow-kdc":     "BREAKER-3: tries a KDC that it does not reach, or that says nothing, for 11 s",
-	"old-tgt":      "BREAKER-3, 6: goes on with the old TGT when a login or a renewal gets no answer",
-	"udp-copy":     "BREAKER-15: sends a copy of each proof over UDP too, and counts it",
-	"host-upper":   "TUNNEL-4: sends the host in capitals and the port with a leading zero",
-	"late-log":     "TUNNEL-20: writes the line 1.7 s after the end, but before its own",
+	"buffer-get":    "TUNNEL-4: queues the last 256 KiB of a GET ahead of a pipelined CONNECT answer",
+	"no-ack":        "TUNNEL-15, 16: cannot ask its TCP for acknowledgements, and waits for F",
+	"no-ack-far":    "TUNNEL-15, 16: the same, but only towards the far side",
+	"early-retire":  "BREAKER-6: stops to use each ticket at 5/6 of its lifetime",
+	"short-kdc":     "BREAKER-3: gives a silent KDC up after 350 ms",
+	"slow-kdc":      "BREAKER-3: tries a KDC that it does not reach, or that says nothing, for 11 s",
+	"old-tgt":       "BREAKER-3, 6: goes on with the old TGT when a login or a renewal gets no answer",
+	"udp-copy":      "BREAKER-15: sends a copy of each proof over UDP too, and counts it",
+	"urgent-inline": "TUNNEL-11: keeps an urgent octet at its place",
+	"host-upper":    "TUNNEL-4: sends the host in capitals and the port with a leading zero",
+	"late-log":      "TUNNEL-20: writes the line 1.7 s after the end, but before its own",
 }
 
 const (
@@ -733,7 +737,7 @@ func (s *server) serve(x *exchange) {
 	}
 	// A read buffer of its own would hold bytes that an abort then loses.
 	rest, _ := br.Peek(br.Buffered())
-	x.client.r = io.MultiReader(bytes.NewReader(slices.Clone(rest)), c)
+	x.client.r = io.MultiReader(bytes.NewReader(slices.Clone(rest)), s.urgent(c))
 	if s.stopped() {
 		return
 	}
@@ -1285,9 +1289,10 @@ func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 		return nil, "destination_ip_unroutable"
 	}
 	raw := c.(*net.TCPConn)
-	p := &peer{raw: raw, conn: raw}
+	link := x.s.urgent(raw)
+	p := &peer{raw: raw, conn: link}
 	if conf != nil {
-		below := &eofConn{Conn: raw}
+		below := &eofConn{Conn: link}
 		tc := tls.Client(below, conf)
 		if limit > 0 || x.s.fault == "zero-dial" {
 			_ = raw.SetDeadline(started.Add(limit))
