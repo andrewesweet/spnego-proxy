@@ -68,91 +68,15 @@ func (s sessionSlots) release() {
 
 // Serve runs the accept loop until ctx is cancelled, then drains in-flight connections.
 func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Duration) {
-	var wg sync.WaitGroup
 	var tunnels sync.RWMutex
-	slots := newSessionSlots(cfg.MaxConns)
-	var waiting sessionSlots
-	if slots != nil {
-		waiting = newSessionSlots(maxWaitingClients)
-	}
 	force, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cfg.force = force
 	cfg.tunnels = &tunnels
 	_, cfg.clientKeepAlive = l.(keepAliveListener)
 	direct := newDirectListener(l, &cfg)
-	acceptDone := make(chan struct{})
-	go func() {
-		defer close(acceptDone)
-		var backoff acceptBackoff
-		done := wg.Done
-		for {
-			if !waiting.acquire(ctx) {
-				return
-			}
-			var conn net.Conn
-			var client *directClient
-			var err error
-			if direct != nil {
-				client, err = direct.accept()
-			} else {
-				conn, err = l.Accept()
-			}
-			if err != nil {
-				waiting.release()
-				select {
-				case <-ctx.Done():
-					return
-				default:
-				}
-				delay := backoff.next()
-				slog.Error("accept error", "error", err, "retry_in", delay)
-				timer := time.NewTimer(delay)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
-				}
-				continue
-			}
-			backoff.reset()
-			taken := time.Now()
-			if client != nil && slots.acquireNow() {
-				wg.Add(1)
-				if client.join(ctx, &cfg, slots, done) {
-					waiting.release()
-					continue
-				}
-				slots.release()
-				wg.Done()
-			}
-			wg.Go(func() {
-				if client != nil {
-					var err error
-					if conn, err = client.netConn(&cfg); err != nil {
-						slog.Error("failed to take over a client connection", "error", err)
-						waiting.release()
-						return
-					}
-				}
-				if !admitClient(ctx, conn, cfg, slots, waiting, taken) {
-					return
-				}
-				t := serveClient(ctx, conn, cfg)
-				if t == nil {
-					slots.release()
-					return
-				}
-				wg.Add(1)
-				tunnelMemory.changed()
-				t.place = slots
-				if !t.joinLoop(done) {
-					go t.serveAlone(done)
-				}
-			})
-		}
-	}()
+	accepted := make(chan *sync.WaitGroup, 1)
+	go func() { accepted <- acceptClients(ctx, l, direct, &cfg) }()
 
 	<-ctx.Done()
 	deadline := time.NewTimer(drainTimeout)
@@ -162,11 +86,10 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 	if direct != nil {
 		_ = direct.Close()
 	}
-	// A WaitGroup must not grow from zero during Wait, so the accept loop has to end first.
-	<-acceptDone
+	clients := <-accepted
 
 	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
+	go func() { clients.Wait(); close(done) }()
 	select {
 	case <-done:
 		slog.Info("all connections drained")
@@ -175,6 +98,85 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 		slog.Warn("drain timeout exceeded, forcing exit")
 		tunnels.Lock()
 		tunnels.Unlock()
+	}
+}
+
+// acceptClients gives its WaitGroup away only at its end, because a WaitGroup
+// must not grow from zero during Wait.
+func acceptClients(ctx context.Context, l net.Listener, direct *directListener, cfg *Config) *sync.WaitGroup {
+	var wg sync.WaitGroup
+	slots := newSessionSlots(cfg.MaxConns)
+	var waiting sessionSlots
+	if slots != nil {
+		waiting = newSessionSlots(maxWaitingClients)
+	}
+	var backoff acceptBackoff
+	done := wg.Done
+	for {
+		if !waiting.acquire(ctx) {
+			return &wg
+		}
+		var conn net.Conn
+		var client *directClient
+		var err error
+		if direct != nil {
+			client, err = direct.accept()
+		} else {
+			conn, err = l.Accept()
+		}
+		if err != nil {
+			waiting.release()
+			select {
+			case <-ctx.Done():
+				return &wg
+			default:
+			}
+			delay := backoff.next()
+			slog.Error("accept error", "error", err, "retry_in", delay)
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return &wg
+			case <-timer.C:
+			}
+			continue
+		}
+		backoff.reset()
+		taken := time.Now()
+		if client != nil && slots.acquireNow() {
+			wg.Add(1)
+			if client.join(ctx, cfg, slots, done) {
+				waiting.release()
+				continue
+			}
+			slots.release()
+			wg.Done()
+		}
+		wg.Go(func() {
+			if client != nil {
+				var err error
+				if conn, err = client.netConn(cfg); err != nil {
+					slog.Error("failed to take over a client connection", "error", err)
+					waiting.release()
+					return
+				}
+			}
+			if !admitClient(ctx, conn, *cfg, slots, waiting, taken) {
+				return
+			}
+			t := serveClient(ctx, conn, *cfg)
+			if t == nil {
+				slots.release()
+				return
+			}
+			wg.Add(1)
+			tunnelMemory.changed()
+			t.place = slots
+			if !t.joinLoop(done) {
+				go t.serveAlone(done)
+			}
+		})
 	}
 }
 
