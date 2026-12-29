@@ -114,6 +114,7 @@ What Goose lacks, compared with other languages:
 
 - FEAT-AUTH-10 is about macOS. This version runs on Linux only.
 - FEAT-RULE-67 does not apply: the tickets are private to the process, and `kinit` cannot replace them.
+  It applies as soon as the proxy reads a ticket cache from a file.
 - That there is no data race. No tool looks for one. The only shared memory is the hub behind its mutex.
 - That the compiler is right about this source. The search for patterns knows only the faults that its own
   tests list.
