@@ -113,13 +113,16 @@ impl Conn {
     /// Keeps the connection only if it can take another request: still open, and nothing received
     /// since the last response. Stray bytes would be taken for the answer to the next request.
     pub fn if_quiet(mut self) -> Option<Self> {
+        self.is_quiet().then_some(self)
+    }
+
+    pub fn is_quiet(&mut self) -> bool {
         let mut byte = [0];
         let mut read = ReadBuf::new(&mut byte);
         let mut cx = Context::from_waker(Waker::noop());
         let probe = poll_fn(|cx| Pin::new(&mut self.stream).poll_read(cx, &mut read));
         // A task that has used up its budget would be told that nothing is there.
-        let quiet = self.buf.is_empty() && pin!(unconstrained(probe)).poll(&mut cx).is_pending();
-        quiet.then_some(self)
+        self.buf.is_empty() && pin!(unconstrained(probe)).poll(&mut cx).is_pending()
     }
 
     /// Prepares the connection for a tunnel, before anything is sent on it.
@@ -224,7 +227,6 @@ impl Dialer {
             buf: BytesMut::new(),
         })
     }
-
 }
 
 /// Sets the options every socket of the proxy has. A socket that refuses them still works. Those

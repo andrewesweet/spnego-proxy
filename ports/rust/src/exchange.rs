@@ -388,10 +388,7 @@ where
                 ReadError::TooLarge { .. } | ReadError::CutShort | ReadError::BareLf => {
                     ProxyError::UnparseableResponse
                 }
-                ReadError::Io(e) if e.kind() == io::ErrorKind::TimedOut => {
-                    ProxyError::ResponseTimeout
-                }
-                ReadError::Io(e) => tls_error(e).unwrap_or(ProxyError::ConnectionTerminated),
+                ReadError::Io(e) => broken(e),
                 ReadError::Closed => ProxyError::ConnectionTerminated,
             };
             Failure::Answer(answer, error.to_string())
@@ -454,6 +451,15 @@ where
                 .await
                 .map_err(|e| Failure::ClientGone(e.to_string()))?;
         }
+    }
+}
+
+/// What a failed read of an answer means.
+pub(crate) fn broken(error: &io::Error) -> ProxyError {
+    if error.kind() == io::ErrorKind::TimedOut {
+        ProxyError::ResponseTimeout
+    } else {
+        tls_error(error).unwrap_or(ProxyError::ConnectionTerminated)
     }
 }
 
@@ -537,7 +543,7 @@ thread_local! {
 }
 
 /// The time now, as in `Sun, 06 Nov 1994 08:49:37 GMT`.
-fn http_date() -> [u8; 29] {
+pub(crate) fn http_date() -> [u8; 29] {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

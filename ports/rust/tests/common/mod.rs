@@ -380,3 +380,22 @@ where
         connections,
     }
 }
+
+/// Accepts one connection after another and hands each to `serve`.
+pub async fn scripted<F, Fut>(serve: F) -> SocketAddr
+where
+    F: Fn(usize, Wire) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send,
+{
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        let mut number = 0;
+        loop {
+            number += 1;
+            let (stream, _) = listener.accept().await.expect("accept");
+            serve(number, Wire::new(stream)).await;
+        }
+    });
+    address
+}

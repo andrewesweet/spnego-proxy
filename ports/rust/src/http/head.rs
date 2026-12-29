@@ -386,6 +386,29 @@ impl RequestHead {
         out
     }
 
+    /// The received head around its path, and the path. `None` if it had none or named a user.
+    pub(super) fn around_path(&self) -> Option<(&[u8], &[u8], &[u8])> {
+        let Target::Resource { path, .. } = &self.target else {
+            return None;
+        };
+        let head = &self.fields.received;
+        let start = path.as_ptr().addr().checked_sub(head.as_ptr().addr())?;
+        let end = start + path.len();
+        // A path that the client did not send is somewhere else in memory.
+        let found = head.get(start..end) == Some(path) && path.starts_with(b"/");
+        (found && self.user_info.is_none())
+            .then(|| (&head[..start], &head[start..end], &head[end..]))
+    }
+
+    /// Where `to_bytes` writes the path for a proxy.
+    pub(super) fn path_when_sent(&self) -> usize {
+        let scheme = match &self.target {
+            Target::Tunnel => 0,
+            Target::Resource { scheme, .. } => scheme.len() + "://".len(),
+        };
+        self.method.len() + 1 + scheme + self.authority.as_str().len()
+    }
+
     /// The received head, without user information and the fields that may hold a secret. The
     /// parser rejects folded requests, so every field occupies exactly one line.
     pub fn trace_echo(&self) -> Vec<u8> {
@@ -549,7 +572,7 @@ impl Outline {
 
 /// Where the line ends that holds `buf[at]`, if CRLF ends it and no other control character is in
 /// it, not even a tab.
-fn plain_line(buf: &[u8], mut at: usize) -> Option<usize> {
+pub(super) fn plain_line(buf: &[u8], mut at: usize) -> Option<usize> {
     const ONES: u64 = u64::from_ne_bytes([1; 8]);
     const TOPS: u64 = ONES << 7;
     // Eight octets at a time. The top bit marks an octet below 0x20 or DEL. A borrow can mark a
@@ -671,7 +694,7 @@ struct RequestLine<'h> {
 }
 
 /// The octets that a method may have (RFC 9110 §5.6.2).
-static TOKEN: [bool; 256] = {
+pub(super) static TOKEN: [bool; 256] = {
     let mut table = [false; 256];
     let marks = b"!#$%&'*+-.^_`|~";
     let mut at = 0;
@@ -887,7 +910,7 @@ pub fn parse_outlined_response(
 const PLAIN_STATUS: usize = 12;
 
 /// Reads a status line in the usual form, with a reason in ASCII or an empty one.
-fn plain_status(line: &[u8]) -> Option<(Version, u16)> {
+pub(super) fn plain_status(line: &[u8]) -> Option<(Version, u16)> {
     let (start, reason) = line.split_first_chunk::<PLAIN_STATUS>()?;
     let version = match &start[..9] {
         b"HTTP/1.1 " => Version::Http11,

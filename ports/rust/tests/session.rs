@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use common::{
-    RunningProxy, Wire, config, error_tokens, ok_tokens, parse_head, read_response, spawn_server,
+    RunningProxy, Wire, config, error_tokens, ok_tokens, parse_head, read_response, scripted,
+    spawn_server,
 };
 use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
@@ -891,25 +892,6 @@ async fn a_stuck_session_makes_run_return_false_after_the_drain_time() {
     drop(client);
     upstream_task.abort();
     let _ = upstream_task.await;
-}
-
-/// Accepts one connection after another and hands each to `serve`.
-async fn scripted<F, Fut>(serve: F) -> std::net::SocketAddr
-where
-    F: Fn(usize, Wire) -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send,
-{
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
-    let address = listener.local_addr().expect("address");
-    tokio::spawn(async move {
-        let mut number = 0;
-        loop {
-            number += 1;
-            let (stream, _) = listener.accept().await.expect("accept");
-            serve(number, Wire::new(stream)).await;
-        }
-    });
-    address
 }
 
 #[tokio::test]

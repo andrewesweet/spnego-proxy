@@ -34,6 +34,9 @@ use crate::net::{AllowList, ConnectPorts, Endpoint, NoProxy};
 use crate::splice::Socket;
 use crate::tunnel::{Activity, End, Left, Paused, Prefixed, Relay, Side, Tracked, committed};
 
+mod short;
+use short::Habit;
+
 /// Everything the sessions share.
 pub struct Config {
     pub upstream: Upstream,
@@ -158,6 +161,10 @@ struct Session<'a, 's> {
     connect: bool,
     /// Part of the current request may still be on its way from the client.
     unread: bool,
+    /// What makes the next request of the same kind cheaper.
+    habit: Habit,
+    /// When the wait for the current request ends, if it began on the short way.
+    read_until: Option<Instant>,
 }
 
 /// A client and a server that talk to each other through this proxy.
@@ -210,6 +217,8 @@ async fn converse(
         bypass: false,
         connect: false,
         unread: false,
+        habit: Habit::default(),
+        read_until: None,
     };
     let end = if config.allow_list.allows(client_addr.ip()) {
         session.run().await
@@ -226,6 +235,9 @@ impl Session<'_, '_> {
             self.keep_on_error = false;
             self.bypass = false;
             self.connect = false;
+            if let Some(end) = self.short_way().await {
+                return end;
+            }
             let (head, framing) = match self.next_request().await {
                 Ok(request) => request,
                 Err(end) => return end,
@@ -287,9 +299,13 @@ impl Session<'_, '_> {
     /// Reads and checks the next request. The error says how to end the connection.
     async fn next_request(&mut self) -> Result<(RequestHead, Framing), Next> {
         let mut source = Source::new(&mut self.client, &mut self.buf);
+        // One limit for the wait and the reading together.
+        let limit = match self.read_until.take() {
+            Some(end) => Some(end.saturating_duration_since(Instant::now())),
+            None => self.config.read_timeout,
+        };
         let read = async {
-            // One limit for the wait and the reading together.
-            match self.config.read_timeout {
+            match limit {
                 None => source.request_head().await,
                 Some(limit) => self
                     .alarm
@@ -542,6 +558,9 @@ impl Session<'_, '_> {
                         self.buf.advance(body);
                         *left -= body as u64;
                     }
+                    if framing == Framing::None && !closing {
+                        self.learn(&head, &request);
+                    }
                     Some((conn, request, sent.min(len)))
                 }
                 _ => None,
@@ -683,13 +702,16 @@ impl Session<'_, '_> {
         match result {
             Ok(Done::Reusable) => Next::Continue,
             Ok(Done::Closing | Done::Unread) => Next::Close,
-            Err(failure) => {
-                self.keep_on_error = matches!(failure, Failure::Reusable(..));
-                match self.fail(failure, head).await {
-                    Next::Continue => Next::ClientOnly,
-                    end => end,
-                }
-            }
+            Err(failure) => self.failed(failure, head).await,
+        }
+    }
+
+    /// The same for an exchange on a connection that could have been kept.
+    async fn failed(&mut self, failure: Failure, head: &RequestHead) -> Next {
+        self.keep_on_error = matches!(failure, Failure::Reusable(..));
+        match self.fail(failure, head).await {
+            Next::Continue => Next::ClientOnly,
+            end => end,
         }
     }
 
