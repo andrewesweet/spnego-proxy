@@ -83,7 +83,6 @@ priv fn h1_encode_chunked(body: [u8], cap: u64, upper: bool, extra: bool) -> std
     out
 }
 
-/// Decodes complete data chunks from the bytes; a terminating zero chunk is optional.
 priv fn h1_decode_chunks(bytes: [u8]) -> Option<Vec<u8>> {
     let out = std.bytes.Bytes.new()
     let at: u64 = 0
@@ -159,6 +158,8 @@ priv fn h1_same_after_split(expected: [u8], input: [u8], framing: Framing, rechu
     }
     true
 }
+
+fn Head.request(bytes: [u8]) -> Head fails { HeadError } { Head.request_after(bytes, .None)? }
 
 fn h1_head_request_survives(bytes: [u8]) -> bool {
     let _ = head_end(bytes, 0)
@@ -413,9 +414,9 @@ test "bad field lines are refused and response colon whitespace is stripped" {
     assert (try h1_resp("HTTP/1.1 200 OK\r\n: v\r\n\r\n")) is .Err(.BadField)
     assert (try h1_resp("HTTP/1.1 200 OK\r\nX@Y: v\r\n\r\n")) is .Err(.BadField)
     assert (try Head.request(b"GET / HTTP/1.1\r\nX\x00: v\r\n\r\n")) is .Err(.BadField)
+    assert (try Head.request(b"GET / HTTP/1.1\r\nX: v\r\n Y: v\r\n\r\n")) is .Err(.Malformed)
     assert (try Head.response(b"HTTP/1.1 200 OK\r\nX\x00: v\r\n\r\n")) is .Err(.BadField)
 
-    // Request folded lines are refused; response folded lines are joined.
     assert (try h1_req("GET / HTTP/1.1\r\nX-A: one\r\n two\r\n\r\n")) is .Err(.Malformed)
     assert (try h1_req("GET / HTTP/1.1\r\n continuation\r\n\r\n")) is .Err(.Malformed)
     assert (try h1_req("GET / HTTP/1.1\r\nX-A: one\r\n\ttwo\r\n\r\n")) is .Err(.Malformed)
@@ -458,7 +459,6 @@ test "control octets in field values are refused" {
     assert (try Head.response(b"HTTP/1.1 200 OK\r\nX: a\x07b\r\n\r\n")) is .Err(.BadField)
     assert (try Head.response(b"HTTP/1.1 200 OK\r\nX: a\x7fb\r\n\r\n")) is .Err(.BadField)
 
-    // Obs-text above 0x7f is kept in values.
     let b = std.bytes.Bytes.new()
     b.push_str("GET / HTTP/1.1\r\nX-Raw: a")
     b.push_byte(0xFF)
@@ -840,7 +840,6 @@ test "chunked bodies refuse bad sizes lines and trailers" {
     assert h1_body_refused(.Chunked, b"0\r\n\n")
     assert h1_body_refused(.Chunked, b"FFFFFFFFFFFFFFFFF\r\n")
 
-    // Sixteen digits still fit in 64 bits.
     let widest = Body.new(.Chunked, false)
     let widest_out = std.bytes.Bytes.new()
     assert (widest.relay(b"FFFFFFFFFFFFFFFF\r\nab", mut widest_out)?) == 20
@@ -998,4 +997,80 @@ test "known names are found in any case, and near misses are not" {
             assert known_name(other.view_of()) == 0
         }
     }
+}
+
+fn same_head(a: Head, b: Head) -> bool {
+    if a.raw.view_of() != b.raw.view_of() || a.fields.len() != b.fields.len() { return false }
+    for i in 0..a.fields.len() {
+        let (f, g) = (a.fields[i], b.fields[i])
+        if a.bytes(f.name) != b.bytes(g.name) || a.bytes(f.value) != b.bytes(g.value) || f.name.off != g.name.off || f.value.off != g.value.off || f.known != g.known { return false }
+    }
+    a.seen == b.seen && a.minor == b.minor && a.status == b.status &&
+        a.bytes(a.first) == b.bytes(b.first) && a.bytes(a.second) == b.bytes(b.second) && a.bytes(a.third) == b.bytes(b.third)
+}
+
+fn reads_the_same_after(before: [u8], after: [u8]) -> bool {
+    let expected = try Head.request(after)
+    let got = try Head.request_after(after, (try Head.request(before)).ok())
+    match (move expected, move got) {
+        (.Ok(a), .Ok(b)) => same_head(a, b),
+        (.Err(a), .Err(b)) => a == b,
+        _ => false,
+    }
+}
+
+test "a request head after another one is read as if it came alone" {
+    let lines = ["GET / HTTP/1.1", "GET http://a.example/a/longer/target?x=1 HTTP/1.1", "OPTIONS * HTTP/1.0", "GET  / HTTP/1.1", "GET / HTTP/2.0", "G T / HTTP/1.1"]
+    let sections = [
+        "Host: a.example\r\n", "host: a.example\r\n", "Host: a.example\r\nX: 1\r\n", "Host: a.example\r\nX: 2\r\n", "", "X:\r\n"
+        "Host: a.example\r\nContent-Length: 3 \r\nConnection: \tclose\r\n", "Host: a.example\n", "Host : a.example\r\n", "X: a\x07b\r\n", " X: 1\r\n"
+        "Hos: aa.example\r\n", "Host: a.exa\r\nX:\r\n", "Host: a.example\r\nX 1:\r\n", "X: acb\r\n", "Host: a.example\r\nX:\x012\r\n", "X: 11\r\n"
+        "Host: a.example\r\nX: 1\r\nVia: b\r\nDate: c\r\n", "Host: a.example\r\nX: 2\r\nVia: b\r\nDate: c\r\n"
+        "Host: a.example\r\nX: 123\r\nVia: b\r\nDate: c\r\n", "Host: a.example\r\nVia: b\r\nDate: c\r\n"
+        "Host: a.example\r\nX: 1\r\nY: 1\r\nVia: b\r\nDate: c\r\n", "Host: a.example\r\nX: \x01\r\nVia: b\r\nDate: c\r\n"
+        "Host: a.example\r\nX: 1\r\nVia: b\r\nTE: c\r\n", "Host: a.example\r\nX: 1\r\nVia: b\r\n Date: c\r\n", "Host: a.example\r\nX: 1\nVia: b\r\nDate: c\r\n"
+    ]
+    let heads: Vec<Vec<u8>> = []
+    for line in lines {
+        for section in sections {
+            heads.push(std.bytes.of_str("$line\r\n$section\r\n"))
+        }
+    }
+    let valid: u64 = 0
+    for before in heads {
+        if (try Head.request(before.view_of())).is_err() { continue }
+        for after in heads {
+            assert reads_the_same_after(before.view_of(), after.view_of())
+        }
+        valid += 1
+    }
+    assert valid >= 20
+}
+
+test "a request head with random changes is read as if it came alone" {
+    let lines = ["Host: a.example\r\n", "X: 1\r\n", "X: 2\r\n", "X: 11\r\n", "Accept: */*\r\n", "Date:\r\n", "Via:  b \r\n", "TE: x: y\r\n", "X: 1\n", " X: 1\r\n", "X : 1\r\n", "\r\n"]
+    verify.property(.{ seed: 523, trials: 4000, name: "http1-head-after" }, { mut t =>
+        let picks: Vec<u64> = []
+        for _ in 0..t.uint_span(0, 7) {
+            picks.push(t.pick(8))
+        }
+        let before = std.bytes.of_str("GET / HTTP/1.1\r\n")
+        for p in picks {
+            before.push_bytes(std.bytes.of_str(lines[p]))
+        }
+        before.push_bytes(std.bytes.of_str("\r\n"))
+        let after = std.bytes.of_str(if t.pick(2) == 0 { "GET / HTTP/1.1\r\n" } else { "GET /longer HTTP/1.1\r\n" })
+        for p in picks {
+            let what = t.pick(12)
+            if what == 0 { continue }
+            if what == 1 { after.push_bytes(std.bytes.of_str(lines[t.pick(8)])) }
+            after.push_bytes(std.bytes.of_str(lines[if what == 2 { t.pick(12) } else { p }]))
+        }
+        after.push_bytes(std.bytes.of_str("\r\n"))
+        if t.pick(4) == 0 {
+            let at = t.uint_span(0, after.len() - 1)
+            after[at] = t.uint_span(0, 255).to_u8()
+        }
+        reads_the_same_after(before.view_of(), after.view_of())
+    })
 }

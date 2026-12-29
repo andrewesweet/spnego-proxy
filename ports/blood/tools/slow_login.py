@@ -69,7 +69,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     c.sendall(data)
                 c.shutdown(socket.SHUT_WR)
             except OSError:
-                pass  # the client library has its answer and has gone
+                pass
         threading.Thread(target=back, daemon=True).start()
         with up:
             while data := c.recv(65536):
@@ -97,7 +97,6 @@ with tempfile.TemporaryDirectory() as tmp:
             return s
 
         def answer(s):
-            # The echo server says nothing first, so nothing follows the head.
             head = b""
             s.settimeout(30)
             while not head.endswith(b"\r\n\r\n"):

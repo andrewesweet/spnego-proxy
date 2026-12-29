@@ -1,10 +1,8 @@
 namespace proxy
 
-/// How often an unchanged rejected password is looked at again and warned about.
 const RECHECK: u64 = 300_000_000_000
 const MAX_PASSWORD: u64 = 4096
 
-/// A Kerberos ticket held by the C library, and its lifetime in Unix seconds.
 @derive(Copy)
 pub struct Ticket {
     pub handle: u64
@@ -15,9 +13,7 @@ pub struct Ticket {
 
 @derive(Eq, Show)
 pub struct KdcError {
-    /// The KDC answered that the password is wrong.
     pub rejected: bool = false
-    /// The proof succeeded but the grant failed a local check.
     pub accepted: bool = false
     pub sent: bool = false
     pub proof: bool = false
@@ -27,31 +23,23 @@ pub struct KdcError {
 
 pub struct Token {
     pub text: str
-    /// The authenticator's time is between the one asked for and this one, in
-    /// Unix microseconds.
     pub last: i64
 }
 
-/// The Kerberos library. The live layer calls MIT Kerberos through the shim.
 pub shareable service Kdc {
     fn begin(budget: u64) -> Ticket fails { KdcError };
     fn login(start: Ticket, password: [u8], budget: u64) -> Ticket fails { KdcError };
     fn fetch(tgt: Ticket, budget: u64) -> Ticket fails { KdcError };
-    /// `first` is the earliest time for the authenticator, in Unix microseconds.
     fn token(ticket: Ticket, first: i64) -> Token fails { KdcError };
     fn release(ticket: Ticket) fails { KdcError };
 }
 
-/// Why there is no token.
 @derive(Eq, Show)
 pub enum TokenError {
-    /// The password, the login or the ticket.
     Credential { text: str }
-    /// The exchange with the KDC for the upstream's service.
     Negotiation { text: str }
     Temporary { text: str }
     BreakerOpen { threshold: u64 }
-    /// The authentication task has ended.
     Unavailable
 }
 
@@ -78,7 +66,6 @@ pub struct PasswordError {
     pub text: str
 }
 
-/// Reads the password file, which nobody but its owner may be able to open.
 pub fn read_password(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { PasswordError } {
     let fd = std.sys.Fs.open(path, .Read) catch {
         std.sys.IoError { kind, .. } => fail PasswordError { text: "failed to open password file: ${io_text(kind)}" },
@@ -93,7 +80,6 @@ pub fn read_password(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { 
         fail PasswordError { text: "password file has insecure permissions $octal; must not be accessible by group or others (e.g. 0600)" }
     }
     let out = std.bytes.Bytes.with_capacity(MAX_PASSWORD + 1)
-    // One byte more than allowed shows that the file is too long.
     while out.len() <= MAX_PASSWORD {
         let n = std.sys.Fs.read_some_max(fd, mut out, MAX_PASSWORD + 1 - out.len()) catch {
             std.sys.IoError { kind, .. } => fail PasswordError { text: "failed to read password file: ${io_text(kind)}" },
@@ -109,8 +95,7 @@ pub fn read_password(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { 
     out
 }
 
-/// The Kerberos library would stop at a zero byte and send a shorter password
-/// than the one whose refusal the proxy remembers.
+/// The Kerberos library stops at a zero byte and would send a shorter password.
 pub fn refuse_nul(password: std.bytes.Bytes) fails { PasswordError } {
     for c in password.view_of() {
         if c == 0 { fail PasswordError { text: "the password contains a zero byte" } }
@@ -130,8 +115,6 @@ pub fn normal_spn(spn: str) -> str {
     "${spn[0..at]}/${spn[at + 1..spn.len()]}"
 }
 
-/// The authentication task and its worker take turns reading the same file.
-/// No socket loop waits on the file system.
 shareable service Passwords {
     fn read(path: str, budget: u64) -> std.bytes.Bytes fails { PasswordError };
 }
@@ -158,8 +141,6 @@ fn discard_password(move result: Result<std.bytes.Bytes, PasswordError>) {
     if move result is .Ok(bytes) { bytes.zeroize() }
 }
 
-/// Only this task can block in open, stat, read or close. A late value must
-/// never be used for a later admission or proof, even if the path is unchanged.
 fn PasswordReader.run(r: PasswordReader) needs { std.sys.Fs, std.sys.Clock } {
     while (try r.requests.recv()).ok() is .Some(request) {
         let timeout = PasswordError { text: "password read timed out" }
@@ -184,8 +165,6 @@ fn PasswordReader.release(move r: PasswordReader) {
 
 layer Passwords.Live(r: PasswordReader): Passwords needs { std.sys.Clock } {
     fn read(path: str, budget: u64) -> std.bytes.Bytes fails { PasswordError } {
-        // Only the owner of Source calls this. A previous timeout leaves
-        // exactly one reply to collect, never another read to queue.
         let timeout = PasswordError { text: "password read timed out" }
         if r.pending.load(.SeqCst) {
             let .Ok(old) = r.answers.try_recv() else { fail timeout }
@@ -207,17 +186,12 @@ layer Passwords.Live(r: PasswordReader): Passwords needs { std.sys.Clock } {
     }
 }
 
-/// Where tokens come from: the password, the current ticket, and whether the
-/// KDC has already refused this password.
 pub struct Source {
-    /// Empty when the password was typed at the terminal.
     password_file: str
     typed: std.bytes.Bytes
     ticket: Option<Ticket> = .None
-    /// When the ticket is replaced, in Unix nanoseconds.
     refresh_at: i64 = 0
     key: Vec<u8>
-    /// A keyed fingerprint of the password that the KDC refused.
     refused: Option<Vec<u8>> = .None
     warn_at: u64 = 0
     closed: bool = false
@@ -225,8 +199,6 @@ pub struct Source {
     changed: bool = false
 }
 
-/// `key` is random and never leaves the process, so that a fingerprint cannot
-/// be tested against a list of passwords.
 pub fn Source.new(password_file: str, move typed: std.bytes.Bytes, move key: Vec<u8>) -> Source {
     Source { password_file: password_file.clone(), typed, key }
 }
@@ -252,8 +224,6 @@ fn Source.warn_refused(s: Source) needs { Log } {
     ])
 }
 
-/// A file edit permits a different value. Only an accepted proof clears
-/// the mark, so restoring an earlier rejected password cannot retry it.
 fn Source.checked(mut s: Source, budget: u64) -> std.bytes.Bytes needs { Passwords, Log } fails { TokenError } {
     let password = s.password(budget) catch {
         PasswordError { .. } => fail .Credential("failed to get password: check password input and file permissions"),
@@ -277,13 +247,11 @@ fn Source.allowed(mut s: Source) -> bool needs { Passwords, Log } {
     true
 }
 
-/// Nanoseconds until the next look at a refused password, or `None` when there is none.
 pub fn Source.recheck_in(s: Source, now: u64) -> Option<u64> {
     if s.refused is .None { return .None }
     .Some(if s.warn_at > now { s.warn_at - now } else { 0 })
 }
 
-/// Looks again at a refused password, so that a correction is noticed without traffic.
 pub fn Source.recheck(mut s: Source) needs { Passwords, std.sys.Clock, Log } {
     s.warn_at = std.sys.Clock.now() + RECHECK
     if !s.allowed() { s.warn_refused() }
@@ -300,8 +268,6 @@ fn Source.forget(mut s: Source) needs { Kdc, Log } {
     s.refresh_at = 0
 }
 
-/// The worker owns the login state until the attempt ends. The token
-/// task keeps the independent service ticket throughout a refresh.
 struct Attempt {
     source: Source
     until: u64
@@ -368,8 +334,6 @@ fn Attempt.replace_tgt(mut a: Attempt) needs { Kdc, Passwords, std.sys.Clock, Lo
 fn Attempt.run(mut a: Attempt) -> Ticket needs { Kdc, Passwords, std.sys.Clock, Log } fails { TokenError } {
     let barred = false
     if a.login {
-        // The second read can bar a previously admitted login. The held
-        // TGT still works in that case, even if the password disappeared.
         if (try a.replace_tgt()) is .Err(e) {
             if !(e is .Credential(_)) || !a.source.usable(std.sys.Clock.wall().ns) { fail e }
             barred = true
@@ -398,7 +362,6 @@ fn Attempt.run(mut a: Attempt) -> Ticket needs { Kdc, Passwords, std.sys.Clock, 
 
 fn Ticket.ended(t: Ticket) -> bool needs { std.sys.Clock } { t.end <= std.sys.Clock.wall().ns / 1_000_000_000 }
 
-/// Five sixths of the way through the lifetime, in Unix nanoseconds.
 pub fn refresh_time(t: Ticket) -> i64 {
     let second: i64 = 1_000_000_000
     t.end * second - (t.end - t.start) * second / 6
@@ -410,7 +373,6 @@ fn release_ticket(t: Ticket) needs { Kdc, Log } {
     }
 }
 
-/// Forgets the ticket and the password. Closing again does nothing.
 pub fn Source.close(mut s: Source) needs { Kdc } fails { KdcError } {
     s.closed = true
     s.typed.zeroize()
@@ -421,8 +383,6 @@ pub fn Source.close(mut s: Source) needs { Kdc } fails { KdcError } {
     if held is .Some(t) { Kdc.release(t)? }
 }
 
-/// A token source behind its circuit breaker. One task owns it, so attempts are
-/// serialised and a burst cannot send more logins than the threshold.
 pub struct Guard {
     source: Source
     breaker: Breaker
@@ -458,8 +418,6 @@ fn Guard.retry_at(g: Guard) -> u64 needs { std.sys.Clock } {
     std.num.max(pause, g.breaker.retry_at)
 }
 
-/// The sole admission point. Nothing that fails before a packet can open
-/// the circuit. A good TGT permits a TGS request even with a barred login.
 fn Guard.admit(mut g: Guard, challenge: bool) -> Attempt needs { std.sys.Clock, Passwords, Log } fails { TokenError } {
     let now = std.sys.Clock.now()
     let wall = std.sys.Clock.wall().ns
@@ -467,7 +425,6 @@ fn Guard.admit(mut g: Guard, challenge: bool) -> Attempt needs { std.sys.Clock, 
     if now >= g.clear_at { g.proofs = 0 }
     let held = g.source.usable(wall)
     let due = !held || wall >= g.source.refresh_at
-    // A held service ticket needs no file check during the refresh cooldown.
     if now < g.next_refresh && g.ready() { fail .Unavailable }
     let allowed = if due || g.source.doubt { g.source.allowed() } else { false }
     if !held && !allowed { fail .Credential("password unavailable or rejected") }
@@ -513,10 +470,7 @@ fn Guard.complete(mut g: Guard, move a: Attempt, move outcome: Result<Ticket, To
 
 fn Guard.issue(mut g: Guard) -> str needs { Kdc, std.sys.Clock } fails { TokenError } {
     let .Some(t) = g.service_ticket else { fail .Unavailable }
-    // The ticket may have ended while the answer to this request waited.
     if t.ended() { fail .Temporary("the service ticket has ended") }
-    // The second try is for a token that ran into a second with other tokens,
-    // or a clock that moved under it.
     for _ in 0..2 {
         let first = g.stamps.next(std.sys.Clock.wall().ns / 1000)
         let token = Kdc.token(t, first) catch { KdcError { text, .. } => fail .Temporary(text) }
@@ -525,22 +479,15 @@ fn Guard.issue(mut g: Guard) -> str needs { Kdc, std.sys.Clock } fails { TokenEr
     fail .Temporary("the clock moved while a token was made")
 }
 
-/// A second of wall time, and the first microsecond in it after all its
-/// tokens. `free` is 0 in an empty place.
 @derive(Copy)
 struct Used { second: u32 = 0, free: u32 = 0 }
 
-/// Consecutive seconds, both ends included.
 @derive(Copy)
 struct Stretch { first: i64, last: i64 }
 
-/// The times of all authenticators, across ticket changes (BREAKER-11). Each
-/// second is kept by itself, so that a corrected clock is followed even into
-/// seconds with tokens and not only into the gap after a jump.
+/// The times of all authenticators, across ticket changes (BREAKER-11).
 struct Stamps {
-    /// Each second has one place, so a run of `WINDOW` seconds fits.
     recent: Vec<Used> = []
-    /// Seconds that lost their place. They count as full.
     forgotten: Vec<Stretch> = []
 }
 
@@ -559,8 +506,6 @@ fn Stamps.free_in(s: Stamps, second: i64) -> i64 {
     0
 }
 
-/// The first time from `wall` on that comes after all tokens of its second,
-/// in Unix microseconds.
 fn Stamps.next(s: Stamps, wall: i64) -> i64 {
     let second = wall / MICROS
     let at = std.num.max(wall % MICROS, s.free_in(second))
@@ -574,12 +519,9 @@ fn Stamps.next(s: Stamps, wall: i64) -> i64 {
     second * MICROS + at
 }
 
-/// Notes that a token has a time from `first` to `last`. Fails if another
-/// token may have the same one.
 fn Stamps.reserve(mut s: Stamps, first: i64, last: i64) -> bool {
     let from = first / MICROS
     let to = last / MICROS
-    // Nothing takes a minute. The clock has jumped in between.
     if last < first || to - from > 60 || first % MICROS < s.free_in(from) { return false }
     for i in 1..(to - from + 1).to_u64() {
         if s.free_in(from + i.to_i64()) > 0 {
@@ -612,8 +554,6 @@ fn Stamps.forget(mut s: Stamps, second: i64) {
         return
     }
     s.forgotten.insert(at, Stretch { first: second, last: second }) ?? ()
-    // Closing the smallest gap can skip unused times but never allows reuse.
-    // The largest gap, such as a clock correction, stays.
     if s.forgotten.len() > STRETCHES {
         let k: u64 = 0
         for i in 1..s.forgotten.len() - 1 {
@@ -636,7 +576,6 @@ pub fn Guard.close(mut g: Guard) needs { Kdc } fails { KdcError } {
     result?
 }
 
-/// The reason in an I/O failure, without the path it names.
 pub fn io_text(kind: std.sys.IoKind) -> str {
     match kind {
         .NotFound => "no such file or directory",

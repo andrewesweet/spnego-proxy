@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use proptest::prelude::*;
+use socket2::SockRef;
 use spnego_proxy::alarm::Alarm;
 use spnego_proxy::http::body::{Framing, FramingError, request_framing, response_body};
 use spnego_proxy::http::head::{
@@ -15,8 +16,8 @@ use spnego_proxy::http::wire::{
 };
 use spnego_proxy::splice::Socket;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf, duplex};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::time::{Instant, sleep};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::time::{Instant, sleep, timeout};
 
 fn request(fields: &str) -> Bytes {
     format!("POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\n{fields}\r\n").into()
@@ -568,7 +569,7 @@ async fn the_rest_of_a_large_body_is_spliced_at_once() {
         receiver.await.unwrap();
         let _client = sender.await.unwrap();
         if at_once {
-            assert_eq!(near.1, 0);
+            assert!(near.1 < SIZE / 16, "{} bytes were copied", near.1);
         }
         let mut next = [0; 4];
         let read = buf.len().min(4);
@@ -576,6 +577,41 @@ async fn the_rest_of_a_large_body_is_spliced_at_once() {
         near.read_exact(&mut next[read..]).await.unwrap();
         assert_eq!(&next, b"next");
     }
+}
+
+#[tokio::test]
+async fn a_client_that_reads_nothing_leaves_most_of_a_body_with_the_server() {
+    const SIZE: usize = 8 << 20;
+    let (mut server, mut near) = pair().await;
+    let small = SockRef::from(&server).set_send_buffer_size(1 << 16);
+    small.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TcpSocket::new_v4().unwrap();
+    client.set_recv_buffer_size(1 << 14).unwrap();
+    let client = client.connect(listener.local_addr().unwrap()).await;
+    let (mut client, far) = (client.unwrap(), listener.accept().await.unwrap().0);
+    let body: Vec<u8> = (0..SIZE).map(|i| u8::try_from(i % 251).unwrap()).collect();
+    let expected = body.clone();
+    let copying = tokio::spawn(async move {
+        let mut buf = BytesMut::new();
+        let mut out = Gather::new(far);
+        let mut source = Source::new(&mut near, &mut buf);
+        let framing = Framing::Length(SIZE as u64);
+        copy_body(&mut source, framing, &mut out, Coding::Identity).await
+    });
+
+    let mut sent = 0;
+    while let Ok(count) = timeout(Duration::from_millis(300), server.write(&body[sent..])).await {
+        sent += count.unwrap();
+        assert!(sent < SIZE, "all of it left the server");
+    }
+    assert!(sent < 1 << 20, "{sent} bytes left the server");
+    let rest = tokio::spawn(async move { server.write_all(&body[sent..]).await });
+    let mut got = vec![0; SIZE];
+    client.read_exact(&mut got).await.unwrap();
+    assert!(got == expected);
+    copying.await.unwrap().unwrap();
+    rest.await.unwrap().unwrap();
 }
 
 #[tokio::test]

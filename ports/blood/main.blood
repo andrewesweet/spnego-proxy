@@ -1,11 +1,8 @@
-/// A local HTTP proxy that adds SPNEGO authentication to the requests it
-/// forwards to an upstream proxy.
 namespace proxy
 
 const BACKLOG: i32 = 4096
 const NAME_TASKS: u64 = 2
 
-/// A start-up failure: the log line, and whether the usage text follows it.
 struct Refusal {
     msg: str
     attrs: Vec<Attr> = []
@@ -41,10 +38,8 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
     0
 }
 
-/// Writes to standard error. There is nobody to tell when that fails.
 fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes(text) ?? () }
 
-/// Checks the options, serves until a signal arrives, and drains.
 fn run(opts: Options)
     needs { std.sys.Host, std.os.Libc, Krb5, Sockets, OpenSsl, Log, std.tasks.Tasks } fails { Refusal } {
     if opts.addr.is_empty() || opts.proxy.is_empty() {
@@ -87,7 +82,6 @@ fn announce(opts: Options, config: Config) needs { Log } {
     Log.event(.Info, "listening", attrs)
 }
 
-/// Runs the tasks of the proxy until they have all ended.
 fn serve(move hub: Hub, opts: Options, signals: std.sys.SignalWatcher)
     needs { std.sys.Host, std.os.Libc, Krb5, Sockets, OpenSsl, Log, std.tasks.Tasks } {
     let principal = "${opts.user}@${opts.realm}"
@@ -116,7 +110,6 @@ fn serve(move hub: Hub, opts: Options, signals: std.sys.SignalWatcher)
             for b in hub.boxes {
                 b.waker.wake()
             }
-            // The loops reset cut tunnels and write their last log lines.
             let limit = std.sys.Clock.now() + 500_000_000
             while hub.ended.load(.SeqCst) < hub.lanes {
                 let now = std.sys.Clock.now()
@@ -135,7 +128,6 @@ fn serve(move hub: Hub, opts: Options, signals: std.sys.SignalWatcher)
     Hub.free(move hub)
 }
 
-/// Waits for `tasks` more tasks to finish, and says whether they did by `end`.
 fn ended(hub: Hub, tasks: u64, end: u64) -> bool needs { std.sys.Clock } {
     for _ in 0..tasks {
         let now = std.sys.Clock.now()
@@ -149,8 +141,6 @@ fn service_name(opts: Options) -> str {
     normal_spn(if opts.spn.is_empty() { "HTTP/${host_of(opts.proxy)}" } else { opts.spn.clone() })
 }
 
-/// Checks what the Kerberos login needs, and reads the password once so that a
-/// bad one is reported now and not at the first request.
 fn open_source(opts: Options) -> Guard
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Random, Krb5, Log } fails { Refusal } {
     let what = "failed to create token provider"
@@ -206,11 +196,9 @@ fn first_password(path: str) -> std.bytes.Bytes
     typed
 }
 
-/// Binds the listening socket. An address without a host means every address.
 fn listen(addr: str, unrestricted: bool) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, Log } fails { Refusal } {
     let why = "address $addr: missing or invalid port"
     let parts = split_host_port(addr)
-    // Port 0 lets the system choose, which only a listener may ask for.
     let port: Option<u16> = match parts {
         .Some(hp) => if hp.port == "0" { .Some(0) } else { parse_port(hp.port) },
         .None => .None,
@@ -264,7 +252,6 @@ fn build_config(opts: Options) -> Config
     if !patterns.is_empty() {
         Log.event(.Info, "noproxy bypass configured", [attr("patterns", patterns), attr("source", source)])
     }
-    // A bad certificate file is refused even when nothing uses it.
     let secure = if opts.upstream_tls || !opts.upstream_ca.is_empty() { Secure.open(without_brackets(host_of(opts.proxy)), opts.upstream_ca, !opts.upstream_tls_insecure) catch {
         TlsError { text } => fail refused("failed to build upstream TLS config", text),
     } } else { Secure {} }

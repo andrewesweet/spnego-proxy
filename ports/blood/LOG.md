@@ -1095,3 +1095,255 @@ and a new CONNECT that gets no answer within 5 s. Alone under the lock:
 | `release`, which users get | 0 of 5 fail | 0 of 5 fail |
 
 So it is not from this round, and it is open for the `dev` build.
+
+## Round five, 29 December 2026
+
+The acceptance race of round four, 12 blocks against round three: S4 on two cores
+takes 0.740 [0.736, 0.876] of the time and 0.104 instead of 0.078 CPU seconds for
+each GiB. S1max is at 0.979 [0.974, 0.985]. S2 CPU on two cores is at 1.049
+[1.025, 1.087] over 24 blocks.
+
+### The 5 % more S2 CPU on two cores
+
+We compared three programs on the VPS: the end of round three, the one in the race
+of the combination, and the end of round four. **Nothing that we can count became
+more expensive.** For each tunnel, with two loops:
+
+| Count | Round three | Combination | Round four |
+| --- | --- | --- | --- |
+| Instructions in the process, without the clearing in the poller | 53,200 | 52,900 | 53,400 |
+| The same with one loop | 51,400 | 51,700 | 52,000 |
+| Simulated misses: instructions, data, branches | 2.40, 0.65, 0.89 % | 2.41, 0.65, 0.92 % | 2.39, 0.65, 0.87 % |
+
+- System calls are the same but for one. `share` reads the CPU clock of its thread,
+  at most 100 times a second for each loop. That is under 0.01 % of a core. It moved
+  no tunnel.
+- Page faults stay below one for each tunnel. Thread switches are equal, about 6.
+- `slim`, the smaller slot, saves memory writes and adds none.
+
+So `share` does do nothing there. One suspect was a cost that both programs have and
+that depends on timing: each new connection wakes both loops, and one of them finds
+nothing. We set the exclusive wake-up of Linux from outside, in eight pairs. It saves
+one of 6.4 thread switches for each tunnel. The CPU did not fall, and with a single
+loop it did not either. So that is not it.
+
+What is left is the build itself. Its profile is new, and every function moved. We
+can't prove that here. A race of the same source with a second profile would: if two
+builds of one source differ by some percent, the 5 % are of that kind.
+
+### Answers to the ideas of round four
+
+Counts are from the VPS and from the program at the end of round four.
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| Plain requests move to an event loop after four in a row | Had it | Every connection lives in an event loop from its first byte. A request of S1max takes 2 `recv`, 2 `send`, one look at the upstream connection and 0.03 waits |
+| A busy loop hands tunnels to one that sleeps | Ours, `share` | |
+| What only the exchange needs leaves the record | Ours, `slim` | |
+| PBKDF2 and AES from OpenSSL | Ours, dropped | Round four |
+| An upload splices at once if 16 KiB or more are missing | Had it | Of 1 MiB the first 16 KiB, with the head, are copied. Then come two pairs of `splice` of 512 KiB |
+| Resting tunnels in a table, a tunnel only for steady traffic | Had it | A tunnel is a slot in a table and never a task. Its events go straight to that slot |
+| One timer that rings before all limits | Had it in effect | One heap for each loop, and its head is the time limit of the wait. A new limit wakes nobody |
+| Fewer wake-ups between two loops in S4 | Tried | Round four: 14 % fewer waits with a pause, the same CPU |
+| Empty the buffer pools after a burst | Had it | A loop keeps 16 empty buffers at most, and all others go back at once |
+| Drop the look at the upstream connection before each request | Not taken | It is one of five calls. Without it, bytes that nobody asked for could pass for the answer to the next request |
+| One buffer that is cleared once, a pause, a report of room | Ours, dropped | Round four |
+| Give the pages of the program file back | Dropped | Round four: the control group does not change |
+
+The facts for everybody. The poller reports states and not changes, so bytes behind
+an urgent mark are reported again, and the new case passes. The first read that sees
+a reset writes it down in the session. A loop looks at the clocks after each batch.
+An early answer is read while the request still goes out. Limits move with a tunnel
+since round four.
+
+### Where a request of S1max spends its time
+
+One core on the VPS: **16 % in the program and 84 % in the kernel.** The program
+takes about 19,100 instructions for a request. The kernel handles exactly four
+segments, two in and two out, with no ACK of its own, so TCP is at its minimum.
+
+| Part of the program | Instructions |
+| --- | --- |
+| Reading both heads, with names and values checked | 5,900 |
+| Writing both heads | 2,900 |
+| Getting and freeing memory | 2,300 |
+| The steps of the loop | 4,000 |
+| The date | 660 |
+| Rest | 3,300 |
+
+If a third of that went away, S1max would rise by about 5 %.
+
+### Where the memory of S6 is
+
+64 clients read 32 KiB a second each. With 157 MiB in the control group, 124 are in
+sockets and 25 in the process. For each slow client that is:
+
+| Place | KiB |
+| --- | --- |
+| Waiting in the socket of the client | 888 |
+| Received from the upstream and not read yet | 1,007 |
+| Copied into the process, because the socket is full | 386 |
+
+The client takes 30 s for the first two. The window towards the upstream only grew
+that large because the proxy read the first MiB at full speed.
+
+### Candidates
+
+| Name | Step | Metric | Evidence |
+| --- | --- | --- | --- |
+| `slow` | The proxy holds what a client takes in about a tenth of a second, and not what fits. `TCP_NOTSENT_LOWAT` bounds what waits in the socket. A client that keeps up gets the full room after a few rounds | S6, peak memory | The option alone, set from outside: 157 to 111 MiB. The window of the upstream should follow once less is read ahead |
+| `one` | A new connection wakes one loop and not all of them | S2 CPU on two cores | Not taken. One thread switch less for each tunnel, and no CPU less, see above. The port would need its own poller for it |
+| `plain` | A request pays only for what is new in it: fields that stand as they should go out in one copy, the date is written once a second, and a head like the last one on its connection is not parsed again | S1max | About 5,500 of 19,100 instructions. At 16 % that is 4.6 %, and more where the kernel is faster, so this one is at the border |
+| One buffer of calls for the kernel, `io_uring` | | S1max | Not taken. Containers often forbid it, so the port would need both ways |
+| Changes of state and not states | | S1max | Round three measured 1.018 |
+
+`proxy_peak_mib` is a diagnostic in the lab, and `scenarioMetrics` has only the p99 for
+S6. So `slow` needs a word on whether its metric can be named.
+
+### What the two ideas do, before the race
+
+`slow`: an answer starts with room for 64 KiB in the socket of its client, once 16 KiB
+of its body are out. The room doubles when the client takes it within 0.1 s, and halves
+when that needs more than 0.4 s. At 512 KiB the bound goes away and stays away for that
+connection. Tunnels have no such bound.
+
+| Count | Before | `slow` | Both |
+| --- | --- | --- | --- |
+| S6, peak of the control group in three runs, MiB | 156, 157, 157 | 64, 76, 52 | 71, 66, 69 |
+| S3, `splice` for each request | 4.0 | 4.0 | 4.0 |
+
+- A download pays four more `setsockopt` calls for each connection, not for each request.
+- The instructions of S1 are the same.
+- The risk is a fast client far away: its answer starts with less room and needs some
+  round trips to get the full one. See the next section.
+
+`plain`: fields that are the same bytes as in the last request of the connection are not
+parsed again. No check is lost, because equal bytes give equal answers. A longer head than 4 KiB is not kept. The date is written once a second. The
+loop no longer goes round a second time for a session with nothing left to do.
+
+- It saves about 2,500 of 19,100 instructions for each request, and not the 5,500 of the
+  table above. The copy of all fields in one piece is not in it.
+- At 16 to 23 % in the program that is 2 to 3 % of S1max, so **it will probably miss the
+  5 %**. Three runs each on the VPS overlap. The race decides.
+
+Faults that we planted by hand first got past the tests in four places: the reset of the
+room between two answers, fields compared only by length, the test for a session with
+nothing to do, and the limit of 4 KiB. The tests now catch all of them.
+
+### `slow` and a fast client far away
+
+`lab bench -scenarios S3 -rtt 10ms`, six blocks on the VPS: download 0.999 and upload 0.999
+of the speed before. But S3 keeps its connections, and `slow` only bounds the start of the
+first long answer on each one. So we also timed single downloads, each on a fresh
+connection. Such a time is a number of round trips and hardly depends on the CPU. The
+network namespace forgets what it learned about a path, or one program would help the
+other. The table shows the mean against the program before.
+
+| Delay | 300 KiB | 1 MiB | 2 MiB | 4 MiB | 16 MiB | 64 MiB |
+| --- | --- | --- | --- | --- | --- | --- |
+| 10 ms to the client | 0.99 | 0.75 | | 0.86 | 0.86 | 0.96 |
+| 10 ms on both sides, 8 to 30 rounds | 1.00 | | | | 0.94 | 0.98 |
+| 10 ms on both sides, 120 rounds | | 1.007 | 1.010 | 1.022 | | |
+| The program before against itself, 120 rounds | | 0.992 | 1.001 | 1.010 | | |
+| 100 ms to the client, 8 to 30 rounds | 0.97 | 0.95 | | 1.05 | 0.98 | 1.02 |
+
+At 10 ms no size loses 3 %. The reason: the bound counts only bytes that the kernel has
+not sent yet. Bytes under way do not count, and the proxy refills the socket within
+microseconds. At 100 ms single downloads of 4 MiB took between 0.9 and 4.6 s with both
+programs, so the 1.05 there says little; its median is 1.000.
+
+### `plain` needs heads that repeat
+
+The short way of `plain` works only if all field lines are the same bytes as in the last
+request of the connection. The path may differ. One changed field, such as a trace id,
+sends the whole head through the parser again. One client, instructions for each request
+with the wait for it, four usual fields and one trace id:
+
+| Program | Same trace id | A new one each time |
+| --- | --- | --- |
+| Before | 42,500 | 42,560 |
+| `plain` | 38,210 | 41,650 |
+| Both | 38,390 | 41,830 |
+
+So a changing field takes away four fifths of the gain. What stays is the date and the
+shorter loop. It never costs more than before. If `plain` stays after the race, the next
+step is to compare line by line, so that only the changed field is parsed.
+
+### An old check that no longer checked
+
+`process_checks.py agreement` failed, and it fails with the programs of rounds three and
+four too. The proxy is right: since HTTP-17 a response head may have 1 MiB, and the check
+still sent 8. A legal head fits into the send buffer of the kernel, so nothing blocked.
+The check now runs in a network namespace of its own with small buffers.
+
+### After the filter race: a comparison by line, dropped
+
+Both ideas stayed. `slow` took the S6 peak from 165 to 76 MiB on the laptop, and `plain`
+gave 1.047 on S1max, a little below the 5 % that a named metric needs.
+
+We then built the next step from above: an equal line keeps its field, and only the other
+lines are parsed. One client, four usual fields and one trace id, fresh profile each,
+instructions for each request with the wait for it:
+
+| Program | Same trace id | A new one each time |
+| --- | --- | --- |
+| Before round five | 42,500 | 42,560 |
+| Both ideas | 38,420 | 41,750 |
+| Line by line | 39,090 | 40,420 |
+
+S1max on the laptop, one core, 8 blocks:
+
+| | Same value each time | New value each time |
+| --- | --- | --- |
+| Both ideas over the program before | 1.050 [1.033, 1.063] | 1.005 [0.997, 1.032] |
+| Line by line over the program before | 1.013 [0.991, 1.043] | 0.998 [0.968, 1.053] |
+| Line by line over both ideas | 0.975 [0.950, 0.988] | 0.994 [0.971, 1.015] |
+
+So the comparison by line is out again. **Instructions per request did not predict the time
+here**: it saves 1,330 instructions with a new trace id and wins nothing, and 670 more with
+equal heads cost 2.5 %. A client that changes a field with each request gets nothing
+measurable from `plain`. The random test of pairs of heads stays, because it checks the
+short way of `plain` too.
+
+### The review of round five
+
+| Finding | Answer |
+| --- | --- |
+| A blocked refusal of a CONNECT ends after five seconds without a last attempt (TUNNEL-9 and 12). With the limit for unsent bytes the socket takes bytes for some time before it reports so | Right, and the gap is older than `slow`. The proxy now tries once more at the limit. If bytes get out, the five seconds start again |
+| The check of the blocked agreement asks for more than TUNNEL-16. The head is no progress for the idle clock | Right about the check. The client now keeps that clock going, so only the write clock depends on the head |
+| The test of the limit for unsent bytes uses sockets that have no such limit | Right. It now uses a TCP connection and asks the kernel for the limit |
+
+**One more answer, from the rules:** since 27 December each write of the agreement also
+restarted the idle clock. But the rules say that the header section of the 2xx is no
+progress, so a tunnel in which only the head moved lived longer than TUNNEL-16 allows. No
+case of the lab found that. Now such a write restarts the client write clock alone. A
+write that takes the first byte of the tunnel along counts for both. Two tests fail with
+the old behaviour. The section of 27 December above describes what was true then. The lab
+now has `rule-held-head-idle` for it. The old program fails that case and this one passes.
+
+### Comments that only repeated the code
+
+979 comment lines became 128. The code without its comments is the same in all 32 files: a
+script compared the text of the Blood files and shell scripts without comments and the
+syntax tree of the Python files. For the C files `gcc -fpreprocessed -E -P` agreed as
+well. Facts that stood only in a comment:
+
+- `WORTH_A_PIPE`: below 16 KiB a copy costs less than a pipe.
+- `LARGE_PIPES`: a pipe of 64 KiB costs a pair of calls each time it fills, but Linux
+  gives a user only 64 MiB for pipes.
+- `Lane.share` waits for two looks in a row at 90 %, because the first loop to wake
+  accepts most of a burst.
+- `watch_wire` gives up its interest in reads only after bytes came too early. That saves
+  two calls for each request.
+- `is_control` is `@inline`: left to the profile, one build vectorised it and the next
+  made a call for each byte.
+- `check_value` has no early exit, so that the compiler can test many octets at once.
+- The test of the quick ACK tries again, because a busy machine can miss the 40 ms.
+- `tools/profile.sh` adds 512 connections, because the loop then finds many more events in
+  a round than with the 64 of S1max.
+- `process_checks.py refused` runs one route after another, because all at once kept the
+  clients too busy.
+- `process_checks.py tunnel` counts sockets and not `SO_KEEPALIVE` calls, or one end set
+  twice would pass for both.
+- `process_checks.py password` gives the last sixth of a ticket three seconds, because the
+  KDC rounds lifetimes.

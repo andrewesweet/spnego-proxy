@@ -13,6 +13,7 @@ pub mod net;
 pub mod random;
 mod receive;
 pub mod rest;
+mod room;
 pub mod server;
 pub mod session;
 pub mod splice;

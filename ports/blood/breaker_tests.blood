@@ -37,16 +37,12 @@ test "the probe decides after the cooldown" {
     assert b.circuit is .Closed
 }
 
-/// The breaker that ships, driven through every order of failures, successes
-/// and waiting, next to what an observer outside it can count.
 @derive(Eq, Hash)
 struct World {
     b: Breaker
     now: u64 = 0
-    /// Failed attempts since a success or since the last probe began.
     burst: u64 = 0
     opened_at: Option<u64> = .None
-    /// A probe ran before the cooldown had passed.
     early: bool = false
 }
 
@@ -60,7 +56,6 @@ enum Move {
 @derive(Copy)
 struct BreakerModel {
     threshold: u64
-    /// Makes the breaker forget its cooldown, to show that the check can fail.
     broken: bool = false
 }
 

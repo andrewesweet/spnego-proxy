@@ -3,27 +3,20 @@ namespace proxy
 const PASSWORD: str = "correct-horse-1"
 const KDC_HOUR: i64 = 3600
 
-/// How the scripted KDC answers.
 @derive(Copy, Eq)
 enum Mood {
     Works
-    /// No KDC can be reached.
     Down
-    /// The KDC says that the password is wrong.
     Rejects
-    /// Logins work, and the upstream's service is unknown.
     NoService
     Doubt
     LostLogin
     Skew
-    /// The service grant has a session key that libkrb5 cannot use.
     BadKey
-    /// The lifetime of the grant is over when it arrives.
     EndedLogin
     EndedService
 }
 
-/// What the scripted KDC has seen.
 @derive(Copy)
 struct Seen {
     mood: Mood = .Works
@@ -34,7 +27,6 @@ struct Seen {
     running: u64 = 0
     peak: u64 = 0
     tokens: u64 = 0
-    /// The time of the last authenticator.
     stamp: i64 = 0
     releases: u64 = 0
 }
@@ -130,7 +122,6 @@ test "a stalled password read stays single and its late value cannot answer a fr
 
 fn check_late_read(reader: PasswordReader) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, PasswordError } {
     provide { Passwords.Live(reader) } {
-        // Take the request but hold its answer past the first caller's wait.
         assert (try Passwords.read("/old", 1_000_000)).is_err()
         assert reader.requests.try_recv() is .Ok(req) && req.path == "/old"
         for _ in 0..10 {
@@ -293,7 +284,6 @@ fn refuse_then_correct(path: str)
     assert g.recheck_in(std.sys.Clock.now()) is .Some(RECHECK)
     KdcScript.mood(.Works)
     assert (try g.token()).is_err()
-    // The same password with another line end is the same password.
     write_secret(path, "wrong-horse\r\n")?
     assert (try g.token()).is_err()
     write_secret(path, "right-horse\n")?
@@ -309,8 +299,6 @@ test "the service name takes either separator" {
     assert normal_spn("HTTP") == "HTTP"
 }
 
-/// Runs the authentication task as the proxy does, and sends it `n` requests
-/// at once from as many tasks. The task closes the source when it ends.
 fn burst(n: u64, move g: Guard) -> Vec<Result<str, TokenError>>
     needs { Kdc, Log, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
     let boxes: Vec<Mailbox> = Vec.new_linear()
@@ -349,10 +337,8 @@ test "a loop gets a token only from a good ticket that needs no refresh" {
         assert KdcScript.seen().logins == 0
         assert (try g.token()).is_ok()
         assert g.at_once() is .Some(t) && !t.token.is_empty() && t.generation == g.generation
-        // The refresh is admitted by the authentication task alone.
         g.source.refresh_at = std.sys.Clock.wall().ns
         assert g.at_once() is .None
-        // While one runs, the ticket still serves.
         g.busy = true
         assert g.at_once() is .Some(_)
         std.sys.Clock.Test.advance(seconds(7 * KDC_HOUR))
@@ -531,8 +517,6 @@ test "an open breaker leaves an authenticated connection alone but gates replace
             assert s.drive(cfg, false, 0) is .Nothing
             assert drain(mut s.client).ends_with("one")
 
-            // Another client needs a new ticket after expiry. Its failure
-            // opens the shared breaker while this connection is idle.
             std.sys.Clock.Test.advance(seconds(6 * KDC_HOUR + 1))
             KdcScript.mood(.Down)
             assert (try g.token()) is .Err(.Temporary(_))
@@ -568,7 +552,6 @@ test "an open breaker leaves an authenticated connection alone but gates replace
     }
 }
 
-/// Elapsed and wall time that move apart, as they do when somebody sets the clock.
 @derive(Copy)
 struct Times { now: u64 = SECOND, wall: i64 = 100_000_005_000 }
 
@@ -599,21 +582,17 @@ test "clock steps" {
         KdcScript.mood(.Down)
         assert (try failing.token()) is .Err(.Temporary(_))
 
-        // The jump ends no cooldown, and the token carries the new time.
         ClockScript.set_clock(start + jump)
         assert (try failing.token()) is .Err(.BreakerOpen(_))
         let _ = working.token()?
         assert KdcScript.seen().stamp == micros + jump / 1000
 
-        // Back in a second that already has a token, each gets its own
-        // microsecond of that second and not one near the jump.
         ClockScript.set_clock(start)
         for n in 1..=3 {
             let _ = working.token()?
             assert KdcScript.seen().stamp == micros + n.to_i64()
         }
 
-        // Neither step moves the end of the cooldown.
         KdcScript.mood(.Works)
         ClockScript.pass(SECOND - 1)
         assert (try failing.token()) is .Err(.BreakerOpen(_))
@@ -628,8 +607,6 @@ test "a corrected clock is followed into seconds that already have tokens" {
     let s = Stamps {}
     let start: i64 = 5000 * 1_000_000
     let taken: Vec<i64> = []
-    // Two tokens in each second for an hour, and then the clock goes back by
-    // 100 seconds, by 40 minutes and by most of a second.
     for n in 0..7200 {
         let wall = start + n.to_i64() * 500_000
         assert s.next(wall) == wall && s.reserve(wall, wall + 90)
@@ -652,7 +629,6 @@ test "a corrected clock is followed into seconds that already have tokens" {
 
 test "times of authenticators stay unique when old seconds are forgotten" {
     let s = Stamps {}
-    // Every third second for longer than the window, and one far ahead.
     let far: i64 = 9_000_000 * 1_000_000
     assert s.reserve(far + 5, far + 10)
     for n in 0..3 * WINDOW {
@@ -665,8 +641,6 @@ test "times of authenticators stay unique when old seconds are forgotten" {
         assert s.next(at) > at + 10
     }
     assert s.next(far + 5) > far + 10
-    // A token that runs into the next second takes both, and fails if that
-    // one has a token. The next choice is after it.
     let edge: i64 = 20_000_000 * 1_000_000
     assert s.reserve(edge - 5, edge + 5) && s.next(edge) == edge + 6 && s.next(edge - 9) == edge + 6
     assert s.reserve(edge + 1_000_000, edge + 1_000_009)
@@ -692,12 +666,10 @@ test "unusable service key" {
         KdcScript.mood(.BadKey)
         assert (try g.token()) is .Err(.Temporary(_))
         assert g.breaker.failures == 1 && g.service_ticket is .None && g.source.ticket is .Some(_)
-        // The next attempt asks for a new service ticket with the same TGT.
         KdcScript.mood(.Works)
         assert g.token()? == "ticket-1-token-1"
         assert g.breaker.failures == 0 && KdcScript.seen().logins == 1 && KdcScript.seen().fetches == 2
 
-        // Such a grant does not replace a ticket that works.
         KdcScript.mood(.BadKey)
         let job = g.admit(true)?
         let outcome = try job.run()
@@ -719,7 +691,6 @@ test "a grant that has already ended is a failure and is not kept" {
         let g = guard_of("", 3)
         KdcScript.mood(.EndedLogin)
         assert (try g.token()) is .Err(.Temporary(_))
-        // The KDC took the password, so no proof counts, and it sees no TGS request.
         assert g.breaker.failures == 1 && g.proofs == 0 && g.source.ticket is .None
         assert KdcScript.seen().fetches == 0 && KdcScript.seen().releases == 1
         KdcScript.mood(.EndedService)
