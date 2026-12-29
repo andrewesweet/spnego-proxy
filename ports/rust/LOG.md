@@ -1472,8 +1472,8 @@ and halves after 0.4 s of waiting. Above 256 KiB there is none. Two things diffe
 - **The socket remembers its room.** A quick client pays for the start with its first large body, and later one `getsockopt` for each body above
   64 KiB. So S3 is level.
 
-CPU for each body of 1 MiB on 16 connections that stay open, against the end of round five, in turns of 100 ms: 0.998 [0.990, 1.013] for downloads
-and 1.001 [0.990, 1.006] for uploads. A program that forgets the room after each body needs 1.135 [1.107, 1.175] for downloads. So much does the
+CPU for each body of 1 MiB on 16 connections that stay open, against the end of round five, in turns of 100 ms: 1.003 [0.999, 1.018] for downloads
+and 1.000 [0.986, 1.009] for uploads. Small requests are at 1.002 [0.996, 1.017], and tunnels at 0.995 [0.969, 1.013]. A program that forgets the room after each body needs 1.135 [1.107, 1.175] for downloads. So much does the
 first large body of a new connection cost, 18 µs.
 
 With little room one `splice` often brings less than 16 KiB. That ends splicing only when there is no bound. Otherwise the proxy went back to
@@ -1483,7 +1483,7 @@ The same bound holds for uploads to a slow server. Bodies that go on in chunks a
 
 **The limit.** A client with a buffer of the usual size that reads nothing at all still accepts 64 KiB, and at first it looks quick. Then the proxy
 may read more than 64 KiB within the millisecond that Linux looks at. On the loopback the receive buffer grew in 54 of 400 such runs, and took 3 to
-5 MB. Before the bound every run took all 8 MB of the test. In a network the buffer grows in proportion to what one round trip brings, so less.
+5 MB. Without the bound all 8 MB of the test left the server. In a network the buffer grows in proportion to what one round trip brings, so less.
 
 Tried and dropped: a rule that waits for 192 KiB before the room grows, and then in two larger steps. The buffer grew in 188 of 300 such runs,
 because the longer start gives Linux more chances.
