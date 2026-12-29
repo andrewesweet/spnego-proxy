@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/bulk"
+	"github.com/andrewesweet/spnego-proxy/lab/internal/changing"
 )
 
 var errHeaderTooLarge = errors.New("response header too large")
@@ -433,6 +434,17 @@ func S1Request(host string, bodySize int, seed uint64) []byte {
 
 func buildS1Request(dst []byte, host string, bodySize int, seed uint64, token string) []byte {
 	return buildGET(dst, "/bytes/", host, bodySize, seed, token)
+}
+
+// s1Request is buildS1Request with the changing field, if the run has one.
+func (c *Config) s1Request(dst []byte, seed uint64, token string) []byte {
+	dst = buildS1Request(dst, c.Host, c.BodySize, seed, token)
+	if c.Changing == nil {
+		return dst
+	}
+	dst = append(dst[:len(dst)-len("\r\n")], changing.Name+": "...)
+	dst = changing.Append(dst, seed, *c.Changing)
+	return append(dst, "\r\n\r\n"...)
 }
 
 func buildGET(dst []byte, path, host string, bodySize int, seed uint64, token string) []byte {

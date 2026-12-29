@@ -204,6 +204,7 @@ type upstreamStatsData struct {
 	BlockedWrites  int64            `json:"BlockedWrites"`
 	BlockedBodies  int64            `json:"BlockedBodies"`
 	DistinctTokens int64            `json:"DistinctTokens"`
+	ChangingFields int64            `json:"ChangingFields"`
 	Violations     map[string]int64 `json:"Violations"`
 	TokenSample    []string         `json:"TokenSample"`
 }
@@ -217,6 +218,7 @@ type upSnapshot struct {
 	BlockedWrites int64
 	BlockedBodies int64
 	Violations    int64
+	Fields        int64 // requests with the right changing field
 	CPUSeconds    float64
 	Threads       int
 	CPUsAllowed   int
@@ -336,6 +338,7 @@ func (u *upstreamProc) snapshot(ctx context.Context) (upSnapshot, error) {
 		BlockedWrites: body.Stats.BlockedWrites,
 		BlockedBodies: body.Stats.BlockedBodies,
 		Violations:    viol,
+		Fields:        body.Stats.ChangingFields,
 		CPUSeconds:    body.CPUSeconds,
 		Threads:       body.Threads,
 		CPUsAllowed:   body.CPUsAllowed,
@@ -420,6 +423,9 @@ func loadgenArgs(cfg load.Config) []string {
 	}
 	for _, h := range cfg.Headers {
 		args = append(args, "-header", h)
+	}
+	if cfg.Changing != nil {
+		args = append(args, "-changing", strconv.Itoa(*cfg.Changing))
 	}
 	if cfg.DirectToken {
 		args = append(args, "-direct-token")
