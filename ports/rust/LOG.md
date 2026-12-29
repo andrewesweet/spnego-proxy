@@ -1472,12 +1472,14 @@ and halves after 0.4 s of waiting. Above 256 KiB there is none. Two things diffe
 - **The socket remembers its room.** A quick client pays for the start with its first large body, and later one `getsockopt` for each body above
   64 KiB. So S3 is level.
 
-CPU for each body of 1 MiB on 16 connections that stay open, against the end of round five, in turns of 100 ms: 1.003 [0.999, 1.018] for downloads
-and 1.000 [0.986, 1.009] for uploads. Small requests are at 1.002 [0.996, 1.017], and tunnels at 0.995 [0.969, 1.013]. A program that forgets the room after each body needs 1.135 [1.107, 1.175] for downloads. So much does the
-first large body of a new connection cost, 18 µs.
+CPU for each body of 1 MiB on 16 connections that stay open, against the end of round five, in turns of 100 ms: 0.998 [0.991, 1.012] for downloads
+and 1.010 [1.001, 1.016] for uploads. Just before the last repair small requests were at 1.002 [0.996, 1.017], and tunnels at 0.995 [0.969, 1.013].
+A program that forgot the room after each body needed 1.135 [1.107, 1.175] of the CPU of one that remembers it, for downloads. So much does the first
+large body of a new connection cost, 18 µs.
 
 With little room one `splice` often brings less than 16 KiB. That ends splicing only when there is no bound. Otherwise the proxy went back to
-copying in 19 of 150 runs of a test, and copied 700 KB of 1 MiB.
+copying in 19 of 150 runs of a test, and copied 700 KB of 1 MiB. The first form of this rule also took zero bytes, the end of the sender, for a
+small piece. `an_answer_that_ends_the_connection_ends_it` and conform (RULE-64) found it.
 
 The same bound holds for uploads to a slow server. Bodies that go on in chunks and tunnels do not have it, because they do not pass `splice_body`.
 
