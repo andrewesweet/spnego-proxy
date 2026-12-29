@@ -1,6 +1,7 @@
 # Checking the referee
 
-The table has 578 expected failures and 5,217 expected passes. See the
+The table has 579 expected failures and 5,242 expected passes. See the
+[v2.3.9 case and fault](V239.md), the
 [v2.3.8 case and fault](V238.md), the
 [v2.3.7 cases and faults](V237.md), the
 [v2.3.6 cases and faults](V236.md), the

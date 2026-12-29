@@ -624,6 +624,9 @@
     "idle-up-only": [
       "rule-promise-tunnel-16-progress"
     ],
+    "tls-wakes": [
+      "rule-promise-tunnel-16-tls-control"
+    ],
     "ignore-as-list": [
       "library-kdc-empty-tkt",
       "library-kdc-empty-tkt-open"

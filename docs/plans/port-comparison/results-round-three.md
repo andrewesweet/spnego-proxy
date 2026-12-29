@@ -41,7 +41,10 @@ have become worse, and 24 blocks do not settle it. The limit is 1.25.
 | Rust | S6 p99 | 0.997 [0.904, 1.426] | 1.026 [0.942, 1.140] | within the limit |
 | Blood | S1 p99, one core | 1.050 [0.875, 1.293] | 1.047 [0.897, 1.172] | within the limit |
 
-The Go thread looks for the cause in round four. The medians in question are 0.32 and 0.34 ms.
+The loss on one core did not come back in a separate session of 24 blocks: 1.003 [0.891, 1.032]. That session also raced five
+builds, each without one step of the round, and none was faster. One of them runs the same code as round three on one core and still
+came out at 1.067 [0.970, 1.281], which shows the noise of this metric. No change was taken back. Two cores
+were not repeated.
 
 The 12 extra blocks used the same lab program and the same proxies as the first session, checked by SHA-256. The checkout
 beside them was a newer one (`e37c17d`), and the lab writes that name into its rows. It was set to `f8fcf88` in a copy, because the report

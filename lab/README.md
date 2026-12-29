@@ -5,7 +5,7 @@ Design and reasons: `docs/plans/port-comparison/lab-design.md`.
 ```sh
 cd lab
 go run ./cmd/lab check    -c go            # the gate for every change: pinned toolchain, format, lint, tests
-go run ./cmd/lab conform  -c go            # contract check, exit 1 on a failed P0
+go run ./cmd/lab conform  -c go            # contract check, exit 1 on any failed rule
 go run ./cmd/lab conform  -c rust -slice b # only the required rules due by build slice b
 go run ./cmd/lab conform  -c go -workers 1 # one worker thread, as in the races on one core; the default is 2
 go run ./cmd/lab native   -c go            # each language's own tests for rules not seen on the wire
@@ -73,7 +73,7 @@ Only this check enables `LAB_CHECK_HANDICAP`. The timed runs turn it off.
 The first set is chosen by default. S3, S6 and S7 are off by default and selected with
 `-scenarios S3,S6,S7`.
 
-- S5 opens idle tunnels at 32 unanswered dials at a time, reads proxy memory while every tunnel is open and idle for 1 s, then after every tunnel echoes 16 KiB and all echoes are checked and the tunnels stay open for 1 s; any listen overflow or TCP timeout invalidates the row. S5burst dials 500 tunnels at once on a fresh proxy and reports last open, p99 open and listen overflows as data.
+- S5 opens idle tunnels at 32 unanswered dials at a time, reads proxy memory while every tunnel is open and idle for 1 s, then after every tunnel echoes 16 KiB and all echoes are checked and the tunnels stay open for 1 s; any listen overflow or TCP timeout invalidates the row. The control group judges its memory (`idle_cgroup_mib`, `active_cgroup_mib`). PSS and `echo_p50_ms` have paired ratios and no winner: PSS also falls when pages of the program file move to the page cache, and that frees nothing. S5burst dials 500 tunnels at once on a fresh proxy and reports last open, p99 open and listen overflows as data.
 - S3 runs closed-loop 1 MiB bodies over 16 keep-alive connections. Download and upload are
   separate fresh-proxy runs. The headline metrics are
   proxy CPU seconds per GiB for download and upload. If the generator or upstream uses at least
@@ -84,6 +84,10 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
   top-level `helper_limited` flag is true only above 85 %. If each block lacks throughput for
   at least one contestant, `lab report` shows `0 of 12` for `S4/gib_per_s` even when all 12 pairs
   of rows are present.
+- `transfer_s` is the time S4 takes for its fixed bytes. With `-budget 2` it is the only judged metric of S4, and
+  `cpu_sec_per_gib` has paired ratios without a winner, as the price. With `-budget 1` it is the other way round, and
+  `gib_per_s` is judged too. A busy helper never removes the time. It is then an upper bound for the time of the proxy, and
+  the report says for each pair what that leaves of a gain or a tie. For older rows it comes from `wall_seconds`.
 - S4 sends 32 GiB each way, about 5 s for the fastest proxy, so that the start of the tunnels
   hardly counts. Its generator does more work than the upstream, so it gets the CPUs 6-11 and the
   upstream 4-5 (5-7 and 4 on 8 CPUs). In all other scenarios they have 8-11 and 4-7. `LAB_GENERATOR_CPUS` or
@@ -221,8 +225,12 @@ headlines and never certifies the whole round or its conformance checks.
   descriptive medians and row table.
 - Each new session writes `plan.json` before the first row. It records
   scenarios, contestants, planned blocks, order seed, delay, quick mode
-  and hashes of the workload and binaries. Sessions within a profile must
-  agree on revision, budget, binaries, mode, delay, workload and offered
+  and hashes of the workload, the binaries, the generator and the upstream.
+- `git_revision` in a row is the revision that the lab program was built from, not the one of the checkout beside it.
+  A build with local changes adds `+dirty` and the start of the program's SHA-256. A build without a revision, such as
+  `go run`, has only the SHA-256. The generator and the upstream are built from the checkout at each run, so
+  sessions of one lab program can be pooled only if these two files are equal too. Older sessions did not record them.
+- Sessions within a profile must agree on revision, budget, binaries, mode, delay, workload and offered
   rates (within 1%, except S7). Separate profiles can use different budgets,
   workloads, delays and rates. For older results
   give `-blocks N` per session to detect a missing final block. Otherwise
