@@ -125,6 +125,7 @@ func (l *tunnelLoop) holdRelay(t *testing.T, readTimeout time.Duration) *heldRel
 		}
 	}
 	l.await(h.t, time.Now(), readTimeout)
+	h.t.closeAfter(t)
 	return h
 }
 
@@ -170,10 +171,12 @@ func TestLoopTakesARestlessClientLater(t *testing.T) {
 }
 
 func TestClosingLineComesBeforeTheEndOfServe(t *testing.T) {
-	out := captureBlockedLog(t)
+	line := holdClosingLine(t, "group.example:443")
 	log := newClosingLog()
 	client, server := tcpPair(t)
+	defer server.Close() //nolint:errcheck // nothing was sent
 	tun := newTunnel(client, server, nil, nil, 0)
+	tun.target = line.target
 	tun.group = new(sync.RWMutex)
 	tun.group.RLock()
 	group := tun.group
@@ -181,18 +184,19 @@ func TestClosingLineComesBeforeTheEndOfServe(t *testing.T) {
 	tun.loop.done = func() { close(done) }
 	added := time.Now()
 	log.add(tun)
-	waitForDone(t, out.entered)
+	waitForDone(t, line.reached)
 	if time.Since(added) < closingLogDelay {
 		t.Error("the line did not wait for others")
 	}
 	if group.TryLock() {
 		t.Error("Serve can return without the line")
 	}
-	close(out.open)
+	close(line.open)
 	waitForDone(t, done)
 	if !group.TryLock() {
 		t.Error("the tunnel stays in the group")
 	}
+	close(log.wake)
 }
 
 func TestLoopCountsARequestFromTheStartOfItsWait(t *testing.T) {

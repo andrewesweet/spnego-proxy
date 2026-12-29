@@ -1057,4 +1057,4 @@ Not worth a change:
 - `ProxyUnderTest.Provider`: the same provider as in `cfg`, so that tests can count its tokens.
 - `tunnelMemory.waiting` is set before all tests: a collection in the middle would disturb those
   that measure.
-- `forwardRequest`: a helper of four tests in one file.
+- `forwardRequest`: a short helper of a few tests.

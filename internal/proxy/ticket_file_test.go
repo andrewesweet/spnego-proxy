@@ -69,6 +69,27 @@ func TestBlockedPasswordRefresh(t *testing.T) {
 	}
 }
 
+func (p *Gokrb5TokenProvider) waitForRead(t *testing.T) (running chan struct{}) {
+	t.Helper()
+	for end := time.Now().Add(rawIOTimeout); running == nil; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("nobody reads the password")
+		}
+		p.mu.Lock()
+		running = p.fileDone
+		p.mu.Unlock()
+	}
+	return running
+}
+
+// answerPasswordRead waits in the kernel until the pipe has a reader.
+func answerPasswordRead(t *testing.T, file, password string) {
+	t.Helper()
+	if err := os.WriteFile(file, []byte(password), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNoWarningAfterAChangeDuringTheRead(t *testing.T) {
 	for name, change := range map[string]func(p *Gokrb5TokenProvider){
 		"close": func(p *Gokrb5TokenProvider) { _ = p.Close() },
@@ -81,7 +102,9 @@ func TestNoWarningAfterAChangeDuringTheRead(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			logs := captureSlog(t)
 			file := t.TempDir() + "/password"
-			pipe := holdPasswordRead(t, file)
+			if err := syscall.Mkfifo(file, 0o600); err != nil {
+				t.Fatal(err)
+			}
 			p := &Gokrb5TokenProvider{passwordFile: file, passwordRejected: true}
 			p.rejectedFingerprint = p.passwordFingerprint([]byte("rejected"))
 			ticks, stop, ended := make(chan time.Time), make(chan struct{}), make(chan struct{})
@@ -90,14 +113,9 @@ func TestNoWarningAfterAChangeDuringTheRead(t *testing.T) {
 				p.repeatPasswordRejectionWarnings(&time.Ticker{C: ticks}, stop)
 			}()
 			ticks <- time.Now()
-			for reading := false; !reading; time.Sleep(time.Millisecond) {
-				p.mu.Lock()
-				reading = p.fileDone != nil
-				p.mu.Unlock()
-			}
+			p.waitForRead(t)
 			change(p)
-			_, _ = pipe.WriteString("rejected")
-			_ = pipe.Close()
+			answerPasswordRead(t, file, "rejected")
 			close(stop)
 			<-ended
 			if got := logs.String(); got != "" {
@@ -329,32 +347,25 @@ func TestPasswordPauseWithoutTicket(t *testing.T) {
 
 func TestOneReadOfThePasswordAtATime(t *testing.T) {
 	file := t.TempDir() + "/password"
-	pipe := holdPasswordRead(t, file)
-	p := &Gokrb5TokenProvider{passwordFile: file}
-	reading := func() chan struct{} {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return p.fileDone
+	if err := syscall.Mkfifo(file, 0o600); err != nil {
+		t.Fatal(err)
 	}
+	p := &Gokrb5TokenProvider{passwordFile: file}
 	first := make(chan string, 1)
 	go func() {
 		pass, _ := p.attemptPassword(t.Context())
 		first <- string(pass)
 	}()
-	for reading() == nil {
-		time.Sleep(time.Millisecond)
-	}
-	running := reading()
+	running := p.waitForRead(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	if _, err := p.attemptPassword(ctx); !isTimeoutError(err) {
 		t.Errorf("the second read gave %v", err)
 	}
-	if reading() != running {
+	if p.waitForRead(t) != running {
 		t.Fatal("a second read began beside the first")
 	}
-	_, _ = pipe.WriteString("password")
-	_ = pipe.Close()
+	answerPasswordRead(t, file, "password")
 	if pass := <-first; pass != "password" {
 		t.Errorf("the first read gave %q", pass)
 	}

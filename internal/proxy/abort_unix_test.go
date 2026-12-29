@@ -65,10 +65,17 @@ func TestResetOfTheDestinationIsTheReason(t *testing.T) {
 func TestDrainWaitsForThePeer(t *testing.T) {
 	_, client := newTunnelTestTCPPair(t)
 	peer, server := newTunnelTestTCPPair(t)
-	_ = server.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
-	sent, err := server.Write(make([]byte, 1<<20))
-	if !isTimeoutError(err) {
-		t.Fatalf("the peer took %d bytes, %v", sent, err)
+	const moreThanThePeerHolds = 192 << 10
+	if err := server.(*net.TCPConn).SetWriteBuffer(2 * moreThanThePeerHolds); err != nil {
+		t.Fatal(err)
+	}
+	sent := 0
+	for end := time.Now().Add(rawIOTimeout); sent < moreThanThePeerHolds; {
+		_ = server.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
+		n, err := server.Write(make([]byte, 64<<10))
+		if sent += n; err != nil && !isTimeoutError(err) || time.Now().After(end) {
+			t.Fatalf("the socket took %d bytes, %v", sent, err)
+		}
 	}
 	tunnel := newTunnel(client, server, nil, nil, time.Second)
 	tunnel.cut("client_aborted")

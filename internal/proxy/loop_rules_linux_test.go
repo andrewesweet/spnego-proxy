@@ -36,7 +36,19 @@ func (l *tunnelLoop) holdTunnel(t *testing.T, timeout time.Duration) (client, se
 	if !l.join(tun, near, far, func() {}) {
 		t.Fatal("the loop refused a tunnel")
 	}
+	tun.closeAfter(t)
 	return client, server, tun
+}
+
+func (t *tunnel) closeAfter(test *testing.T) {
+	test.Cleanup(func() {
+		for i := range t.halves {
+			if !t.loop.left {
+				t.halves[i].drop()
+				_ = t.halves[i].src.Close()
+			}
+		}
+	})
 }
 
 func waitUnread(t *testing.T, s *loopSocket, want int) {
@@ -162,18 +174,20 @@ func TestLoopTriesOnceMoreAtTheLimitOfAWrite(t *testing.T) {
 	if _, err := io.CopyN(io.Discard, server, up.sent); err != nil {
 		t.Fatal(err)
 	}
+	before := up.sent
 	time.Sleep(time.Until(until) + timeout/5)
 	l.look()
-	if tun.reason != "" {
-		t.Errorf("the tunnel ended with %s although there is room", tun.reason)
+	if tun.reason != "" || up.sent == before {
+		t.Errorf("the tunnel ended with %q and sent %d bytes although there is room", tun.reason, up.sent-before)
 	}
 }
 
 func TestLoopNamesTheLimitOfAWrite(t *testing.T) {
 	l := newHeldLoop(t)
 	_, tun := l.holdBlockedWrite(t, 20*time.Millisecond)
-	time.Sleep(time.Until(tun.halves[0].blockedUntil))
-	l.look()
+	for end := time.Now().Add(rawIOTimeout); tun.reason == "" && time.Now().Before(end); time.Sleep(time.Millisecond) {
+		l.look()
+	}
 	if tun.reason != "write_timeout" {
 		t.Errorf("the tunnel ended with %q", tun.reason)
 	}

@@ -3,6 +3,7 @@ package proxy
 import (
 	"io"
 	"net"
+	"os"
 	"syscall"
 	"testing"
 )
@@ -74,18 +75,24 @@ func fullPipe(t *testing.T) (p splicePipe, held int) {
 
 func TestPipeWithBytesIsNoSparePipe(t *testing.T) {
 	t.Run("splicer", func(t *testing.T) {
-		_, _, _, upstream := newTunnelTestConnections(t, "tcp")
-		raw, err := upstream.(*net.TCPConn).SyscallConn()
+		out, in, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer out.Close() //nolint:errcheck // nobody reads it
+		defer in.Close()  //nolint:errcheck // nobody reads it
+		if _, err := in.WriteString("less room than a full pipe needs"); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := in.SyscallConn()
 		if err != nil {
 			t.Fatal(err)
 		}
 		s := newSplicer(raw, raw)
 		s.pipe, s.inPipe = fullPipe(t)
 		defer s.discard()
-		for n := 1; n > 0; {
-			if n, err = s.give(); err != nil {
-				t.Fatal(err)
-			}
+		if n, err := s.give(); n == 0 || err != nil {
+			t.Fatalf("gave %d bytes, %v", n, err)
 		}
 		if s.inPipe == 0 || len(sparePipes) > 0 {
 			t.Errorf("%d bytes left, %d spare pipes", s.inPipe, len(sparePipes))

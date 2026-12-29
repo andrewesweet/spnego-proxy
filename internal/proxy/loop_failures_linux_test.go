@@ -30,8 +30,8 @@ func TestLoopSendsNothingAfterThePartOfARequest(t *testing.T) {
 	}
 	select {
 	case all := <-received:
-		if n := strings.Count(all, "CONNECT "); n != 1 {
-			t.Errorf("the head went out %d times", n)
+		if strings.Count(all, "CONNECT ") != 1 || strings.Contains(all, "the rest") {
+			t.Errorf("the server got %q", all)
 		}
 	case <-time.After(rawIOTimeout):
 		t.Error("the connection to the upstream proxy stays open")
