@@ -9,7 +9,7 @@ namespace rules;
 struct Net { four: bool, bits: i64, b: u8[16] }
 
 enum Kind { All, Net, Suffix, Name }
-struct Bypass { kind: Kind, net: Net, name: u8[..256] }
+struct Bypass { kind: Kind, net: Net, name: u8[..256], entry: u8[..256] }
 
 var allowed:  Net[>..]    = [];
 var bypasses: Bypass[>..] = [];
@@ -99,7 +99,7 @@ fn read_bypasses(list: const u8[:]) {
 }
 
 fn pattern(entry: const u8[:]) -> Bypass {
-    var p = Bypass { .. };
+    var p = Bypass { entry: entry, .. };
     let n, address = parse_net(entry);
     if entry == "*" { p.kind = Kind.All; return p; }
     if address { p.kind = Kind.Net; p.net = n; return p; }
@@ -111,14 +111,16 @@ fn pattern(entry: const u8[:]) -> Bypass {
     return p;
 }
 
+// The first entry that the host matches, as it was written, and empty without one.
 // The host is in small letters and without brackets.
-fn bypassed(host: const u8[:]) -> bool {
-    if bypasses.len == 0 { return false; }
+fn bypass(host: const u8[:]) -> u8[..256] {
+    if bypasses.len == 0 { return ""; }
     var a = sys::Addr { .. };
     let address = sys::literal(host, 0, a);
     let n = if address { net_of(a) } else { Net { .. } };
     let name = if ends_with(host, ".") { host[..host.len - 1] } else { host };
-    return any(bypasses) { hits(it, address, n, name) };
+    let k = find_index(bypasses) { hits(it, address, n, name) };
+    return if k < 0 { "" } else { bypasses[k].entry };
 }
 
 fn hits(p: const Bypass&, address: bool, n: const Net&, name: const u8[:]) -> bool {

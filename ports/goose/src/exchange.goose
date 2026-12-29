@@ -105,6 +105,7 @@ fn interim(r: const http::Response&) {
     response::write_bare(r);
     net::give(conn::cur.client, request::out);
     conn::cur.started = true;
+    if r.status == 100 { conn::cur.told = true; }
 }
 
 // ---- the upload
@@ -184,7 +185,7 @@ fn on_head() {
     }
     conn::cur.known = !conn::cur.direct;
     if r.both { response::log_conflict(); }
-    let unasked = conn::cur.expects && !conn::cur.up_begun && !conn::cur.started;
+    let unasked = conn::cur.expects && !conn::cur.up_begun && !conn::cur.told;
     if uploading() && (r.status >= 400 || unasked) { stop_upload(); }
     begin(r, false);
 }

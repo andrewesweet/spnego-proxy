@@ -83,7 +83,7 @@ counts as a failed one, and the log says `Kerberos attempt lost`.
 - The proxy logs in again when 5/6 of the lifetime of its TGT have passed, while requests go on. So it can
   report a wrong password while everything still works.
 - The proxy holds its tickets in memory until they end. Whoever can read the memory of the process can use
-  them.
+  them. The password is there only during a login, unless it was typed at the start or a KDC has rejected it.
 - An upstream proxy that refuses everything causes at most one refresh in each `-cb-timeout`. It comes on top
   of the attempts that get a ticket when none is held.
 - A restart forgets which password was rejected and how many tries were made. A supervisor that restarts

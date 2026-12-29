@@ -173,7 +173,9 @@ fn login(h: shared::Hub&) -> Got {
 }
 
 fn converse(h: shared::Hub&, icc: u64) -> Got {
-    var typed: u8[>..] = [];
+    // The library wants a zero at the end.
+    var typed: u8[..4097] = [];
+    defer sys::wipe(typed[0], 4097);
     typed.append(secret);
     typed.push(0);
     var code = krb::krb5_init_creds_set_password(ctx, icc, typed[0]);
@@ -238,8 +240,10 @@ fn converse(h: shared::Hub&, icc: u64) -> Got {
 // The KDC has rejected a proof from this password.
 fn reject(h: shared::Hub&) {
     shared::with(h) {
-        shared::mark(h, secret);
-        h.warned_at = clock_ns();
+        if !h.closed {
+            shared::mark(h, secret);
+            h.warned_at = clock_ns();
+        }
     };
     value = breaker::Value.Marked;
     shared::tell_rejected();
@@ -389,7 +393,7 @@ thread_fn worker(attempt: i64, look: bool) {
     let code = krb::krb5_init_context(ctx);
     if code != 0 { because("krb5.conf cannot be used"); finish(h, breaker::Outcome.Void); return; }
     finish(h, work(h, look));
-    if secret.len > 0 { sys::wipe(secret[0], secret.len as u64); }
+    if secret.len > 0 { sys::wipe(secret[0], 4096); }
     krb::krb5_free_context(ctx);
 }
 

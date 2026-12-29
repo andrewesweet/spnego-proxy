@@ -124,7 +124,7 @@ fn test_authenticators(ctx: u64) {
         var text: u8[..16] = [];
         for part in [c.year, c.month, c.day, c.hour, c.minute, c.second] { format_int(text, part, 10, if part == c.year { 4 } else { 2 }, '0'); }
         if s.time != text { abort(str("the token says ", s.time, " and the clock ", text)); }
-        for o in seen { assert(o.time != s.time || o.micros != s.micros); }
+        for o in seen { if o.time == s.time && o.micros == s.micros { abort("two authenticators are the same"); } }
         seen.push(s);
     }
     ticket::shift = 0;
@@ -215,7 +215,7 @@ fn test_close(ctx: u64) {
     let first = source::close(ticket::hub);
     let second = source::close(ticket::hub);
     assert(first.len == 0 && second.len == 0);
-    assert(wiped() && !shared::read_typed(typed) && typed.len == 0 && ticket::hub.marked_len == -1);
+    if !wiped() || shared::read_typed(typed) || typed.len > 0 || ticket::hub.marked_len != -1 { abort("a password is left"); }
     assert(ticket::hub.tgt == 0 && ticket::hub.service == 0 && ticket::hub.warned_at == 0);
     frame = ask {};
     assert(!resume(frame) && cause == answer::Cause.Credentials && find(ticket::detail, "closed") >= 0);

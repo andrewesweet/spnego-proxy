@@ -195,7 +195,7 @@ fn ask<F>(list: const Server[:], message: const u8[:], limit: i64, reply: u8[>..
     for shift in [24, 16, 8, 0] { framed.push(((message.len >> shift) & 0xff) as! u8); }
     framed.append(message);
     for s, i in list {
-        var addrs: sys::Addr[..16] = [];
+        var addrs: sys::Addr[>..] = [];
         if lookup::resolve(s.host, s.port, addrs) != 0 { continue; }
         for a, k in addrs {
             let more = i + 1 < list.len || k + 1 < addrs.len;

@@ -5,6 +5,7 @@ import std;
 import ffi;
 import sys;
 import config;
+import blob;
 import breaker;
 import log;
 namespace shared;
@@ -44,8 +45,9 @@ struct Hub {
 
 enum Stage { Free, Asked, Ready, Left }
 
-// A name lookup. The thread that does it may outlive the request that asked.
-struct Lookup { stage: Stage, efd: i32, code: i32, count: i64, found: sys::Addr[16] }
+// A name lookup. The thread that does it may outlive the request that asked. route
+// has the addresses, and belongs to the place until the request takes it.
+struct Lookup { stage: Stage, efd: i32, code: i32, route: blob::Blob }
 
 extern "libc.so.6" {
     fn mutexattr_init(a: u8&) -> i32 = "pthread_mutexattr_init";
@@ -108,7 +110,9 @@ fn is_marked(h: const Hub&, value: const u8[:]) -> bool {
     if h.marked_len != value.len { return false; }
     var marked: u8[VALUE] = [0; VALUE];
     if value.len > 0 { sys::copy_in(marked[0], value_at(), value.len as u64); }
-    return marked[..value.len] == value;
+    let same = marked[..value.len] == value;
+    sys::wipe(marked[0], VALUE);
+    return same;
 }
 
 fn mark(h: Hub&, value: const u8[:]) {
@@ -139,7 +143,7 @@ fn read_typed(out: u8[..VALUE]&) -> bool {
 }
 
 fn wipe_passwords(h: Hub&) {
-    sys::wipe(value_at(), 2 * VALUE);
+    sys::wipe_at(value_at(), 2 * VALUE);
     h.typed_len = -1;
     h.marked_len = -1;
 }
@@ -185,8 +189,7 @@ fn take_lookup(efd: i32) -> i64 {
         if l.stage == Stage.Free { free = k; break; }
     }
     if free >= 0 {
-        l.stage = Stage.Asked;
-        l.efd = efd;
+        l = Lookup { stage: Stage.Asked, efd: efd, .. };
         put_lookup(lookup_at(free), l, lookup_size as u64);
     }
     unlock();
@@ -194,17 +197,18 @@ fn take_lookup(efd: i32) -> i64 {
 }
 
 // Called by the thread that looked the name up.
-fn finish_lookup(k: i64, code: i32, found: const sys::Addr[..16]&) {
+fn finish_lookup(k: i64, code: i32, route: const blob::Blob&) {
     var l = Lookup { .. };
+    var unread = route;
     lock();
     get_lookup(l, lookup_at(k), lookup_size as u64);
     if l.stage == Stage.Left {
         l.stage = Stage.Free;
+        blob::drop(unread);
     } else {
         l.stage = Stage.Ready;
         l.code = code;
-        l.count = found.len;
-        for a, i in found { l.found[i] = a; }
+        l.route = route;
     }
     put_lookup(lookup_at(k), l, lookup_size as u64);
     let efd = if l.stage == Stage.Ready { l.efd } else { -1 };
@@ -226,7 +230,7 @@ fn leave_lookup(k: i64) {
     var l = Lookup { .. };
     lock();
     get_lookup(l, lookup_at(k), lookup_size as u64);
-    l.stage = if l.stage == Stage.Ready { Stage.Free } else { Stage.Left };
+    if l.stage == Stage.Ready { blob::drop(l.route); l.stage = Stage.Free; } else { l.stage = Stage.Left; }
     put_lookup(lookup_at(k), l, lookup_size as u64);
     unlock();
 }

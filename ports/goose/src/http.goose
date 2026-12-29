@@ -132,7 +132,7 @@ fn read_fields(text: const u8[:], start: i64, request: bool) -> Fault {
 
 fn count_named(text: const u8[:], name: const u8[:]) -> i64 { count(fields) { same(of(text, it.name), name) } }
 
-fn first_named(text: const u8[:], name: const u8[:]) -> i64 { find_index(fields) { same(of(text, it.name), name) } }
+fn first_named(text: const u8[:], name: const u8[:]) -> i64 { find_index(fields) { !it.dropped && same(of(text, it.name), name) } }
 
 // The next element of a comma-separated list, trimmed, and where the search goes on.
 fn element(text: const u8[:], r: Range) -> Range, i64 {
@@ -448,7 +448,7 @@ enum Part { Size, Extension, SizeLf, Data, DataCr, DataLf, Trailer, TrailerLine,
 
 struct Chunks { part: Part, digits: u8, left: i64, side: i64 }
 
-// Bytes of extensions and trailers in one body, which are read and dropped.
+// Bytes of the extensions of one chunk, or of all trailers. They are read and dropped.
 const SIDE_LIMIT = 65536;
 
 // Decodes the next bytes. Appends content to out as it comes, and gives how many
@@ -492,6 +492,7 @@ fn after(c: Chunks&, b: u8) -> Part {
         },
         SizeLf => {
             c.digits = 0;
+            c.side = 0;
             if b != '\n' { return Part.Bad; }
             return if c.left == 0 { Part.Trailer } else { Part.Data };
         },

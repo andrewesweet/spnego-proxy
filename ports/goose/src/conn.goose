@@ -62,6 +62,7 @@ struct Conn {
     minor:   u8,
     close:   bool,              // the client connection ends after this exchange
     expects: bool,
+    told:    bool,              // by a 100 that it may send the content
     direct:  bool,
     host:    u8[..256],         // the target, in small letters and without brackets
     port:    i64,

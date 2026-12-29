@@ -27,6 +27,10 @@
     {
       "name": "adoption",
       "run": "./test.sh live adoption adoption-in-drain adoption-of-login"
+    },
+    {
+      "name": "wire",
+      "run": "./test.sh live hints addresses date secrets"
     }
   ],
   "native": {
@@ -37,13 +41,14 @@
       ]
     },
     "FEAT-AUTH-2.native": {
-      "run": "./test.sh unit kerberos_test",
+      "run": "./test.sh unit kerberos_test && ./test.sh live refusal",
       "expect": [
         "ok refusal: generic",
         "ok refusal: credential",
         "ok refusal: negotiation that may pass",
         "ok refusal: negotiation with a wrong name",
-        "ok refusal: breaker open"
+        "ok refusal: breaker open",
+        "ok live refusal"
       ]
     },
     "FEAT-AUTH-3.native": {
@@ -129,9 +134,10 @@
       ]
     },
     "FEAT-ERRORS-4": {
-      "run": "./test.sh unit kerberos_test",
+      "run": "./test.sh unit kerberos_test && ./test.sh live refusal",
       "expect": [
-        "ok refusal: generic"
+        "ok refusal: generic",
+        "ok live refusal"
       ]
     },
     "FEAT-RULE-49": {

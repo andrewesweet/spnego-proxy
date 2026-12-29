@@ -56,7 +56,7 @@ fn early(t: const Ticket&) -> i64 { min(5, (t.ends - t.start) / 6) }
 fn usable(t: const Ticket&, wall: i64) -> bool { t.held && wall < t.ends - early(t) }
 
 fn due(s: const State&, wall: i64) -> bool {
-    !usable(s.tgt, wall) || wall >= s.tgt.start + (s.tgt.ends - s.tgt.start) * 5 / 6
+    !usable(s.tgt, wall) || 6 * (wall - s.tgt.start) >= 5 * (s.tgt.ends - s.tgt.start)
 }
 
 fn is_open(s: const State&, now: i64) -> bool { now < s.open_until }

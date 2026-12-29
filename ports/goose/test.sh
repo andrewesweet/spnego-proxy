@@ -2,7 +2,7 @@
 # The checks of the Goose version.
 #   test.sh format | lint | unit [NAME...]
 #   test.sh live CASE...    checks of the whole proxy, listed in tests/live.py
-#   test.sh faults          plants a fault for each check, which must then fail
+#   test.sh faults [FAULT...]  plants a fault for each check, which must then fail
 # live and faults need a KDC (krb5-kdc, krb5-admin-server), unshare, openssl and strace.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -43,6 +43,8 @@ lint() {
 	"$goose" check src/main.goose
 	tests/constants.sh src >"$work/constants.c"
 	"$cc" -c -o /dev/null "$work/constants.c"
+	python3 tests/signatures.py src/*.goose >"$work/signatures.cc"
+	"$cc" -std=c++20 -fsyntax-only "$work/signatures.cc"
 	"$cc" -O1 -Wall -Wextra -Werror -o "$work/layout_c" tests/layout.c
 	build layout layout ""
 	"$work/layout" | "$work/layout_c"
@@ -62,6 +64,7 @@ planted() {
 	grant) echo grant ;;
 	adoption | adoption-in-drain) echo loop ;;
 	adoption-of-login) echo login login-locked ;;
+	refusal) echo login ;;
 	esac
 }
 
@@ -78,31 +81,80 @@ live() { # [-FAULT] CASE...
 	all "${pids[@]}"
 }
 
-finds() { # FAULT COMMAND...
-	local fault=$1
-	shift
-	if "$@" >"$work/finds-$fault" 2>&1; then echo "NOT FOUND: $fault by $*"; return 1; fi
-	# A check that could not be built has found nothing.
-	if grep -q 'BUILD FAILED\|^plant ' "$work/finds-$fault"; then cat "$work/finds-$fault"; return 1; fi
-	echo "found: $fault"
+# A fault, the check that must find it, and what that check then says.
+FAULTS='
+high-water    unit kerberos_test and the clock 20270115080000
+same-micros   unit kerberos_test two authenticators are the same
+keep-typed    unit kerberos_test a password is left
+one-suffix    unit rules_test -noproxy *.corp.com with notcorp.com gives *.corp.com
+mapped        unit rules_test -noproxy 10.0.0.0/8 with ::ffff:10.1.2.3 gives
+small-entry   unit rules_test -noproxy Example.COM with example.com gives example.com
+case-host     unit rules_test the case of the host matters
+side-of-all   unit limits_test small extensions of many chunks end the body
+short-hops    unit limits_test was sent on as
+short-time    unit limits_test the duration 2500001h gives false
+early-refresh unit breaker_test a refresh came too early
+no-refresh    unit breaker_test a refresh was due
+wrong-reason  unit tunnel_test wrong log line
+changed-byte  unit tunnel_test got "blient 1
+accept-grant  live grant assert p.get()[0] == 503 and not trigger.exists()
+void-grant    live grant not in time: open
+mark-any      live rejection AssertionError: skew
+no-join       live burst an answer before the attempt has ended
+close-twice   live close assert len(p.said("planted: the source is closed")) == 1
+whole-records live record a slow record is cut
+any-record    live control whole updates count as progress
+slow-ticket   live control a slow update counts after its end
+no-header     live control a slow update is not waited for
+early-end     live half-close assert facts["1.3"] == facts["1.2"]
+no-write-clock live idle p.said("tunnel closed", reason="write_timeout")
+no-idle-clock live idle a silent tunnel lives on
+small-pieces  live calls too many calls: [512, 512], 0
+busy-clock    live calls AssertionError: the clock was set
+late-look     live discovery assert p.get(c=c)[0] == 503
+any-interim   live hints the connection stays open after a final answer
+sixteen       live addresses assert p.get(f"http://many.test:{port}/")[0] == 200
+dropped-date  live date assert len(dates) == 1
+left-password live secrets the password is in memory 1 times
+open-refusal  live refusal assert ("Connection: close" in fields) != stays
+lost-place    live adoption bads = [p.connect("burst.test:443") for _ in range(3)]
+lost-mutex    live adoption-of-login assert [answer(c)[0] for c in clients] == [503] * 3
+late-stop     live adoption-in-drain assert took < 1.5 and p.said("all connections drained")
+'
+
+finds() { # FAULT KIND CHECK EVIDENCE
+	local fault=$1 kind=$2 check=$3 evidence=$4 out=$work/finds-$1
+	if [ "$kind" = unit ]; then
+		if run "$check" "$fault" >"$out" 2>&1; then echo "NOT FOUND: $fault by $check"; return 1; fi
+	elif live "-$fault" "$check" >"$out" 2>&1; then echo "NOT FOUND: $fault by $check"; return 1; fi
+	# Another failure than the expected one has found nothing.
+	if ! grep -qF -- "$evidence" "$out"; then
+		echo "NOT FOUND: $fault by $check, which failed without saying: $evidence"
+		grep -v '^{' "$out" | tail -8
+		return 1
+	fi
+	echo "found: $fault by $check: $evidence"
 }
 
-faults() {
-	local pids=() pair fault case
-	for pair in high-water:kerberos same-micros:kerberos keep-typed:kerberos one-suffix:rules mapped:rules case-host:rules; do
-		finds "${pair%:*}" run "${pair#*:}_test" "${pair%:*}" & pids+=($!)
-	done
-	all "${pids[@]}"
-	pids=()
-	for pair in accept-grant:grant void-grant:grant mark-any:rejection no-join:burst close-twice:close whole-records:record \
-		any-record:control slow-ticket:control no-header:control \
-		early-end:half-close no-write-clock:idle small-pieces:calls late-look:discovery \
-		lost-place:adoption lost-mutex:adoption-of-login late-stop:adoption-in-drain; do
-		fault=${pair%:*} case=${pair#*:}
-		finds "$fault" live "-$fault" "$case" & pids+=($!)
-		[ $((${#pids[@]} % 5)) -ne 0 ] || { all "${pids[@]}"; pids=(); }
-	done
-	all "${pids[@]}"
+faults() { # [FAULT...]
+	local fault kind check evidence pids=() checks=() units=() names=() bad=0
+	while read -r fault kind check evidence; do
+		[ -n "$fault" ] && { [ $# = 0 ] || [[ " $* " = *" $fault "* ]]; } || continue
+		names+=("$fault")
+		[ "$kind" = live ] && [[ " ${checks[*]} " != *" $check "* ]] && checks+=("$check")
+		[ "$kind" = unit ] && [[ " ${units[*]} " != *" $check "* ]] && units+=("$check")
+	done <<<"$FAULTS"
+	[ $# = 0 ] || [ $# = ${#names[@]} ] || { echo "unknown fault" >&2; return 1; }
+	# Without a fault every one of the checks passes.
+	[ ${#units[@]} = 0 ] || unit "${units[@]}" >/dev/null || { echo "the checks fail without a fault" >&2; return 1; }
+	[ ${#checks[@]} = 0 ] || live "${checks[@]}" >/dev/null 2>&1 || { echo "the checks fail without a fault" >&2; return 1; }
+	while read -r fault kind check evidence; do
+		[[ " ${names[*]} " = *" $fault "* ]] && [ -n "$fault" ] || continue
+		finds "$fault" "$kind" "$check" "$evidence" & pids+=($!)
+		[ $((${#pids[@]} % 6)) -ne 0 ] || { all "${pids[@]}" || bad=1; pids=(); }
+	done <<<"$FAULTS"
+	all "${pids[@]}" || bad=1
+	return $bad
 }
 
 case "${1:-}" in
@@ -110,6 +162,6 @@ format) "$goose" format --check src tests ;;
 lint) lint ;;
 unit) shift; unit "$@" ;;
 live) shift; live "$@" ;;
-faults) faults ;;
+faults) shift; faults "$@" ;;
 *) sed -n '2,6s/^# \?//p' "$0" >&2; exit 2 ;;
 esac

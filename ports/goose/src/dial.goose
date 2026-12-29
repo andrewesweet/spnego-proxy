@@ -61,23 +61,6 @@ fn address(k: i64) -> sys::Addr {
 
 fn addresses() -> i64 { blob::len(conn::cur.route) / ADDR }
 
-// The families take turns, so that one which stalls does not hold up the other.
-fn interleave(l: const shared::Lookup&) {
-    var used: bool[16] = [false; 16];
-    var family = 0;
-    for turn in l.count {
-        var pick = -1;
-        for k in l.count {
-            if !used[k] && (pick < 0 || (sys::family(l.found[pick]) == family && sys::family(l.found[k]) != family)) {
-                pick = k;
-            }
-        }
-        used[pick] = true;
-        family = sys::family(l.found[pick]);
-        add_address(l.found[pick]);
-    }
-}
-
 coro fn resolve() -> answer::Cause {
     blob::drop(conn::cur.route);
     if with_literal() { return answer::Cause.None; }
@@ -118,11 +101,11 @@ fn answered() -> bool, answer::Cause {
     var l = shared::Lookup { .. };
     if !shared::read_lookup(conn::cur.lookup, l) { return false, answer::Cause.None; }
     conn::cur.lookup = -1;
-    if l.code != 0 || l.count == 0 {
+    conn::cur.route = l.route;
+    if l.code != 0 || addresses() == 0 {
         because(ffi::cstr(sys::gai_strerror(if l.code != 0 { l.code } else { EAI_NONAME })));
         return true, answer::Cause.DnsError;
     }
-    interleave(l);
     return true, answer::Cause.None;
 }
 

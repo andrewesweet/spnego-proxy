@@ -144,7 +144,7 @@ extern "libc.so.6" {
     fn copy_in(to: AddrInfo&, from: u64, n: u64) -> u64 = "memcpy";
     fn copy_out(to: u64, from: const u8&, n: u64) -> u64 = "memcpy";
     // No compiler leaves this one out.
-    fn wipe(p: u64, n: u64) = "explicit_bzero";
+    fn wipe_at(p: u64, n: u64) = "explicit_bzero";
     fn wipe(p: u8&, n: u64) = "explicit_bzero";
     fn copy_out(to: u64, from: const i32&, n: u64) -> u64 = "memcpy";
     fn copy_out(to: u64, from: const u64&, n: u64) -> u64 = "memcpy";

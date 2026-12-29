@@ -110,14 +110,34 @@ fn usage(out: u8[>..]&) {
     }
 }
 
-fn unit(name: const u8[:]) -> f64 {
-    if name == "ns" { return 1.0; }
-    if name == "us" || name == "\xc2\xb5s" || name == "\xce\xbcs" { return 1e3; }
-    if name == "ms" { return 1e6; }
-    if name == "s" { return 1e9; }
-    if name == "m" { return 60e9; }
-    if name == "h" { return 3600e9; }
-    return 0.0;
+fn unit(name: const u8[:]) -> u64 {
+    if name == "ns" { return 1; }
+    if name == "us" || name == "\xc2\xb5s" || name == "\xce\xbcs" { return 1000; }
+    if name == "ms" { return 1000000; }
+    if name == "s" { return SECOND; }
+    if name == "m" { return MINUTE; }
+    if name == "h" { return 60 * MINUTE as u64; }
+    return 0;
+}
+
+// The size of the smallest i64. A duration may be as large with a minus sign.
+const HALF: u64 = 9223372036854775808;
+
+// The whole part and the fraction of a number, such as 1.5, times the unit. False
+// if it is above HALF.
+fn scaled(whole: const u8[:], part: const u8[:], size: u64) -> u64, bool {
+    var n: u64 = 0;
+    for c in whole {
+        if n > HALF / 10 { return 0, false; }
+        n = n * 10 + (c - '0');
+        if n > HALF { return 0, false; }
+    }
+    if n > HALF / size { return 0, false; }
+    var digit = size as f64;
+    var rest = 0.0;
+    for c in part { digit /= 10.0; rest += digit * (c - '0'); }
+    n = n * size + (rest as! u64);
+    return n, n <= HALF;
 }
 
 // A duration as Go writes it, such as 1h30m or 1.5s, in nanoseconds.
@@ -130,7 +150,7 @@ fn parse_duration(text: const u8[:]) -> i64, bool {
     }
     if s == "0" { return 0, true; }
     if s.len == 0 { return 0, false; }
-    var total = 0;
+    var total: u64 = 0;
     while s.len > 0 {
         var n = 0;
         while n < s.len && (ascii::is_digit(s[n]) || s[n] == '.') { n += 1; }
@@ -138,32 +158,23 @@ fn parse_duration(text: const u8[:]) -> i64, bool {
         while u < s.len && !ascii::is_digit(s[u]) && s[u] != '.' { u += 1; }
         let digits = s[..n];
         let scale = unit(s[n..u]);
-        if n == 0 || digits == "." || scale == 0.0 { return 0, false; }
+        if n == 0 || digits == "." || scale == 0 { return 0, false; }
         let whole, part, dotted = split_once(digits, '.');
-        var units = 0;
-        if whole.len > 0 {
-            let w, ok = parse_int(whole);
-            if !ok || w > 9000000000000000000 / (scale as! i64) { return 0, false; }
-            units = w * (scale as! i64);
-        }
-        if dotted && part.len > 0 {
-            if find(part, ".") >= 0 { return 0, false; }
-            var digit = scale;
-            var rest = 0.0;
-            for c in part { digit /= 10.0; rest += digit * (c - '0'); }
-            units += rest as! i64;
-        }
-        if units > 9000000000000000000 - total { return 0, false; }
+        if find(part, ".") >= 0 { return 0, false; }
+        let units, ok = scaled(whole, part, scale);
+        if !ok || units > HALF - total { return 0, false; }
         total += units;
         s = s[u..];
     }
-    return if negative { -total } else { total }, true;
+    if negative { return if total == 0 { 0 } else { -((total - 1) as! i64) - 1 }, true; }
+    return if total < HALF { total as! i64 } else { 0 }, total < HALF;
 }
 
 // As Go prints a duration: 5m0s, 1.5s, 20ms.
 fn format_duration(out: u8[>..]&, ns: i64) {
-    var d = ns;
-    if d < 0 { out.push('-'); d = -d; }
+    if ns < 0 { out.push('-'); }
+    // The smallest i64 has no counterpart, so the last nanosecond of it is dropped.
+    var d = if ns < 0 { -max(ns, -9223372036854775807) } else { ns };
     if d == 0 { out.append("0s"); return; }
     if d < SECOND {
         let size = if d >= 1000000 { 1000000 } else if d >= 1000 { 1000 } else { 1 };
@@ -235,7 +246,11 @@ fn store_number(name: const u8[:], n: i64) {
     else { v.password_tries = n; }
 }
 
-fn store_time(name: const u8[:], ns: i64) {
+// 31 years. A longer time cannot be told from it, and it can be added to the clock.
+const LONGEST = 1000000000000000000;
+
+fn store_time(name: const u8[:], given: i64) {
+    let ns = min(given, LONGEST);
     if name == "cb-timeout" { v.cb_timeout = ns; }
     else if name == "dial-timeout" { v.dial = ns; }
     else if name == "drain-timeout" { v.drain = ns; }

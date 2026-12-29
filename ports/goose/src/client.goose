@@ -95,6 +95,7 @@ coro fn head() -> answer::Cause {
     conn::cur.scan = http::Scan { .. };
     conn::cur.seen = 0;
     conn::cur.started = false;
+    conn::cur.told = false;
     conn::cur.method = http::Method.Other;
     loop {
         watch_server();

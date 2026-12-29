@@ -56,6 +56,7 @@ fn read_file(path: const u8[:], wait: i64, out: u8[..4096]&) -> u8[>..] {
     if kind != S_IFREG && kind != S_IFIFO { return str("password file is neither a file nor a pipe"); }
     let limit = clock_ns() + wait;
     var buffer: u8[LIMIT + 1] = [0; LIMIT + 1];
+    defer sys::wipe(buffer[0], LIMIT + 1);
     var n = 0;
     loop {
         if n > LIMIT { return str("password file is larger than 4096 bytes"); }
@@ -96,6 +97,7 @@ fn ask(out: u8[..4096]&) -> u8[>..] {
     if !got || value.len == 0 { return str("no password was given"); }
     if value.len > LIMIT { return str("the password is larger than 4096 bytes"); }
     out.append(value);
+    sys::wipe(line[0], line.len as u64);
     return [];
 }
 

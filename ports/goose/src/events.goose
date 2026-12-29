@@ -320,20 +320,24 @@ fn patience() -> i32 {
     return clamp((next - clock_ns() + 999999) / 1000000, 0, 1000000) as! i32;
 }
 
-// D has passed: every connection ends here and now (TUNNEL-17).
+// The end of the running connection at D (TUNNEL-17).
+fn end_now() {
+    net::flush(conn::cur.client);
+    net::flush(conn::cur.server);
+    if conn::cur.mode == conn::Mode.Tunnel { tunnel::finish("shutdown"); }
+    tunnel::count_bytes();
+    // A reset is the only sign that a tunnel or an answer was cut.
+    if conn::cur.mode == conn::Mode.Tunnel || conn::cur.mode == conn::Mode.Cut { conn::reset_client(); conn::reset_server(); }
+    else if conn::cur.started && !conn::cur.client.shut { conn::reset_client(); }
+    tunnel::log_end();
+}
+
 fn end_all() {
     for k in conn::header.top {
         load(k);
         if conn::cur.place == conn::Place.None { continue; }
         run_marker(k);
-        net::flush(conn::cur.client);
-        net::flush(conn::cur.server);
-        if conn::cur.mode == conn::Mode.Tunnel { tunnel::finish("shutdown"); }
-        tunnel::count_bytes();
-        // A reset is the only sign that a tunnel or an answer was cut.
-        if conn::cur.mode == conn::Mode.Tunnel || conn::cur.mode == conn::Mode.Cut { conn::reset_client(); conn::reset_server(); }
-        else if conn::cur.started && !conn::cur.client.shut { conn::reset_client(); }
-        tunnel::log_end();
+        end_now();
         bury(k);
         store(k);
         rest_marker();

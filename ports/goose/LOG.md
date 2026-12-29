@@ -24,8 +24,10 @@ These belong to the design. They were not chosen by measurement of the finished 
 
 Goose has no `unsafe`. Its counterpart is a call into a library, where no check of the compiler reaches.
 The sources declare 151 functions in five libraries: libc 76, libkrb5 42, libssl 24, libcrypto 8, libresolv 1.
-They call them at 243 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
-declared structures and numbers with the C headers. Nothing checks the signatures of the functions.
+They call them at 248 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
+declared structures and numbers with the C headers. `tests/signatures.py` compares the
+result and the parameters of each function with the headers, by size and as a number or a pointer. One function,
+`krb5_set_debugging_time`, is exported by MIT but in no header. Only the test of the authenticators speaks for it.
 
 ## The compiler at commit 939062aa
 
@@ -91,10 +93,41 @@ contain none of these changes, and no switch for them.
 | Login thread while it holds the shared mutex | The same. The half-made change is not kept |
 | Login thread, during the drain | The request that waits gets its 503, and the process ends |
 
-**Planted faults.** `test.sh faults` plants 22 faults, one at a time, and the check of each must then fail.
+**Planted faults.** `test.sh faults` plants 37 faults, one at a time. First every check has to pass without a fault. Then
+the check of each fault must fail, and must say what the list in `test.sh` expects.
 
 Not covered: a failed check in the main thread ends the process. That thread reads the flags, waits for the
 signal and leads the drain.
+
+## The review of the baseline
+
+Astra reviewed commit c7617178 once. Each of its findings was confirmed and repaired, with a test that fails without
+the repair.
+
+| Finding | Repair | Test |
+| --- | --- | --- |
+| A 103 counted as leave to send the content, so an early final answer left the connection open | Only a 100 does | `live hints` |
+| Only the first 16 addresses of a name were tried | All are | `live addresses`, `limits_test` |
+| Chunk extensions were limited to 64 KiB for the whole body | The limit is for one chunk | `limits_test` |
+| A Date that `Connection` names was removed and not replaced | A removed field is not found any more | `live date` |
+| `Max-Forwards` above 2^63 was passed on unchanged | It is counted down digit by digit | `limits_test` |
+| Durations above 9 * 10^18 ns were refused | The limits are those of 64 bits | `limits_test` |
+| `test.sh faults` took any failure for the discovery of the fault | It wants a run without a fault, and the expected message | `test.sh faults` |
+| The breaker model did not say when a refresh is due | It has ticket ages of its own | `breaker_test` |
+| The tunnel model counted bytes and did the drain itself | It compares the bytes, with and without a pipe, and calls the code of the proxy | `tunnel_test` |
+| The fault for the write clock also stopped the other clock | One fault for each clock, and traffic the other way | `live idle` |
+| The count of clock changes could miss them | It follows each thread in order, and is itself tested | `live calls` |
+| The matched entry of `-noproxy` was not given in its own spelling | It is, and `-debug` logs it | `rules_test` |
+| The refusal without a named cause was tested without a connection | It is tested on the wire | `live refusal` |
+
+The review did not look for secrets, races or errors at the foreign functions in depth. So these were done here:
+
+- The new breaker model found that a refresh came up to one second early, because 5/6 of a lifetime was rounded down.
+- A search through the memory of the process found the password once after the start. The working copies are wiped now, and
+  `live secrets` repeats the search. A rejected password stays there once, because the proxy must know it.
+- The signatures of the foreign functions are compared with the headers. None was wrong.
+- The shared state, the locks and the frees were read once more. One thing was changed: a login that ends after the stop
+  does not store its rejected password.
 
 ## Proof tools
 
@@ -115,10 +148,10 @@ What Goose lacks, compared with other languages:
 - FEAT-AUTH-10 is about macOS. This version runs on Linux only.
 - FEAT-RULE-67 does not apply: the tickets are private to the process, and `kinit` cannot replace them.
   It applies as soon as the proxy reads a ticket cache from a file.
-- That there is no data race. No tool looks for one. The only shared memory is the hub behind its mutex.
+- That there is no data race. No tool looks for one, and the review did not get to it. The only shared memory is the hub behind its mutex.
 - That the compiler is right about this source. The search for patterns knows only the faults that its own
   tests list.
-- That the declared signatures of the foreign functions are right. Only structures and constants are compared.
+- How the foreign functions use what they get: lifetimes, and which side frees. That was read, and not tested.
 - That a long run loses no memory in the C heap.
 - The logins against another KDC than that of MIT Kerberos.
 

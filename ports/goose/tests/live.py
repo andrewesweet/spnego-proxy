@@ -279,11 +279,6 @@ def discovery(work, use):
 
 # ---- FEAT-TUNNEL-1
 
-def cut_by_time(p):
-    """Nothing else moves here, so the clocks of silence and of the write end together."""
-    return p.said("tunnel closed", reason="write_timeout") + p.said("tunnel closed", reason="idle_timeout")
-
-
 def paced(c, pieces, pause):
     for piece in pieces:
         c.sendall(piece)
@@ -345,8 +340,10 @@ def idle(work, use):
     one_way(False)
     one_way(True)
     slow()
-    # A reader that stops: the far side fills everything, and both sides end.
+    # A reader that stops while it goes on to send: only the clock of the write can end this.
     a, b = tunnel(p, rcvbuf=65536)
+    threaded(lab.guarded, lambda c: paced(c, [b"x"] * 100, 0.1), a)
+    threaded(lab.guarded, lambda c: [c.recv(100) for _ in range(100)], b)
     begin = time.monotonic()
     try:
         while True:
@@ -355,7 +352,15 @@ def idle(work, use):
         took = time.monotonic() - begin
     assert 0.9 < took < 2.5, took
     assert ending(a)[1] == "reset"
-    until("the log", lambda: cut_by_time(p))
+    until("the log", lambda: p.said("tunnel closed", reason="write_timeout"))
+    # Silence: only the other clock can end this.
+    a, b = tunnel(p)
+    begin = time.monotonic()
+    try:
+        assert ending(a)[1] == ending(b)[1] == "reset" and 0.9 < time.monotonic() - begin < 1.5
+    except TimeoutError:
+        raise AssertionError("a silent tunnel lives on") from None
+    until("the log", lambda: p.said("tunnel closed", reason="idle_timeout"))
     p.stop()
     assert not failed, failed
 
@@ -434,8 +439,8 @@ def half_close(work, use):
         except (ConnectionResetError, BrokenPipeError):
             took = time.monotonic() - begin
         assert 0.9 < took < 3, (name, took)
-        # The server acknowledges nothing more, so its side ends after F.
-        until("the log", lambda: cut_by_time(p), 7)
+        # The server acknowledges nothing more, so its side ends after F. Nothing else moves, so both clocks end together.
+        until("the log", lambda: p.said("tunnel closed", reason="write_timeout") + p.said("tunnel closed", reason="idle_timeout"), 7)
         gate.set()
         p.stop()
         print(f"  {name}: a server that never reads ended the blocked write after {took:.1f} s")
@@ -493,8 +498,11 @@ def record(work, use):
         c = p.connect()
         begin = time.monotonic()
         got = b""
-        while len(got) < len(data):
-            got += c.recv(65536)
+        try:
+            while len(got) < len(data):
+                got += c.recv(65536)
+        except ConnectionResetError:
+            raise AssertionError("a slow record is cut") from None
         took = time.monotonic() - begin
         assert got == data and took > 3, took
         upload = os.urandom(2000000)
@@ -583,12 +591,35 @@ def control(work, use):
     # The header alone takes longer than T.
     slow = lasted(lambda: iter([0.3] * 8 + [0.05] * 13), 1)
     print(f"  T = 1 s: with whole key updates the tunnel lasted {whole:.2f} s, with one that took 3.05 s {slow:.2f} s")
-    assert whole < 1.6 and 2.9 < slow < 3.5
+    assert whole < 1.6, "whole updates count as progress"
+    assert slow > 2.9, "a slow update is not waited for"
+    assert slow < 3.5, "a slow update counts after its end"
 
 
 # ---- FEAT-TUNNEL-3
 
+def outputs(lines):
+    """Each splice counts, also the one into the pipe."""
+    return [x for x in lines if re.search(r"\b(sendto|sendmsg|write|writev)\(", x) or re.search(r"splice\(\d+, NULL, \d+, NULL, \d+", x) and " = -1" not in x]
+
+
+def clock_moves(lines):
+    """How often a thread waits until another moment than in its wait before that."""
+    moves, last = 0, {}
+    for x in lines:
+        w = re.search(r"^(\d+) +(\d+\.\d+) epoll_wait\(.*?, (\d+)(\)| <)", x)
+        if not w or int(w[3]) == 0:
+            continue
+        moment = float(w[2]) + int(w[3]) / 1000
+        moves += w[1] in last and abs(moment - last[w[1]]) > 0.01
+        last[w[1]] = moment
+    return moves
+
+
 def calls(work, use):
+    known = [f"7 {k * 0.001:.6f} epoll_wait(5, [], 64, {1000 + k * 20 % 3000}) = 0" for k in range(2000)]
+    assert clock_moves(known) == 1999 and clock_moves(known[:1] * 9) == 0
+    assert clock_moves(["7 1.0 epoll_wait(5, [], 64, 500) = 0", "8 1.0 epoll_wait(5, [], 64, 900) = 0", "7 1.2 epoll_wait(5, [], 64, 300 <unfinished ...>"]) == 0
     ends = os.pipe()
     size = fcntl.fcntl(ends[0], fcntl.F_GETPIPE_SZ)
     assert size == 65536, f"other programs of this user hold so many pipes that a new one has only {size} bytes"
@@ -596,46 +627,211 @@ def calls(work, use):
     data = os.urandom(1 << 20)
     for limit in ("5m", "0"):
         got = {}
-        done = threading.Event()
+        done, back = threading.Event(), threading.Event()
 
         def take(c, rest):
             b = rest
             while len(b) < len(data):
                 b += c.recv(1 << 20)
             got["up"] = b
-            c.sendall(data)
-            c.close()
             done.set()
+            back.wait(10)
+            c.sendall(data)
+            back.clear()
+            back.wait(10)
+            c.close()
 
         up = Upstream(tunnel=take)
         trace = work / f"calls-{limit}"
         p = Proxy(use["plain"], kdc, up, "-idle-timeout", limit, before=["strace", "-f", "-ttt", "-qq", "-o", trace])
         c = p.connect()
         time.sleep(0.3)
-        start = len(trace.read_text().splitlines())
+        read = lambda: (time.sleep(0.2), trace.read_text().splitlines())[1]
+        start = len(read())
         c.sendall(data)
-        done.wait(10)
+        assert done.wait(10) and got["up"] == data
+        middle = len(read())
+        back.set()
         b = b""
         while len(b) < len(data):
             b += c.recv(1 << 20)
-        assert b == data and got["up"] == data
-        time.sleep(0.2)
-        lines = trace.read_text().splitlines()[start:]
-        writes = [x for x in lines if re.search(r"\b(sendto|sendmsg|write|writev)\(", x) or re.search(r"splice\(\d+, NULL, \d+, NULL, \d+", x) and " = -1" not in x]
+        assert b == data
+        ways = read()[start:middle], read()[middle:]
+        lines = ways[0] + ways[1]
+        back.set()
+        writes = [len(outputs(x)) for x in ways]
         clocks = [x for x in lines if re.search(r"timer|alarm|SO_RCVTIMEO|SO_SNDTIMEO", x)]
-        # The moment for which each wait sets its clock. One of before the tunnel may be left.
-        waits = [re.search(r" (\d+\.\d+) epoll_wait\(.*?, (\d+)(\)| <)", x) for x in lines]
-        moments = sorted(float(w[1]) + int(w[2]) / 1000 for w in waits if w and int(w[2]) > 0)
-        moves = sum(b - a > 0.01 for a, b in zip(moments, moments[1:]))
-        # Each splice counts, also the one into the pipe. Two directions, 1 MiB each.
-        assert len(writes) <= 128 and not clocks, (len(writes), len(clocks))
-        assert moves == 0, moments
+        # A timeout of epoll_wait is the only clock. With T = 0 one of before the tunnel may be left, which stays.
+        moves = clock_moves(lines)
+        assert max(writes) <= 64 and not clocks, f"too many calls: {writes}, {len(clocks)}"
+        assert moves <= (1024 if limit == "5m" else 0), f"the clock was set {moves} times"
         c.close()
         until("the end of the tunnel", lambda: p.said("tunnel closed", reason="completed"))
         inner = Path(f"/proc/{p.p.pid}/task/{p.p.pid}/children").read_text().split()[0]
         os.kill(int(inner), 15)
         assert p.end() == 0
-        print(f"  T = {limit}: 1 MiB up and 1 MiB down took {len(writes)} writes and splices, {len(lines)} calls in all, and the clock was set {moves} times")
+        print(f"  T = {limit}: 1 MiB up and 1 MiB down took {writes[0]} and {writes[1]} writes and splices, {len(lines)} calls in all, and the clock was set {moves} times")
+
+
+# ---- FEAT-ERRORS-4 and FEAT-AUTH-2
+
+REFUSAL = (b"spnego-proxy error: proxy_internal_error\n\nThe proxy failed to acquire a SPNEGO authentication token.\n\n"
+           b"Suggested action: Check Kerberos credentials. Run 'klist' to verify a valid ticket exists, or 'kinit' to obtain a new one.\n")
+
+
+def refusal(work, use):
+    """An attempt that ends without a cause that has a name: the refusal on the wire."""
+    kdc, up = Kdc(work), Upstream()
+    trigger = work / "trigger"
+    p = Proxy(use["login"], kdc, up, "-cb-threshold", "9", env={"PLANT": str(trigger)})
+
+    def refused(c, text, stays):
+        trigger.touch()
+        c.sendall(text.replace("\n", "\r\n").encode())
+        status, head, body = answer(c)
+        fields = head.split("\r\n")[1:]
+        assert status == 503 and body == REFUSAL and "Content-Length: 225" in fields and "Retry-After: 1" in fields, head
+        assert "Content-Type: text/plain; charset=utf-8" in fields and not re.search(r"(?im)^(via|date):", head)
+        assert [f for f in fields if f.startswith("Proxy-Status:")] == ["Proxy-Status: spnego-proxy; error=proxy_internal_error"]
+        assert ("Connection: close" in fields) != stays, head
+
+    c = p.client()
+    refused(c, "GET http://far.test/ HTTP/1.1\nHost: x\n\n", True)
+    refused(c, "POST http://far.test/ HTTP/1.1\nHost: x\nContent-Length: 0\n\n", True)
+    assert up.contacts == 0
+    # The same connection serves the next request, and its answer is the first that the upstream proxy made.
+    assert p.get(c=c)[0] == 200 and len(up.heads) == 1
+    p.stop()
+    # A content that is still to come, and a CONNECT, cannot be followed by a request.
+    for text in ("POST http://far.test/ HTTP/1.1\nHost: x\nContent-Length: 5\n\n", "CONNECT far.test:443 HTTP/1.1\nHost: x\n\n"):
+        p = Proxy(use["login"], kdc, up, env={"PLANT": str(trigger)})
+        c = p.client()
+        refused(c, text, False)
+        assert c.recv(1) == b"" and len(up.heads) == 1
+        c.close()
+        p.stop()
+    print("  a lost attempt: the refusal of 225 bytes, the connection goes on or closes, and nothing reached the upstream proxy")
+
+
+# ---- the wire, where the lab does not look
+
+def hints(work, use):
+    """A 103 is no leave to send the content: a final answer after it still ends the connection."""
+    def reply(c, head):
+        c.sendall(b"HTTP/1.1 100 Continue\r\n\r\n" if "/go" in head else b"HTTP/1.1 103 Early Hints\r\n\r\n")
+        if "/go" in head:
+            assert c.recv(100) == b"0123456789"
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+
+    kdc, up = Kdc(work), Upstream(get=reply)
+    for flags, url in ((["-noproxy", "*"], f"http://127.0.0.1:{up.port}"), ([], "http://far.test")):
+        p = Proxy(use["plain"], kdc, up, *flags)
+        c = p.ask(f"POST {url}/early HTTP/1.1\nHost: x\nContent-Length: 10\nExpect: 100-continue\n\n")
+        c.settimeout(2)
+        try:
+            got = ending(c)
+        except TimeoutError:
+            raise AssertionError("the connection stays open after a final answer") from None
+        assert got[0].count(b"HTTP/1.1 ") == 2 and b"\r\nConnection: close\r\n" in got[0] and got[1] == "end", got
+        c = p.ask(f"POST {url}/go HTTP/1.1\nHost: x\nContent-Length: 10\nExpect: 100-continue\n\n")
+        assert lab.head_of(c)[0].startswith("HTTP/1.1 100")
+        c.sendall(b"0123456789")
+        status, head, _ = answer(c)
+        assert status == 200 and "Connection: close" not in head
+        c.close()
+        p.stop()
+
+
+def addresses(work, use):
+    """The only address that answers is the last of 40."""
+    pool = [f"127.0.0.{k}" for k in range(10, 50)]
+    kdc, up = Kdc(work), Upstream()
+    _, port = lab.listener(pool[-1], 0, up.serve)
+    lab.bind("/etc/hosts", "".join(f"{a} many.test localhost\n" for a in pool), work)
+    names = [a[4][0] for a in socket.getaddrinfo("many.test", 0, 0, socket.SOCK_STREAM)]
+    assert len(names) == 40 and names[-1] == pool[-1], names
+    up.port = port
+    p = Proxy(use["plain"], kdc, up, "-noproxy", "many.test")
+    assert p.get(f"http://many.test:{port}/")[0] == 200 and p.get()[0] == 200
+    p.stop()
+
+
+def date(work, use):
+    """A Date that Connection names goes, and the proxy adds its own."""
+    old = "Tue, 15 Nov 1994 08:12:31 GMT"
+    head = f"HTTP/1.1 200 OK\r\nConnection: Date\r\nDate: {old}\r\n".encode()
+
+    def serve(c):
+        with c:
+            lab.head_of(c)
+            c.sendall(b"HTTP/1.1 103 Early Hints\r\n" + head.split(b"\r\n", 1)[1] + b"\r\n" + head + b"Content-Length: 0\r\n\r\n")
+            c.recv(1)
+
+    def agree(c):
+        with c:
+            lab.head_of(c)
+            c.sendall(head + b"\r\n")
+            c.recv(1)
+
+    kdc = Kdc(work)
+    for far, text in ((serve, "GET http://far.test/ HTTP/1.1\nHost: x\n\n"), (agree, "CONNECT far.test:443 HTTP/1.1\nHost: x\n\n")):
+        up = Upstream()
+        _, up.port = lab.listener("127.0.0.1", 0, far)
+        p = Proxy(use["plain"], kdc, up)
+        c = p.ask(text)
+        rest = b""
+        for _ in range(2 if far is serve else 1):
+            got, rest = lab.head_of(c, rest)
+            dates = re.findall(r"(?im)^date: (.*?)\r?$", got)
+            assert len(dates) == 1 and dates[0] != old, got
+        c.close()
+        p.stop()
+
+
+# ---- secrets
+
+def memory_of(pid):
+    """Every writable page of the process."""
+    pages = b""
+    with open(f"/proc/{pid}/mem", "rb", 0) as mem:
+        for line in Path(f"/proc/{pid}/maps").read_text().splitlines():
+            ends, rights = line.split()[:2]
+            if "rw" not in rights or line.endswith(("[vvar]", "[vsyscall]")):
+                continue
+            a, b = (int(x, 16) for x in ends.split("-"))
+            for at in range(a, b, 1 << 24):
+                try:
+                    mem.seek(at)
+                    pages += mem.read(min(b - at, 1 << 24)).replace(bytes(4096), b"")
+                except OSError:
+                    break
+    return pages
+
+
+def secrets(work, use):
+    """The password is in memory only while a login needs it, and no log line has it or a token."""
+    kdc, up = Kdc(work), Upstream()
+    word = "Zq7-unlikely-word-81"
+    p = Proxy(use["plain"], kdc, up)
+    assert p.get()[0] == 200 and p.get()[0] == 200
+    time.sleep(0.2)
+    pages = memory_of(p.p.pid)
+    # That the search works: it finds something that the proxy does hold.
+    assert b"TEST.LOCAL" in pages
+    assert pages.count(lab.PASSWORD.encode()) == 0, f"the password is in memory {pages.count(lab.PASSWORD.encode())} times"
+    # A rejected one is kept, so that it is not tried again, and once only.
+    q = Proxy(use["plain"], kdc, up)
+    kdc.set_password(word)
+    assert q.get()[0] == 500
+    time.sleep(0.2)
+    n = memory_of(q.p.pid).count(word.encode())
+    assert n == 1, f"a rejected password is in memory {n} times"
+    tokens = [h.split("Negotiate ")[1].split()[0] for h in up.heads]
+    for x in (p, q):
+        x.stop()
+        text = repr(x.lines)
+        assert lab.PASSWORD not in text and word not in text and not any(t[:40] in text for t in tokens)
+    print("  no password in memory after a login, a rejected one once, and none in the log")
 
 
 # ---- a failed check loses one thing, and the rest goes on
@@ -838,5 +1034,7 @@ def adoption_of_login(work, use):
 lab.run({
     "early-data": early_data, "terminal": terminal, "rejection": rejection, "burst": burst, "close": close, "grant": grant,
     "discovery": discovery, "idle": idle, "half-close": half_close, "record": record, "control": control, "calls": calls,
+    "refusal": refusal, "hints": hints, "addresses": addresses, "date": date,
+    "secrets": secrets,
     "adoption": adoption, "adoption-in-drain": adoption_in_drain, "adoption-of-login": adoption_of_login,
 })

@@ -102,34 +102,35 @@ fn covers(entry: const u8[:], ip: const Ip&) -> i64 {
 
 fn small(s: const u8[:]) -> u8[>..] { return map(s) { http::lower(it) }; }
 
-fn bypasses(list: const u8[:], host: const u8[:]) -> bool {
-    var hit = false;
+// The first entry that the host matches, as it stands in the list.
+fn bypass(list: const u8[:], host: const u8[:]) -> u8[>..] {
+    var first: u8[>..] = [];
     let ip = address(host);
     let name = if ends_with(host, ".") { host[..host.len - 1] } else { host };
     each_split(list, ',') {
         let entry = small(trim(it));
         let in_net = covers(entry, ip);
-        if entry.len == 0 {}
-        else if entry == "*" { hit = true; }
-        else if in_net >= 0 { if ip.good && in_net == 1 { hit = true; } }
-        else {
+        var hit = entry == "*";
+        if in_net >= 0 { hit = ip.good && in_net == 1; }
+        else if entry.len > 0 && !hit {
             let from = if starts_with(entry, "*.") { 1 } else { 0 };
             let base = entry[min(from + 1, entry.len)..];
             if entry[from] == '.' && base.len > 0 {
                 let longer = name.len > base.len && ends_with(name, base) && name[name.len - base.len - 1] == '.';
-                if !ip.good && (name == base || longer) { hit = true; }
-            } else if name == entry { hit = true; }
+                hit = !ip.good && (name == base || longer);
+            } else { hit = name == entry; }
         }
+        if hit && first.len == 0 { first.append(trim(it)); }
     };
-    return hit;
+    return first;
 }
 
 // ---- the lists of the proxy
 
-fn bypassed(list: const u8[:], host: const u8[:]) -> bool {
+fn matched(list: const u8[:], host: const u8[:]) -> u8[..256] {
     rules::bypasses.clear();
     rules::read_bypasses(list);
-    return rules::bypassed(host);
+    return rules::bypass(host);
 }
 
 fn sock(ip: const u8[:]) -> sys::Addr {
@@ -147,28 +148,30 @@ fn allowed(list: const u8[:], ip: const u8[:]) -> i64 {
     return if rules::admits(from) { 1 } else { 0 };
 }
 
-struct Case { list: u8[..64], host: u8[..64], hit: bool }
+struct Case { list: u8[..64], host: u8[..64], entry: u8[..64] }
 
 fn test_noproxy() {
     let cases: Case[>..] = [
-        Case { "example.com", "example.com", true }, Case { "example.com", "sub.example.com", false },
-        Case { "example.com", "notexample.com", false }, Case { "Example.COM", "example.com", true },
-        Case { "example.com", "example.com.", true }, Case { "*.corp.com", "corp.com", true },
-        Case { ".corp.com", "corp.com", true }, Case { "*.corp.com", "nested.foo.corp.com", true },
-        Case { ".corp.com", "foo.corp.com", true }, Case { "*.corp.com", "notcorp.com", false },
-        Case { ".corp.com", "corp.com.evil.com", false }, Case { "10.0.0.0/8", "10.1.2.3", true },
-        Case { "10.0.0.0/8", "11.0.0.1", false }, Case { "192.168.0.0/16", "192.168.255.1", true },
-        Case { "192.168.0.0/16", "192.169.0.1", false }, Case { "10.1.2.3", "10.1.2.3", true },
-        Case { "::1", "::1", true }, Case { "fd00::/8", "fd12::7", true }, Case { "fd00::/8", "fe80::1", false },
-        Case { "10.0.0.0/8", "::ffff:10.1.2.3", true }, Case { "10.0.0.0/8", "10.example.com", false },
-        Case { "*", "anything.test", true }, Case { "*", "10.0.0.1", true }, Case { "", "a.test", false },
-        Case { " a.test , b.test ", "b.test", true }, Case { "a.test,,b.test", "b.test", true },
-        Case { "10.0.0.0/33", "10.0.0.1", false }, Case { "10.0.0.0/33", "10.0.0.0/33", true },
-        Case { "*bad", "*bad", true }, Case { "*bad", "verybad", false },
+        Case { "example.com", "example.com", "example.com" }, Case { "example.com", "sub.example.com", "" },
+        Case { "example.com", "notexample.com", "" }, Case { "Example.COM", "example.com", "Example.COM" },
+        Case { "example.com", "example.com.", "example.com" }, Case { "*.corp.com", "corp.com", "*.corp.com" },
+        Case { ".corp.com", "corp.com", ".corp.com" }, Case { "*.corp.com", "nested.foo.corp.com", "*.corp.com" },
+        Case { ".corp.com", "foo.corp.com", ".corp.com" }, Case { "*.corp.com", "notcorp.com", "" },
+        Case { ".corp.com", "corp.com.evil.com", "" }, Case { "10.0.0.0/8", "10.1.2.3", "10.0.0.0/8" },
+        Case { "10.0.0.0/8", "11.0.0.1", "" }, Case { "192.168.0.0/16", "192.168.255.1", "192.168.0.0/16" },
+        Case { "192.168.0.0/16", "192.169.0.1", "" }, Case { "10.1.2.3", "10.1.2.3", "10.1.2.3" },
+        Case { "::1", "::1", "::1" }, Case { "fd00::/8", "fd12::7", "fd00::/8" }, Case { "fd00::/8", "fe80::1", "" },
+        Case { "10.0.0.0/8", "::ffff:10.1.2.3", "10.0.0.0/8" }, Case { "10.0.0.0/8", "10.example.com", "" },
+        Case { "*", "anything.test", "*" }, Case { "*", "10.0.0.1", "*" }, Case { "", "a.test", "" },
+        Case { " a.test , b.test ", "b.test", "b.test" }, Case { "a.test,,b.test", "b.test", "b.test" },
+        Case { "10.0.0.0/33", "10.0.0.1", "" }, Case { "10.0.0.0/33", "10.0.0.0/33", "10.0.0.0/33" },
+        Case { "*.Corp.COM", "a.corp.com", "*.Corp.COM" }, Case { "x.test, .Corp.Com ,*", "corp.com", ".Corp.Com" },
+        Case { "FD00::/8", "fd12::7", "FD00::/8" }, Case { "*bad", "*bad", "*bad" }, Case { "*bad", "verybad", "" },
     ];
     for c in cases {
-        if bypassed(c.list, c.host) != c.hit { abort(str("-noproxy ", c.list, " with ", c.host)); }
-        if bypasses(c.list, c.host) != c.hit { abort(str("the reference: ", c.list, " with ", c.host)); }
+        let got = matched(c.list, c.host);
+        if got != c.entry { abort(str("-noproxy ", c.list, " with ", c.host, " gives ", got)); }
+        if bypass(c.list, c.host) != c.entry { abort(str("the reference: ", c.list, " with ", c.host)); }
     }
     print("ok noproxy table");
 }
@@ -223,9 +226,9 @@ fn test_random() {
     for round in ROUNDS {
         let list = make_list();
         let host = small(bent(pick(HOSTS)));
-        let hit = bypasses(list, host);
-        if bypassed(list, host) != hit { abort(str("-noproxy \"", list, "\" with \"", host, "\": want ", hit)); }
-        if hit { hits += 1; }
+        let entry = bypass(list, host);
+        if matched(list, host) != entry { abort(str("-noproxy \"", list, "\" with \"", host, "\": want ", entry)); }
+        if entry.len > 0 { hits += 1; }
         let ip = address(host);
         if !ip.good { continue; }
         let blank = all(list) { it == ',' || it == ' ' };
@@ -265,7 +268,8 @@ fn same(a: const u8[:], b: const u8[:]) -> bool {
 }
 
 fn test_same_host() {
-    bypassed("*", "x");
+    matched("*", "x");
+    if !same("http://a.test/", "http://A.TEST/") { abort("the case of the host matters"); }
     assert(same("http://example.com/", "http://example.com:80/") && same("http://example.com/a", "http://EXAMPLE.Com/b?c"));
     assert(same("http://[::1]/", "http://[::1]:80/") && same("http://example.com", "HTTP://example.com:80"));
     assert(same("http://[FE80::A]/", "http://[fe80::a]:80/"));

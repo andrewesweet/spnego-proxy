@@ -115,12 +115,12 @@ fn prepare_login() {
     // An empty file is a missing value, which may still come.
     if problem.len > 0 && problem != password::EMPTY { fail(what, "error", problem); }
     if config::v.password_file.len == 0 { shared::keep_typed(value); }
-    if value.len > 0 { sys::wipe(value[0], value.len as u64); }
+    if value.len > 0 { sys::wipe(value[0], 4096); }
 }
 
 fn bind_listener() -> i32, sys::Addr {
     let host, port = split(config::v.addr);
-    var found: sys::Addr[..16] = [];
+    var found: sys::Addr[>..] = [];
     var any = sys::Addr { .. };
     if port < 0 { refuse_address("want host:port"); }
     if host.len > 0 {
@@ -221,6 +221,7 @@ thread_fn recheck() {
         changed = known && !shared::is_marked(h, value);
         h.warned_at = if changed { 0 } else { clock_ns() };
     };
+    if value.len > 0 { sys::wipe(value[0], 4096); }
     if changed { shared::tell_resumed(); } else { shared::tell_rejected(); }
 }
 

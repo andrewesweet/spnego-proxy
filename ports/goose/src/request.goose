@@ -86,6 +86,13 @@ fn log_request() {
     log::end();
 }
 
+fn log_bypass(pattern: const u8[:]) {
+    log_client("DEBUG", "noproxy bypass");
+    log::text("host", conn::cur.host);
+    log::text("pattern", pattern);
+    log::end();
+}
+
 // Reads the request in text. For Refuse the cause is given too, for Reply the
 // answer is in out, and else the head for the server is in the connection.
 fn read() -> Next, answer::Cause {
@@ -126,22 +133,39 @@ fn read() -> Next, answer::Cause {
         log::end();
         return Next.Refuse, answer::Cause.PortDenied;
     }
-    var hops = -1;
+    var hops: u8[>..] = [];
     let limited = r.method == http::Method.Options || r.method == http::Method.Trace;
     let at = if limited { http::first_named(text, "max-forwards") } else { -1 };
     if at >= 0 {
-        let left, ok = parse_int(http::of(text, http::fields[at].value));
-        if ok && left <= 0 {
+        let value = http::of(text, http::fields[at].value);
+        let signed = value.len > 0 && (value[0] == '-' || value[0] == '+');
+        let digits = if signed { value[1..] } else { value };
+        let number = http::is_digits(digits);
+        if number && (value[0] == '-' || all(digits) { it == '0' }) {
             conn::cur.close = true;
             if r.method == http::Method.Trace { reflect(r); } else { options(); }
             return Next.Reply, answer::Cause.None;
         }
-        if ok { hops = left - 1; }
+        if number { hops = one_less(digits); }
     }
-    conn::cur.direct = rules::bypassed(conn::cur.host);
+    let pattern = rules::bypass(conn::cur.host);
+    conn::cur.direct = pattern.len > 0;
+    if conn::cur.direct && log::verbose { log_bypass(pattern); }
     write(r, hops);
     blob::set(conn::cur.head, out);
     return if r.method == http::Method.Connect { Next.Connect } else { Next.Forward }, answer::Cause.None;
+}
+
+// A decimal number above zero, which may have more digits than an integer holds.
+fn one_less(digits: const u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    out.append(digits);
+    var k = out.len - 1;
+    while out[k] == '0' { out[k] = '9'; k -= 1; }
+    out[k] -= 1;
+    let zeros = find_index(out) { it != '0' };
+    let from = if zeros < 0 { out.len - 1 } else { zeros };
+    return str(out[from..]);
 }
 
 fn options() {
@@ -175,7 +199,7 @@ fn reflect(r: const http::Request&) {
 }
 
 // Writes the head for the server without a token and without the empty line.
-fn write(r: const http::Request&, hops: i64) {
+fn write(r: const http::Request&, hops: const u8[:]) {
     let authority = http::of(text, r.authority);
     let path = http::of(text, r.path);
     let connect = r.method == http::Method.Connect;
@@ -199,9 +223,9 @@ fn write(r: const http::Request&, hops: i64) {
     http::drop_hop(text);
     http::drop_named(text, "host");
     http::drop_named(text, "proxy-authorization");
-    if hops >= 0 {
+    if hops.len > 0 {
         http::drop_named(text, "max-forwards");
-        out.append(str("Max-Forwards: ", hops, "\r\n"));
+        field("Max-Forwards", hops);
     }
     via(r.minor);
     if !conn::cur.direct { forwarding(r, authority); }

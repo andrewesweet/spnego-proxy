@@ -22,11 +22,12 @@ let ALL = [Event.ClientTalks, Event.ServerTalks, Event.ClientEnds, Event.ServerE
            Event.ServerAborts, Event.TimePasses, Event.DrainOver];
 
 // One end of the tunnel outside of the proxy, and what it should have seen.
-struct Peer { fd: i32, sent: i64, wants: i64, ended: bool, gone: bool, gets_end: bool }
+struct Peer { fd: i32, sent: i64, wants: i64, bytes: u8[..64], ended: bool, gone: bool, gets_end: bool }
 
 var peers: Peer[2] = [Peer { .. }; 2];
 var over = false;
 var reason: u8[..16] = "";
+var said = 0;
 var frame = tunnel::run {};
 var alive = false;
 var shift = 0;          // how far the clock of the proxy is ahead
@@ -115,15 +116,20 @@ fn arrived(k: i64, what: u16) {
 
 // ---- the model
 
+var pipes = 0;          // that the tunnels may use
+
 fn finish(why: const u8[:]) { if !over { over = true; reason = why; } }
 
 fn talk(k: i64) {
     if peers[k].ended || peers[k].gone { return; }
-    let text = if k == 0 { "client" } else { "server says" };
+    // No two messages are the same.
+    said += 1;
+    let text = str(if k == 0 { "client " } else { "server says " }, said % 10);
     sys::send(peers[k].fd, text[0], text.len as u64, sys::MSG_NOSIGNAL);
     arrived(k, kdc::POLLIN);
     peers[k].sent += text.len;
     peers[1 - k].wants += text.len;
+    if peers[1 - k].bytes.len + text.len <= 64 { peers[1 - k].bytes.append(text); }
 }
 
 fn end_sending(k: i64) {
@@ -155,11 +161,7 @@ fn happen(e: Event) {
         TimePasses => { shift += T; finish("idle_timeout"); },
         DrainOver => {
             finish("shutdown");
-            tunnel::finish("shutdown");
-            tunnel::count_bytes();
-            conn::reset_client();
-            conn::reset_server();
-            tunnel::log_end();
+            events::end_now();
             alive = false;
         },
     }
@@ -169,18 +171,20 @@ fn happen(e: Event) {
 fn look(k: i64) {
     let p .= peers[k];
     if p.gone { return; }
-    var b: u8[256] = [0; 256];
+    var b:     u8[256] = [0; 256];
+    var bytes: u8[>..] = [];
     var got = 0;
     var end = false;
     var reset = false;
     loop {
         let n = sys::recv(p.fd, b[0], 256, 0);
-        if n > 0 { got += n; continue; }
+        if n > 0 { bytes.append(b[..n]); got += n; continue; }
         end = n == 0;
         reset = n < 0 && sys::errno() == sys::ECONNRESET;
         break;
     }
     if got != p.wants { abort(str("peer ", k, " got ", got, " of ", p.wants, " end ", end, " reset ", reset, " reason ", reason)); }
+    if bytes != p.bytes { abort(str("peer ", k, " got \"", bytes, "\" and not \"", p.bytes, "\"")); }
     if reason == "completed" || p.gets_end { assert(end || (reset && reason != "completed")); } else { assert(reset); }
     sys::close(p.fd);
 }
@@ -194,7 +198,7 @@ fn judge() {
     look(0);
     look(1);
     for f in conn::cur.flows { assert(f.pipe < 0); }
-    assert(tunnel::free.len == conn::PIPES);
+    assert(tunnel::free.len == pipes);
 }
 
 // A client that takes nothing, while it goes on to talk.
@@ -241,11 +245,13 @@ fn main() {
     conn::memory = conn::new_memory(4, conn::PIPES);
     conn::get_header(conn::header, conn::memory, conn::header_size as u64);
     conn::header.epoll = sys::epoll_create1(0);
-    for p in conn::PIPES { tunnel::free.push(p); }
     var runs = 0;
     var total = 1;
     for k in LENGTH { total *= ALL.len; }
-    for code in total {
+    // Once with splice, and once without a pipe, where the tunnel copies.
+    for round in 2 * total {
+        if round == total { pipes = conn::PIPES; for p in pipes { tunnel::free.push(p); } }
+        let code = round % total;
         start();
         var c = code;
         for k in LENGTH {
