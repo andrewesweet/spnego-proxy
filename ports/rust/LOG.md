@@ -1516,7 +1516,7 @@ With little room one `splice` often brings less than 16 KiB. That ends splicing 
 copying in 19 of 150 runs of a test, and copied 700 KB of 1 MiB. The first form of this rule also took zero bytes, the end of the sender, for a
 small piece. `an_answer_that_ends_the_connection_ends_it` and conform (RULE-64) found it.
 
-The same bound holds for uploads to a slow server. Bodies that go on in chunks and tunnels do not have it, because they do not pass `splice_body`.
+Only downloads have the bound. Uploads had it too at first, until the review below. Bodies that go on in chunks and tunnels do not pass `splice_body`.
 
 **The limit.** A client with a buffer of the usual size that reads nothing at all still accepts 64 KiB, and at first it looks quick. Then the proxy
 may read more than 64 KiB within the millisecond that Linux looks at. On the loopback the receive buffer grew in 54 of 400 such runs, and took 3 to
@@ -1525,9 +1525,24 @@ may read more than 64 KiB within the millisecond that Linux looks at. On the loo
 Tried and dropped: a rule that waits for 192 KiB before the room grows, and then in two larger steps. The buffer grew in 188 of 300 such runs,
 because the longer start gives Linux more chances.
 
-Also tried and dropped: to hold the receive buffer with `SO_BUF_LOCK` while the room is at its least. That gave 19 MiB from 64 KiB on. But Linux goes on
-raising the mark that a read has to pass before the buffer grows. So after the hold the buffer never grew again, and a server far away would have
-stayed at 64 KiB for each round trip.
+Also tried and dropped: to hold the receive buffer with `SO_BUF_LOCK` while the room is at its least. That gave 19 MiB from 64 KiB on. An
+earlier form of this text said that the buffer never grows again after the hold. That was wrong: from a server 30 ms away it then grew to 6 MiB, as
+without the hold. The real cost is the start. The first body of 1 MiB on a connection took 392 to 452 ms in place of 242 to 272 ms.
+
+### What the review of round six found
+
+One reviewer that had not worked on the port read the whole difference to round five. Each finding was checked against the code and the contract.
+
+| Finding | Result |
+| --- | --- |
+| A bounded upload to a slow server that has already answered moves in large steps. Between two of them it looks stopped, and the proxy would cut it (HTTP-18) | right. An upload has no bound any more (`only_a_download_has_a_bound`) |
+| A tunnel inherits the bound of a download before it on the same connection | right. The proxy takes it off (the same test) |
+| The password file is checked twice before a login. If it vanishes in between, the breaker counts an attempt that sent nothing (BREAKER-8) | right, and older than this round. There is one check now (`an_admitted_attempt_is_not_refused_again`) |
+| `a_refresh_that_nobody_waits_for_is_not_started_twice` passes if a refused ticket starts no refresh at all | right. The test waits for the refresh first |
+| The test for a forced end proves neither that the records of the tunnels are written nor that tunnels at rest have one | right. `a_forced_end_leaves_a_record_of_every_tunnel` does both |
+| The test for the cooldown would miss a return to the time that the caller hands in | true, but no fault. The proxy never hands in a time that is still to come, so both give the same end |
+
+Each new test fails when its repair is taken out.
 
 ### Types in place of conventions
 
