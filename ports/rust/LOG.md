@@ -1476,6 +1476,9 @@ CPU for each body of 1 MiB on 16 connections that stay open, against the end of 
 and 1.001 [0.990, 1.006] for uploads. A program that forgets the room after each body needs 1.135 [1.107, 1.175] for downloads. So much does the
 first large body of a new connection cost, 18 µs.
 
+With little room one `splice` often brings less than 16 KiB. That ends splicing only when there is no bound. Otherwise the proxy went back to
+copying in 19 of 150 runs of a test, and copied 700 KB of 1 MiB.
+
 The same bound holds for uploads to a slow server. Bodies that go on in chunks and tunnels do not have it, because they do not pass `splice_body`.
 
 Tried and dropped: to hold the receive buffer with `SO_BUF_LOCK` while the room is at its least. That gave 19 MiB from 64 KiB on. But Linux goes on

@@ -38,6 +38,10 @@ impl<'a> Room<'a> {
         room
     }
 
+    pub(crate) fn is_open(&self) -> bool {
+        self.size == OPEN
+    }
+
     /// As much as may be read for it at once.
     pub(crate) fn size(&self) -> usize {
         self.size as usize

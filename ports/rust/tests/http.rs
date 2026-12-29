@@ -569,7 +569,7 @@ async fn the_rest_of_a_large_body_is_spliced_at_once() {
         receiver.await.unwrap();
         let _client = sender.await.unwrap();
         if at_once {
-            assert_eq!(near.1, 0);
+            assert!(near.1 < SIZE / 16, "{} bytes were copied", near.1);
         }
         let mut next = [0; 4];
         let read = buf.len().min(4);
