@@ -13,6 +13,7 @@ goose build --cc /usr/bin/clang-20 --stack-reserve 16M -o spnego-proxy src/main.
 ./test.sh format && ./test.sh lint && ./test.sh unit
 ```
 
+`./test.sh unit` runs in a network namespace of its own (`unshare`), because the loopback of a host may deliver late.
 `./test.sh live CASE...` checks the whole proxy, and `./test.sh faults` checks the checks. Both need a KDC
 (`krb5-kdc`, `krb5-admin-server`), `unshare`, `openssl` and `strace`.
 

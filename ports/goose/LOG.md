@@ -77,6 +77,9 @@ with that. The test expected that loopback delivers at once. It passed some 3,00
 The proxy was right: it had received nothing. The test now waits for the kernel, and passes with delays from 50 us
 to 1 ms. That the first failure had this cause is very likely, but its state was not logged.
 
+It still failed in 11 of 12 runs on a laptop with WSL, whose loopback delivers late, and in none of 72 runs in a private
+network. So `test.sh unit` and `test.sh faults` make a network namespace for each test.
+
 ## Checks of the whole proxy
 
 `tests/live.py` runs the real program in a namespace of its own, with a real KDC behind a relay that counts, holds and

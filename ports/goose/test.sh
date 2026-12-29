@@ -4,6 +4,7 @@
 #   test.sh live CASE...    checks of the whole proxy, listed in tests/live.py
 #   test.sh faults [FAULT...]  plants a fault for each check, which must then fail
 # live and faults need a KDC (krb5-kdc, krb5-admin-server), unshare, openssl and strace.
+# unit needs unshare: the loopback of a host may deliver late, as that of WSL does.
 set -euo pipefail
 cd "$(dirname "$0")"
 goose=${GOOSE:-$HOME/.local/share/goose-toolchain/939062aa/bin/goose}
@@ -34,7 +35,7 @@ all() { # waits for the processes given and fails if one of them did
 run() { # NAME [PLANTS]
 	local out=$1${2:+-$2}
 	build "$out" "$1" "$(sed -n 's/^\/\/ plant: //p' "tests/$1.goose") ${2:-}" --debug
-	timeout 120 "$work/$out" 2>"$work/$out.err" || { tail -5 "$work/$out.err" >&2; echo "FAIL: $out" >&2; return 1; }
+	timeout 120 unshare -rn sh -c 'ip link set lo up && exec "$0"' "$work/$out" 2>"$work/$out.err" || { tail -5 "$work/$out.err" >&2; echo "FAIL: $out" >&2; return 1; }
 }
 
 lint() {
@@ -164,5 +165,5 @@ lint) lint ;;
 unit) shift; unit "$@" ;;
 live) shift; live "$@" ;;
 faults) shift; faults "$@" ;;
-*) sed -n '2,6s/^# \?//p' "$0" >&2; exit 2 ;;
+*) sed -n '2,7s/^# \?//p' "$0" >&2; exit 2 ;;
 esac
