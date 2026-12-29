@@ -175,7 +175,7 @@ fn a_rejected_password_is_not_sent_again_until_the_password_file_changes() {
     assert_eq!(logins.load(Ordering::SeqCst), 2);
 }
 
-/// FEAT-AUTH-4: the limit is on the file as it is, before its line end is removed.
+/// FEAT-AUTH-4.
 #[test]
 fn a_password_file_over_the_limit_is_refused() {
     let file = TempPassword::new(&"x".repeat(4096));
@@ -389,7 +389,6 @@ fn a_delayed_failure_is_shared_by_every_waiting_caller() {
 
 #[test]
 fn opening_and_reopening_log_the_cause_before_mapping_the_error() {
-    // Capture the real JSON logger in isolation from other tests' stderr.
     if std::env::var_os("PROXY_TEST_BREAKER_LOG").is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -815,8 +814,6 @@ fn a_busy_queue_does_not_put_off_a_check_that_is_due() {
     );
 }
 
-/// Whoever corrects the file may put the old password back a moment later. The one that was
-/// checked is the one to use.
 #[test]
 fn the_password_that_was_checked_is_the_one_that_is_sent() {
     struct Recorder(Arc<Mutex<Vec<Vec<u8>>>>);
@@ -856,7 +853,6 @@ fn the_password_that_was_checked_is_the_one_that_is_sent() {
                 fs::rename(&next, path).unwrap();
             }
         });
-        // On a busy machine the other thread may take a while to start.
         let end = Instant::now() + Duration::from_secs(10);
         let mut count = 0;
         while count < 20_000 || (sent.lock().unwrap().len() < 2 && Instant::now() < end) {
@@ -933,7 +929,7 @@ fn a_ticket_stays_lent_while_the_breaker_is_open() {
     );
 }
 
-/// BREAKER-7 distinguishes a ticket that has worked from a newly granted TGT.
+/// BREAKER-7.
 #[test]
 fn only_a_proven_tgt_can_trigger_an_immediate_replacement() {
     struct Kdc(Arc<AtomicUsize>);

@@ -1,5 +1,3 @@
-//! One exchange, against a server whose timing the test decides.
-
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker, ready};
@@ -19,7 +17,6 @@ use tokio::io::{
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-/// Takes `room` bytes, refuses the rest, and only then answers.
 struct Refusing {
     room: usize,
     refused: bool,
@@ -73,8 +70,6 @@ impl AsyncWrite for Refusing {
     }
 }
 
-/// The rest of a refused body is still on its way from the client. If the connection were kept,
-/// it would be read as the next request.
 #[tokio::test]
 async fn a_refused_upload_ends_the_connection_even_if_the_answer_would_keep_it() {
     let (mut client, mut near) = duplex(1 << 16);
@@ -114,7 +109,6 @@ async fn a_refused_upload_ends_the_connection_even_if_the_answer_would_keep_it()
 
 const LIMIT: Duration = Duration::from_secs(1);
 
-/// Runs a POST with a body of `length` bytes between two in-memory connections.
 async fn post(
     length: u64,
     expects_continue: bool,
@@ -157,7 +151,6 @@ async fn hints_do_not_stand_in_for_the_continue_a_client_waits_for() {
     );
 }
 
-/// There is no body to wait for, so the connections are as good as after any other request.
 #[tokio::test(start_paused = true)]
 async fn an_empty_body_is_not_waited_for() {
     let ((_client, near), (mut far, server)) = (duplex(4096), duplex(4096));
@@ -188,7 +181,6 @@ async fn a_client_that_breaks_off_its_upload_still_gets_the_whole_answer() {
     assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
 }
 
-/// The server may wait for the end of the request with any answer, not only with an error.
 #[tokio::test(start_paused = true)]
 async fn a_server_that_has_answered_learns_that_the_client_broke_off() {
     let ((mut client, near), (mut far, server)) = (duplex(4096), duplex(4096));
@@ -205,7 +197,6 @@ async fn a_server_that_has_answered_learns_that_the_client_broke_off() {
         client.read_to_string(&mut rest).await.unwrap();
         assert!(rest.ends_with("done"), "{rest}");
     };
-    // The connections close when the exchange is over, as in a session.
     let post = async { post(4, false, near, server).await };
     let (result, ()) = tokio::join!(post, peers);
     assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
@@ -214,8 +205,6 @@ async fn a_server_that_has_answered_learns_that_the_client_broke_off() {
 #[tokio::test(start_paused = true)]
 async fn a_full_output_buffer_commits_the_head_before_a_bad_chunk_end() {
     let ((mut client, near), (mut far, server)) = (duplex(64 * 1024), duplex(64 * 1024));
-    // The first data byte forces out the oversized head, even though
-    // the invalid chunk terminator is already in the same input buffer.
     let reply = format!(
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Pad: {}\r\n\r\n1\r\na!",
         "x".repeat(20 * 1024)
@@ -240,7 +229,6 @@ async fn an_early_answer_that_stalls_is_given_up_on() {
     assert!(matches!(result, Err(Failure::CutShort(_))), "{result:?}");
 }
 
-/// Some servers begin their answer and go on reading, as an echo does.
 #[tokio::test(start_paused = true)]
 async fn an_upload_goes_on_under_an_early_answer_for_longer_than_the_limit() {
     let ((mut client, near), (mut far, server)) = (duplex(4096), duplex(4096));
@@ -266,7 +254,7 @@ async fn an_upload_goes_on_under_an_early_answer_for_longer_than_the_limit() {
 
 const REQUEST: usize = b"POST http://a.test/ HTTP/1.1\r\n\r\n".len();
 
-/// HTTP-18. The answer is complete long before the upload, and the server still reads.
+/// HTTP-18.
 #[tokio::test(start_paused = true)]
 async fn an_upload_outlives_a_complete_answer_that_is_no_error() {
     for answer in [
@@ -277,7 +265,6 @@ async fn an_upload_outlives_a_complete_answer_that_is_no_error() {
         let ((mut client, near), (mut far, server)) = (duplex(4096), duplex(4096));
         let peers = async {
             far.write_all(answer.as_bytes()).await.unwrap();
-            // A client may pause for longer than the server may.
             for _ in 0..3 {
                 sleep(LIMIT * 5).await;
                 client.write_all(b"xx").await.unwrap();
@@ -296,7 +283,6 @@ async fn an_upload_outlives_a_complete_answer_that_is_no_error() {
     }
 }
 
-/// The end of the sending is the only sign that this answer is complete.
 #[tokio::test(start_paused = true)]
 async fn a_client_can_wait_for_the_end_of_an_early_answer_before_it_goes_on() {
     let ((mut client, near), (mut far, server)) = (duplex(4096), duplex(4096));
@@ -316,11 +302,9 @@ async fn a_client_can_wait_for_the_end_of_an_early_answer_before_it_goes_on() {
     assert!(matches!(result, Ok(Done::Closing)), "{result:?}");
 }
 
-/// Nobody waits for ever for a server that took its answer for the end.
 #[tokio::test(start_paused = true)]
 async fn an_upload_ends_with_a_server_that_has_answered_and_stopped() {
     const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-    // It reads no more, with bytes on their way to it.
     let ((mut client, near), (mut far, server)) = (duplex(4096), duplex(64));
     far.write_all(ANSWER).await.unwrap();
     client.write_all(&[b'x'; 1000]).await.unwrap();
@@ -329,7 +313,6 @@ async fn an_upload_ends_with_a_server_that_has_answered_and_stopped() {
     assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
     assert_eq!(start.elapsed().as_secs(), LIMIT.as_secs());
 
-    // It closed its side, which may be only its sending. The client leaves after a long time.
     let ((client, near), (mut far, server)) = (duplex(4096), duplex(4096));
     far.write_all(ANSWER).await.unwrap();
     far.shutdown().await.unwrap();
@@ -343,7 +326,6 @@ async fn an_upload_ends_with_a_server_that_has_answered_and_stopped() {
     assert_eq!(start.elapsed().as_secs(), 100);
 }
 
-/// It takes a little at a time, always within the limit, and the whole takes far longer.
 #[tokio::test(start_paused = true)]
 async fn an_upload_after_an_answer_goes_on_for_a_slow_server() {
     let ((mut client, near), (mut far, server)) = (duplex(8192), duplex(64));
@@ -365,7 +347,6 @@ async fn an_upload_after_an_answer_goes_on_for_a_slow_server() {
     assert!(matches!(result, Ok(Done::Closing)), "{result:?}");
 }
 
-/// The limit starts only once the server has the whole request, however long it took over that.
 #[tokio::test(start_paused = true)]
 async fn a_server_that_takes_the_request_slowly_has_the_whole_limit_for_its_answer() {
     let ((mut client, near), (mut far, server)) = (duplex(8192), duplex(64));
@@ -376,7 +357,6 @@ async fn a_server_that_takes_the_request_slowly_has_the_whole_limit_for_its_answ
             sleep(LIMIT * 5 / 10).await;
             left -= far.read(&mut [0; 64]).await.unwrap();
         }
-        // The last piece was sent when it had left the proxy, not when it was read.
         sleep(LIMIT * 4 / 10).await;
         far.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
             .await
@@ -386,7 +366,6 @@ async fn a_server_that_takes_the_request_slowly_has_the_whole_limit_for_its_answ
     assert!(matches!(result, Ok(Done::Reusable)), "{result:?}");
 }
 
-/// Always ready, so that only tokio's budget for a task interrupts it. Reads give `answer` first.
 struct Busy {
     answer: &'static [u8],
     taken: usize,
@@ -461,7 +440,6 @@ async fn a_fast_upload_does_not_hide_the_error_that_ends_it() {
     assert!(server.taken < 8 << 20, "{} bytes", server.taken);
 }
 
-/// The server gets nothing after its error, although it would take more.
 #[tokio::test(start_paused = true)]
 async fn an_error_ends_the_upload_before_its_own_body_is_complete() {
     let ((mut client, near), (mut far, server)) = (duplex(4096), duplex(4096));
@@ -486,7 +464,6 @@ async fn an_error_ends_the_upload_before_its_own_body_is_complete() {
     assert!(matches!(result, Ok(Done::Unread)), "{result:?}");
 }
 
-/// Runs a GET towards a server that takes `room` bytes of it at a time.
 async fn get(room: usize, answer: &'static [u8]) -> (Result<Done, Failure>, String, String) {
     let ((mut client, mut near), (mut far, mut server)) = (duplex(4096), duplex(room));
     let terms = Terms {
@@ -533,7 +510,6 @@ async fn a_request_without_a_body_goes_out_at_once_or_in_parts() {
         assert_eq!(seen, "GET http://a.test/ HTTP/1.1\r\n\r\n");
         assert!(relayed.ends_with("\r\n\r\nhi"), "{room}: {relayed}");
 
-        // The client is told of these, and can go on.
         let (result, ..) = get(room, b"").await;
         let late = matches!(
             result,
@@ -547,7 +523,6 @@ async fn a_request_without_a_body_goes_out_at_once_or_in_parts() {
         );
         assert!(bad, "{room}: {result:?}");
 
-        // The answer has begun, so nothing else can be said.
         let (result, ..) = get(room, b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhi").await;
         assert!(
             matches!(result, Err(Failure::CutShort(_))),

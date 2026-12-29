@@ -1,6 +1,3 @@
-//! The channels and threads the authentication queue is built on. A model checker's versions take
-//! their place in the tests that explore schedules.
-
 #[cfg(feature = "loom")]
 pub use loom::thread;
 #[cfg(all(feature = "shuttle", not(feature = "loom")))]
@@ -8,8 +5,7 @@ pub use shuttle::{sync::mpsc, thread};
 #[cfg(not(any(feature = "loom", feature = "shuttle")))]
 pub use std::{sync::mpsc, thread};
 
-/// The part of `std::sync::mpsc` that the queue uses. loom has its own, but that one does not
-/// model a channel whose senders are gone, and the queue depends on it.
+/// loom's channel does not model senders that are gone, which the queue depends on.
 #[cfg(feature = "loom")]
 pub mod mpsc {
     use std::collections::VecDeque;

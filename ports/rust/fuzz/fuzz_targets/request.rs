@@ -1,4 +1,3 @@
-//! A request that was accepted must look the same to the next parser after it is written out.
 #![no_main]
 
 use bytes::Bytes;
@@ -11,16 +10,13 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let raw = Bytes::copy_from_slice(&data[..end]);
-    // The quick way is only quicker.
     let careful = parse_outlined_request(&raw, None);
     assert_eq!(format!("{:?}", parse_request(&raw)), format!("{careful:?}"));
     let Ok(head) = parse_request(&raw) else {
         return;
     };
-    // No CR, LF or NUL may survive anywhere that is copied to the next server.
     let clean = |bytes: &[u8]| !bytes.iter().any(|b| b"\r\n\0".contains(b));
     assert!(clean(&head.method) && clean(head.authority.as_str().as_bytes()));
-    // Path and query are what follows the authority, octet for octet.
     let sent = raw.splitn(3, |&b| b == b' ').nth(1).expect("a target");
     assert!(sent.iter().all(|&b| b > b' ' && b != 0x7F));
     if let Target::Resource { path, .. } = &head.target {
@@ -44,7 +40,6 @@ fuzz_target!(|data: &[u8]| {
     let Ok(framing) = request_framing(&head) else {
         return;
     };
-    // Smuggling needs a message that can be read in two ways.
     let lengths = head.fields.get_all("Content-Length").count();
     let codings = head.fields.get_all("Transfer-Encoding").count();
     match framing {

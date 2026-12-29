@@ -1,5 +1,3 @@
-//! Outgoing connections: plain or TLS to the upstream proxy, and plain to a direct target.
-
 use std::fs;
 use std::future::poll_fn;
 use std::io;
@@ -31,8 +29,6 @@ use tokio::time::Instant;
 
 type Tcp = Tracked<TcpStream>;
 
-/// A connection to the next server. The tracking sits below TLS, so that bytes on the wire count
-/// as activity even in the middle of a record.
 pub enum Stream {
     Plain(Tcp),
     Tls(Box<TlsStream<Tcp>>),
@@ -94,7 +90,6 @@ impl Socket for Stream {
 }
 
 impl Halves for Stream {
-    /// Only a tunnel needs to know when bytes move.
     fn halves(&mut self) -> (Reader<'_, Self>, Writer<'_, Self>) {
         match self {
             Stream::Plain(stream) => halves::socket(stream.untracked()),
@@ -103,23 +98,32 @@ impl Halves for Stream {
     }
 }
 
-/// A connection with the bytes read ahead from it.
 pub struct Conn {
     pub stream: Stream,
     pub buf: BytesMut,
 }
 
 impl Conn {
-    /// Keeps the connection only if it can take another request: still open, and nothing received
-    /// since the last response. Stray bytes would be taken for the answer to the next request.
+    /// Keeps the connection only if it is open and no stray bytes arrived since the last response;
+    /// they would be taken for the answer to the next request.
     pub fn if_quiet(mut self) -> Option<Self> {
+        self.is_quiet().then_some(self)
+    }
+
+    pub fn is_quiet(&mut self) -> bool {
         let mut byte = [0];
         let mut read = ReadBuf::new(&mut byte);
         let mut cx = Context::from_waker(Waker::noop());
         let probe = poll_fn(|cx| Pin::new(&mut self.stream).poll_read(cx, &mut read));
         // A task that has used up its budget would be told that nothing is there.
-        let quiet = self.buf.is_empty() && pin!(unconstrained(probe)).poll(&mut cx).is_pending();
-        quiet.then_some(self)
+        self.buf.is_empty() && pin!(unconstrained(probe)).poll(&mut cx).is_pending()
+    }
+
+    pub(crate) fn count(&mut self) {
+        match &mut self.stream {
+            Stream::Plain(tcp) => tcp.count(true),
+            Stream::Tls(tls) => tls.get_mut().0.count(false),
+        }
     }
 
     pub fn activity(&self) -> Arc<Activity> {
@@ -131,7 +135,6 @@ impl Conn {
     }
 }
 
-/// Connects within the dial timeout.
 #[derive(Clone, Copy, Debug)]
 pub struct Dialer {
     pub timeout: Option<Duration>,
@@ -141,7 +144,6 @@ pub struct Dialer {
 type DialError = (ProxyError, io::Error);
 
 impl Dialer {
-    /// When an attempt that begins now has to be over: after its own time, and never past `end`.
     fn deadline(&self, end: Option<Instant>) -> Option<Instant> {
         let own = self.timeout.map(|limit| Instant::now() + limit);
         own.into_iter().chain(end).min()
@@ -190,7 +192,7 @@ impl Dialer {
             }
             connect(deadline, &addresses, speaker).await?
         };
-        self.tune(&stream);
+        tune(&SockRef::from(&stream), self.keepalive);
         let activity = Arc::new(Activity::new());
         let stream = match tls {
             None => Stream::Plain(Tracked::new(stream, Side::Server, activity)),
@@ -215,16 +217,15 @@ impl Dialer {
             buf: BytesMut::new(),
         })
     }
+}
 
-    /// Sets the options every socket of the proxy has. A socket that refuses them still works.
-    pub fn tune(&self, stream: &TcpStream) {
-        let _ = stream.set_nodelay(true);
-        if let Some(period) = self.keepalive {
-            // The kernel counts in whole seconds and refuses zero.
-            let period = period.max(Duration::from_secs(1));
-            let probes = TcpKeepalive::new().with_time(period).with_interval(period);
-            let _ = SockRef::from(stream).set_tcp_keepalive(&probes);
-        }
+pub fn tune(socket: &SockRef<'_>, keepalive: Option<Duration>) {
+    let _ = socket.set_tcp_nodelay(true);
+    if let Some(period) = keepalive {
+        // The kernel counts in whole seconds and refuses zero.
+        let period = period.max(Duration::from_secs(1));
+        let probes = TcpKeepalive::new().with_time(period).with_interval(period);
+        let _ = socket.set_tcp_keepalive(&probes);
     }
 }
 
@@ -240,8 +241,7 @@ async fn within<T>(
     }
 }
 
-/// The result of `work`, if it is there before `at`. tokio's `timeout_at` asks the work first, so
-/// a task that gets its turn late would take a result that came after the limit.
+/// tokio's `timeout_at` asks the work first, so a late task would take a result from after the limit.
 pub(crate) async fn by<T>(at: Instant, work: impl Future<Output = T>) -> Option<T> {
     if at <= Instant::now() {
         return None;
@@ -250,7 +250,7 @@ pub(crate) async fn by<T>(at: Instant, work: impl Future<Output = T>) -> Option<
     (Instant::now() < at).then_some(result)
 }
 
-/// DNS and TLS use the same deadline. A KDC gives us its share of L instead.
+/// DNS and TLS share this deadline. The KDC has its own share of L.
 pub(crate) async fn connect_tcp(
     deadline: Option<Instant>,
     addresses: &[SocketAddr],
@@ -259,12 +259,9 @@ pub(crate) async fn connect_tcp(
     try_addresses(deadline, addresses, |address| open(address, speaker)).await
 }
 
-/// Who sends the first byte on a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Speaker {
-    /// This proxy, as soon as there is a connection.
     Proxy,
-    /// Perhaps the other side, as in a tunnel to a mail server.
     Unknown,
 }
 
@@ -279,17 +276,15 @@ fn socket(address: SocketAddr, speaker: Speaker) -> io::Result<TcpSocket> {
         TcpSocket::new_v6()?
     };
     if speaker == Speaker::Proxy {
-        // The first data completes the handshake, without an ACK of its own before it. That saves a
-        // segment. Linux can also reset a connection if both arrive together on two processors.
-        // A server that speaks first would have to wait for its ACK, up to 200 ms.
+        // Quickack off lets the first data complete the handshake without a separate ACK, saving a segment.
+        // A server that speaks first would wait up to 200 ms, and Linux can reset when both arrive at once.
         let _ = SockRef::from(&socket).set_tcp_quickack(false);
     }
     Ok(socket)
 }
 
-/// Give the first address a head start, then try the other family if present.
-/// Keep at most two sockets pending. Only retry immediately if none remain.
-/// No application bytes go to a socket until it wins.
+/// Give the first address a head start, then try the other family. Keep at most two sockets pending
+/// and retry immediately only when none remain. No application bytes go to a socket until it wins.
 async fn try_addresses<T, F: Future<Output = io::Result<T>>>(
     deadline: Option<Instant>,
     addresses: &[SocketAddr],
@@ -312,12 +307,10 @@ async fn try_addresses<T, F: Future<Output = io::Result<T>>>(
         let mut earliest = Instant::now();
         loop {
             let now = Instant::now();
-            // The stagger timer and the outer timeout can wake together.
             if deadline.is_some_and(|at| now >= at) {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            // RFC 8305 §5. A refusal can shorten the head start, but while
-            // another socket is pending the last launch still sets the floor.
+            // RFC 8305 §5: a refusal can shorten the head start, but a pending socket keeps the last floor.
             let mut next_at = earliest;
             if (pending.is_empty() || now >= earliest)
                 && let Some(address) = remaining.next()
@@ -378,7 +371,6 @@ async fn connect(
         })
 }
 
-/// The upstream proxy: its address, and how to speak TLS to it.
 pub struct Upstream {
     pub address: Arc<str>,
     pub tls: Option<Tls>,
@@ -390,13 +382,11 @@ pub struct Tls {
 }
 
 impl Tls {
-    /// `ca_file` replaces the system's roots. `insecure` accepts any certificate.
     pub fn new(address: &str, ca_file: &str, insecure: bool) -> Result<Self, String> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .map_err(|e| e.to_string())?;
-        // A bad CA file is an error even when nothing will be verified with it.
         let roots = roots(ca_file)?;
         let config = if insecure {
             builder
@@ -433,7 +423,6 @@ fn roots(ca_file: &str) -> Result<RootCertStore, String> {
     Ok(roots)
 }
 
-/// Reads `ca_file` for its errors only, as the flag is checked even without TLS.
 pub fn check_ca_file(ca_file: &str) -> Result<(), String> {
     if ca_file.is_empty() {
         return Ok(());
@@ -441,7 +430,6 @@ pub fn check_ca_file(ca_file: &str) -> Result<(), String> {
     roots(ca_file).map(drop)
 }
 
-/// Skips the check of who the server is, but not that it holds the key of its certificate.
 #[derive(Debug)]
 struct AcceptAnyCertificate(Arc<CryptoProvider>);
 
@@ -582,7 +570,6 @@ mod tests {
             };
             let deadline = dialer.deadline(setup_limit.map(|limit| start + limit));
             assert_eq!(deadline, Some(start + second));
-            // The end of the setup stays where it is, however late the attempt begins.
             assert_eq!(dialer.deadline(Some(start)), Some(start));
             let result = try_addresses(deadline, &pair, |addr| async move {
                 if addr == pair[0] {

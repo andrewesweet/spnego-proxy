@@ -1,9 +1,5 @@
-//! The errors this proxy answers with, and the one format they share.
-
 use crate::auth::AuthError;
 
-/// A response made by the proxy itself. Each one maps to a status, an RFC 9209 `Proxy-Status`
-/// error token, a message and a suggested action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxyError {
     ConnectionTimeout,
@@ -56,7 +52,6 @@ impl ProxyError {
         }
     }
 
-    /// The RFC 9209 error type.
     pub fn token(self) -> &'static str {
         match self {
             Self::ConnectionTimeout => "connection_timeout",
@@ -194,7 +189,6 @@ impl ProxyError {
         }
     }
 
-    /// The whole response. `with_body` is false for HEAD, whose answers never carry a body.
     pub fn response(self, with_body: bool) -> String {
         self.render(with_body, false, false)
     }
@@ -246,7 +240,7 @@ impl ProxyError {
     }
 }
 
-/// rustls wraps protocol failures in the underlying I/O error, also after the handshake.
+// rustls wraps protocol failures in the underlying I/O error, also after the handshake.
 pub fn tls_error(error: &std::io::Error) -> Option<ProxyError> {
     let cause = error.get_ref()?.downcast_ref::<rustls::Error>()?;
     Some(match cause {

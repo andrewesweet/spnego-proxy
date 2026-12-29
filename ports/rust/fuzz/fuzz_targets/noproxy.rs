@@ -1,5 +1,3 @@
-//! Bypassing the upstream by mistake skips authentication, so the match is checked against a
-//! second, simpler reading of the rules.
 #![no_main]
 
 use std::net::IpAddr;

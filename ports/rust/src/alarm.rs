@@ -1,5 +1,3 @@
-//! One timer for the limits of a connection, one after the other.
-
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll, Waker, ready};
@@ -8,17 +6,13 @@ use std::time::Duration;
 use tokio::task::coop::unconstrained;
 use tokio::time::{Instant, Sleep, sleep_until};
 
-/// To set a timer and to take it back costs more than most waits. This one stays set when a wait
-/// ends in time. If it rings before the limit of a later wait, it is set again.
 #[derive(Debug, Default)]
 pub struct Alarm {
     timer: Option<Pin<Box<Sleep>>>,
-    /// Who hears the timer. Without a new listener there is no need to ask it before it rings.
     listener: Option<Waker>,
 }
 
 impl Alarm {
-    /// Is ready once `deadline` has passed.
     pub fn poll_until(&mut self, cx: &mut Context<'_>, deadline: Instant) -> Poll<()> {
         let timer = self
             .timer
@@ -45,7 +39,6 @@ impl Alarm {
         }
     }
 
-    /// Runs `work` for at most `limit`. Returns `None` if it takes longer.
     pub async fn within<T>(&mut self, limit: Duration, work: impl Future<Output = T>) -> Option<T> {
         let mut work = pin!(work);
         let mut deadline = None;
@@ -84,7 +77,6 @@ mod tests {
         let quick = |time| tokio::time::sleep(Duration::from_secs(time));
         rings_after(&mut alarm, 30).await;
         rings_after(&mut alarm, 30).await;
-        // Later limits after waits that ended in time, and then an earlier one.
         for _ in 0..50 {
             assert!(
                 alarm

@@ -1,9 +1,6 @@
-//! Random bytes from the kernel.
-//!
-//! The generator of `aws-lc` measures timing noise for a tenth of a second before it gives its
-//! first byte. Only TLS pays for that, and only when it is used.
+//! Random bytes from the kernel. aws-lc's generator measures timing noise for a tenth of a
+//! second before its first byte, so only TLS pays for that.
 
-/// Fills `bytes`, of which there may be 256, from the kernel's generator.
 pub fn fill(bytes: &mut [u8]) {
     // Linux gives up to 256 bytes at once and without interruption, once the pool is ready.
     assert!(bytes.len() <= 256);
@@ -21,7 +18,6 @@ pub fn fill(bytes: &mut [u8]) {
     }
 }
 
-/// Eight random lower-case hexadecimal digits.
 pub fn hex() -> String {
     let mut bytes = [0; 4];
     fill(&mut bytes);

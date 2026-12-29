@@ -1,5 +1,3 @@
-//! What reaches the next server of the fields about the client.
-
 mod common;
 
 use std::collections::HashSet;
@@ -14,7 +12,6 @@ const ADDED: [&str; 4] = [
     "X-Forwarded-Host",
 ];
 
-/// Sends GET requests with `fields` on one connection and returns what the server got.
 async fn forwarded(
     (forwarded, x_forwarded_for): (bool, bool),
     direct: bool,
@@ -96,7 +93,7 @@ async fn forwarded_stays_in_order_and_the_scheme_and_host_are_replaced() {
     );
 }
 
-/// HTTP-12: the host is the authority of the request target, with an explicit port.
+/// HTTP-12.
 #[tokio::test]
 async fn forwarded_host_keeps_an_explicit_port_from_the_target() {
     let server = spawn_server(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()).await;

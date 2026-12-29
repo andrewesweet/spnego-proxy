@@ -1,5 +1,3 @@
-//! Structured logs: one JSON object per line on stderr, with `time`, `level`, `msg` and fields.
-
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -34,7 +32,6 @@ pub fn enabled(level: Level) -> bool {
     level != Level::Debug || DEBUG.load(Ordering::Relaxed)
 }
 
-/// One log line being built. Use the [`log!`](crate::log!) macro.
 pub struct Line(Vec<u8>);
 
 impl Line {
@@ -67,14 +64,11 @@ impl Line {
         self.0
     }
 
-    /// Writes the line with a single call, so lines from different threads never mix.
     pub fn emit(self) {
-        // There is nowhere to report a failure to log.
         let _ = std::io::stderr().lock().write_all(&self.finish());
     }
 }
 
-/// `log!(Warn, "message", "field" => value, ...)`. Fields are not evaluated when the level is off.
 #[macro_export]
 macro_rules! log {
     ($level:ident, $message:expr $(, $name:literal => $value:expr)* $(,)?) => {

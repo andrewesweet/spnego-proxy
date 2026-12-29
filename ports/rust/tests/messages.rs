@@ -1,5 +1,3 @@
-//! What the client and the server each get to see of a message, on both routes.
-
 mod common;
 
 use std::fmt::Write;
@@ -10,10 +8,8 @@ use spnego_proxy::error::ProxyError;
 use spnego_proxy::net::NoProxy;
 use tokio::time::sleep;
 
-/// A proxy with its one server, which is the upstream proxy or, on the direct route, the target.
 struct Route {
     server: RecordedServer,
-    /// The authority to ask for.
     host: String,
     proxy: RunningProxy,
 }
@@ -70,7 +66,6 @@ async fn a_request_without_one_valid_host_gets_400_and_goes_nowhere() {
         }
         assert_eq!(route.server.connection_count(), 0);
 
-        // HTTP/1.0 has no such rule, but then the target must name the server.
         for (target, status) in [(format!("http://{host}/"), 200), ("/".into(), 400)] {
             let mut client = Wire::connect(route.proxy.addr).await;
             let old = format!("GET {target} HTTP/1.0\r\n\r\n");
@@ -81,7 +76,7 @@ async fn a_request_without_one_valid_host_gets_400_and_goes_nowhere() {
     }
 }
 
-/// HTTP-1. The head budget includes every octet through the final CRLF.
+/// HTTP-1.
 #[tokio::test]
 async fn a_request_head_is_served_at_one_mebibyte_and_refused_above_the_tolerance() {
     const LIMIT: usize = 1024 * 1024;
@@ -137,7 +132,7 @@ async fn a_request_head_is_served_at_one_mebibyte_and_refused_above_the_toleranc
     drop(client);
 }
 
-/// HTTP-4 and HTTP-9. Bare LF is accepted on every response line and CRLF is sent to the client.
+/// HTTP-4 and HTTP-9.
 #[tokio::test]
 async fn responses_with_bare_lf_line_ends_are_relayed_with_crlf() {
     for direct in [false, true] {
@@ -303,7 +298,7 @@ async fn an_empty_path_becomes_what_the_next_server_can_read() {
     }
 }
 
-/// STD-E9. The next answer on the connection shows that no body was waited for or made up.
+/// STD-E9.
 #[tokio::test]
 async fn a_response_without_a_body_ends_at_its_head() {
     for direct in [false, true] {
@@ -370,7 +365,6 @@ async fn an_http_10_client_gets_a_chunked_body_decoded() {
     }
 }
 
-/// A bad chunk in the same read as the head can still be replaced by a 502.
 #[tokio::test]
 async fn malformed_chunks_before_the_first_final_write_get_a_protocol_error() {
     const CASES: &[(&str, &str)] = &[
@@ -452,7 +446,7 @@ async fn a_coding_that_cannot_be_decoded_is_refused_with_its_body() {
     assert_eq!(route.server.connection_count(), 0);
 }
 
-/// STD-E2 and STD-E6, where the direct route must be as strict as the other.
+/// STD-E2 and STD-E6.
 #[tokio::test]
 async fn a_malformed_response_becomes_a_502_on_both_routes() {
     for direct in [false, true] {
@@ -482,17 +476,16 @@ async fn a_malformed_response_becomes_a_502_on_both_routes() {
                 "{field:?}"
             );
             assert_eq!(answer.header("Injected"), None);
-            // HTTP-14: the request was consumed and no response bytes were sent before the error.
+            // HTTP-14.
             assert_eq!(answer.header("Connection"), None, "{field:?}");
         }
     }
 }
 
-/// HTTP-7. Direct failures name the target; the upstream route keeps its words.
+/// HTTP-7.
 #[tokio::test]
 async fn direct_errors_name_the_target_and_upstream_errors_keep_their_wording() {
-    // A host can silently drop a connection to an unused port. Exercise the
-    // refusal itself here, then drive a real target through both paths below.
+    // A host may silently drop a connection to an unused port, so test the refusal locally.
     let direct = ProxyError::ConnectionRefused.render(true, true, true);
     assert!(direct.starts_with("HTTP/1.1 502 "));
     assert!(direct.contains("Proxy-Status: spnego-proxy; error=connection_refused\r\n"));
@@ -548,7 +541,7 @@ async fn direct_errors_name_the_target_and_upstream_errors_keep_their_wording() 
     );
 }
 
-/// HTTP-13. A terminal TRACE echoes the received head without fields likely to carry secrets.
+/// HTTP-13.
 #[tokio::test]
 async fn a_terminal_trace_reflects_the_head_without_sensitive_fields() {
     let route = route(false, ok).await;
@@ -603,7 +596,7 @@ async fn a_terminal_trace_reflects_the_head_without_sensitive_fields() {
     assert_eq!(route.server.connection_count(), 0);
 }
 
-/// FEAT-KEEPALIVE-4, HTTP-5, with the times of the rule.
+/// FEAT-KEEPALIVE-4, HTTP-5.
 #[tokio::test]
 async fn each_request_has_a_read_timeout_of_its_own() {
     let server = spawn_server(ok).await;
@@ -657,7 +650,6 @@ async fn each_request_has_a_read_timeout_of_its_own() {
         );
         let (rest, error) = client.read_to_eof().await;
         assert!(rest.is_empty() && error.is_none(), "{error:?}");
-        // A second full limit, from the first byte, would end after 800 ms.
         let waited = answered.elapsed();
         assert!(waited < Duration::from_millis(750), "{waited:?}");
     };
@@ -710,7 +702,6 @@ async fn a_response_without_a_date_gets_one_and_an_interim_one_too() {
     }
 }
 
-/// Checks that `date` is an IMF-fixdate of the last few seconds.
 fn assert_is_now(date: &str) {
     let time = jiff::fmt::strtime::parse("%a, %d %b %Y %H:%M:%S GMT", date)
         .and_then(|time| time.to_datetime())
@@ -721,8 +712,7 @@ fn assert_is_now(date: &str) {
     assert_eq!(date.len(), "Tue, 15 Nov 1994 08:12:31 GMT".len());
 }
 
-/// STD-F2, STD-I5 and HTTP-14: what a server may not do gets a local error, and only a CONNECT
-/// refusal closes the client connection.
+/// STD-F2, STD-I5 and HTTP-14.
 #[tokio::test]
 async fn a_server_that_breaks_the_rules_gets_a_local_error() {
     for direct in [false, true] {
@@ -743,7 +733,7 @@ async fn a_server_that_breaks_the_rules_gets_a_local_error() {
             ),
         ] {
             if direct && method == "CONNECT" {
-                continue; // The proxy answers this itself.
+                continue;
             }
             let route = route(direct, move |_| answer.into()).await;
             let host = &route.host;
@@ -764,7 +754,7 @@ async fn a_server_that_breaks_the_rules_gets_a_local_error() {
                 head.header("Proxy-Status"),
                 Some("spnego-proxy; error=http_protocol_error")
             );
-            // FEAT-ERRORS-1: HEAD learns the length of the body and does not get it.
+            // FEAT-ERRORS-1.
             let length: usize = head.header("Content-Length").unwrap().parse().unwrap();
             if method == "CONNECT" {
                 assert_eq!(
@@ -787,7 +777,6 @@ async fn a_server_that_breaks_the_rules_gets_a_local_error() {
     }
 }
 
-/// STD-I5 where no body follows, so that the response itself can be passed on.
 #[tokio::test]
 async fn a_transfer_encoding_in_http_10_ends_the_server_connection_even_without_a_body() {
     for (method, status) in [("HEAD", "200 OK"), ("GET", "204 No"), ("GET", "304 No")] {
@@ -827,7 +816,7 @@ async fn an_empty_line_before_a_request_is_ignored() {
     }
 }
 
-/// FEAT-ERRORS-1: no body for HEAD, also when the request is refused.
+/// FEAT-ERRORS-1.
 #[tokio::test]
 async fn a_refused_head_request_gets_no_body() {
     let route = route(false, ok).await;
@@ -877,7 +866,7 @@ async fn every_start_line_sent_on_has_the_version_of_this_proxy() {
     }
 }
 
-/// HTTP-9. Each direction records the version received in that direction.
+/// HTTP-9.
 #[tokio::test]
 async fn via_records_the_version_received_in_each_direction() {
     for direct in [false, true] {
@@ -912,7 +901,6 @@ async fn via_records_the_version_received_in_each_direction() {
     }
 }
 
-/// HTTP-15. The server gets the request as if the user information had been absent.
 #[tokio::test]
 async fn user_information_in_the_target_goes_nowhere() {
     for direct in [false, true] {
@@ -947,7 +935,7 @@ async fn user_information_in_the_target_goes_nowhere() {
     }
 }
 
-/// HTTP-19. The octets arrive as sent, whether or not they are text. A terminal TRACE echoes them.
+/// HTTP-19.
 #[tokio::test]
 async fn path_and_query_arrive_octet_for_octet() {
     let printable = b"/a%?%zz\"<>[\\]^`{|}&/../x//y%2f%2F?".to_vec();
@@ -990,7 +978,7 @@ async fn path_and_query_arrive_octet_for_octet() {
     }
 }
 
-/// HTTP-17 with HTTP-14: an endless response line costs the server connection only.
+/// HTTP-17, HTTP-14.
 #[tokio::test]
 async fn a_response_head_over_the_limit_gets_502() {
     for direct in [false, true] {

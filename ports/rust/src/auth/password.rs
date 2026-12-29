@@ -1,8 +1,3 @@
-//! Password logins, and the rule that keeps a wrong password from locking the account.
-//!
-//! Once the KDC has rejected a password, that password is not sent again. The file is read again
-//! at every refused request and every five minutes, and logins resume when its content differs.
-
 use std::fs::File;
 use std::io::{IsTerminal, Read};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -20,8 +15,8 @@ use super::{AuthError, Lent, TokenSource};
 use crate::log;
 
 const ATTEMPT: Duration = Duration::from_secs(30);
-// Leave time for a TGS exchange with a usable TGT. A local check for
-// an already open breaker must also answer promptly (BREAKER-1 and 4).
+// Leave time for a TGS exchange; an open breaker must answer promptly
+// (BREAKER-1 and 4).
 const FILE_WAIT: Duration = Duration::from_millis(500);
 const RECHECK: Duration = Duration::from_mins(5);
 /// The largest password file, line end included.
@@ -29,17 +24,14 @@ const MAX_PASSWORD: usize = 4096;
 
 pub type Password = Zeroizing<Vec<u8>>;
 
-/// Where the password comes from.
 pub enum Secret {
     File(PathBuf),
     /// A pipe supplied at start-up cannot be rewound for the proof.
     Pipe(Password),
-    /// Typed at a terminal when the proxy started. It cannot change.
     Typed(Password),
 }
 
 impl Secret {
-    /// Checks at start-up that there is a usable password.
     pub fn open(path: &str) -> Result<Self, String> {
         if !path.is_empty() {
             let path = PathBuf::from(path);
@@ -88,14 +80,13 @@ fn read_file(path: &Path, deadline: Option<Instant>) -> Result<(Password, bool),
             path.display()
         ));
     }
-    // Room for the largest password, so that no smaller copy is left behind by growing.
+    // Room for the largest password so the buffer never grows and leaves a copy.
     let mut password = Zeroizing::new(Vec::with_capacity(2 * MAX_PASSWORD));
     let pipe = info.file_type().is_fifo();
     let mut input = file.take(MAX_PASSWORD as u64 + 1);
     loop {
         match input.read_to_end(&mut password) {
-            // No writer yet, or a writer that has not finished. Never
-            // accept a partial password when the pipe would block.
+            // Wait for the FIFO; never accept a partial password.
             Ok(0) if pipe && password.is_empty() && deadline.is_some() => {}
             Err(e) if pipe && e.kind() == std::io::ErrorKind::WouldBlock => {}
             Ok(_) => break,
@@ -119,8 +110,8 @@ fn read_file(path: &Path, deadline: Option<Instant>) -> Result<(Password, bool),
     Ok((password, pipe))
 }
 
-/// An open or read can sleep in the kernel indefinitely. Only this detached
-/// thread touches the file after start-up. It owns no tickets or login state.
+/// File opens and reads can block in the kernel indefinitely. Only this detached
+/// thread touches the file after start-up; it owns no tickets or login state.
 struct FileReader {
     request: mpsc::Sender<Instant>,
     reply: mpsc::Receiver<Option<Password>>,
@@ -138,7 +129,6 @@ impl FileReader {
                     let value = read_file(&path, Some(deadline))
                         .ok()
                         .map(|(password, _)| password);
-                    // Drop an already expired value here as well as at the receiver.
                     let result = if Instant::now() < deadline {
                         value
                     } else {
@@ -159,8 +149,8 @@ impl FileReader {
 
     fn read(&mut self, deadline: Instant, stop: &CancellationToken) -> Option<Password> {
         let deadline = deadline.min(Instant::now() + FILE_WAIT);
-        // A previous caller may have timed out. Share its wait, but never
-        // use an earlier attempt's value for a new check or proof.
+        // Share a previous caller's pending read, but never reuse its value
+        // for a new check or proof.
         if self.pending {
             let _ = self.receive(deadline, stop);
         }
@@ -208,7 +198,6 @@ impl Input {
     }
 }
 
-/// Why a login failed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LoginError {
     /// The KDC looked at the password and refused it.
@@ -222,7 +211,6 @@ pub enum LoginError {
     Barred(String),
 }
 
-/// Kerberos as this module needs it.
 pub trait Login {
     type Tickets: Tickets;
 
@@ -230,38 +218,32 @@ pub trait Login {
     fn login(&self, proof: &mut Proof, deadline: Instant) -> Result<Self::Tickets, LoginError>;
 }
 
-/// The tickets one login brought.
 pub trait Tickets {
-    /// When to log in again rather than use these.
     fn refresh_at(&self) -> SystemTime;
 
-    /// Makes a fresh SPNEGO token without the password.
     fn expires(&self) -> SystemTime {
         self.refresh_at()
     }
 
     fn token(&mut self, deadline: Instant) -> Result<Vec<u8>, LoginError>;
 
-    /// Lets others make tokens from these until they are dropped.
     fn lend(&self) -> Option<Lent> {
         None
     }
 }
 
-/// When to replace a ticket: five sixths of the way through its life.
 pub fn refresh_deadline(issued: SystemTime, expires: SystemTime) -> SystemTime {
     let life = expires.duration_since(issued).unwrap_or_default();
     expires.checked_sub(life / 6).unwrap_or(expires)
 }
 
 struct Rejection {
-    /// A keyed digest of the refused password. The key lives only in this process, so the digest
-    /// is no help in guessing the password.
+    /// Keyed digest of the refused password. The key is process-local, so the digest
+    /// does not help guessing the password.
     fingerprint: hmac::Tag,
     warn_at: Instant,
 }
 
-/// The value used for pre-authentication and whether the request left the process.
 pub struct Proof<'a> {
     input: &'a mut Input,
     deadline: Instant,
@@ -438,7 +420,6 @@ impl<L: Login> PasswordSource<L> {
                 self.proven = false;
                 Ok(())
             }
-            // A declined replacement does not invalidate a still usable TGT.
             Err(
                 LoginError::Rejected(_)
                 | LoginError::Barred(_)
@@ -480,8 +461,6 @@ impl<L: Login> PasswordSource<L> {
                 Err(error @ (LoginError::Retired(_) | LoginError::Doubt(_)))
                     if self.proven && !login =>
                 {
-                    // A TGT that worked before can be replaced once in this attempt.
-                    // A refusal of the new TGT must wait for another request.
                     let failure = self.failure(error, true);
                     if self.login_bar(Instant::now(), deadline).is_some() {
                         return Err(failure);
@@ -522,7 +501,6 @@ impl<L: Login> PasswordSource<L> {
             | LoginError::Barred(m) => m,
         };
         let now = Instant::now();
-        // A file edit after the proof does not change this attempt's value.
         let until = if self.tickets.is_none() {
             self.budget.blocked(now).unwrap_or(now)
         } else {
@@ -562,7 +540,7 @@ impl<L: Login> TokenSource for PasswordSource<L> {
     fn token_at(&mut self, start: Instant) -> Result<String, AuthError> {
         let mut result = self.attempt(start);
         if std::mem::take(&mut self.budget.raised) {
-            // Z starts after any fallback TGS using the previous ticket.
+            // The pause starts after any fallback TGS using the previous ticket.
             let reset = Instant::now() + self.budget.pause;
             self.budget.reset = Some(reset);
             if self.budget.spent >= self.budget.limit
@@ -594,7 +572,6 @@ impl<L: Login> TokenSource for PasswordSource<L> {
     fn check(&mut self) {
         if let Some(rejection) = &mut self.rejection {
             rejection.warn_at = Instant::now() + RECHECK;
-            // A background warning must not hold up the next admission.
             let deadline = Instant::now() + FILE_WAIT;
             if checked(&mut self.input, deadline, &self.key, Some(rejection)).is_err() {
                 self.warn_rejected();
@@ -620,8 +597,6 @@ mod tests {
     use super::*;
     use crate::auth::krb5::KerberosTickets;
 
-    /// Simulate a filesystem call that ignores `O_NONBLOCK` and outlives
-    /// multiple attempts. No second operation can queue behind it.
     #[test]
     fn a_late_file_result_is_shared_but_never_used_for_a_new_proof() {
         let (request, work) = mpsc::channel();

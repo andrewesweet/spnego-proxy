@@ -1,5 +1,3 @@
-//! TCP KDC selection inside one AS or TGS exchange.
-
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -75,9 +73,8 @@ impl Network {
                     .parse::<RelativeName<Vec<u8>>>()
                     .expect("fixed service");
                 let name = realm.parse::<Name<Vec<u8>>>().map_err(io::Error::other)?;
-                // domain orders by RFC 2782. Never promote yesterday's working
-                // KDC over a higher priority. Port zero marks its bare-name
-                // fallback on NODATA, which is not a Kerberos service.
+                // domain orders by RFC 2782; never promote yesterday's working KDC over a
+                // higher priority. Port zero marks its bare-name NODATA fallback, not a KDC.
                 let answer = resolver
                     .lookup_srv(service, name, 0)
                     .await
@@ -116,7 +113,6 @@ mod tests {
         (network, socket)
     }
 
-    // All names in these replies are fixed. Echo only the question and ID.
     fn answer(socket: &UdpSocket, question: &[u8], records: &[Vec<u8>]) {
         let mut packet = [0; 1024];
         let (len, peer) = socket.recv_from(&mut packet).unwrap();
@@ -179,7 +175,7 @@ mod tests {
         let listener = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
         listener.bind(&blocked.into()).unwrap();
         listener.listen(1).unwrap();
-        // Fill the Linux accept queue and confirm the next TCP connect stalls.
+        // Fill the Linux accept queue so the next TCP connect stalls.
         let mut held = Vec::new();
         loop {
             match TcpStream::connect_timeout(&blocked, Duration::from_millis(100)) {

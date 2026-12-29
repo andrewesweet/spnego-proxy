@@ -1,10 +1,3 @@
-//! Where quiet tunnels rest.
-//!
-//! Most tunnels are quiet most of the time, and there may be thousands. A running one needs a task,
-//! a timer and two registrations with tokio, about 2 KB in all. A resting one is an entry in a
-//! table. One poll instance watches the sockets of the whole table. A message now and then is passed
-//! on from there. Anything else, such as an end, an error or a lot of data, starts the tunnel again.
-
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io;
@@ -25,55 +18,43 @@ use crate::server::until_cut;
 use crate::session::{Resting, Tunnel};
 use crate::tunnel::{Left, Side};
 
-/// How long a tunnel must be quiet before it rests. To rest and to start again take about ten
-/// system calls, so a tunnel in use should seldom do it.
 const QUIET: Duration = Duration::from_millis(500);
 
-/// How many events to take at once, before the other tasks of the thread get their turn.
 const BATCH: usize = 64;
 
-/// Priority is an urgent mark. A read ends there, so a short read no longer means that no more is left.
+/// Priority is an urgent mark. It ends a read, so a short read doesn't mean that nothing is left.
 const INTEREST: Interest = Interest::READABLE.add(Interest::PRIORITY);
 
-/// What a connection counts against, for as long as it lives.
 pub type Taken = (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>);
 
-/// Runs tunnels, and keeps those that rest.
 pub struct Lot {
     sessions: TaskTracker,
     force: CancellationToken,
-    /// Opened for the first tunnel. Without the means for it, such as file descriptors, none rests.
     table: OnceLock<Option<Table>>,
 }
 
 struct Table {
     registry: Registry,
     entries: Mutex<Entries>,
-    /// Notified when a tunnel comes to rest.
     changed: Notify,
 }
 
-/// Few and large allocations, so that the memory of tunnels that came to rest can be given back.
 #[derive(Default)]
 struct Entries {
     all: Vec<Option<Entry>>,
     free: Vec<usize>,
-    /// When the idle limit of an entry ends. Some of these belong to tunnels that have left.
     due: BinaryHeap<Reverse<(Instant, usize)>>,
     closed: bool,
-    /// How many came to rest since the memory they left was given back.
     fresh: usize,
 }
 
 struct Entry {
     tunnel: Resting,
     taken: Taken,
-    /// Lets a shutdown wait for this tunnel too.
     _open: TaskTrackerToken,
 }
 
 impl Entries {
-    /// The next idle limit to end.
     fn due(&mut self) -> Option<(Instant, usize)> {
         while let Some(&Reverse((at, key))) = self.due.peek() {
             let entry = self.all.get(key).and_then(Option::as_ref);
@@ -85,7 +66,6 @@ impl Entries {
         None
     }
 
-    /// Whether enough have come to rest to look for free pages. That takes longer the more there are.
     fn left_much(&self) -> bool {
         self.fresh >= 64.max((self.all.len() - self.free.len()) / 8)
     }
@@ -98,12 +78,10 @@ impl Entries {
         self.settle(key, entry);
     }
 
-    /// Takes an entry out for a moment. Its place stays taken.
     fn lift(&mut self, key: usize) -> Option<Entry> {
         self.all.get_mut(key)?.take()
     }
 
-    /// Puts an entry in its place.
     fn settle(&mut self, key: usize, entry: Entry) {
         let due = entry.tunnel.due();
         self.all[key] = Some(entry);
@@ -122,11 +100,9 @@ impl Entries {
         Some(entry)
     }
 
-    /// The place of a lifted entry is free.
     fn leave(&mut self, key: usize) {
         self.free.push(key);
         if self.free.len() == self.all.len() {
-            // Gives the memory of a busy hour back.
             (self.all, self.free, self.due) = Default::default();
         }
     }
@@ -137,20 +113,17 @@ impl Table {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes the tunnel, or gives it back if it cannot be watched.
     fn add(
         &self,
         tunnel: Box<Tunnel>,
         taken: Taken,
         open: TaskTrackerToken,
     ) -> Result<(), (Box<Tunnel>, Taken)> {
-        // An event may come at once. It waits for this lock, and so for the entry.
         let mut entries = self.entries();
         let key = entries.free.last().copied().unwrap_or(entries.all.len());
         if entries.closed || !self.watch(&tunnel, key) {
             return Err((tunnel, taken));
         }
-        // Without its sockets a tunnel is over, and dropping it has written its last record.
         let Ok(tunnel) = tunnel.rest() else {
             return Ok(());
         };
@@ -183,7 +156,7 @@ impl Table {
     }
 }
 
-/// Gives free pages back to the system. By itself glibc only does so at the end of the heap.
+/// glibc frees only at the top of the heap on its own.
 fn give_back() {
     #[cfg(target_env = "gnu")]
     // SAFETY: it takes no pointers, and glibc allows it at any time on any thread.
@@ -201,7 +174,6 @@ impl Lot {
         })
     }
 
-    /// Runs a tunnel until it ends, or for as long as the process may wait for it.
     pub fn run(self: Arc<Self>, tunnel: Box<Tunnel>, taken: Taken) {
         let sessions = self.sessions.clone();
         sessions.spawn(async move {
@@ -222,8 +194,7 @@ impl Lot {
         let open = || -> io::Result<_> {
             let poll = Poll::new()?;
             let registry = poll.registry().try_clone()?;
-            // SAFETY: a poll instance keeps its one descriptor until it is dropped, and the only
-            // use of the inner value is to poll it.
+            // SAFETY: a poll instance keeps its descriptor until dropped, and its inner value is only polled.
             let poll = unsafe { AsyncFd::register(poll) }?;
             tokio::spawn(Arc::clone(self).watch(poll));
             Ok(Table {
@@ -235,14 +206,13 @@ impl Lot {
         self.table.get_or_init(|| open().ok()).as_ref()
     }
 
-    /// Starts tunnels again when something happens on them, or when their idle limit ends.
     async fn watch(self: Arc<Self>, mut poll: AsyncFd<Poll>) {
         let Some(table) = self.table() else { return };
         let mut events = Events::with_capacity(BATCH);
         let mut cut = pin!(self.force.cancelled());
         let mut trim = None;
         loop {
-            // Both each time, as events may never stop coming. After the cut nothing is passed on.
+            // Check both each time: events may never stop coming, and after the cut nothing is passed on.
             if self.force.is_cancelled() {
                 break;
             }
@@ -257,7 +227,6 @@ impl Lot {
                 (entries.due().map(|due| due.0), entries.left_much())
             };
             if much && trim.is_none() {
-                // Others of the same burst come to rest soon.
                 trim = Some(now + QUIET / 4);
             }
             let next = due.into_iter().chain(trim).min();
@@ -267,7 +236,6 @@ impl Lot {
                 ready = poll.readable_mut() => {
                     let Ok(mut ready) = ready else { return };
                     if self.attend(table, ready.get_inner_mut(), &mut events) {
-                        // There may be more. The rest of the proxy goes first.
                         drop(ready);
                         tokio::task::yield_now().await;
                     } else {
@@ -284,20 +252,16 @@ impl Lot {
             std::mem::take(&mut entries.all)
         };
         for entry in rest.into_iter().flatten() {
-            // A tunnel that ends writes its last record.
             drop(entry.tunnel.wake(Left::default()));
         }
     }
 
-    /// Starts the tunnels whose idle limit has ended, and that have nothing more to pass on.
     fn end_idle(self: &Arc<Self>, table: &Table, now: Instant) {
         loop {
             let key = match table.entries().due() {
                 Some((at, key)) if at <= now => key,
                 _ => return,
             };
-            // What came before the limit counts, also if this thread was busy at that time and has yet
-            // to hear of it.
             let news = [Side::Client, Side::Server].map(|side| self.pass(table, key, side));
             if !news.contains(&true) {
                 self.start(table, key);
@@ -305,10 +269,7 @@ impl Lot {
         }
     }
 
-    /// Passes on what a tunnel has from one side. Returns whether anything was there. The tunnel may
-    /// then no longer rest.
     fn pass(self: &Arc<Self>, table: &Table, key: usize, side: Side) -> bool {
-        // Nobody else takes entries. So it may leave the table while the kernel copies.
         let Some(mut entry) = table.entries().lift(key) else {
             return false;
         };
@@ -324,7 +285,6 @@ impl Lot {
         news
     }
 
-    /// Sees to the tunnels that something happened on. Returns whether there may be more of them.
     fn attend(self: &Arc<Self>, table: &Table, poll: &mut Poll, events: &mut Events) -> bool {
         if poll.poll(events, Some(Duration::ZERO)).is_err() {
             return false;
@@ -332,7 +292,6 @@ impl Lot {
         for event in &*events {
             let Token(token) = event.token();
             let (key, side) = (token / 2, [Side::Client, Side::Server][token % 2]);
-            // These are for the running tunnel, also if a message is there as well.
             let end = event.is_read_closed() || event.is_write_closed() || event.is_error();
             if end || event.is_priority() {
                 self.start(table, key);
@@ -344,7 +303,6 @@ impl Lot {
     }
 
     fn start(self: &Arc<Self>, table: &Table, key: usize) {
-        // Both sockets of a tunnel may have had an event. The first one took it.
         let entry = table.entries().take(key);
         if let Some(entry) = entry {
             self.launch(table, entry, Left::default());
@@ -408,7 +366,6 @@ mod tests {
             tokio::time::timeout(QUIET * 10, rest).await.expect("rests");
         }
 
-        /// The tunnel is over, and no part of it is left.
         async fn is_over(&self) {
             self.lot.sessions.close();
             let over = tokio::time::timeout(QUIET * 10, self.lot.sessions.wait());
@@ -417,7 +374,6 @@ mod tests {
         }
     }
 
-    /// Thousands may rest, and each one keeps this much.
     #[test]
     fn a_tunnel_at_rest_needs_little_memory() {
         let size = size_of::<Option<Entry>>();
@@ -440,7 +396,6 @@ mod tests {
             assert_eq!(got, [turn, 7]);
             assert!(f.rests());
         }
-        // One side ends, and the other still has something to say.
         f.client.shutdown().await.unwrap();
         assert_eq!(f.server.read(&mut [0]).await.unwrap(), 0);
         f.server.write_all(b"bye").await.unwrap();
@@ -451,7 +406,6 @@ mod tests {
         f.is_over().await;
     }
 
-    /// A busy one gets a task, and rests again after a pause.
     #[tokio::test]
     async fn many_messages_without_a_pause_start_the_tunnel() {
         let mut f = Fixture::new(None).await;
@@ -485,14 +439,13 @@ mod tests {
         f.is_over().await;
     }
 
-    /// The system tells of a reset only once, and the read at rest has heard it. The tunnel must still
-    /// know, on both paths.
+    /// The system reports a reset only once, and the read at rest already heard it. The tunnel must
+    /// still know, on both paths.
     #[tokio::test]
     async fn an_error_at_rest_is_not_forgotten() {
         for by_writing in [false, true] {
             let ((client, near), (server, far)) = (pair().await, pair().await);
             let mut resting = Resting::new(near, far, None);
-            // The write fails if the server has gone, and the read if the client has.
             let (gone, mut there) = if by_writing {
                 (server, client)
             } else {
@@ -523,7 +476,6 @@ mod tests {
                 f.comes_to_rest().await;
             }
             for (from, to) in [(&f.client, &f.server), (&f.server, &f.client)] {
-                // All of it is there before the proxy looks, and nothing comes later.
                 let from = socket2::SockRef::from(from);
                 from.send(b"a").unwrap();
                 from.send_out_of_band(b"!").unwrap();
@@ -539,8 +491,6 @@ mod tests {
         }
     }
 
-    /// A reply that came before the limit counts, also if an end of the other side came with it and
-    /// this thread sees both late.
     #[tokio::test]
     async fn a_reply_beside_an_end_counts_although_it_is_seen_late() {
         let ((mut client, near), (server, far)) = (pair().await, pair().await);
@@ -582,7 +532,6 @@ mod tests {
         while !ends.iter().any(came) {
             tokio::task::yield_now().await;
         }
-        // The first batch is done. This thread stays busy until the limit of the last tunnel is over.
         lot.force.cancel();
         client.try_write(b"x").unwrap();
         std::thread::sleep((due + QUIET / 10).saturating_duration_since(Instant::now()));
@@ -590,11 +539,9 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
     }
 
-    /// A tunnel at rest whose client sends, and whose server has no room.
     async fn blocked(idle: Option<Duration>) -> (TcpStream, TcpStream, Resting, Left, usize) {
         let ((client, near), (server, far)) = (pair().await, pair().await);
         let (mut filled, mut full) = (0, 0);
-        // The window opens a few times before it stays closed.
         while full < 10 {
             if let Ok(count) = socket2::SockRef::from(&far).send(&[b'-'; 4096]) {
                 (filled, full) = (filled + count, 0);
@@ -632,7 +579,6 @@ mod tests {
         let tunnel = resting.wake(left).unwrap();
         tokio::time::sleep(QUIET).await;
         lot.run(tunnel, (None, None));
-        // The other direction stays busy.
         let error = loop {
             server.try_write(b"x").unwrap();
             let read = timeout(QUIET / 10, client.read(&mut [0; 64])).await;
@@ -648,13 +594,11 @@ mod tests {
         );
     }
 
-    /// Both ends arrive while it rests.
     #[tokio::test]
     async fn two_ends_at_rest_finish_the_tunnel() {
         let mut f = Fixture::new(None).await;
         f.comes_to_rest().await;
         f.client.shutdown().await.unwrap();
-        // Both have to be there before the proxy looks.
         socket2::SockRef::from(&f.server)
             .shutdown(std::net::Shutdown::Write)
             .unwrap();
@@ -691,12 +635,10 @@ mod tests {
         tokio::time::sleep(QUIET / 10).await;
         assert!(resting.pass(Side::Client, QUIET).is_some());
         assert_eq!(resting.due(), due);
-        // Nothing is there. It can go on resting.
         assert!(resting.pass(Side::Server, QUIET).is_none());
         assert_eq!(resting.due(), due);
     }
 
-    /// The byte is there before the limit ends, but this thread looks only afterwards.
     #[tokio::test]
     async fn a_byte_before_the_idle_limit_counts_although_it_is_seen_late() {
         let idle = QUIET * 2;
@@ -722,7 +664,6 @@ mod tests {
         waiting_bytes_count().await;
     }
 
-    /// Each limit is over, and a byte that came before is still there.
     async fn waiting_bytes_count() {
         let lot = Lot::new(TaskTracker::new(), CancellationToken::new());
         let idle = QUIET / 5;
@@ -784,7 +725,6 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
         }
         f.is_over().await;
-        // One that wanted to rest at that moment has to notice the cut itself.
         let ((_client, near), (_server, far)) = (pair().await, pair().await);
         let late = Resting::new(near, far, None).wake(Left::default()).unwrap();
         let table = f.lot.table().unwrap();

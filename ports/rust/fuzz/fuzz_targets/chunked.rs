@@ -1,4 +1,3 @@
-//! A chunked body must decode to the same bytes however the network cuts it up.
 #![no_main]
 
 use bytes::BytesMut;
@@ -12,7 +11,6 @@ enum End {
     Starved,
 }
 
-/// Decodes `data` arriving `step` bytes at a time.
 fn decode(data: &[u8], step: usize) -> (Vec<u8>, End) {
     let mut decoder = Decoder::new(Framing::Chunked);
     let (mut buf, mut body) = (BytesMut::new(), Vec::new());

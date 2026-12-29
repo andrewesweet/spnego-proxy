@@ -1,9 +1,3 @@
-//! The thread that owns the credentials, and the queue in front of it.
-//!
-//! Kerberos calls block, and logins must be made one at a time. Giving the token source to one
-//! thread answers both: requests join the same attempt. A request that the current tickets
-//! can answer does not go there at all.
-
 use std::sync::{Arc, PoisonError};
 use std::time::{Instant, SystemTime};
 
@@ -32,7 +26,6 @@ struct State {
     ticket: Option<Lent>,
     due: Option<SystemTime>,
     generation: u64,
-    /// Some, even when empty, from admission through publication of the result.
     waiters: Option<Vec<Reply>>,
 }
 
@@ -156,13 +149,11 @@ impl Tokens {
 }
 
 impl Worker {
-    /// Waits for the thread and returns what closing the credentials returned.
     pub fn join(self) -> Result<(), AuthError> {
         self.0.join().unwrap_or_else(|_| Err(stopped()))
     }
 }
 
-/// Resolve pending requests even if the credential provider unwinds.
 struct OnStop(Arc<Mutex<State>>);
 impl Drop for OnStop {
     fn drop(&mut self) {
@@ -221,7 +212,6 @@ where
                 } else {
                     match &result {
                         Some(Err(error)) => Err(error.clone()),
-                        // A source without a ticket makes its tokens individually.
                         Some(Ok(_)) if state.ticket.is_none() => source.token(),
                         Some(Ok(_)) => state.mint(),
                         None => Err(stopped()),
@@ -247,14 +237,13 @@ enum Event {
     CheckDue,
 }
 
-/// Waits for a request, or for a check to fall due. `None` means nobody can ask any more.
+/// `None` means nobody can ask any more.
 #[cfg(not(any(feature = "loom", feature = "shuttle")))]
 fn next(requests: &mpsc::Receiver<(Job, Instant)>, check: Option<Instant>) -> Option<Event> {
     let Some(due) = check else {
         return requests.recv().ok().map(Event::Request);
     };
     let wait = due.saturating_duration_since(Instant::now());
-    // A busy queue must not put the check off for ever.
     if wait.is_zero() {
         return Some(Event::CheckDue);
     }

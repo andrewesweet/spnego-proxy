@@ -1,5 +1,3 @@
-//! One client connection, from accept to close.
-
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, RawFd};
@@ -34,7 +32,9 @@ use crate::net::{AllowList, ConnectPorts, Endpoint, NoProxy};
 use crate::splice::Socket;
 use crate::tunnel::{Activity, End, Left, Paused, Prefixed, Relay, Side, Tracked, committed};
 
-/// Everything the sessions share.
+mod short;
+use short::Habit;
+
 pub struct Config {
     pub upstream: Upstream,
     pub tokens: Tokens,
@@ -51,10 +51,8 @@ pub struct Config {
     pub x_forwarded_for: bool,
 }
 
-/// Reads what the client still sends, for at most [`LINGER`].
-///
-/// The limit goes round the whole loop. A new timer for each read would never fire while data is
-/// always ready: tokio makes such a task yield without looking at a timer it has just made.
+/// Reads what the client still sends, for at most `LINGER`. One timer wraps the whole loop: tokio
+/// yields a ready task without checking a timer it has just made.
 pub(crate) async fn linger(client: &mut (impl AsyncRead + Unpin)) {
     let rest = async {
         let mut sink = [0; 1024];
@@ -63,8 +61,8 @@ pub(crate) async fn linger(client: &mut (impl AsyncRead + Unpin)) {
     let _ = tokio::time::timeout(LINGER, rest).await;
 }
 
-/// Restart F on every successful write. Route refusal bodies through this
-/// writer even when both ends are TCP, so a blocked splice cannot escape F.
+/// Restart F on every successful write. Route refusal bodies through this writer even when both
+/// ends are TCP, so a blocked splice cannot escape F.
 struct Refusal<W> {
     inner: W,
     blocked: Option<Pin<Box<tokio::time::Sleep>>>,
@@ -123,44 +121,35 @@ pub(crate) async fn refuse_full(mut client: TcpStream) {
     }
 }
 
-/// What happens to the client connection after a request.
 enum Next {
     Continue,
     ClientOnly,
-    /// The connection now belongs to a tunnel to this server.
     Tunnel(Box<Conn>, Box<str>, Vec<u8>),
-    /// The client has its answer, and no more will follow.
     Close,
-    /// Close with a reset, as a clean end would make a broken-off response look complete.
     Reset,
-    /// There is nothing left to say.
     Drop,
 }
 
 struct Session<'a, 's> {
     config: &'a Config,
     shutdown: &'a CancellationToken,
-    /// Ends when shutdown begins. All waits for a request share it.
     stopping: Pin<&'a mut WaitForCancellationFuture<'s>>,
     alarm: Alarm,
     client: TcpStream,
-    /// Bytes read ahead from the client.
     buf: BytesMut,
     client_addr: SocketAddr,
-    /// The authenticated connection to the upstream proxy, once a request has needed it.
     upstream: Option<Conn>,
     stamp: Option<Stamp>,
-    /// A connection to a target that bypasses the upstream. It only ever serves that target.
     direct: Option<(Endpoint, Conn)>,
     answered_before: bool,
     keep_on_error: bool,
     bypass: bool,
     connect: bool,
-    /// Part of the current request may still be on its way from the client.
     unread: bool,
+    habit: Habit,
+    read_until: Option<Instant>,
 }
 
-/// A client and a server that talk to each other through this proxy.
 pub struct Tunnel {
     client: Option<Prefixed<Tracked<TcpStream>>>,
     server: Option<Prefixed<Stream>>,
@@ -169,7 +158,6 @@ pub struct Tunnel {
     relay: Relay,
 }
 
-/// Serves one client connection until it ends or becomes a tunnel, which the caller has to run.
 pub async fn serve(
     client: TcpStream,
     client_addr: SocketAddr,
@@ -185,14 +173,12 @@ pub async fn serve(
     tunnel
 }
 
-/// Answers requests until the connection ends or becomes a tunnel.
 async fn converse(
     client: TcpStream,
     client_addr: SocketAddr,
     config: Arc<Config>,
     shutdown: CancellationToken,
 ) -> Option<Box<Tunnel>> {
-    config.dialer.tune(&client);
     log!(Debug, "new client", "client_addr" => client_addr);
     let stopping = pin!(shutdown.cancelled());
     let mut session = Session {
@@ -211,6 +197,8 @@ async fn converse(
         bypass: false,
         connect: false,
         unread: false,
+        habit: Habit::default(),
+        read_until: None,
     };
     let end = if config.allow_list.allows(client_addr.ip()) {
         session.run().await
@@ -227,11 +215,13 @@ impl Session<'_, '_> {
             self.keep_on_error = false;
             self.bypass = false;
             self.connect = false;
+            if let Some(end) = self.short_way().await {
+                return end;
+            }
             let (head, framing) = match self.next_request().await {
                 Ok(request) => request,
                 Err(end) => return end,
             };
-            // Shutdown may have begun while the request was being read.
             if self.shutdown.is_cancelled() {
                 return Next::Drop;
             }
@@ -258,7 +248,6 @@ impl Session<'_, '_> {
                     if self.connect || self.unread || buf.starts_with(b"CONNECT ") {
                         linger(&mut client).await;
                     } else {
-                        // Ordinary HTTP keeps its short close, including at shutdown.
                         let _ =
                             tokio::time::timeout(Duration::from_secs(1), linger(&mut client)).await;
                     }
@@ -285,12 +274,14 @@ impl Session<'_, '_> {
         None
     }
 
-    /// Reads and checks the next request. The error says how to end the connection.
     async fn next_request(&mut self) -> Result<(RequestHead, Framing), Next> {
         let mut source = Source::new(&mut self.client, &mut self.buf);
+        let limit = match self.read_until.take() {
+            Some(end) => Some(end.saturating_duration_since(Instant::now())),
+            None => self.config.read_timeout,
+        };
         let read = async {
-            // One limit for the wait and the reading together.
-            match self.config.read_timeout {
+            match limit {
                 None => source.request_head().await,
                 Some(limit) => self
                     .alarm
@@ -373,7 +364,6 @@ impl Session<'_, '_> {
         }
     }
 
-    /// Answers a request that makes no sense, or a first one that did not arrive.
     async fn refuse(&mut self, error: &str, with_body: bool) -> Next {
         log!(Error, "failed to read request",
             "error" => error,
@@ -382,7 +372,6 @@ impl Session<'_, '_> {
         self.answer(ProxyError::BadRequest, with_body).await
     }
 
-    /// Only a complete, persistent request can be followed by another after a local error.
     async fn answer(&mut self, error: ProxyError, with_body: bool) -> Next {
         let keep = self.keep_on_error && !self.shutdown.is_cancelled();
         let response = error.render(with_body, keep, self.bypass);
@@ -430,8 +419,7 @@ impl Session<'_, '_> {
         }
     }
 
-    /// The checks that need no other server. The loop check looks at the fields as received, so
-    /// that `Connection: Via` cannot hide a loop.
+    /// The loop check looks at the fields as received, so Connection: Via cannot hide a loop.
     fn check(&self, head: &RequestHead) -> Result<(), ProxyError> {
         let pseudonym = &self.config.pseudonym;
         let seen = head
@@ -457,8 +445,6 @@ impl Session<'_, '_> {
         Ok(())
     }
 
-    /// Logs in and connects to the upstream proxy. Returns the token to send, or the answer for
-    /// the client.
     async fn dial_upstream(
         &self,
         head: &RequestHead,
@@ -516,20 +502,15 @@ impl Session<'_, '_> {
     }
 
     async fn forward_upstream(&mut self, mut head: RequestHead, mut framing: Framing) -> Next {
-        // A direct connection is bound to its own target and ends when the client moves on.
         self.direct = None;
         let with_body = !head.is("HEAD");
         let closing = head.closes();
         self.prepare(&mut head, framing);
         self.add_forwarding_fields(&mut head);
-        // A retained upstream is already authenticated. If its first write
-        // fails before accepting anything, the request (including its body)
-        // is still untouched and can start afresh. Never replay a partial write.
         self.stamp = None;
         let reused = if let Some(mut conn) = self.upstream.take().and_then(Conn::if_quiet) {
             let mut request = head.to_bytes(true);
             let len = request.len();
-            // What has already come of the body goes out with the head.
             let expects_continue = head.fields.list_has(name::EXPECT, "100-continue");
             if let (Framing::Length(length), false) = (framing, expects_continue) {
                 let length = usize::try_from(length).unwrap_or(usize::MAX);
@@ -542,6 +523,9 @@ impl Session<'_, '_> {
                         let body = sent.saturating_sub(len);
                         self.buf.advance(body);
                         *left -= body as u64;
+                    }
+                    if framing == Framing::None && !closing {
+                        self.learn(&head, &request);
                     }
                     Some((conn, request, sent.min(len)))
                 }
@@ -610,7 +594,6 @@ impl Session<'_, '_> {
         next
     }
 
-    /// Replaces the fields that belong to the client's connection with this proxy's own.
     fn prepare(&self, head: &mut RequestHead, framing: Framing) {
         head.fields.remove_hop_by_hop(REQUEST_HOP_BY_HOP);
         let pseudonym = self.config.pseudonym.as_bytes();
@@ -684,17 +667,18 @@ impl Session<'_, '_> {
         match result {
             Ok(Done::Reusable) => Next::Continue,
             Ok(Done::Closing | Done::Unread) => Next::Close,
-            Err(failure) => {
-                self.keep_on_error = matches!(failure, Failure::Reusable(..));
-                match self.fail(failure, head).await {
-                    Next::Continue => Next::ClientOnly,
-                    end => end,
-                }
-            }
+            Err(failure) => self.failed(failure, head).await,
         }
     }
 
-    /// Ends a failed exchange in the way the client can best understand.
+    async fn failed(&mut self, failure: Failure, head: &RequestHead) -> Next {
+        self.keep_on_error = matches!(failure, Failure::Reusable(..));
+        match self.fail(failure, head).await {
+            Next::Continue => Next::ClientOnly,
+            end => end,
+        }
+    }
+
     async fn fail(&mut self, failure: Failure, head: &RequestHead) -> Next {
         match failure {
             Failure::Reusable(answer, error) | Failure::Answer(answer, error) => {
@@ -726,7 +710,6 @@ impl Session<'_, '_> {
         } else {
             &self.config.upstream.address
         };
-        // `log!` takes the level as a name, so each level needs its own call.
         macro_rules! event {
             ($level:ident, $message:literal) => {
                 log!($level, $message,
@@ -753,7 +736,6 @@ impl Session<'_, '_> {
     }
 
     async fn tunnel_upstream(&mut self, mut head: RequestHead) -> Next {
-        // A tunnel takes over its connection, so it always gets a new one with its own token.
         (self.upstream, self.direct) = (None, None);
         self.prepare(&mut head, Framing::None);
         self.add_forwarding_fields(&mut head);
@@ -773,6 +755,7 @@ impl Session<'_, '_> {
                 Ok(parts) => parts,
                 Err(error) => return self.answer(error, true).await,
             };
+            conn.count();
             head.fields
                 .set(name::PROXY_AUTHORIZATION, format_args!("Negotiate {token}"));
             match self.connect_upstream(&mut conn, &head, deadline).await {
@@ -787,7 +770,6 @@ impl Session<'_, '_> {
         }
     }
 
-    /// Asks the upstream for a tunnel. A refusal is relayed, and returns `None`.
     async fn connect_upstream(
         &mut self,
         conn: &mut Conn,
@@ -826,7 +808,6 @@ impl Session<'_, '_> {
             let answer = final_head(&mut source, &mut client, &patience, &terms);
             let response = match setup(deadline, "http_response_timeout", answer).await {
                 Ok(response) => response?,
-                // Both limits may have passed before this task got its turn. The first one counts.
                 Err(_) if patience.ran_out_before(deadline) => {
                     return Err(Failure::Answer(
                         ProxyError::ResponseTimeout,
@@ -836,14 +817,13 @@ impl Session<'_, '_> {
                 Err(error) => return Err(setup_failed(error)),
             };
             if (200..300).contains(&response.status) {
-                // Queue the complete head ahead of any tunnel bytes already read.
                 let mut answer = Vec::new();
                 response_head(response, None, false, &terms, &mut answer);
                 return Ok(Some(answer));
             }
             log!(Debug, "upstream rejected CONNECT",
             "status" => response.status, "client_addr" => self.client_addr);
-            // An incomplete close-delimited refusal must not look complete at D.
+            // An incomplete close-delimited refusal must not look complete at D, so a reset ends it.
             let socket = socket2::SockRef::from(watch.as_ref());
             let _ = socket.set_linger(Some(Duration::ZERO));
             let result = relay_response(
@@ -880,7 +860,8 @@ impl Session<'_, '_> {
             result = self.dial_direct(&target, "CONNECT", deadline) => result,
         };
         match result {
-            Ok(conn) => {
+            Ok(mut conn) => {
+                conn.count();
                 let pseudonym = &self.config.pseudonym;
                 let answer = format!("HTTP/1.1 200 OK\r\nVia: 1.1 {pseudonym}\r\n\r\n");
                 self.open_tunnel(conn, answer.into_bytes(), head)
@@ -889,7 +870,6 @@ impl Session<'_, '_> {
         }
     }
 
-    /// Tells the client the tunnel is there.
     fn open_tunnel(&self, conn: Conn, answer: Vec<u8>, head: &RequestHead) -> Next {
         log!(Debug, "CONNECT tunnel established",
             "client_addr" => self.client_addr, "target" => head.authority.as_str());
@@ -898,10 +878,6 @@ impl Session<'_, '_> {
 }
 
 impl Tunnel {
-    /// Relays until the tunnel ends.
-    ///
-    /// Thousands of these may be open and idle. So the future has room for little more than its timer.
-    /// Returns the tunnel if it can rest and has been quiet for `rest`.
     pub async fn run(mut self: Box<Self>, rest: Option<Duration>) -> Option<Box<Self>> {
         let plain = |server: &Prefixed<Stream>| matches!(server.get(), Stream::Plain(_));
         let rest = rest.filter(|_| self.server.as_ref().is_some_and(plain));
@@ -934,13 +910,11 @@ impl Tunnel {
         None
     }
 
-    /// The sockets, if nothing but the kernel keeps bytes of this tunnel.
     pub(crate) fn sockets(&self) -> Option<[RawFd; 2]> {
         let (client, server) = (self.client.as_ref()?, self.server.as_ref()?);
         Some([client.socket()?.as_raw_fd(), server.socket()?.as_raw_fd()])
     }
 
-    /// Takes a quiet tunnel away from tokio. Only for one that has [`Tunnel::sockets`].
     pub(crate) fn rest(self: Box<Self>) -> io::Result<Resting> {
         let (Some(client), Some(server)) = (self.client, self.server) else {
             return Err(io::ErrorKind::NotConnected.into());
@@ -959,18 +933,15 @@ impl Tunnel {
     }
 }
 
-/// A tunnel without a task. The kernel has all of its bytes.
 pub(crate) struct Resting {
     client: std::net::TcpStream,
     server: std::net::TcpStream,
     last: Instant,
     idle: Option<Duration>,
-    /// How many messages it has passed on without a pause.
     messages: u8,
     relay: Paused,
 }
 
-/// A tunnel that passes on more messages than this without a pause does better with a task.
 const FEW: u8 = 8;
 
 impl Resting {
@@ -991,25 +962,21 @@ impl Resting {
         [self.client.as_raw_fd(), self.server.as_raw_fd()]
     }
 
-    /// When the last byte came.
     pub(crate) fn last(&self) -> Instant {
         self.last
     }
 
-    /// When the idle limit ends.
     pub(crate) fn due(&self) -> Option<Instant> {
         self.idle.map(|idle| self.last + idle)
     }
 
-    /// Passes on what came from `side`. Returns what is left to do if the tunnel has to run. After a
-    /// pause of `quiet` it may pass on a few messages again.
     pub(crate) fn pass(&mut self, side: Side, quiet: Duration) -> Option<Left> {
         let (from, to) = match side {
             Side::Client => (&self.client, &self.server),
             Side::Server => (&self.server, &self.client),
         };
         let (count, left) = self.relay.pass(side, from, to);
-        // An end is no progress, and sets no clock back.
+        // TUNNEL-16: an end is not progress, so no clock is set back.
         if count > 0 {
             let before = std::mem::replace(&mut self.last, Instant::now());
             if self.last - before >= quiet {
@@ -1020,9 +987,7 @@ impl Resting {
         left.or_else(|| (self.messages > FEW).then(Left::default))
     }
 
-    /// `left` is what it could not do at rest.
     pub(crate) fn wake(self, left: Left) -> io::Result<Box<Tunnel>> {
-        // First, so that a tunnel whose sockets fail still writes its last record.
         let mut relay = Relay::resume(self.relay);
         let activity = Arc::new(Activity::resumed(self.last));
         relay.finish(left, &activity);
@@ -1042,7 +1007,7 @@ impl Resting {
     }
 }
 
-/// Whether the answer must have no body (RFC 9110 §9.3.2). Also right for a head that is refused.
+/// RFC 9110 §9.3.2: the answer to HEAD has no body. Also right for a refused head.
 fn asks_for_head(request: &[u8]) -> bool {
     request.starts_with(b"HEAD ")
 }
@@ -1063,8 +1028,7 @@ enum Hops {
     Exhausted,
 }
 
-/// Applies Max-Forwards to TRACE and OPTIONS (RFC 9110 §7.6.2). Other methods keep it as it is,
-/// and so does a value that is not a number.
+/// RFC 9110 §7.6.2: applies Max-Forwards to TRACE and OPTIONS only.
 fn max_forwards(head: &mut RequestHead) -> Hops {
     if !head.is("TRACE") && !head.is("OPTIONS") {
         return Hops::Forward;
@@ -1084,7 +1048,6 @@ fn max_forwards(head: &mut RequestHead) -> Hops {
     }
 }
 
-/// The answer to a request that may go no further.
 fn local_answer(head: &RequestHead) -> Vec<u8> {
     if head.is("TRACE") {
         let echo = head.trace_echo();
@@ -1105,13 +1068,11 @@ mod tests {
         size_of::<F>()
     }
 
-    /// Thousands of tunnels may be open and idle, and each one keeps this much for its life.
     #[test]
     fn a_tunnel_needs_little_memory() {
         let size = size_of_output(Tunnel::run);
         assert!(size <= 480, "{size} bytes for the future");
         let size = size_of::<Tunnel>();
-        // glibc takes 480 for it, with its own 8.
         assert!(size <= 472, "{size} bytes for the tunnel");
     }
 

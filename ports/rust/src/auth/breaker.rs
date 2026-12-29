@@ -1,8 +1,3 @@
-//! The circuit breaker around token acquisition.
-//!
-//! Active Directory counts failed logins and locks accounts. After `threshold` failures in a row
-//! the breaker refuses for `cooldown`, then lets one attempt through to see whether to close.
-
 use std::time::{Duration, Instant};
 
 use super::{AuthError, Lent, TokenSource};
@@ -62,7 +57,6 @@ impl<S: TokenSource> Breaker<S> {
         self.state = next;
     }
 
-    /// Asks the source for a token if the breaker allows it at `now`.
     pub fn token_at(&mut self, now: Instant) -> Result<String, AuthError> {
         let barred = self.source.barred(now, false);
         if let State::Open { until } = self.state {
@@ -93,12 +87,10 @@ impl<S: TokenSource> Breaker<S> {
                     failures: failures + 1,
                 }
             }
-            // The cooldown starts when the failure is known, not when the attempt began.
             (Err(_), _) => State::Open {
                 until: now.max(Instant::now()) + self.cooldown,
             },
         };
-        // Keep the original cause before replacing a temporary error for the client.
         self.enter(next, result.as_ref().err());
         if let (State::Open { until }, Err(error @ AuthError::Temporary { .. })) = (next, &result) {
             return Err(self.open_error(Some(error), until));
@@ -141,8 +133,6 @@ impl<S: TokenSource> TokenSource for Breaker<S> {
         {
             return None;
         }
-        // A request can join a refresh if the ticket expires during the
-        // file read. Give it the local refusal without charging the breaker.
         if let Some(error) = self.source.barred(now, !challenge) {
             return Some(Err(error));
         }
