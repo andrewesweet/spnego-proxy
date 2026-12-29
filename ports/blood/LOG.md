@@ -1215,7 +1215,7 @@ connection. Tunnels have no such bound.
 - A download pays four more `setsockopt` calls for each connection, not for each request.
 - The instructions of S1 are the same.
 - The risk is a fast client far away: its answer starts with less room and needs some
-  round trips to get the full one. The lab has no such scenario.
+  round trips to get the full one. See the next section.
 
 `plain`: fields that are the same bytes as in the last request of the connection are not
 parsed again. No check is lost, because equal bytes give equal answers. A longer head than 4 KiB is not kept. The date is written once a second. The
@@ -1229,6 +1229,45 @@ loop no longer goes round a second time for a session with nothing left to do.
 Faults that we planted by hand first got past the tests in four places: the reset of the
 room between two answers, fields compared only by length, the test for a session with
 nothing to do, and the limit of 4 KiB. The tests now catch all of them.
+
+### `slow` and a fast client far away
+
+`lab bench -scenarios S3 -rtt 10ms`, six blocks on the VPS: download 0.999 and upload 0.999
+of the speed before. But S3 keeps its connections, and `slow` only bounds the start of the
+first long answer on each one. So we also timed single downloads, each on a fresh
+connection. Such a time is a number of round trips and hardly depends on the CPU. The
+network namespace forgets what it learned about a path, or one program would help the
+other. The table shows the mean against the program before.
+
+| Delay | 300 KiB | 1 MiB | 2 MiB | 4 MiB | 16 MiB | 64 MiB |
+| --- | --- | --- | --- | --- | --- | --- |
+| 10 ms to the client | 0.99 | 0.75 | | 0.86 | 0.86 | 0.96 |
+| 10 ms on both sides, 8 to 30 rounds | 1.00 | | | | 0.94 | 0.98 |
+| 10 ms on both sides, 120 rounds | | 1.007 | 1.010 | 1.022 | | |
+| The program before against itself, 120 rounds | | 0.992 | 1.001 | 1.010 | | |
+| 100 ms to the client, 8 to 30 rounds | 0.97 | 0.95 | | 1.05 | 0.98 | 1.02 |
+
+At 10 ms no size loses 3 %. The reason: the bound counts only bytes that the kernel has
+not sent yet. Bytes under way do not count, and the proxy refills the socket within
+microseconds. At 100 ms single downloads of 4 MiB took between 0.9 and 4.6 s with both
+programs, so the 1.05 there says little; its median is 1.000.
+
+### `plain` needs heads that repeat
+
+The short way of `plain` works only if all field lines are the same bytes as in the last
+request of the connection. The path may differ. One changed field, such as a trace id,
+sends the whole head through the parser again. One client, instructions for each request
+with the wait for it, four usual fields and one trace id:
+
+| Program | Same trace id | A new one each time |
+| --- | --- | --- |
+| Before | 42,500 | 42,560 |
+| `plain` | 38,210 | 41,650 |
+| Both | 38,390 | 41,830 |
+
+So a changing field takes away four fifths of the gain. What stays is the date and the
+shorter loop. It never costs more than before. If `plain` stays after the race, the next
+step is to compare line by line, so that only the changed field is parsed.
 
 ### An old check that no longer checked
 
